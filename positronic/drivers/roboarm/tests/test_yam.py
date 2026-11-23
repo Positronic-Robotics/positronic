@@ -1107,20 +1107,63 @@ def test_a_turn_the_wrist_cannot_reach_slides_the_wrist_to_its_limit_and_keeps_t
 def test_an_arm_left_at_a_target_out_of_reach_comes_to_rest(rig):
     rig.ready()
     start = YamKinematics().fk(RAISED)
-    yawed = geom.Rotation.from_rotvec(np.array([0.0, 0.0, 2 * np.pi / 3])) * start.rotation  # past the wrist range
-    there = np.array([0.35, 0.0, 0.25])
-    turn = (start.rotation.inv * yawed).as_rotvec
-    poses = [
-        geom.Transform3D(
-            start.translation + (there - start.translation) * s, start.rotation * geom.Rotation.from_rotvec(turn * s)
-        )
-        for s in np.linspace(0.005, 1.0, 200)
-    ]
-    _stream_poses(rig, poses + [poses[-1]] * 200)
+    far = geom.Transform3D(np.array([1.0, 0.0, 0.30]), start.rotation)  # the arm reaches about 0.75 m
+    _stream_poses(rig, _line(start.translation, far.translation, start.rotation, 1.0) + [far] * 200)
     sent = len(rig.vendor.targets)
-    _stream_poses(rig, [poses[-1]] * 500)
+    _stream_poses(rig, [far] * 500)
     held = _asked(rig)[sent:]
-    assert np.max(np.abs(held - held[0])) < np.radians(0.5)
+    assert np.max(np.abs(held - held[0])) < np.radians(0.1)
+
+
+def _streamed_from(rig, joints: np.ndarray, pose: geom.Transform3D, seconds: float) -> np.ndarray:
+    """Bring the arm to ``joints``, stream the still ``pose`` for ``seconds``, and return the joints asked for."""
+    rig.ready()
+    for _ in range(600):
+        rig.commands.push(command.JointPosition(joints))
+        rig.tick()
+    np.testing.assert_allclose(_asked(rig)[-1], joints)
+    return _stream_poses(rig, [pose] * int(seconds * yam._CONTROL_HZ))
+
+
+def test_a_still_target_in_reach_is_reached_where_the_follow_steps_are_slow(rig):
+    # Near the end of joints 2 and 5 the follow brings the tool little nearer for each radian it turns the joints
+    seed = np.array([2.8329, 0.5538, 1.7387, 0.535, 0.8995, 0.1769])
+    there = YamKinematics().fk(np.array([2.8808, 0.0, 1.4963, 1.0536, 1.5708, -0.737]))
+    asked = _streamed_from(rig, seed, there, 10.0)
+    pos, rot = YamKinematics().miss(there, asked[-1])
+    assert pos < 0.001
+    assert rot < np.radians(0.5)
+
+
+def test_a_target_that_the_posture_nearly_reaches_keeps_the_posture_though_another_one_reaches_it(rig, caplog):
+    seed = np.array([-2.137, 0.421, 1.028, -0.211, 1.177, -1.697])
+    # 28 mm and 7° from the nearest pose of the posture of `seed`; the IK reaches it with joint 1 turned 194°
+    near = geom.Transform3D(
+        np.array([-0.1487, 0.0233, 0.5051]), geom.Rotation.from_quat(np.array([0.048, -0.6108, 0.3018, 0.7304]))
+    )
+    asked = _streamed_from(rig, seed, near, 3.0)
+    assert 'turning the joints' not in caplog.text
+    assert np.max(np.abs(asked - seed)) < np.radians(30)
+
+
+def test_a_target_that_comes_back_from_past_the_end_of_joint_1_brings_the_arm_back_to_it(rig):
+    rig.ready()
+    out_and_back = np.concatenate([np.linspace(0.0, -200.0, 400), np.full(50, -200.0), np.linspace(-200.0, 0.0, 400)])
+    poses = _around_the_base(out_and_back)
+    asked = _stream_poses(rig, poses + [poses[-1]] * 300)
+    assert np.linalg.norm(YamKinematics().fk(asked[-1]).translation - poses[-1].translation) < 0.002
+    assert abs(asked[-1][0]) < np.radians(5), 'joint 1 did not come back'
+
+
+def test_a_streamed_pose_too_far_to_take_is_refused_and_the_arm_keeps_following(rig, caplog):
+    rig.ready()
+    start = YamKinematics().fk(RAISED)
+    rig.commands.push(command.CartesianPosition(geom.Transform3D(np.array([1e307, 0.0, 0.0]), start.rotation)))
+    rig.tick(0.1)
+    assert 'is not a finite 3D pose' in caplog.text
+    there = geom.Transform3D(start.translation + np.array([0.0, 0.05, 0.0]), start.rotation)
+    asked = _stream_poses(rig, [there] * 100)
+    assert np.linalg.norm(YamKinematics().fk(asked[-1]).translation - there.translation) < 0.001
 
 
 def test_a_blocking_move_out_of_reach_moves_to_the_nearest_pose_and_warns(world, rig, caplog):

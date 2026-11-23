@@ -70,11 +70,15 @@ class ChainFault(RuntimeError):
     """A call into the i2rt chain that raised, or a reading from a chain whose control loop stopped."""
 
 
-def _finite_pose(pose: geom.Transform3D) -> geom.Transform3D:
-    """``pose``; raise ValueError where it is not a finite 3D pose."""
+# A pose target with a coordinate past this is refused: the kinematics cannot take a huge pose
+_MAX_POSE_M = 10.0
+
+
+def _checked_pose(pose: geom.Transform3D) -> geom.Transform3D:
+    """``pose``; raise ValueError where it is not a finite 3D pose with each coordinate within ``_MAX_POSE_M``."""
     finite = np.all(np.isfinite(pose.translation)) and np.all(np.isfinite(pose.rotation.as_quat))
-    if pose.translation.shape != (3,) or not finite:
-        raise ValueError(f'pose target {pose} is not a finite 3D pose')
+    if pose.translation.shape != (3,) or not finite or np.any(np.abs(pose.translation) > _MAX_POSE_M):
+        raise ValueError(f'pose target {pose} is not a finite 3D pose within {_MAX_POSE_M} m')
     return pose
 
 
@@ -378,6 +382,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._warned_at = -np.inf  # when a target out of reach was last logged
         self._turning_to: np.ndarray | None = None  # the joints of another IK answer that the arm moves to
         self._turn_checked_at = 0.0  # when the goal of the turn was last solved
+        self._turned_from: np.ndarray | None = None  # the joints sent when the turn started
+        self._out_of_reach = False  # whether `YamKinematics.reach` last found the followed target out of reach
         self._followed_from: np.ndarray | None = None  # the joints that the last followed step sent
         self.meta_out = meta_out
         self._ee_mass = ee_mass
@@ -505,8 +511,9 @@ class _Arm(DriverRun[command.CommandType]):
             return
         if self._followed_from is None or not np.array_equal(sent, self._followed_from):  # other joints were sent
             self._followed = self._missing_since = self._turning_to = None
+            self._out_of_reach = False
         if self._turning_to is not None:
-            self._turning_to = None if np.array_equal(sent, self._turning_to) else self._turn_goal(goal, sent)
+            self._turning_to = None if np.array_equal(sent, self._turning_to) else self._turn_goal(goal)
         joints = self._followed_joints(goal, sent) if self._turning_to is None else self._turning_to
         self.command_step_toward(joints, grip, receipt)
         self._followed_from = self._sent_joints
@@ -515,14 +522,15 @@ class _Arm(DriverRun[command.CommandType]):
         target = self._base_pose.inv * goal
         joints = self._kin.follow(target, sent, *self._joint_range)
         # Near the nearest pose to a target out of reach, the steps turn the joints and bring the tool almost no
-        # nearer, so the arm would keep moving after the target stops. Only a still target is held there.
+        # nearer, so the arm would keep moving after the target stops. Only a still target out of reach is held there.
         followed = self._followed
         still = (
             followed is not None
             and float(np.linalg.norm(target.translation - followed.translation)) < self._STILL_M
             and (target.rotation.inv * followed.rotation).angle < self._STILL_RAD
         )
-        if still and self._kin.progress_per_rad(target, sent, joints) < self._MIN_PROGRESS_M_PER_RAD:
+        slow = self._kin.progress_per_rad(target, sent, joints) < self._MIN_PROGRESS_M_PER_RAD
+        if still and self._out_of_reach and slow:
             joints = sent
         self._followed = target
         return self._checked_reach(goal, target, sent, joints)
@@ -535,7 +543,7 @@ class _Arm(DriverRun[command.CommandType]):
         pos, rot = self._kin.miss(target, joints)
         now = self.clock.now()
         if pos <= self._MISS_M and rot <= self._MISS_RAD:
-            self._missing_since = None
+            self._missing_since, self._out_of_reach = None, False
             return joints
         if self._missing_since is None:
             self._missing_since = now
@@ -545,7 +553,8 @@ class _Arm(DriverRun[command.CommandType]):
         pos, rot = self._kin.miss(
             target, self._kin.reach(target, joints, *self._joint_range, self._STREAM_REACH_FOLLOWS)
         )
-        if pos <= self._MISS_M and rot <= self._MISS_RAD:  # the followed joints lag the target, and catch up
+        self._out_of_reach = pos > self._MISS_M or rot > self._MISS_RAD
+        if not self._out_of_reach:  # the followed joints lag the target, and catch up
             return joints
         if pos > self._FAR_M or rot > self._FAR_RAD:
             answer = self._kin.ik(target, sent, *self._joint_range)
@@ -555,7 +564,8 @@ class _Arm(DriverRun[command.CommandType]):
                     f'turning the joints to {np.round(answer, 3)}, at most '
                     f'{np.degrees(np.max(np.abs(answer - sent))):.0f}° a joint'
                 )
-                self._turning_to, self._turn_checked_at, self._missing_since = answer, now, None
+                self._turning_to, self._turned_from, self._turn_checked_at = answer, sent, now
+                self._missing_since, self._out_of_reach = None, False
                 return answer
         if now - self._warned_at >= self._WARN_EVERY_S:
             logger.warning(
@@ -564,18 +574,23 @@ class _Arm(DriverRun[command.CommandType]):
             self._warned_at = now
         return joints
 
-    def _turn_goal(self, goal: geom.Transform3D, sent: np.ndarray) -> np.ndarray | None:
-        """The joints that a turn to another posture moves to, solved again for ``goal`` every ``_MISS_DWELL_S``. None
-        ends the turn: the posture of ``sent`` reaches ``goal`` again, or no posture reaches it."""
+    def _turn_goal(self, goal: geom.Transform3D) -> np.ndarray:
+        """The joints that a turn to another posture moves to, solved again for ``goal`` every ``_MISS_DWELL_S``: the
+        IK answer from the joints sent, or the nearest pose of the posture the turn started from where that posture
+        reaches ``goal`` again or no IK answer does."""
         now = self.clock.now()
         if now - self._turn_checked_at < self._MISS_DWELL_S:
-            return self._turning_to
+            return cast(np.ndarray, self._turning_to)
         self._turn_checked_at = now
         target = self._base_pose.inv * goal
-        pos, rot = self._kin.miss(target, self._kin.reach(target, sent, *self._joint_range, self._STREAM_REACH_FOLLOWS))
+        back = self._kin.reach(
+            target, cast(np.ndarray, self._turned_from), *self._joint_range, self._STREAM_REACH_FOLLOWS
+        )
+        pos, rot = self._kin.miss(target, back)
         if pos <= self._FAR_M and rot <= self._FAR_RAD:
-            return None
-        return self._kin.ik(target, sent, *self._joint_range)
+            return back
+        answer = self._kin.ik(target, cast(np.ndarray, self._sent_joints), *self._joint_range)
+        return back if answer is None else answer
 
     def hold_where_it_stopped(self) -> tuple[np.ndarray, float]:
         """Hold the measured position, publish it, and return it as the target."""
@@ -586,7 +601,7 @@ class _Arm(DriverRun[command.CommandType]):
 
     def _ik(self, world_pose: geom.Transform3D, q: np.ndarray) -> np.ndarray:
         """IK in the arm-base frame; the nearest pose in the posture of ``q`` for a pose out of reach."""
-        target = self._base_pose.inv * _finite_pose(world_pose)
+        target = self._base_pose.inv * _checked_pose(world_pose)
         solution = self._kin.ik(target, q, *self._joint_range)
         if solution is not None:
             return solution
@@ -619,9 +634,9 @@ class _Arm(DriverRun[command.CommandType]):
         command.require_native_mode(cmd, 'YAM')
         match cmd:
             case command.CartesianPosition(pose):
-                return _finite_pose(pose)
+                return _checked_pose(pose)
             case command.CartesianDelta() as delta_cmd:
-                return _finite_pose(delta_cmd.apply(self._base_pose * self._kin.fk(q)))
+                return _checked_pose(delta_cmd.apply(self._base_pose * self._kin.fk(q)))
             case _:
                 target = self.to_joints(cmd, q)
                 if target.shape != (len(YAM_JOINT_NAMES),) or not np.all(np.isfinite(target)):
