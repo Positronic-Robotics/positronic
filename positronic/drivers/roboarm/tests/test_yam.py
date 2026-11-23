@@ -1022,6 +1022,119 @@ def test_a_cartesian_target_that_needs_joint_4_below_minus_half_pi_reaches_the_c
     np.testing.assert_allclose(_asked(rig)[-1], wrist_down, atol=1e-6)
 
 
+def _stream_poses(rig, poses):
+    """Push one Cartesian target a tick, and return the joints the chain was asked for meanwhile."""
+    sent = len(rig.vendor.targets)
+    for pose in poses:
+        rig.commands.push(command.CartesianPosition(pose))
+        rig.tick()
+    return _asked(rig)[sent:]
+
+
+def _line(start: np.ndarray, end: np.ndarray, rotation: geom.Rotation, seconds: float) -> list[geom.Transform3D]:
+    ticks = int(seconds * yam._CONTROL_HZ)
+    return [geom.Transform3D(start + (end - start) * (i + 1) / ticks, rotation) for i in range(ticks)]
+
+
+def _around_the_base(degrees: np.ndarray) -> list[geom.Transform3D]:
+    """The raised tool carried around the base, 0.3 m out and 0.25 m up, turning with it."""
+    start = YamKinematics().fk(RAISED)
+    poses = _line(start.translation, np.array([0.3, 0.0, 0.25]), start.rotation, 2.0)
+    for angle in degrees:
+        turn = geom.Rotation.from_rotvec(np.array([0.0, 0.0, np.radians(angle)]))
+        poses.append(geom.Transform3D(turn(np.array([0.3, 0.0, 0.25])), turn * start.rotation))
+    return poses
+
+
+def test_a_cartesian_stream_past_the_end_of_joint_1_turns_the_arm_around_to_reach_the_target(rig, caplog):
+    rig.ready()
+    poses = _around_the_base(np.linspace(0.0, -200.0, 700)) + [_around_the_base([-200.0])[-1]] * 300
+    asked = _stream_poses(rig, poses)
+    reached = YamKinematics().fk(asked[-1])
+    assert np.linalg.norm(reached.translation - poses[-1].translation) < 0.002
+    assert asked[-1][0] > np.radians(150), 'joint 1 did not turn around the other way'
+    assert np.max(np.abs(np.diff(asked, axis=0))) <= MAX_STREAMED_STEP * (1 + 1e-9)
+    assert 'turning the joints' in caplog.text
+
+
+def test_a_cartesian_stream_above_the_arm_follows_the_target_with_no_jump_to_another_posture(rig):
+    rig.ready()
+    kinematics = YamKinematics()
+    up_and_forward = geom.Rotation.from_rotvec(np.array([0.0, -np.pi / 3, 0.0])) * kinematics.fk(RAISED).rotation
+    start, end = np.array([0.10, -0.25, 0.60]), np.array([0.10, 0.25, 0.60])
+    _stream_poses(
+        rig,
+        _line(kinematics.fk(RAISED).translation, start, up_and_forward, 3.0)
+        + [geom.Transform3D(start, up_and_forward)] * 100,
+    )
+    sweep = _line(start, end, up_and_forward, 5.0)
+    asked = _stream_poses(rig, sweep)
+    gaps = [
+        np.linalg.norm(kinematics.fk(q).translation - pose.translation) for q, pose in zip(asked, sweep, strict=True)
+    ]
+    assert max(gaps) < 0.02
+
+
+def test_a_cartesian_target_out_of_reach_ahead_takes_the_arm_toward_it_and_warns_once(rig, caplog):
+    rig.ready()
+    start = YamKinematics().fk(RAISED)
+    far = np.array([1.0, 0.0, 0.30])  # the arm reaches about 0.75 m
+    asked = _stream_poses(
+        rig, _line(start.translation, far, start.rotation, 1.0) + [geom.Transform3D(far, start.rotation)] * 200
+    )
+    reached = YamKinematics().fk(asked[-1]).translation
+    assert np.linalg.norm(far - reached) < np.linalg.norm(far - start.translation) - 0.2
+    assert caplog.text.count('is out of reach; the arm reaches toward it') == 1
+    assert rig.states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
+def test_a_turn_the_wrist_cannot_reach_slides_the_wrist_to_its_limit_and_keeps_the_posture(rig, caplog):
+    rig.ready()
+    start = YamKinematics().fk(RAISED)
+    down = geom.Rotation.from_rotvec(np.array([0.0, np.radians(120.0), 0.0])) * start.rotation  # past the wrist
+    up = start.translation + np.array([0.0, 0.0, 0.10])
+    rel = (start.rotation.inv * down).as_rotvec
+    turning = [
+        geom.Transform3D(up, start.rotation * geom.Rotation.from_rotvec(rel * s)) for s in np.linspace(0, 1, 300)
+    ]
+    asked = _stream_poses(rig, _line(start.translation, up, start.rotation, 1.5) + turning + [turning[-1]] * 100)
+    kinematics = YamKinematics()
+    at_limit = np.isclose(asked[-1], kinematics.lower, atol=1e-6) | np.isclose(asked[-1], kinematics.upper, atol=1e-6)
+    assert at_limit.any()
+    assert 'turning the joints' not in caplog.text
+
+
+def test_an_arm_left_at_a_target_out_of_reach_comes_to_rest(rig):
+    rig.ready()
+    start = YamKinematics().fk(RAISED)
+    yawed = geom.Rotation.from_rotvec(np.array([0.0, 0.0, 2 * np.pi / 3])) * start.rotation  # past the wrist range
+    there = np.array([0.35, 0.0, 0.25])
+    turn = (start.rotation.inv * yawed).as_rotvec
+    poses = [
+        geom.Transform3D(
+            start.translation + (there - start.translation) * s, start.rotation * geom.Rotation.from_rotvec(turn * s)
+        )
+        for s in np.linspace(0.005, 1.0, 200)
+    ]
+    _stream_poses(rig, poses + [poses[-1]] * 200)
+    sent = len(rig.vendor.targets)
+    _stream_poses(rig, [poses[-1]] * 500)
+    held = _asked(rig)[sent:]
+    assert np.max(np.abs(held - held[0])) < np.radians(0.5)
+
+
+def test_a_blocking_move_out_of_reach_moves_to_the_nearest_pose_and_warns(world, rig, caplog):
+    rig.rest()
+    start = YamKinematics().fk(RAISED)
+    far = geom.Transform3D(np.array([1.0, 0.0, 0.30]), start.rotation)
+    answer = _sync_caller(world, rig)(command.CartesianPosition(far))
+    _until_answered(rig, answer)
+    answer.result()
+    reached = YamKinematics().fk(rig.vendor._pos[:6]).translation
+    assert np.linalg.norm(reached - far.translation) < 0.3
+    assert 'out of reach; moving to the nearest pose' in caplog.text
+
+
 # i2rt halts the chain when a joint reads this far past its limits (i2rt motor_chain_robot.py:254).
 I2RT_HALT_PAST_LIMIT_RAD = 0.1
 JOINT3 = 2
@@ -2080,11 +2193,11 @@ def test_a_move_that_misses_its_target_puts_no_error_on_the_state(world, rig):
 def test_a_blocking_move_with_a_malformed_command_answers_its_own_error_and_not_a_device_fault(world, rig):
     """A command the driver cannot turn into a target is the asker's error, and the arm never sees it."""
     rig.rest()
-    far = geom.Transform3D(translation=np.array([10.0, 0.0, 0.0]), rotation=geom.Rotation.identity)
-    answer = _sync_caller(world, rig)(command.CartesianPosition(pose=far))
+    nowhere = geom.Transform3D(translation=np.array([np.nan, 0.0, 0.0]), rotation=geom.Rotation.identity)
+    answer = _sync_caller(world, rig)(command.CartesianPosition(pose=nowhere))
     _until_answered(rig, answer, within_s=5)
 
-    with pytest.raises(ValueError, match='out of reach'):
+    with pytest.raises(ValueError, match='not a finite 3D pose'):
         answer.result()
 
 
