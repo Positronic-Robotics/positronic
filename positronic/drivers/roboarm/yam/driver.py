@@ -377,6 +377,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._missing_since: float | None = None  # when the followed pose started to miss its target
         self._warned_at = -np.inf  # when a target out of reach was last logged
         self._turning_to: np.ndarray | None = None  # the joints of another IK answer that the arm moves to
+        self._turn_checked_at = 0.0  # when the goal of the turn was last solved
         self._followed_from: np.ndarray | None = None  # the joints that the last followed step sent
         self.meta_out = meta_out
         self._ee_mass = ee_mass
@@ -504,11 +505,9 @@ class _Arm(DriverRun[command.CommandType]):
             return
         if self._followed_from is None or not np.array_equal(sent, self._followed_from):  # other joints were sent
             self._followed = self._missing_since = self._turning_to = None
-        if self._turning_to is not None and not np.array_equal(sent, self._turning_to):
-            joints = self._turning_to
-        else:
-            self._turning_to = None
-            joints = self._followed_joints(goal, sent)
+        if self._turning_to is not None:
+            self._turning_to = None if np.array_equal(sent, self._turning_to) else self._turn_goal(goal, sent)
+        joints = self._followed_joints(goal, sent) if self._turning_to is None else self._turning_to
         self.command_step_toward(joints, grip, receipt)
         self._followed_from = self._sent_joints
 
@@ -556,7 +555,7 @@ class _Arm(DriverRun[command.CommandType]):
                     f'turning the joints to {np.round(answer, 3)}, at most '
                     f'{np.degrees(np.max(np.abs(answer - sent))):.0f}° a joint'
                 )
-                self._turning_to, self._missing_since = answer, None
+                self._turning_to, self._turn_checked_at, self._missing_since = answer, now, None
                 return answer
         if now - self._warned_at >= self._WARN_EVERY_S:
             logger.warning(
@@ -564,6 +563,19 @@ class _Arm(DriverRun[command.CommandType]):
             )
             self._warned_at = now
         return joints
+
+    def _turn_goal(self, goal: geom.Transform3D, sent: np.ndarray) -> np.ndarray | None:
+        """The joints that a turn to another posture moves to, solved again for ``goal`` every ``_MISS_DWELL_S``. None
+        ends the turn: the posture of ``sent`` reaches ``goal`` again, or no posture reaches it."""
+        now = self.clock.now()
+        if now - self._turn_checked_at < self._MISS_DWELL_S:
+            return self._turning_to
+        self._turn_checked_at = now
+        target = self._base_pose.inv * goal
+        pos, rot = self._kin.miss(target, self._kin.reach(target, sent, *self._joint_range, self._STREAM_REACH_FOLLOWS))
+        if pos <= self._FAR_M and rot <= self._FAR_RAD:
+            return None
+        return self._kin.ik(target, sent, *self._joint_range)
 
     def hold_where_it_stopped(self) -> tuple[np.ndarray, float]:
         """Hold the measured position, publish it, and return it as the target."""
