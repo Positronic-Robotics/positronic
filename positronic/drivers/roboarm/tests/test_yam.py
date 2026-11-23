@@ -41,6 +41,7 @@ from positronic.drivers.roboarm.yam import kinematics as yam_kinematics
 from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning
 from positronic.drivers.roboarm.yam.kinematics import IK_POS_TOL, YamKinematics
+from positronic.drivers.roboarm.yam.stream import UNLIMITED_STREAM, StreamTuning
 from positronic.drivers.utils import RecoveryOutcome
 from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
@@ -216,6 +217,7 @@ class Rig:
         compensation=I2RT_COMPENSATION,
         gripper_force_cap_n=None,
         grasp_tuning=None,
+        stream=UNLIMITED_STREAM,
         base_pose=None,
         driver: yam.Robot | None = None,
     ):
@@ -246,6 +248,7 @@ class Rig:
             move_tuning=move_tuning,
             grasp_tuning=grasp_tuning,
             gripper_force_cap_n=gripper_force_cap_n,
+            stream=stream,
             base_pose=base_pose,
         )
         self.clock = MockClock()
@@ -708,6 +711,13 @@ def test_the_bimanual_embodiment_states_a_frame_for_each_pose_signal_of_both_arm
         assert frames[f'{keys.ROBOT_COMMAND}.{side}{keys.POSE_SUFFIX}'].site == GRIPPER_SITE
 
 
+def test_the_yambox_station_caps_the_stream_acceleration_and_the_other_bimanual_yams_do_not():
+    yambox = embodiment_cfg.yam_bimanual_yambox.kwargs['stream'].instantiate()
+    assert yambox == roboarm_cfg.yambox_stream.instantiate()
+    assert yambox.max_joint_accel_rad_s2 is not None
+    assert embodiment_cfg.yam_bimanual.kwargs['stream'].instantiate() == UNLIMITED_STREAM
+
+
 # The height of the arm-base frame of each bimanual embodiment under the earlier model.
 EARLIER_MOUNT_Z = [(embodiment_cfg.yam_bimanual, 0.311), (embodiment_cfg.yam_bimanual_yambox, 0.322)]
 # The 7 µm between the two models moves an IK answer by less than this.
@@ -1070,12 +1080,13 @@ def test_a_turn_whose_goal_the_ik_cannot_find_again_part_way_reaches_a_still_tar
 
 def test_a_cartesian_stream_past_the_end_of_joint_1_turns_the_arm_around_to_reach_the_target(rig, caplog):
     rig.ready()
-    poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base(np.array([-230.0]))[-1]] * 300
+    poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base(np.array([-230.0]))[-1]] * 500
     asked = _stream_poses(rig, poses)
     reached = YamKinematics().fk(asked[-1])
     assert np.linalg.norm(reached.translation - poses[-1].translation) < 0.002
     assert asked[-1][0] > np.radians(120), 'joint 1 did not turn around the other way'
-    assert np.max(np.abs(np.diff(asked, axis=0))) <= MAX_STREAMED_STEP * (1 + 1e-9)
+    turn_step = StreamTuning().turn_speed_rad_s / yam._CONTROL_HZ
+    assert np.max(np.diff(asked[:, 0])) <= turn_step * (1 + 1e-9), 'joint 1 turned faster than the turn speed'
     assert 'turning the joints' in caplog.text
 
 
@@ -1123,6 +1134,62 @@ def test_a_cartesian_stream_above_the_arm_follows_the_target_with_no_jump_to_ano
     assert max(gaps) < 0.02
 
 
+def test_a_capped_acceleration_starts_and_stops_a_followed_cartesian_move_within_the_cap():
+    accel = 25.0
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    rig.ready()
+    sent = len(rig.vendor.targets)
+    start = YamKinematics().fk(RAISED)
+    there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)  # a 32 cm jump
+    asked = _stream_poses(rig, [there] * 150)
+    asked = np.vstack([_asked(rig)[sent - 1], asked])
+    speeds = np.diff(asked, axis=0) * yam._CONTROL_HZ
+    assert np.max(np.abs(np.diff(speeds, axis=0))) <= accel / yam._CONTROL_HZ * (1 + 1e-6)
+    assert np.linalg.norm(YamKinematics().fk(asked[-1]).translation - there.translation) < 0.002
+    rig.loop.close()
+
+
+def test_a_streamed_joint_target_keeps_the_speed_cap_alone_under_an_acceleration_cap():
+    rig = Rig(stream=StreamTuning(max_joint_accel_rad_s2=1.0))
+    rig.rest()
+    sent = len(rig.vendor.targets)
+    rig.commands.push(command.JointPosition(RAISED))
+    rig.tick(0.2)
+    first = _asked(rig)[sent] - _asked(rig)[sent - 1]
+    assert np.max(np.abs(first)) == pytest.approx(MAX_STREAMED_STEP, rel=1e-6)
+    rig.loop.close()
+
+
+def test_a_turn_to_another_posture_starts_and_stops_within_the_acceleration_cap_at_its_own_speed():
+    accel, turn_speed = 12.0, 1.0
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel, turn_speed_rad_s=turn_speed))
+    rig.ready()
+    poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base([-230.0])[-1]] * 800
+    asked = _stream_poses(rig, poses)
+    assert asked[-1][0] > np.radians(120), 'joint 1 did not turn around the other way'
+    speeds = np.diff(asked, axis=0) * yam._CONTROL_HZ
+    assert np.max(speeds[:, 0]) <= turn_speed * (1 + 1e-6)
+    turning = np.flatnonzero(speeds[:, 0] > 0)  # joint 1 turns up only in the turn
+    changes = np.diff(speeds[turning[0] - 1 : turning[-1] + 2], axis=0)
+    assert np.max(np.abs(changes)) <= accel / yam._CONTROL_HZ * (1 + 1e-6)
+    rig.loop.close()
+
+
+@pytest.mark.parametrize(
+    'fields',
+    [
+        {'max_joint_accel_rad_s2': 0.0},
+        {'max_joint_accel_rad_s2': np.inf},
+        {'turn_speed_rad_s': 0.0},
+        {'turn_speed_rad_s': np.nan},
+        {'turn_after_s': -1.0},
+    ],
+)
+def test_a_stream_tuning_that_is_not_finite_and_positive_is_refused(fields):
+    with pytest.raises(ValueError):
+        StreamTuning(**fields)
+
+
 def test_a_cartesian_target_out_of_reach_ahead_takes_the_arm_toward_it_and_warns_once(rig, caplog):
     rig.ready()
     start = YamKinematics().fk(RAISED)
@@ -1167,7 +1234,7 @@ def test_a_stream_commands_the_arm_each_tick_while_a_slow_computer_searches_the_
     rig = Rig(park_after_idle_s=60.0)
     rig.ready()
     start = YamKinematics().fk(RAISED)
-    far = np.array([1.0, 0.0, 0.30])  # out of reach, so the arm searches its postures every `_MISS_DWELL_S`
+    far = np.array([1.0, 0.0, 0.30])  # out of reach, so the arm searches its postures every `turn_after_s`
     poses = _line(start.translation, far, start.rotation, 1.0) + [geom.Transform3D(far, start.rotation)] * 200
 
     slow_s = []
