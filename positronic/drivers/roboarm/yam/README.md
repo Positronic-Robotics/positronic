@@ -38,5 +38,8 @@ The arms face +x.
 
 3. Add it to the `obstacles` list of `yambox_stream`.
 
-To change a setting for one run, override it on the command line, for example
-`--robot_arm.stream.link_clearance_m=0.02` (the path depends on the command).
+To change a setting or a wall for one run, override it under the path of the embodiment on the command line. For
+the yambox eval, where the embodiment is `--eval.embodiment=@positronic.cfg.embodiment.yam_bimanual_yambox`:
+
+- `--eval.embodiment.stream.link_clearance_m=0.02` sets a setting.
+- `--eval.embodiment.stream.obstacles.2.upper=[1.52,-0.585,1.0]` moves the top of the right wall, the third obstacle.
