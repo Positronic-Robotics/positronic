@@ -1048,11 +1048,11 @@ def _around_the_base(degrees: np.ndarray) -> list[geom.Transform3D]:
 
 def test_a_cartesian_stream_past_the_end_of_joint_1_turns_the_arm_around_to_reach_the_target(rig, caplog):
     rig.ready()
-    poses = _around_the_base(np.linspace(0.0, -200.0, 700)) + [_around_the_base([-200.0])[-1]] * 300
+    poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base([-230.0])[-1]] * 300
     asked = _stream_poses(rig, poses)
     reached = YamKinematics().fk(asked[-1])
     assert np.linalg.norm(reached.translation - poses[-1].translation) < 0.002
-    assert asked[-1][0] > np.radians(150), 'joint 1 did not turn around the other way'
+    assert asked[-1][0] > np.radians(120), 'joint 1 did not turn around the other way'
     assert np.max(np.abs(np.diff(asked, axis=0))) <= MAX_STREAMED_STEP * (1 + 1e-9)
     assert 'turning the joints' in caplog.text
 

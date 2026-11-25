@@ -336,7 +336,7 @@ class _Arm(DriverRun[command.CommandType]):
     _MISS_DWELL_S = 0.3
     # The cost of a posture for a target is its miss, a turn of 1 rad weighing as FOLLOW_ROT_WEIGHT m, plus this much
     # for each radian that the joint turning farthest travels to it. The arm takes the posture of least cost.
-    _TRAVEL_COST_M_PER_RAD = 0.01
+    _TRAVEL_COST_M_PER_RAD = 0.02
     # The nearest pose of a stream is found by this many follows at most, to keep a tick short
     _STREAM_REACH_FOLLOWS = 8
     # A target out of reach is logged at most this often
