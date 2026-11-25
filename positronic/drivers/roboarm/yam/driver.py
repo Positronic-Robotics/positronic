@@ -511,29 +511,33 @@ class _Arm(DriverRun[command.CommandType]):
         stream = self._stream
         points, jacobians, bodies = self._kin.clear_points(sent)
         base = self._base_pose.as_matrix
-        points, jacobians = points @ base[:3, :3].T + base[:3, 3], np.einsum('ij,njk->nik', base[:3, :3], jacobians)
-        distance, normal = distances(points, stream.obstacles)
+        distance, normal = distances(points @ base[:3, :3].T + base[:3, 3], stream.obstacles)
+        normal = normal @ base[:3, :3]  # in the arm-base frame, as the Jacobians
         clearance = np.where(self._kin.fingertip_points, stream.fingertip_clearance_m, stream.link_clearance_m)
-        # Rows of all point and obstacle pairs: rows @ step >= bounds keeps each pair
-        rows = np.einsum('nbk,nkj->nbj', normal, jacobians).reshape(-1, len(sent))
-        bounds = -stream.approach_rate_per_s * np.maximum(distance - clearance[:, None], 0.0).ravel() / _CONTROL_HZ
+        # A pair of a point and an obstacle keeps clear where its approach in the step is no less than its bound
+        bounds = -stream.approach_rate_per_s * np.maximum(distance - clearance[:, None], 0.0) / _CONTROL_HZ
+
+        def approach(x: np.ndarray) -> np.ndarray:
+            return np.einsum('nbk,nk->nb', normal, jacobians @ x)
+
         lower, upper = self._joint_range
-        step = np.clip(step, np.minimum(lower, sent) - sent, np.maximum(upper, sent) - sent)
-        chosen = np.zeros(len(rows), bool)
-        pair = np.repeat(bodies, len(stream.obstacles)) * len(stream.obstacles) + np.tile(
-            np.arange(len(stream.obstacles)), len(bodies)
-        )
+        low, high = np.minimum(lower, sent) - sent, np.maximum(upper, sent) - sent
+        step = np.clip(step, low, high)
+        pairs = bodies[:, None] * len(stream.obstacles) + np.arange(len(stream.obstacles))
+        chosen: set[tuple[int, int]] = set()
         for _ in range(self._CLEAR_ROUNDS):
-            slack = rows @ step - bounds
+            slack = approach(step) - bounds
             if np.all(slack >= -1e-12):
                 return step
-            # Of each body and obstacle, the nearest point and the point that the step breaks most
-            for key in np.unique(pair[slack < -1e-12]):
-                of_pair = np.flatnonzero(pair == key)
-                chosen[of_pair[np.argmax(bounds[of_pair])]] = chosen[of_pair[np.argmin(slack[of_pair])]] = True
-            step = bounded_step(step, rows[chosen], bounds[chosen])
-            step = np.clip(step, np.minimum(lower, sent) - sent, np.maximum(upper, sent) - sent)
-        moves = rows @ step
+            # Of each body and obstacle that the step brings too near, the nearest point and the point it breaks most
+            for key in np.unique(pairs[slack < -1e-12]):
+                of_pair = pairs == key
+                for score in (np.where(of_pair, bounds, -np.inf), np.where(of_pair, -slack, -np.inf)):
+                    chosen.add(np.unravel_index(np.argmax(score), score.shape))
+            n, b = np.array(sorted(chosen)).T
+            rows = np.einsum('ck,ckj->cj', normal[n, b], jacobians[n])
+            step = np.clip(bounded_step(step, rows, bounds[n, b]), low, high)
+        moves = approach(step)
         shrinks = moves < bounds
         return step * float(np.min(bounds[shrinks] / moves[shrinks], initial=1.0))
 

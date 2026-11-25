@@ -84,13 +84,16 @@ def distances(points: np.ndarray, boxes: tuple[Box, ...]) -> tuple[np.ndarray, n
     upper = np.array([box.upper for box in boxes])
     p = points[:, None, :]
     off = p - np.clip(p, lower, upper)
-    out = np.linalg.norm(off, axis=-1)
-    to_faces = np.concatenate([p - lower, upper - p], axis=-1)  # N x B x 6: from inside, the distance to each face
-    face = np.argmin(to_faces, axis=-1)
-    inward = np.eye(3)[face % 3] * np.where(face < 3, -1.0, 1.0)[..., None]
-    inside = out == 0.0
-    normal = np.where(inside[..., None], inward, off / np.where(inside, 1.0, out)[..., None])
-    return np.where(inside, -np.min(to_faces, axis=-1), out), normal
+    distance = np.linalg.norm(off, axis=-1)
+    inside = distance == 0.0
+    normal = off / np.where(inside, 1.0, distance)[..., None]
+    if inside.any():
+        n, b = np.nonzero(inside)
+        to_faces = np.concatenate([points[n] - lower[b], upper[b] - points[n]], axis=-1)
+        face = np.argmin(to_faces, axis=-1)
+        distance[n, b] = -to_faces[np.arange(len(n)), face]
+        normal[n, b] = np.eye(3)[face % 3] * np.where(face < 3, -1.0, 1.0)[:, None]
+    return distance, normal
 
 
 def bounded_step(step: np.ndarray, rows: np.ndarray, bounds: np.ndarray) -> np.ndarray:
