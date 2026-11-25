@@ -44,7 +44,7 @@ from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from .grasp import Grasp, GraspTuning, capped_target
 from .kinematics import FOLLOW_ROT_WEIGHT, FOLLOW_STEPS, YamKinematics
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
-from .stream import UNLIMITED_STREAM, StreamTuning
+from .stream import UNLIMITED_STREAM, StreamTuning, bounded_step, distances
 
 logger = logging.getLogger(__name__)
 
@@ -344,6 +344,8 @@ class _Arm(DriverRun[command.CommandType]):
     _MISS_M, _MISS_RAD = 0.01, np.radians(5.0)
     # The nearest pose of a stream is found by this many follows at most, to keep a tick short
     _STREAM_REACH_FOLLOWS = 8
+    # `_kept_clear` adds the pairs that a step breaks this many times, then scales the step toward rest
+    _CLEAR_ROUNDS = 3
     # A turn to another posture ends this near its joints
     _TURNED_RAD = 1e-6
     # A target out of reach is logged at most this often
@@ -493,11 +495,47 @@ class _Arm(DriverRun[command.CommandType]):
     def command_target(self, joints: np.ndarray, grip: float, receipt: CommandReceipt | None = None) -> None:
         """Command the joints and the grip; the vendor takes the grip as open width.
 
-        ``receipt`` is of the command that the joints serve; it is applied once the chain takes them.
+        ``receipt`` is of the command that the joints serve; it is applied once the chain takes them. The step from
+        the joints sent keeps the arm clear of the obstacles of the stream.
         """
+        sent = self._sent_joints
+        if self._stream.obstacles and sent is not None:
+            joints = sent + self._kept_clear(sent, np.asarray(joints, dtype=np.float64) - sent)
         self._send(joints, aperture.flip_grip(grip))
         if receipt is not None:
             receipt.applied()
+
+    def _kept_clear(self, sent: np.ndarray, step: np.ndarray) -> np.ndarray:
+        """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
+        moves toward an obstacle no faster than ``approach_rate_per_s`` times its gap, inside the joint range."""
+        stream = self._stream
+        points, jacobians, bodies = self._kin.clear_points(sent)
+        base = self._base_pose.as_matrix
+        points, jacobians = points @ base[:3, :3].T + base[:3, 3], np.einsum('ij,njk->nik', base[:3, :3], jacobians)
+        distance, normal = distances(points, stream.obstacles)
+        clearance = np.where(self._kin.fingertip_points, stream.fingertip_clearance_m, stream.link_clearance_m)
+        # Rows of all point and obstacle pairs: rows @ step >= bounds keeps each pair
+        rows = np.einsum('nbk,nkj->nbj', normal, jacobians).reshape(-1, len(sent))
+        bounds = -stream.approach_rate_per_s * np.maximum(distance - clearance[:, None], 0.0).ravel() / _CONTROL_HZ
+        lower, upper = self._joint_range
+        step = np.clip(step, np.minimum(lower, sent) - sent, np.maximum(upper, sent) - sent)
+        chosen = np.zeros(len(rows), bool)
+        pair = np.repeat(bodies, len(stream.obstacles)) * len(stream.obstacles) + np.tile(
+            np.arange(len(stream.obstacles)), len(bodies)
+        )
+        for _ in range(self._CLEAR_ROUNDS):
+            slack = rows @ step - bounds
+            if np.all(slack >= -1e-12):
+                return step
+            # Of each body and obstacle, the nearest point and the point that the step breaks most
+            for key in np.unique(pair[slack < -1e-12]):
+                of_pair = np.flatnonzero(pair == key)
+                chosen[of_pair[np.argmax(bounds[of_pair])]] = chosen[of_pair[np.argmin(slack[of_pair])]] = True
+            step = bounded_step(step, rows[chosen], bounds[chosen])
+            step = np.clip(step, np.minimum(lower, sent) - sent, np.maximum(upper, sent) - sent)
+        moves = rows @ step
+        shrinks = moves < bounds
+        return step * float(np.min(bounds[shrinks] / moves[shrinks], initial=1.0))
 
     # Under an acceleration cap a step covers the real time since the last joints sent, up to this, so that a late
     # tick keeps the joint speed. With no acceleration cap a late tick does not catch up.
@@ -524,9 +562,11 @@ class _Arm(DriverRun[command.CommandType]):
         elapsed = min(interval, 1 / _CONTROL_HZ if accel is None else self._MAX_CATCH_UP_S)
         top = self._MAX_STREAMED_JOINT_SPEED_RAD_S if top is None else top
         joints = self._next_joints(sent, self._sent_speed, target, elapsed, accel, top)
-        speed = (joints - sent) / elapsed if elapsed > 0 else self._sent_speed
+        kept = self._sent_speed
         self.command_target(joints, grip, receipt)
-        # A step with no acceleration cap can stop from any speed, so the brake must not carry it on
+        # A step with no acceleration cap can stop from any speed, so the brake must not carry it on. The speed is of
+        # the joints the chain took, which the obstacles can hold back
+        speed = (cast(np.ndarray, self._sent_joints) - sent) / elapsed if elapsed > 0 else kept
         self._sent_speed = speed if accel is not None else np.zeros_like(speed)
 
     def _next_joints(

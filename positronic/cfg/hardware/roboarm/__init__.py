@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.settle import SettleTuning
-    from positronic.drivers.roboarm.yam.stream import StreamTuning
+    from positronic.drivers.roboarm.yam.stream import Box, StreamTuning
 
 # The pose each arm is drawn around at the start of a trial. Where a driver parks is its own and lives with it.
 FRANKA_NOMINAL_JOINTS = [0.0, -0.31, 0.0, -1.65, 0.0, 1.522, 0.0]
@@ -156,14 +156,35 @@ def yam_friction_fade(zero_below_rad_s: float, full_from_rad_s: float) -> 'Frict
 
 
 @cfn.config()
-def yam_stream(**fields: float | None) -> 'StreamTuning':
+def box(lower: list[float], upper: list[float]) -> 'Box':
+    """An axis-aligned box in the world frame, from its lower and its upper corner in meters."""
+    from positronic.drivers.roboarm.yam.stream import Box
+
+    return Box(tuple(lower), tuple(upper))
+
+
+@cfn.config(obstacles=[])
+def yam_stream(obstacles: list['Box'], **fields: float | None) -> 'StreamTuning':
+    """How a streamed target moves a YAM arm, and the obstacles in the world frame that the arm keeps clear of. See
+    ``positronic/drivers/roboarm/yam/README.md``."""
     from positronic.drivers.roboarm.yam.stream import UNLIMITED_STREAM
 
-    return dataclasses.replace(UNLIMITED_STREAM, **fields)
+    return dataclasses.replace(UNLIMITED_STREAM, obstacles=tuple(obstacles), **fields)
 
 
-# The stream of the yambox station: a followed Cartesian target, as from teleop, starts and stops its joints smoothly
-yambox_stream = yam_stream.override(max_joint_accel_rad_s2=12.0)
+# The yambox station in the world frame of `yam_bimanual_yambox` (measured 2026-11-22). The feet of the arms stand at
+# x 0.30, y +-0.305, z 0.3125, on a plate 23.5 mm thick. The table top is level with the bottom of the plate.
+yambox_plate = box.override(lower=[0.07, -0.38, 0.289], upper=[0.34, 0.38, 0.3125])
+yambox_table = box.override(lower=[0.07, -0.585, 0.249], upper=[1.47, 0.615, 0.289])
+# The walls stand at the right (-y) and the front (+x) edges of the table, 5 cm thick and 1.5 m high
+yambox_wall_right = box.override(lower=[0.07, -0.635, 0.249], upper=[1.52, -0.585, 1.8])
+yambox_wall_front = box.override(lower=[1.47, -0.635, 0.249], upper=[1.52, 0.615, 1.8])
+
+# The stream of the yambox station: a followed Cartesian target, as from teleop, starts and stops its joints smoothly,
+# and each arm keeps clear of the plate, the table and the walls
+yambox_stream = yam_stream.override(
+    max_joint_accel_rad_s2=12.0, obstacles=[yambox_plate, yambox_table, yambox_wall_right, yambox_wall_front]
+)
 
 
 @cfn.config(

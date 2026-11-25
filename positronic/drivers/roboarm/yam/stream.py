@@ -1,10 +1,26 @@
-"""How a streamed target moves a YAM arm."""
+"""How a streamed target moves a YAM arm, and the fixed obstacles that the arm keeps clear of."""
 
 from dataclasses import dataclass
 
 import numpy as np
 
 from .kinematics import FOLLOW_ITERATIONS, FOLLOW_STEPS
+
+# A projection of a step onto its obstacle bounds adds the bounds it breaks this many times at most
+_PROJECTION_PASSES = 8
+
+
+@dataclass(frozen=True)
+class Box:
+    """An axis-aligned box in meters, in the world frame: a table, the plate under the feet, a wall."""
+
+    lower: tuple[float, float, float]
+    upper: tuple[float, float, float]
+
+    def __post_init__(self):
+        corners = np.array([self.lower, self.upper], dtype=np.float64)
+        if corners.shape != (2, 3) or not np.all(np.isfinite(corners)) or not np.all(corners[0] < corners[1]):
+            raise ValueError(f'a box needs finite 3D corners with lower < upper, not {self.lower}, {self.upper}')
 
 
 @dataclass(frozen=True)
@@ -21,6 +37,12 @@ class StreamTuning:
     (``kinematics.FOLLOW_STEPS``) at least, the largest piece of a search.
     ``follow_iterations`` sets the damped least squares steps that follow the target in each tick; the follows of a
     search keep ``kinematics.FOLLOW_ITERATIONS``.
+
+    Each command to the chain, of any move, keeps the arm clear of ``obstacles``: a point of the arm moves toward an
+    obstacle no faster than ``approach_rate_per_s`` times its gap, and stops at the gap of zero. Along the obstacle it
+    moves freely. The gap of a fingertip point is its distance less ``fingertip_clearance_m``, which can be negative
+    so that the fingertips press on the table. The gap of any other point is its distance less
+    ``link_clearance_m``.
     """
 
     max_joint_accel_rad_s2: float | None = None
@@ -29,18 +51,69 @@ class StreamTuning:
     travel_cost_m_per_rad: float = 0.02
     search_steps_per_tick: int = 10
     follow_iterations: int = FOLLOW_ITERATIONS
+    obstacles: tuple[Box, ...] = ()
+    fingertip_clearance_m: float = 0.0
+    link_clearance_m: float = 0.01
+    approach_rate_per_s: float = 2.0
 
     def __post_init__(self):
         accel = self.max_joint_accel_rad_s2
         if accel is not None and not (np.isfinite(accel) and accel > 0):
             raise ValueError(f'max_joint_accel_rad_s2 needs a finite positive value or None, not {accel}')
-        for value in (self.turn_speed_rad_s, self.turn_after_s, self.travel_cost_m_per_rad):
+        positive = (self.turn_speed_rad_s, self.turn_after_s, self.travel_cost_m_per_rad, self.approach_rate_per_s)
+        for value in positive:
             if not (np.isfinite(value) and value > 0):
                 raise ValueError(f'a stream setting needs a finite positive value, not {value}')
         for count, least in ((self.search_steps_per_tick, FOLLOW_STEPS), (self.follow_iterations, 1)):
             if isinstance(count, bool) or not isinstance(count, int) or count < least:
                 raise ValueError(f'a count of steps needs an int of {least} or more, not {count!r}')
+        if not (np.isfinite(self.link_clearance_m) and self.link_clearance_m >= 0):
+            raise ValueError(f'link_clearance_m needs a finite value >= 0, not {self.link_clearance_m}')
+        if not np.isfinite(self.fingertip_clearance_m):
+            raise ValueError(f'fingertip_clearance_m needs a finite value, not {self.fingertip_clearance_m}')
 
 
 # A stream with the joint speed cap and no acceleration cap
 UNLIMITED_STREAM = StreamTuning()
+
+
+def distances(points: np.ndarray, boxes: tuple[Box, ...]) -> tuple[np.ndarray, np.ndarray]:
+    """The signed distance of each of ``points`` (N x 3) to each of ``boxes`` (N x B), negative inside, and the
+    direction (N x B x 3) in which that distance grows."""
+    lower = np.array([box.lower for box in boxes])
+    upper = np.array([box.upper for box in boxes])
+    p = points[:, None, :]
+    off = p - np.clip(p, lower, upper)
+    out = np.linalg.norm(off, axis=-1)
+    to_faces = np.concatenate([p - lower, upper - p], axis=-1)  # N x B x 6: from inside, the distance to each face
+    face = np.argmin(to_faces, axis=-1)
+    inward = np.eye(3)[face % 3] * np.where(face < 3, -1.0, 1.0)[..., None]
+    inside = out == 0.0
+    normal = np.where(inside[..., None], inward, off / np.where(inside, 1.0, out)[..., None])
+    return np.where(inside, -np.min(to_faces, axis=-1), out), normal
+
+
+def bounded_step(step: np.ndarray, rows: np.ndarray, bounds: np.ndarray) -> np.ndarray:
+    """The joint step nearest to ``step`` with ``rows @ step >= bounds``, for ``bounds <= 0``.
+
+    An active set adds the rows that the step breaks and projects ``step`` onto them. A step that still breaks a row
+    after ``_PROJECTION_PASSES`` is scaled toward the zero step, which keeps every row.
+    """
+    x, active = step, np.zeros(len(rows), bool)
+    for _ in range(_PROJECTION_PASSES):
+        broken = rows @ x < bounds - 1e-12
+        if not broken.any():
+            return x
+        active |= broken
+        while True:
+            a = rows[active]
+            pull = np.linalg.solve(a @ a.T + 1e-12 * np.eye(len(a)), bounds[active] - a @ step)
+            if np.all(pull >= 0):
+                break
+            active[np.flatnonzero(active)[pull < 0]] = False
+        x = step + a.T @ pull
+    moves = rows @ x
+    shrinks = moves < bounds
+    if shrinks.any():
+        x = x * float(np.min(bounds[shrinks] / moves[shrinks]))
+    return x

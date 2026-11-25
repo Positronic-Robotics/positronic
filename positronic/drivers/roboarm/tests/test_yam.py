@@ -41,7 +41,7 @@ from positronic.drivers.roboarm.yam import kinematics as yam_kinematics
 from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning
 from positronic.drivers.roboarm.yam.kinematics import FOLLOW_STEPS, IK_POS_TOL, YamKinematics
-from positronic.drivers.roboarm.yam.stream import UNLIMITED_STREAM, StreamTuning
+from positronic.drivers.roboarm.yam.stream import UNLIMITED_STREAM, Box, StreamTuning, bounded_step, distances
 from positronic.drivers.utils import RecoveryOutcome
 from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
@@ -709,6 +709,15 @@ def test_the_bimanual_embodiment_states_a_frame_for_each_pose_signal_of_both_arm
     for side in (keys.LEFT_ARM, keys.RIGHT_ARM):
         assert frames[f'{keys.ROBOT_STATE}.{side}{keys.EE_POSE_SUFFIX}'].site == GRIPPER_SITE
         assert frames[f'{keys.ROBOT_COMMAND}.{side}{keys.POSE_SUFFIX}'].site == GRIPPER_SITE
+
+
+def test_the_yambox_stream_places_the_plate_the_table_and_the_walls_of_the_station_in_its_world_frame():
+    plate, table, right, front = roboarm_cfg.yambox_stream.instantiate().obstacles
+    # The feet stand at z 0.3125 on a plate 23.5 mm thick, and the table top is level with the bottom of the plate
+    np.testing.assert_allclose([plate.lower, plate.upper], [[0.07, -0.38, 0.289], [0.34, 0.38, 0.3125]])
+    assert table.upper[2] == pytest.approx(0.289)
+    assert right.upper[1] == pytest.approx(table.lower[1]), 'the right wall stands at the right edge of the table'
+    assert front.lower[0] == pytest.approx(table.upper[0]), 'the front wall stands at the front edge of the table'
 
 
 def test_the_yambox_station_caps_the_stream_acceleration_and_the_other_bimanual_yams_do_not():
@@ -1403,11 +1412,157 @@ def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
         {'follow_iterations': 0},
         {'follow_iterations': np.nan},
         {'follow_iterations': 2.0},
+        {'approach_rate_per_s': 0.0},
+        {'link_clearance_m': -0.01},
+        {'fingertip_clearance_m': np.inf},
     ],
 )
 def test_a_stream_tuning_that_is_not_finite_and_positive_is_refused(fields):
     with pytest.raises(ValueError):
         StreamTuning(**fields)
+
+
+def test_a_box_whose_corners_are_not_ordered_is_refused():
+    with pytest.raises(ValueError):
+        Box(lower=(0.0, 0.0, 0.0), upper=(1.0, -1.0, 1.0))
+
+
+def test_the_distance_to_a_box_is_signed_and_grows_along_its_direction():
+    box = (Box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),)
+    points = np.array([[0.5, 0.5, 1.2], [0.5, 0.5, 0.9], [1.3, 1.4, 0.5]])
+    distance, direction = distances(points, box)
+    np.testing.assert_allclose(distance[:, 0], [0.2, -0.1, 0.5])
+    np.testing.assert_allclose(direction[:, 0], [[0, 0, 1], [0, 0, 1], [0.6, 0.8, 0]])
+
+
+def test_a_bounded_step_keeps_each_bound_and_moves_freely_along_them():
+    rows, bounds = np.array([[0.0, 0.0, 1.0, 0.0, 0.0, 0.0]]), np.array([-0.01])
+    step = bounded_step(np.array([0.3, 0.0, -0.5, 0.0, 0.0, 0.0]), rows, bounds)
+    np.testing.assert_allclose(step, [0.3, 0.0, -0.01, 0.0, 0.0, 0.0])
+    rng = np.random.default_rng(0)
+    for _ in range(200):
+        rows, bounds = rng.normal(size=(5, 6)), -rng.uniform(0.0, 0.05, 5)
+        assert np.all(rows @ bounded_step(rng.normal(size=6) * 0.05, rows, bounds) >= bounds - 1e-9)
+
+
+# The table of the yambox station in the arm-base frame of its right arm, 23.5 mm below the feet, and a wall 28 cm to
+# the right of the feet
+TABLE = Box((-0.23, -0.28, -0.0635), (1.17, 0.92, -0.0235))
+RIGHT_WALL = Box((-0.23, -0.33, -0.0635), (1.22, -0.28, 1.49))
+CLEAR = StreamTuning(obstacles=(TABLE, RIGHT_WALL))
+
+
+def _gaps(joints: np.ndarray, boxes=(TABLE, RIGHT_WALL), base=geom.Transform3D.identity) -> tuple[np.ndarray, ...]:
+    """The least gap of the fingertips and of the rest of the arm to ``boxes``, at each of ``joints``."""
+    kinematics, tips, links = YamKinematics(), [], []
+    matrix = base.as_matrix
+    for q in joints:
+        points = kinematics.clear_points(q)[0] @ matrix[:3, :3].T + matrix[:3, 3]
+        least = distances(points, boxes)[0].min(axis=1)
+        tips.append(least[kinematics.fingertip_points].min())
+        links.append(least[~kinematics.fingertip_points].min())
+    return np.array(tips), np.array(links)
+
+
+def _pointing_down() -> geom.Rotation:
+    return geom.Rotation.from_rotvec(np.array([0.0, np.pi / 2, 0.0])) * YamKinematics().fk(RAISED).rotation
+
+
+def test_a_cartesian_target_below_the_table_stops_the_fingertips_at_it():
+    rig = Rig(park_after_idle_s=60.0, stream=CLEAR)
+    rig.ready()
+    start, below = YamKinematics().fk(RAISED).translation, np.array([0.35, -0.10, TABLE.upper[2] - 0.04])
+    asked = _stream_poses(
+        rig, _line(start, below, _pointing_down(), 2.0) + [geom.Transform3D(below, _pointing_down())] * 300
+    )
+    tips, links = _gaps(asked)
+    assert tips.min() >= -0.001
+    assert tips[-1] < 0.003, 'the fingertips stopped short of the table'
+    assert links.min() >= CLEAR.link_clearance_m - 0.001
+    rig.loop.close()
+
+
+def test_a_joint_target_into_the_table_stops_the_arm_at_it():
+    rig = Rig(park_after_idle_s=60.0, stream=CLEAR)
+    rig.ready()
+    into = np.radians([-82.0, 92.0, 18.0, -53.0, -46.0, -20.0])  # the open fingers 17 mm in the table
+    asked = _stream_joints(rig, [into] * 400)
+    tips, _ = _gaps(asked)
+    assert tips.min() >= -0.001
+    rig.loop.close()
+
+
+def _stream_joints(rig, targets):
+    sent = len(rig.vendor.targets)
+    for target in targets:
+        rig.commands.push(command.JointPosition(target))
+        rig.tick()
+    return _asked(rig)[sent:]
+
+
+def test_a_gripper_led_into_a_wall_stops_at_it_and_slides_along_it():
+    rig = Rig(park_after_idle_s=60.0, stream=CLEAR)
+    rig.ready()
+    rotation = YamKinematics().fk(RAISED).rotation
+    start, ahead = np.array([0.30, 0.0, 0.25]), np.array([0.30, -0.25, 0.25])
+    along = ahead + np.array([0.15, 0.0, -0.05])
+    asked = _stream_poses(
+        rig,
+        _line(YamKinematics().fk(RAISED).translation, start, rotation, 1.5)
+        + _line(start, ahead, rotation, 1.5)
+        + [geom.Transform3D(ahead, rotation)] * 100
+        + _line(ahead, along, rotation, 1.5)
+        + [geom.Transform3D(along, rotation)] * 100,
+    )
+    tips, links = _gaps(asked, boxes=(RIGHT_WALL,))
+    assert tips.min() >= -0.001
+    assert links.min() >= CLEAR.link_clearance_m - 0.001
+    there = YamKinematics().fk(asked[-1]).translation
+    assert there[0] > along[0] - 0.03, 'the gripper did not slide along the wall'
+    rig.loop.close()
+
+
+def test_a_fast_move_toward_the_table_slows_with_its_gap():
+    rig = Rig(park_after_idle_s=60.0, stream=CLEAR)
+    rig.ready()
+    above, below = np.array([0.35, -0.10, 0.15]), np.array([0.35, -0.10, -0.10])
+    start = YamKinematics().fk(RAISED).translation
+    _stream_poses(rig, _line(start, above, _pointing_down(), 2.0) + [geom.Transform3D(above, _pointing_down())] * 100)
+    asked = _stream_poses(rig, [geom.Transform3D(below, _pointing_down())] * 200)
+    tips, _ = _gaps(asked)
+    approach = -np.diff(tips) * yam._CONTROL_HZ
+    # Linearized per tick, the approach keeps to its rate within a rounding of the step
+    assert np.all(approach <= CLEAR.approach_rate_per_s * np.maximum(tips[:-1], 0.0) + 0.02)
+    assert tips.min() >= -0.001
+    rig.loop.close()
+
+
+def test_an_idle_park_from_low_over_the_table_keeps_the_arm_clear_of_it_and_parks():
+    rig = Rig(park_after_idle_s=1.0, stream=CLEAR)
+    rig.ready()
+    low = np.radians([53.0, 100.0, 25.0, -66.0, 46.0, 107.0])  # a park ramp from here goes 14 mm into the table
+    _stream_joints(rig, [low] * 90)
+    sent = len(rig.vendor.targets)
+    rig.tick(12.0)
+    tips, links = _gaps(_asked(rig)[sent:])
+    assert tips.min() >= -0.001
+    assert links.min() >= CLEAR.link_clearance_m - 0.001
+    np.testing.assert_allclose(rig.vendor._pos[:6], PARK, atol=0.005)
+    rig.loop.close()
+
+
+def test_obstacles_stay_in_the_world_frame_under_a_shifted_and_turned_base():
+    base = geom.Transform3D(np.array([0.3, -0.305, 0.3125]), geom.Rotation.from_rotvec(np.array([0.0, 0.0, 0.5])))
+    world_table = Box((-1.0, -1.0, 0.249), (2.0, 1.0, 0.289))
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(obstacles=(world_table,)), base_pose=base)
+    rig.ready()
+    start = base * YamKinematics().fk(RAISED)
+    below = geom.Transform3D(base(np.array([0.35, 0.0, -0.06])), base.rotation * _pointing_down())
+    asked = _stream_poses(rig, [geom.Transform3D(start.translation, below.rotation)] * 150 + [below] * 300)
+    tips, _ = _gaps(asked, boxes=(world_table,), base=base)
+    assert tips.min() >= -0.001
+    assert tips[-1] < 0.003
+    rig.loop.close()
 
 
 def test_a_cartesian_target_out_of_reach_ahead_takes_the_arm_toward_it_and_warns_once(rig, caplog):

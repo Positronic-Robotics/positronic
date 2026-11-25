@@ -31,6 +31,20 @@ REACH_FOLLOWS = 40
 # of FOLLOW_ITERATIONS takes about as long as FOLLOW_STEPS of them, and the check of an IK answer about CHECK_STEPS.
 FOLLOW_STEPS = 7
 CHECK_STEPS = 4
+# The bodies that keep clear of the obstacles, with the cell size of their points: one mesh vertex in each cell. The
+# mesh between two points reaches at most half a cell diagonal past them. The fingers are open, the widest they go.
+CLEAR_BODIES = {
+    'link1': 0.01,
+    'link2': 0.01,
+    'link3': 0.01,
+    'link4': 0.01,
+    'link5': 0.01,
+    'gripper': 0.01,
+    'tip_left': 0.004,
+    'tip_right': 0.004,
+}
+FINGERTIP_BODIES = ('tip_left', 'tip_right')
+FINGER_JOINT_NAMES = ('joint7', 'joint8')
 
 
 # TODO(#517): move this MJCF FK/IK beside `drivers/roboarm/kinematics.py`, in its vocabulary, so the MuJoCo sim
@@ -49,6 +63,14 @@ class YamKinematics:
         self._dof_ids = np.array([self._model.joint(name).dofadr.item() for name in YAM_JOINT_NAMES])
         ranges = np.array([self._model.joint(name).range for name in YAM_JOINT_NAMES])
         self._lower, self._upper = ranges[:, 0], ranges[:, 1]
+        self._open_fingers = {
+            self._model.joint(n).qposadr.item(): self._model.joint(n).range[1] for n in FINGER_JOINT_NAMES
+        }
+        self._clear_body_ids = np.array([self._model.body(name).id for name in CLEAR_BODIES])
+        self._clear_points, self._clear_point_bodies = self._mesh_points()
+        self.fingertip_points = np.isin(
+            self._clear_body_ids[self._clear_point_bodies], [self._model.body(n).id for n in FINGERTIP_BODIES]
+        )
 
     @property
     def lower(self) -> np.ndarray:
@@ -166,6 +188,51 @@ class YamKinematics:
         """How far the tool at joints ``q`` is from ``target``: meters, radians."""
         error, _ = self._site_error(target.translation, target.rotation.as_quat, q)
         return float(np.linalg.norm(error[:3])), float(np.linalg.norm(error[3:]))
+
+    def clear_points(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The points of ``CLEAR_BODIES`` at joints ``q`` (N x 3), their Jacobians in the joints (N x 3 x 6), both in
+        the arm-base frame, and the index of the body of each point in ``CLEAR_BODIES``."""
+        model, data = self._model, self._data
+        data.qpos[:] = 0.0
+        data.qpos[self._qpos_ids] = q
+        for adr, value in self._open_fingers.items():
+            data.qpos[adr] = value
+        mj.mj_kinematics(model, data)
+        mj.mj_comPos(model, data)
+        bodies = self._clear_point_bodies
+        origins = data.xpos[self._clear_body_ids]
+        rotations = data.xmat[self._clear_body_ids].reshape(-1, 3, 3)
+        points = np.einsum('nij,nj->ni', rotations[bodies], self._clear_points) + origins[bodies]
+        shift, turn = np.zeros((len(self._clear_body_ids), 3, 6)), np.zeros((len(self._clear_body_ids), 3, 6))
+        jacp, jacr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
+        for i, body in enumerate(self._clear_body_ids):
+            mj.mj_jacBody(model, data, jacp, jacr, body)
+            shift[i], turn[i] = jacp[:, self._dof_ids], jacr[:, self._dof_ids]
+        arm = points - origins[bodies]
+        jacobians = shift[bodies] + np.cross(turn[bodies], arm[:, :, None], axisa=1, axisb=1, axisc=1)
+        return points, jacobians, bodies
+
+    def _mesh_points(self) -> tuple[np.ndarray, np.ndarray]:
+        """The points of ``CLEAR_BODIES`` in the frame of their body, and the index of the body of each point."""
+        model, data = self._model, self._data
+        data.qpos[:] = 0.0
+        mj.mj_kinematics(model, data)
+        points, bodies = [], []
+        for i, (name, cell) in enumerate(CLEAR_BODIES.items()):
+            body = model.body(name).id
+            vertices = []
+            for g in range(model.ngeom):
+                if model.geom_bodyid[g] != body or model.geom_type[g] != mj.mjtGeom.mjGEOM_MESH:
+                    continue
+                mesh = model.geom_dataid[g]
+                first, count = model.mesh_vertadr[mesh], model.mesh_vertnum[mesh]
+                world = model.mesh_vert[first : first + count] @ data.geom_xmat[g].reshape(3, 3).T + data.geom_xpos[g]
+                vertices.append((world - data.xpos[body]) @ data.xmat[body].reshape(3, 3))
+            local = np.vstack(vertices)
+            _, one_a_cell = np.unique(np.round(local / cell), axis=0, return_index=True)
+            points.append(local[np.sort(one_a_cell)])
+            bodies.append(np.full(len(one_a_cell), i))
+        return np.vstack(points), np.concatenate(bodies)
 
     @staticmethod
     def _reach_postures(x: float, y: float) -> list[np.ndarray]:
