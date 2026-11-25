@@ -155,11 +155,13 @@ def yam_friction_fade(zero_below_rad_s: float, full_from_rad_s: float) -> 'Frict
     return FrictionFade(zero_below_rad_s=zero_below_rad_s, full_from_rad_s=full_from_rad_s)
 
 
-@cfn.config(max_joint_accel_rad_s2=None, turn_speed_rad_s=1.5, turn_after_s=0.3)
-def yam_stream(max_joint_accel_rad_s2: float | None, turn_speed_rad_s: float, turn_after_s: float) -> 'StreamTuning':
+@cfn.config(max_joint_accel_rad_s2=None, turn_speed_rad_s=1.5, turn_after_s=0.3, travel_cost_m_per_rad=0.02)
+def yam_stream(
+    max_joint_accel_rad_s2: float | None, turn_speed_rad_s: float, turn_after_s: float, travel_cost_m_per_rad: float
+) -> 'StreamTuning':
     from positronic.drivers.roboarm.yam.stream import StreamTuning
 
-    return StreamTuning(max_joint_accel_rad_s2, turn_speed_rad_s, turn_after_s)
+    return StreamTuning(max_joint_accel_rad_s2, turn_speed_rad_s, turn_after_s, travel_cost_m_per_rad)
 
 
 # The stream of the yambox station: a followed Cartesian target, as from teleop, starts and stops its joints smoothly

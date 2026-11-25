@@ -329,9 +329,6 @@ class _Arm(DriverRun[command.CommandType]):
     _STILL_M, _STILL_RAD = 5e-4, 5e-3
     # A followed pose this far from its target, for `StreamTuning.turn_after_s`, is checked by `YamKinematics.reach`
     _MISS_M, _MISS_RAD = 0.01, np.radians(5.0)
-    # The cost of a posture for a target is its miss, a turn of 1 rad weighing as FOLLOW_ROT_WEIGHT m, plus this much
-    # for each radian that the joint turning farthest travels to it. The arm takes the posture of least cost.
-    _TRAVEL_COST_M_PER_RAD = 0.02
     # The nearest pose of a stream is found by this many follows at most, to keep a tick short
     _STREAM_REACH_FOLLOWS = 8
     # A search of the postures runs this many LM steps of work in a tick at most (`kinematics.FOLLOW_STEPS`), so that
@@ -689,7 +686,8 @@ class _Arm(DriverRun[command.CommandType]):
     def _cost(self, target: geom.Transform3D, q: np.ndarray, sent: np.ndarray) -> float:
         """The cost of the posture ``q`` for the arm-base ``target`` from the joints ``sent``."""
         pos, rot = self._kin.miss(target, q)
-        return pos + FOLLOW_ROT_WEIGHT * rot + self._TRAVEL_COST_M_PER_RAD * float(np.max(np.abs(q - sent)))
+        travel = float(np.max(np.abs(q - sent)))
+        return pos + FOLLOW_ROT_WEIGHT * rot + self._stream.travel_cost_m_per_rad * travel
 
     def hold_where_it_stopped(self) -> tuple[np.ndarray, float]:
         """Hold the measured position, publish it, and return it as the target."""

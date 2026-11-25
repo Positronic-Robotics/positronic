@@ -1183,6 +1183,7 @@ def test_a_turn_to_another_posture_starts_and_stops_within_the_acceleration_cap_
         {'turn_speed_rad_s': 0.0},
         {'turn_speed_rad_s': np.nan},
         {'turn_after_s': -1.0},
+        {'travel_cost_m_per_rad': np.nan},
     ],
 )
 def test_a_stream_tuning_that_is_not_finite_and_positive_is_refused(fields):
