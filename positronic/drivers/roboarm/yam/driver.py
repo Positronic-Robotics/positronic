@@ -523,7 +523,8 @@ class _Arm(DriverRun[command.CommandType]):
 
     def _kept_clear(self, sent: np.ndarray, step: np.ndarray) -> np.ndarray:
         """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
-        moves toward an obstacle no faster than ``approach_rate_per_s`` times its gap, inside the joint range."""
+        moves toward an obstacle no faster than ``approach_rate_per_s`` times its gap. It turns no joint farther than
+        ``step`` turns its farthest one, and it leaves the joint range only as far as ``step`` does."""
         stream = self._stream
         gaps, normal, jacobians, bodies = self._obstacle_gaps(sent)
         # A pair of a point and an obstacle keeps clear where its approach in the step is no less than its bound
@@ -533,8 +534,11 @@ class _Arm(DriverRun[command.CommandType]):
             return np.einsum('nbk,nk->nb', normal, jacobians @ x)
 
         lower, upper = self._joint_range
-        low, high = np.minimum(lower, sent) - sent, np.maximum(upper, sent) - sent
-        step = np.clip(step, low, high)
+        low, high = (
+            np.minimum(lower, sent + np.minimum(step, 0.0)) - sent,
+            np.maximum(upper, sent + np.maximum(step, 0.0)) - sent,
+        )
+        farthest = float(np.max(np.abs(step)))
         pairs = bodies[:, None] * len(stream.obstacles) + np.arange(len(stream.obstacles))
         chosen: set[tuple[int, int]] = set()
         for _ in range(self._CLEAR_ROUNDS):
@@ -549,6 +553,8 @@ class _Arm(DriverRun[command.CommandType]):
             n, b = np.array(sorted(chosen)).T
             rows = np.einsum('ck,ckj->cj', normal[n, b], jacobians[n])
             step = np.clip(bounded_step(step, rows, bounds[n, b]), low, high)
+            # A shorter step keeps each bound: each bound is at most zero
+            step = step * min(1.0, farthest / max(float(np.max(np.abs(step))), 1e-12))
         moves = approach(step)
         shrinks = moves < bounds
         return step * float(np.min(bounds[shrinks] / moves[shrinks], initial=1.0))
@@ -650,7 +656,7 @@ class _Arm(DriverRun[command.CommandType]):
             return
         if self._followed_from is None or not np.array_equal(sent, self._followed_from):  # other joints were sent
             self._followed = self._missing_since = self._turning_to = self._search = None
-            self._out_of_reach, self._via = False, []
+            self._out_of_reach, self._via, self._failed_turn = False, [], None
         if self._turning_to is not None:
             self._turning_to = self._turn_on(goal, sent)
             if self._turning_to is None:
@@ -868,7 +874,7 @@ class _Arm(DriverRun[command.CommandType]):
     def _ik(self, world_pose: geom.Transform3D, q: np.ndarray) -> np.ndarray:
         """IK in the arm-base frame; the nearest pose in the posture of ``q`` for a pose out of reach."""
         target = self._checked_target(world_pose)
-        solution = self._kin.ik(target, q, *self._joint_range)
+        solution = self._kin.ik(target, q, *self._joint_range, accept=self._unblocked)
         if solution is not None:
             return solution
         # rules-allow: swallowed-error — a pose out of reach goes as near as it can; the warning names the miss
@@ -940,9 +946,18 @@ class _Arm(DriverRun[command.CommandType]):
         fraction: float,
         obs: dict[str, np.ndarray],
         receipt: CommandReceipt | None,
+        speed_rad_s: float,
     ) -> None:
+        """Command the point at ``fraction`` of the joint line from ``start`` to ``target``, as far as ``speed_rad_s``
+        allows from the joints sent: where an obstacle held the arm back, it catches up at the speed of the ramp."""
         fraction = min(fraction, 1.0)
-        self.command_target((1 - fraction) * start + fraction * target, grip, receipt)
+        point = (1 - fraction) * start + fraction * target
+        sent = self._sent_joints
+        if sent is not None:
+            elapsed = max(self.clock.now() - self._sent_at, 1 / _CONTROL_HZ)
+            step, most = point - sent, speed_rad_s * elapsed * (1 + 1e-9)
+            point = sent + step * min(1.0, most / max(float(np.max(np.abs(step))), 1e-12))
+        self.command_target(point, grip, receipt)
         self.publish(obs, RobotStatus.BUSY)
 
     def _come_to_rest(
@@ -990,7 +1005,7 @@ class _Arm(DriverRun[command.CommandType]):
                     if not window[-1][2]:
                         return obs, MoveStatus.GAVE_UP
 
-            self._ramp(start, reference, grip, elapsed / travel_s, obs, receipt)
+            self._ramp(start, reference, grip, elapsed / travel_s, obs, receipt, tuning.max_speed_rad_s)
             yield self.limiter.wait()
 
     @staticmethod

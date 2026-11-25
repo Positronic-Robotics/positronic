@@ -1489,6 +1489,7 @@ def test_a_joint_target_into_the_table_stops_the_arm_at_it():
     asked = _stream_joints(rig, [into] * 400)
     tips, _ = _gaps(asked)
     assert tips.min() >= -0.001
+    assert tips[-1] < 0.005, 'the fingertips stopped short of the table'
     rig.loop.close()
 
 
@@ -1534,6 +1535,7 @@ def test_a_fast_move_toward_the_table_slows_with_its_gap():
     # Linearized per tick, the approach keeps to its rate within a rounding of the step
     assert np.all(approach <= CLEAR.approach_rate_per_s * np.maximum(tips[:-1], 0.0) + 0.02)
     assert tips.min() >= -0.001
+    assert tips[-1] < 0.003, 'the fingertips stopped short of the table'
     rig.loop.close()
 
 
@@ -1572,15 +1574,64 @@ def test_an_arm_that_an_obstacle_stops_turns_to_another_posture_that_reaches_the
 
 def test_obstacles_stay_in_the_world_frame_under_a_shifted_and_turned_base():
     base = geom.Transform3D(np.array([0.3, -0.305, 0.3125]), geom.Rotation.from_rotvec(np.array([0.0, 0.0, 0.5])))
-    world_table = Box((-1.0, -1.0, 0.249), (2.0, 1.0, 0.289))
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(obstacles=(world_table,)), base_pose=base)
+    # A wall 0.25 m to the side of the feet in the world frame, which is 29° off the side of the turned base
+    world_wall = Box((-1.0, -0.605, 0.0), (2.0, -0.555, 2.0))
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(obstacles=(world_wall,)), base_pose=base)
     rig.ready()
     start = base * YamKinematics().fk(RAISED)
-    below = geom.Transform3D(base(np.array([0.35, 0.0, -0.06])), base.rotation * _pointing_down())
-    asked = _stream_poses(rig, [geom.Transform3D(start.translation, below.rotation)] * 150 + [below] * 300)
-    tips, _ = _gaps(asked, boxes=(world_table,), base=base)
-    assert tips.min() >= -0.001
-    assert tips[-1] < 0.003
+    into = geom.Transform3D(np.array([0.55, -0.70, 0.55]), start.rotation)
+    asked = _stream_poses(rig, _line(start.translation, into.translation, start.rotation, 2.0) + [into] * 200)
+    tips, links = _gaps(asked, boxes=(world_wall,), base=base)
+    assert min(tips.min(), links.min() - StreamTuning().link_clearance_m) >= -0.001
+    assert min(tips[-1], links[-1] - StreamTuning().link_clearance_m) < 0.003, 'the arm stopped short of the wall'
+    rig.loop.close()
+
+
+def test_a_park_with_obstacles_corrects_a_servo_gap_past_the_joint_limits():
+    rig = Rig(stream=CLEAR)
+    rig.raise_arm()
+    rig.vendor.bias = np.array([0.0, 0.01, 0.025, 0.025, 0.0, 0.0])
+    rig.finish()
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
+
+
+def test_a_blocking_move_held_back_by_the_table_catches_up_at_the_speed_of_its_ramp(world):
+    rig = Rig(park_after_idle_s=600.0, stream=CLEAR)
+    rig.ready()
+    # The joint line between these two clear poses dips into the table
+    there, back = (
+        np.array([-2.508, 3.021, 2.479, -0.591, -0.675, 1.487]),
+        np.array([-0.471, 0.567, 2.047, 1.542, 0.37, -1.807]),
+    )
+    _stream_joints(rig, [there] * 400)
+    sent = len(rig.vendor.targets)
+    answer = _sync_caller(world, rig)(command.JointPosition(back))
+    _until_answered(rig, answer)
+    asked = _asked(rig)[sent - 1 :]
+    # At the speed of the ramp over the few ticks between two commands; held back at once it jumped 0.2 rad
+    assert np.max(np.abs(np.diff(asked, axis=0))) < 0.01
+    tips, links = _gaps(asked)
+    assert min(tips.min(), links.min() - CLEAR.link_clearance_m) >= -0.001
+    rig.loop.close()
+
+
+def test_a_turn_that_a_wall_stops_folds_the_arm_and_reaches_the_target_behind_it(caplog):
+    rig = Rig(park_after_idle_s=60.0, stream=dataclasses.replace(CLEAR, max_joint_accel_rad_s2=12.0))
+    rig.ready()
+    radius, height = 0.35, 0.15
+
+    def at(degrees):
+        turn = geom.Rotation.from_rotvec(np.array([0.0, 0.0, np.radians(degrees)]))
+        return geom.Transform3D(turn(np.array([radius, 0.0, height])), turn * YamKinematics().fk(RAISED).rotation)
+
+    start = YamKinematics().fk(RAISED)
+    poses = _line(start.translation, at(0.0).translation, at(0.0).rotation, 2.0)
+    poses += [at(a) for a in np.linspace(0.0, -250.0, 500)] + [at(-250.0)] * 1200
+    asked = _stream_poses(rig, poses)
+    assert YamKinematics().miss(poses[-1], asked[-1])[0] < 0.01
+    tips, links = _gaps(asked)
+    assert min(tips.min(), links.min() - CLEAR.link_clearance_m) >= -0.001
+    assert 'turning the joints' in caplog.text
     rig.loop.close()
 
 
