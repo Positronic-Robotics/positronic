@@ -18,6 +18,7 @@ import numpy as np
 from positronic_model_server.serialization import check_int_range, serialize
 from positronic_wire import roboarena as roboarena_wire
 
+from positronic import telemetry, telemetry_keys
 from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
 from positronic.offboard import roboarena as offboard_roboarena
 from positronic.offboard.client import Reply
@@ -149,11 +150,18 @@ class RoboarenaEndpoint:
             ) from e
 
     def _answer(self, obs: Mapping[str, Any]) -> Mapping[str, Any]:
+        """The server's answer to ``obs``, with the ``policy.prepare`` and ``policy.infer`` spans of a remote call."""
         started = {CallLog.SENT_NS: self._runtime.time_ns}
         try:
-            message = self._message(obs)
+            with telemetry.span(telemetry_keys.SPAN_POLICY_PREPARE):
+                message = self._message(obs)
             send_started_ns = time.monotonic_ns()
-            reply = self._reply(message)
+            with telemetry.span(telemetry_keys.SPAN_POLICY_INFER) as span:
+                try:
+                    reply = self._reply(message)
+                finally:
+                    if (alone := self._client.sent_alone) is not None:
+                        telemetry.set_attrs(span, **{telemetry_keys.ATTR_WIRE_SENT_ALONE: alone})
         except Exception as failure:
             self._runtime.record(CallLog.NAME, {**started, CallLog.ERROR: repr(failure)})
             raise
