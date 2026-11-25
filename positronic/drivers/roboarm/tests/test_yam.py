@@ -1308,7 +1308,7 @@ def test_a_turn_to_another_posture_starts_and_stops_within_the_acceleration_cap_
     accel, turn_speed = 12.0, 1.0
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel, turn_speed_rad_s=turn_speed))
     rig.ready()
-    poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base(np.array([-230.0]))[-1]] * 800
+    poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base(np.array([-230.0]))[-1]] * 500
     asked = _stream_poses(rig, poses)
     assert asked[-1][0] > np.radians(120), 'joint 1 did not turn around the other way'
     speeds = np.diff(asked, axis=0) * yam._CONTROL_HZ

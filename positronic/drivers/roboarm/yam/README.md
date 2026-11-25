@@ -20,6 +20,10 @@ clear of. The configs are in `positronic/cfg/hardware/roboarm/__init__.py`:
 | `link_clearance_m` | 0.01 | The least gap between any other part of the arm and an obstacle. |
 | `approach_rate_per_s` | 2.0 | A point of the arm moves toward an obstacle no faster than this times its gap: 0.2 m/s at 10 cm, 0 at the gap of zero. Along the obstacle it moves freely. |
 
+A posture that an obstacle blocks counts as a miss, so the arm turns to another posture that is clear of the
+obstacles where one reaches the target. A turn that an obstacle stops on its straight joint path folds the arm, turns
+joint 1 and unfolds. A turn that stops again ends, and the arm reaches toward the target from where it is.
+
 The obstacles apply to each command to the chain: Cartesian and joint targets, policies and teleop, the park, the
 start move and blocking moves. A move whose target is inside an obstacle stops at the obstacle.
 
