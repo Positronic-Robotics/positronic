@@ -42,7 +42,7 @@ from .. import keys as roboarm_keys
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from .grasp import Grasp, GraspTuning, capped_target
-from .kinematics import YamKinematics
+from .kinematics import FOLLOW_ROT_WEIGHT, YamKinematics
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
 
 logger = logging.getLogger(__name__)
@@ -334,8 +334,9 @@ class _Arm(DriverRun[command.CommandType]):
     # A followed pose this far from its target, for _MISS_DWELL_S, is checked by `YamKinematics.reach`
     _MISS_M, _MISS_RAD = 0.01, np.radians(5.0)
     _MISS_DWELL_S = 0.3
-    # Past this miss at the nearest pose of its posture, a target the IK reaches in another posture moves the arm there
-    _FAR_M, _FAR_RAD = 0.05, np.radians(45.0)
+    # The cost of a posture for a target is its miss, a turn of 1 rad weighing as FOLLOW_ROT_WEIGHT m, plus this much
+    # for each radian that the joint turning farthest travels to it. The arm takes the posture of least cost.
+    _TRAVEL_COST_M_PER_RAD = 0.01
     # The nearest pose of a stream is found by this many follows at most, to keep a tick short
     _STREAM_REACH_FOLLOWS = 8
     # A target out of reach is logged at most this often
@@ -550,23 +551,21 @@ class _Arm(DriverRun[command.CommandType]):
         if now - self._missing_since < self._MISS_DWELL_S:
             return joints
         self._missing_since = now
-        pos, rot = self._kin.miss(
-            target, self._kin.reach(target, joints, *self._joint_range, self._STREAM_REACH_FOLLOWS)
-        )
+        nearest = self._kin.reach(target, joints, *self._joint_range, self._STREAM_REACH_FOLLOWS)
+        pos, rot = self._kin.miss(target, nearest)
         self._out_of_reach = pos > self._MISS_M or rot > self._MISS_RAD
         if not self._out_of_reach:  # the followed joints lag the target, and catch up
             return joints
-        if pos > self._FAR_M or rot > self._FAR_RAD:
-            answer = self._kin.ik(target, sent, *self._joint_range)
-            if answer is not None:
-                logger.warning(
-                    f'{goal} is {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° from the nearest pose of this posture; '
-                    f'turning the joints to {np.round(answer, 3)}, at most '
-                    f'{np.degrees(np.max(np.abs(answer - sent))):.0f}° a joint'
-                )
-                self._turning_to, self._turned_from, self._turn_checked_at = answer, sent, now
-                self._missing_since, self._out_of_reach = None, False
-                return answer
+        answer = self._kin.ik(target, sent, *self._joint_range)
+        if answer is not None and self._cost(target, answer, sent) < self._cost(target, nearest, sent):
+            logger.warning(
+                f'{goal} is {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° from the nearest pose of this posture; '
+                f'turning the joints to {np.round(answer, 3)}, at most '
+                f'{np.degrees(np.max(np.abs(answer - sent))):.0f}° a joint'
+            )
+            self._turning_to, self._turned_from, self._turn_checked_at = answer, sent, now
+            self._missing_since, self._out_of_reach = None, False
+            return answer
         if now - self._warned_at >= self._WARN_EVERY_S:
             logger.warning(
                 f'{goal} is out of reach; the arm reaches toward it, {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° off'
@@ -575,9 +574,9 @@ class _Arm(DriverRun[command.CommandType]):
         return joints
 
     def _turn_goal(self, goal: geom.Transform3D) -> np.ndarray:
-        """The joints that a turn to another posture moves to, solved again for ``goal`` every ``_MISS_DWELL_S``: the
-        IK answer from the joints sent, or the nearest pose of the posture the turn started from where that posture
-        reaches ``goal`` again or no IK answer does."""
+        """The joints that a turn to another posture moves to, solved again for ``goal`` every ``_MISS_DWELL_S``: of the
+        IK answer from the joints sent and the nearest pose of the posture the turn started from, the one of least
+        cost."""
         now = self.clock.now()
         if now - self._turn_checked_at < self._MISS_DWELL_S:
             return cast(np.ndarray, self._turning_to)
@@ -586,11 +585,16 @@ class _Arm(DriverRun[command.CommandType]):
         back = self._kin.reach(
             target, cast(np.ndarray, self._turned_from), *self._joint_range, self._STREAM_REACH_FOLLOWS
         )
-        pos, rot = self._kin.miss(target, back)
-        if pos <= self._FAR_M and rot <= self._FAR_RAD:
+        sent = cast(np.ndarray, self._sent_joints)
+        answer = self._kin.ik(target, sent, *self._joint_range)
+        if answer is None or self._cost(target, back, sent) <= self._cost(target, answer, sent):
             return back
-        answer = self._kin.ik(target, cast(np.ndarray, self._sent_joints), *self._joint_range)
-        return back if answer is None else answer
+        return answer
+
+    def _cost(self, target: geom.Transform3D, q: np.ndarray, sent: np.ndarray) -> float:
+        """The cost of the posture ``q`` for the arm-base ``target`` from the joints ``sent``."""
+        pos, rot = self._kin.miss(target, q)
+        return pos + FOLLOW_ROT_WEIGHT * rot + self._TRAVEL_COST_M_PER_RAD * float(np.max(np.abs(q - sent)))
 
     def hold_where_it_stopped(self) -> tuple[np.ndarray, float]:
         """Hold the measured position, publish it, and return it as the target."""
