@@ -3,7 +3,7 @@
 The driver solves FK/IK here, so its joint order and control frame must match the YAM sim's.
 """
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 
 import mujoco as mj
 import numpy as np
@@ -237,26 +237,49 @@ class YamKinematics:
     @staticmethod
     def _reach_postures(x: float, y: float) -> list[np.ndarray]:
         """IK warm starts toward arm-base point (x, y): joint 1 at the target's azimuth, the elbow folded at two
-        heights. The 6-DoF wrist gives LM no null space, so a seed near the goal makes limit-clamped IK reliable."""
+        heights, then the same with joint 1 turned half a turn, for a reach over the shoulder. The 6-DoF wrist gives LM
+        no null space, so a seed near the goal makes limit-clamped IK reliable."""
         az = np.arctan2(y, x)
-        return [np.array([az, 1.8, 2.2, 0.0, -0.9, 0.0]), np.array([az, 1.2, 1.2, 0.0, 0.6, 0.0])]
+        behind = az - np.pi if az > 0 else az + np.pi
+        return [
+            np.array([a, j2, j3, 0.0, j5, 0.0])
+            for a in (az, behind)
+            for j2, j3, j5 in ((1.8, 2.2, -0.9), (1.2, 1.2, 0.6))
+        ]
 
     def ik(
-        self, target: geom.Transform3D, current_q: np.ndarray, lower: np.ndarray, upper: np.ndarray
+        self,
+        target: geom.Transform3D,
+        current_q: np.ndarray,
+        lower: np.ndarray,
+        upper: np.ndarray,
+        accept: Callable[[np.ndarray], bool] = lambda q: True,
     ) -> np.ndarray | None:
         """Multi-start LM IK: the live posture first, then the reach postures toward the target's azimuth.
-        Each start's best answer is wrapped and clamped into ``[lower, upper]``, then FK-verified before acceptance."""
-        return run_to_end(self._ik_steps(target, current_q, lower, upper, self._data))
+        Each start's best answer is wrapped and clamped into ``[lower, upper]``, then FK-verified, and taken where
+        ``accept`` takes it."""
+        return run_to_end(self._ik_steps(target, current_q, lower, upper, accept, self._data))
 
     def ik_steps(
-        self, target: geom.Transform3D, current_q: np.ndarray, lower: np.ndarray, upper: np.ndarray
+        self,
+        target: geom.Transform3D,
+        current_q: np.ndarray,
+        lower: np.ndarray,
+        upper: np.ndarray,
+        accept: Callable[[np.ndarray], bool] = lambda q: True,
     ) -> Generator[int, None, np.ndarray | None]:
         """``ik`` as steps, on MuJoCo data of its own, so that other calls can run between its steps. It yields 1
         after each LM step, and CHECK_STEPS after each answer it refuses. One ``ik_steps`` search runs at a time."""
-        return self._ik_steps(target, current_q, lower, upper, self._search_data)
+        return self._ik_steps(target, current_q, lower, upper, accept, self._search_data)
 
     def _ik_steps(
-        self, target: geom.Transform3D, current_q: np.ndarray, lower: np.ndarray, upper: np.ndarray, data: mj.MjData
+        self,
+        target: geom.Transform3D,
+        current_q: np.ndarray,
+        lower: np.ndarray,
+        upper: np.ndarray,
+        accept: Callable[[np.ndarray], bool],
+        data: mj.MjData,
     ) -> Generator[int, None, np.ndarray | None]:
         for start in (current_q, *self._reach_postures(*target.translation[:2])):
             data.qpos[:] = 0.0
@@ -279,7 +302,11 @@ class YamKinematics:
             reached = self.fk(q)
             rot_err = (reached.rotation.inv * target.rotation).angle
             rot_err = min(rot_err, 2 * np.pi - rot_err)
-            if np.linalg.norm(reached.translation - target.translation) < IK_POS_TOL and rot_err < IK_ROT_TOL:
+            if (
+                np.linalg.norm(reached.translation - target.translation) < IK_POS_TOL
+                and rot_err < IK_ROT_TOL
+                and accept(q)
+            ):
                 return q
             yield CHECK_STEPS
         return None

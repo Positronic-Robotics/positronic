@@ -1551,6 +1551,25 @@ def test_an_idle_park_from_low_over_the_table_keeps_the_arm_clear_of_it_and_park
     rig.loop.close()
 
 
+def test_an_arm_that_an_obstacle_stops_turns_to_another_posture_that_reaches_the_target():
+    # A box at the elbow of the posture that the follow takes; the IK reaches the target over the shoulder
+    block = Box((-0.041, -0.271, 0.363), (0.039, -0.191, 0.443))
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(obstacles=(block,)))
+    rig.ready()
+    there = geom.Transform3D(
+        np.array([-0.04, -0.573, 0.564]), geom.Rotation.from_quat(np.array([0.7311, 0.1951, -0.4257, 0.4962]))
+    )
+    start = YamKinematics().fk(RAISED).translation
+    approach = [
+        geom.Transform3D(start + (there.translation - start) * s, there.rotation) for s in np.linspace(0.01, 1, 300)
+    ]
+    asked = _stream_poses(rig, approach + [there] * 800)
+    assert YamKinematics().miss(there, asked[-1])[0] < 0.002
+    tips, links = _gaps(asked, boxes=(block,))
+    assert min(tips.min(), links.min()) >= 0.0
+    rig.loop.close()
+
+
 def test_obstacles_stay_in_the_world_frame_under_a_shifted_and_turned_base():
     base = geom.Transform3D(np.array([0.3, -0.305, 0.3125]), geom.Rotation.from_rotvec(np.array([0.0, 0.0, 0.5])))
     world_table = Box((-1.0, -1.0, 0.249), (2.0, 1.0, 0.289))

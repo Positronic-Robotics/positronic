@@ -42,7 +42,7 @@ from .. import keys as roboarm_keys
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from .grasp import Grasp, GraspTuning, capped_target
-from .kinematics import FOLLOW_ROT_WEIGHT, FOLLOW_STEPS, YamKinematics
+from .kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS, YamKinematics
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
 from .stream import UNLIMITED_STREAM, StreamTuning, bounded_step, distances
 
@@ -346,6 +346,8 @@ class _Arm(DriverRun[command.CommandType]):
     _STREAM_REACH_FOLLOWS = 8
     # `_kept_clear` adds the pairs that a step breaks this many times, then scales the step toward rest
     _CLEAR_ROUNDS = 3
+    # A posture whose arm goes this far into the clearance of an obstacle is blocked
+    _BLOCKED_M = 0.001
     # A turn to another posture ends this near its joints
     _TURNED_RAD = 1e-6
     # A target out of reach is logged at most this often
@@ -509,13 +511,9 @@ class _Arm(DriverRun[command.CommandType]):
         """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
         moves toward an obstacle no faster than ``approach_rate_per_s`` times its gap, inside the joint range."""
         stream = self._stream
-        points, jacobians, bodies = self._kin.clear_points(sent)
-        base = self._base_pose.as_matrix
-        distance, normal = distances(points @ base[:3, :3].T + base[:3, 3], stream.obstacles)
-        normal = normal @ base[:3, :3]  # in the arm-base frame, as the Jacobians
-        clearance = np.where(self._kin.fingertip_points, stream.fingertip_clearance_m, stream.link_clearance_m)
+        gaps, normal, jacobians, bodies = self._obstacle_gaps(sent)
         # A pair of a point and an obstacle keeps clear where its approach in the step is no less than its bound
-        bounds = -stream.approach_rate_per_s * np.maximum(distance - clearance[:, None], 0.0) / _CONTROL_HZ
+        bounds = -stream.approach_rate_per_s * np.maximum(gaps, 0.0) / _CONTROL_HZ
 
         def approach(x: np.ndarray) -> np.ndarray:
             return np.einsum('nbk,nk->nb', normal, jacobians @ x)
@@ -544,6 +542,21 @@ class _Arm(DriverRun[command.CommandType]):
     # Under an acceleration cap a step covers the real time since the last joints sent, up to this, so that a late
     # tick keeps the joint speed. With no acceleration cap a late tick does not catch up.
     _MAX_CATCH_UP_S = 0.04
+
+    def _obstacle_gaps(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """At joints ``q``: the gap of each point of the arm to each obstacle (N x B), the direction in which it grows
+        (N x B x 3) and the Jacobian of each point (N x 3 x 6), both in the arm-base frame, and the body of each
+        point."""
+        stream = self._stream
+        points, jacobians, bodies = self._kin.clear_points(q)
+        base = self._base_pose.as_matrix
+        distance, normal = distances(points @ base[:3, :3].T + base[:3, 3], stream.obstacles)
+        clearance = np.where(self._kin.fingertip_points, stream.fingertip_clearance_m, stream.link_clearance_m)
+        return distance - clearance[:, None], normal @ base[:3, :3], jacobians, bodies
+
+    def _blocked(self, q: np.ndarray) -> bool:
+        """Whether the arm at joints ``q`` is inside the clearance of an obstacle."""
+        return bool(self._stream.obstacles) and float(self._obstacle_gaps(q)[0].min()) < -self._BLOCKED_M
 
     def command_step_toward(
         self,
@@ -702,11 +715,14 @@ class _Arm(DriverRun[command.CommandType]):
         answer in another posture. Start a turn to that answer where it costs less, and return it."""
         joint_range = self._joint_range
         nearest = yield from self._kin.reach_steps(target, joints, *joint_range, self._STREAM_REACH_FOLLOWS)
+        if self._blocked(nearest):  # an obstacle stops the arm on its way there
+            nearest = sent
+        yield CHECK_STEPS
         pos, rot = self._kin.miss(target, nearest)
         self._out_of_reach = pos > self._MISS_M or rot > self._MISS_RAD
         if not self._out_of_reach:  # the followed joints lag the target, and catch up
             return None
-        answer = yield from self._kin.ik_steps(target, sent, *joint_range)
+        answer = yield from self._kin.ik_steps(target, sent, *joint_range, accept=self._unblocked)
         now = self.clock.now()
         sent = cast(np.ndarray, self._sent_joints)  # the arm followed on while the search ran
         if answer is not None and self._cost(target, answer, sent) < self._cost(target, nearest, sent):
@@ -746,10 +762,16 @@ class _Arm(DriverRun[command.CommandType]):
         back = yield from self._kin.reach_steps(
             target, cast(np.ndarray, self._turned_from), *joint_range, self._STREAM_REACH_FOLLOWS
         )
-        answer = yield from self._kin.ik_steps(target, sent, *joint_range)
+        if self._blocked(back):
+            back = sent
+        yield CHECK_STEPS
+        answer = yield from self._kin.ik_steps(target, sent, *joint_range, accept=self._unblocked)
         if answer is None:  # the IK from the joints part way through the turn can miss the answer the turn goes to
             answer = cast(np.ndarray, self._turning_to)
         return back if self._cost(target, back, sent) <= self._cost(target, answer, sent) else answer
+
+    def _unblocked(self, q: np.ndarray) -> bool:
+        return not self._blocked(q)
 
     def _cost(self, target: geom.Transform3D, q: np.ndarray, sent: np.ndarray) -> float:
         """The cost of the posture ``q`` for the arm-base ``target`` from the joints ``sent``."""
