@@ -9,7 +9,7 @@
 - `python -m positronic.offboard.replay_episode` plays the observations of a recorded episode to a policy server, and prints each command beside the command that the episode recorded. [Replay an episode](../positronic/offboard/README.md#replay-an-episode) tells how to run it on a public DROID episode with three cameras. [Connect your model](connect-your-model.md#test-your-server) tells how to test a server in a simulator and on a recorded episode, and how to expose a server on a public address, with a bearer token and a TLS wire as options
 
 ### Platform client
-- A plan takes a bearer token on the `modal_websocket_tls` wire. The token goes on each Modal session start and end, so a plan can reach a Modal Server that requires proxy auth. `positronic-platform-client` goes to 0.47.47, `positronic-wire` to 0.12.7 and `positronic-model-server` to 0.3.12
+- A plan takes a bearer token on the `modal_websocket_tls` wire. The token goes on each Modal session start and end, so a plan can reach a Modal Server that requires proxy auth. The wire drops the token when the last Modal session on the endpoint ends. `positronic-platform-client` goes to 0.47.47, `positronic-wire` to 0.12.7 and `positronic-model-server` to 0.3.12
 
 ### Evals
 - The public evals `molmo.franka_pick_mini_strict` and `molmo.franka_pick_mini_strict_smoke` run the episodes of `molmo.franka_pick_mini` and `molmo.franka_pick_mini_smoke` under the `strict_v1` success profile. They are for practice on your machine: `positronic eval run --eval=molmo.franka_pick_mini_strict`. `positronic-evals` goes to 0.2.20, and `positronic-platform-client` goes to 0.47.38 and pins it ([#1346](https://github.com/Positronic-Robotics/positronic/pull/1346))
