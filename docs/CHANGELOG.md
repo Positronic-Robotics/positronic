@@ -7,7 +7,7 @@
 - The policy gets `workspace_bounds` in each observation on a rig whose arm holds a workspace box: the box of each arm, keyed by its joint signal, as the static meta of the episode holds it. The key is not a recorded signal. A rig with no box sends no such key. `python -m positronic.offboard.replay_episode` sends the box of the static meta of the episode in the same key ([Connect your model](connect-your-model.md#observation-client--server)).
 
 ### Platform client
-- A plan takes a bearer token on the `modal_websocket_tls` wire. The token goes on each Modal session start and end, so a plan can reach a Modal Server that requires proxy auth. `positronic-platform-client` goes to 0.47.52, `positronic-wire` to 0.12.11 and `positronic-model-server` to 0.3.18
+- A plan takes a bearer token on the `modal_websocket_tls` wire. The token goes on each Modal session start and end, so a plan can reach a Modal Server that requires proxy auth. The wire drops the token when the last Modal session on the endpoint ends. `positronic-platform-client` goes to 0.47.52, `positronic-wire` to 0.12.11 and `positronic-model-server` to 0.3.18
 
 ### Evals
 - The RoboLab env server keeps each robot in a module of its own, `droid_env.py` and `yam_env.py`, and `serve.py` runs the server. The on-box checks run as `droid_validate.py` and `yam_validate.py`, in place of `validate.py` and `validate.py --robot yam`
