@@ -70,18 +70,6 @@ class ChainFault(RuntimeError):
     """A call into the i2rt chain that raised, or a reading from a chain whose control loop stopped."""
 
 
-# A pose target with a coordinate past this is refused: the kinematics cannot take a huge pose
-_MAX_POSE_M = 10.0
-
-
-def _checked_pose(pose: geom.Transform3D) -> geom.Transform3D:
-    """``pose``; raise ValueError where it is not a finite 3D pose with each coordinate within ``_MAX_POSE_M``."""
-    finite = np.all(np.isfinite(pose.translation)) and np.all(np.isfinite(pose.rotation.as_quat))
-    if pose.translation.shape != (3,) or not finite or np.any(np.abs(pose.translation) > _MAX_POSE_M):
-        raise ValueError(f'pose target {pose} is not a finite 3D pose within {_MAX_POSE_M} m')
-    return pose
-
-
 def _arm_fault(exc: Exception) -> DeviceFault:
     """The ARM ``DeviceFault`` for ``exc``; a ``ChainFault`` reads as the arm lost."""
     return device_fault(exc, FaultKind.ARM, f'The YAM arm is lost: {exc}' if isinstance(exc, ChainFault) else '')
@@ -603,9 +591,25 @@ class _Arm(DriverRun[command.CommandType]):
         self.publish(obs)
         return np.asarray(obs[_JOINT_POS], dtype=np.float64), self.read_grip(obs)
 
+    # A pose target with a coordinate past this in the arm-base frame is refused: the kinematics cannot take it
+    _MAX_TARGET_M = 10.0
+
+    def _checked_target(self, world_pose: geom.Transform3D) -> geom.Transform3D:
+        """``world_pose`` in the arm-base frame; raise ValueError where it is not a finite 3D pose with each coordinate
+        within ``_MAX_TARGET_M`` of the arm."""
+        finite = np.all(np.isfinite(world_pose.translation)) and np.all(np.isfinite(world_pose.rotation.as_quat))
+        if world_pose.translation.shape != (3,) or not finite:
+            raise ValueError(f'pose target {world_pose} is not a finite 3D pose')
+        target = self._base_pose.inv * world_pose
+        if np.any(np.abs(target.translation) > self._MAX_TARGET_M):
+            raise ValueError(
+                f'pose target {world_pose} is not a finite 3D pose within {self._MAX_TARGET_M} m of the arm'
+            )
+        return target
+
     def _ik(self, world_pose: geom.Transform3D, q: np.ndarray) -> np.ndarray:
         """IK in the arm-base frame; the nearest pose in the posture of ``q`` for a pose out of reach."""
-        target = self._base_pose.inv * _checked_pose(world_pose)
+        target = self._checked_target(world_pose)
         solution = self._kin.ik(target, q, *self._joint_range)
         if solution is not None:
             return solution
@@ -639,9 +643,12 @@ class _Arm(DriverRun[command.CommandType]):
         command.require_native_mode(cmd, 'YAM')
         match cmd:
             case command.CartesianPosition(pose):
-                return _checked_pose(pose)
+                self._checked_target(pose)
+                return pose
             case command.CartesianDelta() as delta_cmd:
-                return _checked_pose(delta_cmd.apply(self._base_pose * self._kin.fk(q)))
+                pose = delta_cmd.apply(self._base_pose * self._kin.fk(q))
+                self._checked_target(pose)
+                return pose
             case _:
                 target = self.to_joints(cmd, q)
                 if target.shape != (len(YAM_JOINT_NAMES),) or not np.all(np.isfinite(target)):

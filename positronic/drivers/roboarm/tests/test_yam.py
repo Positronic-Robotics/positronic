@@ -215,6 +215,7 @@ class Rig:
         compensation=I2RT_COMPENSATION,
         gripper_force_cap_n=None,
         grasp_tuning=None,
+        base_pose=None,
         driver: yam.Robot | None = None,
     ):
         self.vendor = FakeYam()
@@ -244,6 +245,7 @@ class Rig:
             move_tuning=move_tuning,
             grasp_tuning=grasp_tuning,
             gripper_force_cap_n=gripper_force_cap_n,
+            base_pose=base_pose,
         )
         self.clock = MockClock()
         self.driver.commands._bind(ports['commands'])
@@ -1172,6 +1174,21 @@ def test_a_target_that_comes_back_from_past_the_end_of_joint_1_brings_the_arm_ba
     asked = _stream_poses(rig, poses + [poses[-1]] * 300)
     assert np.linalg.norm(YamKinematics().fk(asked[-1]).translation - poses[-1].translation) < 0.002
     assert abs(asked[-1][0]) < np.radians(5), 'joint 1 did not come back'
+
+
+def test_an_arm_far_from_the_world_origin_follows_a_streamed_pose_in_reach(caplog):
+    base = geom.Transform3D(translation=np.array([25.0, -12.0, 0.0]))
+    rig = Rig(park_after_idle_s=60.0, base_pose=base)
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = base * geom.Transform3D(start.translation + np.array([0.0, 0.05, 0.0]), start.rotation)
+        asked = _stream_poses(rig, [there] * 100)
+        assert 'not a finite 3D pose' not in caplog.text
+        reached = base * YamKinematics().fk(asked[-1])
+        assert np.linalg.norm(reached.translation - there.translation) < 0.001
+    finally:
+        rig.loop.close()
 
 
 def test_a_streamed_pose_too_far_to_take_is_refused_and_the_arm_keeps_following(rig, caplog):
