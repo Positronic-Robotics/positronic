@@ -18,6 +18,9 @@ def visible_gpus() -> list[str] | None:
             timeout=NVIDIA_SMI_TIMEOUT_SEC,
             check=True,
         )
+    except FileNotFoundError:
+        logger.info('nvidia-smi is not installed, so the server names no GPU')
+        return None
     except (OSError, subprocess.SubprocessError) as error:
         # The GPU list is optional session metadata, so a server without it still serves.
         logger.error('nvidia-smi gives no GPU list: %s', error)
