@@ -32,7 +32,9 @@ REACH_FOLLOWS = 40
 FOLLOW_STEPS = 7
 CHECK_STEPS = 4
 # The bodies that keep clear of the obstacles, with the cell size of their points: one mesh vertex in each cell, the
-# one nearest the middle of the vertices of the cell. The fingers are open, the widest they go.
+# one nearest the middle of the vertices of the cell. The fingers are open, the widest they go. The points cover the
+# vertices only: against a flat face of an obstacle that is exact, but an edge of an obstacle or a thin obstacle can
+# enter a large face of a link between its vertices, up to 34 mm on a link and 14 mm on a fingertip.
 CLEAR_BODIES = {
     'link1': 0.01,
     'link2': 0.01,

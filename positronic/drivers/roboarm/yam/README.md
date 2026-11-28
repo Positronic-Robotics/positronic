@@ -24,6 +24,11 @@ A posture that an obstacle blocks counts as a miss, so the arm turns to another 
 obstacles where one reaches the target. A turn that an obstacle stops on its straight joint path folds the arm, turns
 joint 1 and unfolds. A turn that stops again ends, and the arm reaches toward the target from where it is.
 
+The arm keeps clear by points on the vertices of its meshes. That is exact against a flat face of an obstacle, such as
+the table top or a wall. An edge of an obstacle, or a thin obstacle such as the camera stand, can enter a large face of
+a link between its vertices: up to 34 mm on a link and 14 mm on a fingertip. Keep a larger `link_clearance_m` where the
+arm works near the camera stand or an edge of a wall.
+
 The obstacles apply to each command to the chain: Cartesian and joint targets, policies and teleop, the park, the
 start move and blocking moves. A move whose target is inside an obstacle stops at the obstacle.
 
