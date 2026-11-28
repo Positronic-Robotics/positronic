@@ -1,4 +1,4 @@
-"""`positronic eval status|list|cancel|catalog`: reading back what the platform is doing, over a stub transport.
+"""`positronic eval status|list|cancel|catalog|download`: reading back what the platform did, over a stub transport.
 
 The gateway plumbing every command shares — the key, the URL, a refusal — is checked here, on the
 commands that require a key.
@@ -15,6 +15,8 @@ from platform_client.enums import ErrorCode, ReasonCode, RigShape, SubmissionSta
 from platform_client.ids import SubmissionId
 from platform_client.requests import CancelRequest
 from platform_client.responses import (
+    ArtifactEntry,
+    ArtifactListResponse,
     ArtifactRefs,
     BlockedSubmissionView,
     CancelResponse,
@@ -37,8 +39,8 @@ from pydantic import TypeAdapter
 from positronic.cli import _internal_main
 from positronic.cli.account import gateway as gateway_module
 from positronic.cli.account.gateway import CommandFailed, Fault
-from positronic.cli.conftest import AT, BASE, ID, SUBMISSION, USER, WHEN, refusal
-from positronic.cli.eval.submissions import CatalogView, cancel, catalog, list_submissions, status
+from positronic.cli.conftest import AT, BASE, ID, KEY, SUBMISSION, USER, WHEN, StubPlatform, refusal
+from positronic.cli.eval.submissions import CatalogView, cancel, catalog, download, list_submissions, status
 
 PENDING = PendingSubmissionView(id=SUBMISSION, received_at=WHEN, queued_at=WHEN, queue_position=3)
 PARTIAL = ErroredSubmissionView(
@@ -468,3 +470,186 @@ def test_the_platform_url_argument_overrides_the_environment(platform, run_comma
     run_command(list_submissions, platform_url='http://other.test')
 
     assert platform.base_url == 'http://other.test'
+
+
+STORE = 'https://store.test'
+
+
+class StubStore:
+    """The bucket that the signed URLs name. It answers each URL with the bytes, the HTTP status or the transport
+    failure of a test."""
+
+    def __init__(self):
+        self.files: dict[str, bytes | int | httpx.TransportError] = {}
+        self.seen: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.seen.append(request)
+        body = self.files[str(request.url)]
+        if isinstance(body, httpx.TransportError):
+            raise body
+        return httpx.Response(body) if isinstance(body, int) else httpx.Response(200, content=body)
+
+    def entries(self, files: dict[str, bytes | int | httpx.TransportError]) -> list[ArtifactEntry]:
+        """One listed entry for each key, each under a signed URL of its own."""
+        listed = []
+        for key, body in files.items():
+            url = f'{STORE}/{len(self.files)}?signature=s'
+            self.files[url] = body
+            listed.append(ArtifactEntry(key=key, size=len(body) if isinstance(body, bytes) else 1, url=url))
+        return listed
+
+
+@pytest.fixture
+def store(monkeypatch):
+    """A client that names no transport gets the store's. The stub platform's client names its own."""
+    stub = StubStore()
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, 'Client', lambda **kwargs: real_client(**{'transport': httpx.MockTransport(stub), **kwargs})
+    )
+    return stub
+
+
+STORED = ArtifactRefs(result='s3://bucket/run/result.json')
+ONE_EVAL = FinishedSubmissionView(id=SUBMISSION, evals=[EvalView(status=SubmissionStatus.finished, artifacts=STORED)])
+PARTS = [EvalRef('example.part_a'), EvalRef('example.part_b')]
+SEVERAL_EVALS = FinishedSubmissionView(
+    id=SUBMISSION, evals=[EvalView(eval=name, status=SubmissionStatus.finished, artifacts=STORED) for name in PARTS]
+)
+
+
+def _pages(platform: StubPlatform, *pages: list[ArtifactEntry]) -> None:
+    """`submissions.artifacts` answers `pages` in order, each with the cursor of the next."""
+    answers = [ArtifactListResponse(artifacts=page, next=page[-1].key) for page in pages]
+    answers[-1].next = None
+    platform.answer_in_turn(routes.SUBMISSIONS_ARTIFACTS, [(answer, 200) for answer in answers])
+
+
+def _artifact_requests(platform: StubPlatform) -> list[httpx.Request]:
+    return [request for request in platform.sent if request.url.path == routes.SUBMISSIONS_ARTIFACTS]
+
+
+def test_download_writes_each_file_of_every_page_under_its_key(platform, store, run_command, tmp_path, capsys):
+    first = store.entries({'attempts/1/episodes/0/image.wrist.mp4': b'video', 'policy.log': b'log'})
+    _pages(platform, first, store.entries({'result.json': b'{}'}))
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (ONE_EVAL, 200)})
+
+    run_command(download, id=ID, output_dir=str(tmp_path))
+
+    assert (tmp_path / 'attempts' / '1' / 'episodes' / '0' / 'image.wrist.mp4').read_bytes() == b'video'
+    assert (tmp_path / 'policy.log').read_bytes() == b'log'
+    assert (tmp_path / 'result.json').read_bytes() == b'{}'
+    pages = _artifact_requests(platform)
+    assert [page.url.params.get('after') for page in pages] == [None, 'policy.log']
+    assert all('eval' not in page.url.params for page in pages)
+    assert capsys.readouterr().out.splitlines() == [f'{tmp_path}: 3 downloaded, 0 already there']
+
+
+def test_download_sends_the_key_only_to_the_platform(platform, store, run_command, tmp_path):
+    _pages(platform, store.entries({'policy.log': b'log'}))
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (ONE_EVAL, 200)})
+
+    run_command(download, id=ID, output_dir=str(tmp_path))
+
+    assert [request.url.host for request in store.seen] == ['store.test']
+    assert all(KEY not in str(request.url) and KEY not in str(request.headers) for request in store.seen)
+
+
+def test_download_puts_the_files_of_each_eval_in_a_directory_of_its_own(platform, store, run_command, tmp_path):
+    _pages(platform, store.entries({'result.json': b'a'}))
+    platform.in_turn[routes.SUBMISSIONS_ARTIFACTS].append((
+        ArtifactListResponse(artifacts=store.entries({'result.json': b'b'})),
+        200,
+    ))
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (SEVERAL_EVALS, 200)})
+
+    run_command(download, id=ID, output_dir=str(tmp_path))
+
+    assert (tmp_path / 'example.part_a' / 'result.json').read_bytes() == b'a'
+    assert (tmp_path / 'example.part_b' / 'result.json').read_bytes() == b'b'
+    assert [page.url.params['eval'] for page in _artifact_requests(platform)] == PARTS
+
+
+def test_download_of_a_named_eval_writes_its_files_into_the_directory(platform, store, run_command, tmp_path):
+    _pages(platform, store.entries({'result.json': b'b'}))
+
+    run_command(download, id=ID, output_dir=str(tmp_path), eval='example.part_b')
+
+    assert (tmp_path / 'result.json').read_bytes() == b'b'
+    assert routes.SUBMISSIONS_GET not in platform.paths
+    assert platform.request_to(routes.SUBMISSIONS_ARTIFACTS).url.params['eval'] == 'example.part_b'
+
+
+def test_download_again_fetches_only_the_files_that_are_not_complete(platform, store, run_command, tmp_path, capsys):
+    result, log = store.entries({'result.json': b'{}', 'policy.log': b'the whole log'})
+    (tmp_path / 'result.json').write_bytes(b'{}')
+    (tmp_path / 'policy.log').write_bytes(b'the who')
+    _pages(platform, [result, log])
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (ONE_EVAL, 200)})
+
+    run_command(download, id=ID, output_dir=str(tmp_path))
+
+    assert [str(request.url) for request in store.seen] == [log.url]
+    assert (tmp_path / 'policy.log').read_bytes() == b'the whole log'
+    assert capsys.readouterr().out.splitlines() == [f'{tmp_path}: 1 downloaded, 1 already there']
+
+
+@pytest.mark.parametrize('key', ['../outside', 'attempts/../../outside', '/outside'])
+def test_download_refuses_a_key_that_leaves_the_directory(platform, store, run_command, tmp_path, key):
+    _pages(platform, store.entries({key: b'x'}))
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (ONE_EVAL, 200)})
+
+    with pytest.raises(CommandFailed, match='outside the run') as caught:
+        run_command(download, id=ID, output_dir=str(tmp_path / 'run'))
+
+    assert caught.value.fault is Fault.PLATFORM
+    assert store.seen == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_refusal_by_the_store_names_the_file_and_not_its_url(platform, store, run_command, tmp_path):
+    _pages(platform, store.entries({'policy.log': 403}))
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (ONE_EVAL, 200)})
+
+    with pytest.raises(CommandFailed) as caught:
+        run_command(download, id=ID, output_dir=str(tmp_path))
+
+    assert str(caught.value) == 'policy.log: the store answered HTTP 403; run the command again for new links'
+    assert caught.value.fault is Fault.PLATFORM
+    assert not (tmp_path / 'policy.log').exists()
+
+
+def test_a_store_that_does_not_answer_names_the_file_and_not_its_url(platform, store, run_command, tmp_path):
+    _pages(platform, store.entries({'policy.log': httpx.ConnectError('refused')}))
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (ONE_EVAL, 200)})
+
+    with pytest.raises(CommandFailed) as caught:
+        run_command(download, id=ID, output_dir=str(tmp_path))
+
+    assert str(caught.value) == 'policy.log: the store did not answer: ConnectError'
+    assert caught.value.fault is Fault.PLATFORM
+
+
+def test_a_file_shorter_than_its_listed_size_is_not_kept(platform, store, run_command, tmp_path):
+    url = f'{STORE}/cut'
+    store.files[url] = b'cut'
+    _pages(platform, [ArtifactEntry(key='policy.log', size=10, url=url)])
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (ONE_EVAL, 200)})
+
+    with pytest.raises(CommandFailed, match='policy.log: the store sent 3 of 10 bytes') as caught:
+        run_command(download, id=ID, output_dir=str(tmp_path))
+
+    assert caught.value.fault is Fault.PLATFORM
+    assert not (tmp_path / 'policy.log').exists()
+
+
+def test_download_of_a_run_that_has_not_finished_reports_the_refusal(platform, store, run_command, tmp_path):
+    not_finished = (refusal(ErrorCode.bad_request, 'submission is running, not finished'), 400)
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (ONE_EVAL, 200), routes.SUBMISSIONS_ARTIFACTS: not_finished})
+
+    with pytest.raises(CommandFailed, match='not finished') as caught:
+        run_command(download, id=ID, output_dir=str(tmp_path))
+
+    assert caught.value.fault is Fault.CALLER
+    assert store.seen == []

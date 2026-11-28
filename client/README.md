@@ -452,9 +452,11 @@ uv run positronic eval status --id=<hex id>
 uv run positronic eval list
 uv run positronic eval cancel --id=<hex id>
 uv run positronic eval catalog
+uv run positronic eval download --id=<hex id> --output_dir=<dir>
 ```
 
 `positronic/cli/examples/` runs the whole flow end to end.
+`eval download` downloads each file of a finished run ([usage](../positronic/cli/eval/download.md)).
 
 A command that fails exits with a status that tells whose fault the failure is:
 

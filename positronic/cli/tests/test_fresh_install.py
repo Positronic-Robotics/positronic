@@ -104,6 +104,8 @@ ANSWERS: dict[str, object] = {
         ]
     },
     routes.SUBMISSIONS_CANCEL: {'status': 'cancelled', 'refunded': True},
+    # An empty listing, so `eval download` writes nothing into the checkout.
+    routes.SUBMISSIONS_ARTIFACTS: {'artifacts': []},
     routes.LEADERBOARDS_GET: {
         'leaderboard': 'fake.smoke',
         'title': 'Fake smoke',
@@ -251,6 +253,7 @@ DOCUMENTED_COMMANDS = {
     'eval-list': ['uv', 'run', 'positronic', 'eval', 'list'],
     'eval-cancel': ['uv', 'run', 'positronic', 'eval', 'cancel', f'--id={SUBMISSION}'],
     'eval-catalog': ['uv', 'run', 'positronic', 'eval', 'catalog'],
+    'eval-download': ['uv', 'run', 'positronic', 'eval', 'download', f'--id={SUBMISSION}', '--output_dir=downloaded'],
     'walkthrough': [
         'uv',
         'run',

@@ -1,10 +1,12 @@
-"""`positronic eval status|list|cancel|catalog` — what the runs you sent to the platform are doing."""
+"""`positronic eval status|list|cancel|catalog|download` — what the runs you sent to the platform are doing."""
 
 import sys
+from pathlib import Path, PurePosixPath
 
 import configuronic as cfn
+import httpx
 from platform_client.catalog import EvalListResponse, TaskListResponse, TaskSummary
-from platform_client.client import PlatformClient
+from platform_client.client import DEFAULT_TIMEOUT_S, PlatformClient
 from platform_client.enums import ErrorCode
 from platform_client.errors import PlatformError
 from platform_client.ids import SubmissionId
@@ -14,12 +16,14 @@ from platform_client.responses import (
     EVALS_FIELD,
     ID_FIELD,
     STATUS_FIELD,
+    ArtifactEntry,
     SubmissionListResponse,
     SubmissionListRow,
     SubmissionView,
 )
+from positronic_evals.evals import EvalRef
 
-from positronic.cli.account.gateway import gateway, parse_id, refusing_bad_input
+from positronic.cli.account.gateway import CommandFailed, Fault, gateway, parse_id, refusing_bad_input
 
 # What `status` prints on its header line, so the body below it does not repeat them. Field names
 # rather than literals, so a model rename cannot leave this excluding a field that no longer exists.
@@ -117,3 +121,94 @@ def catalog(platform_url: str | None = None, json: bool = False):
     print(evals.model_dump_json(indent=2))
     if tasks is not None:
         print(tasks.model_dump_json(indent=2))
+
+
+def _local_path(directory: Path, key: str) -> Path:
+    """Where the file that `key` names goes under `directory`."""
+    path = PurePosixPath(key)
+    if path.is_absolute() or '..' in path.parts:
+        raise CommandFailed(f'the platform named a file outside the run: {key!r}', Fault.PLATFORM)
+    return directory.joinpath(*path.parts)
+
+
+def _stream(files: httpx.Client, entry: ArtifactEntry, partial: Path) -> None:
+    """Write the body that the signed URL of `entry` answers to `partial`. No message names the URL: it is a
+    credential for its file."""
+    with files.stream('GET', entry.url) as response:
+        if response.is_error:
+            raise CommandFailed(
+                f'{entry.key}: the store answered HTTP {response.status_code}; run the command again for new links',
+                Fault.PLATFORM,
+            )
+        with partial.open('wb') as out:
+            for chunk in response.iter_bytes():
+                out.write(chunk)
+
+
+def _fetch(files: httpx.Client, entry: ArtifactEntry, target: Path) -> bool:
+    """Write the file of `entry` to `target`. False where `target` already holds a file of the listed size."""
+    if target.is_file() and target.stat().st_size == entry.size:
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # A file that stops part way stays under this name, so a later run does not take it as complete.
+    partial = target.with_name(f'{target.name}.part')
+    try:
+        _stream(files, entry, partial)
+    except httpx.TransportError as exc:
+        raise CommandFailed(f'{entry.key}: the store did not answer: {type(exc).__name__}', Fault.PLATFORM) from exc
+    got = partial.stat().st_size
+    if got != entry.size:
+        raise CommandFailed(f'{entry.key}: the store sent {got} of {entry.size} bytes', Fault.PLATFORM)
+    partial.replace(target)
+    return True
+
+
+def _download_eval(
+    client: PlatformClient, files: httpx.Client, run: SubmissionId, eval: EvalRef | None, directory: Path
+) -> None:
+    """Every page of `list_artifacts` for one eval of `run`, each file written under `directory`.
+
+    A page is fetched only when the files of the page before it are written: its signed URLs expire.
+    """
+    fetched = kept = 0
+    cursor: str | None = None
+    while True:
+        page = client.list_artifacts(run, eval=eval, after=cursor)
+        for entry in page.artifacts:
+            if _fetch(files, entry, _local_path(directory, entry.key)):
+                fetched += 1
+            else:
+                kept += 1
+        if page.next is None:
+            break
+        cursor = page.next
+    print(f'{directory}: {fetched} downloaded, {kept} already there')
+
+
+def _evals_to_download(
+    client: PlatformClient, run: SubmissionId, eval: EvalRef | None, root: Path
+) -> list[tuple[EvalRef | None, Path]]:
+    """Each eval to download, and its directory. A submission of several evals gives each eval a directory."""
+    if eval is not None:
+        return [(eval, root)]
+    evals = client.get_submission(run).evals
+    if len(evals) == 1:
+        return [(None, root)]
+    # A submission of several evals names each of them.
+    return [(entry.eval, root / str(entry.eval)) for entry in evals]
+
+
+@cfn.config()
+def download(id: str, output_dir: str, eval: str | None = None, platform_url: str | None = None):
+    """Download each file that a finished run stored into `output_dir`, at the path of its key.
+
+    A submission of several evals puts the files of each eval in `output_dir/<eval>`. `--eval` downloads the
+    files of one eval into `output_dir`. A file that is already there with its listed size is not downloaded again.
+    """
+    run = parse_id(id, SubmissionId)
+    with refusing_bad_input():
+        named = None if eval is None else EvalRef(eval)
+    root = Path(output_dir).expanduser()
+    with gateway(platform_url) as client, httpx.Client(timeout=DEFAULT_TIMEOUT_S) as files:
+        for each, directory in _evals_to_download(client, run, named, root):
+            _download_eval(client, files, run, each, directory)
