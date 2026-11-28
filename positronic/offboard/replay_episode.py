@@ -36,7 +36,7 @@ from positronic.drivers.recording import HARNESS_WORLD
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import EEFrame
 from positronic.eval import keys as eval_keys
-from positronic.policy import Policy, PolicyCommandError
+from positronic.policy import Policy
 from positronic.policy.base import Answer, PolicyRun, QueueFull, Step
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.harness import (
@@ -50,6 +50,7 @@ from positronic.policy.harness import (
 TIMELINES = (HARNESS_WORLD, RECEIVED_WORLD, RECORDED_TIME)
 """The timelines to play an episode on, in order of preference. An older recording carries only the later ones."""
 WAIT_SEC = 0.1
+NOT_RECORDED = '(the episode records no command on this channel)'
 
 P = ParamSpec('P')
 T = TypeVar('T')
@@ -64,7 +65,7 @@ class _Rig:
     recorded: list[str]
     """The recorded commands to print beside the policy's."""
     channels: frozenset[str]
-    """The command channels the episode records, which a step may name."""
+    """The command channels the episode records. A command on another channel prints with ``NOT_RECORDED``."""
     stated_poses: frozenset[str]
     """The pose signals whose frame the policy states. A pose command names only their channels."""
 
@@ -130,7 +131,8 @@ class _Recording:
 
         As the harness does, start the tick of ``runtime`` at the time of the oldest camera frame sent.
         Return ``None`` when the policy ends the run. Raise as the harness does: ``ValueError`` for a run that returns
-        another value than a ``PolicyEnd``, and ``PolicyCommandError`` for a step that the harness refuses.
+        another value than a ``PolicyEnd``, and ``PolicyCommandError`` for a pose command whose frame the policy does
+        not state.
         """
         samples = self.samples(rig.sent, time_ns)
         runtime.start_tick(
@@ -147,14 +149,10 @@ class _Recording:
             self.say(time_ns, f'the policy ended the run: {policy_end(end)}')
             return None
         assert step is not None, 'a policy must yield a Step for each observation'
-        if unknown := sorted(step.commands.keys() - rig.channels):
-            raise PolicyCommandError(
-                f'The step names {unknown}, and the episode records commands only on {sorted(rig.channels)}'
-            )
         refuse_unstated_pose_commands(step.commands, rig.stated_poses)
         if step.commands:
             for name, value in step.commands.items():
-                self.say(time_ns, f'{name} = {value}')
+                self.say(time_ns, f'{name} = {value}' if name in rig.channels else f'{name} = {value}  {NOT_RECORDED}')
             for name, value in self.at(rig.recorded, time_ns).items():
                 self.say(time_ns, f'recorded {name} = {value}')
         return step
@@ -203,6 +201,30 @@ def _wait_for_answers(runtime: Executor) -> int:
     return len(result.completed)
 
 
+def _play_steps(
+    recording: _Recording, runtime: _LimitedExecutor, run: PolicyRun, rig: _Rig, now: list[int], stop_ns: int
+) -> int:
+    """Step ``run`` on the clock ``now`` until ``stop_ns``, the end of the run or the call limit, and return the calls
+    answered."""
+    answered = 0
+    while now[0] <= stop_ns:
+        called_ns = time.monotonic_ns()
+        try:
+            step = recording.step(runtime, run, rig, now[0])
+        except QueueFull:
+            if not runtime.refused:
+                raise
+            break
+        if step is None or runtime.refused:
+            break
+        if completed := _wait_for_answers(runtime):
+            answered += completed
+            recording.say(now[0], f'call {answered} answered in {(time.monotonic_ns() - called_ns) / 1e6:.0f} ms')
+            continue
+        now[0] = next_wake_ns(now[0], step.resume_at_ns)
+    return answered
+
+
 def play(
     ep: Episode,
     policy: Policy,
@@ -214,10 +236,13 @@ def play(
     """Play ``ep`` from ``start_sec`` to ``end_sec`` to ``policy``, write each line to ``out``, and return the calls.
 
     Each observation keeps its last value until the last observation of the episode, as on a rig. The client submits
-    not more than ``calls`` calls, and the play stops when the client asks for one more. Raise as the harness does:
-    ``ValueError`` for a policy that states a pose frame the rig does not report or a run that returns another value
-    than a ``PolicyEnd``, and ``PolicyCommandError`` for a step it refuses.
+    not more than ``calls`` calls, and the play stops when the client asks for one more, also as the policy starts.
+    Raise ``ValueError`` for a negative ``calls``. Raise as the harness does: ``ValueError`` for a policy that states a
+    pose frame the rig does not report or a run that returns another value than a ``PolicyEnd``, and
+    ``PolicyCommandError`` for a pose command whose frame the policy does not state.
     """
+    if calls is not None and calls < 0:
+        raise ValueError(f'calls must be 0 or more, not {calls}')
     observed = [name for name in ep.signals if keys.is_observation(name)]
     timeline = next((t for t in TIMELINES if all(t in ep.signals[name].timelines for name in observed)), None)
     if not observed or timeline is None:
@@ -231,24 +256,14 @@ def play(
 
     runtime = _LimitedExecutor(lambda: now[0], calls)
     answered = 0
-    with _started(runtime, policy) as run:
-        rig = _Rig.of(ep, timeline, observed, policy_frames(policy, runtime))
-        out(f'Observations sent: {rig.sent}')
-        while now[0] <= stop_ns:
-            called_ns = time.monotonic_ns()
-            try:
-                step = recording.step(runtime, run, rig, now[0])
-            except QueueFull:
-                if not runtime.refused:
-                    raise
-                break
-            if step is None or runtime.refused:
-                break
-            if completed := _wait_for_answers(runtime):
-                answered += completed
-                recording.say(now[0], f'call {answered} answered in {(time.monotonic_ns() - called_ns) / 1e6:.0f} ms')
-                continue
-            now[0] = next_wake_ns(now[0], step.resume_at_ns)
+    try:
+        with _started(runtime, policy) as run:
+            rig = _Rig.of(ep, timeline, observed, policy_frames(policy, runtime))
+            out(f'Observations sent: {rig.sent}')
+            answered = _play_steps(recording, runtime, run, rig, now, stop_ns)
+    except QueueFull:
+        if not runtime.refused:
+            raise
     out(f'{answered} calls answered')
     return answered
 

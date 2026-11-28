@@ -482,8 +482,12 @@ Observations sent: ['grip', 'image.exterior', 'image.exterior_2', 'image.wrist',
   ([State the end-effector frame](../../docs/connect-your-model.md#state-the-end-effector-frame)).
 - Each observation comes from the recording, whatever the server commands.
 - The recorded commands are the commands of π0.5. Compare the type, the size and the range of your commands with them.
-- A step that names a channel the episode records no command on, or a pose command whose frame the server does not
-  state, stops the play with a `PolicyCommandError`. A rig refuses the same step.
+- A command on a channel that the episode records no command on prints with the mark
+  `(the episode records no command on this channel)`. The tool does not refuse it, because a rig can take a channel
+  that the recorded policy did not use.
+- A pose command whose frame the server does not state stops the play with a `PolicyCommandError`. A rig refuses the
+  same step.
+- `--calls` is the most calls that the client sends. The play stops when the client asks for one more call.
 
 ### Replay to a remote server
 

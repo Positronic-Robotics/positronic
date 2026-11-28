@@ -15,7 +15,7 @@ from positronic.drivers.recording import HARNESS_WORLD
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.eval import keys as eval_keys
-from positronic.offboard.replay_episode import play
+from positronic.offboard.replay_episode import NOT_RECORDED, play
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Policy, PolicyCommandError, RemotePolicy
 from positronic.policy.base import Answer, Obs, PolicyEnd, PolicyRun, QueueFull, Runtime, Step
@@ -87,16 +87,14 @@ def test_one_call_gets_the_recorded_observation_at_its_start_and_plays_its_chunk
     assert any(line.startswith('   1.000 s  recorded robot_command.joints = ') for line in lines)
 
 
-def test_an_answer_with_a_field_a_rig_does_not_take_raises(start_server):
-    with pytest.raises(PolicyCommandError, match='unknown'):
-        play(_episode(), _served(start_server, _Hold(extra={'unknown': 1})), calls=1, out=lambda _: None)
+@pytest.mark.parametrize('channel', ['unknown', keys.arm_channel(keys.TARGET_GRIP, keys.LEFT_ARM)])
+def test_a_command_on_a_channel_the_episode_does_not_record_prints_with_a_mark(start_server, channel):
+    lines: list[str] = []
 
+    assert play(_episode(), _served(start_server, _Hold(extra={channel: 1.0})), calls=1, out=lines.append) == 1
 
-def test_an_answer_on_a_channel_the_episode_does_not_record_raises(start_server):
-    grip_of_left_arm = keys.arm_channel(keys.TARGET_GRIP, keys.LEFT_ARM)
-
-    with pytest.raises(PolicyCommandError, match=grip_of_left_arm):
-        play(_episode(), _served(start_server, _Hold(extra={grip_of_left_arm: 1.0})), calls=1, out=lambda _: None)
+    assert sum(line.endswith(f' s  {channel} = 1.0  {NOT_RECORDED}') for line in lines) == CHUNK
+    assert sum(line.endswith(f' s  {keys.TARGET_GRIP} = 1.0') for line in lines) == CHUNK
 
 
 class _Local(Policy):
@@ -216,6 +214,39 @@ def test_a_policy_that_raises_on_a_refused_call_stops_the_play():
     assert play(_episode(), policy, calls=1, out=lambda _: None) == 1
 
     assert policy.submitted == 1
+
+
+class _SubmitsAsItStarts(Policy):
+    """A policy that submits ``calls`` calls as it starts, before its first observation, and skips no refused call."""
+
+    def __init__(self, calls: int):
+        self.submitted = 0
+        self._calls = calls
+
+    def meta(self) -> dict[str, Any]:
+        return {}
+
+    def run(self, runtime: Runtime) -> PolicyRun:
+        for _ in range(self._calls):
+            runtime.submit(lambda: None)
+            self.submitted += 1
+        yield
+        while True:
+            yield Step({}, runtime.time_ns + round(1e9 / FPS))
+
+
+@pytest.mark.parametrize('calls', [0, 1])
+def test_a_policy_that_submits_past_the_call_limit_as_it_starts_stops_the_play(calls):
+    policy = _SubmitsAsItStarts(calls + 1)
+
+    assert play(_episode(), policy, calls=calls, out=lambda _: None) == 0
+
+    assert policy.submitted == calls
+
+
+def test_a_negative_call_limit_raises():
+    with pytest.raises(ValueError, match='calls'):
+        play(_episode(), _SubmitsAsItStarts(0), calls=-1, out=lambda _: None)
 
 
 class _FailsToStart(Policy):
