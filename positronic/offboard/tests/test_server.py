@@ -18,8 +18,8 @@ from unittest.mock import MagicMock, patch
 import configuronic as cfn
 import pytest
 from platform_client.policy_container import AUTH_TOKEN_ENV
+from positronic_model_server import gpu, protocol, server_wire, websocket_wire
 from positronic_model_server import keys as offboard_keys
-from positronic_model_server import protocol, server_wire, websocket_wire
 from positronic_model_server.spec import ARGS, SEQ
 from positronic_wire import registry, wire
 from positronic_wire import websocket as client_websocket
@@ -340,6 +340,7 @@ def test_the_handshake_names_each_card_that_the_server_sees(start_server, make_m
     )
     nvidia_smi.chmod(0o755)
     monkeypatch.setenv('PATH', f'{tmp_path}{os.pathsep}{os.environ["PATH"]}')
+    monkeypatch.delenv(gpu.CUDA_VISIBLE_DEVICES, raising=False)
     host, port, *_ = start_server(make_mock_model([], {}), PolicyDeployment(ChunkedSchedule(fps=10)))
     client = InferenceClient(
         client_websocket.WebsocketClientWire(), wire.HostPortAddress(host, port, wire.SESSION_PATH, '')
