@@ -240,7 +240,9 @@ class TestButtonMap:
 
 @pytest.fixture
 def service(socket_path):
-    with TeleopService(ServedUnixSocket(socket_path), ready_limit=2.0, silence_limit=0.1, hold_sec=HOLD_SEC) as served:
+    # No step of a test comes near this silence limit, so a loaded host turns no control off. A test of a silence makes
+    # the limit short with `_go_silent`.
+    with TeleopService(ServedUnixSocket(socket_path), ready_limit=2.0, silence_limit=60.0, hold_sec=HOLD_SEC) as served:
         yield served
 
 
@@ -530,6 +532,12 @@ def _press_a(service: TeleopService, connection) -> None:
     connection.frame(FRAME_REQUEST)
 
 
+def _go_silent(service: TeleopService) -> None:
+    """Make the silence limit of ``service`` short, and send no sample for longer than it."""
+    service.silence_limit = 0.1
+    time.sleep(service.silence_limit + 0.05)
+
+
 def _ready_in_umi_mode(service: TeleopService, connection) -> None:
     connection.close()
 
@@ -547,7 +555,7 @@ def _control_off_with_a(service: TeleopService, connection) -> None:
 
 def _control_off_in_a_silence(service: TeleopService, connection) -> None:
     _press_a(service, connection)
-    time.sleep(service.silence_limit + 0.05)
+    _go_silent(service)
     connection.frame(FRAME_REQUEST)
     connection.close()
 
@@ -616,7 +624,7 @@ def test_a_silence_in_umi_mode_leaves_control_on_and_logs_no_change_of_control(
     connection = _readied_connection(service, socket_path, connect, session_query(operator_position=None))
     _take(service, _buttons())
     connection.frame(FRAME_REQUEST)
-    time.sleep(service.silence_limit + 0.05)
+    _go_silent(service)
     connection.frame(FRAME_REQUEST)
     assert service.state().control
     assert Badge('Control on (A: off)', TeleopService.CONTROL_ON_COLOUR) in service.view_text().lines
@@ -798,8 +806,7 @@ def test_the_service_shows_the_camera_image_of_the_run(service, socket_path, run
 def test_the_client_sends_the_cameras_that_the_session_names(service, socket_path, runtime):
     obs = {**OBS, keys.WRIST_IMAGE: np.zeros((24, 32, 3), dtype=np.uint8)}
     with _Headset(service) as headset:
-        _press_ready_when_asked(service, headset, b=1.0)
-        run = runtime.start(_policy(socket_path, cameras=[keys.WRIST_IMAGE]))
+        run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.WRIST_IMAGE])
         deadline = time.monotonic() + 5
         while service.state().cameras != (keys.WRIST_IMAGE,):
             assert time.monotonic() < deadline, 'the service got no camera image'
@@ -810,9 +817,10 @@ def test_the_client_sends_the_cameras_that_the_session_names(service, socket_pat
 
 def test_a_cancel_fails_the_run_before_its_first_step(service, socket_path, runtime):
     with _Headset(service) as headset:
-        _press_ready_when_asked(service, headset, stick=1.0)
+        pressing = _press_ready_when_asked(service, headset, stick=1.0)
         with pytest.raises(RuntimeError, match='cancelled the trial'):
             runtime.start(_policy(socket_path))
+        pressing.join()
     _until_cleared(service)
 
 

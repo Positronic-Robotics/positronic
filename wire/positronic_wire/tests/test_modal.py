@@ -8,6 +8,7 @@ import socket
 import ssl
 import threading
 import time
+import types
 from collections.abc import Iterator, Mapping
 from http import HTTPStatus
 from unittest.mock import patch
@@ -132,6 +133,19 @@ def inner() -> FakeWire:
     return FakeWire()
 
 
+@pytest.fixture
+def slept(monkeypatch) -> list[float]:
+    """The seconds of each sleep of ``modal``. Each sleep returns at once.
+
+    It replaces the ``time`` name of ``modal``, not ``time.sleep``: each thread that sleeps, such as one that an
+    earlier test left running, would otherwise add its sleeps."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        modal, 'time', types.SimpleNamespace(monotonic=time.monotonic, time=time.time, sleep=sleeps.append)
+    )
+    return sleeps
+
+
 def _wire(inner: wire.ClientWire[wire.HostPortAddress]) -> modal.ModalClientWire:
     """A wire whose sessions end with the test, while the fake edge answers, and not at the process exit."""
     client_wire = modal.ModalClientWire(inner)
@@ -209,11 +223,9 @@ def test_a_dial_raises_cold_while_the_start_waits_and_the_next_dial_continues_th
     assert inner.dialled == ['token-1']
 
 
+@pytest.mark.usefixtures('slept')
 @pytest.mark.parametrize('status', [HTTPStatus.GATEWAY_TIMEOUT, HTTPStatus.TOO_MANY_REQUESTS])
-def test_a_start_the_edge_answers_with_a_5xx_or_a_429_continues_under_the_same_key(
-    modal_wire, edge, monkeypatch, status
-):
-    monkeypatch.setattr('positronic_wire.modal.time.sleep', lambda seconds: None)
+def test_a_start_the_edge_answers_with_a_5xx_or_a_429_continues_under_the_same_key(modal_wire, edge, status):
     edge.refuse = [status]
 
     modal_wire.dial(_ADDRESS, _CREDENTIALS, 5.0)
@@ -225,10 +237,8 @@ def test_a_start_the_edge_answers_with_a_5xx_or_a_429_continues_under_the_same_k
 
 @pytest.mark.parametrize('status', [HTTPStatus.SERVICE_UNAVAILABLE, HTTPStatus.TOO_MANY_REQUESTS])
 def test_a_start_the_edge_refuses_at_once_pauses_twice_as_long_after_each_refusal_up_to_30_seconds(
-    modal_wire, edge, monkeypatch, status
+    modal_wire, edge, slept, status
 ):
-    slept: list[float] = []
-    monkeypatch.setattr('positronic_wire.modal.time.sleep', slept.append)
     edge.refuse = [status] * 7
 
     modal_wire.dial(_ADDRESS, _CREDENTIALS, 5.0)
@@ -479,8 +489,8 @@ def test_a_probe_is_unsupported_and_starts_no_session(modal_wire, edge):
     assert edge.starts == []
 
 
-def test_a_start_the_edge_drops_before_its_answer_continues_under_the_same_key(modal_wire, edge, monkeypatch):
-    monkeypatch.setattr('positronic_wire.modal.time.sleep', lambda seconds: None)
+@pytest.mark.usefixtures('slept')
+def test_a_start_the_edge_drops_before_its_answer_continues_under_the_same_key(modal_wire, edge):
     answer = edge.post
 
     def drop_first(
