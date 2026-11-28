@@ -56,6 +56,8 @@ class _Endpoint:
     root: wire.HostPortAddress
     # The credentials every start and terminate on this endpoint carries; a request in a session carries a token.
     headers: Mapping[str, str] | None
+    # The wire's key for this endpoint: the root and the credentials.
+    key: tuple[wire.HostPortAddress, frozenset[tuple[str, str]]]
     # The sessions that open connections hold, oldest first.
     held: dict[str, None] = dataclasses.field(default_factory=dict)
     # A session that no connection holds. The next dial takes it.
@@ -270,10 +272,11 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
         """The sessions on ``address``'s server under the credentials ``headers``, kept while the call runs."""
         root = address.at_root()
         key = self._key(root, headers)
+        own_headers = dict(headers) if headers else None
         with self._changed:
             endpoint = self._endpoints.get(key)
             if endpoint is None:
-                endpoint = _Endpoint(root, dict(headers) if headers else None)
+                endpoint = _Endpoint(root, own_headers, key)
                 self._endpoints[key] = endpoint
             endpoint.calls += 1
         try:
@@ -285,9 +288,8 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
 
     def _forget_if_idle(self, endpoint: _Endpoint) -> None:
         """Drop ``endpoint`` and its credentials where nothing can use them. The caller holds the lock."""
-        key = self._key(endpoint.root, endpoint.headers)
-        if endpoint.idle and self._endpoints.get(key) is endpoint:
-            del self._endpoints[key]
+        if endpoint.idle and self._endpoints.get(endpoint.key) is endpoint:
+            del self._endpoints[endpoint.key]
 
     def _dial_on(
         self,
