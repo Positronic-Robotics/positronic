@@ -1046,9 +1046,28 @@ def _around_the_base(degrees: np.ndarray) -> list[geom.Transform3D]:
     return poses
 
 
+def test_a_turn_whose_goal_the_ik_cannot_find_again_part_way_reaches_a_still_target_and_rests(caplog):
+    kinematics = YamKinematics()
+    # From these joints the IK of the target finds no answer part way through the turn
+    start = np.array([2.9638, 3.4505, 2.9299, 1.4164, 1.3462, 0.3428])
+    target = kinematics.fk(np.array([2.0277, 0.15, 2.9832, 1.1356, 1.4208, 0.7733]))
+    rig = Rig(park_after_idle_s=1e9)
+    try:
+        rig.ready()
+        for _ in range(600):
+            rig.commands.push(command.JointPosition(start))
+            rig.tick()
+        asked = _stream_poses(rig, [target] * 1000)
+        pos, _ = kinematics.miss(target, asked[-1])
+        assert pos < 0.002, 'the arm did not reach the target'
+        assert caplog.text.count('turning the joints') == 1, 'the arm turned more than once'
+    finally:
+        rig.loop.close()
+
+
 def test_a_cartesian_stream_past_the_end_of_joint_1_turns_the_arm_around_to_reach_the_target(rig, caplog):
     rig.ready()
-    poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base([-230.0])[-1]] * 300
+    poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base(np.array([-230.0]))[-1]] * 300
     asked = _stream_poses(rig, poses)
     reached = YamKinematics().fk(asked[-1])
     assert np.linalg.norm(reached.translation - poses[-1].translation) < 0.002

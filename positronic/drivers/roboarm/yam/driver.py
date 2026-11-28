@@ -587,9 +587,9 @@ class _Arm(DriverRun[command.CommandType]):
         )
         sent = cast(np.ndarray, self._sent_joints)
         answer = self._kin.ik(target, sent, *self._joint_range)
-        if answer is None or self._cost(target, back, sent) <= self._cost(target, answer, sent):
-            return back
-        return answer
+        if answer is None:  # the IK from the joints part way through the turn can miss the answer the turn goes to
+            answer = cast(np.ndarray, self._turning_to)
+        return back if self._cost(target, back, sent) <= self._cost(target, answer, sent) else answer
 
     def _cost(self, target: geom.Transform3D, q: np.ndarray, sent: np.ndarray) -> float:
         """The cost of the posture ``q`` for the arm-base ``target`` from the joints ``sent``."""
@@ -609,6 +609,7 @@ class _Arm(DriverRun[command.CommandType]):
         solution = self._kin.ik(target, q, *self._joint_range)
         if solution is not None:
             return solution
+        # rules-allow: swallowed-error — a pose out of reach goes as near as it can; the warning names the miss
         nearest = self._kin.reach(target, q, *self._joint_range)
         pos, rot = self._kin.miss(target, nearest)
         off = f'{pos * 1000:.0f} mm and {np.degrees(rot):.0f}° off'
@@ -616,7 +617,7 @@ class _Arm(DriverRun[command.CommandType]):
         return nearest
 
     def to_joints(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
-        """Convert a command to joint targets; reject unsupported modes and unreachable poses."""
+        """Convert a command to joint targets; reject unsupported modes. A pose out of reach gives its nearest pose."""
         # TODO: accept the modes the arm can run instead of leaving them to what a command omits. Its
         # joints are position-servoed, so `PositionControl` names the rule already running.
         command.require_native_mode(cmd, 'YAM')
