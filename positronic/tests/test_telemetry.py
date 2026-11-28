@@ -8,6 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import psutil
 import pynvml
@@ -121,7 +122,7 @@ def test_scoped_spans_nest_without_an_episode_anchor(tmp_path):
 
 def test_timing_sink_without_exporter_reports_failures_and_restores_scope(monkeypatch):
     now = 0
-    monkeypatch.setattr(telemetry.time, 'time_ns', lambda: now)
+    monkeypatch.setattr(telemetry, 'time', SimpleNamespace(time_ns=lambda: now))
     timings = []
     with telemetry.timings_to(lambda *args: timings.append(args)):
         with pytest.raises(ValueError, match='failed'):

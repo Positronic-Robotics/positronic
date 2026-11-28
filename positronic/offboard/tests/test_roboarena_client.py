@@ -11,6 +11,7 @@ from websockets.exceptions import ConnectionClosedError
 
 from positronic.offboard import roboarena
 from positronic.offboard.client import ConnectRetries
+from positronic.offboard.tests.conftest import FakeClock
 
 
 def _client(connection) -> roboarena.RoboarenaClient:
@@ -306,16 +307,14 @@ def test_a_backend_not_up_yet_stays_not_ready_past_the_forbidden_attempts(refusa
             assert client.probe() is refusal
 
 
-def _probes_at(client: roboarena.RoboarenaClient, *answers: tuple[float, wire.Refusal | None]) -> list:
+def _probes_at(
+    clock: FakeClock, client: roboarena.RoboarenaClient, *answers: tuple[float, wire.Refusal | None]
+) -> list:
     """Probe `client` once at each instant, with the wire answering as given. Returns each probe's result."""
-    clock = [0.0]
     results = []
-    with (
-        patch('positronic.offboard.client.time.monotonic', side_effect=lambda: clock[0]),
-        patch.object(client, '_wire') as client_wire,
-    ):
+    with patch.object(client, '_wire') as client_wire:
         for now, answer in answers:
-            clock[0], client_wire.probe.return_value = now, answer
+            clock.now, client_wire.probe.return_value = now, answer
             try:
                 results.append(client.probe())
             except wire.ConnectRefused as e:
@@ -323,20 +322,21 @@ def _probes_at(client: roboarena.RoboarenaClient, *answers: tuple[float, wire.Re
     return results
 
 
-def test_readiness_raises_an_unresolved_host_at_the_limit_the_client_was_given():
+def test_readiness_raises_an_unresolved_host_at_the_limit_the_client_was_given(fake_clock):
     client = roboarena.RoboarenaClient('a-partner-host', 8000, unresolved_host_deadline=60.0)
 
-    *waiting, surfaced = _probes_at(client, *[(at, wire.Refusal.UNRESOLVED) for at in (0.0, 59.0, 60.0)])
+    *waiting, surfaced = _probes_at(fake_clock, client, *[(at, wire.Refusal.UNRESOLVED) for at in (0.0, 59.0, 60.0)])
 
     assert waiting == [wire.Refusal.UNRESOLVED] * 2
     assert isinstance(surfaced, wire.ConnectRefused) and surfaced.refusal is wire.Refusal.UNRESOLVED
 
 
-def test_a_server_that_answers_ends_the_run_of_unresolved_probes():
+def test_a_server_that_answers_ends_the_run_of_unresolved_probes(fake_clock):
     """The name resolves at 200 s and stops resolving at 250 s: the limit counts from 250 s, not from 0 s."""
     client = roboarena.RoboarenaClient('a-partner-host', 8000)
 
     results = _probes_at(
+        fake_clock,
         client,
         (0.0, wire.Refusal.UNRESOLVED),
         (200.0, None),
@@ -349,10 +349,10 @@ def test_a_server_that_answers_ends_the_run_of_unresolved_probes():
     assert isinstance(results[4], wire.ConnectRefused)
 
 
-def test_a_server_that_answers_gives_the_next_forbidden_refusals_their_full_attempts():
+def test_a_server_that_answers_gives_the_next_forbidden_refusals_their_full_attempts(fake_clock):
     client = roboarena.RoboarenaClient('a-partner-host', 8000)
     forbidden = [(0.0, wire.Refusal.FORBIDDEN)] * (ConnectRetries.MAX_FORBIDDEN_ATTEMPTS - 1)
 
-    results = _probes_at(client, *forbidden, (0.0, None), *forbidden)
+    results = _probes_at(fake_clock, client, *forbidden, (0.0, None), *forbidden)
 
     assert not any(isinstance(result, wire.ConnectRefused) for result in results)
