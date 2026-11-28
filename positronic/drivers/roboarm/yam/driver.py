@@ -346,9 +346,6 @@ class _Arm(DriverRun[command.CommandType]):
     _STREAM_REACH_FOLLOWS = 8
     # `_kept_clear` adds the pairs that a step breaks this many times, then scales the step toward rest
     _CLEAR_ROUNDS = 3
-    # A folded turn folds the arm to joints 2 to 6 of _TUCK, which keep every point of the arm within 0.21 m of the
-    # axis of joint 1
-    _TUCK = np.array([1.4, 2.4, 0.0, 0.0, 0.0])
     # A turn that comes no nearer than this to its next joints in `turn_after_s` stalls. The same turn, to within
     # _FAILED_TURN_RAD, does not start again for a target within _FAILED_TURN_M of the one it stalled for.
     _STALLED_RAD = 0.01
@@ -549,7 +546,7 @@ class _Arm(DriverRun[command.CommandType]):
             for key in np.unique(pairs[slack < -1e-12]):
                 of_pair = pairs == key
                 for score in (np.where(of_pair, bounds, -np.inf), np.where(of_pair, -slack, -np.inf)):
-                    chosen.add(np.unravel_index(np.argmax(score), score.shape))
+                    chosen.add(cast(tuple[int, int], np.unravel_index(np.argmax(score), score.shape)))
             n, b = np.array(sorted(chosen)).T
             rows = np.einsum('ck,ckj->cj', normal[n, b], jacobians[n])
             step = np.clip(bounded_step(step, rows, bounds[n, b]), low, high)
@@ -780,26 +777,35 @@ class _Arm(DriverRun[command.CommandType]):
         if self._via and np.max(np.abs(sent - self._via[0])) <= self._TURNED_RAD:
             self._via.pop(0)
         now = self.clock.now()
-        ahead = self._via[0] if self._via else cast(np.ndarray, self._turning_to)
+        turning_to = cast(np.ndarray, self._turning_to)
+        ahead = self._via[0] if self._via else turning_to
         checked_at, checked, checked_ahead = self._turn_moved
         if np.max(np.abs(ahead - checked_ahead)) > self._SAME_GOAL_RAD:  # a new leg, or a goal that moved
             self._turn_moved = (now, sent, ahead)
         elif now - checked_at >= self._stream.turn_after_s:
             if np.max(np.abs(ahead - sent)) > np.max(np.abs(ahead - checked)) - self._STALLED_RAD:
-                if not self._turn_folded:  # the straight path is blocked: fold from here, turn joint 1, unfold
-                    self._via, self._turn_folded = self._folded_path(sent, cast(np.ndarray, self._turning_to)), True
-                    return self._turning_to
-                logger.warning(f'The turn to {np.round(self._turning_to, 3)} stalls at {np.round(sent, 3)}; following')
                 target = self._base_pose.inv * goal
-                self._failed_turn, self._via = (cast(np.ndarray, self._turning_to), target.translation), []
+                pos, rot = self._kin.miss(target, sent)
+                if pos <= self._MISS_M and rot <= self._MISS_RAD:  # an obstacle holds it just short of its goal
+                    self._via = []
+                    return None
+                if not self._turn_folded:  # the straight path is blocked: fold from here, turn joint 1, unfold
+                    self._via, self._turn_folded = self._folded_path(sent, turning_to), True
+                    return turning_to
+                logger.warning(f'The turn to {np.round(turning_to, 3)} stalls at {np.round(sent, 3)}; following')
+                self._failed_turn, self._via = (turning_to, target.translation), []
                 return None
             self._turn_moved = (now, sent, ahead)
-        if not self._via and np.max(np.abs(sent - cast(np.ndarray, self._turning_to))) <= self._TURNED_RAD:
+        if not self._via and np.max(np.abs(sent - turning_to)) <= self._TURNED_RAD:
             return None
         solved = self._turn_goal(goal)
-        if self._via and np.max(np.abs(solved - cast(np.ndarray, self._turning_to))) > self._SAME_GOAL_RAD:
+        if self._via and np.max(np.abs(solved - turning_to)) > self._SAME_GOAL_RAD:
             self._via = []  # the turn goes elsewhere, as back to the posture it started from
         return solved
+
+    # A folded turn folds the arm to joints 2 to 6 of _TUCK, which keep every point of the arm within 0.21 m of the
+    # axis of joint 1
+    _TUCK = np.array([1.4, 2.4, 0.0, 0.0, 0.0])
 
     @classmethod
     def _folded_path(cls, sent: np.ndarray, answer: np.ndarray) -> list[np.ndarray]:
@@ -980,7 +986,8 @@ class _Arm(DriverRun[command.CommandType]):
         sent = self._sent_joints
         start = np.asarray(self.observations()[_JOINT_POS] if sent is None else sent, dtype=np.float64)
         travel_s = max(tuning.min_ramp_s, float(np.max(np.abs(reference - start))) / tuning.max_speed_rad_s)
-        timeout_s = travel_s + tuning.settle_timeout_s
+        # When the joints sent reach ``reference``: later than ``travel_s`` where an obstacle held them back
+        ramp_end_s = None
         window: deque[tuple[float, np.ndarray, bool]] = deque()  # (elapsed, joints, on goal) since the ramp ended
         started = self.clock.now()
         while True:
@@ -988,8 +995,14 @@ class _Arm(DriverRun[command.CommandType]):
                 return None
             elapsed = self.clock.now() - started
             obs = self.observations()
-            if elapsed > timeout_s:
-                raise self._move_timeout(obs, goal, grip, timeout_s, tuning.tolerance_rad)
+            sent = self._sent_joints
+            behind = sent is not None and np.max(np.abs(sent - reference)) > 1e-9
+            if ramp_end_s is None and elapsed >= travel_s and not behind:
+                ramp_end_s = elapsed
+            # An obstacle can hold the ramp back to twice its travel time
+            ramp_end = min(2 * travel_s, elapsed if ramp_end_s is None else ramp_end_s)
+            if elapsed > ramp_end + tuning.settle_timeout_s:
+                raise self._move_timeout(obs, goal, grip, elapsed, tuning.tolerance_rad)
 
             if elapsed >= travel_s:
                 window.append((

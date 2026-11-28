@@ -6,9 +6,6 @@ import numpy as np
 
 from .kinematics import FOLLOW_ITERATIONS, FOLLOW_STEPS
 
-# A projection of a step onto its obstacle bounds adds the bounds it breaks this many times at most
-_PROJECTION_PASSES = 8
-
 
 @dataclass(frozen=True)
 class Box:
@@ -94,6 +91,10 @@ def distances(points: np.ndarray, boxes: tuple[Box, ...]) -> tuple[np.ndarray, n
         distance[n, b] = -to_faces[np.arange(len(n)), face]
         normal[n, b] = np.eye(3)[face % 3] * np.where(face < 3, -1.0, 1.0)[:, None]
     return distance, normal
+
+
+# A projection of a step onto its obstacle bounds adds the bounds it breaks this many times at most
+_PROJECTION_PASSES = 8
 
 
 def bounded_step(step: np.ndarray, rows: np.ndarray, bounds: np.ndarray) -> np.ndarray:

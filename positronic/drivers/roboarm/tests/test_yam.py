@@ -1589,6 +1589,47 @@ def test_obstacles_stay_in_the_world_frame_under_a_shifted_and_turned_base():
     rig.loop.close()
 
 
+def test_a_turn_that_an_obstacle_holds_just_short_of_its_goal_ends_without_a_fold(caplog):
+    rig = Rig(park_after_idle_s=600.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0, obstacles=(TABLE,)))
+    try:
+        rig.ready()
+        down = _pointing_down()
+
+        # The tool pointing down, 0.35 m out, with the fingertips 0.5 mm above the table at the end of the turn
+        def at(degrees: float) -> geom.Transform3D:
+            turn = geom.Rotation.from_rotvec(np.array([0.0, 0.0, np.radians(degrees)]))
+            return geom.Transform3D(turn(np.array([0.35, 0.0, -0.016])), turn * down)
+
+        start = YamKinematics().fk(RAISED)
+        poses = _line(start.translation, at(0.0).translation, down, 2.0) + [at(0.0)] * 300
+        poses += [at(a) for a in np.linspace(0.0, -250.0, 500)] + [at(-250.0)] * 1500
+        asked = _stream_poses(rig, poses)
+        assert 'turning the joints' in caplog.text, 'the arm did not turn'
+        turned = len(poses) - 1500 - 500  # the tick where the carry around the base starts
+        assert asked[turned:, 2].max() < 2.3, 'the arm folded its elbow'
+        pos, _ = YamKinematics().miss(poses[-1], asked[-1])
+        assert pos < 0.002
+    finally:
+        rig.loop.close()
+
+
+def test_a_blocking_move_that_a_wall_holds_back_arrives_after_it_catches_up(world):
+    stream = roboarm_cfg.yambox_stream.instantiate()
+    base = geom.Transform3D(np.array([0.30, -0.305, 0.3125]))
+    rig = Rig(park_after_idle_s=600.0, stream=stream, base_pose=base)
+    try:
+        rig.ready()
+        start = np.array([2.84, 0.11, 3.12, 0.28, -1.34, -0.01])
+        # Joint 1 turns first with the arm folded, so the arm comes to the start clear of the walls
+        for q in (np.concatenate([[0.0], yam._Arm._TUCK]), np.concatenate([[start[0]], yam._Arm._TUCK]), start):
+            _stream_joints(rig, [q] * 300)
+        answer = _sync_caller(world, rig)(command.JointPosition(yam._START_JOINTS))
+        _until_answered(rig, answer, within_s=60.0)
+        answer.result()
+    finally:
+        rig.loop.close()
+
+
 def test_a_park_with_obstacles_corrects_a_servo_gap_past_the_joint_limits():
     rig = Rig(stream=CLEAR)
     rig.raise_arm()
@@ -1610,7 +1651,7 @@ def test_a_blocking_move_held_back_by_the_table_catches_up_at_the_speed_of_its_r
     answer = _sync_caller(world, rig)(command.JointPosition(back))
     _until_answered(rig, answer)
     asked = _asked(rig)[sent - 1 :]
-    # At the speed of the ramp over the few ticks between two commands; held back at once it jumped 0.2 rad
+    # At the speed of the ramp over the few ticks between two commands
     assert np.max(np.abs(np.diff(asked, axis=0))) < 0.01
     tips, links = _gaps(asked)
     assert min(tips.min(), links.min() - CLEAR.link_clearance_m) >= -0.001

@@ -160,7 +160,8 @@ def box(lower: list[float], upper: list[float]) -> 'Box':
     """An axis-aligned box in the world frame, from its lower and its upper corner in meters."""
     from positronic.drivers.roboarm.yam.stream import Box
 
-    return Box(tuple(lower), tuple(upper))
+    (lx, ly, lz), (ux, uy, uz) = lower, upper
+    return Box((lx, ly, lz), (ux, uy, uz))
 
 
 @cfn.config(obstacles=[])
@@ -190,14 +191,7 @@ yambox_camera_stand = box.override(lower=[0.04, -0.025, 0.0], upper=[0.07, 0.025
 # and each arm keeps clear of the plate, the table, the walls and the camera stand
 yambox_stream = yam_stream.override(
     max_joint_accel_rad_s2=12.0,
-    obstacles=[
-        yambox_plate,
-        yambox_table,
-        yambox_wall_right,
-        yambox_wall_front,
-        yambox_wall_left,
-        yambox_camera_stand,
-    ],
+    obstacles=[yambox_plate, yambox_table, yambox_wall_right, yambox_wall_front, yambox_wall_left, yambox_camera_stand],
 )
 
 
