@@ -237,10 +237,12 @@ def play(
 
     Each observation keeps its last value until the last observation of the episode, as on a rig. The client submits
     not more than ``calls`` calls, and the play stops when the client asks for one more, also as the policy starts.
-    Raise ``ValueError`` for a negative ``calls``. Raise as the harness does: ``ValueError`` for a policy that states a
-    pose frame the rig does not report or a run that returns another value than a ``PolicyEnd``, and
-    ``PolicyCommandError`` for a pose command whose frame the policy does not state.
+    Raise ``ValueError`` for a negative ``start_sec`` or ``calls``. Raise as the harness does: ``ValueError`` for a
+    policy that states a pose frame the rig does not report or a run that returns another value than a ``PolicyEnd``,
+    and ``PolicyCommandError`` for a pose command whose frame the policy does not state.
     """
+    if start_sec < 0:
+        raise ValueError(f'start_sec must be 0 or more, not {start_sec}: every observation has a value only from 0')
     if calls is not None and calls < 0:
         raise ValueError(f'calls must be 0 or more, not {calls}')
     observed = [name for name in ep.signals if keys.is_observation(name)]

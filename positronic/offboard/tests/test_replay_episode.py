@@ -249,6 +249,15 @@ def test_a_negative_call_limit_raises():
         play(_episode(), _SubmitsAsItStarts(0), calls=-1, out=lambda _: None)
 
 
+def test_a_start_before_the_first_observation_raises():
+    policy = _KeepsEachStep()
+
+    with pytest.raises(ValueError, match='start_sec'):
+        play(_episode(), policy, start_sec=-1.0, out=lambda _: None)
+
+    assert policy.seen == []
+
+
 class _FailsToStart(Policy):
     """A policy that submits a call as it starts, and then raises before its first observation."""
 
