@@ -239,6 +239,21 @@ def test_sessions_keep_parameters_history_and_native_results(start):
     assert len(set(threads)) == 1
 
 
+def test_the_handshake_names_each_card_that_the_server_sees(start, nvidia_smi):
+    nvidia_smi('echo "NVIDIA RTX PRO 6000 Blackwell Server Edition"')
+    peer = start().session()
+    assert peer.metadata[keys.GPUS] == ['NVIDIA RTX PRO 6000 Blackwell Server Edition']
+    peer.close()
+
+
+def test_the_handshake_states_no_cards_where_the_server_cannot_tell(start, tmp_path, monkeypatch):
+    monkeypatch.setenv('PATH', str(tmp_path))
+    peer = start().session()
+    assert keys.GPUS in peer.metadata
+    assert peer.metadata[keys.GPUS] is None
+    peer.close()
+
+
 @pytest.mark.parametrize('query', ['unknown=1', 'scale=1&scale=2', 'scale=NaN', 'scale="wrong"'])
 def test_invalid_session_parameters_are_refused(start, query):
     running = start()

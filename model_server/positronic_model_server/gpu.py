@@ -1,0 +1,24 @@
+"""The GPUs that a server sees, as the NVIDIA driver names them."""
+
+import logging
+import subprocess
+
+logger = logging.getLogger(__name__)
+
+NVIDIA_SMI_TIMEOUT_SEC = 10.0
+
+
+def visible_gpus() -> list[str] | None:
+    """The name of each GPU that ``nvidia-smi`` lists for this process, or None where it gives no list."""
+    try:
+        listing = subprocess.run(
+            ['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'],
+            capture_output=True,
+            text=True,
+            timeout=NVIDIA_SMI_TIMEOUT_SEC,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        logger.warning('nvidia-smi gives no GPU list: %s', error)
+        return None
+    return [line.strip() for line in listing.stdout.splitlines() if line.strip()]

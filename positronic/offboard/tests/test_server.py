@@ -333,6 +333,22 @@ def test_full_inference_cycle(stub_server):
         session.close()
 
 
+def test_the_handshake_names_each_card_that_the_server_sees(start_server, make_mock_model, tmp_path, monkeypatch):
+    nvidia_smi = tmp_path / 'nvidia-smi'
+    nvidia_smi.write_text('#!/bin/sh\necho "NVIDIA H100 80GB HBM3"\necho "NVIDIA H100 80GB HBM3"\n')
+    nvidia_smi.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tmp_path}{os.pathsep}{os.environ["PATH"]}')
+    host, port, *_ = start_server(make_mock_model([], {}), PolicyDeployment(ChunkedSchedule(fps=10)))
+    client = InferenceClient(
+        client_websocket.WebsocketClientWire(), wire.HostPortAddress(host, port, wire.SESSION_PATH, '')
+    )
+    session = client.new_session()
+    try:
+        assert session.metadata[offboard_keys.GPUS] == ['NVIDIA H100 80GB HBM3', 'NVIDIA H100 80GB HBM3']
+    finally:
+        session.close()
+
+
 def test_a_deployment_asks_for_jpeg_frames_unless_it_says_otherwise(stub_server):
     host, port, *_ = stub_server
     client = InferenceClient(
