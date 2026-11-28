@@ -1630,9 +1630,10 @@ def test_a_blocking_move_that_a_wall_holds_back_arrives_after_it_catches_up(worl
         rig.ready()
         start = np.array([2.84, 0.11, 3.12, 0.28, -1.34, -0.01])
         # Joint 1 turns first with the arm folded, so the arm comes to the start clear of the walls
-        for q in (np.concatenate([[0.0], yam._Arm._TUCK]), np.concatenate([[start[0]], yam._Arm._TUCK]), start):
+        folded = np.array([1.4, 2.4, 0.0, 0.0, 0.0])
+        for q in (np.concatenate([[0.0], folded]), np.concatenate([[start[0]], folded]), start):
             _stream_joints(rig, [q] * 300)
-        answer = _sync_caller(world, rig)(command.JointPosition(yam._START_JOINTS))
+        answer = _sync_caller(world, rig)(command.JointPosition(RAISED))
         _until_answered(rig, answer, within_s=60.0)
         answer.result()
     finally:
