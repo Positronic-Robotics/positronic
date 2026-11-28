@@ -222,8 +222,8 @@ This metadata tells the client:
   The client sets the quality with `RemotePolicy(jpeg_quality=...)`, 90 by default, and
   each run records it in the episode metadata.
 - `positronic_version` — the server's positronic version, for diagnosing declaration mismatches
-- `gpus` — the name of each GPU that `nvidia-smi` lists for the server, one entry for each card. It is
-  `null` when `nvidia-smi` gives no list. The episode records it as `inference.policy.server.gpus`.
+- `gpus` — the name of each GPU that the server process can use (`nvidia-smi`, limited by
+  `CUDA_VISIBLE_DEVICES`), one entry for each card. It is `null` when `nvidia-smi` gives no list. The episode records it as `inference.policy.server.gpus`.
 
 #### Compatibility and deprecation
 
