@@ -127,7 +127,7 @@ def _stream(files: httpx.Client, entry: ArtifactEntry, partial: Path) -> None:
     """Write the body that the signed URL of `entry` answers to `partial`. No message names the URL: it is a
     credential for its file."""
     with files.stream('GET', entry.url) as response:
-        if response.is_error:
+        if not response.is_success:
             raise CommandFailed(
                 f'{entry.key}: the store answered HTTP {response.status_code}; run the command again for new links',
                 Fault.PLATFORM,

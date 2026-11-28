@@ -662,14 +662,19 @@ def test_download_replaces_a_link_at_the_name_of_a_partial_file(platform, store,
     assert not (root / 'policy.log').is_symlink()
 
 
-def test_a_refusal_by_the_store_names_the_file_and_not_its_url(platform, store, run_command, tmp_path):
-    _pages(platform, store.entries({'policy.log': 403}))
+@pytest.mark.parametrize('status_code', [403, 302], ids=['refusal', 'redirect'])
+def test_an_answer_of_the_store_without_the_file_names_the_file_and_not_its_url(
+    platform, store, run_command, tmp_path, status_code
+):
+    _pages(platform, store.entries({'policy.log': status_code}))
     platform.answer_by_route({routes.SUBMISSIONS_GET: (ONE_EVAL, 200)})
 
     with pytest.raises(CommandFailed) as caught:
         run_command(download, id=ID, output_dir=str(tmp_path))
 
-    assert str(caught.value) == 'policy.log: the store answered HTTP 403; run the command again for new links'
+    assert str(caught.value) == (
+        f'policy.log: the store answered HTTP {status_code}; run the command again for new links'
+    )
     assert caught.value.fault is Fault.PLATFORM
     assert not (tmp_path / 'policy.log').exists()
 
