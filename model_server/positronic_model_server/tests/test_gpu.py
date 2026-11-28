@@ -25,8 +25,10 @@ def test_a_host_without_nvidia_smi_gives_no_list_and_no_error(tmp_path, monkeypa
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
-@pytest.mark.parametrize('body', ['echo "No devices were found"\nexit 6', 'exec /bin/sleep 5'])
-def test_a_failed_or_stuck_nvidia_smi_gives_no_list_and_an_error(nvidia_smi, monkeypatch, caplog, body):
+@pytest.mark.parametrize(
+    'body', ['echo "No devices were found"\nexit 6', 'exec /bin/sleep 5', 'echo "NVIDIA H100 80GB HBM3"']
+)
+def test_a_failed_stuck_or_unreadable_nvidia_smi_gives_no_list_and_an_error(nvidia_smi, monkeypatch, caplog, body):
     nvidia_smi(body)
     monkeypatch.setattr(gpu, 'NVIDIA_SMI_TIMEOUT_SEC', 0.2)
     assert gpu.visible_gpus() is None

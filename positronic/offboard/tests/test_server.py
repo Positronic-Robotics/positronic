@@ -335,7 +335,9 @@ def test_full_inference_cycle(stub_server):
 
 def test_the_handshake_names_each_card_that_the_server_sees(start_server, make_mock_model, tmp_path, monkeypatch):
     nvidia_smi = tmp_path / 'nvidia-smi'
-    nvidia_smi.write_text('#!/bin/sh\necho "NVIDIA H100 80GB HBM3"\necho "NVIDIA H100 80GB HBM3"\n')
+    nvidia_smi.write_text(
+        '#!/bin/sh\necho "0, GPU-aaaa0000, NVIDIA H100 80GB HBM3"\necho "1, GPU-bbbb1111, NVIDIA H100 80GB HBM3"\n'
+    )
     nvidia_smi.chmod(0o755)
     monkeypatch.setenv('PATH', f'{tmp_path}{os.pathsep}{os.environ["PATH"]}')
     host, port, *_ = start_server(make_mock_model([], {}), PolicyDeployment(ChunkedSchedule(fps=10)))

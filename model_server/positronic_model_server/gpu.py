@@ -47,9 +47,11 @@ def visible_gpus() -> list[str] | None:
         # The GPU list is optional session metadata, so a server without it still serves.
         logger.error('nvidia-smi gives no GPU list: %s', error)
         return None
-    cards = [
-        _Card(*(field.strip() for field in line.split(',', 2))) for line in listing.stdout.splitlines() if line.strip()
-    ]
+    rows = [[field.strip() for field in line.split(',', 2)] for line in listing.stdout.splitlines() if line.strip()]
+    if any(len(row) != 3 for row in rows):
+        logger.error('nvidia-smi gives a GPU list that is not index, uuid, name: %r', listing.stdout)
+        return None
+    cards = [_Card(*row) for row in rows]
     devices = os.environ.get('CUDA_VISIBLE_DEVICES')
     if devices is not None:
         cards = _cuda_visible(cards, devices)
