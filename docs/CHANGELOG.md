@@ -2,8 +2,14 @@
 
 ## [Unreleased]
 
+### Data
+- The `PUBLIC` profile (`s3://PUBLIC@positronic-public/...`) reads the public bucket from `https://s3.phail.ai`, which serves the read-only S3 API with no key. The object keys and the local cache paths do not change. `utilities/release_phail.py` writes to the store's own S3 endpoint, which its `write_endpoint` setting names.
+
 ### Telemetry
 - Each span has a level, `call` or `step`, and `POSITRONIC_TELEMETRY_LEVEL` sets the level that a process records. The sidecar that a recording run writes without being asked records at `call`: the pass, each episode, reset and policy call. It no longer records the spans of each control step. Set `POSITRONIC_TELEMETRY_LEVEL=step` to record them. `--timing` records at `step`. `telemetry.span`, `traced`, `record_span` and `start_span` take `level`, and a span above the active level builds no attributes and queues nothing for export
+
+### Inference
+- `python -m positronic.offboard.replay_episode` plays the observations of a recorded episode to a policy server, and prints each command beside the command that the episode recorded. [Replay an episode](../positronic/offboard/README.md#replay-an-episode) tells how to run it on a public DROID episode with three cameras. [Connect your model](connect-your-model.md#test-your-server) tells how to test a server in a simulator and on a recorded episode, and how to expose a server on a public address, with a bearer token and a TLS wire as options
 
 ### Evals
 - The public evals `molmo.franka_pick_mini_strict` and `molmo.franka_pick_mini_strict_smoke` run the episodes of `molmo.franka_pick_mini` and `molmo.franka_pick_mini_smoke` under the `strict_v1` success profile. They are for practice on your machine: `positronic eval run --eval=molmo.franka_pick_mini_strict`. `positronic-evals` goes to 0.2.20, and `positronic-platform-client` goes to 0.47.38 and pins it ([#1346](https://github.com/Positronic-Robotics/positronic/pull/1346))
@@ -15,6 +21,7 @@
 - A sim trial states what each model call costs on its clock with `inference_charge` (`--inference_charge`): `wall`, the default, `server` or `none`. `server` charges the time that the server reports it computed for the call, without its wait for an inference slot. A call that reports no time costs its wall time. The flag replaces `--charge_inference_time`, and an episode records the choice as `eval.inference_charge` in place of `eval.charge_inference_time`. Under `server`, each `policy.submit` span holds the charged time as `charged_ms`. `RoboarenaPolicy` reads the `server_timing` of an openpi-style answer.
 
 ### Vendors
+- The OpenPI vendor and `docker/Dockerfile.serve-pi05-droid` fetch the PaliGemma tokenizer from `https://data.phail.ai/assets/paligemma_tokenizer.model`. The file is the same.
 - The OpenPI and Galaxea servers wait `WARMUP_DEADLINE_S` (1800 s) for their model subprocess to start. The OpenPI server waited 300 s, so a start on a slow disk ended the server before the published deadline.
 
 ## [0.4.6] - 2026-11-12

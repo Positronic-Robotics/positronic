@@ -62,9 +62,44 @@ _SCHEDULE_ATTRS = {
 }
 
 
+class _MsCounts:
+    """Count durations in milliseconds: all of them, the ones at or above each bound, and their sum."""
+
+    def __init__(self, count_attr: str, buckets: tuple[tuple[str, float], ...], sum_attr: str) -> None:
+        self._count_attr = count_attr
+        self._buckets = tuple(sorted(buckets, key=lambda bucket: bucket[1]))
+        self._bounds = tuple(bound for _, bound in self._buckets)
+        self._sum_attr = sum_attr
+        self.clear()
+
+    def clear(self) -> None:
+        # One bin per gap between the bounds: `add` adds 1 to one bin, and `attrs` sums the bins.
+        self._bins = [0] * (len(self._bounds) + 1)
+        self._sum_ms = 0.0
+
+    def add(self, ms: float) -> None:
+        self._bins[bisect_right(self._bounds, ms)] += 1
+        self._sum_ms += ms
+
+    def attrs(self) -> dict[str, Any]:
+        return {
+            self._count_attr: sum(self._bins),
+            **{attr: n for (attr, _), n in zip(self._buckets, _EpisodeTelemetry._at_or_above(self._bins), strict=True)},
+            self._sum_attr: self._sum_ms,
+        }
+
+
+@dataclass
+class _EpisodeEncodes:
+    """The encodes of one episode: one bin per gap between the bounds, and the sum of their durations."""
+
+    bins: list[int]
+    sum_ns: int = 0
+
+
 class _EpisodeTelemetry:
-    """Parent reset, inference, and recorder spans to one episode; count its steps, late steps, encodes, and virtual
-    duration."""
+    """Parent reset, inference, and recorder spans to one episode; count its steps, late steps, encodes, frame waits,
+    frame driver times, and virtual duration."""
 
     # The episode span counts the steps that start this many milliseconds or more after their due time, by attribute.
     # Sorted by bound, as `bisect` needs.
@@ -109,7 +144,33 @@ class _EpisodeTelemetry:
         self._late_steps = [0] * (len(self._LATE_STEP_MS) + 1)
         # The policy workers count encodes too.
         self._encodes_lock = threading.Lock()
-        self._encodes = [0] * (len(self._SLOW_ENCODE_NS) + 1)
+        self._encodes = _EpisodeEncodes([0] * (len(self._SLOW_ENCODE_NS) + 1))
+        # The waits of the camera frames that the steps read, from the hand-off to the read.
+        self._frame_waits = _MsCounts(
+            telemetry_keys.ATTR_EPISODE_FRAME_READS,
+            (
+                (telemetry_keys.ATTR_EPISODE_FRAME_READS_WAIT_GE_5MS, 5.0),
+                (telemetry_keys.ATTR_EPISODE_FRAME_READS_WAIT_GE_10MS, 10.0),
+                (telemetry_keys.ATTR_EPISODE_FRAME_READS_WAIT_GE_20MS, 20.0),
+                (telemetry_keys.ATTR_EPISODE_FRAME_READS_WAIT_GE_50MS, 50.0),
+                (telemetry_keys.ATTR_EPISODE_FRAME_READS_WAIT_GE_100MS, 100.0),
+            ),
+            telemetry_keys.ATTR_EPISODE_FRAME_READS_WAIT_SUM_MS,
+        )
+        # The driver times of the camera frames, from the capture to the hand-off.
+        self._frame_drivers = _MsCounts(
+            telemetry_keys.ATTR_EPISODE_FRAMES_DRIVER_TIMED,
+            (
+                (telemetry_keys.ATTR_EPISODE_FRAMES_DRIVER_GE_10MS, 10.0),
+                (telemetry_keys.ATTR_EPISODE_FRAMES_DRIVER_GE_20MS, 20.0),
+                (telemetry_keys.ATTR_EPISODE_FRAMES_DRIVER_GE_50MS, 50.0),
+                (telemetry_keys.ATTR_EPISODE_FRAMES_DRIVER_GE_100MS, 100.0),
+                (telemetry_keys.ATTR_EPISODE_FRAMES_DRIVER_GE_200MS, 200.0),
+            ),
+            telemetry_keys.ATTR_EPISODE_FRAMES_DRIVER_SUM_MS,
+        )
+        # The capture stamp of the last frame of each camera that `_frame_drivers` counts.
+        self._counted_capture_by_signal: dict[str, int] = {}
         self._virtual_start: float | None = None
 
     def begin(self, params: dict[str, Any]) -> None:
@@ -117,8 +178,11 @@ class _EpisodeTelemetry:
         self._index += 1
         self._steps = 0
         self._late_steps = [0] * (len(self._LATE_STEP_MS) + 1)
-        # A new list: each sink adds to the list of its own episode.
-        self._encodes = [0] * (len(self._SLOW_ENCODE_NS) + 1)
+        # A new record: each sink adds to the record of its own episode.
+        self._encodes = _EpisodeEncodes([0] * (len(self._SLOW_ENCODE_NS) + 1))
+        self._frame_waits.clear()
+        self._frame_drivers.clear()
+        self._counted_capture_by_signal.clear()
         self._virtual_start = None
         attrs: dict[str, Any] = {telemetry_keys.ATTR_EPISODE_INDEX: self._index}
         attrs.update(self._scalars(params))
@@ -144,21 +208,33 @@ class _EpisodeTelemetry:
     def late_step(self, late_ms: float) -> None:
         self._late_steps[bisect_right(self._LATE_STEP_MS, late_ms)] += 1
 
+    def frame_read(self, wait_ms: float) -> None:
+        self._frame_waits.add(wait_ms)
+
+    def frame_driver(self, name: str, capture_ns: int, driver_ms: float) -> None:
+        """Count the driver time of the frame of camera ``name`` that ``capture_ns`` stamps, once per episode."""
+        if self._counted_capture_by_signal.get(name) == capture_ns:
+            return
+        self._counted_capture_by_signal[name] = capture_ns
+        self._frame_drivers.add(driver_ms)
+
     @contextmanager
     def counting_encodes(self) -> Iterator[None]:
         """Count the encodes of the policy calls that the block submits, also the calls that end after the block."""
         if not telemetry.enabled():
             yield
             return
-        # A worker keeps the sink after the episode ends, so the sink holds this episode's histogram.
+        # A worker keeps the sink after the episode ends, so the sink holds this episode's record.
         with telemetry.timings_to(partial(self._count_encode, self._encodes)):
             yield
 
-    def _count_encode(self, encodes: list[int], name: str, start_ns: int, end_ns: int) -> None:
+    def _count_encode(self, encodes: _EpisodeEncodes, name: str, start_ns: int, end_ns: int) -> None:
         if name != telemetry_keys.SPAN_POLICY_ENCODE:
             return
-        with self._encodes_lock:  # one integer add; the workers and the harness thread count at once
-            encodes[bisect_left(self._SLOW_ENCODE_NS, end_ns - start_ns)] += 1
+        encode_ns = end_ns - start_ns
+        with self._encodes_lock:  # two integer adds; the workers and the harness thread count at once
+            encodes.bins[bisect_left(self._SLOW_ENCODE_NS, encode_ns)] += 1
+            encodes.sum_ns += encode_ns
 
     def describe_schedule(self, policy_meta: dict[str, Any]) -> None:
         """Copy the schedule's holds from the policy's recorded metadata onto the open episode span."""
@@ -182,8 +258,9 @@ class _EpisodeTelemetry:
         if self._span is None:
             return
         virtual_s = virtual_now - self._virtual_start if self._virtual_start is not None else 0.0
-        with self._encodes_lock:  # one list copy; the span gets each count of the same encodes
-            encodes = list(self._encodes)
+        with self._encodes_lock:  # one list copy; the span gets each count and the sum of the same encodes
+            encodes = list(self._encodes.bins)
+            encode_ns = self._encodes.sum_ns
         attrs = {
             telemetry_keys.ATTR_EPISODE_STEPS: self._steps,
             telemetry_keys.ATTR_EPISODE_VIRTUAL_S: virtual_s,
@@ -193,6 +270,9 @@ class _EpisodeTelemetry:
             },
             telemetry_keys.ATTR_EPISODE_ENCODES: sum(encodes),
             **{attr: n for (attr, _), n in zip(self._SLOW_ENCODE_BUCKETS, self._at_or_above(encodes), strict=True)},
+            telemetry_keys.ATTR_EPISODE_ENCODES_SUM_MS: encode_ns / 1e6,
+            **self._frame_waits.attrs(),
+            **self._frame_drivers.attrs(),
         }
         if partial:
             attrs[telemetry_keys.ATTR_EPISODE_PARTIAL] = True
@@ -304,6 +384,72 @@ class _PolicyEnded:
 
     end: PolicyEnd
     time_ns: int
+
+
+def next_wake_ns(started_at_ns: int, resume_at_ns: int) -> int:
+    """When a step that started at ``started_at_ns`` and asks to resume at ``resume_at_ns`` reads sensors again.
+
+    The period between the two is clamped to ``MIN_POLL_PERIOD_SEC`` and ``MAX_POLL_PERIOD_SEC``.
+    """
+    period_sec = min(MAX_POLL_PERIOD_SEC, max(MIN_POLL_PERIOD_SEC, (resume_at_ns - started_at_ns) / 1e9))
+    return started_at_ns + round(period_sec * 1e9)
+
+
+def policy_end(end: StopIteration) -> PolicyEnd:
+    """The ``PolicyEnd`` that a policy run returned as it raised ``end``. Raise ``ValueError`` for another value."""
+    if not isinstance(end.value, PolicyEnd):
+        raise ValueError(f'a policy run returned {end.value!r}, which is not a PolicyEnd') from None
+    return end.value
+
+
+def policy_frames(policy: Policy, runtime: Executor) -> dict[str, EEFrame]:
+    """The frames that ``policy`` states. Call it after ``runtime.start(policy)``, before the first observation.
+
+    The policy states its frames as ``EE_FRAMES`` in ``meta()``, or its run writes them to ``runtime`` as it
+    starts, as a remote run does once its session opens. Raise when both state the frame of one pose signal.
+    """
+    stated, recorded = ee_frames(policy.meta()), ee_frames(runtime.metadata_snapshot())
+    if both := stated.keys() & recorded.keys():
+        raise ValueError(f'Only one component of the policy may state the {EE_FRAMES} of {sorted(both)}')
+    return stated | recorded
+
+
+def stated_pose_signals(declared: dict[str, EEFrame], rig: dict[str, EEFrame]) -> frozenset[str]:
+    """The pose signals of ``rig`` whose frame ``declared`` states. A policy observes and commands only these poses.
+
+    Raise when the policy states another site than the rig, or states frames on a rig that states none, such as an
+    arm with no model.
+    """
+    if declared and not rig:
+        raise ValueError(
+            f'The rig states no {EE_FRAMES}, so it runs only a policy that speaks joints, and the policy states '
+            f'frames for {sorted(declared)}'
+        )
+    mismatched = {
+        name: (frame.site, rig[name].site)
+        for name, frame in declared.items()
+        if name in rig and frame.site != rig[name].site
+    }
+    if mismatched:
+        raise ValueError(
+            'The policy declares poses at a site the rig does not report them at, as {signal: (declared, rig)}: '
+            f'{mismatched}'
+        )
+    return frozenset(declared.keys() & rig.keys())
+
+
+def refuse_unstated_pose_commands(commands: Commands, stated_poses: frozenset[str]) -> None:
+    """Raise when ``commands`` holds a pose command on a channel whose pose signal is not in ``stated_poses``."""
+    unstated = sorted(
+        name
+        for name, command in commands.items()
+        if isinstance(command, CartesianPosition | CartesianDelta) and f'{name}{keys.POSE_SUFFIX}' not in stated_poses
+    )
+    if unstated:
+        raise PolicyCommandError(
+            f'The policy sends a pose command on {unstated}, and states no {EE_FRAMES} entry for the pose of that '
+            'channel. State the frame of each pose that the policy reads or commands.'
+        )
 
 
 class Harness(pimm.ControlSystem):
@@ -506,19 +652,28 @@ class Harness(pimm.ControlSystem):
             self._append(values, timestamps, timing)
         return values
 
-    def _time_frame(self, name: str, stamps: pimm.Time, emitted_ns: int | None, step_ms: dict[str, float]) -> None:
-        """Put the two parts of the age of camera frame ``name`` into ``step_ms``.
+    def _time_frame(
+        self, name: str, stamps: pimm.Time, emitted_ns: int | None, step_ms: dict[str, float] | None
+    ) -> None:
+        """Count the driver time of camera frame ``name`` on the episode, once per frame. In a step, also put the two
+        parts of the age of the frame into ``step_ms`` and count its wait on the episode.
 
         The wait from the hand-off ``emitted_ns`` to the read, before any conversion, is on the runtime clock. The
         driver's time from capture to hand-off is on the camera's clock, and is absent when the driver stamps no
         capture time.
         """
-        if emitted_ns is not None and self._clock is not None:
-            step_ms[telemetry_keys.ATTR_STEP_FRAME_WAIT_MS_PREFIX + name] = (self._clock.now_ns() - emitted_ns) / 1e6
+        driver_ms = None
         if CAPTURE_TIME in stamps and HANDOFF_TIME in stamps:
-            step_ms[telemetry_keys.ATTR_STEP_FRAME_DRIVER_MS_PREFIX + name] = (
-                stamps[HANDOFF_TIME] - stamps[CAPTURE_TIME]
-            ) / 1e6
+            driver_ms = (stamps[HANDOFF_TIME] - stamps[CAPTURE_TIME]) / 1e6
+            self._telemetry.frame_driver(name, stamps[CAPTURE_TIME], driver_ms)
+        if step_ms is None:
+            return
+        if emitted_ns is not None and self._clock is not None:
+            wait_ms = (self._clock.now_ns() - emitted_ns) / 1e6
+            step_ms[telemetry_keys.ATTR_STEP_FRAME_WAIT_MS_PREFIX + name] = wait_ms
+            self._telemetry.frame_read(wait_ms)
+        if driver_ms is not None:
+            step_ms[telemetry_keys.ATTR_STEP_FRAME_DRIVER_MS_PREFIX + name] = driver_ms
 
     def _sample(
         self,
@@ -539,7 +694,7 @@ class Harness(pimm.ControlSystem):
             else:
                 emitted_ns = message.time.get(EMITTED_WORLD if self._embodiment.simulated else EMITTED_WALL)
                 is_frame = name.startswith(keys.IMAGE_PREFIX)
-                if is_frame and step_ms is not None:
+                if is_frame:
                     self._time_frame(name, message.time, emitted_ns, step_ms)
                 if message.updated or not isinstance(self._obs_by_signal.get(name), dict):
                     self._obs_by_signal[name] = self._convert_and_record(name, message, obs.serializer, step_ms, timing)
@@ -587,21 +742,6 @@ class Harness(pimm.ControlSystem):
         inputs[keys.DESCRIPTOR] = self._embodiment.descriptor
         return frozen_view(inputs)
 
-    @staticmethod
-    def _refuse_unstated_pose_commands(commands: Commands, stated_poses: frozenset[str]) -> None:
-        """Raise when ``commands`` holds a pose command on a channel whose pose signal is not in ``stated_poses``."""
-        unstated = sorted(
-            name
-            for name, command in commands.items()
-            if isinstance(command, CartesianPosition | CartesianDelta)
-            and f'{name}{keys.POSE_SUFFIX}' not in stated_poses
-        )
-        if unstated:
-            raise PolicyCommandError(
-                f'The policy sends a pose command on {unstated}, and states no {EE_FRAMES} entry for the pose of that '
-                'channel. State the frame of each pose that the policy reads or commands.'
-            )
-
     def _step(
         self,
         task: Task,
@@ -637,9 +777,7 @@ class Harness(pimm.ControlSystem):
                 try:
                     step = policy_run.send(obs)
                 except StopIteration as end:
-                    if not isinstance(end.value, PolicyEnd):
-                        raise ValueError(f'a policy run returned {end.value!r}, which is not a PolicyEnd') from None
-                    return _PolicyEnded(end.value, runtime.time_ns)
+                    return _PolicyEnded(policy_end(end), runtime.time_ns)
                 finally:
                     step_ms[telemetry_keys.ATTR_STEP_POLICY_MS] = (time.perf_counter_ns() - policy_started_ns) / 1e6
                 assert step is not None, 'a policy must yield a Step for each observation'
@@ -647,7 +785,7 @@ class Harness(pimm.ControlSystem):
                     raise PolicyCommandError(
                         f'The step names {unknown}, and the embodiment takes only {sorted(self._embodiment.commands)}'
                     )
-                self._refuse_unstated_pose_commands(step.commands, stated_poses)
+                refuse_unstated_pose_commands(step.commands, stated_poses)
                 emit_started_ns = time.perf_counter_ns()
                 self._telemetry.step()
                 messages = {name: self.commands[name].emit(value) for name, value in step.commands.items()}
@@ -658,9 +796,7 @@ class Harness(pimm.ControlSystem):
             finally:
                 if span.is_recording():
                     telemetry.set_attrs(span, **step_ms)
-        period_sec = (step.resume_at_ns - started_at_ns) / 1e9
-        period_sec = min(MAX_POLL_PERIOD_SEC, max(MIN_POLL_PERIOD_SEC, period_sec))
-        return started_at_ns + round(period_sec * 1e9)
+        return next_wake_ns(started_at_ns, step.resume_at_ns)
 
     @staticmethod
     def _trial_terminal(
@@ -779,42 +915,6 @@ class Harness(pimm.ControlSystem):
             self._sample()
         return payload
 
-    @staticmethod
-    def _policy_frames(policy: Policy, runtime: Executor) -> dict[str, EEFrame]:
-        """The frames that ``policy`` states. Call it after ``runtime.start(policy)``, before the first observation.
-
-        The policy states its frames as ``EE_FRAMES`` in ``meta()``, or its run writes them to ``runtime`` as it
-        starts, as a remote run does once its session opens. Raise when both state the frame of one pose signal.
-        """
-        stated, recorded = ee_frames(policy.meta()), ee_frames(runtime.metadata_snapshot())
-        if both := stated.keys() & recorded.keys():
-            raise ValueError(f'Only one component of the policy may state the {EE_FRAMES} of {sorted(both)}')
-        return stated | recorded
-
-    def _stated_poses(self, declared: dict[str, EEFrame]) -> frozenset[str]:
-        """The rig's pose signals whose frame ``declared`` states. A policy observes and commands only these poses.
-
-        Raise when the policy states another site than the rig, or states frames on a rig that states none, such as an
-        arm with no model.
-        """
-        rig = ee_frames(self._statics())
-        if declared and not rig:
-            raise ValueError(
-                f'The rig states no {EE_FRAMES}, so it runs only a policy that speaks joints, and the policy states '
-                f'frames for {sorted(declared)}'
-            )
-        mismatched = {
-            name: (frame.site, rig[name].site)
-            for name, frame in declared.items()
-            if name in rig and frame.site != rig[name].site
-        }
-        if mismatched:
-            raise ValueError(
-                'The policy declares poses at a site the rig does not report them at, as {signal: (declared, rig)}: '
-                f'{mismatched}'
-            )
-        return frozenset(declared.keys() & rig.keys())
-
     def _pose_signals(self) -> frozenset[str]:
         """Every pose signal of the rig."""
         # The embodiment lists every pose its serializers write; an arm with no model states none of them.
@@ -839,7 +939,7 @@ class Harness(pimm.ControlSystem):
             policy_run = None
             try:
                 policy_run = runtime.start(rollout.policy)
-                stated_poses = self._stated_poses(self._policy_frames(rollout.policy, runtime))
+                stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
                 withheld_poses = self._pose_signals() - stated_poses
                 deadline_ns = clock.now_ns() + round(task.timeout_sec * 1e9) if task.timeout_sec is not None else None
                 self.deadline_ns.emit(deadline_ns)
