@@ -185,6 +185,13 @@ def _download_eval(
     print(f'{directory}: {fetched} downloaded, {kept} already there')
 
 
+def _eval_directory(root: Path, eval: EvalRef | None) -> Path:
+    """The directory under `root` that holds the files of `eval`, one eval of a submission of several."""
+    if eval is None or PurePosixPath(eval).parts != (eval,) or eval == '..':
+        raise CommandFailed(f'the platform named an eval that is not a directory name: {eval!r}', Fault.PLATFORM)
+    return root / eval
+
+
 def _evals_to_download(
     client: PlatformClient, run: SubmissionId, eval: EvalRef | None, root: Path
 ) -> list[tuple[EvalRef | None, Path]]:
@@ -194,8 +201,7 @@ def _evals_to_download(
     evals = client.get_submission(run).evals
     if len(evals) == 1:
         return [(None, root)]
-    # A submission of several evals names each of them.
-    return [(entry.eval, root / str(entry.eval)) for entry in evals]
+    return [(entry.eval, _eval_directory(root, entry.eval)) for entry in evals]
 
 
 @cfn.config()

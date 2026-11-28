@@ -571,6 +571,26 @@ def test_download_puts_the_files_of_each_eval_in_a_directory_of_its_own(platform
     assert [page.url.params['eval'] for page in _artifact_requests(platform)] == PARTS
 
 
+@pytest.mark.parametrize('name', ['..', '../outside', 'part/inner', '.'])
+def test_download_refuses_an_eval_name_that_is_not_one_directory(platform, store, run_command, tmp_path, name):
+    evals = [
+        EvalView(eval=EvalRef(each), status=SubmissionStatus.finished, artifacts=STORED) for each in (PARTS[0], name)
+    ]
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (FinishedSubmissionView(id=SUBMISSION, evals=evals), 200)})
+    _pages(platform, store.entries({'result.json': b'a'}))
+    platform.in_turn[routes.SUBMISSIONS_ARTIFACTS].append((
+        ArtifactListResponse(artifacts=store.entries({'result.json': b'b'})),
+        200,
+    ))
+
+    with pytest.raises(CommandFailed, match='not a directory name') as caught:
+        run_command(download, id=ID, output_dir=str(tmp_path / 'run'))
+
+    assert caught.value.fault is Fault.PLATFORM
+    assert store.seen == []
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_download_of_a_named_eval_writes_its_files_into_the_directory(platform, store, run_command, tmp_path):
     _pages(platform, store.entries({'result.json': b'b'}))
 
