@@ -502,6 +502,7 @@ uv run python -m positronic.offboard.replay_episode \
 
 For a server with a token and TLS, put the token in `AUTH_TOKEN` and add
 `--policy=@positronic.cfg.policy.authed_remote --policy.wire=websocket_tls --policy.address.port=443`.
+For a server on the gRPC wire, add `--policy.wire=grpc`, or `--policy.wire=grpc_tls` behind a TLS edge.
 
 ## Classes
 

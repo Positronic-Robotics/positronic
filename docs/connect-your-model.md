@@ -438,14 +438,19 @@ A server on Modal works in two forms:
   [Servers](https://modal.com/docs/guide/servers)). A plan refuses a token on that wire
   ([Eval plans](../client/README.md#eval-plans)).
 
-Check the endpoint from a machine outside your network:
+Check the endpoint from a machine outside your network. On the `websocket` wire, call the keepalive route:
 
 ```bash
 curl -X POST http://policy.example.com:8000/api/v1/keepalive
 ```
 
-An answer shows that the server is reachable. A server with a token answers `401` here. Then play the public episode
-to the endpoint, as [Replay to a remote server](../positronic/offboard/README.md#replay-to-a-remote-server) tells.
+On `websocket_tls`, use `https://` and the port of the TLS edge. An answer shows that the server is reachable. A
+server with a token answers `401` here. The gRPC wires serve no HTTP route, so on `grpc` and `grpc_tls` the replay
+below is the check.
+
+Then play the public episode to the endpoint, as
+[Replay to a remote server](../positronic/offboard/README.md#replay-to-a-remote-server) tells. Name the wire of the
+endpoint in `--policy.wire`.
 
 ## See Also
 
