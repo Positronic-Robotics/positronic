@@ -531,13 +531,6 @@ def _press_a(service: TeleopService, connection) -> None:
     connection.frame(FRAME_REQUEST)
 
 
-def _go_silent(service: TeleopService) -> None:
-    """Make the silence limit of ``service`` short, and send no sample for longer than it."""
-    service.silence_limit = 0.1
-    time.sleep(service.silence_limit + 0.05)
-    assert not service.state().tracked, 'the service sees the silence'
-
-
 def _ready_in_umi_mode(service: TeleopService, connection) -> None:
     connection.close()
 
@@ -551,6 +544,13 @@ def _control_off_with_a(service: TeleopService, connection) -> None:
     _press_a(service, connection)
     _press_a(service, connection)
     connection.close()
+
+
+def _go_silent(service: TeleopService) -> None:
+    """Make the silence limit of ``service`` short, and send no sample for longer than it."""
+    service.silence_limit = 0.1
+    time.sleep(service.silence_limit + 0.05)
+    assert not service.state().tracked, 'the service sees the silence'
 
 
 def _control_off_in_a_silence(service: TeleopService, connection) -> None:
