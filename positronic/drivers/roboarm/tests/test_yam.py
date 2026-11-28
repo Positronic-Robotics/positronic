@@ -1159,9 +1159,9 @@ def test_a_late_tick_does_not_let_a_capped_followed_move_speed_up_faster_than_th
         sent = []
         command_joint_pos = rig.vendor.command_joint_pos
 
-        def record(joints):
-            sent.append((rig.clock.now(), np.array(joints[:6])))
-            return command_joint_pos(joints)
+        def record(joint_pos: np.ndarray) -> None:
+            sent.append((rig.clock.now(), np.array(joint_pos[:6])))
+            command_joint_pos(joint_pos)
 
         rig.vendor.command_joint_pos = record
         for i in range(60):
