@@ -135,11 +135,10 @@ def inner() -> FakeWire:
 
 @pytest.fixture
 def slept(monkeypatch) -> list[float]:
-    """The seconds of each sleep of ``modal``. Each sleep returns at once.
-
-    It replaces the ``time`` name of ``modal``, not ``time.sleep``: each thread that sleeps, such as one that an
-    earlier test left running, would otherwise add its sleeps."""
+    """The seconds of each sleep of ``modal``. Each sleep returns at once."""
     sleeps: list[float] = []
+    # Only ``modal`` sleeps here. A patch of ``time.sleep`` would also take the sleeps of each other thread in the
+    # process, such as a thread that an earlier test left running.
     monkeypatch.setattr(
         modal, 'time', types.SimpleNamespace(monotonic=time.monotonic, time=time.time, sleep=sleeps.append)
     )

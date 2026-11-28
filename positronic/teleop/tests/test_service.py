@@ -240,8 +240,7 @@ class TestButtonMap:
 
 @pytest.fixture
 def service(socket_path):
-    # No step of a test comes near this silence limit, so a loaded host turns no control off. A test of a silence makes
-    # the limit short with `_go_silent`.
+    # No step of a test comes near this silence limit, so a loaded host turns no control off.
     with TeleopService(ServedUnixSocket(socket_path), ready_limit=2.0, silence_limit=60.0, hold_sec=HOLD_SEC) as served:
         yield served
 
@@ -536,6 +535,7 @@ def _go_silent(service: TeleopService) -> None:
     """Make the silence limit of ``service`` short, and send no sample for longer than it."""
     service.silence_limit = 0.1
     time.sleep(service.silence_limit + 0.05)
+    assert not service.state().tracked, 'the service sees the silence'
 
 
 def _ready_in_umi_mode(service: TeleopService, connection) -> None:
