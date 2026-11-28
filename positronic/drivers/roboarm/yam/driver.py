@@ -501,14 +501,16 @@ class _Arm(DriverRun[command.CommandType]):
     ) -> None:
         """Command the grip, and the joints toward ``target`` as far as the speed cap ``top`` (the stream cap when None)
         and the acceleration cap ``accel`` allow since the last joints sent, counting at most one tick: a late tick does
-        not catch up. ``receipt`` is of the command that asked for ``target``."""
+        not catch up. The speed of the step is over the real time since the last joints sent, which the chain held.
+        ``receipt`` is of the command that asked for ``target``."""
         sent = self._sent_joints
         if sent is None:
             raise RuntimeError('the chain has received no joints to step from')
-        elapsed = min(self.clock.now() - self._sent_at, 1 / _CONTROL_HZ)
+        interval = self.clock.now() - self._sent_at
+        elapsed = min(interval, 1 / _CONTROL_HZ)
         top = self._MAX_STREAMED_JOINT_SPEED_RAD_S if top is None else top
         joints = self._next_joints(sent, self._sent_speed, target, elapsed, accel, top)
-        speed = (joints - sent) / elapsed if elapsed > 0 else np.zeros_like(sent)
+        speed = (joints - sent) / interval if interval > 0 else np.zeros_like(sent)
         self.command_target(joints, grip, receipt)
         self._sent_speed = speed
 

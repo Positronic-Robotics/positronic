@@ -1149,6 +1149,34 @@ def test_a_capped_acceleration_starts_and_stops_a_followed_cartesian_move_within
     rig.loop.close()
 
 
+def test_a_late_tick_does_not_let_a_capped_followed_move_speed_up_faster_than_the_cap():
+    accel = 12.0
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
+        sent = []
+        command_joint_pos = rig.vendor.command_joint_pos
+
+        def record(joints):
+            sent.append((rig.clock.now(), np.array(joints[:6])))
+            return command_joint_pos(joints)
+
+        rig.vendor.command_joint_pos = record
+        for i in range(60):
+            rig.commands.push(command.CartesianPosition(there))
+            wait = next(rig.loop)
+            if isinstance(wait, pimm.Sleep):
+                rig.clock.advance(wait.seconds + (0.006 if i % 3 == 0 else 0.0))  # each third wake is 6 ms late
+        times = np.array([t for t, _ in sent])
+        joints = np.array([q for _, q in sent])
+        speeds = np.abs(np.diff(joints, axis=0) / np.diff(times)[:, None])
+        assert np.max(np.diff(speeds, axis=0)) <= accel / yam._CONTROL_HZ * (1 + 1e-6)
+    finally:
+        rig.loop.close()
+
+
 def test_a_capped_descent_that_stops_does_not_pass_below_its_stop_height():
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
     try:
