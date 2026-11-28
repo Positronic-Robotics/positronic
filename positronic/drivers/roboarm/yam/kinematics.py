@@ -4,6 +4,7 @@ The driver solves FK/IK here, so its joint order and control frame must match th
 """
 
 from collections.abc import Callable, Generator
+from typing import NamedTuple
 
 import mujoco as mj
 import numpy as np
@@ -54,6 +55,16 @@ FINGER_OPENINGS = 3
 CLOSING_CELL_M = 0.004
 
 
+class ClearPoints(NamedTuple):
+    """The points of the arm that keep clear of the obstacles, at some joints, in the arm-base frame."""
+
+    points: np.ndarray  # N x 3
+    jacobians: np.ndarray  # N x 3 x 6, of each point in the joints
+    bodies: np.ndarray  # the index of the body of each point in ``CLEAR_BODIES``
+    fingertip: np.ndarray  # whether each point is of a fingertip
+    cover_m: np.ndarray  # how far the farthest mesh vertex of the cell of each point is from it
+
+
 # TODO(#517): move this MJCF FK/IK beside `drivers/roboarm/kinematics.py`, in its vocabulary, so the MuJoCo sim
 # (`simulator/mujoco/sim.py`) solves IK through it too.
 class YamKinematics:
@@ -74,9 +85,8 @@ class YamKinematics:
             self._model.joint(n).qposadr.item(): self._model.joint(n).range[1] for n in FINGER_JOINT_NAMES
         }
         self._clear_body_ids = np.array([self._model.body(name).id for name in CLEAR_BODIES])
-        # `point_cover_m` is how far the farthest mesh vertex of the cell of each point is from it
-        self._clear_points, self._clear_point_bodies, self.point_cover_m = self._mesh_points()
-        self.fingertip_points = np.isin(
+        self._clear_points, self._clear_point_bodies, self._clear_point_cover_m = self._mesh_points()
+        self._clear_point_fingertip = np.isin(
             self._clear_body_ids[self._clear_point_bodies], [self._model.body(n).id for n in FINGERTIP_BODIES]
         )
 
@@ -197,9 +207,8 @@ class YamKinematics:
         error, _ = self._site_error(target.translation, target.rotation.as_quat, q)
         return float(np.linalg.norm(error[:3])), float(np.linalg.norm(error[3:]))
 
-    def clear_points(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """The points of ``CLEAR_BODIES`` at joints ``q`` (N x 3), their Jacobians in the joints (N x 3 x 6), both in
-        the arm-base frame, and the index of the body of each point in ``CLEAR_BODIES``."""
+    def clear_points(self, q: np.ndarray) -> ClearPoints:
+        """The points of ``CLEAR_BODIES`` at joints ``q``."""
         model, data = self._model, self._data
         data.qpos[:] = 0.0
         data.qpos[self._qpos_ids] = q
@@ -218,7 +227,7 @@ class YamKinematics:
             shift[i], turn[i] = jacp[:, self._dof_ids], jacr[:, self._dof_ids]
         arm = points - origins[bodies]
         jacobians = shift[bodies] + np.cross(turn[bodies], arm[:, :, None], axisa=1, axisb=1, axisc=1)
-        return points, jacobians, bodies
+        return ClearPoints(points, jacobians, bodies, self._clear_point_fingertip, self._clear_point_cover_m)
 
     def _mesh_points(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """The points of ``CLEAR_BODIES`` in the frame of their body at open fingers, the fingertip points at each of

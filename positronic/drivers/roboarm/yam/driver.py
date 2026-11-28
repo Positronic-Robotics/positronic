@@ -565,12 +565,12 @@ class _Arm(DriverRun[command.CommandType]):
         (N x B x 3) and the Jacobian of each point (N x 3 x 6), both in the arm-base frame, and the body of each
         point."""
         stream = self._stream
-        points, jacobians, bodies = self._kin.clear_points(q)
+        clear = self._kin.clear_points(q)
         base = self._base_pose.as_matrix
-        distance, normal = distances(points @ base[:3, :3].T + base[:3, 3], stream.obstacles)
-        clearance = np.where(self._kin.fingertip_points, stream.fingertip_clearance_m, stream.link_clearance_m)
-        clearance = clearance + self._kin.point_cover_m  # the mesh near a point reaches past it by its cover
-        return distance - clearance[:, None], normal @ base[:3, :3], jacobians, bodies
+        distance, normal = distances(clear.points @ base[:3, :3].T + base[:3, 3], stream.obstacles)
+        clearance = np.where(clear.fingertip, stream.fingertip_clearance_m, stream.link_clearance_m)
+        clearance = clearance + clear.cover_m  # the mesh near a point reaches past it by its cover
+        return distance - clearance[:, None], normal @ base[:3, :3], clear.jacobians, clear.bodies
 
     def _blocked(self, q: np.ndarray) -> bool:
         """Whether the arm at joints ``q`` is inside the clearance of an obstacle."""

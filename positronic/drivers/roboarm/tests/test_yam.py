@@ -1468,10 +1468,10 @@ def _gaps(joints: np.ndarray, boxes=(TABLE, RIGHT_WALL), base=geom.Transform3D.i
     kinematics, tips, links = YamKinematics(), [], []
     matrix = base.as_matrix
     for q in joints:
-        points = kinematics.clear_points(q)[0] @ matrix[:3, :3].T + matrix[:3, 3]
-        least = distances(points, boxes)[0].min(axis=1) - kinematics.point_cover_m
-        tips.append(least[kinematics.fingertip_points].min())
-        links.append(least[~kinematics.fingertip_points].min())
+        clear = kinematics.clear_points(q)
+        least = distances(clear.points @ matrix[:3, :3].T + matrix[:3, 3], boxes)[0].min(axis=1) - clear.cover_m
+        tips.append(least[clear.fingertip].min())
+        links.append(least[~clear.fingertip].min())
     return np.array(tips), np.array(links)
 
 
@@ -1644,7 +1644,7 @@ def test_a_blocking_move_that_a_wall_holds_back_arrives_after_it_catches_up(worl
 def test_the_clearance_points_cover_every_mesh_vertex_of_the_arm_at_any_opening_of_the_fingers(opening):
     kinematics = YamKinematics()
     q = np.array([0.3, 1.2, 0.9, 0.4, -0.5, 0.7])
-    points, _, bodies = kinematics.clear_points(q)
+    clear = kinematics.clear_points(q)
     model = mj.MjModel.from_xml_path(package_assets_path(YAM_MJCF_PATH))
     data = mj.MjData(model)
     for name in YAM_JOINT_NAMES:
@@ -1663,8 +1663,8 @@ def test_the_clearance_points_cover_every_mesh_vertex_of_the_arm_at_any_opening_
             for g in meshes
             if model.geom_type[g] == mj.mjtGeom.mjGEOM_MESH
         ])
-        mine = bodies == i
-        reach = np.linalg.norm(vertices[:, None] - points[mine][None], axis=2) - kinematics.point_cover_m[mine]
+        mine = clear.bodies == i
+        reach = np.linalg.norm(vertices[:, None] - clear.points[mine][None], axis=2) - clear.cover_m[mine]
         assert np.all(reach.min(axis=1) <= 1e-9), f'a mesh vertex of {name} is out of the cover of its points'
 
 
