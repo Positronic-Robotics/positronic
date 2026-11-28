@@ -36,14 +36,19 @@ from positronic.dataset.dataset import Dataset
 from positronic.dataset.episode import Episode
 from positronic.dataset.utilities.migrate_remote import migrate_dataset
 from positronic.eval import keys as eval_keys
-from positronic.utils import PUBLIC, PUBLIC_WRITE_ENDPOINT
+from positronic.utils import PUBLIC
 from positronic.utils.checkpoints import get_latest_checkpoint
 
 DEST_ROOT = 's3://positronic-public/phail'
 
-# Same cache path as PUBLIC (local_name='positronic-public'), on the store's own endpoint, with credentials
-# for writing: the AWS key pair of the bucket in the environment.
-PUBLIC_WRITE = dataclasses.replace(PUBLIC, public=False, endpoint=PUBLIC_WRITE_ENDPOINT)
+# The S3 endpoint of the store that holds the public bucket. The read endpoint of PUBLIC takes no write.
+WRITE_ENDPOINT = 'https://f2f0bad251b39938e076e006f54dd93f.r2.cloudflarestorage.com'
+
+
+def _write_profile(endpoint: str) -> pos3.Profile:
+    """PUBLIC's cache path on `endpoint`, with the AWS key pair of the bucket from the environment."""
+    return dataclasses.replace(PUBLIC, public=False, endpoint=endpoint)
+
 
 REQUIRED_FIELDS = ['model', 'eval.object', SUCCESSFUL_ITEMS, 'eval.total_items']
 
@@ -70,7 +75,7 @@ MODEL_SOURCES: dict[str, _ModelLayout] = {
 }
 
 
-def _copy_latest_checkpoint(layout: _ModelLayout, dest: str):
+def _copy_latest_checkpoint(layout: _ModelLayout, dest: str, profile: pos3.Profile):
     """Copy only the latest checkpoint subdir from `layout.source` to `dest`.
 
     Preserves the inner directory structure expected by the vendor server.
@@ -86,7 +91,7 @@ def _copy_latest_checkpoint(layout: _ModelLayout, dest: str):
 
     logging.info(f'Copying latest checkpoint {latest!r} from {src_path} to {dest_path}')
     local = pos3.download(src_path)
-    pos3.upload(dest_path, local=local, sync_on_error=False, interval=None, profile=PUBLIC_WRITE)
+    pos3.upload(dest_path, local=local, sync_on_error=False, interval=None, profile=profile)
 
 
 def _check_dest_empty(dest: str, profile=None):
@@ -149,40 +154,54 @@ def verify_inference(dataset: Dataset, force: bool):
             raise SystemExit('Verification failed. Run without --force to proceed with warnings only.')
 
 
-@cfn.config(dataset=analysis_cfg.phail_teleop_release, dest=f'{DEST_ROOT}/v1.0/dataset/teleoperation/')
-def training(dataset: Dataset, dest: str):
+@cfn.config(
+    dataset=analysis_cfg.phail_teleop_release,
+    dest=f'{DEST_ROOT}/v1.0/dataset/teleoperation/',
+    write_endpoint=WRITE_ENDPOINT,
+)
+def training(dataset: Dataset, dest: str, write_endpoint: str):
     """Export fine-tuning dataset (DROID teleoperation with baked eval fields)."""
-    _check_dest_empty(dest, profile=PUBLIC_WRITE)
-    migrate_dataset(dataset, dest, profile=PUBLIC_WRITE)
+    profile = _write_profile(write_endpoint)
+    _check_dest_empty(dest, profile=profile)
+    migrate_dataset(dataset, dest, profile=profile)
 
 
-@cfn.config(dataset=analysis_cfg.phail_inference_prod_v1_0, dest=f'{DEST_ROOT}/v1.0/dataset/rollouts/')
-def inference(dataset: Dataset, dest: str):
+@cfn.config(
+    dataset=analysis_cfg.phail_inference_prod_v1_0,
+    dest=f'{DEST_ROOT}/v1.0/dataset/rollouts/',
+    write_endpoint=WRITE_ENDPOINT,
+)
+def inference(dataset: Dataset, dest: str, write_endpoint: str):
     """Export prod-filtered inference runs."""
-    _check_dest_empty(dest, profile=PUBLIC_WRITE)
+    profile = _write_profile(write_endpoint)
+    _check_dest_empty(dest, profile=profile)
     verify_inference(dataset=dataset, force=False)
-    migrate_dataset(dataset, dest, profile=PUBLIC_WRITE)
+    migrate_dataset(dataset, dest, profile=profile)
 
 
-@cfn.config(dataset=analysis_cfg.phail_human_release, dest=f'{DEST_ROOT}/v1.0/dataset/human/')
-def human(dataset: Dataset, dest: str):
+@cfn.config(
+    dataset=analysis_cfg.phail_human_release, dest=f'{DEST_ROOT}/v1.0/dataset/human/', write_endpoint=WRITE_ENDPOINT
+)
+def human(dataset: Dataset, dest: str, write_endpoint: str):
     """Export human baseline episodes."""
-    _check_dest_empty(dest, profile=PUBLIC_WRITE)
-    migrate_dataset(dataset, dest, profile=PUBLIC_WRITE)
+    profile = _write_profile(write_endpoint)
+    _check_dest_empty(dest, profile=profile)
+    migrate_dataset(dataset, dest, profile=profile)
 
 
-@cfn.config(dest_root=DEST_ROOT, version='v1.0')
-def models(dest_root: str, version: str):
+@cfn.config(dest_root=DEST_ROOT, version='v1.0', write_endpoint=WRITE_ENDPOINT)
+def models(dest_root: str, version: str, write_endpoint: str):
     """Copy latest checkpoint per vendor to the public release layout.
 
     Preserves each vendor's expected inner structure so a server pointed at
     `s3://.../models/<vendor>/` resolves the checkpoint via its normal
     `get_latest_checkpoint` call.
     """
+    profile = _write_profile(write_endpoint)
     for vendor, layout in MODEL_SOURCES.items():
         dest = f'{dest_root}/{version}/models/{vendor}/'
-        _check_dest_empty(dest, profile=PUBLIC_WRITE)
-        _copy_latest_checkpoint(layout, dest)
+        _check_dest_empty(dest, profile=profile)
+        _copy_latest_checkpoint(layout, dest, profile)
 
 
 @cfn.config(
@@ -192,23 +211,31 @@ def models(dest_root: str, version: str):
     dest_root=DEST_ROOT,
     version='v1.0',
     force=False,
+    write_endpoint=WRITE_ENDPOINT,
 )
 def release_all(
-    training_ds: Dataset, inference_ds: Dataset, human_ds: Dataset, dest_root: str, version: str, force: bool
+    training_ds: Dataset,
+    inference_ds: Dataset,
+    human_ds: Dataset,
+    dest_root: str,
+    version: str,
+    force: bool,
+    write_endpoint: str,
 ):
     """Full release: training + inference + human + models."""
+    profile = _write_profile(write_endpoint)
     dest = f'{dest_root}/{version}'
-    _check_dest_empty(f'{dest}/dataset/teleoperation/', profile=PUBLIC_WRITE)
-    _check_dest_empty(f'{dest}/dataset/rollouts/', profile=PUBLIC_WRITE)
-    _check_dest_empty(f'{dest}/dataset/human/', profile=PUBLIC_WRITE)
+    _check_dest_empty(f'{dest}/dataset/teleoperation/', profile=profile)
+    _check_dest_empty(f'{dest}/dataset/rollouts/', profile=profile)
+    _check_dest_empty(f'{dest}/dataset/human/', profile=profile)
     for vendor in MODEL_SOURCES:
-        _check_dest_empty(f'{dest}/models/{vendor}/', profile=PUBLIC_WRITE)
+        _check_dest_empty(f'{dest}/models/{vendor}/', profile=profile)
     verify_inference(dataset=inference_ds, force=force)
-    migrate_dataset(training_ds, f'{dest}/dataset/teleoperation/', profile=PUBLIC_WRITE)
-    migrate_dataset(inference_ds, f'{dest}/dataset/rollouts/', profile=PUBLIC_WRITE)
-    migrate_dataset(human_ds, f'{dest}/dataset/human/', profile=PUBLIC_WRITE)
+    migrate_dataset(training_ds, f'{dest}/dataset/teleoperation/', profile=profile)
+    migrate_dataset(inference_ds, f'{dest}/dataset/rollouts/', profile=profile)
+    migrate_dataset(human_ds, f'{dest}/dataset/human/', profile=profile)
     for vendor, layout in MODEL_SOURCES.items():
-        _copy_latest_checkpoint(layout, f'{dest}/models/{vendor}/')
+        _copy_latest_checkpoint(layout, f'{dest}/models/{vendor}/', profile)
 
 
 if __name__ == '__main__':
