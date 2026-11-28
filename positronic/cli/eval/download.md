@@ -1,7 +1,8 @@
 # Download the files of a run
 
 `positronic eval download` downloads each file that a finished run stored on the platform. It works for a
-simulator run and for a plan that the lab rig ran. Use the API key of the account that filed the run.
+simulator run and for a plan that the lab rig ran. Use the API key of the account that filed the run. For
+a rig plan filed for your organization, the key of any member of that organization works too.
 
 ```bash
 uv run positronic eval download --id=<hex id> --output_dir=<dir>
