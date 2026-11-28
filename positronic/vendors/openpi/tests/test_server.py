@@ -4,6 +4,7 @@ import json
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -35,13 +36,20 @@ from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 from positronic.vendors.openpi.server import COMMANDS, PREALLOCATE_ENV, DeadlineWebsocketClientPolicy, OpenpiSubprocess
 
 
+def _stub_popen(monkeypatch) -> mock.Mock:
+    """The ``subprocess.Popen`` of the openpi server module, which spawns nothing."""
+    popen = mock.Mock()
+    monkeypatch.setattr('positronic.vendors.openpi.server.subprocess', SimpleNamespace(Popen=popen))
+    return popen
+
+
 def _subprocess_env(monkeypatch) -> dict[str, str]:
     """The environment ``start`` gives the openpi subprocess."""
     monkeypatch.setattr(OpenpiSubprocess, '_wait_for_ready', lambda self: None)
-    with mock.patch('subprocess.Popen') as popen:
-        OpenpiSubprocess(
-            checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_positronic_lowmem', infer_timeout=120.0
-        ).start()
+    popen = _stub_popen(monkeypatch)
+    OpenpiSubprocess(
+        checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_positronic_lowmem', infer_timeout=120.0
+    ).start()
     return popen.call_args.kwargs['env']
 
 
@@ -251,9 +259,8 @@ def _start_ready_after(monkeypatch, seconds: float) -> None:
     monkeypatch.setattr(server_utils.time, 'monotonic', clock.monotonic)
     monkeypatch.setattr(server_utils.time, 'sleep', clock.sleep)
     monkeypatch.setattr(OpenpiSubprocess, '_is_ready', lambda self: clock.now >= seconds)
-    with mock.patch('subprocess.Popen') as popen:
-        popen.return_value.poll.return_value = None
-        OpenpiSubprocess(checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_droid', infer_timeout=120.0).start()
+    _stub_popen(monkeypatch).return_value.poll.return_value = None
+    OpenpiSubprocess(checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_droid', infer_timeout=120.0).start()
 
 
 def test_a_subprocess_that_starts_slower_than_300_s_still_serves(monkeypatch):

@@ -1,8 +1,10 @@
 """Completion delivery and time accounting without a control-system dependency."""
 
+import concurrent.futures
 import contextvars
 import threading
 from contextlib import closing
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -251,6 +253,12 @@ def test_durations_measure_the_call_and_ignore_late_reads(executors, monkeypatch
     assert answer.elapsed_sec == answer.execution_sec == expected
 
 
+def _stub_futures_wait(monkeypatch, wait) -> None:
+    """Replace the ``concurrent.futures.wait`` of the executor module with ``wait``."""
+    futures = SimpleNamespace(wait=wait, FIRST_COMPLETED=concurrent.futures.FIRST_COMPLETED)
+    monkeypatch.setattr(module, 'concurrent', SimpleNamespace(futures=futures))
+
+
 def test_charged_wait_is_bounded_by_the_time_still_owed(executors, monkeypatch):
     wall = [0]
     monkeypatch.setattr(module.time, 'monotonic_ns', lambda: wall[0])
@@ -263,7 +271,7 @@ def test_charged_wait_is_bounded_by_the_time_still_owed(executors, monkeypatch):
         waits.append(timeout)
         wall[0] += round(timeout * 1e9)
 
-    monkeypatch.setattr(module.concurrent.futures, 'wait', wait)
+    _stub_futures_wait(monkeypatch, wait)
     try:
         now[0] = 10_000_000
         assert runtime.wait(timeout_sec=0) == WaitResult(WaitStatus.TIMED_OUT)
@@ -282,7 +290,7 @@ def test_real_execution_never_waits_for_simulated_time(executors, charged, monke
     def forbidden_wait(*args, **kwargs):
         pytest.fail('Real execution waited for simulated time')
 
-    monkeypatch.setattr(module.concurrent.futures, 'wait', forbidden_wait)
+    _stub_futures_wait(monkeypatch, forbidden_wait)
     release = threading.Event()
     try:
         answer = cast(_UnchargedAnswer[int], runtime.submit(lambda: (release.wait(timeout=2), 42)[1]))
