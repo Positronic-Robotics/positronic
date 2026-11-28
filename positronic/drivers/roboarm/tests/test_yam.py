@@ -711,13 +711,15 @@ def test_the_bimanual_embodiment_states_a_frame_for_each_pose_signal_of_both_arm
         assert frames[f'{keys.ROBOT_COMMAND}.{side}{keys.POSE_SUFFIX}'].site == GRIPPER_SITE
 
 
-def test_the_yambox_stream_places_the_plate_the_table_and_the_walls_of_the_station_in_its_world_frame():
-    plate, table, right, front = roboarm_cfg.yambox_stream.instantiate().obstacles
-    # The feet stand at z 0.3125 on a plate 23.5 mm thick, and the table top is level with the bottom of the plate
-    np.testing.assert_allclose([plate.lower, plate.upper], [[0.07, -0.38, 0.289], [0.34, 0.38, 0.3125]])
-    assert table.upper[2] == pytest.approx(0.289)
-    assert right.upper[1] == pytest.approx(table.lower[1]), 'the right wall stands at the right edge of the table'
+def test_the_yambox_stream_places_the_plate_the_table_the_walls_and_the_camera_stand_in_its_world_frame():
+    plate, table, right, front, left, stand = roboarm_cfg.yambox_stream.instantiate().obstacles
+    # The feet stand at z 0.3125 on a plate 24 mm thick, and the table top is level with the bottom of the plate
+    np.testing.assert_allclose([plate.lower, plate.upper], [[0.07, -0.38, 0.2885], [0.34, 0.38, 0.3125]])
+    assert table.upper[2] == pytest.approx(plate.lower[2])
+    assert table.lower[1] - right.upper[1] == pytest.approx(0.22), 'the right wall is 22 cm from the table'
+    assert left.lower[1] - table.upper[1] == pytest.approx(0.22), 'the left wall is 22 cm from the table'
     assert front.lower[0] == pytest.approx(table.upper[0]), 'the front wall stands at the front edge of the table'
+    assert stand.upper[0] == pytest.approx(plate.lower[0]), 'the camera stand is behind the plate'
 
 
 def test_the_yambox_station_caps_the_stream_acceleration_and_the_other_bimanual_yams_do_not():

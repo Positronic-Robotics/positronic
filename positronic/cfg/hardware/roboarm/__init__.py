@@ -172,18 +172,32 @@ def yam_stream(obstacles: list['Box'], **fields: float | None) -> 'StreamTuning'
     return dataclasses.replace(UNLIMITED_STREAM, obstacles=tuple(obstacles), **fields)
 
 
-# The yambox station in the world frame of `yam_bimanual_yambox` (measured 2026-11-22). The feet of the arms stand at
-# x 0.30, y +-0.305, z 0.3125, on a plate 23.5 mm thick. The table top is level with the bottom of the plate.
-yambox_plate = box.override(lower=[0.07, -0.38, 0.289], upper=[0.34, 0.38, 0.3125])
-yambox_table = box.override(lower=[0.07, -0.585, 0.249], upper=[1.47, 0.615, 0.289])
-# The walls stand at the right (-y) and the front (+x) edges of the table, 5 cm thick and 1.5 m high
-yambox_wall_right = box.override(lower=[0.07, -0.635, 0.249], upper=[1.52, -0.585, 1.8])
-yambox_wall_front = box.override(lower=[1.47, -0.635, 0.249], upper=[1.52, 0.615, 1.8])
+# The yambox station in the world frame of `yam_bimanual_yambox` (measured 2026-11-28). The feet of the arms stand at
+# x 0.30, y +-0.305, z 0.3125, on a plate 24 mm thick, 760 mm wide and 270 mm deep. The table top is level with the
+# bottom of the plate and goes 1130 mm past its front, 205 mm past its right edge and 235 mm past its left edge.
+yambox_plate = box.override(lower=[0.07, -0.38, 0.2885], upper=[0.34, 0.38, 0.3125])
+yambox_table = box.override(lower=[0.07, -0.585, 0.2485], upper=[1.47, 0.615, 0.2885])
+# The walls of the room reach from the floor to the ceiling and are 15 cm thick. The front wall touches the front edge
+# of the table. The right and the left walls are 22 cm from the edges of the table.
+yambox_wall_right = box.override(lower=[-0.5, -0.955, 0.0], upper=[1.62, -0.805, 2.5])
+yambox_wall_left = box.override(lower=[-0.5, 0.835, 0.0], upper=[1.62, 0.985, 2.5])
+yambox_wall_front = box.override(lower=[1.47, -0.955, 0.0], upper=[1.62, 0.985, 2.5])
+# The stand of the top camera, 50 mm wide and 30 mm deep, behind the middle of the back edge of the plate. The camera
+# is at 1.19 m, above the reach of the arms.
+yambox_camera_stand = box.override(lower=[0.04, -0.025, 0.0], upper=[0.07, 0.025, 1.2])
 
 # The stream of the yambox station: a followed Cartesian target, as from teleop, starts and stops its joints smoothly,
-# and each arm keeps clear of the plate, the table and the walls
+# and each arm keeps clear of the plate, the table, the walls and the camera stand
 yambox_stream = yam_stream.override(
-    max_joint_accel_rad_s2=12.0, obstacles=[yambox_plate, yambox_table, yambox_wall_right, yambox_wall_front]
+    max_joint_accel_rad_s2=12.0,
+    obstacles=[
+        yambox_plate,
+        yambox_table,
+        yambox_wall_right,
+        yambox_wall_front,
+        yambox_wall_left,
+        yambox_camera_stand,
+    ],
 )
 
 

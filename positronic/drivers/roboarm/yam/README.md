@@ -34,10 +34,10 @@ world frame of `yam_bimanual_yambox` has the feet of the arms at x 0.30, y ±0.3
 The arms face +x.
 
 1. Measure the wall from the feet of an arm, and add the position of the feet.
-2. Add a box config beside `yambox_wall_right` and `yambox_wall_front`:
+2. Add a box config beside `yambox_wall_right`, `yambox_wall_left` and `yambox_wall_front`:
 
    ```python
-   yambox_wall_left = box.override(lower=[0.07, 0.615, 0.249], upper=[1.52, 0.665, 1.8])
+   yambox_wall_back = box.override(lower=[-0.65, -0.955, 0.0], upper=[-0.5, 0.985, 2.5])
    ```
 
 3. Add it to the `obstacles` list of `yambox_stream`.
@@ -46,4 +46,4 @@ To change a setting or a wall for one run, override it under the path of the emb
 the yambox eval, where the embodiment is `--eval.embodiment=@positronic.cfg.embodiment.yam_bimanual_yambox`:
 
 - `--eval.embodiment.stream.link_clearance_m=0.02` sets a setting.
-- `--eval.embodiment.stream.obstacles.2.upper=[1.52,-0.585,1.0]` moves the top of the right wall, the third obstacle.
+- `--eval.embodiment.stream.obstacles.2.upper=[1.62,-0.805,1.0]` moves the top of the right wall, the third obstacle.
