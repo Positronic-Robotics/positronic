@@ -19,6 +19,7 @@ def visible_gpus() -> list[str] | None:
             check=True,
         )
     except (OSError, subprocess.SubprocessError) as error:
-        logger.warning('nvidia-smi gives no GPU list: %s', error)
+        # The GPU list is optional session metadata, so a server without it still serves.
+        logger.error('nvidia-smi gives no GPU list: %s', error)
         return None
     return [line.strip() for line in listing.stdout.splitlines() if line.strip()]
