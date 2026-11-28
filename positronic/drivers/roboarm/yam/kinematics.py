@@ -31,8 +31,8 @@ REACH_FOLLOWS = 40
 # of FOLLOW_ITERATIONS takes about as long as FOLLOW_STEPS of them, and the check of an IK answer about CHECK_STEPS.
 FOLLOW_STEPS = 7
 CHECK_STEPS = 4
-# The bodies that keep clear of the obstacles, with the cell size of their points: one mesh vertex in each cell. The
-# mesh between two points reaches at most half a cell diagonal past them. The fingers are open, the widest they go.
+# The bodies that keep clear of the obstacles, with the cell size of their points: one mesh vertex in each cell, the
+# one nearest the middle of the vertices of the cell. The fingers are open, the widest they go.
 CLEAR_BODIES = {
     'link1': 0.01,
     'link2': 0.01,
@@ -40,8 +40,8 @@ CLEAR_BODIES = {
     'link4': 0.01,
     'link5': 0.01,
     'gripper': 0.01,
-    'tip_left': 0.004,
-    'tip_right': 0.004,
+    'tip_left': 0.002,
+    'tip_right': 0.002,
 }
 FINGERTIP_BODIES = ('tip_left', 'tip_right')
 FINGER_JOINT_NAMES = ('joint7', 'joint8')
@@ -67,7 +67,8 @@ class YamKinematics:
             self._model.joint(n).qposadr.item(): self._model.joint(n).range[1] for n in FINGER_JOINT_NAMES
         }
         self._clear_body_ids = np.array([self._model.body(name).id for name in CLEAR_BODIES])
-        self._clear_points, self._clear_point_bodies = self._mesh_points()
+        # `point_cover_m` is how far the farthest mesh vertex of the cell of each point is from it
+        self._clear_points, self._clear_point_bodies, self.point_cover_m = self._mesh_points()
         self.fingertip_points = np.isin(
             self._clear_body_ids[self._clear_point_bodies], [self._model.body(n).id for n in FINGERTIP_BODIES]
         )
@@ -212,12 +213,13 @@ class YamKinematics:
         jacobians = shift[bodies] + np.cross(turn[bodies], arm[:, :, None], axisa=1, axisb=1, axisc=1)
         return points, jacobians, bodies
 
-    def _mesh_points(self) -> tuple[np.ndarray, np.ndarray]:
-        """The points of ``CLEAR_BODIES`` in the frame of their body, and the index of the body of each point."""
+    def _mesh_points(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The points of ``CLEAR_BODIES`` in the frame of their body, the index of the body of each point, and how far
+        the farthest mesh vertex of the cell of each point is from it."""
         model, data = self._model, self._data
         data.qpos[:] = 0.0
         mj.mj_kinematics(model, data)
-        points, bodies = [], []
+        points, bodies, covers = [], [], []
         for i, (name, cell) in enumerate(CLEAR_BODIES.items()):
             body = model.body(name).id
             vertices = []
@@ -229,10 +231,13 @@ class YamKinematics:
                 world = model.mesh_vert[first : first + count] @ data.geom_xmat[g].reshape(3, 3).T + data.geom_xpos[g]
                 vertices.append((world - data.xpos[body]) @ data.xmat[body].reshape(3, 3))
             local = np.vstack(vertices)
-            _, one_a_cell = np.unique(np.round(local / cell), axis=0, return_index=True)
-            points.append(local[np.sort(one_a_cell)])
-            bodies.append(np.full(len(one_a_cell), i))
-        return np.vstack(points), np.concatenate(bodies)
+            _, of_cell = np.unique(np.round(local / cell), axis=0, return_inverse=True)
+            for members in (local[of_cell.ravel() == c] for c in range(of_cell.max() + 1)):
+                point = members[np.argmin(np.linalg.norm(members - members.mean(axis=0), axis=1))]
+                points.append(point)
+                covers.append(float(np.max(np.linalg.norm(members - point, axis=1))))
+                bodies.append(i)
+        return np.array(points), np.array(bodies), np.array(covers)
 
     @staticmethod
     def _reach_postures(x: float, y: float) -> list[np.ndarray]:

@@ -1455,12 +1455,13 @@ CLEAR = StreamTuning(obstacles=(TABLE, RIGHT_WALL))
 
 
 def _gaps(joints: np.ndarray, boxes=(TABLE, RIGHT_WALL), base=geom.Transform3D.identity) -> tuple[np.ndarray, ...]:
-    """The least gap of the fingertips and of the rest of the arm to ``boxes``, at each of ``joints``."""
+    """The least gap of the mesh of the fingertips and of the rest of the arm to ``boxes``, at each of ``joints``: the
+    gap of each point less how far the mesh vertices near it reach from it."""
     kinematics, tips, links = YamKinematics(), [], []
     matrix = base.as_matrix
     for q in joints:
         points = kinematics.clear_points(q)[0] @ matrix[:3, :3].T + matrix[:3, 3]
-        least = distances(points, boxes)[0].min(axis=1)
+        least = distances(points, boxes)[0].min(axis=1) - kinematics.point_cover_m
         tips.append(least[kinematics.fingertip_points].min())
         links.append(least[~kinematics.fingertip_points].min())
     return np.array(tips), np.array(links)

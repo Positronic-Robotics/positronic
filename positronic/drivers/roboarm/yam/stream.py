@@ -37,9 +37,9 @@ class StreamTuning:
 
     Each command to the chain, of any move, keeps the arm clear of ``obstacles``: a point of the arm moves toward an
     obstacle no faster than ``approach_rate_per_s`` times its gap, and stops at the gap of zero. Along the obstacle it
-    moves freely. The gap of a fingertip point is its distance less ``fingertip_clearance_m``, which can be negative
-    so that the fingertips press on the table. The gap of any other point is its distance less
-    ``link_clearance_m``.
+    moves freely. A point stands for the mesh vertices near it, so its gap is its distance less how far they reach
+    from it, less ``fingertip_clearance_m`` for a fingertip point and ``link_clearance_m`` for any other point.
+    ``fingertip_clearance_m`` can be negative, so that the fingertips press on the table.
     """
 
     max_joint_accel_rad_s2: float | None = None

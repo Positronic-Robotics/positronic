@@ -569,6 +569,7 @@ class _Arm(DriverRun[command.CommandType]):
         base = self._base_pose.as_matrix
         distance, normal = distances(points @ base[:3, :3].T + base[:3, 3], stream.obstacles)
         clearance = np.where(self._kin.fingertip_points, stream.fingertip_clearance_m, stream.link_clearance_m)
+        clearance = clearance + self._kin.point_cover_m  # the mesh near a point reaches past it by its cover
         return distance - clearance[:, None], normal @ base[:3, :3], jacobians, bodies
 
     def _blocked(self, q: np.ndarray) -> bool:
