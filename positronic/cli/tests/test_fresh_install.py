@@ -104,7 +104,7 @@ ANSWERS: dict[str, object] = {
         ]
     },
     routes.SUBMISSIONS_CANCEL: {'status': 'cancelled', 'refunded': True},
-    # An empty listing, so `eval download` writes nothing into the checkout.
+    # `eval download` writes nothing into the checkout from an empty listing.
     routes.SUBMISSIONS_ARTIFACTS: {'artifacts': []},
     routes.LEADERBOARDS_GET: {
         'leaderboard': 'fake.smoke',

@@ -209,9 +209,10 @@ def download(id: str, output_dir: str, eval: str | None = None, platform_url: st
     files of one eval into `output_dir`. A file that is already there with its listed size is not downloaded again.
     """
     run = parse_id(id, SubmissionId)
+    # The CLI reads a value such as `1` as a number, and a directory or an eval can have that name.
     with refusing_bad_input():
-        named = None if eval is None else EvalRef(eval)
-    root = Path(output_dir).expanduser().resolve()
+        named = None if eval is None else EvalRef(str(eval))
+    root = Path(str(output_dir)).expanduser().resolve()
     with gateway(platform_url) as client, httpx.Client(timeout=DEFAULT_TIMEOUT_S) as files:
         for each, directory in _evals_to_download(client, run, named, root):
             _download_eval(client, files, run, each, directory)

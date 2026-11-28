@@ -581,6 +581,17 @@ def test_download_of_a_named_eval_writes_its_files_into_the_directory(platform, 
     assert platform.request_to(routes.SUBMISSIONS_ARTIFACTS).url.params['eval'] == 'example.part_b'
 
 
+def test_download_takes_a_directory_and_an_eval_whose_names_read_as_numbers(platform, store, tmp_path, monkeypatch):
+    _pages(platform, store.entries({'result.json': b'{}'}))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.argv', ['positronic', 'eval', 'download', f'--id={ID}', '--output_dir=1', '--eval=1'])
+
+    _internal_main()
+
+    assert (tmp_path / '1' / 'result.json').read_bytes() == b'{}'
+    assert platform.request_to(routes.SUBMISSIONS_ARTIFACTS).url.params['eval'] == '1'
+
+
 def test_download_again_fetches_only_the_files_that_are_not_complete(platform, store, run_command, tmp_path, capsys):
     result, log = store.entries({'result.json': b'{}', 'policy.log': b'the whole log'})
     (tmp_path / 'result.json').write_bytes(b'{}')
