@@ -45,6 +45,11 @@ CLEAR_BODIES = {
 }
 FINGERTIP_BODIES = ('tip_left', 'tip_right')
 FINGER_JOINT_NAMES = ('joint7', 'joint8')
+# The fingertip points stand at this many openings of the fingers, from closed to open, so that an obstacle between the
+# open fingers is not where the fingers close. An obstacle thinner than the step between two openings can fit between.
+FINGER_OPENINGS = 3
+# The cell size of the fingertip points at the openings short of open
+CLOSING_CELL_M = 0.004
 
 
 # TODO(#517): move this MJCF FK/IK beside `drivers/roboarm/kinematics.py`, in its vocabulary, so the MuJoCo sim
@@ -214,8 +219,9 @@ class YamKinematics:
         return points, jacobians, bodies
 
     def _mesh_points(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """The points of ``CLEAR_BODIES`` in the frame of their body, the index of the body of each point, and how far
-        the farthest mesh vertex of the cell of each point is from it."""
+        """The points of ``CLEAR_BODIES`` in the frame of their body at open fingers, the fingertip points at each of
+        ``FINGER_OPENINGS``, the index of the body of each point, and how far the farthest mesh vertex of the cell of
+        each point is from it."""
         model, data = self._model, self._data
         data.qpos[:] = 0.0
         mj.mj_kinematics(model, data)
@@ -231,12 +237,19 @@ class YamKinematics:
                 world = model.mesh_vert[first : first + count] @ data.geom_xmat[g].reshape(3, 3).T + data.geom_xpos[g]
                 vertices.append((world - data.xpos[body]) @ data.xmat[body].reshape(3, 3))
             local = np.vstack(vertices)
-            _, of_cell = np.unique(np.round(local / cell), axis=0, return_inverse=True)
-            for members in (local[of_cell.ravel() == c] for c in range(of_cell.max() + 1)):
-                point = members[np.argmin(np.linalg.norm(members - members.mean(axis=0), axis=1))]
-                points.append(point)
-                covers.append(float(np.max(np.linalg.norm(members - point, axis=1))))
-                bodies.append(i)
+            cells = [(np.zeros(3), cell)]
+            if name in FINGERTIP_BODIES:  # a finger slides along its joint axis in its own frame
+                joint = next(model.joint(n) for n in FINGER_JOINT_NAMES if model.joint(n).bodyid.item() == body)
+                low, high = joint.range
+                closing = np.linspace(low, high, FINGER_OPENINGS)[:-1]
+                cells += [((opening - high) * joint.axis, CLOSING_CELL_M) for opening in closing]
+            for slide, size in cells:
+                _, of_cell = np.unique(np.round(local / size), axis=0, return_inverse=True)
+                for members in (local[of_cell.ravel() == c] for c in range(of_cell.max() + 1)):
+                    point = members[np.argmin(np.linalg.norm(members - members.mean(axis=0), axis=1))]
+                    points.append(point + slide)
+                    covers.append(float(np.max(np.linalg.norm(members - point, axis=1))))
+                    bodies.append(i)
         return np.array(points), np.array(bodies), np.array(covers)
 
     @staticmethod

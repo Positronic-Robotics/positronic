@@ -32,6 +32,7 @@ from positronic.drivers.roboarm.models import (
     YAM_BASE_IN_EARLIER_BASE,
     YAM_GRASP_SITE_FRAME,
     YAM_JOINT_NAMES,
+    YAM_MJCF_PATH,
     bundled_yam_model,
 )
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
@@ -40,7 +41,13 @@ from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam import kinematics as yam_kinematics
 from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning
-from positronic.drivers.roboarm.yam.kinematics import FOLLOW_STEPS, IK_POS_TOL, YamKinematics
+from positronic.drivers.roboarm.yam.kinematics import (
+    CLEAR_BODIES,
+    FINGER_JOINT_NAMES,
+    FOLLOW_STEPS,
+    IK_POS_TOL,
+    YamKinematics,
+)
 from positronic.drivers.roboarm.yam.stream import UNLIMITED_STREAM, Box, StreamTuning, bounded_step, distances
 from positronic.drivers.utils import RecoveryOutcome
 from positronic.eval import Embodiment, Task
@@ -50,6 +57,7 @@ from positronic.policy.harness import Harness, Rollout
 from positronic.simulator.amazon_abc import mapping as abc_mapping
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
+from positronic.utils import package_assets_path
 
 PARK = np.zeros(6)
 RAISED = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
@@ -1629,6 +1637,34 @@ def test_a_blocking_move_that_a_wall_holds_back_arrives_after_it_catches_up(worl
         answer.result()
     finally:
         rig.loop.close()
+
+
+@pytest.mark.parametrize('opening', [0.0, 0.5, 1.0])
+def test_the_clearance_points_cover_every_mesh_vertex_of_the_arm_at_any_opening_of_the_fingers(opening):
+    kinematics = YamKinematics()
+    q = np.array([0.3, 1.2, 0.9, 0.4, -0.5, 0.7])
+    points, _, bodies = kinematics.clear_points(q)
+    model = mj.MjModel.from_xml_path(package_assets_path(YAM_MJCF_PATH))
+    data = mj.MjData(model)
+    for name in YAM_JOINT_NAMES:
+        data.qpos[model.joint(name).qposadr.item()] = q[YAM_JOINT_NAMES.index(name)]
+    for name in FINGER_JOINT_NAMES:
+        low, high = model.joint(name).range
+        data.qpos[model.joint(name).qposadr.item()] = low + opening * (high - low)
+    mj.mj_kinematics(model, data)
+    for i, name in enumerate(CLEAR_BODIES):
+        body = model.body(name).id
+        meshes = [g for g in range(model.ngeom) if model.geom_bodyid[g] == body and model.geom_dataid[g] >= 0]
+        vertices = np.vstack([
+            model.mesh_vert[model.mesh_vertadr[model.geom_dataid[g]] :][: model.mesh_vertnum[model.geom_dataid[g]]]
+            @ data.geom_xmat[g].reshape(3, 3).T
+            + data.geom_xpos[g]
+            for g in meshes
+            if model.geom_type[g] == mj.mjtGeom.mjGEOM_MESH
+        ])
+        mine = bodies == i
+        reach = np.linalg.norm(vertices[:, None] - points[mine][None], axis=2) - kinematics.point_cover_m[mine]
+        assert np.all(reach.min(axis=1) <= 1e-9), f'a mesh vertex of {name} is out of the cover of its points'
 
 
 def test_a_park_with_obstacles_corrects_a_servo_gap_past_the_joint_limits():
