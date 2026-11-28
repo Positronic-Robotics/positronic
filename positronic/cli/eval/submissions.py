@@ -123,14 +123,6 @@ def catalog(platform_url: str | None = None, json: bool = False):
         print(tasks.model_dump_json(indent=2))
 
 
-def _local_path(directory: Path, key: str) -> Path:
-    """Where the file that `key` names goes under `directory`."""
-    path = PurePosixPath(key)
-    if path.is_absolute() or '..' in path.parts:
-        raise CommandFailed(f'the platform named a file outside the run: {key!r}', Fault.PLATFORM)
-    return directory.joinpath(*path.parts)
-
-
 def _stream(files: httpx.Client, entry: ArtifactEntry, partial: Path) -> None:
     """Write the body that the signed URL of `entry` answers to `partial`. No message names the URL: it is a
     credential for its file."""
@@ -145,10 +137,8 @@ def _stream(files: httpx.Client, entry: ArtifactEntry, partial: Path) -> None:
                 out.write(chunk)
 
 
-def _fetch(files: httpx.Client, entry: ArtifactEntry, target: Path) -> bool:
-    """Write the file of `entry` to `target`. False where `target` already holds a file of the listed size."""
-    if target.is_file() and target.stat().st_size == entry.size:
-        return False
+def _fetch(files: httpx.Client, entry: ArtifactEntry, target: Path) -> None:
+    """Write the file of `entry` to `target`, and refuse a file that is not of the listed size."""
     target.parent.mkdir(parents=True, exist_ok=True)
     # A file that stops part way stays under this name, so a later run does not take it as complete.
     partial = target.with_name(f'{target.name}.part')
@@ -160,13 +150,21 @@ def _fetch(files: httpx.Client, entry: ArtifactEntry, target: Path) -> bool:
     if got != entry.size:
         raise CommandFailed(f'{entry.key}: the store sent {got} of {entry.size} bytes', Fault.PLATFORM)
     partial.replace(target)
-    return True
+
+
+def _local_path(directory: Path, key: str) -> Path:
+    """Where the file that `key` names goes under `directory`."""
+    path = PurePosixPath(key)
+    if path.is_absolute() or '..' in path.parts:
+        raise CommandFailed(f'the platform named a file outside the run: {key!r}', Fault.PLATFORM)
+    return directory.joinpath(*path.parts)
 
 
 def _download_eval(
     client: PlatformClient, files: httpx.Client, run: SubmissionId, eval: EvalRef | None, directory: Path
 ) -> None:
-    """Every page of `list_artifacts` for one eval of `run`, each file written under `directory`.
+    """Every page of `list_artifacts` for one eval of `run`, each file written under `directory`. A file that is
+    already there with its listed size is kept.
 
     A page is fetched only when the files of the page before it are written: its signed URLs expire.
     """
@@ -175,10 +173,12 @@ def _download_eval(
     while True:
         page = client.list_artifacts(run, eval=eval, after=cursor)
         for entry in page.artifacts:
-            if _fetch(files, entry, _local_path(directory, entry.key)):
-                fetched += 1
-            else:
+            target = _local_path(directory, entry.key)
+            if target.is_file() and target.stat().st_size == entry.size:
                 kept += 1
+                continue
+            _fetch(files, entry, target)
+            fetched += 1
         if page.next is None:
             break
         cursor = page.next
