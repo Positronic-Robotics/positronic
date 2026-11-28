@@ -1,6 +1,7 @@
 """The client side of a Modal Server with sticky sessions."""
 
 import atexit
+import gc
 import http.client
 import json
 import pickle
@@ -8,6 +9,7 @@ import socket
 import ssl
 import threading
 import time
+import weakref
 from collections.abc import Iterator, Mapping
 from http import HTTPStatus
 from unittest.mock import patch
@@ -21,12 +23,18 @@ _CREDENTIALS = {'Modal-Key': 'KEY', 'Modal-Secret': 'SECRET'}
 _EDGE_POST = modal.ModalClientWire._post
 
 
+def _plain(headers: Mapping[str, str]) -> dict[str, str]:
+    """Plain copies of ``headers``' values, so a fake holds no reference to a caller's value."""
+    return {name: str(value) for name, value in headers.items()}
+
+
 class FakeEdge:
     """The Modal edge's session calls. A start answers the next token, unless ``refuse`` names a status first."""
 
     def __init__(self) -> None:
         self.starts: list[Mapping[str, str]] = []
         self.ended: list[str] = []
+        self.end_headers: list[Mapping[str, str]] = []
         self.refuse: list[int] = []
         # A start blocks until this is set, as a start on a cold app waits for a container.
         self.container_free = threading.Event()
@@ -42,9 +50,10 @@ class FakeEdge:
         if path == modal.TERMINATE_PATH:
             self.terminate_free.wait()
             self.ended.append(headers[modal.SESSION_TOKEN_HEADER])
+            self.end_headers.append(_plain(headers))
             return HTTPStatus.OK, b''
         assert path == modal.START_PATH
-        self.starts.append({**headers, 'host': root.host})
+        self.starts.append({**_plain(headers), 'host': root.host})
         if self.refuse:
             return self.refuse.pop(0), b''
         self.container_free.wait()
@@ -81,6 +90,7 @@ class FakeWire(wire.ClientWire[wire.HostPortAddress]):
 
     def __init__(self) -> None:
         self.dialled: list[str] = []
+        self.dial_headers: list[Mapping[str, str]] = []
         self.called: list[str] = []
         self.ended: set[str] = set()
         self.refusals: list[wire.Refusal] = []
@@ -97,6 +107,7 @@ class FakeWire(wire.ClientWire[wire.HostPortAddress]):
     def dial(self, address: wire.HostPortAddress, headers: Mapping[str, str] | None, open_timeout: float):
         token = self._token(headers)
         self.dialled.append(token)
+        self.dial_headers.append(dict(headers or {}))
         if self.refusals:
             raise wire.ConnectRefused(self.refusals.pop(0), 'refused')
         if token in self.ended:
@@ -165,6 +176,19 @@ def test_a_dial_starts_a_session_with_the_credentials_and_dials_its_token(modal_
     assert edge.starts[0]['Modal-Key'] == 'KEY'
     assert edge.starts[0][modal.IDLE_TIMEOUT_HEADER] == str(modal.IDLE_TIMEOUT)
     assert inner.dialled == ['token-1']
+
+
+def test_a_bearer_token_opens_the_session_start_and_end_and_the_dial_carries_only_the_session_token(
+    modal_wire, edge, inner
+):
+    proxy_token = {'Authorization': 'Bearer wk-id.ws-secret'}
+
+    modal_wire.dial(_ADDRESS, proxy_token, 5.0).close()
+    modal_wire._wait_for_ends()
+
+    assert edge.starts[0]['Authorization'] == 'Bearer wk-id.ws-secret'
+    assert edge.end_headers[0]['Authorization'] == 'Bearer wk-id.ws-secret'
+    assert inner.dial_headers == [{modal.SESSION_HEADER: 'Bearer token-1'}]
 
 
 def test_a_send_gives_its_timeout_to_the_wire_under_it(modal_wire, inner):
@@ -327,7 +351,7 @@ class FakeTimer:
 
     made: list['FakeTimer'] = []
 
-    def __init__(self, interval: float, function, args) -> None:
+    def __init__(self, interval: float, function, args=()) -> None:
         self.interval, self.function, self.args = interval, function, args
         self.daemon = False
         FakeTimer.made.append(self)
@@ -346,7 +370,7 @@ def test_a_dropped_session_no_dial_takes_ends_after_the_idle_timeout(modal_wire,
     monkeypatch.setattr(FakeTimer, 'made', [])
     monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
     _drop(modal_wire.dial(_ADDRESS, _CREDENTIALS, 5.0))
-    [timer] = FakeTimer.made
+    timer = FakeTimer.made[-1]
 
     timer.fire()
 
@@ -365,7 +389,7 @@ def test_a_wire_given_an_idle_timeout_starts_and_parks_its_sessions_with_it(edge
     _drop(client_wire.dial(_ADDRESS, _CREDENTIALS, 5.0))
 
     assert edge.starts[0][modal.IDLE_TIMEOUT_HEADER] == '30'
-    assert FakeTimer.made[0].interval == 30
+    assert FakeTimer.made[-1].interval == 30
     client_wire.end_all()
 
 
@@ -373,9 +397,10 @@ def test_a_dropped_session_a_dial_took_is_not_ended_by_its_timer(modal_wire, edg
     monkeypatch.setattr(FakeTimer, 'made', [])
     monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
     _drop(modal_wire.dial(_ADDRESS, _CREDENTIALS, 5.0))
+    parked = FakeTimer.made[-1]
     modal_wire.dial(_ADDRESS, _CREDENTIALS, 5.0)
 
-    FakeTimer.made[0].fire()
+    parked.fire()
 
     modal_wire._wait_for_ends()
     assert edge.ended == []
@@ -579,3 +604,155 @@ def test_a_start_answer_without_a_token_a_header_holds_is_final(modal_wire, answ
         modal_wire.dial(_ADDRESS, _CREDENTIALS, 5.0)
 
     assert refused.value.refusal is wire.Refusal.FINAL
+
+
+def _keepalive_waits(inner: FakeWire) -> tuple[threading.Event, threading.Event]:
+    """Make the next keepalive on ``inner`` wait: the first event says it runs, and the second lets it answer."""
+    running, answer = threading.Event(), threading.Event()
+    keepalive = inner.keepalive
+
+    def waiting(address: wire.HostPortAddress, headers: Mapping[str, str] | None, timeout: float) -> int:
+        running.set()
+        answer.wait(5.0)
+        return keepalive(address, headers, timeout)
+
+    inner.keepalive = waiting  # type: ignore[method-assign]
+    return running, answer
+
+
+class _Secret(str):
+    """A credential value a weak reference can follow, to show when the wire lets it go."""
+
+
+def _credentials() -> tuple[dict[str, str], weakref.ref[_Secret]]:
+    secret = _Secret('SECRET')
+    return {'Modal-Key': 'KEY', 'Modal-Secret': secret}, weakref.ref(secret)
+
+
+def _close(modal_wire: modal.ModalClientWire, edge: FakeEdge, credentials: Mapping[str, str]) -> None:
+    modal_wire.dial(_ADDRESS, credentials, 5.0).close()
+
+
+def _drop_and_time_out(modal_wire: modal.ModalClientWire, edge: FakeEdge, credentials: Mapping[str, str]) -> None:
+    _drop(modal_wire.dial(_ADDRESS, credentials, 5.0))
+    FakeTimer.made[-1].fire()
+
+
+def _spare_times_out(modal_wire: modal.ModalClientWire, edge: FakeEdge, credentials: Mapping[str, str]) -> None:
+    modal_wire.keepalive(_ADDRESS, credentials, 5.0)
+    FakeTimer.made[-1].fire()
+
+
+def _end_all(modal_wire: modal.ModalClientWire, edge: FakeEdge, credentials: Mapping[str, str]) -> None:
+    _drop(modal_wire.dial(_ADDRESS, credentials, 5.0))
+    modal_wire.keepalive(_ADDRESS, credentials, 5.0)
+    modal_wire.end_all()
+
+
+def _start_refused(modal_wire: modal.ModalClientWire, edge: FakeEdge, credentials: Mapping[str, str]) -> None:
+    edge.refuse = [HTTPStatus.UNAUTHORIZED]
+    with pytest.raises(wire.ConnectRefused):
+        modal_wire.dial(_ADDRESS, credentials, 5.0)
+
+
+@pytest.mark.parametrize('last_session_ends', [_close, _drop_and_time_out, _spare_times_out, _end_all, _start_refused])
+def test_an_endpoint_keeps_no_credentials_after_its_last_session_ends(modal_wire, edge, monkeypatch, last_session_ends):
+    monkeypatch.setattr(FakeTimer, 'made', [])
+    monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
+    credentials, secret = _credentials()
+
+    last_session_ends(modal_wire, edge, credentials)
+
+    modal_wire._wait_for_ends()
+    del credentials
+    FakeTimer.made.clear()
+    gc.collect()
+    assert secret() is None
+
+
+def test_a_spare_no_call_uses_ends_after_the_idle_timeout(modal_wire, edge, inner, monkeypatch):
+    monkeypatch.setattr(FakeTimer, 'made', [])
+    monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
+    modal_wire.keepalive(_ADDRESS, _CREDENTIALS, 5.0)
+    timer = FakeTimer.made[-1]
+
+    timer.fire()
+
+    assert timer.interval == modal.IDLE_TIMEOUT
+    assert edge.ended == ['token-1']
+    modal_wire.keepalive(_ADDRESS, _CREDENTIALS, 5.0)
+    assert inner.called == ['token-1', 'token-2']
+
+
+def _hold(modal_wire: modal.ModalClientWire, edge: FakeEdge, credentials: Mapping[str, str]) -> None:
+    modal_wire.dial(_ADDRESS, credentials, 5.0)
+
+
+def _park(modal_wire: modal.ModalClientWire, edge: FakeEdge, credentials: Mapping[str, str]) -> None:
+    dropped, closed = modal_wire.dial(_ADDRESS, credentials, 5.0), modal_wire.dial(_ADDRESS, credentials, 5.0)
+    _drop(dropped)
+    closed.close()
+
+
+def _keep_a_spare(modal_wire: modal.ModalClientWire, edge: FakeEdge, credentials: Mapping[str, str]) -> None:
+    modal_wire.keepalive(_ADDRESS, credentials, 5.0)
+
+
+def _keep_a_spare_past_its_first_timeout(
+    modal_wire: modal.ModalClientWire, edge: FakeEdge, credentials: Mapping[str, str]
+) -> None:
+    modal_wire.keepalive(_ADDRESS, credentials, 5.0)
+    first = FakeTimer.made[-1]
+    modal_wire.keepalive(_ADDRESS, credentials, 5.0)
+    first.fire()
+
+
+def _start_on_a_cold_app(modal_wire: modal.ModalClientWire, edge: FakeEdge, credentials: Mapping[str, str]) -> None:
+    edge.container_free.clear()
+    with pytest.raises(wire.ConnectRefused):
+        modal_wire.dial(_ADDRESS, credentials, 0.05)
+
+
+@pytest.mark.parametrize(
+    'session', [_hold, _park, _keep_a_spare, _keep_a_spare_past_its_first_timeout, _start_on_a_cold_app]
+)
+def test_an_endpoint_with_a_live_session_or_a_running_start_keeps_its_credentials(
+    modal_wire, edge, monkeypatch, session
+):
+    monkeypatch.setattr(FakeTimer, 'made', [])
+    monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
+
+    credentials, secret = _credentials()
+
+    session(modal_wire, edge, credentials)
+
+    modal_wire._wait_for_ends()
+    del credentials
+    gc.collect()
+    assert secret() is not None
+    assert 'token-1' not in edge.ended
+
+
+def test_a_session_a_call_in_flight_starts_after_the_last_session_ends_is_ended(modal_wire, edge, inner, monkeypatch):
+    monkeypatch.setattr(FakeTimer, 'made', [])
+    monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
+    credentials, secret = _credentials()
+    conn = modal_wire.dial(_ADDRESS, credentials, 5.0)
+    running, answer = _keepalive_waits(inner)
+    keepalive = threading.Thread(target=modal_wire.keepalive, args=(_ADDRESS, credentials, 5.0))
+    del credentials
+    keepalive.start()
+    assert running.wait(5.0)
+
+    conn.close()
+    modal_wire._wait_for_ends()
+    inner.ended.add('token-1')
+    answer.set()
+    keepalive.join(5.0)
+    modal_wire.end_all()
+    FakeTimer.made.clear()
+    gc.collect()
+
+    assert inner.called == ['token-1', 'token-2']
+    assert edge.ended == ['token-1', 'token-2']
+    assert secret() is None
