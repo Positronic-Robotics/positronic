@@ -1149,7 +1149,7 @@ def test_a_capped_acceleration_starts_and_stops_a_followed_cartesian_move_within
     rig.loop.close()
 
 
-def test_a_late_tick_does_not_let_a_capped_followed_move_speed_up_faster_than_the_cap():
+def test_a_late_tick_does_not_let_a_capped_followed_move_change_its_speed_faster_than_the_cap():
     accel = 12.0
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
     try:
@@ -1164,15 +1164,18 @@ def test_a_late_tick_does_not_let_a_capped_followed_move_speed_up_faster_than_th
             command_joint_pos(joint_pos)
 
         rig.vendor.command_joint_pos = record
-        for i in range(60):
+        for i in range(200):  # the move speeds up, slows down and stops
             rig.commands.push(command.CartesianPosition(there))
             wait = next(rig.loop)
             if isinstance(wait, pimm.Sleep):
-                rig.clock.advance(wait.seconds + (0.006 if i % 3 == 0 else 0.0))  # each third wake is 6 ms late
+                late = i >= 30 and i % 3 == 0  # from 0.3 s on, at speed, each third wake is 6 ms late
+                rig.clock.advance(wait.seconds + (0.006 if late else 0.0))
         times = np.array([t for t, _ in sent])
         joints = np.array([q for _, q in sent])
-        speeds = np.abs(np.diff(joints, axis=0) / np.diff(times)[:, None])
-        assert np.max(np.diff(speeds, axis=0)) <= accel / yam._CONTROL_HZ * (1 + 1e-6)
+        intervals = np.diff(times)
+        speeds = np.diff(joints, axis=0) / intervals[:, None]
+        changes = np.max(np.abs(np.diff(speeds, axis=0)), axis=1)
+        assert np.all(changes <= accel * intervals[1:] * (1 + 1e-6))
     finally:
         rig.loop.close()
 

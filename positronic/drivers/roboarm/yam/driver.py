@@ -490,6 +490,10 @@ class _Arm(DriverRun[command.CommandType]):
         if receipt is not None:
             receipt.applied()
 
+    # Under an acceleration cap a step covers the real time since the last joints sent, up to this, so that a late
+    # tick keeps the joint speed. With no acceleration cap a late tick does not catch up.
+    _MAX_CATCH_UP_S = 0.04
+
     def command_step_toward(
         self,
         target: np.ndarray,
@@ -500,14 +504,14 @@ class _Arm(DriverRun[command.CommandType]):
         top: float | None = None,
     ) -> None:
         """Command the grip, and the joints toward ``target`` as far as the speed cap ``top`` (the stream cap when None)
-        and the acceleration cap ``accel`` allow since the last joints sent, counting at most one tick: a late tick does
-        not catch up. The speed of the step is over the real time since the last joints sent, which the chain held.
+        and the acceleration cap ``accel`` allow since the last joints sent: at most one tick with no ``accel``, and at
+        most ``_MAX_CATCH_UP_S`` with one. The speed of the step is over the real time since the last joints sent.
         ``receipt`` is of the command that asked for ``target``."""
         sent = self._sent_joints
         if sent is None:
             raise RuntimeError('the chain has received no joints to step from')
         interval = self.clock.now() - self._sent_at
-        elapsed = min(interval, 1 / _CONTROL_HZ)
+        elapsed = min(interval, 1 / _CONTROL_HZ if accel is None else self._MAX_CATCH_UP_S)
         top = self._MAX_STREAMED_JOINT_SPEED_RAD_S if top is None else top
         joints = self._next_joints(sent, self._sent_speed, target, elapsed, accel, top)
         speed = (joints - sent) / interval if interval > 0 else np.zeros_like(sent)
