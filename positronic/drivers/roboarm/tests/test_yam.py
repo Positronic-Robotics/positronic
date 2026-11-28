@@ -1149,6 +1149,20 @@ def test_a_capped_acceleration_starts_and_stops_a_followed_cartesian_move_within
     rig.loop.close()
 
 
+def test_a_capped_descent_that_stops_does_not_pass_below_its_stop_height():
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        stop = start.translation + np.array([0.0, 0.0, -0.18])
+        poses = _line(start.translation, stop, start.rotation, 0.18 / 0.3)
+        asked = _stream_poses(rig, poses + [poses[-1]] * 250)
+        lowest = min(YamKinematics().fk(q).translation[2] for q in asked)
+        assert lowest > stop[2] - 0.0005, f'the tool went {1000 * (stop[2] - lowest):.1f} mm below its stop height'
+    finally:
+        rig.loop.close()
+
+
 def test_a_streamed_joint_target_keeps_the_speed_cap_alone_under_an_acceleration_cap():
     rig = Rig(stream=StreamTuning(max_joint_accel_rad_s2=1.0))
     rig.rest()
@@ -1164,7 +1178,7 @@ def test_a_turn_to_another_posture_starts_and_stops_within_the_acceleration_cap_
     accel, turn_speed = 12.0, 1.0
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel, turn_speed_rad_s=turn_speed))
     rig.ready()
-    poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base([-230.0])[-1]] * 800
+    poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base(np.array([-230.0]))[-1]] * 800
     asked = _stream_poses(rig, poses)
     assert asked[-1][0] > np.radians(120), 'joint 1 did not turn around the other way'
     speeds = np.diff(asked, axis=0) * yam._CONTROL_HZ

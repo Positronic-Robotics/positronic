@@ -534,7 +534,10 @@ class _Arm(DriverRun[command.CommandType]):
         # faster a change than that. The continuous sqrt(2 a d) brakes a tick late and passes the target.
         brake = accel * elapsed
         limit = np.minimum(np.sqrt(brake**2 / 4 + 2.0 * accel * np.abs(step)) - brake / 2, top)
-        wanted = np.clip(step / elapsed, -limit, limit)
+        # One scale for every joint keeps the step on its line to ``target``; a joint at rest there limits nothing
+        raw = step / elapsed
+        moving = raw != 0
+        wanted = raw * min(1.0, float(np.min(limit[moving] / np.abs(raw[moving]), initial=1.0)))
         # A joint that slows down takes its own capped change, so it brakes in time. The joints that speed up share one
         # scale, so from rest the step turns less off the line to ``target``.
         change, cap = wanted - sent_speed, accel * elapsed
@@ -566,7 +569,8 @@ class _Arm(DriverRun[command.CommandType]):
             if self._turning_to is None:
                 self._search = None
         joints = self._followed_joints(goal, sent) if self._turning_to is None else self._turning_to
-        top = None if self._turning_to is None else self._stream.turn_speed_rad_s
+        turn_speed = min(self._stream.turn_speed_rad_s, self._MAX_STREAMED_JOINT_SPEED_RAD_S)
+        top = None if self._turning_to is None else turn_speed
         self.command_step_toward(joints, grip, receipt, accel=self._stream.max_joint_accel_rad_s2, top=top)
         self._followed_from = self._sent_joints
 
