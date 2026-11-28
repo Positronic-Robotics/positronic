@@ -59,6 +59,7 @@ class LLMModel(Model):
     passes ``decision_timeout`` seconds before its next model call, fails the session, and every later call of the
     session raises. A session writes ``<sessions_dir>/<session_id>.json`` when it ends or fails and when it closes.
     The file holds the policy meta and the values the conversation writes, as the episode of a local run records them.
+    Each answer carries the token usage that the conversation has summed so far.
     A session opens its client, and draws its API key, at its first call. It closes the client when it ends, fails or
     closes.
     """
@@ -133,6 +134,9 @@ class LLMModel(Model):
     def end_session(self, session_id: str) -> None:
         if (session := self._sessions.pop(session_id, None)) is not None:
             self._settle(session_id, session)
+
+    def usage(self, session_id: str) -> dict[str, Any] | None:
+        return self._sessions[session_id].metadata.get(policy_keys.USAGE)
 
     def meta(self) -> dict[str, Any]:
         return self._policy.meta()

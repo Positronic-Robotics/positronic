@@ -114,6 +114,7 @@ class InferenceSession:
         self._metadata = ready[protocol.META]
         self._max_in_flight = check_positive_int(ready.get(protocol.MAX_IN_FLIGHT, 1), protocol.MAX_IN_FLIGHT)
         self._session_id = None if self._protocol is protocol.ProtocolVersion.V1 else ready[protocol.SESSION_ID]
+        self._usage: dict[str, Any] | None = None
         self._closed = False
         self._closing = False
         self._answered = False
@@ -198,6 +199,11 @@ class InferenceSession:
     @property
     def metadata(self) -> dict[str, Any]:
         return self._metadata
+
+    @property
+    def usage(self) -> dict[str, Any] | None:
+        """The server's running totals from the latest answer that carries them; ``None`` before one does."""
+        return self._usage
 
     @property
     def max_in_flight(self) -> int:
@@ -367,6 +373,8 @@ class InferenceSession:
                 self._conn.close()
             raise RuntimeError(f'Server error: {response[protocol.ERROR]}')
 
+        if (usage := response.get(legacy_protocol.USAGE)) is not None:
+            self._usage = usage
         result = response[protocol.RESULT]
         return result if self._protocol is protocol.ProtocolVersion.V3 else typed_commands(result)
 

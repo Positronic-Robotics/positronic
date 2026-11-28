@@ -1092,6 +1092,65 @@ def test_a_declared_prompt_is_in_episode_meta_and_the_task_reaches_the_model_unc
     assert 'prompt' not in model.observations[-1]
 
 
+class UsageModel(FixedModel):
+    """A model whose usage grows with each call of a session."""
+
+    def usage(self, session_id: str) -> dict:
+        calls = self.session_ids.count(session_id)
+        return {'input_tokens': 100 * calls, 'output_tokens': 10 * calls, 'details': {'reasoning_tokens': calls}}
+
+
+def _run_two_calls(policy: RemotePolicy) -> Executor:
+    """Run one episode of ``policy`` through two calls to the server, and return its runtime."""
+    now = [0]
+    runtime = Executor(lambda: now[0], simulated=True, charge_inference_time=False)
+    run = runtime.start(policy)
+    try:
+        for now[0] in (0, 200_000_000):
+            run.send({})
+            assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+            run.send({})
+            now[0] += 100_000_000
+            run.send({})
+    finally:
+        runtime.close()
+        run.close()
+    return runtime
+
+
+@pytest.mark.parametrize('transport', ['websocket', 'grpc'])
+def test_the_episode_records_the_usage_totals_of_the_last_answer(served, transport):
+    address, model, _ = served(model=UsageModel(), transport=transport)
+    runtime = _run_two_calls(RemotePolicy(transport, address))
+    assert len(model.observations) == 2
+    assert flatten_dict(runtime.metadata_snapshot()[policy_keys.USAGE]) == {
+        'input_tokens': 200,
+        'output_tokens': 20,
+        'details.reasoning_tokens': 2,
+    }
+
+
+def test_a_server_that_states_no_usage_gives_the_episode_no_usage(served):
+    address, model, _ = served()
+    runtime = _run_two_calls(RemotePolicy('websocket', address))
+    assert len(model.observations) == 2
+    assert policy_keys.USAGE not in runtime.metadata_snapshot()
+
+
+def test_an_answer_without_usage_keeps_the_totals_of_the_answer_before():
+    usage = {'input_tokens': 100}
+    session = InferenceSession(
+        _connection(
+            _ready('s'), legacy_protocol.serialise({protocol.RESULT: [], legacy_protocol.USAGE: usage}), _answer([])
+        )
+    )
+    assert session.usage is None
+    session.infer({})
+    assert session.usage == usage
+    session.infer({})
+    assert session.usage == usage
+
+
 @pytest.mark.parametrize('transport', ['websocket', 'grpc'])
 @pytest.mark.parametrize('payload', [{protocol.OBSERVATION: {}}, {protocol.END_SESSION: True}], ids=['infer', 'end'])
 def test_wrong_session_id_closes_only_the_requesting_session(served, transport, payload, monkeypatch):
