@@ -1,7 +1,7 @@
 """`positronic eval status|list|cancel|catalog|download` — what the runs you sent to the platform are doing."""
 
 import sys
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 import configuronic as cfn
 import httpx
@@ -142,6 +142,8 @@ def _fetch(files: httpx.Client, entry: ArtifactEntry, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     # A file that stops part way stays under this name, so a later run does not take it as complete.
     partial = target.with_name(f'{target.name}.part')
+    # A link at this name would take the write out of the directory.
+    partial.unlink(missing_ok=True)
     try:
         _stream(files, entry, partial)
     except httpx.TransportError as exc:
@@ -152,12 +154,13 @@ def _fetch(files: httpx.Client, entry: ArtifactEntry, target: Path) -> None:
     partial.replace(target)
 
 
-def _local_path(directory: Path, key: str) -> Path:
-    """Where the file that `key` names goes under `directory`."""
-    path = PurePosixPath(key)
-    if path.is_absolute() or '..' in path.parts:
-        raise CommandFailed(f'the platform named a file outside the run: {key!r}', Fault.PLATFORM)
-    return directory.joinpath(*path.parts)
+def _place_under(base: Path, name: str) -> Path:
+    """The resolved path that `name` from the platform gives under `base`, a resolved directory. A path that is
+    `base` itself or is not under it is refused, also where a link leads it out."""
+    place = (base / name).resolve()
+    if place == base or not place.is_relative_to(base):
+        raise CommandFailed(f'the platform named {name!r}, which is not a path under {base}', Fault.PLATFORM)
+    return place
 
 
 def _download_eval(
@@ -173,7 +176,7 @@ def _download_eval(
     while True:
         page = client.list_artifacts(run, eval=eval, after=cursor)
         for entry in page.artifacts:
-            target = _local_path(directory, entry.key)
+            target = _place_under(directory, entry.key)
             if target.is_file() and target.stat().st_size == entry.size:
                 kept += 1
                 continue
@@ -185,13 +188,6 @@ def _download_eval(
     print(f'{directory}: {fetched} downloaded, {kept} already there')
 
 
-def _eval_directory(root: Path, eval: EvalRef | None) -> Path:
-    """The directory under `root` that holds the files of `eval`, one eval of a submission of several."""
-    if eval is None or PurePosixPath(eval).parts != (eval,) or eval == '..':
-        raise CommandFailed(f'the platform named an eval that is not a directory name: {eval!r}', Fault.PLATFORM)
-    return root / eval
-
-
 def _evals_to_download(
     client: PlatformClient, run: SubmissionId, eval: EvalRef | None, root: Path
 ) -> list[tuple[EvalRef | None, Path]]:
@@ -201,7 +197,8 @@ def _evals_to_download(
     evals = client.get_submission(run).evals
     if len(evals) == 1:
         return [(None, root)]
-    return [(entry.eval, _eval_directory(root, entry.eval)) for entry in evals]
+    # A submission of several evals names each of them: an absent name places the files at `root`, and is refused.
+    return [(entry.eval, _place_under(root, entry.eval or '')) for entry in evals]
 
 
 @cfn.config()
@@ -214,7 +211,7 @@ def download(id: str, output_dir: str, eval: str | None = None, platform_url: st
     run = parse_id(id, SubmissionId)
     with refusing_bad_input():
         named = None if eval is None else EvalRef(eval)
-    root = Path(output_dir).expanduser()
+    root = Path(output_dir).expanduser().resolve()
     with gateway(platform_url) as client, httpx.Client(timeout=DEFAULT_TIMEOUT_S) as files:
         for each, directory in _evals_to_download(client, run, named, root):
             _download_eval(client, files, run, each, directory)

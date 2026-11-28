@@ -571,26 +571,6 @@ def test_download_puts_the_files_of_each_eval_in_a_directory_of_its_own(platform
     assert [page.url.params['eval'] for page in _artifact_requests(platform)] == PARTS
 
 
-@pytest.mark.parametrize('name', ['..', '../outside', 'part/inner', '.'])
-def test_download_refuses_an_eval_name_that_is_not_one_directory(platform, store, run_command, tmp_path, name):
-    evals = [
-        EvalView(eval=EvalRef(each), status=SubmissionStatus.finished, artifacts=STORED) for each in (PARTS[0], name)
-    ]
-    platform.answer_by_route({routes.SUBMISSIONS_GET: (FinishedSubmissionView(id=SUBMISSION, evals=evals), 200)})
-    _pages(platform, store.entries({'result.json': b'a'}))
-    platform.in_turn[routes.SUBMISSIONS_ARTIFACTS].append((
-        ArtifactListResponse(artifacts=store.entries({'result.json': b'b'})),
-        200,
-    ))
-
-    with pytest.raises(CommandFailed, match='not a directory name') as caught:
-        run_command(download, id=ID, output_dir=str(tmp_path / 'run'))
-
-    assert caught.value.fault is Fault.PLATFORM
-    assert store.seen == []
-    assert list(tmp_path.iterdir()) == []
-
-
 def test_download_of_a_named_eval_writes_its_files_into_the_directory(platform, store, run_command, tmp_path):
     _pages(platform, store.entries({'result.json': b'b'}))
 
@@ -615,17 +595,60 @@ def test_download_again_fetches_only_the_files_that_are_not_complete(platform, s
     assert capsys.readouterr().out.splitlines() == [f'{tmp_path}: 1 downloaded, 1 already there']
 
 
-@pytest.mark.parametrize('key', ['../outside', 'attempts/../../outside', '/outside'])
-def test_download_refuses_a_key_that_leaves_the_directory(platform, store, run_command, tmp_path, key):
-    _pages(platform, store.entries({key: b'x'}))
-    platform.answer_by_route({routes.SUBMISSIONS_GET: (ONE_EVAL, 200)})
+# Each case names an eval (None for a submission of one eval), a key, and a link in the output directory that
+# points outside it.
+PLACES_OUTSIDE = {
+    'key-up': (None, '../outside', None),
+    'key-up-through-a-directory': (None, 'attempts/../../outside', None),
+    'key-absolute': (None, '/outside', None),
+    'key-empty': (None, '', None),
+    'key-dot': (None, '.', None),
+    'key-through-a-link': (None, 'attempts/result.json', 'attempts'),
+    'eval-up': ('..', 'result.json', None),
+    'eval-up-and-over': ('../outside', 'result.json', None),
+    'eval-dot': ('.', 'result.json', None),
+    'eval-through-a-link': ('example.linked', 'result.json', 'example.linked'),
+}
 
-    with pytest.raises(CommandFailed, match='outside the run') as caught:
-        run_command(download, id=ID, output_dir=str(tmp_path / 'run'))
+
+@pytest.mark.parametrize(('eval', 'key', 'link'), PLACES_OUTSIDE.values(), ids=PLACES_OUTSIDE.keys())
+def test_download_refuses_a_place_that_is_not_under_the_directory(
+    platform, store, run_command, tmp_path, eval, key, link
+):
+    root, outside = tmp_path / 'run', tmp_path / 'outside'
+    root.mkdir()
+    outside.mkdir()
+    if link is not None:
+        (root / link).symlink_to(outside, target_is_directory=True)
+    names = [PARTS[0]] if eval is None else [PARTS[0], EvalRef(eval)]
+    evals = [EvalView(eval=name, status=SubmissionStatus.finished, artifacts=STORED) for name in names]
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (FinishedSubmissionView(id=SUBMISSION, evals=evals), 200)})
+    pages = [(ArtifactListResponse(artifacts=store.entries({key: b'x'})), 200) for _ in names]
+    platform.answer_in_turn(routes.SUBMISSIONS_ARTIFACTS, pages)
+
+    with pytest.raises(CommandFailed, match='not a path under') as caught:
+        run_command(download, id=ID, output_dir=str(root))
 
     assert caught.value.fault is Fault.PLATFORM
     assert store.seen == []
-    assert list(tmp_path.iterdir()) == []
+    assert list(outside.iterdir()) == []
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['outside', 'run']
+
+
+def test_download_replaces_a_link_at_the_name_of_a_partial_file(platform, store, run_command, tmp_path):
+    outside = tmp_path / 'outside.log'
+    outside.write_bytes(b'kept')
+    root = tmp_path / 'run'
+    root.mkdir()
+    (root / 'policy.log.part').symlink_to(outside)
+    _pages(platform, store.entries({'policy.log': b'log'}))
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (ONE_EVAL, 200)})
+
+    run_command(download, id=ID, output_dir=str(root))
+
+    assert outside.read_bytes() == b'kept'
+    assert (root / 'policy.log').read_bytes() == b'log'
+    assert not (root / 'policy.log').is_symlink()
 
 
 def test_a_refusal_by_the_store_names_the_file_and_not_its_url(platform, store, run_command, tmp_path):

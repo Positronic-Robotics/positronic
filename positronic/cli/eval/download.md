@@ -10,6 +10,7 @@ uv run positronic eval download --id=<hex id> --output_dir=<dir> --eval=<eval na
 
 - The command writes each file at the path of its key under `<dir>`, for example
   `<dir>/attempts/1/episodes/000000000000/000000000000/image.wrist.mp4`.
+- The command writes no file outside `<dir>`. It stops at a path that a link in `<dir>` takes out of `<dir>`.
 - A submission of several evals has the files of each eval in `<dir>/<eval name>/`. `--eval` downloads the
   files of one eval into `<dir>`. `positronic eval status --id=<hex id>` lists the evals of a submission.
 - The platform refuses a run that is not finished. It also lists a failed run that has scores.
