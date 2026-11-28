@@ -8,6 +8,7 @@ from dataclasses import dataclass
 logger = logging.getLogger(__name__)
 
 NVIDIA_SMI_TIMEOUT_SEC = 10.0
+CUDA_VISIBLE_DEVICES = 'CUDA_VISIBLE_DEVICES'
 
 
 @dataclass(frozen=True)
@@ -52,7 +53,7 @@ def visible_gpus() -> list[str] | None:
         logger.error('nvidia-smi gives a GPU list that is not index, uuid, name: %r', listing.stdout)
         return None
     cards = [_Card(*row) for row in rows]
-    devices = os.environ.get('CUDA_VISIBLE_DEVICES')
+    devices = os.environ.get(CUDA_VISIBLE_DEVICES)
     if devices is not None:
         cards = _cuda_visible(cards, devices)
     return [card.name for card in cards]

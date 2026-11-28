@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from positronic_model_server import keys, protocol, serialization, server_wire, spec
+from positronic_model_server import gpu, keys, protocol, serialization, server_wire, spec
 from positronic_model_server import server as server_module
 from positronic_model_server.server import Model, ModelServer, PreparationCancelled, Session
 from positronic_wire import wire
@@ -240,7 +240,7 @@ def test_sessions_keep_parameters_history_and_native_results(start):
 
 
 def test_the_handshake_names_each_card_that_the_server_sees(start, nvidia_smi, monkeypatch):
-    monkeypatch.delenv('CUDA_VISIBLE_DEVICES', raising=False)
+    monkeypatch.delenv(gpu.CUDA_VISIBLE_DEVICES, raising=False)
     nvidia_smi('echo "0, GPU-aaaa0000, NVIDIA RTX PRO 6000 Blackwell Server Edition"')
     peer = start().session()
     assert peer.metadata[keys.GPUS] == ['NVIDIA RTX PRO 6000 Blackwell Server Edition']

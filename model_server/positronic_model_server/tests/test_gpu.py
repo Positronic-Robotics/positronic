@@ -14,7 +14,7 @@ FOUR_CARDS = (
 
 
 def test_each_card_that_nvidia_smi_lists_is_one_entry(nvidia_smi, monkeypatch):
-    monkeypatch.delenv('CUDA_VISIBLE_DEVICES', raising=False)
+    monkeypatch.delenv(gpu.CUDA_VISIBLE_DEVICES, raising=False)
     nvidia_smi(FOUR_CARDS)
     assert gpu.visible_gpus() == [H100, L40S, H100, L40S]
 
@@ -52,5 +52,5 @@ def test_cuda_visible_devices_exposes_the_cards_up_to_its_first_entry_that_names
     nvidia_smi, monkeypatch, devices, names
 ):
     nvidia_smi(FOUR_CARDS)
-    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', devices)
+    monkeypatch.setenv(gpu.CUDA_VISIBLE_DEVICES, devices)
     assert gpu.visible_gpus() == names
