@@ -3,11 +3,20 @@ import logging
 import pytest
 from positronic_model_server import gpu
 
+H100 = 'NVIDIA H100 80GB HBM3'
+L40S = 'NVIDIA L40S'
+FOUR_CARDS = (
+    'echo "0, GPU-aaaa0000, NVIDIA H100 80GB HBM3"\n'
+    'echo "1, GPU-bbbb1111, NVIDIA L40S"\n'
+    'echo "2, GPU-cccc2222, NVIDIA H100 80GB HBM3"\n'
+    'echo "3, GPU-dddd3333, NVIDIA L40S"'
+)
+
 
 def test_each_card_that_nvidia_smi_lists_is_one_entry(nvidia_smi, monkeypatch):
     monkeypatch.delenv('CUDA_VISIBLE_DEVICES', raising=False)
-    nvidia_smi('echo "NVIDIA H100 80GB HBM3"\necho "NVIDIA H100 80GB HBM3"')
-    assert gpu.visible_gpus() == ['NVIDIA H100 80GB HBM3', 'NVIDIA H100 80GB HBM3']
+    nvidia_smi(FOUR_CARDS)
+    assert gpu.visible_gpus() == [H100, L40S, H100, L40S]
 
 
 def test_a_host_without_nvidia_smi_gives_no_list_and_no_error(tmp_path, monkeypatch, caplog):
@@ -24,19 +33,22 @@ def test_a_failed_or_stuck_nvidia_smi_gives_no_list_and_an_error(nvidia_smi, mon
     assert [record.levelno for record in caplog.records] == [logging.ERROR]
 
 
-def test_cuda_visible_devices_limits_the_query_to_the_cards_it_names(nvidia_smi, monkeypatch):
-    nvidia_smi('[ "$3" = "--id=1,3" ] && echo "NVIDIA H100 80GB HBM3" || echo "wrong arguments: $*"')
-    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '1,3')
-    assert gpu.visible_gpus() == ['NVIDIA H100 80GB HBM3']
-
-
-def test_without_cuda_visible_devices_the_query_lists_every_card(nvidia_smi, monkeypatch):
-    nvidia_smi('[ "$#" = 2 ] && echo "NVIDIA H100 80GB HBM3" || echo "wrong arguments: $*"')
-    monkeypatch.delenv('CUDA_VISIBLE_DEVICES', raising=False)
-    assert gpu.visible_gpus() == ['NVIDIA H100 80GB HBM3']
-
-
-def test_an_empty_cuda_visible_devices_hides_every_card(nvidia_smi, monkeypatch):
-    nvidia_smi('echo "NVIDIA H100 80GB HBM3"')
-    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '')
-    assert gpu.visible_gpus() == []
+@pytest.mark.parametrize(
+    ('devices', 'names'),
+    [
+        ('1,3', [L40S, L40S]),
+        (' 2 ', [H100]),
+        ('GPU-bbbb', [L40S]),
+        ('GPU-dddd3333,0', [L40S, H100]),
+        ('', []),
+        ('-1', []),
+        ('0,2,-1,1', [H100, H100]),
+        ('0,7,1', [H100]),
+    ],
+)
+def test_cuda_visible_devices_exposes_the_cards_up_to_its_first_entry_that_names_none(
+    nvidia_smi, monkeypatch, devices, names
+):
+    nvidia_smi(FOUR_CARDS)
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', devices)
+    assert gpu.visible_gpus() == names

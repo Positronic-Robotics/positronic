@@ -239,8 +239,9 @@ def test_sessions_keep_parameters_history_and_native_results(start):
     assert len(set(threads)) == 1
 
 
-def test_the_handshake_names_each_card_that_the_server_sees(start, nvidia_smi):
-    nvidia_smi('echo "NVIDIA RTX PRO 6000 Blackwell Server Edition"')
+def test_the_handshake_names_each_card_that_the_server_sees(start, nvidia_smi, monkeypatch):
+    monkeypatch.delenv('CUDA_VISIBLE_DEVICES', raising=False)
+    nvidia_smi('echo "0, GPU-aaaa0000, NVIDIA RTX PRO 6000 Blackwell Server Edition"')
     peer = start().session()
     assert peer.metadata[keys.GPUS] == ['NVIDIA RTX PRO 6000 Blackwell Server Edition']
     peer.close()
