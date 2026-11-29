@@ -16,7 +16,7 @@ from contextlib import contextmanager, nullcontext
 from functools import partial
 from multiprocessing.context import SpawnProcess
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -775,6 +775,18 @@ class TestWorld:
 
             emitter.emit('again', time=Time(capture=3))
             assert self._read(reader).data == 'again'
+
+    @pytest.mark.parametrize('transport', [TransportMode.QUEUE, TransportMode.SHARED_MEMORY])
+    def test_a_pipe_carries_a_payload_of_a_module_that_the_manager_process_cannot_import(self, monkeypatch, transport):
+        module = ModuleType('pimm_tests_module_of_this_process_only')
+        payload_type = type('Payload', (DummySMValue,), {'__module__': module.__name__})
+        vars(module)[payload_type.__name__] = payload_type
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        with World() as world:
+            emitter, reader = self._one_mp_pipe(world, transport)
+            emitter.emit(payload_type(2.0))
+            message = self._read(reader)
+            assert (type(message.data), message.data.value) == (payload_type, pytest.approx(2.0))
 
     def test_a_read_during_an_emit_onto_a_full_queue_gets_the_new_message(self, monkeypatch):
         class ReadAfterEachCall:
