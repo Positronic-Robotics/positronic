@@ -289,12 +289,6 @@ def test_an_output_of_the_policy_or_the_helper_that_another_source_also_names_fa
         _steps(Source([_element()]), Source([POLICY_COMMANDS], outputs={CONTROL_SOURCE: 'mine'}))
 
 
-def _send(run, obs: dict[str, Any]) -> Step:
-    step = run.send(obs)
-    assert step is not None
-    return step
-
-
 class _SetsMetadata(Source):
     """A ``Source`` that sets the episode metadata ``metadata`` as it starts, as a remote run does."""
 
@@ -422,6 +416,12 @@ def test_the_uses_encode_as_one_sorted_json_list_and_decode_back():
     uses = frozenset({TELEOPERATOR, POLICY})
     assert json.loads(encode_uses(uses)) == [POLICY, TELEOPERATOR]
     assert decode_uses(encode_uses(uses)) == uses
+
+
+def _send(run, obs: dict[str, Any]) -> Step:
+    step = run.send(obs)
+    assert step is not None
+    return step
 
 
 def test_the_teleoperator_gives_the_elements_of_its_console_and_the_takeover_switches_on_their_presses():

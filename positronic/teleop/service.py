@@ -216,27 +216,6 @@ class ButtonMap:
         return float(buttons[Button.TRIGGER])
 
 
-# A grip command that starts at the grip of the hold follows the trigger once the trigger is this near to it.
-GRIP_CATCH = 0.05
-
-
-class _Grip:
-    """The grip command of one arm while its control is on: the grip of the hold when control came on, until the
-    trigger comes near it or passes it, and then the trigger."""
-
-    def __init__(self, start: float, trigger: float):
-        self._command = start
-        self._above = trigger > start
-        self._caught = False
-
-    def update(self, trigger: float) -> float:
-        if not self._caught:
-            self._caught = abs(trigger - self._command) <= GRIP_CATCH or (trigger > self._command) != self._above
-        if self._caught:
-            self._command = trigger
-        return self._command
-
-
 class Phase(StrEnum):
     """Where the service is in a trial."""
 
@@ -328,6 +307,27 @@ class ViewText:
 
     lines: tuple[str | Badge, ...]
     footer: tuple[str, ...]
+
+
+# A grip command that starts at the grip of the hold follows the trigger once the trigger is this near to it.
+GRIP_CATCH = 0.05
+
+
+class _Grip:
+    """The grip command of one arm while its control is on: the grip of the hold when control came on, until the
+    trigger comes near it or passes it, and then the trigger."""
+
+    def __init__(self, start: float, trigger: float):
+        self._command = start
+        self._above = trigger > start
+        self._caught = False
+
+    def update(self, trigger: float) -> float:
+        if not self._caught:
+            self._caught = abs(trigger - self._command) <= GRIP_CATCH or (trigger > self._command) != self._above
+        if self._caught:
+            self._command = trigger
+        return self._command
 
 
 class TeleopService:
@@ -987,6 +987,8 @@ class TeleopService:
         # In UMI mode control is always on, and the clutch does nothing
         umi = tracker.is_umi_mode
         for _ in [event for source, event in events if source == controller and event is Event.CLUTCH and not umi]:
+            # Each change of control starts the grip again at the grip of the hold.
+            self._grips.pop(arm, None)
             if tracker.on:
                 tracker.turn_off()
                 self._log(f'{name} off ({clutch})')

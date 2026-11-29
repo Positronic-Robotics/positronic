@@ -1508,6 +1508,22 @@ def test_the_grip_holds_when_control_comes_on_and_follows_the_trigger_once_the_t
     connection.close()
 
 
+def test_control_that_goes_off_and_on_in_one_frame_holds_the_grip_until_the_trigger_comes_to_it_again(
+    service, socket_path, connect
+):
+    connection = _readied_connection(service, socket_path, connect)
+    connection.frame(MOVED_REQUEST)
+    _take(service, _buttons(a=1.0))
+    connection.frame(MOVED_REQUEST)
+    _take(service, _buttons(trigger=0.9))
+    assert connection.frame(MOVED_REQUEST)[ACTION][-1] == pytest.approx(0.9)
+    # A goes off and on again between two frames, with the trigger released. The trigger keeps its press count.
+    _take(service, _buttons(presses={Button.TRIGGER: 1, Button.A: 2}))
+    assert service.state().control
+    assert connection.frame(MOVED_REQUEST)[ACTION][-1] == pytest.approx(0.9)
+    connection.close()
+
+
 def test_a_run_of_a_takeover_session_gives_the_press_fields_as_commands(service, socket_path, runtime):
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path, takeover=True)
