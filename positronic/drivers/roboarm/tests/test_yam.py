@@ -2371,6 +2371,30 @@ def test_an_episode_records_the_compensation_that_each_chain_runs(chains, tmp_pa
     assert {key: static[key] for key in arm_meta} == {key: dict.fromkeys(signals, v) for key, v in arm_meta.items()}
 
 
+def _at(chains: dict[str, yam._FakeYam], joints: np.ndarray) -> bool:
+    return all(np.allclose(chain._pos[:6], joints, atol=0.005) for chain in chains.values())
+
+
+def test_no_arm_idle_parks_from_the_ready_call_of_an_episode_until_the_harness_answers_it(chains):
+    rig = embodiment_cfg.yam_bimanual.override(cameras={}, park_after_idle_s=1.0).instantiate()
+    harness, policy = Harness(rig), _Idle()
+    with pimm.World(virtual_time=True) as world:
+        wire.wire_embodiment(world, harness, rig)
+        perform = world.pair(harness.perform_task)
+        done = world.pair(harness.done)
+        loop = world.start([harness, *rig.control_systems])
+        answer = perform(Rollout(Task('idle', None), policy, None))
+        _run_until(loop, lambda: policy.observed)
+        assert len(chains) == 2 and _at(chains, RAISED)
+        idle_until = world.clock.now() + 3.0
+        _run_until(loop, lambda: not _at(chains, RAISED) or world.clock.now() >= idle_until)
+        assert _at(chains, RAISED), 'an arm moved to its park pose while it waited for a command of the policy'
+        done.emit({eval_keys.SUCCESS: True})
+        _run_until(loop, answer.done)
+        assert answer.result()[eval_keys.TERMINATED]
+        _run_until(loop, lambda: _at(chains, PARK))
+
+
 def _opened_with(**kwargs) -> dict:
     """Start a ``Robot`` built with ``kwargs`` and return what it asked its vendor factory for."""
     seen = {}

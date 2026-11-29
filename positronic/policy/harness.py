@@ -473,7 +473,8 @@ class Harness(pimm.ControlSystem):
     Before each episode the harness asks every device to be ready, then prepares what the task names. A device
     that answers ready with an error fails the episode before it starts. A ``pimm.SignalError`` on an
     observation fails the episode before the policy reads that value. Between episodes the harness repairs a
-    device in error (``_ready_devices_in_error``).
+    device in error (``_ready_devices_in_error``). ``between_episodes`` is False from the ready call of an episode
+    until the harness answers the call, and True after.
     """
 
     def __init__(
@@ -513,6 +514,7 @@ class Harness(pimm.ControlSystem):
         self.perform_task = pimm.calls.ControlSystemHandler[Rollout, dict[str, Any]](self)
         self.manual_command = pimm.ControlSystemReceiver(self)
         self.deadline_ns = pimm.ControlSystemEmitter[int | None](self)
+        self.between_episodes = pimm.ControlSystemEmitter[bool](self)
         self.robot_meta_in = pimm.DefaultingReceiver(self, default={})
         self.arm_meta_in = pimm.ReceiverDict(self, names=embodiment.arm_meta_sources)
         self.goal = pimm.ControlSystemReceiver[str](self)
@@ -1008,11 +1010,13 @@ class Harness(pimm.ControlSystem):
                     failure: BaseException = pimm.calls.HandlerStopped()
                     # rules-allow: swallowed-error — the answer carries the error; the caller decides if the run ends
                     try:
+                        self.between_episodes.emit(False)
                         yield from self._ready_devices(should_stop)
                         payload = yield from self._run_episode(clock, should_stop, call.request)
                     except Exception as exc:
                         failure = exc
                     finally:
+                        self.between_episodes.emit(True)
                         self._telemetry.end(clock.now(), partial=True)
                         if payload is None:
                             call.set_exception(failure)

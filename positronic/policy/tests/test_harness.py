@@ -385,8 +385,10 @@ def _episode_ports(devices: tuple[str, ...] = (), observed: tuple[str, ...] = ()
             dataset=dataset,
             deadlines=Trace(world.clock),
             commands=Trace(world.clock),
+            between_episodes=Trace(world.clock),
         )
         harness.deadline_ns._bind(ports.deadlines, clock=world.clock)
+        harness.between_episodes._bind(ports.between_episodes, clock=world.clock)
         harness.commands[MOTOR]._bind(ports.commands, clock=world.clock)
         try:
             yield ports
@@ -1298,6 +1300,55 @@ def test_every_device_is_asked_to_be_ready_before_each_episode_and_before_its_pr
         next(h.prepare[RESET].incoming()).set_result(None)
         next(h.loop)
         assert answer.result() == {eval_keys.TERMINATED: False}
+
+
+def _between_episodes(h) -> list[bool]:
+    return [value for _, value in h.between_episodes.values]
+
+
+def test_between_episodes_is_false_from_the_ready_call_of_each_episode_to_the_end_of_its_move_back(ready_harness):
+    h = ready_harness
+    task = Task('move', 0.01, prepare_args={RESET: 'home'})
+    for episode in range(2):
+        answer = h.caller(Rollout(task, Hold(), None))
+        next(h.loop)
+        asked = [next(handler.incoming()) for handler in h.ready.values()]
+        assert _between_episodes(h) == [False, True] * episode + [False]
+        for call in asked:
+            call.set_result(None)
+        next(h.loop)
+        next(h.prepare[RESET].incoming()).set_result(None)
+        start_ns = (episode + 1) * 1_000_000_000
+        h.world.clock.advance_to_ns(start_ns)
+        next(h.loop)
+        h.world.clock.advance_to_ns(start_ns + 10_000_000)
+        next(h.loop)
+        next(h.loop)
+        back = next(h.prepare[RESET].incoming())
+        assert _between_episodes(h) == [False, True] * episode + [False]
+        back.set_result(None)
+        next(h.loop)
+        assert answer.result() == {eval_keys.TERMINATED: False}
+        assert _between_episodes(h) == [False, True] * (episode + 1)
+
+
+@pytest.mark.parametrize('ending', ['error', 'stop'])
+def test_between_episodes_is_true_again_after_an_episode_that_fails_or_stops(ready_harness, ending):
+    h = ready_harness
+    answer = h.caller(Rollout(Task('move', None, prepare_args={RESET: 'home'}), Hold(), None))
+    next(h.loop)
+    for handler in h.ready.values():
+        next(handler.incoming()).set_result(None)
+    next(h.loop)
+    call = next(h.prepare[RESET].incoming())
+    if ending == 'error':
+        call.set_exception(ValueError('prepare failed'))
+        next(h.loop)
+    else:
+        h.world.request_stop()
+        list(h.loop)
+    assert answer.done()
+    assert _between_episodes(h) == [False, True]
 
 
 @pytest.mark.parametrize(
