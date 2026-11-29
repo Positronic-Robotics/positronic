@@ -76,12 +76,21 @@ def _install_vendor_stub() -> None:
         def __str__(self) -> str:
             return 'Desk is in Programming mode, so it refuses FCI.'
 
+    class JointRecoveryRequired(RuntimeError):
+        def __init__(self, joints: dict[str, tuple[int, ...]]):
+            super().__init__(joints)
+            self.joints = joints
+
+        def __str__(self) -> str:
+            return f'Desk demands a recovery at the robot: {self.joints}'
+
     desk = types.ModuleType(DESK)
     desk.__dict__.update(
         Desk=object,
         SafetyControllerError=type('SafetyControllerError', (RuntimeError,), {}),
         ProgrammingModeError=ProgrammingModeError,
         ControlHeldElsewhere=ControlHeldElsewhere,
+        JointRecoveryRequired=JointRecoveryRequired,
         SELF_TEST_LEAD_SEC=3600,
     )
 
