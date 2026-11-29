@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import closing, suppress
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -39,6 +39,7 @@ from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.geom import Rotation, Transform3D
 from positronic.gui.station import Outcome, Phase
+from positronic.gui.video_stream import AnnexBDecoder
 from positronic.gui.web import EndBody
 from positronic.offboard import protocol as legacy_protocol
 from positronic.offboard.client import (
@@ -1476,15 +1477,47 @@ def test_invalid_declaration_fails_as_a_policy_command_error_before_inference_an
     session.close.assert_called_once()
 
 
-def test_a_stack_with_a_video_codec_keeps_one_call_in_flight_when_the_server_allows_more(runtime):
+@pytest.fixture
+def video_stack():
     schedule = InferenceSchedule(
         10,
         request_timing=RequestTiming.every(0.1),
         merge=TrajectoryMerge.at_observation(),
         latency_estimate=ConstantDuration(),
     )
-    stack = Sequential(schedule, EncodeVideo([['cam']], bitrate=500_000, fps=10))
-    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: stack.to_spec()})
+    return Sequential(schedule, EncodeVideo([['cam']], bitrate=500_000, fps=10))
+
+
+def test_each_policy_run_starts_a_decodable_video_stream_even_after_a_startup_reconnect(runtime, video_stack):
+    metadata = {offboard_keys.LOCAL_STACK: video_stack.to_spec()}
+
+    def ready(session_id):
+        return _ready(session_id, metadata, version=protocol.ProtocolVersion.V3)
+
+    def serving(session_id):
+        end = legacy_protocol.serialise({protocol.SESSION_ID: session_id, protocol.END_SESSION: True})
+        return _connection(ready(session_id), _answer(None), _answer(None), end)
+
+    dropped = _connection(ready('dropped'), wire.PeerDisconnected('first answer lost'))
+    reopened, following = serving('reopened'), serving('following')
+    policy = RemotePolicy('websocket', _ADDRESS)
+    policy._client = InferenceClient(_FakeWire(dropped, reopened, following), _ADDRESS)
+
+    for connection, levels in [(reopened, (50, 60)), (following, (70, 80))]:
+        with closing(runtime.start(policy)) as run:
+            for index, level in enumerate(levels):
+                image = np.full((48, 64, 3), level, dtype=np.uint8)
+                run.send({policy_keys.OBS_TIME_NS: index * 100_000_000, 'cam': image})
+                assert runtime.wait(timeout_sec=3).status is WaitStatus.ANSWERS_READY
+        decoder = AnnexBDecoder()
+        for request, level in zip(_observations_sent(connection), levels, strict=True):
+            assert decoder.decode(request['cam']).mean() == pytest.approx(level, abs=3)
+
+    assert _observations_sent(dropped)[0]['cam'] == _observations_sent(reopened)[0]['cam']
+
+
+def test_a_stack_with_a_video_codec_keeps_one_call_in_flight_when_the_server_allows_more(runtime, video_stack):
+    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: video_stack.to_spec()})
     session.protocol_version = protocol.ProtocolVersion.V3
     session.max_in_flight = 3
     started = threading.Event()
