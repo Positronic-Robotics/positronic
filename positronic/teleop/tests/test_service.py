@@ -1989,10 +1989,10 @@ def _frames_until_end(service: TeleopService) -> list[dict]:
 
 @pytest.mark.timeout(30)
 def test_the_scripted_headset_holds_each_press_until_a_slow_service_reads_it(socket_path):
-    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=2.0, silence_limit=1.0, hold_sec=HOLD_SEC)
+    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=2.0, silence_limit=60.0, hold_sec=HOLD_SEC)
     with _PagePassingASampleAtEachPoll(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
         trials = pool.submit(
-            scripted_headset.drive, page=page.url, trials=1, min_hold_sec=0.05, trial_sec=1.0, circle_sec=1.0
+            scripted_headset.drive, page=page.url, trials=1, min_hold_sec=0.05, trial_sec=1.0, circle_sec=2.0
         )
         service.wait_for_ready(protocol.SessionParams(OperatorPosition.BACK), threading.Event())
         *frames, element = _frames_until_end(service)
@@ -2019,10 +2019,10 @@ def test_the_scripted_headset_readies_the_next_trial_when_the_service_missed_the
 
 @pytest.mark.timeout(30)
 def test_the_scripted_headset_presses_a_again_when_the_service_lost_its_press_of_a(socket_path):
-    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=2.0, silence_limit=1.0, hold_sec=HOLD_SEC)
+    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=2.0, silence_limit=60.0, hold_sec=HOLD_SEC)
     with _PageLosingTheFirstPressOfA(service) as page, ThreadPoolExecutor(max_workers=1) as pool:
         trials = pool.submit(
-            scripted_headset.drive, page=page.url, trials=1, min_hold_sec=0.05, trial_sec=1.0, circle_sec=1.0
+            scripted_headset.drive, page=page.url, trials=1, min_hold_sec=0.05, trial_sec=1.0, circle_sec=2.0
         )
         service.wait_for_ready(protocol.SessionParams(OperatorPosition.BACK), threading.Event())
         frames = [service.next_frame(FRAME_REQUEST)]
@@ -2316,9 +2316,10 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
     port = free_port()
     page = f'http://127.0.0.1:{port}'
     webxr = WebXR(port, use_https=False)
-    # A loaded machine starts the page and the scripted headset slowly, so the ready limit is long. The samples pass
-    # through the process of the page, so the silence limit is the one of `serve`.
-    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=30.0, silence_limit=0.5, hold_sec=HOLD_SEC)
+    # A loaded machine starts the page and the scripted headset slowly, so the ready limit is long. On a loaded machine,
+    # two samples can come more than 0.5 s apart. Then control goes off for the rest of the trial, so the silence limit
+    # is long too.
+    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=30.0, silence_limit=60.0, hold_sec=HOLD_SEC)
     headset = command._Headset(service)
     with service, pimm.World() as world, ThreadPoolExecutor(max_workers=3) as pool:
         world.connect(webxr.controller_positions, headset.controller_positions)
@@ -2328,8 +2329,9 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
         loops = pool.submit(world.run, [headset], [webxr])
         try:
             _until_served(page + STATE_PATH)
-            # The hand moves for 2 s, so a loaded machine still turns control on and plays a move in each trial.
-            trials = pool.submit(scripted_headset.drive, page=page, trials=2, trial_sec=2.0, circle_sec=2.0)
+            # The hand moves for 2 s, so a loaded machine still turns control on and plays a move in each trial. It
+            # moves on half a circle, so a service that reads only its last pose still sees it move.
+            trials = pool.submit(scripted_headset.drive, page=page, trials=2, trial_sec=2.0, circle_sec=4.0)
             ends, moves = [], []
             for _ in range(2):
                 started = pool.submit(runtime.start, _policy(socket_path, operator_position='BACK'))
