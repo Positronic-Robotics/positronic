@@ -117,6 +117,7 @@ def test_a_sequence_with_a_real_time_processor_is_real_time():
 
         def run(self, runtime):
             yield
+            return PolicyEnd.COMPLETE
 
     codec = TransformImages(640, 640, mode=ResizeMode.BOUND)
     assert Sequential(codec, Person()).real_time
