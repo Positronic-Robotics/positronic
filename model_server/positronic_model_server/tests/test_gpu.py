@@ -78,6 +78,7 @@ MIG_CARDS = (
         ('MIG-GPU-aaaa0000/1/0', [PRO_6000]),
         ('MIG-GPU-bbbb1111/0/0', [L40S]),
         ('MIG-1111aaaa,1', [PRO_6000, L40S]),
+        ('MIG-1111aaaa,MIG-2222bbbb', [PRO_6000, PRO_6000]),
         ('MIG-9999cccc', []),
     ],
 )

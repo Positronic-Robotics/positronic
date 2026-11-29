@@ -223,7 +223,7 @@ This metadata tells the client:
   each run records it in the episode metadata.
 - `positronic_version` — the server's positronic version, for diagnosing declaration mismatches
 - `gpus` — the name of each GPU that the server process can use (`nvidia-smi`, limited by
-  `CUDA_VISIBLE_DEVICES`), one entry for each card. A MIG slice counts as the card that holds it. It is `null` when `nvidia-smi` gives no list. The episode records it as `inference.policy.server.gpus`.
+  `CUDA_VISIBLE_DEVICES`), one entry for each device that CUDA exposes. A MIG slice gives the name of the card that holds it, so two slices of one card give that name twice. It is `null` when `nvidia-smi` gives no list. The episode records it as `inference.policy.server.gpus`.
 
 #### Compatibility and deprecation
 

@@ -96,7 +96,7 @@ model. It then sends `ready` with a session ID, protocol v3, the pipeline descri
 - `effective_params`: those parameters with declared defaults applied;
 - `model_server_version`: this distribution's version;
 - `gpus`: the name of each GPU that the server process can use (`nvidia-smi`, limited by
-  `CUDA_VISIBLE_DEVICES`), one entry for each card (a MIG slice counts as the card that holds it), or `null` when `nvidia-smi` gives no list;
+  `CUDA_VISIBLE_DEVICES`), one entry for each device that CUDA exposes (a MIG slice gives the name of the card that holds it), or `null` when `nvidia-smi` gives no list;
 - model/session metadata supplied by the vendor, plus the listener address.
 
 The client may report any additional metadata and owns how it records or combines that information.

@@ -80,7 +80,8 @@ def visible_gpus() -> list[str] | None:
     """The name of each GPU that CUDA in this process can use, or None where ``nvidia-smi`` gives no list.
 
     ``CUDA_VISIBLE_DEVICES`` limits the cards to the indices, UUIDs or MIG slices that it names, up to its first
-    entry that names no card. A MIG slice counts as the card that holds it.
+    entry that names no card. Each device that CUDA exposes is one entry, and a MIG slice gives the name of the
+    card that holds it.
     """
     listing = _nvidia_smi('--query-gpu=index,uuid,name', '--format=csv,noheader')
     if listing is None:
