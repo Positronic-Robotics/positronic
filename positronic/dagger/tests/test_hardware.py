@@ -168,11 +168,12 @@ class _Headset:
 
 
 @pytest.fixture
-def teleop(tmp_path: Path) -> Iterator[tuple[TeleopService, Teleoperator]]:
-    socket = tmp_path / 'teleop' / 'teleop.sock'
-    with TeleopService(ServedUnixSocket(socket), ready_limit=30.0, silence_limit=60.0, hold_sec=0.2) as service:
+def teleop(socket_path: Path) -> Iterator[tuple[TeleopService, Teleoperator]]:
+    with TeleopService(ServedUnixSocket(socket_path), ready_limit=30.0, silence_limit=60.0, hold_sec=0.2) as service:
         query = session_query(takeover=True, arms='BIMANUAL', operator_position='BACK')
-        console = RemotePolicy('websocket_unix', UnixSocketAddress(socket, SESSION_PATH, query), infer_timeout=10.0)
+        console = RemotePolicy(
+            'websocket_unix', UnixSocketAddress(socket_path, SESSION_PATH, query), infer_timeout=10.0
+        )
         yield service, Teleoperator(console, 'test')
 
 

@@ -477,14 +477,15 @@ def _sample(service: TeleopService, b_presses: int) -> None:
     service.take_sample({RIGHT: Transform3D(np.array([0.1, 0.2, 1.0]), Rotation.identity)}, {RIGHT: buttons})
 
 
-def test_the_teleop_service_in_a_takeover_session_is_the_console_of_the_teleoperator(tmp_path: Path):
+def test_the_teleop_service_in_a_takeover_session_is_the_console_of_the_teleoperator(socket_path: Path):
     """The policy drives until B on the headset, and then the rig gets the target of the service at the arm pose."""
-    socket = tmp_path / 'teleop' / 'teleop.sock'
     arm = Transform3D(np.array([0.4, 0.0, 0.3]), Rotation.from_quat([0.0, 1.0, 0.0, 0.0]))
     obs = {EE_POSE: arm.as_vector(Rotation.Representation.QUAT), GRIP: 0.0, TASK: 'pick up the cube'}
     serializers = {ROBOT_COMMAND: Serializers.robot_command, TARGET_GRIP: None}
-    with TeleopService(ServedUnixSocket(socket), ready_limit=10.0, silence_limit=60.0, hold_sec=0.2) as service:
-        console = RemotePolicy('websocket_unix', UnixSocketAddress(socket, SESSION_PATH, session_query(takeover=True)))
+    with TeleopService(ServedUnixSocket(socket_path), ready_limit=10.0, silence_limit=60.0, hold_sec=0.2) as service:
+        console = RemotePolicy(
+            'websocket_unix', UnixSocketAddress(socket_path, SESSION_PATH, session_query(takeover=True))
+        )
         takeover = Takeover(Source([{TARGET_GRIP: 1.0}]), Teleoperator(console, 'cc-by-4.0'), serializers)
 
         def ready() -> None:
