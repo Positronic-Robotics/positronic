@@ -1,4 +1,5 @@
 import itertools
+from types import SimpleNamespace
 
 import pytest
 
@@ -180,9 +181,9 @@ def test_each_change_advances_the_generation_and_a_view_does_not():
 
 
 def test_a_restarted_console_starts_above_the_generation_of_the_one_before_it(monkeypatch):
-    monkeypatch.setattr(station_module.time, 'time_ns', lambda: 1_000_000_000_000)
+    monkeypatch.setattr(station_module, 'time', SimpleNamespace(time_ns=lambda: 1_000_000_000_000))
     before = Station(_trials())
     for _ in range(1000):
         before.set_override(OVERRIDE)
-    monkeypatch.setattr(station_module.time, 'time_ns', lambda: 1_001_000_000_000)
+    monkeypatch.setattr(station_module, 'time', SimpleNamespace(time_ns=lambda: 1_001_000_000_000))
     assert Station(_trials()).view(now=0.0).generation > before.view(now=0.0).generation

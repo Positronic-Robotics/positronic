@@ -219,8 +219,8 @@ def test_a_call_may_find_its_connection_closed_again_after_a_wait_that_dreamapi_
 
 def test_a_call_after_an_idle_gap_starts_a_new_session(model, gateway, tmp_path, monkeypatch):
     model(_request(), session_id='a')
-    clock = server.time.monotonic() + 61.0
-    monkeypatch.setattr(server.time, 'monotonic', lambda: clock)
+    clock = time.monotonic() + 61.0
+    monkeypatch.setattr(server, 'time', types.SimpleNamespace(monotonic=lambda: clock, sleep=time.sleep))
 
     model(_request(), session_id='a')
     model.end_session('a')

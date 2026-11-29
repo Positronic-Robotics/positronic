@@ -4,6 +4,7 @@ import contextvars
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -193,7 +194,7 @@ def test_fast_call_completes_while_another_worker_is_pending(executors):
 
 def test_charged_completion_is_hidden_until_its_episode_time(executors, monkeypatch):
     wall = [0]
-    monkeypatch.setattr(module.time, 'monotonic_ns', lambda: wall[0])
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic_ns=lambda: wall[0]))
     runtime, now = executors(charge=InferenceCharge.WALL)
 
     def work():
@@ -231,7 +232,7 @@ def test_charged_completion_is_hidden_until_its_episode_time(executors, monkeypa
 )
 def test_durations_measure_the_call_and_ignore_late_reads(executors, monkeypatch, simulated, charge):
     wall = [0]
-    monkeypatch.setattr(module.time, 'monotonic_ns', lambda: wall[0])
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic_ns=lambda: wall[0]))
     runtime, now = executors(simulated=simulated, charge=charge)
     started, release = threading.Event(), threading.Event()
 
@@ -261,7 +262,7 @@ def test_durations_measure_the_call_and_ignore_late_reads(executors, monkeypatch
 
 def test_charged_wait_is_bounded_by_the_time_still_owed(executors, monkeypatch):
     wall = [0]
-    monkeypatch.setattr(module.time, 'monotonic_ns', lambda: wall[0])
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic_ns=lambda: wall[0]))
     runtime, now = executors(charge=InferenceCharge.WALL)
     release = threading.Event()
     runtime.submit(lambda: release.wait(timeout=2))
@@ -558,7 +559,7 @@ def test_all_admitted_calls_can_start_and_unread_answers_hold_capacity(executors
 
 def test_invisible_or_unread_answer_keeps_capacity(executors, monkeypatch):
     wall = [0]
-    monkeypatch.setattr(module.time, 'monotonic_ns', lambda: wall[0])
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic_ns=lambda: wall[0]))
     runtime, now = executors(charge=InferenceCharge.WALL, max_in_flight=1)
 
     def work():
@@ -654,7 +655,7 @@ def test_execution_limits_are_independent_and_share_completions(executors):
 )
 def test_execution_inherits_episode_time_accounting(executors, monkeypatch, simulated, charge):
     wall = [0]
-    monkeypatch.setattr(module.time, 'monotonic_ns', lambda: wall[0])
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic_ns=lambda: wall[0]))
     runtime, now = executors(simulated=simulated, charge=charge, max_in_flight=1)
 
     def work():

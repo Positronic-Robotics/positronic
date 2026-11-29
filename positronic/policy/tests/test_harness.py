@@ -851,7 +851,7 @@ def test_real_completion_wakes_before_the_policy_deadline():
 
 def test_charged_completion_waits_for_its_simulated_time(monkeypatch):
     wall = [0]
-    monkeypatch.setattr(executor_module.time, 'monotonic_ns', lambda: wall[0])
+    monkeypatch.setattr(executor_module, 'time', SimpleNamespace(monotonic_ns=lambda: wall[0]))
     answers = []
     calls = []
 
