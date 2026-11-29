@@ -30,11 +30,13 @@ from positronic import geom, keys
 from positronic.dagger.expert import (
     COMMAND_TUNING,
     DOWN,
+    PATH_TUNING,
     ArmStatics,
     Command,
     CommandTuning,
     Console,
     IdleArm,
+    PathTuning,
     apart,
     arm_commands,
     down,
@@ -355,7 +357,7 @@ class BananaInBowl:
 class BananaInBowlExpert(Policy):
     """The scripted expert of ``BananaInBowlTask``, a helper. ``arms`` gives the statics of each arm as its channels
     name it. ``truth`` gets the ground truth of the env server. ``takes_over_at_start`` says that the expert takes over
-    at once and never hands back.
+    at once and never hands back. ``path`` says when the source that drives leaves the path of the expert.
 
     At the first step it picks the arm that holds the banana, or else the arm whose mount is nearer the banana. It
     moves the grip point of each other arm to its park position, with the grip open.
@@ -370,11 +372,13 @@ class BananaInBowlExpert(Policy):
         truth: pimm.SignalReceiver[Mapping[str, Any]],
         *,
         takes_over_at_start: bool = False,
+        path: PathTuning = PATH_TUNING,
     ):
         self._arms = dict(arms)
         self._license = license
         self._truth = truth
         self._takes_over_at_start = takes_over_at_start
+        self._path = path
 
     @classmethod
     def for_yam(
@@ -389,11 +393,12 @@ class BananaInBowlExpert(Policy):
         park: np.ndarray,
         rise_margin: float = 0.03,
         command: CommandTuning = COMMAND_TUNING,
+        path: PathTuning = PATH_TUNING,
         takes_over_at_start: bool = False,
     ) -> Self:
-        """The expert of the two-arm YAM of the RoboLab env server (``yam_spec``). Each arm has the statics
-        ``grip_point``, ``park``, ``reach``, ``rest_yaw``, ``wrist_turn``, ``rise_margin`` and ``command`` of
-        ``ReachStatics``."""
+        """The expert of the two-arm YAM of the RoboLab env server (``yam_spec``), with the path tuning ``path``. Each
+        arm has the statics ``grip_point``, ``park``, ``reach``, ``rest_yaw``, ``wrist_turn``, ``rise_margin`` and
+        ``command`` of ``ReachStatics``."""
         arms = {
             side: ReachStatics(
                 grip_point,
@@ -407,7 +412,7 @@ class BananaInBowlExpert(Policy):
             )
             for side in keys.BIMANUAL_ARMS
         }
-        return cls(arms, license, truth, takes_over_at_start=takes_over_at_start)
+        return cls(arms, license, truth, takes_over_at_start=takes_over_at_start, path=path)
 
     @property
     def arms(self) -> Mapping[str, ReachStatics]:
@@ -437,7 +442,7 @@ class BananaInBowlExpert(Policy):
         statics = self._arms[arm]
         task = BananaInBowl(self._grip_pose(obs, arm), statics, runtime.time_ns)
         idle = [IdleArm(other, self._arms[other], obs, runtime.time_ns) for other in self._arms if other != arm]
-        console = Console(RANK, self._takes_over_at_start, hand_back_from=Phase.LIFT)
+        console = Console(RANK, self._takes_over_at_start, hand_back_from=Phase.LIFT, path=self._path)
         while True:
             now, control = runtime.time_ns, ControlObservation.model_validate(obs[CONTROL])
             truth = read_truth(self._truth, BANANA)

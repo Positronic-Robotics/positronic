@@ -24,11 +24,6 @@ from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.policy.base import Commands, Obs
 
-# A source that drives leaves the path of the expert when its grip point gets this far past its nearest distance to the
-# sub-goal, or when it gets no ``PROGRESS_M`` nearer for ``STALL_NS``.
-LEAVE_M = 0.04
-PROGRESS_M = 0.005
-STALL_NS = 1_500_000_000
 # The rotation of a grip point whose approach axis z points down.
 DOWN = geom.Rotation.from_euler([np.pi, 0.0, 0.0])
 # The phases of the path of an expert.
@@ -137,12 +132,28 @@ class IdleArm:
         return arm_commands(self._command.advance(goal, now_ns), 0.0, self._arm, self._statics.grip_point)
 
 
+@dataclass(frozen=True)
+class PathTuning:
+    """When the source that drives leaves the path of an expert: its grip point gets ``leave_m`` past its nearest
+    distance to the sub-goal, or it gets no ``progress_m`` nearer for ``stall_sec``."""
+
+    leave_m: float = 0.04
+    progress_m: float = 0.005
+    stall_sec: float = 1.5
+
+
+# The tuning of the path of an expert that gets none.
+PATH_TUNING = PathTuning()
+
+
 class Path(Generic[PhaseT]):
     """Whether the source that drives keeps to the path of an expert: it moves the arm on toward each sub-goal, and
-    never back to an earlier phase. ``rank`` gives how far each phase is along the path."""
+    never back to an earlier phase. ``rank`` gives how far each phase is along the path, and ``tuning`` says when the
+    source leaves it."""
 
-    def __init__(self, rank: Mapping[PhaseT, int]):
+    def __init__(self, rank: Mapping[PhaseT, int], tuning: PathTuning):
         self._rank = rank
+        self._tuning = tuning
         self.restart()
 
     def restart(self) -> None:
@@ -156,22 +167,24 @@ class Path(Generic[PhaseT]):
         its sub-goal."""
         if self._phase is not None and self._rank[phase] < self._rank[self._phase]:
             return True
-        if phase != self._phase or distance < self._nearest - PROGRESS_M:
+        if phase != self._phase or distance < self._nearest - self._tuning.progress_m:
             self._phase, self._nearest, self._since_ns = phase, distance, now_ns
-        return distance > self._nearest + LEAVE_M or now_ns - self._since_ns > STALL_NS
+        return distance > self._nearest + self._tuning.leave_m or now_ns - self._since_ns > self._tuning.stall_sec * 1e9
 
 
 class Console(Generic[PhaseT]):
     """The press fields that an expert sends, as the console of a person sends them. ``rank`` gives how far each phase
     is along the path of the expert. ``takes_over_at_start`` says that the expert takes over at its second element and
-    never hands back. Else it takes over when the source that drives leaves its path, and presses Hand back at a phase
-    of a higher rank than at the takeover, and not lower than ``hand_back_from``."""
+    never hands back. Else it takes over when the source that drives leaves its path, as ``path`` says, and presses
+    Hand back at a phase of a higher rank than at the takeover, and not lower than ``hand_back_from``."""
 
-    def __init__(self, rank: Mapping[PhaseT, int], takes_over_at_start: bool, hand_back_from: PhaseT):
+    def __init__(
+        self, rank: Mapping[PhaseT, int], takes_over_at_start: bool, hand_back_from: PhaseT, *, path: PathTuning
+    ):
         self._rank = rank
         self._at_start = takes_over_at_start
         self._hand_back_rank = rank[hand_back_from]
-        self._path = Path(rank)
+        self._path = Path(rank, path)
         self._take_over: int | None = None
         self._hand_back: int | None = None
         self._taken_rank = 0  # the rank of the phase at the last takeover

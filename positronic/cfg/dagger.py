@@ -26,7 +26,7 @@ from positronic import geom, keys
 from positronic.cfg.eval.sim.robolab import yam_camera_dict, yam_embodiment
 from positronic.dagger.banana_in_bowl import BananaInBowlExpert, layout
 from positronic.dagger.env_server import EnvServerRig
-from positronic.dagger.expert import CommandTuning
+from positronic.dagger.expert import CommandTuning, PathTuning
 from positronic.dagger.hardware import HardwareRig
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, TABLE_TOP, LiftCubeExpert
 from positronic.dagger.mujoco import MujocoRig
@@ -62,11 +62,16 @@ def lift_cube_loaders():
     ]
 
 
-@cfn.config(rise_margin=0.03, lift_margin=0.06, command=cfn.Config(CommandTuning))
-def lift_cube_expert(license: str, rise_margin: float, lift_margin: float, command: CommandTuning) -> MakeTeleoperator:
+@cfn.config(rise_margin=0.03, lift_margin=0.06, command=cfn.Config(CommandTuning), path=cfn.Config(PathTuning))
+def lift_cube_expert(
+    license: str, rise_margin: float, lift_margin: float, command: CommandTuning, path: PathTuning
+) -> MakeTeleoperator:
     """The scripted expert of ``lift_cube`` on the Franka of ``MujocoSim``, which states the license ``license``.
-    ``rise_margin``, ``lift_margin`` and ``command`` tune the motion of the arm, as ``LiftCube`` says."""
-    return partial(LiftCubeExpert, license, rise_margin=rise_margin, lift_margin=lift_margin, command=command)
+    ``rise_margin``, ``lift_margin`` and ``command`` tune the motion of the arm, as ``LiftCube`` says. ``path`` says
+    when the source that drives leaves the path of the expert."""
+    return partial(
+        LiftCubeExpert, license, rise_margin=rise_margin, lift_margin=lift_margin, command=command, path=path
+    )
 
 
 # The Franka of ``MujocoSim`` with the ``lift_cube`` scene and its scripted expert, and the wrist and the exterior
@@ -181,6 +186,7 @@ def banana_in_bowl(timeout_sec: float, first_seed: int, move_m: float, turn_deg:
     park=YAM_PARK,
     rise_margin=0.03,
     command=cfn.Config(CommandTuning),
+    path=cfn.Config(PathTuning),
 )
 def banana_in_bowl_expert(
     license: str,
@@ -191,10 +197,12 @@ def banana_in_bowl_expert(
     park: Sequence[float],
     rise_margin: float,
     command: CommandTuning,
+    path: PathTuning,
 ) -> MakeTeleoperator:
     """The scripted expert of ``BananaInBowlTask`` on the YAM, which states the license ``license``. Each arm has the
     statics of ``ReachStatics``: ``grip_point`` (a position from ``GRIPPER_SITE``), ``reach``, ``park``,
-    ``rise_margin``, ``command``, and the rest yaw and the wrist turn in degrees."""
+    ``rise_margin``, ``command``, and the rest yaw and the wrist turn in degrees. ``path`` says when the source that
+    drives leaves the path of the expert."""
     return partial(
         BananaInBowlExpert.for_yam,
         license,
@@ -205,6 +213,7 @@ def banana_in_bowl_expert(
         park=np.asarray(park, dtype=np.float64),
         rise_margin=rise_margin,
         command=command,
+        path=path,
     )
 
 

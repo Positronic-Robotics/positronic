@@ -30,9 +30,11 @@ from positronic import geom, keys
 from positronic.dagger.expert import (
     COMMAND_TUNING,
     DOWN,
+    PATH_TUNING,
     Command,
     CommandTuning,
     Console,
+    PathTuning,
     apart,
     arm_commands,
     frames,
@@ -212,7 +214,8 @@ class LiftCube:
 class LiftCubeExpert(Policy):
     """The scripted expert of ``lift_cube``, a helper, which states the license ``license``. ``truth`` gets the
     ``gt_state`` signal of the sim. ``takes_over_at_start`` says that the expert takes over at once and never hands
-    back. ``rise_margin``, ``lift_margin`` and ``command`` tune the motion of the arm, as ``LiftCube`` says."""
+    back. ``rise_margin``, ``lift_margin`` and ``command`` tune the motion of the arm, as ``LiftCube`` says. ``path``
+    says when the source that drives leaves the path of the expert."""
 
     WIRE_NAME = 'mujoco_lift_cube_expert'
 
@@ -225,6 +228,7 @@ class LiftCubeExpert(Policy):
         rise_margin: float = 0.03,
         lift_margin: float = 0.06,
         command: CommandTuning = COMMAND_TUNING,
+        path: PathTuning = PATH_TUNING,
     ):
         self._license = license
         self._truth = truth
@@ -232,6 +236,7 @@ class LiftCubeExpert(Policy):
         self._rise_margin = rise_margin
         self._lift_margin = lift_margin
         self._command = command
+        self._path = path
 
     def meta(self) -> dict[str, Any]:
         return {TYPE: self.WIRE_NAME, LICENSE: self._license, **ee_frames_entry(FRAMES)}
@@ -245,7 +250,7 @@ class LiftCubeExpert(Policy):
             lift_margin=self._lift_margin,
             command=self._command,
         )
-        console = Console(RANK, self._takes_over_at_start, hand_back_from=Phase.LIFT)
+        console = Console(RANK, self._takes_over_at_start, hand_back_from=Phase.LIFT, path=self._path)
         while True:
             now, control = runtime.time_ns, ControlObservation.model_validate(obs[CONTROL])
             truth = read_truth(self._truth, CUBE_NAME)
