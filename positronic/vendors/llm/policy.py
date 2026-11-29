@@ -9,6 +9,7 @@ gives the reply to ``respond`` until it returns a decision. ``accept`` turns tha
 import io
 import itertools
 import json
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
@@ -240,7 +241,8 @@ class Conversation:
             'Hand z points along the approach direction. '
             'Gripper 0 is open and 1 is closed. '
             f'{_FORCE}, when the hand state has it, is the size in newtons of the external force on the hand that '
-            'the robot estimates. It does not give the direction of the force. '
+            'the robot estimates. It does not give the direction of the force. ',
+            self._table_contact_facts(),
             'A path plays its waypoints in order before the next observation; '
             'actual arrival must be checked from the measured state. '
             'Oversized segments are clamped from the previous clamped waypoint, and the first from the latest '
@@ -276,6 +278,17 @@ class Conversation:
             'tools': {tool.name: tool.parameters_json_schema for tool in self._policy.tools},
         })
         return ModelRequest([SystemPromptPart(prompt)])
+
+    def _table_contact_facts(self) -> str:
+        if (z := self._policy.table_contact_z) is None:
+            return ''
+        return (
+            f'The fingertips touch the table when the z of the hand position is about {z} m. {_FORCE} increases '
+            'there. A lower target only pushes the fingertips against the table, and it can stop the robot. '
+            'Grasp a thin flat object at this height, with the fingers across its middle, not at one end. '
+            f'A {_FORCE} of 30 to 40 N at this height is normal. Close the gripper there, and do not lift the hand '
+            'away first. '
+        )
 
     def _observe(self, raw: Mapping[str, Any], time_ns: int) -> None:
         self._obs = _Observation.read(raw, self._policy.arms, self._policy.camera_keys, time_ns)
@@ -528,7 +541,8 @@ class LLMPolicy(Policy):
     """An API-backed Cartesian policy for one arm or for named arms, with independent episode conversations.
 
     ``arms`` is ``keys.ONE_ARM`` or the names of the arms. ``min_hand_distance`` and ``max_tracking_error`` are in
-    metres. ``camera_mounts`` states the cameras attached to a hand in the prompt.
+    metres. ``camera_mounts`` states the cameras attached to a hand in the prompt. ``table_contact_z`` is the z in
+    metres of the hand position where the fingertips touch the table, and it adds grasp facts to the prompt.
     """
 
     def __init__(
@@ -547,6 +561,7 @@ class LLMPolicy(Policy):
         max_calls: int = 100,
         max_invalid: int = 3,
         cache_ttl: CacheTTL = '5m',
+        table_contact_z: float | None = None,
     ):
         valid_names = all(isinstance(arm, str) and arm and '.' not in arm for arm in arms)
         if arms != keys.ONE_ARM and (not arms or len(set(arms)) != len(arms) or not valid_names):
@@ -568,6 +583,8 @@ class LLMPolicy(Policy):
                 raise ValueError(f'The camera mount of {mount.camera} must name {expected}')
         if cache_ttl not in get_args(CacheTTL):
             raise ValueError(f'cache_ttl must be one of {get_args(CacheTTL)}')
+        if table_contact_z is not None and not math.isfinite(table_contact_z):
+            raise ValueError('table_contact_z must be finite')
         # A provider cache setting adds cache points with their own TTL, and Anthropic refuses a shorter TTL before
         # a longer one.
         caching = [
@@ -577,7 +594,7 @@ class LLMPolicy(Policy):
             raise ValueError(f'settings must not configure provider caching: {caching}')
         self.endpoint, self.motion, self.images = endpoint, motion, images
         self.camera_keys, self.image_size, self.image_horizon = camera_keys, image_size, image_horizon
-        self.camera_mounts = camera_mounts
+        self.camera_mounts, self.table_contact_z = camera_mounts, table_contact_z
         self.max_calls, self.max_invalid, self.cache_ttl = max_calls, max_invalid, cache_ttl
         self.arms, self.min_hand_distance, self.max_tracking_error = arms, min_hand_distance, max_tracking_error
         self.schemas: dict[Tool, type[BaseModel]] = {
@@ -617,6 +634,7 @@ class LLMPolicy(Policy):
             'camera_mounts': [mount.model_dump(mode='json') for mount in self.camera_mounts],
             'image_size': self.image_size,
             'image_horizon': self.image_horizon,
+            'table_contact_z': self.table_contact_z,
         })
 
     def run(self, runtime: Runtime) -> PolicyRun:
@@ -677,6 +695,7 @@ class LLMPolicy(Policy):
     max_invalid=3,
     cache_breakpoints=False,
     cache_ttl='5m',
+    table_contact_z=None,
 )
 def llm(
     model: str | Model,
@@ -695,6 +714,7 @@ def llm(
     max_invalid: int,
     cache_breakpoints: bool,
     cache_ttl: CacheTTL,
+    table_contact_z: float | None,
 ) -> LLMPolicy:
     """The LLM policy over a direct model API. Each of ``camera_mounts`` holds the fields of a ``CameraMount``."""
     return LLMPolicy(
@@ -711,6 +731,7 @@ def llm(
         max_calls=max_calls,
         max_invalid=max_invalid,
         cache_ttl=cache_ttl,
+        table_contact_z=table_contact_z,
     )
 
 
