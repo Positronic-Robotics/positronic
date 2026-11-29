@@ -417,7 +417,7 @@ class TestTheTelemetry:
             patch('positronic_wire.roboarena.connect', return_value=websocket),
             telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-roboarena-spans'),
         ):
-            runtime = Executor(Clock(), simulated=True, charge_inference_time=False)
+            runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
             run = runtime.start(roboarena_policy.RoboarenaPolicy(ADDRESS))
             try:
                 run.send(rig_observation())
