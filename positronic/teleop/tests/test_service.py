@@ -58,7 +58,7 @@ from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webxr import INPUT_PATH, STATE_PATH, ControllerButtons, WebXR
 from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
-from positronic.offboard.client import InferenceClient
+from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import PolicyEnd, Step
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
@@ -241,8 +241,10 @@ class TestButtonMap:
 
 @pytest.fixture
 def service(socket_path):
-    # No step of a test comes near this silence limit, so a loaded host turns no control off.
-    with TeleopService(ServedUnixSocket(socket_path), ready_limit=2.0, silence_limit=60.0, hold_sec=HOLD_SEC) as served:
+    # No step of a test comes near these limits, so a loaded host ends no wait for Ready and turns no control off.
+    with TeleopService(
+        ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC
+    ) as served:
         yield served
 
 
@@ -365,7 +367,8 @@ def _until_cleared(service: TeleopService) -> None:
 
 def _press_ready_when_asked(service: TeleopService, headset: _Headset, **buttons: float) -> threading.Thread:
     def press() -> None:
-        _until_phase(service, Phase.READY_WAIT)
+        # A loaded host can take seconds to open the session.
+        _until_phase(service, Phase.READY_WAIT, seconds=60)
         headset.press(**buttons)
 
     thread = threading.Thread(target=press, daemon=True)
@@ -406,6 +409,14 @@ def _drive_until(run, condition: Callable[[Step], bool], seconds: float = 5.0, o
             return step
         time.sleep(0.005)
     raise AssertionError(f'the run made no such step within {seconds} s')
+
+
+def _next_moves(run, seconds: float) -> list[Step]:
+    """The next move of the run, and its moves in the ``seconds`` after it."""
+    first = _drive_until(run, _is_move)
+    steps, end = _drive(run, seconds)
+    assert end is None
+    return [first, *_moves(steps)]
 
 
 def _target(step: Step) -> geom.Transform3D:
@@ -687,9 +698,7 @@ def test_control_follows_the_hand_from_where_it_came_on_and_holds_the_last_targe
         headset.press(a=1.0)
         _drive_until(run, lambda _: not service.state().control)
         headset.pose = HAND
-        steps, _ = _drive(run, 0.3)
-        assert _moves(steps)
-        for step in _moves(steps):
+        for step in _next_moves(run, 0.3):
             np.testing.assert_allclose(_target(step).translation, _target(moved).translation, atol=1e-6)
         run.close()
 
@@ -704,9 +713,7 @@ def test_a_controller_with_too_few_buttons_turns_control_off_and_the_robot_holds
         headset.pose = _raised(HAND)
         _drive_until(run, lambda _: not service.state().control)
         headset._samples(3)
-        steps, end = _drive(run, 0.3)
-        assert end is None and _moves(steps)
-        for step in _moves(steps):
+        for step in _next_moves(run, 0.3):
             np.testing.assert_allclose(_target(step).translation, _target(held).translation, atol=1e-6)
             assert step.commands[keys.TARGET_GRIP] == pytest.approx(0.8)
         run.close()
@@ -759,8 +766,9 @@ def test_in_a_bimanual_session_each_controller_drives_its_arm_from_where_its_con
         )
 
         headset.press(a=1.0)
-        # A frame applies the press, so frames must run before the hand moves.
-        _drive(run, 0.5, obs=BIMANUAL_OBS)
+        # A frame applies the press, so the hand moves only after control of the right arm is on.
+        right_on = Badge('Right on (A: off)', TeleopService.CONTROL_ON_COLOUR)
+        _drive_until(run, lambda _: right_on in service.view_text().lines, obs=BIMANUAL_OBS)
         headset.pose = _raised(_raised(HAND))
         right = keys.RIGHT_ARM
         moved = _drive_until(run, lambda step: _arm_moved(step, right, ARM_POSES[right]), obs=BIMANUAL_OBS)
@@ -784,9 +792,9 @@ def test_in_a_one_arm_session_the_left_controller_drives_nothing(service, socket
         run = _readied_run(service, headset, runtime, socket_path)
         headset.press_left(a=1.0)
         headset.left_pose = _raised(LEFT_HAND)
-        steps, _ = _drive(run, 0.3)
-        assert _moves(steps) and not service.state().control
-        for step in _moves(steps):
+        moves = _next_moves(run, 0.3)
+        assert not service.state().control
+        for step in moves:
             np.testing.assert_allclose(_target(step).translation, ROBOT_POSE.translation, atol=1e-6)
         run.close()
 
@@ -983,8 +991,7 @@ def test_a_silent_headset_reads_as_not_tracked_and_turns_control_off(service, so
         _drive_until(run, lambda _: not service.state().control)
         held = _target(_drive_until(run, _is_move))
         headset.pose = geom.Transform3D(HAND.translation + np.array([0.0, 0.0, 0.05]), HAND.rotation)
-        steps, _ = _drive(run, 0.3)
-        for step in _moves(steps):
+        for step in _next_moves(run, 0.3):
             np.testing.assert_allclose(_target(step).translation, held.translation, atol=1e-6)
         run.close()
 
@@ -1309,9 +1316,9 @@ def test_a_service_on_a_host_and_a_port_opens_a_session_only_with_its_token():
         served = service.served_address
         assert isinstance(served, ServedHostPort)
         address = HostPortAddress(served.host, served.port, SESSION_PATH, '')
-        wire = registry.client_wire('websocket')
-        with pytest.raises(OSError, match='HTTP 403'):
-            InferenceClient(wire, address, connect_deadline=1.0).new_session()
+        client_wire = registry.client_wire('websocket')
+        with pytest.raises(wire.ConnectRefused, match='HTTP 403'):
+            client_wire.dial(address, None, DEFAULT_OPEN_TIMEOUT)
         token = {AUTH_HEADER: bearer('secret')}
 
         def cancel_when_asked() -> None:
@@ -1321,7 +1328,7 @@ def test_a_service_on_a_host_and_a_port_opens_a_session_only_with_its_token():
         opening = threading.Thread(target=cancel_when_asked)
         opening.start()
         with pytest.raises(RuntimeError, match='cancelled the trial'):
-            InferenceClient(wire, address, headers=token, connect_deadline=5.0).new_session()
+            InferenceClient(client_wire, address, headers=token, connect_deadline=5.0).new_session()
         opening.join()
 
 
