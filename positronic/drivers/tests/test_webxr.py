@@ -10,6 +10,7 @@ import types
 from collections.abc import AsyncIterator, Iterator
 from typing import cast
 
+import aioice.ice
 import av
 import httpx
 import numpy as np
@@ -336,17 +337,22 @@ async def _page_peer(base: str, offer_id: int = 1) -> AsyncIterator[tuple[MediaS
             await connection.close()
 
 
-async def _emit_frames(emitter: pimm.SignalEmitter, colors: Iterator[int]) -> None:
-    """Emit a frame of each of ``colors``, one each 20 ms."""
-    for color in colors:
-        emitter.emit(np.full((120, 160, 3), color, np.uint8))
+async def _emit_frames(emitter: pimm.SignalEmitter, images: Iterator[np.ndarray]) -> None:
+    """Emit each of ``images``, one each 20 ms."""
+    for image in images:
+        emitter.emit(image)
         await asyncio.sleep(0.02)
 
 
 @contextlib.asynccontextmanager
-async def _frames_flowing(emitter: pimm.SignalEmitter) -> AsyncIterator[None]:
-    """New frames on ``emitter`` until the block ends, as the view of the service gives them."""
-    frames = asyncio.ensure_future(_emit_frames(emitter, itertools.cycle([40, 200])))
+async def _frames_flowing(
+    emitter: pimm.SignalEmitter, images: Iterator[np.ndarray] | None = None
+) -> AsyncIterator[None]:
+    """New frames on ``emitter`` until the block ends, as the view of the service gives them: ``images``, or plain
+    frames of two colours."""
+    if images is None:
+        images = (np.full((120, 160, 3), color, np.uint8) for color in itertools.cycle([40, 200]))
+    frames = asyncio.ensure_future(_emit_frames(emitter, images))
     try:
         yield
     finally:
@@ -378,6 +384,40 @@ async def test_a_webrtc_peer_of_the_page_receives_the_frames_of_the_headset_vide
     images = [frame.to_ndarray(format='rgb24') for frame in received]
     assert {image.shape for image in images} == {(120, 160, 3)}
     assert {round(float(image.mean()) / 80) for image in images} <= {0, 2}, 'each frame is one of the emitted frames'
+
+
+# A path with the minimum MTU of IPv6, as a VPN tunnel has, carries a UDP datagram whole up to this size: the MTU less
+# the IPv6 and UDP headers. A relay can drop the fragments of a larger datagram.
+_TUNNEL_DATAGRAM_MAX = 1280 - 40 - 8
+
+
+@pytest.fixture
+def datagram_sizes(monkeypatch) -> list[int]:
+    """The size of each UDP datagram that a peer connection in the test receives."""
+    sizes: list[int] = []
+    receive = aioice.ice.StunProtocol.datagram_received
+
+    def recorded(protocol: aioice.ice.StunProtocol, data: bytes | str, addr: tuple) -> None:
+        sizes.append(len(data))
+        receive(protocol, data, addr)
+
+    monkeypatch.setattr(aioice.ice.StunProtocol, 'datagram_received', recorded)
+    return sizes
+
+
+@pytest.mark.asyncio
+async def test_each_datagram_of_the_headset_video_fits_a_tunnel_with_the_minimum_mtu_of_ipv6(world, datagram_sizes):
+    served = WebXR(port=free_port(), use_https=False)
+    emitter, receiver = world.local_pipe()
+    served.frame._bind(receiver)
+    rng = np.random.default_rng(0)
+    # Noise gives large frames, which the peer cuts into the largest packets that it sends
+    images = (rng.integers(0, 256, (480, 640, 3), np.uint8) for _ in itertools.count())
+    with _served_webxr(webxr=served) as base:
+        async with _page_peer(base) as (track, _timing), _frames_flowing(emitter, images):
+            for _ in range(20):
+                await _received_frame(track)
+    assert max(datagram_sizes) <= _TUNNEL_DATAGRAM_MAX
 
 
 @pytest.mark.asyncio

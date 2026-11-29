@@ -20,6 +20,7 @@ from aiortc import (
     RTCPeerConnection,
     RTCSessionDescription,
 )
+from aiortc.codecs import h264, vpx
 from aiortc.exceptions import InvalidAccessError, InvalidStateError
 from aiortc.mediastreams import VIDEO_TIME_BASE, MediaStreamError
 from aiortc.sdp import candidate_from_sdp
@@ -31,6 +32,13 @@ logger = logging.getLogger(__name__)
 
 # The label of the data channel that the page opens for the timing of the frames.
 TIMING_CHANNEL = 'timing'
+
+# The largest video payload of an RTP packet. With the RTP and SRTP headers, the packet fits a UDP datagram that a path
+# with the minimum MTU of IPv6 (1280 bytes), such as a VPN tunnel, carries whole. A relay can drop the fragments of a
+# larger datagram, and the retransmission of a packet is larger than the packet.
+_RTP_PAYLOAD_MAX = 1100
+# HACK: aiortc has no option for the RTP packet size. Each of its packetizers reads this module constant.
+h264.PACKET_MAX = vpx.PACKET_MAX = _RTP_PAYLOAD_MAX
 
 
 class Offer(BaseModel):
