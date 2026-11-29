@@ -1,6 +1,7 @@
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -96,6 +97,14 @@ class _RigOperator(pimm.ControlSystem):
             yield pimm.Sleep(0.01)
 
 
+class _Waited(Enum):
+    """How a wait of the headset ended."""
+
+    MET = 'met'
+    # The headset stopped, or the time ran out
+    ENDED = 'ended'
+
+
 class _Headset:
     """A person in the headset: Ready at each trial, then Take over once the policy drives, then control of the right
     arm on, and the right hand 5 cm up. It sends both controllers at 100 Hz."""
@@ -113,33 +122,41 @@ class _Headset:
         poses = {LEFT: geom.Transform3D(np.array([-0.1, -0.2, 1.0])), RIGHT: self._hand}
         self._service.take_sample(poses, {LEFT: buttons, RIGHT: buttons})
 
-    def _wait(self, condition, seconds: float) -> bool:
+    def _send_until(self, condition: Callable[[], bool], seconds: float) -> _Waited:
+        """Send samples until ``condition`` holds, the headset stops, or ``seconds`` pass."""
         deadline = time.monotonic() + seconds
         while not condition():
             if self._stop.is_set() or time.monotonic() > deadline:
-                return False
+                return _Waited.ENDED
             self._sample()
             time.sleep(0.01)
-        return True
+        return _Waited.MET
+
+    def _send_for(self, seconds: float) -> None:
+        self._send_until(lambda: False, seconds)
 
     def _press(self, button: Button) -> None:
         self._presses[button] += 1
-        self._wait(lambda: False, 0.05)
+        self._send_for(0.05)
+
+    def _shows(self, line: str) -> Callable[[], bool]:
+        return lambda: line in self._service.view_text().lines
 
     def _act(self) -> None:
         while not self._stop.is_set():
-            if not self._wait(lambda: self._service.phase is Phase.READY_WAIT, 60.0):
+            if self._send_until(lambda: self._service.phase is Phase.READY_WAIT, 60.0) is _Waited.ENDED:
                 return
             self._press(Button.B)
-            if not self._wait(lambda: 'The policy drives' in self._service.view_text().lines, 10.0):
+            if self._send_until(self._shows('The policy drives'), 10.0) is _Waited.ENDED:
                 return
-            self._wait(lambda: False, 0.3)
+            self._send_for(0.3)
             self._press(Button.B)
-            self._wait(lambda: 'You drive' in self._service.view_text().lines, 10.0)
+            if self._send_until(self._shows('You drive'), 10.0) is _Waited.ENDED:
+                return
             self.takeovers += 1
             self._press(Button.A)
             self._hand = geom.Transform3D(self._hand.translation + np.array([0.0, 0.0, 0.05]), self._hand.rotation)
-            self._wait(lambda: self._service.phase is not Phase.RUNNING, 30.0)
+            self._send_until(lambda: self._service.phase is not Phase.RUNNING, 30.0)
 
     def __enter__(self) -> '_Headset':
         self._thread.start()
