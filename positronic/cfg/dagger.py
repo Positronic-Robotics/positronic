@@ -8,6 +8,9 @@ commands of the model has LeRobot. A run gives the license of each of its source
       --round_0_license=internal --rig.teleoperator.license=internal --model.license=internal \
       --training_licenses='["internal"]'
 
+``mujoco_lift_cube_headset`` runs the same rounds with a person at the teleop service (``positronic teleop``) on the
+same machine.
+
 ``yambox_bottles`` runs on the yambox rig, with the ``hardware`` and ``yam`` extras and the teleop service
 (``positronic teleop``) on the same machine. The ``yam`` extra conflicts with ``lerobot_0_3_3``. So each round trains
 on a GPU VM (``presigned_trainer``), and the policy server runs in the environment ``.venv-lerobot``::
@@ -151,6 +154,19 @@ presigned_trainer = cfn.Config(PresignedTrainer)
 
 # DAgger rounds of ``lift_cube`` on the Franka of ``MujocoSim``, with LeRobot ACT.
 mujoco_lift_cube = run.override(rig=mujoco_rig, tasks=lift_cube, model=lerobot_act, rounds=3, episodes=20)
+
+# A person behind the Franka of ``mujoco_rig``, through the teleop service on this machine, in a takeover session. The
+# headset shows the exterior camera.
+franka_takeover_console = positronic.cfg.policy.teleop_collect.override(**{
+    'address.query.takeover': True,
+    'address.query.cameras': [keys.EXTERIOR_IMAGE],
+})
+
+# The DAgger rounds of ``mujoco_lift_cube`` with a person at the teleop service as the teleoperator, in place of the
+# scripted expert. A person rehearses the takeovers of a rig with it.
+mujoco_lift_cube_headset = mujoco_lift_cube.override(
+    rig=mujoco_rig.override(teleoperator=cfn.Config(Teleoperator, console=franka_takeover_console))
+)
 
 
 @cfn.config(cameras=robolab_keys.TOP_AND_WRISTS)

@@ -3,18 +3,31 @@ from functools import partial
 import numpy as np
 import pytest
 from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_SIGNAL
+from positronic_model_server.websocket_wire import ServedUnixSocket
 
 import pimm
 from positronic import geom, keys
+from positronic.cfg import dagger
 from positronic.cfg.dagger import lift_cube_loaders
 from positronic.dagger.expert import object_key
-from positronic.dagger.keys import CONTROL_SOURCE, POLICY, SHADOW, TELEOPERATOR
+from positronic.dagger.keys import (
+    CONTROL_EVENT,
+    CONTROL_SOURCE,
+    HELPER_HAND_BACK,
+    HELPER_TAKE_OVER,
+    POLICY,
+    SHADOW,
+    TELEOPERATOR,
+)
 from positronic.dagger.license import SOURCE_META
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, CUBE_NAME, CUBE_POSE, FRAMES, TABLE_TOP, LiftCubeExpert
 from positronic.dagger.mujoco import GroundTruthSim, MujocoRig
-from positronic.dagger.rounds import RoundZeroPolicy
-from positronic.dagger.takeover import Takeover
+from positronic.dagger.rounds import ModelCommands, RoundZeroPolicy
+from positronic.dagger.takeover import Event, EventKind, Takeover
+from positronic.dagger.teleoperator import Teleoperator
+from positronic.dagger.tests.headset import Headset
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
+from positronic.drivers.recording import HARNESS_WALL, HARNESS_WORLD
 from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.drivers.roboarm.models import ee_frames_entry
 from positronic.eval import InferenceCharge, Task
@@ -23,6 +36,7 @@ from positronic.policy.base import Policy, PolicyRun, Runtime, Step
 from positronic.policy.harness import Rollout
 from positronic.policy.keys import LICENSE, TYPE
 from positronic.simulator.mujoco.transforms import SetBodyPosition
+from positronic.teleop.service import TeleopService
 from positronic.tests.testing_coutils import drive_scheduler
 from positronic.utils import package_assets_path
 
@@ -89,6 +103,63 @@ def test_the_expert_takes_over_from_a_policy_that_leaves_its_path_and_hands_back
     assert sources.count(TELEOPERATOR) >= 2
     assert sources.count(POLICY) >= 2
     assert len(record[f'{SHADOW}.{POLICY}.{keys.TARGET_EE_POSE}']) > 0
+
+
+@pytest.mark.timeout(120.0)
+def test_a_world_that_a_person_drives_runs_no_faster_than_the_wall_clock(tmp_path):
+    commands = (keys.ROBOT_COMMAND, keys.TARGET_GRIP)
+    person = Teleoperator(RoundZeroPolicy('test', commands), 'test')
+    rig = MujocoRig(MODEL, lift_cube_loaders.instantiate(), teleoperator=person)
+
+    _, record = _collect(tmp_path, rig, RoundZeroPolicy('test', commands), takes_over_at_start=True, timeout_sec=2.0)
+
+    joints = record[f'{keys.ROBOT_STATE}{keys.JOINTS_SUFFIX}']
+    world, wall = (joints.timestamps(timeline) for timeline in (HARNESS_WORLD, HARNESS_WALL))
+    assert world[-1] - world[0] >= 1_900_000_000
+    # The harness reads the wall clock of a step after the world gets to the step. On a loaded host the read of the
+    # first step can come late by up to this margin.
+    assert wall[-1] - wall[0] >= world[-1] - world[0] - 100_000_000
+
+
+@pytest.mark.timeout(180.0)
+def test_round_0_of_the_headset_config_records_a_takeover_and_a_hand_back_of_a_person_at_the_teleop_service(
+    tmp_path, socket_path
+):
+    labels = (f'{keys.ROBOT_COMMAND}{keys.POSE_SUFFIX}', keys.TARGET_GRIP)
+    no_model = ModelCommands(labels=labels, convert=('true',), train=('true',), serve=('true',), license='test')
+    output = tmp_path / 'rounds'
+    config = dagger.mujoco_lift_cube_headset.override(
+        model=no_model,
+        rounds=1,
+        episodes=1,
+        output_dir=str(output),
+        round_0_license='test',
+        training_licenses=['test'],
+        **{
+            # With no camera the rig needs no renderer, as in the other tests of the rig.
+            'rig.cameras': {},
+            'rig.teleoperator.console.address.query.cameras': [],
+            'rig.teleoperator.console.address.uds': str(socket_path),
+            'rig.teleoperator.license': 'test',
+            'tasks.timeout_sec': 8.0,
+        },
+    )
+
+    with (
+        TeleopService(ServedUnixSocket(socket_path), ready_limit=30.0, silence_limit=60.0, hold_sec=0.2) as service,
+        Headset(service, hand_back_sec=0.5) as headset,
+    ):
+        config.instantiate()
+
+    assert (headset.takeovers, headset.hand_backs) == (1, 1)
+    [record] = LocalDataset(output / 'round_0' / 'records')
+    events = [Event.model_validate_json(value) for value in record[CONTROL_EVENT].values()]
+    assert [(event.kind, event.cause) for event in events] == [
+        (EventKind.SWITCH, HELPER_TAKE_OVER),
+        (EventKind.SWITCH, HELPER_HAND_BACK),
+    ]
+    assert list(record[CONTROL_SOURCE].values()) == [POLICY, TELEOPERATOR, POLICY]
+    assert len(LocalDataset(output / 'round_0' / 'training_data')) == 1
 
 
 def test_the_ground_truth_gives_the_pose_of_each_named_object_and_whether_a_finger_touches_it():

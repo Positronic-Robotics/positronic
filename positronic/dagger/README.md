@@ -4,6 +4,7 @@ The round driver, `run` in [`rounds.py`](rounds.py), runs DAgger (dataset aggreg
 with its teleoperator, a series of tasks and a model. In simulation, `mujoco_lift_cube` (on CPU) and
 `robolab_banana_in_bowl` (on a GPU host) in [`cfg/dagger.py`](../cfg/dagger.py) give them. This document names each part
 that a real rig gives in place of the simulation parts, and where each part plugs in.
+[A rehearsal in simulation](#a-rehearsal-in-simulation) runs `mujoco_lift_cube` with a person as the teleoperator.
 
 ## What stays the same
 
@@ -77,8 +78,8 @@ On a real rig, these parts do not change:
 
 ### The teleop device
 
-In simulation, the scripted expert is the helper. It reads the ground truth of the simulator on a receiver of its
-own. On a rig, a person is the teleoperator, and the helper gets no ground truth.
+In simulation, the scripted expert is the helper, or a person in a rehearsal. The expert reads the ground truth of the
+simulator on a receiver of its own. On a rig, a person is the teleoperator, and the helper gets no ground truth.
 
 - **Where it plugs in.** `Teleoperator(console, license)` runs the console of the person, a policy. Each element of the
   console holds the commands and the press fields `take_over` and `hand_back`. A press field holds the time of the last
@@ -111,6 +112,10 @@ own. On a rig, a person is the teleoperator, and the helper gets no ground truth
   real rig takes this argument and does not use it.
 - **Sessions.** Each run of the console opens a session, so each episode opens one. The session waits for Ready on
   the headset before the episode starts, as in an eval. The service serves one session at a time.
+- **In simulation.** `MujocoRig` takes a `Teleoperator` in place of a scripted expert, as `HardwareRig` takes it. Its
+  world then runs on virtual time no faster than the wall clock: the `wall_paced` world of pimm
+  ([`pimm/time.py`](../../pimm/time.py), `WallPacedClock`). In round 0 the person takes over after the episode starts,
+  as on a rig.
 
 ### The rig operator
 
@@ -249,3 +254,41 @@ In simulation, the scripted expert states the license that the config of the rig
 source that drove or that a step used has a license that is not in that set, a missing license, or no metadata entry
 ([`license.py`](license.py)). `run` stops with an error before the first episode when `training_licenses` does not have
 the license of the round 0 policy, of the model or of the teleoperator.
+
+## A rehearsal in simulation
+
+`mujoco_lift_cube_headset` in [`cfg/dagger.py`](../cfg/dagger.py) runs the rounds of `mujoco_lift_cube` with a person at
+the teleop service as the teleoperator, in place of the scripted expert. A person rehearses Take over and Hand back with
+it before a run on a rig.
+
+1. In terminal 1, start the teleop service ([the teleop README](../teleop/README.md)). For a Meta Quest:
+
+   ```bash
+   uv run --locked positronic teleop
+   ```
+
+2. In terminal 2, from the root of the repository, start one episode of up to 120 s of world time:
+
+   ```bash
+   uv run --locked --extra lerobot_0_3_3 python -m positronic.dagger mujoco_lift_cube_headset \
+     --output_dir=~/dagger/headset-1 --round_0_license=internal --rig.teleoperator.license=internal \
+     --model.license=internal --training_licenses='["internal"]' --rounds=1 --episodes=1 --tasks.timeout_sec=120
+   ```
+
+3. Open the page that the banner of the service prints, in the browser of the headset.
+4. Press B for Ready. The episode starts, and `RoundZeroPolicy` drives. Then take over, drive and hand back with the
+   buttons of [DAgger takeovers](../teleop/README.md#dagger-takeovers).
+
+- **The output folder.** `run` refuses a folder that has files. Give a new `--output_dir` for each run.
+- **The view.** The headset shows the exterior camera, `image.exterior`. The person stands behind the arm
+  (`OperatorPosition.BACK`).
+- **The end.** The episode ends when the cube is up, or at `--tasks.timeout_sec` of world time.
+- **The pace.** The world runs no faster than the wall clock. It runs slower when the host cannot render the two
+  cameras of `mujoco_rig` at that pace. On a host with 48 CPU cores, no GPU and a load of about 130, 3 s of world
+  time took 29 s of wall time. EGL rendered on the CPU there (`MUJOCO_GL=egl`). With no camera, 2 s of world time took
+  2.7 s.
+- **Round 0.** `RoundZeroPolicy` commands the joints of the first step. A simulated rig has no step limit, so at Hand
+  back the arm goes back to these joints.
+- **After the episode.** The records are in `round_0/records` of the output folder. The run then goes on to the
+  Extract and the Train steps of round 0, and the Train step runs LeRobot ACT. Stop the run after the episode when you
+  need no checkpoint.
