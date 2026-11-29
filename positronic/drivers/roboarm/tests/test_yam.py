@@ -1444,13 +1444,20 @@ class FakeMotorInterface:
         self.closed = True
 
 
+class FakeCanLoop(FakeControlLoop):
+    """A ``FakeControlLoop`` that names seven DM4310 motors on the CAN channel ``can_arm``."""
+
+    def __init__(self):
+        super().__init__()
+        self.channel = 'can_arm'
+        self.motor_list = [(motor_id, 'DM4310') for motor_id in range(1, 8)]
+        self.motor_interface = types.SimpleNamespace(control_mode='mit')
+
+
 @pytest.fixture
 def motors(rig, monkeypatch):
     """Give the rig's chain seven CAN motors, and collect every interface the driver opens to disable them."""
-    rig.vendor.motor_chain = FakeControlLoop()
-    rig.vendor.motor_chain.channel = 'can_arm'
-    rig.vendor.motor_chain.motor_list = [(motor_id, 'DM4310') for motor_id in range(1, 8)]
-    rig.vendor.motor_chain.motor_interface = types.SimpleNamespace(control_mode='mit')
+    rig.vendor.motor_chain = FakeCanLoop()
     opened = []
     refuses = set()
 
