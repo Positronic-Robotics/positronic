@@ -1,6 +1,7 @@
 """``python -m positronic.dagger run`` runs DAgger rounds from the config that its arguments give. ``python -m
-positronic.dagger mujoco_lift_cube`` runs them from ``positronic.cfg.dagger.mujoco_lift_cube``, and
-``robolab_banana_in_bowl`` from ``positronic.cfg.dagger.robolab_banana_in_bowl``."""
+positronic.dagger mujoco_lift_cube`` runs them from ``positronic.cfg.dagger.mujoco_lift_cube``,
+``robolab_banana_in_bowl`` from ``positronic.cfg.dagger.robolab_banana_in_bowl``, and ``yambox_bottles`` from
+``positronic.cfg.dagger.yambox_bottles``."""
 
 import configuronic as cfn
 
@@ -14,4 +15,5 @@ if __name__ == '__main__':
         'run': run,
         'mujoco_lift_cube': dagger.mujoco_lift_cube,
         'robolab_banana_in_bowl': dagger.robolab_banana_in_bowl,
+        'yambox_bottles': dagger.yambox_bottles,
     })
