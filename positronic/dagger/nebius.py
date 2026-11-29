@@ -133,7 +133,9 @@ class GpuVm:
             raise RuntimeError(f'{" ".join(command.split()[:3])} on the VM failed: {result.stderr.strip()}')
         return result.stdout
 
-    def _reached(self, project: str, name: str, address: str, command: str, poll_s: float):
+    def _reached(
+        self, project: str, name: str, address: str, command: str, poll_s: float
+    ) -> subprocess.CompletedProcess | None:
         """The result of ``command`` on the VM, which ssh tries again while the VM runs. ``None`` when the VM stops."""
         while (result := self._ssh(address, command)).returncode == _SSH_FAILED:
             if self._status(project, name)['state'] != 'RUNNING':
