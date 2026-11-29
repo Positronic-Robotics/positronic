@@ -305,15 +305,24 @@ class PresignedTrainer(Trainer):
 
     @staticmethod
     def _trained(index: int, urls: RoundUrls) -> bool:
-        """Whether the checkpoint of round ``index`` is in the bucket. Raise when the key host put a failure. A wait
-        for a GPU job takes hours, so a bucket out of reach is no error."""
-        try:
-            if exists(urls.failure):
-                raise RuntimeError(f'No GPU job trained round {index}: {get_bytes(urls.failure).decode()}')
-            return exists(urls.checkpoint.manifest)
-        except httpx.TransportError as error:
-            logging.warning('Round %d: the bucket is out of reach: %r. Trying again', index, error)
-            return False
+        """Whether the checkpoint of round ``index`` is in the bucket. Raise when the key host put a failure."""
+        if exists(urls.failure):
+            raise RuntimeError(f'No GPU job trained round {index}: {get_bytes(urls.failure).decode()}')
+        return exists(urls.checkpoint.manifest)
+
+    def _wait(self, index: int, urls: RoundUrls) -> None:
+        """Wait for the checkpoint of round ``index``. A wait for a GPU job takes hours, so a bucket out of reach is no
+        error."""
+        deadline = time.monotonic() + self._timeout_s
+        while True:
+            try:
+                if self._trained(index, urls):
+                    return
+            except httpx.TransportError as error:
+                logging.warning('Round %d: the bucket is out of reach: %r. Trying again', index, error)
+            if time.monotonic() > deadline:
+                raise TimeoutError(f'No checkpoint of round {index} came in {self._timeout_s} s')
+            time.sleep(self._poll_s)
 
     def train(self, index: int, commands: Sequence[Sequence[str]], folders: Mapping[str, Path]) -> None:
         if index >= len(self._urls):
@@ -328,11 +337,7 @@ class PresignedTrainer(Trainer):
         put_bytes(urls.commands, json.dumps([list(command) for command in commands]).encode())
         put_folder(folders[TRAINING_DATA], urls.dataset)
         logging.info('Round %d: the dataset is in the bucket. Waiting for the checkpoint of a GPU job', index)
-        deadline = time.monotonic() + self._timeout_s
-        while not self._trained(index, urls):
-            if time.monotonic() > deadline:
-                raise TimeoutError(f'No checkpoint of round {index} came in {self._timeout_s} s')
-            time.sleep(self._poll_s)
+        self._wait(index, urls)
         get_folder(urls.checkpoint, folders[CHECKPOINT])
 
 

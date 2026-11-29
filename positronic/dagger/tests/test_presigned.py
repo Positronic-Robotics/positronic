@@ -165,7 +165,6 @@ def test_the_url_file_of_the_round_driver_is_for_its_owner_only(tmp_path, s3):
     assert rig_file.stat().st_mode & 0o777 == 0o600
 
 
-@pytest.mark.timeout(60.0)
 def _when_the_dataset_is_in(store, action) -> threading.Thread:
     """``action`` on a thread, when the dataset of round 0 is in the bucket."""
     _, objects = store
@@ -203,6 +202,23 @@ def test_urls_whose_round_has_a_checkpoint_are_refused_before_any_put(tmp_path, 
         presigned.PresignedTrainer(str(rig_file), poll_s=0.01).train(0, _COMMANDS, _rig_folders(tmp_path, []))
     _, objects = store
     assert list(objects) == [f'{_BUCKET}/{key}']
+
+
+def test_a_bucket_out_of_reach_at_the_check_for_a_checkpoint_stops_the_train_step_before_any_put(
+    tmp_path, monkeypatch, s3, store
+):
+    rig_file = tmp_path / 'rig.json'
+    presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S))
+
+    def out_of_reach(url):
+        raise httpx.ConnectError('the network is down')
+
+    monkeypatch.setattr(presigned, 'exists', out_of_reach)
+
+    with pytest.raises(httpx.ConnectError):
+        presigned.PresignedTrainer(str(rig_file), poll_s=0.01).train(0, _COMMANDS, _rig_folders(tmp_path, []))
+    _, objects = store
+    assert objects == {}
 
 
 @pytest.mark.timeout(60.0)
