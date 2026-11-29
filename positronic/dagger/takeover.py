@@ -134,11 +134,20 @@ class StepLimit(BaseModel):
 
     def over_limit(self, arm: str | None, targets: Commands, obs: Mapping[str, Any], sent: Commands) -> str | None:
         """The first part of the ``targets`` of ``arm`` that is farther from the measured state in ``obs`` than this
-        limit, as a line for the log, or ``None``. A missing target is within the limit, and so is a grip target near
-        the grip that the rig got last, in ``sent``: an object can keep a closed gripper from its target."""
+        limit, as a line for the log, or ``None``. A delta command moves the arm by its size. A missing target is within
+        the limit, and so is a grip target near the grip that the rig got last, in ``sent``: an object can keep a
+        closed gripper from its target."""
         state = keys.arm_channel(keys.ROBOT_STATE, arm)
         command = targets.get(keys.arm_channel(keys.ROBOT_COMMAND, arm))
-        if isinstance(command, JointPosition):
+        if isinstance(command, JointDelta):
+            if (far := float(np.max(np.abs(command.velocities)))) > self.joints:
+                return f'a joint delta of {state} is {far:.3f} rad'
+        elif isinstance(command, CartesianDelta):
+            if (far := float(np.linalg.norm(command.delta.translation))) > self.position:
+                return f'a pose delta of {state} is {far:.3f} m'
+            if (far := command.delta.rotation.angle) > self.rotation:
+                return f'a pose delta of {state} is {far:.3f} rad of rotation'
+        elif isinstance(command, JointPosition):
             measured_joints = np.asarray(obs[state + keys.JOINTS_SUFFIX], dtype=float)
             if (far := float(np.max(np.abs(command.positions - measured_joints)))) > self.joints:
                 return f'a joint of {state} is {far:.3f} rad from its command'
@@ -175,7 +184,7 @@ class _Control:
         self._event: Event | None = None
         self._held: Commands = {}
         self._recorded: dict[str, str] = {}
-        # The newest absolute command of each source on each channel, and the newest that the rig got
+        # The newest command of each source on each channel, and the newest absolute command that the rig got
         self._targets: dict[Driver, dict[str, Any]] = {Driver.POLICY: {}, Driver.TELEOPERATOR: {}}
         self._sent: dict[str, Any] = {}
         # During a hold, the driver whose commands the rig keeps: from a switch until the commands of the new driver
@@ -264,12 +273,12 @@ class _Control:
         the helper and the observation ``obs``. While the helper drives, the outputs hold the commands of the policy as
         its shadow actions."""
         self._check(Driver.POLICY, policy)
-        self._merge(self._targets[Driver.POLICY], policy)
+        self._targets[Driver.POLICY].update(policy)
         if element:
             commands = helper_commands(element)
             self._check(Driver.TELEOPERATOR, commands)
             self._held = {name: value for name, value in commands.items() if not isinstance(value, _DELTAS)}
-            self._merge(self._targets[Driver.TELEOPERATOR], commands)
+            self._targets[Driver.TELEOPERATOR].update(commands)
         else:
             commands = self._held
         outputs: dict[str, Any] = {}

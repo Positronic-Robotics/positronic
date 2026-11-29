@@ -657,3 +657,16 @@ def test_the_helper_gets_the_grip_that_the_rig_got_last_after_a_policy_step_with
         runtime.close()
         run.close()
     assert [obs[CONTROL_GRIP] for obs in helper.observations] == [0.1, 0.7, 0.7]
+
+
+@pytest.mark.parametrize(
+    ('delta', 'passes'),
+    [(JointDelta(velocities=np.array([0.01, 0.0])), True), (JointDelta(velocities=np.array([1.0, 0.0])), False)],
+    ids=['small', 'large'],
+)
+def test_a_delta_command_after_a_switch_passes_only_when_its_size_is_within_the_step_limit(delta, passes):
+    teleop = _joints(1.0, 1.0)
+    helper = [_element(robot_command=teleop), _element(3, robot_command=teleop), _element(3, 5, robot_command=teleop)]
+    steps = _held_steps({ROBOT_COMMAND: delta}, helper, [{_Q: [1.0, 1.0]}] * 3)
+    assert isinstance(steps[2].commands[ROBOT_COMMAND], JointDelta) is passes
+    assert _sources(steps) == [POLICY, TELEOPERATOR, POLICY if passes else None]
