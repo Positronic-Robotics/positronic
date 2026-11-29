@@ -101,6 +101,13 @@ class Moves(NamedTuple):
     revisions: set[str]
 
 
+class _Recorded(enum.Enum):
+    """What a helper that records moved values found in its part of the diff."""
+
+    ONLY_VALUES = enum.auto()
+    MORE_THAN_VALUES = enum.auto()
+
+
 class _Place(NamedTuple):
     """Where an added line sits: its table, and the package whose version it may carry."""
 
@@ -135,29 +142,31 @@ def _read_project(text: str) -> _Project | None:
     return _Project(package_key(name), tables)
 
 
-def _add_pair(old: _Values, new: _Values, kind: FileKind, place: _Place, moves: Moves) -> bool:
-    """Record the values one changed line moves. False when it changes more than a value in its place."""
+def _add_pair(old: _Values, new: _Values, kind: FileKind, place: _Place, moves: Moves) -> _Recorded:
+    """Record the values one changed line moves, and whether it changes more than a value in its place."""
     if old.shape != new.shape:
-        return False
+        return _Recorded.MORE_THAN_VALUES
     if new.version != old.version:
         wanted = PROJECT_TABLE if kind is FileKind.PROJECT else LOCK_PACKAGE_HEADER
         if place.table != wanted or not place.package:
-            return False
+            return _Recorded.MORE_THAN_VALUES
         (moves.lock_versions if kind is FileKind.LOCK else moves.versions).add((place.package, new.version))
     moved_pins = {n for o, n in zip(old.pins, new.pins, strict=True) if o != n}
     if moved_pins and place.table not in PIN_TABLES:
-        return False
+        return _Recorded.MORE_THAN_VALUES
     moves.pins.update(moved_pins)
     moves.revisions.update(n for o, n in zip(old.revisions, new.revisions, strict=True) if o != n)
-    return True
+    return _Recorded.ONLY_VALUES
 
 
-def _add_block(removed: list[str], added: list[str], kind: FileKind, places: list[_Place], moves: Moves) -> bool:
-    """Record the values one block moves. False when the block changes more than a value."""
+def _add_block(removed: list[str], added: list[str], kind: FileKind, places: list[_Place], moves: Moves) -> _Recorded:
+    """Record the values one block moves, and whether the block changes more than a value."""
     if len(removed) != len(added) or any(mark in line for line in (*removed, *added) for mark in _MARKS):
-        return False
+        return _Recorded.MORE_THAN_VALUES
     pairs = zip((_values(r, kind) for r in removed), (_values(a, kind) for a in added), places, strict=True)
-    return all(_add_pair(old, new, kind, place, moves) for old, new, place in pairs)
+    if all(_add_pair(old, new, kind, place, moves) is _Recorded.ONLY_VALUES for old, new, place in pairs):
+        return _Recorded.ONLY_VALUES
+    return _Recorded.MORE_THAN_VALUES
 
 
 def _lock_place(above: list[str], index: int) -> _Place:
@@ -168,8 +177,8 @@ def _lock_place(above: list[str], index: int) -> _Place:
     return _Place('', '')
 
 
-def _add_file(patch: str, kind: FileKind, project: _Project | None, moves: Moves) -> bool:
-    """Record the values one file's patch moves. False when it changes more than a value."""
+def _add_file(patch: str, kind: FileKind, project: _Project | None, moves: Moves) -> _Recorded:
+    """Record the values one file's patch moves, and whether it changes more than a value."""
     removed: list[str] = []
     added: list[str] = []
     places: list[_Place] = []
@@ -191,15 +200,15 @@ def _add_file(patch: str, kind: FileKind, project: _Project | None, moves: Moves
             added.append(line[1:])
             line_number += 1
             continue
-        if (removed or added) and not _add_block(removed, added, kind, places, moves):
-            return False
+        if (removed or added) and _add_block(removed, added, kind, places, moves) is _Recorded.MORE_THAN_VALUES:
+            return _Recorded.MORE_THAN_VALUES
         removed, added, places = [], [], []
         if hunk := _HUNK_HEADER.match(line):
             line_number, above = int(hunk.group(1)), []
         else:
             above.append(line[1:])
             line_number += 1
-    return True
+    return _Recorded.ONLY_VALUES
 
 
 def _is_whole(patch: str, entry: dict) -> bool:
@@ -265,7 +274,7 @@ def moves_of(files: list[dict], read_file: Callable[[str], str], read_base_file:
             project = _read_project(head)
             if project is None or not _only_moves_project_values(head, read_base_file(path)):
                 return None
-        if not _add_file(patch, kind, project, moves):
+        if _add_file(patch, kind, project, moves) is _Recorded.MORE_THAN_VALUES:
             return None
     return moves
 
