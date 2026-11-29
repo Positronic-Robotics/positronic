@@ -100,6 +100,13 @@ def test_a_run_sets_one_session_parameter_of_a_teleop_policy(monkeypatch, name):
     assert parse_params(parse_qsl(query)) == {'operator_position': 'BACK'}
 
 
+@pytest.mark.parametrize('name', ['teleop', 'teleop_collect', 'teleop_molmo', 'teleop_yam', 'teleop_network'])
+def test_a_teleop_policy_is_real_time_and_a_plain_remote_policy_is_not(monkeypatch, name):
+    monkeypatch.setenv(AUTH_TOKEN_ENV, 'token')
+    assert getattr(policy_cfg, name).instantiate().real_time
+    assert not policy_cfg.remote.instantiate().real_time
+
+
 def test_the_teleop_policy_is_a_remote_policy_on_the_socket_of_the_service(tmp_path):
     socket = tmp_path / 'teleop.sock'
     teleop = policy_cfg.teleop.override(**{'address.uds': str(socket)}).instantiate()
