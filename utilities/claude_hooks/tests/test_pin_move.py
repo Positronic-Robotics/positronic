@@ -128,6 +128,14 @@ def test_a_pin_in_a_string_that_is_not_a_dependency_is_refused():
     assert not is_pin_move([CLIENT, REVISION, described, ROOT, LOCK], NEW_SHA)
 
 
+def test_a_pin_in_a_toml_comment_is_not_a_moved_pin():
+    """A comment is not in the parsed file, so a pin there moves nothing."""
+    head = project('evals', '0.2.2', '# "evals==0.2.2"')
+    base = project('evals', '0.2.1', '# "evals==0.2.1"')
+    patch = '@@ -3,2 +3,2 @@\n-version = "0.2.1"\n-# "evals==0.2.1"\n+version = "0.2.2"\n+# "evals==0.2.2"'
+    assert not is_pin_move([Change(EVALS.path, patch, head, base=base)])
+
+
 def test_a_version_line_inside_a_multiline_string_is_refused():
     head = project('other', '1.0', 'readme = """', 'version = "9.9"', '"""')
     base = project('other', '1.0', 'readme = """', 'version = "1.0"', '"""')

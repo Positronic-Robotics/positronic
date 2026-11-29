@@ -49,7 +49,7 @@ _VERSION = r'\d[\w.+!-]*'
 _VERSION_FIELD = re.compile(rf'^(\s*version\s*=\s*)(["\'])({_VERSION})\2(\s*,?\s*)$')
 _EXACT_PIN = re.compile(rf'(["\'])([\w.-]+)(\[[\w,.-]*\])?==({_VERSION})\1')
 _REVISION = re.compile(r'^(\s*(?:[A-Z][A-Z0-9_]*_)?REVISION\s*=\s*)(["\'])([0-9a-f]{40})\2(\s*)$')
-_DEPENDENCY_PIN = re.compile(rf'^([\w.-]+(?:\[[\w,.-]*\])?)==({_VERSION})$')
+_DEPENDENCY_PIN = re.compile(rf'^([\w.-]+)(\[[\w,.-]*\])?==({_VERSION})$')
 _PACKAGE_NAME = re.compile(r'^name\s*=\s*"([\w.-]+)"$')
 _TABLE_HEADER = re.compile(r'^\s*\[\[?\s*([^\[\]]+?)\s*\]\]?\s*(?:#.*)?$')
 _HUNK_HEADER = re.compile(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@')
@@ -224,7 +224,7 @@ def _is_whole(patch: str, entry: dict) -> bool:
 
 def _unpinned(requirements: list) -> list:
     """The requirements with the version of each exact pin left out."""
-    return [_DEPENDENCY_PIN.sub(r'\1==', r) if isinstance(r, str) else r for r in requirements]
+    return [_DEPENDENCY_PIN.sub(r'\1\2==', r) if isinstance(r, str) else r for r in requirements]
 
 
 def _without_moved_values(text: str) -> dict | None:
@@ -245,14 +245,29 @@ def _without_moved_values(text: str) -> dict | None:
     return {**document, PROJECT_TABLE: project, 'dependency-groups': groups}
 
 
-def _only_moves_project_values(head: str, base: str) -> bool:
-    """Whether a `pyproject.toml` changes only `project.version` and the versions of exact pins.
+def _dependency_pins(text: str) -> set[tuple[str, str]]:
+    """The exact pins in the dependency fields of a `pyproject.toml` that parses."""
+    document = tomllib.loads(text)
+    project = document.get(PROJECT_TABLE, {})
+    fields = [
+        project.get('dependencies', []),
+        *project.get('optional-dependencies', {}).values(),
+        *document.get('dependency-groups', {}).values(),
+    ]
+    found = (_DEPENDENCY_PIN.match(r) for requirements in fields for r in requirements if isinstance(r, str))
+    return {(package_key(m.group(1)), m.group(3)) for m in found if m}
+
+
+def _moved_dependency_pins(head: str, base: str) -> set[tuple[str, str]] | None:
+    """The exact pins that a `pyproject.toml` moves, or None when it changes more than versions.
 
     The diff check reads lines, so it cannot tell a dependency from a pin-shaped value in another
-    field or in a multi-line string. The parsed files can.
+    field, in a multi-line string or in a comment. The parsed files can.
     """
     head_values = _without_moved_values(head)
-    return head_values is not None and head_values == _without_moved_values(base)
+    if head_values is None or head_values != _without_moved_values(base):
+        return None
+    return _dependency_pins(head) - _dependency_pins(base)
 
 
 def moves_of(files: list[dict], read_file: Callable[[str], str], read_base_file: Callable[[str], str]) -> Moves | None:
@@ -268,14 +283,19 @@ def moves_of(files: list[dict], read_file: Callable[[str], str], read_base_file:
             return None
         path = str(entry.get(FILE_NAME) or '')
         kind = next((k for k in FileKind if k.value == path.rpartition('/')[2]), FileKind.OTHER)
-        project = None
+        project, parsed_pins = None, None
         if kind is FileKind.PROJECT:
             head = read_file(path)
-            project = _read_project(head)
-            if project is None or not _only_moves_project_values(head, read_base_file(path)):
+            project, parsed_pins = _read_project(head), _moved_dependency_pins(head, read_base_file(path))
+            if project is None or parsed_pins is None:
                 return None
-        if _add_file(patch, kind, project, moves) is _Recorded.MORE_THAN_VALUES:
+        file_moves = Moves(set(), set(), set(), set())
+        if _add_file(patch, kind, project, file_moves) is _Recorded.MORE_THAN_VALUES:
             return None
+        if parsed_pins is not None and not file_moves.pins <= parsed_pins:
+            return None
+        for total, part in zip(moves, file_moves, strict=True):
+            total.update(part)
     return moves
 
 
