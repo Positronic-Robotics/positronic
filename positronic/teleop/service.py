@@ -31,7 +31,7 @@ from positronic_model_server.websocket_wire import ServedUnixSocket, WebsocketWi
 from positronic_wire import wire
 
 from positronic import geom, keys
-from positronic.dagger.keys import HELPER_HAND_BACK, HELPER_TAKE_OVER
+from positronic.dagger.keys import CONTROL_GRIP, HELPER_HAND_BACK, HELPER_TAKE_OVER
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webxr import LEFT, RIGHT, ControllerButtons
@@ -1147,11 +1147,13 @@ class TeleopModel(Model):
             ),
         )
         state, poses = {}, []
+        # A takeover session holds the grip that the rig got last, so a Take over during a grasp keeps the grasp.
+        grip_base = CONTROL_GRIP if settings.takeover else keys.GRIP
         for arm in settings.arms.value:
             pose = f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}'
             command = keys.arm_channel(keys.ROBOT_COMMAND, arm)
             state[keys.arm_channel(EE_POSE, arm)] = {pose: 7}
-            state[keys.arm_channel(GRIP, arm)] = {keys.arm_channel(keys.GRIP, arm): 1}
+            state[keys.arm_channel(GRIP, arm)] = {keys.arm_channel(grip_base, arm): 1}
             poses += [pose, f'{command}{keys.POSE_SUFFIX}', command]
         observation = StateObservationCodec(state, task_field=TASK) & (
             image_observation({name: (name, VIEW_SIZE) for name in settings.cameras})

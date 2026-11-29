@@ -10,6 +10,7 @@ from typing import Any, Protocol
 import pimm
 from positronic import telemetry, wire
 from positronic.dagger.rounds import Rig, run_harness
+from positronic.dagger.takeover import StepLimit
 from positronic.dataset.serializers import Serializer
 from positronic.eval import Embodiment
 from positronic.eval import keys as eval_keys
@@ -27,16 +28,21 @@ class RigOperatorInputs(Protocol):
 
 class HardwareRig(Rig):
     """A real rig with no platform. ``embodiment`` makes the drivers, and ``rig_operator`` the inputs of the rig
-    operator, in the world of each Collect step. ``teleoperator`` is the helper. The drivers run in processes of their
-    own, and the rest in the process of the world. A driver opens its device only when its world starts it, because
-    the rig also makes an embodiment that no world starts."""
+    operator, in the world of each Collect step. ``teleoperator`` is the helper. ``step_limits`` gives the step limit
+    of each arm. The drivers run in processes of their own, and the rest in the process of the world. A driver opens
+    its device only when its world starts it, because the rig also makes an embodiment that no world starts."""
 
     def __init__(
-        self, embodiment: Callable[[], Embodiment], rig_operator: Callable[[], RigOperatorInputs], teleoperator: Policy
+        self,
+        embodiment: Callable[[], Embodiment],
+        rig_operator: Callable[[], RigOperatorInputs],
+        teleoperator: Policy,
+        step_limits: Mapping[str | None, StepLimit],
     ):
         self._embodiment = embodiment
         self._rig_operator = rig_operator
         self._teleoperator = teleoperator
+        self._step_limits = dict(step_limits)
 
     @cached_property
     def _unstarted(self) -> Embodiment:
@@ -49,6 +55,10 @@ class HardwareRig(Rig):
     @property
     def commands(self) -> Mapping[str, Serializer | None]:
         return {name: command.serializer for name, command in self._unstarted.commands.items()}
+
+    @property
+    def step_limits(self) -> Mapping[str | None, StepLimit]:
+        return self._step_limits
 
     @contextmanager
     def harness(self, *, takes_over_at_start: bool) -> Iterator[tuple[Callable[[Rollout], dict[str, Any]], Policy]]:

@@ -311,8 +311,9 @@ correct it. `Teleoperator` of `positronic.dagger` runs the session as its consol
 | The person drives | press A (X for the left arm) | control of the arm on or off, as in an eval |
 | The person drives | press the stick | Hand back: control of each arm goes off, and the policy drives |
 
-- While the policy drives, the target of each arm is the pose and the grip that the frame request gives. A and X do
-  nothing until Take over.
+- While the policy drives, the target of each arm is the pose of the arm and the grip that the rig got last. The
+  frame request gives both: the client stack reads the grip from `control.grip.<arm>`, which `Takeover` gives. So a
+  Take over during a grasp keeps the grasp. A and X do nothing until Take over.
 - No hold ends the trial. The episode ends at its time limit, or when the rig operator ends it.
 - Each reply carries the press fields `take_over` and `hand_back`: the time of the last press of each, or `null`. The
   client stack gives them as commands, with `field_commands`.

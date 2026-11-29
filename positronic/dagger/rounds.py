@@ -36,7 +36,7 @@ from positronic import keys
 from positronic.dagger.keys import NO_LICENSE
 from positronic.dagger.license import LicenseRule
 from positronic.dagger.reader import DaggerDataset
-from positronic.dagger.takeover import Takeover
+from positronic.dagger.takeover import StepLimit, Takeover
 from positronic.dagger.training_data import write_training_data
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializer
@@ -106,6 +106,12 @@ class Rig(ABC):
     @abstractmethod
     def commands(self) -> Mapping[str, Serializer | None]:
         """The serializer of each command channel of the rig."""
+
+    @property
+    def step_limits(self) -> Mapping[str | None, StepLimit]:
+        """The step limit of each arm, by the arm name of its channels. After a switch, the rig keeps the commands that
+        it got last while the commands of the new driver are over the step limit of an arm. None by default."""
+        return {}
 
     @abstractmethod
     def harness(
@@ -235,7 +241,7 @@ def _collect(
     with rig.harness(takes_over_at_start=takes_over_at_start) as (perform, teleoperator):
         _check_license(license_rule, 'the teleoperator', teleoperator.meta().get(LICENSE, NO_LICENSE))
         writer = LocalDatasetWriter(records)
-        takeover = Takeover(policy, teleoperator, rig.commands)
+        takeover = Takeover(policy, teleoperator, rig.commands, rig.step_limits)
         return [perform(Rollout(task, takeover, writer)) for task in tasks]
 
 

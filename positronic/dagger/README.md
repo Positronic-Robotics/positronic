@@ -95,9 +95,17 @@ own. On a rig, a person is the teleoperator, and the helper gets no ground truth
   states the frame of each pose at `gripper` as the session opens, and `Takeover` puts the frames of both sources in
   one entry of the episode. The site is the site that the rig states, `gripper`.
 - **The start of control.** At Take over, the rig gets the commands of the element of the press. While the policy
-  drives, the service sends the pose and the grip of each arm that the frame request gives. So the arms do not jump at
-  Take over, and the service ignores A and X until Take over. After Take over each arm holds until the person turns its
-  control on. The grip then holds until the trigger comes to it. At Hand back control of each arm goes off.
+  drives, the service sends the pose of each arm that the frame request gives, and the grip that the rig got last.
+  `Takeover` gives the helper that grip as `control.grip.<arm>` (`CONTROL_GRIP`). So the arms do not jump at Take
+  over, and a Take over during a grasp keeps the grasp. The service ignores A and X until Take over. After Take over
+  each arm holds until the person turns its control on. The grip then holds until the trigger comes to it. At Hand back
+  control of each arm goes off.
+- **The step limit.** `Rig.step_limits` gives a `StepLimit` for each arm: the largest distance of a command from the
+  measured state of the arm, in joints, position, rotation and grip. After a switch, the rig keeps the commands that
+  it got last while the commands of the new driver are over the step limit of an arm. The record then gets a `hold`
+  event, and `control.source` stays the source whose commands the rig keeps. When the commands come within the limit,
+  the record gets a `resume` event. So at Hand back in round 0 the arms hold, because `RoundZeroPolicy` commands the
+  pose of the start of the episode. The person can take over again. A simulated rig has no step limit.
 - **Round 0.** `run` calls `Rig.harness` with `takes_over_at_start=True` in round 0, and with `False` after. On a rig,
   the person presses Take over at the start of each episode of round 0, after the episode starts. So the `Rig` of a
   real rig takes this argument and does not use it.
@@ -170,7 +178,8 @@ The rig operator is a person at the rig. In simulation, the simulator does the w
 
 `yambox_rig` in [`cfg/dagger.py`](../cfg/dagger.py) is the `HardwareRig` of the yambox rig: the two YAM arms and the
 three ZED cameras of `yam_bimanual_yambox`, `RigOperatorKeys`, and the teleop service on the same machine, behind the
-arms. `yambox_bottles` gives the rig, the task `bottles` and two-arm ACT. `test_hardware.py` runs round 0 of a
+arms. Each arm has the step limit of the yambox rig of positronic-next: 0.05 rad of each joint, 0.02 m, 0.1 rad of
+rotation and 0.2 of the grip. `yambox_bottles` gives the rig, the task `bottles` and two-arm ACT. `test_hardware.py` runs round 0 of a
 `HardwareRig` with fake arms, the teleop service and a scripted headset.
 
 ### The identities and the licenses
