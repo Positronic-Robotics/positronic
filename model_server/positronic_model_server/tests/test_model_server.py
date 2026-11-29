@@ -12,11 +12,13 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.client import HTTPConnection
 from importlib.util import find_spec
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 from positronic_model_server import keys, protocol, serialization, server_wire, spec
+from positronic_model_server import server as server_module
 from positronic_model_server.server import Model, ModelServer, PreparationCancelled, Session
 from positronic_wire import wire
 
@@ -301,7 +303,7 @@ def test_shutdown_before_the_event_loop_starts_is_not_lost(start, monkeypatch):
         assert release.wait(5)
         return run(coro)
 
-    monkeypatch.setattr(asyncio, 'run', delayed_run)
+    monkeypatch.setattr(server_module, 'asyncio', SimpleNamespace(**(vars(asyncio) | {'run': delayed_run})))
     running = start(wait=False)
     try:
         assert entered.wait(5)

@@ -390,7 +390,7 @@ class TestAHostNameThatDoesNotResolve:
         def no_answer_yet(*_args, **_kwargs):
             raise socket.gaierror(socket.EAI_AGAIN, 'Temporary failure in name resolution')
 
-        monkeypatch.setattr(socket, 'getaddrinfo', no_answer_yet)
+        monkeypatch.setattr(websocket, 'connect', no_answer_yet)
         address = _address('policy.example', 8000)
         with pytest.raises(wire.ConnectRefused, match='policy.example') as refused:
             InferenceClient(websocket.WebsocketClientWire(), address).new_session()
@@ -404,7 +404,7 @@ class TestAHostNameThatDoesNotResolve:
         def no_answer_yet(*_args, **_kwargs):
             raise socket.gaierror(socket.EAI_AGAIN, 'Temporary failure in name resolution')
 
-        monkeypatch.setattr(socket, 'getaddrinfo', no_answer_yet)
+        monkeypatch.setattr(websocket, 'connect', no_answer_yet)
         policy = RemotePolicy('websocket', _address('policy.example', 8000), unresolved_host_deadline=60.0)
         runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
         with pytest.raises(wire.ConnectRefused) as refused:

@@ -6,10 +6,11 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from http import HTTPStatus
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from positronic_wire import roboarena, wire
+from positronic_wire import roboarena, websocket, wire
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed, ConnectionClosedError, InvalidHandshake, InvalidStatus
 from websockets.http11 import Response
@@ -146,7 +147,7 @@ def test_a_probe_whose_name_lookup_outlasts_the_timeout_is_no_answer_in_time(mon
         time.sleep(3.0)
         raise socket.gaierror(socket.EAI_AGAIN, 'Temporary failure in name resolution')
 
-    monkeypatch.setattr(socket, 'getaddrinfo', slow_lookup)
+    monkeypatch.setattr(websocket, 'socket', SimpleNamespace(**(vars(socket) | {'getaddrinfo': slow_lookup})))
     started = time.monotonic()
     assert roboarena.RoboarenaClientWire().probe(_ADDRESS, None, 0.3) is wire.Refusal.SILENT
     assert time.monotonic() - started < 2.0, 'the timeout did not cover the lookup'
