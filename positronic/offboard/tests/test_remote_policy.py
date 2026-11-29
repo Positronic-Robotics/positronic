@@ -514,7 +514,7 @@ def test_session_reads_capacity_separately_from_metadata(version, limit):
 
 
 class TestTheInferTimeoutCoversTheSend:
-    """A peer that stops reading stalls the write of an observation. The infer timeout counts from before the write."""
+    """A peer that stops reading stalls a write. The infer timeout counts from before the write."""
 
     def test_a_send_that_never_ends_fails_the_inference_at_the_infer_timeout(self, fake_clock):
         conn = fake_clock.connection((0.0, _ready('stalled')), send_s=_NEVER)
@@ -536,6 +536,16 @@ class TestTheInferTimeoutCoversTheSend:
         conn = fake_clock.connection((0.0, _ready('quick')), (4.0, _answer([{'action': [1]}])), send_s=10.0)
         session = InferenceClient(_FakeWire(conn), _ADDRESS, infer_timeout=15.0).new_session()
         assert session.infer({}) == [{'action': [1]}]
+
+    @pytest.mark.parametrize('send_s', [10.0, _NEVER], ids=['slow', 'never-ends'])
+    def test_the_end_of_session_send_and_its_acknowledgement_share_the_infer_timeout(self, fake_clock, send_s):
+        end = legacy_protocol.serialise({protocol.SESSION_ID: 'slow-end', protocol.END_SESSION: True})
+        conn = fake_clock.connection((0.0, _ready('slow-end')), (6.0, end), send_s=send_s)
+        session = InferenceClient(_FakeWire(conn), _ADDRESS, infer_timeout=15.0).new_session()
+        closing_at = fake_clock.now
+        with pytest.raises(TimeoutError):
+            session.close()
+        assert fake_clock.now - closing_at == 15.0
 
 
 class TestADroppedConnectionReconnects:
