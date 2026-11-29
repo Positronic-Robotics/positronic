@@ -409,6 +409,10 @@ class Takeover(Policy):
         frames |= by_helper
         return {**policy, TELEOPERATOR: helper, **(ee_frames_entry(frames) if frames else {})}
 
+    @property
+    def real_time(self) -> bool:
+        return self._policy.real_time or self._helper.real_time
+
     def run(self, runtime: Runtime) -> PolicyRun:
         frames = _RunFrames(runtime)
         with ExitStack() as runs:

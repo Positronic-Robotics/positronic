@@ -401,6 +401,11 @@ def test_the_metadata_is_the_policy_metadata_with_the_helper_under_its_name_and_
     assert EE_FRAMES not in Takeover(Source([{}]), Source([{}]), SERIALIZERS).meta()
 
 
+def test_a_takeover_with_a_person_as_the_helper_is_real_time():
+    assert Takeover(Source([POLICY_COMMANDS]), Teleoperator(Source([{}]), 'cc-by-4.0'), SERIALIZERS).real_time
+    assert not Takeover(Source([POLICY_COMMANDS]), Source([{}]), SERIALIZERS).real_time
+
+
 def test_a_policy_and_a_helper_that_state_different_frames_of_one_pose_are_refused():
     offset = Transform3D(translation=np.array([0.0, 0.0, 0.1]))
     policy = Source([{}], meta=ee_frames_entry({EE_POSE: EEFrame(site=GRIPPER_SITE, offset=offset)}))
