@@ -230,6 +230,11 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
         """Each call of a run depends on the call before it, so the calls run one at a time."""
         return False
 
+    @property
+    def real_time(self) -> bool:
+        """The run answers on the wall clock, as a person at a teleop device does."""
+        return False
+
     def field_use(self, field: str) -> FieldUse:
         """What the run does with the value at ``field`` of each input before it sends the input inward."""
         return FieldUse.OTHER

@@ -4,6 +4,7 @@ The round driver, `run` in [`rounds.py`](rounds.py), runs DAgger (dataset aggreg
 with its teleoperator, a series of tasks and a model. In simulation, `mujoco_lift_cube` (on CPU) and
 `robolab_banana_in_bowl` (on a GPU host) in [`cfg/dagger.py`](../cfg/dagger.py) give them. This document names each part
 that a real rig gives in place of the simulation parts, and where each part plugs in.
+[A rehearsal in simulation](#a-rehearsal-in-simulation) runs `mujoco_lift_cube` with a person as the teleoperator.
 
 ## What stays the same
 
@@ -32,7 +33,7 @@ On a real rig, these parts do not change:
 | [The teleop device](#the-teleop-device) | `Teleoperator` ([`teleoperator.py`](teleoperator.py)), in `Rig.harness` | Yes: the teleop service in a takeover session |
 | [The rig operator](#the-rig-operator) | The `scene` prepare handler and the `done` signal of the harness | Yes: `RigOperatorKeys` |
 | [The tasks](#the-tasks) | `tasks` of `run`, as `Task` ([`eval/__init__.py`](../eval/__init__.py)) | Yes: `bottles` of the yambox rig |
-| [The host of the trainer and of the policy server](#the-host-of-the-trainer-and-of-the-policy-server) | `model` of `run`, as `ModelCommands` ([`rounds.py`](rounds.py)) | Yes, on the host of the round driver |
+| [The host of the trainer and of the policy server](#the-host-of-the-trainer-and-of-the-policy-server) | `model` and `trainer` of `run`, as `ModelCommands` and `Trainer` ([`rounds.py`](rounds.py)) | Yes: the server on the host of the round driver, and the trainer there or on a Nebius GPU VM |
 | [The `Rig`](#the-rig) | `rig` of `run`, as `Rig` ([`rounds.py`](rounds.py)) | Yes: `HardwareRig`, and `yambox_rig` of the yambox rig |
 | [The identities and the licenses](#the-identities-and-the-licenses) | `meta()` of each source, and `inference.policy` in the record | In part |
 
@@ -77,8 +78,8 @@ On a real rig, these parts do not change:
 
 ### The teleop device
 
-In simulation, the scripted expert is the helper. It reads the ground truth of the simulator on a receiver of its
-own. On a rig, a person is the teleoperator, and the helper gets no ground truth.
+In simulation, the scripted expert is the helper, or a person in a rehearsal. The expert reads the ground truth of the
+simulator on a receiver of its own. On a rig, a person is the teleoperator, and the helper gets no ground truth.
 
 - **Where it plugs in.** `Teleoperator(console, license)` runs the console of the person, a policy. Each element of the
   console holds the commands and the press fields `take_over` and `hand_back`. A press field holds the time of the last
@@ -111,6 +112,10 @@ own. On a rig, a person is the teleoperator, and the helper gets no ground truth
   real rig takes this argument and does not use it.
 - **Sessions.** Each run of the console opens a session, so each episode opens one. The session waits for Ready on
   the headset before the episode starts, as in an eval. The service serves one session at a time.
+- **In simulation.** `MujocoRig` takes a `Teleoperator` in place of a scripted expert, as `HardwareRig` takes it. Its
+  world then runs on virtual time no faster than the wall clock: the `wall_paced` world of pimm
+  ([`pimm/time.py`](../../pimm/time.py), `WallPacedClock`). In round 0 the person takes over after the episode starts,
+  as on a rig.
 
 ### The rig operator
 
@@ -145,12 +150,59 @@ The rig operator is a person at the rig. In simulation, the simulator does the w
 ### The host of the trainer and of the policy server
 
 - **Where it plugs in.** `ModelCommands` gives the commands of the converter, the trainer and the policy server as lists
-  of arguments. `run` runs them as subprocesses on its own host.
+  of arguments. `run` runs the policy server as a subprocess on its own host. The `trainer` of `run` runs the convert
+  and the train commands.
 - **The policy server.** `run` binds the server on `localhost`. So the policy server runs on the host of the round
-  driver, and the harness of the rig reaches it there.
-- **The trainer.** The trainer also runs on that host, in the environment of the round driver with the
-  `lerobot_0_3_3` extra ([LeRobot ACT](../vendors/lerobot_0_3_3/README.md)). That README names what the host needs.
-- **Another host.** A trainer and a server on another host need a change of `run`.
+  driver, and the harness of the rig reaches it there. The `server_python` of `lerobot_act` is the interpreter of the
+  server. On the yambox rig, it is `.venv-lerobot/bin/python`, because the `yam` extra conflicts with `lerobot_0_3_3`.
+- **The trainer on the host of the round driver.** `LocalTrainer`, the default, runs the convert and the train commands
+  in the environment of the round driver with the `lerobot_0_3_3` extra
+  ([LeRobot ACT](../vendors/lerobot_0_3_3/README.md)). That README names what the host needs.
+- **The trainer on a GPU VM.** `PresignedTrainer` ([`presigned.py`](presigned.py)) trains each round on a Nebius GPU
+  VM, through S3. The round driver and the job on the VM get presigned URLs for the objects of their rounds, and no key.
+  [Train on a Nebius GPU VM](#train-on-a-nebius-gpu-vm) gives the steps.
+
+#### Train on a Nebius GPU VM
+
+Three hosts take part. The rig host runs the round driver. The key host holds the S3 key of the bucket, a Nebius CLI
+profile and an ssh key. A GPU VM trains one round.
+
+- **Each round.** The round driver puts the records of the round under `runs/<run>/round-<n>/episodes/`, and the
+  training data and the convert and the train commands under `dataset/`. The key host sees the dataset and creates a
+  preemptible VM. The job on the VM gets the training data, runs the commands, and puts the checkpoint under
+  `checkpoints/`. The key host keeps the log of the job and deletes the VM. The round driver gets the checkpoint into the `checkpoint` folder
+  of the round, and serves it in the next round.
+- **A failure.** The key host gives each round up to `attempts` VMs. It deletes a VM after `hours` hours at the most,
+  also when the job did not end. When no VM puts a checkpoint, it puts `checkpoints/failure.json`, and the round
+  driver stops with its text.
+- **The labels.** Each VM has the labels `run`, `kind=train`, `deadline` (the create time and `hours`),
+  `max_restarts=0` and `token`, and the labels of `--vm.labels`. In the lab project, the watcher of the project deletes
+  a VM with no deadline, and it sends its notices to the `lane` label. `token` is new for each VM. The key host deletes
+  only a VM with its own `token`, because another key host can have a VM of the same name.
+- **The image.** The job runs the image of `docker/Dockerfile.training` with
+  `--build-arg EXTRAS='--extra lerobot_0_3_3 --no-dev'`. Its PyTorch is the CUDA 12.8 build, which has kernels for
+  Blackwell GPUs. The VM pulls the image with the registry login of the key host.
+- **The URLs.** The URLs of the round driver are valid for 7 days from the start of the key host. A file of URLs gives
+  access to its objects until the URLs expire, so keep it from other users.
+
+The steps:
+
+1. On the key host, start the VMs of a run with a new name. Give the S3 key, the region and the endpoint in the AWS
+   environment:
+
+   ```bash
+   uv run --locked python -m positronic.dagger.nebius --run=yambox-1 --rounds=3 --rig_urls=~/dagger/yambox-1.json \
+     --vm.image=cr.uk-south1.nebius.cloud/<registry>/dagger-act:<tag> --vm.labels='{"lane": "sasha"}'
+   ```
+
+2. Copy the file of URLs, `~/dagger/yambox-1.json`, to the rig host.
+3. On the rig host, run the round driver with the same number of rounds and `PresignedTrainer`. `yambox_bottles` has
+   `PresignedTrainer`, and [`cfg/dagger.py`](../cfg/dagger.py) gives its command. For another config, add the trainer:
+
+   ```bash
+   uv run --locked --extra lerobot_0_3_3 python -m positronic.dagger <config> --rounds=3 \
+     --trainer=@positronic.cfg.dagger.presigned_trainer --trainer.urls=~/dagger/yambox-1.json
+   ```
 
 ### The `Rig`
 
@@ -179,8 +231,9 @@ The rig operator is a person at the rig. In simulation, the simulator does the w
 `yambox_rig` in [`cfg/dagger.py`](../cfg/dagger.py) is the `HardwareRig` of the yambox rig: the two YAM arms and the
 three ZED cameras of `yam_bimanual_yambox`, `RigOperatorKeys`, and the teleop service on the same machine, behind the
 arms. Each arm has the step limit of the yambox rig of positronic-next: 0.05 rad of each joint, 0.02 m, 0.1 rad of
-rotation and 0.2 of the grip. `yambox_bottles` gives the rig, the task `bottles` and two-arm ACT. `test_hardware.py` runs round 0 of a
-`HardwareRig` with fake arms, the teleop service and a scripted headset.
+rotation and 0.2 of the grip. `yambox_bottles` gives the rig, the task `bottles` and two-arm ACT, which trains on a GPU
+VM and serves in `.venv-lerobot`. `test_hardware.py` runs round 0 of a `HardwareRig` with fake arms, the teleop service
+and a scripted headset.
 
 ### The identities and the licenses
 
@@ -201,3 +254,41 @@ In simulation, the scripted expert states the license that the config of the rig
 source that drove or that a step used has a license that is not in that set, a missing license, or no metadata entry
 ([`license.py`](license.py)). `run` stops with an error before the first episode when `training_licenses` does not have
 the license of the round 0 policy, of the model or of the teleoperator.
+
+## A rehearsal in simulation
+
+`mujoco_lift_cube_headset` in [`cfg/dagger.py`](../cfg/dagger.py) runs the rounds of `mujoco_lift_cube` with a person at
+the teleop service as the teleoperator, in place of the scripted expert. A person rehearses Take over and Hand back with
+it before a run on a rig.
+
+1. In terminal 1, start the teleop service ([the teleop README](../teleop/README.md)). For a Meta Quest:
+
+   ```bash
+   uv run --locked positronic teleop
+   ```
+
+2. In terminal 2, from the root of the repository, start one episode of up to 120 s of world time:
+
+   ```bash
+   uv run --locked --extra lerobot_0_3_3 python -m positronic.dagger mujoco_lift_cube_headset \
+     --output_dir=~/dagger/headset-1 --round_0_license=internal --rig.teleoperator.license=internal \
+     --model.license=internal --training_licenses='["internal"]' --rounds=1 --episodes=1 --tasks.timeout_sec=120
+   ```
+
+3. Open the page that the banner of the service prints, in the browser of the headset.
+4. Press B for Ready. The episode starts, and `RoundZeroPolicy` drives. Then take over, drive and hand back with the
+   buttons of [DAgger takeovers](../teleop/README.md#dagger-takeovers).
+
+- **The output folder.** `run` refuses a folder that has files. Give a new `--output_dir` for each run.
+- **The view.** The headset shows the exterior camera, `image.exterior`. The person stands behind the arm
+  (`OperatorPosition.BACK`).
+- **The end.** The episode ends when the cube is up, or at `--tasks.timeout_sec` of world time.
+- **The pace.** The world runs no faster than the wall clock. It runs slower when the host cannot render the two
+  cameras of `mujoco_rig` at that pace. On a host with 48 CPU cores, no GPU and a load of about 130, 3 s of world
+  time took 29 s of wall time. EGL rendered on the CPU there (`MUJOCO_GL=egl`). With no camera, 2 s of world time took
+  2.7 s.
+- **Round 0.** `RoundZeroPolicy` commands the joints of the first step. A simulated rig has no step limit, so at Hand
+  back the arm goes back to these joints.
+- **After the episode.** The records are in `round_0/records` of the output folder. The run then goes on to the
+  Extract and the Train steps of round 0, and the Train step runs LeRobot ACT. Stop the run after the episode when you
+  need no checkpoint.

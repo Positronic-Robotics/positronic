@@ -195,6 +195,8 @@ Conversion for training picks its own keys from the recording.
 
    - `stack_cubes_collect` is `stack_cubes` for a person: 20 trials, with 120 s for each trial. The time before
      Ready does not count. Change them with `--eval.trial_count` and `--eval.timeout`.
+   - The sim runs no faster than the wall clock, because each `teleop` config of `positronic.cfg.policy` is
+     `real_time`.
    - It records four cameras: `image.exterior` and `image.wrist` for training, and `image.wrist_upright` and
      `image.handcam_right`. `teleop_collect` shows `image.exterior`, `image.wrist_upright`, `image.handcam_right` and
      `image.wrist`, in that order.

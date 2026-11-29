@@ -298,36 +298,6 @@ def _get_or_create_ssl_files(port: int, given: _TLSFiles | None) -> _TLSFiles:
     return automatic
 
 
-def _read_pairing_key(path: Path) -> str:
-    with _open_own_file(path, 'give pairing_key', secret=True) as file:
-        if not (key := file.read().strip()):
-            raise ValueError(f'{path} is empty. Remove it, use another port, or give pairing_key')
-        return key
-
-
-# A person types the pairing key on a headset keyboard, so its alphabet has no characters that look alike.
-_PAIRING_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789'
-_PAIRING_KEY_LENGTH = 8
-
-
-def _get_or_create_pairing_key(port: int) -> str:
-    """The pairing key in the key file of ``port``. Make the file with a new key when it is missing."""
-    path = Path(tempfile.gettempdir(), f'webxr_pairing_key_{port}')
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        return _read_pairing_key(path)
-    key = ''.join(secrets.choice(_PAIRING_ALPHABET) for _ in range(_PAIRING_KEY_LENGTH))
-    with os.fdopen(fd, 'w') as file:
-        file.write(key)
-    logger.info(f'Made the pairing key file {path}')
-    return key
-
-
-def _is_key(sent: str | None, key: str) -> bool:
-    return sent is not None and secrets.compare_digest(sent.encode(), key.encode())
-
-
 class Frontend(StrEnum):
     """The page that ``WebXR`` serves."""
 
@@ -510,6 +480,10 @@ class WebXR(pimm.ControlSystem):
 
         return serve
 
+    @staticmethod
+    def _is_key(sent: str | None, key: str) -> bool:
+        return sent is not None and secrets.compare_digest(sent.encode(), key.encode())
+
     def _add_page_routes(self, app: FastAPI, key: str) -> None:
         """The page and its scripts, from the package assets."""
 
@@ -528,7 +502,7 @@ class WebXR(pimm.ControlSystem):
 
         @app.post(INPUT_PATH)
         async def page_input(request: Request):
-            if not _is_key(request.query_params.get(PAIRING_FIELD), key):
+            if not self._is_key(request.query_params.get(PAIRING_FIELD), key):
                 raise HTTPException(403, 'not paired: open the address that the WebXR server prints, with its key')
             try:
                 body = await request.json()
@@ -592,7 +566,7 @@ class WebXR(pimm.ControlSystem):
             # The page gets `NOT_PAIRED_CODE` only from a close after the accept. A close before the accept gives it
             # 1006.
             await websocket.accept()
-            if not _is_key(websocket.query_params.get(PAIRING_FIELD), key):
+            if not self._is_key(websocket.query_params.get(PAIRING_FIELD), key):
                 logger.warning('WebSocket connection refused: no pairing key or a wrong one')
                 await websocket.close(code=NOT_PAIRED_CODE, reason='not paired')
                 return
@@ -647,8 +621,31 @@ class WebXR(pimm.ControlSystem):
         )
         return uvicorn.Server(config)
 
+    @staticmethod
+    def _read_pairing_key(path: Path) -> str:
+        with _open_own_file(path, 'give pairing_key', secret=True) as file:
+            if not (key := file.read().strip()):
+                raise ValueError(f'{path} is empty. Remove it, use another port, or give pairing_key')
+            return key
+
+    @classmethod
+    def _get_or_create_pairing_key(cls, port: int) -> str:
+        """The pairing key in the key file of ``port``. Make the file with a new key when it is missing."""
+        path = Path(tempfile.gettempdir(), f'webxr_pairing_key_{port}')
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return cls._read_pairing_key(path)
+        # A person types the key on a headset keyboard, so its alphabet has no characters that look alike.
+        alphabet, length = 'abcdefghjkmnpqrstuvwxyz23456789', 8
+        key = ''.join(secrets.choice(alphabet) for _ in range(length))
+        with os.fdopen(fd, 'w') as file:
+            file.write(key)
+        logger.info(f'Made the pairing key file {path}')
+        return key
+
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
-        key = _get_or_create_pairing_key(self.port) if self.pairing_key is None else self.pairing_key
+        key = self._get_or_create_pairing_key(self.port) if self.pairing_key is None else self.pairing_key
         app = FastAPI()
         self._add_page_routes(app, key)
         self._add_video_route(app, should_stop)

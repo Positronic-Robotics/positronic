@@ -8,8 +8,17 @@ commands of the model has LeRobot. A run gives the license of each of its source
       --round_0_license=internal --rig.teleoperator.license=internal --model.license=internal \
       --training_licenses='["internal"]'
 
-``yambox_bottles`` runs on the yambox rig. It also needs the ``hardware`` and ``yam`` extras, and the teleop service
-(``positronic teleop``) on the same machine.
+``mujoco_lift_cube_headset`` runs the same rounds with a person at the teleop service (``positronic teleop``) on the
+same machine.
+
+``yambox_bottles`` runs on the yambox rig, with the ``hardware`` and ``yam`` extras and the teleop service
+(``positronic teleop``) on the same machine. The ``yam`` extra conflicts with ``lerobot_0_3_3``. So each round trains
+on a GPU VM (``presigned_trainer``), and the policy server runs in the environment ``.venv-lerobot``::
+
+    UV_PROJECT_ENVIRONMENT=.venv-lerobot uv sync --locked --extra lerobot_0_3_3
+    uv run --locked --extra hardware --extra yam python -m positronic.dagger yambox_bottles --output_dir=~/dagger/1 \
+      --trainer.urls=~/dagger/yambox-1.json --round_0_license=internal --rig.teleoperator.license=internal \
+      --model.license=internal --training_licenses='["internal"]'
 """
 
 import math
@@ -26,10 +35,11 @@ from positronic import geom, keys
 from positronic.cfg.eval.sim.robolab import yam_camera_dict, yam_embodiment
 from positronic.dagger.banana_in_bowl import BananaInBowlExpert, layout
 from positronic.dagger.env_server import EnvServerRig
-from positronic.dagger.expert import CommandTuning
+from positronic.dagger.expert import CommandTuning, PathTuning
 from positronic.dagger.hardware import HardwareRig
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, TABLE_TOP, LiftCubeExpert
 from positronic.dagger.mujoco import MujocoRig
+from positronic.dagger.presigned import PresignedTrainer
 from positronic.dagger.rounds import MakeTeleoperator, ModelCommands, Rig, run
 from positronic.dagger.takeover import StepLimit
 from positronic.dagger.teleoperator import Teleoperator
@@ -62,11 +72,16 @@ def lift_cube_loaders():
     ]
 
 
-@cfn.config(rise_margin=0.03, lift_margin=0.06, command=cfn.Config(CommandTuning))
-def lift_cube_expert(license: str, rise_margin: float, lift_margin: float, command: CommandTuning) -> MakeTeleoperator:
+@cfn.config(rise_margin=0.03, lift_margin=0.06, command=cfn.Config(CommandTuning), path=cfn.Config(PathTuning))
+def lift_cube_expert(
+    license: str, rise_margin: float, lift_margin: float, command: CommandTuning, path: PathTuning
+) -> MakeTeleoperator:
     """The scripted expert of ``lift_cube`` on the Franka of ``MujocoSim``, which states the license ``license``.
-    ``rise_margin``, ``lift_margin`` and ``command`` tune the motion of the arm, as ``LiftCube`` says."""
-    return partial(LiftCubeExpert, license, rise_margin=rise_margin, lift_margin=lift_margin, command=command)
+    ``rise_margin``, ``lift_margin`` and ``command`` tune the motion of the arm, as ``LiftCube`` says. ``path`` says
+    when the source that drives leaves the path of the expert."""
+    return partial(
+        LiftCubeExpert, license, rise_margin=rise_margin, lift_margin=lift_margin, command=command, path=path
+    )
 
 
 # The Franka of ``MujocoSim`` with the ``lift_cube`` scene and its scripted expert, and the wrist and the exterior
@@ -94,15 +109,19 @@ def lift_cube(timeout_sec: float, first_seed: int) -> Iterator[Task]:
         )
 
 
-# The modules of LeRobot ACT. ``python`` is the interpreter of the environment that runs the round driver.
+# The modules of LeRobot ACT. ``python`` in the convert and the train commands is the interpreter of the host of the
+# trainer.
 _LEROBOT = 'positronic.vendors.lerobot_0_3_3'
 _GRIPPER_FRAME = '@positronic.cfg.codecs.gripper_frame'
 
 
-@cfn.config(codec='ee', arms=keys.ONE_ARM, num_train_steps=50_000)
-def lerobot_act(codec: str, arms: tuple[str | None, ...], license: str, num_train_steps: int) -> ModelCommands:
+@cfn.config(codec='ee', arms=keys.ONE_ARM, num_train_steps=50_000, server_python='python')
+def lerobot_act(
+    codec: str, arms: tuple[str | None, ...], license: str, num_train_steps: int, server_python: str
+) -> ModelCommands:
     """LeRobot ACT of ``positronic.vendors.lerobot_0_3_3`` with the codec and the server pipeline ``codec``, which
-    learns the pose and the grip command of each arm of ``arms``. ``license`` is the license of each checkpoint."""
+    learns the pose and the grip command of each arm of ``arms``. ``license`` is the license of each checkpoint.
+    ``server_python`` is the interpreter of the policy server, on the host of the round driver."""
     labels = (
         *(f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}' for arm in arms),
         *(keys.arm_channel(keys.TARGET_GRIP, arm) for arm in arms),
@@ -121,7 +140,7 @@ def lerobot_act(codec: str, arms: tuple[str | None, ...], license: str, num_trai
             f'--num_train_steps={num_train_steps}',
         ),
         serve=(
-            *('python', '-m', f'{_LEROBOT}.server', codec, '--model.checkpoints_dir={checkpoint}'),
+            *(server_python, '-m', f'{_LEROBOT}.server', codec, '--model.checkpoints_dir={checkpoint}'),
             *('--model.license={license}', f'--pipeline.ee_frame={_GRIPPER_FRAME}'),
             *('--websocket.served_address.host={host}', '--websocket.served_address.port={port}'),
         ),
@@ -129,8 +148,25 @@ def lerobot_act(codec: str, arms: tuple[str | None, ...], license: str, num_trai
     )
 
 
+# The trainer of ``run`` that trains each round on a GPU job of another host, through the presigned URLs of the round
+# driver in the file ``urls``: ``--trainer=@positronic.cfg.dagger.presigned_trainer --trainer.urls=~/dagger/rig.json``.
+presigned_trainer = cfn.Config(PresignedTrainer)
+
 # DAgger rounds of ``lift_cube`` on the Franka of ``MujocoSim``, with LeRobot ACT.
 mujoco_lift_cube = run.override(rig=mujoco_rig, tasks=lift_cube, model=lerobot_act, rounds=3, episodes=20)
+
+# A person behind the Franka of ``mujoco_rig``, through the teleop service on this machine, in a takeover session. The
+# headset shows the exterior camera.
+franka_takeover_console = positronic.cfg.policy.teleop_collect.override(**{
+    'address.query.takeover': True,
+    'address.query.cameras': [keys.EXTERIOR_IMAGE],
+})
+
+# The DAgger rounds of ``mujoco_lift_cube`` with a person at the teleop service as the teleoperator, in place of the
+# scripted expert. A person rehearses the takeovers of a rig with it.
+mujoco_lift_cube_headset = mujoco_lift_cube.override(
+    rig=mujoco_rig.override(teleoperator=cfn.Config(Teleoperator, console=franka_takeover_console))
+)
 
 
 @cfn.config(cameras=robolab_keys.TOP_AND_WRISTS)
@@ -181,6 +217,7 @@ def banana_in_bowl(timeout_sec: float, first_seed: int, move_m: float, turn_deg:
     park=YAM_PARK,
     rise_margin=0.03,
     command=cfn.Config(CommandTuning),
+    path=cfn.Config(PathTuning),
 )
 def banana_in_bowl_expert(
     license: str,
@@ -191,10 +228,12 @@ def banana_in_bowl_expert(
     park: Sequence[float],
     rise_margin: float,
     command: CommandTuning,
+    path: PathTuning,
 ) -> MakeTeleoperator:
     """The scripted expert of ``BananaInBowlTask`` on the YAM, which states the license ``license``. Each arm has the
     statics of ``ReachStatics``: ``grip_point`` (a position from ``GRIPPER_SITE``), ``reach``, ``park``,
-    ``rise_margin``, ``command``, and the rest yaw and the wrist turn in degrees."""
+    ``rise_margin``, ``command``, and the rest yaw and the wrist turn in degrees. ``path`` says when the source that
+    drives leaves the path of the expert."""
     return partial(
         BananaInBowlExpert.for_yam,
         license,
@@ -205,6 +244,7 @@ def banana_in_bowl_expert(
         park=np.asarray(park, dtype=np.float64),
         rise_margin=rise_margin,
         command=command,
+        path=path,
     )
 
 
@@ -257,11 +297,13 @@ def bottles(timeout_sec: float) -> Iterator[Task]:
     return repeat(Task('put the plastic bottles in the bin', timeout_sec, prepare_args=prepare_args))
 
 
-# DAgger rounds of the bottles task on the yambox rig, with two-arm LeRobot ACT.
+# DAgger rounds of the bottles task on the yambox rig, with two-arm LeRobot ACT that trains on a GPU VM and serves in
+# ``.venv-lerobot``.
 yambox_bottles = run.override(
     rig=yambox_rig,
     tasks=bottles,
-    model=lerobot_act.override(codec='ee_bimanual', arms=keys.BIMANUAL_ARMS),
+    model=lerobot_act.override(codec='ee_bimanual', arms=keys.BIMANUAL_ARMS, server_python='.venv-lerobot/bin/python'),
+    trainer=presigned_trainer,
     rounds=2,
     episodes=20,
 )

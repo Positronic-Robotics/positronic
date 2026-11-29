@@ -12,21 +12,35 @@ const PAIRING_STORAGE_KEY = 'webxr_pairing_key';
 // `positronic/drivers/webxr.py`)
 const NOT_PAIRED_CODE = 1008;
 
-// The pairing key in the fragment of the page URL. With no key there, the key that the page stored from an earlier URL
-function pairingKey() {
-  const key = new URLSearchParams(window.location.hash.slice(1)).get(PAIRING_FIELD);
+// Store the pairing key in the fragment of the page URL for a later URL with no key, and return it, or ''
+function storeFragmentKey() {
+  const key = new URLSearchParams(window.location.hash.slice(1)).get(PAIRING_FIELD) || '';
+  if (!key) return '';
   try {
-    if (!key) return localStorage.getItem(PAIRING_STORAGE_KEY) || '';
     localStorage.setItem(PAIRING_STORAGE_KEY, key);
   } catch (error) {
-    console.error('Cannot use the stored pairing key:', error);
+    console.error('Cannot store the pairing key:', error);
   }
-  return key || '';
+  return key;
 }
+
+function storedKey() {
+  try {
+    return localStorage.getItem(PAIRING_STORAGE_KEY) || '';
+  } catch (error) {
+    console.error('Cannot read the stored pairing key:', error);
+    return '';
+  }
+}
+
+// The key that the page sends: the key in the fragment of the page URL, else the stored key. `startXRApp` replaces it
+// while the page is not paired.
+let pairingKey = null;
 
 // `route` with the pairing key in its query
 export function withPairingKey(route) {
-  return `${route}?${PAIRING_FIELD}=${encodeURIComponent(pairingKey())}`;
+  pairingKey ??= storeFragmentKey() || storedKey();
+  return `${route}?${PAIRING_FIELD}=${encodeURIComponent(pairingKey)}`;
 }
 
 // Show or remove the line that says that the page is not paired
@@ -140,8 +154,8 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
     session.requestAnimationFrame(onXRFrame);
   }
 
-  // A page that is not paired connects again only when the key can change: a new fragment, or a key that another
-  // page stored. A retry with the same key fails again, and the server logs each refusal.
+  // A page that is not paired connects again only with a new key: the key of a new fragment, or a key that another
+  // page stored. A retry with the same key fails again, and the server logs each refusal. A paired page keeps its key.
   let notPaired = false;
 
   function connectWebSocket() {
@@ -159,15 +173,18 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
     };
   }
 
-  function connectWithNewKey() {
-    if (!notPaired) return;
+  function connectWithNewKey(key) {
+    if (!notPaired || !key) return;
+    pairingKey = key;
     notPaired = false;
     connectWebSocket();
   }
 
-  window.addEventListener('hashchange', connectWithNewKey);
+  window.addEventListener('hashchange', () => {
+    if (notPaired) connectWithNewKey(storeFragmentKey());
+  });
   window.addEventListener('storage', (event) => {
-    if (event.key === PAIRING_STORAGE_KEY) connectWithNewKey();
+    if (event.key === PAIRING_STORAGE_KEY) connectWithNewKey(event.newValue);
   });
   connectWebSocket();
 

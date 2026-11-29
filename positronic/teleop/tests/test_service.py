@@ -12,7 +12,7 @@ from collections.abc import Callable, Generator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 
 import httpx
@@ -2248,7 +2248,7 @@ QUEST_3 = ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-
 needs_node = pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the headset page')
 
 
-def _run_page_module(module: str, script: str, data: list) -> list:
+def _run_page_module(module: str, script: str, data: object) -> Any:
     """The JSON that ``script`` prints under node for ``data`` on its input, with the URL of page ``module`` as its
     first argument."""
     url = Path(package_assets_path(f'assets/webxr/{module}')).as_uri()
@@ -2290,17 +2290,11 @@ def test_the_headset_page_counts_each_press_of_a_button_once():
     assert _press_counts(frames) == [[0, 0], [1, 0], [1, 0], [1, 1], [2, 1], [2, 1]]
 
 
-def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | None]:
-    """The press counts that the headset page sends for a right controller in each of ``frames``, or ``None`` for a
-    frame that sends no controller. Each frame gives the state of each button, and ``'pose'``, ``'no_grip_pose'`` (the
-    controller has no pose) or ``'no_viewer_pose'`` (the headset has no pose, so the page draws no frame).
-
-    The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
-    page hooks are those of the headset page."""
-    script = """
+# The start of a node script that imports ``core.js`` from the URL in its first argument, as ``coreUrl``. The server
+# serves two modules of ``core.js``, and the script has a stand-in for each.
+_CORE_JS_STAND_INS = """
     import { register } from 'node:module';
     const coreUrl = process.argv[1];
-    // The server serves these two modules of core.js; the test has a stand-in for each
     const served = {
       '/session-mode.js': 'export const SESSION_MODE = "immersive-ar";',
       '/webxr-button.js':
@@ -2314,11 +2308,25 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
         }
         return next(specifier, context);
       }`));
+"""
 
+
+def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | None]:
+    """The press counts that the headset page sends for a right controller in each of ``frames``, or ``None`` for a
+    frame that sends no controller. Each frame gives the state of each button, and ``'pose'``, ``'no_grip_pose'`` (the
+    controller has no pose) or ``'no_viewer_pose'`` (the headset has no pose, so the page draws no frame).
+
+    The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
+    page hooks are those of the headset page."""
+    script = (
+        _CORE_JS_STAND_INS
+        + """
     const sent = [];
     globalThis.WebSocket = class { static OPEN = 1; readyState = 1; send(text) { sent.push(JSON.parse(text)); } };
     const element = () => ({ appendChild() {}, classList: { add() {}, remove() {} } });
-    globalThis.window = { location: { protocol: 'http:', host: 'page' }, innerWidth: 1, innerHeight: 1 };
+    globalThis.window = {
+      location: { protocol: 'http:', host: 'page', hash: '' }, innerWidth: 1, innerHeight: 1, addEventListener() {},
+    };
     globalThis.document = { body: element(), createElement: element, querySelector: () => null };
     const matrix = () => ({ fromArray() {} });
     globalThis.THREE = {
@@ -2382,7 +2390,61 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     });
     console.log(JSON.stringify(read));
     """
+    )
     return _run_page_module('core.js', script, frames)
+
+
+def _keys_after_another_page_stores_a_key(refused: bool) -> dict:
+    """The keys that the headset page sends and stores, when it opens with ``#key=old`` and another page then stores the
+    key ``new``. With ``refused``, the server refuses ``old`` before the other page stores ``new``.
+
+    ``startXRApp`` in ``core.js`` runs with a fake WebSocket, a fake window and a fake local storage."""
+    script = (
+        _CORE_JS_STAND_INS
+        + """
+    const sockets = [];
+    globalThis.WebSocket = class { constructor(url) { this.url = url; sockets.push(this); } };
+    const listeners = {};
+    globalThis.window = {
+      location: { protocol: 'http:', host: 'page', hash: '#key=old' },
+      addEventListener(type, listener) { listeners[type] = listener; },
+    };
+    globalThis.document = { getElementById: () => null, createElement: () => ({}), querySelector: () => null };
+    const stored = new Map();
+    const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) };
+    Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true });
+    Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+
+    const { startXRApp, withPairingKey } = await import(coreUrl);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    startXRApp({});
+    if (JSON.parse(input)) sockets.at(-1).onclose({ code: 1008 });
+    stored.set('webxr_pairing_key', 'new');
+    listeners.storage({ key: 'webxr_pairing_key', newValue: 'new' });
+    const key = url => new URL(url, 'http://page').searchParams.get('key');
+    console.log(JSON.stringify({
+      ws: sockets.map(socket => key(socket.url)),
+      input: key(withPairingKey('/input')),
+      stored: stored.get('webxr_pairing_key'),
+    }));
+    """
+    )
+    return _run_page_module('core.js', script, refused)
+
+
+@needs_node
+def test_a_headset_page_that_the_server_refused_connects_again_with_the_key_that_another_page_stores():
+    assert _keys_after_another_page_stores_a_key(refused=True) == {
+        'ws': ['old', 'new'],
+        'input': 'new',
+        'stored': 'new',
+    }
+
+
+@needs_node
+def test_a_paired_headset_page_keeps_its_key_when_another_page_stores_a_key():
+    assert _keys_after_another_page_stores_a_key(refused=False) == {'ws': ['old'], 'input': 'old', 'stored': 'new'}
 
 
 def test_the_teleop_command_refuses_a_stale_limit_of_the_headset_above_its_silence_limit():
