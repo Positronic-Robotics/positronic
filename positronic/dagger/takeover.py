@@ -49,8 +49,6 @@ from positronic.utils import frozen_view
 
 logger = logging.getLogger(__name__)
 
-_QUAT = geom.Rotation.Representation.QUAT
-
 
 class EventKind(StrEnum):
     # The driver changed: a press of the helper.
@@ -134,25 +132,29 @@ class StepLimit(BaseModel):
     rotation: _Limit
     grip: _Limit
 
-    def over_limit(self, arm: str | None, commands: Commands, obs: Mapping[str, Any]) -> str | None:
-        """The first part of the commands of ``arm`` that is farther from the measured state in ``obs`` than this
-        limit, as a line for the log, or ``None``. A delta command and a missing command are within the limit."""
+    def over_limit(self, arm: str | None, targets: Commands, obs: Mapping[str, Any], sent: Commands) -> str | None:
+        """The first part of the ``targets`` of ``arm`` that is farther from the measured state in ``obs`` than this
+        limit, as a line for the log, or ``None``. A missing target is within the limit, and so is a grip target near
+        the grip that the rig got last, in ``sent``: an object can keep a closed gripper from its target."""
         state = keys.arm_channel(keys.ROBOT_STATE, arm)
-        command = commands.get(keys.arm_channel(keys.ROBOT_COMMAND, arm))
+        command = targets.get(keys.arm_channel(keys.ROBOT_COMMAND, arm))
         if isinstance(command, JointPosition):
             measured_joints = np.asarray(obs[state + keys.JOINTS_SUFFIX], dtype=float)
             if (far := float(np.max(np.abs(command.positions - measured_joints)))) > self.joints:
                 return f'a joint of {state} is {far:.3f} rad from its command'
         elif isinstance(command, CartesianPosition):
-            measured = geom.Transform3D.from_vector(np.asarray(obs[state + keys.EE_POSE_SUFFIX], dtype=float), _QUAT)
+            measured_pose = np.asarray(obs[state + keys.EE_POSE_SUFFIX], dtype=float)
+            measured = geom.Transform3D.from_vector(measured_pose, geom.Rotation.Representation.QUAT)
             if (far := float(np.linalg.norm(command.pose.translation - measured.translation))) > self.position:
                 return f'{state} is {far:.3f} m from its command'
             if (far := (measured.rotation.inv * command.pose.rotation).angle) > self.rotation:
                 return f'{state} is {far:.3f} rad of rotation from its command'
-        grip_command = commands.get(keys.arm_channel(keys.TARGET_GRIP, arm))
-        grip = keys.arm_channel(keys.GRIP, arm)
-        if grip_command is not None and (far := abs(float(grip_command) - float(obs[grip]))) > self.grip:
-            return f'{grip} is {far:.3f} from its command'
+        grip_channel = keys.arm_channel(keys.TARGET_GRIP, arm)
+        if (grip_command := targets.get(grip_channel)) is not None:
+            grip = keys.arm_channel(keys.GRIP, arm)
+            references = [float(obs[grip]), *([float(sent[grip_channel])] if grip_channel in sent else [])]
+            if (far := min(abs(float(grip_command) - reference) for reference in references)) > self.grip:
+                return f'{grip} is {far:.3f} from its command, and from the grip that the rig got last'
         return None
 
 
@@ -173,8 +175,9 @@ class _Control:
         self._event: Event | None = None
         self._held: Commands = {}
         self._recorded: dict[str, str] = {}
-        # The absolute commands that the rig got last
-        self._sent: Commands = {}
+        # The newest absolute command of each source on each channel, and the newest that the rig got
+        self._targets: dict[Driver, dict[str, Any]] = {Driver.POLICY: {}, Driver.TELEOPERATOR: {}}
+        self._sent: dict[str, Any] = {}
         # During a hold, the driver whose commands the rig keeps: from a switch until the commands of the new driver
         # are within the step limits
         self._holding: Driver | None = None
@@ -228,17 +231,26 @@ class _Control:
             shadow[f'{SHADOW}.{source}.{channel}'] = serializer(command) if serializer is not None else command
         return shadow
 
-    def _over_limit(self, commands: Commands, obs: Mapping[str, Any]) -> str | None:
-        """The first part of ``commands`` that is over the step limit of its arm, as a line for the log, or ``None``."""
-        return next(
-            (line for arm, limit in self._step_limits.items() if (line := limit.over_limit(arm, commands, obs))), None
-        )
+    @staticmethod
+    def _merge(targets: dict[str, Any], commands: Commands) -> None:
+        """Put each absolute command of ``commands`` in ``targets``. A delta command moves the arm once, so its channel
+        has no known target after it. A channel that ``commands`` leaves out keeps its target."""
+        for channel, command in commands.items():
+            if isinstance(command, _DELTAS):
+                targets.pop(channel, None)
+            else:
+                targets[channel] = command
 
-    def _update_hold(self, driver: Commands, obs: Mapping[str, Any]) -> None:
-        """End the hold when ``driver``, the commands of the driver, is within the step limits."""
+    def _over_limit(self, targets: Commands, obs: Mapping[str, Any]) -> str | None:
+        """The first part of ``targets`` that is over the step limit of its arm, as a line for the log, or ``None``."""
+        limits = self._step_limits.items()
+        return next((line for arm, limit in limits if (line := limit.over_limit(arm, targets, obs, self._sent))), None)
+
+    def _update_hold(self, obs: Mapping[str, Any]) -> None:
+        """End the hold when the newest targets of the driver are within the step limits."""
         if self._holding is None:
             return
-        if (over := self._over_limit(driver, obs)) is None:
+        if (over := self._over_limit(self._targets[self._driver], obs)) is None:
             logger.info('The commands of the %s pass to the rig', self._driver)
             self._holding = None
         elif not self._hold_logged:
@@ -252,10 +264,12 @@ class _Control:
         the helper and the observation ``obs``. While the helper drives, the outputs hold the commands of the policy as
         its shadow actions."""
         self._check(Driver.POLICY, policy)
+        self._merge(self._targets[Driver.POLICY], policy)
         if element:
             commands = helper_commands(element)
             self._check(Driver.TELEOPERATOR, commands)
             self._held = {name: value for name, value in commands.items() if not isinstance(value, _DELTAS)}
+            self._merge(self._targets[Driver.TELEOPERATOR], commands)
         else:
             commands = self._held
         outputs: dict[str, Any] = {}
@@ -272,8 +286,7 @@ class _Control:
                 outputs[CONTROL_EVENT] = self._event.encode()
                 self._hold_logged = False
             self._presses = presses
-        driver = commands if self._driver is Driver.TELEOPERATOR else policy
-        self._update_hold(driver, obs)
+        self._update_hold(obs)
         # The source whose commands pass to the rig: during a hold, the driver before the switch.
         source = self._holding or self._driver
         values = {CONTROL_SOURCE: str(source), CONTROL_USES: encode_uses(frozenset({source}))}
@@ -282,7 +295,7 @@ class _Control:
         outputs.update(changed)
         if self._holding is not None:
             return dict(self._sent), outputs | self._shadow(Driver.POLICY, policy)
-        self._sent = {name: value for name, value in driver.items() if not isinstance(value, _DELTAS)}
+        self._merge(self._sent, commands if self._driver is Driver.TELEOPERATOR else policy)
         match self._driver:
             case Driver.TELEOPERATOR:
                 return commands, outputs | self._shadow(Driver.POLICY, policy)

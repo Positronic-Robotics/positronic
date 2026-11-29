@@ -40,6 +40,7 @@ from positronic.keys import (
     JOINTS_SUFFIX,
     POSE_SUFFIX,
     ROBOT_COMMAND,
+    ROBOT_STATE,
     TARGET_EE_POSE,
     TARGET_GRIP,
     TASK,
@@ -523,8 +524,8 @@ def test_the_teleop_service_in_a_takeover_session_is_the_console_of_the_teleoper
 
 LIMIT = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
 LIMITED_SERIALIZERS = {ROBOT_COMMAND: Serializers.robot_command, TARGET_GRIP: None}
-_Q = f'robot_state{JOINTS_SUFFIX}'
-_POSE = f'robot_state{EE_POSE_SUFFIX}'
+_Q = f'{ROBOT_STATE}{JOINTS_SUFFIX}'
+_POSE = f'{ROBOT_STATE}{EE_POSE_SUFFIX}'
 
 
 def _joints(*positions: float) -> JointPosition:
@@ -532,12 +533,16 @@ def _joints(*positions: float) -> JointPosition:
 
 
 def _held_steps(
-    policy: dict[str, Any], helper: Sequence[dict[str, Any]], observations: Sequence[dict[str, Any]]
+    policy: dict[str, Any] | Sequence[dict[str, Any]],
+    helper: Sequence[dict[str, Any]],
+    observations: Sequence[dict[str, Any]],
 ) -> list[Step]:
     """The steps of a ``Takeover`` with the step limit ``LIMIT`` on the one arm, one for each element of the helper,
-    each with the observation of the same index."""
+    each with the observation of the same index. ``policy`` gives the commands of each step of the policy, and its
+    last ones after them."""
+    source = Source([policy] if isinstance(policy, dict) else policy)
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    run = runtime.start(Takeover(Source([policy]), Source(helper), LIMITED_SERIALIZERS, {None: LIMIT}))
+    run = runtime.start(Takeover(source, Source(helper), LIMITED_SERIALIZERS, {None: LIMIT}))
     try:
         return [_send(run, obs) for obs in observations]
     finally:
@@ -618,3 +623,37 @@ def test_the_helper_gets_the_grip_that_the_rig_got_last_or_the_measured_grip_bef
         runtime.close()
         run.close()
     assert [obs[CONTROL_GRIP] for obs in helper.observations] == [0.1, 0.7]
+
+
+def test_a_policy_step_with_no_command_keeps_the_hold_while_the_newest_target_of_the_policy_is_over_the_limit():
+    teleop = _joints(1.0, 1.0)
+    helper = [_element(robot_command=teleop), _element(3, robot_command=teleop), _element(3, 5, robot_command=teleop)]
+    helper += [{}, {}]
+    at_teleop, near_policy = {_Q: [1.0, 1.0]}, {_Q: [0.03, 0.0]}
+    # After its first step the policy gives no command, as a trajectory player does between waypoints
+    steps = _held_steps([{ROBOT_COMMAND: _joints(0.0, 0.0)}, {}], helper, [at_teleop] * 4 + [near_policy])
+    np.testing.assert_allclose(_commanded(steps[:4]), [[0, 0], [1, 1], [1, 1], [1, 1]])
+    assert ROBOT_COMMAND not in steps[4].commands
+    assert _sources(steps) == [POLICY, TELEOPERATOR, None, None, POLICY]
+
+
+def test_a_take_over_that_keeps_the_grip_that_the_rig_got_last_passes_when_an_object_holds_the_gripper_open():
+    joints = _joints(0.0, 0.0)
+    helper = [_element(robot_command=joints), _element(3, robot_command=joints, target_grip=1.0)]
+    observations = [{_Q: [0.0, 0.0], GRIP: 0.6}] * 2
+    steps = _held_steps({ROBOT_COMMAND: joints, TARGET_GRIP: 1.0}, helper, observations)
+    assert _sources(steps) == [POLICY, TELEOPERATOR]
+    assert steps[1].commands[TARGET_GRIP] == 1.0
+
+
+def test_the_helper_gets_the_grip_that_the_rig_got_last_after_a_policy_step_with_no_grip_command():
+    helper = Source([_element(robot_command=_joints(0.0, 0.0))])
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    run = runtime.start(Takeover(Source([{TARGET_GRIP: 0.7}, {}]), helper, LIMITED_SERIALIZERS))
+    try:
+        for _ in range(3):
+            _send(run, {GRIP: 0.1})
+    finally:
+        runtime.close()
+        run.close()
+    assert [obs[CONTROL_GRIP] for obs in helper.observations] == [0.1, 0.7, 0.7]
