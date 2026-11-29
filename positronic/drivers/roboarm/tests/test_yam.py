@@ -2649,27 +2649,37 @@ class GripperMotors(FakeMotorChain):
     def set_commands(self, torques: np.ndarray, **commands) -> list[types.SimpleNamespace]:
         pos, vel, kp, kd = commands['pos'], commands['vel'], commands['kp'], commands['kd']  # what i2rt passes
         self.commands.append(np.stack([torques, pos, vel, kp, kd]))
-        for tick in range(round(self.STEP_S / self.LOOP_S)):
-            q, v = self.pos[6], self.vel[6]
-            asked = torques[6] + kp[6] * (pos[6] - q) + kd[6] * (vel[6] - v)
-            limit = self.MAX_TORQUE_NM * (1 - min(abs(v) / self.MAX_SPEED_RAD_S, 1.0) if asked * v > 0 else 1.0)
-            torque = self.eff[6] = float(np.clip(asked, -limit, limit))
-            if tick == 0:
-                reply = self.read_states()
-                self.asked.append(asked)
-                self.efforts.append(torque)
-                self.at_object.append(q == self.stop_at)
-                self.positions.append(q)
-                self.velocities.append(v)
-            if v == 0 and abs(torque) <= self.FRICTION_NM:
-                new_v = 0.0
-            else:
-                new_v = v + (torque - self.FRICTION_NM * np.sign(v or torque)) / self.INERTIA * self.LOOP_S
-                new_v = 0.0 if v * new_v < 0 else new_v  # friction stops the motor and does not turn it back
-            self.pos[6] = max(q + new_v * self.LOOP_S, self.stop_at)
-            self.vel[6] = 0.0 if self.pos[6] == self.stop_at else new_v
+        gripper = (torques[6], pos[6], vel[6], kp[6], kd[6])
+        self.asked.append(self._apply(*gripper))
+        reply = self.read_states()
+        self.efforts.append(float(self.eff[6]))
+        self.at_object.append(self.pos[6] == self.stop_at)
+        self.positions.append(self.pos[6])
+        self.velocities.append(self.vel[6])
+        for _ in range(round(self.STEP_S / self.LOOP_S)):
+            self._apply(*gripper)
+            self._move()
         self.now += self.STEP_S
         return reply
+
+    def _apply(self, torque: float, pos: float, vel: float, kp: float, kd: float) -> float:
+        """Set the gripper effort to the limited P-D torque at the state, and return the torque before the limit."""
+        q, v = self.pos[6], self.vel[6]
+        asked = torque + kp * (pos - q) + kd * (vel - v)
+        limit = self.MAX_TORQUE_NM * (1 - min(abs(v) / self.MAX_SPEED_RAD_S, 1.0) if asked * v > 0 else 1.0)
+        self.eff[6] = float(np.clip(asked, -limit, limit))
+        return asked
+
+    def _move(self) -> None:
+        """Move the gripper by its effort for one ``LOOP_S``."""
+        q, v, torque = self.pos[6], self.vel[6], self.eff[6]
+        if v == 0 and abs(torque) <= self.FRICTION_NM:
+            new_v = 0.0
+        else:
+            new_v = v + (torque - self.FRICTION_NM * np.sign(v or torque)) / self.INERTIA * self.LOOP_S
+            new_v = 0.0 if v * new_v < 0 else new_v  # friction stops the motor and does not turn it back
+        self.pos[6] = max(q + new_v * self.LOOP_S, self.stop_at)
+        self.vel[6] = 0.0 if self.pos[6] == self.stop_at else new_v
 
     def closing_torques(self) -> np.ndarray:
         return -np.asarray(self.asked)
