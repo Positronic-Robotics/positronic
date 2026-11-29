@@ -670,9 +670,16 @@ def test_a_table_contact_height_must_be_finite(z):
         llm(model='test', table_contact_z=z)
 
 
-def test_a_table_contact_height_is_refused_for_named_arms():
-    with pytest.raises(ValueError, match='table_contact_z is available only for ONE_ARM'):
+def test_a_table_contact_height_is_refused_for_two_arms():
+    with pytest.raises(ValueError, match='table_contact_z is available only for one arm'):
         llm_bimanual(model='test', table_contact_z=0.05)
+
+
+def test_one_named_arm_takes_a_table_contact_height():
+    policy = llm(model='test', arms=(keys.LEFT_ARM,), camera_keys=(keys.EXTERIOR_IMAGE,), table_contact_z=0.05)
+    metadata = {}
+    Conversation(policy, metadata.__setitem__).request(bimanual_observation(), 0)
+    assert 'is about 0.05 m' in metadata[policy_keys.TRANSCRIPT][0]['prompt']
 
 
 def test_a_partial_close_reports_the_requested_finger_opening_as_its_target():

@@ -585,9 +585,9 @@ class LLMPolicy(Policy):
             raise ValueError(f'cache_ttl must be one of {get_args(CacheTTL)}')
         if table_contact_z is not None and not math.isfinite(table_contact_z):
             raise ValueError('table_contact_z must be finite')
-        # The hands of named arms can touch the table at different heights.
-        if table_contact_z is not None and arms != keys.ONE_ARM:
-            raise ValueError('table_contact_z is available only for ONE_ARM')
+        # The hands of two arms can touch the table at different heights.
+        if table_contact_z is not None and len(arms) > 1:
+            raise ValueError('table_contact_z is available only for one arm')
         # A provider cache setting adds cache points with their own TTL, and Anthropic refuses a shorter TTL before
         # a longer one.
         caching = [
