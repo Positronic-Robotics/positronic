@@ -158,7 +158,7 @@ def test_pipeline_timeout_fails_unanswered_calls_and_closes_session(serving, wat
     class StalledSession(Session):
         def infer(self, observation):
             if observation['index']:
-                release.wait()
+                assert release.wait(10)
             return observation['index']
 
     class StalledModel(Model):
@@ -173,7 +173,7 @@ def test_pipeline_timeout_fails_unanswered_calls_and_closes_session(serving, wat
 
         def recv_after_both_sends(timeout=None):
             # The session must have two unanswered calls when the receive times out.
-            both_sent.wait()
+            assert both_sent.wait(10)
             try:
                 return recv(timeout=0)
             finally:
