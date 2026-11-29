@@ -2461,7 +2461,7 @@ class _Process:
 def test_the_desktop_notice_runs_the_notice_commands_of_the_platform(monkeypatch, platform, commands):
     started: list[list[str]] = []
     monkeypatch.setattr(command.sys, 'platform', platform)
-    monkeypatch.setattr(command.subprocess, 'Popen', lambda argv, env: _Process(argv, started))
+    monkeypatch.setattr(command, 'subprocess', types.SimpleNamespace(Popen=lambda argv, env: _Process(argv, started)))
     command.DesktopNotice(sound='/sounds/ready.wav').show(command.NoticeText('Teleoperation trial', 'Press "Ready"'))
     assert started == commands
 
@@ -2475,7 +2475,7 @@ def test_hide_closes_the_dialog(monkeypatch, platform, dialog):
         return processes[-1]
 
     monkeypatch.setattr(command.sys, 'platform', platform)
-    monkeypatch.setattr(command.subprocess, 'Popen', start)
+    monkeypatch.setattr(command, 'subprocess', types.SimpleNamespace(Popen=start))
     notice = command.DesktopNotice()
     notice.show(NOTICE_TEXTS[Phase.READY_WAIT])
     notice.hide()
@@ -2490,7 +2490,7 @@ def test_the_linux_dialog_starts_with_no_session_bus_and_no_accessibility_bus(mo
         return _Process(argv, [])
 
     monkeypatch.setattr(command.sys, 'platform', 'linux')
-    monkeypatch.setattr(command.subprocess, 'Popen', start)
+    monkeypatch.setattr(command, 'subprocess', types.SimpleNamespace(Popen=start))
     command.DesktopNotice().show(NOTICE_TEXTS[Phase.READY_WAIT])
     zenity_env = envs['zenity']
     assert zenity_env is not None
@@ -2507,7 +2507,7 @@ def test_a_notice_program_that_is_missing_is_logged_and_the_next_one_runs(monkey
         return _Process(argv, started)
 
     monkeypatch.setattr(command.sys, 'platform', 'linux')
-    monkeypatch.setattr(command.subprocess, 'Popen', start)
+    monkeypatch.setattr(command, 'subprocess', types.SimpleNamespace(Popen=start))
     command.DesktopNotice().show(NOTICE_TEXTS[Phase.READY_WAIT])
     assert [argv[0] for argv in started] == ['paplay']
     assert 'Cannot show the notice with zenity' in caplog.text

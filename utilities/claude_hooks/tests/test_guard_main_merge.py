@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -678,7 +679,10 @@ def test_a_stack_whose_open_layers_form_no_chain_is_unreadable():
 
 
 def test_a_stack_lookup_out_of_time_is_unreadable_without_running_gh(monkeypatch):
-    monkeypatch.setattr(subprocess, 'run', lambda *a, **k: pytest.fail('gh ran past the deadline'))
+    stub = SimpleNamespace(
+        run=lambda *a, **k: pytest.fail('gh ran past the deadline'), TimeoutExpired=subprocess.TimeoutExpired
+    )
+    monkeypatch.setattr(gmm, 'subprocess', stub)
     with pytest.raises(gmm.StackLookupError):
         gmm._gh_json('repos/o/r/pulls/1', deadline=0)
 

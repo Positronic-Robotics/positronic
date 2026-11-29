@@ -1,13 +1,14 @@
 """What the launcher hands its env-server subprocess, and which assets it asks for."""
 
 import re
-import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from positronic.simulator.amazon_abc import launcher
+from positronic.simulator.env_server import launcher as env_launcher
 
 
 @pytest.fixture
@@ -19,8 +20,13 @@ def spawned(monkeypatch):
         captured: dict[str, str] = {}
         monkeypatch.setattr(sys, 'platform', platform)
         monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: Path('/abc/src'))
-        monkeypatch.setattr(subprocess, 'run', lambda command, **kwargs: runs.append([str(c) for c in command]))
-        monkeypatch.setattr(subprocess, 'Popen', lambda command, env: captured.update(env))
+        stub = SimpleNamespace(
+            run=lambda command, **kwargs: runs.append([str(c) for c in command]),
+            Popen=lambda command, env: captured.update(env),
+        )
+        # The shared launcher runs the venv and the install.
+        monkeypatch.setattr(launcher, 'subprocess', stub)
+        monkeypatch.setattr(env_launcher, 'subprocess', stub)
         launcher._spawn('localhost', 4242, tasks)
         return captured, runs
 
