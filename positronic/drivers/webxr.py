@@ -116,59 +116,6 @@ def controller_message(
     return {_CONTROLLERS: {side: tracked.get(side) for side in (LEFT, RIGHT)}, _TIMESTAMP: sent}
 
 
-@contextlib.contextmanager
-def _open_own_file(path: Path, instead: str, *, secret: bool) -> Iterator[TextIO]:
-    """A regular file of this user that other users cannot change, nor read when it is ``secret``."""
-    # The temporary directory is shared, so another user can put a link, a FIFO or a file of their own at ``path``.
-    # With no O_NONBLOCK, the open of a FIFO waits for a writer.
-    of_another_user = f'{path} belongs to another user. Use another port, or {instead}'
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            raise PermissionError(f'{path} is a link. Use another port, or {instead}') from None
-        if error.errno == errno.EACCES and path.lstat().st_uid != os.getuid():
-            raise PermissionError(of_another_user) from None
-        raise
-    with os.fdopen(fd) as file:
-        status = os.fstat(file.fileno())
-        mode = stat.S_IMODE(status.st_mode)
-        if status.st_uid != os.getuid():
-            raise PermissionError(of_another_user)
-        if not stat.S_ISREG(status.st_mode):
-            raise PermissionError(f'{path} is not a regular file. Remove it, use another port, or {instead}')
-        if mode & 0o022 or (secret and mode & 0o044):
-            access = 'change' if mode & 0o022 else 'read'
-            raise PermissionError(
-                f'{path} has mode {mode:#o}, and other users can {access} it. Remove it, use another port, or {instead}'
-            )
-        yield file
-
-
-@dataclass(frozen=True)
-class _TLSFiles:
-    keyfile: Path
-    certfile: Path
-
-
-def _make_tls_files(files: _TLSFiles) -> None:
-    """Put a new key at ``files.keyfile``, and at ``files.certfile`` a certificate that the key signs."""
-    # OpenSSL needs private output paths. The staging directory must be on the same filesystem for os.replace.
-    with tempfile.TemporaryDirectory(dir=files.keyfile.parent) as made:
-        key, cert = Path(made, 'key.pem'), Path(made, 'cert.pem')
-        command = ['openssl', 'req', '-x509', '-nodes', '-days', '365', '-newkey', 'rsa:2048', '-subj', '/CN=localhost']
-        try:
-            subprocess.run([*command, '-keyout', key, '-out', cert], check=True, capture_output=True)
-        except Exception:
-            logger.warning('Failed to generate SSL certificates via openssl. Provide cert/key files or use HTTP.')
-            raise
-        os.chmod(key, 0o600)
-        os.chmod(cert, 0o644)
-        os.replace(key, files.keyfile)
-        os.replace(cert, files.certfile)
-    logger.info(f'Generated self-signed SSL certs in {files.keyfile.parent}')
-
-
 def _is_private_group(gid: int) -> bool:
     """Whether this user is the one member of the group ``gid``, as in a user private group."""
     try:
@@ -266,6 +213,59 @@ def _given_file(path: Path, parameter: str, *, secret: bool) -> Path:
         return _trusted_real_path(path, instead, secret=secret)
     except FileNotFoundError:
         raise FileNotFoundError(f'There is no {parameter} at {path.absolute()}') from None
+
+
+@dataclass(frozen=True)
+class _TLSFiles:
+    keyfile: Path
+    certfile: Path
+
+
+def _make_tls_files(files: _TLSFiles) -> None:
+    """Put a new key at ``files.keyfile``, and at ``files.certfile`` a certificate that the key signs."""
+    # OpenSSL needs private output paths. The staging directory must be on the same filesystem for os.replace.
+    with tempfile.TemporaryDirectory(dir=files.keyfile.parent) as made:
+        key, cert = Path(made, 'key.pem'), Path(made, 'cert.pem')
+        command = ['openssl', 'req', '-x509', '-nodes', '-days', '365', '-newkey', 'rsa:2048', '-subj', '/CN=localhost']
+        try:
+            subprocess.run([*command, '-keyout', key, '-out', cert], check=True, capture_output=True)
+        except Exception:
+            logger.warning('Failed to generate SSL certificates via openssl. Provide cert/key files or use HTTP.')
+            raise
+        os.chmod(key, 0o600)
+        os.chmod(cert, 0o644)
+        os.replace(key, files.keyfile)
+        os.replace(cert, files.certfile)
+    logger.info(f'Generated self-signed SSL certs in {files.keyfile.parent}')
+
+
+@contextlib.contextmanager
+def _open_own_file(path: Path, instead: str, *, secret: bool) -> Iterator[TextIO]:
+    """A regular file of this user that other users cannot change, nor read when it is ``secret``."""
+    # The temporary directory is shared, so another user can put a link, a FIFO or a file of their own at ``path``.
+    # With no O_NONBLOCK, the open of a FIFO waits for a writer.
+    of_another_user = f'{path} belongs to another user. Use another port, or {instead}'
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise PermissionError(f'{path} is a link. Use another port, or {instead}') from None
+        if error.errno == errno.EACCES and path.lstat().st_uid != os.getuid():
+            raise PermissionError(of_another_user) from None
+        raise
+    with os.fdopen(fd) as file:
+        status = os.fstat(file.fileno())
+        mode = stat.S_IMODE(status.st_mode)
+        if status.st_uid != os.getuid():
+            raise PermissionError(of_another_user)
+        if not stat.S_ISREG(status.st_mode):
+            raise PermissionError(f'{path} is not a regular file. Remove it, use another port, or {instead}')
+        if mode & 0o022 or (secret and mode & 0o044):
+            access = 'change' if mode & 0o022 else 'read'
+            raise PermissionError(
+                f'{path} has mode {mode:#o}, and other users can {access} it. Remove it, use another port, or {instead}'
+            )
+        yield file
 
 
 def _get_or_create_ssl_files(port: int, given: _TLSFiles | None) -> _TLSFiles:
