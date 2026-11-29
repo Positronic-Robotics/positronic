@@ -99,24 +99,6 @@ def helper_commands(element: Mapping[str, Any]) -> Commands:
     return {name: value for name, value in element.items() if name not in HELPER_FIELDS}
 
 
-class Driver(StrEnum):
-    """The source whose commands pass to the rig."""
-
-    POLICY = POLICY
-    TELEOPERATOR = TELEOPERATOR
-
-
-class _Presses(BaseModel):
-    model_config = ConfigDict(frozen=True, extra='forbid')
-
-    take_over: StrictInt | None = Field(default=None, alias=HELPER_TAKE_OVER)
-    hand_back: StrictInt | None = Field(default=None, alias=HELPER_HAND_BACK)
-
-
-# The driver that each press gives the rig to.
-_PRESS_TO = {HELPER_TAKE_OVER: Driver.TELEOPERATOR, HELPER_HAND_BACK: Driver.POLICY}
-# The commands that move the arm once from where it is.
-_DELTAS = (CartesianDelta, JointDelta)
 _Limit = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
@@ -162,6 +144,26 @@ class StepLimit(BaseModel):
             if (far := min(abs(float(grip_command) - reference) for reference in references)) > self.grip:
                 return f'{grip} is {far:.3f} from its command, and from the grip that the rig got last'
         return None
+
+
+class Driver(StrEnum):
+    """The source whose commands pass to the rig."""
+
+    POLICY = POLICY
+    TELEOPERATOR = TELEOPERATOR
+
+
+class _Presses(BaseModel):
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    take_over: StrictInt | None = Field(default=None, alias=HELPER_TAKE_OVER)
+    hand_back: StrictInt | None = Field(default=None, alias=HELPER_HAND_BACK)
+
+
+# The driver that each press gives the rig to.
+_PRESS_TO = {HELPER_TAKE_OVER: Driver.TELEOPERATOR, HELPER_HAND_BACK: Driver.POLICY}
+# The commands that move the arm once from where it is.
+_DELTAS = (CartesianDelta, JointDelta)
 
 
 class _Control:
