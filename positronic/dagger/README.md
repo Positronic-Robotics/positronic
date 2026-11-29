@@ -178,8 +178,8 @@ the helper under `inference.policy.teleoperator`. The metadata of a remote serve
 | `policy` after round 0 | The metadata of the ACT server: `type` is `act` | `--model.license`, from the `license` of `lerobot_act` | The same. The license depends on the training data and the backbone weights, so the owner of the records of the rig sets it |
 | `teleoperator` | `Teleoperator.meta()`: `type` is `teleoperator` | The `license` of `Teleoperator`, from the config of the rig | `Teleoperator` states no identity of the person |
 
-In simulation, the scripted expert states the license that the config of the rig gives it: `license` of `mujoco_rig`,
-or `license` of `banana_in_bowl_expert`.
+In simulation, the scripted expert states the license that the config of the rig gives it: `license` of
+`lift_cube_expert`, or `license` of `banana_in_bowl_expert`.
 
 `run` takes `training_licenses`, the licenses that allow training. The DAgger reader drops each record in which a
 source that drove or that a step used has a license that is not in that set, a missing license, or no metadata entry

@@ -28,9 +28,11 @@ import numpy as np
 import pimm
 from positronic import geom, keys
 from positronic.dagger.expert import (
+    COMMAND_TUNING,
     DOWN,
     ArmStatics,
     Command,
+    CommandTuning,
     Console,
     IdleArm,
     apart,
@@ -198,7 +200,7 @@ class BananaInBowl:
         self._statics = statics
         self.phase: Phase | None = None
         self.goal = start  # the pose of the sub-goal of the phase
-        self._command = Command(start, now_ns)
+        self._command = Command(start, now_ns, statics.command)
         self._phase_ns = now_ns
         # The time at which the observed grip first got past ``OPEN`` in ``CLOSE``, or ``None``.
         self._closing_ns: int | None = None
@@ -386,10 +388,12 @@ class BananaInBowlExpert(Policy):
         wrist_turn: float,
         park: np.ndarray,
         rise_margin: float = 0.03,
+        command: CommandTuning = COMMAND_TUNING,
         takes_over_at_start: bool = False,
     ) -> Self:
         """The expert of the two-arm YAM of the RoboLab env server (``yam_spec``). Each arm has the statics
-        ``grip_point``, ``park``, ``reach``, ``rest_yaw``, ``wrist_turn`` and ``rise_margin`` of ``ReachStatics``."""
+        ``grip_point``, ``park``, ``reach``, ``rest_yaw``, ``wrist_turn``, ``rise_margin`` and ``command`` of
+        ``ReachStatics``."""
         arms = {
             side: ReachStatics(
                 grip_point,
@@ -399,6 +403,7 @@ class BananaInBowlExpert(Policy):
                 rest_yaw=rest_yaw,
                 wrist_turn=wrist_turn,
                 rise_margin=rise_margin,
+                command=command,
             )
             for side in keys.BIMANUAL_ARMS
         }

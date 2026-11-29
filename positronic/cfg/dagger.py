@@ -5,7 +5,8 @@ commands of the model has LeRobot. A run gives the license of each of its source
 ``training_licenses``::
 
     uv run --locked --extra lerobot_0_3_3 python -m positronic.dagger mujoco_lift_cube --output_dir=~/dagger/1 \
-      --round_0_license=internal --rig.license=internal --model.license=internal --training_licenses='["internal"]'
+      --round_0_license=internal --rig.teleoperator.license=internal --model.license=internal \
+      --training_licenses='["internal"]'
 """
 
 import math
@@ -19,10 +20,11 @@ import numpy as np
 from positronic import geom, keys
 from positronic.cfg.eval.sim.robolab import yam_camera_dict, yam_embodiment
 from positronic.dagger.banana_in_bowl import BananaInBowlExpert, layout
-from positronic.dagger.env_server import EnvServerRig, MakeTeleoperator
-from positronic.dagger.lift_cube import CUBE, CUBE_HALF, TABLE_TOP
+from positronic.dagger.env_server import EnvServerRig
+from positronic.dagger.expert import CommandTuning
+from positronic.dagger.lift_cube import CUBE, CUBE_HALF, TABLE_TOP, LiftCubeExpert
 from positronic.dagger.mujoco import MujocoRig
-from positronic.dagger.rounds import ModelCommands, Rig, run
+from positronic.dagger.rounds import MakeTeleoperator, ModelCommands, Rig, run
 from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.simulator.mujoco.transforms import SetBodyPosition
@@ -49,12 +51,20 @@ def lift_cube_loaders():
     ]
 
 
-# The Franka of ``MujocoSim`` with the ``lift_cube`` scene, and the wrist and the exterior cameras that
-# ``lerobot_act`` learns from.
+@cfn.config(rise_margin=0.03, lift_margin=0.06, command=cfn.Config(CommandTuning))
+def lift_cube_expert(license: str, rise_margin: float, lift_margin: float, command: CommandTuning) -> MakeTeleoperator:
+    """The scripted expert of ``lift_cube`` on the Franka of ``MujocoSim``, which states the license ``license``.
+    ``rise_margin``, ``lift_margin`` and ``command`` tune the motion of the arm, as ``LiftCube`` says."""
+    return partial(LiftCubeExpert, license, rise_margin=rise_margin, lift_margin=lift_margin, command=command)
+
+
+# The Franka of ``MujocoSim`` with the ``lift_cube`` scene and its scripted expert, and the wrist and the exterior
+# cameras that ``lerobot_act`` learns from.
 mujoco_rig = cfn.Config(
     MujocoRig,
     mujoco_model_path=package_assets_path('assets/mujoco/franka_table.xml'),
     loaders=lift_cube_loaders,
+    teleoperator=lift_cube_expert,
     cameras={keys.WRIST_IMAGE: 'handcam_left_ph', keys.EXTERIOR_IMAGE: 'agentview'},
 )
 
@@ -159,6 +169,7 @@ def banana_in_bowl(timeout_sec: float, first_seed: int, move_m: float, turn_deg:
     wrist_turn_deg=100.0,
     park=YAM_PARK,
     rise_margin=0.03,
+    command=cfn.Config(CommandTuning),
 )
 def banana_in_bowl_expert(
     license: str,
@@ -168,10 +179,11 @@ def banana_in_bowl_expert(
     wrist_turn_deg: float,
     park: Sequence[float],
     rise_margin: float,
+    command: CommandTuning,
 ) -> MakeTeleoperator:
     """The scripted expert of ``BananaInBowlTask`` on the YAM, which states the license ``license``. Each arm has the
     statics of ``ReachStatics``: ``grip_point`` (a position from ``GRIPPER_SITE``), ``reach``, ``park``,
-    ``rise_margin``, and the rest yaw and the wrist turn in degrees."""
+    ``rise_margin``, ``command``, and the rest yaw and the wrist turn in degrees."""
     return partial(
         BananaInBowlExpert.for_yam,
         license,
@@ -181,6 +193,7 @@ def banana_in_bowl_expert(
         wrist_turn=math.radians(wrist_turn_deg),
         park=np.asarray(park, dtype=np.float64),
         rise_margin=rise_margin,
+        command=command,
     )
 
 

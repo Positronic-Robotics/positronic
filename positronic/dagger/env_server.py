@@ -4,26 +4,19 @@ drives over a socket."""
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import cached_property
-from typing import Any, Protocol
+from typing import Any
 
 from eval_vocabulary.episode import GT_STATE_SIGNAL
 
 import pimm
 from positronic import wire
-from positronic.dagger.rounds import Rig, run_harness
+from positronic.dagger.rounds import MakeTeleoperator, Rig, run_harness
 from positronic.dataset.serializers import Serializer
 from positronic.eval import Embodiment
 from positronic.policy.base import Policy
 from positronic.policy.harness import Harness, Rollout
 from positronic.simulator.env_server.adapter import EnvAdapter
 from positronic.simulator.env_server.proxy import RemoteEnvControlSystem
-
-
-class MakeTeleoperator(Protocol):
-    """Makes the teleoperator of a Collect step, which reads the ground truth of the env server through ``truth``. With
-    ``takes_over_at_start``, the teleoperator takes over at the start of each episode."""
-
-    def __call__(self, truth: pimm.SignalReceiver[Mapping[str, Any]], *, takes_over_at_start: bool) -> Policy: ...
 
 
 class EnvServerRig(Rig):
