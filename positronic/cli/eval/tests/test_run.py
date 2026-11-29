@@ -15,7 +15,7 @@ import numpy as np
 import pos3
 import pytest
 from eval_vocabulary.episode import ABC_REWARD_SIGNAL, SIGNAL_FILE_SUFFIX, SUBTASK_SIGNAL
-from eval_vocabulary.timeline import HARNESS_WORLD
+from eval_vocabulary.timeline import HARNESS_WALL, HARNESS_WORLD
 from positronic_evals.evals import (
     MOLMO_EPISODE_INDEX_KEY,
     MOLMO_SCORING,
@@ -116,6 +116,43 @@ def test_eval_uses_the_supplied_writer_only_when_recording(tmp_path, record):
         assert LocalDataset(output)[0].meta['writer'][META_WRITER_VIDEO_ENCODER] == repr(encoder)
     else:
         factory.assert_not_called()
+
+
+# The step output that `_Person` writes at each step.
+_STEP = 'step'
+
+
+class _Person(Policy):
+    """A person at a teleop device. It answers at once at each step, and writes the step number."""
+
+    @property
+    def real_time(self) -> bool:
+        return True
+
+    def run(self, runtime: Runtime) -> PolicyRun:
+        yield
+        step = 0
+        while True:
+            yield Step({}, runtime.time_ns + 20_000_000, outputs={_STEP: step})
+            step += 1
+
+
+@pytest.mark.timeout(30.0)
+def test_a_sim_eval_that_a_person_drives_runs_no_faster_than_the_wall_clock(tmp_path):
+    tasks = partial(iter, [Task('wait', timeout_sec=1.0)])
+    with pos3.mirror(cache_root=str(tmp_path / 'mirror'), show_progress=False):
+        main(
+            _Person(),
+            evals=[Eval(embodiment=make_embodiment(simulated=True), tasks=tasks)],
+            output_dir=tmp_path / 'recording',
+        )
+
+    steps = LocalDataset(tmp_path / 'recording')[0][_STEP]
+    world, wall = (steps.timestamps(timeline) for timeline in (HARNESS_WORLD, HARNESS_WALL))
+    assert world[-1] - world[0] >= 900_000_000
+    # The harness reads the wall clock of a step after the world gets to the step. On a loaded host the read of the
+    # first step can come late by up to this margin.
+    assert wall[-1] - wall[0] >= world[-1] - world[0] - 100_000_000
 
 
 def _record(output_dir, successes: list[bool]) -> list:

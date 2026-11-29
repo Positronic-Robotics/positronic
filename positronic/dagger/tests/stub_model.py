@@ -17,7 +17,7 @@ import numpy as np
 from pimm.logging import init_logging
 from positronic import keys
 from positronic.dagger import DAGGER_ROUND, RECORD_UID
-from positronic.dataset.local_dataset import LocalDataset
+from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.offboard.server import serve
 from positronic.offboard.spec import Model, PolicyDeployment
@@ -42,6 +42,16 @@ _HEIGHT = 2
 def episodes(converted: Path) -> list[dict[str, Any]]:
     """The round and the record of each training episode that the converter listed in ``converted``."""
     return json.loads((converted / EPISODES).read_text())
+
+
+def training_data(path: Path, listed: list[dict[str, Any]]) -> Path:
+    """The new training data ``path``, whose episodes the converter lists as ``listed``."""
+    with LocalDatasetWriter(path) as dataset:
+        for each in listed:
+            with dataset.new_episode() as episode:
+                episode.set_static(DAGGER_ROUND, each['round'])
+                episode.set_static(RECORD_UID, each['record_uid'])
+    return path
 
 
 def checkpoint_id(listed: list[dict[str, Any]]) -> str:

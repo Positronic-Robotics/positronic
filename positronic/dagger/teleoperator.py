@@ -30,5 +30,9 @@ class Teleoperator(Policy):
         frames = ee_frames(self._console.meta())
         return {TYPE: TELEOPERATOR, LICENSE: self._license, **(ee_frames_entry(frames) if frames else {})}
 
+    @property
+    def real_time(self) -> bool:
+        return True
+
     def run(self, runtime: Runtime) -> PolicyRun:
         return (yield from self._console.run(runtime))

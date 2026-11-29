@@ -80,6 +80,10 @@ class Sequential(Processor[InputT, OutputT, ReturnT]):
     def ordered(self) -> bool:
         return any(component.ordered for component in self._components)
 
+    @property
+    def real_time(self) -> bool:
+        return any(isinstance(component, Processor) and component.real_time for component in self._components)
+
     def field_use(self, field: str) -> FieldUse:
         return FieldUse.chained(component.field_use(field) for component in self._components)
 

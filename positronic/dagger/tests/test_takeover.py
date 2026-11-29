@@ -401,6 +401,11 @@ def test_the_metadata_is_the_policy_metadata_with_the_helper_under_its_name_and_
     assert EE_FRAMES not in Takeover(Source([{}]), Source([{}]), SERIALIZERS).meta()
 
 
+def test_a_takeover_with_a_person_as_the_helper_is_real_time():
+    assert Takeover(Source([POLICY_COMMANDS]), Teleoperator(Source([{}]), 'cc-by-4.0'), SERIALIZERS).real_time
+    assert not Takeover(Source([POLICY_COMMANDS]), Source([{}]), SERIALIZERS).real_time
+
+
 def test_a_policy_and_a_helper_that_state_different_frames_of_one_pose_are_refused():
     offset = Transform3D(translation=np.array([0.0, 0.0, 0.1]))
     policy = Source([{}], meta=ee_frames_entry({EE_POSE: EEFrame(site=GRIPPER_SITE, offset=offset)}))
@@ -685,3 +690,23 @@ def test_a_pose_delta_in_a_frame_of_its_own_is_checked_by_the_move_of_the_arm_th
     steps = _held_steps({ROBOT_COMMAND: delta}, helper, observations)
     assert isinstance(steps[2].commands[ROBOT_COMMAND], CartesianPosition)
     assert _sources(steps) == [POLICY, TELEOPERATOR, None]
+
+
+def test_a_delta_of_the_policy_in_an_earlier_step_does_not_hold_the_rig_after_hand_back():
+    teleop = _joints(1.0, 1.0)
+    helper = [_element(robot_command=teleop), _element(3, robot_command=teleop), _element(3, robot_command=teleop)]
+    helper += [_element(3, 5, robot_command=teleop)]
+    # The policy gives an over-limit delta while the helper drives, and then no command
+    policy = [{}, {ROBOT_COMMAND: JointDelta(velocities=np.array([1.0, 0.0]))}, {}]
+    steps = _held_steps(policy, helper, [{_Q: [1.0, 1.0]}] * 4)
+    assert steps[3].commands == {}
+    assert _sources(steps) == [POLICY, TELEOPERATOR, None, POLICY]
+
+
+def test_a_delta_of_the_helper_in_an_earlier_element_does_not_hold_the_rig_after_take_over():
+    delta = JointDelta(velocities=np.array([1.0, 0.0]))
+    helper = [{ROBOT_COMMAND: delta, HELPER_TAKE_OVER: None, HELPER_HAND_BACK: None}, {}]
+    helper += [{HELPER_TAKE_OVER: 3, HELPER_HAND_BACK: None}]
+    steps = _held_steps({ROBOT_COMMAND: _joints(0.0, 0.0)}, helper, [{_Q: [0.0, 0.0]}] * 3)
+    assert steps[2].commands == {}
+    assert _sources(steps) == [POLICY, None, TELEOPERATOR]

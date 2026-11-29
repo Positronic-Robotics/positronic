@@ -50,6 +50,7 @@ teleop = remote.override(
     wire='websocket_unix',
     address=socket_address.override(uds=str(default_socket_path()), query=teleop_query),
     infer_timeout=10.0,
+    real_time=True,
 )
 
 # The views of `cfg.eval.sim.positronic.stack_cubes_collect` that a person teleoperates with, the most useful first.

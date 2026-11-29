@@ -19,7 +19,7 @@ from positronic.dagger import keys as dagger_keys
 from positronic.dagger.banana_in_bowl import BananaInBowlExpert, layout
 from positronic.dagger.env_server import EnvServerRig
 from positronic.dagger.expert import CommandTuning
-from positronic.dagger.rounds import ModelCommands, Rig, RoundZeroPolicy, run
+from positronic.dagger.rounds import LocalTrainer, ModelCommands, Rig, RoundZeroPolicy, Trainer, round_folders, run
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.dagger.tests import stub_model
 from positronic.dagger.tests import test_reader as reader_tests
@@ -47,6 +47,7 @@ _STUB_MODEL = ModelCommands(
     license='test',
 )
 _NO_MODEL = ModelCommands(labels=_LABELS, convert=('true',), train=('true',), serve=('true',), license='test')
+_LOCAL_TRAINER = LocalTrainer()
 _SHADOW = f'{dagger_keys.SHADOW}.{dagger_keys.POLICY}.{_LABELS[0]}'
 
 
@@ -142,6 +143,7 @@ def _run(
     model: ModelCommands = _NO_MODEL,
     round_0_license: str = 'test',
     training_licenses=('test',),
+    trainer: Trainer = _LOCAL_TRAINER,
 ) -> Path:
     output = tmp_path / 'rounds'
     run.override(
@@ -153,6 +155,7 @@ def _run(
         output_dir=str(output),
         round_0_license=round_0_license,
         training_licenses=training_licenses,
+        trainer=trainer,
     ).instantiate()
     return output
 
@@ -219,6 +222,26 @@ def test_too_few_tasks_stop_the_run_before_the_collect_step_of_that_round(tmp_pa
         _run(tmp_path, _Rig(lambda rollout: rollouts.append(rollout) or {}), tasks=1)
     assert len(rollouts) == 1
     assert not (tmp_path / 'rounds' / 'round_1').exists()
+
+
+class _Trainer(Trainer):
+    """A trainer that keeps the round, the commands and the folders of each train step, and trains nothing."""
+
+    def __init__(self):
+        self.steps = []
+
+    def train(self, index, commands, folders):
+        self.steps.append((index, tuple(map(tuple, commands)), dict(folders)))
+
+
+def test_the_trainer_of_the_run_gets_the_convert_and_the_train_commands_of_the_model_and_the_folders_of_the_round(
+    tmp_path,
+):
+    trainer = _Trainer()
+
+    output = _run(tmp_path, _Rig(lambda rollout: {}), rounds=1, trainer=trainer)
+
+    assert trainer.steps == [(0, (_NO_MODEL.convert, _NO_MODEL.train), round_folders(output, 0))]
 
 
 def test_an_episode_error_ends_the_run(tmp_path):
