@@ -221,8 +221,10 @@ robolab_banana_in_bowl = run.override(
 yam_takeover_console = positronic.cfg.policy.teleop_yam.override(**{'address.query.takeover': True})
 
 
+# The arms wait while the rig operator sets the scene and while the person presses Ready. An idle park would move them
+# then, so the rig parks the arms only when the run ends.
 @cfn.config(
-    embodiment=positronic.cfg.embodiment.yam_bimanual_yambox,
+    embodiment=positronic.cfg.embodiment.yam_bimanual_yambox.override(park_after_idle_s=None),
     rig_operator=cfn.Config(RigOperatorKeys),
     teleoperator=cfn.Config(Teleoperator, console=yam_takeover_console),
 )
