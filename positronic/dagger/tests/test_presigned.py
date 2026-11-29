@@ -143,7 +143,7 @@ def test_the_train_step_runs_the_train_command_on_the_gpu_job_and_gets_its_check
     listed = [{'round': 0, 'record_uid': 'a'}]
     rig_file, job_file = tmp_path / 'rig.json', tmp_path / 'job.json'
     presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S))
-    presigned.write_job_urls(job_file, presigned.sign_job(s3, _BUCKET, _RUN, 0, _EXPIRES_S))
+    job_file.write_text(presigned.job_urls_json(presigned.sign_job(s3, _BUCKET, _RUN, 0, _EXPIRES_S)))
     folders = _rig_folders(tmp_path, listed)
     gpu_job = _gpu_job(store, job_file, tmp_path / 'gpu')
 
@@ -156,13 +156,13 @@ def test_the_train_step_runs_the_train_command_on_the_gpu_job_and_gets_its_check
     assert f'{_BUCKET}/{presigned.round_prefix(_RUN, 0)}{presigned.EPISODES}{presigned.MANIFEST}' in objects
 
 
-def test_the_url_files_are_for_their_owner_only(tmp_path, s3):
-    rig_file, job_file = tmp_path / 'rig.json', tmp_path / 'job.json'
+def test_the_url_file_of_the_round_driver_is_for_its_owner_only(tmp_path, s3):
+    rig_file = tmp_path / 'rig.json'
+    rig_file.touch(mode=0o644)
+
     presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S))
-    presigned.write_job_urls(job_file, presigned.sign_job(s3, _BUCKET, _RUN, 0, _EXPIRES_S))
 
     assert rig_file.stat().st_mode & 0o777 == 0o600
-    assert job_file.stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.timeout(60.0)

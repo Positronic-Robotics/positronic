@@ -102,22 +102,18 @@ def _folder_urls(data: Mapping[str, Any]) -> FolderUrls:
     return FolderUrls(data['manifest'], tuple(data['parts']))
 
 
-def _write_private(path: Path, data: Any) -> None:
-    """Write ``data`` as JSON to ``path``, which only its owner can read: the URLs give access until they expire."""
+def write_rig_urls(path: Path, urls: Sequence[RoundUrls]) -> None:
+    """Write the URLs of the round driver for each round to ``path``, which only its owner can read: the URLs give
+    access until they expire."""
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.fchmod(descriptor, 0o600)
     with os.fdopen(descriptor, 'w') as file:
-        json.dump(data, file)
+        json.dump([asdict(each) for each in urls], file)
 
 
-def write_rig_urls(path: Path, urls: Sequence[RoundUrls]) -> None:
-    """Write the URLs of the round driver for each round to ``path``."""
-    _write_private(path, [asdict(each) for each in urls])
-
-
-def write_job_urls(path: Path, urls: JobUrls) -> None:
-    """Write the URLs of a GPU job to ``path``."""
-    _write_private(path, asdict(urls))
+def job_urls_json(urls: JobUrls) -> str:
+    """The URLs of a GPU job as the JSON of its URL file."""
+    return json.dumps(asdict(urls))
 
 
 def read_rig_urls(path: Path) -> list[RoundUrls]:
@@ -135,7 +131,7 @@ def read_rig_urls(path: Path) -> list[RoundUrls]:
 
 
 def read_job_urls(path: Path) -> JobUrls:
-    """The URLs of a GPU job, from a file of ``write_job_urls``."""
+    """The URLs of a GPU job, from a file of ``job_urls_json``."""
     data = json.loads(path.read_text())
     return JobUrls(
         index=data['index'],
