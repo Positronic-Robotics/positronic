@@ -2182,6 +2182,39 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     return _run_page_module('core.js', script, frames)
 
 
+def _video_streams_at_each_close() -> list[str | None]:
+    """The stream that the video element of the headset page holds when the page closes each of its video connections.
+    The page gets the track of its first connection and then connects again, as it does when the video is lost."""
+    script = """
+    const { WebRTCVideo } = await import(process.argv[1]);
+    const video = { srcObject: null, play: async () => {}, requestVideoFrameCallback() {} };
+    const connections = [];
+    const heldAtClose = [];
+    globalThis.RTCRtpReceiver = {};
+    globalThis.MediaStream = class { constructor([track]) { this.id = `stream of ${track.id}`; } };
+    globalThis.RTCPeerConnection = class {
+      constructor() { this.id = `connection ${connections.push(this)}`; }
+      addTransceiver() { return {}; }
+      createDataChannel() { return {}; }
+      createOffer() { return new Promise(() => {}); }
+      close() { heldAtClose.push(video.srcObject?.id ?? null); }
+    };
+    const rtc = new WebRTCVideo({ isOpen: true, send() {} }, video);
+    connections[0].ontrack({ track: { id: connections[0].id } });
+    rtc.connect();
+    rtc.close();
+    console.log(JSON.stringify(heldAtClose));
+    """
+    return _run_page_module('webrtc-video.js', script, [])
+
+
+@needs_node
+def test_the_headset_page_takes_the_stream_off_its_video_before_it_closes_the_connection_of_the_stream():
+    # The ended track of a closed connection gives the video one black frame, and the plane shows it until the next
+    # connection sends a frame. With no stream, the plane keeps the last frame.
+    assert _video_streams_at_each_close() == [None, None]
+
+
 def test_the_teleop_command_refuses_a_stale_limit_of_the_headset_above_its_silence_limit():
     # A message that comes later than the silence limit finds control off, so its presses must do nothing
     command_with = command.serve.override(silence_limit=0.1, open_window=False, notice=None)

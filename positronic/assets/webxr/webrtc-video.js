@@ -87,7 +87,10 @@ export class WebRTCVideo {
     this.connect();
   }
 
+  // The video lets go of the stream first: the ended track of a closed connection gives the video a black frame, which
+  // the plane shows until the next connection sends a frame. With no stream, the plane keeps the last frame
   closeConnection() {
+    this.video.srcObject = null;
     if (this.timing !== null) this.timing.close();
     if (this.connection !== null) this.connection.close();
     this.timing = null;
