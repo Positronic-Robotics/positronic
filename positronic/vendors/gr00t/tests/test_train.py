@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import numpy as np
@@ -130,7 +131,7 @@ def test_finetuning_forwards_dataset_cameras_resume_and_statistics_to_gr00t(
     monkeypatch.setattr(train.pos3, 'download', lambda _: dataset)
     monkeypatch.setattr(train.pos3, 'sync', sync)
     monkeypatch.setattr(train.utils, 'save_run_metadata', Mock())
-    monkeypatch.setattr(train.subprocess, 'run', run)
+    monkeypatch.setattr(train, 'subprocess', SimpleNamespace(run=run))
     train.main(
         input_path=str(dataset),
         output_path=str(output),
@@ -177,7 +178,7 @@ def test_resume_rejects_different_or_missing_settings(
     save_metadata = Mock()
     monkeypatch.setattr(train.pos3, 'download', lambda _: dataset)
     monkeypatch.setattr(train.pos3, 'sync', lambda *args, **kwargs: output)
-    monkeypatch.setattr(train.subprocess, 'run', run)
+    monkeypatch.setattr(train, 'subprocess', SimpleNamespace(run=run))
     monkeypatch.setattr(train.utils, 'save_run_metadata', save_metadata)
     with pytest.raises(ValueError, match='resumed training run'):
         train.main(input_path=str(dataset), output_path=str(output), exp_name='droid', resume=True)
@@ -198,7 +199,7 @@ def _resume(tmp_path, monkeypatch, prepared_dataset, recorded, **kwargs):
     run = Mock()
     monkeypatch.setattr(train.pos3, 'download', lambda _: dataset)
     monkeypatch.setattr(train.pos3, 'sync', lambda *args, **kwargs: output)
-    monkeypatch.setattr(train.subprocess, 'run', run)
+    monkeypatch.setattr(train, 'subprocess', SimpleNamespace(run=run))
     monkeypatch.setattr(train.utils, 'save_run_metadata', Mock())
     train.main(input_path=str(dataset), output_path=str(output), exp_name='droid', resume=True, **kwargs)
     return output, run
