@@ -385,8 +385,10 @@ def _episode_ports(devices: tuple[str, ...] = (), observed: tuple[str, ...] = ()
             dataset=dataset,
             deadlines=Trace(world.clock),
             commands=Trace(world.clock),
+            between_episodes=Trace(world.clock),
         )
         harness.deadline_ns._bind(ports.deadlines, clock=world.clock)
+        harness.between_episodes._bind(ports.between_episodes, clock=world.clock)
         harness.commands[MOTOR]._bind(ports.commands, clock=world.clock)
         try:
             yield ports
@@ -739,6 +741,155 @@ def test_each_ask_refused_on_one_error_starts_a_new_traceback(episode_harness):
     assert depths[0] == depths[-1]
 
 
+PRESSED = 'the emergency stop is pressed'
+ESTOP = DeviceFault(PRESSED, FaultKind.E_STOP)
+ENDED_BY_ESTOP = {eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.TERMINATED: True}
+
+
+class Counts(Policy):
+    """Command ``MOTOR`` with the count of its steps, one step each 100 ms."""
+
+    def run(self, runtime):
+        yield
+        count = 0
+        while True:
+            count += 1
+            yield Step({MOTOR: count}, runtime.time_ns + 100_000_000)
+
+
+def test_an_e_stop_ends_the_episode_with_its_record_and_the_rig_gets_no_command_and_no_move_back_after_it(
+    episode_harness, tmp_path
+):
+    h = episode_harness
+    h.observation.emit(np.array([1]))
+    task = Task('move', None, prepare_args={RESET: 'home'})
+    answer = h.caller(Rollout(task, Counts(), LocalDatasetWriter(tmp_path)))
+    next(h.loop)
+    next(h.prepare[RESET].incoming()).set_result(None)
+    for tick in range(1, 3):
+        next(h.loop)
+        h.world.clock.advance_to_ns(tick * 100_000_000)
+    next(h.loop)
+    h.observation.emit(ESTOP)
+    pressed_ns = h.world.clock.now_ns()
+    for tick in range(1, 5):
+        h.world.clock.advance_to_ns(pressed_ns + tick * 1_000_000)
+        next(h.loop)
+        # The rig operator releases the e-stop, and the arm sends its state again.
+        h.observation.emit(np.array([1]))
+    assert answer.result() == ENDED_BY_ESTOP
+    assert [command for _, command in h.commands.values] == [1, 2, 3]
+    assert all(time_ns <= pressed_ns for time_ns, _ in h.commands.values)
+    for _ in range(3):
+        next(h.loop)
+    assert list(h.prepare[RESET].incoming()) == []
+    [episode] = LocalDataset(tmp_path)
+    assert list(episode[MOTOR].values()) == [1, 2, 3]
+    assert episode.static[eval_keys.ENDED_BY] == eval_keys.EndedBy.OPERATOR
+    assert episode.static[eval_keys.TERMINATED] is True
+
+
+def test_an_e_stop_wins_over_the_error_of_another_device_in_the_same_read(repair_harness, tmp_path):
+    h = repair_harness
+    h.observation.emit(np.array([1]))
+    h.device_observations[CAMERA].emit(np.array([2]))
+    answer = h.caller(Rollout(Task('move', None), Counts(), LocalDatasetWriter(tmp_path)))
+    next(h.loop)
+    for handler in h.ready.values():
+        next(handler.incoming()).set_result(None)
+    next(h.loop)
+    next(h.loop)
+    assert [command for _, command in h.commands.values] == [1]
+    h.observation.emit(DeviceFault('the arm lost its bus', FaultKind.ARM))
+    h.device_observations[CAMERA].emit(ESTOP)
+    h.world.clock.advance_to_ns(100_000_000)
+    for _ in range(3):
+        next(h.loop)
+    assert answer.result() == ENDED_BY_ESTOP
+    assert [command for _, command in h.commands.values] == [1]
+    [episode] = LocalDataset(tmp_path)
+    assert episode.static[eval_keys.ENDED_BY] == eval_keys.EndedBy.OPERATOR
+
+
+def test_an_e_stop_before_the_first_step_ends_the_episode_with_no_step(episode_harness, tmp_path):
+    h = episode_harness
+    h.observation.emit(ESTOP)
+    answer = h.caller(Rollout(Task('move', None), Counts(), LocalDatasetWriter(tmp_path)))
+    for _ in range(3):
+        next(h.loop)
+    assert answer.result() == ENDED_BY_ESTOP
+    assert h.commands.values == []
+    [episode] = LocalDataset(tmp_path)
+    assert MOTOR not in episode.keys()
+
+
+def test_an_e_stop_that_a_sample_of_the_record_reads_wins_over_the_deadline_and_the_rig_gets_no_move_back(
+    episode_harness, tmp_path
+):
+    h = episode_harness
+    h.observation.emit(np.array([1]))
+    task = Task('move', 0.15, prepare_args={RESET: 'home'})
+    answer = h.caller(Rollout(task, Counts(), LocalDatasetWriter(tmp_path)))
+    next(h.loop)
+    next(h.prepare[RESET].incoming()).set_result(None)
+    for ms in (1, 50, 100, 101):
+        h.world.clock.advance_to_ns(ms * 1_000_000)
+        next(h.loop)
+    assert [command for _, command in h.commands.values] == [1, 2]
+    # A sample of the record reads the press, and the deadline comes before the next step.
+    h.world.clock.advance_to_ns(150_500_000)
+    h.observation.emit(ESTOP)
+    next(h.loop)
+    h.world.clock.advance_to_ns(151_000_000)
+    h.observation.emit(np.array([1]))
+    for _ in range(3):
+        next(h.loop)
+    assert answer.result() == ENDED_BY_ESTOP
+    assert list(h.prepare[RESET].incoming()) == []
+    assert [command for _, command in h.commands.values] == [1, 2]
+    [episode] = LocalDataset(tmp_path)
+    assert episode.static[eval_keys.ENDED_BY] == eval_keys.EndedBy.OPERATOR
+
+
+@pytest.mark.parametrize('record', [False, True])
+def test_an_e_stop_wins_over_a_done_in_the_same_read_and_the_rig_gets_no_move_back(episode_harness, tmp_path, record):
+    h = episode_harness
+    h.observation.emit(np.array([1]))
+    task = Task('move', None, prepare_args={RESET: 'home'})
+    answer = h.caller(Rollout(task, Counts(), LocalDatasetWriter(tmp_path) if record else None))
+    next(h.loop)
+    next(h.prepare[RESET].incoming()).set_result(None)
+    for ms in (1, 50):
+        h.world.clock.advance_to_ns(ms * 1_000_000)
+        next(h.loop)
+    h.world.clock.advance_to_ns(60_500_000)
+    h.observation.emit(ESTOP)
+    h.done.emit({eval_keys.SUCCESS: True})
+    for _ in range(3):
+        next(h.loop)
+    assert answer.result() == ENDED_BY_ESTOP
+    assert list(h.prepare[RESET].incoming()) == []
+    assert [command for _, command in h.commands.values] == [1]
+    if record:
+        [episode] = LocalDataset(tmp_path)
+        assert eval_keys.SUCCESS not in episode.static
+
+
+def test_an_e_stop_after_the_policy_run_returns_ends_the_episode(episode_harness, tmp_path):
+    h = episode_harness
+    h.observation.emit(np.array([1]))
+    policy = EndAfter(calls=2)
+    answer = h.caller(Rollout(Task('move', 1.0), policy, LocalDatasetWriter(tmp_path)))
+    while policy.calls < 2:
+        next(h.loop)
+        h.world.clock.advance_to_ns(h.world.clock.now_ns() + 1_000_000)
+    h.observation.emit(ESTOP)
+    assert _until_answered(h, answer) == ENDED_BY_ESTOP
+    assert [command for _, command in h.commands.values] == [1]
+    [episode] = LocalDataset(tmp_path)
+    assert episode.static[eval_keys.ENDED_BY] == eval_keys.EndedBy.OPERATOR
+
+
 @contextmanager
 def policy_world(policy, *, simulated=True, charge=InferenceCharge.NONE):
     """Drive the harness and its worker threads against a deterministic one-millisecond world clock."""
@@ -1085,6 +1236,25 @@ def test_a_goal_published_while_the_scene_resets_replaces_the_instruction_from_t
     assert policy.instructions == ['put all red objects in the box', 'put all red objects in the box']
 
 
+def test_a_done_signal_while_the_scene_resets_does_not_end_the_episode(episode_harness):
+    h = episode_harness
+    policy = Positions()
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('move', None, prepare_args={eval_keys.SCENE: 'two cubes'}), policy, h.dataset))
+    next(h.loop)
+    scene = next(h.prepare[eval_keys.SCENE].incoming())
+    h.done.emit({eval_keys.SUCCESS: True})
+    scene.set_result(None)
+    for at_ns in (1_000_000, 200_000_000):
+        h.world.clock.advance_to_ns(at_ns)
+        next(h.loop)
+    assert not answer.done()
+    assert policy.seen == [1, 1]
+    h.done.emit({eval_keys.SUCCESS: False})
+    next(h.loop)
+    assert answer.result() == {eval_keys.SUCCESS: False, eval_keys.TERMINATED: True}
+
+
 def test_a_goal_from_an_earlier_episode_or_from_idle_time_does_not_reach_the_next_episode(episode_harness):
     h = episode_harness
     h.observation.emit(np.array([0]))
@@ -1279,6 +1449,55 @@ def test_every_device_is_asked_to_be_ready_before_each_episode_and_before_its_pr
         next(h.prepare[RESET].incoming()).set_result(None)
         next(h.loop)
         assert answer.result() == {eval_keys.TERMINATED: False}
+
+
+def _between_episodes(h) -> list[bool]:
+    return [value for _, value in h.between_episodes.values]
+
+
+def test_between_episodes_is_false_from_the_ready_call_of_each_episode_to_the_end_of_its_move_back(ready_harness):
+    h = ready_harness
+    task = Task('move', 0.01, prepare_args={RESET: 'home'})
+    for episode in range(2):
+        answer = h.caller(Rollout(task, Hold(), None))
+        next(h.loop)
+        asked = [next(handler.incoming()) for handler in h.ready.values()]
+        assert _between_episodes(h) == [False, True] * episode + [False]
+        for call in asked:
+            call.set_result(None)
+        next(h.loop)
+        next(h.prepare[RESET].incoming()).set_result(None)
+        start_ns = (episode + 1) * 1_000_000_000
+        h.world.clock.advance_to_ns(start_ns)
+        next(h.loop)
+        h.world.clock.advance_to_ns(start_ns + 10_000_000)
+        next(h.loop)
+        next(h.loop)
+        back = next(h.prepare[RESET].incoming())
+        assert _between_episodes(h) == [False, True] * episode + [False]
+        back.set_result(None)
+        next(h.loop)
+        assert answer.result() == {eval_keys.TERMINATED: False}
+        assert _between_episodes(h) == [False, True] * (episode + 1)
+
+
+@pytest.mark.parametrize('ending', ['error', 'stop'])
+def test_between_episodes_is_true_again_after_an_episode_that_fails_or_stops(ready_harness, ending):
+    h = ready_harness
+    answer = h.caller(Rollout(Task('move', None, prepare_args={RESET: 'home'}), Hold(), None))
+    next(h.loop)
+    for handler in h.ready.values():
+        next(handler.incoming()).set_result(None)
+    next(h.loop)
+    call = next(h.prepare[RESET].incoming())
+    if ending == 'error':
+        call.set_exception(ValueError('prepare failed'))
+        next(h.loop)
+    else:
+        h.world.request_stop()
+        list(h.loop)
+    assert answer.done()
+    assert _between_episodes(h) == [False, True]
 
 
 @pytest.mark.parametrize(

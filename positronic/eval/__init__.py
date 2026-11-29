@@ -93,6 +93,9 @@ class Embodiment:
     # A new goal text that the embodiment publishes during an episode. The policy gets it in place of the task's
     # instruction until the episode ends.
     goal_source: pimm.ControlSystemEmitter[str] | None = None
+    # The input of each device that moves to a park pose after a time with no command while the input is True.
+    # Each input is False from the ready call of an episode until the harness answers the call, and True after.
+    idle_park_inputs: tuple[pimm.ControlSystemReceiver[bool], ...] = ()
 
 
 class InferenceCharge(StrEnum):
