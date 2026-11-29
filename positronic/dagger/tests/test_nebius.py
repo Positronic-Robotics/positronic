@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from positronic.dagger import nebius, presigned
-from positronic.dagger.rounds import round_folders
+from positronic.dagger.rounds import CHECKPOINT, CONVERTED, RECORDS, round_folders
 from positronic.dagger.tests import object_store, stub_model
 
 _BUCKET = 'dagger'
@@ -115,7 +115,7 @@ def cloud(tmp_path, monkeypatch):
 class _KeyHost(threading.Thread):
     """``train_rounds`` on a thread, as on the host of the key. ``error`` is the error that it raised."""
 
-    def __init__(self, rig_urls: Path, ssh_key: str, rounds: int, attempts: int = 2):
+    def __init__(self, rig_urls: Path, ssh_key: str, rounds: int, attempts: int = 2, hours: int = 6):
         super().__init__()
         self.error: BaseException | None = None
         self._config = nebius.train_rounds.override(
@@ -125,7 +125,9 @@ class _KeyHost(threading.Thread):
             bucket=_BUCKET,
             attempts=attempts,
             poll_s=0.01,
-            vm=nebius.GpuVm(image='cr.example/registry/dagger-act:1', labels={'lane': 'test'}, ssh_key=ssh_key),
+            vm=nebius.GpuVm(
+                image='cr.example/registry/dagger-act:1', labels={'lane': 'test'}, hours=hours, ssh_key=ssh_key
+            ),
         )
 
     def run(self):
@@ -142,9 +144,9 @@ def _wait_for(path: Path) -> None:
 
 def _rig_folders(tmp_path: Path, index: int, listed: list[dict]) -> dict[str, Path]:
     folders = round_folders(tmp_path / 'rig', index)
-    (folders['records'] / 'record').mkdir(parents=True)
-    folders['converted'].mkdir(parents=True)
-    (folders['converted'] / stub_model.EPISODES).write_text(json.dumps(listed))
+    (folders[RECORDS] / 'record').mkdir(parents=True)
+    folders[CONVERTED].mkdir(parents=True)
+    (folders[CONVERTED] / stub_model.EPISODES).write_text(json.dumps(listed))
     return folders
 
 
@@ -173,7 +175,7 @@ def test_each_round_trains_on_a_vm_that_is_deleted_when_it_ends_and_the_round_dr
     for index, episodes in enumerate(listed):
         folders = _rig_folders(tmp_path, index, episodes)
         trainer.train(index, _TRAIN, folders)
-        checkpoints.append(json.loads((folders['checkpoint'] / stub_model.CHECKPOINT).read_text())['id'])
+        checkpoints.append(json.loads((folders[CHECKPOINT] / stub_model.CHECKPOINT).read_text())['id'])
     key_host.join()
 
     assert key_host.error is None
@@ -231,3 +233,19 @@ def test_a_vm_is_a_preemptible_vm_of_the_config_with_the_labels_of_its_run_and_a
     run_labels = {key: labels[key] for key in ('lane', 'run', 'kind', 'max_restarts')}
     assert run_labels == {'lane': 'test', 'run': _RUN, 'kind': 'train', 'max_restarts': '0'}
     assert labels['deadline'] > time.strftime('%Y%m%dt%H%Mz', time.gmtime())
+
+
+@pytest.mark.timeout(120.0)
+def test_a_vm_past_its_deadline_is_deleted_and_its_round_gets_a_failure(tmp_path, cloud):
+    _, state, ssh_key = cloud
+    rig_urls = tmp_path / 'rig.json'
+    key_host = _KeyHost(rig_urls, ssh_key, rounds=1, attempts=1, hours=0)
+    key_host.start()
+    _wait_for(rig_urls)
+
+    with pytest.raises(RuntimeError, match='No GPU job trained round 0'):
+        presigned.PresignedTrainer(str(rig_urls), poll_s=0.01).train(0, _TRAIN, _rig_folders(tmp_path, 0, []))
+    key_host.join()
+
+    assert len(_vms(state, 'deleted')) == 1
+    assert _vms(state, 'json') == []

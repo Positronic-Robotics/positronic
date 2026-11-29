@@ -10,7 +10,7 @@ import pytest
 from botocore.config import Config
 
 from positronic.dagger import presigned
-from positronic.dagger.rounds import round_folders
+from positronic.dagger.rounds import CHECKPOINT, CONVERTED, RECORDS, round_folders
 from positronic.dagger.tests import object_store, stub_model
 
 _BUCKET = 'dagger'
@@ -118,8 +118,8 @@ def _converted(path: Path, listed: list[dict]) -> Path:
 
 def _rig_folders(tmp_path: Path, listed: list[dict]) -> dict[str, Path]:
     folders = round_folders(tmp_path / 'rig', 0)
-    (folders['records'] / 'record').mkdir(parents=True)
-    _converted(folders['converted'], listed)
+    (folders[RECORDS] / 'record').mkdir(parents=True)
+    _converted(folders[CONVERTED], listed)
     return folders
 
 
@@ -150,7 +150,7 @@ def test_the_train_step_runs_the_train_command_on_the_gpu_job_and_gets_its_check
     presigned.PresignedTrainer(str(rig_file), poll_s=0.01).train(0, _TRAIN, folders)
     gpu_job.join()
 
-    checkpoint = json.loads((folders['checkpoint'] / stub_model.CHECKPOINT).read_text())
+    checkpoint = json.loads((folders[CHECKPOINT] / stub_model.CHECKPOINT).read_text())
     assert checkpoint['id'] == stub_model.checkpoint_id(listed)
     _, objects = store
     assert f'{_BUCKET}/{presigned.round_prefix(_RUN, 0)}{presigned.EPISODES}{presigned.MANIFEST}' in objects

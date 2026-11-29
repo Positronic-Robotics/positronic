@@ -156,8 +156,9 @@ profile and an ssh key. A GPU VM trains one round.
   The job on the VM gets the dataset, runs the train command, and puts the checkpoint under `checkpoints/`. The key
   host keeps the log of the job and deletes the VM. The round driver gets the checkpoint into the `checkpoint` folder
   of the round, and serves it in the next round.
-- **A failure.** The key host gives each round up to `attempts` VMs. When no VM puts a checkpoint, it puts
-  `checkpoints/failure.json`, and the round driver stops with its text.
+- **A failure.** The key host gives each round up to `attempts` VMs. It deletes a VM after `hours` hours at the most,
+  also when the job did not end. When no VM puts a checkpoint, it puts `checkpoints/failure.json`, and the round
+  driver stops with its text.
 - **The labels.** Each VM has the labels `run`, `kind=train`, `deadline` (the create time and `hours`) and
   `max_restarts=0`, and the labels of `--vm.labels`. In the lab project, the watcher of the project deletes a VM with
   no deadline, and it sends its notices to the `lane` label.

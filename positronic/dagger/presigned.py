@@ -36,7 +36,7 @@ import configuronic as cfn
 import httpx
 
 from pimm.logging import init_logging
-from positronic.dagger.rounds import LocalTrainer, Trainer, round_folders
+from positronic.dagger.rounds import CHECKPOINT, CONVERTED, RECORDS, LocalTrainer, Trainer, round_folders
 
 # The size of a part of a folder. A presigned PUT takes at most 5 GiB.
 PART_BYTES = 1 << 30
@@ -300,9 +300,9 @@ class PresignedTrainer(Trainer):
         if index >= len(self._urls):
             raise ValueError(f'The URLs of the round driver are for {len(self._urls)} rounds, so not for round {index}')
         urls = self._urls[index]
-        put_folder(folders['records'], urls.episodes)
+        put_folder(folders[RECORDS], urls.episodes)
         put_bytes(urls.command, json.dumps(list(command)).encode())
-        put_folder(folders['converted'], urls.dataset)
+        put_folder(folders[CONVERTED], urls.dataset)
         logging.info('Round %d: the dataset is in the bucket. Waiting for the checkpoint of a GPU job', index)
         deadline = time.monotonic() + self._timeout_s
         while not exists(urls.checkpoint.manifest):
@@ -311,7 +311,7 @@ class PresignedTrainer(Trainer):
             if time.monotonic() > deadline:
                 raise TimeoutError(f'No checkpoint of round {index} came in {self._timeout_s} s')
             time.sleep(self._poll_s)
-        get_folder(urls.checkpoint, folders['checkpoint'])
+        get_folder(urls.checkpoint, folders[CHECKPOINT])
 
 
 @cfn.config(work_dir='/tmp/dagger')
@@ -320,9 +320,9 @@ def job(urls: str, work_dir: str) -> None:
     from ``sign_job``, run the command in the round folders under ``work_dir``, and put the checkpoint."""
     job_urls = read_job_urls(Path(urls))
     folders = round_folders(Path(work_dir), job_urls.index)
-    get_folder(job_urls.dataset, folders['converted'])
+    get_folder(job_urls.dataset, folders[CONVERTED])
     LocalTrainer().train(job_urls.index, json.loads(get_bytes(job_urls.command)), folders)
-    put_folder(folders['checkpoint'], job_urls.checkpoint)
+    put_folder(folders[CHECKPOINT], job_urls.checkpoint)
 
 
 if __name__ == '__main__':

@@ -51,7 +51,11 @@ from positronic.simulator.env_server.launcher import serve_subprocess
 # The time between two steps of ``RoundZeroPolicy``.
 PERIOD_NS = 20_000_000
 # The folders of a DAgger round. The converter and the trainer get them by these names.
-ROUND_FOLDERS = ('records', 'training_data', 'converted', 'checkpoint')
+RECORDS = 'records'
+TRAINING_DATA = 'training_data'
+CONVERTED = 'converted'
+CHECKPOINT = 'checkpoint'
+ROUND_FOLDERS = (RECORDS, TRAINING_DATA, CONVERTED, CHECKPOINT)
 
 
 def _hold(commands: Collection[str], obs: Obs) -> Commands:
@@ -163,7 +167,7 @@ class ModelCommands:
         if not self.labels:
             raise ValueError('The model learns at least one label')
         folders = round_folders(Path('output'), 0)
-        server = _server_values(folders['checkpoint'], 'localhost', 0, self.license)
+        server = _server_values(folders[CHECKPOINT], 'localhost', 0, self.license)
         for name, command, values in (
             ('convert', self.convert, folders),
             ('train', self.train, folders),
@@ -181,7 +185,7 @@ def round_folders(output: Path, index: int) -> dict[str, Path]:
 
 
 def _server_values(checkpoint: Path, host: str, port: int, license: str) -> dict[str, Any]:
-    return {'checkpoint': checkpoint, 'host': host, 'port': port, 'license': license}
+    return {CHECKPOINT: checkpoint, 'host': host, 'port': port, 'license': license}
 
 
 def _arguments(command: Sequence[str], values: Mapping[str, Any]) -> list[str]:
@@ -200,7 +204,7 @@ class Trainer(ABC):
     @abstractmethod
     def train(self, index: int, command: Sequence[str], folders: Mapping[str, Path]) -> None:
         """Run ``command``, the train command of the model, for DAgger round ``index`` in the ``ROUND_FOLDERS``
-        ``folders``. Return when the checkpoint is in ``folders['checkpoint']``."""
+        ``folders``. Return when the checkpoint is in ``folders[CHECKPOINT]``."""
 
 
 class LocalTrainer(Trainer):
@@ -271,10 +275,10 @@ def _round(
     data of ``data`` and of this round, the convert step of ``model``, and its train step on ``trainer``. The value is
     ``data`` with the data of this round."""
     with driver as policy:
-        results = _collect(rig, tasks, policy, folders['records'], license_rule, takes_over_at_start=index == 0)
-    this_round = DaggerDataset(LocalDataset(folders['records']), rig.observations, model.labels, license_rule)
+        results = _collect(rig, tasks, policy, folders[RECORDS], license_rule, takes_over_at_start=index == 0)
+    this_round = DaggerDataset(LocalDataset(folders[RECORDS]), rig.observations, model.labels, license_rule)
     data = [*data, this_round]
-    write_training_data(data, folders['training_data'])
+    write_training_data(data, folders[TRAINING_DATA])
     logging.info(
         'Round %d: %d episodes, %d did the task, the license rule drops %d; %d teleoperator runs of %d steps in '
         'all; steps with no shadow action: %s. The training data has %d episodes of rounds 0 to %d.',
@@ -327,11 +331,11 @@ def run(
         driver: AbstractContextManager[Policy] = (
             nullcontext(RoundZeroPolicy(round_0_license, rig.commands))
             if index == 0
-            else _served(model, round_folders(output, index - 1)['checkpoint'])
+            else _served(model, round_folders(output, index - 1)[CHECKPOINT])
         )
         folders = round_folders(output, index)
         data = _round(index, rig, round_tasks, driver, model, trainer, folders, license_rule, data)
     logging.info(
         'The checkpoint of the last round, the result of the run, is in %s',
-        round_folders(output, rounds - 1)['checkpoint'],
+        round_folders(output, rounds - 1)[CHECKPOINT],
     )
