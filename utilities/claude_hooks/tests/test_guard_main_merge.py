@@ -739,7 +739,10 @@ def pin_move_github(
         path = path.replace(GUARDED.casefold(), GUARDED)  # the guard reads the repository by its casefolded name
         if path == 'graphql':
             asked = dict(fields)
-            assert f'{asked["owner"]}/{asked["name"]}'.casefold() == GUARDED.casefold() and asked['branch'] == 'main'
+            assert (
+                f'{asked["owner"]}/{asked["name"]}'.casefold() == GUARDED.casefold()
+                and asked['branch'] == gmm.GUARDED_BRANCH
+            )
             settings = {'autoMergeAllowed': allow_auto_merge, 'mergeQueue': merge_queue}
             return {'data': {'repository': settings}}
         if path == f'repos/{GUARDED}/pulls/103':
