@@ -206,15 +206,6 @@ def _trusted_real_path(path: Path, instead: str, *, secret: bool) -> Path:
     return path.resolve(strict=True)
 
 
-def _given_file(path: Path, parameter: str, *, secret: bool) -> Path:
-    """The real path of the TLS file ``path`` that the ``WebXR`` argument ``parameter`` gives."""
-    instead = 'Give a key and a certificate that only this user and root can change or replace'
-    try:
-        return _trusted_real_path(path, instead, secret=secret)
-    except FileNotFoundError:
-        raise FileNotFoundError(f'There is no {parameter} at {path.absolute()}') from None
-
-
 @dataclass(frozen=True)
 class _TLSFiles:
     keyfile: Path
@@ -272,10 +263,14 @@ def _get_or_create_ssl_files(port: int, given: _TLSFiles | None) -> _TLSFiles:
     """The ``given`` TLS files, else ``key.pem`` and ``cert.pem`` in the working directory when both exist, else the
     automatic pair for ``port`` in the temporary directory."""
     if given is not None:
-        return _TLSFiles(
-            _given_file(given.keyfile, 'ssl_keyfile', secret=True),
-            _given_file(given.certfile, 'ssl_certfile', secret=False),
-        )
+        instead = 'Give a key and a certificate that only this user and root can change or replace'
+        checked = []
+        for path, parameter, secret in ((given.keyfile, 'ssl_keyfile', True), (given.certfile, 'ssl_certfile', False)):
+            try:
+                checked.append(_trusted_real_path(path, instead, secret=secret))
+            except FileNotFoundError:
+                raise FileNotFoundError(f'There is no {parameter} at {path.absolute()}') from None
+        return _TLSFiles(*checked)
 
     keyfile, certfile = Path('key.pem'), Path('cert.pem')
     # A link counts, so that the check, not the open of a link that the kernel refuses, gives the error.
