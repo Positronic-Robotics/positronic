@@ -99,8 +99,8 @@ class RoundZeroPolicy(Policy):
 
 
 class Rig(ABC):
-    """The rig of the Collect step and its teleoperator. In simulation, an env server and a scripted expert. On a rig
-    with no platform, the drivers and a teleop device."""
+    """The rig of the Collect step and its teleoperator. In simulation, a simulator and a scripted expert, or a person
+    at a teleop device. On a rig with no platform, the drivers and a teleop device."""
 
     @property
     @abstractmethod

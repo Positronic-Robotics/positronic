@@ -177,3 +177,25 @@ class VirtualClock(Clock):
 
     def advance_to_ns(self, target_ns: int) -> None:
         self._time_ns = max(self._time_ns, target_ns)
+
+
+class WallPacedClock(VirtualClock):
+    """A ``VirtualClock`` that the World advances no faster than the wall clock, for a simulation that a person drives.
+
+    An advance waits until the wall time since the end of the last advance is as long as the advance. A world that
+    falls behind the wall clock does not run faster than it to make up the lag.
+    """
+
+    def __init__(self):
+        super().__init__()
+        # The wall time at which the clock got to its current time.
+        self._reached_wall_ns = time.monotonic_ns()
+
+    def advance_to_ns(self, target_ns: int) -> None:
+        now_ns = time.monotonic_ns()
+        due_ns = self._reached_wall_ns + max(0, target_ns - self._time_ns)
+        if due_ns > now_ns:
+            time.sleep((due_ns - now_ns) / 1e9)
+        # The oversleep of one advance shortens the wait of the next, so the world keeps to the wall clock on average.
+        self._reached_wall_ns = max(due_ns, now_ns)
+        super().advance_to_ns(target_ns)
