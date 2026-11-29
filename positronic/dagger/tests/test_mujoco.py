@@ -15,7 +15,7 @@ from positronic.dagger.takeover import Takeover
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.drivers.roboarm.models import ee_frames_entry
-from positronic.eval import Task
+from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Policy, PolicyRun, Runtime, Step
 from positronic.policy.harness import Rollout
@@ -45,7 +45,10 @@ class _Rises(Policy):
 
 def _collect(tmp_path, rig: MujocoRig, policy: Policy, *, takes_over_at_start: bool, timeout_sec: float):
     task = Task(
-        'lift the cube', timeout_sec, prepare_args={eval_keys.SCENE: {eval_keys.SEED: 0}}, charge_inference_time=False
+        'lift the cube',
+        timeout_sec,
+        prepare_args={eval_keys.SCENE: {eval_keys.SEED: 0}},
+        inference_charge=InferenceCharge.NONE,
     )
     with rig.harness(takes_over_at_start=takes_over_at_start) as (perform, expert):
         answer = perform(Rollout(task, Takeover(policy, expert, rig.commands), LocalDatasetWriter(tmp_path)))

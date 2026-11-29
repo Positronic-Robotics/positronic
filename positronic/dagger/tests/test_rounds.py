@@ -29,7 +29,7 @@ from positronic.dataset.local_dataset import LocalDataset
 from positronic.dataset.serializers import Serializer
 from positronic.drivers.roboarm.command import JointPosition
 from positronic.drivers.roboarm.tests.fakes import make_robot_state
-from positronic.eval import Task
+from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Commands, Policy
@@ -68,7 +68,7 @@ def test_the_round_0_policy_commands_at_each_step_the_joints_and_the_grip_of_the
     }
     later = {name: value + 1 for name, value in first.items()}
     commands = [keys.arm_channel(channel, arm) for channel in (keys.ROBOT_COMMAND, keys.TARGET_GRIP) for arm in arms]
-    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     policy_run = runtime.start(RoundZeroPolicy('test', commands))
 
     for obs in (first, later, later):
@@ -83,7 +83,7 @@ def test_the_round_0_policy_commands_at_each_step_the_joints_and_the_grip_of_the
 
 
 def test_the_round_0_policy_refuses_a_channel_that_is_not_an_arm_or_a_grip():
-    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     policy_run = runtime.start(RoundZeroPolicy('test', ['wheels']))
 
     with pytest.raises(ValueError, match='not wheels'):
@@ -335,7 +335,7 @@ class _TeleopRig(_NoSignals):
             def perform(rollout):
                 with rollout.writer:
                     pass
-                executor = Executor(world.clock.now_ns, simulated=True, charge_inference_time=False)
+                executor = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
                 teleoperator_run = executor.start(teleoperator)
                 for _ in range(100):
                     next(loop)
