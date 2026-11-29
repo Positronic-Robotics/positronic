@@ -17,6 +17,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -42,6 +43,9 @@ _SSH_FAILED = 255
 _STOPPED = ('STOPPED', 'ERROR')
 _RUN_NAME = re.compile(r'[a-z0-9][a-z0-9-]*')
 _DELETE_ATTEMPTS = 3
+# The label whose value is new for each VM that the host creates. Another key host can have a VM of the same name in the
+# project, so the host deletes only a VM with its own value.
+_TOKEN = 'token'
 
 
 def _nebius(*arguments: str, stdin: str | None = None) -> str:
@@ -125,9 +129,9 @@ class _Vm:
 class GpuVm:
     """The Nebius VM that trains one round: the container image ``image`` on the platform ``platform``. The host
     deletes the VM after ``hours`` hours at the most. A ``preemptible`` VM is cheaper, and the platform can stop it. The
-    VM gets ``labels`` and the labels ``run``, ``kind``, ``deadline`` and ``max_restarts``. The host logs in to the
-    ``user`` of ``boot_image`` with the ssh key ``ssh_key``. It gives ssh ``connect_s`` seconds to reach a VM that
-    runs."""
+    VM gets ``labels`` and the labels ``run``, ``kind``, ``deadline``, ``max_restarts`` and ``token``. The host logs in
+    to the ``user`` of ``boot_image`` with the ssh key ``ssh_key``. It gives ssh ``connect_s`` seconds to reach a VM
+    that runs."""
 
     image: str
     labels: Mapping[str, str] = field(default_factory=dict)
@@ -141,9 +145,9 @@ class GpuVm:
     ssh_key: str = '~/.ssh/id_ed25519'
     connect_s: float = 600.0
 
-    def _create(self, project: str, name: str, run: str, key: Path) -> list[str]:
+    def _create(self, project: str, name: str, run: str, key: Path, token: str) -> list[str]:
         deadline = (datetime.now(UTC) + timedelta(hours=self.hours)).strftime('%Y%m%dt%H%Mz')
-        labels = {**self.labels, 'run': run, 'kind': 'train', 'deadline': deadline, 'max_restarts': '0'}
+        labels = {**self.labels, 'run': run, 'kind': 'train', 'deadline': deadline, 'max_restarts': '0', _TOKEN: token}
         subnet = _nebius(
             'vpc', 'subnet', 'list', '--parent-id', project, '--format', 'jsonpath={.items[0].metadata.id}'
         )
@@ -181,15 +185,16 @@ class GpuVm:
         return int(waited.stdout) if waited is not None and waited.returncode == 0 else None
 
     @staticmethod
-    def _delete(project: str, name: str) -> None:
-        """Delete the VM ``name`` and its boot disk, if the project has it."""
+    def _delete(project: str, name: str, token: str) -> None:
+        """Delete the VM ``name`` with the label ``token`` and its boot disk, if the project has it."""
         errors = []
         while len(errors) < _DELETE_ATTEMPTS:
             try:
                 arguments = ('--parent-id', project, '--all', '--format', 'json')
                 for vm in json.loads(_nebius('compute', 'instance', 'list', *arguments)).get('items', []):
-                    if vm['metadata']['name'] == name:
-                        _nebius('compute', 'instance', 'delete', '--id', vm['metadata']['id'])
+                    metadata = vm['metadata']
+                    if metadata['name'] == name and metadata.get('labels', {}).get(_TOKEN) == token:
+                        _nebius('compute', 'instance', 'delete', '--id', metadata['id'])
                 return
             except RuntimeError as error:
                 errors.append(error)
@@ -202,15 +207,16 @@ class GpuVm:
         the VM stopped first."""
         project = _nebius('config', 'get', 'parent-id').strip()
         key = Path(self.ssh_key).expanduser()
+        token = uuid.uuid4().hex
         with tempfile.TemporaryDirectory() as folder:
             deadline = time.monotonic() + self.hours * 3600
             vm = _Vm(project, name, self.user, key, Path(folder) / 'known_hosts', deadline, poll_s)
             try:
-                _nebius(*self._create(project, name, run, key))
+                _nebius(*self._create(project, name, run, key, token))
                 logging.info('Round %d: the VM %s runs at %s', urls.index, name, vm.start())
                 return self._job(vm, urls, log)
             finally:
-                self._delete(project, name)
+                self._delete(project, name, token)
                 logging.info('Round %d: the VM %s is deleted. Its log is in %s', urls.index, name, log)
 
 

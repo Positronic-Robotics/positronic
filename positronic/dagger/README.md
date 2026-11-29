@@ -170,9 +170,10 @@ profile and an ssh key. A GPU VM trains one round.
 - **A failure.** The key host gives each round up to `attempts` VMs. It deletes a VM after `hours` hours at the most,
   also when the job did not end. When no VM puts a checkpoint, it puts `checkpoints/failure.json`, and the round
   driver stops with its text.
-- **The labels.** Each VM has the labels `run`, `kind=train`, `deadline` (the create time and `hours`) and
-  `max_restarts=0`, and the labels of `--vm.labels`. In the lab project, the watcher of the project deletes a VM with
-  no deadline, and it sends its notices to the `lane` label.
+- **The labels.** Each VM has the labels `run`, `kind=train`, `deadline` (the create time and `hours`),
+  `max_restarts=0` and `token`, and the labels of `--vm.labels`. In the lab project, the watcher of the project deletes
+  a VM with no deadline, and it sends its notices to the `lane` label. `token` is new for each VM. The key host deletes
+  only a VM with its own `token`, because another key host can have a VM of the same name.
 - **The image.** The job runs the image of `docker/Dockerfile.training` with
   `--build-arg EXTRAS='--extra lerobot_0_3_3 --no-dev'`. Its PyTorch is the CUDA 12.8 build, which has kernels for
   Blackwell GPUs. The VM pulls the image with the registry login of the key host.

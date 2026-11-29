@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -21,8 +22,8 @@ _COMMANDS = (
 
 # Stubs of the commands of the key host and of the VM, which keep their state in the folder `state`:
 # - `nebius`: `compute instance create` writes `vm-<n>.json` with the arguments, and `delete` renames it to
-#   `vm-<n>.deleted`. A VM is STOPPED and reconciles at the first check, as a new Nebius VM is, and then it runs at the
-#   address `vm-<n>`.
+#   `vm-<n>.deleted`. As in Nebius, a create fails when a VM of the project has the name. A VM is STOPPED and reconciles
+#   at the first check, as a new Nebius VM is, and then it runs at the address `vm-<n>`.
 # - `ssh` runs the command on this host, with the stubs of the VM and the files of the VM in `state/<address>`.
 # - The file `state/fail-delete` makes each delete fail, and `state/no-ssh` makes each ssh fail to connect.
 # - `docker run` runs the job at once, and `wait` and `logs` give its exit code and its output.
@@ -37,11 +38,17 @@ elif command == ['registry', 'docker-credential', 'get']:
 elif command == ['compute', 'instance', 'create']:
     vm = f'vm-{len(list(state.glob("vm-*.*")))}'
     name = arguments[arguments.index('--name') + 1]
+    if any(json.loads(path.read_text())['name'] == name for path in state.glob('vm-*.json')):
+        sys.exit('code = AlreadyExists')
     (state / f'{vm}.json').write_text(json.dumps({'name': name, 'arguments': arguments}))
     print(json.dumps({'id': 'computeoperation-1'}))
 elif command == ['compute', 'instance', 'list']:
-    vms = [(path.stem, json.loads(path.read_text())['name']) for path in state.glob('vm-*.json')]
-    print(json.dumps({'items': [{'metadata': {'id': f'computeinstance-{vm}', 'name': name}} for vm, name in vms]}))
+    items = []
+    for path in state.glob('vm-*.json'):
+        vm = json.loads(path.read_text())
+        labels = dict(label.split('=') for label in vm['arguments'][vm['arguments'].index('--labels') + 1].split(','))
+        items.append({'metadata': {'id': f'computeinstance-{path.stem}', 'name': vm['name'], 'labels': labels}})
+    print(json.dumps({'items': items}))
 elif command == ['compute', 'instance', 'get-by-name']:
     name = arguments[arguments.index('--name') + 1]
     [vm] = [path.stem for path in state.glob('vm-*.json') if json.loads(path.read_text())['name'] == name]
@@ -261,6 +268,24 @@ def test_a_vm_is_a_preemptible_vm_of_the_config_with_the_labels_of_its_run_and_a
     run_labels = {key: labels[key] for key in ('lane', 'run', 'kind', 'max_restarts')}
     assert run_labels == {'lane': 'test', 'run': _RUN, 'kind': 'train', 'max_restarts': '0'}
     assert labels['deadline'] > time.strftime('%Y%m%dt%H%Mz', time.gmtime())
+    assert re.fullmatch('[0-9a-f]{32}', labels['token'])
+
+
+@pytest.mark.timeout(120.0)
+def test_a_vm_of_the_same_name_from_another_key_host_is_not_deleted(tmp_path, cloud, key_hosts):
+    _, state, ssh_key = cloud
+    other = {'name': f'dagger-{_RUN}-round-0-1', 'arguments': ['--labels', 'run=run-1,token=other']}
+    (state / 'vm-0.json').write_text(json.dumps(other))
+    rig_urls = tmp_path / 'rig.json'
+    key_host = key_hosts(rig_urls, ssh_key, rounds=1, attempts=1)
+    _wait_for(rig_urls)
+
+    with pytest.raises(RuntimeError, match='No GPU job trained round 0'):
+        presigned.PresignedTrainer(str(rig_urls), poll_s=0.01).train(0, _COMMANDS, _rig_folders(tmp_path, 0, []))
+    key_host.join()
+
+    assert _vms(state, 'json') == [other]
+    assert _vms(state, 'deleted') == []
 
 
 @pytest.mark.timeout(120.0)
