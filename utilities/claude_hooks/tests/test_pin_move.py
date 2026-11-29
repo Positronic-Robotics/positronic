@@ -9,10 +9,13 @@ NEW_SHA = 'b' * 40
 
 
 class Change:
-    """One changed file of a pull request: its files-API entry and its text at the head commit."""
+    """One changed file of a pull request: its files-API entry, and its text at the head and at the merge base.
 
-    def __init__(self, path, patch, head='', status=pin_move.MODIFIED):
-        self.path, self.head = path, head
+    The base text defaults to the head text, for a test about the lines of the patch alone.
+    """
+
+    def __init__(self, path, patch, head='', status=pin_move.MODIFIED, base=None):
+        self.path, self.head, self.base = path, head, head if base is None else base
         lines = patch.splitlines()
         self.entry = {
             pin_move.FILE_NAME: path,
@@ -24,8 +27,9 @@ class Change:
 
 
 def is_pin_move(changes, *on_branch):
-    heads = {c.path: c.head for c in changes}
-    return pin_move.is_pin_move([c.entry for c in changes], lambda r: r in on_branch, heads.__getitem__)
+    heads, bases = {c.path: c.head for c in changes}, {c.path: c.base for c in changes}
+    entries = [c.entry for c in changes]
+    return pin_move.is_pin_move(entries, lambda r: r in on_branch, heads.__getitem__, bases.__getitem__)
 
 
 def project(name, version, *more):
@@ -38,13 +42,20 @@ CLIENT = Change(
     '@@ -2,4 +2,4 @@\n name = "client"\n-version = "1.4.2"\n+version = "1.4.3"\n dependencies = [\n'
     '-    "evals==0.2.1",\n+    "evals==0.2.2",',
     project('client', '1.4.3', 'dependencies = [', '    "evals==0.2.2",', ']'),
+    base=project('client', '1.4.2', 'dependencies = [', '    "evals==0.2.1",', ']'),
 )
 REVISION = Change('evals/evals/evals.py', f"@@ -7 +7 @@\n-REVISION = '{OLD_SHA}'\n+REVISION = '{NEW_SHA}'")
-EVALS = Change('evals/pyproject.toml', '@@ -3 +3 @@\n-version = "0.2.1"\n+version = "0.2.2"', project('evals', '0.2.2'))
+EVALS = Change(
+    'evals/pyproject.toml',
+    '@@ -3 +3 @@\n-version = "0.2.1"\n+version = "0.2.2"',
+    project('evals', '0.2.2'),
+    base=project('evals', '0.2.1'),
+)
 ROOT = Change(
     'pyproject.toml',
     '@@ -5 +5 @@\n-    "client==1.4.2",\n+    "client==1.4.3",',
     project('root', '9.0', 'dependencies = [', '    "client==1.4.3",', ']'),
+    base=project('root', '9.0', 'dependencies = [', '    "client==1.4.2",', ']'),
 )
 LOCK = Change(
     'uv.lock',
@@ -103,6 +114,25 @@ def test_an_exact_pin_outside_a_dependency_table_is_refused():
     head = '\n'.join([project('root', '9.0'), '[tool.extra]', 'pins = [', '    "evals==0.2.2",', ']'])
     other = Change('pyproject.toml', '@@ -6 +6 @@\n-    "evals==0.2.1",\n+    "evals==0.2.2",', head)
     assert not is_pin_move([CLIENT, REVISION, EVALS, LOCK, other], NEW_SHA)
+
+
+def test_a_pin_in_a_string_that_is_not_a_dependency_is_refused():
+    """A `[project]` line can carry a pin-shaped value in a field that is not a dependency."""
+    head = project('evals', '0.2.2', 'description = "evals==0.2.2"')
+    base = project('evals', '0.2.1', 'description = "evals==0.2.1"')
+    patch = (
+        '@@ -3,2 +3,2 @@\n-version = "0.2.1"\n-description = "evals==0.2.1"\n'
+        '+version = "0.2.2"\n+description = "evals==0.2.2"'
+    )
+    described = Change(EVALS.path, patch, head, base=base)
+    assert not is_pin_move([CLIENT, REVISION, described, ROOT, LOCK], NEW_SHA)
+
+
+def test_a_version_line_inside_a_multiline_string_is_refused():
+    head = project('other', '1.0', 'readme = """', 'version = "9.9"', '"""')
+    base = project('other', '1.0', 'readme = """', 'version = "1.0"', '"""')
+    inside = Change('other/pyproject.toml', '@@ -5 +5 @@\n-version = "1.0"\n+version = "9.9"', head, base=base)
+    assert not is_pin_move([*A_PIN_MOVE, inside], NEW_SHA)
 
 
 def test_an_exact_pin_outside_a_project_file_is_refused():

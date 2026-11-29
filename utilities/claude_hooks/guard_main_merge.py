@@ -29,6 +29,7 @@ without the project venv.
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import os
 import re
@@ -592,21 +593,24 @@ def only_moves_pins(number: int, guarded_slug: str, head: str, gh_json=_gh_json)
         pull = gh_json(f'repos/{guarded_slug}/pulls/{number}', deadline)
         if pull['head']['sha'] != head:
             return False
-        files = gh_json(f'repos/{guarded_slug}/compare/{pull["base"]["sha"]}...{head}', deadline).get('files')
+        compared = gh_json(f'repos/{guarded_slug}/compare/{pull["base"]["sha"]}...{head}', deadline)
+        files, merge_base = compared.get('files'), compared['merge_base_commit']['sha']
     except (KeyError, TypeError, AttributeError) as e:
         raise GitHubReadError(f'GitHub answered #{number} in an unexpected shape: {e!r}') from None
 
-    def read_file(path: str) -> str:
-        found = gh_json(f'repos/{guarded_slug}/contents/{quote(path)}?ref={head}', deadline)
+    def read_at(ref: str, path: str) -> str:
+        found = gh_json(f'repos/{guarded_slug}/contents/{quote(path)}?ref={ref}', deadline)
         try:
             return base64.b64decode(found['content']).decode()
         except (KeyError, TypeError, ValueError) as e:
-            raise GitHubReadError(f'GitHub answered `{path}` at {head} in an unexpected shape: {e!r}') from None
+            raise GitHubReadError(f'GitHub answered `{path}` at {ref} in an unexpected shape: {e!r}') from None
 
     # The compare read lists at most 300 files. A pull request with that many is not a pin move.
     if not isinstance(files, list) or len(files) >= 300:
         return False
-    return pin_move.is_pin_move(files, on_guarded_branch, read_file)
+    return pin_move.is_pin_move(
+        files, on_guarded_branch, functools.partial(read_at, head), functools.partial(read_at, merge_base)
+    )
 
 
 # Each lookup of a repository's name. A merge makes two, which together stay inside the hook timeout.

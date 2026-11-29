@@ -709,6 +709,7 @@ def test_a_pin_move_on_a_stack_still_needs_a_receipt_for_each_pull_request_below
 
 
 BASE = 'd' * 40
+MERGE_BASE = 'f' * 40
 REVISION_PATCH = "@@ -1 +1 @@\n-REVISION = '{}'\n+REVISION = '{}'".format('a' * 40, 'b' * 40)
 
 
@@ -717,7 +718,7 @@ def pin_move_github(
 ):
     """A `gh api` stand-in serving one repository, one pull request at `head`, its compare and file reads.
 
-    `project_files` maps a changed project file to its (patch, text at the head commit).
+    `project_files` maps a changed project file to its (patch, text at the head commit, text at the merge base).
     """
     project_files = project_files or {}
     files = [
@@ -728,11 +729,12 @@ def pin_move_github(
             pin_move.FILE_ADDITIONS: sum(line.startswith('+') for line in file_patch.splitlines()),
             pin_move.FILE_DELETIONS: sum(line.startswith('-') for line in file_patch.splitlines()),
         }
-        for name, file_patch in [('evals/evals.py', patch), *((n, fp) for n, (fp, _) in project_files.items())]
+        for name, file_patch in [('evals/evals.py', patch), *((n, fp) for n, (fp, _, _) in project_files.items())]
     ]
     contents = {
-        f'repos/{GUARDED}/contents/{name}?ref={HEAD}': {'content': base64.b64encode(text.encode()).decode()}
-        for name, (_, text) in project_files.items()
+        f'repos/{GUARDED}/contents/{name}?ref={ref}': {'content': base64.b64encode(text.encode()).decode()}
+        for name, (_, head_text, base_text) in project_files.items()
+        for ref, text in ((HEAD, head_text), (MERGE_BASE, base_text))
     }
 
     def gh_json(path, deadline, fields=()):
@@ -748,7 +750,7 @@ def pin_move_github(
         if path == f'repos/{GUARDED}/pulls/103':
             return {'head': {'sha': head}, 'base': {'sha': BASE}}
         if path == f'repos/{GUARDED}/compare/{BASE}...{HEAD}':
-            return {'files': files}
+            return {'files': files, 'merge_base_commit': {'sha': MERGE_BASE}}
         if path in contents:
             return contents[path]
         if path.endswith(f'...{gmm.GUARDED_BRANCH}'):
@@ -769,10 +771,13 @@ def test_only_moves_pins_reads_the_diff_at_the_head_and_asks_whether_the_revisio
 def test_only_moves_pins_reads_the_table_of_a_project_line_from_the_file_at_the_named_head():
     bump = '@@ -3 +3 @@\n-version = "0.2.1"\n+version = "0.2.2"'
     in_project = '[project]\nname = "evals"\nversion = "0.2.2"'
+    in_project_before = '[project]\nname = "evals"\nversion = "0.2.1"'
     in_tool = '[tool.release]\nname = "evals"\nversion = "0.2.2"\n[project]\nname = "evals"'
-    project_bump = pin_move_github(REVISION_PATCH, project_files={'evals/pyproject.toml': (bump, in_project)})
+    in_tool_before = in_tool.replace('0.2.2', '0.2.1')
+    project_files = {'evals/pyproject.toml': (bump, in_project, in_project_before)}
+    project_bump = pin_move_github(REVISION_PATCH, project_files=project_files)
     assert gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=project_bump)
-    tool_bump = pin_move_github(REVISION_PATCH, project_files={'evals/pyproject.toml': (bump, in_tool)})
+    tool_bump = pin_move_github(REVISION_PATCH, project_files={'evals/pyproject.toml': (bump, in_tool, in_tool_before)})
     assert not gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=tool_bump)
 
 

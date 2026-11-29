@@ -49,6 +49,7 @@ _VERSION = r'\d[\w.+!-]*'
 _VERSION_FIELD = re.compile(rf'^(\s*version\s*=\s*)(["\'])({_VERSION})\2(\s*,?\s*)$')
 _EXACT_PIN = re.compile(rf'(["\'])([\w.-]+)(\[[\w,.-]*\])?==({_VERSION})\1')
 _REVISION = re.compile(r'^(\s*(?:[A-Z][A-Z0-9_]*_)?REVISION\s*=\s*)(["\'])([0-9a-f]{40})\2(\s*)$')
+_DEPENDENCY_PIN = re.compile(rf'^([\w.-]+(?:\[[\w,.-]*\])?)==({_VERSION})$')
 _PACKAGE_NAME = re.compile(r'^name\s*=\s*"([\w.-]+)"$')
 _TABLE_HEADER = re.compile(r'^\s*\[\[?\s*([^\[\]]+?)\s*\]\]?\s*(?:#.*)?$')
 _HUNK_HEADER = re.compile(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@')
@@ -212,10 +213,44 @@ def _is_whole(patch: str, entry: dict) -> bool:
     return entry.get(FILE_ADDITIONS) == added and entry.get(FILE_DELETIONS) == removed
 
 
-def moves_of(files: list[dict], read_file: Callable[[str], str]) -> Moves | None:
+def _unpinned(requirements: list) -> list:
+    """The requirements with the version of each exact pin left out."""
+    return [_DEPENDENCY_PIN.sub(r'\1==', r) if isinstance(r, str) else r for r in requirements]
+
+
+def _without_moved_values(text: str) -> dict | None:
+    """A parsed `pyproject.toml` without `project.version` and the versions of its exact pins.
+
+    None when the file does not parse, or a dependency field does not have its standard shape.
+    """
+    try:
+        document = tomllib.loads(text)
+        project = {k: v for k, v in document.get(PROJECT_TABLE, {}).items() if k != 'version'}
+        if 'dependencies' in project:
+            project['dependencies'] = _unpinned(project['dependencies'])
+        if 'optional-dependencies' in project:
+            project['optional-dependencies'] = {k: _unpinned(v) for k, v in project['optional-dependencies'].items()}
+        groups = {k: _unpinned(v) for k, v in document.get('dependency-groups', {}).items()}
+    except (tomllib.TOMLDecodeError, AttributeError, TypeError):
+        return None
+    return {**document, PROJECT_TABLE: project, 'dependency-groups': groups}
+
+
+def _only_moves_project_values(head: str, base: str) -> bool:
+    """Whether a `pyproject.toml` changes only `project.version` and the versions of exact pins.
+
+    The diff check reads lines, so it cannot tell a dependency from a pin-shaped value in another
+    field or in a multi-line string. The parsed files can.
+    """
+    head_values = _without_moved_values(head)
+    return head_values is not None and head_values == _without_moved_values(base)
+
+
+def moves_of(files: list[dict], read_file: Callable[[str], str], read_base_file: Callable[[str], str]) -> Moves | None:
     """The values that the files move, or None when a change is more than a moved value.
 
-    `read_file` returns the text of a changed file at the head commit.
+    `read_file` returns the text of a changed file at the head commit, and `read_base_file` its
+    text at the merge base that the patch starts from.
     """
     moves = Moves(set(), set(), set(), set())
     for entry in files:
@@ -224,19 +259,29 @@ def moves_of(files: list[dict], read_file: Callable[[str], str]) -> Moves | None
             return None
         path = str(entry.get(FILE_NAME) or '')
         kind = next((k for k in FileKind if k.value == path.rpartition('/')[2]), FileKind.OTHER)
-        project = _read_project(read_file(path)) if kind is FileKind.PROJECT else None
-        if (kind is FileKind.PROJECT and project is None) or not _add_file(patch, kind, project, moves):
+        project = None
+        if kind is FileKind.PROJECT:
+            head = read_file(path)
+            project = _read_project(head)
+            if project is None or not _only_moves_project_values(head, read_base_file(path)):
+                return None
+        if not _add_file(patch, kind, project, moves):
             return None
     return moves
 
 
-def is_pin_move(files: list[dict], on_guarded_branch: Callable[[str], bool], read_file: Callable[[str], str]) -> bool:
+def is_pin_move(
+    files: list[dict],
+    on_guarded_branch: Callable[[str], bool],
+    read_file: Callable[[str], str],
+    read_base_file: Callable[[str], str],
+) -> bool:
     """Whether `files`, the changed files of one pull request, only move pins.
 
-    `on_guarded_branch` answers whether a revision names a commit on the guarded branch, and
-    `read_file` returns the text of a changed file at the head commit.
+    `on_guarded_branch` answers whether a revision names a commit on the guarded branch. `read_file`
+    returns the text of a changed file at the head commit, and `read_base_file` at the merge base.
     """
-    moves = moves_of(files, read_file)
+    moves = moves_of(files, read_file, read_base_file)
     if moves is None or not (moves.pins or moves.revisions):
         return False
     if not (moves.pins | moves.lock_versions) <= moves.versions:
