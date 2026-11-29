@@ -8,9 +8,11 @@ import sys
 import time
 from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from positronic.drivers.camera import device_open_lock as lock_module
 from positronic.drivers.camera.device_open_lock import _LOCK_FILE_MODE, device_open_lock
 
 # Spawn, not fork: a forked child inherits the parent's open fds, and with them the lock.
@@ -115,7 +117,7 @@ def test_an_existing_lock_file_is_opened_without_o_creat(tmp_path: Path, monkeyp
             flags.append(flag)
         return real_open(path, flag, *args, **kwargs)
 
-    monkeypatch.setattr(os, 'open', recording_open)
+    monkeypatch.setattr(lock_module, 'os', SimpleNamespace(**(vars(os) | {'open': recording_open})))
     with device_open_lock(lock_path):
         pass
 
@@ -145,7 +147,7 @@ def test_the_lock_file_is_readable_before_it_appears(tmp_path: Path, monkeypatch
         modes_when_linked.append(stat.S_IMODE(os.stat(src).st_mode))
         return real_link(src, dst, **kwargs)
 
-    monkeypatch.setattr(os, 'link', recording_link)
+    monkeypatch.setattr(lock_module, 'os', SimpleNamespace(**(vars(os) | {'link': recording_link})))
     previous_umask = os.umask(0o077)
     try:
         with device_open_lock(lock_path):
