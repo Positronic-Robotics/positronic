@@ -929,7 +929,8 @@ class _Brakes:
             self._idle_since = self._clock.now()
 
     def close_if_idle(self, goal: pf.Goal) -> None:
-        """Close the brakes once the idle time passes with the arm at rest.
+        """Close the brakes once the idle time passes with the arm at rest. A close that fails ends the driver's control
+        of the arm.
 
         A streamed setpoint is published and done with, so ``goal`` is the only thing that says the arm is
         still travelling towards it.
@@ -942,7 +943,11 @@ class _Brakes:
         if self._clock.now() - self._idle_since < self._after_idle_s:
             return
         logger.info(f'No command and no move for {self._after_idle_s}s, closing the brakes')
-        self.close()
+        try:
+            self.close()
+        # rules-allow: swallowed-error — the arm streams the failure, and a recover call connects again
+        except Exception as exc:
+            self._arm.lose_control(exc)
 
 
 # The field Desk answers the state of each joint brake in.
