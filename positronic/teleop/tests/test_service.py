@@ -2274,7 +2274,7 @@ def test_the_headset_bridge_sends_the_phase_and_the_control_for_the_phone_page(s
         'chosen': None,
         'tracked': False,
     }
-    # The process of the page reads the state with no import of the service.
+    # A `Phase` here makes the process of the page import the service to unpickle the state.
     assert type(state['phase']) is str
 
 
