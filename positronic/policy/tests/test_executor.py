@@ -287,7 +287,7 @@ def test_charged_wait_is_bounded_by_the_time_still_owed(executors, monkeypatch):
 def _run_server_charged(executors, monkeypatch, *, wall_ns, reports, charge=InferenceCharge.SERVER):
     """Submit a call that takes ``wall_ns`` of wall time and reports each of ``reports`` seconds of server time."""
     wall = [0]
-    monkeypatch.setattr(module.time, 'monotonic_ns', lambda: wall[0])
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic_ns=lambda: wall[0]))
     runtime, now = executors(charge=charge)
 
     def work():
@@ -323,7 +323,7 @@ def test_server_charge_takes_the_wall_time_of_a_call_that_reports_none(executors
 
 def test_server_charge_of_a_call_that_reports_none_includes_its_wait_for_a_worker(executors, monkeypatch):
     wall = [0]
-    monkeypatch.setattr(module.time, 'monotonic_ns', lambda: wall[0])
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic_ns=lambda: wall[0]))
     runtime, now = executors(charge=InferenceCharge.SERVER)
     release = threading.Event()
 
