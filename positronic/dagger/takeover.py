@@ -55,11 +55,6 @@ _QUAT = geom.Rotation.Representation.QUAT
 class EventKind(StrEnum):
     # The driver changed: a press of the helper.
     SWITCH = 'switch'
-    # After a switch, the commands of the driver are over the step limit of an arm, so the rig keeps the commands that
-    # it got last.
-    HOLD = 'hold'
-    # The commands of the driver are within the step limit of each arm, so they pass to the rig again.
-    RESUME = 'resume'
 
 
 class Event(BaseModel):
@@ -124,9 +119,6 @@ class _Presses(BaseModel):
 _PRESS_TO = {HELPER_TAKE_OVER: Driver.TELEOPERATOR, HELPER_HAND_BACK: Driver.POLICY}
 # The commands that move the arm once from where it is.
 _DELTAS = (CartesianDelta, JointDelta)
-# The cause of a ``HOLD`` event.
-STEP_LIMIT = 'step_limit'
-
 _Limit = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
@@ -186,8 +178,8 @@ class _Control:
         # During a hold, the driver whose commands the rig keeps: from a switch until the commands of the new driver
         # are within the step limits
         self._holding: Driver | None = None
-        # The record has the HOLD event of the hold
-        self._hold_recorded = False
+        # The log has the cause of the hold
+        self._hold_logged = False
 
     def observation(self, obs: Mapping[str, Any]) -> dict[str, Any]:
         """The observations that the helper gets beside ``obs``: the ``CONTROL`` observation as plain data, and the
@@ -242,21 +234,15 @@ class _Control:
             (line for arm, limit in self._step_limits.items() if (line := limit.over_limit(arm, commands, obs))), None
         )
 
-    def _update_hold(self, driver: Commands, obs: Mapping[str, Any], outputs: dict[str, Any]) -> None:
-        """End the hold when ``driver``, the commands of the driver, is within the step limits. Put a ``HOLD`` event in
-        ``outputs`` at the first step of a hold that has no other event, and a ``RESUME`` event at its end."""
+    def _update_hold(self, driver: Commands, obs: Mapping[str, Any]) -> None:
+        """End the hold when ``driver``, the commands of the driver, is within the step limits."""
         if self._holding is None:
             return
         if (over := self._over_limit(driver, obs)) is None:
+            logger.info('The commands of the %s pass to the rig', self._driver)
             self._holding = None
-            if self._hold_recorded and CONTROL_EVENT not in outputs:
-                self._event = Event(kind=EventKind.RESUME, to=self._driver)
-                outputs[CONTROL_EVENT] = self._event.encode()
-                logger.info('The commands of the %s pass to the rig', self._driver)
-        elif not self._hold_recorded and CONTROL_EVENT not in outputs:
-            self._hold_recorded = True
-            self._event = Event(kind=EventKind.HOLD, from_=self._holding, to=self._driver, cause=STEP_LIMIT)
-            outputs[CONTROL_EVENT] = self._event.encode()
+        elif not self._hold_logged:
+            self._hold_logged = True
             logger.warning('The rig holds the commands of the %s after the switch: %s', self._holding, over)
 
     def step(
@@ -284,10 +270,10 @@ class _Control:
                     self._holding = self._driver
                 self._driver = _PRESS_TO[press]
                 outputs[CONTROL_EVENT] = self._event.encode()
-                self._hold_recorded = False
+                self._hold_logged = False
             self._presses = presses
         driver = commands if self._driver is Driver.TELEOPERATOR else policy
-        self._update_hold(driver, obs, outputs)
+        self._update_hold(driver, obs)
         # The source whose commands pass to the rig: during a hold, the driver before the switch.
         source = self._holding or self._driver
         values = {CONTROL_SOURCE: str(source), CONTROL_USES: encode_uses(frozenset({source}))}

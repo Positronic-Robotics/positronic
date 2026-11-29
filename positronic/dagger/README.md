@@ -102,10 +102,10 @@ own. On a rig, a person is the teleoperator, and the helper gets no ground truth
   control of each arm goes off.
 - **The step limit.** `Rig.step_limits` gives a `StepLimit` for each arm: the largest distance of a command from the
   measured state of the arm, in joints, position, rotation and grip. After a switch, the rig keeps the commands that
-  it got last while the commands of the new driver are over the step limit of an arm. The record then gets a `hold`
-  event, and `control.source` stays the source whose commands the rig keeps. When the commands come within the limit,
-  the record gets a `resume` event. So at Hand back in round 0 the arms hold, because `RoundZeroPolicy` commands the
-  pose of the start of the episode. The person can take over again. A simulated rig has no step limit.
+  it got last while the commands of the new driver are over the step limit of an arm. During the hold,
+  `control.source` stays the source whose commands the rig keeps, and the log names the cause. So at Hand back in
+  round 0 the arms hold, because `RoundZeroPolicy` commands the pose of the start of the episode. The person can take
+  over again. A simulated rig has no step limit.
 - **Round 0.** `run` calls `Rig.harness` with `takes_over_at_start=True` in round 0, and with `False` after. On a rig,
   the person presses Take over at the start of each episode of round 0, after the episode starts. So the `Rig` of a
   real rig takes this argument and does not use it.

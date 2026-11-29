@@ -23,16 +23,7 @@ from positronic.dagger.keys import (
     SHADOW,
     TELEOPERATOR,
 )
-from positronic.dagger.takeover import (
-    STEP_LIMIT,
-    Event,
-    EventKind,
-    StepLimit,
-    Takeover,
-    decode_uses,
-    encode_uses,
-    helper_commands,
-)
+from positronic.dagger.takeover import Event, EventKind, StepLimit, Takeover, decode_uses, encode_uses, helper_commands
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.roboarm.command import CartesianPosition, JointDelta, JointPosition
@@ -572,15 +563,7 @@ def test_after_hand_back_the_rig_keeps_the_last_commands_until_the_policy_is_wit
     steps = _held_steps({ROBOT_COMMAND: _joints(0.0, 0.0)}, helper, observations)
 
     np.testing.assert_allclose(_commanded(steps), [[0, 0], [1, 1], [1, 1], [1, 1], [1, 1], [0, 0]])
-    assert [None if event is None else event.kind for event in _events(steps)] == [
-        None,
-        EventKind.SWITCH,
-        None,
-        EventKind.SWITCH,
-        EventKind.HOLD,
-        EventKind.RESUME,
-    ]
-    assert _events(steps)[4] == Event(kind=EventKind.HOLD, from_=TELEOPERATOR, to=POLICY, cause=STEP_LIMIT)
+    assert _events(steps)[3] == HAND_BACK
     # The source of the record is the source whose commands pass to the rig
     assert _sources(steps) == [POLICY, TELEOPERATOR, None, None, None, POLICY]
 
@@ -590,7 +573,7 @@ def test_a_take_over_at_the_measured_state_of_the_arm_passes_at_once_with_no_hol
     observations = [{_Q: [0.5, 0.5], GRIP: 0.0}] * 2
     steps = _held_steps({ROBOT_COMMAND: _joints(0.0, 0.0), TARGET_GRIP: 0.0}, helper, observations)
     np.testing.assert_allclose(_commanded(steps)[1], [0.5, 0.5])
-    assert [None if event is None else event.kind for event in _events(steps)] == [None, EventKind.SWITCH]
+    assert _sources(steps) == [POLICY, TELEOPERATOR]
 
 
 def test_a_grip_over_the_step_limit_holds_the_rig_after_a_switch():
