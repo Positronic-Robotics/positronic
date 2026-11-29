@@ -2,11 +2,9 @@ from pathlib import Path
 
 import pytest
 
-from positronic.dagger import META_RECORD_UID, META_ROUND, write_training_data
-from positronic.dataset.episode import META_UID
-from positronic.dataset.local_dataset import DiskEpisodeWriter, LocalDataset
-from positronic.policy.dagger import DaggerDataset
-from positronic.policy.tests.test_dagger import (
+from positronic.dagger import DAGGER_ROUND, RECORD_UID, write_training_data
+from positronic.dagger.reader import DaggerDataset
+from positronic.dagger.tests.test_reader import (
     ARM,
     GRIP,
     OBSERVATIONS,
@@ -20,6 +18,8 @@ from positronic.policy.tests.test_dagger import (
     _teleoperator,
     _values,
 )
+from positronic.dataset.episode import META_UID
+from positronic.dataset.local_dataset import DiskEpisodeWriter, LocalDataset
 
 LABELS = [ARM, GRIP]
 
@@ -45,7 +45,7 @@ def test_the_training_data_of_round_2_holds_the_teleoperator_steps_of_each_round
     write_training_data(data, tmp_path / 'training')
 
     written = LocalDataset(tmp_path / 'training')
-    assert [(episode.meta[META_ROUND], episode.meta[META_RECORD_UID]) for episode in written] == list(enumerate(uids))
+    assert [(episode[DAGGER_ROUND], episode[RECORD_UID]) for episode in written] == list(enumerate(uids))
     assert [_steps(episode[STATE]) for episode in written] == [[1, 2], [1, 2], [2]]
     assert [_steps(episode[ARM]) for episode in written] == [[1, 2], [1, 2], [2]]
     assert [_values(episode[ARM]) for episode in written] == [[11.0, 12.0], [11.0, 12.0], [12.0]]

@@ -1,5 +1,5 @@
 """The teleoperator at the rig, the helper of a run: a policy whose elements carry the commands and the press fields
-of its console (``positronic.policy.takeover``)::
+of its console (``positronic.dagger.takeover``)::
 
     {'robot_command': CartesianPosition(...), 'take_over': 1_200_000_000, 'hand_back': None}
 
@@ -12,9 +12,10 @@ from collections.abc import Mapping
 from typing import Any
 
 import pimm
+from positronic.dagger.keys import TELEOPERATOR
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
 from positronic.policy.base import Policy, PolicyRun, Runtime, Step
-from positronic.policy.keys import LICENSE, TELEOPERATOR, TYPE
+from positronic.policy.keys import LICENSE, TYPE
 
 
 class Teleoperator(Policy):

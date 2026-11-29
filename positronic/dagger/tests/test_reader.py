@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -7,15 +8,16 @@ from eval_vocabulary.timeline import recording_timeline
 
 from pimm import Time
 from positronic import keys
+from positronic.dagger.keys import CONTROL_SOURCE, CONTROL_USES, POLICY, SHADOW, TELEOPERATOR
+from positronic.dagger.license import SOURCE_META, LicenseRule
+from positronic.dagger.reader import DaggerDataset, teleoperator_runs
+from positronic.dagger.takeover import encode_uses
 from positronic.dataset import transforms
 from positronic.dataset.episode import META_UID
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
 from positronic.eval import keys as eval_keys
-from positronic.policy.dagger import DaggerDataset, teleoperator_runs
-from positronic.policy.keys import CONTROL_SOURCE, LICENSE, POLICY_SOURCE, SHADOW, SOURCES, TELEOPERATOR
-from positronic.policy.license import LicenseRule
-from positronic.policy.record import RecordSamples, StepRecord
+from positronic.policy.keys import LICENSE
 
 ARM = keys.ROBOT_COMMAND
 GRIP = keys.TARGET_GRIP
@@ -24,7 +26,6 @@ STATE = keys.JOINTS
 OBSERVATIONS = [keys.ROBOT_STATE]
 # Signals of the record that are not observations of the rig: the ground truth of the simulator.
 GROUND_TRUTH = ['sim_state', 'gt_state.objects.cube.pose']
-POLICY = POLICY_SOURCE
 VLA = 'vla'
 SHADOW_ARM = f'{SHADOW}.{POLICY}.{ARM}'
 PERIOD_NS = 20_000_000
@@ -32,7 +33,7 @@ TASK = keys.TASK
 ALLOWED = 'apache-2.0'
 RULE = LicenseRule({ALLOWED})
 # The licenses of the policy and the teleoperator, which the rule allows.
-LICENSED = {f'{SOURCES}.{POLICY}.{LICENSE}': ALLOWED, f'{SOURCES}.{TELEOPERATOR}.{LICENSE}': ALLOWED}
+LICENSED = {f'{SOURCE_META[POLICY]}.{LICENSE}': ALLOWED, f'{SOURCE_META[TELEOPERATOR]}.{LICENSE}': ALLOWED}
 
 
 def _at(ns: int, step: int) -> Time:
@@ -41,17 +42,25 @@ def _at(ns: int, step: int) -> Time:
     return Time(**{HARNESS_WORLD: ns, HARNESS_WALL: ns + 7 + step, HARNESS_STEP: step})
 
 
-def _policy() -> StepRecord:
-    return StepRecord(POLICY, frozenset({POLICY}))
+@dataclass(frozen=True)
+class _Step:
+    """A step of a record: the source that drives, and each source whose shadow action the step records."""
+
+    source: str
+    shadow: tuple[str, ...] = ()
 
 
-def _teleoperator(shadow: tuple[str, ...] = (POLICY,)) -> StepRecord:
-    return StepRecord(TELEOPERATOR, frozenset({TELEOPERATOR}), shadow={name: {ARM: 0.0} for name in shadow})
+def _policy() -> _Step:
+    return _Step(POLICY)
+
+
+def _teleoperator(shadow: tuple[str, ...] = (POLICY,)) -> _Step:
+    return _Step(TELEOPERATOR, shadow)
 
 
 def _record(
     tmp_path,
-    steps: list[StepRecord],
+    steps: list[_Step],
     *,
     grip_missing_at: int | None = None,
     rig: bool = False,
@@ -59,17 +68,17 @@ def _record(
     static: Mapping[str, Any] = LICENSED,
     instructions: Mapping[int, str] | None = None,
 ):
-    """The record with ``steps`` and the static items ``static``, as the harness writes it, added to the dataset at
-    ``tmp_path``. Step ``i`` is at ``(i + 1) * PERIOD_NS``. Its observation and ground truth are ``[i]``, its command
-    is ``[10 + i]`` with the grip ``i``, and each of its shadow actions is ``[20 + i]``. Step ``grip_missing_at`` sends
-    no grip. Step ``repeated_at`` is at the time of the step before it. Step ``i`` in ``instructions`` records its
-    instruction.
+    """The record with ``steps`` and the static items ``static``, as the harness writes it from the outputs of a
+    ``Takeover``, added to the dataset at ``tmp_path``. Step ``i`` is at ``(i + 1) * PERIOD_NS``. Its observation and
+    ground truth are ``[i]``, its command is ``[10 + i]`` with the grip ``i``, and each of its shadow actions is
+    ``[20 + i]``. Step ``grip_missing_at`` sends no grip. Step ``repeated_at`` is at the time of the step before it.
+    Step ``i`` in ``instructions`` records its instruction.
 
     On the virtual clock, each sample of a step has the time of the step. On a ``rig``, the harness reads the
     observation between the step before and the step, and the control record, the command and the grip have later
     times in that order."""
-    samples = RecordSamples({ARM: None})
     read, command, grip = (-PERIOD_NS // 2, 1_000, 2_000) if rig else (0, 0, 0)
+    control: dict[str, str] = {}
     with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
         for name, value in {TASK: 'lift the cube', **static}.items():
             episode.set_static(name, value)
@@ -79,10 +88,13 @@ def _record(
                 episode.append(name, np.array([float(i)]), _at(ns + read, i))
             if instructions is not None and i in instructions:
                 episode.append(eval_keys.INSTRUCTION, instructions[i], _at(ns + read, i))
-            shadow = {name: {ARM: np.array([20.0 + i])} for name in step.shadow}
-            recorded = StepRecord(step.source, step.uses, events=step.events, shadow=shadow)
-            for signal, value, time in samples.of(recorded, _at(ns, i)):
-                episode.append(signal, value, time)
+            values = {CONTROL_SOURCE: step.source, CONTROL_USES: encode_uses(frozenset({step.source}))}
+            for signal, value in values.items():
+                if control.get(signal) != value:
+                    episode.append(signal, value, _at(ns, i))
+                    control[signal] = value
+            for name in step.shadow:
+                episode.append(f'{SHADOW}.{name}.{ARM}', np.array([20.0 + i]), _at(ns, i))
             episode.append(ARM, np.array([10.0 + i]), _at(ns + command, i))
             if i != grip_missing_at:
                 episode.append(GRIP, float(i), _at(ns + grip, i))
@@ -281,7 +293,7 @@ def test_the_dagger_dataset_skips_each_record_that_the_license_rule_drops_and_co
     _record(
         records,
         [_policy(), _teleoperator(), _teleoperator()],
-        static={**LICENSED, f'{SOURCES}.{POLICY}.{LICENSE}': 'gpl-3.0'},
+        static={**LICENSED, f'{SOURCE_META[POLICY]}.{LICENSE}': 'gpl-3.0'},
     )
     _record(records, [_teleoperator(), _teleoperator(), _teleoperator()], static={})
     _record(records, [_teleoperator(), _teleoperator(shadow=())])

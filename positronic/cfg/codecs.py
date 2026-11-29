@@ -81,9 +81,12 @@ eepose_joints_obs = eepose_grip_joints_obs.override(
 # action, and the exterior camera and the wrist camera of each arm.
 bimanual_eepose_obs = eepose_grip_obs.override(
     state_features={
-        keys.arm_key(key, arm): width
+        name: width
         for arm in keys.BIMANUAL_ARMS
-        for key, width in {keys.EE_POSE: 7, keys.GRIP: 1}.items()
+        for name, width in (
+            (f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}', 7),
+            (keys.arm_channel(keys.GRIP, arm), 1),
+        )
     },
     image_mappings={
         'observation.images.exterior': keys.EXTERIOR_IMAGE,
@@ -123,7 +126,16 @@ def compose_data(
     """
     result = obs & action
     if ee_frame is not None:
-        result = ChangeEEFrame(ee_frame, keys.frame_keys(arms)) | result
+        moved = tuple(
+            name
+            for arm in arms
+            for name in (
+                f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}',
+                f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}',
+                keys.arm_channel(keys.ROBOT_COMMAND, arm),
+            )
+        )
+        result = ChangeEEFrame(ee_frame, moved) | result
     if flip_grip:
         # ``FlipGrip()`` publishes wire version 1, which one-arm clients read.
         named = tuple(arm for arm in arms if arm is not None)

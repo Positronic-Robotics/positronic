@@ -173,7 +173,7 @@ QUAT = geom.Rotation.Representation.QUAT
 def _two_arm_observation(sample: int, grips: dict[str, float] | None = None) -> dict:
     grips = grips or {arm: records.arm_grip(arm, sample) for arm in keys.BIMANUAL_ARMS}
     return {
-        **{keys.arm_key(keys.EE_POSE, arm): records.arm_pose(arm, sample) for arm in keys.BIMANUAL_ARMS},
+        **{records.pose_key(arm): records.arm_pose(arm, sample) for arm in keys.BIMANUAL_ARMS},
         **{keys.arm_channel(keys.GRIP, arm): grip for arm, grip in grips.items()},
         **dict.fromkeys(records.TWO_ARM_CAMERAS, records.IMAGE),
         keys.TASK: records.TASK,
@@ -219,8 +219,8 @@ def test_the_two_arm_pipeline_states_the_frame_of_the_poses_of_each_arm():
     meta = _pipeline('ee_bimanual').override(ee_frame=codecs.gripper_frame).instantiate().meta()
     frames = parse_ee_frames(meta[roboarm_keys.EE_FRAMES])
     for arm in keys.BIMANUAL_ARMS:
-        assert frames[keys.arm_key(keys.EE_POSE, arm)].site == GRIPPER_SITE
-        assert frames[keys.arm_key(keys.TARGET_EE_POSE, arm)].site == GRIPPER_SITE
+        assert frames[records.pose_key(arm)].site == GRIPPER_SITE
+        assert frames[records.command_pose_key(arm)].site == GRIPPER_SITE
 
 
 def test_the_two_arm_pipeline_flips_the_grip_of_each_arm():

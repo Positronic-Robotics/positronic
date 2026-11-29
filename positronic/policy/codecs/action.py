@@ -352,7 +352,7 @@ class BimanualCartesianAction(CommandsPathCodec):
     def _encode_episode(self, episode: Episode) -> Signal[np.ndarray]:
         parts = []
         for arm in keys.BIMANUAL_ARMS:
-            parts.append(episode[keys.arm_key(keys.TARGET_EE_POSE, arm)])
+            parts.append(episode[f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}'])
             parts.append(episode[keys.arm_channel(keys.TARGET_GRIP, arm)])
         timeline = recording_timeline(tuple(name for part in parts for name in part.timelines))
         return transforms.concat(*parts, dtype=np.float32, timelines=(timeline,))

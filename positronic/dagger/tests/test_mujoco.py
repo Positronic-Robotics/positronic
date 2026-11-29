@@ -1,34 +1,38 @@
 import numpy as np
 import pytest
-from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT
+from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_SIGNAL
 
+import pimm
 from positronic import geom, keys
-from positronic.cfg.simulator import lift_cube_loaders
-from positronic.dagger.mujoco import MujocoRig
+from positronic.cfg.dagger import lift_cube_loaders
+from positronic.dagger.expert import object_key
+from positronic.dagger.keys import CONTROL_SOURCE, POLICY, SHADOW, TELEOPERATOR
+from positronic.dagger.license import SOURCE_META
+from positronic.dagger.lift_cube import CUBE, CUBE_HALF, CUBE_NAME, CUBE_POSE, FRAMES, TABLE_TOP, LiftCubeExpert
+from positronic.dagger.mujoco import GroundTruthSim, MujocoRig
 from positronic.dagger.rounds import RoundZeroPolicy
+from positronic.dagger.takeover import Takeover
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.drivers.roboarm.models import ee_frames_entry
 from positronic.eval import Task
 from positronic.eval import keys as eval_keys
-from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyRun, Runtime, Step
 from positronic.policy.harness import Rollout
-from positronic.simulator.expert import object_key
-from positronic.simulator.mujoco.expert import FRAMES, LiftCubeExpert
-from positronic.simulator.mujoco.lift_cube import CUBE_NAME
+from positronic.policy.keys import LICENSE, TYPE
+from positronic.simulator.mujoco.transforms import SetBodyPosition
+from positronic.tests.testing_coutils import drive_scheduler
 from positronic.utils import package_assets_path
 
 MODEL = package_assets_path('assets/mujoco/franka_table.xml')
 RISE = 0.01  # m
-_TELEOPERATOR_META = f'{policy_keys.SOURCES}.{policy_keys.TELEOPERATOR}'
 
 
 class _Rises(Policy):
     """A policy that commands the measured pose ``RISE`` higher, with the measured grip, as the stub model does."""
 
     def meta(self):
-        return {policy_keys.TYPE: 'rises', policy_keys.LICENSE: 'test', **ee_frames_entry(FRAMES)}
+        return {TYPE: 'rises', LICENSE: 'test', **ee_frames_entry(FRAMES)}
 
     def run(self, runtime: Runtime) -> PolicyRun:
         obs = yield
@@ -44,7 +48,7 @@ def _collect(tmp_path, rig: MujocoRig, policy: Policy, *, takes_over_at_start: b
         'lift the cube', timeout_sec, prepare_args={eval_keys.SCENE: {eval_keys.SEED: 0}}, charge_inference_time=False
     )
     with rig.harness(takes_over_at_start=takes_over_at_start) as (perform, expert):
-        answer = perform(Rollout(task, policy, LocalDatasetWriter(tmp_path), expert))
+        answer = perform(Rollout(task, Takeover(policy, expert, rig.commands), LocalDatasetWriter(tmp_path)))
     [record] = LocalDataset(tmp_path)
     return answer, record
 
@@ -66,17 +70,32 @@ def test_in_round_0_the_expert_takes_over_at_its_second_element_and_lifts_the_cu
     )
 
     assert answer == {eval_keys.SUCCESS: True, eval_keys.TERMINATED: True}
-    assert list(record[policy_keys.CONTROL_SOURCE].values()) == [policy_keys.POLICY_SOURCE, policy_keys.TELEOPERATOR]
-    assert record[f'{_TELEOPERATOR_META}.{policy_keys.TYPE}'] == LiftCubeExpert.WIRE_NAME
-    assert record[f'{_TELEOPERATOR_META}.{policy_keys.LICENSE}'] == 'test'
-    assert any(record[object_key(CUBE_NAME, GT_STATE_GRIPPER_CONTACT)].values())
+    assert list(record[CONTROL_SOURCE].values()) == [POLICY, TELEOPERATOR]
+    assert record[f'{SOURCE_META[TELEOPERATOR]}.{TYPE}'] == LiftCubeExpert.WIRE_NAME
+    assert record[f'{SOURCE_META[TELEOPERATOR]}.{LICENSE}'] == 'test'
+    assert any(record[GT_STATE_SIGNAL + object_key(CUBE_NAME, GT_STATE_GRIPPER_CONTACT)].values())
 
 
 @pytest.mark.timeout(120.0)
 def test_the_expert_takes_over_from_a_policy_that_leaves_its_path_and_hands_back(tmp_path, rig):
     _, record = _collect(tmp_path, rig, _Rises(), takes_over_at_start=False, timeout_sec=6.0)
 
-    sources = list(record[policy_keys.CONTROL_SOURCE].values())
-    assert sources.count(policy_keys.TELEOPERATOR) >= 2
-    assert sources.count(policy_keys.POLICY_SOURCE) >= 2
-    assert len(record[f'{policy_keys.SHADOW}.{policy_keys.POLICY_SOURCE}.{keys.TARGET_EE_POSE}']) > 0
+    sources = list(record[CONTROL_SOURCE].values())
+    assert sources.count(TELEOPERATOR) >= 2
+    assert sources.count(POLICY) >= 2
+    assert len(record[f'{SHADOW}.{POLICY}.{keys.TARGET_EE_POSE}']) > 0
+
+
+def test_the_ground_truth_gives_the_pose_of_each_named_object_and_whether_a_finger_touches_it():
+    at = (0.5, 0.1, TABLE_TOP + CUBE_HALF)
+    loaders = (CUBE, SetBodyPosition(body_name=CUBE.body_name, position=at))
+    sim = GroundTruthSim(MODEL, loaders, objects={CUBE_NAME: CUBE.body_name}, gt_state_fps=50.0)
+
+    with pimm.World(virtual_time=True) as world:
+        truth = world.pair(sim.gt_state)
+        scheduler = world.start([sim])
+        drive_scheduler(scheduler, steps=int(0.1 / sim.model.opt.timestep) + 10)
+        value = truth.value
+
+    np.testing.assert_allclose(value[CUBE_POSE], [*at, 1.0, 0.0, 0.0, 0.0], atol=1e-3)
+    assert value[object_key(CUBE_NAME, GT_STATE_GRIPPER_CONTACT)] is False

@@ -1,6 +1,6 @@
 import pimm
+from positronic.dagger.lift_cube import CUBE_HALF, CUBE_POSE, LIFT_HEIGHT, TABLE_TOP, LiftCubeDone
 from positronic.eval import keys as eval_keys
-from positronic.simulator.mujoco.lift_cube import CUBE_HALF, CUBE_POSE, LIFT_HEIGHT, TABLE_TOP, LiftCubeDone
 from positronic.tests.testing_coutils import drive_scheduler
 
 UP = TABLE_TOP + CUBE_HALF + LIFT_HEIGHT

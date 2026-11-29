@@ -268,9 +268,6 @@ Aborting: `abort()` stops recording, asks each underlying `Signal` writer to abo
     - `python: str` – interpreter version.
     - `platform: str` – platform string.
     - `git: {commit, branch, dirty}` – present if a Git repo is detected.
-  - `path: str` – the `Episode` directory, set again on each read.
-  - `size_mb: float` – the size of the `Episode` directory, computed on read.
-  - The items that the caller gives in `LocalDatasetWriter.new_episode(meta=...)`: the `uid` and the `created_ts_ns` of a copied recording, or other facts about the episode, for example the record that a derived episode comes from. The keys `schema_version`, `writer`, `path`, `size_mb` and `duration_ns` fail the write.
 
 Signal schemas (dtype, shape, etc.) are not duplicated here; they reside in the `Signal` files themselves (e.g., Parquet/Arrow metadata or frame index files).
 

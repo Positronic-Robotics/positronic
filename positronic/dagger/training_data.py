@@ -3,14 +3,14 @@ import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
+from positronic.dagger.reader import DaggerDataset
 from positronic.dataset.episode import META_UID
 from positronic.dataset.local_dataset import LocalDatasetWriter
-from positronic.policy.dagger import DaggerDataset
 
-# The DAgger round of the record that a training episode comes from, in the meta of the episode.
-META_ROUND = 'dagger_round'
-# The uid of the record that a training episode comes from, in the meta of the episode.
-META_RECORD_UID = 'record_uid'
+# The DAgger round of the record that a training episode comes from, a static item of the episode.
+DAGGER_ROUND = 'dagger_round'
+# The uid of the record that a training episode comes from, a static item of the episode.
+RECORD_UID = 'record_uid'
 
 
 def write_training_data(rounds: Sequence[DaggerDataset], output: Path) -> None:
@@ -26,8 +26,9 @@ def write_training_data(rounds: Sequence[DaggerDataset], output: Path) -> None:
         with LocalDatasetWriter(partial) as dataset:
             for index, run in runs:
                 episode = run.episode
-                meta = {META_ROUND: index, META_RECORD_UID: episode.meta[META_UID]}
-                with dataset.new_episode(meta=meta) as written:
+                with dataset.new_episode() as written:
+                    written.set_static(DAGGER_ROUND, index)
+                    written.set_static(RECORD_UID, episode.meta[META_UID])
                     for name, value in episode.static.items():
                         written.set_static(name, value)
                     for name, signal in episode.signals.items():

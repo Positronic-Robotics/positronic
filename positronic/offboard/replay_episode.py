@@ -37,7 +37,6 @@ from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import EEFrame
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy
-from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, PolicyRun, QueueFull, Step
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.harness import (
@@ -150,7 +149,7 @@ class _Recording:
             self.say(time_ns, f'the policy ended the run: {policy_end(end)}')
             return None
         assert step is not None, 'a policy must yield a Step for each observation'
-        refuse_unstated_pose_commands(step.commands, rig.stated_poses, policy_keys.POLICY_SOURCE)
+        refuse_unstated_pose_commands(step.commands, rig.stated_poses)
         if step.commands:
             for name, value in step.commands.items():
                 self.say(time_ns, f'{name} = {value}' if name in rig.channels else f'{name} = {value}  {NOT_RECORDED}')

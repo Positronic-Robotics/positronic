@@ -31,16 +31,19 @@ from positronic_wire.wire import SESSION_PATH, HostPortAddress
 
 import pimm
 from positronic import keys
+from positronic.dagger.keys import NO_LICENSE
+from positronic.dagger.license import LicenseRule
+from positronic.dagger.reader import DaggerDataset
+from positronic.dagger.takeover import Takeover
 from positronic.dagger.training_data import write_training_data
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
+from positronic.dataset.serializers import Serializer
 from positronic.drivers.roboarm.command import JointPosition
 from positronic.eval import Task
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Commands, Obs, Policy, PolicyRun, Runtime, Step
-from positronic.policy.dagger import DaggerDataset
 from positronic.policy.harness import Harness, Rollout
-from positronic.policy.keys import LICENSE, NO_LICENSE, TYPE
-from positronic.policy.license import LicenseRule
+from positronic.policy.keys import LICENSE, TYPE
 from positronic.policy.remote import RemotePolicy
 from positronic.simulator.env_server.launcher import serve_subprocess
 
@@ -99,8 +102,8 @@ class Rig(ABC):
 
     @property
     @abstractmethod
-    def commands(self) -> Collection[str]:
-        """The command channels of the rig."""
+    def commands(self) -> Mapping[str, Serializer | None]:
+        """The serializer of each command channel of the rig."""
 
     @abstractmethod
     def harness(
@@ -210,7 +213,8 @@ def _collect(
     with rig.harness(takes_over_at_start=takes_over_at_start) as (perform, teleoperator):
         _check_license(license_rule, 'the teleoperator', teleoperator.meta().get(LICENSE, NO_LICENSE))
         writer = LocalDatasetWriter(records)
-        return [perform(Rollout(task, policy, writer, teleoperator)) for task in tasks]
+        takeover = Takeover(policy, teleoperator, rig.commands)
+        return [perform(Rollout(task, takeover, writer)) for task in tasks]
 
 
 def _check_license(rule: LicenseRule, source: str, license: str) -> None:

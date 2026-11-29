@@ -1,9 +1,9 @@
 """The scripted expert of RoboLab's ``BananaInBowlTask``: the helper of a run. It puts the banana in the bowl with one
 arm of the two-arm YAM.
 
-The expert reads the pose and the grip of each arm, and the ground truth of the scene under ``GROUND_TRUTH``, as the
-RoboLab env server sends it. It sends a pose at ``GRIPPER_SITE`` and a grip on the channels of each arm. At each step it
-picks its sub-goal from the state. So it can take over at any pose and grip.
+The expert observes the pose and the grip of each arm. It reads the ground truth of the scene through a receiver of its
+own, as the RoboLab env server sends it. It sends a pose at ``GRIPPER_SITE`` and a grip on the channels of each arm. At
+each step it picks its sub-goal from the state. So it can take over at any pose and grip.
 
 Each element also carries the press fields of a console. With ``takes_over_at_start``, the expert presses Take over at
 its second element and drives to the end of the episode, as in round 0 of DAgger. Else it presses Take over when the
@@ -11,11 +11,11 @@ source that drives leaves its path, drives to its next sub-goal, and presses Han
 before the grip holds the banana, so that a correction before the grasp holds the descent too::
 
     expert = BananaInBowlExpert.for_yam(
-        '...', grip_point=grip_point, reach=reach, rest_yaw=rest_yaw, wrist_turn=wrist_turn, park=park
+        '...', truth, grip_point=grip_point, reach=reach, rest_yaw=rest_yaw, wrist_turn=wrist_turn, park=park
     )
-    rollout = Rollout(task, policy, writer, expert)
+    rollout = Rollout(task, Takeover(policy, expert, serializers), writer)
 
-``positronic.cfg.dagger.yam_banana_in_bowl_expert`` gives the statics of the YAM.
+``positronic.cfg.dagger.banana_in_bowl_expert`` gives the statics of the YAM.
 """
 
 from collections.abc import Mapping
@@ -25,12 +25,9 @@ from typing import Any, Self
 
 import numpy as np
 
+import pimm
 from positronic import geom, keys
-from positronic.drivers.roboarm.models import ee_frames_entry
-from positronic.policy.base import Obs, Policy, PolicyRun, Runtime, Step
-from positronic.policy.keys import CONTROL, LICENSE, TELEOPERATOR, TYPE
-from positronic.policy.takeover import ControlObservation
-from positronic.simulator.expert import (
+from positronic.dagger.expert import (
     DOWN,
     ArmStatics,
     Command,
@@ -38,16 +35,21 @@ from positronic.simulator.expert import (
     IdleArm,
     apart,
     arm_commands,
-    check_truth,
     down,
     frames,
     grip,
     grip_pose,
     object_pose,
+    read_truth,
     touched,
     wrap,
     yaw,
 )
+from positronic.dagger.keys import CONTROL, TELEOPERATOR
+from positronic.dagger.takeover import ControlObservation
+from positronic.drivers.roboarm.models import ee_frames_entry
+from positronic.policy.base import Obs, Policy, PolicyRun, Runtime, Step
+from positronic.policy.keys import LICENSE, TYPE
 from positronic.simulator.robolab import keys as robolab_keys
 from positronic.simulator.robolab import yam_spec
 
@@ -350,7 +352,8 @@ class BananaInBowl:
 
 class BananaInBowlExpert(Policy):
     """The scripted expert of ``BananaInBowlTask``, a helper. ``arms`` gives the statics of each arm as its channels
-    name it. ``takes_over_at_start`` says that the expert takes over at once and never hands back.
+    name it. ``truth`` gets the ground truth of the env server. ``takes_over_at_start`` says that the expert takes over
+    at once and never hands back.
 
     At the first step it picks the arm that holds the banana, or else the arm whose mount is nearer the banana. It
     moves the grip point of each other arm to its park position, with the grip open.
@@ -358,15 +361,24 @@ class BananaInBowlExpert(Policy):
 
     WIRE_NAME = 'robolab_banana_in_bowl_expert'
 
-    def __init__(self, arms: Mapping[str, ReachStatics], license: str, *, takes_over_at_start: bool = False):
+    def __init__(
+        self,
+        arms: Mapping[str, ReachStatics],
+        license: str,
+        truth: pimm.SignalReceiver[Mapping[str, Any]],
+        *,
+        takes_over_at_start: bool = False,
+    ):
         self._arms = dict(arms)
         self._license = license
+        self._truth = truth
         self._takes_over_at_start = takes_over_at_start
 
     @classmethod
     def for_yam(
         cls,
         license: str,
+        truth: pimm.SignalReceiver[Mapping[str, Any]],
         *,
         grip_point: geom.Transform3D,
         reach: float,
@@ -390,7 +402,7 @@ class BananaInBowlExpert(Policy):
             )
             for side in keys.BIMANUAL_ARMS
         }
-        return cls(arms, license, takes_over_at_start=takes_over_at_start)
+        return cls(arms, license, truth, takes_over_at_start=takes_over_at_start)
 
     @property
     def arms(self) -> Mapping[str, ReachStatics]:
@@ -407,31 +419,31 @@ class BananaInBowlExpert(Policy):
         side = np.sign(self._arms[arm].mount[1] - banana[1])
         return bool((self._grip_pose(obs, arm).translation[1] - banana[1]) * side >= CLEAR_M)
 
-    def _pick_arm(self, obs: Obs) -> str:
-        banana = object_pose(obs, BANANA)
+    def _pick_arm(self, obs: Obs, truth: Mapping[str, Any]) -> str:
+        banana = object_pose(truth, BANANA)
         for arm in self._arms:
-            if _holds(self._grip_pose(obs, arm), grip(obs, arm), banana, touched(obs, BANANA)):
+            if _holds(self._grip_pose(obs, arm), grip(obs, arm), banana, touched(truth, BANANA)):
                 return arm
         return min(self._arms, key=lambda arm: float(np.linalg.norm(self._arms[arm].mount[:2] - banana[:2])))
 
     def run(self, runtime: Runtime) -> PolicyRun:
         obs = yield
-        check_truth(obs, BANANA)
-        arm = self._pick_arm(obs)
+        arm = self._pick_arm(obs, read_truth(self._truth, BANANA))
         statics = self._arms[arm]
         task = BananaInBowl(self._grip_pose(obs, arm), statics, runtime.time_ns)
         idle = [IdleArm(other, self._arms[other], obs, runtime.time_ns) for other in self._arms if other != arm]
         console = Console(RANK, self._takes_over_at_start, hand_back_from=Phase.LIFT)
         while True:
             now, control = runtime.time_ns, ControlObservation.model_validate(obs[CONTROL])
+            truth = read_truth(self._truth, BANANA)
             drives = control.source == TELEOPERATOR
             commands = {}
             for each in idle:
                 commands.update(each.commands(obs, now, drives))
-            banana, bowl = (object_pose(obs, name) for name in (BANANA, BOWL))
+            banana, bowl = (object_pose(truth, name) for name in (BANANA, BOWL))
             clear = all(self._clear(obs, other, banana) for other in self._arms if other != arm)
             here = self._grip_pose(obs, arm)
-            contact = touched(obs, BANANA)
+            contact = touched(truth, BANANA)
             pose, closed = task.command(here, grip(obs, arm), banana, bowl, contact, clear, now, drives)
             commands.update(arm_commands(pose, closed, arm, statics.grip_point))
             assert task.phase is not None, 'a command picks a phase'

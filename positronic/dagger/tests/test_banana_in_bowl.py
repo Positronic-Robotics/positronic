@@ -1,34 +1,26 @@
-import inspect
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
 import numpy as np
 import pytest
-from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_POSE, GT_STATE_SIGNAL
+from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_POSE
 
+import pimm
 from positronic import geom, keys
+from positronic.dagger import banana_in_bowl as expert
+from positronic.dagger.banana_in_bowl import BANANA, BOWL, BananaInBowl, Phase, ReachStatics
+from positronic.dagger.expert import DOWN, object_key, wrap, yaw
+from positronic.dagger.keys import CONTROL, HELPER_FIELDS, HELPER_HAND_BACK, HELPER_TAKE_OVER, POLICY, TELEOPERATOR
+from positronic.dagger.takeover import ControlObservation
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.drivers.roboarm.models import GRIPPER_SITE, parse_ee_frames
 from positronic.policy.base import Obs
 from positronic.policy.executor import Executor
-from positronic.policy.keys import (
-    CONTROL,
-    GROUND_TRUTH,
-    HELPER_FIELDS,
-    HELPER_HAND_BACK,
-    HELPER_TAKE_OVER,
-    LICENSE,
-    POLICY_SOURCE,
-    TELEOPERATOR,
-    TYPE,
-)
-from positronic.policy.takeover import ControlObservation
-from positronic.simulator.expert import DOWN, object_key, wrap, yaw
-from positronic.simulator.robolab import expert, yam_spec
+from positronic.policy.keys import LICENSE, TYPE
 from positronic.simulator.robolab import keys as robolab_keys
-from positronic.simulator.robolab.expert import BANANA, BOWL, Phase, ReachStatics
+from positronic.simulator.robolab import yam_spec
 
 LEFT, RIGHT = keys.BIMANUAL_ARMS
 # The two arms of a YAM in the rig's world frame, whose grip point is off ``GRIPPER_SITE``, with a wrist that has no
@@ -51,13 +43,26 @@ _PERIOD_NS = 66_666_667
 _HELD_GRIP = 0.6
 
 
+class _Truth(pimm.SignalReceiver[Mapping[str, Any]]):
+    """The receiver of the ground truth of an expert, which a test sets before each step."""
+
+    def __init__(self):
+        self.message: pimm.Message[Mapping[str, Any]] | None = None
+
+    def read(self) -> pimm.Message[Mapping[str, Any]] | None:
+        return self.message
+
+    def put(self, data: Mapping[str, Any]) -> None:
+        self.message = pimm.Message(data)
+
+
 def _control(source: str = TELEOPERATOR) -> dict:
     """The ``CONTROL`` observation of a step where ``source`` drives."""
     return ControlObservation(source=source, event=None).model_dump(mode='json')
 
 
 def _truth(banana: np.ndarray, bowl: np.ndarray, contact: bool) -> dict:
-    """The ``GROUND_TRUTH`` observation of a scene with ``banana`` and ``bowl``, as the harness gives it."""
+    """The ground truth of a scene with ``banana`` and ``bowl``, as the ``gt_state`` signal of the sim sends it."""
     return {
         object_key(BANANA, GT_STATE_POSE): banana.astype(np.float32),
         object_key(BOWL, GT_STATE_POSE): bowl.astype(np.float32),
@@ -81,56 +86,57 @@ def _down_at(position, turn: float = 0.0) -> geom.Transform3D:
 
 
 _PARKED = _down_at(_ARMS[LEFT].mount + _PARK)
+_RIGHT_PARKED = _down_at(_ARMS[RIGHT].mount + _PARK)
 
 
 def _obs(
     right: geom.Transform3D,
     grip: float = 0.0,
-    banana: np.ndarray = _BANANA,
-    contact: bool = False,
     left: geom.Transform3D = _PARKED,
     left_grip: float = 0.0,
-    bowl: np.ndarray = _BOWL,
     source: str = TELEOPERATOR,
 ) -> Obs:
-    return {
-        **_arm(RIGHT, right, grip),
-        **_arm(LEFT, left, left_grip),
-        GROUND_TRUTH: _truth(banana, bowl, contact),
-        CONTROL: _control(source),
-    }
+    return {**_arm(RIGHT, right, grip), **_arm(LEFT, left, left_grip), CONTROL: _control(source)}
 
 
 class _Run:
-    """An expert that a test feeds one observation per control step of RoboLab."""
+    """An expert that a test feeds one observation and one ground truth per control step of RoboLab."""
 
     def __init__(self, takes_over_at_start: bool = False):
         self.time_ns = 0
+        self.truth = _Truth()
         self.runtime = Executor(lambda: self.time_ns, simulated=True, charge_inference_time=False)
-        policy = expert.BananaInBowlExpert(_ARMS, license='test', takes_over_at_start=takes_over_at_start)
+        policy = expert.BananaInBowlExpert(_ARMS, 'test', self.truth, takes_over_at_start=takes_over_at_start)
         self.run = self.runtime.start(policy)
+        self.started = False
 
     def element(self, obs: Obs) -> dict:
-        """The element of the expert for ``obs``, one control step later."""
+        """The element of the expert for ``obs`` and the ground truth in its receiver, one control step later."""
         step = self.run.send(obs)
         assert step is not None
+        self.started = True
         self.time_ns += _PERIOD_NS
         return dict(step.commands)
 
-    def local(self, name: str) -> Any:
-        """The local ``name`` of the run of the expert, or ``None`` before the run sets it."""
-        return inspect.getgeneratorlocals(self.run).get(name)
-
-    def send(self, obs: Obs) -> dict:
-        """The element of the expert one control step after it gets ``obs``. The first command of an expert does not
-        move the arm, so a new expert gets ``obs`` twice."""
-        if self.local('task') is None:
+    def send(
+        self,
+        right: geom.Transform3D,
+        grip: float = 0.0,
+        *,
+        banana: np.ndarray = _BANANA,
+        contact: bool = False,
+        left: geom.Transform3D = _PARKED,
+        left_grip: float = 0.0,
+        bowl: np.ndarray = _BOWL,
+        source: str = TELEOPERATOR,
+    ) -> dict:
+        """The element of the expert one control step after it gets the state. The first command of an expert does not
+        move the arm, so a new expert gets the state twice."""
+        self.truth.put(_truth(banana, bowl, contact))
+        obs = _obs(right, grip, left, left_grip, source)
+        if not self.started:
             self.element(obs)
         return self.element(obs)
-
-    @property
-    def phase(self) -> Phase:
-        return self.local('task').phase
 
     def close(self) -> None:
         self.run.close()
@@ -142,6 +148,52 @@ def run():
     made = _Run()
     yield made
     made.close()
+
+
+class _Task:
+    """The sub-goal of the right arm, which a test feeds one state per control step of RoboLab."""
+
+    def __init__(self, statics: ReachStatics = _ARMS[RIGHT]):
+        self.statics = statics
+        self.time_ns = 0
+        self.task: BananaInBowl | None = None
+
+    def send(
+        self,
+        right: geom.Transform3D,
+        grip: float = 0.0,
+        *,
+        banana: np.ndarray = _BANANA,
+        contact: bool = False,
+        bowl: np.ndarray = _BOWL,
+    ) -> tuple[geom.Transform3D, float]:
+        """The pose and the grip that the arm takes one control step after it gets the state. The first command of a
+        new sub-goal does not move the arm, so a new sub-goal gets the state twice."""
+        if self.task is None:
+            self.task = BananaInBowl(right, self.statics, self.time_ns)
+            self._command(right, grip, banana, bowl, contact)
+        return self._command(right, grip, banana, bowl, contact)
+
+    def _command(self, right, grip, banana, bowl, contact) -> tuple[geom.Transform3D, float]:
+        assert self.task is not None
+        command = self.task.command(right, grip, banana, bowl, contact, True, self.time_ns, True)
+        self.time_ns += _PERIOD_NS
+        return command
+
+    @property
+    def phase(self) -> Phase | None:
+        assert self.task is not None
+        return self.task.phase
+
+    @property
+    def goal(self) -> geom.Transform3D:
+        assert self.task is not None
+        return self.task.goal
+
+
+@pytest.fixture
+def task():
+    return _Task()
 
 
 def _pose(commands: dict, arm: str = RIGHT) -> geom.Transform3D:
@@ -158,8 +210,12 @@ def _grasp(banana: np.ndarray = _BANANA) -> geom.Transform3D:
     return _down_at(expert.grasp_point(banana) + [0.0, 0.0, expert.GRASP_HEIGHT], expert.grasp_yaw(banana))
 
 
+def _moves_toward(start: geom.Transform3D, commanded: geom.Transform3D, goal: np.ndarray) -> bool:
+    return bool(np.dot(commanded.translation - start.translation, goal - start.translation) > 0.0)
+
+
 def test_the_expert_states_its_identity_its_license_and_the_frame_of_each_pose_of_each_arm():
-    meta = expert.BananaInBowlExpert(_ARMS, license='CC-BY-4.0').meta()
+    meta = expert.BananaInBowlExpert(_ARMS, 'CC-BY-4.0', _Truth()).meta()
 
     assert (meta[TYPE], meta[LICENSE]) == (expert.BananaInBowlExpert.WIRE_NAME, 'CC-BY-4.0')
     frames = parse_ee_frames(meta[roboarm_keys.EE_FRAMES])
@@ -172,7 +228,7 @@ def test_the_expert_states_its_identity_its_license_and_the_frame_of_each_pose_o
 
 def test_the_expert_of_the_yam_has_each_arm_at_the_mount_that_the_env_server_sends_with_the_statics_it_gets():
     statics = {'grip_point': _GRIP_POINT, 'reach': 0.48, 'rest_yaw': 1.5, 'wrist_turn': 1.7, 'park': _PARK}
-    arms = expert.BananaInBowlExpert.for_yam('test', **statics).arms
+    arms = expert.BananaInBowlExpert.for_yam('test', _Truth(), **statics).arms
 
     assert set(arms) == set(keys.BIMANUAL_ARMS)
     for arm, each in arms.items():
@@ -188,17 +244,14 @@ def test_a_wrist_turn_that_is_not_in_rad_above_pi_over_2_and_not_above_pi_fails(
 
 
 def test_the_arm_whose_mount_is_nearer_the_banana_goes_above_it_with_the_grip_open_and_the_other_arm_parks(run):
-    start = _down_at([0.6, -0.2, 0.55])
-    commands = run.send(_obs(start, left=_down_at([0.5, 0.3, 0.5])))
+    start, left = _down_at([0.6, -0.2, 0.55]), _down_at([0.5, 0.3, 0.5])
+    commands = run.send(start, left=left)
 
-    assert run.phase == Phase.ABOVE
     assert _grip(commands) == 0.0 and _grip(commands, LEFT) == 0.0
     point = expert.grasp_point(_BANANA)
-    to_goal = point[:2] - start.translation[:2]
     moved = _pose(commands).translation[:2] - start.translation[:2]
-    assert np.dot(moved, to_goal) > 0.0
-    to_park = _PARKED.translation - [0.5, 0.3, 0.5]
-    assert np.dot(_pose(commands, LEFT).translation - [0.5, 0.3, 0.5], to_park) > 0.0
+    assert np.dot(moved, point[:2] - start.translation[:2]) > 0.0
+    assert _moves_toward(left, _pose(commands, LEFT), _PARKED.translation)
 
 
 @pytest.mark.parametrize('turn', [0.0, 0.7, -2.0])
@@ -209,49 +262,50 @@ def test_the_grip_closes_across_the_long_axis_of_the_banana(turn):
     assert abs(np.dot(closing, long_axis)) < 1e-6
 
 
-def test_above_the_banana_and_aligned_the_expert_goes_down_and_at_the_grasp_pose_it_closes(run):
+def test_above_the_banana_and_aligned_the_expert_goes_down_and_at_the_grasp_pose_it_closes(task):
     above = _grasp() * geom.Transform3D(np.array([0.0, 0.0, -expert.APPROACH_HEIGHT]))
-    commands = run.send(_obs(above))
-    assert run.phase == Phase.DOWN
-    assert _pose(commands).translation[2] < above.translation[2]
+    pose, _ = task.send(above)
+    assert task.phase == Phase.DOWN
+    assert pose.translation[2] < above.translation[2]
 
-    commands = run.send(_obs(_grasp()))
-    assert run.phase == Phase.CLOSE and _grip(commands) == 1.0
+    _, grip = task.send(_grasp())
+    assert task.phase == Phase.CLOSE and grip == 1.0
 
 
-def test_a_grip_that_closes_late_at_the_grasp_pose_stays_in_close(run):
+def test_a_grip_that_closes_late_at_the_grasp_pose_stays_in_close(task):
     phases = []
     for index in range(30):  # 2 s: open for 1 s, then closing
         grip = 0.0 if index < 15 else min(0.05 * (index - 14), 0.25)
-        run.send(_obs(_grasp(), grip=grip))
-        phases.append(run.phase)
+        task.send(_grasp(), grip=grip)
+        phases.append(task.phase)
     # The check of the hold comes CLOSE_NS after the grip got past OPEN, at step 17.
     closing = 17 + -(-expert.CLOSE_NS // _PERIOD_NS)
     assert phases[:closing] == [Phase.CLOSE] * closing
     assert phases[closing] != Phase.CLOSE
 
 
-def test_the_expert_with_no_pose_of_the_banana_in_the_ground_truth_says_to_wire_gt_state(run):
-    with pytest.raises(ValueError, match=GT_STATE_SIGNAL):
-        run.send({**_obs(_grasp()), GROUND_TRUTH: {'sim_state': np.zeros(3)}})
+def test_the_expert_with_no_pose_of_the_banana_in_the_ground_truth_says_to_connect_its_receiver(run):
+    run.truth.put({'sim_state': np.zeros(3)})
+    with pytest.raises(ValueError, match='The scripted expert has no ground truth of'):
+        run.element(_obs(_grasp()))
 
 
-def test_a_grip_on_the_banana_lifts_it_then_carries_it_toward_the_bowl(run):
+def test_a_grip_on_the_banana_lifts_it_then_carries_it_toward_the_bowl(task):
     at_grasp = _grasp()
-    commands = run.send(_obs(at_grasp, grip=_HELD_GRIP, contact=True))
-    assert run.phase == Phase.LIFT and _grip(commands) == 1.0
-    assert _pose(commands).translation[2] > at_grasp.translation[2]
+    pose, grip = task.send(at_grasp, grip=_HELD_GRIP, contact=True)
+    assert task.phase == Phase.LIFT and grip == 1.0
+    assert pose.translation[2] > at_grasp.translation[2]
 
     carry_z = _BOWL[2] + expert.BOWL_HALF_HEIGHT + expert.CARRY_CLEAR
     high = _down_at(np.append(at_grasp.translation[:2], carry_z), expert.grasp_yaw(_BANANA))
     lifted = np.append(_BANANA[:2], carry_z - at_grasp.translation[2] + _BANANA[2]).tolist() + [1.0, 0.0, 0.0, 0.0]
-    commands = run.send(_obs(high, grip=_HELD_GRIP, banana=np.array(lifted), contact=True))
-    assert run.phase == Phase.CARRY and _grip(commands) == 1.0
-    moved = _pose(commands).translation[:2] - high.translation[:2]
+    pose, grip = task.send(high, grip=_HELD_GRIP, banana=np.array(lifted), contact=True)
+    assert task.phase == Phase.CARRY and grip == 1.0
+    moved = pose.translation[:2] - high.translation[:2]
     assert np.dot(moved, _BOWL[:2] - high.translation[:2]) > 0.0
 
 
-def test_the_grip_carries_the_banana_with_the_yaw_from_the_heading_of_the_grasp(run):
+def test_the_grip_carries_the_banana_with_the_yaw_from_the_heading_of_the_grasp(task):
     def from_heading(pose: geom.Transform3D) -> float:
         away = pose.translation[:2] - _ARMS[RIGHT].mount[:2]
         return wrap(yaw(pose.rotation) - np.arctan2(away[1], away[0]))
@@ -262,35 +316,34 @@ def test_the_grip_carries_the_banana_with_the_yaw_from_the_heading_of_the_grasp(
     carry_z = bowl[2] + expert.BOWL_HALF_HEIGHT + expert.CARRY_CLEAR
     high = geom.Transform3D(np.append(at_grasp.translation[:2], carry_z), at_grasp.rotation)
     lifted = np.concatenate([_BANANA[:2], [carry_z - at_grasp.translation[2] + _BANANA[2]], _BANANA[3:]])
-    run.send(_obs(high, grip=_HELD_GRIP, banana=lifted, contact=True, bowl=bowl))
-    assert run.phase == Phase.CARRY
+    task.send(high, grip=_HELD_GRIP, banana=lifted, contact=True, bowl=bowl)
+    assert task.phase == Phase.CARRY
 
-    goal = run.local('task')._goal(high, lifted, bowl)
-    assert abs(wrap(yaw(goal.rotation) - yaw(high.rotation))) > 0.3
-    assert from_heading(goal) == pytest.approx(from_heading(high), abs=1e-6)
+    assert abs(wrap(yaw(task.goal.rotation) - yaw(high.rotation))) > 0.3
+    assert from_heading(task.goal) == pytest.approx(from_heading(high), abs=1e-6)
 
 
-def test_a_banana_above_the_bowl_goes_down_and_the_grip_opens_at_the_release_height(run):
+def test_a_banana_above_the_bowl_goes_down_and_the_grip_opens_at_the_release_height(task):
     rim = _BOWL[2] + expert.BOWL_HALF_HEIGHT
     banana = np.concatenate([_BOWL[:2], [rim + 0.08], _BANANA[3:]])
-    commands = run.send(_obs(_down_at(banana[:3] + [0.0, 0.0, 0.02]), grip=_HELD_GRIP, banana=banana, contact=True))
-    assert run.phase == Phase.LOWER and _grip(commands) == 1.0
+    _, grip = task.send(_down_at(banana[:3] + [0.0, 0.0, 0.02]), grip=_HELD_GRIP, banana=banana, contact=True)
+    assert task.phase == Phase.LOWER and grip == 1.0
 
     release = _down_at(np.append(_BOWL[:2], rim + expert.RELEASE_CLEAR))
-    commands = run.send(_obs(release, grip=_HELD_GRIP, banana=banana, contact=True))
-    assert run.phase == Phase.OPEN and _grip(commands) == 0.0
+    _, grip = task.send(release, grip=_HELD_GRIP, banana=banana, contact=True)
+    assert task.phase == Phase.OPEN and grip == 0.0
 
 
-def test_after_the_banana_falls_into_the_bowl_the_expert_retreats_up_with_the_grip_open(run):
+def test_after_the_banana_falls_into_the_bowl_the_expert_retreats_up_with_the_grip_open(task):
     rim = _BOWL[2] + expert.BOWL_HALF_HEIGHT
     release = _down_at(np.append(_BOWL[:2], rim + expert.RELEASE_CLEAR))
     in_bowl = np.concatenate([_BOWL[:3], _BANANA[3:]])
-    run.send(_obs(release, grip=_HELD_GRIP, banana=in_bowl, contact=True))
-    run.time_ns += expert.OPEN_NS
+    task.send(release, grip=_HELD_GRIP, banana=in_bowl, contact=True)
+    task.time_ns += expert.OPEN_NS
 
-    commands = run.send(_obs(release, grip=0.0, banana=in_bowl))
-    assert run.phase == Phase.RETREAT and _grip(commands) == 0.0
-    assert _pose(commands).translation[2] > release.translation[2]
+    pose, grip = task.send(release, grip=0.0, banana=in_bowl)
+    assert task.phase == Phase.RETREAT and grip == 0.0
+    assert pose.translation[2] > release.translation[2]
 
 
 # Where a banana rests after the grip opens above the bowl and the banana does not get in: on the table far from the
@@ -303,91 +356,94 @@ _OUT_OF_BOWL = {
 
 
 @pytest.mark.parametrize('banana', _OUT_OF_BOWL.values(), ids=_OUT_OF_BOWL.keys())
-def test_a_banana_that_does_not_get_in_the_bowl_after_the_grip_opens_is_grasped_again(run, banana):
+def test_a_banana_that_does_not_get_in_the_bowl_after_the_grip_opens_is_grasped_again(task, banana):
     rim = _BOWL[2] + expert.BOWL_HALF_HEIGHT
     release = _down_at(np.append(_BOWL[:2], rim + expert.RELEASE_CLEAR))
-    run.send(_obs(release, grip=_HELD_GRIP, banana=np.concatenate([_BOWL[:3], _BANANA[3:]]), contact=True))
-    run.time_ns += expert.OPEN_NS
+    task.send(release, grip=_HELD_GRIP, banana=np.concatenate([_BOWL[:3], _BANANA[3:]]), contact=True)
+    task.time_ns += expert.OPEN_NS
 
-    run.send(_obs(release, grip=0.0, banana=banana))
-    assert run.phase in (Phase.RISE, Phase.ABOVE)
+    task.send(release, grip=0.0, banana=banana)
+    assert task.phase in (Phase.RISE, Phase.ABOVE)
 
 
-def test_a_new_expert_carries_a_banana_that_the_grip_holds_with_no_new_grasp(run):
+def test_a_new_expert_carries_a_banana_that_the_grip_holds_with_no_new_grasp(task):
     carry_z = _BOWL[2] + expert.BOWL_HALF_HEIGHT + expert.CARRY_CLEAR
     high = _down_at([0.75, 0.0, carry_z])
     banana = np.concatenate([high.translation - [0.0, 0.0, 0.01], _BANANA[3:]])
-    commands = run.send(_obs(high, grip=_HELD_GRIP, banana=banana, contact=True))
-    assert run.phase == Phase.CARRY and _grip(commands) == 1.0
+    _, grip = task.send(high, grip=_HELD_GRIP, banana=banana, contact=True)
+    assert task.phase == Phase.CARRY and grip == 1.0
 
 
-def test_the_arm_that_holds_the_banana_carries_it_and_the_arm_nearer_the_banana_parks():
+def test_the_arm_that_holds_the_banana_carries_it_and_the_arm_nearer_the_banana_parks(run):
     banana = np.concatenate([[0.7, -0.05, 0.4], _BANANA[3:]])
-    left = _down_at(banana[:3] + [0.0, 0.0, 0.01])
-    obs = _obs(_down_at([0.6, -0.2, 0.55]), banana=banana, contact=True, left=left, left_grip=_HELD_GRIP)
-    held = _Run()
-    try:
-        commands = held.send(obs)
-        assert held.local('arm') == LEFT
-        assert _grip(commands, LEFT) == 1.0 and _grip(commands, RIGHT) == 0.0
-    finally:
-        held.close()
+    left, right = _down_at(banana[:3] + [0.0, 0.0, 0.01]), _down_at([0.6, -0.2, 0.55])
+    commands = run.send(right, banana=banana, contact=True, left=left, left_grip=_HELD_GRIP)
+
+    assert _grip(commands, LEFT) == 1.0 and _grip(commands, RIGHT) == 0.0
+    assert _moves_toward(right, _pose(commands), _RIGHT_PARKED.translation)
 
 
 def test_an_arm_in_the_way_holds_the_other_arm_in_park(run):
-    commands = run.send(_obs(_down_at([0.6, -0.2, 0.55]), left=_down_at(_BANANA[:3] + [0.0, 0.05, 0.1])))
-    assert run.phase == Phase.PARK and _grip(commands) == 0.0
+    start = _down_at([0.6, -0.2, 0.55])
+    commands = run.send(start, left=_down_at(_BANANA[:3] + [0.0, 0.05, 0.1]))
+
+    assert _grip(commands) == 0.0
+    assert _moves_toward(start, _pose(commands), _RIGHT_PARKED.translation)
 
 
 def test_past_the_reach_of_the_arm_the_approach_axis_tilts_away_from_the_mount():
     mount = _ARMS[RIGHT].mount
-    near = expert.BananaInBowl(_down_at([0.6, -0.2, 0.5]), _ARMS[RIGHT], 0)
-    flat = near._tilted(0.0, mount + [0.4, 0.0, 0.0])
-    tilted = near._tilted(0.0, mount + [0.65, 0.0, 0.0])
-    down_axis = np.array([0.0, 0.0, -1.0])
-    assert np.allclose(flat(np.array([0.0, 0.0, 1.0])), down_axis)
-    approach = tilted(np.array([0.0, 0.0, 1.0]))
-    assert approach[0] > 0.0 and approach[2] < 0.0 and abs(approach[1]) < 1e-9
+
+    def approach(away_m: float) -> tuple[np.ndarray, np.ndarray]:
+        banana = np.concatenate([mount[:2] + [away_m, 0.0], _BANANA[2:]])
+        task = _Task()
+        task.send(_down_at([0.6, -0.2, 0.5]), banana=banana)
+        return task.goal.rotation(np.array([0.0, 0.0, 1.0])), expert.grasp_point(banana)[:2] - mount[:2]
+
+    flat, _ = approach(0.4)
+    assert np.allclose(flat, [0.0, 0.0, -1.0])
+    tilted, away = approach(0.65)
+    assert np.dot(tilted[:2], away) > 0.0 and tilted[2] < 0.0
+    assert abs(tilted[0] * away[1] - tilted[1] * away[0]) < 1e-9
 
 
-def test_an_arm_that_stays_still_short_of_the_approach_pose_goes_down_from_where_it_is(run):
+def test_an_arm_that_stays_still_short_of_the_approach_pose_goes_down_from_where_it_is(task):
     above = _grasp() * geom.Transform3D(np.array([0.0, 0.0, -expert.APPROACH_HEIGHT]))
     short = geom.Transform3D(above.translation - [0.018, 0.0, 0.0], above.rotation)
-    run.send(_obs(short))
-    assert run.phase == Phase.ABOVE
+    task.send(short)
+    assert task.phase == Phase.ABOVE
 
     for _ in range(expert.STUCK_NS // _PERIOD_NS + 1):
-        run.send(_obs(short))
-    assert run.phase == Phase.DOWN
+        task.send(short)
+    assert task.phase == Phase.DOWN
 
 
-def test_an_arm_that_stays_still_above_the_release_height_opens_the_grip(run):
+def test_an_arm_that_stays_still_above_the_release_height_opens_the_grip(task):
     rim = _BOWL[2] + expert.BOWL_HALF_HEIGHT
     banana = np.concatenate([_BOWL[:2], [rim + 0.08], _BANANA[3:]])
     above = _down_at(banana[:3] + [0.0, 0.0, 0.02])
-    run.send(_obs(above, grip=_HELD_GRIP, banana=banana, contact=True))
-    assert run.phase == Phase.LOWER
+    task.send(above, grip=_HELD_GRIP, banana=banana, contact=True)
+    assert task.phase == Phase.LOWER
 
     for _ in range(expert.STUCK_NS // _PERIOD_NS):
-        run.send(_obs(above, grip=_HELD_GRIP, banana=banana, contact=True))
-    commands = run.send(_obs(above, grip=_HELD_GRIP, banana=banana, contact=True))
-    assert run.phase == Phase.OPEN and _grip(commands) == 0.0
+        task.send(above, grip=_HELD_GRIP, banana=banana, contact=True)
+    _, grip = task.send(above, grip=_HELD_GRIP, banana=banana, contact=True)
+    assert task.phase == Phase.OPEN and grip == 0.0
 
 
 @pytest.mark.parametrize(
     ('away', 'phase'), [([0.05, 0.0, expert.APPROACH_HEIGHT], Phase.ABOVE), ([0.0, 0.0, 0.03], Phase.DOWN)]
 )
-def test_an_arm_that_stays_still_short_of_its_goal_takes_the_other_grasp_rotation(run, away, phase):
+def test_an_arm_that_stays_still_short_of_its_goal_takes_the_other_grasp_rotation(task, away, phase):
     grasp = _grasp()
     short = geom.Transform3D(grasp.translation + away, grasp.rotation)
-    run.send(_obs(short))
-    assert run.phase == phase
-    task = run.local('task')
-    before = task._yaw
+    task.send(short)
+    assert task.phase == phase
+    before = yaw(task.goal.rotation)
 
     for _ in range(expert.STUCK_NS // _PERIOD_NS + 1):
-        run.send(_obs(short))
-    assert abs(wrap(task._yaw - before)) == pytest.approx(np.pi)
+        task.send(short)
+    assert abs(wrap(yaw(task.goal.rotation) - before)) == pytest.approx(np.pi)
 
 
 @pytest.mark.parametrize('turned', [False, True])
@@ -396,12 +452,17 @@ def test_the_grasp_takes_the_rotation_within_the_wrist_turn_unless_the_arm_took_
     point = expert.grasp_point(_BANANA)
     away = point[:2] - statics.mount[:2]
     across = wrap(expert.grasp_yaw(_BANANA) - np.arctan2(away[1], away[0]))
-    limited = replace(statics, rest_yaw=across + np.pi, wrist_turn=1.75)
-    task = expert.BananaInBowl(_grasp(), limited, 0)
-    task._turned = turned
+    # A reach past the banana, so that the grasp pose does not tilt.
+    task = _Task(replace(statics, reach=1.0, rest_yaw=across + np.pi, wrist_turn=1.75))
+    short = geom.Transform3D(_grasp().translation + [0.05, 0.0, expert.APPROACH_HEIGHT], _grasp().rotation)
+    task.send(short)
+    if turned:
+        for _ in range(expert.STUCK_NS // _PERIOD_NS + 1):
+            task.send(short)
 
-    task._grasp(_BANANA)
-    assert abs(wrap(task._yaw - across)) == pytest.approx(0.0 if turned else np.pi, abs=1e-6)
+    goal_away = task.goal.translation[:2] - statics.mount[:2]
+    from_heading = wrap(yaw(task.goal.rotation) - np.arctan2(goal_away[1], goal_away[0]))
+    assert abs(wrap(from_heading - across)) == pytest.approx(0.0 if turned else np.pi, abs=1e-6)
 
 
 def _root_poses(state: dict) -> tuple[np.ndarray, np.ndarray]:
@@ -428,8 +489,9 @@ def test_a_layout_moves_the_banana_and_the_bowl_within_the_move_apart_and_turns_
 def test_with_takes_over_at_start_the_expert_presses_take_over_at_its_second_element_and_never_hands_back():
     made = _Run(takes_over_at_start=True)
     start = _down_at([0.6, -0.2, 0.55])
+    made.truth.put(_truth(_BANANA, _BOWL, False))
     try:
-        fields = [made.element(_obs(start, source=POLICY_SOURCE)) for _ in range(2)]
+        fields = [made.element(_obs(start, source=POLICY)) for _ in range(2)]
         fields += [made.element(_obs(start)) for _ in range(60)]
     finally:
         made.close()
@@ -442,35 +504,33 @@ def test_with_takes_over_at_start_the_expert_presses_take_over_at_its_second_ele
 def test_while_another_source_drives_the_expert_commands_the_pose_where_the_arm_is(run):
     start = _down_at([0.6, -0.2, 0.55])
 
-    commands = run.send(_obs(start, source=POLICY_SOURCE))
+    commands = run.send(start, source=POLICY)
 
-    assert run.phase == Phase.ABOVE
     np.testing.assert_allclose(_pose(commands).as_matrix, start.as_matrix, atol=1e-9)
     assert commands[HELPER_TAKE_OVER] is None
 
 
 def test_the_expert_takes_over_from_a_source_that_takes_the_arm_back_to_an_earlier_phase(run):
     above = _grasp() * geom.Transform3D(np.array([0.0, 0.0, -0.03]))
-    commands = run.send(_obs(above, source=POLICY_SOURCE))
-    assert run.phase == Phase.DOWN and commands[HELPER_TAKE_OVER] is None
+    commands = run.send(above, source=POLICY)
+    assert commands[HELPER_TAKE_OVER] is None
 
-    commands = run.send(_obs(_down_at([0.6, -0.2, 0.55]), source=POLICY_SOURCE))
-    assert run.phase == Phase.ABOVE
+    commands = run.send(_down_at([0.6, -0.2, 0.55]), source=POLICY)
     assert commands[HELPER_TAKE_OVER] == run.time_ns - _PERIOD_NS
 
 
 def test_after_a_takeover_before_the_grasp_the_expert_drives_until_the_grip_holds_the_banana_and_hands_back(run):
     above = _grasp() * geom.Transform3D(np.array([0.0, 0.0, -0.03]))
-    run.send(_obs(above, source=POLICY_SOURCE))
-    run.send(_obs(_down_at([0.6, -0.2, 0.55]), source=POLICY_SOURCE))
-    commands = run.send(_obs(_down_at([0.6, -0.2, 0.55])))
-    assert run.phase == Phase.ABOVE and commands[HELPER_HAND_BACK] is None
+    run.send(above, source=POLICY)
+    run.send(_down_at([0.6, -0.2, 0.55]), source=POLICY)
+    commands = run.send(_down_at([0.6, -0.2, 0.55]))
+    assert commands[HELPER_HAND_BACK] is None
 
-    commands = run.send(_obs(above))
-    assert run.phase == Phase.DOWN and commands[HELPER_HAND_BACK] is None
+    commands = run.send(above)
+    assert commands[HELPER_HAND_BACK] is None
 
-    commands = run.send(_obs(_grasp(), grip=_HELD_GRIP, contact=True))
-    assert run.phase == Phase.LIFT and commands[HELPER_HAND_BACK] == run.time_ns - _PERIOD_NS
+    commands = run.send(_grasp(), grip=_HELD_GRIP, contact=True)
+    assert _grip(commands) == 1.0 and commands[HELPER_HAND_BACK] == run.time_ns - _PERIOD_NS
 
 
 # The env origin of the kinematic scene in the rig's world frame, and the reach of a grip that closes on the banana.
@@ -496,26 +556,24 @@ class _KinematicScene:
         self.arms = dict(_START)
         self.grips = dict.fromkeys(_ARMS, 0.0)
         self.held: tuple[str, geom.Transform3D] | None = None  # the arm that holds the banana, and its banana pose
-        self.source = POLICY_SOURCE
+        self.source = POLICY
         self.presses: dict = {HELPER_TAKE_OVER: None, HELPER_HAND_BACK: None}
         self.sources = [self.source]
 
     def obs(self) -> Obs:
         observed = {arm: self.grips[arm] * (_HELD_GRIP if self.held and self.held[0] == arm else 1.0) for arm in _ARMS}
-        return {
-            **_arm(RIGHT, self.arms[RIGHT], observed[RIGHT]),
-            **_arm(LEFT, self.arms[LEFT], observed[LEFT]),
-            GROUND_TRUTH: _truth(self.banana, self.bowl, self.held is not None),
-            CONTROL: _control(self.source),
-        }
+        return _obs(self.arms[RIGHT], observed[RIGHT], self.arms[LEFT], observed[LEFT], self.source)
+
+    def truth(self) -> dict:
+        return _truth(self.banana, self.bowl, self.held is not None)
 
     def select(self, fields: Mapping[str, Any]) -> None:
         pressed = {name: fields[name] != self.presses[name] for name in self.presses}
         self.presses = {name: fields[name] for name in self.presses}
-        if self.source == POLICY_SOURCE and pressed[HELPER_TAKE_OVER]:
+        if self.source == POLICY and pressed[HELPER_TAKE_OVER]:
             self.source = TELEOPERATOR
         elif self.source == TELEOPERATOR and pressed[HELPER_HAND_BACK]:
-            self.source = POLICY_SOURCE
+            self.source = POLICY
         if self.source != self.sources[-1]:
             self.sources.append(self.source)
 
@@ -549,25 +607,21 @@ class _KinematicScene:
 def _drive(scene: _KinematicScene, policy, takes_over_at_start: bool, steps: int = 600) -> int | None:
     """Run ``scene`` for not more than ``steps`` control steps, with ``policy(index, scene)`` as the source and the
     expert as the helper. The step at which the banana rests in the bowl, or None."""
-    time_ns = 0
-    runtime = Executor(lambda: time_ns, simulated=True, charge_inference_time=False)
-    run = runtime.start(expert.BananaInBowlExpert(_ARMS, license='test', takes_over_at_start=takes_over_at_start))
+    run = _Run(takes_over_at_start=takes_over_at_start)
     try:
         for index in range(steps):
-            step = run.send(scene.obs())
-            assert step is not None
-            scene.select(step.commands)
+            run.truth.put(scene.truth())
+            commands = run.element(scene.obs())
+            scene.select(commands)
             if scene.source == TELEOPERATOR:
-                scene.apply({name: value for name, value in step.commands.items() if name not in HELPER_FIELDS})
+                scene.apply({name: value for name, value in commands.items() if name not in HELPER_FIELDS})
             else:
                 scene.apply(policy(index, scene))
-            time_ns += _PERIOD_NS
             if scene.done():
                 return index + 1
         return None
     finally:
         run.close()
-        runtime.close()
 
 
 def _hold(index: int, scene: _KinematicScene) -> dict:
@@ -598,7 +652,7 @@ def test_the_expert_takes_over_at_the_start_and_puts_the_banana_in_the_bowl_as_i
     scene = _KinematicScene(seed)
 
     assert _drive(scene, _hold, takes_over_at_start=True) is not None
-    assert scene.sources == [POLICY_SOURCE, TELEOPERATOR]
+    assert scene.sources == [POLICY, TELEOPERATOR]
 
 
 @pytest.mark.parametrize('seed', range(5))
@@ -606,4 +660,4 @@ def test_the_expert_takes_over_from_a_policy_that_leaves_its_path_hands_back_and
     scene = _KinematicScene(seed)
 
     assert _drive(scene, _pull_back, takes_over_at_start=False) is not None
-    assert scene.sources[:4] == [POLICY_SOURCE, TELEOPERATOR, POLICY_SOURCE, TELEOPERATOR]
+    assert scene.sources[:4] == [POLICY, TELEOPERATOR, POLICY, TELEOPERATOR]
