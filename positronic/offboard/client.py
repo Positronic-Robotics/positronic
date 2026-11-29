@@ -21,9 +21,9 @@ from .protocol import deserialise, serialise, typed_commands
 
 logger = logging.getLogger(__name__)
 
-# A first ``infer`` can include the backend's own startup cost, such as a JAX compilation. Bound each ``recv``
-# generously enough to outlast that (still surfacing a stalled/half-open connection), and let callers override
-# per use.
+# A first ``infer`` can include the backend's own startup cost, such as a JAX compilation. Bound the send and the
+# answer of each ``infer`` together, generously enough to outlast that (still surfacing a stalled/half-open
+# connection), and let callers override per use.
 DEFAULT_INFER_TIMEOUT = 180.0
 # One transport handshake, whichever the wire makes, and the retries until a cold backend answers.
 DEFAULT_OPEN_TIMEOUT = 10.0
@@ -303,13 +303,13 @@ class InferenceSession:
             try:
                 with self._responses:
                     ready = self._responses.wait_for(
-                        lambda: self._closed or self._pending[0] is token, timeout=max(0.0, deadline - time.monotonic())
+                        lambda: self._closed or self._pending[0] is token, timeout=time_left(deadline)
                     )
                     if self._closed:
                         raise wire.PeerDisconnected('The inference session is closed')
                     if not ready:
                         raise TimeoutError()
-                received = self._conn.recv(timeout=max(0.0, deadline - time.monotonic()))
+                received = self._conn.recv(timeout=time_left(deadline))
             finally:
                 answered = time.time_ns()
                 telemetry.record_span(telemetry_keys.SPAN_WIRE_RECV, sent, answered)
@@ -387,10 +387,11 @@ class InferenceSession:
             if self._protocol is protocol.ProtocolVersion.V1:
                 return
             message = {protocol.SESSION_ID: self._session_id, protocol.END_SESSION: True}
+            deadline = time.monotonic() + self._infer_timeout
             # The server can acknowledge and close before the transport confirms the final write.
             with suppress(wire.PeerDisconnected):
-                self._conn.send(serialization.serialise(message), timeout=self._infer_timeout)
-            raw = self._conn.recv(timeout=self._infer_timeout)
+                self._conn.send(serialization.serialise(message), timeout=time_left(deadline))
+            raw = self._conn.recv(timeout=time_left(deadline))
             response = (
                 serialization.deserialise(raw) if self._protocol is protocol.ProtocolVersion.V3 else deserialise(raw)
             )

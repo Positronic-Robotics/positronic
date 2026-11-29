@@ -27,8 +27,9 @@ SESSION_ID = 'session_id'
 SERVER_TIMING = 'server_timing'
 INFER_MS = 'infer_ms'
 
-# How long each read waits, in seconds: a backbone loading, one forward pass, one acknowledgement.
+# How long the dial or the config read waits, in seconds, while a backbone loads.
 HANDSHAKE_TIMEOUT_S = 60.0
+# How long the send and the read of one exchange wait together, in seconds: one forward pass, and one acknowledgement.
 INFER_TIMEOUT_S = 120.0
 RESET_TIMEOUT_S = 10.0
 # How long a connect may take by default: the dial and the config read, each up to `HANDSHAKE_TIMEOUT_S`.
