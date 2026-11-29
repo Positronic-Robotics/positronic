@@ -33,14 +33,17 @@ elif command == ['compute', 'instance', 'create']:
     vm = f'vm-{len(list(state.glob("vm-*.*")))}'
     name = arguments[arguments.index('--name') + 1]
     (state / f'{vm}.json').write_text(json.dumps({'name': name, 'arguments': arguments}))
-    print(json.dumps({'resource_id': f'computeinstance-{vm.removeprefix("vm-")}'}))
+    print(json.dumps({'id': 'computeoperation-1'}))
+elif command == ['compute', 'instance', 'list']:
+    vms = [(path.stem, json.loads(path.read_text())['name']) for path in state.glob('vm-*.json')]
+    print(json.dumps({'items': [{'metadata': {'id': f'computeinstance-{vm}', 'name': name}} for vm, name in vms]}))
 elif command == ['compute', 'instance', 'get-by-name']:
     name = arguments[arguments.index('--name') + 1]
     [vm] = [path.stem for path in state.glob('vm-*.json') if json.loads(path.read_text())['name'] == name]
     interface = {'public_ip_address': {'address': f'{vm}/32'}}
     print(json.dumps({'status': {'state': 'RUNNING', 'network_interfaces': [interface]}}))
 elif command == ['compute', 'instance', 'delete']:
-    vm = 'vm-' + arguments[arguments.index('--id') + 1].removeprefix('computeinstance-')
+    vm = arguments[arguments.index('--id') + 1].removeprefix('computeinstance-')
     (state / f'{vm}.json').rename(state / f'{vm}.deleted')
 """
 _SSH = """

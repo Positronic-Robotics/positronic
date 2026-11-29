@@ -39,7 +39,6 @@ _SSH_FAILED = 255
 # The states of a VM that stopped or goes away.
 _STOPPED = ('STOPPING', 'STOPPED', 'DELETING', 'ERROR')
 _RUN_NAME = re.compile(r'[a-z0-9][a-z0-9-]*')
-_INSTANCE_ID = re.compile(r'computeinstance-[a-z0-9]+')
 
 
 def _nebius(*arguments: str, stdin: str | None = None) -> str:
@@ -70,14 +69,22 @@ class GpuVm:
         delete the VM. Check the VM every ``poll_s`` seconds. The value is the exit code of the job, or ``None`` when
         the VM stopped first."""
         project = _nebius('config', 'get', 'parent-id').strip()
-        [instance] = set(_INSTANCE_ID.findall(_nebius(*self._create(project, name, run))))
         try:
+            _nebius(*self._create(project, name, run))
             address = self._address(project, name, poll_s)
             logging.info('Round %d: the VM %s runs at %s', urls.index, name, address)
             return self._job(project, name, address, urls, log, poll_s)
         finally:
-            _nebius('compute', 'instance', 'delete', '--id', instance)
+            self._delete(project, name)
             logging.info('Round %d: the VM %s is deleted. Its log is in %s', urls.index, name, log)
+
+    @staticmethod
+    def _delete(project: str, name: str) -> None:
+        """Delete the VM ``name`` and its boot disk, if the project has it."""
+        vms = json.loads(_nebius('compute', 'instance', 'list', '--parent-id', project, '--format', 'json'))
+        for vm in vms.get('items', []):
+            if vm['metadata']['name'] == name:
+                _nebius('compute', 'instance', 'delete', '--id', vm['metadata']['id'])
 
     def _create(self, project: str, name: str, run: str) -> list[str]:
         deadline = (datetime.now(UTC) + timedelta(hours=self.hours)).strftime('%Y%m%dt%H%Mz')
