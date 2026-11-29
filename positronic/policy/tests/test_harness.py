@@ -1085,6 +1085,25 @@ def test_a_goal_published_while_the_scene_resets_replaces_the_instruction_from_t
     assert policy.instructions == ['put all red objects in the box', 'put all red objects in the box']
 
 
+def test_a_done_signal_while_the_scene_resets_does_not_end_the_episode(episode_harness):
+    h = episode_harness
+    policy = Positions()
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('move', None, prepare_args={eval_keys.SCENE: 'two cubes'}), policy, h.dataset))
+    next(h.loop)
+    scene = next(h.prepare[eval_keys.SCENE].incoming())
+    h.done.emit({eval_keys.SUCCESS: True})
+    scene.set_result(None)
+    for at_ns in (1_000_000, 200_000_000):
+        h.world.clock.advance_to_ns(at_ns)
+        next(h.loop)
+    assert not answer.done()
+    assert policy.seen == [1, 1]
+    h.done.emit({eval_keys.SUCCESS: False})
+    next(h.loop)
+    assert answer.result() == {eval_keys.SUCCESS: False, eval_keys.TERMINATED: True}
+
+
 def test_a_goal_from_an_earlier_episode_or_from_idle_time_does_not_reach_the_next_episode(episode_harness):
     h = episode_harness
     h.observation.emit(np.array([0]))

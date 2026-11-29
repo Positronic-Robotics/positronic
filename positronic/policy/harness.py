@@ -467,8 +467,9 @@ class Harness(pimm.ControlSystem):
 
     Each ``perform_task`` call runs one ``Rollout`` until its deadline, a truthy ``done`` signal, or the return of
     the policy run. A ``done`` or a return after the deadline counts as a timeout. When a ``done`` and a return come
-    in one iteration, the ``done`` ends the episode. Its answer carries the terminal payload, or the error that failed
-    the episode. The caller decides whether that error ends the run. Between episodes, manual commands pass through.
+    in one iteration, the ``done`` ends the episode. A ``done`` that came before the prepare handlers of an episode
+    answered does not end it. The answer of the call carries the terminal payload, or the error that failed the
+    episode. The caller decides whether that error ends the run. Between episodes, manual commands pass through.
     Before each episode the harness asks every device to be ready, then prepares what the task names. A device
     that answers ready with an error fails the episode before it starts. A ``pimm.SignalError`` on an
     observation fails the episode before the policy reads that value. Between episodes the harness repairs a
@@ -932,6 +933,9 @@ class Harness(pimm.ControlSystem):
             yield from self._prepare(should_stop, task.prepare_args)
         if should_stop.value:
             return None
+        # A done signal that came before the episode starts, such as a key press while the scene was set, must not
+        # end it. The goal stays: an env publishes the goal of its scene as it answers the prepare call.
+        pimm.read_updated(self.done)
 
         runtime = Executor(clock.now_ns, simulated=self._embodiment.simulated, charge=task.inference_charge)
         # Start the policy in the scope, so that the calls it submits before its first step count too.
