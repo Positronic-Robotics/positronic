@@ -68,21 +68,17 @@ def pipeline(
     horizon_sec: float | None = 1.0,
     binarize_grip: tuple[str, ...] | None = None,
     flip_grip: bool = False,
+    arms: tuple[str | None, ...] = keys.ONE_ARM,
 ) -> PolicyDeployment:
     return PolicyDeployment(
-        local=_chunks(fps, horizon_sec),
-        codec=codecs.compose_data(
-            obs=obs, action=action, binarize_grip=binarize_grip, flip_grip=flip_grip, ee_frame=ee_frame
+        local=Sequential(
+            TrajectoryPlayer(replan_on_error=True),
+            ChunkedSchedule(fps=fps, horizon_sec=horizon_sec),
+            TransformImages(224, 224, mode=ResizeMode.BOUND),
         ),
-    )
-
-
-def _chunks(fps: float, horizon_sec: float | None) -> Sequential:
-    """The client stack of an ACT pipeline: it plays the chunks of the model at ``fps``."""
-    return Sequential(
-        TrajectoryPlayer(replan_on_error=True),
-        ChunkedSchedule(fps=fps, horizon_sec=horizon_sec),
-        TransformImages(224, 224, mode=ResizeMode.BOUND),
+        codec=codecs.compose_data(
+            obs=obs, action=action, binarize_grip=binarize_grip, flip_grip=flip_grip, ee_frame=ee_frame, arms=arms
+        ),
     )
 
 
@@ -116,16 +112,10 @@ joints_ik_sim = pipeline.override(**{
 })
 # For checkpoints trained on inverted-grip (1 = open) sim data, which speak the flipped convention.
 ee_flip = pipeline.override(flip_grip=True)
-
-
-@cfn.config(obs=codecs.bimanual_eepose_obs, action=codecs.bimanual_pos_action)
-def ee_bimanual(
-    obs: Codec, action: Codec, ee_frame: EEFrame | None, fps: float = 15.0, horizon_sec: float | None = 1.0
-) -> PolicyDeployment:
-    """``pipeline`` of the two-arm YAM: a pose command and a grip for each arm, left arm first."""
-    return PolicyDeployment(
-        local=_chunks(fps, horizon_sec), codec=codecs.compose_bimanual_data(obs=obs, action=action, ee_frame=ee_frame)
-    )
+# The two-arm YAM: a pose command and a grip for each arm, left arm first.
+ee_bimanual = pipeline.override(
+    obs=codecs.bimanual_eepose_obs, action=codecs.bimanual_pos_action, arms=keys.BIMANUAL_ARMS
+)
 
 
 # The phail checkpoints speak the real Franka's ``F_T_EE``, the sim_stack and demo ones the sim panda's ``EE_LINK``.

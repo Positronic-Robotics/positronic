@@ -170,14 +170,19 @@ def test_a_bound_checkpoint_states_the_frame_it_was_trained_in(name, offset):
 QUAT = geom.Rotation.Representation.QUAT
 
 
-def _two_arm_observation(sample: int) -> dict:
-    grips = {arm: records.arm_grip(arm, sample) for arm in keys.BIMANUAL_ARMS}
+def _two_arm_observation(sample: int, grips: dict[str, float] | None = None) -> dict:
+    grips = grips or {arm: records.arm_grip(arm, sample) for arm in keys.BIMANUAL_ARMS}
     return {
         **{records.pose_key(arm): records.arm_pose(arm, sample) for arm in keys.BIMANUAL_ARMS},
         **{keys.arm_channel(keys.GRIP, arm): grip for arm, grip in grips.items()},
         **dict.fromkeys(records.TWO_ARM_CAMERAS, records.IMAGE),
         keys.TASK: records.TASK,
     }
+
+
+def _two_arm_action(left_grip: float, right_grip: float) -> dict:
+    pose = [0.3, 0.0, 0.4, 1.0, 0.0, 0.0, 0.0]
+    return {'action': np.array([*pose, left_grip, *pose, right_grip], dtype=np.float32)}
 
 
 def test_the_two_arm_codec_and_its_server_pipeline_give_one_state_and_one_command_for_each_arm(tmp_path):
@@ -216,3 +221,25 @@ def test_the_two_arm_pipeline_states_the_frame_of_the_poses_of_each_arm():
     for arm in keys.BIMANUAL_ARMS:
         assert frames[records.pose_key(arm)].site == GRIPPER_SITE
         assert frames[records.command_pose_key(arm)].site == GRIPPER_SITE
+
+
+def test_the_two_arm_pipeline_flips_the_grip_of_each_arm():
+    codec = _pipeline('ee_bimanual').override(ee_frame=codecs.gripper_frame, flip_grip=True).instantiate().codec
+    observation = _two_arm_observation(0, {keys.LEFT_ARM: 0.9, keys.RIGHT_ARM: 0.2})
+
+    state = codec.encode(observation)[STATE_FEATURE]
+    decoded = codec.decode(_two_arm_action(0.9, 0.2))
+
+    np.testing.assert_allclose(state[[7, 15]], [0.1, 0.8], atol=1e-6)
+    assert decoded[keys.arm_channel(keys.TARGET_GRIP, keys.LEFT_ARM)] == pytest.approx(0.1)
+    assert decoded[keys.arm_channel(keys.TARGET_GRIP, keys.RIGHT_ARM)] == pytest.approx(0.8)
+
+
+def test_the_two_arm_pipeline_binarizes_the_target_grip_of_each_arm():
+    grips = tuple(keys.arm_channel(keys.GRIP, arm) for arm in keys.BIMANUAL_ARMS)
+    pipeline = _pipeline('ee_bimanual').override(ee_frame=codecs.gripper_frame, binarize_grip=grips)
+
+    decoded = pipeline.instantiate().codec.decode(_two_arm_action(0.9, 0.2))
+
+    assert decoded[keys.arm_channel(keys.TARGET_GRIP, keys.LEFT_ARM)] == 1.0
+    assert decoded[keys.arm_channel(keys.TARGET_GRIP, keys.RIGHT_ARM)] == 0.0

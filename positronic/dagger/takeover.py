@@ -14,9 +14,11 @@ harness records them::
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from concurrent.futures import Executor as WorkerExecutor
+from contextlib import ExitStack
 from enum import StrEnum
-from typing import Any
+from typing import Any, ParamSpec, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_serializer
 
@@ -37,7 +39,7 @@ from positronic.drivers.roboarm.command import CartesianDelta, JointDelta
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import ee_frames_entry
-from positronic.policy.base import Commands, Policy, PolicyRun, Runtime, Step
+from positronic.policy.base import Answer, Commands, Policy, PolicyRun, Runtime, Step
 from positronic.policy.codecs import PolicyCommandError
 from positronic.utils import frozen_view
 
@@ -150,12 +152,15 @@ class _Control:
             new[HELPER_HAND_BACK] = presses.hand_back
         return max(new, key=lambda name: (new[name], name == HELPER_HAND_BACK), default=None)
 
-    def _shadow(self, source: str, commands: Commands) -> dict[str, Any]:
-        """The shadow actions of ``source``, each through the serializer of its channel."""
+    def _check(self, source: str, commands: Commands) -> None:
+        """Raise when the commands of ``source`` name a channel that the rig does not take."""
         if unknown := sorted(commands.keys() - self._serializers.keys()):
             raise PolicyCommandError(
-                f'The shadow actions name {unknown}, and the embodiment takes only {sorted(self._serializers)}'
+                f'The {source} commands {unknown}, and the embodiment takes only {sorted(self._serializers)}'
             )
+
+    def _shadow(self, source: str, commands: Commands) -> dict[str, Any]:
+        """The shadow actions of ``source``, each through the serializer of its channel."""
         shadow = {}
         for channel, command in commands.items():
             serializer = self._serializers[channel]
@@ -165,8 +170,10 @@ class _Control:
     def step(self, policy: Commands, element: Mapping[str, Any]) -> tuple[Commands, dict[str, Any]]:
         """The commands that the rig gets and the outputs of the step, for the commands of the policy and the element
         of the helper. While the helper drives, the outputs hold the commands of the policy as its shadow actions."""
+        self._check(Driver.POLICY, policy)
         if element:
             commands = helper_commands(element)
+            self._check(Driver.TELEOPERATOR, commands)
             self._held = {name: value for name, value in commands.items() if not isinstance(value, _DELTAS)}
         else:
             commands = self._held
@@ -192,6 +199,48 @@ class _Control:
                 return policy, outputs
 
 
+P = ParamSpec('P')
+T = TypeVar('T')
+
+
+class _HelperRuntime(Runtime):
+    """``runtime`` for the helper: the episode metadata that the helper sets goes under ``TELEOPERATOR``, beside the
+    ``meta()`` of the helper in the ``meta()`` of a ``Takeover``."""
+
+    def __init__(self, runtime: Runtime):
+        self._runtime = runtime
+
+    def set_metadata(self, name: str, value: Any) -> None:
+        self._runtime.set_metadata(f'{TELEOPERATOR}.{name}', value)
+
+    @property
+    def time_ns(self) -> int:
+        return self._runtime.time_ns
+
+    @property
+    def tick(self) -> int:
+        return self._runtime.tick
+
+    @property
+    def observed_ns(self) -> int | None:
+        return self._runtime.observed_ns
+
+    @observed_ns.setter
+    def observed_ns(self, value: int | None) -> None:
+        self._runtime.observed_ns = value
+
+    def submit(self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Answer[T]:
+        return self._runtime.submit(function, *args, **kwargs)
+
+    def _submit_on(
+        self, workers: WorkerExecutor, limit: int, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+    ) -> Answer[T]:
+        return self._runtime._submit_on(workers, limit, function, *args, **kwargs)
+
+    def has_ready_answers(self) -> bool:
+        return self._runtime.has_ready_answers()
+
+
 class Takeover(Policy):
     """Run ``policy`` and ``helper`` on each observation, and give the rig the commands of the driver. The helper also
     gets the ``CONTROL`` observation. ``serializers`` gives the serializer of each command channel of the rig, which
@@ -206,6 +255,8 @@ class Takeover(Policy):
         """The metadata of the policy, with the metadata of the helper under ``TELEOPERATOR``, and the frames of
         both."""
         policy, helper = self._policy.meta(), self._helper.meta()
+        # TODO: Withhold from the policy the poses that only the helper states, and refuse its pose commands on them, as
+        # the harness does for the poses that no source states. The harness sees one set of frames for both sources.
         frames, by_helper = ee_frames(policy), ee_frames(helper)
         if differ := sorted(name for name in frames.keys() & by_helper.keys() if frames[name] != by_helper[name]):
             raise ValueError(f'The policy and the helper state different {EE_FRAMES} for {differ}')
@@ -213,12 +264,11 @@ class Takeover(Policy):
         return {**policy, TELEOPERATOR: helper, **(ee_frames_entry(frames) if frames else {})}
 
     def run(self, runtime: Runtime) -> PolicyRun:
-        runs: list[PolicyRun] = []
-        try:
+        with ExitStack() as runs:
             policy = runtime.start(self._policy)
-            runs.append(policy)
-            helper = runtime.start(self._helper)
-            runs.append(helper)
+            runs.callback(policy.close)
+            helper = _HelperRuntime(runtime).start(self._helper)
+            runs.callback(helper.close)
             control = _Control(self._serializers)
             obs = yield
             while True:
@@ -235,8 +285,9 @@ class Takeover(Policy):
                     ) from None
                 assert element is not None, 'a helper must yield a Step for each observation'
                 commands, outputs = control.step(step.commands, element.commands)
+                for named in (step.outputs, element.outputs):
+                    if clash := sorted(named.keys() & outputs.keys()):
+                        raise PolicyCommandError(f'The outputs {clash} of the policy and the helper clash')
+                    outputs |= named
                 resume_at_ns = min(step.resume_at_ns, element.resume_at_ns)
-                obs = yield Step(commands, resume_at_ns, outputs={**step.outputs, **element.outputs, **outputs})
-        finally:
-            for run in reversed(runs):
-                run.close()
+                obs = yield Step(commands, resume_at_ns, outputs=outputs)

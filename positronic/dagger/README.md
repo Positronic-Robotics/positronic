@@ -52,8 +52,8 @@ On a real rig, these parts do not change:
 - **What it takes.** `RoundZeroPolicy` sends a `JointPosition`. `lerobot_act` learns the label `robot_command.pose`, or
   `robot_command.<arm>.pose` of each arm with `ee_bimanual`.
   So the teleop device sends a `CartesianPosition`, and ACT sends one too. Each arm takes both kinds of command.
-- **Pose commands.** The harness refuses a pose command of a source that states no frame for that pose. The rig states
-  its frames in `Embodiment.static_meta`, with `ee_frames_entry`
+- **Pose commands.** The harness refuses a pose command whose frame neither the policy nor the helper states. The rig
+  states its frames in `Embodiment.static_meta`, with `ee_frames_entry`
   ([`drivers/roboarm/models.py`](../drivers/roboarm/models.py)). `lerobot_act` states its frame at the site `gripper`.
   So the rig states its frames at `gripper`.
 - **Errors.** An arm that can hold an error gives a handler in `Embodiment.ready_handlers`. The harness calls it

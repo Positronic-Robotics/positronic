@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -29,7 +30,7 @@ from positronic.keys import EE_POSE, POSE_SUFFIX, ROBOT_COMMAND, TARGET_EE_POSE
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.executor import Executor
-from positronic.policy.keys import LICENSE, TYPE
+from positronic.policy.keys import LICENSE, SERVER, TYPE
 
 MOTOR = 'motor'
 SERIALIZERS = {MOTOR: None, ROBOT_COMMAND: Serializers.robot_command}
@@ -231,9 +232,15 @@ def test_a_shadow_action_goes_through_the_serializer_of_its_channel():
     assert shadow[SHADOW_MOTOR] == 0.5
 
 
-def test_a_shadow_action_on_a_channel_that_the_embodiment_does_not_take_fails_the_step():
-    with pytest.raises(PolicyCommandError, match="name \\['wheels'\\]"):
-        _steps([_element(), _element(take_over=5)], policy=[{'wheels': 1.0}])
+@pytest.mark.parametrize(
+    ('source', 'policy', 'helper'),
+    [(POLICY, [{'wheels': 1.0}], [_element()]), (TELEOPERATOR, [POLICY_COMMANDS], [_element(wheels=1.0)])],
+)
+def test_a_command_on_a_channel_that_the_embodiment_does_not_take_fails_the_first_step_whoever_drives(
+    source, policy, helper
+):
+    with pytest.raises(PolicyCommandError, match=f"The {source} commands \\['wheels'\\]"):
+        _steps(helper, policy=policy)
 
 
 def test_the_helper_gets_the_control_observation_and_the_policy_does_not():
@@ -263,6 +270,60 @@ def test_the_outputs_of_the_policy_and_the_helper_pass_on_beside_the_control_rec
     assert step.outputs['policy.probe'] == 1
     assert step.outputs['expert'] == 2
     assert step.outputs[CONTROL_SOURCE] == POLICY
+
+
+def test_an_output_of_the_policy_or_the_helper_that_another_source_also_names_fails_the_step():
+    policy = Source([POLICY_COMMANDS], outputs={'probe': 1})
+    with pytest.raises(PolicyCommandError, match=re.escape("['probe']")):
+        _steps(Source([_element()], outputs={'probe': 2}), policy)
+    with pytest.raises(PolicyCommandError, match=re.escape(f"['{CONTROL_SOURCE}']")):
+        _steps(Source([_element()]), Source([POLICY_COMMANDS], outputs={CONTROL_SOURCE: 'mine'}))
+
+
+class _SetsMetadata(Source):
+    """A ``Source`` that sets the episode metadata ``metadata`` as it starts, as a remote run does."""
+
+    def __init__(self, elements: Sequence[dict[str, Any]], metadata: dict[str, Any]):
+        super().__init__(elements)
+        self.metadata = metadata
+
+    def run(self, runtime):
+        for name, value in self.metadata.items():
+            runtime.set_metadata(name, value)
+        return (yield from super().run(runtime))
+
+
+def test_the_episode_metadata_of_the_helper_goes_under_its_name_and_leaves_that_of_the_policy():
+    policy = _SetsMetadata([POLICY_COMMANDS], {SERVER: {LICENSE: 'apache-2.0'}})
+    helper = _SetsMetadata([_element()], {SERVER: {LICENSE: 'internal'}})
+    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    run = runtime.start(Takeover(policy, helper, SERIALIZERS))
+    run.close()
+    runtime.close()
+
+    assert runtime.metadata_snapshot() == {
+        SERVER: {LICENSE: 'apache-2.0'},
+        f'{TELEOPERATOR}.{SERVER}': {LICENSE: 'internal'},
+    }
+
+
+class _FailsToClose(Source):
+    def run(self, runtime):
+        try:
+            return (yield from super().run(runtime))
+        finally:
+            raise RuntimeError('the helper failed to close')
+
+
+def test_the_policy_run_closes_when_the_helper_run_fails_to_close():
+    policy = Source([POLICY_COMMANDS])
+    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    run = runtime.start(Takeover(policy, _FailsToClose([_element()]), SERIALIZERS))
+    run.send({})
+    with pytest.raises(RuntimeError, match='failed to close'):
+        run.close()
+    runtime.close()
+    assert policy.closed
 
 
 def test_a_policy_run_that_returns_ends_the_takeover_with_its_end_and_closes_both_runs():
