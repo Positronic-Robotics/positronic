@@ -303,6 +303,18 @@ class PresignedTrainer(Trainer):
         self._poll_s = poll_s
         self._timeout_s = timeout_s
 
+    @staticmethod
+    def _trained(index: int, urls: RoundUrls) -> bool:
+        """Whether the checkpoint of round ``index`` is in the bucket. Raise when the key host put a failure. A wait
+        for a GPU job takes hours, so a bucket out of reach is no error."""
+        try:
+            if exists(urls.failure):
+                raise RuntimeError(f'No GPU job trained round {index}: {get_bytes(urls.failure).decode()}')
+            return exists(urls.checkpoint.manifest)
+        except httpx.TransportError as error:
+            logging.warning('Round %d: the bucket is out of reach: %r. Trying again', index, error)
+            return False
+
     def train(self, index: int, commands: Sequence[Sequence[str]], folders: Mapping[str, Path]) -> None:
         if index >= len(self._urls):
             raise ValueError(f'The URLs of the round driver are for {len(self._urls)} rounds, so not for round {index}')
@@ -322,18 +334,6 @@ class PresignedTrainer(Trainer):
                 raise TimeoutError(f'No checkpoint of round {index} came in {self._timeout_s} s')
             time.sleep(self._poll_s)
         get_folder(urls.checkpoint, folders[CHECKPOINT])
-
-    @staticmethod
-    def _trained(index: int, urls: RoundUrls) -> bool:
-        """Whether the checkpoint of round ``index`` is in the bucket. Raise when the key host put a failure. A wait
-        for a GPU job takes hours, so a bucket out of reach is no error."""
-        try:
-            if exists(urls.failure):
-                raise RuntimeError(f'No GPU job trained round {index}: {get_bytes(urls.failure).decode()}')
-            return exists(urls.checkpoint.manifest)
-        except httpx.TransportError as error:
-            logging.warning('Round %d: the bucket is out of reach: %r. Trying again', index, error)
-            return False
 
 
 @cfn.config(work_dir='/tmp/dagger')

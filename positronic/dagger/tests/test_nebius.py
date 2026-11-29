@@ -123,7 +123,9 @@ def cloud(tmp_path, monkeypatch):
 class _KeyHost(threading.Thread):
     """``train_rounds`` on a thread, as on the host of the key. ``error`` is the error that it raised."""
 
-    def __init__(self, rig_urls: Path, ssh_key: str, rounds: int, attempts: int = 2, hours: int = 6):
+    def __init__(
+        self, rig_urls: Path, ssh_key: str, rounds: int, attempts: int = 2, hours: int = 6, connect_s: float = 600.0
+    ):
         super().__init__()
         self.error: BaseException | None = None
         self._config = nebius.train_rounds.override(
@@ -134,7 +136,11 @@ class _KeyHost(threading.Thread):
             attempts=attempts,
             poll_s=0.01,
             vm=nebius.GpuVm(
-                image='cr.example/registry/dagger-act:1', labels={'lane': 'test'}, hours=hours, ssh_key=ssh_key
+                image='cr.example/registry/dagger-act:1',
+                labels={'lane': 'test'},
+                hours=hours,
+                ssh_key=ssh_key,
+                connect_s=connect_s,
             ),
         )
 
@@ -291,12 +297,11 @@ def test_a_vm_that_the_host_cannot_delete_stops_the_key_host_with_no_next_attemp
 
 
 @pytest.mark.timeout(120.0)
-def test_a_vm_that_ssh_cannot_reach_is_deleted_after_the_connect_time(tmp_path, monkeypatch, cloud, key_hosts):
+def test_a_vm_that_ssh_cannot_reach_is_deleted_after_the_connect_time(tmp_path, cloud, key_hosts):
     _, state, ssh_key = cloud
     (state / 'no-ssh').touch()
-    monkeypatch.setattr(nebius, '_CONNECT_S', 0.2)
     rig_urls = tmp_path / 'rig.json'
-    key_host = key_hosts(rig_urls, ssh_key, rounds=1, attempts=1)
+    key_host = key_hosts(rig_urls, ssh_key, rounds=1, attempts=1, connect_s=0.2)
     _wait_for(rig_urls)
 
     with pytest.raises(RuntimeError, match='No GPU job trained round 0'):

@@ -41,8 +41,6 @@ _SSH_FAILED = 255
 # The states of a VM that stopped, when it does not reconcile. A new VM is STOPPED and reconciles until it starts.
 _STOPPED = ('STOPPED', 'ERROR')
 _RUN_NAME = re.compile(r'[a-z0-9][a-z0-9-]*')
-# How long ssh tries to reach a VM that runs, before the host gives up on it.
-_CONNECT_S = 600.0
 _DELETE_ATTEMPTS = 3
 
 
@@ -128,7 +126,8 @@ class GpuVm:
     """The Nebius VM that trains one round: the container image ``image`` on the platform ``platform``. The host
     deletes the VM after ``hours`` hours at the most. A ``preemptible`` VM is cheaper, and the platform can stop it. The
     VM gets ``labels`` and the labels ``run``, ``kind``, ``deadline`` and ``max_restarts``. The host logs in to the
-    ``user`` of ``boot_image`` with the ssh key ``ssh_key``."""
+    ``user`` of ``boot_image`` with the ssh key ``ssh_key``. It gives ssh ``connect_s`` seconds to reach a VM that
+    runs."""
 
     image: str
     labels: Mapping[str, str] = field(default_factory=dict)
@@ -140,39 +139,7 @@ class GpuVm:
     hours: int = 6
     preemptible: bool = True
     ssh_key: str = '~/.ssh/id_ed25519'
-
-    def run(self, name: str, run: str, urls: presigned.JobUrls, log: Path, poll_s: float) -> int | None:
-        """Run the job of ``urls`` on the new VM ``name`` of the DAgger run ``run``, write its log to ``log``, and
-        delete the VM. Check the VM every ``poll_s`` seconds. The value is the exit code of the job, or ``None`` when
-        the VM stopped first."""
-        project = _nebius('config', 'get', 'parent-id').strip()
-        key = Path(self.ssh_key).expanduser()
-        with tempfile.TemporaryDirectory() as folder:
-            deadline = time.monotonic() + self.hours * 3600
-            vm = _Vm(project, name, self.user, key, Path(folder) / 'known_hosts', deadline, poll_s)
-            try:
-                _nebius(*self._create(project, name, run, key))
-                logging.info('Round %d: the VM %s runs at %s', urls.index, name, vm.start())
-                return self._job(vm, urls, log)
-            finally:
-                self._delete(project, name)
-                logging.info('Round %d: the VM %s is deleted. Its log is in %s', urls.index, name, log)
-
-    @staticmethod
-    def _delete(project: str, name: str) -> None:
-        """Delete the VM ``name`` and its boot disk, if the project has it."""
-        errors = []
-        while len(errors) < _DELETE_ATTEMPTS:
-            try:
-                arguments = ('--parent-id', project, '--all', '--format', 'json')
-                for vm in json.loads(_nebius('compute', 'instance', 'list', *arguments)).get('items', []):
-                    if vm['metadata']['name'] == name:
-                        _nebius('compute', 'instance', 'delete', '--id', vm['metadata']['id'])
-                return
-            except RuntimeError as error:
-                errors.append(error)
-                logging.warning('Delete %d of the VM %s failed: %s', len(errors), name, error)
-        raise VmNotDeleted(f'The host could not delete the VM {name}. Delete it by hand') from errors[-1]
+    connect_s: float = 600.0
 
     def _create(self, project: str, name: str, run: str, key: Path) -> list[str]:
         deadline = (datetime.now(UTC) + timedelta(hours=self.hours)).strftime('%Y%m%dt%H%Mz')
@@ -194,8 +161,13 @@ class GpuVm:
             arguments += ['--preemptible-on-preemption', 'stop', '--follows-spot-price', '--recovery-policy', 'fail']
         return arguments
 
+    def _docker_run(self, command: Sequence[str]) -> list[str]:
+        mount = f'{_VM_URLS}:{JOB_URLS}:ro'
+        run = ['sudo', 'docker', 'run', '-d', '--name', _CONTAINER, '--gpus', 'all', '--shm-size', '16g']
+        return [*run, '-v', mount, '-w', '/positronic', self.image, *command]
+
     def _job(self, vm: _Vm, urls: presigned.JobUrls, log: Path) -> int | None:
-        if vm.reached('cloud-init status --wait', within_s=_CONNECT_S) is None:
+        if vm.reached('cloud-init status --wait', within_s=self.connect_s) is None:
             return None
         registry = self.image.split('/')[0]
         login = json.loads(_nebius('registry', 'docker-credential', 'get', stdin=registry))
@@ -208,10 +180,38 @@ class GpuVm:
         presigned.write_private(log, '' if logs is None else logs.stdout)
         return int(waited.stdout) if waited is not None and waited.returncode == 0 else None
 
-    def _docker_run(self, command: Sequence[str]) -> list[str]:
-        mount = f'{_VM_URLS}:{JOB_URLS}:ro'
-        run = ['sudo', 'docker', 'run', '-d', '--name', _CONTAINER, '--gpus', 'all', '--shm-size', '16g']
-        return [*run, '-v', mount, '-w', '/positronic', self.image, *command]
+    @staticmethod
+    def _delete(project: str, name: str) -> None:
+        """Delete the VM ``name`` and its boot disk, if the project has it."""
+        errors = []
+        while len(errors) < _DELETE_ATTEMPTS:
+            try:
+                arguments = ('--parent-id', project, '--all', '--format', 'json')
+                for vm in json.loads(_nebius('compute', 'instance', 'list', *arguments)).get('items', []):
+                    if vm['metadata']['name'] == name:
+                        _nebius('compute', 'instance', 'delete', '--id', vm['metadata']['id'])
+                return
+            except RuntimeError as error:
+                errors.append(error)
+                logging.warning('Delete %d of the VM %s failed: %s', len(errors), name, error)
+        raise VmNotDeleted(f'The host could not delete the VM {name}. Delete it by hand') from errors[-1]
+
+    def run(self, name: str, run: str, urls: presigned.JobUrls, log: Path, poll_s: float) -> int | None:
+        """Run the job of ``urls`` on the new VM ``name`` of the DAgger run ``run``, write its log to ``log``, and
+        delete the VM. Check the VM every ``poll_s`` seconds. The value is the exit code of the job, or ``None`` when
+        the VM stopped first."""
+        project = _nebius('config', 'get', 'parent-id').strip()
+        key = Path(self.ssh_key).expanduser()
+        with tempfile.TemporaryDirectory() as folder:
+            deadline = time.monotonic() + self.hours * 3600
+            vm = _Vm(project, name, self.user, key, Path(folder) / 'known_hosts', deadline, poll_s)
+            try:
+                _nebius(*self._create(project, name, run, key))
+                logging.info('Round %d: the VM %s runs at %s', urls.index, name, vm.start())
+                return self._job(vm, urls, log)
+            finally:
+                self._delete(project, name)
+                logging.info('Round %d: the VM %s is deleted. Its log is in %s', urls.index, name, log)
 
 
 def _exists(s3: Any, bucket: str, key: str) -> bool:
