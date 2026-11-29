@@ -56,6 +56,7 @@ from positronic.drivers import webxr
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webxr import INPUT_PATH, STATE_PATH, ControllerButtons, WebXR
+from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
@@ -240,13 +241,14 @@ class TestButtonMap:
 
 @pytest.fixture
 def service(socket_path):
-    with TeleopService(ServedUnixSocket(socket_path), ready_limit=2.0, silence_limit=0.1, hold_sec=HOLD_SEC) as served:
+    # No step of a test comes near this silence limit, so a loaded host turns no control off.
+    with TeleopService(ServedUnixSocket(socket_path), ready_limit=2.0, silence_limit=60.0, hold_sec=HOLD_SEC) as served:
         yield served
 
 
 @pytest.fixture
 def runtime():
-    executor = Executor(time.monotonic_ns, simulated=False, charge_inference_time=False)
+    executor = Executor(time.monotonic_ns, simulated=False, charge=InferenceCharge.NONE)
     yield executor
     executor.close()
 
@@ -545,9 +547,16 @@ def _control_off_with_a(service: TeleopService, connection) -> None:
     connection.close()
 
 
+def _go_silent(service: TeleopService) -> None:
+    """Make the silence limit of ``service`` short, and send no sample for longer than it."""
+    service.silence_limit = 0.1
+    time.sleep(service.silence_limit + 0.05)
+    assert not service.state().tracked, 'the service sees the silence'
+
+
 def _control_off_in_a_silence(service: TeleopService, connection) -> None:
     _press_a(service, connection)
-    time.sleep(service.silence_limit + 0.05)
+    _go_silent(service)
     connection.frame(FRAME_REQUEST)
     connection.close()
 
@@ -616,7 +625,7 @@ def test_a_silence_in_umi_mode_leaves_control_on_and_logs_no_change_of_control(
     connection = _readied_connection(service, socket_path, connect, session_query(operator_position=None))
     _take(service, _buttons())
     connection.frame(FRAME_REQUEST)
-    time.sleep(service.silence_limit + 0.05)
+    _go_silent(service)
     connection.frame(FRAME_REQUEST)
     assert service.state().control
     assert Badge('Control on (A: off)', TeleopService.CONTROL_ON_COLOUR) in service.view_text().lines
@@ -798,8 +807,7 @@ def test_the_service_shows_the_camera_image_of_the_run(service, socket_path, run
 def test_the_client_sends_the_cameras_that_the_session_names(service, socket_path, runtime):
     obs = {**OBS, keys.WRIST_IMAGE: np.zeros((24, 32, 3), dtype=np.uint8)}
     with _Headset(service) as headset:
-        _press_ready_when_asked(service, headset, b=1.0)
-        run = runtime.start(_policy(socket_path, cameras=[keys.WRIST_IMAGE]))
+        run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.WRIST_IMAGE])
         deadline = time.monotonic() + 5
         while service.state().cameras != (keys.WRIST_IMAGE,):
             assert time.monotonic() < deadline, 'the service got no camera image'
@@ -810,9 +818,10 @@ def test_the_client_sends_the_cameras_that_the_session_names(service, socket_pat
 
 def test_a_cancel_fails_the_run_before_its_first_step(service, socket_path, runtime):
     with _Headset(service) as headset:
-        _press_ready_when_asked(service, headset, stick=1.0)
+        pressing = _press_ready_when_asked(service, headset, stick=1.0)
         with pytest.raises(RuntimeError, match='cancelled the trial'):
             runtime.start(_policy(socket_path))
+        pressing.join()
     _until_cleared(service)
 
 
@@ -1001,6 +1010,12 @@ def test_a_session_with_unknown_arms_is_refused_at_connect(service, socket_path)
         _client(socket_path, 'arms="BOTH"').new_session()
 
 
+def test_a_warm_up_parameter_is_refused_at_connect_as_an_unknown_parameter(service, socket_path):
+    with pytest.raises(RuntimeError, match="Unknown session parameters: \\['warm_up'\\]"):
+        _client(socket_path, 'warm_up=true').new_session()
+    assert service.phase is Phase.IDLE
+
+
 def test_a_session_with_a_jpeg_quality_out_of_range_is_refused_at_connect(service, socket_path):
     with pytest.raises(RuntimeError, match='jpeg_quality must be an integer between 0 and 100'):
         _client(socket_path, 'jpeg_quality=101').new_session()
@@ -1026,8 +1041,8 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(video_bitrate=0)
     with pytest.raises(ValueError, match='video_fps must be a positive integer'):
         session_query(video_fps=2.5)
-    with pytest.raises(ValueError, match='warm_up must be true or false'):
-        session_query(warm_up='yes')
+    with pytest.raises(TypeError, match='warm_up'):
+        session_query(warm_up=True)
     assert session_query(operator_position=None, cameras=[keys.WRIST_IMAGE]) == (
         'operator_position=null&cameras=%5B%22image.wrist%22%5D'
     )
@@ -2583,7 +2598,7 @@ def test_a_session_that_ends_before_its_first_frame_ends_its_trial_at_once(servi
 
 def _warm_up(service: TeleopService, socket_path: Path, connect) -> None:
     """Open and close a warm-up session."""
-    connection = connect(socket_path, session_query(warm_up=True))
+    connection = connect(socket_path, headers={wire.SESSION_PURPOSE_HEADER: wire.WARM_UP_PURPOSE})
     connection.wait_open()
     assert service.phase is Phase.HEADS_UP
     connection.session.close()

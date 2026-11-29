@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -468,7 +469,7 @@ def test_a_name_lookup_that_fails_reads_as_a_dial_reads_it(errno_, refusal, monk
     def failed_lookup(*_args, **_kwargs):
         raise socket.gaierror(errno_, 'lookup failed')
 
-    monkeypatch.setattr(socket, 'getaddrinfo', failed_lookup)
+    monkeypatch.setattr(websocket, 'socket', SimpleNamespace(**(vars(socket) | {'getaddrinfo': failed_lookup})))
     assert _refusal_of_keepalive(_at('a-host.example', 8000), 2.0) is refusal
     assert _WEBSOCKET.probe(_at('a-host.example', 8000), None, 2.0) is refusal
 
@@ -478,7 +479,7 @@ def test_a_name_lookup_that_outlasts_the_timeout_is_no_answer_in_time(monkeypatc
         time.sleep(3.0)
         raise socket.gaierror(socket.EAI_AGAIN, 'Temporary failure in name resolution')
 
-    monkeypatch.setattr(socket, 'getaddrinfo', slow_lookup)
+    monkeypatch.setattr(websocket, 'socket', SimpleNamespace(**(vars(socket) | {'getaddrinfo': slow_lookup})))
     started = time.monotonic()
     assert _refusal_of_keepalive(_at('slow.example', 8000), 0.3) is wire.Refusal.SILENT
     assert _WEBSOCKET.probe(_at('slow.example', 8000), None, 0.3) is wire.Refusal.SILENT
@@ -487,8 +488,11 @@ def test_a_name_lookup_that_outlasts_the_timeout_is_no_answer_in_time(monkeypatc
 
 def test_one_timeout_covers_every_address_a_name_resolves_to(dropping, monkeypatch):
     """``socket.create_connection`` gives each address the whole timeout; four would take four times as long."""
-    resolved = [(socket.AF_INET, socket.SOCK_STREAM, 6, '', dropping)] * 4
-    monkeypatch.setattr(socket, 'getaddrinfo', lambda *_args, **_kwargs: resolved)
+
+    def four_records(*_args, **_kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', dropping)] * 4
+
+    monkeypatch.setattr(websocket, 'socket', SimpleNamespace(**(vars(socket) | {'getaddrinfo': four_records})))
     started = time.monotonic()
     assert _refusal_of_keepalive(_at('four-records.example', 8000), 0.4) is wire.Refusal.SILENT
     assert time.monotonic() - started < 1.0, 'the timeout did not cover every address'

@@ -10,6 +10,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Generator
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import configuronic as cfn
@@ -165,7 +166,7 @@ def test_a_host_with_two_addresses_binds_each_of_them_on_one_port(monkeypatch):
             (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('127.0.0.1', port)),
         ]
 
-    monkeypatch.setattr(socket, 'getaddrinfo', both_loopbacks)
+    monkeypatch.setattr(websocket_wire, 'socket', SimpleNamespace(**(vars(socket) | {'getaddrinfo': both_loopbacks})))
     sockets = websocket_wire._listening_sockets('dual-stack.test', 0)
     try:
         assert [sock.getsockname()[0] for sock in sockets] == ['::1', '127.0.0.1']
@@ -182,7 +183,7 @@ def test_an_address_resolved_twice_binds_once(monkeypatch):
         entry = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('127.0.0.1', port))
         return [entry, entry]
 
-    monkeypatch.setattr(socket, 'getaddrinfo', loopback_twice)
+    monkeypatch.setattr(websocket_wire, 'socket', SimpleNamespace(**(vars(socket) | {'getaddrinfo': loopback_twice})))
     sockets = websocket_wire._listening_sockets('twice.test', 0)
     try:
         assert [sock.getsockname()[0] for sock in sockets] == ['127.0.0.1']
@@ -213,8 +214,11 @@ def _take_the_ipv6_port_before_each_bind(monkeypatch, times: int) -> list[socket
                 holders.append(holder)
             super().bind(address)
 
-    monkeypatch.setattr(socket, 'getaddrinfo', _loopback_then_ipv6_loopback)
-    monkeypatch.setattr(socket, 'socket', Contested)
+    monkeypatch.setattr(
+        websocket_wire,
+        'socket',
+        SimpleNamespace(**(vars(socket) | {'getaddrinfo': _loopback_then_ipv6_loopback, 'socket': Contested})),
+    )
     return holders
 
 
@@ -1064,6 +1068,18 @@ def test_a_non_ascii_authorization_header_is_refused_rather_than_crashing(start_
         )
         status = sock.recv(64).split(b' ')[1]
     assert status == b'401'
+
+
+@pytest.mark.parametrize('wire_of', [Served.ws, Served.grpc], ids=['websocket', 'grpc'])
+def test_a_warm_up_session_opens_as_a_normal_session(start_server, make_mock_model, wire_of):
+    policy = make_mock_model([{'action': [1, 2, 3]}], {'model_name': 'stub'})
+    served = start_server(
+        policy, PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10))), grpc=True
+    )
+    client = InferenceClient(*wire_of(served), headers={wire.SESSION_PURPOSE_HEADER: wire.WARM_UP_PURPOSE})
+    session = client.new_session()
+    assert policy_keys.POSITRONIC_VERSION in session.metadata
+    session.close()
 
 
 def test_shutdown_closes_the_loaded_model(start_server, make_mock_model):

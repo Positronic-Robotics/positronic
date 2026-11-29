@@ -120,8 +120,8 @@ comes also when the window is not open, and the service closes it when the wait 
 plays the sound with `paplay`. The window manager puts the dialog, for example in the top left corner.
 `--notice.sound=<file>` changes the sound, and `--notice=None` turns the notice off.
 
-A run can open a warm-up session before its episodes, with the session parameter `warm_up=true`. A warm-up session
-starts no trial and does not wait for Ready. It opens at once. Only the dialog shows the heads-up: "A run with a teleop
+A run can open a warm-up session before its episodes, with the session header `positronic-session-purpose: warm-up`.
+A warm-up session starts no trial and does not wait for Ready. It opens at once. Only the dialog shows the heads-up: "A run with a teleop
 episode is starting. The episode comes later." The window, the headset and the phone page show "Waiting for a trial".
 The heads-up stays until a trial waits for Ready, or for 30 min at most (`--heads_up_limit`, in seconds). A press of B
 in the heads-up does nothing.
@@ -366,7 +366,7 @@ and vary how you come to the object.
   the wait, the error of the ready limit says so.
 - The phone page shows no video. Watch the window on the laptop.
 - MolmoSpaces runs slowly and with jerks on a Mac, and the person feels it.
-- A sim run must charge inference time, as `eval run` does by default. With `--charge_inference_time=False` the sim
+- A sim run must charge inference time, as `eval run` does by default. With `--inference_charge=none` the sim
   stops while each call runs, so a person cannot control the run. The service does not refuse such a run.
 - The service waits for Ready while it prepares the session, before the episode starts. So the wait is outside the
   recording and the time limit. The wait blocks the control loop of the World. The service ends the wait after 120 s.

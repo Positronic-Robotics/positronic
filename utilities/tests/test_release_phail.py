@@ -6,7 +6,8 @@ from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.eval import keys as eval_keys
-from utilities.release_phail import _duration, verify_inference
+from positronic.utils import PUBLIC
+from utilities.release_phail import _duration, _write_profile, verify_inference
 
 
 @pytest.mark.parametrize(
@@ -48,3 +49,8 @@ def test_verification_checks_outliers_without_duration_metadata(timeline):
     ]
     with pytest.raises(SystemExit, match='Verification failed'):
         verify_inference(dataset=episodes, force=True)
+
+
+def test_a_write_profile_signs_on_the_given_endpoint_with_the_public_cache_path():
+    profile = _write_profile('https://store.example')
+    assert (profile.endpoint, profile.public, profile.local_name) == ('https://store.example', False, PUBLIC.local_name)
