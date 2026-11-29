@@ -64,10 +64,6 @@ def round_prefix(run: str, index: int) -> str:
     return f'{run_prefix(run)}round-{index}/'
 
 
-def _part(index: int) -> str:
-    return f'part-{index:03d}.tar'
-
-
 @dataclass(frozen=True)
 class FolderUrls:
     """The URLs of a folder in the bucket: of its manifest, and of each part that it can have."""
@@ -152,6 +148,10 @@ def _sign(s3: Any, method: str, bucket: str, key: str, expires_s: int) -> str:
     return s3.generate_presigned_url(method, Params={'Bucket': bucket, 'Key': key}, ExpiresIn=expires_s)
 
 
+def _part(index: int) -> str:
+    return f'part-{index:03d}.tar'
+
+
 def _sign_folder(s3: Any, method: str, bucket: str, prefix: str, expires_s: int) -> FolderUrls:
     return FolderUrls(
         _sign(s3, method, bucket, prefix + MANIFEST, expires_s),
@@ -198,14 +198,6 @@ def _retry(action: Callable[[], _T]) -> _T:
     return action()
 
 
-def _slice(file: IO[bytes], start: int, length: int) -> Iterator[bytes]:
-    file.seek(start)
-    while length > 0:
-        chunk = file.read(min(_CHUNK, length))
-        length -= len(chunk)
-        yield chunk
-
-
 def _succeeded(response: httpx.Response) -> httpx.Response:
     """``response``, when it succeeded. The error leaves out the query of the URL, which holds the signature."""
     if response.is_error:
@@ -213,6 +205,14 @@ def _succeeded(response: httpx.Response) -> httpx.Response:
         body = response.read().decode(errors='replace')[:300]
         raise RuntimeError(f'{response.request.method} {url} gave {response.status_code}: {body}')
     return response
+
+
+def _slice(file: IO[bytes], start: int, length: int) -> Iterator[bytes]:
+    file.seek(start)
+    while length > 0:
+        chunk = file.read(min(_CHUNK, length))
+        length -= len(chunk)
+        yield chunk
 
 
 def _put(url: str, file: IO[bytes], start: int, length: int) -> None:
