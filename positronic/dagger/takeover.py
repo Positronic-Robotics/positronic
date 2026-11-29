@@ -38,7 +38,7 @@ from positronic.dataset.serializers import Serializer
 from positronic.drivers.roboarm.command import CartesianDelta, JointDelta
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
-from positronic.drivers.roboarm.models import ee_frames_entry
+from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
 from positronic.policy.base import Answer, Commands, Policy, PolicyRun, Runtime, Step
 from positronic.policy.codecs import PolicyCommandError
 from positronic.utils import frozen_view
@@ -203,20 +203,39 @@ P = ParamSpec('P')
 T = TypeVar('T')
 
 
-class _HelperRuntime(Runtime):
-    """``runtime`` for the helper: the episode metadata that the helper sets goes under ``TELEOPERATOR``, beside the
-    ``meta()`` of the helper in the ``meta()`` of a ``Takeover``."""
+class _RunFrames:
+    """The frames that the policy and the helper of a ``Takeover`` state as they run, as a remote run does. The harness
+    reads the frames of the episode from one entry, so ``runtime`` gets the frames of both sources there."""
 
     def __init__(self, runtime: Runtime):
         self._runtime = runtime
+        self._stated: dict[Driver, dict[str, EEFrame]] = {}
+
+    def state(self, source: Driver, value: Any) -> None:
+        self._stated[source] = ee_frames({EE_FRAMES: value})
+        policy, helper = self._stated.get(Driver.POLICY, {}), self._stated.get(Driver.TELEOPERATOR, {})
+        if differ := sorted(name for name in policy.keys() & helper.keys() if policy[name] != helper[name]):
+            raise ValueError(f'The policy and the helper state different {EE_FRAMES} for {differ} as they run')
+        self._runtime.set_metadata(EE_FRAMES, ee_frames_entry(policy | helper)[EE_FRAMES])
+
+
+class _SourceRuntime(Runtime):
+    """``runtime`` for one source of a ``Takeover``. The episode metadata that the helper sets goes under
+    ``TELEOPERATOR``, beside the ``meta()`` of the helper in the ``meta()`` of a ``Takeover``. The frames of each
+    source go to ``frames``."""
+
+    def __init__(self, runtime: Runtime, source: Driver, frames: _RunFrames):
+        self._runtime = runtime
+        self._source = source
+        self._frames = frames
 
     def set_metadata(self, name: str, value: Any) -> None:
         if name == EE_FRAMES:
-            raise ValueError(
-                f'The helper states its {EE_FRAMES} as it runs, as a remote run does. A helper states them in meta(), '
-                'because the harness reads the frames of a Takeover from its meta()'
-            )
-        self._runtime.set_metadata(f'{TELEOPERATOR}.{name}', value)
+            self._frames.state(self._source, value)
+        elif self._source is Driver.TELEOPERATOR:
+            self._runtime.set_metadata(f'{TELEOPERATOR}.{name}', value)
+        else:
+            self._runtime.set_metadata(name, value)
 
     @property
     def time_ns(self) -> int:
@@ -269,10 +288,11 @@ class Takeover(Policy):
         return {**policy, TELEOPERATOR: helper, **(ee_frames_entry(frames) if frames else {})}
 
     def run(self, runtime: Runtime) -> PolicyRun:
+        frames = _RunFrames(runtime)
         with ExitStack() as runs:
-            policy = runtime.start(self._policy)
+            policy = _SourceRuntime(runtime, Driver.POLICY, frames).start(self._policy)
             runs.callback(policy.close)
-            helper = _HelperRuntime(runtime).start(self._helper)
+            helper = _SourceRuntime(runtime, Driver.TELEOPERATOR, frames).start(self._helper)
             runs.callback(helper.close)
             control = _Control(self._serializers)
             obs = yield

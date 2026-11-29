@@ -289,6 +289,7 @@ one service serves runs with different parameters. A parameter that the run does
 | `jpeg_quality` | the JPEG quality of the camera images | 90 |
 | `video_bitrate` | the bit rate of the camera images as H.264, in bits per second, or `None` for JPEG | `None` |
 | `video_fps` | the frame rate that the H.264 encoder spreads `video_bitrate` over | 30 |
+| `takeover` | `true` for the helper of a DAgger run (see [DAgger takeovers](#dagger-takeovers)). It needs an `operator_position` | `false` |
 
 `positronic.teleop.protocol.session_query` builds the query. In `positronic.cfg.policy`, `teleop_query` is the query
 of `teleop` and `teleop_network`, and `teleop_collect_query`, `teleop_molmo_query` and `teleop_yam_query` are the
@@ -296,6 +297,30 @@ queries of `teleop_collect`, `teleop_molmo` and `teleop_yam`. All three set `ope
 `teleop_yam_query` also sets `arms` to `BIMANUAL`. Set one parameter on the command line,
 for example `--policy.address.query.headset_camera=image.wrist`. The episode records the values in
 `inference.policy.server.effective_params`.
+
+## DAgger takeovers
+
+In a session with `takeover=true`, the person is the helper of a DAgger run (see
+[the DAgger README](../dagger/README.md#the-teleop-device)). A policy drives the robot, and the person takes over to
+correct it. `Teleoperator` of `positronic.dagger` runs the session as its console.
+
+| Phase | Quest (right controller) | What it does |
+|---|---|---|
+| The trial waits for Ready | press B | Ready: the episode starts, and the policy drives |
+| The policy drives | press B | Take over: the robot holds where it is, and the person drives |
+| The person drives | press A (X for the left arm) | control of the arm on or off, as in an eval |
+| The person drives | press the stick | Hand back: control of each arm goes off, and the policy drives |
+
+- While the policy drives, the target of each arm is the pose and the grip that the frame request gives. A and X do
+  nothing until Take over.
+- No hold ends the trial. The episode ends at its time limit, or when the rig operator ends it.
+- Each reply carries the press fields `take_over` and `hand_back`: the time of the last press of each, or `null`. The
+  client stack gives them as commands, with `field_commands`.
+- The headset shows "The policy drives" with "B: Take over", or "You drive" with the control line of each arm and
+  "Stick: Hand back".
+
+When control of an arm comes on, in any session, the grip holds at the grip of the arm. It follows the trigger once the
+trigger comes within 0.05 of it, or passes it. So a closed gripper does not open at the start of control.
 
 ## Run the service on another machine
 

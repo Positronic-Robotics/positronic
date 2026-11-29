@@ -1,13 +1,16 @@
 import json
 import re
+import threading
+import time
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+from positronic_model_server.websocket_wire import ServedUnixSocket
+from positronic_wire.wire import SESSION_PATH, UnixSocketAddress
 
-import pimm
-from pimm.tests.testing import Passive
 from positronic.dagger.keys import (
     CONTROL,
     CONTROL_EVENT,
@@ -23,15 +26,20 @@ from positronic.dagger.takeover import Event, EventKind, Takeover, decode_uses, 
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.roboarm.command import CartesianPosition, JointDelta
+from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
+from positronic.drivers.webxr import RIGHT, ControllerButtons
 from positronic.eval import InferenceCharge
-from positronic.geom import Transform3D
-from positronic.keys import EE_POSE, POSE_SUFFIX, ROBOT_COMMAND, TARGET_EE_POSE
+from positronic.geom import Rotation, Transform3D
+from positronic.keys import EE_POSE, GRIP, POSE_SUFFIX, ROBOT_COMMAND, TARGET_EE_POSE, TARGET_GRIP, TASK
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.executor import Executor
 from positronic.policy.keys import LICENSE, SERVER, TYPE
+from positronic.policy.remote import RemotePolicy
+from positronic.teleop.protocol import session_query
+from positronic.teleop.service import Button, Phase, TeleopService
 
 MOTOR = 'motor'
 SERIALIZERS = {MOTOR: None, ROBOT_COMMAND: Serializers.robot_command}
@@ -308,12 +316,29 @@ def test_the_episode_metadata_of_the_helper_goes_under_its_name_and_leaves_that_
     }
 
 
-def test_a_helper_that_states_its_frames_as_it_runs_is_refused():
-    helper = _SetsMetadata([_element()], ee_frames_entry(RIG_FRAMES))
+def _run_frames(policy: dict[str, EEFrame], helper: dict[str, EEFrame]) -> dict[str, Any]:
+    """The episode metadata of a ``Takeover`` whose policy and helper state ``policy`` and ``helper`` as they run."""
+    policy_source = _SetsMetadata([POLICY_COMMANDS], ee_frames_entry(policy) if policy else {})
+    helper_source = _SetsMetadata([_element()], ee_frames_entry(helper) if helper else {})
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    with pytest.raises(ValueError, match=f'states its {EE_FRAMES} as it runs'):
-        runtime.start(Takeover(Source([POLICY_COMMANDS]), helper, SERIALIZERS))
-    runtime.close()
+    try:
+        runtime.start(Takeover(policy_source, helper_source, SERIALIZERS)).close()
+    finally:
+        runtime.close()
+    return runtime.metadata_snapshot()
+
+
+def test_the_frames_that_the_policy_and_the_helper_state_as_they_run_go_in_one_entry_of_the_episode():
+    policy, helper = {EE_POSE: RIG_FRAMES[EE_POSE]}, {TARGET_EE_POSE: RIG_FRAMES[TARGET_EE_POSE]}
+    assert _run_frames(policy, helper) == ee_frames_entry(RIG_FRAMES)
+    assert _run_frames({}, RIG_FRAMES) == ee_frames_entry(RIG_FRAMES)
+    assert _run_frames(RIG_FRAMES, {}) == ee_frames_entry(RIG_FRAMES)
+
+
+def test_a_policy_and_a_helper_that_state_different_frames_of_one_pose_as_they_run_are_refused():
+    other = {EE_POSE: EEFrame(site='wrist')}
+    with pytest.raises(ValueError, match=f'different {EE_FRAMES} for \\[{EE_POSE!r}\\] as they run'):
+        _run_frames(RIG_FRAMES, other)
 
 
 class _FailsToClose(Source):
@@ -393,49 +418,92 @@ def test_the_uses_encode_as_one_sorted_json_list_and_decode_back():
     assert decode_uses(encode_uses(uses)) == uses
 
 
-def _teleoperator_steps(messages: Sequence[dict[str, Any] | None], *, before: dict[str, Any] | None = None):
-    """The commands of each step of a ``Takeover`` with a ``Teleoperator``, whose console sends each of ``messages``
-    before a step, or nothing for ``None``. The console sends ``before`` before the run starts."""
-    with pimm.World(virtual_time=True) as world:
-        console_out, console_in = world.local_pipe()
-        console = pimm.ControlSystemReceiver[dict](Passive())
-        console._bind(console_in)
-        if before is not None:
-            console_out.emit(before)
-        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-        run = runtime.start(Takeover(Source([POLICY_COMMANDS]), Teleoperator(console, 'cc-by-4.0'), SERIALIZERS))
-        try:
-            steps = []
-            for message in messages:
-                if message is not None:
-                    console_out.emit(message)
-                steps.append(run.send({}))
-        finally:
-            runtime.close()
-            run.close()
-    return [step.commands for step in steps]
+def _send(run, obs: dict[str, Any]) -> Step:
+    step = run.send(obs)
+    assert step is not None
+    return step
 
 
-def test_the_teleoperator_sends_each_new_console_message_and_the_rig_keeps_it_while_none_comes():
-    messages = [
-        {MOTOR: 50, HELPER_TAKE_OVER: 3},
-        {MOTOR: 60, HELPER_TAKE_OVER: 7},
-        None,
-        {MOTOR: 70, HELPER_TAKE_OVER: 7, HELPER_HAND_BACK: 9},
-    ]
-    assert _teleoperator_steps(messages) == [POLICY_COMMANDS, {MOTOR: 60}, {MOTOR: 60}, POLICY_COMMANDS]
+def test_the_teleoperator_gives_the_elements_of_its_console_and_the_takeover_switches_on_their_presses():
+    console = Source([{MOTOR: 50}, _element(3, motor=60), {}, _element(3, 9, motor=70)])
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    run = runtime.start(Takeover(Source([POLICY_COMMANDS]), Teleoperator(console, 'cc-by-4.0'), SERIALIZERS))
+    try:
+        steps = [_send(run, {}) for _ in console.elements]
+    finally:
+        runtime.close()
+        run.close()
+    assert [step.commands for step in steps] == [POLICY_COMMANDS, {MOTOR: 60}, {MOTOR: 60}, POLICY_COMMANDS]
+    assert console.observations[0][CONTROL] == {'source': POLICY, 'event': None}
 
 
-def test_a_press_from_before_the_episode_is_not_new_to_the_teleoperator():
-    steps = _teleoperator_steps([None, {MOTOR: 60, HELPER_TAKE_OVER: 3}], before={MOTOR: 50, HELPER_TAKE_OVER: 3})
-    assert steps == [POLICY_COMMANDS, POLICY_COMMANDS]
-
-
-def test_the_teleoperator_states_the_frames_of_its_console_as_a_policy_does():
-    console = pimm.ControlSystemReceiver[dict](Passive())
-    assert Teleoperator(console, 'cc-by-4.0', RIG_FRAMES).meta() == {
+def test_the_teleoperator_states_its_license_and_the_frames_of_its_console_as_a_policy_does():
+    framed = Source([{}], meta={TYPE: 'remote', **ee_frames_entry(RIG_FRAMES)})
+    assert Teleoperator(framed, 'cc-by-4.0').meta() == {
         TYPE: TELEOPERATOR,
         LICENSE: 'cc-by-4.0',
         **ee_frames_entry(RIG_FRAMES),
     }
-    assert EE_FRAMES not in Teleoperator(console, 'cc-by-4.0').meta()
+    assert Teleoperator(Source([{}]), 'cc-by-4.0').meta() == {TYPE: TELEOPERATOR, LICENSE: 'cc-by-4.0'}
+
+
+def test_the_teleoperator_states_the_frames_that_its_console_states_as_it_runs():
+    console = _SetsMetadata([_element()], ee_frames_entry(RIG_FRAMES))
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    try:
+        runtime.start(Takeover(Source([POLICY_COMMANDS]), Teleoperator(console, 'cc-by-4.0'), SERIALIZERS)).close()
+    finally:
+        runtime.close()
+    assert runtime.metadata_snapshot() == ee_frames_entry(RIG_FRAMES)
+
+
+def _sample(service: TeleopService, b_presses: int) -> None:
+    """Pass one sample of the right controller with B pressed ``b_presses`` times since the page loaded."""
+    presses = [0] * (max(Button) + 1)
+    presses[Button.B] = b_presses
+    buttons = ControllerButtons((0.0,) * len(presses), tuple(presses))
+    service.take_sample({RIGHT: Transform3D(np.array([0.1, 0.2, 1.0]), Rotation.identity)}, {RIGHT: buttons})
+
+
+def test_the_teleop_service_in_a_takeover_session_is_the_console_of_the_teleoperator(tmp_path: Path):
+    """The policy drives until B on the headset, and then the rig gets the target of the service at the arm pose."""
+    socket = tmp_path / 'teleop' / 'teleop.sock'
+    arm = Transform3D(np.array([0.4, 0.0, 0.3]), Rotation.from_quat([0.0, 1.0, 0.0, 0.0]))
+    obs = {EE_POSE: arm.as_vector(Rotation.Representation.QUAT), GRIP: 0.0, TASK: 'pick up the cube'}
+    serializers = {ROBOT_COMMAND: Serializers.robot_command, TARGET_GRIP: None}
+    with TeleopService(ServedUnixSocket(socket), ready_limit=10.0, silence_limit=60.0, hold_sec=0.2) as service:
+        console = RemotePolicy('websocket_unix', UnixSocketAddress(socket, SESSION_PATH, session_query(takeover=True)))
+        takeover = Takeover(Source([{TARGET_GRIP: 1.0}]), Teleoperator(console, 'cc-by-4.0'), serializers)
+
+        def ready() -> None:
+            deadline = time.monotonic() + 10
+            while service.phase is not Phase.READY_WAIT:
+                assert time.monotonic() < deadline, 'the session never waited for Ready'
+                time.sleep(0.005)
+            _sample(service, 0)
+            _sample(service, 1)
+
+        pressing = threading.Thread(target=ready, daemon=True)
+        pressing.start()
+        runtime = Executor(time.monotonic_ns, simulated=False, charge=InferenceCharge.NONE)
+        run = runtime.start(takeover)
+        pressing.join()
+        try:
+            assert _send(run, obs).commands == {TARGET_GRIP: 1.0}
+            stated = ee_frames(runtime.metadata_snapshot())
+            assert stated and all(frame == EEFrame(site=GRIPPER_SITE) for frame in stated.values())
+            assert f'{ROBOT_COMMAND}{POSE_SUFFIX}' in stated
+            assert runtime.metadata_snapshot()[f'{TELEOPERATOR}.{SERVER}'][TYPE] == 'teleop'
+            for _ in range(5):
+                run.send(obs)
+            _sample(service, 2)
+            deadline = time.monotonic() + 10
+            while CONTROL_EVENT not in (step := _send(run, obs)).outputs:
+                assert time.monotonic() < deadline, 'the takeover never switched'
+                time.sleep(0.005)
+            assert Event.model_validate_json(step.outputs[CONTROL_EVENT]) == TAKE_OVER
+            np.testing.assert_allclose(step.commands[ROBOT_COMMAND].pose.translation, arm.translation, atol=1e-6)
+            assert step.commands[TARGET_GRIP] == 0.0
+        finally:
+            run.close()
+            runtime.close()

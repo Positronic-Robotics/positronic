@@ -5,7 +5,7 @@ session waits for Ready, and each frame request gets the next target of the tele
 components only in its client stack. The service keeps the trial state and the clutch, so the input of the
 teleoperator stays in this process. The headset page shows the camera images of the run and the state of the trial.
 The teleoperator uses the buttons of the right controller. In a bimanual session, the left controller drives the left
-arm.
+arm. In a takeover session the teleoperator is the helper of a DAgger run: the policy drives until a press of Take over.
 """
 
 import _thread
@@ -31,6 +31,7 @@ from positronic_model_server.websocket_wire import ServedUnixSocket, WebsocketWi
 from positronic_wire import wire
 
 from positronic import geom, keys
+from positronic.dagger.keys import HELPER_HAND_BACK, HELPER_TAKE_OVER
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webxr import LEFT, RIGHT, ControllerButtons
@@ -45,6 +46,7 @@ from positronic.policy.codecs import (
     EncodeImages,
     EncodeVideo,
     EndCommand,
+    FieldCommands,
     StateObservationCodec,
 )
 from positronic.policy.codecs.image import image_observation
@@ -90,6 +92,10 @@ class Event(StrEnum):
     COMPLETE = 'complete'
     # End the episode: the teleoperator stops before the task is done.
     GIVE_UP = 'give_up'
+    # In a takeover trial: take the arms from the policy.
+    TAKE_OVER = 'take_over'
+    # In a takeover trial: give the arms back to the policy.
+    HAND_BACK = 'hand_back'
 
 
 class ReadyAnswer(Enum):
@@ -110,8 +116,10 @@ class ButtonMap:
     """The buttons of one controller as the answers and the events of a session.
 
     - A: control on or off.
-    - B: Ready while the service waits for it. A hold of B in the trial is Complete.
-    - The stick: Cancel while the service waits for Ready. A hold of the stick is Give up.
+    - B: Ready while the service waits for it. A hold of B in the trial is Complete, and a press of B in a takeover
+      trial is Take over.
+    - The stick: Cancel while the service waits for Ready. A hold of the stick is Give up, and a press of the stick in
+      a takeover trial is Hand back.
     - The trigger: the grip.
 
     It reads only ``buttons``: the left controller reads only X, because the headset page uses its Y. A press is a step
@@ -184,12 +192,17 @@ class ButtonMap:
             return ReadyAnswer.CANCELLED
         return None
 
-    def events(self, buttons: ControllerButtons, now_ns: int) -> list[Event]:
+    def events(self, buttons: ControllerButtons, now_ns: int, takeover: bool = False) -> list[Event]:
         """The events of the sample ``buttons``. An odd number of presses of A since the previous sample gives one
         clutch event. An even number gives two, so control that is on turns off and on again, at the new place of the
-        hand."""
-        presses_of_a = self._new_presses(buttons, now_ns).get(Button.A, 0)
+        hand. In a ``takeover`` trial no hold ends the trial."""
+        new_presses = self._new_presses(buttons, now_ns)
+        presses_of_a = new_presses.get(Button.A, 0)
         events = [Event.CLUTCH] * (0 if presses_of_a == 0 else 1 if presses_of_a % 2 else 2)
+        if takeover:
+            # Hand back goes last, so it wins over a Take over of the same sample, as in `positronic.dagger.takeover`.
+            switches = ((Button.B, Event.TAKE_OVER), (Button.STICK, Event.HAND_BACK))
+            return events + [event for button, event in switches if button in new_presses]
         if self._is_held(Button.B, now_ns):
             self._used.add(Button.B)
             events.append(Event.COMPLETE)
@@ -244,6 +257,9 @@ OTHERS_WIDTH = VIEW_SIZE[0] // 2
 # The controller that drives each arm, by the arm name of its channels. The one arm of a one-arm session has none.
 ARM_CONTROLLERS: dict[str | None, str] = {None: RIGHT, keys.LEFT_ARM: LEFT, keys.RIGHT_ARM: RIGHT}
 
+# The press field of each switch of a takeover trial
+SWITCH_FIELDS = {Event.TAKE_OVER: HELPER_TAKE_OVER, Event.HAND_BACK: HELPER_HAND_BACK}
+
 
 @dataclass(frozen=True)
 class CameraState:
@@ -291,6 +307,27 @@ class ViewText:
 
     lines: tuple[str | Badge, ...]
     footer: tuple[str, ...]
+
+
+# A grip command that starts at the grip of the hold follows the trigger once the trigger is this near to it.
+GRIP_CATCH = 0.05
+
+
+class _Grip:
+    """The grip command of one arm while its control is on: the grip of the hold when control came on, until the
+    trigger comes near it or passes it, and then the trigger."""
+
+    def __init__(self, start: float, trigger: float):
+        self._command = start
+        self._above = trigger > start
+        self._caught = False
+
+    def update(self, trigger: float) -> float:
+        if not self._caught:
+            self._caught = abs(trigger - self._command) <= GRIP_CATCH or (trigger > self._command) != self._above
+        if self._caught:
+            self._command = trigger
+        return self._command
 
 
 class TeleopService:
@@ -386,6 +423,14 @@ class TeleopService:
         # The element that ended the trial. Each later frame request gets it again, because the client can drop it
         # before it plays.
         self._end: dict[str, Any] | None = None
+        # The grip command of each arm whose control is on
+        self._grips: dict[str | None, _Grip] = {}
+        # The trial is of a takeover session
+        self._takeover = False
+        # In a takeover trial, the teleoperator drives: from Take over to Hand back
+        self._teleoperator_drives = False
+        # The press fields of a takeover trial: the `time.monotonic_ns()` instant of the last press of each, or None
+        self._presses: dict[str, int | None] = dict.fromkeys(SWITCH_FIELDS.values())
         # The `time.monotonic()` instant until which a new session resumes this trial, after its session dropped
         # before its first answer.
         self._resumable_until: float | None = None
@@ -474,7 +519,8 @@ class TeleopService:
                 if self._phase is Phase.READY_WAIT and self._ready is None:
                     self._ready = button_map.ready_answer(state, now_ns)
                 elif self._phase is Phase.RUNNING:
-                    self._events += [(controller, event) for event in button_map.events(state, now_ns)]
+                    events = button_map.events(state, now_ns, self._takeover)
+                    self._events += [(controller, event) for event in events]
                 else:
                     button_map.observe(state, now_ns)
             self._changed.notify_all()
@@ -532,7 +578,8 @@ class TeleopService:
         self._events, self._connection_lost = [], set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
         self._headset_camera, self._hold, self._frames, self._resumable_until = None, {}, 0, None
-        self._end, self._heads_up_until = None, None
+        self._end, self._heads_up_until, self._grips = None, None, {}
+        self._takeover, self._teleoperator_drives, self._presses = False, False, dict.fromkeys(SWITCH_FIELDS.values())
 
     def _forget_what_expired(self) -> None:
         """Show no trial once no session can resume it, and no heads-up once it expired. Hold the lock."""
@@ -716,6 +763,9 @@ class TeleopService:
         answered: bool
         # Each arm, by the arm name of its channels, and whether its control is on
         controls: tuple[tuple[str | None, bool], ...]
+        # The trial is of a takeover session, and the teleoperator drives
+        takeover: bool
+        teleoperator_drives: bool
         # The arms whose control went off because no controller data came
         connection_lost: frozenset[str | None]
         names: tuple[str, ...]
@@ -748,7 +798,17 @@ class TeleopService:
         # The task and the state of the arms come with the first frame request.
         answered = self._frames > 0
         connection_lost = frozenset(self._connection_lost)
-        return self._ViewSnapshot(state, shown, answered, controls, connection_lost, names, dict(self._images))
+        return self._ViewSnapshot(
+            state,
+            shown,
+            answered,
+            controls,
+            self._takeover,
+            self._teleoperator_drives,
+            connection_lost,
+            names,
+            dict(self._images),
+        )
 
     def _control_lines(
         self, controls: Sequence[tuple[str | None, bool]], connection_lost: frozenset[str | None]
@@ -778,10 +838,13 @@ class TeleopService:
             footer = (f'Camera: {snapshot.shown}', *footer)
         if not snapshot.answered:
             return ViewText(('Trial starting: waiting for the robot',), footer)
-        lines = (
-            *self._control_lines(snapshot.controls, snapshot.connection_lost),
-            'Hold B: Complete. Hold the stick: Give up',
-        )
+        controls = self._control_lines(snapshot.controls, snapshot.connection_lost)
+        if not snapshot.takeover:
+            lines = (*controls, 'Hold B: Complete. Hold the stick: Give up')
+        elif snapshot.teleoperator_drives:
+            lines = ('You drive', *controls, 'Stick: Hand back')
+        else:
+            lines = ('The policy drives', 'B: Take over')
         return ViewText((snapshot.state.task, *lines) if task else lines, footer)
 
     # The RGB colour behind the control line of an arm whose control is on, and off
@@ -831,6 +894,7 @@ class TeleopService:
             self._set_phase(Phase.READY_WAIT, 'a session waits for Ready')
             self._ready = None
             self._trial_cameras, self._headset_camera = settings.cameras, settings.headset_camera
+            self._takeover = settings.takeover
             tracked_at_before = self._tracked_at_ns
         # A second hold, so that the start of the wait is in the log while the wait runs
         with self._locked():
@@ -883,10 +947,16 @@ class TeleopService:
             self._task = str(request[TASK])
             assert self._trackers, 'a running trial has the clutches of its Ready'
             robot = {arm: self._arm_state(request, arm) for arm in self._trackers}
-            if not self._hold:
+            # While the policy drives, the hold follows the arms, so the arms do not jump at Take over.
+            if not self._hold or (self._takeover and not self._teleoperator_drives):
                 self._hold = dict(robot)
             sample = self._newest_sample()
             events, self._events = self._events, []
+            if self._frames == 0:
+                # `Takeover` takes the presses of the first element as presses from before the episode, so a switch
+                # waits for the second frame.
+                self._events = [(source, event) for source, event in events if event in SWITCH_FIELDS]
+                events = [(source, event) for source, event in events if event not in SWITCH_FIELDS]
             element = self._apply(sample, events, {arm: pose for arm, (pose, _) in robot.items()})
             self._frames += 1
             return element
@@ -917,6 +987,8 @@ class TeleopService:
         # In UMI mode control is always on, and the clutch does nothing
         umi = tracker.is_umi_mode
         for _ in [event for source, event in events if source == controller and event is Event.CLUTCH and not umi]:
+            # Each change of control starts the grip again at the grip of the hold.
+            self._grips.pop(arm, None)
             if tracker.on:
                 tracker.turn_off()
                 self._log(f'{name} off ({clutch})')
@@ -934,7 +1006,12 @@ class TeleopService:
             else:
                 self._log(f'{name} off: the headset does not track the controller')
         if tracker.on and target is not None:
-            self._hold[arm] = target, 0.0 if buttons is None else ButtonMap.grip(buttons.values)
+            trigger = 0.0 if buttons is None else ButtonMap.grip(buttons.values)
+            if arm not in self._grips:
+                self._grips[arm] = _Grip(self._hold[arm][1], trigger)
+            self._hold[arm] = target, self._grips[arm].update(trigger)
+        if not tracker.on:
+            self._grips.pop(arm, None)
 
     def _apply(
         self,
@@ -950,14 +1027,32 @@ class TeleopService:
                     return self._end_trial(PolicyEnd.COMPLETE, 'hold B: Complete')
                 case Event.GIVE_UP:
                     return self._end_trial(PolicyEnd.GIVE_UP, 'hold the stick: Give up')
+                case Event.TAKE_OVER | Event.HAND_BACK:
+                    self._switch(event)
+        if self._takeover and not self._teleoperator_drives:
+            events = [(source, event) for source, event in events if event is not Event.CLUTCH]
         for arm in self._trackers:
             self._drive_arm(arm, sample, events, robot_poses[arm])
         return self._hold_element()
 
+    def _switch(self, event: Event) -> None:
+        """Apply a press of Take over or Hand back. A press that does not change the driver does nothing. At Hand back
+        control of each arm goes off. Hold the lock."""
+        if (event is Event.TAKE_OVER) == self._teleoperator_drives:
+            return
+        self._teleoperator_drives = event is Event.TAKE_OVER
+        self._presses[SWITCH_FIELDS[event]] = time.monotonic_ns()
+        cause = 'B: Take over' if self._teleoperator_drives else 'the stick: Hand back'
+        self._log(f'Teleop trial: {"the teleoperator" if self._teleoperator_drives else "the policy"} drives ({cause})')
+        for arm in [arm for arm, tracker in self._trackers.items() if tracker.on]:
+            self._trackers[arm].turn_off()
+            self._log(f'{self._arm_name(arm)} off ({cause})')
+
     def _hold_element(self) -> dict[str, Any]:
         """The element that sends the hold targets, arm after arm. Hold the lock."""
         assert self._hold, 'the first frame request sets the hold targets'
-        return {ACTION: np.concatenate([np.append(pose.as_vector(QUAT), grip) for pose, grip in self._hold.values()])}
+        action = np.concatenate([np.append(pose.as_vector(QUAT), grip) for pose, grip in self._hold.values()])
+        return {ACTION: action, **self._presses} if self._takeover else {ACTION: action}
 
     def end_session(self) -> None:
         """End the session of the trial. A trial that answered one frame stays for a client that opens its session
@@ -1031,7 +1126,8 @@ class TeleopModel(Model):
     @classmethod
     def client_stack(cls, settings: SessionParams) -> dict[str, Any]:
         """The client stack of a session: one frame for each call, the state of the arms at ``GRIPPER_SITE`` and the
-        images of the robot, the targets as commands, and the end of the trial."""
+        images of the robot, the targets as commands, and the end of the trial. A takeover trial has no end, and its
+        press fields are commands."""
         # TODO: A sim run that does not charge inference time holds its clock during each call, so a person cannot
         #  control it. Refuse such a run.
         if settings.video_bitrate is None:
@@ -1066,6 +1162,9 @@ class TeleopModel(Model):
             case Arms.BIMANUAL:
                 action = BimanualCartesianAction()
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
+        if settings.takeover:
+            presses = FieldCommands([SWITCH_FIELDS[Event.TAKE_OVER], SWITCH_FIELDS[Event.HAND_BACK]])
+            return Sequential(schedule, frame | (observation & action & presses) | images).to_spec()
         codec = frame | (observation & action & EndCommand()) | images
         return Sequential(EndOnField(), schedule, codec).to_spec()
 
