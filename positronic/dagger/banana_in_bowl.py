@@ -90,9 +90,6 @@ KEEP_RAD = 0.3  # the largest angle from its path that keeps the arm in ``DOWN``
 HOLD_M = 0.1  # the largest distance from the grip point of the origin of a banana in the grip
 OPEN = 0.1  # the largest observed grip of an open grip
 HELD_GRIP = (0.3, 0.9)  # the observed grip of a grip that closes on the banana and stops before its end
-STILL_M = 0.003  # m, the largest move of a grip point that stays still
-STILL_RAD = 0.03  # rad, the largest turn of a grip point that stays still
-STUCK_NS = 500_000_000  # how long a grip point stays still, short of its goal, before the expert gives up on it
 CLEAR_M = 0.12  # m, the least distance in y of the grip point of an arm out of the way from the banana
 # The poses of the banana and the bowl in the scene file of ``BananaInBowlTask``, from the env origin: the position, and
 # the rotation as a quaternion wxyz.
@@ -210,6 +207,10 @@ class BananaInBowl:
         self._still = start, now_ns  # a pose of the grip point, and the time from which the grip point stays near it
         self._turned = False  # whether the arm took the other grasp rotation as it stayed still, since the last grasp
 
+    def _stuck(self, now_ns: int, still_ns: int) -> bool:
+        """Whether a grip point that stays still from ``still_ns`` is stuck at ``now_ns``."""
+        return now_ns - still_ns >= self._statics.command.stuck_sec * 1e9
+
     def _heading(self, point: np.ndarray) -> float:
         """The angle about z of the direction from the mount to ``point``."""
         away = point[:2] - self._statics.mount[:2]
@@ -259,7 +260,7 @@ class BananaInBowl:
                 # An arm that stays still above the release height cannot get lower, most often as the banana touches
                 # the bowl.
                 low = pose.translation[2] <= release_z + REACH_M
-                stuck = self.phase in (Phase.LOWER, Phase.OPEN) and now_ns - self._still[1] >= STUCK_NS
+                stuck = self.phase in (Phase.LOWER, Phase.OPEN) and self._stuck(now_ns, self._still[1])
                 return Phase.OPEN if low or stuck else Phase.LOWER
             carry_z = bowl[2] + BOWL_HALF_HEIGHT + CARRY_CLEAR
             if pose.translation[2] >= carry_z - (self._statics.rise_margin if self.phase == Phase.CARRY else REACH_M):
@@ -273,7 +274,7 @@ class BananaInBowl:
             return Phase.PARK
         offset = pose.translation - grasp_point(banana) - [0.0, 0.0, GRASP_HEIGHT]
         # An arm that stays still near the approach pose cannot get closer to it, most often at the edge of its reach.
-        keep = self.phase in (Phase.DOWN, Phase.CLOSE) or now_ns - self._still[1] >= STUCK_NS
+        keep = self.phase in (Phase.DOWN, Phase.CLOSE) or self._stuck(now_ns, self._still[1])
         limit_m, limit_rad = (KEEP_M, KEEP_RAD) if keep else (REACH_M, REACH_RAD)
         if self.phase == Phase.CLOSE and grip > OPEN and np.linalg.norm(offset) <= limit_m:
             self._closing_ns = now_ns if self._closing_ns is None else self._closing_ns
@@ -338,12 +339,12 @@ class BananaInBowl:
         if not drives:
             self._command.restart(pose, now_ns)
             self._still = pose, now_ns
-        if apart(pose, self._still[0], STILL_M, STILL_RAD):
+        if apart(pose, self._still[0], self._statics.command.still_m, self._statics.command.still_rad):
             self._still = pose, now_ns
         goal = self._goal(pose, banana, bowl)
         short = (pose.rotation.inv * goal.rotation).angle > REACH_RAD
         far = np.linalg.norm(goal.translation - pose.translation) > (REACH_M if phase == Phase.DOWN else KEEP_M)
-        stuck = now_ns - max(self._still[1], self._phase_ns) >= STUCK_NS  # still since the phase began, or longer
+        stuck = self._stuck(now_ns, max(self._still[1], self._phase_ns))  # still since the phase began, or longer
         if (short or far) and stuck and phase in (Phase.RISE, Phase.ABOVE, Phase.DOWN):
             self._yaw, self._turned = self._yaw + np.pi, True
             self._command.pose, self._still = pose, (pose, now_ns)

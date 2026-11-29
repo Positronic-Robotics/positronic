@@ -78,9 +78,6 @@ KEEP_RAD = 0.3  # the largest angle from its path that keeps the arm in ``DOWN``
 HOLD_M = 0.03  # the largest distance from the grip point of the centre of a cube in the grip
 OPEN = 0.1  # the largest observed grip of an open grip
 HELD_GRIP = (0.15, 0.9)  # the observed grip of a grip that closes on a cube and stops before its end
-STILL_M = 0.003  # m, the largest move of a grip point that stays still
-STILL_RAD = 0.03  # rad, the largest turn of a grip point that stays still
-STUCK_NS = 500_000_000  # how long a grip point stays still, short of the commanded pose, before the expert turns it
 # The frames of the poses that the expert reads and commands: the frames of the one-arm rig.
 FRAMES = frames(keys.ONE_ARM)
 
@@ -130,8 +127,8 @@ class LiftCube:
     """The sub-goal of the arm for the cube, which it picks from the state at each step, and the pose that it commands.
 
     The grasp points down with x along a face of the cube. Of the four such rotations, it takes the one nearest the
-    last that it took. When the arm stops short of the commanded pose for ``STUCK_NS``, the IK of the sim finds no
-    solution there, most often for a joint at its limit. Then it takes the next rotation the other way.
+    last that it took. When the arm stops short of the commanded pose for the ``stuck_sec`` of ``command``, the IK of
+    the sim finds no solution there, most often for a joint at its limit. Then it takes the next rotation the other way.
 
     So that an arm that sags gets to each height, ``RISE`` goes ``rise_margin`` past the approach height, and ``LIFT``
     goes ``lift_margin`` past ``LIFT_HEIGHT``. An arm in ``ABOVE`` that sags by more than ``rise_margin`` goes back to
@@ -146,6 +143,7 @@ class LiftCube:
         self.goal = start  # the pose of the sub-goal of the phase
         self._rise_margin = rise_margin
         self._lift_z = TABLE_TOP + CUBE_HALF + LIFT_HEIGHT + lift_margin
+        self._tuning = command
         self._command = Command(start, now_ns, command)
         # The time at which the observed grip first got past ``OPEN`` in ``CLOSE``, or ``None``.
         self._closing_ns: int | None = None
@@ -200,10 +198,11 @@ class LiftCube:
         if not drives:
             self._command.restart(pose, now_ns)
             self._still = pose, now_ns
-        if apart(pose, self._still[0], STILL_M, STILL_RAD):
+        if apart(pose, self._still[0], self._tuning.still_m, self._tuning.still_rad):
             self._still = pose, now_ns
         short = apart(pose, self._command.pose, REACH_M, REACH_RAD)
-        if short and now_ns - self._still[1] >= STUCK_NS and phase not in (Phase.CLOSE, Phase.LIFT):
+        stuck = now_ns - self._still[1] >= self._tuning.stuck_sec * 1e9
+        if short and stuck and phase not in (Phase.CLOSE, Phase.LIFT):
             self._yaw -= (1.0 if wrap(self._yaw - yaw(pose.rotation)) >= 0 else -1.0) * np.pi / 2
             self._command.pose, self._still = pose, (pose, now_ns)
         self._command.follow(pose)

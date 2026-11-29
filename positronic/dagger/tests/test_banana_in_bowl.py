@@ -10,7 +10,7 @@ import pimm
 from positronic import geom, keys
 from positronic.dagger import banana_in_bowl as expert
 from positronic.dagger.banana_in_bowl import BANANA, BOWL, BananaInBowl, Phase, ReachStatics
-from positronic.dagger.expert import DOWN, object_key, wrap, yaw
+from positronic.dagger.expert import DOWN, CommandTuning, object_key, wrap, yaw
 from positronic.dagger.keys import CONTROL, HELPER_FIELDS, HELPER_HAND_BACK, HELPER_TAKE_OVER, POLICY, TELEOPERATOR
 from positronic.dagger.takeover import ControlObservation
 from positronic.drivers.roboarm import keys as roboarm_keys
@@ -41,6 +41,8 @@ _TABLE = 0.293
 _BANANA = np.array([0.81, -0.116, _TABLE + 0.018, 1.0, 0.0, 0.0, 0.0])
 _BOWL = np.array([0.86, 0.153, _TABLE + expert.BOWL_HALF_HEIGHT, 1.0, 0.0, 0.0, 0.0])
 _PERIOD_NS = 66_666_667
+# The control steps of RoboLab in the stuck time of the arms.
+_STUCK_STEPS = int(_ARMS[RIGHT].command.stuck_sec * 1e9) // _PERIOD_NS
 _HELD_GRIP = 0.6
 
 
@@ -414,7 +416,21 @@ def test_an_arm_that_stays_still_short_of_the_approach_pose_goes_down_from_where
     task.send(short)
     assert task.phase == Phase.ABOVE
 
-    for _ in range(expert.STUCK_NS // _PERIOD_NS + 1):
+    for _ in range(_STUCK_STEPS + 1):
+        task.send(short)
+    assert task.phase == Phase.DOWN
+
+
+def test_an_arm_that_stays_still_short_of_the_approach_pose_waits_the_stuck_time_of_its_command_tuning():
+    task = _Task(replace(_ARMS[RIGHT], command=CommandTuning(stuck_sec=1.0)))
+    above = _grasp() * geom.Transform3D(np.array([0.0, 0.0, -expert.APPROACH_HEIGHT]))
+    short = geom.Transform3D(above.translation - [0.018, 0.0, 0.0], above.rotation)
+    task.send(short)
+
+    for _ in range(_STUCK_STEPS + 1):
+        task.send(short)
+    assert task.phase == Phase.ABOVE
+    for _ in range(_STUCK_STEPS + 1):
         task.send(short)
     assert task.phase == Phase.DOWN
 
@@ -426,7 +442,7 @@ def test_an_arm_that_stays_still_above_the_release_height_opens_the_grip(task):
     task.send(above, grip=_HELD_GRIP, banana=banana, contact=True)
     assert task.phase == Phase.LOWER
 
-    for _ in range(expert.STUCK_NS // _PERIOD_NS):
+    for _ in range(_STUCK_STEPS):
         task.send(above, grip=_HELD_GRIP, banana=banana, contact=True)
     _, grip = task.send(above, grip=_HELD_GRIP, banana=banana, contact=True)
     assert task.phase == Phase.OPEN and grip == 0.0
@@ -442,7 +458,7 @@ def test_an_arm_that_stays_still_short_of_its_goal_takes_the_other_grasp_rotatio
     assert task.phase == phase
     before = yaw(task.goal.rotation)
 
-    for _ in range(expert.STUCK_NS // _PERIOD_NS + 1):
+    for _ in range(_STUCK_STEPS + 1):
         task.send(short)
     assert abs(wrap(yaw(task.goal.rotation) - before)) == pytest.approx(np.pi)
 
@@ -458,7 +474,7 @@ def test_the_grasp_takes_the_rotation_within_the_wrist_turn_unless_the_arm_took_
     short = geom.Transform3D(_grasp().translation + [0.05, 0.0, expert.APPROACH_HEIGHT], _grasp().rotation)
     task.send(short)
     if turned:
-        for _ in range(expert.STUCK_NS // _PERIOD_NS + 1):
+        for _ in range(_STUCK_STEPS + 1):
             task.send(short)
 
     goal_away = task.goal.translation[:2] - statics.mount[:2]

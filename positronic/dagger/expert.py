@@ -34,12 +34,16 @@ AT_GRIPPER_SITE = geom.Transform3D()
 
 @dataclass(frozen=True)
 class CommandTuning:
-    """How the commanded pose of a grip point moves toward a goal, and how far it can get from the grip point."""
+    """How the commanded pose of a grip point moves toward a goal, how far it can get from the grip point, and when
+    the grip point is stuck short of it."""
 
     speed: float = 0.15  # m/s, the largest speed of the commanded pose
     turn_speed: float = 1.5  # rad/s, the largest turn speed of the commanded pose
     track_m: float = 0.05  # the largest distance of the commanded pose from the grip point before it goes back there
     track_rad: float = 0.3  # the largest angle of the commanded pose from the grip point before it goes back there
+    still_m: float = 0.003  # the largest move of a grip point that stays still
+    still_rad: float = 0.03  # the largest turn of a grip point that stays still
+    stuck_sec: float = 0.5  # how long a grip point stays still, short of its goal, before the expert takes it as stuck
 
 
 # The tuning of the commanded pose of an expert that gets none.
