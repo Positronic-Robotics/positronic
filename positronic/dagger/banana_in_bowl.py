@@ -79,14 +79,6 @@ RELEASE_CLEAR = 0.035  # m, the height of the grip point above the bowl rim when
 TILT_PER_M = np.radians(60.0) / 0.16
 MAX_TILT = np.radians(60.0)
 PERIOD_NS = 20_000_000  # the time between two steps of the expert
-# How long the grip closes, from the first observed grip past ``OPEN``, before the expert checks that it holds the
-# banana.
-CLOSE_NS = 600_000_000
-OPEN_NS = 600_000_000  # how long the grip opens before the expert checks where the banana is
-REACH_M = 0.012  # the largest distance from a sub-goal pose of a grip point that is at it
-REACH_RAD = 0.15  # the largest angle from a sub-goal pose of a grip point that is at it
-KEEP_M = 0.025  # the largest distance from its path that keeps the arm in ``DOWN`` or ``CLOSE``
-KEEP_RAD = 0.3  # the largest angle from its path that keeps the arm in ``DOWN`` or ``CLOSE``
 HOLD_M = 0.1  # the largest distance from the grip point of the origin of a banana in the grip
 OPEN = 0.1  # the largest observed grip of an open grip
 HELD_GRIP = (0.3, 0.9)  # the observed grip of a grip that closes on the banana and stops before its end
@@ -254,19 +246,20 @@ class BananaInBowl:
         clear: bool,
         now_ns: int,
     ) -> Phase:
+        statics, tuning = self._statics, self._statics.command
         if _holds(pose, grip, banana, contact):
             release_z = bowl[2] + BOWL_HALF_HEIGHT + RELEASE_CLEAR
             if np.linalg.norm(banana[:2] - bowl[:2]) <= DROP_M:
                 # An arm that stays still above the release height cannot get lower, most often as the banana touches
                 # the bowl.
-                low = pose.translation[2] <= release_z + REACH_M
+                low = pose.translation[2] <= release_z + tuning.reach_m
                 stuck = self.phase in (Phase.LOWER, Phase.OPEN) and self._stuck(now_ns, self._still[1])
                 return Phase.OPEN if low or stuck else Phase.LOWER
             carry_z = bowl[2] + BOWL_HALF_HEIGHT + CARRY_CLEAR
-            if pose.translation[2] >= carry_z - (self._statics.rise_margin if self.phase == Phase.CARRY else REACH_M):
+            if pose.translation[2] >= carry_z - (statics.rise_margin if self.phase == Phase.CARRY else tuning.reach_m):
                 return Phase.CARRY
             return Phase.LIFT
-        if self.phase == Phase.OPEN and now_ns - self._phase_ns < OPEN_NS:
+        if self.phase == Phase.OPEN and now_ns - self._phase_ns < tuning.open_sec * 1e9:
             return Phase.OPEN
         if in_bowl(banana, bowl):
             return Phase.RETREAT
@@ -275,18 +268,18 @@ class BananaInBowl:
         offset = pose.translation - grasp_point(banana) - [0.0, 0.0, GRASP_HEIGHT]
         # An arm that stays still near the approach pose cannot get closer to it, most often at the edge of its reach.
         keep = self.phase in (Phase.DOWN, Phase.CLOSE) or self._stuck(now_ns, self._still[1])
-        limit_m, limit_rad = (KEEP_M, KEEP_RAD) if keep else (REACH_M, REACH_RAD)
+        limit_m, limit_rad = (tuning.keep_m, tuning.keep_rad) if keep else (tuning.reach_m, tuning.reach_rad)
         if self.phase == Phase.CLOSE and grip > OPEN and np.linalg.norm(offset) <= limit_m:
             self._closing_ns = now_ns if self._closing_ns is None else self._closing_ns
-            if now_ns - self._closing_ns < CLOSE_NS:
+            if now_ns - self._closing_ns < tuning.close_sec * 1e9:
                 return Phase.CLOSE
         turn = (pose.rotation.inv * self._grasp(banana)).angle
         if grip <= OPEN and np.linalg.norm(offset[:2]) <= limit_m and turn <= limit_rad:
-            if abs(offset[2]) <= REACH_M:
+            if abs(offset[2]) <= tuning.reach_m:
                 return Phase.CLOSE
-            if 0.0 < offset[2] <= APPROACH_HEIGHT + REACH_M:
+            if 0.0 < offset[2] <= APPROACH_HEIGHT + tuning.reach_m:
                 return Phase.DOWN
-        if offset[2] < APPROACH_HEIGHT - (self._statics.rise_margin if self.phase == Phase.ABOVE else REACH_M):
+        if offset[2] < APPROACH_HEIGHT - (statics.rise_margin if self.phase == Phase.ABOVE else tuning.reach_m):
             return Phase.RISE
         return Phase.ABOVE
 
@@ -339,11 +332,13 @@ class BananaInBowl:
         if not drives:
             self._command.restart(pose, now_ns)
             self._still = pose, now_ns
-        if apart(pose, self._still[0], self._statics.command.still_m, self._statics.command.still_rad):
+        tuning = self._statics.command
+        if apart(pose, self._still[0], tuning.still_m, tuning.still_rad):
             self._still = pose, now_ns
         goal = self._goal(pose, banana, bowl)
-        short = (pose.rotation.inv * goal.rotation).angle > REACH_RAD
-        far = np.linalg.norm(goal.translation - pose.translation) > (REACH_M if phase == Phase.DOWN else KEEP_M)
+        short = (pose.rotation.inv * goal.rotation).angle > tuning.reach_rad
+        limit_m = tuning.reach_m if phase == Phase.DOWN else tuning.keep_m
+        far = np.linalg.norm(goal.translation - pose.translation) > limit_m
         stuck = self._stuck(now_ns, max(self._still[1], self._phase_ns))  # still since the phase began, or longer
         if (short or far) and stuck and phase in (Phase.RISE, Phase.ABOVE, Phase.DOWN):
             self._yaw, self._turned = self._yaw + np.pi, True
