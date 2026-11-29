@@ -1,9 +1,9 @@
 """The setup steps a benchmark launcher composes, checked without a benchmark."""
 
 import fcntl
-import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -40,7 +40,7 @@ def test_a_second_setup_waits_while_the_first_holds_the_lock(tmp_path):
 
 def test_a_venv_is_made_only_where_it_is_absent(tmp_path, monkeypatch):
     runs: list[list[str]] = []
-    monkeypatch.setattr(subprocess, 'run', lambda command, **kwargs: runs.append(command))
+    monkeypatch.setattr(launcher, 'subprocess', SimpleNamespace(run=lambda command, **kwargs: runs.append(command)))
     venv = tmp_path / '.venv'
 
     assert launcher.ensure_venv(venv, '3.12') == venv / 'bin' / 'python'
@@ -52,7 +52,9 @@ def test_a_venv_is_made_only_where_it_is_absent(tmp_path, monkeypatch):
 
 def test_an_install_goes_into_the_named_venv(tmp_path, monkeypatch):
     calls: list[tuple[list[str], dict]] = []
-    monkeypatch.setattr(subprocess, 'run', lambda command, **kwargs: calls.append((command, kwargs)))
+    monkeypatch.setattr(
+        launcher, 'subprocess', SimpleNamespace(run=lambda command, **kwargs: calls.append((command, kwargs)))
+    )
 
     launcher.uv_pip_install(tmp_path, ['-c', 'pins.txt', 'numpy'], cwd=tmp_path / 'src')
 

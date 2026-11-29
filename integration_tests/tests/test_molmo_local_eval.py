@@ -1,4 +1,5 @@
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 from positronic_evals.evals import MOLMO_EPISODE_INDEX_KEY, EvalRef, public_eval
@@ -84,7 +85,11 @@ def test_a_log_without_the_recorded_score_fails(tmp_path, lines: tuple[str, ...]
 
 def test_a_relative_output_dir_reaches_the_eval_as_the_same_absolute_directory(tmp_path, monkeypatch):
     commands: list[list[str]] = []
-    monkeypatch.setattr(subprocess, 'run', lambda command, **kwargs: commands.append(command))
+    monkeypatch.setattr(
+        molmo_local_eval,
+        'subprocess',
+        SimpleNamespace(run=lambda command, **kwargs: commands.append(command), STDOUT=subprocess.STDOUT),
+    )
     monkeypatch.setattr(molmo_local_eval, 'check_run', lambda output, eval_name: None)
     monkeypatch.chdir(tmp_path)
 
