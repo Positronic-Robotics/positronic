@@ -12,7 +12,8 @@
     )
 
 Each round ``k`` writes to the folder ``output_dir/round_k``: ``records``, ``training_data``, ``converted`` and
-``checkpoint``.
+``checkpoint``. The ``trainer`` of ``run`` runs the convert and the train steps of each round: ``LocalTrainer`` on the
+host of the round driver, or ``PresignedTrainer`` (``positronic.dagger.presigned``) on a GPU job of another host.
 """
 
 import logging
@@ -52,7 +53,11 @@ from positronic.simulator.env_server.launcher import serve_subprocess
 # The time between two steps of ``RoundZeroPolicy``.
 PERIOD_NS = 20_000_000
 # The folders of a DAgger round. The converter and the trainer get them by these names.
-ROUND_FOLDERS = ('records', 'training_data', 'converted', 'checkpoint')
+RECORDS = 'records'
+TRAINING_DATA = 'training_data'
+CONVERTED = 'converted'
+CHECKPOINT = 'checkpoint'
+ROUND_FOLDERS = (RECORDS, TRAINING_DATA, CONVERTED, CHECKPOINT)
 
 
 def _hold(commands: Collection[str], obs: Obs) -> Commands:
@@ -182,8 +187,8 @@ class ModelCommands:
     def __post_init__(self):
         if not self.labels:
             raise ValueError('The model learns at least one label')
-        folders = _folders(Path('output'), 0)
-        server = _server_values(folders['checkpoint'], 'localhost', 0, self.license)
+        folders = round_folders(Path('output'), 0)
+        server = _server_values(folders[CHECKPOINT], 'localhost', 0, self.license)
         for name, command, values in (
             ('convert', self.convert, folders),
             ('train', self.train, folders),
@@ -195,13 +200,13 @@ class ModelCommands:
                 raise ValueError(f'The {name} command gets only {", ".join(values)}, but: {error!r}') from error
 
 
-def _folders(output: Path, index: int) -> dict[str, Path]:
+def round_folders(output: Path, index: int) -> dict[str, Path]:
     """The folders of DAgger round ``index``, by the names that the commands of the model give them."""
     return {name: output / f'round_{index}' / name for name in ROUND_FOLDERS}
 
 
 def _server_values(checkpoint: Path, host: str, port: int, license: str) -> dict[str, Any]:
-    return {'checkpoint': checkpoint, 'host': host, 'port': port, 'license': license}
+    return {CHECKPOINT: checkpoint, 'host': host, 'port': port, 'license': license}
 
 
 def _arguments(command: Sequence[str], values: Mapping[str, Any]) -> list[str]:
@@ -212,6 +217,23 @@ def _run(command: Sequence[str], values: Mapping[str, Any]) -> None:
     arguments = _arguments(command, values)
     logging.info('Running %s', ' '.join(arguments))
     subprocess.run(arguments, check=True)
+
+
+class Trainer(ABC):
+    """The host of the convert and the train steps of each round."""
+
+    @abstractmethod
+    def train(self, index: int, commands: Sequence[Sequence[str]], folders: Mapping[str, Path]) -> None:
+        """Run ``commands``, the convert and the train command of the model, in turn for DAgger round ``index`` in the
+        ``ROUND_FOLDERS`` ``folders``. Return when the checkpoint is in ``folders[CHECKPOINT]``."""
+
+
+class LocalTrainer(Trainer):
+    """Runs the commands on the host of the round driver."""
+
+    def train(self, index: int, commands: Sequence[Sequence[str]], folders: Mapping[str, Path]) -> None:
+        for command in commands:
+            _run(command, folders)
 
 
 @contextmanager
@@ -266,18 +288,19 @@ def _round(
     tasks: Sequence[Task],
     driver: AbstractContextManager[Policy],
     model: ModelCommands,
+    trainer: Trainer,
     folders: Mapping[str, Path],
     license_rule: LicenseRule,
     data: Sequence[DaggerDataset],
 ) -> list[DaggerDataset]:
     """DAgger round ``index`` in ``folders``: the Collect step of ``tasks`` with the policy of ``driver``, the training
-    data of ``data`` and of this round, and the convert and the train steps of ``model``. The value is ``data`` with the
-    data of this round."""
+    data of ``data`` and of this round, and the convert and the train steps of ``model`` on ``trainer``. The value is
+    ``data`` with the data of this round."""
     with driver as policy:
-        results = _collect(rig, tasks, policy, folders['records'], license_rule, takes_over_at_start=index == 0)
-    this_round = DaggerDataset(LocalDataset(folders['records']), rig.observations, model.labels, license_rule)
+        results = _collect(rig, tasks, policy, folders[RECORDS], license_rule, takes_over_at_start=index == 0)
+    this_round = DaggerDataset(LocalDataset(folders[RECORDS]), rig.observations, model.labels, license_rule)
     data = [*data, this_round]
-    write_training_data(data, folders['training_data'])
+    write_training_data(data, folders[TRAINING_DATA])
     logging.info(
         'Round %d: %d episodes, %d did the task, the license rule drops %d; %d teleoperator runs of %d steps in '
         'all; steps with no shadow action: %s. The training data has %d episodes of rounds 0 to %d.',
@@ -291,12 +314,11 @@ def _round(
         sum(len(each) for each in data),
         index,
     )
-    _run(model.convert, folders)
-    _run(model.train, folders)
+    trainer.train(index, (model.convert, model.train), folders)
     return data
 
 
-@cfn.config()
+@cfn.config(trainer=cfn.Config(LocalTrainer))
 def run(
     rig: Rig,
     tasks: Iterable[Task],
@@ -306,11 +328,12 @@ def run(
     output_dir: str,
     round_0_license: str,
     training_licenses: Collection[str],
+    trainer: Trainer,
 ) -> None:
     """Run ``rounds`` DAgger rounds of ``episodes`` episodes each on ``rig``, with the teleoperator of ``rig`` as the
     helper. Each episode takes the next task of ``tasks``. ``round_0_license`` is the license of ``RoundZeroPolicy``.
     The training data holds the teleoperator runs of each record that the license rule keeps with
-    ``training_licenses``."""
+    ``training_licenses``. ``trainer`` runs the convert and the train steps of each round."""
     if rounds < 1 or episodes < 1:
         raise ValueError(f'A run has at least one round of at least one episode, not {rounds} of {episodes}')
     license_rule = LicenseRule(training_licenses)
@@ -329,9 +352,11 @@ def run(
         driver: AbstractContextManager[Policy] = (
             nullcontext(RoundZeroPolicy(round_0_license, rig.commands))
             if index == 0
-            else _served(model, _folders(output, index - 1)['checkpoint'])
+            else _served(model, round_folders(output, index - 1)[CHECKPOINT])
         )
-        data = _round(index, rig, round_tasks, driver, model, _folders(output, index), license_rule, data)
+        folders = round_folders(output, index)
+        data = _round(index, rig, round_tasks, driver, model, trainer, folders, license_rule, data)
     logging.info(
-        'The checkpoint of the last round, the result of the run, is in %s', _folders(output, rounds - 1)['checkpoint']
+        'The checkpoint of the last round, the result of the run, is in %s',
+        round_folders(output, rounds - 1)[CHECKPOINT],
     )

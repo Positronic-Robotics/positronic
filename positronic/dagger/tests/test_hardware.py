@@ -15,6 +15,7 @@ from positronic import geom, keys
 from positronic.cfg import dagger
 from positronic.dagger import keys as dagger_keys
 from positronic.dagger.hardware import HardwareRig
+from positronic.dagger.presigned import PresignedTrainer, write_rig_urls
 from positronic.dagger.rounds import ModelCommands, RoundZeroPolicy, run
 from positronic.dagger.takeover import Event, EventKind
 from positronic.dagger.teleoperator import Teleoperator
@@ -226,3 +227,15 @@ def test_the_yambox_config_builds_a_hardware_rig_of_two_arms_and_the_bottles_tas
     task = next(iter(dagger.bottles.instantiate()))
     assert eval_keys.SCENE in task.prepare_args
     assert {keys.arm_channel(eval_keys.ARM, arm) for arm in keys.BIMANUAL_ARMS} <= task.prepare_args.keys()
+
+
+def test_the_yambox_run_trains_on_a_gpu_vm_and_runs_the_policy_server_in_the_lerobot_environment(tmp_path):
+    urls = tmp_path / 'rig.json'
+    write_rig_urls(urls, [])
+    config = dagger.yambox_bottles.override(**{'model.license': 'internal', 'trainer.urls': str(urls)})
+
+    model, trainer = config.kwargs['model'].instantiate(), config.kwargs['trainer'].instantiate()
+
+    assert isinstance(trainer, PresignedTrainer)
+    assert model.serve[0] == '.venv-lerobot/bin/python'
+    assert model.convert[0] == model.train[0] == 'python'
