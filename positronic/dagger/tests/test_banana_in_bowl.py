@@ -1,3 +1,4 @@
+import math
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
@@ -43,6 +44,7 @@ _BOWL = np.array([0.86, 0.153, _TABLE + expert.BOWL_HALF_HEIGHT, 1.0, 0.0, 0.0, 
 _PERIOD_NS = 66_666_667
 # The control steps of RoboLab in the stuck time of the arms.
 _STUCK_STEPS = int(_ARMS[RIGHT].command.stuck_sec * 1e9) // _PERIOD_NS
+_OPEN_NS = int(_ARMS[RIGHT].command.open_sec * 1e9)  # the open time of the grip of the arms
 _HELD_GRIP = 0.6
 
 
@@ -275,14 +277,35 @@ def test_above_the_banana_and_aligned_the_expert_goes_down_and_at_the_grasp_pose
     assert task.phase == Phase.CLOSE and grip == 1.0
 
 
-def test_a_grip_that_closes_late_at_the_grasp_pose_stays_in_close(task):
+@pytest.mark.parametrize(('reach_m', 'phase'), [(0.012, Phase.ABOVE), (0.02, Phase.DOWN)])
+def test_an_arm_goes_down_from_the_approach_pose_within_the_reach_distance_of_its_command_tuning(reach_m, phase):
+    task = _Task(replace(_ARMS[RIGHT], command=CommandTuning(reach_m=reach_m)))
+    above = _grasp() * geom.Transform3D(np.array([0.0, 0.0, -expert.APPROACH_HEIGHT]))
+    task.send(geom.Transform3D(above.translation - [0.016, 0.0, 0.0], above.rotation))
+    assert task.phase == phase
+
+
+@pytest.mark.parametrize(('keep_m', 'phase'), [(0.025, Phase.DOWN), (0.015, Phase.RISE)])
+def test_an_arm_in_down_keeps_to_its_path_within_the_keep_distance_of_its_command_tuning(keep_m, phase):
+    task = _Task(replace(_ARMS[RIGHT], command=CommandTuning(keep_m=keep_m)))
+    above = _grasp() * geom.Transform3D(np.array([0.0, 0.0, -expert.APPROACH_HEIGHT / 2]))
+    task.send(above)
+    assert task.phase == Phase.DOWN
+
+    task.send(geom.Transform3D(above.translation - [0.02, 0.0, 0.0], above.rotation))
+    assert task.phase == phase
+
+
+@pytest.mark.parametrize('close_sec', [0.6, 1.0])
+def test_a_grip_that_closes_late_at_the_grasp_pose_stays_in_close_for_the_close_time_of_its_command_tuning(close_sec):
+    task = _Task(replace(_ARMS[RIGHT], command=CommandTuning(close_sec=close_sec)))
     phases = []
-    for index in range(30):  # 2 s: open for 1 s, then closing
+    for index in range(40):  # open for 1 s, then closing
         grip = 0.0 if index < 15 else min(0.05 * (index - 14), 0.25)
         task.send(_grasp(), grip=grip)
         phases.append(task.phase)
-    # The check of the hold comes CLOSE_NS after the grip got past OPEN, at step 17.
-    closing = 17 + -(-expert.CLOSE_NS // _PERIOD_NS)
+    # The check of the hold comes ``close_sec`` after the grip got past ``OPEN``, at step 17.
+    closing = 17 + math.ceil(close_sec * 1e9 / _PERIOD_NS)
     assert phases[:closing] == [Phase.CLOSE] * closing
     assert phases[closing] != Phase.CLOSE
 
@@ -342,11 +365,25 @@ def test_after_the_banana_falls_into_the_bowl_the_expert_retreats_up_with_the_gr
     release = _down_at(np.append(_BOWL[:2], rim + expert.RELEASE_CLEAR))
     in_bowl = np.concatenate([_BOWL[:3], _BANANA[3:]])
     task.send(release, grip=_HELD_GRIP, banana=in_bowl, contact=True)
-    task.time_ns += expert.OPEN_NS
+    task.time_ns += _OPEN_NS
 
     pose, grip = task.send(release, grip=0.0, banana=in_bowl)
     assert task.phase == Phase.RETREAT and grip == 0.0
     assert pose.translation[2] > release.translation[2]
+
+
+def test_the_expert_keeps_the_grip_open_for_the_open_time_of_its_command_tuning_before_it_retreats():
+    task = _Task(replace(_ARMS[RIGHT], command=CommandTuning(open_sec=1.0)))
+    release = _down_at(np.append(_BOWL[:2], _BOWL[2] + expert.BOWL_HALF_HEIGHT + expert.RELEASE_CLEAR))
+    in_bowl = np.concatenate([_BOWL[:3], _BANANA[3:]])
+    task.send(release, grip=_HELD_GRIP, banana=in_bowl, contact=True)
+    task.time_ns += _OPEN_NS
+
+    _, grip = task.send(release, grip=0.0, banana=in_bowl)
+    assert task.phase == Phase.OPEN and grip == 0.0
+    task.time_ns += 1_000_000_000 - _OPEN_NS
+    task.send(release, grip=0.0, banana=in_bowl)
+    assert task.phase == Phase.RETREAT
 
 
 # Where a banana rests after the grip opens above the bowl and the banana does not get in: on the table far from the
@@ -363,7 +400,7 @@ def test_a_banana_that_does_not_get_in_the_bowl_after_the_grip_opens_is_grasped_
     rim = _BOWL[2] + expert.BOWL_HALF_HEIGHT
     release = _down_at(np.append(_BOWL[:2], rim + expert.RELEASE_CLEAR))
     task.send(release, grip=_HELD_GRIP, banana=np.concatenate([_BOWL[:3], _BANANA[3:]]), contact=True)
-    task.time_ns += expert.OPEN_NS
+    task.time_ns += _OPEN_NS
 
     task.send(release, grip=0.0, banana=banana)
     assert task.phase in (Phase.RISE, Phase.ABOVE)

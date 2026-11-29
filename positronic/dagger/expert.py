@@ -34,8 +34,8 @@ AT_GRIPPER_SITE = geom.Transform3D()
 
 @dataclass(frozen=True)
 class CommandTuning:
-    """How the commanded pose of a grip point moves toward a goal, how far it can get from the grip point, and when
-    the grip point is stuck short of it."""
+    """How the commanded pose of a grip point moves toward a goal and how far it can get from the grip point. When the
+    grip point is at a sub-goal, keeps to its path or is stuck short of it. How long the grip closes and opens."""
 
     speed: float = 0.15  # m/s, the largest speed of the commanded pose
     turn_speed: float = 1.5  # rad/s, the largest turn speed of the commanded pose
@@ -44,9 +44,17 @@ class CommandTuning:
     still_m: float = 0.003  # the largest move of a grip point that stays still
     still_rad: float = 0.03  # the largest turn of a grip point that stays still
     stuck_sec: float = 0.5  # how long a grip point stays still, short of its goal, before the expert takes it as stuck
+    reach_m: float = 0.012  # the largest distance from a sub-goal pose of a grip point that is at it
+    reach_rad: float = 0.15  # the largest angle from a sub-goal pose of a grip point that is at it
+    keep_m: float = 0.025  # the largest distance from its path of a grip point that keeps to it
+    keep_rad: float = 0.3  # the largest angle from its path of a grip point that keeps to it
+    # How long the grip closes, from the first observed grip past open, before the expert checks that it holds the
+    # object.
+    close_sec: float = 0.6
+    open_sec: float = 0.6  # how long the grip opens before the expert checks where the object is
 
 
-# The tuning of the commanded pose of an expert that gets none.
+# The command tuning of an expert that gets none.
 COMMAND_TUNING = CommandTuning()
 
 
@@ -59,7 +67,7 @@ class ArmStatics:
     # Where the expert moves the grip point to get the arm out of the way, measured from the mount. The grip point
     # points down there, so the IK must reach it with the grip down.
     park: np.ndarray
-    command: CommandTuning = field(default=COMMAND_TUNING, kw_only=True)  # how the commanded pose of the arm moves
+    command: CommandTuning = field(default=COMMAND_TUNING, kw_only=True)  # how the expert commands the arm
 
 
 def yaw(rotation: geom.Rotation) -> float:

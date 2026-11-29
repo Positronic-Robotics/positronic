@@ -69,12 +69,6 @@ LIFT_HEIGHT = 0.04  # m, how far the bottom of the cube must be above the table 
 CUBE_POSE = f'.{GT_STATE_OBJECTS}.{CUBE_NAME}.{GT_STATE_POSE}'
 APPROACH_HEIGHT = 0.08  # m, the height of the grip point above the cube centre before the expert goes down
 PERIOD_NS = 20_000_000  # the time between two steps of the expert
-# How long the grip closes, from the first observed grip past ``OPEN``, before the expert checks that it holds the cube.
-CLOSE_NS = 600_000_000
-REACH_M = 0.012  # the largest distance from a sub-goal pose of a grip point that is at it
-REACH_RAD = 0.15  # the largest angle from a sub-goal pose of a grip point that is at it
-KEEP_M = 0.025  # the largest distance from its path that keeps the arm in ``DOWN`` or ``CLOSE``
-KEEP_RAD = 0.3  # the largest angle from its path that keeps the arm in ``DOWN`` or ``CLOSE``
 HOLD_M = 0.03  # the largest distance from the grip point of the centre of a cube in the grip
 OPEN = 0.1  # the largest observed grip of an open grip
 HELD_GRIP = (0.15, 0.9)  # the observed grip of a grip that closes on a cube and stops before its end
@@ -159,19 +153,20 @@ class LiftCube:
         if _holds(pose, grip, cube, contact):
             return Phase.LIFT
         offset = pose.translation - cube[:3]
+        tuning = self._tuning
         keep = self.phase in (Phase.DOWN, Phase.CLOSE)
-        limit_m, limit_rad = (KEEP_M, KEEP_RAD) if keep else (REACH_M, REACH_RAD)
+        limit_m, limit_rad = (tuning.keep_m, tuning.keep_rad) if keep else (tuning.reach_m, tuning.reach_rad)
         if self.phase == Phase.CLOSE and grip > OPEN and np.linalg.norm(offset) <= limit_m:
             self._closing_ns = now_ns if self._closing_ns is None else self._closing_ns
-            if now_ns - self._closing_ns < CLOSE_NS:
+            if now_ns - self._closing_ns < tuning.close_sec * 1e9:
                 return Phase.CLOSE
         turn = (pose.rotation.inv * self._grasp(cube[3:])).angle
         if grip <= OPEN and np.linalg.norm(offset[:2]) <= limit_m and turn <= limit_rad:
-            if abs(offset[2]) <= REACH_M:
+            if abs(offset[2]) <= tuning.reach_m:
                 return Phase.CLOSE
-            if 0.0 < offset[2] <= APPROACH_HEIGHT + REACH_M:
+            if 0.0 < offset[2] <= APPROACH_HEIGHT + tuning.reach_m:
                 return Phase.DOWN
-        if offset[2] < APPROACH_HEIGHT - (self._rise_margin if self.phase == Phase.ABOVE else REACH_M):
+        if offset[2] < APPROACH_HEIGHT - (self._rise_margin if self.phase == Phase.ABOVE else tuning.reach_m):
             return Phase.RISE
         return Phase.ABOVE
 
@@ -200,7 +195,7 @@ class LiftCube:
             self._still = pose, now_ns
         if apart(pose, self._still[0], self._tuning.still_m, self._tuning.still_rad):
             self._still = pose, now_ns
-        short = apart(pose, self._command.pose, REACH_M, REACH_RAD)
+        short = apart(pose, self._command.pose, self._tuning.reach_m, self._tuning.reach_rad)
         stuck = now_ns - self._still[1] >= self._tuning.stuck_sec * 1e9
         if short and stuck and phase not in (Phase.CLOSE, Phase.LIFT):
             self._yaw -= (1.0 if wrap(self._yaw - yaw(pose.rotation)) >= 0 else -1.0) * np.pi / 2
