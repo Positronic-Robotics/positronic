@@ -21,6 +21,7 @@ _TRAIN = (*_STUB, 'train', '--input_path={converted}', '--output_dir={checkpoint
 #   `vm-<n>.deleted`. A VM is STOPPED and reconciles at the first check, as a new Nebius VM is, and then it runs at the
 #   address `vm-<n>`.
 # - `ssh` runs the command on this host, with the stubs of the VM and the files of the VM in `state/<address>`.
+# - The file `state/fail-delete` makes each delete fail, and `state/no-ssh` makes each ssh fail to connect.
 # - `docker run` runs the job at once, and `wait` and `logs` give its exit code and its output.
 _NEBIUS = """
 command = arguments[:3]
@@ -49,10 +50,14 @@ elif command == ['compute', 'instance', 'get-by-name']:
         interface = {'public_ip_address': {'address': f'{vm}/32'}}
         print(json.dumps({'status': {'state': 'RUNNING', 'network_interfaces': [interface]}}))
 elif command == ['compute', 'instance', 'delete']:
+    if (state / 'fail-delete').exists():
+        sys.exit('code = Internal')
     vm = arguments[arguments.index('--id') + 1].removeprefix('computeinstance-')
     (state / f'{vm}.json').rename(state / f'{vm}.deleted')
 """
 _SSH = """
+if (state / 'no-ssh').exists():
+    sys.exit(255)
 host, remote = arguments[-2:]
 files = state / host.removeprefix('ubuntu@')
 files.mkdir(exist_ok=True)
@@ -137,6 +142,24 @@ class _KeyHost(threading.Thread):
             self.error = error
 
 
+@pytest.fixture
+def key_hosts(cloud):
+    """Start a ``_KeyHost`` with the arguments of ``_KeyHost``. Each one ends before the stubs of ``cloud`` go, so that
+    no thread runs the real nebius CLI."""
+    started = []
+
+    def start(*arguments, **options) -> _KeyHost:
+        key_host = _KeyHost(*arguments, **options)
+        key_host.start()
+        started.append(key_host)
+        return key_host
+
+    yield start
+    for key_host in started:
+        key_host.join(timeout=60.0)
+        assert not key_host.is_alive()
+
+
 def _wait_for(path: Path) -> None:
     while not path.exists():
         time.sleep(0.01)
@@ -160,13 +183,12 @@ def _option(vm: dict, name: str) -> str:
 
 @pytest.mark.timeout(120.0)
 def test_each_round_trains_on_a_vm_that_is_deleted_when_it_ends_and_the_round_driver_gets_its_checkpoint(
-    tmp_path, cloud
+    tmp_path, cloud, key_hosts
 ):
     _, state, ssh_key = cloud
     rig_urls = tmp_path / 'key' / 'rig.json'
     rig_urls.parent.mkdir()
-    key_host = _KeyHost(rig_urls, ssh_key, rounds=2)
-    key_host.start()
+    key_host = key_hosts(rig_urls, ssh_key, rounds=2)
     _wait_for(rig_urls)
     trainer = presigned.PresignedTrainer(str(rig_urls), poll_s=0.01)
 
@@ -186,11 +208,10 @@ def test_each_round_trains_on_a_vm_that_is_deleted_when_it_ends_and_the_round_dr
 
 
 @pytest.mark.timeout(120.0)
-def test_a_round_whose_vms_put_no_checkpoint_gets_a_failure_that_stops_the_round_driver(tmp_path, cloud):
+def test_a_round_whose_vms_put_no_checkpoint_gets_a_failure_that_stops_the_round_driver(tmp_path, cloud, key_hosts):
     _, state, ssh_key = cloud
     rig_urls = tmp_path / 'rig.json'
-    key_host = _KeyHost(rig_urls, ssh_key, rounds=1, attempts=2)
-    key_host.start()
+    key_host = key_hosts(rig_urls, ssh_key, rounds=1, attempts=2)
     _wait_for(rig_urls)
 
     with pytest.raises(RuntimeError, match='No GPU job trained round 0: .*2 VMs ended with no checkpoint'):
@@ -215,11 +236,10 @@ def test_a_run_whose_name_the_bucket_has_is_refused_before_it_signs_any_url(tmp_
 
 
 @pytest.mark.timeout(120.0)
-def test_a_vm_is_a_preemptible_vm_of_the_config_with_the_labels_of_its_run_and_a_deadline(tmp_path, cloud):
+def test_a_vm_is_a_preemptible_vm_of_the_config_with_the_labels_of_its_run_and_a_deadline(tmp_path, cloud, key_hosts):
     _, state, ssh_key = cloud
     rig_urls = tmp_path / 'rig.json'
-    key_host = _KeyHost(rig_urls, ssh_key, rounds=1, attempts=1)
-    key_host.start()
+    key_host = key_hosts(rig_urls, ssh_key, rounds=1, attempts=1)
     _wait_for(rig_urls)
     with pytest.raises(RuntimeError):
         presigned.PresignedTrainer(str(rig_urls), poll_s=0.01).train(0, ('false',), _rig_folders(tmp_path, 0, []))
@@ -236,11 +256,45 @@ def test_a_vm_is_a_preemptible_vm_of_the_config_with_the_labels_of_its_run_and_a
 
 
 @pytest.mark.timeout(120.0)
-def test_a_vm_past_its_deadline_is_deleted_and_its_round_gets_a_failure(tmp_path, cloud):
+def test_a_vm_past_its_deadline_is_deleted_and_its_round_gets_a_failure(tmp_path, cloud, key_hosts):
     _, state, ssh_key = cloud
     rig_urls = tmp_path / 'rig.json'
-    key_host = _KeyHost(rig_urls, ssh_key, rounds=1, attempts=1, hours=0)
-    key_host.start()
+    key_host = key_hosts(rig_urls, ssh_key, rounds=1, attempts=1, hours=0)
+    _wait_for(rig_urls)
+
+    with pytest.raises(RuntimeError, match='No GPU job trained round 0'):
+        presigned.PresignedTrainer(str(rig_urls), poll_s=0.01).train(0, _TRAIN, _rig_folders(tmp_path, 0, []))
+    key_host.join()
+
+    assert len(_vms(state, 'deleted')) == 1
+    assert _vms(state, 'json') == []
+
+
+@pytest.mark.timeout(120.0)
+def test_a_vm_that_the_host_cannot_delete_stops_the_key_host_with_no_next_attempt(tmp_path, cloud, key_hosts):
+    _, state, ssh_key = cloud
+    (state / 'fail-delete').touch()
+    rig_urls = tmp_path / 'rig.json'
+    key_host = key_hosts(rig_urls, ssh_key, rounds=2, attempts=2)
+    _wait_for(rig_urls)
+    trainer = presigned.PresignedTrainer(str(rig_urls), poll_s=0.01)
+
+    trainer.train(0, _TRAIN, _rig_folders(tmp_path, 0, []))
+    key_host.join()
+
+    assert isinstance(key_host.error, nebius.VmNotDeleted)
+    assert len(_vms(state, 'json')) == 1
+    with pytest.raises(RuntimeError, match='No GPU job trained round 1: .*The key host stopped: .*Delete it by hand'):
+        trainer.train(1, _TRAIN, _rig_folders(tmp_path, 1, []))
+
+
+@pytest.mark.timeout(120.0)
+def test_a_vm_that_ssh_cannot_reach_is_deleted_after_the_connect_time(tmp_path, monkeypatch, cloud, key_hosts):
+    _, state, ssh_key = cloud
+    (state / 'no-ssh').touch()
+    monkeypatch.setattr(nebius, '_CONNECT_S', 0.2)
+    rig_urls = tmp_path / 'rig.json'
+    key_host = key_hosts(rig_urls, ssh_key, rounds=1, attempts=1)
     _wait_for(rig_urls)
 
     with pytest.raises(RuntimeError, match='No GPU job trained round 0'):

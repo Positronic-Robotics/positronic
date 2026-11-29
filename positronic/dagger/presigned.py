@@ -102,13 +102,20 @@ def _folder_urls(data: Mapping[str, Any]) -> FolderUrls:
     return FolderUrls(data['manifest'], tuple(data['parts']))
 
 
-def write_rig_urls(path: Path, urls: Sequence[RoundUrls]) -> None:
-    """Write the URLs of the round driver for each round to ``path``, which only its owner can read: the URLs give
-    access until they expire."""
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+def write_private(path: Path, text: str) -> None:
+    """Write ``text`` to ``path``, which only its owner can read. A new file replaces ``path`` at once, so a reader
+    never sees a part of it."""
+    partial = path.with_name(f'.{path.name}.partial')
+    descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.fchmod(descriptor, 0o600)
     with os.fdopen(descriptor, 'w') as file:
-        json.dump([asdict(each) for each in urls], file)
+        file.write(text)
+    os.replace(partial, path)
+
+
+def write_rig_urls(path: Path, urls: Sequence[RoundUrls]) -> None:
+    """Write the URLs of the round driver for each round to ``path``. The URLs give access until they expire."""
+    write_private(path, json.dumps([asdict(each) for each in urls]))
 
 
 def job_urls_json(urls: JobUrls) -> str:
@@ -199,28 +206,31 @@ def _slice(file: IO[bytes], start: int, length: int) -> Iterator[bytes]:
         yield chunk
 
 
+def _succeeded(response: httpx.Response) -> httpx.Response:
+    """``response``, when it succeeded. The error leaves out the query of the URL, which holds the signature."""
+    if response.is_error:
+        url = response.request.url.copy_with(query=None)
+        body = response.read().decode(errors='replace')[:300]
+        raise RuntimeError(f'{response.request.method} {url} gave {response.status_code}: {body}')
+    return response
+
+
 def _put(url: str, file: IO[bytes], start: int, length: int) -> None:
     def put():
         headers = {'Content-Length': str(length)}
-        httpx.put(url, content=_slice(file, start, length), headers=headers, timeout=_TIMEOUT).raise_for_status()
+        _succeeded(httpx.put(url, content=_slice(file, start, length), headers=headers, timeout=_TIMEOUT))
 
     _retry(put)
 
 
 def put_bytes(url: str, data: bytes) -> None:
     """Put ``data`` through the PUT URL ``url``."""
-    _retry(lambda: httpx.put(url, content=data, timeout=_TIMEOUT).raise_for_status())
+    _retry(lambda: _succeeded(httpx.put(url, content=data, timeout=_TIMEOUT)))
 
 
 def get_bytes(url: str) -> bytes:
     """The object of the GET URL ``url``."""
-
-    def get():
-        response = httpx.get(url, timeout=_TIMEOUT)
-        response.raise_for_status()
-        return response.content
-
-    return _retry(get)
+    return _retry(lambda: _succeeded(httpx.get(url, timeout=_TIMEOUT)).content)
 
 
 def exists(url: str) -> bool:
@@ -228,10 +238,7 @@ def exists(url: str) -> bool:
 
     def get():
         response = httpx.get(url, headers={'Range': 'bytes=0-0'}, timeout=_TIMEOUT)
-        if response.status_code == httpx.codes.NOT_FOUND:
-            return False
-        response.raise_for_status()
-        return True
+        return response.status_code != httpx.codes.NOT_FOUND and bool(_succeeded(response))
 
     return _retry(get)
 
@@ -267,7 +274,7 @@ def get_folder(urls: FolderUrls, folder: Path) -> None:
                 archive.seek(start)
                 archive.truncate()
                 with httpx.stream('GET', url, timeout=_TIMEOUT) as response:
-                    response.raise_for_status()
+                    _succeeded(response)
                     for chunk in response.iter_bytes(_CHUNK):
                         archive.write(chunk)
 
@@ -300,18 +307,33 @@ class PresignedTrainer(Trainer):
         if index >= len(self._urls):
             raise ValueError(f'The URLs of the round driver are for {len(self._urls)} rounds, so not for round {index}')
         urls = self._urls[index]
+        if self._trained(index, urls):
+            raise ValueError(
+                f'The bucket has a checkpoint of round {index}, so the URLs are of a run that started before. Start '
+                'the key host with a new run name'
+            )
         put_folder(folders[RECORDS], urls.episodes)
         put_bytes(urls.command, json.dumps(list(command)).encode())
         put_folder(folders[CONVERTED], urls.dataset)
         logging.info('Round %d: the dataset is in the bucket. Waiting for the checkpoint of a GPU job', index)
         deadline = time.monotonic() + self._timeout_s
-        while not exists(urls.checkpoint.manifest):
-            if exists(urls.failure):
-                raise RuntimeError(f'No GPU job trained round {index}: {get_bytes(urls.failure).decode()}')
+        while not self._trained(index, urls):
             if time.monotonic() > deadline:
                 raise TimeoutError(f'No checkpoint of round {index} came in {self._timeout_s} s')
             time.sleep(self._poll_s)
         get_folder(urls.checkpoint, folders[CHECKPOINT])
+
+    @staticmethod
+    def _trained(index: int, urls: RoundUrls) -> bool:
+        """Whether the checkpoint of round ``index`` is in the bucket. Raise when the key host put a failure. A wait
+        for a GPU job takes hours, so a bucket out of reach is no error."""
+        try:
+            if exists(urls.failure):
+                raise RuntimeError(f'No GPU job trained round {index}: {get_bytes(urls.failure).decode()}')
+            return exists(urls.checkpoint.manifest)
+        except httpx.TransportError as error:
+            logging.warning('Round %d: the bucket is out of reach: %r. Trying again', index, error)
+            return False
 
 
 @cfn.config(work_dir='/tmp/dagger')

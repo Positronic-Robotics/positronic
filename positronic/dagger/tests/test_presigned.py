@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import boto3
+import httpx
 import pytest
 from botocore.config import Config
 
@@ -166,14 +167,85 @@ def test_the_url_file_of_the_round_driver_is_for_its_owner_only(tmp_path, s3):
 
 
 @pytest.mark.timeout(60.0)
-def test_a_failure_from_the_key_host_stops_the_train_step_with_its_text(tmp_path, s3):
+def _when_the_dataset_is_in(store, action) -> threading.Thread:
+    """``action`` on a thread, when the dataset of round 0 is in the bucket."""
+    _, objects = store
+    manifest = f'{_BUCKET}/{presigned.round_prefix(_RUN, 0)}{presigned.DATASET}{presigned.MANIFEST}'
+
+    def wait_then_act():
+        while manifest not in objects:
+            time.sleep(0.01)
+        action()
+
+    thread = threading.Thread(target=wait_then_act)
+    thread.start()
+    return thread
+
+
+@pytest.mark.timeout(60.0)
+def test_a_failure_from_the_key_host_stops_the_train_step_with_its_text(tmp_path, s3, store):
     rig_file = tmp_path / 'rig.json'
     presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S))
     key = f'{presigned.round_prefix(_RUN, 0)}{presigned.CHECKPOINTS}{presigned.FAILURE}'
-    s3.put_object(Bucket=_BUCKET, Key=key, Body=b'no B300 is free')
+    key_host = _when_the_dataset_is_in(store, lambda: s3.put_object(Bucket=_BUCKET, Key=key, Body=b'no B300 is free'))
 
     with pytest.raises(RuntimeError, match='No GPU job trained round 0: no B300 is free'):
         presigned.PresignedTrainer(str(rig_file), poll_s=0.01).train(0, _TRAIN, _rig_folders(tmp_path, []))
+    key_host.join()
+
+
+def test_urls_whose_round_has_a_checkpoint_are_refused_before_any_put(tmp_path, s3, store):
+    rig_file = tmp_path / 'rig.json'
+    presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S))
+    key = f'{presigned.round_prefix(_RUN, 0)}{presigned.CHECKPOINTS}{presigned.MANIFEST}'
+    s3.put_object(Bucket=_BUCKET, Key=key, Body=b'{}')
+
+    with pytest.raises(ValueError, match='Start the key host with a new run name'):
+        presigned.PresignedTrainer(str(rig_file), poll_s=0.01).train(0, _TRAIN, _rig_folders(tmp_path, []))
+    _, objects = store
+    assert list(objects) == [f'{_BUCKET}/{key}']
+
+
+@pytest.mark.timeout(60.0)
+def test_the_wait_for_the_checkpoint_goes_on_when_the_bucket_is_out_of_reach_for_a_time(
+    tmp_path, monkeypatch, s3, store
+):
+    listed = [{'round': 0, 'record_uid': 'a'}]
+    rig_file, job_file = tmp_path / 'rig.json', tmp_path / 'job.json'
+    [rig] = presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S)
+    presigned.write_rig_urls(rig_file, [rig])
+    job_file.write_text(presigned.job_urls_json(presigned.sign_job(s3, _BUCKET, _RUN, 0, _EXPIRES_S)))
+    _, objects = store
+    dataset = f'{_BUCKET}/{presigned.round_prefix(_RUN, 0)}{presigned.DATASET}{presigned.MANIFEST}'
+    exists, outages = presigned.exists, [httpx.ConnectError('the network is down')]
+
+    def out_of_reach_once(url):
+        if url == rig.failure and dataset in objects and outages:
+            raise outages.pop()
+        return exists(url)
+
+    monkeypatch.setattr(presigned, 'exists', out_of_reach_once)
+    folders = _rig_folders(tmp_path, listed)
+    work = str(tmp_path / 'gpu')
+    gpu_job = _when_the_dataset_is_in(
+        store, lambda: presigned.job.override(urls=str(job_file), work_dir=work).instantiate()
+    )
+
+    presigned.PresignedTrainer(str(rig_file), poll_s=0.01).train(0, _TRAIN, folders)
+    gpu_job.join()
+
+    assert outages == []
+    checkpoint = json.loads((folders[CHECKPOINT] / stub_model.CHECKPOINT).read_text())
+    assert checkpoint['id'] == stub_model.checkpoint_id(listed)
+
+
+def test_an_error_of_the_bucket_leaves_out_the_signature_of_the_url(s3):
+    [rig] = presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S)
+
+    with pytest.raises(RuntimeError, match='gave 404') as error:
+        presigned.get_bytes(rig.failure)
+    assert 'Signature' not in str(error.value)
+    assert _key(rig.failure) in str(error.value)
 
 
 def test_a_round_that_the_urls_do_not_cover_is_refused(tmp_path, s3):
