@@ -1,8 +1,8 @@
-"""The license rule: training data keeps a record only when each source that drove or that a step used has a license
-that the caller allows.
+"""The license rule: training data keeps a record only when each source that drove has a license that the caller
+allows.
 
-The sources are the names in ``control.source`` and in ``control.uses``. The license of a source is in the metadata
-of the source in the record (``SOURCE_META``): at ``license``, from the ``meta()`` of a local source, and at
+The sources are the names in ``control.source``. The license of a source is in the metadata of the source in the
+record (``SOURCE_META``): at ``license``, from the ``meta()`` of a local source, and at
 ``server.license``, from the server metadata of a remote source::
 
     rule = LicenseRule({'apache-2.0', 'internal'})
@@ -12,14 +12,14 @@ of the source in the record (``SOURCE_META``): at ``license``, from the ``meta()
 
 from collections.abc import Collection
 
-from positronic.dagger.keys import CONTROL_SOURCE, CONTROL_USES, NO_LICENSE, POLICY, TELEOPERATOR
-from positronic.dagger.takeover import decode_uses
+from positronic.dagger.keys import CONTROL_SOURCE, NO_LICENSE
+from positronic.dagger.takeover import Driver
 from positronic.dataset.episode import Episode
 from positronic.policy.keys import LICENSE, POLICY_META, SERVER
 
 # The record keeps the metadata of each source under its prefix. The metadata of a ``Takeover`` is the metadata of its
-# policy, with the metadata of its helper under ``TELEOPERATOR``.
-SOURCE_META = {POLICY: POLICY_META, TELEOPERATOR: f'{POLICY_META}.{TELEOPERATOR}'}
+# policy, with the metadata of its teleoperator under ``Driver.TELEOPERATOR``.
+SOURCE_META = {Driver.POLICY: POLICY_META, Driver.TELEOPERATOR: f'{POLICY_META}.{Driver.TELEOPERATOR}'}
 
 
 def license_keys(name: str) -> tuple[str, ...]:
@@ -27,7 +27,7 @@ def license_keys(name: str) -> tuple[str, ...]:
     metadata. A source with no metadata in the record has no keys."""
     if name not in SOURCE_META:
         return ()
-    prefix = f'{SOURCE_META[name]}.'
+    prefix = f'{SOURCE_META[Driver(name)]}.'
     return prefix + LICENSE, f'{prefix}{SERVER}.{LICENSE}'
 
 
@@ -51,12 +51,8 @@ class LicenseRule:
 
     @staticmethod
     def _sources(record: Episode) -> set[str]:
-        """The name of each source that drove or that a step used in ``record``."""
-        sources = set(record[CONTROL_SOURCE].values()) if CONTROL_SOURCE in record else set()
-        if CONTROL_USES in record:
-            for uses in record[CONTROL_USES].values():
-                sources |= decode_uses(uses)
-        return sources
+        """The name of each source that drove in ``record``."""
+        return set(record[CONTROL_SOURCE].values()) if CONTROL_SOURCE in record else set()
 
     @staticmethod
     def _licenses(record: Episode, name: str) -> list[str]:

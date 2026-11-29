@@ -5,7 +5,7 @@ session waits for Ready, and each frame request gets the next target of the tele
 components only in its client stack. The service keeps the trial state and the clutch, so the input of the
 teleoperator stays in this process. The headset page shows the camera images of the run and the state of the trial.
 The teleoperator uses the buttons of the right controller. In a bimanual session, the left controller drives the left
-arm. In a takeover session the teleoperator is the helper of a DAgger run: the policy drives until a press of Take over.
+arm. In a takeover session the person is the teleoperator of a DAgger run: the policy drives until Take over.
 """
 
 import _thread
@@ -31,7 +31,7 @@ from positronic_model_server.websocket_wire import ServedUnixSocket, WebsocketWi
 from positronic_wire import wire
 
 from positronic import geom, keys
-from positronic.dagger.keys import CONTROL_GRIP, HELPER_HAND_BACK, HELPER_TAKE_OVER
+from positronic.dagger.keys import CONTROL_GRIP, PRESS_HAND_BACK, PRESS_TAKE_OVER
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webxr import LEFT, RIGHT, ControllerButtons
@@ -258,7 +258,7 @@ OTHERS_WIDTH = VIEW_SIZE[0] // 2
 ARM_CONTROLLERS: dict[str | None, str] = {None: RIGHT, keys.LEFT_ARM: LEFT, keys.RIGHT_ARM: RIGHT}
 
 # The press field of each switch of a takeover trial
-SWITCH_FIELDS = {Event.TAKE_OVER: HELPER_TAKE_OVER, Event.HAND_BACK: HELPER_HAND_BACK}
+SWITCH_FIELDS = {Event.TAKE_OVER: PRESS_TAKE_OVER, Event.HAND_BACK: PRESS_HAND_BACK}
 
 
 @dataclass(frozen=True)

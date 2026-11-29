@@ -2,35 +2,46 @@ import json
 import logging
 import socket
 import sys
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import islice
 from pathlib import Path
+from typing import Any
 
 import configuronic as cfn
 import numpy as np
 import pytest
 
-from positronic import keys
+import pimm
+from positronic import geom, keys
 from positronic.cfg import dagger
 from positronic.dagger import DAGGER_ROUND, RECORD_UID
 from positronic.dagger import keys as dagger_keys
 from positronic.dagger.banana_in_bowl import BananaInBowlExpert, layout
 from positronic.dagger.env_server import EnvServerRig
 from positronic.dagger.expert import CommandTuning
-from positronic.dagger.rounds import LocalTrainer, ModelCommands, Rig, RoundZeroPolicy, Trainer, round_folders, run
+from positronic.dagger.rounds import (
+    LocalTrainer,
+    ModelCommands,
+    Rig,
+    RoundZeroPolicy,
+    Station,
+    Trainer,
+    round_folders,
+    run,
+)
+from positronic.dagger.takeover import Driver
 from positronic.dagger.teleoperator import Teleoperator
-from positronic.dagger.tests import stub_model
-from positronic.dagger.tests import test_reader as reader_tests
+from positronic.dagger.tests import rigs, stub_model
 from positronic.dataset.episode import META_UID
 from positronic.dataset.local_dataset import LocalDataset
-from positronic.dataset.serializers import Serializer
-from positronic.drivers.roboarm.command import JointPosition
+from positronic.drivers.roboarm.command import CartesianPosition, JointPosition
+from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Policy
+from positronic.policy.base import Policy, PolicyRun, Runtime, Step
 from positronic.policy.executor import Executor
 from positronic.simulator.robolab import keys as robolab_keys
 
@@ -48,7 +59,7 @@ _STUB_MODEL = ModelCommands(
 )
 _NO_MODEL = ModelCommands(labels=_LABELS, convert=('true',), train=('true',), serve=('true',), license='test')
 _LOCAL_TRAINER = LocalTrainer()
-_SHADOW = f'{dagger_keys.SHADOW}.{dagger_keys.POLICY}.{_LABELS[0]}'
+_SHADOW = f'{dagger_keys.SHADOW}.{Driver.POLICY}.{_LABELS[0]}'
 
 
 def _joints(arm: str) -> str:
@@ -100,37 +111,43 @@ def test_a_model_command_that_does_not_fill_fails_when_the_config_is_made():
         ModelCommands(labels=_LABELS, convert=(), train=('--output_dir={checkpoint.parnt}',), serve=(), license='test')
 
 
-_TELEOPERATOR = RoundZeroPolicy('test', ())
+class _Holds(Policy):
+    """A teleoperator of the one arm of ``rigs.fake_embodiment``, which states the license ``license``. It commands
+    the measured pose and grip at each step. At the start of each episode it calls ``each_episode`` with the runtime
+    of the episode."""
+
+    def __init__(self, each_episode: Callable[[Runtime], None] = lambda runtime: None, license: str = 'test'):
+        self._each_episode = each_episode
+        self._license = license
+
+    def meta(self) -> dict[str, Any]:
+        frames: dict[str, EEFrame] = dict.fromkeys((keys.EE_POSE, keys.TARGET_EE_POSE), EEFrame(site=GRIPPER_SITE))
+        return {policy_keys.TYPE: 'holds', policy_keys.LICENSE: self._license, **ee_frames_entry(frames)}
+
+    def run(self, runtime: Runtime) -> PolicyRun:
+        obs = yield
+        self._each_episode(runtime)
+        while True:
+            pose = geom.Transform3D.from_vector(np.asarray(obs[keys.EE_POSE]), geom.Rotation.Representation.QUAT)
+            commands = {keys.ROBOT_COMMAND: CartesianPosition(pose), keys.TARGET_GRIP: float(obs[keys.GRIP])}
+            obs = yield Step(commands, runtime.time_ns + 20_000_000)
 
 
-class _NoSignals(Rig):
-    """A rig with no observation and no command channel."""
+class _Rig(Rig):
+    """A simulated rig of one ``FakeArm``, whose teleoperator is ``teleoperator``, and whose station runs
+    ``control_systems`` beside the embodiment. No signal ends an episode before its time limit."""
 
-    @property
-    def observations(self) -> Collection[str]:
-        return ()
-
-    @property
-    def commands(self) -> Mapping[str, Serializer | None]:
-        return {}
-
-
-class _Rig(_NoSignals):
-    """A rig with no simulator and the teleoperator ``teleoperator``: each rollout of a Collect step opens its writer,
-    records nothing and calls ``perform``."""
-
-    def __init__(self, perform, teleoperator: Policy = _TELEOPERATOR):
-        self._perform = perform
+    def __init__(self, teleoperator: Policy, control_systems: Sequence[pimm.ControlSystem] = ()):
         self._teleoperator = teleoperator
+        self._control_systems = control_systems
 
     @contextmanager
-    def harness(self, *, takes_over_at_start: bool):
-        def perform(rollout):
-            with rollout.writer:
-                pass
-            return self._perform(rollout)
-
-        yield perform, self._teleoperator
+    def station(self) -> Iterator[Station]:
+        embodiment = rigs.fake_embodiment({None: [0.4, 0.0, 0.3]}, simulated=True)
+        [arm] = embodiment.control_systems
+        with pimm.World(virtual_time=True) as world:
+            done = pimm.FakeEmitter(arm)
+            yield Station(world, embodiment, self._teleoperator, done, control_systems=self._control_systems)
 
 
 def _run(
@@ -148,7 +165,7 @@ def _run(
     output = tmp_path / 'rounds'
     run.override(
         rig=rig,
-        tasks=[Task('lift the cube', 1.0)] * tasks,
+        tasks=[Task('lift the cube', 0.2)] * tasks,
         model=model,
         rounds=rounds,
         episodes=episodes,
@@ -161,66 +178,59 @@ def _run(
 
 
 def test_a_run_refuses_a_folder_that_has_files(tmp_path):
-    rollouts = []
     (tmp_path / 'rounds').mkdir()
     (tmp_path / 'rounds' / 'notes.txt').touch()
 
     with pytest.raises(ValueError, match='has files'):
-        _run(tmp_path, _Rig(rollouts.append))
-    assert rollouts == []
+        _run(tmp_path, _Rig(_Holds()))
+    assert not (tmp_path / 'rounds' / 'round_0').exists()
 
 
 @pytest.mark.parametrize(
     ('teleoperator', 'change', 'error'),
     [
-        (_TELEOPERATOR, {'training_licenses': ('test', dagger_keys.NO_LICENSE)}, 'missing license'),
-        (_TELEOPERATOR, {'training_licenses': ()}, 'No license allows training'),
-        (_TELEOPERATOR, {'round_0_license': 'gpl-3.0'}, "not have 'gpl-3.0', the license of the round 0 policy"),
-        (RoundZeroPolicy('gpl-3.0', ()), {}, "not have 'gpl-3.0', the license of the teleoperator"),
-        (Teleoperator(_TELEOPERATOR, dagger_keys.NO_LICENSE), {}, 'The teleoperator states no license'),
-        (_TELEOPERATOR, {'model': replace(_NO_MODEL, license='gpl-3.0')}, "not have 'gpl-3.0', the license of the mod"),
+        (_Holds(), {'training_licenses': ('test', dagger_keys.NO_LICENSE)}, 'missing license'),
+        (_Holds(), {'training_licenses': ()}, 'No license allows training'),
+        (_Holds(), {'round_0_license': 'gpl-3.0'}, "not have 'gpl-3.0', the license of the round 0 policy"),
+        (_Holds(license='gpl-3.0'), {}, "not have 'gpl-3.0', the license of the teleoperator"),
+        (Teleoperator(_Holds(), dagger_keys.NO_LICENSE), {}, 'The teleoperator states no license'),
+        (_Holds(), {'model': replace(_NO_MODEL, license='gpl-3.0')}, "not have 'gpl-3.0', the license of the model"),
     ],
 )
 def test_a_run_refuses_licenses_that_allow_no_training_data_before_the_first_episode(
     tmp_path, teleoperator, change, error
 ):
-    rollouts = []
-
     with pytest.raises(ValueError, match=error):
-        _run(tmp_path, _Rig(rollouts.append, teleoperator), **change)
-    assert rollouts == []
+        _run(tmp_path, _Rig(teleoperator), **change)
+    assert not (tmp_path / 'rounds' / 'round_0' / 'records').exists()
 
 
 def test_the_training_data_leaves_out_each_record_that_the_license_rule_drops_and_the_run_logs_it(tmp_path, caplog):
-    licenses = iter([reader_tests.ALLOWED, 'gpl-3.0'])
-    model = replace(_NO_MODEL, labels=(reader_tests.ARM,))
+    licenses = iter(['test', 'gpl-3.0'])
 
-    def perform(rollout):
-        static = {**reader_tests.LICENSED, f'{policy_keys.POLICY_META}.{policy_keys.LICENSE}': next(licenses)}
-        reader_tests._record(rollout.writer.root, [reader_tests._policy(), reader_tests._teleoperator()], static=static)
-        return {}
+    def each_episode(runtime: Runtime) -> None:
+        runtime.set_metadata(policy_keys.LICENSE, next(licenses))
 
     with caplog.at_level(logging.INFO):
-        output = _run(
-            tmp_path, _Rig(perform), rounds=1, episodes=2, model=model, training_licenses=('test', reader_tests.ALLOWED)
-        )
+        output = _run(tmp_path, _Rig(_Holds(each_episode)), rounds=1, episodes=2)
 
     kept, dropped = LocalDataset(output / 'round_0' / 'records')
     training = LocalDataset(output / 'round_0' / 'training_data')
     assert [episode[RECORD_UID] for episode in training] == [kept.meta[META_UID]]
     messages = [record.message for record in caplog.records]
+    refused = {Driver.TELEOPERATOR.value: 'gpl-3.0'}
     assert [message for message in messages if 'The license rule drops the record' in message] == [
-        f'The license rule drops the record {dropped.meta[META_UID]}: { ({dagger_keys.POLICY: "gpl-3.0"}) }'
+        f'The license rule drops the record {dropped.meta[META_UID]}: {refused}'
     ]
     assert 'Round 0: 2 episodes, 0 did the task, the license rule drops 1; 1 teleoperator runs' in ' '.join(messages)
 
 
 def test_too_few_tasks_stop_the_run_before_the_collect_step_of_that_round(tmp_path):
-    rollouts = []
+    episodes = []
 
     with pytest.raises(ValueError, match='Round 1 has 1 episodes, but the tasks gave only 0'):
-        _run(tmp_path, _Rig(lambda rollout: rollouts.append(rollout) or {}), tasks=1)
-    assert len(rollouts) == 1
+        _run(tmp_path, _Rig(_Holds(episodes.append)), tasks=1)
+    assert len(episodes) == 1
     assert not (tmp_path / 'rounds' / 'round_1').exists()
 
 
@@ -239,17 +249,30 @@ def test_the_trainer_of_the_run_gets_the_convert_and_the_train_commands_of_the_m
 ):
     trainer = _Trainer()
 
-    output = _run(tmp_path, _Rig(lambda rollout: {}), rounds=1, trainer=trainer)
+    output = _run(tmp_path, _Rig(_Holds()), rounds=1, trainer=trainer)
 
     assert trainer.steps == [(0, (_NO_MODEL.convert, _NO_MODEL.train), round_folders(output, 0))]
 
 
 def test_an_episode_error_ends_the_run(tmp_path):
-    def perform(rollout):
+    def each_episode(runtime: Runtime) -> None:
         raise RuntimeError('the rig stopped')
 
     with pytest.raises(RuntimeError, match='the rig stopped'):
-        _run(tmp_path, _Rig(perform))
+        _run(tmp_path, _Rig(_Holds(each_episode)))
+    assert not (tmp_path / 'rounds' / 'round_0' / 'training_data').exists()
+
+
+class _Returns(pimm.ControlSystem):
+    """A control system of the station that returns at its first step, as the console of a rig operator who quits."""
+
+    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
+        yield from ()
+
+
+def test_a_world_that_stops_before_the_last_episode_ends_ends_the_run(tmp_path):
+    with pytest.raises(RuntimeError, match='stopped before the last episode ended'):
+        _run(tmp_path, _Rig(_Holds(), control_systems=[_Returns()]))
     assert not (tmp_path / 'rounds' / 'round_0' / 'training_data').exists()
 
 
@@ -287,12 +310,11 @@ def test_the_policy_server_runs_for_the_collect_step_of_round_1_and_stops_before
     model = replace(_STUB_MODEL, convert=convert, serve=serve)
     up_in_collect = []
 
-    def perform(rollout):
+    def each_episode(runtime: Runtime) -> None:
         if port_file.exists():
             up_in_collect.append(_accepts(int(port_file.read_text())))
-        return {}
 
-    _run(tmp_path, _Rig(perform), model=model)
+    _run(tmp_path, _Rig(_Holds(each_episode)), model=model)
 
     assert up_in_collect == [True]
     assert probes.read_text().split() == ['down']
@@ -326,13 +348,13 @@ def _checkpoint(rounds: Path, index: int) -> str:
 
 
 @pytest.mark.timeout(600.0)
-def test_in_round_0_the_round_0_policy_drives_and_the_expert_takes_over_at_the_start_and_lifts_the_cube(rounds):
+def test_in_round_0_the_expert_drives_from_the_start_beside_the_round_0_policy_and_lifts_the_cube(rounds):
     record = _record(rounds, 0)
 
     assert record[f'{policy_keys.POLICY_META}.{policy_keys.TYPE}'] == RoundZeroPolicy.WIRE_NAME
     assert record[f'{policy_keys.POLICY_META}.{policy_keys.LICENSE}'] == 'test'
     sources = list(record[dagger_keys.CONTROL_SOURCE].values())
-    assert sources == [dagger_keys.POLICY, dagger_keys.TELEOPERATOR]
+    assert sources == [Driver.TELEOPERATOR]
     assert record[eval_keys.SUCCESS] is True
 
 
@@ -349,7 +371,7 @@ def test_round_1_runs_the_checkpoint_that_trained_on_the_training_data_of_round_
 @pytest.mark.timeout(600.0)
 def test_the_training_data_of_round_1_holds_the_teleoperator_runs_of_round_0_and_the_corrections_of_round_1(rounds):
     first, second = _record(rounds, 0), _record(rounds, 1)
-    corrections = list(second[dagger_keys.CONTROL_SOURCE].values()).count(dagger_keys.TELEOPERATOR)
+    corrections = list(second[dagger_keys.CONTROL_SOURCE].values()).count(Driver.TELEOPERATOR)
     [round_0] = LocalDataset(rounds / 'round_0' / 'training_data')
     training = list(LocalDataset(rounds / 'round_1' / 'training_data'))
 
@@ -374,7 +396,10 @@ def test_the_robolab_config_builds_the_rig_the_tasks_with_a_layout_each_the_expe
     built = cfn.Config(dict, **config.kwargs).instantiate()
 
     assert isinstance(built['rig'], EnvServerRig)
-    observations = set(built['rig'].observations)
+    # The env server starts at the first request of the proxy, so the station of the rig starts no RoboLab here.
+    with built['rig'].station() as station:
+        observations = set(station.embodiment.observations)
+        teleoperator = station.teleoperator
     for arm in keys.BIMANUAL_ARMS:
         assert keys.arm_channel(keys.ROBOT_STATE, arm) in observations
         assert keys.arm_channel(keys.GRIP, arm) in observations
@@ -386,9 +411,6 @@ def test_the_robolab_config_builds_the_rig_the_tasks_with_a_layout_each_the_expe
     assert [task.meta[eval_keys.SEED] for task in (first, second)] == [0, 1]
     assert scenes[0][robolab_keys.STATE] == layout(np.random.default_rng(0), 0.05, np.radians(30.0))
     assert scenes[0][robolab_keys.STATE] != scenes[1][robolab_keys.STATE]
-    # The env server starts at the first request of the proxy, so the harness of the rig starts no RoboLab here.
-    with built['rig'].harness(takes_over_at_start=True) as (_, teleoperator):
-        pass
     assert isinstance(teleoperator, BananaInBowlExpert)
     meta = teleoperator.meta()
     assert (meta[policy_keys.TYPE], meta[policy_keys.LICENSE]) == (BananaInBowlExpert.WIRE_NAME, 'test')

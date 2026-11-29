@@ -13,21 +13,19 @@ from positronic.dagger import keys as dagger_keys
 from positronic.dagger.hardware import HardwareRig
 from positronic.dagger.presigned import PresignedTrainer, write_rig_urls
 from positronic.dagger.rounds import ModelCommands, RoundZeroPolicy, run
-from positronic.dagger.takeover import Event, EventKind
+from positronic.dagger.takeover import Driver
 from positronic.dagger.teleoperator import Teleoperator
+from positronic.dagger.tests import rigs
 from positronic.dagger.tests.headset import Headset
 from positronic.dataset.local_dataset import LocalDataset
-from positronic.dataset.serializers import Serializers
-from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
-from positronic.drivers.roboarm.tests.fakes import make_robot_state
-from positronic.eval import Command, Embodiment, Observation, Task
+from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.remote import RemotePolicy
 from positronic.teleop.protocol import session_query
 from positronic.teleop.service import TeleopService
 
-_ARMS = {keys.LEFT_ARM: [0.3, 0.3, 0.4], keys.RIGHT_ARM: [0.3, -0.3, 0.4]}
+_ARMS: dict[str | None, list[float]] = {keys.LEFT_ARM: [0.3, 0.3, 0.4], keys.RIGHT_ARM: [0.3, -0.3, 0.4]}
 _LABELS = (
     *(f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}' for arm in _ARMS),
     *(keys.arm_channel(keys.TARGET_GRIP, arm) for arm in _ARMS),
@@ -35,49 +33,8 @@ _LABELS = (
 _NO_MODEL = ModelCommands(labels=_LABELS, convert=('true',), train=('true',), serve=('true',), license='test')
 
 
-class _FakeArm(pimm.ControlSystem):
-    """An arm that stands at ``translation``, with an open grip, and takes each command."""
-
-    def __init__(self, translation: list[float]):
-        self._translation = translation
-        self.state = pimm.ControlSystemEmitter(self)
-        self.grip = pimm.ControlSystemEmitter(self)
-        self.commands = pimm.ControlSystemReceiver(self)
-        self.target_grip = pimm.ControlSystemReceiver(self)
-
-    def run(self, should_stop, clock):
-        while not should_stop.value:
-            self.state.emit(make_robot_state(self._translation, [0.0] * 6))
-            self.grip.emit(0.0)
-            yield pimm.Sleep(0.01)
-
-
 def _embodiment() -> Embodiment:
-    """Two fake arms, with the signals and the frames of ``cfg.embodiment.yam_bimanual``."""
-    arms = {arm: _FakeArm(translation) for arm, translation in _ARMS.items()}
-    pose_signals = [f'{keys.ROBOT_STATE}.{arm}{keys.EE_POSE_SUFFIX}' for arm in arms] + [
-        f'{keys.ROBOT_COMMAND}.{arm}{keys.POSE_SUFFIX}' for arm in arms
-    ]
-    return Embodiment(
-        descriptor='fake_bimanual',
-        observations={
-            **{f'{keys.ROBOT_STATE}.{a}': Observation(arm.state, Serializers.robot_state) for a, arm in arms.items()},
-            **{f'{keys.GRIP}.{a}': Observation(arm.grip, None) for a, arm in arms.items()},
-        },
-        commands={
-            **{
-                f'{keys.ROBOT_COMMAND}.{a}': Command(arm.commands, Serializers.robot_command) for a, arm in arms.items()
-            },
-            **{f'{keys.TARGET_GRIP}.{a}': Command(arm.target_grip, None) for a, arm in arms.items()},
-        },
-        prepare_handlers={},
-        static_meta={
-            eval_keys.POSE_SIGNALS: pose_signals,
-            **ee_frames_entry({signal: EEFrame(site=GRIPPER_SITE) for signal in pose_signals}),
-        },
-        meta_source=None,
-        control_systems=tuple(arms.values()),
-    )
+    return rigs.fake_embodiment(_ARMS, simulated=False)
 
 
 class _RigOperator(pimm.ControlSystem):
@@ -127,10 +84,10 @@ def test_round_0_on_a_hardware_rig_records_a_takeover_through_the_teleop_service
 
     assert headset.takeovers == 1
     [record] = LocalDataset(output / 'round_0' / 'records')
-    events = [Event.model_validate_json(value) for value in record[dagger_keys.CONTROL_EVENT].values()]
-    assert [(event.kind, event.cause) for event in events] == [(EventKind.SWITCH, dagger_keys.HELPER_TAKE_OVER)]
-    assert record.static[f'{policy_keys.POLICY_META}.{dagger_keys.TELEOPERATOR}.{policy_keys.LICENSE}'] == 'test'
-    server_type = f'{policy_keys.POLICY_META}.{dagger_keys.TELEOPERATOR}.{policy_keys.SERVER}.{policy_keys.TYPE}'
+    sources = list(record[dagger_keys.CONTROL_SOURCE].values())
+    assert sources == [Driver.POLICY, Driver.TELEOPERATOR]
+    assert record.static[f'{policy_keys.POLICY_META}.{Driver.TELEOPERATOR}.{policy_keys.LICENSE}'] == 'test'
+    server_type = f'{policy_keys.POLICY_META}.{Driver.TELEOPERATOR}.{policy_keys.SERVER}.{policy_keys.TYPE}'
     assert record.static[server_type] == 'teleop'
     assert len(LocalDataset(output / 'round_0' / 'training_data')) == 1
 
@@ -140,14 +97,17 @@ def test_a_hardware_rig_refuses_a_simulated_embodiment():
         return Embodiment('sim', {}, {}, {}, {}, None, simulated=True)
 
     rig = HardwareRig(simulated, _RigOperator, Teleoperator(RoundZeroPolicy('test', ()), 'test'), {})
-    with pytest.raises(ValueError, match='the embodiment is simulated'), rig.harness(takes_over_at_start=True):
+    with pytest.raises(ValueError, match='the embodiment is simulated'), rig.station():
         pass
 
 
 def test_the_yambox_config_builds_a_hardware_rig_of_two_arms_and_the_bottles_task_of_the_rig_operator():
     rig = dagger.yambox_rig.override(**{'teleoperator.license': 'internal', 'embodiment.cameras': {}}).instantiate()
     assert isinstance(rig, HardwareRig)
-    assert sorted(rig.commands) == sorted(
+    assert rig.round_0_driver is Driver.POLICY
+    with rig.station() as station:
+        commands = station.embodiment.commands
+    assert sorted(commands) == sorted(
         f'{base}.{arm}' for base in (keys.ROBOT_COMMAND, keys.TARGET_GRIP) for arm in keys.BIMANUAL_ARMS
     )
     task = next(iter(dagger.bottles.instantiate()))

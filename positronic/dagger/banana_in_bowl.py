@@ -1,14 +1,14 @@
-"""The scripted expert of RoboLab's ``BananaInBowlTask``: the helper of a run. It puts the banana in the bowl with one
-arm of the two-arm YAM.
+"""The scripted expert of RoboLab's ``BananaInBowlTask``: the teleoperator of a run. It puts the banana in the bowl with
+one arm of the two-arm YAM.
 
 The expert observes the pose and the grip of each arm. It reads the ground truth of the scene through a receiver of its
 own, as the RoboLab env server sends it. It sends a pose at ``GRIPPER_SITE`` and a grip on the channels of each arm. At
 each step it picks its sub-goal from the state. So it can take over at any pose and grip.
 
-Each element also carries the press fields of a console. With ``takes_over_at_start``, the expert presses Take over at
-its second element and drives to the end of the episode, as in round 0 of DAgger. Else it presses Take over when the
-source that drives leaves its path, drives to its next sub-goal, and presses Hand back. It does not hand back
-before the grip holds the banana, so that a correction before the grasp holds the descent too::
+Each element also carries the press fields of a console. The expert presses Take over when the source that drives
+leaves its path, drives to its next sub-goal, and presses Hand back. It does not hand back before the grip holds the
+banana, so that a correction before the grasp holds the descent too. An expert that drives from the start of the
+episode, as in round 0 of DAgger, never hands back::
 
     expert = BananaInBowlExpert.for_yam(
         '...', truth, grip_point=grip_point, reach=reach, rest_yaw=rest_yaw, wrist_turn=wrist_turn, park=park
@@ -32,28 +32,27 @@ from positronic.dagger.expert import (
     DOWN,
     PATH_TUNING,
     ArmStatics,
-    Command,
+    CommandedPose,
     CommandTuning,
-    Console,
+    Grasp,
+    GraspPhase,
     IdleArm,
+    Move,
     PathTuning,
-    apart,
+    ScriptedExpert,
+    Stillness,
     arm_commands,
     down,
     frames,
     grip,
     grip_pose,
+    holds,
     object_pose,
-    read_truth,
     touched,
     wrap,
     yaw,
 )
-from positronic.dagger.keys import CONTROL, TELEOPERATOR
-from positronic.dagger.takeover import ControlObservation
-from positronic.drivers.roboarm.models import ee_frames_entry
-from positronic.policy.base import Obs, Policy, PolicyRun, Runtime, Step
-from positronic.policy.keys import LICENSE, TYPE
+from positronic.policy.base import Obs
 from positronic.simulator.robolab import keys as robolab_keys
 from positronic.simulator.robolab import yam_spec
 
@@ -70,7 +69,6 @@ IN_BOWL_M = 0.05
 DROP_M = 0.03  # m, the largest distance in the plane of the banana origin from the bowl centre at which it lets go
 # m, how far from the bowl centre toward the mount of the arm the expert carries the banana origin
 DROP_SHIFT = 0.02
-APPROACH_HEIGHT = 0.08  # m, the height of the grip point above the grasp point before the expert goes down
 GRASP_HEIGHT = 0.005  # m, the height of the grip point above the grasp point when the grip closes
 CARRY_CLEAR = 0.07  # m, the height of the grip point above the bowl rim while it carries the banana
 RELEASE_CLEAR = 0.035  # m, the height of the grip point above the bowl rim when it lets go
@@ -78,9 +76,7 @@ RELEASE_CLEAR = 0.035  # m, the height of the grip point above the bowl rim when
 # the largest tilt.
 TILT_PER_M = np.radians(60.0) / 0.16
 MAX_TILT = np.radians(60.0)
-PERIOD_NS = 20_000_000  # the time between two steps of the expert
 HOLD_M = 0.1  # the largest distance from the grip point of the origin of a banana in the grip
-OPEN = 0.1  # the largest observed grip of an open grip
 HELD_GRIP = (0.3, 0.9)  # the observed grip of a grip that closes on the banana and stops before its end
 CLEAR_M = 0.12  # m, the least distance in y of the grip point of an arm out of the way from the banana
 # The poses of the banana and the bowl in the scene file of ``BananaInBowlTask``, from the env origin: the position, and
@@ -91,31 +87,14 @@ LAYOUT_APART_M = 0.2  # m, the least distance in the plane between the banana an
 
 
 class Phase(Enum):
-    RISE = 'rise'  # up to the approach height, with the grip open
-    ABOVE = 'above'  # to the approach pose above the banana
-    DOWN = 'down'  # to the grasp pose
-    CLOSE = 'close'  # close the grip at the grasp pose
+    """A sub-goal of the expert besides the grasp, in the order of its path."""
+
     LIFT = 'lift'  # up to the carry height with the banana in the grip
     CARRY = 'carry'  # at the carry height, until the banana is above the bowl
     LOWER = 'lower'  # down to the release height above the bowl
     OPEN = 'open'  # open the grip, so that the banana falls into the bowl
     RETREAT = 'retreat'  # up to the carry height with the grip open, while the banana is in the bowl
     PARK = 'park'  # to the park position, while another arm is in the way
-
-
-# How far each phase is along the path of the expert. A phase of a lower rank after a phase is a step back.
-RANK = {
-    Phase.PARK: 0,
-    Phase.RISE: 0,
-    Phase.ABOVE: 1,
-    Phase.DOWN: 2,
-    Phase.CLOSE: 3,
-    Phase.LIFT: 4,
-    Phase.CARRY: 5,
-    Phase.LOWER: 6,
-    Phase.OPEN: 7,
-    Phase.RETREAT: 8,
-}
 
 
 @dataclass(frozen=True)
@@ -127,8 +106,8 @@ class ReachStatics(ArmStatics):
     # of its range, and the largest turn from it that the wrist can take, in rad.
     rest_yaw: float
     wrist_turn: float
-    # m, how far past the approach height ``RISE`` goes, and past the carry height ``LIFT`` goes, so that an arm that
-    # sags gets to it. An arm in ``ABOVE`` or ``CARRY`` that sags by more than this goes back to ``RISE`` or ``LIFT``.
+    # m, the margin of ``Grasp``, and how far past the carry height ``LIFT`` goes, so that an arm that sags gets to it.
+    # An arm in ``CARRY`` that sags by more than this goes back to ``LIFT``.
     rise_margin: float = 0.03
 
     def __post_init__(self):
@@ -138,14 +117,6 @@ class ReachStatics(ArmStatics):
                 'The wrist turn must be above 90 and not above 180 degrees, '
                 f'not {np.degrees(self.wrist_turn):.10g} degrees'
             )
-
-
-def _holds(pose: geom.Transform3D, grip: float, banana: np.ndarray, contact: bool) -> bool:
-    """Whether a grip point at ``pose`` with the observed ``grip`` holds ``banana``, which a finger touches if
-    ``contact``."""
-    return bool(
-        contact and HELD_GRIP[0] <= grip <= HELD_GRIP[1] and np.linalg.norm(pose.translation - banana[:3]) <= HOLD_M
-    )
 
 
 def in_bowl(banana: np.ndarray, bowl: np.ndarray) -> bool:
@@ -192,19 +163,14 @@ class BananaInBowl:
     def __init__(self, start: geom.Transform3D, statics: ReachStatics, now_ns: int):
         """``start`` is the pose of the grip point."""
         self._statics = statics
-        self.phase: Phase | None = None
+        self.phase: GraspPhase | Phase | None = None
         self.goal = start  # the pose of the sub-goal of the phase
-        self._command = Command(start, now_ns, statics.command)
+        self._grasp = Grasp(statics.rise_margin, statics.command)
+        self._command = CommandedPose(start, now_ns, statics.command)
         self._phase_ns = now_ns
-        # The time at which the observed grip first got past ``OPEN`` in ``CLOSE``, or ``None``.
-        self._closing_ns: int | None = None
         self._yaw = wrap(yaw(start.rotation) - self._heading(start.translation))  # from the heading, before the tilt
-        self._still = start, now_ns  # a pose of the grip point, and the time from which the grip point stays near it
+        self._still = Stillness(start, now_ns, statics.command)
         self._turned = False  # whether the arm took the other grasp rotation as it stayed still, since the last grasp
-
-    def _stuck(self, now_ns: int, still_ns: int) -> bool:
-        """Whether a grip point that stays still from ``still_ns`` is stuck at ``now_ns``."""
-        return now_ns - still_ns >= self._statics.command.stuck_sec * 1e9
 
     def _heading(self, point: np.ndarray) -> float:
         """The angle about z of the direction from the mount to ``point``."""
@@ -223,13 +189,13 @@ class BananaInBowl:
             * DOWN
         )
 
-    def _grasp(self, banana: np.ndarray) -> geom.Rotation:
+    def _grasp_pose(self, banana: np.ndarray) -> geom.Transform3D:
         point = grasp_point(banana)
         across = grasp_yaw(banana) - self._heading(point)
         near, far = sorted((across, across + np.pi), key=lambda turn: abs(wrap(turn - self._yaw)))
         rests = abs(wrap(near - self._statics.rest_yaw)) <= self._statics.wrist_turn
         self._yaw = near if rests or self._turned else far
-        return self._tilted(self._yaw, point)
+        return geom.Transform3D(point + [0.0, 0.0, GRASP_HEIGHT], self._tilted(self._yaw, point))
 
     def _drop(self, pose: geom.Transform3D, banana: np.ndarray, bowl: np.ndarray) -> np.ndarray:
         """Where the grip point carries the banana: the point at the carry height that puts the banana origin above
@@ -248,15 +214,15 @@ class BananaInBowl:
         contact: bool,
         clear: bool,
         now_ns: int,
-    ) -> Phase:
+    ) -> GraspPhase | Phase:
         statics, tuning = self._statics, self._statics.command
-        if _holds(pose, grip, banana, contact):
+        if holds(pose, grip, banana[:3], contact, HOLD_M, HELD_GRIP):
             release_z = bowl[2] + BOWL_HALF_HEIGHT + RELEASE_CLEAR
             if np.linalg.norm(banana[:2] - bowl[:2]) <= DROP_M:
                 # An arm that stays still above the release height cannot get lower, most often as the banana touches
                 # the bowl.
                 low = pose.translation[2] <= release_z + tuning.reach_m
-                stuck = self.phase in (Phase.LOWER, Phase.OPEN) and self._stuck(now_ns, self._still[1])
+                stuck = self.phase in (Phase.LOWER, Phase.OPEN) and self._still.stuck(now_ns)
                 return Phase.OPEN if low or stuck else Phase.LOWER
             carry_z = bowl[2] + BOWL_HALF_HEIGHT + CARRY_CLEAR
             if pose.translation[2] >= carry_z - (statics.rise_margin if self.phase == Phase.CARRY else tuning.reach_m):
@@ -268,28 +234,16 @@ class BananaInBowl:
             return Phase.RETREAT
         if not clear:
             return Phase.PARK
-        offset = pose.translation - grasp_point(banana) - [0.0, 0.0, GRASP_HEIGHT]
         # An arm that stays still near the approach pose cannot get closer to it, most often at the edge of its reach.
-        keep = self.phase in (Phase.DOWN, Phase.CLOSE) or self._stuck(now_ns, self._still[1])
-        limit_m, limit_rad = (tuning.keep_m, tuning.keep_rad) if keep else (tuning.reach_m, tuning.reach_rad)
-        if self.phase == Phase.CLOSE and grip > OPEN and np.linalg.norm(offset) <= limit_m:
-            self._closing_ns = now_ns if self._closing_ns is None else self._closing_ns
-            if now_ns - self._closing_ns < tuning.close_sec * 1e9:
-                return Phase.CLOSE
-        turn = (pose.rotation.inv * self._grasp(banana)).angle
-        if grip <= OPEN and np.linalg.norm(offset[:2]) <= limit_m and turn <= limit_rad:
-            if abs(offset[2]) <= tuning.reach_m:
-                return Phase.CLOSE
-            if 0.0 < offset[2] <= APPROACH_HEIGHT + tuning.reach_m:
-                return Phase.DOWN
-        if offset[2] < APPROACH_HEIGHT - (statics.rise_margin if self.phase == Phase.ABOVE else tuning.reach_m):
-            return Phase.RISE
-        return Phase.ABOVE
+        keep = self._still.stuck(now_ns)
+        return self._grasp.pick(self.phase, pose, grip, self._grasp_pose(banana), keep, now_ns)
 
-    def _goal(self, pose: geom.Transform3D, banana: np.ndarray, bowl: np.ndarray) -> geom.Transform3D:
+    def _goal(
+        self, phase: GraspPhase | Phase, pose: geom.Transform3D, banana: np.ndarray, bowl: np.ndarray
+    ) -> geom.Transform3D:
         here = self._command.pose
         carry_z = bowl[2] + BOWL_HALF_HEIGHT + CARRY_CLEAR
-        match self.phase:
+        match phase:
             case Phase.LIFT | Phase.RETREAT:
                 return geom.Transform3D(
                     np.append(here.translation[:2], carry_z + self._statics.rise_margin), here.rotation
@@ -304,12 +258,8 @@ class BananaInBowl:
                 return here
             case Phase.PARK:
                 return geom.Transform3D(self._statics.mount + self._statics.park, down(here.rotation))
-        point = grasp_point(banana) + [0.0, 0.0, GRASP_HEIGHT]
-        if self.phase == Phase.RISE:
-            height = point[2] + APPROACH_HEIGHT + self._statics.rise_margin
-            return geom.Transform3D(np.append(here.translation[:2], height), self._grasp(banana))
-        height = APPROACH_HEIGHT if self.phase == Phase.ABOVE else 0.0
-        return geom.Transform3D(point + [0.0, 0.0, height], self._grasp(banana))
+            case GraspPhase():
+                return self._grasp.goal(phase, self._grasp_pose(banana), here)
 
     def command(
         self,
@@ -329,40 +279,85 @@ class BananaInBowl:
         phase = self._pick(pose, grip, banana, bowl, contact, clear, now_ns)
         if phase != self.phase:
             self.phase, self._phase_ns = phase, now_ns
-            self._turned = self._turned and phase in (Phase.RISE, Phase.ABOVE, Phase.DOWN, Phase.PARK)
-        if phase != Phase.CLOSE:
-            self._closing_ns = None
+            grasping = phase in (GraspPhase.RISE, GraspPhase.ABOVE, GraspPhase.DOWN, Phase.PARK)
+            self._turned = self._turned and grasping
         if not drives:
             self._command.restart(pose, now_ns)
-            self._still = pose, now_ns
-        tuning = self._statics.command
-        if apart(pose, self._still[0], tuning.still_m, tuning.still_rad):
-            self._still = pose, now_ns
-        goal = self._goal(pose, banana, bowl)
+            self._still.restart(pose, now_ns)
+        self._still.update(pose, now_ns)
+        goal, tuning = self._goal(phase, pose, banana, bowl), self._statics.command
         short = (pose.rotation.inv * goal.rotation).angle > tuning.reach_rad
-        limit_m = tuning.reach_m if phase == Phase.DOWN else tuning.keep_m
+        limit_m = tuning.reach_m if phase == GraspPhase.DOWN else tuning.keep_m
         far = np.linalg.norm(goal.translation - pose.translation) > limit_m
-        stuck = self._stuck(now_ns, max(self._still[1], self._phase_ns))  # still since the phase began, or longer
-        if (short or far) and stuck and phase in (Phase.RISE, Phase.ABOVE, Phase.DOWN):
+        # Still since the phase began, or longer
+        stuck = self._still.stuck(now_ns, max(self._still.since_ns, self._phase_ns))
+        if (short or far) and stuck and phase in (GraspPhase.RISE, GraspPhase.ABOVE, GraspPhase.DOWN):
             self._yaw, self._turned = self._yaw + np.pi, True
-            self._command.pose, self._still = pose, (pose, now_ns)
-            goal = self._goal(pose, banana, bowl)
+            self._command.pose = pose
+            self._still.restart(pose, now_ns)
+            goal = self._goal(phase, pose, banana, bowl)
         self._command.follow(pose)
         self.goal = goal
-        closed = phase in (Phase.CLOSE, Phase.LIFT, Phase.CARRY, Phase.LOWER)
+        closed = phase in (GraspPhase.CLOSE, Phase.LIFT, Phase.CARRY, Phase.LOWER)
         return self._command.advance(goal, now_ns), 1.0 if closed else 0.0
 
 
-class BananaInBowlExpert(Policy):
-    """The scripted expert of ``BananaInBowlTask``, a helper. ``arms`` gives the statics of each arm as its channels
-    name it. ``truth`` gets the ground truth of the env server. ``takes_over_at_start`` says that the expert takes over
-    at once and never hands back. ``path`` says when the source that drives leaves the path of the expert.
+class _Script:
+    """The script of the expert in one episode, which starts with ``obs`` and the ground truth ``truth``. ``arms``
+    gives the statics of each arm as its channels name it. It picks the arm that holds the banana, or else the arm
+    whose mount is nearer the banana. It moves the grip point of each other arm to its park position, with the grip
+    open."""
 
-    At the first step it picks the arm that holds the banana, or else the arm whose mount is nearer the banana. It
-    moves the grip point of each other arm to its park position, with the grip open.
-    """
+    def __init__(self, arms: Mapping[str, ReachStatics], obs: Obs, truth: Mapping[str, Any], now_ns: int):
+        self._arms = arms
+        self._arm = self._pick_arm(obs, truth)
+        self._task = BananaInBowl(self._grip_pose(obs, self._arm), arms[self._arm], now_ns)
+        self._others = [other for other in arms if other != self._arm]
+        self._idle = [IdleArm(other, arms[other], obs, now_ns) for other in self._others]
+
+    def _grip_pose(self, obs: Obs, arm: str) -> geom.Transform3D:
+        return grip_pose(obs, arm, self._arms[arm].grip_point)
+
+    def _clear(self, obs: Obs, arm: str, banana: np.ndarray) -> bool:
+        """Whether the grip point of ``arm`` is ``CLEAR_M`` or more from the banana, to the side of its mount."""
+        side = np.sign(self._arms[arm].mount[1] - banana[1])
+        return bool((self._grip_pose(obs, arm).translation[1] - banana[1]) * side >= CLEAR_M)
+
+    def _pick_arm(self, obs: Obs, truth: Mapping[str, Any]) -> str:
+        banana, contact = object_pose(truth, BANANA), touched(truth, BANANA)
+        for arm in self._arms:
+            if holds(self._grip_pose(obs, arm), grip(obs, arm), banana[:3], contact, HOLD_M, HELD_GRIP):
+                return arm
+        return min(self._arms, key=lambda arm: float(np.linalg.norm(self._arms[arm].mount[:2] - banana[:2])))
+
+    def move(self, obs: Obs, truth: Mapping[str, Any], now_ns: int, drives: bool) -> Move:
+        commands = {}
+        for each in self._idle:
+            commands.update(each.commands(obs, now_ns, drives))
+        banana, bowl = (object_pose(truth, name) for name in (BANANA, BOWL))
+        clear = all(self._clear(obs, other, banana) for other in self._others)
+        here = self._grip_pose(obs, self._arm)
+        contact = touched(truth, BANANA)
+        pose, closed = self._task.command(here, grip(obs, self._arm), banana, bowl, contact, clear, now_ns, drives)
+        commands.update(arm_commands(pose, closed, self._arm, self._arms[self._arm].grip_point))
+        assert self._task.phase is not None, 'a command picks a phase'
+        return Move(commands, self._task.phase, float(np.linalg.norm(self._task.goal.translation - here.translation)))
+
+
+class BananaInBowlExpert(ScriptedExpert):
+    """The scripted expert of ``BananaInBowlTask``, a teleoperator, which states the license ``license``. ``arms`` gives
+    the statics of each arm as its channels name it. ``truth`` gets the ground truth of the env server. ``path`` says
+    when the source that drives leaves the path of the expert."""
 
     WIRE_NAME = 'robolab_banana_in_bowl_expert'
+    OBJECT = BANANA
+    # How far each phase is along the path of the expert. ``PARK`` is off the path, at the rank of its start. A phase of
+    # a lower rank after a phase is a step back.
+    RANK = {
+        Phase.PARK: 0,
+        **{phase: rank for rank, phase in enumerate((*GraspPhase, *Phase)) if phase is not Phase.PARK},
+    }
+    HAND_BACK_FROM = Phase.LIFT
 
     def __init__(
         self,
@@ -370,14 +365,10 @@ class BananaInBowlExpert(Policy):
         license: str,
         truth: pimm.SignalReceiver[Mapping[str, Any]],
         *,
-        takes_over_at_start: bool = False,
         path: PathTuning = PATH_TUNING,
     ):
+        super().__init__(license, truth, frames(arms), path)
         self._arms = dict(arms)
-        self._license = license
-        self._truth = truth
-        self._takes_over_at_start = takes_over_at_start
-        self._path = path
 
     @classmethod
     def for_yam(
@@ -393,7 +384,6 @@ class BananaInBowlExpert(Policy):
         rise_margin: float = 0.03,
         command: CommandTuning = COMMAND_TUNING,
         path: PathTuning = PATH_TUNING,
-        takes_over_at_start: bool = False,
     ) -> Self:
         """The expert of the two-arm YAM of the RoboLab env server (``yam_spec``), with the path tuning ``path``. Each
         arm has the statics ``grip_point``, ``park``, ``reach``, ``rest_yaw``, ``wrist_turn``, ``rise_margin`` and
@@ -411,51 +401,11 @@ class BananaInBowlExpert(Policy):
             )
             for side in keys.BIMANUAL_ARMS
         }
-        return cls(arms, license, truth, takes_over_at_start=takes_over_at_start, path=path)
+        return cls(arms, license, truth, path=path)
 
     @property
     def arms(self) -> Mapping[str, ReachStatics]:
         return self._arms
 
-    def meta(self) -> dict[str, Any]:
-        return {TYPE: self.WIRE_NAME, LICENSE: self._license, **ee_frames_entry(frames(self._arms))}
-
-    def _grip_pose(self, obs: Obs, arm: str) -> geom.Transform3D:
-        return grip_pose(obs, arm, self._arms[arm].grip_point)
-
-    def _clear(self, obs: Obs, arm: str, banana: np.ndarray) -> bool:
-        """Whether the grip point of ``arm`` is ``CLEAR_M`` or more from the banana, to the side of its mount."""
-        side = np.sign(self._arms[arm].mount[1] - banana[1])
-        return bool((self._grip_pose(obs, arm).translation[1] - banana[1]) * side >= CLEAR_M)
-
-    def _pick_arm(self, obs: Obs, truth: Mapping[str, Any]) -> str:
-        banana = object_pose(truth, BANANA)
-        for arm in self._arms:
-            if _holds(self._grip_pose(obs, arm), grip(obs, arm), banana, touched(truth, BANANA)):
-                return arm
-        return min(self._arms, key=lambda arm: float(np.linalg.norm(self._arms[arm].mount[:2] - banana[:2])))
-
-    def run(self, runtime: Runtime) -> PolicyRun:
-        obs = yield
-        arm = self._pick_arm(obs, read_truth(self._truth, BANANA))
-        statics = self._arms[arm]
-        task = BananaInBowl(self._grip_pose(obs, arm), statics, runtime.time_ns)
-        idle = [IdleArm(other, self._arms[other], obs, runtime.time_ns) for other in self._arms if other != arm]
-        console = Console(RANK, self._takes_over_at_start, hand_back_from=Phase.LIFT, path=self._path)
-        while True:
-            now, control = runtime.time_ns, ControlObservation.model_validate(obs[CONTROL])
-            truth = read_truth(self._truth, BANANA)
-            drives = control.source == TELEOPERATOR
-            commands = {}
-            for each in idle:
-                commands.update(each.commands(obs, now, drives))
-            banana, bowl = (object_pose(truth, name) for name in (BANANA, BOWL))
-            clear = all(self._clear(obs, other, banana) for other in self._arms if other != arm)
-            here = self._grip_pose(obs, arm)
-            contact = touched(truth, BANANA)
-            pose, closed = task.command(here, grip(obs, arm), banana, bowl, contact, clear, now, drives)
-            commands.update(arm_commands(pose, closed, arm, statics.grip_point))
-            assert task.phase is not None, 'a command picks a phase'
-            distance = float(np.linalg.norm(task.goal.translation - here.translation))
-            element = console.element(control, task.phase, distance, commands, now)
-            obs = yield Step(element, now + PERIOD_NS)
+    def _script(self, obs: Obs, truth: Mapping[str, Any], now_ns: int) -> _Script:
+        return _Script(self._arms, obs, truth, now_ns)

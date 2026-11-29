@@ -14,7 +14,7 @@ On a real rig, these parts do not change:
   licenses, stay.
 - `RoundZeroPolicy`, the policy of round 0. At each step it commands the joints and the grip of each arm that the rig
   measured at the first step.
-- `Takeover` ([`takeover.py`](takeover.py)), the policy that runs the policy and the helper and gives the rig the
+- `Takeover` ([`takeover.py`](takeover.py)), the policy that runs the policy and the teleoperator and gives the rig the
   commands of one of them. The harness ([`policy/harness.py`](../policy/harness.py)) records the outputs of each step,
   and the step number `harness.step`.
 - The DAgger reader, `DaggerDataset` ([`reader.py`](reader.py)). It finds the samples of a step by
@@ -30,7 +30,7 @@ On a real rig, these parts do not change:
 | [The arm drivers](#the-arm-drivers) | `Embodiment` ([`eval/__init__.py`](../eval/__init__.py)) | Yes |
 | [The gripper drivers](#the-gripper-drivers) | `Embodiment` | Yes |
 | [The camera drivers](#the-camera-drivers) | `Embodiment` | Yes |
-| [The teleop device](#the-teleop-device) | `Teleoperator` ([`teleoperator.py`](teleoperator.py)), in `Rig.harness` | Yes: the teleop service in a takeover session |
+| [The teleop device](#the-teleop-device) | `Teleoperator` ([`teleoperator.py`](teleoperator.py)), in `Rig.station` | Yes: the teleop service in a takeover session |
 | [The rig operator](#the-rig-operator) | The `scene` prepare handler and the `done` signal of the harness | Yes: `RigOperatorKeys` |
 | [The tasks](#the-tasks) | `tasks` of `run`, as `Task` ([`eval/__init__.py`](../eval/__init__.py)) | Yes: `bottles` of the yambox rig |
 | [The host of the trainer and of the policy server](#the-host-of-the-trainer-and-of-the-policy-server) | `model` and `trainer` of `run`, as `ModelCommands` and `Trainer` ([`rounds.py`](rounds.py)) | Yes: the server on the host of the round driver, and the trainer there or on a Nebius GPU VM |
@@ -53,8 +53,8 @@ On a real rig, these parts do not change:
 - **What it takes.** `RoundZeroPolicy` sends a `JointPosition`. `lerobot_act` learns the label `robot_command.pose`, or
   `robot_command.<arm>.pose` of each arm with `ee_bimanual`.
   So the teleop device sends a `CartesianPosition`, and ACT sends one too. Each arm takes both kinds of command.
-- **Pose commands.** The harness refuses a pose command whose frame neither the policy nor the helper states. The rig
-  states its frames in `Embodiment.static_meta`, with `ee_frames_entry`
+- **Pose commands.** The harness refuses a pose command whose frame neither the policy nor the teleoperator states. The
+  rig states its frames in `Embodiment.static_meta`, with `ee_frames_entry`
   ([`drivers/roboarm/models.py`](../drivers/roboarm/models.py)). `lerobot_act` states its frame at the site `gripper`.
   So the rig states its frames at `gripper`.
 - **Errors.** An arm that can hold an error gives a handler in `Embodiment.ready_handlers`. The harness calls it
@@ -78,8 +78,8 @@ On a real rig, these parts do not change:
 
 ### The teleop device
 
-In simulation, the scripted expert is the helper, or a person in a rehearsal. The expert reads the ground truth of the
-simulator on a receiver of its own. On a rig, a person is the teleoperator, and the helper gets no ground truth.
+In simulation, the scripted expert is the teleoperator, or a person in a rehearsal. The expert reads the ground truth
+of the simulator on a receiver of its own. On a rig, a person is the teleoperator and gets no ground truth.
 
 - **Where it plugs in.** `Teleoperator(console, license)` runs the console of the person, a policy. Each element of the
   console holds the commands and the press fields `take_over` and `hand_back`. A press field holds the time of the last
@@ -97,7 +97,7 @@ simulator on a receiver of its own. On a rig, a person is the teleoperator, and 
   one entry of the episode. The site is the site that the rig states, `gripper`.
 - **The start of control.** At Take over, the rig gets the commands of the element of the press. While the policy
   drives, the service sends the pose of each arm that the frame request gives, and the grip that the rig got last.
-  `Takeover` gives the helper that grip as `control.grip.<arm>` (`CONTROL_GRIP`). So the arms do not jump at Take
+  `Takeover` gives the teleoperator that grip as `control.grip.<arm>` (`CONTROL_GRIP`). So the arms do not jump at Take
   over, and a Take over during a grasp keeps the grasp. The service ignores A and X until Take over. After Take over
   each arm holds until the person turns its control on. The grip then holds until the trigger comes to it. At Hand back
   control of each arm goes off.
@@ -107,15 +107,16 @@ simulator on a receiver of its own. On a rig, a person is the teleoperator, and 
   `control.source` stays the source whose commands the rig keeps, and the log names the cause. So at Hand back in
   round 0 the arms hold, because `RoundZeroPolicy` commands the pose of the start of the episode. The person can take
   over again. A simulated rig has no step limit.
-- **Round 0.** `run` calls `Rig.harness` with `takes_over_at_start=True` in round 0, and with `False` after. On a rig,
-  the person presses Take over at the start of each episode of round 0, after the episode starts. So the `Rig` of a
-  real rig takes this argument and does not use it.
+- **Round 0.** `Rig.round_0_driver` names the driver of the first step of round 0. A simulated rig with a scripted
+  expert names the teleoperator, so the expert drives from the start and does not hand back. `HardwareRig` names the
+  policy, because the teleop service starts each session with the policy as the driver. So on a rig the person presses
+  Take over at the start of each episode of round 0, after the episode starts.
 - **Sessions.** Each run of the console opens a session, so each episode opens one. The session waits for Ready on
   the headset before the episode starts, as in an eval. The service serves one session at a time.
-- **In simulation.** `MujocoRig` takes a `Teleoperator` in place of a scripted expert, as `HardwareRig` takes it. Its
-  world then runs on virtual time no faster than the wall clock: the `wall_paced` world of pimm
-  ([`pimm/time.py`](../../pimm/time.py), `WallPacedClock`). In round 0 the person takes over after the episode starts,
-  as on a rig.
+- **In simulation.** `LiftCubeRig` takes a `Teleoperator` in place of a scripted expert, as `HardwareRig` takes it.
+  Its world then runs on virtual time no faster than the wall clock: the `wall_paced` world of pimm
+  ([`pimm/time.py`](../../pimm/time.py), `WallPacedClock`). Its `round_0_driver` is then the policy, so in round 0 the
+  person takes over after the episode starts, as on a rig.
 
 ### The rig operator
 
@@ -144,17 +145,18 @@ The rig operator is a person at the rig. In simulation, the simulator does the w
   `timeout_sec`, or the rig gives a `done` signal.
 - **An error.** An error in an episode, such as a failed prepare handler, stops `run`. The round gets no Extract step.
   `run` refuses an output folder that has files, so a new run starts at round 0 in a new folder.
-- **Success.** `run` counts the episodes whose answer has `eval_keys.SUCCESS`. A rig with no `done` signal counts none.
-  This does not change the training data.
+- **Success.** `run` counts the records with `eval.success`, which the harness writes from the payload of the `done`
+  signal. This does not change the training data.
 
 ### The host of the trainer and of the policy server
 
 - **Where it plugs in.** `ModelCommands` gives the commands of the converter, the trainer and the policy server as lists
   of arguments. `run` runs the policy server as a subprocess on its own host. The `trainer` of `run` runs the convert
   and the train commands.
-- **The policy server.** `run` binds the server on `localhost`. So the policy server runs on the host of the round
-  driver, and the harness of the rig reaches it there. The `server_python` of `lerobot_act` is the interpreter of the
-  server. On the yambox rig, it is `.venv-lerobot/bin/python`, because the `yam` extra conflicts with `lerobot_0_3_3`.
+- **The policy server.** `run` binds the server on `ModelCommands.host`, `localhost` by default (`host` of
+  `lerobot_act`). So the policy server runs on the host of the round driver, and the harness of the rig reaches it
+  there. The `server_python` of `lerobot_act` is the interpreter of the server. On the yambox rig, it is
+  `.venv-lerobot/bin/python`, because the `yam` extra conflicts with `lerobot_0_3_3`.
 - **The trainer on the host of the round driver.** `LocalTrainer`, the default, runs the convert and the train commands
   in the environment of the round driver with the `lerobot_0_3_3` extra
   ([LeRobot ACT](../vendors/lerobot_0_3_3/README.md)). That README names what the host needs.
@@ -206,25 +208,25 @@ The steps:
 
 ### The `Rig`
 
-`Rig` in [`rounds.py`](rounds.py) is the rig of the Collect step. `MujocoRig` in [`mujoco.py`](mujoco.py) runs
+`Rig` in [`rounds.py`](rounds.py) is the rig of the Collect step. `LiftCubeRig` in [`mujoco.py`](mujoco.py) runs
 `MujocoSim` in the process, and `EnvServerRig` in [`env_server.py`](env_server.py) runs an env server.
-`HardwareRig` in [`hardware.py`](hardware.py) is a real rig. It implements these three members:
+`HardwareRig` in [`hardware.py`](hardware.py) is a real rig. It implements these members:
 
-- **`observations`.** The observation keys of the `Embodiment` of the rig. The DAgger reader keeps them as the
-  observation of a step.
-- **`commands`.** The command channels of the `Embodiment` of the rig. `RoundZeroPolicy` holds each arm channel at its
+- **`station()`.** A context manager. It opens a `pimm.World`, on the system clock for a real rig, and gives a
+  `Station`: the `Embodiment`, the `Teleoperator` ([The teleop device](#the-teleop-device)), the `done` signal of the
+  rig operator, the `privileged` signals that the record keeps, and the control systems beside the embodiment, such as
+  the rig operator. A real rig makes the `Embodiment` from the drivers, with `simulated=False`, and gives no
+  `privileged` signals. `collect` in [`rounds.py`](rounds.py) runs `TaskDriver`
+  ([`cli/eval/run.py`](../cli/eval/run.py)) on a `Harness` of the station, with `world.run`: the drivers each in a
+  process of its own, and the rest in the process of the world. The DAgger reader keeps the observation keys of the
+  `Embodiment` as the observation of a step. `RoundZeroPolicy` holds each arm channel of `Embodiment.commands` at its
   joints, and each grip channel at its `grip.<arm>` observation.
-- **`harness(*, takes_over_at_start)`.** A context manager. It opens a `pimm.World` with the system clock, not
-  `virtual_time`. It makes the `Embodiment` from the drivers, with `simulated=False`, and a `Harness`. It calls
-  `wire_embodiment` with no `privileged` signals, and with the `done` signal of the rig operator. `run_harness` in
-  [`rounds.py`](rounds.py) runs the world: the drivers each in a process of its own, and the rest in the process of the
-  world. On the system clock it sleeps each `pimm.Sleep`. The value of `harness` is a pair: a function that runs one
-  `Rollout` and returns the answer of `Harness.perform_task`, and the `Teleoperator`
-  ([The teleop device](#the-teleop-device)).
-- **The config.** A config of the rig goes beside `mujoco_rig` in [`cfg/dagger.py`](../cfg/dagger.py). It gives the
-  cameras, the factories of the drivers, the address of the teleop service, and the license of the teleoperator. A
-  config makes each value once, and a pimm receiver connects to one emitter only. So `Rig.harness` calls the factories
-  of the drivers in each world, before the world starts: the world connects the signals when it starts. A
+- **`step_limits`.** The step limit of each arm ([The teleop device](#the-teleop-device)).
+- **`round_0_driver`.** The driver of the first step of round 0. A real rig names the policy.
+- **The config.** A config of the rig goes beside `lift_cube_rig` in [`cfg/dagger.py`](../cfg/dagger.py). It gives
+  the cameras, the factories of the drivers, the address of the teleop service, and the license of the teleoperator. A
+  config makes each value once, and a pimm receiver connects to one emitter only. So `Rig.station` calls the
+  factories of the drivers for each world, before the world starts: the world connects the signals when it starts. A
   `run.override` beside `mujoco_lift_cube` gives the rig, the tasks and the model. [`__main__.py`](__main__.py) names
   it.
 
@@ -239,7 +241,8 @@ and a scripted headset.
 
 Each source states its identity and its license in its `meta()`, or a remote source in its server metadata. The harness
 writes the `meta()` of the `Takeover` under `inference.policy`. That is the `meta()` of the policy, with the `meta()` of
-the helper under `inference.policy.teleoperator`. The metadata of a remote server goes under `inference.policy.server`.
+the teleoperator under `inference.policy.teleoperator`. The metadata of a remote server goes under
+`inference.policy.server`.
 
 | Source | Identity | License | On a rig |
 |---|---|---|---|
@@ -284,7 +287,7 @@ it before a run on a rig.
   (`OperatorPosition.BACK`).
 - **The end.** The episode ends when the cube is up, or at `--tasks.timeout_sec` of world time.
 - **The pace.** The world runs no faster than the wall clock. It runs slower when the host cannot render the two
-  cameras of `mujoco_rig` at that pace. On a host with 48 CPU cores, no GPU and a load of about 130, 3 s of world
+  cameras of `lift_cube_rig` at that pace. On a host with 48 CPU cores, no GPU and a load of about 130, 3 s of world
   time took 29 s of wall time. EGL rendered on the CPU there (`MUJOCO_GL=egl`). With no camera, 2 s of world time took
   2.7 s.
 - **Round 0.** `RoundZeroPolicy` commands the joints of the first step. A simulated rig has no step limit, so at Hand

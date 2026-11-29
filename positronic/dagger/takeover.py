@@ -1,19 +1,20 @@
-"""The takeover of a rollout: a policy that runs a policy and a helper, and whose helper's presses switch the driver.
+"""The takeover of a rollout: a policy that runs a policy and a teleoperator, and whose teleoperator's presses switch
+the driver.
 
-The policy drives from the start. Each element of the helper holds its commands and the press fields. A press field
-holds the time of the last press, or ``None`` before the first press, so a new value is a new press::
+The policy drives from the start, or the teleoperator when the ``Takeover`` names it. Each element of the teleoperator
+holds its commands and the press fields. A press field holds the time of the last press, or ``None`` before the first
+press, so a new value is a new press::
 
     {'robot_command': CartesianPosition(...), 'take_over': 1_200_000_000, 'hand_back': None}
 
-Take over gives the rig to the helper, and Hand back gives it back to the policy, in the step of the press. The outputs
-of each step hold the control record (``control.*``) and the shadow actions of the policy (``shadow.policy.*``), and the
-harness records them::
+Take over gives the rig to the teleoperator, and Hand back gives it back to the policy, in the step of the press. The
+outputs of each step hold the control record (``control.source``) and the shadow actions of the policy
+(``shadow.policy.*``), and the harness records them::
 
     serializers = {name: command.serializer for name, command in embodiment.commands.items()}
     Rollout(task, Takeover(policy, teleoperator, serializers), writer)
 """
 
-import json
 import logging
 from collections.abc import Callable, Mapping
 from concurrent.futures import Executor as WorkerExecutor
@@ -22,21 +23,17 @@ from enum import StrEnum
 from typing import Annotated, Any, ParamSpec, TypeVar
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_serializer
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
 
 from positronic import geom, keys
 from positronic.dagger.keys import (
     CONTROL,
-    CONTROL_EVENT,
     CONTROL_GRIP,
     CONTROL_SOURCE,
-    CONTROL_USES,
-    HELPER_FIELDS,
-    HELPER_HAND_BACK,
-    HELPER_TAKE_OVER,
-    POLICY,
+    PRESS_FIELDS,
+    PRESS_HAND_BACK,
+    PRESS_TAKE_OVER,
     SHADOW,
-    TELEOPERATOR,
 )
 from positronic.dataset.serializers import Serializer
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointDelta, JointPosition
@@ -50,53 +47,25 @@ from positronic.utils import frozen_view
 logger = logging.getLogger(__name__)
 
 
-class EventKind(StrEnum):
-    # The driver changed: a press of the helper.
-    SWITCH = 'switch'
+class Driver(StrEnum):
+    """A source of a ``Takeover``: the policy, or the teleoperator that can take over from it. ``control.source`` holds
+    the driver whose commands pass to the rig."""
 
-
-class Event(BaseModel):
-    """An event of the takeover. ``from`` and ``to`` are source names. ``None`` is a part that the event does not
-    have."""
-
-    model_config = ConfigDict(frozen=True, extra='forbid', validate_by_name=True)
-
-    kind: EventKind
-    from_: str | None = Field(default=None, validation_alias='from', serialization_alias='from')
-    to: str | None = None
-    cause: str | None = None
-
-    def encode(self) -> str:
-        """The event as the JSON string that ``control.event`` records."""
-        return json.dumps(self.model_dump(mode='json', by_alias=True, exclude_none=True))
-
-
-def encode_uses(uses: frozenset[str]) -> str:
-    """The source names as the JSON string that ``control.uses`` records: a sorted list."""
-    return json.dumps(sorted(uses))
-
-
-def decode_uses(value: str) -> frozenset[str]:
-    """The source names of a ``control.uses`` value that ``encode_uses`` gives."""
-    return frozenset(json.loads(value))
+    POLICY = 'policy'
+    TELEOPERATOR = 'teleoperator'
 
 
 class ControlObservation(BaseModel):
-    """The ``CONTROL`` observation of the helper: the driver whose commands pass to the rig, and the last event."""
+    """The ``CONTROL`` observation of the teleoperator: the driver whose commands pass to the rig."""
 
     model_config = ConfigDict(frozen=True, extra='forbid')
 
-    source: str
-    event: Event | None
-
-    @field_serializer('event')
-    def _event(self, event: Event | None) -> dict[str, Any] | None:
-        return None if event is None else event.model_dump(mode='json', by_alias=True, exclude_none=True)
+    source: Driver
 
 
-def helper_commands(element: Mapping[str, Any]) -> Commands:
-    """The commands of ``element``, an element of the helper: each field but the press fields."""
-    return {name: value for name, value in element.items() if name not in HELPER_FIELDS}
+def teleoperator_commands(element: Mapping[str, Any]) -> Commands:
+    """The commands of ``element``, an element of the teleoperator: each field but the press fields."""
+    return {name: value for name, value in element.items() if name not in PRESS_FIELDS}
 
 
 _Limit = Annotated[float, Field(gt=0, allow_inf_nan=False)]
@@ -146,43 +115,38 @@ class StepLimit(BaseModel):
         return None
 
 
-class Driver(StrEnum):
-    """The source whose commands pass to the rig."""
-
-    POLICY = POLICY
-    TELEOPERATOR = TELEOPERATOR
-
-
 class _Presses(BaseModel):
     model_config = ConfigDict(frozen=True, extra='forbid')
 
-    take_over: StrictInt | None = Field(default=None, alias=HELPER_TAKE_OVER)
-    hand_back: StrictInt | None = Field(default=None, alias=HELPER_HAND_BACK)
+    take_over: StrictInt | None = Field(default=None, alias=PRESS_TAKE_OVER)
+    hand_back: StrictInt | None = Field(default=None, alias=PRESS_HAND_BACK)
 
 
 # The driver that each press gives the rig to.
-_PRESS_TO = {HELPER_TAKE_OVER: Driver.TELEOPERATOR, HELPER_HAND_BACK: Driver.POLICY}
+_PRESS_TO = {PRESS_TAKE_OVER: Driver.TELEOPERATOR, PRESS_HAND_BACK: Driver.POLICY}
 # The commands that move the arm once from where it is.
 _DELTAS = (CartesianDelta, JointDelta)
 
 
 class _Control:
-    """The driver of one run of a ``Takeover``, and its control record. The presses of the first element of the helper
-    are not new: they came before the episode. When the first element has no press field, each later press is new. An
-    element with no press field keeps the last presses. When both presses are new, the later press wins, and at one
-    time Hand back wins. A step with no element repeats the absolute targets of the newest element, and not its
-    deltas, which move the arm once. A control value goes in the record when it changes. After a switch, the rig keeps
-    the absolute commands that it got last while the newest absolute commands of the driver, or its deltas of the
-    step, are over the step limit of an arm in ``step_limits``."""
+    """The driver of one run of a ``Takeover``, and its control record. The presses of the first element of the
+    teleoperator are not new: they came before the episode. When the first element has no press field, each later press
+    is new. An element with no press field keeps the last presses. When both presses are new, the later press wins, and
+    at one time Hand back wins. A step with no element repeats the absolute targets of the newest element, and not its
+    deltas, which move the arm once. The source goes in the record when it changes. After a switch, the rig keeps the
+    absolute commands that it got last while the newest absolute commands of the driver, or its deltas of the step, are
+    over the step limit of an arm in ``step_limits``. ``driver`` drives the first step."""
 
-    def __init__(self, serializers: Mapping[str, Serializer | None], step_limits: Mapping[str | None, StepLimit]):
+    def __init__(
+        self, serializers: Mapping[str, Serializer | None], step_limits: Mapping[str | None, StepLimit], driver: Driver
+    ):
         self._serializers = serializers
         self._step_limits = step_limits
-        self._driver = Driver.POLICY
+        self._driver = driver
         self._presses: _Presses | None = None
-        self._event: Event | None = None
         self._held: Commands = {}
-        self._recorded: dict[str, str] = {}
+        # The driver that the record names last
+        self._recorded: Driver | None = None
         # The newest absolute command of each source on each channel, and the newest absolute command that the rig got
         self._targets: dict[Driver, dict[str, Any]] = {Driver.POLICY: {}, Driver.TELEOPERATOR: {}}
         self._sent: dict[str, Any] = {}
@@ -193,8 +157,8 @@ class _Control:
         self._hold_logged = False
 
     def observation(self, obs: Mapping[str, Any]) -> dict[str, Any]:
-        """The observations that the helper gets beside ``obs``: the ``CONTROL`` observation as plain data, and the
-        ``CONTROL_GRIP`` of each arm with a grip command channel."""
+        """The observations that the teleoperator gets beside ``obs``: the ``CONTROL`` observation as plain data, and
+        the ``CONTROL_GRIP`` of each arm with a grip command channel."""
         grips = {}
         for channel in self._serializers:
             base, _, name = channel.partition('.')
@@ -202,36 +166,38 @@ class _Control:
             measured = keys.arm_channel(keys.GRIP, arm)
             if base == keys.TARGET_GRIP and measured in obs:
                 grips[keys.arm_channel(CONTROL_GRIP, arm)] = float(self._sent.get(channel, obs[measured]))
-        return {CONTROL: ControlObservation(source=self._driver, event=self._event).model_dump(mode='json'), **grips}
+        return {CONTROL: ControlObservation(source=self._driver).model_dump(mode='json'), **grips}
 
     @staticmethod
     def _parse_presses(element: Mapping[str, Any]) -> _Presses | None:
         """The press fields of ``element``, or ``None`` when it has none."""
-        if not (fields := {name: value for name, value in element.items() if name in HELPER_FIELDS}):
+        if not (fields := {name: value for name, value in element.items() if name in PRESS_FIELDS}):
             return None
         try:
             return _Presses.model_validate(fields)
         except ValidationError as e:
-            raise PolicyCommandError(f'The press fields of an element of the helper are not well formed: {e}') from e
+            raise PolicyCommandError(
+                f'The press fields of an element of the teleoperator are not well formed: {e}'
+            ) from e
 
     @staticmethod
     def _new_press(presses: _Presses, last: _Presses) -> str | None:
         """The name of the newest press in ``presses`` that ``last`` does not have, or ``None``."""
         new: dict[str, int] = {}
         if presses.take_over is not None and presses.take_over != last.take_over:
-            new[HELPER_TAKE_OVER] = presses.take_over
+            new[PRESS_TAKE_OVER] = presses.take_over
         if presses.hand_back is not None and presses.hand_back != last.hand_back:
-            new[HELPER_HAND_BACK] = presses.hand_back
-        return max(new, key=lambda name: (new[name], name == HELPER_HAND_BACK), default=None)
+            new[PRESS_HAND_BACK] = presses.hand_back
+        return max(new, key=lambda name: (new[name], name == PRESS_HAND_BACK), default=None)
 
-    def _check(self, source: str, commands: Commands) -> None:
+    def _check(self, source: Driver, commands: Commands) -> None:
         """Raise when the commands of ``source`` name a channel that the rig does not take."""
         if unknown := sorted(commands.keys() - self._serializers.keys()):
             raise PolicyCommandError(
                 f'The {source} commands {unknown}, and the embodiment takes only {sorted(self._serializers)}'
             )
 
-    def _shadow(self, source: str, commands: Commands) -> dict[str, Any]:
+    def _shadow(self, source: Driver, commands: Commands) -> dict[str, Any]:
         """The shadow actions of ``source``, each through the serializer of its channel."""
         shadow = {}
         for channel, command in commands.items():
@@ -270,12 +236,12 @@ class _Control:
         self, policy: Commands, element: Mapping[str, Any], obs: Mapping[str, Any]
     ) -> tuple[Commands, dict[str, Any]]:
         """The commands that the rig gets and the outputs of the step, for the commands of the policy, the element of
-        the helper and the observation ``obs``. While the helper drives, the outputs hold the commands of the policy as
-        its shadow actions."""
+        the teleoperator and the observation ``obs``. While the teleoperator drives, the outputs hold the commands of
+        the policy as its shadow actions."""
         self._check(Driver.POLICY, policy)
         self._merge(self._targets[Driver.POLICY], policy)
         if element:
-            commands = helper_commands(element)
+            commands = teleoperator_commands(element)
             self._check(Driver.TELEOPERATOR, commands)
             self._held = {name: value for name, value in commands.items() if not isinstance(value, _DELTAS)}
             self._merge(self._targets[Driver.TELEOPERATOR], commands)
@@ -288,21 +254,18 @@ class _Control:
         elif presses is not None:
             press = self._new_press(presses, self._presses)
             if press is not None and _PRESS_TO[press] is not self._driver:
-                self._event = Event(kind=EventKind.SWITCH, from_=self._driver, to=_PRESS_TO[press], cause=press)
                 if self._step_limits and self._holding is None:
                     self._holding = self._driver
                 self._driver = _PRESS_TO[press]
-                outputs[CONTROL_EVENT] = self._event.encode()
                 self._hold_logged = False
             self._presses = presses
         driver_commands = commands if self._driver is Driver.TELEOPERATOR else policy
         self._update_hold(obs, driver_commands)
         # The source whose commands pass to the rig: during a hold, the driver before the switch.
         source = self._holding or self._driver
-        values = {CONTROL_SOURCE: str(source), CONTROL_USES: encode_uses(frozenset({source}))}
-        changed = {name: value for name, value in values.items() if self._recorded.get(name) != value}
-        self._recorded.update(changed)
-        outputs.update(changed)
+        if source is not self._recorded:
+            self._recorded = source
+            outputs[CONTROL_SOURCE] = source.value
         if self._holding is not None:
             return dict(self._sent), outputs | self._shadow(Driver.POLICY, policy)
         self._merge(self._sent, driver_commands)
@@ -318,8 +281,8 @@ T = TypeVar('T')
 
 
 class _RunFrames:
-    """The frames that the policy and the helper of a ``Takeover`` state as they run, as a remote run does. The harness
-    reads the frames of the episode from one entry, so ``runtime`` gets the frames of both sources there."""
+    """The frames that the policy and the teleoperator of a ``Takeover`` state as they run, as a remote run does. The
+    harness reads the frames of the episode from one entry, so ``runtime`` gets the frames of both sources there."""
 
     def __init__(self, runtime: Runtime):
         self._runtime = runtime
@@ -327,16 +290,16 @@ class _RunFrames:
 
     def state(self, source: Driver, value: Any) -> None:
         self._stated[source] = ee_frames({EE_FRAMES: value})
-        policy, helper = self._stated.get(Driver.POLICY, {}), self._stated.get(Driver.TELEOPERATOR, {})
-        if differ := sorted(name for name in policy.keys() & helper.keys() if policy[name] != helper[name]):
-            raise ValueError(f'The policy and the helper state different {EE_FRAMES} for {differ} as they run')
-        self._runtime.set_metadata(EE_FRAMES, ee_frames_entry(policy | helper)[EE_FRAMES])
+        policy, teleoperator = self._stated.get(Driver.POLICY, {}), self._stated.get(Driver.TELEOPERATOR, {})
+        if differ := sorted(name for name in policy.keys() & teleoperator.keys() if policy[name] != teleoperator[name]):
+            raise ValueError(f'The policy and the teleoperator state different {EE_FRAMES} for {differ} as they run')
+        self._runtime.set_metadata(EE_FRAMES, ee_frames_entry(policy | teleoperator)[EE_FRAMES])
 
 
 class _SourceRuntime(Runtime):
-    """``runtime`` for one source of a ``Takeover``. The episode metadata that the helper sets goes under
-    ``TELEOPERATOR``, beside the ``meta()`` of the helper in the ``meta()`` of a ``Takeover``. The frames of each
-    source go to ``frames``."""
+    """``runtime`` for one source of a ``Takeover``. The episode metadata that the teleoperator sets goes under
+    ``Driver.TELEOPERATOR``, beside the ``meta()`` of the teleoperator in the ``meta()`` of a ``Takeover``. The frames
+    of each source go to ``frames``."""
 
     def __init__(self, runtime: Runtime, source: Driver, frames: _RunFrames):
         self._runtime = runtime
@@ -347,7 +310,7 @@ class _SourceRuntime(Runtime):
         if name == EE_FRAMES:
             self._frames.state(self._source, value)
         elif self._source is Driver.TELEOPERATOR:
-            self._runtime.set_metadata(f'{TELEOPERATOR}.{name}', value)
+            self._runtime.set_metadata(f'{Driver.TELEOPERATOR}.{name}', value)
         else:
             self._runtime.set_metadata(name, value)
 
@@ -380,47 +343,54 @@ class _SourceRuntime(Runtime):
 
 
 class Takeover(Policy):
-    """Run ``policy`` and ``helper`` on each observation, and give the rig the commands of the driver. The helper also
-    gets the ``CONTROL`` observation. ``serializers`` gives the serializer of each command channel of the rig, which
-    the shadow actions go through. ``step_limits`` gives the step limit of each arm, by the arm name of its channels.
-    The policy also observes the poses that only the helper states."""
+    """Run ``policy`` and ``teleoperator`` on each observation, and give the rig the commands of the driver. The
+    teleoperator also gets the ``CONTROL`` observation. ``serializers`` gives the serializer of each command channel of
+    the rig, which the shadow actions go through. ``step_limits`` gives the step limit of each arm, by the arm name of
+    its channels. ``driver`` drives the first step. The policy also observes the poses that only the teleoperator
+    states."""
 
     def __init__(
         self,
         policy: Policy,
-        helper: Policy,
+        teleoperator: Policy,
         serializers: Mapping[str, Serializer | None],
         step_limits: Mapping[str | None, StepLimit] | None = None,
+        *,
+        driver: Driver = Driver.POLICY,
     ):
         self._policy = policy
-        self._helper = helper
+        self._teleoperator = teleoperator
         self._serializers = dict(serializers)
         self._step_limits = dict(step_limits or {})
+        self._driver = driver
 
     def meta(self) -> dict[str, Any]:
-        """The metadata of the policy, with the metadata of the helper under ``TELEOPERATOR``, and the frames of
-        both."""
-        policy, helper = self._policy.meta(), self._helper.meta()
-        # TODO: Withhold from the policy the poses that only the helper states, and refuse its pose commands on them, as
-        # the harness does for the poses that no source states. The harness sees one set of frames for both sources.
-        frames, by_helper = ee_frames(policy), ee_frames(helper)
-        if differ := sorted(name for name in frames.keys() & by_helper.keys() if frames[name] != by_helper[name]):
-            raise ValueError(f'The policy and the helper state different {EE_FRAMES} for {differ}')
-        frames |= by_helper
-        return {**policy, TELEOPERATOR: helper, **(ee_frames_entry(frames) if frames else {})}
+        """The metadata of the policy, with the metadata of the teleoperator under ``Driver.TELEOPERATOR``, and the
+        frames of both."""
+        policy, teleoperator = self._policy.meta(), self._teleoperator.meta()
+        # TODO: Withhold from the policy the poses that only the teleoperator states, and refuse its pose commands on
+        # them, as the harness does for the poses that no source states. The harness sees one set of frames for both
+        # sources.
+        frames, by_teleoperator = ee_frames(policy), ee_frames(teleoperator)
+        if differ := sorted(
+            name for name in frames.keys() & by_teleoperator.keys() if frames[name] != by_teleoperator[name]
+        ):
+            raise ValueError(f'The policy and the teleoperator state different {EE_FRAMES} for {differ}')
+        frames |= by_teleoperator
+        return {**policy, Driver.TELEOPERATOR.value: teleoperator, **(ee_frames_entry(frames) if frames else {})}
 
     @property
     def real_time(self) -> bool:
-        return self._policy.real_time or self._helper.real_time
+        return self._policy.real_time or self._teleoperator.real_time
 
     def run(self, runtime: Runtime) -> PolicyRun:
         frames = _RunFrames(runtime)
         with ExitStack() as runs:
             policy = _SourceRuntime(runtime, Driver.POLICY, frames).start(self._policy)
             runs.callback(policy.close)
-            helper = _SourceRuntime(runtime, Driver.TELEOPERATOR, frames).start(self._helper)
-            runs.callback(helper.close)
-            control = _Control(self._serializers, self._step_limits)
+            teleoperator = _SourceRuntime(runtime, Driver.TELEOPERATOR, frames).start(self._teleoperator)
+            runs.callback(teleoperator.close)
+            control = _Control(self._serializers, self._step_limits, self._driver)
             obs = yield
             while True:
                 try:
@@ -429,16 +399,16 @@ class Takeover(Policy):
                     return end.value
                 assert step is not None, 'a policy must yield a Step for each observation'
                 try:
-                    element = helper.send(frozen_view({**obs, **control.observation(obs)}))
+                    element = teleoperator.send(frozen_view({**obs, **control.observation(obs)}))
                 except StopIteration as end:
                     raise ValueError(
-                        f'The helper run returned {end.value!r}. A helper runs until the episode ends'
+                        f'The teleoperator run returned {end.value!r}. A teleoperator runs until the episode ends'
                     ) from None
-                assert element is not None, 'a helper must yield a Step for each observation'
+                assert element is not None, 'a teleoperator must yield a Step for each observation'
                 commands, outputs = control.step(step.commands, element.commands, obs)
                 for named in (step.outputs, element.outputs):
                     if clash := sorted(named.keys() & outputs.keys()):
-                        raise PolicyCommandError(f'The outputs {clash} of the policy and the helper clash')
+                        raise PolicyCommandError(f'The outputs {clash} of the policy and the teleoperator clash')
                     outputs |= named
                 resume_at_ns = min(step.resume_at_ns, element.resume_at_ns)
                 obs = yield Step(commands, resume_at_ns, outputs=outputs)

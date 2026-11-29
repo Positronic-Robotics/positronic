@@ -77,8 +77,8 @@ class SessionParams:
     ``cameras`` names the cameras that the client sends. ``headset_camera`` names the one that the headset shows;
     ``None`` is the first one. The client sends the camera images as JPEG at ``jpeg_quality``. With a
     ``video_bitrate`` in bits per second, it sends them as H.264 at that bit rate and ``video_fps`` in place of JPEG.
-    A ``takeover`` session serves the helper of a DAgger run (``positronic.dagger``): the policy drives until the
-    teleoperator presses Take over, and each reply carries the press fields.
+    A ``takeover`` session is the teleoperator of a DAgger run (``positronic.dagger``): the policy drives until the
+    person presses Take over, and each reply carries the press fields.
     """
 
     operator_position: OperatorPosition | None = OperatorPosition.FRONT

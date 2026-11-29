@@ -18,11 +18,10 @@ host of the round driver, or ``PresignedTrainer`` (``positronic.dagger.presigned
 
 import logging
 import subprocess
-import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
 from typing import Any, Protocol
@@ -32,20 +31,20 @@ import numpy as np
 from positronic_wire.wire import SESSION_PATH, HostPortAddress
 
 import pimm
-from pimm.time import VirtualClock
-from positronic import keys
+from positronic import keys, wire
+from positronic.cli.eval.run import TaskDriver
 from positronic.dagger.keys import NO_LICENSE
 from positronic.dagger.license import LicenseRule
 from positronic.dagger.reader import DaggerDataset
-from positronic.dagger.takeover import StepLimit, Takeover
+from positronic.dagger.takeover import Driver, StepLimit, Takeover
 from positronic.dagger.training_data import write_training_data
+from positronic.dataset.dataset import DatasetWriter
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
-from positronic.dataset.serializers import Serializer
 from positronic.drivers.roboarm.command import JointPosition
-from positronic.eval import Task
+from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Commands, Obs, Policy, PolicyRun, Runtime, Step
-from positronic.policy.harness import Harness, Rollout
+from positronic.policy.harness import Harness
 from positronic.policy.keys import LICENSE, TYPE
 from positronic.policy.remote import RemotePolicy
 from positronic.simulator.env_server.launcher import serve_subprocess
@@ -98,19 +97,23 @@ class RoundZeroPolicy(Policy):
             yield Step(dict(commands), runtime.time_ns + PERIOD_NS)
 
 
+@dataclass(frozen=True)
+class Station:
+    """The rig in the world of one Collect step: the embodiment, the teleoperator, the signal that ends an episode, the
+    privileged signals that the record keeps, and the control systems beside the embodiment, which run in the process
+    of the world."""
+
+    world: pimm.World
+    embodiment: Embodiment
+    teleoperator: Policy
+    done: pimm.ControlSystemEmitter
+    privileged: Mapping[str, pimm.ControlSystemEmitter] = field(default_factory=dict)
+    control_systems: Sequence[pimm.ControlSystem] = ()
+
+
 class Rig(ABC):
     """The rig of the Collect step and its teleoperator. In simulation, a simulator and a scripted expert, or a person
     at a teleop device. On a rig with no platform, the drivers and a teleop device."""
-
-    @property
-    @abstractmethod
-    def observations(self) -> Collection[str]:
-        """The observation signals of the rig. The DAgger reader keeps them as the observation of a step."""
-
-    @property
-    @abstractmethod
-    def commands(self) -> Mapping[str, Serializer | None]:
-        """The serializer of each command channel of the rig."""
 
     @property
     def step_limits(self) -> Mapping[str | None, StepLimit]:
@@ -118,55 +121,51 @@ class Rig(ABC):
         it got last while the commands of the new driver are over the step limit of an arm. None by default."""
         return {}
 
+    @property
+    def round_0_driver(self) -> Driver:
+        """The driver of the first step of round 0, where the policy only holds the arms: the teleoperator by default,
+        so that a scripted expert drives from the start."""
+        return Driver.TELEOPERATOR
+
     @abstractmethod
-    def harness(
-        self, *, takes_over_at_start: bool
-    ) -> AbstractContextManager[tuple[Callable[[Rollout], dict[str, Any]], Policy]]:
-        """Run the harness of the rig for the context. The value is a pair: a function that runs one rollout and returns
-        its answer, and the teleoperator. ``takes_over_at_start`` is true in round 0, where the teleoperator takes over
-        at the start of each episode."""
+    def station(self) -> AbstractContextManager[Station]:
+        """Make the station of one Collect step, in a new world, for the context. The station connects in its world
+        each part that ``wire_embodiment`` does not."""
 
 
 class MakeTeleoperator(Protocol):
-    """Makes the scripted expert of a simulated rig, which reads the ground truth of the sim through ``truth``. With
-    ``takes_over_at_start``, the expert takes over at the start of each episode."""
+    """Makes the scripted expert of a simulated rig, which reads the ground truth of the sim through ``truth``."""
 
-    def __call__(self, truth: pimm.SignalReceiver[Mapping[str, Any]], *, takes_over_at_start: bool) -> Policy: ...
+    def __call__(self, truth: pimm.SignalReceiver[Mapping[str, Any]]) -> Policy: ...
 
 
-@contextmanager
-def run_harness(
-    world: pimm.World,
-    harness: Harness,
-    control_systems: Iterable[pimm.ControlSystem],
-    background: Iterable[pimm.ControlSystem] = (),
-) -> Iterator[Callable[[Rollout], dict[str, Any]]]:
-    """Run ``harness`` and ``control_systems`` in ``world`` for the context, and ``background`` each in a process of its
-    own, and stop them at its end. The value runs one rollout on the loop of the world and returns its answer, as
-    ``Rig.harness`` gives it. A world on the system clock sleeps each ``pimm.Sleep``."""
-    caller = world.pair(harness.perform_task)
-    loop = world.start([harness, *control_systems], list(background))
-    wall_clock = not isinstance(world.clock, VirtualClock)
+def collect(station: Station, tasks: Sequence[Task], policy: Policy, writer: DatasetWriter) -> None:
+    """Run each of ``tasks`` as an episode of ``policy`` on the harness of ``station``, one after another, and record
+    each with ``writer``. A simulated embodiment runs in the process of the world, and the drivers of a real
+    embodiment each in a process of its own, as in ``run_world``."""
+    # TODO: Run the Collect step with ``run_world``. It cannot pair the receiver of the ground truth that a scripted
+    # expert reads, or run the control systems of the station in its process.
+    ended = False
 
-    def pace(command: pimm.Command) -> None:
-        if wall_clock and isinstance(command, pimm.Sleep):
-            time.sleep(command.seconds)
+    def plan() -> Iterator[Task]:
+        # ``TaskDriver`` asks for the next task only after the episode before ends, and returns early when the world
+        # stops. So the plan ends only after the last episode.
+        nonlocal ended
+        yield from tasks
+        ended = True
 
-    def perform(rollout: Rollout) -> dict[str, Any]:
-        answer = caller(rollout)
-        while not answer.done():
-            command = next(loop, None)
-            if command is None:
-                raise RuntimeError('The world of the rig stopped before the episode ended')
-            pace(command)
-        return answer.result()
-
-    try:
-        yield perform
-    finally:
-        world.request_stop()
-        for command in loop:
-            pace(command)
+    task_driver = TaskDriver(plan, policy, writer)
+    harness = Harness(station.embodiment)
+    world = station.world
+    wire.wire_embodiment(world, harness, station.embodiment, privileged=dict(station.privileged), done=station.done)
+    world.connect(task_driver.perform_task, harness.perform_task)
+    producers = station.embodiment.control_systems
+    if station.embodiment.simulated:
+        world.run([task_driver, harness, *producers, *station.control_systems])
+    else:
+        world.run([task_driver, harness, *station.control_systems], [*producers])
+    if not ended:
+        raise RuntimeError('The world of the rig stopped before the last episode ended')
 
 
 @dataclass(frozen=True)
@@ -174,7 +173,8 @@ class ModelCommands:
     """The model that the DAgger rounds train: the labels that it learns, and the commands of its converter, its
     trainer and its policy server. Each command is a list of arguments, which ``str.format`` fills. The converter and
     the trainer get the ``ROUND_FOLDERS`` of the round. The server gets the ``checkpoint`` of the round before, the
-    ``host`` and the ``port`` that it binds, and ``license``, the license of each checkpoint."""
+    ``host`` and the ``port`` that it binds, and ``license``, the license of each checkpoint. The server runs on the
+    machine of the round driver, which connects to it at ``host``."""
 
     labels: tuple[str, ...]
     convert: tuple[str, ...]
@@ -183,12 +183,13 @@ class ModelCommands:
     license: str
     # The wire of the policy server, as ``RemotePolicy`` names it.
     wire: str = 'websocket'
+    host: str = 'localhost'
 
     def __post_init__(self):
         if not self.labels:
             raise ValueError('The model learns at least one label')
         folders = round_folders(Path('output'), 0)
-        server = _server_values(folders[CHECKPOINT], 'localhost', 0, self.license)
+        server = _server_values(folders[CHECKPOINT], self.host, 0, self.license)
         for name, command, values in (
             ('convert', self.convert, folders),
             ('train', self.train, folders),
@@ -245,26 +246,21 @@ def _served(model: ModelCommands, checkpoint: Path) -> Iterator[RemotePolicy]:
         logging.info('Starting %s', ' '.join(arguments))
         return subprocess.Popen(arguments)
 
-    with serve_subprocess(spawn, 'localhost') as (host, port):
+    with serve_subprocess(spawn, model.host) as (host, port):
         policy = RemotePolicy(model.wire, HostPortAddress(host, port, SESSION_PATH, ''))
         policy.wait_for_server()
         yield policy
 
 
-def _collect(
-    rig: Rig,
-    tasks: Sequence[Task],
-    policy: Policy,
-    records: Path,
-    license_rule: LicenseRule,
-    *,
-    takes_over_at_start: bool,
-) -> list[dict[str, Any]]:
-    with rig.harness(takes_over_at_start=takes_over_at_start) as (perform, teleoperator):
-        _check_license(license_rule, 'the teleoperator', teleoperator.meta().get(LICENSE, NO_LICENSE))
-        writer = LocalDatasetWriter(records)
-        takeover = Takeover(policy, teleoperator, rig.commands, rig.step_limits)
-        return [perform(Rollout(task, takeover, writer)) for task in tasks]
+def _policy(
+    index: int, embodiment: Embodiment, round_0_license: str, model: ModelCommands, output: Path
+) -> AbstractContextManager[Policy]:
+    """The policy of DAgger round ``index`` for the context: ``RoundZeroPolicy`` on the command channels of
+    ``embodiment`` in round 0, and in a later round the policy server of ``model`` for the checkpoint of the round
+    before."""
+    if index == 0:
+        return nullcontext(RoundZeroPolicy(round_0_license, embodiment.commands))
+    return _served(model, round_folders(output, index - 1)[CHECKPOINT])
 
 
 def _check_license(rule: LicenseRule, source: str, license: str) -> None:
@@ -286,27 +282,34 @@ def _round(
     index: int,
     rig: Rig,
     tasks: Sequence[Task],
-    driver: AbstractContextManager[Policy],
     model: ModelCommands,
     trainer: Trainer,
-    folders: Mapping[str, Path],
+    output: Path,
+    round_0_license: str,
     license_rule: LicenseRule,
     data: Sequence[DaggerDataset],
 ) -> list[DaggerDataset]:
-    """DAgger round ``index`` in ``folders``: the Collect step of ``tasks`` with the policy of ``driver``, the training
-    data of ``data`` and of this round, and the convert and the train steps of ``model`` on ``trainer``. The value is
-    ``data`` with the data of this round."""
-    with driver as policy:
-        results = _collect(rig, tasks, policy, folders[RECORDS], license_rule, takes_over_at_start=index == 0)
-    this_round = DaggerDataset(LocalDataset(folders[RECORDS]), rig.observations, model.labels, license_rule)
+    """DAgger round ``index`` in ``output``: the Collect step of ``tasks`` on ``rig``, where the teleoperator of the rig
+    can take over from the policy of the round, the training data of ``data`` and of this round, and the convert and
+    the train steps of ``model`` on ``trainer``. The value is ``data`` with the data of this round."""
+    folders = round_folders(output, index)
+    with rig.station() as station, _policy(index, station.embodiment, round_0_license, model, output) as policy:
+        teleoperator = station.teleoperator
+        _check_license(license_rule, 'the teleoperator', teleoperator.meta().get(LICENSE, NO_LICENSE))
+        serializers = {name: command.serializer for name, command in station.embodiment.commands.items()}
+        first_driver = rig.round_0_driver if index == 0 else Driver.POLICY
+        takeover = Takeover(policy, teleoperator, serializers, rig.step_limits, driver=first_driver)
+        collect(station, tasks, takeover, LocalDatasetWriter(folders[RECORDS]))
+    records = LocalDataset(folders[RECORDS])
+    this_round = DaggerDataset(records, station.embodiment.observations.keys(), model.labels, license_rule)
     data = [*data, this_round]
     write_training_data(data, folders[TRAINING_DATA])
     logging.info(
         'Round %d: %d episodes, %d did the task, the license rule drops %d; %d teleoperator runs of %d steps in '
         'all; steps with no shadow action: %s. The training data has %d episodes of rounds 0 to %d.',
         index,
-        len(results),
-        sum(bool(result.get(eval_keys.SUCCESS)) for result in results),
+        len(records),
+        sum(bool(record.static.get(eval_keys.SUCCESS)) for record in records),
         this_round.dropped_records,
         len(this_round),
         sum(len(each.episode[model.labels[0]]) for each in this_round.runs),
@@ -331,8 +334,8 @@ def run(
     trainer: Trainer,
 ) -> None:
     """Run ``rounds`` DAgger rounds of ``episodes`` episodes each on ``rig``, with the teleoperator of ``rig`` as the
-    helper. Each episode takes the next task of ``tasks``. ``round_0_license`` is the license of ``RoundZeroPolicy``.
-    The training data holds the teleoperator runs of each record that the license rule keeps with
+    second source. Each episode takes the next task of ``tasks``. ``round_0_license`` is the license of
+    ``RoundZeroPolicy``. The training data holds the teleoperator runs of each record that the license rule keeps with
     ``training_licenses``. ``trainer`` runs the convert and the train steps of each round."""
     if rounds < 1 or episodes < 1:
         raise ValueError(f'A run has at least one round of at least one episode, not {rounds} of {episodes}')
@@ -349,13 +352,7 @@ def run(
         round_tasks = list(islice(plan, episodes))
         if len(round_tasks) < episodes:
             raise ValueError(f'Round {index} has {episodes} episodes, but the tasks gave only {len(round_tasks)}')
-        driver: AbstractContextManager[Policy] = (
-            nullcontext(RoundZeroPolicy(round_0_license, rig.commands))
-            if index == 0
-            else _served(model, round_folders(output, index - 1)[CHECKPOINT])
-        )
-        folders = round_folders(output, index)
-        data = _round(index, rig, round_tasks, driver, model, trainer, folders, license_rule, data)
+        data = _round(index, rig, round_tasks, model, trainer, output, round_0_license, license_rule, data)
     logging.info(
         'The checkpoint of the last round, the result of the run, is in %s',
         round_folders(output, rounds - 1)[CHECKPOINT],

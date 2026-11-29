@@ -300,7 +300,7 @@ one service serves runs with different parameters. A parameter that the run does
 | `jpeg_quality` | the JPEG quality of the camera images | 90 |
 | `video_bitrate` | the bit rate of the camera images as H.264, in bits per second, or `None` for JPEG | `None` |
 | `video_fps` | the frame rate that the H.264 encoder spreads `video_bitrate` over | 30 |
-| `takeover` | `true` for the helper of a DAgger run (see [DAgger takeovers](#dagger-takeovers)). It needs an `operator_position` | `false` |
+| `takeover` | `true` for the teleoperator of a DAgger run (see [DAgger takeovers](#dagger-takeovers)). It needs an `operator_position` | `false` |
 
 `positronic.teleop.protocol.session_query` builds the query. In `positronic.cfg.policy`, `teleop_query` is the query
 of `teleop` and `teleop_network`, and `teleop_collect_query`, `teleop_molmo_query` and `teleop_yam_query` are the
@@ -311,7 +311,7 @@ for example `--policy.address.query.headset_camera=image.wrist`. The episode rec
 
 ## DAgger takeovers
 
-In a session with `takeover=true`, the person is the helper of a DAgger run (see
+In a session with `takeover=true`, the person is the teleoperator of a DAgger run (see
 [the DAgger README](../dagger/README.md#the-teleop-device)). A policy drives the robot, and the person takes over to
 correct it. `Teleoperator` of `positronic.dagger` runs the session as its console.
 

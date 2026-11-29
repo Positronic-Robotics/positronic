@@ -11,6 +11,7 @@ round driver writes it as a positronic dataset::
     steps_without_shadow = [round_data.steps_without_shadow for round_data in rounds]
 """
 
-from positronic.dagger.training_data import DAGGER_ROUND, RECORD_UID, write_training_data
+from positronic.dagger.reader import RECORD_UID
+from positronic.dagger.training_data import DAGGER_ROUND, write_training_data
 
 __all__ = ['DAGGER_ROUND', 'RECORD_UID', 'write_training_data']
