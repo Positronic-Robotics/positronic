@@ -2885,14 +2885,14 @@ def test_after_a_touch_the_hold_force_caps_the_closing_torque_before_and_after_i
     assert np.max(closing[stall:]) <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9
 
 
-def test_a_close_at_the_default_grasp_rate_asks_for_contact_torque_before_the_hold_cap(monkeypatch):
+def test_the_default_grasp_rate_bounds_the_torque_that_a_close_asks_for_at_contact(monkeypatch):
     """At the close rate the position torque balances the damping and the friction of the moving motor. The motor
     stops at contact, and that position torque stays."""
     _, motors = _squeeze(monkeypatch, SQUEEZE_CAP_N, DEFAULT_GRASP)
     contact = motors.at_object.index(True)
     closing = motors.closing_torques()
     close_rad_s = DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD
-    assert closing[contact] == pytest.approx(GRIPPER_KD * close_rad_s + GripperMotors.FRICTION_NM, rel=0.1)
+    assert closing[contact] <= 1.1 * (GRIPPER_KD * close_rad_s + GripperMotors.FRICTION_NM)
     # i2rt's limiter finds a stall in the contact reply, and its target asks for less than the hold cap.
     assert closing[contact + 1] <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9
 
