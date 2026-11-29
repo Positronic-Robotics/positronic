@@ -134,7 +134,10 @@ class ReachStatics(ArmStatics):
     def __post_init__(self):
         # Above pi / 2, one of two grasp yaws pi apart is in the range. At pi, the wrist has no limit.
         if not np.pi / 2 < self.wrist_turn <= np.pi:
-            raise ValueError(f'The wrist turn is in rad, above pi / 2 and not above pi, not {self.wrist_turn}')
+            raise ValueError(
+                'The wrist turn must be above 90 and not above 180 degrees, '
+                f'not {np.degrees(self.wrist_turn):.10g} degrees'
+            )
 
 
 def _holds(pose: geom.Transform3D, grip: float, banana: np.ndarray, contact: bool) -> bool:
