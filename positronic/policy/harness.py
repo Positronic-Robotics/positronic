@@ -954,7 +954,7 @@ class Harness(pimm.ControlSystem):
         if should_stop.value:
             return None
         # A done signal that came before the episode starts, such as a key press while the scene was set, must not
-        # end it. The goal stays: an env publishes the goal of its scene as it answers the prepare call.
+        # end it. A goal that came while the scene was set stays, so the policy gets it from the first observation.
         pimm.read_updated(self.done)
 
         runtime = Executor(clock.now_ns, simulated=self._embodiment.simulated, charge=task.inference_charge)

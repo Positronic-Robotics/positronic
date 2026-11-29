@@ -102,7 +102,6 @@ I2RT_ARM_META = {
 CONTACT_RAD = 1e-6
 # What i2rt's control loop raises when a motor does not answer, as after an e-stop press (can_interface.py:71)
 SILENT_MOTOR = AssertionError('fail to communicate with the motor 1 on can_arm at can channel can0')
-MOTOR_ERROR = RuntimeError('Motor error detected: motor id: 3, error: over current')
 
 
 class FakeControlLoop:
@@ -1883,6 +1882,10 @@ def test_a_move_during_an_estop_press_is_answered_with_an_estop_fault(world, rig
     assert refused.value.kind is FaultKind.E_STOP
 
 
+# What i2rt's control loop raises when a motor reports an error of its own
+MOTOR_ERROR = RuntimeError('Motor error detected: motor id: 3, error: over current')
+
+
 @pytest.mark.parametrize('error', [MOTOR_ERROR, None], ids=['motor_error', 'joint_limit_halt'])
 def test_a_control_loop_that_stops_while_its_motors_answer_holds_the_arm_as_lost_and_not_as_an_estop(rig, error):
     rig.raise_arm()
@@ -2445,7 +2448,7 @@ def test_an_episode_records_the_compensation_that_each_chain_runs(chains, tmp_pa
     assert {key: static[key] for key in arm_meta} == {key: dict.fromkeys(signals, v) for key, v in arm_meta.items()}
 
 
-def _at(chains: dict[str, yam._FakeYam], joints: np.ndarray) -> bool:
+def _all_at(chains: dict[str, yam._FakeYam], joints: np.ndarray) -> bool:
     return all(np.allclose(chain._pos[:6], joints, atol=0.005) for chain in chains.values())
 
 
@@ -2459,14 +2462,14 @@ def test_no_arm_idle_parks_from_the_ready_call_of_an_episode_until_the_harness_a
         loop = world.start([harness, *rig.control_systems])
         answer = perform(Rollout(Task('idle', None), policy, None))
         _run_until(loop, lambda: policy.observed)
-        assert len(chains) == 2 and _at(chains, RAISED)
+        assert len(chains) == 2 and _all_at(chains, RAISED)
         idle_until = world.clock.now() + 3.0
-        _run_until(loop, lambda: not _at(chains, RAISED) or world.clock.now() >= idle_until)
-        assert _at(chains, RAISED), 'an arm moved to its park pose while it waited for a command of the policy'
+        _run_until(loop, lambda: not _all_at(chains, RAISED) or world.clock.now() >= idle_until)
+        assert _all_at(chains, RAISED), 'an arm moved to its park pose while it waited for a command of the policy'
         done.emit({eval_keys.SUCCESS: True})
         _run_until(loop, answer.done)
         assert answer.result()[eval_keys.TERMINATED]
-        _run_until(loop, lambda: _at(chains, PARK))
+        _run_until(loop, lambda: _all_at(chains, PARK))
 
 
 def _opened_with(**kwargs) -> dict:
