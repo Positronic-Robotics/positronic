@@ -898,7 +898,8 @@ TELEOPERATOR_GETS_READY_SEC = 300.0
 
 
 class _FakeTime:
-    """The ``time`` module as one module sees it, on a clock that moves only when that module sleeps or waits.
+    """The ``time`` module as one module sees it, on a clock that moves only when that module sleeps or waits, or when
+    the test sets ``now``.
 
     It replaces the module's ``time`` name, not the attributes of ``time``: a thread that an earlier test left
     running and that sleeps would otherwise move this clock too."""
@@ -2626,15 +2627,21 @@ def test_the_heads_up_stays_until_the_trial_of_the_run_waits_for_ready(service, 
     assert service.phase is Phase.RUNNING
 
 
-def test_the_heads_up_goes_after_its_time_limit(socket_path, connect):
-    with TeleopService(ServedUnixSocket(socket_path), 2.0, 0.1, HOLD_SEC, heads_up_limit=0.2) as service:
-        _warm_up(service, socket_path, connect)
-        _until_cleared(service)
-
-
-def test_the_heads_up_logs_its_start_and_its_expiry_after_the_lock(service, socket_path, connect, lock_probe):
-    service.heads_up_limit = 0.2
+def test_the_heads_up_goes_after_its_time_limit(service, socket_path, connect, monkeypatch):
+    clock = _FakeTime()
+    monkeypatch.setattr(service_module, 'time', clock)
     _warm_up(service, socket_path, connect)
+    clock.now += service.heads_up_limit
+    _until_cleared(service)
+
+
+def test_the_heads_up_logs_its_start_and_its_expiry_after_the_lock(
+    service, socket_path, connect, lock_probe, monkeypatch
+):
+    clock = _FakeTime()
+    monkeypatch.setattr(service_module, 'time', clock)
+    _warm_up(service, socket_path, connect)
+    clock.now += service.heads_up_limit
     _until_cleared(service)
     changes = [(message, free) for message, free in lock_probe.lines if Phase.HEADS_UP in message]
     assert changes == [
