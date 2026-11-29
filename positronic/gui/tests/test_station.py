@@ -155,6 +155,11 @@ def test_an_episode_that_the_policy_ended_reads_as_ended_by_the_policy(end):
     assert outcome_of(ended) is Outcome.POLICY_ENDED
 
 
+def test_an_episode_that_a_person_ended_with_no_verdict_reads_as_no_verdict():
+    stopped = {eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.TERMINATED: True}
+    assert outcome_of(stopped) is Outcome.NO_VERDICT
+
+
 def test_the_verdicts_record_who_ended_the_episode():
     assert terminal_payload(Outcome.PASS) == {eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.SUCCESS: True}
     assert terminal_payload(Outcome.FAIL) == {eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.SUCCESS: False}
