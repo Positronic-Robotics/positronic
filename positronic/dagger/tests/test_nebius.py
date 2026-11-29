@@ -8,13 +8,16 @@ from pathlib import Path
 import pytest
 
 from positronic.dagger import nebius, presigned
-from positronic.dagger.rounds import CHECKPOINT, CONVERTED, RECORDS, round_folders
+from positronic.dagger.rounds import CHECKPOINT, RECORDS, TRAINING_DATA, round_folders
 from positronic.dagger.tests import object_store, stub_model
 
 _BUCKET = 'dagger'
 _RUN = 'run-1'
 _STUB = (sys.executable, '-m', 'positronic.dagger.tests.stub_model')
-_TRAIN = (*_STUB, 'train', '--input_path={converted}', '--output_dir={checkpoint}')
+_COMMANDS = (
+    (*_STUB, 'convert', '--training_data={training_data}', '--output_dir={converted}'),
+    (*_STUB, 'train', '--input_path={converted}', '--output_dir={checkpoint}'),
+)
 
 # Stubs of the commands of the key host and of the VM, which keep their state in the folder `state`:
 # - `nebius`: `compute instance create` writes `vm-<n>.json` with the arguments, and `delete` renames it to
@@ -168,8 +171,7 @@ def _wait_for(path: Path) -> None:
 def _rig_folders(tmp_path: Path, index: int, listed: list[dict]) -> dict[str, Path]:
     folders = round_folders(tmp_path / 'rig', index)
     (folders[RECORDS] / 'record').mkdir(parents=True)
-    folders[CONVERTED].mkdir(parents=True)
-    (folders[CONVERTED] / stub_model.EPISODES).write_text(json.dumps(listed))
+    stub_model.training_data(folders[TRAINING_DATA], listed)
     return folders
 
 
@@ -196,7 +198,7 @@ def test_each_round_trains_on_a_vm_that_is_deleted_when_it_ends_and_the_round_dr
     checkpoints = []
     for index, episodes in enumerate(listed):
         folders = _rig_folders(tmp_path, index, episodes)
-        trainer.train(index, _TRAIN, folders)
+        trainer.train(index, _COMMANDS, folders)
         checkpoints.append(json.loads((folders[CHECKPOINT] / stub_model.CHECKPOINT).read_text())['id'])
     key_host.join()
 
@@ -215,7 +217,7 @@ def test_a_round_whose_vms_put_no_checkpoint_gets_a_failure_that_stops_the_round
     _wait_for(rig_urls)
 
     with pytest.raises(RuntimeError, match='No GPU job trained round 0: .*2 VMs ended with no checkpoint'):
-        presigned.PresignedTrainer(str(rig_urls), poll_s=0.01).train(0, ('false',), _rig_folders(tmp_path, 0, []))
+        presigned.PresignedTrainer(str(rig_urls), poll_s=0.01).train(0, [('false',)], _rig_folders(tmp_path, 0, []))
     key_host.join()
 
     assert isinstance(key_host.error, RuntimeError)
@@ -242,7 +244,7 @@ def test_a_vm_is_a_preemptible_vm_of_the_config_with_the_labels_of_its_run_and_a
     key_host = key_hosts(rig_urls, ssh_key, rounds=1, attempts=1)
     _wait_for(rig_urls)
     with pytest.raises(RuntimeError):
-        presigned.PresignedTrainer(str(rig_urls), poll_s=0.01).train(0, ('false',), _rig_folders(tmp_path, 0, []))
+        presigned.PresignedTrainer(str(rig_urls), poll_s=0.01).train(0, [('false',)], _rig_folders(tmp_path, 0, []))
     key_host.join()
 
     [vm] = _vms(state, 'deleted')
@@ -263,7 +265,7 @@ def test_a_vm_past_its_deadline_is_deleted_and_its_round_gets_a_failure(tmp_path
     _wait_for(rig_urls)
 
     with pytest.raises(RuntimeError, match='No GPU job trained round 0'):
-        presigned.PresignedTrainer(str(rig_urls), poll_s=0.01).train(0, _TRAIN, _rig_folders(tmp_path, 0, []))
+        presigned.PresignedTrainer(str(rig_urls), poll_s=0.01).train(0, _COMMANDS, _rig_folders(tmp_path, 0, []))
     key_host.join()
 
     assert len(_vms(state, 'deleted')) == 1
@@ -279,13 +281,13 @@ def test_a_vm_that_the_host_cannot_delete_stops_the_key_host_with_no_next_attemp
     _wait_for(rig_urls)
     trainer = presigned.PresignedTrainer(str(rig_urls), poll_s=0.01)
 
-    trainer.train(0, _TRAIN, _rig_folders(tmp_path, 0, []))
+    trainer.train(0, _COMMANDS, _rig_folders(tmp_path, 0, []))
     key_host.join()
 
     assert isinstance(key_host.error, nebius.VmNotDeleted)
     assert len(_vms(state, 'json')) == 1
     with pytest.raises(RuntimeError, match='No GPU job trained round 1: .*The key host stopped: .*Delete it by hand'):
-        trainer.train(1, _TRAIN, _rig_folders(tmp_path, 1, []))
+        trainer.train(1, _COMMANDS, _rig_folders(tmp_path, 1, []))
 
 
 @pytest.mark.timeout(120.0)
@@ -298,7 +300,7 @@ def test_a_vm_that_ssh_cannot_reach_is_deleted_after_the_connect_time(tmp_path, 
     _wait_for(rig_urls)
 
     with pytest.raises(RuntimeError, match='No GPU job trained round 0'):
-        presigned.PresignedTrainer(str(rig_urls), poll_s=0.01).train(0, _TRAIN, _rig_folders(tmp_path, 0, []))
+        presigned.PresignedTrainer(str(rig_urls), poll_s=0.01).train(0, _COMMANDS, _rig_folders(tmp_path, 0, []))
     key_host.join()
 
     assert len(_vms(state, 'deleted')) == 1

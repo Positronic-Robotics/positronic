@@ -11,14 +11,17 @@ import pytest
 from botocore.config import Config
 
 from positronic.dagger import presigned
-from positronic.dagger.rounds import CHECKPOINT, CONVERTED, RECORDS, round_folders
+from positronic.dagger.rounds import CHECKPOINT, RECORDS, TRAINING_DATA, round_folders
 from positronic.dagger.tests import object_store, stub_model
 
 _BUCKET = 'dagger'
 _RUN = 'run-1'
 _EXPIRES_S = 600
 _STUB = (sys.executable, '-m', 'positronic.dagger.tests.stub_model')
-_TRAIN = (*_STUB, 'train', '--input_path={converted}', '--output_dir={checkpoint}')
+_COMMANDS = (
+    (*_STUB, 'convert', '--training_data={training_data}', '--output_dir={converted}'),
+    (*_STUB, 'train', '--input_path={converted}', '--output_dir={checkpoint}'),
+)
 
 
 @pytest.fixture
@@ -104,23 +107,17 @@ def test_the_urls_of_the_job_of_a_round_reach_only_the_objects_that_the_round_dr
 
     for index, urls in enumerate(rig):
         folders = (urls.episodes, urls.dataset, urls.checkpoint)
-        keys = [key for folder in folders for key in _keys(folder)] + [_key(urls.command), _key(urls.failure)]
+        keys = [key for folder in folders for key in _keys(folder)] + [_key(urls.commands), _key(urls.failure)]
         assert all(key.startswith(f'runs/{_RUN}/round-{index}/') for key in keys)
     assert _keys(job.dataset) == _keys(rig[1].dataset)
-    assert _key(job.command) == _key(rig[1].command)
+    assert _key(job.commands) == _key(rig[1].commands)
     assert _keys(job.checkpoint) == _keys(rig[1].checkpoint)
-
-
-def _converted(path: Path, listed: list[dict]) -> Path:
-    path.mkdir(parents=True)
-    (path / stub_model.EPISODES).write_text(json.dumps(listed))
-    return path
 
 
 def _rig_folders(tmp_path: Path, listed: list[dict]) -> dict[str, Path]:
     folders = round_folders(tmp_path / 'rig', 0)
     (folders[RECORDS] / 'record').mkdir(parents=True)
-    _converted(folders[CONVERTED], listed)
+    stub_model.training_data(folders[TRAINING_DATA], listed)
     return folders
 
 
@@ -140,15 +137,17 @@ def _gpu_job(store, job_file: Path, work_dir: Path) -> threading.Thread:
 
 
 @pytest.mark.timeout(60.0)
-def test_the_train_step_runs_the_train_command_on_the_gpu_job_and_gets_its_checkpoint(tmp_path, s3, store):
-    listed = [{'round': 0, 'record_uid': 'a'}]
+def test_the_train_step_runs_the_convert_and_the_train_commands_on_the_gpu_job_and_gets_its_checkpoint(
+    tmp_path, s3, store
+):
+    listed = [{'round': 0, 'record_uid': 'a'}, {'round': 0, 'record_uid': 'b'}]
     rig_file, job_file = tmp_path / 'rig.json', tmp_path / 'job.json'
     presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S))
     job_file.write_text(presigned.job_urls_json(presigned.sign_job(s3, _BUCKET, _RUN, 0, _EXPIRES_S)))
     folders = _rig_folders(tmp_path, listed)
     gpu_job = _gpu_job(store, job_file, tmp_path / 'gpu')
 
-    presigned.PresignedTrainer(str(rig_file), poll_s=0.01).train(0, _TRAIN, folders)
+    presigned.PresignedTrainer(str(rig_file), poll_s=0.01).train(0, _COMMANDS, folders)
     gpu_job.join()
 
     checkpoint = json.loads((folders[CHECKPOINT] / stub_model.CHECKPOINT).read_text())
@@ -190,7 +189,7 @@ def test_a_failure_from_the_key_host_stops_the_train_step_with_its_text(tmp_path
     key_host = _when_the_dataset_is_in(store, lambda: s3.put_object(Bucket=_BUCKET, Key=key, Body=b'no B300 is free'))
 
     with pytest.raises(RuntimeError, match='No GPU job trained round 0: no B300 is free'):
-        presigned.PresignedTrainer(str(rig_file), poll_s=0.01).train(0, _TRAIN, _rig_folders(tmp_path, []))
+        presigned.PresignedTrainer(str(rig_file), poll_s=0.01).train(0, _COMMANDS, _rig_folders(tmp_path, []))
     key_host.join()
 
 
@@ -201,7 +200,7 @@ def test_urls_whose_round_has_a_checkpoint_are_refused_before_any_put(tmp_path, 
     s3.put_object(Bucket=_BUCKET, Key=key, Body=b'{}')
 
     with pytest.raises(ValueError, match='Start the key host with a new run name'):
-        presigned.PresignedTrainer(str(rig_file), poll_s=0.01).train(0, _TRAIN, _rig_folders(tmp_path, []))
+        presigned.PresignedTrainer(str(rig_file), poll_s=0.01).train(0, _COMMANDS, _rig_folders(tmp_path, []))
     _, objects = store
     assert list(objects) == [f'{_BUCKET}/{key}']
 
@@ -231,7 +230,7 @@ def test_the_wait_for_the_checkpoint_goes_on_when_the_bucket_is_out_of_reach_for
         store, lambda: presigned.job.override(urls=str(job_file), work_dir=work).instantiate()
     )
 
-    presigned.PresignedTrainer(str(rig_file), poll_s=0.01).train(0, _TRAIN, folders)
+    presigned.PresignedTrainer(str(rig_file), poll_s=0.01).train(0, _COMMANDS, folders)
     gpu_job.join()
 
     assert outages == []
@@ -253,4 +252,4 @@ def test_a_round_that_the_urls_do_not_cover_is_refused(tmp_path, s3):
     presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S))
 
     with pytest.raises(ValueError, match='for 1 rounds, so not for round 1'):
-        presigned.PresignedTrainer(str(rig_file)).train(1, _TRAIN, _rig_folders(tmp_path, []))
+        presigned.PresignedTrainer(str(rig_file)).train(1, _COMMANDS, _rig_folders(tmp_path, []))

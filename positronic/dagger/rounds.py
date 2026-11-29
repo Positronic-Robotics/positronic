@@ -12,8 +12,8 @@
     )
 
 Each round ``k`` writes to the folder ``output_dir/round_k``: ``records``, ``training_data``, ``converted`` and
-``checkpoint``. The ``trainer`` of ``run`` runs the train step of each round: ``LocalTrainer`` on the host of the round
-driver, or ``PresignedTrainer`` (``positronic.dagger.presigned``) on a GPU job of another host.
+``checkpoint``. The ``trainer`` of ``run`` runs the convert and the train steps of each round: ``LocalTrainer`` on the
+host of the round driver, or ``PresignedTrainer`` (``positronic.dagger.presigned``) on a GPU job of another host.
 """
 
 import logging
@@ -220,19 +220,20 @@ def _run(command: Sequence[str], values: Mapping[str, Any]) -> None:
 
 
 class Trainer(ABC):
-    """The host of the train step of each round."""
+    """The host of the convert and the train steps of each round."""
 
     @abstractmethod
-    def train(self, index: int, command: Sequence[str], folders: Mapping[str, Path]) -> None:
-        """Run ``command``, the train command of the model, for DAgger round ``index`` in the ``ROUND_FOLDERS``
-        ``folders``. Return when the checkpoint is in ``folders[CHECKPOINT]``."""
+    def train(self, index: int, commands: Sequence[Sequence[str]], folders: Mapping[str, Path]) -> None:
+        """Run ``commands``, the convert and the train command of the model, in turn for DAgger round ``index`` in the
+        ``ROUND_FOLDERS`` ``folders``. Return when the checkpoint is in ``folders[CHECKPOINT]``."""
 
 
 class LocalTrainer(Trainer):
-    """Runs the train command on the host of the round driver."""
+    """Runs the commands on the host of the round driver."""
 
-    def train(self, index: int, command: Sequence[str], folders: Mapping[str, Path]) -> None:
-        _run(command, folders)
+    def train(self, index: int, commands: Sequence[Sequence[str]], folders: Mapping[str, Path]) -> None:
+        for command in commands:
+            _run(command, folders)
 
 
 @contextmanager
@@ -293,7 +294,7 @@ def _round(
     data: Sequence[DaggerDataset],
 ) -> list[DaggerDataset]:
     """DAgger round ``index`` in ``folders``: the Collect step of ``tasks`` with the policy of ``driver``, the training
-    data of ``data`` and of this round, the convert step of ``model``, and its train step on ``trainer``. The value is
+    data of ``data`` and of this round, and the convert and the train steps of ``model`` on ``trainer``. The value is
     ``data`` with the data of this round."""
     with driver as policy:
         results = _collect(rig, tasks, policy, folders[RECORDS], license_rule, takes_over_at_start=index == 0)
@@ -313,8 +314,7 @@ def _round(
         sum(len(each) for each in data),
         index,
     )
-    _run(model.convert, folders)
-    trainer.train(index, model.train, folders)
+    trainer.train(index, (model.convert, model.train), folders)
     return data
 
 
@@ -333,7 +333,7 @@ def run(
     """Run ``rounds`` DAgger rounds of ``episodes`` episodes each on ``rig``, with the teleoperator of ``rig`` as the
     helper. Each episode takes the next task of ``tasks``. ``round_0_license`` is the license of ``RoundZeroPolicy``.
     The training data holds the teleoperator runs of each record that the license rule keeps with
-    ``training_licenses``. ``trainer`` runs the train step of each round."""
+    ``training_licenses``. ``trainer`` runs the convert and the train steps of each round."""
     if rounds < 1 or episodes < 1:
         raise ValueError(f'A run has at least one round of at least one episode, not {rounds} of {episodes}')
     license_rule = LicenseRule(training_licenses)

@@ -145,13 +145,14 @@ The rig operator is a person at the rig. In simulation, the simulator does the w
 ### The host of the trainer and of the policy server
 
 - **Where it plugs in.** `ModelCommands` gives the commands of the converter, the trainer and the policy server as lists
-  of arguments. `run` runs the converter and the policy server as subprocesses on its own host. The `trainer` of `run`
-  runs the train command.
+  of arguments. `run` runs the policy server as a subprocess on its own host. The `trainer` of `run` runs the convert
+  and the train commands.
 - **The policy server.** `run` binds the server on `localhost`. So the policy server runs on the host of the round
-  driver, and the harness of the rig reaches it there.
-- **The trainer on the host of the round driver.** `LocalTrainer`, the default, runs the train command in the
-  environment of the round driver with the `lerobot_0_3_3` extra ([LeRobot ACT](../vendors/lerobot_0_3_3/README.md)).
-  That README names what the host needs.
+  driver, and the harness of the rig reaches it there. The `server_python` of `lerobot_act` is the interpreter of the
+  server. On the yambox rig, it is `.venv-lerobot/bin/python`, because the `yam` extra conflicts with `lerobot_0_3_3`.
+- **The trainer on the host of the round driver.** `LocalTrainer`, the default, runs the convert and the train commands
+  in the environment of the round driver with the `lerobot_0_3_3` extra
+  ([LeRobot ACT](../vendors/lerobot_0_3_3/README.md)). That README names what the host needs.
 - **The trainer on a GPU VM.** `PresignedTrainer` ([`presigned.py`](presigned.py)) trains each round on a Nebius GPU
   VM, through S3. The round driver and the job on the VM get presigned URLs for the objects of their rounds, and no key.
   [Train on a Nebius GPU VM](#train-on-a-nebius-gpu-vm) gives the steps.
@@ -162,9 +163,9 @@ Three hosts take part. The rig host runs the round driver. The key host holds th
 profile and an ssh key. A GPU VM trains one round.
 
 - **Each round.** The round driver puts the records of the round under `runs/<run>/round-<n>/episodes/`, and the
-  converted dataset and the train command under `dataset/`. The key host sees the dataset and creates a preemptible VM.
-  The job on the VM gets the dataset, runs the train command, and puts the checkpoint under `checkpoints/`. The key
-  host keeps the log of the job and deletes the VM. The round driver gets the checkpoint into the `checkpoint` folder
+  training data and the convert and the train commands under `dataset/`. The key host sees the dataset and creates a
+  preemptible VM. The job on the VM gets the training data, runs the commands, and puts the checkpoint under
+  `checkpoints/`. The key host keeps the log of the job and deletes the VM. The round driver gets the checkpoint into the `checkpoint` folder
   of the round, and serves it in the next round.
 - **A failure.** The key host gives each round up to `attempts` VMs. It deletes a VM after `hours` hours at the most,
   also when the job did not end. When no VM puts a checkpoint, it puts `checkpoints/failure.json`, and the round
@@ -189,7 +190,8 @@ The steps:
    ```
 
 2. Copy the file of URLs, `~/dagger/yambox-1.json`, to the rig host.
-3. On the rig host, run the round driver with the same number of rounds and `PresignedTrainer`:
+3. On the rig host, run the round driver with the same number of rounds and `PresignedTrainer`. `yambox_bottles` has
+   `PresignedTrainer`, and [`cfg/dagger.py`](../cfg/dagger.py) gives its command. For another config, add the trainer:
 
    ```bash
    uv run --locked --extra lerobot_0_3_3 python -m positronic.dagger <config> --rounds=3 \
@@ -223,8 +225,9 @@ The steps:
 `yambox_rig` in [`cfg/dagger.py`](../cfg/dagger.py) is the `HardwareRig` of the yambox rig: the two YAM arms and the
 three ZED cameras of `yam_bimanual_yambox`, `RigOperatorKeys`, and the teleop service on the same machine, behind the
 arms. Each arm has the step limit of the yambox rig of positronic-next: 0.05 rad of each joint, 0.02 m, 0.1 rad of
-rotation and 0.2 of the grip. `yambox_bottles` gives the rig, the task `bottles` and two-arm ACT. `test_hardware.py` runs round 0 of a
-`HardwareRig` with fake arms, the teleop service and a scripted headset.
+rotation and 0.2 of the grip. `yambox_bottles` gives the rig, the task `bottles` and two-arm ACT, which trains on a GPU
+VM and serves in `.venv-lerobot`. `test_hardware.py` runs round 0 of a `HardwareRig` with fake arms, the teleop service
+and a scripted headset.
 
 ### The identities and the licenses
 

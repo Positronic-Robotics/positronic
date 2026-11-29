@@ -4,8 +4,8 @@ GPU job hold no key: the host of the key signs a URL for each object that they m
 The objects of round ``n`` of the run ``run`` are under ``runs/<run>/round-<n>/`` in the bucket:
 
 - ``episodes/``: the records of the round, from the round driver.
-- ``dataset/``: the converted dataset of the round, and ``train.json``, the train command of the model, from the round
-  driver.
+- ``dataset/``: the training data of the round, and ``commands.json``, the convert and the train command of the model,
+  from the round driver.
 - ``checkpoints/``: the checkpoint of the round, from the GPU job. Or ``failure.json``, from the host of the key when no
   job trained the round.
 
@@ -36,7 +36,7 @@ import configuronic as cfn
 import httpx
 
 from pimm.logging import init_logging
-from positronic.dagger.rounds import CHECKPOINT, CONVERTED, RECORDS, LocalTrainer, Trainer, round_folders
+from positronic.dagger.rounds import CHECKPOINT, RECORDS, TRAINING_DATA, LocalTrainer, Trainer, round_folders
 
 # The size of a part of a folder. A presigned PUT takes at most 5 GiB.
 PART_BYTES = 1 << 30
@@ -46,7 +46,7 @@ EPISODES = 'episodes/'
 DATASET = 'dataset/'
 CHECKPOINTS = 'checkpoints/'
 MANIFEST = 'manifest.json'
-COMMAND = 'train.json'
+COMMANDS = 'commands.json'
 FAILURE = 'failure.json'
 _CHUNK = 1 << 20
 _TIMEOUT = httpx.Timeout(60.0)
@@ -74,28 +74,24 @@ class FolderUrls:
 
 @dataclass(frozen=True)
 class RoundUrls:
-    """The URLs of the round driver for one round: PUT for ``episodes``, ``dataset`` and ``command``, and GET for
+    """The URLs of the round driver for one round: PUT for ``episodes``, ``dataset`` and ``commands``, and GET for
     ``checkpoint`` and ``failure``."""
 
     episodes: FolderUrls
     dataset: FolderUrls
-    command: str
+    commands: str
     checkpoint: FolderUrls
     failure: str
 
 
 @dataclass(frozen=True)
 class JobUrls:
-    """The URLs of the GPU job of round ``index``: GET for ``dataset`` and ``command``, and PUT for ``checkpoint``."""
+    """The URLs of the GPU job of round ``index``: GET for ``dataset`` and ``commands``, and PUT for ``checkpoint``."""
 
     index: int
     dataset: FolderUrls
-    command: str
+    commands: str
     checkpoint: FolderUrls
-
-
-def _folder_urls(data: Mapping[str, Any]) -> FolderUrls:
-    return FolderUrls(data['manifest'], tuple(data['parts']))
 
 
 def write_private(path: Path, text: str) -> None:
@@ -119,13 +115,17 @@ def job_urls_json(urls: JobUrls) -> str:
     return json.dumps(asdict(urls))
 
 
+def _folder_urls(data: Mapping[str, Any]) -> FolderUrls:
+    return FolderUrls(data['manifest'], tuple(data['parts']))
+
+
 def read_rig_urls(path: Path) -> list[RoundUrls]:
     """The URLs of the round driver for each round, from a file of ``write_rig_urls``."""
     return [
         RoundUrls(
             episodes=_folder_urls(each['episodes']),
             dataset=_folder_urls(each['dataset']),
-            command=each['command'],
+            commands=each['commands'],
             checkpoint=_folder_urls(each['checkpoint']),
             failure=each['failure'],
         )
@@ -139,7 +139,7 @@ def read_job_urls(path: Path) -> JobUrls:
     return JobUrls(
         index=data['index'],
         dataset=_folder_urls(data['dataset']),
-        command=data['command'],
+        commands=data['commands'],
         checkpoint=_folder_urls(data['checkpoint']),
     )
 
@@ -169,7 +169,7 @@ def sign_rig(s3: Any, bucket: str, run: str, rounds: int, expires_s: int) -> lis
             RoundUrls(
                 episodes=_sign_folder(s3, 'put_object', bucket, prefix + EPISODES, expires_s),
                 dataset=_sign_folder(s3, 'put_object', bucket, prefix + DATASET, expires_s),
-                command=_sign(s3, 'put_object', bucket, prefix + DATASET + COMMAND, expires_s),
+                commands=_sign(s3, 'put_object', bucket, prefix + DATASET + COMMANDS, expires_s),
                 checkpoint=_sign_folder(s3, 'get_object', bucket, prefix + CHECKPOINTS, expires_s),
                 failure=_sign(s3, 'get_object', bucket, prefix + CHECKPOINTS + FAILURE, expires_s),
             )
@@ -183,7 +183,7 @@ def sign_job(s3: Any, bucket: str, run: str, index: int, expires_s: int) -> JobU
     return JobUrls(
         index=index,
         dataset=_sign_folder(s3, 'get_object', bucket, prefix + DATASET, expires_s),
-        command=_sign(s3, 'get_object', bucket, prefix + DATASET + COMMAND, expires_s),
+        commands=_sign(s3, 'get_object', bucket, prefix + DATASET + COMMANDS, expires_s),
         checkpoint=_sign_folder(s3, 'put_object', bucket, prefix + CHECKPOINTS, expires_s),
     )
 
@@ -303,7 +303,7 @@ class PresignedTrainer(Trainer):
         self._poll_s = poll_s
         self._timeout_s = timeout_s
 
-    def train(self, index: int, command: Sequence[str], folders: Mapping[str, Path]) -> None:
+    def train(self, index: int, commands: Sequence[Sequence[str]], folders: Mapping[str, Path]) -> None:
         if index >= len(self._urls):
             raise ValueError(f'The URLs of the round driver are for {len(self._urls)} rounds, so not for round {index}')
         urls = self._urls[index]
@@ -313,8 +313,8 @@ class PresignedTrainer(Trainer):
                 'the key host with a new run name'
             )
         put_folder(folders[RECORDS], urls.episodes)
-        put_bytes(urls.command, json.dumps(list(command)).encode())
-        put_folder(folders[CONVERTED], urls.dataset)
+        put_bytes(urls.commands, json.dumps([list(command) for command in commands]).encode())
+        put_folder(folders[TRAINING_DATA], urls.dataset)
         logging.info('Round %d: the dataset is in the bucket. Waiting for the checkpoint of a GPU job', index)
         deadline = time.monotonic() + self._timeout_s
         while not self._trained(index, urls):
@@ -338,12 +338,12 @@ class PresignedTrainer(Trainer):
 
 @cfn.config(work_dir='/tmp/dagger')
 def job(urls: str, work_dir: str) -> None:
-    """Train one round on the GPU job: get the dataset and the train command through the URLs in the file ``urls``,
-    from ``sign_job``, run the command in the round folders under ``work_dir``, and put the checkpoint."""
+    """Train one round on the GPU job: get the training data and the commands through the URLs in the file ``urls``,
+    from ``sign_job``, run the commands in the round folders under ``work_dir``, and put the checkpoint."""
     job_urls = read_job_urls(Path(urls))
     folders = round_folders(Path(work_dir), job_urls.index)
-    get_folder(job_urls.dataset, folders[CONVERTED])
-    LocalTrainer().train(job_urls.index, json.loads(get_bytes(job_urls.command)), folders)
+    get_folder(job_urls.dataset, folders[TRAINING_DATA])
+    LocalTrainer().train(job_urls.index, json.loads(get_bytes(job_urls.commands)), folders)
     put_folder(folders[CHECKPOINT], job_urls.checkpoint)
 
 

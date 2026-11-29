@@ -225,21 +225,23 @@ def test_too_few_tasks_stop_the_run_before_the_collect_step_of_that_round(tmp_pa
 
 
 class _Trainer(Trainer):
-    """A trainer that keeps the round, the train command and the folders of each train step, and trains nothing."""
+    """A trainer that keeps the round, the commands and the folders of each train step, and trains nothing."""
 
     def __init__(self):
         self.steps = []
 
-    def train(self, index, command, folders):
-        self.steps.append((index, tuple(command), dict(folders)))
+    def train(self, index, commands, folders):
+        self.steps.append((index, tuple(map(tuple, commands)), dict(folders)))
 
 
-def test_the_trainer_of_the_run_gets_the_train_command_of_the_model_and_the_folders_of_the_round(tmp_path):
+def test_the_trainer_of_the_run_gets_the_convert_and_the_train_commands_of_the_model_and_the_folders_of_the_round(
+    tmp_path,
+):
     trainer = _Trainer()
 
     output = _run(tmp_path, _Rig(lambda rollout: {}), rounds=1, trainer=trainer)
 
-    assert trainer.steps == [(0, _NO_MODEL.train, round_folders(output, 0))]
+    assert trainer.steps == [(0, (_NO_MODEL.convert, _NO_MODEL.train), round_folders(output, 0))]
 
 
 def test_an_episode_error_ends_the_run(tmp_path):
