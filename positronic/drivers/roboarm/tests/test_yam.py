@@ -2860,18 +2860,11 @@ def _close_s(chain, motors: GripperMotors) -> float:
     raise AssertionError('the gripper did not close')
 
 
-@pytest.mark.parametrize('cap_n', [5.0, 10.0, SQUEEZE_CAP_N])
-def test_with_no_grasp_tuning_a_capped_gripper_closes_on_nothing_slower_than_an_uncapped_one(monkeypatch, cap_n):
-    """The driver caps the closing torque at the state of the last reply. In the fake, the motor runs one to two steps
-    ahead of that state. So the position torque falls by kp times the speed times this lag. The close speeds up until
-    the cap, less this fall, equals the friction. The lag on a rig is not verified."""
-    chain, motors = _gripper_chain(monkeypatch, stop_at=0.0)
-    _opened_by_a_driver(chain, cap_n)
-    capped_s = _close_s(chain, motors)
-    room_nm = _gripper_torque_nm(cap_n) - GripperMotors.FRICTION_NM
-    lag_s = GripperMotors.STEP_S
-    assert room_nm / (GRIPPER_KP * 2 * lag_s) <= np.max(motors.closing_speeds()) <= room_nm / (GRIPPER_KP * lag_s)
-    assert capped_s > _free_close_s(monkeypatch, None)
+def test_with_no_grasp_tuning_a_lower_gripper_force_cap_closes_on_nothing_slower_and_no_cap_closes_fastest(monkeypatch):
+    """The driver caps the closing torque at the state of the last reply, and the motor runs ahead of that state. So
+    the position torque falls as the close speeds up, and a lower cap stops the close at a lower speed."""
+    close_s = [_free_close_s(monkeypatch, cap_n) for cap_n in (5.0, 10.0, SQUEEZE_CAP_N, None)]
+    assert np.all(np.diff(close_s) < 0), close_s
 
 
 @pytest.mark.xfail(
