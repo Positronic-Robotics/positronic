@@ -795,8 +795,9 @@ def test_the_service_shows_the_camera_image_of_the_run(service, socket_path, run
     width, height = VIEW_SIZE
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE], **params)
-        # The view is black until the first frame request brings the image.
-        _drive_until(run, lambda _: service.view()[height // 2, width // 2].any())
+        # The view is black until the first frame request brings the image. The first H.264 frame writes to new memory
+        # of the encoder, and on a loaded host its page faults can take 10 s.
+        _drive_until(run, lambda _: service.view()[height // 2, width // 2].any(), seconds=30.0)
         view = service.view()
         assert view.shape == (height, width, 3)
         assert abs(int(view[height // 2, width // 2, 0]) - 128) < 10
