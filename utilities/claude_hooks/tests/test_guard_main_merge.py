@@ -710,31 +710,20 @@ def test_a_pin_move_on_a_stack_still_needs_a_receipt_for_each_pull_request_below
 
 BASE = 'd' * 40
 MERGE_BASE = 'f' * 40
-REVISION_PATCH = "@@ -1 +1 @@\n-REVISION = '{}'\n+REVISION = '{}'".format('a' * 40, 'b' * 40)
+REVISION_FILE = {'evals/evals.py': ("REVISION = '{}'\n".format('a' * 40), "REVISION = '{}'\n".format('b' * 40))}
 
 
-def pin_move_github(
-    patch, compare_status='ahead', head=HEAD, allow_auto_merge=False, merge_queue=None, project_files=None
-):
+def pin_move_github(changed=None, compare_status='ahead', head=HEAD, allow_auto_merge=False, merge_queue=None):
     """A `gh api` stand-in serving one repository, one pull request at `head`, its compare and file reads.
 
-    `project_files` maps a changed project file to its (patch, text at the head commit, text at the merge base).
+    `changed` maps each changed file to its (text at the merge base, text at the head commit).
     """
-    project_files = project_files or {}
-    files = [
-        {
-            pin_move.FILE_NAME: name,
-            pin_move.FILE_STATUS: pin_move.MODIFIED,
-            pin_move.FILE_PATCH: file_patch,
-            pin_move.FILE_ADDITIONS: sum(line.startswith('+') for line in file_patch.splitlines()),
-            pin_move.FILE_DELETIONS: sum(line.startswith('-') for line in file_patch.splitlines()),
-        }
-        for name, file_patch in [('evals/evals.py', patch), *((n, fp) for n, (fp, _, _) in project_files.items())]
-    ]
+    changed = {**REVISION_FILE, **(changed or {})}
+    files = [{pin_move.FILE_NAME: name, pin_move.FILE_STATUS: pin_move.MODIFIED} for name in changed]
     contents = {
         f'repos/{GUARDED}/contents/{name}?ref={ref}': {'content': base64.b64encode(text.encode()).decode()}
-        for name, (_, head_text, base_text) in project_files.items()
-        for ref, text in ((HEAD, head_text), (MERGE_BASE, base_text))
+        for name, (base_text, head_text) in changed.items()
+        for ref, text in ((MERGE_BASE, base_text), (HEAD, head_text))
     }
 
     def gh_json(path, deadline, fields=()):
@@ -763,44 +752,39 @@ def pin_move_github(
 
 
 def test_only_moves_pins_reads_the_diff_at_the_head_and_asks_whether_the_revision_is_on_main():
-    assert gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=pin_move_github(REVISION_PATCH))
-    off_main = pin_move_github(REVISION_PATCH, compare_status='diverged')
+    assert gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=pin_move_github())
+    off_main = pin_move_github(compare_status='diverged')
     assert not gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=off_main)
 
 
-def test_only_moves_pins_reads_the_table_of_a_project_line_from_the_file_at_the_named_head():
-    bump = '@@ -3 +3 @@\n-version = "0.2.1"\n+version = "0.2.2"'
-    in_project = '[project]\nname = "evals"\nversion = "0.2.2"'
-    in_project_before = '[project]\nname = "evals"\nversion = "0.2.1"'
-    in_tool = '[tool.release]\nname = "evals"\nversion = "0.2.2"\n[project]\nname = "evals"'
-    in_tool_before = in_tool.replace('0.2.2', '0.2.1')
-    project_files = {'evals/pyproject.toml': (bump, in_project, in_project_before)}
-    project_bump = pin_move_github(REVISION_PATCH, project_files=project_files)
-    assert gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=project_bump)
-    tool_bump = pin_move_github(REVISION_PATCH, project_files={'evals/pyproject.toml': (bump, in_tool, in_tool_before)})
-    assert not gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=tool_bump)
+def test_only_moves_pins_reads_each_changed_file_at_the_merge_base_and_at_the_head():
+    in_project = '[project]\nname = "evals"\nversion = "{}"\n'
+    in_tool = '[tool.release]\nname = "evals"\nversion = "{}"\n[project]\nname = "evals"\n'
+    for text, passes in ((in_project, True), (in_tool, False)):
+        bump = pin_move_github({'evals/pyproject.toml': (text.format('0.2.1'), text.format('0.2.2'))})
+        assert gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=bump) is passes
 
 
 def test_only_moves_pins_is_false_when_the_pull_request_has_moved_past_the_named_head():
-    moved = pin_move_github(REVISION_PATCH, head='e' * 40)
+    moved = pin_move_github(head='e' * 40)
     assert not gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=moved)
 
 
 def test_only_moves_pins_is_false_where_the_repository_allows_auto_merge():
     """An auto-merge enabled now can land a push made after the read."""
-    auto = pin_move_github(REVISION_PATCH, allow_auto_merge=True)
+    auto = pin_move_github(allow_auto_merge=True)
     assert not gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=auto)
 
 
 def test_only_moves_pins_is_false_where_the_guarded_branch_has_a_merge_queue():
     """A queue turns a merge with pending checks into an auto-merge, whatever the repository allows."""
-    queued = pin_move_github(REVISION_PATCH, merge_queue={'id': 'MQ_1'})
+    queued = pin_move_github(merge_queue={'id': 'MQ_1'})
     assert not gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=queued)
 
 
 def test_a_pin_lookup_github_does_not_answer_refuses_naming_the_reason(git):
     def unknown_revision(number, slug, head):
-        return gmm.only_moves_pins(number, slug, head, gh_json=pin_move_github(REVISION_PATCH, compare_status=None))
+        return gmm.only_moves_pins(number, slug, head, gh_json=pin_move_github(compare_status=None))
 
     denial = verdict(git, PIN_MERGE, authorized=lambda n, slug: False, pins_only=unknown_revision)
     assert denial is not None and 'only moves a pin: `gh api` failed: Not Found' in denial

@@ -9,21 +9,11 @@ NEW_SHA = 'b' * 40
 
 
 class Change:
-    """One changed file of a pull request: its files-API entry, and its text at the head and at the merge base.
+    """One changed file of a pull request: its files-API entry, and its text at the merge base and at the head."""
 
-    The base text defaults to the head text, for a test about the lines of the patch alone.
-    """
-
-    def __init__(self, path, patch, head='', status=pin_move.MODIFIED, base=None):
-        self.path, self.head, self.base = path, head, head if base is None else base
-        lines = patch.splitlines()
-        self.entry = {
-            pin_move.FILE_NAME: path,
-            pin_move.FILE_STATUS: status,
-            pin_move.FILE_PATCH: patch,
-            pin_move.FILE_ADDITIONS: sum(line.startswith('+') for line in lines),
-            pin_move.FILE_DELETIONS: sum(line.startswith('-') for line in lines),
-        }
+    def __init__(self, path, base, head, status=pin_move.MODIFIED):
+        self.path, self.base, self.head = path, base, head
+        self.entry = {pin_move.FILE_NAME: path, pin_move.FILE_STATUS: status}
 
 
 def is_pin_move(changes, *on_branch):
@@ -33,40 +23,42 @@ def is_pin_move(changes, *on_branch):
 
 
 def project(name, version, *more):
-    return '\n'.join(['[project]', f'name = "{name}"', f'version = "{version}"', *more])
+    return '\n'.join(['[project]', f'name = "{name}"', f'version = "{version}"', *more]) + '\n'
 
 
-# The `[project]` header sits above the hunk, as in a real version bump.
+def dependencies(*pins):
+    return ['dependencies = [', *(f'    "{pin}",' for pin in pins), ']']
+
+
+def lock(*packages):
+    return ''.join(f'[[package]]\nname = "{name}"\nversion = "{version}"\n\n' for name, version in packages)
+
+
+def python(*lines):
+    return '\n'.join(['import os', '', *lines, '']) + '\n'
+
+
 CLIENT = Change(
     'client/pyproject.toml',
-    '@@ -2,4 +2,4 @@\n name = "client"\n-version = "1.4.2"\n+version = "1.4.3"\n dependencies = [\n'
-    '-    "evals==0.2.1",\n+    "evals==0.2.2",',
-    project('client', '1.4.3', 'dependencies = [', '    "evals==0.2.2",', ']'),
-    base=project('client', '1.4.2', 'dependencies = [', '    "evals==0.2.1",', ']'),
+    project('client', '1.4.2', *dependencies('evals==0.2.1')),
+    project('client', '1.4.3', *dependencies('evals==0.2.2')),
 )
-REVISION = Change('evals/evals/evals.py', f"@@ -7 +7 @@\n-REVISION = '{OLD_SHA}'\n+REVISION = '{NEW_SHA}'")
-EVALS = Change(
-    'evals/pyproject.toml',
-    '@@ -3 +3 @@\n-version = "0.2.1"\n+version = "0.2.2"',
-    project('evals', '0.2.2'),
-    base=project('evals', '0.2.1'),
+REVISION = Change(
+    'evals/evals/evals.py', python(f"EVALS_REVISION = '{OLD_SHA}'"), python(f"EVALS_REVISION = '{NEW_SHA}'")
 )
+EVALS = Change('evals/pyproject.toml', project('evals', '0.2.1'), project('evals', '0.2.2'))
 ROOT = Change(
     'pyproject.toml',
-    '@@ -5 +5 @@\n-    "client==1.4.2",\n+    "client==1.4.3",',
-    project('root', '9.0', 'dependencies = [', '    "client==1.4.3",', ']'),
-    base=project('root', '9.0', 'dependencies = [', '    "client==1.4.2",', ']'),
+    project('root', '9.0', *dependencies('client==1.4.2')),
+    project('root', '9.0', *dependencies('client==1.4.3')),
 )
-LOCK = Change(
-    'uv.lock',
-    '@@ -10,3 +10,3 @@\n [[package]]\n name = "evals"\n-version = "0.2.1"\n+version = "0.2.2"\n'
-    '@@ -20,3 +20,3 @@\n [[package]]\n name = "client"\n-version = "1.4.2"\n+version = "1.4.3"',
-)
+LOCK = Change('uv.lock', lock(('evals', '0.2.1'), ('client', '1.4.2')), lock(('evals', '0.2.2'), ('client', '1.4.3')))
 A_PIN_MOVE = [CLIENT, REVISION, EVALS, ROOT, LOCK]
+WITHOUT_REVISION = [CLIENT, EVALS, ROOT, LOCK]
 
 
-def code(old, new):
-    return Change('evals/evals/evals.py', f'@@ -30 +30 @@\n-{old}\n+{new}')
+def code(old, new, path='evals/evals/run.py'):
+    return Change(path, python(old), python(new))
 
 
 def test_a_pin_move_to_a_commit_on_the_guarded_branch_passes():
@@ -78,7 +70,62 @@ def test_a_pin_move_to_a_commit_off_the_guarded_branch_is_refused():
 
 
 def test_a_changed_line_of_code_beside_a_pin_move_is_refused():
-    assert not is_pin_move([*A_PIN_MOVE, code('    return run(task)', '    return run(task, retries=3)')], NEW_SHA)
+    assert not is_pin_move([*A_PIN_MOVE, code('x = run(task)', 'x = run(task, retries=3)')], NEW_SHA)
+
+
+def test_a_changed_comment_beside_a_moved_revision_is_refused():
+    """The parsed tree drops a comment, so the lines must also differ only by the moved value."""
+    old = python(f"EVALS_REVISION = '{OLD_SHA}'  # old")
+    new = python(f"EVALS_REVISION = '{NEW_SHA}'  # new")
+    assert not is_pin_move([*WITHOUT_REVISION, Change(REVISION.path, old, new)], NEW_SHA)
+
+
+# --- Revisions: a module-level constant of a parsed `.py` file. ---
+
+
+def test_a_revision_constant_with_an_annotation_is_a_pin():
+    old, new = python(f"REVISION: str = '{OLD_SHA}'"), python(f"REVISION: str = '{NEW_SHA}'")
+    assert is_pin_move([*WITHOUT_REVISION, Change(REVISION.path, old, new)], NEW_SHA)
+
+
+def test_a_commit_hash_outside_a_revision_constant_is_not_a_pin():
+    """Any 40-hex value could take the hash of a commit on main, so only a revision constant pins one."""
+    token = code(f"ACCESS_TOKEN = '{OLD_SHA}'", f"ACCESS_TOKEN = '{NEW_SHA}'")
+    assert not is_pin_move([*WITHOUT_REVISION, token], NEW_SHA)
+    in_a_call = code(f"checkout('{OLD_SHA}')", f"checkout('{NEW_SHA}')")
+    assert not is_pin_move([*WITHOUT_REVISION, in_a_call], NEW_SHA)
+
+
+def test_a_revision_line_inside_a_string_is_not_a_pin():
+    old = python('TEXT = """', f"REVISION = '{OLD_SHA}'", '"""')
+    new = python('TEXT = """', f"REVISION = '{NEW_SHA}'", '"""')
+    assert not is_pin_move([*WITHOUT_REVISION, Change(REVISION.path, old, new)], NEW_SHA)
+
+
+def test_a_revision_line_inside_a_comment_is_not_a_pin():
+    old, new = python(f"# REVISION = '{OLD_SHA}'"), python(f"# REVISION = '{NEW_SHA}'")
+    assert not is_pin_move([*WITHOUT_REVISION, Change(REVISION.path, old, new)], NEW_SHA)
+
+
+def test_a_revision_assigned_in_a_nested_scope_is_not_a_pin():
+    for scope in ('def pick():', 'if os.environ:', 'class Pins:'):
+        old, new = python(scope, f"    REVISION = '{OLD_SHA}'"), python(scope, f"    REVISION = '{NEW_SHA}'")
+        assert not is_pin_move([*WITHOUT_REVISION, Change(REVISION.path, old, new)], NEW_SHA), scope
+
+
+def test_a_revision_line_in_a_file_that_is_not_python_is_refused():
+    notes = Change('evals/NOTES.md', f"REVISION = '{OLD_SHA}'\n", f"REVISION = '{NEW_SHA}'\n")
+    assert not is_pin_move([*WITHOUT_REVISION, notes], NEW_SHA)
+    config = Change('evals/pins.toml', f'REVISION = "{OLD_SHA}"\n', f'REVISION = "{NEW_SHA}"\n')
+    assert not is_pin_move([*WITHOUT_REVISION, config], NEW_SHA)
+
+
+def test_a_python_file_that_does_not_parse_is_refused():
+    broken = Change(REVISION.path, f"REVISION = '{OLD_SHA}'\ndef (\n", f"REVISION = '{NEW_SHA}'\ndef (\n")
+    assert not is_pin_move([*WITHOUT_REVISION, broken], NEW_SHA)
+
+
+# --- Versions and pins: the parsed fields of a `pyproject.toml`. ---
 
 
 def test_a_quoted_number_outside_a_version_field_is_not_a_pin():
@@ -87,130 +134,93 @@ def test_a_quoted_number_outside_a_version_field_is_not_a_pin():
 
 def test_an_exact_pin_to_the_version_another_package_moves_to_is_refused():
     """A pin of a third-party package that matches this repository's new version brings code no human reviewed."""
-    head = project('root', '2.0', 'dependencies = [', '    "torch==2.0",', ']')
-    files = Change(
+    root = Change(
         'pyproject.toml',
-        '@@ -3,3 +3,3 @@\n-version = "1.0"\n+version = "2.0"\n dependencies = [\n'
-        '-    "torch==1.0",\n+    "torch==2.0",',
-        head,
+        project('root', '1.0', *dependencies('torch==1.0')),
+        project('root', '2.0', *dependencies('torch==2.0')),
     )
-    assert not is_pin_move([files])
+    assert not is_pin_move([root])
 
 
 def test_a_name_and_version_outside_the_project_table_name_no_package():
     """A `[tool.*]` table that names a third-party package cannot vouch for a pin of it."""
-    head = '\n'.join([
-        project('root', '9.0', 'dependencies = [', '    "torch==2.0",', ']'),
-        '[tool.release]',
-        'name = "torch"',
-        'version = "2.0"',
-    ])
-    pin = '@@ -5 +5 @@\n-    "torch==1.0",\n+    "torch==2.0",'
-    release = '@@ -8,2 +8,2 @@\n name = "torch"\n-version = "1.0"\n+version = "2.0"'
-    assert not is_pin_move([Change('pyproject.toml', f'{pin}\n{release}', head)])
+    tool = ['[tool.release]', 'name = "torch"', 'version = "{}"']
+    base = project('root', '9.0', *dependencies('torch==1.0'), *tool).format('1.0')
+    head = project('root', '9.0', *dependencies('torch==2.0'), *tool).format('2.0')
+    assert not is_pin_move([Change('pyproject.toml', base, head)])
 
 
-def test_an_exact_pin_outside_a_dependency_table_is_refused():
-    head = '\n'.join([project('root', '9.0'), '[tool.extra]', 'pins = [', '    "evals==0.2.2",', ']'])
-    other = Change('pyproject.toml', '@@ -6 +6 @@\n-    "evals==0.2.1",\n+    "evals==0.2.2",', head)
+def test_an_exact_pin_outside_a_dependency_field_is_refused():
+    extra = ['[tool.extra]', 'pins = ["evals=={}"]']
+    other = Change(
+        'pyproject.toml', project('root', '9.0', *extra).format('0.2.1'), project('root', '9.0', *extra).format('0.2.2')
+    )
     assert not is_pin_move([CLIENT, REVISION, EVALS, LOCK, other], NEW_SHA)
 
 
 def test_a_pin_in_a_string_that_is_not_a_dependency_is_refused():
-    """A `[project]` line can carry a pin-shaped value in a field that is not a dependency."""
-    head = project('evals', '0.2.2', 'description = "evals==0.2.2"')
     base = project('evals', '0.2.1', 'description = "evals==0.2.1"')
-    patch = (
-        '@@ -3,2 +3,2 @@\n-version = "0.2.1"\n-description = "evals==0.2.1"\n'
-        '+version = "0.2.2"\n+description = "evals==0.2.2"'
-    )
-    described = Change(EVALS.path, patch, head, base=base)
-    assert not is_pin_move([CLIENT, REVISION, described, ROOT, LOCK], NEW_SHA)
+    head = project('evals', '0.2.2', 'description = "evals==0.2.2"')
+    assert not is_pin_move([CLIENT, REVISION, Change(EVALS.path, base, head), ROOT, LOCK], NEW_SHA)
 
 
 def test_a_pin_in_a_toml_comment_is_not_a_moved_pin():
     """A comment is not in the parsed file, so a pin there moves nothing."""
-    head = project('evals', '0.2.2', '# "evals==0.2.2"')
-    base = project('evals', '0.2.1', '# "evals==0.2.1"')
-    patch = '@@ -3,2 +3,2 @@\n-version = "0.2.1"\n-# "evals==0.2.1"\n+version = "0.2.2"\n+# "evals==0.2.2"'
-    assert not is_pin_move([Change(EVALS.path, patch, head, base=base)])
+    base, head = project('evals', '0.2.1', '# "evals==0.2.1"'), project('evals', '0.2.2', '# "evals==0.2.2"')
+    assert not is_pin_move([Change(EVALS.path, base, head)])
 
 
 def test_a_version_line_inside_a_multiline_string_is_refused():
-    head = project('other', '1.0', 'readme = """', 'version = "9.9"', '"""')
     base = project('other', '1.0', 'readme = """', 'version = "1.0"', '"""')
-    inside = Change('other/pyproject.toml', '@@ -5 +5 @@\n-version = "1.0"\n+version = "9.9"', head, base=base)
-    assert not is_pin_move([*A_PIN_MOVE, inside], NEW_SHA)
+    head = project('other', '1.0', 'readme = """', 'version = "9.9"', '"""')
+    assert not is_pin_move([*A_PIN_MOVE, Change('other/pyproject.toml', base, head)], NEW_SHA)
+
+
+def test_a_pin_in_an_optional_dependency_or_a_group_is_a_pin():
+    extra = ['[project.optional-dependencies]', 'sim = ["evals=={}"]']
+    group = ['[dependency-groups]', 'dev = ["evals=={}"]']
+    for table in (extra, group):
+        client = Change(
+            CLIENT.path,
+            project('client', '1.4.2', *table).format('0.2.1'),
+            project('client', '1.4.3', *table).format('0.2.2'),
+        )
+        assert is_pin_move([client, REVISION, EVALS, ROOT, LOCK], NEW_SHA), table[0]
 
 
 def test_an_exact_pin_outside_a_project_file_is_refused():
-    assert not is_pin_move([*A_PIN_MOVE, code('    "evals==0.2.1",', '    "evals==0.2.2",')], NEW_SHA)
+    assert not is_pin_move([*A_PIN_MOVE, code("PIN = 'evals==0.2.1'", "PIN = 'evals==0.2.2'")], NEW_SHA)
 
 
 def test_a_project_file_that_names_no_package_is_refused():
-    nameless = Change(
-        'evals/pyproject.toml', '@@ -2 +2 @@\n-version = "0.2.1"\n+version = "0.2.2"', '[project]\nversion = "0.2.2"'
-    )
+    nameless = Change(EVALS.path, '[project]\nversion = "0.2.1"\n', '[project]\nversion = "0.2.2"\n')
     assert not is_pin_move([nameless, ROOT, CLIENT])
-
-
-def test_a_lock_version_the_pull_request_does_not_set_is_refused():
-    lock = Change('uv.lock', '@@ -40,3 +40,3 @@\n [[package]]\n name = "torch"\n-version = "2.5.0"\n+version = "2.6.0"')
-    assert not is_pin_move([*A_PIN_MOVE, lock], NEW_SHA)
-
-
-def test_a_lock_version_away_from_its_package_header_is_refused():
-    lock = Change(
-        'uv.lock', '@@ -40,3 +40,3 @@\n [package.metadata]\n name = "evals"\n-version = "0.2.1"\n+version = "0.2.2"'
-    )
-    assert not is_pin_move([CLIENT, REVISION, EVALS, ROOT, lock], NEW_SHA)
-
-
-def test_an_added_line_or_an_added_file_is_refused():
-    one_sided = Change('evals/evals/evals.py', '@@ -1 +1,2 @@\n x = 1\n+y = 2')
-    assert not is_pin_move([*A_PIN_MOVE, one_sided], NEW_SHA)
-    added = Change('evals/new.py', '@@ -0,0 +1 @@\n+import os', status='added')
-    assert not is_pin_move([*A_PIN_MOVE, added], NEW_SHA)
-
-
-def test_a_file_without_a_patch_is_refused():
-    binary = Change('assets/logo.png', '')
-    del binary.entry[pin_move.FILE_PATCH]
-    assert not is_pin_move([*A_PIN_MOVE, binary], NEW_SHA)
-
-
-def test_a_commit_hash_outside_a_revision_constant_is_not_a_pin():
-    """Any 40-hex value could take the hash of a commit on main, so only a revision constant pins one."""
-    token = code(f"ACCESS_TOKEN = '{OLD_SHA}'", f"ACCESS_TOKEN = '{NEW_SHA}'")
-    assert not is_pin_move([CLIENT, token, EVALS, ROOT, LOCK], NEW_SHA)
-    in_a_call = code(f"    checkout('{OLD_SHA}')", f"    checkout('{NEW_SHA}')")
-    assert not is_pin_move([CLIENT, in_a_call, EVALS, ROOT, LOCK], NEW_SHA)
-
-
-def test_a_named_revision_constant_is_a_pin():
-    named = code(f"MOLMO_POSITRONIC_REVISION = '{OLD_SHA}'", f"MOLMO_POSITRONIC_REVISION = '{NEW_SHA}'")
-    assert is_pin_move([CLIENT, named, EVALS, ROOT, LOCK], NEW_SHA)
-
-
-def test_a_patch_cut_off_by_the_diff_limits_is_refused():
-    """GitHub drops the end of a large patch, and the dropped part can change code."""
-    cut_off = Change(REVISION.path, REVISION.entry[pin_move.FILE_PATCH])
-    cut_off.entry[pin_move.FILE_ADDITIONS] += 1
-    assert not is_pin_move([CLIENT, cut_off, EVALS, ROOT, LOCK], NEW_SHA)
-    cut_off.entry[pin_move.FILE_ADDITIONS] -= 1
-    cut_off.entry[pin_move.FILE_DELETIONS] += 1
-    assert not is_pin_move([CLIENT, cut_off, EVALS, ROOT, LOCK], NEW_SHA)
-
-
-def test_a_patch_whose_counts_match_the_file_entry_is_read():
-    assert is_pin_move([CLIENT, Change(REVISION.path, REVISION.entry[pin_move.FILE_PATCH]), EVALS, ROOT, LOCK], NEW_SHA)
 
 
 def test_version_fields_alone_move_no_pin():
     assert not is_pin_move([EVALS])
 
 
-def test_a_line_that_already_holds_a_placeholder_is_not_a_pin_move():
-    """A revision moved into the place of a literal placeholder changes which name holds the revision."""
-    swap = code(f"SAFE = '<revision>'; REVISION = '{OLD_SHA}'", f"SAFE = '{NEW_SHA}'; REVISION = '<revision>'")
-    assert not is_pin_move([swap], NEW_SHA)
+# --- Lock versions: the parsed `package` entries of `uv.lock`. ---
+
+
+def test_a_lock_version_the_pull_request_does_not_set_is_refused():
+    torch = Change('uv.lock', LOCK.base + lock(('torch', '2.5.0')), LOCK.head + lock(('torch', '2.6.0')))
+    assert not is_pin_move([CLIENT, REVISION, EVALS, ROOT, torch], NEW_SHA)
+
+
+def test_a_lock_version_outside_a_package_entry_is_refused():
+    metadata = '[package.metadata]\nname = "evals"\nversion = "{}"\n'
+    base = '[[package]]\nname = "evals"\nversion = "0.2.2"\n' + metadata.format('0.2.1')
+    head = '[[package]]\nname = "evals"\nversion = "0.2.2"\n' + metadata.format('0.2.2')
+    assert not is_pin_move([CLIENT, REVISION, EVALS, ROOT, Change('uv.lock', base, head)], NEW_SHA)
+
+
+# --- Files. ---
+
+
+def test_an_added_line_or_an_added_file_is_refused():
+    added_line = code('x = 1', 'x = 1\ny = 2')
+    assert not is_pin_move([*A_PIN_MOVE, added_line], NEW_SHA)
+    added = Change('evals/new.py', '', 'import os\n', status='added')
+    assert not is_pin_move([*A_PIN_MOVE, added], NEW_SHA)

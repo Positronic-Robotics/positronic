@@ -553,7 +553,7 @@ def merged_along_with(number: int, guarded_slug: str, gh_json=_gh_json) -> list[
     return chain[: chain.index(number)]
 
 
-# The whole read of a pull request's diff and of the revisions it pins. It and the stack lookup together
+# The whole read of a pull request's changed files and of the revisions it pins. It and the stack lookup together
 # finish inside the hook's own timeout in `.claude/settings.json`.
 PIN_MOVE_LOOKUP_BUDGET_S = 15
 
@@ -570,7 +570,7 @@ def only_moves_pins(number: int, guarded_slug: str, head: str, gh_json=_gh_json)
     """Whether the pull request at commit `head` only moves pins, each revision to a commit on the guarded branch.
 
     A merge of such a pull request adds no code that a human did not review on that branch, so it
-    needs no receipt. The diff is read at `head`, and the merge must name the same commit, so a later
+    needs no receipt. Each changed file is read at `head`, and the merge must name the same commit, so a later
     push cannot ride on the verdict. A repository that allows auto-merge gets no verdict, and a
     guarded branch with a merge queue gets none: the queue turns a merge with pending checks into an
     auto-merge, whatever the repository allows. An auto-merge can land a later push. Raises
