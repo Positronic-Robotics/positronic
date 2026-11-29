@@ -152,36 +152,48 @@ def test_calls_pipeline_while_model_execution_and_replies_stay_ordered(serving, 
         session.close()
 
 
-def test_pipeline_timeout_fails_unanswered_calls_and_closes_session(serving, watch_sends):
-    release = threading.Event()
+def test_pipeline_timeout_fails_unanswered_calls_and_closes_session(serving, watch_sends, monkeypatch):
+    release, both_sent = threading.Event(), threading.Event()
 
     class StalledSession(Session):
         def infer(self, observation):
             if observation['index']:
-                assert release.wait(5)
+                release.wait()
             return observation['index']
 
     class StalledModel(Model):
         def prepare_session(self, params):
             return StalledSession(spec.component('chunked_schedule', version=2, fps=10))
 
-    with serving(StalledModel) as endpoint:
-        session = InferenceClient(*endpoint, infer_timeout=0.5).new_session()
+    with serving(StalledModel) as endpoint, ThreadPoolExecutor(max_workers=2) as pool:
+        session = InferenceClient(*endpoint, infer_timeout=10).new_session()
         assert session.infer({'index': 0}) == 0
         sent = watch_sends(session)
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        recv = session._conn.recv
+
+        def recv_after_both_sends(timeout=None):
+            # The session must have two unanswered calls when the receive times out.
+            both_sent.wait()
             try:
-                answers = []
-                for index in (1, 2):
-                    answers.append(pool.submit(session.infer, {'index': index}))
-                    assert sent.acquire(timeout=2)
-                for answer in answers:
-                    with pytest.raises((TimeoutError, wire.PeerDisconnected)):
-                        answer.result(timeout=3)
-                with pytest.raises(wire.PeerDisconnected):
-                    session.infer({'index': 3})
+                return recv(timeout=0)
             finally:
+                # The server must finish the calls before the connection can close.
                 release.set()
+
+        monkeypatch.setattr(session._conn, 'recv', recv_after_both_sends)
+        try:
+            first = pool.submit(session.infer, {'index': 1})
+            assert sent.acquire(timeout=5)
+            second = pool.submit(session.infer, {'index': 2})
+            assert sent.acquire(timeout=5)
+            both_sent.set()
+            assert isinstance(first.exception(timeout=10), TimeoutError)
+            assert isinstance(second.exception(timeout=10), (TimeoutError, wire.PeerDisconnected))
+            with pytest.raises(wire.PeerDisconnected):
+                session.infer({'index': 3})
+        finally:
+            release.set()
+            both_sent.set()
         session.close()
 
 
