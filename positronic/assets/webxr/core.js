@@ -4,6 +4,45 @@
 import { SESSION_MODE } from '/session-mode.js';
 import { WebXRButton } from '/webxr-button.js';
 
+// The field of the pairing key in the fragment of the page URL and in the query of `/ws` and `/input`
+// (`PAIRING_FIELD` of `positronic/drivers/webxr.py`)
+const PAIRING_FIELD = 'key';
+const PAIRING_STORAGE_KEY = 'webxr_pairing_key';
+// The close code of `/ws` for a client with no pairing key or a wrong one (`NOT_PAIRED_CODE` of
+// `positronic/drivers/webxr.py`)
+const NOT_PAIRED_CODE = 1008;
+
+// The pairing key in the fragment of the page URL. With no key there, the key that the page stored from an earlier URL
+function pairingKey() {
+  const key = new URLSearchParams(window.location.hash.slice(1)).get(PAIRING_FIELD);
+  try {
+    if (!key) return localStorage.getItem(PAIRING_STORAGE_KEY) || '';
+    localStorage.setItem(PAIRING_STORAGE_KEY, key);
+  } catch (error) {
+    console.error('Cannot use the stored pairing key:', error);
+  }
+  return key || '';
+}
+
+// `route` with the pairing key in its query
+export function withPairingKey(route) {
+  return `${route}?${PAIRING_FIELD}=${encodeURIComponent(pairingKey())}`;
+}
+
+// Show or remove the line that says that the page is not paired
+function showNotPaired(shown) {
+  const line = document.getElementById('not-paired');
+  if (!shown) {
+    line?.remove();
+    return;
+  }
+  if (line) return;
+  const added = document.createElement('p');
+  added.id = 'not-paired';
+  added.textContent = 'This page is not paired. Open the address that the WebXR server prints, with its key.';
+  document.querySelector('header')?.appendChild(added);
+}
+
 // One controller in a message on `/ws`: its position, its wxyz orientation, the value of each button and the number
 // of presses of each button since the page loaded
 export function controllerSample(position, orientation, buttons, presses) {
@@ -101,15 +140,35 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
     session.requestAnimationFrame(onXRFrame);
   }
 
+  // A page that is not paired connects again only when the key can change: a new fragment, or a key that another
+  // page stored. A retry with the same key fails again, and the server logs each refusal.
+  let notPaired = false;
+
   function connectWebSocket() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    websocket = new WebSocket(`${protocol}//${window.location.host}/ws`);
-    websocket.onclose = () => {
+    websocket = new WebSocket(`${protocol}//${window.location.host}${withPairingKey('/ws')}`);
+    websocket.onopen = () => showNotPaired(false);
+    websocket.onclose = (event) => {
+      notPaired = event.code === NOT_PAIRED_CODE;
+      if (notPaired) {
+        showNotPaired(true);
+        return;
+      }
       console.log('Controller WebSocket closed, attempting to reconnect...');
       setTimeout(connectWebSocket, 1000);
     };
   }
 
+  function connectWithNewKey() {
+    if (!notPaired) return;
+    notPaired = false;
+    connectWebSocket();
+  }
+
+  window.addEventListener('hashchange', connectWithNewKey);
+  window.addEventListener('storage', (event) => {
+    if (event.key === PAIRING_STORAGE_KEY) connectWithNewKey();
+  });
   connectWebSocket();
 
   // Attach button and enable

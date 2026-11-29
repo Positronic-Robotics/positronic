@@ -2074,6 +2074,17 @@ def test_a_scripted_headset_radius_that_is_negative_or_not_finite_is_refused(rad
         scripted_headset.drive(page='http://127.0.0.1:1', trials=1, radius=radius)
 
 
+@pytest.mark.parametrize('page', ['http://127.0.0.1:1', 'http://127.0.0.1:1/#key=', 'http://127.0.0.1:1/#other=x'])
+def test_a_scripted_headset_page_with_no_pairing_key_in_its_fragment_is_refused(page):
+    with pytest.raises(ValueError, match='page must have the pairing key in its fragment'):
+        scripted_headset.drive(page=page, trials=1)
+
+
+# The pairing key of each WebXR page that the scripted headset drives.
+PAIRING_KEY = 'pairkey2'
+PAIRED_FRAGMENT = f'#{webxr.PAIRING_FIELD}={PAIRING_KEY}'
+
+
 class _PagePassingASampleAtEachPoll:
     """A page of ``service`` that passes the latest sample of the headset to the service only when the page state is
     polled. So the service reads no sample of a press that starts and ends between two polls."""
@@ -2082,7 +2093,7 @@ class _PagePassingASampleAtEachPoll:
         self._service = service
         self._latest: dict | None = None
         self._server = serve(self._take_samples, '127.0.0.1', 0, process_request=self._answer_state)
-        self.url = f'http://127.0.0.1:{self._server.socket.getsockname()[1]}'
+        self.url = f'http://127.0.0.1:{self._server.socket.getsockname()[1]}/{PAIRED_FRAGMENT}'
 
     def __enter__(self) -> '_PagePassingASampleAtEachPoll':
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
@@ -2495,7 +2506,7 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
     caplog.set_level(logging.INFO, logger=scripted_headset.__name__)
     port = free_port()
     page = f'http://127.0.0.1:{port}'
-    webxr = WebXR(port, use_https=False)
+    webxr = WebXR(port, use_https=False, pairing_key=PAIRING_KEY)
     # A loaded machine starts the page and the scripted headset slowly, so the ready limit is long. On a loaded machine,
     # two samples can come more than 0.5 s apart. Then control goes off for the rest of the trial, so the silence limit
     # is long too.
@@ -2511,7 +2522,9 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
             _until_served(page + STATE_PATH)
             # The hand moves for 2 s, so a loaded machine still turns control on and plays a move in each trial. It
             # moves on half a circle, so a service that reads only its last pose still sees it move.
-            trials = pool.submit(scripted_headset.drive, page=page, trials=2, trial_sec=2.0, circle_sec=4.0)
+            trials = pool.submit(
+                scripted_headset.drive, page=page + '/' + PAIRED_FRAGMENT, trials=2, trial_sec=2.0, circle_sec=4.0
+            )
             ends, moves = [], []
             for _ in range(2):
                 started = pool.submit(runtime.start, _policy(socket_path, operator_position='BACK'))
