@@ -634,13 +634,14 @@ class Harness(pimm.ControlSystem):
 
     def _output_signals(self, outputs: Mapping[str, Any]) -> dict[str, Any]:
         """The signals of ``outputs``, a dict value expanded as a serializer's value is. Raise when one names a signal
-        of the harness."""
-        signals = {
-            full_name: entry
-            for name, value in outputs.items()
-            for full_name, entry in expand_suffixed(name, value)
-            if entry is not None
-        }
+        of the harness, or when two name one signal."""
+        signals: dict[str, Any] = {}
+        for name, value in outputs.items():
+            for full_name, entry in expand_suffixed(name, value):
+                if full_name in signals:
+                    raise PolicyCommandError(f'The outputs of the step name {full_name!r} twice')
+                if entry is not None:
+                    signals[full_name] = entry
         owned = (*self._embodiment.observations, *self._embodiment.commands, *self.privileged, eval_keys.INSTRUCTION)
         if taken := sorted(name for name in signals if any(name == o or name.startswith(f'{o}.') for o in owned)):
             raise PolicyCommandError(f'The outputs of the step name {taken}, which are signals of the harness')

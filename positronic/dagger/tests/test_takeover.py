@@ -307,6 +307,14 @@ def test_the_episode_metadata_of_the_helper_goes_under_its_name_and_leaves_that_
     }
 
 
+def test_a_helper_that_states_its_frames_as_it_runs_is_refused():
+    helper = _SetsMetadata([_element()], ee_frames_entry(RIG_FRAMES))
+    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    with pytest.raises(ValueError, match=f'states its {EE_FRAMES} as it runs'):
+        runtime.start(Takeover(Source([POLICY_COMMANDS]), helper, SERIALIZERS))
+    runtime.close()
+
+
 class _FailsToClose(Source):
     def run(self, runtime):
         try:

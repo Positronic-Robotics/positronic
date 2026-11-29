@@ -211,6 +211,11 @@ class _HelperRuntime(Runtime):
         self._runtime = runtime
 
     def set_metadata(self, name: str, value: Any) -> None:
+        if name == EE_FRAMES:
+            raise ValueError(
+                f'The helper states its {EE_FRAMES} as it runs, as a remote run does. A helper states them in meta(), '
+                'because the harness reads the frames of a Takeover from its meta()'
+            )
         self._runtime.set_metadata(f'{TELEOPERATOR}.{name}', value)
 
     @property

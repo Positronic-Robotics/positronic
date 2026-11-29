@@ -2481,10 +2481,18 @@ def test_the_outputs_of_a_step_record_after_its_commands_with_the_number_of_the_
             assert ts[HARNESS_WORLD] == ts[EMITTED_WORLD]
 
 
-@pytest.mark.parametrize('name', [POSITION, f'{MOTOR}.extra', eval_keys.INSTRUCTION])
+@pytest.mark.parametrize(
+    ('outputs', 'name'),
+    [
+        ({POSITION: 1}, POSITION),
+        ({f'{MOTOR}.extra': 1}, f'{MOTOR}.extra'),
+        ({eval_keys.INSTRUCTION: 1}, eval_keys.INSTRUCTION),
+        ({'probe': {'.x': 1}, 'probe.x': 2}, 'probe.x'),
+    ],
+)
 @pytest.mark.parametrize('records', [True, False], ids=['recording', 'no_writer'])
-def test_an_output_that_names_a_signal_of_the_harness_fails_the_step_before_its_commands(
-    episode_harness, name, records
+def test_an_output_that_names_a_signal_of_the_harness_or_of_another_output_fails_the_step_before_its_commands(
+    episode_harness, outputs, name, records
 ):
     h = episode_harness
 
@@ -2492,7 +2500,7 @@ def test_an_output_that_names_a_signal_of_the_harness_fails_the_step_before_its_
         def run(self, runtime):
             yield
             while True:
-                yield Step({MOTOR: 1}, runtime.time_ns, outputs={name: 1})
+                yield Step({MOTOR: 1}, runtime.time_ns, outputs=outputs)
 
     h.observation.emit(10)
     answer = h.caller(Rollout(Task('clash', None), Clash(), h.dataset if records else None))
