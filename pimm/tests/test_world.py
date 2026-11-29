@@ -16,6 +16,7 @@ from contextlib import contextmanager, nullcontext
 from functools import partial
 from multiprocessing.context import SpawnProcess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -142,7 +143,7 @@ def test_fanout_preserves_emission_but_stamps_each_receiver(monkeypatch):
         return value + 1
 
     wall = iter(range(100, 200))
-    monkeypatch.setattr('pimm.time.time.monotonic_ns', lambda: next(wall))
+    monkeypatch.setattr('pimm.time.time', SimpleNamespace(monotonic=time.monotonic, monotonic_ns=lambda: next(wall)))
     with World(virtual_time=True) as world:
         first_receiver = world.pair(system.emitter, emitter_wrapper=pimm_map(increment))
         second_receiver = world.pair(system.emitter)
@@ -1960,7 +1961,7 @@ def test_an_interrupted_sleep_closes_foreground_loops_on_the_owner_thread(monkey
     def interrupted(seconds):
         raise failure
 
-    monkeypatch.setattr(time, 'sleep', interrupted)
+    monkeypatch.setattr('pimm.world.time', SimpleNamespace(sleep=interrupted))
     with pytest.raises(KeyboardInterrupt) as raised:
         with World() as world:
             world.run(Holding())
