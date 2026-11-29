@@ -142,21 +142,18 @@ class StepLimit(BaseModel):
         if isinstance(command, JointDelta):
             if (far := float(np.max(np.abs(command.velocities)))) > self.joints:
                 return f'a joint delta of {state} is {far:.3f} rad'
-        elif isinstance(command, CartesianDelta):
-            if (far := float(np.linalg.norm(command.delta.translation))) > self.position:
-                return f'a pose delta of {state} is {far:.3f} m'
-            if (far := command.delta.rotation.angle) > self.rotation:
-                return f'a pose delta of {state} is {far:.3f} rad of rotation'
         elif isinstance(command, JointPosition):
             measured_joints = np.asarray(obs[state + keys.JOINTS_SUFFIX], dtype=float)
             if (far := float(np.max(np.abs(command.positions - measured_joints)))) > self.joints:
                 return f'a joint of {state} is {far:.3f} rad from its command'
-        elif isinstance(command, CartesianPosition):
+        elif isinstance(command, CartesianPosition | CartesianDelta):
             measured_pose = np.asarray(obs[state + keys.EE_POSE_SUFFIX], dtype=float)
             measured = geom.Transform3D.from_vector(measured_pose, geom.Rotation.Representation.QUAT)
-            if (far := float(np.linalg.norm(command.pose.translation - measured.translation))) > self.position:
+            # The driver composes a delta onto the pose that it measures, in the frame of the delta.
+            target = command.pose if isinstance(command, CartesianPosition) else command.apply(measured)
+            if (far := float(np.linalg.norm(target.translation - measured.translation))) > self.position:
                 return f'{state} is {far:.3f} m from its command'
-            if (far := (measured.rotation.inv * command.pose.rotation).angle) > self.rotation:
+            if (far := (measured.rotation.inv * target.rotation).angle) > self.rotation:
                 return f'{state} is {far:.3f} rad of rotation from its command'
         grip_channel = keys.arm_channel(keys.TARGET_GRIP, arm)
         if (grip_command := targets.get(grip_channel)) is not None:

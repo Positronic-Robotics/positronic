@@ -26,7 +26,7 @@ from positronic.dagger.keys import (
 from positronic.dagger.takeover import Event, EventKind, StepLimit, Takeover, decode_uses, encode_uses, helper_commands
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.roboarm.command import CartesianPosition, JointDelta, JointPosition
+from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointDelta, JointPosition
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
@@ -670,3 +670,17 @@ def test_a_delta_command_after_a_switch_passes_only_when_its_size_is_within_the_
     steps = _held_steps({ROBOT_COMMAND: delta}, helper, [{_Q: [1.0, 1.0]}] * 3)
     assert isinstance(steps[2].commands[ROBOT_COMMAND], JointDelta) is passes
     assert _sources(steps) == [POLICY, TELEOPERATOR, POLICY if passes else None]
+
+
+def test_a_pose_delta_in_a_frame_of_its_own_is_checked_by_the_move_of_the_arm_that_it_gives():
+    # The frame is 0.1 m from the control point, so its small turn moves the control point about 0.028 m
+    delta = CartesianDelta(
+        delta=Transform3D(np.array([0.0, -0.019, 0.0]), Rotation.from_euler([0.0, 0.0, 0.09])),
+        frame=Transform3D(np.array([0.1, 0.0, 0.0])),
+    )
+    teleop = CartesianPosition(pose=Transform3D.identity)
+    helper = [_element(robot_command=teleop), _element(3, robot_command=teleop), _element(3, 5, robot_command=teleop)]
+    observations = [{_POSE: Transform3D.identity.as_vector(Rotation.Representation.QUAT)}] * 3
+    steps = _held_steps({ROBOT_COMMAND: delta}, helper, observations)
+    assert isinstance(steps[2].commands[ROBOT_COMMAND], CartesianPosition)
+    assert _sources(steps) == [POLICY, TELEOPERATOR, None]
