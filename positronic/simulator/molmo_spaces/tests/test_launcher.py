@@ -3,6 +3,7 @@
 import sys
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from packaging.requirements import Requirement
@@ -64,7 +65,9 @@ def test_the_launcher_command_runs_a_server_on_its_port_and_hook_root_until_the_
     commands: list[list[str]] = []
     monkeypatch.setenv(launcher.mapping.ASSETS_DIR_ENV, str(tmp_path))
     monkeypatch.setattr(launcher, 'ensure_molmo_venv', lambda: Path(sys.executable))
-    monkeypatch.setattr(launcher.subprocess, 'Popen', lambda command, env: commands.append(command) or _Exited())
+    monkeypatch.setattr(
+        launcher, 'subprocess', SimpleNamespace(Popen=lambda command, env: commands.append(command) or _Exited())
+    )
     monkeypatch.setattr(sys, 'argv', ['launcher', '--port', '8765', '--hook-root', str(tmp_path)])
 
     with pytest.raises(SystemExit) as exited:

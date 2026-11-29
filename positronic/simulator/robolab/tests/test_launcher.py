@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -33,17 +34,23 @@ class _StubProcess:
         return 0
 
 
+def _stub_subprocess(monkeypatch, popen) -> None:
+    """Replace the ``subprocess`` of ``launcher``: each run succeeds and prints uv 0.13.7, and ``popen`` spawns."""
+
+    def run(command, **kwargs) -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess(command, 0, 'uv 0.13.7\n')
+
+    monkeypatch.setattr(launcher, 'subprocess', SimpleNamespace(run=run, Popen=popen))
+
+
 @pytest.fixture
 def spawned(monkeypatch) -> list[list[str]]:
     """The command lines ``serve_robolab`` would have spawned, with the checkout and the sync stubbed out."""
     commands: list[list[str]] = []
     monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: launcher._ROBOLAB_SRC)
-    monkeypatch.setattr(
-        subprocess, 'run', lambda command, **kwargs: subprocess.CompletedProcess(command, 0, 'uv 0.13.7\n')
-    )
     # Nothing binds the port here, so the wait for it is stubbed out.
     monkeypatch.setattr(env_launcher, '_await_bind', lambda *args, **kwargs: None)
-    monkeypatch.setattr(subprocess, 'Popen', lambda command, **kwargs: commands.append(command) or _StubProcess())
+    _stub_subprocess(monkeypatch, lambda command, **kwargs: commands.append(command) or _StubProcess())
     return commands
 
 
@@ -106,13 +113,9 @@ def test_the_setup_installs_the_shipped_lock_and_leaves_the_checkout_as_pinned(m
     monkeypatch.setattr(launcher, '_ROBOLAB_SRC', src)
     monkeypatch.setattr(launcher, '_ROBOLAB_PYTHON', sys.executable)
     monkeypatch.setattr(env_launcher, '_await_bind', lambda *args, **kwargs: None)
-    popen = subprocess.Popen
     # The install runs for real; only the server spawn is stubbed out.
-    monkeypatch.setattr(
-        subprocess,
-        'Popen',
-        lambda command, **kwargs: _StubProcess() if command[:2] == ['uv', 'run'] else popen(command, **kwargs),
-    )
+    stub = SimpleNamespace(run=subprocess.run, Popen=lambda command, **kwargs: _StubProcess())
+    monkeypatch.setattr(launcher, 'subprocess', stub)
 
     with launcher.serve_robolab():
         pass
@@ -205,16 +208,13 @@ def spawn(monkeypatch, tmp_path) -> _Spawn:
     seen = _Spawn()
     monkeypatch.setattr(launcher, 'setup_lock', lambda cache: contextlib.nullcontext())
     monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: tmp_path)
-    monkeypatch.setattr(
-        subprocess, 'run', lambda command, **kwargs: subprocess.CompletedProcess(command, 0, 'uv 0.13.7\n')
-    )
     monkeypatch.setattr(env_launcher, '_await_bind', lambda *args, **kwargs: None)
 
     def popen(command, **kwargs):
         seen.env = kwargs['env']
         return _StubProcess()
 
-    monkeypatch.setattr(subprocess, 'Popen', popen)
+    _stub_subprocess(monkeypatch, popen)
     return seen
 
 

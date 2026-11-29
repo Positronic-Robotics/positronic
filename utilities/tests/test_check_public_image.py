@@ -1,5 +1,6 @@
 import io
 import tarfile
+from types import SimpleNamespace
 
 from utilities import check_public_image
 from utilities.check_public_image import findings
@@ -105,6 +106,6 @@ class _FailedExport:
 
 def test_a_failed_export_fails_the_check(monkeypatch):
     monkeypatch.setattr(check_public_image, '_exported', lambda image: (_FailedExport(), 'container'))
-    monkeypatch.setattr(check_public_image.subprocess, 'run', lambda *args, **kwargs: None)
+    monkeypatch.setattr(check_public_image, 'subprocess', SimpleNamespace(run=lambda *args, **kwargs: None))
     monkeypatch.setattr(check_public_image, 'tracked_files', lambda: set())
     assert check_public_image.main(['positro/molmospaces:local']) == 2

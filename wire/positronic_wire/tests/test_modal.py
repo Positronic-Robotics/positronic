@@ -371,9 +371,13 @@ class FakeTimer:
         self.function(*self.args)
 
 
+# The ``threading`` of ``modal``, which schedules each timer as a ``FakeTimer``.
+_FAKE_TIMER_THREADING = SimpleNamespace(Timer=FakeTimer, Thread=threading.Thread, Condition=threading.Condition)
+
+
 def test_a_dropped_session_no_dial_takes_ends_after_the_idle_timeout(modal_wire, edge, inner, monkeypatch):
     monkeypatch.setattr(FakeTimer, 'made', [])
-    monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
+    monkeypatch.setattr(modal, 'threading', _FAKE_TIMER_THREADING)
     _drop(modal_wire.dial(_ADDRESS, _CREDENTIALS, 5.0))
     [timer] = FakeTimer.made
 
@@ -387,7 +391,7 @@ def test_a_dropped_session_no_dial_takes_ends_after_the_idle_timeout(modal_wire,
 
 def test_a_wire_given_an_idle_timeout_starts_and_parks_its_sessions_with_it(edge, inner, monkeypatch):
     monkeypatch.setattr(FakeTimer, 'made', [])
-    monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
+    monkeypatch.setattr(modal, 'threading', _FAKE_TIMER_THREADING)
     client_wire = modal.ModalClientWire(inner, idle_timeout=30)
     atexit.unregister(client_wire.end_all)
 
@@ -400,7 +404,7 @@ def test_a_wire_given_an_idle_timeout_starts_and_parks_its_sessions_with_it(edge
 
 def test_a_dropped_session_a_dial_took_is_not_ended_by_its_timer(modal_wire, edge, monkeypatch):
     monkeypatch.setattr(FakeTimer, 'made', [])
-    monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
+    monkeypatch.setattr(modal, 'threading', _FAKE_TIMER_THREADING)
     _drop(modal_wire.dial(_ADDRESS, _CREDENTIALS, 5.0))
     modal_wire.dial(_ADDRESS, _CREDENTIALS, 5.0)
 
