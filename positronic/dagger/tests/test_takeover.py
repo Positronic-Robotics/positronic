@@ -1,0 +1,367 @@
+import json
+from collections.abc import Sequence
+from typing import Any
+
+import numpy as np
+import pytest
+
+import pimm
+from pimm.tests.testing import Passive
+from positronic.dagger.keys import (
+    CONTROL,
+    CONTROL_EVENT,
+    CONTROL_SOURCE,
+    CONTROL_USES,
+    HELPER_HAND_BACK,
+    HELPER_TAKE_OVER,
+    POLICY,
+    SHADOW,
+    TELEOPERATOR,
+)
+from positronic.dagger.takeover import Event, EventKind, Takeover, decode_uses, encode_uses, helper_commands
+from positronic.dagger.teleoperator import Teleoperator
+from positronic.dataset.serializers import Serializers
+from positronic.drivers.roboarm.command import CartesianPosition, JointDelta
+from positronic.drivers.roboarm.keys import EE_FRAMES
+from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
+from positronic.geom import Transform3D
+from positronic.keys import EE_POSE, POSE_SUFFIX, ROBOT_COMMAND, TARGET_EE_POSE
+from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.codecs import PolicyCommandError
+from positronic.policy.executor import Executor
+from positronic.policy.keys import LICENSE, TYPE
+
+MOTOR = 'motor'
+SERIALIZERS = {MOTOR: None, ROBOT_COMMAND: Serializers.robot_command}
+POLICY_COMMANDS = {MOTOR: 1}
+HELPER_COMMANDS = {MOTOR: 2}
+SHADOW_MOTOR = f'{SHADOW}.{POLICY}.{MOTOR}'
+TAKE_OVER = Event(kind=EventKind.SWITCH, from_=POLICY, to=TELEOPERATOR, cause=HELPER_TAKE_OVER)
+HAND_BACK = Event(kind=EventKind.SWITCH, from_=TELEOPERATOR, to=POLICY, cause=HELPER_HAND_BACK)
+RIG_FRAMES = {signal: EEFrame(site=GRIPPER_SITE) for signal in (EE_POSE, TARGET_EE_POSE)}
+
+
+class Source(Policy):
+    """A source whose ``i``-th step has the commands ``elements[i]``, or the last element after them, and the outputs
+    ``outputs``. It keeps each observation, asks for the next call ``period_ns`` later, and records its close. Its run
+    returns ``PolicyEnd.COMPLETE`` at the call ``returns_at``."""
+
+    def __init__(
+        self,
+        elements: Sequence[dict[str, Any]],
+        *,
+        period_ns: int = 100,
+        meta: dict[str, Any] | None = None,
+        outputs: dict[str, Any] | None = None,
+        returns_at: int | None = None,
+    ):
+        self.elements = elements
+        self.period_ns = period_ns
+        self._meta = meta or {}
+        self.outputs = outputs or {}
+        self.returns_at = returns_at
+        self.observations: list[Any] = []
+        self.closed = False
+
+    def meta(self):
+        return self._meta
+
+    def run(self, runtime):
+        try:
+            obs = yield
+            for call in range(10**6):
+                if call == self.returns_at:
+                    return PolicyEnd.COMPLETE
+                self.observations.append(obs)
+                element = self.elements[min(call, len(self.elements) - 1)]
+                obs = yield Step(element, runtime.time_ns + self.period_ns, outputs=self.outputs)
+        finally:
+            self.closed = True
+
+
+def _element(take_over: int | None = None, hand_back: int | None = None, **commands: Any) -> dict[str, Any]:
+    return {**(commands or HELPER_COMMANDS), HELPER_TAKE_OVER: take_over, HELPER_HAND_BACK: hand_back}
+
+
+def _steps(
+    helper: Sequence[dict[str, Any]] | Source, policy: Sequence[dict[str, Any]] | Source = (POLICY_COMMANDS,)
+) -> list[Step]:
+    """The steps of a ``Takeover`` run of ``policy`` and ``helper``, one for each element of the helper."""
+    helper = helper if isinstance(helper, Source) else Source(helper)
+    policy = policy if isinstance(policy, Source) else Source(policy)
+    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    run = runtime.start(Takeover(policy, helper, SERIALIZERS))
+    try:
+        steps = [run.send({'position': call}) for call in range(len(helper.elements))]
+    finally:
+        runtime.close()
+        run.close()
+    assert all(step is not None for step in steps)
+    return steps
+
+
+def _sources(steps: list[Step]) -> list[str | None]:
+    """The ``CONTROL_SOURCE`` output of each of ``steps``, or ``None`` for a step that leaves it out."""
+    return [step.outputs.get(CONTROL_SOURCE) for step in steps]
+
+
+def _events(steps: list[Step]) -> list[Event | None]:
+    return [
+        Event.model_validate_json(step.outputs[CONTROL_EVENT]) if CONTROL_EVENT in step.outputs else None
+        for step in steps
+    ]
+
+
+def test_the_policy_drives_from_the_start_and_the_outputs_have_no_shadow_action():
+    [step] = _steps([_element()])
+    assert step.commands == POLICY_COMMANDS
+    assert step.outputs == {CONTROL_SOURCE: POLICY, CONTROL_USES: encode_uses(frozenset({POLICY}))}
+
+
+def test_take_over_gives_the_rig_the_helper_commands_in_the_step_of_the_press_and_shadows_the_policy():
+    _, step = _steps([_element(), _element(take_over=5)])
+    assert step.commands == HELPER_COMMANDS
+    assert step.outputs == {
+        CONTROL_SOURCE: TELEOPERATOR,
+        CONTROL_USES: encode_uses(frozenset({TELEOPERATOR})),
+        CONTROL_EVENT: TAKE_OVER.encode(),
+        SHADOW_MOTOR: 1,
+    }
+
+
+def test_hand_back_gives_the_rig_back_to_the_policy_in_the_step_of_the_press():
+    *_, step = _steps([_element(), _element(take_over=5), _element(take_over=5, hand_back=9)])
+    assert step.commands == POLICY_COMMANDS
+    assert step.outputs == {
+        CONTROL_SOURCE: POLICY,
+        CONTROL_USES: encode_uses(frozenset({POLICY})),
+        CONTROL_EVENT: HAND_BACK.encode(),
+    }
+
+
+def test_a_control_value_goes_in_the_outputs_once_and_again_only_when_it_changes():
+    steps = _steps([_element(), _element(), _element(take_over=5), _element(take_over=5), _element(5, 9)])
+    assert _sources(steps) == [POLICY, None, TELEOPERATOR, None, POLICY]
+    assert [step.outputs.get(CONTROL_USES) for step in steps] == [
+        encode_uses(frozenset({POLICY})),
+        None,
+        encode_uses(frozenset({TELEOPERATOR})),
+        None,
+        encode_uses(frozenset({POLICY})),
+    ]
+    assert _events(steps) == [None, None, TAKE_OVER, None, HAND_BACK]
+
+
+def test_the_presses_of_the_first_element_are_not_new():
+    first, later = _steps([_element(take_over=5), _element(take_over=5)])
+    assert first.commands == later.commands == POLICY_COMMANDS
+    assert _events([first, later]) == [None, None]
+
+
+@pytest.mark.parametrize('first', [{}, HELPER_COMMANDS], ids=['no element', 'no press field'])
+def test_when_the_first_element_has_no_press_field_the_first_later_press_is_new(first):
+    _, step = _steps([first, _element(take_over=5)])
+    assert step.commands == HELPER_COMMANDS
+    assert _events([step]) == [TAKE_OVER]
+
+
+def test_an_element_with_no_press_field_keeps_the_last_presses():
+    steps = _steps([_element(take_over=5), HELPER_COMMANDS, _element(take_over=5), {}, _element(take_over=7)])
+    assert [step.commands for step in steps] == [POLICY_COMMANDS] * 4 + [HELPER_COMMANDS]
+
+
+def test_while_the_helper_drives_a_step_with_no_element_gives_the_rig_the_commands_of_the_newest_element():
+    *_, step = _steps([_element(), _element(take_over=5), {}])
+    assert step.commands == HELPER_COMMANDS
+    assert CONTROL_EVENT not in step.outputs
+    assert step.outputs[SHADOW_MOTOR] == 1
+
+
+def test_a_step_with_no_element_repeats_the_absolute_targets_of_the_newest_element_but_not_its_deltas():
+    delta = JointDelta(velocities=np.ones(7))
+    newest = {**_element(take_over=5), ROBOT_COMMAND: delta}
+    _, sent, repeated = _steps([_element(), newest, {}])
+    assert sent.commands == {MOTOR: 2, ROBOT_COMMAND: delta}
+    assert repeated.commands == {MOTOR: 2}
+
+
+def test_while_the_helper_drives_an_element_with_only_press_fields_gives_the_rig_no_commands():
+    *_, step = _steps([_element(), _element(take_over=5), {HELPER_TAKE_OVER: 5}, {}])
+    assert step.commands == {}
+
+
+def test_a_press_for_the_source_that_drives_switches_nothing():
+    steps = _steps([_element(), _element(hand_back=3), _element(take_over=5, hand_back=3), _element(6, 3)])
+    assert [step.commands for step in steps] == [POLICY_COMMANDS, POLICY_COMMANDS, HELPER_COMMANDS, HELPER_COMMANDS]
+    assert _events(steps) == [None, None, TAKE_OVER, None]
+
+
+@pytest.mark.parametrize(
+    'take_over, hand_back, commands', [(5, 9, POLICY_COMMANDS), (9, 5, HELPER_COMMANDS), (5, 5, POLICY_COMMANDS)]
+)
+def test_when_both_presses_are_new_the_later_press_wins_and_at_one_time_hand_back_wins(take_over, hand_back, commands):
+    _, step = _steps([_element(), _element(take_over, hand_back)])
+    assert step.commands == commands
+
+
+def test_the_policy_with_no_commands_has_no_shadow_action():
+    _, step = _steps([_element(), _element(take_over=5)], policy=[{}])
+    assert not any(name.startswith(f'{SHADOW}.') for name in step.outputs)
+
+
+@pytest.mark.parametrize('press', [1.5, '5', True])
+def test_a_press_that_is_not_a_time_fails_the_step(press):
+    with pytest.raises(PolicyCommandError, match='press fields'):
+        _steps([{HELPER_TAKE_OVER: press}])
+
+
+def test_a_shadow_action_goes_through_the_serializer_of_its_channel():
+    pose = Transform3D(translation=np.array([0.1, 0.2, 0.3]))
+    policy = [{ROBOT_COMMAND: CartesianPosition(pose), MOTOR: 0.5}]
+    _, step = _steps([_element(), _element(take_over=5)], policy=policy)
+    shadow = {name: value for name, value in step.outputs.items() if name.startswith(f'{SHADOW}.')}
+    assert shadow.keys() == {f'{SHADOW}.{POLICY}.{ROBOT_COMMAND}', SHADOW_MOTOR}
+    np.testing.assert_allclose(
+        shadow[f'{SHADOW}.{POLICY}.{ROBOT_COMMAND}'][POSE_SUFFIX], Serializers.transform_3d(pose)
+    )
+    assert shadow[SHADOW_MOTOR] == 0.5
+
+
+def test_a_shadow_action_on_a_channel_that_the_embodiment_does_not_take_fails_the_step():
+    with pytest.raises(PolicyCommandError, match="name \\['wheels'\\]"):
+        _steps([_element(), _element(take_over=5)], policy=[{'wheels': 1.0}])
+
+
+def test_the_helper_gets_the_control_observation_and_the_policy_does_not():
+    policy, helper = Source([POLICY_COMMANDS]), Source([_element(), _element(), _element(take_over=5), _element()])
+    _steps(helper, policy)
+    assert all(CONTROL not in obs for obs in policy.observations)
+    assert [obs['position'] for obs in helper.observations] == [0, 1, 2, 3]
+    switch = {'kind': EventKind.SWITCH, 'from': POLICY, 'to': TELEOPERATOR, 'cause': HELPER_TAKE_OVER}
+    assert [obs[CONTROL] for obs in helper.observations] == [
+        {'source': POLICY, 'event': None},
+        {'source': POLICY, 'event': None},
+        {'source': POLICY, 'event': None},
+        {'source': TELEOPERATOR, 'event': switch},
+    ]
+
+
+def test_a_step_comes_at_the_earlier_wake_up_time_of_the_policy_and_the_helper():
+    [step] = _steps(Source([_element()], period_ns=20), Source([POLICY_COMMANDS], period_ns=30))
+    assert step.resume_at_ns == 20
+    [step] = _steps(Source([_element()], period_ns=50), Source([POLICY_COMMANDS], period_ns=30))
+    assert step.resume_at_ns == 30
+
+
+def test_the_outputs_of_the_policy_and_the_helper_pass_on_beside_the_control_record():
+    policy, helper = Source([POLICY_COMMANDS], outputs={'policy.probe': 1}), Source([_element()], outputs={'expert': 2})
+    [step] = _steps(helper, policy)
+    assert step.outputs['policy.probe'] == 1
+    assert step.outputs['expert'] == 2
+    assert step.outputs[CONTROL_SOURCE] == POLICY
+
+
+def test_a_policy_run_that_returns_ends_the_takeover_with_its_end_and_closes_both_runs():
+    policy, helper = Source([POLICY_COMMANDS], returns_at=1), Source([_element()])
+    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    run = runtime.start(Takeover(policy, helper, SERIALIZERS))
+    run.send({})
+    with pytest.raises(StopIteration) as end:
+        run.send({})
+    runtime.close()
+    assert end.value.value is PolicyEnd.COMPLETE
+    assert policy.closed and helper.closed
+
+
+def test_a_helper_run_that_returns_fails_the_takeover():
+    with pytest.raises(ValueError, match='The helper run returned'):
+        _steps(Source([_element()] * 3, returns_at=2))
+
+
+def test_the_metadata_is_the_policy_metadata_with_the_helper_under_its_name_and_the_frames_of_both():
+    policy = Source([POLICY_COMMANDS], meta={TYPE: 'remote', LICENSE: 'apache-2.0'})
+    helper = Source([_element()], meta={TYPE: 'expert', LICENSE: 'internal', **ee_frames_entry(RIG_FRAMES)})
+    assert Takeover(policy, helper, SERIALIZERS).meta() == {
+        TYPE: 'remote',
+        LICENSE: 'apache-2.0',
+        TELEOPERATOR: helper.meta(),
+        **ee_frames_entry(RIG_FRAMES),
+    }
+    assert EE_FRAMES not in Takeover(Source([{}]), Source([{}]), SERIALIZERS).meta()
+
+
+def test_a_policy_and_a_helper_that_state_different_frames_of_one_pose_are_refused():
+    offset = Transform3D(translation=np.array([0.0, 0.0, 0.1]))
+    policy = Source([{}], meta=ee_frames_entry({EE_POSE: EEFrame(site=GRIPPER_SITE, offset=offset)}))
+    helper = Source([{}], meta=ee_frames_entry(RIG_FRAMES))
+    with pytest.raises(ValueError, match=f'different {EE_FRAMES}'):
+        Takeover(policy, helper, SERIALIZERS).meta()
+
+
+def test_the_commands_of_an_element_leave_out_the_press_fields():
+    assert helper_commands(_element(take_over=5)) == HELPER_COMMANDS
+
+
+def test_an_event_encodes_as_one_json_object_with_only_the_parts_that_it_has():
+    assert json.loads(TAKE_OVER.encode()) == {
+        'kind': EventKind.SWITCH,
+        'from': POLICY,
+        'to': TELEOPERATOR,
+        'cause': HELPER_TAKE_OVER,
+    }
+    assert json.loads(Event(kind=EventKind.SWITCH).encode()) == {'kind': EventKind.SWITCH}
+    assert Event.model_validate_json(TAKE_OVER.encode()) == TAKE_OVER
+
+
+def test_the_uses_encode_as_one_sorted_json_list_and_decode_back():
+    uses = frozenset({TELEOPERATOR, POLICY})
+    assert json.loads(encode_uses(uses)) == [POLICY, TELEOPERATOR]
+    assert decode_uses(encode_uses(uses)) == uses
+
+
+def _teleoperator_steps(messages: Sequence[dict[str, Any] | None], *, before: dict[str, Any] | None = None):
+    """The commands of each step of a ``Takeover`` with a ``Teleoperator``, whose console sends each of ``messages``
+    before a step, or nothing for ``None``. The console sends ``before`` before the run starts."""
+    with pimm.World(virtual_time=True) as world:
+        console_out, console_in = world.local_pipe()
+        console = pimm.ControlSystemReceiver[dict](Passive())
+        console._bind(console_in)
+        if before is not None:
+            console_out.emit(before)
+        runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+        run = runtime.start(Takeover(Source([POLICY_COMMANDS]), Teleoperator(console, 'cc-by-4.0'), SERIALIZERS))
+        try:
+            steps = []
+            for message in messages:
+                if message is not None:
+                    console_out.emit(message)
+                steps.append(run.send({}))
+        finally:
+            runtime.close()
+            run.close()
+    return [step.commands for step in steps]
+
+
+def test_the_teleoperator_sends_each_new_console_message_and_the_rig_keeps_it_while_none_comes():
+    messages = [
+        {MOTOR: 50, HELPER_TAKE_OVER: 3},
+        {MOTOR: 60, HELPER_TAKE_OVER: 7},
+        None,
+        {MOTOR: 70, HELPER_TAKE_OVER: 7, HELPER_HAND_BACK: 9},
+    ]
+    assert _teleoperator_steps(messages) == [POLICY_COMMANDS, {MOTOR: 60}, {MOTOR: 60}, POLICY_COMMANDS]
+
+
+def test_a_press_from_before_the_episode_is_not_new_to_the_teleoperator():
+    steps = _teleoperator_steps([None, {MOTOR: 60, HELPER_TAKE_OVER: 3}], before={MOTOR: 50, HELPER_TAKE_OVER: 3})
+    assert steps == [POLICY_COMMANDS, POLICY_COMMANDS]
+
+
+def test_the_teleoperator_states_the_frames_of_its_console_as_a_policy_does():
+    console = pimm.ControlSystemReceiver[dict](Passive())
+    assert Teleoperator(console, 'cc-by-4.0', RIG_FRAMES).meta() == {
+        TYPE: TELEOPERATOR,
+        LICENSE: 'cc-by-4.0',
+        **ee_frames_entry(RIG_FRAMES),
+    }
+    assert EE_FRAMES not in Teleoperator(console, 'cc-by-4.0').meta()

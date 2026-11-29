@@ -1,12 +1,14 @@
 import pytest
 
-from positronic.policy.keys import LICENSE, NO_LICENSE, SERVER, SOURCES, TELEOPERATOR, TYPE
-from positronic.policy.license import LicenseRule
-from positronic.policy.tests.test_dagger import ALLOWED, LICENSED, POLICY, RULE, _policy, _record, _teleoperator
+from positronic.dagger.keys import NO_LICENSE, POLICY, TELEOPERATOR
+from positronic.dagger.license import SOURCE_META, LicenseRule
+from positronic.dagger.tests.test_reader import ALLOWED, LICENSED, RULE, _policy, _record, _Step, _teleoperator
+from positronic.policy.keys import LICENSE, SERVER, TYPE
 
 FLUX = 'flux-non-commercial'
-POLICY_LICENSE = f'{SOURCES}.{POLICY}.{LICENSE}'
-SERVER_LICENSE = f'{SOURCES}.{POLICY}.{SERVER}.{LICENSE}'
+POLICY_LICENSE = f'{SOURCE_META[POLICY]}.{LICENSE}'
+SERVER_LICENSE = f'{SOURCE_META[POLICY]}.{SERVER}.{LICENSE}'
+TELEOPERATOR_LICENSE = f'{SOURCE_META[TELEOPERATOR]}.{LICENSE}'
 
 
 def test_a_record_where_each_source_has_an_allowed_license_is_kept(tmp_path):
@@ -23,7 +25,7 @@ def test_a_driver_with_a_license_that_is_not_allowed_is_refused(tmp_path):
 
 @pytest.mark.parametrize('static', [{}, {POLICY_LICENSE: NO_LICENSE}])
 def test_a_source_with_a_missing_license_is_refused(tmp_path, static):
-    static = {f'{SOURCES}.{POLICY}.{TYPE}': 'act', f'{SOURCES}.{TELEOPERATOR}.{LICENSE}': ALLOWED, **static}
+    static = {f'{SOURCE_META[POLICY]}.{TYPE}': 'act', TELEOPERATOR_LICENSE: ALLOWED, **static}
     record = _record(tmp_path, [_policy(), _teleoperator()], static=static)
 
     assert RULE.refused(record) == {POLICY: NO_LICENSE}
@@ -47,16 +49,22 @@ def test_a_source_with_no_entry_in_the_record_is_refused(tmp_path):
 def test_the_rule_reads_the_license_of_a_remote_source_from_its_server_metadata_and_allows_each_license(
     tmp_path, licenses, refused
 ):
-    static = {f'{SOURCES}.{POLICY}.{TYPE}': 'remote', f'{SOURCES}.{TELEOPERATOR}.{LICENSE}': ALLOWED, **licenses}
+    static = {f'{SOURCE_META[POLICY]}.{TYPE}': 'remote', TELEOPERATOR_LICENSE: ALLOWED, **licenses}
     record = _record(tmp_path, [_policy(), _teleoperator()], static=static)
 
     assert RULE.refused(record) == refused
 
 
 def test_a_source_that_only_sends_shadow_actions_is_not_checked(tmp_path):
-    record = _record(tmp_path, [_teleoperator()] * 2, static={f'{SOURCES}.{TELEOPERATOR}.{LICENSE}': ALLOWED})
+    record = _record(tmp_path, [_teleoperator()] * 2, static={TELEOPERATOR_LICENSE: ALLOWED})
 
     assert RULE.refused(record) == {}
+
+
+def test_a_source_that_is_not_a_source_of_a_takeover_has_no_license(tmp_path):
+    record = _record(tmp_path, [_Step('vla'), _teleoperator()])
+
+    assert RULE.refused(record) == {'vla': NO_LICENSE}
 
 
 def test_the_licenses_that_allow_training_are_not_one_string():

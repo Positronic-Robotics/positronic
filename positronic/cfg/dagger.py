@@ -18,15 +18,16 @@ import numpy as np
 
 from positronic import geom, keys
 from positronic.cfg.eval.sim.robolab import yam_camera_dict, yam_embodiment
-from positronic.cfg.simulator import lift_cube_loaders
+from positronic.dagger.banana_in_bowl import BananaInBowlExpert, layout
 from positronic.dagger.env_server import EnvServerRig, MakeTeleoperator
+from positronic.dagger.lift_cube import CUBE, CUBE_HALF, TABLE_TOP
 from positronic.dagger.mujoco import MujocoRig
 from positronic.dagger.rounds import ModelCommands, Rig, run
 from positronic.eval import Task
 from positronic.eval import keys as eval_keys
+from positronic.simulator.mujoco.transforms import SetBodyPosition
 from positronic.simulator.robolab import keys as robolab_keys
 from positronic.simulator.robolab.adapter import RobolabYamAdapter
-from positronic.simulator.robolab.expert import BananaInBowlExpert, layout
 from positronic.simulator.robolab.launcher import serve_robolab
 from positronic.utils import package_assets_path
 
@@ -36,6 +37,17 @@ YAM_PARK = (0.2, 0.0, 0.2)
 # How far the deadline of a RoboLab trial is past the episode length, so that the verdict of the env ends each trial,
 # as in ``positronic.cfg.eval.sim.robolab``.
 _VERDICT_MARGIN_SEC = 10.0
+
+
+@cfn.config()
+def lift_cube_loaders():
+    """The scene of ``lift_cube``: one cube at a random place on the table, in reach of the arm."""
+    height = TABLE_TOP + CUBE_HALF
+    return [
+        CUBE,
+        SetBodyPosition(body_name=CUBE.body_name, random_position=((0.4, -0.15, height), (0.6, 0.15, height))),
+    ]
+
 
 # The Franka of ``MujocoSim`` with the ``lift_cube`` scene, and the wrist and the exterior cameras that
 # ``lerobot_act`` learns from.
@@ -71,7 +83,7 @@ def lerobot_act(codec: str, arms: tuple[str | None, ...], license: str, num_trai
     """LeRobot ACT of ``positronic.vendors.lerobot_0_3_3`` with the codec and the server pipeline ``codec``, which
     learns the pose and the grip command of each arm of ``arms``. ``license`` is the license of each checkpoint."""
     labels = (
-        *(keys.arm_key(keys.TARGET_EE_POSE, arm) for arm in arms),
+        *(f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}' for arm in arms),
         *(keys.arm_channel(keys.TARGET_GRIP, arm) for arm in arms),
     )
     return ModelCommands(

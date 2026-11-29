@@ -1,10 +1,11 @@
 """The parts that the scripted experts of the simulated tasks share: the statics of an arm, the commanded pose that
 moves toward a goal, the idle arm, the path that the source that drives keeps to, the press fields of a console, and the
-readers of an observation.
+readers of an observation and of the ground truth.
 
-An expert is the helper of a run. It reads the pose at ``GRIPPER_SITE`` and the grip of each arm, and the ground truth
-of the scene under ``GROUND_TRUTH``. It sends a pose at ``GRIPPER_SITE`` and a grip on the channels of each arm. An arm
-of ``None`` is the one arm of a rig whose channels carry no arm name.
+An expert is the helper of a ``Takeover``. It observes the pose at ``GRIPPER_SITE`` and the grip of each arm. It reads
+the ground truth of the scene through a receiver of its own, which the rig connects to the ``gt_state`` signal of the
+sim. It sends a pose at ``GRIPPER_SITE`` and a grip on the channels of each arm. An arm of ``None`` is the one arm of a
+rig whose channels carry no arm name.
 """
 
 from collections.abc import Iterable, Mapping
@@ -15,12 +16,13 @@ from typing import Any, Generic, TypeVar
 import numpy as np
 from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_OBJECTS, GT_STATE_POSE, GT_STATE_SIGNAL
 
+import pimm
 from positronic import geom, keys
+from positronic.dagger.keys import HELPER_HAND_BACK, HELPER_TAKE_OVER, TELEOPERATOR
+from positronic.dagger.takeover import ControlObservation
 from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.policy.base import Commands, Obs
-from positronic.policy.keys import GROUND_TRUTH, HELPER_HAND_BACK, HELPER_TAKE_OVER, TELEOPERATOR
-from positronic.policy.takeover import ControlObservation
 
 SPEED = 0.15  # m/s, the largest speed of the commanded pose
 TURN_SPEED = 1.5  # rad/s, the largest turn speed of the commanded pose
@@ -211,24 +213,26 @@ def arm_commands(
 
 
 def object_key(name: str, field: str) -> str:
-    """The key of ``field`` of the object ``name`` in the ``GROUND_TRUTH`` observation."""
-    return f'{GT_STATE_SIGNAL}.{GT_STATE_OBJECTS}.{name}.{field}'
+    """The key of ``field`` of the object ``name`` in a value of the ``gt_state`` signal of a sim."""
+    return f'.{GT_STATE_OBJECTS}.{name}.{field}'
 
 
-def check_truth(obs: Obs, name: str) -> None:
-    """Raise ``ValueError`` when ``obs`` gives no pose of the object ``name`` under ``GROUND_TRUTH``."""
-    if object_key(name, GT_STATE_POSE) not in obs.get(GROUND_TRUTH, {}):
+def read_truth(truth: pimm.SignalReceiver[Mapping[str, Any]], name: str) -> Mapping[str, Any]:
+    """The last ground truth that ``truth`` got. Raise ``ValueError`` when it gives no pose of the object ``name``."""
+    message = truth.read()
+    if message is None or object_key(name, GT_STATE_POSE) not in message.data:
         raise ValueError(
-            f'The scripted expert gets no {GROUND_TRUTH}. Run it as the helper, and wire the {GT_STATE_SIGNAL} '
-            'signal of the sim as a privileged signal of the harness (wire.wire_embodiment(privileged=...))'
+            f'The scripted expert has no ground truth of {name!r}. Connect its receiver to the {GT_STATE_SIGNAL} '
+            'signal of the sim'
         )
+    return message.data
 
 
-def object_pose(obs: Obs, name: str) -> np.ndarray:
-    """The pose of the object ``name`` in the ``GROUND_TRUTH`` of ``obs``: [x, y, z, qw, qx, qy, qz]."""
-    return np.asarray(obs[GROUND_TRUTH][object_key(name, GT_STATE_POSE)], dtype=np.float64)
+def object_pose(truth: Mapping[str, Any], name: str) -> np.ndarray:
+    """The pose of the object ``name`` in the ground truth ``truth``: [x, y, z, qw, qx, qy, qz]."""
+    return np.asarray(truth[object_key(name, GT_STATE_POSE)], dtype=np.float64)
 
 
-def touched(obs: Obs, name: str) -> bool:
-    """Whether a finger touches the object ``name`` in ``obs``."""
-    return bool(obs[GROUND_TRUTH][object_key(name, GT_STATE_GRIPPER_CONTACT)])
+def touched(truth: Mapping[str, Any], name: str) -> bool:
+    """Whether a finger touches the object ``name`` in the ground truth ``truth``."""
+    return bool(truth[object_key(name, GT_STATE_GRIPPER_CONTACT)])

@@ -521,6 +521,7 @@ def test_bimanual_joints_action_of_the_wrong_width_is_refused():
 
 LEFT_COMMAND, RIGHT_COMMAND = (obs_keys.arm_channel(obs_keys.ROBOT_COMMAND, arm) for arm in obs_keys.BIMANUAL_ARMS)
 LEFT_GRIP, RIGHT_GRIP = (obs_keys.arm_channel(obs_keys.TARGET_GRIP, arm) for arm in obs_keys.BIMANUAL_ARMS)
+LEFT_COMMAND_POSE, RIGHT_COMMAND_POSE = (f'{name}{obs_keys.POSE_SUFFIX}' for name in (LEFT_COMMAND, RIGHT_COMMAND))
 RTC_PREFIX_PATH = (policy_keys.RTC.ACTION_PREFIX, policy_keys.RTC.PREFIX_ACTIONS)
 
 
@@ -587,9 +588,9 @@ def test_bimanual_cartesian_action_restores_from_its_wire_spec_and_encodes_what_
 def test_bimanual_cartesian_action_trains_on_the_commanded_pose_and_the_target_grip_of_each_arm():
     quat = Rotation.Representation.QUAT
     samples = {
-        obs_keys.arm_key(obs_keys.TARGET_EE_POSE, obs_keys.LEFT_ARM): LEFT_POSE.as_vector(quat),
+        LEFT_COMMAND_POSE: LEFT_POSE.as_vector(quat),
         LEFT_GRIP: 1.0,
-        obs_keys.arm_key(obs_keys.TARGET_EE_POSE, obs_keys.RIGHT_ARM): RIGHT_POSE.as_vector(quat),
+        RIGHT_COMMAND_POSE: RIGHT_POSE.as_vector(quat),
         RIGHT_GRIP: 0.25,
     }
     episode = EpisodeContainer({

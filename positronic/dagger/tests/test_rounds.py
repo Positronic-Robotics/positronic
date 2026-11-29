@@ -2,7 +2,7 @@ import json
 import logging
 import socket
 import sys
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import islice
@@ -16,12 +16,17 @@ import pimm
 from pimm.tests.testing import Passive
 from positronic import keys
 from positronic.cfg import dagger
-from positronic.dagger import META_RECORD_UID, META_ROUND
+from positronic.dagger import DAGGER_ROUND, RECORD_UID
+from positronic.dagger import keys as dagger_keys
+from positronic.dagger.banana_in_bowl import BananaInBowlExpert, layout
 from positronic.dagger.env_server import EnvServerRig
 from positronic.dagger.rounds import ModelCommands, Rig, RoundZeroPolicy, run
+from positronic.dagger.teleoperator import Teleoperator
 from positronic.dagger.tests import stub_model
+from positronic.dagger.tests import test_reader as reader_tests
 from positronic.dataset.episode import META_UID
 from positronic.dataset.local_dataset import LocalDataset
+from positronic.dataset.serializers import Serializer
 from positronic.drivers.roboarm.command import JointPosition
 from positronic.drivers.roboarm.tests.fakes import make_robot_state
 from positronic.eval import Task
@@ -29,10 +34,7 @@ from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy
 from positronic.policy.executor import Executor
-from positronic.policy.teleoperator import Teleoperator
-from positronic.policy.tests import test_dagger as dagger_tests
 from positronic.simulator.robolab import keys as robolab_keys
-from positronic.simulator.robolab.expert import BananaInBowlExpert, layout
 
 _LABELS = (keys.TARGET_EE_POSE, keys.TARGET_GRIP)
 _STUB = (sys.executable, '-m', 'positronic.dagger.tests.stub_model')
@@ -47,7 +49,7 @@ _STUB_MODEL = ModelCommands(
     license='test',
 )
 _NO_MODEL = ModelCommands(labels=_LABELS, convert=('true',), train=('true',), serve=('true',), license='test')
-_SHADOW = f'{policy_keys.SHADOW}.{policy_keys.POLICY_SOURCE}.{_LABELS[0]}'
+_SHADOW = f'{dagger_keys.SHADOW}.{dagger_keys.POLICY}.{_LABELS[0]}'
 
 
 def _joints(arm: str) -> str:
@@ -110,8 +112,8 @@ class _NoSignals(Rig):
         return ()
 
     @property
-    def commands(self) -> Collection[str]:
-        return ()
+    def commands(self) -> Mapping[str, Serializer | None]:
+        return {}
 
 
 class _Rig(_NoSignals):
@@ -170,12 +172,12 @@ def test_a_run_refuses_a_folder_that_has_files(tmp_path):
 @pytest.mark.parametrize(
     ('teleoperator', 'change', 'error'),
     [
-        (_TELEOPERATOR, {'training_licenses': ('test', policy_keys.NO_LICENSE)}, 'missing license'),
+        (_TELEOPERATOR, {'training_licenses': ('test', dagger_keys.NO_LICENSE)}, 'missing license'),
         (_TELEOPERATOR, {'training_licenses': ()}, 'No license allows training'),
         (_TELEOPERATOR, {'round_0_license': 'gpl-3.0'}, "not have 'gpl-3.0', the license of the round 0 policy"),
         (RoundZeroPolicy('gpl-3.0', ()), {}, "not have 'gpl-3.0', the license of the teleoperator"),
         (
-            Teleoperator(pimm.ControlSystemReceiver[dict](Passive()), policy_keys.NO_LICENSE),
+            Teleoperator(pimm.ControlSystemReceiver[dict](Passive()), dagger_keys.NO_LICENSE),
             {},
             'The teleoperator states no license',
         ),
@@ -193,25 +195,25 @@ def test_a_run_refuses_licenses_that_allow_no_training_data_before_the_first_epi
 
 
 def test_the_training_data_leaves_out_each_record_that_the_license_rule_drops_and_the_run_logs_it(tmp_path, caplog):
-    licenses = iter([dagger_tests.ALLOWED, 'gpl-3.0'])
-    model = replace(_NO_MODEL, labels=(dagger_tests.ARM,))
+    licenses = iter([reader_tests.ALLOWED, 'gpl-3.0'])
+    model = replace(_NO_MODEL, labels=(reader_tests.ARM,))
 
     def perform(rollout):
-        static = {**dagger_tests.LICENSED, f'{policy_keys.POLICY_META}.{policy_keys.LICENSE}': next(licenses)}
-        dagger_tests._record(rollout.writer.root, [dagger_tests._policy(), dagger_tests._teleoperator()], static=static)
+        static = {**reader_tests.LICENSED, f'{policy_keys.POLICY_META}.{policy_keys.LICENSE}': next(licenses)}
+        reader_tests._record(rollout.writer.root, [reader_tests._policy(), reader_tests._teleoperator()], static=static)
         return {}
 
     with caplog.at_level(logging.INFO):
         output = _run(
-            tmp_path, _Rig(perform), rounds=1, episodes=2, model=model, training_licenses=('test', dagger_tests.ALLOWED)
+            tmp_path, _Rig(perform), rounds=1, episodes=2, model=model, training_licenses=('test', reader_tests.ALLOWED)
         )
 
     kept, dropped = LocalDataset(output / 'round_0' / 'records')
     training = LocalDataset(output / 'round_0' / 'training_data')
-    assert [episode.meta[META_RECORD_UID] for episode in training] == [kept.meta[META_UID]]
+    assert [episode[RECORD_UID] for episode in training] == [kept.meta[META_UID]]
     messages = [record.message for record in caplog.records]
     assert [message for message in messages if 'The license rule drops the record' in message] == [
-        f'The license rule drops the record {dropped.meta[META_UID]}: { ({policy_keys.POLICY_SOURCE: "gpl-3.0"}) }'
+        f'The license rule drops the record {dropped.meta[META_UID]}: { ({dagger_keys.POLICY: "gpl-3.0"}) }'
     ]
     assert 'Round 0: 2 episodes, 0 did the task, the license rule drops 1; 1 teleoperator runs' in ' '.join(messages)
 
@@ -309,7 +311,8 @@ class _TeleopDevice(pimm.ControlSystem):
 class _TeleopRig(_NoSignals):
     """A rig with no platform and a teleop device. Each Collect step opens a world with a new arm and a new device.
     The arm of Collect step ``k`` stands at the joints ``[k, k]``. Each rollout opens its writer, records nothing, and
-    runs the teleoperator until its element has the message of the device. ``elements`` keeps that element."""
+    runs the teleoperator of the rig until its element has the message of the device. ``elements`` keeps that
+    element."""
 
     def __init__(self):
         self.takes_over_at_start: list[bool] = []
@@ -327,12 +330,13 @@ class _TeleopRig(_NoSignals):
             world.connect(arm.state, device.arm_state)
             world.connect(device.inputs, inputs)
             loop = world.start([arm, device, owner])
+            teleoperator = Teleoperator(inputs, 'test')
 
             def perform(rollout):
                 with rollout.writer:
                     pass
                 executor = Executor(world.clock.now_ns, simulated=True, charge_inference_time=False)
-                teleoperator_run = executor.start(rollout.helper)
+                teleoperator_run = executor.start(teleoperator)
                 for _ in range(100):
                     next(loop)
                     step = teleoperator_run.send({})
@@ -343,7 +347,7 @@ class _TeleopRig(_NoSignals):
                 raise AssertionError('The teleoperator got no message of the device')
 
             try:
-                yield perform, Teleoperator(inputs, 'test')
+                yield perform, teleoperator
             finally:
                 world.request_stop()
                 list(loop)
@@ -392,8 +396,8 @@ def test_in_round_0_the_round_0_policy_drives_and_the_expert_takes_over_at_the_s
 
     assert record[f'{policy_keys.POLICY_META}.{policy_keys.TYPE}'] == RoundZeroPolicy.WIRE_NAME
     assert record[f'{policy_keys.POLICY_META}.{policy_keys.LICENSE}'] == 'test'
-    sources = list(record[policy_keys.CONTROL_SOURCE].values())
-    assert sources == [policy_keys.POLICY_SOURCE, policy_keys.TELEOPERATOR]
+    sources = list(record[dagger_keys.CONTROL_SOURCE].values())
+    assert sources == [dagger_keys.POLICY, dagger_keys.TELEOPERATOR]
     assert record[eval_keys.SUCCESS] is True
 
 
@@ -410,12 +414,12 @@ def test_round_1_runs_the_checkpoint_that_trained_on_the_training_data_of_round_
 @pytest.mark.timeout(600.0)
 def test_the_training_data_of_round_1_holds_the_teleoperator_runs_of_round_0_and_the_corrections_of_round_1(rounds):
     first, second = _record(rounds, 0), _record(rounds, 1)
-    corrections = list(second[policy_keys.CONTROL_SOURCE].values()).count(policy_keys.TELEOPERATOR)
+    corrections = list(second[dagger_keys.CONTROL_SOURCE].values()).count(dagger_keys.TELEOPERATOR)
     [round_0] = LocalDataset(rounds / 'round_0' / 'training_data')
     training = list(LocalDataset(rounds / 'round_1' / 'training_data'))
 
     assert corrections > 1
-    listed = [(episode.meta[META_ROUND], episode.meta[META_RECORD_UID]) for episode in training]
+    listed = [(episode[DAGGER_ROUND], episode[RECORD_UID]) for episode in training]
     assert listed == [(0, first.meta[META_UID])] + [(1, second.meta[META_UID])] * corrections
     for label in _LABELS:
         np.testing.assert_array_equal(list(training[0][label].values()), list(round_0[label].values()))
@@ -458,7 +462,7 @@ def test_the_robolab_config_builds_the_rig_the_tasks_with_a_layout_each_the_expe
         assert np.array_equal(statics.park, dagger.YAM_PARK)
     model = built['model']
     assert model.labels == (
-        *(keys.arm_key(keys.TARGET_EE_POSE, arm) for arm in keys.BIMANUAL_ARMS),
+        *(f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}' for arm in keys.BIMANUAL_ARMS),
         *(keys.arm_channel(keys.TARGET_GRIP, arm) for arm in keys.BIMANUAL_ARMS),
     )
     codec = '@positronic.vendors.lerobot_0_3_3.codecs.ee_bimanual'

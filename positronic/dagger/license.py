@@ -1,9 +1,9 @@
 """The license rule: training data keeps a record only when each source that drove or that a step used has a license
 that the caller allows.
 
-The sources are the names in ``control.source`` and in ``control.uses``. The license of a source is at
-``inference.<name>.license``, from the ``meta()`` of a local source, and at ``inference.<name>.server.license``, from
-the server metadata of a remote source::
+The sources are the names in ``control.source`` and in ``control.uses``. The license of a source is in the metadata
+of the source in the record (``SOURCE_META``): at ``license``, from the ``meta()`` of a local source, and at
+``server.license``, from the server metadata of a remote source::
 
     rule = LicenseRule({'apache-2.0', 'internal'})
     if refused := rule.refused(record):
@@ -12,15 +12,22 @@ the server metadata of a remote source::
 
 from collections.abc import Collection
 
+from positronic.dagger.keys import CONTROL_SOURCE, CONTROL_USES, NO_LICENSE, POLICY, TELEOPERATOR
+from positronic.dagger.takeover import decode_uses
 from positronic.dataset.episode import Episode
-from positronic.policy.keys import CONTROL_SOURCE, CONTROL_USES, LICENSE, NO_LICENSE, SERVER, SOURCES
-from positronic.policy.record import decode_uses
+from positronic.policy.keys import LICENSE, POLICY_META, SERVER
+
+# The record keeps the metadata of each source under its prefix. The metadata of a ``Takeover`` is the metadata of its
+# policy, with the metadata of its helper under ``TELEOPERATOR``.
+SOURCE_META = {POLICY: POLICY_META, TELEOPERATOR: f'{POLICY_META}.{TELEOPERATOR}'}
 
 
-def license_keys(name: str) -> tuple[str, str]:
+def license_keys(name: str) -> tuple[str, ...]:
     """The keys of the license of the source ``name`` in a record: from its ``meta()``, and from its server
-    metadata."""
-    prefix = f'{SOURCES}.{name}.'
+    metadata. A source with no metadata in the record has no keys."""
+    if name not in SOURCE_META:
+        return ()
+    prefix = f'{SOURCE_META[name]}.'
     return prefix + LICENSE, f'{prefix}{SERVER}.{LICENSE}'
 
 

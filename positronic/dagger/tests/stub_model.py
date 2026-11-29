@@ -16,7 +16,7 @@ import numpy as np
 
 from pimm.logging import init_logging
 from positronic import keys
-from positronic.dagger import META_RECORD_UID, META_ROUND
+from positronic.dagger import DAGGER_ROUND, RECORD_UID
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.offboard.server import serve
@@ -52,7 +52,7 @@ def checkpoint_id(listed: list[dict[str, Any]]) -> str:
 @cfn.config()
 def convert(training_data: str, output_dir: str) -> None:
     listed = [
-        {'round': episode.meta[META_ROUND], 'record_uid': episode.meta[META_RECORD_UID]}
+        {'round': episode[DAGGER_ROUND], 'record_uid': episode[RECORD_UID]}
         for episode in LocalDataset(Path(training_data))
     ]
     Path(output_dir).mkdir(parents=True)

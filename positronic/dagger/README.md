@@ -13,9 +13,10 @@ On a real rig, these parts do not change:
   licenses, stay.
 - `RoundZeroPolicy`, the policy of round 0. At each step it commands the joints and the grip of each arm that the rig
   measured at the first step.
-- The harness ([`policy/harness.py`](../policy/harness.py)) with the takeover of the helper
-  ([`policy/takeover.py`](../policy/takeover.py)), and the record with the step number `harness.step`.
-- The DAgger reader, `DaggerDataset` ([`policy/dagger.py`](../policy/dagger.py)). It finds the samples of a step by
+- `Takeover` ([`takeover.py`](takeover.py)), the policy that runs the policy and the helper and gives the rig the
+  commands of one of them. The harness ([`policy/harness.py`](../policy/harness.py)) records the outputs of each step,
+  and the step number `harness.step`.
+- The DAgger reader, `DaggerDataset` ([`reader.py`](reader.py)). It finds the samples of a step by
   `harness.step`. So a rig with a wall clock gives training episodes in the same form as a simulator.
 - `write_training_data` ([`training_data.py`](training_data.py)), `ModelCommands`, and the LeRobot ACT commands of
   `lerobot_act` ([`vendors/lerobot_0_3_3`](../vendors/lerobot_0_3_3/README.md)).
@@ -28,12 +29,12 @@ On a real rig, these parts do not change:
 | [The arm drivers](#the-arm-drivers) | `Embodiment` ([`eval/__init__.py`](../eval/__init__.py)) | Yes |
 | [The gripper drivers](#the-gripper-drivers) | `Embodiment` | Yes |
 | [The camera drivers](#the-camera-drivers) | `Embodiment` | Yes |
-| [The teleop device](#the-teleop-device) | `Teleoperator` ([`policy/teleoperator.py`](../policy/teleoperator.py)), in `Rig.harness` | No |
+| [The teleop device](#the-teleop-device) | `Teleoperator` ([`teleoperator.py`](teleoperator.py)), in `Rig.harness` | No |
 | [The rig operator](#the-rig-operator) | The `scene` prepare handler and the `done` signal of the harness | No |
 | [The tasks](#the-tasks) | `tasks` of `run`, as `Task` ([`eval/__init__.py`](../eval/__init__.py)) | No |
 | [The host of the trainer and of the policy server](#the-host-of-the-trainer-and-of-the-policy-server) | `model` of `run`, as `ModelCommands` ([`rounds.py`](rounds.py)) | Yes, on the host of the round driver |
 | [The `Rig`](#the-rig) | `rig` of `run`, as `Rig` ([`rounds.py`](rounds.py)) | Only for the simulators |
-| [The identities and the licenses](#the-identities-and-the-licenses) | `meta()` of each source, and `inference.<name>` in the record | In part |
+| [The identities and the licenses](#the-identities-and-the-licenses) | `meta()` of each source, and `inference.policy` in the record | In part |
 
 ### The arm drivers
 
@@ -76,8 +77,8 @@ On a real rig, these parts do not change:
 
 ### The teleop device
 
-In simulation, the scripted expert is the helper. On a rig, a person is the teleoperator. The helper gets no ground
-truth on a rig, because a rig has no privileged signals.
+In simulation, the scripted expert is the helper. It reads the ground truth of the simulator on a receiver of its
+own. On a rig, a person is the teleoperator, and the helper gets no ground truth.
 
 - **Where it plugs in.** `Teleoperator(inputs, license)` reads the console on a `pimm.SignalReceiver`. Each message
   holds the commands and the press fields `take_over` and `hand_back`. A press field holds the time of the last press,
@@ -86,8 +87,8 @@ truth on a rig, because a rig has no privileged signals.
 - **The presses.** Take over gives the rig to the teleoperator in the step of the press, and Hand back gives it back to
   the policy. The first step of a run gives the last message of the console, so a press from the episode before is not
   new. While the teleoperator drives, a step with no new message gives the rig the commands of the newest message.
-- **Pose commands.** The harness reads each pose command of the helper in the frame that the rig states. So the device
-  sends each pose at the site `gripper`, not at the flange or the wrist.
+- **Pose commands.** The harness refuses a pose command whose frame no source states. So `Teleoperator` states the
+  frame of each pose of the device in `frames`. The site is the site that the rig states, `gripper`.
 - **The start of control.** At Take over, the rig gets the commands of the message of the press. So the device sends
   commands at the current pose of the rig before the press. `Teleoperator` does not give the observation to the device.
   So the device reads the arm state of the rig itself.
@@ -168,8 +169,8 @@ No `Rig` for a real rig exists.
 ### The identities and the licenses
 
 Each source states its identity and its license in its `meta()`, or a remote source in its server metadata. The harness
-writes the `meta()` of the policy under `inference.policy` and of the helper under `inference.teleoperator`. The
-metadata of a remote server goes under `inference.<name>.server`.
+writes the `meta()` of the `Takeover` under `inference.policy`. That is the `meta()` of the policy, with the `meta()` of
+the helper under `inference.policy.teleoperator`. The metadata of a remote server goes under `inference.policy.server`.
 
 | Source | Identity | License | On a rig |
 |---|---|---|---|
@@ -181,6 +182,6 @@ In simulation, the scripted expert states the license that the config of the rig
 or `license` of `banana_in_bowl_expert`.
 
 `run` takes `training_licenses`, the licenses that allow training. The DAgger reader drops each record in which a
-source that drove or that a step used has a license that is not in that set, a missing license, or no
-`inference.<name>` entry ([`policy/license.py`](../policy/license.py)). `run` stops with an error before the first
-episode when `training_licenses` does not have the license of the round 0 policy, of the model or of the teleoperator.
+source that drove or that a step used has a license that is not in that set, a missing license, or no metadata entry
+([`license.py`](license.py)). `run` stops with an error before the first episode when `training_licenses` does not have
+the license of the round 0 policy, of the model or of the teleoperator.

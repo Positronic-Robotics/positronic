@@ -1,6 +1,6 @@
 """The DAgger reader: the training episodes of the steps that the teleoperator drove in the records of a DAgger round.
 
-``DaggerDataset`` skips each record that the license rule (``positronic.policy.license``) drops, and counts it in
+``DaggerDataset`` skips each record that the license rule (``positronic.dagger.license``) drops, and counts it in
 ``dropped_records``.
 
 The reader finds the samples of each step of a record by the step number on ``harness.step``. The steps are the
@@ -30,13 +30,13 @@ import numpy as np
 
 from pimm import Time
 from positronic import keys
+from positronic.dagger.keys import CONTROL_SOURCE, SHADOW, TELEOPERATOR
+from positronic.dagger.license import LicenseRule
 from positronic.dataset.dataset import Dataset
 from positronic.dataset.episode import META_UID, Episode, EpisodeContainer
 from positronic.dataset.signal import Signal
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WORLD
 from positronic.eval import keys as eval_keys
-from positronic.policy.keys import CONTROL_SOURCE, SHADOW, TELEOPERATOR
-from positronic.policy.license import LicenseRule
 
 _SHADOW_PREFIX = f'{SHADOW}.'
 

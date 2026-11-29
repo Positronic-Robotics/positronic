@@ -1,5 +1,13 @@
-"""The scripted expert of ``lift_cube`` (``positronic.simulator.mujoco.lift_cube``): the helper of a run. It lifts the
-cube with the Franka arm of ``MujocoSim``.
+"""The ``lift_cube`` task of ``MujocoSim`` and its scripted expert. The task is one red cube on the table of
+``franka_table.xml``, and the ``done`` signal ends an episode with success when the cube is ``LIFT_HEIGHT`` above the
+table top. The expert lifts the cube with the Franka arm. It reads the pose of the cube and the finger contact from the
+``gt_state`` signal of ``GroundTruthSim``::
+
+    sim = GroundTruthSim(model_path, loaders, objects={CUBE_NAME: CUBE.body_name})
+    done = LiftCubeDone()
+    world.connect(sim.gt_state, done.gt_state)
+    expert = LiftCubeExpert('internal', world.pair(sim.gt_state))
+    rollout = Rollout(task, Takeover(policy, expert, serializers), writer)
 
 At each step the expert picks its sub-goal from the state: up from the table, above the cube, down to the grasp height,
 close the grip, or up past ``LIFT_HEIGHT`` with the cube in the grip. So it can take over at any pose and grip.
@@ -7,38 +15,54 @@ close the grip, or up past ``LIFT_HEIGHT`` with the cube in the grip. So it can 
 Each element also carries the press fields of a console. With ``takes_over_at_start``, the expert presses Take over at
 its second element and drives to the end of the episode, as in round 0 of DAgger. Else it presses Take over when the
 source that drives leaves its path, drives to its next sub-goal, and presses Hand back. It does not hand back
-before the grip holds the cube, so that a correction before the grasp holds the descent too::
-
-    rollout = Rollout(task, policy, writer, LiftCubeExpert(license='...'))
+before the grip holds the cube, so that a correction before the grasp holds the descent too.
 """
 
+from collections.abc import Iterator, Mapping
 from enum import Enum
 from typing import Any
 
 import numpy as np
+from eval_vocabulary.episode import GT_STATE_OBJECTS, GT_STATE_POSE
 
+import pimm
 from positronic import geom, keys
-from positronic.drivers.roboarm.models import ee_frames_entry
-from positronic.policy.base import Policy, PolicyRun, Runtime, Step
-from positronic.policy.keys import CONTROL, LICENSE, TELEOPERATOR, TYPE
-from positronic.policy.takeover import ControlObservation
-from positronic.simulator.expert import (
+from positronic.dagger.expert import (
     DOWN,
     Command,
     Console,
     apart,
     arm_commands,
-    check_truth,
     frames,
     grip,
     grip_pose,
     object_pose,
+    read_truth,
     touched,
     wrap,
     yaw,
 )
-from positronic.simulator.mujoco.lift_cube import CUBE_HALF, CUBE_NAME, LIFT_HEIGHT, TABLE_TOP
+from positronic.dagger.keys import CONTROL, TELEOPERATOR
+from positronic.dagger.takeover import ControlObservation
+from positronic.drivers.roboarm.models import ee_frames_entry
+from positronic.eval import keys as eval_keys
+from positronic.policy.base import Policy, PolicyRun, Runtime, Step
+from positronic.policy.keys import LICENSE, TYPE
+from positronic.simulator.mujoco.transforms import AddBox
 
+CUBE_NAME = 'cube'
+CUBE_HALF = 0.02  # m, half the edge of the cube
+CUBE = AddBox(
+    name=CUBE_NAME,
+    size=(CUBE_HALF, CUBE_HALF, CUBE_HALF),
+    pos=(0.0, 0.0, CUBE_HALF),
+    rgba=(1.0, 0.0, 0.0, 1.0),
+    freejoint=True,
+)
+TABLE_TOP = 0.3  # m, the height of the table top of ``franka_table.xml``
+LIFT_HEIGHT = 0.04  # m, how far the bottom of the cube must be above the table top for success
+# The key of the pose of the cube in the ``gt_state`` of ``GroundTruthSim``.
+CUBE_POSE = f'.{GT_STATE_OBJECTS}.{CUBE_NAME}.{GT_STATE_POSE}'
 APPROACH_HEIGHT = 0.08  # m, the height of the grip point above the cube centre before the expert goes down
 # m, how far past ``LIFT_HEIGHT`` the expert commands the grip point, so that an arm that sags gets there.
 LIFT_MARGIN = 0.06
@@ -60,6 +84,25 @@ STUCK_NS = 500_000_000  # how long a grip point stays still, short of the comman
 RISE_MARGIN = 0.03
 # The frames of the poses that the expert reads and commands: the frames of the one-arm rig.
 FRAMES = frames(keys.ONE_ARM)
+
+
+class LiftCubeDone(pimm.ControlSystem):
+    """Emit ``done`` with success when the cube gets ``LIFT_HEIGHT`` above the table top. It emits once for each lift,
+    so a cube that stays up after the episode ends does not end the next episode."""
+
+    def __init__(self):
+        self.gt_state = pimm.ControlSystemReceiver[dict](self)
+        self.done = pimm.ControlSystemEmitter[dict](self)
+
+    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
+        lifted = False
+        while not should_stop.value:
+            if (truth := pimm.value_updated(self.gt_state)) is not None:
+                up = float(truth[CUBE_POSE][2]) - CUBE_HALF >= TABLE_TOP + LIFT_HEIGHT
+                if up and not lifted:
+                    self.done.emit({eval_keys.SUCCESS: True})
+                lifted = up
+            yield pimm.Sleep(0.01)
 
 
 class Phase(Enum):
@@ -163,13 +206,17 @@ class LiftCube:
 
 
 class LiftCubeExpert(Policy):
-    """The scripted expert of ``lift_cube``, a helper, which states the license ``license``. ``takes_over_at_start``
-    says that the expert takes over at once and never hands back."""
+    """The scripted expert of ``lift_cube``, a helper, which states the license ``license``. ``truth`` gets the
+    ``gt_state`` signal of the sim. ``takes_over_at_start`` says that the expert takes over at once and never hands
+    back."""
 
     WIRE_NAME = 'mujoco_lift_cube_expert'
 
-    def __init__(self, license: str, *, takes_over_at_start: bool = False):
+    def __init__(
+        self, license: str, truth: pimm.SignalReceiver[Mapping[str, Any]], *, takes_over_at_start: bool = False
+    ):
         self._license = license
+        self._truth = truth
         self._takes_over_at_start = takes_over_at_start
 
     def meta(self) -> dict[str, Any]:
@@ -177,13 +224,13 @@ class LiftCubeExpert(Policy):
 
     def run(self, runtime: Runtime) -> PolicyRun:
         obs = yield
-        check_truth(obs, CUBE_NAME)
         lift = LiftCube(grip_pose(obs), runtime.time_ns)
         console = Console(RANK, self._takes_over_at_start, hand_back_from=Phase.LIFT)
         while True:
             now, control = runtime.time_ns, ControlObservation.model_validate(obs[CONTROL])
+            truth = read_truth(self._truth, CUBE_NAME)
             here = grip_pose(obs)
-            cube, contact = object_pose(obs, CUBE_NAME), touched(obs, CUBE_NAME)
+            cube, contact = object_pose(truth, CUBE_NAME), touched(truth, CUBE_NAME)
             pose, closed = lift.command(here, grip(obs), cube, contact, now, control.source == TELEOPERATOR)
             assert lift.phase is not None, 'a command picks a phase'
             distance = float(np.linalg.norm(lift.goal.translation - here.translation))
