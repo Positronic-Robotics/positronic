@@ -44,7 +44,7 @@ class GroundTruthSim(MujocoSim):
         self._gt_state_period = 1.0 / gt_state_fps
         self._gt_state_due = 0.0
         super().__init__(mujoco_model_path, loaders, suffix=suffix)
-        self.gt_state = pimm.ControlSystemEmitter[dict[str, Any]](self)
+        self.gt_state = pimm.ControlSystemEmitter[Mapping[str, Any]](self)
 
     def _bind_model(self):
         super()._bind_model()

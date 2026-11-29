@@ -32,7 +32,7 @@ from positronic.drivers.roboarm.tests.fakes import make_robot_state
 from positronic.eval import Task
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Policy
+from positronic.policy.base import Commands, Policy
 from positronic.policy.executor import Executor
 from positronic.simulator.robolab import keys as robolab_keys
 
@@ -316,7 +316,7 @@ class _TeleopRig(_NoSignals):
 
     def __init__(self):
         self.takes_over_at_start: list[bool] = []
-        self.elements: list[dict] = []
+        self.elements: list[Commands] = []
 
     @contextmanager
     def harness(self, *, takes_over_at_start: bool):

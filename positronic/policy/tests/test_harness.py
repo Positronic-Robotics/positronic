@@ -2491,7 +2491,8 @@ def test_an_output_that_names_a_signal_of_the_harness_fails_the_step_before_its_
     class Clash(Policy):
         def run(self, runtime):
             yield
-            yield Step({MOTOR: 1}, runtime.time_ns, outputs={name: 1})
+            while True:
+                yield Step({MOTOR: 1}, runtime.time_ns, outputs={name: 1})
 
     h.observation.emit(10)
     answer = h.caller(Rollout(Task('clash', None), Clash(), h.dataset if records else None))

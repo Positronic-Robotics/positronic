@@ -91,7 +91,7 @@ class LiftCubeDone(pimm.ControlSystem):
     so a cube that stays up after the episode ends does not end the next episode."""
 
     def __init__(self):
-        self.gt_state = pimm.ControlSystemReceiver[dict](self)
+        self.gt_state = pimm.ControlSystemReceiver[Mapping[str, Any]](self)
         self.done = pimm.ControlSystemEmitter[dict](self)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:

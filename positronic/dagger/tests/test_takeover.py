@@ -69,12 +69,13 @@ class Source(Policy):
     def run(self, runtime):
         try:
             obs = yield
-            for call in range(10**6):
-                if call == self.returns_at:
-                    return PolicyEnd.COMPLETE
+            call = 0
+            while call != self.returns_at:
                 self.observations.append(obs)
                 element = self.elements[min(call, len(self.elements) - 1)]
                 obs = yield Step(element, runtime.time_ns + self.period_ns, outputs=self.outputs)
+                call += 1
+            return PolicyEnd.COMPLETE
         finally:
             self.closed = True
 
@@ -91,12 +92,15 @@ def _steps(
     policy = policy if isinstance(policy, Source) else Source(policy)
     runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
     run = runtime.start(Takeover(policy, helper, SERIALIZERS))
+    steps = []
     try:
-        steps = [run.send({'position': call}) for call in range(len(helper.elements))]
+        for call in range(len(helper.elements)):
+            step = run.send({'position': call})
+            assert step is not None
+            steps.append(step)
     finally:
         runtime.close()
         run.close()
-    assert all(step is not None for step in steps)
     return steps
 
 
