@@ -69,6 +69,21 @@ That dual structure is also why codecs **compose**. Each codec is a small piece 
 Sequential decoding runs in reverse order. For example, `BinarizeGripInference() | action`
 decodes the model output with `action` first, then thresholds the decoded grip.
 
+### Stateful inference codecs
+
+A codec may keep state between calls in a policy run. Its wire spec contains only the configuration needed to
+construct a fresh instance. Each `RemotePolicy` run builds its own declared stack, and each server session owns
+the corresponding receive state. For example, `EncodeVideo` starts each camera stream with a key frame that a
+fresh H.264 decoder can read.
+
+If decoding a request depends on earlier requests, the codec declares `ordered = True`. The remote policy allows
+one inference call in flight for the whole stack. Place the codec inside the inference schedule so its state
+advances only for observations the schedule sends. The server consumes them in order.
+
+If the connection drops before the first answer, the client can replay the first encoded observation on a fresh
+session with matching settings. That observation must be sufficient to initialize the receiver. After an answer,
+a disconnect reaches the caller. Starting another run starts a fresh stream.
+
 ## Reusable codec catalog
 
 These are the public codec classes exported by this package. Each name links to its implementation.
