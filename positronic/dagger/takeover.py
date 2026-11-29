@@ -172,8 +172,8 @@ class _Control:
     element with no press field keeps the last presses. When both presses are new, the later press wins, and at one
     time Hand back wins. A step with no element repeats the absolute targets of the newest element, and not its
     deltas, which move the arm once. A control value goes in the record when it changes. After a switch, the rig keeps
-    the absolute commands that it got last while the commands of the driver are over the step limit of an arm in
-    ``step_limits``."""
+    the absolute commands that it got last while the newest absolute commands of the driver, or its deltas of the
+    step, are over the step limit of an arm in ``step_limits``."""
 
     def __init__(self, serializers: Mapping[str, Serializer | None], step_limits: Mapping[str | None, StepLimit]):
         self._serializers = serializers
@@ -183,7 +183,7 @@ class _Control:
         self._event: Event | None = None
         self._held: Commands = {}
         self._recorded: dict[str, str] = {}
-        # The newest command of each source on each channel, and the newest absolute command that the rig got
+        # The newest absolute command of each source on each channel, and the newest absolute command that the rig got
         self._targets: dict[Driver, dict[str, Any]] = {Driver.POLICY: {}, Driver.TELEOPERATOR: {}}
         self._sent: dict[str, Any] = {}
         # During a hold, the driver whose commands the rig keeps: from a switch until the commands of the new driver
@@ -254,11 +254,12 @@ class _Control:
         limits = self._step_limits.items()
         return next((line for arm, limit in limits if (line := limit.over_limit(arm, targets, obs, self._sent))), None)
 
-    def _update_hold(self, obs: Mapping[str, Any]) -> None:
-        """End the hold when the newest targets of the driver are within the step limits."""
+    def _update_hold(self, obs: Mapping[str, Any], commands: Commands) -> None:
+        """End the hold when the newest targets of the driver and the deltas in ``commands``, its commands of the step,
+        are within the step limits."""
         if self._holding is None:
             return
-        if (over := self._over_limit(self._targets[self._driver], obs)) is None:
+        if (over := self._over_limit({**self._targets[self._driver], **commands}, obs)) is None:
             logger.info('The commands of the %s pass to the rig', self._driver)
             self._holding = None
         elif not self._hold_logged:
@@ -272,12 +273,12 @@ class _Control:
         the helper and the observation ``obs``. While the helper drives, the outputs hold the commands of the policy as
         its shadow actions."""
         self._check(Driver.POLICY, policy)
-        self._targets[Driver.POLICY].update(policy)
+        self._merge(self._targets[Driver.POLICY], policy)
         if element:
             commands = helper_commands(element)
             self._check(Driver.TELEOPERATOR, commands)
             self._held = {name: value for name, value in commands.items() if not isinstance(value, _DELTAS)}
-            self._targets[Driver.TELEOPERATOR].update(commands)
+            self._merge(self._targets[Driver.TELEOPERATOR], commands)
         else:
             commands = self._held
         outputs: dict[str, Any] = {}
@@ -294,7 +295,8 @@ class _Control:
                 outputs[CONTROL_EVENT] = self._event.encode()
                 self._hold_logged = False
             self._presses = presses
-        self._update_hold(obs)
+        driver_commands = commands if self._driver is Driver.TELEOPERATOR else policy
+        self._update_hold(obs, driver_commands)
         # The source whose commands pass to the rig: during a hold, the driver before the switch.
         source = self._holding or self._driver
         values = {CONTROL_SOURCE: str(source), CONTROL_USES: encode_uses(frozenset({source}))}
@@ -303,7 +305,7 @@ class _Control:
         outputs.update(changed)
         if self._holding is not None:
             return dict(self._sent), outputs | self._shadow(Driver.POLICY, policy)
-        self._merge(self._sent, commands if self._driver is Driver.TELEOPERATOR else policy)
+        self._merge(self._sent, driver_commands)
         match self._driver:
             case Driver.TELEOPERATOR:
                 return commands, outputs | self._shadow(Driver.POLICY, policy)
