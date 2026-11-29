@@ -1406,9 +1406,9 @@ MOVED_REQUEST = {**FRAME_REQUEST, protocol.EE_POSE: MOVED_POSE.as_vector(geom.Ro
 MOVED_REQUEST[protocol.GRIP] = [0.8]
 
 
-def _press(service: TeleopService, **buttons: float) -> None:
+def _press(service: TeleopService, *, stick: float = 0.0, a: float = 0.0, b: float = 0.0) -> None:
     """Press the buttons of the right controller in one sample, and release them in the next."""
-    _take(service, _buttons(**buttons))
+    _take(service, _buttons(stick=stick, a=a, b=b))
     _take(service, _buttons())
 
 
@@ -1464,10 +1464,10 @@ def test_in_a_takeover_trial_b_takes_over_at_the_arm_and_the_stick_hands_back(se
 def test_a_hold_of_b_or_of_the_stick_does_not_end_a_takeover_trial(service, socket_path, connect):
     connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
     connection.frame(FRAME_REQUEST)
-    for button in ('b', 'stick'):
-        _take(service, _buttons(**{button: 1.0}))
+    for held in (_buttons(b=1.0), _buttons(stick=1.0)):
+        _take(service, held)
         time.sleep(HOLD_SEC + 0.05)
-        _take(service, _buttons(**{button: 1.0}))
+        _take(service, held)
         assert END not in connection.frame(FRAME_REQUEST)
         _take(service, _buttons())
     assert service.phase is Phase.RUNNING

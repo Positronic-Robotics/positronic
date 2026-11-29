@@ -289,6 +289,12 @@ def test_an_output_of_the_policy_or_the_helper_that_another_source_also_names_fa
         _steps(Source([_element()]), Source([POLICY_COMMANDS], outputs={CONTROL_SOURCE: 'mine'}))
 
 
+def _send(run, obs: dict[str, Any]) -> Step:
+    step = run.send(obs)
+    assert step is not None
+    return step
+
+
 class _SetsMetadata(Source):
     """A ``Source`` that sets the episode metadata ``metadata`` as it starts, as a remote run does."""
 
@@ -318,13 +324,11 @@ def test_the_episode_metadata_of_the_helper_goes_under_its_name_and_leaves_that_
 
 def _run_frames(policy: dict[str, EEFrame], helper: dict[str, EEFrame]) -> dict[str, Any]:
     """The episode metadata of a ``Takeover`` whose policy and helper state ``policy`` and ``helper`` as they run."""
-    sources = [
-        _SetsMetadata([commands], ee_frames_entry(frames) if frames else {})
-        for commands, frames in ((POLICY_COMMANDS, policy), (_element(), helper))
-    ]
+    policy_source = _SetsMetadata([POLICY_COMMANDS], ee_frames_entry(policy) if policy else {})
+    helper_source = _SetsMetadata([_element()], ee_frames_entry(helper) if helper else {})
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     try:
-        runtime.start(Takeover(*sources, SERIALIZERS)).close()
+        runtime.start(Takeover(policy_source, helper_source, SERIALIZERS)).close()
     finally:
         runtime.close()
     return runtime.metadata_snapshot()
@@ -425,7 +429,7 @@ def test_the_teleoperator_gives_the_elements_of_its_console_and_the_takeover_swi
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     run = runtime.start(Takeover(Source([POLICY_COMMANDS]), Teleoperator(console, 'cc-by-4.0'), SERIALIZERS))
     try:
-        steps = [run.send({}) for _ in console.elements]
+        steps = [_send(run, {}) for _ in console.elements]
     finally:
         runtime.close()
         run.close()
@@ -485,7 +489,7 @@ def test_the_teleop_service_in_a_takeover_session_is_the_console_of_the_teleoper
         run = runtime.start(takeover)
         pressing.join()
         try:
-            assert run.send(obs).commands == {TARGET_GRIP: 1.0}
+            assert _send(run, obs).commands == {TARGET_GRIP: 1.0}
             stated = ee_frames(runtime.metadata_snapshot())
             assert stated and all(frame == EEFrame(site=GRIPPER_SITE) for frame in stated.values())
             assert f'{ROBOT_COMMAND}{POSE_SUFFIX}' in stated
@@ -494,7 +498,7 @@ def test_the_teleop_service_in_a_takeover_session_is_the_console_of_the_teleoper
                 run.send(obs)
             _sample(service, 2)
             deadline = time.monotonic() + 10
-            while CONTROL_EVENT not in (step := run.send(obs)).outputs:
+            while CONTROL_EVENT not in (step := _send(run, obs)).outputs:
                 assert time.monotonic() < deadline, 'the takeover never switched'
                 time.sleep(0.005)
             assert Event.model_validate_json(step.outputs[CONTROL_EVENT]) == TAKE_OVER
