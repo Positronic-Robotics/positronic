@@ -31,6 +31,7 @@ from positronic.dagger.hardware import HardwareRig
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, TABLE_TOP, LiftCubeExpert
 from positronic.dagger.mujoco import MujocoRig
 from positronic.dagger.rounds import MakeTeleoperator, ModelCommands, Rig, run
+from positronic.dagger.takeover import StepLimit
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.drivers.rig_operator import RigOperatorKeys
 from positronic.drivers.roboarm.command import JointPosition
@@ -223,15 +224,22 @@ yam_takeover_console = positronic.cfg.policy.teleop_yam.override(**{'address.que
 
 # The arms wait while the rig operator sets the scene and while the person presses Ready. An idle park would move them
 # then, so the rig parks the arms only when the run ends.
+# The step limit of each arm has the values of the step limit of the yambox rig of positronic-next, which the owner
+# chose for that rig.
 @cfn.config(
     embodiment=positronic.cfg.embodiment.yam_bimanual_yambox.override(park_after_idle_s=None),
     rig_operator=cfn.Config(RigOperatorKeys),
     teleoperator=cfn.Config(Teleoperator, console=yam_takeover_console),
+    step_limit=cfn.Config(StepLimit, joints=0.05, position=0.02, rotation=0.1, grip=0.2),
 )
-def yambox_rig(embodiment: cfn.Config, rig_operator: cfn.Config, teleoperator: Teleoperator) -> Rig:
-    """The ``HardwareRig`` of the yambox rig. It makes ``embodiment`` and ``rig_operator`` in each world. The rig
-    operator uses the keys of ``RigOperatorKeys`` in the terminal of the run."""
-    return HardwareRig(embodiment.instantiate, rig_operator.instantiate, teleoperator)
+def yambox_rig(
+    embodiment: cfn.Config, rig_operator: cfn.Config, teleoperator: Teleoperator, step_limit: StepLimit
+) -> Rig:
+    """The ``HardwareRig`` of the yambox rig, with the step limit ``step_limit`` on each arm. It makes ``embodiment``
+    and ``rig_operator`` in each world. The rig operator uses the keys of ``RigOperatorKeys`` in the terminal of the
+    run."""
+    limits: dict[str | None, StepLimit] = dict.fromkeys(keys.BIMANUAL_ARMS, step_limit)
+    return HardwareRig(embodiment.instantiate, rig_operator.instantiate, teleoperator, limits)
 
 
 @cfn.config(timeout_sec=60.0)

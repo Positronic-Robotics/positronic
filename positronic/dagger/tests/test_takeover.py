@@ -14,6 +14,7 @@ from positronic_wire.wire import SESSION_PATH, UnixSocketAddress
 from positronic.dagger.keys import (
     CONTROL,
     CONTROL_EVENT,
+    CONTROL_GRIP,
     CONTROL_SOURCE,
     CONTROL_USES,
     HELPER_HAND_BACK,
@@ -22,17 +23,28 @@ from positronic.dagger.keys import (
     SHADOW,
     TELEOPERATOR,
 )
-from positronic.dagger.takeover import Event, EventKind, Takeover, decode_uses, encode_uses, helper_commands
+from positronic.dagger.takeover import Event, EventKind, StepLimit, Takeover, decode_uses, encode_uses, helper_commands
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.roboarm.command import CartesianPosition, JointDelta
+from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointDelta, JointPosition
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.drivers.webxr import RIGHT, ControllerButtons
 from positronic.eval import InferenceCharge
 from positronic.geom import Rotation, Transform3D
-from positronic.keys import EE_POSE, GRIP, POSE_SUFFIX, ROBOT_COMMAND, TARGET_EE_POSE, TARGET_GRIP, TASK
+from positronic.keys import (
+    EE_POSE,
+    EE_POSE_SUFFIX,
+    GRIP,
+    JOINTS_SUFFIX,
+    POSE_SUFFIX,
+    ROBOT_COMMAND,
+    ROBOT_STATE,
+    TARGET_EE_POSE,
+    TARGET_GRIP,
+    TASK,
+)
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.executor import Executor
@@ -503,7 +515,172 @@ def test_the_teleop_service_in_a_takeover_session_is_the_console_of_the_teleoper
                 time.sleep(0.005)
             assert Event.model_validate_json(step.outputs[CONTROL_EVENT]) == TAKE_OVER
             np.testing.assert_allclose(step.commands[ROBOT_COMMAND].pose.translation, arm.translation, atol=1e-6)
-            assert step.commands[TARGET_GRIP] == 0.0
+            # The teleoperator keeps the grip that the policy commanded, not the grip that the rig measures
+            assert step.commands[TARGET_GRIP] == 1.0
         finally:
             run.close()
             runtime.close()
+
+
+LIMIT = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
+LIMITED_SERIALIZERS = {ROBOT_COMMAND: Serializers.robot_command, TARGET_GRIP: None}
+_Q = f'{ROBOT_STATE}{JOINTS_SUFFIX}'
+_POSE = f'{ROBOT_STATE}{EE_POSE_SUFFIX}'
+
+
+def _joints(*positions: float) -> JointPosition:
+    return JointPosition(positions=np.array(positions))
+
+
+def _held_steps(
+    policy: dict[str, Any] | Sequence[dict[str, Any]],
+    helper: Sequence[dict[str, Any]],
+    observations: Sequence[dict[str, Any]],
+) -> list[Step]:
+    """The steps of a ``Takeover`` with the step limit ``LIMIT`` on the one arm, one for each element of the helper,
+    each with the observation of the same index. ``policy`` gives the commands of each step of the policy, and its
+    last ones after them."""
+    source = Source([policy] if isinstance(policy, dict) else policy)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    run = runtime.start(Takeover(source, Source(helper), LIMITED_SERIALIZERS, {None: LIMIT}))
+    try:
+        return [_send(run, obs) for obs in observations]
+    finally:
+        runtime.close()
+        run.close()
+
+
+def _commanded(steps: list[Step]) -> list[np.ndarray]:
+    return [np.asarray(step.commands[ROBOT_COMMAND].positions) for step in steps]
+
+
+def test_after_hand_back_the_rig_keeps_the_last_commands_until_the_policy_is_within_the_step_limit_of_the_arm():
+    teleop = _joints(1.0, 1.0)
+    helper = [
+        _element(robot_command=teleop),
+        _element(3, robot_command=teleop),
+        {},
+        _element(3, 5, robot_command=teleop),
+    ]
+    helper += [{}, {}]
+    at_teleop, near_policy = {_Q: [1.0, 1.0]}, {_Q: [0.03, 0.0]}
+    observations = [{_Q: [0.0, 0.0]}, at_teleop, at_teleop, at_teleop, at_teleop, near_policy]
+    steps = _held_steps({ROBOT_COMMAND: _joints(0.0, 0.0)}, helper, observations)
+
+    np.testing.assert_allclose(_commanded(steps), [[0, 0], [1, 1], [1, 1], [1, 1], [1, 1], [0, 0]])
+    assert _events(steps)[3] == HAND_BACK
+    # The source of the record is the source whose commands pass to the rig
+    assert _sources(steps) == [POLICY, TELEOPERATOR, None, None, None, POLICY]
+
+
+def test_a_take_over_at_the_measured_state_of_the_arm_passes_at_once_with_no_hold():
+    helper = [_element(robot_command=_joints(0.5, 0.5)), _element(3, robot_command=_joints(0.5, 0.5), target_grip=0.1)]
+    observations = [{_Q: [0.5, 0.5], GRIP: 0.0}] * 2
+    steps = _held_steps({ROBOT_COMMAND: _joints(0.0, 0.0), TARGET_GRIP: 0.0}, helper, observations)
+    np.testing.assert_allclose(_commanded(steps)[1], [0.5, 0.5])
+    assert _sources(steps) == [POLICY, TELEOPERATOR]
+
+
+def test_a_grip_over_the_step_limit_holds_the_rig_after_a_switch():
+    helper = [_element(robot_command=_joints(0.0, 0.0)), _element(3, robot_command=_joints(0.0, 0.0), target_grip=1.0)]
+    observations = [{_Q: [0.0, 0.0], GRIP: 0.0}] * 2
+    steps = _held_steps({ROBOT_COMMAND: _joints(0.0, 0.0), TARGET_GRIP: 0.0}, helper, observations)
+    assert steps[1].commands[TARGET_GRIP] == 0.0
+    assert _sources(steps) == [POLICY, None]
+
+
+@pytest.mark.parametrize(
+    ('measured', 'passes'),
+    [
+        (Transform3D(np.array([0.41, 0.0, 0.3])), True),
+        (Transform3D(np.array([0.45, 0.0, 0.3])), False),
+        (Transform3D(np.array([0.4, 0.0, 0.3]), Rotation.from_euler([0.0, 0.0, 0.2])), False),
+    ],
+    ids=['within', 'too-far', 'turned-too-far'],
+)
+def test_a_pose_command_passes_after_a_switch_only_within_the_position_and_the_rotation_limits(measured, passes):
+    target = CartesianPosition(pose=Transform3D(np.array([0.4, 0.0, 0.3])))
+    helper = [_element(robot_command=target), _element(3, robot_command=target)]
+    observations = [{_POSE: measured.as_vector(Rotation.Representation.QUAT)}] * 2
+    steps = _held_steps({ROBOT_COMMAND: _joints(0.0, 0.0)}, helper, observations)
+    assert isinstance(steps[1].commands[ROBOT_COMMAND], CartesianPosition) is passes
+
+
+@pytest.mark.parametrize('limit', [0.0, -0.1, float('nan'), float('inf')])
+def test_a_step_limit_that_is_not_finite_and_positive_is_refused(limit):
+    with pytest.raises(ValueError, match='joints'):
+        StepLimit(joints=limit, position=0.02, rotation=0.1, grip=0.2)
+
+
+def test_the_helper_gets_the_grip_that_the_rig_got_last_or_the_measured_grip_before_the_first_command():
+    helper = Source([_element(robot_command=_joints(0.0, 0.0))])
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    run = runtime.start(Takeover(Source([{TARGET_GRIP: 0.7}]), helper, LIMITED_SERIALIZERS))
+    try:
+        _send(run, {GRIP: 0.1})
+        _send(run, {GRIP: 0.1})
+    finally:
+        runtime.close()
+        run.close()
+    assert [obs[CONTROL_GRIP] for obs in helper.observations] == [0.1, 0.7]
+
+
+def test_a_policy_step_with_no_command_keeps_the_hold_while_the_newest_target_of_the_policy_is_over_the_limit():
+    teleop = _joints(1.0, 1.0)
+    helper = [_element(robot_command=teleop), _element(3, robot_command=teleop), _element(3, 5, robot_command=teleop)]
+    helper += [{}, {}]
+    at_teleop, near_policy = {_Q: [1.0, 1.0]}, {_Q: [0.03, 0.0]}
+    # After its first step the policy gives no command, as a trajectory player does between waypoints
+    steps = _held_steps([{ROBOT_COMMAND: _joints(0.0, 0.0)}, {}], helper, [at_teleop] * 4 + [near_policy])
+    np.testing.assert_allclose(_commanded(steps[:4]), [[0, 0], [1, 1], [1, 1], [1, 1]])
+    assert ROBOT_COMMAND not in steps[4].commands
+    assert _sources(steps) == [POLICY, TELEOPERATOR, None, None, POLICY]
+
+
+def test_a_take_over_that_keeps_the_grip_that_the_rig_got_last_passes_when_an_object_holds_the_gripper_open():
+    joints = _joints(0.0, 0.0)
+    helper = [_element(robot_command=joints), _element(3, robot_command=joints, target_grip=1.0)]
+    observations = [{_Q: [0.0, 0.0], GRIP: 0.6}] * 2
+    steps = _held_steps({ROBOT_COMMAND: joints, TARGET_GRIP: 1.0}, helper, observations)
+    assert _sources(steps) == [POLICY, TELEOPERATOR]
+    assert steps[1].commands[TARGET_GRIP] == 1.0
+
+
+def test_the_helper_gets_the_grip_that_the_rig_got_last_after_a_policy_step_with_no_grip_command():
+    helper = Source([_element(robot_command=_joints(0.0, 0.0))])
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    run = runtime.start(Takeover(Source([{TARGET_GRIP: 0.7}, {}]), helper, LIMITED_SERIALIZERS))
+    try:
+        for _ in range(3):
+            _send(run, {GRIP: 0.1})
+    finally:
+        runtime.close()
+        run.close()
+    assert [obs[CONTROL_GRIP] for obs in helper.observations] == [0.1, 0.7, 0.7]
+
+
+@pytest.mark.parametrize(
+    ('delta', 'passes'),
+    [(JointDelta(velocities=np.array([0.01, 0.0])), True), (JointDelta(velocities=np.array([1.0, 0.0])), False)],
+    ids=['small', 'large'],
+)
+def test_a_delta_command_after_a_switch_passes_only_when_its_size_is_within_the_step_limit(delta, passes):
+    teleop = _joints(1.0, 1.0)
+    helper = [_element(robot_command=teleop), _element(3, robot_command=teleop), _element(3, 5, robot_command=teleop)]
+    steps = _held_steps({ROBOT_COMMAND: delta}, helper, [{_Q: [1.0, 1.0]}] * 3)
+    assert isinstance(steps[2].commands[ROBOT_COMMAND], JointDelta) is passes
+    assert _sources(steps) == [POLICY, TELEOPERATOR, POLICY if passes else None]
+
+
+def test_a_pose_delta_in_a_frame_of_its_own_is_checked_by_the_move_of_the_arm_that_it_gives():
+    # The frame is 0.1 m from the control point, so its small turn moves the control point about 0.028 m
+    delta = CartesianDelta(
+        delta=Transform3D(np.array([0.0, -0.019, 0.0]), Rotation.from_euler([0.0, 0.0, 0.09])),
+        frame=Transform3D(np.array([0.1, 0.0, 0.0])),
+    )
+    teleop = CartesianPosition(pose=Transform3D.identity)
+    helper = [_element(robot_command=teleop), _element(3, robot_command=teleop), _element(3, 5, robot_command=teleop)]
+    observations = [{_POSE: Transform3D.identity.as_vector(Rotation.Representation.QUAT)}] * 3
+    steps = _held_steps({ROBOT_COMMAND: delta}, helper, observations)
+    assert isinstance(steps[2].commands[ROBOT_COMMAND], CartesianPosition)
+    assert _sources(steps) == [POLICY, TELEOPERATOR, None]

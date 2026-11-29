@@ -51,7 +51,7 @@ from pimm.world import SystemClock
 from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
-from positronic.dagger.keys import HELPER_HAND_BACK, HELPER_TAKE_OVER
+from positronic.dagger.keys import CONTROL_GRIP, HELPER_HAND_BACK, HELPER_TAKE_OVER
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.drivers import webxr
 from positronic.drivers.roboarm.ik import ee_frames
@@ -1531,14 +1531,20 @@ def test_control_that_goes_off_and_on_in_one_frame_holds_the_grip_until_the_trig
     connection.close()
 
 
-def test_a_run_of_a_takeover_session_gives_the_press_fields_as_commands(service, socket_path, runtime):
+def test_a_run_of_a_takeover_session_gives_the_press_fields_as_commands_and_holds_the_grip_that_the_rig_got(
+    service, socket_path, runtime
+):
+    # The rig measures an open grip, and got a closed grip last
+    obs = {**OBS, CONTROL_GRIP: 0.9}
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path, takeover=True)
-        first = _drive_until(run, _is_move)
+        first = _drive_until(run, _is_move, obs=obs)
         assert (first.commands[HELPER_TAKE_OVER], first.commands[HELPER_HAND_BACK]) == (None, None)
+        assert first.commands[keys.TARGET_GRIP] == pytest.approx(0.9)
         headset.press(b=1.0)
-        taken = _drive_until(run, lambda step: step.commands.get(HELPER_TAKE_OVER) is not None)
+        taken = _drive_until(run, lambda step: step.commands.get(HELPER_TAKE_OVER) is not None, obs=obs)
         assert taken.commands[HELPER_HAND_BACK] is None
+        assert taken.commands[keys.TARGET_GRIP] == pytest.approx(0.9)
         run.close()
         _until_cleared(service)
 

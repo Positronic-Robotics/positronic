@@ -181,7 +181,7 @@ def test_round_0_on_a_hardware_rig_records_a_takeover_through_the_teleop_service
     tmp_path, teleop
 ):
     service, teleoperator = teleop
-    rig = HardwareRig(_embodiment, _RigOperator, teleoperator)
+    rig = HardwareRig(_embodiment, _RigOperator, teleoperator, {})
     task = Task('lift the cube', 4.0, prepare_args={eval_keys.SCENE: 'Put the cube on the table.'})
     output = tmp_path / 'rounds'
 
@@ -211,7 +211,7 @@ def test_a_hardware_rig_refuses_a_simulated_embodiment():
     def simulated() -> Embodiment:
         return Embodiment('sim', {}, {}, {}, {}, None, simulated=True)
 
-    rig = HardwareRig(simulated, _RigOperator, Teleoperator(RoundZeroPolicy('test', ()), 'test'))
+    rig = HardwareRig(simulated, _RigOperator, Teleoperator(RoundZeroPolicy('test', ()), 'test'), {})
     with pytest.raises(ValueError, match='the embodiment is simulated'), rig.harness(takes_over_at_start=True):
         pass
 
