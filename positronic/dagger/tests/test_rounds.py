@@ -20,6 +20,7 @@ from positronic.dagger import DAGGER_ROUND, RECORD_UID
 from positronic.dagger import keys as dagger_keys
 from positronic.dagger.banana_in_bowl import BananaInBowlExpert, layout
 from positronic.dagger.env_server import EnvServerRig
+from positronic.dagger.expert import CommandTuning
 from positronic.dagger.rounds import ModelCommands, Rig, RoundZeroPolicy, run
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.dagger.tests import stub_model
@@ -368,7 +369,7 @@ def rounds(tmp_path_factory) -> Path:
     """Two DAgger rounds of one ``lift_cube`` episode each, on the Franka of ``MujocoSim`` with no cameras, with the
     stub model, from the config ``mujoco_lift_cube``. The folder of the rounds."""
     output = tmp_path_factory.mktemp('dagger') / 'rounds'
-    overrides = {'rig.license': 'test', 'rig.cameras': None, 'tasks.timeout_sec': 6.0}
+    overrides = {'rig.teleoperator.license': 'test', 'rig.cameras': None, 'tasks.timeout_sec': 6.0}
     dagger.mujoco_lift_cube.override(
         model=_STUB_MODEL,
         rounds=2,
@@ -460,6 +461,7 @@ def test_the_robolab_config_builds_the_rig_the_tasks_with_a_layout_each_the_expe
     for statics in teleoperator.arms.values():
         assert (statics.reach, statics.rest_yaw, statics.wrist_turn) == (0.48, np.pi / 2, np.radians(100.0))
         assert np.array_equal(statics.park, dagger.YAM_PARK)
+        assert statics.command == CommandTuning()
     model = built['model']
     assert model.labels == (
         *(f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}' for arm in keys.BIMANUAL_ARMS),

@@ -28,8 +28,10 @@ from eval_vocabulary.episode import GT_STATE_OBJECTS, GT_STATE_POSE
 import pimm
 from positronic import geom, keys
 from positronic.dagger.expert import (
+    COMMAND_TUNING,
     DOWN,
     Command,
+    CommandTuning,
     Console,
     apart,
     arm_commands,
@@ -64,8 +66,6 @@ LIFT_HEIGHT = 0.04  # m, how far the bottom of the cube must be above the table 
 # The key of the pose of the cube in the ``gt_state`` of ``GroundTruthSim``.
 CUBE_POSE = f'.{GT_STATE_OBJECTS}.{CUBE_NAME}.{GT_STATE_POSE}'
 APPROACH_HEIGHT = 0.08  # m, the height of the grip point above the cube centre before the expert goes down
-# m, how far past ``LIFT_HEIGHT`` the expert commands the grip point, so that an arm that sags gets there.
-LIFT_MARGIN = 0.06
 PERIOD_NS = 20_000_000  # the time between two steps of the expert
 # How long the grip closes, from the first observed grip past ``OPEN``, before the expert checks that it holds the cube.
 CLOSE_NS = 600_000_000
@@ -79,9 +79,6 @@ HELD_GRIP = (0.15, 0.9)  # the observed grip of a grip that closes on a cube and
 STILL_M = 0.003  # m, the largest move of a grip point that stays still
 STILL_RAD = 0.03  # rad, the largest turn of a grip point that stays still
 STUCK_NS = 500_000_000  # how long a grip point stays still, short of the commanded pose, before the expert turns it
-# m, how far past the approach height ``RISE`` goes, so that an arm that sags gets to it. An arm in ``ABOVE`` that sags
-# by more than this goes back to ``RISE``.
-RISE_MARGIN = 0.03
 # The frames of the poses that the expert reads and commands: the frames of the one-arm rig.
 FRAMES = frames(keys.ONE_ARM)
 
@@ -133,14 +130,21 @@ class LiftCube:
     The grasp points down with x along a face of the cube. Of the four such rotations, it takes the one nearest the
     last that it took. When the arm stops short of the commanded pose for ``STUCK_NS``, the IK of the sim finds no
     solution there, most often for a joint at its limit. Then it takes the next rotation the other way.
+
+    So that an arm that sags gets to each height, ``RISE`` goes ``rise_margin`` past the approach height, and ``LIFT``
+    goes ``lift_margin`` past ``LIFT_HEIGHT``. An arm in ``ABOVE`` that sags by more than ``rise_margin`` goes back to
+    ``RISE``.
     """
 
-    def __init__(self, start: geom.Transform3D, now_ns: int):
+    def __init__(
+        self, start: geom.Transform3D, now_ns: int, *, rise_margin: float, lift_margin: float, command: CommandTuning
+    ):
         """``start`` is the pose of the grip point."""
         self.phase: Phase | None = None
         self.goal = start  # the pose of the sub-goal of the phase
-        self._lift_z = TABLE_TOP + CUBE_HALF + LIFT_HEIGHT + LIFT_MARGIN
-        self._command = Command(start, now_ns)
+        self._rise_margin = rise_margin
+        self._lift_z = TABLE_TOP + CUBE_HALF + LIFT_HEIGHT + lift_margin
+        self._command = Command(start, now_ns, command)
         # The time at which the observed grip first got past ``OPEN`` in ``CLOSE``, or ``None``.
         self._closing_ns: int | None = None
         self._yaw = yaw(start.rotation)  # the yaw of the grasp
@@ -167,14 +171,14 @@ class LiftCube:
                 return Phase.CLOSE
             if 0.0 < offset[2] <= APPROACH_HEIGHT + REACH_M:
                 return Phase.DOWN
-        if offset[2] < APPROACH_HEIGHT - (RISE_MARGIN if self.phase == Phase.ABOVE else REACH_M):
+        if offset[2] < APPROACH_HEIGHT - (self._rise_margin if self.phase == Phase.ABOVE else REACH_M):
             return Phase.RISE
         return Phase.ABOVE
 
     def _goal(self, cube: np.ndarray) -> geom.Transform3D:
         centre, here = cube[:3], self._command.pose
         if self.phase == Phase.RISE:
-            height = centre[2] + APPROACH_HEIGHT + RISE_MARGIN
+            height = centre[2] + APPROACH_HEIGHT + self._rise_margin
             return geom.Transform3D(np.append(here.translation[:2], height), self._grasp(cube[3:]))
         if self.phase == Phase.LIFT:
             return geom.Transform3D(np.append(here.translation[:2], self._lift_z), here.rotation)
@@ -208,23 +212,39 @@ class LiftCube:
 class LiftCubeExpert(Policy):
     """The scripted expert of ``lift_cube``, a helper, which states the license ``license``. ``truth`` gets the
     ``gt_state`` signal of the sim. ``takes_over_at_start`` says that the expert takes over at once and never hands
-    back."""
+    back. ``rise_margin``, ``lift_margin`` and ``command`` tune the motion of the arm, as ``LiftCube`` says."""
 
     WIRE_NAME = 'mujoco_lift_cube_expert'
 
     def __init__(
-        self, license: str, truth: pimm.SignalReceiver[Mapping[str, Any]], *, takes_over_at_start: bool = False
+        self,
+        license: str,
+        truth: pimm.SignalReceiver[Mapping[str, Any]],
+        *,
+        takes_over_at_start: bool = False,
+        rise_margin: float = 0.03,
+        lift_margin: float = 0.06,
+        command: CommandTuning = COMMAND_TUNING,
     ):
         self._license = license
         self._truth = truth
         self._takes_over_at_start = takes_over_at_start
+        self._rise_margin = rise_margin
+        self._lift_margin = lift_margin
+        self._command = command
 
     def meta(self) -> dict[str, Any]:
         return {TYPE: self.WIRE_NAME, LICENSE: self._license, **ee_frames_entry(FRAMES)}
 
     def run(self, runtime: Runtime) -> PolicyRun:
         obs = yield
-        lift = LiftCube(grip_pose(obs), runtime.time_ns)
+        lift = LiftCube(
+            grip_pose(obs),
+            runtime.time_ns,
+            rise_margin=self._rise_margin,
+            lift_margin=self._lift_margin,
+            command=self._command,
+        )
         console = Console(RANK, self._takes_over_at_start, hand_back_from=Phase.LIFT)
         while True:
             now, control = runtime.time_ns, ControlObservation.model_validate(obs[CONTROL])

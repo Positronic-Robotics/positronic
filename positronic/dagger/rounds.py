@@ -23,7 +23,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import configuronic as cfn
 import numpy as np
@@ -112,6 +112,13 @@ class Rig(ABC):
         """Run the harness of the rig for the context. The value is a pair: a function that runs one rollout and returns
         its answer, and the teleoperator. ``takes_over_at_start`` is true in round 0, where the teleoperator takes over
         at the start of each episode."""
+
+
+class MakeTeleoperator(Protocol):
+    """Makes the scripted expert of a simulated rig, which reads the ground truth of the sim through ``truth``. With
+    ``takes_over_at_start``, the expert takes over at the start of each episode."""
+
+    def __call__(self, truth: pimm.SignalReceiver[Mapping[str, Any]], *, takes_over_at_start: bool) -> Policy: ...
 
 
 @contextmanager

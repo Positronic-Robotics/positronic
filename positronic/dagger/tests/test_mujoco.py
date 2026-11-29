@@ -1,3 +1,5 @@
+from functools import partial
+
 import numpy as np
 import pytest
 from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_SIGNAL
@@ -58,7 +60,7 @@ def _collect(tmp_path, rig: MujocoRig, policy: Policy, *, takes_over_at_start: b
 
 @pytest.fixture(scope='module')
 def rig() -> MujocoRig:
-    return MujocoRig(MODEL, lift_cube_loaders.instantiate(), 'test')
+    return MujocoRig(MODEL, lift_cube_loaders.instantiate(), teleoperator=partial(LiftCubeExpert, 'test'))
 
 
 def test_the_rig_has_the_observations_and_the_commands_of_the_mujoco_franka(rig):

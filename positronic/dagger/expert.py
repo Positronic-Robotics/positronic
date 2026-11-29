@@ -9,7 +9,7 @@ rig whose channels carry no arm name.
 """
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Generic, TypeVar
 
@@ -24,10 +24,6 @@ from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.policy.base import Commands, Obs
 
-SPEED = 0.15  # m/s, the largest speed of the commanded pose
-TURN_SPEED = 1.5  # rad/s, the largest turn speed of the commanded pose
-TRACK_M = 0.05  # the largest distance of the commanded pose from the grip point before it goes back to the grip point
-TRACK_RAD = 0.3  # the largest angle of the commanded pose from the grip point before it goes back to the grip point
 # A source that drives leaves the path of the expert when its grip point gets this far past its nearest distance to the
 # sub-goal, or when it gets no ``PROGRESS_M`` nearer for ``STALL_NS``.
 LEAVE_M = 0.04
@@ -42,6 +38,20 @@ AT_GRIPPER_SITE = geom.Transform3D()
 
 
 @dataclass(frozen=True)
+class CommandTuning:
+    """How the commanded pose of a grip point moves toward a goal, and how far it can get from the grip point."""
+
+    speed: float = 0.15  # m/s, the largest speed of the commanded pose
+    turn_speed: float = 1.5  # rad/s, the largest turn speed of the commanded pose
+    track_m: float = 0.05  # the largest distance of the commanded pose from the grip point before it goes back there
+    track_rad: float = 0.3  # the largest angle of the commanded pose from the grip point before it goes back there
+
+
+# The tuning of the commanded pose of an expert that gets none.
+COMMAND_TUNING = CommandTuning()
+
+
+@dataclass(frozen=True)
 class ArmStatics:
     """What an expert knows of an arm that its observation does not give."""
 
@@ -50,6 +60,7 @@ class ArmStatics:
     # Where the expert moves the grip point to get the arm out of the way, measured from the mount. The grip point
     # points down there, so the IK must reach it with the grip down.
     park: np.ndarray
+    command: CommandTuning = field(default=COMMAND_TUNING, kw_only=True)  # how the commanded pose of the arm moves
 
 
 def yaw(rotation: geom.Rotation) -> float:
@@ -82,10 +93,11 @@ def toward(pose: geom.Transform3D, goal: geom.Transform3D, step_m: float, step_r
 
 
 class Command:
-    """The commanded pose of a grip point. It moves toward a goal at ``SPEED`` and ``TURN_SPEED``, and goes back to the
-    grip point when the arm does not follow it."""
+    """The commanded pose of a grip point. It moves toward a goal as ``tuning`` says, and goes back to the grip point
+    when the arm does not follow it."""
 
-    def __init__(self, start: geom.Transform3D, now_ns: int):
+    def __init__(self, start: geom.Transform3D, now_ns: int, tuning: CommandTuning):
+        self._tuning = tuning
         self.restart(start, now_ns)
 
     def restart(self, pose: geom.Transform3D, now_ns: int) -> None:
@@ -95,13 +107,13 @@ class Command:
 
     def follow(self, pose: geom.Transform3D) -> None:
         """Go back to ``pose``, the pose of the grip point, if the commanded pose is too far from it."""
-        if apart(pose, self.pose, TRACK_M, TRACK_RAD):
+        if apart(pose, self.pose, self._tuning.track_m, self._tuning.track_rad):
             self.pose = pose
 
     def advance(self, goal: geom.Transform3D, now_ns: int) -> geom.Transform3D:
         seconds, self._time_ns = (now_ns - self._time_ns) / 1e9, now_ns
         if seconds > 0:
-            self.pose = toward(self.pose, goal, SPEED * seconds, TURN_SPEED * seconds)
+            self.pose = toward(self.pose, goal, self._tuning.speed * seconds, self._tuning.turn_speed * seconds)
         return self.pose
 
 
@@ -111,7 +123,7 @@ class IdleArm:
 
     def __init__(self, arm: str | None, statics: ArmStatics, obs: Obs, now_ns: int):
         self._arm, self._statics = arm, statics
-        self._command = Command(grip_pose(obs, arm, statics.grip_point), now_ns)
+        self._command = Command(grip_pose(obs, arm, statics.grip_point), now_ns, statics.command)
 
     def commands(self, obs: Obs, now_ns: int, drives: bool) -> dict[str, Any]:
         """The commands of the arm at ``now_ns``. While the expert does not drive, the commanded pose stays at the grip

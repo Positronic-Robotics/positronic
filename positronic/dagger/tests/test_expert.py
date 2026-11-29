@@ -1,6 +1,9 @@
 from enum import Enum
 
-from positronic.dagger.expert import LEAVE_M, Console
+import numpy as np
+
+from positronic import geom
+from positronic.dagger.expert import LEAVE_M, Command, CommandTuning, Console
 from positronic.dagger.keys import HELPER_HAND_BACK, HELPER_TAKE_OVER, POLICY, TELEOPERATOR
 from positronic.dagger.takeover import ControlObservation
 
@@ -58,3 +61,14 @@ def test_an_expert_that_takes_over_before_the_hand_back_phase_drives_past_its_ne
     next_phase = console.element(EXPERT, _Phase.NEAR, 0.1, COMMANDS, 40)
     held = console.element(EXPERT, _Phase.HELD, 0.1, COMMANDS, 50)
     assert [_presses(element) for element in (taken, next_phase, held)] == [(30, None), (30, None), (30, 50)]
+
+
+def test_a_command_moves_at_the_speed_of_its_tuning_and_goes_back_to_a_grip_point_past_its_track_distance():
+    command = Command(geom.Transform3D(), 0, CommandTuning(speed=0.2, turn_speed=1.0, track_m=0.1, track_rad=0.5))
+
+    moved = command.advance(geom.Transform3D(np.array([1.0, 0.0, 0.0])), 500_000_000)
+    np.testing.assert_allclose(moved.translation, [0.1, 0.0, 0.0])
+    command.follow(geom.Transform3D(np.array([0.05, 0.0, 0.0])))
+    np.testing.assert_allclose(command.pose.translation, [0.1, 0.0, 0.0])
+    command.follow(geom.Transform3D(np.array([0.1, 0.0, -0.11])))
+    np.testing.assert_allclose(command.pose.translation, [0.1, 0.0, -0.11])

@@ -12,8 +12,8 @@ from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_OBJECTS, 
 import pimm
 from positronic import wire
 from positronic.cfg.embodiment import mujoco_franka
-from positronic.dagger.lift_cube import CUBE, CUBE_NAME, LiftCubeDone, LiftCubeExpert
-from positronic.dagger.rounds import Rig, run_harness
+from positronic.dagger.lift_cube import CUBE, CUBE_NAME, LiftCubeDone
+from positronic.dagger.rounds import MakeTeleoperator, Rig, run_harness
 from positronic.dataset.serializers import Serializer
 from positronic.eval import Embodiment
 from positronic.policy.base import Policy
@@ -83,20 +83,20 @@ class GroundTruthSim(MujocoSim):
 class MujocoRig(Rig):
     """``GroundTruthSim`` of the model ``mujoco_model_path`` with the scene of ``loaders``, on a virtual clock, for each
     Collect step. The embodiment has the cameras ``cameras``: the name of each observation, and the camera of the
-    model that gives it. The teleoperator is ``LiftCubeExpert`` with the license ``license``, which reads the ground
-    truth of the cube. An episode ends with success when the cube is up."""
+    model that gives it. ``teleoperator`` makes the teleoperator of each Collect step, such as ``LiftCubeExpert``, which
+    reads the ground truth of the cube. An episode ends with success when the cube is up."""
 
     def __init__(
         self,
         mujoco_model_path: str,
         loaders: Sequence[MujocoSceneTransform],
-        license: str,
         *,
+        teleoperator: MakeTeleoperator,
         cameras: Mapping[str, str] | None = None,
     ):
         self._model_path = mujoco_model_path
         self._loaders = tuple(loaders)
-        self._license = license
+        self._teleoperator = teleoperator
         self._cameras = dict(cameras or {})
 
     def _sim(self) -> GroundTruthSim:
@@ -125,6 +125,6 @@ class MujocoRig(Rig):
             harness = Harness(embodiment)
             world.connect(sim.gt_state, done.gt_state)
             wire.wire_embodiment(world, harness, embodiment, privileged={GT_STATE_SIGNAL: sim.gt_state}, done=done.done)
-            expert = LiftCubeExpert(self._license, world.pair(sim.gt_state), takes_over_at_start=takes_over_at_start)
+            teleoperator = self._teleoperator(world.pair(sim.gt_state), takes_over_at_start=takes_over_at_start)
             with run_harness(world, harness, [done, *embodiment.control_systems]) as perform:
-                yield perform, expert
+                yield perform, teleoperator
