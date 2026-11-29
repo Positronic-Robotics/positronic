@@ -104,6 +104,14 @@ def _franka() -> list[types.ModuleType]:
         def __str__(self) -> str:
             return 'Desk is in Programming mode, so it refuses FCI.'
 
+    class JointRecoveryRequired(RuntimeError):
+        def __init__(self, joints: dict[str, tuple[int, ...]]):
+            super().__init__(joints)
+            self.joints = joints
+
+        def __str__(self) -> str:
+            return f'Desk demands a recovery at the robot: {self.joints}'
+
     vendor = _module(
         f'{FRANKA}._franka',
         GoalStatus=GoalStatus,
@@ -123,6 +131,7 @@ def _franka() -> list[types.ModuleType]:
         SafetyControllerError=type('SafetyControllerError', (RuntimeError,), {}),
         ProgrammingModeError=ProgrammingModeError,
         ControlHeldElsewhere=ControlHeldElsewhere,
+        JointRecoveryRequired=JointRecoveryRequired,
         SELF_TEST_LEAD_SEC=3600,
     )
     return [_module(FRANKA, _franka=vendor, desk=desk), vendor, desk]

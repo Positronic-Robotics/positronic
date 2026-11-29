@@ -294,8 +294,8 @@ MOVING = {'guidingEnableButton': 'Inactive', 'x31': 'Active', 'x32': 'Inactive',
 
 
 class FakeDesk:
-    """In-memory ``Desk``: records every prepare, brake, FCI and reboot operation the driver asked for, records that
-    the session released control, and reports whatever ``safe_inputs`` holds.
+    """In-memory ``Desk``: records every prepare, brake, FCI and reboot operation the driver asked for, records whether
+    the last session released control, and reports whatever ``safe_inputs`` holds.
 
     An operation named in ``raises`` raises the exception it maps to. ``safety_error``, ``fsoe_error``,
     ``programming_mode`` and ``holder`` script the control box states that only a reboot clears, where
@@ -325,6 +325,8 @@ class FakeDesk:
         self.status_reads = 0
         # The Desk login that holds robot control, where a session of the driver does not.
         self.holder: str | None = None
+        # The error that the release of control raises, where Desk does not answer it.
+        self.release_refused: Exception | None = None
         self.reboot_clears = True
         # What a reboot does to the box beside clearing it, as a test scripts it.
         self.on_reboot: Callable[[], None] = lambda: None
@@ -335,10 +337,13 @@ class FakeDesk:
         if self.holder is not None:
             raise franka.ControlHeldElsewhere('192.0.2.1', self.holder)
         self.entries += 1
+        self.released = False
         self._ended = False
         return self
 
     def __exit__(self, *exc_info) -> bool:
+        if self.release_refused is not None:
+            raise self.release_refused
         self.released = True
         return False
 
@@ -3400,7 +3405,9 @@ class StartFailure(StrEnum):
                 desk.holder = 'user'  # the Desk login the fixture gives the driver
             case StartFailure.ANOTHER_LOGIN:
                 desk.holder = 'safe'
-            case StartFailure.JOINT_RECOVERY | StartFailure.BRAKES | StartFailure.FCI:
+            case StartFailure.JOINT_RECOVERY:
+                desk.raises[Call.PREPARE] = franka.JointRecoveryRequired({'jointPositionError': (4,)})
+            case StartFailure.BRAKES | StartFailure.FCI:
                 desk.raises[Call.PREPARE] = RuntimeError(self.reason)
             case StartFailure.FSOE:
                 desk.fsoe_error = True
@@ -3421,7 +3428,7 @@ _START_FAILURE_REASONS = {
     StartFailure.SAFETY_ERROR: 'scripted',
     StartFailure.STRANDED_TOKEN: 'user',
     StartFailure.ANOTHER_LOGIN: 'safe',
-    StartFailure.JOINT_RECOVERY: 'Desk demands a recovery at the robot: joint 4',
+    StartFailure.JOINT_RECOVERY: 'Desk demands a recovery at the robot',
     StartFailure.BRAKES: "Brakes did not reach 'Unlocked' within 20.0s",
     StartFailure.FCI: 'FCI did not activate within 15.0s',
     StartFailure.FSOE: 'Failed Dependency',
@@ -4099,6 +4106,83 @@ def test_a_recover_call_after_another_login_releases_control_connects_with_no_re
     assert answer.result() is RecoveryOutcome.CLEARED
     assert Call.REBOOT not in desk.calls and desk.calls[-1] == Call.PREPARE
     assert Call.SET_COLLISION_BEHAVIOR in arm.calls
+
+
+def test_a_recover_call_that_meets_a_demanded_recovery_releases_control_and_the_next_one_takes_it_again(
+    desk, world, monkeypatch
+):
+    """A person does the demanded recovery in the Desk tab, and the tab needs robot control for it."""
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    StartFailure.JOINT_RECOVERY.script(desk, driver, arm, monkeypatch)
+    run = _start_run(world, driver)
+    entered = desk.entries
+
+    answer = run.recover(None)
+    run.tick()
+
+    with pytest.raises(DeviceFault) as answered:
+        answer.result()
+    assert isinstance(answered.value.__cause__, franka.JointRecoveryRequired)
+    assert desk.released, 'the run holds the control that the Desk tab needs for the recovery'
+
+    del desk.raises[Call.PREPARE]  # the person does the recovery, and releases control in the Desk tab
+    answer = run.recover(None)
+    run.tick()
+
+    assert answer.result() is RecoveryOutcome.CLEARED
+    assert desk.entries == entered + 1 and not desk.released
+    assert Call.REBOOT not in desk.calls
+
+
+def test_a_release_that_desk_does_not_answer_still_answers_the_demanded_recovery_and_the_run_goes_on(
+    desk, world, monkeypatch
+):
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    StartFailure.JOINT_RECOVERY.script(desk, driver, arm, monkeypatch)
+    run = _start_run(world, driver)
+    desk.release_refused = ConnectionError('the control box is not answering')
+
+    answer = run.recover(None)
+    run.tick()
+    run.tick()
+
+    with pytest.raises(DeviceFault) as answered:
+        answer.result()
+    assert isinstance(answered.value.__cause__, franka.JointRecoveryRequired)
+
+
+@pytest.mark.parametrize('error', [franka.ControlBoxFault.GENERIC_JOINT_ERROR, franka.ControlBoxFault.TD2_TIMEOUT])
+def test_a_recover_call_on_an_error_desk_acknowledges_keeps_control(desk, world, monkeypatch, error):
+    monkeypatch.setattr(franka._SafeInputs, '_POLL_S', 0.01)
+    run = _start_run(world, _driver(FakeArm(PARK)))
+    _reconnect_to(monkeypatch, FakeArm(PARK))
+    _hold_in_desk(desk, error)
+    _until_the_watch_reads_again(desk)
+    mark, entered = len(desk.calls), desk.entries
+
+    answer = run.recover(None)
+    run.tick()
+
+    assert answer.result() is RecoveryOutcome.CLEARED
+    assert Call.PREPARE in desk.calls[mark:]
+    assert desk.entries == entered and not desk.released
+
+
+def test_a_recover_call_on_a_desk_step_failure_that_demands_no_recovery_keeps_control(desk, world, monkeypatch):
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    StartFailure.BRAKES.script(desk, driver, arm, monkeypatch)
+    run = _start_run(world, driver)
+    entered = desk.entries
+
+    answer = run.recover(None)
+    run.tick()
+
+    with pytest.raises(DeviceFault, match=StartFailure.BRAKES.reason):
+        answer.result()
+    assert desk.entries == entered and not desk.released
 
 
 def test_a_recover_call_on_a_connected_arm_that_meets_a_safety_error_reboots_and_connects(desk, world, monkeypatch):

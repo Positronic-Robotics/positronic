@@ -47,6 +47,7 @@ with vendor_import(
         SELF_TEST_LEAD_SEC,
         ControlHeldElsewhere,
         Desk,
+        JointRecoveryRequired,
         ProgrammingModeError,
         SafetyControllerError,
     )
@@ -1462,6 +1463,16 @@ class Robot(pimm.ControlSystem):
         arm.safe_inputs.renew()
         return self._clear_with_desk_prepare(session, arm, brakes)
 
+    @staticmethod
+    def _release_control_for_the_desk_tab(session: _DeskSession) -> None:
+        """End the Desk session, which releases robot control, so that the Desk tab takes control with no Enforce."""
+        logger.warning('Desk demands a recovery at the robot; the run releases robot control for the Desk tab')
+        try:
+            session.close()
+        # rules-allow: swallowed-error — the callers still get the demanded recovery, which tells the person what to do
+        except Exception as exc:
+            logger.error(f'Cannot release robot control ({type(exc).__name__}: {exc})')
+
     def _recover(
         self, session: _DeskSession, arm: _Arm, brakes: _Brakes, asked: list[pimm.calls.Call[None, RecoveryOutcome]]
     ) -> RecoveryOutcome:
@@ -1470,7 +1481,8 @@ class Robot(pimm.ControlSystem):
 
         When a caller asked and the recovery leaves the fault, ``_clear_with_desk_prepare_or_reboot`` runs. A throw
         reaches the callers that asked and counts as NOT_CLEARED. One nobody asked for ends the driver's control of the
-        arm.
+        arm. Where Desk demands a recovery at the robot, the run releases robot control before it answers the callers.
+        The next recover call takes control again.
         """
         try:
             outcome = arm.recover()
@@ -1490,6 +1502,8 @@ class Robot(pimm.ControlSystem):
                 arm.lose_control(exc)
                 return RecoveryOutcome.NOT_CLEARED
             logger.error(f'The recovery a console asked for failed ({type(exc).__name__}: {exc})')
+            if isinstance(exc, JointRecoveryRequired):
+                self._release_control_for_the_desk_tab(session)
             for call in asked:
                 call.set_exception(device_fault(exc, FaultKind.ARM))
             return RecoveryOutcome.NOT_CLEARED
