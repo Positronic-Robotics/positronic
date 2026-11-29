@@ -30,10 +30,10 @@ On a real rig, these parts do not change:
 | [The gripper drivers](#the-gripper-drivers) | `Embodiment` | Yes |
 | [The camera drivers](#the-camera-drivers) | `Embodiment` | Yes |
 | [The teleop device](#the-teleop-device) | `Teleoperator` ([`teleoperator.py`](teleoperator.py)), in `Rig.harness` | Yes: the teleop service in a takeover session |
-| [The rig operator](#the-rig-operator) | The `scene` prepare handler and the `done` signal of the harness | No |
-| [The tasks](#the-tasks) | `tasks` of `run`, as `Task` ([`eval/__init__.py`](../eval/__init__.py)) | No |
+| [The rig operator](#the-rig-operator) | The `scene` prepare handler and the `done` signal of the harness | Yes: `RigOperatorKeys` |
+| [The tasks](#the-tasks) | `tasks` of `run`, as `Task` ([`eval/__init__.py`](../eval/__init__.py)) | Yes: `bottles` of the yambox rig |
 | [The host of the trainer and of the policy server](#the-host-of-the-trainer-and-of-the-policy-server) | `model` of `run`, as `ModelCommands` ([`rounds.py`](rounds.py)) | Yes, on the host of the round driver |
-| [The `Rig`](#the-rig) | `rig` of `run`, as `Rig` ([`rounds.py`](rounds.py)) | Only for the simulators |
+| [The `Rig`](#the-rig) | `rig` of `run`, as `Rig` ([`rounds.py`](rounds.py)) | Yes: `HardwareRig`, and `yambox_rig` of the yambox rig |
 | [The identities and the licenses](#the-identities-and-the-licenses) | `meta()` of each source, and `inference.policy` in the record | In part |
 
 ### The arm drivers
@@ -115,8 +115,10 @@ The rig operator is a person at the rig. In simulation, the simulator does the w
 - **The end of an episode.** The rig operator can end an episode through the `done` signal of `wire_embodiment`
   ([`wire.py`](../wire.py)). A truthy `done` ends the episode, and its payload goes into the answer. So a payload with
   `eval_keys.SUCCESS` gives the success of the episode.
-- **In positronic.** [`drivers/keyboard.py`](../drivers/keyboard.py) reads a key from the terminal. No `scene` handler
-  and no `done` input for a person exist.
+- **In positronic.** `RigOperatorKeys` in [`drivers/rig_operator.py`](../drivers/rig_operator.py) reads the keys of the
+  rig operator in the terminal of the run. Its `scene` handler answers at `r`. Its `done` signal ends the episode at `s`
+  with success, and at `f` with no success. The run needs a terminal: with no terminal, `RigOperatorKeys` stops the
+  world.
 
 ### The tasks
 
@@ -145,8 +147,8 @@ The rig operator is a person at the rig. In simulation, the simulator does the w
 ### The `Rig`
 
 `Rig` in [`rounds.py`](rounds.py) is the rig of the Collect step. `MujocoRig` in [`mujoco.py`](mujoco.py) runs
-`MujocoSim` in the process, and `EnvServerRig` in [`env_server.py`](env_server.py) runs an env server. A real rig
-implements these three members:
+`MujocoSim` in the process, and `EnvServerRig` in [`env_server.py`](env_server.py) runs an env server.
+`HardwareRig` in [`hardware.py`](hardware.py) is a real rig. It implements these three members:
 
 - **`observations`.** The observation keys of the `Embodiment` of the rig. The DAgger reader keeps them as the
   observation of a step.
@@ -155,8 +157,10 @@ implements these three members:
 - **`harness(*, takes_over_at_start)`.** A context manager. It opens a `pimm.World` with the system clock, not
   `virtual_time`. It makes the `Embodiment` from the drivers, with `simulated=False`, and a `Harness`. It calls
   `wire_embodiment` with no `privileged` signals, and with the `done` signal of the rig operator. `run_harness` in
-  [`rounds.py`](rounds.py) runs the world. The value of `harness` is a pair: a function that runs one `Rollout` and
-  returns the answer of `Harness.perform_task`, and the `Teleoperator` ([The teleop device](#the-teleop-device)).
+  [`rounds.py`](rounds.py) runs the world: the drivers each in a process of its own, and the rest in the process of the
+  world. On the system clock it sleeps each `pimm.Sleep`. The value of `harness` is a pair: a function that runs one
+  `Rollout` and returns the answer of `Harness.perform_task`, and the `Teleoperator`
+  ([The teleop device](#the-teleop-device)).
 - **The config.** A config of the rig goes beside `mujoco_rig` in [`cfg/dagger.py`](../cfg/dagger.py). It gives the
   cameras, the factories of the drivers, the address of the teleop service, and the license of the teleoperator. A
   config makes each value once, and a pimm receiver connects to one emitter only. So `Rig.harness` calls the factories
@@ -164,7 +168,10 @@ implements these three members:
   `run.override` beside `mujoco_lift_cube` gives the rig, the tasks and the model. [`__main__.py`](__main__.py) names
   it.
 
-No `Rig` for a real rig exists.
+`yambox_rig` in [`cfg/dagger.py`](../cfg/dagger.py) is the `HardwareRig` of the yambox rig: the two YAM arms and the
+three ZED cameras of `yam_bimanual_yambox`, `RigOperatorKeys`, and the teleop service on the same machine, behind the
+arms. `yambox_bottles` gives the rig, the task `bottles` and two-arm ACT. `test_hardware.py` runs round 0 of a
+`HardwareRig` with fake arms, the teleop service and a scripted headset.
 
 ### The identities and the licenses
 

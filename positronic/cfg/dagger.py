@@ -7,24 +7,34 @@ commands of the model has LeRobot. A run gives the license of each of its source
     uv run --locked --extra lerobot_0_3_3 python -m positronic.dagger mujoco_lift_cube --output_dir=~/dagger/1 \
       --round_0_license=internal --rig.teleoperator.license=internal --model.license=internal \
       --training_licenses='["internal"]'
+
+``yambox_bottles`` runs on the yambox rig. It also needs the ``hardware`` and ``yam`` extras, and the teleop service
+(``positronic teleop``) on the same machine.
 """
 
 import math
 from collections.abc import Iterator, Sequence
 from functools import partial
-from itertools import count
+from itertools import count, repeat
 
 import configuronic as cfn
 import numpy as np
 
+import positronic.cfg.embodiment
+import positronic.cfg.policy
 from positronic import geom, keys
 from positronic.cfg.eval.sim.robolab import yam_camera_dict, yam_embodiment
 from positronic.dagger.banana_in_bowl import BananaInBowlExpert, layout
 from positronic.dagger.env_server import EnvServerRig
 from positronic.dagger.expert import CommandTuning
+from positronic.dagger.hardware import HardwareRig
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, TABLE_TOP, LiftCubeExpert
 from positronic.dagger.mujoco import MujocoRig
 from positronic.dagger.rounds import MakeTeleoperator, ModelCommands, Rig, run
+from positronic.dagger.teleoperator import Teleoperator
+from positronic.drivers.rig_operator import RigOperatorKeys
+from positronic.drivers.roboarm.command import JointPosition
+from positronic.drivers.roboarm.yam.driver import OPEN_GRIP, START_JOINTS
 from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.simulator.mujoco.transforms import SetBodyPosition
@@ -203,5 +213,45 @@ robolab_banana_in_bowl = run.override(
     tasks=banana_in_bowl,
     model=lerobot_act.override(codec='ee_bimanual', arms=keys.BIMANUAL_ARMS),
     rounds=3,
+    episodes=20,
+)
+
+
+# A person behind the arms of the bimanual YAM, through the teleop service on this machine, in a takeover session.
+yam_takeover_console = positronic.cfg.policy.teleop_yam.override(**{'address.query.takeover': True})
+
+
+@cfn.config(
+    embodiment=positronic.cfg.embodiment.yam_bimanual_yambox,
+    rig_operator=cfn.Config(RigOperatorKeys),
+    teleoperator=cfn.Config(Teleoperator, console=yam_takeover_console),
+)
+def yambox_rig(embodiment: cfn.Config, rig_operator: cfn.Config, teleoperator: Teleoperator) -> Rig:
+    """The ``HardwareRig`` of the yambox rig. It makes ``embodiment`` and ``rig_operator`` in each world. The rig
+    operator uses the keys of ``RigOperatorKeys`` in the terminal of the run."""
+    return HardwareRig(embodiment.instantiate, rig_operator.instantiate, teleoperator)
+
+
+@cfn.config(timeout_sec=60.0)
+def bottles(timeout_sec: float) -> Iterator[Task]:
+    """The bottles task of the yambox rig in each episode, with the time limit ``timeout_sec``. The rig operator sets
+    the scene, and each arm moves to the start pose of the YAM driver with its gripper open."""
+    prepare_args = {
+        eval_keys.SCENE: (
+            'Put the bin between the arms. Put the bottles on the table, each at a different place than in the last '
+            'episode.'
+        ),
+        **{keys.arm_channel(eval_keys.ARM, arm): JointPosition(positions=START_JOINTS) for arm in keys.BIMANUAL_ARMS},
+        **{keys.arm_channel(eval_keys.GRIPPER, arm): OPEN_GRIP for arm in keys.BIMANUAL_ARMS},
+    }
+    return repeat(Task('put the plastic bottles in the bin', timeout_sec, prepare_args=prepare_args))
+
+
+# DAgger rounds of the bottles task on the yambox rig, with two-arm LeRobot ACT.
+yambox_bottles = run.override(
+    rig=yambox_rig,
+    tasks=bottles,
+    model=lerobot_act.override(codec='ee_bimanual', arms=keys.BIMANUAL_ARMS),
+    rounds=2,
     episodes=20,
 )
