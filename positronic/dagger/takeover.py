@@ -132,10 +132,10 @@ class _Control:
     """The driver of one run of a ``Takeover``, and its control record. The presses of the first element of the
     teleoperator are not new: they came before the episode. When the first element has no press field, each later press
     is new. An element with no press field keeps the last presses. When both presses are new, the later press wins, and
-    at one time Hand back wins. A step with no element repeats the absolute targets of the newest element, and not its
-    deltas, which move the arm once. The source goes in the record when it changes. After a switch, the rig keeps the
-    absolute commands that it got last while the newest absolute commands of the driver, or its deltas of the step, are
-    over the step limit of an arm in ``step_limits``. ``driver`` drives the first step."""
+    at one time Hand back wins. A step whose element has no commands repeats the absolute targets of the newest element
+    with commands, and not its deltas, which move the arm once. The source goes in the record when it changes. After a
+    switch, the rig keeps the absolute commands that it got last while the newest absolute commands of the driver, or
+    its deltas of the step, are over the step limit of an arm in ``step_limits``. ``driver`` drives the first step."""
 
     def __init__(
         self, serializers: Mapping[str, Serializer | None], step_limits: Mapping[str | None, StepLimit], driver: Driver
@@ -240,8 +240,7 @@ class _Control:
         the policy as its shadow actions."""
         self._check(Driver.POLICY, policy)
         self._merge(self._targets[Driver.POLICY], policy)
-        if element:
-            commands = teleoperator_commands(element)
+        if commands := teleoperator_commands(element):
             self._check(Driver.TELEOPERATOR, commands)
             self._held = {name: value for name, value in commands.items() if not isinstance(value, _DELTAS)}
             self._merge(self._targets[Driver.TELEOPERATOR], commands)

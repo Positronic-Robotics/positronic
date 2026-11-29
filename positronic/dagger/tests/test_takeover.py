@@ -173,9 +173,12 @@ def test_a_step_with_no_element_repeats_the_absolute_targets_of_the_newest_eleme
     assert repeated.commands == {MOTOR: 2}
 
 
-def test_while_the_teleoperator_drives_an_element_with_only_press_fields_gives_the_rig_no_commands():
-    *_, step = _steps([_element(), _element(take_over=5), {PRESS_TAKE_OVER: 5}, {}])
-    assert step.commands == {}
+def test_an_element_with_only_press_fields_gives_the_rig_the_absolute_targets_of_the_newest_element_with_commands():
+    delta = JointDelta(velocities=np.ones(7))
+    newest = {**_element(), ROBOT_COMMAND: delta}
+    steps = _steps([newest, {PRESS_TAKE_OVER: 5, PRESS_HAND_BACK: None}, {PRESS_TAKE_OVER: 5}, {}])
+    assert _sources(steps) == [Driver.POLICY, Driver.TELEOPERATOR, None, None]
+    assert [step.commands for step in steps[1:]] == [TELEOPERATOR_COMMANDS] * 3
 
 
 def test_a_press_for_the_source_that_drives_switches_nothing():

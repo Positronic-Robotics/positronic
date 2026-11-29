@@ -464,7 +464,7 @@ class Harness(pimm.ControlSystem):
     Recording samples observations and privileged inputs before policy calls and at ``recording_hz`` between
     them. Each pass resets the sampling deadline. Harness appends commands and the ``outputs`` of each step after
     emission, and waits for writer finalization before answering the rollout. A rollout without a writer records
-    nothing. An output that names a signal of the harness fails the step.
+    nothing. An output that names a signal of the harness or a static item of the record fails the step.
 
     Each ``perform_task`` call runs one ``Rollout`` until its deadline, a truthy ``done`` signal, or the return of
     the policy run. A ``done`` or a return after the deadline counts as a timeout. When a ``done`` and a return come
@@ -633,9 +633,9 @@ class Harness(pimm.ControlSystem):
         self._append({eval_keys.INSTRUCTION: instruction}, self._harness_time())
         self._recorded_instruction = instruction
 
-    def _output_signals(self, outputs: Mapping[str, Any]) -> dict[str, Any]:
+    def _output_signals(self, outputs: Mapping[str, Any], statics: frozenset[str]) -> dict[str, Any]:
         """The signals of ``outputs``, a dict value expanded as a serializer's value is. Raise when one names a signal
-        of the harness, or when two name one signal."""
+        of the harness or one of ``statics``, the static items of the record, or when two name one signal."""
         signals: dict[str, Any] = {}
         for name, value in outputs.items():
             for full_name, entry in expand_suffixed(name, value):
@@ -643,9 +643,10 @@ class Harness(pimm.ControlSystem):
                     raise PolicyCommandError(f'The outputs of the step name {full_name!r} twice')
                 if entry is not None:
                     signals[full_name] = entry
-        owned = (*self._embodiment.observations, *self._embodiment.commands, *self.privileged, eval_keys.INSTRUCTION)
-        if taken := sorted(name for name in signals if any(name == o or name.startswith(f'{o}.') for o in owned)):
-            raise PolicyCommandError(f'The outputs of the step name {taken}, which are signals of the harness')
+        harness = (*self._embodiment.observations, *self._embodiment.commands, *self.privileged, eval_keys.INSTRUCTION)
+        for owned, what in ((harness, 'signals of the harness'), (statics, 'static items of the record')):
+            if taken := sorted(name for name in signals if any(name == o or name.startswith(f'{o}.') for o in owned)):
+                raise PolicyCommandError(f'The outputs of the step name {taken}, which are {what}')
         return signals
 
     def _convert_and_record(
@@ -771,6 +772,7 @@ class Harness(pimm.ControlSystem):
         task: Task,
         withheld_poses: frozenset[str],
         stated_poses: frozenset[str],
+        statics: frozenset[str],
         runtime: Executor,
         policy_run: PolicyRun,
         due_ns: int | None,
@@ -810,7 +812,7 @@ class Harness(pimm.ControlSystem):
                         f'The step names {unknown}, and the embodiment takes only {sorted(self._embodiment.commands)}'
                     )
                 refuse_unstated_pose_commands(step.commands, stated_poses)
-                outputs = self._output_signals(step.outputs)
+                outputs = self._output_signals(step.outputs, statics)
                 emit_started_ns = time.perf_counter_ns()
                 self._telemetry.step()
                 messages = {name: self.commands[name].emit(value) for name, value in step.commands.items()}
@@ -896,6 +898,7 @@ class Harness(pimm.ControlSystem):
         task: Task,
         withheld_poses: frozenset[str],
         stated_poses: frozenset[str],
+        statics: frozenset[str],
         runtime: Executor,
         policy_run: PolicyRun,
         deadline_ns: int | None,
@@ -909,7 +912,9 @@ class Harness(pimm.ControlSystem):
         while not should_stop.value and payload is None:
             sampled_ns = runtime.time_ns
             if completed or resume_at_ns is None or sampled_ns >= resume_at_ns:
-                stepped = self._step(task, withheld_poses, stated_poses, runtime, policy_run, resume_at_ns, gc_steps)
+                stepped = self._step(
+                    task, withheld_poses, stated_poses, statics, runtime, policy_run, resume_at_ns, gc_steps
+                )
                 if isinstance(stepped, _PolicyEnded):
                     ended = stepped
                 else:
@@ -949,6 +954,17 @@ class Harness(pimm.ControlSystem):
         # The embodiment lists every pose its serializers write; an arm with no model states none of them.
         return frozenset(self._embodiment.static_meta.get(eval_keys.POSE_SIGNALS, ())).union(ee_frames(self._statics()))
 
+    # The static items that the record gets only at the end of an episode: the metadata that the policy sets as it
+    # runs, and how the trial ended.
+    # TODO: The done payload of an env can name other static items. An output with one of those names fails at the end.
+    _LATE_STATICS = (
+        policy_keys.POLICY_META,
+        eval_keys.TERMINATED,
+        eval_keys.ENDED_BY,
+        eval_keys.POLICY_END,
+        eval_keys.SUCCESS,
+    )
+
     def _run_episode(
         self, clock: pimm.Clock, should_stop: pimm.SignalReceiver, rollout: Rollout
     ) -> pimm.Run[dict[str, Any] | None]:
@@ -970,6 +986,7 @@ class Harness(pimm.ControlSystem):
                 policy_run = runtime.start(rollout.policy)
                 stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
                 withheld_poses = self._pose_signals() - stated_poses
+                statics = frozenset(self._build_episode_meta(rollout, runtime)).union(self._LATE_STATICS)
                 deadline_ns = clock.now_ns() + round(task.timeout_sec * 1e9) if task.timeout_sec is not None else None
                 self.deadline_ns.emit(deadline_ns)
                 self._telemetry.start_rollout(clock.now())
@@ -977,7 +994,15 @@ class Harness(pimm.ControlSystem):
                 try:
                     with self._recording(rollout.writer):
                         payload = yield from self._rollout(
-                            should_stop, task, withheld_poses, stated_poses, runtime, policy_run, deadline_ns, gc_steps
+                            should_stop,
+                            task,
+                            withheld_poses,
+                            stated_poses,
+                            statics,
+                            runtime,
+                            policy_run,
+                            deadline_ns,
+                            gc_steps,
                         )
                         if self._writer is not None:
                             static = only_keep_written_signals(

@@ -192,6 +192,7 @@ def observed_harness():
             Task('test', None),
             frozenset(),
             frozenset(),
+            frozenset(),
             runtime,
             policy_run,
             None,
@@ -2522,6 +2523,35 @@ def test_an_output_that_names_a_signal_of_the_harness_or_of_another_output_fails
     assert h.commands.values == []
 
 
+@pytest.mark.parametrize(
+    'name',
+    [
+        'probe.seed',
+        f'{policy_keys.POLICY_META}.session',
+        f'{eval_keys.UNIVERSE}.probe',
+        keys.TASK,
+        eval_keys.TERMINATED,
+        eval_keys.SUCCESS,
+    ],
+    ids=['task_meta', 'policy_meta', 'under_a_static', 'instruction', 'harness_ending', 'env_ending'],
+)
+def test_an_output_that_names_a_static_item_of_the_record_fails_the_step_before_its_commands(episode_harness, name):
+    h = episode_harness
+
+    class Clash(Policy):
+        def run(self, runtime):
+            yield
+            while True:
+                yield Step({MOTOR: 1}, runtime.time_ns, outputs={name: 1})
+
+    h.observation.emit(10)
+    answer = h.caller(Rollout(Task('clash', None, meta={'probe.seed': 1}), Clash(), h.dataset))
+    next(h.loop)
+    with pytest.raises(PolicyCommandError, match=re.escape(name)):
+        answer.result()
+    assert h.commands.values == []
+
+
 def test_recorded_arrays_do_not_change_when_the_policy_mutates_inputs(episode_harness, tmp_path):
     h = episode_harness
     observations = []
@@ -2981,7 +3011,9 @@ def test_wake_interval_is_clamped_from_call_start(episode_harness, requested_ns,
     run = runtime.start(Slow())
     try:
         assert (
-            h.harness._step(Task('test', None), frozenset(), frozenset(), runtime, run, None, _GcSteps(h.harness._gc))
+            h.harness._step(
+                Task('test', None), frozenset(), frozenset(), frozenset(), runtime, run, None, _GcSteps(h.harness._gc)
+            )
             == expected_ns
         )
     finally:
@@ -3017,7 +3049,14 @@ def test_robot_observation_serialization_and_typed_command_emission():
         run = runtime.start(policy)
         try:
             harness._step(
-                Task('move', None), frozenset(), frozenset(RIG_FRAMES), runtime, run, None, _GcSteps(harness._gc)
+                Task('move', None),
+                frozenset(),
+                frozenset(RIG_FRAMES),
+                frozenset(),
+                runtime,
+                run,
+                None,
+                _GcSteps(harness._gc),
             )
         finally:
             runtime.close()
