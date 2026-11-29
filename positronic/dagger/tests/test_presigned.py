@@ -16,6 +16,7 @@ from positronic.dagger.tests import object_store, stub_model
 
 _BUCKET = 'dagger'
 _RUN = 'run-1'
+_PARTS = 16
 _EXPIRES_S = 600
 _STUB = (sys.executable, '-m', 'positronic.dagger.tests.stub_model')
 _COMMANDS = (
@@ -65,8 +66,8 @@ def _folder(path: Path) -> Path:
 def test_a_folder_moves_through_the_urls_in_parts_and_comes_back_the_same(tmp_path, monkeypatch, s3, store):
     monkeypatch.setattr(presigned, 'PART_BYTES', 4096)
     folder = _folder(tmp_path / 'sent')
-    [rig] = presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S)
-    job = presigned.sign_job(s3, _BUCKET, _RUN, 0, _EXPIRES_S)
+    [rig] = presigned.sign_rig(s3, _BUCKET, _RUN, 1, _PARTS, _EXPIRES_S)
+    job = presigned.sign_job(s3, _BUCKET, _RUN, 0, _PARTS, _EXPIRES_S)
 
     presigned.put_folder(folder, rig.dataset)
     presigned.get_folder(job.dataset, tmp_path / 'got')
@@ -79,18 +80,17 @@ def test_a_folder_moves_through_the_urls_in_parts_and_comes_back_the_same(tmp_pa
 
 def test_a_folder_larger_than_its_urls_take_is_refused_before_any_put(tmp_path, monkeypatch, s3, store):
     monkeypatch.setattr(presigned, 'PART_BYTES', 1024)
-    [rig] = presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S)
-    few = presigned.FolderUrls(rig.dataset.manifest, rig.dataset.parts[:2])
+    [rig] = presigned.sign_rig(s3, _BUCKET, _RUN, 1, 2, _EXPIRES_S)
 
     with pytest.raises(ValueError, match='its URLs take at most 2048'):
-        presigned.put_folder(_folder(tmp_path / 'sent'), few)
+        presigned.put_folder(_folder(tmp_path / 'sent'), rig.dataset)
     _, objects = store
     assert objects == {}
 
 
 def test_a_part_that_the_manifest_does_not_match_is_refused(tmp_path, s3, store):
-    [rig] = presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S)
-    job = presigned.sign_job(s3, _BUCKET, _RUN, 0, _EXPIRES_S)
+    [rig] = presigned.sign_rig(s3, _BUCKET, _RUN, 1, _PARTS, _EXPIRES_S)
+    job = presigned.sign_job(s3, _BUCKET, _RUN, 0, _PARTS, _EXPIRES_S)
     presigned.put_folder(_folder(tmp_path / 'sent'), rig.dataset)
     _, objects = store
     part = f'{_BUCKET}/{_key(rig.dataset.parts[0])}'
@@ -102,8 +102,8 @@ def test_a_part_that_the_manifest_does_not_match_is_refused(tmp_path, s3, store)
 
 
 def test_the_urls_of_the_job_of_a_round_reach_only_the_objects_that_the_round_driver_puts_and_gets_in_that_round(s3):
-    rig = presigned.sign_rig(s3, _BUCKET, _RUN, 3, _EXPIRES_S)
-    job = presigned.sign_job(s3, _BUCKET, _RUN, 1, _EXPIRES_S)
+    rig = presigned.sign_rig(s3, _BUCKET, _RUN, 3, _PARTS, _EXPIRES_S)
+    job = presigned.sign_job(s3, _BUCKET, _RUN, 1, _PARTS, _EXPIRES_S)
 
     for index, urls in enumerate(rig):
         folders = (urls.episodes, urls.dataset, urls.checkpoint)
@@ -142,8 +142,8 @@ def test_the_train_step_runs_the_convert_and_the_train_commands_on_the_gpu_job_a
 ):
     listed = [{'round': 0, 'record_uid': 'a'}, {'round': 0, 'record_uid': 'b'}]
     rig_file, job_file = tmp_path / 'rig.json', tmp_path / 'job.json'
-    presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S))
-    job_file.write_text(presigned.job_urls_json(presigned.sign_job(s3, _BUCKET, _RUN, 0, _EXPIRES_S)))
+    presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _PARTS, _EXPIRES_S))
+    job_file.write_text(presigned.job_urls_json(presigned.sign_job(s3, _BUCKET, _RUN, 0, _PARTS, _EXPIRES_S)))
     folders = _rig_folders(tmp_path, listed)
     gpu_job = _gpu_job(store, job_file, tmp_path / 'gpu')
 
@@ -160,7 +160,7 @@ def test_the_url_file_of_the_round_driver_is_for_its_owner_only(tmp_path, s3):
     rig_file = tmp_path / 'rig.json'
     rig_file.touch(mode=0o644)
 
-    presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S))
+    presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _PARTS, _EXPIRES_S))
 
     assert rig_file.stat().st_mode & 0o777 == 0o600
 
@@ -183,7 +183,7 @@ def _when_the_dataset_is_in(store, action) -> threading.Thread:
 @pytest.mark.timeout(60.0)
 def test_a_failure_from_the_key_host_stops_the_train_step_with_its_text(tmp_path, s3, store):
     rig_file = tmp_path / 'rig.json'
-    presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S))
+    presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _PARTS, _EXPIRES_S))
     key = f'{presigned.round_prefix(_RUN, 0)}{presigned.CHECKPOINTS}{presigned.FAILURE}'
     key_host = _when_the_dataset_is_in(store, lambda: s3.put_object(Bucket=_BUCKET, Key=key, Body=b'no B300 is free'))
 
@@ -194,7 +194,7 @@ def test_a_failure_from_the_key_host_stops_the_train_step_with_its_text(tmp_path
 
 def test_urls_whose_round_has_a_checkpoint_are_refused_before_any_put(tmp_path, s3, store):
     rig_file = tmp_path / 'rig.json'
-    presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S))
+    presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _PARTS, _EXPIRES_S))
     key = f'{presigned.round_prefix(_RUN, 0)}{presigned.CHECKPOINTS}{presigned.MANIFEST}'
     s3.put_object(Bucket=_BUCKET, Key=key, Body=b'{}')
 
@@ -208,7 +208,7 @@ def test_a_bucket_out_of_reach_at_the_check_for_a_checkpoint_stops_the_train_ste
     tmp_path, monkeypatch, s3, store
 ):
     rig_file = tmp_path / 'rig.json'
-    presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S))
+    presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _PARTS, _EXPIRES_S))
 
     def out_of_reach(url):
         raise httpx.ConnectError('the network is down')
@@ -227,9 +227,9 @@ def test_the_wait_for_the_checkpoint_goes_on_when_the_bucket_is_out_of_reach_for
 ):
     listed = [{'round': 0, 'record_uid': 'a'}]
     rig_file, job_file = tmp_path / 'rig.json', tmp_path / 'job.json'
-    [rig] = presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S)
+    [rig] = presigned.sign_rig(s3, _BUCKET, _RUN, 1, _PARTS, _EXPIRES_S)
     presigned.write_rig_urls(rig_file, [rig])
-    job_file.write_text(presigned.job_urls_json(presigned.sign_job(s3, _BUCKET, _RUN, 0, _EXPIRES_S)))
+    job_file.write_text(presigned.job_urls_json(presigned.sign_job(s3, _BUCKET, _RUN, 0, _PARTS, _EXPIRES_S)))
     _, objects = store
     dataset = f'{_BUCKET}/{presigned.round_prefix(_RUN, 0)}{presigned.DATASET}{presigned.MANIFEST}'
     exists, outages = presigned.exists, [httpx.ConnectError('the network is down')]
@@ -255,7 +255,7 @@ def test_the_wait_for_the_checkpoint_goes_on_when_the_bucket_is_out_of_reach_for
 
 
 def test_an_error_of_the_bucket_leaves_out_the_signature_of_the_url(s3):
-    [rig] = presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S)
+    [rig] = presigned.sign_rig(s3, _BUCKET, _RUN, 1, _PARTS, _EXPIRES_S)
 
     with pytest.raises(RuntimeError, match='gave 404') as error:
         presigned.get_bytes(rig.failure)
@@ -265,7 +265,7 @@ def test_an_error_of_the_bucket_leaves_out_the_signature_of_the_url(s3):
 
 def test_a_round_that_the_urls_do_not_cover_is_refused(tmp_path, s3):
     rig_file = tmp_path / 'rig.json'
-    presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _EXPIRES_S))
+    presigned.write_rig_urls(rig_file, presigned.sign_rig(s3, _BUCKET, _RUN, 1, _PARTS, _EXPIRES_S))
 
     with pytest.raises(ValueError, match='for 1 rounds, so not for round 1'):
         presigned.PresignedTrainer(str(rig_file)).train(1, _COMMANDS, _rig_folders(tmp_path, []))

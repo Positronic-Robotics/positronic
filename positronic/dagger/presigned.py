@@ -40,8 +40,6 @@ from positronic.dagger.rounds import CHECKPOINT, RECORDS, TRAINING_DATA, LocalTr
 
 # The size of a part of a folder. A presigned PUT takes at most 5 GiB.
 PART_BYTES = 1 << 30
-# The number of the parts that the URLs of a folder give.
-MAX_PARTS = 16
 EPISODES = 'episodes/'
 DATASET = 'dataset/'
 CHECKPOINTS = 'checkpoints/'
@@ -152,39 +150,40 @@ def _part(index: int) -> str:
     return f'part-{index:03d}.tar'
 
 
-def _sign_folder(s3: Any, method: str, bucket: str, prefix: str, expires_s: int) -> FolderUrls:
+def _sign_folder(s3: Any, method: str, bucket: str, prefix: str, parts: int, expires_s: int) -> FolderUrls:
     return FolderUrls(
         _sign(s3, method, bucket, prefix + MANIFEST, expires_s),
-        tuple(_sign(s3, method, bucket, prefix + _part(i), expires_s) for i in range(MAX_PARTS)),
+        tuple(_sign(s3, method, bucket, prefix + _part(i), expires_s) for i in range(parts)),
     )
 
 
-def sign_rig(s3: Any, bucket: str, run: str, rounds: int, expires_s: int) -> list[RoundUrls]:
+def sign_rig(s3: Any, bucket: str, run: str, rounds: int, parts: int, expires_s: int) -> list[RoundUrls]:
     """The URLs of the round driver for each of the ``rounds`` rounds of the run ``run``, valid for ``expires_s``
-    seconds. ``s3`` is a boto3 S3 client."""
+    seconds. A folder gets the URLs of ``parts`` parts. ``s3`` is a boto3 S3 client."""
     urls = []
     for index in range(rounds):
         prefix = round_prefix(run, index)
         urls.append(
             RoundUrls(
-                episodes=_sign_folder(s3, 'put_object', bucket, prefix + EPISODES, expires_s),
-                dataset=_sign_folder(s3, 'put_object', bucket, prefix + DATASET, expires_s),
+                episodes=_sign_folder(s3, 'put_object', bucket, prefix + EPISODES, parts, expires_s),
+                dataset=_sign_folder(s3, 'put_object', bucket, prefix + DATASET, parts, expires_s),
                 commands=_sign(s3, 'put_object', bucket, prefix + DATASET + COMMANDS, expires_s),
-                checkpoint=_sign_folder(s3, 'get_object', bucket, prefix + CHECKPOINTS, expires_s),
+                checkpoint=_sign_folder(s3, 'get_object', bucket, prefix + CHECKPOINTS, parts, expires_s),
                 failure=_sign(s3, 'get_object', bucket, prefix + CHECKPOINTS + FAILURE, expires_s),
             )
         )
     return urls
 
 
-def sign_job(s3: Any, bucket: str, run: str, index: int, expires_s: int) -> JobUrls:
-    """The URLs of the GPU job of round ``index`` of the run ``run``, valid for ``expires_s`` seconds."""
+def sign_job(s3: Any, bucket: str, run: str, index: int, parts: int, expires_s: int) -> JobUrls:
+    """The URLs of the GPU job of round ``index`` of the run ``run``, valid for ``expires_s`` seconds. A folder gets
+    the URLs of ``parts`` parts."""
     prefix = round_prefix(run, index)
     return JobUrls(
         index=index,
-        dataset=_sign_folder(s3, 'get_object', bucket, prefix + DATASET, expires_s),
+        dataset=_sign_folder(s3, 'get_object', bucket, prefix + DATASET, parts, expires_s),
         commands=_sign(s3, 'get_object', bucket, prefix + DATASET + COMMANDS, expires_s),
-        checkpoint=_sign_folder(s3, 'put_object', bucket, prefix + CHECKPOINTS, expires_s),
+        checkpoint=_sign_folder(s3, 'put_object', bucket, prefix + CHECKPOINTS, parts, expires_s),
     )
 
 
