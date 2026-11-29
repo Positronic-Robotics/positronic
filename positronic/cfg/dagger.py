@@ -24,6 +24,7 @@ from positronic.dagger.env_server import EnvServerRig
 from positronic.dagger.expert import CommandTuning
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, TABLE_TOP, LiftCubeExpert
 from positronic.dagger.mujoco import MujocoRig
+from positronic.dagger.presigned import PresignedTrainer
 from positronic.dagger.rounds import MakeTeleoperator, ModelCommands, Rig, run
 from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
@@ -117,6 +118,10 @@ def lerobot_act(codec: str, arms: tuple[str | None, ...], license: str, num_trai
         license=license,
     )
 
+
+# The trainer of ``run`` that trains each round on a GPU job of another host, through the presigned URLs of the round
+# driver in the file ``urls``: ``--trainer=@positronic.cfg.dagger.presigned_trainer --trainer.urls=~/dagger/rig.json``.
+presigned_trainer = cfn.Config(PresignedTrainer)
 
 # DAgger rounds of ``lift_cube`` on the Franka of ``MujocoSim``, with LeRobot ACT.
 mujoco_lift_cube = run.override(rig=mujoco_rig, tasks=lift_cube, model=lerobot_act, rounds=3, episodes=20)
