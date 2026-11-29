@@ -51,7 +51,7 @@ from pimm.world import SystemClock
 from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
-from positronic.dagger.keys import CONTROL_GRIP, HELPER_HAND_BACK, HELPER_TAKE_OVER
+from positronic.dagger.keys import CONTROL_GRIP, PRESS_HAND_BACK, PRESS_TAKE_OVER
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.drivers import webxr
 from positronic.drivers.roboarm.ik import ee_frames
@@ -1478,14 +1478,14 @@ def test_in_a_takeover_trial_the_target_follows_the_arm_and_a_does_nothing_until
     connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
     first = connection.frame(FRAME_REQUEST)
     np.testing.assert_allclose(first[ACTION], [*OBS[keys.EE_POSE], OBS[keys.GRIP]])
-    assert (first[HELPER_TAKE_OVER], first[HELPER_HAND_BACK]) == (None, None)
+    assert (first[PRESS_TAKE_OVER], first[PRESS_HAND_BACK]) == (None, None)
     assert service.view_text().lines[1:] == ('The policy drives', 'B: Take over')
 
     _press(service, a=1.0)
     moved = connection.frame(MOVED_REQUEST)
     np.testing.assert_allclose(moved[ACTION], [*MOVED_REQUEST[protocol.EE_POSE], 0.8])
     assert not service.state().control
-    assert (moved[HELPER_TAKE_OVER], moved[HELPER_HAND_BACK]) == (None, None)
+    assert (moved[PRESS_TAKE_OVER], moved[PRESS_HAND_BACK]) == (None, None)
     connection.close()
 
 
@@ -1495,12 +1495,12 @@ def test_in_a_takeover_trial_b_takes_over_at_the_arm_and_the_stick_hands_back(se
 
     _press(service, b=1.0)
     taken = connection.frame(MOVED_REQUEST)
-    assert isinstance(taken[HELPER_TAKE_OVER], int) and taken[HELPER_HAND_BACK] is None
+    assert isinstance(taken[PRESS_TAKE_OVER], int) and taken[PRESS_HAND_BACK] is None
     np.testing.assert_allclose(taken[ACTION], [*MOVED_REQUEST[protocol.EE_POSE], 0.8])
     # The target holds at the arm pose of Take over while control is off
     held = connection.frame(FRAME_REQUEST)
     np.testing.assert_allclose(held[ACTION], taken[ACTION])
-    assert held[HELPER_TAKE_OVER] == taken[HELPER_TAKE_OVER]
+    assert held[PRESS_TAKE_OVER] == taken[PRESS_TAKE_OVER]
     assert service.view_text().lines[1:] == (
         'You drive',
         Badge('Control off (A: on)', TeleopService.CONTROL_OFF_COLOUR),
@@ -1513,8 +1513,8 @@ def test_in_a_takeover_trial_b_takes_over_at_the_arm_and_the_stick_hands_back(se
 
     _press(service, stick=1.0)
     handed = connection.frame(FRAME_REQUEST)
-    assert handed[HELPER_TAKE_OVER] == taken[HELPER_TAKE_OVER]
-    assert isinstance(handed[HELPER_HAND_BACK], int)
+    assert handed[PRESS_TAKE_OVER] == taken[PRESS_TAKE_OVER]
+    assert isinstance(handed[PRESS_HAND_BACK], int)
     assert not service.state().control
     following = connection.frame(MOVED_REQUEST)
     np.testing.assert_allclose(following[ACTION], [*MOVED_REQUEST[protocol.EE_POSE], 0.8])
@@ -1539,8 +1539,8 @@ def test_a_take_over_before_the_first_frame_of_a_takeover_trial_comes_in_the_sec
 ):
     connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
     _press(service, b=1.0)
-    assert connection.frame(FRAME_REQUEST)[HELPER_TAKE_OVER] is None
-    assert isinstance(connection.frame(FRAME_REQUEST)[HELPER_TAKE_OVER], int)
+    assert connection.frame(FRAME_REQUEST)[PRESS_TAKE_OVER] is None
+    assert isinstance(connection.frame(FRAME_REQUEST)[PRESS_TAKE_OVER], int)
     connection.close()
 
 
@@ -1548,7 +1548,7 @@ def test_a_frame_of_a_session_that_is_not_a_takeover_session_has_no_press_field(
     connection = _readied_connection(service, socket_path, connect)
     _press(service, b=1.0)
     reply = connection.frame(FRAME_REQUEST)
-    assert HELPER_TAKE_OVER not in reply and HELPER_HAND_BACK not in reply
+    assert PRESS_TAKE_OVER not in reply and PRESS_HAND_BACK not in reply
     connection.close()
 
 
@@ -1592,11 +1592,11 @@ def test_a_run_of_a_takeover_session_gives_the_press_fields_as_commands_and_hold
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path, takeover=True)
         first = _drive_until(run, _is_move, obs=obs)
-        assert (first.commands[HELPER_TAKE_OVER], first.commands[HELPER_HAND_BACK]) == (None, None)
+        assert (first.commands[PRESS_TAKE_OVER], first.commands[PRESS_HAND_BACK]) == (None, None)
         assert first.commands[keys.TARGET_GRIP] == pytest.approx(0.9)
         headset.press(b=1.0)
-        taken = _drive_until(run, lambda step: step.commands.get(HELPER_TAKE_OVER) is not None, obs=obs)
-        assert taken.commands[HELPER_HAND_BACK] is None
+        taken = _drive_until(run, lambda step: step.commands.get(PRESS_TAKE_OVER) is not None, obs=obs)
+        assert taken.commands[PRESS_HAND_BACK] is None
         assert taken.commands[keys.TARGET_GRIP] == pytest.approx(0.9)
         run.close()
         _until_cleared(service)

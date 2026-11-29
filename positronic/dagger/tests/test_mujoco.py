@@ -1,8 +1,9 @@
+from collections.abc import Callable
 from functools import partial
 
 import numpy as np
 import pytest
-from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_SIGNAL
+from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_POSE, GT_STATE_SIGNAL
 from positronic_model_server.websocket_wire import ServedUnixSocket
 
 import pimm
@@ -10,30 +11,21 @@ from positronic import geom, keys
 from positronic.cfg import dagger
 from positronic.cfg.dagger import lift_cube_loaders
 from positronic.dagger.expert import object_key
-from positronic.dagger.keys import (
-    CONTROL_EVENT,
-    CONTROL_SOURCE,
-    HELPER_HAND_BACK,
-    HELPER_TAKE_OVER,
-    POLICY,
-    SHADOW,
-    TELEOPERATOR,
-)
+from positronic.dagger.keys import CONTROL_SOURCE, SHADOW
 from positronic.dagger.license import SOURCE_META
-from positronic.dagger.lift_cube import CUBE, CUBE_HALF, CUBE_NAME, CUBE_POSE, FRAMES, TABLE_TOP, LiftCubeExpert
-from positronic.dagger.mujoco import GroundTruthSim, MujocoRig
-from positronic.dagger.rounds import ModelCommands, RoundZeroPolicy
-from positronic.dagger.takeover import Event, EventKind, Takeover
+from positronic.dagger.lift_cube import CUBE, CUBE_HALF, CUBE_NAME, FRAMES, TABLE_TOP, LiftCubeExpert
+from positronic.dagger.mujoco import GroundTruthSim, LiftCubeRig
+from positronic.dagger.rounds import ModelCommands, RoundZeroPolicy, collect
+from positronic.dagger.takeover import Driver, Takeover
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.dagger.tests.headset import Headset
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.drivers.recording import HARNESS_WALL, HARNESS_WORLD
 from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.drivers.roboarm.models import ee_frames_entry
-from positronic.eval import InferenceCharge, Task
+from positronic.eval import Embodiment, InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Policy, PolicyRun, Runtime, Step
-from positronic.policy.harness import Rollout
 from positronic.policy.keys import LICENSE, TYPE
 from positronic.simulator.mujoco.transforms import SetBodyPosition
 from positronic.teleop.service import TeleopService
@@ -59,59 +51,71 @@ class _Rises(Policy):
             obs = yield Step(commands, runtime.time_ns + 66_000_000)
 
 
-def _collect(tmp_path, rig: MujocoRig, policy: Policy, *, takes_over_at_start: bool, timeout_sec: float):
+def _collect(tmp_path, rig: LiftCubeRig, policy: Callable[[Embodiment], Policy], driver: Driver, timeout_sec: float):
+    """The record of one episode of ``lift_cube`` on ``rig``, where the expert can take over from the policy that
+    ``policy`` makes for the embodiment, and ``driver`` drives the first step."""
     task = Task(
         'lift the cube',
         timeout_sec,
         prepare_args={eval_keys.SCENE: {eval_keys.SEED: 0}},
         inference_charge=InferenceCharge.NONE,
     )
-    with rig.harness(takes_over_at_start=takes_over_at_start) as (perform, expert):
-        answer = perform(Rollout(task, Takeover(policy, expert, rig.commands), LocalDatasetWriter(tmp_path)))
+    with rig.station() as station:
+        serializers = {name: command.serializer for name, command in station.embodiment.commands.items()}
+        takeover = Takeover(policy(station.embodiment), station.teleoperator, serializers, driver=driver)
+        collect(station, [task], takeover, LocalDatasetWriter(tmp_path))
     [record] = LocalDataset(tmp_path)
-    return answer, record
+    return record
 
 
 @pytest.fixture(scope='module')
-def rig() -> MujocoRig:
-    return MujocoRig(MODEL, lift_cube_loaders.instantiate(), teleoperator=partial(LiftCubeExpert, 'test'))
+def rig() -> LiftCubeRig:
+    return LiftCubeRig(MODEL, lift_cube_loaders.instantiate(), teleoperator=partial(LiftCubeExpert, 'test'))
 
 
-def test_the_rig_has_the_observations_and_the_commands_of_the_mujoco_franka(rig):
-    assert set(rig.observations) == {keys.ROBOT_STATE, keys.GRIP}
-    assert set(rig.commands) == {keys.ROBOT_COMMAND, keys.TARGET_GRIP}
+def test_the_station_has_the_observations_and_the_commands_of_the_mujoco_franka(rig):
+    with rig.station() as station:
+        assert set(station.embodiment.observations) == {keys.ROBOT_STATE, keys.GRIP}
+        assert set(station.embodiment.commands) == {keys.ROBOT_COMMAND, keys.TARGET_GRIP}
 
 
 @pytest.mark.timeout(120.0)
-def test_in_round_0_the_expert_takes_over_at_its_second_element_and_lifts_the_cube(tmp_path, rig):
-    answer, record = _collect(
-        tmp_path, rig, RoundZeroPolicy('test', rig.commands), takes_over_at_start=True, timeout_sec=10.0
-    )
+def test_an_expert_that_drives_from_the_first_step_lifts_the_cube_and_never_hands_back(tmp_path, rig):
+    def round_0(embodiment: Embodiment) -> Policy:
+        return RoundZeroPolicy('test', embodiment.commands)
 
-    assert answer == {eval_keys.SUCCESS: True, eval_keys.TERMINATED: True}
-    assert list(record[CONTROL_SOURCE].values()) == [POLICY, TELEOPERATOR]
-    assert record[f'{SOURCE_META[TELEOPERATOR]}.{TYPE}'] == LiftCubeExpert.WIRE_NAME
-    assert record[f'{SOURCE_META[TELEOPERATOR]}.{LICENSE}'] == 'test'
+    record = _collect(tmp_path, rig, round_0, Driver.TELEOPERATOR, timeout_sec=10.0)
+
+    assert (record[eval_keys.SUCCESS], record[eval_keys.TERMINATED]) == (True, True)
+    assert list(record[CONTROL_SOURCE].values()) == [Driver.TELEOPERATOR]
+    assert record[f'{SOURCE_META[Driver.TELEOPERATOR]}.{TYPE}'] == LiftCubeExpert.WIRE_NAME
+    assert record[f'{SOURCE_META[Driver.TELEOPERATOR]}.{LICENSE}'] == 'test'
     assert any(record[GT_STATE_SIGNAL + object_key(CUBE_NAME, GT_STATE_GRIPPER_CONTACT)].values())
 
 
 @pytest.mark.timeout(120.0)
 def test_the_expert_takes_over_from_a_policy_that_leaves_its_path_and_hands_back(tmp_path, rig):
-    _, record = _collect(tmp_path, rig, _Rises(), takes_over_at_start=False, timeout_sec=6.0)
+    record = _collect(tmp_path, rig, lambda embodiment: _Rises(), Driver.POLICY, timeout_sec=6.0)
 
     sources = list(record[CONTROL_SOURCE].values())
-    assert sources.count(TELEOPERATOR) >= 2
-    assert sources.count(POLICY) >= 2
-    assert len(record[f'{SHADOW}.{POLICY}.{keys.TARGET_EE_POSE}']) > 0
+    assert sources.count(Driver.TELEOPERATOR) >= 2
+    assert sources.count(Driver.POLICY) >= 2
+    assert len(record[f'{SHADOW}.{Driver.POLICY}.{keys.TARGET_EE_POSE}']) > 0
+
+
+def test_round_0_starts_with_the_policy_for_a_person_and_with_the_scripted_expert_for_an_expert(rig):
+    person = Teleoperator(RoundZeroPolicy('test', ()), 'test')
+    rehearsal = LiftCubeRig(MODEL, lift_cube_loaders.instantiate(), teleoperator=person)
+    assert (rehearsal.round_0_driver, rig.round_0_driver) == (Driver.POLICY, Driver.TELEOPERATOR)
 
 
 @pytest.mark.timeout(120.0)
 def test_a_world_that_a_person_drives_runs_no_faster_than_the_wall_clock(tmp_path):
     commands = (keys.ROBOT_COMMAND, keys.TARGET_GRIP)
     person = Teleoperator(RoundZeroPolicy('test', commands), 'test')
-    rig = MujocoRig(MODEL, lift_cube_loaders.instantiate(), teleoperator=person)
+    rig = LiftCubeRig(MODEL, lift_cube_loaders.instantiate(), teleoperator=person)
 
-    _, record = _collect(tmp_path, rig, RoundZeroPolicy('test', commands), takes_over_at_start=True, timeout_sec=2.0)
+    record = _collect(tmp_path, rig, lambda embodiment: RoundZeroPolicy('test', commands), Driver.TELEOPERATOR, 2.0)
 
     joints = record[f'{keys.ROBOT_STATE}{keys.JOINTS_SUFFIX}']
     world, wall = (joints.timestamps(timeline) for timeline in (HARNESS_WORLD, HARNESS_WALL))
@@ -153,12 +157,7 @@ def test_round_0_of_the_headset_config_records_a_takeover_and_a_hand_back_of_a_p
 
     assert (headset.takeovers, headset.hand_backs) == (1, 1)
     [record] = LocalDataset(output / 'round_0' / 'records')
-    events = [Event.model_validate_json(value) for value in record[CONTROL_EVENT].values()]
-    assert [(event.kind, event.cause) for event in events] == [
-        (EventKind.SWITCH, HELPER_TAKE_OVER),
-        (EventKind.SWITCH, HELPER_HAND_BACK),
-    ]
-    assert list(record[CONTROL_SOURCE].values()) == [POLICY, TELEOPERATOR, POLICY]
+    assert list(record[CONTROL_SOURCE].values()) == [Driver.POLICY, Driver.TELEOPERATOR, Driver.POLICY]
     assert len(LocalDataset(output / 'round_0' / 'training_data')) == 1
 
 
@@ -173,5 +172,5 @@ def test_the_ground_truth_gives_the_pose_of_each_named_object_and_whether_a_fing
         drive_scheduler(scheduler, steps=int(0.1 / sim.model.opt.timestep) + 10)
         value = truth.value
 
-    np.testing.assert_allclose(value[CUBE_POSE], [*at, 1.0, 0.0, 0.0, 0.0], atol=1e-3)
+    np.testing.assert_allclose(value[object_key(CUBE_NAME, GT_STATE_POSE)], [*at, 1.0, 0.0, 0.0, 0.0], atol=1e-3)
     assert value[object_key(CUBE_NAME, GT_STATE_GRIPPER_CONTACT)] is False

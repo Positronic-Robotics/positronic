@@ -1,24 +1,20 @@
 """The simulated rig of the DAgger rounds on CPU: ``MujocoSim`` in the process, with the ``lift_cube`` scene. The
 teleoperator is its scripted expert, or a person at the teleop service."""
 
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from functools import cached_property
 from typing import Any
 
 import numpy as np
-from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_OBJECTS, GT_STATE_POSE, GT_STATE_SIGNAL
+from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_POSE, GT_STATE_SIGNAL
 
 import pimm
-from positronic import wire
 from positronic.cfg.embodiment import mujoco_franka
+from positronic.dagger.expert import object_key
 from positronic.dagger.lift_cube import CUBE, CUBE_NAME, LiftCubeDone
-from positronic.dagger.rounds import MakeTeleoperator, Rig, run_harness
+from positronic.dagger.rounds import MakeTeleoperator, Rig, Station
+from positronic.dagger.takeover import Driver
 from positronic.dagger.teleoperator import Teleoperator
-from positronic.dataset.serializers import Serializer
-from positronic.eval import Embodiment
-from positronic.policy.base import Policy
-from positronic.policy.harness import Harness, Rollout
 from positronic.simulator.mujoco.sim import MujocoSim
 from positronic.simulator.mujoco.transforms import MujocoSceneTransform
 
@@ -76,15 +72,15 @@ class GroundTruthSim(MujocoSim):
                     | (pair[1] & np.isin(touching[0], self._finger_ids))
                 )
             )
-            truth[f'.{GT_STATE_OBJECTS}.{name}.{GT_STATE_POSE}'] = np.concatenate([body.xpos, body.xquat])
-            truth[f'.{GT_STATE_OBJECTS}.{name}.{GT_STATE_GRIPPER_CONTACT}'] = touched
+            truth[object_key(name, GT_STATE_POSE)] = np.concatenate([body.xpos, body.xquat])
+            truth[object_key(name, GT_STATE_GRIPPER_CONTACT)] = touched
         self.gt_state.emit(truth)
 
 
-class MujocoRig(Rig):
-    """``GroundTruthSim`` of the model ``mujoco_model_path`` with the scene of ``loaders``, on a virtual clock, for each
-    Collect step. The embodiment has the cameras ``cameras``: the name of each observation, and the camera of the
-    model that gives it. An episode ends with success when the cube is up.
+class LiftCubeRig(Rig):
+    """The ``lift_cube`` task on ``GroundTruthSim`` of the model ``mujoco_model_path`` with the scene of ``loaders``, on
+    a virtual clock, for each Collect step. The embodiment has the cameras ``cameras``: the name of each observation,
+    and the camera of the model that gives it. An episode ends with success when the cube is up.
 
     ``teleoperator`` is a person, as ``HardwareRig`` takes one, or it makes the scripted expert of each Collect step,
     such as ``LiftCubeExpert``, which reads the ground truth of the cube. A world that a person drives runs no faster
@@ -104,35 +100,26 @@ class MujocoRig(Rig):
         self._teleoperator = teleoperator
         self._cameras = dict(cameras or {})
 
-    def _sim(self) -> GroundTruthSim:
-        return GroundTruthSim(
-            self._model_path, self._loaders, objects={CUBE_NAME: CUBE.body_name}, gt_state_fps=GT_STATE_FPS
-        )
-
-    @cached_property
-    def _unrun(self) -> Embodiment:
-        return mujoco_franka(self._sim(), self._cameras)
-
     @property
-    def observations(self) -> Collection[str]:
-        return self._unrun.observations.keys()
-
-    @property
-    def commands(self) -> Mapping[str, Serializer | None]:
-        return {name: command.serializer for name, command in self._unrun.commands.items()}
+    def round_0_driver(self) -> Driver:
+        return Driver.POLICY if isinstance(self._teleoperator, Teleoperator) else Driver.TELEOPERATOR
 
     @contextmanager
-    def harness(self, *, takes_over_at_start: bool) -> Iterator[tuple[Callable[[Rollout], dict[str, Any]], Policy]]:
-        sim = self._sim()
-        embodiment = mujoco_franka(sim, self._cameras)
+    def station(self) -> Iterator[Station]:
+        sim = GroundTruthSim(
+            self._model_path, self._loaders, objects={CUBE_NAME: CUBE.body_name}, gt_state_fps=GT_STATE_FPS
+        )
         done = LiftCubeDone()
         teleoperator = self._teleoperator
-        person_drives = isinstance(teleoperator, Teleoperator)
-        with pimm.World(virtual_time=True, wall_paced=person_drives) as world:
-            harness = Harness(embodiment)
+        with pimm.World(virtual_time=True, wall_paced=isinstance(teleoperator, Teleoperator)) as world:
             world.connect(sim.gt_state, done.gt_state)
-            wire.wire_embodiment(world, harness, embodiment, privileged={GT_STATE_SIGNAL: sim.gt_state}, done=done.done)
-            if not person_drives:
-                teleoperator = teleoperator(world.pair(sim.gt_state), takes_over_at_start=takes_over_at_start)
-            with run_harness(world, harness, [done, *embodiment.control_systems]) as perform:
-                yield perform, teleoperator
+            if not isinstance(teleoperator, Teleoperator):
+                teleoperator = teleoperator(world.pair(sim.gt_state))
+            yield Station(
+                world,
+                mujoco_franka(sim, self._cameras),
+                teleoperator,
+                done.done,
+                privileged={GT_STATE_SIGNAL: sim.gt_state},
+                control_systems=(done,),
+            )

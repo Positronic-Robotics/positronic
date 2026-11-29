@@ -38,7 +38,7 @@ from positronic.dagger.env_server import EnvServerRig
 from positronic.dagger.expert import CommandTuning, PathTuning
 from positronic.dagger.hardware import HardwareRig
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, TABLE_TOP, LiftCubeExpert
-from positronic.dagger.mujoco import MujocoRig
+from positronic.dagger.mujoco import LiftCubeRig
 from positronic.dagger.presigned import PresignedTrainer
 from positronic.dagger.rounds import MakeTeleoperator, ModelCommands, Rig, run
 from positronic.dagger.takeover import StepLimit
@@ -86,8 +86,8 @@ def lift_cube_expert(
 
 # The Franka of ``MujocoSim`` with the ``lift_cube`` scene and its scripted expert, and the wrist and the exterior
 # cameras that ``lerobot_act`` learns from.
-mujoco_rig = cfn.Config(
-    MujocoRig,
+lift_cube_rig = cfn.Config(
+    LiftCubeRig,
     mujoco_model_path=package_assets_path('assets/mujoco/franka_table.xml'),
     loaders=lift_cube_loaders,
     teleoperator=lift_cube_expert,
@@ -115,13 +115,14 @@ _LEROBOT = 'positronic.vendors.lerobot_0_3_3'
 _GRIPPER_FRAME = '@positronic.cfg.codecs.gripper_frame'
 
 
-@cfn.config(codec='ee', arms=keys.ONE_ARM, num_train_steps=50_000, server_python='python')
+@cfn.config(codec='ee', arms=keys.ONE_ARM, num_train_steps=50_000, server_python='python', host='localhost')
 def lerobot_act(
-    codec: str, arms: tuple[str | None, ...], license: str, num_train_steps: int, server_python: str
+    codec: str, arms: tuple[str | None, ...], license: str, num_train_steps: int, server_python: str, host: str
 ) -> ModelCommands:
     """LeRobot ACT of ``positronic.vendors.lerobot_0_3_3`` with the codec and the server pipeline ``codec``, which
     learns the pose and the grip command of each arm of ``arms``. ``license`` is the license of each checkpoint.
-    ``server_python`` is the interpreter of the policy server, on the host of the round driver."""
+    ``server_python`` is the interpreter of the policy server, on the host of the round driver. The policy server
+    binds ``host``."""
     labels = (
         *(f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}' for arm in arms),
         *(keys.arm_channel(keys.TARGET_GRIP, arm) for arm in arms),
@@ -145,6 +146,7 @@ def lerobot_act(
             *('--websocket.served_address.host={host}', '--websocket.served_address.port={port}'),
         ),
         license=license,
+        host=host,
     )
 
 
@@ -153,10 +155,10 @@ def lerobot_act(
 presigned_trainer = cfn.Config(PresignedTrainer)
 
 # DAgger rounds of ``lift_cube`` on the Franka of ``MujocoSim``, with LeRobot ACT.
-mujoco_lift_cube = run.override(rig=mujoco_rig, tasks=lift_cube, model=lerobot_act, rounds=3, episodes=20)
+mujoco_lift_cube = run.override(rig=lift_cube_rig, tasks=lift_cube, model=lerobot_act, rounds=3, episodes=20)
 
-# A person behind the Franka of ``mujoco_rig``, through the teleop service on this machine, in a takeover session. The
-# headset shows the exterior camera.
+# A person behind the Franka of ``lift_cube_rig``, through the teleop service on this machine, in a takeover session.
+# The headset shows the exterior camera.
 franka_takeover_console = positronic.cfg.policy.teleop_collect.override(**{
     'address.query.takeover': True,
     'address.query.cameras': [keys.EXTERIOR_IMAGE],
@@ -165,7 +167,7 @@ franka_takeover_console = positronic.cfg.policy.teleop_collect.override(**{
 # The DAgger rounds of ``mujoco_lift_cube`` with a person at the teleop service as the teleoperator, in place of the
 # scripted expert. A person rehearses the takeovers of a rig with it.
 mujoco_lift_cube_headset = mujoco_lift_cube.override(
-    rig=mujoco_rig.override(teleoperator=cfn.Config(Teleoperator, console=franka_takeover_console))
+    rig=lift_cube_rig.override(teleoperator=cfn.Config(Teleoperator, console=franka_takeover_console))
 )
 
 
