@@ -25,6 +25,7 @@ from positronic.dataset.serializers import Serializers
 from positronic.drivers.roboarm.command import CartesianPosition, JointDelta
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
+from positronic.eval import InferenceCharge
 from positronic.geom import Transform3D
 from positronic.keys import EE_POSE, POSE_SUFFIX, ROBOT_COMMAND, TARGET_EE_POSE
 from positronic.policy.base import Policy, PolicyEnd, Step
@@ -91,7 +92,7 @@ def _steps(
     """The steps of a ``Takeover`` run of ``policy`` and ``helper``, one for each element of the helper."""
     helper = helper if isinstance(helper, Source) else Source(helper)
     policy = policy if isinstance(policy, Source) else Source(policy)
-    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     run = runtime.start(Takeover(policy, helper, SERIALIZERS))
     steps = []
     try:
@@ -296,7 +297,7 @@ class _SetsMetadata(Source):
 def test_the_episode_metadata_of_the_helper_goes_under_its_name_and_leaves_that_of_the_policy():
     policy = _SetsMetadata([POLICY_COMMANDS], {SERVER: {LICENSE: 'apache-2.0'}})
     helper = _SetsMetadata([_element()], {SERVER: {LICENSE: 'internal'}})
-    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     run = runtime.start(Takeover(policy, helper, SERIALIZERS))
     run.close()
     runtime.close()
@@ -309,7 +310,7 @@ def test_the_episode_metadata_of_the_helper_goes_under_its_name_and_leaves_that_
 
 def test_a_helper_that_states_its_frames_as_it_runs_is_refused():
     helper = _SetsMetadata([_element()], ee_frames_entry(RIG_FRAMES))
-    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     with pytest.raises(ValueError, match=f'states its {EE_FRAMES} as it runs'):
         runtime.start(Takeover(Source([POLICY_COMMANDS]), helper, SERIALIZERS))
     runtime.close()
@@ -325,7 +326,7 @@ class _FailsToClose(Source):
 
 def test_the_policy_run_closes_when_the_helper_run_fails_to_close():
     policy = Source([POLICY_COMMANDS])
-    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     run = runtime.start(Takeover(policy, _FailsToClose([_element()]), SERIALIZERS))
     run.send({})
     with pytest.raises(RuntimeError, match='failed to close'):
@@ -336,7 +337,7 @@ def test_the_policy_run_closes_when_the_helper_run_fails_to_close():
 
 def test_a_policy_run_that_returns_ends_the_takeover_with_its_end_and_closes_both_runs():
     policy, helper = Source([POLICY_COMMANDS], returns_at=1), Source([_element()])
-    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     run = runtime.start(Takeover(policy, helper, SERIALIZERS))
     run.send({})
     with pytest.raises(StopIteration) as end:
@@ -401,7 +402,7 @@ def _teleoperator_steps(messages: Sequence[dict[str, Any] | None], *, before: di
         console._bind(console_in)
         if before is not None:
             console_out.emit(before)
-        runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
         run = runtime.start(Takeover(Source([POLICY_COMMANDS]), Teleoperator(console, 'cc-by-4.0'), SERIALIZERS))
         try:
             steps = []

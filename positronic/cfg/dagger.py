@@ -23,7 +23,7 @@ from positronic.dagger.env_server import EnvServerRig, MakeTeleoperator
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, TABLE_TOP
 from positronic.dagger.mujoco import MujocoRig
 from positronic.dagger.rounds import ModelCommands, Rig, run
-from positronic.eval import Task
+from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.simulator.mujoco.transforms import SetBodyPosition
 from positronic.simulator.robolab import keys as robolab_keys
@@ -69,7 +69,7 @@ def lift_cube(timeout_sec: float, first_seed: int) -> Iterator[Task]:
             timeout_sec,
             prepare_args={eval_keys.SCENE: {eval_keys.SEED: seed}},
             meta={eval_keys.SEED: seed},
-            charge_inference_time=False,
+            inference_charge=InferenceCharge.NONE,
         )
 
 
@@ -144,7 +144,7 @@ def banana_in_bowl(timeout_sec: float, first_seed: int, move_m: float, turn_deg:
             timeout_sec + _VERDICT_MARGIN_SEC,
             prepare_args={eval_keys.SCENE: scene},
             meta={eval_keys.SEED: seed},
-            charge_inference_time=False,
+            inference_charge=InferenceCharge.NONE,
         )
 
 

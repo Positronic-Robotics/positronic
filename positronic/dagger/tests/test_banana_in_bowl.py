@@ -16,6 +16,7 @@ from positronic.dagger.takeover import ControlObservation
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.drivers.roboarm.models import GRIPPER_SITE, parse_ee_frames
+from positronic.eval import InferenceCharge
 from positronic.policy.base import Obs
 from positronic.policy.executor import Executor
 from positronic.policy.keys import LICENSE, TYPE
@@ -105,7 +106,7 @@ class _Run:
     def __init__(self, takes_over_at_start: bool = False):
         self.time_ns = 0
         self.truth = _Truth()
-        self.runtime = Executor(lambda: self.time_ns, simulated=True, charge_inference_time=False)
+        self.runtime = Executor(lambda: self.time_ns, simulated=True, charge=InferenceCharge.NONE)
         policy = expert.BananaInBowlExpert(_ARMS, 'test', self.truth, takes_over_at_start=takes_over_at_start)
         self.run = self.runtime.start(policy)
         self.started = False
