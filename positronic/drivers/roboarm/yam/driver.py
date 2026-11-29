@@ -877,11 +877,13 @@ class Robot(pimm.ControlSystem):
             None disables idle parking; the driver still parks on shutdown.
         :param park_tuning: How the park settles on this arm.
         :param move_tuning: How a blocking ``sync_move`` settles on this arm. Streamed commands are not settled.
-        :param grasp_tuning: How the gripper closes on an object on this arm. None keeps the close rate of i2rt and
-            finds no touch. i2rt's sim chain does not run it.
+        :param grasp_tuning: How the gripper closes on an object on this arm. None finds no touch. With None and no
+            force cap, the gripper closes at the rate of i2rt. i2rt's sim chain does not run a grasp tuning.
         :param gripper_force_cap_n: The cap in newtons on the force that the gripper closes with, until the
             ``gripper_force_cap_n`` input carries another cap. Without a ``grasp_tuning`` it acts at all times; with
-            one, only in the launch of a close and after a touch, and the arm meta names that tuning. None or 0 sets
+            one, only in the launch of a close and after a touch, and the arm meta names that tuning. The cap acts at
+            the state of the last reply, and the motor runs ahead of that state. So without a ``grasp_tuning``, a
+            capped close is slower than an uncapped close, and a lower cap above 0 closes slower. None or 0 sets
             no force cap, but a ``grasp_tuning`` still caps the launch at its ``touch_effort_nm``. i2rt's own limiter
             still holds a stalled gripper with its force limit, which the arm meta names. i2rt's sim chain runs no cap.
         :param connect: ``(channel, sim, compensation) -> i2rt Robot`` factory; the fake-mode smoke
