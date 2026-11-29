@@ -8,6 +8,8 @@ on:
     branches:
       - main
 
+# A new push to a pull request cancels the run of the push before it. A group on the ref would also cancel a queued run
+# on main, so each run on main has a group of its own.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
