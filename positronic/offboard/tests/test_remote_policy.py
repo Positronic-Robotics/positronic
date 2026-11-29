@@ -632,20 +632,6 @@ class TestADroppedConnectionReconnects:
 
         assert _observations_sent(reopened) == [{'prompt': 'pick', 'frame': 1}, {'frame': 2}]
 
-    def test_an_undelivered_change_cannot_be_omitted_by_the_next_call(self):
-        first = _connection(_ready('first', version=protocol.ProtocolVersion.V3), _answer(None))
-        second = _connection(_ready('second', version=protocol.ProtocolVersion.V3), _answer(None))
-        client = InferenceClient(_FakeWire(first, second), _ADDRESS)
-        infer = SendOnChange(['prompt']).wrap(client.new_session().infer)
-        infer({'prompt': 'A'})
-        with pytest.raises(ValueError, match='Unsupported dtype'):
-            infer({'prompt': 'B', 'frame': np.zeros(1, dtype=complex)})
-        with pytest.raises(PolicyCommandError, match='fresh run'):
-            infer({'prompt': 'B'})
-        assert _observations_sent(first) == [{'prompt': 'A'}]
-        SendOnChange(['prompt']).wrap(client.new_session().infer)({'prompt': 'B'})
-        assert _observations_sent(second) == [{'prompt': 'B'}]
-
     def test_a_drop_before_the_first_answer_closes_the_dropped_connection_before_it_dials_again(self):
         # A Modal wire parks the dropped connection's session on close, and the next dial takes it.
         dropped = _connection(_ready('first'), wire.PeerDisconnected('dropped'))

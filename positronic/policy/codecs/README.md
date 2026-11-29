@@ -100,9 +100,6 @@ Each client input supplies every selected field. The first request sends them al
 unchanged fields and carry an explicit `None` to clear a value. All other observation fields travel on every call.
 The server can inspect which fields arrived before restoring them, for example to prepare a changed demo once.
 Use immutable bytes for an encoded clip to avoid copying or serializing the clip on unchanged steps.
-If encoding or sending raises, an ordered wrapper propagates the error and refuses further calls. Open a fresh
-run so the next request initializes the receiver. Callers driving `encode()` directly must likewise discard
-the codec if they cannot deliver its output.
 
 ## Reusable codec catalog
 

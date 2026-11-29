@@ -87,20 +87,11 @@ class Codec:
         encode = telemetry.traced(
             telemetry_keys.SPAN_POLICY_ENCODE, level, **{telemetry_keys.ATTR_CODEC: type(self).__name__}
         )(self.encode)
-        stream_failed = False
 
         @telemetry.traced(telemetry.component_name(self), level)
         def call(obs: Obs) -> Any:
-            nonlocal stream_failed
-            if stream_failed:
-                raise PolicyCommandError('An ordered codec call failed. Start a fresh run to synchronize its state.')
-            try:
-                encoded = encode(dict(obs))
-                result = function(encoded)
-            except Exception:
-                # An encode can advance stream state before a downstream codec or the transport fails.
-                stream_failed = self.ordered
-                raise
+            encoded = encode(dict(obs))
+            result = function(encoded)
             if result is None:
                 return result
             try:
