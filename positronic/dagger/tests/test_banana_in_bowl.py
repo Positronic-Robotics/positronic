@@ -246,6 +246,14 @@ def test_a_wrist_turn_that_is_not_in_rad_above_pi_over_2_and_not_above_pi_fails(
         replace(_ARMS[RIGHT], wrist_turn=wrist_turn)
 
 
+@pytest.mark.parametrize('degrees,shown', [(80.0, '80'), (180.0001, '180.0001')])
+def test_the_message_of_a_wrist_turn_out_of_range_gives_the_range_and_the_turn_in_degrees(degrees, shown):
+    with pytest.raises(ValueError) as error:
+        replace(_ARMS[RIGHT], wrist_turn=np.radians(degrees))
+
+    assert str(error.value) == f'The wrist turn must be above 90 and not above 180 degrees, not {shown} degrees'
+
+
 def test_the_arm_whose_mount_is_nearer_the_banana_goes_above_it_with_the_grip_open_and_the_other_arm_parks(run):
     start, left = _down_at([0.6, -0.2, 0.55]), _down_at([0.5, 0.3, 0.5])
     commands = run.send(start, left=left)
