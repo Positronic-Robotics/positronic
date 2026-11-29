@@ -1,9 +1,11 @@
+import contextlib
 import dataclasses
 import functools
 import logging
 import math
 import subprocess
 import sys
+import threading
 import time
 import types
 from collections.abc import Callable, Iterator
@@ -98,6 +100,29 @@ I2RT_ARM_META = {
 
 
 CONTACT_RAD = 1e-6
+# What i2rt's control loop raises when a motor does not answer, as after an e-stop press (can_interface.py:71)
+SILENT_MOTOR = AssertionError('fail to communicate with the motor 1 on can_arm at can channel can0')
+
+
+class FakeControlLoop:
+    """Stands for the CAN motor chain of i2rt, whose control loop runs until a cycle of ``_set_commands`` raises."""
+
+    def __init__(self):
+        self.running = True
+        self.error: Exception | None = None
+
+    def _set_commands(self, commands: list[Any]) -> list[Any]:
+        if self.error is not None:
+            raise self.error
+        return []
+
+    def fail(self, error: Exception) -> None:
+        """Run one cycle that raises ``error``, and stop the loop as i2rt does."""
+        self.error = error
+        try:
+            self._set_commands([])
+        except Exception:
+            self.running = False
 
 
 class FakeYam(yam._FakeYam):
@@ -122,12 +147,15 @@ class FakeYam(yam._FakeYam):
         self.targets = []
         self.released_at = []
         self.closed = False
-        self.motor_chain = types.SimpleNamespace(running=True)
+        self.motor_chain = FakeControlLoop()
 
-    def stop_loop(self):
-        """Stop the control loop as i2rt does when a motor stops answering: the readings freeze and the commands
-        go nowhere."""
-        self.motor_chain.running = False
+    def stop_loop(self, error: Exception | None = SILENT_MOTOR):
+        """Stop the control loop as i2rt does when a cycle raises ``error``, or when a joint passes its limit for
+        ``None``: the readings freeze and the commands go nowhere."""
+        if error is None:
+            self.motor_chain.running = False
+        else:
+            self.motor_chain.fail(error)
         self.stuck = True
 
     def command_joint_pos(self, joint_pos):
@@ -1415,15 +1443,20 @@ class FakeMotorInterface:
         self.closed = True
 
 
+class FakeCanLoop(FakeControlLoop):
+    """A ``FakeControlLoop`` that names seven DM4310 motors on the CAN channel ``can_arm``."""
+
+    def __init__(self):
+        super().__init__()
+        self.channel = 'can_arm'
+        self.motor_list = [(motor_id, 'DM4310') for motor_id in range(1, 8)]
+        self.motor_interface = types.SimpleNamespace(control_mode='mit')
+
+
 @pytest.fixture
 def motors(rig, monkeypatch):
     """Give the rig's chain seven CAN motors, and collect every interface the driver opens to disable them."""
-    rig.vendor.motor_chain = types.SimpleNamespace(
-        running=True,
-        channel='can_arm',
-        motor_list=[(motor_id, 'DM4310') for motor_id in range(1, 8)],
-        motor_interface=types.SimpleNamespace(control_mode='mit'),
-    )
+    rig.vendor.motor_chain = FakeCanLoop()
     opened = []
     refuses = set()
 
@@ -1802,15 +1835,24 @@ def test_a_ready_call_on_a_lost_arm_opens_the_chain_again_and_moves_it_to_the_st
     np.testing.assert_allclose(reopened._pos[:6], PARK, atol=0.005)
 
 
-def test_a_chain_whose_control_loop_stopped_holds_the_arm_as_lost_until_a_ready_call_opens_it_again(world, rig):
+def _assert_estop_on_the_state_and_the_grip(rig: Rig) -> None:
+    for emitter in (rig.states, rig.grips):
+        error = _last(emitter)
+        assert isinstance(error, DeviceFault) and error.kind is FaultKind.E_STOP
+        assert 'Release the e-stop' in str(error)
+
+
+def test_an_estop_press_stays_on_the_state_and_the_grip_until_a_ready_call_opens_the_chain_again(world, rig):
     rig.raise_arm()
     rig.vendor.stop_loop()
     rig.tick(1)
+    _assert_estop_on_the_state_and_the_grip(rig)
+    emitted = len(rig.states.emitted), len(rig.grips.emitted)
 
-    for emitter in (rig.states, rig.grips):
-        error = _last(emitter)
-        assert isinstance(error, DeviceFault) and error.kind is FaultKind.ARM
-        assert 'The YAM arm is lost: the control loop of the chain stopped' in str(error)
+    rig.tick(30)
+
+    assert (len(rig.states.emitted), len(rig.grips.emitted)) == emitted
+    _assert_estop_on_the_state_and_the_grip(rig)
     reopened = FakeYam()
     rig.driver._connect = lambda channel, sim, compensation: reopened
     answer = _readier(world, rig)(None)
@@ -1818,6 +1860,41 @@ def test_a_chain_whose_control_loop_stopped_holds_the_arm_as_lost_until_a_ready_
     rig.ready()
     assert answer.result() is None
     np.testing.assert_allclose(reopened._pos[:6], RAISED, atol=0.005)
+    for emitter in (rig.states, rig.grips):
+        assert not isinstance(_last(emitter), pimm.SignalError)
+
+
+def test_a_move_during_an_estop_press_is_answered_with_an_estop_fault(world, rig):
+    rig.raise_arm()
+    move = _sync_caller(world, rig)
+    answer = move(command.JointPosition(PARK))
+    rig.tick()
+    rig.vendor.stop_loop()
+    _until_answered(rig, answer)
+
+    with pytest.raises(DeviceFault) as answered:
+        answer.result()
+    assert answered.value.kind is FaultKind.E_STOP
+    later = move(command.JointPosition(RAISED))
+    rig.tick()
+    with pytest.raises(DeviceFault) as refused:
+        later.result()
+    assert refused.value.kind is FaultKind.E_STOP
+
+
+# What i2rt's control loop raises when a motor reports an error of its own
+MOTOR_ERROR = RuntimeError('Motor error detected: motor id: 3, error: over current')
+
+
+@pytest.mark.parametrize('error', [MOTOR_ERROR, None], ids=['motor_error', 'joint_limit_halt'])
+def test_a_control_loop_that_stops_while_its_motors_answer_holds_the_arm_as_lost_and_not_as_an_estop(rig, error):
+    rig.raise_arm()
+    rig.vendor.stop_loop(error)
+    rig.tick(1)
+    for emitter in (rig.states, rig.grips):
+        fault = _last(emitter)
+        assert isinstance(fault, DeviceFault) and fault.kind is FaultKind.ARM
+        assert 'The YAM arm is lost: the control loop of the chain stopped' in str(fault)
 
 
 def test_a_ready_call_whose_chain_does_not_open_answers_its_error_and_the_next_one_opens_it(world, rig):
@@ -2371,6 +2448,30 @@ def test_an_episode_records_the_compensation_that_each_chain_runs(chains, tmp_pa
     assert {key: static[key] for key in arm_meta} == {key: dict.fromkeys(signals, v) for key, v in arm_meta.items()}
 
 
+def _all_at(chains: dict[str, yam._FakeYam], joints: np.ndarray) -> bool:
+    return all(np.allclose(chain._pos[:6], joints, atol=0.005) for chain in chains.values())
+
+
+def test_no_arm_idle_parks_from_the_ready_call_of_an_episode_until_the_harness_answers_it(chains):
+    rig = embodiment_cfg.yam_bimanual.override(cameras={}, park_after_idle_s=1.0).instantiate()
+    harness, policy = Harness(rig), _Idle()
+    with pimm.World(virtual_time=True) as world:
+        wire.wire_embodiment(world, harness, rig)
+        perform = world.pair(harness.perform_task)
+        done = world.pair(harness.done)
+        loop = world.start([harness, *rig.control_systems])
+        answer = perform(Rollout(Task('idle', None), policy, None))
+        _run_until(loop, lambda: policy.observed)
+        assert len(chains) == 2 and _all_at(chains, RAISED)
+        idle_until = world.clock.now() + 3.0
+        _run_until(loop, lambda: not _all_at(chains, RAISED) or world.clock.now() >= idle_until)
+        assert _all_at(chains, RAISED), 'an arm moved to its park pose while it waited for a command of the policy'
+        done.emit({eval_keys.SUCCESS: True})
+        _run_until(loop, answer.done)
+        assert answer.result()[eval_keys.TERMINATED]
+        _run_until(loop, lambda: _all_at(chains, PARK))
+
+
 def _opened_with(**kwargs) -> dict:
     """Start a ``Robot`` built with ``kwargs`` and return what it asked its vendor factory for."""
     seen = {}
@@ -2561,6 +2662,9 @@ class FakeMotorChain:
         self.torques.append(np.array(torques))
         return self.read_states()
 
+    def _set_commands(self, commands: list[Any]) -> list[Any]:
+        return []
+
     def close(self) -> None:
         pass
 
@@ -2593,6 +2697,64 @@ def test_the_friction_fade_runs_on_the_hardware_chain_of_i2rt(monkeypatch):
         chain.update()  # i2rt reads the speed of the cycle before
         chain.update()
         np.testing.assert_allclose(motors.torques[-1], share * STATION_FRICTION_TORQUE, atol=1e-12)
+
+
+def _i2rt_chain_of_one_motor(answer):
+    """i2rt's CAN motor chain over one DM4310 on i2rt's own CAN interface, whose bus reads ``answer()``."""
+    dm_driver = pytest.importorskip('i2rt.motor_drivers.dm_driver')
+    utils = pytest.importorskip('i2rt.motor_drivers.utils')
+    interface = object.__new__(dm_driver.DMSingleMotorCanInterface)
+    interface.__dict__.update(
+        control_mode=dm_driver.ControlMode.MIT,
+        cmd_idoffset=dm_driver.ControlMode.get_id_offset(dm_driver.ControlMode.MIT),
+        receive_mode=utils.ReceiveMode.p16,
+        name='can_arm',
+        bus=types.SimpleNamespace(send=lambda message: None, channel_info='can0'),
+        _receive_message=lambda motor_id, timeout: answer(),
+        try_receive_message=lambda motor_id: None,
+    )
+    chain = object.__new__(dm_driver.DMChainCanInterface)
+    chain.__dict__.update(
+        motor_list=[(1, 'DM4310')],
+        channel='can0',
+        motor_direction=[1],
+        motor_offset=[0.0],
+        motor_interface=interface,
+        commands=[dm_driver.MotorCmd()],
+        command_lock=threading.Lock(),
+        state_lock=threading.Lock(),
+        running=True,
+        enable_auto_recovery=False,
+        same_bus_device_driver=None,
+        _report_interval=10.0,
+        _rate_recorder=contextlib.nullcontext(),
+    )
+    return chain, utils.ReceiveMode.p16.get_receive_id(1)
+
+
+def test_the_estop_report_sees_a_motor_of_i2rt_that_stops_answering(monkeypatch):
+    """The e-stop report wraps a private member of i2rt's chain and matches an error text, so an i2rt that changes
+    either fails here."""
+    monkeypatch.setattr('time.sleep', lambda seconds: None)
+    chain, _ = _i2rt_chain_of_one_motor(lambda: None)
+    silent = yam._watch_for_silent_motors(chain)
+    with pytest.raises(AssertionError):
+        chain._set_torques_and_update_state()
+    assert not chain.running
+    assert silent.is_set()
+
+
+def test_the_estop_report_does_not_take_a_motor_error_of_i2rt_for_a_silent_motor():
+    can = pytest.importorskip('can')
+    error_code = 0x8  # a DM error code other than 0x1, which reads as no error
+    chain, answer_id = _i2rt_chain_of_one_motor(
+        lambda: can.Message(arbitration_id=answer_id, data=[error_code << 4, 0, 0, 0, 0, 0, 0, 0])
+    )
+    silent = yam._watch_for_silent_motors(chain)
+    with pytest.raises(RuntimeError, match='Motor error detected'):
+        chain._set_torques_and_update_state()
+    assert not chain.running
+    assert not silent.is_set()
 
 
 GRIPPER_OPEN_RAD = 6.57  # the motor turn over the stroke of i2rt's linear 4310 gripper, which closes at 0 rad
