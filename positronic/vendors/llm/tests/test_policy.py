@@ -670,6 +670,11 @@ def test_a_table_contact_height_must_be_finite(z):
         llm(model='test', table_contact_z=z)
 
 
+def test_a_table_contact_height_is_refused_for_named_arms():
+    with pytest.raises(ValueError, match='table_contact_z is available only for ONE_ARM'):
+        llm_bimanual(model='test', table_contact_z=0.05)
+
+
 def test_a_partial_close_reports_the_requested_finger_opening_as_its_target():
     metadata = {}
     conversation = Conversation(llm(model='test'), metadata.__setitem__)

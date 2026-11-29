@@ -542,7 +542,7 @@ class LLMPolicy(Policy):
 
     ``arms`` is ``keys.ONE_ARM`` or the names of the arms. ``min_hand_distance`` and ``max_tracking_error`` are in
     metres. ``camera_mounts`` states the cameras attached to a hand in the prompt. ``table_contact_z`` is the z in
-    metres of the hand position where the fingertips touch the table, and it adds grasp facts to the prompt.
+    metres of the hand position of one arm where the fingertips touch the table.
     """
 
     def __init__(
@@ -585,6 +585,9 @@ class LLMPolicy(Policy):
             raise ValueError(f'cache_ttl must be one of {get_args(CacheTTL)}')
         if table_contact_z is not None and not math.isfinite(table_contact_z):
             raise ValueError('table_contact_z must be finite')
+        # The hands of named arms can touch the table at different heights.
+        if table_contact_z is not None and arms != keys.ONE_ARM:
+            raise ValueError('table_contact_z is available only for ONE_ARM')
         # A provider cache setting adds cache points with their own TTL, and Anthropic refuses a shorter TTL before
         # a longer one.
         caching = [
