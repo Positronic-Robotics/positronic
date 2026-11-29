@@ -18,7 +18,8 @@ _TRAIN = (*_STUB, 'train', '--input_path={converted}', '--output_dir={checkpoint
 
 # Stubs of the commands of the key host and of the VM, which keep their state in the folder `state`:
 # - `nebius`: `compute instance create` writes `vm-<n>.json` with the arguments, and `delete` renames it to
-#   `vm-<n>.deleted`. A VM runs at once, at the address `vm-<n>`.
+#   `vm-<n>.deleted`. A VM is STOPPED and reconciles at the first check, as a new Nebius VM is, and then it runs at the
+#   address `vm-<n>`.
 # - `ssh` runs the command on this host, with the stubs of the VM and the files of the VM in `state/<address>`.
 # - `docker run` runs the job at once, and `wait` and `logs` give its exit code and its output.
 _NEBIUS = """
@@ -40,8 +41,13 @@ elif command == ['compute', 'instance', 'list']:
 elif command == ['compute', 'instance', 'get-by-name']:
     name = arguments[arguments.index('--name') + 1]
     [vm] = [path.stem for path in state.glob('vm-*.json') if json.loads(path.read_text())['name'] == name]
-    interface = {'public_ip_address': {'address': f'{vm}/32'}}
-    print(json.dumps({'status': {'state': 'RUNNING', 'network_interfaces': [interface]}}))
+    seen = state / f'{vm}.seen'
+    if not seen.exists():
+        seen.touch()
+        print(json.dumps({'status': {'state': 'STOPPED', 'reconciling': True}}))
+    else:
+        interface = {'public_ip_address': {'address': f'{vm}/32'}}
+        print(json.dumps({'status': {'state': 'RUNNING', 'network_interfaces': [interface]}}))
 elif command == ['compute', 'instance', 'delete']:
     vm = arguments[arguments.index('--id') + 1].removeprefix('computeinstance-')
     (state / f'{vm}.json').rename(state / f'{vm}.deleted')

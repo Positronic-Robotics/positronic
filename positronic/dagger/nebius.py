@@ -36,8 +36,8 @@ _VM_URLS = '/tmp/dagger-urls.json'
 _CONTAINER = 'dagger-job'
 # The exit code of ssh when it cannot reach the VM.
 _SSH_FAILED = 255
-# The states of a VM that stopped or goes away.
-_STOPPED = ('STOPPING', 'STOPPED', 'DELETING', 'ERROR')
+# The states of a VM that stopped, when it does not reconcile. A new VM is STOPPED and reconciles until it starts.
+_STOPPED = ('STOPPED', 'ERROR')
 _RUN_NAME = re.compile(r'[a-z0-9][a-z0-9-]*')
 
 
@@ -114,7 +114,7 @@ class GpuVm:
     def _address(self, project: str, name: str, poll_s: float) -> str:
         """The public address of the VM ``name``, when it runs."""
         while (status := self._status(project, name))['state'] != 'RUNNING':
-            if status['state'] in _STOPPED:
+            if status['state'] == 'DELETING' or (status['state'] in _STOPPED and not status.get('reconciling')):
                 raise RuntimeError(f'The VM {name} is {status["state"]} before it runs')
             time.sleep(poll_s)
         return status['network_interfaces'][0]['public_ip_address']['address'].split('/')[0]
