@@ -151,8 +151,8 @@ def test_calls_pipeline_while_model_execution_and_replies_stay_ordered(serving, 
         session.close()
 
 
-def test_pipeline_timeout_fails_unanswered_calls_and_closes_session(serving, watch_sends):
-    release = threading.Event()
+def test_pipeline_timeout_fails_unanswered_calls_and_closes_session(serving, watch_sends, monkeypatch):
+    release, both_sent = threading.Event(), threading.Event()
 
     class StalledSession(Session):
         def infer(self, observation):
@@ -168,12 +168,21 @@ def test_pipeline_timeout_fails_unanswered_calls_and_closes_session(serving, wat
         session = InferenceClient(*endpoint, infer_timeout=0.5).new_session()
         assert session.infer({'index': 0}) == 0
         sent = watch_sends(session)
+        recv = session._conn.recv
+
+        def recv_after_both_sends(timeout=None):
+            # A timeout in this wait closes the session. The wait starts after both sends, so both calls are in flight.
+            assert both_sent.wait(5)
+            return recv(timeout)
+
+        monkeypatch.setattr(session._conn, 'recv', recv_after_both_sends)
         with ThreadPoolExecutor(max_workers=2) as pool:
             try:
                 answers = []
                 for index in (1, 2):
                     answers.append(pool.submit(session.infer, {'index': index}))
                     assert sent.acquire(timeout=2)
+                both_sent.set()
                 for answer in answers:
                     with pytest.raises((TimeoutError, wire.PeerDisconnected)):
                         answer.result(timeout=3)
@@ -181,6 +190,7 @@ def test_pipeline_timeout_fails_unanswered_calls_and_closes_session(serving, wat
                     session.infer({'index': 3})
             finally:
                 release.set()
+                both_sent.set()
         session.close()
 
 

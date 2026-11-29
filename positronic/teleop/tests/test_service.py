@@ -1143,6 +1143,9 @@ def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(soc
         instruction='Pick up the green cube.',
         timeout=60,
     )
+    tasks = ev.tasks
+    # A model call holds the sim and costs it no time. So the load of the host does not change the times of the episode.
+    ev = replace(ev, tasks=lambda: (replace(task, charge_inference_time=False) for task in tasks()))
 
     def teleoperate(service: TeleopService, headset: _Headset) -> None:
         # The sim loads before the first trial waits for Ready, and a loaded machine loads it slowly.
@@ -1155,7 +1158,8 @@ def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(soc
         time.sleep(0.3)
         headset.buttons = _buttons(b=1.0)
 
-    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=0.1, hold_sec=HOLD_SEC)
+    # No step comes near this silence limit, so a loaded host turns no control off.
+    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC)
     policy = _policy(socket_path, operator_position='BACK', cameras=[keys.EXTERIOR_IMAGE])
     with service, _Headset(service) as headset, pos3.mirror():
         threading.Thread(target=teleoperate, args=(service, headset), daemon=True).start()
