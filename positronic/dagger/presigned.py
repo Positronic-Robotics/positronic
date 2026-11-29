@@ -13,8 +13,8 @@ A folder moves as a tar archive in parts of at most ``PART_BYTES``, and then a m
 last, so it shows that the folder is complete.
 
 ``sign_rig`` signs the URLs of the round driver for each round of a run, and ``sign_job`` the URLs of the GPU job of one
-round. ``positronic.dagger.nebius`` signs them and runs the GPU jobs. On the round driver, ``PresignedTrainer`` is the
-trainer. On the GPU job::
+round. ``positronic.dagger.nebius`` signs them and runs each GPU job on a VM. On the round driver, ``PresignedTrainer``
+is the trainer. On the GPU job::
 
     python -m positronic.dagger.presigned job --urls=/run/dagger/urls.json
 """

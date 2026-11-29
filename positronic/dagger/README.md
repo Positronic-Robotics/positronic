@@ -32,7 +32,7 @@ On a real rig, these parts do not change:
 | [The teleop device](#the-teleop-device) | `Teleoperator` ([`teleoperator.py`](teleoperator.py)), in `Rig.harness` | No |
 | [The rig operator](#the-rig-operator) | The `scene` prepare handler and the `done` signal of the harness | No |
 | [The tasks](#the-tasks) | `tasks` of `run`, as `Task` ([`eval/__init__.py`](../eval/__init__.py)) | No |
-| [The host of the trainer and of the policy server](#the-host-of-the-trainer-and-of-the-policy-server) | `model` and `trainer` of `run`, as `ModelCommands` and `Trainer` ([`rounds.py`](rounds.py)) | Yes. The server runs on the host of the round driver, and the trainer there or on a Nebius GPU job |
+| [The host of the trainer and of the policy server](#the-host-of-the-trainer-and-of-the-policy-server) | `model` and `trainer` of `run`, as `ModelCommands` and `Trainer` ([`rounds.py`](rounds.py)) | Yes. The server runs on the host of the round driver, and the trainer there or on a Nebius GPU VM |
 | [The `Rig`](#the-rig) | `rig` of `run`, as `Rig` ([`rounds.py`](rounds.py)) | Only for the simulators |
 | [The identities and the licenses](#the-identities-and-the-licenses) | `meta()` of each source, and `inference.policy` in the record | In part |
 
@@ -142,35 +142,39 @@ The rig operator is a person at the rig. In simulation, the simulator does the w
 - **The trainer on the host of the round driver.** `LocalTrainer`, the default, runs the train command in the
   environment of the round driver with the `lerobot_0_3_3` extra ([LeRobot ACT](../vendors/lerobot_0_3_3/README.md)).
   That README names what the host needs.
-- **The trainer on a GPU job.** `PresignedTrainer` ([`presigned.py`](presigned.py)) trains each round on a Nebius GPU
-  job, through S3. The round driver and the job get presigned URLs for the objects of their rounds, and no key.
-  [Train on a Nebius GPU job](#train-on-a-nebius-gpu-job) gives the steps.
+- **The trainer on a GPU VM.** `PresignedTrainer` ([`presigned.py`](presigned.py)) trains each round on a Nebius GPU
+  VM, through S3. The round driver and the job on the VM get presigned URLs for the objects of their rounds, and no key.
+  [Train on a Nebius GPU VM](#train-on-a-nebius-gpu-vm) gives the steps.
 
-#### Train on a Nebius GPU job
+#### Train on a Nebius GPU VM
 
-Three hosts take part. The rig host runs the round driver. The key host holds the S3 key of the bucket and a Nebius CLI
-profile. The GPU job trains one round.
+Three hosts take part. The rig host runs the round driver. The key host holds the S3 key of the bucket, a Nebius CLI
+profile and an ssh key. A GPU VM trains one round.
 
 - **Each round.** The round driver puts the records of the round under `runs/<run>/round-<n>/episodes/`, and the
-  converted dataset and the train command under `dataset/`. The key host sees the dataset and starts the job. The job
-  gets the dataset, runs the train command, and puts the checkpoint under `checkpoints/`. The round driver gets the
-  checkpoint into the `checkpoint` folder of the round, and serves it in the next round.
-- **A failure.** The key host gives each round up to `attempts` jobs. When no job puts a checkpoint, it puts
-  `checkpoints/failure.json`, and the round driver stops with its text. The log of each job is on the key host.
+  converted dataset and the train command under `dataset/`. The key host sees the dataset and creates a preemptible VM.
+  The job on the VM gets the dataset, runs the train command, and puts the checkpoint under `checkpoints/`. The key
+  host keeps the log of the job and deletes the VM. The round driver gets the checkpoint into the `checkpoint` folder
+  of the round, and serves it in the next round.
+- **A failure.** The key host gives each round up to `attempts` VMs. When no VM puts a checkpoint, it puts
+  `checkpoints/failure.json`, and the round driver stops with its text.
+- **The labels.** Each VM has the labels `run`, `kind=train`, `deadline` (the create time and `hours`) and
+  `max_restarts=0`, and the labels of `--vm.labels`. In the lab project, the watcher of the project deletes a VM with
+  no deadline, and it sends its notices to the `lane` label.
 - **The image.** The job runs the image of `docker/Dockerfile.training` with
   `--build-arg EXTRAS='--extra lerobot_0_3_3 --no-dev'`. Its PyTorch is the CUDA 12.8 build, which has kernels for
-  Blackwell GPUs.
+  Blackwell GPUs. The VM pulls the image with the registry login of the key host.
 - **The URLs.** The URLs of the round driver are valid for 7 days from the start of the key host. A file of URLs gives
   access to its objects until the URLs expire, so keep it from other users.
 
 The steps:
 
-1. On the key host, start the jobs of a run with a new name. Give the S3 key, the region and the endpoint in the AWS
+1. On the key host, start the VMs of a run with a new name. Give the S3 key, the region and the endpoint in the AWS
    environment:
 
    ```bash
    uv run --locked python -m positronic.dagger.nebius --run=yambox-1 --rounds=3 --rig_urls=~/dagger/yambox-1.json \
-     --job.image=cr.uk-south1.nebius.cloud/<registry>/dagger-act:<tag>
+     --vm.image=cr.uk-south1.nebius.cloud/<registry>/dagger-act:<tag> --vm.labels='{"lane": "sasha"}'
    ```
 
 2. Copy the file of URLs, `~/dagger/yambox-1.json`, to the rig host.
