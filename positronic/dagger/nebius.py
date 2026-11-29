@@ -231,15 +231,15 @@ def _exists(s3: Any, bucket: str, key: str) -> bool:
 
 
 def _train_round(
-    s3: Any, bucket: str, run: str, index: int, vm: GpuVm, attempts: int, poll_s: float, logs: Path
+    s3: Any, bucket: str, run: str, index: int, vm: GpuVm, attempts: int, parts: int, poll_s: float, logs: Path
 ) -> None:
-    """Wait for the dataset of round ``index`` of the run ``run``, and train it on up to ``attempts`` VMs ``vm``. Raise
-    when no VM puts the checkpoint."""
+    """Wait for the dataset of round ``index`` of the run ``run``, and train it on up to ``attempts`` VMs ``vm``. A
+    folder of the job gets the URLs of ``parts`` parts. Raise when no VM puts the checkpoint."""
     prefix = presigned.round_prefix(run, index)
     while not _exists(s3, bucket, prefix + presigned.DATASET + presigned.MANIFEST):
         time.sleep(poll_s)
     for attempt in range(1, attempts + 1):
-        urls = presigned.sign_job(s3, bucket, run, index, vm.hours * 3600 + 3600)
+        urls = presigned.sign_job(s3, bucket, run, index, parts, vm.hours * 3600 + 3600)
         log = logs / f'{run}-round-{index}-{attempt}.log'
         try:
             exit_code = vm.run(f'dagger-{run}-round-{index}-{attempt}', run, urls, log, poll_s)
@@ -252,25 +252,36 @@ def _train_round(
     raise RuntimeError(f'{attempts} VMs ended with no checkpoint. Their logs are in {logs} on the key host')
 
 
-@cfn.config(bucket='positronic-dagger', attempts=2, expires_s=7 * 24 * 3600, poll_s=30.0, vm=cfn.Config(GpuVm))
+@cfn.config(
+    bucket='positronic-dagger', attempts=2, parts=16, expires_s=7 * 24 * 3600, poll_s=30.0, vm=cfn.Config(GpuVm)
+)
 def train_rounds(
-    run: str, rounds: int, rig_urls: str, vm: GpuVm, bucket: str, attempts: int, expires_s: int, poll_s: float
+    run: str,
+    rounds: int,
+    rig_urls: str,
+    vm: GpuVm,
+    bucket: str,
+    attempts: int,
+    parts: int,
+    expires_s: int,
+    poll_s: float,
 ) -> None:
     """Train each of the ``rounds`` rounds of the DAgger run ``run`` on a GPU VM ``vm``, from the objects of the run in
-    ``bucket``. The URLs of the round driver go to ``rig_urls`` and are valid for ``expires_s`` seconds. A round gets
-    up to ``attempts`` VMs. It checks the bucket and the VMs every ``poll_s`` seconds. When it stops in a round, it puts
-    a failure for that round and each later round, which stops the round driver."""
+    ``bucket``. The URLs of the round driver go to ``rig_urls`` and are valid for ``expires_s`` seconds. A folder of a
+    round moves in at most ``parts`` parts of ``presigned.PART_BYTES``. A round gets up to ``attempts`` VMs. It checks
+    the bucket and the VMs every ``poll_s`` seconds. When it stops in a round, it puts a failure for that round and
+    each later round, which stops the round driver."""
     if not _RUN_NAME.fullmatch(run):
         raise ValueError(f'A run name has lowercase letters, digits and hyphens, not {run!r}')
     s3 = boto3.client('s3', config=Config(signature_version='s3v4'))
     if s3.list_objects_v2(Bucket=bucket, Prefix=presigned.run_prefix(run), MaxKeys=1).get('KeyCount', 0):
         raise ValueError(f'The bucket {bucket} has objects of the run {run}. Give the run a new name')
     output = Path(rig_urls).expanduser()
-    presigned.write_rig_urls(output, presigned.sign_rig(s3, bucket, run, rounds, expires_s))
+    presigned.write_rig_urls(output, presigned.sign_rig(s3, bucket, run, rounds, parts, expires_s))
     logging.info('The URLs of the round driver for %d rounds of %s are in %s', rounds, run, output)
     for index in range(rounds):
         try:
-            _train_round(s3, bucket, run, index, vm, attempts, poll_s, output.parent)
+            _train_round(s3, bucket, run, index, vm, attempts, parts, poll_s, output.parent)
         except BaseException as error:
             for later in range(index, rounds):
                 key = presigned.round_prefix(run, later) + presigned.CHECKPOINTS + presigned.FAILURE
