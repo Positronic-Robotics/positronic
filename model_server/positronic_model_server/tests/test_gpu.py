@@ -54,3 +54,43 @@ def test_cuda_visible_devices_exposes_the_cards_up_to_its_first_entry_that_names
     nvidia_smi(FOUR_CARDS)
     monkeypatch.setenv(gpu.CUDA_VISIBLE_DEVICES, devices)
     assert gpu.visible_gpus() == names
+
+
+PRO_6000 = 'NVIDIA RTX PRO 6000 Blackwell Server Edition'
+MIG_CARDS = (
+    'if [ "$1" = "-L" ]; then\n'
+    f'echo "GPU 0: {PRO_6000} (UUID: GPU-aaaa0000)"\n'
+    'echo "  MIG 1g.24gb     Device  0: (UUID: MIG-1111aaaa)"\n'
+    'echo "  MIG 1g.24gb     Device  1: (UUID: MIG-2222bbbb)"\n'
+    f'echo "GPU 1: {L40S} (UUID: GPU-bbbb1111)"\n'
+    'else\n'
+    f'echo "0, GPU-aaaa0000, {PRO_6000}"\n'
+    f'echo "1, GPU-bbbb1111, {L40S}"\n'
+    'fi'
+)
+
+
+@pytest.mark.parametrize(
+    ('devices', 'names'),
+    [
+        ('MIG-2222bbbb', [PRO_6000]),
+        ('MIG-1111', [PRO_6000]),
+        ('MIG-GPU-aaaa0000/1/0', [PRO_6000]),
+        ('MIG-GPU-bbbb1111/0/0', [L40S]),
+        ('MIG-1111aaaa,1', [PRO_6000, L40S]),
+        ('MIG-9999cccc', []),
+    ],
+)
+def test_a_mig_entry_in_cuda_visible_devices_names_the_card_that_holds_the_slice(
+    nvidia_smi, monkeypatch, devices, names
+):
+    nvidia_smi(MIG_CARDS)
+    monkeypatch.setenv(gpu.CUDA_VISIBLE_DEVICES, devices)
+    assert gpu.visible_gpus() == names
+
+
+def test_a_mig_entry_with_no_slice_listing_gives_no_list_and_an_error(nvidia_smi, monkeypatch, caplog):
+    nvidia_smi(f'if [ "$1" = "-L" ]; then exit 9; fi\necho "0, GPU-aaaa0000, {PRO_6000}"')
+    monkeypatch.setenv(gpu.CUDA_VISIBLE_DEVICES, 'MIG-1111aaaa')
+    assert gpu.visible_gpus() is None
+    assert [record.levelno for record in caplog.records] == [logging.ERROR]
