@@ -13,7 +13,14 @@ class Change:
 
     def __init__(self, path, patch, head='', status=pin_move.MODIFIED):
         self.path, self.head = path, head
-        self.entry = {pin_move.FILE_NAME: path, pin_move.FILE_STATUS: status, pin_move.FILE_PATCH: patch}
+        lines = patch.splitlines()
+        self.entry = {
+            pin_move.FILE_NAME: path,
+            pin_move.FILE_STATUS: status,
+            pin_move.FILE_PATCH: patch,
+            pin_move.FILE_ADDITIONS: sum(line.startswith('+') for line in lines),
+            pin_move.FILE_DELETIONS: sum(line.startswith('-') for line in lines),
+        }
 
 
 def is_pin_move(changes, *on_branch):
@@ -132,6 +139,20 @@ def test_a_file_without_a_patch_is_refused():
     binary = Change('assets/logo.png', '')
     del binary.entry[pin_move.FILE_PATCH]
     assert not is_pin_move([*A_PIN_MOVE, binary], NEW_SHA)
+
+
+def test_a_patch_cut_off_by_the_diff_limits_is_refused():
+    """GitHub drops the end of a large patch, and the dropped part can change code."""
+    cut_off = Change(REVISION.path, REVISION.entry[pin_move.FILE_PATCH])
+    cut_off.entry[pin_move.FILE_ADDITIONS] += 1
+    assert not is_pin_move([CLIENT, cut_off, EVALS, ROOT, LOCK], NEW_SHA)
+    cut_off.entry[pin_move.FILE_ADDITIONS] -= 1
+    cut_off.entry[pin_move.FILE_DELETIONS] += 1
+    assert not is_pin_move([CLIENT, cut_off, EVALS, ROOT, LOCK], NEW_SHA)
+
+
+def test_a_patch_whose_counts_match_the_file_entry_is_read():
+    assert is_pin_move([CLIENT, Change(REVISION.path, REVISION.entry[pin_move.FILE_PATCH]), EVALS, ROOT, LOCK], NEW_SHA)
 
 
 def test_version_fields_alone_move_no_pin():

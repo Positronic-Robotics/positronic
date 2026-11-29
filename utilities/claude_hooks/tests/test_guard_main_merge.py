@@ -712,14 +712,22 @@ BASE = 'd' * 40
 REVISION_PATCH = "@@ -1 +1 @@\n-REVISION = '{}'\n+REVISION = '{}'".format('a' * 40, 'b' * 40)
 
 
-def pin_move_github(patch, compare_status='ahead', head=HEAD, allow_auto_merge=False, project_files=None):
+def pin_move_github(
+    patch, compare_status='ahead', head=HEAD, allow_auto_merge=False, merge_queue=None, project_files=None
+):
     """A `gh api` stand-in serving one repository, one pull request at `head`, its compare and file reads.
 
     `project_files` maps a changed project file to its (patch, text at the head commit).
     """
     project_files = project_files or {}
     files = [
-        {pin_move.FILE_NAME: name, pin_move.FILE_STATUS: pin_move.MODIFIED, pin_move.FILE_PATCH: file_patch}
+        {
+            pin_move.FILE_NAME: name,
+            pin_move.FILE_STATUS: pin_move.MODIFIED,
+            pin_move.FILE_PATCH: file_patch,
+            pin_move.FILE_ADDITIONS: sum(line.startswith('+') for line in file_patch.splitlines()),
+            pin_move.FILE_DELETIONS: sum(line.startswith('-') for line in file_patch.splitlines()),
+        }
         for name, file_patch in [('evals/evals.py', patch), *((n, fp) for n, (fp, _) in project_files.items())]
     ]
     contents = {
@@ -727,10 +735,13 @@ def pin_move_github(patch, compare_status='ahead', head=HEAD, allow_auto_merge=F
         for name, (_, text) in project_files.items()
     }
 
-    def gh_json(path, deadline):
+    def gh_json(path, deadline, fields=()):
         path = path.replace(GUARDED.casefold(), GUARDED)  # the guard reads the repository by its casefolded name
-        if path == f'repos/{GUARDED}':
-            return {'allow_auto_merge': allow_auto_merge}
+        if path == 'graphql':
+            asked = dict(fields)
+            assert f'{asked["owner"]}/{asked["name"]}'.casefold() == GUARDED.casefold() and asked['branch'] == 'main'
+            settings = {'autoMergeAllowed': allow_auto_merge, 'mergeQueue': merge_queue}
+            return {'data': {'repository': settings}}
         if path == f'repos/{GUARDED}/pulls/103':
             return {'head': {'sha': head}, 'base': {'sha': BASE}}
         if path == f'repos/{GUARDED}/compare/{BASE}...{HEAD}':
@@ -773,6 +784,12 @@ def test_only_moves_pins_is_false_where_the_repository_allows_auto_merge():
     assert not gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=auto)
 
 
+def test_only_moves_pins_is_false_where_the_guarded_branch_has_a_merge_queue():
+    """A queue turns a merge with pending checks into an auto-merge, whatever the repository allows."""
+    queued = pin_move_github(REVISION_PATCH, merge_queue={'id': 'MQ_1'})
+    assert not gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=queued)
+
+
 def test_a_pin_lookup_github_does_not_answer_refuses_naming_the_reason(git):
     def unknown_revision(number, slug, head):
         return gmm.only_moves_pins(number, slug, head, gh_json=pin_move_github(REVISION_PATCH, compare_status=None))
@@ -782,8 +799,9 @@ def test_a_pin_lookup_github_does_not_answer_refuses_naming_the_reason(git):
 
 
 def test_a_pin_lookup_answered_in_an_unexpected_shape_refuses():
-    def no_head(path, deadline):
-        return {'allow_auto_merge': False} if path == f'repos/{GUARDED}' else {}
+    def no_head(path, deadline, fields=()):
+        settings = {'autoMergeAllowed': False, 'mergeQueue': None}
+        return {'data': {'repository': settings}} if path == 'graphql' else {}
 
     with pytest.raises(gmm.GitHubReadError):
         gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=no_head)

@@ -508,12 +508,14 @@ class GitHubReadError(RuntimeError):
     """A GitHub read that a merge verdict needs got no answer: the stack or the diff of the pull request is unknown."""
 
 
-def _gh_json(path: str, deadline: float):
+def _gh_json(path: str, deadline: float, fields: tuple[tuple[str, str], ...] = ()):
+    """The JSON that `gh api` answers for `path`. Each of `fields` goes as `-f key=value`, which makes it a POST."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise GitHubReadError(f'`gh api {path}` did not run: the GitHub reads ran out of time')
+    args = [arg for key, value in fields for arg in ('-f', f'{key}={value}')]
     try:
-        done = subprocess.run(['gh', 'api', path], capture_output=True, text=True, timeout=remaining)
+        done = subprocess.run(['gh', 'api', path, *args], capture_output=True, text=True, timeout=remaining)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise GitHubReadError(f'`gh api {path}` did not run: {e}') from None
     if done.returncode != 0:
@@ -555,14 +557,23 @@ def merged_along_with(number: int, guarded_slug: str, gh_json=_gh_json) -> list[
 PIN_MOVE_LOOKUP_BUDGET_S = 15
 
 
+# The two settings that let a merge land later than the command: auto-merge, and a merge queue on
+# the branch. Only GraphQL reports a queue that branch protection sets without admin access.
+MERGE_SETTINGS_QUERY = (
+    'query($owner: String!, $name: String!, $branch: String!) {'
+    ' repository(owner: $owner, name: $name) { autoMergeAllowed mergeQueue(branch: $branch) { id } } }'
+)
+
+
 def only_moves_pins(number: int, guarded_slug: str, head: str, gh_json=_gh_json) -> bool:
     """Whether the pull request at commit `head` only moves pins, each revision to a commit on the guarded branch.
 
     A merge of such a pull request adds no code that a human did not review on that branch, so it
     needs no receipt. The diff is read at `head`, and the merge must name the same commit, so a later
-    push cannot ride on the verdict. A repository that allows auto-merge gets no verdict: an
-    auto-merge can land a later push. Raises `GitHubReadError` when GitHub does not answer a read,
-    an unknown revision included.
+    push cannot ride on the verdict. A repository that allows auto-merge gets no verdict, and a
+    guarded branch with a merge queue gets none: the queue turns a merge with pending checks into an
+    auto-merge, whatever the repository allows. An auto-merge can land a later push. Raises
+    `GitHubReadError` when GitHub does not answer a read, an unknown revision included.
     """
     if not re.fullmatch(r'[0-9a-f]{40}', head):
         return False
@@ -572,8 +583,11 @@ def only_moves_pins(number: int, guarded_slug: str, head: str, gh_json=_gh_json)
         compared = gh_json(f'repos/{guarded_slug}/compare/{revision}...{GUARDED_BRANCH}', deadline)
         return isinstance(compared, dict) and compared.get('status') in ('ahead', 'identical')
 
+    owner, _, name = guarded_slug.partition('/')
+    fields = (('query', MERGE_SETTINGS_QUERY), ('owner', owner), ('name', name), ('branch', GUARDED_BRANCH))
     try:
-        if gh_json(f'repos/{guarded_slug}', deadline).get('allow_auto_merge') is not False:
+        settings = gh_json('graphql', deadline, fields)['data']['repository']
+        if settings['autoMergeAllowed'] is not False or settings['mergeQueue'] is not None:
             return False
         pull = gh_json(f'repos/{guarded_slug}/pulls/{number}', deadline)
         if pull['head']['sha'] != head:

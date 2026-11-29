@@ -29,6 +29,8 @@ from typing import NamedTuple
 FILE_NAME = 'filename'
 FILE_STATUS = 'status'
 FILE_PATCH = 'patch'
+FILE_ADDITIONS = 'additions'
+FILE_DELETIONS = 'deletions'
 MODIFIED = 'modified'
 
 
@@ -196,6 +198,17 @@ def _add_file(patch: str, kind: FileKind, project: _Project | None, moves: Moves
     return True
 
 
+def _is_whole(patch: str, entry: dict) -> bool:
+    """Whether the patch holds every line that the file entry counts.
+
+    GitHub cuts off the patch of a large diff, and the part that it drops can change code.
+    """
+    lines = patch.splitlines()
+    added = sum(line.startswith('+') for line in lines)
+    removed = sum(line.startswith('-') for line in lines)
+    return entry.get(FILE_ADDITIONS) == added and entry.get(FILE_DELETIONS) == removed
+
+
 def moves_of(files: list[dict], read_file: Callable[[str], str]) -> Moves | None:
     """The values that the files move, or None when a change is more than a moved value.
 
@@ -204,7 +217,7 @@ def moves_of(files: list[dict], read_file: Callable[[str], str]) -> Moves | None
     moves = Moves(set(), set(), set(), set())
     for entry in files:
         patch = entry.get(FILE_PATCH)
-        if entry.get(FILE_STATUS) != MODIFIED or not isinstance(patch, str):
+        if entry.get(FILE_STATUS) != MODIFIED or not isinstance(patch, str) or not _is_whole(patch, entry):
             return None
         path = str(entry.get(FILE_NAME) or '')
         kind = next((k for k in FileKind if k.value == path.rpartition('/')[2]), FileKind.OTHER)
