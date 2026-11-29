@@ -256,8 +256,7 @@ class _Clock:
 def _start_ready_after(monkeypatch, seconds: float) -> None:
     """Start the subprocess on a fake clock, with a server that accepts connections `seconds` after the start."""
     clock = _Clock()
-    monkeypatch.setattr(server_utils.time, 'monotonic', clock.monotonic)
-    monkeypatch.setattr(server_utils.time, 'sleep', clock.sleep)
+    monkeypatch.setattr(server_utils, 'time', clock)
     monkeypatch.setattr(OpenpiSubprocess, '_is_ready', lambda self: clock.now >= seconds)
     _stub_popen(monkeypatch).return_value.poll.return_value = None
     OpenpiSubprocess(checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_droid', infer_timeout=120.0).start()

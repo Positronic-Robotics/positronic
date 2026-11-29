@@ -14,6 +14,7 @@ from shared.faceblur import FaceBlurrer, _self_check_frame
 
 import pimm
 from positronic import keys
+from positronic.eval import InferenceCharge
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import ACTION
 from positronic.policy.executor import Executor
@@ -218,8 +219,8 @@ def test_a_call_may_find_its_connection_closed_again_after_a_wait_that_dreamapi_
 
 def test_a_call_after_an_idle_gap_starts_a_new_session(model, gateway, tmp_path, monkeypatch):
     model(_request(), session_id='a')
-    clock = server.time.monotonic() + 61.0
-    monkeypatch.setattr(server.time, 'monotonic', lambda: clock)
+    clock = time.monotonic() + 61.0
+    monkeypatch.setattr(server, 'time', types.SimpleNamespace(monotonic=lambda: clock, sleep=time.sleep))
 
     model(_request(), session_id='a')
     model.end_session('a')
@@ -463,7 +464,7 @@ def test_the_arm_plays_each_chunk_on_time_with_no_stop_between_chunks(monkeypatc
     view = np.zeros((4, 4, 3), np.uint8)
     obs = dict.fromkeys((keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE), view)
     with pimm.World(virtual_time=True) as world:
-        runtime = Executor(world.clock.now_ns, simulated=True, charge_inference_time=False)
+        runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
 
         def submit(function, request):
             # Each row holds the time that DreamAPI plans it for: the observation, and then one row per period.
