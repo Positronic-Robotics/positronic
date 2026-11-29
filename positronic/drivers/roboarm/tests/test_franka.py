@@ -205,7 +205,7 @@ class FakeArm:
 # The safe inputs as the lab control box reports them while the arm moves under a policy.
 MOVING = {'guidingEnableButton': 'Inactive', 'x31': 'Active', 'x32': 'Inactive', 'x33': 'Inactive', 'x4': 'Inactive'}
 # The safe inputs as the lab control box reports them in SafetyError, with nobody at the arm.
-IN_SAFETY_ERROR = {'guidingEnableButton': 'Active', 'x31': 'Active', 'x32': 'Active', 'x33': 'Active', 'x4': 'Active'}
+IN_SAFETY_ERROR = dict.fromkeys(MOVING, 'Active')
 
 
 class FakeDesk:
@@ -3257,7 +3257,8 @@ def test_a_recover_call_reboots_a_box_in_safety_error_though_desk_reports_the_en
 
 def test_a_recover_call_reboots_no_box_in_safety_error_while_the_emergency_stop_reads_pressed(desk, world, monkeypatch):
     desk.safety_error = True
-    desk.safe_inputs.update(IN_SAFETY_ERROR, x31=STOPPED)
+    desk.safe_inputs.update(IN_SAFETY_ERROR)
+    desk.safe_inputs[franka.EMERGENCY_STOP_INPUT] = STOPPED
     monkeypatch.setattr(franka.pf, 'Robot', lambda *_args, **_kwargs: pytest.fail('the driver connected'))
     run = _start_run(world, _driver(FakeArm(PARK)))
     mark = len(desk.calls)
