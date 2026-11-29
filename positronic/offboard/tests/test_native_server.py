@@ -95,6 +95,59 @@ def test_v3_client_preserves_native_markers_in_metadata_and_results(serving):
             session.close()
 
 
+def test_send_on_change_restores_each_sessions_inputs_from_only_the_changed_fields(serving):
+    received, restored = [], []
+    schedule = InferenceSchedule(
+        10,
+        request_timing=RequestTiming.every(0.1),
+        merge=TrajectoryMerge.at_observation(),
+        latency_estimate=ConstantDuration(),
+    )
+
+    class RecordingSession(Session):
+        def __init__(self):
+            self.fields = serialization.RetainedFields(['prompt', 'clip'])
+            super().__init__(spec.sequence(schedule.to_spec(), self.fields.client_spec()))
+
+        def infer(self, observation):
+            received.append({k: v for k, v in observation.items() if k in ('prompt', 'clip', 'frame')})
+            restored.append(self.fields.restore(observation))
+
+    class RecordingModel(Model):
+        def prepare_session(self, params):
+            return RecordingSession()
+
+    clip = b'demo video'
+    steps = [('A', clip), ('A', clip), ('B', clip), ('B', None), ('B', None)]
+    with serving(RecordingModel) as (client, address):
+        policy = RemotePolicy(client.NAME, address)
+        for episode in [steps, [steps[-1]]]:
+            runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+            run = runtime.start(policy)
+            try:
+                for frame, (prompt, video) in enumerate(episode):
+                    run.send({
+                        policy_keys.OBS_TIME_NS: frame * 100_000_000,
+                        'frame': frame,
+                        'prompt': prompt,
+                        'clip': video,
+                    })
+                    assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+            finally:
+                runtime.close()
+                run.close()
+
+    assert received == [
+        {'frame': 0, 'prompt': 'A', 'clip': clip},
+        {'frame': 1},
+        {'frame': 2, 'prompt': 'B'},
+        {'frame': 3, 'clip': None},
+        {'frame': 4},
+        {'frame': 0, 'prompt': 'B', 'clip': None},
+    ]
+    assert [(obs['prompt'], obs['clip']) for obs in restored] == [*steps, steps[-1]]
+
+
 @pytest.fixture
 def watch_sends(monkeypatch):
     def watch(session):

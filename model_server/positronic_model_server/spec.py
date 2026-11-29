@@ -9,6 +9,7 @@ PAR = 'par'
 NAME = 'name'
 ARGS = 'args'
 VERSION = 'version'
+SEND_ON_CHANGE = 'send_on_change'
 
 LATEST: Literal['latest'] = 'latest'
 

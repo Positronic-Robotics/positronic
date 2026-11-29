@@ -3,6 +3,7 @@ from typing import cast
 
 import numpy as np
 import pytest
+from positronic_model_server.serialization import RetainedFields, serialise
 from positronic_model_server.spec import ARGS, component
 
 from pimm.time import RECEIVED_WALL, RECEIVED_WORLD
@@ -16,11 +17,64 @@ from positronic.policy.codecs import ACTION, LEROBOT_FEATURES, BimanualJointsAct
 from positronic.policy.codecs.observation import (
     PackFields,
     RenameObservationFields,
+    SendOnChange,
     StateObservationCodec,
     bimanual_joints_state,
 )
 from positronic.policy.compatibility import ObservationCodecV1
 from positronic.policy.spec import from_spec
+
+
+def test_send_on_change_keeps_value_snapshots_across_in_place_edits_and_failed_encodes():
+    retained = RetainedFields(['image', 'options'])
+    codec = from_spec(retained.client_spec())
+    assert isinstance(codec, SendOnChange)
+    assert codec.ordered
+    assert codec.to_spec() == retained.client_spec()
+    image = np.zeros((2, 3), dtype=np.uint8)
+    first = {'image': image, 'options': {'enabled': True, 'extra': [None]}}
+    assert codec.encode(first).keys() == first.keys()
+    assert codec.encode({'image': image.copy(), 'options': {'extra': [None], 'enabled': True}}) == {}
+    image[0, 0] = 2
+    with pytest.raises(KeyError, match='options'):
+        codec.encode({'image': image})
+    changed = codec.encode(first)
+    assert list(changed) == ['image']
+    np.testing.assert_array_equal(changed['image'], image)
+    assert serialise(codec.decode(first)) == serialise(first)
+
+
+@pytest.mark.parametrize(
+    'before,after',
+    [
+        (np.zeros((2, 3)), np.zeros((3, 2))),
+        (np.zeros(2, dtype=np.int16), np.zeros(2, dtype=np.uint16)),
+        (0, False),
+        (b'', ''),
+    ],
+    ids=['shape', 'dtype', 'scalar-type', 'empty-media-to-text'],
+)
+def test_send_on_change_preserves_distinct_wire_values(before, after):
+    codec = SendOnChange(['input'])
+    codec.encode({'input': before})
+    assert serialise(codec.encode({'input': after})) == serialise({'input': after})
+
+
+@pytest.mark.parametrize('fields', ['text', [], {'text': 'other'}, [None], ['text', 'text']])
+def test_send_on_change_rejects_invalid_field_declarations(fields):
+    with pytest.raises(ValueError, match='Retained fields'):
+        from_spec(component(SendOnChange.WIRE_NAME, fields=fields))
+
+
+def test_retained_fields_initialize_together_and_keep_their_values_when_a_model_mutates_its_input():
+    retained = RetainedFields(['goal', 'text'])
+    with pytest.raises(KeyError, match='text'):
+        retained.restore({'goal': [1]})
+    with pytest.raises(KeyError, match='goal'):
+        retained.restore({'text': 'pick'})
+    retained.restore({'goal': [1], 'text': None})['goal'].append(2)
+    retained.restore({})['goal'].clear()
+    assert retained.restore({'frame': 1}) == {'frame': 1, 'goal': [1], 'text': None}
 
 
 def test_state_observation_spec_round_trip():

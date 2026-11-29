@@ -1,9 +1,12 @@
+from collections.abc import Sequence
 from functools import partial
 from typing import Any
 
 import numpy as np
 from eval_vocabulary.timeline import recording_timeline
-from positronic_model_server.spec import ARGS, NAME, VERSION
+from positronic_model_server import serialization
+from positronic_model_server.spec import ARGS, NAME, SEND_ON_CHANGE, VERSION, component
+from positronic_model_server.tree import map_leaves
 
 from positronic import keys
 from positronic.dataset import Signal, transforms
@@ -47,6 +50,48 @@ class SelectObservationFields(Codec):
 
     def to_spec(self):
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'mapping': dict(self._mapping)}}
+
+
+class SendOnChange(Codec):
+    """Send selected top-level fields on the first call of a run and whenever their values change.
+
+    Every input supplies every selected field. An explicit None clears a value. Other fields and actions pass through.
+    """
+
+    WIRE_NAME = SEND_ON_CHANGE
+
+    def __init__(self, fields: Sequence[str]):
+        self._fields = serialization.retained_field_names(fields)
+        self._previous: dict[str, Any] = {}
+
+    @staticmethod
+    def _snapshot(value: Any) -> Any:
+        # Text and encoded media are immutable. Keep them directly so repeated clips require no packing or copying.
+        if type(value) in (str, bytes):
+            return value
+        return type(value), serialization.serialise(value)
+
+    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+        current = {name: map_leaves(data[name], self._snapshot) for name in self._fields}
+        encoded = dict(data)
+        for name, value in current.items():
+            if name in self._previous and value == self._previous[name]:
+                del encoded[name]
+        self._previous = current
+        return encoded
+
+    def decode(self, data: Any) -> Any:
+        return data
+
+    @property
+    def ordered(self) -> bool:
+        return True
+
+    def field_use(self, field: str) -> FieldUse:
+        return FieldUse.OTHER if field in self._fields else FieldUse.FORWARDED
+
+    def to_spec(self):
+        return component(self.WIRE_NAME, version=self.WIRE_VERSION, fields=self._fields)
 
 
 class PackFields(Codec):

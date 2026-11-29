@@ -84,6 +84,26 @@ If the connection drops before the first answer, the client can replay the first
 session with matching settings. That observation must be sufficient to initialize the receiver. After an answer,
 a disconnect reaches the caller. Starting another run starts a fresh stream.
 
+Use `SendOnChange` to send a field only when its value changes. Create one `RetainedFields` per server session
+and use its declaration as the innermost codec, after the schedule and model input mapping:
+
+```python
+# In the server session constructor, with the existing inference schedule.
+self.fields = serialization.RetainedFields(['prompt', 'demo'])
+super().__init__(spec.sequence(schedule_spec, self.fields.client_spec()))
+
+# In Session.infer, before calling the model.
+observation = self.fields.restore(observation)
+```
+
+Each client input supplies every selected field. The first request sends them all. Subsequent requests omit
+unchanged fields and carry an explicit `None` to clear a value. All other observation fields travel on every call.
+The server can inspect which fields arrived before restoring them, for example to prepare a changed demo once.
+Use immutable bytes for an encoded clip to avoid copying or serializing the clip on unchanged steps.
+If encoding or sending raises, an ordered wrapper propagates the error and refuses further calls. Open a fresh
+run so the next request initializes the receiver. Callers driving `encode()` directly must likewise discard
+the codec if they cannot deliver its output.
+
 ## Reusable codec catalog
 
 These are the public codec classes exported by this package. Each name links to its implementation.
@@ -101,6 +121,7 @@ These are the public codec classes exported by this package. Each name links to 
 |-------|--------------|----------------|
 | [`StateObservationCodec`](observation.py) | Concatenates fields into float32 vectors and carries the task prompt. | Build model state vectors from robot observations. |
 | [`SelectObservationFields`](observation.py) | Selects and renames literal input fields. Contributes no decoded commands. | Build an observation branch that runs beside an action decoder. |
+| [`SendOnChange`](observation.py) | Sends selected fields once and on changes. | Reuse per-session values as described in [Stateful inference codecs](#stateful-inference-codecs). |
 | [`RenameObservationFields`](observation.py) | Renames literal top-level inference fields. Training columns and decoded actions pass through. | The model's inference input names differ from the training column names. |
 | [`PackFields`](observation.py) | Arranges model inputs and outputs and adds or removes batch dimensions. | Match the model’s field layout in either direction. |
 

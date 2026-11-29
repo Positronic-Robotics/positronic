@@ -36,6 +36,7 @@ from positronic.policy.codecs.observation import (
     PackFields,
     RenameObservationFields,
     SelectObservationFields,
+    SendOnChange,
     StateObservationCodec,
 )
 from positronic.policy.compatibility import (
@@ -77,6 +78,7 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
         ObservationCodecV1,
         StateObservationCodec,
         SelectObservationFields,
+        SendOnChange,
         PackFields,
         RenameObservationFields,
         AbsolutePositionAction,
