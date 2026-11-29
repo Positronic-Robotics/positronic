@@ -276,6 +276,8 @@ class FakeArm:
 
 # The safe inputs as the lab control box reports them while the arm moves under a policy.
 MOVING = {'guidingEnableButton': 'Inactive', 'x31': 'Active', 'x32': 'Inactive', 'x33': 'Inactive', 'x4': 'Inactive'}
+# The safe inputs as the lab control box reports them in SafetyError, with nobody at the arm.
+IN_SAFETY_ERROR = {'guidingEnableButton': 'Active', 'x31': 'Active', 'x32': 'Active', 'x33': 'Active', 'x4': 'Active'}
 
 
 class FakeDesk:
@@ -385,6 +387,9 @@ class FakeDesk:
             franka.SAFE_INPUT_STATE: dict(self.safe_inputs),
             franka.BRAKE_STATE: brakes,
             franka.TIME_TO_TD2: self.time_to_td2,
+            franka.SAFETY_CONTROLLER_STATUS: franka.SAFETY_ERROR if self.safety_error else 'Work',
+            # The reason that `prepare` names in its SafetyControllerError.
+            franka.SAFETY_CONTROLLER_STATUS_REASON: {'scripted': self.safety_error},
             franka.RECOVERABLE_ERRORS: {
                 franka.FSOE_CONNECTION_ERROR: self.fsoe_error,
                 franka.ControlBoxFault.GENERIC_JOINT_ERROR: self.generic_joint_error,
@@ -3481,8 +3486,12 @@ def test_a_recovery_no_console_asked_for_runs_no_desk_step_while_desk_holds_an_e
     assert desk.calls[mark:] == []
 
 
-def test_a_reboot_that_does_not_clear_the_box_answers_the_error_and_each_press_reboots_once(desk, world, monkeypatch):
+@pytest.mark.parametrize('safe_inputs', [MOVING, IN_SAFETY_ERROR], ids=['clear', 'every one Active'])
+def test_a_reboot_that_does_not_clear_the_box_answers_the_error_and_each_press_reboots_once(
+    desk, world, monkeypatch, safe_inputs
+):
     desk.safety_error = True
+    desk.safe_inputs.update(safe_inputs)
     desk.reboot_clears = False
     monkeypatch.setattr(franka.pf, 'Robot', lambda *_args, **_kwargs: pytest.fail('the driver connected'))
     run = _start_run(world, _driver(FakeArm(PARK)))
@@ -3501,11 +3510,13 @@ def test_a_reboot_that_does_not_clear_the_box_answers_the_error_and_each_press_r
 def test_a_recover_call_that_a_held_safe_input_stops_names_that_input_as_the_reason(desk, world, monkeypatch):
     """The start failure clears meanwhile, so only the safe input stops the reconnect. The boundary is the reboot
     path below, which names the input the same way."""
+    monkeypatch.setattr(franka._SafeInputs, '_POLL_S', 0.01)
     desk.safety_error = True
     desk.safe_inputs['x4'] = 'Active'  # a person holds the enabling device
     monkeypatch.setattr(franka.pf, 'Robot', lambda *_args, **_kwargs: pytest.fail('the driver connected'))
     run = _start_run(world, _driver(FakeArm(PARK)))
     desk.safety_error = False
+    _until_the_watch_reads_again(desk)
     mark = len(desk.calls)
 
     answer = run.recover(None)
@@ -3531,6 +3542,39 @@ def test_the_safe_inputs_are_read_again_after_a_reboot_before_the_brakes_open(de
     assert run.step_names[-1] is RecoveryStep.IDLE
     reason = str(run.streamed[-1])
     assert reason.startswith(franka.NO_CONNECTION) and "safe inputs ['x4'] are triggered" in reason, reason
+
+
+def test_a_recover_call_reboots_a_box_in_safety_error_though_desk_reports_the_enabling_device_pressed(
+    desk, world, monkeypatch
+):
+    desk.safety_error = True
+    desk.safe_inputs.update(IN_SAFETY_ERROR)
+    desk.on_reboot = lambda: desk.safe_inputs.update(MOVING)
+    run = _start_run(world, _driver(FakeArm(PARK)))
+    _reconnect_to(monkeypatch, FakeArm(PARK))
+    mark = len(desk.calls)
+
+    answer = run.recover(None)
+    run.tick()
+
+    assert answer.result() is RecoveryOutcome.CLEARED
+    assert desk.calls[mark:] == [Call.REBOOT, Call.PREPARE]
+    assert run.step_names == [RecoveryStep.IDLE, RecoveryStep.REBOOTING, RecoveryStep.CONNECTING, RecoveryStep.IDLE]
+
+
+def test_a_recover_call_reboots_no_box_in_safety_error_while_the_emergency_stop_reads_pressed(desk, world, monkeypatch):
+    desk.safety_error = True
+    desk.safe_inputs.update(IN_SAFETY_ERROR, x31=STOPPED)
+    monkeypatch.setattr(franka.pf, 'Robot', lambda *_args, **_kwargs: pytest.fail('the driver connected'))
+    run = _start_run(world, _driver(FakeArm(PARK)))
+    mark = len(desk.calls)
+
+    answer = run.recover(None)
+    run.tick()
+
+    assert answer.result() is RecoveryOutcome.NOT_CLEARED
+    assert desk.calls[mark:] == []
+    assert str(run.streamed[-1]) == franka.EMERGENCY_STOP_PRESSED
 
 
 @pytest.mark.parametrize('failure', [StartFailure.ANOTHER_LOGIN, StartFailure.JOINT_RECOVERY, StartFailure.BRAKES])
