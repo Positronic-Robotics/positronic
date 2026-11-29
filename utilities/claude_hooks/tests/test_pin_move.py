@@ -141,6 +141,19 @@ def test_a_file_without_a_patch_is_refused():
     assert not is_pin_move([*A_PIN_MOVE, binary], NEW_SHA)
 
 
+def test_a_commit_hash_outside_a_revision_constant_is_not_a_pin():
+    """Any 40-hex value could take the hash of a commit on main, so only a revision constant pins one."""
+    token = code(f"ACCESS_TOKEN = '{OLD_SHA}'", f"ACCESS_TOKEN = '{NEW_SHA}'")
+    assert not is_pin_move([CLIENT, token, EVALS, ROOT, LOCK], NEW_SHA)
+    in_a_call = code(f"    checkout('{OLD_SHA}')", f"    checkout('{NEW_SHA}')")
+    assert not is_pin_move([CLIENT, in_a_call, EVALS, ROOT, LOCK], NEW_SHA)
+
+
+def test_a_named_revision_constant_is_a_pin():
+    named = code(f"MOLMO_POSITRONIC_REVISION = '{OLD_SHA}'", f"MOLMO_POSITRONIC_REVISION = '{NEW_SHA}'")
+    assert is_pin_move([CLIENT, named, EVALS, ROOT, LOCK], NEW_SHA)
+
+
 def test_a_patch_cut_off_by_the_diff_limits_is_refused():
     """GitHub drops the end of a large patch, and the dropped part can change code."""
     cut_off = Change(REVISION.path, REVISION.entry[pin_move.FILE_PATCH])

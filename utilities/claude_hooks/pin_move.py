@@ -3,7 +3,8 @@
 
 A pin move changes only three kinds of value:
 
-- a quoted 40-hex revision, in any file, which must name a commit on the guarded branch;
+- a quoted 40-hex revision assigned to a constant `REVISION` or `<NAME>_REVISION`, alone on its line,
+  in any file. It must name a commit on the guarded branch;
 - `project.version` of a `pyproject.toml`;
 - an exact `"name==<version>"` pin in `[project]`, `[project.optional-dependencies]` or
   `[dependency-groups]` of a `pyproject.toml`, or the `version` of a `[[package]]` in `uv.lock`.
@@ -47,7 +48,7 @@ LOCK_PACKAGE_HEADER = '[[package]]'
 _VERSION = r'\d[\w.+!-]*'
 _VERSION_FIELD = re.compile(rf'^(\s*version\s*=\s*)(["\'])({_VERSION})\2(\s*,?\s*)$')
 _EXACT_PIN = re.compile(rf'(["\'])([\w.-]+)(\[[\w,.-]*\])?==({_VERSION})\1')
-_REVISION = re.compile(r'(["\'])([0-9a-f]{40})\1')
+_REVISION = re.compile(r'^(\s*(?:[A-Z][A-Z0-9_]*_)?REVISION\s*=\s*)(["\'])([0-9a-f]{40})\2(\s*)$')
 _PACKAGE_NAME = re.compile(r'^name\s*=\s*"([\w.-]+)"$')
 _TABLE_HEADER = re.compile(r'^\s*\[\[?\s*([^\[\]]+?)\s*\]\]?\s*(?:#.*)?$')
 _HUNK_HEADER = re.compile(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@')
@@ -83,8 +84,10 @@ def _values(line: str, kind: FileKind) -> _Values:
     if kind is FileKind.PROJECT:
         pins = [(package_key(m.group(2)), m.group(4)) for m in _EXACT_PIN.finditer(line)]
         line = _EXACT_PIN.sub(lambda m: f'{m.group(1)}{m.group(2)}{m.group(3) or ""}=={_PIN_MARK}{m.group(1)}', line)
-    revisions = [m.group(2) for m in _REVISION.finditer(line)]
-    line = _REVISION.sub(rf'\1{_REVISION_MARK}\1', line)
+    revisions = []
+    if revision := _REVISION.match(line):
+        revisions = [revision.group(3)]
+        line = f'{revision.group(1)}{revision.group(2)}{_REVISION_MARK}{revision.group(2)}{revision.group(4)}'
     return _Values(line, version, pins, revisions)
 
 
