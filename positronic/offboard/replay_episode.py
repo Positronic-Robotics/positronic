@@ -35,6 +35,7 @@ from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import EEFrame
+from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy
 from positronic.policy.base import Answer, PolicyRun, QueueFull, Step
@@ -162,7 +163,7 @@ class _LimitedExecutor(Executor):
     """An ``Executor`` that refuses each call past the first ``calls`` with ``QueueFull``, as a full runtime does."""
 
     def __init__(self, clock: Callable[[], int], calls: int | None) -> None:
-        super().__init__(clock, simulated=True, charge_inference_time=False)
+        super().__init__(clock, simulated=True, charge=InferenceCharge.NONE)
         self._calls_left = calls
         self.refused = False
 

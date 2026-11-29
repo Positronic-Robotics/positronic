@@ -11,6 +11,7 @@ import time
 import types
 from collections.abc import Iterator, Mapping
 from http import HTTPStatus
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -370,9 +371,13 @@ class FakeTimer:
         self.function(*self.args)
 
 
+# The ``threading`` of ``modal``, which schedules each timer as a ``FakeTimer``.
+_FAKE_TIMER_THREADING = SimpleNamespace(Timer=FakeTimer, Thread=threading.Thread, Condition=threading.Condition)
+
+
 def test_a_dropped_session_no_dial_takes_ends_after_the_idle_timeout(modal_wire, edge, inner, monkeypatch):
     monkeypatch.setattr(FakeTimer, 'made', [])
-    monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
+    monkeypatch.setattr(modal, 'threading', _FAKE_TIMER_THREADING)
     _drop(modal_wire.dial(_ADDRESS, _CREDENTIALS, 5.0))
     [timer] = FakeTimer.made
 
@@ -386,7 +391,7 @@ def test_a_dropped_session_no_dial_takes_ends_after_the_idle_timeout(modal_wire,
 
 def test_a_wire_given_an_idle_timeout_starts_and_parks_its_sessions_with_it(edge, inner, monkeypatch):
     monkeypatch.setattr(FakeTimer, 'made', [])
-    monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
+    monkeypatch.setattr(modal, 'threading', _FAKE_TIMER_THREADING)
     client_wire = modal.ModalClientWire(inner, idle_timeout=30)
     atexit.unregister(client_wire.end_all)
 
@@ -399,7 +404,7 @@ def test_a_wire_given_an_idle_timeout_starts_and_parks_its_sessions_with_it(edge
 
 def test_a_dropped_session_a_dial_took_is_not_ended_by_its_timer(modal_wire, edge, monkeypatch):
     monkeypatch.setattr(FakeTimer, 'made', [])
-    monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
+    monkeypatch.setattr(modal, 'threading', _FAKE_TIMER_THREADING)
     _drop(modal_wire.dial(_ADDRESS, _CREDENTIALS, 5.0))
     modal_wire.dial(_ADDRESS, _CREDENTIALS, 5.0)
 
@@ -533,7 +538,7 @@ def _hanging_lookup(*_args, **_kwargs):
 
 
 def test_a_start_whose_name_lookup_hangs_ends_at_its_start_deadline(inner, monkeypatch):
-    monkeypatch.setattr(socket, 'getaddrinfo', _hanging_lookup)
+    monkeypatch.setattr(websocket, 'socket', SimpleNamespace(**(vars(socket) | {'getaddrinfo': _hanging_lookup})))
     client_wire = modal.ModalClientWire(inner, start_deadline=0.3)
     atexit.unregister(client_wire.end_all)
     started = time.monotonic()
@@ -545,19 +550,21 @@ def test_a_start_whose_name_lookup_hangs_ends_at_its_start_deadline(inner, monke
     assert time.monotonic() - started < 2.0, 'the start deadline did not cover the name lookup'
 
 
-def test_a_terminate_whose_name_lookup_hangs_returns_within_its_timeout(modal_wire, edge, monkeypatch):
+def test_a_terminate_whose_name_lookup_hangs_returns_within_its_timeout(modal_wire, edge, monkeypatch, caplog):
     conn = modal_wire.dial(_ADDRESS, _CREDENTIALS, 5.0)
-    monkeypatch.setattr(socket, 'getaddrinfo', _hanging_lookup)
+    monkeypatch.setattr(websocket, 'socket', SimpleNamespace(**(vars(socket) | {'getaddrinfo': _hanging_lookup})))
     monkeypatch.setattr(modal, 'TERMINATE_TIMEOUT', 0.3)
     started = time.monotonic()
 
     with patch.object(modal.ModalClientWire, '_post', _EDGE_POST):
         assert conn.close() == 'closed'
+        modal_wire.end_all()
 
     assert time.monotonic() - started < 2.0, 'the terminate timeout did not cover the name lookup'
+    assert f'{_ADDRESS.host} did not resolve in time' in caplog.text
 
 
-def test_a_terminate_the_edge_drops_is_logged_and_not_raised(modal_wire, edge):
+def test_a_terminate_the_edge_drops_is_logged_and_not_raised(modal_wire, edge, caplog):
     conn = modal_wire.dial(_ADDRESS, _CREDENTIALS, 5.0)
 
     def dropped(root: wire.HostPortAddress, path: str, headers: Mapping[str, str], timeout: float) -> tuple[int, bytes]:
@@ -565,6 +572,9 @@ def test_a_terminate_the_edge_drops_is_logged_and_not_raised(modal_wire, edge):
 
     with patch.object(modal.ModalClientWire, '_post', staticmethod(dropped)):
         assert conn.close() == 'closed'
+        modal_wire.end_all()
+
+    assert 'Remote end closed connection without response' in caplog.text
 
 
 def test_ending_all_sessions_ends_the_spare_and_a_dropped_session(modal_wire, edge):
