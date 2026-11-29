@@ -1407,6 +1407,68 @@ def test_each_frame_reply_has_a_target_from_the_first(service, socket_path, conn
     np.testing.assert_allclose(first[ACTION], [*OBS[keys.EE_POSE], OBS[keys.GRIP]])
 
 
+def test_a_frame_answers_at_once_with_the_newest_sample(socket_path, connect):
+    with TeleopService(ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=2.0, hold_sec=HOLD_SEC) as served:
+        connection = _readied_connection(served, socket_path, connect)
+        _take(served, _buttons(a=1.0))
+        _take(served, _buttons())
+        started = time.monotonic()
+        connection.frame(FRAME_REQUEST)
+        assert time.monotonic() - started < 1.0
+        assert served.state().control
+        connection.close()
+
+
+def test_a_press_of_a_that_went_down_and_up_between_two_samples_turns_control_on(socket_path, connect):
+    with TeleopService(ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=2.0, hold_sec=HOLD_SEC) as served:
+        connection = _readied_connection(served, socket_path, connect)
+        # No sample shows A down: only the press count of A steps
+        _take(served, _buttons(presses={Button.A: 1}))
+        connection.frame(FRAME_REQUEST)
+        assert served.state().control
+        connection.close()
+
+
+def test_a_press_of_a_while_the_controller_is_not_tracked_turns_control_on_when_it_is_tracked_again(
+    socket_path, connect
+):
+    with TeleopService(ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=2.0, hold_sec=HOLD_SEC) as served:
+        connection = _readied_connection(served, socket_path, connect)
+        served.take_sample({webxr.RIGHT: None}, {webxr.RIGHT: None})
+        _take(served, _buttons(presses={Button.A: 1}))
+        connection.frame(FRAME_REQUEST)
+        assert served.state().control
+        connection.close()
+
+
+def test_two_presses_of_a_between_two_samples_take_control_again_from_the_new_place_of_the_hand(socket_path, connect):
+    with TeleopService(ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=2.0, hold_sec=HOLD_SEC) as served:
+        connection = _readied_connection(served, socket_path, connect)
+        _take(served, _buttons(presses={Button.A: 1}))
+        connection.frame(FRAME_REQUEST)
+        assert served.state().control
+        # A goes off and on again while the hand moves 5 cm
+        moved = geom.Transform3D(HAND.translation + np.array([0.0, 0.0, 0.05]), HAND.rotation)
+        served.take_sample({webxr.RIGHT: moved}, {webxr.RIGHT: _buttons(presses={Button.A: 3})})
+        reply = connection.frame(FRAME_REQUEST)
+        assert served.state().control
+        np.testing.assert_allclose(reply[ACTION][:3], OBS[keys.EE_POSE][:3], atol=1e-6)
+        connection.close()
+
+
+def test_a_frame_with_no_sample_within_the_silence_limit_has_no_pose_and_turns_control_off(socket_path, connect):
+    with TeleopService(ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=1.0, hold_sec=HOLD_SEC) as served:
+        connection = _readied_connection(served, socket_path, connect)
+        _take(served, _buttons(a=1.0))
+        _take(served, _buttons())
+        connection.frame(FRAME_REQUEST)
+        assert served.state().control
+        time.sleep(served.silence_limit + 0.05)
+        connection.frame(FRAME_REQUEST)
+        assert not served.state().control
+        connection.close()
+
+
 # The robot pose and grip of a frame request after the policy moved the arm
 MOVED_POSE = geom.Transform3D(ROBOT_POSE.translation + np.array([0.05, 0.0, -0.02]), ROBOT_POSE.rotation)
 MOVED_REQUEST = {**FRAME_REQUEST, protocol.EE_POSE: MOVED_POSE.as_vector(geom.Rotation.Representation.QUAT)}
@@ -1547,68 +1609,6 @@ def test_a_run_of_a_takeover_session_gives_the_press_fields_as_commands_and_hold
         assert taken.commands[keys.TARGET_GRIP] == pytest.approx(0.9)
         run.close()
         _until_cleared(service)
-
-
-def test_a_frame_answers_at_once_with_the_newest_sample(socket_path, connect):
-    with TeleopService(ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=2.0, hold_sec=HOLD_SEC) as served:
-        connection = _readied_connection(served, socket_path, connect)
-        _take(served, _buttons(a=1.0))
-        _take(served, _buttons())
-        started = time.monotonic()
-        connection.frame(FRAME_REQUEST)
-        assert time.monotonic() - started < 1.0
-        assert served.state().control
-        connection.close()
-
-
-def test_a_press_of_a_that_went_down_and_up_between_two_samples_turns_control_on(socket_path, connect):
-    with TeleopService(ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=2.0, hold_sec=HOLD_SEC) as served:
-        connection = _readied_connection(served, socket_path, connect)
-        # No sample shows A down: only the press count of A steps
-        _take(served, _buttons(presses={Button.A: 1}))
-        connection.frame(FRAME_REQUEST)
-        assert served.state().control
-        connection.close()
-
-
-def test_a_press_of_a_while_the_controller_is_not_tracked_turns_control_on_when_it_is_tracked_again(
-    socket_path, connect
-):
-    with TeleopService(ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=2.0, hold_sec=HOLD_SEC) as served:
-        connection = _readied_connection(served, socket_path, connect)
-        served.take_sample({webxr.RIGHT: None}, {webxr.RIGHT: None})
-        _take(served, _buttons(presses={Button.A: 1}))
-        connection.frame(FRAME_REQUEST)
-        assert served.state().control
-        connection.close()
-
-
-def test_two_presses_of_a_between_two_samples_take_control_again_from_the_new_place_of_the_hand(socket_path, connect):
-    with TeleopService(ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=2.0, hold_sec=HOLD_SEC) as served:
-        connection = _readied_connection(served, socket_path, connect)
-        _take(served, _buttons(presses={Button.A: 1}))
-        connection.frame(FRAME_REQUEST)
-        assert served.state().control
-        # A goes off and on again while the hand moves 5 cm
-        moved = geom.Transform3D(HAND.translation + np.array([0.0, 0.0, 0.05]), HAND.rotation)
-        served.take_sample({webxr.RIGHT: moved}, {webxr.RIGHT: _buttons(presses={Button.A: 3})})
-        reply = connection.frame(FRAME_REQUEST)
-        assert served.state().control
-        np.testing.assert_allclose(reply[ACTION][:3], OBS[keys.EE_POSE][:3], atol=1e-6)
-        connection.close()
-
-
-def test_a_frame_with_no_sample_within_the_silence_limit_has_no_pose_and_turns_control_off(socket_path, connect):
-    with TeleopService(ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=1.0, hold_sec=HOLD_SEC) as served:
-        connection = _readied_connection(served, socket_path, connect)
-        _take(served, _buttons(a=1.0))
-        _take(served, _buttons())
-        connection.frame(FRAME_REQUEST)
-        assert served.state().control
-        time.sleep(served.silence_limit + 0.05)
-        connection.frame(FRAME_REQUEST)
-        assert not served.state().control
-        connection.close()
 
 
 def test_the_view_leaves_the_camera_image_of_the_display_unchanged(service, socket_path, runtime):
