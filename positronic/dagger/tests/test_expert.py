@@ -3,7 +3,7 @@ from enum import Enum
 import numpy as np
 
 from positronic import geom
-from positronic.dagger.expert import LEAVE_M, Command, CommandTuning, Console
+from positronic.dagger.expert import PATH_TUNING, Command, CommandTuning, Console, PathTuning
 from positronic.dagger.keys import HELPER_HAND_BACK, HELPER_TAKE_OVER, POLICY, TELEOPERATOR
 from positronic.dagger.takeover import ControlObservation
 
@@ -25,7 +25,7 @@ def _presses(element: dict) -> tuple[int | None, int | None]:
 
 
 def test_an_expert_that_takes_over_at_the_start_presses_take_over_at_its_second_element_and_never_hands_back():
-    console = Console(RANK, takes_over_at_start=True, hand_back_from=_Phase.NEAR)
+    console = Console(RANK, takes_over_at_start=True, hand_back_from=_Phase.NEAR, path=PATH_TUNING)
     first = console.element(POLICY_DRIVES, _Phase.FAR, 1.0, COMMANDS, 10)
     second = console.element(POLICY_DRIVES, _Phase.FAR, 1.0, COMMANDS, 20)
     later = [console.element(EXPERT, phase, 0.0, COMMANDS, 30 + i) for i, phase in enumerate(_Phase)]
@@ -34,27 +34,37 @@ def test_an_expert_that_takes_over_at_the_start_presses_take_over_at_its_second_
     assert second['motor'] == 1.0
 
 
-def test_an_expert_takes_over_when_the_driver_leaves_its_path_and_hands_back_at_a_phase_of_a_higher_rank():
-    console = Console(RANK, takes_over_at_start=False, hand_back_from=_Phase.NEAR)
+def test_an_expert_takes_over_when_the_driver_gets_past_the_leave_distance_and_hands_back_at_a_higher_phase():
+    console = Console(RANK, takes_over_at_start=False, hand_back_from=_Phase.NEAR, path=PathTuning(leave_m=0.2))
     on_path = [
-        console.element(POLICY_DRIVES, _Phase.FAR, distance, COMMANDS, 10 + i) for i, distance in enumerate((1.0, 0.9))
+        console.element(POLICY_DRIVES, _Phase.FAR, distance, COMMANDS, 10 + i)
+        for i, distance in enumerate((1.0, 0.9, 1.05))
     ]
-    left = console.element(POLICY_DRIVES, _Phase.FAR, 0.9 + LEAVE_M + 0.01, COMMANDS, 20)
+    left = console.element(POLICY_DRIVES, _Phase.FAR, 1.15, COMMANDS, 20)
     same_phase = console.element(EXPERT, _Phase.FAR, 0.5, COMMANDS, 30)
     next_phase = console.element(EXPERT, _Phase.NEAR, 0.5, COMMANDS, 40)
-    assert [_presses(element) for element in on_path] == [(None, None)] * 2
+    assert [_presses(element) for element in on_path] == [(None, None)] * 3
     assert [_presses(element) for element in (left, same_phase, next_phase)] == [(20, None), (20, None), (20, 40)]
 
 
+def test_an_expert_takes_over_when_the_driver_gets_less_than_the_progress_distance_nearer_for_the_stall_time():
+    console = Console(
+        RANK, takes_over_at_start=False, hand_back_from=_Phase.NEAR, path=PathTuning(progress_m=0.1, stall_sec=1.0)
+    )
+    steps = [(1.0, 0), (0.95, 500_000_000), (0.9, 1_000_000_000), (0.86, 1_400_000_000), (0.86, 1_600_000_000)]
+    presses = [_presses(console.element(POLICY_DRIVES, _Phase.FAR, d, COMMANDS, t)) for d, t in steps]
+    assert presses == [(None, None)] * 4 + [(1_600_000_000, None)]
+
+
 def test_an_expert_takes_over_when_the_driver_goes_back_to_an_earlier_phase():
-    console = Console(RANK, takes_over_at_start=False, hand_back_from=_Phase.NEAR)
+    console = Console(RANK, takes_over_at_start=False, hand_back_from=_Phase.NEAR, path=PATH_TUNING)
     console.element(POLICY_DRIVES, _Phase.NEAR, 0.1, COMMANDS, 10)
     console.element(POLICY_DRIVES, _Phase.NEAR, 0.1, COMMANDS, 20)
     assert _presses(console.element(POLICY_DRIVES, _Phase.FAR, 0.1, COMMANDS, 30)) == (30, None)
 
 
 def test_an_expert_that_takes_over_before_the_hand_back_phase_drives_past_its_next_phase_and_hands_back_there():
-    console = Console(RANK, takes_over_at_start=False, hand_back_from=_Phase.HELD)
+    console = Console(RANK, takes_over_at_start=False, hand_back_from=_Phase.HELD, path=PATH_TUNING)
     console.element(POLICY_DRIVES, _Phase.NEAR, 0.1, COMMANDS, 10)
     console.element(POLICY_DRIVES, _Phase.NEAR, 0.1, COMMANDS, 20)
     taken = console.element(POLICY_DRIVES, _Phase.FAR, 0.1, COMMANDS, 30)
