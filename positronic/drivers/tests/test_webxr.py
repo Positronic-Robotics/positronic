@@ -501,6 +501,30 @@ async def test_a_bad_setup_message_logs_an_error_and_the_next_offer_still_gets_t
 
 
 @pytest.mark.asyncio
+async def test_a_video_peer_closes_its_connection_when_the_page_is_gone_before_the_answer(caplog):
+    caplog.set_level(logging.INFO, logger=webrtc.__name__)
+    page = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+    page.addTransceiver('video', direction='recvonly')
+    await page.setLocalDescription(await page.createOffer())
+    answer_tried = asyncio.Event()
+
+    async def send_to_closed_page(_message: dict) -> None:
+        answer_tried.set()
+        raise ConnectionError('the page is gone')
+
+    peer = webrtc.VideoPeer(lambda _time: None, send_to_closed_page)
+    try:
+        peer.signal(webrtc.Offer(id=1, sdp=page.localDescription.sdp).model_dump())
+        await asyncio.wait_for(answer_tried.wait(), 10)
+        await asyncio.sleep(0.05)
+        with pytest.raises(ConnectionError, match='the page is gone'):
+            await peer.close()
+    finally:
+        await page.close()
+    assert 'The video connection 1 of the page is closed' in caplog.messages
+
+
+@pytest.mark.asyncio
 async def test_the_video_connection_closes_with_the_socket_of_the_page(world, caplog):
     caplog.set_level(logging.INFO, logger=webrtc.__name__)
     served = WebXR(port=free_port(), use_https=False)

@@ -246,7 +246,8 @@ class VideoPeer:
             await self._task
         except asyncio.CancelledError:
             pass
-        await self._close_connection()
+        finally:
+            await self._close_connection()
 
     async def _take_signals(self) -> None:
         while True:
