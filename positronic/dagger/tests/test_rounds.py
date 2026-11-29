@@ -12,8 +12,6 @@ import configuronic as cfn
 import numpy as np
 import pytest
 
-import pimm
-from pimm.tests.testing import Passive
 from positronic import keys
 from positronic.cfg import dagger
 from positronic.dagger import DAGGER_ROUND, RECORD_UID
@@ -29,11 +27,10 @@ from positronic.dataset.episode import META_UID
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.dataset.serializers import Serializer
 from positronic.drivers.roboarm.command import JointPosition
-from positronic.drivers.roboarm.tests.fakes import make_robot_state
 from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Commands, Policy
+from positronic.policy.base import Policy
 from positronic.policy.executor import Executor
 from positronic.simulator.robolab import keys as robolab_keys
 
@@ -180,11 +177,7 @@ def test_a_run_refuses_a_folder_that_has_files(tmp_path):
         (_TELEOPERATOR, {'training_licenses': ()}, 'No license allows training'),
         (_TELEOPERATOR, {'round_0_license': 'gpl-3.0'}, "not have 'gpl-3.0', the license of the round 0 policy"),
         (RoundZeroPolicy('gpl-3.0', ()), {}, "not have 'gpl-3.0', the license of the teleoperator"),
-        (
-            Teleoperator(pimm.ControlSystemReceiver[dict](Passive()), dagger_keys.NO_LICENSE),
-            {},
-            'The teleoperator states no license',
-        ),
+        (Teleoperator(_TELEOPERATOR, dagger_keys.NO_LICENSE), {}, 'The teleoperator states no license'),
         (_TELEOPERATOR, {'model': replace(_NO_MODEL, license='gpl-3.0')}, "not have 'gpl-3.0', the license of the mod"),
     ],
 )
@@ -301,88 +294,6 @@ def test_the_policy_server_runs_for_the_collect_step_of_round_1_and_stops_before
 
     assert up_in_collect == [True]
     assert probes.read_text().split() == ['down']
-
-
-class _Arm(pimm.ControlSystem):
-    """An arm that stands at the joints ``joints``."""
-
-    def __init__(self, joints: list[float]):
-        self.state = pimm.ControlSystemEmitter(self)
-        self._joints = joints
-
-    def run(self, should_stop, clock):
-        while not should_stop.value:
-            self.state.emit(make_robot_state([0.0, 0.0, 0.0], self._joints))
-            yield pimm.Sleep(0.01)
-
-
-class _TeleopDevice(pimm.ControlSystem):
-    """A teleop device that reads the arm state. Its message commands the joints that it read last."""
-
-    def __init__(self):
-        self.arm_state = pimm.ControlSystemReceiver(self)
-        self.inputs = pimm.ControlSystemEmitter(self)
-
-    def run(self, should_stop, clock):
-        while not should_stop.value:
-            if (state := self.arm_state.read()) is not None:
-                self.inputs.emit({keys.ROBOT_COMMAND: JointPosition(positions=state.data.q)})
-            yield pimm.Sleep(0.01)
-
-
-class _TeleopRig(_NoSignals):
-    """A rig with no platform and a teleop device. Each Collect step opens a world with a new arm and a new device.
-    The arm of Collect step ``k`` stands at the joints ``[k, k]``. Each rollout opens its writer, records nothing, and
-    runs the teleoperator of the rig until its element has the message of the device. ``elements`` keeps that
-    element."""
-
-    def __init__(self):
-        self.takes_over_at_start: list[bool] = []
-        self.elements: list[Commands] = []
-
-    @contextmanager
-    def harness(self, *, takes_over_at_start: bool):
-        self.takes_over_at_start.append(takes_over_at_start)
-        with pimm.World(virtual_time=True) as world:
-            arm = _Arm([float(len(self.takes_over_at_start) - 1)] * 2)
-            device = _TeleopDevice()
-            # `Teleoperator` is not a control system, so the receiver that it reads needs an owner in the world.
-            owner = Passive()
-            inputs = pimm.ControlSystemReceiver[dict](owner)
-            world.connect(arm.state, device.arm_state)
-            world.connect(device.inputs, inputs)
-            loop = world.start([arm, device, owner])
-            teleoperator = Teleoperator(inputs, 'test')
-
-            def perform(rollout):
-                with rollout.writer:
-                    pass
-                executor = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
-                teleoperator_run = executor.start(teleoperator)
-                for _ in range(100):
-                    next(loop)
-                    step = teleoperator_run.send({})
-                    assert step is not None
-                    if element := step.commands:
-                        self.elements.append(element)
-                        return {}
-                raise AssertionError('The teleoperator got no message of the device')
-
-            try:
-                yield perform, teleoperator
-            finally:
-                world.request_stop()
-                list(loop)
-
-
-@pytest.mark.timeout(300.0)
-def test_the_teleop_device_of_the_rig_reaches_the_teleoperator_in_the_world_of_each_collect_step(tmp_path):
-    rig = _TeleopRig()
-
-    _run(tmp_path, rig, model=_STUB_MODEL)
-
-    assert rig.takes_over_at_start == [True, False]
-    assert [list(element[keys.ROBOT_COMMAND].positions) for element in rig.elements] == [[0.0, 0.0], [1.0, 1.0]]
 
 
 @pytest.fixture(scope='module')

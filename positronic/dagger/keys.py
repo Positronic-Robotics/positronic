@@ -15,6 +15,10 @@ SHADOW = 'shadow'
 # The observation key that a ``Takeover`` adds to the observation of its helper: a ``ControlObservation`` as plain
 # data.
 CONTROL = 'control'
+# The observation that a ``Takeover`` adds to the observation of its helper for each arm, by ``keys.arm_channel``: the
+# grip command that the rig got last, or the measured grip before the first one. So a helper that takes over during a
+# grasp keeps the grip that the policy commanded.
+CONTROL_GRIP = 'control.grip'
 # The press fields of an element of the helper, beside its commands. A press field holds the time of the last press,
 # or ``None`` before the first press, so a new value is a new press.
 HELPER_TAKE_OVER = 'take_over'

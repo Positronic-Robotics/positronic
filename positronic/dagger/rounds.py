@@ -18,6 +18,7 @@ driver, or ``PresignedTrainer`` (``positronic.dagger.presigned``) on a GPU job o
 
 import logging
 import subprocess
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -31,11 +32,12 @@ import numpy as np
 from positronic_wire.wire import SESSION_PATH, HostPortAddress
 
 import pimm
+from pimm.time import VirtualClock
 from positronic import keys
 from positronic.dagger.keys import NO_LICENSE
 from positronic.dagger.license import LicenseRule
 from positronic.dagger.reader import DaggerDataset
-from positronic.dagger.takeover import Takeover
+from positronic.dagger.takeover import StepLimit, Takeover
 from positronic.dagger.training_data import write_training_data
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializer
@@ -110,6 +112,12 @@ class Rig(ABC):
     def commands(self) -> Mapping[str, Serializer | None]:
         """The serializer of each command channel of the rig."""
 
+    @property
+    def step_limits(self) -> Mapping[str | None, StepLimit]:
+        """The step limit of each arm, by the arm name of its channels. After a switch, the rig keeps the commands that
+        it got last while the commands of the new driver are over the step limit of an arm. None by default."""
+        return {}
+
     @abstractmethod
     def harness(
         self, *, takes_over_at_start: bool
@@ -128,24 +136,37 @@ class MakeTeleoperator(Protocol):
 
 @contextmanager
 def run_harness(
-    world: pimm.World, harness: Harness, control_systems: Iterable[pimm.ControlSystem]
+    world: pimm.World,
+    harness: Harness,
+    control_systems: Iterable[pimm.ControlSystem],
+    background: Iterable[pimm.ControlSystem] = (),
 ) -> Iterator[Callable[[Rollout], dict[str, Any]]]:
-    """Run ``harness`` and ``control_systems`` in ``world`` for the context, and stop them at its end. The value runs
-    one rollout on the loop of the world and returns its answer, as ``Rig.harness`` gives it."""
+    """Run ``harness`` and ``control_systems`` in ``world`` for the context, and ``background`` each in a process of its
+    own, and stop them at its end. The value runs one rollout on the loop of the world and returns its answer, as
+    ``Rig.harness`` gives it. A world on the system clock sleeps each ``pimm.Sleep``."""
     caller = world.pair(harness.perform_task)
-    loop = world.start([harness, *control_systems])
+    loop = world.start([harness, *control_systems], list(background))
+    wall_clock = not isinstance(world.clock, VirtualClock)
+
+    def pace(command: pimm.Command) -> None:
+        if wall_clock and isinstance(command, pimm.Sleep):
+            time.sleep(command.seconds)
 
     def perform(rollout: Rollout) -> dict[str, Any]:
         answer = caller(rollout)
         while not answer.done():
-            next(loop)
+            command = next(loop, None)
+            if command is None:
+                raise RuntimeError('The world of the rig stopped before the episode ended')
+            pace(command)
         return answer.result()
 
     try:
         yield perform
     finally:
         world.request_stop()
-        list(loop)
+        for command in loop:
+            pace(command)
 
 
 @dataclass(frozen=True)
@@ -241,7 +262,7 @@ def _collect(
     with rig.harness(takes_over_at_start=takes_over_at_start) as (perform, teleoperator):
         _check_license(license_rule, 'the teleoperator', teleoperator.meta().get(LICENSE, NO_LICENSE))
         writer = LocalDatasetWriter(records)
-        takeover = Takeover(policy, teleoperator, rig.commands)
+        takeover = Takeover(policy, teleoperator, rig.commands, rig.step_limits)
         return [perform(Rollout(task, takeover, writer)) for task in tasks]
 
 

@@ -69,6 +69,21 @@ That dual structure is also why codecs **compose**. Each codec is a small piece 
 Sequential decoding runs in reverse order. For example, `BinarizeGripInference() | action`
 decodes the model output with `action` first, then thresholds the decoded grip.
 
+### Stateful inference codecs
+
+A codec may keep state between calls in a policy run. Its wire spec contains only the configuration needed to
+construct a fresh instance. Each `RemotePolicy` run builds its own declared stack, and each server session owns
+the corresponding receive state. For example, `EncodeVideo` starts each camera stream with a key frame that a
+fresh H.264 decoder can read.
+
+If decoding a request depends on earlier requests, the codec declares `ordered = True`. The remote policy allows
+one inference call in flight for the whole stack. Place the codec inside the inference schedule so its state
+advances only for observations the schedule sends. The server consumes them in order.
+
+If the connection drops before the first answer, the client can replay the first encoded observation on a fresh
+session with matching settings. That observation must be sufficient to initialize the receiver. After an answer,
+a disconnect reaches the caller. Starting another run starts a fresh stream.
+
 ## Reusable codec catalog
 
 These are the public codec classes exported by this package. Each name links to its implementation.
@@ -121,6 +136,7 @@ that path back into model values, such as an RTC prefix.
 | [`JointDeltaAction`](action.py) | Inference: clips and scales normalized DROID joint velocities into `JointDelta` commands, and thresholds grip. | Serve a checkpoint using the DROID joint-delta action convention. |
 | [`SetControlMode`](action.py) | Inference: stamps a supplied control mode on each decoded arm command. | Require explicit impedance or position control; compose to the left of the action decoder. |
 | [`EndCommand`](end.py) | Inference: decodes the model's per-element end decision into the reserved `end` command. Training passes through. | The model ends its own run; compose it in parallel with the action codec, with `end_on_field` outermost in the client stack. |
+| [`FieldCommands`](fields.py) | Inference: decodes each named field of an element into the command of the same name, as is. Training passes through. | A server answers values beside the action that the policy gives on, such as the press fields of the teleop service in a takeover session. Compose it in parallel with the action codec. |
 
 ### Geometry
 

@@ -29,11 +29,11 @@ On a real rig, these parts do not change:
 | [The arm drivers](#the-arm-drivers) | `Embodiment` ([`eval/__init__.py`](../eval/__init__.py)) | Yes |
 | [The gripper drivers](#the-gripper-drivers) | `Embodiment` | Yes |
 | [The camera drivers](#the-camera-drivers) | `Embodiment` | Yes |
-| [The teleop device](#the-teleop-device) | `Teleoperator` ([`teleoperator.py`](teleoperator.py)), in `Rig.harness` | No |
-| [The rig operator](#the-rig-operator) | The `scene` prepare handler and the `done` signal of the harness | No |
-| [The tasks](#the-tasks) | `tasks` of `run`, as `Task` ([`eval/__init__.py`](../eval/__init__.py)) | No |
-| [The host of the trainer and of the policy server](#the-host-of-the-trainer-and-of-the-policy-server) | `model` and `trainer` of `run`, as `ModelCommands` and `Trainer` ([`rounds.py`](rounds.py)) | Yes. The server runs on the host of the round driver, and the trainer there or on a Nebius GPU VM |
-| [The `Rig`](#the-rig) | `rig` of `run`, as `Rig` ([`rounds.py`](rounds.py)) | Only for the simulators |
+| [The teleop device](#the-teleop-device) | `Teleoperator` ([`teleoperator.py`](teleoperator.py)), in `Rig.harness` | Yes: the teleop service in a takeover session |
+| [The rig operator](#the-rig-operator) | The `scene` prepare handler and the `done` signal of the harness | Yes: `RigOperatorKeys` |
+| [The tasks](#the-tasks) | `tasks` of `run`, as `Task` ([`eval/__init__.py`](../eval/__init__.py)) | Yes: `bottles` of the yambox rig |
+| [The host of the trainer and of the policy server](#the-host-of-the-trainer-and-of-the-policy-server) | `model` and `trainer` of `run`, as `ModelCommands` and `Trainer` ([`rounds.py`](rounds.py)) | Yes: the server on the host of the round driver, and the trainer there or on a Nebius GPU VM |
+| [The `Rig`](#the-rig) | `rig` of `run`, as `Rig` ([`rounds.py`](rounds.py)) | Yes: `HardwareRig`, and `yambox_rig` of the yambox rig |
 | [The identities and the licenses](#the-identities-and-the-licenses) | `meta()` of each source, and `inference.policy` in the record | In part |
 
 ### The arm drivers
@@ -80,29 +80,37 @@ On a real rig, these parts do not change:
 In simulation, the scripted expert is the helper. It reads the ground truth of the simulator on a receiver of its
 own. On a rig, a person is the teleoperator, and the helper gets no ground truth.
 
-- **Where it plugs in.** `Teleoperator(inputs, license)` reads the console on a `pimm.SignalReceiver`. Each message
-  holds the commands and the press fields `take_over` and `hand_back`. A press field holds the time of the last press,
-  so a new value is a new press. `license` is the license of the commands of the person
+- **Where it plugs in.** `Teleoperator(console, license)` runs the console of the person, a policy. Each element of the
+  console holds the commands and the press fields `take_over` and `hand_back`. A press field holds the time of the last
+  press, so a new value is a new press. `license` is the license of the commands of the person
   ([The identities and the licenses](#the-identities-and-the-licenses)).
+- **The console.** The teleop service ([`teleop`](../teleop/README.md)) is the console in a takeover session: a
+  `RemotePolicy` that dials the service with `takeover=true` in the query. In such a session B is Take over and the
+  stick is Hand back, and the episode ends at its time limit or at the `done` signal of the rig operator. The headset
+  shows which source drives.
 - **The presses.** Take over gives the rig to the teleoperator in the step of the press, and Hand back gives it back to
-  the policy. The first step of a run gives the last message of the console, so a press from the episode before is not
-  new. While the teleoperator drives, a step with no new message gives the rig the commands of the newest message.
-- **Pose commands.** The harness refuses a pose command whose frame no source states. So `Teleoperator` states the
-  frame of each pose of the device in `frames`. The site is the site that the rig states, `gripper`.
-- **The start of control.** At Take over, the rig gets the commands of the message of the press. So the device sends
-  commands at the current pose of the rig before the press. `Teleoperator` does not give the observation to the device.
-  So the device reads the arm state of the rig itself.
+  the policy. The presses of the first element are not new, so the service sends a press in the second frame or later.
+  While the teleoperator drives, a step with no new element gives the rig the commands of the newest element.
+- **Pose commands.** The harness refuses a pose command whose frame no source states. The client stack of the service
+  states the frame of each pose at `gripper` as the session opens, and `Takeover` puts the frames of both sources in
+  one entry of the episode. The site is the site that the rig states, `gripper`.
+- **The start of control.** At Take over, the rig gets the commands of the element of the press. While the policy
+  drives, the service sends the pose of each arm that the frame request gives, and the grip that the rig got last.
+  `Takeover` gives the helper that grip as `control.grip.<arm>` (`CONTROL_GRIP`). So the arms do not jump at Take
+  over, and a Take over during a grasp keeps the grasp. The service ignores A and X until Take over. After Take over
+  each arm holds until the person turns its control on. The grip then holds until the trigger comes to it. At Hand back
+  control of each arm goes off.
+- **The step limit.** `Rig.step_limits` gives a `StepLimit` for each arm: the largest distance of a command from the
+  measured state of the arm, in joints, position, rotation and grip. After a switch, the rig keeps the commands that
+  it got last while the commands of the new driver are over the step limit of an arm. During the hold,
+  `control.source` stays the source whose commands the rig keeps, and the log names the cause. So at Hand back in
+  round 0 the arms hold, because `RoundZeroPolicy` commands the pose of the start of the episode. The person can take
+  over again. A simulated rig has no step limit.
 - **Round 0.** `run` calls `Rig.harness` with `takes_over_at_start=True` in round 0, and with `False` after. On a rig,
-  the person presses Take over at the start of each episode of round 0. A press in the first message is not new, so the
-  person presses after the episode starts. So the `Rig` of a real rig takes this argument and does not use it.
-- **Wiring.** Each Collect step opens a new `pimm.World`. `Rig.harness` makes a new teleop device in it, and connects
-  the arm state to the device. `Teleoperator` is not a control system, so a control system of the rig owns the receiver
-  that it reads. `Rig.harness` connects the device to that receiver, and gives a new `Teleoperator` of the receiver to
-  `run`. It starts the device and the owner of the receiver with the harness and the drivers. A pimm receiver connects
-  to one emitter only, so a device of one world does not connect in the next.
-- **In positronic.** [`drivers/webxr.py`](../drivers/webxr.py) gives the poses and the buttons of a headset or a phone.
-  The teleop service in [`teleop`](../teleop/README.md) keeps the clutch itself. It serves the person as a remote policy
-  with only a pose, a grip and an end. It gives no press fields, so it does not plug into `Teleoperator` with no change.
+  the person presses Take over at the start of each episode of round 0, after the episode starts. So the `Rig` of a
+  real rig takes this argument and does not use it.
+- **Sessions.** Each run of the console opens a session, so each episode opens one. The session waits for Ready on
+  the headset before the episode starts, as in an eval. The service serves one session at a time.
 
 ### The rig operator
 
@@ -115,8 +123,10 @@ The rig operator is a person at the rig. In simulation, the simulator does the w
 - **The end of an episode.** The rig operator can end an episode through the `done` signal of `wire_embodiment`
   ([`wire.py`](../wire.py)). A truthy `done` ends the episode, and its payload goes into the answer. So a payload with
   `eval_keys.SUCCESS` gives the success of the episode.
-- **In positronic.** [`drivers/keyboard.py`](../drivers/keyboard.py) reads a key from the terminal. No `scene` handler
-  and no `done` input for a person exist.
+- **In positronic.** `RigOperatorKeys` in [`drivers/rig_operator.py`](../drivers/rig_operator.py) reads the keys of the
+  rig operator in the terminal of the run. Its `scene` handler answers at `r`. Its `done` signal ends the episode at `s`
+  with success, and at `f` with no success. The run needs a terminal: with no terminal, `RigOperatorKeys` stops the
+  world.
 
 ### The tasks
 
@@ -189,8 +199,8 @@ The steps:
 ### The `Rig`
 
 `Rig` in [`rounds.py`](rounds.py) is the rig of the Collect step. `MujocoRig` in [`mujoco.py`](mujoco.py) runs
-`MujocoSim` in the process, and `EnvServerRig` in [`env_server.py`](env_server.py) runs an env server. A real rig
-implements these three members:
+`MujocoSim` in the process, and `EnvServerRig` in [`env_server.py`](env_server.py) runs an env server.
+`HardwareRig` in [`hardware.py`](hardware.py) is a real rig. It implements these three members:
 
 - **`observations`.** The observation keys of the `Embodiment` of the rig. The DAgger reader keeps them as the
   observation of a step.
@@ -198,17 +208,23 @@ implements these three members:
   joints, and each grip channel at its `grip.<arm>` observation.
 - **`harness(*, takes_over_at_start)`.** A context manager. It opens a `pimm.World` with the system clock, not
   `virtual_time`. It makes the `Embodiment` from the drivers, with `simulated=False`, and a `Harness`. It calls
-  `wire_embodiment` with no `privileged` signals, and with the `done` signal of the rig operator. It makes the teleop
-  device and its `Teleoperator` in the world ([The teleop device](#the-teleop-device)). `run_harness` in
-  [`rounds.py`](rounds.py) runs the world. The value of `harness` is a pair: a function that runs one `Rollout` and
-  returns the answer of `Harness.perform_task`, and the `Teleoperator`.
+  `wire_embodiment` with no `privileged` signals, and with the `done` signal of the rig operator. `run_harness` in
+  [`rounds.py`](rounds.py) runs the world: the drivers each in a process of its own, and the rest in the process of the
+  world. On the system clock it sleeps each `pimm.Sleep`. The value of `harness` is a pair: a function that runs one
+  `Rollout` and returns the answer of `Harness.perform_task`, and the `Teleoperator`
+  ([The teleop device](#the-teleop-device)).
 - **The config.** A config of the rig goes beside `mujoco_rig` in [`cfg/dagger.py`](../cfg/dagger.py). It gives the
-  cameras, the factories of the drivers and of the teleop device, and the license of the teleoperator. A config makes
-  each value once, and a pimm receiver connects to one emitter only. So `Rig.harness` calls the factories in each world,
-  before the world starts: the world connects the signals when it starts. A `run.override` beside `mujoco_lift_cube`
-  gives the rig, the tasks and the model. [`__main__.py`](__main__.py) names it.
+  cameras, the factories of the drivers, the address of the teleop service, and the license of the teleoperator. A
+  config makes each value once, and a pimm receiver connects to one emitter only. So `Rig.harness` calls the factories
+  of the drivers in each world, before the world starts: the world connects the signals when it starts. A
+  `run.override` beside `mujoco_lift_cube` gives the rig, the tasks and the model. [`__main__.py`](__main__.py) names
+  it.
 
-No `Rig` for a real rig exists.
+`yambox_rig` in [`cfg/dagger.py`](../cfg/dagger.py) is the `HardwareRig` of the yambox rig: the two YAM arms and the
+three ZED cameras of `yam_bimanual_yambox`, `RigOperatorKeys`, and the teleop service on the same machine, behind the
+arms. Each arm has the step limit of the yambox rig of positronic-next: 0.05 rad of each joint, 0.02 m, 0.1 rad of
+rotation and 0.2 of the grip. `yambox_bottles` gives the rig, the task `bottles` and two-arm ACT. `test_hardware.py` runs round 0 of a
+`HardwareRig` with fake arms, the teleop service and a scripted headset.
 
 ### The identities and the licenses
 
@@ -220,7 +236,7 @@ the helper under `inference.policy.teleoperator`. The metadata of a remote serve
 |---|---|---|---|
 | `policy` in round 0 | `RoundZeroPolicy.meta()`: `type` is `dagger_round_0` | `round_0_license` of the config of `run` | The same |
 | `policy` after round 0 | The metadata of the ACT server: `type` is `act` | `--model.license`, from the `license` of `lerobot_act` | The same. The license depends on the training data and the backbone weights, so the owner of the records of the rig sets it |
-| `teleoperator` | `Teleoperator.meta()`: `type` is `teleoperator` | The `license` of `Teleoperator`, from the config of the rig | `Teleoperator` states no identity of the person |
+| `teleoperator` | `Teleoperator.meta()`: `type` is `teleoperator`. The metadata of the teleop service goes under `inference.policy.teleoperator.server`: `type` is `teleop` | The `license` of `Teleoperator`, from the config of the rig | `Teleoperator` states no identity of the person |
 
 In simulation, the scripted expert states the license that the config of the rig gives it: `license` of
 `lift_cube_expert`, or `license` of `banana_in_bowl_expert`.
