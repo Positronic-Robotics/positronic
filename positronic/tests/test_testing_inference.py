@@ -4,10 +4,10 @@ import sys
 
 import pytest
 
-from positronic.tests.testing_inference import _WORKER_BLOCKS, _XDIST_WORKER_ENV, _XDIST_WORKER_PREFIX, free_port
+from positronic.tests.testing_inference import free_port
 
-# Takes each free port of its worker block with a server, and prints the ports.
-_TAKE_THE_BLOCK = """
+# Takes each port that free_port gives with a server, until it gives no more, and prints the ports.
+_TAKE_EVERY_FREE_PORT = """
 import socket
 from positronic.tests.testing_inference import free_port
 servers = []
@@ -19,16 +19,14 @@ except RuntimeError:
 """
 
 
-def test_a_concurrent_test_run_does_not_take_a_free_port_before_its_server_binds_it(monkeypatch):
-    # The last worker block, which a run with fewer workers does not use.
-    monkeypatch.setenv(_XDIST_WORKER_ENV, f'{_XDIST_WORKER_PREFIX}{_WORKER_BLOCKS - 1}')
+def test_another_process_does_not_get_a_free_port_that_this_process_took():
     port = free_port()
-    other_run = subprocess.run([sys.executable, '-c', _TAKE_THE_BLOCK], capture_output=True, text=True, check=True)
-    taken = {int(taken) for taken in other_run.stdout.split()}
+    other = subprocess.run([sys.executable, '-c', _TAKE_EVERY_FREE_PORT], capture_output=True, text=True, check=True)
+    taken = {int(taken) for taken in other.stdout.split()}
     assert taken and port not in taken
 
 
 @pytest.mark.parametrize('host', ['127.0.0.1', '0.0.0.0'])
-def test_a_server_of_this_run_binds_a_free_port(host):
+def test_a_server_of_this_process_binds_a_free_port(host):
     with socket.create_server((host, free_port())) as server:
         assert server.getsockname()[1] > 0

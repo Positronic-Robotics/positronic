@@ -5,6 +5,7 @@ import itertools
 import json
 import logging
 import socket
+import tempfile
 import time
 import types
 from collections.abc import AsyncIterator, Iterator
@@ -85,8 +86,20 @@ def test_a_server_on_port_0_holds_a_free_port_and_gives_it_once_it_starts():
             other.bind(('127.0.0.1', served.port))
 
 
+def test_each_https_server_on_port_0_makes_its_own_tls_files(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+    for _ in range(2):
+        stop = types.SimpleNamespace(value=False)
+        run = WebXR(port=0).run(cast(pimm.SignalReceiver, stop), cast(pimm.Clock, None))
+        next(run)
+        stop.value = True
+        list(run)
+    assert len(list(tmp_path.glob('webxr_*.pem'))) == 4
+
+
 def test_a_server_on_a_taken_port_fails_as_it_starts():
-    with socket.create_server(('127.0.0.1', 0)) as taken:
+    with socket.create_server(('0.0.0.0', 0)) as taken:
         with pytest.raises(OSError), _served_webxr(webxr=WebXR(port=taken.getsockname()[1], use_https=False)):
             pass
 

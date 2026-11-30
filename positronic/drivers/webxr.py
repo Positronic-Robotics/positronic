@@ -39,6 +39,8 @@ _PRESSES, _TIMESTAMP = 'presses', 'timestamp'
 SIGNAL_FIELD = 'webrtc'
 # The button values of a controller in the xr-standard gamepad layout, up to B or Y at index 5
 _CONTROLLER_BUTTONS = 6
+# The server listens on all interfaces, so a headset or a phone on the network reaches it.
+_HOST = '0.0.0.0'
 
 
 @dataclass(frozen=True)
@@ -406,7 +408,7 @@ class WebXR(pimm.ControlSystem):
             )
         config = uvicorn.Config(
             app,
-            host='0.0.0.0',
+            host=_HOST,
             port=self.port,
             log_level='warning',
             access_log=False,
@@ -419,9 +421,13 @@ class WebXR(pimm.ControlSystem):
         app = FastAPI()
         self._add_page_routes(app)
         self._add_controller_route(app, should_stop)
-        server = self._server(app)
-        listener = socket.create_server((server.config.host, self.port))
+        listener = socket.create_server((_HOST, self.port))
         self.port = listener.getsockname()[1]
+        try:
+            server = self._server(app)
+        except BaseException:
+            listener.close()
+            raise
         self.server_thread = threading.Thread(target=server.run, args=([listener],), daemon=True)
         self.server_thread.start()
 
