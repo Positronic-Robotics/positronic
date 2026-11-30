@@ -178,7 +178,37 @@ def get_docker_info() -> dict | None:
     return docker_info
 
 
-def run_metadata(  # noqa: C901
+def _environment(add_uv_lock: bool) -> dict:
+    """The virtual environment, the container and the uv.lock files of the process."""
+    environment = {}
+    virtual_env = os.environ.get('VIRTUAL_ENV')
+    if virtual_env:
+        environment['virtual_env'] = virtual_env
+
+    # Docker information
+    docker_info = get_docker_info()
+    if docker_info:
+        environment['docker'] = docker_info
+
+    if add_uv_lock:
+        # Read uv.lock content from current directory
+        current_dir = Path.cwd()
+        uv_lock_path = find_uv_lock(current_dir)
+        uv_lock_content = uv_lock_path.read_text(encoding='utf-8') if uv_lock_path is not None else None
+        if uv_lock_content:
+            environment['uv_lock'] = uv_lock_content
+
+        # Read uv.lock content from positronic package directory
+        pkg_uv_lock_path = find_uv_lock(Path(pkg_init_file).resolve().parent)
+        if pkg_uv_lock_path != uv_lock_path and pkg_uv_lock_path is not None:
+            pkg_uv_lock_content = pkg_uv_lock_path.read_text(encoding='utf-8')
+            if pkg_uv_lock_content:
+                environment['uv_lock.positronic'] = pkg_uv_lock_content
+
+    return environment
+
+
+def run_metadata(
     patterns: list[str] | None = None, add_git_diff: bool = True, add_uv_lock: bool = True, packages: Sequence[str] = ()
 ) -> dict:
     """Capture script run metadata for maximum reproducibility.
@@ -220,8 +250,6 @@ def run_metadata(  # noqa: C901
     metadata['python'] = sys.version.split(' ')[0]
     metadata['platform'] = platform.platform()
 
-    pkg_dir = Path(pkg_init_file).resolve().parent
-
     package_git_states = []
     for package in dict.fromkeys(['positronic', *packages]):
         metadata[f'{package}_version'] = importlib.metadata.version(package)
@@ -244,32 +272,7 @@ def run_metadata(  # noqa: C901
             if git_diff:
                 metadata['git.current.diff'] = git_diff
 
-    # Environment information
-    environment = {}
-    virtual_env = os.environ.get('VIRTUAL_ENV')
-    if virtual_env:
-        environment['virtual_env'] = virtual_env
-
-    # Docker information
-    docker_info = get_docker_info()
-    if docker_info:
-        environment['docker'] = docker_info
-
-    if add_uv_lock:
-        # Read uv.lock content from current directory
-        current_dir = Path.cwd()
-        uv_lock_path = find_uv_lock(current_dir)
-        uv_lock_content = uv_lock_path.read_text(encoding='utf-8') if uv_lock_path is not None else None
-        if uv_lock_content:
-            environment['uv_lock'] = uv_lock_content
-
-        # Read uv.lock content from positronic package directory
-        pkg_uv_lock_path = find_uv_lock(pkg_dir)
-        if pkg_uv_lock_path != uv_lock_path and pkg_uv_lock_path is not None:
-            pkg_uv_lock_content = pkg_uv_lock_path.read_text(encoding='utf-8')
-            if pkg_uv_lock_content:
-                environment['uv_lock.positronic'] = pkg_uv_lock_content
-
+    environment = _environment(add_uv_lock)
     if environment:
         metadata['environment'] = environment
 
