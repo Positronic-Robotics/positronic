@@ -1131,8 +1131,6 @@ def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(soc
         instruction='Pick up the green cube.',
         timeout=60,
     )
-    tasks = ev.tasks
-    ev = replace(ev, tasks=lambda: (replace(task, inference_charge=InferenceCharge.NONE) for task in tasks()))
 
     def teleoperate(service: TeleopService, headset: _Headset) -> None:
         # The sim loads before the first trial waits for Ready, and a loaded machine loads it slowly.
