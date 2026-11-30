@@ -281,7 +281,7 @@ def test_a_horizon_and_a_timeout_must_be_finite_and_positive(arg, value):
         ({protocol.FRAME_DONE: True, protocol.FRAME_SUCCESS: False}, {eval_keys.SUCCESS: False}),
         (
             {protocol.FRAME_DONE: True, protocol.FRAME_SUCCESS: False, robolab_keys.FRAME_FAULT: 'not finite'},
-            {eval_keys.SUCCESS: False, robolab_keys.FAULT: 'not finite'},
+            {eval_keys.SUCCESS: False, eval_keys.FAULT: 'not finite'},
         ),
     ],
     ids=['running', 'success', 'failure', 'fault'],

@@ -12,6 +12,12 @@ from eval_vocabulary.episode import SUCCESS as SUCCESS
 from eval_vocabulary.episode import TERMINATED as TERMINATED
 from eval_vocabulary.episode import EndedBy as EndedBy
 
+# The namespace of the names that a trial owns in its record. Each name of a ``done`` payload is under it.
+NAMESPACE = 'eval'
+# The fault of a trial that the env ended because the robot could not go on, as the env names it. Absent for any
+# other trial.
+FAULT = 'eval.fault'
+
 DURATION = 'eval.duration'
 
 # The names of what a trial readies before it opens. ``Embodiment.prepare_handlers`` is keyed by them, and so
