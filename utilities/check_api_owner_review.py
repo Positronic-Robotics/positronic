@@ -291,7 +291,8 @@ def guarded_class_changes(base: Index, head: Index, config: Config) -> Iterator[
         if (new := head.find(key)) is None:
             yield f'`{class_name(key)}` is removed or moved'
             continue
-        (old_methods, old_fields), (new_methods, new_fields) = members(old[1]), members(new[1])
+        (_, old_class), (_, new_class) = old, new
+        (old_methods, old_fields), (new_methods, new_fields) = members(old_class), members(new_class)
         yield from method_changes(class_name(key), old_methods, new_methods)
         yield from field_changes(class_name(key), old_fields, new_fields)
 
