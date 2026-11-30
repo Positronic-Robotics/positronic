@@ -419,10 +419,10 @@ The selector asks for the earlier child deadline and advances both policies on e
 Any manager command selects the manager for the whole robot. A manager that wants to keep control
 between replies must express that on each step, including early wakeups. The teleop client uses
 `HoldLatestCommands` for this. A channel omitted by the selected policy receives no new target.
-On an empty manager step, the base supplies its current step, which can come from a trajectory
+On an empty, nonterminal manager step, the base supplies its current step, which can come from a trajectory
 predicted during intervention.
-Only the selected policy can end the rollout. A base that finishes during an intervention
-ends the rollout on handback. An idle manager that finishes retires for the episode.
+A manager's `complete` or `give_up` ends the rollout immediately, even when the base was driving
+or also finishes on that tick. A base that finishes during an intervention ends the rollout on handback.
 
 The recorded signal `dagger.active_policy` contains `base` or `manager` at the first decision
 and each handoff, including a handoff without a robot command. To label a command, read the
