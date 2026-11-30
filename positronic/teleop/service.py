@@ -912,7 +912,7 @@ class TeleopService:
         not_ready = 'the teleoperator was not ready within the ready limit of the service'
         raise TrialNotStarted(not_ready if tracked_in_wait else f'{not_ready}, and no controller data came in the wait')
 
-    def _newest_sample(self) -> _Sample | ControlLoss:
+    def _newest_sample_or_loss(self) -> _Sample | ControlLoss:
         """The newest sample, or why no sample drives the arms: none came within the silence limit, or its video is
         older than the video limit. Hold the lock."""
         now_ns = time.monotonic_ns()
@@ -941,9 +941,9 @@ class TeleopService:
                 arm: geom.Transform3D.from_vector(np.asarray(request[keys.arm_channel(EE_POSE, arm)]), QUAT)
                 for arm in self._trackers
             }
-            sample = self._newest_sample()
+            sample_or_loss = self._newest_sample_or_loss()
             events, self._events = self._events, []
-            element = self._apply(sample, events, robot_poses)
+            element = self._apply(sample_or_loss, events, robot_poses)
             self._frames += 1
             return element
 
@@ -966,16 +966,16 @@ class TeleopService:
     def _drive_arm(
         self,
         arm: str | None,
-        sample: _Sample | ControlLoss,
+        sample_or_loss: _Sample | ControlLoss,
         events: Sequence[tuple[str, Event]],
         robot_pose: geom.Transform3D,
     ) -> np.ndarray | None:
-        """Apply clutch presses and return a target only while the controller drives the arm. ``sample`` is the newest
-        sample, or why no sample drives the arms. Hold the lock."""
+        """Apply clutch presses and return a target only while the controller drives the arm. ``sample_or_loss`` is
+        the newest sample, or why no sample drives the arms. Hold the lock."""
         tracker, controller = self._trackers[arm], ARM_CONTROLLERS[arm]
         name, clutch = self._arm_name(arm), self.CLUTCH_BUTTONS[controller]
-        pose = None if isinstance(sample, ControlLoss) else sample.poses.get(controller)
-        buttons = None if isinstance(sample, ControlLoss) else sample.buttons.get(controller)
+        pose = None if isinstance(sample_or_loss, ControlLoss) else sample_or_loss.poses.get(controller)
+        buttons = None if isinstance(sample_or_loss, ControlLoss) else sample_or_loss.buttons.get(controller)
         target = None if pose is None else tracker.update(pose)
         # In UMI mode control is always on, and the clutch does nothing
         umi = tracker.is_umi_mode
@@ -984,7 +984,7 @@ class TeleopService:
             if tracker.on:
                 tracker.turn_off()
                 self._log(f'{name} off ({clutch})')
-            elif event is Event.CLUTCH_WITH_STALE_VIDEO or sample is ControlLoss.VIDEO:
+            elif event is Event.CLUTCH_WITH_STALE_VIDEO or sample_or_loss is ControlLoss.VIDEO:
                 self._lose_control(arm, ControlLoss.VIDEO, f'{name} stays off ({clutch})')
             elif pose is not None:
                 tracker.turn_on(robot_pose, pose)
@@ -993,8 +993,8 @@ class TeleopService:
                 self._log(f'{name} on ({clutch})')
         if target is None and tracker.on and not umi:
             tracker.turn_off()
-            if isinstance(sample, ControlLoss):
-                self._lose_control(arm, sample, f'{name} off')
+            if isinstance(sample_or_loss, ControlLoss):
+                self._lose_control(arm, sample_or_loss, f'{name} off')
             else:
                 self._log(f'{name} off: the headset does not track the controller')
         if tracker.on and target is not None:
@@ -1003,12 +1003,13 @@ class TeleopService:
 
     def _apply(
         self,
-        sample: _Sample | ControlLoss,
+        sample_or_loss: _Sample | ControlLoss,
         events: Sequence[tuple[str, Event]],
         robot_poses: Mapping[str | None, geom.Transform3D],
     ) -> dict[str, Any]:
-        """The frame element of ``sample`` (or why no sample drives the arms) and ``events``. Control of each arm starts
-        from its pose in ``robot_poses``, so the robot does not jump. Hold the lock."""
+        """The frame element of ``sample_or_loss`` (the newest sample, or why no sample drives the arms) and
+        ``events``. Control of each arm starts from its pose in ``robot_poses``, so the robot does not jump. Hold the
+        lock."""
         for _, event in events:
             match event:
                 case Event.COMPLETE:
@@ -1017,7 +1018,7 @@ class TeleopService:
                     return self._end_trial(PolicyEnd.GIVE_UP, 'hold the stick: Give up')
         element = {}
         for arm, pose in robot_poses.items():
-            target = self._drive_arm(arm, sample, events, pose)
+            target = self._drive_arm(arm, sample_or_loss, events, pose)
             if target is not None:
                 element[keys.arm_channel(ACTION, arm)] = target
         return element
