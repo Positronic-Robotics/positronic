@@ -152,13 +152,18 @@ class Index:
     def __init__(self, sources: dict[str, bytes]):
         packages = {path.rpartition('/')[0] for path in sources if path.rpartition('/')[2] == '__init__.py'}
         self.modules: dict[str, Module] = {}
+        self.by_path: dict[str, Module] = {}
         self.unparsed: list[str] = []
         for path, source in sorted(sources.items()):
             if (tree := parse(source)) is None:
                 self.unparsed.append(path)
                 continue
             name = module_name(path, packages)
-            self.modules.setdefault(name, Module(path, name, tree))
+            # Two scripts with one base name in directories that are not packages.
+            if name in self.modules:
+                name = path.removesuffix('.py').replace('/', '.')
+            self.by_path[path] = Module(path, name, tree)
+            self.modules.setdefault(name, self.by_path[path])
 
     def find(self, key: str) -> tuple[Module, ast.ClassDef] | None:
         """The class that `key` (`module:qualname`) names."""
@@ -167,13 +172,17 @@ class Index:
         node = module and module.classes.get(qualname)
         return (module, node) if module and node else None
 
-    def resolve(self, module: Module, ref: str, seen: frozenset = frozenset(), unbound: str = '') -> str | None:
-        """The key of the class that the dotted `ref` names inside `module`, where the class `unbound` is not bound."""
+    def resolve(self, module: Module, ref: str, seen: frozenset = frozenset(), scope: str = '') -> str | None:
+        """The key of the class that the dotted `ref` names inside `module`, in the bases of the class `scope`."""
         if (module.name, ref) in seen:
             return None
         seen |= {(module.name, ref)}
-        if ref in module.classes and ref != unbound:
-            return f'{module.name}:{ref}'
+        # The enclosing scopes first. A class does not bind its own name before its bases resolve.
+        enclosing = scope.split('.')[:-1]
+        for depth in range(len(enclosing), -1, -1):
+            qualname = '.'.join([*enclosing[:depth], ref])
+            if qualname in module.classes and qualname != scope:
+                return f'{module.name}:{qualname}'
         head, _, rest = ref.partition('.')
         if head in module.aliases:
             target = dotted(module.aliases[head])
@@ -202,8 +211,7 @@ class Index:
         module, node = found
         for base in node.bases:
             ref = dotted(base)
-            # A base resolves before the class binds its own name, as in `class Codec(Codec)`.
-            target = ref and self.resolve(module, ref, unbound=key.partition(':')[2])
+            target = ref and self.resolve(module, ref, scope=key.partition(':')[2])
             if target and (root := self.root_of(target, roots, seen | {key})):
                 return root
         return None
@@ -215,13 +223,14 @@ def class_name(key: str) -> str:
 
 def new_subclasses(base: Index, head: Index, config: Config) -> Iterator[str]:
     roots = set(config.new_subclasses_of)
-    for module in head.modules.values():
+    for module in head.by_path.values():
         if config.is_exempt(module.path):
             continue
+        old = base.by_path.get(module.path)
         for qualname in module.classes:
             key = f'{module.name}:{qualname}'
             root = head.root_of(key, roots)
-            if root and root != key and not base.root_of(key, roots):
+            if root and root != key and not (old and base.root_of(f'{old.name}:{qualname}', roots)):
                 yield f'New subclass of `{class_name(root)}`: `{qualname}` in `{module.path}`'
 
 

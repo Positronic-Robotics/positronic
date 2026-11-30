@@ -99,6 +99,24 @@ def test_a_subclass_that_reuses_the_name_of_its_base_is_found(config):
     assert changes(config, {'other/codec.py': source}) == ['New subclass of `Codec`: `Codec` in `other/codec.py`']
 
 
+def test_a_new_nested_subclass_of_a_nested_codec_is_found(config):
+    group = b'from pkg.codecs import Codec\n\nclass Group:\n    class Parent(Codec): ...\n'
+    base = {**BASE_SOURCES, 'pkg/group.py': group}
+    head = {**BASE_SOURCES, 'pkg/group.py': group + b'\n    class Child(Parent): ...\n'}
+    assert gate.find_changes(base, head, ['pkg/group.py'], config) == [
+        'New subclass of `Codec`: `Group.Child` in `pkg/group.py`'
+    ]
+
+
+def test_a_new_codec_in_a_script_that_shares_its_base_name_is_found(config):
+    base = {**BASE_SOURCES, 'examples/first/policy.py': b'class Plain: ...\n'}
+    source = b'from pkg.codecs import Codec\n\nclass Custom(Codec): ...\n'
+    head = {**base, 'examples/second/policy.py': source}
+    assert gate.find_changes(base, head, ['examples/second/policy.py'], config) == [
+        'New subclass of `Codec`: `Custom` in `examples/second/policy.py`'
+    ]
+
+
 def test_a_class_that_becomes_a_codec_is_found(config):
     base = {**BASE_SOURCES, 'pkg/plain.py': b'class Plain: ...\n'}
     head = {**BASE_SOURCES, 'pkg/plain.py': b'from pkg.codecs import Codec\n\nclass Plain(Codec): ...\n'}
