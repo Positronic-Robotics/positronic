@@ -1066,6 +1066,8 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
     with pytest.raises(ValueError, match='must not be a field of a frame request'):
         session_query(cameras=[protocol.TASK])
     with pytest.raises(ValueError, match='must not be a field of a frame request'):
+        session_query(cameras=[policy_keys.OBS_AGE_SEC])
+    with pytest.raises(ValueError, match='must not be a field of a frame request'):
         session_query(arms='BIMANUAL', cameras=[keys.arm_channel(protocol.GRIP, keys.LEFT_ARM)])
     with pytest.raises(ValueError, match='jpeg_quality must be an integer between 0 and 100'):
         session_query(jpeg_quality=90.5)
