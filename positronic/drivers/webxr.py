@@ -291,9 +291,8 @@ class WebXR(pimm.ControlSystem):
         self.page_input = pimm.ControlSystemEmitter(self)
         self.controller_positions = pimm.ControlSystemEmitter(self)
         self.buttons = pimm.ControlSystemEmitter(self)
-        # The age in seconds of the video that the page showed, at the arrival of a message, before the poses and the
-        # buttons of that message: the age that the page states plus the delay of the message over the delay base of
-        # its connection. It is infinite before the first frame, and None for a message with no age.
+        # The video age in seconds at a message, before its poses and buttons: the age that the page states plus the
+        # delay of the message over the delay base. Infinite before the first frame, None for a message with no age.
         self.video_age = pimm.ControlSystemEmitter(self)
         self.sensitivity = sensitivity
         self.stale_limit = stale_limit

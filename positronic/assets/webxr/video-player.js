@@ -189,8 +189,7 @@ export class WebXRVideoPlayer {
     }
 
     // The age in ms of the video for the service: from the camera, or from the show of the newest frame while the page
-    // does not know the age from the camera. Null before the first frame, and undefined while the panel is hidden, as
-    // the teleoperator then sees the room and not the video
+    // does not know the age from the camera. Null before the first frame, and undefined while the panel is hidden
     videoAgeMs(now = performance.now()) {
         if (this.mode === PANEL_MODE.HIDDEN) return undefined;
         const age = this.rtc.videoAge(now);
