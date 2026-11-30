@@ -240,7 +240,7 @@ class WebXR(pimm.ControlSystem):
                             emits it
     - `/ws`              -> JSON controller stream from client to server. A message with a ``webrtc`` field carries a
                             WebRTC setup message of the video (``positronic.drivers.webrtc``), in both directions.
-                            ``video_age`` emits the age of the video of each message that states it
+                            ``video_age`` emits the age of the video of each message
     - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
     - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`
 
@@ -287,7 +287,7 @@ class WebXR(pimm.ControlSystem):
         self.controller_positions = pimm.ControlSystemEmitter(self)
         self.buttons = pimm.ControlSystemEmitter(self)
         # The age in seconds of the video that the page showed when it sent a message, before the poses and the buttons
-        # of that message. It is infinite before the first frame. A page with no video emits none.
+        # of that message. It is infinite before the first frame, and None for a message with no age.
         self.video_age = pimm.ControlSystemEmitter(self)
         self.sensitivity = sensitivity
         self.stale_limit = stale_limit
@@ -388,7 +388,9 @@ class WebXR(pimm.ControlSystem):
                             if transform is not None:
                                 transform.translation *= self.sensitivity
 
-                        if VIDEO_AGE_FIELD in data:
+                        if VIDEO_AGE_FIELD not in data:
+                            self.video_age.emit(None)
+                        else:
                             age_ms = data[VIDEO_AGE_FIELD]
                             self.video_age.emit(math.inf if age_ms is None else float(age_ms) / 1000)
                         # A sample with no controller in it tells a reader that the controllers are not tracked

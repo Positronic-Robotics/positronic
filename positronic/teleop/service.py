@@ -81,6 +81,8 @@ class Event(StrEnum):
 
     # Turn control on or off.
     CLUTCH = 'clutch'
+    # Turn control off, or leave it off: a press of the clutch while the video in the headset is stale.
+    CLUTCH_WITH_STALE_VIDEO = 'clutch_with_stale_video'
     # End the episode: the teleoperator thinks that the task is done.
     COMPLETE = 'complete'
     # End the episode: the teleoperator stops before the task is done.
@@ -505,7 +507,10 @@ class TeleopService:
                 if self._phase is Phase.READY_WAIT and self._ready is None:
                     self._ready = button_map.ready_answer(state, now_ns)
                 elif self._phase is Phase.RUNNING:
-                    self._events += [(controller, event) for event in button_map.events(state, now_ns)]
+                    events = button_map.events(state, now_ns)
+                    if self._shows_stale_video(self._sample, now_ns):
+                        events = [Event.CLUTCH_WITH_STALE_VIDEO if event is Event.CLUTCH else event for event in events]
+                    self._events += [(controller, event) for event in events]
                 else:
                     button_map.observe(state, now_ns)
             self._changed.notify_all()
@@ -913,10 +918,13 @@ class TeleopService:
         now_ns = time.monotonic_ns()
         if now_ns - self._sample.taken_ns > self.silence_limit * 1e9:
             return ControlLoss.CONNECTION
-        video_age_sec = self._sample.video_age_at(now_ns)
-        if video_age_sec is not None and video_age_sec > self.video_limit:
+        if self._shows_stale_video(self._sample, now_ns):
             return ControlLoss.VIDEO
         return self._sample
+
+    def _shows_stale_video(self, sample: _Sample, now_ns: int) -> bool:
+        video_age_sec = sample.video_age_at(now_ns)
+        return video_age_sec is not None and video_age_sec > self.video_limit
 
     def next_frame(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """Take the state of the arms in ``request``, and answer with the element of the next frame: the target of the
@@ -971,17 +979,18 @@ class TeleopService:
         target = None if pose is None else tracker.update(pose)
         # In UMI mode control is always on, and the clutch does nothing
         umi = tracker.is_umi_mode
-        for _ in [event for source, event in events if source == controller and event is Event.CLUTCH and not umi]:
+        clutches = (Event.CLUTCH, Event.CLUTCH_WITH_STALE_VIDEO)
+        for event in [event for source, event in events if source == controller and event in clutches and not umi]:
             if tracker.on:
                 tracker.turn_off()
                 self._log(f'{name} off ({clutch})')
+            elif event is Event.CLUTCH_WITH_STALE_VIDEO or sample is ControlLoss.VIDEO:
+                self._lose_control(arm, ControlLoss.VIDEO, f'{name} stays off ({clutch})')
             elif pose is not None:
                 tracker.turn_on(robot_pose, pose)
                 target = tracker.update(pose)
                 self._control_lost.pop(arm, None)
                 self._log(f'{name} on ({clutch})')
-            elif sample is ControlLoss.VIDEO:
-                self._lose_control(arm, sample, f'{name} stays off ({clutch})')
         if target is None and tracker.on and not umi:
             tracker.turn_off()
             if isinstance(sample, ControlLoss):

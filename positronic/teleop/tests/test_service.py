@@ -525,6 +525,21 @@ def test_control_goes_off_while_the_video_is_stale_and_only_a_with_fresh_video_t
         connection.close()
 
 
+def test_a_press_of_a_while_the_video_is_stale_leaves_control_off_when_fresh_video_comes_before_the_frame(
+    socket_path, connect
+):
+    with TeleopService(
+        ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=2.0, hold_sec=HOLD_SEC, video_limit=0.3
+    ) as served:
+        connection = _readied_connection(served, socket_path, connect)
+        _take(served, _buttons(a=1.0), video_age_sec=0.4)
+        _take(served, _buttons(), video_age_sec=0.1)
+        assert ACTION not in connection.frame(FRAME_REQUEST)
+        assert not served.state().control
+        assert Badge('Control off: video stale (A: on)', TeleopService.CONTROL_OFF_COLOUR) in served.view_text().lines
+        connection.close()
+
+
 def test_the_video_of_a_sample_ages_until_the_next_sample_comes(socket_path, connect):
     with TeleopService(
         ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=2.0, hold_sec=HOLD_SEC, video_limit=0.3
