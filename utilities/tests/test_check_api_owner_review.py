@@ -57,12 +57,16 @@ class Eval:
 }
 
 
+def refs(*texts: str) -> tuple[gate.ClassRef, ...]:
+    return tuple(map(gate.ClassRef.parse, texts))
+
+
 @pytest.fixture
 def config():
     return dataclasses.replace(
         gate.Config.load(gate.CONFIG_PATH),
-        guarded_classes=('pkg.codecs.base:Codec', 'pkg.base:Processor', 'pkg.eval:Eval'),
-        new_subclasses_of=('pkg.codecs.base:Codec', 'pkg.base:Processor'),
+        guarded_classes=refs('pkg.codecs.base:Codec', 'pkg.base:Processor', 'pkg.eval:Eval'),
+        new_subclasses_of=refs('pkg.codecs.base:Codec', 'pkg.base:Processor'),
     )
 
 
@@ -195,7 +199,7 @@ def test_a_new_field_on_a_guarded_dataclass_is_found(config):
 
 @pytest.fixture
 def every_dataclass_config(config):
-    return dataclasses.replace(config, guarded_classes=(f'pkg.eval:{gate.EVERY_DATACLASS}',))
+    return dataclasses.replace(config, guarded_classes=refs(f'pkg.eval:{gate.EVERY_DATACLASS}'))
 
 
 def test_a_new_dataclass_in_a_module_that_guards_every_dataclass_is_found(every_dataclass_config):
@@ -264,14 +268,14 @@ def test_a_file_that_does_not_parse_is_found(config):
 
 
 def test_a_config_class_that_the_base_does_not_define_stops_the_check(config):
-    stale = dataclasses.replace(config, guarded_classes=('pkg.eval:Gone',))
+    stale = dataclasses.replace(config, guarded_classes=refs('pkg.eval:Gone'))
     with pytest.raises(SystemExit):
         gate.find_changes(BASE_SOURCES, BASE_SOURCES, [], stale)
 
 
 def test_each_class_in_the_config_exists_in_this_repository():
     config = gate.Config.load(gate.CONFIG_PATH)
-    modules = {key.partition(':')[0] for key in config.guarded_classes + config.new_subclasses_of}
+    modules = {ref.module for ref in config.guarded_classes + config.new_subclasses_of}
     sources = {}
     for module in modules:
         parts = module.split('.')
@@ -282,8 +286,8 @@ def test_each_class_in_the_config_exists_in_this_repository():
         path = path if (gate.REPO_ROOT / path).exists() else Path(*parts, '__init__.py')
         sources[path.as_posix()] = (gate.REPO_ROOT / path).read_bytes()
     index = gate.Index(sources)
-    every_dataclass = [key for key in config.guarded_classes if key.endswith(f':{gate.EVERY_DATACLASS}')]
-    assert [key for key in every_dataclass if not gate.dataclass_names(index, key.partition(':')[0])] == []
+    every_dataclass = [ref for ref in config.guarded_classes if ref.qualname == gate.EVERY_DATACLASS]
+    assert [ref for ref in every_dataclass if not gate.dataclass_names(index, ref.module)] == []
     named = [key for key in config.guarded_classes + config.new_subclasses_of if key not in every_dataclass]
     assert [key for key in named if index.find(key) is None] == []
 
@@ -337,7 +341,9 @@ def test_main_reads_both_revisions_from_git_and_writes_the_comment(tmp_path, con
     git(repo, 'commit', '-q', '-m', 'head')
     head_sha = git(repo, 'rev-parse', 'HEAD').strip()
     config_path = tmp_path / 'config.toml'
-    config_path.write_text('\n'.join(f'{name} = {json.dumps(list(value))}' for name, value in vars(config).items()))
+    config_path.write_text(
+        '\n'.join(f'{name} = {json.dumps(list(map(str, value)))}' for name, value in vars(config).items())
+    )
     reviews = tmp_path / 'reviews.jsonl'
     reviews.write_text(json.dumps({'login': 'vertix', 'state': 'APPROVED', 'commit_id': OLD_SHA}) + '\n')
     comment = tmp_path / 'comment.md'

@@ -1,8 +1,7 @@
 """Find the changes in a pull request that need an approval from an API owner.
 
-`api_owner_review.toml` names the owners and the guarded code, and `API_OWNER_REVIEW.md` tells what each list
-guards. The script reads both revisions from git and parses them with `ast`. It does not run the code that it
-reads. The exit status is 0 when the change needs no approval or has one, and 1 otherwise.
+The script parses both revisions from git with `ast` and does not run them. `API_OWNER_REVIEW.md` tells what
+`api_owner_review.toml` guards. The exit status is 0 when the change needs no approval or has one, and 1 otherwise.
 """
 
 from __future__ import annotations
@@ -29,16 +28,39 @@ EVERY_DATACLASS = '*dataclasses'
 
 
 @dataclass(frozen=True)
+class ClassRef:
+    """A class by its module and qualname, written `module:qualname`."""
+
+    module: str
+    qualname: str
+
+    @classmethod
+    def parse(cls, text: str) -> ClassRef:
+        module, _, qualname = text.partition(':')
+        return cls(module, qualname)
+
+    def __str__(self) -> str:
+        return f'{self.module}:{self.qualname}'
+
+
+@dataclass(frozen=True)
 class Config:
     owners: tuple[str, ...]
-    guarded_classes: tuple[str, ...]
-    new_subclasses_of: tuple[str, ...]
+    guarded_classes: tuple[ClassRef, ...]
+    new_subclasses_of: tuple[ClassRef, ...]
     guarded_paths: tuple[str, ...]
     exempt_paths: tuple[str, ...]
 
     @classmethod
     def load(cls, path: Path) -> Config:
-        return cls(**{key: tuple(value) for key, value in tomllib.loads(path.read_text()).items()})
+        data = tomllib.loads(path.read_text())
+        return cls(
+            owners=tuple(data['owners']),
+            guarded_classes=tuple(map(ClassRef.parse, data['guarded_classes'])),
+            new_subclasses_of=tuple(map(ClassRef.parse, data['new_subclasses_of'])),
+            guarded_paths=tuple(data['guarded_paths']),
+            exempt_paths=tuple(data['exempt_paths']),
+        )
 
     def is_exempt(self, path: str) -> bool:
         return any(fnmatch(path, pattern) for pattern in self.exempt_paths)
@@ -50,10 +72,6 @@ class ReviewState(StrEnum):
     COMMENTED = 'COMMENTED'
     DISMISSED = 'DISMISSED'
     PENDING = 'PENDING'
-
-
-# A comment review leaves the reviewer's verdict as it was.
-VERDICT_STATES = frozenset({ReviewState.APPROVED, ReviewState.CHANGES_REQUESTED, ReviewState.DISMISSED})
 
 
 @dataclass(frozen=True)
@@ -169,14 +187,12 @@ class Index:
             self.by_path[path] = Module(path, name, tree)
             self.modules.setdefault(name, self.by_path[path])
 
-    def find(self, key: str) -> tuple[Module, ast.ClassDef] | None:
-        """The class that `key` (`module:qualname`) names."""
-        name, _, qualname = key.partition(':')
-        module = self.modules.get(name)
-        node = module and module.classes.get(qualname)
+    def find(self, ref: ClassRef) -> tuple[Module, ast.ClassDef] | None:
+        module = self.modules.get(ref.module)
+        node = module and module.classes.get(ref.qualname)
         return (module, node) if module and node else None
 
-    def resolve(self, module: Module, ref: str, seen: frozenset = frozenset(), scope: str = '') -> Iterator[str]:
+    def resolve(self, module: Module, ref: str, seen: frozenset = frozenset(), scope: str = '') -> Iterator[ClassRef]:
         """The keys of the classes that the dotted `ref` can name inside `module`, in the bases of the class `scope`."""
         if (module.name, ref) in seen:
             return
@@ -186,7 +202,7 @@ class Index:
         for depth in range(len(enclosing), -1, -1):
             qualname = '.'.join([*enclosing[:depth], ref])
             if qualname in module.classes and qualname != scope:
-                yield f'{module.name}:{qualname}'
+                yield ClassRef(module.name, qualname)
         head, _, rest = ref.partition('.')
         for target in module.aliases.get(head, ()):
             yield from self.resolve(module, '.'.join(filter(None, (target, rest))), seen)
@@ -195,30 +211,26 @@ class Index:
         for source in module.star_imports:
             yield from self.resolve_global(f'{source}.{ref}', seen)
 
-    def resolve_global(self, ref: str, seen: frozenset) -> Iterator[str]:
+    def resolve_global(self, ref: str, seen: frozenset) -> Iterator[ClassRef]:
         parts = ref.split('.')
         for split in range(len(parts) - 1, 0, -1):
             if module := self.modules.get('.'.join(parts[:split])):
                 yield from self.resolve(module, '.'.join(parts[split:]), seen)
                 return
 
-    def root_of(self, key: str, roots: set[str], seen: frozenset = frozenset()) -> str | None:
-        """The root in `roots` that the class `key` is, or subclasses through any chain of bases."""
-        if key in roots:
-            return key
-        found = self.find(key)
-        if key in seen or found is None:
+    def root_of(self, cls: ClassRef, roots: set[ClassRef], seen: frozenset = frozenset()) -> ClassRef | None:
+        """The root in `roots` that the class `cls` is, or subclasses through any chain of bases."""
+        if cls in roots:
+            return cls
+        found = self.find(cls)
+        if cls in seen or found is None:
             return None
         module, node = found
         for ref in filter(None, map(dotted, node.bases)):
-            for target in self.resolve(module, ref, scope=key.partition(':')[2]):
-                if root := self.root_of(target, roots, seen | {key}):
+            for target in self.resolve(module, ref, scope=cls.qualname):
+                if root := self.root_of(target, roots, seen | {cls}):
                     return root
         return None
-
-
-def class_name(key: str) -> str:
-    return key.rpartition(':')[2]
 
 
 def new_subclasses(base: Index, head: Index, config: Config) -> Iterator[str]:
@@ -228,10 +240,10 @@ def new_subclasses(base: Index, head: Index, config: Config) -> Iterator[str]:
             continue
         old = base.by_path.get(module.path)
         for qualname in module.classes:
-            key = f'{module.name}:{qualname}'
-            root = head.root_of(key, roots)
-            if root and root != key and not (old and base.root_of(f'{old.name}:{qualname}', roots)):
-                yield f'New subclass of `{class_name(root)}`: `{qualname}` in `{module.path}`'
+            cls = ClassRef(module.name, qualname)
+            root = head.root_of(cls, roots)
+            if root and root != cls and not (old and base.root_of(ClassRef(old.name, qualname), roots)):
+                yield f'New subclass of `{root.qualname}`: `{qualname}` in `{module.path}`'
 
 
 def is_public(name: str) -> bool:
@@ -306,32 +318,32 @@ def dataclass_names(index: Index, module_name: str) -> list[str]:
     return [qualname for qualname, node in classes if '.' not in qualname and is_dataclass(node)]
 
 
-def class_changes(base: Index, head: Index, key: str) -> Iterator[str]:
-    if (old := base.find(key)) is None:
-        sys.exit(f'The config names `{key}`, which the base revision does not define')
-    if (new := head.find(key)) is None:
-        yield f'`{class_name(key)}` is removed or moved'
+def class_changes(base: Index, head: Index, cls: ClassRef) -> Iterator[str]:
+    if (old := base.find(cls)) is None:
+        sys.exit(f'The config names `{cls}`, which the base revision does not define')
+    if (new := head.find(cls)) is None:
+        yield f'`{cls.qualname}` is removed or moved'
         return
     (_, old_class), (_, new_class) = old, new
     (old_methods, old_fields), (new_methods, new_fields) = members(old_class), members(new_class)
-    yield from method_changes(class_name(key), old_methods, new_methods)
-    yield from field_changes(class_name(key), old_fields, new_fields)
+    yield from method_changes(cls.qualname, old_methods, new_methods)
+    yield from field_changes(cls.qualname, old_fields, new_fields)
 
 
 def guarded_class_changes(base: Index, head: Index, config: Config) -> Iterator[str]:
     for entry in config.guarded_classes:
-        module_name, _, name = entry.partition(':')
-        if name != EVERY_DATACLASS:
+        if entry.qualname != EVERY_DATACLASS:
             yield from class_changes(base, head, entry)
             continue
-        if module_name not in base.modules:
-            sys.exit(f'The config names `{entry}`, and the base revision has no module `{module_name}`')
-        old, new = dataclass_names(base, module_name), dataclass_names(head, module_name)
-        yield from (f'`{added}` is a new dataclass in `{module_name}`' for added in new if added not in old)
+        if entry.module not in base.modules:
+            sys.exit(f'The config names `{entry}`, and the base revision has no module `{entry.module}`')
+        old, new = dataclass_names(base, entry.module), dataclass_names(head, entry.module)
+        yield from (f'`{added}` is a new dataclass in `{entry.module}`' for added in new if added not in old)
         for guarded in old:
-            if guarded not in new and head.find(f'{module_name}:{guarded}'):
+            cls = ClassRef(entry.module, guarded)
+            if guarded not in new and head.find(cls):
                 yield f'`{guarded}` is no longer a dataclass'
-            yield from class_changes(base, head, f'{module_name}:{guarded}')
+            yield from class_changes(base, head, cls)
 
 
 def find_changes(
@@ -349,6 +361,10 @@ def find_changes(
     findings += new_subclasses(base, head, config)
     findings += guarded_class_changes(base, head, config)
     return findings
+
+
+# A comment review leaves the reviewer's verdict as it was.
+VERDICT_STATES = frozenset({ReviewState.APPROVED, ReviewState.CHANGES_REQUESTED, ReviewState.DISMISSED})
 
 
 def owner_approval(reviews: list[Review], owners: tuple[str, ...], author: str, head_sha: str) -> str | None:
