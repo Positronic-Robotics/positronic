@@ -21,8 +21,9 @@ client stack:
 - `encode_images` sends each camera image as JPEG. With the session parameter `video_bitrate`, `encode_video` sends
   each camera as an H.264 stream, and the service decodes it.
 
-The service keeps the state of the trial and the clutches. Its replies carry only the target pose and the grip of each
-arm, or the end. So the input of the person stays in the service. No model server gets it.
+The service keeps the state of the trial and the clutches. A frame carries a target pose and grip for each arm under
+control. With all clutches off the frame is empty. The final frame carries only the end of the trial.
+The operator's input stays in the service.
 
 The plain form of the policy works too:
 
@@ -347,8 +348,8 @@ tunnel. The machine of the run must reach the laptop on port 5007, for example o
 
 For training, use the episodes with `eval.policy_end = complete`.
 
-Each frame reply has a target. While control is off, the target is the last one, or at first the pose and the grip
-that the robot has. So every command signal starts at the episode start, and the robot stays still.
+Each arm's command signals start when teleop first drives that arm. While its clutch is off, teleop sends no
+target for that arm.
 
 ## View the recordings
 
@@ -384,15 +385,13 @@ and vary how you come to the object.
 
 ## Check on a rig
 
-The first frame replies ask the arm for the pose that it has. Do this check once on each rig, before the first human
-trial on it. No test can run it.
+Do this check once on each rig before its first human trial.
 
 1. Start `positronic teleop` and a run with `--policy=@positronic.cfg.policy.teleop` on the rig.
 2. Press Ready, and do not turn control on.
 3. Watch the arm and the gripper for 10 s. Neither may move.
-4. Look at the `robot_command` and `target_grip` signals of the episode. Each starts at the episode start, with the
-   pose and the grip that the robot had.
-5. Turn control on, and move your hand slowly. The arm must follow from where it is, with no jump.
+4. Turn control on, and move your hand slowly. The arm must follow from where it is, with no jump.
+5. Check the recording. The first `robot_command` and `target_grip` samples should come when control turned on.
 
 If the arm moves in step 3, stop the run, and report it before any human trial on that rig.
 

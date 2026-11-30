@@ -27,7 +27,7 @@ TASK = 'task'
 # The pose of an arm, xyz and a wxyz quaternion. The clutch starts control from it. A field of each arm, named by
 # `keys.arm_channel`.
 EE_POSE = 'ee_pose'
-# The grip of an arm. The service holds it until control comes on. A field of each arm, as `EE_POSE` is.
+# The observed grip of each arm, named by `keys.arm_channel`.
 GRIP = 'grip'
 
 
