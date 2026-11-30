@@ -222,6 +222,13 @@ def test_each_answer_states_the_usage_of_the_session_so_far_and_the_record_keeps
     assert session_record(tmp_path, 'a')[policy_keys.USAGE] == asdict(total)
 
 
+def test_a_session_with_no_call_yet_states_no_usage(make_model):
+    llm_model = make_model()
+    assert llm_model.usage('a') is None
+    llm_model.end_session('a')
+    assert llm_model.usage('a') is None
+
+
 def test_a_failed_record_write_still_latches_the_end(model, make_model, tmp_path, monkeypatch):
     requests, replies = model
     replies.append(finish())

@@ -136,7 +136,8 @@ class LLMModel(Model):
             self._settle(session_id, session)
 
     def usage(self, session_id: str) -> dict[str, Any] | None:
-        return self._sessions[session_id].metadata.get(policy_keys.USAGE)
+        session = self._sessions.get(session_id)
+        return None if session is None else session.metadata.get(policy_keys.USAGE)
 
     def meta(self) -> dict[str, Any]:
         return self._policy.meta()
