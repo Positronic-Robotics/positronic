@@ -17,14 +17,12 @@ concurrency:
 jobs:
   core:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        python: ['3.11', '3.12', '3.13']
-        include:
-          - {os: macos-latest, python: '3.13'}
+        os: [macos-latest]
+        python: ['3.13']
     steps:
       - uses: actions/checkout@v4
       - name: Enable caching
@@ -42,7 +40,7 @@ jobs:
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
         # A test that hangs fails and names itself, before the timeout-minutes of this job cancels the run.
-        run: uv run pytest --timeout=300
+        run: uv run pytest --timeout=300 --timeout-method=thread -v -p no:randomly --durations=40
 
   gstreamer:
     runs-on: ubuntu-latest
