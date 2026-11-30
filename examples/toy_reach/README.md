@@ -13,6 +13,15 @@ uv run positronic eval run --eval=@toy_reach.evals.reach --policy=@toy_reach.pol
 `@` starts an absolute configuronic path, so `--eval` and `--policy` resolve in this package. The run records one
 positronic dataset episode per trial. Each episode holds `eval.success`, the scene of the trial and the signals.
 
+## Test it
+
+```bash
+uv run --locked pytest
+```
+
+CI runs the same command in this directory on each pull request. A change to the dependencies of positronic needs
+`uv lock` in this directory too.
+
 ## What each file does
 
 - `keys.py`: the signal names that the embodiment, the eval and the policy share.

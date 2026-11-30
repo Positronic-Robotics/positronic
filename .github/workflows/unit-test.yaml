@@ -295,6 +295,26 @@ jobs:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
         run: uv run pytest positronic/drivers/roboarm/tests/test_yam.py
 
+  # The example is a copy of an outside repository: it installs positronic from this checkout through its own lock.
+  toy-reach-example:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: examples/toy_reach
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable caching
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv venv --python 3.13
+
+      - name: Run the example tests
+        run: uv run --locked pytest
+
   lockfile-portability:
     strategy:
       fail-fast: false
