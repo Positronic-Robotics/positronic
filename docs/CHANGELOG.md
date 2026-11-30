@@ -23,6 +23,7 @@
 
 ### Teleoperation
 - The WebXR server takes controller data on `/ws` and input on `/input` only from a client that sends the pairing key. The banner prints the page URL with the key in its fragment, `#key=<key>`: open that URL on the headset or the phone. `--webxr.pairing_key` sets the key; with none, the server keeps one key for each port in a file in the temporary directory. `positronic.teleop.scripted_headset --page` takes the URL with the key
+- The WebXR server refuses a TLS file that a user other than this user and root can change, through the file itself or a directory or a link on the way to it. It also refuses a TLS key that all users can read. `--webxr.ssl_keyfile` and `--webxr.ssl_certfile` give a key and a certificate, both or neither, and the server refuses a given path with no file. With neither, the server uses `key.pem` and `cert.pem` in the working directory when both exist, else the automatic pair of its port in the temporary directory
 
 ### Vendors
 - The OpenPI vendor and `docker/Dockerfile.serve-pi05-droid` fetch the PaliGemma tokenizer from `https://data.phail.ai/assets/paligemma_tokenizer.model`. The file is the same.
