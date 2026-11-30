@@ -8,8 +8,9 @@ merge base with `main` as git data, and parses the Python files with `ast`. It d
 
 - **A guarded class changes.** A public method is added, removed, or has a changed signature or body. A
   dunder method is public. A field (an annotated class attribute, such as a dataclass field) is added, removed,
-  or has a changed type or default, or the fields have a changed order. A docstring, a comment or the layout
-  is not a change.
+  or has a changed type or default, or the fields have a changed order. A class decorator or its arguments
+  change, such as `@dataclass` to `@dataclass(frozen=True)`. A docstring, a comment or the layout is not a
+  change.
 - **A new subclass.** A class subclasses a root in `new_subclasses_of`, directly or through other classes, in
   any module. The check follows imports, re-exports and aliases such as `Policy = Processor[...]`. When a
   module binds a name more than once, in any scope, the check follows each binding. A class that was a
