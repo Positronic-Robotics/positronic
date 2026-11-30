@@ -320,10 +320,16 @@ def test_the_second_camera_check_is_stated_only_with_a_second_camera(model):
     assert 'check from a second camera that the object is over the target' in two_cameras
 
 
-@pytest.mark.parametrize('close_time, match', [(0.5, 'greater than motion.grip_hold'), (np.inf, 'finite')])
+@pytest.mark.parametrize(
+    'close_time, match', [(0.5, 'greater than the grip hold'), (0.51, 'greater than the grip hold'), (np.inf, 'finite')]
+)
 def test_gripper_close_time_is_checked(close_time, match):
     with pytest.raises(ValueError, match=match):
         llm(model='test', gripper_close_time=close_time)
+
+
+def test_a_gripper_close_time_past_the_whole_frames_of_the_hold_is_accepted():
+    assert llm(model='test', gripper_close_time=0.53).gripper_close_time == 0.53
 
 
 def without_cache_points(messages):

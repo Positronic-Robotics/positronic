@@ -586,8 +586,8 @@ class LLMPolicy(Policy):
         if gripper_close_time is not None:
             check_finite_positive(gripper_close_time, 'gripper_close_time')
             # The prompt states that the jaws keep moving after grip_hold ends.
-            if gripper_close_time <= motion.grip_hold:
-                raise ValueError('gripper_close_time must be greater than motion.grip_hold')
+            if gripper_close_time <= motion.grip_hold_steps / motion.fps:
+                raise ValueError('gripper_close_time must be greater than the grip hold of motion, in whole frames')
         # A provider cache setting adds cache points with their own TTL, and Anthropic refuses a shorter TTL before
         # a longer one.
         caching = [
