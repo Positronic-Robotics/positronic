@@ -117,6 +117,35 @@ def test_a_new_codec_in_a_script_that_shares_its_base_name_is_found(config):
     ]
 
 
+def test_a_local_import_of_the_same_name_does_not_hide_the_codec_base(config):
+    source = b"""
+def helper():
+    from pkg.eval import Eval as Codec
+
+    return Codec
+
+
+from pkg.codecs.base import Codec
+
+
+class Custom(Codec): ...
+"""
+    assert changes(config, {'other/custom.py': source}) == ['New subclass of `Codec`: `Custom` in `other/custom.py`']
+
+
+def test_a_codec_base_from_either_branch_of_a_conditional_import_is_found(config):
+    source = b"""
+try:
+    from pkg.eval import Eval as Base
+except ImportError:
+    from pkg.codecs import Codec as Base
+
+
+class Custom(Base): ...
+"""
+    assert changes(config, {'other/custom.py': source}) == ['New subclass of `Codec`: `Custom` in `other/custom.py`']
+
+
 def test_a_class_that_becomes_a_codec_is_found(config):
     base = {**BASE_SOURCES, 'pkg/plain.py': b'class Plain: ...\n'}
     head = {**BASE_SOURCES, 'pkg/plain.py': b'from pkg.codecs import Codec\n\nclass Plain(Codec): ...\n'}

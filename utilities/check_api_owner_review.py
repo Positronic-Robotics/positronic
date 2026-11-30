@@ -14,6 +14,7 @@ import json
 import subprocess
 import sys
 import tomllib
+from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -110,13 +111,15 @@ def module_name(path: str, packages: set[str]) -> str:
 
 @dataclass
 class Module:
+    """The bindings of one module. Each name keeps the bindings of every scope, so a lookup can only find too many."""
+
     path: str
     name: str
     tree: ast.Module
     classes: dict[str, ast.ClassDef] = field(default_factory=dict)
-    imports: dict[str, str] = field(default_factory=dict)
+    imports: defaultdict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     star_imports: list[str] = field(default_factory=list)
-    aliases: dict[str, ast.expr] = field(default_factory=dict)
+    aliases: defaultdict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
 
     def __post_init__(self):
         for prefix, node in iter_statements(self.tree):
@@ -125,14 +128,13 @@ class Module:
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     local = alias.asname or alias.name.partition('.')[0]
-                    self.imports.setdefault(local, alias.name if alias.asname else local)
+                    self.imports[local].add(alias.name if alias.asname else local)
             elif isinstance(node, ast.ImportFrom):
                 self.add_import_from(node)
-        for node in self.tree.body:
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                self.aliases[node.targets[0].id] = node.value
-            elif isinstance(node, ast.AnnAssign) and node.value and isinstance(node.target, ast.Name):
-                self.aliases[node.target.id] = node.value
+            elif isinstance(node, ast.Assign | ast.AnnAssign) and node.value and (target := dotted(node.value)):
+                for name in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                    if isinstance(name, ast.Name):
+                        self.aliases[name.id].append(target)
 
     def add_import_from(self, node: ast.ImportFrom):
         source = self.name if self.path.endswith('__init__.py') else self.name.rpartition('.')[0]
@@ -143,7 +145,7 @@ class Module:
             if alias.name == '*':
                 self.star_imports.append(source)
             else:
-                self.imports.setdefault(alias.asname or alias.name, f'{source}.{alias.name}')
+                self.imports[alias.asname or alias.name].add(f'{source}.{alias.name}')
 
 
 class Index:
@@ -172,34 +174,31 @@ class Index:
         node = module and module.classes.get(qualname)
         return (module, node) if module and node else None
 
-    def resolve(self, module: Module, ref: str, seen: frozenset = frozenset(), scope: str = '') -> str | None:
-        """The key of the class that the dotted `ref` names inside `module`, in the bases of the class `scope`."""
+    def resolve(self, module: Module, ref: str, seen: frozenset = frozenset(), scope: str = '') -> Iterator[str]:
+        """The keys of the classes that the dotted `ref` can name inside `module`, in the bases of the class `scope`."""
         if (module.name, ref) in seen:
-            return None
+            return
         seen |= {(module.name, ref)}
-        # The enclosing scopes first. A class does not bind its own name before its bases resolve.
+        # A class does not bind its own name before its bases resolve.
         enclosing = scope.split('.')[:-1]
         for depth in range(len(enclosing), -1, -1):
             qualname = '.'.join([*enclosing[:depth], ref])
             if qualname in module.classes and qualname != scope:
-                return f'{module.name}:{qualname}'
+                yield f'{module.name}:{qualname}'
         head, _, rest = ref.partition('.')
-        if head in module.aliases:
-            target = dotted(module.aliases[head])
-            return target and self.resolve(module, '.'.join(filter(None, (target, rest))), seen)
-        if head in module.imports:
-            return self.resolve_global('.'.join(filter(None, (module.imports[head], rest))), seen)
+        for target in module.aliases.get(head, ()):
+            yield from self.resolve(module, '.'.join(filter(None, (target, rest))), seen)
+        for target in module.imports.get(head, ()):
+            yield from self.resolve_global('.'.join(filter(None, (target, rest))), seen)
         for source in module.star_imports:
-            if found := self.resolve_global(f'{source}.{ref}', seen):
-                return found
-        return None
+            yield from self.resolve_global(f'{source}.{ref}', seen)
 
-    def resolve_global(self, ref: str, seen: frozenset) -> str | None:
+    def resolve_global(self, ref: str, seen: frozenset) -> Iterator[str]:
         parts = ref.split('.')
         for split in range(len(parts) - 1, 0, -1):
             if module := self.modules.get('.'.join(parts[:split])):
-                return self.resolve(module, '.'.join(parts[split:]), seen)
-        return None
+                yield from self.resolve(module, '.'.join(parts[split:]), seen)
+                return
 
     def root_of(self, key: str, roots: set[str], seen: frozenset = frozenset()) -> str | None:
         """The root in `roots` that the class `key` is, or subclasses through any chain of bases."""
@@ -209,11 +208,10 @@ class Index:
         if key in seen or found is None:
             return None
         module, node = found
-        for base in node.bases:
-            ref = dotted(base)
-            target = ref and self.resolve(module, ref, scope=key.partition(':')[2])
-            if target and (root := self.root_of(target, roots, seen | {key})):
-                return root
+        for ref in filter(None, map(dotted, node.bases)):
+            for target in self.resolve(module, ref, scope=key.partition(':')[2]):
+                if root := self.root_of(target, roots, seen | {key}):
+                    return root
         return None
 
 

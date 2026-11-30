@@ -11,8 +11,10 @@ merge base with `main` as git data, and parses the Python files with `ast`. It d
   or has a changed type or default, or the fields have a changed order. A docstring, a comment or the layout
   is not a change.
 - **A new subclass.** A class subclasses a root in `new_subclasses_of`, directly or through other classes, in
-  any module. The check follows imports, re-exports and aliases such as `Policy = Processor[...]`. A class
-  that was a subclass at the merge base is not new.
+  any module. The check follows imports, re-exports and aliases such as `Policy = Processor[...]`. When a
+  module binds a name more than once, in any scope, the check follows each binding. A class that was a
+  subclass in the same file at the merge base is not new. A base that is not a name, such as a call, is not
+  followed.
 - **A guarded file changes.** The path matches a glob in `guarded_paths`, such as `pimm/*`. The check's own
   files are in this list, so a change that weakens the check needs an approval too.
 - **A Python file does not parse.** The check cannot read it, so an owner must.
