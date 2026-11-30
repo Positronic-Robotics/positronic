@@ -19,6 +19,10 @@ class Model(ABC):
         """Release one session's state after its calls finish; keep the loaded model available."""
         return None
 
+    def usage(self, session_id: str) -> dict[str, Any] | None:
+        """What the session spent so far, for each answer to carry, or ``None`` for a model that counts nothing."""
+        return None
+
     def meta(self) -> dict[str, Any]:
         return {}
 

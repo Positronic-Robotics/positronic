@@ -27,9 +27,11 @@ jobs:
   openpi-base:
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    # Two callers on one push wait for each other, so the second finds the build published and skips it.
+    # The jobs of one ref run one at a time, so a job after the first finds the build published and skips it.
+    # The default queue keeps one waiting job. A new job cancels it, and the caller of that job builds no image.
     concurrency:
       group: openpi-base-${{ github.ref }}
+      queue: max
       cancel-in-progress: false
     steps:
       - name: Checkout

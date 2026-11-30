@@ -89,7 +89,7 @@ def _cached_env_writer_info() -> dict:
         info['version'] = importlib_metadata.version('positronic')
     except Exception:
         info['version'] = ''
-    git_state = get_package_git_state()
+    git_state = get_package_git_state('positronic')
     if git_state is not None:
         info['git'] = git_state
     return info

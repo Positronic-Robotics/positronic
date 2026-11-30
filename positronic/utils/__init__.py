@@ -6,9 +6,12 @@ import socket
 import sys
 import threading
 import time
+from collections.abc import Mapping, Sequence
+from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pos3
@@ -16,6 +19,7 @@ import psutil
 import yaml
 
 from positronic import __file__ as pkg_init_file
+from positronic import geom
 from positronic.utils.checkpoints import get_latest_checkpoint, list_checkpoints
 from positronic.utils.frozen_dict import frozen_keys_dict, frozen_view
 from positronic.utils.git import get_git_diff, get_git_state, get_package_checkout, get_package_git_state
@@ -93,12 +97,53 @@ def check_rgb_frame(frame: np.ndarray, name: str = 'frame') -> None:
 
 
 def merge_dicts(dst: dict, src: dict) -> dict:
+    """Update dst recursively, overwriting leaves with values from src."""
     for key, value in src.items():
         if isinstance(value, dict) and isinstance(dst.get(key), dict):
             dst[key] = merge_dicts(dst[key], value)
         else:
             dst[key] = value
     return dst
+
+
+def _equal_leaves(left: Any, right: Any) -> bool:
+    if left is right:
+        return True
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, np.ndarray | np.generic):
+        return left.dtype == right.dtype and np.array_equal(left, right)
+    if is_dataclass(left) and not isinstance(left, type):
+        return all(_equal_leaves(getattr(left, f.name), getattr(right, f.name)) for f in fields(left))
+    if isinstance(left, geom.Transform3D):
+        return _equal_leaves(left.translation, right.translation) and _equal_leaves(left.rotation, right.rotation)
+    if isinstance(left, geom.Rotation):
+        return np.array_equal(left.as_quat, right.as_quat)
+    return left == right
+
+
+def merge_compatible(left: Any, right: Any, path: str = '') -> Any:
+    """Merge mappings by key and lists by index without modifying either input.
+
+    Shared leaves must agree exactly. Unequal lengths and conflicting values raise with their path.
+    """
+    if path and left is right:
+        return left
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        result = {**left, **right}
+        for key in sorted(left.keys() & right.keys(), key=repr):
+            result[key] = merge_compatible(left[key], right[key], f'{path}[{key!r}]')
+        return result
+    if (isinstance(left, list) and isinstance(right, list)) or (path and type(left) is tuple and type(right) is tuple):
+        if len(left) != len(right):
+            raise ValueError(f'Merge inputs have different lengths at output{path}')
+        rows = [merge_compatible(a, b, f'{path}[{i}]') for i, (a, b) in enumerate(zip(left, right, strict=True))]
+        return tuple(rows) if isinstance(left, tuple) else rows
+    if not path:
+        raise ValueError('Merge inputs must be both mappings or both lists')
+    if _equal_leaves(left, right):
+        return left
+    raise ValueError(f'Merge inputs conflict at output{path}')
 
 
 def flatten_dict(d: dict, prefix: str = '') -> dict:
@@ -177,65 +222,8 @@ def get_docker_info() -> dict | None:
     return docker_info
 
 
-def run_metadata(patterns: list[str] | None = None, add_git_diff: bool = True, add_uv_lock: bool = True) -> dict:  # noqa: C901
-    """Capture script run metadata for maximum reproducibility.
-
-    This function collects comprehensive information about the current script execution,
-    including command-line arguments, git state, git diff, environment details, and
-    uv virtual environment information.
-
-    Args:
-        patterns: List of file patterns for git diff (e.g., ['*.py', '*.toml']).
-                 Defaults to ['*.py'] if None.
-        add_git_diff: Whether to include git diff in the metadata.
-        add_uv_lock: Whether to include uv.lock in the metadata.
-
-    Returns:
-        Dictionary containing:
-        - timestamp_ns: Current time in nanoseconds
-        - timestamp_iso: Current time in ISO format
-        - command: Raw command-line arguments (sys.argv)
-        - python: Python version
-        - platform: Platform string
-        - positronic_version: Positronic distribution version
-        - git.positronic: the installed positronic revision (a wheel names the commit it was built
-          from; an editable install names its checkout)
-        - git.current: the git state of the working directory, where it differs
-        - git.*.diff: Git diff for uncommitted changes matching patterns
-        - environment: Environment information (VIRTUAL_ENV, uv.lock presence, docker info)
-    """
-
-    if patterns is None:
-        patterns = ['*.py']
-
-    metadata = {}
-    metadata['timestamp_ns'] = time.time_ns()
-    metadata['timestamp_iso'] = datetime.now(UTC).isoformat()
-    metadata['command'] = sys.argv.copy()
-    metadata['python'] = sys.version.split(' ')[0]
-    metadata['platform'] = platform.platform()
-    metadata['positronic_version'] = importlib.metadata.version('positronic')
-
-    pkg_dir = Path(pkg_init_file).resolve().parent
-
-    pkg_git_state = get_package_git_state()
-    if pkg_git_state:
-        metadata['git.positronic'] = pkg_git_state
-        pkg_checkout = get_package_checkout()
-        if add_git_diff and pkg_checkout is not None:
-            git_diff = get_git_diff(workdir=pkg_checkout, patterns=patterns)
-            if git_diff:
-                metadata['git.positronic.diff'] = git_diff
-
-    git_state = get_git_state()
-    if git_state and git_state != pkg_git_state:
-        metadata['git.current'] = git_state
-        if add_git_diff:
-            git_diff = get_git_diff(patterns=patterns)
-            if git_diff:
-                metadata['git.current.diff'] = git_diff
-
-    # Environment information
+def _environment(add_uv_lock: bool) -> dict:
+    """The virtual environment, the container and the uv.lock files of the process."""
     environment = {}
     virtual_env = os.environ.get('VIRTUAL_ENV')
     if virtual_env:
@@ -255,12 +243,80 @@ def run_metadata(patterns: list[str] | None = None, add_git_diff: bool = True, a
             environment['uv_lock'] = uv_lock_content
 
         # Read uv.lock content from positronic package directory
-        pkg_uv_lock_path = find_uv_lock(pkg_dir)
+        pkg_uv_lock_path = find_uv_lock(Path(pkg_init_file).resolve().parent)
         if pkg_uv_lock_path != uv_lock_path and pkg_uv_lock_path is not None:
             pkg_uv_lock_content = pkg_uv_lock_path.read_text(encoding='utf-8')
             if pkg_uv_lock_content:
                 environment['uv_lock.positronic'] = pkg_uv_lock_content
 
+    return environment
+
+
+def run_metadata(
+    patterns: list[str] | None = None, add_git_diff: bool = True, add_uv_lock: bool = True, packages: Sequence[str] = ()
+) -> dict:
+    """Capture script run metadata for maximum reproducibility.
+
+    This function collects comprehensive information about the current script execution,
+    including command-line arguments, git state, git diff, environment details, and
+    uv virtual environment information.
+
+    Args:
+        patterns: List of file patterns for git diff (e.g., ['*.py', '*.toml']).
+                 Defaults to ['*.py'] if None.
+        add_git_diff: Whether to include git diff in the metadata.
+        add_uv_lock: Whether to include uv.lock in the metadata.
+        packages: The distributions to record beside positronic, for example the one that defines the eval.
+
+    Returns:
+        Dictionary containing:
+        - timestamp_ns: Current time in nanoseconds
+        - timestamp_iso: Current time in ISO format
+        - command: Raw command-line arguments (sys.argv)
+        - python: Python version
+        - platform: Platform string
+        - positronic_version: Positronic distribution version
+        - git.positronic: the installed positronic revision (a wheel names the commit it was built
+          from; an editable install names its checkout)
+        - {package}_version, git.{package}: the same for each of ``packages``
+        - git.current: the git state of the working directory, where it differs from each package
+        - git.*.diff: Git diff for uncommitted changes matching patterns
+        - environment: Environment information (VIRTUAL_ENV, uv.lock presence, docker info)
+    """
+
+    if patterns is None:
+        patterns = ['*.py']
+
+    metadata = {}
+    metadata['timestamp_ns'] = time.time_ns()
+    metadata['timestamp_iso'] = datetime.now(UTC).isoformat()
+    metadata['command'] = sys.argv.copy()
+    metadata['python'] = sys.version.split(' ')[0]
+    metadata['platform'] = platform.platform()
+
+    package_git_states = []
+    for package in dict.fromkeys(['positronic', *packages]):
+        metadata[f'{package}_version'] = importlib.metadata.version(package)
+        package_git_state = get_package_git_state(package)
+        if not package_git_state:
+            continue
+        package_git_states.append(package_git_state)
+        metadata[f'git.{package}'] = package_git_state
+        checkout = get_package_checkout(package)
+        if add_git_diff and checkout is not None:
+            git_diff = get_git_diff(workdir=checkout, patterns=patterns)
+            if git_diff:
+                metadata[f'git.{package}.diff'] = git_diff
+
+    git_state = get_git_state()
+    if git_state and git_state not in package_git_states:
+        metadata['git.current'] = git_state
+        if add_git_diff:
+            git_diff = get_git_diff(patterns=patterns)
+            if git_diff:
+                metadata['git.current.diff'] = git_diff
+
+    environment = _environment(add_uv_lock)
     if environment:
         metadata['environment'] = environment
 
@@ -273,6 +329,7 @@ def save_run_metadata(
     add_git_diff: bool = True,
     add_uv_lock: bool = True,
     prefix: str = 'run_metadata',
+    packages: Sequence[str] = (),
 ) -> Path:
     """Capture and save script run metadata to a YAML file.
 
@@ -284,6 +341,7 @@ def save_run_metadata(
         add_uv_lock: Whether to include uv.lock in the metadata.
         prefix: Prefix for the metadata filename (default: 'run_metadata').
                 The filename will be '{prefix}_{timestamp}.yaml'.
+        packages: The distributions to record beside positronic.
 
     Returns:
         Path to the saved metadata file.
@@ -292,7 +350,7 @@ def save_run_metadata(
     output_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(UTC).strftime('%Y%m%d_%H%M%S')
     output_path = output_dir / f'{prefix}_{timestamp}.yaml'
-    metadata = run_metadata(patterns, add_git_diff, add_uv_lock)
+    metadata = run_metadata(patterns, add_git_diff, add_uv_lock, packages)
 
     # Custom dumper to format multiline strings (like git diffs) in readable YAML literal block style.
     # By default, PyYAML's emitter analyzes string content and may override the requested style

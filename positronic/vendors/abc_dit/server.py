@@ -22,6 +22,7 @@ import numpy as np
 from platform_client.policy_container import WARMUP_DEADLINE_S
 
 from pimm.logging import init_logging
+from positronic import keys
 from positronic.offboard.roboarena import RoboarenaClient
 from positronic.offboard.server import serve
 from positronic.offboard.server_utils import wait_for_subprocess_ready, warmup
@@ -76,11 +77,16 @@ class AbcDitModel(Model):
             (codecs.CHUNK_LENGTH, codecs.BIMANUAL_SIZE), dtype=np.float32
         )
         actions = np.asarray(self._client.infer(request)[abc_dit.ACTIONS])
+        if actions.ndim != 2:
+            raise ValueError(f'Expected an ABC time-by-action matrix, got shape {actions.shape}')
         if length:
             # The first actions of the chunk are the prefix, which the robot plays while the policy computes.
             actions = actions[length : length + executed]
             self._played[session_id] = actions
-        return [{ACTION: action} for action in actions]
+        left_chunk, right_chunk = np.split(actions, 2, axis=1)
+        left_key = keys.arm_channel(ACTION, keys.LEFT_ARM)
+        right_key = keys.arm_channel(ACTION, keys.RIGHT_ARM)
+        return [{left_key: left, right_key: right} for left, right in zip(left_chunk, right_chunk, strict=True)]
 
     def end_session(self, session_id: str) -> None:
         self._played.pop(session_id, None)

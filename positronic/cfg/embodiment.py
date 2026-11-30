@@ -85,6 +85,7 @@ def yam(robot_arm, cameras):
         ready_handlers={eval_keys.ARM: robot_arm.ready, **{name: cam.ready for name, cam in cameras.items()}},
         control_systems=(*cameras.values(), robot_arm),
         simulated=False,
+        idle_park_inputs=(robot_arm.idle_park_on,),
     )
 
 
@@ -191,6 +192,7 @@ def yam_bimanual(
         },
         control_systems=(*cameras.values(), *arms.values()),
         simulated=False,
+        idle_park_inputs=tuple(arm.idle_park_on for arm in arms.values()),
     )
 
 

@@ -16,8 +16,8 @@ client stack:
 - `inference_schedule` asks for one frame at a time; `trajectory_player` plays each reply at once;
 - `change_ee_frame` states the grip point `gripper` as the frame of the pose and of the target of each arm;
 - `observation_codec` sends the task, the pose and the grip of each arm, and the camera images of the robot;
-- `absolute_position_action` turns each reply into a command, or `bimanual_cartesian_action` into one command for each
-  arm of a bimanual session (see [Two arms](#two-arms)), and `end_command` gives the `end` of a reply to `end_on_field`.
+- `absolute_position_action` decodes a pose and grip for one arm. A two-arm session uses two instances in parallel,
+  one for `action.left` and one for `action.right`. `end_command` gives the end of a trial to `end_on_field`.
 - `encode_images` sends each camera image as JPEG. With the session parameter `video_bitrate`, `encode_video` sends
   each camera as an H.264 stream, and the service decodes it.
 

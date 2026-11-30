@@ -170,7 +170,8 @@ class RemotePolicy(Policy):
     connection, and the run waits for that close only up to a bound. The declared stack determines when client
     codecs run. ``meta`` holds only the client's own values. Each run records the server's values in the episode
     metadata before its first yield, with the frames that the server and its declared stack state as ``EE_FRAMES``,
-    and the ID of the session that serves the episode as ``SESSION_ID``.
+    and the ID of the session that serves the episode as ``SESSION_ID``. A server that states usage gives the totals
+    of its latest answer as ``USAGE``.
     ``wait_for_server`` waits for the server without a session. A caller that starts a run itself may pass it
     ``cancelled`` (``runtime.start(policy, cancelled=...)``), which ends the session opening as
     ``InferenceClient.new_session`` reads it: the run then raises ``SessionOpeningCancelled``.
@@ -268,6 +269,7 @@ class RemotePolicy(Policy):
             compress_images = session.protocol_version is not ProtocolVersion.V3 and server_compresses_images
 
             answered_session_id = recorded_session_id
+            recorded_usage = None
 
             def infer(obs: cabc.Mapping[str, Any]) -> list[dict[str, Any]] | dict[str, Any]:
                 nonlocal answered_session_id
@@ -297,6 +299,10 @@ class RemotePolicy(Policy):
                     if answered_session_id != recorded_session_id:
                         recorded_session_id = answered_session_id
                         runtime.set_metadata(policy_keys.SESSION_ID, recorded_session_id)
+                    # Each answer carries the totals so far, so the latest one holds what the episode spent.
+                    if (usage := session.usage) != recorded_usage:
+                        recorded_usage = usage
+                        runtime.set_metadata(policy_keys.USAGE, recorded_usage)
                 obs = yield step
         finally:
             self._close_stack(execution, run)

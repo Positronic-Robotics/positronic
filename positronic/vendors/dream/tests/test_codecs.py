@@ -113,7 +113,9 @@ def test_a_frame_is_cut_to_dreams_aspect_ratio_before_it_is_scaled():
 def test_a_row_decodes_to_a_joint_command_and_a_closed_fraction_per_arm():
     row = np.array([0, 1, 2, 3, 4, 5, 0.25, 6, 7, 8, 9, 10, 11, 1.0])
 
-    decoded = codecs.yam_bimanual.instantiate().decode([{ACTION: row}])[0]
+    decoded = codecs.yam_bimanual.instantiate().decode([
+        {keys.arm_channel(ACTION, keys.LEFT_ARM): row[:7], keys.arm_channel(ACTION, keys.RIGHT_ARM): row[7:]}
+    ])[0]
 
     left = decoded[keys.arm_channel(keys.ROBOT_COMMAND, keys.LEFT_ARM)]
     right = decoded[keys.arm_channel(keys.ROBOT_COMMAND, keys.RIGHT_ARM)]
