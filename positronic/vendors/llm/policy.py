@@ -539,9 +539,9 @@ class LLMPolicy(Policy):
 
     ``arms`` is ``keys.ONE_ARM`` or the names of the arms. ``min_hand_distance`` and ``max_tracking_error`` are in
     metres. ``camera_mounts`` states the cameras attached to a hand in the prompt. ``place_before_release`` asks in
-    the prompt to put an object down on its support before the gripper opens. ``gripper_close_time`` is the time in
-    seconds that the gripper needs to close on an object; when it is set, the prompt asks to close and lift in
-    separate paths.
+    the prompt to put an object down on its support before the gripper opens, and to pour low and slowly.
+    ``gripper_close_time`` is the time in seconds that the gripper needs to close on an object; when it is set, the
+    prompt asks to close and lift in separate paths.
     """
 
     def __init__(
