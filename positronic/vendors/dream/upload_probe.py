@@ -23,6 +23,7 @@ from shared.faceblur import FaceBlurrer
 from positronic import keys
 from positronic.gui.video_stream import AnnexBDecoder
 from positronic.policy.codecs import EncodeVideo, ResizeMode, TransformImages
+from positronic.vendors import dream
 from positronic.vendors.dream import codecs, server
 
 
@@ -36,8 +37,8 @@ def _median_ms(step: Callable[[], Any], runs: int) -> tuple[float, Any]:
 
 
 @cfn.config(
-    upload_width=server.UPLOAD_SIZE[0],
-    upload_height=server.UPLOAD_SIZE[1],
+    upload_width=dream.UPLOAD_SIZE[0],
+    upload_height=dream.UPLOAD_SIZE[1],
     camera_width=1280,
     runs=5,
     video_bitrate=server.VIDEO_BITRATE,
@@ -53,7 +54,7 @@ def probe(source: str, upload_width: int, upload_height: int, camera_width: int,
     frame = cv2.cvtColor(cv2.resize(image, (camera_width, height)), cv2.COLOR_BGR2RGB)
     obs = dict.fromkeys((keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE), frame)
     bound = TransformImages(upload_width, upload_height, mode=ResizeMode.BOUND)
-    encode = EncodeVideo([[key] for key in obs], bitrate=video_bitrate, fps=codecs.VIDEO_FPS)
+    encode = EncodeVideo([[key] for key in obs], bitrate=video_bitrate, fps=dream.VIDEO_FPS)
     decoders = {key: AnnexBDecoder() for key in obs}
     blurrer = FaceBlurrer()
 
@@ -81,7 +82,7 @@ def probe(source: str, upload_width: int, upload_height: int, camera_width: int,
     print(f'Upload size {upload_width}x{upload_height}: each frame goes as {sent[1]}x{sent[0]}')
     print(f'Median bytes per upload: {statistics.median(sizes)}')
     print(f'Rig resize: {resize_ms:.1f} ms, rig H.264: {statistics.median(encode_times):.1f} ms')
-    print(f'Server decode: {statistics.median(decode_times):.1f} ms, cut to {codecs.FRAME_SIZE}: {cut_ms:.1f} ms')
+    print(f'Server decode: {statistics.median(decode_times):.1f} ms, cut to {dream.FRAME_SIZE}: {cut_ms:.1f} ms')
     print(f'Server face blur and JPEG of one sample: {scrub_ms:.1f} ms')
 
 

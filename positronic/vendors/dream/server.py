@@ -42,33 +42,23 @@ from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Sequential
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs
-from positronic.policy.codecs import ACTION, EncodeVideo, ResizeMode, TransformImages
-from positronic.policy.processors import (
-    ConstantDuration,
-    DelayEstimate,
-    InferenceSchedule,
-    Periodic,
-    RequestTiming,
-    TrajectoryMerge,
-    TrajectoryPlayer,
-)
+from positronic.policy.codecs import ACTION
+from positronic.policy.processors import Periodic, TrajectoryPlayer
 from positronic.vendors import dream
 from positronic.vendors.dream import codecs
 from positronic.vendors.dream.limits import ChunkLimits, LimitReport, YamChunkLimiter
+from positronic.vendors.dream.stream import DreamStream
 
 logger = logging.getLogger(__name__)
 
 # Dream-1 reads each frame as a JPEG of this quality.
 JPEG_QUALITY = 85
 VIDEO_BITRATE = 1_000_000
-# The client bounds each view to this size, and the codec on this server cuts it to `codecs.FRAME_SIZE`. A view from
-# 4:3 to 16:9 keeps all of `codecs.FRAME_SIZE` after the cut, so the server does not enlarge it.
-UPLOAD_SIZE = (codecs.FRAME_SIZE[0], codecs.FRAME_SIZE[0])
 
 
 def _canary_request() -> dict[str, Any]:
     """A fixed observation: a gradient with a red block that moves right over the window, and both arms raised."""
-    width, height = codecs.FRAME_SIZE
+    width, height = dream.FRAME_SIZE
     frames = []
     for index in range(codecs.WINDOW_FRAMES):
         frame = np.zeros((height, width, 3), np.uint8)
@@ -319,7 +309,7 @@ class DreamModel(Model):
             limited[arm], reports[arm] = self._limiter.limit(chunks[arm][dropped:end], start[arm], session.elapsed_s)
         session.last_sent = {arm: rows[-1] for arm, rows in limited.items()}
         rows = end - dropped
-        session.elapsed_s += rows / codecs.FPS
+        session.elapsed_s += rows / dream.FPS
         call = self._call_record(session, rows, dropped, mode, reports)
         session.record['calls'].append(call)
         logger.info('Dream call: trace %s, %s ms round trip', call['trace_id'], call['rtt_ms'])
@@ -357,7 +347,7 @@ class DreamModel(Model):
 
 def _wait_until_warm(config: dict[str, Any], deadline_s: float) -> None:
     """Send black frames until the model answers. A cold model takes up to an hour to start."""
-    width, height = codecs.FRAME_SIZE
+    width, height = dream.FRAME_SIZE
     black = base64.b64encode(cv2.imencode('.jpg', np.zeros((height, width, 3), np.uint8))[1].tobytes()).decode()
     observation = _canary_request()[dream.OBSERVATION]
     frames = {dream.FRAME_WINDOW.format(camera=camera): black for camera in dream.CAMERAS}
@@ -399,17 +389,23 @@ def _wait_until_warm(config: dict[str, Any], deadline_s: float) -> None:
 class _VideoSession:
     """Decode one ordered camera upload at a time while a prediction uses a snapshot of the window."""
 
-    def __init__(self, max_lead_s: float):
+    def __init__(self):
         self.decoders = {dream.FRAME_WINDOW.format(camera=camera): AnnexBDecoder() for camera in dream.CAMERAS}
         self.history: deque[dict[str, np.ndarray]] = deque(maxlen=codecs.WINDOW_FRAMES)
         self.last_index: int | None = None
         self.pending: Future[list[dict[str, Any]]] | None = None
-        self.started_index = 0
-        self.replan = False
-        self.delay = DelayEstimate.max(last=5, max_sec=max_lead_s).run()
-        self.lead_s = 0.0
 
-    def upload(self, obs: Obs, submit: Callable[[Obs], Future[list[dict[str, Any]]]]) -> list[dict[str, Any]] | None:
+    def read_prediction(self) -> list[dict[str, Any]] | None:
+        if self.pending is None:
+            raise ValueError('No Dream prediction is outstanding for this session')
+        if not self.pending.done():
+            return None
+        completed, self.pending = self.pending, None
+        return completed.result()
+
+    def upload(self, obs: Obs, submit: Callable[[Obs], Future[list[dict[str, Any]]]]) -> None:
+        if obs[dream.START_PREDICTION] and self.pending is not None:
+            raise ValueError('A Dream prediction is already outstanding for this session')
         index = obs[policy_keys.SAMPLE_INDEX]
         if self.last_index is not None and index < self.last_index:
             raise ValueError('Dream video sample indices must be nondecreasing')
@@ -425,24 +421,9 @@ class _VideoSession:
                 self.history.extend([self.history[-1]] * gap)
         self.history.append(frames)
         self.last_index = index
-        self.replan |= obs[policy_keys.REPLAN_NOW]
-        if self.pending is not None:
-            if not self.pending.done():
-                return None
-            completed, self.pending = self.pending, None
-            actions = completed.result()
-            # Start on the last upload before the estimated deadline falls between two samples.
-            self.lead_s = self.delay.update((index - self.started_index + 1) * codecs.FRAME_PERIOD_S)
-            if not self.replan:
-                return actions
-
-        if not self.replan and obs[dream.ROWS_AHEAD] / codecs.FPS > self.lead_s:
-            return None
-        windows = {key: [sample[key] for sample in self.history] for key in frames}
-        self.pending = submit({**obs, dream.FRAMES: windows, policy_keys.REPLAN_NOW: self.replan})
-        self.started_index = index
-        self.replan = False
-        return None
+        if obs[dream.START_PREDICTION]:
+            windows = {key: [sample[key] for sample in self.history] for key in frames}
+            self.pending = submit({**obs, dream.FRAMES: windows})
 
 
 class DreamVideoModel(Model):
@@ -455,10 +436,19 @@ class DreamVideoModel(Model):
 
     def __call__(self, obs: Obs, *, session_id: str) -> list[dict[str, Any]] | None:
         if session_id not in self._sessions:
-            self._sessions[session_id] = _VideoSession(obs[dream.MAX_LEAD_S])
-        return self._sessions[session_id].upload(
-            obs, lambda window: self._worker.submit(self._predictor, window, session_id=session_id)
-        )
+            self._sessions[session_id] = _VideoSession()
+        session = self._sessions[session_id]
+        if obs.get(dream.READ_PREDICTION):
+            return session.read_prediction()
+        session.upload(obs, lambda window: self._worker.submit(self._predict, window, session_id))
+        return None
+
+    def _predict(self, window: Obs, session_id: str) -> list[dict[str, Any]]:
+        started = time.monotonic()
+        chunk = self._predictor(window, session_id=session_id)
+        if chunk:
+            chunk[0] = {**chunk[0], dream.PREDICTION_SECONDS: time.monotonic() - started}
+        return chunk
 
     def end_session(self, session_id: str) -> Future[None] | None:
         session = self._sessions.pop(session_id, None)
@@ -521,7 +511,7 @@ def dream_model(
         'timeout_ms': timeout_ms,
         'strict': False,
         '_record': False,
-        'action_hz': codecs.FPS,
+        'action_hz': dream.FPS,
     }
     directory = Path(sessions_dir).expanduser().resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -532,7 +522,7 @@ def dream_model(
         'dream.client_version': dream_client.__version__,
         'dream.limits': dataclasses.asdict(limits),
     }
-    limiter = YamChunkLimiter(limits, codecs.FPS)
+    limiter = YamChunkLimiter(limits, dream.FPS)
     model = DreamModel(config, limiter, FaceBlurrer(), directory, retry_deadline_s, session_idle_s, meta)
     _wait_until_warm(config, warm_deadline_s)
     warmup(model, _canary_request())
@@ -542,20 +532,10 @@ def dream_model(
 @cfn.config(crop_to_aspect=True, max_lead_s=1.6, video_bitrate=VIDEO_BITRATE)
 def pipeline(crop_to_aspect: bool, max_lead_s: float, video_bitrate: int) -> PolicyDeployment:
     """Send one H.264 frame per camera every 0.2 s and play the returned chunks at 20 Hz."""
-    paths = [[key] for key in (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)]
     local = Sequential(
-        TrajectoryPlayer(plan_key=policy_keys.PLAN, replan_on_error=True),
-        Periodic(codecs.VIDEO_FPS),
-        InferenceSchedule(
-            codecs.FPS,
-            request_timing=RequestTiming.every(codecs.FRAME_PERIOD_S),
-            merge=TrajectoryMerge.after_previous(),
-            latency_estimate=ConstantDuration(),
-        ),
-        TransformImages(*UPLOAD_SIZE, mode=ResizeMode.BOUND, paths=paths),
-        EncodeVideo(paths, bitrate=video_bitrate, fps=codecs.VIDEO_FPS),
+        TrajectoryPlayer(replan_on_error=True), Periodic(dream.VIDEO_FPS), DreamStream(video_bitrate, max_lead_s)
     )
-    codec = codecs.yam_bimanual.override(crop_to_aspect=crop_to_aspect, max_lead_s=max_lead_s).instantiate()
+    codec = codecs.yam_bimanual.override(crop_to_aspect=crop_to_aspect).instantiate()
     return PolicyDeployment(local, codec, compress_images=False)
 
 

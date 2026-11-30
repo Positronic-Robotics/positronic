@@ -34,4 +34,12 @@ FRAMES = 'frames'
 # The field of that request that holds how many rows of its current chunk the client plays after the observation. The
 # chunk that answers the request starts after them.
 ROWS_AHEAD = 'rows_ahead'
-MAX_LEAD_S = 'max_lead_s'
+START_PREDICTION = 'dream.start_prediction'
+READ_PREDICTION = 'dream.read_prediction'
+PREDICTION_SECONDS = 'dream.prediction_seconds'
+
+FPS = 20.0
+VIDEO_FPS = 5
+FRAME_SIZE = (320, 176)
+# A 4:3 to 16:9 view bounded to this square retains the full resolution of the model's centre crop.
+UPLOAD_SIZE = (FRAME_SIZE[0], FRAME_SIZE[0])

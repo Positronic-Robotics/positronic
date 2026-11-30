@@ -17,10 +17,12 @@ runs only behind DreamAPI. Dream Labs does not release the weights. Each call se
 - The robot sends one H.264 frame per camera every 0.2 s, bounded to 320 pixels wide. The video bitrate per camera
   is configurable with `--pipeline.video_bitrate`. The adapter keeps the latest nine samples for each session.
   Missing sample times carry forward the preceding frame. At startup the window contains only available history.
-- The adapter accepts samples while DreamAPI predicts. Each upload gets either a finished action chunk or an
-  empty reply. The robot plays the chunk at 20 Hz. Its remaining plan tells the adapter when to request the next
-  chunk. The lead covers the longest of the last five predictions plus one sampling interval, up to
-  `--pipeline.max_lead_s` (1.6 s). An arm replan discards a pending answer and restarts from measured state.
+- The client marks the camera sample that starts a prediction and keeps its model call open until it retrieves
+  the actions. Frame uploads and checks for the result share one connection. A live robot keeps sending samples
+  during prediction. A simulation with `inference_charge=none` waits at the same instant for the actions.
+- The robot plays the chunk at 20 Hz. The client requests a refill based on the longest of the last five
+  prediction delays on the episode clock. It allows one extra camera interval for a refill between samples, up to
+  `--pipeline.max_lead_s` (1.6 s) in total. A replan discards a pending chunk and restarts from measured state.
 - The server paces the chunks as `dreamlabs-client` does. In the client's `async` mode (a median round trip of
   DreamAPI of at most 700 ms) a chunk keeps the next 30 rows; in `sync` mode it keeps every row.
 - The server sends the YAM station observation of the Dream SDK (`state.arm_l.joint_pos`, `image_window.top`, ...).
