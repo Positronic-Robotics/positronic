@@ -33,6 +33,25 @@ _HEADER_FIELDS = frozenset({ID_FIELD, STATUS_FIELD})
 _PLAIN_LINE_FIELDS = frozenset({OUTCOME_FIELD, REPORT_FIELD, REPLAY_FIELD})
 
 
+def _outcome_line(entry: EndpointOutcome) -> str:
+    """What one endpoint recorded: the items it moved where its episodes have an item count, then its episodes."""
+    items = f'{entry.items_moved} of {entry.items_possible} items moved, ' if entry.items_moved is not None else ''
+    return (
+        f'{entry.endpoint}: {items}{entry.succeeded} of {entry.judged} judged episodes succeeded, '
+        f'{entry.kept} episodes kept'
+    )
+
+
+def _finished_lines(view: FinishedSubmissionView) -> list[str]:
+    """The outcome of each endpoint, then the report and the replay page."""
+    lines = [_outcome_line(entry) for entry in view.outcome.endpoints] if view.outcome is not None else []
+    if view.report is not None:
+        lines.append(f'Report: {view.report.url}')
+    if view.replay is not None:
+        lines.append(f'Replay: {view.replay.url}')
+    return lines
+
+
 @cfn.config()
 def status(id: str, platform_url: str | None = None, json: bool = False):
     """Report what one run is doing, and what it produced once it is done. `--json` prints the view as JSON."""
@@ -53,25 +72,6 @@ def status(id: str, platform_url: str | None = None, json: bool = False):
     if isinstance(view, FinishedSubmissionView):
         for line in _finished_lines(view):
             print(f'  {line}')
-
-
-def _outcome_line(entry: EndpointOutcome) -> str:
-    """What one endpoint recorded: the items it moved where its episodes have an item count, then its episodes."""
-    items = f'{entry.items_moved} of {entry.items_possible} items moved, ' if entry.items_moved is not None else ''
-    return (
-        f'{entry.endpoint}: {items}{entry.succeeded} of {entry.judged} judged episodes succeeded, '
-        f'{entry.kept} episodes kept'
-    )
-
-
-def _finished_lines(view: FinishedSubmissionView) -> list[str]:
-    """The outcome of each endpoint, then the report and the replay page."""
-    lines = [_outcome_line(entry) for entry in view.outcome.endpoints] if view.outcome is not None else []
-    if view.report is not None:
-        lines.append(f'Report: {view.report.url}')
-    if view.replay is not None:
-        lines.append(f'Replay: {view.replay.url}')
-    return lines
 
 
 def _every_submission(client: PlatformClient) -> list[SubmissionListRow]:
