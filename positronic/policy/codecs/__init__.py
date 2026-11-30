@@ -29,6 +29,7 @@ from .metadata import (
 )
 from .observation import (
     TASK_FIELD,
+    ChangesOnly,
     PackFields,
     RenameObservationFields,
     SelectObservationFields,

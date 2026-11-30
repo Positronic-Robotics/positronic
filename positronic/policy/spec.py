@@ -33,6 +33,7 @@ from positronic.policy.codecs.action import (
 )
 from positronic.policy.codecs.geometry import ConvertPose
 from positronic.policy.codecs.observation import (
+    ChangesOnly,
     PackFields,
     RenameObservationFields,
     SelectObservationFields,
@@ -77,6 +78,7 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
         ObservationCodecV1,
         StateObservationCodec,
         SelectObservationFields,
+        ChangesOnly,
         PackFields,
         RenameObservationFields,
         AbsolutePositionAction,
