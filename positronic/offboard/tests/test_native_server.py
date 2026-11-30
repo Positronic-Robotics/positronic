@@ -9,6 +9,7 @@ from functools import partial
 import numpy as np
 import pytest
 from positronic_model_server import grpc_wire, keys, protocol, serialization, server_wire, spec, websocket_wire
+from positronic_model_server.changes_only import RetainedFields
 from positronic_model_server.server import Model, ModelServer, Session
 from positronic_wire import grpc, websocket, wire
 
@@ -95,7 +96,7 @@ def test_v3_client_preserves_native_markers_in_metadata_and_results(serving):
             session.close()
 
 
-def test_send_on_change_restores_each_sessions_inputs_from_only_the_changed_fields(serving):
+def test_each_session_restores_complete_observations_from_field_changes(serving):
     received, restored = [], []
     schedule = InferenceSchedule(
         10,
@@ -106,7 +107,7 @@ def test_send_on_change_restores_each_sessions_inputs_from_only_the_changed_fiel
 
     class RecordingSession(Session):
         def __init__(self):
-            self.fields = serialization.RetainedFields(['prompt', 'clip'])
+            self.fields = RetainedFields(['prompt', 'clip'])
             super().__init__(spec.sequence(schedule.to_spec(), self.fields.client_spec()))
 
         def infer(self, observation):

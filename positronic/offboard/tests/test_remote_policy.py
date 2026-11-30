@@ -62,12 +62,12 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, PolicyEnd, Step
 from positronic.policy.codecs import (
     ChangeEEFrame,
+    ChangesOnly,
     Codec,
     EncodeVideo,
     EndCommand,
     PolicyCommandError,
     ResizeMode,
-    SendOnChange,
     TransformImages,
 )
 from positronic.policy.executor import Executor, WaitStatus, _UnchargedAnswer
@@ -621,11 +621,11 @@ class TestADroppedConnectionReconnects:
         assert legacy_protocol.deserialise(reopened.send.call_args.args[0])[protocol.SESSION_ID] == 'second'
         assert session.session_id == 'second'
 
-    def test_send_on_change_replays_the_full_first_observation_after_a_drop(self):
+    def test_startup_retry_replays_initial_field_values(self):
         dropped = _connection(_ready('first'), wire.PeerDisconnected('dropped'))
         reopened = _connection(_ready('second'), _answer(None), _answer(None))
         session = InferenceClient(_FakeWire(dropped, reopened), _ADDRESS).new_session()
-        infer = SendOnChange(['prompt']).wrap(session.infer)
+        infer = ChangesOnly(['prompt']).wrap(session.infer)
 
         infer({'prompt': 'pick', 'frame': 1})
         infer({'prompt': 'pick', 'frame': 2})

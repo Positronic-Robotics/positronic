@@ -1,12 +1,12 @@
-from collections.abc import Sequence
+import operator
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
-from typing import Any
+from typing import Any, Self
 
 import numpy as np
 from eval_vocabulary.timeline import recording_timeline
-from positronic_model_server import serialization
-from positronic_model_server.spec import ARGS, NAME, SEND_ON_CHANGE, VERSION, component
-from positronic_model_server.tree import map_leaves
+from positronic_model_server import changes_only
+from positronic_model_server.spec import ARGS, NAME, VERSION
 
 from positronic import keys
 from positronic.dataset import Signal, transforms
@@ -52,32 +52,51 @@ class SelectObservationFields(Codec):
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'mapping': dict(self._mapping)}}
 
 
-class SendOnChange(Codec):
-    """Send selected top-level fields on the first call of a run and whenever their values change.
+FieldComparator = Callable[[Any, Any], bool]
+_FIELD_COMPARATORS: dict[str, FieldComparator] = {'eq': operator.eq, 'array_equal': np.array_equal}
 
-    Every input supplies every selected field. An explicit None clears a value. Other fields and actions pass through.
+
+class ChangesOnly(Codec):
+    """Encode the initial values of selected top-level fields, then their changes.
+
+    Every input supplies every selected field. Producers leave published values unchanged. Each field compares
+    its last included value with the current one using its comparator (equality by default).
+    Other fields and actions pass through.
     """
 
-    WIRE_NAME = SEND_ON_CHANGE
+    WIRE_NAME = changes_only.WIRE_NAME
 
-    def __init__(self, fields: Sequence[str]):
-        self._fields = serialization.retained_field_names(fields)
+    def __init__(self, fields: Sequence[str], *, comparators: Mapping[str, FieldComparator] | None = None):
+        names = changes_only.retained_field_names(fields)
+        overrides = comparators or {}
+        changes_only.check_comparator_fields(names, overrides)
+        self._comparators = {name: overrides.get(name, operator.eq) for name in names}
         self._previous: dict[str, Any] = {}
 
-    @staticmethod
-    def _snapshot(value: Any) -> Any:
-        # Text and encoded media are immutable. Keep them directly so repeated clips require no packing or copying.
-        if type(value) in (str, bytes):
-            return value
-        return type(value), serialization.serialise(value)
+    @classmethod
+    def from_spec_args(cls, **args: Any) -> Self:
+        if 'comparators' in args:
+            names = args['comparators']
+            if not isinstance(names, dict):
+                raise ValueError('ChangesOnly comparators must map field names to comparator names')
+            resolved = {}
+            for field, name in names.items():
+                if not isinstance(name, str) or name not in _FIELD_COMPARATORS:
+                    raise ValueError(f'Unknown ChangesOnly comparator for {field!r}: {name!r}')
+                resolved[field] = _FIELD_COMPARATORS[name]
+            args['comparators'] = resolved
+        return cls(**args)
 
     def encode(self, data: dict[str, Any]) -> dict[str, Any]:
-        current = {name: map_leaves(data[name], self._snapshot) for name in self._fields}
         encoded = dict(data)
-        for name, value in current.items():
-            if name in self._previous and value == self._previous[name]:
+        changes = {}
+        for name, compare in self._comparators.items():
+            value = data[name]
+            if name in self._previous and compare(self._previous[name], value):
                 del encoded[name]
-        self._previous = current
+            else:
+                changes[name] = value
+        self._previous.update(changes)
         return encoded
 
     def decode(self, data: Any) -> Any:
@@ -88,10 +107,18 @@ class SendOnChange(Codec):
         return True
 
     def field_use(self, field: str) -> FieldUse:
-        return FieldUse.OTHER if field in self._fields else FieldUse.FORWARDED
+        return FieldUse.OTHER if field in self._comparators else FieldUse.FORWARDED
 
     def to_spec(self):
-        return component(self.WIRE_NAME, version=self.WIRE_VERSION, fields=self._fields)
+        overrides = {}
+        for field, compare in self._comparators.items():
+            if compare is operator.eq:
+                continue
+            name = next((name for name, known in _FIELD_COMPARATORS.items() if known is compare), None)
+            if name is None:
+                raise ValueError(f'Comparator for {field!r} has no ChangesOnly wire spec')
+            overrides[field] = name
+        return changes_only.changes_only_spec(list(self._comparators), overrides)
 
 
 class PackFields(Codec):

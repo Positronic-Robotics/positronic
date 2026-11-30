@@ -13,7 +13,6 @@ delegates to ``pack`` / ``unpack`` for the rest.
 import collections.abc as cabc
 import functools
 import io
-from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,7 +20,6 @@ import msgpack
 import numpy as np
 from PIL import Image as PilImage
 
-from . import spec
 from .tree import update_at
 
 # The envelope each encoded value travels in: a marker naming the type, and the fields carrying it.
@@ -35,40 +33,6 @@ _FRAMES = b'frames'
 _NDIM = b'ndim'
 
 DEFAULT_JPEG_QUALITY = 90
-
-
-def retained_field_names(fields: cabc.Sequence[str]) -> tuple[str, ...]:
-    if not isinstance(fields, cabc.Sequence) or isinstance(fields, str) or not fields:
-        raise ValueError('Retained fields must be a nonempty sequence of field names')
-    if not all(isinstance(name, str) for name in fields):
-        raise ValueError('Retained fields must be a nonempty sequence of field names')
-    if len(set(fields)) != len(fields):
-        raise ValueError('Retained fields must have distinct names')
-    return tuple(fields)
-
-
-class RetainedFields:
-    """Restore selected observation fields from updates in one ordered server session."""
-
-    def __init__(self, fields: cabc.Sequence[str]):
-        self._fields = retained_field_names(fields)
-        self._values: dict[str, Any] = {}
-
-    def client_spec(self) -> dict[str, Any]:
-        """The client codec that sends updates for these fields."""
-        return spec.component(spec.SEND_ON_CHANGE, version=1, fields=self._fields)
-
-    def restore(self, observation: dict[str, Any]) -> dict[str, Any]:
-        """Return the full observation. The first request must initialize every selected field, including clears."""
-        restored = dict(observation)
-        updates = {}
-        for name in self._fields:
-            if name in observation:
-                updates[name] = deepcopy(observation[name])
-            else:
-                restored[name] = deepcopy(self._values[name])
-        self._values.update(updates)
-        return restored
 
 
 def check_int_range(value: object, lower: int, upper: int, name: str = 'value') -> None:

@@ -53,10 +53,10 @@ from positronic.policy.codecs.action import (
 )
 from positronic.policy.codecs.geometry import ConvertPose
 from positronic.policy.codecs.observation import (
+    ChangesOnly,
     PackFields,
     RenameObservationFields,
     SelectObservationFields,
-    SendOnChange,
     StateObservationCodec,
 )
 from positronic.policy.compatibility import CHUNKED_SCHEDULE, ObservationCodecV1, RTCScheduleV1
@@ -2683,7 +2683,7 @@ def test_wire_names_match_the_registered_components():
         'rtc_schedule': RTCScheduleV1(fps=10, call_after_sec=0.5, latency_estimate=DelayEstimate.max().to_spec()),
         'state_observation': StateObservationCodec(state={}),
         'select_observation_fields': SelectObservationFields(mapping={}),
-        'send_on_change': SendOnChange(['prompt']),
+        'changes_only': ChangesOnly(['prompt']),
         'rename_observation_fields': RenameObservationFields({'state': 'input'}),
         'absolute_position_action': AbsolutePositionAction(keys.TARGET_EE_POSE, keys.TARGET_GRIP),
         'cartesian_delta_action': CartesianDeltaAction(),

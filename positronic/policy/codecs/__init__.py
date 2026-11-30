@@ -29,10 +29,10 @@ from .metadata import (
 )
 from .observation import (
     TASK_FIELD,
+    ChangesOnly,
     PackFields,
     RenameObservationFields,
     SelectObservationFields,
-    SendOnChange,
     StateObservationCodec,
     bimanual_joints_state,
 )
