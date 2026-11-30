@@ -36,6 +36,7 @@ USAGE = 'usage'
 END = 'end'
 
 POLICY_META = 'inference.policy'
+DAGGER_ACTIVE_POLICY = 'dagger.active_policy'
 SERVER_META = f'{POLICY_META}.{SERVER}'
 
 OBS_TIME_NS = 'obs_time_ns'
