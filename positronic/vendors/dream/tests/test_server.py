@@ -21,6 +21,7 @@ from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import ACTION, EncodeVideo
 from positronic.policy.executor import Executor
+from positronic.policy.remote import RemotePolicy
 from positronic.vendors import dream
 from positronic.vendors.dream import codecs, server
 from positronic.vendors.dream.limits import ChunkLimits, YamChunkLimiter
@@ -76,6 +77,7 @@ def _request(frames: int = 3, view: np.ndarray | None = None, replan: bool = Fal
     return {
         dream.OBSERVATION: observation,
         dream.FRAMES: {dream.FRAME_WINDOW.format(camera=camera): window for camera in dream.CAMERAS},
+        policy_keys.SAMPLE_INDEX: frames - 1,
         policy_keys.REPLAN_NOW: replan,
         dream.ROWS_AHEAD: ahead,
     }
@@ -102,11 +104,12 @@ def test_a_call_sends_every_frame_of_its_windows_with_the_station_observation(mo
     assert gateway.calls[-1]['headers']['Authorization'] == 'Bearer dl_test_key'
 
 
-def test_the_window_of_a_later_call_holds_only_the_frames_of_that_call(model, gateway):
+@pytest.mark.parametrize('frames', [5, codecs.WINDOW_FRAMES])
+def test_the_window_of_a_later_call_holds_only_the_frames_of_that_call(model, gateway, frames):
     model(_request(frames=3), session_id='a')
-    model(_request(frames=codecs.WINDOW_FRAMES), session_id='a')
+    model(_request(frames=frames), session_id='a')
 
-    assert len(gateway.calls[-1]['body']['observation']['image_window.top']) == codecs.WINDOW_FRAMES
+    assert len(gateway.calls[-1]['body']['observation']['image_window.top']) == frames
 
 
 def test_the_first_call_of_a_session_sends_the_canary_in_a_session_of_its_own(model, gateway, tmp_path):
@@ -476,6 +479,73 @@ def _sample(level: int) -> dict:
         sample[keys.arm_channel(keys.ROBOT_STATE, arm) + keys.JOINTS_SUFFIX] = np.array(POSE)
         sample[keys.arm_channel(keys.GRIP, arm)] = 0.0
     return sample
+
+
+def test_periodic_camera_history_and_commands_round_trip_through_the_dream_sdk(start_server, model, gateway, tmp_path):
+    predicting, release = threading.Event(), threading.Event()
+    observations = []
+
+    def predict(observation):
+        if observation[dream.PROMPT].isdigit():
+            observations.append(observation)
+            if len(observations) == 1:
+                predicting.set()
+                assert release.wait(10)
+        return hold(observation)
+
+    gateway.chunk = predict
+    served = start_server(server.DreamVideoModel(model), server.pipeline)
+    wire, address = served.ws()
+    clock = [0]
+    runtime = Executor(lambda: clock[0], simulated=True, charge=InferenceCharge.NONE)
+    run = runtime.start(RemotePolicy(wire.NAME, address))
+    session_id = runtime.metadata_snapshot()[policy_keys.SESSION_ID]
+    cameras = (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)
+    commands = []
+    try:
+        deadline = time.monotonic() + 20
+        tick = 0
+        while len(observations) < 2 or not commands:
+            assert time.monotonic() < deadline
+            clock[0] = tick * 50_000_000
+            index = tick // 4
+            sample = _sample(0)
+            sample[keys.TASK] = str(index)
+            for camera, name in enumerate(cameras):
+                sample[name] = np.full_like(sample[name], 10 * (index % 12) + 50 * camera)
+            step = run.send(sample)
+            if step.commands:
+                commands.append(step.commands)
+            runtime.wait(timeout_sec=5)
+            if tick == 0:
+                assert predicting.wait(10)
+            if tick == 40:
+                assert not commands
+                release.set()
+            tick += 1
+    finally:
+        release.set()
+        run.close()
+        runtime.close()
+
+    first, second = observations[:2]
+    assert first[dream.PROMPT] == '0'
+    last = int(second[dream.PROMPT])
+    assert last >= 10
+    for camera, name in enumerate(dream.CAMERAS):
+        field = dream.FRAME_WINDOW.format(camera=name)
+        assert len(first[field]) == 1
+        expected = [10 * (index % 12) + 50 * camera for index in range(last - 8, last + 1)]
+        frames = [
+            cv2.imdecode(np.frombuffer(base64.b64decode(jpeg), np.uint8), cv2.IMREAD_COLOR) for jpeg in second[field]
+        ]
+        assert all(frame.shape == (*reversed(codecs.FRAME_SIZE), 3) for frame in frames)
+        np.testing.assert_allclose([frame.mean() for frame in frames], expected, atol=3)
+    for arm in keys.BIMANUAL_ARMS:
+        joints = commands[0][keys.arm_channel(keys.ROBOT_COMMAND, arm)]
+        np.testing.assert_allclose(joints.positions, POSE)
+        assert commands[0][keys.arm_channel(keys.TARGET_GRIP, arm)] == pytest.approx(0.0)
+    assert len(_record(tmp_path, session_id)['calls']) >= 2
 
 
 @pytest.mark.parametrize('missed_sample', [None, 5])

@@ -85,6 +85,7 @@ def _canary_request() -> dict[str, Any]:
     return {
         dream.OBSERVATION: observation,
         dream.FRAMES: {dream.FRAME_WINDOW.format(camera=camera): window for camera in dream.CAMERAS},
+        policy_keys.SAMPLE_INDEX: len(window) - 1,
     }
 
 
@@ -114,8 +115,7 @@ class _Session:
         self.client = dream_client.DreamClient()
         self.client.policy(config)
         self.traces = _watch_traces(self.client)
-        # The time of the last frame sent, on a clock of this session only: DreamAPI reads 0.2 s between frames.
-        self.frame_s = 0.0
+        self.last_sample_index: int | None = None
         # The time played since the ramp started, at the first row of the next chunk.
         self.elapsed_s = 0.0
         # When the last call answered, on the monotonic clock.
@@ -195,17 +195,22 @@ class DreamModel(Model):
     def _send(self, session: _Session, request: dict[str, Any]) -> dict[str, np.ndarray]:
         """The chunk of each arm that DreamAPI answers to `request`, as `(rows, 7)`."""
         observation = request[dream.OBSERVATION]
-        windows = {key: [self._jpeg(frame) for frame in stack] for key, stack in request[dream.FRAMES].items()}
+        windows = request[dream.FRAMES]
         counts = {len(window) for window in windows.values()}
         if len(counts) != 1:
             raise ValueError(f'Every camera must send the same number of frames, got {sorted(counts)}')
         if session.answered_s is not None and time.monotonic() - session.answered_s > self._session_idle_s:
             session.client.reset_episode()
+            session.last_sample_index = None
             session.record['renewed'] += 1
-        for index in range(counts.pop()):
-            session.frame_s += codecs.FRAME_PERIOD_S
-            frames = {key: window[index] for key, window in windows.items()}
-            session.client.set_observation(frames, observation, timestamp=session.frame_s)
+        last = request[policy_keys.SAMPLE_INDEX]
+        first = last - counts.pop() + 1
+        # The SDK retains the overlapping samples. A tick at the same timestamp refreshes only the robot state.
+        start = first if session.last_sample_index is None else max(first, min(session.last_sample_index + 1, last))
+        for index in range(start, last + 1):
+            frames = {key: self._jpeg(window[index - first]) for key, window in windows.items()}
+            session.client.set_observation(frames, observation, timestamp=index * codecs.FRAME_PERIOD_S)
+            session.last_sample_index = index
         reply = self._get_action(session)
         session.answered_s = time.monotonic()
         return {arm: np.asarray(reply[dream.CHUNKS[arm]], dtype=np.float64) for arm in keys.BIMANUAL_ARMS}
