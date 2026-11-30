@@ -330,7 +330,12 @@ MODELS: list[BaseModel] = [
         id=SUB,
         replay=ReplayLink(url='https://viewer.example/v/token/', expires_at=AT),
         report=ReportLink(url=REPORT_URL, expires_at=AT),
-        outcome=PlanOutcome(endpoints=[EndpointOutcome(endpoint='a', kept=9, judged=4, succeeded=3)]),
+        outcome=PlanOutcome(
+            endpoints=[
+                EndpointOutcome(endpoint='a', kept=9, judged=4, succeeded=3, items_moved=7, items_possible=8),
+                EndpointOutcome(endpoint='b', kept=1, judged=1, succeeded=1),
+            ]
+        ),
         evals=[
             EvalView(
                 status=SubmissionStatus.finished,
@@ -1278,6 +1283,17 @@ def test_a_plan_outcome_totals_its_endpoints():
         ]
     )
     assert (outcome.kept, outcome.judged, outcome.succeeded) == (19, 14, 9)
+
+
+def test_an_endpoint_outcome_from_a_gateway_that_sends_no_item_count_reads_none():
+    entry = EndpointOutcome.model_validate({'endpoint': 'a', 'kept': 1, 'judged': 1, 'succeeded': 0})
+    assert (entry.items_moved, entry.items_possible) == (None, None)
+
+
+@pytest.mark.parametrize(('moved', 'possible'), [(7, None), (None, 8), (9, 8)])
+def test_an_endpoint_outcome_refuses_an_item_count_without_its_total_or_above_it(moved, possible):
+    with pytest.raises(ValidationError):
+        EndpointOutcome(endpoint='a', kept=1, judged=1, succeeded=0, items_moved=moved, items_possible=possible)
 
 
 def test_a_view_from_a_gateway_that_sends_no_outcome_reads_as_none():

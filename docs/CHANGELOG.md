@@ -21,6 +21,9 @@
 - Each RoboLab reset token names the camera set of its eval, so one RoboLab env server serves every camera set of its robot. Evals that render two camera sets can share one server. `serve_robolab` and the server take no camera set, and `serve_robolab` takes only keyword arguments ([#1373](https://github.com/Positronic-Robotics/positronic/pull/1373))
 - A sim trial states what each model call costs on its clock with `inference_charge` (`--inference_charge`): `wall`, the default, `server` or `none`. `server` charges the time that the server reports it computed for the call, without its wait for an inference slot. A call that reports no time costs its wall time. The flag replaces `--charge_inference_time`, and an episode records the choice as `eval.inference_charge` in place of `eval.charge_inference_time`. Under `server`, each `policy.submit` span holds the charged time as `charged_ms`. `RoboarenaPolicy` reads the `server_timing` of an openpi-style answer.
 
+### Platform client
+- An `EndpointOutcome` of a rig plan carries `items_moved` and `items_possible`, the items that the kept episodes moved of the items that their tasks give. Both are absent where no kept episode has an item count, and an answer without them parses as before. `positronic eval status` prints the outcome of each endpoint, the report and the replay as plain lines: `Report: <url>` in place of a dict. `positronic-platform-client` goes to 0.47.49
+
 ### Vendors
 - The OpenPI vendor and `docker/Dockerfile.serve-pi05-droid` fetch the PaliGemma tokenizer from `https://data.phail.ai/assets/paligemma_tokenizer.model`. The file is the same.
 - The OpenPI and Galaxea servers wait `WARMUP_DEADLINE_S` (1800 s) for their model subprocess to start. The OpenPI server waited 300 s, so a start on a slow disk ended the server before the published deadline.

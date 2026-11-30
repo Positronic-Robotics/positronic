@@ -152,13 +152,25 @@ class EndpointOutcome(BaseModel):
     """One endpoint's recorded episodes.
 
     `kept` leaves out an episode a reviewer ruled out. `judged` counts the kept episodes that have a
-    verdict, and `succeeded` the judged ones whose verdict is a success.
+    verdict, and `succeeded` the judged ones whose verdict is a success. `items_moved` sums the items of the
+    kept episodes that have an item count, and `items_possible` sums the items their tasks give. Both are absent
+    where no kept episode has an item count.
     """
 
     endpoint: str
     kept: int = Field(ge=0)
     judged: int = Field(ge=0)
     succeeded: int = Field(ge=0)
+    items_moved: int | None = Field(default=None, ge=0)
+    items_possible: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode='after')
+    def _items_moved_are_of_the_items_possible(self) -> Self:
+        if (self.items_moved is None) != (self.items_possible is None):
+            raise ValueError('items_moved and items_possible are both set or both absent')
+        if self.items_moved is not None and self.items_possible is not None and self.items_moved > self.items_possible:
+            raise ValueError(f'{self.items_moved} items moved is above the {self.items_possible} items possible')
+        return self
 
 
 class PlanOutcome(BaseModel):

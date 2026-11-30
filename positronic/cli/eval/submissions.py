@@ -14,6 +14,8 @@ from platform_client.responses import (
     EVALS_FIELD,
     ID_FIELD,
     STATUS_FIELD,
+    EndpointOutcome,
+    FinishedSubmissionView,
     SubmissionListResponse,
     SubmissionListRow,
     SubmissionView,
@@ -24,6 +26,8 @@ from positronic.cli.account.gateway import gateway, parse_id, refusing_bad_input
 # What `status` prints on its header line, so the body below it does not repeat them. Field names
 # rather than literals, so a model rename cannot leave this excluding a field that no longer exists.
 _HEADER_FIELDS = frozenset({ID_FIELD, STATUS_FIELD})
+# The fields of a finished view that `status` prints as plain lines below the others.
+_PLAIN_LINE_FIELDS = frozenset({'outcome', 'report', 'replay'}) & FinishedSubmissionView.model_fields.keys()
 
 
 @cfn.config()
@@ -37,11 +41,34 @@ def status(id: str, platform_url: str | None = None, json: bool = False):
     print(f'submission {view.id} {view.status.name}')
     # A submission of one eval prints the fields of that eval in place of a list of one.
     one_eval = len(view.evals) == 1
-    fields = view.model_dump(mode='json', exclude=set(_HEADER_FIELDS) | ({EVALS_FIELD} if one_eval else set()))
+    excluded = _HEADER_FIELDS | _PLAIN_LINE_FIELDS | ({EVALS_FIELD} if one_eval else set())
+    fields = view.model_dump(mode='json', exclude=set(excluded))
     if one_eval:
         fields |= view.evals[0].model_dump(mode='json', exclude={EVAL_FIELD, STATUS_FIELD})
     for name, value in fields.items():
         print(f'  {name}: {value}')
+    if isinstance(view, FinishedSubmissionView):
+        for line in _finished_lines(view):
+            print(f'  {line}')
+
+
+def _outcome_line(entry: EndpointOutcome) -> str:
+    """What one endpoint recorded: the items it moved where its episodes have an item count, then its episodes."""
+    items = f'{entry.items_moved} of {entry.items_possible} items moved, ' if entry.items_moved is not None else ''
+    return (
+        f'{entry.endpoint}: {items}{entry.succeeded} of {entry.judged} judged episodes succeeded, '
+        f'{entry.kept} episodes kept'
+    )
+
+
+def _finished_lines(view: FinishedSubmissionView) -> list[str]:
+    """The outcome of each endpoint, then the report and the replay page."""
+    lines = [_outcome_line(entry) for entry in view.outcome.endpoints] if view.outcome is not None else []
+    if view.report is not None:
+        lines.append(f'Report: {view.report.url}')
+    if view.replay is not None:
+        lines.append(f'Replay: {view.replay.url}')
+    return lines
 
 
 def _every_submission(client: PlatformClient) -> list[SubmissionListRow]:
