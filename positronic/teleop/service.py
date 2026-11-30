@@ -281,11 +281,13 @@ class Badge:
 
 @dataclass(frozen=True)
 class HeadsetView:
-    """The image of the headset view, and the `time.monotonic_ns()` capture time of the oldest camera image in it, or
-    ``None`` for a view with no camera image."""
+    """The image of the headset view, and the age origin of the oldest camera image in it, or ``None`` for a view with
+    no camera image. The age origin of an image is the `time.monotonic_ns()` time from which its age counts: the
+    hand-off of the image by its camera driver as the run states it, or the arrival at the service when the run states
+    none."""
 
     image: np.ndarray
-    captured_ns: int | None
+    age_origin_ns: int | None
 
 
 @dataclass(frozen=True)
@@ -367,8 +369,8 @@ class TeleopService:
         self._connection_lost: set[str | None] = set()
         # The last camera images of the run, by name, in the order that the client sends them.
         self._images: dict[str, np.ndarray] = {}
-        # The `time.monotonic_ns()` capture time of each image in `_images`
-        self._captured_ns: dict[str, int] = {}
+        # The age origin (`HeadsetView`) of each image in `_images`
+        self._age_origin_ns: dict[str, int] = {}
         # The `time.monotonic()` instant of the last image of each camera that the run sent. It holds over trials.
         self._seen: dict[str, float] = {}
         # The `time.monotonic()` instants of the last images of each camera, under `_feed_lock`.
@@ -533,7 +535,7 @@ class TeleopService:
         self._set_phase(Phase.IDLE, cause)
         self._events, self._connection_lost = [], set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
-        self._captured_ns = {}
+        self._age_origin_ns = {}
         self._headset_camera, self._frames, self._resumable_until = None, 0, None
         self._end, self._heads_up_until = None, None
 
@@ -572,13 +574,13 @@ class TeleopService:
         """Take camera images of the run, by camera name, ``age_sec`` old when the run sent them. With ``None``, the
         age of the images starts now. Only a running trial takes them."""
         now, now_ns = time.monotonic(), time.monotonic_ns()
-        captured_ns = now_ns if age_sec is None else now_ns - round(age_sec * 1e9)
+        age_origin_ns = now_ns if age_sec is None else now_ns - round(age_sec * 1e9)
         # Atomic with the phase check: one entry of each of three dicts for each camera, and one count increment.
         with self._changed:
             if self._phase is not Phase.RUNNING:
                 return
             self._images.update(images)
-            self._captured_ns.update(dict.fromkeys(images, captured_ns))
+            self._age_origin_ns.update(dict.fromkeys(images, age_origin_ns))
             self._seen.update(dict.fromkeys(images, now))
             if self._shown_camera() in images:
                 self._shown_image_count += 1
@@ -726,8 +728,8 @@ class TeleopService:
         connection_lost: frozenset[str | None]
         names: tuple[str, ...]
         images: Mapping[str, np.ndarray]
-        # The `time.monotonic_ns()` capture time of each image in `images`
-        captured_ns: Mapping[str, int]
+        # The age origin (`HeadsetView`) of each image in `images`
+        age_origin_ns: Mapping[str, int]
 
     def view_text(self, task: bool = True) -> ViewText:
         """The text of the headset view in the state of the trial. A running trial shows its task only with ``task``."""
@@ -748,8 +750,8 @@ class TeleopService:
         others = [(name, snapshot.images.get(name) if shows_images else None) for name in names if name != main]
         shown_names = (shown, *(name for name, _ in others)) if shows_images else ()
         in_view = [name for name in shown_names if name is not None and name in snapshot.images]
-        captured_ns = min((snapshot.captured_ns[name] for name in in_view), default=None)
-        return HeadsetView(self._view(image, text.lines, text.footer, others), captured_ns)
+        age_origin_ns = min((snapshot.age_origin_ns[name] for name in in_view), default=None)
+        return HeadsetView(self._view(image, text.lines, text.footer, others), age_origin_ns)
 
     def _view_snapshot(self) -> _ViewSnapshot:
         """Hold the lock."""
@@ -760,7 +762,7 @@ class TeleopService:
         answered = self._frames > 0
         connection_lost = frozenset(self._connection_lost)
         return self._ViewSnapshot(
-            state, shown, answered, controls, connection_lost, names, dict(self._images), dict(self._captured_ns)
+            state, shown, answered, controls, connection_lost, names, dict(self._images), dict(self._age_origin_ns)
         )
 
     def _control_lines(

@@ -1,7 +1,7 @@
 // The headset video over WebRTC: one peer connection to the service, which receives one video track into a <video>
 // element. The setup messages go over `signaling` (`SocketSignaling` of core.js). A data channel carries the timing of
 // the frames, so the page measures the age of each frame and the stalls, and reports them to the service, which logs
-// them (`positronic.drivers.webrtc`). The age of a frame runs from the capture of its camera image to its show
+// them (`positronic.drivers.webrtc`). The age of a frame runs from its age origin (`AGE_ORIGIN_TIMELINE`) to its show
 
 // The types of the setup messages, and the label of the timing channel
 const SIGNAL_TYPE = { offer: 'offer', answer: 'answer', candidate: 'candidate' };
@@ -28,8 +28,8 @@ export class WebRTCVideo {
     this.offerId = 0;
     this.framesDecoded = 0;
     this.lastDecodedAt = performance.now();
-    // The newest shown frame: when it showed, and when its camera image was captured, or null while the page does not
-    // know it. Both on the clock of `performance.now()`. It holds over a new connection, as the plane keeps the frame
+    // The newest shown frame: when it showed, and its age origin, or null while the page does not know it. Both on the
+    // clock of `performance.now()`. It holds over a new connection, as the plane keeps the frame
     this.lastFrame = null;
     signaling.onopen = () => this.connect();
     signaling.onmessage = (message) => this.takeSignal(message);
@@ -102,12 +102,12 @@ export class WebRTCVideo {
     this.connection = null;
   }
 
-  // The age of the newest shown frame at `now`: `ageMs` from the capture of its camera image, or null while the page
-  // does not know it, and `shownMs` from its show. Null before the first frame
+  // The age of the newest shown frame at `now`: `ageMs` from its age origin, or null while the page does not know it,
+  // and `shownMs` from its show. Null before the first frame
   videoAge(now = performance.now()) {
     if (this.lastFrame === null) return null;
-    const { shownAt, capturedAt } = this.lastFrame;
-    return { ageMs: capturedAt === null ? null : now - capturedAt, shownMs: now - shownAt };
+    const { shownAt, ageOriginAt } = this.lastFrame;
+    return { ageMs: ageOriginAt === null ? null : now - ageOriginAt, shownMs: now - shownAt };
   }
 
   close() {
@@ -132,10 +132,25 @@ const OFFSET_VOTES = 3;
 // per second
 const SENT_KEPT = 90;
 
+// The fields of a `FrameSent` and of a `VideoReport` of `positronic.drivers.webrtc`
+const FRAME_SENT_FIELD = { frame: 'frame', ageMs: 'age_ms' };
+const REPORT_FIELD = {
+  seconds: 'seconds',
+  frames: 'frames',
+  agesMs: 'ages_ms',
+  encoderAgesMs: 'encoder_ages_ms',
+  stallsMs: 'stalls_ms',
+  packetsLost: 'packets_lost',
+  nacks: 'nacks',
+  plis: 'plis',
+  rttMs: 'rtt_ms',
+  codec: 'codec',
+};
+
 // The page end of the timing channel. An encoder age goes from the hand-over of a frame to the encoder to its show on
 // the page, and an age adds the age of the frame at the hand-over (`FrameSent`). The RTP timestamp of a frame is its
 // sent time plus an offset that only the sender knows, so shown frames vote for it. `onShown` takes each shown frame:
-// `shownAt`, and `capturedAt` or null, on the clock of `performance.now()`
+// `shownAt`, and `ageOriginAt` or null, on the clock of `performance.now()`
 class FrameTiming {
   constructor(connection, channel, video, onShown) {
     this.connection = connection;
@@ -183,8 +198,8 @@ class FrameTiming {
       this.clockSamples = this.clockSamples.slice(-PING_SAMPLES);
       this.clockOffsetMs = this.clockSamples.reduce((best, sample) => (sample.rttMs < best.rttMs ? sample : best))
         .offsetMs;
-    } else if ('frame' in message) {
-      this.sent.push({ ticks: message.frame % 2 ** 32, ageMs: message.age_ms });
+    } else if (FRAME_SENT_FIELD.frame in message) {
+      this.sent.push({ ticks: message[FRAME_SENT_FIELD.frame] % 2 ** 32, ageMs: message[FRAME_SENT_FIELD.ageMs] });
       if (this.sent.length > SENT_KEPT) this.sent.shift();
     }
   }
@@ -195,7 +210,7 @@ class FrameTiming {
     this.lastShownAt = at;
     this.frames++;
     const ageMs = this.age(at, metadata.rtpTimestamp);
-    this.onShown({ shownAt: at, capturedAt: ageMs === null ? null : at - ageMs });
+    this.onShown({ shownAt: at, ageOriginAt: ageMs === null ? null : at - ageMs });
   }
 
   // The age of the frame with RTP timestamp `rtp` that showed at `at`, or null while the page does not know it
@@ -237,16 +252,16 @@ class FrameTiming {
       if (entry.type === 'codec') codecs.set(entry.id, entry.mimeType);
     });
     const report = {
-      seconds: (performance.now() - this.since) / 1000,
-      frames: this.frames,
-      ages_ms: this.ages,
-      encoder_ages_ms: this.encoderAges,
-      stalls_ms: this.stalls,
-      packets_lost: inbound?.packetsLost ?? 0,
-      nacks: inbound?.nackCount ?? 0,
-      plis: inbound?.pliCount ?? 0,
-      rtt_ms: pair?.currentRoundTripTime === undefined ? null : pair.currentRoundTripTime * 1000,
-      codec: codecs.get(inbound?.codecId) ?? null,
+      [REPORT_FIELD.seconds]: (performance.now() - this.since) / 1000,
+      [REPORT_FIELD.frames]: this.frames,
+      [REPORT_FIELD.agesMs]: this.ages,
+      [REPORT_FIELD.encoderAgesMs]: this.encoderAges,
+      [REPORT_FIELD.stallsMs]: this.stalls,
+      [REPORT_FIELD.packetsLost]: inbound?.packetsLost ?? 0,
+      [REPORT_FIELD.nacks]: inbound?.nackCount ?? 0,
+      [REPORT_FIELD.plis]: inbound?.pliCount ?? 0,
+      [REPORT_FIELD.rttMs]: pair?.currentRoundTripTime === undefined ? null : pair.currentRoundTripTime * 1000,
+      [REPORT_FIELD.codec]: codecs.get(inbound?.codecId) ?? null,
     };
     this.startReport();
     if (this.channel.readyState === 'open') this.channel.send(JSON.stringify({ report }));

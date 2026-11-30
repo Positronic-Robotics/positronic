@@ -1042,14 +1042,14 @@ async def test_the_timing_channel_gives_the_rtp_time_of_each_frame_less_one_offs
 
 
 @pytest.mark.asyncio
-async def test_the_timing_channel_gives_the_age_of_each_frame_from_the_capture_of_its_camera_image(world):
+async def test_the_timing_channel_gives_the_age_of_each_frame_from_its_age_origin(world):
     served = WebXR(port=free_port(), use_https=False)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
 
     async def emit_captured() -> None:
         for color in itertools.cycle([40, 200]):
-            captured = pimm.Time(**{webrtc.CAPTURE_TIMELINE: time.monotonic_ns() - 200_000_000})
+            captured = pimm.Time(**{webrtc.AGE_ORIGIN_TIMELINE: time.monotonic_ns() - 200_000_000})
             emitter.emit(np.full((120, 160, 3), color, np.uint8), time=captured)
             await asyncio.sleep(0.02)
 
@@ -1069,6 +1069,15 @@ async def test_the_timing_channel_gives_the_age_of_each_frame_from_the_capture_o
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('constant', 'model'), [('FRAME_SENT_FIELD', webrtc.FrameSent), ('REPORT_FIELD', webrtc.VideoReport)]
+)
+def test_the_headset_page_names_each_field_of_a_timing_message(constant, model):
+    page = Path(utils.package_assets_path('assets/webxr/webrtc-video.js')).read_text()
+    [fields] = re.findall(rf'const {constant} = \{{([^}}]*)\}};', page)
+    assert set(re.findall(r"'(\w+)'", fields)) == set(model.model_fields)
+
+
 async def test_the_service_logs_each_report_of_the_page_on_its_timing_channel(world, caplog):
     caplog.set_level(logging.INFO, logger=webrtc.__name__)
     served = WebXR(port=0, use_https=False, pairing_key=_KEY)

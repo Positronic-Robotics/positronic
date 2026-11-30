@@ -804,17 +804,17 @@ def test_the_service_shows_the_camera_image_of_the_run(service, socket_path, run
         run.close()
 
 
-def test_the_view_carries_the_capture_time_of_the_camera_image_from_the_age_that_the_run_states(
+def test_the_view_carries_the_age_origin_of_the_camera_image_from_the_age_that_the_run_states(
     service, socket_path, runtime
 ):
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE])
-        _drive_until(run, lambda _: service.view().captured_ns is not None)
+        _drive_until(run, lambda _: service.view().age_origin_ns is not None)
         runtime.start_tick(time.monotonic_ns() - 300_000_000)
         sent_ns = time.monotonic_ns()
-        _drive_until(run, lambda _: service.view().captured_ns < sent_ns - 250_000_000)
-        assert sent_ns - service.view().captured_ns < 1_300_000_000
-        assert service.view(camera=False).captured_ns is None, 'a view with no camera image has no capture time'
+        _drive_until(run, lambda _: service.view().age_origin_ns < sent_ns - 250_000_000)
+        assert sent_ns - service.view().age_origin_ns < 1_300_000_000
+        assert service.view(camera=False).age_origin_ns is None, 'a view with no camera image has no age origin'
         run.close()
 
 
@@ -823,19 +823,19 @@ def test_the_age_of_a_camera_image_starts_at_its_arrival_when_the_run_does_not_k
     image = encode_jpeg(np.zeros((48, 64, 3), np.uint8))
     before_ns = time.monotonic_ns()
     connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: image})
-    assert before_ns <= service.view().captured_ns <= time.monotonic_ns()
+    assert before_ns <= service.view().age_origin_ns <= time.monotonic_ns()
     connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: image, policy_keys.OBS_AGE_SEC: 2.0})
-    assert service.view().captured_ns <= time.monotonic_ns() - 2_000_000_000
+    assert service.view().age_origin_ns <= time.monotonic_ns() - 2_000_000_000
 
 
-def test_the_view_of_two_cameras_carries_the_capture_time_of_the_older_image(service, socket_path, connect):
+def test_the_view_of_two_cameras_carries_the_age_origin_of_the_older_image(service, socket_path, connect):
     query = session_query(cameras=[keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE])
     connection = _readied_connection(service, socket_path, connect, query)
     image = encode_jpeg(np.zeros((48, 64, 3), np.uint8))
     images = dict.fromkeys((keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE), image)
     connection.frame({**FRAME_REQUEST, **images, policy_keys.OBS_AGE_SEC: 5.0})
     service.take_images({keys.EXTERIOR_IMAGE: np.zeros((48, 64, 3), np.uint8)}, 0.0)
-    assert service.view().captured_ns <= time.monotonic_ns() - 5_000_000_000
+    assert service.view().age_origin_ns <= time.monotonic_ns() - 5_000_000_000
 
 
 def test_the_client_sends_the_cameras_that_the_session_names(service, socket_path, runtime):
