@@ -676,6 +676,10 @@ def test_a_dropped_trial_with_no_frame_ends_at_once_and_the_view_waits_for_a_tri
     assert service.view_text().lines == ('Waiting for a trial',)
 
 
+def test_the_view_names_the_left_stick_that_places_the_panel_in_front_of_the_head(service):
+    assert any('Left stick: recenter' in line for line in service.view_text().footer)
+
+
 def test_control_follows_the_hand_until_the_clutch_turns_off(service, socket_path, runtime):
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path)

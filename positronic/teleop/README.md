@@ -162,8 +162,8 @@ Conversion for training picks its own keys from the recording.
   of Y makes the next camera whose images come now the main camera. A hold of 1 s cycles the panel: on black with the
   camera, on black with the camera and no task (the control line and the hints stay), the text alone over the room
   (the service then sends the view with no camera, and the page shows black as clear), and hidden. A page that loads
-  starts on black with the task, and the stage holds over the trials. The bottom of the view names the camera and the
-  use of Y, with the Quest names as for B and A.
+  starts on black with the task, and the stage holds over the trials. The bottom of the view names the camera, the
+  use of Y and the use of the left stick, with the Quest names as for B and A.
 - The phone page shows no video.
 - Each frame request carries the camera images at 640 x 480, as JPEG. A camera with another aspect gets black bars.
 - A session that sets `video_bitrate` sends each camera as an H.264 stream in place of JPEG. H.264 sends only the
