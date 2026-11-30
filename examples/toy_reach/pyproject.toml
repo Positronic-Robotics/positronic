@@ -1,0 +1,22 @@
+[project]
+name = "toy-reach"
+version = "0.1.0"
+description = "A point arm that reaches a marker: an embodiment that lives outside positronic"
+requires-python = ">=3.11"
+dependencies = ["positronic"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# Inside the positronic monorepo, the package takes positronic from the checkout. A repository of its own takes
+# positronic from git instead:
+# positronic = { git = "https://github.com/Positronic-Robotics/positronic", rev = "<commit>" }
+[tool.uv.sources]
+positronic = { path = "../..", editable = true }
+
+[dependency-groups]
+dev = ["pytest", "pytest-timeout"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
