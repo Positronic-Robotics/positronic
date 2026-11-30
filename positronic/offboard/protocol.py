@@ -20,6 +20,8 @@ from positronic.utils.versions import Version
 CURRENT_VERSION = ProtocolVersion.V2
 VERSIONS = {version.value: Version(version) for version in (ProtocolVersion.V1, ProtocolVersion.V2)}
 MESSAGE = 'message'
+# The answer field beside ``result`` that holds the running totals of what the session spent so far.
+USAGE = 'usage'
 
 
 _CMD = b'__cmd__'

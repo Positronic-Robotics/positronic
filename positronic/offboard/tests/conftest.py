@@ -106,6 +106,7 @@ def make_mock_model():
         model = MagicMock(spec=Model)
         model.return_value = action
         model.meta.return_value = meta
+        model.usage.return_value = None
         return model
 
     return make
