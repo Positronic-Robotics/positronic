@@ -55,10 +55,7 @@ class AbcEnv(EnvProtocol):
         self._arms: list[_Arm] = []
         self._last_reported_apertures = np.zeros(0)
         self._scored = False
-        # The prompt of the built task, which ``tasks`` lists as its instruction.
-        self._instruction = ''
-        # The goal the client holds in this episode: the instruction, or the last prompt this env reported.
-        self._goal = ''
+        self._goal: str | None = None
 
     def tasks(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
         """ABC's own catalogue, or the tasks ``spec`` names in it."""
@@ -94,7 +91,6 @@ class AbcEnv(EnvProtocol):
                     raise
                 logger.warning(f'Building the ABC env for {spec.name} failed ({error}); building it again')
         self._key = key
-        self._instruction = spec.prompt
 
     def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
         self._build(token)
@@ -114,7 +110,7 @@ class AbcEnv(EnvProtocol):
                 camera_fit.ZED_X_FIT, self._env.model, self._env.data, [arm.base_body_id for arm in self._arms]
             )
             obs = self._env.get_obs()  # The reset rendered the scene before the cameras moved.
-        self._goal = self._instruction
+        self._goal = None
         return {
             protocol.SLOTS: [{protocol.FRAME_OBS: self._observe(obs, self._task_eval()), **self._advance_goal(obs)}],
             protocol.FRAME_META: self._meta(obs),
@@ -172,8 +168,7 @@ class AbcEnv(EnvProtocol):
         return {mapping.META_TASK: obs[mapping.ABC_OBS_PROMPT]}
 
     def _advance_goal(self, obs: dict[str, Any]) -> dict[str, Any]:
-        """Move the goal the client holds to the frame's prompt. Return the goal field when the prompt differs, else
-        no field.
+        """Return the reset prompt and each later change on the frame's goal field.
 
         A seeded reset draws the prompt of some tasks, such as count_box, and multi_drawer_search moves its prompt to
         the next target as it goes.

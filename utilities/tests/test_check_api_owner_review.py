@@ -1,0 +1,371 @@
+"""The check that finds the changes which need an approval from an API owner."""
+
+import dataclasses
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from utilities import check_api_owner_review as gate
+from utilities.check_api_owner_review import ReviewState
+
+HEAD_SHA = 'b' * 40
+OLD_SHA = 'a' * 40
+
+BASE_SOURCES = {
+    'pkg/__init__.py': b'',
+    'pkg/codecs/__init__.py': b'from .base import Codec\n',
+    'pkg/codecs/base.py': b'''
+class Codec:
+    def encode(self, data: dict) -> dict:
+        """Encode one observation."""
+        return self._prepare(data)
+
+    def _prepare(self, data):
+        return data
+''',
+    'pkg/codecs/image.py': b"""
+from pkg.codecs import Codec
+
+
+class ImageCodec(Codec):
+    def _resize(self, image):
+        return image
+""",
+    'pkg/base.py': b"""
+from typing import Generic, TypeVar
+
+T = TypeVar('T')
+
+
+class Processor(Generic[T]):
+    def run(self, runtime): ...
+
+
+Policy = Processor[int]
+""",
+    'pkg/eval.py': b"""
+from dataclasses import dataclass
+
+
+@dataclass
+class Eval:
+    name: str
+    timeout_sec: float = 1.0
+""",
+}
+
+
+def refs(*texts: str) -> tuple[gate.ClassRef, ...]:
+    return tuple(map(gate.ClassRef.parse, texts))
+
+
+@pytest.fixture
+def config():
+    return dataclasses.replace(
+        gate.Config.load(gate.CONFIG_PATH),
+        guarded_classes=refs('pkg.codecs.base:Codec', 'pkg.base:Processor', 'pkg.eval:Eval'),
+        new_subclasses_of=refs('pkg.codecs.base:Codec', 'pkg.base:Processor'),
+    )
+
+
+def changes(config, edits: dict[str, bytes], changed_paths=None):
+    head = {**BASE_SOURCES, **edits}
+    return gate.find_changes(BASE_SOURCES, head, list(edits) if changed_paths is None else changed_paths, config)
+
+
+def test_the_unchanged_tree_needs_no_approval(config):
+    assert changes(config, {}) == []
+
+
+def test_a_new_codec_subclass_is_found(config):
+    found = changes(config, {'pkg/codecs/depth.py': b'from pkg.codecs.base import Codec\n\nclass Depth(Codec): ...\n'})
+    assert found == ['New subclass of `Codec`: `Depth` in `pkg/codecs/depth.py`']
+
+
+def test_a_subclass_of_a_subclass_in_another_module_is_found(config):
+    source = b'import pkg.codecs.image as image\n\nclass Thumbnail(image.ImageCodec): ...\n'
+    assert changes(config, {'other/thumbnail.py': source}) == [
+        'New subclass of `Codec`: `Thumbnail` in `other/thumbnail.py`'
+    ]
+
+
+def test_a_new_policy_through_the_alias_is_found(config):
+    source = b'from ..base import Policy\n\nclass Hold(Policy):\n    def run(self, runtime): ...\n'
+    assert changes(config, {'pkg/policies/hold.py': source, 'pkg/policies/__init__.py': b''}) == [
+        'New subclass of `Processor`: `Hold` in `pkg/policies/hold.py`'
+    ]
+
+
+def test_a_subclass_that_reuses_the_name_of_its_base_is_found(config):
+    source = b'from pkg.codecs.base import Codec\n\nclass Codec(Codec): ...\n'
+    assert changes(config, {'other/codec.py': source}) == ['New subclass of `Codec`: `Codec` in `other/codec.py`']
+
+
+def test_a_new_nested_subclass_of_a_nested_codec_is_found(config):
+    group = b'from pkg.codecs import Codec\n\nclass Group:\n    class Parent(Codec): ...\n'
+    base = {**BASE_SOURCES, 'pkg/group.py': group}
+    head = {**BASE_SOURCES, 'pkg/group.py': group + b'\n    class Child(Parent): ...\n'}
+    assert gate.find_changes(base, head, ['pkg/group.py'], config) == [
+        'New subclass of `Codec`: `Group.Child` in `pkg/group.py`'
+    ]
+
+
+def test_a_new_codec_in_a_script_that_shares_its_base_name_is_found(config):
+    base = {**BASE_SOURCES, 'examples/first/policy.py': b'class Plain: ...\n'}
+    source = b'from pkg.codecs import Codec\n\nclass Custom(Codec): ...\n'
+    head = {**base, 'examples/second/policy.py': source}
+    assert gate.find_changes(base, head, ['examples/second/policy.py'], config) == [
+        'New subclass of `Codec`: `Custom` in `examples/second/policy.py`'
+    ]
+
+
+def test_a_local_import_of_the_same_name_does_not_hide_the_codec_base(config):
+    source = b"""
+def helper():
+    from pkg.eval import Eval as Codec
+
+    return Codec
+
+
+from pkg.codecs.base import Codec
+
+
+class Custom(Codec): ...
+"""
+    assert changes(config, {'other/custom.py': source}) == ['New subclass of `Codec`: `Custom` in `other/custom.py`']
+
+
+def test_a_codec_base_from_either_branch_of_a_conditional_import_is_found(config):
+    source = b"""
+try:
+    from pkg.eval import Eval as Base
+except ImportError:
+    from pkg.codecs import Codec as Base
+
+
+class Custom(Base): ...
+"""
+    assert changes(config, {'other/custom.py': source}) == ['New subclass of `Codec`: `Custom` in `other/custom.py`']
+
+
+def test_a_class_that_becomes_a_codec_is_found(config):
+    base = {**BASE_SOURCES, 'pkg/plain.py': b'class Plain: ...\n'}
+    head = {**BASE_SOURCES, 'pkg/plain.py': b'from pkg.codecs import Codec\n\nclass Plain(Codec): ...\n'}
+    assert gate.find_changes(base, head, ['pkg/plain.py'], config) == [
+        'New subclass of `Codec`: `Plain` in `pkg/plain.py`'
+    ]
+
+
+def test_an_edit_in_a_private_helper_of_an_existing_codec_is_not_found(config):
+    image = BASE_SOURCES['pkg/codecs/image.py'].replace(b'return image', b'return image[::2]')
+    assert changes(config, {'pkg/codecs/image.py': image}) == []
+
+
+def test_a_private_method_of_a_guarded_class_is_not_found(config):
+    base = BASE_SOURCES['pkg/codecs/base.py'].replace(b'return data\n', b'return dict(data)\n')
+    assert changes(config, {'pkg/codecs/base.py': base}) == []
+
+
+def test_a_changed_signature_on_a_guarded_class_is_found(config):
+    base = BASE_SOURCES['pkg/codecs/base.py'].replace(b'def encode(self, data: dict)', b'def encode(self, data)')
+    assert changes(config, {'pkg/codecs/base.py': base}) == ['`Codec.encode` has a changed signature']
+
+
+def test_a_changed_body_on_a_guarded_class_is_found(config):
+    base = BASE_SOURCES['pkg/codecs/base.py'].replace(b'return self._prepare(data)', b'return data')
+    assert changes(config, {'pkg/codecs/base.py': base}) == ['`Codec.encode` has a changed body']
+
+
+def test_a_new_public_method_on_a_guarded_class_is_found(config):
+    base = BASE_SOURCES['pkg/base.py'].replace(b'    def run', b'    def meta(self):\n        return {}\n\n    def run')
+    assert changes(config, {'pkg/base.py': base}) == ['`Processor.meta` is added']
+
+
+def test_a_docstring_or_comment_change_on_a_guarded_class_is_not_found(config):
+    base = (
+        BASE_SOURCES['pkg/codecs/base.py']
+        .replace(b'"""Encode one observation."""', b'"""Encode one observation into model inputs."""')
+        .replace(b'return self._prepare(data)', b'return self._prepare(data)  # the helper copies nothing')
+    )
+    assert changes(config, {'pkg/codecs/base.py': base}) == []
+
+
+def test_a_new_field_on_a_guarded_dataclass_is_found(config):
+    source = BASE_SOURCES['pkg/eval.py'] + b'    simulated: bool = False\n'
+    assert changes(config, {'pkg/eval.py': source}) == ['Field `Eval.simulated` is added']
+
+
+@pytest.fixture
+def every_dataclass_config(config):
+    return dataclasses.replace(config, guarded_classes=refs(f'pkg.eval:{gate.EVERY_DATACLASS}'))
+
+
+def test_a_new_dataclass_in_a_module_that_guards_every_dataclass_is_found(every_dataclass_config):
+    source = BASE_SOURCES['pkg/eval.py'] + b'\n\n@dataclass(frozen=True)\nclass Task:\n    name: str\n'
+    assert changes(every_dataclass_config, {'pkg/eval.py': source}) == ['`Task` is a new dataclass in `pkg.eval`']
+
+
+def test_a_plain_class_in_a_module_that_guards_every_dataclass_is_not_found(every_dataclass_config):
+    source = BASE_SOURCES['pkg/eval.py'] + b'\n\nclass Helper:\n    def run(self): ...\n'
+    assert changes(every_dataclass_config, {'pkg/eval.py': source}) == []
+
+
+def test_a_field_change_on_a_dataclass_of_a_guarded_module_is_found(every_dataclass_config):
+    source = BASE_SOURCES['pkg/eval.py'] + b'    simulated: bool = False\n'
+    assert changes(every_dataclass_config, {'pkg/eval.py': source}) == ['Field `Eval.simulated` is added']
+
+
+def test_a_class_that_stops_being_a_dataclass_is_found(every_dataclass_config):
+    source = BASE_SOURCES['pkg/eval.py'].replace(b'@dataclass\n', b'')
+    assert changes(every_dataclass_config, {'pkg/eval.py': source}) == [
+        'The decorators or bases of `Eval` have changed'
+    ]
+
+
+def test_a_changed_dataclass_decorator_on_a_guarded_class_is_found(config):
+    source = BASE_SOURCES['pkg/eval.py'].replace(b'@dataclass\n', b'@dataclass(frozen=True)\n')
+    assert changes(config, {'pkg/eval.py': source}) == ['The decorators or bases of `Eval` have changed']
+
+
+def test_a_changed_base_of_a_guarded_class_is_found(config):
+    source = BASE_SOURCES['pkg/base.py'].replace(b'Processor(Generic[T])', b'Processor(Generic[T], metaclass=ABCMeta)')
+    assert changes(config, {'pkg/base.py': source}) == ['The decorators or bases of `Processor` have changed']
+
+
+def test_a_changed_default_or_order_of_dataclass_fields_is_found(config):
+    default = BASE_SOURCES['pkg/eval.py'].replace(b'= 1.0', b'= 2.0')
+    assert changes(config, {'pkg/eval.py': default}) == ['Field `Eval.timeout_sec` is changed']
+    swapped = BASE_SOURCES['pkg/eval.py'].replace(
+        b'    name: str\n    timeout_sec: float = 1.0', b'    timeout_sec: float = 1.0\n    name: str'
+    )
+    assert changes(config, {'pkg/eval.py': swapped}) == ['The fields of `Eval` have a changed order']
+
+
+def test_a_removed_guarded_class_is_found(config):
+    assert changes(config, {'pkg/eval.py': b''}) == ['`Eval` is removed or moved']
+
+
+def test_a_pimm_change_is_found(config):
+    assert changes(config, {}, ['pimm/core.py', 'pimm/README.md']) == [
+        'Changed guarded file: `pimm/core.py`',
+        'Changed guarded file: `pimm/README.md`',
+    ]
+
+
+def test_a_pimm_test_change_is_not_found(config):
+    assert changes(config, {}, ['pimm/tests/test_core.py', 'pimm/tests/conftest.py']) == []
+
+
+def test_a_change_to_the_check_itself_is_found(config):
+    own_files = ['.github/workflows/api-owner-review.yaml', 'utilities/check_api_owner_review.py']
+    assert changes(config, {}, own_files) == [f'Changed guarded file: `{path}`' for path in own_files]
+
+
+def test_a_new_codec_subclass_under_vendors_is_not_found(config):
+    source = b'from pkg.codecs import Codec\n\nclass VendorCodec(Codec): ...\n'
+    assert changes(config, {'positronic/vendors/acme/codecs.py': source}) == []
+
+
+def test_a_new_codec_subclass_in_a_test_is_not_found(config):
+    source = b'from pkg.codecs import Codec\n\nclass FakeCodec(Codec): ...\n'
+    assert changes(config, {'pkg/codecs/tests/test_fake.py': source}) == []
+
+
+def test_a_file_that_does_not_parse_is_found(config):
+    assert changes(config, {'pkg/broken.py': b'class (:\n'}) == [
+        '`pkg/broken.py` does not parse, so an owner must read it'
+    ]
+
+
+def test_a_config_class_that_the_base_does_not_define_stops_the_check(config):
+    stale = dataclasses.replace(config, guarded_classes=refs('pkg.eval:Gone'))
+    with pytest.raises(SystemExit):
+        gate.find_changes(BASE_SOURCES, BASE_SOURCES, [], stale)
+
+
+def test_each_class_in_the_config_exists_in_this_repository():
+    config = gate.Config.load(gate.CONFIG_PATH)
+    modules = {ref.module for ref in config.guarded_classes + config.new_subclasses_of}
+    sources = {}
+    for module in modules:
+        parts = module.split('.')
+        for depth in range(1, len(parts)):
+            init = Path(*parts[:depth], '__init__.py')
+            sources[init.as_posix()] = (gate.REPO_ROOT / init).read_bytes()
+        path = Path(*parts).with_suffix('.py')
+        path = path if (gate.REPO_ROOT / path).exists() else Path(*parts, '__init__.py')
+        sources[path.as_posix()] = (gate.REPO_ROOT / path).read_bytes()
+    index = gate.Index(sources)
+    every_dataclass = [ref for ref in config.guarded_classes if ref.qualname == gate.EVERY_DATACLASS]
+    assert [ref for ref in every_dataclass if not gate.dataclass_names(index, ref.module)] == []
+    named = [key for key in config.guarded_classes + config.new_subclasses_of if key not in every_dataclass]
+    assert [key for key in named if index.find(key) is None] == []
+
+
+def review(login, state, commit_id=HEAD_SHA):
+    return gate.Review(login=login, state=state, commit_id=commit_id)
+
+
+OWNERS = ('Owner',)
+
+
+def test_an_owner_approval_of_the_head_commit_counts():
+    assert gate.owner_approval([review('owner', ReviewState.APPROVED)], OWNERS, 'someone', HEAD_SHA)
+
+
+def test_an_owner_approval_of_an_earlier_commit_does_not_count():
+    assert gate.owner_approval([review('Owner', ReviewState.APPROVED, OLD_SHA)], OWNERS, 'someone', HEAD_SHA) is None
+
+
+def test_an_approval_from_a_login_outside_the_owners_does_not_count():
+    assert gate.owner_approval([review('someone', ReviewState.APPROVED)], OWNERS, 'author', HEAD_SHA) is None
+
+
+def test_the_latest_verdict_of_an_owner_counts():
+    approved_then_blocked = [review('Owner', ReviewState.APPROVED), review('Owner', ReviewState.CHANGES_REQUESTED)]
+    assert gate.owner_approval(approved_then_blocked, OWNERS, 'someone', HEAD_SHA) is None
+    assert gate.owner_approval([review('Owner', ReviewState.DISMISSED)], OWNERS, 'someone', HEAD_SHA) is None
+    approved_then_commented = [review('Owner', ReviewState.APPROVED), review('Owner', ReviewState.COMMENTED)]
+    assert gate.owner_approval(approved_then_commented, OWNERS, 'someone', HEAD_SHA)
+
+
+def test_an_author_in_the_owners_needs_no_approval():
+    assert gate.owner_approval([], OWNERS, 'owner', HEAD_SHA) == 'The author, owner, is an API owner.'
+
+
+def git(repo: Path, *args: str) -> str:
+    identity = ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false']
+    return subprocess.run(['git', '-C', str(repo), *identity, *args], check=True, capture_output=True, text=True).stdout
+
+
+def test_main_reads_both_revisions_from_git_and_writes_the_comment(tmp_path, config):
+    repo = tmp_path / 'repo'
+    for path, source in BASE_SOURCES.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_bytes(source)
+    git(repo.parent, 'init', '-q', '-b', 'main', str(repo))
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-q', '-m', 'base')
+    (repo / 'pkg/codecs/depth.py').write_text('from pkg.codecs import Codec\n\nclass Depth(Codec): ...\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-q', '-m', 'head')
+    head_sha = git(repo, 'rev-parse', 'HEAD').strip()
+    config_path = tmp_path / 'config.toml'
+    config_path.write_text(
+        '\n'.join(f'{name} = {json.dumps(list(map(str, value)))}' for name, value in vars(config).items())
+    )
+    reviews = tmp_path / 'reviews.jsonl'
+    reviews.write_text(json.dumps({'login': 'vertix', 'state': 'APPROVED', 'commit_id': OLD_SHA}) + '\n')
+    comment = tmp_path / 'comment.md'
+    argv = ['--repo', str(repo), '--base', 'HEAD~1', '--config', str(config_path), '--author', 'someone']
+    assert gate.main([*argv, '--reviews', str(reviews), '--comment', str(comment)]) == 1
+    text = comment.read_text()
+    assert text.startswith(gate.COMMENT_MARKER)
+    assert 'New subclass of `Codec`: `Depth` in `pkg/codecs/depth.py`' in text
+    assert f'Waiting for an owner to approve {head_sha[:7]}' in text
+
+    reviews.write_text(json.dumps({'login': 'vertix', 'state': 'APPROVED', 'commit_id': head_sha}) + '\n')
+    assert gate.main([*argv, '--reviews', str(reviews), '--comment', str(comment)]) == 0
+    assert f'vertix approved {head_sha[:7]}.' in comment.read_text()
