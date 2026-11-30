@@ -2380,21 +2380,24 @@ RTP_OFFSET = 123_456
 JITTERED_TICKS = [0, 3037, 6011, 9052, 11_989, 15_023]
 
 
-def _ages_of_shown_frames(ticks: list[int], sent_first: bool, dropped: int = 0) -> list[float | None]:
+def _ages_of_shown_frames(
+    ticks: list[int], sent_first: bool, dropped: int = 0, late_clock: bool = False
+) -> list[float | None]:
     """The age in ms that the headset page gives the newest shown frame after each shown frame, or ``None`` while it
     does not know it. A frame is sent at each of ``ticks``, and the first ``dropped`` frames do not show. Each frame has
     an age of 100 ms at the hand-over to the encoder and shows 50 ms after it. Its ``FrameSent`` comes before the show
-    of the frame when ``sent_first``, and after it else."""
+    of the frame when ``sent_first``, and after it else. With ``late_clock``, the clock of the service comes after the
+    last frame, and the last age is the one after it."""
     frames = []
     for index, sent_ticks in enumerate(ticks):
-        shown = {'presentationTime': sent_ticks / 90 + 50.0, 'rtpTimestamp': sent_ticks + RTP_OFFSET}
+        shown = {'presentationTime': sent_ticks / 90 + 50.0, 'rtpTimestamp': (sent_ticks + RTP_OFFSET) % 2**32}
         sent = webrtc.FrameSent(frame=sent_ticks, age_ms=100.0).model_dump()
         frames.append({'sent': sent, 'shown': shown if index >= dropped else None})
     script = """
     const { WebRTCVideo } = await import(process.argv[1]);
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
-    const { frames, sentFirst, pongFields } = JSON.parse(input);
+    const { frames, sentFirst, lateClock, pongFields } = JSON.parse(input);
     let onFrame = null;
     const video = { srcObject: null, play: async () => {}, requestVideoFrameCallback(next) { onFrame = next; } };
     let channel = null;
@@ -2409,8 +2412,15 @@ def _ages_of_shown_frames(ticks: list[int], sent_first: bool, dropped: int = 0) 
     const receive = (message) => channel.onmessage({ data: JSON.stringify(message) });
     // A pong with the clock of the service equal to the clock of the page
     const [pongField, serviceField] = pongFields;
-    const now = performance.now();
-    receive({ [pongField]: now, [serviceField]: now });
+    const takeClock = () => {
+      const now = performance.now();
+      receive({ [pongField]: now, [serviceField]: now });
+    };
+    const age = () => {
+      const { shownAt, ageOriginAt } = rtc.lastFrame;
+      return ageOriginAt === null ? null : shownAt - ageOriginAt;
+    };
+    if (!lateClock) takeClock();
     const ages = [];
     for (const { sent, shown } of frames) {
       if (shown === null) {
@@ -2419,13 +2429,21 @@ def _ages_of_shown_frames(ticks: list[int], sent_first: bool, dropped: int = 0) 
       }
       const show = () => onFrame(shown.presentationTime, shown);
       if (sentFirst) { receive(sent); show(); } else { show(); receive(sent); }
-      const { shownAt, ageOriginAt } = rtc.lastFrame;
-      ages.push(ageOriginAt === null ? null : shownAt - ageOriginAt);
+      ages.push(age());
+    }
+    if (lateClock) {
+      takeClock();
+      ages.push(age());
     }
     rtc.close();
     console.log(JSON.stringify(ages));
     """
-    data = {'frames': frames, 'sentFirst': sent_first, 'pongFields': list(webrtc.Pong.model_fields)}
+    data = {
+        'frames': frames,
+        'sentFirst': sent_first,
+        'lateClock': late_clock,
+        'pongFields': list(webrtc.Pong.model_fields),
+    }
     return _run_page_module('webrtc-video.js', script, data)
 
 
@@ -2437,6 +2455,21 @@ def test_the_headset_page_gives_a_shown_frame_its_age_whether_its_timing_comes_b
 ):
     ages = _ages_of_shown_frames(JITTERED_TICKS, sent_first, dropped)
     # The page finds the RTP offset from 3 frames
+    assert ages[:2] == [None, None]
+    assert ages[2:] == pytest.approx([150.0] * (len(ages) - 2), abs=1.0)
+
+
+@needs_node
+def test_the_headset_page_gives_the_newest_frame_its_age_when_the_clock_of_the_service_comes_after_the_frames():
+    ages = _ages_of_shown_frames(JITTERED_TICKS, sent_first=True, late_clock=True)
+    assert ages[:-1] == [None] * len(JITTERED_TICKS)
+    assert ages[-1] == pytest.approx(150.0, abs=1.0)
+
+
+@needs_node
+def test_the_headset_page_gives_the_age_of_each_frame_across_a_wrap_of_the_rtp_clock():
+    # A connection of 13.3 hours: the 32-bit RTP timestamps wrap to 0 between the third and the fourth frame
+    ages = _ages_of_shown_frames([2**32 - 8000 + ticks for ticks in JITTERED_TICKS], sent_first=True)
     assert ages[:2] == [None, None]
     assert ages[2:] == pytest.approx([150.0] * (len(ages) - 2), abs=1.0)
 

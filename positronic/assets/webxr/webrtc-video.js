@@ -126,6 +126,8 @@ const REPORT_MS = 5000;
 const PING_SAMPLES = 10;
 // The RTP clock of video, in ticks per ms
 const RTP_TICKS_PER_MS = 90;
+// The RTP timestamp is 32 bits, so it wraps each 13.3 hours
+const RTP_CYCLE = 2 ** 32;
 // The number of shown frames that must agree on the RTP offset before the page uses it
 const OFFSET_VOTES = 3;
 // The lead in votes of the RTP offset over each other offset. At a steady frame rate a shift by whole frames gets almost
@@ -205,8 +207,9 @@ class FrameTiming {
       this.clockSamples = this.clockSamples.slice(-PING_SAMPLES);
       this.clockOffsetMs = this.clockSamples.reduce((best, sample) => (sample.rttMs < best.rttMs ? sample : best))
         .offsetMs;
+      this.settle();
     } else if (FRAME_SENT_FIELD.frame in message) {
-      const sent = { ticks: message[FRAME_SENT_FIELD.frame] % 2 ** 32, ageMs: message[FRAME_SENT_FIELD.ageMs] };
+      const sent = { ticks: message[FRAME_SENT_FIELD.frame], ageMs: message[FRAME_SENT_FIELD.ageMs] };
       this.sent.push(sent);
       if (this.sent.length > SENT_KEPT) this.sent.shift();
       this.vote(this.unsettled.map(({ rtp }) => rtp), [sent]);
@@ -232,7 +235,10 @@ class FrameTiming {
   settle() {
     if (this.rtpOffset === null || this.clockOffsetMs === null) return;
     this.unsettled = this.unsettled.filter(({ rtp, at }) => {
-      const ticks = (rtp - this.rtpOffset) >>> 0;
+      // The sent time of the frame is the one of its RTP timestamp nearest to the time of its show
+      const wrapped = (rtp - this.rtpOffset) >>> 0;
+      const shownTicks = (at + this.clockOffsetMs) * RTP_TICKS_PER_MS;
+      const ticks = wrapped + RTP_CYCLE * Math.round((shownTicks - wrapped) / RTP_CYCLE);
       const sent = this.sent.find((frame) => frame.ticks === ticks);
       if (sent === undefined) return true;
       const encoderAgeMs = at + this.clockOffsetMs - ticks / RTP_TICKS_PER_MS;
