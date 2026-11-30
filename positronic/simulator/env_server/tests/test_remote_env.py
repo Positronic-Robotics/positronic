@@ -813,7 +813,7 @@ def test_a_refused_reset_during_a_live_trial_leaves_the_proxy_stepping_nothing()
 def test_an_env_that_keeps_the_listed_instruction_publishes_no_goal():
     with serve_env(_CountdownEnv()) as (host, port), pimm.World(virtual_time=True) as world:
         proxy = RemoteEnvControlSystem(_CountdownAdapter(), nullcontext((host, port)))
-        goal_rx = world.pair(proxy.goal)
+        goal_rx = world.pair(proxy.instruction)
         scheduler = world.start([proxy])
 
         proxy.reset({eval_keys.SEED: 0})
@@ -847,7 +847,7 @@ def test_each_goal_the_env_reports_reaches_the_goal_signal():
     env = _GoalPerStepEnv()
     with serve_env(env) as (host, port), pimm.World(virtual_time=True) as world:
         proxy = RemoteEnvControlSystem(_CountdownAdapter(), nullcontext((host, port)))
-        goal_rx = world.pair(proxy.goal)
+        goal_rx = world.pair(proxy.instruction)
         scheduler = world.start([proxy])
 
         proxy.reset({eval_keys.SEED: 0})
