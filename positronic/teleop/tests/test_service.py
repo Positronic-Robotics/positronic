@@ -52,7 +52,7 @@ from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
 from positronic.dataset.local_dataset import LocalDataset
-from positronic.drivers import webxr
+from positronic.drivers import webrtc, webxr
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webxr import INPUT_PATH, STATE_PATH, ControllerButtons, WebXR
@@ -2078,7 +2078,7 @@ QUEST_3 = ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-
 needs_node = pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the headset page')
 
 
-def _run_page_module(module: str, script: str, data: list) -> list:
+def _run_page_module(module: str, script: str, data: list | dict) -> list:
     """The JSON that ``script`` prints under node for ``data`` on its input, with the URL of page ``module`` as its
     first argument."""
     url = Path(package_assets_path(f'assets/webxr/{module}')).as_uri()
@@ -2246,6 +2246,62 @@ def test_the_headset_page_takes_the_stream_off_its_video_before_it_closes_the_co
     # The ended track of a closed connection gives the video one black frame, and the plane shows it until the next
     # connection sends a frame. With no stream, the plane keeps the last frame.
     assert _video_streams_at_each_close() == [None, None]
+
+
+# The offset of the RTP timestamps of the frames in the test from their sent times
+RTP_OFFSET = 123_456
+
+
+def _ages_of_shown_frames(sent_first: bool) -> list[float | None]:
+    """The age in ms that the headset page gives the newest shown frame after each of 5 frames, or ``None`` while it
+    does not know it. Each frame has an age of 100 ms at the hand-over to the encoder and shows 50 ms after it. Its
+    ``FrameSent`` comes before the show of the frame when ``sent_first``, and after it else."""
+    frames = []
+    for index in range(5):
+        ticks = 3000 * index
+        shown = {'presentationTime': ticks / 90 + 50.0, 'rtpTimestamp': ticks + RTP_OFFSET}
+        frames.append({'sent': webrtc.FrameSent(frame=ticks, age_ms=100.0).model_dump(), 'shown': shown})
+    script = """
+    const { WebRTCVideo } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const { frames, sentFirst, pongFields } = JSON.parse(input);
+    let onFrame = null;
+    const video = { srcObject: null, play: async () => {}, requestVideoFrameCallback(next) { onFrame = next; } };
+    let channel = null;
+    globalThis.RTCRtpReceiver = {};
+    globalThis.RTCPeerConnection = class {
+      addTransceiver() { return {}; }
+      createDataChannel() { channel = { readyState: 'connecting', send() {} }; return channel; }
+      createOffer() { return new Promise(() => {}); }
+      close() {}
+    };
+    const rtc = new WebRTCVideo({ isOpen: true, send() {} }, video);
+    const receive = (message) => channel.onmessage({ data: JSON.stringify(message) });
+    // A pong with the clock of the service equal to the clock of the page
+    const [pongField, serviceField] = pongFields;
+    const now = performance.now();
+    receive({ [pongField]: now, [serviceField]: now });
+    const ages = frames.map(({ sent, shown }) => {
+      const show = () => onFrame(shown.presentationTime, shown);
+      if (sentFirst) { receive(sent); show(); } else { show(); receive(sent); }
+      const { shownAt, ageOriginAt } = rtc.lastFrame;
+      return ageOriginAt === null ? null : shownAt - ageOriginAt;
+    });
+    rtc.close();
+    console.log(JSON.stringify(ages));
+    """
+    data = {'frames': frames, 'sentFirst': sent_first, 'pongFields': list(webrtc.Pong.model_fields)}
+    return _run_page_module('webrtc-video.js', script, data)
+
+
+@needs_node
+@pytest.mark.parametrize('sent_first', [True, False], ids=['timing first', 'timing late'])
+def test_the_headset_page_gives_a_shown_frame_its_age_whether_its_timing_comes_before_or_after_the_show(sent_first):
+    ages = _ages_of_shown_frames(sent_first)
+    # The page finds the RTP offset from 3 frames
+    assert ages[:2] == [None, None]
+    assert ages[2:] == pytest.approx([150.0] * 3, abs=1.0)
 
 
 def test_the_teleop_command_refuses_a_stale_limit_of_the_headset_above_its_silence_limit():
