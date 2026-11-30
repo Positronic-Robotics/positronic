@@ -305,6 +305,21 @@ def test_one_setting_states_only_its_own_facts(model):
     assert CLOSE in close and PLACE not in close
 
 
+def test_the_second_camera_check_is_stated_only_with_a_second_camera(model):
+    requests, replies = model
+    replies.extend([finish(), finish()])
+    for camera_keys, obs in [
+        ((keys.WRIST_IMAGE,), observation()),
+        ((keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE), observation()),
+    ]:
+        with execution(llm(model='test', camera_keys=camera_keys, place_before_release=True)) as (run, runtime, clock):
+            complete(run, runtime, clock, obs)
+    one_camera, two_cameras = (str(messages[0]) for messages, _ in requests)
+    assert all(PLACE in text and 'To pour, bring the mouth' in text for text in (one_camera, two_cameras))
+    assert 'second camera' not in one_camera
+    assert 'check from a second camera that the object is over the target' in two_cameras
+
+
 @pytest.mark.parametrize('close_time, match', [(0.5, 'greater than motion.grip_hold'), (np.inf, 'finite')])
 def test_gripper_close_time_is_checked(close_time, match):
     with pytest.raises(ValueError, match=match):

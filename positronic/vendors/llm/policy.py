@@ -249,8 +249,13 @@ class Conversation:
             'Put several waypoints in one path when the next motions do not depend on what you will see. ',
             'Place an object; do not drop it. Lower it until it rests on its support: the table, the object below it, '
             'or the floor of the container. Turn it to its final pose (upright, level, opening up or down as the task '
-            'needs) before you open the gripper. Open, then lift the hand straight up. Before you release onto a '
-            'small target, such as a block or a cup, check from a second camera that the object is over the target. '
+            'needs) before you open the gripper. Open, then lift the hand straight up. '
+            if self._policy.place_before_release
+            else '',
+            'Before you release onto a small target, such as a block or a cup, check from a second camera that the '
+            'object is over the target. '
+            if self._policy.place_before_release and len(self._policy.camera_keys) > 1
+            else '',
             'To pour, bring the mouth of the cup low over the middle of the target and turn slowly. '
             if self._policy.place_before_release
             else '',
