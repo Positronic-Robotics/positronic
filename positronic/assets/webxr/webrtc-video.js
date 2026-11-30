@@ -149,8 +149,10 @@ const REPORT_FIELD = {
 
 // The page end of the timing channel. An encoder age goes from the hand-over of a frame to the encoder to its show on
 // the page, and an age adds the age of the frame at the hand-over (`FrameSent`). The RTP timestamp of a frame is its
-// sent time plus an offset that only the sender knows, so shown frames vote for it. `onShown` takes each shown frame:
-// `shownAt`, and `ageOriginAt` or null, on the clock of `performance.now()`
+// sent time plus an offset that only the sender knows, so each pair of a shown frame and a `FrameSent` votes for it.
+// The data channel and the video have no order between them, so a `FrameSent` can come before or after the show of its
+// frame. `onShown` takes the newest shown frame: `shownAt`, and `ageOriginAt` or null, on the clock of
+// `performance.now()`
 class FrameTiming {
   constructor(connection, channel, video, onShown) {
     this.connection = connection;
@@ -161,6 +163,8 @@ class FrameTiming {
     this.clockSamples = [];
     this.clockOffsetMs = null;
     this.sent = [];
+    // The shown frames with no age yet: `rtp`, and `at` on the clock of `performance.now()`
+    this.unsettled = [];
     this.votes = new Map();
     this.rtpOffset = null;
     this.lastShownAt = null;
@@ -199,8 +203,11 @@ class FrameTiming {
       this.clockOffsetMs = this.clockSamples.reduce((best, sample) => (sample.rttMs < best.rttMs ? sample : best))
         .offsetMs;
     } else if (FRAME_SENT_FIELD.frame in message) {
-      this.sent.push({ ticks: message[FRAME_SENT_FIELD.frame] % 2 ** 32, ageMs: message[FRAME_SENT_FIELD.ageMs] });
+      const sent = { ticks: message[FRAME_SENT_FIELD.frame] % 2 ** 32, ageMs: message[FRAME_SENT_FIELD.ageMs] };
+      this.sent.push(sent);
       if (this.sent.length > SENT_KEPT) this.sent.shift();
+      this.vote(this.unsettled.map(({ rtp }) => rtp), [sent]);
+      this.settle();
     }
   }
 
@@ -209,34 +216,44 @@ class FrameTiming {
     if (this.lastShownAt !== null && at - this.lastShownAt > STALL_MS) this.stalls.push(at - this.lastShownAt);
     this.lastShownAt = at;
     this.frames++;
-    const ageMs = this.age(at, metadata.rtpTimestamp);
-    this.onShown({ shownAt: at, ageOriginAt: ageMs === null ? null : at - ageMs });
+    this.onShown({ shownAt: at, ageOriginAt: null });
+    const rtp = metadata.rtpTimestamp;
+    if (rtp === undefined) return;
+    this.vote([rtp], this.sent);
+    this.unsettled.push({ rtp, at });
+    if (this.unsettled.length > SENT_KEPT) this.unsettled.shift();
+    this.settle();
   }
 
-  // The age of the frame with RTP timestamp `rtp` that showed at `at`, or null while the page does not know it
-  age(at, rtp) {
-    if (rtp === undefined || this.clockOffsetMs === null) return null;
-    if (this.rtpOffset === null) this.vote(rtp);
-    if (this.rtpOffset === null) return null;
-    const ticks = (rtp - this.rtpOffset) >>> 0;
-    const encoderAgeMs = at + this.clockOffsetMs - ticks / RTP_TICKS_PER_MS;
-    this.encoderAges.push(encoderAgeMs);
-    const sent = this.sent.find((frame) => frame.ticks === ticks);
-    if (sent === undefined) return null;
-    this.ages.push(encoderAgeMs + sent.ageMs);
-    return encoderAgeMs + sent.ageMs;
+  // Give an age to each unsettled frame whose `FrameSent` came, and its age origin to the newest shown frame
+  settle() {
+    if (this.rtpOffset === null || this.clockOffsetMs === null) return;
+    this.unsettled = this.unsettled.filter(({ rtp, at }) => {
+      const ticks = (rtp - this.rtpOffset) >>> 0;
+      const sent = this.sent.find((frame) => frame.ticks === ticks);
+      if (sent === undefined) return true;
+      const encoderAgeMs = at + this.clockOffsetMs - ticks / RTP_TICKS_PER_MS;
+      this.encoderAges.push(encoderAgeMs);
+      this.ages.push(encoderAgeMs + sent.ageMs);
+      if (at === this.lastShownAt) this.onShown({ shownAt: at, ageOriginAt: at - encoderAgeMs - sent.ageMs });
+      return false;
+    });
   }
 
-  // The true offset is the same for each shown frame. Another difference repeats only by chance
-  vote(rtp) {
-    for (const { ticks } of this.sent) {
-      const offset = (rtp - ticks) >>> 0;
-      const votes = (this.votes.get(offset) || 0) + 1;
-      this.votes.set(offset, votes);
-      if (votes >= OFFSET_VOTES) {
-        this.rtpOffset = offset;
-        this.votes.clear();
-        return;
+  // Each pair of a shown frame and a sent frame votes once, when the later of the two comes. The true offset is the
+  // same for each frame. Another difference repeats only by chance
+  vote(rtps, sent) {
+    if (this.rtpOffset !== null) return;
+    for (const rtp of rtps) {
+      for (const { ticks } of sent) {
+        const offset = (rtp - ticks) >>> 0;
+        const votes = (this.votes.get(offset) || 0) + 1;
+        this.votes.set(offset, votes);
+        if (votes >= OFFSET_VOTES) {
+          this.rtpOffset = offset;
+          this.votes.clear();
+          return;
+        }
       }
     }
   }
