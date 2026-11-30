@@ -51,8 +51,8 @@ class _ChildRuntime(ExecutionRuntime):
 class Dagger(Policy):
     """Run both policies on each observation and give the manager the whole robot when it emits commands.
 
-    Only the selected policy can end the rollout. A base that finishes during an intervention
-    returns its saved result on handback. An idle manager that finishes retires for the episode.
+    A manager ending takes priority on any tick. A base that finishes during an intervention
+    returns its saved result on handback.
     """
 
     BASE = 'base'
@@ -88,7 +88,7 @@ class Dagger(Policy):
             while True:
                 base = runs[self.BASE](obs)
                 manager = runs[self.MANAGER](obs)
-                managing = bool(manager.commands) or (manager.end is not None and owner == self.MANAGER)
+                managing = bool(manager.commands) or manager.end is not None
                 role = self.MANAGER if managing else self.BASE
                 selected = manager if managing else base
                 transition = {keys.DAGGER_ACTIVE_POLICY: role} if owner != role else {}
