@@ -28,12 +28,9 @@ def point_arm(speed: float, tolerance: float, step_s: float) -> tuple[Embodiment
 
 
 @cfn.config(rig=point_arm, markers=((0.3, 0.1), (-0.2, 0.25), (0.1, -0.3)), timeout=10.0, seed=None, trial_count=1)
-def _reach(rig, markers, timeout, seed, trial_count) -> Eval:
+def reach(rig, markers, timeout, seed, trial_count) -> Eval:
     """Each marker is a scene: the scene prepare puts the arm tip at the origin and the marker at its place."""
     embodiment, arm = rig
     task = Task(instruction='Touch the marker.', timeout_sec=timeout)
     scenes = [(task, {keys.SCENE_START: (0.0, 0.0), keys.SCENE_MARKER: tuple(marker)}) for marker in markers]
     return Eval(embodiment, partial(build_tasks, scenes, seed, trial_count), done=arm.done)
-
-
-reach = _reach.override()
