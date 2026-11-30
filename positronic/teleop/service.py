@@ -266,8 +266,8 @@ class CameraFeed:
 @dataclass(frozen=True)
 class _Sample:
     """What the headset sent last, by controller, and its `time.monotonic_ns()` instant. A controller that the headset
-    does not track is absent or ``None``. ``video_age_sec`` is the age of the video that the headset showed when it sent
-    the sample, or ``None`` for a page that states none."""
+    does not track is absent or ``None``. ``video_age_sec`` is the age of the video that the headset showed, at the
+    arrival of the sample, or ``None`` for a page that states none."""
 
     taken_ns: int
     poses: Mapping[str, geom.Transform3D | None]
@@ -487,8 +487,8 @@ class TeleopService:
         video_age_sec: float | None = None,
     ) -> None:
         """Take one sample of the controllers, by ``LEFT`` and ``RIGHT``. A controller that the headset does not track
-        is absent or ``None``. ``video_age_sec`` is the age of the video that the page showed, or ``None`` for a page
-        that states none, such as the phone page."""
+        is absent or ``None``. ``video_age_sec`` is the age of the video that the page showed, at the arrival of the
+        sample, or ``None`` for a page that states none, such as the phone page."""
         now_ns = time.monotonic_ns()
         # A controller with fewer button values than the maps read cannot press the clutch, so it drives no arm
         tracked = {

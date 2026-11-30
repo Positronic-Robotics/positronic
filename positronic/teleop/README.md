@@ -201,11 +201,12 @@ on each rig to know by how much.
 The age of a view with no camera image, such as the text alone over the room, starts when the service sends it.
 
 The page sends the age with each sample of the controllers. When the page does not know the age, it sends the time
-since it showed the newest frame. Before the first frame, the video counts as stale. While the age is more than the
-video limit, the hand drives no arm and control goes off, as in a silence. A press of A or X while the video is stale
-leaves control off. `--video_limit` sets the limit in seconds (0.5 by default); the age line turns red at 500 ms. The
-phone page sends no age, and the headset page sends none while the panel is hidden, so the video limit does not apply
-to them.
+since it showed the newest frame. Before the first frame, the video counts as stale. The service adds the delay of the
+sample over the least delay of its connection, so a sample that waits in a backlog counts its wait. While the age is
+more than the video limit, the hand drives no arm and control goes off, as in a silence. A press of A or X while the
+video is stale leaves control off. `--video_limit` sets the limit in seconds (0.5 by default); the age line turns red
+at 500 ms. The phone page sends no age, and the headset page sends none while the panel is hidden, so the video limit
+does not apply to them.
 
 ## Collect demonstrations in MuJoCo
 

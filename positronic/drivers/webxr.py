@@ -192,18 +192,23 @@ class _ConnectionPresses:
         self._last_received_ms = 0.0
         self._base: dict[str, tuple[int, ...]] = {}
 
-    def counted(
-        self, buttons: Mapping[str, ControllerButtons | None], sent_ms: float, received_ms: float
-    ) -> dict[str, ControllerButtons | None]:
-        """``buttons`` of a message sent at ``sent_ms`` by the page clock and received at ``received_ms``, with the
-        presses since the base of each controller."""
+    def take(self, sent_ms: float, received_ms: float) -> float:
+        """Take a message sent at ``sent_ms`` by the page clock and received at ``received_ms``, and give its delay
+        over the delay base, in ms."""
         delay_ms = received_ms - sent_ms
         risen_ms = self._delay_base_ms + _DELAY_BASE_RISE * (received_ms - self._last_received_ms)
         self._delay_base_ms = min(risen_ms, self._fresh_delay_ms, delay_ms)
         self._last_received_ms = received_ms
-        stale = delay_ms - self._delay_base_ms > self._stale_ms
-        if not stale:
+        if delay_ms - self._delay_base_ms <= self._stale_ms:
             self._fresh_delay_ms = delay_ms
+        return delay_ms - self._delay_base_ms
+
+    def counted(
+        self, buttons: Mapping[str, ControllerButtons | None], delay_over_base_ms: float
+    ) -> dict[str, ControllerButtons | None]:
+        """``buttons`` of a message with ``delay_over_base_ms`` (``take``), with the presses since the base of each
+        controller."""
+        stale = delay_over_base_ms > self._stale_ms
         return {
             side: None if state is None else self._since_base(side, state, stale) for side, state in buttons.items()
         }
@@ -286,8 +291,9 @@ class WebXR(pimm.ControlSystem):
         self.page_input = pimm.ControlSystemEmitter(self)
         self.controller_positions = pimm.ControlSystemEmitter(self)
         self.buttons = pimm.ControlSystemEmitter(self)
-        # The age in seconds of the video that the page showed when it sent a message, before the poses and the buttons
-        # of that message. It is infinite before the first frame, and None for a message with no age.
+        # The age in seconds of the video that the page showed, at the arrival of a message, before the poses and the
+        # buttons of that message: the age that the page states plus the delay of the message over the delay base of
+        # its connection. It is infinite before the first frame, and None for a message with no age.
         self.video_age = pimm.ControlSystemEmitter(self)
         self.sensitivity = sensitivity
         self.stale_limit = stale_limit
@@ -381,7 +387,8 @@ class WebXR(pimm.ControlSystem):
                             continue
                         received_ms = time.monotonic() * 1000
                         controller_positions, buttons = parse_controller_message(data)
-                        buttons = presses.counted(buttons, float(data[_TIMESTAMP]), received_ms)
+                        delay_over_base_ms = presses.take(float(data[_TIMESTAMP]), received_ms)
+                        buttons = presses.counted(buttons, delay_over_base_ms)
 
                         # apply scaling
                         for transform in controller_positions.values():
@@ -392,7 +399,9 @@ class WebXR(pimm.ControlSystem):
                             self.video_age.emit(None)
                         else:
                             age_ms = data[VIDEO_AGE_FIELD]
-                            self.video_age.emit(math.inf if age_ms is None else float(age_ms) / 1000)
+                            # A message that waited in a backlog shows older video than its age when it came
+                            age_ms = math.inf if age_ms is None else float(age_ms) + delay_over_base_ms
+                            self.video_age.emit(age_ms / 1000)
                         # A sample with no controller in it tells a reader that the controllers are not tracked
                         self.controller_positions.emit(controller_positions)
                         self.buttons.emit(buttons)

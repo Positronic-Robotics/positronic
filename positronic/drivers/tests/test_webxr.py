@@ -258,6 +258,35 @@ def test_the_controller_stream_emits_the_video_age_of_each_message_in_seconds(wo
     assert [age for _, age in ages.emitted] == [0.25, float('inf'), None]
 
 
+def test_the_video_age_of_a_message_adds_its_delay_over_the_least_delay_of_its_connection(world):
+    served = WebXR(port=free_port(), use_https=False)
+    ages, positions = RecordingEmitter(), RecordingEmitter()
+    served.video_age._bind(ages, clock=world.clock)
+    served.controller_positions._bind(positions, clock=world.clock)
+    sent_ms = time.monotonic() * 1000
+    # The second message waited 1 s in a backlog: the page sent it 1 s before the first one came
+    messages = [
+        {
+            **webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: RELEASED}, sent_ms),
+            webxr.VIDEO_AGE_FIELD: 100.0,
+        }
+        for sent_ms in (sent_ms, sent_ms - 1000)
+    ]
+    with (
+        _served_webxr(webxr=served) as base,
+        ws_client.connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH) as ws,
+    ):
+        for message in messages:
+            ws.send(json.dumps(message))
+        deadline = time.monotonic() + 5
+        while len(positions.emitted) < len(messages):
+            assert time.monotonic() < deadline, 'the stream emitted no sample of each message'
+            time.sleep(0.01)
+    (_, fresh), (_, backlogged) = ages.emitted
+    assert fresh == pytest.approx(0.1)
+    assert 1.1 <= backlogged < 1.6
+
+
 def _presses_of_a(world, connections: list[list[tuple[int, float]]]) -> list[int]:
     """The presses of A that the controller stream emits for ``connections``, one after the other. Each message of a
     connection is the count of A presses on the page and how many milliseconds before it reaches the stream the page
@@ -311,7 +340,7 @@ def test_a_press_at_the_end_of_a_long_connection_counts_while_the_page_clock_run
     seen = []
     for count, sent_ms, received_ms in zip(counts, sent, received, strict=True):
         state = webxr.ControllerButtons((0.0,) * 6, (0, 0, 0, 0, count, 0))
-        right = presses.counted({webxr.RIGHT: state}, sent_ms, received_ms)[webxr.RIGHT]
+        right = presses.counted({webxr.RIGHT: state}, presses.take(sent_ms, received_ms))[webxr.RIGHT]
         assert right is not None
         seen.append(right.presses[4])
     assert seen == counts
