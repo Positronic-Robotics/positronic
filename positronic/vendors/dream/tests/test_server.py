@@ -558,7 +558,7 @@ def test_video_keeps_arriving_while_dream_predicts_and_a_replan_discards_the_sta
         if len(requests) == 1:
             started.set()
             assert release.wait(5)
-        return [{ACTION: np.full(14, len(requests), dtype=float)}]
+        return [{keys.arm_channel(ACTION, arm): np.full(7, len(requests), dtype=float) for arm in keys.BIMANUAL_ARMS}]
 
     predictor = Mock(spec=server.Model, side_effect=predict)
     model = server.DreamVideoModel(predictor)
