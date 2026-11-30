@@ -95,9 +95,10 @@ controller, as for one arm.
 When the left controller is not tracked for 0.5 s, control of the left arm goes off. The right arm does the same with
 the right controller. The headset video shows the control state of each arm on its own line, for example
 `Left on (X: off)` and `Right off (A: on)`. When no controller data comes in the silence limit, the line gives the
-cause, for example `Control off: connection lost (A: on)`. Control stays off when the data comes again, until a press of
-A or X. The service logs each change of the phase and of control, with its cause. The window and the phone page show
-"Control on" while control of at least one arm is on.
+cause, for example `Control off: connection lost (A: on)`. When the video in the headset is older than the video limit,
+the line is `Control off: video stale (A: on)` (see [Video age](#video-age)). Control stays off when the data or the
+fresh video comes again, until a press of A or X. The service logs each change of the phase and of control, with its
+cause. The window and the phone page show "Control on" while control of at least one arm is on.
 
 The phone is one controller, so a phone drives only a one-arm session. In a one-arm session, the left controller
 drives no arm.
@@ -198,6 +199,13 @@ So the true delay is longer than the age. [Measure the delay from the camera to 
 on each rig to know by how much.
 
 The age of a view with no camera image, such as the text alone over the room, starts when the service sends it.
+
+The page sends the age with each sample of the controllers. When the page does not know the age, it sends the time
+since it showed the newest frame. Before the first frame, the video counts as stale. While the age is more than the
+video limit, the hand drives no arm and control goes off, as in a silence. A press of A or X while the video is stale
+leaves control off. `--video_limit` sets the limit in seconds (0.5 by default); the age line turns red at 500 ms. The
+phone page sends no age, and the headset page sends none while the panel is hidden, so the video limit does not apply
+to them.
 
 ## Collect demonstrations in MuJoCo
 

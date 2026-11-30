@@ -82,6 +82,8 @@ class _Headset(pimm.ControlSystem):
         self._view_period_sec = 1 / view_fps
         self.controller_positions = pimm.ControlSystemReceiver(self)
         self.buttons = pimm.ControlSystemReceiver(self)
+        # The age in seconds of the video that the headset showed with each sample. A page with no video sends none.
+        self.video_age = pimm.ControlSystemReceiver(self)
         # What the headset page asks for, as a JSON object
         self.page_input = pimm.ControlSystemReceiver(self)
         self._text_only = False
@@ -105,8 +107,12 @@ class _Headset(pimm.ControlSystem):
                 self._log_feeds()
             positions = pimm.read_updated(self.controller_positions)
             if positions is not None:
-                buttons = self.buttons.read()
-                self._service.take_sample(positions.data, {} if buttons is None else buttons.data)
+                buttons, video_age = self.buttons.read(), self.video_age.read()
+                self._service.take_sample(
+                    positions.data,
+                    {} if buttons is None else buttons.data,
+                    None if video_age is None else video_age.data,
+                )
             page_input = pimm.read_updated(self.page_input)
             if page_input is not None and HEADSET_CAMERA in page_input.data:
                 camera = page_input.data[HEADSET_CAMERA]
@@ -263,6 +269,7 @@ def serve(
     cameras: Sequence[str] = (),
     controller_axes: geom.Rotation | None = CONTROLLER_AXES,
     heads_up_limit: float = 30 * 60.0,
+    video_limit: float = 0.5,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -277,6 +284,7 @@ def serve(
     ``controller_axes`` turns the axes of the moves of the teleoperator by the heading of the controller, so the way the
     teleoperator faces does not count; it puts the axes of the controller in the frame of the headset.
     ``--controller_axes=None`` counts the moves in the axes of the headset.
+    While the video of the headset is older than ``video_limit`` seconds, the hand drives no arm, and control goes off.
     ``webxr.stale_limit`` must not exceed ``silence_limit``: a message that comes later than the silence limit finds
     control off, so its presses must do nothing.
     """
@@ -308,6 +316,7 @@ def serve(
         cameras=cameras,
         controller_axes=controller_axes,
         heads_up_limit=heads_up_limit,
+        video_limit=video_limit,
     )
     headset = _Headset(service, webxr.video_fps)
     ready_text = (
@@ -324,6 +333,7 @@ def serve(
     with service, Window(window_app(service), window_port) as window, pimm.World() as world:
         world.connect(webxr.controller_positions, headset.controller_positions)
         world.connect(webxr.buttons, headset.buttons)
+        world.connect(webxr.video_age, headset.video_age)
         world.connect(webxr.page_input, headset.page_input)
         world.connect(headset.view, webxr.frame)
         world.connect(headset.page_state, webxr.page_state)

@@ -237,6 +237,27 @@ def test_the_controller_stream_emits_a_sample_in_which_no_controller_is_tracked(
     assert buttons.emitted[1][1] == {webxr.LEFT: None, webxr.RIGHT: None}
 
 
+def test_the_controller_stream_emits_the_video_age_of_each_message_that_states_it_in_seconds(world):
+    served = WebXR(port=free_port(), use_https=False)
+    ages, positions = RecordingEmitter(), RecordingEmitter()
+    served.video_age._bind(ages, clock=world.clock)
+    served.controller_positions._bind(positions, clock=world.clock)
+    controller = webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: RELEASED})
+    # The page states 250 ms, then no frame yet, then nothing, as a page with no video does
+    messages = [{**controller, webxr.VIDEO_AGE_FIELD: 250.0}, {**controller, webxr.VIDEO_AGE_FIELD: None}, controller]
+    with (
+        _served_webxr(webxr=served) as base,
+        ws_client.connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH) as ws,
+    ):
+        for message in messages:
+            ws.send(json.dumps(message))
+        deadline = time.monotonic() + 5
+        while len(positions.emitted) < len(messages):
+            assert time.monotonic() < deadline, 'the stream emitted no sample of each message'
+            time.sleep(0.01)
+    assert [age for _, age in ages.emitted] == [0.25, float('inf')]
+
+
 def _presses_of_a(world, connections: list[list[tuple[int, float]]]) -> list[int]:
     """The presses of A that the controller stream emits for ``connections``, one after the other. Each message of a
     connection is the count of A presses on the page and how many milliseconds before it reaches the stream the page

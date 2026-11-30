@@ -42,7 +42,9 @@ export class SocketSignaling {
   }
 }
 
-export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
+// `videoAge`, when given, returns the age in ms of the video that the page shows: null before its first frame, and
+// undefined while the page shows no video. Each message on `/ws` carries an age that is not undefined
+export function startXRApp({ onInit, onFrame, onEveryFrame, videoAge, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
   let websocket = null;
   const signaling = new SocketSignaling();
   let xrButton = null;
@@ -101,6 +103,8 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
     if (websocket.readyState !== WebSocket.OPEN) return;
     // The timestamp is on the monotonic clock of the page, so that the service can find a message that comes late
     const payload = { controllers, timestamp: performance.now() };
+    const age = typeof videoAge === 'function' ? videoAge() : undefined;
+    if (age !== undefined) payload.video_age_ms = age;
     websocket.send(JSON.stringify(payload));
   }
 

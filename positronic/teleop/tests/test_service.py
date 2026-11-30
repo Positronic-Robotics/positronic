@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -271,9 +272,9 @@ def _client(socket_path: Path, query: str = '') -> InferenceClient:
     return InferenceClient(registry.client_wire('websocket_unix'), address, infer_timeout=5, connect_deadline=5)
 
 
-def _take(service: TeleopService, buttons: ControllerButtons) -> None:
-    """Pass one sample of the right controller at ``HAND`` with ``buttons`` to ``service``."""
-    service.take_sample({webxr.RIGHT: HAND}, {webxr.RIGHT: buttons})
+def _take(service: TeleopService, buttons: ControllerButtons, video_age_sec: float | None = None) -> None:
+    """Pass one sample of the right controller at ``HAND`` with ``buttons`` and ``video_age_sec`` to ``service``."""
+    service.take_sample({webxr.RIGHT: HAND}, {webxr.RIGHT: buttons}, video_age_sec)
 
 
 def _pressed_after(previous: ControllerButtons, buttons: ControllerButtons) -> ControllerButtons:
@@ -488,6 +489,69 @@ def test_control_that_went_off_in_a_silence_stays_off_until_a_and_the_view_and_t
         connection.close()
 
 
+def test_control_goes_off_while_the_video_is_stale_and_only_a_with_fresh_video_turns_it_on(
+    socket_path, connect, caplog
+):
+    caplog.set_level(logging.INFO, logger=service_module.__name__)
+    with TeleopService(
+        ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=2.0, hold_sec=HOLD_SEC, video_limit=0.3
+    ) as served:
+        connection = _readied_connection(served, socket_path, connect)
+        _take(served, _buttons(a=1.0), video_age_sec=0.1)
+        _take(served, _buttons(), video_age_sec=0.1)
+        assert ACTION in connection.frame(FRAME_REQUEST)
+        assert served.state().control
+
+        _take(served, _buttons(), video_age_sec=0.4)
+        assert ACTION not in connection.frame(FRAME_REQUEST)
+        assert not served.state().control
+        assert Badge('Control off: video stale (A: on)', TeleopService.CONTROL_OFF_COLOUR) in served.view_text().lines
+        stale = [record.getMessage() for record in caplog.records if 'video limit' in record.getMessage()]
+        assert stale == ['Control off: video stale, the video in the headset is older than the video limit of 0.3 s']
+
+        _take(served, _buttons(a=1.0), video_age_sec=0.4)
+        _take(served, _buttons(), video_age_sec=0.4)
+        connection.frame(FRAME_REQUEST)
+        assert not served.state().control, 'a press of A while the video is stale turns control on'
+        assert any(record.getMessage().startswith('Control stays off (A): ') for record in caplog.records)
+
+        _take(served, _buttons(), video_age_sec=0.1)
+        connection.frame(FRAME_REQUEST)
+        assert not served.state().control, 'fresh video turns control on with no press of A'
+        _take(served, _buttons(a=1.0), video_age_sec=0.1)
+        _take(served, _buttons(), video_age_sec=0.1)
+        assert ACTION in connection.frame(FRAME_REQUEST)
+        assert Badge('Control on (A: off)', TeleopService.CONTROL_ON_COLOUR) in served.view_text().lines
+        connection.close()
+
+
+def test_the_video_of_a_sample_ages_until_the_next_sample_comes(socket_path, connect):
+    with TeleopService(
+        ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=2.0, hold_sec=HOLD_SEC, video_limit=0.3
+    ) as served:
+        connection = _readied_connection(served, socket_path, connect)
+        _take(served, _buttons(a=1.0), video_age_sec=0.2)
+        _take(served, _buttons(), video_age_sec=0.2)
+        connection.frame(FRAME_REQUEST)
+        assert served.state().control
+        time.sleep(0.15)
+        connection.frame(FRAME_REQUEST)
+        assert not served.state().control
+        connection.close()
+
+
+@pytest.mark.parametrize('video_age_sec', [None, math.inf], ids=['a page with no video', 'no frame yet'])
+def test_a_press_of_a_turns_control_on_with_no_video_only_on_a_page_with_no_video(
+    service, socket_path, connect, video_age_sec
+):
+    connection = _readied_connection(service, socket_path, connect)
+    _take(service, _buttons(a=1.0), video_age_sec)
+    _take(service, _buttons(), video_age_sec)
+    connection.frame(FRAME_REQUEST)
+    assert service.state().control is (video_age_sec is None)
+    connection.close()
+
+
 class _LockProbe(logging.Handler):
     """Each line that the process logs, and whether another thread could read the service while the line was
     written."""
@@ -573,6 +637,13 @@ def _control_off_in_a_silence(service: TeleopService, connection) -> None:
     connection.close()
 
 
+def _control_off_with_stale_video(service: TeleopService, connection) -> None:
+    _press_a(service, connection)
+    _take(service, _buttons(), video_age_sec=service.video_limit + 0.1)
+    connection.frame(FRAME_REQUEST)
+    connection.close()
+
+
 def _control_off_with_an_untracked_controller(service: TeleopService, connection) -> None:
     _press_a(service, connection)
     service.take_sample({webxr.RIGHT: None}, {webxr.RIGHT: _buttons()})
@@ -595,7 +666,7 @@ def _control_off_at_the_end_of_a_dropped_trial(service: TeleopService, connectio
 
 
 # Each site that turns control of an arm on or off, by its cause: the trackers that Ready makes, a press of A, a
-# silence, a controller that the headset does not track, and the end of a trial
+# silence, stale video, a controller that the headset does not track, and the end of a trial
 @pytest.mark.parametrize(
     ('umi', 'drive', 'line'),
     [
@@ -603,6 +674,7 @@ def _control_off_at_the_end_of_a_dropped_trial(service: TeleopService, connectio
         (False, _control_on_with_a, 'Control on (A)'),
         (False, _control_off_with_a, 'Control off (A)'),
         (False, _control_off_in_a_silence, 'Control off: connection lost, no controller data within the silence limit'),
+        (False, _control_off_with_stale_video, 'Control off: video stale, the video in the headset is older than the'),
         (False, _control_off_with_an_untracked_controller, 'Control off: the headset does not track the controller'),
         (False, _control_off_at_the_end_of_the_session, 'Control off (the session ended)'),
         (True, _control_off_at_the_end_of_a_dropped_trial, 'Control off (no session resumed the dropped trial)'),
@@ -2122,10 +2194,19 @@ def test_the_headset_page_counts_each_press_of_a_button_once():
     assert _press_counts(frames) == [[0, 0], [1, 0], [1, 0], [1, 1], [2, 1], [2, 1]]
 
 
-def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | None]:
-    """The press counts that the headset page sends for a right controller in each of ``frames``, or ``None`` for a
-    frame that sends no controller. Each frame gives the state of each button, and ``'pose'``, ``'no_grip_pose'`` (the
-    controller has no pose) or ``'no_viewer_pose'`` (the headset has no pose, so the page draws no frame).
+# The video age that the hook of the page gives while the page shows no video (undefined in the page)
+NO_VIDEO = 'no video'
+
+
+def _sent_in_frames(
+    frames: list[tuple[list[bool], str]], video_ages: list[float | str | None] | None = None
+) -> list[list | None]:
+    """The press counts of the right controller and the video age that the headset page sends in each of ``frames``, or
+    ``None`` for a frame that sends no message. The press counts are ``None`` when the message has no right controller,
+    and the age is ``NO_VIDEO`` when the message has none. Each frame gives the state of each button of a right
+    controller, and ``'pose'``, ``'no_grip_pose'`` (the controller has no pose) or ``'no_viewer_pose'`` (the headset
+    has no pose, so the page draws no frame). ``video_ages`` gives what the video age hook of the page returns at each
+    message, or ``None`` for a page with no such hook.
 
     The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
     page hooks are those of the headset page."""
@@ -2177,10 +2258,19 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     const xr = { isSessionSupported: async () => true, requestSession: async () => session };
     Object.defineProperty(globalThis, 'navigator', { value: { xr }, configurable: true });
 
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const { frames, videoAges, noVideo, ageField } = JSON.parse(input);
+
     const { controllerSample, startXRApp } = await import(coreUrl);
     const { PressCounter, controllerInFrame, countPresses } = await import(new URL('press-count.js', coreUrl));
     const counters = { left: new PressCounter(), right: new PressCounter() };
+    const nextAge = () => {
+      const age = videoAges.shift();
+      return age === noVideo ? undefined : age;
+    };
     startXRApp({
+      videoAge: videoAges === null ? undefined : nextAge,
       onEveryFrame: ({ session }) => countPresses(session, counters),
       onFrame: ({ session, frame, refSpace, everyFrame: presses }) => {
         const controllers = { left: null, right: null };
@@ -2196,11 +2286,9 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     await globalThis.xrButton.onRequestSession();
     await new Promise(resolve => setTimeout(resolve));
 
-    let input = '';
-    for await (const chunk of process.stdin) input += chunk;
     const identity = { position: { x: 0, y: 0, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } };
     const view = { transform: { matrix: [] }, projectionMatrix: [] };
-    const read = JSON.parse(input).map(([pressed, pose]) => {
+    const read = frames.map(([pressed, pose]) => {
       const gamepad = { buttons: pressed.map(down => ({ pressed: down, value: down ? 1 : 0 })) };
       session.inputSources = [{ gamepad, gripSpace: {}, handedness: 'right', profiles: [] }];
       const before = sent.length;
@@ -2209,12 +2297,15 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
         getViewerPose: () => (pose === 'no_viewer_pose' ? null : { views: [view] }),
         getPose: () => (pose === 'pose' ? { transform: identity } : null),
       });
-      const right = sent.length > before ? sent.at(-1).controllers.right : null;
-      return right === null ? null : right.presses;
+      if (sent.length === before) return null;
+      const message = sent.at(-1);
+      const right = message.controllers.right;
+      return [right === null ? null : right.presses, ageField in message ? message[ageField] : noVideo];
     });
     console.log(JSON.stringify(read));
     """
-    return _run_page_module('core.js', script, frames)
+    data = {'frames': frames, 'videoAges': video_ages, 'noVideo': NO_VIDEO, 'ageField': webxr.VIDEO_AGE_FIELD}
+    return _run_page_module('core.js', script, data)
 
 
 def _video_streams_at_each_close() -> list[str | None]:
@@ -2415,7 +2506,15 @@ def test_the_headset_page_sends_a_press_from_a_frame_with_no_pose_with_the_next_
         ([True], 'no_viewer_pose'),
         ([False], 'pose'),
     ]
-    assert _presses_in_frames(frames) == [[0], None, [1], None, [2]]
+    assert [None if sent is None else sent[0] for sent in _sent_in_frames(frames)] == [[0], None, [1], None, [2]]
+
+
+@needs_node
+def test_the_headset_page_sends_the_video_age_of_its_hook_and_none_while_it_shows_no_video():
+    frames = [([False], 'pose')] * 4
+    ages = [120.0, None, NO_VIDEO, 80.0]
+    assert _sent_in_frames(frames, ages) == [[[0], age] for age in ages]
+    assert _sent_in_frames(frames) == [[[0], NO_VIDEO]] * len(frames)
 
 
 def _quest_grip(raw_values: list[float]) -> list[float]:

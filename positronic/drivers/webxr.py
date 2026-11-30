@@ -34,6 +34,9 @@ STATE_PATH, CONTROLLER_PATH, INPUT_PATH = '/state', '/ws', '/input'
 # milliseconds on the monotonic clock of the page at which the page sent the message.
 _CONTROLLERS, _POSITION, _ORIENTATION, _BUTTONS = 'controllers', 'position', 'orientation', 'buttons'
 _PRESSES, _TIMESTAMP = 'presses', 'timestamp'
+# The field of a message of the headset page on ``/ws`` that holds the age in ms of the video that the page shows, or
+# null before its first frame. A page with no video sends no such field.
+VIDEO_AGE_FIELD = 'video_age_ms'
 # The field of a message on ``/ws`` that carries a WebRTC setup message of the video, from the page or to it.
 SIGNAL_FIELD = 'webrtc'
 # The button values of a controller in the xr-standard gamepad layout, up to B or Y at index 5
@@ -236,7 +239,8 @@ class WebXR(pimm.ControlSystem):
     - `/input`           -> POST a JSON object from the page, such as a choice of the teleoperator; ``page_input``
                             emits it
     - `/ws`              -> JSON controller stream from client to server. A message with a ``webrtc`` field carries a
-                            WebRTC setup message of the video (``positronic.drivers.webrtc``), in both directions
+                            WebRTC setup message of the video (``positronic.drivers.webrtc``), in both directions.
+                            ``video_age`` emits the age of the video of each message that states it
     - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
     - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`
 
@@ -282,6 +286,9 @@ class WebXR(pimm.ControlSystem):
         self.page_input = pimm.ControlSystemEmitter(self)
         self.controller_positions = pimm.ControlSystemEmitter(self)
         self.buttons = pimm.ControlSystemEmitter(self)
+        # The age in seconds of the video that the page showed when it sent a message, before the poses and the buttons
+        # of that message. It is infinite before the first frame. A page with no video emits none.
+        self.video_age = pimm.ControlSystemEmitter(self)
         self.sensitivity = sensitivity
         self.stale_limit = stale_limit
         self.video_fps = video_fps
@@ -381,6 +388,9 @@ class WebXR(pimm.ControlSystem):
                             if transform is not None:
                                 transform.translation *= self.sensitivity
 
+                        if VIDEO_AGE_FIELD in data:
+                            age_ms = data[VIDEO_AGE_FIELD]
+                            self.video_age.emit(math.inf if age_ms is None else float(age_ms) / 1000)
                         # A sample with no controller in it tells a reader that the controllers are not tracked
                         self.controller_positions.emit(controller_positions)
                         self.buttons.emit(buttons)
