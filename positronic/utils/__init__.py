@@ -57,7 +57,7 @@ def _host_ip_candidates() -> Iterator[str]:
             # Connecting to a non-routable address sends nothing and reveals the outbound interface IP.
             s.connect(('10.255.255.255', 1))
             outbound = s.getsockname()[0]
-    except OSError:
+    except OSError:  # A host on a network with no route out has no outbound interface; the name lookups follow.
         outbound = None
     if outbound is not None:
         yield outbound
@@ -65,7 +65,7 @@ def _host_ip_candidates() -> Iterator[str]:
     for name in (socket.gethostname(), 'localhost'):
         try:
             address = socket.gethostbyname(name)
-        except OSError:
+        except OSError:  # A name that does not resolve gives no candidate; the banner still has the others.
             continue
         yield address
 
