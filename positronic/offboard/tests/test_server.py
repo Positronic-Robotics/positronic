@@ -9,8 +9,10 @@ import stat
 import threading
 import time
 import urllib.parse
+from collections import deque
 from collections.abc import Generator
 from types import SimpleNamespace
+from typing import Self
 from unittest.mock import MagicMock, patch
 
 import configuronic as cfn
@@ -22,10 +24,14 @@ from positronic_model_server.spec import ARGS, SEQ
 from positronic_wire import registry, wire
 from positronic_wire import websocket as client_websocket
 from positronic_wire.websocket import WebsocketClientConnection
+from websockets.client import ClientProtocol
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK, InvalidStatus
+from websockets.frames import Frame, Opcode
 from websockets.http11 import Response
+from websockets.protocol import State
 from websockets.sync.client import connect, unix_connect
+from websockets.uri import parse_uri
 
 from positronic.offboard.client import DOWNLINK_MS, UPLINK_MS, ConnectRetries, InferenceClient, InferenceSession
 from positronic.offboard.protocol import deserialise, serialise
@@ -564,10 +570,7 @@ def test_a_pipeline_served_over_a_unix_socket(unix_stub_server, socket_path):
         session.close()
 
 
-@pytest.mark.parametrize('client_closes', [True, False])
-def test_session_end_leaves_time_to_read_the_ack(unix_stub_server, socket_path, monkeypatch, client_closes):
-    if not client_closes:
-        monkeypatch.setattr(websocket_wire.WebsocketWire, 'CLOSE_TIMEOUT_SEC', 0.05)
+def test_session_end_leaves_time_to_read_the_ack(unix_stub_server, socket_path):
     _served, model = unix_stub_server
     with unix_connect(socket_path, uri=f'ws://localhost{wire.SESSION_PATH}') as conn:
         ready = deserialise(conn.recv(timeout=5))
@@ -575,25 +578,78 @@ def test_session_end_leaves_time_to_read_the_ack(unix_stub_server, socket_path, 
         conn.send(serialise(message))
         assert deserialise(conn.recv(timeout=5)) == message
         model.end_session.assert_called_once_with(ready[protocol.SESSION_ID])
-        if client_closes:
-            assert conn.ping().wait(5), 'The server closed before the client could read the acknowledgement'
-        else:
-            with pytest.raises(ConnectionClosedOK):
-                conn.recv(timeout=5)
+        assert conn.ping().wait(5), 'The server closed before the client could read the acknowledgement'
 
 
-@pytest.mark.parametrize('client_closes', [True, False])
-def test_a_refused_session_leaves_time_to_read_the_error(unix_stub_server, socket_path, monkeypatch, client_closes):
-    if not client_closes:
-        monkeypatch.setattr(websocket_wire.WebsocketWire, 'CLOSE_TIMEOUT_SEC', 0.05)
+# ``unix_connect`` reads in a thread and answers a close at once. When the server closed the socket first, that answer
+# fails, and the client drops the frames that it read with the close.
+class _SansIOClient:
+    """The sans-I/O ``websockets`` client on a Unix socket. It reads only in ``recv``, and it sends no close reply."""
+
+    def __init__(self, socket_path: str, query: str = ''):
+        self._protocol = ClientProtocol(parse_uri(f'ws://localhost{wire.SESSION_PATH}{query}'))
+        self._messages: deque[bytes] = deque()
+        self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._socket.settimeout(5)
+        self._socket.connect(socket_path)
+        self._protocol.send_request(self._protocol.connect())
+        self._flush()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._socket.close()
+
+    def _flush(self) -> None:
+        self._socket.sendall(b''.join(self._protocol.data_to_send()))
+
+    def send(self, message: bytes) -> None:
+        self._protocol.send_binary(message)
+        self._flush()
+
+    def recv(self) -> bytes:
+        while not self._messages:
+            if self._protocol.state is State.CLOSED:
+                raise self._protocol.close_exc
+            if data := self._socket.recv(4096):
+                self._protocol.receive_data(data)
+            else:
+                self._protocol.receive_eof()
+            self._messages.extend(
+                bytes(event.data)
+                for event in self._protocol.events_received()
+                if isinstance(event, Frame) and event.opcode is Opcode.BINARY
+            )
+        return self._messages.popleft()
+
+
+def test_the_server_closes_an_ended_session_after_the_ack(unix_stub_server, socket_path, monkeypatch):
+    monkeypatch.setattr(websocket_wire.WebsocketWire, 'CLOSE_TIMEOUT_SEC', 0.05)
+    _served, model = unix_stub_server
+    with _SansIOClient(socket_path) as client:
+        ready = deserialise(client.recv())
+        message = {protocol.SESSION_ID: ready[protocol.SESSION_ID], protocol.END_SESSION: True}
+        client.send(serialise(message))
+        assert deserialise(client.recv()) == message
+        model.end_session.assert_called_once_with(ready[protocol.SESSION_ID])
+        with pytest.raises(ConnectionClosedOK):
+            client.recv()
+
+
+def test_a_refused_session_leaves_time_to_read_the_error(unix_stub_server, socket_path):
     with unix_connect(socket_path, uri=f'ws://localhost{wire.SESSION_PATH}?scale=1') as conn:
         assert deserialise(conn.recv(timeout=5))[protocol.STATUS] == protocol.ServerStatus.ERROR
-        if client_closes:
-            assert conn.ping().wait(5), 'The server closed before the client could read the error'
-        else:
-            with pytest.raises(ConnectionClosedError) as closed:
-                conn.recv(timeout=5)
-            assert closed.value.rcvd is not None and closed.value.rcvd.code == 1008
+        assert conn.ping().wait(5), 'The server closed before the client could read the error'
+
+
+def test_the_server_closes_a_refused_session_after_the_error(unix_stub_server, socket_path, monkeypatch):
+    monkeypatch.setattr(websocket_wire.WebsocketWire, 'CLOSE_TIMEOUT_SEC', 0.05)
+    with _SansIOClient(socket_path, '?scale=1') as client:
+        assert deserialise(client.recv())[protocol.STATUS] == protocol.ServerStatus.ERROR
+        with pytest.raises(ConnectionClosedError) as closed:
+            client.recv()
+        assert closed.value.rcvd is not None and closed.value.rcvd.code == 1008
 
 
 def test_a_probe_over_a_socket_answers_for_the_server_that_bound_it(unix_stub_server):
