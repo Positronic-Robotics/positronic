@@ -1,0 +1,360 @@
+"""Find the changes in a pull request that need an approval from an API owner.
+
+`api_owner_review.toml` names the owners and the guarded code, and `API_OWNER_REVIEW.md` tells what each list
+guards. The script reads both revisions from git and parses them with `ast`. It does not run the code that it
+reads. The exit status is 0 when the change needs no approval or has one, and 1 otherwise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import functools
+import json
+import subprocess
+import sys
+import tomllib
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from fnmatch import fnmatch
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = Path(__file__).with_name('api_owner_review.toml')
+COMMENT_MARKER = '<!-- api-owner-review -->'
+# Review states that set a reviewer's verdict. A comment review leaves the verdict as it was.
+VERDICT_STATES = frozenset({'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'})
+
+
+@dataclass(frozen=True)
+class Config:
+    owners: tuple[str, ...]
+    guarded_classes: tuple[str, ...]
+    new_subclasses_of: tuple[str, ...]
+    guarded_paths: tuple[str, ...]
+    exempt_paths: tuple[str, ...]
+
+    @classmethod
+    def load(cls, path: Path) -> Config:
+        return cls(**{key: tuple(value) for key, value in tomllib.loads(path.read_text()).items()})
+
+    def is_exempt(self, path: str) -> bool:
+        return any(fnmatch(path, pattern) for pattern in self.exempt_paths)
+
+
+@dataclass(frozen=True)
+class Review:
+    login: str | None
+    state: str
+    commit_id: str
+
+
+def dotted(expr: ast.expr) -> str | None:
+    """The dotted name that `expr` refers to, with a subscript such as `Processor[...]` removed."""
+    if isinstance(expr, ast.Subscript):
+        return dotted(expr.value)
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        owner = dotted(expr.value)
+        return owner and f'{owner}.{expr.attr}'
+    return None
+
+
+def iter_statements(node: ast.AST, prefix: str = '') -> Iterator[tuple[str, ast.stmt]]:
+    """Each statement under `node`, with the qualname prefix of its scope."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.stmt):
+            yield prefix, child
+        if isinstance(child, ast.ClassDef):
+            yield from iter_statements(child, f'{prefix}{child.name}.')
+        elif isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+            yield from iter_statements(child, f'{prefix}{child.name}.<locals>.')
+        elif isinstance(child, ast.stmt | ast.ExceptHandler | ast.match_case):
+            yield from iter_statements(child, prefix)
+
+
+@functools.cache
+def parse(source: bytes) -> ast.Module | None:
+    try:
+        return ast.parse(source)
+    except SyntaxError:
+        return None
+
+
+def module_name(path: str, packages: set[str]) -> str:
+    parts = path.removesuffix('.py').split('/')
+    if parts[-1] == '__init__':
+        parts.pop()
+    top = len(parts) - 1
+    while top > 0 and '/'.join(parts[:top]) in packages:
+        top -= 1
+    return '.'.join(parts[top:])
+
+
+@dataclass
+class Module:
+    path: str
+    name: str
+    tree: ast.Module
+    classes: dict[str, ast.ClassDef] = field(default_factory=dict)
+    imports: dict[str, str] = field(default_factory=dict)
+    star_imports: list[str] = field(default_factory=list)
+    aliases: dict[str, ast.expr] = field(default_factory=dict)
+
+    def __post_init__(self):
+        package = self.name if self.path.endswith('__init__.py') else self.name.rpartition('.')[0]
+        for prefix, node in iter_statements(self.tree):
+            if isinstance(node, ast.ClassDef):
+                self.classes[prefix + node.name] = node
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    local = alias.asname or alias.name.partition('.')[0]
+                    self.imports.setdefault(local, alias.name if alias.asname else local)
+            elif isinstance(node, ast.ImportFrom):
+                source = package
+                for _ in range(node.level - 1):
+                    source = source.rpartition('.')[0]
+                source = '.'.join(filter(None, (source if node.level else '', node.module or '')))
+                for alias in node.names:
+                    if alias.name == '*':
+                        self.star_imports.append(source)
+                    else:
+                        self.imports.setdefault(alias.asname or alias.name, f'{source}.{alias.name}')
+        for node in self.tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                self.aliases[node.targets[0].id] = node.value
+            elif isinstance(node, ast.AnnAssign) and node.value and isinstance(node.target, ast.Name):
+                self.aliases[node.target.id] = node.value
+
+
+class Index:
+    """The classes of one revision, with each base class resolved across modules."""
+
+    def __init__(self, sources: dict[str, bytes]):
+        packages = {path.rpartition('/')[0] for path in sources if path.rpartition('/')[2] == '__init__.py'}
+        self.modules: dict[str, Module] = {}
+        self.unparsed: list[str] = []
+        for path, source in sorted(sources.items()):
+            if (tree := parse(source)) is None:
+                self.unparsed.append(path)
+                continue
+            name = module_name(path, packages)
+            self.modules.setdefault(name, Module(path, name, tree))
+
+    def find(self, key: str) -> tuple[Module, ast.ClassDef] | None:
+        """The class that `key` (`module:qualname`) names."""
+        name, _, qualname = key.partition(':')
+        module = self.modules.get(name)
+        node = module and module.classes.get(qualname)
+        return (module, node) if module and node else None
+
+    def resolve(self, module: Module, ref: str, seen: frozenset = frozenset()) -> str | None:
+        """The key of the class that the dotted `ref` names inside `module`."""
+        if (module.name, ref) in seen:
+            return None
+        seen |= {(module.name, ref)}
+        if ref in module.classes:
+            return f'{module.name}:{ref}'
+        head, _, rest = ref.partition('.')
+        if head in module.aliases:
+            target = dotted(module.aliases[head])
+            return target and self.resolve(module, '.'.join(filter(None, (target, rest))), seen)
+        if head in module.imports:
+            return self.resolve_global('.'.join(filter(None, (module.imports[head], rest))), seen)
+        for source in module.star_imports:
+            if found := self.resolve_global(f'{source}.{ref}', seen):
+                return found
+        return None
+
+    def resolve_global(self, ref: str, seen: frozenset) -> str | None:
+        parts = ref.split('.')
+        for split in range(len(parts) - 1, 0, -1):
+            if module := self.modules.get('.'.join(parts[:split])):
+                return self.resolve(module, '.'.join(parts[split:]), seen)
+        return None
+
+    def root_of(self, key: str, roots: set[str], seen: frozenset = frozenset()) -> str | None:
+        """The root in `roots` that the class `key` is, or subclasses through any chain of bases."""
+        if key in roots:
+            return key
+        found = self.find(key)
+        if key in seen or found is None:
+            return None
+        module, node = found
+        for base in node.bases:
+            ref = dotted(base)
+            target = ref and self.resolve(module, ref)
+            if target and (root := self.root_of(target, roots, seen | {key})):
+                return root
+        return None
+
+
+def class_name(key: str) -> str:
+    return key.rpartition(':')[2]
+
+
+def new_subclasses(base: Index, head: Index, config: Config) -> Iterator[str]:
+    roots = set(config.new_subclasses_of)
+    for module in head.modules.values():
+        if config.is_exempt(module.path):
+            continue
+        for qualname in module.classes:
+            key = f'{module.name}:{qualname}'
+            root = head.root_of(key, roots)
+            if root and root != key and not base.root_of(key, roots):
+                yield f'New subclass of `{class_name(root)}`: `{qualname}` in `{module.path}`'
+
+
+def is_public(name: str) -> bool:
+    return not name.startswith('_') or (name.startswith('__') and name.endswith('__'))
+
+
+def is_docstring(statement: ast.stmt) -> bool:
+    return (
+        isinstance(statement, ast.Expr)
+        and isinstance(statement.value, ast.Constant)
+        and isinstance(statement.value.value, str)
+    )
+
+
+def members(node: ast.ClassDef) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
+    """The public methods of a class as (signature, body) dumps, and its annotated attributes as dumps.
+
+    A docstring, a comment and the layout are not in the dumps.
+    """
+    methods: dict[str, tuple[str, str]] = {}
+    fields: dict[str, str] = {}
+    for item in node.body:
+        if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef) and is_public(item.name):
+            body = item.body
+            if is_docstring(body[0]):
+                body = body[1:]
+            parts = (type(item).__name__, item.args, item.returns, *item.decorator_list)
+            signature = ''.join(part if isinstance(part, str) else ast.dump(part) for part in parts if part)
+            old_signature, old_body = methods.get(item.name, ('', ''))
+            methods[item.name] = (old_signature + signature, old_body + ''.join(map(ast.dump, body)))
+        elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+            fields[item.target.id] = ast.dump(item.annotation) + (ast.dump(item.value) if item.value else '')
+    return methods, fields
+
+
+def guarded_class_changes(base: Index, head: Index, config: Config) -> Iterator[str]:
+    for key in config.guarded_classes:
+        name = class_name(key)
+        if (old := base.find(key)) is None:
+            sys.exit(f'The config names `{key}`, which the base revision does not define')
+        if (new := head.find(key)) is None:
+            yield f'`{name}` is removed or moved'
+            continue
+        (old_methods, old_fields), (new_methods, new_fields) = members(old[1]), members(new[1])
+        for method in sorted(old_methods.keys() | new_methods.keys()):
+            before, after = old_methods.get(method), new_methods.get(method)
+            if before is None or after is None:
+                yield f'`{name}.{method}` is {"added" if before is None else "removed"}'
+            elif before[0] != after[0]:
+                yield f'`{name}.{method}` has a changed signature'
+            elif before[1] != after[1]:
+                yield f'`{name}.{method}` has a changed body'
+        for attribute in sorted(old_fields.keys() | new_fields.keys()):
+            before, after = old_fields.get(attribute), new_fields.get(attribute)
+            if before != after:
+                change = 'added' if before is None else 'removed' if after is None else 'changed'
+                yield f'Field `{name}.{attribute}` is {change}'
+        if old_fields.keys() == new_fields.keys() and list(old_fields) != list(new_fields):
+            yield f'The fields of `{name}` have a changed order'
+
+
+def find_changes(
+    base_sources: dict[str, bytes], head_sources: dict[str, bytes], changed_paths: list[str], config: Config
+) -> list[str]:
+    base, head = Index(base_sources), Index(head_sources)
+    findings = [
+        f'`{path}` does not parse, so an owner must read it' for path in head.unparsed if not config.is_exempt(path)
+    ]
+    findings += [
+        f'Changed guarded file: `{path}`'
+        for path in changed_paths
+        if not config.is_exempt(path) and any(fnmatch(path, pattern) for pattern in config.guarded_paths)
+    ]
+    findings += new_subclasses(base, head, config)
+    findings += guarded_class_changes(base, head, config)
+    return findings
+
+
+def owner_approval(reviews: list[Review], owners: tuple[str, ...], author: str, head_sha: str) -> str | None:
+    """Why the owner approval holds for the head commit, or None when it does not."""
+    owner_keys = {owner.casefold() for owner in owners}
+    if author.casefold() in owner_keys:
+        return f'The author, {author}, is an API owner.'
+    verdicts = {
+        review.login.casefold(): review for review in reviews if review.login and review.state in VERDICT_STATES
+    }
+    for login, review in verdicts.items():
+        if login in owner_keys and review.state == 'APPROVED' and review.commit_id == head_sha:
+            return f'{review.login} approved {head_sha[:7]}.'
+    return None
+
+
+def report(findings: list[str], approval: str | None, owners: tuple[str, ...], head_sha: str) -> str:
+    lines = [COMMENT_MARKER, '### API owner review', '']
+    if not findings:
+        return '\n'.join([*lines, 'No change needs an approval from an API owner.', ''])
+    owner_list = ', '.join(f'@{owner}' for owner in owners)
+    lines += [f'These changes need an approval from an API owner ({owner_list}):', '']
+    lines += [f'- {finding}' for finding in findings]
+    status = (
+        approval or f'Waiting for an owner to approve {head_sha[:7]}. An approval of an earlier commit does not count.'
+    )
+    return '\n'.join([*lines, '', f'**Status:** {status}', ''])
+
+
+def git(repo: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    return subprocess.run(['git', '-C', str(repo), *args], input=stdin, capture_output=True, check=True).stdout
+
+
+def read_sources(repo: Path, rev: str) -> dict[str, bytes]:
+    """The `.py` files of `rev`, by path."""
+    entries = []
+    for line in git(repo, 'ls-tree', '-r', '-z', rev).split(b'\0'):
+        meta, _, path = line.partition(b'\t')
+        if meta.split()[1:2] == [b'blob'] and path.endswith(b'.py'):
+            entries.append((path.decode(), meta.split()[2]))
+    batch = git(repo, 'cat-file', '--batch', stdin=b''.join(sha + b'\n' for _, sha in entries))
+    sources, position = {}, 0
+    for path, _ in entries:
+        header_end = batch.index(b'\n', position)
+        size = int(batch[position:header_end].split()[2])
+        sources[path] = batch[header_end + 1 : header_end + 1 + size]
+        position = header_end + 2 + size
+    return sources
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--repo', type=Path, default=REPO_ROOT, help='the git repository to read both revisions from')
+    parser.add_argument('--base', default='origin/main', help='the branch that the pull request merges into')
+    parser.add_argument('--head', default='HEAD', help='the head commit of the pull request')
+    parser.add_argument('--author', default='', help='the GitHub login of the pull request author')
+    parser.add_argument('--reviews', type=Path, help='a JSON line with login, state and commit_id per review')
+    parser.add_argument('--comment', type=Path, help='write the pull request comment to this file')
+    parser.add_argument('--config', type=Path, default=CONFIG_PATH)
+    args = parser.parse_args(argv)
+    config = Config.load(args.config)
+    head_sha = git(args.repo, 'rev-parse', args.head).decode().strip()
+    merge_base = git(args.repo, 'merge-base', args.base, head_sha).decode().strip()
+    changed = git(args.repo, 'diff', '--name-only', '--no-renames', '-z', merge_base, head_sha).decode().split('\0')
+    findings = find_changes(
+        read_sources(args.repo, merge_base), read_sources(args.repo, head_sha), list(filter(None, changed)), config
+    )
+    reviews = [Review(**json.loads(line)) for line in args.reviews.read_text().splitlines()] if args.reviews else []
+    approval = owner_approval(reviews, config.owners, args.author, head_sha) if findings else None
+    text = report(findings, approval, config.owners, head_sha)
+    print(text)
+    if args.comment:
+        args.comment.write_text(text)
+    return 0 if approval or not findings else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

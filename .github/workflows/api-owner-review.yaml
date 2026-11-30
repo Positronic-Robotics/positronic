@@ -1,0 +1,72 @@
+name: API owner review
+
+# `pull_request_target` runs this file, the script and its config as the base branch has them. The job reads the
+# pull request head as git data only, and runs no code of the pull request.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: api-owner-review-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: API owner review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      AUTHOR: ${{ github.event.pull_request.user.login }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the pull request head as data
+        run: git fetch --no-tags origin "$HEAD_SHA"
+
+      - name: Read the reviews
+        run: >-
+          gh api --paginate "repos/$GH_REPO/pulls/$PR/reviews"
+          --jq '.[] | {login: .user.login, state, commit_id} | tojson' > "$RUNNER_TEMP/reviews.jsonl"
+
+      - name: Find the changes that need an owner approval
+        id: check
+        run: |
+          status=0
+          python3 -I utilities/check_api_owner_review.py --base HEAD --head "$HEAD_SHA" --author "$AUTHOR" \
+            --reviews "$RUNNER_TEMP/reviews.jsonl" --comment "$RUNNER_TEMP/comment.md" || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+
+      # One comment per pull request: made when the check first fails, and updated on each later run.
+      - name: Post or update the pull request comment
+        env:
+          STATUS: ${{ steps.check.outputs.status }}
+        run: |
+          # The script writes no comment when it stops on an error. The log shows the error.
+          [ -f "$RUNNER_TEMP/comment.md" ] || exit 0
+          comment_id=$(gh api --paginate "repos/$GH_REPO/issues/$PR/comments" --jq '.[]
+            | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- api-owner-review -->")))
+            | .id' | head -n 1)
+          if [ -n "$comment_id" ]; then
+            gh api --method PATCH "repos/$GH_REPO/issues/comments/$comment_id" -F body=@"$RUNNER_TEMP/comment.md" > /dev/null
+          elif [ "$STATUS" != 0 ]; then
+            gh api "repos/$GH_REPO/issues/$PR/comments" -F body=@"$RUNNER_TEMP/comment.md" > /dev/null
+          fi
+
+      - name: Require an owner approval
+        if: steps.check.outputs.status != '0'
+        run: |
+          echo "::error::This pull request needs an approval of its head commit from an API owner"
+          exit 1
