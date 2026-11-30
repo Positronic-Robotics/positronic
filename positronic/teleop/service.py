@@ -309,22 +309,19 @@ class ViewText:
     footer: tuple[str, ...]
 
 
-# A grip command that starts at the grip of the hold follows the trigger once the trigger is this near to it.
-GRIP_CATCH = 0.05
-
-
 class _Grip:
     """The grip command of one arm while its control is on: the grip of the hold when control came on, until the
-    trigger comes near it or passes it, and then the trigger."""
+    trigger comes within ``catch`` of it or passes it, and then the trigger."""
 
-    def __init__(self, start: float, trigger: float):
+    def __init__(self, start: float, trigger: float, catch: float):
         self._command = start
         self._above = trigger > start
+        self._catch = catch
         self._caught = False
 
     def update(self, trigger: float) -> float:
         if not self._caught:
-            self._caught = abs(trigger - self._command) <= GRIP_CATCH or (trigger > self._command) != self._above
+            self._caught = abs(trigger - self._command) <= self._catch or (trigger > self._command) != self._above
         if self._caught:
             self._command = trigger
         return self._command
@@ -365,6 +362,7 @@ class TeleopService:
         cameras: Sequence[str] = (),
         controller_axes: geom.Rotation | None = CONTROLLER_AXES,
         heads_up_limit: float = 30 * 60.0,
+        grip_catch: float = 0.05,
     ):
         limits = (('ready_limit', ready_limit), ('silence_limit', silence_limit), ('heads_up_limit', heads_up_limit))
         for name, value in limits:
@@ -425,6 +423,8 @@ class TeleopService:
         self._end: dict[str, Any] | None = None
         # The grip command of each arm whose control is on
         self._grips: dict[str | None, _Grip] = {}
+        # A grip command that starts at the grip of the hold follows the trigger once the trigger is this near to it.
+        self._grip_catch = grip_catch
         # The trial is of a takeover session
         self._takeover = False
         # In a takeover trial, the teleoperator drives: from Take over to Hand back
@@ -1008,7 +1008,7 @@ class TeleopService:
         if tracker.on and target is not None:
             trigger = 0.0 if buttons is None else ButtonMap.grip(buttons.values)
             if arm not in self._grips:
-                self._grips[arm] = _Grip(self._hold[arm][1], trigger)
+                self._grips[arm] = _Grip(self._hold[arm][1], trigger, self._grip_catch)
             self._hold[arm] = target, self._grips[arm].update(trigger)
         if not tracker.on:
             self._grips.pop(arm, None)

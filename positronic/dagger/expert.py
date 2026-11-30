@@ -34,13 +34,13 @@ PhaseT = TypeVar('PhaseT', bound=Enum)
 AT_GRIPPER_SITE = geom.Transform3D()
 PERIOD_NS = 20_000_000  # the time between two steps of an expert
 APPROACH_HEIGHT = 0.08  # m, the height of the grip point above the grasp pose before the expert goes down
-OPEN = 0.1  # the largest observed grip of an open grip
 
 
 @dataclass(frozen=True)
 class CommandTuning:
     """How the commanded pose of a grip point moves toward a goal and how far it can get from the grip point. When the
-    grip point is at a sub-goal, keeps to its path or is stuck short of it. How long the grip closes and opens."""
+    grip point is at a sub-goal, keeps to its path or is stuck short of it. When the grip is open, and how long it
+    closes and opens."""
 
     speed: float = 0.15  # m/s, the largest speed of the commanded pose
     turn_speed: float = 1.5  # rad/s, the largest turn speed of the commanded pose
@@ -53,8 +53,9 @@ class CommandTuning:
     reach_rad: float = 0.15  # the largest angle from a sub-goal pose of a grip point that is at it
     keep_m: float = 0.025  # the largest distance from its path of a grip point that keeps to it
     keep_rad: float = 0.3  # the largest angle from its path of a grip point that keeps to it
-    # How long the grip closes, from the first observed grip past open, before the expert checks that it holds the
-    # object.
+    open_grip: float = 0.1  # the largest observed grip of an open grip
+    # How long the grip closes, from the first observed grip past ``open_grip``, before the expert checks that it holds
+    # the object.
     close_sec: float = 0.6
     open_sec: float = 0.6  # how long the grip opens before the expert checks where the object is
 
@@ -204,7 +205,7 @@ class Grasp:
     def __init__(self, rise_margin: float, tuning: CommandTuning):
         self._rise_margin = rise_margin
         self._tuning = tuning
-        # The time at which the observed grip first got past ``OPEN`` in ``CLOSE``, or ``None``.
+        # The time at which the observed grip first got past the ``open_grip`` of ``tuning`` in ``CLOSE``, or ``None``.
         self._closing_ns: int | None = None
 
     def pick(
@@ -217,12 +218,12 @@ class Grasp:
         offset, tuning = pose.translation - grasp.translation, self._tuning
         keep = keep or last in (GraspPhase.DOWN, GraspPhase.CLOSE)
         limit_m, limit_rad = (tuning.keep_m, tuning.keep_rad) if keep else (tuning.reach_m, tuning.reach_rad)
-        if last == GraspPhase.CLOSE and grip > OPEN and np.linalg.norm(offset) <= limit_m:
+        if last == GraspPhase.CLOSE and grip > tuning.open_grip and np.linalg.norm(offset) <= limit_m:
             self._closing_ns = now_ns if self._closing_ns is None else self._closing_ns
             if now_ns - self._closing_ns < tuning.close_sec * 1e9:
                 return GraspPhase.CLOSE
         turn = (pose.rotation.inv * grasp.rotation).angle
-        if grip <= OPEN and np.linalg.norm(offset[:2]) <= limit_m and turn <= limit_rad:
+        if grip <= tuning.open_grip and np.linalg.norm(offset[:2]) <= limit_m and turn <= limit_rad:
             if abs(offset[2]) <= tuning.reach_m:
                 return GraspPhase.CLOSE
             if 0.0 < offset[2] <= APPROACH_HEIGHT + tuning.reach_m:

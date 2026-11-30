@@ -7,7 +7,7 @@ from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_POSE
 import pimm
 from positronic import geom, keys
 from positronic.dagger.expert import APPROACH_HEIGHT, DOWN, CommandTuning, object_key
-from positronic.dagger.lift_cube import CUBE_HALF, CUBE_NAME, LIFT_HEIGHT, TABLE_TOP, LiftCube, LiftCubeDone
+from positronic.dagger.lift_cube import CUBE_HALF, CUBE_NAME, HELD_GRIP, LIFT_HEIGHT, TABLE_TOP, LiftCube, LiftCubeDone
 from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Commands
@@ -49,7 +49,7 @@ def test_the_done_of_lift_cube_comes_once_for_each_lift_of_the_cube_past_the_lif
 
 def test_the_expert_commands_the_rise_and_the_lift_past_their_heights_by_its_margins():
     beside = geom.Transform3D(_CUBE[:3] + [0.2, 0.0, 0.01], DOWN)
-    lift = LiftCube(beside, 0, rise_margin=0.05, lift_margin=0.1, command=_AT_ONCE)
+    lift = LiftCube(beside, 0, rise_margin=0.05, lift_margin=0.1, held_grip=HELD_GRIP, command=_AT_ONCE)
 
     rise, grip = _commanded(lift.move(_obs(beside, 0.0), _truth(_CUBE, False), 20_000_000, True).commands)
     assert grip == 0.0
@@ -65,17 +65,42 @@ def test_the_expert_goes_down_from_the_approach_pose_within_the_reach_distance_o
     reach_m, goes_down
 ):
     short = geom.Transform3D(_CUBE[:3] + [0.016, 0.0, APPROACH_HEIGHT], DOWN)
-    lift = LiftCube(short, 0, rise_margin=0.03, lift_margin=0.06, command=replace(_AT_ONCE, reach_m=reach_m))
+    command = replace(_AT_ONCE, reach_m=reach_m)
+    lift = LiftCube(short, 0, rise_margin=0.03, lift_margin=0.06, held_grip=HELD_GRIP, command=command)
 
     pose, grip = _commanded(lift.move(_obs(short, 0.0), _truth(_CUBE, False), 20_000_000, True).commands)
     assert grip == 0.0
     np.testing.assert_allclose(pose.translation, _CUBE[:3] + [0.0, 0.0, 0.0 if goes_down else APPROACH_HEIGHT])
 
 
+@pytest.mark.parametrize(('open_grip', 'goes_down'), [(0.1, False), (0.3, True)])
+def test_the_expert_goes_down_from_the_approach_pose_with_a_grip_at_the_open_grip_of_its_command_tuning_or_below(
+    open_grip, goes_down
+):
+    above = geom.Transform3D(_CUBE[:3] + [0.0, 0.0, APPROACH_HEIGHT], DOWN)
+    command = replace(_AT_ONCE, open_grip=open_grip)
+    lift = LiftCube(above, 0, rise_margin=0.03, lift_margin=0.06, held_grip=HELD_GRIP, command=command)
+
+    pose, grip = _commanded(lift.move(_obs(above, 0.2), _truth(_CUBE, False), 20_000_000, True).commands)
+    assert grip == 0.0
+    np.testing.assert_allclose(pose.translation, _CUBE[:3] + [0.0, 0.0, 0.0 if goes_down else APPROACH_HEIGHT])
+
+
+@pytest.mark.parametrize(('held_grip', 'lifts'), [((0.15, 0.9), False), ((0.05, 0.9), True)])
+def test_the_expert_lifts_a_cube_that_the_grip_holds_at_an_observed_grip_in_its_held_grip(held_grip, lifts):
+    grasp = geom.Transform3D(_CUBE[:3], DOWN)
+    lift = LiftCube(grasp, 0, rise_margin=0.03, lift_margin=0.06, held_grip=held_grip, command=_AT_ONCE)
+
+    pose, grip = _commanded(lift.move(_obs(grasp, 0.1), _truth(_CUBE, True), 20_000_000, True).commands)
+    assert grip == 1.0
+    assert pose.translation[2] == pytest.approx(UP + 0.06 if lifts else _CUBE[2])
+
+
 @pytest.mark.parametrize('close_sec', [0.6, 1.0])
 def test_a_grip_that_closes_on_no_cube_stays_closed_for_the_close_time_of_its_command_tuning_and_then_opens(close_sec):
     grasp = geom.Transform3D(_CUBE[:3], DOWN)
-    lift = LiftCube(grasp, 0, rise_margin=0.03, lift_margin=0.06, command=replace(_AT_ONCE, close_sec=close_sec))
+    command = replace(_AT_ONCE, close_sec=close_sec)
+    lift = LiftCube(grasp, 0, rise_margin=0.03, lift_margin=0.06, held_grip=HELD_GRIP, command=command)
 
     def commanded(grip: float, now_ns: int) -> tuple[geom.Transform3D, float]:
         return _commanded(lift.move(_obs(grasp, grip), _truth(_CUBE, False), now_ns, True).commands)
