@@ -36,17 +36,6 @@ pos3.register_profile(
 )
 
 
-def resolve_host_ip() -> str:
-    """Best-effort attempt at finding a non-loopback host IP for banner output."""
-    first: str | None = None
-    for ip in _host_ip_candidates():
-        if ip and not ip.startswith('127.') and ip != '0.0.0.0':
-            return ip
-        if first is None:
-            first = ip
-    return first if first is not None else '127.0.0.1'
-
-
 def _host_ip_candidates() -> Iterator[str]:
     """The addresses of this host in order of preference, each found only when the one before it does not serve.
 
@@ -68,6 +57,17 @@ def _host_ip_candidates() -> Iterator[str]:
         except OSError:  # A name that does not resolve gives no candidate; the banner still has the others.
             continue
         yield address
+
+
+def resolve_host_ip() -> str:
+    """Best-effort attempt at finding a non-loopback host IP for banner output."""
+    first: str | None = None
+    for ip in _host_ip_candidates():
+        if ip and not ip.startswith('127.') and ip != '0.0.0.0':
+            return ip
+        if first is None:
+            first = ip
+    return first if first is not None else '127.0.0.1'
 
 
 def interface_ipv4_addresses() -> list[tuple[str, str]]:
