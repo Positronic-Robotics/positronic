@@ -7,8 +7,11 @@ import pytest
 
 from positronic import utils
 
+HOST_NAME = 'rig-host'
 OUTBOUND = '192.0.2.10'
 RESOLVED = '192.0.2.20'
+# A Debian host maps its own name to this loopback address.
+LOOPBACK_OF_HOST_NAME = '127.0.1.1'
 # How long a name lookup that never answers holds the caller here; a real one holds it 35 s on a macOS CI runner.
 UNANSWERED_LOOKUP_S = 5.0
 
@@ -42,7 +45,7 @@ def _host(monkeypatch: pytest.MonkeyPatch, *, outbound: str | None, lookup) -> N
             AF_INET=socket.AF_INET,
             SOCK_DGRAM=socket.SOCK_DGRAM,
             socket=lambda *_args: _UdpSocket(outbound),
-            gethostname=lambda: 'rig-host',
+            gethostname=lambda: HOST_NAME,
             gethostbyname=lookup,
         ),
     )
@@ -62,13 +65,18 @@ def test_the_host_ip_returns_at_once_while_name_resolution_does_not_answer(monke
     assert time.monotonic() - start < 1.0
 
 
+def _resolving_host_name_to(address: str):
+    """A name lookup that gives `address` for the host name and the loopback address for any other name."""
+    return lambda name: address if name == HOST_NAME else '127.0.0.1'
+
+
 def test_the_host_ip_is_the_resolved_address_of_the_host_name_when_no_outbound_route_exists(monkeypatch):
-    _host(monkeypatch, outbound=None, lookup={'rig-host': RESOLVED, 'localhost': '127.0.0.1'}.__getitem__)
+    _host(monkeypatch, outbound=None, lookup=_resolving_host_name_to(RESOLVED))
 
     assert utils.resolve_host_ip() == RESOLVED
 
 
 def test_the_host_ip_falls_back_to_the_first_loopback_address_when_nothing_else_is_found(monkeypatch):
-    _host(monkeypatch, outbound=None, lookup={'rig-host': '127.0.1.1', 'localhost': '127.0.0.1'}.__getitem__)
+    _host(monkeypatch, outbound=None, lookup=_resolving_host_name_to(LOOPBACK_OF_HOST_NAME))
 
-    assert utils.resolve_host_ip() == '127.0.1.1'
+    assert utils.resolve_host_ip() == LOOPBACK_OF_HOST_NAME
