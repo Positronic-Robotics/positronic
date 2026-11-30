@@ -9,7 +9,7 @@ current rates and the price of one credit.
 - Buy credits on your [account page](https://console.positronic.ro/account).
 - A coupon (also a voucher) is a code that adds credits to your personal organization. Redeem it on
   your account page, or with `positronic account redeem` ([Coupons](../client/README.md#coupons)).
-- To ask for welcome credits, write to hi@positronic.ro. Give your user id and what you plan to
+- To ask for welcome credits, write to hi@phail.ai. Give your user id and what you plan to
   evaluate.
 - Credits expire 12 months after the organization last got credits from a purchase, a coupon or a
   grant.
