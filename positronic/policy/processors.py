@@ -107,6 +107,34 @@ class HoldLatestCommands(Policy):
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'fps': 1e9 / self._period_ns}}
 
 
+class StampObservationAge(Policy):
+    """Add the age of the camera frames of each observation as ``OBS_AGE_SEC``, in seconds of the runtime clock.
+
+    The age goes from the hand-off of the oldest camera frame to the observation (``Runtime.observed_ns``). It is
+    ``None`` when the runtime does not know the capture time.
+    """
+
+    WIRE_NAME = 'stamp_observation_age'
+    WIRE_VERSION = 1
+
+    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
+        obs = yield
+        while True:
+            observed_ns = runtime.observed_ns
+            age_sec = None if observed_ns is None else (runtime.time_ns - observed_ns) / 1e9
+            try:
+                step = inner.send(OverlayMapping(obs, add={policy_keys.OBS_AGE_SEC: age_sec}))
+            except StopIteration as stop:
+                return stop.value
+            obs = yield step
+
+    def field_use(self, field: str) -> FieldUse:
+        return FieldUse.OTHER if field == policy_keys.OBS_AGE_SEC else FieldUse.FORWARDED
+
+    def to_spec(self) -> dict[str, Any]:
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
+
+
 class DurationEstimateRun(ABC):
     """One episode's inference-delay history and duration estimates."""
 

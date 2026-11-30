@@ -50,8 +50,9 @@ from positronic.policy.codecs import (
 )
 from positronic.policy.codecs.image import image_observation
 from positronic.policy.codecs.metadata import ACTION
-from positronic.policy.keys import END
-from positronic.policy.processors import EndOnField, HoldLatestCommands
+from positronic.policy.codecs.observation import SelectObservationFields
+from positronic.policy.keys import END, OBS_AGE_SEC
+from positronic.policy.processors import EndOnField, HoldLatestCommands, StampObservationAge
 from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_positive
 
@@ -279,6 +280,15 @@ class Badge:
 
 
 @dataclass(frozen=True)
+class HeadsetView:
+    """The image of the headset view, and the `time.monotonic_ns()` capture time of the oldest camera image in it, or
+    ``None`` for a view with no camera image."""
+
+    image: np.ndarray
+    captured_ns: int | None
+
+
+@dataclass(frozen=True)
 class ViewText:
     """The text of the headset view: the lines at its top, each plain text or a badge, and the smaller lines at its
     bottom."""
@@ -357,6 +367,8 @@ class TeleopService:
         self._connection_lost: set[str | None] = set()
         # The last camera images of the run, by name, in the order that the client sends them.
         self._images: dict[str, np.ndarray] = {}
+        # The `time.monotonic_ns()` capture time of each image in `_images`
+        self._captured_ns: dict[str, int] = {}
         # The `time.monotonic()` instant of the last image of each camera that the run sent. It holds over trials.
         self._seen: dict[str, float] = {}
         # The `time.monotonic()` instants of the last images of each camera, under `_feed_lock`.
@@ -521,6 +533,7 @@ class TeleopService:
         self._set_phase(Phase.IDLE, cause)
         self._events, self._connection_lost = [], set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
+        self._captured_ns = {}
         self._headset_camera, self._frames, self._resumable_until = None, 0, None
         self._end, self._heads_up_until = None, None
 
@@ -555,14 +568,17 @@ class TeleopService:
         with self._changed:
             return self._images[name]
 
-    def take_images(self, images: Mapping[str, np.ndarray]) -> None:
-        """Take camera images of the run, by camera name. Only a running trial takes them."""
-        now = time.monotonic()
-        # Atomic with the phase check: one entry of each of two dicts for each camera, and one count increment.
+    def take_images(self, images: Mapping[str, np.ndarray], age_sec: float | None) -> None:
+        """Take camera images of the run, by camera name, ``age_sec`` old when the run sent them. With ``None``, the
+        age of the images starts now. Only a running trial takes them."""
+        now, now_ns = time.monotonic(), time.monotonic_ns()
+        captured_ns = now_ns if age_sec is None else now_ns - round(age_sec * 1e9)
+        # Atomic with the phase check: one entry of each of three dicts for each camera, and one count increment.
         with self._changed:
             if self._phase is not Phase.RUNNING:
                 return
             self._images.update(images)
+            self._captured_ns.update(dict.fromkeys(images, captured_ns))
             self._seen.update(dict.fromkeys(images, now))
             if self._shown_camera() in images:
                 self._shown_image_count += 1
@@ -710,6 +726,8 @@ class TeleopService:
         connection_lost: frozenset[str | None]
         names: tuple[str, ...]
         images: Mapping[str, np.ndarray]
+        # The `time.monotonic_ns()` capture time of each image in `images`
+        captured_ns: Mapping[str, int]
 
     def view_text(self, task: bool = True) -> ViewText:
         """The text of the headset view in the state of the trial. A running trial shows its task only with ``task``."""
@@ -717,8 +735,8 @@ class TeleopService:
             snapshot = self._view_snapshot()
         return self._text_of(snapshot, task)
 
-    def view(self, camera: bool = True, task: bool = True) -> np.ndarray:
-        """The image for the headset: the camera image of a running trial, or black with no ``camera``, with
+    def view(self, camera: bool = True, task: bool = True) -> HeadsetView:
+        """The view for the headset: the camera image of a running trial, or black with no ``camera``, with
         `view_text` on it. With more than one camera, a column on the right shows the other cameras."""
         with self._locked():  # It copies the state that the view shows, with one image reference for each camera.
             snapshot = self._view_snapshot()
@@ -728,7 +746,10 @@ class TeleopService:
         image = snapshot.images.get(shown) if shows_images and shown is not None else None
         main = shown if shown in names else next(iter(names), None)
         others = [(name, snapshot.images.get(name) if shows_images else None) for name in names if name != main]
-        return self._view(image, text.lines, text.footer, others)
+        shown_names = (shown, *(name for name, _ in others)) if shows_images else ()
+        in_view = [name for name in shown_names if name is not None and name in snapshot.images]
+        captured_ns = min((snapshot.captured_ns[name] for name in in_view), default=None)
+        return HeadsetView(self._view(image, text.lines, text.footer, others), captured_ns)
 
     def _view_snapshot(self) -> _ViewSnapshot:
         """Hold the lock."""
@@ -738,7 +759,9 @@ class TeleopService:
         # The task and the state of the arms come with the first frame request.
         answered = self._frames > 0
         connection_lost = frozenset(self._connection_lost)
-        return self._ViewSnapshot(state, shown, answered, controls, connection_lost, names, dict(self._images))
+        return self._ViewSnapshot(
+            state, shown, answered, controls, connection_lost, names, dict(self._images), dict(self._captured_ns)
+        )
 
     def _control_lines(
         self, controls: Sequence[tuple[str | None, bool]], connection_lost: frozenset[str | None]
@@ -980,7 +1003,7 @@ class TeleopSession(Session):
             images = {name: decoder.decode(observation[name]) for name, decoder in self._decoders.items()}
         else:
             images = {name: observation[name] for name in self._cameras}
-        self._service.take_images(images)
+        self._service.take_images(images, observation[OBS_AGE_SEC])
         return [self._service.next_frame(observation)]
 
     def close(self) -> None:
@@ -1010,8 +1033,8 @@ class TeleopModel(Model):
 
     @classmethod
     def client_stack(cls, settings: SessionParams) -> dict[str, Any]:
-        """The client stack of a session: one frame for each call, the state of the arms at ``GRIPPER_SITE`` and the
-        images of the robot, the targets as commands, and the end of the trial."""
+        """The client stack of a session: one frame for each call, the state of the arms at ``GRIPPER_SITE``, the
+        images of the robot and their age, the targets as commands, and the end of the trial."""
         # TODO: A sim run that does not charge inference time holds its clock during each call, so a person cannot
         #  control it. Refuse such a run.
         if settings.video_bitrate is None:
@@ -1027,13 +1050,15 @@ class TeleopModel(Model):
             state[keys.arm_channel(EE_POSE, arm)] = {pose: 7}
             state[keys.arm_channel(GRIP, arm)] = {keys.arm_channel(keys.GRIP, arm): 1}
             poses += [pose, f'{command}{keys.POSE_SUFFIX}', command]
-        observation = StateObservationCodec(state, task_field=TASK) & (
-            image_observation({name: (name, VIEW_SIZE) for name in settings.cameras})
+        observation = (
+            StateObservationCodec(state, task_field=TASK)
+            & image_observation({name: (name, VIEW_SIZE) for name in settings.cameras})
+            & SelectObservationFields({OBS_AGE_SEC: OBS_AGE_SEC})
         )
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
         codec = frame | (observation & action & EndCommand()) | images
-        return Sequential(EndOnField(), HoldLatestCommands(fps), codec).to_spec()
+        return Sequential(EndOnField(), StampObservationAge(), HoldLatestCommands(fps), codec).to_spec()
 
     def prepare_session(self, params: dict[str, Any]) -> TeleopSession:
         if self._open:

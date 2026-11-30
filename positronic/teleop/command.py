@@ -19,6 +19,7 @@ from positronic_model_server.server_wire import ServedAddress, ServedHostPort
 import pimm
 import positronic.cfg.webxr
 from positronic import geom
+from positronic.drivers.webrtc import CAPTURE_TIMELINE
 from positronic.drivers.webxr import WebXR
 from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
@@ -65,7 +66,8 @@ class _Headset(pimm.ControlSystem):
 
     The bridge sends the view on a new image of the shown camera or a change that the page asks for, and else once each
     `REFRESH_PERIODS` view periods. It sends at most one view each view period, so a new image that comes sooner waits
-    for the next one, and the view then shows the newest image.
+    for the next one, and the view then shows the newest image. A view with camera images carries the capture time of
+    the oldest one on `CAPTURE_TIMELINE`.
     """
 
     # How often the bridge logs the camera feeds that reach the service.
@@ -133,7 +135,9 @@ class _Headset(pimm.ControlSystem):
             yield pimm.Sleep(min(self.POLL_SEC, next_slot - now) if next_slot > now else self.POLL_SEC)
 
     def _send_view(self) -> None:
-        self.view.emit(self._service.view(camera=not self._text_only, task=not self._task_hidden))
+        view = self._service.view(camera=not self._text_only, task=not self._task_hidden)
+        captured = None if view.captured_ns is None else pimm.Time(**{CAPTURE_TIMELINE: view.captured_ns})
+        self.view.emit(view.image, time=captured)
         state, cameras = self._service.state(), self._service.cameras()
         page_state = PageState(
             state.phase, state.control, cameras.names, cameras.live, cameras.shown, cameras.chosen, state.tracked

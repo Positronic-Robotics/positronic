@@ -72,6 +72,7 @@ from positronic.policy.processors import (
     Periodic,
     RequestTiming,
     RTCSchedule,
+    StampObservationAge,
     Trajectory,
     TrajectoryMerge,
     TrajectoryPlayer,
@@ -502,7 +503,8 @@ def test_schedule_retries_after_another_branch_releases_runtime_capacity(rtc):
         run.close()
 
 
-def test_end_on_field_returns_what_its_inner_run_returned(execution):
+@pytest.mark.parametrize('wrapper', [EndOnField(), StampObservationAge()])
+def test_a_wrapper_returns_what_its_inner_run_returned(execution, wrapper):
     runtime, _ = execution
 
     def inner():
@@ -511,10 +513,23 @@ def test_end_on_field_returns_what_its_inner_run_returned(execution):
 
     inner_run = inner()
     next(inner_run)
-    run = runtime.start(EndOnField(), inner_run)
+    run = runtime.start(wrapper, inner_run)
     with pytest.raises(StopIteration) as end:
         run.send({MOTOR: 1})
     assert end.value.value is PolicyEnd.COMPLETE
+
+
+def test_the_observation_age_runs_from_the_capture_of_the_oldest_frame_to_the_observation(periodic_execution):
+    runtime, now = periodic_execution
+    run = runtime.start(Sequential(StampObservationAge(), Echo()))
+    try:
+        now[0] = 50_000_000
+        assert dict(run.send({MOTOR: 1}).commands) == {MOTOR: 1, policy_keys.OBS_AGE_SEC: None}, 'no capture time'
+        runtime.start_tick(20_000_000)
+        now[0] = 80_000_000
+        assert run.send({MOTOR: 2}).commands[policy_keys.OBS_AGE_SEC] == pytest.approx(0.06)
+    finally:
+        run.close()
 
 
 class _FutureAnswer(Answer):
@@ -2590,6 +2605,7 @@ def test_wire_names_match_the_registered_components():
         'encode_images': EncodeImages([['camera']]),
         'encode_video': EncodeVideo([['camera']], bitrate=500_000, fps=30),
         'end_on_field': EndOnField(),
+        'stamp_observation_age': StampObservationAge(),
         'end_command': EndCommand(),
         'binarize_grip_training': BinarizeGripTraining(('grip',)),
         'binarize_grip_inference': BinarizeGripInference(),
