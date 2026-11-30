@@ -42,7 +42,44 @@ jobs:
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
         # A test that hangs fails and names itself, before the timeout-minutes of this job cancels the run.
-        run: uv run pytest --timeout=300
+        # The report lists the 30 slowest test phases of 30 s or more.
+        run: uv run pytest --timeout=300 --durations=30 --durations-min=30
+
+  # Temporary: time each host lookup that a test server makes, on each runner OS.
+  host-lookup-probe:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Time the host lookups
+        shell: python3 {0}
+        run: |
+          import http.server, socket, time
+
+          def timed(label, call):
+              start = time.monotonic()
+              try:
+                  result = call()
+              except OSError as error:
+                  result = f'OSError: {error}'
+              print(f'{time.monotonic() - start:8.3f} s  {label}: {result!r}')
+
+          def outbound_interface_address():
+              with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                  s.connect(('10.255.255.255', 1))
+                  return s.getsockname()[0]
+
+          timed('gethostname()', socket.gethostname)
+          timed('gethostbyname(gethostname())', lambda: socket.gethostbyname(socket.gethostname()))
+          timed('gethostbyname(localhost)', lambda: socket.gethostbyname('localhost'))
+          timed('UDP connect + getsockname', outbound_interface_address)
+          timed('getfqdn(127.0.0.1)', lambda: socket.getfqdn('127.0.0.1'))
+          timed('getfqdn()', socket.getfqdn)
+          timed('ThreadingHTTPServer(127.0.0.1, 0)', lambda: http.server.ThreadingHTTPServer(('127.0.0.1', 0), http.server.BaseHTTPRequestHandler).server_name)
+          timed('gethostbyname(gethostname()) again', lambda: socket.gethostbyname(socket.gethostname()))
 
   gstreamer:
     runs-on: ubuntu-latest
