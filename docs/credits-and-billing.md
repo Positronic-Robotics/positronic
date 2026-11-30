@@ -1,6 +1,6 @@
 # Credits and billing
 
-Credits pay for each evaluation. The [pricing page](https://console.positronic.ro/pricing) shows the
+Credits pay for each evaluation, except in an organization on invoice terms (`packaged`). The [pricing page](https://console.positronic.ro/pricing) shows the
 current rates and the price of one credit.
 
 ## Credits
