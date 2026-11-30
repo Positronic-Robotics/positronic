@@ -1,14 +1,12 @@
 """Shared devices and browser-world setup for attended inference tests."""
 
-import fcntl
 import os
 import random
 import socket
-import tempfile
 from collections.abc import Callable, Iterator
-from functools import cache, partial
+from functools import partial
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any
 
 import httpx
 
@@ -82,21 +80,13 @@ _XDIST_WORKER_ENV = 'PYTEST_XDIST_WORKER'
 _XDIST_WORKER_PREFIX = 'gw'
 
 
-@cache
-def _port_locks() -> TextIO:
-    """A file that each test process locks a byte of at the offset of each port that it takes, until it exits."""
-    return (Path(tempfile.gettempdir()) / 'positronic-test-ports.lock').open('a')
-
-
 def free_port() -> int:
-    """A free port in the block of this xdist worker. A concurrent test run does not take it while this process runs."""
     worker = os.environ.get(_XDIST_WORKER_ENV, '').removeprefix(_XDIST_WORKER_PREFIX)
     first = _FIRST_PORT + (int(worker) % _WORKER_BLOCKS if worker.isdigit() else 0) * _PORTS_PER_WORKER
     for port in random.sample(range(first, first + _PORTS_PER_WORKER), _PORTS_PER_WORKER):
         with socket.socket() as probe:
             try:
                 probe.bind(('127.0.0.1', port))
-                fcntl.lockf(_port_locks(), fcntl.LOCK_EX | fcntl.LOCK_NB, 1, port)
             except OSError:
                 continue
             return port
