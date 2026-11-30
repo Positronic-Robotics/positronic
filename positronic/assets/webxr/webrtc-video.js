@@ -1,7 +1,7 @@
 // The headset video over WebRTC: one peer connection to the service, which receives one video track into a <video>
 // element. The setup messages go over `signaling` (`SocketSignaling` of core.js). A data channel carries the timing of
 // the frames, so the page measures the age of each frame and the stalls, and reports them to the service, which logs
-// them (`positronic.drivers.webrtc`). The age of a frame runs from its age origin (`AGE_ORIGIN_TIMELINE`) to its show
+// them (`positronic.drivers.webrtc`)
 
 // The types of the setup messages, and the label of the timing channel
 const SIGNAL_TYPE = { offer: 'offer', answer: 'answer', candidate: 'candidate' };
@@ -28,8 +28,7 @@ export class WebRTCVideo {
     this.offerId = 0;
     this.framesDecoded = 0;
     this.lastDecodedAt = performance.now();
-    // The newest shown frame: when it showed, and its age origin, or null while the page does not know it. Both on the
-    // clock of `performance.now()`. It holds over a new connection, as the plane keeps the frame
+    // The newest shown frame (`FrameTiming`). It holds over a new connection, as the plane keeps the frame
     this.lastFrame = null;
     signaling.onopen = () => this.connect();
     signaling.onmessage = (message) => this.takeSignal(message);
@@ -131,10 +130,9 @@ const RTP_CYCLE = 2 ** 32;
 // The number of shown frames that must agree on the RTP offset before the page uses it
 const OFFSET_VOTES = 3;
 // The lead in votes of the RTP offset over each other offset. At a steady frame rate a shift by whole frames gets almost
-// as many votes, and then the page keeps the age unknown rather than wrong
+// as many votes
 const OFFSET_LEAD = 2;
-// The sent frames that the page keeps to find the RTP offset and the age of a shown frame: 3 s of frames at 30 frames
-// per second
+// The sent frames and the unsettled shown frames that the page keeps: 3 s at 30 frames per second
 const SENT_KEPT = 90;
 
 // The fields of a `FrameSent` and of a `VideoReport` of `positronic.drivers.webrtc`
@@ -152,12 +150,9 @@ const REPORT_FIELD = {
   codec: 'codec',
 };
 
-// The page end of the timing channel. An encoder age goes from the hand-over of a frame to the encoder to its show on
-// the page, and an age adds the age of the frame at the hand-over (`FrameSent`). The RTP timestamp of a frame is its
-// sent time plus an offset that only the sender knows, so each pair of a shown frame and a `FrameSent` votes for it.
-// The data channel and the video have no order between them, so a `FrameSent` can come before or after the show of its
-// frame. `onShown` takes the newest shown frame: `shownAt`, and `ageOriginAt` or null, on the clock of
-// `performance.now()`
+// The page end of the timing channel. An encoder age goes from the hand-over of a frame to the encoder to its show, and
+// an age adds the age of the frame at the hand-over (`FrameSent`). `onShown` takes the newest shown frame: `shownAt`,
+// and `ageOriginAt` or null, on the clock of `performance.now()`
 class FrameTiming {
   constructor(connection, channel, video, onShown) {
     this.connection = connection;
@@ -249,8 +244,8 @@ class FrameTiming {
     });
   }
 
-  // Each pair of a shown frame and a sent frame votes once, when the later of the two comes. The true offset is the
-  // same for each frame
+  // The RTP timestamp of a frame is its sent time plus an offset that only the sender knows. Each pair of a shown frame
+  // and a sent frame votes once, when the later of the two comes, as the channel and the video have no order
   vote(rtps, sent) {
     if (this.rtpOffset !== null) return;
     for (const rtp of rtps) {

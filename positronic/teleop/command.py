@@ -66,8 +66,7 @@ class _Headset(pimm.ControlSystem):
 
     The bridge sends the view on a new image of the shown camera or a change that the page asks for, and else once each
     `REFRESH_PERIODS` view periods. It sends at most one view each view period, so a new image that comes sooner waits
-    for the next one, and the view then shows the newest image. A view with camera images carries the age origin of the
-    oldest one on `AGE_ORIGIN_TIMELINE`.
+    for the next one, and the view then shows the newest image.
     """
 
     # How often the bridge logs the camera feeds that reach the service.

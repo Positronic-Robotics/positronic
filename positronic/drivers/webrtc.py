@@ -32,9 +32,8 @@ logger = logging.getLogger(__name__)
 
 # The label of the data channel that the page opens for the timing of the frames.
 TIMING_CHANNEL = 'timing'
-# The timeline of a frame message that holds its age origin, in `time.monotonic_ns()` of this process: the time from
-# which its age counts, such as the hand-off of its camera image. The age of a frame with no such time starts when the
-# track gives it to the encoder.
+# The timeline of a frame message that holds the time from which its age counts, in `time.monotonic_ns()` of this
+# process. The age of a frame with none starts when the track gives it to the encoder.
 AGE_ORIGIN_TIMELINE = 'view.age_origin'
 
 # The largest video payload of an RTP packet. With the RTP and SRTP headers, the packet fits a UDP datagram that a path
@@ -99,9 +98,9 @@ class FrameSent(BaseModel):
 
 class VideoReport(BaseModel):
     """What the page measured on the video track in ``seconds``: the number of frames that it showed, the age of each
-    frame whose age it knows, and the gap of each stall. An age in ``ages_ms`` goes from the age origin of the frame
-    (``FrameSent``) to the time the page showed it. An age in ``encoder_ages_ms`` starts when the track gave the frame
-    to the encoder. ``packets_lost``, ``nacks`` and ``plis`` count from the connection start.
+    frame whose age it knows, and the gap of each stall. An age runs to the show of the frame: in ``ages_ms`` from its
+    age origin (``FrameSent``), in ``encoder_ages_ms`` from its hand-over to the encoder. ``packets_lost``, ``nacks``
+    and ``plis`` count from the connection start.
     """
 
     seconds: float

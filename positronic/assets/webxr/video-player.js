@@ -34,8 +34,7 @@ export function ageText(age) {
   return { text: `Video ${Math.round(age.ageMs)} ms`, colour };
 }
 
-// The age of the video on a line above the top right corner of the plane. The page draws it, so it counts on while the
-// video is frozen
+// The age of the video on a line above the top right corner of the plane
 class AgeLine {
   constructor() {
     this.canvas = document.createElement('canvas');
