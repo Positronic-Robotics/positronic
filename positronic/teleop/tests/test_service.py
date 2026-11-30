@@ -2374,17 +2374,20 @@ def test_the_headset_page_takes_the_stream_off_its_video_before_it_closes_the_co
 
 # The offset of the RTP timestamps of the frames in the test from their sent times
 RTP_OFFSET = 123_456
+# The sent times of 6 frames at 30 frames per second, in RTP ticks, as a track stamps them: the gaps vary by some ticks
+JITTERED_TICKS = [0, 3037, 6011, 9052, 11_989, 15_023]
 
 
-def _ages_of_shown_frames(sent_first: bool) -> list[float | None]:
-    """The age in ms that the headset page gives the newest shown frame after each of 5 frames, or ``None`` while it
-    does not know it. Each frame has an age of 100 ms at the hand-over to the encoder and shows 50 ms after it. Its
-    ``FrameSent`` comes before the show of the frame when ``sent_first``, and after it else."""
+def _ages_of_shown_frames(ticks: list[int], sent_first: bool, dropped: int = 0) -> list[float | None]:
+    """The age in ms that the headset page gives the newest shown frame after each shown frame, or ``None`` while it
+    does not know it. A frame is sent at each of ``ticks``, and the first ``dropped`` frames do not show. Each frame has
+    an age of 100 ms at the hand-over to the encoder and shows 50 ms after it. Its ``FrameSent`` comes before the show
+    of the frame when ``sent_first``, and after it else."""
     frames = []
-    for index in range(5):
-        ticks = 3000 * index
-        shown = {'presentationTime': ticks / 90 + 50.0, 'rtpTimestamp': ticks + RTP_OFFSET}
-        frames.append({'sent': webrtc.FrameSent(frame=ticks, age_ms=100.0).model_dump(), 'shown': shown})
+    for index, sent_ticks in enumerate(ticks):
+        shown = {'presentationTime': sent_ticks / 90 + 50.0, 'rtpTimestamp': sent_ticks + RTP_OFFSET}
+        sent = webrtc.FrameSent(frame=sent_ticks, age_ms=100.0).model_dump()
+        frames.append({'sent': sent, 'shown': shown if index >= dropped else None})
     script = """
     const { WebRTCVideo } = await import(process.argv[1]);
     let input = '';
@@ -2406,12 +2409,17 @@ def _ages_of_shown_frames(sent_first: bool) -> list[float | None]:
     const [pongField, serviceField] = pongFields;
     const now = performance.now();
     receive({ [pongField]: now, [serviceField]: now });
-    const ages = frames.map(({ sent, shown }) => {
+    const ages = [];
+    for (const { sent, shown } of frames) {
+      if (shown === null) {
+        receive(sent);
+        continue;
+      }
       const show = () => onFrame(shown.presentationTime, shown);
       if (sentFirst) { receive(sent); show(); } else { show(); receive(sent); }
       const { shownAt, ageOriginAt } = rtc.lastFrame;
-      return ageOriginAt === null ? null : shownAt - ageOriginAt;
-    });
+      ages.push(ageOriginAt === null ? null : shownAt - ageOriginAt);
+    }
     rtc.close();
     console.log(JSON.stringify(ages));
     """
@@ -2421,11 +2429,22 @@ def _ages_of_shown_frames(sent_first: bool) -> list[float | None]:
 
 @needs_node
 @pytest.mark.parametrize('sent_first', [True, False], ids=['timing first', 'timing late'])
-def test_the_headset_page_gives_a_shown_frame_its_age_whether_its_timing_comes_before_or_after_the_show(sent_first):
-    ages = _ages_of_shown_frames(sent_first)
+@pytest.mark.parametrize('dropped', [0, 1], ids=['all shown', 'first dropped'])
+def test_the_headset_page_gives_a_shown_frame_its_age_whether_its_timing_comes_before_or_after_the_show(
+    sent_first, dropped
+):
+    ages = _ages_of_shown_frames(JITTERED_TICKS, sent_first, dropped)
     # The page finds the RTP offset from 3 frames
     assert ages[:2] == [None, None]
-    assert ages[2:] == pytest.approx([150.0] * 3, abs=1.0)
+    assert ages[2:] == pytest.approx([150.0] * (len(ages) - 2), abs=1.0)
+
+
+@needs_node
+@pytest.mark.parametrize('sent_first', [True, False], ids=['timing first', 'timing late'])
+def test_the_headset_page_gives_no_age_when_a_steady_frame_rate_leaves_the_rtp_offset_in_doubt(sent_first):
+    # With equal gaps, a shift by one frame matches as many frames as the true offset once the first frame drops
+    ages = _ages_of_shown_frames([3000 * index for index in range(8)], sent_first, dropped=1)
+    assert ages == [None] * 7
 
 
 def test_the_teleop_command_refuses_a_stale_limit_of_the_headset_above_its_silence_limit():
