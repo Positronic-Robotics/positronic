@@ -607,7 +607,7 @@ class _Arm(DriverRun[command.CommandType]):
             obs = self.vendor.get_observations()
         if self._loop_stopped():
             raise ChainFault(_LOOP_STOPPED)
-        self._measured_joints = obs[_JOINT_POS]
+        self._measured_joints = np.array(obs[_JOINT_POS], dtype=np.float64)  # the vendor can reuse its buffer
         return obs
 
     def _loop_stopped(self) -> bool:
