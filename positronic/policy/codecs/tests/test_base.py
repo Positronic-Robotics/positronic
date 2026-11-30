@@ -166,6 +166,17 @@ def test_parallel_decoders_require_exactly_equal_targets_for_the_same_arm(action
             codec.decode({'left': vector, 'right': different})
 
 
+def test_parallel_pose_decoders_require_the_same_quaternion_representation():
+    left = AbsolutePositionAction() | PackFields(decode_layout={ACTION: ['left']})
+    right = AbsolutePositionAction() | PackFields(decode_layout={ACTION: ['right']})
+    pose = np.array([0.1, 0.2, 0.3, 1, 0, 0, 0, 0.5])
+    opposite_sign = pose.copy()
+    opposite_sign[3:7] *= -1
+    for codec in (left & right, right & left):
+        with pytest.raises(ValueError, match=obs_keys.ROBOT_COMMAND):
+            codec.decode({'left': pose, 'right': opposite_sign})
+
+
 @pytest.mark.parametrize('serialized', [False, True])
 def test_parallel_codec_merges_packed_fields_from_a_model_reply(serialized):
     codec = PackFields(decode_layout={'joints': [0, 'joints']}, squeeze_dims=1) & PackFields(decode_layout={})

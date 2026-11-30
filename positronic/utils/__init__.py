@@ -118,7 +118,7 @@ def _equal_leaves(left: Any, right: Any) -> bool:
     if isinstance(left, geom.Transform3D):
         return _equal_leaves(left.translation, right.translation) and _equal_leaves(left.rotation, right.rotation)
     if isinstance(left, geom.Rotation):
-        return np.array_equal(left.as_quat, right.as_quat) or np.array_equal(left.as_quat, -right.as_quat)
+        return np.array_equal(left.as_quat, right.as_quat)
     return left == right
 
 
