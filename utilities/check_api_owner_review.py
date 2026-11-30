@@ -318,6 +318,10 @@ def dataclass_names(index: Index, module_name: str) -> list[str]:
     return [qualname for qualname, node in classes if '.' not in qualname and is_dataclass(node)]
 
 
+def class_header(node: ast.ClassDef) -> list[str]:
+    return [ast.dump(part) for part in (*node.decorator_list, *node.bases, *node.keywords)]
+
+
 def class_changes(base: Index, head: Index, cls: ClassRef) -> Iterator[str]:
     if (old := base.find(cls)) is None:
         sys.exit(f'The config names `{cls}`, which the base revision does not define')
@@ -325,9 +329,9 @@ def class_changes(base: Index, head: Index, cls: ClassRef) -> Iterator[str]:
         yield f'`{cls.qualname}` is removed or moved'
         return
     (_, old_class), (_, new_class) = old, new
-    # A decorator such as `@dataclass(frozen=True)` generates part of the API.
-    if list(map(ast.dump, old_class.decorator_list)) != list(map(ast.dump, new_class.decorator_list)):
-        yield f'The decorators of `{cls.qualname}` have changed'
+    # A decorator such as `@dataclass(frozen=True)` and a base such as `ABC` shape the API too.
+    if class_header(old_class) != class_header(new_class):
+        yield f'The decorators or bases of `{cls.qualname}` have changed'
     (old_methods, old_fields), (new_methods, new_fields) = members(old_class), members(new_class)
     yield from method_changes(cls.qualname, old_methods, new_methods)
     yield from field_changes(cls.qualname, old_fields, new_fields)

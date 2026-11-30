@@ -28,6 +28,6 @@ jobs:
             echo "No API owner review run for $HEAD_SHA"
             exit 0
           fi
-          # A run that is in progress cannot start again. Wait for it to finish.
-          gh run watch "$run_id" > /dev/null || true
+          # A run that is in progress cannot start again. Wait for it to finish; a finished run returns at once.
+          gh run watch "$run_id" > /dev/null
           gh run rerun "$run_id"

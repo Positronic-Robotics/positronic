@@ -219,12 +219,19 @@ def test_a_field_change_on_a_dataclass_of_a_guarded_module_is_found(every_datacl
 
 def test_a_class_that_stops_being_a_dataclass_is_found(every_dataclass_config):
     source = BASE_SOURCES['pkg/eval.py'].replace(b'@dataclass\n', b'')
-    assert changes(every_dataclass_config, {'pkg/eval.py': source}) == ['The decorators of `Eval` have changed']
+    assert changes(every_dataclass_config, {'pkg/eval.py': source}) == [
+        'The decorators or bases of `Eval` have changed'
+    ]
 
 
 def test_a_changed_dataclass_decorator_on_a_guarded_class_is_found(config):
     source = BASE_SOURCES['pkg/eval.py'].replace(b'@dataclass\n', b'@dataclass(frozen=True)\n')
-    assert changes(config, {'pkg/eval.py': source}) == ['The decorators of `Eval` have changed']
+    assert changes(config, {'pkg/eval.py': source}) == ['The decorators or bases of `Eval` have changed']
+
+
+def test_a_changed_base_of_a_guarded_class_is_found(config):
+    source = BASE_SOURCES['pkg/base.py'].replace(b'Processor(Generic[T])', b'Processor(Generic[T], metaclass=ABCMeta)')
+    assert changes(config, {'pkg/base.py': source}) == ['The decorators or bases of `Processor` have changed']
 
 
 def test_a_changed_default_or_order_of_dataclass_fields_is_found(config):
