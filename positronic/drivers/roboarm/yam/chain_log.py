@@ -9,6 +9,7 @@ that is allocated once. One thread of this module formats and writes each line.
 
 import enum
 import functools
+import heapq
 import itertools
 import logging
 import math
@@ -139,23 +140,33 @@ class _CanLoop(Protocol):
 
 
 class _Reporter:
-    """One thread that runs the log calls of every chain, so that no control loop formats or writes a line."""
+    """One thread that runs the log calls of every chain, so that no control loop formats or writes a line. The calls
+    run in the order of their monotonic times."""
 
     def __init__(self) -> None:
-        self._calls: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self._calls: queue.SimpleQueue[tuple[float, Callable[[], None]]] = queue.SimpleQueue()
         threading.Thread(target=self._run, name='yam-chain-log', daemon=True).start()
 
-    def submit(self, call: Callable[[], None]) -> None:
-        self._calls.put(call)
+    def submit(self, call: Callable[[], None], at: float | None = None) -> None:
+        """Run ``call`` at the monotonic time ``at``, or now."""
+        self._calls.put((time.monotonic() if at is None else at, call))
 
     def _run(self) -> None:
+        due: list[tuple[float, int, Callable[[], None]]] = []  # a heap; the count keeps the submit order of one time
+        order = itertools.count()
         while True:
-            call = self._calls.get()
-            # rules-allow: swallowed-error — one failed line must not stop the lines of every chain after it
             try:
-                call()
-            except Exception:
-                logger.exception('A line of the YAM CAN chain log failed')
+                at, call = self._calls.get(timeout=max(0.0, due[0][0] - time.monotonic()) if due else None)
+                heapq.heappush(due, (at, next(order), call))
+            except queue.Empty:
+                pass  # the first due call is due
+            while due and due[0][0] <= time.monotonic():
+                _, _, call = heapq.heappop(due)
+                # rules-allow: swallowed-error — one failed line must not stop the lines of every chain after it
+                try:
+                    call()
+                except Exception:
+                    logger.exception('A line of the YAM CAN chain log failed')
 
 
 @functools.cache
@@ -256,41 +267,44 @@ def _answers_text(statuses: list[int | None]) -> str:
 
 
 class _ErrorFrames:
-    """The log of the error frames that one CAN interface receives, at most one line per ``_ERROR_FRAME_PERIOD_S``.
-    A line counts the frames that came since the line before it."""
+    """The log of the error frames that one CAN interface receives. The first frame of each ``_ERROR_FRAME_PERIOD_S``
+    gets a line of its own. At the end of the period one line counts the frames that came after it."""
 
     def __init__(self, channel: str, reporter: _Reporter):
         self._channel = channel
         self._reporter = reporter
         self._quiet_until = -math.inf
-        self._unlogged = 0
-        self._unlogged_classes = 0
+        self._held: queue.SimpleQueue[int] = queue.SimpleQueue()  # the error classes of the frames with no line
         self.count = 0  # the frames taken
 
     def take(self, frame: _Frame, now: float) -> None:
         self.count += 1
         if now < self._quiet_until:
-            self._unlogged += 1
-            self._unlogged_classes |= frame.arbitration_id
+            self._held.put(frame.arbitration_id)
             return
         self._quiet_until = now + _ERROR_FRAME_PERIOD_S
-        line = functools.partial(
-            _log_error_frame,
-            self._channel,
-            frame.arbitration_id,
-            bytes(frame.data),
-            self._unlogged,
-            self._unlogged_classes,
+        self._reporter.submit(
+            functools.partial(_log_error_frame, self._channel, frame.arbitration_id, bytes(frame.data)), at=now
         )
-        self._unlogged = self._unlogged_classes = 0
-        self._reporter.submit(line)
+        self._reporter.submit(self._log_held, at=self._quiet_until)
+
+    def _log_held(self) -> None:
+        held, classes = 0, 0
+        while not self._held.empty():
+            classes |= self._held.get()
+            held += 1
+        if held:
+            logger.warning(
+                f'CAN error frames on {self._channel}: {held} more since the line before: '
+                f'{_flag_text(CanErrorClass(classes))}'
+            )
 
 
 def _flag_text(flag: enum.IntFlag) -> str:
     return flag.name or f'{int(flag):#x}'
 
 
-def _log_error_frame(channel: str, classes: int, data: bytes, unlogged: int, unlogged_classes: int) -> None:
+def _log_error_frame(channel: str, classes: int, data: bytes) -> None:
     error = CanErrorClass(classes)
     parts = [f'CAN error frame on {channel}: {_flag_text(error)}']
     if CanErrorClass.CONTROLLER in error and len(data) > 1:
@@ -298,8 +312,6 @@ def _log_error_frame(channel: str, classes: int, data: bytes, unlogged: int, unl
     if CanErrorClass.ERROR_COUNTERS in error and len(data) > 7:
         parts.append(f'TX errors {data[6]}, RX errors {data[7]}')
     parts.append(f'data {data.hex(" ")}')
-    if unlogged:
-        parts.append(f'{unlogged} more since the line before: {_flag_text(CanErrorClass(unlogged_classes))}')
     logger.warning('; '.join(parts))
 
 

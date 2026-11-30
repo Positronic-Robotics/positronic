@@ -2864,16 +2864,17 @@ def _chain_log_lines(caplog) -> list[str]:
 
 
 class FakeReporter:
-    """Stands for the log thread of ``chain_log``: it keeps each call, and ``run`` makes them in order."""
+    """Stands for the log thread of ``chain_log``: it keeps each call, and ``run`` makes them in the order of their
+    times, with no wait."""
 
     def __init__(self):
         self.calls = []
 
-    def submit(self, call):
-        self.calls.append(call)
+    def submit(self, call, at=None):
+        self.calls.append((time.monotonic() if at is None else at, len(self.calls), call))
 
     def run(self):
-        for call in self.calls:
+        for _, _, call in sorted(self.calls, key=lambda timed: timed[:2]):
             call()
         self.calls.clear()
 
@@ -3069,7 +3070,26 @@ def test_error_frames_log_one_line_per_period_and_count_the_frames_between(repor
     reporter.run()
     assert _chain_log_lines(caplog) == [
         NO_ACK_LINE,
-        f'{NO_ACK_LINE}; 2 more since the line before: CONTROLLER|NO_ACK|BUS_OFF|ERROR_COUNTERS',
+        'CAN error frames on can_arm: 2 more since the line before: CONTROLLER|NO_ACK|BUS_OFF|ERROR_COUNTERS',
+        NO_ACK_LINE,
+    ]
+
+
+def test_an_error_frame_in_the_quiet_period_is_logged_when_no_frame_comes_after_it(reporter, caplog, monkeypatch):
+    """A bus that stops after its last error frame sends no frame that could carry the count of the held ones."""
+    interface = FakeChainInterface()
+    chain_log.log_error_frames(interface, 'can_arm')
+    clock = [0.0]
+    with monkeypatch.context() as patched:
+        patched.setattr('time.monotonic', lambda: clock[0])
+        for at, frame in ((0.0, _error_frame(*NO_ACK_FRAME)), (0.3, _error_frame(0x040, [0] * 8))):
+            clock[0] = at
+            interface.frames.append(frame)
+            interface._receive_message(None, 0.009, True)
+    reporter.run()
+    assert _chain_log_lines(caplog) == [
+        NO_ACK_LINE,
+        'CAN error frames on can_arm: 1 more since the line before: BUS_OFF',
     ]
 
 
@@ -3109,6 +3129,21 @@ def test_a_chain_of_another_shape_logs_a_warning_and_keeps_its_methods(reporter,
         'SimpleNamespace lacks a member of _CanLoop, so its faults log no snapshot',
         'object lacks a member of _CanInterface, so can_arm logs no error frame',
     ]
+
+
+def test_the_log_thread_runs_a_call_at_its_time_with_no_call_after_it():
+    reporter = chain_log._Reporter()
+    ran_at = []
+    ran = threading.Event()
+
+    def call():
+        ran_at.append(time.monotonic())
+        ran.set()
+
+    at = time.monotonic() + 0.05
+    reporter.submit(call, at=at)
+    assert ran.wait(5.0)
+    assert ran_at[0] >= at
 
 
 def test_the_log_thread_writes_the_lines_after_a_line_that_fails(caplog):
