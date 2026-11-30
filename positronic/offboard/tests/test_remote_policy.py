@@ -1103,7 +1103,7 @@ class UsageModel(FixedModel):
 def _run_two_calls(policy: RemotePolicy) -> Executor:
     """Run one episode of ``policy`` through two calls to the server, and return its runtime."""
     now = [0]
-    runtime = Executor(lambda: now[0], simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
     run = runtime.start(policy)
     try:
         for now[0] in (0, 200_000_000):
