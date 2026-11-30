@@ -2287,16 +2287,12 @@ _CORE_JS_STAND_INS = """
 """
 
 
-def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | None]:
-    """The press counts that the headset page sends for a right controller in each of ``frames``, or ``None`` for a
-    frame that sends no controller. Each frame gives the state of each button, and ``'pose'``, ``'no_grip_pose'`` (the
-    controller has no pose) or ``'no_viewer_pose'`` (the headset has no pose, so the page draws no frame).
-
-    The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
-    page hooks are those of the headset page."""
-    script = (
-        _CORE_JS_STAND_INS
-        + """
+# A fake browser for ``startXRApp`` of ``core.js``: a fake XR session (``session``) with a fake reference space
+# (``refSpace``), a fake WebSocket that keeps each message in ``sent``, and the button of the page as
+# ``globalThis.xrButton``
+_FAKE_XR = (
+    _CORE_JS_STAND_INS
+    + """
     const sent = [];
     globalThis.WebSocket = class {
       static OPEN = 1;
@@ -2324,16 +2320,30 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
       },
     };
     let nextFrame = null;
+    const refSpace = { listeners: {}, addEventListener(type, listener) { this.listeners[type] = listener; } };
     const session = {
       inputSources: [],
       renderState: { baseLayer: { getViewport: () => ({ x: 0, y: 0, width: 1, height: 1 }) } },
       addEventListener() {},
-      requestReferenceSpace: async () => ({}),
+      requestReferenceSpace: async () => refSpace,
       requestAnimationFrame: callback => { nextFrame = callback; },
     };
     const xr = { isSessionSupported: async () => true, requestSession: async () => session };
     Object.defineProperty(globalThis, 'navigator', { value: { xr }, configurable: true });
+"""
+)
 
+
+def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | None]:
+    """The press counts that the headset page sends for a right controller in each of ``frames``, or ``None`` for a
+    frame that sends no controller. Each frame gives the state of each button, and ``'pose'``, ``'no_grip_pose'`` (the
+    controller has no pose) or ``'no_viewer_pose'`` (the headset has no pose, so the page draws no frame).
+
+    The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
+    page hooks are those of the headset page."""
+    script = (
+        _FAKE_XR
+        + """
     const { controllerSample, startXRApp } = await import(coreUrl);
     const { PressCounter, controllerInFrame, countPresses } = await import(new URL('press-count.js', coreUrl));
     const counters = { left: new PressCounter(), right: new PressCounter() };
@@ -2473,6 +2483,31 @@ def test_a_paired_headset_page_keeps_its_key_when_another_page_stores_a_key():
     assert _keys_of_the_headset_page([_PageEvent.STORE]) == {'ws': ['old'], 'input': 'old', 'stored': 'new'}
 
 
+def _new_origins_at_start_and_reset() -> list[int]:
+    """The number of calls of the ``onNewOrigin`` hook of ``startXRApp`` when the XR session starts, and after its
+    reference space resets."""
+    script = (
+        _FAKE_XR
+        + """
+    const { startXRApp } = await import(coreUrl);
+    let origins = 0;
+    startXRApp({ onNewOrigin: () => { origins += 1; } });
+    await globalThis.xrButton.onRequestSession();
+    await new Promise(resolve => setTimeout(resolve));
+    const read = [origins];
+    refSpace.listeners.reset();
+    read.push(origins);
+    console.log(JSON.stringify(read));
+    """
+    )
+    return _run_page_module('core.js', script, [])
+
+
+@needs_node
+def test_the_headset_page_gets_a_new_origin_at_the_start_of_the_session_and_at_a_reset_of_the_reference_space():
+    assert _new_origins_at_start_and_reset() == [1, 2]
+
+
 def _video_streams_at_each_close() -> list[str | None]:
     """The stream that the video element of the headset page holds when the page closes each of its video connections.
     The page gets the track of its first connection and then connects again, as it does when the video is lost."""
@@ -2504,6 +2539,99 @@ def test_the_headset_page_takes_the_stream_off_its_video_before_it_closes_the_co
     # The ended track of a closed connection gives the video one black frame, and the plane shows it until the next
     # connection sends a frame. With no stream, the plane keeps the last frame.
     assert _video_streams_at_each_close() == [None, None]
+
+
+def _panel_after_each(steps: list[dict]) -> list[dict]:
+    """The place and the size of the video panel of the headset page after each of ``steps``. A step is ``{'head':
+    <viewer pose>}`` for a frame, ``{'recenter': True}`` for a recenter, or ``{'video': [width, height]}`` for a video
+    of a new size."""
+    script = """
+    const { WebXRVideoPlayer } = await import(process.argv[1]);
+    // The player logs its steps; the output is only the panels
+    const print = console.log;
+    console.log = () => {};
+    const vector = () => ({ x: 0, y: 0, z: 0, set(x, y, z) { Object.assign(this, { x, y, z }); } });
+    const turn = () => ({ x: 0, y: 0, z: 0, w: 1, set(x, y, z, w) { Object.assign(this, { x, y, z, w }); } });
+    class Object3D {
+      position = vector(); quaternion = turn(); scale = vector(); visible = true;
+      constructor(geometry) { this.geometry = geometry; }
+      add() {}
+    }
+    class Part { constructor(parameters) { Object.assign(this, parameters); } dispose() {} }
+    globalThis.THREE = {
+      VideoTexture: Part, ShaderMaterial: Part, PlaneGeometry: Part, Mesh: Object3D, Group: Object3D,
+    };
+    const listeners = {};
+    const video = { videoWidth: 0, videoHeight: 0, addEventListener(type, listener) { listeners[type] = listener; } };
+    globalThis.document = { createElement: () => video };
+    globalThis.RTCRtpReceiver = {};
+    const player = new WebXRVideoPlayer();
+    await player.init({ add() {}, remove() {} }, { isOpen: false, send() {} });
+
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const panels = JSON.parse(input).map(step => {
+      if (step.head) player.update(step.head);
+      if (step.recenter) player.recenter();
+      if (step.video) {
+        [video.videoWidth, video.videoHeight] = step.video;
+        listeners.resize();
+      }
+      const { position: p, quaternion: q } = player.videoGroup;
+      const { x: width, y: height } = player.videoPlane.scale;
+      return { position: [p.x, p.y, p.z], orientation: [q.x, q.y, q.z, q.w], width, height };
+    });
+    player.dispose();
+    print(JSON.stringify(panels));
+    """
+    return _run_page_module('video-player.js', script, steps)
+
+
+def _head(position: tuple[float, float, float], yaw: float = 0.0, pitch: float = 0.0) -> dict:
+    """A viewer pose at ``position``, turned by ``yaw`` degrees to the left and then by ``pitch`` degrees up. With no
+    turn it looks along minus z."""
+    turn = geom.Rotation.from_rotvec(np.array([0, np.radians(yaw), 0]))
+    rotation = turn * geom.Rotation.from_rotvec(np.array([np.radians(pitch), 0, 0]))
+    x, y, z, w = rotation.as_quat_xyzw
+    return {'position': dict(zip('xyz', position, strict=True)), 'orientation': {'x': x, 'y': y, 'z': z, 'w': w}}
+
+
+def _in_front(position: tuple[float, float, float], yaw: float) -> dict:
+    """The place of an upright panel 2 m in front of a head at ``position`` that looks ``yaw`` degrees to the left."""
+    yaw = np.radians(yaw)
+    x, y, z = position
+    return {
+        'position': pytest.approx([x - 2 * np.sin(yaw), y, z - 2 * np.cos(yaw)], abs=1e-9),
+        'orientation': pytest.approx([0, np.sin(yaw / 2), 0, np.cos(yaw / 2)], abs=1e-9),
+    }
+
+
+def _place(panel: dict) -> dict:
+    return {'position': panel['position'], 'orientation': panel['orientation']}
+
+
+@needs_node
+def test_the_headset_panel_keeps_its_place_in_the_room_while_the_head_moves():
+    panels = _panel_after_each([{'head': _head((0, 1.6, 0))}, {'head': _head((0.3, 1.5, 0.2), yaw=70, pitch=-20)}])
+    assert [_place(panel) for panel in panels] == [_in_front((0, 1.6, 0), 0)] * 2
+
+
+@needs_node
+@pytest.mark.parametrize(('yaw', 'pitch'), [(90, -30), (-135, 0), (30, -90), (30, 90)])
+def test_a_recenter_puts_the_headset_panel_upright_in_front_of_the_head(yaw, pitch):
+    head = (1.0, 1.2, 0.5)
+    steps = [{'head': _head((0, 1.6, 0))}, {'recenter': True}, {'head': _head(head, yaw=yaw, pitch=pitch)}]
+    assert _place(_panel_after_each(steps)[-1]) == _in_front(head, yaw)
+
+
+@needs_node
+@pytest.mark.parametrize('video', [[640, 480], [960, 480]])
+def test_the_headset_panel_is_50_degrees_wide_with_the_aspect_of_the_video(video):
+    head = (0, 1.6, 0)
+    [_, panel] = _panel_after_each([{'head': _head(head)}, {'video': video}])
+    distance = np.linalg.norm(np.subtract(panel['position'], head))
+    assert np.degrees(2 * np.arctan(panel['width'] / 2 / distance)) == pytest.approx(50)
+    assert panel['width'] / panel['height'] == pytest.approx(video[0] / video[1])
 
 
 def test_the_teleop_command_refuses_a_stale_limit_of_the_headset_above_its_silence_limit():
