@@ -95,8 +95,8 @@ def free_port() -> int:
     for port in random.sample(range(first, first + _PORTS_PER_WORKER), _PORTS_PER_WORKER):
         with socket.socket() as probe:
             try:
-                fcntl.lockf(_port_locks(), fcntl.LOCK_EX | fcntl.LOCK_NB, 1, port)
                 probe.bind(('127.0.0.1', port))
+                fcntl.lockf(_port_locks(), fcntl.LOCK_EX | fcntl.LOCK_NB, 1, port)
             except OSError:
                 continue
             return port
