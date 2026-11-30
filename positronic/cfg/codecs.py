@@ -142,11 +142,11 @@ def absolute_joints_action(tgt_joints_key: str, tgt_grip_key: str, num_joints: i
     return AbsoluteJointsAction(tgt_joints_key, tgt_grip_key, num_joints=num_joints)
 
 
-@cfn.config(num_joints=7)
-def joint_delta_action(num_joints: int):
+@cfn.config(num_joints=7, channel_suffix=None)
+def joint_delta_action(num_joints: int, channel_suffix: str | None):
     from positronic.policy.codecs.action import JointDeltaAction
 
-    return JointDeltaAction(num_joints=num_joints)
+    return JointDeltaAction(num_joints=num_joints, channel_suffix=channel_suffix)
 
 
 @cfn.config()

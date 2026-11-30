@@ -148,9 +148,11 @@ Decoding runs right-to-left: unpack fields, split timesteps, then construct comm
 
 ### Actions
 
-Both absolute action codecs take an optional `channel_suffix` for the action, command and grip fields. For example,
+The absolute and delta action codecs take an optional `channel_suffix` for the default action, command and grip fields. For example,
 `AbsolutePositionAction(channel_suffix='left') & AbsolutePositionAction(channel_suffix='right')` reads `action.left` and
-`action.right`. Each codec emits commands only when its action field is present.
+`action.right`. Each named codec emits commands only when its model fields are present.
+`CartesianDeltaAction(action_key=...)` and `JointPositionAction(joints_key=..., grip_key=...)` use the supplied
+model field names verbatim. The suffix selects their robot command and grip channels.
 
 Each action codec that builds commands from model values also takes `commands_path`. It then encodes the commands at
 that path back into model values, such as an RTC prefix.

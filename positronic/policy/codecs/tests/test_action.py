@@ -511,17 +511,21 @@ def test_channel_suffix_names_the_action_command_and_grip(action):
     assert commands.keys() == {'robot_command.hand.index', 'target_grip.hand.index'}
 
 
-@pytest.mark.parametrize('action', [AbsolutePositionAction, AbsoluteJointsAction])
+@pytest.mark.parametrize(
+    ('action', 'args', 'prediction'), VECTOR_ACTION_CODECS, ids=lambda v: getattr(v, 'WIRE_NAME', '')
+)
 @pytest.mark.parametrize('nested', [False, True])
-def test_named_arm_fields_are_independent_in_commands_and_the_rtc_prefix(action, nested):
-    left_arm, right_arm = (action(channel_suffix=arm, commands_path=RTC_PREFIX_PATH) for arm in obs_keys.BIMANUAL_ARMS)
+def test_named_arm_fields_are_independent_in_commands_and_the_rtc_prefix(action, args, prediction, nested):
+    left_arm, right_arm = (
+        action(**args, channel_suffix=arm, commands_path=RTC_PREFIX_PATH) for arm in obs_keys.BIMANUAL_ARMS
+    )
     if nested:
         left_arm = SelectObservationFields({}) & (PackFields() | left_arm)
     codec = left_arm & right_arm
     codec = from_spec(codec.to_spec())
     assert isinstance(codec, Codec)
     left, right = (obs_keys.arm_channel(ACTION, arm) for arm in obs_keys.BIMANUAL_ARMS)
-    vector = np.array([1, 2, 3, 1, 0, 0, 0, 0.5], dtype=np.float32)
+    vector = np.array(prediction, dtype=np.float32)
     predictions = [{left: vector}, {right: vector}, {left: vector, right: vector}, {}]
     commands = codec.decode(predictions)
     assert set(commands[0]) == {LEFT_COMMAND, LEFT_GRIP}
@@ -532,6 +536,37 @@ def test_named_arm_fields_are_independent_in_commands_and_the_rtc_prefix(action,
         assert encoded.keys() == expected.keys()
         for key in expected:
             np.testing.assert_allclose(encoded[key], expected[key])
+
+
+def test_named_joint_commands_keep_explicit_model_fields_in_sparse_prefixes():
+    left, right = (
+        JointPositionAction(f'q_{arm}', f'g_{arm}', 2, channel_suffix=arm, commands_path=('plan',))
+        for arm in obs_keys.BIMANUAL_ARMS
+    )
+    codec = from_spec((left & right).to_spec())
+    assert isinstance(codec, Codec)
+    rows = [{'q_left': [1, 2], 'g_left': [0.25]}, {'q_right': [3, 4], 'g_right': [0.75]}, {}]
+    commands = codec.decode(rows)
+    assert [set(row) for row in commands] == [{LEFT_COMMAND, LEFT_GRIP}, {RIGHT_COMMAND, RIGHT_GRIP}, set()]
+    for encoded, expected in zip(codec.encode({'plan': commands})['plan'], rows, strict=True):
+        assert encoded.keys() == expected.keys()
+        for key in expected:
+            np.testing.assert_array_equal(encoded[key], expected[key])
+    with pytest.raises(KeyError, match='g_left'):
+        codec.decode({'q_left': [1, 2]})
+
+
+def test_cartesian_delta_keeps_an_explicit_model_key_with_a_robot_channel_suffix():
+    codec = from_spec(
+        CartesianDeltaAction(action_key='delta', channel_suffix='hand.index', commands_path=('plan',)).to_spec()
+    )
+    assert isinstance(codec, Codec)
+    delta = np.array([0.1, 0.2, 0.3, 0, 0, 0, 0.5], dtype=np.float32)
+    commands = codec.decode({'delta': delta})
+    assert set(commands) == {'robot_command.hand.index', 'target_grip.hand.index'}
+    (row,) = codec.encode({'plan': [commands]})['plan']
+    assert set(row) == {'delta'}
+    np.testing.assert_allclose(row['delta'], delta)
 
 
 def test_named_joint_actions_train_on_each_arms_recorded_target():
