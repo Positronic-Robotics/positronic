@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
+from enum import StrEnum
 from functools import partial
 from typing import Any
 
@@ -18,10 +19,15 @@ from positronic.utils import merge_compatible
 from positronic.utils.lazy import OverlayMapping
 
 
+class PolicyRole(StrEnum):
+    BASE = 'base'
+    MANAGER = 'manager'
+
+
 class _ChildRuntime(ExecutionRuntime):
     """Keep one child's metadata under its role and expose its declared pose frames."""
 
-    def __init__(self, runtime: Runtime, role: str, policy: Policy):
+    def __init__(self, runtime: Runtime, role: PolicyRole, policy: Policy):
         super().__init__(runtime)
         self._role = role
         self._finished: Step | None = None
@@ -30,7 +36,7 @@ class _ChildRuntime(ExecutionRuntime):
     def set_metadata(self, name: str, value: Any) -> None:
         if name == EE_FRAMES:
             self.frames = merge_compatible(self.frames, parse_ee_frames(value))
-        super().set_metadata(f'{self._role}.{name}', value)
+        super().set_metadata(f'{self._role.value}.{name}', value)
 
     def advance(self, run: PolicyRun, withheld: frozenset[str], obs: Obs) -> Step:
         if self._finished is not None:
@@ -55,17 +61,14 @@ class Dagger(Policy):
     returns its saved result on handback.
     """
 
-    BASE = 'base'
-    MANAGER = 'manager'
-
     def __init__(self, base: Policy, manager: Policy):
-        self._policies = {self.BASE: base, self.MANAGER: manager}
+        self._policies = {PolicyRole.BASE: base, PolicyRole.MANAGER: manager}
 
     def meta(self) -> dict[str, Any]:
-        return {keys.TYPE: 'dagger', **{role: policy.meta() for role, policy in self._policies.items()}}
+        return {keys.TYPE: 'dagger', **{role.value: policy.meta() for role, policy in self._policies.items()}}
 
     @contextmanager
-    def _children(self, runtime: Runtime) -> Iterator[dict[str, Callable[[Obs], Step]]]:
+    def _children(self, runtime: Runtime) -> Iterator[dict[PolicyRole, Callable[[Obs], Step]]]:
         with ExitStack() as runs, ExitStack() as workers:
             children = {}
             frames: dict[str, EEFrame] = {}
@@ -83,15 +86,15 @@ class Dagger(Policy):
 
     def run(self, runtime: Runtime) -> PolicyRun:
         with self._children(runtime) as runs:
-            owner: str | None = None
+            owner: PolicyRole | None = None
             obs = yield
             while True:
-                base = runs[self.BASE](obs)
-                manager = runs[self.MANAGER](obs)
+                base = runs[PolicyRole.BASE](obs)
+                manager = runs[PolicyRole.MANAGER](obs)
                 managing = bool(manager.commands) or manager.end is not None
-                role = self.MANAGER if managing else self.BASE
+                role = PolicyRole.MANAGER if managing else PolicyRole.BASE
                 selected = manager if managing else base
-                transition = {keys.DAGGER_ACTIVE_POLICY: role} if owner != role else {}
+                transition = {keys.DAGGER_ACTIVE_POLICY: role.value} if owner is not role else {}
                 owner = role
                 if keys.DAGGER_ACTIVE_POLICY in selected.outputs:
                     raise ValueError(f'Child output conflicts with {keys.DAGGER_ACTIVE_POLICY}')
