@@ -4,7 +4,7 @@ import pytest
 from positronic import keys
 from positronic.cfg import codecs as cfg_codecs
 from positronic.drivers.roboarm.command import PositionControl
-from positronic.policy.codecs import ACTION, EndCommand, PolicyCommandError, SetControlMode, StateObservationCodec
+from positronic.policy.codecs import ACTION, EndCommand, SetControlMode, StateObservationCodec
 from positronic.policy.codecs.action import AbsolutePositionAction
 from positronic.policy.keys import END
 
@@ -38,11 +38,11 @@ def test_end_command_maps_the_named_model_field_and_passes_nothing_else():
     assert EndCommand('done').decode([{ACTION: POSE, 'done': 'give_up'}, {ACTION: POSE}]) == [{END: 'give_up'}, {}]
 
 
-def test_an_element_with_only_end_does_not_decode():
-    with pytest.raises(KeyError):
-        (_action() & EndCommand()).decode([{END: 'complete'}])
-    with pytest.raises(PolicyCommandError):
-        (_action() & EndCommand()).wrap(lambda obs: [{END: 'complete'}])({})
+def test_an_element_with_only_end_finishes_without_a_motion_command():
+    codec = _action() & EndCommand()
+    ending = [{END: 'complete'}]
+    assert codec.decode(ending) == ending
+    assert codec.wrap(lambda obs: ending)({}) == ending
 
 
 def test_end_command_composes_with_the_configured_server_codec():

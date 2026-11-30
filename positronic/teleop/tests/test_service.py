@@ -411,12 +411,10 @@ def _drive_until(run, condition: Callable[[Step], bool], seconds: float = 5.0, o
     raise AssertionError(f'the run made no such step within {seconds} s')
 
 
-def _next_moves(run, seconds: float) -> list[Step]:
-    """The next move of the run, and its moves in the ``seconds`` after it."""
-    first = _drive_until(run, _is_move)
-    steps, end = _drive(run, seconds)
-    assert end is None
-    return [first, *_moves(steps)]
+def _assert_no_commands(run, obs: dict = OBS):
+    steps, end = _drive(run, 0.3, obs)
+    assert end is None and steps
+    assert all(not step.commands for step in steps)
 
 
 def _target(step: Step) -> geom.Transform3D:
@@ -442,13 +440,11 @@ def test_a_teleoperator_readies_takes_control_and_completes_a_trial(service, soc
         run = _readied_run(service, headset, runtime, socket_path)
         assert service.phase is Phase.RUNNING
 
+        _assert_no_commands(run)
+        assert not service.state().control
+        headset.press(a=1.0)
         first = _drive_until(run, _is_move)
         np.testing.assert_allclose(_target(first).translation, ROBOT_POSE.translation, atol=1e-6)
-        assert first.commands[keys.TARGET_GRIP] == OBS[keys.GRIP]
-        assert not service.state().control
-
-        headset.press(a=1.0)
-        _drive_until(run, lambda _: service.state().control)
 
         headset.buttons = _buttons(b=1.0)
         _, end = _drive(run, 2.0)
@@ -654,8 +650,7 @@ def test_the_control_line_of_the_view_is_yellow_while_control_is_off_and_green_w
 
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path)
-        _drive_until(run, _is_move)
-        assert colours() == {'off'}
+        _drive_until(run, lambda _: colours() == {'off'})
         headset.press(a=1.0)
         _drive_until(run, lambda _: service.state().control)
         assert colours() == {'on'}
@@ -681,7 +676,7 @@ def test_a_dropped_trial_with_no_frame_ends_at_once_and_the_view_waits_for_a_tri
     assert service.view_text().lines == ('Waiting for a trial',)
 
 
-def test_control_follows_the_hand_from_where_it_came_on_and_holds_the_last_target(service, socket_path, runtime):
+def test_control_follows_the_hand_until_the_clutch_turns_off(service, socket_path, runtime):
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path)
         headset.press(a=1.0)
@@ -698,24 +693,21 @@ def test_control_follows_the_hand_from_where_it_came_on_and_holds_the_last_targe
         headset.press(a=1.0)
         _drive_until(run, lambda _: not service.state().control)
         headset.pose = HAND
-        for step in _next_moves(run, 0.3):
-            np.testing.assert_allclose(_target(step).translation, _target(moved).translation, atol=1e-6)
+        _assert_no_commands(run)
         run.close()
 
 
-def test_a_controller_with_too_few_buttons_turns_control_off_and_the_robot_holds(service, socket_path, runtime):
+def test_a_controller_with_too_few_buttons_turns_control_off_and_stops_sending_commands(service, socket_path, runtime):
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path)
         headset.press(a=1.0)
         headset.buttons = _buttons(trigger=0.8)
-        held = _drive_until(run, lambda step: _is_move(step) and step.commands[keys.TARGET_GRIP] == pytest.approx(0.8))
+        _drive_until(run, lambda step: _is_move(step) and step.commands[keys.TARGET_GRIP] == pytest.approx(0.8))
         headset.buttons = ControllerButtons((), ())
         headset.pose = _raised(HAND)
         _drive_until(run, lambda _: not service.state().control)
         headset._samples(3)
-        for step in _next_moves(run, 0.3):
-            np.testing.assert_allclose(_target(step).translation, _target(held).translation, atol=1e-6)
-            assert step.commands[keys.TARGET_GRIP] == pytest.approx(0.8)
+        _assert_no_commands(run)
         run.close()
 
 
@@ -746,10 +738,7 @@ def test_in_a_bimanual_session_each_controller_drives_its_arm_from_where_its_con
 ):
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path, arms='BIMANUAL')
-        first = _drive_until(run, lambda step: ARM_COMMANDS[keys.LEFT_ARM] in step.commands, obs=BIMANUAL_OBS)
-        for arm, pose in ARM_POSES.items():
-            np.testing.assert_allclose(_arm_target(first, arm).translation, pose.translation, atol=1e-6)
-            assert first.commands[ARM_TARGET_GRIPS[arm]] == ARM_GRIPS[arm]
+        _assert_no_commands(run, BIMANUAL_OBS)
 
         headset.press_left(a=1.0)
         _drive_until(run, lambda _: service.state().control, obs=BIMANUAL_OBS)
@@ -760,10 +749,8 @@ def test_in_a_bimanual_session_each_controller_drives_its_arm_from_where_its_con
         shift = _arm_target(moved, left).translation - ARM_POSES[left].translation
         np.testing.assert_allclose(np.linalg.norm(shift), 0.05, atol=1e-6)
         assert moved.commands[ARM_TARGET_GRIPS[left]] == pytest.approx(0.8)
-        # Control of the right arm is off, so the right arm holds while the right hand moves.
-        np.testing.assert_allclose(
-            _arm_target(moved, keys.RIGHT_ARM).translation, ARM_POSES[keys.RIGHT_ARM].translation
-        )
+        assert ARM_COMMANDS[keys.RIGHT_ARM] not in moved.commands
+        assert ARM_TARGET_GRIPS[keys.RIGHT_ARM] not in moved.commands
 
         headset.press(a=1.0)
         # A frame applies the press, so the hand moves only after control of the right arm is on.
@@ -792,10 +779,8 @@ def test_in_a_one_arm_session_the_left_controller_drives_nothing(service, socket
         run = _readied_run(service, headset, runtime, socket_path)
         headset.press_left(a=1.0)
         headset.left_pose = _raised(LEFT_HAND)
-        moves = _next_moves(run, 0.3)
+        _assert_no_commands(run)
         assert not service.state().control
-        for step in moves:
-            np.testing.assert_allclose(_target(step).translation, ROBOT_POSE.translation, atol=1e-6)
         run.close()
 
 
@@ -989,10 +974,8 @@ def test_a_silent_headset_reads_as_not_tracked_and_turns_control_off(service, so
         _drive_until(run, lambda _: service.state().control)
         headset.pose = None
         _drive_until(run, lambda _: not service.state().control)
-        held = _target(_drive_until(run, _is_move))
         headset.pose = geom.Transform3D(HAND.translation + np.array([0.0, 0.0, 0.05]), HAND.rotation)
-        for step in _next_moves(run, 0.3):
-            np.testing.assert_allclose(_target(step).translation, held.translation, atol=1e-6)
+        _assert_no_commands(run)
         run.close()
 
 
@@ -1179,10 +1162,8 @@ def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(soc
     assert episode.static[f'{policy_meta}.{policy_keys.SERVER}.{policy_keys.TYPE}'] == 'teleop'
     effective = f'{policy_meta}.{policy_keys.SERVER}.{server_keys.EFFECTIVE_PARAMS}'
     assert episode.static[f'{effective}.operator_position'] == 'BACK'
-    # The first frame reply carries a target, so each command signal starts one round trip after the first state.
-    first_state = episode.signals[keys.EE_POSE].timestamps(EMITTED_WORLD)[0]
     for name in (keys.TARGET_EE_POSE, keys.TARGET_GRIP):
-        assert episode.signals[name].timestamps(EMITTED_WORLD)[0] - first_state < 500_000_000
+        assert len(episode.signals[name].timestamps(EMITTED_WORLD)) > 0
     names = {span.name for span in telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))}
     assert {
         telemetry.component_name(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=1.0))),
@@ -1355,7 +1336,7 @@ def test_a_hold_of_b_completes_in_one_frame(service, socket_path, connect):
     _take(service, _buttons(b=1.0))
     ended = connection.frame(FRAME_REQUEST)
     assert ended[END] == PolicyEnd.COMPLETE.value
-    np.testing.assert_allclose(ended[ACTION], [*OBS[keys.EE_POSE], OBS[keys.GRIP]])
+    assert ACTION not in ended
     assert service.phase is Phase.ENDED
 
 
@@ -1367,13 +1348,13 @@ def test_each_frame_request_after_the_end_gets_the_same_end(service, socket_path
     ended = connection.frame(FRAME_REQUEST)
     again = connection.frame(FRAME_REQUEST)
     assert ended[END] == again[END] == PolicyEnd.GIVE_UP.value
-    np.testing.assert_allclose(again[ACTION], ended[ACTION])
+    assert ACTION not in again and ACTION not in ended
 
 
-def test_each_frame_reply_has_a_target_from_the_first(service, socket_path, connect):
+def test_the_first_frame_has_no_target_until_the_clutch_engages(service, socket_path, connect):
     connection = _readied_connection(service, socket_path, connect)
     first = connection.frame(FRAME_REQUEST)
-    np.testing.assert_allclose(first[ACTION], [*OBS[keys.EE_POSE], OBS[keys.GRIP]])
+    assert first == {}
 
 
 def test_a_frame_answers_at_once_with_the_newest_sample(service, socket_path, connect):
@@ -1425,7 +1406,7 @@ def test_a_frame_with_no_sample_within_the_silence_limit_has_no_pose_and_turns_c
     _press_a(service, connection)
     assert service.state().control
     _go_silent(service)
-    connection.frame(FRAME_REQUEST)
+    assert connection.frame(FRAME_REQUEST) == {}
     assert not service.state().control
 
 
@@ -2004,7 +1985,7 @@ def test_the_scripted_headset_holds_each_press_until_a_slow_service_reads_it(soc
         service.wait_for_ready(protocol.SessionParams(OperatorPosition.BACK), threading.Event())
         *frames, element = _frames_until_end(service)
         trials.result(timeout=10)
-    moves = [frame[ACTION][:3] for frame in frames]
+    moves = [frame[ACTION][:3] for frame in frames if ACTION in frame]
     assert element[END] == PolicyEnd.COMPLETE.value
     assert np.ptp(moves, axis=0).max() > 0.01, f'{len(moves)} moves with no motion'
 
@@ -2040,7 +2021,7 @@ def test_the_scripted_headset_presses_a_again_when_the_service_lost_its_press_of
         # A trial that does not end lets the scripted headset stop.
         service.end_session()
         trials.result(timeout=10)
-    moves = [frame[ACTION][:3] for frame in frames[:-1]]
+    moves = [frame[ACTION][:3] for frame in frames[:-1] if ACTION in frame]
     assert frames[-1].get(END) == PolicyEnd.COMPLETE.value
     assert np.ptp(moves, axis=0).max() > 0.01, f'{len(moves)} moves with no motion'
 
@@ -2521,6 +2502,7 @@ def test_a_notice_program_that_is_missing_is_logged_and_the_next_one_runs(monkey
 def test_every_end_of_a_session_leaves_no_trial_in_the_service(service, socket_path, runtime, ending):
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE])
+        headset.press(a=1.0)
         # The run makes two moves: the service keeps a trial whose session ends after one frame.
         _drive_until(run, _is_move)
         _drive_until(run, _is_move)
@@ -2556,7 +2538,7 @@ def test_a_session_that_drops_before_its_second_frame_resumes_with_no_second_rea
     connection = connect(socket_path)
     connection.wait_open()
     assert service.phase is Phase.RUNNING
-    np.testing.assert_allclose(connection.frame(FRAME_REQUEST)[ACTION], [*OBS[keys.EE_POSE], OBS[keys.GRIP]])
+    assert connection.frame(FRAME_REQUEST) == {}
 
 
 def test_a_resumed_trial_keeps_its_clutch(service, socket_path, connect):
@@ -2675,6 +2657,7 @@ def test_the_next_session_of_a_run_starts_a_new_trial_after_the_last_one_ended(s
         second = _readied_run(service, headset, runtime, socket_path)
         assert service.phase is Phase.RUNNING
         # Two moves: the service keeps a trial whose session ends after one frame.
+        headset.press(a=1.0)
         _drive_until(second, _is_move)
         _drive_until(second, _is_move)
         second.close()
