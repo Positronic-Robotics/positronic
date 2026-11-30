@@ -18,7 +18,6 @@ from positronic.drivers.roboarm.models import (
 )
 from positronic.policy import training
 from positronic.policy.codecs import (
-    BimanualCartesianAction,
     BinarizeGripInference,
     BinarizeGripTraining,
     ChangeEEFrame,
@@ -81,8 +80,8 @@ joints_obs = joints_grip_obs.override(
 eepose_joints_obs = eepose_grip_joints_obs.override(
     image_mappings={'observation.images.left': keys.WRIST_IMAGE, 'observation.images.side': keys.EXTERIOR_IMAGE}
 )
-# A two-arm embodiment: the pose and the grip of each arm, left arm first, as ``BimanualCartesianAction`` orders the
-# action, and the exterior camera and the wrist camera of each arm.
+# A two-arm embodiment: the pose and the grip of each arm, left arm first, and the exterior camera and the wrist
+# camera of each arm.
 bimanual_eepose_obs = eepose_grip_obs.override(
     state_features={
         name: width
@@ -209,7 +208,6 @@ def phail_v1_execution(action):
 
 
 traj_ee_action = absolute_pos_action.override(tgt_ee_pose_key=keys.EE_POSE, tgt_grip_key=keys.GRIP)
-bimanual_pos_action = cfn.Config(BimanualCartesianAction)
 
 
 @cfn.config(

@@ -17,6 +17,7 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import ResizeMode, TransformImages
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.utils.checkpoints import resolve_checkpoint
+from positronic.vendors.lerobot_0_3_3 import codecs as lerobot_codecs
 from positronic.vendors.lerobot_0_3_3.backbone import register_all
 from positronic.vendors.lerobot_0_3_3.policy import LerobotModel, _detect_device, warm_observation
 
@@ -114,7 +115,7 @@ joints_ik_sim = pipeline.override(**{
 ee_flip = pipeline.override(flip_grip=True)
 # The two-arm YAM: a pose command and a grip for each arm, left arm first.
 ee_bimanual = pipeline.override(
-    obs=codecs.bimanual_eepose_obs, action=codecs.bimanual_pos_action, arms=keys.BIMANUAL_ARMS
+    obs=codecs.bimanual_eepose_obs, action=lerobot_codecs.bimanual_pos_action, arms=keys.BIMANUAL_ARMS
 )
 
 

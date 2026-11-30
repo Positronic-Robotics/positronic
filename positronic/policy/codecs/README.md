@@ -168,6 +168,7 @@ that path back into model values, such as an RTC prefix.
 | [`JointDeltaAction`](action.py) | Inference: clips and scales normalized DROID joint velocities into `JointDelta` commands, and thresholds grip. | Serve a checkpoint using the DROID joint-delta action convention. |
 | [`SetControlMode`](action.py) | Inference: stamps a supplied control mode on each decoded arm command. | Require explicit impedance or position control; compose to the left of the action decoder. |
 | [`EndCommand`](end.py) | Inference: decodes the model's per-element end decision into the reserved `end` command. Training passes through. | The model ends its own run; compose it in parallel with the action codec, with `end_on_field` outermost in the client stack. |
+| [`FieldCommands`](fields.py) | Inference: decodes each named field of an element into the command of the same name, as is. Training passes through. | A server answers values beside the action that the policy gives on, such as the press fields of the teleop service in a takeover session. Compose it in parallel with the action codec. |
 
 ### Geometry
 

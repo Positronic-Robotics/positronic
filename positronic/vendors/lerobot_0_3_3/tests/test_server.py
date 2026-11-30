@@ -8,12 +8,17 @@ from positronic_wire import wire
 
 from positronic import geom, keys
 from positronic.cfg import codecs
+from positronic.dataset.episode import EpisodeContainer
+from positronic.dataset.tests.utils import DummySignal
+from positronic.dataset.time import Time
 from positronic.dataset.transforms import TransformedDataset
+from positronic.drivers.recording import HARNESS_WORLD
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import FRANKA_HAND_FRAME, GRIPPER_SITE, PANDA_HAND_FRAME, parse_ee_frames
 from positronic.offboard.protocol import deserialise
 from positronic.offboard.spec import PolicyDeployment
 from positronic.policy import keys as policy_keys
+from positronic.policy.codecs import LEROBOT_FEATURES
 from positronic.policy.codecs.observation import TASK_FIELD
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
@@ -213,6 +218,25 @@ def test_the_two_arm_codec_and_its_server_pipeline_give_one_state_and_one_comman
             pose = decoded[keys.arm_channel(keys.ROBOT_COMMAND, arm)].pose.as_vector(QUAT)
             np.testing.assert_allclose(pose, records.arm_pose(arm, sample + 1), atol=1e-6)
             assert decoded[keys.arm_channel(keys.TARGET_GRIP, arm)] == pytest.approx(records.arm_grip(arm, sample + 1))
+
+
+def test_the_two_arm_action_trains_on_the_commanded_pose_and_the_target_grip_of_each_arm():
+    samples = {}
+    for arm in keys.BIMANUAL_ARMS:
+        samples[records.command_pose_key(arm)] = records.arm_pose(arm, 0)
+        samples[keys.arm_channel(keys.TARGET_GRIP, arm)] = records.arm_grip(arm, 0)
+    episode = EpisodeContainer({
+        name: DummySignal([[100], [200]], [value, value], timelines=(HARNESS_WORLD,)) for name, value in samples.items()
+    })
+    encoder = lerobot_codecs.PackedPoseAction(keys.BIMANUAL_ARMS).training_encoder
+
+    rows = encoder(episode).time[[Time(**{HARNESS_WORLD: ts}) for ts in (100, 200)]]
+
+    action = np.concatenate([
+        np.append(records.arm_pose(arm, 0), records.arm_grip(arm, 0)) for arm in keys.BIMANUAL_ARMS
+    ])
+    np.testing.assert_allclose(rows['action'], [action, action], atol=1e-6)
+    assert encoder.meta[LEROBOT_FEATURES]['action']['shape'] == (len(action),)
 
 
 def test_the_two_arm_pipeline_states_the_frame_of_the_poses_of_each_arm():

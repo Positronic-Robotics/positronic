@@ -116,6 +116,7 @@ def run_world(
     *,
     privileged: dict[str, pimm.ControlSystemEmitter] | None = None,
     done: pimm.ControlSystemEmitter | None = None,
+    wall_paced: bool = False,
 ) -> None:
     """Wire one embodiment under a fresh Harness + World, and run it until a control system returns.
 
@@ -124,11 +125,17 @@ def run_world(
     decides from itself, so the runner wires nothing of it but that call. Each rollout supplies its writer,
     or ``None`` to write nothing.
     ``done`` ends an episode from outside the policy: the env's terminal in a sim eval, the operator in an attended run.
+    ``wall_paced`` runs a simulated world no faster than the wall clock, as a person in it needs. A real world keeps to
+    the wall clock without it.
     """
     harness = Harness(embodiment)
     with (
         telemetry.one_run_id(),
-        pimm.World(virtual_time=embodiment.simulated, process_scope=telemetry.bind_from_env) as world,
+        pimm.World(
+            virtual_time=embodiment.simulated,
+            wall_paced=wall_paced and embodiment.simulated,
+            process_scope=telemetry.bind_from_env,
+        ) as world,
     ):
         wire.wire_embodiment(world, harness, embodiment, privileged=privileged, done=done)
         world.connect(driver.perform_task, harness.perform_task)
@@ -226,6 +233,9 @@ def main(
     stream). It needs an ``output_dir`` and an all-simulated sweep: everything under the bound tracer enters
     the report, so a real embodiment in a timed sweep is rejected rather than allowed to pollute it.
 
+    A ``real_time`` policy, such as a person at the teleop service, runs each simulated eval no faster than the wall
+    clock.
+
     ``packages`` names the distributions whose revision the run metadata records beside positronic's.
     """
     # Validate timing up front, before the policy warmup, so a rejected sweep fails before it spends anything.
@@ -245,7 +255,11 @@ def main(
             for ev in evals:
                 driver = TaskDriver(ev.tasks, policy, dataset_factory(output_path) if output_path is not None else None)
                 run_world(
-                    ev.embodiment, driver, privileged=ev.privileged if output_path is not None else None, done=ev.done
+                    ev.embodiment,
+                    driver,
+                    privileged=ev.privileged if output_path is not None else None,
+                    done=ev.done,
+                    wall_paced=policy.real_time,
                 )
     if output_path is None:
         return []

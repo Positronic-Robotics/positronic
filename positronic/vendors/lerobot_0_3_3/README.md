@@ -60,7 +60,7 @@ LeRobot supports two primary codecs for different observation/action configurati
 | `joints` | Joint positions (7D) + grip (1D) + images | Absolute EE position (7D quat) + grip | Joint-space observations with task-space control |
 | `ee_traj` | EE pose (7D quat) + grip + images | Absolute EE trajectory (7D quat) + grip (binarized) | Training on actual robot trajectory |
 | `joints_traj` | Joint positions (7D) + grip + images | Absolute joint trajectory (7D) + grip (binarized) | Joint-space trajectory training |
-| `ee_bimanual` | EE pose (7D quat) + grip of each arm, left arm first + the exterior and the two wrist images | Absolute EE position (7D quat) + grip of each arm, left arm first | The two-arm YAM. The server pipeline of the same name decodes the action with `BimanualCartesianAction` |
+| `ee_bimanual` | EE pose (7D quat) + grip of each arm, left arm first + the exterior and the two wrist images | Absolute EE position (7D quat) + grip of each arm, left arm first | The two-arm YAM. The server pipeline of the same name decodes the action with `PackedPoseAction` of [`codecs.py`](codecs.py) |
 
 **Key features:**
 - Uses `task_field='task'` (LerobotPolicy filters this before passing to ACT)
