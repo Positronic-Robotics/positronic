@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import os
+import socket
 import subprocess
 import tempfile
 import threading
@@ -241,7 +242,7 @@ class WebXR(pimm.ControlSystem):
     - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`
 
     Parameters
-    - port: TCP port to bind.
+    - port: TCP port to bind. With 0, ``run`` binds a free port and sets ``port`` to it.
     - ssl_keyfile, ssl_certfile: TLS files if `use_https=True`.
     - frontend: the page to serve, a ``Frontend``.
     - session_mode: the WebXR session that the page requests, a ``SessionMode``.
@@ -418,8 +419,10 @@ class WebXR(pimm.ControlSystem):
         app = FastAPI()
         self._add_page_routes(app)
         self._add_controller_route(app, should_stop)
+        listener = socket.create_server(('0.0.0.0', self.port))
+        self.port = listener.getsockname()[1]
         server = self._server(app)
-        self.server_thread = threading.Thread(target=server.run, daemon=True)
+        self.server_thread = threading.Thread(target=server.run, args=([listener],), daemon=True)
         self.server_thread.start()
 
         primary_host = utils.resolve_host_ip()
