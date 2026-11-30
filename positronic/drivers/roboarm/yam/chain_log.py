@@ -31,6 +31,7 @@ _DENSE_TICKS = 20  # a snapshot logs each of the newest ticks, and every _SPARSE
 _SPARSE_EVERY = 10
 _TX_RECHECK_S = 0.1  # the second read of the TX packet count follows the event by this
 _ERROR_FRAME_PERIOD_S = 1.0  # at most one error frame line per CAN interface in this time
+_DRAIN_S = 2.0  # longer than the latest time a call can wait for: the end of an error frame period
 _NET_DEVICES = Path('/sys/class/net')  # the network devices of Linux, a SocketCAN channel among them
 _OPEN_LOG = '_logs_motor_status'  # marks the wrapper of `_motor_on`, so that a second install wraps nothing
 
@@ -145,11 +146,24 @@ class _Reporter:
 
     def __init__(self) -> None:
         self._calls: queue.SimpleQueue[tuple[float, Callable[[], None]]] = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._latest = -math.inf  # the latest time of a call submitted so far
         threading.Thread(target=self._run, name='yam-chain-log', daemon=True).start()
 
     def submit(self, call: Callable[[], None], at: float | None = None) -> None:
         """Run ``call`` at the monotonic time ``at``, or now."""
-        self._calls.put((time.monotonic() if at is None else at, call))
+        at = time.monotonic() if at is None else at
+        with self._lock:
+            self._latest = max(self._latest, at)
+            self._calls.put((at, call))
+
+    def drain(self, timeout: float) -> bool:
+        """Wait until each call submitted before this one has run, for at most ``timeout`` seconds. The thread is a
+        daemon, so a process that exits first loses the calls that are not due yet."""
+        drained = threading.Event()
+        with self._lock:
+            self._calls.put((self._latest, drained.set))  # the submit order puts it after the calls of the same time
+        return drained.wait(timeout)
 
     def _run(self) -> None:
         due: list[tuple[float, int, Callable[[], None]]] = []  # a heap; the count keeps the submit order of one time
@@ -172,6 +186,13 @@ class _Reporter:
 @functools.cache
 def _reporter() -> _Reporter:
     return _Reporter()
+
+
+def drain() -> None:
+    """Write each line of the chain log that waits for its time, or wait ``_DRAIN_S`` at most. Call it before the
+    process exits."""
+    if not _reporter().drain(_DRAIN_S):
+        logger.warning(f'The YAM CAN chain log wrote not all of its lines in {_DRAIN_S:g} s')
 
 
 def _tx_packets_path(channel: str) -> Path:
@@ -486,12 +507,14 @@ def _log_snapshot(loop: _CanLoop, snapshot: _Snapshot) -> None:
 
 
 def _log_tx_packets_after(loop: _CanLoop, snapshot: _Snapshot) -> None:
-    """Log the TX packet count of ``loop`` now, beside its count at the event of ``snapshot``."""
+    """Log the TX packet count of ``loop`` now, beside its count at the event of ``snapshot``. The line gives the time
+    of the read after the event, because a line written before this one can delay the read."""
+    read_at = time.monotonic()
     later = _tx_packets(_tx_packets_path(loop.channel))
     change = '' if snapshot.tx_packets is None or later is None else f' ({later - snapshot.tx_packets:+d})'
     logger.warning(
         f'CAN chain {loop.channel}: tx_packets {snapshot.tx_packets} at {snapshot.event}, {later} '
-        f'{_TX_RECHECK_S * 1000:.0f} ms later{change}'
+        f'{(read_at - snapshot.at) * 1000:.0f} ms later{change}'
     )
 
 

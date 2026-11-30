@@ -1536,6 +1536,14 @@ def test_a_parked_shutdown_disables_the_motors_after_it_closes_the_chain(rig, mo
     assert opened[0].opened_with == {'channel': 'can_arm', 'control_mode': 'mit', 'name': 'power-off'}
 
 
+def test_a_parked_shutdown_writes_the_chain_log_lines_that_wait_for_their_time(rig, motors, reporter, caplog):
+    """The process can exit after the power-off, and the log thread is a daemon, so a line due later is lost."""
+    reporter.submit(functools.partial(chain_log.logger.warning, 'a line due in 1 s'), at=time.monotonic() + 1.0)
+    rig.raise_arm()
+    rig.finish()
+    assert 'a line due in 1 s' in _chain_log_lines(caplog)
+
+
 def test_a_motor_that_will_not_answer_leaves_the_others_disabled(rig, motors, caplog):
     opened, refuses = motors
     refuses.add(3)
@@ -2878,6 +2886,10 @@ class FakeReporter:
             call()
         self.calls.clear()
 
+    def drain(self, timeout):
+        self.run()
+        return True
+
 
 @pytest.fixture
 def reporter(monkeypatch, tmp_path, caplog):
@@ -2992,7 +3004,7 @@ def _motor_commands(pos: float) -> list[types.SimpleNamespace]:
     return [types.SimpleNamespace(pos=pos, vel=0.0, torque=0.2, kp=20.0, kd=1.0) for _ in range(2)]
 
 
-def test_a_chain_logs_a_snapshot_at_its_first_motor_timeout_and_at_its_fault(reporter, caplog, tmp_path):
+def test_a_chain_logs_a_snapshot_at_its_first_motor_timeout_and_at_its_fault(reporter, caplog, tmp_path, monkeypatch):
     """A snapshot gives the last ticks in the joint frame. The TX packet count at the event and after it tells an
     adapter that stopped sending from motors that stopped answering."""
     tx_packets = tmp_path / 'can_arm' / 'statistics' / 'tx_packets'
@@ -3000,13 +3012,15 @@ def test_a_chain_logs_a_snapshot_at_its_first_motor_timeout_and_at_its_fault(rep
     tx_packets.write_text('1000\n')
     loop = FakeChainLoop()
     chain_log.record_faults(loop)
-    for _ in range(30):
-        assert loop._set_commands(_motor_commands(0.1)) is loop.replies
-    loop.silent.add(2)
-    with pytest.raises(AssertionError, match='motor 2'):
-        loop._set_commands(_motor_commands(0.1))
-    tx_packets.write_text('1012\n')
-    reporter.run()
+    with monkeypatch.context() as patched:
+        patched.setattr('time.monotonic', lambda: 100.0)
+        for _ in range(30):
+            assert loop._set_commands(_motor_commands(0.1)) is loop.replies
+        loop.silent.add(2)
+        with pytest.raises(AssertionError, match='motor 2'):
+            loop._set_commands(_motor_commands(0.1))
+        tx_packets.write_text('1012\n')
+        reporter.run()
 
     timeout, timeout_tx, fault, fault_tx = _chain_log_lines(caplog)
     header, motor_1, motor_2, columns, *rows = timeout.splitlines()
@@ -3028,6 +3042,29 @@ def test_a_chain_logs_a_snapshot_at_its_first_motor_timeout_and_at_its_fault(rep
     assert fault.splitlines()[0].startswith('CAN chain can_arm, snapshot at the chain fault: tx_packets 1000, ')
     assert fault.splitlines()[-1] == '  no tick since the snapshot before'
     assert fault_tx == 'CAN chain can_arm: tx_packets 1000 at the chain fault, 1012 0 ms later (+12)'
+
+
+def test_a_late_second_tx_read_gives_the_time_after_the_event_at_which_it_ran(reporter, caplog, tmp_path, monkeypatch):
+    """A long snapshot line before it can delay the read, and the change of the count then covers that longer time."""
+    tx_packets = tmp_path / 'can_arm' / 'statistics' / 'tx_packets'
+    tx_packets.parent.mkdir(parents=True)
+    tx_packets.write_text('1000\n')
+    loop = FakeChainLoop()
+    chain_log.record_faults(loop)
+    clock = [100.0]
+    with monkeypatch.context() as patched:
+        patched.setattr('time.monotonic', lambda: clock[0])
+        loop._set_commands(_motor_commands(0.1))
+        loop.silent.add(2)
+        with pytest.raises(AssertionError, match='motor 2'):
+            loop._set_commands(_motor_commands(0.1))
+        tx_packets.write_text('1012\n')
+        clock[0] = 100.4
+        reporter.run()
+    _, timeout_tx, *_ = _chain_log_lines(caplog)
+    assert timeout_tx == (
+        'CAN chain can_arm: tx_packets 1000 at the first motor timeout (motor 2), 1012 400 ms later (+12)'
+    )
 
 
 def test_a_close_of_the_chain_takes_no_snapshot(reporter):
@@ -3144,6 +3181,22 @@ def test_the_log_thread_runs_a_call_at_its_time_with_no_call_after_it():
     reporter.submit(call, at=at)
     assert ran.wait(5.0)
     assert ran_at[0] >= at
+
+
+def test_a_drain_waits_until_a_call_that_waits_for_its_time_has_run():
+    reporter = chain_log._Reporter()
+    ran = threading.Event()
+    reporter.submit(ran.set, at=time.monotonic() + 0.2)
+    assert reporter.drain(5.0)
+    assert ran.is_set()
+
+
+def test_a_drain_with_no_waiting_call_returns_at_once():
+    reporter = chain_log._Reporter()
+    reporter.submit(lambda: None, at=time.monotonic() - 1.0)
+    start = time.monotonic()
+    assert reporter.drain(5.0)
+    assert time.monotonic() - start < 0.5
 
 
 def test_the_log_thread_writes_the_lines_after_a_line_that_fails(caplog):

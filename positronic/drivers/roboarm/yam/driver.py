@@ -948,6 +948,7 @@ def _power_off(vendor: Any) -> None:
             refused = _disable_motors(interface, motor_ids)
         finally:
             interface.close()
+        chain_log.drain()  # the process can exit next, and the error frames of the power-off log at most 1 s later
         if refused:
             logger.warning(f'Motors {refused} stayed enabled, so they will latch their own command timeout')
     except Exception as exc:
