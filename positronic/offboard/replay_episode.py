@@ -156,6 +156,9 @@ class _Recording:
                 self.say(time_ns, f'{name} = {value}' if name in rig.channels else f'{name} = {value}  {NOT_RECORDED}')
             for name, value in self.at(rig.recorded, time_ns).items():
                 self.say(time_ns, f'recorded {name} = {value}')
+        if step.end is not None:
+            self.say(time_ns, f'the policy ended the run: {step.end}')
+            return None
         return step
 
 

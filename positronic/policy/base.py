@@ -59,12 +59,14 @@ class Step:
     """Commands for the outer processor, auxiliary outputs, and the next requested call time.
 
     Any submitted call becoming ready may resume the policy sooner, including at the same clock time.
+    A step with an ``end`` emits its commands and outputs and ends the run on this tick.
     """
 
     # TODO: Allow selecting which answers can wake the policy early, alongside its time deadline.
     commands: Commands
     resume_at_ns: int
     outputs: Mapping[str, Any] = field(factory=dict)
+    end: PolicyEnd | None = None
 
 
 P = ParamSpec('P')

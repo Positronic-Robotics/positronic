@@ -5,11 +5,13 @@ from contextlib import ExitStack, closing, contextmanager
 from functools import partial
 from typing import Any
 
+from attr import evolve
+
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry, parse_ee_frames
 from positronic.policy import keys
-from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic.policy.base import Obs, Policy, PolicyRun, Runtime, Step
 from positronic.policy.executor import ExecutionRuntime
 from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
 from positronic.utils import merge_compatible
@@ -22,12 +24,28 @@ class _ChildRuntime(ExecutionRuntime):
     def __init__(self, runtime: Runtime, role: str, policy: Policy):
         super().__init__(runtime)
         self._role = role
+        self._finished: Step | None = None
         self.frames = ee_frames(policy.meta())
 
     def set_metadata(self, name: str, value: Any) -> None:
         if name == EE_FRAMES:
             self.frames = merge_compatible(self.frames, parse_ee_frames(value))
         super().set_metadata(f'{self._role}.{name}', value)
+
+    def advance(self, run: PolicyRun, withheld: frozenset[str], obs: Obs) -> Step:
+        if self._finished is not None:
+            return self._finished
+        try:
+            step = run.send(OverlayMapping(obs, remove=withheld) if withheld else obs)
+        except StopIteration as end:
+            step = Step({}, self.time_ns, end=policy_end(end))
+        if step is None:
+            raise TypeError('A child policy must yield a Step for each observation')
+        refuse_unstated_pose_commands(step.commands, self.frames.keys())
+        if step.end is not None:
+            # A later handback delivers this outcome and its outputs. Movement belongs to this tick only.
+            self._finished = evolve(step, commands={})
+        return step
 
 
 class Dagger(Policy):
@@ -47,54 +65,40 @@ class Dagger(Policy):
         return {keys.TYPE: 'dagger', **{role: policy.meta() for role, policy in self._policies.items()}}
 
     @contextmanager
-    def _children(self, runtime: Runtime) -> Iterator[dict[str, Callable[[Obs], Step | PolicyEnd]]]:
+    def _children(self, runtime: Runtime) -> Iterator[dict[str, Callable[[Obs], Step]]]:
         with ExitStack() as runs, ExitStack() as workers:
             children = {}
             frames: dict[str, EEFrame] = {}
             for role, policy in self._policies.items():
                 child = workers.enter_context(closing(_ChildRuntime(runtime, role, policy)))
                 run = runs.enter_context(closing(child.start(policy)))
-                children[role] = (run, frozenset(child.frames))
+                children[role] = (child, run)
                 frames = merge_compatible(frames, child.frames, EE_FRAMES)
             if frames:
                 runtime.set_metadata(EE_FRAMES, ee_frames_entry(frames)[EE_FRAMES])
             yield {
-                role: partial(self._step, run, poses, frozenset(frames.keys() - poses))
-                for role, (run, poses) in children.items()
+                role: partial(child.advance, run, frozenset(frames.keys() - child.frames.keys()))
+                for role, (child, run) in children.items()
             }
-
-    @staticmethod
-    def _step(run: PolicyRun, poses: frozenset[str], withheld: frozenset[str], obs: Obs) -> Step | PolicyEnd:
-        try:
-            step = run.send(OverlayMapping(obs, remove=withheld) if withheld else obs)
-        except StopIteration as end:
-            return policy_end(end)
-        if step is None:
-            raise TypeError('A child policy must yield a Step for each observation')
-        refuse_unstated_pose_commands(step.commands, poses)
-        return step
 
     def run(self, runtime: Runtime) -> PolicyRun:
         with self._children(runtime) as runs:
-            states: dict[str, Step | PolicyEnd] = {}
             owner: str | None = None
             obs = yield
             while True:
-                for role, advance in runs.items():
-                    if not isinstance(states.get(role), PolicyEnd):
-                        states[role] = advance(obs)
-                manager = states[self.MANAGER]
-                if isinstance(manager, PolicyEnd) and owner == self.MANAGER:
-                    return manager
-                role = self.MANAGER if isinstance(manager, Step) and manager.commands else self.BASE
-                selected = states[role]
+                base = runs[self.BASE](obs)
+                manager = runs[self.MANAGER](obs)
+                managing = bool(manager.commands) or (manager.end is not None and owner == self.MANAGER)
+                role = self.MANAGER if managing else self.BASE
+                selected = manager if managing else base
                 transition = {keys.DAGGER_ACTIVE_POLICY: role} if owner != role else {}
                 owner = role
-                if isinstance(selected, PolicyEnd):
-                    if transition:
-                        yield Step({}, runtime.time_ns, outputs=transition)
-                    return selected
                 if keys.DAGGER_ACTIVE_POLICY in selected.outputs:
                     raise ValueError(f'Child output conflicts with {keys.DAGGER_ACTIVE_POLICY}')
-                due = min(step.resume_at_ns for step in states.values() if isinstance(step, Step))
-                obs = yield Step(selected.commands, due, outputs={**selected.outputs, **transition})
+                outputs = {**selected.outputs, **transition}
+                if selected.end is not None:
+                    if selected.commands or outputs:
+                        yield evolve(selected, outputs=outputs, resume_at_ns=runtime.time_ns)
+                    return selected.end
+                due = min(step.resume_at_ns for step in (base, manager) if step.end is None)
+                obs = yield evolve(selected, outputs=outputs, resume_at_ns=due)
