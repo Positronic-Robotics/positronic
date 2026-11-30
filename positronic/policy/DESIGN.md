@@ -188,9 +188,10 @@ the run processes an observation and returns control to the framework.
 - Each resumption receives observations. It yields commands to execute now
   (possibly none), together with the requested time of the next call, or it
   returns.
-- The run ends the episode when it returns. It returns a `PolicyEnd`:
+- The run ends the episode by returning a `PolicyEnd` or yielding a final step with that outcome:
   `COMPLETE` when it thinks that it did the task, and `GIVE_UP` when it stops
-  before that. This is a claim, not a verdict. A return after the time limit
+  before that. The harness emits the final step's commands and records its outputs on the same tick.
+  An ending after the time limit
   counts as a timeout, and an env's own end in the same framework iteration
   ends the episode in its place. A run around another run returns what that
   run returned.
@@ -385,6 +386,7 @@ class Step:
     commands: Commands
     resume_at_ns: int
     outputs: Mapping[str, Any] = field(factory=dict)
+    end: PolicyEnd | None = None
 
 
 class PolicyEnd(StrEnum):
@@ -408,7 +410,8 @@ a step for each observation, or return its `PolicyEnd`.
 `Step.commands` carries commands for the outer processor to interpret; the outermost
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
 processors. The harness records each outermost output under its signal name, timestamped at the decision
-before commands are emitted. An output must have a distinct name from observation and command signals.
+before commands are emitted. When `Step.end` is set, the harness finishes the episode on that decision.
+An output must have a distinct name from observation and command signals.
 Codecs decode commands, including empty ones, while
 preserving outputs and the requested wake-up time.
 

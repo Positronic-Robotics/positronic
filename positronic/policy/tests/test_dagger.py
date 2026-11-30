@@ -81,25 +81,38 @@ def test_base_end_waits_until_handback(runtime):
     with closing(runtime.start(Dagger(base, manager))) as run:
         assert run.send({}) == Step({'grip': 1}, 10, {keys.DAGGER_ACTIVE_POLICY: 'manager'})
         assert run.send({}) == Step({'grip': 2}, 10)
-        assert run.send({}) == Step({}, 0, {keys.DAGGER_ACTIVE_POLICY: 'base'})
+        assert run.send({}) == Step({}, 0, {keys.DAGGER_ACTIVE_POLICY: 'base'}, end=PolicyEnd.COMPLETE)
         with pytest.raises(StopIteration) as stop:
             run.send({})
         assert stop.value.value is PolicyEnd.COMPLETE
 
 
 @pytest.mark.parametrize('engaged', [False, True])
-def test_only_the_active_manager_can_end_the_rollout(runtime, engaged):
+@pytest.mark.parametrize('outputs', [{}, {'final_error': 0.1}])
+def test_only_the_active_manager_can_end_the_rollout(runtime, engaged, outputs):
     base = Script(Step({'motor': 1}, 20), Step({'motor': 2}, 20), PolicyEnd.COMPLETE)
     manager = Sequential(
-        EndOnField(), Script(Step({'grip': 1} if engaged else {}, 10), Step({keys.END: 'give_up'}, 10))
+        EndOnField(), Script(Step({'grip': 1} if engaged else {}, 10), Step({keys.END: 'give_up'}, 10, outputs))
     )
     with closing(runtime.start(Dagger(base, manager))) as run:
         run.send({})
         if not engaged:
             assert run.send({}) == Step({'motor': 2}, 20)
+        elif outputs:
+            assert run.send({}) == Step({}, 0, outputs, end=PolicyEnd.GIVE_UP)
         with pytest.raises(StopIteration) as stop:
             run.send({})
         assert stop.value.value is (PolicyEnd.GIVE_UP if engaged else PolicyEnd.COMPLETE)
+
+
+def test_handback_delivers_saved_final_outputs_without_replaying_base_motion(runtime):
+    base = Script(Step({'motor': 5}, 10, {'final_error': 0.1}, end=PolicyEnd.COMPLETE))
+    manager = Script(Step({'grip': 1}, 10), Step({}, 10))
+    with closing(runtime.start(Dagger(base, manager))) as run:
+        assert run.send({}) == Step({'grip': 1}, 10, {keys.DAGGER_ACTIVE_POLICY: 'manager'})
+        assert run.send({}) == Step(
+            {}, 0, {'final_error': 0.1, keys.DAGGER_ACTIVE_POLICY: 'base'}, end=PolicyEnd.COMPLETE
+        )
 
 
 @pytest.mark.parametrize('site', ['gripper', 'flange'])

@@ -63,8 +63,8 @@ from positronic.utils.lazy import LazyDict, OverlayMapping
 class EndOnField(Policy):
     """End the run when a step of the inner run carries the reserved field ``END``.
 
-    An end-only step returns its ``PolicyEnd`` immediately. A step with other commands or outputs emits them
-    before returning at the next observation. A schedule can drop an end before it plays, so a model that ends puts
+    An end-only step returns its ``PolicyEnd`` immediately. Other commands or outputs accompany the ending
+    on the same step. A schedule can drop an end before it plays, so a model that ends puts
     ``END``, with the same value, on every element of every later answer.
     """
 
@@ -82,7 +82,7 @@ class EndOnField(Policy):
                 commands = dict(step.commands)
                 end = PolicyEnd(commands.pop(END))
                 if commands or step.outputs:
-                    yield Step(commands, runtime.time_ns, outputs=step.outputs)
+                    yield Step(commands, runtime.time_ns, outputs=step.outputs, end=end)
                 return end
             obs = yield step
 
@@ -473,6 +473,7 @@ class TrajectoryPlayer(Policy):
                 obs = OverlayMapping(obs, add={policy_keys.REPLAN_NOW: True})
 
             outputs: Mapping[str, Any] = {}
+            ending = None
             if now_ns >= inner_resume_at_ns or obs.get(policy_keys.REPLAN_NOW, False) or runtime.has_ready_answers():
                 try:
                     step = inner.send(self._with_plan(obs, plan, current_wp, now_ns))
@@ -480,7 +481,7 @@ class TrajectoryPlayer(Policy):
                     return end.value
                 if step is None:
                     raise TypeError('TrajectoryPlayer requires its inner run to yield a Step')
-                inner_resume_at_ns, outputs = step.resume_at_ns, step.outputs
+                inner_resume_at_ns, outputs, ending = step.resume_at_ns, step.outputs, step.end
                 if step.commands:
                     update = Trajectory(**step.commands)
                     planned = self._update_plan(plan, update, now_ns)
@@ -497,7 +498,7 @@ class TrajectoryPlayer(Policy):
             if stats is not None:
                 stats.count_round(planned, now_ns, queued=len(plan), sent=bool(commands))
             resume_at_ns = min(inner_resume_at_ns, plan[0].due_ns) if plan else inner_resume_at_ns
-            obs = yield Step(commands, resume_at_ns, outputs=outputs)
+            obs = yield Step(commands, resume_at_ns, outputs=outputs, end=ending)
 
     def to_spec(self) -> dict[str, Any]:
         return {
@@ -574,7 +575,7 @@ class Periodic(Policy):
                 resume_at_ns = (
                     min(next_sample_ns, result.resume_at_ns) if runtime.has_ready_answers() else next_sample_ns
                 )
-                step = Step(result.commands, resume_at_ns, outputs=result.outputs)
+                step = evolve(result, resume_at_ns=resume_at_ns)
             obs = yield step
 
     def to_spec(self) -> dict[str, Any]:
