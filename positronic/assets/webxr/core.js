@@ -42,7 +42,9 @@ export class SocketSignaling {
   }
 }
 
-export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
+// `onNewOrigin` runs when the reference space gets a new origin: at the start of a session, and at a reset of the space,
+// which a recenter of the headset makes
+export function startXRApp({ onInit, onFrame, onEveryFrame, onNewOrigin, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
   let websocket = null;
   const signaling = new SocketSignaling();
   let xrButton = null;
@@ -87,6 +89,8 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
     try { document.body && document.body.classList.add('xr-active'); } catch {}
     session.requestReferenceSpace(referenceSpace).then((refSpace) => {
       xrRefSpace = refSpace;
+      refSpace.addEventListener('reset', () => onNewOrigin?.());
+      onNewOrigin?.();
       session.requestAnimationFrame(onXRFrame);
     });
   }
@@ -123,7 +127,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
       // Allow page to update scene and compute controllers
       let controllers = null;
       if (typeof onFrame === 'function') {
-        controllers = onFrame({ frame, session, refSpace: xrRefSpace, view, scene, camera, renderer, everyFrame });
+        controllers = onFrame({ frame, session, refSpace: xrRefSpace, pose, view, scene, camera, renderer, everyFrame });
       }
 
       renderer.render(scene, camera);

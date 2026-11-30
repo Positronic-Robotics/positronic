@@ -8,8 +8,34 @@ import { WebRTCVideo } from './webrtc-video.js';
 // float over the room, or not at all
 export const PANEL_MODE = { ON_BLACK: 'on_black', NO_TASK: 'no_task', CLEAR_BLACK: 'clear_black', HIDDEN: 'hidden' };
 const PANEL_CYCLE = [PANEL_MODE.ON_BLACK, PANEL_MODE.NO_TASK, PANEL_MODE.CLEAR_BLACK, PANEL_MODE.HIDDEN];
-// The height of the plane in meters, 2 m in front of the eyes. The view with the column of the other cameras is wider
-const PANEL_HEIGHT_M = 0.85;
+// The plane stands this far from the head, and its width spans this angle at the head
+const PANEL_DISTANCE_M = 2;
+const PANEL_WIDTH_DEG = 50;
+
+// The width and the height in meters of the plane for a video of `aspect` (width over height)
+export function panelSize(aspect) {
+    const width = 2 * PANEL_DISTANCE_M * Math.tan(PANEL_WIDTH_DEG * Math.PI / 360);
+    return { width, height: width / aspect };
+}
+
+// The place of the plane in front of `head` (an `XRRigidTransform`, or its `position` and `orientation`): upright, at
+// the height of the head, along the horizontal direction of the head, and turned to the head
+export function panelInFront(head) {
+    const { x, y, z, w } = head.orientation;
+    // The third and the first column of the rotation matrix. The view looks along minus the third column
+    const back = { x: 2 * (x * z + w * y), z: 1 - 2 * (x * x + y * y) };
+    const right = { x: 1 - 2 * (y * y + z * z), z: 2 * (x * z - w * y) };
+    // A head that looks straight up or down has no horizontal direction of view: its right side gives the turn
+    const yaw = Math.hypot(back.x, back.z) > 1e-6 ? Math.atan2(back.x, back.z) : Math.atan2(-right.z, right.x);
+    return {
+        position: {
+            x: head.position.x - PANEL_DISTANCE_M * Math.sin(yaw),
+            y: head.position.y,
+            z: head.position.z - PANEL_DISTANCE_M * Math.cos(yaw),
+        },
+        orientation: { x: 0, y: Math.sin(yaw / 2), z: 0, w: Math.cos(yaw / 2) },
+    };
+}
 
 export class WebXRVideoPlayer {
     constructor() {
@@ -20,14 +46,14 @@ export class WebXRVideoPlayer {
         this.video = null;
         this.rtc = null;
         this.scene = null;
-        this.camera = null;
+        // Whether the plane has its place in the room. The next `update` places a plane with no place
+        this.placed = false;
     }
 
     // `signaling` carries the WebRTC setup messages of the video (`SocketSignaling` of core.js)
-    async init(scene, camera, signaling) {
+    async init(scene, signaling) {
         console.log("Initializing WebXRVideoPlayer");
         this.scene = scene;
-        this.camera = camera;
 
         // The WebRTC track plays in this element, and the plane shows it
         this.video = document.createElement('video');
@@ -74,9 +100,10 @@ export class WebXRVideoPlayer {
             transparent: true,
         });
 
-        // A plane of a fixed height, whose width follows the aspect of the video (see fitPlane)
+        // A plane of a fixed width, whose height follows the aspect of the video (see fitPlane)
         this.videoPlane = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.videoMaterial);
-        this.videoPlane.scale.set(PANEL_HEIGHT_M * 4 / 3, PANEL_HEIGHT_M, 1);
+        const { width, height } = panelSize(4 / 3);
+        this.videoPlane.scale.set(width, height, 1);
 
         // Create a group to hold the video plane
         this.videoGroup = new THREE.Group();
@@ -91,25 +118,22 @@ export class WebXRVideoPlayer {
 
     fitPlane() {
         if (this.video.videoHeight === 0) return;
-        this.videoPlane.scale.x = PANEL_HEIGHT_M * this.video.videoWidth / this.video.videoHeight;
+        const { width, height } = panelSize(this.video.videoWidth / this.video.videoHeight);
+        this.videoPlane.scale.set(width, height, 1);
     }
 
-    update() {
-        if (!this.videoGroup || !this.camera || !this.videoGroup.visible) return;
+    // Place the plane in front of the head at the next `update`
+    recenter() {
+        this.placed = false;
+    }
 
-        // Get camera position and orientation
-        const cameraPosition = new THREE.Vector3();
-        const cameraQuaternion = new THREE.Quaternion();
-        this.camera.getWorldPosition(cameraPosition);
-        this.camera.getWorldQuaternion(cameraQuaternion);
-
-        // Position the video plane 2 meters in front of the camera
-        const offset = new THREE.Vector3(0, 0, -2);
-        offset.applyQuaternion(cameraQuaternion);
-
-        // Update video plane position and orientation
-        this.videoGroup.position.copy(cameraPosition).add(offset);
-        this.videoGroup.quaternion.copy(cameraQuaternion);
+    // `head` is the pose of the viewer in this frame. The plane keeps its place in the room until a recenter
+    update(head) {
+        if (!this.videoGroup || this.placed) return;
+        const { position, orientation } = panelInFront(head);
+        this.videoGroup.position.set(position.x, position.y, position.z);
+        this.videoGroup.quaternion.set(orientation.x, orientation.y, orientation.z, orientation.w);
+        this.placed = true;
     }
 
     applyMode() {

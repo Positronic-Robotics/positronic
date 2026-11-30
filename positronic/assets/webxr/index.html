@@ -70,7 +70,8 @@
       <p id="camera-hint">
         A green dot: the run sent images of this camera in the last 30 s. In the headset, Y on the left controller
         (Triangle on the PlayStation VR2): a press shows the next camera, and a hold of 1 s cycles the panel (on black,
-        on black with no task, only the text over the room, hidden).
+        on black with no task, only the text over the room, hidden). The panel stays in its place in the room. A press of
+        the left stick places it in front of you again.
       </p>
     </section>
     <script type="module">
@@ -103,6 +104,8 @@
         // A teleoperator changes the camera often and the panel about once a trial
         const CAMERA_BUTTON = 5;
         const CAMERA_HOLD_MS = 1000;
+        // A press of the left stick places the panel in front of the head again
+        const RECENTER_BUTTON = 3;
         const STATE_POLL_MS = 500;
 
         let videoPlayer = null;
@@ -111,6 +114,8 @@
         // The `performance.now()` instant of the Y press that is down, and whether its hold cycled the panel
         let cameraDownAt = null;
         let cameraHeld = false;
+        // The press count of the left stick that the page acted on
+        let recenterPresses = 0;
         // The last page state, for the camera that a Y press shows next
         let lastState = {};
 
@@ -168,15 +173,15 @@
             controllerAxes[hand] = axesGroup;
           });
         }
-        function onInit({ scene, camera, signaling }) {
+        function onInit({ scene, signaling }) {
           initControllerAxes(scene);
           // Initialize video player
           videoPlayer = new WebXRVideoPlayer();
-          videoPlayer.init(scene, camera, signaling);
+          videoPlayer.init(scene, signaling);
         }
 
         // `presses` are the press counts by hand that `countPresses` returned in this frame
-        function onFrame({ session, frame, refSpace, everyFrame: presses }) {
+        function onFrame({ session, frame, refSpace, pose, everyFrame: presses }) {
           // Gather controllers from input sources and update axes
           const controllers = { left: null, right: null };
           for (let inputSource of session.inputSources) {
@@ -215,7 +220,10 @@
             if (!cameraHeld) showNextCamera();
             cameraDownAt = null;
           }
-          if (videoPlayer) videoPlayer.update();
+          const stickPresses = presses.left[RECENTER_BUTTON] ?? 0;
+          if (videoPlayer && stickPresses > recenterPresses) videoPlayer.recenter();
+          recenterPresses = stickPresses;
+          if (videoPlayer) videoPlayer.update(pose.transform);
           return controllers;
         }
 
@@ -314,7 +322,12 @@
         sendPanelMode(PANEL_MODE.ON_BLACK);
 
         // Start the XR application and WebSocket connection using shared core
-        startXRApp({ onInit, onFrame, onEveryFrame: ({ session }) => countPresses(session, pressCounters) });
+        startXRApp({
+          onInit,
+          onFrame,
+          onEveryFrame: ({ session }) => countPresses(session, pressCounters),
+          onNewOrigin: () => videoPlayer?.recenter(),
+        });
       </script>
   </body>
 </html>
