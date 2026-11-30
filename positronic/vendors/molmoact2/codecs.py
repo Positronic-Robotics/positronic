@@ -28,19 +28,15 @@ class MolmoAct2ObservationCodec(Codec):
 
     def __init__(
         self,
-        wrist_camera: str = keys.WRIST_IMAGE,
-        exterior_camera_1: str = keys.EXTERIOR_IMAGE,
-        exterior_camera_2: str | None = None,
-        joint_key: str = keys.JOINTS,
-        grip_key: str = keys.GRIP,
-        state_keys: tuple[str, ...] | None = None,
+        camera_keys: tuple[str, str, str] = (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE),
+        state_keys: tuple[str, ...] = (keys.JOINTS, keys.GRIP),
     ):
-        self._cameras = (exterior_camera_1, exterior_camera_2 or exterior_camera_1, wrist_camera)
-        self._state_keys = state_keys or (joint_key, grip_key)
+        self._camera_keys = camera_keys
+        self._state_keys = state_keys
 
     def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
         return {
-            molmoact2.IMAGES: [_image(k, inputs) for k in self._cameras],
+            molmoact2.IMAGES: [_image(k, inputs) for k in self._camera_keys],
             molmoact2.STATE: np.concatenate([
                 np.asarray(inputs[key], dtype=np.float32).reshape(-1) for key in self._state_keys
             ]),
@@ -62,7 +58,7 @@ _action = codecs.absolute_joints_action.override(tgt_joints_key=keys.TARGET_JOIN
 droid = codecs.compose.override(
     obs=molmoact2_obs, action=codecs.droid_execution.override(action=_action), training_fps=15.0
 )
-droid_3cam = droid.override(**{'obs.exterior_camera_2': keys.EXTERIOR_IMAGE_2})
+droid_3cam = droid.override(**{'obs.camera_keys': (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2, keys.WRIST_IMAGE)})
 
 
 # The upstream YAM example records and runs at 30 Hz.
@@ -71,9 +67,7 @@ def yam_bimanual(training_fps: float):
     """The bimanual YAM codec, with each arm's grip in the i2rt gripper width (1 = open) the checkpoint speaks."""
     pair = codecs.compose(
         obs=MolmoAct2ObservationCodec(
-            exterior_camera_1=keys.EXTERIOR_IMAGE,
-            exterior_camera_2=keys.WRIST_LEFT_IMAGE,
-            wrist_camera=keys.WRIST_RIGHT_IMAGE,
+            camera_keys=(keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE),
             state_keys=tuple(
                 field
                 for arm in keys.BIMANUAL_ARMS
