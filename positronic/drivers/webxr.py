@@ -212,24 +212,6 @@ class _TLSFiles:
     certfile: Path
 
 
-def _make_tls_files(files: _TLSFiles) -> None:
-    """Put a new key at ``files.keyfile``, and at ``files.certfile`` a certificate that the key signs."""
-    # OpenSSL needs private output paths. The staging directory must be on the same filesystem for os.replace.
-    with tempfile.TemporaryDirectory(dir=files.keyfile.parent) as made:
-        key, cert = Path(made, 'key.pem'), Path(made, 'cert.pem')
-        command = ['openssl', 'req', '-x509', '-nodes', '-days', '365', '-newkey', 'rsa:2048', '-subj', '/CN=localhost']
-        try:
-            subprocess.run([*command, '-keyout', key, '-out', cert], check=True, capture_output=True)
-        except Exception:
-            logger.warning('Failed to generate SSL certificates via openssl. Provide cert/key files or use HTTP.')
-            raise
-        os.chmod(key, 0o600)
-        os.chmod(cert, 0o644)
-        os.replace(key, files.keyfile)
-        os.replace(cert, files.certfile)
-    logger.info(f'Generated self-signed SSL certs in {files.keyfile.parent}')
-
-
 @contextlib.contextmanager
 def _open_own_file(path: Path, instead: str, *, secret: bool) -> Iterator[TextIO]:
     """A regular file of this user that other users cannot change, nor read when it is ``secret``."""
@@ -293,8 +275,23 @@ def _get_or_create_ssl_files(port: int, given: _TLSFiles | None) -> _TLSFiles:
     for path, secret in found:
         with _open_own_file(path, 'set ssl_keyfile and ssl_certfile', secret=secret):
             pass
-    if len(found) < 2:
-        _make_tls_files(automatic)
+    if len(found) == 2:
+        return automatic
+
+    # OpenSSL needs private output paths. The staging directory must be on the same filesystem for os.replace.
+    with tempfile.TemporaryDirectory(dir=tmp_dir) as made:
+        key, cert = Path(made, 'key.pem'), Path(made, 'cert.pem')
+        command = ['openssl', 'req', '-x509', '-nodes', '-days', '365', '-newkey', 'rsa:2048', '-subj', '/CN=localhost']
+        try:
+            subprocess.run([*command, '-keyout', key, '-out', cert], check=True, capture_output=True)
+        except Exception:
+            logger.warning('Failed to generate SSL certificates via openssl. Provide cert/key files or use HTTP.')
+            raise
+        os.chmod(key, 0o600)
+        os.chmod(cert, 0o644)
+        os.replace(key, automatic.keyfile)
+        os.replace(cert, automatic.certfile)
+    logger.info(f'Generated self-signed SSL certs in {tmp_dir}')
     return automatic
 
 
