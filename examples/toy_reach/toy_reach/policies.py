@@ -17,8 +17,7 @@ class GoToMarker(Policy):
     def run(self, runtime: Runtime) -> PolicyRun:
         obs = yield
         while True:
-            commands = {keys.TARGET: obs[keys.MARKER]} if keys.MARKER in obs else {}
-            obs = yield Step(commands, runtime.time_ns + self._period_ns)
+            obs = yield Step({keys.TARGET: obs[keys.MARKER]}, runtime.time_ns + self._period_ns)
 
 
 go_to_marker = cfn.Config(GoToMarker, period_s=0.1)
