@@ -202,9 +202,9 @@ class PolicyServer:
                             # Session cleanup must wait for the worker that still uses its state.
                             await work
                             raise
-                    spent = usage()
                 finally:
                     self._infer_lock.release()
+                spent = usage()
                 answer = {protocol.RESULT: actions, protocol.TIMING: timing.report()}
                 if spent is not None:
                     answer[legacy_protocol.USAGE] = spent
