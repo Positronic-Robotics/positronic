@@ -669,6 +669,8 @@ class _Arm(DriverRun[command.CommandType]):
         """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
         moves toward an obstacle no faster than ``approach_rate_per_s`` times its gap. It turns no joint farther than
         ``step`` turns its farthest one, and it leaves the joint range only as far as ``step`` does."""
+        if self._measured_joints is None:
+            raise RuntimeError('the arm keeps clear of the obstacles at the joints it reads; read them first')
         rate = self._stream.approach_rate_per_s / _CONTROL_HZ
         gaps = _Gaps(self._kin, self._stream, self._base_pose, sent, self._measured_joints)
         # A step whose least approach of a body to an obstacle is no less than this keeps each pair of the two
