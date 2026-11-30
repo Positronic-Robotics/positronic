@@ -1035,8 +1035,7 @@ class TeleopModel(Model):
 
     @classmethod
     def client_stack(cls, settings: SessionParams) -> dict[str, Any]:
-        """The client stack of a session: one frame for each call, the state of the arms at ``GRIPPER_SITE``, the
-        images of the robot and their age, the targets as commands, and the end of the trial."""
+        """The spec of the client stack of a session."""
         # TODO: A sim run that does not charge inference time holds its clock during each call, so a person cannot
         #  control it. Refuse such a run.
         if settings.video_bitrate is None:
