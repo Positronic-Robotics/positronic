@@ -1493,6 +1493,23 @@ def test_a_cartesian_target_below_the_table_stops_the_fingertips_at_it():
     rig.loop.close()
 
 
+def test_an_arm_that_sags_below_its_commands_stops_its_measured_fingertips_at_the_table():
+    rig = Rig(park_after_idle_s=60.0, stream=CLEAR)
+    rig.ready()
+    rig.vendor.bias[1] = np.radians(4.0)  # stretched forward and low, the arm rests 4° lower on joint 2 than sent
+    start, below = YamKinematics().fk(RAISED).translation, np.array([0.35, -0.10, TABLE.upper[2] - 0.04])
+    measured = []
+    for pose in _line(start, below, _pointing_down(), 2.0) + [geom.Transform3D(below, _pointing_down())] * 300:
+        rig.commands.push(command.CartesianPosition(pose))
+        rig.tick()
+        measured.append(rig.vendor._pos[:6].copy())
+    tips, links = _gaps(np.array(measured))
+    assert tips.min() >= -0.001
+    assert tips[-1] < 0.003, 'the fingertips stopped short of the table'
+    assert links.min() >= CLEAR.link_clearance_m - 0.001
+    rig.loop.close()
+
+
 def test_a_joint_target_into_the_table_stops_the_arm_at_it():
     rig = Rig(park_after_idle_s=60.0, stream=CLEAR)
     rig.ready()

@@ -207,19 +207,25 @@ class YamKinematics:
         error, _ = self._site_error(target.translation, target.rotation.as_quat, q)
         return float(np.linalg.norm(error[:3])), float(np.linalg.norm(error[3:]))
 
-    def clear_points(self, q: np.ndarray) -> ClearPoints:
-        """The points of ``CLEAR_BODIES`` at joints ``q``."""
+    def clear_point_positions(self, q: np.ndarray) -> np.ndarray:
+        """The ``points`` of ``clear_points`` at joints ``q``, without their Jacobians."""
         model, data = self._model, self._data
         data.qpos[:] = 0.0
         data.qpos[self._qpos_ids] = q
         for adr, value in self._open_fingers.items():
             data.qpos[adr] = value
         mj.mj_kinematics(model, data)
+        rotations = data.xmat[self._clear_body_ids].reshape(-1, 3, 3)
+        bodies = self._clear_point_bodies
+        return np.einsum('nij,nj->ni', rotations[bodies], self._clear_points) + data.xpos[self._clear_body_ids][bodies]
+
+    def clear_points(self, q: np.ndarray) -> ClearPoints:
+        """The points of ``CLEAR_BODIES`` at joints ``q``."""
+        points = self.clear_point_positions(q)  # also puts the MuJoCo data at ``q`` for the Jacobians
+        model, data = self._model, self._data
         mj.mj_comPos(model, data)
         bodies = self._clear_point_bodies
         origins = data.xpos[self._clear_body_ids]
-        rotations = data.xmat[self._clear_body_ids].reshape(-1, 3, 3)
-        points = np.einsum('nij,nj->ni', rotations[bodies], self._clear_points) + origins[bodies]
         shift, turn = np.zeros((len(self._clear_body_ids), 3, 6)), np.zeros((len(self._clear_body_ids), 3, 6))
         jacp, jacr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
         for i, body in enumerate(self._clear_body_ids):

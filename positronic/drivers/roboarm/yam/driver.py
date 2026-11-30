@@ -395,6 +395,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._readings_withheld = False
         self._publish_failure_logged = False
         self._sent_joints: np.ndarray | None = None  # None until the chain receives its first command
+        self._measured_joints: np.ndarray | None = None  # the joints of the last reading, None until the first
         self._sent_at = 0.0
         self._sent_speed = np.zeros(len(YAM_JOINT_NAMES))  # rad/s of the last capped step, zero after any other send
         self._stream = stream
@@ -461,6 +462,7 @@ class _Arm(DriverRun[command.CommandType]):
             obs = self.vendor.get_observations()
         if self._loop_stopped():
             raise ChainFault(_LOOP_STOPPED)
+        self._measured_joints = obs[_JOINT_POS]
         return obs
 
     def _loop_stopped(self) -> bool:
@@ -509,7 +511,7 @@ class _Arm(DriverRun[command.CommandType]):
         """Command the joints and the grip; the vendor takes the grip as open width.
 
         ``receipt`` is of the command that the joints serve; it is applied once the chain takes them. The step from
-        the joints sent keeps the arm clear of the obstacles of the stream.
+        the joints sent keeps the arm clear of the obstacles of the stream, at the joints sent and at the joints read.
         """
         sent = self._sent_joints
         if self._stream.obstacles and sent is not None:
@@ -523,7 +525,7 @@ class _Arm(DriverRun[command.CommandType]):
         moves toward an obstacle no faster than ``approach_rate_per_s`` times its gap. It turns no joint farther than
         ``step`` turns its farthest one, and it leaves the joint range only as far as ``step`` does."""
         stream = self._stream
-        gaps, normal, jacobians, bodies = self._obstacle_gaps(sent)
+        gaps, normal, jacobians, bodies = self._obstacle_gaps(sent, self._measured_joints)
         # A pair of a point and an obstacle keeps clear where its approach in the step is no less than its bound
         bounds = -stream.approach_rate_per_s * np.maximum(gaps, 0.0) / _CONTROL_HZ
 
@@ -560,14 +562,19 @@ class _Arm(DriverRun[command.CommandType]):
     # tick keeps the joint speed. With no acceleration cap a late tick does not catch up.
     _MAX_CATCH_UP_S = 0.04
 
-    def _obstacle_gaps(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def _obstacle_gaps(
+        self, q: np.ndarray, measured: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """At joints ``q``: the gap of each point of the arm to each obstacle (N x B), the direction in which it grows
         (N x B x 3) and the Jacobian of each point (N x 3 x 6), both in the arm-base frame, and the body of each
-        point."""
+        point. With ``measured`` joints, each gap is the smaller of the gaps at ``q`` and at ``measured``."""
         stream = self._stream
         clear = self._kin.clear_points(q)
         base = self._base_pose.as_matrix
         distance, normal = distances(clear.points @ base[:3, :3].T + base[:3, 3], stream.obstacles)
+        if measured is not None:  # the arm sags below the joints sent and lags them
+            points = self._kin.clear_point_positions(measured)
+            distance = np.minimum(distance, distances(points @ base[:3, :3].T + base[:3, 3], stream.obstacles)[0])
         clearance = np.where(clear.fingertip, stream.fingertip_clearance_m, stream.link_clearance_m)
         clearance = clearance + clear.cover_m  # the mesh near a point reaches past it by its cover
         return distance - clearance[:, None], normal @ base[:3, :3], clear.jacobians, clear.bodies
