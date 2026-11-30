@@ -49,6 +49,7 @@ from positronic.policy import executor as executor_module
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
 from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError
+from positronic.policy.dagger import Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
@@ -2601,6 +2602,44 @@ def test_every_command_is_recorded_when_completions_reenter_at_one_simulated_ins
     assert list(commands.timestamps(EMITTED_WORLD)) == [0] * 5
     assert np.all(np.diff(commands.timestamps(EMITTED_WALL)) > 0)
     assert len(episode[POSITION]) == 1
+
+
+def test_recorded_dagger_ownership_labels_commands_and_an_empty_handback(episode_harness, tmp_path):
+    h = episode_harness
+
+    class Manager(Policy):
+        def run(self, runtime):
+            yield
+            for commands in ({}, {MOTOR: 42}, {MOTOR: 43}, {}):
+                yield Step(commands, runtime.time_ns + 5_000_000)
+
+            return PolicyEnd.GIVE_UP
+
+    base = EndAfter(calls=3)
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('move', 2.0), Dagger(base, Manager()), LocalDatasetWriter(tmp_path)))
+    assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
+    episode = LocalDataset(tmp_path)[0]
+    ownership = episode[policy_keys.DAGGER_ACTIVE_POLICY]
+    assert list(ownership.values()) == ['base', 'manager', 'base']
+    assert list(episode[MOTOR].values()) == [1, 42, 43]
+    for (_, stamp), expected_owner in zip(episode[MOTOR], ['base', 'manager', 'manager'], strict=True):
+        assert ownership.time[stamp[(EMITTED_WALL,)]][0] == expected_owner
+    assert ownership.timestamps(EMITTED_WORLD)[-1] > episode[MOTOR].timestamps(EMITTED_WORLD)[-1]
+
+
+def test_policy_outputs_cannot_impersonate_an_unused_command(episode_harness):
+    class OutputOnly(Policy):
+        def run(self, runtime):
+            yield
+            yield Step({}, runtime.time_ns, outputs={MOTOR: 7})
+            return PolicyEnd.COMPLETE
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('move', 2.0), OutputOnly(), h.dataset))
+    with pytest.raises(ValueError, match=MOTOR):
+        _until_answered(h, answer)
 
 
 def test_inputs_are_written_before_the_policy_and_commands_after_emission(episode_harness):

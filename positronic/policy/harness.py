@@ -4,7 +4,7 @@ import math
 import threading
 import time
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -494,6 +494,7 @@ class Harness(pimm.ControlSystem):
         self._recording_period_ns = round(1e9 / recording_hz)
         self._writer: EpisodeWriter | None = None
         self._recorded_signals: set[str] = set()
+        self._recorded_outputs: set[str] = set()
         self._recorded_privileged: set[str] = set()
         self._obs_by_signal: dict[str, dict[str, Any] | pimm.SignalError | None] = {}
         # The first ``FaultKind.E_STOP`` fault that a signal carried in this episode.
@@ -606,28 +607,44 @@ class Harness(pimm.ControlSystem):
 
     def _append(
         self,
-        values: dict[str, Any],
+        values: Mapping[str, Any],
         timestamps: pimm.Time,
         timing: Callable[[], AbstractContextManager[object]] = _record_io_span,
+        *,
+        policy_outputs: bool = False,
     ) -> None:
         if self._writer is None:
             return
         with timing():
             for name, value in values.items():
+                if name in self._recorded_signals and (name in self._recorded_outputs) != policy_outputs:
+                    raise ValueError(f'Policy output shares the recorded signal name {name!r}')
                 self._writer.append(name, value.copy() if isinstance(value, np.ndarray) else value, timestamps)
                 self._recorded_signals.add(name)
+            if policy_outputs:
+                self._recorded_outputs.update(values)
 
     def _record_instruction(self, instruction: str) -> None:
         """Record the instruction that the policy gets, at the harness's time, when it differs from the last one."""
         if self._writer is None or instruction == self._recorded_instruction:
             return
+        self._append({eval_keys.INSTRUCTION: instruction}, self._record_time())
+        self._recorded_instruction = instruction
+
+    def _record_time(self) -> pimm.Time:
         assert self._clock is not None, 'an episode records only inside run'
         emitted = emission_time(self._clock)
-        timestamps = pimm.Time(
-            **emitted, **{HARNESS_WORLD: emitted[EMITTED_WORLD], HARNESS_WALL: emitted[EMITTED_WALL]}
+        return pimm.Time(**emitted, **{HARNESS_WORLD: emitted[EMITTED_WORLD], HARNESS_WALL: emitted[EMITTED_WALL]})
+
+    def _output_time(self, outputs: Mapping[str, Any]) -> pimm.Time | None:
+        if self._writer is None or not outputs:
+            return None
+        conflicts = outputs.keys() & (
+            self.commands.keys() | self.observations.keys() | self.privileged.keys() | {eval_keys.INSTRUCTION}
         )
-        self._append({eval_keys.INSTRUCTION: instruction}, timestamps)
-        self._recorded_instruction = instruction
+        if conflicts:
+            raise ValueError(f'Policy outputs share recorded signal names: {sorted(conflicts)}')
+        return self._record_time()
 
     def _convert_and_record(
         self,
@@ -798,9 +815,12 @@ class Harness(pimm.ControlSystem):
                 refuse_unstated_pose_commands(step.commands, stated_poses)
                 emit_started_ns = time.perf_counter_ns()
                 self._telemetry.step()
+                output_time = self._output_time(step.outputs)
                 messages = {name: self.commands[name].emit(value) for name, value in step.commands.items()}
                 step_ms[telemetry_keys.ATTR_STEP_EMIT_MS] = (time.perf_counter_ns() - emit_started_ns) / 1e6
                 if self._writer is not None:
+                    if output_time is not None:
+                        self._append(step.outputs, output_time, policy_outputs=True)
                     for name, message in messages.items():
                         self._convert_and_record(name, message, self._embodiment.commands[name].serializer)
             finally:
@@ -864,6 +884,7 @@ class Harness(pimm.ControlSystem):
         finally:
             self._writer = None
             self._recorded_signals.clear()
+            self._recorded_outputs.clear()
             self._recorded_privileged.clear()
             self._obs_by_signal.clear()
             self._estop = None
