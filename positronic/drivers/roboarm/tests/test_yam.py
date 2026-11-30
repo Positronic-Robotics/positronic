@@ -1129,6 +1129,16 @@ def test_the_state_tells_that_the_arm_is_at_its_reach_limit_until_a_target_insid
     assert rig.states.emitted[-1][1].at_reach_limit is False
 
 
+def test_the_state_tells_that_the_arm_is_at_its_reach_limit_after_a_blocking_move_out_of_reach(world, rig):
+    rig.raise_arm()
+    move = _sync_caller(world, rig)
+    far = geom.Transform3D(np.array([10.0, 0.0, 0.0]), geom.Rotation.identity)
+    _until_answered(rig, move(command.CartesianPosition(far)), within_s=5)
+    assert rig.states.emitted[-1][1].at_reach_limit is True
+    _until_answered(rig, move(command.JointPosition(RAISED)))
+    assert rig.states.emitted[-1][1].at_reach_limit is False
+
+
 def test_a_blocking_move_past_the_chain_limit_never_sends_a_target_past_it(world, rig):
     rig.raise_arm()
     folded = RAISED.copy()

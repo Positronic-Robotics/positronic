@@ -360,10 +360,6 @@ class _HardwareChain(Protocol):
     motor_chain: _ControlLoop
 
 
-class _OutOfReach(ValueError):
-    """A pose that the IK finds no joints for."""
-
-
 class _Arm(DriverRun[command.CommandType]):
     """Control and report one YAM arm and its gripper for a driver run."""
 
@@ -557,10 +553,11 @@ class _Arm(DriverRun[command.CommandType]):
         return np.asarray(obs[_JOINT_POS], dtype=np.float64), self.read_grip(obs)
 
     def _ik(self, world_pose: geom.Transform3D, q: np.ndarray) -> np.ndarray:
-        """IK in the arm-base frame."""
+        """IK in the arm-base frame. Set ``at_reach_limit`` for a pose that is out of reach."""
         solution = self._kin.ik(self._base_pose.inv * world_pose, q, *self._joint_range)
         if solution is None:
-            raise _OutOfReach(f'{world_pose} is out of reach')
+            self.at_reach_limit = True
+            raise ValueError(f'{world_pose} is out of reach')
         return solution
 
     def to_joints(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
@@ -599,12 +596,8 @@ class _Arm(DriverRun[command.CommandType]):
 
     def streamed_target(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
         """The joint target of a streamed command, guarded; reject one that is not a finite joint position. Set
-        ``at_reach_limit`` for a target that is out of reach or past the joint range."""
-        try:
-            target = self.finite_target(cmd, q)
-        except _OutOfReach:
-            self.at_reach_limit = True
-            raise
+        ``at_reach_limit`` for a target past the joint range."""
+        target = self.finite_target(cmd, q)
         self.at_reach_limit = not np.array_equal(np.clip(target, *self._joint_range), target)
         return self._guarded(q, target)
 
