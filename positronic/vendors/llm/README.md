@@ -92,6 +92,7 @@ Defaults are experimental bounds for supervised testing:
 | `max_calls` / `max_invalid` | 100 / 3 |
 | `camera_keys` | `image.wrist`, `image.exterior` |
 | `camera_mounts` | none |
+| `place_before_release` / `gripper_close_time` | off / none |
 | `arms` / `min_hand_distance` / `max_tracking_error` | `ONE_ARM` (one arm with no name) / 0.1 m / 0.005 m |
 | `image_size` | 640 pixels on the longest edge; aspect ratio preserved |
 | `image_horizon` | Frames of the most recent 3 observations |
@@ -104,6 +105,8 @@ Set, for example, `--policy.motion.max_translation=0.02` or `--policy.images=on_
 ```bash
 '--policy.camera_mounts=[{"camera": "image.wrist", "position_m": [-0.074, 0.031, -0.126], "view": [0.313, 0.008, 0.95], "image_up": [-0.95, -0.016, 0.313]}]'
 ```
+
+`--policy.place_before_release=True` tells the model in the prompt to put an object down on its support and turn it to its final pose before it opens the gripper. `--policy.gripper_close_time` is the time in seconds that the gripper needs to close on an object. It must be longer than `motion.grip_hold`. When it is set, the prompt states it and tells the model to end a grasp path at the closing waypoint and to lift in the next path. The close time is a fact of the robot, so a run sets it for its embodiment. Without them, the prompt holds none of this text.
 
 A path plays its waypoints in order, with no observation between them. Translation is linear and rotation follows the shortest spherical interpolation. The first segment starts from the latest measured pose, and each later segment from the previous bounded waypoint. Oversized translation and rotation are clamped independently to the per-segment limits, preserving the translation direction and shortest rotation path. A waypoint sets its gripper at the start of its segment. When the gripper changes, the hand holds still at the waypoint for `motion.grip_hold`. The processor waits one sampling period after the final command before requesting the next decision. The tool result and recorded acceptance contain the bounded waypoints, whether any was clamped, and the trajectory duration including that final period. The next observation reports the final waypoint as `previous_target` alongside the measured state; scheduling a path does not confirm arrival. Malformed tool arguments still require correction. The driver performs inverse kinematics and enforces its own joint constraints. These bounds are not collision detection or contact-force limits.
 
