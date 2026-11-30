@@ -241,14 +241,15 @@ class DriverRun(Generic[T]):
 
 
 @contextmanager
-def log_failure(request: object) -> Iterator[None]:
+def log_failure(request: object, device: str | None = None) -> Iterator[None]:
     """Log whatever the block raises against ``request``, the counterpart of ``pimm.calls.raise_to`` for a
-    setpoint nobody is waiting on."""
+    setpoint nobody is waiting on. ``device`` names the device that refused it."""
     try:
         yield
     # rules-allow: swallowed-error — a command stream cannot end the run; the next setpoint supersedes
     except Exception as exc:
-        logger.warning(f'{request} not applied: {exc}')
+        refused_by = '' if device is None else f' to {device}'
+        logger.warning(f'{request} not applied{refused_by}: {exc}')
 
 
 _GRIP_TIMEOUT_S = 3.0  # fingers stopped by what they are holding never reach their target

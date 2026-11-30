@@ -14,6 +14,7 @@ from ..models import GRIPPER_SITE, YAM_JOINT_NAMES, YAM_MJCF_PATH
 
 IK_POS_TOL = 1e-3  # meters; FK-verify acceptance for an IK solution after limit clamping
 IK_ROT_TOL = 1e-2  # radians
+IK_STEPS_PER_START = 30  # LM steps; a start near its target converges in fewer than 20
 
 
 # TODO(#517): move this MJCF FK/IK beside `drivers/roboarm/kinematics.py`, in its vocabulary, so the MuJoCo sim
@@ -71,6 +72,7 @@ class YamKinematics:
                 target.translation,
                 target.rotation.as_quat,
                 rot_weight=0.5,
+                max_steps=IK_STEPS_PER_START,
             )
             q = qpos[self._qpos_ids].copy()
             # A revolute joint at q ± 2π is the same pose; wrap out-of-range entries back in when they fit.

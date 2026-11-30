@@ -1249,7 +1249,7 @@ class Robot(pimm.ControlSystem):
             serving.q_target, serving.grip_target = yield from arm.sync_move(asked, q, receipt)
             serving.idle_since = clock.now()
         elif asked is not None:
-            with log_failure(asked):
+            with log_failure(asked, f'the YAM arm on {self._channel}'):
                 serving.q_target = arm.streamed_target(asked, q)
                 taken = receipt
             serving.idle_since = clock.now()
