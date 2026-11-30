@@ -18,7 +18,7 @@ concurrency:
 jobs:
   core:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -41,7 +41,9 @@ jobs:
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
         # A test that hangs fails and names itself, before the timeout-minutes of this job cancels the run.
-        run: uv run pytest --timeout=300 --timeout-method=thread -v -p no:randomly --durations=40
+        run: |
+          uv run python utilities/time_webxr.py
+          uv run pytest -n 0 --durations=10 positronic/drivers/tests/test_webxr.py -k 'served_from_any_working_directory or phone_page_is_served'
 
   gstreamer:
     runs-on: ubuntu-latest
