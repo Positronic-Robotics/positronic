@@ -24,6 +24,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path(__file__).with_name('api_owner_review.toml')
 COMMENT_MARKER = '<!-- api-owner-review -->'
+# A `guarded_classes` entry `module:*dataclasses` guards each top-level dataclass of the module.
+EVERY_DATACLASS = '*dataclasses'
 
 
 @dataclass(frozen=True)
@@ -292,17 +294,44 @@ def field_changes(name: str, old: dict[str, str], new: dict[str, str]) -> Iterat
         yield f'The fields of `{name}` have a changed order'
 
 
+def is_dataclass(node: ast.ClassDef) -> bool:
+    decorators = (dotted(item.func if isinstance(item, ast.Call) else item) for item in node.decorator_list)
+    return any(ref and ref.rpartition('.')[2] == 'dataclass' for ref in decorators)
+
+
+def dataclass_names(index: Index, module_name: str) -> list[str]:
+    """The dataclasses that the module defines at its top level."""
+    module = index.modules.get(module_name)
+    classes = module.classes.items() if module else ()
+    return [qualname for qualname, node in classes if '.' not in qualname and is_dataclass(node)]
+
+
+def class_changes(base: Index, head: Index, key: str) -> Iterator[str]:
+    if (old := base.find(key)) is None:
+        sys.exit(f'The config names `{key}`, which the base revision does not define')
+    if (new := head.find(key)) is None:
+        yield f'`{class_name(key)}` is removed or moved'
+        return
+    (_, old_class), (_, new_class) = old, new
+    (old_methods, old_fields), (new_methods, new_fields) = members(old_class), members(new_class)
+    yield from method_changes(class_name(key), old_methods, new_methods)
+    yield from field_changes(class_name(key), old_fields, new_fields)
+
+
 def guarded_class_changes(base: Index, head: Index, config: Config) -> Iterator[str]:
-    for key in config.guarded_classes:
-        if (old := base.find(key)) is None:
-            sys.exit(f'The config names `{key}`, which the base revision does not define')
-        if (new := head.find(key)) is None:
-            yield f'`{class_name(key)}` is removed or moved'
+    for entry in config.guarded_classes:
+        module_name, _, name = entry.partition(':')
+        if name != EVERY_DATACLASS:
+            yield from class_changes(base, head, entry)
             continue
-        (_, old_class), (_, new_class) = old, new
-        (old_methods, old_fields), (new_methods, new_fields) = members(old_class), members(new_class)
-        yield from method_changes(class_name(key), old_methods, new_methods)
-        yield from field_changes(class_name(key), old_fields, new_fields)
+        if module_name not in base.modules:
+            sys.exit(f'The config names `{entry}`, and the base revision has no module `{module_name}`')
+        old, new = dataclass_names(base, module_name), dataclass_names(head, module_name)
+        yield from (f'`{added}` is a new dataclass in `{module_name}`' for added in new if added not in old)
+        for guarded in old:
+            if guarded not in new and head.find(f'{module_name}:{guarded}'):
+                yield f'`{guarded}` is no longer a dataclass'
+            yield from class_changes(base, head, f'{module_name}:{guarded}')
 
 
 def find_changes(

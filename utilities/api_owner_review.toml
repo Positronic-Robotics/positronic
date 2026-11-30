@@ -4,14 +4,11 @@
 owners = ["vertix"]
 
 # An added, removed or changed public method or field of one of these classes. Write `module:Class`.
+# `module:*dataclasses` guards each top-level dataclass of the module, and a new dataclass there is a finding.
 guarded_classes = [
     "positronic.policy.codecs.base:Codec",
     "positronic.policy.base:Processor",
-    "positronic.eval:Observation",
-    "positronic.eval:Command",
-    "positronic.eval:Embodiment",
-    "positronic.eval:Task",
-    "positronic.eval:Eval",
+    "positronic.eval:*dataclasses",
 ]
 
 # A new class that subclasses one of these, directly or through other classes. Write `module:Class`.

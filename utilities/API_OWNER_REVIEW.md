@@ -36,7 +36,10 @@ A review runs the check again. On a pull request from a fork, run the check agai
 Edit `api_owner_review.toml`:
 
 - add a class to `guarded_classes` or `new_subclasses_of` as `module:Class`, for example
-  `positronic.eval:Eval`;
+  `positronic.policy.base:Processor`;
+- add `module:*dataclasses` to `guarded_classes` to guard each top-level dataclass of a module, for example
+  `positronic.eval:*dataclasses`. A new dataclass in that module, or a class that stops being a dataclass, is
+  a finding;
 - add a file or a directory to `guarded_paths` as a glob, for example `positronic/policy/base.py` or
   `positronic/dataset/*`. A `*` also matches a `/`;
 - add a GitHub login to `owners`.

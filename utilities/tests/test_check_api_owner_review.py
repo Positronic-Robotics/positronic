@@ -193,6 +193,31 @@ def test_a_new_field_on_a_guarded_dataclass_is_found(config):
     assert changes(config, {'pkg/eval.py': source}) == ['Field `Eval.simulated` is added']
 
 
+@pytest.fixture
+def every_dataclass_config(config):
+    return dataclasses.replace(config, guarded_classes=(f'pkg.eval:{gate.EVERY_DATACLASS}',))
+
+
+def test_a_new_dataclass_in_a_module_that_guards_every_dataclass_is_found(every_dataclass_config):
+    source = BASE_SOURCES['pkg/eval.py'] + b'\n\n@dataclass(frozen=True)\nclass Task:\n    name: str\n'
+    assert changes(every_dataclass_config, {'pkg/eval.py': source}) == ['`Task` is a new dataclass in `pkg.eval`']
+
+
+def test_a_plain_class_in_a_module_that_guards_every_dataclass_is_not_found(every_dataclass_config):
+    source = BASE_SOURCES['pkg/eval.py'] + b'\n\nclass Helper:\n    def run(self): ...\n'
+    assert changes(every_dataclass_config, {'pkg/eval.py': source}) == []
+
+
+def test_a_field_change_on_a_dataclass_of_a_guarded_module_is_found(every_dataclass_config):
+    source = BASE_SOURCES['pkg/eval.py'] + b'    simulated: bool = False\n'
+    assert changes(every_dataclass_config, {'pkg/eval.py': source}) == ['Field `Eval.simulated` is added']
+
+
+def test_a_class_that_stops_being_a_dataclass_is_found(every_dataclass_config):
+    source = BASE_SOURCES['pkg/eval.py'].replace(b'@dataclass\n', b'')
+    assert changes(every_dataclass_config, {'pkg/eval.py': source}) == ['`Eval` is no longer a dataclass']
+
+
 def test_a_changed_default_or_order_of_dataclass_fields_is_found(config):
     default = BASE_SOURCES['pkg/eval.py'].replace(b'= 1.0', b'= 2.0')
     assert changes(config, {'pkg/eval.py': default}) == ['Field `Eval.timeout_sec` is changed']
@@ -257,7 +282,10 @@ def test_each_class_in_the_config_exists_in_this_repository():
         path = path if (gate.REPO_ROOT / path).exists() else Path(*parts, '__init__.py')
         sources[path.as_posix()] = (gate.REPO_ROOT / path).read_bytes()
     index = gate.Index(sources)
-    assert [key for key in config.guarded_classes + config.new_subclasses_of if index.find(key) is None] == []
+    every_dataclass = [key for key in config.guarded_classes if key.endswith(f':{gate.EVERY_DATACLASS}')]
+    assert [key for key in every_dataclass if not gate.dataclass_names(index, key.partition(':')[0])] == []
+    named = [key for key in config.guarded_classes + config.new_subclasses_of if key not in every_dataclass]
+    assert [key for key in named if index.find(key) is None] == []
 
 
 def review(login, state, commit_id=HEAD_SHA):
