@@ -4,7 +4,7 @@ import math
 import threading
 import time
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -439,7 +439,7 @@ def stated_pose_signals(declared: dict[str, EEFrame], rig: dict[str, EEFrame]) -
     return frozenset(declared.keys() & rig.keys())
 
 
-def refuse_unstated_pose_commands(commands: Commands, stated_poses: frozenset[str]) -> None:
+def refuse_unstated_pose_commands(commands: Commands, stated_poses: Collection[str]) -> None:
     """Raise when ``commands`` holds a pose command on a channel whose pose signal is not in ``stated_poses``."""
     unstated = sorted(
         name
@@ -808,6 +808,7 @@ class Harness(pimm.ControlSystem):
                 finally:
                     step_ms[telemetry_keys.ATTR_STEP_POLICY_MS] = (time.perf_counter_ns() - policy_started_ns) / 1e6
                 assert step is not None, 'a policy must yield a Step for each observation'
+                ended = _PolicyEnded(step.end, runtime.time_ns) if step.end is not None else None
                 if unknown := sorted(step.commands.keys() - self._embodiment.commands.keys()):
                     raise PolicyCommandError(
                         f'The step names {unknown}, and the embodiment takes only {sorted(self._embodiment.commands)}'
@@ -826,7 +827,7 @@ class Harness(pimm.ControlSystem):
             finally:
                 if span.is_recording():
                     telemetry.set_attrs(span, **step_ms)
-        return next_wake_ns(started_at_ns, step.resume_at_ns)
+        return ended if ended is not None else next_wake_ns(started_at_ns, step.resume_at_ns)
 
     @staticmethod
     def _trial_terminal(
