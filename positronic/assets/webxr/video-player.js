@@ -11,12 +11,83 @@ const PANEL_CYCLE = [PANEL_MODE.ON_BLACK, PANEL_MODE.NO_TASK, PANEL_MODE.CLEAR_B
 // The height of the plane in meters, 2 m in front of the eyes. The view with the column of the other cameras is wider
 const PANEL_HEIGHT_M = 0.85;
 
+// The age of the video from which the age line is amber, and from which it is red and says VIDEO STALE
+const AGE_WARN_MS = 300;
+const AGE_STALE_MS = 500;
+const AGE_COLOUR = { fresh: '#ffffff', warn: '#ffd166', stale: '#ff4d4d', unknown: '#b0b0b0' };
+// The height of the age line in meters, the size of its canvas in pixels, and how often it draws its text again
+const AGE_HEIGHT_M = 0.06;
+const AGE_CANVAS = { width: 512, height: 64 };
+const AGE_REDRAW_MS = 100;
+
+// The text and the colour of the age line for an age of `WebRTCVideo.videoAge`
+export function ageText(age) {
+  if (age === null) return { text: 'Video: no frame yet', colour: AGE_COLOUR.unknown };
+  if (age.ageMs === null) {
+    if (age.shownMs < AGE_STALE_MS) return { text: 'Video age unknown', colour: AGE_COLOUR.unknown };
+    return { text: `VIDEO STALE: no frame for ${(age.shownMs / 1000).toFixed(1)} s`, colour: AGE_COLOUR.stale };
+  }
+  if (age.ageMs >= AGE_STALE_MS) {
+    return { text: `VIDEO STALE ${(age.ageMs / 1000).toFixed(1)} s`, colour: AGE_COLOUR.stale };
+  }
+  const colour = age.ageMs >= AGE_WARN_MS ? AGE_COLOUR.warn : AGE_COLOUR.fresh;
+  return { text: `Video ${Math.round(age.ageMs)} ms`, colour };
+}
+
+// The age of the video on a line above the top right corner of the plane. The page draws it, so it counts on while the
+// video is frozen
+class AgeLine {
+  constructor() {
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = AGE_CANVAS.width;
+    this.canvas.height = AGE_CANVAS.height;
+    this.texture = new THREE.CanvasTexture(this.canvas);
+    this.material = new THREE.MeshBasicMaterial({ map: this.texture, transparent: true });
+    this.width = AGE_HEIGHT_M * AGE_CANVAS.width / AGE_CANVAS.height;
+    this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(this.width, AGE_HEIGHT_M), this.material);
+    this.text = null;
+    this.drawnAt = -Infinity;
+  }
+
+  // Put the line above the top right corner of a plane `planeWidth` meters wide
+  place(planeWidth) {
+    this.mesh.position.set((planeWidth - this.width) / 2, (PANEL_HEIGHT_M + AGE_HEIGHT_M) / 2 + 0.01, 0);
+  }
+
+  show(age, now) {
+    if (now - this.drawnAt < AGE_REDRAW_MS) return;
+    this.drawnAt = now;
+    const { text, colour } = ageText(age);
+    if (text === this.text) return;
+    this.text = text;
+    const context = this.canvas.getContext('2d');
+    context.clearRect(0, 0, AGE_CANVAS.width, AGE_CANVAS.height);
+    context.font = `bold ${AGE_CANVAS.height * 0.6}px system-ui, sans-serif`;
+    const textWidth = context.measureText(text).width;
+    const pad = AGE_CANVAS.height * 0.2;
+    context.fillStyle = 'rgba(0, 0, 0, 0.6)';
+    context.fillRect(AGE_CANVAS.width - textWidth - 2 * pad, 0, textWidth + 2 * pad, AGE_CANVAS.height);
+    context.fillStyle = colour;
+    context.textAlign = 'right';
+    context.textBaseline = 'middle';
+    context.fillText(text, AGE_CANVAS.width - pad, AGE_CANVAS.height / 2);
+    this.texture.needsUpdate = true;
+  }
+
+  dispose() {
+    this.texture.dispose();
+    this.material.dispose();
+    this.mesh.geometry.dispose();
+  }
+}
+
 export class WebXRVideoPlayer {
     constructor() {
         this.videoTexture = null;
         this.videoMaterial = null;
         this.videoPlane = null;
         this.videoGroup = null;
+        this.ageLine = null;
         this.video = null;
         this.rtc = null;
         this.scene = null;
@@ -81,6 +152,9 @@ export class WebXRVideoPlayer {
         // Create a group to hold the video plane
         this.videoGroup = new THREE.Group();
         this.videoGroup.add(this.videoPlane);
+        this.ageLine = new AgeLine();
+        this.ageLine.place(this.videoPlane.scale.x);
+        this.videoGroup.add(this.ageLine.mesh);
         this.scene.add(this.videoGroup);
         this.mode = PANEL_MODE.ON_BLACK;
         this.applyMode();
@@ -92,6 +166,7 @@ export class WebXRVideoPlayer {
     fitPlane() {
         if (this.video.videoHeight === 0) return;
         this.videoPlane.scale.x = PANEL_HEIGHT_M * this.video.videoWidth / this.video.videoHeight;
+        this.ageLine.place(this.videoPlane.scale.x);
     }
 
     update() {
@@ -110,6 +185,8 @@ export class WebXRVideoPlayer {
         // Update video plane position and orientation
         this.videoGroup.position.copy(cameraPosition).add(offset);
         this.videoGroup.quaternion.copy(cameraQuaternion);
+        const now = performance.now();
+        this.ageLine.show(this.rtc.videoAge(now), now);
     }
 
     applyMode() {
@@ -152,6 +229,9 @@ export class WebXRVideoPlayer {
         }
         if (this.videoPlane) {
             this.videoPlane.geometry.dispose();
+        }
+        if (this.ageLine) {
+            this.ageLine.dispose();
         }
         if (this.videoGroup && this.scene) {
             this.scene.remove(this.videoGroup);

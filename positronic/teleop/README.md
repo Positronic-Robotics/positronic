@@ -13,9 +13,11 @@ The service runs on the same machine as the run, or on another machine (see
 The service prepares each session until the person presses Ready. Each session declares stock components in its
 client stack:
 - `end_on_field` ends the run when a reply carries the Complete or the Give up of the person;
+- `stamp_observation_age` adds the age of the camera images, so that the headset shows the age of the video;
 - `hold_latest_commands` emits the latest operator commands on every tick until the next reply replaces them;
 - `change_ee_frame` states the grip point `gripper` as the frame of the pose and of the target of each arm;
-- `observation_codec` sends the task, the pose and the grip of each arm, and the camera images of the robot;
+- `observation_codec` sends the task, the pose and the grip of each arm, and the camera images of the robot and their
+  age;
 - `absolute_position_action` decodes a pose and grip for one arm. A two-arm session uses two instances in parallel,
   one for `action.left` and one for `action.right`. `end_command` gives the end of a trial to `end_on_field`.
 - `encode_images` sends each camera image as JPEG. With the session parameter `video_bitrate`, `encode_video` sends
@@ -167,8 +169,35 @@ Conversion for training picks its own keys from the recording.
 - `positronic teleop` sends the headset video at up to 30 frames per second, as one WebRTC video track.
   `--webxr.video_fps=<frames per second>` changes the frame rate. The bit rate follows the estimate of the headset
   browser, so a slow Wi-Fi lowers the quality.
-- Each 5 s the service logs the video that the headset page shows: the frames, the age of a frame from the encoder
-  to the page, and the stalls (`Video over WebRTC: ...`).
+- Above the top right corner of the panel, the headset shows the age of the video, for example `Video 180 ms`. See
+  [Video age](#video-age).
+- Each 5 s the service logs the video that the headset page shows: the frames, the age of a frame from the camera and
+  from the encoder to the page, and the stalls (`Video over WebRTC: ...`).
+
+### Video age
+
+The age of the video goes from the camera to the show of the frame in the headset. The run states the age of each
+camera image when it sends the frame request, and the page adds the time from the service to the show. The page
+draws the age, so it counts on while the video is frozen.
+
+| Age line | What it means |
+|---|---|
+| `Video 180 ms`, white | the age is less than 300 ms |
+| `Video 350 ms`, amber | the age is 300 ms or more |
+| `VIDEO STALE 1.2 s`, red | the age is 500 ms or more: what you see is old |
+| `Video age unknown`, grey | the page does not know the age: in the first second of a connection, or in a browser that gives no RTP time of a frame |
+| `VIDEO STALE: no frame for 1.2 s`, red | the page does not know the age, and no new frame came for 500 ms or more |
+
+The age does not include these parts:
+- the time from the capture to the hand-off of the camera driver;
+- the time from the frame request of the run to the service, which is less than 1 ms on the Unix socket. Over a
+  network, it is about one half of the round trip;
+- the time from the show of the frame to the light of the display, about one refresh of the display.
+
+So the true delay is longer than the age. [Measure the delay from the camera to the eye](#measure-the-delay-from-the-camera-to-the-eye)
+on each rig to know by how much.
+
+The age of a view with no camera image, such as the text alone over the room, starts when the service sends it.
 
 ## Collect demonstrations in MuJoCo
 
@@ -397,6 +426,22 @@ Do this check once on each rig before its first human trial.
 5. Check the recording. The first `robot_command` and `target_grip` samples should come when control turned on.
 
 If the arm moves in step 3, stop the run, and report it before any human trial on that rig.
+
+### Measure the delay from the camera to the eye
+
+Do this once on each rig, and again after a change of the cameras, the network or the video settings. You need a
+second phone that films at 240 frames per second (slow motion), and a screen that shows a clock in milliseconds, for
+example a web stopwatch on a laptop.
+
+1. Start the service and a teleop run, and press Ready. Use the camera and the network of the real work.
+2. Put the clock in front of the main camera, so that the headset shows it.
+3. Hold the headset beside the clock, with a lens to the phone. Film the clock and the lens together for 10 s.
+4. In the film, find 10 frames in which both clocks are sharp. In each, subtract the time in the lens from the time on
+   the clock. The median of the 10 differences is the delay from the camera to the eye.
+5. Write down the delay and the age line of the headset at the same time. The difference is the part that the age
+   does not include.
+6. Record the rig, the cameras, the network path (for example a relay of the tailnet or a direct path), the delay
+   and the age.
 
 On a bimanual rig, use `--policy=@positronic.cfg.policy.teleop_yam`, and do steps 3 to 5 for each arm. The signals are
 `robot_command.left`, `target_grip.left`, `robot_command.right` and `target_grip.right`.

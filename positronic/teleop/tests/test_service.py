@@ -65,7 +65,7 @@ from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.executor import Executor
 from positronic.policy.keys import END
-from positronic.policy.processors import EndOnField, HoldLatestCommands
+from positronic.policy.processors import EndOnField, HoldLatestCommands, StampObservationAge
 from positronic.policy.remote import RemotePolicy, declared_stack
 from positronic.policy.sequential import Sequential
 from positronic.teleop import command, protocol, scripted_headset
@@ -98,7 +98,12 @@ OBS = {
     keys.TASK: 'pick up the cube',
     keys.EXTERIOR_IMAGE: np.full((48, 64, 3), 128, dtype=np.uint8),
 }
-FRAME_REQUEST = {protocol.TASK: OBS[keys.TASK], protocol.EE_POSE: OBS[keys.EE_POSE], protocol.GRIP: [OBS[keys.GRIP]]}
+FRAME_REQUEST = {
+    protocol.TASK: OBS[keys.TASK],
+    protocol.EE_POSE: OBS[keys.EE_POSE],
+    protocol.GRIP: [OBS[keys.GRIP]],
+    policy_keys.OBS_AGE_SEC: None,
+}
 ARM_POSES = {
     keys.LEFT_ARM: geom.Transform3D(np.array([0.3, 0.3, 0.4]), geom.Rotation.from_quat([0.0, 1.0, 0.0, 0.0])),
     keys.RIGHT_ARM: geom.Transform3D(np.array([0.3, -0.3, 0.4]), geom.Rotation.from_quat([0.0, 1.0, 0.0, 0.0])),
@@ -644,7 +649,7 @@ def test_the_control_line_of_the_view_is_yellow_while_control_is_off_and_green_w
     service, socket_path, runtime
 ):
     def colours() -> set[str]:
-        view = service.view()
+        view = service.view().image
         shown = {'on': TeleopService.CONTROL_ON_COLOUR, 'off': TeleopService.CONTROL_OFF_COLOUR}
         return {name for name, colour in shown.items() if (view == colour).all(axis=-1).any()}
 
@@ -791,11 +796,45 @@ def test_the_service_shows_the_camera_image_of_the_run(service, socket_path, run
         run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE], **params)
         # The view is black until the first frame request brings the image. The first H.264 frame writes to new memory
         # of the encoder, and on a loaded host its page faults can take 10 s.
-        _drive_until(run, lambda _: service.view()[height // 2, width // 2].any(), seconds=30.0)
-        view = service.view()
+        _drive_until(run, lambda _: service.view().image[height // 2, width // 2].any(), seconds=30.0)
+        view = service.view().image
         assert view.shape == (height, width, 3)
         assert abs(int(view[height // 2, width // 2, 0]) - 128) < 10
         run.close()
+
+
+def test_the_view_carries_the_capture_time_of_the_camera_image_from_the_age_that_the_run_states(
+    service, socket_path, runtime
+):
+    with _Headset(service) as headset:
+        run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE])
+        _drive_until(run, lambda _: service.view().captured_ns is not None)
+        runtime.start_tick(time.monotonic_ns() - 300_000_000)
+        sent_ns = time.monotonic_ns()
+        _drive_until(run, lambda _: service.view().captured_ns < sent_ns - 250_000_000)
+        assert sent_ns - service.view().captured_ns < 1_300_000_000
+        assert service.view(camera=False).captured_ns is None, 'a view with no camera image has no capture time'
+        run.close()
+
+
+def test_the_age_of_a_camera_image_starts_at_its_arrival_when_the_run_does_not_know_it(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect, session_query(cameras=[keys.EXTERIOR_IMAGE]))
+    image = encode_jpeg(np.zeros((48, 64, 3), np.uint8))
+    before_ns = time.monotonic_ns()
+    connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: image})
+    assert before_ns <= service.view().captured_ns <= time.monotonic_ns()
+    connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: image, policy_keys.OBS_AGE_SEC: 2.0})
+    assert service.view().captured_ns <= time.monotonic_ns() - 2_000_000_000
+
+
+def test_the_view_of_two_cameras_carries_the_capture_time_of_the_older_image(service, socket_path, connect):
+    query = session_query(cameras=[keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE])
+    connection = _readied_connection(service, socket_path, connect, query)
+    image = encode_jpeg(np.zeros((48, 64, 3), np.uint8))
+    images = dict.fromkeys((keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE), image)
+    connection.frame({**FRAME_REQUEST, **images, policy_keys.OBS_AGE_SEC: 5.0})
+    service.take_images({keys.EXTERIOR_IMAGE: np.zeros((48, 64, 3), np.uint8)}, 0.0)
+    assert service.view().captured_ns <= time.monotonic_ns() - 5_000_000_000
 
 
 def test_the_client_sends_the_cameras_that_the_session_names(service, socket_path, runtime):
@@ -1048,8 +1087,9 @@ def test_session_params_refuse_an_operator_position_that_is_no_operator_position
 
 def test_the_client_stack_ends_the_run_outside_a_schedule_that_asks_for_one_frame_at_a_time():
     stack = TeleopModel.client_stack(protocol.SessionParams(cameras=(keys.WRIST_IMAGE,)))
-    end, playback, codec = stack['seq']
+    end, stamp, playback, codec = stack['seq']
     assert end['name'] == EndOnField.WIRE_NAME
+    assert stamp['name'] == StampObservationAge.WIRE_NAME
     assert playback['name'] == HoldLatestCommands.WIRE_NAME
     assert EndCommand.WIRE_NAME in json.dumps(codec)
 
@@ -1070,7 +1110,7 @@ def test_the_client_stack_states_the_grip_point_as_the_frame_of_the_pose_and_the
 )
 def test_an_h264_session_asks_for_frames_at_most_at_the_video_frame_rate(params, fps):
     stack = TeleopModel.client_stack(protocol.SessionParams(cameras=(keys.WRIST_IMAGE,), **params))
-    assert stack['seq'][1] == HoldLatestCommands(fps).to_spec()
+    assert stack['seq'][2] == HoldLatestCommands(fps).to_spec()
 
 
 @pytest.mark.parametrize(
@@ -1414,14 +1454,14 @@ def test_the_view_leaves_the_camera_image_of_the_display_unchanged(service, sock
 
 
 def test_the_service_takes_no_camera_image_outside_a_running_trial(service):
-    service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]})
+    service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]}, None)
     assert service.state().cameras == () and service.camera_feeds() == {}
 
 
 def test_the_camera_feeds_count_the_images_of_the_last_feed_span(service, socket_path, connect, monkeypatch):
     _readied_connection(service, socket_path, connect, session_query(cameras=[keys.EXTERIOR_IMAGE]))
     for _ in range(4):
-        service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]})
+        service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]}, None)
     [(name, feed)] = service.camera_feeds().items()
     assert name == keys.EXTERIOR_IMAGE and service.state().cameras == (keys.EXTERIOR_IMAGE,)
     assert feed.rate_hz == 4 / TeleopService.FEED_SEC and 0 <= feed.age_sec < 1
@@ -1442,7 +1482,7 @@ def test_the_headset_shows_the_first_camera_or_the_one_that_the_session_names(so
         encoded = {name: encode_jpeg(image) for name, image in images.items()}
         connection.frame({**FRAME_REQUEST, **encoded})
         shown = keys.WRIST_IMAGE if headset_camera is None else headset_camera
-        assert _main_level(service.view()) == images[shown][0, 0, 0]
+        assert _main_level(service.view().image) == images[shown][0, 0, 0]
         assert service.state().cameras == (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
         connection.close()
 
@@ -1470,25 +1510,25 @@ def test_the_headset_shows_the_other_cameras_in_a_column_beside_the_main_camera(
         connection.frame(frame)
         connection.frame(frame)
         width, height = VIEW_SIZE
-        view = service.view()
+        view = service.view().image
         assert view.shape == (height, width + OTHERS_WIDTH, 3)
         assert _main_level(view) == 200
         assert _column_levels(view, 2) == [50, 120]
         service.choose_camera(keys.WRIST_IMAGE)
-        assert _main_level(service.view()) == 50
-        assert _column_levels(service.view(), 2) == [200, 120]
-        assert _column_levels(service.view(camera=False), 2) == [0, 0], 'a clear panel shows the text alone'
+        assert _main_level(service.view().image) == 50
+        assert _column_levels(service.view().image, 2) == [200, 120]
+        assert _column_levels(service.view(camera=False).image, 2) == [0, 0], 'a clear panel shows the text alone'
         connection.close()
 
 
 def test_the_headset_view_keeps_its_size_from_the_wait_for_a_trial_to_the_trial(socket_path, connect):
     station = (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
     with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, cameras=station) as service:
-        idle = service.view()
+        idle = service.view().image
         connection = _readied_connection(service, socket_path, connect)
         image = encode_jpeg(np.full((24, 32, 3), 50, np.uint8))
         connection.frame({**FRAME_REQUEST, **dict.fromkeys(station, image)})
-        assert service.view().shape == idle.shape
+        assert service.view().image.shape == idle.shape
         connection.close()
 
 
@@ -1504,12 +1544,12 @@ def test_the_wait_for_ready_shows_the_cameras_of_its_session_and_not_those_of_th
         connection = connect(socket_path, session_query(cameras=cameras))
         _until_phase(service, Phase.READY_WAIT)
         assert service.cameras().names == tuple(cameras)
-        waiting = service.view()
+        waiting = service.view().image
         _take(service, _buttons(b=1.0))
         _take(service, _buttons())
         connection.wait_open()
         connection.frame({**FRAME_REQUEST, **dict.fromkeys(cameras, image)})
-        assert service.view().shape == waiting.shape
+        assert service.view().image.shape == waiting.shape
         connection.close()
 
 
@@ -1547,7 +1587,7 @@ def test_a_session_of_one_camera_shows_that_camera_with_no_column(socket_path, c
     with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
         connection = _readied_connection(service, socket_path, connect, query)
         connection.frame({**FRAME_REQUEST, keys.WRIST_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
-        assert service.view().shape == (48, 64, 3)
+        assert service.view().image.shape == (48, 64, 3)
         connection.close()
 
 
@@ -1591,10 +1631,10 @@ def test_the_camera_that_the_teleoperator_chose_goes_before_the_one_of_the_sessi
         connection.frame(frame)
         connection.frame(frame)
         service.choose_camera(keys.EXTERIOR_IMAGE)
-        assert _main_level(service.view()) == 200
+        assert _main_level(service.view().image) == 200
         assert service.cameras().shown == keys.EXTERIOR_IMAGE
         service.choose_camera(None)
-        assert _main_level(service.view()) == 50
+        assert _main_level(service.view().image) == 50
         service.choose_camera(keys.EXTERIOR_IMAGE)
         connection.close()
         _until_cleared(service)
@@ -1609,34 +1649,34 @@ def test_a_view_with_no_camera_shows_the_text_on_black(socket_path, connect):
         connection = _readied_connection(service, socket_path, connect, query)
         bright = np.full((height, width, 3), 200, np.uint8)
         connection.frame({**FRAME_REQUEST, keys.WRIST_IMAGE: encode_jpeg(bright)})
-        assert service.view()[height // 2, width // 2].min() > 150
-        assert not service.view(camera=False)[height // 2, width // 2].any()
+        assert service.view().image[height // 2, width // 2].min() > 150
+        assert not service.view(camera=False).image[height // 2, width // 2].any()
         connection.close()
 
 
 def test_a_view_with_no_task_shows_the_control_line_and_not_the_task(service, socket_path, connect):
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: 'Pick the cube.'})
-    with_task, no_task = service.view(), service.view(task=False)
+    with_task, no_task = service.view().image, service.view(task=False).image
     other_task = {**FRAME_REQUEST, protocol.TASK: 'Open the drawer and put the cup in it.'}
     connection.frame(other_task)
-    assert not np.array_equal(service.view(), with_task), 'the view with the task shows the new task'
-    np.testing.assert_array_equal(service.view(task=False), no_task, 'the view with no task shows no task')
+    assert not np.array_equal(service.view().image, with_task), 'the view with the task shows the new task'
+    np.testing.assert_array_equal(service.view(task=False).image, no_task, 'the view with no task shows no task')
     _take(service, _buttons(a=1.0))
     _take(service, _buttons())
     connection.frame(other_task)
     assert service.state().control
-    assert not np.array_equal(service.view(task=False), no_task), 'the view with no task shows the control line'
+    assert not np.array_equal(service.view(task=False).image, no_task), 'the view with no task shows the control line'
 
 
 def test_the_bottom_of_the_view_names_the_camera_and_the_use_of_y(socket_path, connect):
     query = session_query(cameras=[keys.WRIST_IMAGE])
     width, height = VIEW_SIZE
     with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
-        idle = service.view()
+        idle = service.view().image
         connection = _readied_connection(service, socket_path, connect, query)
         connection.frame({**FRAME_REQUEST, keys.WRIST_IMAGE: encode_jpeg(np.zeros((height, width, 3), np.uint8))})
-        running = service.view(camera=False)
+        running = service.view(camera=False).image
         connection.close()
     # One line of the hint while no camera shows, and the camera above it while one does
     assert idle[height - 26 :].any() and not idle[height - 48 : height - 30].any()
@@ -1651,9 +1691,9 @@ def test_a_long_task_wraps_to_the_width_of_the_main_camera(service, socket_path,
     task = 'Pick each cube from the left bin and place it in the right bin, then close the lid of the box.'
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: 'Pick the cube.'})
-    short = service.view()
+    short = service.view().image
     connection.frame({**FRAME_REQUEST, protocol.TASK: task})
-    long = service.view()
+    long = service.view().image
     assert not long[:, -8:].any(), 'no text reaches the right margin of the view'
     assert text_bottom(long) > text_bottom(short), 'the long task takes more rows'
 
@@ -1665,14 +1705,14 @@ def test_a_long_task_wraps_to_the_width_of_the_main_camera(service, socket_path,
 def test_each_row_of_a_long_task_fits_the_width_of_the_main_camera(service, socket_path, connect, task):
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: task})
-    assert not service.view()[:, -8:].any(), 'no text reaches the right margin of the view'
+    assert not service.view().image[:, -8:].any(), 'no text reaches the right margin of the view'
 
 
 def test_a_task_of_many_rows_leaves_the_state_of_the_trial_at_the_top_of_the_view(service, socket_path, connect):
     task = ' '.join(['Pick each cube from the left bin and place it in the right bin.'] * 6)
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: task})
-    view = service.view()
+    view = service.view().image
     middle = view.shape[0] // 2
     assert not view[middle : middle + 30].any(), 'the task, the control line and the line of the ends stay at the top'
 
@@ -1710,9 +1750,9 @@ def test_the_headset_bridge_takes_the_view_that_the_page_asks_for(socket_path, m
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
     asked = []
 
-    def view(camera: bool = True, task: bool = True) -> np.ndarray:
+    def view(camera: bool = True, task: bool = True) -> service_module.HeadsetView:
         asked.append((camera, task))
-        return np.zeros((2, 2, 3), np.uint8)
+        return service_module.HeadsetView(np.zeros((2, 2, 3), np.uint8), None)
 
     monkeypatch.setattr(service, 'view', view)
     bridge = command._Headset(service)
@@ -1735,7 +1775,8 @@ def test_the_headset_bridge_takes_the_view_that_the_page_asks_for(socket_path, m
 
 def test_the_headset_bridge_logs_the_camera_feeds_once_each_log_span(socket_path, monkeypatch, caplog):
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
-    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
+    view = service_module.HeadsetView(np.zeros((2, 2, 3), np.uint8), None)
+    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: view)
     monkeypatch.setattr(service, 'camera_feeds', lambda: {keys.EXTERIOR_IMAGE: service_module.CameraFeed(9.5, 0.04)})
     bridge = command._Headset(service)
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
@@ -1813,9 +1854,9 @@ def test_the_service_counts_only_the_images_of_the_shown_camera(service, socket_
     _readied_connection(service, socket_path, connect, query)
     image = OBS[keys.EXTERIOR_IMAGE]
     before = service.shown_image_count()
-    service.take_images({keys.EXTERIOR_IMAGE: image})
+    service.take_images({keys.EXTERIOR_IMAGE: image}, None)
     assert service.shown_image_count() == before
-    service.take_images({keys.EXTERIOR_IMAGE: image, keys.WRIST_IMAGE: image})
+    service.take_images({keys.EXTERIOR_IMAGE: image, keys.WRIST_IMAGE: image}, None)
     assert service.shown_image_count() == before + 1
 
 

@@ -32,6 +32,9 @@ logger = logging.getLogger(__name__)
 
 # The label of the data channel that the page opens for the timing of the frames.
 TIMING_CHANNEL = 'timing'
+# The timeline of a frame message that holds the capture time of its camera image, in `time.monotonic_ns()` of this
+# process. The age of a frame with no such time starts when the track gives it to the encoder.
+CAPTURE_TIMELINE = 'view.capture'
 
 # The largest video payload of an RTP packet. With the RTP and SRTP headers, the packet fits a UDP datagram that a path
 # with the minimum MTU of IPv6 (1280 bytes), such as a VPN tunnel, carries whole. A relay can drop the fragments of a
@@ -83,23 +86,27 @@ class Pong(BaseModel):
 
 
 class FrameSent(BaseModel):
-    """The time of a frame that the track gives to the encoder, in ticks of the RTP clock from the connection start.
+    """The time of a frame that the track gives to the encoder, in ticks of the RTP clock from the connection start,
+    and the age of the frame at that time: from the capture of its camera image, or 0 for a frame with none.
 
     The RTP timestamp of the frame is this time plus an offset that only the sender knows. The page finds the offset
     from the frames that it shows."""
 
     frame: int
+    age_ms: float
 
 
 class VideoReport(BaseModel):
     """What the page measured on the video track in ``seconds``: the number of frames that it showed, the age of each
-    frame whose age it knows, and the gap of each stall. An age goes from the time the track gave the frame to the
-    encoder to the time the page showed it. ``packets_lost``, ``nacks`` and ``plis`` count from the connection start.
+    frame whose age it knows, and the gap of each stall. An age in ``ages_ms`` goes from the capture of the camera
+    image of the frame (``FrameSent``) to the time the page showed it. An age in ``encoder_ages_ms`` starts when the
+    track gave the frame to the encoder. ``packets_lost``, ``nacks`` and ``plis`` count from the connection start.
     """
 
     seconds: float
     frames: int
     ages_ms: list[float]
+    encoder_ages_ms: list[float]
     stalls_ms: list[float]
     packets_lost: int
     nacks: int
@@ -107,12 +114,18 @@ class VideoReport(BaseModel):
     rtt_ms: float | None
     codec: str | None
 
+    @staticmethod
+    def _spread(ages_ms: list[float]) -> str:
+        if not ages_ms:
+            return 'unknown'
+        median, p95 = np.percentile(ages_ms, [50, 95])
+        return f'{median:.0f}/{p95:.0f}/{max(ages_ms):.0f} ms'
+
     def summary(self) -> str:
-        if self.ages_ms:
-            median, p95 = np.percentile(self.ages_ms, [50, 95])
-            age = f'age {median:.0f}/{p95:.0f}/{max(self.ages_ms):.0f} ms (median/95th/max)'
-        else:
-            age = 'age unknown'
+        age = (
+            f'age {self._spread(self.ages_ms)} from the camera, {self._spread(self.encoder_ages_ms)} from the encoder '
+            '(median/95th/max)'
+        )
         stalls = f'{len(self.stalls_ms)} stalls ({sum(self.stalls_ms):.0f} ms)'
         rtt = 'RTT unknown' if self.rtt_ms is None else f'RTT {self.rtt_ms:.0f} ms'
         return (
@@ -142,7 +155,8 @@ class _ConnectionClock:
 
 class FrameTrack(MediaStreamTrack):
     """The video track of the RGB frames that ``next_frame`` gives, each one time. ``next_frame`` takes the time of the
-    last frame, and gives ``None`` until a newer frame comes. ``on_frame`` takes the pts of each frame of the track."""
+    last frame, and gives ``None`` until a newer frame comes. ``on_frame`` takes the pts of each frame of the track, and
+    its age in ms (``FrameSent``)."""
 
     kind = 'video'
     # How often the track looks for a new frame.
@@ -152,7 +166,7 @@ class FrameTrack(MediaStreamTrack):
         self,
         next_frame: Callable[[pimm.Time | None], pimm.Message | None],
         clock: _ConnectionClock,
-        on_frame: Callable[[int], None],
+        on_frame: Callable[[int, float], None],
     ):
         super().__init__()
         self._next_frame = next_frame
@@ -173,7 +187,8 @@ class FrameTrack(MediaStreamTrack):
         frame = av.VideoFrame.from_ndarray(even, format='rgb24')
         frame.pts = self._clock.ticks()
         frame.time_base = VIDEO_TIME_BASE
-        self._on_frame(frame.pts)
+        captured_ns = message.time.get(CAPTURE_TIMELINE)
+        self._on_frame(frame.pts, 0.0 if captured_ns is None else (time.monotonic_ns() - captured_ns) / 1e6)
         return frame
 
 
@@ -199,8 +214,8 @@ class _Timing:
         if self._channel is not None and self._channel.readyState == 'open':
             self._channel.send(message.model_dump_json())
 
-    def frame_sent(self, pts: int) -> None:
-        self._send(FrameSent(frame=pts))
+    def frame_sent(self, pts: int, age_ms: float) -> None:
+        self._send(FrameSent(frame=pts, age_ms=age_ms))
 
     def _take(self, data: str | bytes) -> None:
         try:

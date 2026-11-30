@@ -1,7 +1,7 @@
 // The headset video over WebRTC: one peer connection to the service, which receives one video track into a <video>
 // element. The setup messages go over `signaling` (`SocketSignaling` of core.js). A data channel carries the timing of
 // the frames, so the page measures the age of each frame and the stalls, and reports them to the service, which logs
-// them (`positronic.drivers.webrtc`)
+// them (`positronic.drivers.webrtc`). The age of a frame runs from the capture of its camera image to its show
 
 // The types of the setup messages, and the label of the timing channel
 const SIGNAL_TYPE = { offer: 'offer', answer: 'answer', candidate: 'candidate' };
@@ -28,6 +28,9 @@ export class WebRTCVideo {
     this.offerId = 0;
     this.framesDecoded = 0;
     this.lastDecodedAt = performance.now();
+    // The newest shown frame: when it showed, and when its camera image was captured, or null while the page does not
+    // know it. Both on the clock of `performance.now()`. It holds over a new connection, as the plane keeps the frame
+    this.lastFrame = null;
     signaling.onopen = () => this.connect();
     signaling.onmessage = (message) => this.takeSignal(message);
     if (signaling.isOpen) this.connect();
@@ -42,7 +45,9 @@ export class WebRTCVideo {
     this.connection = connection;
     const transceiver = connection.addTransceiver('video', { direction: 'recvonly' });
     preferH264(transceiver);
-    this.timing = new FrameTiming(connection, connection.createDataChannel(TIMING_CHANNEL), this.video);
+    this.timing = new FrameTiming(
+      connection, connection.createDataChannel(TIMING_CHANNEL), this.video, (frame) => { this.lastFrame = frame; },
+    );
     connection.ontrack = (event) => {
       this.video.srcObject = new MediaStream([event.track]);
       this.video.play().catch((error) => console.error('Cannot play the video:', error));
@@ -97,6 +102,14 @@ export class WebRTCVideo {
     this.connection = null;
   }
 
+  // The age of the newest shown frame at `now`: `ageMs` from the capture of its camera image, or null while the page
+  // does not know it, and `shownMs` from its show. Null before the first frame
+  videoAge(now = performance.now()) {
+    if (this.lastFrame === null) return null;
+    const { shownAt, capturedAt } = this.lastFrame;
+    return { ageMs: capturedAt === null ? null : now - capturedAt, shownMs: now - shownAt };
+  }
+
   close() {
     clearInterval(this.watchdog);
     this.signaling.onopen = null;
@@ -115,16 +128,20 @@ const PING_SAMPLES = 10;
 const RTP_TICKS_PER_MS = 90;
 // The number of shown frames that must agree on the RTP offset before the page uses it
 const OFFSET_VOTES = 3;
-// The sent times that the page keeps to find the RTP offset: 3 s of frames at 30 frames per second
+// The sent frames that the page keeps to find the RTP offset and the age of a shown frame: 3 s of frames at 30 frames
+// per second
 const SENT_KEPT = 90;
 
-// The page end of the timing channel. An age goes from the hand-over of a frame to the encoder to its show on the page.
-// The RTP timestamp of a frame is its sent time plus an offset that only the sender knows, so shown frames vote for it
+// The page end of the timing channel. An encoder age goes from the hand-over of a frame to the encoder to its show on
+// the page, and an age adds the age of the frame at the hand-over (`FrameSent`). The RTP timestamp of a frame is its
+// sent time plus an offset that only the sender knows, so shown frames vote for it. `onShown` takes each shown frame:
+// `shownAt`, and `capturedAt` or null, on the clock of `performance.now()`
 class FrameTiming {
-  constructor(connection, channel, video) {
+  constructor(connection, channel, video, onShown) {
     this.connection = connection;
     this.channel = channel;
     this.video = video;
+    this.onShown = onShown;
     this.closed = false;
     this.clockSamples = [];
     this.clockOffsetMs = null;
@@ -151,6 +168,7 @@ class FrameTiming {
     this.since = performance.now();
     this.frames = 0;
     this.ages = [];
+    this.encoderAges = [];
     this.stalls = [];
   }
 
@@ -166,7 +184,7 @@ class FrameTiming {
       this.clockOffsetMs = this.clockSamples.reduce((best, sample) => (sample.rttMs < best.rttMs ? sample : best))
         .offsetMs;
     } else if ('frame' in message) {
-      this.sent.push(message.frame % 2 ** 32);
+      this.sent.push({ ticks: message.frame % 2 ** 32, ageMs: message.age_ms });
       if (this.sent.length > SENT_KEPT) this.sent.shift();
     }
   }
@@ -176,17 +194,27 @@ class FrameTiming {
     if (this.lastShownAt !== null && at - this.lastShownAt > STALL_MS) this.stalls.push(at - this.lastShownAt);
     this.lastShownAt = at;
     this.frames++;
-    const rtp = metadata.rtpTimestamp;
-    if (rtp === undefined || this.clockOffsetMs === null) return;
+    const ageMs = this.age(at, metadata.rtpTimestamp);
+    this.onShown({ shownAt: at, capturedAt: ageMs === null ? null : at - ageMs });
+  }
+
+  // The age of the frame with RTP timestamp `rtp` that showed at `at`, or null while the page does not know it
+  age(at, rtp) {
+    if (rtp === undefined || this.clockOffsetMs === null) return null;
     if (this.rtpOffset === null) this.vote(rtp);
-    if (this.rtpOffset === null) return;
-    const encodedMs = ((rtp - this.rtpOffset) >>> 0) / RTP_TICKS_PER_MS;
-    this.ages.push(at + this.clockOffsetMs - encodedMs);
+    if (this.rtpOffset === null) return null;
+    const ticks = (rtp - this.rtpOffset) >>> 0;
+    const encoderAgeMs = at + this.clockOffsetMs - ticks / RTP_TICKS_PER_MS;
+    this.encoderAges.push(encoderAgeMs);
+    const sent = this.sent.find((frame) => frame.ticks === ticks);
+    if (sent === undefined) return null;
+    this.ages.push(encoderAgeMs + sent.ageMs);
+    return encoderAgeMs + sent.ageMs;
   }
 
   // The true offset is the same for each shown frame. Another difference repeats only by chance
   vote(rtp) {
-    for (const ticks of this.sent) {
+    for (const { ticks } of this.sent) {
       const offset = (rtp - ticks) >>> 0;
       const votes = (this.votes.get(offset) || 0) + 1;
       this.votes.set(offset, votes);
@@ -212,6 +240,7 @@ class FrameTiming {
       seconds: (performance.now() - this.since) / 1000,
       frames: this.frames,
       ages_ms: this.ages,
+      encoder_ages_ms: this.encoderAges,
       stalls_ms: this.stalls,
       packets_lost: inbound?.packetsLost ?? 0,
       nacks: inbound?.nackCount ?? 0,
