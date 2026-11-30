@@ -32,9 +32,10 @@ logger = logging.getLogger(__name__)
 
 # The label of the data channel that the page opens for the timing of the frames.
 TIMING_CHANNEL = 'timing'
-# The timeline of a frame message that holds the capture time of its camera image, in `time.monotonic_ns()` of this
-# process. The age of a frame with no such time starts when the track gives it to the encoder.
-CAPTURE_TIMELINE = 'view.capture'
+# The timeline of a frame message that holds its age origin, in `time.monotonic_ns()` of this process: the time from
+# which its age counts, such as the hand-off of its camera image. The age of a frame with no such time starts when the
+# track gives it to the encoder.
+AGE_ORIGIN_TIMELINE = 'view.age_origin'
 
 # The largest video payload of an RTP packet. With the RTP and SRTP headers, the packet fits a UDP datagram that a path
 # with the minimum MTU of IPv6 (1280 bytes), such as a VPN tunnel, carries whole. A relay can drop the fragments of a
@@ -87,7 +88,7 @@ class Pong(BaseModel):
 
 class FrameSent(BaseModel):
     """The time of a frame that the track gives to the encoder, in ticks of the RTP clock from the connection start,
-    and the age of the frame at that time: from the capture of its camera image, or 0 for a frame with none.
+    and the age of the frame at that time: from its age origin (``AGE_ORIGIN_TIMELINE``), or 0 for a frame with none.
 
     The RTP timestamp of the frame is this time plus an offset that only the sender knows. The page finds the offset
     from the frames that it shows."""
@@ -98,9 +99,9 @@ class FrameSent(BaseModel):
 
 class VideoReport(BaseModel):
     """What the page measured on the video track in ``seconds``: the number of frames that it showed, the age of each
-    frame whose age it knows, and the gap of each stall. An age in ``ages_ms`` goes from the capture of the camera
-    image of the frame (``FrameSent``) to the time the page showed it. An age in ``encoder_ages_ms`` starts when the
-    track gave the frame to the encoder. ``packets_lost``, ``nacks`` and ``plis`` count from the connection start.
+    frame whose age it knows, and the gap of each stall. An age in ``ages_ms`` goes from the age origin of the frame
+    (``FrameSent``) to the time the page showed it. An age in ``encoder_ages_ms`` starts when the track gave the frame
+    to the encoder. ``packets_lost``, ``nacks`` and ``plis`` count from the connection start.
     """
 
     seconds: float
@@ -187,8 +188,8 @@ class FrameTrack(MediaStreamTrack):
         frame = av.VideoFrame.from_ndarray(even, format='rgb24')
         frame.pts = self._clock.ticks()
         frame.time_base = VIDEO_TIME_BASE
-        captured_ns = message.time.get(CAPTURE_TIMELINE)
-        self._on_frame(frame.pts, 0.0 if captured_ns is None else (time.monotonic_ns() - captured_ns) / 1e6)
+        age_origin_ns = message.time.get(AGE_ORIGIN_TIMELINE)
+        self._on_frame(frame.pts, 0.0 if age_origin_ns is None else (time.monotonic_ns() - age_origin_ns) / 1e6)
         return frame
 
 
