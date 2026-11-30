@@ -94,6 +94,11 @@ def test_a_new_policy_through_the_alias_is_found(config):
     ]
 
 
+def test_a_subclass_that_reuses_the_name_of_its_base_is_found(config):
+    source = b'from pkg.codecs.base import Codec\n\nclass Codec(Codec): ...\n'
+    assert changes(config, {'other/codec.py': source}) == ['New subclass of `Codec`: `Codec` in `other/codec.py`']
+
+
 def test_a_class_that_becomes_a_codec_is_found(config):
     base = {**BASE_SOURCES, 'pkg/plain.py': b'class Plain: ...\n'}
     head = {**BASE_SOURCES, 'pkg/plain.py': b'from pkg.codecs import Codec\n\nclass Plain(Codec): ...\n'}

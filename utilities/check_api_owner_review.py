@@ -167,12 +167,12 @@ class Index:
         node = module and module.classes.get(qualname)
         return (module, node) if module and node else None
 
-    def resolve(self, module: Module, ref: str, seen: frozenset = frozenset()) -> str | None:
-        """The key of the class that the dotted `ref` names inside `module`."""
+    def resolve(self, module: Module, ref: str, seen: frozenset = frozenset(), unbound: str = '') -> str | None:
+        """The key of the class that the dotted `ref` names inside `module`, where the class `unbound` is not bound."""
         if (module.name, ref) in seen:
             return None
         seen |= {(module.name, ref)}
-        if ref in module.classes:
+        if ref in module.classes and ref != unbound:
             return f'{module.name}:{ref}'
         head, _, rest = ref.partition('.')
         if head in module.aliases:
@@ -202,7 +202,8 @@ class Index:
         module, node = found
         for base in node.bases:
             ref = dotted(base)
-            target = ref and self.resolve(module, ref)
+            # A base resolves before the class binds its own name, as in `class Codec(Codec)`.
+            target = ref and self.resolve(module, ref, unbound=key.partition(':')[2])
             if target and (root := self.root_of(target, roots, seen | {key})):
                 return root
         return None
