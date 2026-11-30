@@ -404,8 +404,28 @@ a step for each observation, or return its `PolicyEnd`.
 
 `Step.commands` carries commands for the outer processor to interpret; the outermost
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
-processors. Codecs decode commands, including empty ones, while
+processors. The harness records each outermost output under its signal name, timestamped at the decision
+before commands are emitted. An output must have a distinct name from observation and command signals.
+Codecs decode commands, including empty ones, while
 preserving outputs and the requested wake-up time.
+
+`--policy=.dagger` runs the configured `base` and `manager` policies on the same observations.
+The defaults are a remote model and the local teleop service. Use `--policy.base.address.host`
+to select a model host and `--policy.manager` to select a different manager.
+The selector asks for the earlier child deadline and advances both policies on each observation.
+Any manager command selects the manager for the whole robot. A manager that wants to keep control
+between replies must express that on each step, including early wakeups. The teleop client uses
+`HoldLatestCommands` for this. A channel omitted by the selected policy receives no new target.
+On an empty manager step, the base supplies its current step, which can come from a trajectory
+predicted during intervention.
+Only the selected policy can end the rollout. A base that finishes during an intervention
+ends the rollout on handback. An idle manager that finishes retires for the episode.
+
+The recorded signal `dagger.active_policy` contains `base` or `manager` at the first decision
+and each handoff, including a handoff without a robot command. To label a command, read the
+last owner at or before its emission timestamp. Use the emitted wall time to distinguish
+commands that share one simulated instant. Each child's session metadata is recorded under
+`inference.policy.base` or `inference.policy.manager`.
 
 ### Answers
 
