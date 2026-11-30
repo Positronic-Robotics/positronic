@@ -586,12 +586,12 @@ def test_session_end_leaves_time_to_read_the_ack(unix_stub_server, socket_path):
 class _SansIOClient:
     """The sans-I/O ``websockets`` client on a Unix socket. It reads only in ``recv``, and it sends no close reply."""
 
-    def __init__(self, socket_path: str, query: str = ''):
+    def __init__(self, socket_path: pathlib.Path, query: str = ''):
         self._protocol = ClientProtocol(parse_uri(f'ws://localhost{wire.SESSION_PATH}{query}'))
         self._messages: deque[bytes] = deque()
         self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._socket.settimeout(5)
-        self._socket.connect(socket_path)
+        self._socket.connect(str(socket_path))
         self._protocol.send_request(self._protocol.connect())
         self._flush()
 
@@ -627,7 +627,7 @@ class _SansIOClient:
 def test_the_server_closes_an_ended_session_after_the_ack(unix_stub_server, socket_path, monkeypatch):
     monkeypatch.setattr(websocket_wire.WebsocketWire, 'CLOSE_TIMEOUT_SEC', 0.05)
     _served, model = unix_stub_server
-    with _SansIOClient(socket_path) as client:
+    with _SansIOClient(pathlib.Path(socket_path)) as client:
         ready = deserialise(client.recv())
         message = {protocol.SESSION_ID: ready[protocol.SESSION_ID], protocol.END_SESSION: True}
         client.send(serialise(message))
@@ -645,7 +645,7 @@ def test_a_refused_session_leaves_time_to_read_the_error(unix_stub_server, socke
 
 def test_the_server_closes_a_refused_session_after_the_error(unix_stub_server, socket_path, monkeypatch):
     monkeypatch.setattr(websocket_wire.WebsocketWire, 'CLOSE_TIMEOUT_SEC', 0.05)
-    with _SansIOClient(socket_path, '?scale=1') as client:
+    with _SansIOClient(pathlib.Path(socket_path), '?scale=1') as client:
         assert deserialise(client.recv())[protocol.STATUS] == protocol.ServerStatus.ERROR
         with pytest.raises(ConnectionClosedError) as closed:
             client.recv()
