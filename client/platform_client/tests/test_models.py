@@ -70,8 +70,11 @@ from platform_client.responses import (
     EVAL_FIELD,
     EVALS_FIELD,
     ID_FIELD,
+    OUTCOME_FIELD,
     QUOTA_SUBMISSIONS_CONCURRENT,
     QUOTA_SUBMISSIONS_DAY,
+    REPLAY_FIELD,
+    REPORT_FIELD,
     STATUS_FIELD,
     ArtifactEntry,
     ArtifactListResponse,
@@ -736,6 +739,10 @@ def test_the_published_field_names_are_ones_every_variant_declares(variant: type
     # of `evals` in place of the list, by the names of the list and of the entry's eval.
     assert {ID_FIELD, STATUS_FIELD, EVALS_FIELD} <= set(variant.model_fields)
     assert {EVAL_FIELD, STATUS_FIELD} <= set(EvalView.model_fields)
+
+
+def test_the_published_plain_line_field_names_are_ones_a_finished_view_declares():
+    assert {OUTCOME_FIELD, REPORT_FIELD, REPLAY_FIELD} <= set(FinishedSubmissionView.model_fields)
 
 
 def test_a_view_refuses_a_status_that_is_not_its_own_tag():

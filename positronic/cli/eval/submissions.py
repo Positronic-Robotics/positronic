@@ -13,6 +13,9 @@ from platform_client.responses import (
     EVAL_FIELD,
     EVALS_FIELD,
     ID_FIELD,
+    OUTCOME_FIELD,
+    REPLAY_FIELD,
+    REPORT_FIELD,
     STATUS_FIELD,
     EndpointOutcome,
     FinishedSubmissionView,
@@ -27,7 +30,7 @@ from positronic.cli.account.gateway import gateway, parse_id, refusing_bad_input
 # rather than literals, so a model rename cannot leave this excluding a field that no longer exists.
 _HEADER_FIELDS = frozenset({ID_FIELD, STATUS_FIELD})
 # The fields of a finished view that `status` prints as plain lines below the others.
-_PLAIN_LINE_FIELDS = frozenset({'outcome', 'report', 'replay'}) & FinishedSubmissionView.model_fields.keys()
+_PLAIN_LINE_FIELDS = frozenset({OUTCOME_FIELD, REPORT_FIELD, REPLAY_FIELD})
 
 
 @cfn.config()

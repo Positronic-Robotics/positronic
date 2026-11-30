@@ -317,9 +317,8 @@ episodes, `report`, a page that shows their results, and `outcome`, the kept, ju
 episodes per endpoint. `replay` and `report` are absent until the platform has built each page.
 An endpoint of `outcome` also carries `items_moved` and `items_possible`: the items that its kept episodes
 moved, and the items that their tasks give. The two are absent where no kept episode has an item count, and in
-an answer from a platform that does not send them. `positronic eval status` prints one line per endpoint, for
-example `carry: 7 of 8 items moved, 0 of 1 judged episodes succeeded, 1 episodes kept`, and then the lines
-`Report: <url>` and `Replay: <url>`.
+an answer from a platform that does not send them. `positronic eval status` prints the outcome of each endpoint,
+the report and the replay as plain lines.
 `artifacts.result` names the prefix of the episodes. To download them, call `submissions.artifacts`
 as the account that filed the plan: it gives a signed URL for each file. An episode is every file
 under its prefix. An organization with a customer grant also finds the episodes in its client's bucket.

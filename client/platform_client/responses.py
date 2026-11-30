@@ -444,6 +444,8 @@ class EvalView(BaseModel):
 
 # The list of a view's evals, and the field of an entry that names its eval, named for the same reason.
 EVALS_FIELD, EVAL_FIELD = 'evals', 'eval'
+# The fields of a finished view that `positronic eval status` prints as plain lines, named for the same reason.
+OUTCOME_FIELD, REPORT_FIELD, REPLAY_FIELD = 'outcome', 'report', 'replay'
 # The fields of an `EvalView` that a platform with no `evals` sends on the view itself.
 _PER_EVAL_FIELDS = frozenset(EvalView.model_fields) - {EVAL_FIELD, STATUS_FIELD}
 
