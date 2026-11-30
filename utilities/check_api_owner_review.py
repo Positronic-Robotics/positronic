@@ -16,14 +16,13 @@ import sys
 import tomllib
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from enum import StrEnum
 from fnmatch import fnmatch
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path(__file__).with_name('api_owner_review.toml')
 COMMENT_MARKER = '<!-- api-owner-review -->'
-# Review states that set a reviewer's verdict. A comment review leaves the verdict as it was.
-VERDICT_STATES = frozenset({'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'})
 
 
 @dataclass(frozen=True)
@@ -42,11 +41,28 @@ class Config:
         return any(fnmatch(path, pattern) for pattern in self.exempt_paths)
 
 
+class ReviewState(StrEnum):
+    APPROVED = 'APPROVED'
+    CHANGES_REQUESTED = 'CHANGES_REQUESTED'
+    COMMENTED = 'COMMENTED'
+    DISMISSED = 'DISMISSED'
+    PENDING = 'PENDING'
+
+
+# A comment review leaves the reviewer's verdict as it was.
+VERDICT_STATES = frozenset({ReviewState.APPROVED, ReviewState.CHANGES_REQUESTED, ReviewState.DISMISSED})
+
+
 @dataclass(frozen=True)
 class Review:
     login: str | None
-    state: str
+    state: ReviewState
     commit_id: str
+
+    @classmethod
+    def from_json(cls, line: str) -> Review:
+        data = json.loads(line)
+        return cls(data['login'], ReviewState(data['state']), data['commit_id'])
 
 
 def dotted(expr: ast.expr) -> str | None:
@@ -103,7 +119,6 @@ class Module:
     aliases: dict[str, ast.expr] = field(default_factory=dict)
 
     def __post_init__(self):
-        package = self.name if self.path.endswith('__init__.py') else self.name.rpartition('.')[0]
         for prefix, node in iter_statements(self.tree):
             if isinstance(node, ast.ClassDef):
                 self.classes[prefix + node.name] = node
@@ -112,20 +127,23 @@ class Module:
                     local = alias.asname or alias.name.partition('.')[0]
                     self.imports.setdefault(local, alias.name if alias.asname else local)
             elif isinstance(node, ast.ImportFrom):
-                source = package
-                for _ in range(node.level - 1):
-                    source = source.rpartition('.')[0]
-                source = '.'.join(filter(None, (source if node.level else '', node.module or '')))
-                for alias in node.names:
-                    if alias.name == '*':
-                        self.star_imports.append(source)
-                    else:
-                        self.imports.setdefault(alias.asname or alias.name, f'{source}.{alias.name}')
+                self.add_import_from(node)
         for node in self.tree.body:
             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
                 self.aliases[node.targets[0].id] = node.value
             elif isinstance(node, ast.AnnAssign) and node.value and isinstance(node.target, ast.Name):
                 self.aliases[node.target.id] = node.value
+
+    def add_import_from(self, node: ast.ImportFrom):
+        source = self.name if self.path.endswith('__init__.py') else self.name.rpartition('.')[0]
+        for _ in range(node.level - 1):
+            source = source.rpartition('.')[0]
+        source = '.'.join(filter(None, (source if node.level else '', node.module or '')))
+        for alias in node.names:
+            if alias.name == '*':
+                self.star_imports.append(source)
+            else:
+                self.imports.setdefault(alias.asname or alias.name, f'{source}.{alias.name}')
 
 
 class Index:
@@ -218,12 +236,18 @@ def is_docstring(statement: ast.stmt) -> bool:
     )
 
 
-def members(node: ast.ClassDef) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
-    """The public methods of a class as (signature, body) dumps, and its annotated attributes as dumps.
+@dataclass(frozen=True)
+class MethodDump:
+    signature: str = ''
+    body: str = ''
+
+
+def members(node: ast.ClassDef) -> tuple[dict[str, MethodDump], dict[str, str]]:
+    """The public methods of a class, and its annotated attributes as dumps.
 
     A docstring, a comment and the layout are not in the dumps.
     """
-    methods: dict[str, tuple[str, str]] = {}
+    methods: dict[str, MethodDump] = {}
     fields: dict[str, str] = {}
     for item in node.body:
         if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef) and is_public(item.name):
@@ -232,37 +256,44 @@ def members(node: ast.ClassDef) -> tuple[dict[str, tuple[str, str]], dict[str, s
                 body = body[1:]
             parts = (type(item).__name__, item.args, item.returns, *item.decorator_list)
             signature = ''.join(part if isinstance(part, str) else ast.dump(part) for part in parts if part)
-            old_signature, old_body = methods.get(item.name, ('', ''))
-            methods[item.name] = (old_signature + signature, old_body + ''.join(map(ast.dump, body)))
+            earlier = methods.get(item.name, MethodDump())
+            methods[item.name] = MethodDump(earlier.signature + signature, earlier.body + ''.join(map(ast.dump, body)))
         elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
             fields[item.target.id] = ast.dump(item.annotation) + (ast.dump(item.value) if item.value else '')
     return methods, fields
 
 
+def method_changes(name: str, old: dict[str, MethodDump], new: dict[str, MethodDump]) -> Iterator[str]:
+    for method in sorted(old.keys() | new.keys()):
+        before, after = old.get(method), new.get(method)
+        if before is None or after is None:
+            yield f'`{name}.{method}` is {"added" if before is None else "removed"}'
+        elif before.signature != after.signature:
+            yield f'`{name}.{method}` has a changed signature'
+        elif before.body != after.body:
+            yield f'`{name}.{method}` has a changed body'
+
+
+def field_changes(name: str, old: dict[str, str], new: dict[str, str]) -> Iterator[str]:
+    for attribute in sorted(old.keys() | new.keys()):
+        before, after = old.get(attribute), new.get(attribute)
+        if before != after:
+            change = 'added' if before is None else 'removed' if after is None else 'changed'
+            yield f'Field `{name}.{attribute}` is {change}'
+    if old.keys() == new.keys() and list(old) != list(new):
+        yield f'The fields of `{name}` have a changed order'
+
+
 def guarded_class_changes(base: Index, head: Index, config: Config) -> Iterator[str]:
     for key in config.guarded_classes:
-        name = class_name(key)
         if (old := base.find(key)) is None:
             sys.exit(f'The config names `{key}`, which the base revision does not define')
         if (new := head.find(key)) is None:
-            yield f'`{name}` is removed or moved'
+            yield f'`{class_name(key)}` is removed or moved'
             continue
         (old_methods, old_fields), (new_methods, new_fields) = members(old[1]), members(new[1])
-        for method in sorted(old_methods.keys() | new_methods.keys()):
-            before, after = old_methods.get(method), new_methods.get(method)
-            if before is None or after is None:
-                yield f'`{name}.{method}` is {"added" if before is None else "removed"}'
-            elif before[0] != after[0]:
-                yield f'`{name}.{method}` has a changed signature'
-            elif before[1] != after[1]:
-                yield f'`{name}.{method}` has a changed body'
-        for attribute in sorted(old_fields.keys() | new_fields.keys()):
-            before, after = old_fields.get(attribute), new_fields.get(attribute)
-            if before != after:
-                change = 'added' if before is None else 'removed' if after is None else 'changed'
-                yield f'Field `{name}.{attribute}` is {change}'
-        if old_fields.keys() == new_fields.keys() and list(old_fields) != list(new_fields):
-            yield f'The fields of `{name}` have a changed order'
+        yield from method_changes(class_name(key), old_methods, new_methods)
+        yield from field_changes(class_name(key), old_fields, new_fields)
 
 
 def find_changes(
@@ -291,7 +322,7 @@ def owner_approval(reviews: list[Review], owners: tuple[str, ...], author: str, 
         review.login.casefold(): review for review in reviews if review.login and review.state in VERDICT_STATES
     }
     for login, review in verdicts.items():
-        if login in owner_keys and review.state == 'APPROVED' and review.commit_id == head_sha:
+        if login in owner_keys and review.state is ReviewState.APPROVED and review.commit_id == head_sha:
             return f'{review.login} approved {head_sha[:7]}.'
     return None
 
@@ -347,7 +378,7 @@ def main(argv: list[str] | None = None) -> int:
     findings = find_changes(
         read_sources(args.repo, merge_base), read_sources(args.repo, head_sha), list(filter(None, changed)), config
     )
-    reviews = [Review(**json.loads(line)) for line in args.reviews.read_text().splitlines()] if args.reviews else []
+    reviews = [Review.from_json(line) for line in args.reviews.read_text().splitlines()] if args.reviews else []
     approval = owner_approval(reviews, config.owners, args.author, head_sha) if findings else None
     text = report(findings, approval, config.owners, head_sha)
     print(text)

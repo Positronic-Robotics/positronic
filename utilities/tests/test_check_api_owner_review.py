@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from utilities import check_api_owner_review as gate
+from utilities.check_api_owner_review import ReviewState
 
 HEAD_SHA = 'b' * 40
 OLD_SHA = 'a' * 40
@@ -215,22 +216,22 @@ OWNERS = ('Owner',)
 
 
 def test_an_owner_approval_of_the_head_commit_counts():
-    assert gate.owner_approval([review('owner', 'APPROVED')], OWNERS, 'someone', HEAD_SHA)
+    assert gate.owner_approval([review('owner', ReviewState.APPROVED)], OWNERS, 'someone', HEAD_SHA)
 
 
 def test_an_owner_approval_of_an_earlier_commit_does_not_count():
-    assert gate.owner_approval([review('Owner', 'APPROVED', OLD_SHA)], OWNERS, 'someone', HEAD_SHA) is None
+    assert gate.owner_approval([review('Owner', ReviewState.APPROVED, OLD_SHA)], OWNERS, 'someone', HEAD_SHA) is None
 
 
 def test_an_approval_from_a_login_outside_the_owners_does_not_count():
-    assert gate.owner_approval([review('someone', 'APPROVED')], OWNERS, 'author', HEAD_SHA) is None
+    assert gate.owner_approval([review('someone', ReviewState.APPROVED)], OWNERS, 'author', HEAD_SHA) is None
 
 
 def test_the_latest_verdict_of_an_owner_counts():
-    approved_then_blocked = [review('Owner', 'APPROVED'), review('Owner', 'CHANGES_REQUESTED')]
+    approved_then_blocked = [review('Owner', ReviewState.APPROVED), review('Owner', ReviewState.CHANGES_REQUESTED)]
     assert gate.owner_approval(approved_then_blocked, OWNERS, 'someone', HEAD_SHA) is None
-    assert gate.owner_approval([review('Owner', 'DISMISSED')], OWNERS, 'someone', HEAD_SHA) is None
-    approved_then_commented = [review('Owner', 'APPROVED'), review('Owner', 'COMMENTED')]
+    assert gate.owner_approval([review('Owner', ReviewState.DISMISSED)], OWNERS, 'someone', HEAD_SHA) is None
+    approved_then_commented = [review('Owner', ReviewState.APPROVED), review('Owner', ReviewState.COMMENTED)]
     assert gate.owner_approval(approved_then_commented, OWNERS, 'someone', HEAD_SHA)
 
 
