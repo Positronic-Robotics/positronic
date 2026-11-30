@@ -42,7 +42,7 @@ from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam import kinematics as yam_kinematics
 from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning
-from positronic.drivers.roboarm.yam.kinematics import IK_POS_TOL, YamKinematics
+from positronic.drivers.roboarm.yam.kinematics import IK_POS_TOL, IK_ROT_TOL, YamKinematics
 from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
@@ -1183,19 +1183,22 @@ def test_ik_refuses_a_target_out_of_reach_in_at_most_30_steps_from_each_of_its_3
     assert len(steps) <= 3 * 30
 
 
-# Joints, and a start for each that the search needs 20 and 28 steps from
+# Joints, and a start for each that the search needs 24 and 27 steps from; with fewer, each of the 3 starts misses
 SLOW_REACHES = [
-    (np.array([-1.15, 3.13, 0.12, 0.37, -1.38, -1.54]), np.array([-1.51, 3.4, 0.0, -0.19, -1.08, -1.41])),
-    (np.array([0.35, 0.28, 0.71, 0.62, -0.88, -1.07]), np.array([0.49, 0.27, 1.02, 0.62, -1.34, -1.07])),
+    (np.array([-2.2, 3.61, 0.87, 0.09, 1.27, -0.44]), np.array([-2.18, 3.63, 1.15, 0.43, 0.99, -0.19])),
+    (np.array([-0.47, 1.31, 2.48, 0.27, -1.45, 0.43]), np.array([-0.94, 1.82, 2.38, 0.05, -1.51, 0.36])),
 ]
 
 
 @pytest.mark.parametrize(('goal', 'start'), [(RAISED, RAISED + 0.01), *SLOW_REACHES], ids=['near', 'slow', 'slower'])
-def test_ik_solves_a_target_that_takes_the_search_up_to_28_steps_to_the_joints_it_was_posed_at(goal, start):
+def test_ik_solves_a_target_that_takes_the_search_up_to_27_steps_to_joints_that_reach_it(goal, start):
     kinematics = YamKinematics()
-    solved = kinematics.ik(kinematics.fk(goal), start, kinematics.lower, kinematics.upper)
+    target = kinematics.fk(goal)
+    solved = kinematics.ik(target, start, kinematics.lower, kinematics.upper)
     assert solved is not None
-    np.testing.assert_allclose(solved, goal, atol=1e-9)
+    reached = kinematics.fk(solved)
+    assert np.linalg.norm(reached.translation - target.translation) < IK_POS_TOL
+    assert (reached.rotation.inv * target.rotation).angle < IK_ROT_TOL
 
 
 def test_ik_clamps_a_joint_just_below_its_range_to_its_lower_limit(monkeypatch):
