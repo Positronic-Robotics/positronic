@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from positronic.tests.testing_inference import free_port
+from positronic.tests.testing_inference import _WORKER_BLOCKS, _XDIST_WORKER_ENV, _XDIST_WORKER_PREFIX, free_port
 
 # Takes each free port of its worker block with a server, and prints the ports.
 _TAKE_THE_BLOCK = """
@@ -21,7 +21,7 @@ except RuntimeError:
 
 def test_a_concurrent_test_run_does_not_take_a_free_port_before_its_server_binds_it(monkeypatch):
     # The last worker block, which a run with fewer workers does not use.
-    monkeypatch.setenv('PYTEST_XDIST_WORKER', 'gw29')
+    monkeypatch.setenv(_XDIST_WORKER_ENV, f'{_XDIST_WORKER_PREFIX}{_WORKER_BLOCKS - 1}')
     port = free_port()
     other_run = subprocess.run([sys.executable, '-c', _TAKE_THE_BLOCK], capture_output=True, text=True, check=True)
     taken = {int(taken) for taken in other_run.stdout.split()}

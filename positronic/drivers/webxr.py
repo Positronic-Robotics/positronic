@@ -419,9 +419,9 @@ class WebXR(pimm.ControlSystem):
         app = FastAPI()
         self._add_page_routes(app)
         self._add_controller_route(app, should_stop)
-        listener = socket.create_server(('0.0.0.0', self.port))
-        self.port = listener.getsockname()[1]
         server = self._server(app)
+        listener = socket.create_server((server.config.host, self.port))
+        self.port = listener.getsockname()[1]
         self.server_thread = threading.Thread(target=server.run, args=([listener],), daemon=True)
         self.server_thread.start()
 
