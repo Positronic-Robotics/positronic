@@ -128,6 +128,9 @@ const PING_SAMPLES = 10;
 const RTP_TICKS_PER_MS = 90;
 // The number of shown frames that must agree on the RTP offset before the page uses it
 const OFFSET_VOTES = 3;
+// The lead in votes of the RTP offset over each other offset. At a steady frame rate a shift by whole frames gets almost
+// as many votes, and then the page keeps the age unknown rather than wrong
+const OFFSET_LEAD = 2;
 // The sent frames that the page keeps to find the RTP offset and the age of a shown frame: 3 s of frames at 30 frames
 // per second
 const SENT_KEPT = 90;
@@ -241,7 +244,7 @@ class FrameTiming {
   }
 
   // Each pair of a shown frame and a sent frame votes once, when the later of the two comes. The true offset is the
-  // same for each frame. Another difference repeats only by chance
+  // same for each frame
   vote(rtps, sent) {
     if (this.rtpOffset !== null) return;
     for (const rtp of rtps) {
@@ -249,13 +252,20 @@ class FrameTiming {
         const offset = (rtp - ticks) >>> 0;
         const votes = (this.votes.get(offset) || 0) + 1;
         this.votes.set(offset, votes);
-        if (votes >= OFFSET_VOTES) {
+        if (votes >= OFFSET_VOTES && this.leads(offset, votes)) {
           this.rtpOffset = offset;
           this.votes.clear();
           return;
         }
       }
     }
+  }
+
+  leads(offset, votes) {
+    for (const [other, otherVotes] of this.votes) {
+      if (other !== offset && otherVotes > votes - OFFSET_LEAD) return false;
+    }
+    return true;
   }
 
   async report() {
