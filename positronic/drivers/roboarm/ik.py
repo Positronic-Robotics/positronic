@@ -208,6 +208,12 @@ def _nullspace_method(jac_joints, delta, regularization_strength):
     return np.linalg.lstsq(hess_approx, joint_delta, rcond=-1)[0]
 
 
+def _site_kinematics(model, data) -> None:
+    """Compute the site poses and the Jacobian inputs of ``data`` from its ``qpos``."""
+    mj.mj_kinematics(model, data)
+    mj.mj_comPos(model, data)
+
+
 def qpos_from_site_pose(
     model,
     data,
@@ -229,7 +235,8 @@ def qpos_from_site_pose(
     Warm-starts from ``data.qpos`` and perturbs only ``dof_indices`` until site ``site_id``
     reaches ``target_pos``/``target_quat``. Returns ``(qpos, err_norm, success)``: ``qpos`` is the
     ``data.qpos`` view, set to the iterate with the lowest ``err_norm``, and ``success`` is whether
-    that ``err_norm`` is below ``tol``.
+    that ``err_norm`` is below ``tol``. ``data`` holds the kinematics and the centers of mass of that
+    iterate, which the Jacobian needs, and no other computed field.
     """
     dof_indices = np.asarray(dof_indices)
     jac = np.empty((6, model.nv))
@@ -241,7 +248,7 @@ def qpos_from_site_pose(
     neg_site_xquat = np.empty(4)
     err_rot_quat = np.empty(4)
 
-    mj.mj_fwdPosition(model, data)
+    _site_kinematics(model, data)
     site_xpos = data.site_xpos[site_id]
     site_xmat = data.site_xmat[site_id]
 
@@ -274,11 +281,11 @@ def qpos_from_site_pose(
 
         update_nv[dof_indices] = update_joints
         mj.mj_integratePos(model, data.qpos, update_nv, 1.0)
-        mj.mj_fwdPosition(model, data)
+        _site_kinematics(model, data)
 
     if not np.array_equal(data.qpos, best_qpos):
         data.qpos[:] = best_qpos
-        mj.mj_fwdPosition(model, data)
+        _site_kinematics(model, data)
     return data.qpos, best_err, bool(best_err < tol)
 
 
