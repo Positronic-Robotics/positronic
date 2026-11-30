@@ -440,6 +440,9 @@ Do this check once on each rig before its first human trial.
 
 If the arm moves in step 3, stop the run, and report it before any human trial on that rig.
 
+On a bimanual rig, use `--policy=@positronic.cfg.policy.teleop_yam`, and do steps 3 to 5 for each arm. The signals are
+`robot_command.left`, `target_grip.left`, `robot_command.right` and `target_grip.right`.
+
 ### Measure the delay from the camera to the eye
 
 Do this once on each rig, and again after a change of the cameras, the network or the video settings. You need a
@@ -455,9 +458,6 @@ example a web stopwatch on a laptop.
    does not include.
 6. Record the rig, the cameras, the network path (for example a relay of the tailnet or a direct path), the delay
    and the age.
-
-On a bimanual rig, use `--policy=@positronic.cfg.policy.teleop_yam`, and do steps 3 to 5 for each arm. The signals are
-`robot_command.left`, `target_grip.left`, `robot_command.right` and `target_grip.right`.
 
 ## See Also
 
