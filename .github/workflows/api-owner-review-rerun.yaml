@@ -1,0 +1,33 @@
+name: API owner review rerun
+
+# A review event runs this file as the pull request has it, so this job decides nothing. It runs the
+# `API owner review` check again, and that check runs as the base branch has it.
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  actions: write
+
+jobs:
+  rerun:
+    name: Run the API owner review again
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      # The token of a pull request from a fork cannot start a run. There, run the check again from the Checks tab.
+      - name: Run the check again for the head commit
+        run: |
+          run_id=$(gh api "repos/$GH_REPO/actions/runs?event=pull_request_target&head_sha=$HEAD_SHA" --jq \
+            '[.workflow_runs[] | select(.path == ".github/workflows/api-owner-review.yaml")][0].id // empty')
+          if [ -z "$run_id" ]; then
+            echo "No API owner review run for $HEAD_SHA"
+            exit 0
+          fi
+          # A run that is in progress cannot start again. Wait for it to finish; a finished run returns at once.
+          gh run watch "$run_id" > /dev/null
+          gh run rerun "$run_id"
