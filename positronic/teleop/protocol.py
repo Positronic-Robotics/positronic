@@ -18,6 +18,7 @@ from urllib.parse import urlencode
 from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY, check_int_range
 
 from positronic import geom, keys
+from positronic.policy.keys import OBS_AGE_SEC
 from positronic.utils import check_positive_int
 
 from .clutch import OperatorPosition
@@ -99,7 +100,7 @@ class SessionParams:
         if self.video_bitrate is not None:
             check_positive_int(self.video_bitrate, 'video_bitrate')
         check_positive_int(self.video_fps, 'video_fps')
-        if fields := {TASK, *self.arms.arm_fields()} & set(self.cameras):
+        if fields := {TASK, OBS_AGE_SEC, *self.arms.arm_fields()} & set(self.cameras):
             raise ValueError(f'a camera name must not be a field of a frame request, got {sorted(fields)}')
         if self.headset_camera is not None and self.headset_camera not in self.cameras:
             raise ValueError(
