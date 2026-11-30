@@ -6,7 +6,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime
 from math import isfinite
@@ -38,27 +38,36 @@ pos3.register_profile(
 
 def resolve_host_ip() -> str:
     """Best-effort attempt at finding a non-loopback host IP for banner output."""
-    candidates: list[str] = []
+    first: str | None = None
+    for ip in _host_ip_candidates():
+        if ip and not ip.startswith('127.') and ip != '0.0.0.0':
+            return ip
+        if first is None:
+            first = ip
+    return first if first is not None else '127.0.0.1'
 
+
+def _host_ip_candidates() -> Iterator[str]:
+    """The addresses of this host in order of preference, each found only when the one before it does not serve.
+
+    A name lookup can block for half a minute (35 s on a macOS CI runner), so it comes last.
+    """
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            # Connecting to a non-routable address reveals the outbound interface IP.
+            # Connecting to a non-routable address sends nothing and reveals the outbound interface IP.
             s.connect(('10.255.255.255', 1))
-            candidates.append(s.getsockname()[0])
+            outbound = s.getsockname()[0]
     except OSError:
-        pass
+        outbound = None
+    if outbound is not None:
+        yield outbound
 
     for name in (socket.gethostname(), 'localhost'):
         try:
-            candidates.append(socket.gethostbyname(name))
+            address = socket.gethostbyname(name)
         except OSError:
             continue
-
-    for ip in candidates:
-        if ip and not ip.startswith('127.') and ip != '0.0.0.0':
-            return ip
-
-    return candidates[0] if candidates else '127.0.0.1'
+        yield address
 
 
 def interface_ipv4_addresses() -> list[tuple[str, str]]:
