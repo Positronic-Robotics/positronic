@@ -4,7 +4,7 @@ import math
 import threading
 import time
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -22,7 +22,8 @@ from positronic.dataset.dataset import DatasetWriter
 from positronic.dataset.episode import EpisodeWriter
 from positronic.dataset.serializers import Serializer, expand_suffixed
 from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME
-from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
+from positronic.drivers.faults import DeviceFault, FaultKind
+from positronic.drivers.recording import HARNESS_WALL, HARNESS_WORLD
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
@@ -406,11 +407,11 @@ def policy_frames(policy: Policy, runtime: Executor) -> dict[str, EEFrame]:
     """The frames that ``policy`` states. Call it after ``runtime.start(policy)``, before the first observation.
 
     The policy states its frames as ``EE_FRAMES`` in ``meta()``, or its run writes them to ``runtime`` as it
-    starts, as a remote run does once its session opens. Raise when the two state different frames of one pose signal.
+    starts, as a remote run does once its session opens. Raise when both state the frame of one pose signal.
     """
     stated, recorded = ee_frames(policy.meta()), ee_frames(runtime.metadata_snapshot())
-    if differ := sorted(name for name in stated.keys() & recorded.keys() if stated[name] != recorded[name]):
-        raise ValueError(f'The components of the policy state different {EE_FRAMES} for {differ}')
+    if both := stated.keys() & recorded.keys():
+        raise ValueError(f'Only one component of the policy may state the {EE_FRAMES} of {sorted(both)}')
     return stated | recorded
 
 
@@ -462,19 +463,22 @@ class Harness(pimm.ControlSystem):
     handles completions before advancing time, including unrestricted chains of calls at one instant.
 
     Recording samples observations and privileged inputs before policy calls and at ``recording_hz`` between
-    them. Each pass resets the sampling deadline. Harness appends commands and the ``outputs`` of each step after
-    emission, and waits for writer finalization before answering the rollout. A rollout without a writer records
-    nothing. An output that names a signal of the harness or a static item of the record fails the step. A ``done``
-    payload that names an item outside ``eval_keys.NAMESPACE`` fails the episode.
+    them. Each pass resets the sampling deadline. Harness appends commands after emission and waits for writer
+    finalization before answering the rollout. A rollout without a writer records nothing.
 
-    Each ``perform_task`` call runs one ``Rollout`` until its deadline, a truthy ``done`` signal, or the return of
-    the policy run. A ``done`` or a return after the deadline counts as a timeout. When a ``done`` and a return come
-    in one iteration, the ``done`` ends the episode. Its answer carries the terminal payload, or the error that failed
-    the episode. The caller decides whether that error ends the run. Between episodes, manual commands pass through.
-    Before each episode the harness asks every device to be ready, then prepares what the task names. A device
-    that answers ready with an error fails the episode before it starts. A ``pimm.SignalError`` on an
-    observation fails the episode before the policy reads that value. Between episodes the harness repairs a
-    device in error (``_ready_devices_in_error``).
+    Each ``perform_task`` call runs one ``Rollout`` until its deadline, a truthy ``done`` signal, an e-stop, or the
+    return of the policy run. A ``done`` or a return after the deadline counts as a timeout. When a ``done`` and a
+    return come in one iteration, the ``done`` ends the episode. A ``done`` that came before the prepare handlers of an
+    episode answered does not end it. The answer of the call carries the terminal payload, or the error that failed the
+    episode. The caller decides whether that error ends the run. Between episodes, manual commands pass through. Before
+    each episode the harness asks every device to be ready, then prepares what the task names. A device that answers
+    ready with an error fails the episode before it starts. A ``pimm.SignalError`` on an observation fails the episode
+    before the policy reads that value, except a ``DeviceFault`` of the kind ``FaultKind.E_STOP``. The harness keeps the
+    first one that a step or a sample of the record reads, and ends the episode at that read, before a ``done``, the
+    deadline and the error of another device. After that read it does not call the policy, and it sends no command. The
+    answer has ``EndedBy.OPERATOR``, the record stays, and the harness does not move the rig back. Between episodes the
+    harness repairs a device in error (``_ready_devices_in_error``). ``between_episodes`` is False from the ready call
+    of an episode until the harness answers the call, and True after.
     """
 
     def __init__(
@@ -492,13 +496,12 @@ class Harness(pimm.ControlSystem):
         self._recorded_signals: set[str] = set()
         self._recorded_privileged: set[str] = set()
         self._obs_by_signal: dict[str, dict[str, Any] | pimm.SignalError | None] = {}
+        # The first ``FaultKind.E_STOP`` fault that a signal carried in this episode.
+        self._estop: DeviceFault | None = None
         # The emission time of each camera's frame in ``_obs_by_signal``, on the timeline of the policy runtime's clock.
         self._frame_ns_by_signal: dict[str, int] = {}
         # The last instruction this episode recorded, so a sample goes in only when the instruction changes.
         self._recorded_instruction: str | None = None
-        # The count of the steps that the policy gave in this episode, which each sample has on ``HARNESS_STEP``. It
-        # goes up after the commands of a step, so each sample of a step and each input that it reads have its number.
-        self._step_number = 0
         # The newest goal the embodiment published in this episode, which the policy gets over the task's instruction.
         self._goal: str | None = None
         self._clock: pimm.Clock | None = None
@@ -517,6 +520,7 @@ class Harness(pimm.ControlSystem):
         self.perform_task = pimm.calls.ControlSystemHandler[Rollout, dict[str, Any]](self)
         self.manual_command = pimm.ControlSystemReceiver(self)
         self.deadline_ns = pimm.ControlSystemEmitter[int | None](self)
+        self.between_episodes = pimm.ControlSystemEmitter[bool](self)
         self.robot_meta_in = pimm.DefaultingReceiver(self, default={})
         self.arm_meta_in = pimm.ReceiverDict(self, names=embodiment.arm_meta_sources)
         self.goal = pimm.ControlSystemReceiver[str](self)
@@ -617,38 +621,17 @@ class Harness(pimm.ControlSystem):
                 self._writer.append(name, value.copy() if isinstance(value, np.ndarray) else value, timestamps)
                 self._recorded_signals.add(name)
 
-    def _harness_coordinates(self, world_ns: int, wall_ns: int) -> dict[str, int]:
-        """The harness's timelines of a sample that it reads, makes or sends at ``world_ns`` and ``wall_ns``."""
-        return {HARNESS_WORLD: world_ns, HARNESS_WALL: wall_ns, HARNESS_STEP: self._step_number}
-
-    def _harness_time(self) -> pimm.Time:
-        """The time now, on the timelines of a sample that the harness makes."""
-        assert self._clock is not None, 'an episode records only inside run'
-        emitted = emission_time(self._clock)
-        return pimm.Time(**emitted, **self._harness_coordinates(emitted[EMITTED_WORLD], emitted[EMITTED_WALL]))
-
     def _record_instruction(self, instruction: str) -> None:
         """Record the instruction that the policy gets, at the harness's time, when it differs from the last one."""
         if self._writer is None or instruction == self._recorded_instruction:
             return
-        self._append({eval_keys.INSTRUCTION: instruction}, self._harness_time())
+        assert self._clock is not None, 'an episode records only inside run'
+        emitted = emission_time(self._clock)
+        timestamps = pimm.Time(
+            **emitted, **{HARNESS_WORLD: emitted[EMITTED_WORLD], HARNESS_WALL: emitted[EMITTED_WALL]}
+        )
+        self._append({eval_keys.INSTRUCTION: instruction}, timestamps)
         self._recorded_instruction = instruction
-
-    def _output_signals(self, outputs: Mapping[str, Any], statics: frozenset[str]) -> dict[str, Any]:
-        """The signals of ``outputs``, a dict value expanded as a serializer's value is. Raise when one names a signal
-        of the harness or one of ``statics``, the static items of the record, or when two name one signal."""
-        signals: dict[str, Any] = {}
-        for name, value in outputs.items():
-            for full_name, entry in expand_suffixed(name, value):
-                if full_name in signals:
-                    raise PolicyCommandError(f'The outputs of the step name {full_name!r} twice')
-                if entry is not None:
-                    signals[full_name] = entry
-        harness = (*self._embodiment.observations, *self._embodiment.commands, *self.privileged, eval_keys.INSTRUCTION)
-        for owned, what in ((harness, 'signals of the harness'), (statics, 'static items of the record')):
-            if taken := sorted(name for name in signals if any(name == o or name.startswith(f'{o}.') for o in owned)):
-                raise PolicyCommandError(f'The outputs of the step name {taken}, which are {what}')
-        return signals
 
     def _convert_and_record(
         self,
@@ -674,7 +657,7 @@ class Harness(pimm.ControlSystem):
             step_ms[telemetry_keys.ATTR_STEP_CONVERT_MS_PREFIX + name] = (time.perf_counter_ns() - started_ns) / 1e6
         if self._writer is not None:
             world, wall = (RECEIVED_WORLD, RECEIVED_WALL) if RECEIVED_WORLD in stamp else (EMITTED_WORLD, EMITTED_WALL)
-            timestamps = pimm.Time(**message.time, **self._harness_coordinates(stamp[world], stamp[wall]))
+            timestamps = pimm.Time(**message.time, **{HARNESS_WORLD: stamp[world], HARNESS_WALL: stamp[wall]})
             self._append(values, timestamps, timing)
         return values
 
@@ -715,8 +698,11 @@ class Harness(pimm.ControlSystem):
                     time.perf_counter_ns() - read_started_ns
                 ) / 1e6
             if message is None or isinstance(message.data, pimm.SignalError):
-                self._obs_by_signal[name] = message.data if message is not None else None
+                error = message.data if message is not None else None
+                self._obs_by_signal[name] = error
                 self._frame_ns_by_signal.pop(name, None)
+                if self._estop is None and isinstance(error, DeviceFault) and error.kind is FaultKind.E_STOP:
+                    self._estop = error
             else:
                 emitted_ns = message.time.get(EMITTED_WORLD if self._embodiment.simulated else EMITTED_WALL)
                 is_frame = name.startswith(keys.IMAGE_PREFIX)
@@ -740,13 +726,16 @@ class Harness(pimm.ControlSystem):
         in ``withheld_poses``.
 
         Copy updated arrays because devices may reuse their buffers while inference still reads them.
-        Return ``None`` if a required signal has no message. Raise the ``pimm.SignalError`` a signal carries.
+        Return ``None`` if a required signal has no message, or after the episode read a ``FaultKind.E_STOP`` fault.
+        Raise the ``pimm.SignalError`` a signal carries.
         Conversion errors propagate.
         Put each signal's read and conversion durations into ``step_ms``.
         Give the policy the newest goal of this episode, or the task's instruction before any. Record that text as
         the ``eval_keys.INSTRUCTION`` signal each time a returned observation carries a new one.
         """
         self._sample(step_ms)
+        if self._estop is not None:
+            return None
         inputs: dict[str, Any] = {}
         complete = True
         for values in self._obs_by_signal.values():
@@ -773,14 +762,13 @@ class Harness(pimm.ControlSystem):
         task: Task,
         withheld_poses: frozenset[str],
         stated_poses: frozenset[str],
-        statics: frozenset[str],
         runtime: Executor,
         policy_run: PolicyRun,
         due_ns: int | None,
         gc_steps: _GcSteps,
     ) -> int | _PolicyEnded | None:
         """Read sensors, call the policy, emit commands, and return its clamped next wake-up time. Return a
-        ``_PolicyEnded`` when the policy run returns, and ``None`` without an observation.
+        ``_PolicyEnded`` when the policy run returns, and ``None`` without an observation, as after an e-stop.
 
         ``due_ns`` is the wake-up time the previous step returned, or ``None`` for the first step. The step span
         records the step's durations, and the garbage-collection time before and inside the step. A pose command on a
@@ -813,7 +801,6 @@ class Harness(pimm.ControlSystem):
                         f'The step names {unknown}, and the embodiment takes only {sorted(self._embodiment.commands)}'
                     )
                 refuse_unstated_pose_commands(step.commands, stated_poses)
-                outputs = self._output_signals(step.outputs, statics)
                 emit_started_ns = time.perf_counter_ns()
                 self._telemetry.step()
                 messages = {name: self.commands[name].emit(value) for name, value in step.commands.items()}
@@ -821,9 +808,6 @@ class Harness(pimm.ControlSystem):
                 if self._writer is not None:
                     for name, message in messages.items():
                         self._convert_and_record(name, message, self._embodiment.commands[name].serializer)
-                    if outputs:
-                        self._append(outputs, self._harness_time())
-                self._step_number += 1
             finally:
                 if span.is_recording():
                     telemetry.set_attrs(span, **step_ms)
@@ -837,10 +821,6 @@ class Harness(pimm.ControlSystem):
 
         The env's ``done`` is its ground truth, so it ends the episode in place of a policy end of the same iteration.
         """
-        if done is not None and (
-            outside := sorted(name for name in done.data if not name.startswith(f'{eval_keys.NAMESPACE}.'))
-        ):
-            raise ValueError(f'The done payload names {outside}, which are not under {eval_keys.NAMESPACE!r}')
         if done is not None and done.data and (deadline_ns is None or done.time[timeline] <= deadline_ns):
             return {**done.data, eval_keys.TERMINATED: True}
         if ended is not None and (deadline_ns is None or ended.time_ns <= deadline_ns):
@@ -891,9 +871,9 @@ class Harness(pimm.ControlSystem):
             self._recorded_signals.clear()
             self._recorded_privileged.clear()
             self._obs_by_signal.clear()
+            self._estop = None
             self._frame_ns_by_signal.clear()
             self._recorded_instruction = None
-            self._step_number = 0
             self._goal = None
             self._record_wait = _RecordWait()
 
@@ -903,7 +883,6 @@ class Harness(pimm.ControlSystem):
         task: Task,
         withheld_poses: frozenset[str],
         stated_poses: frozenset[str],
-        statics: frozenset[str],
         runtime: Executor,
         policy_run: PolicyRun,
         deadline_ns: int | None,
@@ -917,9 +896,7 @@ class Harness(pimm.ControlSystem):
         while not should_stop.value and payload is None:
             sampled_ns = runtime.time_ns
             if completed or resume_at_ns is None or sampled_ns >= resume_at_ns:
-                stepped = self._step(
-                    task, withheld_poses, stated_poses, statics, runtime, policy_run, resume_at_ns, gc_steps
-                )
+                stepped = self._step(task, withheld_poses, stated_poses, runtime, policy_run, resume_at_ns, gc_steps)
                 if isinstance(stepped, _PolicyEnded):
                     ended = stepped
                 else:
@@ -931,6 +908,8 @@ class Harness(pimm.ControlSystem):
                     timing=self._record_wait.timing if telemetry.enabled(telemetry.Level.STEP) else self._record_io_span
                 )
                 sample_at_ns = sampled_ns + self._recording_period_ns
+            if self._estop is not None:
+                break
             # No complete observation yet: read the sensors again after one poll period.
             wake_at_ns = runtime.time_ns + round(POLL_PERIOD_SEC * 1e9) if resume_at_ns is None else resume_at_ns
             if ended is not None:
@@ -950,8 +929,10 @@ class Harness(pimm.ControlSystem):
                 deadline_ns,
                 EMITTED_WORLD if self._embodiment.simulated else EMITTED_WALL,
             )
-        if self._writer is not None:
-            self._sample()
+        self._sample()
+        if self._estop is not None:
+            logging.warning(f'The e-stop ends the episode: {self._estop}')
+            payload = {eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.TERMINATED: True}
         return payload
 
     def _pose_signals(self) -> frozenset[str]:
@@ -959,14 +940,11 @@ class Harness(pimm.ControlSystem):
         # The embodiment lists every pose its serializers write; an arm with no model states none of them.
         return frozenset(self._embodiment.static_meta.get(eval_keys.POSE_SIGNALS, ())).union(ee_frames(self._statics()))
 
-    # The namespaces of the static items that the record gets only at the end of an episode: the metadata that the
-    # policy sets as it runs, and the items of the trial, which hold how it ended.
-    _LATE_STATICS = (policy_keys.POLICY_META, eval_keys.NAMESPACE)
-
     def _run_episode(
         self, clock: pimm.Clock, should_stop: pimm.SignalReceiver, rollout: Rollout
     ) -> pimm.Run[dict[str, Any] | None]:
-        """Prepare, run, record, and return the rig. Return None when stopped without a terminal payload."""
+        """Prepare, run and record the episode, and return the rig, except after an e-stop. Return None when stopped
+        without a terminal payload."""
         task = rollout.task
         self._telemetry.begin(task.meta)
         # Name the policy before the reset, so that an episode that ends in its reset still names it.
@@ -975,6 +953,9 @@ class Harness(pimm.ControlSystem):
             yield from self._prepare(should_stop, task.prepare_args)
         if should_stop.value:
             return None
+        # A done signal that came before the episode starts, such as a key press while the scene was set, must not
+        # end it. A goal that came while the scene was set stays, so the policy gets it from the first observation.
+        pimm.read_updated(self.done)
 
         runtime = Executor(clock.now_ns, simulated=self._embodiment.simulated, charge=task.inference_charge)
         # Start the policy in the scope, so that the calls it submits before its first step count too.
@@ -984,7 +965,6 @@ class Harness(pimm.ControlSystem):
                 policy_run = runtime.start(rollout.policy)
                 stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
                 withheld_poses = self._pose_signals() - stated_poses
-                statics = frozenset(self._build_episode_meta(rollout, runtime)).union(self._LATE_STATICS)
                 deadline_ns = clock.now_ns() + round(task.timeout_sec * 1e9) if task.timeout_sec is not None else None
                 self.deadline_ns.emit(deadline_ns)
                 self._telemetry.start_rollout(clock.now())
@@ -992,16 +972,9 @@ class Harness(pimm.ControlSystem):
                 try:
                     with self._recording(rollout.writer):
                         payload = yield from self._rollout(
-                            should_stop,
-                            task,
-                            withheld_poses,
-                            stated_poses,
-                            statics,
-                            runtime,
-                            policy_run,
-                            deadline_ns,
-                            gc_steps,
+                            should_stop, task, withheld_poses, stated_poses, runtime, policy_run, deadline_ns, gc_steps
                         )
+                        estopped = self._estop is not None
                         if self._writer is not None:
                             static = only_keep_written_signals(
                                 self._build_episode_meta(rollout, runtime) | (payload or {}), self._recorded_signals
@@ -1027,7 +1000,8 @@ class Harness(pimm.ControlSystem):
                     logging.info('Policy closed')
 
         self._telemetry.end(clock.now())
-        if payload is not None:
+        # After an e-stop, a person can be in reach of the arm, and the move back would move it with no request.
+        if payload is not None and not estopped:
             back_args = {k: v for k, v in task.prepare_args.items() if k != eval_keys.SCENE}
             # rules-allow: swallowed-error — the move back is cleanup, and the recording is already complete.
             try:
@@ -1056,11 +1030,13 @@ class Harness(pimm.ControlSystem):
                     failure: BaseException = pimm.calls.HandlerStopped()
                     # rules-allow: swallowed-error — the answer carries the error; the caller decides if the run ends
                     try:
+                        self.between_episodes.emit(False)
                         yield from self._ready_devices(should_stop)
                         payload = yield from self._run_episode(clock, should_stop, call.request)
                     except Exception as exc:
                         failure = exc
                     finally:
+                        self.between_episodes.emit(True)
                         self._telemetry.end(clock.now(), partial=True)
                         if payload is None:
                             call.set_exception(failure)
