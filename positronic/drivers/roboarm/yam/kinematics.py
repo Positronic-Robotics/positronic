@@ -59,10 +59,29 @@ class ClearPoints(NamedTuple):
     """The points of the arm that keep clear of the obstacles, at some joints, in the arm-base frame."""
 
     points: np.ndarray  # N x 3
-    jacobians: np.ndarray  # N x 3 x 6, of each point in the joints
     bodies: np.ndarray  # the index of the body of each point in ``CLEAR_BODIES``
     fingertip: np.ndarray  # whether each point is of a fingertip
     cover_m: np.ndarray  # how far the farthest mesh vertex of the cell of each point is from it
+
+
+class ClearShape(NamedTuple):
+    """The points of a body of ``CLEAR_BODIES`` in the frame of the body, and a sphere that holds each point with its
+    cover."""
+
+    points: np.ndarray  # n x 3
+    cover_m: np.ndarray  # n
+    fingertip: bool
+    center: np.ndarray  # 3
+    radius_m: float
+
+
+class ClearBodies(NamedTuple):
+    """The frames of the bodies of ``CLEAR_BODIES`` at some joints, in the arm-base frame."""
+
+    origins: np.ndarray  # B x 3
+    rotations: np.ndarray  # B x 3 x 3
+    shift: np.ndarray  # B x 3 x 6, the Jacobian of the shift of each origin in the joints
+    turn: np.ndarray  # B x 3 x 6, the Jacobian of the turn of each body in the joints
 
 
 # TODO(#517): move this MJCF FK/IK beside `drivers/roboarm/kinematics.py`, in its vocabulary, so the MuJoCo sim
@@ -85,10 +104,10 @@ class YamKinematics:
             self._model.joint(n).qposadr.item(): self._model.joint(n).range[1] for n in FINGER_JOINT_NAMES
         }
         self._clear_body_ids = np.array([self._model.body(name).id for name in CLEAR_BODIES])
-        self._clear_points, self._clear_point_bodies, self._clear_point_cover_m = self._mesh_points()
-        self._clear_point_fingertip = np.isin(
-            self._clear_body_ids[self._clear_point_bodies], [self._model.body(n).id for n in FINGERTIP_BODIES]
-        )
+        self.clear_shapes = self._mesh_points()
+        self._clear_point_bodies = np.concatenate([
+            np.full(len(shape.points), i) for i, shape in enumerate(self.clear_shapes)
+        ])
 
     @property
     def lower(self) -> np.ndarray:
@@ -207,43 +226,40 @@ class YamKinematics:
         error, _ = self._site_error(target.translation, target.rotation.as_quat, q)
         return float(np.linalg.norm(error[:3])), float(np.linalg.norm(error[3:]))
 
-    def clear_point_positions(self, q: np.ndarray) -> np.ndarray:
-        """The ``points`` of ``clear_points`` at joints ``q``, without their Jacobians."""
+    def clear_bodies(self, q: np.ndarray) -> ClearBodies:
+        """The frames of ``CLEAR_BODIES`` at joints ``q``, with open fingers."""
         model, data = self._model, self._data
         data.qpos[:] = 0.0
         data.qpos[self._qpos_ids] = q
         for adr, value in self._open_fingers.items():
             data.qpos[adr] = value
         mj.mj_kinematics(model, data)
-        rotations = data.xmat[self._clear_body_ids].reshape(-1, 3, 3)
-        bodies = self._clear_point_bodies
-        return np.einsum('nij,nj->ni', rotations[bodies], self._clear_points) + data.xpos[self._clear_body_ids][bodies]
-
-    def clear_points(self, q: np.ndarray) -> ClearPoints:
-        """The points of ``CLEAR_BODIES`` at joints ``q``."""
-        points = self.clear_point_positions(q)  # also puts the MuJoCo data at ``q`` for the Jacobians
-        model, data = self._model, self._data
         mj.mj_comPos(model, data)
-        bodies = self._clear_point_bodies
-        origins = data.xpos[self._clear_body_ids]
         shift, turn = np.zeros((len(self._clear_body_ids), 3, 6)), np.zeros((len(self._clear_body_ids), 3, 6))
         jacp, jacr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
         for i, body in enumerate(self._clear_body_ids):
             mj.mj_jacBody(model, data, jacp, jacr, body)
             shift[i], turn[i] = jacp[:, self._dof_ids], jacr[:, self._dof_ids]
-        arm = points - origins[bodies]
-        jacobians = shift[bodies] + np.cross(turn[bodies], arm[:, :, None], axisa=1, axisb=1, axisc=1)
-        return ClearPoints(points, jacobians, bodies, self._clear_point_fingertip, self._clear_point_cover_m)
+        rotations = data.xmat[self._clear_body_ids].reshape(-1, 3, 3)
+        return ClearBodies(data.xpos[self._clear_body_ids], rotations, shift, turn)
 
-    def _mesh_points(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """The points of ``CLEAR_BODIES`` in the frame of their body at open fingers, the fingertip points at each of
-        ``FINGER_OPENINGS``, the index of the body of each point, and how far the farthest mesh vertex of the cell of
-        each point is from it."""
+    def clear_points(self, q: np.ndarray) -> ClearPoints:
+        """The points of ``CLEAR_BODIES`` at joints ``q``."""
+        bodies = self.clear_bodies(q)
+        shapes = self.clear_shapes
+        points = [s.points @ r.T + o for s, r, o in zip(shapes, bodies.rotations, bodies.origins, strict=True)]
+        fingertip = np.concatenate([np.full(len(s.points), s.fingertip) for s in shapes])
+        cover = np.concatenate([s.cover_m for s in shapes])
+        return ClearPoints(np.vstack(points), self._clear_point_bodies, fingertip, cover)
+
+    def _mesh_points(self) -> tuple[ClearShape, ...]:
+        """The points of each of ``CLEAR_BODIES`` in the frame of its body at open fingers, the fingertip points at
+        each of ``FINGER_OPENINGS``, and how far the farthest mesh vertex of the cell of each point is from it."""
         model, data = self._model, self._data
         data.qpos[:] = 0.0
         mj.mj_kinematics(model, data)
-        points, bodies, covers = [], [], []
-        for i, (name, cell) in enumerate(CLEAR_BODIES.items()):
+        shapes = []
+        for name, cell in CLEAR_BODIES.items():
             body = model.body(name).id
             vertices = []
             for g in range(model.ngeom):
@@ -260,14 +276,18 @@ class YamKinematics:
                 low, high = joint.range
                 closing = np.linspace(low, high, FINGER_OPENINGS)[:-1]
                 cells += [((opening - high) * joint.axis, CLOSING_CELL_M) for opening in closing]
+            points, covers = [], []
             for slide, size in cells:
                 _, of_cell = np.unique(np.round(local / size), axis=0, return_inverse=True)
                 for members in (local[of_cell.ravel() == c] for c in range(of_cell.max() + 1)):
                     point = members[np.argmin(np.linalg.norm(members - members.mean(axis=0), axis=1))]
                     points.append(point + slide)
                     covers.append(float(np.max(np.linalg.norm(members - point, axis=1))))
-                    bodies.append(i)
-        return np.array(points), np.array(bodies), np.array(covers)
+            at, cover = np.array(points), np.array(covers)
+            center = (at.min(axis=0) + at.max(axis=0)) / 2
+            radius = float(np.max(np.linalg.norm(at - center, axis=1) + cover))
+            shapes.append(ClearShape(at, cover, name in FINGERTIP_BODIES, center, radius))
+        return tuple(shapes)
 
     @staticmethod
     def _reach_postures(x: float, y: float) -> list[np.ndarray]:

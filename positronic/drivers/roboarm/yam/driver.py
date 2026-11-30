@@ -331,6 +331,121 @@ def _stop_speed(distance: np.ndarray, accel: float, elapsed: float) -> np.ndarra
     return reach / (np.sqrt(brake**2 + reach) + brake)
 
 
+class _Pairs(NamedTuple):
+    """Pairs of a point of the arm and an obstacle, in the world frame."""
+
+    key: np.ndarray  # the index of the body of the point times the number of obstacles, plus the index of the obstacle
+    body: np.ndarray  # the index of the body of the point in ``CLEAR_BODIES``
+    point: np.ndarray  # the index of the point in ``ClearPoints``
+    box: np.ndarray  # the index of the obstacle
+    gap: np.ndarray  # meters
+    normal: np.ndarray  # x 3, the direction in which the gap grows
+    lever: np.ndarray  # x 3, the arm from the origin of the body to the point, crossed with the normal
+
+
+class _Gaps:
+    """The gaps of the points of the arm to the obstacles of ``stream`` at joints ``q``, in the world frame. With
+    ``measured`` joints, each gap is the smaller of the gaps at ``q`` and at ``measured``. A point stands for the mesh
+    near it, so its gap is its distance less its cover and its clearance.
+
+    A sphere around the points of each body gives a lower limit of the gaps of the body to each obstacle, ``least``,
+    and of the approach of the body to each obstacle in a joint step, ``least_approach``. ``pairs`` finds the gap of
+    each point of a body to an obstacle once, when it is first asked for.
+    """
+
+    # A sphere test takes each lower limit this much lower, so that a rounding error does not let it pass a point
+    ROUNDING_M = 1e-9
+
+    def __init__(
+        self,
+        kin: YamKinematics,
+        stream: StreamTuning,
+        base: geom.Transform3D,
+        q: np.ndarray,
+        measured: np.ndarray | None = None,
+    ):
+        matrix = base.as_matrix
+        rotation, shift = matrix[:3, :3], matrix[:3, 3]
+        self._shapes, self._boxes = kin.clear_shapes, stream.obstacles
+        frames = [kin.clear_bodies(q)] if measured is None else [kin.clear_bodies(q), kin.clear_bodies(measured)]
+        self._poses = [(rotation @ f.rotations, f.origins @ rotation.T + shift) for f in frames]
+        self._shift, self._turn = rotation @ frames[0].shift, rotation @ frames[0].turn
+        centers = np.array([s.center for s in self._shapes])
+        at = [np.einsum('bij,bj->bi', r, centers) + o for r, o in self._poses]
+        self._arms = at[0] - self._poses[0][1]  # from the origin of each body to the middle of its sphere
+        self._radii = np.array([s.radius_m for s in self._shapes])
+        self._clearance = np.array([
+            stream.fingertip_clearance_m if s.fingertip else stream.link_clearance_m for s in self._shapes
+        ])
+        distance = np.min([distances(c, self._boxes)[0] for c in at], axis=0)
+        self.least = distance - (self._radii + self._clearance)[:, None]  # bodies x obstacles
+        # Each coordinate of the offset from an obstacle to a point of a sphere is in [low, high]. A point outside the
+        # obstacle has the offset over its length as its normal; a point inside has the normal of a face.
+        lower, upper = np.array([b.lower for b in self._boxes]), np.array([b.upper for b in self._boxes])
+        near, far = at[0][:, None] - self._radii[:, None, None], at[0][:, None] + self._radii[:, None, None]
+        low, high = near - np.clip(near, lower, upper), far - np.clip(far, lower, upper)
+        shortest = np.linalg.norm(np.where(low > 0, low, np.minimum(high, 0.0)), axis=-1, keepdims=True)
+        outside = shortest > 0
+        safe = np.where(outside, shortest, 1.0)
+        self._normal_low = np.where(outside, np.clip(np.minimum(low, 0.0) / safe, -1.0, 0.0), -1.0)
+        self._normal_high = np.where(outside, np.clip(np.maximum(high, 0.0) / safe, 0.0, 1.0), 1.0)
+        self._first = np.cumsum([0] + [len(s.points) for s in self._shapes])  # the index of the first point of a body
+        self._pairs: dict[tuple[int, int], _Pairs] = {}
+        none = np.empty(0, dtype=int)
+        self._none = _Pairs(none, none, none, none, np.empty(0), np.empty((0, 3)), np.empty((0, 3)))
+
+    def least_approach(self, x: np.ndarray) -> np.ndarray:
+        """A lower limit of how far the joint step ``x`` from ``q`` moves a point of each body along its normal to each
+        obstacle (bodies x obstacles)."""
+        turn = self._turn @ x
+        middle = self._shift @ x + np.cross(turn, self._arms)
+        # Each coordinate of the move of a point is in the move of the middle, plus or less the radius times the
+        # turn about the other two axes
+        spread = self._radii[:, None] * np.sqrt(np.maximum(np.sum(turn**2, axis=1, keepdims=True) - turn**2, 0.0))
+        least, most = (middle - spread)[:, None], (middle + spread)[:, None]
+        low, high = self._normal_low, self._normal_high
+        per_axis = np.minimum(np.minimum(low * least, low * most), np.minimum(high * least, high * most)).sum(axis=-1)
+        farthest = np.linalg.norm(middle, axis=1) + self._radii * np.linalg.norm(turn, axis=1)
+        return np.maximum(per_axis, -farthest[:, None])
+
+    def pairs(self, keys: np.ndarray) -> _Pairs:
+        """The pairs of each point of a body and an obstacle, for each (body, obstacle) of ``keys``."""
+        for b, k in keys:
+            if (b, k) not in self._pairs:
+                self._pairs[b, k] = self._pair(int(b), int(k))
+        blocks = [self._pairs[b, k] for b, k in keys] or [self._none]
+        if len(blocks) == 1:
+            return blocks[0]
+        return _Pairs(*(np.concatenate(fields) for fields in zip(*blocks, strict=True)))
+
+    def _pair(self, b: int, k: int) -> _Pairs:
+        shape, box = self._shapes[b], (self._boxes[k],)
+        at = [shape.points @ r[b].T + o[b] for r, o in self._poses]
+        distance, normal = distances(at[0], box)
+        for points in at[1:]:  # the arm sags below the joints sent and lags them
+            distance = np.minimum(distance, distances(points, box)[0])
+        n = len(shape.points)
+        return _Pairs(
+            np.full(n, b * len(self._boxes) + k),
+            np.full(n, b),
+            self._first[b] + np.arange(n),
+            np.full(n, k),
+            distance[:, 0] - shape.cover_m - self._clearance[b],
+            normal[:, 0],
+            np.cross(at[0] - self._poses[0][1][b], normal[:, 0]),
+        )
+
+    def approach(self, pairs: _Pairs, x: np.ndarray) -> np.ndarray:
+        """How far the joint step ``x`` from ``q`` moves each point of ``pairs`` along its normal."""
+        shift, turn = (self._shift @ x)[pairs.body], (self._turn @ x)[pairs.body]
+        return np.einsum('ij,ij->i', pairs.normal, shift) + np.einsum('ij,ij->i', pairs.lever, turn)
+
+    def row(self, pairs: _Pairs, i: int) -> np.ndarray:
+        """The approach of pair ``i`` of ``pairs`` per joint."""
+        b = pairs.body[i]
+        return pairs.normal[i] @ self._shift[b] + pairs.lever[i] @ self._turn[b]
+
+
 class _Arm(DriverRun[command.CommandType]):
     """Control and report one YAM arm and its gripper for a driver run."""
 
@@ -524,13 +639,13 @@ class _Arm(DriverRun[command.CommandType]):
         """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
         moves toward an obstacle no faster than ``approach_rate_per_s`` times its gap. It turns no joint farther than
         ``step`` turns its farthest one, and it leaves the joint range only as far as ``step`` does."""
-        stream = self._stream
-        gaps, normal, jacobians, bodies = self._obstacle_gaps(sent, self._measured_joints)
-        # A pair of a point and an obstacle keeps clear where its approach in the step is no less than its bound
-        bounds = -stream.approach_rate_per_s * np.maximum(gaps, 0.0) / _CONTROL_HZ
+        rate = self._stream.approach_rate_per_s / _CONTROL_HZ
+        gaps = _Gaps(self._kin, self._stream, self._base_pose, sent, self._measured_joints)
+        # A step whose least approach of a body to an obstacle is no less than this keeps each pair of the two
+        keeps = _Gaps.ROUNDING_M - rate * np.maximum(gaps.least, 0.0)
 
-        def approach(x: np.ndarray) -> np.ndarray:
-            return np.einsum('nbk,nk->nb', normal, jacobians @ x)
+        def pairs(x: np.ndarray) -> _Pairs:  # the pairs of a point and an obstacle that the step ``x`` can break
+            return gaps.pairs(np.argwhere(gaps.least_approach(x) < keeps))
 
         lower, upper = self._joint_range
         low, high = (
@@ -538,23 +653,27 @@ class _Arm(DriverRun[command.CommandType]):
             np.maximum(upper, sent + np.maximum(step, 0.0)) - sent,
         )
         farthest = float(np.max(np.abs(step)))
-        pairs = bodies[:, None] * len(stream.obstacles) + np.arange(len(stream.obstacles))
-        chosen: set[tuple[int, int]] = set()
+        chosen: dict[tuple[int, int], tuple[np.ndarray, float]] = {}  # the row and the bound of a point and an obstacle
         for _ in range(self._CLEAR_ROUNDS):
-            slack = approach(step) - bounds
+            near = pairs(step)
+            # A pair keeps clear where its approach in the step is no less than its bound
+            bounds = -rate * np.maximum(near.gap, 0.0)
+            slack = gaps.approach(near, step) - bounds
             if np.all(slack >= -1e-12):
                 return step
             # Of each body and obstacle that the step brings too near, the nearest point and the point it breaks most
-            for key in np.unique(pairs[slack < -1e-12]):
-                of_pair = pairs == key
+            for key in np.unique(near.key[slack < -1e-12]):
+                of_pair = near.key == key
                 for score in (np.where(of_pair, bounds, -np.inf), np.where(of_pair, -slack, -np.inf)):
-                    chosen.add(cast(tuple[int, int], np.unravel_index(np.argmax(score), score.shape)))
-            n, b = np.array(sorted(chosen)).T
-            rows = np.einsum('ck,ckj->cj', normal[n, b], jacobians[n])
-            step = np.clip(bounded_step(step, rows, bounds[n, b]), low, high)
+                    i = int(np.argmax(score))
+                    chosen[int(near.point[i]), int(near.box[i])] = (gaps.row(near, i), float(bounds[i]))
+            rows, row_bounds = zip(*(chosen[key] for key in sorted(chosen)), strict=True)
+            step = np.clip(bounded_step(step, np.array(rows), np.array(row_bounds)), low, high)
             # A shorter step keeps each bound: each bound is at most zero
             step = step * min(1.0, farthest / max(float(np.max(np.abs(step))), 1e-12))
-        moves = approach(step)
+        near = pairs(step)
+        bounds = -rate * np.maximum(near.gap, 0.0)
+        moves = gaps.approach(near, step)
         shrinks = moves < bounds
         return step * float(np.min(bounds[shrinks] / moves[shrinks], initial=1.0))
 
@@ -562,26 +681,13 @@ class _Arm(DriverRun[command.CommandType]):
     # tick keeps the joint speed. With no acceleration cap a late tick does not catch up.
     _MAX_CATCH_UP_S = 0.04
 
-    def _obstacle_gaps(
-        self, q: np.ndarray, measured: np.ndarray | None = None
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """At joints ``q``: the gap of each point of the arm to each obstacle (N x B), the direction in which it grows
-        (N x B x 3) and the Jacobian of each point (N x 3 x 6), both in the arm-base frame, and the body of each
-        point. With ``measured`` joints, each gap is the smaller of the gaps at ``q`` and at ``measured``."""
-        stream = self._stream
-        clear = self._kin.clear_points(q)
-        base = self._base_pose.as_matrix
-        distance, normal = distances(clear.points @ base[:3, :3].T + base[:3, 3], stream.obstacles)
-        if measured is not None:  # the arm sags below the joints sent and lags them
-            points = self._kin.clear_point_positions(measured)
-            distance = np.minimum(distance, distances(points @ base[:3, :3].T + base[:3, 3], stream.obstacles)[0])
-        clearance = np.where(clear.fingertip, stream.fingertip_clearance_m, stream.link_clearance_m)
-        clearance = clearance + clear.cover_m  # the mesh near a point reaches past it by its cover
-        return distance - clearance[:, None], normal @ base[:3, :3], clear.jacobians, clear.bodies
-
     def _blocked(self, q: np.ndarray) -> bool:
         """Whether the arm at joints ``q`` is inside the clearance of an obstacle."""
-        return bool(self._stream.obstacles) and float(self._obstacle_gaps(q)[0].min()) < -self._BLOCKED_M
+        if not self._stream.obstacles:
+            return False
+        gaps = _Gaps(self._kin, self._stream, self._base_pose, q)
+        near = gaps.pairs(np.argwhere(gaps.least < -self._BLOCKED_M + _Gaps.ROUNDING_M))
+        return float(near.gap.min(initial=np.inf)) < -self._BLOCKED_M
 
     def command_step_toward(
         self,
