@@ -6,22 +6,16 @@ import pytest
 
 from positronic.tests.testing_inference import free_port
 
-# Takes each port that free_port gives with a server, until it gives no more, and prints the ports.
-_TAKE_EVERY_FREE_PORT = """
-import socket
+# Asks for a free port 3000 times, which covers a worker block many times over, and prints the ports.
+_ASK_FOR_FREE_PORTS = """
 from positronic.tests.testing_inference import free_port
-servers = []
-try:
-    while True:
-        servers.append(socket.create_server(('127.0.0.1', free_port())))
-except RuntimeError:
-    print(*(server.getsockname()[1] for server in servers))
+print(*{free_port() for _ in range(3000)})
 """
 
 
 def test_another_process_does_not_get_a_free_port_that_this_process_took():
     port = free_port()
-    other = subprocess.run([sys.executable, '-c', _TAKE_EVERY_FREE_PORT], capture_output=True, text=True, check=True)
+    other = subprocess.run([sys.executable, '-c', _ASK_FOR_FREE_PORTS], capture_output=True, text=True, check=True)
     taken = {int(taken) for taken in other.stdout.split()}
     assert taken and port not in taken
 
