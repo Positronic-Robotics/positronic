@@ -79,9 +79,6 @@ class HoldLatestCommands(Policy):
         check_finite_positive(fps, 'fps')
         self._period_ns = max(1, round(1e9 / fps))
 
-    def field_use(self, field: str) -> FieldUse:
-        return FieldUse.FORWARDED
-
     def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands]]) -> PolicyRun:
         latest: Commands = {}
         pending: Answer[Sequence[Commands]] | None = None

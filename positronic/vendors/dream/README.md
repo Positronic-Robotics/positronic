@@ -60,7 +60,6 @@ billed DreamAPI predictions on your key, so bind `127.0.0.1` when the client run
 server that a robot reaches from another machine needs `AUTH_TOKEN` and a private network, such as a tailnet (see
 [Authentication](../../offboard/README.md#authentication)).
 
-With `--inference_charge=none`, simulated time pauses for each video upload and can advance while DreamAPI predicts.
 On a machine with no GPU, set `MUJOCO_GL=osmesa`. DreamAPI ended a session that
 waited 39 s between calls in a test. The server starts a new session after `--model.session_idle_s` seconds
 of no calls.
