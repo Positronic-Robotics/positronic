@@ -17,8 +17,7 @@ class _Waited(Enum):
     """How a wait of the headset ended."""
 
     MET = 'met'
-    # The headset stopped, or the time ran out
-    ENDED = 'ended'
+    STOPPED = 'stopped'
 
 
 class Headset:
@@ -41,18 +40,18 @@ class Headset:
         poses = {LEFT: geom.Transform3D(np.array([-0.1, -0.2, 1.0])), RIGHT: self._hand}
         self._service.take_sample(poses, {LEFT: buttons, RIGHT: buttons})
 
-    def _send_until(self, condition: Callable[[], bool], seconds: float) -> _Waited:
-        """Send samples until ``condition`` holds, the headset stops, or ``seconds`` pass."""
-        deadline = time.monotonic() + seconds
+    def _send_until(self, condition: Callable[[], bool]) -> _Waited:
+        """Send samples until ``condition`` holds or the headset stops."""
         while not condition():
-            if self._stop.is_set() or time.monotonic() > deadline:
-                return _Waited.ENDED
+            if self._stop.is_set():
+                return _Waited.STOPPED
             self._sample()
             time.sleep(0.01)
         return _Waited.MET
 
     def _send_for(self, seconds: float) -> None:
-        self._send_until(lambda: False, seconds)
+        deadline = time.monotonic() + seconds
+        self._send_until(lambda: time.monotonic() > deadline)
 
     def _press(self, button: Button) -> None:
         self._presses[button] += 1
@@ -63,14 +62,14 @@ class Headset:
 
     def _act(self) -> None:
         while not self._stop.is_set():
-            if self._send_until(lambda: self._service.phase is Phase.READY_WAIT, 60.0) is _Waited.ENDED:
+            if self._send_until(lambda: self._service.phase is Phase.READY_WAIT) is _Waited.STOPPED:
                 return
             self._press(Button.B)
-            if self._send_until(self._shows('The policy drives'), 10.0) is _Waited.ENDED:
+            if self._send_until(self._shows('The policy drives')) is _Waited.STOPPED:
                 return
             self._send_for(0.3)
             self._press(Button.B)
-            if self._send_until(self._shows('You drive'), 10.0) is _Waited.ENDED:
+            if self._send_until(self._shows('You drive')) is _Waited.STOPPED:
                 return
             self.takeovers += 1
             self._press(Button.A)
@@ -78,10 +77,10 @@ class Headset:
             if self._hand_back_sec is not None:
                 self._send_for(self._hand_back_sec)
                 self._press(Button.STICK)
-                if self._send_until(self._shows('The policy drives'), 10.0) is _Waited.ENDED:
+                if self._send_until(self._shows('The policy drives')) is _Waited.STOPPED:
                     return
                 self.hand_backs += 1
-            self._send_until(lambda: self._service.phase is not Phase.RUNNING, 30.0)
+            self._send_until(lambda: self._service.phase is not Phase.RUNNING)
 
     def __enter__(self) -> 'Headset':
         self._thread.start()

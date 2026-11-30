@@ -1,4 +1,7 @@
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import closing
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +16,7 @@ from positronic.dagger import keys as dagger_keys
 from positronic.dagger.hardware import HardwareRig
 from positronic.dagger.presigned import PresignedTrainer, write_rig_urls
 from positronic.dagger.rounds import ModelCommands, RoundZeroPolicy, run
-from positronic.dagger.takeover import Driver
+from positronic.dagger.takeover import ControlObservation, Driver
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.dagger.tests import rigs
 from positronic.dagger.tests.headset import Headset
@@ -21,6 +24,7 @@ from positronic.dataset.local_dataset import LocalDataset
 from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
+from positronic.policy.base import Policy, PolicyRun, Runtime
 from positronic.policy.remote import RemotePolicy
 from positronic.teleop.protocol import session_query
 from positronic.teleop.service import TeleopService
@@ -38,39 +42,73 @@ def _embodiment() -> Embodiment:
 
 
 class _RigOperator(pimm.ControlSystem):
-    """A rig operator who says at once that each scene is ready, and ends no episode."""
+    """A rig operator who says at once that each scene is ready, and ends the episode once ``ends`` holds."""
 
-    def __init__(self):
+    def __init__(self, ends: Callable[[], bool] = lambda: False):
+        self._ends = ends
         self.scene = pimm.calls.ControlSystemHandler[Any, None](self)
         self.done = pimm.ControlSystemEmitter[dict[str, Any]](self)
 
     def run(self, should_stop, clock):
+        ended = False
         while not should_stop.value:
             for call in self.scene.incoming():
                 call.set_result(None)
+            if not ended and self._ends():
+                self.done.emit({eval_keys.SUCCESS: True})
+                ended = True
             yield pimm.Sleep(0.01)
 
 
+class _WatchedConsole(Policy):
+    """``console``, which sets ``drives`` once an observation names the teleoperator as the driver."""
+
+    def __init__(self, console: Policy, drives: threading.Event):
+        self._console = console
+        self._drives = drives
+
+    def meta(self) -> dict[str, Any]:
+        return self._console.meta()
+
+    def run(self, runtime: Runtime) -> PolicyRun:
+        with closing(runtime.start(self._console)) as console:
+            obs = yield
+            while True:
+                if ControlObservation.model_validate(obs[dagger_keys.CONTROL]).source is Driver.TELEOPERATOR:
+                    self._drives.set()
+                try:
+                    step = console.send(obs)
+                except StopIteration as end:
+                    return end.value
+                obs = yield step
+
+
 @pytest.fixture
-def teleop(socket_path: Path) -> Iterator[tuple[TeleopService, Teleoperator]]:
+def teleop(socket_path: Path) -> Iterator[tuple[TeleopService, RemotePolicy]]:
     with TeleopService(ServedUnixSocket(socket_path), ready_limit=30.0, silence_limit=60.0, hold_sec=0.2) as service:
         query = session_query(takeover=True, arms='BIMANUAL', operator_position='BACK')
         console = RemotePolicy(
             'websocket_unix', UnixSocketAddress(socket_path, SESSION_PATH, query), infer_timeout=10.0
         )
-        yield service, Teleoperator(console, 'test')
+        yield service, console
 
 
 @pytest.mark.timeout(120.0)
 def test_round_0_on_a_hardware_rig_records_a_takeover_through_the_teleop_service_as_one_training_episode(
     tmp_path, teleop
 ):
-    service, teleoperator = teleop
-    rig = HardwareRig(_embodiment, _RigOperator, teleoperator, {})
-    task = Task('lift the cube', 4.0, prepare_args={eval_keys.SCENE: 'Put the cube on the table.'})
+    service, console = teleop
+    drives = threading.Event()
+    headset = Headset(service)
+    # The record has the switch when the teleoperator observes that it drives, in the step after the switch. The
+    # headset counts the takeover only while the trial runs.
+    rig_operator = partial(_RigOperator, lambda: headset.takeovers == 1 and drives.is_set())
+    rig = HardwareRig(_embodiment, rig_operator, Teleoperator(_WatchedConsole(console, drives), 'test'), {})
+    # The rig operator ends the episode. The time limit ends it only when no takeover comes.
+    task = Task('lift the cube', 60.0, prepare_args={eval_keys.SCENE: 'Put the cube on the table.'})
     output = tmp_path / 'rounds'
 
-    with Headset(service) as headset:
+    with headset:
         run.override(
             rig=rig,
             tasks=[task],
