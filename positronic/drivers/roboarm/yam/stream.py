@@ -81,17 +81,22 @@ def distances(points: np.ndarray, boxes: tuple[Box, ...]) -> tuple[np.ndarray, n
     direction (N x B x 3) in which that distance grows."""
     lower = np.array([box.lower for box in boxes])
     upper = np.array([box.upper for box in boxes])
-    p = points[:, None, :]
-    off = p - np.clip(p, lower, upper)
+    return box_distances(points[:, None, :], lower, upper)
+
+
+def box_distances(points: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The signed distance of ``points`` (... x 3) to the boxes from ``lower`` to ``upper`` (... x 3), which broadcast
+    with ``points``, negative inside, and the direction (... x 3) in which that distance grows."""
+    off = points - np.clip(points, lower, upper)
     distance = np.linalg.norm(off, axis=-1)
     inside = distance == 0.0
     normal = off / np.where(inside, 1.0, distance)[..., None]
     if inside.any():
-        n, b = np.nonzero(inside)
-        to_faces = np.concatenate([points[n] - lower[b], upper[b] - points[n]], axis=-1)
+        p, low, high = (np.broadcast_to(a, off.shape)[inside] for a in (points, lower, upper))
+        to_faces = np.concatenate([p - low, high - p], axis=-1)
         face = np.argmin(to_faces, axis=-1)
-        distance[n, b] = -to_faces[np.arange(len(n)), face]
-        normal[n, b] = np.eye(3)[face % 3] * np.where(face < 3, -1.0, 1.0)[:, None]
+        distance[inside] = -to_faces[np.arange(len(face)), face]
+        normal[inside] = np.eye(3)[face % 3] * np.where(face < 3, -1.0, 1.0)[:, None]
     return distance, normal
 
 

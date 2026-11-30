@@ -80,8 +80,6 @@ class ClearBodies(NamedTuple):
 
     origins: np.ndarray  # B x 3
     rotations: np.ndarray  # B x 3 x 3
-    shift: np.ndarray  # B x 3 x 6, the Jacobian of the shift of each origin in the joints
-    turn: np.ndarray  # B x 3 x 6, the Jacobian of the turn of each body in the joints
 
 
 # TODO(#517): move this MJCF FK/IK beside `drivers/roboarm/kinematics.py`, in its vocabulary, so the MuJoCo sim
@@ -228,20 +226,30 @@ class YamKinematics:
 
     def clear_bodies(self, q: np.ndarray) -> ClearBodies:
         """The frames of ``CLEAR_BODIES`` at joints ``q``, with open fingers."""
+        self._put_clear_joints(q)
+        ids = self._clear_body_ids
+        return ClearBodies(self._data.xpos[ids], self._data.xmat[ids].reshape(-1, 3, 3))
+
+    def clear_jacobians(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The Jacobians in the joints of the shift of the origin and of the turn of each of ``CLEAR_BODIES``, at joints
+        ``q`` with open fingers: B x 3 x 6 each, in the arm-base frame."""
         model, data = self._model, self._data
-        data.qpos[:] = 0.0
-        data.qpos[self._qpos_ids] = q
-        for adr, value in self._open_fingers.items():
-            data.qpos[adr] = value
-        mj.mj_kinematics(model, data)
+        self._put_clear_joints(q)
         mj.mj_comPos(model, data)
         shift, turn = np.zeros((len(self._clear_body_ids), 3, 6)), np.zeros((len(self._clear_body_ids), 3, 6))
         jacp, jacr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
         for i, body in enumerate(self._clear_body_ids):
             mj.mj_jacBody(model, data, jacp, jacr, body)
             shift[i], turn[i] = jacp[:, self._dof_ids], jacr[:, self._dof_ids]
-        rotations = data.xmat[self._clear_body_ids].reshape(-1, 3, 3)
-        return ClearBodies(data.xpos[self._clear_body_ids], rotations, shift, turn)
+        return shift, turn
+
+    def _put_clear_joints(self, q: np.ndarray) -> None:
+        data = self._data
+        data.qpos[:] = 0.0
+        data.qpos[self._qpos_ids] = q
+        for adr, value in self._open_fingers.items():
+            data.qpos[adr] = value
+        mj.mj_kinematics(self._model, data)
 
     def clear_points(self, q: np.ndarray) -> ClearPoints:
         """The points of ``CLEAR_BODIES`` at joints ``q``."""

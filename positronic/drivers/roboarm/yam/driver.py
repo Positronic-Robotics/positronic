@@ -44,7 +44,7 @@ from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from .grasp import Grasp, GraspTuning, capped_target
 from .kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS, YamKinematics
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
-from .stream import UNLIMITED_STREAM, StreamTuning, bounded_step, distances
+from .stream import UNLIMITED_STREAM, StreamTuning, bounded_step, box_distances, distances
 
 logger = logging.getLogger(__name__)
 
@@ -343,6 +343,11 @@ class _Pairs(NamedTuple):
     lever: np.ndarray  # x 3, the arm from the origin of the body to the point, crossed with the normal
 
 
+def _cross(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """``np.cross`` of two arrays of 3D vectors (N x 3), in less time."""
+    return a[:, [1, 2, 0]] * b[:, [2, 0, 1]] - a[:, [2, 0, 1]] * b[:, [1, 2, 0]]
+
+
 class _Gaps:
     """The gaps of the points of the arm to the obstacles of ``stream`` at joints ``q``, in the world frame. With
     ``measured`` joints, each gap is the smaller of the gaps at ``q`` and at ``measured``. A point stands for the mesh
@@ -366,10 +371,10 @@ class _Gaps:
     ):
         matrix = base.as_matrix
         rotation, shift = matrix[:3, :3], matrix[:3, 3]
+        self._kin, self._q, self._rotation = kin, q, rotation
         self._shapes, self._boxes = kin.clear_shapes, stream.obstacles
         frames = [kin.clear_bodies(q)] if measured is None else [kin.clear_bodies(q), kin.clear_bodies(measured)]
         self._poses = [(rotation @ f.rotations, f.origins @ rotation.T + shift) for f in frames]
-        self._shift, self._turn = rotation @ frames[0].shift, rotation @ frames[0].turn
         centers = np.array([s.center for s in self._shapes])
         at = [np.einsum('bij,bj->bi', r, centers) + o for r, o in self._poses]
         self._arms = at[0] - self._poses[0][1]  # from the origin of each body to the middle of its sphere
@@ -377,11 +382,13 @@ class _Gaps:
         self._clearance = np.array([
             stream.fingertip_clearance_m if s.fingertip else stream.link_clearance_m for s in self._shapes
         ])
+        self._lower = np.array([box.lower for box in self._boxes])
+        self._upper = np.array([box.upper for box in self._boxes])
         distance = np.min([distances(c, self._boxes)[0] for c in at], axis=0)
         self.least = distance - (self._radii + self._clearance)[:, None]  # bodies x obstacles
         # Each coordinate of the offset from an obstacle to a point of a sphere is in [low, high]. A point outside the
         # obstacle has the offset over its length as its normal; a point inside has the normal of a face.
-        lower, upper = np.array([b.lower for b in self._boxes]), np.array([b.upper for b in self._boxes])
+        lower, upper = self._lower, self._upper
         near, far = at[0][:, None] - self._radii[:, None, None], at[0][:, None] + self._radii[:, None, None]
         low, high = near - np.clip(near, lower, upper), far - np.clip(far, lower, upper)
         shortest = np.linalg.norm(np.where(low > 0, low, np.minimum(high, 0.0)), axis=-1, keepdims=True)
@@ -391,14 +398,22 @@ class _Gaps:
         self._normal_high = np.where(outside, np.clip(np.maximum(high, 0.0) / safe, 0.0, 1.0), 1.0)
         self._first = np.cumsum([0] + [len(s.points) for s in self._shapes])  # the index of the first point of a body
         self._pairs: dict[tuple[int, int], _Pairs] = {}
+        self._at: dict[int, list[np.ndarray]] = {}
         none = np.empty(0, dtype=int)
         self._none = _Pairs(none, none, none, none, np.empty(0), np.empty((0, 3)), np.empty((0, 3)))
+
+    @functools.cached_property
+    def _jacobians(self) -> tuple[np.ndarray, np.ndarray]:
+        """The Jacobians of the shift of the origin and of the turn of each body at ``q``, in the world frame."""
+        shift, turn = self._kin.clear_jacobians(self._q)
+        return self._rotation @ shift, self._rotation @ turn
 
     def least_approach(self, x: np.ndarray) -> np.ndarray:
         """A lower limit of how far the joint step ``x`` from ``q`` moves a point of each body along its normal to each
         obstacle (bodies x obstacles)."""
-        turn = self._turn @ x
-        middle = self._shift @ x + np.cross(turn, self._arms)
+        shift, turn = self._jacobians
+        turn = turn @ x
+        middle = shift @ x + _cross(turn, self._arms)
         # Each coordinate of the move of a point is in the move of the middle, plus or less the radius times the
         # turn about the other two axes
         spread = self._radii[:, None] * np.sqrt(np.maximum(np.sum(turn**2, axis=1, keepdims=True) - turn**2, 0.0))
@@ -409,41 +424,56 @@ class _Gaps:
         return np.maximum(per_axis, -farthest[:, None])
 
     def pairs(self, keys: np.ndarray) -> _Pairs:
-        """The pairs of each point of a body and an obstacle, for each (body, obstacle) of ``keys``."""
-        for b, k in keys:
-            if (b, k) not in self._pairs:
-                self._pairs[b, k] = self._pair(int(b), int(k))
+        """The pairs of each point of a body and an obstacle, for each (body, obstacle) of ``keys``, in the order of
+        ``keys`` and then of the points."""
+        if fresh := [(int(b), int(k)) for b, k in keys if (b, k) not in self._pairs]:
+            self._pairs.update(zip(fresh, self._fresh_pairs(fresh), strict=True))
         blocks = [self._pairs[b, k] for b, k in keys] or [self._none]
         if len(blocks) == 1:
             return blocks[0]
         return _Pairs(*(np.concatenate(fields) for fields in zip(*blocks, strict=True)))
 
-    def _pair(self, b: int, k: int) -> _Pairs:
-        shape, box = self._shapes[b], (self._boxes[k],)
-        at = [shape.points @ r[b].T + o[b] for r, o in self._poses]
-        distance, normal = distances(at[0], box)
+    def _fresh_pairs(self, keys: list[tuple[int, int]]) -> list[_Pairs]:
+        """The pairs of each (body, obstacle) of ``keys``, found together."""
+        shapes, (body, box) = self._shapes, np.array(keys).T
+        sizes = [len(shapes[b].points) for b in body]
+        of_point = np.repeat(np.arange(len(keys)), sizes)
+        bodies, boxes = body[of_point], box[of_point]
+        low, high = self._lower[boxes], self._upper[boxes]
+        at = [np.concatenate(points) for points in zip(*(self._points(b) for b in body), strict=True)]
+        distance, normal = box_distances(at[0], low, high)
         for points in at[1:]:  # the arm sags below the joints sent and lags them
-            distance = np.minimum(distance, distances(points, box)[0])
-        n = len(shape.points)
-        return _Pairs(
-            np.full(n, b * len(self._boxes) + k),
-            np.full(n, b),
-            self._first[b] + np.arange(n),
-            np.full(n, k),
-            distance[:, 0] - shape.cover_m - self._clearance[b],
-            normal[:, 0],
-            np.cross(at[0] - self._poses[0][1][b], normal[:, 0]),
+            distance = np.minimum(distance, box_distances(points, low, high)[0])
+        cover = np.concatenate([shapes[b].cover_m for b in body])
+        found = _Pairs(
+            bodies * len(self._boxes) + boxes,
+            bodies,
+            np.concatenate([self._first[b] + np.arange(n) for b, n in zip(body, sizes, strict=True)]),
+            boxes,
+            distance - cover - self._clearance[bodies],
+            normal,
+            _cross(at[0] - self._poses[0][1][bodies], normal),
         )
+        cuts = np.cumsum(sizes)[:-1]
+        return [_Pairs(*fields) for fields in zip(*(np.split(f, cuts) for f in found), strict=True)]
+
+    def _points(self, b: int) -> list[np.ndarray]:
+        """The points of body ``b`` at each of the joints."""
+        if b not in self._at:
+            self._at[b] = [self._shapes[b].points @ r[b].T + o[b] for r, o in self._poses]
+        return self._at[b]
 
     def approach(self, pairs: _Pairs, x: np.ndarray) -> np.ndarray:
         """How far the joint step ``x`` from ``q`` moves each point of ``pairs`` along its normal."""
-        shift, turn = (self._shift @ x)[pairs.body], (self._turn @ x)[pairs.body]
-        return np.einsum('ij,ij->i', pairs.normal, shift) + np.einsum('ij,ij->i', pairs.lever, turn)
+        shift, turn = self._jacobians
+        moves, turns = (shift @ x)[pairs.body], (turn @ x)[pairs.body]
+        return np.einsum('ij,ij->i', pairs.normal, moves) + np.einsum('ij,ij->i', pairs.lever, turns)
 
     def row(self, pairs: _Pairs, i: int) -> np.ndarray:
         """The approach of pair ``i`` of ``pairs`` per joint."""
+        shift, turn = self._jacobians
         b = pairs.body[i]
-        return pairs.normal[i] @ self._shift[b] + pairs.lever[i] @ self._turn[b]
+        return pairs.normal[i] @ shift[b] + pairs.lever[i] @ turn[b]
 
 
 class _Arm(DriverRun[command.CommandType]):
@@ -662,10 +692,11 @@ class _Arm(DriverRun[command.CommandType]):
             if np.all(slack >= -1e-12):
                 return step
             # Of each body and obstacle that the step brings too near, the nearest point and the point it breaks most
-            for key in np.unique(near.key[slack < -1e-12]):
-                of_pair = near.key == key
-                for score in (np.where(of_pair, bounds, -np.inf), np.where(of_pair, -slack, -np.inf)):
-                    i = int(np.argmax(score))
+            keys = np.unique(near.key[slack < -1e-12])
+            starts, ends = np.searchsorted(near.key, keys), np.searchsorted(near.key, keys, 'right')
+            for start, end in zip(starts, ends, strict=True):
+                for score in (bounds[start:end], -slack[start:end]):
+                    i = start + int(np.argmax(score))
                     chosen[int(near.point[i]), int(near.box[i])] = (gaps.row(near, i), float(bounds[i]))
             rows, row_bounds = zip(*(chosen[key] for key in sorted(chosen)), strict=True)
             step = np.clip(bounded_step(step, np.array(rows), np.array(row_bounds)), low, high)
@@ -686,8 +717,12 @@ class _Arm(DriverRun[command.CommandType]):
         if not self._stream.obstacles:
             return False
         gaps = _Gaps(self._kin, self._stream, self._base_pose, q)
-        near = gaps.pairs(np.argwhere(gaps.least < -self._BLOCKED_M + _Gaps.ROUNDING_M))
-        return float(near.gap.min(initial=np.inf)) < -self._BLOCKED_M
+        near = np.argwhere(gaps.least < -self._BLOCKED_M + _Gaps.ROUNDING_M)
+        # The pair of the least lower limit first: it is the most likely to hold a point inside the clearance
+        for key in near[np.argsort(gaps.least[near[:, 0], near[:, 1]])]:
+            if float(gaps.pairs(key[None]).gap.min()) < -self._BLOCKED_M:
+                return True
+        return False
 
     def command_step_toward(
         self,
