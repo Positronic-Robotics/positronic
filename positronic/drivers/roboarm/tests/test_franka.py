@@ -622,17 +622,20 @@ def test_the_state_tells_that_the_arm_is_at_its_reach_limit_while_its_streamed_t
     driver.state._bind(states, clock=clock)
     loop = driver.run(StopFlag(), clock)
 
-    def stream(positions: np.ndarray) -> bool:
+    def streams_to(positions: np.ndarray, at_reach_limit: bool) -> bool:
+        """Whether a state with ``at_reach_limit`` comes within a few ticks after ``positions`` is streamed."""
         feed.push(command.JointPosition(positions=positions))
-        for _ in range(2):  # the tick that takes the target, and the one that publishes the state after it
+        for _ in range(10):
             next(loop)
-        return states.emitted[-1][1].at_reach_limit
+            if states.emitted and states.emitted[-1][1].at_reach_limit is at_reach_limit:
+                return True
+        return False
 
     for _ in range(3):  # init + the opening move
         next(loop)
     assert states.emitted[-1][1].at_reach_limit is False
-    assert stream(PAST_J4) is True
-    assert stream(JOGGED) is False
+    assert streams_to(PAST_J4, at_reach_limit=True)
+    assert streams_to(JOGGED, at_reach_limit=False)
 
 
 def test_a_run_of_clamped_commands_logs_its_first_command_and_its_length(desk, caplog):

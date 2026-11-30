@@ -453,8 +453,7 @@ class _Arm(DriverRun[command.CommandType]):
         margin = self._TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD
         self._lowest_target = np.array([float(c.attrib['soft_lower_limit']) for c in soft_limits]) + margin
         self._highest_target = np.array([float(c.attrib['soft_upper_limit']) for c in soft_limits]) - margin
-        self._clamps = 0
-        self._at_reach_limit = False  # see `State.at_reach_limit`
+        self._clamps = 0  # the length of the run of clamped commands, up to the last one
 
     def __enter__(self) -> '_Arm':
         return self
@@ -497,7 +496,7 @@ class _Arm(DriverRun[command.CommandType]):
         if status is None:
             faulted = self.moves.errored or st.error != 0
             status = RobotStatus.ERROR if faulted else RobotStatus.AVAILABLE
-        self.state.encode(st, status, self._at_reach_limit)
+        self.state.encode(st, status, at_reach_limit=self._clamps > 0)
         self.emit_state()
 
     @property
@@ -804,11 +803,9 @@ class _Arm(DriverRun[command.CommandType]):
         raise TimeoutError(f'the arm stopped short of {target}')
 
     def _clamp(self, target: np.ndarray) -> np.ndarray:
-        """``target`` a margin inside the soft limits; sets ``_at_reach_limit`` where it clamps. Logs the first of a run
-        of clamped commands, and its length."""
+        """``target`` a margin inside the soft limits; logs the first of a run of clamped commands, and its length."""
         clamped = np.clip(target, self._lowest_target, self._highest_target)
         past = np.flatnonzero(clamped != target)
-        self._at_reach_limit = bool(past.size)
         if past.size:
             if not self._clamps:
                 asked = ', '.join(f'{self._joint_names[i]} {target[i]:.4f} to {clamped[i]:.4f}' for i in past)
@@ -817,11 +814,15 @@ class _Arm(DriverRun[command.CommandType]):
                     f'A command asks for joints less than {margin} rad inside their soft limits; clamping {asked}'
                 )
             self._clamps += 1
-        elif self._clamps:
-            if self._clamps > 1:  # the first line already reported a single one
-                logger.warning(f'Clamped {self._clamps} commands in a row; the next command needed no clamp')
-            self._clamps = 0
+        else:
+            self._end_clamp_run('the next command needed no clamp')
         return clamped
+
+    def _end_clamp_run(self, cause: str) -> None:
+        """End a run of clamped commands, and log its length past one."""
+        if self._clamps > 1:  # the first line already reported a single one
+            logger.warning(f'Clamped {self._clamps} commands in a row; {cause}')
+        self._clamps = 0
 
     def _ik(self, pose: geom.Transform3D) -> np.ndarray:
         """The joints that put ``GRIPPER_SITE`` at ``pose``, within the arm's limits."""
@@ -886,7 +887,7 @@ class _Arm(DriverRun[command.CommandType]):
         """Move the arm to ``_PARK_JOINTS``, logging a failure rather than raising it."""
         try:
             logger.info('Moving the arm to the park pose')
-            self._at_reach_limit = False  # the park pose replaces the last target, inside the joint limits
+            self._end_clamp_run('the park replaces the last target')
             self.robot.recover_from_errors()
             # The park pose is a long way off, and only the native law shapes the reference on the way there.
             yield from self.move_to(_PARK_JOINTS, None, at_teardown=at_teardown)

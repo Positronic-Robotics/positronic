@@ -124,12 +124,10 @@ no task. From Ready to the first frame request of the run, the video shows "Tria
 no control state. The control state of an arm is on green while control is on, and on yellow while it is off. The window
 on the laptop shows the same state, and the control state.
 
-While control is on and the driver of the arm holds back the target, the line of the arm is on red, for example
-`Right on: reach limit (A: off)`. The driver holds back a pose that is out of reach, and moves a joint target that is
-past the joint range inside it, so the arm stops. Move the hand back toward the robot, and the line goes green again.
-The YAM and the Franka drivers tell this state (`robot_state.at_reach_limit`). With another driver the line stays
-green. The Franka IK moves the arm as near to an unreachable pose as its joint range lets it, so on a Franka the
-line goes red only when the IK puts a joint near the end of its range.
+While control is on and the driver of the arm holds back the target because it is past the reach of the arm, the
+line of the arm is on red, for example `Right on: reach limit (A: off)`. The arm then stops. Move the hand back toward
+the robot, and the line goes green again. The YAM and the Franka drivers tell this state; with another driver the line
+stays green.
 
 The page sends controller data only in VR, so outside VR a press of B does nothing. `tracked` in `GET /status` of the
 window and in the page state is false when no controller data came in the silence limit (0.5 s). While a trial waits

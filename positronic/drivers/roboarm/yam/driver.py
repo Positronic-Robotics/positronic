@@ -82,10 +82,6 @@ class ChainStopped(ChainFault):
     """A reading from a chain whose control loop stopped because its motors stopped answering."""
 
 
-class _OutOfReach(ValueError):
-    """A pose that the IK finds no joints for."""
-
-
 def _chain_fault(exc: Exception) -> DeviceFault:
     """The ``DeviceFault`` for ``exc``: E_STOP for a ``ChainStopped``, else ARM."""
     if isinstance(exc, ChainStopped):
@@ -362,6 +358,10 @@ class _HardwareChain(Protocol):
     sends. Neither one raises."""
 
     motor_chain: _ControlLoop
+
+
+class _OutOfReach(ValueError):
+    """A pose that the IK finds no joints for."""
 
 
 class _Arm(DriverRun[command.CommandType]):
