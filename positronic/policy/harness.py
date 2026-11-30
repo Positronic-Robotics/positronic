@@ -837,8 +837,9 @@ class Harness(pimm.ControlSystem):
 
         The env's ``done`` is its ground truth, so it ends the episode in place of a policy end of the same iteration.
         """
-        trial = f'{eval_keys.NAMESPACE}.'
-        if done is not None and (outside := sorted(name for name in done.data if not name.startswith(trial))):
+        if done is not None and (
+            outside := sorted(name for name in done.data if not name.startswith(f'{eval_keys.NAMESPACE}.'))
+        ):
             raise ValueError(f'The done payload names {outside}, which are not under {eval_keys.NAMESPACE!r}')
         if done is not None and done.data and (deadline_ns is None or done.time[timeline] <= deadline_ns):
             return {**done.data, eval_keys.TERMINATED: True}
