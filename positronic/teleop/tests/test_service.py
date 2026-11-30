@@ -2379,23 +2379,49 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
     // The player logs its steps; the output is only the panels
     const print = console.log;
     console.log = () => {};
-    const vector = () => ({ x: 0, y: 0, z: 0, set(x, y, z) { Object.assign(this, { x, y, z }); } });
+    const vector = (x, y, z) => ({ x, y, z, set(x, y, z) { Object.assign(this, { x, y, z }); } });
     const turn = () => ({ x: 0, y: 0, z: 0, w: 1, set(x, y, z, w) { Object.assign(this, { x, y, z, w }); } });
     class Object3D {
-      position = vector(); quaternion = turn(); scale = vector(); visible = true;
+      position = vector(0, 0, 0); quaternion = turn(); scale = vector(1, 1, 1); visible = true; children = [];
       constructor(geometry) { this.geometry = geometry; }
-      add() {}
+      add(child) { child.parent = this; this.children.push(child); }
+      remove(child) { this.children = this.children.filter(other => other !== child); }
     }
+    class Mesh extends Object3D {}
+    class PlaneGeometry { constructor(width, height) { Object.assign(this, { width, height }); } dispose() {} }
     class Part { constructor(parameters) { Object.assign(this, parameters); } dispose() {} }
-    globalThis.THREE = {
-      VideoTexture: Part, ShaderMaterial: Part, PlaneGeometry: Part, Mesh: Object3D, Group: Object3D,
-    };
+    globalThis.THREE = { VideoTexture: Part, ShaderMaterial: Part, PlaneGeometry, Mesh, Group: Object3D };
     const listeners = {};
     const video = { videoWidth: 0, videoHeight: 0, addEventListener(type, listener) { listeners[type] = listener; } };
     globalThis.document = { createElement: () => video };
     globalThis.RTCRtpReceiver = {};
+    const scene = new Object3D();
     const player = new WebXRVideoPlayer();
-    await player.init({ add() {}, remove() {} }, { isOpen: false, send() {} });
+    await player.init(scene, { isOpen: false, send() {} });
+
+    // The pose and the size in the scene of the one mesh that the scene holds
+    const multiply = (a, b) => ({
+      w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+      x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+      y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+      z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    });
+    const rotate = (q, v) => {
+      const { x, y, z } = multiply(multiply(q, { w: 0, ...v }), { w: q.w, x: -q.x, y: -q.y, z: -q.z });
+      return { x, y, z };
+    };
+    const inScene = (node) => {
+      if (node.parent === scene) return { p: node.position, q: node.quaternion, s: node.scale };
+      const up = inScene(node.parent);
+      const local = { x: up.s.x * node.position.x, y: up.s.y * node.position.y, z: up.s.z * node.position.z };
+      const moved = rotate(up.q, local);
+      return {
+        p: { x: up.p.x + moved.x, y: up.p.y + moved.y, z: up.p.z + moved.z },
+        q: multiply(up.q, node.quaternion),
+        s: { x: up.s.x * node.scale.x, y: up.s.y * node.scale.y, z: up.s.z * node.scale.z },
+      };
+    };
+    const meshes = (node) => [...(node instanceof Mesh ? [node] : []), ...node.children.flatMap(meshes)];
 
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
@@ -2406,9 +2432,14 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
         [video.videoWidth, video.videoHeight] = step.video;
         listeners.resize();
       }
-      const { position: p, quaternion: q } = player.videoGroup;
-      const { x: width, y: height } = player.videoPlane.scale;
-      return { position: [p.x, p.y, p.z], orientation: [q.x, q.y, q.z, q.w], width, height };
+      const [mesh] = meshes(scene);
+      const { p, q, s } = inScene(mesh);
+      return {
+        position: [p.x, p.y, p.z],
+        orientation: [q.x, q.y, q.z, q.w],
+        width: mesh.geometry.width * s.x,
+        height: mesh.geometry.height * s.y,
+      };
     });
     player.dispose();
     print(JSON.stringify(panels));
