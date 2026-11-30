@@ -79,7 +79,7 @@ class BinarizeGripInference(Codec):
 
     def _decode_single(self, data: dict) -> dict:
         if self._key in data:
-            data[self._key] = 1.0 if data[self._key] > self._threshold else 0.0
+            return {**data, self._key: 1.0 if data[self._key] > self._threshold else 0.0}
         return data
 
     def to_spec(self):

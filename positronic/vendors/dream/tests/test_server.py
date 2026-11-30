@@ -31,6 +31,12 @@ CONFIG = {'checkpoint': 'dreamlabs/dream-1-beta', 'timeout_ms': 5000, 'strict': 
 POSE = [0.0, 1.0, 1.0, 0.0, 0.0, 0.0]
 
 
+def _rows(chunk):
+    return np.asarray([
+        np.concatenate([row[keys.arm_channel(ACTION, arm)] for arm in keys.BIMANUAL_ARMS]) for row in chunk
+    ])
+
+
 @pytest.fixture
 def gateway(monkeypatch, tmp_path):
     fake = FakeGateway()
@@ -81,7 +87,8 @@ def test_a_call_answers_one_action_per_row_left_arm_first(model, gateway):
     actions = model(_request(), session_id='a')
 
     assert len(actions) == KEPT
-    np.testing.assert_allclose(actions[0][ACTION], POSE + [1.0] + POSE + [1.0])
+    for arm in keys.BIMANUAL_ARMS:
+        np.testing.assert_allclose(actions[0][keys.arm_channel(ACTION, arm)], POSE + [1.0])
 
 
 def test_a_call_sends_every_frame_of_its_windows_with_the_station_observation(model, gateway):
@@ -251,8 +258,8 @@ def test_a_chunk_drops_the_rows_that_the_client_plays_before_it_and_keeps_the_ex
     gateway, model, tmp_path
 ):
     gateway.chunk = _far
-    first = np.array([action[ACTION] for action in model(_request(), session_id='a')])
-    second = np.array([action[ACTION] for action in model(_request(ahead=10), session_id='a')])
+    first = _rows(model(_request(), session_id='a'))
+    second = _rows(model(_request(ahead=10), session_id='a'))
     model.end_session('a')
 
     assert len(first) == KEPT and len(second) == KEPT
@@ -278,9 +285,9 @@ def test_a_chunk_in_sync_mode_keeps_every_row_after_the_dropped_ones(gateway, mo
 
 def test_a_chunk_starts_its_limits_from_the_last_row_sent(gateway, model):
     gateway.chunk = _far
-    first = np.array([action[ACTION] for action in model(_request(), session_id='a')])
+    first = _rows(model(_request(), session_id='a'))
     # The arm is still at the start, but the client plays the rest of the first chunk before the second one.
-    second = np.array([action[ACTION] for action in model(_request(ahead=20), session_id='a')])
+    second = _rows(model(_request(ahead=20), session_id='a'))
 
     assert first[-1, 0] > 0.5
     assert np.abs(second[0, :6] - first[-1, :6]).max() < 0.1
@@ -290,7 +297,7 @@ def test_a_replan_drops_no_row_and_starts_its_limits_from_the_measured_state(gat
     gateway.chunk = _far
     model(_request(), session_id='a')
 
-    replan = np.array([action[ACTION] for action in model(_request(replan=True, ahead=20), session_id='a')])
+    replan = _rows(model(_request(replan=True, ahead=20), session_id='a'))
 
     assert len(replan) == KEPT
     assert replan[0, 0] == pytest.approx(0.5 / codecs.FPS)
@@ -341,7 +348,7 @@ def test_a_chunk_past_the_limits_is_limited(gateway, model):
 
     gateway.chunk = far
 
-    actions = np.array([action[ACTION] for action in model(_request(), session_id='a')])
+    actions = _rows(model(_request(), session_id='a'))
 
     # The ramp holds each joint to 0.5 rad/s for the first 2 s, and the gripper closes by 0.05 per row.
     np.testing.assert_allclose(actions[0, [0, 6]], [0.5 / codecs.FPS, 0.95])
@@ -355,8 +362,8 @@ def test_a_replan_starts_the_ramp_again(gateway, model, tmp_path):
 
     gateway.chunk = far
     model(_request(), session_id='a')
-    after_whole = np.array([action[ACTION] for action in model(_request(), session_id='a')])
-    replan = np.array([action[ACTION] for action in model(_request(replan=True), session_id='a')])
+    after_whole = _rows(model(_request(), session_id='a'))
+    replan = _rows(model(_request(replan=True), session_id='a'))
     model.end_session('a')
 
     assert after_whole[0, 0] > 1.1 * 0.5 / codecs.FPS

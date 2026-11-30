@@ -60,7 +60,7 @@ def cwd_repo(tmp_path, monkeypatch) -> str:
 def test_a_wheel_built_from_a_vcs_url_names_the_commit_it_was_built_from(cwd_repo, monkeypatch):
     install_as(monkeypatch, vcs_wheel())
 
-    state = get_package_git_state()
+    state = get_package_git_state('positronic')
 
     assert state is not None
     assert state == {
@@ -70,7 +70,7 @@ def test_a_wheel_built_from_a_vcs_url_names_the_commit_it_was_built_from(cwd_rep
         'requested_revision': 'main',
     }
     assert state['commit'] != cwd_repo
-    assert get_package_checkout() is None
+    assert get_package_checkout('positronic') is None
 
 
 def test_an_editable_install_names_its_checkout_not_the_working_directory(cwd_repo, tmp_path, monkeypatch):
@@ -78,24 +78,24 @@ def test_an_editable_install_names_its_checkout_not_the_working_directory(cwd_re
     head = git_repo(checkout)
     install_as(monkeypatch, {'url': checkout.as_uri(), 'dir_info': {'editable': True}})
 
-    state = get_package_git_state()
+    state = get_package_git_state('positronic')
 
     assert state is not None
     assert state == get_git_state(workdir=checkout)
     assert state['commit'] == head != cwd_repo
-    assert get_package_checkout() == checkout
+    assert get_package_checkout('positronic') == checkout
 
 
 def test_an_install_with_no_origin_has_no_revision(cwd_repo, monkeypatch):
     install_as(monkeypatch, None)
-    assert get_package_git_state() is None
+    assert get_package_git_state('positronic') is None
 
     install_as(monkeypatch, {'url': 'file:///nowhere', 'archive_info': {}})
-    assert get_package_git_state() is None
+    assert get_package_git_state('positronic') is None
 
     mercurial = {'url': 'https://example.invalid/positronic', 'vcs_info': {'vcs': 'hg', 'commit_id': 'a' * 40}}
     install_as(monkeypatch, mercurial)
-    assert get_package_git_state() is None
+    assert get_package_git_state('positronic') is None
 
 
 def test_run_metadata_records_the_installed_revision_and_no_diff_for_a_wheel(cwd_repo, monkeypatch):

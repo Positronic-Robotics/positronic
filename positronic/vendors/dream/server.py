@@ -310,7 +310,7 @@ class DreamModel(Model):
         recorded = np.full((answered, actions.shape[1]), np.nan)
         recorded[dropped:end] = actions
         session.limited.append(recorded)
-        return [{ACTION: action} for action in actions]
+        return [{keys.arm_channel(ACTION, arm): limited[arm][i] for arm in keys.BIMANUAL_ARMS} for i in range(rows)]
 
     def end_session(self, session_id: str) -> None:
         session = self._sessions.pop(session_id, None)

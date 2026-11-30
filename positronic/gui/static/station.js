@@ -16,7 +16,14 @@ const ROUTES = {
   video: '/video',
 };
 const PHASE = { ready: 'ready', running: 'running', ending: 'ending', runEnded: 'run_ended' };
-const OUTCOME = { pass: 'pass', fail: 'fail', timeout: 'timeout', policyEnded: 'policy_ended', error: 'error' };
+const OUTCOME = {
+  pass: 'pass',
+  fail: 'fail',
+  timeout: 'timeout',
+  policyEnded: 'policy_ended',
+  noVerdict: 'no_verdict',
+  error: 'error',
+};
 const REQUEST = {
   instruction: (text) => ({ override: text }),
   end: (verdict) => ({ verdict: verdict }),
@@ -76,6 +83,7 @@ const OUTCOME_VIEW = {
   [OUTCOME.fail]: { label: `${ICON.cross}Fail`, text: 'fail', css: 'fail' },
   [OUTCOME.timeout]: { label: 'Timed out', text: 'timed out', css: 'timeout' },
   [OUTCOME.policyEnded]: { label: 'Ended by policy', text: 'ended by policy', css: 'policy-ended' },
+  [OUTCOME.noVerdict]: { label: 'No verdict', text: 'no verdict', css: 'no-verdict' },
   [OUTCOME.error]: { label: 'Error', text: 'error', css: 'error' },
 };
 // An open episode's row shows the phase in place of an outcome.
@@ -289,6 +297,7 @@ function renderEpisodes(status) {
     sum += `<span class="n-fail">${count(OUTCOME.fail)} fail</span>`;
     if (count(OUTCOME.timeout)) sum += `<span>${count(OUTCOME.timeout)} timed out</span>`;
     if (count(OUTCOME.policyEnded)) sum += `<span>${count(OUTCOME.policyEnded)} ended by policy</span>`;
+    if (count(OUTCOME.noVerdict)) sum += `<span>${count(OUTCOME.noVerdict)} no verdict</span>`;
     if (count(OUTCOME.error)) sum += `<span>${count(OUTCOME.error)} error</span>`;
   }
   $('ep-sum').innerHTML = sum;

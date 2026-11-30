@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import closing, suppress
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -39,6 +39,7 @@ from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.geom import Rotation, Transform3D
 from positronic.gui.station import Outcome, Phase
+from positronic.gui.video_stream import AnnexBDecoder
 from positronic.gui.web import EndBody
 from positronic.offboard import protocol as legacy_protocol
 from positronic.offboard.client import (
@@ -61,6 +62,7 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, PolicyEnd, Step
 from positronic.policy.codecs import (
     ChangeEEFrame,
+    ChangesOnly,
     Codec,
     EncodeVideo,
     EndCommand,
@@ -513,7 +515,7 @@ def test_session_reads_capacity_separately_from_metadata(version, limit):
 
 
 class TestTheInferTimeoutCoversTheSend:
-    """A peer that stops reading stalls the write of an observation. The infer timeout counts from before the write."""
+    """A peer that stops reading stalls a write. The infer timeout counts from before the write."""
 
     def test_a_send_that_never_ends_fails_the_inference_at_the_infer_timeout(self, fake_clock):
         conn = fake_clock.connection((0.0, _ready('stalled')), send_s=_NEVER)
@@ -535,6 +537,16 @@ class TestTheInferTimeoutCoversTheSend:
         conn = fake_clock.connection((0.0, _ready('quick')), (4.0, _answer([{'action': [1]}])), send_s=10.0)
         session = InferenceClient(_FakeWire(conn), _ADDRESS, infer_timeout=15.0).new_session()
         assert session.infer({}) == [{'action': [1]}]
+
+    @pytest.mark.parametrize('send_s', [10.0, _NEVER], ids=['slow', 'never-ends'])
+    def test_the_end_of_session_send_and_its_acknowledgement_share_the_infer_timeout(self, fake_clock, send_s):
+        end = legacy_protocol.serialise({protocol.SESSION_ID: 'slow-end', protocol.END_SESSION: True})
+        conn = fake_clock.connection((0.0, _ready('slow-end')), (6.0, end), send_s=send_s)
+        session = InferenceClient(_FakeWire(conn), _ADDRESS, infer_timeout=15.0).new_session()
+        closing_at = fake_clock.now
+        with pytest.raises(TimeoutError):
+            session.close()
+        assert fake_clock.now - closing_at == 15.0
 
 
 class TestADroppedConnectionReconnects:
@@ -608,6 +620,17 @@ class TestADroppedConnectionReconnects:
         assert _observations_sent(reopened) == [{'image': 'test'}]
         assert legacy_protocol.deserialise(reopened.send.call_args.args[0])[protocol.SESSION_ID] == 'second'
         assert session.session_id == 'second'
+
+    def test_startup_retry_replays_initial_field_values(self):
+        dropped = _connection(_ready('first'), wire.PeerDisconnected('dropped'))
+        reopened = _connection(_ready('second'), _answer(None), _answer(None))
+        session = InferenceClient(_FakeWire(dropped, reopened), _ADDRESS).new_session()
+        infer = ChangesOnly(['prompt']).wrap(session.infer)
+
+        infer({'prompt': 'pick', 'frame': 1})
+        infer({'prompt': 'pick', 'frame': 2})
+
+        assert _observations_sent(reopened) == [{'prompt': 'pick', 'frame': 1}, {'frame': 2}]
 
     def test_a_drop_before_the_first_answer_closes_the_dropped_connection_before_it_dials_again(self):
         # A Modal wire parks the dropped connection's session on close, and the next dial takes it.
@@ -1069,6 +1092,65 @@ def test_a_declared_prompt_is_in_episode_meta_and_the_task_reaches_the_model_unc
     assert 'prompt' not in model.observations[-1]
 
 
+class UsageModel(FixedModel):
+    """A model whose usage grows with each call of a session."""
+
+    def usage(self, session_id: str) -> dict:
+        calls = self.session_ids.count(session_id)
+        return {'input_tokens': 100 * calls, 'output_tokens': 10 * calls, 'details': {'reasoning_tokens': calls}}
+
+
+def _run_two_calls(policy: RemotePolicy) -> Executor:
+    """Run one episode of ``policy`` through two calls to the server, and return its runtime."""
+    now = [0]
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    run = runtime.start(policy)
+    try:
+        for now[0] in (0, 200_000_000):
+            run.send({})
+            assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+            run.send({})
+            now[0] += 100_000_000
+            run.send({})
+    finally:
+        runtime.close()
+        run.close()
+    return runtime
+
+
+@pytest.mark.parametrize('transport', ['websocket', 'grpc'])
+def test_the_episode_records_the_usage_totals_of_the_last_answer(served, transport):
+    address, model, _ = served(model=UsageModel(), transport=transport)
+    runtime = _run_two_calls(RemotePolicy(transport, address))
+    assert len(model.observations) == 2
+    assert flatten_dict(runtime.metadata_snapshot()[policy_keys.USAGE]) == {
+        'input_tokens': 200,
+        'output_tokens': 20,
+        'details.reasoning_tokens': 2,
+    }
+
+
+def test_a_server_that_states_no_usage_gives_the_episode_no_usage(served):
+    address, model, _ = served()
+    runtime = _run_two_calls(RemotePolicy('websocket', address))
+    assert len(model.observations) == 2
+    assert policy_keys.USAGE not in runtime.metadata_snapshot()
+
+
+def test_an_answer_without_usage_keeps_the_totals_of_the_answer_before():
+    usage = {'input_tokens': 100}
+    session = InferenceSession(
+        _connection(
+            _ready('s'), legacy_protocol.serialise({protocol.RESULT: [], legacy_protocol.USAGE: usage}), _answer([])
+        )
+    )
+    assert session.usage is None
+    session.infer({})
+    assert session.usage == usage
+    session.infer({})
+    assert session.usage == usage
+
+
 @pytest.mark.parametrize('transport', ['websocket', 'grpc'])
 @pytest.mark.parametrize('payload', [{protocol.OBSERVATION: {}}, {protocol.END_SESSION: True}], ids=['infer', 'end'])
 def test_wrong_session_id_closes_only_the_requesting_session(served, transport, payload, monkeypatch):
@@ -1476,15 +1558,47 @@ def test_invalid_declaration_fails_as_a_policy_command_error_before_inference_an
     session.close.assert_called_once()
 
 
-def test_a_stack_with_a_video_codec_keeps_one_call_in_flight_when_the_server_allows_more(runtime):
+@pytest.fixture
+def video_stack():
     schedule = InferenceSchedule(
         10,
         request_timing=RequestTiming.every(0.1),
         merge=TrajectoryMerge.at_observation(),
         latency_estimate=ConstantDuration(),
     )
-    stack = Sequential(schedule, EncodeVideo([['cam']], bitrate=500_000, fps=10))
-    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: stack.to_spec()})
+    return Sequential(schedule, EncodeVideo([['cam']], bitrate=500_000, fps=10))
+
+
+def test_each_policy_run_starts_a_decodable_video_stream_even_after_a_startup_reconnect(runtime, video_stack):
+    metadata = {offboard_keys.LOCAL_STACK: video_stack.to_spec()}
+
+    def ready(session_id):
+        return _ready(session_id, metadata, version=protocol.ProtocolVersion.V3)
+
+    def serving(session_id):
+        end = legacy_protocol.serialise({protocol.SESSION_ID: session_id, protocol.END_SESSION: True})
+        return _connection(ready(session_id), _answer(None), _answer(None), end)
+
+    dropped = _connection(ready('dropped'), wire.PeerDisconnected('first answer lost'))
+    reopened, following = serving('reopened'), serving('following')
+    policy = RemotePolicy('websocket', _ADDRESS)
+    policy._client = InferenceClient(_FakeWire(dropped, reopened, following), _ADDRESS)
+
+    for connection, levels in [(reopened, (50, 60)), (following, (70, 80))]:
+        with closing(runtime.start(policy)) as run:
+            for index, level in enumerate(levels):
+                image = np.full((48, 64, 3), level, dtype=np.uint8)
+                run.send({policy_keys.OBS_TIME_NS: index * 100_000_000, 'cam': image})
+                assert runtime.wait(timeout_sec=3).status is WaitStatus.ANSWERS_READY
+        decoder = AnnexBDecoder()
+        for request, level in zip(_observations_sent(connection), levels, strict=True):
+            assert decoder.decode(request['cam']).mean() == pytest.approx(level, abs=3)
+
+    assert _observations_sent(dropped)[0]['cam'] == _observations_sent(reopened)[0]['cam']
+
+
+def test_a_stack_with_a_video_codec_keeps_one_call_in_flight_when_the_server_allows_more(runtime, video_stack):
+    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: video_stack.to_spec()})
     session.protocol_version = protocol.ProtocolVersion.V3
     session.max_in_flight = 3
     started = threading.Event()

@@ -169,9 +169,14 @@ class PolicyServer:
         return self._pipeline_cfg.override_data(**params).instantiate()
 
     async def _answer_observations(
-        self, conn: server_wire.ServerConnection, infer: Callable[[Obs], Any], session_id: str
+        self,
+        conn: server_wire.ServerConnection,
+        infer: Callable[[Obs], Any],
+        usage: Callable[[], dict[str, Any] | None],
+        session_id: str,
     ) -> None:
-        """Answer observations until the client ends this session or disconnects."""
+        """Answer observations until the client ends this session or disconnects. Each answer carries the
+        ``usage`` that the model states after its call, if any."""
         while True:
             message = await conn.receive()
             self._last_activity = time.monotonic()
@@ -199,8 +204,11 @@ class PolicyServer:
                             raise
                 finally:
                     self._infer_lock.release()
-                answer = serialise({protocol.RESULT: actions, protocol.TIMING: timing.report()})
-                await conn.send(answer)
+                spent = usage()
+                answer = {protocol.RESULT: actions, protocol.TIMING: timing.report()}
+                if spent is not None:
+                    answer[legacy_protocol.USAGE] = spent
+                await conn.send(serialise(answer))
             except wire.PeerDisconnected:
                 raise
             except Exception as e:
@@ -238,7 +246,7 @@ class PolicyServer:
                         protocol.SESSION_ID: session_id,
                     })
                 )
-                await self._answer_observations(conn, infer, session_id)
+                await self._answer_observations(conn, infer, partial(model.usage, session_id), session_id)
             finally:
                 async with self._infer_lock:
                     await asyncio.to_thread(model.end_session, session_id)

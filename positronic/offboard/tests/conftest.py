@@ -61,7 +61,7 @@ def start_server() -> Generator[StartServer, None, None]:
     running: list[tuple[PolicyServer, threading.Thread]] = []
 
     def start(model: Model, pipeline, *, grpc: bool = False, uds: str | None = None, **server_kwargs) -> Served:
-        host = server_kwargs.pop('host', 'localhost')
+        host = server_kwargs.pop('host', '127.0.0.1')
         server = PolicyServer(lambda: model, pipeline, **server_kwargs)
         binds: server_wire.ServedAddress = (
             server_wire.ServedHostPort(host, 0) if uds is None else websocket_wire.ServedUnixSocket(Path(uds))
@@ -106,6 +106,7 @@ def make_mock_model():
         model = MagicMock(spec=Model)
         model.return_value = action
         model.meta.return_value = meta
+        model.usage.return_value = None
         return model
 
     return make

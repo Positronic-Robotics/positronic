@@ -10,6 +10,7 @@ import pytest
 from positronic_model_server import server_wire, websocket_wire
 from positronic_wire import wire
 from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, UserPromptPart
+from pydantic_ai.usage import RequestUsage
 
 import pimm
 from pimm.time import RECEIVED_WORLD
@@ -26,6 +27,7 @@ from positronic.offboard.server import PolicyServer
 from positronic.policy import PolicyEnd
 from positronic.policy import keys as policy_keys
 from positronic.policy.remote import RemotePolicy
+from positronic.utils import flatten_dict
 from positronic.vendors.llm.client import Endpoint
 from positronic.vendors.llm.motion import Motion
 from positronic.vendors.llm.policy import LLMPolicy, Tool
@@ -65,8 +67,15 @@ class Camera(pimm.ControlSystem):
             yield pimm.Sleep(0.05)
 
 
+# The usage of each scripted response.
+CALL_USAGE = RequestUsage(input_tokens=100, cache_read_tokens=40, output_tokens=10, details={'reasoning_tokens': 3})
+
+
 def script_move_then_end(monkeypatch, distance: float) -> list[dict]:
-    """Make the model move by ``distance`` along x and then call ``done``; return the states it was shown."""
+    """Make the model move by ``distance`` along x and then call ``done``; return the states it was shown.
+
+    Each response states ``CALL_USAGE``.
+    """
     states = []
 
     def request(endpoint, runner, model, messages, tools):
@@ -82,36 +91,48 @@ def script_move_then_end(monkeypatch, distance: float) -> list[dict]:
         if 'previous_target' not in state:
             x, y, z = state['position_m']
             roll, pitch, yaw = state['roll_pitch_yaw_rad']
-            return ModelResponse([
-                ToolCallPart(
-                    Tool.MOVE_PATH.value,
-                    {
-                        'waypoints': [
-                            {
-                                'x': x + distance,
-                                'y': y,
-                                'z': z,
-                                'roll': roll,
-                                'pitch': pitch,
-                                'yaw': yaw,
-                                'gripper': 0.2,
-                            }
-                        ],
-                        'note': 'Small move.',
-                    },
-                    tool_call_id='move',
-                )
-            ])
-        return ModelResponse([
-            ToolCallPart(
-                Tool.DONE.value,
-                {'reason': 'Finish smoke test.', 'hindsight': 'Small move observed.'},
-                tool_call_id='finish',
+            return ModelResponse(
+                [
+                    ToolCallPart(
+                        Tool.MOVE_PATH.value,
+                        {
+                            'waypoints': [
+                                {
+                                    'x': x + distance,
+                                    'y': y,
+                                    'z': z,
+                                    'roll': roll,
+                                    'pitch': pitch,
+                                    'yaw': yaw,
+                                    'gripper': 0.2,
+                                }
+                            ],
+                            'note': 'Small move.',
+                        },
+                        tool_call_id='move',
+                    )
+                ],
+                usage=CALL_USAGE,
             )
-        ])
+        return ModelResponse(
+            [
+                ToolCallPart(
+                    Tool.DONE.value,
+                    {'reason': 'Finish smoke test.', 'hindsight': 'Small move observed.'},
+                    tool_call_id='finish',
+                )
+            ],
+            usage=CALL_USAGE,
+        )
 
     monkeypatch.setattr(Endpoint, 'request', request)
     return states
+
+
+def recorded_usage(episode: Episode) -> dict:
+    """The usage totals that ``episode`` records, keyed by their names under ``USAGE``."""
+    prefix = f'{policy_keys.POLICY_META}.{policy_keys.USAGE}.'
+    return {key.removeprefix(prefix): value for key, value in episode.static.items() if key.startswith(prefix)}
 
 
 def arm_with_wrist_camera() -> Embodiment:
@@ -157,6 +178,16 @@ def test_move_then_end_records_the_policy_end_across_episodes(monkeypatch, tmp_p
         assert eval_keys.SUCCESS not in episode
         assert episode[f'{policy_keys.POLICY_META}.{policy_keys.STOP_REASON}'] == Tool.DONE
         assert episode[f'{policy_keys.POLICY_META}.{policy_keys.HINDSIGHT}'] == 'Small move observed.'
+        assert recorded_usage(episode) == {
+            'input_tokens': 200,
+            'cache_write_tokens': 0,
+            'cache_read_tokens': 80,
+            'output_tokens': 20,
+            'input_audio_tokens': 0,
+            'cache_audio_read_tokens': 0,
+            'output_audio_tokens': 0,
+            'details.reasoning_tokens': 6,
+        }
         transcript = episode.static[f'{policy_keys.POLICY_META}.{policy_keys.TRANSCRIPT}']
         assert isinstance(transcript, list)
         assert len([e for e in transcript if e['event'] == 'instructions']) == 1
@@ -230,6 +261,10 @@ def test_a_served_policy_moves_and_ends_each_episode_of_a_remote_run(monkeypatch
         assert record[policy_keys.STOP_REASON] == Tool.DONE
         assert record[policy_keys.HINDSIGHT] == 'Small move observed.'
         assert [e['call'] for e in record[policy_keys.TRANSCRIPT] if e['event'] == 'request'] == [1, 2]
+        # The last answer carries the end, and the totals of both calls.
+        assert recorded_usage(episode) == flatten_dict(record[policy_keys.USAGE])
+        assert recorded_usage(episode)['input_tokens'] == 200
+        assert recorded_usage(episode)['details.reasoning_tokens'] == 6
         move_sec = next(e['duration_s'] for e in record[policy_keys.TRANSCRIPT] if 'duration_s' in e)
         before, after = states[index * 2 : index * 2 + 2]
         assert 'previous_target' not in before

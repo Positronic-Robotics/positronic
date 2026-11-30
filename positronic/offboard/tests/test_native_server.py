@@ -9,6 +9,7 @@ from functools import partial
 import numpy as np
 import pytest
 from positronic_model_server import grpc_wire, keys, protocol, serialization, server_wire, spec, websocket_wire
+from positronic_model_server.changes_only import RetainedFields
 from positronic_model_server.server import Model, ModelServer, Session
 from positronic_wire import grpc, websocket, wire
 
@@ -93,6 +94,59 @@ def test_v3_client_preserves_native_markers_in_metadata_and_results(serving):
             np.testing.assert_array_equal(result['array'], native['array'])
         finally:
             session.close()
+
+
+def test_each_session_restores_complete_observations_from_field_changes(serving):
+    received, restored = [], []
+    schedule = InferenceSchedule(
+        10,
+        request_timing=RequestTiming.every(0.1),
+        merge=TrajectoryMerge.at_observation(),
+        latency_estimate=ConstantDuration(),
+    )
+
+    class RecordingSession(Session):
+        def __init__(self):
+            self.fields = RetainedFields(['prompt', 'clip'])
+            super().__init__(spec.sequence(schedule.to_spec(), self.fields.client_spec()))
+
+        def infer(self, observation):
+            received.append({k: v for k, v in observation.items() if k in ('prompt', 'clip', 'frame')})
+            restored.append(self.fields.restore(observation))
+
+    class RecordingModel(Model):
+        def prepare_session(self, params):
+            return RecordingSession()
+
+    clip = b'demo video'
+    steps = [('A', clip), ('A', clip), ('B', clip), ('B', None), ('B', None)]
+    with serving(RecordingModel) as (client, address):
+        policy = RemotePolicy(client.NAME, address)
+        for episode in [steps, [steps[-1]]]:
+            runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+            run = runtime.start(policy)
+            try:
+                for frame, (prompt, video) in enumerate(episode):
+                    run.send({
+                        policy_keys.OBS_TIME_NS: frame * 100_000_000,
+                        'frame': frame,
+                        'prompt': prompt,
+                        'clip': video,
+                    })
+                    assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+            finally:
+                runtime.close()
+                run.close()
+
+    assert received == [
+        {'frame': 0, 'prompt': 'A', 'clip': clip},
+        {'frame': 1},
+        {'frame': 2, 'prompt': 'B'},
+        {'frame': 3, 'clip': None},
+        {'frame': 4},
+        {'frame': 0, 'prompt': 'B', 'clip': None},
+    ]
+    assert [(obs['prompt'], obs['clip']) for obs in restored] == [*steps, steps[-1]]
 
 
 @pytest.fixture
@@ -442,7 +496,7 @@ def test_a_v3_joint_list_that_the_declared_stack_decodes_reaches_the_caller_as_a
     description = spec.sequence(
         spec.component('chunked_schedule', version=version, fps=20),
         spec.parallel(
-            spec.component('rename_observation_fields', mapping={}),
+            spec.component('select_observation_fields', mapping={}),
             spec.component('joint_position_action', joints_key=obs_keys.ROBOT_COMMAND, grip_key=obs_keys.TARGET_GRIP),
         ),
     )
@@ -450,6 +504,20 @@ def test_a_v3_joint_list_that_the_declared_stack_decodes_reaches_the_caller_as_a
         step = first_step(*endpoint)
     assert step is not None
     assert isinstance(step.commands[obs_keys.ROBOT_COMMAND], command.JointPosition)
+
+
+def test_parallel_raw_and_decoded_joint_targets_conflict(serving):
+    answer = [{obs_keys.ROBOT_COMMAND: JOINT_TARGET, obs_keys.TARGET_GRIP: 0.0}]
+    description = spec.sequence(
+        spec.component('chunked_schedule', version=2, fps=20),
+        spec.parallel(
+            spec.component('rename_observation_fields', mapping={}),
+            spec.component('joint_position_action', joints_key=obs_keys.ROBOT_COMMAND, grip_key=obs_keys.TARGET_GRIP),
+        ),
+    )
+    with serving(answering(answer, description)) as endpoint:
+        with pytest.raises(PolicyCommandError, match=obs_keys.ROBOT_COMMAND):
+            first_step(*endpoint)
 
 
 @pytest.mark.parametrize('version', [None, 1, spec.LATEST, 'current'])

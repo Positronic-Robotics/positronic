@@ -43,8 +43,6 @@ from positronic.policy.codecs import (
 from positronic.policy.codecs.action import (
     AbsoluteJointsAction,
     AbsolutePositionAction,
-    BimanualCartesianAction,
-    BimanualJointsAction,
     CartesianDeltaAction,
     JointDeltaAction,
     JointPositionAction,
@@ -53,6 +51,7 @@ from positronic.policy.codecs.action import (
 )
 from positronic.policy.codecs.geometry import ConvertPose
 from positronic.policy.codecs.observation import (
+    ChangesOnly,
     PackFields,
     RenameObservationFields,
     SelectObservationFields,
@@ -2682,12 +2681,11 @@ def test_wire_names_match_the_registered_components():
         'rtc_schedule': RTCScheduleV1(fps=10, call_after_sec=0.5, latency_estimate=DelayEstimate.max().to_spec()),
         'state_observation': StateObservationCodec(state={}),
         'select_observation_fields': SelectObservationFields(mapping={}),
+        'changes_only': ChangesOnly(['prompt']),
         'rename_observation_fields': RenameObservationFields({'state': 'input'}),
         'absolute_position_action': AbsolutePositionAction(keys.TARGET_EE_POSE, keys.TARGET_GRIP),
         'cartesian_delta_action': CartesianDeltaAction(),
         'absolute_joints_action': AbsoluteJointsAction(keys.TARGET_JOINTS, keys.TARGET_GRIP),
-        'bimanual_joints_action': BimanualJointsAction(),
-        'bimanual_cartesian_action': BimanualCartesianAction(),
         'joint_delta_action': JointDeltaAction(),
         'joint_position_action': JointPositionAction('joints', 'grip'),
         'set_control_mode': SetControlMode(PositionControl()),
@@ -2696,6 +2694,8 @@ def test_wire_names_match_the_registered_components():
     }
     registered = spec.COMPONENTS
     assert set(instances) | {
+        'bimanual_cartesian_action',
+        'bimanual_joints_action',
         CHUNKED_SCHEDULE,
         'stop_on_fault',
         'restrict_image_size',

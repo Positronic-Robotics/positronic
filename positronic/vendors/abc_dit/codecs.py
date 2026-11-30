@@ -12,7 +12,7 @@ from positronic_model_server.serialization import check_int_range
 from positronic import keys
 from positronic.cfg import codecs
 from positronic.dataset.transforms import image
-from positronic.policy.codecs import BimanualJointsAction, Codec, FlipGrip, bimanual_joints_state
+from positronic.policy.codecs import Codec, FlipGrip, bimanual_joints_state
 from positronic.utils import check_rgb_frame
 from positronic.vendors import abc_dit
 
@@ -223,5 +223,7 @@ def multitask_200k(
     """The codec of the multi-task checkpoint, with each arm's grip in the gripper width (1 = open) that ABC speaks.
     ``prompts``, ``prompt_prefix``, ``crops`` and ``action_prefix`` go to ``AbcObservationCodec``."""
     obs = AbcObservationCodec(prompts=prompts, prompt_prefix=prompt_prefix, crops=crops, action_prefix=action_prefix)
-    pair = codecs.compose(obs=obs, action=BimanualJointsAction(num_joints=YAM_JOINTS), training_fps=training_fps)
+    pair = codecs.compose(
+        obs=obs, action=codecs.joint_actions_for_arms(keys.BIMANUAL_ARMS, YAM_JOINTS), training_fps=training_fps
+    )
     return FlipGrip(arms=keys.BIMANUAL_ARMS) | pair

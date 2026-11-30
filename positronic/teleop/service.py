@@ -20,6 +20,8 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum, IntEnum, StrEnum
+from functools import reduce
+from operator import and_
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +42,6 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import PolicyEnd
 from positronic.policy.codecs import (
     AbsolutePositionAction,
-    BimanualCartesianAction,
     ChangeEEFrame,
     EncodeImages,
     EncodeVideo,
@@ -62,7 +63,7 @@ from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_positive
 
 from .clutch import CONTROLLER_AXES, Tracker
-from .protocol import EE_POSE, GRIP, TASK, VIEW_SIZE, Arms, SessionParams, camera_names
+from .protocol import EE_POSE, GRIP, TASK, VIEW_SIZE, SessionParams, camera_names
 
 logger = logging.getLogger(__name__)
 
@@ -957,7 +958,10 @@ class TeleopService:
     def _hold_element(self) -> dict[str, Any]:
         """The element that sends the hold targets, arm after arm. Hold the lock."""
         assert self._hold, 'the first frame request sets the hold targets'
-        return {ACTION: np.concatenate([np.append(pose.as_vector(QUAT), grip) for pose, grip in self._hold.values()])}
+        return {
+            keys.arm_channel(ACTION, arm): np.append(pose.as_vector(QUAT), grip)
+            for arm, (pose, grip) in self._hold.items()
+        }
 
     def end_session(self) -> None:
         """End the session of the trial. A trial that answered one frame stays for a client that opens its session
@@ -1060,11 +1064,7 @@ class TeleopModel(Model):
         observation = StateObservationCodec(state, task_field=TASK) & (
             image_observation({name: (name, VIEW_SIZE) for name in settings.cameras})
         )
-        match settings.arms:
-            case Arms.ONE:
-                action = AbsolutePositionAction(keys.TARGET_EE_POSE, keys.TARGET_GRIP)
-            case Arms.BIMANUAL:
-                action = BimanualCartesianAction()
+        action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
         codec = frame | (observation & action & EndCommand()) | images
         return Sequential(EndOnField(), schedule, codec).to_spec()

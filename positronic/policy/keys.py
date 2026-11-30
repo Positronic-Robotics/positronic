@@ -29,6 +29,8 @@ STOP_REASON = 'stop_reason'
 HINDSIGHT = 'hindsight'
 # The SHA-256 prefix of the API key that an episode drew from a key pool.
 API_KEY_FINGERPRINT = 'api_key_fingerprint'
+# The token counts of an API policy's model calls, summed over the episode.
+USAGE = 'usage'
 
 # The reserved field of a result element that holds the ``PolicyEnd`` that ends the run.
 END = 'end'
