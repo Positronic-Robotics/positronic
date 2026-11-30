@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, fields
 from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import SimpleHTTPRequestHandler
 from pathlib import Path, PurePosixPath
 from typing import cast
 from urllib.request import urlopen
@@ -66,6 +66,7 @@ from positronic.dataset_viewer.web_app import (
     app_state,
     download_link,
 )
+from positronic.tests.testing_http import LoopbackHTTPServer
 
 OUTCOME = 'eval.outcome'
 OBJECT = 'eval.object'
@@ -779,7 +780,7 @@ def test_a_link_with_an_encoded_segment_is_carried_as_a_static_host_resolves_it_
 def a_static_host(directory: Path) -> Iterator[str]:
     """A local static host over `directory`, which percent-decodes a request path once, as any static host does."""
     handler = partial(SimpleHTTPRequestHandler, directory=str(directory))
-    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    server = LoopbackHTTPServer(handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

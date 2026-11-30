@@ -19,7 +19,7 @@ import subprocess
 import threading
 from collections.abc import Iterator
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
@@ -32,6 +32,7 @@ from platform_client.responses import QUOTA_SUBMISSIONS_DAY
 from platform_client.terms import Program, ProgramEntry, ProgramEntryResponse, Terms, TermsResponse
 
 from positronic.cli.examples.nebius_competition.leaderboards import LEADERBOARD_TAG
+from positronic.tests.testing_http import LoopbackHTTPServer
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SUBMISSION = '5f3a91c2b7d40e18'
@@ -175,7 +176,7 @@ def uv() -> str:
 
 @pytest.fixture(scope='module')
 def platform_url() -> Iterator[str]:
-    server = ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
+    server = LoopbackHTTPServer(_Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         yield f'http://127.0.0.1:{server.server_port}'

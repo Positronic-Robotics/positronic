@@ -86,6 +86,7 @@ from positronic.policy.remote import RemotePolicy, prepare_obs, round_trip
 from positronic.policy.sequential import Sequential
 from positronic.policy.spec import from_spec
 from positronic.policy.tests.test_harness import run_robot_rollout
+from positronic.tests.testing_http import LoopbackHTTPServer
 from positronic.tests.testing_inference import post, read_status, run_attended, wait
 from positronic.utils import flatten_dict
 
@@ -2368,11 +2369,11 @@ class _KeepaliveAnswer(http.server.BaseHTTPRequestHandler):
 @pytest.fixture
 def keepalive_server():
     """Starts an HTTP server whose keepalive answers after the delay a test gives; yields its address."""
-    servers: list[http.server.ThreadingHTTPServer] = []
+    servers: list[LoopbackHTTPServer] = []
 
     def start(delay_s: float) -> wire.HostPortAddress:
         handler = type('Handler', (_KeepaliveAnswer,), {'delay_s': delay_s})
-        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
+        server = LoopbackHTTPServer(handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         servers.append(server)
         return wire.HostPortAddress('127.0.0.1', server.server_address[1], wire.SESSION_PATH, '')
