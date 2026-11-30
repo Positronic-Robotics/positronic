@@ -92,6 +92,48 @@ class EndOnField(Policy):
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
 
 
+class LatestFrame(Policy):
+    """Poll for one command frame at a time and emit it until the next reply replaces it.
+
+    An empty frame releases all commands.
+    """
+
+    WIRE_NAME = 'latest_frame'
+
+    def __init__(self, fps: float) -> None:
+        check_finite_positive(fps, 'fps')
+        self._period_ns = max(1, round(1e9 / fps))
+
+    def field_use(self, field: str) -> FieldUse:
+        return FieldUse.FORWARDED
+
+    def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands]]) -> PolicyRun:
+        latest: Commands = {}
+        pending: Answer[Sequence[Commands]] | None = None
+        next_poll_ns = runtime.time_ns
+        obs = yield
+        try:
+            while True:
+                now_ns = runtime.time_ns
+                if pending is not None and pending.done():
+                    (latest,) = pending.result()
+                    pending = None
+                if now_ns >= next_poll_ns:
+                    if pending is None and END not in latest:
+                        pending = runtime.submit(infer, obs)
+                    next_poll_ns = now_ns + self._period_ns
+                obs = yield Step(latest, next_poll_ns)
+        finally:
+            if pending is not None:
+                pending.cancel()
+
+    def meta(self) -> dict[str, Any]:
+        return {ACTION_FPS: 1e9 / self._period_ns}
+
+    def to_spec(self) -> dict[str, Any]:
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'fps': 1e9 / self._period_ns}}
+
+
 class DurationEstimateRun(ABC):
     """One episode's inference-delay history and duration estimates."""
 

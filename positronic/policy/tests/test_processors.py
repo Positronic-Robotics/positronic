@@ -68,6 +68,7 @@ from positronic.policy.processors import (
     DurationEstimateRun,
     EndOnField,
     InferenceSchedule,
+    LatestFrame,
     Periodic,
     RequestTiming,
     RTCSchedule,
@@ -1109,6 +1110,52 @@ class SlowModel:
         assert self._pending is not None
         self._pending.set_result(actions)
         self._pending = None
+
+
+def test_latest_frame_holds_and_replaces_the_whole_reply(execution, monkeypatch):
+    runtime, clock = execution
+    model = SlowModel(runtime)
+    monkeypatch.setattr(runtime, 'submit', model.submit)
+    run = runtime.start(LatestFrame(fps=10), Mock())
+
+    assert run.send({}).commands == {}
+    model.answer_with([{MOTOR: 1, POSITION: 2}])
+    assert run.send({}).commands == {MOTOR: 1, POSITION: 2}
+    assert len(model.calls) == 1
+    clock.advance_to_ns(100_000_000)
+    assert run.send({}).commands == {MOTOR: 1, POSITION: 2}
+    clock.advance_to_ns(300_000_000)
+    fault = {keys.ROBOT_STATUS: RobotStatus.ERROR}
+    assert run.send(fault).commands == {MOTOR: 1, POSITION: 2}
+    assert len(model.calls) == 2
+
+    model.answer_with([{POSITION: 3}])
+    assert run.send(fault).commands == {POSITION: 3}
+    clock.advance_to_ns(400_000_000)
+    assert run.send(fault).commands == {POSITION: 3}
+    model.answer_with([{}])
+    assert run.send(fault).commands == {}
+    assert run.send({}).commands == {}
+    run.close()
+
+
+def test_latest_frame_polls_a_pending_reply_on_its_own_deadlines(execution, monkeypatch):
+    runtime, clock = execution
+    model = SlowModel(runtime)
+    monkeypatch.setattr(runtime, 'submit', model.submit)
+    run = runtime.start(LatestFrame(fps=10), Mock())
+
+    first = run.send({})
+    assert first == Step({}, PERIOD_NS)
+    clock.advance_to_ns(PERIOD_NS // 2)
+    assert run.send({}) == first
+    clock.advance_to_ns(first.resume_at_ns)
+    waiting = run.send({})
+    assert waiting == Step({}, 2 * PERIOD_NS)
+    model.answer_with([{MOTOR: 1}])
+    clock.advance_to_ns(waiting.resume_at_ns)
+    assert run.send({}).commands == {MOTOR: 1}
+    run.close()
 
 
 def _trajectory(values, start_ns=0, *, fps=10):
@@ -2665,6 +2712,7 @@ def test_wire_names_match_the_registered_components():
             latency_estimate=DelayEstimate.max(),
         ),
         'trajectory_player': TrajectoryPlayer(),
+        'latest_frame': LatestFrame(fps=10),
         'encode_images': EncodeImages([['camera']]),
         'encode_video': EncodeVideo([['camera']], bitrate=500_000, fps=30),
         'end_on_field': EndOnField(),

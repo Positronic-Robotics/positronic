@@ -52,7 +52,14 @@ from positronic.policy.compatibility import (
     restrict_image_size_v1,
     unpack_action_chunk_v1,
 )
-from positronic.policy.processors import EndOnField, InferenceSchedule, Periodic, TemporalStack, TrajectoryPlayer
+from positronic.policy.processors import (
+    EndOnField,
+    InferenceSchedule,
+    LatestFrame,
+    Periodic,
+    TemporalStack,
+    TrajectoryPlayer,
+)
 from positronic.policy.sequential import Sequential
 from positronic.utils.versions import Version, resolve_version
 
@@ -67,6 +74,7 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
         EndCommand,
         EndOnField,
         InferenceSchedule,
+        LatestFrame,
         Periodic,
         TemporalStack,
         TrajectoryPlayer,

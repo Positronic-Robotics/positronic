@@ -51,14 +51,7 @@ from positronic.policy.codecs import (
 from positronic.policy.codecs.image import image_observation
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.keys import END
-from positronic.policy.processors import (
-    ConstantDuration,
-    EndOnField,
-    InferenceSchedule,
-    RequestTiming,
-    TrajectoryMerge,
-    TrajectoryPlayer,
-)
+from positronic.policy.processors import EndOnField, LatestFrame
 from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_positive
 
@@ -1001,8 +994,6 @@ class TeleopModel(Model):
     ``ModelServer`` calls it on one worker thread only.
     """
 
-    # The schedule plays each answer of one element at once. It asks for the next frame at once, or on the frame grid
-    # of an H.264 session.
     FRAME_FPS = 100.0
 
     def __init__(self, service: TeleopService):
@@ -1025,20 +1016,10 @@ class TeleopModel(Model):
         #  control it. Refuse such a run.
         if settings.video_bitrate is None:
             images = EncodeImages(quality=settings.jpeg_quality)
-            timing = RequestTiming.before_end()
+            fps = cls.FRAME_FPS
         else:
             images = EncodeVideo([[name] for name in settings.cameras], settings.video_bitrate, settings.video_fps)
-            # The encoder gives each call one frame of a stream at `video_fps`, so calls come at most that often.
-            timing = RequestTiming.every(1 / settings.video_fps)
-        schedule = Sequential(
-            TrajectoryPlayer(replan_on_error=True, record_stats=False),
-            InferenceSchedule(
-                cls.FRAME_FPS,
-                request_timing=timing,
-                merge=TrajectoryMerge.after_previous(),
-                latency_estimate=ConstantDuration(1 / cls.FRAME_FPS),
-            ),
-        )
+            fps = settings.video_fps
         state, poses = {}, []
         for arm in settings.arms.value:
             pose = f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}'
@@ -1052,7 +1033,7 @@ class TeleopModel(Model):
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
         codec = frame | (observation & action & EndCommand()) | images
-        return Sequential(EndOnField(), schedule, codec).to_spec()
+        return Sequential(EndOnField(), LatestFrame(fps), codec).to_spec()
 
     def prepare_session(self, params: dict[str, Any]) -> TeleopSession:
         if self._open:
