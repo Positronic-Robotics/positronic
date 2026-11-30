@@ -84,6 +84,31 @@ If the connection drops before the first answer, the client can replay the first
 session with matching settings. That observation must be sufficient to initialize the receiver. After an answer,
 a disconnect reaches the caller. Starting another run starts a fresh stream.
 
+Use `ChangesOnly` to encode the initial values of selected fields and each subsequent change.
+Create one `RetainedFields` per server session and use its declaration as the innermost codec, after the schedule
+and model input mapping:
+
+```python
+from positronic_model_server.changes_only import RetainedFields
+
+# In the server session constructor, with the existing inference schedule.
+self.fields = RetainedFields(['prompt', 'goal_image', 'demo'])
+codec_spec = self.fields.client_spec(comparators={'goal_image': 'array_equal'})
+super().__init__(spec.sequence(schedule_spec, codec_spec))
+
+# In Session.infer, before calling the model.
+observation = self.fields.restore(observation)
+```
+
+Each client input supplies every selected field. The first request contains them all. Subsequent requests carry
+the changes, including an explicit `None` to clear a value. All other observation fields travel on every call.
+The server can inspect which fields arrived before restoring them, for example to prepare a changed demo once.
+`ChangesOnly` uses `==` for each field unless its name appears in `comparators`. Here the prompt and demo bytes
+use `==`. The client resolves `'array_equal'` to `np.array_equal` for goal images. The codec keeps references
+to the last included values. Producers must publish a new value when the content changes, for example a fresh
+image array for a new goal.
+Locally constructed codecs can take any equality callable for a field via `ChangesOnly(fields, comparators=...)`.
+
 ## Reusable codec catalog
 
 These are the public codec classes exported by this package. Each name links to its implementation.
@@ -101,6 +126,7 @@ These are the public codec classes exported by this package. Each name links to 
 |-------|--------------|----------------|
 | [`StateObservationCodec`](observation.py) | Concatenates fields into float32 vectors and carries the task prompt. | Build model state vectors from robot observations. |
 | [`SelectObservationFields`](observation.py) | Selects and renames literal input fields. Contributes no decoded commands. | Build an observation branch that runs beside an action decoder. |
+| [`ChangesOnly`](observation.py) | Encodes selected fields in full once, then includes each field when its value changes. | Reuse per-session values as described in [Stateful inference codecs](#stateful-inference-codecs). |
 | [`RenameObservationFields`](observation.py) | Renames literal top-level inference fields. Training columns and decoded actions pass through. | The model's inference input names differ from the training column names. |
 | [`PackFields`](observation.py) | Arranges model inputs and outputs and adds or removes batch dimensions. | Match the model’s field layout in either direction. |
 

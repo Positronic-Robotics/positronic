@@ -3,6 +3,7 @@ from typing import cast
 
 import numpy as np
 import pytest
+from positronic_model_server.changes_only import RetainedFields
 from positronic_model_server.spec import ARGS, component
 
 from pimm.time import RECEIVED_WALL, RECEIVED_WORLD
@@ -14,6 +15,7 @@ from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.policy.codecs import ACTION, LEROBOT_FEATURES, BimanualJointsAction
 from positronic.policy.codecs.observation import (
+    ChangesOnly,
     PackFields,
     RenameObservationFields,
     StateObservationCodec,
@@ -21,6 +23,85 @@ from positronic.policy.codecs.observation import (
 )
 from positronic.policy.compatibility import ObservationCodecV1
 from positronic.policy.spec import from_spec
+
+
+def test_changes_only_uses_python_equality_by_default():
+    codec = from_spec(component(ChangesOnly.WIRE_NAME, fields=['options']))
+    assert isinstance(codec, ChangesOnly)
+    assert codec.encode({'options': {'enabled': True}}) == {'options': {'enabled': True}}
+    assert codec.encode({'options': {'enabled': 1}, 'frame': 2}) == {'frame': 2}
+    assert codec.decode({'action': 1}) == {'action': 1}
+
+
+def test_changes_only_uses_the_image_comparator_alongside_text_and_clip_equality():
+    retained = RetainedFields(['text', 'image', 'clip'])
+    description = retained.client_spec(comparators={'image': 'array_equal'})
+    assert description[ARGS]['comparators'] == {'image': 'array_equal'}
+    codec = from_spec(json.loads(json.dumps(description)))
+    assert isinstance(codec, ChangesOnly)
+    assert codec.ordered
+    assert codec.to_spec() == description
+    image = np.zeros((2, 3), dtype=np.uint8)
+    first = {'text': 'pick', 'image': image, 'clip': b'demo'}
+    restored = retained.restore(codec.encode(first))
+    assert restored['text'] == 'pick'
+    assert restored['clip'] == b'demo'
+    np.testing.assert_array_equal(restored['image'], image)
+    assert codec.encode({**first, 'text': 'place', 'image': image.copy()}) == {'text': 'place'}
+    changed = image + 1
+    update = codec.encode({'text': 'place', 'image': changed, 'clip': b'demo'})
+    assert set(update) == {'image'}
+    np.testing.assert_array_equal(update['image'], changed)
+    assert codec.encode({'text': 'place', 'image': None, 'clip': b'demo'}) == {'image': None}
+    assert codec.encode({'text': 'place', 'image': None, 'clip': None}) == {'clip': None}
+
+
+def test_changes_only_compares_with_the_last_included_value():
+    codec = ChangesOnly(
+        ['reading', 'count'], comparators={'reading': lambda previous, current: abs(current - previous) < 2}
+    )
+    assert codec.encode({'reading': 10, 'count': 10}) == {'reading': 10, 'count': 10}
+    assert codec.encode({'reading': 11, 'count': 11}) == {'count': 11}
+    assert codec.encode({'reading': 12, 'count': 11}) == {'reading': 12}
+    with pytest.raises(ValueError, match='wire spec'):
+        codec.to_spec()
+
+
+def test_changes_only_keeps_previous_values_on_an_incomplete_observation():
+    codec = ChangesOnly(['text', 'clip'])
+    codec.encode({'text': 'A', 'clip': None})
+    with pytest.raises(KeyError, match='clip'):
+        codec.encode({'text': 'B'})
+    assert codec.encode({'text': 'B', 'clip': None}) == {'text': 'B'}
+
+
+def test_changes_only_rejects_an_unknown_wire_comparator():
+    with pytest.raises(ValueError, match='Unknown ChangesOnly comparator'):
+        from_spec(component(ChangesOnly.WIRE_NAME, fields=['image'], comparators={'image': 'unknown'}))
+
+
+def test_changes_only_rejects_a_comparator_for_an_unselected_field():
+    with pytest.raises(ValueError, match='unselected.*typo'):
+        ChangesOnly(['image'], comparators={'typo': np.array_equal})
+    with pytest.raises(ValueError, match='unselected.*typo'):
+        RetainedFields(['image']).client_spec(comparators={'typo': 'array_equal'})
+
+
+@pytest.mark.parametrize('fields', ['text', [], {'text': 'other'}, [None], ['text', 'text']])
+def test_changes_only_rejects_invalid_field_declarations(fields):
+    with pytest.raises(ValueError, match='Retained fields'):
+        from_spec(component(ChangesOnly.WIRE_NAME, fields=fields))
+
+
+def test_retained_fields_initialize_together_and_keep_their_values_when_a_model_mutates_its_input():
+    retained = RetainedFields(['goal', 'text'])
+    with pytest.raises(KeyError, match='text'):
+        retained.restore({'goal': [1]})
+    with pytest.raises(KeyError, match='goal'):
+        retained.restore({'text': 'pick'})
+    retained.restore({'goal': [1], 'text': None})['goal'].append(2)
+    retained.restore({})['goal'].clear()
+    assert retained.restore({'frame': 1}) == {'frame': 1, 'goal': [1], 'text': None}
 
 
 def test_state_observation_spec_round_trip():
