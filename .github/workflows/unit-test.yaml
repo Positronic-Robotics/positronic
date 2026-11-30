@@ -43,7 +43,8 @@ jobs:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
         # A test that hangs fails and names itself, before the timeout-minutes of this job cancels the run.
         # At 240 s faulthandler dumps the stack of each thread, also when a hang blocks the pytest-timeout signal.
-        run: uv run pytest --timeout=300 -o faulthandler_timeout=240
+        # The report lists the 30 slowest test phases of 30 s or more.
+        run: uv run pytest --timeout=300 -o faulthandler_timeout=240 --durations=30 --durations-min=30
 
   gstreamer:
     runs-on: ubuntu-latest
