@@ -13,7 +13,7 @@ from positronic.dataset.transforms import image
 from positronic.drivers.roboarm.models import YAM_JOINTS
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import Codec, FlipGrip, bimanual_joints_state
-from positronic.utils import check_rgb_frame
+from positronic.utils import check_finite_nonnegative
 from positronic.vendors import dream
 
 # Each row of a Dream-1 chunk is one step of a 20 Hz clock, the rate of the Dream SDK station.
@@ -22,7 +22,8 @@ FPS = 20.0
 FRAME_SIZE = (320, 176)
 # Dream-1 reads the last 9 frames of each camera, 0.2 s apart.
 WINDOW_FRAMES = 9
-FRAME_PERIOD_S = 0.2
+VIDEO_FPS = 5
+FRAME_PERIOD_S = 1 / VIDEO_FPS
 
 # The session metadata field that states whether the codec cuts each frame to the aspect ratio of `FRAME_SIZE`.
 CROP_META = 'dream.crop_to_aspect'
@@ -38,11 +39,26 @@ def rows_ahead(inputs: Mapping[str, Any]) -> int:
     return max(0, round(rows))
 
 
+def prepare_frame(frame: np.ndarray, crop_to_aspect: bool) -> np.ndarray:
+    """Fit a decoded RGB frame to Dream's view, optionally taking the centred crop first."""
+    if crop_to_aspect:
+        height, width = frame.shape[:2]
+        aspect = FRAME_SIZE[0] / FRAME_SIZE[1]
+        if width / height > aspect:
+            cut = round(height * aspect)
+            left = (width - cut) // 2
+            frame = frame[:, left : left + cut]
+        else:
+            cut = round(width / aspect)
+            top = (height - cut) // 2
+            frame = frame[top : top + cut]
+    return image.transform_frame(frame, *FRAME_SIZE, mode=image.ResizeMode.STRETCH)
+
+
 class DreamObservationCodec(Codec):
     """Encodes a bimanual YAM observation as the YAM station observation of DreamAPI.
 
-    Each camera is a frame stack, oldest frame first, or one frame. Each frame goes to `FRAME_SIZE` as RGB `uint8`.
-    With `crop_to_aspect`, a centred crop to the aspect ratio of `FRAME_SIZE` comes first. The grip of each arm must
+    Each camera contributes one H.264 access unit to its station view. The grip of each arm must
     be the gripper opening (1 = open), so `FlipGrip(arms=...)` composes to the left. `policy_keys.REPLAN_NOW` passes
     through. `dream.ROWS_AHEAD` holds `rows_ahead` of the inputs.
     """
@@ -53,33 +69,13 @@ class DreamObservationCodec(Codec):
         top_camera: str = keys.EXTERIOR_IMAGE,
         left_camera: str = keys.WRIST_LEFT_IMAGE,
         right_camera: str = keys.WRIST_RIGHT_IMAGE,
+        *,
+        max_lead_s: float = 1.6,
     ):
+        check_finite_nonnegative(max_lead_s, dream.MAX_LEAD_S)
+        self._max_lead_s = max_lead_s
         self._crop_to_aspect = crop_to_aspect
         self._cameras = {dream.TOP_CAMERA: top_camera, dream.LEFT_CAMERA: left_camera, dream.RIGHT_CAMERA: right_camera}
-
-    @staticmethod
-    def _centre_crop(frame: np.ndarray, aspect: float) -> np.ndarray:
-        """The largest centred part of `frame` with a width-to-height ratio of `aspect`."""
-        height, width = frame.shape[:2]
-        if width / height > aspect:
-            cut = round(height * aspect)
-            left = (width - cut) // 2
-            return frame[:, left : left + cut]
-        cut = round(width / aspect)
-        top = (height - cut) // 2
-        return frame[top : top + cut]
-
-    def _frame(self, frame: np.ndarray, key: str) -> np.ndarray:
-        check_rgb_frame(frame, f"image '{key}'")
-        if self._crop_to_aspect:
-            frame = self._centre_crop(frame, FRAME_SIZE[0] / FRAME_SIZE[1])
-        return image.transform_frame(frame, *FRAME_SIZE, mode=image.ResizeMode.STRETCH)
-
-    def _window(self, value: Any, key: str) -> np.ndarray:
-        stack = np.asarray(value)
-        if stack.ndim == 3:
-            stack = stack[None]
-        return np.stack([self._frame(frame, key) for frame in stack[-WINDOW_FRAMES:]]).astype(np.uint8)
 
     def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
         state = bimanual_joints_state(inputs).reshape(len(keys.BIMANUAL_ARMS), YAM_JOINTS + 1)
@@ -88,14 +84,14 @@ class DreamObservationCodec(Codec):
             slot = dream.ARM_SLOTS[arm]
             observation[dream.JOINT_POS.format(slot=slot)] = arm_state[:YAM_JOINTS].tolist()
             observation[dream.GRIPPER_POS.format(slot=slot)] = arm_state[YAM_JOINTS:].tolist()
-        frames = {
-            dream.FRAME_WINDOW.format(camera=camera): self._window(inputs[key], key)
-            for camera, key in self._cameras.items()
-        }
+        frames = {dream.FRAME_WINDOW.format(camera=camera): inputs[key] for camera, key in self._cameras.items()}
         replan = bool(inputs.get(policy_keys.REPLAN_NOW, False))
         return {
             dream.OBSERVATION: observation,
             dream.FRAMES: frames,
+            CROP_META: self._crop_to_aspect,
+            dream.MAX_LEAD_S: self._max_lead_s,
+            policy_keys.SAMPLE_INDEX: inputs[policy_keys.SAMPLE_INDEX],
             policy_keys.REPLAN_NOW: replan,
             dream.ROWS_AHEAD: rows_ahead(inputs),
         }
@@ -105,11 +101,11 @@ class DreamObservationCodec(Codec):
         return {CROP_META: self._crop_to_aspect}
 
 
-@cfn.config(training_fps=FPS, crop_to_aspect=True)
-def yam_bimanual(training_fps: float, crop_to_aspect: bool):
+@cfn.config(training_fps=FPS, crop_to_aspect=True, max_lead_s=1.6)
+def yam_bimanual(training_fps: float, crop_to_aspect: bool, max_lead_s: float):
     """The codec of Dream-1 on a bimanual YAM: each grip goes to Dream-1 as the gripper opening (1 = open)."""
     pair = codecs.compose(
-        obs=DreamObservationCodec(crop_to_aspect=crop_to_aspect),
+        obs=DreamObservationCodec(crop_to_aspect=crop_to_aspect, max_lead_s=max_lead_s),
         action=codecs.joint_actions_for_arms(keys.BIMANUAL_ARMS, YAM_JOINTS),
         training_fps=training_fps,
     )

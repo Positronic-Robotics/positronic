@@ -1,6 +1,6 @@
 # Dream-1 in Positronic
 
-> **Status: Prototype** – Dream-1 runs in the ABC sim of the bimanual YAM. It has not run on a real robot. Read
+> **Status: Prototype** – Dream-1 serves the bimanual YAM. Read
 > [NOTICE](./NOTICE) before you use it: the terms of DreamAPI limit what you may do with it.
 
 ## What is Dream-1?
@@ -14,11 +14,13 @@ runs only behind DreamAPI. Dream Labs does not release the weights. Each call se
 
 `server.py` serves Dream-1 over positronic's session protocol, and calls DreamAPI with `dreamlabs-client`:
 
-- The client stacks 9 frames of each camera, 0.2 s apart (`TemporalStack`), each bounded to 320 pixels wide. It asks
-  for the next chunk before the current one ends, by the longest of the last 5 round trips (at most
-  `--pipeline.max_lead_s`, 1.6 s), and sends the rest of its plan. The next chunk starts when the current one ends,
-  so the server drops the rows of the answer that the client plays first, and the limiter starts from the last row
-  sent.
+- The robot sends one H.264 frame per camera every 0.2 s, bounded to 320 pixels wide. The video bitrate per camera
+  is configurable with `--pipeline.video_bitrate`. The adapter keeps the latest nine samples for each session.
+  Missing sample times carry forward the preceding frame. At startup the window contains only available history.
+- The adapter accepts samples while DreamAPI predicts. Each upload gets either a finished action chunk or an
+  empty reply. The robot plays the chunk at 20 Hz. Its remaining plan tells the adapter when to request the next
+  chunk. The lead covers the longest of the last five predictions plus one sampling interval, up to
+  `--pipeline.max_lead_s` (1.6 s). An arm replan discards a pending answer and restarts from measured state.
 - The server paces the chunks as `dreamlabs-client` does. In the client's `async` mode (a median round trip of
   DreamAPI of at most 700 ms) a chunk keeps the next 30 rows; in `sync` mode it keeps every row.
 - The server sends the YAM station observation of the Dream SDK (`state.arm_l.joint_pos`, `image_window.top`, ...).
@@ -51,13 +53,13 @@ uv run --locked --extra dream positronic eval run --eval=.sim.amazon_abc.put_bot
   --inference_charge=none --output_dir=~/datasets/dream/abc
 ```
 
-The server binds `0.0.0.0` unless told otherwise, and with no `AUTH_TOKEN` it serves any client. Each request from a
-client becomes a billed DreamAPI call on your key, so bind `127.0.0.1` when the client runs on the same machine. A
+The server binds `0.0.0.0` unless told otherwise, and with no `AUTH_TOKEN` it serves any client. The adapter makes
+billed DreamAPI predictions on your key, so bind `127.0.0.1` when the client runs on the same machine. A
 server that a robot reaches from another machine needs `AUTH_TOKEN` and a private network, such as a tailnet (see
 [Authentication](../../offboard/README.md#authentication)).
 
-A round trip to DreamAPI takes 0.4 to 4 s, so a sim run pauses sim time during each call
-(`--inference_charge=none`). On a machine with no GPU, set `MUJOCO_GL=osmesa`. DreamAPI ended a session that
+With `--inference_charge=none`, simulated time pauses for each video upload and can advance while DreamAPI predicts.
+On a machine with no GPU, set `MUJOCO_GL=osmesa`. DreamAPI ended a session that
 waited 39 s between calls in a test. The server starts a new session after `--model.session_idle_s` seconds
 of no calls.
 

@@ -19,6 +19,9 @@ import json
 import logging
 import ssl
 import time
+from collections import deque
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -32,14 +35,23 @@ from shared.faceblur import FaceBlurrer
 
 from pimm.logging import init_logging
 from positronic import keys
+from positronic.gui.video_stream import AnnexBDecoder
 from positronic.offboard.server import serve
 from positronic.offboard.server_utils import warmup
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Sequential
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs
-from positronic.policy.codecs import ACTION, ResizeMode, TransformImages
-from positronic.policy.processors import ChunkedSchedule, DelayEstimate, TemporalStack, TrajectoryPlayer
+from positronic.policy.codecs import ACTION, EncodeVideo, ResizeMode, TransformImages
+from positronic.policy.processors import (
+    ConstantDuration,
+    DelayEstimate,
+    InferenceSchedule,
+    Periodic,
+    RequestTiming,
+    TrajectoryMerge,
+    TrajectoryPlayer,
+)
 from positronic.vendors import dream
 from positronic.vendors.dream import codecs
 from positronic.vendors.dream.limits import ChunkLimits, LimitReport, YamChunkLimiter
@@ -48,6 +60,7 @@ logger = logging.getLogger(__name__)
 
 # Dream-1 reads each frame as a JPEG of this quality.
 JPEG_QUALITY = 85
+VIDEO_BITRATE = 1_000_000
 # The client bounds each view to this size, and the codec on this server cuts it to `codecs.FRAME_SIZE`. A view from
 # 4:3 to 16:9 keeps all of `codecs.FRAME_SIZE` after the cut, so the server does not enlarge it.
 UPLOAD_SIZE = (codecs.FRAME_SIZE[0], codecs.FRAME_SIZE[0])
@@ -378,6 +391,92 @@ def _wait_until_warm(config: dict[str, Any], deadline_s: float) -> None:
                 stale_sent = False
 
 
+class _VideoSession:
+    """Decode one ordered camera upload at a time while a prediction uses a snapshot of the window."""
+
+    def __init__(self, max_lead_s: float):
+        self.decoders = {dream.FRAME_WINDOW.format(camera=camera): AnnexBDecoder() for camera in dream.CAMERAS}
+        self.history: deque[dict[str, np.ndarray]] = deque(maxlen=codecs.WINDOW_FRAMES)
+        self.last_index: int | None = None
+        self.pending: Future[list[dict[str, Any]]] | None = None
+        self.started_index = 0
+        self.replan = False
+        self.delay = DelayEstimate.max(last=5, max_sec=max_lead_s).run()
+        self.lead_s = 0.0
+
+    def upload(self, obs: Obs, submit: Callable[[Obs], Future[list[dict[str, Any]]]]) -> list[dict[str, Any]] | None:
+        index = obs[policy_keys.SAMPLE_INDEX]
+        if self.last_index is not None and index < self.last_index:
+            raise ValueError('Dream video sample indices must be nondecreasing')
+        frames = {
+            key: codecs.prepare_frame(decoder.decode(obs[dream.FRAMES][key]), obs[codecs.CROP_META])
+            for key, decoder in self.decoders.items()
+        }
+        if self.last_index is not None:
+            if index == self.last_index:
+                self.history.pop()
+            else:
+                gap = min(index - self.last_index - 1, codecs.WINDOW_FRAMES - 1)
+                self.history.extend([self.history[-1]] * gap)
+        self.history.append(frames)
+        self.last_index = index
+        self.replan |= obs[policy_keys.REPLAN_NOW]
+        if self.pending is not None:
+            if not self.pending.done():
+                return None
+            completed, self.pending = self.pending, None
+            actions = completed.result()
+            # Start on the last upload before the estimated deadline falls between two samples.
+            self.lead_s = self.delay.update((index - self.started_index + 1) * codecs.FRAME_PERIOD_S)
+            if not self.replan:
+                return actions
+
+        if not self.replan and obs[dream.ROWS_AHEAD] / codecs.FPS > self.lead_s:
+            return None
+        windows = {key: [sample[key] for sample in self.history] for key in frames}
+        self.pending = submit({**obs, dream.FRAMES: windows, policy_keys.REPLAN_NOW: self.replan})
+        self.started_index = index
+        self.replan = False
+        return None
+
+
+class DreamVideoModel(Model):
+    """Receive periodic video samples and run DreamAPI predictions on the shared blurrer and limiter's worker."""
+
+    def __init__(self, predictor: Model):
+        self._predictor = predictor
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='dream-predict')
+        self._sessions: dict[str, _VideoSession] = {}
+
+    def __call__(self, obs: Obs, *, session_id: str) -> list[dict[str, Any]] | None:
+        if session_id not in self._sessions:
+            self._sessions[session_id] = _VideoSession(obs[dream.MAX_LEAD_S])
+        return self._sessions[session_id].upload(
+            obs, lambda window: self._worker.submit(self._predictor, window, session_id=session_id)
+        )
+
+    def end_session(self, session_id: str) -> None:
+        session = self._sessions.pop(session_id, None)
+        if session is None:
+            return
+        try:
+            if session.pending is not None and not session.pending.cancel():
+                session.pending.result()
+        finally:
+            self._worker.submit(self._predictor.end_session, session_id).result()
+
+    def meta(self) -> dict[str, Any]:
+        return self._predictor.meta()
+
+    def close(self) -> None:
+        try:
+            for session_id in list(self._sessions):
+                self.end_session(session_id)
+        finally:
+            self._worker.shutdown(wait=True)
+            self._predictor.close()
+
+
 @cfn.config(
     checkpoint='dreamlabs/dream-1-beta',
     limits=cfn.Config(ChunkLimits),
@@ -422,29 +521,27 @@ def dream_model(
     model = DreamModel(config, limiter, FaceBlurrer(), directory, retry_deadline_s, session_idle_s, meta)
     _wait_until_warm(config, warm_deadline_s)
     warmup(model, _canary_request())
-    return model
+    return DreamVideoModel(model)
 
 
-@cfn.config(crop_to_aspect=True, max_lead_s=1.6)
-def pipeline(crop_to_aspect: bool, max_lead_s: float) -> PolicyDeployment:
-    """The client keeps 9 frames of each camera, 0.2 s apart, and plays each chunk that the server sends whole at 20 Hz.
-
-    The client asks for the next chunk before the current one ends, by the longest of the last 5 round trips, at most
-    `max_lead_s`, and sends the rest of its plan, so the server can drop the rows that it plays first. The server cuts
-    each chunk to the rows that DreamAPI's client paces, and the ramp of the limiter counts every row sent as played,
-    so the schedule takes no horizon.
-    """
-    offsets = tuple(codecs.FRAME_PERIOD_S * (index + 1 - codecs.WINDOW_FRAMES) for index in range(codecs.WINDOW_FRAMES))
-    stack = TemporalStack(
-        keys=(keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE), offsets_sec=offsets, pad_start=False
-    )
+@cfn.config(crop_to_aspect=True, max_lead_s=1.6, video_bitrate=VIDEO_BITRATE)
+def pipeline(crop_to_aspect: bool, max_lead_s: float, video_bitrate: int) -> PolicyDeployment:
+    """Send one H.264 frame per camera every 0.2 s and play the returned chunks at 20 Hz."""
+    paths = [[key] for key in (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)]
     local = Sequential(
-        stack,
         TrajectoryPlayer(plan_key=policy_keys.PLAN, replan_on_error=True),
-        ChunkedSchedule(codecs.FPS, inference_lead=DelayEstimate.max(last=5, max_sec=max_lead_s)),
-        TransformImages(*UPLOAD_SIZE, mode=ResizeMode.BOUND),
+        Periodic(codecs.VIDEO_FPS),
+        InferenceSchedule(
+            codecs.FPS,
+            request_timing=RequestTiming.every(codecs.FRAME_PERIOD_S),
+            merge=TrajectoryMerge.after_previous(),
+            latency_estimate=ConstantDuration(),
+        ),
+        TransformImages(*UPLOAD_SIZE, mode=ResizeMode.BOUND, paths=paths),
+        EncodeVideo(paths, bitrate=video_bitrate, fps=codecs.VIDEO_FPS),
     )
-    return PolicyDeployment(local, codecs.yam_bimanual.override(crop_to_aspect=crop_to_aspect).instantiate())
+    codec = codecs.yam_bimanual.override(crop_to_aspect=crop_to_aspect, max_lead_s=max_lead_s).instantiate()
+    return PolicyDeployment(local, codec, compress_images=False)
 
 
 COMMANDS = {'yam_bimanual': serve.override(model=dream_model, pipeline=pipeline)}

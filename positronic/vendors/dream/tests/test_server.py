@@ -2,8 +2,10 @@ import base64
 import http.client
 import json
 import ssl
+import threading
 import time
 import types
+from concurrent.futures import Future
 from unittest.mock import Mock
 
 import cv2
@@ -15,10 +17,10 @@ from shared.faceblur import FaceBlurrer, _self_check_frame
 import pimm
 from positronic import keys
 from positronic.eval import InferenceCharge
+from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
-from positronic.policy.codecs import ACTION
+from positronic.policy.codecs import ACTION, EncodeVideo
 from positronic.policy.executor import Executor
-from positronic.policy.tests.fakes import DueAnswer
 from positronic.vendors import dream
 from positronic.vendors.dream import codecs, server
 from positronic.vendors.dream.limits import ChunkLimits, YamChunkLimiter
@@ -453,41 +455,114 @@ def test_a_sessions_dir_under_the_home_directory_is_expanded(gateway, tmp_path, 
     assert (tmp_path / 'records').is_dir() and not (tmp_path / '~').exists()
 
 
-def test_the_pipeline_stacks_nine_frames_of_each_camera_and_sends_its_plan():
+def test_the_pipeline_streams_each_camera_at_five_hz_and_sends_its_plan():
     deployment = server.pipeline.instantiate()
 
     spec = deployment.local.to_spec()
     layers = {layer['name']: layer['args'] for layer in spec['seq']}
-    assert layers['temporal_stack']['keys'] == [keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE]
-    np.testing.assert_allclose(layers['temporal_stack']['offsets_sec'], np.arange(-1.6, 0.01, 0.2), atol=1e-9)
+    assert layers['periodic']['fps'] == layers['encode_video']['fps'] == 5
+    assert layers['encode_video']['paths'] == [[keys.EXTERIOR_IMAGE], [keys.WRIST_LEFT_IMAGE], [keys.WRIST_RIGHT_IMAGE]]
+    assert deployment.compress_images is False
     assert layers['trajectory_player']['replan_on_error'] is True
     assert layers['trajectory_player']['plan_key'] == policy_keys.PLAN
     # The limiter's ramp counts every row that the server sends as played.
     assert layers['inference_schedule']['merge']['horizon_sec'] is None
 
 
-def test_the_arm_plays_each_chunk_on_time_with_no_stop_between_chunks(monkeypatch):
+def _sample(level: int) -> dict:
+    view = np.full((24, 32, 3), level, np.uint8)
+    sample = dict.fromkeys((keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE), view)
+    for arm in keys.BIMANUAL_ARMS:
+        sample[keys.arm_channel(keys.ROBOT_STATE, arm) + keys.JOINTS_SUFFIX] = np.array(POSE)
+        sample[keys.arm_channel(keys.GRIP, arm)] = 0.0
+    return sample
+
+
+@pytest.mark.parametrize('missed_sample', [None, 5])
+def test_video_keeps_arriving_while_dream_predicts_and_a_replan_discards_the_stale_chunk(start_server, missed_sample):
+    started, release = threading.Event(), threading.Event()
+    requests = []
+
+    def predict(window, *, session_id):
+        requests.append(window)
+        if len(requests) == 1:
+            started.set()
+            assert release.wait(5)
+        return [{ACTION: np.full(14, len(requests), dtype=float)}]
+
+    predictor = Mock(spec=server.Model, side_effect=predict)
+    model = server.DreamVideoModel(predictor)
+    deployment = server.pipeline.instantiate()
+    predictor.meta.return_value = {}
+    served = start_server(model, deployment)
+    session = InferenceClient(*served.ws()).new_session()
+    encoder = EncodeVideo(
+        [[key] for key in (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)], 500_000, 5
+    )
+
+    def upload(index, replan=False):
+        return session.infer(
+            encoder.encode({**_sample(index * 10), policy_keys.SAMPLE_INDEX: index, policy_keys.REPLAN_NOW: replan})
+        )
+
+    try:
+        assert upload(0) is None
+        assert started.wait(5)
+        for index in range(1, 12):
+            if index != missed_sample:
+                assert upload(index, replan=index == 4) is None
+        release.set()
+        deadline = time.monotonic() + 5
+        while (actions := upload(12)) is None:
+            assert time.monotonic() < deadline
+        joints = actions[0][keys.arm_channel(keys.ROBOT_COMMAND, keys.LEFT_ARM)].positions
+        np.testing.assert_array_equal(joints, np.full(6, 2))
+        first, second = requests
+        assert second[policy_keys.REPLAN_NOW]
+        expected = [10 * (index - 1 if index == missed_sample else index) for index in range(4, 13)]
+        for name in first[dream.FRAMES]:
+            assert len(first[dream.FRAMES][name]) == 1
+            levels = [frame.mean() for frame in second[dream.FRAMES][name]]
+            np.testing.assert_allclose(levels, expected, atol=3)
+    finally:
+        release.set()
+        session.close()
+    predictor.end_session.assert_called_once_with(session.session_id)
+
+
+def test_the_arm_plays_each_chunk_on_time_with_no_stop_between_chunks():
     latency_ns, period_ns = 950_000_000, round(1e9 / codecs.FPS)
-    view = np.zeros((4, 4, 3), np.uint8)
-    obs = dict.fromkeys((keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE), view)
+    obs = _sample(0)
+    codec = codecs.DreamObservationCodec()
     with pimm.World(virtual_time=True) as world:
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
 
-        def submit(function, request):
-            # Each row holds the time that DreamAPI plans it for: the observation, and then one row per period.
+        stream = server._VideoSession(1.6)
+        pending = Future()
+        ready_ns = 0
+        chunk = []
+
+        def predict(window):
+            nonlocal pending, ready_ns, chunk
             observed_ns = runtime.time_ns
-            ahead = codecs.rows_ahead(request)
+            ahead = window[dream.ROWS_AHEAD]
             rows = range(ahead, min(ROWS, ahead + KEPT))
             chunk = [{ACTION: observed_ns + row * period_ns} for row in rows]
-            return DueAnswer(runtime, chunk, observed_ns + latency_ns)
+            pending, ready_ns = Future(), observed_ns + latency_ns
+            return pending
 
-        monkeypatch.setattr(runtime, 'submit', submit)
-        run = runtime.start(server.pipeline.instantiate().local, Mock())
+        def upload(request):
+            if chunk and not pending.done() and runtime.time_ns >= ready_ns:
+                pending.set_result(chunk)
+            return stream.upload(codec.encode(request), predict)
+
+        run = runtime.start(server.pipeline.instantiate().local, upload)
         played = []
         try:
             for tick in range(600):
                 world.clock.advance_to_ns(tick * period_ns)
                 played.append((tick * period_ns, run.send(obs).commands.get(ACTION)))
+                runtime.wait(timeout_sec=5)
         finally:
             run.close()
             runtime.close()

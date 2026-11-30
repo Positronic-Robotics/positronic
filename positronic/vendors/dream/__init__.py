@@ -34,3 +34,4 @@ FRAMES = 'frames'
 # The field of that request that holds how many rows of its current chunk the client plays after the observation. The
 # chunk that answers the request starts after them.
 ROWS_AHEAD = 'rows_ahead'
+MAX_LEAD_S = 'max_lead_s'

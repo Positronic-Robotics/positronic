@@ -27,6 +27,7 @@ def _obs(**changes) -> dict:
         keys.WRIST_LEFT_IMAGE: _view(20),
         keys.WRIST_RIGHT_IMAGE: _view(30),
         keys.TASK: TASK,
+        policy_keys.SAMPLE_INDEX: 0,
     }
     return {**obs, **changes}
 
@@ -75,36 +76,25 @@ def test_no_rows_are_ahead_when_the_arm_holds_its_last_row_or_no_plan_comes():
     assert _encode(_obs())[dream.ROWS_AHEAD] == 0
 
 
-def test_each_camera_goes_at_dreams_frame_size_under_its_station_window():
-    frames = _encode(_obs())[dream.FRAMES]
-
-    assert set(frames) == {'image_window.top', 'image_window.left', 'image_window.right'}
-    for window in frames.values():
-        assert window.dtype == np.uint8 and window.shape == (1, 176, 320, 3)
-    assert {key: window[0, 88, 160].tolist() for key, window in frames.items()} == {
-        'image_window.top': [10, 100, 200],
-        'image_window.left': [20, 100, 200],
-        'image_window.right': [30, 100, 200],
+def test_each_video_packet_reaches_its_station_view_with_the_sample_index():
+    obs = _obs(**{keys.EXTERIOR_IMAGE: b'top', keys.WRIST_LEFT_IMAGE: b'left', keys.WRIST_RIGHT_IMAGE: b'right'})
+    obs[policy_keys.SAMPLE_INDEX] = 12
+    encoded = _encode(obs)
+    assert encoded[policy_keys.SAMPLE_INDEX] == 12
+    assert encoded[dream.FRAMES] == {
+        'image_window.top': b'top',
+        'image_window.left': b'left',
+        'image_window.right': b'right',
     }
-
-
-def test_a_frame_stack_keeps_its_last_nine_frames_oldest_first():
-    stack = np.stack([_view(red) for red in range(12)])
-
-    window = _encode(_obs(**{keys.EXTERIOR_IMAGE: stack}))[dream.FRAMES]['image_window.top']
-
-    assert window.shape == (9, 176, 320, 3)
-    assert window[:, 88, 160, 0].tolist() == list(range(3, 12))
 
 
 def test_a_frame_is_cut_to_dreams_aspect_ratio_before_it_is_scaled():
     view = _view(10)
     view[:15] = 0  # 416x260 cuts to 416x229: 15 rows go above and 16 below
     view[-16:] = 0
-    obs = _obs(**{keys.EXTERIOR_IMAGE: view})
 
-    cut = _encode(obs)[dream.FRAMES]['image_window.top'][0]
-    stretched = _encode(obs, crop_to_aspect=False)[dream.FRAMES]['image_window.top'][0]
+    cut = codecs.prepare_frame(view, crop_to_aspect=True)
+    stretched = codecs.prepare_frame(view, crop_to_aspect=False)
 
     assert cut.all()
     assert not stretched[:8].any()
