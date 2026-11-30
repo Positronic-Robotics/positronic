@@ -674,8 +674,11 @@ class _Arm(DriverRun[command.CommandType]):
         # A step whose least approach of a body to an obstacle is no less than this keeps each pair of the two
         keeps = _Gaps.ROUNDING_M - rate * np.maximum(gaps.least, 0.0)
 
-        def pairs(x: np.ndarray) -> _Pairs:  # the pairs of a point and an obstacle that the step ``x`` can break
-            return gaps.pairs(np.argwhere(gaps.least_approach(x) < keeps))
+        def near(x: np.ndarray) -> tuple[_Pairs, np.ndarray]:
+            """The pairs of a point and an obstacle that the step ``x`` can break, and the bound of each: a pair keeps
+            clear where its approach in the step is no less than its bound."""
+            found = gaps.pairs(np.argwhere(gaps.least_approach(x) < keeps))
+            return found, -rate * np.maximum(found.gap, 0.0)
 
         lower, upper = self._joint_range
         low, high = (
@@ -685,26 +688,23 @@ class _Arm(DriverRun[command.CommandType]):
         farthest = float(np.max(np.abs(step)))
         chosen: dict[tuple[int, int], tuple[np.ndarray, float]] = {}  # the row and the bound of a point and an obstacle
         for _ in range(self._CLEAR_ROUNDS):
-            near = pairs(step)
-            # A pair keeps clear where its approach in the step is no less than its bound
-            bounds = -rate * np.maximum(near.gap, 0.0)
-            slack = gaps.approach(near, step) - bounds
+            pairs, bounds = near(step)
+            slack = gaps.approach(pairs, step) - bounds
             if np.all(slack >= -1e-12):
                 return step
             # Of each body and obstacle that the step brings too near, the nearest point and the point it breaks most
-            keys = np.unique(near.key[slack < -1e-12])
-            starts, ends = np.searchsorted(near.key, keys), np.searchsorted(near.key, keys, 'right')
+            keys = np.unique(pairs.key[slack < -1e-12])
+            starts, ends = np.searchsorted(pairs.key, keys), np.searchsorted(pairs.key, keys, 'right')
             for start, end in zip(starts, ends, strict=True):
                 for score in (bounds[start:end], -slack[start:end]):
                     i = start + int(np.argmax(score))
-                    chosen[int(near.point[i]), int(near.box[i])] = (gaps.row(near, i), float(bounds[i]))
+                    chosen[int(pairs.point[i]), int(pairs.box[i])] = (gaps.row(pairs, i), float(bounds[i]))
             rows, row_bounds = zip(*(chosen[key] for key in sorted(chosen)), strict=True)
             step = np.clip(bounded_step(step, np.array(rows), np.array(row_bounds)), low, high)
             # A shorter step keeps each bound: each bound is at most zero
             step = step * min(1.0, farthest / max(float(np.max(np.abs(step))), 1e-12))
-        near = pairs(step)
-        bounds = -rate * np.maximum(near.gap, 0.0)
-        moves = gaps.approach(near, step)
+        pairs, bounds = near(step)
+        moves = gaps.approach(pairs, step)
         shrinks = moves < bounds
         return step * float(np.min(bounds[shrinks] / moves[shrinks], initial=1.0))
 
