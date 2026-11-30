@@ -243,8 +243,8 @@ class TrialState:
     heads_ups: int
 
 
-# The use of Y on the left controller, at the bottom of the view
-CAMERA_HINT = 'Y: next camera. Hold Y: panel'
+# The use of Y and the stick on the left controller, at the bottom of the view
+CAMERA_HINT = 'Y: next camera. Hold Y: panel. Left stick: recenter'
 # The width of the column of the view that shows the other cameras of the session, half the width of the main camera
 OTHERS_WIDTH = VIEW_SIZE[0] // 2
 
