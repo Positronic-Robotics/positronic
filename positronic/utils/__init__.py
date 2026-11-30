@@ -6,6 +6,7 @@ import socket
 import sys
 import threading
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path
@@ -177,7 +178,9 @@ def get_docker_info() -> dict | None:
     return docker_info
 
 
-def run_metadata(patterns: list[str] | None = None, add_git_diff: bool = True, add_uv_lock: bool = True) -> dict:  # noqa: C901
+def run_metadata(  # noqa: C901
+    patterns: list[str] | None = None, add_git_diff: bool = True, add_uv_lock: bool = True, packages: Sequence[str] = ()
+) -> dict:
     """Capture script run metadata for maximum reproducibility.
 
     This function collects comprehensive information about the current script execution,
@@ -189,6 +192,7 @@ def run_metadata(patterns: list[str] | None = None, add_git_diff: bool = True, a
                  Defaults to ['*.py'] if None.
         add_git_diff: Whether to include git diff in the metadata.
         add_uv_lock: Whether to include uv.lock in the metadata.
+        packages: The distributions to record beside positronic, for example the one that defines the eval.
 
     Returns:
         Dictionary containing:
@@ -200,7 +204,8 @@ def run_metadata(patterns: list[str] | None = None, add_git_diff: bool = True, a
         - positronic_version: Positronic distribution version
         - git.positronic: the installed positronic revision (a wheel names the commit it was built
           from; an editable install names its checkout)
-        - git.current: the git state of the working directory, where it differs
+        - {package}_version, git.{package}: the same for each of ``packages``
+        - git.current: the git state of the working directory, where it differs from each package
         - git.*.diff: Git diff for uncommitted changes matching patterns
         - environment: Environment information (VIRTUAL_ENV, uv.lock presence, docker info)
     """
@@ -214,21 +219,25 @@ def run_metadata(patterns: list[str] | None = None, add_git_diff: bool = True, a
     metadata['command'] = sys.argv.copy()
     metadata['python'] = sys.version.split(' ')[0]
     metadata['platform'] = platform.platform()
-    metadata['positronic_version'] = importlib.metadata.version('positronic')
 
     pkg_dir = Path(pkg_init_file).resolve().parent
 
-    pkg_git_state = get_package_git_state()
-    if pkg_git_state:
-        metadata['git.positronic'] = pkg_git_state
-        pkg_checkout = get_package_checkout()
-        if add_git_diff and pkg_checkout is not None:
-            git_diff = get_git_diff(workdir=pkg_checkout, patterns=patterns)
+    package_git_states = []
+    for package in dict.fromkeys(['positronic', *packages]):
+        metadata[f'{package}_version'] = importlib.metadata.version(package)
+        package_git_state = get_package_git_state(package)
+        if not package_git_state:
+            continue
+        package_git_states.append(package_git_state)
+        metadata[f'git.{package}'] = package_git_state
+        checkout = get_package_checkout(package)
+        if add_git_diff and checkout is not None:
+            git_diff = get_git_diff(workdir=checkout, patterns=patterns)
             if git_diff:
-                metadata['git.positronic.diff'] = git_diff
+                metadata[f'git.{package}.diff'] = git_diff
 
     git_state = get_git_state()
-    if git_state and git_state != pkg_git_state:
+    if git_state and git_state not in package_git_states:
         metadata['git.current'] = git_state
         if add_git_diff:
             git_diff = get_git_diff(patterns=patterns)
@@ -273,6 +282,7 @@ def save_run_metadata(
     add_git_diff: bool = True,
     add_uv_lock: bool = True,
     prefix: str = 'run_metadata',
+    packages: Sequence[str] = (),
 ) -> Path:
     """Capture and save script run metadata to a YAML file.
 
@@ -284,6 +294,7 @@ def save_run_metadata(
         add_uv_lock: Whether to include uv.lock in the metadata.
         prefix: Prefix for the metadata filename (default: 'run_metadata').
                 The filename will be '{prefix}_{timestamp}.yaml'.
+        packages: The distributions to record beside positronic.
 
     Returns:
         Path to the saved metadata file.
@@ -292,7 +303,7 @@ def save_run_metadata(
     output_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(UTC).strftime('%Y%m%d_%H%M%S')
     output_path = output_dir / f'{prefix}_{timestamp}.yaml'
-    metadata = run_metadata(patterns, add_git_diff, add_uv_lock)
+    metadata = run_metadata(patterns, add_git_diff, add_uv_lock, packages)
 
     # Custom dumper to format multiline strings (like git diffs) in readable YAML literal block style.
     # By default, PyYAML's emitter analyzes string content and may override the requested style
