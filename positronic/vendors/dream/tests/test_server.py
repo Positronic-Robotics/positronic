@@ -5,7 +5,7 @@ import ssl
 import threading
 import time
 import types
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from unittest.mock import Mock
 
 import cv2
@@ -598,6 +598,45 @@ def test_video_keeps_arriving_while_dream_predicts_and_a_replan_discards_the_sta
         release.set()
         session.close()
     predictor.end_session.assert_called_once_with(session.session_id)
+
+
+def test_another_session_can_upload_while_a_closing_session_finishes_its_prediction(start_server, monkeypatch):
+    predicting, closing, release = threading.Event(), threading.Event(), threading.Event()
+
+    def predict(window, *, session_id):
+        predicting.set()
+        assert release.wait(10)
+        return []
+
+    predictor = Mock(spec=server.DreamModel, side_effect=predict)
+    predictor.meta.return_value = {}
+    model = server.DreamVideoModel(predictor)
+    end_session = model.end_session
+
+    def notify_close(session_id):
+        closing.set()
+        return end_session(session_id)
+
+    monkeypatch.setattr(model, 'end_session', notify_close)
+    served = start_server(model, server.pipeline)
+    client = InferenceClient(*served.ws(), infer_timeout=5)
+    first, other = client.new_session(), client.new_session()
+    paths = [[key] for key in (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)]
+    sample = EncodeVideo(paths, bitrate=500_000, fps=5).encode({**_sample(0), policy_keys.SAMPLE_INDEX: 0})
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        try:
+            assert first.infer(sample) is None
+            assert predicting.wait(5)
+            closed = worker.submit(first.close)
+            assert closing.wait(5)
+            assert other.infer(sample) is None
+            assert not closed.done()
+        finally:
+            release.set()
+            other.close()
+        closed.result(timeout=5)
+    predictor.end_session.assert_any_call(first.session_id)
 
 
 def test_the_arm_plays_each_chunk_on_time_with_no_stop_between_chunks():

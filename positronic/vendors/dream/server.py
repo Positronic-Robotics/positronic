@@ -460,15 +460,23 @@ class DreamVideoModel(Model):
             obs, lambda window: self._worker.submit(self._predictor, window, session_id=session_id)
         )
 
-    def end_session(self, session_id: str) -> None:
+    def end_session(self, session_id: str) -> Future[None] | None:
         session = self._sessions.pop(session_id, None)
         if session is None:
-            return
+            return None
+        pending = session.pending
+        if pending is not None and pending.cancel():
+            pending = None
+        return self._worker.submit(self._finish_session, session_id, pending)
+
+    def _finish_session(self, session_id: str, pending: Future[list[dict[str, Any]]] | None) -> None:
         try:
-            if session.pending is not None and not session.pending.cancel():
-                session.pending.result()
+            if pending is not None:
+                pending.result()
         finally:
-            self._worker.submit(self._predictor.end_session, session_id).result()
+            cleanup = self._predictor.end_session(session_id)
+            if cleanup is not None:
+                cleanup.result()
 
     def meta(self) -> dict[str, Any]:
         return self._predictor.meta()
@@ -476,7 +484,9 @@ class DreamVideoModel(Model):
     def close(self) -> None:
         try:
             for session_id in list(self._sessions):
-                self.end_session(session_id)
+                cleanup = self.end_session(session_id)
+                if cleanup is not None:
+                    cleanup.result()
         finally:
             self._worker.shutdown(wait=True)
             self._predictor.close()
