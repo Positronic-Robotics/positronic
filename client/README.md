@@ -107,6 +107,8 @@ uv run positronic account redeem --code=<code>
 
 ## Credit accounts
 
+[Credits and billing](../docs/credits-and-billing.md) tells how credits, holds and charges work, and what a run costs.
+
 `PlatformClient.billing_account(org)` reads the member's billing role, credit balance, tariff, and configured purchase packages.
 One credit is `60_000_000_000` integer units.
 The account response carries the operator-configured tariff for recorded episodes and duration.
@@ -172,6 +174,15 @@ An endpoint's cap and preset take the same order as its count: the entry on the 
 endpoint that a bare label names, then the task, then the plan. So one task can run several policies,
 each with its own episode window, in one random episode order. A task or the plan still states a cap and
 a preset.
+
+On a real robot, `cap_per_episode_sec` is the window of each episode. It runs on the wall clock and includes
+the time of each policy call. [The time limit of an episode](../docs/credits-and-billing.md#the-time-limit-of-an-episode)
+tells what happens when the window ends.
+
+`external_cameras` sets the side of each camera mount, by the name that the task gives the mount. The Franka
+DROID tasks name one mount, `side`: `external_cameras: {side: left}` makes the left camera `image.exterior`,
+and the right camera `image.exterior_2`. A plan or a task can state it. With no side, or with `random`, the
+platform draws a side for each task among the sides that the task offers.
 
 `request_type` is required and states the rules a plan runs under. `private_eval` runs for the org
 it names, and the caller must be a member of that org. The org's approvals decide the evals, the
