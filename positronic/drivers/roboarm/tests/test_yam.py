@@ -1107,6 +1107,28 @@ def test_a_streamed_target_inside_the_chain_limits_reaches_the_chain_unchanged(r
     np.testing.assert_array_equal(_asked(rig)[-1], folded)
 
 
+FOLDED_PAST_THE_RANGE = np.array([*RAISED[:JOINT3], 3.6, *RAISED[JOINT3 + 1 :]])
+
+
+@pytest.mark.parametrize(
+    'past_reach',
+    [
+        command.CartesianPosition(geom.Transform3D(np.array([10.0, 0.0, 0.0]), geom.Rotation.identity)),
+        command.JointPosition(FOLDED_PAST_THE_RANGE),
+    ],
+    ids=['out-of-reach', 'past-the-joint-range'],
+)
+def test_the_state_tells_that_the_arm_is_at_its_reach_limit_until_a_target_inside_its_reach(rig, past_reach):
+    rig.raise_arm()
+    assert rig.states.emitted[-1][1].at_reach_limit is False
+    rig.commands.push(past_reach)
+    rig.tick(0.1)
+    assert rig.states.emitted[-1][1].at_reach_limit is True
+    rig.commands.push(command.JointPosition(RAISED))
+    rig.tick(0.1)
+    assert rig.states.emitted[-1][1].at_reach_limit is False
+
+
 def test_a_blocking_move_past_the_chain_limit_never_sends_a_target_past_it(world, rig):
     rig.raise_arm()
     folded = RAISED.copy()

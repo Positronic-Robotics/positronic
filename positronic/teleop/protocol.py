@@ -33,6 +33,9 @@ TASK = 'task'
 EE_POSE = 'ee_pose'
 # The observed grip of each arm, named by `keys.arm_channel`.
 GRIP = 'grip'
+# Whether the driver held back the last target of an arm as past its reach (`State.at_reach_limit`). A field of each
+# arm, named by `keys.arm_channel`, that only a driver that tells sends.
+AT_REACH_LIMIT = 'at_reach_limit'
 
 
 class HelpFields(Codec):
@@ -61,7 +64,7 @@ class Arms(Enum):
 
     def arm_fields(self) -> tuple[str, ...]:
         """The fields of a frame request that carry the state of the arms."""
-        return tuple(keys.arm_channel(field, arm) for arm in self.value for field in (EE_POSE, GRIP))
+        return tuple(keys.arm_channel(field, arm) for arm in self.value for field in (EE_POSE, GRIP, AT_REACH_LIMIT))
 
 
 # The width and the height of each camera image that a frame request carries, and of the view of the headset.

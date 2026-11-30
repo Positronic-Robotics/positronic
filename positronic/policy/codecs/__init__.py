@@ -31,6 +31,7 @@ from .observation import (
     PackFields,
     RenameObservationFields,
     SelectObservationFields,
+    SelectPresentFields,
     StateObservationCodec,
     bimanual_joints_state,
 )

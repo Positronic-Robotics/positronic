@@ -101,6 +101,12 @@ class State(ABC):
         """The report of the guard while the arm holds a workspace box; None with no box."""
         return None
 
+    @property
+    def at_reach_limit(self) -> bool | None:
+        """Whether the driver held back the last target it took because the target is past the reach of the arm: it
+        refused the target, or moved it inside the joint limits. None for a driver that does not tell."""
+        return None
+
 
 @dataclass(frozen=True)
 class Setpoint:

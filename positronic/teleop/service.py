@@ -46,6 +46,7 @@ from positronic.policy.codecs import (
     EncodeImages,
     EncodeVideo,
     EndCommand,
+    SelectPresentFields,
     StateObservationCodec,
 )
 from positronic.policy.codecs.image import image_observation
@@ -58,7 +59,7 @@ from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_positive
 
 from .clutch import CONTROLLER_AXES, HandFilter, Tracker
-from .protocol import EE_POSE, GRIP, TASK, VIEW_SIZE, HelpFields, SessionParams, camera_names
+from .protocol import AT_REACH_LIMIT, EE_POSE, GRIP, TASK, VIEW_SIZE, HelpFields, SessionParams, camera_names
 
 logger = logging.getLogger(__name__)
 
@@ -371,6 +372,8 @@ class TeleopService:
         self._hand_filters: dict[str | None, HandFilter] = {}
         # The arms whose control went off because no sample came within the silence limit, until control comes on
         self._connection_lost: set[str | None] = set()
+        # The arms whose driver held back their last target as past their reach, in the last frame request
+        self._at_reach_limit: frozenset[str | None] = frozenset()
         # The last camera images of the run, by name, in the order that the client sends them.
         self._images: dict[str, np.ndarray] = {}
         # The `time.monotonic()` instant of the last image of each camera that the run sent. It holds over trials.
@@ -564,6 +567,7 @@ class TeleopService:
             self._log(f'{self._arm_name(arm)} off ({cause})')
         self._set_phase(Phase.IDLE, cause)
         self._events, self._clutched, self._connection_lost = [], set(), set()
+        self._at_reach_limit = frozenset()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
         self._hand_filters = {}
         self._headset_camera, self._frames, self._resumable_until = None, 0, None
@@ -753,6 +757,7 @@ class TeleopService:
         controls: tuple[tuple[str | None, bool], ...]
         # The arms whose control went off because no controller data came
         connection_lost: frozenset[str | None]
+        at_reach_limit: frozenset[str | None]
         names: tuple[str, ...]
         images: Mapping[str, np.ndarray]
         help: WaitingHelp | None
@@ -785,17 +790,25 @@ class TeleopService:
         answered = self._frames > 0
         connection_lost = frozenset(self._connection_lost)
         images = dict(self._images)
-        return self._ViewSnapshot(state, shown, answered, controls, connection_lost, names, images, self._help)
+        return self._ViewSnapshot(
+            state, shown, answered, controls, connection_lost, self._at_reach_limit, names, images, self._help
+        )
 
     def _control_lines(
-        self, controls: Sequence[tuple[str | None, bool]], connection_lost: frozenset[str | None]
+        self,
+        controls: Sequence[tuple[str | None, bool]],
+        connection_lost: frozenset[str | None],
+        at_reach_limit: frozenset[str | None],
     ) -> list[Badge]:
         """The state of the clutch of each arm and the button that changes it, on the colour of the state. The line of
-        an arm in ``connection_lost`` names that cause."""
+        an arm in ``connection_lost`` names that cause, and the line of an arm under control in ``at_reach_limit`` says
+        so on red."""
         lines = []
         for arm, on in controls:
             name, clutch = self._arm_name(arm), self.CLUTCH_BUTTONS[ARM_CONTROLLERS[arm]]
-            if on:
+            if on and arm in at_reach_limit:
+                lines.append(Badge(f'{name} on: reach limit ({clutch}: off)', self.REACH_LIMIT_COLOUR))
+            elif on:
                 lines.append(Badge(f'{name} on ({clutch}: off)', self.CONTROL_ON_COLOUR))
             else:
                 cause = ': connection lost' if arm in connection_lost else ''
@@ -823,13 +836,19 @@ class TeleopService:
             request = (Badge('Help request', self.HELP_COLOUR), snapshot.help.request.reason, how)
             # A press of B or of the stick answers an approve request, so it does not hold.
             ends = () if approve else ends
-        lines = (*request, *self._control_lines(snapshot.controls, snapshot.connection_lost), *ends)
+        lines = (
+            *request,
+            *self._control_lines(snapshot.controls, snapshot.connection_lost, snapshot.at_reach_limit),
+            *ends,
+        )
         return ViewText((snapshot.state.task, *lines) if task else lines, footer)
 
     # The RGB colour behind the control line of an arm whose control is on, and off, and behind a help request
     CONTROL_ON_COLOUR = (6, 214, 160)
     CONTROL_OFF_COLOUR = (255, 209, 102)
     HELP_COLOUR = (239, 71, 111)
+    # The RGB colour behind the control line of an arm under control whose driver held back its last target
+    REACH_LIMIT_COLOUR = (239, 71, 111)
     # The button that turns control on and off, by controller
     CLUTCH_BUTTONS = {LEFT: 'X', RIGHT: 'A'}
 
@@ -934,6 +953,9 @@ class TeleopService:
                 arm: geom.Transform3D.from_vector(np.asarray(request[keys.arm_channel(EE_POSE, arm)]), QUAT)
                 for arm in self._trackers
             }
+            self._at_reach_limit = frozenset(
+                arm for arm in self._trackers if bool(request.get(keys.arm_channel(AT_REACH_LIMIT, arm), False))
+            )
             sample = self._newest_sample()
             events, self._events, self._clutched = self._events, [], set()
             element = self._apply(sample, events, robot_poses, asked)
@@ -1084,15 +1106,19 @@ class TeleopModel(Model):
         else:
             images = EncodeVideo([[name] for name in settings.cameras], settings.video_bitrate, settings.video_fps)
             fps = settings.video_fps
-        state, poses = {}, []
+        state, reach, poses = {}, {}, []
         for arm in settings.arms.value:
-            pose = f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}'
+            arm_state = keys.arm_channel(keys.ROBOT_STATE, arm)
+            pose = f'{arm_state}{keys.EE_POSE_SUFFIX}'
             command = keys.arm_channel(keys.ROBOT_COMMAND, arm)
             state[keys.arm_channel(EE_POSE, arm)] = {pose: 7}
             state[keys.arm_channel(GRIP, arm)] = {keys.arm_channel(keys.GRIP, arm): 1}
+            reach[keys.arm_channel(AT_REACH_LIMIT, arm)] = f'{arm_state}{keys.AT_REACH_LIMIT_SUFFIX}'
             poses += [pose, f'{command}{keys.POSE_SUFFIX}', command]
-        observation = StateObservationCodec(state, task_field=TASK) & (
-            image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.AREA)
+        observation = (
+            StateObservationCodec(state, task_field=TASK)
+            & SelectPresentFields(reach)
+            & image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.AREA)
         )
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))

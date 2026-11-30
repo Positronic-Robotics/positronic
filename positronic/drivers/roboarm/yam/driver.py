@@ -82,6 +82,10 @@ class ChainStopped(ChainFault):
     """A reading from a chain whose control loop stopped because its motors stopped answering."""
 
 
+class _OutOfReach(ValueError):
+    """A pose that the IK finds no joints for."""
+
+
 def _chain_fault(exc: Exception) -> DeviceFault:
     """The ``DeviceFault`` for ``exc``: E_STOP for a ``ChainStopped``, else ARM."""
     if isinstance(exc, ChainStopped):
@@ -275,7 +279,9 @@ class YamState(State, pimm.shared_memory.NumpySMAdapter):
     DQ_OFFSET = Q_OFFSET + 6
     EE_POSE_OFFSET = DQ_OFFSET + 6
     STATUS_OFFSET = EE_POSE_OFFSET + 7
-    TOTAL = STATUS_OFFSET + 1
+    # 1 at the reach limit, 0 inside it, NaN for a source that does not tell
+    AT_REACH_LIMIT_OFFSET = STATUS_OFFSET + 1
+    TOTAL = AT_REACH_LIMIT_OFFSET + 1
 
     def __init__(self):
         super().__init__(shape=(YamState.TOTAL,), dtype=np.dtype(np.float32))
@@ -300,12 +306,20 @@ class YamState(State, pimm.shared_memory.NumpySMAdapter):
     def status(self) -> RobotStatus:
         return RobotStatus(int(self.array[YamState.STATUS_OFFSET]))
 
-    def encode(self, q: np.ndarray, dq: np.ndarray, ee_pose: geom.Transform3D, status: RobotStatus):
+    @property
+    def at_reach_limit(self) -> bool | None:
+        value = self.array[YamState.AT_REACH_LIMIT_OFFSET]
+        return None if np.isnan(value) else bool(value)
+
+    def encode(
+        self, q: np.ndarray, dq: np.ndarray, ee_pose: geom.Transform3D, status: RobotStatus, at_reach_limit: bool | None
+    ):
         self.array[YamState.Q_OFFSET : YamState.Q_OFFSET + 6] = q
         self.array[YamState.DQ_OFFSET : YamState.DQ_OFFSET + 6] = dq
         self.array[YamState.EE_POSE_OFFSET : YamState.EE_POSE_OFFSET + 3] = ee_pose.translation
         self.array[YamState.EE_POSE_OFFSET + 3 : YamState.EE_POSE_OFFSET + 7] = ee_pose.rotation.as_quat
         self.array[YamState.STATUS_OFFSET] = status.value
+        self.array[YamState.AT_REACH_LIMIT_OFFSET] = np.nan if at_reach_limit is None else float(at_reach_limit)
 
 
 @runtime_checkable
@@ -409,6 +423,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._reported_force_cap_n: float | None = None  # the gripper force cap in the last arm meta
         self._guard = guard
         self._arm_to_arm = arm_to_arm
+        self.at_reach_limit = False  # see `State.at_reach_limit`
 
     @functools.cached_property
     @_chain_call()
@@ -471,7 +486,7 @@ class _Arm(DriverRun[command.CommandType]):
         if status is None:
             status = RobotStatus.ERROR if self.moves.errored else RobotStatus.AVAILABLE
         q = obs[_JOINT_POS]
-        self.state.encode(q, obs[_JOINT_VEL], self._base_pose * self._kin.fk(q), status)
+        self.state.encode(q, obs[_JOINT_VEL], self._base_pose * self._kin.fk(q), status, self.at_reach_limit)
         # rules-allow: swallowed-error — in shutdown a failed report must not stop the park
         try:
             self.out.emit(self.state)
@@ -545,7 +560,7 @@ class _Arm(DriverRun[command.CommandType]):
         """IK in the arm-base frame."""
         solution = self._kin.ik(self._base_pose.inv * world_pose, q, *self._joint_range)
         if solution is None:
-            raise ValueError(f'{world_pose} is out of reach')
+            raise _OutOfReach(f'{world_pose} is out of reach')
         return solution
 
     def to_joints(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
@@ -583,8 +598,15 @@ class _Arm(DriverRun[command.CommandType]):
         return self._guard.clip(start, target, others)
 
     def streamed_target(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
-        """The joint target of a streamed command, guarded; reject one that is not a finite joint position."""
-        return self._guarded(q, self.finite_target(cmd, q))
+        """The joint target of a streamed command, guarded; reject one that is not a finite joint position. Set
+        ``at_reach_limit`` for a target that is out of reach or past the joint range."""
+        try:
+            target = self.finite_target(cmd, q)
+        except _OutOfReach:
+            self.at_reach_limit = True
+            raise
+        self.at_reach_limit = not np.array_equal(np.clip(target, *self._joint_range), target)
+        return self._guarded(q, target)
 
     def _arrived(self, obs: dict[str, np.ndarray], target: np.ndarray, grip: float, tuning: SettleTuning) -> bool:
         if not np.all(np.abs(obs[_JOINT_POS] - target) < tuning.tolerance_rad):
@@ -690,6 +712,7 @@ class _Arm(DriverRun[command.CommandType]):
         """
         try:
             reachable = np.clip(goal, *self._joint_range) if within_joint_limits else goal.copy()
+            self.at_reach_limit = not np.array_equal(reachable, goal)
             reference = reachable
             for _ in range(tuning.attempts):
                 rest = yield from self._come_to_rest(

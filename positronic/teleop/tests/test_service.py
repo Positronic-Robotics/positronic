@@ -736,6 +736,38 @@ def test_the_control_line_of_the_view_is_yellow_while_control_is_off_and_green_w
         run.close()
 
 
+def test_the_control_line_is_red_and_names_the_reach_limit_while_the_driver_holds_back_the_target(
+    service, socket_path, runtime
+):
+    on = Badge('Control on (A: off)', TeleopService.CONTROL_ON_COLOUR)
+    at_limit = Badge('Control on: reach limit (A: off)', TeleopService.REACH_LIMIT_COLOUR)
+    with _Headset(service) as headset:
+        run = _readied_run(service, headset, runtime, socket_path)
+        headset.press(a=1.0)
+        # `OBS` is of a driver that does not tell its reach limit
+        _drive_until(run, lambda _: on in service.view_text().lines)
+        _drive_until(run, lambda _: at_limit in service.view_text().lines, obs={**OBS, keys.AT_REACH_LIMIT: True})
+        assert (service.view() == TeleopService.REACH_LIMIT_COLOUR).all(axis=-1).any()
+        _drive_until(run, lambda _: on in service.view_text().lines, obs={**OBS, keys.AT_REACH_LIMIT: False})
+        run.close()
+
+
+def test_the_view_shows_the_reach_limit_only_on_the_line_of_the_arm_at_it_and_only_while_its_control_is_on(
+    service, socket_path, runtime
+):
+    right_at_limit = f'{keys.arm_channel(keys.ROBOT_STATE, keys.RIGHT_ARM)}{keys.AT_REACH_LIMIT_SUFFIX}'
+    obs = {**BIMANUAL_OBS, right_at_limit: True}
+    left_off = Badge('Left off (X: on)', TeleopService.CONTROL_OFF_COLOUR)
+    right_off = Badge('Right off (A: on)', TeleopService.CONTROL_OFF_COLOUR)
+    right_at_limit_line = Badge('Right on: reach limit (A: off)', TeleopService.REACH_LIMIT_COLOUR)
+    with _Headset(service) as headset:
+        run = _readied_run(service, headset, runtime, socket_path, arms='BIMANUAL')
+        _drive_until(run, lambda _: {left_off, right_off} <= set(service.view_text().lines), obs=obs)
+        headset.press(a=1.0)
+        _drive_until(run, lambda _: {left_off, right_at_limit_line} <= set(service.view_text().lines), obs=obs)
+        run.close()
+
+
 def test_the_view_shows_that_the_trial_starts_until_its_first_frame(service, socket_path, connect):
     connection = _readied_connection(service, socket_path, connect)
     starting = service.view_text().lines

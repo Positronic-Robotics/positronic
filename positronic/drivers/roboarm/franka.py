@@ -89,8 +89,9 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     EE_POSE_OFFSET = DQ_OFFSET + 7
     EE_WRENCH_OFFSET = EE_POSE_OFFSET + 7
     STATUS_OFFSET = EE_WRENCH_OFFSET + 6
+    AT_REACH_LIMIT_OFFSET = STATUS_OFFSET + 1
     # 1 while the arm holds a workspace box; the guard slots after it hold a report only then.
-    BOUNDS_ENABLED_OFFSET = STATUS_OFFSET + 1
+    BOUNDS_ENABLED_OFFSET = AT_REACH_LIMIT_OFFSET + 1
     # A count takes two slots, count // COUNT_BASE and count % COUNT_BASE: float32 holds each integer below 2**24.
     COUNT_BASE = 2**24
     BINDINGS_OFFSET = BOUNDS_ENABLED_OFFSET + 1
@@ -147,13 +148,18 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     def _put_count(self, offset: int, count: int) -> None:
         self.array[offset : offset + 2] = divmod(count, FrankaState.COUNT_BASE)
 
-    def encode(self, state: pf.State, status: RobotStatus):
+    @property
+    def at_reach_limit(self) -> bool:
+        return bool(self.array[FrankaState.AT_REACH_LIMIT_OFFSET])
+
+    def encode(self, state: pf.State, status: RobotStatus, at_reach_limit: bool):
         self.array[FrankaState.Q_OFFSET : FrankaState.Q_OFFSET + 7] = state.q
         self.array[FrankaState.DQ_OFFSET : FrankaState.DQ_OFFSET + 7] = state.dq
         gripper = geom.Transform3D.from_vector(np.asarray(state.flange_pose), _QUAT) * _flange_to_gripper()
         self.array[FrankaState.EE_POSE_OFFSET : FrankaState.EE_POSE_OFFSET + 7] = gripper.as_vector(_QUAT)
         self.array[FrankaState.EE_WRENCH_OFFSET : FrankaState.EE_WRENCH_OFFSET + 6] = state.ee_wrench
         self.array[FrankaState.STATUS_OFFSET] = status.value
+        self.array[FrankaState.AT_REACH_LIMIT_OFFSET] = at_reach_limit
         self._encode_guard(state)
 
     # The key of the self-collision check in ``pf.State.bindings``.
@@ -448,6 +454,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._lowest_target = np.array([float(c.attrib['soft_lower_limit']) for c in soft_limits]) + margin
         self._highest_target = np.array([float(c.attrib['soft_upper_limit']) for c in soft_limits]) - margin
         self._clamps = 0
+        self._at_reach_limit = False  # see `State.at_reach_limit`
 
     def __enter__(self) -> '_Arm':
         return self
@@ -490,7 +497,7 @@ class _Arm(DriverRun[command.CommandType]):
         if status is None:
             faulted = self.moves.errored or st.error != 0
             status = RobotStatus.ERROR if faulted else RobotStatus.AVAILABLE
-        self.state.encode(st, status)
+        self.state.encode(st, status, self._at_reach_limit)
         self.emit_state()
 
     @property
@@ -797,9 +804,11 @@ class _Arm(DriverRun[command.CommandType]):
         raise TimeoutError(f'the arm stopped short of {target}')
 
     def _clamp(self, target: np.ndarray) -> np.ndarray:
-        """``target`` a margin inside the soft limits; logs the first of a run of clamped commands, and its length."""
+        """``target`` a margin inside the soft limits; sets ``_at_reach_limit`` where it clamps. Logs the first of a run
+        of clamped commands, and its length."""
         clamped = np.clip(target, self._lowest_target, self._highest_target)
         past = np.flatnonzero(clamped != target)
+        self._at_reach_limit = bool(past.size)
         if past.size:
             if not self._clamps:
                 asked = ', '.join(f'{self._joint_names[i]} {target[i]:.4f} to {clamped[i]:.4f}' for i in past)
@@ -877,6 +886,7 @@ class _Arm(DriverRun[command.CommandType]):
         """Move the arm to ``_PARK_JOINTS``, logging a failure rather than raising it."""
         try:
             logger.info('Moving the arm to the park pose')
+            self._at_reach_limit = False  # the park pose replaces the last target, inside the joint limits
             self.robot.recover_from_errors()
             # The park pose is a long way off, and only the native law shapes the reference on the way there.
             yield from self.move_to(_PARK_JOINTS, None, at_teardown=at_teardown)

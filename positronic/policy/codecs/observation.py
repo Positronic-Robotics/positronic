@@ -45,6 +45,16 @@ class SelectObservationFields(Codec):
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'mapping': dict(self._mapping)}}
 
 
+class SelectPresentFields(SelectObservationFields):
+    """Select and rename the literal input fields that the input has. A source that the input lacks gives no field,
+    for a signal that only some embodiments send."""
+
+    WIRE_NAME = 'select_present_fields'
+
+    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+        return {name: data[source] for name, source in self._mapping.items() if source in data}
+
+
 FieldComparator = Callable[[Any, Any], bool]
 _FIELD_COMPARATORS: dict[str, FieldComparator] = {'eq': operator.eq, 'array_equal': np.array_equal}
 

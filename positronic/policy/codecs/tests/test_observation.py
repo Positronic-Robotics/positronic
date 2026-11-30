@@ -18,6 +18,7 @@ from positronic.policy.codecs.observation import (
     ChangesOnly,
     PackFields,
     RenameObservationFields,
+    SelectPresentFields,
     StateObservationCodec,
     bimanual_joints_state,
 )
@@ -412,6 +413,13 @@ def test_observation_renaming_preserves_training_and_native_results():
 
     assert codec.training_encoder(episode) is episode
     assert codec.decode(result) is result
+
+
+def test_selecting_present_fields_renames_each_source_that_the_input_has_and_skips_the_others():
+    codec = from_spec(SelectPresentFields({'reach.left': 'left.reach', 'reach.right': 'right.reach'}).to_spec())
+    assert isinstance(codec, SelectPresentFields)
+    assert codec.encode({'left.reach': True, 'other': 1}) == {'reach.left': True}
+    assert codec.encode({}) == {}
 
 
 def test_observation_encode_images_and_state_shapes():
