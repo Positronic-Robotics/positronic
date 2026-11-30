@@ -33,8 +33,7 @@ class _TaggingCodec(Codec):
         self._tag = tag
 
     def encode(self, data):
-        data[f'encoded_by_{self._tag}'] = True
-        return data
+        return {**data, f'encoded_by_{self._tag}': True}
 
 
 def test_codec_composition():
@@ -118,6 +117,66 @@ def test_parallel_codec_decode_merges_outputs():
     assert ACTION not in result
 
 
+def test_parallel_merge_is_symmetric_for_nested_fields_and_timestep_lists():
+    layouts = ({'prefix': ['left']}, {'prefix': ['right']})
+    left, right = (PackFields(encode_layout=layout, decode_layout=layout) for layout in layouts)
+    data = {
+        'left': {'offset': 0.2, 'actions': [{'x': 1}, {}]},
+        'right': {'offset': 0.2, 'actions': [{'y': 2}, {'y': 3}]},
+    }
+    for codec in (left & right, right & left):
+        expected = {'prefix': {'offset': 0.2, 'actions': [{'x': 1, 'y': 2}, {'y': 3}]}}
+        assert codec.encode(data) == codec.decode(data) == expected
+    assert data['left']['actions'] == [{'x': 1}, {}]
+
+
+def test_parallel_merge_accepts_exact_arrays_and_reports_the_conflicting_path():
+    layouts = ({'steps': ['left']}, {'steps': ['right']})
+    left, right = (PackFields(encode_layout=layout, decode_layout=layout) for layout in layouts)
+    vector = np.array([1, 2], dtype=np.float32)
+    data = {'left': [{'q': vector}], 'right': [{'q': vector.copy()}]}
+    for codec in (left & right, right & left):
+        for convert in (codec.encode, codec.decode):
+            np.testing.assert_array_equal(convert(data)['steps'][0]['q'], vector, strict=True)
+            for different in (vector + 1, vector.astype(np.float64), vector.reshape(1, 2), vector.tolist()):
+                with pytest.raises(ValueError, match=r"output\['steps'\]\[0\]\['q'\]"):
+                    convert({**data, 'right': [{'q': different}]})
+
+
+def test_parallel_decoders_see_the_original_grip_in_both_orders():
+    binarize = BinarizeGripInference(key='grip')
+    forward = PackFields()
+    for codec in (binarize & forward, forward & binarize):
+        inputs = {'grip': 0.7}
+        with pytest.raises(ValueError, match='grip'):
+            codec.decode(inputs)
+        assert inputs == {'grip': 0.7}
+
+
+@pytest.mark.parametrize('action', [AbsoluteJointsAction, AbsolutePositionAction])
+def test_parallel_decoders_require_exactly_equal_targets_for_the_same_arm(action):
+    left = action() | PackFields(decode_layout={ACTION: ['left']})
+    right = action() | PackFields(decode_layout={ACTION: ['right']})
+    vector = np.array([0.1, 0.2, 0.3, 1, 0, 0, 0, 0.5])
+    different = vector.copy()
+    different[0] += 1e-9
+    for codec in (left & right, right & left):
+        assert codec.decode({'left': vector, 'right': vector.copy()})[obs_keys.TARGET_GRIP] == 0.5
+        with pytest.raises(ValueError, match=obs_keys.ROBOT_COMMAND):
+            codec.decode({'left': vector, 'right': different})
+
+
+def test_parallel_pose_decoders_require_the_same_quaternion_representation():
+    left = AbsolutePositionAction() | PackFields(decode_layout={ACTION: ['left']})
+    right = AbsolutePositionAction() | PackFields(decode_layout={ACTION: ['right']})
+    pose = np.array([0.1, 0.2, 0.3, 1, 0, 0, 0, 0.5])
+    opposite_sign = pose.copy()
+    opposite_sign[3:7] *= -1
+    for codec in (left & right, right & left):
+        with pytest.raises(ValueError, match=obs_keys.ROBOT_COMMAND):
+            codec.decode({'left': pose, 'right': opposite_sign})
+
+
 @pytest.mark.parametrize('serialized', [False, True])
 def test_parallel_codec_merges_packed_fields_from_a_model_reply(serialized):
     codec = PackFields(decode_layout={'joints': [0, 'joints']}, squeeze_dims=1) & PackFields(decode_layout={})
@@ -146,8 +205,9 @@ def test_parallel_codec_rejects_unequal_decoded_chunk_lengths():
     left = SplitActionChunk() | PackFields(decode_layout={'left': ['left']})
     right = SplitActionChunk() | PackFields(decode_layout={'right': ['right']})
 
-    with pytest.raises(ValueError, match='zip'):
-        (left & right).decode({'left': np.arange(2), 'right': np.arange(3)})
+    for codec in (left & right, right & left):
+        with pytest.raises(ValueError, match='different lengths at output'):
+            codec.decode({'left': np.arange(2), 'right': np.arange(3)})
 
 
 @pytest.mark.parametrize('reverse', [False, True])

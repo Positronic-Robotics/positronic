@@ -12,7 +12,7 @@ from positronic.cfg import codecs
 from positronic.dataset.transforms import image
 from positronic.drivers.roboarm.models import YAM_JOINTS
 from positronic.policy import keys as policy_keys
-from positronic.policy.codecs import BimanualJointsAction, Codec, FlipGrip, bimanual_joints_state
+from positronic.policy.codecs import Codec, FlipGrip, bimanual_joints_state
 from positronic.utils import check_rgb_frame
 from positronic.vendors import dream
 
@@ -110,7 +110,7 @@ def yam_bimanual(training_fps: float, crop_to_aspect: bool):
     """The codec of Dream-1 on a bimanual YAM: each grip goes to Dream-1 as the gripper opening (1 = open)."""
     pair = codecs.compose(
         obs=DreamObservationCodec(crop_to_aspect=crop_to_aspect),
-        action=BimanualJointsAction(num_joints=YAM_JOINTS),
+        action=codecs.joint_actions_for_arms(keys.BIMANUAL_ARMS, YAM_JOINTS),
         training_fps=training_fps,
     )
     return FlipGrip(arms=keys.BIMANUAL_ARMS) | pair

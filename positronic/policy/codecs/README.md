@@ -63,7 +63,9 @@ Shared conversion settings keep training and inference consistent. Some codecs a
 
 That dual structure is also why codecs **compose**. Each codec is a small piece that owns both directions, and two operators combine them so that the training transform and the inference transform compose together in lock-step:
 
-- `&` (parallel): both sides see the same input and their outputs are merged. The standard pairing is `observation & action` — one encodes what the model sees, the other what it predicts.
+- `&` (parallel) gives both codecs the same input. Encoding and decoding merge dictionaries by key and equal-length
+  timestep lists by index. At a shared leaf, both values must agree exactly, including array shape and dtype.
+  Swapping the codecs gives the same result. A conflict raises an error naming the field or timestep.
 - `|` (sequential): the left codec transforms the data before the right one sees it. Use it for steps that must run first — binarizing the grip signal, or replacing an end-effector target with a joint target (below) — ahead of the observation and action encoders.
 
 Sequential decoding runs in reverse order. For example, `BinarizeGripInference() | action`
@@ -146,6 +148,12 @@ Decoding runs right-to-left: unpack fields, split timesteps, then construct comm
 
 ### Actions
 
+The absolute and delta action codecs take an optional `channel_suffix` for the default action, command and grip fields. For example,
+`AbsolutePositionAction(channel_suffix='left') & AbsolutePositionAction(channel_suffix='right')` reads `action.left` and
+`action.right`. Each named codec emits commands only when its model fields are present.
+`CartesianDeltaAction(action_key=...)` and `JointPositionAction(joints_key=..., grip_key=...)` use the supplied
+model field names verbatim. The suffix selects their robot command and grip channels.
+
 Each action codec that builds commands from model values also takes `commands_path`. It then encodes the commands at
 that path back into model values, such as an RTC prefix.
 
@@ -154,8 +162,6 @@ that path back into model values, such as an RTC prefix.
 | [`SplitActionChunk`](action.py) | Splits prediction arrays into one record per timestep. | Feed a chunk of predictions to action decoders. |
 | [`AbsolutePositionAction`](action.py) | Builds pose/grip training labels and decodes predictions into `CartesianPosition` commands plus grip. | The model predicts absolute end-effector poses in a chosen rotation representation. |
 | [`AbsoluteJointsAction`](action.py) | Builds joint/grip training labels and decodes predictions into `JointPosition` commands plus grip. | The model predicts absolute joint positions. |
-| [`BimanualJointsAction`](action.py) | Inference: decodes a two-arm action into one `JointPosition` command and one grip target per arm. Per arm, the action holds the joints and then the grip, left arm first. | The model predicts absolute joints for two arms, as MolmoAct2-BimanualYAM and ABC-DiT do. [`bimanual_joints_state`](observation.py) packs the state in the same layout. Compose `FlipGrip(arms=…)` for a model that speaks a gripper width. |
-| [`BimanualCartesianAction`](action.py) | Decodes a two-arm action into one `CartesianPosition` command and one grip target per arm. Per arm, the action holds the pose as xyz and a wxyz quaternion, and then the grip, left arm first. | The policy gives an absolute end-effector pose for each of two arms, as the teleop service does for a bimanual session. |
 | [`JointPositionAction`](action.py) | Decodes named joint and grip predictions into `JointPosition` commands plus grip. | Convert between model values and absolute robot commands, including planned actions sent with a request. |
 | [`CartesianDeltaAction`](action.py) | Inference: decodes translation in metres, rotation in the selected `rotation_rep` format (default `rotvec`) and grip closure into a `CartesianDelta` command plus absolute grip. | Predictions describe per-step Cartesian deltas in physical units. |
 | [`IKJointsAction`](action.py) | Training: replaces pose targets with joint targets through inverse kinematics. Inference: passes through. | Train a joint-position model from recorded pose targets; compose before `AbsoluteJointsAction`. |
