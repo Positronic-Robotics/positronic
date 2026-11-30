@@ -186,16 +186,7 @@ def observed_harness():
         harness.deadline_ns._bind(Trace(world.clock), clock=world.clock)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
         policy_run = runtime.start(Observe())
-        step = partial(
-            harness._step,
-            Task('test', None),
-            frozenset(),
-            frozenset(),
-            runtime,
-            policy_run,
-            None,
-            _GcSteps(harness._gc),
-        )
+        step = partial(harness._step, frozenset(), frozenset(), runtime, policy_run, None, _GcSteps(harness._gc))
         try:
             yield world, harness, emitters, serializers, calls, step
         finally:
@@ -214,8 +205,7 @@ def test_observations_refresh_on_signal_updates_independently_of_time(observed_h
     step()
     first, now, tick = calls[-1]
     assert now == tick == 0
-    assert set(first) == {keys.WRIST_IMAGE, POSITION, keys.TASK, keys.DESCRIPTOR}
-    assert first[keys.TASK] == 'test'
+    assert set(first) == {keys.WRIST_IMAGE, POSITION, keys.DESCRIPTOR}
     assert first[keys.DESCRIPTOR] == 'test'
     np.testing.assert_array_equal(first[keys.WRIST_IMAGE], [1, 2])
     assert all(serializer.call_count == 1 for serializer in serializers.values())
@@ -352,11 +342,11 @@ def _episode_ports(devices: tuple[str, ...] = (), observed: tuple[str, ...] = ()
         caller = pimm.calls.ControlSystemCaller[Rollout, dict[str, Any]](source)
         wire_call(world, caller, harness.perform_task)
         emitters = []
-        for receiver in (harness.manual_command, harness.done, harness.observations[POSITION], harness.goal):
+        for receiver in (harness.manual_command, harness.done, harness.observations[POSITION], harness.instruction):
             emitter, physical_receiver = world.local_pipe()
             receiver._bind(physical_receiver)
             emitters.append(emitter)
-        manual, done, observation, goal = emitters
+        manual, done, observation, instruction = emitters
         device_observations = {}
         for name in observed:
             emitter, physical_receiver = world.local_pipe()
@@ -378,7 +368,7 @@ def _episode_ports(devices: tuple[str, ...] = (), observed: tuple[str, ...] = ()
             manual=manual,
             done=done,
             observation=observation,
-            goal=goal,
+            instruction=instruction,
             device_observations=device_observations,
             privileged=privileged_emitters,
             serializer=serializer,
@@ -433,6 +423,7 @@ def test_episode_completion_then_shutdown_with_fresh_observations(episode_harnes
     h.observation.emit(frame)
     h.done.emit({'stale': True})
     first = h.caller(Rollout(Task('first', 0.01), Observe(), h.dataset))
+    h.instruction.emit('first')
     next(h.loop)
     assert h.deadlines.values == [(0, 10_000_000)]
 
@@ -1147,6 +1138,7 @@ def test_recording_writer_and_final_metadata(episode_harness, record):
     writer = h.dataset if record else None
     task = Task('move', None, meta={'seed': 42})
     answer = h.caller(Rollout(task, Hold(), writer))
+    h.instruction.emit('move')
     next(h.loop)
     assert bool(h.dataset.episodes) is record
     h.done.emit({eval_keys.SUCCESS: True})
@@ -1171,22 +1163,23 @@ class ReadInstruction(Policy):
     """Keep each instruction that the policy gets, and ask for the next observation 5 ms later."""
 
     def __init__(self):
-        self.instructions: list[str] = []
+        self.instructions: list[str | None] = []
 
     def run(self, runtime):
         obs = yield
         while True:
-            self.instructions.append(obs[keys.TASK])
+            self.instructions.append(obs.get(keys.TASK))
             obs = yield Step({}, runtime.time_ns + 5_000_000)
 
 
-def test_each_goal_the_embodiment_publishes_replaces_the_instruction_and_is_recorded_at_the_change(
+def test_initial_instruction_and_each_update_follow_the_source_and_are_recorded_on_each_change(
     episode_harness, tmp_path
 ):
     h = episode_harness
     policy = ReadInstruction()
     h.observation.emit(np.array([0]))
     answer = h.caller(Rollout(Task('open the top drawer', None), policy, LocalDatasetWriter(tmp_path)))
+    h.instruction.emit('open the top drawer')
     next(h.loop)
     for at_ns, goal in [
         (5_000_000, None),
@@ -1196,7 +1189,7 @@ def test_each_goal_the_embodiment_publishes_replaces_the_instruction_and_is_reco
     ]:
         h.world.clock.advance_to_ns(at_ns)
         if goal is not None:
-            h.goal.emit(goal)
+            h.instruction.emit(goal)
         next(h.loop)
     h.done.emit({eval_keys.SUCCESS: True})
     next(h.loop)
@@ -1225,7 +1218,7 @@ def test_a_goal_published_while_the_scene_resets_replaces_the_instruction_from_t
     answer = h.caller(Rollout(task, policy, h.dataset))
     next(h.loop)
     scene = next(h.prepare[eval_keys.SCENE].incoming())
-    h.goal.emit('put all red objects in the box')
+    h.instruction.emit('put all red objects in the box')
     scene.set_result(None)
     for at_ns in (1_000_000, 6_000_000):
         h.world.clock.advance_to_ns(at_ns)
@@ -1255,21 +1248,24 @@ def test_a_done_signal_while_the_scene_resets_does_not_end_the_episode(episode_h
     assert answer.result() == {eval_keys.SUCCESS: False, eval_keys.TERMINATED: True}
 
 
-def test_a_goal_from_an_earlier_episode_or_from_idle_time_does_not_reach_the_next_episode(episode_harness):
+@pytest.mark.parametrize('next_instruction', [None, 'published before Start'])
+def test_episode_end_clears_used_and_unread_instructions_before_the_next_start(episode_harness, next_instruction):
     h = episode_harness
     h.observation.emit(np.array([0]))
     first = h.caller(Rollout(Task('first', None), ReadInstruction(), h.dataset))
     next(h.loop)
     h.world.clock.advance_to_ns(1_000_000)
-    h.goal.emit('first, moved')
+    h.instruction.emit('first, moved')
     h.world.clock.advance_to_ns(5_000_000)
     next(h.loop)
+    h.instruction.emit('unread update from the first episode')
     h.done.emit({eval_keys.SUCCESS: True})
     next(h.loop)
     assert first.result()[eval_keys.TERMINATED]
     assert h.dataset.episodes[0].static[keys.TASK] == 'first, moved'
 
-    h.goal.emit('published between episodes')
+    if next_instruction is not None:
+        h.instruction.emit(next_instruction)
     h.world.clock.advance_to_ns(6_000_000)
     next(h.loop)
     policy = ReadInstruction()
@@ -1280,14 +1276,22 @@ def test_a_goal_from_an_earlier_episode_or_from_idle_time_does_not_reach_the_nex
     h.done.emit({eval_keys.SUCCESS: True})
     next(h.loop)
     assert second.result()[eval_keys.TERMINATED]
-    assert policy.instructions == ['second', 'second']
-    assert h.dataset.episodes[1].static[keys.TASK] == 'second'
+    assert policy.instructions == [next_instruction, next_instruction]
+    episode = h.dataset.episodes[1]
+    if next_instruction is None:
+        assert keys.TASK not in episode.static
+    else:
+        assert episode.static[keys.TASK] == next_instruction
+    assert [value for name, value, _ in episode.records if name == eval_keys.INSTRUCTION] == (
+        [] if next_instruction is None else [next_instruction]
+    )
 
 
-def test_with_no_goal_the_task_instruction_stays_and_is_recorded_once_at_the_first_observation(episode_harness):
+def test_an_initial_instruction_is_recorded_once_at_the_first_observation(episode_harness):
     h = episode_harness
     h.world.clock.advance_to_ns(1_000_000)
     answer = h.caller(Rollout(Task('move', None), ReadInstruction(), h.dataset))
+    h.instruction.emit('retained instruction')
     next(h.loop)  # no observation yet: the policy gets nothing, so nothing is recorded
     h.world.clock.advance_to_ns(2_000_000)
     h.observation.emit(0)
@@ -1299,8 +1303,8 @@ def test_with_no_goal_the_task_instruction_stays_and_is_recorded_once_at_the_fir
     assert answer.result()[eval_keys.TERMINATED]
     episode = h.dataset.episodes[0]
     recorded = [(data, ts[HARNESS_WORLD]) for name, data, ts in episode.records if name == eval_keys.INSTRUCTION]
-    assert recorded == [('move', 3_000_000)]
-    assert episode.static[keys.TASK] == 'move'
+    assert recorded == [('retained instruction', 3_000_000)]
+    assert episode.static[keys.TASK] == 'retained instruction'
 
 
 def test_run_metadata_overrides_definition_and_is_snapshotted_before_cleanup(episode_harness, tmp_path):
@@ -2527,6 +2531,7 @@ def test_sampling_records_privileged_data_without_exposing_it_to_the_policy():
         h.observation.emit(0)
         h.privileged[GROUND_TRUTH].emit(np.array([10]))
         answer = h.caller(Rollout(Task('sample', None), policy, h.dataset))
+        h.instruction.emit('sample')
         next(h.loop)
         episode = h.dataset.episodes[0]
         assert [name for name, _, _ in episode.records] == [POSITION, GROUND_TRUTH, eval_keys.INSTRUCTION]
@@ -2617,6 +2622,7 @@ def test_inputs_are_written_before_the_policy_and_commands_after_emission(episod
     frame = np.array([10])
     h.observation.emit(frame)
     answer = h.caller(Rollout(Task('move', None), Move(), h.dataset))
+    h.instruction.emit('move')
     next(h.loop)
     episode = h.dataset.episodes[0]
     append = episode.append
@@ -3097,10 +3103,7 @@ def test_wake_interval_is_clamped_from_call_start(episode_harness, requested_ns,
     runtime = Executor(lambda: now[0], simulated=False, charge=InferenceCharge.NONE)
     run = runtime.start(Slow())
     try:
-        assert (
-            h.harness._step(Task('test', None), frozenset(), frozenset(), runtime, run, None, _GcSteps(h.harness._gc))
-            == expected_ns
-        )
+        assert h.harness._step(frozenset(), frozenset(), runtime, run, None, _GcSteps(h.harness._gc)) == expected_ns
     finally:
         runtime.close()
         run.close()
@@ -3133,9 +3136,7 @@ def test_robot_observation_serialization_and_typed_command_emission():
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
         run = runtime.start(policy)
         try:
-            harness._step(
-                Task('move', None), frozenset(), frozenset(RIG_FRAMES), runtime, run, None, _GcSteps(harness._gc)
-            )
+            harness._step(frozenset(), frozenset(RIG_FRAMES), runtime, run, None, _GcSteps(harness._gc))
         finally:
             runtime.close()
             run.close()
@@ -3144,7 +3145,7 @@ def test_robot_observation_serialization_and_typed_command_emission():
         np.testing.assert_allclose(obs[keys.JOINTS], state.q)
         np.testing.assert_allclose(obs[keys.JOINT_VEL], state.dq)
         assert obs[keys.ROBOT_STATUS] == state.status
-        assert obs[keys.TASK] == 'move'
+        assert keys.TASK not in obs
         assert obs[keys.DESCRIPTOR] == 'robot'
         assert 'obs_time_ns' not in obs and 'wall_time_ns' not in obs
         assert emitted.values == [(0, policy.command)]

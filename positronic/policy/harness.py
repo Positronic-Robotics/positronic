@@ -502,8 +502,7 @@ class Harness(pimm.ControlSystem):
         self._frame_ns_by_signal: dict[str, int] = {}
         # The last instruction this episode recorded, so a sample goes in only when the instruction changes.
         self._recorded_instruction: str | None = None
-        # The newest goal the embodiment published in this episode, which the policy gets over the task's instruction.
-        self._goal: str | None = None
+        self._instruction: str | None = None
         self._clock: pimm.Clock | None = None
         self._telemetry = _EpisodeTelemetry()
         self._gc = _GcMeter()
@@ -523,7 +522,7 @@ class Harness(pimm.ControlSystem):
         self.between_episodes = pimm.ControlSystemEmitter[bool](self)
         self.robot_meta_in = pimm.DefaultingReceiver(self, default={})
         self.arm_meta_in = pimm.ReceiverDict(self, names=embodiment.arm_meta_sources)
-        self.goal = pimm.ControlSystemReceiver[str](self)
+        self.instruction = pimm.ControlSystemReceiver[str](self)
         self.done = pimm.DefaultingReceiver[dict](self, default={})
 
     def _yield(self, delay_sec: float = POLL_PERIOD_SEC) -> pimm.Command:
@@ -597,12 +596,9 @@ class Harness(pimm.ControlSystem):
             meta[eval_keys.TIMEOUT] = task.timeout_sec
         meta.update(self._recorded_policy_meta(rollout.policy.meta(), runtime.metadata_snapshot()))
         meta.update(task.meta)
-        meta[keys.TASK] = self._instruction(task)
+        if self._instruction is not None:
+            meta[keys.TASK] = self._instruction
         return meta
-
-    def _instruction(self, task: Task) -> str:
-        """The text the policy gets: the newest goal that this episode read, or the task's instruction before any."""
-        return self._goal if self._goal is not None else task.instruction
 
     @staticmethod
     def _record_io_span() -> AbstractContextManager[object]:
@@ -721,7 +717,7 @@ class Harness(pimm.ControlSystem):
                     self._convert_and_record(name, message, None, timing=timing)
                     self._recorded_privileged.add(name)
 
-    def read_obs(self, task: Task, withheld_poses: frozenset[str], step_ms: dict[str, float]) -> Obs | None:
+    def read_obs(self, withheld_poses: frozenset[str], step_ms: dict[str, float]) -> Obs | None:
         """Read sensors, reusing each signal's serialized fields until a new message arrives. Leave out every pose
         in ``withheld_poses``.
 
@@ -730,9 +726,10 @@ class Harness(pimm.ControlSystem):
         Raise the ``pimm.SignalError`` a signal carries.
         Conversion errors propagate.
         Put each signal's read and conversion durations into ``step_ms``.
-        Give the policy the newest goal of this episode, or the task's instruction before any. Record that text as
-        the ``eval_keys.INSTRUCTION`` signal each time a returned observation carries a new one.
+        Record the latest instruction for this episode when a returned observation uses it for the first time.
         """
+        if (instruction := pimm.value_updated(self.instruction)) is not None:
+            self._instruction = instruction
         self._sample(step_ms)
         if self._estop is not None:
             return None
@@ -750,16 +747,14 @@ class Harness(pimm.ControlSystem):
             return None
         for name in withheld_poses:
             inputs.pop(name, None)
-        if (goal := pimm.value_updated(self.goal)) is not None:
-            self._goal = goal
-        inputs[keys.TASK] = instruction = self._instruction(task)
-        self._record_instruction(instruction)
+        if self._instruction is not None:
+            inputs[keys.TASK] = self._instruction
+            self._record_instruction(self._instruction)
         inputs[keys.DESCRIPTOR] = self._embodiment.descriptor
         return frozen_view(inputs)
 
     def _step(
         self,
-        task: Task,
         withheld_poses: frozenset[str],
         stated_poses: frozenset[str],
         runtime: Executor,
@@ -782,7 +777,7 @@ class Harness(pimm.ControlSystem):
                     step_ms[telemetry_keys.ATTR_STEP_LATE_MS] = late_ms = (runtime.time_ns - due_ns) / 1e6
                     self._telemetry.late_step(late_ms)
                 observe_started_ns = time.perf_counter_ns()
-                obs = self.read_obs(task, withheld_poses, step_ms)
+                obs = self.read_obs(withheld_poses, step_ms)
                 policy_started_ns = time.perf_counter_ns()
                 step_ms[telemetry_keys.ATTR_STEP_OBSERVE_MS] = (policy_started_ns - observe_started_ns) / 1e6
                 if obs is None:
@@ -874,13 +869,11 @@ class Harness(pimm.ControlSystem):
             self._estop = None
             self._frame_ns_by_signal.clear()
             self._recorded_instruction = None
-            self._goal = None
             self._record_wait = _RecordWait()
 
     def _rollout(
         self,
         should_stop: pimm.SignalReceiver,
-        task: Task,
         withheld_poses: frozenset[str],
         stated_poses: frozenset[str],
         runtime: Executor,
@@ -896,7 +889,7 @@ class Harness(pimm.ControlSystem):
         while not should_stop.value and payload is None:
             sampled_ns = runtime.time_ns
             if completed or resume_at_ns is None or sampled_ns >= resume_at_ns:
-                stepped = self._step(task, withheld_poses, stated_poses, runtime, policy_run, resume_at_ns, gc_steps)
+                stepped = self._step(withheld_poses, stated_poses, runtime, policy_run, resume_at_ns, gc_steps)
                 if isinstance(stepped, _PolicyEnded):
                     ended = stepped
                 else:
@@ -972,7 +965,7 @@ class Harness(pimm.ControlSystem):
                 try:
                     with self._recording(rollout.writer):
                         payload = yield from self._rollout(
-                            should_stop, task, withheld_poses, stated_poses, runtime, policy_run, deadline_ns, gc_steps
+                            should_stop, withheld_poses, stated_poses, runtime, policy_run, deadline_ns, gc_steps
                         )
                         estopped = self._estop is not None
                         if self._writer is not None:
@@ -1022,9 +1015,8 @@ class Harness(pimm.ControlSystem):
             while not should_stop.value:
                 call = next(self.perform_task.incoming(), None)
                 manual = pimm.value_updated(self.manual_command)
-                # An idle done signal must not terminate the next episode, and an idle goal must not steer it.
+                # An idle done signal must not terminate the next episode.
                 pimm.read_updated(self.done)
-                pimm.read_updated(self.goal)
                 if call is not None:
                     payload = None
                     failure: BaseException = pimm.calls.HandlerStopped()
@@ -1036,6 +1028,8 @@ class Harness(pimm.ControlSystem):
                     except Exception as exc:
                         failure = exc
                     finally:
+                        self._instruction = None
+                        pimm.read_updated(self.instruction)
                         self.between_episodes.emit(True)
                         self._telemetry.end(clock.now(), partial=True)
                         if payload is None:
