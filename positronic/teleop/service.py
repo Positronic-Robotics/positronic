@@ -51,7 +51,7 @@ from positronic.policy.codecs import (
 from positronic.policy.codecs.image import image_observation
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.keys import END
-from positronic.policy.processors import EndOnField, LatestFrame
+from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_positive
 
@@ -1033,7 +1033,7 @@ class TeleopModel(Model):
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
         codec = frame | (observation & action & EndCommand()) | images
-        return Sequential(EndOnField(), LatestFrame(fps), codec).to_spec()
+        return Sequential(EndOnField(), HoldLatestCommands(fps), codec).to_spec()
 
     def prepare_session(self, params: dict[str, Any]) -> TeleopSession:
         if self._open:

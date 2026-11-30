@@ -54,8 +54,8 @@ from positronic.policy.compatibility import (
 )
 from positronic.policy.processors import (
     EndOnField,
+    HoldLatestCommands,
     InferenceSchedule,
-    LatestFrame,
     Periodic,
     TemporalStack,
     TrajectoryPlayer,
@@ -73,8 +73,8 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
         EncodeVideo,
         EndCommand,
         EndOnField,
+        HoldLatestCommands,
         InferenceSchedule,
-        LatestFrame,
         Periodic,
         TemporalStack,
         TrajectoryPlayer,

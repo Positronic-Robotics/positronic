@@ -65,7 +65,7 @@ from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.executor import Executor
 from positronic.policy.keys import END
-from positronic.policy.processors import EndOnField, LatestFrame
+from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.remote import RemotePolicy, declared_stack
 from positronic.policy.sequential import Sequential
 from positronic.teleop import command, protocol, scripted_headset
@@ -910,7 +910,7 @@ class _FakeTime:
 
 
 # A client stack the fake teleop server declares on Ready.
-_TELEOP_STACK = Sequential(EndOnField(), LatestFrame(fps=1.0))
+_TELEOP_STACK = Sequential(EndOnField(), HoldLatestCommands(fps=1.0))
 
 
 class _ReadyWaitOnAFakeClock(wire.ClientConnection):
@@ -1050,7 +1050,7 @@ def test_the_client_stack_ends_the_run_outside_a_schedule_that_asks_for_one_fram
     stack = TeleopModel.client_stack(protocol.SessionParams(cameras=(keys.WRIST_IMAGE,)))
     end, playback, codec = stack['seq']
     assert end['name'] == EndOnField.WIRE_NAME
-    assert playback['name'] == LatestFrame.WIRE_NAME
+    assert playback['name'] == HoldLatestCommands.WIRE_NAME
     assert EndCommand.WIRE_NAME in json.dumps(codec)
 
 
@@ -1070,7 +1070,7 @@ def test_the_client_stack_states_the_grip_point_as_the_frame_of_the_pose_and_the
 )
 def test_an_h264_session_asks_for_frames_at_most_at_the_video_frame_rate(params, fps):
     stack = TeleopModel.client_stack(protocol.SessionParams(cameras=(keys.WRIST_IMAGE,), **params))
-    assert stack['seq'][1] == LatestFrame(fps).to_spec()
+    assert stack['seq'][1] == HoldLatestCommands(fps).to_spec()
 
 
 @pytest.mark.parametrize(

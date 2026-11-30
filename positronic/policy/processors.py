@@ -92,13 +92,13 @@ class EndOnField(Policy):
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
 
 
-class LatestFrame(Policy):
-    """Poll for one command frame at a time and emit it until the next reply replaces it.
+class HoldLatestCommands(Policy):
+    """Poll for one set of commands at a time and emit it until the next reply replaces it.
 
-    An empty frame releases all commands.
+    An empty command mapping releases all commands.
     """
 
-    WIRE_NAME = 'latest_frame'
+    WIRE_NAME = 'hold_latest_commands'
 
     def __init__(self, fps: float) -> None:
         check_finite_positive(fps, 'fps')

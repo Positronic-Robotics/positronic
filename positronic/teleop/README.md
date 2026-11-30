@@ -13,7 +13,7 @@ The service runs on the same machine as the run, or on another machine (see
 The service prepares each session until the person presses Ready. Each session declares stock components in its
 client stack:
 - `end_on_field` ends the run when a reply carries the Complete or the Give up of the person;
-- `latest_frame` requests one frame at a time and emits it on every tick until the next reply arrives;
+- `hold_latest_commands` emits the latest operator commands on every tick until the next reply replaces them;
 - `change_ee_frame` states the grip point `gripper` as the frame of the pose and of the target of each arm;
 - `observation_codec` sends the task, the pose and the grip of each arm, and the camera images of the robot;
 - `absolute_position_action` decodes a pose and grip for one arm. A two-arm session uses two instances in parallel,

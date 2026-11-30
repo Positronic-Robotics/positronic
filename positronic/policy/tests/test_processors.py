@@ -67,8 +67,8 @@ from positronic.policy.processors import (
     DurationEstimate,
     DurationEstimateRun,
     EndOnField,
+    HoldLatestCommands,
     InferenceSchedule,
-    LatestFrame,
     Periodic,
     RequestTiming,
     RTCSchedule,
@@ -1112,11 +1112,11 @@ class SlowModel:
         self._pending = None
 
 
-def test_latest_frame_holds_and_replaces_the_whole_reply(execution, monkeypatch):
+def test_hold_latest_commands_replaces_the_whole_reply(execution, monkeypatch):
     runtime, clock = execution
     model = SlowModel(runtime)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(LatestFrame(fps=10), Mock())
+    run = runtime.start(HoldLatestCommands(fps=10), Mock())
 
     assert run.send({}).commands == {}
     model.answer_with([{MOTOR: 1, POSITION: 2}])
@@ -1139,11 +1139,11 @@ def test_latest_frame_holds_and_replaces_the_whole_reply(execution, monkeypatch)
     run.close()
 
 
-def test_latest_frame_polls_a_pending_reply_on_its_own_deadlines(execution, monkeypatch):
+def test_hold_latest_commands_polls_a_pending_reply_on_its_own_deadlines(execution, monkeypatch):
     runtime, clock = execution
     model = SlowModel(runtime)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(LatestFrame(fps=10), Mock())
+    run = runtime.start(HoldLatestCommands(fps=10), Mock())
 
     first = run.send({})
     assert first == Step({}, PERIOD_NS)
@@ -2712,7 +2712,7 @@ def test_wire_names_match_the_registered_components():
             latency_estimate=DelayEstimate.max(),
         ),
         'trajectory_player': TrajectoryPlayer(),
-        'latest_frame': LatestFrame(fps=10),
+        'hold_latest_commands': HoldLatestCommands(fps=10),
         'encode_images': EncodeImages([['camera']]),
         'encode_video': EncodeVideo([['camera']], bitrate=500_000, fps=30),
         'end_on_field': EndOnField(),
