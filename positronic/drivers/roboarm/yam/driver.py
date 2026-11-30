@@ -1106,12 +1106,13 @@ class _Arm(DriverRun[command.CommandType]):
         speed_rad_s: float,
     ) -> None:
         """Command the point at ``fraction`` of the joint line from ``start`` to ``target``, as far as ``speed_rad_s``
-        allows from the joints sent: where an obstacle held the arm back, it catches up at the speed of the ramp."""
+        allows from the joints sent: where an obstacle held the arm back, it catches up at the speed of the ramp. A late
+        tick catches up for ``_MAX_CATCH_UP_S`` at most, so that the clearance check sees a short step."""
         fraction = min(fraction, 1.0)
         point = (1 - fraction) * start + fraction * target
         sent = self._sent_joints
         if sent is not None:
-            elapsed = max(self.clock.now() - self._sent_at, 1 / _CONTROL_HZ)
+            elapsed = min(max(self.clock.now() - self._sent_at, 1 / _CONTROL_HZ), self._MAX_CATCH_UP_S)
             step, most = point - sent, speed_rad_s * elapsed * (1 + 1e-9)
             point = sent + step * min(1.0, most / max(float(np.max(np.abs(step))), 1e-12))
         self.command_target(point, grip, receipt)

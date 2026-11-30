@@ -1713,6 +1713,21 @@ def test_a_blocking_move_held_back_by_the_table_catches_up_at_the_speed_of_its_r
     rig.loop.close()
 
 
+def test_a_blocking_move_that_wakes_late_steps_no_farther_than_its_speed_over_the_catch_up_time(world):
+    rig = Rig(park_after_idle_s=600.0, stream=CLEAR)
+    rig.ready()
+    answer = _sync_caller(world, rig)(command.JointPosition(RAISED + [0.6, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    rig.tick(0.1)
+    sent = len(rig.vendor.targets)
+    rig.clock.advance(0.3)  # the loop stalls for thirty ticks in the middle of the move
+    rig.tick()
+    asked = _asked(rig)[sent - 1 :]
+    most = yam.MOVE_SETTLE.max_speed_rad_s * yam._Arm._MAX_CATCH_UP_S
+    assert np.max(np.abs(np.diff(asked, axis=0))) <= most * (1 + 1e-6)
+    _until_answered(rig, answer)
+    rig.loop.close()
+
+
 def test_a_turn_that_a_wall_stops_folds_the_arm_and_reaches_the_target_behind_it(caplog):
     rig = Rig(park_after_idle_s=60.0, stream=dataclasses.replace(CLEAR, max_joint_accel_rad_s2=12.0))
     rig.ready()
