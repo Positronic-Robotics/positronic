@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - main
+      - slate/diag-base-595
 
 # A new push to a pull request cancels the run of the push before it. A group on the ref would also cancel a queued run
 # on main, so each run on main has a group of its own.
