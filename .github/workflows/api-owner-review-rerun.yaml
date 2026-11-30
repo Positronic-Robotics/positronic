@@ -22,8 +22,8 @@ jobs:
       # The token of a pull request from a fork cannot start a run. There, run the check again from the Checks tab.
       - name: Run the check again for the head commit
         run: |
-          run_id=$(gh run list --workflow api-owner-review.yaml --event pull_request_target --commit "$HEAD_SHA" \
-            --limit 1 --json databaseId --jq '.[0].databaseId')
+          run_id=$(gh api "repos/$GH_REPO/actions/runs?event=pull_request_target&head_sha=$HEAD_SHA" --jq \
+            '[.workflow_runs[] | select(.path == ".github/workflows/api-owner-review.yaml")][0].id // empty')
           if [ -z "$run_id" ]; then
             echo "No API owner review run for $HEAD_SHA"
             exit 0
