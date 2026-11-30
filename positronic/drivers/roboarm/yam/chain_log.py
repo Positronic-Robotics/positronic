@@ -460,13 +460,13 @@ class _Snapshots:
             error_frames = self._error_frames.count
             snapshot = _Snapshot(event, at, tx_packets, error_frames, ticks, ages, list(self._statuses))
             self._logged_ticks = self._ticks
-            self._reporter.submit(functools.partial(_log_snapshot, self._loop, snapshot))
+            self._reporter.submit(functools.partial(_log_snapshot, self._loop, snapshot), at=at)
+            self._reporter.submit(functools.partial(_log_tx_packets_after, self._loop, snapshot), at=at + _TX_RECHECK_S)
         except Exception:
             self._fail()
 
 
 def _log_snapshot(loop: _CanLoop, snapshot: _Snapshot) -> None:
-    """Log ``snapshot`` of ``loop``, then the TX packet count ``_TX_RECHECK_S`` after its event."""
     ticks = [(before, row) for before, row in snapshot.ticks if before >= -_RING_S]
     lines = [
         f'CAN chain {loop.channel}, snapshot at {snapshot.event}: tx_packets {snapshot.tx_packets}, '
@@ -481,11 +481,12 @@ def _log_snapshot(loop: _CanLoop, snapshot: _Snapshot) -> None:
         lines.append('  t_ms | per motor: q q_cmd dq tau tau_cmd, in rad, rad/s and Nm, in the joint frame')
     else:
         lines.append('  no tick since the snapshot before')
-    for before, row in ticks:
-        lines.append(_tick_text(before, row, offset, direction))
-        time.sleep(0)  # lets the control loops take the GIL between rows
+    lines.extend(_tick_text(before, row, offset, direction) for before, row in ticks)
     logger.warning('\n'.join(lines))
-    time.sleep(max(0.0, snapshot.at + _TX_RECHECK_S - time.monotonic()))
+
+
+def _log_tx_packets_after(loop: _CanLoop, snapshot: _Snapshot) -> None:
+    """Log the TX packet count of ``loop`` now, beside its count at the event of ``snapshot``."""
     later = _tx_packets(_tx_packets_path(loop.channel))
     change = '' if snapshot.tx_packets is None or later is None else f' ({later - snapshot.tx_packets:+d})'
     logger.warning(
