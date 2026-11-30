@@ -355,7 +355,7 @@ mapping `positronic.drivers.roboarm.command.to_wire` produces — `{"type": "car
 
 The [lightweight model server](../model_server/README.md) speaks protocol v3, and the client does not type a
 mapping that it answers. The client stack that the session declares turns the model's output into commands.
-This session answers joint targets, and the stack passes the observation through to the model:
+This session reads joint positions and answers with joint targets.
 
 ```python
 from positronic_model_server.spec import component, parallel, sequence
@@ -365,15 +365,13 @@ description = sequence(
     component("inference_schedule", fps=15.0, request_timing={"reference": "before_end"},
               merge={"start": "after_previous", "horizon_sec": None}, latency_estimate=0.0),
     parallel(
-        component("rename_observation_fields", mapping={}),
+        component("select_observation_fields", mapping={"joints": "robot_state.q"}),
         component("joint_position_action", joints_key="robot_command", grip_key="target_grip"),
     ),
 )
 # Session.infer returns [{"robot_command": [7 joint positions], "target_grip": grip}, ...]
 ```
 
-The [Codecs Guide](../positronic/policy/codecs/README.md) lists the other action codecs, such as
-`bimanual_joints_action` for two arms.
 
 The client refuses a mapping at `robot_command` with a `PolicyCommandError`.
 

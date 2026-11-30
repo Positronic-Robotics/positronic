@@ -4,7 +4,7 @@ from typing import cast
 import numpy as np
 import pytest
 from positronic_model_server import serialization
-from positronic_model_server.spec import ARGS, component
+from positronic_model_server.spec import ARGS, NAME, component
 
 import positronic.drivers.roboarm.command as cmd_module
 from pimm.time import EMITTED_WORLD, RECEIVED_WORLD
@@ -21,8 +21,6 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import Step
 from positronic.policy.codecs import (
     ACTION,
-    BimanualCartesianAction,
-    BimanualJointsAction,
     CartesianDeltaAction,
     ChangeEEFrame,
     Codec,
@@ -43,6 +41,12 @@ from positronic.policy.codecs.action import (
 from positronic.policy.spec import from_spec
 
 
+def legacy_action(name, **args) -> Codec:
+    codec = from_spec(component(name, **args))
+    assert isinstance(codec, Codec)
+    return codec
+
+
 @pytest.mark.parametrize(
     'codec',
     [
@@ -50,8 +54,8 @@ from positronic.policy.spec import from_spec
         CartesianDeltaAction(),
         AbsolutePositionAction('pose', 'grip'),
         AbsoluteJointsAction('joints', 'grip'),
-        BimanualJointsAction(),
-        BimanualCartesianAction(),
+        legacy_action('bimanual_joints_action'),
+        legacy_action('bimanual_cartesian_action'),
         JointDeltaAction(),
     ],
 )
@@ -109,8 +113,8 @@ def test_joint_command_encoding_distinguishes_empty_absent_and_malformed_input()
     'build',
     [
         lambda path: JointPositionAction('joints', 'grip', commands_path=path),
-        lambda path: BimanualJointsAction(commands_path=path),
-        lambda path: BimanualCartesianAction(commands_path=path),
+        lambda path: legacy_action('bimanual_joints_action', commands_path=path),
+        lambda path: legacy_action('bimanual_cartesian_action', commands_path=path),
         lambda path: FlipGrip(commands_path=path),
         lambda path: ChangeEEFrame(EEFrame(site=GRIPPER_SITE), commands_path=path),
         lambda path: AbsoluteJointsAction('joints', 'grip', commands_path=path),
@@ -497,10 +501,58 @@ def test_absolute_joints_action_encode_decode():
     assert np.isclose(target_grip, g[0])
 
 
+@pytest.mark.parametrize('action', [AbsolutePositionAction, AbsoluteJointsAction])
+def test_channel_suffix_names_the_action_command_and_grip(action):
+    description = action(channel_suffix='hand.index').to_spec()
+    assert description[ARGS]['channel_suffix'] == 'hand.index'
+    codec = from_spec(description)
+    assert isinstance(codec, Codec)
+    commands = codec.decode({'action.hand.index': np.array([1, 2, 3, 1, 0, 0, 0, 0.5])})
+    assert commands.keys() == {'robot_command.hand.index', 'target_grip.hand.index'}
+
+
+@pytest.mark.parametrize('action', [AbsolutePositionAction, AbsoluteJointsAction])
+@pytest.mark.parametrize('nested', [False, True])
+def test_named_arm_fields_are_independent_in_commands_and_the_rtc_prefix(action, nested):
+    left_arm, right_arm = (action(channel_suffix=arm, commands_path=RTC_PREFIX_PATH) for arm in obs_keys.BIMANUAL_ARMS)
+    if nested:
+        left_arm = SelectObservationFields({}) & (PackFields() | left_arm)
+    codec = left_arm & right_arm
+    codec = from_spec(codec.to_spec())
+    assert isinstance(codec, Codec)
+    left, right = (obs_keys.arm_channel(ACTION, arm) for arm in obs_keys.BIMANUAL_ARMS)
+    vector = np.array([1, 2, 3, 1, 0, 0, 0, 0.5], dtype=np.float32)
+    predictions = [{left: vector}, {right: vector}, {left: vector, right: vector}, {}]
+    commands = codec.decode(predictions)
+    assert set(commands[0]) == {LEFT_COMMAND, LEFT_GRIP}
+    assert set(commands[1]) == {RIGHT_COMMAND, RIGHT_GRIP}
+    prefix = {policy_keys.RTC.PREFIX_ACTIONS: commands}
+    encoded_prefix = codec.encode({policy_keys.RTC.ACTION_PREFIX: prefix})[policy_keys.RTC.ACTION_PREFIX]
+    for expected, encoded in zip(predictions, encoded_prefix[policy_keys.RTC.PREFIX_ACTIONS], strict=True):
+        assert encoded.keys() == expected.keys()
+        for key in expected:
+            np.testing.assert_allclose(encoded[key], expected[key])
+
+
+def test_named_joint_actions_train_on_each_arms_recorded_target():
+    times = [1000]
+    episode = EpisodeContainer({
+        LEFT_COMMAND + obs_keys.JOINT_TARGETS_SUFFIX: DummySignal(times, [np.array([1, 2])]),
+        RIGHT_COMMAND + obs_keys.JOINT_TARGETS_SUFFIX: DummySignal(times, [np.array([3, 4])]),
+        LEFT_GRIP: DummySignal(times, [0.25]),
+        RIGHT_GRIP: DummySignal(times, [0.75]),
+    })
+    left, right = (AbsoluteJointsAction(channel_suffix=arm, num_joints=2) for arm in obs_keys.BIMANUAL_ARMS)
+    encoded = (left & right).training_encoder(episode)
+    for arm, expected in zip(obs_keys.BIMANUAL_ARMS, ([1, 2, 0.25], [3, 4, 0.75]), strict=True):
+        action = list(encoded[obs_keys.arm_channel(ACTION, arm)])[0][0]
+        np.testing.assert_array_equal(action, np.array(expected, dtype=np.float32), strict=True)
+
+
 def test_bimanual_joints_action_splits_into_per_arm_joint_commands_and_grip_targets():
     vector = np.concatenate([np.arange(6), [1.0], np.arange(6, 12), [0.25]]).astype(np.float32)
 
-    decoded = BimanualJointsAction().decode({ACTION: vector})
+    decoded = legacy_action('bimanual_joints_action').decode({ACTION: vector})
 
     left, right = (
         decoded[obs_keys.arm_channel(obs_keys.ROBOT_COMMAND, obs_keys.LEFT_ARM)],
@@ -515,7 +567,7 @@ def test_bimanual_joints_action_splits_into_per_arm_joint_commands_and_grip_targ
 
 def test_bimanual_joints_action_of_the_wrong_width_is_refused():
     with pytest.raises(ValueError, match='14-D'):
-        BimanualJointsAction().decode({ACTION: np.zeros(8, dtype=np.float32)})
+        legacy_action('bimanual_joints_action').decode({ACTION: np.zeros(8, dtype=np.float32)})
 
 
 LEFT_COMMAND, RIGHT_COMMAND = (obs_keys.arm_channel(obs_keys.ROBOT_COMMAND, arm) for arm in obs_keys.BIMANUAL_ARMS)
@@ -534,12 +586,13 @@ def two_arm_command(left, left_grip, right, right_grip):
 
 @pytest.mark.parametrize('commands_path', [None, RTC_PREFIX_PATH])
 def test_bimanual_joints_action_restores_from_its_wire_spec(commands_path):
-    description = json.loads(json.dumps(BimanualJointsAction(num_joints=2, commands_path=commands_path).to_spec()))
+    description = component('bimanual_joints_action', num_joints=2, commands_path=commands_path)
 
     restored = from_spec(description)
 
-    assert isinstance(restored, BimanualJointsAction)
-    assert restored.to_spec() == description
+    assert isinstance(restored, Codec)
+    assert restored.to_spec()[NAME] == description[NAME]
+    assert from_spec(restored.to_spec()).to_spec() == restored.to_spec()
     decoded = restored.decode({ACTION: np.array([1, 2, 0.5, 3, 4, 0.0], dtype=np.float32)})
     np.testing.assert_array_equal(decoded[RIGHT_COMMAND].positions, [3, 4])
 
@@ -555,7 +608,7 @@ TWO_ARM_POSE_ACTION = np.concatenate([
 
 
 def test_bimanual_cartesian_action_splits_into_per_arm_pose_commands_and_grip_targets():
-    decoded = BimanualCartesianAction().decode({ACTION: TWO_ARM_POSE_ACTION})
+    decoded = legacy_action('bimanual_cartesian_action').decode({ACTION: TWO_ARM_POSE_ACTION})
 
     for channel, pose in ((LEFT_COMMAND, LEFT_POSE), (RIGHT_COMMAND, RIGHT_POSE)):
         assert isinstance(decoded[channel], cmd_module.CartesianPosition)
@@ -567,32 +620,33 @@ def test_bimanual_cartesian_action_splits_into_per_arm_pose_commands_and_grip_ta
 
 def test_bimanual_cartesian_action_of_the_wrong_width_is_refused():
     with pytest.raises(ValueError, match='16-D'):
-        BimanualCartesianAction().decode({ACTION: np.zeros(8, dtype=np.float32)})
+        legacy_action('bimanual_cartesian_action').decode({ACTION: np.zeros(8, dtype=np.float32)})
 
 
 @pytest.mark.parametrize('commands_path', [None, RTC_PREFIX_PATH])
 def test_bimanual_cartesian_action_restores_from_its_wire_spec_and_encodes_what_it_decodes(commands_path):
-    description = json.loads(json.dumps(BimanualCartesianAction(commands_path=commands_path).to_spec()))
+    description = component('bimanual_cartesian_action', commands_path=commands_path)
 
     restored = from_spec(description)
 
-    assert isinstance(restored, BimanualCartesianAction)
-    assert restored.to_spec() == description
+    assert isinstance(restored, Codec)
+    assert restored.to_spec()[NAME] == description[NAME]
+    assert from_spec(restored.to_spec()).to_spec() == restored.to_spec()
     decoded = restored.decode({ACTION: TWO_ARM_POSE_ACTION})
-    encoded = BimanualCartesianAction(commands_path=('plan',)).encode({'plan': [decoded]})
+    encoded = legacy_action('bimanual_cartesian_action', commands_path=('plan',)).encode({'plan': [decoded]})
     np.testing.assert_allclose(encoded['plan'][0][ACTION], TWO_ARM_POSE_ACTION, atol=1e-6)
 
 
 def test_bimanual_cartesian_action_refuses_to_encode_a_joint_target():
     commands = [two_arm_command([1, 2], 0.0, [3, 4], 1.0)]
     with pytest.raises(ValueError, match='absolute Cartesian targets'):
-        BimanualCartesianAction(commands_path=('plan',)).encode({'plan': commands})
+        legacy_action('bimanual_cartesian_action', commands_path=('plan',)).encode({'plan': commands})
 
 
 def test_a_declared_two_arm_stack_decodes_a_chunk_into_commands_for_each_arm():
     stack = (
         FlipGrip(arms=obs_keys.BIMANUAL_ARMS)
-        | BimanualJointsAction()
+        | legacy_action('bimanual_joints_action')
         | SplitActionChunk()
         | PackFields(decode_layout={ACTION: ['actions']})
     )
@@ -612,7 +666,7 @@ def test_a_declared_two_arm_stack_decodes_a_chunk_into_commands_for_each_arm():
 
 
 def test_bimanual_joints_action_encodes_the_executed_commands_as_model_actions():
-    codec = BimanualJointsAction(num_joints=2, commands_path=RTC_PREFIX_PATH)
+    codec = legacy_action('bimanual_joints_action', num_joints=2, commands_path=RTC_PREFIX_PATH)
     commands = [two_arm_command([1, 2], 0.25, [3, 4], 1.0), two_arm_command([5, 6], 0.0, [7, 8], 0.5)]
     prefix = {policy_keys.RTC.PREFIX_ACTIONS: commands, policy_keys.RTC.CHUNK_OFFSET_SEC: 0.2}
 
@@ -647,7 +701,7 @@ def test_bimanual_joints_action_encodes_the_executed_commands_as_model_actions()
         ),
         (
             FlipGrip(arms=obs_keys.BIMANUAL_ARMS, commands_path=RTC_PREFIX_PATH)
-            | BimanualJointsAction(num_joints=2, commands_path=RTC_PREFIX_PATH),
+            | legacy_action('bimanual_joints_action', num_joints=2, commands_path=RTC_PREFIX_PATH),
             [
                 {ACTION: np.array([1, 2, 0.8, 3, 4, 0.1], dtype=np.float32)},
                 {ACTION: np.array([5, 6, 0.0, 7, 8, 1.0], dtype=np.float32)},
@@ -671,8 +725,8 @@ def test_a_flip_grip_stack_sends_the_rtc_prefix_back_as_the_model_predicted_it(s
 
 
 def test_bimanual_command_encoding_distinguishes_empty_absent_and_malformed_input():
-    codec = BimanualJointsAction(num_joints=2, commands_path=('plan', 'commands'))
-    assert BimanualJointsAction().encode({'plan': {'commands': []}}) == {}
+    codec = legacy_action('bimanual_joints_action', num_joints=2, commands_path=['plan', 'commands'])
+    assert legacy_action('bimanual_joints_action').encode({'plan': {'commands': []}}) == {}
     assert codec.encode({}) == {}
     assert codec.encode({'plan': {'commands': []}}) == {'plan': {'commands': []}}
     with pytest.raises(KeyError):

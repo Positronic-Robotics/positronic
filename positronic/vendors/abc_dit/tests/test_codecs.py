@@ -218,7 +218,10 @@ def test_a_task_the_checkpoint_did_not_train_on_is_refused():
 def test_an_action_decodes_left_arm_first_into_joint_commands_and_positronic_grips():
     vector = np.concatenate([np.arange(6), [1.0], np.arange(6, 12), [0.25]]).astype(np.float32)
 
-    decoded = codecs.multitask_200k.instantiate().decode({ACTION: vector})
+    decoded = codecs.multitask_200k.instantiate().decode({
+        keys.arm_channel(ACTION, keys.LEFT_ARM): vector[:7],
+        keys.arm_channel(ACTION, keys.RIGHT_ARM): vector[7:],
+    })
 
     left, right = (
         decoded[keys.arm_channel(keys.ROBOT_COMMAND, keys.LEFT_ARM)],

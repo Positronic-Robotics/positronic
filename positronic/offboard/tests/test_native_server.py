@@ -484,7 +484,7 @@ def test_a_v3_joint_list_that_the_declared_stack_decodes_reaches_the_caller_as_a
     description = spec.sequence(
         spec.component('chunked_schedule', version=version, fps=20),
         spec.parallel(
-            spec.component('rename_observation_fields', mapping={}),
+            spec.component('select_observation_fields', mapping={}),
             spec.component('joint_position_action', joints_key=obs_keys.ROBOT_COMMAND, grip_key=obs_keys.TARGET_GRIP),
         ),
     )
@@ -492,6 +492,20 @@ def test_a_v3_joint_list_that_the_declared_stack_decodes_reaches_the_caller_as_a
         step = first_step(*endpoint)
     assert step is not None
     assert isinstance(step.commands[obs_keys.ROBOT_COMMAND], command.JointPosition)
+
+
+def test_parallel_raw_and_decoded_joint_targets_conflict(serving):
+    answer = [{obs_keys.ROBOT_COMMAND: JOINT_TARGET, obs_keys.TARGET_GRIP: 0.0}]
+    description = spec.sequence(
+        spec.component('chunked_schedule', version=2, fps=20),
+        spec.parallel(
+            spec.component('rename_observation_fields', mapping={}),
+            spec.component('joint_position_action', joints_key=obs_keys.ROBOT_COMMAND, grip_key=obs_keys.TARGET_GRIP),
+        ),
+    )
+    with serving(answering(answer, description)) as endpoint:
+        with pytest.raises(PolicyCommandError, match=obs_keys.ROBOT_COMMAND):
+            first_step(*endpoint)
 
 
 @pytest.mark.parametrize('version', [None, 1, spec.LATEST, 'current'])

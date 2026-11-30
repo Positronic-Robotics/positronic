@@ -13,7 +13,7 @@ from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
-from positronic.policy.codecs import ACTION, LEROBOT_FEATURES, BimanualJointsAction
+from positronic.policy.codecs import LEROBOT_FEATURES
 from positronic.policy.codecs.observation import (
     ChangesOnly,
     PackFields,
@@ -516,9 +516,3 @@ def test_bimanual_joints_state_packs_the_left_arm_first_with_grips():
 
     assert state.dtype == np.float32
     np.testing.assert_array_equal(state, np.concatenate([np.arange(6), [0.0], np.arange(6, 12), [0.75]]))
-    # The action codec reads the same layout, so a state fed back as an action commands the observed pose.
-    decoded = BimanualJointsAction().decode({ACTION: state})
-    np.testing.assert_array_equal(
-        decoded[obs_keys.arm_channel(obs_keys.ROBOT_COMMAND, obs_keys.RIGHT_ARM)].positions, np.arange(6, 12)
-    )
-    assert decoded[obs_keys.arm_channel(obs_keys.TARGET_GRIP, obs_keys.RIGHT_ARM)] == pytest.approx(0.75)

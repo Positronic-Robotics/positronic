@@ -7,7 +7,8 @@ import numpy as np
 
 from positronic import keys
 from positronic.cfg import codecs
-from positronic.policy.codecs import BimanualJointsAction, Codec, FlipGrip, bimanual_joints_state
+from positronic.drivers.roboarm.models import YAM_JOINTS
+from positronic.policy.codecs import Codec, FlipGrip
 from positronic.utils import check_rgb_frame
 from positronic.vendors import molmoact2
 
@@ -21,9 +22,8 @@ def _image(key: str, inputs: dict[str, Any]) -> np.ndarray:
 class MolmoAct2ObservationCodec(Codec):
     """Encodes positronic observations into MolmoAct2 ``predict_action`` inputs.
 
-    Emits the ordered camera list ``[exterior_1, exterior_2, wrist]`` (uint8 HWC RGB), the raw
-    8-D state ``[joint_positions(7), grip(1)]``, and the bare language task. MolmoAct2 normalizes
-    the state and resizes the images itself.
+    Emits three ordered RGB images, the concatenated state fields and the language task.
+    MolmoAct2 normalizes the state and resizes the images itself.
     """
 
     def __init__(
@@ -33,17 +33,17 @@ class MolmoAct2ObservationCodec(Codec):
         exterior_camera_2: str | None = None,
         joint_key: str = keys.JOINTS,
         grip_key: str = keys.GRIP,
+        state_keys: tuple[str, ...] | None = None,
     ):
         self._cameras = (exterior_camera_1, exterior_camera_2 or exterior_camera_1, wrist_camera)
-        self._joint_key = joint_key
-        self._grip_key = grip_key
+        self._state_keys = state_keys or (joint_key, grip_key)
 
     def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
-        joints = np.asarray(inputs[self._joint_key], dtype=np.float32).reshape(-1)
-        grip = np.asarray(inputs[self._grip_key], dtype=np.float32).reshape(-1)
         return {
             molmoact2.IMAGES: [_image(k, inputs) for k in self._cameras],
-            molmoact2.STATE: np.concatenate([joints, grip]).astype(np.float32),
+            molmoact2.STATE: np.concatenate([
+                np.asarray(inputs[key], dtype=np.float32).reshape(-1) for key in self._state_keys
+            ]),
             molmoact2.TASK: inputs.get(keys.TASK, ''),
         }
 
@@ -65,34 +65,25 @@ droid = codecs.compose.override(
 droid_3cam = droid.override(**{'obs.exterior_camera_2': keys.EXTERIOR_IMAGE_2})
 
 
-class MolmoAct2BimanualObservationCodec(Codec):
-    """Encodes a bimanual YAM observation into MolmoAct2 ``predict_action`` inputs.
-
-    Cameras go in the order ``[top, left, right]``. The state is 14-D: per arm, 6 joints then the grip, left arm
-    first. ``FlipGrip`` turns the grip into the gripper width the checkpoint reads.
-    """
-
-    def __init__(
-        self,
-        top_camera: str = keys.EXTERIOR_IMAGE,
-        left_camera: str = keys.WRIST_LEFT_IMAGE,
-        right_camera: str = keys.WRIST_RIGHT_IMAGE,
-    ):
-        self._cameras = (top_camera, left_camera, right_camera)
-
-    def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
-        return {
-            molmoact2.IMAGES: [_image(k, inputs) for k in self._cameras],
-            molmoact2.STATE: bimanual_joints_state(inputs),
-            molmoact2.TASK: inputs.get(keys.TASK, ''),
-        }
-
-
 # The upstream YAM example records and runs at 30 Hz.
 @cfn.config(training_fps=30.0)
 def yam_bimanual(training_fps: float):
     """The bimanual YAM codec, with each arm's grip in the i2rt gripper width (1 = open) the checkpoint speaks."""
     pair = codecs.compose(
-        obs=MolmoAct2BimanualObservationCodec(), action=BimanualJointsAction(), training_fps=training_fps
+        obs=MolmoAct2ObservationCodec(
+            exterior_camera_1=keys.EXTERIOR_IMAGE,
+            exterior_camera_2=keys.WRIST_LEFT_IMAGE,
+            wrist_camera=keys.WRIST_RIGHT_IMAGE,
+            state_keys=tuple(
+                field
+                for arm in keys.BIMANUAL_ARMS
+                for field in (
+                    keys.arm_channel(keys.ROBOT_STATE, arm) + keys.JOINTS_SUFFIX,
+                    keys.arm_channel(keys.GRIP, arm),
+                )
+            ),
+        ),
+        action=codecs.joint_actions_for_arms(keys.BIMANUAL_ARMS, YAM_JOINTS),
+        training_fps=training_fps,
     )
     return FlipGrip(arms=keys.BIMANUAL_ARMS) | pair

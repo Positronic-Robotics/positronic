@@ -23,8 +23,6 @@ from positronic.policy.codecs import (
 from positronic.policy.codecs.action import (
     AbsoluteJointsAction,
     AbsolutePositionAction,
-    BimanualCartesianAction,
-    BimanualJointsAction,
     CartesianDeltaAction,
     JointDeltaAction,
     JointPositionAction,
@@ -40,10 +38,14 @@ from positronic.policy.codecs.observation import (
     StateObservationCodec,
 )
 from positronic.policy.compatibility import (
+    BIMANUAL_CARTESIAN_ACTION,
+    BIMANUAL_JOINTS_ACTION,
     CHUNKED_SCHEDULE,
     ObservationCodecV1,
     PauseOnUnavailable,
     RTCScheduleV1,
+    bimanual_cartesian_action_v1,
+    bimanual_joints_action_v1,
     chunked_schedule_v2,
     chunked_schedule_v3,
     pack_observation_fields_v1,
@@ -84,8 +86,6 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
         AbsolutePositionAction,
         CartesianDeltaAction,
         AbsoluteJointsAction,
-        BimanualJointsAction,
-        BimanualCartesianAction,
         JointDeltaAction,
         JointPositionAction,
         SetControlMode,
@@ -95,6 +95,8 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
 
 
 COMPONENTS.update({
+    BIMANUAL_CARTESIAN_ACTION: {1: Version(bimanual_cartesian_action_v1)},
+    BIMANUAL_JOINTS_ACTION: {1: Version(bimanual_joints_action_v1)},
     PauseOnUnavailable.WIRE_NAME: {PauseOnUnavailable.WIRE_VERSION: Version(PauseOnUnavailable.from_spec_args)},
     'pack_observation_fields': {1: Version(pack_observation_fields_v1)},
     'unpack_action_chunk': {1: Version(unpack_action_chunk_v1)},
