@@ -72,12 +72,12 @@ DROP_SHIFT = 0.02
 GRASP_HEIGHT = 0.005  # m, the height of the grip point above the grasp point when the grip closes
 CARRY_CLEAR = 0.07  # m, the height of the grip point above the bowl rim while it carries the banana
 RELEASE_CLEAR = 0.035  # m, the height of the grip point above the bowl rim when it lets go
-# The tilt of the approach axis away from the mount, for a goal past the reach of the arm: the tilt per m past it, and
-# the largest tilt.
+# The default tilt of the approach axis away from the mount, for a goal past the reach of the arm: the tilt per m past
+# it, and the largest tilt.
 TILT_PER_M = np.radians(60.0) / 0.16
 MAX_TILT = np.radians(60.0)
 HOLD_M = 0.1  # the largest distance from the grip point of the origin of a banana in the grip
-HELD_GRIP = (0.3, 0.9)  # the observed grip of a grip that closes on the banana and stops before its end
+HELD_GRIP = (0.3, 0.9)  # the default observed grip of a grip that closes on the banana and stops before its end
 CLEAR_M = 0.12  # m, the least distance in y of the grip point of an arm out of the way from the banana
 # The poses of the banana and the bowl in the scene file of ``BananaInBowlTask``, from the env origin: the position, and
 # the rotation as a quaternion wxyz.
@@ -99,7 +99,8 @@ class Phase(Enum):
 
 @dataclass(frozen=True)
 class ReachStatics(ArmStatics):
-    """The statics of an arm that say where its grip point can point straight down."""
+    """The statics of an arm that say where its grip point can point straight down, how it tilts past that, and the
+    observed grip that holds the banana."""
 
     reach: float  # m, the distance in the horizontal plane from the mount up to which the grip point can point down
     # The yaw of the grip point, measured from the direction from the mount to it, at which the wrist is in the middle
@@ -109,6 +110,9 @@ class ReachStatics(ArmStatics):
     # m, the margin of ``Grasp``, and how far past the carry height ``LIFT`` goes, so that an arm that sags gets to it.
     # An arm in ``CARRY`` that sags by more than this goes back to ``LIFT``.
     rise_margin: float = 0.03
+    tilt_per_m: float = TILT_PER_M  # rad/m, the tilt per m past ``reach``
+    max_tilt: float = MAX_TILT  # rad, the largest tilt
+    held_grip: tuple[float, float] = HELD_GRIP  # the range of the observed grip of a grip that holds the banana
 
     def __post_init__(self):
         # Above pi / 2, one of two grasp yaws pi apart is in the range. At pi, the wrist has no limit.
@@ -181,7 +185,7 @@ class BananaInBowl:
         """The rotation of a grip point at ``goal`` with the yaw ``turn`` from the heading of ``goal``, tilted away
         from the mount past the reach."""
         away = np.linalg.norm(goal[:2] - self._statics.mount[:2])
-        tilt = float(np.clip((away - self._statics.reach) * TILT_PER_M, 0.0, MAX_TILT))
+        tilt = float(np.clip((away - self._statics.reach) * self._statics.tilt_per_m, 0.0, self._statics.max_tilt))
         return (
             geom.Rotation.from_euler([0.0, 0.0, self._heading(goal)])
             * geom.Rotation.from_euler([0.0, -tilt, 0.0])
@@ -216,7 +220,7 @@ class BananaInBowl:
         now_ns: int,
     ) -> GraspPhase | Phase:
         statics, tuning = self._statics, self._statics.command
-        if holds(pose, grip, banana[:3], contact, HOLD_M, HELD_GRIP):
+        if holds(pose, grip, banana[:3], contact, HOLD_M, statics.held_grip):
             release_z = bowl[2] + BOWL_HALF_HEIGHT + RELEASE_CLEAR
             if np.linalg.norm(banana[:2] - bowl[:2]) <= DROP_M:
                 # An arm that stays still above the release height cannot get lower, most often as the banana touches
@@ -326,7 +330,7 @@ class _Script:
     def _pick_arm(self, obs: Obs, truth: Mapping[str, Any]) -> str:
         banana, contact = object_pose(truth, BANANA), touched(truth, BANANA)
         for arm in self._arms:
-            if holds(self._grip_pose(obs, arm), grip(obs, arm), banana[:3], contact, HOLD_M, HELD_GRIP):
+            if holds(self._grip_pose(obs, arm), grip(obs, arm), banana[:3], contact, HOLD_M, self._arms[arm].held_grip):
                 return arm
         return min(self._arms, key=lambda arm: float(np.linalg.norm(self._arms[arm].mount[:2] - banana[:2])))
 
@@ -382,12 +386,15 @@ class BananaInBowlExpert(ScriptedExpert):
         wrist_turn: float,
         park: np.ndarray,
         rise_margin: float = 0.03,
+        tilt_per_m: float = TILT_PER_M,
+        max_tilt: float = MAX_TILT,
+        held_grip: tuple[float, float] = HELD_GRIP,
         command: CommandTuning = COMMAND_TUNING,
         path: PathTuning = PATH_TUNING,
     ) -> Self:
         """The expert of the two-arm YAM of the RoboLab env server (``yam_spec``), with the path tuning ``path``. Each
-        arm has the statics ``grip_point``, ``park``, ``reach``, ``rest_yaw``, ``wrist_turn``, ``rise_margin`` and
-        ``command`` of ``ReachStatics``."""
+        arm has the statics ``grip_point``, ``park``, ``reach``, ``rest_yaw``, ``wrist_turn``, ``rise_margin``,
+        ``tilt_per_m``, ``max_tilt``, ``held_grip`` and ``command`` of ``ReachStatics``."""
         arms = {
             side: ReachStatics(
                 grip_point,
@@ -397,6 +404,9 @@ class BananaInBowlExpert(ScriptedExpert):
                 rest_yaw=rest_yaw,
                 wrist_turn=wrist_turn,
                 rise_margin=rise_margin,
+                tilt_per_m=tilt_per_m,
+                max_tilt=max_tilt,
+                held_grip=held_grip,
                 command=command,
             )
             for side in keys.BIMANUAL_ARMS

@@ -65,7 +65,7 @@ CUBE = AddBox(
 TABLE_TOP = 0.3  # m, the height of the table top of ``franka_table.xml``
 LIFT_HEIGHT = 0.04  # m, how far the bottom of the cube must be above the table top for success
 HOLD_M = 0.03  # the largest distance from the grip point of the centre of a cube in the grip
-HELD_GRIP = (0.15, 0.9)  # the observed grip of a grip that closes on a cube and stops before its end
+HELD_GRIP = (0.15, 0.9)  # the default observed grip of a grip that closes on a cube and stops before its end
 # The frames of the poses that the expert reads and commands: the frames of the one-arm rig.
 FRAMES = frames(keys.ONE_ARM)
 
@@ -104,14 +104,22 @@ class LiftCube:
     the sim finds no solution there, most often for a joint at its limit. Then it takes the next rotation the other way.
 
     ``rise_margin`` is the margin of ``Grasp``. So that an arm that sags gets to the lift height, ``LIFT`` goes
-    ``lift_margin`` past ``LIFT_HEIGHT``.
+    ``lift_margin`` past ``LIFT_HEIGHT``. A grip holds the cube at an observed grip in the range ``held_grip``.
     """
 
     def __init__(
-        self, start: geom.Transform3D, now_ns: int, *, rise_margin: float, lift_margin: float, command: CommandTuning
+        self,
+        start: geom.Transform3D,
+        now_ns: int,
+        *,
+        rise_margin: float,
+        lift_margin: float,
+        held_grip: tuple[float, float],
+        command: CommandTuning,
     ):
         """``start`` is the pose of the grip point."""
         self._phase: GraspPhase | Phase | None = None
+        self._held_grip = held_grip
         self._grasp = Grasp(rise_margin, command)
         self._lift_z = TABLE_TOP + CUBE_HALF + LIFT_HEIGHT + lift_margin
         self._tuning = command
@@ -135,7 +143,7 @@ class LiftCube:
         point, so that a takeover starts there."""
         pose, grip_now = grip_pose(obs), grip(obs)
         cube, contact = object_pose(truth, CUBE_NAME), touched(truth, CUBE_NAME)
-        if holds(pose, grip_now, cube[:3], contact, HOLD_M, HELD_GRIP):
+        if holds(pose, grip_now, cube[:3], contact, HOLD_M, self._held_grip):
             phase: GraspPhase | Phase = Phase.LIFT
         else:
             phase = self._grasp.pick(self._phase, pose, grip_now, self._grasp_pose(cube), False, now_ns)
@@ -158,8 +166,9 @@ class LiftCube:
 
 class LiftCubeExpert(ScriptedExpert):
     """The scripted expert of ``lift_cube``, a teleoperator, which states the license ``license``. ``truth`` gets the
-    ``gt_state`` signal of the sim. ``rise_margin``, ``lift_margin`` and ``command`` tune the motion of the arm, as
-    ``LiftCube`` says. ``path`` says when the source that drives leaves the path of the expert."""
+    ``gt_state`` signal of the sim. ``rise_margin``, ``lift_margin`` and ``command`` tune the motion of the arm, and
+    ``held_grip`` the check of the hold, as ``LiftCube`` says. ``path`` says when the source that drives leaves the path
+    of the expert."""
 
     WIRE_NAME = 'mujoco_lift_cube_expert'
     OBJECT = CUBE_NAME
@@ -174,15 +183,22 @@ class LiftCubeExpert(ScriptedExpert):
         *,
         rise_margin: float = 0.03,
         lift_margin: float = 0.06,
+        held_grip: tuple[float, float] = HELD_GRIP,
         command: CommandTuning = COMMAND_TUNING,
         path: PathTuning = PATH_TUNING,
     ):
         super().__init__(license, truth, FRAMES, path)
         self._rise_margin = rise_margin
         self._lift_margin = lift_margin
+        self._held_grip = held_grip
         self._command = command
 
     def _script(self, obs: Obs, truth: Mapping[str, Any], now_ns: int) -> LiftCube:
         return LiftCube(
-            grip_pose(obs), now_ns, rise_margin=self._rise_margin, lift_margin=self._lift_margin, command=self._command
+            grip_pose(obs),
+            now_ns,
+            rise_margin=self._rise_margin,
+            lift_margin=self._lift_margin,
+            held_grip=self._held_grip,
+            command=self._command,
         )

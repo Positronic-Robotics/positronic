@@ -352,6 +352,15 @@ def test_a_grip_on_the_banana_lifts_it_then_carries_it_toward_the_bowl(task):
     assert _from_bowl(pose, high, lifted) == pytest.approx(expert.DROP_SHIFT)
 
 
+@pytest.mark.parametrize(('held_grip', 'lifts'), [((0.3, 0.9), False), ((0.2, 0.9), True)])
+def test_a_grip_on_the_banana_lifts_it_at_an_observed_grip_in_the_held_grip_of_its_statics(held_grip, lifts):
+    task = _Task(replace(_RIGHT_AT_ONCE, held_grip=held_grip))
+    pose, grip = task.send(_grasp(), grip=0.25, contact=True)
+    assert grip == (1.0 if lifts else 0.0)
+    lift_z = _CARRY_Z + _RIGHT_AT_ONCE.rise_margin
+    assert (pose.translation[2] == pytest.approx(lift_z)) == lifts
+
+
 def test_the_grip_carries_the_banana_with_the_yaw_from_the_heading_of_the_grasp(task):
     def from_heading(pose: geom.Transform3D) -> float:
         away = pose.translation[:2] - _ARMS[RIGHT].mount[:2]
@@ -471,6 +480,21 @@ def test_past_the_reach_of_the_arm_the_approach_axis_tilts_away_from_the_mount()
     tilted, away = approach(0.65)
     assert np.dot(tilted[:2], away) > 0.0 and tilted[2] < 0.0
     assert abs(tilted[0] * away[1] - tilted[1] * away[0]) < 1e-9
+
+
+@pytest.mark.parametrize(
+    ('tilt_per_m', 'max_tilt'),
+    [(np.radians(60.0) / 0.16, np.radians(60.0)), (np.radians(30.0) / 0.16, np.radians(60.0)), (5.0, np.radians(20.0))],
+)
+def test_past_the_reach_of_the_arm_the_approach_axis_tilts_by_the_tilt_per_m_of_its_statics_up_to_the_largest_tilt(
+    tilt_per_m, max_tilt
+):
+    statics = replace(_RIGHT_AT_ONCE, tilt_per_m=tilt_per_m, max_tilt=max_tilt)
+    banana = np.concatenate([statics.mount[:2] + [0.65, 0.0], _BANANA[2:]])
+    pose, _ = _Task(statics).send(_down_at([0.6, -0.2, 0.5]), banana=banana)
+    away = np.linalg.norm(expert.grasp_point(banana)[:2] - statics.mount[:2])
+    tilt = np.arccos(-pose.rotation(np.array([0.0, 0.0, 1.0]))[2])
+    assert tilt == pytest.approx(min((away - statics.reach) * tilt_per_m, max_tilt))
 
 
 def test_an_arm_that_stays_still_short_of_the_approach_pose_goes_down_from_where_it_is(task):

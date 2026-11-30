@@ -72,15 +72,32 @@ def lift_cube_loaders():
     ]
 
 
-@cfn.config(rise_margin=0.03, lift_margin=0.06, command=cfn.Config(CommandTuning), path=cfn.Config(PathTuning))
+@cfn.config(
+    rise_margin=0.03,
+    lift_margin=0.06,
+    held_grip=(0.15, 0.9),
+    command=cfn.Config(CommandTuning),
+    path=cfn.Config(PathTuning),
+)
 def lift_cube_expert(
-    license: str, rise_margin: float, lift_margin: float, command: CommandTuning, path: PathTuning
+    license: str,
+    rise_margin: float,
+    lift_margin: float,
+    held_grip: tuple[float, float],
+    command: CommandTuning,
+    path: PathTuning,
 ) -> MakeTeleoperator:
     """The scripted expert of ``lift_cube`` on the Franka of ``MujocoSim``, which states the license ``license``.
-    ``rise_margin``, ``lift_margin`` and ``command`` tune the motion of the arm, as ``LiftCube`` says. ``path`` says
-    when the source that drives leaves the path of the expert."""
+    ``rise_margin``, ``lift_margin`` and ``command`` tune the motion of the arm, and ``held_grip`` the check of the
+    hold, as ``LiftCube`` says. ``path`` says when the source that drives leaves the path of the expert."""
     return partial(
-        LiftCubeExpert, license, rise_margin=rise_margin, lift_margin=lift_margin, command=command, path=path
+        LiftCubeExpert,
+        license,
+        rise_margin=rise_margin,
+        lift_margin=lift_margin,
+        held_grip=held_grip,
+        command=command,
+        path=path,
     )
 
 
@@ -218,6 +235,9 @@ def banana_in_bowl(timeout_sec: float, first_seed: int, move_m: float, turn_deg:
     wrist_turn_deg=100.0,
     park=YAM_PARK,
     rise_margin=0.03,
+    tilt_per_m_deg=60.0 / 0.16,
+    max_tilt_deg=60.0,
+    held_grip=(0.3, 0.9),
     command=cfn.Config(CommandTuning),
     path=cfn.Config(PathTuning),
 )
@@ -229,13 +249,16 @@ def banana_in_bowl_expert(
     wrist_turn_deg: float,
     park: Sequence[float],
     rise_margin: float,
+    tilt_per_m_deg: float,
+    max_tilt_deg: float,
+    held_grip: tuple[float, float],
     command: CommandTuning,
     path: PathTuning,
 ) -> MakeTeleoperator:
     """The scripted expert of ``BananaInBowlTask`` on the YAM, which states the license ``license``. Each arm has the
     statics of ``ReachStatics``: ``grip_point`` (a position from ``GRIPPER_SITE``), ``reach``, ``park``,
-    ``rise_margin``, ``command``, and the rest yaw and the wrist turn in degrees. ``path`` says when the source that
-    drives leaves the path of the expert."""
+    ``rise_margin``, ``held_grip``, ``command``, and the rest yaw, the wrist turn, the tilt per m and the largest tilt
+    in degrees. ``path`` says when the source that drives leaves the path of the expert."""
     return partial(
         BananaInBowlExpert.for_yam,
         license,
@@ -245,6 +268,9 @@ def banana_in_bowl_expert(
         wrist_turn=math.radians(wrist_turn_deg),
         park=np.asarray(park, dtype=np.float64),
         rise_margin=rise_margin,
+        tilt_per_m=math.radians(tilt_per_m_deg),
+        max_tilt=math.radians(max_tilt_deg),
+        held_grip=held_grip,
         command=command,
         path=path,
     )

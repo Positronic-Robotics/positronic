@@ -1568,6 +1568,22 @@ def test_the_grip_holds_when_control_comes_on_and_follows_the_trigger_once_the_t
     connection.close()
 
 
+@pytest.mark.parametrize(('grip_catch', 'follows'), [(0.05, False), (0.35, True)])
+def test_the_grip_follows_the_trigger_once_the_trigger_is_within_the_grip_catch_of_the_service(
+    socket_path, connect, grip_catch, follows
+):
+    with TeleopService(
+        ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC, grip_catch=grip_catch
+    ) as service:
+        connection = _readied_connection(service, socket_path, connect)
+        connection.frame(MOVED_REQUEST)
+        _take(service, _buttons(a=1.0))
+        assert connection.frame(MOVED_REQUEST)[ACTION][-1] == 0.8
+        _take(service, _buttons(trigger=0.5))
+        assert connection.frame(MOVED_REQUEST)[ACTION][-1] == pytest.approx(0.5 if follows else 0.8)
+        connection.close()
+
+
 def test_control_that_goes_off_and_on_in_one_frame_holds_the_grip_until_the_trigger_comes_to_it_again(
     service, socket_path, connect
 ):
