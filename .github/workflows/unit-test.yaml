@@ -42,7 +42,8 @@ jobs:
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
         # A test that hangs fails and names itself, before the timeout-minutes of this job cancels the run.
-        run: uv run pytest --timeout=300
+        # At 240 s faulthandler dumps the stack of each thread, also when a hang blocks the pytest-timeout signal.
+        run: uv run pytest --timeout=300 -o faulthandler_timeout=240
 
   gstreamer:
     runs-on: ubuntu-latest

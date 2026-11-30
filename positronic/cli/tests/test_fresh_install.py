@@ -185,7 +185,8 @@ def platform_url() -> Iterator[str]:
 
 
 # A cold `uv run` creates the environment and installs every dependency, which can take minutes.
-UV_RUN_TIMEOUT_S = 1800
+# The wait and its mark stay under the 30-minute CI job limit, so a hung command fails and names itself.
+UV_RUN_TIMEOUT_S = 900
 
 
 def run_from_a_clean_environment(
