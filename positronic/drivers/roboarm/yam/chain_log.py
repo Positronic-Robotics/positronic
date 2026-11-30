@@ -153,7 +153,7 @@ class _Reporter:
     def submit(self, call: Callable[[], None], at: float | None = None) -> None:
         """Run ``call`` at the monotonic time ``at``, or now."""
         at = time.monotonic() if at is None else at
-        with self._lock:
+        with self._lock:  # a drain must see the time of each call before it; one max and one put that never blocks
             self._latest = max(self._latest, at)
             self._calls.put((at, call))
 
@@ -161,7 +161,7 @@ class _Reporter:
         """Wait until each call submitted before this one has run, for at most ``timeout`` seconds. The thread is a
         daemon, so a process that exits first loses the calls that are not due yet."""
         drained = threading.Event()
-        with self._lock:
+        with self._lock:  # no call may come between the read of the latest time and the put; one put that never blocks
             self._calls.put((self._latest, drained.set))  # the submit order puts it after the calls of the same time
         return drained.wait(timeout)
 
@@ -174,7 +174,13 @@ class _Reporter:
                 heapq.heappush(due, (at, next(order), call))
             except queue.Empty:
                 pass  # the first due call is due
-            while due and due[0][0] <= time.monotonic():
+            while True:
+                # A call submitted while a slow line ran can be due before the first call of the heap
+                while not self._calls.empty():
+                    at, call = self._calls.get_nowait()
+                    heapq.heappush(due, (at, next(order), call))
+                if not due or due[0][0] > time.monotonic():
+                    break
                 _, _, call = heapq.heappop(due)
                 # rules-allow: swallowed-error — one failed line must not stop the lines of every chain after it
                 try:

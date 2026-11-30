@@ -3199,6 +3199,28 @@ def test_a_drain_with_no_waiting_call_returns_at_once():
     assert time.monotonic() - start < 0.5
 
 
+def test_a_call_submitted_while_a_slow_line_runs_runs_before_a_later_call_that_waited():
+    """A long snapshot line can hold the log thread past the times of the calls after it. They still run in the order
+    of their times."""
+    reporter = chain_log._Reporter()
+    ran = []
+    blocked, release = threading.Event(), threading.Event()
+    start = time.monotonic()
+    reporter.submit(lambda: ran.append('later'), at=start + 0.2)
+
+    def slow_line():
+        blocked.set()
+        release.wait(5.0)
+
+    reporter.submit(slow_line)
+    assert blocked.wait(5.0)
+    reporter.submit(lambda: ran.append('earlier'), at=start + 0.1)
+    threading.Event().wait(0.3)  # both calls are due when the slow line ends
+    release.set()
+    assert reporter.drain(5.0)
+    assert ran == ['earlier', 'later']
+
+
 def test_the_log_thread_writes_the_lines_after_a_line_that_fails(caplog):
     reporter = chain_log._Reporter()
     written = threading.Event()
