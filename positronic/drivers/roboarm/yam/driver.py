@@ -5,13 +5,14 @@ The chain reads the gripper as 0=closed/1=open, the inverse of positronic's grip
 
 Check on the rig after bring-up: the CAN interface (``ip link set can0 up type can bitrate 1000000``), motor
 zero calibration, kp/kd gains, the gravity and friction compensation each joint needs (``Compensation``), gripper
-polarity, joint ranges, the mount pose (``base_pose``), teleop latency, and the arm going limp on close
-(``zero_torque_mode``).
+polarity, joint ranges, the mount pose (``base_pose``), teleop latency, the arm going limp on close
+(``zero_torque_mode``), and an e-stop press that makes the motors stop answering (``ChainStopped``).
 """
 
 import contextlib
 import functools
 import logging
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Generator, Iterator
@@ -63,6 +64,8 @@ _COULOMB_FRICTION_FADE = 'coulomb_friction_fade'  # the FrictionFade that _fade_
 _LIMIT_GRIPPER_EFFORT = 'limit_gripper_effort'  # the force limit of i2rt's gripper force limiter, in get_robot_info()
 _YAM_EXTRA_HINT = 'Re-run with the yam extra:\n  uv run --locked --extra yam ...\n'
 _LOOP_STOPPED = 'the control loop of the chain stopped, so its motors take no commands'
+_MOTORS_SILENT = 'the motors stopped answering, as after an e-stop press, so the control loop of the chain stopped'
+_SILENT_MOTOR_ERROR = 'fail to communicate with the motor'  # i2rt/motor_drivers/can_interface.py:71
 _RELEASED_UNPARKED = f'Releasing the arm with no park and no hold: {_LOOP_STOPPED}'
 
 
@@ -70,8 +73,15 @@ class ChainFault(RuntimeError):
     """A call into the i2rt chain that raised, or a reading from a chain whose control loop stopped."""
 
 
-def _arm_fault(exc: Exception) -> DeviceFault:
-    """The ARM ``DeviceFault`` for ``exc``; a ``ChainFault`` reads as the arm lost."""
+class ChainStopped(ChainFault):
+    """A reading from a chain whose control loop stopped because its motors stopped answering."""
+
+
+def _chain_fault(exc: Exception) -> DeviceFault:
+    """The ``DeviceFault`` for ``exc``: E_STOP for a ``ChainStopped``, else ARM."""
+    if isinstance(exc, ChainStopped):
+        message = f'The YAM arm stopped: {exc}. Release the e-stop, then start the run again'
+        return device_fault(exc, FaultKind.E_STOP, message)
     return device_fault(exc, FaultKind.ARM, f'The YAM arm is lost: {exc}' if isinstance(exc, ChainFault) else '')
 
 
@@ -296,9 +306,34 @@ class YamState(State, pimm.shared_memory.NumpySMAdapter):
 @runtime_checkable
 class _ControlLoop(Protocol):
     """The CAN motor chain of i2rt, ``DMChainCanInterface``: when a call to a motor fails, its control loop sets
-    ``running`` false and ends."""
+    ``running`` false and ends. Each cycle of the loop sends the commands with ``_set_commands``."""
 
     running: bool
+    _set_commands: Callable[[list[Any]], list[Any]]
+
+
+def _watch_for_silent_motors(loop: _ControlLoop) -> threading.Event:
+    """Set the returned event when a cycle of ``loop`` raises because a motor stopped answering.
+
+    HACK: the control loop of i2rt drops the error that stopped it, and ``_set_commands`` is private to i2rt.
+    The e-stop of the rig cuts the power of the motors, so a press makes them stop answering. A CAN fault does
+    the same, so the driver reports it as a press too. TODO: read an e-stop input when the rig has one.
+    """
+    if not isinstance(loop, _ControlLoop):
+        raise TypeError(f'{type(loop).__name__} lacks a member of _ControlLoop, which the e-stop report needs')
+    silent = threading.Event()
+    set_commands = loop._set_commands
+
+    def watched(commands: list[Any]) -> list[Any]:
+        try:
+            return set_commands(commands)
+        except AssertionError as exc:
+            if _SILENT_MOTOR_ERROR in str(exc):
+                silent.set()
+            raise
+
+    loop._set_commands = watched
+    return silent
 
 
 @runtime_checkable
@@ -340,6 +375,9 @@ class _Arm(DriverRun[command.CommandType]):
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_CONTROL_HZ)
         self.vendor = vendor
+        self._silent_motors = (
+            _watch_for_silent_motors(vendor.motor_chain) if isinstance(vendor, _HardwareChain) else threading.Event()
+        )
         self.park_tuning = park_tuning
         self.move_tuning = move_tuning
         self.out = out
@@ -398,6 +436,8 @@ class _Arm(DriverRun[command.CommandType]):
         with _chain_call():
             obs = self.vendor.get_observations()
         if self._loop_stopped():
+            if self._silent_motors.is_set():
+                raise ChainStopped(_MOTORS_SILENT)
             raise ChainFault(_LOOP_STOPPED)
         return obs
 
@@ -735,8 +775,8 @@ class _Arm(DriverRun[command.CommandType]):
     ) -> Generator[pimm.Command, None, tuple[np.ndarray, float]]:
         """Settle onto the call's target with the gripper open, then answer the call. On a failure or a stop, hold
         where the arm stopped. A ``ChainFault`` answers the call and is raised. A blocking move is the episode reset, so
-        each episode starts with the gripper open. A move that fails answers with an ARM ``DeviceFault``, and a
-        malformed command with its own error. ``receipt`` is of ``call``."""
+        each episode starts with the gripper open. A move that fails answers with the ``DeviceFault`` of
+        ``_chain_fault``, and a malformed command with its own error. ``receipt`` is of ``call``."""
         target: np.ndarray | None = None  # stays None for a malformed command, which the arm never sees
         try:
             target = self.to_joints(call.request, q)
@@ -748,13 +788,13 @@ class _Arm(DriverRun[command.CommandType]):
                 call.set_result(None)
                 return reference, OPEN_GRIP
         except ChainFault as exc:
-            call.set_exception(_arm_fault(exc))
+            call.set_exception(_chain_fault(exc))
             raise
         except Exception as exc:
             try:
                 held = self.hold_where_it_stopped()
             finally:  # Answer even if reading the hold position fails.
-                call.set_exception(exc if target is None else _arm_fault(exc))
+                call.set_exception(exc if target is None else _chain_fault(exc))
             return held
         held = self.hold_where_it_stopped()
         call.set_exception(MoveAbandoned())
@@ -877,11 +917,13 @@ class Robot(pimm.ControlSystem):
             None disables idle parking; the driver still parks on shutdown.
         :param park_tuning: How the park settles on this arm.
         :param move_tuning: How a blocking ``sync_move`` settles on this arm. Streamed commands are not settled.
-        :param grasp_tuning: How the gripper closes on an object on this arm. None keeps the close rate of i2rt and
-            finds no touch. i2rt's sim chain does not run it.
+        :param grasp_tuning: How the gripper closes on an object on this arm. None finds no touch. With None and no
+            force cap, the gripper closes at the rate of i2rt. i2rt's sim chain does not run a grasp tuning.
         :param gripper_force_cap_n: The cap in newtons on the force that the gripper closes with, until the
             ``gripper_force_cap_n`` input carries another cap. Without a ``grasp_tuning`` it acts at all times; with
-            one, only in the launch of a close and after a touch, and the arm meta names that tuning. None or 0 sets
+            one, only in the launch of a close and after a touch, and the arm meta names that tuning. The cap acts at
+            the state of the last reply, and the motor runs ahead of that state. So without a ``grasp_tuning``, a
+            capped close is slower than an uncapped close, and a lower cap above 0 closes slower. None or 0 sets
             no force cap, but a ``grasp_tuning`` still caps the launch at its ``touch_effort_nm``. i2rt's own limiter
             still holds a stalled gripper with its force limit, which the arm meta names. i2rt's sim chain runs no cap.
         :param connect: ``(channel, sim, compensation) -> i2rt Robot`` factory; the fake-mode smoke
@@ -959,7 +1001,7 @@ class Robot(pimm.ControlSystem):
             yield
         except Exception as exc:
             if isinstance(asked, pimm.calls.Call):
-                asked.set_exception(_arm_fault(exc))
+                asked.set_exception(_chain_fault(exc))
             raise
         except BaseException as exc:
             if isinstance(asked, pimm.calls.Call):
@@ -1042,7 +1084,7 @@ class Robot(pimm.ControlSystem):
                 fault = exc
                 logger.exception('The arm driver failed during the run; parking the arm before it lets go')
                 for call in asked:
-                    call.set_exception(_arm_fault(exc))
+                    call.set_exception(_chain_fault(exc))
             yield from arm.shutdown(withhold_readings=lost is not None)
         if fault is not None:
             raise fault
@@ -1054,11 +1096,11 @@ class Robot(pimm.ControlSystem):
             if missed is None:
                 call.set_result(None)
             else:
-                call.set_exception(_arm_fault(missed))
+                call.set_exception(_chain_fault(missed))
 
     def _report_lost(self, lost: ChainFault) -> DeviceFault:
         """Put an error for ``lost`` on the state and the grip, and return it."""
-        error = _arm_fault(lost)
+        error = _chain_fault(lost)
         logger.error(f'{error}; it holds the error until a ready or a recover call opens the chain again')
         self._emit_error(error)
         return error
@@ -1142,7 +1184,7 @@ class Robot(pimm.ControlSystem):
         try:
             yield
         except Exception as exc:
-            fingers.fail(_arm_fault(exc))
+            fingers.fail(_chain_fault(exc))
             raise
 
     def _serve_start_calls(

@@ -23,6 +23,8 @@ class Outcome(StrEnum):
     # The policy ended the episode. The console gives no verdict for it.
     # TODO: Ask the operator for the verdict after a policy end, and write it into the episode's edit log.
     POLICY_ENDED = 'policy_ended'
+    # A person ended the episode with no verdict, as with a press of the e-stop.
+    NO_VERDICT = 'no_verdict'
     ERROR = 'error'
 
 
@@ -40,6 +42,8 @@ def outcome_of(result: dict[str, Any]) -> Outcome:
         return Outcome.TIMEOUT
     if result.get(eval_keys.ENDED_BY) == eval_keys.EndedBy.POLICY:
         return Outcome.POLICY_ENDED
+    if eval_keys.SUCCESS not in result:
+        return Outcome.NO_VERDICT
     return Outcome.PASS if result[eval_keys.SUCCESS] else Outcome.FAIL
 
 
