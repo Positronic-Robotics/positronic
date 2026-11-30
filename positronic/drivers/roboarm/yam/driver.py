@@ -41,6 +41,7 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 from .. import RobotStatus, Setpoint, State, command
 from .. import keys as roboarm_keys
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
+from . import chain_log
 from .arm_to_arm import Claim
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from .grasp import Grasp, GraspTuning, capped_target
@@ -252,11 +253,17 @@ def _limit_gripper(
 
 
 def _connect(channel: str, sim: bool, compensation: Compensation):
-    """Open the i2rt chain in position-PD mode; ``sim=True`` runs i2rt's own MuJoCo sim instead of hardware."""
+    """Open the i2rt chain in position-PD mode; ``sim=True`` runs i2rt's own MuJoCo sim instead of hardware. A hardware
+    chain logs the status of each motor at the open, a snapshot at its fault and its CAN error frames (see
+    ``chain_log``)."""
     # i2rt lives in the `yam` extra. Importing it here keeps the module, and `YamState` with it, loadable without it.
     with vendor_import('i2rt', 'YAM support', hint=_YAM_EXTRA_HINT):
+        from i2rt.motor_drivers.dm_driver import (  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+            DMChainCanInterface,
+        )
         from i2rt.robots.get_robot import get_yam_robot  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
         from i2rt.robots.utils import GripperType  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+    chain_log.log_status_at_open(DMChainCanInterface)
     factor = compensation.gravity_comp_factor
     chain = get_yam_robot(
         channel,
@@ -267,6 +274,9 @@ def _connect(channel: str, sim: bool, compensation: Compensation):
         ee_mass=compensation.ee_mass,
         use_coulomb_friction=False,  # _set_coulomb_friction turns it on once the values are in
     )
+    motor_chain = getattr(chain, 'motor_chain', None)  # i2rt's sim chain has none
+    if motor_chain is not None:
+        chain_log.record_faults(motor_chain)
     return chain
 
 
@@ -933,6 +943,7 @@ def _power_off(vendor: Any) -> None:
         interface = DMSingleMotorCanInterface(
             channel=chain.channel, control_mode=chain.motor_interface.control_mode, name='power-off'
         )
+        chain_log.log_error_frames(interface, chain.channel)
         try:
             refused = _disable_motors(interface, motor_ids)
         finally:
