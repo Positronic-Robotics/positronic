@@ -439,7 +439,7 @@ def test_episode_completion_then_shutdown_with_fresh_observations(episode_harnes
     h.manual.emit({MOTOR: 99})
     overlapping = h.caller(Rollout(Task('overlapping', None), Observe(), h.dataset))
     h.world.clock.advance_to_ns(5_000_000)
-    h.done.emit({'success': True})
+    h.done.emit({eval_keys.SUCCESS: True})
     h.world.clock.advance_to_ns(12_000_000)
     next(h.loop)
     assert first.done()
@@ -449,7 +449,7 @@ def test_episode_completion_then_shutdown_with_fresh_observations(episode_harnes
     with pytest.raises(RuntimeError, match='already running'):
         overlapping.result()
     next(h.loop)
-    assert first.result() == {'success': True, eval_keys.TERMINATED: True}
+    assert first.result() == {eval_keys.SUCCESS: True, eval_keys.TERMINATED: True}
     assert h.dataset.episodes[-1].static[keys.TASK] == 'first'
 
     frame[0] = 2  # No new signal: the next episode must rebuild its observation cache.
@@ -484,7 +484,7 @@ def test_episode_deadline_uses_the_done_signal_timestamp(episode_harness, done_a
     answer = h.caller(Rollout(Task('test', 0.01), Wait(), None))
     next(h.loop)
     h.world.clock.advance_to_ns(done_at_ns)
-    h.done.emit({'success': True})
+    h.done.emit({eval_keys.SUCCESS: True})
     h.world.clock.advance_to_ns(12_000_000)
     next(h.loop)
     next(h.loop)
@@ -2528,12 +2528,23 @@ def test_an_output_that_names_a_signal_of_the_harness_or_of_another_output_fails
     [
         'probe.seed',
         f'{policy_keys.POLICY_META}.session',
-        f'{eval_keys.UNIVERSE}.probe',
+        'probe.seed.x',
         keys.TASK,
         eval_keys.TERMINATED,
         eval_keys.SUCCESS,
+        eval_keys.FAULT,
+        f'{eval_keys.NAMESPACE}.probe',
     ],
-    ids=['task_meta', 'policy_meta', 'under_a_static', 'instruction', 'harness_ending', 'env_ending'],
+    ids=[
+        'task_meta',
+        'policy_meta',
+        'under_a_static',
+        'instruction',
+        'harness_ending',
+        'env_ending',
+        'env_fault',
+        'trial_namespace',
+    ],
 )
 def test_an_output_that_names_a_static_item_of_the_record_fails_the_step_before_its_commands(episode_harness, name):
     h = episode_harness
@@ -2550,6 +2561,26 @@ def test_an_output_that_names_a_static_item_of_the_record_fails_the_step_before_
     with pytest.raises(PolicyCommandError, match=re.escape(name)):
         answer.result()
     assert h.commands.values == []
+
+
+@pytest.mark.parametrize('name', ['probe.fault', eval_keys.NAMESPACE], ids=['other_namespace', 'the_namespace'])
+def test_a_done_payload_that_names_an_item_outside_the_trial_namespace_fails_the_episode(episode_harness, name):
+    h = episode_harness
+
+    class Wait(Policy):
+        def run(self, runtime):
+            yield
+            while True:
+                yield Step({}, runtime.time_ns + 100_000_000)
+
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('test', None), Wait(), h.dataset))
+    next(h.loop)
+    h.done.emit({eval_keys.SUCCESS: True, name: 'stuck'})
+    h.world.clock.advance_to_ns(1_000_000)
+    next(h.loop)
+    with pytest.raises(ValueError, match=re.escape(f"['{name}']")):
+        answer.result()
 
 
 def test_recorded_arrays_do_not_change_when_the_policy_mutates_inputs(episode_harness, tmp_path):

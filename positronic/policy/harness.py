@@ -464,7 +464,8 @@ class Harness(pimm.ControlSystem):
     Recording samples observations and privileged inputs before policy calls and at ``recording_hz`` between
     them. Each pass resets the sampling deadline. Harness appends commands and the ``outputs`` of each step after
     emission, and waits for writer finalization before answering the rollout. A rollout without a writer records
-    nothing. An output that names a signal of the harness or a static item of the record fails the step.
+    nothing. An output that names a signal of the harness or a static item of the record fails the step. A ``done``
+    payload that names an item outside ``eval_keys.NAMESPACE`` fails the episode.
 
     Each ``perform_task`` call runs one ``Rollout`` until its deadline, a truthy ``done`` signal, or the return of
     the policy run. A ``done`` or a return after the deadline counts as a timeout. When a ``done`` and a return come
@@ -836,6 +837,9 @@ class Harness(pimm.ControlSystem):
 
         The env's ``done`` is its ground truth, so it ends the episode in place of a policy end of the same iteration.
         """
+        trial = f'{eval_keys.NAMESPACE}.'
+        if done is not None and (outside := sorted(name for name in done.data if not name.startswith(trial))):
+            raise ValueError(f'The done payload names {outside}, which are not under {eval_keys.NAMESPACE!r}')
         if done is not None and done.data and (deadline_ns is None or done.time[timeline] <= deadline_ns):
             return {**done.data, eval_keys.TERMINATED: True}
         if ended is not None and (deadline_ns is None or ended.time_ns <= deadline_ns):
@@ -954,16 +958,9 @@ class Harness(pimm.ControlSystem):
         # The embodiment lists every pose its serializers write; an arm with no model states none of them.
         return frozenset(self._embodiment.static_meta.get(eval_keys.POSE_SIGNALS, ())).union(ee_frames(self._statics()))
 
-    # The static items that the record gets only at the end of an episode: the metadata that the policy sets as it
-    # runs, and how the trial ended.
-    # TODO: The done payload of an env can name other static items. An output with one of those names fails at the end.
-    _LATE_STATICS = (
-        policy_keys.POLICY_META,
-        eval_keys.TERMINATED,
-        eval_keys.ENDED_BY,
-        eval_keys.POLICY_END,
-        eval_keys.SUCCESS,
-    )
+    # The namespaces of the static items that the record gets only at the end of an episode: the metadata that the
+    # policy sets as it runs, and the items of the trial, which hold how it ended.
+    _LATE_STATICS = (policy_keys.POLICY_META, eval_keys.NAMESPACE)
 
     def _run_episode(
         self, clock: pimm.Clock, should_stop: pimm.SignalReceiver, rollout: Rollout
