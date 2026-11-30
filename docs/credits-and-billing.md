@@ -10,7 +10,7 @@ current rates and the price of one credit.
   for the plans that you file under it.
 - Buy credits on your [account page](https://console.positronic.ro/account). The credits arrive
   when the payment is confirmed. A browser redirect alone adds no credits.
-- A coupon is a code that adds a number of credits. Some mails call it a voucher. Enter the code on
+- A coupon is a code that adds a number of credits. We also call it a voucher. Enter the code on
   your account page, or run `positronic account redeem --code=<code>`. The credits go to your
   personal organization.
 - To ask for welcome credits, write to hi@positronic.ro. Give your user id and what you plan to
