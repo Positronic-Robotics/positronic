@@ -21,8 +21,23 @@ def edit(path, session='session', tool='Edit'):
     }
 
 
-def bash(command):
-    return {hook_payload.TOOL_NAME: 'Bash', hook_payload.TOOL_INPUT: {hook_payload.COMMAND: command}}
+def bash(command, cwd=advise.REPO_ROOT):
+    return {
+        hook_payload.TOOL_NAME: 'Bash',
+        hook_payload.CWD: str(cwd),
+        hook_payload.TOOL_INPUT: {hook_payload.COMMAND: command},
+    }
+
+
+@pytest.fixture
+def other_checkout(tmp_path):
+    """A git checkout beside this one, with a check that reports one finding and with this config."""
+    root = tmp_path / 'other'
+    (root / advise.CHECK_FILE).parent.mkdir(parents=True)
+    (root / advise.CHECK_FILE).write_text(f'print({REPORT!r})\nraise SystemExit(1)\n')
+    (root / advise.CONFIG_FILE).write_text((advise.REPO_ROOT / advise.CONFIG_FILE).read_text())
+    subprocess.run(['git', 'init', '-q', str(root)], check=True)
+    return root
 
 
 @pytest.fixture(autouse=True)
@@ -35,8 +50,12 @@ def check_run(monkeypatch):
     """Replaces the run of the check script with a given result, and records the commands."""
     commands = []
 
+    run_git = subprocess.run
+
     def use(result):
         def run(command, **kwargs):
+            if command[0] == 'git':
+                return run_git(command, **kwargs)
             commands.append(command)
             if isinstance(result, BaseException):
                 raise result
@@ -113,6 +132,24 @@ def test_opening_a_pull_request_puts_the_findings_of_the_check_in_front_of_the_m
 def test_other_commands_do_not_run_the_check(command, check_run):
     commands = check_run(subprocess.CompletedProcess([], 1, stdout=REPORT, stderr=''))
     assert advise.advice(bash(command)) is None
+    assert commands == []
+
+
+def test_a_pull_request_from_another_checkout_runs_the_check_of_that_checkout(other_checkout):
+    text = advise.advice(bash('gh pr create --fill', cwd=other_checkout))
+    assert text is not None
+    assert REPORT in text
+
+
+def test_an_edit_in_another_checkout_gets_the_advice(other_checkout):
+    text = advise.advice(edit(str(other_checkout / 'pimm' / 'world.py')))
+    assert text is not None
+    assert '`pimm/world.py`' in text
+
+
+def test_a_pull_request_outside_a_checkout_with_the_check_gets_nothing(tmp_path, check_run):
+    commands = check_run(subprocess.CompletedProcess([], 1, stdout=REPORT, stderr=''))
+    assert advise.advice(bash('gh pr create --fill', cwd=tmp_path)) is None
     assert commands == []
 
 

@@ -1,9 +1,10 @@
 """Claude Code PreToolUse hook: advise on a change that the `API owner review` check flags.
 
 An edit of a guarded file gets the advice once per session and file. A call that opens a pull request, or marks
-one ready, runs the check on `HEAD` against `origin/main` and puts its findings in front of the model. The edit
-advice reads only the paths in `api_owner_review.toml`, so a new subclass of a guarded root shows up at the pull
-request. Advisory, never a refusal: the check on GitHub is the gate.
+one ready, runs the check on `HEAD` against `origin/main` and puts its findings in front of the model. The hook reads
+the check and its config from the checkout that the call works in, which can be another worktree. The edit advice
+reads only the paths in `api_owner_review.toml`, so a new subclass of a guarded root shows up at the pull request.
+Advisory, never a refusal: the check on GitHub is the gate.
 
 Wired in `.claude/settings.json` (PreToolUse, matcher `Bash|Edit|Write|MultiEdit|mcp__github__.*`): reads the hook
 payload on stdin, prints JSON to stdout, exits 0. Stdlib-only, so it runs without the project venv.
@@ -27,7 +28,8 @@ import check_api_owner_review as check  # noqa: E402
 
 logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CHECK_SCRIPT = Path(check.__file__).resolve()
+CHECK_FILE = Path(check.__file__).resolve().relative_to(REPO_ROOT)
+CONFIG_FILE = check.CONFIG_PATH.resolve().relative_to(REPO_ROOT)
 GUIDE = 'utilities/API_OWNER_REVIEW.md'
 BASE = 'origin/main'
 # The hook timeout in `.claude/settings.json` is 60 s. On this repository the check takes about 20 s.
@@ -62,15 +64,20 @@ def guarded_class_files(config: check.Config) -> set[str]:
     return {*(f'{module}.py' for module in modules), *(f'{module}/__init__.py' for module in modules)}
 
 
-def guarded_file(payload: dict, config: check.Config) -> str | None:
-    """The repository path of the guarded file that a tool call targets, or None."""
-    if not hook_payload.target_path(payload):
+def checkout_of(path: Path) -> Path | None:
+    """The root of the checkout that holds `path`, or None when no checkout with the check holds it."""
+    directory = next(parent for parent in (path, *path.parents) if parent.is_dir())
+    result = subprocess.run(
+        ['git', '-C', str(directory), 'rev-parse', '--show-toplevel'], capture_output=True, text=True
+    )
+    if result.returncode != 0:
         return None
-    target = (Path(payload.get(hook_payload.CWD) or Path.cwd()) / hook_payload.target_path(payload)).resolve()
-    if not target.is_relative_to(REPO_ROOT):
-        return None
-    path = target.relative_to(REPO_ROOT).as_posix()
-    return path if config.is_guarded(path) or path in guarded_class_files(config) else None
+    root = Path(result.stdout.strip()).resolve()
+    return root if (root / CHECK_FILE).is_file() else None
+
+
+def call_directory(payload: dict) -> Path:
+    return Path(payload.get(hook_payload.CWD) or Path.cwd())
 
 
 def opens_pull_request(payload: dict) -> bool:
@@ -88,9 +95,9 @@ def advice_marker(payload: dict, path: str) -> Path | None:
     return Path(tempfile.gettempdir()) / f'positronic-api-owner-advised-{key}'
 
 
-def check_report() -> str | None:
-    """The advice from a run of the check on `HEAD`, or None when the check finds nothing."""
-    command = [sys.executable, '-I', str(CHECK_SCRIPT), '--base', BASE, '--head', 'HEAD']
+def check_report(root: Path) -> str | None:
+    """The advice from a run of the check of `root` on its `HEAD`, or None when the check finds nothing."""
+    command = [sys.executable, '-I', str(root / CHECK_FILE), '--base', BASE, '--head', 'HEAD']
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=CHECK_TIMEOUT_S)
     except subprocess.TimeoutExpired:
@@ -102,14 +109,14 @@ def check_report() -> str | None:
     return PULL_REQUEST_ADVICE.format(report=result.stdout.strip())
 
 
-def advice(payload: dict) -> str | None:
-    if opens_pull_request(payload):
-        return check_report()
-    if hook_payload.tool_name(payload) not in EDIT_TOOLS:
+def edit_advice(payload: dict, target: Path) -> str | None:
+    """The advice on an edit of `target`, or None when the file is not guarded or the session had the advice."""
+    root = checkout_of(target)
+    if root is None:
         return None
-    config = check.Config.load(check.CONFIG_PATH)
-    path = guarded_file(payload, config)
-    if path is None:
+    config = check.Config.load(root / CONFIG_FILE)
+    path = target.relative_to(root).as_posix()
+    if not config.is_guarded(path) and path not in guarded_class_files(config):
         return None
     if (marker := advice_marker(payload, path)) is not None:
         try:
@@ -117,6 +124,15 @@ def advice(payload: dict) -> str | None:
         except FileExistsError:
             return None
     return EDIT_ADVICE.format(path=path, owners=', '.join(config.owners))
+
+
+def advice(payload: dict) -> str | None:
+    if opens_pull_request(payload):
+        root = checkout_of(call_directory(payload))
+        return None if root is None else check_report(root)
+    if hook_payload.tool_name(payload) not in EDIT_TOOLS or not hook_payload.target_path(payload):
+        return None
+    return edit_advice(payload, (call_directory(payload) / hook_payload.target_path(payload)).resolve())
 
 
 def main() -> int:
