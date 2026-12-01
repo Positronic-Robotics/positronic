@@ -1224,6 +1224,7 @@ def test_a_target_that_the_posture_nearly_reaches_keeps_the_posture_though_anoth
     )
     asked = _streamed_from(rig, seed, near, 3.0)
     assert 'turning the joints' not in caplog.text
+    assert 'reached only in a posture that costs more to turn to' in caplog.text
     assert np.max(np.abs(asked - seed)) < np.radians(30)
 
 

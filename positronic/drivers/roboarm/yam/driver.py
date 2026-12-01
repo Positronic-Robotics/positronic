@@ -526,8 +526,11 @@ class _Arm(DriverRun[command.CommandType]):
             and float(np.linalg.norm(target.translation - followed.translation)) < self._STILL_M
             and (target.rotation.inv * followed.rotation).angle < self._STILL_RAD
         )
-        slow = self._kin.progress_per_rad(target, sent, joints) < self._MIN_PROGRESS_M_PER_RAD
-        if still and self._out_of_reach and slow:
+        if (
+            still
+            and self._out_of_reach
+            and self._kin.progress_per_rad(target, sent, joints) < self._MIN_PROGRESS_M_PER_RAD
+        ):
             joints = sent
         self._followed = target
         return self._checked_reach(goal, target, sent, joints)
@@ -593,8 +596,9 @@ class _Arm(DriverRun[command.CommandType]):
             self._missing_since, self._out_of_reach = None, False
             return answer
         if now - self._warned_at >= self._WARN_EVERY_S:
+            where = 'out of reach' if answer is None else 'reached only in a posture that costs more to turn to'
             logger.warning(
-                f'{goal} is out of reach; the arm reaches toward it, {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° off'
+                f'{goal} is {where}; the arm reaches toward it, {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° off'
             )
             self._warned_at = now
         return None
