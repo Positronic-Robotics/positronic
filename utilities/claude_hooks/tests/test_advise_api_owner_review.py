@@ -46,6 +46,11 @@ def session_markers(tmp_path, monkeypatch):
     monkeypatch.setattr(advise.tempfile, 'gettempdir', lambda: str(tmp_path))
 
 
+@pytest.fixture(autouse=True)
+def no_gh_repo(monkeypatch):
+    monkeypatch.delenv(advise.guard_main_merge.GH_REPO_ENV, raising=False)
+
+
 @pytest.fixture
 def check_run(monkeypatch):
     """Replaces the run of the check script with a given result, and records the commands."""
@@ -194,6 +199,8 @@ def test_a_pull_request_from_a_named_branch_checks_that_branch(payload, check_ru
     [
         'gh pr create -R other/repo --fill',
         'gh pr create --repo=other/repo --fill',
+        'GH_REPO=other/repo gh pr create --fill',
+        'export GH_REPO=other/repo; gh pr ready',
         'gh pr create --head fork-owner:feature --fill',
         'gh pr ready 12',
         'gh pr ready https://github.com/owner/repo/pull/12',
@@ -204,6 +211,15 @@ def test_a_pull_request_that_the_hook_cannot_map_to_a_local_revision_says_so(com
     text = advise.advice(bash(command))
     assert text is not None
     assert 'did not give a result' in text
+    assert commands == []
+
+
+def test_a_pull_request_with_gh_repo_in_the_environment_says_the_hook_did_not_check_it(check_run, monkeypatch):
+    monkeypatch.setenv(advise.guard_main_merge.GH_REPO_ENV, 'other/repo')
+    commands = check_run(subprocess.CompletedProcess([], 1, stdout=REPORT, stderr=''))
+    text = advise.advice(bash('gh pr create --fill'))
+    assert text is not None
+    assert 'names a repository' in text
     assert commands == []
 
 

@@ -7,7 +7,8 @@ the check and its config from the checkout that the call works in, which can be 
 root shows up at the pull request. Advisory, never a refusal: the check on GitHub is the gate.
 
 Wired in `.claude/settings.json` (PreToolUse, matcher `Bash|Edit|Write|MultiEdit|mcp__github__.*`): reads the hook
-payload on stdin, prints JSON to stdout, exits 0. Stdlib-only, so it runs without the project venv.
+payload on stdin and `GH_REPO` from its environment, prints JSON to stdout, exits 0. Stdlib-only, so it runs without
+the project venv.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import subprocess
 import sys
 import tempfile
@@ -114,7 +116,7 @@ HEAD_MOVES_FIRST = Unchecked(
     'the command moves HEAD before it opens the pull request, so the hook cannot check that revision. Run the git '
     'command and the pull request command as two tool calls.'
 )
-OTHER_REPOSITORY = Unchecked('the command names a repository, and the hook checks only the local checkout.')
+OTHER_REPOSITORY = Unchecked('the call or `GH_REPO` names a repository, and the hook checks only the local checkout.')
 FORK_HEAD = Unchecked('the head of the pull request is in a fork, and the hook checks only local branches.')
 NAMED_PULL_REQUEST = Unchecked('the command names a pull request, and the hook checks only the current branch.')
 REPOSITORY_FLAGS = ('-R', '--repo')
@@ -139,12 +141,12 @@ def head_revision(directory: Path, head: str | None) -> Revision | Unchecked:
     return FORK_HEAD if ':' in head else Revision(directory, head)
 
 
-def pull_request_target(call: guard_main_merge.Invocation) -> Revision | Unchecked:
+def pull_request_target(call: guard_main_merge.Invocation, gh_repo_set: bool) -> Revision | Unchecked:
     """The revision that a `gh pr create` or `gh pr ready` call opens."""
     if call.dir is None:
         return UNRESOLVED_DIRECTORY
     action, args = call.words[1], call.words[2:]
-    if flag_value(args, REPOSITORY_FLAGS) is not None:
+    if gh_repo_set or flag_value(args, REPOSITORY_FLAGS) is not None:
         return OTHER_REPOSITORY
     if action == 'ready':
         return NAMED_PULL_REQUEST if any(not arg.startswith('-') for arg in args) else Revision(Path(call.dir))
@@ -175,14 +177,17 @@ def pull_request_targets(payload: dict) -> list[Revision | Unchecked]:
         return [mcp_target(payload)]
     if hook_payload.tool_name(payload) != 'Bash':
         return []
-    calls = guard_main_merge.parse_invocations(hook_payload.command(payload), str(call_directory(payload)))
+    command = hook_payload.command(payload)
+    calls = guard_main_merge.parse_invocations(command, str(call_directory(payload)))
+    # gh also reads `GH_REPO` from the environment of the session, which the hook inherits.
+    gh_repo_set = bool(os.environ.get(guard_main_merge.GH_REPO_ENV)) or guard_main_merge.sets_gh_repo(command)
     targets: list[Revision | Unchecked] = []
     head_moves = False
     for call in calls:
         if call.kind == 'git':
             head_moves = head_moves or guard_main_merge.subcommand(call.words)[0] in MOVES_HEAD
         elif call.kind == 'gh' and call.words[:2] in PULL_REQUEST_COMMANDS:
-            targets.append(HEAD_MOVES_FIRST if head_moves else pull_request_target(call))
+            targets.append(HEAD_MOVES_FIRST if head_moves else pull_request_target(call, gh_repo_set))
     return targets
 
 

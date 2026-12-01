@@ -776,7 +776,7 @@ def _carries_expansion(cmd: str) -> bool:
     return any(_builds_arguments(s) for s in segments if any(os.path.basename(w) == 'gh' for w in s))
 
 
-def _sets_gh_repo(cmd: str) -> bool:
+def sets_gh_repo(cmd: str) -> bool:
     """Whether `cmd` sets `GH_REPO` for anything it runs.
 
     The shell removes quotes before it reads an assignment, so `G''H_REPO=x` sets the variable
@@ -798,7 +798,7 @@ def _gh_repo(explicit: str, inv_dir: str | None, git: GitInfo, cmd: str, gh_repo
     the repository from the working directory, which is why an unresolvable directory gives up
     too: a merge is not this repository's just because nothing said otherwise.
     """
-    if gh_repo_env or _sets_gh_repo(cmd):
+    if gh_repo_env or sets_gh_repo(cmd):
         return ''
     if explicit:
         return explicit.casefold()
@@ -972,7 +972,7 @@ def _is_exact_merge_in_another_repository(
     Any substitution, expansion or `GH_REPO` can still select the guarded repository, so each one says no.
     The merge runs alone, as a guarded one must, so one command makes only the two lookups of one merge.
     """
-    if gh_repo_env or _sets_gh_repo(cmd) or _carries_substitution(cmd) or _carries_expansion(cmd):
+    if gh_repo_env or sets_gh_repo(cmd) or _carries_substitution(cmd) or _carries_expansion(cmd):
         return False
     if not (_merge_runs_alone(cmd) and _runs_gh_directly(cmd)):
         return False
