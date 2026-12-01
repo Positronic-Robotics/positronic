@@ -1229,9 +1229,7 @@ def test_a_capped_descent_that_stops_does_not_pass_below_its_stop_height():
 
 
 def test_a_short_capped_jump_keeps_the_tool_near_its_line_and_does_not_pass_the_target():
-    """The joints that speed up from rest share one scale, so the tool leaves the line to the target by 1.2 mm; a cap
-    on each joint alone takes it 6.5 mm off. Each braking joint takes the whole capped change of a tick and the brake
-    counts in ticks, so the tool stops on the target; else it passes it by 23 µm or more."""
+    """A capped move to a near target keeps the tool near its line to the target, and does not pass the target."""
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
     try:
         rig.ready()
@@ -1360,8 +1358,7 @@ def test_a_blocking_move_after_a_joint_stream_at_speed_sends_no_joints_past_the_
 
 
 def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
-    """At the end of this turn joint 1 stands 0.13 mrad from its goal and the wrist joints 3e-20 rad from theirs. The
-    turn must close that gap in its next step, and not stand still short of its goal and move on later."""
+    """A capped turn that comes to rest stays at rest at its goal."""
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
     try:
         rig.ready()
