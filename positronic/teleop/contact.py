@@ -21,17 +21,17 @@ class ContactSense:
         self._touching = False
         # The change of the force from the start of control in the last frame, in newtons
         self.change = 0.0
+        # A contact started in the last frame
+        self.contact_started = False
 
-    def update(self, wrench: np.ndarray | None) -> bool:
-        """Take the wrench of the arm in one frame, the force first: None while control is off. True when a contact
-        starts in this frame."""
+    def update(self, wrench: np.ndarray | None) -> None:
+        """Take the wrench of the arm in one frame, the force first: None while control is off."""
         if wrench is None:
-            self._start_force, self._touching, self.change = None, False, 0.0
-            return False
+            self._start_force, self._touching, self.change, self.contact_started = None, False, 0.0, False
+            return
         force = np.asarray(wrench, dtype=np.float64)[:3]
         if self._start_force is None:
             self._start_force = force
         self.change = float(np.linalg.norm(force - self._start_force))
-        started = not self._touching and self.change > self.force
-        self._touching = self.change > self.force / 2 if self._touching else started
-        return started
+        self.contact_started = not self._touching and self.change > self.force
+        self._touching = self.change > self.force / 2 if self._touching else self.contact_started

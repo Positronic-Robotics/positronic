@@ -960,7 +960,8 @@ class TeleopService:
         for arm, tracker in self._trackers.items():
             sense = self._contacts.setdefault(arm, ContactSense(force))
             wrench = np.asarray(request[keys.arm_channel(EE_WRENCH, arm)]) if tracker.on else None
-            if sense.update(wrench):
+            sense.update(wrench)
+            if sense.contact_started:
                 self._buzzes[ARM_CONTROLLERS[arm]] += 1
                 self._log(f'{self._arm_name(arm)} contact: the force changed by {sense.change:.1f} N')
 

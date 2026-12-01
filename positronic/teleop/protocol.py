@@ -33,8 +33,7 @@ TASK = 'task'
 EE_POSE = 'ee_pose'
 # The observed grip of each arm, named by `keys.arm_channel`.
 GRIP = 'grip'
-# The force and the torque on the gripper of each arm that its driver estimates, named by `keys.arm_channel`. Only a
-# service with a contact force asks for it.
+# The force and the torque on the gripper of each arm that its driver estimates, named by `keys.arm_channel`.
 EE_WRENCH = 'ee_wrench'
 
 
