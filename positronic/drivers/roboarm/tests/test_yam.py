@@ -1516,6 +1516,28 @@ def test_an_arm_that_sags_below_its_commands_stops_its_measured_fingertips_at_th
     rig.loop.close()
 
 
+def test_an_arm_that_sags_off_the_top_of_a_block_stops_its_measured_fingertips_at_the_side_of_the_block():
+    # The sent fingertips come 1 cm over the top of a block, the measured ones 2.7 cm lower at its side. A move along
+    # the top runs the measured fingertips into the side.
+    over = np.array([0.35, -0.10, 0.05])
+    block = Box((0.427, -0.25, -0.05), (0.60, 0.05, 0.029))
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(obstacles=(block,)))
+    rig.ready()
+    rig.vendor.bias[1] = np.radians(4.0)
+    start = YamKinematics().fk(RAISED).translation
+    poses = _line(start, over, _pointing_down(), 2.0) + [geom.Transform3D(over, _pointing_down())] * 100
+    along = over + np.array([0.06, 0.0, 0.0])
+    measured = []
+    for pose in poses + _line(over, along, _pointing_down(), 1.5) + [geom.Transform3D(along, _pointing_down())] * 200:
+        rig.commands.push(command.CartesianPosition(pose))
+        rig.tick()
+        measured.append(rig.vendor._pos[:6].copy())
+    tips, _ = _gaps(np.array(measured), boxes=(block,))
+    assert tips.min() >= -0.001
+    assert tips[-1] < 0.003, 'the fingertips stopped short of the block'
+    rig.loop.close()
+
+
 def test_a_joint_target_into_the_table_stops_the_arm_at_it():
     rig = Rig(park_after_idle_s=60.0, stream=CLEAR)
     rig.ready()
@@ -1698,7 +1720,7 @@ def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_m
     boxes = (TABLE, Box((0.1, -1.0, -1.0), (0.2, 1.0, 1.0)), Box((-0.3, 0.05, -1.0), (-0.25, 0.1, 1.0)))
     for trial in range(100):
         q = rng.uniform(kinematics.lower, kinematics.upper)
-        measured = q + rng.normal(0, 0.03, 6) if trial % 2 else None
+        measured = q + rng.normal(0, 0.1, 6) if trial % 2 else None
         gaps = yam._Gaps(kinematics, StreamTuning(obstacles=boxes), geom.Transform3D.identity, q, measured)
         bodies, obstacles = gaps.least.shape
         pairs = gaps.pairs(np.array([(b, k) for b in range(bodies) for k in range(obstacles)]))

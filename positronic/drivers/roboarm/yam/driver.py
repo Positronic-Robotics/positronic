@@ -344,14 +344,14 @@ class _Pairs(NamedTuple):
 
 
 def _cross(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """``np.cross`` of two arrays of 3D vectors (N x 3), in less time."""
-    return a[:, [1, 2, 0]] * b[:, [2, 0, 1]] - a[:, [2, 0, 1]] * b[:, [1, 2, 0]]
+    """``np.cross`` of two arrays of 3D vectors (... x 3), in less time."""
+    return a[..., [1, 2, 0]] * b[..., [2, 0, 1]] - a[..., [2, 0, 1]] * b[..., [1, 2, 0]]
 
 
 class _Gaps:
     """The gaps of the points of the arm to the obstacles of ``stream`` at joints ``q``, in the world frame. With
-    ``measured`` joints, each gap is the smaller of the gaps at ``q`` and at ``measured``. A point stands for the mesh
-    near it, so its gap is its distance less its cover and its clearance.
+    ``measured`` joints, each gap is the smaller of the gaps at ``q`` and at ``measured``, with the normal of that pose.
+    A point stands for the mesh near it, so its gap is its distance less its cover and its clearance.
 
     A sphere around the points of each body gives a lower limit of the gaps of the body to each obstacle, ``least``,
     and of the approach of the body to each obstacle in a joint step, ``least_approach``. ``pairs`` finds the gap of
@@ -376,8 +376,8 @@ class _Gaps:
         frames = [kin.clear_bodies(q)] if measured is None else [kin.clear_bodies(q), kin.clear_bodies(measured)]
         self._poses = [(rotation @ f.rotations, f.origins @ rotation.T + shift) for f in frames]
         centers = np.array([s.center for s in self._shapes])
-        at = [np.einsum('bij,bj->bi', r, centers) + o for r, o in self._poses]
-        self._arms = at[0] - self._poses[0][1]  # from the origin of each body to the middle of its sphere
+        at = np.array([np.einsum('bij,bj->bi', r, centers) + o for r, o in self._poses])  # poses x bodies x 3
+        self._arms = at - np.array([o for _, o in self._poses])  # from the origin of each body to its middle
         self._radii = np.array([s.radius_m for s in self._shapes])
         self._clearance = np.array([
             stream.fingertip_clearance_m if s.fingertip else stream.link_clearance_m for s in self._shapes
@@ -389,7 +389,7 @@ class _Gaps:
         # Each coordinate of the offset from an obstacle to a point of a sphere is in [low, high]. A point outside the
         # obstacle has the offset over its length as its normal; a point inside has the normal of a face.
         lower, upper = self._lower, self._upper
-        near, far = at[0][:, None] - self._radii[:, None, None], at[0][:, None] + self._radii[:, None, None]
+        near, far = at[:, :, None] - self._radii[:, None, None], at[:, :, None] + self._radii[:, None, None]
         low, high = near - np.clip(near, lower, upper), far - np.clip(far, lower, upper)
         shortest = np.linalg.norm(np.where(low > 0, low, np.minimum(high, 0.0)), axis=-1, keepdims=True)
         outside = shortest > 0
@@ -410,18 +410,18 @@ class _Gaps:
 
     def least_approach(self, x: np.ndarray) -> np.ndarray:
         """A lower limit of how far the joint step ``x`` from ``q`` moves a point of each body along its normal to each
-        obstacle (bodies x obstacles)."""
+        obstacle (bodies x obstacles), over the points of each pose."""
         shift, turn = self._jacobians
         turn = turn @ x
         middle = shift @ x + _cross(turn, self._arms)
         # Each coordinate of the move of a point is in the move of the middle, plus or less the radius times the
         # turn about the other two axes
         spread = self._radii[:, None] * np.sqrt(np.maximum(np.sum(turn**2, axis=1, keepdims=True) - turn**2, 0.0))
-        least, most = (middle - spread)[:, None], (middle + spread)[:, None]
+        least, most = (middle - spread)[:, :, None], (middle + spread)[:, :, None]
         low, high = self._normal_low, self._normal_high
         per_axis = np.minimum(np.minimum(low * least, low * most), np.minimum(high * least, high * most)).sum(axis=-1)
-        farthest = np.linalg.norm(middle, axis=1) + self._radii * np.linalg.norm(turn, axis=1)
-        return np.maximum(per_axis, -farthest[:, None])
+        farthest = np.linalg.norm(middle, axis=-1) + self._radii * np.linalg.norm(turn, axis=1)
+        return np.maximum(per_axis, -farthest[..., None]).min(axis=0)
 
     def pairs(self, keys: np.ndarray) -> _Pairs:
         """The pairs of each point of a body and an obstacle, for each (body, obstacle) of ``keys``, in the order of
@@ -442,8 +442,14 @@ class _Gaps:
         low, high = self._lower[boxes], self._upper[boxes]
         at = [np.concatenate(points) for points in zip(*(self._points(b) for b in body), strict=True)]
         distance, normal = box_distances(at[0], low, high)
-        for points in at[1:]:  # the arm sags below the joints sent and lags them
-            distance = np.minimum(distance, box_distances(points, low, high)[0])
+        arm = at[0] - self._poses[0][1][bodies]
+        # The arm sags below the joints sent and lags them. The step turns each pose by the same joints.
+        for points, (_, origins) in zip(at[1:], self._poses[1:], strict=True):
+            other, other_normal = box_distances(points, low, high)
+            nearer = (other < distance)[:, None]
+            distance = np.minimum(distance, other)
+            normal = np.where(nearer, other_normal, normal)
+            arm = np.where(nearer, points - origins[bodies], arm)
         cover = np.concatenate([shapes[b].cover_m for b in body])
         found = _Pairs(
             bodies * len(self._boxes) + boxes,
@@ -452,7 +458,7 @@ class _Gaps:
             boxes,
             distance - cover - self._clearance[bodies],
             normal,
-            _cross(at[0] - self._poses[0][1][bodies], normal),
+            _cross(arm, normal),
         )
         cuts = np.cumsum(sizes)[:-1]
         return [_Pairs(*fields) for fields in zip(*(np.split(f, cuts) for f in found), strict=True)]
