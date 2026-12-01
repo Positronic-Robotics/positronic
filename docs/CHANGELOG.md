@@ -22,14 +22,15 @@
 - Each RoboLab reset token names the camera set of its eval, so one RoboLab env server serves every camera set of its robot. Evals that render two camera sets can share one server. `serve_robolab` and the server take no camera set, and `serve_robolab` takes only keyword arguments ([#1373](https://github.com/Positronic-Robotics/positronic/pull/1373))
 - A sim trial states what each model call costs on its clock with `inference_charge` (`--inference_charge`): `wall`, the default, `server` or `none`. `server` charges the time that the server reports it computed for the call, without its wait for an inference slot. A call that reports no time costs its wall time. The flag replaces `--charge_inference_time`, and an episode records the choice as `eval.inference_charge` in place of `eval.charge_inference_time`. Under `server`, each `policy.submit` span holds the charged time as `charged_ms`. `RoboarenaPolicy` reads the `server_timing` of an openpi-style answer.
 
-### Platform client
-- An `EndpointOutcome` of a rig plan carries `items_succeeded` and `items_total`, the items that the kept episodes succeeded on, of all the items that their tasks give. Both are absent where no kept episode has an item count, and an answer without them parses as before. `positronic eval status` prints the outcome of each endpoint, the report and the replay as plain lines: `Report: <url>` in place of a dict. `positronic-platform-client` goes to 0.47.49
-
 ### Vendors
 - The LeRobot 0.3.3 export gives one frame for an episode of one step. Before, it gave no frame
 - `docker/Dockerfile.training` takes `EXTRAS`, more arguments of `uv sync`. `--build-arg EXTRAS='--extra lerobot_0_3_3 --no-dev'` builds an image with the ACT trainer
 - The OpenPI vendor and `docker/Dockerfile.serve-pi05-droid` fetch the PaliGemma tokenizer from `https://data.phail.ai/assets/paligemma_tokenizer.model`. The file is the same.
 - The OpenPI and Galaxea servers wait `WARMUP_DEADLINE_S` (1800 s) for their model subprocess to start. The OpenPI server waited 300 s, so a start on a slow disk ended the server before the published deadline.
+
+### Platform client
+- `positronic eval download --id=<hex id> --output_dir=<dir>` downloads each file that a finished run stored, for a simulator run and for a lab rig plan. A submission of several evals puts the files of each eval in a directory of its own, and `--eval` downloads one eval. A second run downloads only the files that are not complete. When the platform gives the run a replay page or a report page, the command links them in `<dir>/links.md` ([usage](../positronic/cli/eval/download.md)). `positronic-platform-client` goes to 0.47.49, and `positronic` goes to 0.4.13
+- An `EndpointOutcome` of a rig plan carries `items_succeeded` and `items_total`, the items that the kept episodes succeeded on, of all the items that their tasks give. Both are absent where no kept episode has an item count, and an answer without them parses as before. `positronic eval status` prints the outcome of each endpoint, the report and the replay as plain lines: `Report: <url>` in place of a dict. `positronic-platform-client` goes to 0.47.50
 
 ## [0.4.6] - 2026-11-12
 

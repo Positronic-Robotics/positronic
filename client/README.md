@@ -320,7 +320,8 @@ succeeded on, and all the items that their tasks give. The two are absent where 
 an answer from a platform that does not send them. `positronic eval status` prints the outcome of each endpoint,
 the report and the replay as plain lines.
 `artifacts.result` names the prefix of the episodes. To download them, call `submissions.artifacts`
-as the account that filed the plan: it gives a signed URL for each file. An episode is every file
+as the account that filed the plan, or as a member of the organization it was filed for: it gives a
+signed URL for each file. An episode is every file
 under its prefix. An organization with a customer grant also finds the episodes in its client's bucket.
 
 The answer to `submissions.create` carries `resolved`, the plan as the rig runs it:
@@ -456,9 +457,11 @@ uv run positronic eval status --id=<hex id>
 uv run positronic eval list
 uv run positronic eval cancel --id=<hex id>
 uv run positronic eval catalog
+uv run positronic eval download --id=<hex id> --output_dir=<dir>
 ```
 
 `positronic/cli/examples/` runs the whole flow end to end.
+`eval download` downloads each file of a finished run ([usage](../positronic/cli/eval/download.md)).
 
 A command that fails exits with a status that tells whose fault the failure is:
 

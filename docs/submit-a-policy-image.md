@@ -580,7 +580,8 @@ log cannot:
 
 `submissions.artifacts` lists what a finished run wrote, one page at a time, and it is the only
 route to an episode: a signed link covers one key, and the bucket refuses a listing. The
-client calls it with `list_artifacts`, and `positronic eval` has no command for it.
+client calls it with `list_artifacts`, and `positronic eval download` downloads each file of a run
+([usage](../positronic/cli/eval/download.md)).
 
 - Read `result.json` first. Its `episode_locations` lists the addresses of the episodes. Where it
   is absent, its `attempt_location` gives the address.
