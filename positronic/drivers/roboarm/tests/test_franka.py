@@ -3,7 +3,7 @@ import logging
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -109,6 +109,42 @@ class _ArmState:
     error_message: str
 
 
+class _SideKind(Enum):
+    SURFACE = 0
+    VIRTUAL = 1
+
+
+@dataclass(frozen=True)
+class _Side:
+    """A ``pf.Side``: what the guard reports of one side of the box."""
+
+    name: str
+    kind: _SideKind
+    n: np.ndarray
+    d: float
+    pad_allowance: float
+    rigid_allowance: float
+
+
+@dataclass(frozen=True)
+class _Bounds:
+    """A ``pf.WorkspaceBounds``: the box that the guard holds."""
+
+    sides: list[_Side]
+    base_pose: np.ndarray
+    hash: str
+
+
+DESK_AND_BACK = _Bounds(
+    sides=[
+        _Side('back', _SideKind.VIRTUAL, np.array([1.0, 0.0, 0.0]), 0.1, -0.02, -0.02),
+        _Side('desk', _SideKind.SURFACE, np.array([0.0, 0.0, 1.0]), -0.015, 0.004, -0.01),
+    ],
+    base_pose=np.array([[1.0, 0.0, 0.0, 0.2], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),
+    hash='0123456789abcdef',
+)
+
+
 class FakeArm:
     """In-memory ``pf.Robot``: a commanded joint target is reached after ``polls_to_reach`` reads of ``goal``.
 
@@ -137,6 +173,7 @@ class FakeArm:
         self.goal_status = goal_status
         # The flange pose every state reports, and the flange pose each IK call was asked for.
         self.flange_pose = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        self.workspace_bounds: _Bounds | None = None
         self.ik_targets: list[np.ndarray] = []
 
     def _record(self, call: Call) -> None:
@@ -3262,6 +3299,44 @@ def test_a_run_sends_the_model_the_arm_reports_when_a_recover_call_connects_it(d
     [meta] = [data for _, data in run.meta.emitted]
     assert 'xyz="0 0 0.2"' in meta[roboarm_keys.URDF]
     assert meta[roboarm_keys.JOINT_NAMES] == [f'joint{i}' for i in range(1, 8)]
+
+
+def test_the_model_a_run_sends_carries_the_box_the_arm_holds(desk, world):
+    arm = FakeArm(PARK)
+    arm.workspace_bounds = DESK_AND_BACK
+    run = _start_run(world, _driver(arm))
+
+    [meta] = [data for _, data in run.meta.emitted]
+    assert meta[roboarm_keys.WORKSPACE_BOUNDS] == {
+        roboarm_keys.BOUNDS_HASH: '0123456789abcdef',
+        roboarm_keys.BOUNDS_BASE_POSE: DESK_AND_BACK.base_pose.tolist(),
+        roboarm_keys.BOUNDS_SIDES: [
+            {
+                roboarm_keys.SIDE_NAME: 'back',
+                roboarm_keys.SIDE_KIND: 'virtual',
+                roboarm_keys.SIDE_NORMAL: [1.0, 0.0, 0.0],
+                roboarm_keys.SIDE_OFFSET: 0.1,
+                roboarm_keys.SIDE_PAD_ALLOWANCE: -0.02,
+                roboarm_keys.SIDE_RIGID_ALLOWANCE: -0.02,
+            },
+            {
+                roboarm_keys.SIDE_NAME: 'desk',
+                roboarm_keys.SIDE_KIND: 'surface',
+                roboarm_keys.SIDE_NORMAL: [0.0, 0.0, 1.0],
+                roboarm_keys.SIDE_OFFSET: -0.015,
+                roboarm_keys.SIDE_PAD_ALLOWANCE: 0.004,
+                roboarm_keys.SIDE_RIGID_ALLOWANCE: -0.01,
+            },
+        ],
+    }
+    assert meta[roboarm_keys.JOINT_NAMES] == [f'joint{i}' for i in range(1, 8)]
+
+
+def test_the_model_of_an_arm_with_no_box_carries_only_the_model(desk, world):
+    run = _start_run(world, _driver(FakeArm(PARK)))
+
+    [meta] = [data for _, data in run.meta.emitted]
+    assert meta.keys() == {roboarm_keys.URDF, roboarm_keys.JOINT_NAMES, roboarm_keys.MESHES, roboarm_keys.GRIPPER}
 
 
 def test_a_recover_call_after_another_login_releases_control_connects_with_no_reboot(desk, world, monkeypatch):

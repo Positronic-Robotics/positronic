@@ -58,6 +58,25 @@ def _flange_to_gripper() -> geom.Transform3D:
     return frame_transform(bundled_franka_model()[roboarm_keys.URDF], FLANGE_LINK, GRIPPER_SITE)
 
 
+def _workspace_bounds_meta(bounds: 'pf.WorkspaceBounds') -> dict[str, Any]:
+    """The box as plain values, in the shape that ``roboarm_keys.WORKSPACE_BOUNDS`` states."""
+    return {
+        roboarm_keys.BOUNDS_HASH: bounds.hash,
+        roboarm_keys.BOUNDS_BASE_POSE: np.asarray(bounds.base_pose, dtype=np.float64).tolist(),
+        roboarm_keys.BOUNDS_SIDES: [
+            {
+                roboarm_keys.SIDE_NAME: side.name,
+                roboarm_keys.SIDE_KIND: side.kind.name.lower(),
+                roboarm_keys.SIDE_NORMAL: np.asarray(side.n, dtype=np.float64).tolist(),
+                roboarm_keys.SIDE_OFFSET: float(side.d),
+                roboarm_keys.SIDE_PAD_ALLOWANCE: float(side.pad_allowance),
+                roboarm_keys.SIDE_RIGID_ALLOWANCE: float(side.rigid_allowance),
+            }
+            for side in bounds.sides
+        ],
+    }
+
+
 def _check_error(is_error, was_error):
     return is_error, is_error and not was_error
 
@@ -970,7 +989,8 @@ class Robot(pimm.ControlSystem):
         max_gripper_point_speed: float | None = 0.7,
     ) -> None:
         """
-        A run sends the model the arm reports each time it connects, and no model before its first connection.
+        A run sends the model the arm reports each time it connects, and no model before its first connection. The
+        model carries the workspace box that the arm holds at that connection, if it holds one.
 
         :param ip: IP address of the robot.
         :param relative_dynamics_factor: Relative dynamics factor in (0, 1]. Smaller values are more conservative.
@@ -1043,12 +1063,15 @@ class Robot(pimm.ControlSystem):
         # TODO: The arm driver should not own the gripper. Move the 2F-85 model to the gripper driver
         # (drivers/gripper) and compose the arm and gripper together at the embodiment level.
         gripper = attach_robotiq_2f85(root, meshes)
-        return {
+        meta = {
             roboarm_keys.URDF: ET.tostring(root, encoding='unicode'),
             roboarm_keys.JOINT_NAMES: _revolute_joint_names(urdf_xml),
             roboarm_keys.MESHES: meshes,
             roboarm_keys.GRIPPER: gripper,
         }
+        if (bounds := robot.workspace_bounds) is not None:
+            meta[roboarm_keys.WORKSPACE_BOUNDS] = _workspace_bounds_meta(bounds)
+        return meta
 
     def _init_robot(self, robot):
         coeff = self._collision_coeff
