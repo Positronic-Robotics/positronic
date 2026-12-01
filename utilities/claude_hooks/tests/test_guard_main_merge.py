@@ -547,8 +547,17 @@ def test_an_auto_merge_change_in_another_repository_is_not_told_a_merge_form(git
     assert f'`{flag}`' in denial and 'gh pr merge 566 -R' not in denial
 
 
-def test_an_auto_merge_word_as_a_flag_value_still_gets_the_merge_form(git):
-    denial = verdict(git, 'gh pr merge 566 -R someone/other --subject --auto && echo done')
+@pytest.mark.parametrize(
+    'cmd',
+    [
+        'gh pr merge 566 -R someone/other --subject --auto && echo done',
+        'gh pr merge 566 -R someone/other --auto=false && echo done',
+        'gh pr merge 566 -R someone/other --disable-auto=0 && echo done',
+    ],
+)
+def test_a_merge_that_sets_no_auto_merge_still_gets_the_merge_form(git, cmd):
+    """An auto-merge word as another flag's value, or an auto-merge flag set false, leaves a plain merge."""
+    denial = verdict(git, cmd)
     assert denial is not None and '`gh pr merge 566 -R someone/other`' in denial
 
 

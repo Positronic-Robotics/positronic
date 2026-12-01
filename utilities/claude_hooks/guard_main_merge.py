@@ -875,6 +875,8 @@ GH_HELP_FLAGS = ('--help', '-h')
 MATCH_HEAD_COMMIT_FLAG = '--match-head-commit'
 # `gh pr merge` flags that set or clear auto-merge in place of merging now.
 GH_AUTO_MERGE_FLAGS = ('--auto', '--disable-auto')
+# The spellings Go's strconv.ParseBool reads as false, so `--auto=false` sets no auto-merge.
+PFLAG_FALSE_VALUES = frozenset({'0', 'f', 'F', 'false', 'FALSE', 'False'})
 # `gh pr merge` flags that consume the following argument, so its value is never the pull
 # request being merged: `gh pr merge --subject 566 999` merges 999.
 GH_MERGE_VALUE_FLAGS = frozenset({
@@ -1131,8 +1133,9 @@ def _auto_merge_flag(words: list[str]) -> str:
     for w in words:
         if pending:
             pending = False
-        elif w.partition('=')[0] in GH_AUTO_MERGE_FLAGS:
-            return w.partition('=')[0]
+        elif (flag := w.partition('=')[0]) in GH_AUTO_MERGE_FLAGS:
+            if w.partition('=')[2] not in PFLAG_FALSE_VALUES:
+                return flag
         elif w.startswith('-'):
             flag, value = _gh_flag(w)
             pending = bool(flag) and not value
