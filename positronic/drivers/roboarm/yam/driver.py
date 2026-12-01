@@ -867,11 +867,10 @@ class _Arm(DriverRun[command.CommandType]):
     def _brake_to_rest(self, grip: float) -> Generator[pimm.Command, None, None]:
         """Bring a stream under the acceleration cap to rest at the joints sent, within the cap. A blocking move after
         it starts from joints the arm no longer moves away from."""
-        accel = self._stream.max_joint_accel_rad_s2
-        if accel is None or self._sent_joints is None:
-            return
         while np.any(self._sent_speed != 0.0):
-            self.command_step_toward(cast(np.ndarray, self._sent_joints), grip, accel=accel)
+            self.command_step_toward(
+                cast(np.ndarray, self._sent_joints), grip, accel=self._stream.max_joint_accel_rad_s2
+            )
             self.publish(self.observations(), RobotStatus.BUSY)
             yield self.limiter.wait()
 
