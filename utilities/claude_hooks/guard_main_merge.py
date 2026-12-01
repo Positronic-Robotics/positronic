@@ -374,7 +374,7 @@ def parse_invocations(cmd: str, cwd: str, path_exists=os.path.isdir) -> list[Inv
     return invs
 
 
-def _subcmd(words: list[str]) -> tuple[str, list[str]]:
+def subcommand(words: list[str]) -> tuple[str, list[str]]:
     """The invocation's real subcommand (skipping git's global options) and the words after it."""
     i = 0
     while i < len(words):
@@ -1072,7 +1072,7 @@ def analyze(  # noqa: C901
             if deny:
                 return deny
     invs = parse_invocations(cmd, cwd, path_exists)
-    git_invs = [(inv, *_subcmd(inv.words)) for inv in invs if inv.kind == 'git']
+    git_invs = [(inv, *subcommand(inv.words)) for inv in invs if inv.kind == 'git']
 
     def exempt(inv_dir: str | None) -> bool:
         if not guarded_slug or inv_dir is None:

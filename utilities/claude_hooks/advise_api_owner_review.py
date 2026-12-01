@@ -18,6 +18,7 @@ import logging
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import guard_main_merge
@@ -35,6 +36,19 @@ BASE = 'origin/main'
 # The hook timeout in `.claude/settings.json` is 60 s. On this repository the check takes about 20 s.
 CHECK_TIMEOUT_S = 50
 PULL_REQUEST_COMMANDS = (['pr', 'create'], ['pr', 'ready'])
+# The git commands that move HEAD. A check before one of them reads a revision that the pull request does not open.
+MOVES_HEAD = frozenset({
+    'am',
+    'checkout',
+    'cherry-pick',
+    'commit',
+    'merge',
+    'pull',
+    'rebase',
+    'reset',
+    'revert',
+    'switch',
+})
 MCP_CREATE_PULL_REQUEST = 'mcp__github__create_pull_request'
 EDIT_TOOLS = frozenset({'Edit', 'MultiEdit', 'Write'})
 
@@ -80,21 +94,38 @@ def call_directory(payload: dict) -> Path:
     return Path(payload.get(hook_payload.CWD) or Path.cwd())
 
 
-def pull_request_directories(payload: dict) -> list[Path | None]:
-    """The directory of each call in the payload that opens a pull request or marks one ready.
+@dataclass(frozen=True)
+class Unchecked:
+    """A call that opens a pull request in a checkout or at a revision that the hook cannot check."""
 
-    None is a directory that the hook cannot resolve, such as the target of `cd "$DIR"`.
-    """
+    reason: str
+
+
+UNRESOLVED_DIRECTORY = Unchecked('the hook cannot tell which checkout the command runs in.')
+HEAD_MOVES_FIRST = Unchecked(
+    'the command moves HEAD before it opens the pull request, so the hook cannot check that revision. Run the git '
+    'command and the pull request command as two tool calls.'
+)
+
+
+def pull_request_targets(payload: dict) -> list[Path | Unchecked]:
+    """The directory of each call in the payload that opens a pull request or marks one ready."""
     if hook_payload.tool_name(payload) == MCP_CREATE_PULL_REQUEST:
         return [call_directory(payload)]
     if hook_payload.tool_name(payload) != 'Bash':
         return []
     calls = guard_main_merge.parse_invocations(hook_payload.command(payload), str(call_directory(payload)))
-    return [
-        None if call.dir is None else Path(call.dir)
-        for call in calls
-        if call.kind == 'gh' and call.words[:2] in PULL_REQUEST_COMMANDS
-    ]
+    targets: list[Path | Unchecked] = []
+    head_moves = False
+    for call in calls:
+        if call.kind == 'git':
+            head_moves = head_moves or guard_main_merge.subcommand(call.words)[0] in MOVES_HEAD
+        elif call.kind == 'gh' and call.words[:2] in PULL_REQUEST_COMMANDS:
+            if head_moves:
+                targets.append(HEAD_MOVES_FIRST)
+            else:
+                targets.append(UNRESOLVED_DIRECTORY if call.dir is None else Path(call.dir))
+    return targets
 
 
 def advice_marker(payload: dict, path: str) -> Path | None:
@@ -141,16 +172,16 @@ def edit_advice(payload: dict, target: Path) -> str | None:
     return EDIT_ADVICE.format(path=path, owners=', '.join(config.owners))
 
 
-def pull_request_advice(directory: Path | None) -> str | None:
-    if directory is None:
-        return CHECK_FAILED_ADVICE.format(error='the hook cannot tell which checkout the command runs in.')
-    root = checkout_of(directory)
+def pull_request_advice(target: Path | Unchecked) -> str | None:
+    if isinstance(target, Unchecked):
+        return CHECK_FAILED_ADVICE.format(error=target.reason)
+    root = checkout_of(target)
     return None if root is None else check_report(root)
 
 
 def advice(payload: dict) -> str | None:
-    if directories := pull_request_directories(payload):
-        texts = [text for directory in dict.fromkeys(directories) if (text := pull_request_advice(directory))]
+    if targets := pull_request_targets(payload):
+        texts = [text for target in dict.fromkeys(targets) if (text := pull_request_advice(target))]
         return '\n\n'.join(texts) or None
     if hook_payload.tool_name(payload) not in EDIT_TOOLS or not hook_payload.target_path(payload):
         return None

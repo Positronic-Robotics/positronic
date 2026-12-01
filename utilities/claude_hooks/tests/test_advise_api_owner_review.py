@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -158,6 +159,17 @@ def test_a_pull_request_from_a_directory_the_hook_cannot_resolve_says_so(check_r
     assert commands == []
 
 
+@pytest.mark.parametrize(
+    'command', ['git commit -m change && gh pr create --fill', 'git -C . commit -am change; git push && gh pr ready 12']
+)
+def test_a_pull_request_after_a_commit_in_the_same_command_says_to_split_it(command, check_run):
+    commands = check_run(subprocess.CompletedProcess([], 1, stdout=REPORT, stderr=''))
+    text = advise.advice(bash(command))
+    assert text is not None
+    assert 'two tool calls' in text
+    assert commands == []
+
+
 def test_an_edit_in_another_checkout_gets_the_advice(other_checkout):
     text = advise.advice(edit(str(other_checkout / 'pimm' / 'world.py')))
     assert text is not None
@@ -219,4 +231,6 @@ def test_the_project_settings_wire_the_hook_for_edits_shell_commands_and_github_
         for entry in settings['hooks'][hook_payload.PRE_TOOL_USE]
         if any(HOOK.name in handler[hook_payload.COMMAND] for handler in entry['hooks'])
     ]
-    assert matchers == ['Bash|Edit|Write|MultiEdit|mcp__github__.*']
+    assert len(matchers) == 1
+    for tool in ('Bash', 'Edit', 'Write', 'MultiEdit', advise.MCP_CREATE_PULL_REQUEST):
+        assert re.fullmatch(matchers[0], tool), tool
