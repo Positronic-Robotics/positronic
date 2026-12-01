@@ -109,14 +109,18 @@ def advice_marker(payload: dict, path: str) -> Path | None:
 def check_report(root: Path) -> str | None:
     """The advice from a run of the check of `root` on its `HEAD`, or None when the check finds nothing."""
     command = [sys.executable, '-I', str(root / CHECK_FILE), '--base', BASE, '--head', 'HEAD']
+    # The hook only advises, so a check that fails must not block the tool call. The advice tells the agent to run it.
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=CHECK_TIMEOUT_S)
     except subprocess.TimeoutExpired:
+        logger.error('API owner review hook: the check of %s did not finish in %s s', root, CHECK_TIMEOUT_S)
         return CHECK_FAILED_ADVICE.format(error=f'it did not finish in {CHECK_TIMEOUT_S} s.')
     if result.returncode == 0:
         return None
     if not result.stdout.strip():
-        return CHECK_FAILED_ADVICE.format(error=result.stderr.strip() or f'exit status {result.returncode}.')
+        error = result.stderr.strip() or f'exit status {result.returncode}.'
+        logger.error('API owner review hook: the check of %s failed: %s', root, error)
+        return CHECK_FAILED_ADVICE.format(error=error)
     return PULL_REQUEST_ADVICE.format(report=result.stdout.strip())
 
 
