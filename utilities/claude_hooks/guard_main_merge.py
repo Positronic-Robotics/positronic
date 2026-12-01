@@ -10,7 +10,7 @@ needs a receipt for each pull request it takes (see `merged_along_with`).
 A GitHub MCP call that merges a pull request answers to the same receipt, and one that commits onto
 `main` is refused (`analyze_mcp`).
 
-A merge in another repository is allowed in one exact form (`_is_exact_merge_in_another_repository`): that
+A merge in another repository is allowed in one exact form (`_exact_form_repository`, `_is_another_repository`): that
 repository keeps its own merge contract. Every other form stays guarded.
 
 Scope: the git-command guards apply only to invocations that operate on THIS repo — same
@@ -1042,20 +1042,102 @@ def _repository_of_exact_form_run_alone(words: list[str], cmd: str) -> str:
     return _repository_of_exact_merge_form(words)
 
 
-def _is_exact_merge_in_another_repository(
-    words: list[str], guarded_slug: str, cmd: str, gh_repo_env: str, canonical=canonical_repository
-) -> bool:
-    """Whether `gh <words>` in `cmd` merges in a repository other than `guarded_slug`, in the one exempt form.
+def _exact_form_repository(words: list[str], cmd: str, gh_repo_env: str) -> str:
+    """`owner/repo` when `gh <words>` is the exact form run alone in `cmd`; '' otherwise.
 
-    Any substitution, expansion or `GH_REPO` can still select the guarded repository, so each one says no.
-    The merge runs alone, as a guarded one must, so one command makes only the two lookups of one merge.
+    Any substitution, expansion or `GH_REPO` can still select the guarded repository, so each one gives ''.
     """
     if gh_repo_env or sets_gh_repo(cmd):
-        return False
-    repo = _repository_of_exact_form_run_alone(words, cmd)
-    if not (repo and guarded_slug) or repo == guarded_slug:
-        return False
-    return not _names_guarded(repo, guarded_slug, canonical)
+        return ''
+    return _repository_of_exact_form_run_alone(words, cmd)
+
+
+def _is_another_repository(repo: str, guarded_slug: str, canonical) -> bool:
+    """Whether GitHub names `repo` a repository other than `guarded_slug`.
+
+    The exact form runs alone, as a guarded merge must, so one command makes only the two lookups of one merge.
+    """
+    return bool(guarded_slug) and repo != guarded_slug and not _names_guarded(repo, guarded_slug, canonical)
+
+
+def _auto_merge_flag(words: list[str]) -> str:
+    """The flag of `GH_AUTO_MERGE_FLAGS` that `gh <words>` carries, read past each flag's value; '' for none."""
+    pending = False
+    for w in words:
+        if pending:
+            pending = False
+        elif (flag := w.partition('=')[0]) in GH_AUTO_MERGE_FLAGS:
+            if w.partition('=')[2] not in PFLAG_FALSE_VALUES:
+                return flag
+        elif w.startswith('-'):
+            flag, value = _gh_flag(w)
+            pending = bool(flag) and not value
+    return ''
+
+
+def _other_repository_form(number: int, repo: str, words: list[str]) -> str:
+    """The exact form that merges `number` in `repo`, with each flag of `gh <words>` that the exact form takes.
+
+    A flag the exact form refuses is dropped with its value, and so is a second flag of one name.
+    """
+    kept = [f'gh pr merge {number} -R {repo}']
+    seen = {GH_REPO_FLAGS[-1]}
+    rest = iter(words)
+    for word in rest:
+        if not word.startswith('-'):
+            continue
+        flag, eq, value = word.partition('=') if word.startswith('--') else (word, '', '')
+        takes_value = flag in GH_MERGE_VALUE_FLAGS
+        if takes_value and not eq:
+            value = next(rest, None)
+            if value is None:
+                break
+        name = EXACT_MERGE_FLAGS.get(flag)
+        if name is None or name in seen or (eq and not takes_value):
+            continue
+        seen.add(name)
+        kept.append(f'{flag} {shlex.quote(value)}' if takes_value else flag)
+    return ' '.join(kept)
+
+
+def _unreceipted_merge_msg(
+    number: int,
+    target: str,
+    words: list[str],
+    inv_dir: str | None,
+    guarded_slug: str,
+    git: GitInfo,
+    cmd: str,
+    gh_repo_env: str,
+    canonical,
+    exact_form_names_guarded: bool,
+) -> str:
+    """The deny message for a merge that `_gh_repo` does not place in `guarded_slug`.
+
+    `exact_form_names_guarded` says the command is the exact form run alone and GitHub names its repository
+    `guarded_slug`, which the caller has already looked up.
+    """
+    if not guarded_slug:
+        return UNGUARDED_MERGE_MSG
+    names = {'number': number, 'guarded': guarded_slug}
+    if gh_repo_env:
+        return GH_REPO_ENV_MERGE_MSG.format(**names)
+    if sets_gh_repo(cmd):
+        return GH_REPO_ASSIGNMENT_MERGE_MSG.format(**names)
+    if target:
+        m = GH_REPO_SELECTOR_RE.fullmatch(target.casefold())
+        slug = m.group(1).casefold() if m else ''
+        if slug in ('', guarded_slug):
+            return REPOSITORY_SPELLING_MERGE_MSG.format(repo=target, **names)
+    else:
+        slug = repo_slug(git.origin_url(inv_dir)) if inv_dir is not None else ''
+        if not slug:
+            return DIRECTORY_MERGE_MSG.format(**names)
+    if exact_form_names_guarded or _names_guarded(slug, guarded_slug, canonical):
+        return OLD_NAME_MERGE_MSG.format(repo=target or slug, **names)
+    if flag := _auto_merge_flag(words):
+        return OTHER_REPOSITORY_AUTO_MERGE_MSG.format(repo=slug, flag=flag)
+    return OTHER_REPOSITORY_MERGE_MSG.format(repo=slug, form=_other_repository_form(number, slug, words), **names)
 
 
 def _push_dest_slug(inv_dir: str | None, rest: list[str], git: GitInfo) -> str:  # noqa: C901
@@ -1108,74 +1190,6 @@ def _push_dest_slug(inv_dir: str | None, rest: list[str], git: GitInfo) -> str: 
     if inv_dir is None:
         return ''
     return repo_slug(git.remote_url(inv_dir, remote))
-
-
-def _other_repository_form(number: int, repo: str, words: list[str]) -> str:
-    """The exact form that merges `number` in `repo`, with the head commit `gh <words>` requires, if any."""
-    form = f'gh pr merge {number} -R {repo}'
-    pending = ''
-    for w in words:
-        if pending:
-            if pending == MATCH_HEAD_COMMIT_FLAG:
-                return f'{form} {MATCH_HEAD_COMMIT_FLAG} {w}'
-            pending = ''
-        elif w.startswith('-'):
-            flag, value = _gh_flag(w)
-            if flag == MATCH_HEAD_COMMIT_FLAG and value:
-                return f'{form} {MATCH_HEAD_COMMIT_FLAG} {value}'
-            pending = flag if flag and not value else ''
-    return form
-
-
-def _auto_merge_flag(words: list[str]) -> str:
-    """The flag of `GH_AUTO_MERGE_FLAGS` that `gh <words>` carries, read past each flag's value; '' for none."""
-    pending = False
-    for w in words:
-        if pending:
-            pending = False
-        elif (flag := w.partition('=')[0]) in GH_AUTO_MERGE_FLAGS:
-            if w.partition('=')[2] not in PFLAG_FALSE_VALUES:
-                return flag
-        elif w.startswith('-'):
-            flag, value = _gh_flag(w)
-            pending = bool(flag) and not value
-    return ''
-
-
-def _unreceipted_merge_msg(
-    number: int,
-    target: str,
-    words: list[str],
-    inv_dir: str | None,
-    guarded_slug: str,
-    git: GitInfo,
-    cmd: str,
-    gh_repo_env: str,
-    canonical,
-) -> str:
-    """The deny message for a merge that `_gh_repo` does not place in `guarded_slug`."""
-    if not guarded_slug:
-        return UNGUARDED_MERGE_MSG
-    names = {'number': number, 'guarded': guarded_slug}
-    if gh_repo_env:
-        return GH_REPO_ENV_MERGE_MSG.format(**names)
-    if sets_gh_repo(cmd):
-        return GH_REPO_ASSIGNMENT_MERGE_MSG.format(**names)
-    if target:
-        m = GH_REPO_SELECTOR_RE.fullmatch(target.casefold())
-        slug = m.group(1).casefold() if m else ''
-        if slug in ('', guarded_slug):
-            return REPOSITORY_SPELLING_MERGE_MSG.format(repo=target, **names)
-    else:
-        slug = repo_slug(git.origin_url(inv_dir)) if inv_dir is not None else ''
-        if not slug:
-            return DIRECTORY_MERGE_MSG.format(**names)
-    # The exact form run alone was already looked up, and reaches here only when GitHub names it `guarded_slug`.
-    if _repository_of_exact_form_run_alone(words, cmd) or _names_guarded(slug, guarded_slug, canonical):
-        return OLD_NAME_MERGE_MSG.format(repo=target or slug, **names)
-    if flag := _auto_merge_flag(words):
-        return OTHER_REPOSITORY_AUTO_MERGE_MSG.format(repo=slug, flag=flag)
-    return OTHER_REPOSITORY_MERGE_MSG.format(repo=slug, form=_other_repository_form(number, slug, words), **names)
 
 
 def analyze(  # noqa: C901
@@ -1240,9 +1254,10 @@ def analyze(  # noqa: C901
 
     pending_merge = None
     for inv in invs:
-        if inv.kind != 'gh' or _is_exact_merge_in_another_repository(
-            inv.words, guarded_slug, cmd, gh_repo_env, canonical
-        ):
+        if inv.kind != 'gh':
+            continue
+        exact_repo = _exact_form_repository(inv.words, cmd, gh_repo_env)
+        if exact_repo and _is_another_repository(exact_repo, guarded_slug, canonical):
             continue
         is_merge, number, target = _gh_pr_merge(inv.words)
         if is_merge:
@@ -1256,7 +1271,7 @@ def analyze(  # noqa: C901
                 return MULTIPLE_MERGES_MSG
             if _gh_repo(target, inv.dir, git, cmd, gh_repo_env) != guarded_slug:
                 return _unreceipted_merge_msg(
-                    number, target, inv.words, inv.dir, guarded_slug, git, cmd, gh_repo_env, canonical
+                    number, target, inv.words, inv.dir, guarded_slug, git, cmd, gh_repo_env, canonical, bool(exact_repo)
                 )
             # Spending it here would pay for a merge a later invocation in the same command can
             # still block, so the authorization is consulted once everything else has passed.

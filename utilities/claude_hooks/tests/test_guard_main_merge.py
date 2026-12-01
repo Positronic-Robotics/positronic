@@ -520,6 +520,12 @@ def test_a_merge_run_from_another_repo_is_not_this_repository_s(git):
             'gh pr merge 566 -R someone/other --match-head-commit abc123',
         ),
         ('gh pr -R someone/other merge 566', 'gh pr merge 566 -R someone/other'),
+        ('gh pr merge 566 -R someone/other --squash --admin -d', 'gh pr merge 566 -R someone/other --squash -d'),
+        (
+            "gh pr merge 566 -R someone/other --author-email a@b.c --subject 'Fix it' && echo done",
+            "gh pr merge 566 -R someone/other --subject 'Fix it'",
+        ),
+        ('gh pr merge 566 -R someone/other --squash --rebase', 'gh pr merge 566 -R someone/other --squash'),
         (f'cd {INFRA} && gh pr merge 566', 'gh pr merge 566 -R someone/agent_infra'),
     ],
 )
@@ -558,7 +564,7 @@ def test_an_auto_merge_change_in_another_repository_is_not_told_a_merge_form(git
 def test_a_merge_that_sets_no_auto_merge_still_gets_the_merge_form(git, cmd):
     """An auto-merge word as another flag's value, or an auto-merge flag set false, leaves a plain merge."""
     denial = verdict(git, cmd)
-    assert denial is not None and '`gh pr merge 566 -R someone/other`' in denial
+    assert denial is not None and 'Run `gh pr merge 566 -R someone/other' in denial
 
 
 @pytest.mark.parametrize('cmd', ['gh pr merge 566', f'gh pr merge 566 -R {GUARDED}'])
