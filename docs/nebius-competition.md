@@ -615,6 +615,9 @@ and `reason` tell you why it failed.
 | `policy_log` | the stdout and stderr of your container | when your container printed something |
 | `diagnostics` | why the run failed, and the state of the machine | on a failed run, when the run wrote it |
 
+`positronic eval download --id=<submission id> --output_dir=<dir>` downloads each file of a run
+([usage](../positronic/cli/eval/download.md)).
+
 The links expire after 15 minutes. Run `positronic eval status` again to get new links. On a failed run,
 read `policy_log` first, if it is there. In `diagnostics`, a `vram_peak_mib` near 25 means that the
 container failed before the model got to the GPU. `container_oom_killed` tells you if the memory limit

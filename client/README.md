@@ -316,7 +316,8 @@ as the rig records each episode. A finished rig plan also carries `replay`, a pa
 episodes, `report`, a page that shows their results, and `outcome`, the kept, judged and successful
 episodes per endpoint. `replay` and `report` are absent until the platform has built each page.
 `artifacts.result` names the prefix of the episodes. To download them, call `submissions.artifacts`
-as the account that filed the plan: it gives a signed URL for each file. An episode is every file
+as the account that filed the plan, or as a member of the organization it was filed for: it gives a
+signed URL for each file. An episode is every file
 under its prefix. An organization with a customer grant also finds the episodes in its client's bucket.
 
 The answer to `submissions.create` carries `resolved`, the plan as the rig runs it:
@@ -452,9 +453,11 @@ uv run positronic eval status --id=<hex id>
 uv run positronic eval list
 uv run positronic eval cancel --id=<hex id>
 uv run positronic eval catalog
+uv run positronic eval download --id=<hex id> --output_dir=<dir>
 ```
 
 `positronic/cli/examples/` runs the whole flow end to end.
+`eval download` downloads each file of a finished run ([usage](../positronic/cli/eval/download.md)).
 
 A command that fails exits with a status that tells whose fault the failure is:
 
