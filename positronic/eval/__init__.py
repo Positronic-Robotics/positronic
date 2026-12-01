@@ -122,6 +122,9 @@ class Task:
     meta: dict[str, Any] = field(default_factory=dict)
     # What each model call costs the trial on its clock. Only a sim reads it: a real rig pays the wall time.
     inference_charge: InferenceCharge = InferenceCharge.WALL
+    # The most seconds the trial's clock advances per wall second; ``None`` lets it run as fast as the machine allows.
+    # Only a sim reads it: the clock of a real rig is the wall clock.
+    max_real_time_factor: float | None = None
 
 
 # rules-allow: stale-doc — a plan is read for what is left, which needs the landed steps marked

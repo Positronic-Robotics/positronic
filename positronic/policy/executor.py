@@ -3,6 +3,7 @@
 import concurrent.futures
 import contextvars
 import logging
+import math
 import time
 from collections.abc import Callable
 from concurrent.futures import CancelledError, ThreadPoolExecutor
@@ -112,6 +113,33 @@ class _ChargedAnswer(_UnchargedAnswer[T]):
             return 0.0
         remaining_ns = until_ns - self._submitted_ns - (time.monotonic_ns() - self._submitted_wall_ns)
         return max(remaining_ns / 1e9, 0.0)
+
+
+# The clock time that a paced clock saves while it runs under its rate, and may then run ahead of the rate: about one
+# action chunk, so the jitter of single steps does not slow a clock whose mean rate is under the cap.
+_PACE_CREDIT_NS = 1_000_000_000
+
+
+class _Pace:
+    """Holds a simulated clock to at most ``factor`` clock seconds per wall second, with a credit of
+    ``_PACE_CREDIT_NS``."""
+
+    def __init__(self, factor: float, clock_ns: int) -> None:
+        if not math.isfinite(factor) or factor <= 0:
+            raise ValueError(f'max_real_time_factor must be positive and finite, not {factor}')
+        self._factor = factor
+        self._clock_ns = clock_ns
+        # The wall time at which the clock may pass ``_clock_ns``.
+        self._due_wall_ns = time.monotonic_ns()
+
+    def delay_sec(self, clock_ns: int) -> float:
+        """The wall time to wait before the clock may pass ``clock_ns``."""
+        wall_ns = time.monotonic_ns()
+        if clock_ns != self._clock_ns:
+            earliest_ns = wall_ns - round(_PACE_CREDIT_NS / self._factor)
+            self._due_wall_ns = max(self._due_wall_ns, earliest_ns) + round((clock_ns - self._clock_ns) / self._factor)
+            self._clock_ns = clock_ns
+        return max(0.0, (self._due_wall_ns - wall_ns) / 1e9)
 
 
 # The charge of the call that runs in this context. Each call runs in its own copy of the submitter's context.
@@ -240,8 +268,9 @@ class Executor(Runtime):
     Real execution exposes completed futures immediately and never waits for simulated time. In
     simulation, ``charge`` says what a call costs on ``clock``: ``WALL`` calls include queueing and execution
     time, ``SERVER`` calls the server time that they report with ``report_server_time``, and ``NONE`` calls hold
-    the simulator until the worker finishes. Submission and result reads belong to the control thread; submitted
-    functions must not mutate episode state.
+    the simulator until the worker finishes. ``max_real_time_factor`` holds a simulated clock to at most that many
+    seconds per wall second. Submission and result reads belong to the control thread; submitted functions must not
+    mutate episode state.
 
     ``max_in_flight`` bounds local calls until their results are read or cancelled calls finish.
     Each ``ExecutionRuntime`` owns an independent limit and workers; every answer participates in
@@ -254,11 +283,13 @@ class Executor(Runtime):
         *,
         simulated: bool,
         charge: InferenceCharge,
+        max_real_time_factor: float | None = None,
         max_in_flight: int = DEFAULT_MAX_IN_FLIGHT,
     ) -> None:
         self._clock = clock
         self._simulated = simulated
         self._charge = charge
+        self._pace = _Pace(max_real_time_factor, clock()) if simulated and max_real_time_factor is not None else None
         self._tick = -1
         self._tick_time_ns: int | None = None
         self._closed = False
@@ -396,15 +427,19 @@ class Executor(Runtime):
                 return WaitResult(WaitStatus.CAN_ADVANCE)
             now_ns = self.time_ns
             delay_sec = max((answer._delay_sec(now_ns) for answer in self._answers), default=0.0)
+            if self._pace is not None:
+                delay_sec = max(delay_sec, self._pace.delay_sec(now_ns))
             if delay_sec == 0:
                 return WaitResult(WaitStatus.CAN_ADVANCE)
             remaining_sec = (deadline_ns - time.monotonic_ns()) / 1e9
             if remaining_sec <= 0:
                 return WaitResult(WaitStatus.TIMED_OUT)
-            pending = tuple(answer.call for answer in self._answers if not answer.call.done())
-            concurrent.futures.wait(
-                pending, timeout=min(delay_sec, remaining_sec), return_when=concurrent.futures.FIRST_COMPLETED
-            )
+            if pending := tuple(answer.call for answer in self._answers if not answer.call.done()):
+                concurrent.futures.wait(
+                    pending, timeout=min(delay_sec, remaining_sec), return_when=concurrent.futures.FIRST_COMPLETED
+                )
+            else:
+                time.sleep(min(delay_sec, remaining_sec))
 
     def close(self) -> None:
         """Cancel queued calls, drain running calls, and report failures whose results were never read."""

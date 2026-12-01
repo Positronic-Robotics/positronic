@@ -22,6 +22,7 @@ _GUARDED = {
     eval_keys.SUCCESS,
     eval_keys.TERMINATED,
     eval_keys.INFERENCE_CHARGE,
+    eval_keys.MAX_REAL_TIME_FACTOR,
     eval_keys.UNIVERSE,
     eval_keys.EMBODIMENT,
     eval_keys.TIMEOUT,

@@ -31,6 +31,8 @@ MOUNTS = 'mounts'
 # What the trial charged each model call on the episode clock, an ``InferenceCharge`` value. ``wall`` on a real rig
 # whatever the task asked, since it cannot hold the world still while the model thinks.
 INFERENCE_CHARGE = 'eval.inference_charge'
+# The most seconds per wall second that a simulated trial's clock advanced, where the trial capped it.
+MAX_REAL_TIME_FACTOR = 'eval.max_real_time_factor'
 
 
 # True when the episode started with an operator override of the trial's instruction.

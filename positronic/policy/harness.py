@@ -593,6 +593,8 @@ class Harness(pimm.ControlSystem):
         meta[eval_keys.EMBODIMENT] = self._embodiment.descriptor
         charge = task.inference_charge if self._embodiment.simulated else InferenceCharge.WALL
         meta[eval_keys.INFERENCE_CHARGE] = charge.value
+        if self._embodiment.simulated and task.max_real_time_factor is not None:
+            meta[eval_keys.MAX_REAL_TIME_FACTOR] = task.max_real_time_factor
         if task.timeout_sec is not None:  # the recorder takes no nulls, and an unbounded episode has none
             meta[eval_keys.TIMEOUT] = task.timeout_sec
         meta.update(self._recorded_policy_meta(rollout.policy.meta(), runtime.metadata_snapshot()))
@@ -965,7 +967,12 @@ class Harness(pimm.ControlSystem):
         # end it. A goal that came while the scene was set stays, so the policy gets it from the first observation.
         pimm.read_updated(self.done)
 
-        runtime = Executor(clock.now_ns, simulated=self._embodiment.simulated, charge=task.inference_charge)
+        runtime = Executor(
+            clock.now_ns,
+            simulated=self._embodiment.simulated,
+            charge=task.inference_charge,
+            max_real_time_factor=task.max_real_time_factor,
+        )
         # Start the policy in the scope, so that the calls it submits before its first step count too.
         with self._telemetry.counting_encodes():
             policy_run = None

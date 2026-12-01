@@ -294,6 +294,22 @@ def test_a_local_run_stamps_its_charge_on_every_task(run_command, monkeypatch, s
     assert [task.inference_charge for task in seen] == [charged, charged]
 
 
+@pytest.mark.parametrize('states, factor', [({}, None), ({'max_real_time_factor': 0.5}, 0.5)])
+def test_a_local_run_stamps_its_cap_on_the_clock_rate_on_every_task(run_command, monkeypatch, states, factor):
+    made = [Task(instruction='t', timeout_sec=1.0) for _ in range(2)]
+    seen: list[Task] = []
+
+    def capture(policy, evals, output_dir, timing, dataset_factory, packages):
+        seen.extend(evals[0].tasks())
+
+    monkeypatch.setattr(run_module, 'main', capture)
+    eval_cfg = cfn.Config(Eval, embodiment=SimpleNamespace(simulated=True), tasks=partial(iter, made))
+
+    run_command(run_module.run, eval=eval_cfg, policy='a policy', **states)
+
+    assert [task.max_real_time_factor for task in seen] == [factor, factor]
+
+
 def test_a_local_run_refuses_an_unknown_charge(run_command):
     eval_cfg = cfn.Config(Eval, embodiment=SimpleNamespace(simulated=True), tasks=partial(iter, []))
     with pytest.raises(SystemExit, match='model'):
