@@ -9,7 +9,7 @@ import types
 from collections.abc import Callable, Iterator
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import mujoco as mj
 import numpy as np
@@ -1218,6 +1218,19 @@ def test_a_turn_to_another_posture_starts_and_stops_within_the_acceleration_cap_
     changes = np.diff(speeds[turning[0] - 1 : turning[-1] + 2], axis=0)
     assert np.max(np.abs(changes)) <= accel / yam._CONTROL_HZ * (1 + 1e-6)
     rig.loop.close()
+
+
+def test_a_capped_step_is_not_stopped_by_a_joint_a_hair_from_its_target():
+    """At the end of a turn a joint can stand 3e-20 rad from its goal. The braking limit of that joint must not round
+    to zero: the shared scale of the step would then stop every joint, and the turn would never reach its goal."""
+    kinematics = YamKinematics()
+    arm = cast(yam._Arm, types.SimpleNamespace(_joint_range=(kinematics.lower, kinematics.upper)))
+    sent, tuning = np.zeros(6), StreamTuning(max_joint_accel_rad_s2=12.0)
+    target = np.array([1.28e-4, 0.0, 0.0, 0.0, 3.39e-20, 6.35e-21])  # measured at the end of a turn around the base
+    step = yam._Arm._next_joints(
+        arm, sent, np.zeros(6), target, 1 / yam._CONTROL_HZ, tuning.max_joint_accel_rad_s2, tuning.turn_speed_rad_s
+    )
+    assert step[0] > 0.0, 'the step stopped with 0.13 mrad of the first joint left'
 
 
 @pytest.mark.parametrize(

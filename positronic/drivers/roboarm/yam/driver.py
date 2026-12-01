@@ -539,7 +539,11 @@ class _Arm(DriverRun[command.CommandType]):
         # No faster than the joint can stop from in the step left, with a change of `accel * elapsed` a tick, and no
         # faster a change than that. The continuous sqrt(2 a d) brakes a tick late and passes the target.
         brake = accel * elapsed
-        limit = np.minimum(np.sqrt(brake**2 / 4 + 2.0 * accel * np.abs(step)) - brake / 2, top)
+        # The form without the subtraction: `sqrt(b**2 / 4 + 2 a d) - b / 2` rounds to zero for a very small `d`, and
+        # one joint at zero would set the shared scale below to zero and stop every joint
+        left = np.abs(step)
+        root = np.sqrt(brake**2 / 4 + 2.0 * accel * left)
+        limit = np.minimum(2.0 * accel * left / (root + brake / 2), top)
         # One scale for every joint keeps the step on its line to ``target``; a joint at rest there limits nothing
         raw = step / elapsed
         moving = raw != 0
