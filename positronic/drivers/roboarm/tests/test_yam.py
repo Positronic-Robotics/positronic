@@ -1263,6 +1263,7 @@ def test_a_blocking_move_that_interrupts_a_capped_stream_brakes_it_within_the_ca
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
     try:
         rig.ready()
+        rig.vendor.speed = 0.3  # the chain lags its commands, as a real one does
         sent, send = [], rig.vendor.command_joint_pos
 
         def record(joint_pos: np.ndarray) -> None:
