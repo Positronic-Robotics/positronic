@@ -531,6 +531,27 @@ def test_a_merge_in_another_repository_out_of_the_exact_form_is_told_that_form_a
     assert verdict(git, exact_form) is None
 
 
+@pytest.mark.parametrize(
+    ('cmd', 'flag'),
+    [
+        ('gh pr merge 566 -R someone/other --disable-auto', '--disable-auto'),
+        ('gh pr merge 566 -R someone/other --auto --squash', '--auto'),
+        ('gh pr merge 566 --auto=true -R someone/other', '--auto'),
+        (f'cd {INFRA} && gh pr merge 566 --disable-auto', '--disable-auto'),
+    ],
+)
+def test_an_auto_merge_change_in_another_repository_is_not_told_a_merge_form(git, cmd, flag):
+    """The exact form merges at once, so naming it for an auto-merge change would turn the command into a merge."""
+    denial = verdict(git, cmd)
+    assert denial is not None and '!allow_merge' not in denial
+    assert f'`{flag}`' in denial and 'gh pr merge 566 -R' not in denial
+
+
+def test_an_auto_merge_word_as_a_flag_value_still_gets_the_merge_form(git):
+    denial = verdict(git, 'gh pr merge 566 -R someone/other --subject --auto && echo done')
+    assert denial is not None and '`gh pr merge 566 -R someone/other`' in denial
+
+
 @pytest.mark.parametrize('cmd', ['gh pr merge 566', f'gh pr merge 566 -R {GUARDED}'])
 def test_a_merge_into_this_repository_without_a_receipt_is_told_to_get_one(git, cmd):
     assert verdict(git, cmd) == gmm.GH_MERGE_MSG

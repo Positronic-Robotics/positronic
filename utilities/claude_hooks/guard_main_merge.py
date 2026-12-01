@@ -70,6 +70,12 @@ OTHER_REPOSITORY_MERGE_MSG = (
     ' method, `--delete-branch`, `--subject`, `--body`, `--body-file`, `--match-head-commit` and a'
     ' `GH_TOKEN=$(cat <file>)` prefix. This merge needs no authorization from chat.'
 )
+OTHER_REPOSITORY_AUTO_MERGE_MSG = (
+    'BLOCKED: this command is in another repository, `{repo}`, and `{flag}` makes it set or clear auto-merge'
+    ' instead of merging now. The guard lets a command there run in one exact form only, which merges at once and'
+    ' takes neither `--auto` nor `--disable-auto`, so no form of this command passes. Set or clear auto-merge on'
+    ' the pull request page on GitHub.'
+)
 # The denials of a merge the guard blocks without reading a receipt: each names the change after which one applies.
 RECEIPT_FORM = (
     ' A `!allow_merge {number}` receipt applies only to `gh pr merge {number}`, with the flags it already has, run'
@@ -867,6 +873,8 @@ GH_REPO_FLAGS = ('-R', '--repo')
 GH_HELP_FLAGS = ('--help', '-h')
 # The precondition that the pull request head is still the commit the merge names.
 MATCH_HEAD_COMMIT_FLAG = '--match-head-commit'
+# `gh pr merge` flags that set or clear auto-merge in place of merging now.
+GH_AUTO_MERGE_FLAGS = ('--auto', '--disable-auto')
 # `gh pr merge` flags that consume the following argument, so its value is never the pull
 # request being merged: `gh pr merge --subject 566 999` merges 999.
 GH_MERGE_VALUE_FLAGS = frozenset({
@@ -1117,6 +1125,20 @@ def _other_repository_form(number: int, repo: str, words: list[str]) -> str:
     return form
 
 
+def _auto_merge_flag(words: list[str]) -> str:
+    """The flag of `GH_AUTO_MERGE_FLAGS` that `gh <words>` carries, read past each flag's value; '' for none."""
+    pending = False
+    for w in words:
+        if pending:
+            pending = False
+        elif w.partition('=')[0] in GH_AUTO_MERGE_FLAGS:
+            return w.partition('=')[0]
+        elif w.startswith('-'):
+            flag, value = _gh_flag(w)
+            pending = bool(flag) and not value
+    return ''
+
+
 def _unreceipted_merge_msg(
     number: int,
     target: str,
@@ -1148,6 +1170,8 @@ def _unreceipted_merge_msg(
     # The exact form run alone was already looked up, and reaches here only when GitHub names it `guarded_slug`.
     if _repository_of_exact_form_run_alone(words, cmd) or _names_guarded(slug, guarded_slug, canonical):
         return OLD_NAME_MERGE_MSG.format(repo=target or slug, **names)
+    if flag := _auto_merge_flag(words):
+        return OTHER_REPOSITORY_AUTO_MERGE_MSG.format(repo=slug, flag=flag)
     return OTHER_REPOSITORY_MERGE_MSG.format(repo=slug, form=_other_repository_form(number, slug, words), **names)
 
 
