@@ -61,6 +61,16 @@ class ControllerButtons:
             raise ValueError(f'a press count is an integer of at least 0, got {list(self.presses)}')
 
 
+@dataclass(frozen=True)
+class HeadsetSample:
+    """One message of the page on ``/ws``: the poses and the buttons of the controllers, and the age in seconds of the
+    video that the page showed (``WebXR.samples``)."""
+
+    positions: dict[str, geom.Transform3D | None]
+    buttons: dict[str, ControllerButtons | None]
+    video_age_sec: float | None
+
+
 def parse_controller_message(
     data: Mapping[str, Any],
 ) -> tuple[dict[str, geom.Transform3D | None], dict[str, ControllerButtons | None]]:
@@ -174,6 +184,15 @@ def _build_access_url(host: str, port: int, use_https: bool) -> str:
 _DELAY_BASE_RISE = 1e-3
 
 
+@dataclass(frozen=True)
+class _CountedMessage:
+    """The buttons of a message with the presses since the base of each controller, and the delay in ms of the message
+    over the delay base of its connection (``_ConnectionPresses``)."""
+
+    buttons: dict[str, ControllerButtons | None]
+    delay_over_base_ms: float
+
+
 class _ConnectionPresses:
     """The press counts of one connection on ``/ws``, from a base for each controller.
 
@@ -192,26 +211,23 @@ class _ConnectionPresses:
         self._last_received_ms = 0.0
         self._base: dict[str, tuple[int, ...]] = {}
 
-    def take(self, sent_ms: float, received_ms: float) -> float:
-        """Take a message sent at ``sent_ms`` by the page clock and received at ``received_ms``, and give its delay
-        over the delay base, in ms."""
+    def take(
+        self, buttons: Mapping[str, ControllerButtons | None], sent_ms: float, received_ms: float
+    ) -> _CountedMessage:
+        """``buttons`` of a message sent at ``sent_ms`` by the page clock and received at ``received_ms``, with the
+        presses since the base of each controller, and the delay of the message over the delay base."""
         delay_ms = received_ms - sent_ms
         risen_ms = self._delay_base_ms + _DELAY_BASE_RISE * (received_ms - self._last_received_ms)
         self._delay_base_ms = min(risen_ms, self._fresh_delay_ms, delay_ms)
         self._last_received_ms = received_ms
-        if delay_ms - self._delay_base_ms <= self._stale_ms:
-            self._fresh_delay_ms = delay_ms
-        return delay_ms - self._delay_base_ms
-
-    def counted(
-        self, buttons: Mapping[str, ControllerButtons | None], delay_over_base_ms: float
-    ) -> dict[str, ControllerButtons | None]:
-        """``buttons`` of a message with ``delay_over_base_ms`` (``take``), with the presses since the base of each
-        controller."""
+        delay_over_base_ms = delay_ms - self._delay_base_ms
         stale = delay_over_base_ms > self._stale_ms
-        return {
+        if not stale:
+            self._fresh_delay_ms = delay_ms
+        counted = {
             side: None if state is None else self._since_base(side, state, stale) for side, state in buttons.items()
         }
+        return _CountedMessage(counted, delay_over_base_ms)
 
     def _since_base(self, side: str, buttons: ControllerButtons, stale: bool) -> ControllerButtons:
         """A stale message, counts that go down, or a new number of counts set the base again."""
@@ -245,7 +261,7 @@ class WebXR(pimm.ControlSystem):
                             emits it
     - `/ws`              -> JSON controller stream from client to server. A message with a ``webrtc`` field carries a
                             WebRTC setup message of the video (``positronic.drivers.webrtc``), in both directions.
-                            ``video_age`` emits the age of the video of each message
+                            ``samples`` emits each message with the age of its video
     - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
     - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`
 
@@ -291,9 +307,10 @@ class WebXR(pimm.ControlSystem):
         self.page_input = pimm.ControlSystemEmitter(self)
         self.controller_positions = pimm.ControlSystemEmitter(self)
         self.buttons = pimm.ControlSystemEmitter(self)
-        # The video age in seconds at a message, before its poses and buttons: the age that the page states plus the
-        # delay of the message over the delay base. Infinite before the first frame, None for a message with no age.
-        self.video_age = pimm.ControlSystemEmitter(self)
+        # Each message of the controllers as one `HeadsetSample`, so its video age stays with its poses and buttons.
+        # The age is the one that the page states plus the delay of the message over the delay base. It is infinite
+        # before the first frame, and None for a message with no age.
+        self.samples = pimm.ControlSystemEmitter(self)
         self.sensitivity = sensitivity
         self.stale_limit = stale_limit
         self.video_fps = video_fps
@@ -386,24 +403,23 @@ class WebXR(pimm.ControlSystem):
                             continue
                         received_ms = time.monotonic() * 1000
                         controller_positions, buttons = parse_controller_message(data)
-                        delay_over_base_ms = presses.take(float(data[_TIMESTAMP]), received_ms)
-                        buttons = presses.counted(buttons, delay_over_base_ms)
+                        counted = presses.take(buttons, float(data[_TIMESTAMP]), received_ms)
 
                         # apply scaling
                         for transform in controller_positions.values():
                             if transform is not None:
                                 transform.translation *= self.sensitivity
 
-                        if VIDEO_AGE_FIELD not in data:
-                            self.video_age.emit(None)
-                        else:
+                        video_age_sec = None
+                        if VIDEO_AGE_FIELD in data:
                             age_ms = data[VIDEO_AGE_FIELD]
                             # A message that waited in a backlog shows older video than its age when it came
-                            age_ms = math.inf if age_ms is None else float(age_ms) + delay_over_base_ms
-                            self.video_age.emit(age_ms / 1000)
+                            age_ms = math.inf if age_ms is None else float(age_ms) + counted.delay_over_base_ms
+                            video_age_sec = age_ms / 1000
                         # A sample with no controller in it tells a reader that the controllers are not tracked
                         self.controller_positions.emit(controller_positions)
-                        self.buttons.emit(buttons)
+                        self.buttons.emit(counted.buttons)
+                        self.samples.emit(HeadsetSample(controller_positions, counted.buttons, video_age_sec))
                         fps.tick()
                     except TimeoutError:
                         # Timeout is normal, just continue to check should_stop

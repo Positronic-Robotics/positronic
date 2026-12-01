@@ -1847,8 +1847,7 @@ def test_the_headset_bridge_takes_the_view_that_the_page_asks_for(socket_path, m
     bridge = command._Headset(service)
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
     bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
-    bridge.controller_positions._bind(ManualCommandReceiver())
-    bridge.buttons._bind(ManualCommandReceiver())
+    bridge.samples._bind(ManualCommandReceiver())
     page_input = ManualCommandReceiver()
     bridge.page_input._bind(page_input)
     now = [0.0]
@@ -1870,7 +1869,7 @@ def test_the_headset_bridge_logs_the_camera_feeds_once_each_log_span(socket_path
     bridge = command._Headset(service)
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
     bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
-    for receiver in (bridge.controller_positions, bridge.buttons, bridge.page_input):
+    for receiver in (bridge.samples, bridge.page_input):
         receiver._bind(ManualCommandReceiver())
     now = [0.0]
     clock = cast(pimm.Clock, types.SimpleNamespace(now=lambda: now[0]))
@@ -1895,7 +1894,7 @@ def _bridge_on_a_fake_clock(socket_path, monkeypatch, view_fps):
     views = RecordingEmitter[np.ndarray]()
     bridge.view._bind(views, clock=SystemClock())
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
-    for receiver in (bridge.controller_positions, bridge.buttons, bridge.page_input):
+    for receiver in (bridge.samples, bridge.page_input):
         receiver._bind(ManualCommandReceiver())
     now = [0.0]
     clock = cast(pimm.Clock, types.SimpleNamespace(now=lambda: now[0]))
@@ -1968,8 +1967,7 @@ def test_the_headset_bridge_takes_the_camera_that_the_page_chose_and_logs_a_came
     sent = RecordingEmitter[dict]()
     bridge.page_state._bind(sent, clock=SystemClock())
     bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
-    bridge.controller_positions._bind(ManualCommandReceiver())
-    bridge.buttons._bind(ManualCommandReceiver())
+    bridge.samples._bind(ManualCommandReceiver())
     page_input = ManualCommandReceiver()
     page_input.push({command.HEADSET_CAMERA: camera})
     bridge.page_input._bind(page_input)
@@ -2578,8 +2576,7 @@ def test_the_headset_bridge_sends_the_phase_and_the_control_for_the_phone_page(s
     sent, views = RecordingEmitter[dict](), RecordingEmitter[np.ndarray]()
     bridge.page_state._bind(sent, clock=SystemClock())
     bridge.view._bind(views, clock=SystemClock())
-    bridge.controller_positions._bind(ManualCommandReceiver())
-    bridge.buttons._bind(ManualCommandReceiver())
+    bridge.samples._bind(ManualCommandReceiver())
     stop = types.SimpleNamespace(value=False)
     next(bridge.run(cast(pimm.SignalReceiver, stop), SystemClock()))
     [(_, state)] = sent.emitted
@@ -2602,19 +2599,62 @@ def test_the_headset_bridge_sends_whether_the_service_gets_controller_data(socke
     sent = RecordingEmitter[dict]()
     bridge.page_state._bind(sent, clock=SystemClock())
     bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
-    positions, buttons = ManualCommandReceiver(), ManualCommandReceiver()
-    bridge.controller_positions._bind(positions)
-    bridge.buttons._bind(buttons)
+    samples = ManualCommandReceiver()
+    bridge.samples._bind(samples)
     bridge.page_input._bind(ManualCommandReceiver())
     now = [0.0]
     clock = cast(pimm.Clock, types.SimpleNamespace(now=lambda: now[0]))
     loop = bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), clock)
     next(loop)
-    positions.push({webxr.RIGHT: HAND})
-    buttons.push({webxr.RIGHT: _buttons()})
+    samples.push(webxr.HeadsetSample({webxr.RIGHT: HAND}, {webxr.RIGHT: _buttons()}, None))
     now[0] += 1.0
     next(loop)
     assert [state['tracked'] for _, state in sent.emitted] == [False, True]
+
+
+def _bridge_takes(service: TeleopService, messages: list[tuple[ControllerButtons, float]]) -> None:
+    """Send a message of the headset for each pair of the buttons of the right controller and the video age in
+    ``messages``, all before the headset bridge of ``service`` reads, and let the bridge read once."""
+    with pimm.World() as world:
+        bridge = command._Headset(service)
+        bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
+        bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
+        bridge.page_input._bind(ManualCommandReceiver())
+        # As the receiver of the bridge asks, the pipe keeps every message
+        samples, receiver = world.local_pipe(maxsize=0)
+        bridge.samples._bind(receiver)
+        for state, video_age_sec in messages:
+            samples.emit(webxr.HeadsetSample({webxr.RIGHT: HAND}, {webxr.RIGHT: state}, video_age_sec))
+        next(bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock()))
+
+
+def test_a_press_on_stale_video_leaves_control_off_when_fresh_video_comes_before_the_bridge_reads(socket_path, connect):
+    with TeleopService(
+        ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=2.0, hold_sec=HOLD_SEC, video_limit=0.3
+    ) as served:
+        connection = _readied_connection(served, socket_path, connect)
+        _bridge_takes(served, [(_buttons(a=1.0, presses={Button.A: 1}), 0.4), (_buttons(presses={Button.A: 1}), 0.1)])
+        assert ACTION not in connection.frame(FRAME_REQUEST)
+        assert not served.state().control
+        connection.close()
+
+
+def test_the_headset_bridge_judges_each_press_with_the_video_age_of_its_own_message(socket_path, connect):
+    with TeleopService(
+        ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=2.0, hold_sec=HOLD_SEC, video_limit=0.3
+    ) as served:
+        connection = _readied_connection(served, socket_path, connect)
+        # The first press of A comes with stale video and leaves control off, the second one with fresh video
+        messages = [
+            (_buttons(a=1.0, presses={Button.A: 1}), 0.4),
+            (_buttons(presses={Button.A: 1}), 0.1),
+            (_buttons(a=1.0, presses={Button.A: 2}), 0.1),
+            (_buttons(presses={Button.A: 2}), 0.1),
+        ]
+        _bridge_takes(served, messages)
+        assert ACTION in connection.frame(FRAME_REQUEST)
+        assert served.state().control
+        connection.close()
 
 
 def test_the_headset_bridge_adds_the_wait_of_a_sample_in_the_bridge_to_its_video_age(socket_path, monkeypatch):
@@ -2624,16 +2664,13 @@ def test_the_headset_bridge_adds_the_wait_of_a_sample_in_the_bridge_to_its_video
     bridge = command._Headset(service)
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
     bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
-    positions, buttons, video_age = ManualCommandReceiver(), ManualCommandReceiver(), ManualCommandReceiver()
-    bridge.controller_positions._bind(positions)
-    bridge.buttons._bind(buttons)
-    bridge.video_age._bind(video_age)
+    samples = ManualCommandReceiver()
+    bridge.samples._bind(samples)
     bridge.page_input._bind(ManualCommandReceiver())
     # The page stated 0.1 s, and the sample then waited 0.3 s for the bridge
-    emitted_ns = time.monotonic_ns() - 300_000_000
-    positions.push({webxr.RIGHT: HAND}, ts=emitted_ns)
-    buttons.push({webxr.RIGHT: _buttons()}, ts=emitted_ns)
-    video_age.push(0.1, ts=emitted_ns)
+    samples.push(
+        webxr.HeadsetSample({webxr.RIGHT: HAND}, {webxr.RIGHT: _buttons()}, 0.1), ts=time.monotonic_ns() - 300_000_000
+    )
     next(bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock()))
     [age] = taken
     assert 0.4 <= age < 1.0
@@ -2662,8 +2699,7 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
     service = TeleopService(ServedUnixSocket(socket_path), ready_limit=30.0, silence_limit=60.0, hold_sec=HOLD_SEC)
     headset = command._Headset(service)
     with service, pimm.World() as world, ThreadPoolExecutor(max_workers=3) as pool:
-        world.connect(webxr.controller_positions, headset.controller_positions)
-        world.connect(webxr.buttons, headset.buttons)
+        world.connect(webxr.samples, headset.samples)
         world.connect(headset.page_state, webxr.page_state)
         # As in `serve`, the page runs in a process of its own. Its start blocks for a while on some machines.
         loops = pool.submit(world.run, [headset], [webxr])

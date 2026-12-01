@@ -237,11 +237,39 @@ def test_the_controller_stream_emits_a_sample_in_which_no_controller_is_tracked(
     assert buttons.emitted[1][1] == {webxr.LEFT: None, webxr.RIGHT: None}
 
 
+def test_the_controller_stream_emits_the_poses_the_buttons_and_the_video_age_of_a_message_in_one_sample(world):
+    served = WebXR(port=free_port(), use_https=False)
+    samples = RecordingEmitter()
+    served.samples._bind(samples, clock=world.clock)
+    pressed = webxr.ControllerButtons((0.0, 0.0, 0.0, 0.0, 1.0, 0.0), (0, 0, 0, 0, 1, 0))
+    sent_ms = time.monotonic() * 1000
+    messages = [
+        {
+            **webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: state}, sent_ms),
+            webxr.VIDEO_AGE_FIELD: age,
+        }
+        for state, age in ((RELEASED, 400.0), (pressed, 100.0))
+    ]
+    with (
+        _served_webxr(webxr=served) as base,
+        ws_client.connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH) as ws,
+    ):
+        for message in messages:
+            ws.send(json.dumps(message))
+        deadline = time.monotonic() + 5
+        while len(samples.emitted) < len(messages):
+            assert time.monotonic() < deadline, 'the stream emitted no sample of each message'
+            time.sleep(0.01)
+    first, second = (sample for _, sample in samples.emitted)
+    assert first.positions[webxr.RIGHT] is not None and second.positions[webxr.RIGHT] is not None
+    assert (first.buttons[webxr.RIGHT].presses[4], first.video_age_sec) == (0, pytest.approx(0.4, abs=0.05))
+    assert (second.buttons[webxr.RIGHT].presses[4], second.video_age_sec) == (1, pytest.approx(0.1, abs=0.05))
+
+
 def test_the_controller_stream_emits_the_video_age_of_each_message_in_seconds(world):
     served = WebXR(port=free_port(), use_https=False)
-    ages, positions = RecordingEmitter(), RecordingEmitter()
-    served.video_age._bind(ages, clock=world.clock)
-    served.controller_positions._bind(positions, clock=world.clock)
+    samples = RecordingEmitter()
+    served.samples._bind(samples, clock=world.clock)
     controller = webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: RELEASED})
     # The page states 250 ms, then no frame yet, then nothing, as a page with no video does
     messages = [{**controller, webxr.VIDEO_AGE_FIELD: 250.0}, {**controller, webxr.VIDEO_AGE_FIELD: None}, controller]
@@ -252,17 +280,16 @@ def test_the_controller_stream_emits_the_video_age_of_each_message_in_seconds(wo
         for message in messages:
             ws.send(json.dumps(message))
         deadline = time.monotonic() + 5
-        while len(positions.emitted) < len(messages):
+        while len(samples.emitted) < len(messages):
             assert time.monotonic() < deadline, 'the stream emitted no sample of each message'
             time.sleep(0.01)
-    assert [age for _, age in ages.emitted] == [0.25, float('inf'), None]
+    assert [sample.video_age_sec for _, sample in samples.emitted] == [0.25, float('inf'), None]
 
 
 def test_the_video_age_of_a_message_adds_its_delay_over_the_least_delay_of_its_connection(world):
     served = WebXR(port=free_port(), use_https=False)
-    ages, positions = RecordingEmitter(), RecordingEmitter()
-    served.video_age._bind(ages, clock=world.clock)
-    served.controller_positions._bind(positions, clock=world.clock)
+    samples = RecordingEmitter()
+    served.samples._bind(samples, clock=world.clock)
     sent_ms = time.monotonic() * 1000
     # The second message waited 1 s in a backlog: the page sent it 1 s before the first one came
     messages = [
@@ -279,12 +306,12 @@ def test_the_video_age_of_a_message_adds_its_delay_over_the_least_delay_of_its_c
         for message in messages:
             ws.send(json.dumps(message))
         deadline = time.monotonic() + 5
-        while len(positions.emitted) < len(messages):
+        while len(samples.emitted) < len(messages):
             assert time.monotonic() < deadline, 'the stream emitted no sample of each message'
             time.sleep(0.01)
-    (_, fresh), (_, backlogged) = ages.emitted
-    assert fresh == pytest.approx(0.1)
-    assert 1.1 <= backlogged < 1.6
+    (_, fresh), (_, backlogged) = samples.emitted
+    assert fresh.video_age_sec == pytest.approx(0.1)
+    assert 1.1 <= backlogged.video_age_sec < 1.6
 
 
 def _presses_of_a(world, connections: list[list[tuple[int, float]]]) -> list[int]:
@@ -340,7 +367,7 @@ def test_a_press_at_the_end_of_a_long_connection_counts_while_the_page_clock_run
     seen = []
     for count, sent_ms, received_ms in zip(counts, sent, received, strict=True):
         state = webxr.ControllerButtons((0.0,) * 6, (0, 0, 0, 0, count, 0))
-        right = presses.counted({webxr.RIGHT: state}, presses.take(sent_ms, received_ms))[webxr.RIGHT]
+        right = presses.take({webxr.RIGHT: state}, sent_ms, received_ms).buttons[webxr.RIGHT]
         assert right is not None
         seen.append(right.presses[4])
     assert seen == counts
