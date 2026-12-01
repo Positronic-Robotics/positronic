@@ -81,40 +81,38 @@ def test_base_end_waits_until_handback(runtime):
     with closing(runtime.start(Dagger(base, manager))) as run:
         assert run.send({}) == Step({'grip': 1}, 10, {keys.DAGGER_ACTIVE_POLICY: 'manager'})
         assert run.send({}) == Step({'grip': 2}, 10)
-        assert run.send({}) == Step({}, 0, {keys.DAGGER_ACTIVE_POLICY: 'base'}, end=PolicyEnd.COMPLETE)
+        assert run.send({}) == Step({}, 0, {keys.DAGGER_ACTIVE_POLICY: 'base'})
         with pytest.raises(StopIteration) as stop:
             run.send({})
         assert stop.value.value is PolicyEnd.COMPLETE
 
 
 @pytest.mark.parametrize('engaged', [False, True])
-@pytest.mark.parametrize('outputs', [{}, {'final_error': 0.1}])
 @pytest.mark.parametrize('manager_end', list(PolicyEnd))
 @pytest.mark.parametrize('base_ends', [False, True])
-def test_manager_ending_wins(runtime, engaged, outputs, manager_end, base_ends):
+def test_manager_ending_wins(runtime, engaged, manager_end, base_ends):
     base_end = PolicyEnd.GIVE_UP if manager_end == PolicyEnd.COMPLETE else PolicyEnd.COMPLETE
     base = Script(Step({'motor': 1}, 20), base_end if base_ends else Step({'motor': 2}, 20))
     manager = Sequential(
-        EndOnField(), Script(Step({'grip': 1} if engaged else {}, 10), Step({keys.END: manager_end.value}, 10, outputs))
+        EndOnField(), Script(Step({'grip': 1} if engaged else {}, 10), Step({keys.END: manager_end.value}, 10))
     )
     with closing(runtime.start(Dagger(base, manager))) as run:
         run.send({})
-        expected = outputs if engaged else {**outputs, keys.DAGGER_ACTIVE_POLICY: 'manager'}
-        if expected:
-            assert run.send({}) == Step({}, 0, expected, end=manager_end)
         with pytest.raises(StopIteration) as stop:
             run.send({})
         assert stop.value.value is manager_end
 
 
-def test_handback_delivers_saved_final_outputs_without_replaying_base_motion(runtime):
-    base = Script(Step({'motor': 5}, 10, {'final_error': 0.1}, end=PolicyEnd.COMPLETE))
-    manager = Script(Step({'grip': 1}, 10), Step({}, 10))
+def test_handback_does_not_replay_a_suppressed_base_step(runtime):
+    base = Script(Step({'motor': 5}, 10, {'sample': 0.1}), PolicyEnd.COMPLETE)
+    manager = Script(Step({'grip': 1}, 10), Step({'grip': 2}, 10), Step({}, 10))
     with closing(runtime.start(Dagger(base, manager))) as run:
         assert run.send({}) == Step({'grip': 1}, 10, {keys.DAGGER_ACTIVE_POLICY: 'manager'})
-        assert run.send({}) == Step(
-            {}, 0, {'final_error': 0.1, keys.DAGGER_ACTIVE_POLICY: 'base'}, end=PolicyEnd.COMPLETE
-        )
+        assert run.send({}) == Step({'grip': 2}, 10)
+        assert run.send({}) == Step({}, 0, {keys.DAGGER_ACTIVE_POLICY: 'base'})
+        with pytest.raises(StopIteration) as stop:
+            run.send({})
+        assert stop.value.value is PolicyEnd.COMPLETE
 
 
 @pytest.mark.parametrize('site', ['gripper', 'flange'])

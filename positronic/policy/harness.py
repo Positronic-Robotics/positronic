@@ -808,7 +808,6 @@ class Harness(pimm.ControlSystem):
                 finally:
                     step_ms[telemetry_keys.ATTR_STEP_POLICY_MS] = (time.perf_counter_ns() - policy_started_ns) / 1e6
                 assert step is not None, 'a policy must yield a Step for each observation'
-                ended = _PolicyEnded(step.end, runtime.time_ns) if step.end is not None else None
                 if unknown := sorted(step.commands.keys() - self._embodiment.commands.keys()):
                     raise PolicyCommandError(
                         f'The step names {unknown}, and the embodiment takes only {sorted(self._embodiment.commands)}'
@@ -827,7 +826,7 @@ class Harness(pimm.ControlSystem):
             finally:
                 if span.is_recording():
                     telemetry.set_attrs(span, **step_ms)
-        return ended if ended is not None else next_wake_ns(started_at_ns, step.resume_at_ns)
+        return next_wake_ns(started_at_ns, step.resume_at_ns)
 
     @staticmethod
     def _trial_terminal(
