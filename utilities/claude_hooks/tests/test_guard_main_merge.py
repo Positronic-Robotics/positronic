@@ -508,7 +508,11 @@ def test_a_merge_run_from_another_repo_is_not_this_repository_s(git):
     [
         (
             'GH_TOKEN=$(cat ~/t) gh pr merge 566 -R someone/other && gh pr view 566 -R someone/other',
-            'gh pr merge 566 -R someone/other',
+            'GH_TOKEN=$(cat ~/t) gh pr merge 566 -R someone/other',
+        ),
+        (
+            'GH_TOKEN=x gh pr merge 566 -R someone/other --squash && echo done',
+            'GH_TOKEN=x gh pr merge 566 -R someone/other --squash',
         ),
         (
             'gh pr merge 566 -R someone/other --match-head-commit abc123 && echo done',
@@ -564,6 +568,7 @@ def test_an_auto_merge_word_as_a_flag_value_still_gets_the_merge_form(git):
         ('gh pr merge 566 -R someone/other --disable-auto=0 -sd', ['--disable-auto=0', '-sd']),
         ('gh pr merge 566 -R someone/other --subject', ['--subject']),
         ('GH_HOST=ghe.example gh pr merge 566 -R someone/other', ['GH_HOST=ghe.example']),
+        ('GH_TOKEN=$(head -1 ~/t) gh pr merge 566 -R someone/other', ['GH_TOKEN=$(head -1 ~/t)']),
         ('env GH_HOST=ghe.example gh pr merge 566 -R someone/other --admin', ['env', 'GH_HOST=ghe.example', '--admin']),
     ],
 )

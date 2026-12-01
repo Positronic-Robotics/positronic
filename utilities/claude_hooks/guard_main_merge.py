@@ -1026,16 +1026,33 @@ GH_TOKEN_ASSIGNMENT = 'GH_TOKEN='
 
 
 def _prefix_of_gh_pr_merge(cmd: str) -> list[str] | None:
-    """The words before `pr merge` in the first simple command that runs it, the gh word last; None if none runs it."""
+    """The words before `pr merge` in the first simple command that runs it, the gh word last; None if none runs it.
+
+    A substitution keeps its own text, so a `GH_TOKEN=$(cat <file>)` word reads as written.
+    """
+    text = _strip_heredoc_bodies(cmd)
+    written: dict[str, str] = {}
     try:
-        segments = _raw_segments(_substitutions_as_words(cmd))
+        for index, body in enumerate(_substitution_bodies(text)):
+            for spelling in (f'$({body})', f'`{body}`'):
+                if spelling in text:
+                    written[f'{SUBST}{index}\x00'] = spelling
+                    text = text.replace(spelling, f'{SUBST}{index}\x00')
+        segments = _raw_segments(text)
     except ValueError:
         return None
     for segment in segments:
         for index, word in enumerate(segment):
             if os.path.basename(word) == 'gh' and segment[index + 1 : index + 3] == ['pr', 'merge']:
-                return segment[: index + 1]
+                prefix = segment[: index + 1]
+                for marker, spelling in written.items():
+                    prefix = [w.replace(marker, spelling) for w in prefix]
+                return prefix
     return None
+
+
+# The `GH_TOKEN=` prefix the exact form carries: a literal, or one file read by `cat`.
+GH_TOKEN_PREFIX_RE = re.compile(r'GH_TOKEN=(?:[^$`\s]*|\$\(cat [^\s$`()]+\))')
 
 
 def _runs_gh_directly(cmd: str) -> bool:
@@ -1178,12 +1195,13 @@ def _unreceipted_merge_msg(
         return OLD_NAME_MERGE_MSG.format(repo=target or slug, **names)
     merge = _other_repository_merge(number, slug, words)
     before_gh = (_prefix_of_gh_pr_merge(cmd) or ['gh'])[:-1]
-    left_out = [w for w in before_gh if not w.startswith(GH_TOKEN_ASSIGNMENT)] + merge.left_out
+    token = [w for w in before_gh if GH_TOKEN_PREFIX_RE.fullmatch(w)]
+    left_out = [w for w in before_gh if w not in token] + merge.left_out
     if merge.auto_merge:
         return OTHER_REPOSITORY_AUTO_MERGE_MSG.format(repo=slug, flag=merge.auto_merge)
     if left_out:
         return OTHER_REPOSITORY_FLAGS_MSG.format(repo=slug, flags=', '.join(f'`{w}`' for w in left_out), **names)
-    return OTHER_REPOSITORY_MERGE_MSG.format(repo=slug, form=merge.form, **names)
+    return OTHER_REPOSITORY_MERGE_MSG.format(repo=slug, form=' '.join([*token, merge.form]), **names)
 
 
 def analyze(  # noqa: C901
