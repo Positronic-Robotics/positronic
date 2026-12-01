@@ -115,33 +115,6 @@ class _ChargedAnswer(_UnchargedAnswer[T]):
         return max(remaining_ns / 1e9, 0.0)
 
 
-# The clock time that a paced clock saves while it runs under its rate, and may then run ahead of the rate: about one
-# action chunk, so the jitter of single steps does not slow a clock whose mean rate is under the cap.
-_PACE_CREDIT_NS = 1_000_000_000
-
-
-class _Pace:
-    """Holds a simulated clock to at most ``factor`` clock seconds per wall second, with a credit of
-    ``_PACE_CREDIT_NS``."""
-
-    def __init__(self, factor: float, clock_ns: int) -> None:
-        if not math.isfinite(factor) or factor <= 0:
-            raise ValueError(f'max_real_time_factor must be positive and finite, not {factor}')
-        self._factor = factor
-        self._clock_ns = clock_ns
-        # The wall time at which the clock may pass ``_clock_ns``.
-        self._due_wall_ns = time.monotonic_ns()
-
-    def delay_sec(self, clock_ns: int) -> float:
-        """The wall time to wait before the clock may pass ``clock_ns``."""
-        wall_ns = time.monotonic_ns()
-        if clock_ns != self._clock_ns:
-            earliest_ns = wall_ns - round(_PACE_CREDIT_NS / self._factor)
-            self._due_wall_ns = max(self._due_wall_ns, earliest_ns) + round((clock_ns - self._clock_ns) / self._factor)
-            self._clock_ns = clock_ns
-        return max(0.0, (self._due_wall_ns - wall_ns) / 1e9)
-
-
 # The charge of the call that runs in this context. Each call runs in its own copy of the submitter's context.
 _CALL_CHARGE: ContextVar['_CallCharge | None'] = ContextVar('call_charge', default=None)
 
@@ -260,6 +233,33 @@ class ExecutionRuntime(Runtime):
         """Drain this execution's workers before its resources close."""
         self._closed = True
         self._workers.shutdown(wait=True, cancel_futures=True)
+
+
+# The clock time that a paced clock saves while it runs under its rate, and may then run ahead of the rate: about one
+# action chunk, so the jitter of single steps does not slow a clock whose mean rate is under the cap.
+_PACE_CREDIT_NS = 1_000_000_000
+
+
+class _Pace:
+    """Holds a simulated clock to at most ``factor`` clock seconds per wall second, with a credit of
+    ``_PACE_CREDIT_NS``."""
+
+    def __init__(self, factor: float, clock_ns: int) -> None:
+        if not math.isfinite(factor) or factor <= 0:
+            raise ValueError(f'max_real_time_factor must be positive and finite, not {factor}')
+        self._factor = factor
+        self._clock_ns = clock_ns
+        # The wall time at which the clock may pass ``_clock_ns``.
+        self._due_wall_ns = time.monotonic_ns()
+
+    def delay_sec(self, clock_ns: int) -> float:
+        """The wall time to wait before the clock may pass ``clock_ns``."""
+        wall_ns = time.monotonic_ns()
+        if clock_ns != self._clock_ns:
+            earliest_ns = wall_ns - round(_PACE_CREDIT_NS / self._factor)
+            self._due_wall_ns = max(self._due_wall_ns, earliest_ns) + round((clock_ns - self._clock_ns) / self._factor)
+            self._clock_ns = clock_ns
+        return max(0.0, (self._due_wall_ns - wall_ns) / 1e9)
 
 
 class Executor(Runtime):
