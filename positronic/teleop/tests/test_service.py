@@ -2522,6 +2522,70 @@ def test_the_service_reads_each_field_of_the_report_that_the_headset_page_sends(
     assert report.rtt_ms == pytest.approx(12.0)
 
 
+def _reports_around_a_late_clock() -> tuple[list[webrtc.VideoReport], float | None]:
+    """The two reports that the headset page sends, and the age that ``WebRTCVideo.videoAge`` gives at the show of the
+    newest frame when the clock of the service comes. The first 5 frames of ``JITTERED_TICKS`` show before the first
+    report, and the clock of the service comes after it. The last frame shows after the clock, before the second
+    report. Each frame has an age of 100 ms at the hand-over to the encoder and shows 50 ms after it."""
+    frames = []
+    for sent_ticks in JITTERED_TICKS:
+        shown = {'presentationTime': sent_ticks / 90 + 50.0, 'rtpTimestamp': sent_ticks + RTP_OFFSET}
+        frames.append({'sent': webrtc.FrameSent(frame=sent_ticks, age_ms=100.0).model_dump(), 'shown': shown})
+    script = """
+    const { WebRTCVideo } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const { frames, pongFields } = JSON.parse(input);
+    let onFrame = null;
+    const video = { srcObject: null, play: async () => {}, requestVideoFrameCallback(next) { onFrame = next; } };
+    let channel = null;
+    const reports = [];
+    globalThis.RTCRtpReceiver = {};
+    globalThis.RTCPeerConnection = class {
+      addTransceiver() { return {}; }
+      createDataChannel() {
+        channel = { readyState: 'open', send: (message) => reports.push(JSON.parse(message)) };
+        return channel;
+      }
+      createOffer() { return new Promise(() => {}); }
+      async getStats() { return []; }
+      close() {}
+    };
+    const rtc = new WebRTCVideo({ isOpen: true, send() {} }, video);
+    const receive = (message) => channel.onmessage({ data: JSON.stringify(message) });
+    const showWithTiming = ({ sent, shown }) => {
+      receive(sent);
+      onFrame(shown.presentationTime, shown);
+    };
+    frames.slice(0, -1).forEach(showWithTiming);
+    await rtc.timing.report();
+    // A pong with the clock of the service equal to the clock of the page
+    const [pongField, serviceField] = pongFields;
+    const now = performance.now();
+    receive({ [pongField]: now, [serviceField]: now });
+    const ageAtClock = rtc.videoAge(frames.at(-2).shown.presentationTime).ageMs;
+    showWithTiming(frames.at(-1));
+    await rtc.timing.report();
+    rtc.close();
+    console.log(JSON.stringify([reports, ageAtClock]));
+    """
+    data = {'frames': frames, 'pongFields': list(webrtc.Pong.model_fields)}
+    reports, age_at_clock = _run_page_module('webrtc-video.js', script, data)
+    return [webrtc.PageReport.model_validate(report).report for report in reports], age_at_clock
+
+
+@needs_node
+def test_a_report_of_the_headset_page_holds_only_the_ages_of_the_frames_that_it_counts():
+    reports, age_at_clock = _reports_around_a_late_clock()
+    first, second = reports
+    assert (first.frames, first.ages_ms, first.encoder_ages_ms) == (5, [], [])
+    assert second.frames == 1
+    assert second.ages_ms == pytest.approx([150.0], abs=1.0)
+    assert second.encoder_ages_ms == pytest.approx([50.0], abs=1.0)
+    # The headset still shows the age of a frame of the report before
+    assert age_at_clock == pytest.approx(150.0, abs=1.0)
+
+
 def test_the_teleop_command_refuses_a_stale_limit_of_the_headset_above_its_silence_limit():
     # A message that comes later than the silence limit finds control off, so its presses must do nothing
     command_with = command.serve.override(silence_limit=0.1, open_window=False, notice=None)

@@ -163,8 +163,9 @@ class FrameTiming {
     this.clockSamples = [];
     this.clockOffsetMs = null;
     this.sent = [];
-    // The shown frames with no age yet: `rtp`, and `at` on the clock of `performance.now()`
+    // The shown frames with no age yet: `rtp`, `at` on the clock of `performance.now()`, and the `report` that counts it
     this.unsettled = [];
+    this.reportNumber = 0;
     this.votes = new Map();
     this.rtpOffset = null;
     this.lastShownAt = null;
@@ -184,6 +185,7 @@ class FrameTiming {
   }
 
   startReport() {
+    this.reportNumber++;
     this.since = performance.now();
     this.frames = 0;
     this.ages = [];
@@ -221,15 +223,16 @@ class FrameTiming {
     const rtp = metadata.rtpTimestamp;
     if (rtp === undefined) return;
     this.vote([rtp], this.sent);
-    this.unsettled.push({ rtp, at });
+    this.unsettled.push({ rtp, at, report: this.reportNumber });
     if (this.unsettled.length > SENT_KEPT) this.unsettled.shift();
     this.settle();
   }
 
-  // Give an age to each unsettled frame whose `FrameSent` came, and its age origin to the newest shown frame
+  // Give an age to each unsettled frame whose `FrameSent` came, and its age origin to the newest shown frame. A report
+  // holds only the ages of the frames that it counts
   settle() {
     if (this.rtpOffset === null || this.clockOffsetMs === null) return;
-    this.unsettled = this.unsettled.filter(({ rtp, at }) => {
+    this.unsettled = this.unsettled.filter(({ rtp, at, report }) => {
       // The sent time of the frame is the one of its RTP timestamp nearest to the time of its show
       const wrapped = (rtp - this.rtpOffset) >>> 0;
       const shownTicks = (at + this.clockOffsetMs) * RTP_TICKS_PER_MS;
@@ -237,8 +240,10 @@ class FrameTiming {
       const sent = this.sent.find((frame) => frame.ticks === ticks);
       if (sent === undefined) return true;
       const encoderAgeMs = at + this.clockOffsetMs - ticks / RTP_TICKS_PER_MS;
-      this.encoderAges.push(encoderAgeMs);
-      this.ages.push(encoderAgeMs + sent.ageMs);
+      if (report === this.reportNumber) {
+        this.encoderAges.push(encoderAgeMs);
+        this.ages.push(encoderAgeMs + sent.ageMs);
+      }
       if (at === this.lastShownAt) this.onShown({ shownAt: at, ageOriginAt: at - encoderAgeMs - sent.ageMs });
       return false;
     });
