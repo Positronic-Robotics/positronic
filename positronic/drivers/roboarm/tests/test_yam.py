@@ -9,7 +9,7 @@ import types
 from collections.abc import Callable, Iterator
 from enum import Enum
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import mujoco as mj
 import numpy as np
@@ -1280,17 +1280,20 @@ def test_a_blocking_move_after_a_joint_stream_at_speed_sends_no_joints_past_the_
         rig.loop.close()
 
 
-def test_a_capped_step_is_not_stopped_by_a_joint_a_hair_from_its_target():
-    """At the end of a turn a joint can stand 3e-20 rad from its goal. The braking limit of that joint must not round
-    to zero: the shared scale of the step would then stop every joint, and the turn would never reach its goal."""
-    kinematics = YamKinematics()
-    arm = cast(yam._Arm, types.SimpleNamespace(_joint_range=(kinematics.lower, kinematics.upper)))
-    sent, tuning = np.zeros(6), StreamTuning(max_joint_accel_rad_s2=12.0)
-    target = np.array([1.28e-4, 0.0, 0.0, 0.0, 3.39e-20, 6.35e-21])  # measured at the end of a turn around the base
-    step = yam._Arm._next_joints(
-        arm, sent, np.zeros(6), target, 1 / yam._CONTROL_HZ, tuning.max_joint_accel_rad_s2, tuning.turn_speed_rad_s
-    )
-    assert step[0] > 0.0, 'the step stopped with 0.13 mrad of the first joint left'
+def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
+    """At the end of this turn joint 1 stands 0.13 mrad from its goal and the wrist joints 3e-20 rad from theirs. The
+    turn must close that gap in its next step, and not stand still short of its goal and move on later."""
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
+    try:
+        rig.ready()
+        poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base(np.array([-230.0]))[-1]] * 600
+        asked = _stream_poses(rig, poses)
+        assert asked[-1][0] > np.radians(120), 'joint 1 did not turn around the other way'
+        after = asked[np.flatnonzero(np.diff(asked[:, 0]) > 1e-6)[-1] + 1 :]  # from the last step of the turn on
+        rest = int(np.argmax(np.max(np.abs(np.diff(after, axis=0)), axis=1) <= 1e-9))
+        assert np.max(np.abs(after[rest:] - after[rest])) <= 1e-6, 'the turn stood still short of its goal'
+    finally:
+        rig.loop.close()
 
 
 @pytest.mark.parametrize(
