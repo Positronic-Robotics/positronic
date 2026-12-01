@@ -342,10 +342,6 @@ class _Arm(DriverRun[command.CommandType]):
     _MISS_M, _MISS_RAD = 0.01, np.radians(5.0)
     # The nearest pose of a stream is found by this many follows at most, to keep a tick short
     _STREAM_REACH_FOLLOWS = 8
-    # A search of the postures runs this many LM steps of work in a tick at most (`kinematics.FOLLOW_STEPS`), so that
-    # no tick runs a whole reach or IK. It starts a piece of work only where the largest piece still fits, and runs one
-    # piece at least.
-    _SEARCH_STEPS_PER_TICK = 10
     # A turn to another posture ends this near its joints
     _TURNED_RAD = 1e-6
     # A target out of reach is logged at most this often
@@ -634,9 +630,12 @@ class _Arm(DriverRun[command.CommandType]):
         return joints if answer is None else answer
 
     def _searched(self) -> np.ndarray | None:
-        """Run the search of the postures for ``_SEARCH_STEPS_PER_TICK``, and return its answer if it ends."""
+        """Run the search of the postures for ``StreamTuning.search_steps_per_tick``, and return its answer if it ends.
+        The budget keeps a tick from running a whole reach or IK."""
         spent = 0
-        while self._search is not None and (spent == 0 or spent + FOLLOW_STEPS <= self._SEARCH_STEPS_PER_TICK):
+        budget = self._stream.search_steps_per_tick
+        # A piece of work starts only where the largest piece still fits, and one piece runs at least
+        while self._search is not None and (spent == 0 or spent + FOLLOW_STEPS <= budget):
             try:
                 spent += next(self._search.steps)
             except StopIteration as done:

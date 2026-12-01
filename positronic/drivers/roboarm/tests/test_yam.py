@@ -1091,18 +1091,19 @@ def test_a_cartesian_stream_past_the_end_of_joint_1_turns_the_arm_around_to_reac
     assert 'turning the joints' in caplog.text
 
 
-def test_a_stream_that_outruns_a_search_of_the_postures_turns_the_arm_only_once_its_target_settles(
-    rig, caplog, monkeypatch
-):
-    monkeypatch.setattr(yam._Arm, '_SEARCH_STEPS_PER_TICK', 1)  # a computer so slow that a search spans seconds
-    rig.ready()
-    carry = _around_the_base(np.linspace(0.0, -230.0, 800))  # 29°/s, which carries the target away from each search
-    _stream_poses(rig, carry)
-    assert 'turning the joints' not in caplog.text, 'the arm turned to an answer for a target it had left'
-    _stream_poses(rig, [carry[-1]] * 1200)
-    assert 'turning the joints' in caplog.text, 'a target left still started no turn'
-    reached = YamKinematics().fk(_asked(rig)[-1])
-    assert np.linalg.norm(reached.translation - carry[-1].translation) < 0.002
+def test_a_stream_that_outruns_a_search_of_the_postures_turns_the_arm_only_once_its_target_settles(caplog):
+    rig = Rig(stream=StreamTuning(search_steps_per_tick=1))  # a computer so slow that a search spans seconds
+    try:
+        rig.ready()
+        carry = _around_the_base(np.linspace(0.0, -230.0, 800))  # 29°/s, which carries the target away from each search
+        _stream_poses(rig, carry)
+        assert 'turning the joints' not in caplog.text, 'the arm turned to an answer for a target it had left'
+        _stream_poses(rig, [carry[-1]] * 1200)
+        assert 'turning the joints' in caplog.text, 'a target left still started no turn'
+        reached = YamKinematics().fk(_asked(rig)[-1])
+        assert np.linalg.norm(reached.translation - carry[-1].translation) < 0.002
+    finally:
+        rig.loop.close()
 
 
 def test_a_turn_whose_target_moves_on_fast_finds_its_goal_again_and_reaches_the_target_when_it_stops(rig, caplog):
@@ -1381,6 +1382,7 @@ def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
         {'turn_speed_rad_s': np.nan},
         {'turn_after_s': -1.0},
         {'travel_cost_m_per_rad': np.nan},
+        {'search_steps_per_tick': 0},
     ],
 )
 def test_a_stream_tuning_that_is_not_finite_and_positive_is_refused(fields):
