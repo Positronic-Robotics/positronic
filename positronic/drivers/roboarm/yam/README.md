@@ -21,8 +21,9 @@ clear of. The configs are in `positronic/cfg/hardware/roboarm/__init__.py`:
 | `approach_rate_per_s` | 2.0 | A point of the arm moves toward an obstacle no faster than this times its gap: 0.2 m/s at 10 cm, 0 at the gap of zero. Along the obstacle it moves freely. |
 
 A posture that an obstacle blocks counts as a miss, so the arm turns to another posture that is clear of the
-obstacles where one reaches the target. A turn that an obstacle stops on its straight joint path folds the arm, turns
-joint 1 and unfolds. A turn that stops again ends, and the arm reaches toward the target from where it is.
+obstacles where one reaches the target. A turn that an obstacle stops on its straight joint path goes back to the
+joints where it started, folds the arm, turns joint 1 and unfolds. The way back takes the arm off the obstacle before it
+folds. A turn that stops again ends, and the arm reaches toward the target from where it is.
 
 The arm keeps clear by points on the vertices of its meshes. That is exact against a flat face of an obstacle, such as
 the table top or a wall. An edge of an obstacle, or a thin obstacle such as the camera stand, can enter a large face of

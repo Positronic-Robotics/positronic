@@ -940,8 +940,9 @@ class _Arm(DriverRun[command.CommandType]):
                 if pos <= self._MISS_M and rot <= self._MISS_RAD:  # an obstacle holds it just short of its goal
                     self._via = []
                     return None
-                if not self._turn_folded:  # the straight path is blocked: fold from here, turn joint 1, unfold
-                    self._via, self._turn_folded = self._folded_path(sent, turning_to), True
+                if not self._turn_folded:  # the straight path is blocked: go back, fold, turn joint 1, unfold
+                    turned_from = cast(np.ndarray, self._turned_from)
+                    self._via, self._turn_folded = self._folded_path(turned_from, turning_to), True
                     return turning_to
                 logger.warning(f'The turn to {np.round(turning_to, 3)} stalls at {np.round(sent, 3)}; following')
                 self._failed_turn, self._via = (turning_to, target.translation), []
@@ -959,12 +960,15 @@ class _Arm(DriverRun[command.CommandType]):
     _TUCK = np.array([1.4, 2.4, 0.0, 0.0, 0.0])
 
     @classmethod
-    def _folded_path(cls, sent: np.ndarray, answer: np.ndarray) -> list[np.ndarray]:
-        """The joints that a folded turn passes: the elbow and the wrist fold, then joint 2, then joint 1 turns, and the
-        arm unfolds, so that it sweeps near the base. Folding the elbow first takes the arm nearer to the base."""
+    def _folded_path(cls, start: np.ndarray, answer: np.ndarray) -> list[np.ndarray]:
+        """The joints that a folded turn passes: the arm goes back to the joints ``start`` where the turn started, then
+        the elbow and the wrist fold, then joint 2, then joint 1 turns, and the arm unfolds, so that it sweeps near the
+        base. The way back opens the gap that the straight turn closed: an arm that rests against an obstacle can come
+        nearer to it as it folds. Folding the elbow first takes the arm nearer to the base."""
         return [
-            np.concatenate([sent[:2], cls._TUCK[1:]]),
-            np.concatenate([[sent[0]], cls._TUCK]),
+            start,
+            np.concatenate([start[:2], cls._TUCK[1:]]),
+            np.concatenate([[start[0]], cls._TUCK]),
             np.concatenate([[answer[0]], cls._TUCK]),
         ]
 
