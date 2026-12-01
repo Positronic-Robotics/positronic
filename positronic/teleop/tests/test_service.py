@@ -1065,6 +1065,79 @@ def test_the_client_stack_states_the_grip_point_as_the_frame_of_the_pose_and_the
         assert frames[pose] == frames[target] == EEFrame(site=GRIPPER_SITE)
 
 
+# A wrench estimate with no contact that is not zero, as the Franka gives with a gripper on it, and with a push of 15 N
+FREE_WRENCH = np.array([3.0, -2.0, 5.0, 0.0, 0.0, 0.0])
+PUSHED_WRENCH = FREE_WRENCH + np.array([0.0, 0.0, 15.0, 0.0, 0.0, 0.0])
+
+
+@pytest.fixture
+def contact_service(socket_path):
+    with TeleopService(
+        ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC, contact_force=10.0
+    ) as served:
+        yield served
+
+
+def test_a_contact_of_the_arm_under_control_buzzes_its_controller_once(contact_service, socket_path, runtime):
+    free, pushed = {**OBS, keys.EE_WRENCH: FREE_WRENCH}, {**OBS, keys.EE_WRENCH: PUSHED_WRENCH}
+    with _Headset(contact_service) as headset:
+        run = _readied_run(contact_service, headset, runtime, socket_path)
+        _drive(run, 0.2, pushed)
+        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
+        headset.press(a=1.0)
+        _drive_until(run, _is_move, obs=free)
+        _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=pushed)
+        _drive(run, 0.2, pushed)
+        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
+        run.close()
+
+
+def test_in_a_bimanual_session_a_contact_of_the_left_arm_buzzes_the_left_controller(
+    contact_service, socket_path, runtime
+):
+    wrenches = {arm: f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_WRENCH_SUFFIX}' for arm in keys.BIMANUAL_ARMS}
+    free = {**BIMANUAL_OBS, **dict.fromkeys(wrenches.values(), FREE_WRENCH)}
+    pushed = {**free, wrenches[keys.LEFT_ARM]: PUSHED_WRENCH}
+    with _Headset(contact_service) as headset:
+        run = _readied_run(contact_service, headset, runtime, socket_path, arms='BIMANUAL')
+        headset.press_left(a=1.0)
+        headset.press(a=1.0)
+        right_on = Badge('Right on (A: off)', TeleopService.CONTROL_ON_COLOUR)
+        _drive_until(run, lambda _: right_on in contact_service.view_text().lines, obs=free)
+        _drive_until(run, lambda _: contact_service.buzzes()[webxr.LEFT] == 1, obs=pushed)
+        assert contact_service.buzzes()[webxr.RIGHT] == 0
+        run.close()
+
+
+def test_the_client_stack_sends_the_wrench_of_each_arm_only_with_a_contact_force():
+    settings = protocol.SessionParams(cameras=(keys.WRIST_IMAGE,), arms=protocol.Arms.BIMANUAL)
+    wrenches = [f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_WRENCH_SUFFIX}' for arm in keys.BIMANUAL_ARMS]
+    assert all(wrench not in json.dumps(TeleopModel.client_stack(settings)) for wrench in wrenches)
+    assert all(wrench in json.dumps(TeleopModel.client_stack(settings, wrench=True)) for wrench in wrenches)
+
+
+def test_the_headset_bridge_emits_the_hands_of_each_new_buzz_of_the_service(socket_path, monkeypatch):
+    service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, contact_force=10.0)
+    counts = [{webxr.LEFT: 2, webxr.RIGHT: 5}]
+    monkeypatch.setattr(service, 'buzzes', lambda: counts[0])
+    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
+    bridge = command._Headset(service)
+    buzzes = RecordingEmitter[tuple[str, ...]]()
+    bridge.buzz._bind(buzzes, clock=SystemClock())
+    bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
+    bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
+    for receiver in (bridge.controller_positions, bridge.buttons, bridge.page_input):
+        receiver._bind(ManualCommandReceiver())
+    loop = bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock())
+    next(loop)
+    counts[0] = {webxr.LEFT: 2, webxr.RIGHT: 6}
+    next(loop)
+    next(loop)
+    counts[0] = {webxr.LEFT: 3, webxr.RIGHT: 7}
+    next(loop)
+    assert [hands for _, hands in buzzes.emitted] == [(webxr.RIGHT,), (webxr.LEFT, webxr.RIGHT)]
+
+
 @pytest.mark.parametrize(
     'params, fps', [({}, 100), ({'video_bitrate': 1_000_000, 'video_fps': 15}, 15)], ids=['jpeg', 'h264']
 )
@@ -2037,6 +2110,65 @@ QUEST_3 = ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-
 needs_node = pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the headset page')
 
 
+# The stand-ins of node for `core.js`: the modules that the server serves, the socket, the page, three.js and an
+# XR `session`. The socket keeps each message that the page sends in `sent`.
+_CORE_STAND_INS = """
+    import { register } from 'node:module';
+    const coreUrl = process.argv[1];
+    // The server serves these two modules of core.js; the test has a stand-in for each
+    const served = {
+      '/session-mode.js': 'export const SESSION_MODE = "immersive-ar";',
+      '/webxr-button.js':
+        'export class WebXRButton { constructor(o) { globalThis.xrButton = o; this.domElement = {} } setSession() {} }',
+    };
+    register('data:text/javascript,' + encodeURIComponent(`
+      const served = ${JSON.stringify(served)};
+      export async function resolve(specifier, context, next) {
+        if (specifier in served) {
+          return { url: 'data:text/javascript,' + encodeURIComponent(served[specifier]), shortCircuit: true };
+        }
+        return next(specifier, context);
+      }`));
+
+    const sent = [];
+    // The listeners of the messages of the server on the socket
+    const socketListeners = [];
+    globalThis.WebSocket = class {
+      static OPEN = 1;
+      readyState = 1;
+      send(text) { sent.push(JSON.parse(text)); }
+      addEventListener(type, listener) { socketListeners.push(listener); }
+    };
+    const element = () => ({ appendChild() {}, classList: { add() {}, remove() {} } });
+    globalThis.window = { location: { protocol: 'http:', host: 'page' }, innerWidth: 1, innerHeight: 1 };
+    globalThis.document = { body: element(), createElement: element, querySelector: () => null };
+    const matrix = () => ({ fromArray() {} });
+    globalThis.THREE = {
+      Scene: class { add() {} },
+      AmbientLight: class {},
+      PerspectiveCamera: class { matrix = matrix(); projectionMatrix = matrix(); updateMatrixWorld() {} },
+      WebGLRenderer: class {
+        xr = { setSession() {} };
+        domElement = {};
+        setSize() {}
+        setPixelRatio() {}
+        render() {}
+        getContext() { return { bindFramebuffer() {}, viewport() {} }; }
+      },
+    };
+    let nextFrame = null;
+    const session = {
+      inputSources: [],
+      renderState: { baseLayer: { getViewport: () => ({ x: 0, y: 0, width: 1, height: 1 }) } },
+      addEventListener() {},
+      requestReferenceSpace: async () => ({}),
+      requestAnimationFrame: callback => { nextFrame = callback; },
+    };
+    const xr = { isSessionSupported: async () => true, requestSession: async () => session };
+    Object.defineProperty(globalThis, 'navigator', { value: { xr }, configurable: true });
+"""
+
+
 def _run_page_module(module: str, script: str, data: list) -> list:
     """The JSON that ``script`` prints under node for ``data`` on its input, with the URL of page ``module`` as its
     first argument."""
@@ -2073,6 +2205,67 @@ def _press_counts(frames: list[list[bool]]) -> list[list[int]]:
     return _run_page_module('press-count.js', script, frames)
 
 
+def _buzzes(hands: list[str]) -> list[list]:
+    """The buzz that ``buzz`` of the headset page asks of each controller of a session with a left controller that
+    has a haptic actuator, and a right controller that has only a vibration actuator."""
+    script = """
+    const { buzz } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const asked = [];
+    const left = { hapticActuators: [{ pulse: (value, ms) => asked.push(['left', 'pulse', value, ms]) }] };
+    const right = {
+      vibrationActuator: { playEffect: (effect, p) => asked.push(['right', effect, p.strongMagnitude, p.duration]) },
+    };
+    const session = {
+      inputSources: [
+        { handedness: 'left', gamepad: left }, { handedness: 'right', gamepad: right }, { handedness: 'none' },
+      ],
+    };
+    buzz(session, JSON.parse(input));
+    console.log(JSON.stringify(asked));
+    """
+    return _run_page_module('haptics.js', script, hands)
+
+
+@needs_node
+def test_the_headset_page_buzzes_only_the_controllers_that_a_buzz_names_with_the_actuator_that_each_has():
+    assert _buzzes([webxr.RIGHT]) == [[webxr.RIGHT, 'dual-rumble', 0.8, 80]]
+    assert _buzzes([webxr.LEFT, webxr.RIGHT]) == [[webxr.LEFT, 'pulse', 0.8, 80], [webxr.RIGHT, 'dual-rumble', 0.8, 80]]
+    assert _buzzes([]) == []
+
+
+def _buzzes_of_core(messages: list[dict]) -> list:
+    """What ``onBuzz`` of ``startXRApp`` gets for each of ``messages`` of the server, before and in the session."""
+    script = (
+        _CORE_STAND_INS
+        + """
+    const { startXRApp } = await import(coreUrl);
+    const got = [];
+    startXRApp({ onBuzz: (buzzed, hands) => got.push([buzzed === session, hands]) });
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const deliver = () => {
+      for (const message of JSON.parse(input)) {
+        for (const listener of socketListeners) listener({ data: JSON.stringify(message) });
+      }
+    };
+    deliver();
+    await globalThis.xrButton.onRequestSession();
+    await new Promise(resolve => setTimeout(resolve));
+    deliver();
+    console.log(JSON.stringify(got));
+    """
+    )
+    return _run_page_module('core.js', script, messages)
+
+
+@needs_node
+def test_the_headset_page_passes_each_buzz_of_the_server_to_its_hook_only_in_the_session():
+    messages = [{webxr.BUZZ_FIELD: [webxr.RIGHT]}, {webxr.SIGNAL_FIELD: {}}]
+    assert _buzzes_of_core(messages) == [[True, [webxr.RIGHT]]]
+
+
 @needs_node
 def test_the_headset_page_counts_each_press_of_a_button_once():
     frames = [[False, False], [True, False], [True, False], [False, True], [True, True], [False, False]]
@@ -2086,53 +2279,9 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
 
     The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
     page hooks are those of the headset page."""
-    script = """
-    import { register } from 'node:module';
-    const coreUrl = process.argv[1];
-    // The server serves these two modules of core.js; the test has a stand-in for each
-    const served = {
-      '/session-mode.js': 'export const SESSION_MODE = "immersive-ar";',
-      '/webxr-button.js':
-        'export class WebXRButton { constructor(o) { globalThis.xrButton = o; this.domElement = {} } setSession() {} }',
-    };
-    register('data:text/javascript,' + encodeURIComponent(`
-      const served = ${JSON.stringify(served)};
-      export async function resolve(specifier, context, next) {
-        if (specifier in served) {
-          return { url: 'data:text/javascript,' + encodeURIComponent(served[specifier]), shortCircuit: true };
-        }
-        return next(specifier, context);
-      }`));
-
-    const sent = [];
-    globalThis.WebSocket = class { static OPEN = 1; readyState = 1; send(text) { sent.push(JSON.parse(text)); } };
-    const element = () => ({ appendChild() {}, classList: { add() {}, remove() {} } });
-    globalThis.window = { location: { protocol: 'http:', host: 'page' }, innerWidth: 1, innerHeight: 1 };
-    globalThis.document = { body: element(), createElement: element, querySelector: () => null };
-    const matrix = () => ({ fromArray() {} });
-    globalThis.THREE = {
-      Scene: class { add() {} },
-      AmbientLight: class {},
-      PerspectiveCamera: class { matrix = matrix(); projectionMatrix = matrix(); updateMatrixWorld() {} },
-      WebGLRenderer: class {
-        xr = { setSession() {} };
-        domElement = {};
-        setSize() {}
-        setPixelRatio() {}
-        render() {}
-        getContext() { return { bindFramebuffer() {}, viewport() {} }; }
-      },
-    };
-    let nextFrame = null;
-    const session = {
-      inputSources: [],
-      renderState: { baseLayer: { getViewport: () => ({ x: 0, y: 0, width: 1, height: 1 }) } },
-      addEventListener() {},
-      requestReferenceSpace: async () => ({}),
-      requestAnimationFrame: callback => { nextFrame = callback; },
-    };
-    const xr = { isSessionSupported: async () => true, requestSession: async () => session };
-    Object.defineProperty(globalThis, 'navigator', { value: { xr }, configurable: true });
+    script = (
+        _CORE_STAND_INS
+        + """
 
     const { controllerSample, startXRApp } = await import(coreUrl);
     const { PressCounter, controllerInFrame, countPresses } = await import(new URL('press-count.js', coreUrl));
@@ -2171,6 +2320,7 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     });
     console.log(JSON.stringify(read));
     """
+    )
     return _run_page_module('core.js', script, frames)
 
 

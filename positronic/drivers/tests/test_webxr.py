@@ -28,7 +28,7 @@ from positronic.cfg import webxr as cfg_webxr
 from positronic.drivers import webrtc, webxr
 from positronic.drivers.webxr import Frontend, SessionMode, WebXR
 from positronic.geom import Rotation, Transform3D
-from positronic.tests.testing_coutils import RecordingEmitter
+from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 
 @pytest.fixture
@@ -118,6 +118,7 @@ def test_a_server_on_a_taken_port_fails_as_it_starts():
         '/webrtc-video.js',
         '/quest-trigger.js',
         '/press-count.js',
+        '/haptics.js',
     ],
 )
 def test_the_headset_page_is_served_from_any_working_directory(tmp_path, monkeypatch, route):
@@ -263,6 +264,29 @@ def test_the_controller_stream_emits_a_sample_in_which_no_controller_is_tracked(
     assert positions.emitted[0][1][webxr.RIGHT] is not None
     assert positions.emitted[1][1] == {webxr.LEFT: None, webxr.RIGHT: None}
     assert buttons.emitted[1][1] == {webxr.LEFT: None, webxr.RIGHT: None}
+
+
+def test_the_socket_sends_each_new_buzz_once_after_a_message_of_the_page_and_no_buzz_from_before_it(world):
+    served = WebXR(port=0, use_https=False)
+    served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
+    served.buttons._bind(RecordingEmitter(), clock=world.clock)
+    buzz = ManualCommandReceiver[tuple[str, ...]]()
+    served.buzz._bind(buzz)
+    controller = json.dumps(webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: RELEASED}))
+    buzz.push((webxr.LEFT,))
+    with (
+        _served_webxr(webxr=served) as base,
+        ws_client.connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH) as ws,
+    ):
+        ws.send(controller)
+        with pytest.raises(TimeoutError):
+            ws.recv(timeout=0.3)
+        buzz.push((webxr.LEFT, webxr.RIGHT))
+        ws.send(controller)
+        assert json.loads(ws.recv(timeout=5)) == {webxr.BUZZ_FIELD: [webxr.LEFT, webxr.RIGHT]}
+        ws.send(controller)
+        with pytest.raises(TimeoutError):
+            ws.recv(timeout=0.3)
 
 
 def _presses_of_a(world, connections: list[list[tuple[int, float]]]) -> list[int]:
