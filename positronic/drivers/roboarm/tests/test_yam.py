@@ -1688,6 +1688,21 @@ def test_the_clearance_points_cover_every_mesh_vertex_of_the_arm_at_any_opening_
         assert np.all(reach.min(axis=1) <= 1e-9), f'a mesh vertex of {name} is out of the cover of its points'
 
 
+def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_moving_toward_it_faster():
+    """The private `_Gaps` bounds are the safety contract of the broad phase: a bound over a point lets a step hit."""
+    kinematics, rng = YamKinematics(), np.random.default_rng(0)
+    boxes = (TABLE, Box((0.1, -1.0, -1.0), (0.2, 1.0, 1.0)), Box((-0.3, 0.05, -1.0), (-0.25, 0.1, 1.0)))
+    for trial in range(100):
+        q = rng.uniform(kinematics.lower, kinematics.upper)
+        measured = q + rng.normal(0, 0.03, 6) if trial % 2 else None
+        gaps = yam._Gaps(kinematics, StreamTuning(obstacles=boxes), geom.Transform3D.identity, q, measured)
+        bodies, obstacles = gaps.least.shape
+        pairs = gaps.pairs(np.array([(b, k) for b in range(bodies) for k in range(obstacles)]))
+        assert np.all(gaps.least[pairs.body, pairs.box] <= pairs.gap + 1e-9)
+        for x in rng.normal(0, 0.02, (5, 6)):
+            assert np.all(gaps.least_approach(x)[pairs.body, pairs.box] <= gaps.approach(pairs, x) + 1e-9)
+
+
 def test_a_park_with_obstacles_corrects_a_servo_gap_past_the_joint_limits():
     rig = Rig(stream=CLEAR)
     rig.raise_arm()
