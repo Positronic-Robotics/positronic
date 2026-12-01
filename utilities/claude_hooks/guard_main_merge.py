@@ -1128,15 +1128,20 @@ class OtherRepositoryMerge:
 def _other_repository_merge(number: int, repo: str, words: list[str]) -> OtherRepositoryMerge:
     """How the exact form that merges `number` in `repo` takes the flags of `gh <words>`.
 
-    A flag the exact form refuses, a second merge method, a second value of one flag and a flag with its value
-    missing are left out. A repeated identical flag is kept once.
+    A flag the exact form refuses, a second merge method, a second value of one flag, a flag with its value
+    missing and a word beyond `pr merge <target>` are left out. A repeated identical flag is kept once.
     """
     kept = {GH_REPO_FLAGS[-1]: f'-R {repo}'}
     left_out: list[str] = []
     auto_merge = ''
+    command_path = ['pr', 'merge', '']  # the words gh reads as `pr merge <target>`; '' takes any target
     rest = iter(words)
     for word in rest:
         if not word.startswith('-'):
+            if command_path and command_path[0] in ('', word):
+                command_path.pop(0)
+            else:
+                left_out.append(word)
             continue
         flag, eq, value = word.partition('=') if word.startswith('--') else (word, '', '')
         if flag in GH_AUTO_MERGE_FLAGS and value not in PFLAG_FALSE_VALUES:

@@ -568,6 +568,7 @@ def test_an_auto_merge_word_as_a_flag_value_still_gets_the_merge_form(git):
         ('gh pr merge 566 -R someone/other --disable-auto=0 -sd', ['--disable-auto=0', '-sd']),
         ('gh pr merge 566 -R someone/other --subject', ['--subject']),
         ('GH_HOST=ghe.example gh pr merge 566 -R someone/other', ['GH_HOST=ghe.example']),
+        ('gh pr merge 566 567 -R someone/other', ['567']),
         ('GH_TOKEN=$(head -1 ~/t) gh pr merge 566 -R someone/other', ['GH_TOKEN=$(head -1 ~/t)']),
         ('env GH_HOST=ghe.example gh pr merge 566 -R someone/other --admin', ['env', 'GH_HOST=ghe.example', '--admin']),
     ],
