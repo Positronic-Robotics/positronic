@@ -128,9 +128,6 @@ class StampObservationAge(Policy):
                 return stop.value
             obs = yield step
 
-    def field_use(self, field: str) -> FieldUse:
-        return FieldUse.OTHER if field == policy_keys.OBS_AGE_SEC else FieldUse.FORWARDED
-
     def to_spec(self) -> dict[str, Any]:
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
 
