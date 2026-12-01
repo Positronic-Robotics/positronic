@@ -207,6 +207,23 @@ def test_a_pull_request_that_the_hook_cannot_map_to_a_local_revision_says_so(com
     assert commands == []
 
 
+def test_a_github_call_that_names_another_repository_says_the_hook_did_not_check_it(check_run):
+    commands = check_run(subprocess.CompletedProcess([], 1, stdout=REPORT, stderr=''))
+    payload = {
+        hook_payload.TOOL_NAME: advise.MCP_CREATE_PULL_REQUEST,
+        hook_payload.CWD: str(advise.REPO_ROOT),
+        hook_payload.TOOL_INPUT: {
+            advise.guard_main_merge.MCP_OWNER: 'someone',
+            advise.guard_main_merge.MCP_REPO: 'elsewhere',
+            advise.MCP_HEAD: 'main',
+        },
+    }
+    text = advise.advice(payload)
+    assert text is not None
+    assert 'names a repository' in text
+    assert commands == []
+
+
 def test_an_edit_in_another_checkout_gets_the_advice(other_checkout):
     text = advise.advice(edit(str(other_checkout / 'pimm' / 'world.py')))
     assert text is not None

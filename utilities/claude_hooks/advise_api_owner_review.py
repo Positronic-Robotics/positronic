@@ -151,11 +151,28 @@ def pull_request_target(call: guard_main_merge.Invocation) -> Revision | Uncheck
     return head_revision(Path(call.dir), flag_value(args, HEAD_FLAGS))
 
 
+def origin_slug(directory: Path) -> str:
+    """The `owner/repo` of the `origin` remote of `directory`, or '' when it has none."""
+    result = subprocess.run(
+        ['git', '-C', str(directory), 'remote', 'get-url', 'origin'], capture_output=True, text=True
+    )
+    return guard_main_merge.repo_slug(result.stdout.strip()) if result.returncode == 0 else ''
+
+
+def mcp_target(payload: dict) -> Revision | Unchecked:
+    """The revision that a GitHub MCP call opens a pull request from."""
+    arguments, directory = hook_payload.tool_input(payload), call_directory(payload)
+    slug = guard_main_merge.mcp_slug(arguments)
+    if slug and slug != origin_slug(directory):
+        return OTHER_REPOSITORY
+    head = arguments.get(MCP_HEAD)
+    return head_revision(directory, str(head) if head else None)
+
+
 def pull_request_targets(payload: dict) -> list[Revision | Unchecked]:
     """The revision of each call in the payload that opens a pull request or marks one ready."""
     if hook_payload.tool_name(payload) == MCP_CREATE_PULL_REQUEST:
-        head = hook_payload.tool_input(payload).get(MCP_HEAD)
-        return [head_revision(call_directory(payload), str(head) if head else None)]
+        return [mcp_target(payload)]
     if hook_payload.tool_name(payload) != 'Bash':
         return []
     calls = guard_main_merge.parse_invocations(hook_payload.command(payload), str(call_directory(payload)))

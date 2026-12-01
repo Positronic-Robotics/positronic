@@ -587,7 +587,7 @@ MCP_MESSAGE = 'message'
 MCP_PULL_NUMBER = 'pullNumber'
 
 
-def _mcp_slug(arguments: dict) -> str:
+def mcp_slug(arguments: dict) -> str:
     """`owner/repo` the call names, casefolded; '' when it names neither."""
     owner, repo = str(arguments.get(MCP_OWNER) or ''), str(arguments.get(MCP_REPO) or '')
     return f'{owner}/{repo}'.casefold() if owner and repo else ''
@@ -621,7 +621,7 @@ def analyze_mcp(
     if not tool.startswith(GITHUB_MCP_PREFIX):
         return None
     verb = tool.removeprefix(GITHUB_MCP_PREFIX)
-    guarded_slug, slug = guarded_slug.casefold(), _mcp_slug(arguments)
+    guarded_slug, slug = guarded_slug.casefold(), mcp_slug(arguments)
     if MERGE_VERB in verb:
         if slug and guarded_slug and slug != guarded_slug and not _names_guarded(slug, guarded_slug, canonical):
             return None
