@@ -1247,6 +1247,32 @@ def test_a_short_capped_jump_keeps_the_tool_near_its_line_and_does_not_pass_the_
         rig.loop.close()
 
 
+@pytest.mark.parametrize('turn', [3.0, -3.0])
+def test_a_capped_followed_move_that_runs_into_a_joint_limit_stops_there_within_the_cap(turn):
+    accel = 12.0
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    try:
+        rig.ready()
+        sent, send = [], rig.vendor.command_joint_pos
+
+        def record(joint_pos: np.ndarray) -> None:
+            sent.append((rig.clock.now(), np.array(joint_pos[:6])))
+            send(joint_pos)
+
+        rig.vendor.command_joint_pos = record
+        past_the_limit = YamKinematics().fk(RAISED + np.array([0.0, 0.0, 0.0, 0.0, 0.0, turn]))  # the wrist rolls on
+        _stream_poses(rig, [past_the_limit] * 200)
+        last = dict(sent)  # the last joints sent in each tick
+        times, joints = np.array(list(last)), np.array(list(last.values()))
+        speeds = np.diff(joints, axis=0) / np.diff(times)[:, None]
+        changes = np.abs(np.diff(speeds, axis=0))
+        assert np.all(changes <= accel * np.diff(times)[1:, None] * (1 + 1e-6)), 'the speed changed faster than the cap'
+        limit = I2RT_YAM_RANGES[5, 1 if turn > 0 else 0]
+        assert joints[-1][5] == pytest.approx(limit), 'the wrist did not stop at its limit'
+    finally:
+        rig.loop.close()
+
+
 def test_a_streamed_joint_target_keeps_the_speed_cap_alone_under_an_acceleration_cap():
     rig = Rig(stream=StreamTuning(max_joint_accel_rad_s2=1.0))
     rig.rest()

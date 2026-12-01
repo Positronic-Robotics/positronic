@@ -318,6 +318,17 @@ class _Search(NamedTuple):
     target: geom.Transform3D
 
 
+def _stop_speed(distance: np.ndarray, accel: float, elapsed: float) -> np.ndarray:
+    """The highest speed from which a joint stops within ``distance``, by ticks of ``elapsed`` s that each change its
+    speed by ``accel * elapsed`` at most. Zero for a distance that is not positive."""
+    brake = accel * elapsed
+    # A speed of `brake * (n + f)`, with n whole and f in [0, 1], covers `brake * elapsed * ((n + 1) f + n (n + 1) / 2)`
+    ticks = np.maximum(distance, 0.0) / (brake * elapsed)
+    whole = np.floor((np.sqrt(8.0 * ticks + 1.0) - 1.0) / 2.0)
+    part = np.clip((ticks - whole * (whole + 1.0) / 2.0) / (whole + 1.0), 0.0, 1.0)
+    return brake * (whole + part)
+
+
 class _Arm(DriverRun[command.CommandType]):
     """Control and report one YAM arm and its gripper for a driver run."""
 
@@ -538,14 +549,8 @@ class _Arm(DriverRun[command.CommandType]):
             return target if farthest <= max_step else sent + step * (max_step / farthest)
         if elapsed <= 0:
             return sent
-        # No faster than the joint can stop from in the step left, with a change of `accel * elapsed` a tick, and no
-        # faster a change than that. The continuous sqrt(2 a d) brakes a tick late and passes the target.
-        brake = accel * elapsed
-        # The form without the subtraction: `sqrt(b**2 / 4 + 2 a d) - b / 2` rounds to zero for a very small `d`, and
-        # one joint at zero would set the shared scale below to zero and stop every joint
-        left = np.abs(step)
-        root = np.sqrt(brake**2 / 4 + 2.0 * accel * left)
-        limit = np.minimum(2.0 * accel * left / (root + brake / 2), top)
+        # No faster than the joint can stop from in the step left, and no faster a change than `accel * elapsed`
+        limit = np.minimum(_stop_speed(np.abs(step), accel, elapsed), top)
         # One scale for every joint keeps the step on its line to ``target``; a joint at rest there limits nothing
         raw = step / elapsed
         moving = raw != 0
@@ -557,8 +562,10 @@ class _Arm(DriverRun[command.CommandType]):
         speeding_up = np.where(slows, 0.0, np.abs(change))
         scale = min(1.0, cap / max(float(np.max(speeding_up)), 1e-12))
         speed = sent_speed + np.where(slows, np.clip(change, -cap, cap), change * scale)
-        # A braking joint can pass its target by a rounding step; it never passes a limit it is inside
+        # Each joint also brakes for its limit, so that it stops there within the cap when its target jumps back
         lower, upper = self._joint_range
+        speed = np.clip(speed, -_stop_speed(sent - lower, accel, elapsed), _stop_speed(upper - sent, accel, elapsed))
+        # A rounding step can pass a limit; a joint never passes a limit it is inside
         return np.clip(sent + speed * elapsed, np.minimum(lower, sent), np.maximum(upper, sent))
 
     def step_toward(
