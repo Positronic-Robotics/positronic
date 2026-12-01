@@ -2628,23 +2628,23 @@ def test_recorded_dagger_ownership_labels_commands_and_an_empty_handback(episode
     assert ownership.timestamps(EMITTED_WORLD)[-1] > episode[MOTOR].timestamps(EMITTED_WORLD)[-1]
 
 
-@pytest.mark.parametrize('engaged', [False, True])
-def test_recorded_manager_ending_keeps_its_final_output(episode_harness, tmp_path, engaged):
+def test_rollout_records_only_the_selected_policy_outputs(episode_harness, tmp_path):
     class Manager(Policy):
         def run(self, runtime):
             yield
-            yield Step({MOTOR: 42} if engaged else {}, runtime.time_ns)
-            yield Step({}, runtime.time_ns, outputs={'final_error': 0.1}, end=PolicyEnd.GIVE_UP)
-            pytest.fail('A terminal step must end the rollout on the tick that records its output')
+            yield Step({}, runtime.time_ns, outputs={'error': 0.3})
+            yield Step({MOTOR: 42}, runtime.time_ns, outputs={'error': 0.2})
+            yield Step({}, runtime.time_ns, outputs={'error': 0.1})
+            return PolicyEnd.GIVE_UP
 
     h = episode_harness
     h.observation.emit(1)
     answer = h.caller(Rollout(Task('move', 2.0), Dagger(EndAfter(calls=5), Manager()), LocalDatasetWriter(tmp_path)))
     assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.GIVE_UP
     episode = LocalDataset(tmp_path)[0]
-    assert list(episode['final_error'].values()) == [0.1]
-    assert list(episode[policy_keys.DAGGER_ACTIVE_POLICY].values()) == (['manager'] if engaged else ['base', 'manager'])
-    assert list(episode[MOTOR].values()) == ([42] if engaged else [1])
+    assert list(episode['error'].values()) == [0.2]
+    assert list(episode[policy_keys.DAGGER_ACTIVE_POLICY].values()) == ['base', 'manager', 'base']
+    assert list(episode[MOTOR].values()) == [1, 42, 3]
 
 
 def test_policy_outputs_cannot_impersonate_an_unused_command(episode_harness):
