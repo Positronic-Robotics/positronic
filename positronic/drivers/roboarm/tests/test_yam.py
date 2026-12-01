@@ -1751,6 +1751,30 @@ def test_a_turn_that_a_wall_stops_folds_the_arm_and_reaches_the_target_behind_it
     rig.loop.close()
 
 
+def test_a_turn_that_an_obstacle_stops_near_its_goal_does_not_swing_back_to_fold(caplog):
+    stream = roboarm_cfg.yambox_stream.instantiate()
+    base = geom.Transform3D(np.array([0.30, -0.305, 0.3125]))
+    rig = Rig(park_after_idle_s=60.0, stream=stream, base_pose=base)
+    rig.ready()
+    raised = YamKinematics().fk(RAISED).rotation
+
+    def at(degrees):
+        turn = geom.Rotation.from_rotvec(np.array([0.0, 0.0, np.radians(degrees)]))
+        return base * geom.Transform3D(turn(np.array([0.4, 0.0, 0.15])), turn * raised)
+
+    start = base * YamKinematics().fk(RAISED)
+    poses = _line(start.translation, at(0.0).translation, at(0.0).rotation, 2.0)
+    poses += [at(a) for a in np.linspace(0.0, -250.0, 500)] + [at(-250.0)] * 60
+    turning = len(poses)
+    # The target moves on past where the station stops the turn
+    poses += [at(a) for a in np.linspace(-250.0, -240.0, 200)] + [at(-240.0)] * 1500
+    asked = _stream_poses(rig, poses)
+    rig.loop.close()
+    assert 'turning the joints' in caplog.text
+    joint1 = asked[turning:, 0]
+    assert np.max(np.maximum.accumulate(joint1) - joint1) < 0.5, 'joint 1 swung back around the base to fold'
+
+
 def test_a_cartesian_target_out_of_reach_ahead_takes_the_arm_toward_it_and_warns_once(rig, caplog):
     rig.ready()
     start = YamKinematics().fk(RAISED)

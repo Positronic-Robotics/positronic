@@ -501,6 +501,8 @@ class _Arm(DriverRun[command.CommandType]):
     _BLOCKED_M = 0.001
     # A turn to another posture ends this near its joints
     _TURNED_RAD = 1e-6
+    # A turn that an obstacle stops this near its goal ends there: its fold goes back to where the turn started
+    _FOLD_AFTER_RAD = 0.2
     # A target out of reach is logged at most this often
     _WARN_EVERY_S = 5.0
     # i2rt halts the chain once a joint reads 0.1 rad past its limits (i2rt/robots/motor_chain_robot.py:254).
@@ -938,6 +940,10 @@ class _Arm(DriverRun[command.CommandType]):
                 target = self._base_pose.inv * goal
                 pos, rot = self._kin.miss(target, sent)
                 if pos <= self._MISS_M and rot <= self._MISS_RAD:  # an obstacle holds it just short of its goal
+                    self._via = []
+                    return None
+                if np.max(np.abs(turning_to - sent)) <= self._FOLD_AFTER_RAD:  # a fold costs more than it can gain
+                    logger.warning(f'The turn to {np.round(turning_to, 3)} stops at {np.round(sent, 3)}; following')
                     self._via = []
                     return None
                 if not self._turn_folded:  # the straight path is blocked: go back, fold, turn joint 1, unfold
