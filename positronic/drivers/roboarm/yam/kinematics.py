@@ -29,7 +29,7 @@ REACH_STEP_RAD = 1e-4
 REACH_FOLLOWS = 40
 # `YamKinematics.reach_steps` and `YamKinematics.ik_steps` yield their work in LM steps of `site_pose_steps`. A follow
 # takes about as long as FOLLOW_STEPS of them, and the check of an IK answer about CHECK_STEPS.
-FOLLOW_STEPS = 12
+FOLLOW_STEPS = 7
 CHECK_STEPS = 4
 
 
@@ -65,15 +65,24 @@ class YamKinematics:
         mj.mju_mat2Quat(quat, self._data.site_xmat[self._site_id].copy())
         return geom.Transform3D(self._data.site_xpos[self._site_id].copy(), geom.Rotation.from_quat(quat))
 
-    def _jacobian(self, q: np.ndarray) -> np.ndarray:
-        """The 6x6 Jacobian of ``GRIPPER_SITE`` at ``q``: the shift rows, then the turn rows, in the arm-base frame."""
-        self._data.qpos[:] = 0.0
-        self._data.qpos[self._qpos_ids] = q
-        mj.mj_kinematics(self._model, self._data)
-        mj.mj_comPos(self._model, self._data)
-        shift, turn = np.zeros((3, self._model.nv)), np.zeros((3, self._model.nv))
-        mj.mj_jacSite(self._model, self._data, shift, turn, self._site_id)
-        return np.vstack([shift[:, self._dof_ids], turn[:, self._dof_ids]])
+    def _site_error(self, position: np.ndarray, quat: np.ndarray, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """In the arm-base frame: the shift and the turn, as a rotation vector, from ``GRIPPER_SITE`` at joints ``q`` to
+        the pose ``position``, ``quat``, and the 6x6 Jacobian of the site at ``q``: the shift rows, then the turn
+        rows."""
+        model, data, site = self._model, self._data, self._site_id
+        data.qpos[:] = 0.0
+        data.qpos[self._qpos_ids] = q
+        mj.mj_kinematics(model, data)
+        mj.mj_comPos(model, data)
+        now, turn, error = np.empty(4), np.empty(4), np.empty(6)
+        mj.mju_mat2Quat(now, data.site_xmat[site])
+        mj.mju_negQuat(now, now)
+        mj.mju_mulQuat(turn, quat, now)
+        mj.mju_quat2Vel(error[3:], turn, 1.0)
+        error[:3] = position - data.site_xpos[site]
+        jacobian = np.empty((6, model.nv))
+        mj.mj_jacSite(model, data, jacobian[:3], jacobian[3:], site)
+        return error, jacobian[:, self._dof_ids]
 
     def follow(self, target: geom.Transform3D, seed: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
         """The joints a few damped least squares steps from ``seed`` toward ``target``, inside ``[lower, upper]``.
@@ -84,14 +93,11 @@ class YamKinematics:
         """
         low, high = np.minimum(lower, seed), np.maximum(upper, seed)
         weight = np.array([1.0, 1.0, 1.0, FOLLOW_ROT_WEIGHT, FOLLOW_ROT_WEIGHT, FOLLOW_ROT_WEIGHT])
+        position, quat = target.translation, target.rotation.as_quat
         q = np.array(seed, dtype=np.float64)
         for _ in range(FOLLOW_ITERATIONS):
-            now = self.fk(q)
-            error = weight * np.concatenate([
-                target.translation - now.translation,
-                (target.rotation * now.rotation.inv).as_rotvec,
-            ])
-            jacobian = weight[:, None] * self._jacobian(q)
+            error, jacobian = self._site_error(position, quat, q)
+            error, jacobian = weight * error, weight[:, None] * jacobian
             smallest = float(np.linalg.svd(jacobian, compute_uv=False)[-1])
             damping = FOLLOW_DAMPING**2 * max(0.0, 1.0 - (smallest / FOLLOW_SINGULAR) ** 2)
             step = self._damped_step(jacobian, error, damping)
@@ -111,9 +117,8 @@ class YamKinematics:
         return (self._pose_error(target, before) - self._pose_error(target, after)) / turned
 
     def _pose_error(self, target: geom.Transform3D, q: np.ndarray) -> float:
-        now = self.fk(q)
-        turn = (target.rotation * now.rotation.inv).as_rotvec
-        return float(np.linalg.norm(target.translation - now.translation) + FOLLOW_ROT_WEIGHT * np.linalg.norm(turn))
+        pos, rot = self.miss(target, q)
+        return pos + FOLLOW_ROT_WEIGHT * rot
 
     @staticmethod
     def _damped_step(jacobian: np.ndarray, error: np.ndarray, damping: float) -> np.ndarray:
@@ -151,8 +156,8 @@ class YamKinematics:
 
     def miss(self, target: geom.Transform3D, q: np.ndarray) -> tuple[float, float]:
         """How far the tool at joints ``q`` is from ``target``: meters, radians."""
-        now = self.fk(q)
-        return float(np.linalg.norm(target.translation - now.translation)), (target.rotation.inv * now.rotation).angle
+        error, _ = self._site_error(target.translation, target.rotation.as_quat, q)
+        return float(np.linalg.norm(error[:3])), float(np.linalg.norm(error[3:]))
 
     @staticmethod
     def _reach_postures(x: float, y: float) -> list[np.ndarray]:

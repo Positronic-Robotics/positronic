@@ -329,7 +329,7 @@ class _Arm(DriverRun[command.CommandType]):
     _STREAM_REACH_FOLLOWS = 8
     # A search of the postures runs this many LM steps of work in a tick at most (`kinematics.FOLLOW_STEPS`), so that
     # no tick runs a whole reach or IK
-    _SEARCH_STEPS_PER_TICK = 16
+    _SEARCH_STEPS_PER_TICK = 10
     # A target out of reach is logged at most this often
     _WARN_EVERY_S = 5.0
     # i2rt halts the chain once a joint reads 0.1 rad past its limits (i2rt/robots/motor_chain_robot.py:254).
