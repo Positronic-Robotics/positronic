@@ -1139,6 +1139,11 @@ def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(soc
         _until_phase(service, Phase.RUNNING)
         time.sleep(0.3)
         headset.press(a=1.0)
+        # A frame that reads both the press of A and the hold of B ends the trial with no target, so wait for control.
+        deadline = time.monotonic() + 30
+        while not service.state().control:
+            assert time.monotonic() < deadline, 'control never came on'
+            time.sleep(0.005)
         headset.pose = geom.Transform3D(HAND.translation + np.array([0.0, 0.0, 0.03]), HAND.rotation)
         time.sleep(0.3)
         headset.buttons = _buttons(b=1.0)
