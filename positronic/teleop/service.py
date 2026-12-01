@@ -321,6 +321,14 @@ class _Grip:
         return self.command
 
 
+@dataclass(frozen=True)
+class _ArmState:
+    """The pose and the grip of an arm in a frame request."""
+
+    pose: geom.Transform3D
+    grip: float
+
+
 class TeleopService:
     """Serve one teleop session at a time at ``served_address``, as a model server.
 
@@ -943,7 +951,7 @@ class TeleopService:
             robot = {arm: self._arm_state(request, arm) for arm in self._trackers}
             # While the policy drives, the hold follows the arms, so the arms do not jump at Take over.
             if self._takeover and not self._teleoperator_drives:
-                self._hold = {arm: np.append(pose.as_vector(QUAT), grip) for arm, (pose, grip) in robot.items()}
+                self._hold = {arm: np.append(state.pose.as_vector(QUAT), state.grip) for arm, state in robot.items()}
             sample = self._newest_sample()
             events, self._events = self._events, []
             if self._frames == 0:
@@ -956,11 +964,10 @@ class TeleopService:
             return element
 
     @staticmethod
-    def _arm_state(request: Mapping[str, Any], arm: str | None) -> tuple[geom.Transform3D, float]:
-        """The pose and the grip of ``arm`` in a frame request."""
+    def _arm_state(request: Mapping[str, Any], arm: str | None) -> _ArmState:
         pose = np.asarray(request[keys.arm_channel(EE_POSE, arm)], dtype=float)
         grip = np.asarray(request[keys.arm_channel(GRIP, arm)], dtype=float).reshape(-1)[0]
-        return geom.Transform3D.from_vector(pose, QUAT), float(grip)
+        return _ArmState(geom.Transform3D.from_vector(pose, QUAT), float(grip))
 
     def _end_trial(self, end: PolicyEnd, cause: str) -> dict[str, Any]:
         """End the trial with ``end``, and return the element that ends it. Hold the lock."""
@@ -969,12 +976,7 @@ class TeleopService:
         return self._end
 
     def _drive_arm(
-        self,
-        arm: str | None,
-        sample: _Sample | None,
-        events: Sequence[tuple[str, Event]],
-        robot_pose: geom.Transform3D,
-        robot_grip: float,
+        self, arm: str | None, sample: _Sample | None, events: Sequence[tuple[str, Event]], robot: _ArmState
     ) -> np.ndarray | None:
         """Apply clutch presses and return a target only while the controller drives the arm. Hold the lock."""
         tracker, controller = self._trackers[arm], ARM_CONTROLLERS[arm]
@@ -990,7 +992,7 @@ class TeleopService:
                 tracker.turn_off()
                 self._log(f'{name} off ({clutch})')
             elif pose is not None:
-                tracker.turn_on(robot_pose, pose)
+                tracker.turn_on(robot.pose, pose)
                 target = tracker.update(pose)
                 self._connection_lost.discard(arm)
                 self._log(f'{name} on ({clutch})')
@@ -1006,16 +1008,13 @@ class TeleopService:
             trigger = 0.0 if buttons is None else ButtonMap.grip(buttons.values)
             # Each change of control starts the grip again.
             if clutches or arm not in self._grips:
-                start = self._grips[arm].command if arm in self._grips else robot_grip
+                start = self._grips[arm].command if arm in self._grips else robot.grip
                 self._grips[arm] = _Grip(start, trigger, self._grip_catch)
             return np.append(target.as_vector(QUAT), self._grips[arm].update(trigger))
         return None
 
     def _apply(
-        self,
-        sample: _Sample | None,
-        events: Sequence[tuple[str, Event]],
-        robot: Mapping[str | None, tuple[geom.Transform3D, float]],
+        self, sample: _Sample | None, events: Sequence[tuple[str, Event]], robot: Mapping[str | None, _ArmState]
     ) -> dict[str, Any]:
         """The frame element of ``sample`` and ``events``. Control of each arm starts from its pose and its grip in
         ``robot``, so the robot does not jump. Hold the lock."""
@@ -1030,8 +1029,8 @@ class TeleopService:
         if self._takeover and not self._teleoperator_drives:
             events = [(source, event) for source, event in events if event is not Event.CLUTCH]
         targets = {}
-        for arm, (pose, grip) in robot.items():
-            if (target := self._drive_arm(arm, sample, events, pose, grip)) is not None:
+        for arm, state in robot.items():
+            if (target := self._drive_arm(arm, sample, events, state)) is not None:
                 targets[arm] = target
         if not self._takeover:
             return {keys.arm_channel(ACTION, arm): target for arm, target in targets.items()}
