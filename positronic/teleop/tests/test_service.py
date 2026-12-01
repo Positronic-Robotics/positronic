@@ -12,7 +12,7 @@ from collections.abc import Callable, Generator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 
 import httpx
@@ -51,6 +51,7 @@ from pimm.world import SystemClock
 from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
+from positronic.dagger.keys import CONTROL_GRIP, PRESS_HAND_BACK, PRESS_TAKE_OVER
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.drivers import webxr
 from positronic.drivers.roboarm.ik import ee_frames
@@ -61,7 +62,7 @@ from positronic.eval import keys as eval_keys
 from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import PolicyEnd, Step
-from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
+from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand, FieldCommands
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.executor import Executor
 from positronic.policy.keys import END
@@ -171,6 +172,23 @@ class TestButtonMap:
         buttons = _map(HOLD_SEC)
         buttons.ready_answer(_buttons(b=1.0), 0)
         assert buttons.events(_buttons(b=1.0), 1_000_000_000) == []
+
+    def test_in_a_takeover_trial_b_is_take_over_the_stick_is_hand_back_and_no_hold_ends_the_trial(self):
+        buttons = _map(HOLD_SEC)
+        assert buttons.events(_buttons(b=1.0), 0, takeover=True) == [Event.TAKE_OVER]
+        assert buttons.events(_buttons(b=1.0), 300_000_000, takeover=True) == []
+        assert buttons.events(_buttons(), 310_000_000, takeover=True) == []
+        assert buttons.events(_buttons(stick=1.0), 320_000_000, takeover=True) == [Event.HAND_BACK]
+        assert buttons.events(_buttons(stick=1.0), 700_000_000, takeover=True) == []
+
+    def test_in_a_takeover_trial_hand_back_goes_after_a_take_over_of_the_same_sample(self):
+        buttons = _map(HOLD_SEC)
+        presses = {Button.A: 1, Button.B: 1, Button.STICK: 1}
+        assert buttons.events(_buttons(presses=presses), 0, takeover=True) == [
+            Event.CLUTCH,
+            Event.TAKE_OVER,
+            Event.HAND_BACK,
+        ]
 
     def test_a_hold_of_the_stick_gives_up_once(self):
         buttons = _map(HOLD_SEC)
@@ -701,6 +719,7 @@ def test_a_controller_with_too_few_buttons_turns_control_off_and_stops_sending_c
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path)
         headset.press(a=1.0)
+        _drive_until(run, lambda _: service.state().control)
         headset.buttons = _buttons(trigger=0.8)
         _drive_until(run, lambda step: _is_move(step) and step.commands[keys.TARGET_GRIP] == pytest.approx(0.8))
         headset.buttons = ControllerButtons((), ())
@@ -1035,6 +1054,10 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(video_fps=2.5)
     with pytest.raises(TypeError, match='warm_up'):
         session_query(warm_up=True)
+    with pytest.raises(ValueError, match='takeover must be true or false'):
+        session_query(takeover=1)
+    with pytest.raises(ValueError, match='a takeover session needs an operator_position'):
+        session_query(takeover=True, operator_position=None)
     assert session_query(operator_position=None, cameras=[keys.WRIST_IMAGE]) == (
         'operator_position=null&cameras=%5B%22image.wrist%22%5D'
     )
@@ -1052,6 +1075,14 @@ def test_the_client_stack_ends_the_run_outside_a_schedule_that_asks_for_one_fram
     assert end['name'] == EndOnField.WIRE_NAME
     assert playback['name'] == HoldLatestCommands.WIRE_NAME
     assert EndCommand.WIRE_NAME in json.dumps(codec)
+
+
+def test_the_client_stack_of_a_takeover_session_gives_the_press_fields_as_commands_and_has_no_end():
+    stack = TeleopModel.client_stack(protocol.SessionParams(cameras=(keys.WRIST_IMAGE,), takeover=True))
+    spec = json.dumps(stack)
+    assert FieldCommands.WIRE_NAME in spec
+    assert EndOnField.WIRE_NAME not in spec
+    assert EndCommand.WIRE_NAME not in spec
 
 
 @pytest.mark.parametrize('arms', list(protocol.Arms))
@@ -1400,6 +1431,186 @@ def test_a_frame_with_no_sample_within_the_silence_limit_has_no_pose_and_turns_c
     _go_silent(service)
     assert connection.frame(FRAME_REQUEST) == {}
     assert not service.state().control
+
+
+# The robot pose and grip of a frame request after the policy moved the arm
+MOVED_POSE = geom.Transform3D(ROBOT_POSE.translation + np.array([0.05, 0.0, -0.02]), ROBOT_POSE.rotation)
+MOVED_REQUEST = {**FRAME_REQUEST, protocol.EE_POSE: MOVED_POSE.as_vector(geom.Rotation.Representation.QUAT)}
+MOVED_REQUEST[protocol.GRIP] = [0.8]
+
+
+def _press(service: TeleopService, *, stick: float = 0.0, a: float = 0.0, b: float = 0.0) -> None:
+    """Press the buttons of the right controller in one sample, and release them in the next."""
+    _take(service, _buttons(stick=stick, a=a, b=b))
+    _take(service, _buttons())
+
+
+def test_in_a_takeover_trial_the_target_follows_the_arm_and_a_does_nothing_until_take_over(
+    service, socket_path, connect
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    first = connection.frame(FRAME_REQUEST)
+    np.testing.assert_allclose(first[ACTION], [*OBS[keys.EE_POSE], OBS[keys.GRIP]])
+    assert (first[PRESS_TAKE_OVER], first[PRESS_HAND_BACK]) == (None, None)
+    assert service.view_text().lines[1:] == ('The policy drives', 'B: Take over')
+
+    _press(service, a=1.0)
+    moved = connection.frame(MOVED_REQUEST)
+    np.testing.assert_allclose(moved[ACTION], [*MOVED_REQUEST[protocol.EE_POSE], 0.8])
+    assert not service.state().control
+    assert (moved[PRESS_TAKE_OVER], moved[PRESS_HAND_BACK]) == (None, None)
+    connection.close()
+
+
+def test_in_a_takeover_trial_b_takes_over_at_the_arm_and_the_stick_hands_back(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    connection.frame(FRAME_REQUEST)
+
+    _press(service, b=1.0)
+    taken = connection.frame(MOVED_REQUEST)
+    assert isinstance(taken[PRESS_TAKE_OVER], int) and taken[PRESS_HAND_BACK] is None
+    np.testing.assert_allclose(taken[ACTION], [*MOVED_REQUEST[protocol.EE_POSE], 0.8])
+    # The target holds at the arm pose of Take over while control is off
+    held = connection.frame(FRAME_REQUEST)
+    np.testing.assert_allclose(held[ACTION], taken[ACTION])
+    assert held[PRESS_TAKE_OVER] == taken[PRESS_TAKE_OVER]
+    assert service.view_text().lines[1:] == (
+        'You drive',
+        Badge('Control off (A: on)', TeleopService.CONTROL_OFF_COLOUR),
+        'Stick: Hand back',
+    )
+
+    _press(service, a=1.0)
+    connection.frame(FRAME_REQUEST)
+    assert service.state().control
+
+    _press(service, stick=1.0)
+    handed = connection.frame(FRAME_REQUEST)
+    assert handed[PRESS_TAKE_OVER] == taken[PRESS_TAKE_OVER]
+    assert isinstance(handed[PRESS_HAND_BACK], int)
+    assert not service.state().control
+    following = connection.frame(MOVED_REQUEST)
+    np.testing.assert_allclose(following[ACTION], [*MOVED_REQUEST[protocol.EE_POSE], 0.8])
+    connection.close()
+
+
+def test_control_after_a_new_take_over_starts_at_the_grip_of_the_frame_request_and_not_at_the_last_grip_command(
+    service, socket_path, connect
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    connection.frame(FRAME_REQUEST)
+    # Each sample gives the press counts since the page loaded: Take over, control on, and the trigger
+    driven = {Button.B: 1, Button.A: 1}
+    for trigger, presses in [(0.0, {Button.B: 1}), (0.0, driven), (0.9, driven)]:
+        _take(service, _buttons(trigger=trigger, presses=presses))
+        reply = connection.frame(FRAME_REQUEST)
+    assert reply[ACTION][-1] == pytest.approx(0.9)
+    # Hand back, Take over again, and control on
+    _take(service, _buttons(presses={Button.B: 1, Button.A: 1, Button.STICK: 1}))
+    connection.frame(FRAME_REQUEST)
+    for presses in [{Button.B: 2, Button.A: 1, Button.STICK: 1}, {Button.B: 2, Button.A: 2, Button.STICK: 1}]:
+        _take(service, _buttons(presses=presses))
+        reply = connection.frame(MOVED_REQUEST)
+    assert service.state().control
+    assert reply[ACTION][-1] == pytest.approx(0.8)
+    connection.close()
+
+
+def test_a_hold_of_b_or_of_the_stick_does_not_end_a_takeover_trial(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    connection.frame(FRAME_REQUEST)
+    for held in (_buttons(b=1.0), _buttons(stick=1.0)):
+        _take(service, held)
+        time.sleep(HOLD_SEC + 0.05)
+        _take(service, held)
+        assert END not in connection.frame(FRAME_REQUEST)
+        _take(service, _buttons())
+    assert service.phase is Phase.RUNNING
+    connection.close()
+
+
+def test_a_take_over_before_the_first_frame_of_a_takeover_trial_comes_in_the_second_frame(
+    service, socket_path, connect
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    _press(service, b=1.0)
+    assert connection.frame(FRAME_REQUEST)[PRESS_TAKE_OVER] is None
+    assert isinstance(connection.frame(FRAME_REQUEST)[PRESS_TAKE_OVER], int)
+    connection.close()
+
+
+def test_a_frame_of_a_session_that_is_not_a_takeover_session_has_no_press_field(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect)
+    _press(service, b=1.0)
+    reply = connection.frame(FRAME_REQUEST)
+    assert PRESS_TAKE_OVER not in reply and PRESS_HAND_BACK not in reply
+    connection.close()
+
+
+def test_the_grip_holds_when_control_comes_on_and_follows_the_trigger_once_the_trigger_comes_to_it(
+    service, socket_path, connect
+):
+    connection = _readied_connection(service, socket_path, connect)
+    connection.frame(MOVED_REQUEST)
+    _take(service, _buttons(a=1.0))
+    assert connection.frame(MOVED_REQUEST)[ACTION][-1] == 0.8, 'a released trigger does not open a closed grip'
+    _take(service, _buttons(trigger=0.5))
+    assert connection.frame(MOVED_REQUEST)[ACTION][-1] == 0.8
+    _take(service, _buttons(trigger=0.9))
+    assert connection.frame(MOVED_REQUEST)[ACTION][-1] == pytest.approx(0.9)
+    _take(service, _buttons(trigger=0.3))
+    assert connection.frame(MOVED_REQUEST)[ACTION][-1] == pytest.approx(0.3)
+    connection.close()
+
+
+@pytest.mark.parametrize(('grip_catch', 'follows'), [(0.05, False), (0.35, True)])
+def test_the_grip_follows_the_trigger_once_the_trigger_is_within_the_grip_catch_of_the_service(
+    socket_path, connect, grip_catch, follows
+):
+    with TeleopService(
+        ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC, grip_catch=grip_catch
+    ) as service:
+        connection = _readied_connection(service, socket_path, connect)
+        connection.frame(MOVED_REQUEST)
+        _take(service, _buttons(a=1.0))
+        assert connection.frame(MOVED_REQUEST)[ACTION][-1] == 0.8
+        _take(service, _buttons(trigger=0.5))
+        assert connection.frame(MOVED_REQUEST)[ACTION][-1] == pytest.approx(0.5 if follows else 0.8)
+        connection.close()
+
+
+def test_control_that_goes_off_and_on_in_one_frame_holds_the_grip_until_the_trigger_comes_to_it_again(
+    service, socket_path, connect
+):
+    connection = _readied_connection(service, socket_path, connect)
+    connection.frame(MOVED_REQUEST)
+    _take(service, _buttons(a=1.0))
+    connection.frame(MOVED_REQUEST)
+    _take(service, _buttons(trigger=0.9))
+    assert connection.frame(MOVED_REQUEST)[ACTION][-1] == pytest.approx(0.9)
+    # A goes off and on again between two frames, with the trigger released. The trigger keeps its press count.
+    _take(service, _buttons(presses={Button.TRIGGER: 1, Button.A: 2}))
+    assert service.state().control
+    assert connection.frame(MOVED_REQUEST)[ACTION][-1] == pytest.approx(0.9)
+    connection.close()
+
+
+def test_a_run_of_a_takeover_session_gives_the_press_fields_as_commands_and_holds_the_grip_that_the_rig_got(
+    service, socket_path, runtime
+):
+    # The rig measures an open grip, and got a closed grip last
+    obs = {**OBS, CONTROL_GRIP: 0.9}
+    with _Headset(service) as headset:
+        run = _readied_run(service, headset, runtime, socket_path, takeover=True)
+        first = _drive_until(run, _is_move, obs=obs)
+        assert (first.commands[PRESS_TAKE_OVER], first.commands[PRESS_HAND_BACK]) == (None, None)
+        assert first.commands[keys.TARGET_GRIP] == pytest.approx(0.9)
+        headset.press(b=1.0)
+        taken = _drive_until(run, lambda step: step.commands.get(PRESS_TAKE_OVER) is not None, obs=obs)
+        assert taken.commands[PRESS_HAND_BACK] is None
+        assert taken.commands[keys.TARGET_GRIP] == pytest.approx(0.9)
+        run.close()
+        _until_cleared(service)
 
 
 def test_the_view_leaves_the_camera_image_of_the_display_unchanged(service, socket_path, runtime):
@@ -1874,6 +2085,17 @@ def test_a_scripted_headset_radius_that_is_negative_or_not_finite_is_refused(rad
         scripted_headset.drive(page='http://127.0.0.1:1', trials=1, radius=radius)
 
 
+@pytest.mark.parametrize('page', ['http://127.0.0.1:1', 'http://127.0.0.1:1/#key=', 'http://127.0.0.1:1/#other=x'])
+def test_a_scripted_headset_page_with_no_pairing_key_in_its_fragment_is_refused(page):
+    with pytest.raises(ValueError, match='page must have the pairing key in its fragment'):
+        scripted_headset.drive(page=page, trials=1)
+
+
+# The pairing key of each WebXR page that the scripted headset drives.
+PAIRING_KEY = 'pairkey2'
+PAIRED_FRAGMENT = f'#{webxr.PAIRING_FIELD}={PAIRING_KEY}'
+
+
 class _PagePassingASampleAtEachPoll:
     """A page of ``service`` that passes the latest sample of the headset to the service only when the page state is
     polled. So the service reads no sample of a press that starts and ends between two polls."""
@@ -1882,7 +2104,7 @@ class _PagePassingASampleAtEachPoll:
         self._service = service
         self._latest: dict | None = None
         self._server = serve(self._take_samples, '127.0.0.1', 0, process_request=self._answer_state)
-        self.url = f'http://127.0.0.1:{self._server.socket.getsockname()[1]}'
+        self.url = f'http://127.0.0.1:{self._server.socket.getsockname()[1]}/{PAIRED_FRAGMENT}'
 
     def __enter__(self) -> '_PagePassingASampleAtEachPoll':
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
@@ -2037,7 +2259,7 @@ QUEST_3 = ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-
 needs_node = pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the headset page')
 
 
-def _run_page_module(module: str, script: str, data: list) -> list:
+def _run_page_module(module: str, script: str, data: object) -> Any:
     """The JSON that ``script`` prints under node for ``data`` on its input, with the URL of page ``module`` as its
     first argument."""
     url = Path(package_assets_path(f'assets/webxr/{module}')).as_uri()
@@ -2079,17 +2301,11 @@ def test_the_headset_page_counts_each_press_of_a_button_once():
     assert _press_counts(frames) == [[0, 0], [1, 0], [1, 0], [1, 1], [2, 1], [2, 1]]
 
 
-def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | None]:
-    """The press counts that the headset page sends for a right controller in each of ``frames``, or ``None`` for a
-    frame that sends no controller. Each frame gives the state of each button, and ``'pose'``, ``'no_grip_pose'`` (the
-    controller has no pose) or ``'no_viewer_pose'`` (the headset has no pose, so the page draws no frame).
-
-    The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
-    page hooks are those of the headset page."""
-    script = """
+# The start of a node script that imports ``core.js`` from the URL in its first argument, as ``coreUrl``. The server
+# serves two modules of ``core.js``, and the script has a stand-in for each.
+_CORE_JS_STAND_INS = """
     import { register } from 'node:module';
     const coreUrl = process.argv[1];
-    // The server serves these two modules of core.js; the test has a stand-in for each
     const served = {
       '/session-mode.js': 'export const SESSION_MODE = "immersive-ar";',
       '/webxr-button.js':
@@ -2103,11 +2319,30 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
         }
         return next(specifier, context);
       }`));
+"""
 
+
+def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | None]:
+    """The press counts that the headset page sends for a right controller in each of ``frames``, or ``None`` for a
+    frame that sends no controller. Each frame gives the state of each button, and ``'pose'``, ``'no_grip_pose'`` (the
+    controller has no pose) or ``'no_viewer_pose'`` (the headset has no pose, so the page draws no frame).
+
+    The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
+    page hooks are those of the headset page."""
+    script = (
+        _CORE_JS_STAND_INS
+        + """
     const sent = [];
-    globalThis.WebSocket = class { static OPEN = 1; readyState = 1; send(text) { sent.push(JSON.parse(text)); } };
+    globalThis.WebSocket = class {
+      static OPEN = 1;
+      readyState = 1;
+      send(text) { sent.push(JSON.parse(text)); }
+      addEventListener() {}
+    };
     const element = () => ({ appendChild() {}, classList: { add() {}, remove() {} } });
-    globalThis.window = { location: { protocol: 'http:', host: 'page' }, innerWidth: 1, innerHeight: 1 };
+    globalThis.window = {
+      location: { protocol: 'http:', host: 'page', hash: '' }, innerWidth: 1, innerHeight: 1, addEventListener() {},
+    };
     globalThis.document = { body: element(), createElement: element, querySelector: () => null };
     const matrix = () => ({ fromArray() {} });
     globalThis.THREE = {
@@ -2171,7 +2406,64 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     });
     console.log(JSON.stringify(read));
     """
+    )
     return _run_page_module('core.js', script, frames)
+
+
+def _keys_after_another_page_stores_a_key(refused: bool) -> dict:
+    """The keys that the headset page sends and stores, when it opens with ``#key=old`` and another page then stores the
+    key ``new``. With ``refused``, the server refuses ``old`` before the other page stores ``new``.
+
+    ``startXRApp`` in ``core.js`` runs with a fake WebSocket, a fake window and a fake local storage."""
+    script = (
+        _CORE_JS_STAND_INS
+        + """
+    const sockets = [];
+    globalThis.WebSocket = class {
+      constructor(url) { this.url = url; sockets.push(this); }
+      addEventListener() {}
+    };
+    const listeners = {};
+    globalThis.window = {
+      location: { protocol: 'http:', host: 'page', hash: '#key=old' },
+      addEventListener(type, listener) { listeners[type] = listener; },
+    };
+    globalThis.document = { getElementById: () => null, createElement: () => ({}), querySelector: () => null };
+    const stored = new Map();
+    const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) };
+    Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true });
+    Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+
+    const { startXRApp, withPairingKey } = await import(coreUrl);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    startXRApp({});
+    if (JSON.parse(input)) sockets.at(-1).onclose({ code: 1008 });
+    stored.set('webxr_pairing_key', 'new');
+    listeners.storage({ key: 'webxr_pairing_key', newValue: 'new' });
+    const key = url => new URL(url, 'http://page').searchParams.get('key');
+    console.log(JSON.stringify({
+      ws: sockets.map(socket => key(socket.url)),
+      input: key(withPairingKey('/input')),
+      stored: stored.get('webxr_pairing_key'),
+    }));
+    """
+    )
+    return _run_page_module('core.js', script, refused)
+
+
+@needs_node
+def test_a_headset_page_that_the_server_refused_connects_again_with_the_key_that_another_page_stores():
+    assert _keys_after_another_page_stores_a_key(refused=True) == {
+        'ws': ['old', 'new'],
+        'input': 'new',
+        'stored': 'new',
+    }
+
+
+@needs_node
+def test_a_paired_headset_page_keeps_its_key_when_another_page_stores_a_key():
+    assert _keys_after_another_page_stores_a_key(refused=False) == {'ws': ['old'], 'input': 'old', 'stored': 'new'}
 
 
 def _video_streams_at_each_close() -> list[str | None]:
@@ -2328,7 +2620,7 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
     caplog.set_level(logging.INFO, logger=scripted_headset.__name__)
     port = free_port()
     page = f'http://127.0.0.1:{port}'
-    webxr = WebXR(port, use_https=False)
+    webxr = WebXR(port, use_https=False, pairing_key=PAIRING_KEY)
     # A loaded machine starts the page and the scripted headset slowly, so the ready limit is long. On a loaded machine,
     # two samples can come more than 0.5 s apart. Then control goes off for the rest of the trial, so the silence limit
     # is long too.
@@ -2344,7 +2636,9 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
             _until_served(page + STATE_PATH)
             # The hand moves for 2 s, so a loaded machine still turns control on and plays a move in each trial. It
             # moves on half a circle, so a service that reads only its last pose still sees it move.
-            trials = pool.submit(scripted_headset.drive, page=page, trials=2, trial_sec=2.0, circle_sec=4.0)
+            trials = pool.submit(
+                scripted_headset.drive, page=page + '/' + PAIRED_FRAGMENT, trials=2, trial_sec=2.0, circle_sec=4.0
+            )
             ends, moves = [], []
             for _ in range(2):
                 started = pool.submit(runtime.start, _policy(socket_path, operator_position='BACK'))

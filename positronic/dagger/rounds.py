@@ -158,6 +158,7 @@ def collect(station: Station, tasks: Sequence[Task], policy: Policy, writer: Dat
     harness = Harness(station.embodiment)
     world = station.world
     wire.wire_embodiment(world, harness, station.embodiment, privileged=dict(station.privileged), done=station.done)
+    world.connect(task_driver.instruction, harness.instruction)
     world.connect(task_driver.perform_task, harness.perform_task)
     producers = station.embodiment.control_systems
     if station.embodiment.simulated:

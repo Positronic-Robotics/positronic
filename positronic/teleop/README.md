@@ -23,7 +23,8 @@ client stack:
 
 The service keeps the state of the trial and the clutches. A frame carries a target pose and grip for each arm under
 control. With all clutches off the frame is empty. The final frame carries only the end of the trial.
-The operator's input stays in the service.
+The operator's input stays in the service. A frame of a [DAgger takeover](#dagger-takeovers) session has a target for
+each arm.
 
 The plain form of the policy works too:
 
@@ -38,10 +39,10 @@ The plain form of the policy works too:
 
 | Device | Browser | Service config | Page |
 |---|---|---|---|
-| iPhone | XR Browser | `--webxr=@positronic.cfg.webxr.iphone` (http) | `http://<laptop>:5005/` |
-| Android phone | Chrome | `--webxr=@positronic.cfg.webxr.android` (https) | `https://<laptop>:5005/` |
-| Meta Quest | Oculus Browser | `--webxr=@positronic.cfg.webxr.oculus` (https, the default) | `https://<laptop>:5005/` |
-| PlayStation VR2 | Chrome on the PC | `--webxr=@positronic.cfg.webxr.psvr2` (https) | `https://localhost:5005/` |
+| iPhone | XR Browser | `--webxr=@positronic.cfg.webxr.iphone` (http) | `http://<laptop>:5005/#key=<key>` |
+| Android phone | Chrome | `--webxr=@positronic.cfg.webxr.android` (https) | `https://<laptop>:5005/#key=<key>` |
+| Meta Quest | Oculus Browser | `--webxr=@positronic.cfg.webxr.oculus` (https, the default) | `https://<laptop>:5005/#key=<key>` |
+| PlayStation VR2 | Chrome on the PC | `--webxr=@positronic.cfg.webxr.psvr2` (https) | `https://localhost:5005/#key=<key>` |
 
 The PlayStation VR2 has no browser of its own. It connects to a PC through the PC adapter and SteamVR, and Chrome on
 that PC opens the page. The address above is for a service that runs on the same PC; on another machine, use its
@@ -50,8 +51,18 @@ address.
 The banner of `positronic teleop` prints the URL of the page, and the IPv4 address of each network interface with its
 name. Use the address of the network that the phone or the headset is on. Open port 5005 in the firewall of the
 laptop. The headset video comes over WebRTC on UDP ports that the laptop chooses, so the firewall must also let UDP
-from the headset in. With https, the browser warns about the self-signed certificate. [Data Collection](../../docs/data-collection.md) shows
+from the headset in.
+
+The URL of the page has the pairing key in its fragment, `#key=<key>`. The page sends controller data and input only
+with the key. A page with no key or a wrong key shows "This page is not paired". The page keeps the key, so later
+visits to `/` need no key. The service keeps the key in a file in the temporary directory, one file for each port. So
+the key stays the same until the temporary directory is cleared, for example at a reboot. `--webxr.pairing_key=<key>`
+sets the key. Over http, the key goes in clear text, so each device on the network that sees the traffic can read it.
+ With https, the browser warns about the self-signed certificate. [Data Collection](../../docs/data-collection.md) shows
 how to accept the warning on the Quest.
+The service makes that certificate and its key in the temporary directory, one pair for each port.
+`--webxr.ssl_keyfile=<key> --webxr.ssl_certfile=<cert>` gives a pair of your own. The service refuses a TLS file that
+another user can change, and a key that all users can read.
 
 The robot moves `sensitivity` times the distance of the controller or the phone, and turns as it turns. The phone
 configs set 2, and `oculus` and `psvr2` set 1. `--webxr.sensitivity=<x>` changes it.
@@ -189,6 +200,8 @@ Conversion for training picks its own keys from the recording.
 
    - `stack_cubes_collect` is `stack_cubes` for a person: 20 trials, with 120 s for each trial. The time before
      Ready does not count. Change them with `--eval.trial_count` and `--eval.timeout`.
+   - The sim runs no faster than the wall clock, because each `teleop` config of `positronic.cfg.policy` is
+     `real_time`.
    - It records four cameras: `image.exterior` and `image.wrist` for training, and `image.wrist_upright` and
      `image.handcam_right`. `teleop_collect` shows `image.exterior`, `image.wrist_upright`, `image.handcam_right` and
      `image.wrist`, in that order.
@@ -196,7 +209,7 @@ Conversion for training picks its own keys from the recording.
      on by the trial count (1, 21, 41, ...), or leave out `--eval.seed` to get a random scene for each trial. Use a new
      `--output_dir` for each session too.
 
-3. On the phone, open the page, tap **ENTER VR**, and allow the camera and the motion sensors. Hold the phone upright.
+3. On the phone, open the page URL that the service prints, with its key, tap **ENTER VR**, and allow the camera and the motion sensors. Hold the phone upright.
 4. For each trial:
    1. When the phase line says "Human trial: tap Ready", hold the phone in a working pose and tap
       **Ready**.
@@ -267,8 +280,10 @@ Ready, turns control on, and moves the hand on a circle of 5 cm for 20 s. Then i
 3. Start the scripted headset with the same number of trials:
 
    ```bash
-   uv run python -m positronic.teleop.scripted_headset --page=https://127.0.0.1:5005 --trials=2
+   uv run python -m positronic.teleop.scripted_headset --page='https://127.0.0.1:5005/#key=<key>' --trials=2
    ```
+
+   `--page` is the page URL that the banner of the service prints, with its pairing key. Use `127.0.0.1` as the host.
 
 4. After the run, read the report: `positronic eval timing-report --run_dir=<the output_dir of the run>`.
 
@@ -293,6 +308,7 @@ one service serves runs with different parameters. A parameter that the run does
 | `jpeg_quality` | the JPEG quality of the camera images | 90 |
 | `video_bitrate` | the bit rate of the camera images as H.264, in bits per second, or `None` for JPEG | `None` |
 | `video_fps` | the frame rate that the H.264 encoder spreads `video_bitrate` over | 30 |
+| `takeover` | `true` for the teleoperator of a DAgger run (see [DAgger takeovers](#dagger-takeovers)). It needs an `operator_position` | `false` |
 
 `positronic.teleop.protocol.session_query` builds the query. In `positronic.cfg.policy`, `teleop_query` is the query
 of `teleop` and `teleop_network`, and `teleop_collect_query`, `teleop_molmo_query` and `teleop_yam_query` are the
@@ -300,6 +316,35 @@ queries of `teleop_collect`, `teleop_molmo` and `teleop_yam`. All three set `ope
 `teleop_yam_query` also sets `arms` to `BIMANUAL`. Set one parameter on the command line,
 for example `--policy.address.query.headset_camera=image.wrist`. The episode records the values in
 `inference.policy.server.effective_params`.
+
+## DAgger takeovers
+
+In a session with `takeover=true`, the person is the teleoperator of a DAgger run (see
+[the DAgger README](../dagger/README.md#the-teleop-device)). A policy drives the robot, and the person takes over to
+correct it. `Teleoperator` of `positronic.dagger` runs the session as its console.
+
+| Phase | Quest (right controller) | What it does |
+|---|---|---|
+| The trial waits for Ready | press B | Ready: the episode starts, and the policy drives |
+| The policy drives | press B | Take over: the robot holds where it is, and the person drives |
+| The person drives | press A (X for the left arm) | control of the arm on or off, as in an eval |
+| The person drives | press the stick | Hand back: control of each arm goes off, and the policy drives |
+
+- Each reply has a target for each arm, so the record of a DAgger round has a label at each step. While the policy
+  drives, the target of each arm is the pose of the arm and the grip that the rig got last. The frame request gives
+  both: the client stack reads the grip from `control.grip.<arm>`, which `Takeover` gives. So a Take over during a
+  grasp keeps the grasp. After Take over, the target of an arm whose control is off is its last target. A and X do
+  nothing until Take over.
+- No hold ends the trial. The episode ends at its time limit, or when the rig operator ends it.
+- Each reply carries the press fields `take_over` and `hand_back`: the time of the last press of each, or `null`. The
+  client stack gives them as commands, with `field_commands`.
+- The headset shows "The policy drives" with "B: Take over", or "You drive" with the control line of each arm and
+  "Stick: Hand back".
+
+When control of an arm comes on, in any session, the grip holds at the last grip command of the arm in the trial, or at
+the grip of the arm before the first. In a takeover trial, Take over and Hand back clear the last grip command. The grip
+follows the trigger once the trigger comes within 0.05 of it, or passes it. So a closed gripper does not open at the
+start of control.
 
 ## Run the service on another machine
 

@@ -1,6 +1,7 @@
 """Timing contracts for processor execution and simulated chunk playback."""
 
 import gc
+import re
 import threading
 import time
 import traceback
@@ -28,7 +29,7 @@ from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
-from positronic.drivers.recording import HARNESS_WALL, HARNESS_WORLD
+from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointPosition, from_wire, to_wire
@@ -186,7 +187,9 @@ def observed_harness():
         harness.deadline_ns._bind(Trace(world.clock), clock=world.clock)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
         policy_run = runtime.start(Observe())
-        step = partial(harness._step, frozenset(), frozenset(), runtime, policy_run, None, _GcSteps(harness._gc))
+        step = partial(
+            harness._step, frozenset(), frozenset(), frozenset(), runtime, policy_run, None, _GcSteps(harness._gc)
+        )
         try:
             yield world, harness, emitters, serializers, calls, step
         finally:
@@ -430,7 +433,7 @@ def test_episode_completion_then_shutdown_with_fresh_observations(episode_harnes
     h.manual.emit({MOTOR: 99})
     overlapping = h.caller(Rollout(Task('overlapping', None), Observe(), h.dataset))
     h.world.clock.advance_to_ns(5_000_000)
-    h.done.emit({'success': True})
+    h.done.emit({eval_keys.SUCCESS: True})
     h.world.clock.advance_to_ns(12_000_000)
     next(h.loop)
     assert first.done()
@@ -440,7 +443,7 @@ def test_episode_completion_then_shutdown_with_fresh_observations(episode_harnes
     with pytest.raises(RuntimeError, match='already running'):
         overlapping.result()
     next(h.loop)
-    assert first.result() == {'success': True, eval_keys.TERMINATED: True}
+    assert first.result() == {eval_keys.SUCCESS: True, eval_keys.TERMINATED: True}
     assert h.dataset.episodes[-1].static[keys.TASK] == 'first'
 
     frame[0] = 2  # No new signal: the next episode must rebuild its observation cache.
@@ -475,7 +478,7 @@ def test_episode_deadline_uses_the_done_signal_timestamp(episode_harness, done_a
     answer = h.caller(Rollout(Task('test', 0.01), Wait(), None))
     next(h.loop)
     h.world.clock.advance_to_ns(done_at_ns)
-    h.done.emit({'success': True})
+    h.done.emit({eval_keys.SUCCESS: True})
     h.world.clock.advance_to_ns(12_000_000)
     next(h.loop)
     next(h.loop)
@@ -2480,7 +2483,7 @@ def test_a_command_without_a_device_records_simulation_timestamps(tmp_path):
             list(loop)
     command = LocalDataset(tmp_path)[0][MOTOR]
     assert list(command.timestamps(EMITTED_WORLD)) == [0]
-    assert set(command.timelines) == {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD}
+    assert set(command.timelines) == {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD, HARNESS_STEP}
 
 
 def test_policy_completion_resets_the_sampling_deadline(episode_harness):
@@ -2597,9 +2600,11 @@ def test_every_command_is_recorded_when_completions_reenter_at_one_simulated_ins
     episode = LocalDataset(tmp_path)[0]
     commands = episode[MOTOR]
     assert list(commands.values()) == list(range(5))
-    assert set(commands.timelines) == {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD}
+    assert set(commands.timelines) == {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD, HARNESS_STEP}
     assert list(commands.timestamps(EMITTED_WORLD)) == [0] * 5
     assert np.all(np.diff(commands.timestamps(EMITTED_WALL)) > 0)
+    # Each step has its own number, also when the steps have one time.
+    assert list(commands.timestamps(HARNESS_STEP)) == [0, 1, 2, 3, 4]
     assert len(episode[POSITION]) == 1
 
 
@@ -2641,8 +2646,10 @@ def test_inputs_are_written_before_the_policy_and_commands_after_emission(episod
     assert [data for name, data, _ in episode.records if name == eval_keys.INSTRUCTION] == ['move']
     inputs_and_commands = [data.tolist() for name, data, _ in episode.records if name != eval_keys.INSTRUCTION]
     assert inputs_and_commands == [[10], [1], [20], [2]]
+    steps = [(data.tolist(), ts[HARNESS_STEP]) for name, data, ts in episode.records if name in (POSITION, MOTOR)]
+    assert steps == [([10], 0), ([1], 0), ([20], 1), ([2], 1)]
     for name, _, ts in episode.records:
-        expected = {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD}
+        expected = {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD, HARNESS_STEP}
         if name == POSITION:
             expected |= {RECEIVED_WALL, RECEIVED_WORLD}
             assert ts[HARNESS_WORLD] == ts[RECEIVED_WORLD]
@@ -2651,6 +2658,155 @@ def test_inputs_are_written_before_the_policy_and_commands_after_emission(episod
             assert ts[HARNESS_WORLD] == ts[EMITTED_WORLD]
             assert ts[HARNESS_WALL] == ts[EMITTED_WALL]
         assert set(ts) == expected
+
+
+def test_an_input_that_the_harness_reads_between_two_steps_goes_with_the_next_step(episode_harness):
+    h = episode_harness
+    calls = []
+
+    class Move(Policy):
+        def run(self, runtime):
+            obs = yield
+            while True:
+                calls.append(obs[POSITION])
+                obs = yield Step({MOTOR: len(calls)}, runtime.time_ns + 5_000_000)
+
+    h.observation.emit(10)
+    answer = h.caller(Rollout(Task('move', None), Move(), h.dataset))
+    next(h.loop)
+    h.world.clock.advance_to_ns(1_000_000)
+    h.observation.emit(20)
+    h.world.clock.advance_to_ns(2_000_000)
+    next(h.loop)
+    h.world.clock.advance_to_ns(5_000_000)
+    next(h.loop)
+    assert not answer.done()
+    assert calls == [10, 20]
+    records = h.dataset.episodes[0].records
+    positions = [(data, ts[HARNESS_WORLD], ts[HARNESS_STEP]) for name, data, ts in records if name == POSITION]
+    assert positions == [(10, 0, 0), (20, 2_000_000, 1)]
+    commands = [(ts[HARNESS_WORLD], ts[HARNESS_STEP]) for name, _, ts in records if name == MOTOR]
+    assert commands == [(0, 0), (5_000_000, 1)]
+
+
+def test_the_outputs_of_a_step_record_after_its_commands_with_the_number_of_the_step(episode_harness):
+    h = episode_harness
+
+    class Report(Policy):
+        def run(self, runtime):
+            yield
+            count = 0
+            while True:
+                count += 1
+                outputs = {'probe.count': count, 'probe.arm': {'.pose': np.array([0.0, count]), '.mode': None}}
+                yield Step({MOTOR: count}, runtime.time_ns + 5_000_000, outputs=outputs)
+
+    h.observation.emit(10)
+    answer = h.caller(Rollout(Task('report', None), Report(), h.dataset))
+    next(h.loop)
+    h.world.clock.advance_to_ns(5_000_000)
+    next(h.loop)
+    assert not answer.done()
+    records = [record for record in h.dataset.episodes[0].records if record[0] != eval_keys.INSTRUCTION]
+    names = [name for name, _, _ in records]
+    assert names == [POSITION, MOTOR, 'probe.count', 'probe.arm.pose', MOTOR, 'probe.count', 'probe.arm.pose']
+    counts = [(data, ts[HARNESS_STEP], ts[HARNESS_WORLD]) for name, data, ts in records if name == 'probe.count']
+    assert counts == [(1, 0, 0), (2, 1, 5_000_000)]
+    poses = [data.tolist() for name, data, _ in records if name == 'probe.arm.pose']
+    assert poses == [[0.0, 1.0], [0.0, 2.0]]
+    for name, _, ts in records:
+        if name.startswith('probe.'):
+            assert set(ts) == {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD, HARNESS_STEP}
+            assert ts[HARNESS_WORLD] == ts[EMITTED_WORLD]
+
+
+@pytest.mark.parametrize(
+    ('outputs', 'name'),
+    [
+        ({POSITION: 1}, POSITION),
+        ({f'{MOTOR}.extra': 1}, f'{MOTOR}.extra'),
+        ({eval_keys.INSTRUCTION: 1}, eval_keys.INSTRUCTION),
+        ({'probe': {'.x': 1}, 'probe.x': 2}, 'probe.x'),
+    ],
+)
+@pytest.mark.parametrize('records', [True, False], ids=['recording', 'no_writer'])
+def test_an_output_that_names_a_signal_of_the_harness_or_of_another_output_fails_the_step_before_its_commands(
+    episode_harness, outputs, name, records
+):
+    h = episode_harness
+
+    class Clash(Policy):
+        def run(self, runtime):
+            yield
+            while True:
+                yield Step({MOTOR: 1}, runtime.time_ns, outputs=outputs)
+
+    h.observation.emit(10)
+    answer = h.caller(Rollout(Task('clash', None), Clash(), h.dataset if records else None))
+    next(h.loop)
+    with pytest.raises(PolicyCommandError, match=re.escape(name)):
+        answer.result()
+    assert h.commands.values == []
+
+
+@pytest.mark.parametrize(
+    'name',
+    [
+        'probe.seed',
+        f'{policy_keys.POLICY_META}.session',
+        'probe.seed.x',
+        keys.TASK,
+        eval_keys.TERMINATED,
+        eval_keys.SUCCESS,
+        eval_keys.FAULT,
+        f'{eval_keys.NAMESPACE}.probe',
+    ],
+    ids=[
+        'task_meta',
+        'policy_meta',
+        'under_a_static',
+        'instruction',
+        'harness_ending',
+        'env_ending',
+        'env_fault',
+        'trial_namespace',
+    ],
+)
+def test_an_output_that_names_a_static_item_of_the_record_fails_the_step_before_its_commands(episode_harness, name):
+    h = episode_harness
+
+    class Clash(Policy):
+        def run(self, runtime):
+            yield
+            while True:
+                yield Step({MOTOR: 1}, runtime.time_ns, outputs={name: 1})
+
+    h.observation.emit(10)
+    answer = h.caller(Rollout(Task('clash', None, meta={'probe.seed': 1}), Clash(), h.dataset))
+    next(h.loop)
+    with pytest.raises(PolicyCommandError, match=re.escape(name)):
+        answer.result()
+    assert h.commands.values == []
+
+
+@pytest.mark.parametrize('name', ['probe.fault', eval_keys.NAMESPACE], ids=['other_namespace', 'the_namespace'])
+def test_a_done_payload_that_names_an_item_outside_the_trial_namespace_fails_the_episode(episode_harness, name):
+    h = episode_harness
+
+    class Wait(Policy):
+        def run(self, runtime):
+            yield
+            while True:
+                yield Step({}, runtime.time_ns + 100_000_000)
+
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('test', None), Wait(), h.dataset))
+    next(h.loop)
+    h.done.emit({eval_keys.SUCCESS: True, name: 'stuck'})
+    h.world.clock.advance_to_ns(1_000_000)
+    next(h.loop)
+    with pytest.raises(ValueError, match=re.escape(f"['{name}']")):
+        answer.result()
 
 
 def test_recorded_arrays_do_not_change_when_the_policy_mutates_inputs(episode_harness, tmp_path):
@@ -2708,10 +2864,10 @@ def test_a_held_input_records_once_at_the_read_and_keeps_its_receipt_times(name)
         assert timestamps[RECEIVED_WORLD] == original_time[RECEIVED_WORLD] == 1_000_000
         assert timestamps[RECEIVED_WALL] == original_time[RECEIVED_WALL]
         assert message.time is original_time
-        assert HARNESS_WORLD not in message.time and HARNESS_WALL not in message.time
+        assert not {HARNESS_WORLD, HARNESS_WALL, HARNESS_STEP} & set(message.time)
 
 
-@pytest.mark.parametrize('timeline', [HARNESS_WORLD, HARNESS_WALL])
+@pytest.mark.parametrize('timeline', [HARNESS_WORLD, HARNESS_WALL, HARNESS_STEP])
 def test_producer_cannot_overwrite_harness_recording_timestamps(episode_harness, timeline):
     h = episode_harness
     h.observation.emit(1, time=pimm.Time(**{timeline: 123}))
@@ -3045,12 +3201,20 @@ def test_a_run_that_records_another_site_as_it_starts_is_refused_before_its_firs
     assert policy.observations == []
 
 
-def test_a_frame_codec_around_a_run_that_records_the_frame_of_the_same_pose_is_refused():
+def test_a_frame_codec_around_a_run_that_records_another_frame_of_the_same_pose_is_refused():
     inner = RecordingFramesPolicy({keys.EE_POSE: EEFrame(site=GRIPPER_SITE)})
-    policy = Sequential(ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
-    with pytest.raises(ValueError, match='Only one component'):
+    offset = Transform3D(translation=np.array([0.0, 0.0, 0.1]))
+    policy = Sequential(ChangeEEFrame(EEFrame(site=GRIPPER_SITE, offset=offset), keys=(keys.EE_POSE,)), inner)
+    with pytest.raises(ValueError, match=f'different {roboarm_keys.EE_FRAMES}'):
         run_robot_rollout(policy).result()
     assert inner.observations == []
+
+
+def test_a_frame_codec_around_a_run_that_records_the_same_frame_of_the_same_pose_states_it_once():
+    inner = RecordingFramesPolicy(RIG_FRAMES)
+    policy = Sequential(ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
+    assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
+    assert keys.EE_POSE in inner.observations[0]
 
 
 def test_a_frame_codec_around_a_run_that_records_the_frame_of_another_pose_states_both():
@@ -3103,7 +3267,10 @@ def test_wake_interval_is_clamped_from_call_start(episode_harness, requested_ns,
     runtime = Executor(lambda: now[0], simulated=False, charge=InferenceCharge.NONE)
     run = runtime.start(Slow())
     try:
-        assert h.harness._step(frozenset(), frozenset(), runtime, run, None, _GcSteps(h.harness._gc)) == expected_ns
+        assert (
+            h.harness._step(frozenset(), frozenset(), frozenset(), runtime, run, None, _GcSteps(h.harness._gc))
+            == expected_ns
+        )
     finally:
         runtime.close()
         run.close()
@@ -3136,7 +3303,7 @@ def test_robot_observation_serialization_and_typed_command_emission():
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
         run = runtime.start(policy)
         try:
-            harness._step(frozenset(), frozenset(RIG_FRAMES), runtime, run, None, _GcSteps(harness._gc))
+            harness._step(frozenset(), frozenset(RIG_FRAMES), frozenset(), runtime, run, None, _GcSteps(harness._gc))
         finally:
             runtime.close()
             run.close()
