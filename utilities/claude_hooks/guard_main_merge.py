@@ -1134,7 +1134,7 @@ def _unreceipted_merge_msg(
     names = {'number': number, 'guarded': guarded_slug}
     if gh_repo_env:
         return GH_REPO_ENV_MERGE_MSG.format(**names)
-    if _sets_gh_repo(cmd):
+    if sets_gh_repo(cmd):
         return GH_REPO_ASSIGNMENT_MERGE_MSG.format(**names)
     if target:
         m = GH_REPO_SELECTOR_RE.fullmatch(target.casefold())
