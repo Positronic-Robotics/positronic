@@ -1228,6 +1228,25 @@ def test_a_capped_descent_that_stops_does_not_pass_below_its_stop_height():
         rig.loop.close()
 
 
+def test_a_short_capped_jump_keeps_the_tool_near_its_line_and_does_not_pass_the_target():
+    """The joints that speed up from rest share one scale, so the tool leaves the line to the target by 1.2 mm; a cap
+    on each joint alone takes it 6.5 mm off. Each braking joint takes the whole capped change of a tick and the brake
+    counts in ticks, so the tool stops on the target; else it passes it by 23 µm or more."""
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = start.translation + np.array([0.03, 0.0, -0.04])
+        asked = _stream_poses(rig, [geom.Transform3D(there, start.rotation)] * 200)
+        way = (there - start.translation) / np.linalg.norm(there - start.translation)
+        tool = np.array([YamKinematics().fk(q).translation for q in asked]) - start.translation
+        along = tool @ way
+        assert np.max(np.linalg.norm(tool - np.outer(along, way), axis=1)) < 0.003, 'the tool left its line'
+        assert np.max(along) < np.linalg.norm(there - start.translation) + 1e-6, 'the tool passed the target'
+    finally:
+        rig.loop.close()
+
+
 def test_a_streamed_joint_target_keeps_the_speed_cap_alone_under_an_acceleration_cap():
     rig = Rig(stream=StreamTuning(max_joint_accel_rad_s2=1.0))
     rig.rest()
