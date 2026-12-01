@@ -16,7 +16,6 @@ from positronic.policy.codecs import (
     EncodeImages,
     EncodeVideo,
     EndCommand,
-    FieldCommands,
     FlipGrip,
     Metadata,
     TransformImages,
@@ -53,7 +52,14 @@ from positronic.policy.compatibility import (
     restrict_image_size_v1,
     unpack_action_chunk_v1,
 )
-from positronic.policy.processors import EndOnField, InferenceSchedule, Periodic, TemporalStack, TrajectoryPlayer
+from positronic.policy.processors import (
+    EndOnField,
+    HoldLatestCommands,
+    InferenceSchedule,
+    Periodic,
+    TemporalStack,
+    TrajectoryPlayer,
+)
 from positronic.policy.sequential import Sequential
 from positronic.utils.versions import Version, resolve_version
 
@@ -67,7 +73,7 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
         EncodeVideo,
         EndCommand,
         EndOnField,
-        FieldCommands,
+        HoldLatestCommands,
         InferenceSchedule,
         Periodic,
         TemporalStack,

@@ -98,11 +98,14 @@ class TaskDriver(pimm.ControlSystem):
         self._tasks = tasks
         self._policy = policy
         self._writer = writer
+        self.instruction = pimm.ControlSystemEmitter[str](self)
         self.perform_task = pimm.calls.ControlSystemCaller[Rollout, dict[str, Any]](self)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         for task in self._tasks():
-            answer = self.perform_task(Rollout(task, self._policy, self._writer))
+            rollout = Rollout(task, self._policy, self._writer)
+            self.instruction.emit(task.instruction)
+            answer = self.perform_task(rollout)
             while not answer.done():
                 if should_stop.value:
                     return
@@ -114,30 +117,24 @@ def run_world(
     embodiment: Embodiment,
     driver,
     *,
+    instruction: pimm.ControlSystemEmitter[str] | None = None,
     privileged: dict[str, pimm.ControlSystemEmitter] | None = None,
     done: pimm.ControlSystemEmitter | None = None,
-    wall_paced: bool = False,
 ) -> None:
     """Wire one embodiment under a fresh Harness + World, and run it until a control system returns.
 
     An attended run and an unattended one differ only by their driver: any control system with a ``perform_task``
-    caller — a plan walked to its end, a person at a keyboard, a console of somebody's own. The driver reads what it
-    decides from itself, so the runner wires nothing of it but that call. Each rollout supplies its writer,
-    or ``None`` to write nothing.
+    caller and an instruction source. The driver supplies the instruction by default. A run can instead wire an
+    instruction source from its environment. Each rollout supplies its writer, or ``None`` to write nothing.
     ``done`` ends an episode from outside the policy: the env's terminal in a sim eval, the operator in an attended run.
-    ``wall_paced`` runs a simulated world no faster than the wall clock, as a person in it needs. A real world keeps to
-    the wall clock without it.
     """
     harness = Harness(embodiment)
     with (
         telemetry.one_run_id(),
-        pimm.World(
-            virtual_time=embodiment.simulated,
-            wall_paced=wall_paced and embodiment.simulated,
-            process_scope=telemetry.bind_from_env,
-        ) as world,
+        pimm.World(virtual_time=embodiment.simulated, process_scope=telemetry.bind_from_env) as world,
     ):
         wire.wire_embodiment(world, harness, embodiment, privileged=privileged, done=done)
+        world.connect(driver.instruction if instruction is None else instruction, harness.instruction)
         world.connect(driver.perform_task, harness.perform_task)
 
         producers = [cs for cs in embodiment.control_systems if cs is not None]
@@ -233,9 +230,6 @@ def main(
     stream). It needs an ``output_dir`` and an all-simulated sweep: everything under the bound tracer enters
     the report, so a real embodiment in a timed sweep is rejected rather than allowed to pollute it.
 
-    A ``real_time`` policy, such as a person at the teleop service, runs each simulated eval no faster than the wall
-    clock.
-
     ``packages`` names the distributions whose revision the run metadata records beside positronic's.
     """
     # Validate timing up front, before the policy warmup, so a rejected sweep fails before it spends anything.
@@ -257,9 +251,9 @@ def main(
                 run_world(
                     ev.embodiment,
                     driver,
+                    instruction=ev.instruction,
                     privileged=ev.privileged if output_path is not None else None,
                     done=ev.done,
-                    wall_paced=policy.real_time,
                 )
     if output_path is None:
         return []
