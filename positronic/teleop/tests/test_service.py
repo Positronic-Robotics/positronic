@@ -2614,7 +2614,7 @@ def test_the_headset_bridge_sends_whether_the_service_gets_controller_data(socke
 
 def _bridge_takes(service: TeleopService, messages: list[tuple[ControllerButtons, float]]) -> None:
     """Send a message of the headset for each pair of the buttons of the right controller and the video age in
-    ``messages``, all before the headset bridge of ``service`` reads, and let the bridge read once."""
+    ``messages``, all before the headset bridge of ``service`` reads, and let the bridge read them all."""
     with pimm.World() as world:
         bridge = command._Headset(service)
         bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
@@ -2625,7 +2625,10 @@ def _bridge_takes(service: TeleopService, messages: list[tuple[ControllerButtons
         bridge.samples._bind(receiver)
         for state, video_age_sec in messages:
             samples.emit(webxr.HeadsetSample({webxr.RIGHT: HAND}, {webxr.RIGHT: state}, video_age_sec))
-        next(bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock()))
+        loop = bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock())
+        # A step of the bridge reads at least one message
+        for _ in messages:
+            next(loop)
 
 
 def test_a_press_on_stale_video_leaves_control_off_when_fresh_video_comes_before_the_bridge_reads(socket_path, connect):
