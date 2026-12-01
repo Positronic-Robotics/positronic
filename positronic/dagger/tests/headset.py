@@ -21,9 +21,9 @@ class _Waited(Enum):
 
 
 class Headset:
-    """A person in the headset: Ready at each trial, then Take over once the policy drives, then control of the right
-    arm on, and the right hand 5 cm up. With ``hand_back_sec``, Hand back that long after control comes on. It sends
-    both controllers at 100 Hz."""
+    """A person in the headset: Ready at each trial, then once the policy drives, control of the right arm on, which
+    takes over, and the right hand 5 cm up. With ``hand_back_sec``, Hand back that long after control comes on. It
+    sends both controllers at 100 Hz."""
 
     def __init__(self, service: TeleopService, hand_back_sec: float | None = None):
         self._service = service
@@ -68,11 +68,10 @@ class Headset:
             if self._send_until(self._shows('The policy drives')) is _Waited.STOPPED:
                 return
             self._send_for(0.3)
-            self._press(Button.B)
+            self._press(Button.A)
             if self._send_until(self._shows('You drive')) is _Waited.STOPPED:
                 return
             self.takeovers += 1
-            self._press(Button.A)
             self._hand = geom.Transform3D(self._hand.translation + np.array([0.0, 0.0, 0.05]), self._hand.rotation)
             if self._hand_back_sec is not None:
                 self._send_for(self._hand_back_sec)

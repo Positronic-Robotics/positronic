@@ -11,12 +11,11 @@ from positronic import geom, keys
 from positronic.cfg import dagger
 from positronic.cfg.dagger import lift_cube_loaders
 from positronic.dagger.expert import object_key
-from positronic.dagger.keys import CONTROL_SOURCE, SHADOW
+from positronic.dagger.hold import SwitchHold
 from positronic.dagger.license import SOURCE_META
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, CUBE_NAME, FRAMES, TABLE_TOP, LiftCubeExpert
 from positronic.dagger.mujoco import GroundTruthSim, LiftCubeRig
 from positronic.dagger.rounds import ModelCommands, RoundZeroPolicy, collect
-from positronic.dagger.takeover import Driver, Takeover
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.dagger.tests.headset import Headset
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
@@ -26,34 +25,41 @@ from positronic.drivers.roboarm.models import ee_frames_entry
 from positronic.eval import Embodiment, InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Policy, PolicyRun, Runtime, Step
-from positronic.policy.keys import LICENSE, TYPE
+from positronic.policy.dagger import Dagger, PolicyRole
+from positronic.policy.keys import DAGGER_ACTIVE_POLICY, LICENSE, TYPE
 from positronic.simulator.mujoco.transforms import SetBodyPosition
 from positronic.teleop.service import TeleopService
 from positronic.tests.testing_coutils import drive_scheduler
 from positronic.utils import package_assets_path
 
 MODEL = package_assets_path('assets/mujoco/franka_table.xml')
-RISE = 0.01  # m
+QUAT = geom.Rotation.Representation.QUAT
+# How far and in what time ``_ComesThenGoes`` moves the arm toward the cube of seed 0, in +y.
+SHIFT = 0.1  # m
+SHIFT_SEC = 1.0
 
 
-class _Rises(Policy):
-    """A policy that commands the measured pose ``RISE`` higher, with the measured grip, as the stub model does."""
+class _ComesThenGoes(Policy):
+    """A policy that moves the arm from its first pose ``SHIFT`` in +y in ``SHIFT_SEC``, and then back in -y at the
+    same speed, with the measured grip."""
 
     def meta(self):
-        return {TYPE: 'rises', LICENSE: 'test', **ee_frames_entry(FRAMES)}
+        return {TYPE: 'comes_then_goes', LICENSE: 'test', **ee_frames_entry(FRAMES)}
 
     def run(self, runtime: Runtime) -> PolicyRun:
         obs = yield
+        start, start_ns = geom.Transform3D.from_vector(np.asarray(obs[keys.EE_POSE]), QUAT), runtime.time_ns
         while True:
-            pose = geom.Transform3D.from_vector(np.asarray(obs[keys.EE_POSE]), geom.Rotation.Representation.QUAT)
-            up = geom.Transform3D(pose.translation + [0.0, 0.0, RISE], pose.rotation)
-            commands = {keys.ROBOT_COMMAND: CartesianPosition(up), keys.TARGET_GRIP: float(obs[keys.GRIP])}
+            seconds = (runtime.time_ns - start_ns) / 1e9
+            shift = SHIFT * (seconds if seconds < SHIFT_SEC else 2 * SHIFT_SEC - seconds) / SHIFT_SEC
+            moved = geom.Transform3D(start.translation + [0.0, shift, 0.0], start.rotation)
+            commands = {keys.ROBOT_COMMAND: CartesianPosition(moved), keys.TARGET_GRIP: float(obs[keys.GRIP])}
             obs = yield Step(commands, runtime.time_ns + 66_000_000)
 
 
-def _collect(tmp_path, rig: LiftCubeRig, policy: Callable[[Embodiment], Policy], driver: Driver, timeout_sec: float):
-    """The record of one episode of ``lift_cube`` on ``rig``, where the expert can take over from the policy that
-    ``policy`` makes for the embodiment, and ``driver`` drives the first step."""
+def _collect(tmp_path, rig: LiftCubeRig, policy: Callable[[Embodiment], Policy], timeout_sec: float):
+    """The record of one episode of ``lift_cube`` on ``rig``, where the teleoperator of ``rig`` can take over from the
+    policy that ``policy`` makes for the embodiment."""
     task = Task(
         'lift the cube',
         timeout_sec,
@@ -61,9 +67,13 @@ def _collect(tmp_path, rig: LiftCubeRig, policy: Callable[[Embodiment], Policy],
         inference_charge=InferenceCharge.NONE,
     )
     with rig.station() as station:
-        serializers = {name: command.serializer for name, command in station.embodiment.commands.items()}
-        takeover = Takeover(policy(station.embodiment), station.teleoperator, serializers, driver=driver)
-        collect(station, [task], takeover, LocalDatasetWriter(tmp_path))
+        dagger = Dagger(policy(station.embodiment), station.teleoperator)
+        collect(
+            station,
+            [task],
+            SwitchHold(dagger, station.embodiment.commands, rig.step_limits),
+            LocalDatasetWriter(tmp_path),
+        )
     [record] = LocalDataset(tmp_path)
     return record
 
@@ -80,42 +90,31 @@ def test_the_station_has_the_observations_and_the_commands_of_the_mujoco_franka(
 
 
 @pytest.mark.timeout(120.0)
-def test_an_expert_that_drives_from_the_first_step_lifts_the_cube_and_never_hands_back(tmp_path, rig):
-    def round_0(embodiment: Embodiment) -> Policy:
-        return RoundZeroPolicy('test', embodiment.commands)
-
-    record = _collect(tmp_path, rig, round_0, Driver.TELEOPERATOR, timeout_sec=10.0)
+def test_an_expert_that_takes_over_from_the_round_0_policy_lifts_the_cube_and_never_hands_back(tmp_path, rig):
+    record = _collect(tmp_path, rig, lambda embodiment: RoundZeroPolicy('test'), timeout_sec=10.0)
 
     assert (record[eval_keys.SUCCESS], record[eval_keys.TERMINATED]) == (True, True)
-    assert list(record[CONTROL_SOURCE].values()) == [Driver.TELEOPERATOR]
-    assert record[f'{SOURCE_META[Driver.TELEOPERATOR]}.{TYPE}'] == LiftCubeExpert.WIRE_NAME
-    assert record[f'{SOURCE_META[Driver.TELEOPERATOR]}.{LICENSE}'] == 'test'
+    assert list(record[DAGGER_ACTIVE_POLICY].values()) == [PolicyRole.BASE, PolicyRole.MANAGER]
+    assert record[f'{SOURCE_META[PolicyRole.MANAGER]}.{TYPE}'] == LiftCubeExpert.WIRE_NAME
+    assert record[f'{SOURCE_META[PolicyRole.MANAGER]}.{LICENSE}'] == 'test'
     assert any(record[GT_STATE_SIGNAL + object_key(CUBE_NAME, GT_STATE_GRIPPER_CONTACT)].values())
 
 
 @pytest.mark.timeout(120.0)
-def test_the_expert_takes_over_from_a_policy_that_leaves_its_path_and_hands_back(tmp_path, rig):
-    record = _collect(tmp_path, rig, lambda embodiment: _Rises(), Driver.POLICY, timeout_sec=6.0)
+def test_the_expert_takes_over_from_a_policy_that_moves_on_and_then_leaves_its_path_and_hands_back(tmp_path, rig):
+    record = _collect(tmp_path, rig, lambda embodiment: _ComesThenGoes(), timeout_sec=6.0)
 
-    sources = list(record[CONTROL_SOURCE].values())
-    assert sources.count(Driver.TELEOPERATOR) >= 2
-    assert sources.count(Driver.POLICY) >= 2
-    assert len(record[f'{SHADOW}.{Driver.POLICY}.{keys.TARGET_EE_POSE}']) > 0
-
-
-def test_round_0_starts_with_the_policy_for_a_person_and_with_the_scripted_expert_for_an_expert(rig):
-    person = Teleoperator(RoundZeroPolicy('test', ()), 'test')
-    rehearsal = LiftCubeRig(MODEL, lift_cube_loaders.instantiate(), teleoperator=person)
-    assert (rehearsal.round_0_driver, rig.round_0_driver) == (Driver.POLICY, Driver.TELEOPERATOR)
+    roles = list(record[DAGGER_ACTIVE_POLICY].values())
+    assert roles.count(PolicyRole.MANAGER) >= 2
+    assert roles.count(PolicyRole.BASE) >= 2
 
 
 @pytest.mark.timeout(120.0)
 def test_a_world_that_a_person_drives_runs_no_faster_than_the_wall_clock(tmp_path):
-    commands = (keys.ROBOT_COMMAND, keys.TARGET_GRIP)
-    person = Teleoperator(RoundZeroPolicy('test', commands), 'test')
+    person = Teleoperator(RoundZeroPolicy('test'), 'test')
     rig = LiftCubeRig(MODEL, lift_cube_loaders.instantiate(), teleoperator=person)
 
-    record = _collect(tmp_path, rig, lambda embodiment: RoundZeroPolicy('test', commands), Driver.TELEOPERATOR, 2.0)
+    record = _collect(tmp_path, rig, lambda embodiment: RoundZeroPolicy('test'), 2.0)
 
     joints = record[f'{keys.ROBOT_STATE}{keys.JOINTS_SUFFIX}']
     world, wall = (joints.timestamps(timeline) for timeline in (HARNESS_WORLD, HARNESS_WALL))
@@ -157,7 +156,8 @@ def test_round_0_of_the_headset_config_records_a_takeover_and_a_hand_back_of_a_p
 
     assert (headset.takeovers, headset.hand_backs) == (1, 1)
     [record] = LocalDataset(output / 'round_0' / 'records')
-    assert list(record[CONTROL_SOURCE].values()) == [Driver.POLICY, Driver.TELEOPERATOR, Driver.POLICY]
+    roles = list(record[DAGGER_ACTIVE_POLICY].values())
+    assert roles == [PolicyRole.BASE, PolicyRole.MANAGER, PolicyRole.BASE]
     assert len(LocalDataset(output / 'round_0' / 'training_data')) == 1
 
 

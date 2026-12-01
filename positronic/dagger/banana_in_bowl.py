@@ -5,15 +5,15 @@ The expert observes the pose and the grip of each arm. It reads the ground truth
 own, as the RoboLab env server sends it. It sends a pose at ``GRIPPER_SITE`` and a grip on the channels of each arm. At
 each step it picks its sub-goal from the state. So it can take over at any pose and grip.
 
-Each element also carries the press fields of a console. The expert presses Take over when the source that drives
-leaves its path, drives to its next sub-goal, and presses Hand back. It does not hand back before the grip holds the
-banana, so that a correction before the grasp holds the descent too. An expert that drives from the start of the
-episode, as in round 0 of DAgger, never hands back::
+The expert sends no commands while it watches. It takes over when the source that drives leaves its path, drives to
+its next sub-goal, and hands back. It does not hand back before the grip holds the banana, so that a correction before
+the grasp holds the descent too. An expert that takes over from a source that did not move the arm, as in round 0 of
+DAgger, never hands back::
 
     expert = BananaInBowlExpert.for_yam(
         '...', truth, grip_point=grip_point, reach=reach, rest_yaw=rest_yaw, wrist_turn=wrist_turn, park=park
     )
-    rollout = Rollout(task, Takeover(policy, expert, serializers), writer)
+    rollout = Rollout(task, SwitchHold(Dagger(policy, expert), embodiment.commands, {}), writer)
 
 ``positronic.cfg.dagger.banana_in_bowl_expert`` gives the statics of the YAM.
 """

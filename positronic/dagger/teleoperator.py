@@ -1,7 +1,5 @@
-"""The teleoperator at the rig, the teleoperator of a run: a policy that runs the console of the person. Each element of
-the console carries the commands and the press fields (``positronic.dagger.takeover``)::
-
-    {'robot_command': CartesianPosition(...), 'take_over': 1_200_000_000, 'hand_back': None}
+"""The teleoperator at the rig, the teleoperator of a run: a policy that runs the console of the person, the manager of
+a ``Dagger``. The console sends commands while the person drives, and no commands while the policy drives.
 
 The teleop service (``positronic.teleop``) is such a console in a takeover session::
 

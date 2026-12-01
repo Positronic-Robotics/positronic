@@ -11,14 +11,13 @@ import pimm
 from positronic import geom, keys
 from positronic.dagger import banana_in_bowl as expert
 from positronic.dagger.banana_in_bowl import BANANA, BOWL, BananaInBowl, ReachStatics
-from positronic.dagger.expert import APPROACH_HEIGHT, DOWN, CommandTuning, object_key, wrap, yaw
-from positronic.dagger.keys import CONTROL, PRESS_FIELDS, PRESS_HAND_BACK, PRESS_TAKE_OVER
-from positronic.dagger.takeover import ControlObservation, Driver
+from positronic.dagger.expert import APPROACH_HEIGHT, DOWN, PATH_TUNING, CommandTuning, object_key, wrap, yaw
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.drivers.roboarm.models import GRIPPER_SITE, parse_ee_frames
 from positronic.eval import InferenceCharge
 from positronic.policy.base import Obs
+from positronic.policy.dagger import PolicyRole
 from positronic.policy.executor import Executor
 from positronic.policy.keys import LICENSE, TYPE
 from positronic.simulator.robolab import keys as robolab_keys
@@ -44,6 +43,8 @@ _BOWL = np.array([0.86, 0.153, _TABLE + expert.BOWL_HALF_HEIGHT, 1.0, 0.0, 0.0, 
 _PERIOD_NS = 66_666_667
 # The control steps of RoboLab in the stuck time of the arms.
 _STUCK_STEPS = int(_ARMS[RIGHT].command.stuck_sec * 1e9) // _PERIOD_NS
+# More control steps of RoboLab than the stall time of the path of an expert, after which it takes over.
+_TAKEOVER_STEPS = int(PATH_TUNING.stall_sec * 1e9) // _PERIOD_NS + 2
 _OPEN_NS = int(_ARMS[RIGHT].command.open_sec * 1e9)  # the open time of the grip of the arms
 _HELD_GRIP = 0.6
 # A commanded pose that gets to its goal in one step and never goes back to the grip point.
@@ -64,11 +65,6 @@ class _Truth(pimm.SignalReceiver[Mapping[str, Any]]):
 
     def put(self, data: Mapping[str, Any]) -> None:
         self.message = pimm.Message(data)
-
-
-def _control(source: Driver = Driver.TELEOPERATOR) -> dict:
-    """The ``CONTROL`` observation of a step where ``source`` drives."""
-    return ControlObservation(source=source).model_dump(mode='json')
 
 
 def _truth(banana: np.ndarray, bowl: np.ndarray, contact: bool) -> dict:
@@ -99,14 +95,8 @@ _PARKED = _down_at(_ARMS[LEFT].mount + _PARK)
 _RIGHT_PARKED = _down_at(_ARMS[RIGHT].mount + _PARK)
 
 
-def _obs(
-    right: geom.Transform3D,
-    grip: float = 0.0,
-    left: geom.Transform3D = _PARKED,
-    left_grip: float = 0.0,
-    source: Driver = Driver.TELEOPERATOR,
-) -> Obs:
-    return {**_arm(RIGHT, right, grip), **_arm(LEFT, left, left_grip), CONTROL: _control(source)}
+def _obs(right: geom.Transform3D, grip: float = 0.0, left: geom.Transform3D = _PARKED, left_grip: float = 0.0) -> Obs:
+    return {**_arm(RIGHT, right, grip), **_arm(LEFT, left, left_grip)}
 
 
 class _Run:
@@ -120,14 +110,13 @@ class _Run:
         self.started = False
 
     def element(self, obs: Obs) -> dict:
-        """The element of the expert for ``obs`` and the ground truth in its receiver, one control step later."""
+        """The commands of the expert for ``obs`` and the ground truth in its receiver, one control step later."""
         step = self.run.send(obs)
         assert step is not None
-        self.started = True
         self.time_ns += _PERIOD_NS
         return dict(step.commands)
 
-    def send(
+    def step(
         self,
         right: geom.Transform3D,
         grip: float = 0.0,
@@ -137,15 +126,23 @@ class _Run:
         left: geom.Transform3D = _PARKED,
         left_grip: float = 0.0,
         bowl: np.ndarray = _BOWL,
-        source: Driver = Driver.TELEOPERATOR,
     ) -> dict:
-        """The element of the expert one control step after it gets the state. The first command of an expert does not
-        move the arm, so a new expert gets the state twice."""
+        """The commands of the expert one control step after it gets the state."""
         self.truth.put(_truth(banana, bowl, contact))
-        obs = _obs(right, grip, left, left_grip, source)
+        return self.element(_obs(right, grip, left, left_grip))
+
+    def send(self, right: geom.Transform3D, grip: float = 0.0, **state: Any) -> dict:
+        """The commands of the expert one control step after it gets the state, while it drives. A new expert takes
+        over from an arm that stays still, and its first command does not move the arm. So a new expert gets the state
+        until it takes over, and then once more."""
         if not self.started:
-            self.element(obs)
-        return self.element(obs)
+            for _ in range(_TAKEOVER_STEPS):
+                if self.step(right, grip, **state):
+                    break
+            else:
+                pytest.fail(f'The expert did not take over from an arm that stays still in {_TAKEOVER_STEPS} steps')
+            self.started = True
+        return self.step(right, grip, **state)
 
     def close(self) -> None:
         self.run.close()
@@ -591,48 +588,36 @@ def test_a_layout_moves_the_banana_and_the_bowl_within_the_move_apart_and_turns_
     np.testing.assert_allclose(turn(np.array([0.0, 0.0, 1.0])), [0.0, 0.0, 1.0], atol=1e-6)
 
 
-def test_an_expert_that_drives_from_its_first_element_never_presses_take_over_or_hand_back(run):
+def test_an_expert_that_takes_over_from_an_arm_that_stays_still_commands_each_later_step_toward_the_grasp(run):
     start = _down_at([0.6, -0.2, 0.55])
-    pose, fields = start, []
-    run.truth.put(_truth(_BANANA, _BOWL, False))
-    for _ in range(60):
-        fields.append(run.element(_obs(pose, source=Driver.TELEOPERATOR)))
-        pose = _pose(fields[-1])
+    pose, steps = start, []
+    for _ in range(_TAKEOVER_STEPS + 60):
+        steps.append(run.step(pose))
+        pose = _pose(steps[-1]) if steps[-1] else pose
 
-    assert [(each[PRESS_TAKE_OVER], each[PRESS_HAND_BACK]) for each in fields] == [(None, None)] * len(fields)
+    taken = next(index for index, commands in enumerate(steps) if commands)
+    assert all(steps[taken:])
     assert _moves_toward(start, pose, _grasp().translation)
 
 
-def test_while_another_source_drives_the_expert_commands_the_pose_where_the_arm_is(run):
+def test_while_another_source_drives_the_expert_sends_no_commands_and_takes_over_from_the_pose_where_the_arm_is(run):
+    above = _grasp() * geom.Transform3D(np.array([0.0, 0.0, -0.03]))
     start = _down_at([0.6, -0.2, 0.55])
 
-    commands = run.send(start, source=Driver.POLICY)
+    assert [run.step(above), run.step(above)] == [{}, {}]
+    commands = run.step(start)
 
     np.testing.assert_allclose(_pose(commands).as_matrix, start.as_matrix, atol=1e-9)
-    assert commands[PRESS_TAKE_OVER] is None
-
-
-def test_the_expert_takes_over_from_a_source_that_takes_the_arm_back_to_an_earlier_phase(run):
-    above = _grasp() * geom.Transform3D(np.array([0.0, 0.0, -0.03]))
-    commands = run.send(above, source=Driver.POLICY)
-    assert commands[PRESS_TAKE_OVER] is None
-
-    commands = run.send(_down_at([0.6, -0.2, 0.55]), source=Driver.POLICY)
-    assert commands[PRESS_TAKE_OVER] == run.time_ns - _PERIOD_NS
 
 
 def test_after_a_takeover_before_the_grasp_the_expert_drives_until_the_grip_holds_the_banana_and_hands_back(run):
-    above = _grasp() * geom.Transform3D(np.array([0.0, 0.0, -0.03]))
-    run.send(above, source=Driver.POLICY)
-    run.send(_down_at([0.6, -0.2, 0.55]), source=Driver.POLICY)
-    commands = run.send(_down_at([0.6, -0.2, 0.55]))
-    assert commands[PRESS_HAND_BACK] is None
+    higher, above = (_grasp() * geom.Transform3D(np.array([0.0, 0.0, -height])) for height in (0.05, 0.03))
+    assert [run.step(higher), run.step(above)] == [{}, {}]
+    assert run.step(_down_at([0.6, -0.2, 0.55]))
+    assert run.step(_down_at([0.6, -0.2, 0.55]))
+    assert run.step(above)
 
-    commands = run.send(above)
-    assert commands[PRESS_HAND_BACK] is None
-
-    commands = run.send(_grasp(), grip=_HELD_GRIP, contact=True)
-    assert _grip(commands) == 1.0 and commands[PRESS_HAND_BACK] == run.time_ns - _PERIOD_NS
+    assert run.step(_grasp(), grip=_HELD_GRIP, contact=True) == {}
 
 
 # The env origin of the kinematic scene in the rig's world frame, and the reach of a grip that closes on the banana.
@@ -646,10 +631,10 @@ class _KinematicScene:
     not depend on how a pose is solved. A grip that closes near the grasp point holds the banana. An open grip lets go
     of the banana, which falls into the bowl or onto the table.
 
-    A fake takeover picks the source that drives from the press fields, in the step of the press: Take over gives the
-    arm to the expert, and Hand back gives it back to the policy. ``source`` drives first."""
+    As in a ``Dagger``, the expert drives in each step where it sends commands, and the policy drives in the other
+    steps. ``sources`` gives the role that drives, at the start and at each switch."""
 
-    def __init__(self, seed: int, source: Driver = Driver.POLICY):
+    def __init__(self, seed: int):
         banana, bowl = _root_poses(expert.layout(np.random.default_rng(seed), 0.05, np.radians(30.0)))
         banana[:3] += _ORIGIN
         bowl[:3] += _ORIGIN
@@ -658,26 +643,20 @@ class _KinematicScene:
         self.arms = dict(_START)
         self.grips = dict.fromkeys(_ARMS, 0.0)
         self.held: tuple[str, geom.Transform3D] | None = None  # the arm that holds the banana, and its banana pose
-        self.source = source
-        self.presses: dict = {PRESS_TAKE_OVER: None, PRESS_HAND_BACK: None}
-        self.sources = [self.source]
+        self.sources = [PolicyRole.BASE]
 
     def obs(self) -> Obs:
         observed = {arm: self.grips[arm] * (_HELD_GRIP if self.held and self.held[0] == arm else 1.0) for arm in _ARMS}
-        return _obs(self.arms[RIGHT], observed[RIGHT], self.arms[LEFT], observed[LEFT], self.source)
+        return _obs(self.arms[RIGHT], observed[RIGHT], self.arms[LEFT], observed[LEFT])
 
     def truth(self) -> dict:
         return _truth(self.banana, self.bowl, self.held is not None)
 
-    def select(self, fields: Mapping[str, Any]) -> None:
-        pressed = {name: fields[name] != self.presses[name] for name in self.presses}
-        self.presses = {name: fields[name] for name in self.presses}
-        if self.source == Driver.POLICY and pressed[PRESS_TAKE_OVER]:
-            self.source = Driver.TELEOPERATOR
-        elif self.source == Driver.TELEOPERATOR and pressed[PRESS_HAND_BACK]:
-            self.source = Driver.POLICY
-        if self.source != self.sources[-1]:
-            self.sources.append(self.source)
+    def select(self, commands: Mapping[str, Any]) -> None:
+        """Give the arms to the expert for a step where it sends ``commands``, else to the policy."""
+        role = PolicyRole.MANAGER if commands else PolicyRole.BASE
+        if role != self.sources[-1]:
+            self.sources.append(role)
 
     def apply(self, commands: dict) -> None:
         for arm, statics in _ARMS.items():
@@ -715,10 +694,7 @@ def _drive(scene: _KinematicScene, policy, steps: int = 600) -> int | None:
             run.truth.put(scene.truth())
             commands = run.element(scene.obs())
             scene.select(commands)
-            if scene.source == Driver.TELEOPERATOR:
-                scene.apply({name: value for name, value in commands.items() if name not in PRESS_FIELDS})
-            else:
-                scene.apply(policy(index, scene))
+            scene.apply(commands or policy(index, scene))
             if scene.done():
                 return index + 1
         return None
@@ -738,28 +714,37 @@ def _hold(index: int, scene: _KinematicScene) -> dict:
     }
 
 
-def _pull_back(index: int, scene: _KinematicScene) -> dict:
-    """A policy that moves the grip point of each arm back toward its mount and up for 30 steps, and then holds."""
+def _approach_then_pull_back(index: int, scene: _KinematicScene) -> dict:
+    """A policy that moves the grip point of the arm nearer the banana 1 cm toward the approach pose above the banana
+    for 5 steps, then moves the grip point of each arm back toward its mount and up for 30 steps, and then holds."""
     commands = _hold(index, scene)
-    if index < 30:
-        for arm in _ARMS:
-            pose = scene.arms[arm]
+    for arm, statics in _ARMS.items():
+        pose = scene.arms[arm]
+        if index < 5:
+            nearest = min(_ARMS, key=lambda each: float(np.linalg.norm(_ARMS[each].mount[:2] - scene.banana[:2])))
+            if arm != nearest:
+                continue
+            way = expert.grasp_point(scene.banana) + [0.0, 0.0, APPROACH_HEIGHT] - pose.translation
+            moved = geom.Transform3D(pose.translation + 0.01 * way / np.linalg.norm(way), pose.rotation)
+        elif index < 35:
             moved = geom.Transform3D(pose.translation + [-0.005, 0.0, 0.004], pose.rotation)
-            commands[keys.arm_channel(keys.ROBOT_COMMAND, arm)] = CartesianPosition(moved * _ARMS[arm].grip_point.inv)
+        else:
+            continue
+        commands[keys.arm_channel(keys.ROBOT_COMMAND, arm)] = CartesianPosition(moved * statics.grip_point.inv)
     return commands
 
 
 @pytest.mark.parametrize('seed', range(5))
-def test_an_expert_that_drives_from_the_start_puts_the_banana_in_the_bowl_and_never_hands_back_as_in_round_0(seed):
-    scene = _KinematicScene(seed, source=Driver.TELEOPERATOR)
+def test_an_expert_that_takes_over_from_a_policy_that_holds_puts_the_banana_in_the_bowl_and_never_hands_back(seed):
+    scene = _KinematicScene(seed)
 
     assert _drive(scene, _hold) is not None
-    assert scene.sources == [Driver.TELEOPERATOR]
+    assert scene.sources == [PolicyRole.BASE, PolicyRole.MANAGER]
 
 
 @pytest.mark.parametrize('seed', range(5))
 def test_the_expert_takes_over_from_a_policy_that_leaves_its_path_hands_back_and_puts_the_banana_in_the_bowl(seed):
     scene = _KinematicScene(seed)
 
-    assert _drive(scene, _pull_back) is not None
-    assert scene.sources[:4] == [Driver.POLICY, Driver.TELEOPERATOR, Driver.POLICY, Driver.TELEOPERATOR]
+    assert _drive(scene, _approach_then_pull_back) is not None
+    assert scene.sources[:4] == [PolicyRole.BASE, PolicyRole.MANAGER, PolicyRole.BASE, PolicyRole.MANAGER]

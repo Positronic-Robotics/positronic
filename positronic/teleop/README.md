@@ -24,7 +24,7 @@ client stack:
 The service keeps the state of the trial and the clutches. A frame carries a target pose and grip for each arm under
 control. With all clutches off the frame is empty. The final frame carries only the end of the trial.
 The operator's input stays in the service. A frame of a [DAgger takeover](#dagger-takeovers) session has a target for
-each arm.
+each arm while the person drives, and no target while the policy drives.
 
 The plain form of the policy works too:
 
@@ -321,30 +321,36 @@ for example `--policy.address.query.headset_camera=image.wrist`. The episode rec
 
 In a session with `takeover=true`, the person is the teleoperator of a DAgger run (see
 [the DAgger README](../dagger/README.md#the-teleop-device)). A policy drives the robot, and the person takes over to
-correct it. `Teleoperator` of `positronic.dagger` runs the session as its console.
+correct it. `Teleoperator` of `positronic.dagger` runs the session as its console, the manager of a `Dagger`.
 
 | Phase | Quest (right controller) | What it does |
 |---|---|---|
 | The trial waits for Ready | press B | Ready: the episode starts, and the policy drives |
-| The policy drives | press B | Take over: the robot holds where it is, and the person drives |
+| The policy drives | press A (X for the left arm) | Take over: control of the arm comes on, and the person drives |
+| The policy drives | press B | Take over: each arm holds where it is until the person turns its control on |
 | The person drives | press A (X for the left arm) | control of the arm on or off, as in an eval |
 | The person drives | press the stick | Hand back: control of each arm goes off, and the policy drives |
 
-- Each reply has a target for each arm, so the record of a DAgger round has a label at each step. While the policy
-  drives, the target of each arm is the pose of the arm and the grip that the rig got last. The frame request gives
-  both: the client stack reads the grip from `control.grip.<arm>`, which `Takeover` gives. So a Take over during a
-  grasp keeps the grasp. After Take over, the target of an arm whose control is off is its last target. A and X do
-  nothing until Take over.
+- While the person drives, each reply has a target for each arm, so the record of a DAgger round has a label of each
+  arm at each step of the person. At a takeover, the target of each arm is the pose of the arm and the grip that the
+  rig got last. The frame request gives both: the client stack reads the grip from `control.grip.<arm>`, which
+  `SwitchHold` of `positronic.dagger` gives. So a takeover during a grasp keeps the grasp. The target of an arm whose
+  control is off is its last target, so a release of the clutch holds the arm.
+- While the policy drives, each reply has no target. `Dagger` gives the robot to the policy at an empty reply. So a
+  frame with no controller data within the silence limit holds each arm: at its last target while the person drives,
+  and where it is while the policy drives. Then the person drives, with control off. The person turns control on, or
+  hands back.
+- A takeover needs no tracked controller. B, or a press of the clutch while the headset does not track the hand, holds
+  each arm.
+- A press before the first frame of the trial does nothing, so the policy drives the first step.
 - No hold ends the trial. The episode ends at its time limit, or when the rig operator ends it.
-- Each reply carries the press fields `take_over` and `hand_back`: the time of the last press of each, or `null`. The
-  client stack gives them as commands, with `field_commands`.
-- The headset shows "The policy drives" with "B: Take over", or "You drive" with the control line of each arm and
-  "Stick: Hand back".
+- The headset shows "The policy drives" with the control line of each arm and "B: Hold", or "You drive" with the
+  control line of each arm and "Stick: Hand back".
 
 When control of an arm comes on, in any session, the grip holds at the last grip command of the arm in the trial, or at
-the grip of the arm before the first. In a takeover trial, Take over and Hand back clear the last grip command. The grip
-follows the trigger once the trigger comes within 0.05 of it, or passes it. So a closed gripper does not open at the
-start of control.
+the grip of the arm before the first. In a takeover trial, each takeover and each Hand back clear the last grip command.
+The grip follows the trigger once the trigger comes within 0.05 of it, or passes it. So a closed gripper does not open
+at the start of control.
 
 ## Run the service on another machine
 

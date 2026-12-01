@@ -12,11 +12,9 @@ from positronic_wire.wire import SESSION_PATH, UnixSocketAddress
 import pimm
 from positronic import keys
 from positronic.cfg import dagger
-from positronic.dagger import keys as dagger_keys
 from positronic.dagger.hardware import HardwareRig
 from positronic.dagger.presigned import PresignedTrainer, write_rig_urls
 from positronic.dagger.rounds import ModelCommands, RoundZeroPolicy, run
-from positronic.dagger.takeover import ControlObservation, Driver
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.dagger.tests import rigs
 from positronic.dagger.tests.headset import Headset
@@ -25,6 +23,7 @@ from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyRun, Runtime
+from positronic.policy.dagger import PolicyRole
 from positronic.policy.remote import RemotePolicy
 from positronic.teleop.protocol import session_query
 from positronic.teleop.service import TeleopService
@@ -61,7 +60,8 @@ class _RigOperator(pimm.ControlSystem):
 
 
 class _WatchedConsole(Policy):
-    """``console``, which sets ``drives`` once an observation names the teleoperator as the driver."""
+    """``console``, which sets ``drives`` once it sends commands. ``Dagger`` gives it the rig at that step, and the
+    record names the manager in ``dagger.active_policy``."""
 
     def __init__(self, console: Policy, drives: threading.Event):
         self._console = console
@@ -74,12 +74,12 @@ class _WatchedConsole(Policy):
         with closing(runtime.start(self._console)) as console:
             obs = yield
             while True:
-                if ControlObservation.model_validate(obs[dagger_keys.CONTROL]).source is Driver.TELEOPERATOR:
-                    self._drives.set()
                 try:
                     step = console.send(obs)
                 except StopIteration as end:
                     return end.value
+                if step is not None and step.commands:
+                    self._drives.set()
                 obs = yield step
 
 
@@ -100,8 +100,7 @@ def test_round_0_on_a_hardware_rig_records_a_takeover_through_the_teleop_service
     service, console = teleop
     drives = threading.Event()
     headset = Headset(service)
-    # The record has the switch when the teleoperator observes that it drives, in the step after the switch. The
-    # headset counts the takeover only while the trial runs.
+    # The headset counts the takeover only while the trial runs.
     rig_operator = partial(_RigOperator, lambda: headset.takeovers == 1 and drives.is_set())
     rig = HardwareRig(_embodiment, rig_operator, Teleoperator(_WatchedConsole(console, drives), 'test'), {})
     # The rig operator ends the episode. The time limit ends it only when no takeover comes.
@@ -122,19 +121,59 @@ def test_round_0_on_a_hardware_rig_records_a_takeover_through_the_teleop_service
 
     assert headset.takeovers == 1
     [record] = LocalDataset(output / 'round_0' / 'records')
-    sources = list(record[dagger_keys.CONTROL_SOURCE].values())
-    assert sources == [Driver.POLICY, Driver.TELEOPERATOR]
-    assert record.static[f'{policy_keys.POLICY_META}.{Driver.TELEOPERATOR}.{policy_keys.LICENSE}'] == 'test'
-    server_type = f'{policy_keys.POLICY_META}.{Driver.TELEOPERATOR}.{policy_keys.SERVER}.{policy_keys.TYPE}'
-    assert record.static[server_type] == 'teleop'
-    assert len(LocalDataset(output / 'round_0' / 'training_data')) == 1
+    owners = list(record[policy_keys.DAGGER_ACTIVE_POLICY].values())
+    assert owners == [PolicyRole.BASE, PolicyRole.MANAGER]
+    manager = f'{policy_keys.POLICY_META}.{PolicyRole.MANAGER}'
+    assert record.static[f'{manager}.{policy_keys.LICENSE}'] == 'test'
+    assert record.static[f'{manager}.{policy_keys.SERVER}.{policy_keys.TYPE}'] == 'teleop'
+    [episode] = LocalDataset(output / 'round_0' / 'training_data')
+    # The clutch drives the right arm, and the left arm holds, so each arm has a label at each step of the takeover
+    assert {len(episode[label]) for label in _LABELS} == {len(episode[_LABELS[0]])}
+
+
+# The time after the e-stop in which a command that the harness sent before it read the e-stop can still come
+_IN_FLIGHT_SEC = 0.5
+
+
+@pytest.mark.timeout(120.0)
+def test_after_an_e_stop_in_a_takeover_no_command_reaches_the_arms_also_not_from_the_hold_of_the_teleop_client(
+    tmp_path, teleop
+):
+    service, console = teleop
+    e_stop = tmp_path / 'e_stop'
+
+    def embodiment() -> Embodiment:
+        return rigs.fake_embodiment(_ARMS, simulated=False, e_stops={keys.LEFT_ARM: e_stop})
+
+    rig = HardwareRig(embodiment, _RigOperator, Teleoperator(console, 'test'), {})
+    # The second episode keeps the arms in the world after the e-stop of the first one
+    task = Task('lift the cube', 30.0, prepare_args={eval_keys.SCENE: 'Put the cube on the table.'})
+    output = tmp_path / 'rounds'
+
+    with Headset(service):
+        run.override(
+            rig=rig,
+            tasks=[task, task],
+            model=_NO_MODEL,
+            rounds=1,
+            episodes=2,
+            output_dir=str(output),
+            round_0_license='test',
+            training_licenses=['test'],
+        ).instantiate()
+
+    assert e_stop.exists(), 'the arm got too few commands for its e-stop'
+    late = [float(line) for line in e_stop.read_text().split()]
+    assert all(seconds < _IN_FLIGHT_SEC for seconds in late), late
+    records = LocalDataset(output / 'round_0' / 'records')
+    assert [record.static[eval_keys.ENDED_BY] for record in records] == [eval_keys.EndedBy.OPERATOR] * 2
 
 
 def test_a_hardware_rig_refuses_a_simulated_embodiment():
     def simulated() -> Embodiment:
         return Embodiment('sim', {}, {}, {}, {}, None, simulated=True)
 
-    rig = HardwareRig(simulated, _RigOperator, Teleoperator(RoundZeroPolicy('test', ()), 'test'), {})
+    rig = HardwareRig(simulated, _RigOperator, Teleoperator(RoundZeroPolicy('test'), 'test'), {})
     with pytest.raises(ValueError, match='the embodiment is simulated'), rig.station():
         pass
 
@@ -142,7 +181,6 @@ def test_a_hardware_rig_refuses_a_simulated_embodiment():
 def test_the_yambox_config_builds_a_hardware_rig_of_two_arms_and_the_bottles_task_of_the_rig_operator():
     rig = dagger.yambox_rig.override(**{'teleoperator.license': 'internal', 'embodiment.cameras': {}}).instantiate()
     assert isinstance(rig, HardwareRig)
-    assert rig.round_0_driver is Driver.POLICY
     with rig.station() as station:
         commands = station.embodiment.commands
     assert sorted(commands) == sorted(

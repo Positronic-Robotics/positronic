@@ -37,11 +37,11 @@ from positronic.dagger.banana_in_bowl import BananaInBowlExpert, layout
 from positronic.dagger.env_server import EnvServerRig
 from positronic.dagger.expert import CommandTuning, PathTuning
 from positronic.dagger.hardware import HardwareRig
+from positronic.dagger.hold import StepLimit
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, TABLE_TOP, LiftCubeExpert
 from positronic.dagger.mujoco import LiftCubeRig
 from positronic.dagger.presigned import PresignedTrainer
 from positronic.dagger.rounds import MakeTeleoperator, ModelCommands, Rig, run
-from positronic.dagger.takeover import StepLimit
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.drivers.rig_operator import RigOperatorKeys
 from positronic.drivers.roboarm.command import JointPosition

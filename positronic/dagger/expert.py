@@ -1,11 +1,13 @@
 """The parts that the scripted experts of the simulated tasks share: the statics of an arm, the commanded pose that
 moves toward a goal, the idle arm, the grasp of an object from above, the path that the source that drives keeps to,
-the press fields of a console, the expert policy, and the readers of an observation and of the ground truth.
+the console that takes over and hands back, the expert policy, and the readers of an observation and of the ground
+truth.
 
-An expert is the teleoperator of a ``Takeover``. It observes the pose at ``GRIPPER_SITE`` and the grip of each arm. It
-reads the ground truth of the scene through a receiver of its own, which the rig connects to the ``gt_state`` signal of
-the sim. It sends a pose at ``GRIPPER_SITE`` and a grip on the channels of each arm. An arm of ``None`` is the one arm
-of a rig whose channels carry no arm name.
+An expert is the teleoperator of a DAgger run, the manager of a ``Dagger``. It observes the pose at ``GRIPPER_SITE``
+and the grip of each arm. It reads the ground truth of the scene through a receiver of its own, which the rig connects
+to the ``gt_state`` signal of the sim. While it drives, it sends a pose at ``GRIPPER_SITE`` and a grip on the channels
+of each arm. While it watches, it sends no commands. An arm of ``None`` is the one arm of a rig whose channels carry no
+arm name.
 """
 
 from abc import abstractmethod
@@ -19,8 +21,6 @@ from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_OBJECTS, 
 
 import pimm
 from positronic import geom, keys
-from positronic.dagger.keys import CONTROL, PRESS_HAND_BACK, PRESS_TAKE_OVER
-from positronic.dagger.takeover import ControlObservation, Driver
 from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.policy.base import Commands, Obs, Policy, PolicyRun, Runtime, Step
@@ -270,47 +270,48 @@ class PathWatch(Generic[PhaseT]):
         self._phase: PhaseT | None = None
         self._nearest = np.inf
         self._since_ns = 0
+        # The source that drives moved the arm since the restart: on toward a sub-goal, or off the path
+        self.moved = False
 
     def driver_left(self, phase: PhaseT, distance: float, now_ns: int) -> bool:
         """Whether the source that drives left the path at ``now_ns``, with the arm in ``phase`` at ``distance`` from
         its sub-goal."""
         if self._phase is not None and self._rank[phase] < self._rank[self._phase]:
+            self.moved = True
             return True
         if phase != self._phase or distance < self._nearest - self._tuning.progress_m:
+            self.moved = self.moved or self._phase is not None
             self._phase, self._nearest, self._since_ns = phase, distance, now_ns
-        return distance > self._nearest + self._tuning.leave_m or now_ns - self._since_ns > self._tuning.stall_sec * 1e9
+        if distance > self._nearest + self._tuning.leave_m:
+            self.moved = True
+            return True
+        return now_ns - self._since_ns > self._tuning.stall_sec * 1e9
 
 
 class Console(Generic[PhaseT]):
-    """The press fields that an expert sends, as the console of a person sends them. ``rank`` gives how far each phase
-    is along the path of the expert. The expert takes over when the source that drives leaves its path, as ``path``
-    says. After a takeover, it presses Hand back at a phase of a higher rank than at the takeover, and not lower than
-    ``hand_back_from``. An expert that drives from its first element made no takeover, so it never hands back."""
+    """When an expert drives, as the console of a person says it. ``rank`` gives how far each phase is along the path of
+    the expert. The expert takes over when the source that drives leaves its path, as ``path`` says. After a takeover,
+    it hands back at a phase of a higher rank than at the takeover, and not lower than ``hand_back_from``. An expert
+    that takes over from a source that did not move the arm, as from ``RoundZeroPolicy``, never hands back."""
 
     def __init__(self, rank: Mapping[PhaseT, int], hand_back_from: PhaseT, *, path: PathTuning):
         self._rank = rank
         self._hand_back_rank = rank[hand_back_from]
         self._path = PathWatch(rank, path)
-        self._take_over: int | None = None
-        self._hand_back: int | None = None
-        self._taken_rank: int | None = None  # the rank of the phase at the last takeover
-        self._first = True
+        self.drives = False
+        # The rank of the phase at the takeover, while the expert drives and hands back after
+        self._taken_rank: int | None = None
 
-    def element(
-        self, control: ControlObservation, phase: PhaseT, distance: float, commands: Commands, now_ns: int
-    ) -> dict[str, Any]:
-        """The element at ``now_ns``: ``commands``, the commands of the expert, and the press fields. ``control`` is
-        the ``CONTROL`` observation, and the arm is in ``phase`` at ``distance`` from its sub-goal."""
-        drives, rank = control.source == Driver.TELEOPERATOR, self._rank[phase]
-        # The presses of the first element of a teleoperator are not new, so the expert presses from its second element.
-        if self._first:
-            self._first = False
-        elif not drives and self._path.driver_left(phase, distance, now_ns):
-            self._take_over, self._taken_rank = now_ns, rank
-        elif drives and self._taken_rank is not None and self._taken_rank < rank and rank >= self._hand_back_rank:
-            self._hand_back, self._taken_rank = now_ns, None
+    def update(self, phase: PhaseT, distance: float, now_ns: int) -> None:
+        """Take over or hand back at ``now_ns``, with the arm in ``phase`` at ``distance`` from its sub-goal."""
+        rank = self._rank[phase]
+        if not self.drives:
+            if self._path.driver_left(phase, distance, now_ns):
+                self.drives = True
+                self._taken_rank = rank if self._path.moved else None
+        elif self._taken_rank is not None and self._taken_rank < rank and rank >= self._hand_back_rank:
+            self.drives, self._taken_rank = False, None
             self._path.restart()
-        return {**commands, PRESS_TAKE_OVER: self._take_over, PRESS_HAND_BACK: self._hand_back}
 
 
 @dataclass(frozen=True)
@@ -364,10 +365,10 @@ class ScriptedExpert(Policy):
         script = self._script(obs, read_truth(self._truth, self.OBJECT), runtime.time_ns)
         console = Console(self.RANK, self.HAND_BACK_FROM, path=self._path)
         while True:
-            now, control = runtime.time_ns, ControlObservation.model_validate(obs[CONTROL])
-            move = script.move(obs, read_truth(self._truth, self.OBJECT), now, control.source == Driver.TELEOPERATOR)
-            element = console.element(control, move.phase, move.distance, move.commands, now)
-            obs = yield Step(element, now + PERIOD_NS)
+            now = runtime.time_ns
+            move = script.move(obs, read_truth(self._truth, self.OBJECT), now, console.drives)
+            console.update(move.phase, move.distance, now)
+            obs = yield Step(move.commands if console.drives else {}, now + PERIOD_NS)
 
 
 def frames(arms: Iterable[str | None]) -> dict[str, EEFrame]:

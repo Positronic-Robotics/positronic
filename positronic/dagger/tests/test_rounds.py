@@ -31,17 +31,17 @@ from positronic.dagger.rounds import (
     round_folders,
     run,
 )
-from positronic.dagger.takeover import Driver
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.dagger.tests import rigs, stub_model
 from positronic.dataset.episode import META_UID
 from positronic.dataset.local_dataset import LocalDataset
-from positronic.drivers.roboarm.command import CartesianPosition, JointPosition
+from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyRun, Runtime, Step
+from positronic.policy.dagger import PolicyRole
 from positronic.policy.executor import Executor
 from positronic.simulator.robolab import keys as robolab_keys
 
@@ -59,45 +59,15 @@ _STUB_MODEL = ModelCommands(
 )
 _NO_MODEL = ModelCommands(labels=_LABELS, convert=('true',), train=('true',), serve=('true',), license='test')
 _LOCAL_TRAINER = LocalTrainer()
-_SHADOW = f'{dagger_keys.SHADOW}.{Driver.POLICY}.{_LABELS[0]}'
 
 
-def _joints(arm: str) -> str:
-    return f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.JOINTS_SUFFIX}'
-
-
-def test_the_round_0_policy_commands_at_each_step_the_joints_and_the_grip_of_the_first_observation():
-    arms = keys.BIMANUAL_ARMS
-    first = {
-        _joints(keys.LEFT_ARM): np.array([0.1, 0.2]),
-        f'{keys.arm_channel(keys.ROBOT_STATE, keys.LEFT_ARM)}{keys.EE_POSE_SUFFIX}': np.zeros(7),
-        keys.arm_channel(keys.GRIP, keys.LEFT_ARM): 0.3,
-        _joints(keys.RIGHT_ARM): np.array([0.4, 0.5]),
-        keys.arm_channel(keys.GRIP, keys.RIGHT_ARM): 0.6,
-        keys.EXTERIOR_IMAGE: np.zeros((2, 2, 3)),
-    }
-    later = {name: value + 1 for name, value in first.items()}
-    commands = [keys.arm_channel(channel, arm) for channel in (keys.ROBOT_COMMAND, keys.TARGET_GRIP) for arm in arms]
+def test_the_round_0_policy_sends_no_command():
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    policy_run = runtime.start(RoundZeroPolicy('test', commands))
-
-    for obs in (first, later, later):
+    policy_run = runtime.start(RoundZeroPolicy('test'))
+    obs = {keys.JOINTS: np.array([0.1, 0.2]), keys.GRIP: 0.3}
+    for _ in range(3):
         step = policy_run.send(obs)
-        assert step is not None
-        assert sorted(step.commands) == sorted(commands)
-        for arm in arms:
-            command = step.commands[keys.arm_channel(keys.ROBOT_COMMAND, arm)]
-            assert isinstance(command, JointPosition)
-            np.testing.assert_array_equal(command.positions, first[_joints(arm)])
-            assert step.commands[keys.arm_channel(keys.TARGET_GRIP, arm)] == first[keys.arm_channel(keys.GRIP, arm)]
-
-
-def test_the_round_0_policy_refuses_a_channel_that_is_not_an_arm_or_a_grip():
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    policy_run = runtime.start(RoundZeroPolicy('test', ['wheels']))
-
-    with pytest.raises(ValueError, match='not wheels'):
-        policy_run.send({})
+        assert step is not None and step.commands == {}
 
 
 def test_a_model_command_that_does_not_fill_fails_when_the_config_is_made():
@@ -218,7 +188,7 @@ def test_the_training_data_leaves_out_each_record_that_the_license_rule_drops_an
     training = LocalDataset(output / 'round_0' / 'training_data')
     assert [episode[RECORD_UID] for episode in training] == [kept.meta[META_UID]]
     messages = [record.message for record in caplog.records]
-    refused = {Driver.TELEOPERATOR.value: 'gpl-3.0'}
+    refused = {PolicyRole.MANAGER.value: 'gpl-3.0'}
     assert [message for message in messages if 'The license rule drops the record' in message] == [
         f'The license rule drops the record {dropped.meta[META_UID]}: {refused}'
     ]
@@ -348,13 +318,13 @@ def _checkpoint(rounds: Path, index: int) -> str:
 
 
 @pytest.mark.timeout(600.0)
-def test_in_round_0_the_expert_drives_from_the_start_beside_the_round_0_policy_and_lifts_the_cube(rounds):
+def test_in_round_0_the_expert_takes_over_from_the_round_0_policy_once_and_lifts_the_cube(rounds):
     record = _record(rounds, 0)
 
-    assert record[f'{policy_keys.POLICY_META}.{policy_keys.TYPE}'] == RoundZeroPolicy.WIRE_NAME
-    assert record[f'{policy_keys.POLICY_META}.{policy_keys.LICENSE}'] == 'test'
-    sources = list(record[dagger_keys.CONTROL_SOURCE].values())
-    assert sources == [Driver.TELEOPERATOR]
+    base = f'{policy_keys.POLICY_META}.{PolicyRole.BASE}'
+    assert record[f'{base}.{policy_keys.TYPE}'] == RoundZeroPolicy.WIRE_NAME
+    assert record[f'{base}.{policy_keys.LICENSE}'] == 'test'
+    assert list(record[policy_keys.DAGGER_ACTIVE_POLICY].values()) == [PolicyRole.BASE, PolicyRole.MANAGER]
     assert record[eval_keys.SUCCESS] is True
 
 
@@ -364,14 +334,15 @@ def test_round_1_runs_the_checkpoint_that_trained_on_the_training_data_of_round_
     record = _record(rounds, 1)
 
     assert _checkpoint(rounds, 0) == stub_model.checkpoint_id(trained_on)
-    assert record[f'{policy_keys.SERVER_META}.{policy_keys.TYPE}'] == stub_model.WIRE_NAME
-    assert record[f'{policy_keys.SERVER_META}.{policy_keys.CHECKPOINT_ID}'] == _checkpoint(rounds, 0)
+    server = f'{policy_keys.POLICY_META}.{PolicyRole.BASE}.{policy_keys.SERVER}'
+    assert record[f'{server}.{policy_keys.TYPE}'] == stub_model.WIRE_NAME
+    assert record[f'{server}.{policy_keys.CHECKPOINT_ID}'] == _checkpoint(rounds, 0)
 
 
 @pytest.mark.timeout(600.0)
 def test_the_training_data_of_round_1_holds_the_teleoperator_runs_of_round_0_and_the_corrections_of_round_1(rounds):
     first, second = _record(rounds, 0), _record(rounds, 1)
-    corrections = list(second[dagger_keys.CONTROL_SOURCE].values()).count(Driver.TELEOPERATOR)
+    corrections = list(second[policy_keys.DAGGER_ACTIVE_POLICY].values()).count(PolicyRole.MANAGER)
     [round_0] = LocalDataset(rounds / 'round_0' / 'training_data')
     training = list(LocalDataset(rounds / 'round_1' / 'training_data'))
 
@@ -381,9 +352,7 @@ def test_the_training_data_of_round_1_holds_the_teleoperator_runs_of_round_0_and
     for label in _LABELS:
         np.testing.assert_array_equal(list(training[0][label].values()), list(round_0[label].values()))
     for episode in training[1:]:
-        # While the expert drives, the policy of the checkpoint runs in shadow, and its actions stay beside the labels.
         assert len(episode[_LABELS[0]]) > 0
-        assert len(episode[_SHADOW]) > 0
     converted = stub_model.episodes(rounds / 'round_1' / 'converted')
     assert [(each['round'], each['record_uid']) for each in converted] == listed
     assert _checkpoint(rounds, 1) == stub_model.checkpoint_id(converted)
