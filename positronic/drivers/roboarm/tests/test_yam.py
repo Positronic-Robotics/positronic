@@ -1329,13 +1329,16 @@ def test_a_turn_to_another_posture_starts_and_stops_within_the_acceleration_cap_
     rig.loop.close()
 
 
+@pytest.mark.parametrize('kept_clear', [False, True])
 def test_a_blocking_move_that_interrupts_a_capped_stream_brakes_it_within_the_cap_and_ramps_from_the_joints_sent(
-    world, monkeypatch
+    world, monkeypatch, kept_clear
 ):
     """A stream at speed brakes to rest within the acceleration cap before the move, and the ramp starts at the joints
-    sent. A ramp from the joints read would send the arm back to where it reads, far faster than any cap allows."""
+    sent, also under the obstacle bounds. A ramp from the joints read would send the arm back to where it reads, far
+    faster than any cap allows."""
     accel = 12.0
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    obstacles = (TABLE, RIGHT_WALL) if kept_clear else ()
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel, obstacles=obstacles))
     try:
         rig.ready()
         rig.vendor.speed = 0.3  # the chain lags its commands, as a real one does
