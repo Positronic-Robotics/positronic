@@ -354,12 +354,18 @@ It records new inputs before each policy call and commands after emission. Betwe
 samples every millisecond; each sampling pass resets that deadline. Reused inputs keep their
 original timestamps and are not written twice. Privileged inputs stay outside policy observations.
 Inputs include receipt timestamps; commands use the emission timestamps returned by `emit()`.
-Harness adds `harness.world` and `harness.wall` to every record, marking when it reads an input
-or emits a command. These coordinates align training, replay, and viewing while preserving
-the original message timestamps. These two names are reserved for the harness.
+The harness also records the `outputs` of each step of the outermost policy once, timestamped at the decision before
+it emits the commands. These are the values that a run chooses to record itself. A dict value expands into suffixed
+signals, as the value of a serializer does. An output that names a signal of the harness fails the step.
+Harness adds `harness.world` and `harness.wall` to every sample, marking when it reads an input
+or emits a command. It also adds `harness.step`, the step number. A command has the number of its step. Each other
+sample, such as an input, has the count of the steps before it. So an input that a step reads has the number of that
+step. An input that the harness reads after the last step has a number that no step has. These coordinates align
+training, replay, and viewing while preserving the original message timestamps. These three names are reserved for
+the harness.
 Writing is synchronous and may slow execution. An episode's answer waits for recording to close.
 The harness stores episode metadata with the policy definition metadata before policy cleanup.
-TODO: Add per-call records for the policy stack, remote inference payloads, and custom values.
+TODO: Add per-call records for the policy stack and remote inference payloads.
 
 Timing is part of logging: framework spans cover processor resumptions, codecs,
 and submitted jobs, with parent-child links. The outermost processor span times
@@ -409,11 +415,9 @@ a step for each observation, or return its `PolicyEnd`.
 
 `Step.commands` carries commands for the outer processor to interpret; the outermost
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
-processors. The harness records each outermost output under its signal name, timestamped at the decision
-before commands are emitted. When `Step.end` is set, the harness finishes the episode on that decision.
-An output must have a distinct name from observation and command signals.
-Codecs decode commands, including empty ones, while
-preserving outputs and the requested wake-up time.
+processors, and the harness records the outputs of the outermost policy. When `Step.end` is set, the harness
+finishes the episode on that decision. Codecs decode commands, including empty ones, while preserving outputs and
+the requested wake-up time.
 
 `--policy=.dagger` runs the configured `base` and `manager` policies on the same observations.
 The defaults are a remote model and the local teleop service. Use `--policy.base.address.host`
@@ -541,7 +545,7 @@ their caller. `Codec.wrap` does not take ownership of the inner run or callable 
   [#789](https://github.com/Positronic-Robotics/positronic/issues/789).
 - TODO: Let a policy select which answers may wake it early with `wake_on`.
 - The shape of the robot description, and a server's ability to refuse one.
-- Inference input/output recording and custom signal recording.
+- Inference input/output recording.
 - Source times for observations — whether the framework passes the
   timestamp of each sensor value to the run. The pimm signals
   already carry these timestamps.

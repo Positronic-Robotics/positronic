@@ -2747,7 +2747,7 @@ def test_an_input_that_the_harness_reads_between_two_steps_goes_with_the_next_st
     assert commands == [(0, 0), (5_000_000, 1)]
 
 
-def test_the_outputs_of_a_step_record_after_its_commands_with_the_number_of_the_step(episode_harness):
+def test_a_step_records_each_output_once_before_its_commands_with_the_number_of_the_step(episode_harness):
     h = episode_harness
 
     class Report(Policy):
@@ -2767,9 +2767,12 @@ def test_the_outputs_of_a_step_record_after_its_commands_with_the_number_of_the_
     assert not answer.done()
     records = [record for record in h.dataset.episodes[0].records if record[0] != eval_keys.INSTRUCTION]
     names = [name for name, _, _ in records]
-    assert names == [POSITION, MOTOR, 'probe.count', 'probe.arm.pose', MOTOR, 'probe.count', 'probe.arm.pose']
+    assert names == [POSITION, 'probe.count', 'probe.arm.pose', MOTOR, 'probe.count', 'probe.arm.pose', MOTOR]
     counts = [(data, ts[HARNESS_STEP], ts[HARNESS_WORLD]) for name, data, ts in records if name == 'probe.count']
     assert counts == [(1, 0, 0), (2, 1, 5_000_000)]
+    command_walls = [ts[EMITTED_WALL] for name, _, ts in records if name == MOTOR]
+    count_walls = [ts[EMITTED_WALL] for name, _, ts in records if name == 'probe.count']
+    assert all(output <= command for output, command in zip(count_walls, command_walls, strict=True))
     poses = [data.tolist() for name, data, _ in records if name == 'probe.arm.pose']
     assert poses == [[0.0, 1.0], [0.0, 2.0]]
     for name, _, ts in records:
