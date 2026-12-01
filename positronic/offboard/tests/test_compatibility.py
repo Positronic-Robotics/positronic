@@ -187,18 +187,10 @@ def test_v1_stack_rejects_an_rtc_schedule():
         from_v1_spec({'seq': [{'name': 'stop_on_fault'}, rtc]}, {ACTION_FPS: 15.0}, spec.from_spec)
 
 
-def test_v1_fault_pauses_and_keeps_the_pending_answer_and_history(controlled_runtime):
+def test_v1_fault_pauses_and_keeps_the_pending_answer(controlled_runtime):
     runtime, now, calls = controlled_runtime
     stack = from_v1_spec(
-        {
-            'seq': [
-                {'name': 'stop_on_fault'},
-                {'name': 'temporal_stack', 'args': {'keys': ['image'], 'offsets_sec': [-0.3, 0], 'pad_start': False}},
-                {'name': 'chunked_schedule'},
-            ]
-        },
-        {'action_fps': 10},
-        spec.from_spec,
+        {'seq': [{'name': 'stop_on_fault'}, {'name': 'chunked_schedule'}]}, {'action_fps': 10}, spec.from_spec
     )
     run = runtime.start(stack, MagicMock(return_value=[{'value': 'kept', 'timestamp': 0}, {'timestamp': 0.1}]))
     try:
@@ -214,7 +206,7 @@ def test_v1_fault_pauses_and_keeps_the_pending_answer_and_history(controlled_run
         now[0] += 100_000_000
         run.send({'image': np.array([4])})
         assert len(calls) == 2
-        np.testing.assert_array_equal(calls[1][1]['image'], [[1], [4]])
+        np.testing.assert_array_equal(calls[1][1]['image'], [4])
     finally:
         run.close()
 

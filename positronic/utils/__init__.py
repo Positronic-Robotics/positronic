@@ -6,7 +6,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime
 from math import isfinite
@@ -36,27 +36,35 @@ pos3.register_profile(
 )
 
 
-def resolve_host_ip() -> str:
-    """Best-effort attempt at finding a non-loopback host IP for banner output."""
-    candidates: list[str] = []
-
+def _host_ip_candidates() -> Iterator[str]:
+    """The IP of the outbound interface, then the IP of the host name and of ``localhost``, each when it resolves."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             # Connecting to a non-routable address reveals the outbound interface IP.
             s.connect(('10.255.255.255', 1))
-            candidates.append(s.getsockname()[0])
+            outbound = s.getsockname()[0]
     except OSError:
         pass
+    else:
+        yield outbound
 
     for name in (socket.gethostname(), 'localhost'):
         try:
-            candidates.append(socket.gethostbyname(name))
+            ip = socket.gethostbyname(name)
         except OSError:
             continue
+        yield ip
 
-    for ip in candidates:
+
+def resolve_host_ip() -> str:
+    """Best-effort attempt at finding a non-loopback host IP for banner output."""
+    # The lookup of a `.local` host name takes 35 s on a macOS CI runner, so it runs only when the outbound
+    # interface gives no IP.
+    candidates: list[str] = []
+    for ip in _host_ip_candidates():
         if ip and not ip.startswith('127.') and ip != '0.0.0.0':
             return ip
+        candidates.append(ip)
 
     return candidates[0] if candidates else '127.0.0.1'
 

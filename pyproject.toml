@@ -76,6 +76,9 @@ positronic-inference="positronic.inference:_internal_main"
 competition-enter="positronic.cli.examples.nebius_competition.enter:main"
 
 
+[project.entry-points."positronic.policy.components"]
+dream_stream = "positronic.vendors.dream.stream:DreamStream"
+
 [project.optional-dependencies]
 openpi = [
     "openpi-client",  # TODO: replace with positronic-native WebSocket client using positronic.utils.serialization

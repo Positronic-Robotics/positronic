@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import os
+import socket
 import subprocess
 import tempfile
 import threading
@@ -38,6 +39,8 @@ _PRESSES, _TIMESTAMP = 'presses', 'timestamp'
 SIGNAL_FIELD = 'webrtc'
 # The button values of a controller in the xr-standard gamepad layout, up to B or Y at index 5
 _CONTROLLER_BUTTONS = 6
+# The server listens on all interfaces, so a headset or a phone on the network reaches it.
+_HOST = '0.0.0.0'
 
 
 @dataclass(frozen=True)
@@ -241,7 +244,7 @@ class WebXR(pimm.ControlSystem):
     - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`
 
     Parameters
-    - port: TCP port to bind.
+    - port: TCP port to bind. With 0, ``run`` binds a free port and sets ``port`` to it.
     - ssl_keyfile, ssl_certfile: TLS files if `use_https=True`.
     - frontend: the page to serve, a ``Frontend``.
     - session_mode: the WebXR session that the page requests, a ``SessionMode``.
@@ -405,7 +408,7 @@ class WebXR(pimm.ControlSystem):
             )
         config = uvicorn.Config(
             app,
-            host='0.0.0.0',
+            host=_HOST,
             port=self.port,
             log_level='warning',
             access_log=False,
@@ -418,8 +421,14 @@ class WebXR(pimm.ControlSystem):
         app = FastAPI()
         self._add_page_routes(app)
         self._add_controller_route(app, should_stop)
-        server = self._server(app)
-        self.server_thread = threading.Thread(target=server.run, daemon=True)
+        listener = socket.create_server((_HOST, self.port))
+        self.port = listener.getsockname()[1]
+        try:
+            server = self._server(app)
+        except BaseException:
+            listener.close()
+            raise
+        self.server_thread = threading.Thread(target=server.run, args=([listener],), daemon=True)
         self.server_thread.start()
 
         primary_host = utils.resolve_host_ip()
