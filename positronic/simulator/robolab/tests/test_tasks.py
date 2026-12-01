@@ -22,6 +22,8 @@ from positronic import geom, keys
 from positronic.cfg.eval.sim import robolab as robolab_cfg
 from positronic.dataset.serializers import expand_suffixed
 from positronic.drivers.roboarm import command as roboarm_command
+from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.models import bundled_franka_model
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.proxy import RemoteEnvControlSystem
@@ -274,6 +276,12 @@ def test_a_horizon_and_a_timeout_must_be_finite_and_positive(arg, value):
 )
 def test_the_terminal_payload_carries_the_verdict_and_a_fault(frame, recorded):
     assert RobolabDroidAdapter({}).terminal(frame) == recorded
+
+
+def test_a_droid_eval_carries_the_rig_model_that_the_env_server_cannot_build():
+    static_meta = robolab_cfg.banana_in_bowl.instantiate().embodiment.static_meta
+
+    assert static_meta[roboarm_keys.URDF] == bundled_franka_model()[roboarm_keys.URDF]
 
 
 def test_a_yam_eval_drives_both_arms_and_reads_the_three_yam_cameras(listing):

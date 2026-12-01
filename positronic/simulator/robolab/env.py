@@ -30,7 +30,6 @@ The wire contract:
 import argparse
 import functools
 import math
-import os
 import sys
 import tempfile
 from abc import abstractmethod
@@ -141,18 +140,6 @@ from robolab.robots.droid import EEF_OFFSET_ROT, DroidCfg  # noqa: E402
 robolab.constants.ENABLE_SUBTASK_PROGRESS_CHECKING = True
 robolab.constants.RECORD_IMAGE_DATA = False
 robolab.constants.set_output_dir(tempfile.mkdtemp(prefix='robolab-env-'))
-
-
-def _load_robot_meta() -> dict[str, Any]:
-    """The DROID rig's model (the viewer's URDF + Robotiq meshes) decoded from the wire codec and emitted as
-    ``robot_meta``. This env runs in RoboLab's Isaac interpreter and cannot import positronic to build the model
-    itself, so the launcher builds ``bundled_franka_model()`` on the positronic side, serializes it, and passes
-    the path in ``ROBOLAB_ROBOT_META``. Empty when a caller (e.g. ``validate.py``) imports the env without it."""
-    path = os.environ.get('ROBOLAB_ROBOT_META')
-    if path is None:
-        return {}
-    with open(path, 'rb') as f:
-        return protocol.decode(f.read())
 
 
 class RobolabEnv(EnvProtocol):
@@ -622,7 +609,6 @@ class DroidEnv(RobolabEnv):
 
     def __init__(self, max_envs: int = 1):
         super().__init__(max_envs)
-        self._franka_meta = _load_robot_meta()
         self._body_idx = None
         self._link0_idx = None
         self._eef_frame_idx = None
@@ -658,8 +644,8 @@ class DroidEnv(RobolabEnv):
         self._far_past_limit_solves = [0] * self._num_envs
 
     def _robot_meta(self) -> dict[str, Any]:
-        # The DROID rig's model, which the launcher serialized, since this server cannot build it.
-        return self._franka_meta
+        # The client carries the rig's model through ``static_meta``.
+        return {}
 
     def _end_episode(self, slots: list[int] | None = None) -> None:
         """Print the count of this episode's IK solves with a joint far past a limit of each slot of ``slots``, or of
