@@ -585,14 +585,14 @@ class _Arm(DriverRun[command.CommandType]):
             return None
         answer = yield from self._kin.ik_steps(target, sent, *joint_range)
         now = self.clock.now()
+        sent = cast(np.ndarray, self._sent_joints)  # the arm followed on while the search ran
         if answer is not None and self._cost(target, answer, sent) < self._cost(target, nearest, sent):
             logger.warning(
                 f'{goal} is {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° from the nearest pose of this posture; '
                 f'turning the joints to {np.round(answer, 3)}, at most '
                 f'{np.degrees(np.max(np.abs(answer - sent))):.0f}° a joint'
             )
-            turned_from = cast(np.ndarray, self._sent_joints)
-            self._turning_to, self._turned_from, self._turn_checked_at = answer, turned_from, now
+            self._turning_to, self._turned_from, self._turn_checked_at = answer, sent, now
             self._missing_since, self._out_of_reach = None, False
             return answer
         if now - self._warned_at >= self._WARN_EVERY_S:
