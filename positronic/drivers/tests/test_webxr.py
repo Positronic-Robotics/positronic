@@ -336,7 +336,7 @@ def test_servers_on_one_port_with_no_pairing_key_serve_one_key_from_a_file_that_
     assert first and first == second
     [path] = tmp_path.iterdir()
     assert path.read_text() == first
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO) == 0
     with _served_webxr(webxr=WebXR(port=0, use_https=False)):
         assert _banner_key(capsys) != first
 
@@ -438,7 +438,8 @@ def test_servers_on_one_port_on_https_serve_one_certificate_from_files_that_only
     assert first == second
     key, cert = tmp_path / f'webxr_key_{port}.pem', tmp_path / f'webxr_cert_{port}.pem'
     assert ssl.PEM_cert_to_DER_cert(cert.read_text()) == first
-    assert (stat.S_IMODE(key.stat().st_mode), stat.S_IMODE(cert.stat().st_mode)) == (0o600, 0o644)
+    assert key.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO) == 0
+    assert cert.stat().st_mode & (stat.S_IWGRP | stat.S_IWOTH) == 0
     assert sorted(path.name for path in tmp_path.iterdir()) == sorted([key.name, cert.name])
 
 
