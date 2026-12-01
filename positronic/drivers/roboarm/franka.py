@@ -58,25 +58,6 @@ def _flange_to_gripper() -> geom.Transform3D:
     return frame_transform(bundled_franka_model()[roboarm_keys.URDF], FLANGE_LINK, GRIPPER_SITE)
 
 
-def _workspace_bounds_meta(bounds: 'pf.WorkspaceBounds') -> dict[str, Any]:
-    """The box as plain values, in the shape that ``roboarm_keys.WORKSPACE_BOUNDS`` states."""
-    return {
-        roboarm_keys.BOUNDS_HASH: bounds.hash,
-        roboarm_keys.BOUNDS_BASE_POSE: np.asarray(bounds.base_pose, dtype=np.float64).tolist(),
-        roboarm_keys.BOUNDS_SIDES: [
-            {
-                roboarm_keys.SIDE_NAME: side.name,
-                roboarm_keys.SIDE_KIND: side.kind.name.lower(),
-                roboarm_keys.SIDE_NORMAL: np.asarray(side.n, dtype=np.float64).tolist(),
-                roboarm_keys.SIDE_OFFSET: float(side.d),
-                roboarm_keys.SIDE_PAD_ALLOWANCE: float(side.pad_allowance),
-                roboarm_keys.SIDE_RIGID_ALLOWANCE: float(side.rigid_allowance),
-            }
-            for side in bounds.sides
-        ],
-    }
-
-
 def _check_error(is_error, was_error):
     return is_error, is_error and not was_error
 
@@ -1037,6 +1018,25 @@ class Robot(pimm.ControlSystem):
         self._max_gripper_point_speed = max_gripper_point_speed
 
     @staticmethod
+    def _workspace_bounds_meta(bounds: 'pf.WorkspaceBounds') -> dict[str, Any]:
+        """The box as plain values, in the shape that ``roboarm_keys.WORKSPACE_BOUNDS`` states."""
+        return {
+            roboarm_keys.BOUNDS_HASH: bounds.hash,
+            roboarm_keys.BOUNDS_BASE_POSE: np.asarray(bounds.base_pose, dtype=np.float64).tolist(),
+            roboarm_keys.BOUNDS_SIDES: [
+                {
+                    roboarm_keys.SIDE_NAME: side.name,
+                    roboarm_keys.SIDE_KIND: side.kind.name.lower(),
+                    roboarm_keys.SIDE_NORMAL: np.asarray(side.n, dtype=np.float64).tolist(),
+                    roboarm_keys.SIDE_OFFSET: float(side.d),
+                    roboarm_keys.SIDE_PAD_ALLOWANCE: float(side.pad_allowance),
+                    roboarm_keys.SIDE_RIGID_ALLOWANCE: float(side.rigid_allowance),
+                }
+                for side in bounds.sides
+            ],
+        }
+
+    @staticmethod
     def _build_robot_meta(robot) -> dict:
         urdf_xml = robot.get_robot_model()
         meshes = {f.name: f.read_bytes() for f in _MESH_DIR.iterdir() if f.suffix == '.stl'}
@@ -1070,7 +1070,7 @@ class Robot(pimm.ControlSystem):
             roboarm_keys.GRIPPER: gripper,
         }
         if (bounds := robot.workspace_bounds) is not None:
-            meta[roboarm_keys.WORKSPACE_BOUNDS] = _workspace_bounds_meta(bounds)
+            meta[roboarm_keys.WORKSPACE_BOUNDS] = Robot._workspace_bounds_meta(bounds)
         return meta
 
     def _init_robot(self, robot):

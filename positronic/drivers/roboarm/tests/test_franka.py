@@ -135,16 +135,6 @@ class _Bounds:
     hash: str
 
 
-DESK_AND_BACK = _Bounds(
-    sides=[
-        _Side('back', _SideKind.VIRTUAL, np.array([1.0, 0.0, 0.0]), 0.1, -0.02, -0.02),
-        _Side('desk', _SideKind.SURFACE, np.array([0.0, 0.0, 1.0]), -0.015, 0.004, -0.01),
-    ],
-    base_pose=np.array([[1.0, 0.0, 0.0, 0.2], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),
-    hash='0123456789abcdef',
-)
-
-
 class FakeArm:
     """In-memory ``pf.Robot``: a commanded joint target is reached after ``polls_to_reach`` reads of ``goal``.
 
@@ -3299,6 +3289,16 @@ def test_a_run_sends_the_model_the_arm_reports_when_a_recover_call_connects_it(d
     [meta] = [data for _, data in run.meta.emitted]
     assert 'xyz="0 0 0.2"' in meta[roboarm_keys.URDF]
     assert meta[roboarm_keys.JOINT_NAMES] == [f'joint{i}' for i in range(1, 8)]
+
+
+DESK_AND_BACK = _Bounds(
+    sides=[
+        _Side('back', _SideKind.VIRTUAL, np.array([1.0, 0.0, 0.0]), 0.1, -0.02, -0.02),
+        _Side('desk', _SideKind.SURFACE, np.array([0.0, 0.0, 1.0]), -0.015, 0.004, -0.01),
+    ],
+    base_pose=np.array([[1.0, 0.0, 0.0, 0.2], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),
+    hash='0123456789abcdef',
+)
 
 
 def test_the_model_a_run_sends_carries_the_box_the_arm_holds(desk, world):
