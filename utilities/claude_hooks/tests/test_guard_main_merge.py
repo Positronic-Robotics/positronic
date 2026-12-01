@@ -510,22 +510,16 @@ def test_a_merge_run_from_another_repo_is_not_this_repository_s(git):
             'GH_TOKEN=$(cat ~/t) gh pr merge 566 -R someone/other && gh pr view 566 -R someone/other',
             'gh pr merge 566 -R someone/other',
         ),
-        ('gh pr merge 566 -R someone/other --admin', 'gh pr merge 566 -R someone/other'),
         (
             'gh pr merge 566 -R someone/other --match-head-commit abc123 && echo done',
             'gh pr merge 566 -R someone/other --match-head-commit abc123',
         ),
-        (
-            'gh pr merge 566 --match-head-commit=abc123 -R someone/other --admin',
-            'gh pr merge 566 -R someone/other --match-head-commit abc123',
-        ),
         ('gh pr -R someone/other merge 566', 'gh pr merge 566 -R someone/other'),
-        ('gh pr merge 566 -R someone/other --squash --admin -d', 'gh pr merge 566 -R someone/other --squash -d'),
         (
-            "gh pr merge 566 -R someone/other --author-email a@b.c --subject 'Fix it' && echo done",
-            "gh pr merge 566 -R someone/other --subject 'Fix it'",
+            "gh pr merge 566 --match-head-commit=abc123 -R someone/other --squash -d --subject 'Fix it' && echo done",
+            "gh pr merge 566 -R someone/other --match-head-commit abc123 --squash -d --subject 'Fix it'",
         ),
-        ('gh pr merge 566 -R someone/other --squash --rebase', 'gh pr merge 566 -R someone/other --squash'),
+        ('gh pr merge 566 -R someone/other --squash --squash', 'gh pr merge 566 -R someone/other --squash'),
         (f'cd {INFRA} && gh pr merge 566', 'gh pr merge 566 -R someone/agent_infra'),
     ],
 )
@@ -553,18 +547,29 @@ def test_an_auto_merge_change_in_another_repository_is_not_told_a_merge_form(git
     assert f'`{flag}`' in denial and 'gh pr merge 566 -R' not in denial
 
 
+def test_an_auto_merge_word_as_a_flag_value_still_gets_the_merge_form(git):
+    denial = verdict(git, 'gh pr merge 566 -R someone/other --subject --auto && echo done')
+    assert denial is not None and 'Run `gh pr merge 566 -R someone/other --subject --auto`' in denial
+
+
 @pytest.mark.parametrize(
-    'cmd',
+    ('cmd', 'left_out'),
     [
-        'gh pr merge 566 -R someone/other --subject --auto && echo done',
-        'gh pr merge 566 -R someone/other --auto=false && echo done',
-        'gh pr merge 566 -R someone/other --disable-auto=0 && echo done',
+        ('gh pr merge 566 -R someone/other --admin', ['--admin']),
+        ('gh pr merge 566 --match-head-commit=abc123 -R someone/other --admin', ['--admin']),
+        ('gh pr merge 566 -R someone/other --squash --rebase', ['--rebase']),
+        ("gh pr merge 566 -R someone/other --author-email a@b.c --subject 'Fix it'", ['--author-email a@b.c']),
+        ('gh pr merge 566 -R someone/other --subject one --subject two', ['--subject two']),
+        ('gh pr merge 566 -R someone/other --auto=false && echo done', ['--auto=false']),
+        ('gh pr merge 566 -R someone/other --disable-auto=0 -sd', ['--disable-auto=0', '-sd']),
     ],
 )
-def test_a_merge_that_sets_no_auto_merge_still_gets_the_merge_form(git, cmd):
-    """An auto-merge word as another flag's value, or an auto-merge flag set false, leaves a plain merge."""
+def test_a_merge_with_flags_the_exact_form_cannot_keep_is_told_them_and_no_form(git, cmd, left_out):
+    """A form without those flags could merge differently from the command, so the denial names the flags instead."""
     denial = verdict(git, cmd)
-    assert denial is not None and 'Run `gh pr merge 566 -R someone/other' in denial
+    assert denial is not None and '!allow_merge' not in denial and 'auto-merge' not in denial
+    assert 'Run `gh pr merge' not in denial
+    assert all(f'`{w}`' in denial for w in left_out)
 
 
 @pytest.mark.parametrize('cmd', ['gh pr merge 566', f'gh pr merge 566 -R {GUARDED}'])

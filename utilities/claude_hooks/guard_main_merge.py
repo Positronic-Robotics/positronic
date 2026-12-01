@@ -70,6 +70,14 @@ OTHER_REPOSITORY_MERGE_MSG = (
     ' method, `--delete-branch`, `--subject`, `--body`, `--body-file`, `--match-head-commit` and a'
     ' `GH_TOKEN=$(cat <file>)` prefix. This merge needs no authorization from chat.'
 )
+OTHER_REPOSITORY_FLAGS_MSG = (
+    'BLOCKED: this merge is in another repository, `{repo}`. The guard lets it run in one exact form only:'
+    ' `gh pr merge {number} -R {repo}`, alone in its own Bash call, with one merge method and each of'
+    ' `--delete-branch`, `--subject`, `--body`, `--body-file` and `--match-head-commit` at most once.'
+    ' The exact form cannot keep {flags} of this command, and a merge without them can differ from what the command'
+    ' asks, so the guard names no form for it. Choose the flags the merge needs from that list, then run it.'
+    ' This merge needs no authorization from chat.'
+)
 OTHER_REPOSITORY_AUTO_MERGE_MSG = (
     'BLOCKED: this command is in another repository, `{repo}`, and `{flag}` makes it set or clear auto-merge'
     ' instead of merging now. The guard lets a command there run in one exact form only, which merges at once and'
@@ -1075,13 +1083,14 @@ def _auto_merge_flag(words: list[str]) -> str:
     return ''
 
 
-def _other_repository_form(number: int, repo: str, words: list[str]) -> str:
-    """The exact form that merges `number` in `repo`, with each flag of `gh <words>` that the exact form takes.
+def _other_repository_form(number: int, repo: str, words: list[str]) -> tuple[str, list[str]]:
+    """The exact form that merges `number` in `repo` with the flags of `gh <words>`, and the flags it cannot keep.
 
-    A flag the exact form refuses is dropped with its value, and so is a second flag of one name.
+    A flag the exact form refuses, a second merge method and a second value of one flag are not kept, so a
+    form with any of them left out could merge differently from the command. A repeated identical flag is kept once.
     """
-    kept = [f'gh pr merge {number} -R {repo}']
-    seen = {GH_REPO_FLAGS[-1]}
+    kept = {GH_REPO_FLAGS[-1]: f'-R {repo}'}
+    left_out: list[str] = []
     rest = iter(words)
     for word in rest:
         if not word.startswith('-'):
@@ -1093,11 +1102,14 @@ def _other_repository_form(number: int, repo: str, words: list[str]) -> str:
             if value is None:
                 break
         name = EXACT_MERGE_FLAGS.get(flag)
-        if name is None or name in seen or (eq and not takes_value):
+        if name == GH_REPO_FLAGS[-1]:
             continue
-        seen.add(name)
-        kept.append(f'{flag} {shlex.quote(value)}' if takes_value else flag)
-    return ' '.join(kept)
+        rendered = f'{flag} {shlex.quote(value)}' if takes_value else word
+        if name is None or (eq and not takes_value) or kept.get(name, rendered) != rendered:
+            left_out.append(rendered)
+        else:
+            kept[name] = rendered
+    return ' '.join([f'gh pr merge {number}', *kept.values()]), left_out
 
 
 def _unreceipted_merge_msg(
@@ -1137,7 +1149,10 @@ def _unreceipted_merge_msg(
         return OLD_NAME_MERGE_MSG.format(repo=target or slug, **names)
     if flag := _auto_merge_flag(words):
         return OTHER_REPOSITORY_AUTO_MERGE_MSG.format(repo=slug, flag=flag)
-    return OTHER_REPOSITORY_MERGE_MSG.format(repo=slug, form=_other_repository_form(number, slug, words), **names)
+    form, left_out = _other_repository_form(number, slug, words)
+    if left_out:
+        return OTHER_REPOSITORY_FLAGS_MSG.format(repo=slug, flags=', '.join(f'`{w}`' for w in left_out), **names)
+    return OTHER_REPOSITORY_MERGE_MSG.format(repo=slug, form=form, **names)
 
 
 def _push_dest_slug(inv_dir: str | None, rest: list[str], git: GitInfo) -> str:  # noqa: C901
