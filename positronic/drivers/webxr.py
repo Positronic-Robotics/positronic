@@ -50,6 +50,8 @@ _CONTROLLERS, _POSITION, _ORIENTATION, _BUTTONS = 'controllers', 'position', 'or
 _PRESSES, _TIMESTAMP = 'presses', 'timestamp'
 # The field of a message on ``/ws`` that carries a WebRTC setup message of the video, from the page or to it.
 SIGNAL_FIELD = 'webrtc'
+# The field of a message on ``/ws`` to the page that names the hands whose controllers buzz, as a list.
+BUZZ_FIELD = 'buzz'
 # The button values of a controller in the xr-standard gamepad layout, up to B or Y at index 5
 _CONTROLLER_BUTTONS = 6
 # The server listens on all interfaces, so a headset or a phone on the network reaches it.
@@ -390,9 +392,11 @@ class WebXR(pimm.ControlSystem):
     - `/ws`              -> JSON controller stream from client to server. The query has the pairing key, and the
                             server closes a client with no key or a wrong key with ``NOT_PAIRED_CODE``. A message
                             with a ``webrtc`` field carries a WebRTC setup message of the video
-                            (``positronic.drivers.webrtc``), in both directions
+                            (``positronic.drivers.webrtc``), in both directions. After a message of the page, a
+                            message with a ``buzz`` field names the controllers that buzz, once for each new ``buzz``
+                            value
     - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
-    - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`
+    - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`
 
     Parameters
     - port: TCP port to bind. With 0, ``run`` binds a free port and sets ``port`` to it.
@@ -451,6 +455,8 @@ class WebXR(pimm.ControlSystem):
         self.page_state = pimm.ControlSystemReceiver(self)
         # Each JSON object that the page posts to ``/input``.
         self.page_input = pimm.ControlSystemEmitter(self)
+        # The hands whose controllers buzz, as a tuple. ``/ws`` sends each new value to the page once.
+        self.buzz = pimm.ControlSystemReceiver(self)
         self.controller_positions = pimm.ControlSystemEmitter(self)
         self.buttons = pimm.ControlSystemEmitter(self)
         self.sensitivity = sensitivity
@@ -511,7 +517,7 @@ class WebXR(pimm.ControlSystem):
 
         scripts = ['three.min.js', 'webxr-button.js', 'core.js']
         if self.frontend is Frontend.HEADSET:
-            scripts += ['video-player.js', 'webrtc-video.js', 'quest-trigger.js', 'press-count.js']
+            scripts += ['video-player.js', 'webrtc-video.js', 'quest-trigger.js', 'press-count.js', 'haptics.js']
         for script in scripts:
             app.get(f'/{script}')(self._file_route(utils.package_assets_path(f'assets/webxr/{script}')))
 
@@ -537,6 +543,8 @@ class WebXR(pimm.ControlSystem):
             logger.info('WebSocket connection accepted')
             presses = _ConnectionPresses(self.stale_limit)
             peer: VideoPeer | None = None
+            # A buzz from before the connection does not reach the page
+            buzzed = self.buzz.read()
 
             async def send_signal(message: dict[str, Any]) -> None:
                 await websocket.send_json({SIGNAL_FIELD: message})
@@ -547,6 +555,10 @@ class WebXR(pimm.ControlSystem):
                     try:
                         # Use asyncio.wait_for with timeout to avoid blocking indefinitely
                         data = await asyncio.wait_for(websocket.receive_json(), timeout=1)
+                        buzz = self.buzz.read()
+                        if buzz is not None and (buzzed is None or buzz.time != buzzed.time):
+                            buzzed = buzz
+                            await websocket.send_json({BUZZ_FIELD: list(buzz.data)})
                         if SIGNAL_FIELD in data:
                             peer = peer or VideoPeer(self._next_frame, send_signal)
                             peer.signal(data[SIGNAL_FIELD])
