@@ -612,9 +612,10 @@ attempt. An attempt with no call has no file. Each line is one JSON object:
 | `server_infer_ms` | the `infer_ms` that your server put in the `timing` block of its answer, or `null` where it sent none |
 | `request_bytes` | the size of the request, in bytes, or `null` where the eval did not measure it |
 
-`latency_ms` minus `server_infer_ms` is the transfer of the request and the answer, plus the time
-that your server spent on the call outside `infer_ms`, for example the decode of the request, the
-wait before the call starts and the encode of the answer.
+Where `server_infer_ms` is a number, `latency_ms` minus `server_infer_ms` is the transfer of the
+request and the answer, plus the time that your server spent on the call outside `infer_ms`, for
+example the decode of the request, the wait before the call starts and the encode of the answer.
+Where `server_infer_ms` is `null`, the line gives only the whole time of the call, `latency_ms`.
 
 ### Failure reasons
 
