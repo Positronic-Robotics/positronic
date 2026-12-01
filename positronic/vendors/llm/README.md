@@ -93,6 +93,7 @@ Defaults are experimental bounds for supervised testing:
 | `max_calls` / `max_invalid` | 100 / 3 |
 | `camera_keys` | `image.wrist`, `image.exterior` |
 | `camera_mounts` | none |
+| `table_contact_z` | none |
 | `arms` / `min_hand_distance` / `max_tracking_error` | `ONE_ARM` (one arm with no name) / 0.1 m / 0.005 m |
 | `image_size` | 640 pixels on the longest edge; aspect ratio preserved |
 | `image_horizon` | Frames of the most recent 3 observations |
@@ -105,6 +106,8 @@ Set, for example, `--policy.motion.max_translation=0.02` or `--policy.images=on_
 ```bash
 '--policy.camera_mounts=[{"camera": "image.wrist", "position_m": [-0.074, 0.031, -0.126], "view": [0.313, 0.008, 0.95], "image_up": [-0.95, -0.016, 0.313]}]'
 ```
+
+`--policy.table_contact_z` is the z of the hand position, in metres, where the fingertips touch the table. When it is set, the prompt states this height with grasp facts. The height is a fact of one rig, so a run sets it for its rig. It is available only for one arm, named or not, because the hands of two arms can touch the table at different heights. The height is correct only for the hand orientation that it was measured in. The grasp facts are for thin flat objects, and their force limit of 25 N comes from one Franka rig. Set the height only for a run whose tasks and rig agree with these facts. Without it, the prompt has no grasp facts.
 
 A path plays its waypoints in order, with no observation between them. Translation is linear and rotation follows the shortest spherical interpolation. The first segment starts from the latest measured pose, and each later segment from the previous bounded waypoint. Oversized translation and rotation are clamped independently to the per-segment limits, preserving the translation direction and shortest rotation path. A waypoint sets its gripper at the start of its segment. When the gripper changes, the hand holds still at the waypoint for `motion.grip_hold`. At the last waypoint, the hand holds still for the longer of `motion.settle_hold` and that gripper hold, so the arm settles before the next observation. The processor then waits one sampling period after the final command before requesting the next decision. The tool result and recorded acceptance contain the bounded waypoints, whether any was clamped, and the trajectory duration including that final period. The next observation reports the final waypoint as `previous_target` alongside the measured state; scheduling a path does not confirm arrival. Malformed tool arguments still require correction. The driver performs inverse kinematics and enforces its own joint constraints. These bounds are not collision detection or contact-force limits.
 
