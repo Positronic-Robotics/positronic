@@ -171,6 +171,15 @@ def test_a_pull_request_command_in_a_heredoc_body_does_not_run_the_check(command
     assert commands == []
 
 
+@pytest.mark.parametrize('opening', ['<<EOF', '<<PR-BODY', "<<'PR-BODY'"])
+def test_a_pull_request_after_a_heredoc_runs_the_check(opening, check_run):
+    commands = check_run(subprocess.CompletedProcess([], 1, stdout=REPORT, stderr=''))
+    delimiter = opening.removeprefix('<<').strip("'")
+    text = advise.advice(bash(f'cat > body.md {opening}\nThe body.\n{delimiter}\ngh pr create --body-file body.md'))
+    assert text is not None
+    assert len(commands) == 1
+
+
 def test_a_pull_request_from_another_checkout_runs_the_check_of_that_checkout(other_checkout):
     text = advise.advice(bash('gh pr create --fill', cwd=other_checkout))
     assert text is not None

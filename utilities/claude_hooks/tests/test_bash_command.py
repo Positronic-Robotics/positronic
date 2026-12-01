@@ -44,6 +44,28 @@ def test_an_unquoted_heredoc_body_is_read_as_commands_unless_the_parse_drops_it(
     assert parse(cmd, dropped_heredocs=bash_command.ANY_HEREDOC) == [Invocation(Tool.GIT, ['status'], '/start')]
 
 
+@pytest.mark.parametrize(
+    'opener, opening',
+    [
+        (bash_command.ANY_HEREDOC, '<<PR-BODY'),
+        (bash_command.ANY_HEREDOC, "<<-'PR-BODY'"),
+        (bash_command.QUOTED_HEREDOC, '<<"PR-BODY"'),
+    ],
+    ids=['any-unquoted', 'any-quoted', 'quoted'],
+)
+def test_a_heredoc_body_ends_at_a_delimiter_that_is_not_a_name(opener, opening):
+    cmd = f'cat {opening} > body.md\ngit push origin main\nPR-BODY\ngit status'
+    assert parse(cmd, dropped_heredocs=opener) == [Invocation(Tool.GIT, ['status'], '/start')]
+
+
+@pytest.mark.parametrize('opening', ['<<E"O"F', "<<'EOF'x", '<<\\EOF'])
+def test_a_heredoc_delimiter_that_the_parse_cannot_read_leaves_the_body_as_commands(opening):
+    cmd = f'cat {opening}\ngit push origin main\nEOF\ngit status'
+    assert Invocation(Tool.GIT, ['push', 'origin', 'main'], '/start') in parse(
+        cmd, dropped_heredocs=bash_command.ANY_HEREDOC
+    )
+
+
 @pytest.mark.parametrize('opener', [bash_command.QUOTED_HEREDOC, bash_command.ANY_HEREDOC])
 def test_a_here_string_opens_no_heredoc(opener):
     cmd = "cat <<< 'EOF'\ngit push origin main\nEOF"

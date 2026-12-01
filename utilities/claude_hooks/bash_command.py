@@ -27,13 +27,15 @@ GH_REPO_ENV = 'GH_REPO'
 # Asking for help makes gh print it and do nothing else.
 GH_HELP_FLAGS = frozenset({'--help', '-h'})
 
-# A heredoc opener whose delimiter is QUOTED — `<<'EOF'`, `<<"EOF"`, `<<-'EOF'`. The quoting is
+# A heredoc opener whose delimiter is QUOTED — `<<'EOF'`, `<<"PR-BODY"`, `<<-'EOF'`. The quoting is
 # what makes the body inert: it suppresses every expansion, so the text cannot execute. The `<`
-# before a here-string's `<<<` opens no heredoc.
-QUOTED_HEREDOC = re.compile(r"""(?<!<)<<(-?)\s*(['"])(\w+)\2""")
+# before a here-string's `<<<` opens no heredoc. A delimiter word that goes on past its closing
+# quote, such as `'EOF'x`, matches neither pattern, so the parse reads its body as commands.
+QUOTED_HEREDOC = re.compile(r"""(?<!<)<<(-?)\s*(['"])([^'"\n]+)\2(?![^\s;&|<>()])""")
 # Any heredoc opener, quoted or not. A body behind an unquoted delimiter still runs its command
-# substitutions, so a parse that drops it does not see them.
-ANY_HEREDOC = re.compile(r"""(?<!<)<<(-?)\s*(['"]?)(\w+)\2""")
+# substitutions, so a parse that drops it does not see them. An unquoted delimiter is a whole shell
+# word, such as `PR-BODY`; one with a quote or a backslash inside it, such as `E"O"F`, matches no opener.
+ANY_HEREDOC = re.compile(r"""(?<!<)<<(-?)\s*(['"])?((?(2)[^'"\n]+|[^\s'"\\;&|<>()]+))(?(2)\2)(?![^\s;&|<>()])""")
 
 
 class Tool(StrEnum):
@@ -100,6 +102,15 @@ def _apply_dash_c(words: list[str], base: str | None) -> str | None:
     return base
 
 
+def _heredoc_end(lines: list[str], start: int, dash: bool, delim: str) -> int:
+    """The index of the line after the terminator of the heredoc body that starts at line `start`."""
+    for i in range(start, len(lines)):
+        # `<<-` lets the terminator be indented with tabs.
+        if (lines[i].lstrip('\t') if dash else lines[i]) == delim:
+            return i + 1
+    return len(lines)
+
+
 def strip_heredoc_bodies(cmd: str, opener: re.Pattern[str] = QUOTED_HEREDOC) -> str:
     """`cmd` with the bodies of the heredocs that `opener` matches removed.
 
@@ -121,15 +132,6 @@ def strip_heredoc_bodies(cmd: str, opener: re.Pattern[str] = QUOTED_HEREDOC) -> 
         for dash, _quote, delim in opener.findall(kept[-1]):
             i = _heredoc_end(lines, i, bool(dash), delim)
     return '\n'.join(kept)
-
-
-def _heredoc_end(lines: list[str], start: int, dash: bool, delim: str) -> int:
-    """The index of the line after the terminator of the heredoc body that starts at line `start`."""
-    for i in range(start, len(lines)):
-        # `<<-` lets the terminator be indented with tabs.
-        if (lines[i].lstrip('\t') if dash else lines[i]) == delim:
-            return i + 1
-    return len(lines)
 
 
 BOUNDARY_TOKENS = {';', '&', '|', '&&', '||'}
