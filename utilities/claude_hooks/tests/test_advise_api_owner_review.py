@@ -1,0 +1,167 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import advise_api_owner_review as advise  # noqa: E402
+import hook_payload  # noqa: E402
+
+HOOK = Path(advise.__file__)
+REPORT = '### API owner review\n\n- Changed guarded file: `pimm/world.py`'
+
+
+def edit(path, session='session', tool='Edit'):
+    return {
+        hook_payload.SESSION_ID: session,
+        hook_payload.TOOL_NAME: tool,
+        hook_payload.TOOL_INPUT: {hook_payload.FILE_PATH: path},
+    }
+
+
+def bash(command):
+    return {hook_payload.TOOL_NAME: 'Bash', hook_payload.TOOL_INPUT: {hook_payload.COMMAND: command}}
+
+
+@pytest.fixture(autouse=True)
+def session_markers(tmp_path, monkeypatch):
+    monkeypatch.setattr(advise.tempfile, 'gettempdir', lambda: str(tmp_path))
+
+
+@pytest.fixture
+def check_run(monkeypatch):
+    """Replaces the run of the check script with a given result, and records the commands."""
+    commands = []
+
+    def use(result):
+        def run(command, **kwargs):
+            commands.append(command)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        monkeypatch.setattr(advise.subprocess, 'run', run)
+        return commands
+
+    return use
+
+
+@pytest.mark.parametrize('tool', ['Edit', 'MultiEdit', 'Write'])
+@pytest.mark.parametrize(
+    'path',
+    ['pimm/world.py', 'positronic/policy/base.py', 'positronic/policy/codecs/base.py', 'positronic/eval/__init__.py'],
+)
+def test_an_edit_of_a_guarded_file_gets_the_advice(tool, path):
+    text = advise.advice(edit(str(advise.REPO_ROOT / path), tool=tool))
+    assert text is not None
+    assert f'`{path}`' in text
+    assert advise.GUIDE in text
+
+
+def test_a_relative_path_resolves_against_the_session_directory():
+    payload = edit('world.py')
+    payload[hook_payload.CWD] = str(advise.REPO_ROOT / 'pimm')
+    assert advise.advice(payload) is not None
+
+
+@pytest.mark.parametrize(
+    'path',
+    ['positronic/policy/harness.py', 'pimm/tests/test_world.py', 'positronic/vendors/lerobot/codecs.py', 'README.md'],
+)
+def test_an_edit_of_a_file_that_is_not_guarded_or_is_exempt_gets_nothing(path):
+    assert advise.advice(edit(str(advise.REPO_ROOT / path))) is None
+
+
+def test_an_edit_outside_the_repository_gets_nothing(tmp_path):
+    assert advise.advice(edit(str(tmp_path / 'pimm' / 'world.py'))) is None
+
+
+def test_a_read_of_a_guarded_file_gets_nothing():
+    assert advise.advice(edit(str(advise.REPO_ROOT / 'pimm/world.py'), tool='Read')) is None
+
+
+def test_a_session_gets_the_edit_advice_once_per_file():
+    world, time = str(advise.REPO_ROOT / 'pimm/world.py'), str(advise.REPO_ROOT / 'pimm/time.py')
+    assert advise.advice(edit(world)) is not None
+    assert advise.advice(edit(world)) is None
+    assert advise.advice(edit(time)) is not None
+    assert advise.advice(edit(world, session='other')) is not None
+
+
+@pytest.mark.parametrize(
+    'payload',
+    [
+        bash('gh pr create --fill'),
+        bash('git push -u origin topic && gh pr create --title x --body-file body.md'),
+        bash('gh  pr ready 12'),
+        {hook_payload.TOOL_NAME: advise.MCP_CREATE_PULL_REQUEST, hook_payload.TOOL_INPUT: {}},
+    ],
+)
+def test_opening_a_pull_request_puts_the_findings_of_the_check_in_front_of_the_model(payload, check_run):
+    commands = check_run(subprocess.CompletedProcess([], 1, stdout=REPORT + '\n', stderr=''))
+    text = advise.advice(payload)
+    assert text is not None
+    assert REPORT in text
+    assert advise.GUIDE in text
+    assert commands == [[sys.executable, '-I', str(advise.CHECK_SCRIPT), '--base', 'origin/main', '--head', 'HEAD']]
+
+
+@pytest.mark.parametrize('command', ['gh pr view 12', 'gh pr list', 'git push', 'echo gh pr creates'])
+def test_other_commands_do_not_run_the_check(command, check_run):
+    commands = check_run(subprocess.CompletedProcess([], 1, stdout=REPORT, stderr=''))
+    assert advise.advice(bash(command)) is None
+    assert commands == []
+
+
+def test_a_branch_with_no_finding_gets_nothing(check_run):
+    check_run(subprocess.CompletedProcess([], 0, stdout='No change needs an approval from an API owner.', stderr=''))
+    assert advise.advice(bash('gh pr create --fill')) is None
+
+
+@pytest.mark.parametrize(
+    'result, reason',
+    [
+        (subprocess.CompletedProcess([], 1, stdout='', stderr='fatal: bad revision'), 'fatal: bad revision'),
+        (subprocess.TimeoutExpired('check', advise.CHECK_TIMEOUT_S), f'{advise.CHECK_TIMEOUT_S} s'),
+    ],
+)
+def test_a_check_that_gives_no_result_says_why_and_how_to_run_it(result, reason, check_run):
+    check_run(result)
+    text = advise.advice(bash('gh pr create --fill'))
+    assert text is not None
+    assert reason in text
+    assert 'check_api_owner_review.py --base origin/main --head HEAD' in text
+
+
+@pytest.mark.parametrize('stdin', ['invalid json', 'null', '{}'])
+def test_bad_input_does_not_block_the_tool(stdin):
+    result = subprocess.run([sys.executable, str(HOOK)], input=stdin, text=True, capture_output=True)
+    assert result.returncode == 0
+    assert result.stdout == ''
+
+
+def test_the_hook_answers_an_edit_with_the_advice_as_context(tmp_path):
+    payload = edit(str(advise.REPO_ROOT / 'pimm/world.py'), session=str(tmp_path))
+    result = subprocess.run(
+        [sys.executable, str(HOOK)],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        env={'TMPDIR': str(tmp_path)},
+    )
+    assert result.returncode == 0
+    context = json.loads(result.stdout)[hook_payload.HOOK_SPECIFIC_OUTPUT]
+    assert context[hook_payload.HOOK_EVENT_NAME] == hook_payload.PRE_TOOL_USE
+    assert '`pimm/world.py`' in context[hook_payload.ADDITIONAL_CONTEXT]
+
+
+def test_the_project_settings_wire_the_hook_for_edits_shell_commands_and_github_calls():
+    settings = json.loads((advise.REPO_ROOT / '.claude/settings.json').read_text())
+    matchers = [
+        entry['matcher']
+        for entry in settings['hooks'][hook_payload.PRE_TOOL_USE]
+        if any(HOOK.name in handler[hook_payload.COMMAND] for handler in entry['hooks'])
+    ]
+    assert matchers == ['Bash|Edit|Write|MultiEdit|mcp__github__.*']
