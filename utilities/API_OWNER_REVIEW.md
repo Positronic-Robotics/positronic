@@ -48,16 +48,11 @@ document: `Codec` and `Processor` in `positronic/policy/DESIGN.md`, the eval dat
 
 An owner refuses these shapes:
 
-- **A second source for a value.** Two sources and a precedence rule or a fallback between them go out of step.
-  Give the value one owner, and route each reader to it. For example, the run connects one instruction source to
-  `harness.instruction`, and `Embodiment` carries no instruction.
-- **A method on a base class for one feature.** Each subclass must then answer it, and each reader must keep it in
-  mind. Build the feature from what the class already offers, such as an existing transport.
-- **A class for one variant.** It copies its sibling and drifts from it. Make the variant a constructor argument, and
-  compose codecs with `|` and `&`: `AbsolutePositionAction(channel_suffix='left') &
-  AbsolutePositionAction(channel_suffix='right')`, not a two-arm action codec.
-- **A decision on the side that does not have the information.** A server decides what it predicts. The local stack
-  decides how the robot acts on it. The harness stays thin, as `ARCHITECTURE.md` says.
+- **A second source for a value or a decision**, as the rule `second-source` of `CODE_RULES.md` says. For example,
+  the run connects one instruction source to `harness.instruction`, and `Embodiment` carries no instruction. A server
+  decides what it predicts, and the local stack decides how the robot acts on it.
+- **A wider contract for one feature**, as the rule `widened-contract` says. Add no method to `Codec` or `Processor`
+  for one feature. Make a variant a constructor argument, and compose codecs with `|` and `&`.
 - **A command that only holds the last target.** In pimm, no command keeps the last command, so a policy yields an
   empty `Step`.
 - **Compatibility code in a core class.** An old wire format lives in `positronic/policy/compatibility.py`.
