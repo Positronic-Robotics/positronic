@@ -283,7 +283,8 @@ def serve(
     teleoperator faces does not count; it puts the axes of the controller in the frame of the headset.
     ``--controller_axes=None`` counts the moves in the axes of the headset.
     ``contact_force`` in newtons buzzes the controller of an arm under control at the start of a contact
-    (`ContactSense`). It needs a robot whose driver estimates the wrench, such as the Franka. None buzzes for nothing.
+    (`ContactSense`). It needs a robot whose driver estimates the wrench, such as the Franka. With None, no controller
+    buzzes.
     ``webxr.stale_limit`` must not exceed ``silence_limit``: a message that comes later than the silence limit finds
     control off, so its presses must do nothing.
     """
