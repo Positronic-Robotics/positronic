@@ -13,11 +13,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import subprocess
 import sys
 import tempfile
-from fnmatch import fnmatch
 from pathlib import Path
 
 import hook_payload
@@ -25,6 +25,7 @@ import hook_payload
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_api_owner_review as check  # noqa: E402
 
+logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECK_SCRIPT = Path(check.__file__).resolve()
 GUIDE = 'utilities/API_OWNER_REVIEW.md'
@@ -55,10 +56,10 @@ CHECK_FAILED_ADVICE = (
 )
 
 
-def guarded_paths(config: check.Config) -> list[str]:
-    """The globs of the guarded files and the module files of the guarded classes."""
+def guarded_class_files(config: check.Config) -> set[str]:
+    """The module files of the guarded classes."""
     modules = {entry.module.replace('.', '/') for entry in config.guarded_classes}
-    return [*config.guarded_paths, *(f'{module}.py' for module in modules), *(f'{m}/__init__.py' for m in modules)]
+    return {*(f'{module}.py' for module in modules), *(f'{module}/__init__.py' for module in modules)}
 
 
 def guarded_file(payload: dict, config: check.Config) -> str | None:
@@ -69,9 +70,7 @@ def guarded_file(payload: dict, config: check.Config) -> str | None:
     if not target.is_relative_to(REPO_ROOT):
         return None
     path = target.relative_to(REPO_ROOT).as_posix()
-    if config.is_exempt(path) or not any(fnmatch(path, pattern) for pattern in guarded_paths(config)):
-        return None
-    return path
+    return path if config.is_guarded(path) or path in guarded_class_files(config) else None
 
 
 def opens_pull_request(payload: dict) -> bool:
@@ -123,7 +122,9 @@ def advice(payload: dict) -> str | None:
 def main() -> int:
     try:
         payload = json.load(sys.stdin)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        # The hook only advises, so a payload it cannot read must not block the tool call.
+        logger.error('API owner review hook: the payload is not JSON: %s', error)
         return 0
     if isinstance(payload, dict) and (text := advice(payload)):
         print(json.dumps(hook_payload.additional_context(text, hook_payload.PRE_TOOL_USE)))

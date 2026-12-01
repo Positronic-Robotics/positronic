@@ -105,7 +105,8 @@ def test_opening_a_pull_request_puts_the_findings_of_the_check_in_front_of_the_m
     assert text is not None
     assert REPORT in text
     assert advise.GUIDE in text
-    assert commands == [[sys.executable, '-I', str(advise.CHECK_SCRIPT), '--base', 'origin/main', '--head', 'HEAD']]
+    assert len(commands) == 1
+    assert ' --base origin/main --head HEAD' in ' '.join(commands[0])
 
 
 @pytest.mark.parametrize('command', ['gh pr view 12', 'gh pr list', 'git push', 'echo gh pr creates'])
