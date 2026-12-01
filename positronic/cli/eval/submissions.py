@@ -34,8 +34,9 @@ _PLAIN_LINE_FIELDS = frozenset({OUTCOME_FIELD, REPORT_FIELD, REPLAY_FIELD})
 
 
 def _outcome_line(entry: EndpointOutcome) -> str:
-    """What one endpoint recorded: the items it moved where its episodes have an item count, then its episodes."""
-    items = f'{entry.items_moved} of {entry.items_possible} items moved, ' if entry.items_moved is not None else ''
+    """What one endpoint recorded: its items where its episodes have an item count, then its episodes."""
+    has_items = entry.items_succeeded is not None
+    items = f'{entry.items_succeeded} of {entry.items_total} items succeeded, ' if has_items else ''
     return (
         f'{entry.endpoint}: {items}{entry.succeeded} of {entry.judged} judged episodes succeeded, '
         f'{entry.kept} episodes kept'

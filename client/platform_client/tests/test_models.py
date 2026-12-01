@@ -335,7 +335,7 @@ MODELS: list[BaseModel] = [
         report=ReportLink(url=REPORT_URL, expires_at=AT),
         outcome=PlanOutcome(
             endpoints=[
-                EndpointOutcome(endpoint='a', kept=9, judged=4, succeeded=3, items_moved=7, items_possible=8),
+                EndpointOutcome(endpoint='a', kept=9, judged=4, succeeded=3, items_succeeded=7, items_total=8),
                 EndpointOutcome(endpoint='b', kept=1, judged=1, succeeded=1),
             ]
         ),
@@ -1294,13 +1294,13 @@ def test_a_plan_outcome_totals_its_endpoints():
 
 def test_an_endpoint_outcome_from_a_gateway_that_sends_no_item_count_reads_none():
     entry = EndpointOutcome.model_validate({'endpoint': 'a', 'kept': 1, 'judged': 1, 'succeeded': 0})
-    assert (entry.items_moved, entry.items_possible) == (None, None)
+    assert (entry.items_succeeded, entry.items_total) == (None, None)
 
 
-@pytest.mark.parametrize(('moved', 'possible'), [(7, None), (None, 8), (9, 8)])
-def test_an_endpoint_outcome_refuses_an_item_count_without_its_total_or_above_it(moved, possible):
+@pytest.mark.parametrize(('succeeded', 'total'), [(7, None), (None, 8), (9, 8)])
+def test_an_endpoint_outcome_refuses_an_item_count_without_its_total_or_above_it(succeeded, total):
     with pytest.raises(ValidationError):
-        EndpointOutcome(endpoint='a', kept=1, judged=1, succeeded=0, items_moved=moved, items_possible=possible)
+        EndpointOutcome(endpoint='a', kept=1, judged=1, succeeded=0, items_succeeded=succeeded, items_total=total)
 
 
 def test_a_view_from_a_gateway_that_sends_no_outcome_reads_as_none():

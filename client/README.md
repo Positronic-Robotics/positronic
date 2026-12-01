@@ -315,8 +315,8 @@ Each run of a rig plan carries `episodes`: what the run took on, and what it rec
 as the rig records each episode. A finished rig plan also carries `replay`, a page that plays back its
 episodes, `report`, a page that shows their results, and `outcome`, the kept, judged and successful
 episodes per endpoint. `replay` and `report` are absent until the platform has built each page.
-An endpoint of `outcome` also carries `items_moved` and `items_possible`: the items that its kept episodes
-moved, and the items that their tasks give. The two are absent where no kept episode has an item count, and in
+An endpoint of `outcome` also carries `items_succeeded` and `items_total`: the items that its kept episodes
+succeeded on, and all the items that their tasks give. The two are absent where no kept episode has an item count, and in
 an answer from a platform that does not send them. `positronic eval status` prints the outcome of each endpoint,
 the report and the replay as plain lines.
 `artifacts.result` names the prefix of the episodes. To download them, call `submissions.artifacts`

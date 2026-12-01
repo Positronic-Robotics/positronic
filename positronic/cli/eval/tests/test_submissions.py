@@ -151,14 +151,14 @@ def test_status_prints_the_replay_and_the_report_of_a_finished_run(platform, run
     assert [line for line in out if line.startswith(('  replay:', '  report:', '  outcome:'))] == []
 
 
-def test_status_prints_the_items_each_policy_moved_of_the_items_possible(platform, run_command, capsys):
+def test_status_prints_the_items_each_policy_succeeded_on_of_the_items_total(platform, run_command, capsys):
     platform.answer(
         FinishedSubmissionView(
             id=SUBMISSION,
             evals=[EvalView(status=SubmissionStatus.finished, artifacts=ArtifactRefs(result='s3://b/episodes/'))],
             outcome=PlanOutcome(
                 endpoints=[
-                    EndpointOutcome(endpoint='carry', kept=1, judged=1, succeeded=0, items_moved=7, items_possible=8),
+                    EndpointOutcome(endpoint='carry', kept=1, judged=1, succeeded=0, items_succeeded=7, items_total=8),
                     EndpointOutcome(endpoint='pick', kept=2, judged=2, succeeded=1),
                 ]
             ),
@@ -169,7 +169,7 @@ def test_status_prints_the_items_each_policy_moved_of_the_items_possible(platfor
 
     out = capsys.readouterr().out.splitlines()
     assert out[-2:] == [
-        '  carry: 7 of 8 items moved, 0 of 1 judged episodes succeeded, 1 episodes kept',
+        '  carry: 7 of 8 items succeeded, 0 of 1 judged episodes succeeded, 1 episodes kept',
         '  pick: 1 of 2 judged episodes succeeded, 2 episodes kept',
     ]
 
