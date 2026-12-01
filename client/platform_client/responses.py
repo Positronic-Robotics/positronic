@@ -152,13 +152,29 @@ class EndpointOutcome(BaseModel):
     """One endpoint's recorded episodes.
 
     `kept` leaves out an episode a reviewer ruled out. `judged` counts the kept episodes that have a
-    verdict, and `succeeded` the judged ones whose verdict is a success.
+    verdict, and `succeeded` the judged ones whose verdict is a success. `items_succeeded` sums the items that
+    the kept episodes with an item count succeeded on, and `items_total` sums all the items their tasks give.
+    Both are absent where no kept episode has an item count.
     """
 
     endpoint: str
     kept: int = Field(ge=0)
     judged: int = Field(ge=0)
     succeeded: int = Field(ge=0)
+    items_succeeded: int | None = Field(default=None, ge=0)
+    items_total: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode='after')
+    def _items_succeeded_are_of_the_items_total(self) -> Self:
+        if (self.items_succeeded is None) != (self.items_total is None):
+            raise ValueError('items_succeeded and items_total are both set or both absent')
+        if (
+            self.items_succeeded is not None
+            and self.items_total is not None
+            and self.items_succeeded > self.items_total
+        ):
+            raise ValueError(f'{self.items_succeeded} items succeeded is above the {self.items_total} items in total')
+        return self
 
 
 class PlanOutcome(BaseModel):
@@ -432,6 +448,8 @@ class EvalView(BaseModel):
 
 # The list of a view's evals, and the field of an entry that names its eval, named for the same reason.
 EVALS_FIELD, EVAL_FIELD = 'evals', 'eval'
+# The fields of a finished view that hold its results, named for the same reason.
+OUTCOME_FIELD, REPORT_FIELD, REPLAY_FIELD = 'outcome', 'report', 'replay'
 # The fields of an `EvalView` that a platform with no `evals` sends on the view itself.
 _PER_EVAL_FIELDS = frozenset(EvalView.model_fields) - {EVAL_FIELD, STATUS_FIELD}
 

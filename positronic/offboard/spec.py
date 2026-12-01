@@ -1,6 +1,7 @@
 """The model an inference server loads, and the policy deployment it serves the model through."""
 
 from abc import ABC, abstractmethod
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,8 +16,8 @@ class Model(ABC):
     @abstractmethod
     def __call__(self, obs: Obs, *, session_id: str) -> Any: ...
 
-    def end_session(self, session_id: str) -> None:
-        """Release one session's state after its calls finish; keep the loaded model available."""
+    def end_session(self, session_id: str) -> Future[None] | None:
+        """Release the session's state. Return its completion future if cleanup can overlap other sessions' calls."""
         return None
 
     def usage(self, session_id: str) -> dict[str, Any] | None:
