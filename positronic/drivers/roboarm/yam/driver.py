@@ -377,7 +377,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._publish_failure_logged = False
         self._sent_joints: np.ndarray | None = None  # None until the chain receives its first command
         self._sent_at = 0.0
-        self._sent_speed = np.zeros(len(YAM_JOINT_NAMES))  # rad/s of the last streamed step, zero after any other send
+        self._sent_speed = np.zeros(len(YAM_JOINT_NAMES))  # rad/s of the last capped step, zero after any other send
         self._stream = stream
         self._followed: geom.Transform3D | None = None  # the arm-base target of the last followed step
         self._missing_since: float | None = None  # when the followed pose started to miss its target
@@ -516,7 +516,8 @@ class _Arm(DriverRun[command.CommandType]):
         joints = self._next_joints(sent, self._sent_speed, target, elapsed, accel, top)
         speed = (joints - sent) / interval if interval > 0 else np.zeros_like(sent)
         self.command_target(joints, grip, receipt)
-        self._sent_speed = speed
+        # A step with no acceleration cap can stop from any speed, so the brake must not carry it on
+        self._sent_speed = speed if accel is not None else np.zeros_like(speed)
 
     def _next_joints(
         self,

@@ -1260,6 +1260,26 @@ def test_a_blocking_move_that_interrupts_a_capped_stream_brakes_it_within_the_ca
         rig.loop.close()
 
 
+def test_a_blocking_move_after_a_joint_stream_at_speed_sends_no_joints_past_the_last_joints_streamed(world):
+    """A joint stream is not capped, so it can stop at its goal from full speed. The brake before a blocking move must
+    not carry the arm on past the joints streamed."""
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
+    try:
+        rig.ready()
+        start = _asked(rig)[-1]
+        for _ in range(5):  # joint 1 runs at full speed toward a goal 1 rad away
+            rig.commands.push(command.JointPosition(start + np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])))
+            rig.tick()
+        streamed = _asked(rig)
+        assert streamed[-1][0] - streamed[-2][0] == pytest.approx(MAX_STREAMED_STEP, rel=1e-6)
+        answer = _sync_caller(world, rig)(command.JointPosition(start))
+        _until_answered(rig, answer)
+        answer.result()
+        assert np.max(_asked(rig)[len(streamed) :, 0]) <= streamed[-1][0] + 1e-9, 'the brake passed the joints streamed'
+    finally:
+        rig.loop.close()
+
+
 def test_a_capped_step_is_not_stopped_by_a_joint_a_hair_from_its_target():
     """At the end of a turn a joint can stand 3e-20 rad from its goal. The braking limit of that joint must not round
     to zero: the shared scale of the step would then stop every joint, and the turn would never reach its goal."""
