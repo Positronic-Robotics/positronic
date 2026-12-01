@@ -1,7 +1,8 @@
 """Registry and wire-spec decoding for client-side processors and codecs."""
 
 from collections.abc import Callable
-from functools import reduce
+from functools import cache, reduce
+from importlib.metadata import EntryPoint, distribution
 from operator import and_, or_
 from typing import Any, cast
 
@@ -52,7 +53,7 @@ from positronic.policy.compatibility import (
     restrict_image_size_v1,
     unpack_action_chunk_v1,
 )
-from positronic.policy.processors import EndOnField, InferenceSchedule, Periodic, TemporalStack, TrajectoryPlayer
+from positronic.policy.processors import EndOnField, HoldLatestCommands, InferenceSchedule, Periodic, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 from positronic.utils.versions import Version, resolve_version
 
@@ -66,9 +67,9 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
         EncodeVideo,
         EndCommand,
         EndOnField,
+        HoldLatestCommands,
         InferenceSchedule,
         Periodic,
-        TemporalStack,
         TrajectoryPlayer,
         BinarizeGripTraining,
         BinarizeGripInference,
@@ -108,6 +109,23 @@ COMPONENTS[RTCScheduleV1.WIRE_NAME] = {1: Version(RTCScheduleV1.from_spec_args)}
 COMPONENTS[FlipGrip.WIRE_NAME][FlipGrip.ONE_ARM_VERSION] = Version(lambda: FlipGrip())
 
 
+@cache
+def _packaged_components() -> dict[str, EntryPoint]:
+    """Client components shipped by this distribution, loaded only when a server declares one."""
+    entries = distribution('positronic').entry_points.select(group='positronic.policy.components')
+    return {entry.name: entry for entry in entries}
+
+
+def _component_versions(name: str) -> dict[int, Version[ComponentFactory]]:
+    if name in COMPONENTS:
+        return COMPONENTS[name]
+    packaged = _packaged_components()
+    if name in packaged:
+        component = packaged[name].load()
+        return {component.WIRE_VERSION: Version(component.from_spec_args)}
+    raise ValueError(f'Unknown local-stack entry {name!r}; this build knows {sorted(COMPONENTS.keys() | packaged)}')
+
+
 def from_spec(node: dict[str, Any]) -> Processor | Codec:
     """Resolve versioned components and expand config translations before constructing their replacements.
 
@@ -129,16 +147,17 @@ def from_spec(node: dict[str, Any]) -> Processor | Codec:
                 raise ValueError('Parallel specs require at least one codec')
             return reduce(and_, cast(list[Codec], parts))
         name, version = node.get(NAME), node.get(VERSION, 1)
-        if not isinstance(name, str) or name not in COMPONENTS:
-            raise ValueError(f'Unknown local-stack entry {name!r}; this build knows {sorted(COMPONENTS)}')
+        if not isinstance(name, str):
+            raise ValueError(f'Unknown local-stack entry {name!r}')
+        available = _component_versions(name)
         if version == LATEST:
-            supported = [number for number, entry in COMPONENTS[name].items() if entry.implementation is not None]
+            supported = [number for number, entry in available.items() if entry.implementation is not None]
             if not supported:
                 raise ValueError(f'No supported versions of component {name!r}. Upgrade the client.')
             version = max(supported)
         versions = selected.setdefault(name, {})
         if type(version) is not int or version not in versions:
-            factory = resolve_version(COMPONENTS[name], version, f'component {name!r}')
+            factory = resolve_version(available, version, f'component {name!r}')
             versions[version] = factory
         result = versions[version](**node.get(ARGS, {}))
         return build(result) if isinstance(result, dict) else result

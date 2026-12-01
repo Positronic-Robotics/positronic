@@ -40,6 +40,7 @@ from positronic_wire import registry, wire
 from positronic_wire.websocket import WebsocketUnixClientWire
 from positronic_wire.wire import SESSION_PATH, HostPortAddress, UnixSocketAddress
 from websockets.http11 import Request, Response
+from websockets.sync import client as ws_client
 from websockets.sync.client import unix_connect
 from websockets.sync.server import ServerConnection, serve
 
@@ -65,7 +66,7 @@ from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.executor import Executor
 from positronic.policy.keys import END
-from positronic.policy.processors import ChunkedSchedule, EndOnField, InferenceSchedule, RequestTiming, TrajectoryPlayer
+from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.remote import RemotePolicy, declared_stack
 from positronic.policy.sequential import Sequential
 from positronic.teleop import command, protocol, scripted_headset
@@ -695,7 +696,7 @@ def test_control_follows_the_hand_until_the_clutch_turns_off(service, socket_pat
         shift = _target(moved).translation - ROBOT_POSE.translation
         np.testing.assert_allclose(np.linalg.norm(shift), 0.05, atol=1e-6)
         headset.press(a=1.0)
-        _drive_until(run, lambda _: not service.state().control)
+        _drive_until(run, lambda step: not service.state().control and not step.commands)
         headset.pose = HAND
         _assert_no_commands(run)
         run.close()
@@ -709,7 +710,7 @@ def test_a_controller_with_too_few_buttons_turns_control_off_and_stops_sending_c
         _drive_until(run, lambda step: _is_move(step) and step.commands[keys.TARGET_GRIP] == pytest.approx(0.8))
         headset.buttons = ControllerButtons((), ())
         headset.pose = _raised(HAND)
-        _drive_until(run, lambda _: not service.state().control)
+        _drive_until(run, lambda step: not service.state().control and not step.commands)
         headset._samples(3)
         _assert_no_commands(run)
         run.close()
@@ -914,7 +915,7 @@ class _FakeTime:
 
 
 # A client stack the fake teleop server declares on Ready.
-_TELEOP_STACK = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=1.0))
+_TELEOP_STACK = Sequential(EndOnField(), HoldLatestCommands(fps=1.0))
 
 
 class _ReadyWaitOnAFakeClock(wire.ClientConnection):
@@ -977,7 +978,7 @@ def test_a_silent_headset_reads_as_not_tracked_and_turns_control_off(service, so
         headset.press(a=1.0)
         _drive_until(run, lambda _: service.state().control)
         headset.pose = None
-        _drive_until(run, lambda _: not service.state().control)
+        _drive_until(run, lambda step: not service.state().control and not step.commands)
         headset.pose = geom.Transform3D(HAND.translation + np.array([0.0, 0.0, 0.05]), HAND.rotation)
         _assert_no_commands(run)
         run.close()
@@ -1031,6 +1032,8 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(cameras=[protocol.TASK])
     with pytest.raises(ValueError, match='must not be a field of a frame request'):
         session_query(arms='BIMANUAL', cameras=[keys.arm_channel(protocol.GRIP, keys.LEFT_ARM)])
+    with pytest.raises(ValueError, match='must not be a field of a frame request'):
+        session_query(cameras=[protocol.EE_WRENCH])
     with pytest.raises(ValueError, match='jpeg_quality must be an integer between 0 and 100'):
         session_query(jpeg_quality=90.5)
     with pytest.raises(ValueError, match='video_bitrate must be a positive integer'):
@@ -1052,12 +1055,10 @@ def test_session_params_refuse_an_operator_position_that_is_no_operator_position
 
 def test_the_client_stack_ends_the_run_outside_a_schedule_that_asks_for_one_frame_at_a_time():
     stack = TeleopModel.client_stack(protocol.SessionParams(cameras=(keys.WRIST_IMAGE,)))
-    end, player, schedule = stack['seq'][:3]
+    end, playback, codec = stack['seq']
     assert end['name'] == EndOnField.WIRE_NAME
-    assert player['name'] == TrajectoryPlayer.WIRE_NAME
-    assert schedule['name'] == InferenceSchedule.WIRE_NAME
-    assert schedule['args']['latency_estimate'] >= 1 / schedule['args']['fps']
-    assert EndCommand.WIRE_NAME in json.dumps(stack['seq'][3])
+    assert playback['name'] == HoldLatestCommands.WIRE_NAME
+    assert EndCommand.WIRE_NAME in json.dumps(codec)
 
 
 @pytest.mark.parametrize('arms', list(protocol.Arms))
@@ -1071,15 +1072,135 @@ def test_the_client_stack_states_the_grip_point_as_the_frame_of_the_pose_and_the
         assert frames[pose] == frames[target] == EEFrame(site=GRIPPER_SITE)
 
 
+# A wrench estimate with no contact that is not zero, as the Franka gives with a gripper on it, and with a push of 15 N
+FREE_WRENCH = np.array([3.0, -2.0, 5.0, 0.0, 0.0, 0.0])
+PUSHED_WRENCH = FREE_WRENCH + np.array([0.0, 0.0, 15.0, 0.0, 0.0, 0.0])
+
+
+@pytest.fixture
+def contact_service(socket_path):
+    with TeleopService(
+        ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC, contact_force=10.0
+    ) as served:
+        yield served
+
+
+def test_a_contact_of_the_arm_under_control_buzzes_its_controller_once(contact_service, socket_path, runtime):
+    free, pushed = {**OBS, keys.EE_WRENCH: FREE_WRENCH}, {**OBS, keys.EE_WRENCH: PUSHED_WRENCH}
+    with _Headset(contact_service) as headset:
+        run = _readied_run(contact_service, headset, runtime, socket_path)
+        _drive(run, 0.2, pushed)
+        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
+        headset.press(a=1.0)
+        _drive_until(run, _is_move, obs=free)
+        _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=pushed)
+        _drive(run, 0.2, pushed)
+        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
+        run.close()
+
+
+def test_in_a_bimanual_session_a_contact_of_the_left_arm_buzzes_the_left_controller(
+    contact_service, socket_path, runtime
+):
+    wrenches = {arm: f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_WRENCH_SUFFIX}' for arm in keys.BIMANUAL_ARMS}
+    free = {**BIMANUAL_OBS, **dict.fromkeys(wrenches.values(), FREE_WRENCH)}
+    pushed = {**free, wrenches[keys.LEFT_ARM]: PUSHED_WRENCH}
+    with _Headset(contact_service) as headset:
+        run = _readied_run(contact_service, headset, runtime, socket_path, arms='BIMANUAL')
+        headset.press_left(a=1.0)
+        headset.press(a=1.0)
+        right_on = Badge('Right on (A: off)', TeleopService.CONTROL_ON_COLOUR)
+        _drive_until(run, lambda _: right_on in contact_service.view_text().lines, obs=free)
+        _drive_until(run, lambda _: contact_service.buzzes()[webxr.LEFT] == 1, obs=pushed)
+        assert contact_service.buzzes()[webxr.RIGHT] == 0
+        run.close()
+
+
+def test_the_client_stack_sends_the_wrench_of_each_arm_only_with_a_contact_force():
+    settings = protocol.SessionParams(cameras=(keys.WRIST_IMAGE,), arms=protocol.Arms.BIMANUAL)
+    wrenches = [f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_WRENCH_SUFFIX}' for arm in keys.BIMANUAL_ARMS]
+    assert all(wrench not in json.dumps(TeleopModel.client_stack(settings)) for wrench in wrenches)
+    assert all(wrench in json.dumps(TeleopModel.client_stack(settings, wrench=True)) for wrench in wrenches)
+
+
+def test_the_headset_bridge_emits_the_buzz_counts_of_the_service_at_the_start_and_at_each_change(
+    socket_path, monkeypatch
+):
+    service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, contact_force=10.0)
+    counts = [{webxr.LEFT: 2, webxr.RIGHT: 5}]
+    monkeypatch.setattr(service, 'buzzes', lambda: counts[0])
+    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
+    bridge = command._Headset(service)
+    buzzes = RecordingEmitter[dict[str, int]]()
+    bridge.buzz._bind(buzzes, clock=SystemClock())
+    bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
+    bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
+    for receiver in (bridge.controller_positions, bridge.buttons, bridge.page_input):
+        receiver._bind(ManualCommandReceiver())
+    loop = bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock())
+    next(loop)
+    counts[0] = {webxr.LEFT: 2, webxr.RIGHT: 6}
+    next(loop)
+    next(loop)
+    counts[0] = {webxr.LEFT: 3, webxr.RIGHT: 7}
+    next(loop)
+    assert [counts for _, counts in buzzes.emitted] == [
+        {webxr.LEFT: 2, webxr.RIGHT: 5},
+        {webxr.LEFT: 2, webxr.RIGHT: 6},
+        {webxr.LEFT: 3, webxr.RIGHT: 7},
+    ]
+
+
+def test_a_contact_of_each_arm_between_two_messages_of_the_page_buzzes_both_controllers(socket_path, monkeypatch):
+    """The bridge sees a contact of the left arm and then one of the right arm before the next message of the page. The
+    signal from the bridge to the WebXR driver keeps only its last value, and the page still gets both hands."""
+    service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, contact_force=10.0)
+    counts = [{webxr.LEFT: 0, webxr.RIGHT: 0}]
+    monkeypatch.setattr(service, 'buzzes', lambda: counts[0])
+    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
+    bridge = command._Headset(service)
+    port = free_port()
+    served = WebXR(port, use_https=False)
+    with pimm.World() as world:
+        emitter, receiver = world.local_pipe()
+        bridge.buzz._bind(emitter, clock=SystemClock())
+        served.buzz._bind(receiver)
+        bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
+        bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
+        for receiver_of_bridge in (bridge.controller_positions, bridge.buttons, bridge.page_input):
+            receiver_of_bridge._bind(ManualCommandReceiver())
+        served.controller_positions._bind(RecordingEmitter(), clock=SystemClock())
+        served.buttons._bind(RecordingEmitter(), clock=SystemClock())
+        loop = bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock())
+        next(loop)
+        stop = types.SimpleNamespace(value=False)
+        server = served.run(cast(pimm.SignalReceiver, stop), cast(pimm.Clock, None))
+        next(server)
+        try:
+            page = f'http://127.0.0.1:{port}'
+            _until_served(page + STATE_PATH)
+            pose = webxr.controller_message({webxr.RIGHT: geom.Transform3D()}, {webxr.RIGHT: _buttons()})
+            with ws_client.connect(page.replace('http', 'ws') + webxr.CONTROLLER_PATH) as ws:
+                ws.send(json.dumps(pose))
+                with pytest.raises(TimeoutError):
+                    ws.recv(timeout=0.3)
+                counts[0] = {webxr.LEFT: 1, webxr.RIGHT: 0}
+                next(loop)
+                counts[0] = {webxr.LEFT: 1, webxr.RIGHT: 1}
+                next(loop)
+                ws.send(json.dumps(pose))
+                assert json.loads(ws.recv(timeout=5)) == {webxr.BUZZ_FIELD: [webxr.LEFT, webxr.RIGHT]}
+        finally:
+            stop.value = True
+            list(server)
+
+
 @pytest.mark.parametrize(
-    'params, timing',
-    [({}, RequestTiming.before_end()), ({'video_bitrate': 1_000_000, 'video_fps': 15}, RequestTiming.every(1 / 15))],
-    ids=['jpeg', 'h264'],
+    'params, fps', [({}, 100), ({'video_bitrate': 1_000_000, 'video_fps': 15}, 15)], ids=['jpeg', 'h264']
 )
-def test_an_h264_session_asks_for_frames_at_most_at_the_video_frame_rate(params, timing):
+def test_an_h264_session_asks_for_frames_at_most_at_the_video_frame_rate(params, fps):
     stack = TeleopModel.client_stack(protocol.SessionParams(cameras=(keys.WRIST_IMAGE,), **params))
-    schedule = stack['seq'][2]
-    assert schedule['args']['request_timing'] == timing.to_spec()
+    assert stack['seq'][1] == HoldLatestCommands(fps).to_spec()
 
 
 @pytest.mark.parametrize(
@@ -1169,10 +1290,7 @@ def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(soc
     for name in (keys.TARGET_EE_POSE, keys.TARGET_GRIP):
         assert len(episode.signals[name].timestamps(EMITTED_WORLD)) > 0
     names = {span.name for span in telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))}
-    assert {
-        telemetry.component_name(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=1.0))),
-        telemetry_keys.SPAN_POLICY_INFER,
-    } <= names
+    assert {telemetry.component_name(_TELEOP_STACK), telemetry_keys.SPAN_POLICY_INFER} <= names
 
 
 class TestButtonsBetweenTrials:
@@ -2085,6 +2203,67 @@ def _press_counts(frames: list[list[bool]]) -> list[list[int]]:
     return _run_page_module('press-count.js', script, frames)
 
 
+def _buzzes(hands: list[str]) -> list[list]:
+    """The buzz that ``buzz`` of the headset page asks of each controller of a session with a left controller that
+    has a haptic actuator, and a right controller that has only a vibration actuator."""
+    script = """
+    const { buzz } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const asked = [];
+    const left = { hapticActuators: [{ pulse: (value, ms) => asked.push(['left', 'pulse', value, ms]) }] };
+    const right = {
+      vibrationActuator: { playEffect: (effect, p) => asked.push(['right', effect, p.strongMagnitude, p.duration]) },
+    };
+    const session = {
+      inputSources: [
+        { handedness: 'left', gamepad: left }, { handedness: 'right', gamepad: right }, { handedness: 'none' },
+      ],
+    };
+    buzz(session, JSON.parse(input));
+    console.log(JSON.stringify(asked));
+    """
+    return _run_page_module('haptics.js', script, hands)
+
+
+@needs_node
+def test_the_headset_page_buzzes_only_the_controllers_that_a_buzz_names_with_the_actuator_that_each_has():
+    assert _buzzes([webxr.RIGHT]) == [[webxr.RIGHT, 'dual-rumble', 0.8, 80]]
+    assert _buzzes([webxr.LEFT, webxr.RIGHT]) == [[webxr.LEFT, 'pulse', 0.8, 80], [webxr.RIGHT, 'dual-rumble', 0.8, 80]]
+    assert _buzzes([]) == []
+
+
+def _buzzes_of_core(messages: list[dict]) -> list:
+    """What ``onBuzz`` of ``startXRApp`` gets for each of ``messages`` of the server, before and in the session."""
+    script = (
+        _FAKE_XR
+        + """
+    const { startXRApp } = await import(coreUrl);
+    const got = [];
+    startXRApp({ onBuzz: (buzzed, hands) => got.push([buzzed === session, hands]) });
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const deliver = () => {
+      for (const message of JSON.parse(input)) {
+        for (const listener of socketListeners) listener({ data: JSON.stringify(message) });
+      }
+    };
+    deliver();
+    await globalThis.xrButton.onRequestSession();
+    await new Promise(resolve => setTimeout(resolve));
+    deliver();
+    console.log(JSON.stringify(got));
+    """
+    )
+    return _run_page_module('core.js', script, messages)
+
+
+@needs_node
+def test_the_headset_page_passes_each_buzz_of_the_server_to_its_hook_only_in_the_session():
+    messages = [{webxr.BUZZ_FIELD: [webxr.RIGHT]}, {webxr.SIGNAL_FIELD: {}}]
+    assert _buzzes_of_core(messages) == [[True, [webxr.RIGHT]]]
+
+
 @needs_node
 def test_the_headset_page_counts_each_press_of_a_button_once():
     frames = [[False, False], [True, False], [True, False], [False, True], [True, True], [False, False]]
@@ -2113,7 +2292,14 @@ _FAKE_XR = """
       }`));
 
     const sent = [];
-    globalThis.WebSocket = class { static OPEN = 1; readyState = 1; send(text) { sent.push(JSON.parse(text)); } };
+    // The listeners of the messages of the server on the socket
+    const socketListeners = [];
+    globalThis.WebSocket = class {
+      static OPEN = 1;
+      readyState = 1;
+      send(text) { sent.push(JSON.parse(text)); }
+      addEventListener(type, listener) { socketListeners.push(listener); }
+    };
     const element = () => ({ appendChild() {}, classList: { add() {}, remove() {} } });
     globalThis.window = { location: { protocol: 'http:', host: 'page' }, innerWidth: 1, innerHeight: 1 };
     globalThis.document = { body: element(), createElement: element, querySelector: () => null };
@@ -2699,9 +2885,9 @@ def test_every_end_of_a_session_leaves_no_trial_in_the_service(service, socket_p
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE])
         headset.press(a=1.0)
-        # The run makes two moves: the service keeps a trial whose session ends after one frame.
         _drive_until(run, _is_move)
-        _drive_until(run, _is_move)
+        headset.buttons = _buttons(trigger=0.8)
+        _drive_until(run, lambda step: step.commands.get(keys.TARGET_GRIP) == pytest.approx(0.8))
         assert service.state().task == OBS[keys.TASK] and service.state().cameras == (keys.EXTERIOR_IMAGE,)
         if ending == 'give_up':
             headset.buttons = _buttons(stick=1.0)
@@ -2852,10 +3038,10 @@ def test_the_next_session_of_a_run_starts_a_new_trial_after_the_last_one_ended(s
         _until_cleared(service)
         second = _readied_run(service, headset, runtime, socket_path)
         assert service.phase is Phase.RUNNING
-        # Two moves: the service keeps a trial whose session ends after one frame.
         headset.press(a=1.0)
         _drive_until(second, _is_move)
-        _drive_until(second, _is_move)
+        headset.buttons = _buttons(trigger=0.8)
+        _drive_until(second, lambda step: step.commands.get(keys.TARGET_GRIP) == pytest.approx(0.8))
         second.close()
         _until_cleared(service)
 

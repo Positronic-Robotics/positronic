@@ -540,7 +540,7 @@ A `finished` submission carries `scores.primary`, the value a leaderboard ranks 
 | link | content | present |
 |---|---|---|
 | `result` | the run id, where its episodes are, and `scores` with `primary`, `episodes` and `unscored` | on a finished run, and on an errored run that wrote its records |
-| `policy_log` | your container's stdout and stderr, from the attempt that decided the run | on the same runs as `result`, when the container printed anything |
+| `policy_log` | your container's stdout and stderr while it served the run | on the same runs as `result`, when it is not empty ([below](#what-policy_log-holds)) |
 | `diagnostics` | why the run failed, and the state of the box | on an errored run whose record was written |
 
 An `errored` run of a private eval (`--org`) can publish the episodes that closed before it failed.
@@ -576,17 +576,27 @@ log cannot:
   before the model loads. Read `policy_log` for the exception.
 - `container_oom_killed: false` with a low `vram_peak_mib` rules out both memory limits at once.
 
+### What `policy_log` holds
+
+`policy_log` is what your container printed to stdout and stderr while it served this run. It
+comes from the last 4 MiB of that output. One container can serve several runs of the same image
+at the same time. Your runs that overlap this one get the same lines. Lines from a time when the
+container served a run of another account are left out, so such a run can get a short log or no
+log.
+
 ### The episodes
 
 `submissions.artifacts` lists what a finished run wrote, one page at a time, and it is the only
 route to an episode: a signed link covers one key, and the bucket refuses a listing. The
-client calls it with `list_artifacts`, and `positronic eval` has no command for it.
+client calls it with `list_artifacts`, and `positronic eval download` downloads each file of a run
+([usage](../positronic/cli/eval/download.md)).
 
 - Read `result.json` first. Its `episode_locations` lists the addresses of the episodes. Where it
   is absent, its `attempt_location` gives the address.
 - The route's `prefix` filter is read under the submission's own prefix, so one attempt's
-  episodes are `attempts/<n>/episodes/`. The same attempt holds `logs/` and `timing.jsonl`.
-  `control/` is never listed.
+  episodes are `attempts/<n>/episodes/`. A run of a MolmoSpaces or a RoboLab eval writes
+  `episodes/` and `timing.jsonl` under an attempt. A run of another eval can also write `logs/`,
+  the output of the eval itself. `control/` is never listed.
 - The route pages: pass `after` with the `next` of the page before it. These links expire after
   15 minutes, like the three above.
 - `attempts/<n>/episodes/` is a positronic dataset root. Download the whole tree, and positronic

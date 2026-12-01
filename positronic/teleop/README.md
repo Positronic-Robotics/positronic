@@ -13,7 +13,7 @@ The service runs on the same machine as the run, or on another machine (see
 The service prepares each session until the person presses Ready. Each session declares stock components in its
 client stack:
 - `end_on_field` ends the run when a reply carries the Complete or the Give up of the person;
-- `inference_schedule` asks for one frame at a time; `trajectory_player` plays each reply at once;
+- `hold_latest_commands` emits the latest operator commands on every tick until the next reply replaces them;
 - `change_ee_frame` states the grip point `gripper` as the frame of the pose and of the target of each arm;
 - `observation_codec` sends the task, the pose and the grip of each arm, and the camera images of the robot;
 - `absolute_position_action` decodes a pose and grip for one arm. A two-arm session uses two instances in parallel,
@@ -132,6 +132,14 @@ in the heads-up does nothing.
 A Linux service that runs as a user other than the user at the screen shows the dialog only with `DISPLAY=:0` and an X
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
 only the user at the screen has the sound output.
+
+### Contact buzz
+
+With `--contact_force=<newtons>`, the Quest controller of an arm under control buzzes when a contact of the arm starts:
+the force on the gripper moves more than `contact_force` away from the force at the time control came on. The driver of
+each arm must estimate the wrench. The Franka driver does, and the YAM driver does not. The service logs each contact
+with the change of the force. Set the value on the rig, because the force estimate of the Franka has an offset that
+changes with the pose of the gripper.
 
 ## Cameras
 
@@ -348,7 +356,7 @@ tunnel. The machine of the run must reach the laptop on port 5007, for example o
 | `inference.policy.type` | `remote` |
 | `inference.policy.server.type` | `teleop` |
 | `inference.policy.server.effective_params.*` | the session parameters, for example `operator_position` |
-| `inference.policy.action_fps` | 100: the most frequent polls of the schedule, not the rate of the commands of the person |
+| `inference.policy.action_fps` | Maximum requests per second, 100 for JPEG or `video_fps` for H.264 |
 | `eval.ended_by` | `policy`, when Complete or Give up ended the trial |
 | `eval.policy_end` | `complete` or `give_up` |
 | `eval.terminated` | `False`, when the time limit ended the trial |

@@ -5,6 +5,7 @@ import itertools
 import json
 import logging
 import socket
+import tempfile
 import time
 import types
 from collections.abc import AsyncIterator, Iterator
@@ -27,8 +28,7 @@ from positronic.cfg import webxr as cfg_webxr
 from positronic.drivers import webrtc, webxr
 from positronic.drivers.webxr import Frontend, SessionMode, WebXR
 from positronic.geom import Rotation, Transform3D
-from positronic.tests.testing_coutils import RecordingEmitter
-from positronic.tests.testing_inference import free_port
+from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 
 @pytest.fixture
@@ -58,12 +58,11 @@ def test_the_headset_video_skips_a_lost_camera_and_resumes_on_its_next_frame(wor
 def _served_webxr(frontend: Frontend = Frontend.HEADSET, webxr: WebXR | None = None) -> Iterator[str]:
     """A ``WebXR`` server of ``frontend`` on a free port, or ``webxr`` when given, and its base URL once it answers."""
     if webxr is None:
-        webxr = WebXR(port=free_port(), frontend=frontend, use_https=False)
-    port = webxr.port
+        webxr = WebXR(port=0, frontend=frontend, use_https=False)
     stop = types.SimpleNamespace(value=False)
     run = webxr.run(cast(pimm.SignalReceiver, stop), cast(pimm.Clock, None))
     next(run)
-    base = f'http://127.0.0.1:{port}'
+    base = f'http://127.0.0.1:{webxr.port}'
     try:
         deadline = time.monotonic() + 10
         while True:
@@ -79,6 +78,35 @@ def _served_webxr(frontend: Frontend = Frontend.HEADSET, webxr: WebXR | None = N
         list(run)
 
 
+def test_a_server_on_port_0_holds_a_free_port_and_gives_it_once_it_starts():
+    served = WebXR(port=0, use_https=False)
+    with _served_webxr(webxr=served) as base:
+        assert served.port > 0 and base == f'http://127.0.0.1:{served.port}'
+        with socket.socket() as other, pytest.raises(OSError):
+            other.bind(('127.0.0.1', served.port))
+
+
+def test_each_https_server_on_port_0_makes_its_own_tls_files(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+    stop = types.SimpleNamespace(value=False)
+    runs = [WebXR(port=0).run(cast(pimm.SignalReceiver, stop), cast(pimm.Clock, None)) for _ in range(2)]
+    try:
+        for run in runs:
+            next(run)
+        assert len(list(tmp_path.glob('webxr_*.pem'))) == 4
+    finally:
+        stop.value = True
+        for run in runs:
+            list(run)
+
+
+def test_a_server_on_a_taken_port_fails_as_it_starts():
+    with socket.create_server(('0.0.0.0', 0)) as taken:
+        with pytest.raises(OSError), _served_webxr(webxr=WebXR(port=taken.getsockname()[1], use_https=False)):
+            pass
+
+
 @pytest.mark.parametrize(
     'route',
     [
@@ -90,6 +118,7 @@ def _served_webxr(frontend: Frontend = Frontend.HEADSET, webxr: WebXR | None = N
         '/webrtc-video.js',
         '/quest-trigger.js',
         '/press-count.js',
+        '/haptics.js',
     ],
 )
 def test_the_headset_page_is_served_from_any_working_directory(tmp_path, monkeypatch, route):
@@ -112,7 +141,7 @@ def test_the_phone_page_is_served_at_the_root():
 
 @pytest.mark.parametrize(('preset', 'session'), [(cfg_webxr.oculus, 'immersive-ar'), (cfg_webxr.psvr2, 'immersive-vr')])
 def test_the_headset_page_serves_the_session_mode_of_its_preset(preset, session):
-    served = preset.override(port=free_port(), use_https=False).instantiate()
+    served = preset.override(port=0, use_https=False).instantiate()
     with _served_webxr(webxr=served) as base:
         assert httpx.get(base + '/', timeout=1.0).status_code == 200
         script = httpx.get(base + '/session-mode.js', timeout=1.0)
@@ -129,7 +158,7 @@ def test_the_page_drops_a_query(frontend):
 
 def test_a_vr_session_on_the_phone_page_is_refused():
     with pytest.raises(ValueError, match='session_mode VR needs the headset frontend'):
-        WebXR(port=free_port(), frontend=Frontend.PHONE, session_mode=SessionMode.VR)
+        WebXR(port=0, frontend=Frontend.PHONE, session_mode=SessionMode.VR)
 
 
 def test_the_banner_lists_each_ipv4_address_that_is_not_a_loopback(monkeypatch):
@@ -146,11 +175,11 @@ def test_the_banner_lists_each_ipv4_address_that_is_not_a_loopback(monkeypatch):
 @pytest.mark.parametrize('fps', [0, -1, 30.0])
 def test_a_video_rate_that_is_not_a_positive_integer_is_refused(fps):
     with pytest.raises(ValueError, match='video_fps must be a positive integer'):
-        WebXR(port=free_port(), video_fps=fps)
+        WebXR(port=0, video_fps=fps)
 
 
 def test_the_page_state_is_empty_until_something_sends_one(world):
-    served = WebXR(port=free_port(), frontend=Frontend.PHONE, use_https=False)
+    served = WebXR(port=0, frontend=Frontend.PHONE, use_https=False)
     emitter, receiver = world.local_pipe()
     served.page_state._bind(receiver)
     with _served_webxr(webxr=served) as base:
@@ -161,7 +190,7 @@ def test_the_page_state_is_empty_until_something_sends_one(world):
 
 def test_the_page_input_emits_each_object_that_the_page_posts(world):
     """The teleoperator chooses on the page, such as the camera of the headset. A page on another site cannot."""
-    served = WebXR(port=free_port(), use_https=False)
+    served = WebXR(port=0, use_https=False)
     inputs = RecordingEmitter()
     served.page_input._bind(inputs, clock=world.clock)
     with _served_webxr(webxr=served) as base:
@@ -216,7 +245,7 @@ def test_a_hand_with_too_few_button_values_parses_as_a_controller_that_is_not_tr
 
 
 def test_the_controller_stream_emits_a_sample_in_which_no_controller_is_tracked(world):
-    served = WebXR(port=free_port(), use_https=False)
+    served = WebXR(port=0, use_https=False)
     positions, buttons = RecordingEmitter(), RecordingEmitter()
     served.controller_positions._bind(positions, clock=world.clock)
     served.buttons._bind(buttons, clock=world.clock)
@@ -237,11 +266,37 @@ def test_the_controller_stream_emits_a_sample_in_which_no_controller_is_tracked(
     assert buttons.emitted[1][1] == {webxr.LEFT: None, webxr.RIGHT: None}
 
 
+def test_the_socket_sends_the_hands_whose_buzz_count_grew_after_a_message_of_the_page_and_no_buzz_from_before_it(world):
+    served = WebXR(port=0, use_https=False)
+    served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
+    served.buttons._bind(RecordingEmitter(), clock=world.clock)
+    buzz = ManualCommandReceiver[dict[str, int]]()
+    served.buzz._bind(buzz)
+    controller = json.dumps(webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: RELEASED}))
+    buzz.push({webxr.LEFT: 3, webxr.RIGHT: 1})
+    with (
+        _served_webxr(webxr=served) as base,
+        ws_client.connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH) as ws,
+    ):
+        ws.send(controller)
+        with pytest.raises(TimeoutError):
+            ws.recv(timeout=0.3)
+        buzz.push({webxr.LEFT: 4, webxr.RIGHT: 1})
+        buzz.push({webxr.LEFT: 5, webxr.RIGHT: 2})
+        ws.send(controller)
+        assert json.loads(ws.recv(timeout=5)) == {webxr.BUZZ_FIELD: [webxr.LEFT]}
+        ws.send(controller)
+        assert json.loads(ws.recv(timeout=5)) == {webxr.BUZZ_FIELD: [webxr.LEFT, webxr.RIGHT]}
+        ws.send(controller)
+        with pytest.raises(TimeoutError):
+            ws.recv(timeout=0.3)
+
+
 def _presses_of_a(world, connections: list[list[tuple[int, float]]]) -> list[int]:
     """The presses of A that the controller stream emits for ``connections``, one after the other. Each message of a
     connection is the count of A presses on the page and how many milliseconds before it reaches the stream the page
     sent it. The page clock is far from the clock of the stream."""
-    served = WebXR(port=free_port(), use_https=False)
+    served = WebXR(port=0, use_https=False)
     buttons = RecordingEmitter()
     served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
     served.buttons._bind(buttons, clock=world.clock)
@@ -299,7 +354,7 @@ def test_a_press_at_the_end_of_a_long_connection_counts_while_the_page_clock_run
 @pytest.mark.parametrize('limit', [0.0, -0.5, float('inf'), float('nan')])
 def test_a_stale_limit_that_is_not_finite_and_positive_is_refused(limit):
     with pytest.raises(ValueError, match='stale_limit must be finite and positive'):
-        WebXR(port=free_port(), stale_limit=limit)
+        WebXR(port=0, stale_limit=limit)
 
 
 def test_a_controller_message_refuses_a_controller_with_a_pose_and_no_buttons():
@@ -375,7 +430,7 @@ async def _open(channel: RTCDataChannel) -> None:
 
 @pytest.mark.asyncio
 async def test_a_webrtc_peer_of_the_page_receives_the_frames_of_the_headset_video_as_a_video_track(world):
-    served = WebXR(port=free_port(), use_https=False)
+    served = WebXR(port=0, use_https=False)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     with _served_webxr(webxr=served) as base:
@@ -407,7 +462,7 @@ def datagram_sizes(monkeypatch) -> list[int]:
 
 @pytest.mark.asyncio
 async def test_each_datagram_of_the_headset_video_fits_a_tunnel_with_the_minimum_mtu_of_ipv6(world, datagram_sizes):
-    served = WebXR(port=free_port(), use_https=False)
+    served = WebXR(port=0, use_https=False)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     rng = np.random.default_rng(0)
@@ -422,7 +477,7 @@ async def test_each_datagram_of_the_headset_video_fits_a_tunnel_with_the_minimum
 
 @pytest.mark.asyncio
 async def test_the_timing_channel_gives_the_rtp_time_of_each_frame_less_one_offset_and_answers_a_ping(world):
-    served = WebXR(port=free_port(), use_https=False)
+    served = WebXR(port=0, use_https=False)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     with _served_webxr(webxr=served) as base:
@@ -453,7 +508,7 @@ async def test_the_timing_channel_gives_the_rtp_time_of_each_frame_less_one_offs
 @pytest.mark.asyncio
 async def test_the_service_logs_each_report_of_the_page_on_its_timing_channel(world, caplog):
     caplog.set_level(logging.INFO, logger=webrtc.__name__)
-    served = WebXR(port=free_port(), use_https=False)
+    served = WebXR(port=0, use_https=False)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     emitter.emit(np.zeros((120, 160, 3), np.uint8))
@@ -484,7 +539,7 @@ async def test_the_service_logs_each_report_of_the_page_on_its_timing_channel(wo
 
 @pytest.mark.asyncio
 async def test_a_bad_setup_message_logs_an_error_and_the_next_offer_still_gets_the_video(world, caplog):
-    served = WebXR(port=free_port(), use_https=False)
+    served = WebXR(port=0, use_https=False)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     with _served_webxr(webxr=served) as base:
@@ -527,7 +582,7 @@ async def test_a_video_peer_closes_its_connection_when_the_page_is_gone_before_t
 @pytest.mark.asyncio
 async def test_the_video_connection_closes_with_the_socket_of_the_page(world, caplog):
     caplog.set_level(logging.INFO, logger=webrtc.__name__)
-    served = WebXR(port=free_port(), use_https=False)
+    served = WebXR(port=0, use_https=False)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     with _served_webxr(webxr=served) as base:

@@ -13,6 +13,8 @@ export function controllerSample(position, orientation, buttons, presses) {
 // The field of a message on `/ws` that carries a WebRTC setup message of the video, from the page or to it
 // (`positronic.drivers.webxr`)
 const SIGNAL = 'webrtc';
+// The field of a message on `/ws` to the page that names the hands whose controllers buzz
+const BUZZ = 'buzz';
 
 // The WebRTC setup messages on the controller socket. Another channel of setup messages gives the same surface:
 // `isOpen`, `send(message)`, and the handlers `onopen` and `onmessage`
@@ -43,9 +45,11 @@ export class SocketSignaling {
 }
 
 // `onNewOrigin` runs when the reference space gets a new origin: at the start of a session, and at a reset of the space,
-// which a recenter of the headset makes
-export function startXRApp({ onInit, onFrame, onEveryFrame, onNewOrigin, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
+// which a recenter of the headset makes. `onBuzz(session, hands)` gets each buzz message of `/ws` while the immersive
+// session runs
+export function startXRApp({ onInit, onFrame, onEveryFrame, onNewOrigin, onBuzz, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
   let websocket = null;
+  let xrSession = null;
   const signaling = new SocketSignaling();
   let xrButton = null;
   let xrRefSpace = null;
@@ -83,6 +87,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onNewOrigin, referen
   }
 
   function onSessionStarted(session) {
+    xrSession = session;
     session.addEventListener('end', onSessionEnded);
     initGL();
     renderer.xr.setSession(session);
@@ -97,6 +102,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onNewOrigin, referen
 
   function onSessionEnded(event) {
     // Always reset button state on session end
+    xrSession = null;
     xrButton.setSession(null);
     try { document.body && document.body.classList.remove('xr-active'); } catch {}
   }
@@ -142,6 +148,10 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onNewOrigin, referen
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     websocket = new WebSocket(`${protocol}//${window.location.host}/ws`);
     signaling.attach(websocket);
+    websocket.addEventListener('message', (event) => {
+      const data = JSON.parse(event.data);
+      if (BUZZ in data && xrSession && typeof onBuzz === 'function') onBuzz(xrSession, data[BUZZ]);
+    });
     websocket.onclose = () => {
       console.log('Controller WebSocket closed, attempting to reconnect...');
       setTimeout(connectWebSocket, 1000);

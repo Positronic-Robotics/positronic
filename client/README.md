@@ -315,8 +315,13 @@ Each run of a rig plan carries `episodes`: what the run took on, and what it rec
 as the rig records each episode. A finished rig plan also carries `replay`, a page that plays back its
 episodes, `report`, a page that shows their results, and `outcome`, the kept, judged and successful
 episodes per endpoint. `replay` and `report` are absent until the platform has built each page.
+An endpoint of `outcome` also carries `items_succeeded` and `items_total`: the items that its kept episodes
+succeeded on, and all the items that their tasks give. The two are absent where no kept episode has an item count, and in
+an answer from a platform that does not send them. `positronic eval status` prints the outcome of each endpoint,
+the report and the replay as plain lines.
 `artifacts.result` names the prefix of the episodes. To download them, call `submissions.artifacts`
-as the account that filed the plan: it gives a signed URL for each file. An episode is every file
+as the account that filed the plan, or as a member of the organization it was filed for: it gives a
+signed URL for each file. An episode is every file
 under its prefix. An organization with a customer grant also finds the episodes in its client's bucket.
 
 The answer to `submissions.create` carries `resolved`, the plan as the rig runs it:
@@ -452,9 +457,11 @@ uv run positronic eval status --id=<hex id>
 uv run positronic eval list
 uv run positronic eval cancel --id=<hex id>
 uv run positronic eval catalog
+uv run positronic eval download --id=<hex id> --output_dir=<dir>
 ```
 
 `positronic/cli/examples/` runs the whole flow end to end.
+`eval download` downloads each file of a finished run ([usage](../positronic/cli/eval/download.md)).
 
 A command that fails exits with a status that tells whose fault the failure is:
 
@@ -617,8 +624,8 @@ failed run that published episodes before it failed also carries `scores` over t
 `episodes` counts them against the episodes that the run asked for. `policy_log` is the policy
 container's own output, and a finished or failed run carries it. Each link is a signed URL, because
 the submitter holds no credential for the bucket. `artifacts` is absent on a run that wrote nothing,
-`diagnostics` on a run whose record was not written, and `policy_log` on a run whose container
-printed nothing.
+`diagnostics` on a run whose record was not written, and `policy_log` on a run whose log is empty
+([What `policy_log` holds](../docs/submit-a-policy-image.md#what-policy_log-holds)).
 
 A running run reads `running_since`. A finished, failed or cancelled run reads the same time as
 `started_at`, and that field is absent where the platform recorded no start. A short run can start

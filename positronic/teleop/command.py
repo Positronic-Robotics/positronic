@@ -88,6 +88,8 @@ class _Headset(pimm.ControlSystem):
         self.view = pimm.ControlSystemEmitter(self)
         # The state of the trial, as the JSON values of a `PageState`.
         self.page_state = pimm.ControlSystemEmitter(self)
+        # The count of the buzzes of each controller since the service started (`TeleopService.buzzes`)
+        self.buzz = pimm.ControlSystemEmitter(self)
 
     def _log_feeds(self) -> None:
         feeds = self._service.camera_feeds()
@@ -98,6 +100,7 @@ class _Headset(pimm.ControlSystem):
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
         next_log = clock.now() + self.FEED_LOG_SEC
         last_view, sent_count, page_changed = -math.inf, None, False
+        buzzes = None
         while not should_stop.value:
             if clock.now() >= next_log:
                 next_log = clock.now() + self.FEED_LOG_SEC
@@ -121,6 +124,9 @@ class _Headset(pimm.ControlSystem):
             if page_input is not None and TASK_HIDDEN in page_input.data:
                 self._task_hidden = page_input.data[TASK_HIDDEN] is True
             page_changed = page_changed or page_input is not None
+            if (counts := self._service.buzzes()) != buzzes:
+                buzzes = counts
+                self.buzz.emit(counts)
             image_count = self._service.shown_image_count()
             now = clock.now()
             changed = image_count != sent_count or page_changed
@@ -260,6 +266,7 @@ def serve(
     cameras: Sequence[str] = (),
     controller_axes: geom.Rotation | None = CONTROLLER_AXES,
     heads_up_limit: float = 30 * 60.0,
+    contact_force: float | None = None,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -274,6 +281,9 @@ def serve(
     ``controller_axes`` turns the axes of the moves of the teleoperator by the heading of the controller, so the way the
     teleoperator faces does not count; it puts the axes of the controller in the frame of the headset.
     ``--controller_axes=None`` counts the moves in the axes of the headset.
+    ``contact_force`` in newtons buzzes the controller of an arm under control at the start of a contact
+    (`ContactSense`). It needs a robot whose driver estimates the wrench, such as the Franka. With None, no controller
+    buzzes.
     ``webxr.stale_limit`` must not exceed ``silence_limit``: a message that comes later than the silence limit finds
     control off, so its presses must do nothing.
     """
@@ -305,6 +315,7 @@ def serve(
         cameras=cameras,
         controller_axes=controller_axes,
         heads_up_limit=heads_up_limit,
+        contact_force=contact_force,
     )
     headset = _Headset(service, webxr.video_fps)
     ready_text = (
@@ -324,6 +335,7 @@ def serve(
         world.connect(webxr.page_input, headset.page_input)
         world.connect(headset.view, webxr.frame)
         world.connect(headset.page_state, webxr.page_state)
+        world.connect(headset.buzz, webxr.buzz)
         logger.info('The teleop service serves on %s. Its window is %s', service.served_address, window.url)
         if open_window:
             webbrowser.open(window.url)
