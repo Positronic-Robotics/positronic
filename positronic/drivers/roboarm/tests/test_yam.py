@@ -1775,6 +1775,28 @@ def test_a_turn_that_an_obstacle_stops_near_its_goal_does_not_swing_back_to_fold
     assert np.max(np.maximum.accumulate(joint1) - joint1) < 0.5, 'joint 1 swung back around the base to fold'
 
 
+def test_a_target_held_where_a_turn_stalls_straight_and_folded_does_not_turn_the_arm_again(caplog):
+    # A box between the start and the goal of the turn, 0.11 m from the axis of joint 1, which stops the folded arm too
+    pillar = Box((0.08, 0.08, -0.0635), (0.5, 0.5, 1.49))
+    rig = Rig(park_after_idle_s=60.0, stream=dataclasses.replace(CLEAR, obstacles=(TABLE, pillar)))
+    rig.ready()
+    raised = YamKinematics().fk(RAISED).rotation
+
+    def at(degrees):
+        turn = geom.Rotation.from_rotvec(np.array([0.0, 0.0, np.radians(degrees)]))
+        return geom.Transform3D(turn(np.array([0.35, 0.0, 0.15])), turn * raised)
+
+    start = YamKinematics().fk(RAISED)
+    poses = _line(start.translation, at(0.0).translation, at(0.0).rotation, 2.0)
+    poses += [at(a) for a in np.linspace(0.0, -250.0, 500)] + [at(-250.0)] * 1000
+    asked = _stream_poses(rig, poses)
+    rig.loop.close()
+    assert caplog.text.count('turning the joints') == 1, 'the arm turned again toward the target of a stalled turn'
+    assert caplog.text.count('stalls at') == 1, 'the turn did not stall on its straight path and its folded path'
+    tips, links = _gaps(asked, boxes=(TABLE, pillar))
+    assert min(tips.min(), links.min() - CLEAR.link_clearance_m) >= -0.001
+
+
 def test_a_cartesian_target_out_of_reach_ahead_takes_the_arm_toward_it_and_warns_once(rig, caplog):
     rig.ready()
     start = YamKinematics().fk(RAISED)
