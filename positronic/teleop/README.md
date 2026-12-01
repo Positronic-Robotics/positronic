@@ -13,7 +13,7 @@ The service runs on the same machine as the run, or on another machine (see
 The service prepares each session until the person presses Ready. Each session declares stock components in its
 client stack:
 - `end_on_field` ends the run when a reply carries the Complete or the Give up of the person;
-- `inference_schedule` asks for one frame at a time; `trajectory_player` plays each reply at once;
+- `hold_latest_commands` emits the latest operator commands on every tick until the next reply replaces them;
 - `change_ee_frame` states the grip point `gripper` as the frame of the pose and of the target of each arm;
 - `observation_codec` sends the task, the pose and the grip of each arm, and the camera images of the robot;
 - `absolute_position_action` decodes a pose and grip for one arm. A two-arm session uses two instances in parallel,
@@ -49,7 +49,8 @@ address.
 
 The banner of `positronic teleop` prints the URL of the page, and the IPv4 address of each network interface with its
 name. Use the address of the network that the phone or the headset is on. Open port 5005 in the firewall of the
-laptop. With https, the browser warns about the self-signed certificate. [Data Collection](../../docs/data-collection.md) shows
+laptop. The headset video comes over WebRTC on UDP ports that the laptop chooses, so the firewall must also let UDP
+from the headset in. With https, the browser warns about the self-signed certificate. [Data Collection](../../docs/data-collection.md) shows
 how to accept the warning on the Quest.
 
 The robot moves `sensitivity` times the distance of the controller or the phone, and turns as it turns. The phone
@@ -163,9 +164,11 @@ Conversion for training picks its own keys from the recording.
 - A session that sets `video_bitrate` sends each camera as an H.264 stream in place of JPEG. H.264 sends only the
   changes between frames, so each frame request is smaller. Set `video_fps` to the frame rate of the cameras. Such a
   session asks for frames at most `video_fps` times a second, so the target of the robot updates at most that often.
-- `positronic teleop` sends the headset video as H.264 at 30 frames per second and 4 Mbit/s.
-  `--webxr.video_fps=<frames per second>` and `--webxr.video_bitrate=<bits per second>` change them. Lower the bit rate
-  if the video stutters on a slow Wi-Fi. The headset browser decodes the video with WebCodecs.
+- `positronic teleop` sends the headset video at up to 30 frames per second, as one WebRTC video track.
+  `--webxr.video_fps=<frames per second>` changes the frame rate. The bit rate follows the estimate of the headset
+  browser, so a slow Wi-Fi lowers the quality.
+- Each 5 s the service logs the video that the headset page shows: the frames, the age of a frame from the encoder
+  to the page, and the stalls (`Video over WebRTC: ...`).
 
 ## Collect demonstrations in MuJoCo
 
@@ -340,7 +343,7 @@ tunnel. The machine of the run must reach the laptop on port 5007, for example o
 | `inference.policy.type` | `remote` |
 | `inference.policy.server.type` | `teleop` |
 | `inference.policy.server.effective_params.*` | the session parameters, for example `operator_position` |
-| `inference.policy.action_fps` | 100: the most frequent polls of the schedule, not the rate of the commands of the person |
+| `inference.policy.action_fps` | Maximum requests per second, 100 for JPEG or `video_fps` for H.264 |
 | `eval.ended_by` | `policy`, when Complete or Give up ended the trial |
 | `eval.policy_end` | `complete` or `give_up` |
 | `eval.terminated` | `False`, when the time limit ended the trial |
