@@ -8,6 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import advise_api_owner_review as advise  # noqa: E402
+import github_repository  # noqa: E402
 import hook_payload  # noqa: E402
 
 HOOK = Path(advise.__file__)
@@ -48,7 +49,7 @@ def session_markers(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_gh_repo(monkeypatch):
-    monkeypatch.delenv(advise.guard_main_merge.GH_REPO_ENV, raising=False)
+    monkeypatch.delenv(advise.bash_command.GH_REPO_ENV, raising=False)
 
 
 @pytest.fixture
@@ -121,6 +122,7 @@ def test_a_session_gets_the_edit_advice_once_per_file():
         bash('gh pr create --fill'),
         bash('git push -u origin topic && gh pr create --title x --body-file body.md'),
         bash('gh  pr ready'),
+        bash('cat > body.md <<EOF\nThe body.\nEOF\ngh pr create --title x --body-file body.md'),
         {hook_payload.TOOL_NAME: advise.MCP_CREATE_PULL_REQUEST, hook_payload.TOOL_INPUT: {}},
     ],
 )
@@ -136,9 +138,34 @@ def test_opening_a_pull_request_puts_the_findings_of_the_check_in_front_of_the_m
 
 @pytest.mark.parametrize(
     'command',
-    ['gh pr view 12', 'gh pr list', 'git push', 'echo gh pr creates', 'cat > notes.md <<EOF\ngh pr create\nEOF'],
+    [
+        'gh pr view 12',
+        'gh pr list',
+        'git push',
+        'echo gh pr creates',
+        'gh pr create --help',
+        'gh pr ready -h',
+        'gh -R other/repo pr create --help',
+        'gh help pr create',
+    ],
 )
 def test_other_commands_do_not_run_the_check(command, check_run):
+    commands = check_run(subprocess.CompletedProcess([], 1, stdout=REPORT, stderr=''))
+    assert advise.advice(bash(command)) is None
+    assert commands == []
+
+
+@pytest.mark.parametrize(
+    'command',
+    [
+        'cat > notes.md <<EOF\ngh pr create\nEOF',
+        'cat > notes.md <<EOF\nThen run gh pr create --fill.\nEOF',
+        "cat > notes.md << EOF\nDon't run gh pr create yet.\nEOF",
+        'cat > notes.md <<-EOF\n\tgh pr ready\n\tEOF',
+        "git commit -F - <<'EOF'\nRun gh pr create next.\nEOF",
+    ],
+)
+def test_a_pull_request_command_in_a_heredoc_body_does_not_run_the_check(command, check_run):
     commands = check_run(subprocess.CompletedProcess([], 1, stdout=REPORT, stderr=''))
     assert advise.advice(bash(command)) is None
     assert commands == []
@@ -150,8 +177,9 @@ def test_a_pull_request_from_another_checkout_runs_the_check_of_that_checkout(ot
     assert REPORT in text
 
 
-def test_a_pull_request_after_a_cd_runs_the_check_of_the_checkout_it_changes_to(other_checkout):
-    text = advise.advice(bash(f'cd {other_checkout} && gh pr create --fill'))
+@pytest.mark.parametrize('separator', [' && ', '\n'])
+def test_a_pull_request_after_a_cd_runs_the_check_of_the_checkout_it_changes_to(separator, other_checkout):
+    text = advise.advice(bash(f'cd {other_checkout}{separator}gh pr create --fill'))
     assert text is not None
     assert REPORT in text
 
@@ -180,6 +208,7 @@ def test_a_pull_request_after_a_commit_in_the_same_command_says_to_split_it(comm
     [
         bash('gh pr create --head feature --fill'),
         bash('gh pr create -H feature --fill'),
+        bash('gh pr create -Hfeature --fill'),
         {
             hook_payload.TOOL_NAME: advise.MCP_CREATE_PULL_REQUEST,
             hook_payload.CWD: str(advise.REPO_ROOT),
@@ -199,6 +228,10 @@ def test_a_pull_request_from_a_named_branch_checks_that_branch(payload, check_ru
     [
         'gh pr create -R other/repo --fill',
         'gh pr create --repo=other/repo --fill',
+        'gh pr create -Rother/repo --fill',
+        'gh -R other/repo pr create --fill',
+        'gh pr --repo other/repo create --fill',
+        'gh --repo=other/repo pr ready',
         'GH_REPO=other/repo gh pr create --fill',
         'export GH_REPO=other/repo; gh pr ready',
         'gh pr create --head fork-owner:feature --fill',
@@ -215,7 +248,7 @@ def test_a_pull_request_that_the_hook_cannot_map_to_a_local_revision_says_so(com
 
 
 def test_a_pull_request_with_gh_repo_in_the_environment_says_the_hook_did_not_check_it(check_run, monkeypatch):
-    monkeypatch.setenv(advise.guard_main_merge.GH_REPO_ENV, 'other/repo')
+    monkeypatch.setenv(advise.bash_command.GH_REPO_ENV, 'other/repo')
     commands = check_run(subprocess.CompletedProcess([], 1, stdout=REPORT, stderr=''))
     text = advise.advice(bash('gh pr create --fill'))
     assert text is not None
@@ -229,8 +262,8 @@ def test_a_github_call_that_names_another_repository_says_the_hook_did_not_check
         hook_payload.TOOL_NAME: advise.MCP_CREATE_PULL_REQUEST,
         hook_payload.CWD: str(advise.REPO_ROOT),
         hook_payload.TOOL_INPUT: {
-            advise.guard_main_merge.MCP_OWNER: 'someone',
-            advise.guard_main_merge.MCP_REPO: 'elsewhere',
+            github_repository.MCP_OWNER: 'someone',
+            github_repository.MCP_REPO: 'elsewhere',
             advise.MCP_HEAD: 'main',
         },
     }
