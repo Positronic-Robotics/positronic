@@ -21,22 +21,23 @@ the holds.
 
 ## The cost of a real-robot episode
 
-Each episode costs a fee, plus a rate for each minute of its recorded time. The platform rounds the
-recorded time of each episode up to a step. The pricing page shows the fee, the rate and the step.
+Each episode costs a setup fee, plus a rate for each minute of its recorded time. We round the
+recorded time of each episode up to a multiple of 10 seconds. The pricing page shows the setup fee
+and the rate.
 
-The recorded time is the time that the robot recording covers. Scene setup, robot reset and the
-queue cost nothing.
+The recorded time is the time that the robot recording covers. The setup fee includes scene setup
+and robot reset. Time in the queue costs nothing.
 
-For example, take a fee of 2 credits, a rate of 1 credit a minute and a step of 10 seconds. An
-episode of 61 seconds rounds up to 70 seconds, and costs 2 + 70/60, about 3.17 credits.
+For example, take a setup fee of 2 credits and a rate of 1 credit a minute. An episode of 61 seconds
+rounds up to 70 seconds, and costs 2 + 70/60, about 3.17 credits.
 
 ## The hold
 
-When you file a plan, the platform holds the most that the plan can cost. For each episode, that is
-the fee plus the time limit of the episode (`cap_per_episode_sec`), rounded up to the step. With the
+When you file a plan, we hold the most that the plan can cost. For each episode, that is the setup
+fee plus the time limit of the episode (`cap_per_episode_sec`), rounded up to 10 seconds. With the
 rates above, 4 episodes with a 90-second limit hold 4 × (2 + 1.5) = 14 credits.
 
-- If your available credits do not cover the hold, the platform refuses the plan with
+- If your available credits do not cover the hold, we refuse the plan with
   `insufficient_credits`.
 - The rates of a plan stay as they were when you filed it.
 - `PlatformClient.resolve_plan` gives the hold before you file, in `credit_quote`
@@ -44,34 +45,34 @@ rates above, 4 episodes with a 90-second limit hold 4 × (2 + 1.5) = 14 credits.
 
 ## The charge
 
-When the plan ends and its recordings upload, the platform charges the recorded episodes and
-releases the rest of the hold. A plan that you cancel before it starts costs nothing. A plan that
+When the plan ends and its recordings upload, we charge the recorded episodes and release the rest
+of the hold. A plan that you cancel before it starts costs nothing. A plan that
 you cancel while it runs costs the episodes that it recorded.
 
 You pay only for an episode that leaves a usable recording:
 
 | Episode | Charge |
 | --- | --- |
-| The policy runs, and finishes the task or fails it | Fee and recorded time |
-| A safety stop, for example when the arm hits an object. The episode counts as failed | Fee and recorded time |
-| The operator discards the episode, or presses the emergency stop | Nothing. The episode runs again |
+| The policy runs, and finishes the task or fails it. If the arm hits an object, the episode fails | Setup fee and recorded time |
+| The episode fails for a reason on our side | Nothing. The episode runs again |
 | The policy crashes before the first step, or its image does not pull | Nothing. The episode runs again |
 | The robot recording is missing or incomplete | Nothing |
 
 An episode that ends with an error runs again after a short wait. After three errors on one
-episode, the run stops. When you file a plan, the platform reads each image. If the registry refuses
-an image, the platform refuses the plan and gives the reason.
+episode, the run stops. When you file a plan, we read each image. If your registry refuses an image,
+we refuse the plan and give the reason.
 
 ## When a plan runs
 
-An operator runs and scores each real-robot plan. The plan waits in the queue until a rig is free.
+We run and score each real-robot plan. The plan waits in the queue until a rig is free.
 `positronic eval status` shows the place of the plan in the queue.
 
-The platform runs an `image` endpoint, so you do not need to be online. A `remote` endpoint is your
+We run an `image` endpoint, so you do not need to be online. A `remote` endpoint is your
 own server, and it must answer while the plan runs.
 
 ## Simulation
 
-A hosted simulator episode costs a fee, plus a rate for each minute of its simulated time. The rates
-depend on the simulator, and on where your policy runs: on a platform GPU or on your own server. A
-simulator plan also holds credits when you file it, and the platform charges it when it ends.
+A hosted simulator episode costs a setup fee, plus a rate for each minute of its simulated time,
+rounded up to a multiple of 10 seconds. The rates depend on the simulator, and on where your policy
+runs: on our GPU or on your own server. A simulator plan also holds credits when you file it, and we
+charge it when it ends.
