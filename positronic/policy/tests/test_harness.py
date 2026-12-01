@@ -2620,7 +2620,7 @@ def test_recorded_dagger_ownership_labels_commands_and_an_empty_handback(episode
     answer = h.caller(Rollout(Task('move', 2.0), Dagger(base, Manager()), LocalDatasetWriter(tmp_path)))
     assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
     episode = LocalDataset(tmp_path)[0]
-    ownership = episode[policy_keys.DAGGER_ACTIVE_POLICY]
+    ownership = episode['policy.dagger.active_policy']
     assert list(ownership.values()) == ['base', 'manager', 'base']
     assert list(episode[MOTOR].values()) == [1, 42, 43]
     for (_, stamp), expected_owner in zip(episode[MOTOR], ['base', 'manager', 'manager'], strict=True):
@@ -2642,23 +2642,34 @@ def test_rollout_records_only_the_selected_policy_outputs(episode_harness, tmp_p
     answer = h.caller(Rollout(Task('move', 2.0), Dagger(EndAfter(calls=5), Manager()), LocalDatasetWriter(tmp_path)))
     assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.GIVE_UP
     episode = LocalDataset(tmp_path)[0]
-    assert list(episode['error'].values()) == [0.2]
-    assert list(episode[policy_keys.DAGGER_ACTIVE_POLICY].values()) == ['base', 'manager', 'base']
+    assert list(episode['policy.error'].values()) == [0.2]
+    assert list(episode['policy.dagger.active_policy'].values()) == ['base', 'manager', 'base']
     assert list(episode[MOTOR].values()) == [1, 42, 3]
 
 
-def test_policy_outputs_cannot_impersonate_an_unused_command(episode_harness):
-    class OutputOnly(Policy):
+def test_output_and_command_can_share_a_local_name(episode_harness, tmp_path):
+    class Move(Policy):
         def run(self, runtime):
             yield
-            yield Step({}, runtime.time_ns, outputs={MOTOR: 7})
+            yield Step({MOTOR: 1}, runtime.time_ns, outputs={MOTOR: 7})
             return PolicyEnd.COMPLETE
 
     h = episode_harness
     h.observation.emit(1)
-    answer = h.caller(Rollout(Task('move', 2.0), OutputOnly(), h.dataset))
-    with pytest.raises(ValueError, match=MOTOR):
-        _until_answered(h, answer)
+    answer = h.caller(Rollout(Task('move', 2.0), Move(), LocalDatasetWriter(tmp_path)))
+    assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
+    episode = LocalDataset(tmp_path)[0]
+    assert list(episode[MOTOR].values()) == [1]
+    assert list(episode[f'policy.{MOTOR}'].values()) == [7]
+
+
+def test_recorded_observations_cannot_use_the_policy_prefix():
+    with _episode_ports(observed=('policy.error',)) as h:
+        h.observation.emit(1)
+        h.device_observations['policy.error'].emit(1)
+        answer = h.caller(Rollout(Task('move', 2.0), EndAfter(1), h.dataset))
+        with pytest.raises(ValueError, match=r'policy\.error'):
+            _until_answered(h, answer)
 
 
 def test_inputs_are_written_before_the_policy_and_commands_after_emission(episode_harness):
