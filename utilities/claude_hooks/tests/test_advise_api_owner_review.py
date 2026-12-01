@@ -128,7 +128,10 @@ def test_opening_a_pull_request_puts_the_findings_of_the_check_in_front_of_the_m
     assert ' --base origin/main --head HEAD' in ' '.join(commands[0])
 
 
-@pytest.mark.parametrize('command', ['gh pr view 12', 'gh pr list', 'git push', 'echo gh pr creates'])
+@pytest.mark.parametrize(
+    'command',
+    ['gh pr view 12', 'gh pr list', 'git push', 'echo gh pr creates', 'cat > notes.md <<EOF\ngh pr create\nEOF'],
+)
 def test_other_commands_do_not_run_the_check(command, check_run):
     commands = check_run(subprocess.CompletedProcess([], 1, stdout=REPORT, stderr=''))
     assert advise.advice(bash(command)) is None
@@ -139,6 +142,20 @@ def test_a_pull_request_from_another_checkout_runs_the_check_of_that_checkout(ot
     text = advise.advice(bash('gh pr create --fill', cwd=other_checkout))
     assert text is not None
     assert REPORT in text
+
+
+def test_a_pull_request_after_a_cd_runs_the_check_of_the_checkout_it_changes_to(other_checkout):
+    text = advise.advice(bash(f'cd {other_checkout} && gh pr create --fill'))
+    assert text is not None
+    assert REPORT in text
+
+
+def test_a_pull_request_from_a_directory_the_hook_cannot_resolve_says_so(check_run):
+    commands = check_run(subprocess.CompletedProcess([], 1, stdout=REPORT, stderr=''))
+    text = advise.advice(bash('cd "$WORKTREE" && gh pr create --fill'))
+    assert text is not None
+    assert 'cannot tell which checkout' in text
+    assert commands == []
 
 
 def test_an_edit_in_another_checkout_gets_the_advice(other_checkout):

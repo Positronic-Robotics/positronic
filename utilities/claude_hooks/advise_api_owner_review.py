@@ -2,9 +2,9 @@
 
 An edit of a guarded file gets the advice once per session and file. A call that opens a pull request, or marks
 one ready, runs the check on `HEAD` against `origin/main` and puts its findings in front of the model. The hook reads
-the check and its config from the checkout that the call works in, which can be another worktree. The edit advice
-reads only the paths in `api_owner_review.toml`, so a new subclass of a guarded root shows up at the pull request.
-Advisory, never a refusal: the check on GitHub is the gate.
+the check and its config from the checkout that the call works in, which can be another worktree or the target of a
+`cd` in the command. The edit advice reads only the paths in `api_owner_review.toml`, so a new subclass of a guarded
+root shows up at the pull request. Advisory, never a refusal: the check on GitHub is the gate.
 
 Wired in `.claude/settings.json` (PreToolUse, matcher `Bash|Edit|Write|MultiEdit|mcp__github__.*`): reads the hook
 payload on stdin, prints JSON to stdout, exits 0. Stdlib-only, so it runs without the project venv.
@@ -15,12 +15,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+import guard_main_merge
 import hook_payload
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -34,7 +34,7 @@ GUIDE = 'utilities/API_OWNER_REVIEW.md'
 BASE = 'origin/main'
 # The hook timeout in `.claude/settings.json` is 60 s. On this repository the check takes about 20 s.
 CHECK_TIMEOUT_S = 50
-OPENS_PULL_REQUEST = re.compile(r'\bgh\s+pr\s+(create|ready)\b')
+PULL_REQUEST_COMMANDS = (['pr', 'create'], ['pr', 'ready'])
 MCP_CREATE_PULL_REQUEST = 'mcp__github__create_pull_request'
 EDIT_TOOLS = frozenset({'Edit', 'MultiEdit', 'Write'})
 
@@ -80,10 +80,21 @@ def call_directory(payload: dict) -> Path:
     return Path(payload.get(hook_payload.CWD) or Path.cwd())
 
 
-def opens_pull_request(payload: dict) -> bool:
-    if hook_payload.tool_name(payload) == 'Bash':
-        return OPENS_PULL_REQUEST.search(hook_payload.command(payload)) is not None
-    return hook_payload.tool_name(payload) == MCP_CREATE_PULL_REQUEST
+def pull_request_directories(payload: dict) -> list[Path | None]:
+    """The directory of each call in the payload that opens a pull request or marks one ready.
+
+    None is a directory that the hook cannot resolve, such as the target of `cd "$DIR"`.
+    """
+    if hook_payload.tool_name(payload) == MCP_CREATE_PULL_REQUEST:
+        return [call_directory(payload)]
+    if hook_payload.tool_name(payload) != 'Bash':
+        return []
+    calls = guard_main_merge.parse_invocations(hook_payload.command(payload), str(call_directory(payload)))
+    return [
+        None if call.dir is None else Path(call.dir)
+        for call in calls
+        if call.kind == 'gh' and call.words[:2] in PULL_REQUEST_COMMANDS
+    ]
 
 
 def advice_marker(payload: dict, path: str) -> Path | None:
@@ -126,10 +137,17 @@ def edit_advice(payload: dict, target: Path) -> str | None:
     return EDIT_ADVICE.format(path=path, owners=', '.join(config.owners))
 
 
+def pull_request_advice(directory: Path | None) -> str | None:
+    if directory is None:
+        return CHECK_FAILED_ADVICE.format(error='the hook cannot tell which checkout the command runs in.')
+    root = checkout_of(directory)
+    return None if root is None else check_report(root)
+
+
 def advice(payload: dict) -> str | None:
-    if opens_pull_request(payload):
-        root = checkout_of(call_directory(payload))
-        return None if root is None else check_report(root)
+    if directories := pull_request_directories(payload):
+        texts = [text for directory in dict.fromkeys(directories) if (text := pull_request_advice(directory))]
+        return '\n\n'.join(texts) or None
     if hook_payload.tool_name(payload) not in EDIT_TOOLS or not hook_payload.target_path(payload):
         return None
     return edit_advice(payload, (call_directory(payload) / hook_payload.target_path(payload)).resolve())
