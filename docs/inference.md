@@ -110,7 +110,13 @@ The client JPEG-encodes each frame unless the deployment sets `compress_images=F
 websocket wire adds no other compression: neither end accepts permessage-deflate. The model returns
 full chunks; client scheduling emits commands immediately when they become due.
 
-**The handshake is recorded as the server sent it.** Every episode stores the server's handshake metadata under `inference.policy.server.*`. The client reads the declared stack and `compress_images` from it and records the rest without a check. A `prompt` field there is the server's own field, and positronic gives it no meaning. The instruction an episode sent is `task`. An embodiment can publish a new goal during an episode, and the policy then gets that goal in place of the task's instruction. The signal `eval.instruction` records each instruction that the policy got. It has a sample at the first observation and one at each change. `task` holds the instruction at the end of the episode.
+**The handshake is recorded as the server sent it.** Every episode stores the server's handshake metadata under `inference.policy.server.*`. The client reads the declared stack and `compress_images` from it and records the rest without a check. A `prompt` field there is the server's own field, and positronic gives it no meaning.
+
+The run wires one instruction source to the harness, usually the driver or the simulator. Policy observations carry
+the latest text under `task` once the source publishes it. The recording's `eval.instruction` signal records the
+first text the policy receives and each change. Episode metadata stores the latest text the harness read under
+`task`. The harness clears the instruction before answering the rollout. An instruction published between episodes
+is available on the first observation of the next episode.
 
 ## Running on the same machine
 
@@ -139,7 +145,11 @@ Browser mode requires a serializable policy. `RemotePolicy` is supported.
 
 A person can also be the policy: [Teleoperation](../positronic/teleop/README.md) runs a human trial in VR through the same eval.
 
-Anything richer — a foot pedal, a rig UI — is a driver of its own rather than a plug-in. A driver is any control system with a `perform_task` caller, and it brings the policy and an unopened dataset writer. Each ask carries both; Harness opens the writer for that episode. The answer carries the episode's terminal payload or the error that failed it, and the driver decides whether that error ends the run. `run_world` builds the world around it — the harness, the recorder, the devices, and every wire between them. `KeyboardOperator` in [`positronic/inference.py`](../positronic/inference.py) is the worked example, in about thirty lines.
+A custom driver, such as a foot pedal or rig UI, calls `perform_task` with the trial, its policy, and an unopened
+dataset writer. By default, the driver publishes the trial's text on its `instruction` emitter before making the
+call. To use an external instruction source, pass its emitter to `run_world(..., instruction=source)`. The harness
+opens the writer and answers with the terminal payload or the error that failed the episode. The driver decides
+whether to run another trial. [KeyboardOperator](../positronic/inference.py) is a worked example.
 
 **A device in error fails only its episode.** A device driver emits a `pimm.SignalError` on its observation signal while the device gives no data or takes no commands, for example after a camera drops off the USB bus or an arm loses its controller. The harness reads that value before the policy does. It discards the episode, records nothing, and answers the ask with that `SignalError`. A pressed emergency stop is the exception: a `DeviceFault` of the kind `E_STOP` ends the episode at the read that finds it, before a `done`, the timeout and the error of another device. After that read the harness sends no command, and it does not move the rig back. It keeps the record and answers the ask with `eval.ended_by = operator`. The harness does not run the task again. The driver decides what follows, as it does for any failed episode: `positronic eval run` ends the run. The device driver keeps the error as the newest value on the signal until a ready call or a recover call repairs the device. A repair that needs a step a ready call must not take, such as one that needs a person at the rig, waits for a recover call, and the ready call answers with the error. A device driver that stops emitting without a `SignalError` leaves the policy on the last value it sent. Each driver documents its own faults and repairs in its code.
 

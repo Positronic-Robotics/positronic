@@ -14,6 +14,7 @@ from positronic.dataset.transforms.episode import Derive, Group, Identity
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.ik import ik_joints_from_episode
 from positronic.policy.base import FieldUse
+from positronic.policy.keys import END
 
 from .base import Codec, CommandsPathCodec
 from .metadata import ACTION, LEROBOT_FEATURES, lerobot_action
@@ -218,7 +219,7 @@ class AbsolutePositionAction(CommandsPathCodec):
         return {self._action: _with_grip(target.pose.as_vector(self.rot_rep), values, self._grip)}
 
     def _decode_single(self, data: dict) -> dict:
-        if not data or _channel_absent(data, self._channel_suffix, self._action):
+        if data.keys() <= {END} or _channel_absent(data, self._channel_suffix, self._action):
             return {}
         action_vector = np.asarray(data[self._action])
         if action_vector.shape != (self.rot_rep.size + 4,):

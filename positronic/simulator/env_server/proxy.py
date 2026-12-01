@@ -62,7 +62,7 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
         self.observations: pimm.EmitterDict = pimm.EmitterDict(self)
         self.privileged: pimm.EmitterDict = pimm.EmitterDict(self)
         self.robot_meta = pimm.ControlSystemEmitter[dict](self)
-        self.goal = pimm.ControlSystemEmitter[str](self)
+        self.instruction = pimm.ControlSystemEmitter[str](self)
         self.done = pimm.ControlSystemEmitter[dict](self)
         self.env_reset = pimm.calls.ControlSystemHandler[Any, None](self)
 
@@ -128,7 +128,7 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
         for name, value in self._adapter.privileged(raw_obs).items():
             self.privileged[name].emit(value)
         if protocol.FRAME_GOAL in frame:
-            self.goal.emit(frame[protocol.FRAME_GOAL])
+            self.instruction.emit(frame[protocol.FRAME_GOAL])
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         try:
@@ -203,5 +203,4 @@ def remote_embodiment(
         meta_source=proxy.robot_meta,
         control_systems=(proxy,),
         simulated=True,
-        goal_source=proxy.goal,
     )

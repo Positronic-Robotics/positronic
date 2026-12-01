@@ -90,9 +90,6 @@ class Embodiment:
     ready_handlers: dict[str, pimm.calls.ControlSystemHandler[None, None]] = field(default_factory=dict)
     control_systems: tuple[pimm.ControlSystem, ...] = ()
     simulated: bool = False
-    # A new goal text that the embodiment publishes during an episode. The policy gets it in place of the task's
-    # instruction until the episode ends.
-    goal_source: pimm.ControlSystemEmitter[str] | None = None
     # The input of each device that moves to a park pose after a time with no command while the input is True.
     # Each input is False from the ready call of an episode until the harness answers the call, and True after.
     idle_park_inputs: tuple[pimm.ControlSystemReceiver[bool], ...] = ()
@@ -114,7 +111,7 @@ class InferenceCharge(StrEnum):
 class Task:
     """One trial: the goal the policy conditions on, the time budget it runs under, and what sets it up."""
 
-    # The text the policy gets until the embodiment's ``goal_source`` publishes a new goal.
+    # The initial instruction a driver can publish when it starts the trial.
     instruction: str
     # Time budget for a rollout; ``None`` ends on ``Eval.done`` alone.
     timeout_sec: float | None
@@ -163,3 +160,5 @@ class Eval:
     tasks: Callable[[], Iterable[Task]]
     privileged: dict[str, pimm.ControlSystemEmitter] = field(default_factory=dict)
     done: pimm.ControlSystemEmitter | None = None
+    # Source of the initial instruction and subsequent updates when the run uses an external source.
+    instruction: pimm.ControlSystemEmitter[str] | None = None

@@ -61,7 +61,7 @@ def all_tasks(task, trial_count, timeout, camera_dict, camera_height, camera_wid
         ]
         return build_tasks(task_scenes, seed, trial_count)
 
-    return Eval(embodiment, tasks, privileged=privileged, done=proxy.done)
+    return Eval(embodiment, tasks, privileged=privileged, done=proxy.done, instruction=proxy.instruction)
 
 
 put_bottles = all_tasks.override(task='put_plastic_bottles_in_bin')
