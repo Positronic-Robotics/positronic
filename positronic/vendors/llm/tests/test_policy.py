@@ -649,9 +649,9 @@ def test_a_table_contact_height_adds_the_grasp_facts_to_the_prompt():
     facts = (
         'The fingertips touch the table when the z of the hand position is about 0.05 m. force_n increases there. '
         'A lower target only pushes the fingertips against the table, and it can stop the robot. '
-        'Grasp a thin flat object at this height, with the fingers across its middle, not at one end. '
-        'A force_n of 30 to 40 N at this height is normal. Close the gripper there, and do not lift the hand away '
-        'first. '
+        'Grasp a thin flat object with the fingers across its middle, not at one end. '
+        'Stop lowering the hand when force_n is above 25 N. '
+        'Close the gripper a few mm above this height, not at it, and do not lift the hand away first. '
     )
     stated = instructions(llm(model='test', table_contact_z=0.05))
     assert facts in stated
