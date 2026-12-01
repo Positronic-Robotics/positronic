@@ -243,7 +243,8 @@ class WebXR(pimm.ControlSystem):
     - `/ws`              -> JSON controller stream from client to server. A message with a ``webrtc`` field carries a
                             WebRTC setup message of the video (``positronic.drivers.webrtc``), in both directions.
                             After a message of the page, a message with a ``buzz`` field names the controllers whose
-                            ``buzz`` count grew since the last message of the socket
+                            ``buzz`` count grew since the last message of the socket. It names a controller once, also
+                            when its count grew by more than one
     - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
     - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`
 
