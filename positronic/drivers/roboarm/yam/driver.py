@@ -327,6 +327,9 @@ class _Arm(DriverRun[command.CommandType]):
     _TRAVEL_COST_M_PER_RAD = 0.02
     # The nearest pose of a stream is found by this many follows at most, to keep a tick short
     _STREAM_REACH_FOLLOWS = 8
+    # A search of the postures runs this many LM steps of work in a tick at most (`kinematics.FOLLOW_STEPS`), so that
+    # no tick runs a whole reach or IK
+    _SEARCH_STEPS_PER_TICK = 16
     # A target out of reach is logged at most this often
     _WARN_EVERY_S = 5.0
     # i2rt halts the chain once a joint reads 0.1 rad past its limits (i2rt/robots/motor_chain_robot.py:254).
@@ -373,6 +376,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._turn_checked_at = 0.0  # when the goal of the turn was last solved
         self._turned_from: np.ndarray | None = None  # the joints sent when the turn started
         self._out_of_reach = False  # whether `YamKinematics.reach` last found the followed target out of reach
+        # The search of the postures that runs: for the followed target, or for the goal of the turn
+        self._search: Generator[int, None, np.ndarray | None] | None = None
         self._followed_from: np.ndarray | None = None  # the joints that the last followed step sent
         self.meta_out = meta_out
         self._ee_mass = ee_mass
@@ -499,10 +504,12 @@ class _Arm(DriverRun[command.CommandType]):
             self.command_step_toward(goal, grip, receipt)
             return
         if self._followed_from is None or not np.array_equal(sent, self._followed_from):  # other joints were sent
-            self._followed = self._missing_since = self._turning_to = None
+            self._followed = self._missing_since = self._turning_to = self._search = None
             self._out_of_reach = False
         if self._turning_to is not None:
             self._turning_to = None if np.array_equal(sent, self._turning_to) else self._turn_goal(goal)
+            if self._turning_to is None:
+                self._search = None
         joints = self._followed_joints(goal, sent) if self._turning_to is None else self._turning_to
         self.command_step_toward(joints, grip, receipt)
         self._followed_from = self._sent_joints
@@ -528,30 +535,52 @@ class _Arm(DriverRun[command.CommandType]):
         self, goal: geom.Transform3D, target: geom.Transform3D, sent: np.ndarray, joints: np.ndarray
     ) -> np.ndarray:
         """``joints``, followed toward the arm-base ``target`` of ``goal``, or the IK answer in another posture that the
-        arm turns to."""
+        arm turns to. A followed pose that misses its target for ``_MISS_DWELL_S`` starts a search of the postures."""
         pos, rot = self._kin.miss(target, joints)
         now = self.clock.now()
         if pos <= self._MISS_M and rot <= self._MISS_RAD:
-            self._missing_since, self._out_of_reach = None, False
+            self._missing_since, self._out_of_reach, self._search = None, False, None
             return joints
         if self._missing_since is None:
             self._missing_since = now
-        if now - self._missing_since < self._MISS_DWELL_S:
-            return joints
-        self._missing_since = now
-        nearest = self._kin.reach(target, joints, *self._joint_range, self._STREAM_REACH_FOLLOWS)
+        if self._search is None and now - self._missing_since >= self._MISS_DWELL_S:
+            self._missing_since = now
+            self._search = self._posture_search(goal, target, sent, joints)
+        answer = self._searched()
+        return joints if answer is None else answer
+
+    def _searched(self) -> np.ndarray | None:
+        """Run the search of the postures for ``_SEARCH_STEPS_PER_TICK``, and return its answer if it ends."""
+        spent = 0
+        while self._search is not None and spent < self._SEARCH_STEPS_PER_TICK:
+            try:
+                spent += next(self._search)
+            except StopIteration as done:
+                self._search = None
+                return done.value
+        return None
+
+    def _posture_search(
+        self, goal: geom.Transform3D, target: geom.Transform3D, sent: np.ndarray, joints: np.ndarray
+    ) -> Generator[int, None, np.ndarray | None]:
+        """Find the nearest pose to ``target`` in the posture of the followed ``joints``, and where that misses, the IK
+        answer in another posture. Start a turn to that answer where it costs less, and return it."""
+        joint_range = self._joint_range
+        nearest = yield from self._kin.reach_steps(target, joints, *joint_range, self._STREAM_REACH_FOLLOWS)
         pos, rot = self._kin.miss(target, nearest)
         self._out_of_reach = pos > self._MISS_M or rot > self._MISS_RAD
         if not self._out_of_reach:  # the followed joints lag the target, and catch up
-            return joints
-        answer = self._kin.ik(target, sent, *self._joint_range)
+            return None
+        answer = yield from self._kin.ik_steps(target, sent, *joint_range)
+        now = self.clock.now()
         if answer is not None and self._cost(target, answer, sent) < self._cost(target, nearest, sent):
             logger.warning(
                 f'{goal} is {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° from the nearest pose of this posture; '
                 f'turning the joints to {np.round(answer, 3)}, at most '
                 f'{np.degrees(np.max(np.abs(answer - sent))):.0f}° a joint'
             )
-            self._turning_to, self._turned_from, self._turn_checked_at = answer, sent, now
+            turned_from = cast(np.ndarray, self._sent_joints)
+            self._turning_to, self._turned_from, self._turn_checked_at = answer, turned_from, now
             self._missing_since, self._out_of_reach = None, False
             return answer
         if now - self._warned_at >= self._WARN_EVERY_S:
@@ -559,22 +588,27 @@ class _Arm(DriverRun[command.CommandType]):
                 f'{goal} is out of reach; the arm reaches toward it, {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° off'
             )
             self._warned_at = now
-        return joints
+        return None
 
     def _turn_goal(self, goal: geom.Transform3D) -> np.ndarray:
-        """The joints that a turn to another posture moves to, solved again for ``goal`` every ``_MISS_DWELL_S``: of the
-        IK answer from the joints sent and the nearest pose of the posture the turn started from, the one of least
-        cost."""
+        """The joints that a turn to another posture moves to. A search finds them again for ``goal`` every
+        ``_MISS_DWELL_S``."""
         now = self.clock.now()
-        if now - self._turn_checked_at < self._MISS_DWELL_S:
-            return cast(np.ndarray, self._turning_to)
-        self._turn_checked_at = now
-        target = self._base_pose.inv * goal
-        back = self._kin.reach(
-            target, cast(np.ndarray, self._turned_from), *self._joint_range, self._STREAM_REACH_FOLLOWS
-        )
+        if self._search is None and now - self._turn_checked_at >= self._MISS_DWELL_S:
+            self._turn_checked_at = now
+            self._search = self._goal_search(self._base_pose.inv * goal)
+        solved = self._searched()
+        return cast(np.ndarray, self._turning_to) if solved is None else solved
+
+    def _goal_search(self, target: geom.Transform3D) -> Generator[int, None, np.ndarray]:
+        """Of the IK answer for the arm-base ``target`` from the joints sent and the nearest pose of the posture that
+        the turn started from, the one of least cost."""
         sent = cast(np.ndarray, self._sent_joints)
-        answer = self._kin.ik(target, sent, *self._joint_range)
+        joint_range = self._joint_range
+        back = yield from self._kin.reach_steps(
+            target, cast(np.ndarray, self._turned_from), *joint_range, self._STREAM_REACH_FOLLOWS
+        )
+        answer = yield from self._kin.ik_steps(target, sent, *joint_range)
         if answer is None:  # the IK from the joints part way through the turn can miss the answer the turn goes to
             answer = cast(np.ndarray, self._turning_to)
         return back if self._cost(target, back, sent) <= self._cost(target, answer, sent) else answer

@@ -3,13 +3,15 @@
 The driver solves FK/IK here, so its joint order and control frame must match the YAM sim's.
 """
 
+from collections.abc import Generator
+
 import mujoco as mj
 import numpy as np
 
 from positronic import geom
 from positronic.utils import package_assets_path
 
-from ..ik import qpos_from_site_pose
+from ..ik import run_to_end, site_pose_steps
 from ..models import GRIPPER_SITE, YAM_JOINT_NAMES, YAM_MJCF_PATH
 
 IK_POS_TOL = 1e-3  # meters; FK-verify acceptance for an IK solution after limit clamping
@@ -25,6 +27,10 @@ FOLLOW_MAX_STEP_RAD = 0.05
 # `YamKinematics.reach` stops once a follow turns no joint farther than this, or after REACH_FOLLOWS follows
 REACH_STEP_RAD = 1e-4
 REACH_FOLLOWS = 40
+# `YamKinematics.reach_steps` and `YamKinematics.ik_steps` yield their work in LM steps of `site_pose_steps`. A follow
+# takes about as long as FOLLOW_STEPS of them, and the check of an IK answer about CHECK_STEPS.
+FOLLOW_STEPS = 12
+CHECK_STEPS = 4
 
 
 # TODO(#517): move this MJCF FK/IK beside `drivers/roboarm/kinematics.py`, in its vocabulary, so the MuJoCo sim
@@ -36,6 +42,7 @@ class YamKinematics:
         model_path = package_assets_path(YAM_MJCF_PATH)
         self._model = mj.MjModel.from_xml_path(model_path)
         self._data = mj.MjData(self._model)
+        self._search_data = mj.MjData(self._model)  # the data of `ik_steps`, which keeps its state between its steps
         site = mj.mjtObj.mjOBJ_SITE
         self._site_id = mj.mj_name2id(self._model, site, GRIPPER_SITE)
         self._qpos_ids = np.array([self._model.joint(name).qposadr.item() for name in YAM_JOINT_NAMES])
@@ -122,9 +129,21 @@ class YamKinematics:
     ) -> np.ndarray:
         """``follow`` from ``seed`` repeated until it turns no joint, ``follows`` times at most: the nearest pose to
         ``target`` in the posture of ``seed``, inside ``[lower, upper]``."""
+        return run_to_end(self.reach_steps(target, seed, lower, upper, follows))
+
+    def reach_steps(
+        self,
+        target: geom.Transform3D,
+        seed: np.ndarray,
+        lower: np.ndarray,
+        upper: np.ndarray,
+        follows: int = REACH_FOLLOWS,
+    ) -> Generator[int, None, np.ndarray]:
+        """``reach`` as steps: it yields FOLLOW_STEPS after each follow."""
         q = np.array(seed, dtype=np.float64)
         for _ in range(follows):
             moved = self.follow(target, q, lower, upper)
+            yield FOLLOW_STEPS
             if float(np.max(np.abs(moved - q))) < REACH_STEP_RAD:
                 return moved
             q = moved
@@ -147,13 +166,25 @@ class YamKinematics:
     ) -> np.ndarray | None:
         """Multi-start LM IK: the live posture first, then the reach postures toward the target's azimuth.
         Each start's best answer is wrapped and clamped into ``[lower, upper]``, then FK-verified before acceptance."""
+        return run_to_end(self._ik_steps(target, current_q, lower, upper, self._data))
+
+    def ik_steps(
+        self, target: geom.Transform3D, current_q: np.ndarray, lower: np.ndarray, upper: np.ndarray
+    ) -> Generator[int, None, np.ndarray | None]:
+        """``ik`` as steps, on MuJoCo data of its own, so that other calls can run between its steps. It yields 1
+        after each LM step, and CHECK_STEPS after each answer it refuses. One ``ik_steps`` search runs at a time."""
+        return self._ik_steps(target, current_q, lower, upper, self._search_data)
+
+    def _ik_steps(
+        self, target: geom.Transform3D, current_q: np.ndarray, lower: np.ndarray, upper: np.ndarray, data: mj.MjData
+    ) -> Generator[int, None, np.ndarray | None]:
         for start in (current_q, *self._reach_postures(*target.translation[:2])):
-            self._data.qpos[:] = 0.0
-            self._data.qpos[self._qpos_ids] = start
+            data.qpos[:] = 0.0
+            data.qpos[self._qpos_ids] = start
             # The FK check below accepts or refuses the answer: the solver reports success only below an error of 1e-14.
-            qpos, _, _ = qpos_from_site_pose(
+            qpos, _, _ = yield from site_pose_steps(
                 self._model,
-                self._data,
+                data,
                 self._site_id,
                 self._dof_ids,
                 target.translation,
@@ -170,4 +201,5 @@ class YamKinematics:
             rot_err = min(rot_err, 2 * np.pi - rot_err)
             if np.linalg.norm(reached.translation - target.translation) < IK_POS_TOL and rot_err < IK_ROT_TOL:
                 return q
+            yield CHECK_STEPS
         return None

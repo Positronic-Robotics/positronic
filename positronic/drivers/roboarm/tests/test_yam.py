@@ -11,6 +11,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+import mujoco as mj
 import numpy as np
 import pytest
 
@@ -1136,6 +1137,39 @@ def test_an_arm_left_at_a_target_out_of_reach_comes_to_rest(rig):
     assert np.max(np.abs(held - held[0])) < np.radians(0.1)
 
 
+def test_a_stream_commands_the_arm_each_tick_while_a_slow_computer_searches_the_postures(monkeypatch, caplog):
+    rig = Rig(park_after_idle_s=60.0)
+    rig.ready()
+    start = YamKinematics().fk(RAISED)
+    far = np.array([1.0, 0.0, 0.30])  # out of reach, so the arm searches its postures every `_MISS_DWELL_S`
+    poses = _line(start.translation, far, start.rotation, 1.0) + [geom.Transform3D(far, start.rotation)] * 200
+
+    slow_s = []
+
+    def slow(kinematics: Callable[[Any, Any], None]) -> Callable[[Any, Any], None]:
+        def call(model: Any, data: Any) -> None:
+            rig.clock.advance(2e-4)  # each kinematics call takes 0.2 ms of the clock of the rig
+            slow_s.append(2e-4)
+            kinematics(model, data)
+
+        return call
+
+    monkeypatch.setattr(mj, 'mj_kinematics', slow(mj.mj_kinematics))
+    monkeypatch.setattr(mj, 'mj_fwdPosition', slow(mj.mj_fwdPosition))
+    sent_at, send = [], rig.vendor.command_joint_pos
+
+    def timed_send(joint_pos: np.ndarray) -> None:
+        sent_at.append(rig.clock.now())
+        send(joint_pos)
+
+    monkeypatch.setattr(rig.vendor, 'command_joint_pos', timed_send)
+    _stream_poses(rig, poses)
+    assert 'is out of reach; the arm reaches toward it' in caplog.text, 'no search of the postures ended'
+    assert sum(slow_s) > 0.3, 'the computer was not slow: the search makes other calls'
+    assert np.max(np.diff(sent_at)) < 1.5 / yam._CONTROL_HZ, 'a tick of the stream came late'
+    rig.loop.close()
+
+
 def _streamed_from(rig, joints: np.ndarray, pose: geom.Transform3D, seconds: float) -> np.ndarray:
     """Bring the arm to ``joints``, stream the still ``pose`` for ``seconds``, and return the joints asked for."""
     rig.ready()
@@ -1281,9 +1315,10 @@ def _solver_answers(monkeypatch, posture: np.ndarray, *, success: bool) -> None:
 
     def solve(model, data, *_args, **_kwargs):
         data.qpos[[model.joint(name).qposadr.item() for name in YAM_JOINT_NAMES]] = posture
+        yield 1
         return data.qpos, 0.0, success
 
-    monkeypatch.setattr(yam_kinematics, 'qpos_from_site_pose', solve)
+    monkeypatch.setattr(yam_kinematics, 'site_pose_steps', solve)
 
 
 # Reaching forward and down. At this joint-3 angle, links 2 and 3 are on one line (MJCF joint-4 offset 0.245, 0.06).
