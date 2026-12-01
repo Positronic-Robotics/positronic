@@ -376,8 +376,9 @@ class _Arm(DriverRun[command.CommandType]):
         self._turn_checked_at = 0.0  # when the goal of the turn was last solved
         self._turned_from: np.ndarray | None = None  # the joints sent when the turn started
         self._out_of_reach = False  # whether `YamKinematics.reach` last found the followed target out of reach
-        # The search of the postures that runs: for the followed target, or for the goal of the turn
-        self._search: Generator[int, None, np.ndarray | None] | None = None
+        # The search of the postures that runs, and the arm-base target it searches for: the followed target, or the
+        # goal of the turn
+        self._search: tuple[Generator[int, None, np.ndarray | None], geom.Transform3D] | None = None
         self._followed_from: np.ndarray | None = None  # the joints that the last followed step sent
         self.meta_out = meta_out
         self._ee_mass = ee_mass
@@ -545,20 +546,29 @@ class _Arm(DriverRun[command.CommandType]):
             self._missing_since = now
         if self._search is None and now - self._missing_since >= self._MISS_DWELL_S:
             self._missing_since = now
-            self._search = self._posture_search(goal, target, sent, joints)
-        answer = self._searched()
+            self._search = (self._posture_search(goal, target, sent, joints), target)
+        answer = self._searched(target)
         return joints if answer is None else answer
 
-    def _searched(self) -> np.ndarray | None:
-        """Run the search of the postures for ``_SEARCH_STEPS_PER_TICK``, and return its answer if it ends."""
+    def _searched(self, target: geom.Transform3D) -> np.ndarray | None:
+        """Run the search of the postures for ``_SEARCH_STEPS_PER_TICK``, and return its answer if it ends. A search
+        that the arm-base ``target`` has left is dropped: its answer turns the arm to a pose of a target gone by."""
+        if self._search is not None and not self._same_target(self._search[1], target):
+            self._search = None
         spent = 0
         while self._search is not None and spent < self._SEARCH_STEPS_PER_TICK:
             try:
-                spent += next(self._search)
+                spent += next(self._search[0])
             except StopIteration as done:
                 self._search = None
                 return done.value
         return None
+
+    def _same_target(self, one: geom.Transform3D, other: geom.Transform3D) -> bool:
+        """Whether the arm-base targets ``one`` and ``other`` are the same to within the miss of a followed pose, so
+        that an answer for one of them serves the other."""
+        shift = float(np.linalg.norm(one.translation - other.translation))
+        return shift <= self._MISS_M and (one.rotation.inv * other.rotation).angle <= self._MISS_RAD
 
     def _posture_search(
         self, goal: geom.Transform3D, target: geom.Transform3D, sent: np.ndarray, joints: np.ndarray
@@ -594,10 +604,11 @@ class _Arm(DriverRun[command.CommandType]):
         """The joints that a turn to another posture moves to. A search finds them again for ``goal`` every
         ``_MISS_DWELL_S``."""
         now = self.clock.now()
+        target = self._base_pose.inv * goal
         if self._search is None and now - self._turn_checked_at >= self._MISS_DWELL_S:
             self._turn_checked_at = now
-            self._search = self._goal_search(self._base_pose.inv * goal)
-        solved = self._searched()
+            self._search = (self._goal_search(target), target)
+        solved = self._searched(target)
         return cast(np.ndarray, self._turning_to) if solved is None else solved
 
     def _goal_search(self, target: geom.Transform3D) -> Generator[int, None, np.ndarray]:
