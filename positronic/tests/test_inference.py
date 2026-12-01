@@ -33,7 +33,7 @@ from positronic.drivers.recording import HARNESS_WALL, HARNESS_WORLD
 from positronic.eval import Embodiment, Observation, Task
 from positronic.eval import keys as eval_keys
 from positronic.gui.station import Episode, Outcome, Phase, Verdict
-from positronic.gui.web import EndBody, InstructionBody, StationConsole, Status
+from positronic.gui.web import EndBody, EpisodeInstructionBody, InstructionBody, StationConsole, Status
 from positronic.inference import KeyboardOperator, real, stats, web
 from positronic.policy import Policy
 from positronic.policy.base import Step
@@ -243,7 +243,7 @@ class _MarkingPolicy(Policy):
             if self._camera_key is not None:
                 frames_seen.add(obs[self._camera_key].tobytes())
             if steps >= 5 and (self._camera_key is None or len(frames_seen) >= 5):
-                (self._marks / f'episode-{number}').touch()
+                (self._marks / f'episode-{number}').write_text(obs[keys.TASK])
 
 
 class _ProcessCheckedWriter(LocalDatasetWriter):
@@ -296,9 +296,14 @@ def _wait_for(condition: Callable[[], Any], what: str, timeout: float = 90.0) ->
     raise AssertionError(f'timed out waiting for {what}')
 
 
-def _run_episode(base: str, marks: Path, number: int, verdict: Verdict) -> Episode:
-    httpx.post(f'{base}/episode/start').raise_for_status()
-    _wait_for((marks / f'episode-{number}').exists, f'episode {number} to open')
+def _run_episode(base: str, marks: Path, number: int, verdict: Verdict, update: str | None = None) -> Episode:
+    start = httpx.post(f'{base}/episode/start').raise_for_status()
+    mark = marks / f'episode-{number}'
+    _wait_for(mark.exists, f'episode {number} to open')
+    if update is not None:
+        edit = EpisodeInstructionBody(generation=Status.model_validate(start.json()).run.generation, text=update)
+        httpx.post(f'{base}/episode/instruction', json=edit.model_dump()).raise_for_status()
+        _wait_for(lambda: mark.read_text() == update, 'the policy to observe the live edit')
     httpx.post(f'{base}/episode/end', json=EndBody(verdict=verdict).model_dump(mode='json')).raise_for_status()
 
     def closed() -> Status | None:
@@ -332,9 +337,12 @@ def test_the_web_console_records_each_episode_with_its_instruction_and_verdict(t
         httpx.post(f'{base}/instruction', json=override).raise_for_status()
         last_frame = -1
         for number, verdict in enumerate((Outcome.PASS, Outcome.FAIL), start=1):
-            assert _run_episode(base, marks, number, verdict).outcome is verdict
+            update = 'put down the cube' if number == 1 else None
+            assert _run_episode(base, marks, number, verdict, update).outcome is verdict
             dataset = LocalDataset(output_dir)
             assert len(dataset) == number
+            expected = ['pick up the red cube'] + ([update] if update is not None else [])
+            assert [text for text, _ in dataset[number - 1][eval_keys.INSTRUCTION]] == expected
             camera = dataset[number - 1][keys.WRIST_IMAGE]
             assert isinstance(camera, VideoSignal)
             assert len(camera) >= 5
@@ -371,7 +379,8 @@ def test_the_web_console_records_each_episode_with_its_instruction_and_verdict(t
 
     first, second = (episode.static for episode in LocalDataset(output_dir))
     assert (marks / 'writer-events').read_text().splitlines() == ['open', 'close', 'open', 'close']
-    assert first[keys.TASK] == 'pick up the red cube'
+    assert first[keys.TASK] == 'put down the cube'
+    assert second[keys.TASK] == 'pick up the red cube'
     assert first[eval_keys.INSTRUCTION_OVERRIDDEN] is True
     assert first[eval_keys.TRIAL_INDEX] == 0
     assert first[eval_keys.SUCCESS] is True
