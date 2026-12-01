@@ -864,6 +864,7 @@ class Harness(pimm.ControlSystem):
         if runtime.has_pending:
             delay_ns = min(delay_ns, round(MIN_POLL_PERIOD_SEC * 1e9))
         yield self._yield(delay_ns / 1e9)
+        runtime.hold_pace()
         return runtime.take_completed()
 
     @contextmanager

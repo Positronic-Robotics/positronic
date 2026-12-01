@@ -312,9 +312,9 @@ def test_a_paced_clock_waits_until_the_wall_clock_allows_its_time(executors, mon
     wall = _fake_wall(monkeypatch)
     runtime, now = executors(max_real_time_factor=0.5)
     now[0] = 3_000_000_000
-    assert runtime.wait(timeout_sec=1) == WaitResult(WaitStatus.TIMED_OUT)
-    assert wall == [1_000_000_000]
-    assert runtime.wait(timeout_sec=10) == WaitResult(WaitStatus.CAN_ADVANCE)
+    runtime.hold_pace()
+    assert wall == [6_000_000_000]
+    runtime.hold_pace()
     assert wall == [6_000_000_000]
 
 
@@ -324,7 +324,7 @@ def test_a_paced_clock_under_its_rate_never_waits(executors, monkeypatch):
     for step in range(1, 5):
         wall[0] = step * 1_000_000_000
         now[0] = step * 400_000_000
-        assert runtime.wait(timeout_sec=10) == WaitResult(WaitStatus.CAN_ADVANCE)
+        runtime.hold_pace()
         assert wall == [step * 1_000_000_000]
 
 
@@ -333,10 +333,10 @@ def test_a_paced_clock_runs_ahead_of_its_rate_by_its_credit_and_no_more(executor
     runtime, now = executors(max_real_time_factor=0.5)
     wall[0] = 100_000_000_000
     now[0] = 1_000_000_000
-    assert runtime.wait(timeout_sec=10) == WaitResult(WaitStatus.CAN_ADVANCE)
+    runtime.hold_pace()
     assert wall == [100_000_000_000]
     now[0] = 1_500_000_000
-    assert runtime.wait(timeout_sec=10) == WaitResult(WaitStatus.CAN_ADVANCE)
+    runtime.hold_pace()
     assert wall == [101_000_000_000]
 
 
@@ -351,17 +351,17 @@ def test_a_paced_clock_counts_the_charged_time_of_a_call(executors, monkeypatch)
     answer = runtime.submit(work)
     assert answer.call.result(timeout=1) == 42
     now[0] = 20_000_000
-    assert runtime.wait(timeout_sec=1) == WaitResult(WaitStatus.ANSWERS_READY, (answer,))
-    assert wall == [20_000_000]
-    assert runtime.wait(timeout_sec=1) == WaitResult(WaitStatus.CAN_ADVANCE)
+    runtime.hold_pace()
     assert wall == [40_000_000]
+    assert runtime.wait(timeout_sec=1) == WaitResult(WaitStatus.ANSWERS_READY, (answer,))
 
 
-def test_a_real_rig_ignores_the_cap_on_the_clock_rate(executors, monkeypatch):
+@pytest.mark.parametrize('simulated, factor', [(False, 0.5), (True, None)])
+def test_a_clock_with_no_cap_on_its_rate_never_waits(executors, monkeypatch, simulated, factor):
     wall = _fake_wall(monkeypatch)
-    runtime, now = executors(simulated=False, max_real_time_factor=0.5)
+    runtime, now = executors(simulated=simulated, max_real_time_factor=factor)
     now[0] = 3_000_000_000
-    assert runtime.wait(timeout_sec=10) == WaitResult(WaitStatus.CAN_ADVANCE)
+    runtime.hold_pace()
     assert wall == [0]
 
 

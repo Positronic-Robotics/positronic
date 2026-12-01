@@ -1,6 +1,7 @@
 """Timing contracts for processor execution and simulated chunk playback."""
 
 import gc
+import itertools
 import re
 import threading
 import time
@@ -2486,6 +2487,58 @@ def test_a_sim_episode_runs_no_faster_than_its_cap_on_the_clock_rate_and_records
     else:
         assert static[eval_keys.MAX_REAL_TIME_FACTOR] == factor
         assert elapsed >= 0.3
+
+
+class Ticker(pimm.ControlSystem):
+    """Emit a count once per one-second tick."""
+
+    def __init__(self):
+        self.count = pimm.ControlSystemEmitter[int](self)
+
+    def run(self, should_stop, clock):
+        count = 0
+        while not should_stop.value:
+            self.count.emit(count)
+            count += 1
+            yield pimm.Sleep(1.0)
+
+
+def test_a_capped_sim_paces_each_tick_before_the_policy_steps_at_it(tmp_path):
+    steps: list[tuple[int, float]] = []
+
+    class Record(Policy):
+        def run(self, runtime):
+            yield
+            while True:
+                steps.append((runtime.time_ns, time.monotonic()))
+                yield Step({}, runtime.time_ns + 1_000_000_000)
+
+    with pimm.World(virtual_time=True) as world:
+        ticker = Ticker()
+        embodiment = Embodiment(
+            descriptor='tick-test',
+            observations={POSITION: Observation(ticker.count, None)},
+            commands={},
+            prepare_handlers={},
+            static_meta={},
+            meta_source=None,
+            simulated=True,
+        )
+        harness = Harness(embodiment)
+        wire.wire_embodiment(world, harness, embodiment)
+        caller = world.pair(harness.perform_task)
+        loop = world.start([harness, ticker])
+        answer = caller(Rollout(Task('tick', 3.5, max_real_time_factor=4.0), Record(), None))
+        try:
+            while not answer.done():
+                next(loop)
+            answer.result()
+        finally:
+            world.request_stop()
+            list(loop)
+    assert len(steps) >= 3
+    for (clock_a, wall_a), (clock_b, wall_b) in itertools.pairwise(steps):
+        assert wall_b - wall_a >= 0.9 * (clock_b - clock_a) / 1e9 / 4.0
 
 
 @pytest.mark.parametrize('name', [POSITION, MOTOR])

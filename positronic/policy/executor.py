@@ -269,8 +269,8 @@ class Executor(Runtime):
     simulation, ``charge`` says what a call costs on ``clock``: ``WALL`` calls include queueing and execution
     time, ``SERVER`` calls the server time that they report with ``report_server_time``, and ``NONE`` calls hold
     the simulator until the worker finishes. ``max_real_time_factor`` holds a simulated clock to at most that many
-    seconds per wall second. Submission and result reads belong to the control thread; submitted functions must not
-    mutate episode state.
+    seconds per wall second, in ``hold_pace``. Submission and result reads belong to the control thread; submitted
+    functions must not mutate episode state.
 
     ``max_in_flight`` bounds local calls until their results are read or cancelled calls finish.
     Each ``ExecutionRuntime`` owns an independent limit and workers; every answer participates in
@@ -427,19 +427,21 @@ class Executor(Runtime):
                 return WaitResult(WaitStatus.CAN_ADVANCE)
             now_ns = self.time_ns
             delay_sec = max((answer._delay_sec(now_ns) for answer in self._answers), default=0.0)
-            if self._pace is not None:
-                delay_sec = max(delay_sec, self._pace.delay_sec(now_ns))
             if delay_sec == 0:
                 return WaitResult(WaitStatus.CAN_ADVANCE)
             remaining_sec = (deadline_ns - time.monotonic_ns()) / 1e9
             if remaining_sec <= 0:
                 return WaitResult(WaitStatus.TIMED_OUT)
-            if pending := tuple(answer.call for answer in self._answers if not answer.call.done()):
-                concurrent.futures.wait(
-                    pending, timeout=min(delay_sec, remaining_sec), return_when=concurrent.futures.FIRST_COMPLETED
-                )
-            else:
-                time.sleep(min(delay_sec, remaining_sec))
+            pending = tuple(answer.call for answer in self._answers if not answer.call.done())
+            concurrent.futures.wait(
+                pending, timeout=min(delay_sec, remaining_sec), return_when=concurrent.futures.FIRST_COMPLETED
+            )
+
+    def hold_pace(self) -> None:
+        """Wait in wall time until ``max_real_time_factor`` allows the clock's current time. The caller holds the
+        pace after each advance of the clock and before it acts at the new time."""
+        if self._pace is not None:
+            time.sleep(self._pace.delay_sec(self.time_ns))
 
     def close(self) -> None:
         """Cancel queued calls, drain running calls, and report failures whose results were never read."""
