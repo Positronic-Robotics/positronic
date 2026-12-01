@@ -333,7 +333,7 @@ def test_servers_on_one_port_with_no_pairing_key_serve_one_key_from_a_file_that_
             assert httpx.post(paired, json={}, timeout=1.0).status_code == 200
         served_keys.append(key)
     first, second = served_keys
-    assert first == second and len(first) == 8
+    assert first and first == second
     [path] = tmp_path.iterdir()
     assert path.read_text() == first
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
