@@ -544,17 +544,16 @@ class _Arm(DriverRun[command.CommandType]):
             return joints
         if self._missing_since is None:
             self._missing_since = now
+        if self._search is not None and not self._same_target(self._search[1], target):
+            self._search = None  # its answer turns the arm to a pose of a target gone by
         if self._search is None and now - self._missing_since >= self._MISS_DWELL_S:
             self._missing_since = now
             self._search = (self._posture_search(goal, target, sent, joints), target)
-        answer = self._searched(target)
+        answer = self._searched()
         return joints if answer is None else answer
 
-    def _searched(self, target: geom.Transform3D) -> np.ndarray | None:
-        """Run the search of the postures for ``_SEARCH_STEPS_PER_TICK``, and return its answer if it ends. A search
-        that the arm-base ``target`` has left is dropped: its answer turns the arm to a pose of a target gone by."""
-        if self._search is not None and not self._same_target(self._search[1], target):
-            self._search = None
+    def _searched(self) -> np.ndarray | None:
+        """Run the search of the postures for ``_SEARCH_STEPS_PER_TICK``, and return its answer if it ends."""
         spent = 0
         while self._search is not None and spent < self._SEARCH_STEPS_PER_TICK:
             try:
@@ -602,13 +601,14 @@ class _Arm(DriverRun[command.CommandType]):
 
     def _turn_goal(self, goal: geom.Transform3D) -> np.ndarray:
         """The joints that a turn to another posture moves to. A search finds them again for ``goal`` every
-        ``_MISS_DWELL_S``."""
+        ``_MISS_DWELL_S``. A search that its target leaves runs to its end: its answer is for a newer target than the
+        goal it replaces."""
         now = self.clock.now()
         target = self._base_pose.inv * goal
         if self._search is None and now - self._turn_checked_at >= self._MISS_DWELL_S:
             self._turn_checked_at = now
             self._search = (self._goal_search(target), target)
-        solved = self._searched(target)
+        solved = self._searched()
         return cast(np.ndarray, self._turning_to) if solved is None else solved
 
     def _goal_search(self, target: geom.Transform3D) -> Generator[int, None, np.ndarray]:

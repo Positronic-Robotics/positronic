@@ -1093,6 +1093,18 @@ def test_a_stream_that_outruns_a_search_of_the_postures_turns_the_arm_only_once_
     assert np.linalg.norm(reached.translation - carry[-1].translation) < 0.002
 
 
+def test_a_turn_whose_target_moves_on_fast_finds_its_goal_again_and_reaches_the_target_when_it_stops(rig, caplog):
+    rig.ready()
+    carry = _around_the_base(np.linspace(0.0, -230.0, 800))
+    _stream_poses(rig, carry)
+    while 'turning the joints' not in caplog.text:
+        _stream_poses(rig, [carry[-1]])
+    back = _around_the_base(np.linspace(-230.0, -60.0, 200))[-200:]  # 85°/s, faster than each search of the goal
+    _stream_poses(rig, back + [back[-1]] * 50)
+    reached = YamKinematics().fk(_asked(rig)[-1])
+    assert np.linalg.norm(reached.translation - back[-1].translation) < 0.002, 'the turn kept a goal the target left'
+
+
 def test_a_cartesian_stream_above_the_arm_follows_the_target_with_no_jump_to_another_posture(rig):
     rig.ready()
     kinematics = YamKinematics()
