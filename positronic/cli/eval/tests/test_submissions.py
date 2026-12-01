@@ -40,7 +40,7 @@ from positronic.cli import _internal_main
 from positronic.cli.account import gateway as gateway_module
 from positronic.cli.account.gateway import CommandFailed, Fault
 from positronic.cli.conftest import AT, BASE, ID, KEY, SUBMISSION, USER, WHEN, StubPlatform, refusal
-from positronic.cli.eval.submissions import CatalogView, cancel, catalog, download, list_submissions, status
+from positronic.cli.eval.submissions import LINKS_FILE, CatalogView, cancel, catalog, download, list_submissions, status
 
 PENDING = PendingSubmissionView(id=SUBMISSION, received_at=WHEN, queued_at=WHEN, queue_position=3)
 PARTIAL = ErroredSubmissionView(
@@ -573,16 +573,17 @@ def test_download_puts_the_files_of_each_eval_in_a_directory_of_its_own(platform
 
 def test_download_of_a_named_eval_writes_its_files_into_the_directory(platform, store, run_command, tmp_path):
     _pages(platform, store.entries({'result.json': b'b'}))
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (SEVERAL_EVALS, 200)})
 
     run_command(download, id=ID, output_dir=str(tmp_path), eval='example.part_b')
 
     assert (tmp_path / 'result.json').read_bytes() == b'b'
-    assert routes.SUBMISSIONS_GET not in platform.paths
     assert platform.request_to(routes.SUBMISSIONS_ARTIFACTS).url.params['eval'] == 'example.part_b'
 
 
 def test_download_takes_a_directory_and_an_eval_whose_names_read_as_numbers(platform, store, tmp_path, monkeypatch):
     _pages(platform, store.entries({'result.json': b'{}'}))
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (SEVERAL_EVALS, 200)})
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr('sys.argv', ['positronic', 'eval', 'download', f'--id={ID}', '--output_dir=1', '--eval=1'])
 
@@ -712,3 +713,54 @@ def test_download_of_a_run_that_has_not_finished_reports_the_refusal(platform, s
 
     assert caught.value.fault is Fault.CALLER
     assert store.seen == []
+
+
+WITH_PAGES = FinishedSubmissionView(
+    id=SUBMISSION,
+    evals=[EvalView(status=SubmissionStatus.finished, artifacts=STORED)],
+    replay=ReplayLink(url='https://pages.test/replay/1'),
+    report=ReportLink(url='https://pages.test/report/1', expires_at=WHEN),
+)
+
+
+@pytest.mark.parametrize('eval', [None, 'example.part_b'], ids=['every-eval', 'named-eval'])
+def test_download_lists_the_pages_of_the_run_in_the_links_file(platform, store, run_command, tmp_path, capsys, eval):
+    _pages(platform, store.entries({'result.json': b'{}'}))
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (WITH_PAGES, 200)})
+
+    run_command(download, id=ID, output_dir=str(tmp_path), eval=eval)
+
+    assert (tmp_path / LINKS_FILE).read_text() == (
+        f'# Submission {ID}\n'
+        '\n'
+        '- [Replay](https://pages.test/replay/1)\n'
+        f'- [Report](https://pages.test/report/1) (expires {WHEN.isoformat()})\n'
+    )
+    assert (tmp_path / 'result.json').read_bytes() == b'{}'
+    assert capsys.readouterr().out.splitlines()[0] == f'{tmp_path / LINKS_FILE}: Replay, Report'
+
+
+@pytest.mark.parametrize('view', [ONE_EVAL, PARTIAL], ids=['finished', 'errored'])
+def test_download_writes_no_links_file_for_a_run_without_pages(platform, store, run_command, tmp_path, view):
+    _pages(platform, store.entries({'result.json': b'{}'}))
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (view, 200)})
+
+    run_command(download, id=ID, output_dir=str(tmp_path))
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['result.json']
+
+
+def test_download_replaces_a_link_at_the_name_of_the_links_file(platform, store, run_command, tmp_path):
+    outside = tmp_path / 'outside.md'
+    outside.write_text('kept')
+    root = tmp_path / 'run'
+    root.mkdir()
+    (root / LINKS_FILE).symlink_to(outside)
+    _pages(platform, store.entries({'result.json': b'{}'}))
+    platform.answer_by_route({routes.SUBMISSIONS_GET: (WITH_PAGES, 200)})
+
+    run_command(download, id=ID, output_dir=str(root))
+
+    assert outside.read_text() == 'kept'
+    assert not (root / LINKS_FILE).is_symlink()
+    assert 'https://pages.test/replay/1' in (root / LINKS_FILE).read_text()

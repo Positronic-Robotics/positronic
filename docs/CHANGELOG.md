@@ -29,7 +29,7 @@
 - The OpenPI and Galaxea servers wait `WARMUP_DEADLINE_S` (1800 s) for their model subprocess to start. The OpenPI server waited 300 s, so a start on a slow disk ended the server before the published deadline.
 
 ### Platform client
-- `positronic eval download --id=<hex id> --output_dir=<dir>` downloads each file that a finished run stored, for a simulator run and for a lab rig plan. A submission of several evals puts the files of each eval in a directory of its own, and `--eval` downloads one eval. A second run downloads only the files that are not complete ([usage](../positronic/cli/eval/download.md)). `positronic-platform-client` goes to 0.47.49, and `positronic` goes to 0.4.13
+- `positronic eval download --id=<hex id> --output_dir=<dir>` downloads each file that a finished run stored, for a simulator run and for a lab rig plan. A submission of several evals puts the files of each eval in a directory of its own, and `--eval` downloads one eval. A second run downloads only the files that are not complete. When the platform gives the run a replay page or a report page, the command links them in `<dir>/links.md` ([usage](../positronic/cli/eval/download.md)). `positronic-platform-client` goes to 0.47.49, and `positronic` goes to 0.4.13
 
 ## [0.4.6] - 2026-11-12
 

@@ -17,6 +17,8 @@ from platform_client.responses import (
     ID_FIELD,
     STATUS_FIELD,
     ArtifactEntry,
+    EvalView,
+    FinishedSubmissionView,
     SubmissionListResponse,
     SubmissionListRow,
     SubmissionView,
@@ -137,13 +139,19 @@ def _stream(files: httpx.Client, entry: ArtifactEntry, partial: Path) -> None:
                 out.write(chunk)
 
 
-def _fetch(files: httpx.Client, entry: ArtifactEntry, target: Path) -> None:
-    """Write the file of `entry` to `target`, and refuse a file that is not of the listed size."""
+def _partial_of(target: Path) -> Path:
+    """The path that the file `target` is written at until it is complete, with no file or link at it."""
     target.parent.mkdir(parents=True, exist_ok=True)
     # A file that stops part way stays under this name, so a later run does not take it as complete.
     partial = target.with_name(f'{target.name}.part')
     # A link at this name would take the write out of the directory.
     partial.unlink(missing_ok=True)
+    return partial
+
+
+def _fetch(files: httpx.Client, entry: ArtifactEntry, target: Path) -> None:
+    """Write the file of `entry` to `target`, and refuse a file that is not of the listed size."""
+    partial = _partial_of(target)
     try:
         _stream(files, entry, partial)
     except httpx.TransportError as exc:
@@ -188,17 +196,35 @@ def _download_eval(
     print(f'{directory}: {fetched} downloaded, {kept} already there')
 
 
-def _evals_to_download(
-    client: PlatformClient, run: SubmissionId, eval: EvalRef | None, root: Path
-) -> list[tuple[EvalRef | None, Path]]:
+def _evals_to_download(evals: list[EvalView], eval: EvalRef | None, root: Path) -> list[tuple[EvalRef | None, Path]]:
     """Each eval to download, and its directory. A submission of several evals gives each eval a directory."""
     if eval is not None:
         return [(eval, root)]
-    evals = client.get_submission(run).evals
     if len(evals) == 1:
         return [(None, root)]
     # A submission of several evals names each of them: an absent name places the files at `root`, and is refused.
     return [(entry.eval, _place_under(root, entry.eval or '')) for entry in evals]
+
+
+# The file in the output directory that links the pages of the run.
+LINKS_FILE = 'links.md'
+
+
+def _write_links(view: SubmissionView, root: Path) -> None:
+    """List each page that the platform gives for the run in `root/LINKS_FILE`. A run with no page writes no file."""
+    pages = {'Replay': view.replay, 'Report': view.report} if isinstance(view, FinishedSubmissionView) else {}
+    given = {name: page for name, page in pages.items() if page is not None}
+    if not given:
+        return
+    items = [
+        f'- [{name}]({page.url})' + ('' if page.expires_at is None else f' (expires {page.expires_at.isoformat()})')
+        for name, page in given.items()
+    ]
+    target = root / LINKS_FILE
+    partial = _partial_of(target)
+    partial.write_text('\n'.join([f'# Submission {view.id}', '', *items, '']))
+    partial.replace(target)
+    print(f'{target}: {", ".join(given)}')
 
 
 @cfn.config()
@@ -207,6 +233,7 @@ def download(id: str, output_dir: str, eval: str | None = None, platform_url: st
 
     A submission of several evals puts the files of each eval in `output_dir/<eval>`. `--eval` downloads the
     files of one eval into `output_dir`. A file that is already there with its listed size is not downloaded again.
+    Where the platform gives the run a replay or a report page, `output_dir/links.md` links each of them.
     """
     run = parse_id(id, SubmissionId)
     # The CLI reads a value such as `1` as a number, and a directory or an eval can have that name.
@@ -214,5 +241,7 @@ def download(id: str, output_dir: str, eval: str | None = None, platform_url: st
         named = None if eval is None else EvalRef(str(eval))
     root = Path(str(output_dir)).expanduser().resolve()
     with gateway(platform_url) as client, httpx.Client(timeout=DEFAULT_TIMEOUT_S) as files:
-        for each, directory in _evals_to_download(client, run, named, root):
+        view = client.get_submission(run)
+        _write_links(view, root)
+        for each, directory in _evals_to_download(view.evals, named, root):
             _download_eval(client, files, run, each, directory)
