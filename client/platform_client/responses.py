@@ -73,9 +73,10 @@ class ArtifactRefs(BaseModel):
     `diagnostics` is why a failed run's policy failed. It is absent on a run that succeeded, and on
     a failed run whose record was not written.
 
-    `policy_log` is the text the submitter's own policy container printed, stdout and stderr
-    together, from the attempt that decided the run. It is absent where the container printed
-    nothing.
+    `policy_log` is what the submitter's own policy container printed to stdout and stderr while it
+    served the run. It leaves out lines from a time when the container served a run of another
+    account, and it is absent where the log is empty (docs/submit-a-policy-image.md §What
+    `policy_log` holds).
     """
 
     result: str

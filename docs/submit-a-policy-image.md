@@ -540,7 +540,7 @@ A `finished` submission carries `scores.primary`, the value a leaderboard ranks 
 | link | content | present |
 |---|---|---|
 | `result` | the run id, where its episodes are, and `scores` with `primary`, `episodes` and `unscored` | on a finished run, and on an errored run that wrote its records |
-| `policy_log` | your container's stdout and stderr, from the attempt that decided the run | on the same runs as `result`, when the container printed anything |
+| `policy_log` | your container's stdout and stderr while it served the run | on the same runs as `result`, when it is not empty ([below](#what-policy_log-holds)) |
 | `diagnostics` | why the run failed, and the state of the box | on an errored run whose record was written |
 
 An `errored` run of a private eval (`--org`) can publish the episodes that closed before it failed.
@@ -575,6 +575,14 @@ log cannot:
 - `vram_peak_mib` near 25 means the container never reached the GPU. The failure is in startup,
   before the model loads. Read `policy_log` for the exception.
 - `container_oom_killed: false` with a low `vram_peak_mib` rules out both memory limits at once.
+
+### What `policy_log` holds
+
+`policy_log` is what your container printed to stdout and stderr while it served this run. It
+comes from the last 4 MiB of that output. One container can serve several runs of the same image
+at the same time. Your runs that overlap this one get the same lines. Lines from a time when the
+container served a run of another account are left out, so such a run can get a short log or no
+log.
 
 ### The episodes
 

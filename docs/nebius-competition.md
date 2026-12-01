@@ -612,7 +612,7 @@ and `reason` tell you why it failed.
 | link | content | when it is there |
 |---|---|---|
 | `result` | the run, where its episodes are, and `scores` with `primary`, `episodes` and `unscored` | in all `artifacts` |
-| `policy_log` | the stdout and stderr of your container | when your container printed something |
+| `policy_log` | the stdout and stderr of your container while it served this run | when it is not empty ([What `policy_log` holds](https://github.com/Positronic-Robotics/positronic/blob/main/docs/submit-a-policy-image.md#what-policy_log-holds)) |
 | `diagnostics` | why the run failed, and the state of the machine | on a failed run, when the run wrote it |
 
 `positronic eval download --id=<submission id> --output_dir=<dir>` downloads each file of a run
