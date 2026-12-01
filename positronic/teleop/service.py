@@ -58,7 +58,7 @@ from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_positive
 
 from .clutch import CONTROLLER_AXES, HandFilter, Tracker
-from .contact import ContactSense
+from .contact import ContactChange, ContactSense
 from .protocol import EE_POSE, EE_WRENCH, GRIP, TASK, VIEW_SIZE, HelpFields, SessionParams, camera_names
 
 logger = logging.getLogger(__name__)
@@ -960,8 +960,7 @@ class TeleopService:
         for arm, tracker in self._trackers.items():
             sense = self._contacts.setdefault(arm, ContactSense(force))
             wrench = np.asarray(request[keys.arm_channel(EE_WRENCH, arm)]) if tracker.on else None
-            sense.update(wrench)
-            if sense.contact_started:
+            if sense.update(wrench) is ContactChange.STARTED:
                 self._buzzes[ARM_CONTROLLERS[arm]] += 1
                 self._log(f'{self._arm_name(arm)} contact: the force changed by {sense.change:.1f} N')
 

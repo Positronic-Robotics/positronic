@@ -88,7 +88,7 @@ class _Headset(pimm.ControlSystem):
         self.view = pimm.ControlSystemEmitter(self)
         # The state of the trial, as the JSON values of a `PageState`.
         self.page_state = pimm.ControlSystemEmitter(self)
-        # The controllers that buzz for a contact, as a tuple of hands (`TeleopService.buzzes`)
+        # The count of the buzzes of each controller since the service started (`TeleopService.buzzes`)
         self.buzz = pimm.ControlSystemEmitter(self)
 
     def _log_feeds(self) -> None:
@@ -100,7 +100,7 @@ class _Headset(pimm.ControlSystem):
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
         next_log = clock.now() + self.FEED_LOG_SEC
         last_view, sent_count, page_changed = -math.inf, None, False
-        buzzes = self._service.buzzes()
+        buzzes = None
         while not should_stop.value:
             if clock.now() >= next_log:
                 next_log = clock.now() + self.FEED_LOG_SEC
@@ -124,10 +124,9 @@ class _Headset(pimm.ControlSystem):
             if page_input is not None and TASK_HIDDEN in page_input.data:
                 self._task_hidden = page_input.data[TASK_HIDDEN] is True
             page_changed = page_changed or page_input is not None
-            buzzes_before, buzzes = buzzes, self._service.buzzes()
-            hands = tuple(hand for hand, count in buzzes.items() if count > buzzes_before[hand])
-            if hands:
-                self.buzz.emit(hands)
+            if (counts := self._service.buzzes()) != buzzes:
+                buzzes = counts
+                self.buzz.emit(counts)
             image_count = self._service.shown_image_count()
             now = clock.now()
             changed = image_count != sent_count or page_changed
