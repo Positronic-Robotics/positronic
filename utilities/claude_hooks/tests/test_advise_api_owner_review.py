@@ -115,7 +115,7 @@ def test_a_session_gets_the_edit_advice_once_per_file():
     [
         bash('gh pr create --fill'),
         bash('git push -u origin topic && gh pr create --title x --body-file body.md'),
-        bash('gh  pr ready 12'),
+        bash('gh  pr ready'),
         {hook_payload.TOOL_NAME: advise.MCP_CREATE_PULL_REQUEST, hook_payload.TOOL_INPUT: {}},
     ],
 )
@@ -167,6 +167,43 @@ def test_a_pull_request_after_a_commit_in_the_same_command_says_to_split_it(comm
     text = advise.advice(bash(command))
     assert text is not None
     assert 'two tool calls' in text
+    assert commands == []
+
+
+@pytest.mark.parametrize(
+    'payload',
+    [
+        bash('gh pr create --head feature --fill'),
+        bash('gh pr create -H feature --fill'),
+        {
+            hook_payload.TOOL_NAME: advise.MCP_CREATE_PULL_REQUEST,
+            hook_payload.CWD: str(advise.REPO_ROOT),
+            hook_payload.TOOL_INPUT: {advise.MCP_HEAD: 'feature'},
+        },
+    ],
+)
+def test_a_pull_request_from_a_named_branch_checks_that_branch(payload, check_run):
+    commands = check_run(subprocess.CompletedProcess([], 1, stdout=REPORT, stderr=''))
+    assert advise.advice(payload) is not None
+    assert len(commands) == 1
+    assert ' --head feature' in ' '.join(commands[0])
+
+
+@pytest.mark.parametrize(
+    'command',
+    [
+        'gh pr create -R other/repo --fill',
+        'gh pr create --repo=other/repo --fill',
+        'gh pr create --head fork-owner:feature --fill',
+        'gh pr ready 12',
+        'gh pr ready https://github.com/owner/repo/pull/12',
+    ],
+)
+def test_a_pull_request_that_the_hook_cannot_map_to_a_local_revision_says_so(command, check_run):
+    commands = check_run(subprocess.CompletedProcess([], 1, stdout=REPORT, stderr=''))
+    text = advise.advice(bash(command))
+    assert text is not None
+    assert 'did not give a result' in text
     assert commands == []
 
 

@@ -95,6 +95,14 @@ def call_directory(payload: dict) -> Path:
 
 
 @dataclass(frozen=True)
+class Revision:
+    """The directory of a pull request call, and the revision that the pull request opens."""
+
+    directory: Path
+    head: str = 'HEAD'
+
+
+@dataclass(frozen=True)
 class Unchecked:
     """A call that opens a pull request in a checkout or at a revision that the hook cannot check."""
 
@@ -106,25 +114,58 @@ HEAD_MOVES_FIRST = Unchecked(
     'the command moves HEAD before it opens the pull request, so the hook cannot check that revision. Run the git '
     'command and the pull request command as two tool calls.'
 )
+OTHER_REPOSITORY = Unchecked('the command names a repository, and the hook checks only the local checkout.')
+FORK_HEAD = Unchecked('the head of the pull request is in a fork, and the hook checks only local branches.')
+NAMED_PULL_REQUEST = Unchecked('the command names a pull request, and the hook checks only the current branch.')
+REPOSITORY_FLAGS = ('-R', '--repo')
+HEAD_FLAGS = ('-H', '--head')
+MCP_HEAD = 'head'
 
 
-def pull_request_targets(payload: dict) -> list[Path | Unchecked]:
-    """The directory of each call in the payload that opens a pull request or marks one ready."""
+def flag_value(args: list[str], names: tuple[str, ...]) -> str | None:
+    """The value of the first flag in `args` that has one of `names`: `-H value`, `--head value` or `--head=value`."""
+    for i, arg in enumerate(args):
+        if arg in names:
+            return args[i + 1] if i + 1 < len(args) else None
+        name, _, value = arg.partition('=')
+        if value and name in names:
+            return value
+    return None
+
+
+def head_revision(directory: Path, head: str | None) -> Revision | Unchecked:
+    if head is None:
+        return Revision(directory)
+    return FORK_HEAD if ':' in head else Revision(directory, head)
+
+
+def pull_request_target(call: guard_main_merge.Invocation) -> Revision | Unchecked:
+    """The revision that a `gh pr create` or `gh pr ready` call opens."""
+    if call.dir is None:
+        return UNRESOLVED_DIRECTORY
+    action, args = call.words[1], call.words[2:]
+    if flag_value(args, REPOSITORY_FLAGS) is not None:
+        return OTHER_REPOSITORY
+    if action == 'ready':
+        return NAMED_PULL_REQUEST if any(not arg.startswith('-') for arg in args) else Revision(Path(call.dir))
+    return head_revision(Path(call.dir), flag_value(args, HEAD_FLAGS))
+
+
+def pull_request_targets(payload: dict) -> list[Revision | Unchecked]:
+    """The revision of each call in the payload that opens a pull request or marks one ready."""
     if hook_payload.tool_name(payload) == MCP_CREATE_PULL_REQUEST:
-        return [call_directory(payload)]
+        head = hook_payload.tool_input(payload).get(MCP_HEAD)
+        return [head_revision(call_directory(payload), str(head) if head else None)]
     if hook_payload.tool_name(payload) != 'Bash':
         return []
     calls = guard_main_merge.parse_invocations(hook_payload.command(payload), str(call_directory(payload)))
-    targets: list[Path | Unchecked] = []
+    targets: list[Revision | Unchecked] = []
     head_moves = False
     for call in calls:
         if call.kind == 'git':
             head_moves = head_moves or guard_main_merge.subcommand(call.words)[0] in MOVES_HEAD
         elif call.kind == 'gh' and call.words[:2] in PULL_REQUEST_COMMANDS:
-            if head_moves:
-                targets.append(HEAD_MOVES_FIRST)
-            else:
-                targets.append(UNRESOLVED_DIRECTORY if call.dir is None else Path(call.dir))
+            targets.append(HEAD_MOVES_FIRST if head_moves else pull_request_target(call))
     return targets
 
 
@@ -137,9 +178,9 @@ def advice_marker(payload: dict, path: str) -> Path | None:
     return Path(tempfile.gettempdir()) / f'positronic-api-owner-advised-{key}'
 
 
-def check_report(root: Path) -> str | None:
-    """The advice from a run of the check of `root` on its `HEAD`, or None when the check finds nothing."""
-    command = [sys.executable, '-I', str(root / CHECK_FILE), '--base', BASE, '--head', 'HEAD']
+def check_report(root: Path, head: str) -> str | None:
+    """The advice from a run of the check of `root` on `head`, or None when the check finds nothing."""
+    command = [sys.executable, '-I', str(root / CHECK_FILE), '--base', BASE, '--head', head]
     # The hook only advises, so a check that fails must not block the tool call. The advice tells the agent to run it.
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=CHECK_TIMEOUT_S)
@@ -172,11 +213,11 @@ def edit_advice(payload: dict, target: Path) -> str | None:
     return EDIT_ADVICE.format(path=path, owners=', '.join(config.owners))
 
 
-def pull_request_advice(target: Path | Unchecked) -> str | None:
+def pull_request_advice(target: Revision | Unchecked) -> str | None:
     if isinstance(target, Unchecked):
         return CHECK_FAILED_ADVICE.format(error=target.reason)
-    root = checkout_of(target)
-    return None if root is None else check_report(root)
+    root = checkout_of(target.directory)
+    return None if root is None else check_report(root, target.head)
 
 
 def advice(payload: dict) -> str | None:
