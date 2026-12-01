@@ -594,9 +594,9 @@ client calls it with `list_artifacts`, and `positronic eval download` downloads 
 - Read `result.json` first. Its `episode_locations` lists the addresses of the episodes. Where it
   is absent, its `attempt_location` gives the address.
 - The route's `prefix` filter is read under the submission's own prefix, so one attempt's
-  episodes are `attempts/<n>/episodes/`. A run of a MolmoSpaces or a RoboLab eval writes only
-  `episodes/` under an attempt. A run of another eval can also write `logs/`, the output of the
-  eval itself. `control/` is never listed.
+  episodes are `attempts/<n>/episodes/`. A run of a MolmoSpaces or a RoboLab eval writes
+  `episodes/` and `timing.jsonl` under an attempt. A run of another eval can also write `logs/`,
+  the output of the eval itself. `control/` is never listed.
 - The route pages: pass `after` with the `next` of the page before it. These links expire after
   15 minutes, like the three above.
 - `attempts/<n>/episodes/` is a positronic dataset root. Download the whole tree, and positronic
