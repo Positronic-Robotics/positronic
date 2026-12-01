@@ -208,12 +208,6 @@ def _nullspace_method(jac_joints, delta, regularization_strength):
     return np.linalg.lstsq(hess_approx, joint_delta, rcond=-1)[0]
 
 
-def _site_kinematics(model, data) -> None:
-    """Compute the site poses and the Jacobian inputs of ``data`` from its ``qpos``."""
-    mj.mj_kinematics(model, data)
-    mj.mj_comPos(model, data)
-
-
 T = TypeVar('T')
 
 
@@ -229,6 +223,12 @@ def run_to_end(steps: Generator[Any, None, T]) -> T:
 def qpos_from_site_pose(model, data, site_id, dof_indices, target_pos, target_quat, **options: Any):
     """``site_pose_steps`` run to its end, with ``options`` as its keyword arguments."""
     return run_to_end(site_pose_steps(model, data, site_id, dof_indices, target_pos, target_quat, **options))
+
+
+def _site_kinematics(model, data) -> None:
+    """Compute the site poses and the Jacobian inputs of ``data`` from its ``qpos``."""
+    mj.mj_kinematics(model, data)
+    mj.mj_comPos(model, data)
 
 
 def site_pose_steps(
