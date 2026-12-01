@@ -2,6 +2,7 @@ import collections.abc as cabc
 from typing import Any, ClassVar, Self, final, overload
 
 import numpy as np
+from attr import evolve
 from positronic_model_server import tree
 from positronic_model_server.spec import PAR, SEQ
 
@@ -96,7 +97,7 @@ class Codec:
                 return result
             try:
                 if isinstance(result, Step):
-                    return Step(self.decode(dict(result.commands)), result.resume_at_ns, outputs=result.outputs)
+                    return evolve(result, commands=self.decode(dict(result.commands)))
                 return self.decode(result)
             except PolicyCommandError:
                 raise

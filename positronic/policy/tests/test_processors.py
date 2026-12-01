@@ -2926,7 +2926,7 @@ def test_end_on_field_sends_the_other_commands_and_returns_at_the_next_observati
     try:
         assert run.send({}).commands == {MOTOR: 1}
         clock.advance_to_ns(PERIOD_NS)
-        assert run.send({}) == Step({MOTOR: 2}, PERIOD_NS)
+        assert run.send({}) == Step({MOTOR: 2}, PERIOD_NS, end=PolicyEnd.COMPLETE)
         with pytest.raises(StopIteration) as end:
             run.send({})
         assert end.value.value is PolicyEnd.COMPLETE
@@ -2946,13 +2946,31 @@ def test_end_on_field_preserves_auxiliary_outputs_on_the_final_step(execution):
     next(inner_run)
     run = runtime.start(EndOnField(), inner_run)
     try:
-        assert run.send({}) == Step({MOTOR: 42}, runtime.time_ns, outputs=outputs)
+        assert run.send({}) == Step({MOTOR: 42}, runtime.time_ns, outputs=outputs, end=PolicyEnd.COMPLETE)
         with pytest.raises(StopIteration) as end:
             run.send({})
         assert end.value.value is PolicyEnd.COMPLETE
     finally:
         run.close()
         inner_run.close()
+
+
+def test_final_outputs_and_outcome_pass_through_codec_player_and_periodic(execution):
+    runtime, _ = execution
+    final = Step({}, PERIOD_NS, outputs={'final_error': 0.1}, end=PolicyEnd.GIVE_UP)
+
+    def finish():
+        yield
+        yield final
+
+    inner = finish()
+    next(inner)
+    run = runtime.start(Sequential(Periodic(fps=10), TrajectoryPlayer(), EndCommand()), inner)
+    try:
+        assert run.send({}) == final
+    finally:
+        run.close()
+        inner.close()
 
 
 def test_a_schedule_passes_end_up_as_a_command(execution, monkeypatch):
