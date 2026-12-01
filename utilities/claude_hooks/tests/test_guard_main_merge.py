@@ -562,6 +562,7 @@ def test_an_auto_merge_word_as_a_flag_value_still_gets_the_merge_form(git):
         ('gh pr merge 566 -R someone/other --subject one --subject two', ['--subject two']),
         ('gh pr merge 566 -R someone/other --auto=false && echo done', ['--auto=false']),
         ('gh pr merge 566 -R someone/other --disable-auto=0 -sd', ['--disable-auto=0', '-sd']),
+        ('gh pr merge 566 -R someone/other --subject', ['--subject']),
     ],
 )
 def test_a_merge_with_flags_the_exact_form_cannot_keep_is_told_them_and_no_form(git, cmd, left_out):
