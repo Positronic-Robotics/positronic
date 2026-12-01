@@ -3,6 +3,7 @@ from dataclasses import replace
 from typing import Any
 
 import configuronic as cfn
+import numpy as np
 
 from positronic.eval import Task
 from positronic.eval import keys as eval_keys
@@ -19,6 +20,18 @@ def unset():
 def require_finite_positive(arg: str, value: float | None) -> None:
     if value is not None:
         check_finite_positive(value, f'--eval.{arg}')
+
+
+def load_reference_image(path: str | None) -> np.ndarray | None:
+    """Decode a configured image file once for the trials that use it."""
+    if path is None:
+        return None
+    import cv2
+
+    pixels = cv2.imread(path, cv2.IMREAD_COLOR)
+    if pixels is None:
+        raise ValueError(f'Cannot read reference image: {path}')
+    return cv2.cvtColor(pixels, cv2.COLOR_BGR2RGB)
 
 
 def env_server_address(env_server: str) -> tuple[str, int]:

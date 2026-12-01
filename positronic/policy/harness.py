@@ -34,7 +34,7 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.executor import Executor, WaitStatus
-from positronic.utils import flatten_dict, frozen_view, merge_dicts
+from positronic.utils import check_rgb_frame, flatten_dict, frozen_view, merge_dicts
 
 # Harness wake-up intervals on the world's clock.
 POLL_PERIOD_SEC = 0.1
@@ -503,6 +503,8 @@ class Harness(pimm.ControlSystem):
         # The last instruction this episode recorded, so a sample goes in only when the instruction changes.
         self._recorded_instruction: str | None = None
         self._instruction: str | None = None
+        self._reference_image: np.ndarray | None = None
+        self._recorded_image: np.ndarray | None = None
         self._clock: pimm.Clock | None = None
         self._telemetry = _EpisodeTelemetry()
         self._gc = _GcMeter()
@@ -523,6 +525,7 @@ class Harness(pimm.ControlSystem):
         self.robot_meta_in = pimm.DefaultingReceiver(self, default={})
         self.arm_meta_in = pimm.ReceiverDict(self, names=embodiment.arm_meta_sources)
         self.instruction = pimm.ControlSystemReceiver[str](self)
+        self.reference_image = pimm.ControlSystemReceiver[np.ndarray](self)
         self.done = pimm.DefaultingReceiver[dict](self, default={})
 
     def _yield(self, delay_sec: float = POLL_PERIOD_SEC) -> pimm.Command:
@@ -617,17 +620,26 @@ class Harness(pimm.ControlSystem):
                 self._writer.append(name, value.copy() if isinstance(value, np.ndarray) else value, timestamps)
                 self._recorded_signals.add(name)
 
-    def _record_instruction(self, instruction: str) -> None:
-        """Record the instruction that the policy gets, at the harness's time, when it differs from the last one."""
-        if self._writer is None or instruction == self._recorded_instruction:
+    def _record_instruction(self) -> None:
+        """Record the instruction fields that changed since the preceding policy observation."""
+        if self._writer is None:
+            return
+        changed: dict[str, Any] = {}
+        if self._instruction is not None and self._instruction != self._recorded_instruction:
+            changed[eval_keys.INSTRUCTION] = self._instruction
+        if self._reference_image is not None and self._reference_image is not self._recorded_image:
+            if self._recorded_image is None or not np.array_equal(self._reference_image, self._recorded_image):
+                changed[keys.REFERENCE_IMAGE] = self._reference_image
+            self._recorded_image = self._reference_image
+        if not changed:
             return
         assert self._clock is not None, 'an episode records only inside run'
         emitted = emission_time(self._clock)
         timestamps = pimm.Time(
             **emitted, **{HARNESS_WORLD: emitted[EMITTED_WORLD], HARNESS_WALL: emitted[EMITTED_WALL]}
         )
-        self._append({eval_keys.INSTRUCTION: instruction}, timestamps)
-        self._recorded_instruction = instruction
+        self._append(changed, timestamps)
+        self._recorded_instruction = self._instruction
 
     def _convert_and_record(
         self,
@@ -730,6 +742,14 @@ class Harness(pimm.ControlSystem):
         """
         if (instruction := pimm.value_updated(self.instruction)) is not None:
             self._instruction = instruction
+        if (image := pimm.value_updated(self.reference_image)) is not None:
+            check_rgb_frame(image, keys.REFERENCE_IMAGE)
+            if image.dtype != np.uint8 or 0 in image.shape:
+                raise ValueError('Reference images must be nonempty uint8 RGB arrays')
+            if self._reference_image is not None and image.shape != self._reference_image.shape:
+                raise ValueError('Reference image dimensions must stay fixed within an episode')
+            self._reference_image = image.copy()
+            self._reference_image.flags.writeable = False
         self._sample(step_ms)
         if self._estop is not None:
             return None
@@ -749,7 +769,9 @@ class Harness(pimm.ControlSystem):
             inputs.pop(name, None)
         if self._instruction is not None:
             inputs[keys.TASK] = self._instruction
-            self._record_instruction(self._instruction)
+        if self._reference_image is not None:
+            inputs[keys.REFERENCE_IMAGE] = self._reference_image
+        self._record_instruction()
         inputs[keys.DESCRIPTOR] = self._embodiment.descriptor
         return frozen_view(inputs)
 
@@ -869,6 +891,7 @@ class Harness(pimm.ControlSystem):
             self._estop = None
             self._frame_ns_by_signal.clear()
             self._recorded_instruction = None
+            self._recorded_image = None
             self._record_wait = _RecordWait()
 
     def _rollout(
@@ -1030,6 +1053,8 @@ class Harness(pimm.ControlSystem):
                     finally:
                         self._instruction = None
                         pimm.read_updated(self.instruction)
+                        self._reference_image = None
+                        pimm.read_updated(self.reference_image)
                         self.between_episodes.emit(True)
                         self._telemetry.end(clock.now(), partial=True)
                         if payload is None:

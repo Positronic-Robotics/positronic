@@ -10,6 +10,8 @@ dependency-free ``eval_vocabulary``, and a keys module imports from that package
 
 from eval_vocabulary.episode import TASK as TASK
 
+REFERENCE_IMAGE = 'reference_image'
+
 JOINTS_SUFFIX = '.q'
 JOINT_VEL_SUFFIX = '.dq'
 EE_POSE_SUFFIX = '.ee_pose'

@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+import numpy as np
+
 import pimm
 from positronic.dataset.serializers import Serializer
 from positronic.drivers.roboarm.keys import EE_FRAMES
@@ -121,6 +123,7 @@ class Task:
     meta: dict[str, Any] = field(default_factory=dict)
     # What each model call costs the trial on its clock. Only a sim reads it: a real rig pays the wall time.
     inference_charge: InferenceCharge = InferenceCharge.WALL
+    reference_image: np.ndarray | None = None
 
 
 # rules-allow: stale-doc — a plan is read for what is left, which needs the landed steps marked
@@ -162,3 +165,4 @@ class Eval:
     done: pimm.ControlSystemEmitter | None = None
     # Source of the initial instruction and subsequent updates when the run uses an external source.
     instruction: pimm.ControlSystemEmitter[str] | None = None
+    reference_image: pimm.ControlSystemEmitter[np.ndarray] | None = None

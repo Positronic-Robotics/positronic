@@ -102,13 +102,17 @@ super().__init__(spec.sequence(schedule_spec, codec_spec))
 observation = self.fields.restore(observation)
 ```
 
-Each client input supplies every selected field. The first request contains them all. Subsequent requests carry
+By default each client input supplies every selected field. The first request contains them all. Subsequent requests carry
 the changes, including an explicit `None` to clear a value. All other observation fields travel on every call.
 The server can inspect which fields arrived before restoring them, for example to prepare a changed demo once.
 `ChangesOnly` uses `==` for each field unless its name appears in `comparators`. Here the prompt and demo bytes
 use `==`. The client resolves `'array_equal'` to `np.array_equal` for goal images. The codec keeps references
 to the last included values. Producers must publish a new value when the content changes, for example a fresh
 image array for a new goal.
+
+For a reference image that can arrive after inference starts, declare
+`RetainedFields(['reference_image'], late_fields=['reference_image'])` and use the `array_equal` comparator.
+The model sees the field once the client first supplies it. Later steps retain its latest value.
 Locally constructed codecs can take any equality callable for a field via `ChangesOnly(fields, comparators=...)`.
 
 ## Reusable codec catalog

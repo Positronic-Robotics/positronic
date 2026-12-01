@@ -106,11 +106,19 @@ def test_each_session_restores_complete_observations_from_field_changes(serving)
 
     class RecordingSession(Session):
         def __init__(self):
-            self.fields = RetainedFields(['prompt', 'clip'])
-            super().__init__(spec.sequence(schedule.to_spec(), self.fields.client_spec()))
+            self.fields = RetainedFields(
+                ['prompt', 'clip', obs_keys.REFERENCE_IMAGE], late_fields=[obs_keys.REFERENCE_IMAGE]
+            )
+            super().__init__(
+                spec.sequence(
+                    schedule.to_spec(), self.fields.client_spec(comparators={obs_keys.REFERENCE_IMAGE: 'array_equal'})
+                )
+            )
 
         def infer(self, observation):
-            received.append({k: v for k, v in observation.items() if k in ('prompt', 'clip', 'frame')})
+            received.append({
+                k: v for k, v in observation.items() if k in ('prompt', 'clip', 'frame', obs_keys.REFERENCE_IMAGE)
+            })
             restored.append(self.fields.restore(observation))
 
     class RecordingModel(Model):
@@ -126,18 +134,25 @@ def test_each_session_restores_complete_observations_from_field_changes(serving)
             run = runtime.start(policy)
             try:
                 for frame, (prompt, video) in enumerate(episode):
+                    image = np.full((16, 16, 3), 100 if frame < 4 else 200, np.uint8)
                     run.send({
                         policy_keys.OBS_TIME_NS: frame * 100_000_000,
                         'frame': frame,
                         'prompt': prompt,
                         'clip': video,
+                        **({obs_keys.REFERENCE_IMAGE: image} if frame else {}),
                     })
                     assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
             finally:
                 runtime.close()
                 run.close()
 
-    assert received == [
+    assert [i for i, obs in enumerate(received) if obs_keys.REFERENCE_IMAGE in obs] == [1, 4]
+    assert [
+        None if obs_keys.REFERENCE_IMAGE not in obs else round(float(obs[obs_keys.REFERENCE_IMAGE].mean()))
+        for obs in restored
+    ] == [None, 100, 100, 100, 200, None]
+    assert [{k: v for k, v in obs.items() if k != obs_keys.REFERENCE_IMAGE} for obs in received] == [
         {'frame': 0, 'prompt': 'A', 'clip': clip},
         {'frame': 1},
         {'frame': 2, 'prompt': 'B'},

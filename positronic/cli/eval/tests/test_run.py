@@ -16,6 +16,7 @@ from typing import cast
 from unittest.mock import Mock
 
 import configuronic as cfn
+import cv2
 import numpy as np
 import pos3
 import pytest
@@ -298,6 +299,21 @@ def test_a_local_run_refuses_an_unknown_charge(run_command):
     eval_cfg = cfn.Config(Eval, embodiment=SimpleNamespace(simulated=True), tasks=partial(iter, []))
     with pytest.raises(SystemExit, match='model'):
         run_command(run_module.run, eval=eval_cfg, policy='a policy', inference_charge='model')
+
+
+def test_local_cli_records_the_reference_image_for_each_episode(run_command, tmp_path):
+    image_path = tmp_path / 'goal.png'
+    assert cv2.imwrite(str(image_path), np.full((32, 48, 3), (10, 40, 220), np.uint8))
+    output = tmp_path / 'recording'
+    tasks = [Task('move', timeout_sec=0.1)] * 2
+    ev = cfn.Config(Eval, embodiment=make_embodiment(simulated=True), tasks=partial(iter, tasks))
+    with pos3.mirror(cache_root=str(tmp_path / 'mirror'), show_progress=False):
+        run_command(run_module.run, eval=ev, policy=_IdlePolicy(), reference_image=str(image_path), output_dir=output)
+    episodes = LocalDataset(output)
+    assert len(episodes) == 2
+    for episode in episodes:
+        [(frame, _)] = episode[keys.REFERENCE_IMAGE]
+        np.testing.assert_allclose(frame[0, 0], [220, 40, 10], atol=6)
 
 
 TOY_REACH_EVALS = """

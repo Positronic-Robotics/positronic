@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 import configuronic as cfn
+import numpy as np
 import pos3
 
 import pimm
@@ -47,6 +48,7 @@ class KeyboardOperator(KeyboardControl):
         self._writer = writer
         self._pending: pimm.calls.Answer[dict[str, Any]] | None = None
         self.instruction = pimm.ControlSystemEmitter[str](self)
+        self.reference_image = pimm.ControlSystemEmitter[np.ndarray](self)
         self.perform_task = pimm.calls.ControlSystemCaller[Rollout, dict[str, Any]](self)
         self.done = pimm.ControlSystemEmitter[dict[str, Any]](self)
 
@@ -65,6 +67,8 @@ class KeyboardOperator(KeyboardControl):
                 try:
                     rollout = Rollout(self._next_task(), self._policy, self._writer)
                     self.instruction.emit(rollout.task.instruction)
+                    if rollout.task.reference_image is not None:
+                        self.reference_image.emit(rollout.task.reference_image)
                     self._pending = self.perform_task(rollout)
                 except Exception as e:  # rules-allow: swallowed-error — the operator is who this failure is for
                     logger.error(f'Episode failed to open: {e}')
@@ -131,6 +135,7 @@ def web(
     with telemetry.one_run_id(), pimm.World(process_scope=telemetry.bind_from_env) as world:
         wire.wire_embodiment(world, harness, embodiment, done=console.done)
         world.connect(console.instruction, harness.instruction)
+        world.connect(console.reference_image, harness.reference_image)
         world.connect(console.perform_task, harness.perform_task)
         for name, observation in embodiment.observations.items():
             if name.startswith(keys.IMAGE_PREFIX):

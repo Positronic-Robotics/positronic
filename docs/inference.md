@@ -118,6 +118,13 @@ first text the policy receives and each change. Episode metadata stores the late
 `task`. The harness clears the instruction before answering the rollout. An instruction published between episodes
 is available on the first observation of the next episode.
 
+A local `positronic eval run` accepts `--reference-image=goal.png`. For attended DROID runs, use
+`--next_task.reference_image=goal.png` with `positronic-inference real` or `web`. The driver supplies the
+image at the start of each trial. An eval can also wire its own `reference_image` source. The policy sees
+`reference_image` as a uint8 RGB array from the first image onward. A replacement keeps the same dimensions
+for that episode. Editing the text keeps the latest image. The recording stores the first image and changes
+as a camera-format video signal under the same name.
+
 ## Running on the same machine
 
 Run the model server beside the robot or simulator, then connect with

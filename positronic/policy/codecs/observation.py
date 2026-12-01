@@ -52,15 +52,22 @@ _FIELD_COMPARATORS: dict[str, FieldComparator] = {'eq': operator.eq, 'array_equa
 class ChangesOnly(Codec):
     """Encode the initial values of selected top-level fields, then their changes.
 
-    Every input supplies every selected field. Producers leave published values unchanged. Each field compares
+    Late fields can be absent until their first value. Producers leave published values unchanged. Each field compares
     its last included value with the current one using its comparator (equality by default).
     Other fields and actions pass through.
     """
 
     WIRE_NAME = changes_only.WIRE_NAME
 
-    def __init__(self, fields: Sequence[str], *, comparators: Mapping[str, FieldComparator] | None = None):
+    def __init__(
+        self,
+        fields: Sequence[str],
+        *,
+        comparators: Mapping[str, FieldComparator] | None = None,
+        late_fields: Sequence[str] = (),
+    ):
         names = changes_only.retained_field_names(fields)
+        self._late_fields = changes_only.late_field_names(names, late_fields)
         overrides = comparators or {}
         changes_only.check_comparator_fields(names, overrides)
         self._comparators = {name: overrides.get(name, operator.eq) for name in names}
@@ -84,6 +91,8 @@ class ChangesOnly(Codec):
         encoded = dict(data)
         changes = {}
         for name, compare in self._comparators.items():
+            if name in self._late_fields and name not in data and name not in self._previous:
+                continue
             value = data[name]
             if name in self._previous and compare(self._previous[name], value):
                 del encoded[name]
@@ -108,7 +117,7 @@ class ChangesOnly(Codec):
             if name is None:
                 raise ValueError(f'Comparator for {field!r} has no ChangesOnly wire spec')
             overrides[field] = name
-        return changes_only.changes_only_spec(list(self._comparators), overrides)
+        return changes_only.changes_only_spec(list(self._comparators), overrides, self._late_fields)
 
 
 class PackFields(Codec):

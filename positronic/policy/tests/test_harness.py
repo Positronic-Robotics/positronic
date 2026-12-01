@@ -347,6 +347,8 @@ def _episode_ports(devices: tuple[str, ...] = (), observed: tuple[str, ...] = ()
             receiver._bind(physical_receiver)
             emitters.append(emitter)
         manual, done, observation, instruction = emitters
+        image_source, image_receiver = world.local_pipe()
+        harness.reference_image._bind(image_receiver)
         device_observations = {}
         for name in observed:
             emitter, physical_receiver = world.local_pipe()
@@ -369,6 +371,7 @@ def _episode_ports(devices: tuple[str, ...] = (), observed: tuple[str, ...] = ()
             done=done,
             observation=observation,
             instruction=instruction,
+            reference_image=image_source,
             device_observations=device_observations,
             privileged=privileged_emitters,
             serializer=serializer,
@@ -1208,6 +1211,77 @@ def test_initial_instruction_and_each_update_follow_the_source_and_are_recorded_
         ('open the bottom drawer', 20_000_000),
     ]
     assert episode.static[keys.TASK] == 'open the bottom drawer'
+
+
+def test_reference_image_follows_the_latest_sample_and_resets_at_episode_end(episode_harness, tmp_path):
+    seen = []
+
+    class ReadImage(Policy):
+        def run(self, runtime):
+            obs = yield
+            while True:
+                seen.append((obs.get(keys.TASK), obs.get(keys.REFERENCE_IMAGE)))
+                obs = yield Step({}, runtime.time_ns + 5_000_000)
+
+    h = episode_harness
+    rollout = Rollout(Task('start', None), ReadImage(), LocalDatasetWriter(tmp_path))
+    h.observation.emit(np.array([0]))
+    h.instruction.emit('start')
+    first = h.caller(rollout)
+    next(h.loop)
+    pixels = np.full((32, 48, 3), 40, np.uint8)
+    for step in range(1, 5):
+        h.world.clock.advance_to_ns(step * 5_000_000)
+        if step == 2:
+            h.instruction.emit('turn')
+        else:
+            if step == 4:
+                pixels.fill(200)
+            h.reference_image.emit(pixels)
+        next(h.loop)
+    h.done.emit({eval_keys.SUCCESS: True})
+    next(h.loop)
+    assert first.result()[eval_keys.TERMINATED]
+    second = h.caller(rollout)
+    h.observation.emit(np.array([1]))
+    next(h.loop)
+    h.done.emit({eval_keys.SUCCESS: True})
+    next(h.loop)
+    assert second.result()[eval_keys.TERMINATED]
+
+    assert [(text, None if image is None else int(image[0, 0, 0])) for text, image in seen] == [
+        ('start', None),
+        ('start', 40),
+        ('turn', 40),
+        ('turn', 40),
+        ('turn', 200),
+        (None, None),
+    ]
+    first_episode, second_episode = LocalDataset(tmp_path)
+    frames = first_episode[keys.REFERENCE_IMAGE]
+    assert [(frame.shape, timestamp[HARNESS_WORLD]) for frame, timestamp in frames] == [
+        ((32, 48, 3), 5_000_000),
+        ((32, 48, 3), 20_000_000),
+    ]
+    assert keys.REFERENCE_IMAGE not in second_episode.signals
+
+
+@pytest.mark.parametrize(
+    ('replacement', 'expected_error'),
+    [(np.zeros((16, 32, 3), np.uint8), 'dimensions'), (np.zeros((32, 32, 3), np.float32), 'uint8')],
+)
+def test_reference_image_validation_also_applies_without_recording(episode_harness, replacement, expected_error):
+    h = episode_harness
+    rollout = Rollout(Task('start', None), ReadInstruction(), None)
+    h.observation.emit(np.array([0]))
+    h.reference_image.emit(np.zeros((32, 32, 3), np.uint8))
+    answer = h.caller(rollout)
+    next(h.loop)
+    h.world.clock.advance_to_ns(5_000_000)
+    h.reference_image.emit(replacement)
+    next(h.loop)
+    with pytest.raises(ValueError, match=expected_error):
+        answer.result()
 
 
 def test_a_goal_published_while_the_scene_resets_replaces_the_instruction_from_the_first_observation(episode_harness):

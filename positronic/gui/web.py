@@ -129,6 +129,7 @@ class StationConsole(pimm.ControlSystem):
         self.cameras = pimm.ReceiverDict(self)
         self.perform_task = pimm.calls.ControlSystemCaller[Rollout, dict[str, Any]](self)
         self.instruction = pimm.ControlSystemEmitter[str](self)
+        self.reference_image = pimm.ControlSystemEmitter[np.ndarray](self)
         self.done = pimm.ControlSystemEmitter[dict[str, Any]](self)
         # The open episode's answer.
         self._episode: pimm.calls.Answer[dict[str, Any]] | None = None
@@ -247,6 +248,8 @@ class StationConsole(pimm.ControlSystem):
         async def start() -> Status:
             task = station.start(clock.now())
             self.instruction.emit(task.instruction)
+            if task.reference_image is not None:
+                self.reference_image.emit(task.reference_image)
             submit(task)
             return status()
 

@@ -3,8 +3,10 @@ from functools import partial
 from typing import Any
 
 import configuronic as cfn
+import numpy as np
 
 from positronic.cfg.embodiment import droid
+from positronic.cfg.eval import load_reference_image
 from positronic.cfg.eval.real.tasks import BATTERIES_TASK, SCISSORS_TASK, SPOONS_TASK, TOWELS_TASK, UNIFIED_TASK
 from positronic.cfg.hardware.roboarm import FRANKA_JOINTS_SPREAD, FRANKA_NOMINAL_JOINTS
 from positronic.drivers.roboarm import command
@@ -12,13 +14,20 @@ from positronic.eval import Eval, Task
 from positronic.eval import keys as eval_keys
 
 
-def _droid_trial(instruction: str, timeout: float | None, meta: dict[str, Any] | None = None) -> Task:
+def _droid_trial(
+    instruction: str,
+    timeout: float | None,
+    meta: dict[str, Any] | None = None,
+    *,
+    reference_image: np.ndarray | None = None,
+) -> Task:
     """One droid trial. A person fills the tote before the trial, so the trial asks for no scene."""
     # The arm's own controller homes it. DROID's impedance gains run the home in the software torque loop, and a
     # home after a policy episode then stops on the power limit reflex.
     start_pose = command.sampled_joints(FRANKA_NOMINAL_JOINTS, FRANKA_JOINTS_SPREAD)
     return Task(
         instruction=instruction,
+        reference_image=reference_image,
         timeout_sec=timeout,
         prepare_args={eval_keys.ARM: start_pose, eval_keys.GRIPPER: 0.0},
         meta=meta or {},
@@ -26,10 +35,10 @@ def _droid_trial(instruction: str, timeout: float | None, meta: dict[str, Any] |
 
 
 @cfn.config(instruction=UNIFIED_TASK, timeout=None)
-def attended_trials(instruction: str, timeout: float | None) -> Callable[[], Task]:
+def attended_trials(instruction: str, timeout: float | None, reference_image: str | None = None) -> Callable[[], Task]:
     """The trials an attended droid run gets, one per press. Without a ``timeout`` the operator ends
     the episode."""
-    return partial(_droid_trial, instruction, timeout)
+    return partial(_droid_trial, instruction, timeout, reference_image=load_reference_image(reference_image))
 
 
 def _planned_trials(instruction: str, timeout: float | None, trial_count: int) -> list[Task]:

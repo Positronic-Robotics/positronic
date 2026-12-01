@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import configuronic as cfn
+import numpy as np
 from platform_client.eval_plan import Sample
 from platform_client.responses import SubmissionCreateResponse
 from positronic_evals.evals import EvalDefinition, EvalRef, public_eval
@@ -19,7 +20,7 @@ from positronic_evals.scoring import Scores, Scoring, score
 import pimm
 import positronic.cfg.policy as policy_cfg
 from positronic import telemetry, telemetry_keys, utils, wire
-from positronic.cfg.eval import unset
+from positronic.cfg.eval import load_reference_image, unset
 from positronic.cli.account.gateway import CommandFailed, Fault, refusing_bad_input
 from positronic.cli.eval.plan import file_plan, given, plan_source, read_plan
 from positronic.cli.eval.submit import submit
@@ -99,12 +100,15 @@ class TaskDriver(pimm.ControlSystem):
         self._policy = policy
         self._writer = writer
         self.instruction = pimm.ControlSystemEmitter[str](self)
+        self.reference_image = pimm.ControlSystemEmitter[np.ndarray](self)
         self.perform_task = pimm.calls.ControlSystemCaller[Rollout, dict[str, Any]](self)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         for task in self._tasks():
             rollout = Rollout(task, self._policy, self._writer)
             self.instruction.emit(task.instruction)
+            if task.reference_image is not None:
+                self.reference_image.emit(task.reference_image)
             answer = self.perform_task(rollout)
             while not answer.done():
                 if should_stop.value:
@@ -118,6 +122,7 @@ def run_world(
     driver,
     *,
     instruction: pimm.ControlSystemEmitter[str] | None = None,
+    reference_image: pimm.ControlSystemEmitter[np.ndarray] | None = None,
     privileged: dict[str, pimm.ControlSystemEmitter] | None = None,
     done: pimm.ControlSystemEmitter | None = None,
 ) -> None:
@@ -135,6 +140,10 @@ def run_world(
     ):
         wire.wire_embodiment(world, harness, embodiment, privileged=privileged, done=done)
         world.connect(driver.instruction if instruction is None else instruction, harness.instruction)
+        if reference_image is None:
+            reference_image = getattr(driver, 'reference_image', None)
+        if reference_image is not None:
+            world.connect(reference_image, harness.reference_image)
         world.connect(driver.perform_task, harness.perform_task)
 
         producers = [cs for cs in embodiment.control_systems if cs is not None]
@@ -252,6 +261,7 @@ def main(
                     ev.embodiment,
                     driver,
                     instruction=ev.instruction,
+                    reference_image=ev.reference_image,
                     privileged=ev.privileged if output_path is not None else None,
                     done=ev.done,
                 )
@@ -333,9 +343,11 @@ def _print_score(scoring: Scoring, episodes: list[Path]) -> None:
     print(score_line(scores))
 
 
-def _charged(tasks: Callable[[], Iterable[Task]], charge: InferenceCharge) -> Iterator[Task]:
-    """Every task the source makes, stamped with the run's inference charge."""
-    return (replace(task, inference_charge=charge) for task in tasks())
+def _configured_tasks(
+    tasks: Callable[[], Iterable[Task]], charge: InferenceCharge, image: np.ndarray | None
+) -> Iterator[Task]:
+    for task in tasks():
+        yield replace(task, inference_charge=charge, reference_image=task.reference_image if image is None else image)
 
 
 def _sample(count: int | None, percent: int | None, seed: int | None) -> Sample | None:
@@ -378,6 +390,7 @@ def run(
     sample_seed: int | None = None,
     policy_query: str | None = None,
     min_vram_gb: int | None = None,
+    reference_image: str | None = None,
 ) -> SubmissionCreateResponse | None:
     """Run a selected eval (an embodiment and the tasks to run on it), in one of three places.
 
@@ -385,6 +398,7 @@ def run(
     policy that drives it. A public eval runs the config, the arguments and the trials the platform runs
     under that name, on the installed positronic, and warns when that is not the commit the platform runs.
     With ``--output_dir`` it then prints the score that the platform gives the episodes it recorded.
+    ``--reference-image`` reads an image file and supplies it to the policy in every local trial.
     ``--policy-image`` instead sends the run to the platform, which pulls that image and runs the
     eval of that NAME on the embodiment the eval names — a name the platform offers, not a config,
     since the platform owns the evals it offers. With no ``--eval``, it runs the eval that the
@@ -420,6 +434,7 @@ def run(
     # A switch stated at what every place already does asks for nothing, so it normalises to unstated.
     # Only a switch does: `--alias=False` stays a value, and is refused like `--alias=''`.
     local_only = {
+        '--reference-image': reference_image,
         '--output-dir': output_dir,
         '--inference-charge': None if charge is InferenceCharge.WALL else inference_charge,
         '--timing': timing or None,
@@ -466,7 +481,11 @@ def run(
                 f'--eval={selected!r} names nothing to run: pass an eval config, or the name of a public eval',
                 Fault.USAGE,
             )
-        chosen = replace(chosen, tasks=partial(_charged, chosen.tasks, charge))
+        if reference_image is not None and chosen.reference_image is not None:
+            raise CommandFailed('the eval already supplies its own reference image', Fault.USAGE)
+        with refusing_bad_input():
+            image = load_reference_image(reference_image)
+        chosen = replace(chosen, tasks=partial(_configured_tasks, chosen.tasks, charge, image))
         recorded = main(
             policy=policy,
             evals=[chosen],
