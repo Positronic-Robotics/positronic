@@ -817,12 +817,14 @@ class _Arm(DriverRun[command.CommandType]):
         receipt: CommandReceipt | None,
     ) -> Generator[pimm.Command, None, tuple[dict[str, np.ndarray], MoveStatus] | None]:
         """Ramp to ``reference``, wait until the chain is still, and return the reading and how the pass ended:
-        ARRIVED on ``goal``, or GAVE_UP still and short of it.
+        ARRIVED on ``goal``, or GAVE_UP still and short of it. The ramp starts at the joints sent, which a stream
+        before it brought to rest, so that no command moves the arm back to where it reads.
 
         The chain is still when each joint's position spans at most ``still_position_rad`` over ``still_time_s``.
         The velocity readings are not used: a real chain reports speed spikes at rest. Return None on a stop.
         """
-        start = np.asarray(self.observations()[_JOINT_POS], dtype=np.float64)
+        sent = self._sent_joints
+        start = np.asarray(self.observations()[_JOINT_POS] if sent is None else sent, dtype=np.float64)
         travel_s = max(tuning.min_ramp_s, float(np.max(np.abs(reference - start))) / tuning.max_speed_rad_s)
         timeout_s = travel_s + tuning.settle_timeout_s
         window: deque[tuple[float, np.ndarray, bool]] = deque()  # (elapsed, joints, on goal) since the ramp ended
@@ -860,6 +862,17 @@ class _Arm(DriverRun[command.CommandType]):
         joints = np.stack([q for _, q, _ in window])
         return bool(np.all(np.ptp(joints, axis=0) <= tuning.still_position_rad))
 
+    def _brake_to_rest(self, grip: float) -> Generator[pimm.Command, None, None]:
+        """Bring a stream under the acceleration cap to rest at the joints sent, within the cap. A blocking move after
+        it starts from joints the arm no longer moves away from."""
+        accel = self._stream.max_joint_accel_rad_s2
+        if accel is None or self._sent_joints is None:
+            return
+        while np.any(self._sent_speed != 0.0):
+            self.command_step_toward(cast(np.ndarray, self._sent_joints), grip, accel=accel)
+            self.publish(self.observations(), RobotStatus.BUSY)
+            yield self.limiter.wait()
+
     def _settle_onto(
         self,
         goal: np.ndarray,
@@ -879,6 +892,7 @@ class _Arm(DriverRun[command.CommandType]):
         A ``goal`` past the joint range counts from where the range clips it.
         """
         try:
+            yield from self._brake_to_rest(grip)
             reachable = np.clip(goal, *self._joint_range) if within_joint_limits else goal.copy()
             reference = reachable
             for _ in range(tuning.attempts):

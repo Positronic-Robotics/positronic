@@ -918,7 +918,8 @@ def test_a_blocking_move_is_paced_by_the_distance_it_travels(world, rig, monkeyp
 
 def test_a_blocking_move_never_corrects_past_a_joint_limit(world, rig):
     rig.rest()
-    rig.vendor.bias = np.array([0.0, 0.03, 0.0, 0.0, 0.0, 0.0])
+    # Joint 2 rests 0.03 rad from its goal at best, past the tolerance of 0.02 rad
+    rig.vendor.bias = np.array([0.0, 0.04, 0.0, 0.0, 0.0, 0.0])
     near_the_stop = np.array([0.0, 0.01, 1.0, 0.0, 0.0, 0.0])
     sent = len(rig.vendor.targets)
     answer = _sync_caller(world, rig)(command.JointPosition(near_the_stop))
@@ -1218,6 +1219,45 @@ def test_a_turn_to_another_posture_starts_and_stops_within_the_acceleration_cap_
     changes = np.diff(speeds[turning[0] - 1 : turning[-1] + 2], axis=0)
     assert np.max(np.abs(changes)) <= accel / yam._CONTROL_HZ * (1 + 1e-6)
     rig.loop.close()
+
+
+def test_a_blocking_move_that_interrupts_a_capped_stream_brakes_it_within_the_cap_and_ramps_from_the_joints_sent(
+    world, monkeypatch
+):
+    """A stream at speed brakes to rest within the acceleration cap before the move, and the ramp starts at the joints
+    sent. A ramp from the joints read would send the arm back to where it reads, far faster than any cap allows."""
+    accel = 12.0
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    try:
+        rig.ready()
+        sent, send = [], rig.vendor.command_joint_pos
+
+        def record(joint_pos: np.ndarray) -> None:
+            sent.append((rig.clock.now(), np.array(joint_pos[:6])))
+            send(joint_pos)
+
+        monkeypatch.setattr(rig.vendor, 'command_joint_pos', record)
+        start = YamKinematics().fk(RAISED)
+        there = geom.Transform3D(start.translation + np.array([0.0, 0.40, -0.10]), start.rotation)
+        for _ in range(40):  # the stream runs up to its speed
+            rig.commands.push(command.CartesianPosition(there))
+            rig.tick()
+        streamed = len(sent)
+        answer = _sync_caller(world, rig)(command.JointPosition(RAISED))
+        _until_answered(rig, answer)
+        answer.result()
+        last = dict(sent)  # the last joints sent in each tick
+        times, joints = np.array(list(last)), np.array(list(last.values()))
+        streamed = len(dict(sent[:streamed]))
+        cap = max(yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S, yam.MOVE_SETTLE.max_speed_rad_s)
+        assert np.all(np.abs(np.diff(joints, axis=0)) <= cap * np.diff(times)[:, None] * (1 + 1e-6)), 'a step jumped'
+        speeds = np.diff(joints, axis=0) / np.diff(times)[:, None]
+        assert np.max(np.abs(speeds[streamed - 2])) > 1.0, 'the stream was not at speed when the move came'
+        rest = streamed - 2 + int(np.argmax(np.all(speeds[streamed - 2 :] == 0.0, axis=1)))
+        changes = np.abs(np.diff(speeds[streamed - 2 : rest + 1], axis=0))
+        assert np.all(changes <= accel * np.diff(times)[streamed - 1 : rest + 1, None] * (1 + 1e-6)), 'no brake'
+    finally:
+        rig.loop.close()
 
 
 def test_a_capped_step_is_not_stopped_by_a_joint_a_hair_from_its_target():
