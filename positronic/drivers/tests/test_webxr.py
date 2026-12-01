@@ -4,12 +4,10 @@ import contextlib
 import itertools
 import json
 import logging
-import re
 import socket
 import time
 import types
 from collections.abc import AsyncIterator, Iterator
-from pathlib import Path
 from typing import cast
 
 import aioice.ice
@@ -479,15 +477,6 @@ async def test_the_timing_channel_gives_the_age_of_each_frame_from_its_age_origi
                 frames.cancel()
     sent = [webrtc.FrameSent.model_validate_json(messages.get_nowait()) for _ in range(messages.qsize())]
     assert sent and all(200 <= message.age_ms < 1200 for message in sent)
-
-
-@pytest.mark.parametrize(
-    ('constant', 'model'), [('FRAME_SENT_FIELD', webrtc.FrameSent), ('REPORT_FIELD', webrtc.VideoReport)]
-)
-def test_the_headset_page_names_each_field_of_a_timing_message(constant, model):
-    page = Path(utils.package_assets_path('assets/webxr/webrtc-video.js')).read_text()
-    [fields] = re.findall(rf'const {constant} = \{{([^}}]*)\}};', page)
-    assert set(re.findall(r"'(\w+)'", fields)) == set(model.model_fields)
 
 
 @pytest.mark.asyncio

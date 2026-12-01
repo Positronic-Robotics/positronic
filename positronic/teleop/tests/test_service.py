@@ -2358,6 +2358,45 @@ def test_the_headset_page_gives_no_age_when_a_steady_frame_rate_leaves_the_rtp_o
     assert ages == [None] * 7
 
 
+def _report_of_the_page(stats: list[dict]) -> webrtc.PageReport:
+    """The report that the headset page sends on its timing channel when its connection gives ``stats``."""
+    script = """
+    const { WebRTCVideo } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const stats = JSON.parse(input);
+    const video = { srcObject: null, play: async () => {}, requestVideoFrameCallback() {} };
+    const sent = [];
+    globalThis.RTCRtpReceiver = {};
+    globalThis.RTCPeerConnection = class {
+      addTransceiver() { return {}; }
+      createDataChannel() { return { readyState: 'open', send: (message) => sent.push(message) }; }
+      createOffer() { return new Promise(() => {}); }
+      async getStats() { return stats; }
+      close() {}
+    };
+    const rtc = new WebRTCVideo({ isOpen: true, send() {} }, video);
+    await rtc.timing.report();
+    rtc.close();
+    console.log(JSON.stringify(sent));
+    """
+    [report] = _run_page_module('webrtc-video.js', script, stats)
+    return webrtc.PageReport.model_validate_json(report)
+
+
+@needs_node
+def test_the_service_reads_each_field_of_the_report_that_the_headset_page_sends():
+    stats = [
+        {'type': 'inbound-rtp', 'kind': 'video', 'packetsLost': 2, 'nackCount': 3, 'pliCount': 1, 'codecId': 'c1'},
+        {'type': 'codec', 'id': 'c1', 'mimeType': 'video/H264'},
+        {'type': 'candidate-pair', 'nominated': True, 'state': 'succeeded', 'currentRoundTripTime': 0.012},
+    ]
+    report = _report_of_the_page(stats).report
+    assert (report.frames, report.ages_ms, report.encoder_ages_ms, report.stalls_ms) == (0, [], [], [])
+    assert (report.packets_lost, report.nacks, report.plis, report.codec) == (2, 3, 1, 'video/H264')
+    assert report.rtt_ms == pytest.approx(12.0)
+
+
 def test_the_teleop_command_refuses_a_stale_limit_of_the_headset_above_its_silence_limit():
     # A message that comes later than the silence limit finds control off, so its presses must do nothing
     command_with = command.serve.override(silence_limit=0.1, open_window=False, notice=None)
