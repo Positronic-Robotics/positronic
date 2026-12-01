@@ -12,6 +12,7 @@
 - `python -m positronic.offboard.replay_episode` plays the observations of a recorded episode to a policy server, and prints each command beside the command that the episode recorded. [Replay an episode](../positronic/offboard/README.md#replay-an-episode) tells how to run it on a public DROID episode with three cameras. [Connect your model](connect-your-model.md#test-your-server) tells how to test a server in a simulator and on a recorded episode, and how to expose a server on a public address, with a bearer token and a TLS wire as options
 
 ### Evals
+- The RoboLab YAM env server solves a pose command and a Cartesian delta of each arm to the joints of the arm, at its `gripper` link, with the damped-least-squares IK of `simulator/env_server/dls_ik.py`. A pose with no IK solution holds its arm, with a warning. Before, an arm held on each pose command
 - The `run_metadata_*.yaml` of `positronic eval run` records the version and the git revision of the distribution that defines the `--eval` config, beside those of positronic. For `--eval=@toy_reach.evals.reach` it writes `toy-reach_version` and `git.toy-reach`
 - The public evals `molmo.franka_pick_mini_strict` and `molmo.franka_pick_mini_strict_smoke` run the episodes of `molmo.franka_pick_mini` and `molmo.franka_pick_mini_smoke` under the `strict_v1` success profile. They are for practice on your machine: `positronic eval run --eval=molmo.franka_pick_mini_strict`. `positronic-evals` goes to 0.2.20, and `positronic-platform-client` goes to 0.47.38 and pins it ([#1346](https://github.com/Positronic-Robotics/positronic/pull/1346))
 - A MolmoSpaces eval can set `success_profile='molmo_native_tail_v1'`. The profile takes the verdict of `molmo_native`, and the episode runs 1 s more after a success, so that its video shows the result. The scores equal the `molmo_native` scores ([#1353](https://github.com/Positronic-Robotics/positronic/pull/1353))
@@ -22,6 +23,8 @@
 - A sim trial states what each model call costs on its clock with `inference_charge` (`--inference_charge`): `wall`, the default, `server` or `none`. `server` charges the time that the server reports it computed for the call, without its wait for an inference slot. A call that reports no time costs its wall time. The flag replaces `--charge_inference_time`, and an episode records the choice as `eval.inference_charge` in place of `eval.charge_inference_time`. Under `server`, each `policy.submit` span holds the charged time as `charged_ms`. `RoboarenaPolicy` reads the `server_timing` of an openpi-style answer.
 
 ### Vendors
+- The LeRobot 0.3.3 export gives one frame for an episode of one step. Before, it gave no frame
+- `docker/Dockerfile.training` takes `EXTRAS`, more arguments of `uv sync`. `--build-arg EXTRAS='--extra lerobot_0_3_3 --no-dev'` builds an image with the ACT trainer
 - The OpenPI vendor and `docker/Dockerfile.serve-pi05-droid` fetch the PaliGemma tokenizer from `https://data.phail.ai/assets/paligemma_tokenizer.model`. The file is the same.
 - The OpenPI and Galaxea servers wait `WARMUP_DEADLINE_S` (1800 s) for their model subprocess to start. The OpenPI server waited 300 s, so a start on a slow disk ended the server before the published deadline.
 

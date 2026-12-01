@@ -37,37 +37,36 @@ pos3.register_profile(
 
 
 def _host_ip_candidates() -> Iterator[str]:
-    """The addresses of this host in order of preference, each found only when the one before it does not serve.
-
-    A name lookup can block for half a minute (35 s on a macOS CI runner), so it comes last.
-    """
+    """The IP of the outbound interface, then the IP of the host name and of ``localhost``, each when it resolves."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            # Connecting to a non-routable address sends nothing and reveals the outbound interface IP.
+            # Connecting to a non-routable address reveals the outbound interface IP.
             s.connect(('10.255.255.255', 1))
             outbound = s.getsockname()[0]
-    except OSError:  # A host on a network with no route out has no outbound interface; the name lookups follow.
-        outbound = None
-    if outbound is not None:
+    except OSError:
+        pass
+    else:
         yield outbound
 
     for name in (socket.gethostname(), 'localhost'):
         try:
-            address = socket.gethostbyname(name)
-        except OSError:  # A name that does not resolve gives no candidate; the banner still has the others.
+            ip = socket.gethostbyname(name)
+        except OSError:
             continue
-        yield address
+        yield ip
 
 
 def resolve_host_ip() -> str:
     """Best-effort attempt at finding a non-loopback host IP for banner output."""
-    first: str | None = None
+    # The lookup of a `.local` host name takes 35 s on a macOS CI runner, so it runs only when the outbound
+    # interface gives no IP.
+    candidates: list[str] = []
     for ip in _host_ip_candidates():
         if ip and not ip.startswith('127.') and ip != '0.0.0.0':
             return ip
-        if first is None:
-            first = ip
-    return first if first is not None else '127.0.0.1'
+        candidates.append(ip)
+
+    return candidates[0] if candidates else '127.0.0.1'
 
 
 def interface_ipv4_addresses() -> list[tuple[str, str]]:
