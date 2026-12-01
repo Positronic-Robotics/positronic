@@ -10,7 +10,7 @@ needs a receipt for each pull request it takes (see `merged_along_with`).
 A GitHub MCP call that merges a pull request answers to the same receipt, and one that commits onto
 `main` is refused (`analyze_mcp`).
 
-A merge in another repository is allowed in one exact form (`_repository_of_exact_form_run_alone`): that
+A merge in another repository is allowed in one exact form (`exact_form_repository` in `analyze`): that
 repository keeps its own merge contract. Every other form stays guarded.
 
 Scope: the git-command guards apply only to invocations that operate on THIS repo — same
@@ -1025,29 +1025,78 @@ def _merge_runs_alone(cmd: str) -> bool:
 GH_TOKEN_ASSIGNMENT = 'GH_TOKEN='
 
 
+def _prefix_of_gh_pr_merge(cmd: str) -> list[str] | None:
+    """The words before `pr merge` in the first simple command that runs it, the gh word last; None if none runs it."""
+    try:
+        segments = _raw_segments(_substitutions_as_words(cmd))
+    except ValueError:
+        return None
+    for segment in segments:
+        for index, word in enumerate(segment):
+            if os.path.basename(word) == 'gh' and segment[index + 1 : index + 3] == ['pr', 'merge']:
+                return segment[: index + 1]
+    return None
+
+
 def _runs_gh_directly(cmd: str) -> bool:
     """Whether `gh pr merge` runs as the bare `gh` word, with nothing before it but a `GH_TOKEN=` assignment.
 
     A wrapper (`xargs`, `env`), a path (`/tmp/gh`) or a `PATH=` prefix can run a program other than gh.
     """
-    try:
-        segments = _raw_segments(_substitutions_as_words(cmd))
-    except ValueError:
-        return False
-    for segment in segments:
-        for index, word in enumerate(segment):
-            if os.path.basename(word) == 'gh' and segment[index + 1 : index + 3] == ['pr', 'merge']:
-                return word == 'gh' and all(prefix.startswith(GH_TOKEN_ASSIGNMENT) for prefix in segment[:index])
-    return False
+    prefix = _prefix_of_gh_pr_merge(cmd)
+    return prefix is not None and prefix[-1] == 'gh' and all(w.startswith(GH_TOKEN_ASSIGNMENT) for w in prefix[:-1])
 
 
-def _repository_of_exact_form_run_alone(words: list[str], cmd: str) -> str:
-    """`owner/repo` when `gh <words>` is the exact form run alone in `cmd`; '' otherwise."""
-    if _carries_substitution(cmd) or _carries_expansion(cmd):
+def _push_dest_slug(inv_dir: str | None, rest: list[str], git: GitInfo) -> str:  # noqa: C901
+    """Destination slug of one push invocation, resolved from the repo it runs in.
+
+    The `<repository>` positional (or `--repo=`) may be a URL (slugged directly), a local path
+    (identified by THAT repo's own origin), or a named remote (URL read from the invocation's
+    repo config). A bare push resolves the branch's configured push remote
+    (pushRemote -> remote.pushDefault -> branch.remote -> origin). Empty when unresolvable —
+    callers treat that as guarded.
+    """
+    remote = None
+    want_repo = skip = False
+    for w in rest:
+        if want_repo:
+            remote = w
+            break
+        if skip:
+            skip = False
+            continue
+        if w.startswith('-'):
+            if w.startswith('--repo='):
+                remote = w[len('--repo=') :]
+                break
+            if w == '--repo':
+                want_repo = True
+            elif w in PUSH_ARG_OPTS:
+                skip = True
+            continue
+        remote = w
+        break
+    if remote is None:
+        if inv_dir is None:
+            return ''
+        br = git.branch(inv_dir)
+        remote = (
+            git.config(inv_dir, f'branch.{br}.pushRemote')
+            or git.config(inv_dir, 'remote.pushDefault')
+            or git.config(inv_dir, f'branch.{br}.remote')
+            or 'origin'
+        )
+    if '$' in remote:
         return ''
-    if not (_merge_runs_alone(cmd) and _runs_gh_directly(cmd)):
+    if remote.startswith('file://'):
+        remote = remote[len('file://') :]
+    if remote.startswith(('/', './', '../', '~')):
+        return repo_slug(git.origin_url(_expand(remote)))
+    if '://' in remote or re.match(r'^[^/\s]+@[^/\s]+:', remote):
+        return repo_slug(remote)
+    if inv_dir is None:
         return ''
-    return _repository_of_exact_merge_form(words)
+    return repo_slug(git.remote_url(inv_dir, remote))
 
 
 @dataclass(frozen=True)
@@ -1128,63 +1177,13 @@ def _unreceipted_merge_msg(
     if exact_form_names_guarded or _names_guarded(slug, guarded_slug, canonical):
         return OLD_NAME_MERGE_MSG.format(repo=target or slug, **names)
     merge = _other_repository_merge(number, slug, words)
+    before_gh = (_prefix_of_gh_pr_merge(cmd) or ['gh'])[:-1]
+    left_out = [w for w in before_gh if not w.startswith(GH_TOKEN_ASSIGNMENT)] + merge.left_out
     if merge.auto_merge:
         return OTHER_REPOSITORY_AUTO_MERGE_MSG.format(repo=slug, flag=merge.auto_merge)
-    if merge.left_out:
-        return OTHER_REPOSITORY_FLAGS_MSG.format(repo=slug, flags=', '.join(f'`{w}`' for w in merge.left_out), **names)
+    if left_out:
+        return OTHER_REPOSITORY_FLAGS_MSG.format(repo=slug, flags=', '.join(f'`{w}`' for w in left_out), **names)
     return OTHER_REPOSITORY_MERGE_MSG.format(repo=slug, form=merge.form, **names)
-
-
-def _push_dest_slug(inv_dir: str | None, rest: list[str], git: GitInfo) -> str:  # noqa: C901
-    """Destination slug of one push invocation, resolved from the repo it runs in.
-
-    The `<repository>` positional (or `--repo=`) may be a URL (slugged directly), a local path
-    (identified by THAT repo's own origin), or a named remote (URL read from the invocation's
-    repo config). A bare push resolves the branch's configured push remote
-    (pushRemote -> remote.pushDefault -> branch.remote -> origin). Empty when unresolvable —
-    callers treat that as guarded.
-    """
-    remote = None
-    want_repo = skip = False
-    for w in rest:
-        if want_repo:
-            remote = w
-            break
-        if skip:
-            skip = False
-            continue
-        if w.startswith('-'):
-            if w.startswith('--repo='):
-                remote = w[len('--repo=') :]
-                break
-            if w == '--repo':
-                want_repo = True
-            elif w in PUSH_ARG_OPTS:
-                skip = True
-            continue
-        remote = w
-        break
-    if remote is None:
-        if inv_dir is None:
-            return ''
-        br = git.branch(inv_dir)
-        remote = (
-            git.config(inv_dir, f'branch.{br}.pushRemote')
-            or git.config(inv_dir, 'remote.pushDefault')
-            or git.config(inv_dir, f'branch.{br}.remote')
-            or 'origin'
-        )
-    if '$' in remote:
-        return ''
-    if remote.startswith('file://'):
-        remote = remote[len('file://') :]
-    if remote.startswith(('/', './', '../', '~')):
-        return repo_slug(git.origin_url(_expand(remote)))
-    if '://' in remote or re.match(r'^[^/\s]+@[^/\s]+:', remote):
-        return repo_slug(remote)
-    if inv_dir is None:
-        return ''
-    return repo_slug(git.remote_url(inv_dir, remote))
 
 
 def analyze(  # noqa: C901
@@ -1252,9 +1251,11 @@ def analyze(  # noqa: C901
 
         Any substitution, expansion or `GH_REPO` can still select the guarded repository, so each one gives ''.
         """
-        if gh_repo_env or sets_gh_repo(cmd):
+        if gh_repo_env or sets_gh_repo(cmd) or _carries_substitution(cmd) or _carries_expansion(cmd):
             return ''
-        return _repository_of_exact_form_run_alone(words, cmd)
+        if not (_merge_runs_alone(cmd) and _runs_gh_directly(cmd)):
+            return ''
+        return _repository_of_exact_merge_form(words)
 
     def is_another_repository(repo: str) -> bool:
         """Whether GitHub names `repo` a repository other than `guarded_slug`.
