@@ -20,11 +20,13 @@ from platform_client.responses import (
     ArtifactRefs,
     BlockedSubmissionView,
     CancelResponse,
+    EndpointOutcome,
     EpisodeCounts,
     ErroredSubmissionView,
     EvalView,
     FinishedSubmissionView,
     PendingSubmissionView,
+    PlanOutcome,
     ReplayLink,
     ReportLink,
     Scores,
@@ -39,7 +41,7 @@ from pydantic import TypeAdapter
 from positronic.cli import _internal_main
 from positronic.cli.account import gateway as gateway_module
 from positronic.cli.account.gateway import CommandFailed, Fault
-from positronic.cli.conftest import AT, BASE, ID, KEY, SUBMISSION, USER, WHEN, StubPlatform, refusal
+from positronic.cli.conftest import BASE, ID, KEY, SUBMISSION, USER, WHEN, StubPlatform, refusal
 from positronic.cli.eval.submissions import LINKS_FILE, CatalogView, cancel, catalog, download, list_submissions, status
 
 PENDING = PendingSubmissionView(id=SUBMISSION, received_at=WHEN, queued_at=WHEN, queue_position=3)
@@ -147,8 +149,31 @@ def test_status_prints_the_replay_and_the_report_of_a_finished_run(platform, run
     run_command(status, id=ID)
 
     out = capsys.readouterr().out.splitlines()
-    assert f"  replay: {{'url': '{replay}', 'expires_at': '{AT}'}}" in out
-    assert f"  report: {{'url': '{report}', 'expires_at': '{AT}'}}" in out
+    assert out[-2:] == [f'  Report: {report}', f'  Replay: {replay}']
+    assert [line for line in out if line.startswith(('  replay:', '  report:', '  outcome:'))] == []
+
+
+def test_status_prints_the_items_each_policy_succeeded_on_of_the_items_total(platform, run_command, capsys):
+    platform.answer(
+        FinishedSubmissionView(
+            id=SUBMISSION,
+            evals=[EvalView(status=SubmissionStatus.finished, artifacts=ArtifactRefs(result='s3://b/episodes/'))],
+            outcome=PlanOutcome(
+                endpoints=[
+                    EndpointOutcome(endpoint='carry', kept=1, judged=1, succeeded=0, items_succeeded=7, items_total=8),
+                    EndpointOutcome(endpoint='pick', kept=2, judged=2, succeeded=1),
+                ]
+            ),
+        )
+    )
+
+    run_command(status, id=ID)
+
+    out = capsys.readouterr().out.splitlines()
+    assert out[-2:] == [
+        '  carry: 7 of 8 items succeeded, 0 of 1 judged episodes succeeded, 1 episodes kept',
+        '  pick: 1 of 2 judged episodes succeeded, 2 episodes kept',
+    ]
 
 
 def test_list_prints_one_labelled_line_per_run(platform, run_command, capsys):

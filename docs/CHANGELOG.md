@@ -30,6 +30,7 @@
 
 ### Platform client
 - `positronic eval download --id=<hex id> --output_dir=<dir>` downloads each file that a finished run stored, for a simulator run and for a lab rig plan. A submission of several evals puts the files of each eval in a directory of its own, and `--eval` downloads one eval. A second run downloads only the files that are not complete. When the platform gives the run a replay page or a report page, the command links them in `<dir>/links.md` ([usage](../positronic/cli/eval/download.md)). `positronic-platform-client` goes to 0.47.49, and `positronic` goes to 0.4.13
+- An `EndpointOutcome` of a rig plan carries `items_succeeded` and `items_total`, the items that the kept episodes succeeded on, of all the items that their tasks give. Both are absent where no kept episode has an item count, and an answer without them parses as before. `positronic eval status` prints the outcome of each endpoint, the report and the replay as plain lines: `Report: <url>` in place of a dict. `positronic-platform-client` goes to 0.47.50
 
 ## [0.4.6] - 2026-11-12
 
