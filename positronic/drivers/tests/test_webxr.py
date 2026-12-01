@@ -266,14 +266,14 @@ def test_the_controller_stream_emits_a_sample_in_which_no_controller_is_tracked(
     assert buttons.emitted[1][1] == {webxr.LEFT: None, webxr.RIGHT: None}
 
 
-def test_the_socket_sends_each_new_buzz_once_after_a_message_of_the_page_and_no_buzz_from_before_it(world):
+def test_the_socket_sends_the_hands_whose_buzz_count_grew_after_a_message_of_the_page_and_no_buzz_from_before_it(world):
     served = WebXR(port=0, use_https=False)
     served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
     served.buttons._bind(RecordingEmitter(), clock=world.clock)
-    buzz = ManualCommandReceiver[tuple[str, ...]]()
+    buzz = ManualCommandReceiver[dict[str, int]]()
     served.buzz._bind(buzz)
     controller = json.dumps(webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: RELEASED}))
-    buzz.push((webxr.LEFT,))
+    buzz.push({webxr.LEFT: 3, webxr.RIGHT: 1})
     with (
         _served_webxr(webxr=served) as base,
         ws_client.connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH) as ws,
@@ -281,7 +281,10 @@ def test_the_socket_sends_each_new_buzz_once_after_a_message_of_the_page_and_no_
         ws.send(controller)
         with pytest.raises(TimeoutError):
             ws.recv(timeout=0.3)
-        buzz.push((webxr.LEFT, webxr.RIGHT))
+        buzz.push({webxr.LEFT: 4, webxr.RIGHT: 1})
+        buzz.push({webxr.LEFT: 5, webxr.RIGHT: 2})
+        ws.send(controller)
+        assert json.loads(ws.recv(timeout=5)) == {webxr.BUZZ_FIELD: [webxr.LEFT]}
         ws.send(controller)
         assert json.loads(ws.recv(timeout=5)) == {webxr.BUZZ_FIELD: [webxr.LEFT, webxr.RIGHT]}
         ws.send(controller)

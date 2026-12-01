@@ -40,6 +40,7 @@ from positronic_wire import registry, wire
 from positronic_wire.websocket import WebsocketUnixClientWire
 from positronic_wire.wire import SESSION_PATH, HostPortAddress, UnixSocketAddress
 from websockets.http11 import Request, Response
+from websockets.sync import client as ws_client
 from websockets.sync.client import unix_connect
 from websockets.sync.server import ServerConnection, serve
 
@@ -1027,6 +1028,8 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(cameras=[protocol.TASK])
     with pytest.raises(ValueError, match='must not be a field of a frame request'):
         session_query(arms='BIMANUAL', cameras=[keys.arm_channel(protocol.GRIP, keys.LEFT_ARM)])
+    with pytest.raises(ValueError, match='must not be a field of a frame request'):
+        session_query(cameras=[protocol.EE_WRENCH])
     with pytest.raises(ValueError, match='jpeg_quality must be an integer between 0 and 100'):
         session_query(jpeg_quality=90.5)
     with pytest.raises(ValueError, match='video_bitrate must be a positive integer'):
@@ -1116,13 +1119,15 @@ def test_the_client_stack_sends_the_wrench_of_each_arm_only_with_a_contact_force
     assert all(wrench in json.dumps(TeleopModel.client_stack(settings, wrench=True)) for wrench in wrenches)
 
 
-def test_the_headset_bridge_emits_the_hands_of_each_new_buzz_of_the_service(socket_path, monkeypatch):
+def test_the_headset_bridge_emits_the_buzz_counts_of_the_service_at_the_start_and_at_each_change(
+    socket_path, monkeypatch
+):
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, contact_force=10.0)
     counts = [{webxr.LEFT: 2, webxr.RIGHT: 5}]
     monkeypatch.setattr(service, 'buzzes', lambda: counts[0])
     monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
     bridge = command._Headset(service)
-    buzzes = RecordingEmitter[tuple[str, ...]]()
+    buzzes = RecordingEmitter[dict[str, int]]()
     bridge.buzz._bind(buzzes, clock=SystemClock())
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
     bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
@@ -1135,7 +1140,55 @@ def test_the_headset_bridge_emits_the_hands_of_each_new_buzz_of_the_service(sock
     next(loop)
     counts[0] = {webxr.LEFT: 3, webxr.RIGHT: 7}
     next(loop)
-    assert [hands for _, hands in buzzes.emitted] == [(webxr.RIGHT,), (webxr.LEFT, webxr.RIGHT)]
+    assert [counts for _, counts in buzzes.emitted] == [
+        {webxr.LEFT: 2, webxr.RIGHT: 5},
+        {webxr.LEFT: 2, webxr.RIGHT: 6},
+        {webxr.LEFT: 3, webxr.RIGHT: 7},
+    ]
+
+
+def test_a_contact_of_each_arm_between_two_messages_of_the_page_buzzes_both_controllers(socket_path, monkeypatch):
+    """The bridge sees a contact of the left arm and then one of the right arm before the next message of the page. The
+    signal from the bridge to the WebXR driver keeps only its last value, and the page still gets both hands."""
+    service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, contact_force=10.0)
+    counts = [{webxr.LEFT: 0, webxr.RIGHT: 0}]
+    monkeypatch.setattr(service, 'buzzes', lambda: counts[0])
+    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
+    bridge = command._Headset(service)
+    port = free_port()
+    served = WebXR(port, use_https=False)
+    with pimm.World() as world:
+        emitter, receiver = world.local_pipe()
+        bridge.buzz._bind(emitter, clock=SystemClock())
+        served.buzz._bind(receiver)
+        bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
+        bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
+        for receiver_of_bridge in (bridge.controller_positions, bridge.buttons, bridge.page_input):
+            receiver_of_bridge._bind(ManualCommandReceiver())
+        served.controller_positions._bind(RecordingEmitter(), clock=SystemClock())
+        served.buttons._bind(RecordingEmitter(), clock=SystemClock())
+        loop = bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock())
+        next(loop)
+        stop = types.SimpleNamespace(value=False)
+        server = served.run(cast(pimm.SignalReceiver, stop), cast(pimm.Clock, None))
+        next(server)
+        try:
+            page = f'http://127.0.0.1:{port}'
+            _until_served(page + STATE_PATH)
+            pose = webxr.controller_message({webxr.RIGHT: geom.Transform3D()}, {webxr.RIGHT: _buttons()})
+            with ws_client.connect(page.replace('http', 'ws') + webxr.CONTROLLER_PATH) as ws:
+                ws.send(json.dumps(pose))
+                with pytest.raises(TimeoutError):
+                    ws.recv(timeout=0.3)
+                counts[0] = {webxr.LEFT: 1, webxr.RIGHT: 0}
+                next(loop)
+                counts[0] = {webxr.LEFT: 1, webxr.RIGHT: 1}
+                next(loop)
+                ws.send(json.dumps(pose))
+                assert json.loads(ws.recv(timeout=5)) == {webxr.BUZZ_FIELD: [webxr.LEFT, webxr.RIGHT]}
+        finally:
+            stop.value = True
+            list(server)
 
 
 @pytest.mark.parametrize(
