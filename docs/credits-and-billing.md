@@ -7,7 +7,7 @@ Credits pay for a private evaluation: a plan that you file with us for an organi
 - A public competition run (`nebius_competition`). It counts against a daily quota.
 - A plan of an organization on invoice terms (`packaged`).
 
-The rest of this guide is about private evaluations that credits pay for. The
+Only a private evaluation that credits pay for gets a hold and a charge. The
 [pricing page](https://console.positronic.ro/pricing) shows the current rates and the price of one
 credit.
 
