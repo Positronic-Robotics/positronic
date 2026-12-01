@@ -43,8 +43,9 @@ its wire and that wire's address, as the [client README](../../../client/README.
 `eval status --id=<hex id>` reads a filed plan back. A finished plan carries `artifacts.result`, the
 prefix that its episodes landed under. It also carries `outcome`, the kept, judged and successful
 episodes per endpoint, and `replay`, a page that plays the episodes back once the platform has built it.
-To download the episodes, call `PlatformClient.list_artifacts` as the account that filed the plan:
-it gives a signed URL for each file. An episode is every file under its prefix.
+To download the episodes, run `eval download --id=<hex id> --output_dir=<dir>` as the account that filed the plan,
+or as a member of the organization it was filed for
+([usage](../eval/download.md)). An episode is every file under its prefix.
 
 An eval names the embodiment it runs on — a task suite belongs to a simulator or to one real robot,
 never to both — so the eval is the whole of the choice. The platform owns the list. Read the names

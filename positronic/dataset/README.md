@@ -257,7 +257,7 @@ Aborting: `abort()` stops recording, asks each underlying `Signal` writer to abo
 - Purpose: store system-generated, immutable information separate from user static items.
 - Storage: sidecar JSON file `meta.json` inside the `Episode` directory.
 - Accessor: `Episode.meta` (read-only dict). Not included in `Episode.keys` and not accessible via `__getitem__`.
-- Written: immediately on `EpisodeWriter` creation (side-effect of constructing the writer).
+- Written: when the `EpisodeWriter` closes.
 - Contents (concise schema):
   - `schema_version: int` – manifest version (starts at 1).
   - `uid: str` – episode identity (uuid4 hex), stamped at recording time; episodes lacking one derive a stable `ts-<created_ts_ns>` uid from their recording timestamp. Stable across views, copies, and exports; position in a dataset is access, the uid is reference.

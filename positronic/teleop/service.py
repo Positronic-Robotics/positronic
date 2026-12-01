@@ -1,7 +1,7 @@
 """The teleop service: the headset on one side, one teleop session of a ``RemotePolicy`` on the other.
 
 ``positronic teleop`` runs it beside a run whose policy dials its socket. It is a model server: the preparation of a
-session waits for Ready, and each frame request gets the next target of the teleoperator. Each session declares stock
+session waits for Ready, and each frame request gets targets for the arms under control. Each session declares stock
 components only in its client stack. The service keeps the trial state and the clutch, so the input of the
 teleoperator stays in this process. The headset page shows the camera images of the run and the state of the trial.
 The teleoperator uses the buttons of the right controller. In a bimanual session, the left controller drives the left
@@ -51,14 +51,7 @@ from positronic.policy.codecs import (
 from positronic.policy.codecs.image import image_observation
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.keys import END
-from positronic.policy.processors import (
-    ConstantDuration,
-    EndOnField,
-    InferenceSchedule,
-    RequestTiming,
-    TrajectoryMerge,
-    TrajectoryPlayer,
-)
+from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_positive
 
@@ -378,10 +371,6 @@ class TeleopService:
         # The camera that the teleoperator chose on the headset page. It holds over trials, and goes before the camera
         # of the session while the run sends it.
         self._chosen_camera: str | None = None
-        # The target pose and grip of each arm that each frame sends while control of the arm is off: the last target,
-        # or at first the state of the arm. So every command signal starts at the start of the episode, and the robot
-        # stays still.
-        self._hold: dict[str | None, tuple[geom.Transform3D, float]] = {}
         # The frames that the service answered in this trial.
         self._frames = 0
         # The element that ended the trial. Each later frame request gets it again, because the client can drop it
@@ -532,7 +521,7 @@ class TeleopService:
         self._set_phase(Phase.IDLE, cause)
         self._events, self._connection_lost = [], set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
-        self._headset_camera, self._hold, self._frames, self._resumable_until = None, {}, 0, None
+        self._headset_camera, self._frames, self._resumable_until = None, 0, None
         self._end, self._heads_up_until = None, None
 
     def _forget_what_expired(self) -> None:
@@ -883,33 +872,26 @@ class TeleopService:
                 raise ValueError(f'a frame request came in the {self._phase} phase')
             self._task = str(request[TASK])
             assert self._trackers, 'a running trial has the clutches of its Ready'
-            robot = {arm: self._arm_state(request, arm) for arm in self._trackers}
-            if not self._hold:
-                self._hold = dict(robot)
+            robot_poses = {
+                arm: geom.Transform3D.from_vector(np.asarray(request[keys.arm_channel(EE_POSE, arm)]), QUAT)
+                for arm in self._trackers
+            }
             sample = self._newest_sample()
             events, self._events = self._events, []
-            element = self._apply(sample, events, {arm: pose for arm, (pose, _) in robot.items()})
+            element = self._apply(sample, events, robot_poses)
             self._frames += 1
             return element
 
-    @staticmethod
-    def _arm_state(request: Mapping[str, Any], arm: str | None) -> tuple[geom.Transform3D, float]:
-        """The pose and the grip of ``arm`` in a frame request."""
-        pose = np.asarray(request[keys.arm_channel(EE_POSE, arm)], dtype=float)
-        grip = np.asarray(request[keys.arm_channel(GRIP, arm)], dtype=float).reshape(-1)[0]
-        return geom.Transform3D.from_vector(pose, QUAT), float(grip)
-
     def _end_trial(self, end: PolicyEnd, cause: str) -> dict[str, Any]:
         """End the trial with ``end``, and return the element that ends it. Hold the lock."""
-        self._end = {**self._hold_element(), END: end.value}
+        self._end = {END: end.value}
         self._set_phase(Phase.ENDED, cause)
         return self._end
 
     def _drive_arm(
         self, arm: str | None, sample: _Sample | None, events: Sequence[tuple[str, Event]], robot_pose: geom.Transform3D
-    ) -> None:
-        """Apply the clutch presses of the controller of ``arm`` in ``events``, and move the hold target of ``arm`` to
-        the hand. With no ``sample`` within the silence limit, control goes off. Hold the lock."""
+    ) -> np.ndarray | None:
+        """Apply clutch presses and return a target only while the controller drives the arm. Hold the lock."""
         tracker, controller = self._trackers[arm], ARM_CONTROLLERS[arm]
         name, clutch = self._arm_name(arm), self.CLUTCH_BUTTONS[controller]
         pose = None if sample is None else sample.poses.get(controller)
@@ -935,7 +917,8 @@ class TeleopService:
             else:
                 self._log(f'{name} off: the headset does not track the controller')
         if tracker.on and target is not None:
-            self._hold[arm] = target, 0.0 if buttons is None else ButtonMap.grip(buttons.values)
+            return np.append(target.as_vector(QUAT), 0.0 if buttons is None else ButtonMap.grip(buttons.values))
+        return None
 
     def _apply(
         self,
@@ -951,17 +934,12 @@ class TeleopService:
                     return self._end_trial(PolicyEnd.COMPLETE, 'hold B: Complete')
                 case Event.GIVE_UP:
                     return self._end_trial(PolicyEnd.GIVE_UP, 'hold the stick: Give up')
-        for arm in self._trackers:
-            self._drive_arm(arm, sample, events, robot_poses[arm])
-        return self._hold_element()
-
-    def _hold_element(self) -> dict[str, Any]:
-        """The element that sends the hold targets, arm after arm. Hold the lock."""
-        assert self._hold, 'the first frame request sets the hold targets'
-        return {
-            keys.arm_channel(ACTION, arm): np.append(pose.as_vector(QUAT), grip)
-            for arm, (pose, grip) in self._hold.items()
-        }
+        element = {}
+        for arm, pose in robot_poses.items():
+            target = self._drive_arm(arm, sample, events, pose)
+            if target is not None:
+                element[keys.arm_channel(ACTION, arm)] = target
+        return element
 
     def end_session(self) -> None:
         """End the session of the trial. A trial that answered one frame stays for a client that opens its session
@@ -1016,8 +994,6 @@ class TeleopModel(Model):
     ``ModelServer`` calls it on one worker thread only.
     """
 
-    # The schedule plays each answer of one element at once. It asks for the next frame at once, or on the frame grid
-    # of an H.264 session.
     FRAME_FPS = 100.0
 
     def __init__(self, service: TeleopService):
@@ -1040,20 +1016,10 @@ class TeleopModel(Model):
         #  control it. Refuse such a run.
         if settings.video_bitrate is None:
             images = EncodeImages(quality=settings.jpeg_quality)
-            timing = RequestTiming.before_end()
+            fps = cls.FRAME_FPS
         else:
             images = EncodeVideo([[name] for name in settings.cameras], settings.video_bitrate, settings.video_fps)
-            # The encoder gives each call one frame of a stream at `video_fps`, so calls come at most that often.
-            timing = RequestTiming.every(1 / settings.video_fps)
-        schedule = Sequential(
-            TrajectoryPlayer(replan_on_error=True, record_stats=False),
-            InferenceSchedule(
-                cls.FRAME_FPS,
-                request_timing=timing,
-                merge=TrajectoryMerge.after_previous(),
-                latency_estimate=ConstantDuration(1 / cls.FRAME_FPS),
-            ),
-        )
+            fps = settings.video_fps
         state, poses = {}, []
         for arm in settings.arms.value:
             pose = f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}'
@@ -1067,7 +1033,7 @@ class TeleopModel(Model):
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
         codec = frame | (observation & action & EndCommand()) | images
-        return Sequential(EndOnField(), schedule, codec).to_spec()
+        return Sequential(EndOnField(), HoldLatestCommands(fps), codec).to_spec()
 
     def prepare_session(self, params: dict[str, Any]) -> TeleopSession:
         if self._open:

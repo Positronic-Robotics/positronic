@@ -61,7 +61,7 @@ def test_a_changed_override_has_no_episode_until_one_sends_it():
     assert station.view(now=5.0).override_since == 2
 
 
-def test_the_instruction_is_locked_while_an_episode_runs():
+def test_the_persistent_override_is_locked_while_an_episode_runs():
     station = Station(_trials())
     station.start(now=1.0)
     with pytest.raises(Refused, match='locked'):
