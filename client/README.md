@@ -113,7 +113,7 @@ uv run positronic account redeem --code=<code>
 One credit is `60_000_000_000` integer units.
 The account response carries the operator-configured tariff for recorded episodes and duration.
 The gateway freezes the accepted request's quote and reserves its full maximum before execution.
-The gateway configures `duration_rounding_sec`, with a default of 30 seconds, and rounds each episode duration up to that interval.
+The tariff's `duration_rounding_sec` sets the interval that the gateway rounds each episode duration up to.
 `Tariff.for_rates` requires an explicit interval. Use zero for exact nanosecond pricing.
 The quote reserves the charge for the rounded cap. Zero duration adds no duration charge.
 Tariffs without that field use exact nanosecond pricing and the v1 version hash.
