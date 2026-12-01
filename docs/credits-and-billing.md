@@ -1,7 +1,13 @@
 # Credits and billing
 
-Credits pay for each evaluation that you file with us, except in an organization on invoice terms
-(`packaged`). An evaluation that you run on your own machine costs nothing. The
+Credits pay for a private evaluation: a plan that you file with us for an organization (`--org`, or
+`request_type: private_eval`). These runs cost no credits:
+
+- An evaluation that you run on your own machine.
+- A public competition run (`nebius_competition`). It counts against a daily quota.
+- A plan of an organization on invoice terms (`packaged`).
+
+The rest of this guide is about private evaluations that credits pay for. The
 [pricing page](https://console.positronic.ro/pricing) shows the current rates and the price of one
 credit.
 
@@ -74,7 +80,7 @@ own server, and it must answer while the plan runs.
 
 ## Simulation
 
-A hosted simulator episode costs a setup fee, plus a rate for each minute of its simulated time,
-rounded up to a multiple of 10 seconds. The rates depend on the simulator, and on where your policy
-runs: on our GPU or on your own server. A simulator plan also holds credits when you file it, and we
-charge it when it ends.
+A simulator episode of a private evaluation costs a setup fee, plus a rate for each minute of its
+simulated time, rounded up to a multiple of 10 seconds. The rates depend on the simulator, and on
+where your policy runs: on our GPU or on your own server. A simulator plan also holds credits when
+you file it, and we charge it when it ends.
