@@ -55,15 +55,6 @@ FINGER_OPENINGS = 3
 CLOSING_CELL_M = 0.004
 
 
-class ClearPoints(NamedTuple):
-    """The points of the arm that keep clear of the obstacles, at some joints, in the arm-base frame."""
-
-    points: np.ndarray  # N x 3
-    bodies: np.ndarray  # the index of the body of each point in ``CLEAR_BODIES``
-    fingertip: np.ndarray  # whether each point is of a fingertip
-    cover_m: np.ndarray  # how far the farthest mesh vertex of the cell of each point is from it
-
-
 class ClearShape(NamedTuple):
     """The points of a body of ``CLEAR_BODIES`` in the frame of the body, and a sphere that holds each point with its
     cover."""
@@ -103,9 +94,6 @@ class YamKinematics:
         }
         self._clear_body_ids = np.array([self._model.body(name).id for name in CLEAR_BODIES])
         self.clear_shapes = self._mesh_points()
-        self._clear_point_bodies = np.concatenate([
-            np.full(len(shape.points), i) for i, shape in enumerate(self.clear_shapes)
-        ])
 
     @property
     def lower(self) -> np.ndarray:
@@ -250,15 +238,6 @@ class YamKinematics:
         for adr, value in self._open_fingers.items():
             data.qpos[adr] = value
         mj.mj_kinematics(self._model, data)
-
-    def clear_points(self, q: np.ndarray) -> ClearPoints:
-        """The points of ``CLEAR_BODIES`` at joints ``q``."""
-        bodies = self.clear_bodies(q)
-        shapes = self.clear_shapes
-        points = [s.points @ r.T + o for s, r, o in zip(shapes, bodies.rotations, bodies.origins, strict=True)]
-        fingertip = np.concatenate([np.full(len(s.points), s.fingertip) for s in shapes])
-        cover = np.concatenate([s.cover_m for s in shapes])
-        return ClearPoints(np.vstack(points), self._clear_point_bodies, fingertip, cover)
 
     def _mesh_points(self) -> tuple[ClearShape, ...]:
         """The points of each of ``CLEAR_BODIES`` in the frame of its body at open fingers, the fingertip points at

@@ -336,7 +336,7 @@ class _Pairs(NamedTuple):
 
     key: np.ndarray  # the index of the body of the point times the number of obstacles, plus the index of the obstacle
     body: np.ndarray  # the index of the body of the point in ``CLEAR_BODIES``
-    point: np.ndarray  # the index of the point in ``ClearPoints``
+    point: np.ndarray  # the index of the point over the points of ``YamKinematics.clear_shapes``, in order
     box: np.ndarray  # the index of the obstacle
     gap: np.ndarray  # meters
     normal: np.ndarray  # x 3, the direction in which the gap grows

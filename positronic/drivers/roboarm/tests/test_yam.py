@@ -1469,12 +1469,15 @@ def _gaps(joints: np.ndarray, boxes=(TABLE, RIGHT_WALL), base=geom.Transform3D.i
     """The least gap of the mesh of the fingertips and of the rest of the arm to ``boxes``, at each of ``joints``: the
     gap of each point less how far the mesh vertices near it reach from it."""
     kinematics, tips, links = YamKinematics(), [], []
-    matrix = base.as_matrix
+    matrix, shapes = base.as_matrix, kinematics.clear_shapes
     for q in joints:
-        clear = kinematics.clear_points(q)
-        least = distances(clear.points @ matrix[:3, :3].T + matrix[:3, 3], boxes)[0].min(axis=1) - clear.cover_m
-        tips.append(least[clear.fingertip].min())
-        links.append(least[~clear.fingertip].min())
+        frames = kinematics.clear_bodies(q)
+        least = [
+            (distances((s.points @ r.T + o) @ matrix[:3, :3].T + matrix[:3, 3], boxes)[0].min(axis=1) - s.cover_m).min()
+            for s, r, o in zip(shapes, frames.rotations, frames.origins, strict=True)
+        ]
+        tips.append(min(g for g, s in zip(least, shapes, strict=True) if s.fingertip))
+        links.append(min(g for g, s in zip(least, shapes, strict=True) if not s.fingertip))
     return np.array(tips), np.array(links)
 
 
@@ -1664,7 +1667,7 @@ def test_a_blocking_move_that_a_wall_holds_back_arrives_after_it_catches_up(worl
 def test_the_clearance_points_cover_every_mesh_vertex_of_the_arm_at_any_opening_of_the_fingers(opening):
     kinematics = YamKinematics()
     q = np.array([0.3, 1.2, 0.9, 0.4, -0.5, 0.7])
-    clear = kinematics.clear_points(q)
+    frames = kinematics.clear_bodies(q)
     model = mj.MjModel.from_xml_path(package_assets_path(YAM_MJCF_PATH))
     data = mj.MjData(model)
     for name in YAM_JOINT_NAMES:
@@ -1683,8 +1686,9 @@ def test_the_clearance_points_cover_every_mesh_vertex_of_the_arm_at_any_opening_
             for g in meshes
             if model.geom_type[g] == mj.mjtGeom.mjGEOM_MESH
         ])
-        mine = clear.bodies == i
-        reach = np.linalg.norm(vertices[:, None] - clear.points[mine][None], axis=2) - clear.cover_m[mine]
+        shape = kinematics.clear_shapes[i]
+        points = shape.points @ frames.rotations[i].T + frames.origins[i]
+        reach = np.linalg.norm(vertices[:, None] - points[None], axis=2) - shape.cover_m
         assert np.all(reach.min(axis=1) <= 1e-9), f'a mesh vertex of {name} is out of the cover of its points'
 
 
