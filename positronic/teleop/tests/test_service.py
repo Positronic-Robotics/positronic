@@ -2259,11 +2259,11 @@ JITTERED_TICKS = [0, 3037, 6011, 9052, 11_989, 15_023]
 def _ages_of_shown_frames(
     ticks: list[int], sent_first: bool, dropped: int = 0, late_clock: bool = False
 ) -> list[float | None]:
-    """The age in ms that the headset page gives the newest shown frame after each shown frame, or ``None`` while it
-    does not know it. A frame is sent at each of ``ticks``, and the first ``dropped`` frames do not show. Each frame has
-    an age of 100 ms at the hand-over to the encoder and shows 50 ms after it. Its ``FrameSent`` comes before the show
-    of the frame when ``sent_first``, and after it else. With ``late_clock``, the clock of the service comes after the
-    last frame, and the last age is the one after it."""
+    """The age in ms that ``WebRTCVideo.videoAge`` gives at the show of the newest shown frame after each shown frame,
+    or ``None`` while the page does not know it. A frame is sent at each of ``ticks``, and the first ``dropped`` frames
+    do not show. Each frame has an age of 100 ms at the hand-over to the encoder and shows 50 ms after it. Its
+    ``FrameSent`` comes before the show of the frame when ``sent_first``, and after it else. With ``late_clock``, the
+    clock of the service comes after the last frame, and the last age is the one after it."""
     frames = []
     for index, sent_ticks in enumerate(ticks):
         shown = {'presentationTime': sent_ticks / 90 + 50.0, 'rtpTimestamp': (sent_ticks + RTP_OFFSET) % 2**32}
@@ -2292,10 +2292,8 @@ def _ages_of_shown_frames(
       const now = performance.now();
       receive({ [pongField]: now, [serviceField]: now });
     };
-    const age = () => {
-      const { shownAt, ageOriginAt } = rtc.lastFrame;
-      return ageOriginAt === null ? null : shownAt - ageOriginAt;
-    };
+    let shownAt = null;
+    const age = () => rtc.videoAge(shownAt).ageMs;
     if (!lateClock) takeClock();
     const ages = [];
     for (const { sent, shown } of frames) {
@@ -2303,7 +2301,10 @@ def _ages_of_shown_frames(
         receive(sent);
         continue;
       }
-      const show = () => onFrame(shown.presentationTime, shown);
+      const show = () => {
+        shownAt = shown.presentationTime;
+        onFrame(shown.presentationTime, shown);
+      };
       if (sentFirst) { receive(sent); show(); } else { show(); receive(sent); }
       ages.push(age());
     }
