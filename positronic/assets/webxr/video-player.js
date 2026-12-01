@@ -188,6 +188,14 @@ export class WebXRVideoPlayer {
         this.ageLine.show(this.rtc.videoAge(now), now);
     }
 
+    // The age in ms of the video for the service: from the camera, or from the show of the newest frame while the page
+    // does not know the age from the camera. Null before the first frame, and undefined while the panel is hidden
+    videoAgeMs(now = performance.now()) {
+        if (this.mode === PANEL_MODE.HIDDEN) return undefined;
+        const age = this.rtc.videoAge(now);
+        return age === null ? null : age.ageMs ?? age.shownMs;
+    }
+
     applyMode() {
         if (!this.videoGroup) return;
         this.videoGroup.visible = this.mode !== PANEL_MODE.HIDDEN;

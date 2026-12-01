@@ -314,7 +314,12 @@
         sendPanelMode(PANEL_MODE.ON_BLACK);
 
         // Start the XR application and WebSocket connection using shared core
-        startXRApp({ onInit, onFrame, onEveryFrame: ({ session }) => countPresses(session, pressCounters) });
+        startXRApp({
+          onInit,
+          onFrame,
+          onEveryFrame: ({ session }) => countPresses(session, pressCounters),
+          videoAge: () => videoPlayer?.videoAgeMs(),
+        });
       </script>
   </body>
 </html>

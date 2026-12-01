@@ -5,6 +5,7 @@ import math
 import os
 import subprocess
 import sys
+import time
 import webbrowser
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -18,9 +19,10 @@ from positronic_model_server.server_wire import ServedAddress, ServedHostPort
 
 import pimm
 import positronic.cfg.webxr
+from pimm.time import EMITTED_WALL
 from positronic import geom
 from positronic.drivers.webrtc import AGE_ORIGIN_TIMELINE
-from positronic.drivers.webxr import WebXR
+from positronic.drivers.webxr import HeadsetSample, WebXR
 from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
 
@@ -61,6 +63,15 @@ TEXT_ONLY = 'headset_text_only'
 TASK_HIDDEN = 'headset_task_hidden'
 
 
+def _video_age_now(message: pimm.Message[HeadsetSample]) -> float | None:
+    """The age in seconds of the video of the sample in ``message`` now: its age at the emit plus the time since the
+    emit."""
+    if message.data.video_age_sec is None:
+        return None
+    # Every clock stamps this timeline from the host monotonic clock
+    return message.data.video_age_sec + (time.monotonic_ns() - message.time[EMITTED_WALL]) / 1e9
+
+
 class _Headset(pimm.ControlSystem):
     """Pass the samples of the headset to the service, and the view of the service to the headset.
 
@@ -80,8 +91,8 @@ class _Headset(pimm.ControlSystem):
         check_finite_positive(view_fps, 'view_fps')
         self._service = service
         self._view_period_sec = 1 / view_fps
-        self.controller_positions = pimm.ControlSystemReceiver(self)
-        self.buttons = pimm.ControlSystemReceiver(self)
+        # Every sample of the headset in order, so each press is judged with the video age of its own message
+        self.samples = pimm.ControlSystemReceiver(self, maxsize=0)
         # What the headset page asks for, as a JSON object
         self.page_input = pimm.ControlSystemReceiver(self)
         self._text_only = False
@@ -103,10 +114,8 @@ class _Headset(pimm.ControlSystem):
             if clock.now() >= next_log:
                 next_log = clock.now() + self.FEED_LOG_SEC
                 self._log_feeds()
-            positions = pimm.read_updated(self.controller_positions)
-            if positions is not None:
-                buttons = self.buttons.read()
-                self._service.take_sample(positions.data, {} if buttons is None else buttons.data)
+            while (sample := pimm.read_updated(self.samples)) is not None:
+                self._service.take_sample(sample.data.positions, sample.data.buttons, _video_age_now(sample))
             page_input = pimm.read_updated(self.page_input)
             if page_input is not None and HEADSET_CAMERA in page_input.data:
                 camera = page_input.data[HEADSET_CAMERA]
@@ -263,6 +272,7 @@ def serve(
     cameras: Sequence[str] = (),
     controller_axes: geom.Rotation | None = CONTROLLER_AXES,
     heads_up_limit: float = 30 * 60.0,
+    video_limit: float = 0.5,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -277,6 +287,7 @@ def serve(
     ``controller_axes`` turns the axes of the moves of the teleoperator by the heading of the controller, so the way the
     teleoperator faces does not count; it puts the axes of the controller in the frame of the headset.
     ``--controller_axes=None`` counts the moves in the axes of the headset.
+    While the video of the headset is older than ``video_limit`` seconds, the hand drives no arm, and control goes off.
     ``webxr.stale_limit`` must not exceed ``silence_limit``: a message that comes later than the silence limit finds
     control off, so its presses must do nothing.
     """
@@ -308,6 +319,7 @@ def serve(
         cameras=cameras,
         controller_axes=controller_axes,
         heads_up_limit=heads_up_limit,
+        video_limit=video_limit,
     )
     headset = _Headset(service, webxr.video_fps)
     ready_text = (
@@ -322,8 +334,7 @@ def serve(
     }
     phase_notice = None if notice is None else _PhaseNotice(notice, texts, service.state)
     with service, Window(window_app(service), window_port) as window, pimm.World() as world:
-        world.connect(webxr.controller_positions, headset.controller_positions)
-        world.connect(webxr.buttons, headset.buttons)
+        world.connect(webxr.samples, headset.samples)
         world.connect(webxr.page_input, headset.page_input)
         world.connect(headset.view, webxr.frame)
         world.connect(headset.page_state, webxr.page_state)

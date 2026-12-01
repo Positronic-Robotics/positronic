@@ -81,6 +81,8 @@ class Event(StrEnum):
 
     # Turn control on or off.
     CLUTCH = 'clutch'
+    # Turn control off, or leave it off: a press of the clutch while the video in the headset is stale.
+    CLUTCH_WITH_STALE_VIDEO = 'clutch_with_stale_video'
     # End the episode: the teleoperator thinks that the task is done.
     COMPLETE = 'complete'
     # End the episode: the teleoperator stops before the task is done.
@@ -264,11 +266,26 @@ class CameraFeed:
 @dataclass(frozen=True)
 class _Sample:
     """What the headset sent last, by controller, and its `time.monotonic_ns()` instant. A controller that the headset
-    does not track is absent or ``None``."""
+    does not track is absent or ``None``. ``video_age_sec`` is the age of the video that the headset showed, at the
+    arrival of the sample, or ``None`` for a page that states none."""
 
     taken_ns: int
     poses: Mapping[str, geom.Transform3D | None]
     buttons: Mapping[str, ControllerButtons]
+    video_age_sec: float | None = None
+
+    def video_age_at(self, now_ns: int) -> float | None:
+        """The age of the video of the sample at ``now_ns``, or ``None`` for a page that states none."""
+        return None if self.video_age_sec is None else self.video_age_sec + (now_ns - self.taken_ns) / 1e9
+
+
+class ControlLoss(StrEnum):
+    """Why no sample drives the arms, as the view names it."""
+
+    # No sample came within the silence limit
+    CONNECTION = 'connection lost'
+    # The video of the newest sample is older than the video limit
+    VIDEO = 'video stale'
 
 
 @dataclass(frozen=True)
@@ -306,9 +323,9 @@ class TeleopService:
     directory of this user only.
 
     ``take_sample`` takes each sample of the controllers. A frame request answers at once with the newest sample.
-    When that sample is older than ``silence_limit``, the frame has no pose ("not tracked"), and control goes off. The
-    preparation of a session waits for Ready or Cancel up to ``ready_limit``. A warm-up session opens at once and starts
-    the heads-up of its run, up to ``heads_up_limit`` or until a trial waits for Ready.
+    When that sample is older than ``silence_limit``, or its video is older than ``video_limit``, the frame has no pose,
+    and control goes off. The preparation of a session waits for Ready or Cancel up to ``ready_limit``. A warm-up
+    session opens at once and starts the heads-up of its run, up to ``heads_up_limit`` or until a trial waits for Ready.
     """
 
     # How often a wait for Ready checks that the model server cancelled the preparation.
@@ -334,8 +351,14 @@ class TeleopService:
         cameras: Sequence[str] = (),
         controller_axes: geom.Rotation | None = CONTROLLER_AXES,
         heads_up_limit: float = 30 * 60.0,
+        video_limit: float = 0.5,
     ):
-        limits = (('ready_limit', ready_limit), ('silence_limit', silence_limit), ('heads_up_limit', heads_up_limit))
+        limits = (
+            ('ready_limit', ready_limit),
+            ('silence_limit', silence_limit),
+            ('heads_up_limit', heads_up_limit),
+            ('video_limit', video_limit),
+        )
         for name, value in limits:
             check_finite_positive(value, name)
         self._binds = served_address
@@ -348,6 +371,8 @@ class TeleopService:
         # The longest time of the heads-up of a run, so the heads-up of a run that stopped ends.
         self.heads_up_limit = heads_up_limit
         self.silence_limit = silence_limit
+        # The oldest video, in seconds, with which the hand still drives the arms
+        self.video_limit = video_limit
         self._buttons = {
             RIGHT: ButtonMap(hold_sec, hold_threshold),
             LEFT: ButtonMap(hold_sec, hold_threshold, (Button.X,)),
@@ -365,8 +390,8 @@ class TeleopService:
         self._task = ''
         # The clutch of each arm of the trial, from Ready on. A session that resumes the trial keeps them.
         self._trackers: dict[str | None, Tracker] = {}
-        # The arms whose control went off because no sample came within the silence limit, until control comes on
-        self._connection_lost: set[str | None] = set()
+        # The arms whose control went off because no sample drove them, with the cause, until control comes on
+        self._control_lost: dict[str | None, ControlLoss] = {}
         # The last camera images of the run, by name, in the order that the client sends them.
         self._images: dict[str, np.ndarray] = {}
         # The age origin (`HeadsetView`) of each image in `_images`
@@ -456,10 +481,14 @@ class TeleopService:
         self._thread.join(timeout=10)
 
     def take_sample(
-        self, poses: Mapping[str, geom.Transform3D | None], buttons: Mapping[str, ControllerButtons | None]
+        self,
+        poses: Mapping[str, geom.Transform3D | None],
+        buttons: Mapping[str, ControllerButtons | None],
+        video_age_sec: float | None = None,
     ) -> None:
         """Take one sample of the controllers, by ``LEFT`` and ``RIGHT``. A controller that the headset does not track
-        is absent or ``None``."""
+        is absent or ``None``. ``video_age_sec`` is the age of the video that the page showed, at the arrival of the
+        sample, or ``None`` for a page that states none, such as the phone page."""
         now_ns = time.monotonic_ns()
         # A controller with fewer button values than the maps read cannot press the clutch, so it drives no arm
         tracked = {
@@ -467,7 +496,7 @@ class TeleopService:
         }
         poses = {name: pose for name, pose in poses.items() if name in tracked}
         with self._changed:
-            self._sample = _Sample(now_ns, poses, tracked)
+            self._sample = _Sample(now_ns, poses, tracked, video_age_sec)
             if tracked:
                 self._tracked_at_ns = now_ns
             for controller, button_map in self._buttons.items():
@@ -478,7 +507,10 @@ class TeleopService:
                 if self._phase is Phase.READY_WAIT and self._ready is None:
                     self._ready = button_map.ready_answer(state, now_ns)
                 elif self._phase is Phase.RUNNING:
-                    self._events += [(controller, event) for event in button_map.events(state, now_ns)]
+                    events = button_map.events(state, now_ns)
+                    if self._shows_stale_video(self._sample, now_ns):
+                        events = [Event.CLUTCH_WITH_STALE_VIDEO if event is Event.CLUTCH else event for event in events]
+                    self._events += [(controller, event) for event in events]
                 else:
                     button_map.observe(state, now_ns)
             self._changed.notify_all()
@@ -533,7 +565,7 @@ class TeleopService:
         for arm in [arm for arm, tracker in self._trackers.items() if tracker.on]:
             self._log(f'{self._arm_name(arm)} off ({cause})')
         self._set_phase(Phase.IDLE, cause)
-        self._events, self._connection_lost = [], set()
+        self._events, self._control_lost = [], {}
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
         self._age_origin_ns = {}
         self._headset_camera, self._frames, self._resumable_until = None, 0, None
@@ -724,8 +756,8 @@ class TeleopService:
         answered: bool
         # Each arm, by the arm name of its channels, and whether its control is on
         controls: tuple[tuple[str | None, bool], ...]
-        # The arms whose control went off because no controller data came
-        connection_lost: frozenset[str | None]
+        # The arms whose control went off because no sample drove them, with the cause
+        control_lost: Mapping[str | None, ControlLoss]
         names: tuple[str, ...]
         images: Mapping[str, np.ndarray]
         # The age origin (`HeadsetView`) of each image in `images`
@@ -760,23 +792,23 @@ class TeleopService:
         controls = tuple((arm, tracker.on) for arm, tracker in self._trackers.items())
         # The task and the state of the arms come with the first frame request.
         answered = self._frames > 0
-        connection_lost = frozenset(self._connection_lost)
+        control_lost = dict(self._control_lost)
         return self._ViewSnapshot(
-            state, shown, answered, controls, connection_lost, names, dict(self._images), dict(self._age_origin_ns)
+            state, shown, answered, controls, control_lost, names, dict(self._images), dict(self._age_origin_ns)
         )
 
     def _control_lines(
-        self, controls: Sequence[tuple[str | None, bool]], connection_lost: frozenset[str | None]
+        self, controls: Sequence[tuple[str | None, bool]], control_lost: Mapping[str | None, ControlLoss]
     ) -> list[Badge]:
         """The state of the clutch of each arm and the button that changes it, on the colour of the state. The line of
-        an arm in ``connection_lost`` names that cause."""
+        an arm in ``control_lost`` names its cause."""
         lines = []
         for arm, on in controls:
             name, clutch = self._arm_name(arm), self.CLUTCH_BUTTONS[ARM_CONTROLLERS[arm]]
             if on:
                 lines.append(Badge(f'{name} on ({clutch}: off)', self.CONTROL_ON_COLOUR))
             else:
-                cause = ': connection lost' if arm in connection_lost else ''
+                cause = f': {control_lost[arm]}' if arm in control_lost else ''
                 lines.append(Badge(f'{name} off{cause} ({clutch}: on)', self.CONTROL_OFF_COLOUR))
         return lines
 
@@ -794,7 +826,7 @@ class TeleopService:
         if not snapshot.answered:
             return ViewText(('Trial starting: waiting for the robot',), footer)
         lines = (
-            *self._control_lines(snapshot.controls, snapshot.connection_lost),
+            *self._control_lines(snapshot.controls, snapshot.control_lost),
             'Hold B: Complete. Hold the stick: Give up',
         )
         return ViewText((snapshot.state.task, *lines) if task else lines, footer)
@@ -880,11 +912,19 @@ class TeleopService:
         not_ready = 'the teleoperator was not ready within the ready limit of the service'
         raise TrialNotStarted(not_ready if tracked_in_wait else f'{not_ready}, and no controller data came in the wait')
 
-    def _newest_sample(self) -> _Sample | None:
-        """The newest sample, or None when it is older than the silence limit. Hold the lock."""
-        if time.monotonic_ns() - self._sample.taken_ns > self.silence_limit * 1e9:
-            return None
+    def _newest_sample_or_loss(self) -> _Sample | ControlLoss:
+        """The newest sample, or why no sample drives the arms: none came within the silence limit, or its video is
+        older than the video limit. Hold the lock."""
+        now_ns = time.monotonic_ns()
+        if now_ns - self._sample.taken_ns > self.silence_limit * 1e9:
+            return ControlLoss.CONNECTION
+        if self._shows_stale_video(self._sample, now_ns):
+            return ControlLoss.VIDEO
         return self._sample
+
+    def _shows_stale_video(self, sample: _Sample, now_ns: int) -> bool:
+        video_age_sec = sample.video_age_at(now_ns)
+        return video_age_sec is not None and video_age_sec > self.video_limit
 
     def next_frame(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """Take the state of the arms in ``request``, and answer with the element of the next frame: the target of the
@@ -901,9 +941,9 @@ class TeleopService:
                 arm: geom.Transform3D.from_vector(np.asarray(request[keys.arm_channel(EE_POSE, arm)]), QUAT)
                 for arm in self._trackers
             }
-            sample = self._newest_sample()
+            sample_or_loss = self._newest_sample_or_loss()
             events, self._events = self._events, []
-            element = self._apply(sample, events, robot_poses)
+            element = self._apply(sample_or_loss, events, robot_poses)
             self._frames += 1
             return element
 
@@ -913,32 +953,48 @@ class TeleopService:
         self._set_phase(Phase.ENDED, cause)
         return self._end
 
+    def _lose_control(self, arm: str | None, loss: ControlLoss, line: str) -> None:
+        """Keep ``loss`` as the cause while control of ``arm`` is off, and log ``line`` with it. Hold the lock."""
+        self._control_lost[arm] = loss
+        match loss:
+            case ControlLoss.CONNECTION:
+                detail = f'no controller data within the silence limit of {self.silence_limit} s'
+            case ControlLoss.VIDEO:
+                detail = f'the video in the headset is older than the video limit of {self.video_limit} s'
+        self._log(f'{line}: {loss}, {detail}')
+
     def _drive_arm(
-        self, arm: str | None, sample: _Sample | None, events: Sequence[tuple[str, Event]], robot_pose: geom.Transform3D
+        self,
+        arm: str | None,
+        sample_or_loss: _Sample | ControlLoss,
+        events: Sequence[tuple[str, Event]],
+        robot_pose: geom.Transform3D,
     ) -> np.ndarray | None:
-        """Apply clutch presses and return a target only while the controller drives the arm. Hold the lock."""
+        """Apply clutch presses and return a target only while the controller drives the arm. ``sample_or_loss`` is
+        the newest sample, or why no sample drives the arms. Hold the lock."""
         tracker, controller = self._trackers[arm], ARM_CONTROLLERS[arm]
         name, clutch = self._arm_name(arm), self.CLUTCH_BUTTONS[controller]
-        pose = None if sample is None else sample.poses.get(controller)
-        buttons = None if sample is None else sample.buttons.get(controller)
+        pose = None if isinstance(sample_or_loss, ControlLoss) else sample_or_loss.poses.get(controller)
+        buttons = None if isinstance(sample_or_loss, ControlLoss) else sample_or_loss.buttons.get(controller)
         target = None if pose is None else tracker.update(pose)
         # In UMI mode control is always on, and the clutch does nothing
         umi = tracker.is_umi_mode
-        for _ in [event for source, event in events if source == controller and event is Event.CLUTCH and not umi]:
+        clutches = (Event.CLUTCH, Event.CLUTCH_WITH_STALE_VIDEO)
+        for event in [event for source, event in events if source == controller and event in clutches and not umi]:
             if tracker.on:
                 tracker.turn_off()
                 self._log(f'{name} off ({clutch})')
+            elif event is Event.CLUTCH_WITH_STALE_VIDEO or sample_or_loss is ControlLoss.VIDEO:
+                self._lose_control(arm, ControlLoss.VIDEO, f'{name} stays off ({clutch})')
             elif pose is not None:
                 tracker.turn_on(robot_pose, pose)
                 target = tracker.update(pose)
-                self._connection_lost.discard(arm)
+                self._control_lost.pop(arm, None)
                 self._log(f'{name} on ({clutch})')
         if target is None and tracker.on and not umi:
             tracker.turn_off()
-            if sample is None:
-                self._connection_lost.add(arm)
-                silence = f'no controller data within the silence limit of {self.silence_limit} s'
-                self._log(f'{name} off: connection lost, {silence}')
+            if isinstance(sample_or_loss, ControlLoss):
+                self._lose_control(arm, sample_or_loss, f'{name} off')
             else:
                 self._log(f'{name} off: the headset does not track the controller')
         if tracker.on and target is not None:
@@ -947,12 +1003,13 @@ class TeleopService:
 
     def _apply(
         self,
-        sample: _Sample | None,
+        sample_or_loss: _Sample | ControlLoss,
         events: Sequence[tuple[str, Event]],
         robot_poses: Mapping[str | None, geom.Transform3D],
     ) -> dict[str, Any]:
-        """The frame element of ``sample`` and ``events``. Control of each arm starts from its pose in
-        ``robot_poses``, so the robot does not jump. Hold the lock."""
+        """The frame element of ``sample_or_loss`` (the newest sample, or why no sample drives the arms) and
+        ``events``. Control of each arm starts from its pose in ``robot_poses``, so the robot does not jump. Hold the
+        lock."""
         for _, event in events:
             match event:
                 case Event.COMPLETE:
@@ -961,7 +1018,7 @@ class TeleopService:
                     return self._end_trial(PolicyEnd.GIVE_UP, 'hold the stick: Give up')
         element = {}
         for arm, pose in robot_poses.items():
-            target = self._drive_arm(arm, sample, events, pose)
+            target = self._drive_arm(arm, sample_or_loss, events, pose)
             if target is not None:
                 element[keys.arm_channel(ACTION, arm)] = target
         return element
@@ -1028,6 +1085,7 @@ class TeleopModel(Model):
                 policy_keys.TYPE: 'teleop',
                 'ready_limit_sec': service.ready_limit,
                 'silence_limit_sec': service.silence_limit,
+                'video_limit_sec': service.video_limit,
             },
         )
         self._service = service

@@ -13,6 +13,9 @@ export function controllerSample(position, orientation, buttons, presses) {
 // The field of a message on `/ws` that carries a WebRTC setup message of the video, from the page or to it
 // (`positronic.drivers.webxr`)
 const SIGNAL = 'webrtc';
+// The field of a message on `/ws` that carries the age in ms of the video that the page shows
+// (`positronic.drivers.webxr.VIDEO_AGE_FIELD`)
+const VIDEO_AGE = 'video_age_ms';
 
 // The WebRTC setup messages on the controller socket. Another channel of setup messages gives the same surface:
 // `isOpen`, `send(message)`, and the handlers `onopen` and `onmessage`
@@ -42,7 +45,9 @@ export class SocketSignaling {
   }
 }
 
-export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
+// `videoAge`, when given, returns the age in ms of the video that the page shows: null before its first frame, and
+// undefined while the page shows no video. Each message on `/ws` carries an age that is not undefined
+export function startXRApp({ onInit, onFrame, onEveryFrame, videoAge, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
   let websocket = null;
   const signaling = new SocketSignaling();
   let xrButton = null;
@@ -101,6 +106,8 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
     if (websocket.readyState !== WebSocket.OPEN) return;
     // The timestamp is on the monotonic clock of the page, so that the service can find a message that comes late
     const payload = { controllers, timestamp: performance.now() };
+    const age = typeof videoAge === 'function' ? videoAge() : undefined;
+    if (age !== undefined) payload[VIDEO_AGE] = age;
     websocket.send(JSON.stringify(payload));
   }
 
