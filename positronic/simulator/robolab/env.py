@@ -644,7 +644,6 @@ class DroidEnv(RobolabEnv):
         self._far_past_limit_solves = [0] * self._num_envs
 
     def _robot_meta(self) -> dict[str, Any]:
-        # The client carries the rig's model through ``static_meta``.
         return {}
 
     def _end_episode(self, slots: list[int] | None = None) -> None:
