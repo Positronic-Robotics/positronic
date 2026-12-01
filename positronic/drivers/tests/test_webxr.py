@@ -282,10 +282,11 @@ def test_the_socket_sends_the_hands_whose_buzz_count_grew_after_a_message_of_the
         with pytest.raises(TimeoutError):
             ws.recv(timeout=0.3)
         buzz.push({webxr.LEFT: 4, webxr.RIGHT: 1})
-        buzz.push({webxr.LEFT: 5, webxr.RIGHT: 2})
+        buzz.push({webxr.LEFT: 6, webxr.RIGHT: 2})
         ws.send(controller)
         assert json.loads(ws.recv(timeout=5)) == {webxr.BUZZ_FIELD: [webxr.LEFT]}
         ws.send(controller)
+        # The left count grew by 2 since the last message: one buzz of each hand for each message, at most
         assert json.loads(ws.recv(timeout=5)) == {webxr.BUZZ_FIELD: [webxr.LEFT, webxr.RIGHT]}
         ws.send(controller)
         with pytest.raises(TimeoutError):
