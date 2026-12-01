@@ -16,7 +16,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import asdict, dataclass
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Any, NamedTuple, Protocol, cast, runtime_checkable
 
 import numpy as np
 
@@ -42,7 +42,7 @@ from .. import keys as roboarm_keys
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from .grasp import Grasp, GraspTuning, capped_target
-from .kinematics import FOLLOW_ROT_WEIGHT, YamKinematics
+from .kinematics import FOLLOW_ROT_WEIGHT, FOLLOW_STEPS, YamKinematics
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
 
 logger = logging.getLogger(__name__)
@@ -310,6 +310,13 @@ class _HardwareChain(Protocol):
     motor_chain: _ControlLoop
 
 
+class _Search(NamedTuple):
+    """A search of the postures that runs over ticks, and the arm-base target it searches for."""
+
+    steps: Generator[int, None, np.ndarray | None]  # yields the LM steps of work of each piece; returns the answer
+    target: geom.Transform3D
+
+
 class _Arm(DriverRun[command.CommandType]):
     """Control and report one YAM arm and its gripper for a driver run."""
 
@@ -328,7 +335,8 @@ class _Arm(DriverRun[command.CommandType]):
     # The nearest pose of a stream is found by this many follows at most, to keep a tick short
     _STREAM_REACH_FOLLOWS = 8
     # A search of the postures runs this many LM steps of work in a tick at most (`kinematics.FOLLOW_STEPS`), so that
-    # no tick runs a whole reach or IK
+    # no tick runs a whole reach or IK. It starts a piece of work only where the largest piece still fits, and runs one
+    # piece at least.
     _SEARCH_STEPS_PER_TICK = 10
     # A target out of reach is logged at most this often
     _WARN_EVERY_S = 5.0
@@ -378,7 +386,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._out_of_reach = False  # whether `YamKinematics.reach` last found the followed target out of reach
         # The search of the postures that runs, and the arm-base target it searches for: the followed target, or the
         # goal of the turn
-        self._search: tuple[Generator[int, None, np.ndarray | None], geom.Transform3D] | None = None
+        self._search: _Search | None = None
         self._followed_from: np.ndarray | None = None  # the joints that the last followed step sent
         self.meta_out = meta_out
         self._ee_mass = ee_mass
@@ -547,20 +555,20 @@ class _Arm(DriverRun[command.CommandType]):
             return joints
         if self._missing_since is None:
             self._missing_since = now
-        if self._search is not None and not self._same_target(self._search[1], target):
+        if self._search is not None and not self._same_target(self._search.target, target):
             self._search = None  # its answer turns the arm to a pose of a target gone by
         if self._search is None and now - self._missing_since >= self._MISS_DWELL_S:
             self._missing_since = now
-            self._search = (self._posture_search(goal, target, sent, joints), target)
+            self._search = _Search(self._posture_search(goal, target, sent, joints), target)
         answer = self._searched()
         return joints if answer is None else answer
 
     def _searched(self) -> np.ndarray | None:
         """Run the search of the postures for ``_SEARCH_STEPS_PER_TICK``, and return its answer if it ends."""
         spent = 0
-        while self._search is not None and spent < self._SEARCH_STEPS_PER_TICK:
+        while self._search is not None and (spent == 0 or spent + FOLLOW_STEPS <= self._SEARCH_STEPS_PER_TICK):
             try:
-                spent += next(self._search[0])
+                spent += next(self._search.steps)
             except StopIteration as done:
                 self._search = None
                 return done.value
@@ -611,7 +619,7 @@ class _Arm(DriverRun[command.CommandType]):
         target = self._base_pose.inv * goal
         if self._search is None and now - self._turn_checked_at >= self._MISS_DWELL_S:
             self._turn_checked_at = now
-            self._search = (self._goal_search(target), target)
+            self._search = _Search(self._goal_search(target), target)
         solved = self._searched()
         return cast(np.ndarray, self._turning_to) if solved is None else solved
 
