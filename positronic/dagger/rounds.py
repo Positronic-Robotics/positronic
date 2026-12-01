@@ -1,4 +1,5 @@
-"""The round driver: a command that runs DAgger rounds, and the driver of round 0, ``RoundZeroPolicy``::
+"""The round driver: a command that runs DAgger rounds, a command that runs only the Collect step of round 0
+(``collect_round_0``), and the driver of round 0, ``RoundZeroPolicy``::
 
     run(
         rig=rig,
@@ -249,6 +250,13 @@ def _check_license(rule: LicenseRule, source: str, license: str) -> None:
         )
 
 
+def _collect_round(rig: Rig, station: Station, policy: Policy, tasks: Sequence[Task], records: Path) -> None:
+    """The Collect step of a DAgger round on ``station`` of ``rig``, into ``records``: ``policy`` drives, and the
+    teleoperator of the station can take over."""
+    dagger = SwitchHold(Dagger(policy, station.teleoperator), station.embodiment.commands, rig.step_limits)
+    collect(station, tasks, dagger, LocalDatasetWriter(records))
+
+
 def _round(
     index: int,
     rig: Rig,
@@ -265,10 +273,8 @@ def _round(
     the train steps of ``model`` on ``trainer``. The value is ``data`` with the data of this round."""
     folders = round_folders(output, index)
     with rig.station() as station, _policy(index, round_0_license, model, output) as policy:
-        teleoperator = station.teleoperator
-        _check_license(license_rule, 'the teleoperator', teleoperator.meta().get(LICENSE, NO_LICENSE))
-        dagger = SwitchHold(Dagger(policy, teleoperator), station.embodiment.commands, rig.step_limits)
-        collect(station, tasks, dagger, LocalDatasetWriter(folders[RECORDS]))
+        _check_license(license_rule, 'the teleoperator', station.teleoperator.meta().get(LICENSE, NO_LICENSE))
+        _collect_round(rig, station, policy, tasks, folders[RECORDS])
     records = LocalDataset(folders[RECORDS])
     this_round = DaggerDataset(records, station.embodiment.observations.keys(), model.labels, license_rule)
     data = [*data, this_round]
@@ -287,6 +293,13 @@ def _round(
     )
     trainer.train(index, (model.convert, model.train), folders)
     return data
+
+
+def _new_folder(output_dir: str) -> Path:
+    output = Path(output_dir).expanduser()
+    if output.exists() and any(output.iterdir()):
+        raise ValueError(f'The DAgger rounds go to a new folder, but {output} has files')
+    return output
 
 
 @cfn.config(trainer=cfn.Config(LocalTrainer))
@@ -311,9 +324,7 @@ def run(
     _check_license(license_rule, 'the round 0 policy', round_0_license)
     if rounds > 1:
         _check_license(license_rule, 'the model', model.license)
-    output = Path(output_dir).expanduser()
-    if output.exists() and any(output.iterdir()):
-        raise ValueError(f'The DAgger rounds go to a new folder, but {output} has files')
+    output = _new_folder(output_dir)
     plan = iter(tasks)
     data: list[DaggerDataset] = []
     for index in range(rounds):
@@ -325,3 +336,13 @@ def run(
         'The checkpoint of the last round, the result of the run, is in %s',
         round_folders(output, rounds - 1)[CHECKPOINT],
     )
+
+
+def collect_round_0(rig: Rig, tasks: Iterable[Task], output_dir: str, round_0_license: str) -> None:
+    """Run the Collect step of DAgger round 0 on ``rig``, one episode for each of ``tasks``, with no Extract and no
+    Train step. The records go to the ``records`` folder of round 0 in ``output_dir``. ``round_0_license`` is the
+    license of ``RoundZeroPolicy``."""
+    records = round_folders(_new_folder(output_dir), 0)[RECORDS]
+    with rig.station() as station:
+        _collect_round(rig, station, RoundZeroPolicy(round_0_license), list(tasks), records)
+    logging.info('Round 0 has %d episodes in %s. The run has no Train step.', len(LocalDataset(records)), records)

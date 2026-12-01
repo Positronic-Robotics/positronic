@@ -10,15 +10,18 @@ from positronic_model_server.websocket_wire import ServedUnixSocket
 from positronic_wire.wire import SESSION_PATH, UnixSocketAddress
 
 import pimm
+import positronic.cfg.embodiment
 from positronic import keys
 from positronic.cfg import dagger
 from positronic.dagger.hardware import HardwareRig
+from positronic.dagger.keys import NO_LICENSE
 from positronic.dagger.presigned import PresignedTrainer, write_rig_urls
-from positronic.dagger.rounds import ModelCommands, RoundZeroPolicy, run
+from positronic.dagger.rounds import ModelCommands, RoundZeroPolicy, collect_round_0, run
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.dagger.tests import rigs
 from positronic.dagger.tests.headset import Headset
 from positronic.dataset.local_dataset import LocalDataset
+from positronic.drivers.roboarm.yam.driver import CLOSED_GRIP
 from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
@@ -167,6 +170,40 @@ def test_after_an_e_stop_in_a_takeover_no_command_reaches_the_arms_also_not_from
     assert all(seconds < _IN_FLIGHT_SEC for seconds in late), late
     records = LocalDataset(output / 'round_0' / 'records')
     assert [record.static[eval_keys.ENDED_BY] for record in records] == [eval_keys.EndedBy.OPERATOR] * 2
+
+
+@pytest.mark.timeout(60.0)
+def test_the_collect_step_of_round_0_with_no_takeover_records_each_episode_with_no_command_and_has_no_train_step(
+    tmp_path,
+):
+    rig = HardwareRig(_embodiment, _RigOperator, Teleoperator(RoundZeroPolicy('test'), 'test'), {})
+    task = Task('hold the arms still', 0.5, prepare_args={eval_keys.SCENE: 'Clear the table.'})
+    output = tmp_path / 'check'
+
+    collect_round_0(rig, [task, task], str(output), 'test')
+
+    records = LocalDataset(output / 'round_0' / 'records')
+    assert len(records) == 2
+    commands = tuple(_embodiment().commands)
+    assert [name for record in records for name in record.signals if name.startswith(commands)] == []
+    assert [path.name for path in output.iterdir()] == ['round_0']
+    assert [path.name for path in (output / 'round_0').iterdir()] == ['records']
+
+
+def test_the_yambox_check_closes_each_gripper_in_two_episodes_longer_than_the_idle_park_and_states_no_license():
+    config = dagger.yambox_check
+    assert config.kwargs['round_0_license'] == NO_LICENSE
+    rig = config.kwargs['rig'].override(**{'embodiment.cameras': {}}).instantiate()
+    with rig.station() as station:
+        assert station.teleoperator.meta()[policy_keys.LICENSE] == NO_LICENSE
+    tasks = config.kwargs['tasks'].instantiate()
+    park_after_idle_s = positronic.cfg.embodiment.yam_bimanual.kwargs['park_after_idle_s']
+    assert len(tasks) == 2
+    for task in tasks:
+        assert task.timeout_sec > park_after_idle_s
+        assert {task.prepare_args[keys.arm_channel(eval_keys.GRIPPER, arm)] for arm in keys.BIMANUAL_ARMS} == {
+            CLOSED_GRIP
+        }
 
 
 def test_a_hardware_rig_refuses_a_simulated_embodiment():

@@ -53,6 +53,7 @@ _PARK_JOINTS = np.zeros(6)
 # The menagerie "home" keyframe, folded up and back.
 START_JOINTS = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
 OPEN_GRIP = 0.0  # positronic grip convention: 0 is open
+CLOSED_GRIP = 1.0
 _CONTROL_HZ = 100
 # The vendor's observation contract
 _JOINT_POS, _JOINT_VEL, _GRIPPER_POS = 'joint_pos', 'joint_vel', 'gripper_pos'

@@ -5,6 +5,8 @@ with its teleoperator, a series of tasks and a model. In simulation, `mujoco_lif
 `robolab_banana_in_bowl` (on a GPU host) in [`cfg/dagger.py`](../cfg/dagger.py) give them. This document names each part
 that a real rig gives in place of the simulation parts, and where each part plugs in.
 [A rehearsal in simulation](#a-rehearsal-in-simulation) runs `mujoco_lift_cube` with a person as the teleoperator.
+[A rehearsal on the yambox rig](#a-rehearsal-on-the-yambox-rig) gives the steps at the rig, from the rig check to
+round 1.
 
 ## What stays the same
 
@@ -298,3 +300,95 @@ it before a run on a rig.
 - **After the episode.** The records are in `round_0/records` of the output folder. The run then goes on to the
   Extract and the Train steps of round 0, and the Train step runs LeRobot ACT. Stop the run after the episode when you
   need no checkpoint.
+
+## A rehearsal on the yambox rig
+
+A rehearsal runs round 0 of `yambox_bottles` with takeovers, trains ACT on a Nebius GPU VM, and runs round 1 with the
+model. People at the rig do each step on the rig host. Two people take part:
+
+- **The rig operator** sets the scene, presses the keys of `RigOperatorKeys` in the terminal of the run, and stays at
+  the e-stop.
+- **The teleoperator** wears the headset, and takes over from the policy with the clutch.
+
+The rig host runs the teleop service, the round driver and the policy server. The key host starts a GPU VM for each
+round ([Train on a Nebius GPU VM](#train-on-a-nebius-gpu-vm)).
+
+Before the first session with the headset on the rig:
+
+- The teleoperator rehearses takeovers in simulation ([A rehearsal in simulation](#a-rehearsal-in-simulation)).
+- The rig operator runs [the rig check](#the-rig-check), with nobody in the headset.
+
+### The rig check
+
+`yambox_check` runs round 0 of `rig_check`, two episodes with no Train step. No source sends a command. Before each
+episode, each arm moves to its start pose and closes its gripper on nothing. Each episode has a time limit of 90 s,
+which is longer than the 60 s idle park of `yam_bimanual`. The records of the check state the license `none`, so they
+are not training data.
+
+Keep out of the reach of the arms during the check.
+
+1. On the rig host, from the root of the repository, start the check:
+
+   ```bash
+   uv run --locked --extra hardware --extra yam python -m positronic.dagger yambox_check --output_dir=~/dagger/check-1
+   ```
+
+2. Look at each arm. It moves to its start pose, and its gripper closes on nothing with no fault.
+3. Read the first scene in the terminal, then press `r`. The first episode starts.
+4. Look at the arms until the episode ends at 90 s. The arms must not move.
+5. Read the second scene in the terminal, then press `r`.
+6. Press the e-stop. The terminal shows `The e-stop ends the episode`, and the run ends.
+7. Release the e-stop when nobody is in the reach of the arms.
+8. Read the gripper force cap of each arm in each record:
+
+   ```bash
+   grep -A2 gripper_force_cap ~/dagger/check-1/round_0/records/*/*/static.json
+   ```
+
+The check holds when all of these are true:
+
+- The e-stop ended the second episode, and the terminal showed `The e-stop ends the episode`.
+- The arms did not move in the first episode.
+- Each arm stayed at its start pose until each episode ended.
+- Each gripper closed with no fault, and each value of `gripper_force_cap` is 20.
+
+### Round 0, the Train step and round 1
+
+1. On the key host, do steps 1 and 2 of [Train on a Nebius GPU VM](#train-on-a-nebius-gpu-vm), with
+   `--run=yambox-1 --rounds=2`.
+2. On the rig host, make the environment of the policy server once:
+
+   ```bash
+   UV_PROJECT_ENVIRONMENT=.venv-lerobot uv sync --locked --extra lerobot_0_3_3
+   ```
+
+3. In terminal 1 of the rig host, start the teleop service:
+
+   ```bash
+   uv run --locked positronic teleop
+   ```
+
+4. In terminal 2, from the root of the repository, start the rounds:
+
+   ```bash
+   uv run --locked --extra hardware --extra yam python -m positronic.dagger yambox_bottles \
+     --output_dir=~/dagger/yambox-1 --trainer.urls=~/dagger/yambox-1.json --round_0_license=internal \
+     --rig.teleoperator.license=internal --model.license=internal --training_licenses='["internal"]'
+   ```
+
+5. In the browser of the headset, open the page that the banner of the service prints.
+6. Do these steps for each episode of round 0:
+   1. The rig operator sets the scene that the terminal shows, then presses `r`.
+   2. The teleoperator presses B for Ready. `RoundZeroPolicy` drives, and the arms do not move.
+   3. The teleoperator takes over with the clutch, does the task, and hands back with the stick.
+   4. The rig operator presses `s` for success or `f` for failure, or the episode ends at 60 s.
+7. Wait for the checkpoint of round 0. While it waits, the round driver shows `Waiting for the checkpoint of a GPU job`.
+8. Do the steps of the episode again in round 1. ACT drives. The teleoperator takes over when ACT does not do the task.
+9. After the first episode of round 1, stop the round driver with Ctrl+C. Then stop the key host with Ctrl+C.
+
+- **The episodes.** `yambox_bottles` runs 20 episodes in each round. Change it with `--episodes`.
+- **The Train step.** The round driver puts the training data of round 0 in the bucket, and the key host trains it on a
+  VM. The key host deletes the VM after 6 h at the most (`--vm.hours`). The round driver then gets the checkpoint.
+- **The record.** The record of the first episode of round 1 is in `round_1/records` of the output folder. ACT is
+  `base` in its `dagger.active_policy`, and the teleoperator is `manager`.
+- **The stop.** The key host has no VM while it waits for the training data of round 1. So a stop then leaves no VM.

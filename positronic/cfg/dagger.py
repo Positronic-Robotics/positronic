@@ -19,6 +19,10 @@ on a GPU VM (``presigned_trainer``), and the policy server runs in the environme
     uv run --locked --extra hardware --extra yam python -m positronic.dagger yambox_bottles --output_dir=~/dagger/1 \
       --trainer.urls=~/dagger/yambox-1.json --round_0_license=internal --rig.teleoperator.license=internal \
       --model.license=internal --training_licenses='["internal"]'
+
+``yambox_check`` runs round 0 of the check of the yambox rig with nobody in the headset, and no Train step::
+
+    uv run --locked --extra hardware --extra yam python -m positronic.dagger yambox_check --output_dir=~/dagger/check-1
 """
 
 import math
@@ -38,14 +42,15 @@ from positronic.dagger.env_server import EnvServerRig
 from positronic.dagger.expert import CommandTuning, PathTuning
 from positronic.dagger.hardware import HardwareRig
 from positronic.dagger.hold import StepLimit
+from positronic.dagger.keys import NO_LICENSE
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, TABLE_TOP, LiftCubeExpert
 from positronic.dagger.mujoco import LiftCubeRig
 from positronic.dagger.presigned import PresignedTrainer
-from positronic.dagger.rounds import MakeTeleoperator, ModelCommands, Rig, run
+from positronic.dagger.rounds import MakeTeleoperator, ModelCommands, Rig, RoundZeroPolicy, collect_round_0, run
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.drivers.rig_operator import RigOperatorKeys
 from positronic.drivers.roboarm.command import JointPosition
-from positronic.drivers.roboarm.yam.driver import OPEN_GRIP, START_JOINTS
+from positronic.drivers.roboarm.yam.driver import CLOSED_GRIP, OPEN_GRIP, START_JOINTS
 from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.simulator.mujoco.transforms import SetBodyPosition
@@ -334,4 +339,34 @@ yambox_bottles = run.override(
     trainer=presigned_trainer,
     rounds=2,
     episodes=20,
+)
+
+
+@cfn.config(timeout_sec=90.0)
+def rig_check(timeout_sec: float) -> list[Task]:
+    """The two episodes of the check of the yambox rig with nobody in the headset, with the time limit ``timeout_sec``.
+    Each arm moves to the start pose of the YAM driver and closes its gripper on nothing. The person at the rig presses
+    the e-stop in the second episode."""
+    arms = {
+        **{keys.arm_channel(eval_keys.ARM, arm): JointPosition(positions=START_JOINTS) for arm in keys.BIMANUAL_ARMS},
+        **{keys.arm_channel(eval_keys.GRIPPER, arm): CLOSED_GRIP for arm in keys.BIMANUAL_ARMS},
+    }
+    scenes = (
+        'Clear the table, and keep out of the reach of the arms. Do not press the e-stop.',
+        'Clear the table, and keep out of the reach of the arms. Press the e-stop after the episode starts.',
+    )
+    return [Task('hold the arms still', timeout_sec, prepare_args={eval_keys.SCENE: scene, **arms}) for scene in scenes]
+
+
+# Round 0 of ``rig_check`` on the yambox rig, with no Train step. The console of the teleoperator is a second
+# ``RoundZeroPolicy``, so no source sends a command and nobody is in the headset. Each source states the license
+# ``none``, so the DAgger reader drops the records of the check.
+yambox_check = cfn.Config(
+    collect_round_0,
+    rig=yambox_rig.override(**{
+        'teleoperator.console': cfn.Config(RoundZeroPolicy, license=NO_LICENSE),
+        'teleoperator.license': NO_LICENSE,
+    }),
+    tasks=rig_check,
+    round_0_license=NO_LICENSE,
 )
