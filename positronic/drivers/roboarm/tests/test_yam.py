@@ -1181,6 +1181,39 @@ def test_a_late_tick_does_not_let_a_capped_followed_move_change_its_speed_faster
         rig.loop.close()
 
 
+def test_a_capped_followed_move_keeps_its_speed_across_a_stall_longer_than_its_catch_up():
+    accel = 12.0
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
+        sent = []
+        command_joint_pos = rig.vendor.command_joint_pos
+
+        def record(joint_pos: np.ndarray) -> None:
+            sent.append((rig.clock.now(), np.array(joint_pos[:6])))
+            command_joint_pos(joint_pos)
+
+        rig.vendor.command_joint_pos = record
+        for i in range(60):
+            rig.commands.push(command.CartesianPosition(there))
+            wait = next(rig.loop)
+            if isinstance(wait, pimm.Sleep):
+                rig.clock.advance(wait.seconds + (0.1 if i == 40 else 0.0))  # the loop stalls 100 ms at speed
+        times = np.array([t for t, _ in sent])
+        joints = np.array([q for _, q in sent])
+        moves = np.diff(times) > 0  # a loop that wakes late can run a tick again at once, with no time to move in
+        times, joints = times[np.append(True, moves)], joints[np.append(True, moves)]
+        stall = int(np.argmax(np.diff(times)))
+        before = (joints[stall] - joints[stall - 1]) / (times[stall] - times[stall - 1])
+        after = (joints[stall + 2] - joints[stall + 1]) / (times[stall + 2] - times[stall + 1])
+        # Over the stall the arm moves at most `_MAX_CATCH_UP_S` and keeps its speed; then one tick changes it
+        assert np.max(np.abs(after - before)) <= accel * 0.05, 'the speed after the stall dropped faster than the cap'
+    finally:
+        rig.loop.close()
+
+
 def test_a_capped_descent_that_stops_does_not_pass_below_its_stop_height():
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
     try:

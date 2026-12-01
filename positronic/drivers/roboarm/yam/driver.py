@@ -505,7 +505,8 @@ class _Arm(DriverRun[command.CommandType]):
     ) -> None:
         """Command the grip, and the joints toward ``target`` as far as the speed cap ``top`` (the stream cap when None)
         and the acceleration cap ``accel`` allow since the last joints sent: at most one tick with no ``accel``, and at
-        most ``_MAX_CATCH_UP_S`` with one. The speed of the step is over the real time since the last joints sent.
+        most ``_MAX_CATCH_UP_S`` with one. The speed of the step is over the time it covers, so that a stall longer than
+        that leaves the speed as it was, and a tick with no time since the last joints sent keeps it.
         ``receipt`` is of the command that asked for ``target``."""
         sent = self._sent_joints
         if sent is None:
@@ -514,7 +515,7 @@ class _Arm(DriverRun[command.CommandType]):
         elapsed = min(interval, 1 / _CONTROL_HZ if accel is None else self._MAX_CATCH_UP_S)
         top = self._MAX_STREAMED_JOINT_SPEED_RAD_S if top is None else top
         joints = self._next_joints(sent, self._sent_speed, target, elapsed, accel, top)
-        speed = (joints - sent) / interval if interval > 0 else np.zeros_like(sent)
+        speed = (joints - sent) / elapsed if elapsed > 0 else self._sent_speed
         self.command_target(joints, grip, receipt)
         # A step with no acceleration cap can stop from any speed, so the brake must not carry it on
         self._sent_speed = speed if accel is not None else np.zeros_like(speed)
