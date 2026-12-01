@@ -5,6 +5,7 @@ import math
 import os
 import subprocess
 import sys
+import time
 import webbrowser
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -18,6 +19,7 @@ from positronic_model_server.server_wire import ServedAddress, ServedHostPort
 
 import pimm
 import positronic.cfg.webxr
+from pimm.time import EMITTED_WALL
 from positronic import geom
 from positronic.drivers.webrtc import AGE_ORIGIN_TIMELINE
 from positronic.drivers.webxr import WebXR
@@ -59,6 +61,14 @@ HEADSET_CAMERA = 'headset_camera'
 TEXT_ONLY = 'headset_text_only'
 # The field of a page input that asks for the view of a running trial with no task: true or false.
 TASK_HIDDEN = 'headset_task_hidden'
+
+
+def _video_age_now(message: pimm.Message[float | None] | None) -> float | None:
+    """The age in seconds of the video of ``message`` now: its age at the emit plus the time since the emit."""
+    if message is None or message.data is None:
+        return None
+    # Every clock stamps this timeline from the host monotonic clock
+    return message.data + (time.monotonic_ns() - message.time[EMITTED_WALL]) / 1e9
 
 
 class _Headset(pimm.ControlSystem):
@@ -107,11 +117,9 @@ class _Headset(pimm.ControlSystem):
                 self._log_feeds()
             positions = pimm.read_updated(self.controller_positions)
             if positions is not None:
-                buttons, video_age = self.buttons.read(), self.video_age.read()
+                buttons = self.buttons.read()
                 self._service.take_sample(
-                    positions.data,
-                    {} if buttons is None else buttons.data,
-                    None if video_age is None else video_age.data,
+                    positions.data, {} if buttons is None else buttons.data, _video_age_now(self.video_age.read())
                 )
             page_input = pimm.read_updated(self.page_input)
             if page_input is not None and HEADSET_CAMERA in page_input.data:

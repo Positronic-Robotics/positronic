@@ -2617,6 +2617,28 @@ def test_the_headset_bridge_sends_whether_the_service_gets_controller_data(socke
     assert [state['tracked'] for _, state in sent.emitted] == [False, True]
 
 
+def test_the_headset_bridge_adds_the_wait_of_a_sample_in_the_bridge_to_its_video_age(socket_path, monkeypatch):
+    service = TeleopService(ServedUnixSocket(socket_path), 1.0, 60.0, HOLD_SEC)
+    taken = []
+    monkeypatch.setattr(service, 'take_sample', lambda poses, buttons, video_age_sec: taken.append(video_age_sec))
+    bridge = command._Headset(service)
+    bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
+    bridge.view._bind(RecordingEmitter[np.ndarray](), clock=SystemClock())
+    positions, buttons, video_age = ManualCommandReceiver(), ManualCommandReceiver(), ManualCommandReceiver()
+    bridge.controller_positions._bind(positions)
+    bridge.buttons._bind(buttons)
+    bridge.video_age._bind(video_age)
+    bridge.page_input._bind(ManualCommandReceiver())
+    # The page stated 0.1 s, and the sample then waited 0.3 s for the bridge
+    emitted_ns = time.monotonic_ns() - 300_000_000
+    positions.push({webxr.RIGHT: HAND}, ts=emitted_ns)
+    buttons.push({webxr.RIGHT: _buttons()}, ts=emitted_ns)
+    video_age.push(0.1, ts=emitted_ns)
+    next(bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock()))
+    [age] = taken
+    assert 0.4 <= age < 1.0
+
+
 def _until_served(url: str, seconds: float = 10.0) -> None:
     deadline = time.monotonic() + seconds
     while True:
