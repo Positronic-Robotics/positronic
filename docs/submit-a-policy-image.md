@@ -586,8 +586,9 @@ client calls it with `list_artifacts`, and `positronic eval download` downloads 
 - Read `result.json` first. Its `episode_locations` lists the addresses of the episodes. Where it
   is absent, its `attempt_location` gives the address.
 - The route's `prefix` filter is read under the submission's own prefix, so one attempt's
-  episodes are `attempts/<n>/episodes/`. The same attempt holds `logs/` and `timing.jsonl`.
-  `control/` is never listed.
+  episodes are `attempts/<n>/episodes/`. A run of a MolmoSpaces or a RoboLab eval writes
+  `episodes/` and `timing.jsonl` under an attempt ([below](#the-time-of-each-call)). A run of
+  another eval can also write `logs/`, the output of the eval itself. `control/` is never listed.
 - The route pages: pass `after` with the `next` of the page before it. These links expire after
   15 minutes, like the three above.
 - `attempts/<n>/episodes/` is a positronic dataset root. Download the whole tree, and positronic
@@ -595,6 +596,25 @@ client calls it with `list_artifacts`, and `positronic eval download` downloads 
   ([Evaluation](evaluation.md)). The eval's privileged ground-truth is stripped from it.
 - A finished rig plan lists here too, for the account that filed it. Its episodes are under the
   prefix that its `artifacts.result` names ([Eval plans](../client/README.md#eval-plans)).
+
+### The time of each call
+
+`attempts/<n>/timing.jsonl` holds one line for each call that the eval made to your policy in that
+attempt. An attempt with no call has no file. Each line is one JSON object:
+
+| field | content |
+|---|---|
+| `episode` | the id of the episode. Its recording holds the same id in `eval.assignment_id`. |
+| `call` | the place of the call in its episode, from 0, in the order that the eval sent the calls |
+| `sent_at` | when the eval sent the request, in UTC |
+| `received_at` | when the eval received the whole answer, in UTC |
+| `latency_ms` | the time from `sent_at` to `received_at`, in milliseconds |
+| `server_infer_ms` | the `infer_ms` that your server put in the `timing` block of its answer, or `null` where it sent none |
+| `request_bytes` | the size of the request, in bytes, or `null` where the eval did not measure it |
+
+`latency_ms` minus `server_infer_ms` is the transfer of the request and the answer, plus the time
+that your server spent on the call outside `infer_ms`, for example the decode of the request, the
+wait before the call starts and the encode of the answer.
 
 ### Failure reasons
 
