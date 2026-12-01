@@ -492,7 +492,7 @@ class _Arm(DriverRun[command.CommandType]):
     # `_kept_clear` adds the pairs that a step breaks this many times, then scales the step toward rest
     _CLEAR_ROUNDS = 3
     # A turn that comes no nearer than this to its next joints in `turn_after_s` stalls. The same turn, to within
-    # _FAILED_TURN_RAD, does not start again for a target within _FAILED_TURN_M of the one it stalled for.
+    # _FAILED_TURN_RAD, does not start again for a target within _FAILED_TURN_M and _MISS_RAD of the one it stalled for.
     _STALLED_RAD = 0.01
     # A goal of a turn solved again within this of the last one is the same goal, for the stall check
     _SAME_GOAL_RAD = 0.1
@@ -556,7 +556,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._turn_folded = False  # whether the turn takes its folded path
         # When the turn was last checked, the joints sent then, and the joints it moved to then
         self._turn_moved: tuple[float, np.ndarray, np.ndarray] = (0.0, np.zeros(6), np.zeros(6))
-        self._failed_turn: tuple[np.ndarray, np.ndarray] | None = None  # the goal and the target of a turn that stalled
+        # The goal and the arm-base target of a turn that stalled
+        self._failed_turn: tuple[np.ndarray, geom.Transform3D] | None = None
         self._out_of_reach = False  # whether `YamKinematics.reach` last found the followed target out of reach
         # The search of the postures that runs, and the arm-base target it searches for: the followed target, or the
         # goal of the turn
@@ -900,7 +901,8 @@ class _Arm(DriverRun[command.CommandType]):
             answer is not None
             and failed is not None
             and np.max(np.abs(answer - failed[0])) < self._FAILED_TURN_RAD
-            and np.linalg.norm(target.translation - failed[1]) < self._FAILED_TURN_M
+            and np.linalg.norm(target.translation - failed[1].translation) < self._FAILED_TURN_M
+            and (target.rotation.inv * failed[1].rotation).angle <= self._MISS_RAD
         ):
             answer = None  # the same turn stalled for about the same target
         now = self.clock.now()
@@ -951,7 +953,7 @@ class _Arm(DriverRun[command.CommandType]):
                     self._via, self._turn_folded = self._folded_path(turned_from, turning_to), True
                     return turning_to
                 logger.warning(f'The turn to {np.round(turning_to, 3)} stalls at {np.round(sent, 3)}; following')
-                self._failed_turn, self._via = (turning_to, target.translation), []
+                self._failed_turn, self._via = (turning_to, target), []
                 return None
             self._turn_moved = (now, sent, ahead)
         if not self._via and np.max(np.abs(sent - turning_to)) <= self._TURNED_RAD:
