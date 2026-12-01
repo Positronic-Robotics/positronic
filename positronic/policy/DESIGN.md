@@ -404,9 +404,8 @@ a step for each observation, or return its `PolicyEnd`.
 
 `Step.commands` carries commands for the outer processor to interpret; the outermost
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
-processors. The harness records each outermost output under its signal name, timestamped at the decision
-before commands are emitted.
-An output must have a distinct name from observation and command signals.
+processors. The harness records each outermost output under `policy.<name>`, timestamped at the decision
+before commands are emitted. The `policy.` prefix is reserved for these outputs in recordings.
 Codecs decode commands, including empty ones, while
 preserving outputs and the requested wake-up time.
 
@@ -422,7 +421,7 @@ predicted during intervention. Only the selected step contributes auxiliary outp
 A manager's `complete` or `give_up` ends the rollout immediately, even when the base was driving
 or also finishes on that tick. A base that finishes during an intervention ends the rollout on handback.
 
-The recorded signal `dagger.active_policy` contains `base` or `manager` on the first yielded step
+The recorded signal `policy.dagger.active_policy` contains `base` or `manager` on the first yielded step
 and each handoff, including a handoff without a robot command. To label a command, read the
 last owner at or before its emission timestamp. Use the emitted wall time to distinguish
 commands that share one simulated instant. Each child's session metadata is recorded under
