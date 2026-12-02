@@ -52,7 +52,7 @@ from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
 from positronic.dataset.local_dataset import LocalDataset
-from positronic.dataset.transforms.image import Resample
+from positronic.dataset.transforms.image import Resample, ResizeMode
 from positronic.drivers import webxr
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
@@ -1099,19 +1099,19 @@ def test_the_client_stack_resizes_each_camera_image_with_area_averaging():
     cameras = (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
     stack = TeleopModel.client_stack(protocol.SessionParams(cameras=cameras))
 
-    def resizes(spec):
-        if isinstance(spec, dict):
-            if spec.get('name') == TransformImages.WIRE_NAME:
-                yield spec['args']
-            for value in spec.values():
-                yield from resizes(value)
-        elif isinstance(spec, list):
-            for value in spec:
-                yield from resizes(value)
+    def specs(node):
+        if isinstance(node, dict):
+            yield node
+            node = list(node.values())
+        if isinstance(node, list):
+            for value in node:
+                yield from specs(value)
 
-    found = list(resizes(stack))
-    assert [args['paths'] for args in found] == [[[name]] for name in cameras]
-    assert {args['resample'] for args in found} == {Resample.AREA.value}
+    found = list(specs(stack))
+    width, height = VIEW_SIZE
+    for name in cameras:
+        resize = TransformImages(width, height, mode=ResizeMode.PAD, resample=Resample.AREA, paths=[[name]])
+        assert resize.to_spec() in found
 
 
 class _BlankRenderer:
