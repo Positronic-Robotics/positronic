@@ -126,7 +126,7 @@ class RoboarenaClient:
             answer = self._connection.recv(timeout=time_left(deadline))
         except BaseException:
             # A reply that arrives after this read gave up stays queued, and the next inference reads it as its own.
-            self.close()
+            self.close(timeout=time_left(deadline))
             raise
         return deserialize(answer)
 
@@ -154,10 +154,11 @@ class RoboarenaClient:
         except BaseException:
             # An acknowledgement that arrives after this read gave up stays queued, and the next inference reads it
             # as its own.
-            self.close()
+            self.close(timeout=time_left(deadline))
             raise
 
-    def close(self) -> None:
+    def close(self, timeout: float | None = None) -> None:
+        """Close the connection. ``timeout`` shortens the wait for the peer to answer the close."""
         if self._connection is not None:
-            self._connection.close()
+            self._connection.close(timeout=timeout)
             self._connection = None

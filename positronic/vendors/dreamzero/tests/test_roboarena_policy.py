@@ -185,7 +185,7 @@ def play(chunk_rows: int) -> list[tuple[int, dict]]:
 
 def websocket_answering(*replies):
     """A websocket that gives each of `replies` in turn."""
-    return MagicMock(**{'recv.side_effect': list(replies)})
+    return MagicMock(close_timeout=10.0, **{'recv.side_effect': list(replies)})
 
 
 class TestWhatTheServerAsksFor:
