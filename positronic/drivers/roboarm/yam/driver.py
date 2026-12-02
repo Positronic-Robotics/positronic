@@ -486,10 +486,12 @@ class _Arm(DriverRun[command.CommandType]):
         # shutdown keeps the cap in force.
         if not self._shutting_down:
             self._force_cap_n = self._take_gripper_force_cap()
+        # The time of the send is read before the chain takes the command, as each step reads the time it covers
+        sent_at = self.clock.now()
         with _chain_call():
             self.vendor.command_joint_pos(np.append(joints, open_width))
         self._sent_joints = np.array(joints, dtype=np.float64)
-        self._sent_at = self.clock.now()
+        self._sent_at = sent_at
         self._follow = None
 
     def command_target(self, joints: np.ndarray, grip: float, receipt: CommandReceipt | None = None) -> None:
@@ -507,13 +509,15 @@ class _Arm(DriverRun[command.CommandType]):
         ``target``."""
         if self._sent_joints is None:
             raise RuntimeError('the chain has received no joints to step from')
+        now = self.clock.now()
         step = target - self._sent_joints
         farthest = float(np.max(np.abs(step)))
-        max_step = self._MAX_STREAMED_JOINT_SPEED_RAD_S * min(self.clock.now() - self._sent_at, 1 / _CONTROL_HZ)
+        max_step = self._MAX_STREAMED_JOINT_SPEED_RAD_S * min(now - self._sent_at, 1 / _CONTROL_HZ)
         if farthest <= max_step:
             self.command_target(target, grip, receipt)
         else:
             self.command_target(self._sent_joints + step * (max_step / farthest), grip, receipt)
+        self._sent_at = now  # the next step covers the time from this one, also when this one took long to compute
 
     def step_toward(
         self, goal: np.ndarray | geom.Transform3D, grip: float, receipt: CommandReceipt | None = None
