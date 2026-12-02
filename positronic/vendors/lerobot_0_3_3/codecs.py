@@ -13,7 +13,6 @@ from positronic.dataset import transforms
 from positronic.dataset.episode import Episode
 from positronic.dataset.signal import Signal
 from positronic.dataset.transforms.episode import Derive
-from positronic.policy.base import FieldUse
 from positronic.policy.codecs import ACTION, LEROBOT_FEATURES, AbsolutePositionAction, Codec, lerobot_action
 
 
@@ -30,9 +29,6 @@ class PackedPoseAction(Codec):
             return {}
         parts = np.split(np.asarray(data[ACTION]), len(self._fields))
         return self._arms.decode(dict(zip(self._fields, parts, strict=True)))
-
-    def field_use(self, field: str) -> FieldUse:
-        return self._arms.field_use(field)
 
     def _encode_episode(self, episode: Episode) -> Signal[np.ndarray]:
         arms = self._arms.training_encoder(episode)

@@ -5,9 +5,8 @@ from eval_vocabulary.timeline import recording_timeline
 from pimm import Time
 from positronic import keys
 from positronic.dagger import DAGGER_ROUND, RECORD_UID, write_training_data
-from positronic.dagger.keys import CONTROL_SOURCE, SHADOW
-from positronic.dagger.license import SOURCE_META
-from positronic.dagger.reader import DaggerDataset, teleoperator_runs
+from positronic.dagger.license import RECORDED_CONTROL_SOURCE, SOURCE_META
+from positronic.dagger.reader import RECORDED_SHADOW, DaggerDataset, teleoperator_runs
 from positronic.dagger.takeover import Driver
 from positronic.dagger.tests.records import (
     ARM,
@@ -45,7 +44,7 @@ def test_a_record_that_the_teleoperator_drives_from_the_start_is_one_episode_of_
     assert values(episode[ARM]) == [10.0, 11.0, 12.0]
     assert step_numbers(episode[STATE]) == step_numbers(episode[ARM]) == [0, 1, 2]
     assert episode[TASK] == 'lift the cube'
-    assert CONTROL_SOURCE not in episode
+    assert RECORDED_CONTROL_SOURCE not in episode
     assert not set(GROUND_TRUTH) & set(episode)
     assert episode[RECORD_UID] == record.meta[META_UID]
     assert META_UID not in episode.meta
@@ -172,7 +171,7 @@ def test_a_codec_reads_a_training_episode_on_harness_world_and_keeps_the_last_of
 
 def test_a_record_with_no_step_numbers_fails_the_read(tmp_path):
     with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
-        episode.append(CONTROL_SOURCE, Driver.TELEOPERATOR, Time(**{HARNESS_WORLD: PERIOD_NS}))
+        episode.append(RECORDED_CONTROL_SOURCE, Driver.TELEOPERATOR, Time(**{HARNESS_WORLD: PERIOD_NS}))
         episode.append(ARM, np.array([10.0]), Time(**{HARNESS_WORLD: PERIOD_NS}))
 
     before = 'a harness wrote it before it numbered the steps'
@@ -192,7 +191,7 @@ def test_the_steps_without_shadow_count_for_each_source_in_shadow(tmp_path):
     [run] = teleoperator_runs(record, OBSERVATIONS, [ARM])
 
     assert run.steps_without_shadow == {Driver.POLICY: 1, VLA: 2}
-    assert step_numbers(run.episode[f'{SHADOW}.{VLA}.{ARM}']) == [0, 3]
+    assert step_numbers(run.episode[f'{RECORDED_SHADOW}.{VLA}.{ARM}']) == [0, 3]
 
 
 def test_a_record_where_the_teleoperator_drives_no_step_has_no_episode(tmp_path):

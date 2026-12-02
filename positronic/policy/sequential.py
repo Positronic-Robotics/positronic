@@ -76,5 +76,9 @@ class Sequential(Processor[InputT, OutputT, ReturnT]):
     def ordered(self) -> bool:
         return any(component.ordered for component in self._components)
 
+    @property
+    def real_time(self) -> bool:
+        return any(isinstance(component, Processor) and component.real_time for component in self._components)
+
     def to_spec(self) -> dict[str, Any]:
         return {SEQ: [component.to_spec() for component in self._components]}

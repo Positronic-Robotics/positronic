@@ -3,15 +3,15 @@
 ``DaggerDataset`` skips each record that the license rule (``positronic.dagger.license``) drops, and counts it in
 ``dropped_records``.
 
-The reader finds the samples of each step of a record by the step number on ``harness.step``. The steps are the
-numbers from the step number of the first ``control.source`` sample to the highest step number of a label sample. Each
-run of consecutive steps whose ``control.source`` names the teleoperator and whose instruction (``eval.instruction``) is
-the same becomes one training episode. Its ``task`` is that instruction, and its ``record_uid`` is the uid of the
-record. A record can give more than one training episode, so a training episode has no uid. Each label and each shadow
-action ``shadow.<name>.<channel>`` of that episode has its samples at the steps of the run. Each observation has one
-sample at each step: the last value at or before the step. On ``harness.step`` and ``harness.world``, the samples of
-one step have one time: the step number, and the latest ``harness.world`` time of the samples that the training episode
-used up to that step. Each other timeline keeps the time of its sample.
+The reader finds the samples of each step of a record by the step number on ``harness.step``. The steps are the numbers
+from the step number of the first ``policy.control.source`` sample to the highest step number of a label sample. Each
+run of consecutive steps whose ``policy.control.source`` names the teleoperator and whose instruction
+(``eval.instruction``) is the same becomes one training episode. Its ``task`` is that instruction, and its
+``record_uid`` is the uid of the record. A record can give more than one training episode, so a training episode has no
+uid. Each label and each shadow action ``policy.shadow.<name>.<channel>`` of that episode has its samples at the steps
+of the run. Each observation has one sample at each step: the last value at or before the step. On ``harness.step`` and
+``harness.world``, the samples of one step have one time: the step number, and the latest ``harness.world`` time of the
+samples that the training episode used up to that step. Each other timeline keeps the time of its sample.
 ``steps_without_shadow`` counts the steps where a source has no shadow action::
 
     data = DaggerDataset(
@@ -31,16 +31,19 @@ import numpy as np
 
 from pimm import Time
 from positronic import keys
-from positronic.dagger.keys import CONTROL_SOURCE, SHADOW
-from positronic.dagger.license import LicenseRule
+from positronic.dagger.keys import SHADOW
+from positronic.dagger.license import RECORDED_CONTROL_SOURCE, LicenseRule
 from positronic.dagger.takeover import Driver
 from positronic.dataset.dataset import Dataset, FilterDataset
 from positronic.dataset.episode import META_UID, Episode, EpisodeContainer
 from positronic.dataset.signal import Signal
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WORLD
 from positronic.eval import keys as eval_keys
+from positronic.policy.keys import OUTPUT_PREFIX
 
-_SHADOW_PREFIX = f'{SHADOW}.'
+# A record keeps each shadow action f'{SHADOW}.{name}.{channel}' as f'{RECORDED_SHADOW}.{name}.{channel}'.
+RECORDED_SHADOW = f'{OUTPUT_PREFIX}{SHADOW}'
+_SHADOW_PREFIX = f'{RECORDED_SHADOW}.'
 # The uid of the record that a training episode comes from, a static item of the episode.
 RECORD_UID = 'record_uid'
 
@@ -140,9 +143,9 @@ def teleoperator_runs(record: Episode, observations: Collection[str], labels: Se
     name is one of ``observations``, or one of them with a suffix that starts with ``.``."""
     if not labels:
         raise ValueError('The reader takes at least one label')
-    if CONTROL_SOURCE not in record or Driver.TELEOPERATOR not in record[CONTROL_SOURCE].values():
+    if RECORDED_CONTROL_SOURCE not in record or Driver.TELEOPERATOR not in record[RECORDED_CONTROL_SOURCE].values():
         return []
-    if HARNESS_STEP not in record[CONTROL_SOURCE].timelines:
+    if HARNESS_STEP not in record[RECORDED_CONTROL_SOURCE].timelines:
         raise ValueError(
             f'The record {record.meta.get(META_UID)} has no step numbers on {HARNESS_STEP}: a harness wrote it before '
             'it numbered the steps. Leave the record out of the round, or record it again'
@@ -152,7 +155,7 @@ def teleoperator_runs(record: Episode, observations: Collection[str], labels: Se
     last = max((int(sent[-1]) for sent in label_steps.values() if len(sent)), default=None)
     if last is None:
         return []
-    control = record[CONTROL_SOURCE]
+    control = record[RECORDED_CONTROL_SOURCE]
     steps = np.arange(_steps(control)[0], last + 1)
     values = control.values()
     sources = [values[i] for i in _last_at(control, steps)]

@@ -9,7 +9,7 @@ press, so a new value is a new press::
 
 Take over gives the rig to the teleoperator, and Hand back gives it back to the policy, in the step of the press. The
 outputs of each step hold the control record (``control.source``) and the shadow actions of the policy
-(``shadow.policy.*``), and the harness records them::
+(``shadow.policy.*``), and the harness records them under ``policy.``::
 
     serializers = {name: command.serializer for name, command in embodiment.commands.items()}
     Rollout(task, Takeover(policy, teleoperator, serializers), writer)

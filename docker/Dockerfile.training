@@ -2,8 +2,8 @@
 #   docker run --rm -it --gpus all -v $PWD:/positronic -v /datasets:/datasets -v /outputs:/outputs positronic-training \
 #     bash -lc 'uv pip install --no-deps -e /positronic && <your command>'
 # This keeps package metadata in the container while letting live source edits take effect via the bind mount.
-# EXTRAS gives more arguments to `uv sync`. For an image with the ACT trainer and no dev tools:
-#   --build-arg EXTRAS='--extra lerobot_0_3_3 --no-dev'
+# EXTRAS gives more arguments to `uv sync`. The image of the GPU job of a DAgger round (`positronic.dagger.nebius`) has
+# the ACT trainer: --build-arg EXTRAS='--extra lerobot_0_3_3 --no-dev'.
 FROM nvidia/cuda:12.4.1-cudnn-devel-ubuntu22.04
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 RUN apt-get update && apt-get install -y \
