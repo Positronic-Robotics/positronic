@@ -54,54 +54,6 @@ def expand_home(path: str) -> str:
     return os.path.expanduser(path) if path.startswith('~') else path
 
 
-def _cd_target(args: list[str], cur: str | None, path_exists) -> str | None:
-    """Dir after a `cd …` segment. `cd -`, flags, unexpanded variables, and targets that do not
-    exist all -> None (guarded): a failed `cd` leaves the shell in the ORIGINAL dir, so a later
-    command runs there, not at the missing target."""
-    if not args:
-        return os.path.expanduser('~')
-    target = args[0]
-    if target.startswith('-') or '$' in target or '`' in target:
-        return None
-    target = expand_home(target)
-    if not os.path.isabs(target):
-        if cur is None:
-            return None
-        target = os.path.join(cur, target)
-    return target if path_exists(target) else None
-
-
-# git global options that redirect it onto ANOTHER repo than cwd/-C imply; their presence
-# poisons the invocation's dir (fail closed).
-GIT_DIR_REDIRECT_OPTS = ('--git-dir', '--work-tree', '--namespace')
-
-
-def _apply_dash_c(words: list[str], base: str | None) -> str | None:
-    """Apply `-C` values the way git composes them (a relative -C chains onto the previous).
-
-    `--git-dir` / `--work-tree` / `--namespace` redirect git onto a different repo than cwd
-    implies; rather than resolve them, their presence poisons the dir so the invocation is
-    guarded regardless of where it was launched.
-    """
-    i = 0
-    while i < len(words):
-        w = words[i]
-        if w in GIT_DIR_REDIRECT_OPTS or w.startswith(tuple(o + '=' for o in GIT_DIR_REDIRECT_OPTS)):
-            return None
-        if w == '-C':
-            if i + 1 >= len(words) or '$' in words[i + 1] or words[i + 1] == SUBST:
-                return None
-            val = expand_home(words[i + 1])
-            if os.path.isabs(val):
-                base = val
-            elif base is not None:
-                base = os.path.join(base, val)
-            i += 2
-            continue
-        i += 1
-    return base
-
-
 def _heredoc_end(lines: list[str], start: int, dash: bool, delim: str) -> int:
     """The index of the line after the terminator of the heredoc body that starts at line `start`."""
     for i in range(start, len(lines)):
@@ -211,6 +163,54 @@ def _parse_lossy(cmd: str) -> list[Invocation]:
         if m:
             invs.append(Invocation(Tool(m.group(1)), m.group(2).split(), None))
     return invs
+
+
+def _cd_target(args: list[str], cur: str | None, path_exists) -> str | None:
+    """Dir after a `cd …` segment. `cd -`, flags, unexpanded variables, and targets that do not
+    exist all -> None (guarded): a failed `cd` leaves the shell in the ORIGINAL dir, so a later
+    command runs there, not at the missing target."""
+    if not args:
+        return os.path.expanduser('~')
+    target = args[0]
+    if target.startswith('-') or '$' in target or '`' in target:
+        return None
+    target = expand_home(target)
+    if not os.path.isabs(target):
+        if cur is None:
+            return None
+        target = os.path.join(cur, target)
+    return target if path_exists(target) else None
+
+
+# git global options that redirect it onto ANOTHER repo than cwd/-C imply; their presence
+# poisons the invocation's dir (fail closed).
+GIT_DIR_REDIRECT_OPTS = ('--git-dir', '--work-tree', '--namespace')
+
+
+def _apply_dash_c(words: list[str], base: str | None) -> str | None:
+    """Apply `-C` values the way git composes them (a relative -C chains onto the previous).
+
+    `--git-dir` / `--work-tree` / `--namespace` redirect git onto a different repo than cwd
+    implies; rather than resolve them, their presence poisons the dir so the invocation is
+    guarded regardless of where it was launched.
+    """
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w in GIT_DIR_REDIRECT_OPTS or w.startswith(tuple(o + '=' for o in GIT_DIR_REDIRECT_OPTS)):
+            return None
+        if w == '-C':
+            if i + 1 >= len(words) or '$' in words[i + 1] or words[i + 1] == SUBST:
+                return None
+            val = expand_home(words[i + 1])
+            if os.path.isabs(val):
+                base = val
+            elif base is not None:
+                base = os.path.join(base, val)
+            i += 2
+            continue
+        i += 1
+    return base
 
 
 def parse_invocations(
