@@ -1579,15 +1579,22 @@ def test_a_gripper_led_into_a_wall_stops_at_it_and_slides_along_it():
     rig.loop.close()
 
 
-def test_a_fast_move_toward_the_table_slows_with_its_gap():
+def test_a_fast_move_toward_the_table_slows_with_its_gap(monkeypatch):
     rig = Rig(park_after_idle_s=60.0, stream=CLEAR)
     rig.ready()
     above, below = np.array([0.35, -0.10, 0.15]), np.array([0.35, -0.10, -0.10])
     start = YamKinematics().fk(RAISED).translation
     _stream_poses(rig, _line(start, above, _pointing_down(), 2.0) + [geom.Transform3D(above, _pointing_down())] * 100)
+    sent_at, send = [], rig.vendor.command_joint_pos
+
+    def timed_send(joint_pos: np.ndarray) -> None:
+        sent_at.append(rig.clock.now())
+        send(joint_pos)
+
+    monkeypatch.setattr(rig.vendor, 'command_joint_pos', timed_send)
     asked = _stream_poses(rig, [geom.Transform3D(below, _pointing_down())] * 200)
     tips, _ = _gaps(asked)
-    approach = -np.diff(tips) * yam._CONTROL_HZ
+    approach = -np.diff(tips) / np.diff(sent_at)
     # Linearized per tick, the approach keeps to its rate within a rounding of the step
     assert np.all(approach <= CLEAR.approach_rate_per_s * np.maximum(tips[:-1], 0.0) + 0.02)
     assert tips.min() >= -0.001
