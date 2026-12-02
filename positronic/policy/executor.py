@@ -21,6 +21,7 @@ from positronic.utils import check_positive_int
 
 P = ParamSpec('P')
 T = TypeVar('T')
+DEFAULT_MAX_IN_FLIGHT = 16
 
 
 class _UnchargedAnswer(Answer[T]):
@@ -188,7 +189,7 @@ class WaitResult:
 class ExecutionRuntime(Runtime):
     """Own workers and a call limit while sharing the enclosing runtime's episode state."""
 
-    def __init__(self, runtime: Runtime, *, max_in_flight: int):
+    def __init__(self, runtime: Runtime, *, max_in_flight: int = DEFAULT_MAX_IN_FLIGHT):
         check_positive_int(max_in_flight, 'max_in_flight')
         self._runtime = runtime
         self._limit = max_in_flight
@@ -248,7 +249,12 @@ class Executor(Runtime):
     """
 
     def __init__(
-        self, clock: Callable[[], int], *, simulated: bool, charge: InferenceCharge, max_in_flight: int = 16
+        self,
+        clock: Callable[[], int],
+        *,
+        simulated: bool,
+        charge: InferenceCharge,
+        max_in_flight: int = DEFAULT_MAX_IN_FLIGHT,
     ) -> None:
         self._clock = clock
         self._simulated = simulated
