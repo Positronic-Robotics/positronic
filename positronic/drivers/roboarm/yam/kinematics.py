@@ -33,6 +33,14 @@ FOLLOW_STEPS = 7
 CHECK_STEPS = 4
 
 
+def into_range(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+    """``q`` inside ``[lower, upper]``: a joint out of range turns a full turn back in where that fits, as the same
+    pose, and is clipped to its limit where it does not."""
+    q = np.where((q > upper) & (q - 2 * np.pi >= lower), q - 2 * np.pi, q)
+    q = np.where((q < lower) & (q + 2 * np.pi <= upper), q + 2 * np.pi, q)
+    return np.clip(q, lower, upper)
+
+
 # TODO(#517): move this MJCF FK/IK beside `drivers/roboarm/kinematics.py`, in its vocabulary, so the MuJoCo sim
 # (`simulator/mujoco/sim.py`) solves IK through it too.
 class YamKinematics:
@@ -223,11 +231,7 @@ class YamKinematics:
                 target.rotation.as_quat,
                 rot_weight=0.5,
             )
-            q = qpos[self._qpos_ids].copy()
-            # A revolute joint at q ± 2π is the same pose; wrap out-of-range entries back in when they fit.
-            q = np.where((q > upper) & (q - 2 * np.pi >= lower), q - 2 * np.pi, q)
-            q = np.where((q < lower) & (q + 2 * np.pi <= upper), q + 2 * np.pi, q)
-            q = np.clip(q, lower, upper)
+            q = into_range(qpos[self._qpos_ids], lower, upper)
             reached = self.fk(q)
             rot_err = (reached.rotation.inv * target.rotation).angle
             rot_err = min(rot_err, 2 * np.pi - rot_err)
