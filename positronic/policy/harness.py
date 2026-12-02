@@ -1,13 +1,14 @@
 import gc
 import logging
 import math
+import numbers
 import threading
 import time
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from functools import partial
 from typing import Any
@@ -24,7 +25,7 @@ from positronic.dataset.serializers import Serializer, expand_suffixed
 from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.recording import HARNESS_WALL, HARNESS_WORLD
-from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition
+from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointDelta, JointPosition
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import EEFrame
@@ -453,6 +454,27 @@ def refuse_unstated_pose_commands(commands: Commands, stated_poses: Collection[s
         )
 
 
+def contract_types(commands: Commands) -> dict[str, Any]:
+    """``commands`` with the number types of the command contract: joint targets and joint velocities as float32, and
+    each grip target as a Python float.
+
+    A recorded signal keeps the type of its first value and refuses another, so a policy whose answers mix float32 and
+    float64 would stop the episode at the first change.
+    """
+    return {name: _contract_type(name, value) for name, value in commands.items()}
+
+
+def _contract_type(name: str, value: Any) -> Any:
+    match value:
+        case JointPosition(positions=positions):
+            return replace(value, positions=np.asarray(positions, dtype=np.float32))
+        case JointDelta(velocities=velocities):
+            return replace(value, velocities=np.asarray(velocities, dtype=np.float32))
+    if name.partition('.')[0] == keys.TARGET_GRIP and isinstance(value, numbers.Real):
+        return float(value)
+    return value
+
+
 class Harness(pimm.ControlSystem):
     """Run episode lifecycles and emit each policy step's commands immediately.
 
@@ -802,7 +824,8 @@ class Harness(pimm.ControlSystem):
                 emit_started_ns = time.perf_counter_ns()
                 self._telemetry.step()
                 output_time = self._record_time() if self._writer is not None and step.outputs else None
-                messages = {name: self.commands[name].emit(value) for name, value in step.commands.items()}
+                commands = contract_types(step.commands)
+                messages = {name: self.commands[name].emit(value) for name, value in commands.items()}
                 step_ms[telemetry_keys.ATTR_STEP_EMIT_MS] = (time.perf_counter_ns() - emit_started_ns) / 1e6
                 if self._writer is not None:
                     if output_time is not None:

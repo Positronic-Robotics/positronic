@@ -2950,6 +2950,35 @@ def test_a_policy_that_states_no_frames_observes_no_pose():
     assert keys.JOINTS in policy.observations[0]
 
 
+class MixedTypesPolicy(StubPolicy):
+    """A ``StubPolicy`` whose answers alternate between float32 and float64 joint targets, and between a numpy and a
+    Python grip target, as a policy that routes each call to another model can answer."""
+
+    def run(self, runtime) -> PolicyRun:
+        obs = yield
+        while True:
+            single = len(self.observations) % 2 == 0
+            self.observations.append(obs)
+            joints = JointPosition(positions=np.full(7, 0.25, dtype=np.float32 if single else np.float64))
+            grip = np.float32(0.5) if single else 0.5
+            obs = yield Step({keys.ROBOT_COMMAND: joints, keys.TARGET_GRIP: grip}, runtime.time_ns + 1_000_000)
+
+
+def test_answers_of_mixed_number_types_record_as_the_contract_types(tmp_path):
+    commands = []
+    policy = MixedTypesPolicy()
+    answer = run_robot_rollout(policy, ticks=40, commands=commands, writer=LocalDatasetWriter(tmp_path))
+    assert answer.result()[eval_keys.TERMINATED] is True
+    assert len(policy.observations) >= 3
+    assert {command.positions.dtype for command in commands} == {np.dtype(np.float32)}
+    [episode] = LocalDataset(tmp_path)
+    joints = list(episode[keys.TARGET_JOINTS].values())
+    grips = list(episode[keys.TARGET_GRIP].values())
+    assert len(joints) == len(grips) == len(policy.observations)
+    assert {value.dtype for value in joints} == {np.dtype(np.float32)}
+    assert grips == [0.5] * len(grips)
+
+
 POSE_COMMANDS = [
     CartesianPosition(pose=Transform3D(translation=np.array([0.4, 0.5, 0.6]))),
     CartesianDelta(delta=Transform3D(translation=np.array([0.0, 0.0, 0.01]))),

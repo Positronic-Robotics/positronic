@@ -159,6 +159,9 @@ The `robot_command` field says what the arm is asked to do. Build one of the com
 | `JointDelta` | `velocities`: float32 (7,) | Joint velocity command |
 | `CartesianDelta` | `delta`, `frame`: `geom.Transform3D` | Relative motion, composed onto the pose the arm is at when it lands; `frame` is the frame `delta` is expressed in |
 
+The client casts `positions` and `velocities` to float32, and `target_grip` to a float, before it sends and records
+them. So each answer can use float32 or float64.
+
 Every command also takes an optional `mode`, the control law it asks to execute under:
 `PositionControl(stiffness=...)` for a position servo, or `Impedance(kq, kqd, kx, kxd, frame)` for the hybrid
 joint/Cartesian law. Omit the mode — the default — and the arm runs its native law. An impedance `frame` is the point

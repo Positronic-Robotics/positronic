@@ -9,6 +9,7 @@
 - Each span has a level, `call` or `step`, and `POSITRONIC_TELEMETRY_LEVEL` sets the level that a process records. The sidecar that a recording run writes without being asked records at `call`: the pass, each episode, reset and policy call. It no longer records the spans of each control step. Set `POSITRONIC_TELEMETRY_LEVEL=step` to record them. `--timing` records at `step`. `telemetry.span`, `traced`, `record_span` and `start_span` take `level`, and a span above the active level builds no attributes and queues nothing for export
 
 ### Inference
+- The harness casts each joint target and joint velocity that a policy answers to float32, and each grip target to a Python float, before it sends and records them. A recorded signal keeps the type of its first value, so before, an episode stopped with `ValueError: Data dtype float64 doesn't match expected dtype float32` when a policy answered float32 and later float64, for example when it routes calls to two models
 - `python -m positronic.offboard.replay_episode` plays the observations of a recorded episode to a policy server, and prints each command beside the command that the episode recorded. [Replay an episode](../positronic/offboard/README.md#replay-an-episode) tells how to run it on a public DROID episode with three cameras. [Connect your model](connect-your-model.md#test-your-server) tells how to test a server in a simulator and on a recorded episode, and how to expose a server on a public address, with a bearer token and a TLS wire as options
 
 ### Evals
