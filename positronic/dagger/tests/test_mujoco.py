@@ -11,10 +11,10 @@ from positronic import geom, keys
 from positronic.cfg import dagger
 from positronic.cfg.dagger import lift_cube_loaders
 from positronic.dagger.expert import object_key
-from positronic.dagger.keys import CONTROL_SOURCE, SHADOW
-from positronic.dagger.license import SOURCE_META
+from positronic.dagger.license import RECORDED_CONTROL_SOURCE, SOURCE_META
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, CUBE_NAME, FRAMES, TABLE_TOP, LiftCubeExpert
 from positronic.dagger.mujoco import GroundTruthSim, LiftCubeRig
+from positronic.dagger.reader import RECORDED_SHADOW
 from positronic.dagger.rounds import ModelCommands, RoundZeroPolicy, collect
 from positronic.dagger.takeover import Driver, Takeover
 from positronic.dagger.teleoperator import Teleoperator
@@ -87,7 +87,7 @@ def test_an_expert_that_drives_from_the_first_step_lifts_the_cube_and_never_hand
     record = _collect(tmp_path, rig, round_0, Driver.TELEOPERATOR, timeout_sec=10.0)
 
     assert (record[eval_keys.SUCCESS], record[eval_keys.TERMINATED]) == (True, True)
-    assert list(record[CONTROL_SOURCE].values()) == [Driver.TELEOPERATOR]
+    assert list(record[RECORDED_CONTROL_SOURCE].values()) == [Driver.TELEOPERATOR]
     assert record[f'{SOURCE_META[Driver.TELEOPERATOR]}.{TYPE}'] == LiftCubeExpert.WIRE_NAME
     assert record[f'{SOURCE_META[Driver.TELEOPERATOR]}.{LICENSE}'] == 'test'
     assert any(record[GT_STATE_SIGNAL + object_key(CUBE_NAME, GT_STATE_GRIPPER_CONTACT)].values())
@@ -97,10 +97,10 @@ def test_an_expert_that_drives_from_the_first_step_lifts_the_cube_and_never_hand
 def test_the_expert_takes_over_from_a_policy_that_leaves_its_path_and_hands_back(tmp_path, rig):
     record = _collect(tmp_path, rig, lambda embodiment: _Rises(), Driver.POLICY, timeout_sec=6.0)
 
-    sources = list(record[CONTROL_SOURCE].values())
+    sources = list(record[RECORDED_CONTROL_SOURCE].values())
     assert sources.count(Driver.TELEOPERATOR) >= 2
     assert sources.count(Driver.POLICY) >= 2
-    assert len(record[f'{SHADOW}.{Driver.POLICY}.{keys.TARGET_EE_POSE}']) > 0
+    assert len(record[f'{RECORDED_SHADOW}.{Driver.POLICY}.{keys.TARGET_EE_POSE}']) > 0
 
 
 def test_round_0_starts_with_the_policy_for_a_person_and_with_the_scripted_expert_for_an_expert(rig):
@@ -157,7 +157,7 @@ def test_round_0_of_the_headset_config_records_a_takeover_and_a_hand_back_of_a_p
 
     assert (headset.takeovers, headset.hand_backs) == (1, 1)
     [record] = LocalDataset(output / 'round_0' / 'records')
-    assert list(record[CONTROL_SOURCE].values()) == [Driver.POLICY, Driver.TELEOPERATOR, Driver.POLICY]
+    assert list(record[RECORDED_CONTROL_SOURCE].values()) == [Driver.POLICY, Driver.TELEOPERATOR, Driver.POLICY]
     assert len(LocalDataset(output / 'round_0' / 'training_data')) == 1
 
 

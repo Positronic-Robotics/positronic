@@ -60,6 +60,7 @@ from positronic.dataset.video import LibavEncoder
 from positronic.eval import Embodiment, Eval, InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy, PolicyRun, Runtime, Step
+from positronic.policy import keys as policy_keys
 from positronic.policy.harness import Rollout
 from positronic.simulator.env_server.telemetry import ENV_TELEMETRY_DIR
 from positronic.simulator.molmo_spaces import keys as molmo_keys
@@ -153,7 +154,7 @@ def test_a_sim_eval_that_a_person_drives_runs_no_faster_than_the_wall_clock(tmp_
             output_dir=tmp_path / 'recording',
         )
 
-    steps = LocalDataset(tmp_path / 'recording')[0][_STEP]
+    steps = LocalDataset(tmp_path / 'recording')[0][f'{policy_keys.OUTPUT_PREFIX}{_STEP}']
     world, wall = (steps.timestamps(timeline) for timeline in (HARNESS_WORLD, HARNESS_WALL))
     assert world[-1] - world[0] >= 900_000_000
     # The harness reads the wall clock of a step after the world gets to the step. On a loaded host the read of the

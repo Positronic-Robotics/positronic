@@ -38,6 +38,7 @@ USAGE = 'usage'
 END = 'end'
 
 POLICY_META = 'inference.policy'
+OUTPUT_PREFIX = 'policy.'
 DAGGER_ACTIVE_POLICY = 'dagger.active_policy'
 SERVER_META = f'{POLICY_META}.{SERVER}'
 

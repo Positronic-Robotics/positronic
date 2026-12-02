@@ -1,7 +1,7 @@
 """The license rule: training data keeps a record only when each source that drove has a license that the caller
 allows.
 
-The sources are the names in ``control.source``. The license of a source is in the metadata of the source in the
+The sources are the names in ``policy.control.source``. The license of a source is in the metadata of the source in the
 record (``SOURCE_META``): at ``license``, from the ``meta()`` of a local source, and at
 ``server.license``, from the server metadata of a remote source::
 
@@ -15,7 +15,10 @@ from collections.abc import Collection
 from positronic.dagger.keys import CONTROL_SOURCE, NO_LICENSE
 from positronic.dagger.takeover import Driver
 from positronic.dataset.episode import Episode
-from positronic.policy.keys import LICENSE, POLICY_META, SERVER
+from positronic.policy.keys import LICENSE, OUTPUT_PREFIX, POLICY_META, SERVER
+
+# The signal that a record keeps the output ``CONTROL_SOURCE`` in.
+RECORDED_CONTROL_SOURCE = f'{OUTPUT_PREFIX}{CONTROL_SOURCE}'
 
 # The record keeps the metadata of each source under its prefix. The metadata of a ``Takeover`` is the metadata of its
 # policy, with the metadata of its teleoperator under ``Driver.TELEOPERATOR``.
@@ -52,7 +55,7 @@ class LicenseRule:
     @staticmethod
     def _sources(record: Episode) -> set[str]:
         """The name of each source that drove in ``record``."""
-        return set(record[CONTROL_SOURCE].values()) if CONTROL_SOURCE in record else set()
+        return set(record[RECORDED_CONTROL_SOURCE].values()) if RECORDED_CONTROL_SOURCE in record else set()
 
     @staticmethod
     def _licenses(record: Episode, name: str) -> list[str]:

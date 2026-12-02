@@ -188,9 +188,7 @@ def observed_harness():
         harness.deadline_ns._bind(Trace(world.clock), clock=world.clock)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
         policy_run = runtime.start(Observe())
-        step = partial(
-            harness._step, frozenset(), frozenset(), frozenset(), runtime, policy_run, None, _GcSteps(harness._gc)
-        )
+        step = partial(harness._step, frozenset(), frozenset(), runtime, policy_run, None, _GcSteps(harness._gc))
         try:
             yield world, harness, emitters, serializers, calls, step
         finally:
@@ -2625,7 +2623,7 @@ def test_recorded_dagger_ownership_labels_commands_and_an_empty_handback(episode
     answer = h.caller(Rollout(Task('move', 2.0), Dagger(base, Manager()), LocalDatasetWriter(tmp_path)))
     assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
     episode = LocalDataset(tmp_path)[0]
-    ownership = episode[policy_keys.DAGGER_ACTIVE_POLICY]
+    ownership = episode['policy.dagger.active_policy']
     assert list(ownership.values()) == ['base', 'manager', 'base']
     assert list(episode[MOTOR].values()) == [1, 42, 43]
     for (_, stamp), expected_owner in zip(episode[MOTOR], ['base', 'manager', 'manager'], strict=True):
@@ -2633,37 +2631,48 @@ def test_recorded_dagger_ownership_labels_commands_and_an_empty_handback(episode
     assert ownership.timestamps(EMITTED_WORLD)[-1] > episode[MOTOR].timestamps(EMITTED_WORLD)[-1]
 
 
-@pytest.mark.parametrize('engaged', [False, True])
-def test_recorded_manager_ending_keeps_its_final_output(episode_harness, tmp_path, engaged):
+def test_rollout_records_only_the_selected_policy_outputs(episode_harness, tmp_path):
     class Manager(Policy):
         def run(self, runtime):
             yield
-            yield Step({MOTOR: 42} if engaged else {}, runtime.time_ns)
-            yield Step({}, runtime.time_ns, outputs={'final_error': 0.1}, end=PolicyEnd.GIVE_UP)
-            pytest.fail('A terminal step must end the rollout on the tick that records its output')
+            yield Step({}, runtime.time_ns, outputs={'error': 0.3})
+            yield Step({MOTOR: 42}, runtime.time_ns, outputs={'error': 0.2})
+            yield Step({}, runtime.time_ns, outputs={'error': 0.1})
+            return PolicyEnd.GIVE_UP
 
     h = episode_harness
     h.observation.emit(1)
     answer = h.caller(Rollout(Task('move', 2.0), Dagger(EndAfter(calls=5), Manager()), LocalDatasetWriter(tmp_path)))
     assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.GIVE_UP
     episode = LocalDataset(tmp_path)[0]
-    assert list(episode['final_error'].values()) == [0.1]
-    assert list(episode[policy_keys.DAGGER_ACTIVE_POLICY].values()) == (['manager'] if engaged else ['base', 'manager'])
-    assert list(episode[MOTOR].values()) == ([42] if engaged else [1])
+    assert list(episode['policy.error'].values()) == [0.2]
+    assert list(episode['policy.dagger.active_policy'].values()) == ['base', 'manager', 'base']
+    assert list(episode[MOTOR].values()) == [1, 42, 3]
 
 
-def test_policy_outputs_cannot_impersonate_an_unused_command(episode_harness):
-    class OutputOnly(Policy):
+def test_output_and_command_can_share_a_local_name(episode_harness, tmp_path):
+    class Move(Policy):
         def run(self, runtime):
             yield
-            yield Step({}, runtime.time_ns, outputs={MOTOR: 7})
+            yield Step({MOTOR: 1}, runtime.time_ns, outputs={MOTOR: 7})
             return PolicyEnd.COMPLETE
 
     h = episode_harness
     h.observation.emit(1)
-    answer = h.caller(Rollout(Task('move', 2.0), OutputOnly(), h.dataset))
-    with pytest.raises(ValueError, match=MOTOR):
-        _until_answered(h, answer)
+    answer = h.caller(Rollout(Task('move', 2.0), Move(), LocalDatasetWriter(tmp_path)))
+    assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
+    episode = LocalDataset(tmp_path)[0]
+    assert list(episode[MOTOR].values()) == [1]
+    assert list(episode[f'policy.{MOTOR}'].values()) == [7]
+
+
+def test_recorded_observations_cannot_use_the_policy_prefix():
+    with _episode_ports(observed=('policy.error',)) as h:
+        h.observation.emit(1)
+        h.device_observations['policy.error'].emit(1)
+        answer = h.caller(Rollout(Task('move', 2.0), EndAfter(1), h.dataset))
+        with pytest.raises(ValueError, match=r'policy\.error'):
+            _until_answered(h, answer)
 
 
 def test_inputs_are_written_before_the_policy_and_commands_after_emission(episode_harness):
@@ -2767,85 +2776,35 @@ def test_a_step_records_each_output_once_before_its_commands_with_the_number_of_
     assert not answer.done()
     records = [record for record in h.dataset.episodes[0].records if record[0] != eval_keys.INSTRUCTION]
     names = [name for name, _, _ in records]
-    assert names == [POSITION, 'probe.count', 'probe.arm.pose', MOTOR, 'probe.count', 'probe.arm.pose', MOTOR]
-    counts = [(data, ts[HARNESS_STEP], ts[HARNESS_WORLD]) for name, data, ts in records if name == 'probe.count']
+    count, pose = 'policy.probe.count', 'policy.probe.arm.pose'
+    assert names == [POSITION, count, pose, MOTOR, count, pose, MOTOR]
+    counts = [(data, ts[HARNESS_STEP], ts[HARNESS_WORLD]) for name, data, ts in records if name == count]
     assert counts == [(1, 0, 0), (2, 1, 5_000_000)]
     command_walls = [ts[EMITTED_WALL] for name, _, ts in records if name == MOTOR]
-    count_walls = [ts[EMITTED_WALL] for name, _, ts in records if name == 'probe.count']
+    count_walls = [ts[EMITTED_WALL] for name, _, ts in records if name == count]
     assert all(output <= command for output, command in zip(count_walls, command_walls, strict=True))
-    poses = [data.tolist() for name, data, _ in records if name == 'probe.arm.pose']
+    poses = [data.tolist() for name, data, _ in records if name == pose]
     assert poses == [[0.0, 1.0], [0.0, 2.0]]
     for name, _, ts in records:
-        if name.startswith('probe.'):
+        if name.startswith('policy.'):
             assert set(ts) == {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD, HARNESS_STEP}
             assert ts[HARNESS_WORLD] == ts[EMITTED_WORLD]
 
 
-@pytest.mark.parametrize(
-    ('outputs', 'name'),
-    [
-        ({POSITION: 1}, POSITION),
-        ({f'{MOTOR}.extra': 1}, f'{MOTOR}.extra'),
-        ({eval_keys.INSTRUCTION: 1}, eval_keys.INSTRUCTION),
-        ({'probe': {'.x': 1}, 'probe.x': 2}, 'probe.x'),
-    ],
-)
 @pytest.mark.parametrize('records', [True, False], ids=['recording', 'no_writer'])
-def test_an_output_that_names_a_signal_of_the_harness_or_of_another_output_fails_the_step_before_its_commands(
-    episode_harness, outputs, name, records
-):
+def test_two_outputs_that_name_one_signal_fail_the_step_before_its_commands(episode_harness, records):
     h = episode_harness
 
     class Clash(Policy):
         def run(self, runtime):
             yield
             while True:
-                yield Step({MOTOR: 1}, runtime.time_ns, outputs=outputs)
+                yield Step({MOTOR: 1}, runtime.time_ns, outputs={'probe': {'.x': 1}, 'probe.x': 2})
 
     h.observation.emit(10)
     answer = h.caller(Rollout(Task('clash', None), Clash(), h.dataset if records else None))
     next(h.loop)
-    with pytest.raises(PolicyCommandError, match=re.escape(name)):
-        answer.result()
-    assert h.commands.values == []
-
-
-@pytest.mark.parametrize(
-    'name',
-    [
-        'probe.seed',
-        f'{policy_keys.POLICY_META}.session',
-        'probe.seed.x',
-        keys.TASK,
-        eval_keys.TERMINATED,
-        eval_keys.SUCCESS,
-        eval_keys.FAULT,
-        f'{eval_keys.NAMESPACE}.probe',
-    ],
-    ids=[
-        'task_meta',
-        'policy_meta',
-        'under_a_static',
-        'instruction',
-        'harness_ending',
-        'env_ending',
-        'env_fault',
-        'trial_namespace',
-    ],
-)
-def test_an_output_that_names_a_static_item_of_the_record_fails_the_step_before_its_commands(episode_harness, name):
-    h = episode_harness
-
-    class Clash(Policy):
-        def run(self, runtime):
-            yield
-            while True:
-                yield Step({MOTOR: 1}, runtime.time_ns, outputs={name: 1})
-
-    h.observation.emit(10)
-    answer = h.caller(Rollout(Task('clash', None, meta={'probe.seed': 1}), Clash(), h.dataset))
-    next(h.loop)
-    with pytest.raises(PolicyCommandError, match=re.escape(name)):
+    with pytest.raises(PolicyCommandError, match=re.escape('policy.probe.x')):
         answer.result()
     assert h.commands.values == []
 
@@ -3328,10 +3287,7 @@ def test_wake_interval_is_clamped_from_call_start(episode_harness, requested_ns,
     runtime = Executor(lambda: now[0], simulated=False, charge=InferenceCharge.NONE)
     run = runtime.start(Slow())
     try:
-        assert (
-            h.harness._step(frozenset(), frozenset(), frozenset(), runtime, run, None, _GcSteps(h.harness._gc))
-            == expected_ns
-        )
+        assert h.harness._step(frozenset(), frozenset(), runtime, run, None, _GcSteps(h.harness._gc)) == expected_ns
     finally:
         runtime.close()
         run.close()
@@ -3364,7 +3320,7 @@ def test_robot_observation_serialization_and_typed_command_emission():
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
         run = runtime.start(policy)
         try:
-            harness._step(frozenset(), frozenset(RIG_FRAMES), frozenset(), runtime, run, None, _GcSteps(harness._gc))
+            harness._step(frozenset(), frozenset(RIG_FRAMES), runtime, run, None, _GcSteps(harness._gc))
         finally:
             runtime.close()
             run.close()

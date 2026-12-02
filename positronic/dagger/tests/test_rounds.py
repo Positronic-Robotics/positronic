@@ -21,6 +21,8 @@ from positronic.dagger import keys as dagger_keys
 from positronic.dagger.banana_in_bowl import BananaInBowlExpert, layout
 from positronic.dagger.env_server import EnvServerRig
 from positronic.dagger.expert import CommandTuning
+from positronic.dagger.license import RECORDED_CONTROL_SOURCE
+from positronic.dagger.reader import RECORDED_SHADOW
 from positronic.dagger.rounds import (
     LocalTrainer,
     ModelCommands,
@@ -59,7 +61,7 @@ _STUB_MODEL = ModelCommands(
 )
 _NO_MODEL = ModelCommands(labels=_LABELS, convert=('true',), train=('true',), serve=('true',), license='test')
 _LOCAL_TRAINER = LocalTrainer()
-_SHADOW = f'{dagger_keys.SHADOW}.{Driver.POLICY}.{_LABELS[0]}'
+_SHADOW = f'{RECORDED_SHADOW}.{Driver.POLICY}.{_LABELS[0]}'
 
 
 def _joints(arm: str) -> str:
@@ -353,7 +355,7 @@ def test_in_round_0_the_expert_drives_from_the_start_beside_the_round_0_policy_a
 
     assert record[f'{policy_keys.POLICY_META}.{policy_keys.TYPE}'] == RoundZeroPolicy.WIRE_NAME
     assert record[f'{policy_keys.POLICY_META}.{policy_keys.LICENSE}'] == 'test'
-    sources = list(record[dagger_keys.CONTROL_SOURCE].values())
+    sources = list(record[RECORDED_CONTROL_SOURCE].values())
     assert sources == [Driver.TELEOPERATOR]
     assert record[eval_keys.SUCCESS] is True
 
@@ -371,7 +373,7 @@ def test_round_1_runs_the_checkpoint_that_trained_on_the_training_data_of_round_
 @pytest.mark.timeout(600.0)
 def test_the_training_data_of_round_1_holds_the_teleoperator_runs_of_round_0_and_the_corrections_of_round_1(rounds):
     first, second = _record(rounds, 0), _record(rounds, 1)
-    corrections = list(second[dagger_keys.CONTROL_SOURCE].values()).count(Driver.TELEOPERATOR)
+    corrections = list(second[RECORDED_CONTROL_SOURCE].values()).count(Driver.TELEOPERATOR)
     [round_0] = LocalDataset(rounds / 'round_0' / 'training_data')
     training = list(LocalDataset(rounds / 'round_1' / 'training_data'))
 

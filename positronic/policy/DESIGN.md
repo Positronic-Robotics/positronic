@@ -188,10 +188,9 @@ the run processes an observation and returns control to the framework.
 - Each resumption receives observations. It yields commands to execute now
   (possibly none), together with the requested time of the next call, or it
   returns.
-- The run ends the episode by returning a `PolicyEnd` or yielding a final step with that outcome:
+- The run ends the episode when it returns. It returns a `PolicyEnd`:
   `COMPLETE` when it thinks that it did the task, and `GIVE_UP` when it stops
-  before that. The harness emits the final step's commands and records its outputs on the same tick.
-  An ending after the time limit
+  before that. This is a claim, not a verdict. A return after the time limit
   counts as a timeout, and an env's own end in the same framework iteration
   ends the episode in its place. A run around another run returns what that
   run returned.
@@ -354,9 +353,9 @@ It records new inputs before each policy call and commands after emission. Betwe
 samples every millisecond; each sampling pass resets that deadline. Reused inputs keep their
 original timestamps and are not written twice. Privileged inputs stay outside policy observations.
 Inputs include receipt timestamps; commands use the emission timestamps returned by `emit()`.
-The harness also records the `outputs` of each step of the outermost policy once, timestamped at the decision before
-it emits the commands. These are the values that a run chooses to record itself. A dict value expands into suffixed
-signals, as the value of a serializer does. An output that names a signal of the harness fails the step.
+The harness also records the `outputs` of each step of the outermost policy once, under `policy.<name>`. These are the
+values that a run chooses to record itself. A dict value expands into suffixed signals, as the value of a serializer
+does. Two outputs that name one signal fail the step.
 Harness adds `harness.world` and `harness.wall` to every sample, marking when it reads an input
 or emits a command. It also adds `harness.step`, the step number. A command has the number of its step. Each other
 sample, such as an input, has the count of the steps before it. So an input that a step reads has the number of that
@@ -392,7 +391,6 @@ class Step:
     commands: Commands
     resume_at_ns: int
     outputs: Mapping[str, Any] = field(factory=dict)
-    end: PolicyEnd | None = None
 
 
 class PolicyEnd(StrEnum):
@@ -415,23 +413,24 @@ a step for each observation, or return its `PolicyEnd`.
 
 `Step.commands` carries commands for the outer processor to interpret; the outermost
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
-processors, and the harness records the outputs of the outermost policy. When `Step.end` is set, the harness
-finishes the episode on that decision. Codecs decode commands, including empty ones, while preserving outputs and
-the requested wake-up time.
+processors. The harness records each outermost output under `policy.<name>`, timestamped at the decision
+before commands are emitted. The `policy.` prefix is reserved for these outputs in recordings.
+Codecs decode commands, including empty ones, while
+preserving outputs and the requested wake-up time.
 
 `--policy=.dagger` runs the configured `base` and `manager` policies on the same observations.
 The defaults are a remote model and the local teleop service. Use `--policy.base.address.host`
 to select a model host and `--policy.manager` to select a different manager.
 The selector asks for the earlier child deadline and advances both policies on each observation.
-Any manager command selects the manager for the whole robot. A manager that wants to keep control
-between replies must express that on each step, including early wakeups. The teleop client uses
+Any manager command selects the manager for the whole robot. To keep control between replies,
+the manager must emit a command on each step, including early wakeups. The teleop client uses
 `HoldLatestCommands` for this. A channel omitted by the selected policy receives no new target.
-On an empty, nonterminal manager step, the base supplies its current step, which can come from a trajectory
-predicted during intervention.
+When the manager yields no commands, the base supplies its current step, which can come from a trajectory
+predicted during intervention. Only the selected step contributes auxiliary outputs to the recording.
 A manager's `complete` or `give_up` ends the rollout immediately, even when the base was driving
 or also finishes on that tick. A base that finishes during an intervention ends the rollout on handback.
 
-The recorded signal `dagger.active_policy` contains `base` or `manager` at the first decision
+The recorded signal `policy.dagger.active_policy` contains `base` or `manager` on the first yielded step
 and each handoff, including a handoff without a robot command. To label a command, read the
 last owner at or before its emission timestamp. Use the emitted wall time to distinguish
 commands that share one simulated instant. Each child's session metadata is recorded under

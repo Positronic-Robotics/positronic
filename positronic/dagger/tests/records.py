@@ -10,8 +10,8 @@ import numpy as np
 
 from pimm import Time
 from positronic import keys
-from positronic.dagger.keys import CONTROL_SOURCE, SHADOW
-from positronic.dagger.license import SOURCE_META, LicenseRule
+from positronic.dagger.license import RECORDED_CONTROL_SOURCE, SOURCE_META, LicenseRule
+from positronic.dagger.reader import RECORDED_SHADOW
 from positronic.dagger.takeover import Driver
 from positronic.dataset.episode import Episode
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
@@ -27,7 +27,7 @@ STATE = keys.JOINTS
 OBSERVATIONS = [keys.ROBOT_STATE]
 # Signals of the record that are not observations of the rig: the ground truth of the simulator.
 GROUND_TRUTH = ['sim_state', 'gt_state.objects.cube.pose']
-SHADOW_ARM = f'{SHADOW}.{Driver.POLICY}.{ARM}'
+SHADOW_ARM = f'{RECORDED_SHADOW}.{Driver.POLICY}.{ARM}'
 PERIOD_NS = 20_000_000
 ALLOWED = 'apache-2.0'
 RULE = LicenseRule({ALLOWED})
@@ -91,10 +91,10 @@ def write_record(
             if instructions is not None and i in instructions:
                 episode.append(eval_keys.INSTRUCTION, instructions[i], _at(ns + read, i))
             if recorded != step.source:
-                episode.append(CONTROL_SOURCE, str(step.source), _at(ns, i))
+                episode.append(RECORDED_CONTROL_SOURCE, str(step.source), _at(ns, i))
                 recorded = step.source
             for name in step.shadow:
-                episode.append(f'{SHADOW}.{name}.{ARM}', np.array([20.0 + i]), _at(ns, i))
+                episode.append(f'{RECORDED_SHADOW}.{name}.{ARM}', np.array([20.0 + i]), _at(ns, i))
             episode.append(ARM, np.array([10.0 + i]), _at(ns + command, i))
             if i != grip_missing_at:
                 episode.append(GRIP, float(i), _at(ns + grip, i))

@@ -9,8 +9,8 @@ from positronic_wire.wire import SESSION_PATH, UnixSocketAddress
 import pimm
 from positronic import keys
 from positronic.cfg import dagger
-from positronic.dagger import keys as dagger_keys
 from positronic.dagger.hardware import HardwareRig
+from positronic.dagger.license import RECORDED_CONTROL_SOURCE
 from positronic.dagger.presigned import PresignedTrainer, write_rig_urls
 from positronic.dagger.rounds import ModelCommands, RoundZeroPolicy, run
 from positronic.dagger.takeover import Driver
@@ -84,7 +84,7 @@ def test_round_0_on_a_hardware_rig_records_a_takeover_through_the_teleop_service
 
     assert headset.takeovers == 1
     [record] = LocalDataset(output / 'round_0' / 'records')
-    sources = list(record[dagger_keys.CONTROL_SOURCE].values())
+    sources = list(record[RECORDED_CONTROL_SOURCE].values())
     assert sources == [Driver.POLICY, Driver.TELEOPERATOR]
     assert record.static[f'{policy_keys.POLICY_META}.{Driver.TELEOPERATOR}.{policy_keys.LICENSE}'] == 'test'
     server_type = f'{policy_keys.POLICY_META}.{Driver.TELEOPERATOR}.{policy_keys.SERVER}.{policy_keys.TYPE}'

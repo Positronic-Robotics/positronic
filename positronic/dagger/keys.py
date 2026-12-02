@@ -3,9 +3,9 @@
 # The value of a missing license: a source that states no license, or that states the license `none`.
 NO_LICENSE = 'none'
 
-# The signal of the control record of a ``Takeover``.
+# The output of the control record of a ``Takeover``.
 CONTROL_SOURCE = 'control.source'
-# The record keeps each shadow action of a source as f'{SHADOW}.{name}.{channel}'.
+# A ``Takeover`` outputs each shadow action of a source as f'{SHADOW}.{name}.{channel}'.
 SHADOW = 'shadow'
 # The observation key that a ``Takeover`` adds to the observation of its teleoperator: a ``ControlObservation`` as plain
 # data.
