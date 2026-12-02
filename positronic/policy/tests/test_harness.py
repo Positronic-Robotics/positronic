@@ -53,6 +53,7 @@ from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError
 from positronic.policy.dagger import Dagger, Help, HelpKind
 from positronic.policy.executor import Executor, _UnchargedAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
+from positronic.policy.keys import DAGGER_HELP, DAGGER_HELP_ANSWER
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.remote import round_trip
 from positronic.policy.sequential import Sequential
@@ -2654,8 +2655,9 @@ def test_rollout_records_a_help_request_and_its_result_and_sends_no_command_whil
     assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
     episode = LocalDataset(tmp_path)[0]
     assert list(episode[MOTOR].values()) == [1, 4]
-    assert [json.loads(value) for value in episode['policy.dagger.help'].values()] == [request.model_dump(mode='json')]
-    [result] = [json.loads(value) for value in episode['policy.dagger.help_answer'].values()]
+    recorded = {name: episode[f'{policy_keys.OUTPUT_PREFIX}{name}'] for name in (DAGGER_HELP, DAGGER_HELP_ANSWER)}
+    assert [json.loads(value) for value in recorded[DAGGER_HELP].values()] == [request.model_dump(mode='json')]
+    [result] = [json.loads(value) for value in recorded[DAGGER_HELP_ANSWER].values()]
     assert (result['outcome'], result['answer'], result['n']) == ('answered', 'yes', 1)
 
 

@@ -19,31 +19,6 @@ from positronic.utils import merge_compatible
 from positronic.utils.lazy import OverlayMapping
 
 
-class _ChildRuntime(ExecutionRuntime):
-    """Keep one child's metadata under its role and expose its declared pose frames."""
-
-    def __init__(self, runtime: Runtime, role: 'Dagger.Role', meta: dict[str, Any]):
-        super().__init__(runtime)
-        self._role = role
-        self.frames = ee_frames(meta)
-
-    def set_metadata(self, name: str, value: Any) -> None:
-        if name == EE_FRAMES:
-            # TODO: Revisit this metadata merge if each pose carries its own frame.
-            self.frames = merge_compatible(self.frames, parse_ee_frames(value))
-        super().set_metadata(f'{self._role.value}.{name}', value)
-
-    def advance(self, run: PolicyRun, withheld: frozenset[str], obs: Obs, dagger: dict[str, Any]) -> Step | PolicyEnd:
-        try:
-            step = run.send(OverlayMapping(obs, add={keys.DAGGER: dagger}, remove=withheld))
-        except StopIteration as end:
-            return policy_end(end)
-        if step is None:
-            raise TypeError('A child policy must yield a Step for each observation')
-        refuse_unstated_pose_commands(step.commands, self.frames.keys())
-        return step
-
-
 class _Value(BaseModel):
     model_config = ConfigDict(frozen=True, extra='forbid')
 
@@ -130,6 +105,31 @@ class _HelpState:
             return {}
         self.waiting = Help.model_validate(request)
         return {keys.DAGGER_HELP: self.waiting.model_dump_json()}
+
+
+class _ChildRuntime(ExecutionRuntime):
+    """Keep one child's metadata under its role and expose its declared pose frames."""
+
+    def __init__(self, runtime: Runtime, role: 'Dagger.Role', meta: dict[str, Any]):
+        super().__init__(runtime)
+        self._role = role
+        self.frames = ee_frames(meta)
+
+    def set_metadata(self, name: str, value: Any) -> None:
+        if name == EE_FRAMES:
+            # TODO: Revisit this metadata merge if each pose carries its own frame.
+            self.frames = merge_compatible(self.frames, parse_ee_frames(value))
+        super().set_metadata(f'{self._role.value}.{name}', value)
+
+    def advance(self, run: PolicyRun, withheld: frozenset[str], obs: Obs, dagger: dict[str, Any]) -> Step | PolicyEnd:
+        try:
+            step = run.send(OverlayMapping(obs, add={keys.DAGGER: dagger}, remove=withheld))
+        except StopIteration as end:
+            return policy_end(end)
+        if step is None:
+            raise TypeError('A child policy must yield a Step for each observation')
+        refuse_unstated_pose_commands(step.commands, self.frames.keys())
+        return step
 
 
 class Dagger(Policy):
