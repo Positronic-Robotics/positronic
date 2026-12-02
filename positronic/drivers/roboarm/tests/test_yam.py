@@ -1263,6 +1263,24 @@ def test_a_short_capped_jump_keeps_the_tool_near_its_line_and_does_not_pass_the_
         rig.loop.close()
 
 
+@pytest.mark.parametrize('way', [(0.3, 0.0, 0.0), (0.2, 0.2, -0.2)])
+def test_a_capped_stream_that_turns_back_at_speed_keeps_the_tool_near_its_line(way):
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        far = start.translation + np.array(way)
+        poses = _line(start.translation, far, start.rotation, 0.6) + _line(far, start.translation, start.rotation, 0.6)
+        asked = _stream_poses(rig, poses + [poses[-1]] * 200)
+        line = np.array(way) / np.linalg.norm(way)
+        tool = np.array([YamKinematics().fk(q).translation for q in asked]) - start.translation
+        off = np.max(np.linalg.norm(tool - np.outer(tool @ line, line), axis=1))
+        assert off < 0.02, f'the tool left its line by {1000 * off:.1f} mm'
+        assert np.linalg.norm(tool[-1]) < 0.001, 'the tool did not come back to its start'
+    finally:
+        rig.loop.close()
+
+
 @pytest.mark.parametrize('ticks', [np.full(300, 0.01), _uneven_ticks(300)], ids=['even', 'uneven'])
 @pytest.mark.parametrize('turn', [3.0, -3.0])
 def test_a_capped_followed_move_that_runs_into_a_joint_limit_stops_there_within_the_cap(turn, ticks):

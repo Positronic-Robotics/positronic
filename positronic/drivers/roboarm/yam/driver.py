@@ -553,13 +553,13 @@ class _Arm(DriverRun[command.CommandType]):
         raw = step / elapsed
         moving = raw != 0
         wanted = raw * min(1.0, float(np.min(limit[moving] / np.abs(raw[moving]), initial=1.0)))
-        # A joint that slows down takes its own capped change, so it brakes in time. The joints that speed up share one
-        # scale, so from rest the step turns less off the line to ``target``.
+        # One scale for the change of every joint keeps the tool near its line, also when the target turns back
         change, cap = wanted - sent_speed, accel * elapsed
-        slows = change * sent_speed < 0
-        speeding_up = np.where(slows, 0.0, np.abs(change))
-        scale = min(1.0, cap / max(float(np.max(speeding_up)), 1e-12))
-        speed = sent_speed + np.where(slows, np.clip(change, -cap, cap), change * scale)
+        speed = sent_speed + change * min(1.0, cap / max(float(np.max(np.abs(change))), 1e-12))
+        # A joint that moves toward its target faster than it can stop from slows by as much of the cap as it needs
+        late = (np.sign(speed) == np.sign(step)) & (np.abs(speed) > limit)
+        floor = np.maximum(limit, np.abs(sent_speed) - cap)
+        speed = np.where(late, np.sign(speed) * np.minimum(np.abs(speed), floor), speed)
         # Each joint also brakes for its limit, so that it stops there within the cap when its target jumps back
         lower, upper = self._joint_range
         speed = np.clip(speed, -_stop_speed(sent - lower, accel, elapsed), _stop_speed(upper - sent, accel, elapsed))
