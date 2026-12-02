@@ -73,8 +73,8 @@ class StreamTuning:
             raise ValueError(f'fingertip_clearance_m needs a finite value, not {self.fingertip_clearance_m}')
 
 
-# A stream with the joint speed cap and no acceleration cap
-UNLIMITED_STREAM = StreamTuning()
+# The stream defaults: the joint speed cap, and no acceleration cap
+DEFAULT_STREAM = StreamTuning()
 
 
 def distances(points: np.ndarray, boxes: tuple[Box, ...]) -> tuple[np.ndarray, np.ndarray]:

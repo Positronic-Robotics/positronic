@@ -168,9 +168,9 @@ def box(lower: list[float], upper: list[float]) -> 'Box':
 def yam_stream(obstacles: list['Box'], **fields: float | None) -> 'StreamTuning':
     """How a streamed target moves a YAM arm, and the obstacles in the world frame that the arm keeps clear of. See
     ``positronic/drivers/roboarm/yam/README.md``."""
-    from positronic.drivers.roboarm.yam.stream import UNLIMITED_STREAM
+    from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM
 
-    return dataclasses.replace(UNLIMITED_STREAM, obstacles=tuple(obstacles), **fields)
+    return dataclasses.replace(DEFAULT_STREAM, obstacles=tuple(obstacles), **fields)
 
 
 # The yambox station in the world frame of `yam_bimanual_yambox` (measured 2026-11-28). The feet of the arms stand at

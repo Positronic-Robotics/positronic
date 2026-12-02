@@ -49,7 +49,7 @@ from positronic.drivers.roboarm.yam.kinematics import (
     YamKinematics,
     into_range,
 )
-from positronic.drivers.roboarm.yam.stream import UNLIMITED_STREAM, Box, StreamTuning, bounded_step, distances
+from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM, Box, StreamTuning, bounded_step, distances
 from positronic.drivers.utils import RecoveryOutcome
 from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
@@ -226,7 +226,7 @@ class Rig:
         compensation=I2RT_COMPENSATION,
         gripper_force_cap_n=None,
         grasp_tuning=None,
-        stream=UNLIMITED_STREAM,
+        stream=DEFAULT_STREAM,
         base_pose=None,
         driver: yam.Robot | None = None,
     ):
@@ -735,7 +735,7 @@ def test_the_yambox_station_caps_the_stream_acceleration_and_the_other_bimanual_
     yambox = embodiment_cfg.yam_bimanual_yambox.kwargs['stream'].instantiate()
     assert yambox == roboarm_cfg.yambox_stream.instantiate()
     assert yambox.max_joint_accel_rad_s2 is not None
-    assert embodiment_cfg.yam_bimanual.kwargs['stream'].instantiate() == UNLIMITED_STREAM
+    assert embodiment_cfg.yam_bimanual.kwargs['stream'].instantiate() == DEFAULT_STREAM
 
 
 # The height of the arm-base frame of each bimanual embodiment under the earlier model.
