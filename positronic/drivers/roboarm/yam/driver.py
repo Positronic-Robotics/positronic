@@ -665,20 +665,20 @@ class _Arm(DriverRun[command.CommandType]):
         return target
 
     def _ik(self, world_pose: geom.Transform3D, q: np.ndarray) -> np.ndarray:
-        """IK in the arm-base frame; the nearest pose in the posture of ``q`` for a pose out of reach."""
+        """IK in the arm-base frame; raise ValueError, with the miss of the nearest pose in the posture of ``q``, where
+        the IK finds no answer."""
         target = self._checked_target(world_pose)
         solution = self._kin.ik(target, q, *self._joint_range)
         if solution is not None:
             return solution
-        # rules-allow: swallowed-error — a pose out of reach goes as near as it can; the warning names the miss
-        nearest = self._kin.reach(target, q, *self._joint_range)
-        pos, rot = self._kin.miss(target, nearest)
-        off = f'{pos * 1000:.0f} mm and {np.degrees(rot):.0f}° off'
-        logger.warning(f'{world_pose} is out of reach; moving to the nearest pose, {off}')
-        return nearest
+        pos, rot = self._kin.miss(target, self._kin.reach(target, q, *self._joint_range))
+        raise ValueError(
+            f'{world_pose} has no IK answer; the nearest pose of this posture is {pos * 1000:.0f} mm and '
+            f'{np.degrees(rot):.0f}° off'
+        )
 
     def to_joints(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
-        """Convert a command to joint targets; reject unsupported modes. A pose out of reach gives its nearest pose."""
+        """Convert a command to joint targets; reject unsupported modes, and a pose with no IK answer."""
         # TODO: accept the modes the arm can run instead of leaving them to what a command omits. Its
         # joints are position-servoed, so `PositionControl` names the rule already running.
         command.require_native_mode(cmd, 'YAM')

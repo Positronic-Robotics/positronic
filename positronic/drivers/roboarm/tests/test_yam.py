@@ -1280,16 +1280,26 @@ def test_a_streamed_pose_too_far_to_take_is_refused_and_the_arm_keeps_following(
     assert np.linalg.norm(YamKinematics().fk(asked[-1]).translation - there.translation) < 0.001
 
 
-def test_a_blocking_move_out_of_reach_moves_to_the_nearest_pose_and_warns(world, rig, caplog):
+def test_a_blocking_move_out_of_reach_is_refused_with_its_miss_and_the_arm_stays(world, rig):
     rig.rest()
     start = YamKinematics().fk(RAISED)
     far = geom.Transform3D(np.array([1.0, 0.0, 0.30]), start.rotation)
     answer = _sync_caller(world, rig)(command.CartesianPosition(far))
     _until_answered(rig, answer)
+    with pytest.raises(ValueError, match='has no IK answer; the nearest pose of this posture is [0-9]+ mm'):
+        answer.result()
+    np.testing.assert_allclose(rig.vendor._pos[:6], PARK, atol=0.005)
+
+
+def test_a_blocking_move_from_park_reaches_a_pose_that_the_ik_from_park_alone_misses(world, rig):
+    rig.rest()
+    there = YamKinematics().fk(np.array([1.17, 2.614, 0.458, -1.562, -0.788, -0.029]))
+    answer = _sync_caller(world, rig)(command.CartesianPosition(there))
+    _until_answered(rig, answer)
     answer.result()
-    reached = YamKinematics().fk(rig.vendor._pos[:6]).translation
-    assert np.linalg.norm(reached - far.translation) < 0.3
-    assert 'out of reach; moving to the nearest pose' in caplog.text
+    reached = YamKinematics().fk(rig.vendor._pos[:6])
+    assert np.linalg.norm(reached.translation - there.translation) < 0.002
+    assert (reached.rotation.inv * there.rotation).angle < 0.02
 
 
 # i2rt halts the chain when a joint reads this far past its limits (i2rt motor_chain_robot.py:254).
