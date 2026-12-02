@@ -11,7 +11,7 @@ from positronic.eval import InferenceCharge
 from positronic.policy import keys
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import PolicyCommandError
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import Dagger, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult
 from positronic.policy.executor import Executor
 from positronic.policy.processors import EndOnField
 from positronic.policy.sequential import Sequential
@@ -23,6 +23,8 @@ class Script(Policy):
         self.metadata = meta or {}
         self.runtime_meta = runtime_meta or {}
         self.closed = False
+        # The ``DAGGER`` observation of each step
+        self.seen = []
 
     def meta(self):
         return self.metadata
@@ -31,11 +33,12 @@ class Script(Policy):
         try:
             for name, value in self.runtime_meta.items():
                 runtime.set_metadata(name, value)
-            yield
+            obs = yield
             for step in self.steps:
+                self.seen.append(obs.get(keys.DAGGER))
                 if isinstance(step, PolicyEnd):
                     return step
-                yield step
+                obs = yield step
             pytest.fail('Script advanced past its last step')
         finally:
             self.closed = True
@@ -87,12 +90,14 @@ def test_base_end_waits_until_handback(runtime):
         assert stop.value.value is PolicyEnd.COMPLETE
 
 
+@pytest.mark.parametrize('asks', [False, True])
 @pytest.mark.parametrize('engaged', [False, True])
 @pytest.mark.parametrize('manager_end', list(PolicyEnd))
 @pytest.mark.parametrize('base_ends', [False, True])
-def test_manager_ending_wins(runtime, engaged, manager_end, base_ends):
+def test_manager_ending_wins(runtime, asks, engaged, manager_end, base_ends):
     base_end = PolicyEnd.GIVE_UP if manager_end == PolicyEnd.COMPLETE else PolicyEnd.COMPLETE
-    base = Script(Step({'motor': 1}, 20), base_end if base_ends else Step({'motor': 2}, 20))
+    first = {'motor': 1, keys.HELP: TAKEOVER.model_dump(mode='json')} if asks else {'motor': 1}
+    base = Script(Step(first, 20), base_end if base_ends else Step({'motor': 2}, 20))
     manager = Sequential(
         EndOnField(), Script(Step({'grip': 1} if engaged else {}, 10), Step({keys.END: manager_end.value}, 10))
     )
@@ -101,6 +106,62 @@ def test_manager_ending_wins(runtime, engaged, manager_end, base_ends):
         with pytest.raises(StopIteration) as stop:
             run.send({})
         assert stop.value.value is manager_end
+
+
+APPROVE = Help(kind=HelpKind.APPROVE, cause='Is the cup in the gripper?')
+TAKEOVER = Help(kind=HelpKind.TAKEOVER, cause='The cup slipped')
+
+
+def _press(answer: str, time: int) -> dict:
+    return {keys.ANSWER: {'answer': answer, 'time': time}}
+
+
+def test_the_robot_holds_while_a_help_request_waits(runtime):
+    asks = {'motor': 2, keys.HELP: APPROVE.model_dump(mode='json')}
+    base = Script(Step({'motor': 1}, 20), Step(asks, 20), Step({'motor': 3}, 20), Step({'motor': 4}, 20))
+    manager = Script(Step({}, 10), Step({}, 10), Step({}, 10), Step(_press('yes', 5), 10))
+    with closing(runtime.start(Dagger(base, manager))) as run:
+        assert run.send({}) == Step({'motor': 1}, 10, {keys.DAGGER_ACTIVE_POLICY: 'base'})
+        assert run.send({}) == Step({}, 10, {keys.DAGGER_HELP: APPROVE.model_dump_json()})
+        assert run.send({}) == Step({}, 10)
+        result = HelpResult(request=APPROVE, outcome=HelpOutcome.ANSWERED, answer=HelpAnswer.YES, n=1)
+        assert run.send({}) == Step({'motor': 4}, 10, {keys.DAGGER_HELP_ANSWER: result.model_dump_json()})
+    assert [seen['help'] for seen in manager.seen] == [None, None, *[APPROVE.model_dump(mode='json')] * 2]
+
+
+def test_the_answer_of_the_manager_reaches_the_base_in_the_step_of_the_answer(runtime):
+    asks = {keys.HELP: APPROVE.model_dump(mode='json')}
+    base = Script(Step(asks, 20), Step({}, 20), Step(asks, 20), Step({}, 20), Step({}, 20))
+    manager = Script(Step({}, 10), Step(_press('no', 5), 10), Step(_press('no', 5), 10), Step(_press('yes', 7), 10))
+    with closing(runtime.start(Dagger(base, manager))) as run:
+        for _ in range(4):
+            run.send({})
+    first = {'request': APPROVE.model_dump(mode='json'), 'outcome': 'answered', 'answer': 'no', 'n': 1}
+    # The press that answered the first request does not answer the second.
+    assert [seen['help_answer'] for seen in base.seen] == [None, first, first, {**first, 'answer': 'yes', 'n': 2}]
+
+
+def test_a_hand_back_ends_a_waiting_request(runtime):
+    base = Script(Step({keys.HELP: TAKEOVER.model_dump(mode='json')}, 20), *(Step({'motor': i}, 20) for i in range(3)))
+    manager = Script(Step({}, 10), Step({'grip': 1}, 10), Step({}, 10), Step({}, 10))
+    with closing(runtime.start(Dagger(base, manager))) as run:
+        assert run.send({}).commands == {}
+        assert run.send({}).commands == {'grip': 1}
+        result = HelpResult(request=TAKEOVER, outcome=HelpOutcome.HANDED_BACK, n=1)
+        assert run.send({}) == Step(
+            {'motor': 1}, 10, {keys.DAGGER_ACTIVE_POLICY: 'base', keys.DAGGER_HELP_ANSWER: result.model_dump_json()}
+        )
+    assert base.seen[2]['help_answer'] == result.model_dump(mode='json')
+
+
+def test_each_child_sees_who_drives_and_the_base_sees_each_handoff_in_its_step(runtime):
+    base = Script(*(Step({'motor': i}, 20) for i in range(4)))
+    manager = Script(Step({}, 10), Step({'grip': 1}, 10), Step({'grip': 2}, 10), Step({}, 10))
+    with closing(runtime.start(Dagger(base, manager))) as run:
+        for _ in range(4):
+            run.send({})
+    assert [seen['active_policy'] for seen in base.seen] == ['base', 'manager', 'manager', 'base']
+    assert [seen['active_policy'] for seen in manager.seen] == [None, 'base', 'manager', 'manager']
 
 
 def test_handback_does_not_replay_a_suppressed_base_step(runtime):

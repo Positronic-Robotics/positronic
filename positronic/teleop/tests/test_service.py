@@ -60,9 +60,10 @@ from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, InferenceClient
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import PolicyEnd, Step
+from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.metadata import ACTION
+from positronic.policy.dagger import Dagger, DaggerObservation, Help, HelpKind
 from positronic.policy.executor import Executor
 from positronic.policy.keys import END
 from positronic.policy.processors import EndOnField, HoldLatestCommands
@@ -117,6 +118,7 @@ BIMANUAL_OBS = {
 ARM_COMMANDS = {arm: keys.arm_channel(keys.ROBOT_COMMAND, arm) for arm in keys.BIMANUAL_ARMS}
 ARM_TARGET_GRIPS = {arm: keys.arm_channel(keys.TARGET_GRIP, arm) for arm in keys.BIMANUAL_ARMS}
 HOLD_SEC = 0.2
+APPROVE = Help(kind=HelpKind.APPROVE, cause='Is the cube in the gripper?')
 
 
 def _buttons(trigger=0.0, stick=0.0, a=0.0, b=0.0, presses: dict[Button, int] | None = None) -> ControllerButtons:
@@ -230,6 +232,14 @@ class TestButtonMap:
         assert buttons.events(_buttons(), 310_000_000) == []
         assert buttons.events(_buttons(b=1.0), 320_000_000) == []
         assert buttons.events(_buttons(b=1.0), 620_000_000) == [Event.COMPLETE]
+
+    def test_with_answers_a_press_of_b_is_yes_and_of_the_stick_is_no_and_neither_holds(self):
+        buttons = _map(HOLD_SEC)
+        assert buttons.events(_buttons(b=1.0), 0, answers=True) == [Event.YES]
+        assert buttons.events(_buttons(b=1.0), 300_000_000, answers=True) == []
+        assert buttons.events(_buttons(), 310_000_000) == []
+        assert buttons.events(_buttons(stick=1.0), 320_000_000, answers=True) == [Event.NO]
+        assert buttons.events(_buttons(stick=1.0), 700_000_000) == []
 
     def test_the_map_of_the_left_controller_reads_only_x(self):
         buttons = _map(HOLD_SEC, buttons=(Button.X,))
@@ -449,6 +459,43 @@ def test_a_teleoperator_readies_takes_control_and_completes_a_trial(service, soc
         headset.buttons = _buttons(b=1.0)
         _, end = _drive(run, 2.0)
         assert end is PolicyEnd.COMPLETE
+        run.close()
+        _until_cleared(service)
+
+
+class _AsksApproval(Policy):
+    """A base that asks ``APPROVE`` on each step until it gets a result, and keeps each result that it sees."""
+
+    def __init__(self):
+        self.results = []
+
+    def run(self, runtime):
+        obs = yield
+        while True:
+            result = obs[policy_keys.DAGGER]['help_answer']
+            if result is not None:
+                self.results.append(result)
+            ask = {policy_keys.HELP: APPROVE.model_dump(mode='json')} if result is None else {}
+            obs = yield Step(ask, runtime.time_ns + 10_000_000)
+
+
+def test_a_person_answers_a_help_request_of_the_base_on_the_headset(service, socket_path, runtime):
+    base = _AsksApproval()
+    with _Headset(service) as headset:
+        pressing = _press_ready_when_asked(service, headset, b=1.0)
+        run = runtime.start(Dagger(base, _policy(socket_path)))
+        pressing.join()
+        _drive_until(run, lambda _: APPROVE.cause in service.view_text().lines)
+        headset.press(b=1.0)
+        _drive_until(run, lambda _: bool(base.results))
+        assert base.results[0] == {
+            'request': APPROVE.model_dump(mode='json'),
+            'outcome': 'answered',
+            'answer': 'yes',
+            'n': 1,
+        }
+        assert service.phase is Phase.RUNNING
+        _drive_until(run, lambda _: APPROVE.cause not in service.view_text().lines)
         run.close()
         _until_cleared(service)
 
@@ -1044,6 +1091,20 @@ def test_session_params_refuse_an_operator_position_that_is_no_operator_position
     with pytest.raises(ValueError, match="operator_position must be one of .*, got '.BACK'"):
         protocol.SessionParams('.BACK')  # pyright: ignore[reportArgumentType]
     assert protocol.SessionParams(None).operator() is None
+
+
+def test_a_frame_shows_the_waiting_request_and_each_later_element_has_the_answer(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect)
+    seen = DaggerObservation(active_policy=Dagger.Role.BASE, help=APPROVE, help_answer=None).model_dump(mode='json')
+    assert connection.frame({**FRAME_REQUEST, policy_keys.DAGGER: seen}) == {}
+    assert APPROVE.cause in service.view_text().lines
+    _take(service, _buttons(b=1.0))
+    answered = connection.frame({**FRAME_REQUEST, policy_keys.DAGGER: seen})
+    assert answered[policy_keys.ANSWER]['answer'] == 'yes'
+    assert service.phase is Phase.RUNNING
+    later = connection.frame({**FRAME_REQUEST, policy_keys.DAGGER: {**seen, 'help': None}})
+    assert later[policy_keys.ANSWER] == answered[policy_keys.ANSWER]
+    assert APPROVE.cause not in service.view_text().lines
 
 
 def test_the_client_stack_ends_the_run_outside_a_schedule_that_asks_for_one_frame_at_a_time():

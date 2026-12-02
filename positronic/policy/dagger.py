@@ -6,6 +6,8 @@ from enum import StrEnum
 from functools import partial
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry, parse_ee_frames
@@ -31,9 +33,9 @@ class _ChildRuntime(ExecutionRuntime):
             self.frames = merge_compatible(self.frames, parse_ee_frames(value))
         super().set_metadata(f'{self._role.value}.{name}', value)
 
-    def advance(self, run: PolicyRun, withheld: frozenset[str], obs: Obs) -> Step | PolicyEnd:
+    def advance(self, run: PolicyRun, withheld: frozenset[str], obs: Obs, dagger: dict[str, Any]) -> Step | PolicyEnd:
         try:
-            step = run.send(OverlayMapping(obs, remove=withheld) if withheld else obs)
+            step = run.send(OverlayMapping(obs, add={keys.DAGGER: dagger}, remove=withheld))
         except StopIteration as end:
             return policy_end(end)
         if step is None:
@@ -42,11 +44,100 @@ class _ChildRuntime(ExecutionRuntime):
         return step
 
 
+class _Value(BaseModel):
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+
+class HelpKind(StrEnum):
+    TAKEOVER = 'takeover'
+    APPROVE = 'approve'
+
+
+class Help(_Value):
+    """A help request of the base. ``cause`` is the text that the person sees."""
+
+    kind: HelpKind
+    cause: str
+
+
+class HelpAnswer(StrEnum):
+    YES = 'yes'
+    NO = 'no'
+
+
+class ManagerAnswer(_Value):
+    """The last answer press of the manager. A new ``time`` is a new press."""
+
+    answer: HelpAnswer
+    time: int
+
+
+class HelpOutcome(StrEnum):
+    """How a help request ended: the manager answered it, or drove and handed back."""
+
+    ANSWERED = 'answered'
+    HANDED_BACK = 'handed_back'
+
+
+class HelpResult(_Value):
+    """The last result that the base got. ``n`` counts the results of the episode."""
+
+    request: Help
+    outcome: HelpOutcome
+    answer: HelpAnswer | None = None
+    n: int = Field(ge=1)
+
+
+class DaggerObservation(_Value):
+    """The ``DAGGER`` observation of a child: the policy that drives, the help request that waits, and the last result
+    of the base. The manager runs first, so it sees the policy that drove the last step."""
+
+    active_policy: 'Dagger.Role | None'
+    help: Help | None
+    help_answer: HelpResult | None
+
+
+class _HelpState:
+    """The help request of the base that waits, the last result of the base, and the last answer press of the manager.
+    ``take_answer`` and ``take_request`` return the outputs to record."""
+
+    def __init__(self) -> None:
+        self.waiting: Help | None = None
+        self.result: HelpResult | None = None
+        self._press: ManagerAnswer | None = None
+
+    def observation(self, active_policy: 'Dagger.Role | None') -> dict[str, Any]:
+        seen = DaggerObservation(active_policy=active_policy, help=self.waiting, help_answer=self.result)
+        return seen.model_dump(mode='json')
+
+    def take_answer(self, value: Any, handed_back: bool) -> dict[str, Any]:
+        """End the waiting request at a new answer press or a hand back. A press while no request waits is spent."""
+        press = None if value is None else ManagerAnswer.model_validate(value)
+        new = press if press is not None and press != self._press else None
+        if press is not None:
+            self._press = press
+        if self.waiting is None or (new is None and not handed_back):
+            return {}
+        outcome = HelpOutcome.HANDED_BACK if new is None else HelpOutcome.ANSWERED
+        answer = None if new is None else new.answer
+        n = 1 if self.result is None else self.result.n + 1
+        self.result = HelpResult(request=self.waiting, outcome=outcome, answer=answer, n=n)
+        self.waiting = None
+        return {keys.DAGGER_HELP_ANSWER: self.result.model_dump_json()}
+
+    def take_request(self, request: Any) -> dict[str, Any]:
+        if request is None or self.waiting is not None:
+            return {}
+        self.waiting = Help.model_validate(request)
+        return {keys.DAGGER_HELP: self.waiting.model_dump_json()}
+
+
 class Dagger(Policy):
     """Run both policies on each observation and select the manager when its step has commands.
 
     A manager ending takes priority on any tick. A base that finishes during an intervention
-    returns its saved result on handback.
+    returns its saved result on handback. While a help request of the base waits, the robot holds.
+    Each child observes ``DAGGER``.
     """
 
     class Role(StrEnum):
@@ -60,7 +151,7 @@ class Dagger(Policy):
         return {keys.TYPE: 'dagger', **{role.value: policy.meta() for role, policy in self._policies.items()}}
 
     @contextmanager
-    def _children(self, runtime: Runtime) -> Iterator[dict[Role, Callable[[Obs], Step | PolicyEnd]]]:
+    def _children(self, runtime: Runtime) -> Iterator[dict[Role, Callable[[Obs, dict[str, Any]], Step | PolicyEnd]]]:
         with ExitStack() as runs, ExitStack() as workers:
             children = {}
             frames: dict[str, EEFrame] = {}
@@ -80,22 +171,31 @@ class Dagger(Policy):
         with self._children(runtime) as runs:
             owner: Dagger.Role | None = None
             base: Step | PolicyEnd | None = None
+            requests = _HelpState()
             obs = yield
             while True:
-                manager = runs[Dagger.Role.MANAGER](obs)
+                manager = runs[Dagger.Role.MANAGER](obs, requests.observation(owner))
                 if isinstance(manager, PolicyEnd):
                     return manager
+                commands = dict(manager.commands)
+                outputs = requests.take_answer(
+                    commands.pop(keys.ANSWER, None), owner is Dagger.Role.MANAGER and not commands
+                )
+                role = Dagger.Role.MANAGER if commands else Dagger.Role.BASE
                 if not isinstance(base, PolicyEnd):
-                    base = runs[Dagger.Role.BASE](obs)
-                role, selected = (Dagger.Role.MANAGER, manager) if manager.commands else (Dagger.Role.BASE, base)
-                transition = {keys.DAGGER_ACTIVE_POLICY: role.value} if owner is not role else {}
+                    base = runs[Dagger.Role.BASE](obs, requests.observation(role))
+                selected = manager if commands else base
+                if role is Dagger.Role.BASE and isinstance(base, Step):
+                    outputs |= requests.take_request(base.commands.get(keys.HELP))
+                    commands = {} if requests.waiting is not None else base.commands
+                if owner is not role:
+                    outputs[keys.DAGGER_ACTIVE_POLICY] = role.value
                 owner = role
                 if isinstance(selected, PolicyEnd):
-                    if transition:
-                        yield Step({}, runtime.time_ns, outputs=transition)
+                    if outputs:
+                        yield Step({}, runtime.time_ns, outputs=outputs)
                     return selected
-                if keys.DAGGER_ACTIVE_POLICY in selected.outputs:
-                    raise ValueError(f'Child output conflicts with {keys.DAGGER_ACTIVE_POLICY}')
-                outputs = {**selected.outputs, **transition}
+                if any(name.startswith(f'{keys.DAGGER}.') for name in selected.outputs):
+                    raise ValueError(f'Child outputs conflict with the outputs of Dagger under {keys.DAGGER!r}')
                 due = min(base.resume_at_ns, manager.resume_at_ns) if isinstance(base, Step) else manager.resume_at_ns
-                obs = yield Step(selected.commands, due, outputs=outputs)
+                obs = yield Step(commands, due, outputs={**selected.outputs, **outputs})

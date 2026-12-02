@@ -1,6 +1,7 @@
 """Timing contracts for processor execution and simulated chunk playback."""
 
 import gc
+import json
 import threading
 import time
 import traceback
@@ -49,7 +50,7 @@ from positronic.policy import executor as executor_module
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
 from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import Dagger, Help, HelpKind
 from positronic.policy.executor import Executor, _UnchargedAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
@@ -2626,6 +2627,36 @@ def test_recorded_dagger_ownership_labels_commands_and_an_empty_handback(episode
     for (_, stamp), expected_owner in zip(episode[MOTOR], ['base', 'manager', 'manager'], strict=True):
         assert ownership.time[stamp[(EMITTED_WALL,)]][0] == expected_owner
     assert ownership.timestamps(EMITTED_WORLD)[-1] > episode[MOTOR].timestamps(EMITTED_WORLD)[-1]
+
+
+def test_rollout_records_a_help_request_and_its_result_and_sends_no_command_while_it_waits(episode_harness, tmp_path):
+    request = Help(kind=HelpKind.APPROVE, cause='Go on?')
+
+    class Base(Policy):
+        def run(self, runtime):
+            yield
+            for commands in ({MOTOR: 1}, {MOTOR: 2, policy_keys.HELP: request.model_dump(mode='json')}, {MOTOR: 3}):
+                yield Step(commands, runtime.time_ns + 5_000_000)
+            yield Step({MOTOR: 4}, runtime.time_ns + 5_000_000)
+            return PolicyEnd.COMPLETE
+
+    class Manager(Policy):
+        def run(self, runtime):
+            yield
+            for commands in ({}, {}, {}, {policy_keys.ANSWER: {'answer': 'yes', 'time': 1}}):
+                yield Step(commands, runtime.time_ns + 5_000_000)
+            while True:
+                yield Step({}, runtime.time_ns + 5_000_000)
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('move', 2.0), Dagger(Base(), Manager()), LocalDatasetWriter(tmp_path)))
+    assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
+    episode = LocalDataset(tmp_path)[0]
+    assert list(episode[MOTOR].values()) == [1, 4]
+    assert [json.loads(value) for value in episode['policy.dagger.help'].values()] == [request.model_dump(mode='json')]
+    [result] = [json.loads(value) for value in episode['policy.dagger.help_answer'].values()]
+    assert (result['outcome'], result['answer'], result['n']) == ('answered', 'yes', 1)
 
 
 def test_rollout_records_only_the_selected_policy_outputs(episode_harness, tmp_path):

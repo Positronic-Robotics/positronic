@@ -421,11 +421,19 @@ predicted during intervention. Only the selected step contributes auxiliary outp
 A manager's `complete` or `give_up` ends the rollout immediately, even when the base was driving
 or also finishes on that tick. A base that finishes during an intervention ends the rollout on handback.
 
+Each child observes the field `dagger`, the JSON of `dagger.DaggerObservation`: the policy that drives, the help
+request of the base that waits, and the last result of the base. The manager runs first, so it sees the policy that
+drove the last step. A base asks for help with the reserved step field `help`, a `dagger.Help` of kind `takeover` or
+`approve`. Dagger takes a request only while the base drives and no request waits. While the request waits, the robot
+holds: no base command goes out. A new answer press in the manager's reserved field `answer` ends the request, and so
+does a handback. The base gets the `dagger.HelpResult` in that step. Its count `n` tells a new result from the last one.
+
 The recorded signal `policy.dagger.active_policy` contains `base` or `manager` on the first yielded step
 and each handoff, including a handoff without a robot command. To label a command, read the
 last owner at or before its emission timestamp. Use the emitted wall time to distinguish
 commands that share one simulated instant. Each child's session metadata is recorded under
-`inference.policy.base` or `inference.policy.manager`.
+`inference.policy.base` or `inference.policy.manager`. `policy.dagger.help` records each request that Dagger takes, and
+`policy.dagger.help_answer` each result, as JSON.
 
 ### Answers
 

@@ -16,8 +16,11 @@ from typing import Any
 from urllib.parse import urlencode
 
 from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY, check_int_range
+from positronic_model_server.spec import NAME, VERSION
 
 from positronic import geom, keys
+from positronic.policy.codecs import Codec
+from positronic.policy.keys import ANSWER, DAGGER
 from positronic.utils import check_positive_int
 
 from .clutch import OperatorPosition
@@ -29,6 +32,22 @@ TASK = 'task'
 EE_POSE = 'ee_pose'
 # The observed grip of each arm, named by `keys.arm_channel`.
 GRIP = 'grip'
+
+
+class DaggerFields(Codec):
+    """Put the ``DAGGER`` observation of a manager in its frame requests, and the ``ANSWER`` of a frame element in the
+    commands. A run with no ``Dagger`` sends no ``DAGGER``, and gets no ``ANSWER``."""
+
+    WIRE_NAME = 'teleop_dagger_fields'
+
+    def encode(self, data: dict) -> dict:
+        return {DAGGER: data[DAGGER]} if DAGGER in data else {}
+
+    def _decode_single(self, data: dict) -> dict:
+        return {ANSWER: data[ANSWER]} if ANSWER in data else {}
+
+    def to_spec(self) -> dict[str, Any]:
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
 
 
 class Arms(Enum):

@@ -34,10 +34,21 @@ USAGE = 'usage'
 
 # The reserved field of a result element that holds the ``PolicyEnd`` that ends the run.
 END = 'end'
+# The reserved field of a base element that holds a ``dagger.Help`` request, and of a manager element that holds the
+# person's last ``dagger.ManagerAnswer``.
+HELP = 'help'
+ANSWER = 'answer'
+# The reserved fields of a result element. An element that carries only these has no commands.
+STEP_FIELDS = frozenset({END, HELP, ANSWER})
 
 POLICY_META = 'inference.policy'
 OUTPUT_PREFIX = 'policy.'
+# The observation field that ``Dagger`` adds for each child, as the JSON of ``dagger.DaggerObservation``. The outputs
+# of ``Dagger`` start with f'{DAGGER}.'.
+DAGGER = 'dagger'
 DAGGER_ACTIVE_POLICY = 'dagger.active_policy'
+DAGGER_HELP = 'dagger.help'
+DAGGER_HELP_ANSWER = 'dagger.help_answer'
 SERVER_META = f'{POLICY_META}.{SERVER}'
 
 OBS_TIME_NS = 'obs_time_ns'

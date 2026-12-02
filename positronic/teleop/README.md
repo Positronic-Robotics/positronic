@@ -132,6 +132,14 @@ A Linux service that runs as a user other than the user at the screen shows the 
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
 only the user at the screen has the sound output.
 
+### Help requests
+
+When the teleop service is the manager of `--policy=.dagger`, the base can ask the person for help. While a request
+waits, the robot holds, and the headset shows "Help request" on red with the text of the request. For an approve
+request, press B for Yes or press the stick for No. These presses do not hold, so they do not end the episode. For a
+takeover request, turn control on and drive, then turn control off to hand back. Each frame element after an answer
+carries that answer in the field `answer`. The phone page shows no help request.
+
 ## Cameras
 
 A run records the union of two camera sets:
