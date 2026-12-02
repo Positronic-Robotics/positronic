@@ -15,7 +15,7 @@ from .end import EndCommand
 from .fields import FieldCommands
 from .geometry import ChangeEEFrame, ConvertPose
 from .gripper import BinarizeGripInference, BinarizeGripTraining, FlipGrip
-from .image import EncodeImages, EncodeVideo, Resample, ResizeMode, TransformImages, TransformOnArrival
+from .image import EncodeImages, EncodeVideo, Resample, ResizeMode, TransformImages
 from .metadata import (
     ACTION,
     GR00T_MODALITY,

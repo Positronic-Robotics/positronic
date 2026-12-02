@@ -9,6 +9,11 @@ on:
 permissions:
   actions: write
 
+# Two reviews close together start two jobs, and a rerun fails while the other job's rerun is in progress. So the
+# jobs of one pull request run one at a time.
+concurrency:
+  group: api-owner-review-rerun-${{ github.event.pull_request.number }}
+
 jobs:
   rerun:
     name: Run the API owner review again
