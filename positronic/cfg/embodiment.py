@@ -70,6 +70,7 @@ def yam(robot_arm, cameras):
     observations = {
         keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state),
         keys.GRIP: Observation(robot_arm.grip, None),
+        keys.ROBOT_SETPOINT: Observation(robot_arm.setpoint, Serializers.setpoint),
         **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
     }
     commands = {
@@ -135,7 +136,8 @@ def yam_bimanual(
 
     Per-arm channels are the flat names the whole stack shares: ``robot_state.{side}`` expands into
     ``robot_state.{side}.q/.dq/.ee_pose`` on record and commands are ``robot_command.{side}`` +
-    ``target_grip.{side}``. Each arm is mounted at ``mounts[side]``, so real ``ee_pose`` lands in the world
+    ``target_grip.{side}``. ``robot_setpoint.{side}.q/.grip`` records the joints and the grip that the driver sent
+    to that arm, after IK. Each arm is mounted at ``mounts[side]``, so real ``ee_pose`` lands in the world
     frame the training data uses; static_meta records the mount of every arm built, keyed by the joint
     signal that drives it. ``compensation[side]`` is the gravity model and the friction that i2rt adds to the PD of
     that arm. ``gripper_force_cap_n`` is the force cap of both grippers, and ``grasp_tuning[side]`` is how the gripper
@@ -160,6 +162,7 @@ def yam_bimanual(
     observations = {
         **{f'{keys.ROBOT_STATE}.{s}': Observation(arm.state, Serializers.robot_state) for s, arm in arms.items()},
         **{f'{keys.GRIP}.{s}': Observation(arm.grip, None) for s, arm in arms.items()},
+        **{f'{keys.ROBOT_SETPOINT}.{s}': Observation(arm.setpoint, Serializers.setpoint) for s, arm in arms.items()},
         **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
     }
     commands = {
