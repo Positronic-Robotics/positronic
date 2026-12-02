@@ -1472,6 +1472,20 @@ def test_an_arm_left_at_a_target_out_of_reach_comes_to_rest(rig):
     assert np.max(np.abs(held - held[0])) < np.radians(0.1)
 
 
+@pytest.mark.parametrize('noise_m', [0.0003, 0.001])
+def test_an_arm_at_a_noisy_target_out_of_reach_comes_to_rest(rig, noise_m):
+    rig.ready()
+    start = YamKinematics().fk(RAISED)
+    far = np.array([1.0, 0.0, 0.30])  # the arm reaches about 0.75 m
+    _stream_poses(
+        rig, _line(start.translation, far, start.rotation, 1.0) + [geom.Transform3D(far, start.rotation)] * 200
+    )
+    rng = np.random.default_rng(0)
+    noisy = [geom.Transform3D(far + rng.normal(0.0, noise_m, 3), start.rotation) for _ in range(500)]
+    held = _stream_poses(rig, noisy)
+    assert np.max(np.abs(held - held[0])) < np.radians(0.1), 'the noise of the target moved the arm'
+
+
 def test_a_stream_commands_the_arm_each_tick_while_a_slow_computer_searches_the_postures(monkeypatch, caplog):
     rig = Rig(park_after_idle_s=60.0)
     rig.ready()
@@ -1554,6 +1568,40 @@ def test_a_joint_command_during_a_turn_ends_the_turn(rig, caplog):
     assert np.max(np.abs(asked - RAISED)) < 0.05, 'the arm went on toward the goal of the turn it left'
 
 
+def test_a_joint_command_that_holds_the_joints_sent_during_a_turn_ends_the_turn(rig, caplog):
+    rig.ready()
+    poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base(np.array([-230.0]))[-1]] * 300
+    for pose in poses:
+        rig.commands.push(command.CartesianPosition(pose))
+        rig.tick()
+        if 'turning the joints' in caplog.text:
+            break
+    assert 'turning the joints' in caplog.text
+    rig.tick()  # the turn moves the arm one step
+    held = _asked(rig)[-1]
+    for _ in range(5):
+        rig.commands.push(command.JointPosition(held))
+        rig.tick()
+    asked = _stream_poses(rig, [YamKinematics().fk(held)] * 30)
+    assert np.max(np.abs(asked - held)) < 0.05, 'the arm went on toward the goal of the turn it left'
+
+
+def test_a_target_that_jumps_back_during_a_turn_stops_the_turn_at_once(rig, caplog):
+    rig.ready()
+    poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base(np.array([-230.0]))[-1]] * 300
+    for pose in poses:
+        rig.commands.push(command.CartesianPosition(pose))
+        rig.tick()
+        if 'turning the joints' in caplog.text:
+            break
+    assert 'turning the joints' in caplog.text
+    _stream_poses(rig, [poses[-1]] * 10)
+    back = _around_the_base(np.array([-140.0]))[-1]  # in the posture that the turn leaves
+    asked = _stream_poses(rig, [back] * 200)
+    assert np.sum(np.abs(np.diff(asked[:, 0]))) < np.radians(30), 'joint 1 went on with the turn'
+    assert np.linalg.norm(YamKinematics().fk(asked[-1]).translation - back.translation) < 0.002
+
+
 def test_a_target_that_comes_back_from_past_the_end_of_joint_1_brings_the_arm_back_to_it(rig):
     rig.ready()
     out_and_back = np.concatenate([np.linspace(0.0, -200.0, 400), np.full(50, -200.0), np.linspace(-200.0, 0.0, 400)])
@@ -1589,16 +1637,26 @@ def test_a_streamed_pose_too_far_to_take_is_refused_and_the_arm_keeps_following(
     assert np.linalg.norm(YamKinematics().fk(asked[-1]).translation - there.translation) < 0.001
 
 
-def test_a_blocking_move_out_of_reach_moves_to_the_nearest_pose_and_warns(world, rig, caplog):
+def test_a_blocking_move_out_of_reach_is_refused_with_its_miss_and_the_arm_stays(world, rig):
     rig.rest()
     start = YamKinematics().fk(RAISED)
     far = geom.Transform3D(np.array([1.0, 0.0, 0.30]), start.rotation)
     answer = _sync_caller(world, rig)(command.CartesianPosition(far))
     _until_answered(rig, answer)
+    with pytest.raises(ValueError, match='has no IK answer; the nearest pose of this posture is [0-9]+ mm'):
+        answer.result()
+    np.testing.assert_allclose(rig.vendor._pos[:6], PARK, atol=0.005)
+
+
+def test_a_blocking_move_from_park_reaches_a_pose_that_the_ik_from_park_alone_misses(world, rig):
+    rig.rest()
+    there = YamKinematics().fk(np.array([1.17, 2.614, 0.458, -1.562, -0.788, -0.029]))
+    answer = _sync_caller(world, rig)(command.CartesianPosition(there))
+    _until_answered(rig, answer)
     answer.result()
-    reached = YamKinematics().fk(rig.vendor._pos[:6]).translation
-    assert np.linalg.norm(reached - far.translation) < 0.3
-    assert 'out of reach; moving to the nearest pose' in caplog.text
+    reached = YamKinematics().fk(rig.vendor._pos[:6])
+    assert np.linalg.norm(reached.translation - there.translation) < 0.002
+    assert (reached.rotation.inv * there.rotation).angle < 0.02
 
 
 # i2rt halts the chain when a joint reads this far past its limits (i2rt motor_chain_robot.py:254).
