@@ -29,7 +29,6 @@ from positronic.policy.processors import (
     Periodic,
     RequestTiming,
     RTCSchedule,
-    TemporalStack,
     TrajectoryMerge,
     TrajectoryPlayer,
 )
@@ -373,7 +372,8 @@ def test_stack_failure_drains_sent_inference_before_closing_session(serving):
     started, release = threading.Event(), threading.Event()
     order = []
     stack = spec.sequence(
-        TemporalStack(('image',), (0.0,)).to_spec(), spec.component('chunked_schedule', version=2, fps=10)
+        spec.component('transform_images', width=8, height=8, mode='bound', paths=[['image']]),
+        spec.component('chunked_schedule', version=2, fps=10),
     )
 
     class BlockingSession(Session):

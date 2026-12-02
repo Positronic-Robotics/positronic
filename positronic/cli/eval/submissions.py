@@ -1,10 +1,12 @@
-"""`positronic eval status|list|cancel|catalog` — what the runs you sent to the platform are doing."""
+"""`positronic eval status|list|cancel|catalog|download` — what the runs you sent to the platform are doing."""
 
 import sys
+from pathlib import Path
 
 import configuronic as cfn
+import httpx
 from platform_client.catalog import EvalListResponse, TaskListResponse, TaskSummary
-from platform_client.client import PlatformClient
+from platform_client.client import DEFAULT_TIMEOUT_S, PlatformClient
 from platform_client.enums import ErrorCode
 from platform_client.errors import PlatformError
 from platform_client.ids import SubmissionId
@@ -13,17 +15,47 @@ from platform_client.responses import (
     EVAL_FIELD,
     EVALS_FIELD,
     ID_FIELD,
+    OUTCOME_FIELD,
+    REPLAY_FIELD,
+    REPORT_FIELD,
     STATUS_FIELD,
+    ArtifactEntry,
+    EndpointOutcome,
+    EvalView,
+    FinishedSubmissionView,
     SubmissionListResponse,
     SubmissionListRow,
     SubmissionView,
 )
+from positronic_evals.evals import EvalRef
 
-from positronic.cli.account.gateway import gateway, parse_id, refusing_bad_input
+from positronic.cli.account.gateway import CommandFailed, Fault, gateway, parse_id, refusing_bad_input
 
 # What `status` prints on its header line, so the body below it does not repeat them. Field names
 # rather than literals, so a model rename cannot leave this excluding a field that no longer exists.
 _HEADER_FIELDS = frozenset({ID_FIELD, STATUS_FIELD})
+# The fields of a finished view that `status` prints as plain lines below the others.
+_PLAIN_LINE_FIELDS = frozenset({OUTCOME_FIELD, REPORT_FIELD, REPLAY_FIELD})
+
+
+def _outcome_line(entry: EndpointOutcome) -> str:
+    """What one endpoint recorded: its items where its episodes have an item count, then its episodes."""
+    has_items = entry.items_succeeded is not None
+    items = f'{entry.items_succeeded} of {entry.items_total} items succeeded, ' if has_items else ''
+    return (
+        f'{entry.endpoint}: {items}{entry.succeeded} of {entry.judged} judged episodes succeeded, '
+        f'{entry.kept} episodes kept'
+    )
+
+
+def _finished_lines(view: FinishedSubmissionView) -> list[str]:
+    """The outcome of each endpoint, then the report and the replay page."""
+    lines = [_outcome_line(entry) for entry in view.outcome.endpoints] if view.outcome is not None else []
+    if view.report is not None:
+        lines.append(f'Report: {view.report.url}')
+    if view.replay is not None:
+        lines.append(f'Replay: {view.replay.url}')
+    return lines
 
 
 @cfn.config()
@@ -37,11 +69,15 @@ def status(id: str, platform_url: str | None = None, json: bool = False):
     print(f'submission {view.id} {view.status.name}')
     # A submission of one eval prints the fields of that eval in place of a list of one.
     one_eval = len(view.evals) == 1
-    fields = view.model_dump(mode='json', exclude=set(_HEADER_FIELDS) | ({EVALS_FIELD} if one_eval else set()))
+    excluded = _HEADER_FIELDS | _PLAIN_LINE_FIELDS | ({EVALS_FIELD} if one_eval else set())
+    fields = view.model_dump(mode='json', exclude=set(excluded))
     if one_eval:
         fields |= view.evals[0].model_dump(mode='json', exclude={EVAL_FIELD, STATUS_FIELD})
     for name, value in fields.items():
         print(f'  {name}: {value}')
+    if isinstance(view, FinishedSubmissionView):
+        for line in _finished_lines(view):
+            print(f'  {line}')
 
 
 def _every_submission(client: PlatformClient) -> list[SubmissionListRow]:
@@ -117,3 +153,125 @@ def catalog(platform_url: str | None = None, json: bool = False):
     print(evals.model_dump_json(indent=2))
     if tasks is not None:
         print(tasks.model_dump_json(indent=2))
+
+
+def _stream(files: httpx.Client, entry: ArtifactEntry, partial: Path) -> None:
+    """Write the body that the signed URL of `entry` answers to `partial`. No message names the URL: it is a
+    credential for its file."""
+    with files.stream('GET', entry.url) as response:
+        if not response.is_success:
+            raise CommandFailed(
+                f'{entry.key}: the store answered HTTP {response.status_code}; run the command again for new links',
+                Fault.PLATFORM,
+            )
+        with partial.open('wb') as out:
+            for chunk in response.iter_bytes():
+                out.write(chunk)
+
+
+def _partial_of(target: Path) -> Path:
+    """The path that the file `target` is written at until it is complete, with no file or link at it."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # A file that stops part way stays under this name, so a later run does not take it as complete.
+    partial = target.with_name(f'{target.name}.part')
+    # A link at this name would take the write out of the directory.
+    partial.unlink(missing_ok=True)
+    return partial
+
+
+def _fetch(files: httpx.Client, entry: ArtifactEntry, target: Path) -> None:
+    """Write the file of `entry` to `target`, and refuse a file that is not of the listed size."""
+    partial = _partial_of(target)
+    try:
+        _stream(files, entry, partial)
+    except httpx.TransportError as exc:
+        raise CommandFailed(f'{entry.key}: the store did not answer: {type(exc).__name__}', Fault.PLATFORM) from exc
+    got = partial.stat().st_size
+    if got != entry.size:
+        raise CommandFailed(f'{entry.key}: the store sent {got} of {entry.size} bytes', Fault.PLATFORM)
+    partial.replace(target)
+
+
+def _place_under(base: Path, name: str) -> Path:
+    """The resolved path that `name` from the platform gives under `base`, a resolved directory. A path that is
+    `base` itself or is not under it is refused, also where a link leads it out."""
+    place = (base / name).resolve()
+    if place == base or not place.is_relative_to(base):
+        raise CommandFailed(f'the platform named {name!r}, which is not a path under {base}', Fault.PLATFORM)
+    return place
+
+
+def _download_eval(
+    client: PlatformClient, files: httpx.Client, run: SubmissionId, eval: EvalRef | None, directory: Path
+) -> None:
+    """Every page of `list_artifacts` for one eval of `run`, each file written under `directory`. A file that is
+    already there with its listed size is kept.
+
+    A page is fetched only when the files of the page before it are written: its signed URLs expire.
+    """
+    fetched = kept = 0
+    cursor: str | None = None
+    while True:
+        page = client.list_artifacts(run, eval=eval, after=cursor)
+        for entry in page.artifacts:
+            target = _place_under(directory, entry.key)
+            if target.is_file() and target.stat().st_size == entry.size:
+                kept += 1
+                continue
+            _fetch(files, entry, target)
+            fetched += 1
+        if page.next is None:
+            break
+        cursor = page.next
+    print(f'{directory}: {fetched} downloaded, {kept} already there')
+
+
+def _evals_to_download(evals: list[EvalView], eval: EvalRef | None, root: Path) -> list[tuple[EvalRef | None, Path]]:
+    """Each eval to download, and its directory. A submission of several evals gives each eval a directory."""
+    if eval is not None:
+        return [(eval, root)]
+    if len(evals) == 1:
+        return [(None, root)]
+    # A submission of several evals names each of them: an absent name places the files at `root`, and is refused.
+    return [(entry.eval, _place_under(root, entry.eval or '')) for entry in evals]
+
+
+# The file in the output directory that links the pages of the run.
+LINKS_FILE = 'links.md'
+
+
+def _write_links(view: SubmissionView, root: Path) -> None:
+    """List each page that the platform gives for the run in `root/LINKS_FILE`. A run with no page writes no file."""
+    pages = {'Replay': view.replay, 'Report': view.report} if isinstance(view, FinishedSubmissionView) else {}
+    given = {name: page for name, page in pages.items() if page is not None}
+    if not given:
+        return
+    items = [
+        f'- [{name}]({page.url})' + ('' if page.expires_at is None else f' (expires {page.expires_at.isoformat()})')
+        for name, page in given.items()
+    ]
+    target = root / LINKS_FILE
+    partial = _partial_of(target)
+    partial.write_text('\n'.join([f'# Submission {view.id}', '', *items, '']))
+    partial.replace(target)
+    print(f'{target}: {", ".join(given)}')
+
+
+@cfn.config()
+def download(id: str, output_dir: str, eval: str | None = None, platform_url: str | None = None):
+    """Download each file that a finished run stored into `output_dir`, at the path of its key.
+
+    A submission of several evals puts the files of each eval in `output_dir/<eval>`. `--eval` downloads the
+    files of one eval into `output_dir`. A file that is already there with its listed size is not downloaded again.
+    Where the platform gives the run a replay or a report page, `output_dir/links.md` links each of them.
+    """
+    run = parse_id(id, SubmissionId)
+    # The CLI reads a value such as `1` as a number, and a directory or an eval can have that name.
+    with refusing_bad_input():
+        named = None if eval is None else EvalRef(str(eval))
+    root = Path(str(output_dir)).expanduser().resolve()
+    with gateway(platform_url) as client, httpx.Client(timeout=DEFAULT_TIMEOUT_S) as files:
+        view = client.get_submission(run)
+        _write_links(view, root)
+        for each, directory in _evals_to_download(view.evals, named, root):
+            _download_eval(client, files, run, each, directory)
