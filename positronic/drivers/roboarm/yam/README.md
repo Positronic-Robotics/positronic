@@ -18,7 +18,7 @@ clear of. The configs are in `positronic/cfg/hardware/roboarm/__init__.py`:
 | `obstacles` | none | Boxes in the world frame of the embodiment. |
 | `fingertip_clearance_m` | 0.0 | The least gap between a fingertip and an obstacle. A negative value lets the fingertips press into the table. |
 | `link_clearance_m` | 0.01 | The least gap between any other part of the arm and an obstacle. |
-| `approach_rate_per_s` | 2.0 | A point of the arm moves toward an obstacle no faster than this times its gap: 0.2 m/s at 10 cm, 0 at the gap of zero. Along the obstacle it moves freely. |
+| `approach_rate_per_s` | 2.0 | A point of the arm moves toward an obstacle no faster than this times its gap, to first order in the step: 0.2 m/s at 10 cm. It stops at the gap of zero, checked at the joints each step reaches. Along the obstacle it moves freely. |
 
 A posture that an obstacle blocks counts as a miss, so the arm turns to another posture that is clear of the
 obstacles where one reaches the target. A turn that an obstacle stops on its straight joint path goes back to the

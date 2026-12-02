@@ -36,11 +36,11 @@ class StreamTuning:
     search keep ``kinematics.FOLLOW_ITERATIONS``.
 
     Each command to the chain, of any move, keeps the arm clear of ``obstacles``: a point of the arm moves toward an
-    obstacle no faster than ``approach_rate_per_s`` times its gap, and stops at the gap of zero. Along the obstacle it
-    moves freely. The gap is the smaller of the gaps at the joints sent and at the last joints read, so that an arm
-    that sags below its command keeps clear too. A point stands for the mesh vertices near it, so its gap is its
-    distance less how far they reach from it, less ``fingertip_clearance_m`` for a fingertip point and
-    ``link_clearance_m`` for any other point.
+    obstacle no faster than ``approach_rate_per_s`` times its gap, to first order in the step, and stops at the gap of
+    zero, checked at the joints the step reaches. Along the obstacle it moves freely. The gap is the smaller of the gaps
+    at the joints sent and at the last joints read, so that an arm that sags below its command keeps clear too. A point
+    stands for the mesh vertices near it, so its gap is its distance less how far they reach from it, less
+    ``fingertip_clearance_m`` for a fingertip point and ``link_clearance_m`` for any other point.
     ``fingertip_clearance_m`` can be negative, so that the fingertips press on the table.
     """
 
