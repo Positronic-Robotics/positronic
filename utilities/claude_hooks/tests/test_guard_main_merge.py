@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import guard_main_merge as gmm  # noqa: E402
 import hook_payload  # noqa: E402
+import pin_move  # noqa: E402
 
 POSITRONIC_URL = 'git@github.com:Positronic-Robotics/positronic.git'
 INFRA_URL = 'git@gh-infra:someone/agent_infra.git'
@@ -84,8 +86,20 @@ def same_name(slug):
     return slug.casefold()
 
 
+def no_pin_move(number, guarded_slug, head):
+    return False
+
+
 def verdict(
-    git, cmd, cwd=CLONE, allow_merge=no_allow, gh_repo_env='', authorized=None, stack_below=None, canonical=same_name
+    git,
+    cmd,
+    cwd=CLONE,
+    allow_merge=no_allow,
+    gh_repo_env='',
+    authorized=None,
+    stack_below=None,
+    canonical=same_name,
+    pins_only=no_pin_move,
 ):
     return gmm.analyze(
         cmd,
@@ -98,6 +112,7 @@ def verdict(
         authorized=authorized or (lambda *_: True),
         stack_below=stack_below or (lambda *_: []),
         canonical=canonical,
+        pins_only=pins_only,
     )
 
 
@@ -419,7 +434,7 @@ def test_canonical_repository_follows_github_s_name_and_raises_on_a_failed_looku
     assert gmm.canonical_repository('old/name', gh_json=lambda *_: {'full_name': 'New/Name'}) == 'new/name'
 
     def failing(*_):
-        raise gmm.StackLookupError('404')
+        raise gmm.GitHubReadError('404')
 
     with pytest.raises(gmm.RepositoryLookupError, match='404'):
         gmm.canonical_repository('old/name', gh_json=failing)
@@ -614,7 +629,7 @@ def test_a_merge_whose_stack_cannot_be_read_is_refused_and_spends_nothing(git):
     spent = []
 
     def unreadable(number, slug):
-        raise gmm.StackLookupError('`gh api` failed')
+        raise gmm.GitHubReadError('`gh api` failed')
 
     denial = verdict(
         git, 'gh pr merge 103', allow_merge=lambda n, slug: spent.append(n) or True, stack_below=unreadable
@@ -634,6 +649,154 @@ def test_an_unauthorized_merge_is_refused_before_its_stack_is_read(git):
     )
     assert denial is not None
     assert read == []
+
+
+HEAD = 'c' * 40
+PIN_MERGE = f'gh pr merge 103 --squash --match-head-commit {HEAD}'
+
+
+def pin_move_at(number, head):
+    """A pin-move verdict for one pull request at one head commit."""
+    return lambda n, slug, h: (n, h) == (number, head)
+
+
+def test_a_pin_move_merges_at_the_head_it_names_without_a_receipt_and_spends_none(git):
+    spent = []
+    denial = verdict(
+        git,
+        PIN_MERGE,
+        allow_merge=lambda n, slug: spent.append(n) or True,
+        authorized=lambda n, slug: False,
+        pins_only=pin_move_at(103, HEAD),
+    )
+    assert denial is None
+    assert spent == []
+
+
+@pytest.mark.parametrize(
+    'cmd',
+    ['gh pr merge 103 --squash', f'gh pr merge 103 --auto --match-head-commit {HEAD}', f'gh pr merge 103 -t {HEAD}'],
+)
+def test_a_pin_move_merge_that_names_no_head_or_may_be_deferred_needs_a_receipt(git, cmd):
+    asked = []
+    denial = verdict(git, cmd, authorized=lambda n, slug: False, pins_only=lambda n, slug, h: asked.append(h) or True)
+    assert denial == gmm.GH_MERGE_MSG
+    assert asked == []
+
+
+def test_an_mcp_merge_of_a_pin_move_needs_a_receipt():
+    """The MCP merge names no head commit, so a push after the read could ride on the verdict."""
+    unauthorized = lambda n, slug: False  # noqa: E731
+    assert mcp_verdict(MERGE_TOOL, merge_args(103), authorized=unauthorized, pins_only=lambda *_: True) is not None
+
+
+def test_a_merge_that_moves_more_than_a_pin_still_needs_a_receipt(git):
+    assert verdict(git, PIN_MERGE, authorized=lambda n, slug: False) == gmm.GH_MERGE_MSG
+
+
+def test_a_pin_move_on_a_stack_still_needs_a_receipt_for_each_pull_request_below_it(git):
+    spent = []
+    denial = verdict(
+        git,
+        PIN_MERGE,
+        allow_merge=lambda n, slug: spent.append(n) or True,
+        authorized=lambda n, slug: n == 102,
+        stack_below=lambda n, slug: [101, 102],
+        pins_only=pin_move_at(103, HEAD),
+    )
+    assert denial is not None and 'Not authorized: #101.' in denial
+    assert spent == []
+
+
+BASE = 'd' * 40
+MERGE_BASE = 'f' * 40
+REVISION_FILE = {'evals/evals.py': ("REVISION = '{}'\n".format('a' * 40), "REVISION = '{}'\n".format('b' * 40))}
+
+
+def pin_move_github(changed=None, compare_status='ahead', head=HEAD, allow_auto_merge=False, merge_queue=None):
+    """A `gh api` stand-in serving one repository, one pull request at `head`, its compare and file reads.
+
+    `changed` maps each changed file to its (text at the merge base, text at the head commit).
+    """
+    changed = {**REVISION_FILE, **(changed or {})}
+    files = [{pin_move.FILE_NAME: name, pin_move.FILE_STATUS: pin_move.MODIFIED} for name in changed]
+    contents = {
+        f'repos/{GUARDED}/contents/{name}?ref={ref}': {'content': base64.b64encode(text.encode()).decode()}
+        for name, (base_text, head_text) in changed.items()
+        for ref, text in ((MERGE_BASE, base_text), (HEAD, head_text))
+    }
+
+    def gh_json(path, deadline, fields=()):
+        path = path.replace(GUARDED.casefold(), GUARDED)  # the guard reads the repository by its casefolded name
+        if path == 'graphql':
+            asked = dict(fields)
+            assert (
+                f'{asked["owner"]}/{asked["name"]}'.casefold() == GUARDED.casefold()
+                and asked['branch'] == gmm.GUARDED_BRANCH
+            )
+            settings = {'autoMergeAllowed': allow_auto_merge, 'mergeQueue': merge_queue}
+            return {'data': {'repository': settings}}
+        if path == f'repos/{GUARDED}/pulls/103':
+            return {'head': {'sha': head}, 'base': {'sha': BASE}}
+        if path == f'repos/{GUARDED}/compare/{BASE}...{HEAD}':
+            return {'files': files, 'merge_base_commit': {'sha': MERGE_BASE}}
+        if path in contents:
+            return contents[path]
+        if path.endswith(f'...{gmm.GUARDED_BRANCH}'):
+            if compare_status is None:
+                raise gmm.GitHubReadError('`gh api` failed: Not Found')
+            return {'status': compare_status}
+        raise AssertionError(path)
+
+    return gh_json
+
+
+def test_only_moves_pins_reads_the_diff_at_the_head_and_asks_whether_the_revision_is_on_main():
+    assert gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=pin_move_github())
+    off_main = pin_move_github(compare_status='diverged')
+    assert not gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=off_main)
+
+
+def test_only_moves_pins_reads_each_changed_file_at_the_merge_base_and_at_the_head():
+    in_project = '[project]\nname = "evals"\nversion = "{}"\n'
+    in_tool = '[tool.release]\nname = "evals"\nversion = "{}"\n[project]\nname = "evals"\n'
+    for text, passes in ((in_project, True), (in_tool, False)):
+        bump = pin_move_github({'evals/pyproject.toml': (text.format('0.2.1'), text.format('0.2.2'))})
+        assert gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=bump) is passes
+
+
+def test_only_moves_pins_is_false_when_the_pull_request_has_moved_past_the_named_head():
+    moved = pin_move_github(head='e' * 40)
+    assert not gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=moved)
+
+
+def test_only_moves_pins_is_false_where_the_repository_allows_auto_merge():
+    """An auto-merge enabled now can land a push made after the read."""
+    auto = pin_move_github(allow_auto_merge=True)
+    assert not gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=auto)
+
+
+def test_only_moves_pins_is_false_where_the_guarded_branch_has_a_merge_queue():
+    """A queue turns a merge with pending checks into an auto-merge, whatever the repository allows."""
+    queued = pin_move_github(merge_queue={'id': 'MQ_1'})
+    assert not gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=queued)
+
+
+def test_a_pin_lookup_github_does_not_answer_refuses_naming_the_reason(git):
+    def unknown_revision(number, slug, head):
+        return gmm.only_moves_pins(number, slug, head, gh_json=pin_move_github(compare_status=None))
+
+    denial = verdict(git, PIN_MERGE, authorized=lambda n, slug: False, pins_only=unknown_revision)
+    assert denial is not None and 'only moves a pin: `gh api` failed: Not Found' in denial
+
+
+def test_a_pin_lookup_answered_in_an_unexpected_shape_refuses():
+    def no_head(path, deadline, fields=()):
+        settings = {'autoMergeAllowed': False, 'mergeQueue': None}
+        return {'data': {'repository': settings}} if path == 'graphql' else {}
+
+    with pytest.raises(gmm.GitHubReadError):
+        gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=no_head)
 
 
 def fake_github(stack_members, bases, stack_base='main'):
@@ -674,7 +837,7 @@ def test_a_merged_layer_is_not_taken_again():
 
 
 def test_a_stack_whose_open_layers_form_no_chain_is_unreadable():
-    with pytest.raises(gmm.StackLookupError):
+    with pytest.raises(gmm.GitHubReadError):
         gmm.merged_along_with(103, GUARDED, gh_json=fake_github(STACK_TOP_FIRST, {101: 'main', 102: 'x', 103: 'b'}))
 
 
@@ -683,7 +846,7 @@ def test_a_stack_lookup_out_of_time_is_unreadable_without_running_gh(monkeypatch
         run=lambda *a, **k: pytest.fail('gh ran past the deadline'), TimeoutExpired=subprocess.TimeoutExpired
     )
     monkeypatch.setattr(gmm, 'subprocess', stub)
-    with pytest.raises(gmm.StackLookupError):
+    with pytest.raises(gmm.GitHubReadError):
         gmm._gh_json('repos/o/r/pulls/1', deadline=0)
 
 
@@ -858,7 +1021,14 @@ OTHER_REPO_ARGS = {'owner': 'someone', 'repo': 'agent_infra'}
 
 
 def mcp_verdict(
-    tool, arguments, guarded=GUARDED, allow_merge=no_allow, authorized=None, stack_below=None, canonical=same_name
+    tool,
+    arguments,
+    guarded=GUARDED,
+    allow_merge=no_allow,
+    authorized=None,
+    stack_below=None,
+    canonical=same_name,
+    pins_only=no_pin_move,
 ):
     return gmm.analyze_mcp(
         tool,
@@ -868,6 +1038,7 @@ def mcp_verdict(
         authorized=authorized or (lambda *_: True),
         stack_below=stack_below or (lambda *_: []),
         canonical=canonical,
+        pins_only=pins_only,
     )
 
 
@@ -1013,7 +1184,13 @@ def test_a_call_that_cannot_land_a_commit_on_main_is_untouched(tool, arguments):
 
 def run_hook(payload, cwd, project_dir, script=None):
     script = script or Path(__file__).resolve().parents[1] / 'guard_main_merge.py'
-    env = {**os.environ, 'CLAUDE_PROJECT_DIR': str(project_dir)}
+    # A `gh` that always fails, so a merge the hook reads asks no real GitHub about the pull request.
+    fake_bin = Path(project_dir).parent / 'fake-bin'
+    fake_bin.mkdir(exist_ok=True)
+    (fake_bin / 'gh').write_text('#!/bin/sh\nexit 1\n')
+    (fake_bin / 'gh').chmod(0o755)
+    path = f'{fake_bin}{os.pathsep}{os.environ.get("PATH", "")}'
+    env = {**os.environ, 'CLAUDE_PROJECT_DIR': str(project_dir), 'PATH': path}
     body = payload if isinstance(payload, str) else json.dumps({**payload, 'cwd': str(cwd)})
     return subprocess.run([sys.executable, str(script)], input=body, env=env, capture_output=True, text=True)
 
