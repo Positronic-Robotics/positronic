@@ -107,11 +107,13 @@ uv run positronic account redeem --code=<code>
 
 ## Credit accounts
 
+[Credits and billing](../docs/credits-and-billing.md) gives the cost of a run, the hold and the charge.
+
 `PlatformClient.billing_account(org)` reads the member's billing role, credit balance, tariff, and configured purchase packages.
 One credit is `60_000_000_000` integer units.
 The account response carries the operator-configured tariff for recorded episodes and duration.
 The gateway freezes the accepted request's quote and reserves its full maximum before execution.
-The gateway configures `duration_rounding_sec`, with a default of 30 seconds, and rounds each episode duration up to that interval.
+The tariff's `duration_rounding_sec` sets the interval that the gateway rounds each episode duration up to.
 `Tariff.for_rates` requires an explicit interval. Use zero for exact nanosecond pricing.
 The quote reserves the charge for the rounded cap. Zero duration adds no duration charge.
 Tariffs without that field use exact nanosecond pricing and the v1 version hash.
@@ -172,6 +174,13 @@ An endpoint's cap and preset take the same order as its count: the entry on the 
 endpoint that a bare label names, then the task, then the plan. So one task can run several policies,
 each with its own episode window, in one random episode order. A task or the plan still states a cap and
 a preset.
+
+On a real robot, `cap_per_episode_sec` is wall-clock time from the start of the episode, and it includes the
+time of each policy call. The episode ends at the cap, also while a call waits for its answer.
+
+On a Franka DROID task, if you set `external_cameras: {side: left}`, `image.exterior` is the left camera and
+`image.exterior_2` the right one. With `right`, it is the other way round. With no side, or with `random`, the
+platform picks the side for each task.
 
 `request_type` is required and states the rules a plan runs under. `private_eval` runs for the org
 it names, and the caller must be a member of that org. The org's approvals decide the evals, the
@@ -624,8 +633,8 @@ failed run that published episodes before it failed also carries `scores` over t
 `episodes` counts them against the episodes that the run asked for. `policy_log` is the policy
 container's own output, and a finished or failed run carries it. Each link is a signed URL, because
 the submitter holds no credential for the bucket. `artifacts` is absent on a run that wrote nothing,
-`diagnostics` on a run whose record was not written, and `policy_log` on a run whose container
-printed nothing.
+`diagnostics` on a run whose record was not written, and `policy_log` on a run whose log is empty
+([What `policy_log` holds](../docs/submit-a-policy-image.md#what-policy_log-holds)).
 
 A running run reads `running_since`. A finished, failed or cancelled run reads the same time as
 `started_at`, and that field is absent where the platform recorded no start. A short run can start
