@@ -52,6 +52,7 @@ from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
 from positronic.dataset.local_dataset import LocalDataset
+from positronic.dataset.transforms.image import Resample
 from positronic.drivers import webxr
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
@@ -61,7 +62,7 @@ from positronic.eval import keys as eval_keys
 from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import PolicyEnd, Step
-from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
+from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand, TransformImages
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.executor import Executor
 from positronic.policy.keys import END
@@ -1092,6 +1093,25 @@ def test_the_client_stack_sends_the_camera_images_as_jpeg_or_with_a_video_bit_ra
     stack = TeleopModel.client_stack(protocol.SessionParams(cameras=cameras, **params))
     last = stack['seq'][-1]['seq'][-1]
     assert {'name': last['name'], 'args': last['args']} == encoder
+
+
+def test_the_client_stack_resizes_each_camera_image_with_area_averaging():
+    cameras = (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
+    stack = TeleopModel.client_stack(protocol.SessionParams(cameras=cameras))
+
+    def resizes(spec):
+        if isinstance(spec, dict):
+            if spec.get('name') == TransformImages.WIRE_NAME:
+                yield spec['args']
+            for value in spec.values():
+                yield from resizes(value)
+        elif isinstance(spec, list):
+            for value in spec:
+                yield from resizes(value)
+
+    found = list(resizes(stack))
+    assert [args['paths'] for args in found] == [[[name]] for name in cameras]
+    assert {args['resample'] for args in found} == {Resample.AREA.value}
 
 
 class _BlankRenderer:
