@@ -40,7 +40,7 @@ from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam import kinematics as yam_kinematics
 from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning
-from positronic.drivers.roboarm.yam.kinematics import IK_POS_TOL, YamKinematics
+from positronic.drivers.roboarm.yam.kinematics import FOLLOW_STEPS, IK_POS_TOL, YamKinematics
 from positronic.drivers.roboarm.yam.stream import UNLIMITED_STREAM, StreamTuning
 from positronic.drivers.utils import RecoveryOutcome
 from positronic.eval import Embodiment, Task
@@ -1092,7 +1092,7 @@ def test_a_cartesian_stream_past_the_end_of_joint_1_turns_the_arm_around_to_reac
 
 
 def test_a_stream_that_outruns_a_search_of_the_postures_turns_the_arm_only_once_its_target_settles(caplog):
-    rig = Rig(stream=StreamTuning(search_steps_per_tick=1))  # a computer so slow that a search spans seconds
+    rig = Rig(stream=StreamTuning(search_steps_per_tick=FOLLOW_STEPS))  # a computer so slow that a search spans seconds
     try:
         rig.ready()
         carry = _around_the_base(np.linspace(0.0, -230.0, 800))  # 29°/s, which carries the target away from each search
@@ -1395,6 +1395,7 @@ def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
         {'turn_after_s': -1.0},
         {'travel_cost_m_per_rad': np.nan},
         {'search_steps_per_tick': 0},
+        {'search_steps_per_tick': FOLLOW_STEPS - 1},
         {'search_steps_per_tick': np.nan},
         {'search_steps_per_tick': np.inf},
         {'search_steps_per_tick': 2.5},

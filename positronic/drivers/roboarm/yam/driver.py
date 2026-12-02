@@ -636,8 +636,8 @@ class _Arm(DriverRun[command.CommandType]):
         The budget keeps a tick from running a whole reach or IK."""
         spent = 0
         budget = self._stream.search_steps_per_tick
-        # A piece of work starts only where the largest piece still fits, and one piece runs at least
-        while self._search is not None and (spent == 0 or spent + FOLLOW_STEPS <= budget):
+        # A piece of work starts only where the largest piece still fits
+        while self._search is not None and spent + FOLLOW_STEPS <= budget:
             try:
                 spent += next(self._search.steps)
             except StopIteration as done:
