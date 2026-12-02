@@ -303,6 +303,24 @@ class TestOneInference:
         assert [entry[ACTION].tolist() for entry in answered] == [one.tolist()]
 
 
+@pytest.fixture
+def silent_after_announcing() -> Generator[int]:
+    """A port whose roboarena server announces `ANNOUNCED` on each connection and then sends nothing."""
+    stop = threading.Event()
+
+    def announce_and_go_silent(connection: ServerConnection) -> None:
+        connection.send(serialize(ANNOUNCED))
+        stop.wait()
+
+    with serve(announce_and_go_silent, 'localhost', 0) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        yield server.socket.getsockname()[1]
+        stop.set()
+        server.shutdown()
+    thread.join(timeout=10.0)
+
+
 class TestTheWire:
     # rules-allow: hardcoded-keys — the wire's own spelling, held independent of the code under test
     @pytest.mark.parametrize('field', ['actions', 'action'])
@@ -426,24 +444,6 @@ class TestTheWire:
                     Executor(Clock(), simulated=True, charge=InferenceCharge.NONE).start(policy)
 
         assert [config[wire.RESOLUTION] for config in built] == [[180, 320], [144, 256]]
-
-
-@pytest.fixture
-def silent_after_announcing() -> Generator[int]:
-    """A port whose roboarena server announces `ANNOUNCED` on each connection and then sends nothing."""
-    stop = threading.Event()
-
-    def announce_and_go_silent(connection: ServerConnection) -> None:
-        connection.send(serialize(ANNOUNCED))
-        stop.wait()
-
-    with serve(announce_and_go_silent, 'localhost', 0) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        yield server.socket.getsockname()[1]
-        stop.set()
-        server.shutdown()
-    thread.join(timeout=10.0)
 
 
 class StopRun(Exception):
