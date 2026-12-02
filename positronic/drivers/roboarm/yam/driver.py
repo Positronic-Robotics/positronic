@@ -44,7 +44,7 @@ from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from .grasp import Grasp, GraspTuning, capped_target
 from .kinematics import FOLLOW_ROT_WEIGHT, FOLLOW_STEPS, YamKinematics
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
-from .stream import UNLIMITED_STREAM, StreamTuning
+from .stream import DEFAULT_STREAM, StreamTuning
 
 logger = logging.getLogger(__name__)
 
@@ -1183,7 +1183,7 @@ class Robot(pimm.ControlSystem):
         move_tuning: SettleTuning = MOVE_SETTLE,
         grasp_tuning: GraspTuning | None = None,
         gripper_force_cap_n: float | None = None,
-        stream: StreamTuning = UNLIMITED_STREAM,
+        stream: StreamTuning = DEFAULT_STREAM,
         connect: Callable = _connect,
     ) -> None:
         """

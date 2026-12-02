@@ -42,5 +42,5 @@ class StreamTuning:
                 raise ValueError(f'a count of steps needs an int of {least} or more, not {count!r}')
 
 
-# A stream with the joint speed cap and no acceleration cap
-UNLIMITED_STREAM = StreamTuning()
+# The stream defaults: the joint speed cap, and no acceleration cap
+DEFAULT_STREAM = StreamTuning()

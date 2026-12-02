@@ -157,9 +157,9 @@ def yam_friction_fade(zero_below_rad_s: float, full_from_rad_s: float) -> 'Frict
 
 @cfn.config()
 def yam_stream(**fields: float | None) -> 'StreamTuning':
-    from positronic.drivers.roboarm.yam.stream import UNLIMITED_STREAM
+    from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM
 
-    return dataclasses.replace(UNLIMITED_STREAM, **fields)
+    return dataclasses.replace(DEFAULT_STREAM, **fields)
 
 
 # The stream of the yambox station: a followed Cartesian target, as from teleop, starts and stops its joints smoothly
