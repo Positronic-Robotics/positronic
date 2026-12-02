@@ -1104,12 +1104,14 @@ class _Arm(DriverRun[command.CommandType]):
         sent = cast(np.ndarray, self._sent_joints)
         joint_range = self._joint_range
         back = yield from self._kin.reach_steps(target, turn.start, *joint_range, self._STREAM_REACH_FOLLOWS)
-        if self._blocked(back):
-            back = sent
+        blocked = self._blocked(back)
         yield CHECK_STEPS
         answer = yield from self._kin.ik_steps(target, sent, *joint_range, accept=self._unblocked)
         if answer is None:  # the IK from the joints part way through the turn can miss the answer the turn goes to
             answer = turn.to
+        sent = cast(np.ndarray, self._sent_joints)  # the turn went on while the search ran
+        if blocked:  # an obstacle stops the arm on its way back
+            back = sent
         return back if self._cost(target, back, sent) <= self._cost(target, answer, sent) else answer
 
     def _unblocked(self, q: np.ndarray) -> bool:
