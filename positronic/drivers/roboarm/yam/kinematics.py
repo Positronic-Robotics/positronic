@@ -49,7 +49,8 @@ CLEAR_BODIES = {
 FINGERTIP_BODIES = ('tip_left', 'tip_right')
 FINGER_JOINT_NAMES = ('joint7', 'joint8')
 # The fingertip points stand at this many openings of the fingers, from closed to open, so that an obstacle between the
-# open fingers is not where the fingers close. An obstacle thinner than the step between two openings can fit between.
+# open fingers is not where the fingers close. Between two openings, the gap to a flat face is at least the smaller gap
+# of the two. An edge of an obstacle, or an obstacle thinner than the step between two openings, can come between.
 FINGER_OPENINGS = 3
 # The cell size of the fingertip points at the openings short of open
 CLOSING_CELL_M = 0.004

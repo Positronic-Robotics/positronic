@@ -44,6 +44,7 @@ from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuni
 from positronic.drivers.roboarm.yam.kinematics import (
     CLEAR_BODIES,
     FINGER_JOINT_NAMES,
+    FINGER_OPENINGS,
     FOLLOW_STEPS,
     IK_POS_TOL,
     YamKinematics,
@@ -1772,8 +1773,8 @@ def test_a_blocking_move_that_a_wall_holds_back_arrives_after_it_catches_up(worl
         rig.loop.close()
 
 
-@pytest.mark.parametrize('opening', [0.0, 0.5, 1.0])
-def test_the_clearance_points_cover_every_mesh_vertex_of_the_arm_at_any_opening_of_the_fingers(opening):
+@pytest.mark.parametrize('opening', np.linspace(0.0, 1.0, FINGER_OPENINGS))
+def test_the_clearance_points_cover_every_mesh_vertex_of_the_arm_at_each_sampled_opening_of_the_fingers(opening):
     kinematics = YamKinematics()
     q = np.array([0.3, 1.2, 0.9, 0.4, -0.5, 0.7])
     frames = kinematics.clear_bodies(q)
