@@ -162,7 +162,10 @@ def yam_bimanual(
     observations = {
         **{f'{keys.ROBOT_STATE}.{s}': Observation(arm.state, Serializers.robot_state) for s, arm in arms.items()},
         **{f'{keys.GRIP}.{s}': Observation(arm.grip, None) for s, arm in arms.items()},
-        **{f'{keys.ROBOT_SETPOINT}.{s}': Observation(arm.setpoint, Serializers.setpoint) for s, arm in arms.items()},
+        **{
+            keys.arm_channel(keys.ROBOT_SETPOINT, s): Observation(arm.setpoint, Serializers.setpoint)
+            for s, arm in arms.items()
+        },
         **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
     }
     commands = {
