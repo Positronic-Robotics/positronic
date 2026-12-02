@@ -318,19 +318,6 @@ class _Search(NamedTuple):
     target: geom.Transform3D
 
 
-def _stop_speed(distance: np.ndarray, accel: float, elapsed: float) -> np.ndarray:
-    """The highest speed of a step of ``elapsed`` s after which a joint can still stop within the rest of ``distance``,
-    by steps of any lengths that each change its speed by ``accel`` times their length at most. Zero for a distance
-    that is not positive.
-
-    A joint at a speed ``v`` with ``v**2 / (2 accel)`` or more left can always slow by a full step and keep that true,
-    whatever the length of the step. So the speed is the root of ``v**2 + 2 accel elapsed v = 2 accel distance``."""
-    reach = 2.0 * accel * np.maximum(distance, 0.0)
-    brake = accel * elapsed
-    # The root in this form keeps a tiny distance exact
-    return reach / (np.sqrt(brake**2 + reach) + brake)
-
-
 @dataclass
 class _Turn:
     """A turn of the arm to another posture of the followed target."""
@@ -353,6 +340,19 @@ class _Follow:
     # The search of the postures that runs, and the arm-base target it searches for: the followed target, or the goal of
     # the turn
     search: _Search | None = None
+
+
+def _stop_speed(distance: np.ndarray, accel: float, elapsed: float) -> np.ndarray:
+    """The highest speed of a step of ``elapsed`` s after which a joint can still stop within the rest of ``distance``,
+    by steps of any lengths that each change its speed by ``accel`` times their length at most. Zero for a distance
+    that is not positive.
+
+    A joint at a speed ``v`` with ``v**2 / (2 accel)`` or more left can always slow by a full step and keep that true,
+    whatever the length of the step. So the speed is the root of ``v**2 + 2 accel elapsed v = 2 accel distance``."""
+    reach = 2.0 * accel * np.maximum(distance, 0.0)
+    brake = accel * elapsed
+    # The root in this form keeps a tiny distance exact
+    return reach / (np.sqrt(brake**2 + reach) + brake)
 
 
 class _Arm(DriverRun[command.CommandType]):
