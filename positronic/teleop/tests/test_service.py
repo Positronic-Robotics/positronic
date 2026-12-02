@@ -52,7 +52,7 @@ from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
 from positronic.dataset.local_dataset import LocalDataset
-from positronic.dataset.transforms.image import Resample, ResizeMode
+from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers import webxr
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
@@ -62,7 +62,7 @@ from positronic.eval import keys as eval_keys
 from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import PolicyEnd, Step
-from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand, TransformImages
+from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.executor import Executor
 from positronic.policy.keys import END
@@ -1095,25 +1095,6 @@ def test_the_client_stack_sends_the_camera_images_as_jpeg_or_with_a_video_bit_ra
     assert {'name': last['name'], 'args': last['args']} == encoder
 
 
-def test_the_client_stack_resizes_each_camera_image_with_area_averaging():
-    cameras = (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
-    stack = TeleopModel.client_stack(protocol.SessionParams(cameras=cameras))
-
-    def specs(node):
-        if isinstance(node, dict):
-            yield node
-            node = list(node.values())
-        if isinstance(node, list):
-            for value in node:
-                yield from specs(value)
-
-    found = list(specs(stack))
-    width, height = VIEW_SIZE
-    for name in cameras:
-        resize = TransformImages(width, height, mode=ResizeMode.PAD, resample=Resample.AREA, paths=[[name]])
-        assert resize.to_spec() in found
-
-
 class _BlankRenderer:
     """A MuJoCo renderer that draws black images, so the test needs no GL."""
 
@@ -1420,6 +1401,19 @@ def test_a_frame_with_no_sample_within_the_silence_limit_has_no_pose_and_turns_c
     _go_silent(service)
     assert connection.frame(FRAME_REQUEST) == {}
     assert not service.state().control
+
+
+def test_the_service_gets_each_camera_image_at_the_view_size_made_by_area_averaging(service, socket_path, runtime):
+    image = np.random.default_rng(0).integers(0, 256, (600, 960, 3), dtype=np.uint8)
+    width, height = VIEW_SIZE
+    resized = transform_frame(image, width, height, mode=ResizeMode.PAD, resample=Resample.AREA)
+    sent = deserialise(serialise(encode_jpeg(resized, protocol.SessionParams().jpeg_quality)))
+    with _Headset(service) as headset:
+        run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE])
+        obs = {**OBS, keys.EXTERIOR_IMAGE: image}
+        _drive_until(run, lambda _: service.state().cameras == (keys.EXTERIOR_IMAGE,), obs=obs)
+        np.testing.assert_array_equal(service.camera_image(keys.EXTERIOR_IMAGE), sent, strict=True)
+        run.close()
 
 
 def test_the_view_leaves_the_camera_image_of_the_display_unchanged(service, socket_path, runtime):
