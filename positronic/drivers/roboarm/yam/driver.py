@@ -658,6 +658,7 @@ class _Arm(DriverRun[command.CommandType]):
         answer = yield from self._kin.ik_steps(target, sent, *joint_range)
         if answer is None:  # the IK from the joints part way through the turn can miss the answer the turn goes to
             answer = turn.to
+        sent = cast(np.ndarray, self._sent_joints)  # the turn went on while the search ran
         return back if self._cost(target, back, sent) <= self._cost(target, answer, sent) else answer
 
     def _cost(self, target: geom.Transform3D, q: np.ndarray, sent: np.ndarray) -> float:
