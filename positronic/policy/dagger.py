@@ -59,6 +59,10 @@ class Dagger(Policy):
     def meta(self) -> dict[str, Any]:
         return {keys.TYPE: 'dagger', **{role.value: policy.meta() for role, policy in self._policies.items()}}
 
+    @property
+    def real_time(self) -> bool:
+        return any(policy.real_time for policy in self._policies.values())
+
     @contextmanager
     def _children(self, runtime: Runtime) -> Iterator[dict[Role, Callable[[Obs], Step | PolicyEnd]]]:
         with ExitStack() as runs, ExitStack() as workers:
