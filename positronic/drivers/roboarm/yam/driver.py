@@ -325,13 +325,14 @@ class _Turn:
     start: np.ndarray  # the joints sent when the turn started
     target: geom.Transform3D  # the arm-base target that ``to`` is for
     checked_at: float  # when ``to`` was last solved
+    held: bool = False  # whether the arm waits for a search of the goal of a target that jumped
 
 
 @dataclass
 class _Follow:
     """The state of a stream of world poses from tick to tick. Joints sent by any other command end it."""
 
-    target: geom.Transform3D | None = None  # the arm-base target of the last followed step
+    target: geom.Transform3D | None = None  # the arm-base target of the last step
     missing_since: float | None = None  # when the followed pose started to miss its target
     out_of_reach: bool = False  # whether `YamKinematics.reach` last found the followed target out of reach
     turn: _Turn | None = None
@@ -528,17 +529,27 @@ class _Arm(DriverRun[command.CommandType]):
             self.command_step_toward(goal, grip, receipt)
             return
         follow = self._follow or _Follow()
-        if follow.turn is not None:
-            if np.array_equal(sent, follow.turn.to):
-                follow.turn = follow.search = None
-            else:
-                follow.turn.to = self._turn_goal(follow, follow.turn, goal)
-        joints = self._followed_joints(follow, goal, sent) if follow.turn is None else follow.turn.to
+        target = self._base_pose.inv * goal
+        turn = follow.turn
+        if turn is not None and np.array_equal(sent, turn.to):
+            follow.turn = follow.search = turn = None
+        if turn is None:
+            joints = self._followed_joints(follow, goal, target, sent)
+        else:
+            if follow.target is not None and not self._same_target(follow.target, target):
+                # A target that jumps holds the turn until a search finds its goal again for the new target
+                follow.search, turn.checked_at, turn.held = None, -np.inf, True
+            turn.to = joints = self._turn_goal(follow, turn, goal)
+            turn.held = turn.held and follow.search is not None
+            if turn.held:
+                joints = sent
+        follow.target = target
         self.command_step_toward(joints, grip, receipt)
         self._follow = follow
 
-    def _followed_joints(self, follow: _Follow, goal: geom.Transform3D, sent: np.ndarray) -> np.ndarray:
-        target = self._base_pose.inv * goal
+    def _followed_joints(
+        self, follow: _Follow, goal: geom.Transform3D, target: geom.Transform3D, sent: np.ndarray
+    ) -> np.ndarray:
         joints = self._kin.follow(target, sent, *self._joint_range)
         # Near the nearest pose to a target out of reach, the steps turn the joints and bring the tool almost no
         # nearer, so the arm would keep moving after the target stops. Only a still target out of reach is held there.
@@ -553,7 +564,6 @@ class _Arm(DriverRun[command.CommandType]):
             and self._kin.progress_per_rad(target, sent, joints) < self._MIN_PROGRESS_M_PER_RAD
         ):
             joints = sent
-        follow.target = target
         return self._checked_reach(follow, goal, target, sent, joints)
 
     def _checked_reach(
