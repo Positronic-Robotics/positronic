@@ -29,7 +29,8 @@ INFER_MS = 'infer_ms'
 
 # How long the dial or the config read waits, in seconds, while a backbone loads.
 HANDSHAKE_TIMEOUT_S = 60.0
-# How long the send and the read of one exchange wait together, in seconds: one forward pass, and one acknowledgement.
+# How long the send and the read of one exchange wait together by default, in seconds: one forward pass, and one
+# acknowledgement.
 INFER_TIMEOUT_S = 120.0
 RESET_TIMEOUT_S = 10.0
 # How long a connect may take by default: the dial and the config read, each up to `HANDSHAKE_TIMEOUT_S`.
@@ -48,6 +49,7 @@ class RoboarenaClient:
         headers: Mapping[str, str] | None = None,
         connect_deadline: float = DEFAULT_CONNECT_DEADLINE_S,
         unresolved_host_deadline: float = DEFAULT_UNRESOLVED_HOST_DEADLINE,
+        infer_timeout: float = INFER_TIMEOUT_S,
     ):
         """``headers`` go on every handshake this client opens: ``connect`` and ``probe`` alike.
 
@@ -56,10 +58,13 @@ class RoboarenaClient:
 
         ``unresolved_host_deadline`` bounds a run of ``probe`` calls that the resolver has no answer for. A probe
         that the server answers ends the run.
+
+        ``infer_timeout`` bounds the send and the read of one ``infer`` together, in seconds.
         """
         self._address = roboarena_wire.RoboarenaAddress(host, port)
         self._headers = headers
         self._connect_deadline = connect_deadline
+        self._infer_timeout = infer_timeout
         self._wire = registry.client_wire(roboarena_wire.RoboarenaClientWire.NAME)
         self._connection: wire.ClientConnection | None = None
         self._server_config: dict[str, Any] | None = None
@@ -115,7 +120,7 @@ class RoboarenaClient:
         if self._connection is None:
             self.connect()
         assert self._connection is not None
-        deadline = time.monotonic() + INFER_TIMEOUT_S
+        deadline = time.monotonic() + self._infer_timeout
         try:
             self._connection.send(serialize({**observation, ENDPOINT: INFER}), timeout=time_left(deadline))
             answer = self._connection.recv(timeout=time_left(deadline))
