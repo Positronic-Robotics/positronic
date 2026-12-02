@@ -1609,22 +1609,39 @@ def test_an_idle_park_from_low_over_the_table_keeps_the_arm_clear_of_it_and_park
     rig.loop.close()
 
 
-def test_an_arm_that_an_obstacle_stops_turns_to_another_posture_that_reaches_the_target():
-    # A box at the elbow of the posture that the follow takes; the IK reaches the target over the shoulder
-    block = Box((-0.041, -0.271, 0.363), (0.039, -0.191, 0.443))
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(obstacles=(block,)))
-    rig.ready()
-    there = geom.Transform3D(
-        np.array([-0.04, -0.573, 0.564]), geom.Rotation.from_quat(np.array([0.7311, 0.1951, -0.4257, 0.4962]))
-    )
+# A box at the elbow of the posture that the follow takes, and a target that the IK reaches over the shoulder
+ELBOW_BLOCK = Box((-0.041, -0.271, 0.363), (0.039, -0.191, 0.443))
+OVER_THE_SHOULDER = geom.Transform3D(
+    np.array([-0.04, -0.573, 0.564]), geom.Rotation.from_quat(np.array([0.7311, 0.1951, -0.4257, 0.4962]))
+)
+
+
+def _toward_over_the_shoulder(fraction: float) -> list[geom.Transform3D]:
+    """300 targets from the raised tool to ``fraction`` of the way to ``OVER_THE_SHOULDER``, in its rotation."""
     start = YamKinematics().fk(RAISED).translation
-    approach = [
-        geom.Transform3D(start + (there.translation - start) * s, there.rotation) for s in np.linspace(0.01, 1, 300)
-    ]
-    asked = _stream_poses(rig, approach + [there] * 800)
-    assert YamKinematics().miss(there, asked[-1])[0] < 0.002
-    tips, links = _gaps(asked, boxes=(block,))
+    end = start + (OVER_THE_SHOULDER.translation - start) * fraction
+    return [geom.Transform3D(start + (end - start) * s, OVER_THE_SHOULDER.rotation) for s in np.linspace(0.01, 1, 300)]
+
+
+def test_an_arm_that_an_obstacle_stops_turns_to_another_posture_that_reaches_the_target():
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(obstacles=(ELBOW_BLOCK,)))
+    rig.ready()
+    asked = _stream_poses(rig, _toward_over_the_shoulder(1.0) + [OVER_THE_SHOULDER] * 800)
+    assert YamKinematics().miss(OVER_THE_SHOULDER, asked[-1])[0] < 0.002
+    tips, links = _gaps(asked, boxes=(ELBOW_BLOCK,))
     assert min(tips.min(), links.min()) >= 0.0
+    rig.loop.close()
+
+
+def test_an_arm_whose_folded_turn_stalls_goes_back_to_the_posture_it_reached_from(caplog):
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(obstacles=(ELBOW_BLOCK,)))
+    rig.ready()
+    approach = _toward_over_the_shoulder(0.9)  # the turn over the shoulder stalls as it unfolds
+    asked = _stream_poses(rig, approach + [approach[-1]] * 2500)
+    assert 'turning the joints' in caplog.text, 'the arm did not turn'
+    before = YamKinematics().miss(approach[-1], asked[len(approach) - 1])[0]
+    # The follow toward this target out of reach moves the arm up to 15 mm from where it rests, now and then
+    assert YamKinematics().miss(approach[-1], asked[-1])[0] <= before + 0.02
     rig.loop.close()
 
 

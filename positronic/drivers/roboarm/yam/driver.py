@@ -16,6 +16,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import asdict, dataclass
+from enum import Enum, auto
 from typing import Any, NamedTuple, Protocol, cast, runtime_checkable
 
 import numpy as np
@@ -331,6 +332,14 @@ def _stop_speed(distance: np.ndarray, accel: float, elapsed: float) -> np.ndarra
     return reach / (np.sqrt(brake**2 + reach) + brake)
 
 
+class _Leg(Enum):
+    """The path of a turn to another posture."""
+
+    STRAIGHT = auto()  # straight to the IK answer
+    FOLDED = auto()  # back, fold, turn joint 1, unfold
+    BACK = auto()  # straight back to the joints where the turn started, after the folded path stalled
+
+
 class _Pairs(NamedTuple):
     """Pairs of a point of the arm and an obstacle, in the world frame."""
 
@@ -559,7 +568,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._turn_checked_at = 0.0  # when the goal of the turn was last solved
         self._turned_from: np.ndarray | None = None  # the joints sent when the turn started
         self._via: list[np.ndarray] = []  # the joints that the turn passes before `_turning_to`
-        self._turn_folded = False  # whether the turn takes its folded path
+        self._turn_leg = _Leg.STRAIGHT  # the path that the turn takes
         # When the turn was last checked, the joints sent then, and the joints it moved to then
         self._turn_moved: tuple[float, np.ndarray, np.ndarray] = (0.0, np.zeros(6), np.zeros(6))
         # The goal and the arm-base target of a turn that stalled
@@ -920,7 +929,7 @@ class _Arm(DriverRun[command.CommandType]):
                 f'{np.degrees(np.max(np.abs(answer - sent))):.0f}° a joint'
             )
             self._turning_to, self._turned_from, self._turn_checked_at = answer, sent, now
-            self._via, self._turn_folded, self._turn_moved = [], False, (now, sent, answer)
+            self._via, self._turn_leg, self._turn_moved = [], _Leg.STRAIGHT, (now, sent, answer)
             self._missing_since, self._out_of_reach = None, False
             return answer
         if now - self._warned_at >= self._WARN_EVERY_S:
@@ -933,8 +942,8 @@ class _Arm(DriverRun[command.CommandType]):
 
     def _turn_on(self, goal: geom.Transform3D, sent: np.ndarray) -> np.ndarray | None:
         """The joints that the turn ends at, or None where it ends: it arrives, or it comes no nearer to its next joints
-        for ``turn_after_s`` on its straight path and then on its folded path, as where an obstacle stops it. A goal
-        solved again elsewhere leaves the folded path."""
+        for ``turn_after_s`` on its straight path, then on its folded path, then on its way back to where it started, as
+        where an obstacle stops it. A goal solved again elsewhere leaves the folded path."""
         if self._via and np.max(np.abs(sent - self._via[0])) <= self._TURNED_RAD:
             self._via.pop(0)
         now = self.clock.now()
@@ -954,16 +963,24 @@ class _Arm(DriverRun[command.CommandType]):
                     logger.warning(f'The turn to {np.round(turning_to, 3)} stops at {np.round(sent, 3)}; following')
                     self._via = []
                     return None
-                if not self._turn_folded:  # the straight path is blocked: go back, fold, turn joint 1, unfold
-                    turned_from = cast(np.ndarray, self._turned_from)
-                    self._via, self._turn_folded = self._folded_path(turned_from, turning_to), True
+                turned_from = cast(np.ndarray, self._turned_from)
+                if self._turn_leg is _Leg.STRAIGHT:  # the straight path is blocked: go back, fold, turn joint 1, unfold
+                    self._via, self._turn_leg = self._folded_path(turned_from, turning_to), _Leg.FOLDED
                     return turning_to
-                logger.warning(f'The turn to {np.round(turning_to, 3)} stalls at {np.round(sent, 3)}; following')
-                self._failed_turn, self._via = (turning_to, target), []
+                if self._turn_leg is _Leg.FOLDED:  # the arm goes back to where it reached from before the turn
+                    logger.warning(
+                        f'The turn to {np.round(turning_to, 3)} stalls at {np.round(sent, 3)}; going back to '
+                        f'{np.round(turned_from, 3)}'
+                    )
+                    self._failed_turn, self._via, self._turn_leg = (turning_to, target), [], _Leg.BACK
+                    return turned_from
+                logger.warning(f'The way back to {np.round(turning_to, 3)} stalls at {np.round(sent, 3)}; following')
                 return None
             self._turn_moved = (now, sent, ahead)
         if not self._via and np.max(np.abs(sent - turning_to)) <= self._TURNED_RAD:
             return None
+        if self._turn_leg is _Leg.BACK:  # a goal solved again can be the turn that stalled
+            return turning_to
         solved = self._turn_goal(goal)
         if self._via and np.max(np.abs(solved - turning_to)) > self._SAME_GOAL_RAD:
             self._via = []  # the turn goes elsewhere, as back to the posture it started from
