@@ -23,7 +23,7 @@
 - A sim trial states what each model call costs on its clock with `inference_charge` (`--inference_charge`): `wall`, the default, `server` or `none`. `server` charges the time that the server reports it computed for the call, without its wait for an inference slot. A call that reports no time costs its wall time. The flag replaces `--charge_inference_time`, and an episode records the choice as `eval.inference_charge` in place of `eval.charge_inference_time`. Under `server`, each `policy.submit` span holds the charged time as `charged_ms`. `RoboarenaPolicy` reads the `server_timing` of an openpi-style answer.
 
 ### Hardware
-- When the Franka arm holds a workspace box at a connection, the robot model that the driver sends carries it as `workspace_bounds`: the hash, the pose of the arm base, and each side with its name, kind, plane and allowances. The model goes into the static meta of each episode that starts after it, so each recording keeps the box. An arm with no box sends the model as before. The box needs a `positronic-franka` release with workspace bounds
+- When the Franka arm holds a workspace box at a connection, the robot model that the driver sends carries it as `workspace_bounds`: the hash, the pose of the arm base, and each side with its name, kind, plane and allowances. The model goes into the static meta of each episode that starts after it, so each recording keeps the box. An arm with no box sends the model as before. It needs `positronic-franka` 0.12.5 or newer.
 
 ### Vendors
 - The LeRobot 0.3.3 export gives one frame for an episode of one step. Before, it gave no frame
