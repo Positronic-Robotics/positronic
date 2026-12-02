@@ -1843,6 +1843,17 @@ def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_m
         assert np.all(gaps.least[pairs.body, pairs.box] <= pairs.gap + 1e-9)
         for x in rng.normal(0, 0.02, (5, 6)):
             assert np.all(gaps.least_approach(x)[pairs.body, pairs.box] <= gaps.approach(pairs, x) + 1e-9)
+        # The approach of each pair is the change of its gap in a small step, at the pose that gave the gap
+        x = rng.normal(0, 1e-6, 6)
+        moved = yam._Gaps(
+            kinematics,
+            StreamTuning(obstacles=boxes),
+            geom.Transform3D.identity,
+            q + x,
+            None if measured is None else measured + x,
+        )
+        error = np.abs(moved.gaps_of(pairs) - pairs.gap - gaps.approach(pairs, x)) / np.linalg.norm(x)
+        assert np.quantile(error, 0.99) < 1e-4, 'the approach of a pair is not the change of its gap'
 
 
 def test_a_park_with_obstacles_corrects_a_servo_gap_past_the_joint_limits():

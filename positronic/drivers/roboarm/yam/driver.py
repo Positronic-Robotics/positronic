@@ -366,6 +366,7 @@ class _Pairs(NamedTuple):
     gap: np.ndarray  # meters
     normal: np.ndarray  # x 3, the direction in which the gap grows
     lever: np.ndarray  # x 3, the arm from the origin of the body to the point, crossed with the normal
+    pose: np.ndarray  # the index of the pose of the gap, the normal and the lever: 0 for the joints sent, 1 for read
 
 
 def _cross(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -396,7 +397,8 @@ class _Gaps:
     ):
         matrix = base.as_matrix
         rotation, shift = matrix[:3, :3], matrix[:3, 3]
-        self._kin, self._q, self._rotation = kin, q, rotation
+        self._kin, self._rotation = kin, rotation
+        self._qs = [q] if measured is None else [q, measured]
         self._shapes, self._boxes = kin.clear_shapes, stream.obstacles
         frames = [kin.clear_bodies(q)] if measured is None else [kin.clear_bodies(q), kin.clear_bodies(measured)]
         self._poses = [(rotation @ f.rotations, f.origins @ rotation.T + shift) for f in frames]
@@ -410,7 +412,7 @@ class _Gaps:
         self._pairs: dict[tuple[int, int], _Pairs] = {}
         self._at: dict[int, list[np.ndarray]] = {}
         none = np.empty(0, dtype=int)
-        self._none = _Pairs(none, none, none, none, np.empty(0), np.empty((0, 3)), np.empty((0, 3)))
+        self._none = _Pairs(none, none, none, none, np.empty(0), np.empty((0, 3)), np.empty((0, 3)), none)
 
     @functools.cached_property
     def _spheres(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -439,9 +441,10 @@ class _Gaps:
 
     @functools.cached_property
     def _jacobians(self) -> tuple[np.ndarray, np.ndarray]:
-        """The Jacobians of the shift of the origin and of the turn of each body at ``q``, in the world frame."""
-        shift, turn = self._kin.clear_jacobians(self._q)
-        return self._rotation @ shift, self._rotation @ turn
+        """The Jacobians of the shift of the origin and of the turn of each body at each pose (poses x bodies x 3 x
+        joints), in the world frame."""
+        both = [self._kin.clear_jacobians(q) for q in self._qs]
+        return np.array([self._rotation @ s for s, _ in both]), np.array([self._rotation @ t for _, t in both])
 
     def least_approach(self, x: np.ndarray) -> np.ndarray:
         """A lower limit of how far the joint step ``x`` from ``q`` moves a point of each body along its normal to each
@@ -452,10 +455,10 @@ class _Gaps:
         middle = shift @ x + _cross(turn, arms)
         # Each coordinate of the move of a point is in the move of the middle, plus or less the radius times the
         # turn about the other two axes
-        spread = self._radii[:, None] * np.sqrt(np.maximum(np.sum(turn**2, axis=1, keepdims=True) - turn**2, 0.0))
+        spread = self._radii[:, None] * np.sqrt(np.maximum(np.sum(turn**2, axis=-1, keepdims=True) - turn**2, 0.0))
         least, most = (middle - spread)[:, :, None], (middle + spread)[:, :, None]
         per_axis = np.minimum(np.minimum(low * least, low * most), np.minimum(high * least, high * most)).sum(axis=-1)
-        farthest = np.linalg.norm(middle, axis=-1) + self._radii * np.linalg.norm(turn, axis=1)
+        farthest = np.linalg.norm(middle, axis=-1) + self._radii * np.linalg.norm(turn, axis=-1)
         return np.maximum(per_axis, -farthest[..., None]).min(axis=0)
 
     def pairs(self, keys: np.ndarray) -> _Pairs:
@@ -478,13 +481,15 @@ class _Gaps:
         at = [np.concatenate(points) for points in zip(*(self._points(b) for b in body), strict=True)]
         distance, normal = box_distances(at[0], low, high)
         arm = at[0] - self._poses[0][1][bodies]
+        pose = np.zeros(len(bodies), dtype=int)
         # The arm sags below the joints sent and lags them. The step turns each pose by the same joints.
-        for points, (_, origins) in zip(at[1:], self._poses[1:], strict=True):
+        for index, (points, (_, origins)) in enumerate(zip(at[1:], self._poses[1:], strict=True), start=1):
             other, other_normal = box_distances(points, low, high)
-            nearer = (other < distance)[:, None]
+            nearer = other < distance
             distance = np.minimum(distance, other)
-            normal = np.where(nearer, other_normal, normal)
-            arm = np.where(nearer, points - origins[bodies], arm)
+            normal = np.where(nearer[:, None], other_normal, normal)
+            arm = np.where(nearer[:, None], points - origins[bodies], arm)
+            pose = np.where(nearer, index, pose)
         cover = np.concatenate([shapes[b].cover_m for b in body])
         found = _Pairs(
             bodies * len(self._boxes) + boxes,
@@ -494,6 +499,7 @@ class _Gaps:
             distance - cover - self._clearance[bodies],
             normal,
             _cross(arm, normal),
+            pose,
         )
         cuts = np.cumsum(sizes)[:-1]
         return [_Pairs(*fields) for fields in zip(*(np.split(f, cuts) for f in found), strict=True)]
@@ -521,14 +527,14 @@ class _Gaps:
     def approach(self, pairs: _Pairs, x: np.ndarray) -> np.ndarray:
         """How far the joint step ``x`` from ``q`` moves each point of ``pairs`` along its normal."""
         shift, turn = self._jacobians
-        moves, turns = (shift @ x)[pairs.body], (turn @ x)[pairs.body]
+        moves, turns = (shift @ x)[pairs.pose, pairs.body], (turn @ x)[pairs.pose, pairs.body]
         return np.einsum('ij,ij->i', pairs.normal, moves) + np.einsum('ij,ij->i', pairs.lever, turns)
 
     def row(self, pairs: _Pairs, i: int) -> np.ndarray:
         """The approach of pair ``i`` of ``pairs`` per joint."""
         shift, turn = self._jacobians
-        b = pairs.body[i]
-        return pairs.normal[i] @ shift[b] + pairs.lever[i] @ turn[b]
+        at, b = pairs.pose[i], pairs.body[i]
+        return pairs.normal[i] @ shift[at, b] + pairs.lever[i] @ turn[at, b]
 
 
 def _stop_speed(distance: np.ndarray, accel: float, elapsed: float) -> np.ndarray:
