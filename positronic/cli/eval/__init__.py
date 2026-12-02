@@ -1,7 +1,7 @@
 from configuronic.cli import CommandTree
 
 from positronic.cli.eval.run import run
-from positronic.cli.eval.submissions import cancel, catalog, list_submissions, status
+from positronic.cli.eval.submissions import cancel, catalog, download, list_submissions, status
 from positronic.cli.eval.timing_report import timing_report
 
 # Subcommands of `positronic eval`: `run` executes an eval, and the rest read back what it did.
@@ -11,5 +11,6 @@ commands: CommandTree = {
     'list': list_submissions,
     'cancel': cancel,
     'catalog': catalog,
+    'download': download,
     'timing-report': timing_report,
 }

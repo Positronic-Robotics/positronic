@@ -18,7 +18,7 @@ from positronic.dataset.transforms.image import Resample, ResizeMode
 from positronic.drivers.roboarm import RobotStatus
 from positronic.policy import keys as policy_keys
 from positronic.policy import training
-from positronic.policy.base import FieldUse, Obs, Policy, PolicyRun, Processor, ProcessorRun, Runtime, Step
+from positronic.policy.base import Obs, Policy, PolicyRun, Processor, ProcessorRun, Runtime, Step
 from positronic.policy.codecs import (
     ACTION,
     TASK_FIELD,
@@ -38,7 +38,6 @@ from positronic.policy.processors import (
     ConstantDuration,
     DurationEstimate,
     RTCSchedule,
-    TemporalStack,
     TrajectoryPlayer,
 )
 from positronic.policy.sequential import Sequential
@@ -107,9 +106,6 @@ class PauseOnUnavailable(Policy):
             RobotStatus(value) is RobotStatus.AVAILABLE for name, value in obs.items() if obs_keys.is_robot_status(name)
         )
 
-    def field_use(self, field: str) -> FieldUse:
-        return FieldUse.OTHER if obs_keys.is_robot_status(field) else FieldUse.FORWARDED
-
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
         obs = yield
         while True:
@@ -133,7 +129,6 @@ ACTION_TIMESTAMP = 'action_timestamp'
 ACTION_HORIZON = 'action_horizon'
 V1_FPS_ARG = 'fps'
 V1_HORIZON_SEC_ARG = 'horizon_sec'
-V1_LAYERS_UPGRADED_IN_PLACE = (PauseOnUnavailable.WIRE_NAME, TemporalStack.WIRE_NAME)
 V1_SERVER_DEFAULT_ACTION_FPS = 15.0
 
 logger = logging.getLogger(__name__)
@@ -317,11 +312,6 @@ class RTCScheduleV1(Policy):
     def meta(self) -> dict[str, Any]:
         return self._schedule.meta()
 
-    def field_use(self, field: str) -> FieldUse:
-        if field in (policy_keys.CALL_TIMINGS, self.MEASURED_LATENCY_SEC, self.ESTIMATED_LATENCY_SEC):
-            return FieldUse.OTHER
-        return self._schedule.field_use(field)
-
     def to_spec(self) -> dict[str, Any]:
         return component(
             self.WIRE_NAME,
@@ -406,7 +396,7 @@ def from_v1_spec(
             timing[ChunkedSchedule.FPS_ARG] = part[ARGS][V1_FPS_ARG]
         elif _is_v1(part, ACTION_HORIZON):
             timing[ChunkedSchedule.HORIZON_SEC_ARG] = part[ARGS][V1_HORIZON_SEC_ARG]
-        elif part.get(VERSION, 1) == 1 and part.get(NAME) in V1_LAYERS_UPGRADED_IN_PLACE:
+        elif _is_v1(part, PauseOnUnavailable.WIRE_NAME):
             parts.append({**part, VERSION: 2})
         else:
             parts.append(part)
@@ -426,6 +416,6 @@ def from_v1_spec(
     if positions:
         parts[positions[0]] = schedule
     else:
-        layers = [i for i, part in enumerate(parts) if part.get(NAME) in V1_LAYERS_UPGRADED_IN_PLACE]
+        layers = [i for i, part in enumerate(parts) if part.get(NAME) == PauseOnUnavailable.WIRE_NAME]
         parts.insert(layers[-1] + 1 if layers else 0, schedule)
     return Sequential(StampObservationTimes(), build_stack({SEQ: parts}), ChunkFromV1Answer())

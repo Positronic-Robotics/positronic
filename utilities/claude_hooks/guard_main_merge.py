@@ -374,7 +374,7 @@ def parse_invocations(cmd: str, cwd: str, path_exists=os.path.isdir) -> list[Inv
     return invs
 
 
-def _subcmd(words: list[str]) -> tuple[str, list[str]]:
+def subcommand(words: list[str]) -> tuple[str, list[str]]:
     """The invocation's real subcommand (skipping git's global options) and the words after it."""
     i = 0
     while i < len(words):
@@ -587,7 +587,7 @@ MCP_MESSAGE = 'message'
 MCP_PULL_NUMBER = 'pullNumber'
 
 
-def _mcp_slug(arguments: dict) -> str:
+def mcp_slug(arguments: dict) -> str:
     """`owner/repo` the call names, casefolded; '' when it names neither."""
     owner, repo = str(arguments.get(MCP_OWNER) or ''), str(arguments.get(MCP_REPO) or '')
     return f'{owner}/{repo}'.casefold() if owner and repo else ''
@@ -621,7 +621,7 @@ def analyze_mcp(
     if not tool.startswith(GITHUB_MCP_PREFIX):
         return None
     verb = tool.removeprefix(GITHUB_MCP_PREFIX)
-    guarded_slug, slug = guarded_slug.casefold(), _mcp_slug(arguments)
+    guarded_slug, slug = guarded_slug.casefold(), mcp_slug(arguments)
     if MERGE_VERB in verb:
         if slug and guarded_slug and slug != guarded_slug and not _names_guarded(slug, guarded_slug, canonical):
             return None
@@ -776,7 +776,7 @@ def _carries_expansion(cmd: str) -> bool:
     return any(_builds_arguments(s) for s in segments if any(os.path.basename(w) == 'gh' for w in s))
 
 
-def _sets_gh_repo(cmd: str) -> bool:
+def sets_gh_repo(cmd: str) -> bool:
     """Whether `cmd` sets `GH_REPO` for anything it runs.
 
     The shell removes quotes before it reads an assignment, so `G''H_REPO=x` sets the variable
@@ -798,7 +798,7 @@ def _gh_repo(explicit: str, inv_dir: str | None, git: GitInfo, cmd: str, gh_repo
     the repository from the working directory, which is why an unresolvable directory gives up
     too: a merge is not this repository's just because nothing said otherwise.
     """
-    if gh_repo_env or _sets_gh_repo(cmd):
+    if gh_repo_env or sets_gh_repo(cmd):
         return ''
     if explicit:
         return explicit.casefold()
@@ -972,7 +972,7 @@ def _is_exact_merge_in_another_repository(
     Any substitution, expansion or `GH_REPO` can still select the guarded repository, so each one says no.
     The merge runs alone, as a guarded one must, so one command makes only the two lookups of one merge.
     """
-    if gh_repo_env or _sets_gh_repo(cmd) or _carries_substitution(cmd) or _carries_expansion(cmd):
+    if gh_repo_env or sets_gh_repo(cmd) or _carries_substitution(cmd) or _carries_expansion(cmd):
         return False
     if not (_merge_runs_alone(cmd) and _runs_gh_directly(cmd)):
         return False
@@ -1072,7 +1072,7 @@ def analyze(  # noqa: C901
             if deny:
                 return deny
     invs = parse_invocations(cmd, cwd, path_exists)
-    git_invs = [(inv, *_subcmd(inv.words)) for inv in invs if inv.kind == 'git']
+    git_invs = [(inv, *subcommand(inv.words)) for inv in invs if inv.kind == 'git']
 
     def exempt(inv_dir: str | None) -> bool:
         if not guarded_slug or inv_dir is None:

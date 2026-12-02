@@ -65,6 +65,9 @@ class Config:
     def is_exempt(self, path: str) -> bool:
         return any(fnmatch(path, pattern) for pattern in self.exempt_paths)
 
+    def is_guarded(self, path: str) -> bool:
+        return not self.is_exempt(path) and any(fnmatch(path, pattern) for pattern in self.guarded_paths)
+
 
 class ReviewState(StrEnum):
     APPROVED = 'APPROVED'
@@ -357,11 +360,7 @@ def find_changes(
     findings = [
         f'`{path}` does not parse, so an owner must read it' for path in head.unparsed if not config.is_exempt(path)
     ]
-    findings += [
-        f'Changed guarded file: `{path}`'
-        for path in changed_paths
-        if not config.is_exempt(path) and any(fnmatch(path, pattern) for pattern in config.guarded_paths)
-    ]
+    findings += [f'Changed guarded file: `{path}`' for path in changed_paths if config.is_guarded(path)]
     findings += new_subclasses(base, head, config)
     findings += guarded_class_changes(base, head, config)
     return findings

@@ -228,7 +228,7 @@ Convert curated runs using a codec:
 
 ```bash
 cd docker && docker compose run --rm lerobot-0_3_3-convert convert \
-    --dataset.dataset=.local \
+    --dataset.dataset=@positronic.cfg.ds.local \
     --dataset.dataset.path=~/datasets/stack_cubes_raw \
     --dataset.codec=@positronic.vendors.lerobot.codecs.ee \
     --output_dir=~/datasets/lerobot/stack_cubes \
