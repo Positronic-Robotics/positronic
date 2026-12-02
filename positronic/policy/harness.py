@@ -454,27 +454,6 @@ def refuse_unstated_pose_commands(commands: Commands, stated_poses: Collection[s
         )
 
 
-def contract_types(commands: Commands) -> dict[str, Any]:
-    """``commands`` with the number types of the command contract: joint targets and joint velocities as float32, and
-    each grip target as a Python float.
-
-    A recorded signal keeps the type of its first value and refuses another, so a policy whose answers mix float32 and
-    float64 would stop the episode at the first change.
-    """
-    return {name: _contract_type(name, value) for name, value in commands.items()}
-
-
-def _contract_type(name: str, value: Any) -> Any:
-    match value:
-        case JointPosition(positions=positions):
-            return replace(value, positions=np.asarray(positions, dtype=np.float32))
-        case JointDelta(velocities=velocities):
-            return replace(value, velocities=np.asarray(velocities, dtype=np.float32))
-    if name.partition('.')[0] == keys.TARGET_GRIP and isinstance(value, numbers.Real):
-        return float(value)
-    return value
-
-
 class Harness(pimm.ControlSystem):
     """Run episode lifecycles and emit each policy step's commands immediately.
 
@@ -778,6 +757,23 @@ class Harness(pimm.ControlSystem):
         inputs[keys.DESCRIPTOR] = self._embodiment.descriptor
         return frozen_view(inputs)
 
+    @staticmethod
+    def _cast_to_contract_type(name: str, value: Any) -> Any:
+        """``value`` of the command ``name`` in the number type of the command contract: a joint target or a joint
+        velocity as float32, and a grip target as a Python float.
+
+        A recorded signal keeps the type of its first value and refuses another, so a policy whose answers mix
+        float32 and float64 would stop the episode at the first change.
+        """
+        match value:
+            case JointPosition(positions=positions):
+                return replace(value, positions=np.asarray(positions, dtype=np.float32))
+            case JointDelta(velocities=velocities):
+                return replace(value, velocities=np.asarray(velocities, dtype=np.float32))
+        if name.partition('.')[0] == keys.TARGET_GRIP and isinstance(value, numbers.Real):
+            return float(value)
+        return value
+
     def _step(
         self,
         withheld_poses: frozenset[str],
@@ -824,7 +820,7 @@ class Harness(pimm.ControlSystem):
                 emit_started_ns = time.perf_counter_ns()
                 self._telemetry.step()
                 output_time = self._record_time() if self._writer is not None and step.outputs else None
-                commands = contract_types(step.commands)
+                commands = {name: self._cast_to_contract_type(name, value) for name, value in step.commands.items()}
                 messages = {name: self.commands[name].emit(value) for name, value in commands.items()}
                 step_ms[telemetry_keys.ATTR_STEP_EMIT_MS] = (time.perf_counter_ns() - emit_started_ns) / 1e6
                 if self._writer is not None:
