@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .kinematics import FOLLOW_ITERATIONS
+
 
 @dataclass(frozen=True)
 class StreamTuning:
@@ -16,6 +18,8 @@ class StreamTuning:
     and never moves faster than the joint speed cap. The cost of a posture is its miss, a turn of 1 rad weighing as
     0.1 m, plus ``travel_cost_m_per_rad`` for each radian of the joint that travels farthest to it.
     ``search_steps_per_tick`` caps the LM steps of a search of the postures in a tick (``kinematics.FOLLOW_STEPS``).
+    ``follow_iterations`` sets the damped least squares steps that follow the target in each tick; the follows of a
+    search keep ``kinematics.FOLLOW_ITERATIONS``.
     """
 
     max_joint_accel_rad_s2: float | None = None
@@ -23,6 +27,7 @@ class StreamTuning:
     turn_after_s: float = 0.3
     travel_cost_m_per_rad: float = 0.02
     search_steps_per_tick: int = 10
+    follow_iterations: int = FOLLOW_ITERATIONS
 
     def __post_init__(self):
         accel = self.max_joint_accel_rad_s2
@@ -31,9 +36,9 @@ class StreamTuning:
         for value in (self.turn_speed_rad_s, self.turn_after_s, self.travel_cost_m_per_rad):
             if not (np.isfinite(value) and value > 0):
                 raise ValueError(f'a stream setting needs a finite positive value, not {value}')
-        steps = self.search_steps_per_tick
-        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
-            raise ValueError(f'search_steps_per_tick needs an int of 1 or more, not {steps!r}')
+        for count in (self.search_steps_per_tick, self.follow_iterations):
+            if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+                raise ValueError(f'a count of steps needs an int of 1 or more, not {count!r}')
 
 
 # A stream with the joint speed cap and no acceleration cap

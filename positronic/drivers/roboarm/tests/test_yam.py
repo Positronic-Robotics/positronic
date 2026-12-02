@@ -1399,11 +1399,36 @@ def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
         {'search_steps_per_tick': np.inf},
         {'search_steps_per_tick': 2.5},
         {'search_steps_per_tick': True},
+        {'follow_iterations': 0},
+        {'follow_iterations': np.nan},
+        {'follow_iterations': 2.0},
     ],
 )
 def test_a_stream_tuning_that_is_not_finite_and_positive_is_refused(fields):
     with pytest.raises(ValueError):
         StreamTuning(**fields)
+
+
+def test_a_stream_runs_its_own_count_of_follow_steps_each_tick(monkeypatch):
+    site_errors = []
+    site_error = YamKinematics._site_error
+
+    def counted(kinematics, *args):
+        site_errors.append(None)
+        return site_error(kinematics, *args)
+
+    monkeypatch.setattr(YamKinematics, '_site_error', counted)
+    work = {}
+    for iterations in (1, 5):
+        rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(follow_iterations=iterations))
+        try:
+            rig.ready()
+            site_errors.clear()
+            _stream_poses(rig, [YamKinematics().fk(RAISED)] * 10)
+            work[iterations] = len(site_errors)
+        finally:
+            rig.loop.close()
+    assert work[5] - work[1] == 4 * 10, 'a tick did not run its own count of follow steps'
 
 
 def test_a_cartesian_target_out_of_reach_ahead_takes_the_arm_toward_it_and_warns_once(rig, caplog):

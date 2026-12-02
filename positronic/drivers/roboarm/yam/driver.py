@@ -593,7 +593,7 @@ class _Arm(DriverRun[command.CommandType]):
 
     def _followed_joints(self, goal: geom.Transform3D, sent: np.ndarray) -> np.ndarray:
         target = self._base_pose.inv * goal
-        joints = self._kin.follow(target, sent, *self._joint_range)
+        joints = self._kin.follow(target, sent, *self._joint_range, self._stream.follow_iterations)
         # Near the nearest pose to a target out of reach, the steps turn the joints and bring the tool almost no
         # nearer, so the arm would keep moving after the target stops. Only a still target out of reach is held there.
         followed = self._followed
