@@ -41,7 +41,8 @@ from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.offboard.tests.conftest import Served
 from positronic.policy import Codec
 from positronic.policy import keys as policy_keys
-from positronic.policy.processors import ChunkedSchedule, TemporalStack, TrajectoryPlayer
+from positronic.policy.codecs import EncodeImages
+from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 
 # Short enough for a quick test, long enough that a loaded box reaches the first poll.
@@ -863,12 +864,12 @@ class _ScriptedModel(Model):
         return [{'a': 1.0}, {'a': 2.0}, {'a': 3.0}]
 
 
-def _tunable_pipe(offsets: tuple[float, ...] = (-0.1, 0.0), pad_start: bool = True):
+def _tunable_pipe(paths: tuple[str, ...] = (), record_stats: bool = True, plan_key: str = policy_keys.PLAN):
     return PolicyDeployment(
         Sequential(
-            TemporalStack(keys=('x',), offsets_sec=offsets, pad_start=pad_start),
-            TrajectoryPlayer(replan_on_error=True),
+            TrajectoryPlayer(plan_key=plan_key, record_stats=record_stats),
             ChunkedSchedule(fps=10),
+            EncodeImages(paths=[[key] for key in paths]),
         )
     )
 
@@ -887,20 +888,20 @@ def param_server(start_server, make_mock_model) -> Generator[tuple[str, int], No
 
 def test_session_params_override_declared_local_stack(param_server):
     host, port = param_server
-    session = _param_session(host, port, [('offsets', '[-0.5, 0.0]')])
+    session = _param_session(host, port, [('paths', '["camera"]')])
     try:
-        stack = session.metadata['local_stack']['seq'][0]
-        assert stack['name'] == 'temporal_stack'
-        assert stack['args']['offsets_sec'] == [-0.5, 0.0]
+        stack = session.metadata['local_stack']['seq'][-1]
+        assert stack['name'] == 'encode_images'
+        assert stack['args']['paths'] == [['camera']]
     finally:
         session.close()
 
 
 def test_session_params_coerce_json_values(param_server):
     host, port = param_server
-    session = _param_session(host, port, [('pad_start', 'false')])
+    session = _param_session(host, port, [('record_stats', 'false')])
     try:
-        assert session.metadata['local_stack']['seq'][0]['args']['pad_start'] is False
+        assert session.metadata['local_stack']['seq'][0]['args']['record_stats'] is False
     finally:
         session.close()
 
@@ -959,10 +960,10 @@ def _codec_valued_pipe(codec: Codec):
 def test_import_string_session_params_rejected(param_server, start_server, make_mock_model):
     host, port = param_server
     with pytest.raises(RuntimeError, match='import syntax'):
-        _param_session(host, port, [('pad_start', '"@os.system"')])
+        _param_session(host, port, [('record_stats', '"@os.system"')])
     # Nested values are refused too, and the error names the position inside the value.
-    with pytest.raises(RuntimeError, match=r'offsets\[0\]'):
-        _param_session(host, port, [('offsets', '["@os.getcwd"]')])
+    with pytest.raises(RuntimeError, match=r'paths\[0\]'):
+        _param_session(host, port, [('paths', '["@os.getcwd"]')])
     # The relative form is no safer: leading dots walk up the module tree from the key's current
     # value, and `codec` holds a config, so they resolve.
     pipe = cfn.Config(_codec_valued_pipe, codec=cfn.Config(_IdentityCodec))
@@ -975,9 +976,9 @@ def test_dotted_param_is_data_where_it_could_not_import(param_server):
     """A leading-dot value stays a plain string on a key that gives imports no base to resolve
     against — so ordinary path-ish values are usable as data."""
     host, port = param_server
-    session = _param_session(host, port, [('pad_start', '"./data"')])
+    session = _param_session(host, port, [('plan_key', '"./data"')])
     try:
-        assert session.metadata['local_stack']['seq'][0]['args']['pad_start'] == './data'
+        assert session.metadata['local_stack']['seq'][0]['args']['plan_key'] == './data'
     finally:
         session.close()
 
@@ -993,13 +994,13 @@ def test_plain_pipe_server_rejects_session_params(start_server, make_mock_model)
     stub = make_mock_model([{'action': [1, 2, 3]}], {'model_name': 'stub', 'type': 'stub'})
     host, port, *_ = start_server(stub, _tunable_pipe())
     with pytest.raises(RuntimeError, match='config-launched'):
-        _param_session(host, port, [('pad_start', 'false')])
+        _param_session(host, port, [('record_stats', 'false')])
 
 
 def test_duplicate_session_param_keys_rejected(param_server):
     host, port = param_server
     with pytest.raises(RuntimeError, match='[Dd]uplicate'):
-        _param_session(host, port, [('pad_start', 'false'), ('pad_start', 'true')])
+        _param_session(host, port, [('record_stats', 'false'), ('record_stats', 'true')])
 
 
 _TOKEN = 'test-secret-token'

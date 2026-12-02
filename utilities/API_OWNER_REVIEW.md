@@ -32,6 +32,35 @@ posts one comment that lists the findings. Later runs update that comment.
 
 A review runs the check again. On a pull request from a fork, run the check again from the Checks tab.
 
+## Before you change a guarded API
+
+The guarded APIs are the core that every robot, model and eval uses. Each one states its contract in its own
+document: `Codec` and `Processor` in `positronic/policy/DESIGN.md`, the eval dataclasses in
+`positronic/eval/__init__.py`, and pimm in `pimm/README.md`. Read that contract first. Then do these steps:
+
+1. Write the problem and the planned change. Agree on them with an API owner before you write the code. A call is
+   faster than a review.
+2. Look for a way that keeps the guarded API as it is: a parameter of an existing class, a composition with `|` or
+   `&`, a transport or a signal that exists, or code outside the core, such as a vendor module or a driver. Use it
+   if it does the work.
+3. For each finding that stays, write in the pull request body the problem it solves, and why the current API
+   cannot solve it.
+
+An owner refuses these shapes:
+
+- **A second source for a value or a decision**, as the rule `second-source` of `CODE_RULES.md` says. For example,
+  the run connects one instruction source to `harness.instruction`, and `Embodiment` carries no instruction. A server
+  decides what it predicts, and the local stack decides how the robot acts on it.
+- **A wider contract for one feature**, as the rule `widened-contract` says. Add no method to `Codec` or `Processor`
+  for one feature. Make a variant a constructor argument, and compose codecs with `|` and `&`.
+- **A command that only holds the last target.** In pimm, no command keeps the last command, so a policy yields an
+  empty `Step`.
+- **Compatibility code in a core class.** An old wire format lives in `positronic/policy/compatibility.py`.
+
+A Claude Code hook, `utilities/claude_hooks/advise_api_owner_review.py`, gives this advice when an agent edits a
+guarded file. When an agent opens a pull request or marks one ready, the hook runs the check on `HEAD` and shows the
+findings to the agent.
+
 ## Extend the lists
 
 Edit `api_owner_review.toml`:
