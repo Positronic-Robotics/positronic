@@ -105,10 +105,11 @@ _PROJECTION_PASSES = 8
 
 
 def bounded_step(step: np.ndarray, rows: np.ndarray, bounds: np.ndarray) -> np.ndarray:
-    """The joint step nearest to ``step`` with ``rows @ step >= bounds``, for ``bounds <= 0``.
+    """The joint step nearest to ``step`` with ``rows @ step >= bounds``.
 
     An active set adds the rows that the step breaks and projects ``step`` onto them. A step that still breaks a row
-    after ``_PROJECTION_PASSES`` is scaled toward the zero step, which keeps every row.
+    after ``_PROJECTION_PASSES`` is scaled toward the zero step, which keeps every row of a bound of zero or less. With
+    a broken row of a positive bound, the step is zero.
     """
     x, active = step, np.zeros(len(rows), bool)
     for _ in range(_PROJECTION_PASSES):
@@ -125,6 +126,8 @@ def bounded_step(step: np.ndarray, rows: np.ndarray, bounds: np.ndarray) -> np.n
         x = step + a.T @ pull
     moves = rows @ x
     shrinks = moves < bounds
+    if np.any(bounds[shrinks] > 0.0):
+        return np.zeros_like(x)
     if shrinks.any():
         x = x * float(np.min(bounds[shrinks] / moves[shrinks]))
     return x

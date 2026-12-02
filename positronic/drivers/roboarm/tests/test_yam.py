@@ -1458,6 +1458,14 @@ def test_a_bounded_step_keeps_each_bound_and_moves_freely_along_them():
         assert np.all(rows @ bounded_step(rng.normal(size=6) * 0.05, rows, bounds) >= bounds - 1e-9)
 
 
+def test_a_bounded_step_that_cannot_keep_a_positive_bound_is_zero():
+    rng = np.random.default_rng(0)
+    for _ in range(500):
+        rows, bounds = rng.normal(size=(8, 6)), rng.uniform(-0.05, 0.05, 8)
+        step = bounded_step(rng.normal(size=6) * 0.05, rows, bounds)
+        assert np.all(step == 0.0) or np.all(rows @ step >= bounds - 1e-9)
+
+
 # The table of the yambox station in the arm-base frame of its right arm, 23.5 mm below the feet, and a wall 28 cm to
 # the right of the feet
 TABLE = Box((-0.23, -0.28, -0.0635), (1.17, 0.92, -0.0235))
@@ -1599,6 +1607,34 @@ def test_a_fast_move_toward_the_table_slows_with_its_gap(monkeypatch):
     assert np.all(approach <= CLEAR.approach_rate_per_s * np.maximum(tips[:-1], 0.0) + 0.02)
     assert tips.min() >= -0.001
     assert tips[-1] < 0.003, 'the fingertips stopped short of the table'
+    rig.loop.close()
+
+
+def test_a_turn_of_the_base_that_carries_the_fingertips_along_an_obstacle_does_not_curve_them_into_it():
+    reach = np.array([0.0, 1.6, 1.3, -0.3, 0.0, np.pi / 2])
+    kinematics = YamKinematics()
+    frames = kinematics.clear_bodies(reach)
+    shapes = kinematics.clear_shapes
+    points = np.concatenate([
+        s.points @ r.T + o for s, r, o in zip(shapes, frames.rotations, frames.origins, strict=True)
+    ])
+    cover = np.concatenate([np.broadcast_to(s.cover_m, len(s.points)) for s in shapes])
+    tip = np.concatenate([np.full(len(s.points), s.fingertip) for s in shapes])
+    low = points[tip, 2].min()
+    beside = (points[:, 2] < low + 0.004) & (points[:, 0] > points[tip, 0].min() - 0.06)
+    face = (points[beside, 0] - cover[beside]).min()
+    # A slab on the base side of the fingertips, along the path of the base turn: the turn curves the fingertips into it
+    slab = Box((face - 0.01, -0.15, low - 0.03), (face, 0.15, low + 0.002))
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(obstacles=(slab,), link_clearance_m=0.0))
+    rig.ready()
+    start = rig.vendor._pos[:6].copy()
+    _stream_joints(rig, [start + (reach - start) * (i + 1) / 300 for i in range(300)] + [reach] * 300)
+    at = rig.vendor._pos[:6].copy()
+    asked = _stream_joints(rig, [at + np.array([0.5, 0.0, 0.0, 0.0, 0.0, 0.0])] * 60)
+    tips, _ = _gaps(np.vstack([at, asked]), boxes=(slab,))
+    assert tips[0] < 0.001, 'the fingertips did not start at the slab'
+    assert tips.min() >= -1e-6
+    assert asked[-1][0] - at[0] > 0.45, 'the arm did not turn along the slab'
     rig.loop.close()
 
 
