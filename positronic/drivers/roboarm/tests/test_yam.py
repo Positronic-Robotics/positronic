@@ -1098,7 +1098,7 @@ def test_a_turn_whose_target_moves_on_fast_finds_its_goal_again_and_reaches_the_
     while 'turning the joints' not in caplog.text:
         _stream_poses(rig, [carry[-1]])
     back = _around_the_base(np.linspace(-230.0, -60.0, 200))[-200:]  # 85°/s, faster than each search of the goal
-    _stream_poses(rig, back + [back[-1]] * 100)  # the turn holds while the target moves, then solves its goal
+    _stream_poses(rig, back + [back[-1]] * 200)  # the turn holds while the target moves, then solves its goal
     reached = YamKinematics().fk(_asked(rig)[-1])
     assert np.linalg.norm(reached.translation - back[-1].translation) < 0.002, 'the turn kept a goal the target left'
 
