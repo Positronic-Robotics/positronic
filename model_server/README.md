@@ -5,10 +5,13 @@ The wrapper owns transport, sessions, serialization and cleanup. Vendor scripts 
 model directly in the same process and describe the client pipeline as plain data.
 
 ```bash
-uv pip install "positronic-model-server==0.3.16"
-uv pip install "positronic-model-server[websocket]==0.3.16"
-uv pip install "positronic-model-server[grpc]==0.3.16"
+uv pip install positronic-model-server
+uv pip install "positronic-model-server[websocket]"
+uv pip install "positronic-model-server[grpc]"
 ```
+
+To match a `positronic` release, pin the version that its `pyproject.toml` names:
+`positronic-model-server==<version>`.
 
 The core depends on NumPy, Pillow, msgpack and `positronic-wire`'s dependency-free transport
 definitions. The extras select transport libraries independently; combine them as
