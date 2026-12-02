@@ -335,6 +335,7 @@ class _Follow:
     target: geom.Transform3D | None = None  # the arm-base target of the last step
     missing_since: float | None = None  # when the followed pose started to miss its target
     out_of_reach: bool = False  # whether `YamKinematics.reach` last found the followed target out of reach
+    held_for: geom.Transform3D | None = None  # the arm-base target at which the arm started to hold, out of reach
     turn: _Turn | None = None
     # The search of the postures that runs, and the arm-base target it searches for: the followed target, or the goal of
     # the turn
@@ -348,8 +349,6 @@ class _Arm(DriverRun[command.CommandType]):
     _MAX_STREAMED_JOINT_SPEED_RAD_S = np.pi
     # A followed step that brings the tool nearer by less than this per radian of joint turn is not taken
     _MIN_PROGRESS_M_PER_RAD = 0.02
-    # A target that moved less than this since the last tick is still
-    _STILL_M, _STILL_RAD = 5e-4, 5e-3
     # A followed pose this far from its target, for _MISS_DWELL_S, is checked by `YamKinematics.reach`
     _MISS_M, _MISS_RAD = 0.01, np.radians(5.0)
     _MISS_DWELL_S = 0.3
@@ -552,18 +551,18 @@ class _Arm(DriverRun[command.CommandType]):
     ) -> np.ndarray:
         joints = self._kin.follow(target, sent, *self._joint_range)
         # Near the nearest pose to a target out of reach, the steps turn the joints and bring the tool almost no
-        # nearer, so the arm would keep moving after the target stops. Only a still target out of reach is held there.
-        still = (
-            follow.target is not None
-            and float(np.linalg.norm(target.translation - follow.target.translation)) < self._STILL_M
-            and (target.rotation.inv * follow.target.rotation).angle < self._STILL_RAD
-        )
+        # nearer, so the arm would keep moving after the target stops. The arm holds there while the target stays
+        # within the miss of a followed pose of where the hold started, so that the noise of a sensor does not move it.
+        anchor = follow.held_for or follow.target
         if (
-            still
+            anchor is not None
+            and self._same_target(anchor, target)
             and follow.out_of_reach
             and self._kin.progress_per_rad(target, sent, joints) < self._MIN_PROGRESS_M_PER_RAD
         ):
-            joints = sent
+            follow.held_for, joints = anchor, sent
+        else:
+            follow.held_for = None
         return self._checked_reach(follow, goal, target, sent, joints)
 
     def _checked_reach(

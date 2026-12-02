@@ -1163,6 +1163,20 @@ def test_an_arm_left_at_a_target_out_of_reach_comes_to_rest(rig):
     assert np.max(np.abs(held - held[0])) < np.radians(0.1)
 
 
+@pytest.mark.parametrize('noise_m', [0.0003, 0.001])
+def test_an_arm_at_a_noisy_target_out_of_reach_comes_to_rest(rig, noise_m):
+    rig.ready()
+    start = YamKinematics().fk(RAISED)
+    far = np.array([1.0, 0.0, 0.30])  # the arm reaches about 0.75 m
+    _stream_poses(
+        rig, _line(start.translation, far, start.rotation, 1.0) + [geom.Transform3D(far, start.rotation)] * 200
+    )
+    rng = np.random.default_rng(0)
+    noisy = [geom.Transform3D(far + rng.normal(0.0, noise_m, 3), start.rotation) for _ in range(500)]
+    held = _stream_poses(rig, noisy)
+    assert np.max(np.abs(held - held[0])) < np.radians(0.1), 'the noise of the target moved the arm'
+
+
 def test_a_stream_commands_the_arm_each_tick_while_a_slow_computer_searches_the_postures(monkeypatch, caplog):
     rig = Rig(park_after_idle_s=60.0)
     rig.ready()
