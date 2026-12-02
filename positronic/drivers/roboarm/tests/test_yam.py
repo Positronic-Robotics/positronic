@@ -1133,7 +1133,7 @@ def test_a_turn_whose_target_moves_on_fast_finds_its_goal_again_and_reaches_the_
     while 'turning the joints' not in caplog.text:
         _stream_poses(rig, [carry[-1]])
     back = _around_the_base(np.linspace(-230.0, -60.0, 200))[-200:]  # 85°/s, faster than each search of the goal
-    _stream_poses(rig, back + [back[-1]] * 50)
+    _stream_poses(rig, back + [back[-1]] * 200)  # the turn holds while the target moves, then solves its goal
     reached = YamKinematics().fk(_asked(rig)[-1])
     assert np.linalg.norm(reached.translation - back[-1].translation) < 0.002, 'the turn kept a goal the target left'
 
@@ -2023,6 +2023,19 @@ def test_an_arm_at_a_noisy_target_out_of_reach_comes_to_rest(rig, noise_m):
     assert np.max(np.abs(held - held[0])) < np.radians(0.1), 'the noise of the target moved the arm'
 
 
+def test_a_slow_target_out_of_reach_takes_the_arm_along_with_no_stops(rig):
+    rig.ready()
+    start = YamKinematics().fk(RAISED)
+    far = np.array([1.0, -0.15, 0.30])  # out of reach, moved along y at 100 mm/s
+    _stream_poses(
+        rig, _line(start.translation, far, start.rotation, 1.0) + [geom.Transform3D(far, start.rotation)] * 200
+    )
+    moving = [geom.Transform3D(far + np.array([0.0, 0.001 * k, 0.0]), start.rotation) for k in range(1, 301)]
+    steps = np.max(np.abs(np.diff(_stream_poses(rig, moving), axis=0)), axis=1)
+    starts = int(np.sum((steps[1:] > 1e-9) & (steps[:-1] <= 1e-9)))
+    assert starts <= 1, f'the arm started from rest {starts} times'
+
+
 def test_a_stream_commands_the_arm_each_tick_while_a_slow_computer_searches_the_postures(monkeypatch, caplog):
     rig = Rig(park_after_idle_s=60.0)
     rig.ready()
@@ -2137,6 +2150,41 @@ def test_a_target_that_jumps_back_during_a_turn_stops_the_turn_at_once(rig, capl
     asked = _stream_poses(rig, [back] * 200)
     assert np.sum(np.abs(np.diff(asked[:, 0]))) < np.radians(30), 'joint 1 went on with the turn'
     assert np.linalg.norm(YamKinematics().fk(asked[-1]).translation - back.translation) < 0.002
+
+
+def _start_a_turn(rig, caplog) -> geom.Transform3D:
+    """Carry the target past the end of joint 1 until a turn starts, and return the target the turn is for."""
+    poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base(np.array([-230.0]))[-1]] * 300
+    for pose in poses:
+        rig.commands.push(command.CartesianPosition(pose))
+        rig.tick()
+        if 'turning the joints' in caplog.text:
+            return poses[-1]
+    raise AssertionError('no turn started')
+
+
+def test_a_target_that_goes_back_over_a_second_during_a_turn_does_not_carry_the_turn_on(rig, caplog):
+    rig.ready()
+    _stream_poses(rig, [_start_a_turn(rig, caplog)] * 10)
+    at = _asked(rig)[-1][0]
+    back = _around_the_base(np.linspace(-230.0, -140.0, 100))  # into the posture that the turn leaves, over 1 s
+    asked = _stream_poses(rig, back + [back[-1]] * 300)
+    travel = np.sum(np.abs(np.diff(np.concatenate([[at], asked[:, 0]]))))
+    assert travel < np.radians(150), f'joint 1 travelled {np.degrees(travel):.0f}°'
+    assert np.linalg.norm(YamKinematics().fk(asked[-1]).translation - back[-1].translation) < 0.002
+
+
+def test_a_turn_holds_once_the_stream_stops(caplog):
+    rig = Rig(park_after_idle_s=60.0)  # no idle park in the 3 s
+    try:
+        rig.ready()
+        _start_a_turn(rig, caplog)
+        sent = len(rig.vendor.targets)
+        rig.tick(3.0)
+        held = _asked(rig)[sent:]
+        assert np.ptp(held[50:], axis=0).max() < 1e-9, 'the turn went on with no command'
+    finally:
+        rig.loop.close()
 
 
 def test_a_target_that_comes_back_from_past_the_end_of_joint_1_brings_the_arm_back_to_it(rig):
