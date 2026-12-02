@@ -204,19 +204,6 @@ def _accept_and_go_quiet(
             peer.sendall(_binary_frame(first))
 
 
-@pytest.fixture
-def unanswering_websocket_port() -> Generator[int, None, None]:
-    """A port that completes each websocket upgrade and then answers nothing, not even a close."""
-    yield from _quiet_peer()
-
-
-@pytest.fixture
-def unanswering_after_announcing_port() -> Generator[int, None, None]:
-    """A port that completes each websocket upgrade, sends ``ROBOARENA_ANNOUNCEMENT``, and then answers nothing, not
-    even a close, as a roboarena server whose machine went away."""
-    yield from _quiet_peer(serialize(ROBOARENA_ANNOUNCEMENT))
-
-
 # The config that the quiet roboarena peer announces.
 ROBOARENA_ANNOUNCEMENT = {'resolution': [180, 320]}
 
@@ -235,6 +222,19 @@ def _quiet_peer(first: bytes | None = None) -> Generator[int, None, None]:
     assert not thread.is_alive(), 'the quiet peer did not stop when asked'
     for peer in held:
         peer.close()
+
+
+@pytest.fixture
+def unanswering_websocket_port() -> Generator[int, None, None]:
+    """A port that completes each websocket upgrade and then answers nothing, not even a close."""
+    yield from _quiet_peer()
+
+
+@pytest.fixture
+def unanswering_after_announcing_port() -> Generator[int, None, None]:
+    """A port that completes each websocket upgrade, sends ``ROBOARENA_ANNOUNCEMENT``, and then answers nothing, not
+    even a close, as a roboarena server whose machine went away."""
+    yield from _quiet_peer(serialize(ROBOARENA_ANNOUNCEMENT))
 
 
 class FakeClock:
