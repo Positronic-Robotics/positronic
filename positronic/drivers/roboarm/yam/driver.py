@@ -319,14 +319,16 @@ class _Search(NamedTuple):
 
 
 def _stop_speed(distance: np.ndarray, accel: float, elapsed: float) -> np.ndarray:
-    """The highest speed from which a joint stops within ``distance``, by ticks of ``elapsed`` s that each change its
-    speed by ``accel * elapsed`` at most. Zero for a distance that is not positive."""
+    """The highest speed of a step of ``elapsed`` s after which a joint can still stop within the rest of ``distance``,
+    by steps of any lengths that each change its speed by ``accel`` times their length at most. Zero for a distance
+    that is not positive.
+
+    A joint at a speed ``v`` with ``v**2 / (2 accel)`` or more left can always slow by a full step and keep that true,
+    whatever the length of the step. So the speed is the root of ``v**2 + 2 accel elapsed v = 2 accel distance``."""
+    reach = 2.0 * accel * np.maximum(distance, 0.0)
     brake = accel * elapsed
-    # A speed of `brake * (n + f)`, with n whole and f in [0, 1], covers `brake * elapsed * ((n + 1) f + n (n + 1) / 2)`
-    ticks = np.maximum(distance, 0.0) / (brake * elapsed)
-    whole = np.floor((np.sqrt(8.0 * ticks + 1.0) - 1.0) / 2.0)
-    part = np.clip((ticks - whole * (whole + 1.0) / 2.0) / (whole + 1.0), 0.0, 1.0)
-    return brake * (whole + part)
+    # The root in this form keeps a tiny distance exact
+    return reach / (np.sqrt(brake**2 + reach) + brake)
 
 
 class _Arm(DriverRun[command.CommandType]):

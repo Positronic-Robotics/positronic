@@ -1151,33 +1151,50 @@ def test_a_capped_acceleration_starts_and_stops_a_followed_cartesian_move_within
     rig.loop.close()
 
 
-def test_a_late_tick_does_not_let_a_capped_followed_move_change_its_speed_faster_than_the_cap():
+def _stream_on_ticks(rig, pose: geom.Transform3D, gaps: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Push ``pose`` a tick, each wake ``gaps[i]`` s or more after the last, and return the times and the last joints
+    sent of each tick that had time to move in."""
+    sent, send = [], rig.vendor.command_joint_pos
+
+    def record(joint_pos: np.ndarray) -> None:
+        sent.append((rig.clock.now(), np.array(joint_pos[:6])))
+        send(joint_pos)
+
+    rig.vendor.command_joint_pos = record
+    for gap in gaps:
+        rig.commands.push(command.CartesianPosition(pose))
+        wait = next(rig.loop)
+        if isinstance(wait, pimm.Sleep):
+            rig.clock.advance(max(wait.seconds, gap))
+    last = dict(sent)
+    return np.array(list(last)), np.array(list(last.values()))
+
+
+def _uneven_ticks(count: int) -> np.ndarray:
+    """Ticks of 16 ms and 10 ms in turn, and about one tick in ten of 10 to 40 ms."""
+    rng = np.random.default_rng(7)
+    even = np.where(np.arange(count) % 2 == 0, 0.016, 0.010)
+    return np.where(rng.random(count) < 0.1, rng.uniform(0.01, 0.04, count), even)
+
+
+# From 0.3 s on, at speed, each third tick is 16 ms
+_THIRD_TICK_LATE = np.where((np.arange(200) >= 30) & (np.arange(200) % 3 == 0), 0.016, 0.01)
+
+
+@pytest.mark.parametrize('ticks', [_THIRD_TICK_LATE, _uneven_ticks(200)], ids=['third-late', 'uneven'])
+def test_a_late_tick_does_not_let_a_capped_followed_move_change_its_speed_faster_than_the_cap(ticks):
     accel = 12.0
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
         there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
-        sent = []
-        command_joint_pos = rig.vendor.command_joint_pos
-
-        def record(joint_pos: np.ndarray) -> None:
-            sent.append((rig.clock.now(), np.array(joint_pos[:6])))
-            command_joint_pos(joint_pos)
-
-        rig.vendor.command_joint_pos = record
-        for i in range(200):  # the move speeds up, slows down and stops
-            rig.commands.push(command.CartesianPosition(there))
-            wait = next(rig.loop)
-            if isinstance(wait, pimm.Sleep):
-                late = i >= 30 and i % 3 == 0  # from 0.3 s on, at speed, each third wake is 6 ms late
-                rig.clock.advance(wait.seconds + (0.006 if late else 0.0))
-        times = np.array([t for t, _ in sent])
-        joints = np.array([q for _, q in sent])
+        times, joints = _stream_on_ticks(rig, there, ticks)  # the move speeds up, slows down and stops
         intervals = np.diff(times)
         speeds = np.diff(joints, axis=0) / intervals[:, None]
         changes = np.max(np.abs(np.diff(speeds, axis=0)), axis=1)
         assert np.all(changes <= accel * intervals[1:] * (1 + 1e-6))
+        assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there.translation) < 0.002
     finally:
         rig.loop.close()
 
@@ -1246,28 +1263,23 @@ def test_a_short_capped_jump_keeps_the_tool_near_its_line_and_does_not_pass_the_
         rig.loop.close()
 
 
+@pytest.mark.parametrize('ticks', [np.full(300, 0.01), _uneven_ticks(300)], ids=['even', 'uneven'])
 @pytest.mark.parametrize('turn', [3.0, -3.0])
-def test_a_capped_followed_move_that_runs_into_a_joint_limit_stops_there_within_the_cap(turn):
+def test_a_capped_followed_move_that_runs_into_a_joint_limit_stops_there_within_the_cap(turn, ticks):
     accel = 12.0
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
     try:
         rig.ready()
-        sent, send = [], rig.vendor.command_joint_pos
-
-        def record(joint_pos: np.ndarray) -> None:
-            sent.append((rig.clock.now(), np.array(joint_pos[:6])))
-            send(joint_pos)
-
-        rig.vendor.command_joint_pos = record
         past_the_limit = YamKinematics().fk(RAISED + np.array([0.0, 0.0, 0.0, 0.0, 0.0, turn]))  # the wrist rolls on
-        _stream_poses(rig, [past_the_limit] * 200)
-        last = dict(sent)  # the last joints sent in each tick
-        times, joints = np.array(list(last)), np.array(list(last.values()))
-        speeds = np.diff(joints, axis=0) / np.diff(times)[:, None]
+        times, joints = _stream_on_ticks(rig, past_the_limit, ticks)
+        intervals = np.diff(times)
+        speeds = np.diff(joints, axis=0) / intervals[:, None]
         changes = np.abs(np.diff(speeds, axis=0))
-        assert np.all(changes <= accel * np.diff(times)[1:, None] * (1 + 1e-6)), 'the speed changed faster than the cap'
+        assert np.all(changes <= accel * intervals[1:, None] * (1 + 1e-6)), 'the speed changed faster than the cap'
+        assert np.all(joints >= I2RT_YAM_RANGES[:, 0]) and np.all(joints <= I2RT_YAM_RANGES[:, 1]), 'a joint passed'
         limit = I2RT_YAM_RANGES[5, 1 if turn > 0 else 0]
-        assert joints[-1][5] == pytest.approx(limit), 'the wrist did not stop at its limit'
+        # The arm holds a still target out of reach where a follow brings the tool almost no nearer, near the limit
+        assert joints[-1][5] == pytest.approx(limit, abs=0.005), 'the wrist did not stop at its limit'
     finally:
         rig.loop.close()
 
