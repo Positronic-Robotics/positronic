@@ -289,6 +289,20 @@ class YamKinematics:
             for j2, j3, j5 in ((1.8, 2.2, -0.9), (1.2, 1.2, 0.6))
         ]
 
+    @staticmethod
+    def _wide_postures(x: float, y: float) -> list[np.ndarray]:
+        """More IK warm starts toward arm-base point (x, y), for an IK that is not in a control tick: joint 1 at the
+        target's azimuth and half a turn from it, four bends of the arm, three turns of joint 4 and two bends of the
+        wrist."""
+        az = np.arctan2(y, x)
+        return [
+            np.array([turn, j2, j3, j4, j5, 0.0])
+            for turn in (az, az - np.pi if az > 0 else az + np.pi)
+            for j2, j3 in ((1.8, 2.2), (1.2, 1.2), (2.6, 0.6), (0.6, 0.6))
+            for j4 in (-1.5, 0.0, 1.5)
+            for j5 in (-0.9, 0.6)
+        ]
+
     def ik(
         self,
         target: geom.Transform3D,
@@ -297,10 +311,12 @@ class YamKinematics:
         upper: np.ndarray,
         accept: Callable[[np.ndarray], bool] = lambda q: True,
     ) -> np.ndarray | None:
-        """Multi-start LM IK: the live posture first, then the reach postures toward the target's azimuth.
-        Each start's best answer is wrapped and clamped into ``[lower, upper]``, then FK-verified, and taken where
-        ``accept`` takes it."""
-        return run_to_end(self._ik_steps(target, current_q, lower, upper, accept, self._data))
+        """Multi-start LM IK: the live posture first, then the reach postures and the wide postures toward the target's
+        azimuth. Each start's best answer is wrapped and clamped into ``[lower, upper]``, then FK-verified, and taken
+        where ``accept`` takes it."""
+        x, y = target.translation[:2]
+        starts = [current_q, *self._reach_postures(x, y), *self._wide_postures(x, y)]
+        return run_to_end(self._ik_steps(target, starts, lower, upper, accept, self._data))
 
     def ik_steps(
         self,
@@ -310,20 +326,22 @@ class YamKinematics:
         upper: np.ndarray,
         accept: Callable[[np.ndarray], bool] = lambda q: True,
     ) -> Generator[int, None, np.ndarray | None]:
-        """``ik`` as steps, on MuJoCo data of its own, so that other calls can run between its steps. It yields 1
-        after each LM step, and CHECK_STEPS after each answer it refuses. One ``ik_steps`` search runs at a time."""
-        return self._ik_steps(target, current_q, lower, upper, accept, self._search_data)
+        """``ik`` from the live posture and the reach postures only, as steps, on MuJoCo data of its own, so that other
+        calls can run between its steps. It yields 1 after each LM step, and CHECK_STEPS after each answer it refuses.
+        One ``ik_steps`` search runs at a time."""
+        starts = [current_q, *self._reach_postures(*target.translation[:2])]
+        return self._ik_steps(target, starts, lower, upper, accept, self._search_data)
 
     def _ik_steps(
         self,
         target: geom.Transform3D,
-        current_q: np.ndarray,
+        starts: list[np.ndarray],
         lower: np.ndarray,
         upper: np.ndarray,
         accept: Callable[[np.ndarray], bool],
         data: mj.MjData,
     ) -> Generator[int, None, np.ndarray | None]:
-        for start in (current_q, *self._reach_postures(*target.translation[:2])):
+        for start in starts:
             data.qpos[:] = 0.0
             data.qpos[self._qpos_ids] = start
             # The FK check below accepts or refuses the answer: the solver reports success only below an error of 1e-14.
