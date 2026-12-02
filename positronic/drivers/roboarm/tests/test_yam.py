@@ -1434,6 +1434,8 @@ def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
     [
         {'max_joint_accel_rad_s2': 0.0},
         {'max_joint_accel_rad_s2': np.inf},
+        {'max_joint_accel_rad_s2': True},
+        {'turn_speed_rad_s': True},
         {'turn_speed_rad_s': 0.0},
         {'turn_speed_rad_s': np.nan},
         {'turn_after_s': -1.0},
@@ -1450,6 +1452,9 @@ def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
         {'approach_rate_per_s': 0.0},
         {'link_clearance_m': -0.01},
         {'fingertip_clearance_m': np.inf},
+        {'approach_rate_per_s': True},
+        {'link_clearance_m': True},
+        {'fingertip_clearance_m': False},
     ],
 )
 def test_a_stream_tuning_that_is_not_finite_and_positive_is_refused(fields):
