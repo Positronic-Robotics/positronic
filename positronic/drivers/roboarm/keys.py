@@ -12,6 +12,21 @@ GRIPPER_SIGNAL = 'signal'
 GRIPPER_JOINTS = 'joints'
 GRIPPER_TRAVEL = 'travel'
 
+# The workspace box that an arm's guard holds when its driver connects. A run with no box records no such key.
+WORKSPACE_BOUNDS = 'workspace_bounds'
+# The 16 hex digits that the guard reports for the box, its pose of the arm base in the rig frame (4x4), and its sides.
+BOUNDS_HASH = 'hash'
+BOUNDS_BASE_POSE = 'base_pose'
+BOUNDS_SIDES = 'sides'
+# One side: a point x is inside when normal . x + offset >= 0. The kind is `surface` or `virtual`. An allowance, m, is
+# how far past the side a finger pad or a rigid part may go; a negative allowance is a margin inside the side.
+SIDE_NAME = 'name'
+SIDE_KIND = 'kind'
+SIDE_NORMAL = 'normal'
+SIDE_OFFSET = 'offset'
+SIDE_PAD_ALLOWANCE = 'pad_allowance'
+SIDE_RIGID_ALLOWANCE = 'rigid_allowance'
+
 # Where each pose signal sits, keyed by the signal, as dumped ``models.EEFrame`` entries. A rig, a recording and a
 # policy that reads poses state it.
 EE_FRAMES = 'ee_frames'
