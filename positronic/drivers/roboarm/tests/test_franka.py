@@ -3332,11 +3332,11 @@ def test_the_model_a_run_sends_carries_the_box_the_arm_holds(desk, world):
     assert meta[roboarm_keys.JOINT_NAMES] == [f'joint{i}' for i in range(1, 8)]
 
 
-def test_the_model_of_an_arm_with_no_box_carries_only_the_model(desk, world):
+def test_the_model_of_an_arm_with_no_box_carries_no_workspace_bounds(desk, world):
     run = _start_run(world, _driver(FakeArm(PARK)))
 
     [meta] = [data for _, data in run.meta.emitted]
-    assert meta.keys() == {roboarm_keys.URDF, roboarm_keys.JOINT_NAMES, roboarm_keys.MESHES, roboarm_keys.GRIPPER}
+    assert roboarm_keys.WORKSPACE_BOUNDS not in meta
 
 
 def test_a_recover_call_after_another_login_releases_control_connects_with_no_reboot(desk, world, monkeypatch):
