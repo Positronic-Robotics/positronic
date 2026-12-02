@@ -721,7 +721,7 @@ class _Arm(DriverRun[command.CommandType]):
         match cmd:
             case command.CartesianPosition(pose):
                 self._checked_target(pose)
-                return pose
+                return pose.copy()  # the driver keeps the pose it checked, whatever the sender does with its own
             case command.CartesianDelta() as delta_cmd:
                 pose = delta_cmd.apply(self._base_pose * self._kin.fk(q))
                 self._checked_target(pose)

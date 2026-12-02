@@ -31,16 +31,14 @@ from positronic.drivers.roboarm.models import (
     GRIPPER_SITE,
     YAM_BASE_IN_EARLIER_BASE,
     YAM_GRASP_SITE_FRAME,
-    YAM_JOINT_NAMES,
     bundled_yam_model,
 )
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.yam import driver as yam
-from positronic.drivers.roboarm.yam import kinematics as yam_kinematics
 from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning
-from positronic.drivers.roboarm.yam.kinematics import IK_POS_TOL, YamKinematics
+from positronic.drivers.roboarm.yam.kinematics import IK_POS_TOL, YamKinematics, into_range
 from positronic.drivers.utils import RecoveryOutcome
 from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
@@ -1317,6 +1315,18 @@ def test_an_arm_far_from_the_world_origin_follows_a_streamed_pose_in_reach(caplo
         rig.loop.close()
 
 
+def test_a_streamed_pose_that_its_sender_changes_after_sending_does_not_move_the_arm(rig):
+    rig.ready()
+    start = YamKinematics().fk(RAISED)
+    there = geom.Transform3D(start.translation + np.array([0.0, 0.05, 0.0]), start.rotation)
+    rig.commands.push(command.CartesianPosition(there))
+    rig.tick()
+    there.translation[:] = [1e307, 0.0, 0.0]  # a pose the driver refuses, had it come in a command
+    rig.tick(1.0)
+    reached = YamKinematics().fk(_asked(rig)[-1]).translation
+    assert np.linalg.norm(reached - (start.translation + np.array([0.0, 0.05, 0.0]))) < 0.001
+
+
 def test_a_streamed_pose_too_far_to_take_is_refused_and_the_arm_keeps_following(rig, caplog):
     rig.ready()
     start = YamKinematics().fk(RAISED)
@@ -1412,17 +1422,6 @@ def test_the_park_holds_its_correction_past_the_joint_range(rig):
     assert all(np.array_equal(asked, held[0]) for asked in held)
 
 
-def _solver_answers(monkeypatch, posture: np.ndarray, *, success: bool) -> None:
-    """Make the LM solver answer ``posture`` from every start, and report ``success``."""
-
-    def solve(model, data, *_args, **_kwargs):
-        data.qpos[[model.joint(name).qposadr.item() for name in YAM_JOINT_NAMES]] = posture
-        yield 1
-        return data.qpos, 0.0, success
-
-    monkeypatch.setattr(yam_kinematics, 'site_pose_steps', solve)
-
-
 # Reaching forward and down. At this joint-3 angle, links 2 and 3 are on one line (MJCF joint-4 offset 0.245, 0.06).
 STRETCHED = np.array([0.0, 2.9, np.pi - np.arctan2(0.06, 0.245), -0.6, 0.0, 0.0])
 
@@ -1432,13 +1431,6 @@ def past_full_stretch(kinematics, distance_m: float) -> geom.Transform3D:
     pose = kinematics.fk(STRETCHED)
     away = pose.translation / np.linalg.norm(pose.translation)
     return geom.Transform3D(pose.translation + distance_m * away, pose.rotation)
-
-
-def test_ik_takes_an_answer_the_solver_reports_as_failed_when_it_is_inside_the_tolerance(monkeypatch):
-    kinematics = YamKinematics()
-    _solver_answers(monkeypatch, STRETCHED, success=False)
-    target = past_full_stretch(kinematics, IK_POS_TOL / 2)
-    np.testing.assert_array_equal(kinematics.ik(target, STRETCHED, kinematics.lower, kinematics.upper), STRETCHED)
 
 
 def test_ik_accepts_a_target_past_full_stretch_inside_the_tolerance_from_every_nearly_equal_start():
@@ -1454,26 +1446,22 @@ def test_ik_refuses_a_target_farther_past_full_stretch_than_the_tolerance():
     assert kinematics.ik(target, STRETCHED, kinematics.lower, kinematics.upper) is None
 
 
-def test_ik_clamps_a_joint_just_below_its_range_to_its_lower_limit(monkeypatch):
+def test_a_joint_just_below_its_range_is_clipped_to_its_lower_limit():
     kinematics = YamKinematics()
     asked = RAISED.copy()
     asked[3] = kinematics.lower[3] - 0.002
-    _solver_answers(monkeypatch, asked, success=True)
     held = asked.copy()
     held[3] = kinematics.lower[3]
-    np.testing.assert_array_equal(kinematics.ik(kinematics.fk(asked), RAISED, kinematics.lower, kinematics.upper), held)
+    np.testing.assert_array_equal(into_range(asked, kinematics.lower, kinematics.upper), held)
 
 
-def test_ik_wraps_a_joint_a_full_turn_below_its_range_back_into_it(monkeypatch):
+def test_a_joint_a_full_turn_below_its_range_turns_back_into_it():
     kinematics = YamKinematics()
     inside = RAISED.copy()
     inside[0] = 2.98  # a full turn below is past joint 1's lower limit, and the turn fits its range
     a_turn_below = inside.copy()
     a_turn_below[0] -= 2 * np.pi
-    _solver_answers(monkeypatch, a_turn_below, success=True)
-    solution = kinematics.ik(kinematics.fk(inside), RAISED, kinematics.lower, kinematics.upper)
-    assert solution is not None
-    np.testing.assert_allclose(solution, inside)
+    np.testing.assert_allclose(into_range(a_turn_below, kinematics.lower, kinematics.upper), inside)
 
 
 @pytest.mark.parametrize('positions', [[np.nan, 1.047, 1.047, 0.0, 0.0, 0.0], [0.5]])
