@@ -399,31 +399,6 @@ def _link(joint: ET.Element, tag: str) -> str:
     return str(element.get('link'))
 
 
-def _joints_to(urdf: ET.Element, link: str) -> list[ET.Element]:
-    """The joints of ``urdf`` from the root link to ``link``, in order."""
-    by_child = {_link(joint, 'child'): joint for joint in urdf.findall('joint')}
-    joints = []
-    while link in by_child:
-        joints.append(by_child[link])
-        link = _link(by_child[link], 'parent')
-    return joints[::-1]
-
-
-def _moving_joint(element: ET.Element, rot: np.ndarray, pos: np.ndarray) -> _Joint:
-    axis = _values(element.find('axis'), 'xyz', '1 0 0')
-    x, y, z = axis = axis / np.linalg.norm(axis)
-    skew = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
-    return _Joint(str(element.get('name')), element.get('type') == 'prismatic', rot, pos, axis, skew, skew @ skew)
-
-
-def _limits(element: ET.Element) -> tuple[float, float]:
-    """The limits of a moving joint. A continuous joint and a joint with no limit have infinite ones."""
-    limit = element.find('limit')
-    if element.get('type') == 'continuous' or limit is None:
-        return -math.inf, math.inf
-    return float(limit.get('lower', 0)), float(limit.get('upper', 0))
-
-
 class UrdfChain:
     """The joints of a URDF from the root link to ``link``, and the kinematics of ``link`` in the root link's frame.
 
@@ -431,17 +406,42 @@ class UrdfChain:
     has an infinite one.
     """
 
+    @staticmethod
+    def _joints_to(urdf: ET.Element, link: str) -> list[ET.Element]:
+        """The joints of ``urdf`` from the root link to ``link``, in order."""
+        by_child = {_link(joint, 'child'): joint for joint in urdf.findall('joint')}
+        joints = []
+        while link in by_child:
+            joints.append(by_child[link])
+            link = _link(by_child[link], 'parent')
+        return joints[::-1]
+
+    @staticmethod
+    def _moving_joint(element: ET.Element, rot: np.ndarray, pos: np.ndarray) -> _Joint:
+        axis = _values(element.find('axis'), 'xyz', '1 0 0')
+        x, y, z = axis = axis / np.linalg.norm(axis)
+        skew = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+        return _Joint(str(element.get('name')), element.get('type') == 'prismatic', rot, pos, axis, skew, skew @ skew)
+
+    @staticmethod
+    def _limits(element: ET.Element) -> tuple[float, float]:
+        """The limits of a moving joint. A continuous joint and a joint with no limit have infinite ones."""
+        limit = element.find('limit')
+        if element.get('type') == 'continuous' or limit is None:
+            return -math.inf, math.inf
+        return float(limit.get('lower', 0)), float(limit.get('upper', 0))
+
     def __init__(self, urdf: ET.Element, link: str):
         self._joints: list[_Joint] = []
         limits = []
         rot, pos = np.eye(3), np.zeros(3)  # the fixed transform since the last moving joint
-        for element in _joints_to(urdf, link):
+        for element in self._joints_to(urdf, link):
             origin = element.find('origin')
             pos = pos + rot @ _values(origin, 'xyz', '0 0 0')
             rot = rot @ rpy_matrix(_values(origin, 'rpy', '0 0 0'))
             if element.get('type') in _MOVING_JOINTS:
-                self._joints.append(_moving_joint(element, rot, pos))
-                limits.append(_limits(element))
+                self._joints.append(self._moving_joint(element, rot, pos))
+                limits.append(self._limits(element))
                 rot, pos = np.eye(3), np.zeros(3)
         self._tip_rot, self._tip_pos = rot, pos
         self.joints = tuple(joint.name for joint in self._joints)
