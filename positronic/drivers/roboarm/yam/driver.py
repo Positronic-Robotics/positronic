@@ -346,7 +346,6 @@ class _Turn:
 
     to: np.ndarray  # the joints of the IK answer that the arm moves to
     start: np.ndarray  # the joints sent when the turn started
-    target: geom.Transform3D  # the arm-base target that ``to`` is for
     checked_at: float  # when ``to`` was last solved
     # When the turn was last checked, the joints sent then, and the joints it moved to then
     moved: tuple[float, np.ndarray, np.ndarray]
@@ -1012,7 +1011,7 @@ class _Arm(DriverRun[command.CommandType]):
                 f'turning the joints to {np.round(answer, 3)}, at most '
                 f'{np.degrees(np.max(np.abs(answer - sent))):.0f}° a joint'
             )
-            follow.turn = _Turn(answer, sent, target, now, (now, sent, answer))
+            follow.turn = _Turn(answer, sent, now, (now, sent, answer))
             follow.missing_since, follow.out_of_reach = None, False
             return answer
         if now - self._warned_at >= self._WARN_EVERY_S:
@@ -1092,11 +1091,8 @@ class _Arm(DriverRun[command.CommandType]):
         if follow.search is None and now - turn.checked_at >= self._stream.turn_after_s:
             turn.checked_at = now
             follow.search = _Search(self._goal_search(turn, target), target)
-        search = follow.search
-        if search is None or (solved := self._searched(follow)) is None:
-            return turn.to
-        turn.target = search.target
-        return solved
+        solved = self._searched(follow)
+        return turn.to if solved is None else solved
 
     def _goal_search(self, turn: _Turn, target: geom.Transform3D) -> Generator[int, None, np.ndarray]:
         """Of the IK answer for the arm-base ``target`` from the joints sent and the nearest pose of the posture that
