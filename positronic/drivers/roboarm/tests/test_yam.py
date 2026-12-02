@@ -1395,6 +1395,10 @@ def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
         {'turn_after_s': -1.0},
         {'travel_cost_m_per_rad': np.nan},
         {'search_steps_per_tick': 0},
+        {'search_steps_per_tick': np.nan},
+        {'search_steps_per_tick': np.inf},
+        {'search_steps_per_tick': 2.5},
+        {'search_steps_per_tick': True},
     ],
 )
 def test_a_stream_tuning_that_is_not_finite_and_positive_is_refused(fields):

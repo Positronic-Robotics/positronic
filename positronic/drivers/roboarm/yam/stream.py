@@ -31,8 +31,9 @@ class StreamTuning:
         for value in (self.turn_speed_rad_s, self.turn_after_s, self.travel_cost_m_per_rad):
             if not (np.isfinite(value) and value > 0):
                 raise ValueError(f'a stream setting needs a finite positive value, not {value}')
-        if self.search_steps_per_tick < 1:
-            raise ValueError(f'search_steps_per_tick needs a value of 1 or more, not {self.search_steps_per_tick}')
+        steps = self.search_steps_per_tick
+        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
+            raise ValueError(f'search_steps_per_tick needs an int of 1 or more, not {steps!r}')
 
 
 # A stream with the joint speed cap and no acceleration cap
