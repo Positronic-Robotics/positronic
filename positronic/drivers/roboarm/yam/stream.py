@@ -32,11 +32,11 @@ class StreamTuning:
 
     def __post_init__(self):
         accel = self.max_joint_accel_rad_s2
-        if accel is not None and not (np.isfinite(accel) and accel > 0):
-            raise ValueError(f'max_joint_accel_rad_s2 needs a finite positive value or None, not {accel}')
+        if accel is not None and (isinstance(accel, bool) or not (np.isfinite(accel) and accel > 0)):
+            raise ValueError(f'max_joint_accel_rad_s2 needs a finite positive value or None, not {accel!r}')
         for value in (self.turn_speed_rad_s, self.turn_after_s, self.travel_cost_m_per_rad):
-            if not (np.isfinite(value) and value > 0):
-                raise ValueError(f'a stream setting needs a finite positive value, not {value}')
+            if isinstance(value, bool) or not (np.isfinite(value) and value > 0):
+                raise ValueError(f'a stream setting needs a finite positive value, not {value!r}')
         for count, least in ((self.search_steps_per_tick, FOLLOW_STEPS), (self.follow_iterations, 1)):
             if isinstance(count, bool) or not isinstance(count, int) or count < least:
                 raise ValueError(f'a count of steps needs an int of {least} or more, not {count!r}')
