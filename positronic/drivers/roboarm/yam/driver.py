@@ -965,7 +965,8 @@ class Robot(pimm.ControlSystem):
         self.sync_grip = pimm.calls.ControlSystemHandler[float, MoveStatus](self)
         self.state = pimm.ControlSystemEmitter[YamState](self)
         self.grip = pimm.ControlSystemEmitter[float](self)
-        # The joints and the grip that the driver sent to the chain last, after IK, with each state it publishes
+        # The joints and the grip that the driver sent to the chain last, with each state it publishes: the joints
+        # after IK, and the grip before the gripper force cap of the chain
         self.setpoint = pimm.ControlSystemEmitter[Setpoint](self)
         self.robot_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
