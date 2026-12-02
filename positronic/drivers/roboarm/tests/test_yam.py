@@ -1245,6 +1245,24 @@ def test_a_joint_command_during_a_turn_ends_the_turn(rig, caplog):
     assert np.max(np.abs(asked - RAISED)) < 0.05, 'the arm went on toward the goal of the turn it left'
 
 
+def test_a_joint_command_that_holds_the_joints_sent_during_a_turn_ends_the_turn(rig, caplog):
+    rig.ready()
+    poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base(np.array([-230.0]))[-1]] * 300
+    for pose in poses:
+        rig.commands.push(command.CartesianPosition(pose))
+        rig.tick()
+        if 'turning the joints' in caplog.text:
+            break
+    assert 'turning the joints' in caplog.text
+    rig.tick()  # the turn moves the arm one step
+    held = _asked(rig)[-1]
+    for _ in range(5):
+        rig.commands.push(command.JointPosition(held))
+        rig.tick()
+    asked = _stream_poses(rig, [YamKinematics().fk(held)] * 30)
+    assert np.max(np.abs(asked - held)) < 0.05, 'the arm went on toward the goal of the turn it left'
+
+
 def test_a_target_that_comes_back_from_past_the_end_of_joint_1_brings_the_arm_back_to_it(rig):
     rig.ready()
     out_and_back = np.concatenate([np.linspace(0.0, -200.0, 400), np.full(50, -200.0), np.linspace(-200.0, 0.0, 400)])
