@@ -84,6 +84,10 @@ class YamKinematics:
         mj.mj_jacSite(model, data, jacobian[:3], jacobian[3:], site)
         return error, jacobian[:, self._dof_ids]
 
+    @staticmethod
+    def _damped_step(jacobian: np.ndarray, error: np.ndarray, damping: float) -> np.ndarray:
+        return jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + damping * np.eye(len(error)), error)
+
     def follow(
         self,
         target: geom.Transform3D,
@@ -127,10 +131,6 @@ class YamKinematics:
     def _pose_error(self, target: geom.Transform3D, q: np.ndarray) -> float:
         pos, rot = self.miss(target, q)
         return pos + FOLLOW_ROT_WEIGHT * rot
-
-    @staticmethod
-    def _damped_step(jacobian: np.ndarray, error: np.ndarray, damping: float) -> np.ndarray:
-        return jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + damping * np.eye(len(error)), error)
 
     def reach(
         self,
