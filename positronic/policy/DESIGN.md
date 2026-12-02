@@ -428,12 +428,32 @@ drove the last step. A base asks for help with the reserved step field `help`, a
 holds: no base command goes out. A new answer press in the manager's reserved field `answer` ends the request, and so
 does a handback. The base gets the `dagger.HelpResult` in that step. Its count `n` tells a new result from the last one.
 
-The recorded signal `policy.dagger.active_policy` contains `base` or `manager` on the first yielded step
-and each handoff, including a handoff without a robot command. To label a command, read the
-last owner at or before its emission timestamp. Use the emitted wall time to distinguish
-commands that share one simulated instant. Each child's session metadata is recorded under
-`inference.policy.base` or `inference.policy.manager`. `policy.dagger.help` records each request that Dagger takes, and
-`policy.dagger.help_answer` each result, as JSON.
+### Use and extend Dagger
+
+`Dagger(base, manager)` takes any two policies. Use `--policy.base` to change the base and `--policy.manager` to
+change the manager. A manager can be a person on the teleop service, a keyboard, a scripted expert or an automatic
+gate. Its step has commands while it drives, and no commands while it does not drive.
+
+To add a rule around the selection, write a processor that takes the `Dagger` run as its inner run. Compose the two
+with `Sequential(rule, Dagger(base, manager))`. A hold after each handoff until a step limit passes is such a rule. The
+rule finds each handoff in the step output `dagger.active_policy`.
+
+A base can ask for help as stated above. A base that never asks and a manager that never answers get the same commands
+and records as with no help: each child can ignore the field `dagger`.
+
+A different selector writes the step output `dagger.active_policy` (`keys.DAGGER_ACTIVE_POLICY`), `base` or `manager`,
+on its first step and on each handoff. Then a reader of a `Dagger` recording reads its recordings too.
+
+A recording holds:
+
+- `policy.dagger.active_policy` on the first step and on each handoff, also a handoff with no robot command. To label
+  a step, read the last owner at or before the time of the step. The emitted wall time separates the commands of one
+  simulated instant.
+- The commands of the selected child on their command signals, and its outputs under `policy.`.
+- The session metadata of each child under `inference.policy.base` and `inference.policy.manager`.
+- `policy.dagger.help` for each request that Dagger takes, and `policy.dagger.help_answer` for each result, as JSON.
+
+TODO: Record the commands of the child that does not drive.
 
 ### Answers
 
