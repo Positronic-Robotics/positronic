@@ -497,10 +497,12 @@ class _Arm(DriverRun[command.CommandType]):
         # shutdown keeps the cap in force.
         if not self._shutting_down:
             self._force_cap_n = self._take_gripper_force_cap()
+        # The time of the send is read before the chain takes the command, as each step reads the time it covers
+        sent_at = self.clock.now()
         with _chain_call():
             self.vendor.command_joint_pos(np.append(joints, open_width))
         self._sent_joints = np.array(joints, dtype=np.float64)
-        self._sent_at = self.clock.now()
+        self._sent_at = sent_at
         self._sent_speed = np.zeros(len(YAM_JOINT_NAMES))
         self._follow = None
 
@@ -534,12 +536,14 @@ class _Arm(DriverRun[command.CommandType]):
         sent = self._sent_joints
         if sent is None:
             raise RuntimeError('the chain has received no joints to step from')
-        interval = self.clock.now() - self._sent_at
+        now = self.clock.now()
+        interval = now - self._sent_at
         elapsed = min(interval, 1 / _CONTROL_HZ if accel is None else self._MAX_CATCH_UP_S)
         top = self._MAX_STREAMED_JOINT_SPEED_RAD_S if top is None else top
         joints = self._next_joints(sent, self._sent_speed, target, elapsed, accel, top)
         speed = (joints - sent) / elapsed if elapsed > 0 else self._sent_speed
         self.command_target(joints, grip, receipt)
+        self._sent_at = now  # the next step covers the time from this one, also when this one took long to compute
         # A step with no acceleration cap can stop from any speed, so the brake must not carry it on
         self._sent_speed = speed if accel is not None else np.zeros_like(speed)
 

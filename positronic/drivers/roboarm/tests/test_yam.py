@@ -1261,6 +1261,34 @@ def test_a_short_capped_jump_keeps_the_tool_near_its_line_and_does_not_pass_the_
         rig.loop.close()
 
 
+def test_a_capped_stream_keeps_the_cap_when_a_send_to_the_chain_blocks(monkeypatch):
+    accel = 12.0
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    try:
+        rig.ready()
+        sent, send = [], rig.vendor.command_joint_pos
+
+        def slow(joint_pos: np.ndarray) -> None:
+            sent.append((rig.clock.now(), np.array(joint_pos[:6])))
+            send(joint_pos)
+            if len(sent) % 2:
+                rig.clock.advance(0.01)  # every other send blocks for a tick
+
+        monkeypatch.setattr(rig.vendor, 'command_joint_pos', slow)
+        start = YamKinematics().fk(RAISED)
+        far = start.translation + np.array([0.0, 0.3, -0.1])
+        _stream_poses(
+            rig, _line(start.translation, far, start.rotation, 0.6) + [geom.Transform3D(far, start.rotation)] * 60
+        )
+        times, joints = np.array([t for t, _ in sent]), np.array([q for _, q in sent])
+        speeds = np.diff(joints, axis=0) / np.diff(times)[:, None]
+        assert np.max(np.abs(speeds)) > 1.0, 'the stream did not run up to speed'
+        changes = np.abs(np.diff(speeds, axis=0))
+        assert np.all(changes <= accel * np.diff(times)[1:, None] * (1 + 1e-6)), 'a step broke the cap'
+    finally:
+        rig.loop.close()
+
+
 @pytest.mark.parametrize('way', [(0.3, 0.0, 0.0), (0.2, 0.2, -0.2)])
 def test_a_capped_stream_that_turns_back_at_speed_keeps_the_tool_near_its_line(way):
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
