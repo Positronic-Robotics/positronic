@@ -10,6 +10,7 @@ Run many cases and print what the judge found: ``uv run --locked python -m posit
 
 import argparse
 import dataclasses
+import functools
 import json
 import logging
 import multiprocessing
@@ -17,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -32,6 +33,9 @@ from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
 from positronic.drivers.utils import MoveStatus
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
+
+if TYPE_CHECKING:
+    import shared_kinematics as sk
 
 # The joint ranges of the i2rt YAM arm, and the limits that its chain reports: the ranges widened by 0.15 rad.
 JOINT_RANGES = np.array([
@@ -334,18 +338,32 @@ class Summary:
     """What the judge found in one case."""
 
     seed: int
+    guard: bool
     samples: int
     contacts_sent: int  # the samples past a side at the joints that the driver sent
     contacts_arm: int  # the samples past a side where the arm was
     nearest: dict[str, Nearest]  # by side name
 
 
-def summary(seed: int) -> Summary:
-    """Run and judge the case of ``seed``."""
-    trace = run_case(random_case(seed), base_pose=RIGHT_MOUNT)
+def guard_box() -> 'sk.Box':
+    """The sides of the right arm as the box of the YAM guard: the mid plane is a virtual side, the desk a surface."""
+    import shared_kinematics as sk  # noqa: PLC0415  # an optional package
+
+    return sk.Box(
+        sides=[
+            sk.Side(name=s.name, kind='virtual' if s is MID_PLANE else 'surface', n=s.normal, d=s.offset)
+            for s in RIGHT_ARM_SIDES
+        ]
+    )
+
+
+def summary(seed: int, guard: bool) -> Summary:
+    """Run and judge the case of ``seed``, with the YAM guard when ``guard``."""
+    trace = run_case(random_case(seed), base_pose=RIGHT_MOUNT, box=guard_box() if guard else None)
     verdict = judge_trace(trace, MenagerieYam(RIGHT_MOUNT))
     return Summary(
         seed=seed,
+        guard=guard,
         samples=len(trace.times),
         contacts_sent=sum(c.source is Source.SENT for c in verdict.contacts),
         contacts_arm=sum(c.source is Source.ARM for c in verdict.contacts),
@@ -358,12 +376,13 @@ def main() -> None:
     parser.add_argument('--cases', type=int, default=100)
     parser.add_argument('--first-seed', type=int, default=0)
     parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--guard', action='store_true', help='run the YAM guard with the sides of the harness')
     parser.add_argument('--out', type=Path, help='write one JSON line per case to this file')
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)  # a case refuses commands and loses its chain by design
     seeds = range(args.first_seed, args.first_seed + args.cases)
     with multiprocessing.Pool(args.workers) as pool:
-        rows = pool.map(summary, seeds)
+        rows = pool.map(functools.partial(summary, guard=args.guard), seeds)
     if args.out:
         with open(args.out, 'w') as out:
             out.writelines(json.dumps(dataclasses.asdict(row)) + '\n' for row in rows)

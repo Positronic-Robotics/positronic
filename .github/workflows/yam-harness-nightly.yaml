@@ -31,17 +31,24 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
+      - name: Install the workspace guard
+        run: .github/install-shared-kinematics.sh
+
       - name: Run the YAM harness
         env:
           YAM_HARNESS_CASES: ${{ inputs.cases || '2000' }}
-        run: uv run pytest -n 4 --timeout=600 positronic/drivers/roboarm/tests/test_yam_harness.py
+        run: >-
+          uv run pytest -n 4 --timeout=600 positronic/drivers/roboarm/tests/test_yam_harness.py
+          positronic/drivers/roboarm/tests/test_yam_guard.py
 
-      - name: Write what the judge found in 500 cases
+      - name: Write what the judge found in 500 cases, with no guard and with the guard
         if: always()
-        run: uv run python -m positronic.drivers.roboarm.tests.yam_harness --cases 500 --workers 4 --out yam-harness.jsonl
+        run: |
+          uv run python -m positronic.drivers.roboarm.tests.yam_harness --cases 500 --workers 4 --out yam-harness.jsonl
+          uv run python -m positronic.drivers.roboarm.tests.yam_harness --cases 500 --workers 4 --guard --out yam-harness-guard.jsonl
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: yam-harness
-          path: yam-harness.jsonl
+          path: yam-harness*.jsonl
