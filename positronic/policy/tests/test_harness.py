@@ -51,7 +51,7 @@ from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
-from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError
+from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError, SelectObservationFields
 from positronic.policy.dagger import Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
@@ -2977,6 +2977,32 @@ def test_an_empty_arm_meta_records_no_box(tmp_path):
     assert answer.result()[eval_keys.TERMINATED] is True
     [episode] = LocalDataset(tmp_path)
     assert roboarm_keys.WORKSPACE_BOUNDS not in episode.static
+
+
+def test_a_codec_stack_that_names_the_workspace_box_gets_the_box_of_each_arm_under_its_joint_signal():
+    inner = StubPolicy(command=JointPosition(positions=np.zeros(7)))
+    policy = Sequential(SelectObservationFields({'box': roboarm_keys.WORKSPACE_BOUNDS}), inner)
+    arm_meta = {roboarm_keys.WORKSPACE_BOUNDS: BOX}
+    assert run_robot_rollout(policy, arm_meta=arm_meta).result()[eval_keys.TERMINATED] is True
+    assert inner.observations[0] == {'box': {keys.JOINTS: BOX}}
+
+
+@pytest.mark.parametrize('arm_meta', [None, {}], ids=['no_arm_meta', 'empty_arm_meta'])
+def test_a_rig_with_no_box_gives_the_policy_no_workspace_box(arm_meta):
+    policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
+    assert run_robot_rollout(policy, arm_meta=arm_meta).result()[eval_keys.TERMINATED] is True
+    assert roboarm_keys.WORKSPACE_BOUNDS not in policy.observations[0]
+
+
+def test_the_workspace_box_the_policy_gets_is_not_a_recorded_signal(tmp_path):
+    policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
+    arm_meta = {roboarm_keys.WORKSPACE_BOUNDS: BOX}
+    answer = run_robot_rollout(policy, arm_meta=arm_meta, writer=LocalDatasetWriter(tmp_path))
+
+    assert answer.result()[eval_keys.TERMINATED] is True
+    assert policy.observations[0][roboarm_keys.WORKSPACE_BOUNDS] == {keys.JOINTS: BOX}
+    [episode] = LocalDataset(tmp_path)
+    assert not any(name.startswith(roboarm_keys.WORKSPACE_BOUNDS) for name in episode.signals)
 
 
 def test_a_policy_that_states_no_frames_observes_no_pose():
