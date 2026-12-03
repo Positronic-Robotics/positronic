@@ -41,6 +41,7 @@ def droid(robot_arm, gripper, cameras):
         prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: gripper.sync_move},
         static_meta={**ROBOT_STATIC_META, roboarm_keys.ROBOT: 'droid'},
         meta_source=robot_arm.robot_meta,
+        arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
         ready_handlers={
             eval_keys.ARM: robot_arm.ready,
             eval_keys.GRIPPER: gripper.ready,
