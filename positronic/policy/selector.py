@@ -80,6 +80,9 @@ class Selector(Policy):
             raise ValueError(f'Two sources have one name: {[source.name for source in sources]}')
         if own := sorted(self.OWN_NAMES & self._sources.keys()):
             raise ValueError(f'A source has a name that the selector writes: {own}')
+        # The records of a source go under f'{name}.', so a dot lets them land on the records of another name.
+        if dotted := sorted(name for name in self._sources if '.' in name):
+            raise ValueError(f'A source name has a dot: {dotted}')
         self._pick = pick
 
     def meta(self) -> dict[str, Any]:

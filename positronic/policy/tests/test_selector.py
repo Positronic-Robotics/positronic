@@ -124,3 +124,9 @@ def test_two_sources_with_one_name_fail():
 def test_a_source_under_a_name_that_the_selector_writes_fails(name):
     with pytest.raises(ValueError, match='a name that the selector writes'):
         Selector(Source(name, Role.DRIVER, Script('a', [])), Source('model', Role.HELPER, Script('b', [])), pick=min)
+
+
+@pytest.mark.parametrize('name', [f'{control.SHADOW}.model', f'{control.CONTROL_END}.person', 'model.arm'])
+def test_a_source_name_with_a_dot_fails(name):
+    with pytest.raises(ValueError, match='has a dot'):
+        Selector(Source('model', Role.DRIVER, Script('a', [])), Source(name, Role.HELPER, Script('b', [])), pick=min)
