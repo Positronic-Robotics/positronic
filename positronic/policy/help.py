@@ -1,4 +1,4 @@
-"""The help request of a base, the answer press of a manager, and the result that ends a request."""
+"""The help request of a base, the answer press of a manager, the result that ends a request, and their state."""
 
 from collections.abc import Mapping
 from enum import StrEnum
@@ -76,3 +76,44 @@ class HelpResult(_Value):
         if (self.answer is not None) != (self.outcome is HelpOutcome.ANSWERED):
             raise ValueError(f'The outcome {self.outcome} does not agree with the answer {self.answer}')
         return self
+
+
+class Requests:
+    """The one help request of the base that waits, and the last result.
+
+    A schedule can repeat or drop an element, so the base repeats a request on each element while it waits. A request
+    counts one time until an element of the base holds no request or a different one.
+    """
+
+    def __init__(self) -> None:
+        self.waiting: Help | None = None
+        self.result: HelpResult | None = None
+        self._press: AnswerPress | None = None
+        self._last_request: Help | None = None
+
+    def take_request(self, request: Help | None) -> Help | None:
+        """Return the request when it starts to wait. The same request on the last element is a repeat."""
+        repeat, self._last_request = request == self._last_request, request
+        if request is None or repeat or self.waiting is not None:
+            return None
+        self.waiting = request
+        return request
+
+    def take_answer(self, press: AnswerPress | None) -> HelpResult | None:
+        """End the request that waits at a new press. A new press while no request waits ends nothing."""
+        if press is None or press == self._press:
+            return None
+        self._press = press
+        return self._end(HelpOutcome.ANSWERED, press.answer)
+
+    def hand_back(self) -> HelpResult | None:
+        """End the request that waits, because the manager drove and handed back."""
+        return self._end(HelpOutcome.HANDED_BACK, None)
+
+    def _end(self, outcome: HelpOutcome, answer: HelpAnswer | None) -> HelpResult | None:
+        if self.waiting is None:
+            return None
+        n = 1 if self.result is None else self.result.n + 1
+        self.result = HelpResult(request=self.waiting, outcome=outcome, answer=answer, n=n)
+        self.waiting = None
+        return self.result
