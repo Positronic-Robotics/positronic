@@ -5,20 +5,18 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry, parse_ee_frames
 from positronic.policy import control, keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic.policy.blend import mix
 from positronic.policy.executor import ExecutionRuntime
 from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
 from positronic.utils import merge_compatible
 from positronic.utils.lazy import OverlayMapping
-
-if TYPE_CHECKING:
-    from positronic.policy.blend import Mix
 
 
 class Role(StrEnum):
@@ -37,8 +35,36 @@ class Source:
     policy: Policy
 
 
+@dataclass(frozen=True)
+class Mix:
+    """A pick rule's answer: the rig gets ``mix`` of the commands of ``first`` and ``second``.
+
+    ``weight`` is the share of ``second``, from 0 to 1.
+    """
+
+    first: str
+    second: str
+    weight: float
+
+    def __post_init__(self):
+        if not 0 <= self.weight <= 1:
+            raise ValueError(f'The weight {self.weight} is not in [0, 1]')
+
+    @property
+    def uses(self) -> tuple[str, ...]:
+        """The sources that have a share of the rig's commands."""
+        return tuple(name for name, share in ((self.first, 1 - self.weight), (self.second, self.weight)) if share)
+
+    def commands(self, steps: Mapping[str, Step]) -> dict[str, Any]:
+        """``mix`` of the commands of the two sources. A source with no share can have ended."""
+        first, second = (
+            steps[name].commands if name in steps or name in self.uses else {} for name in (self.first, self.second)
+        )
+        return mix(first, second, self.weight)
+
+
 # Gets the step of each source that has not ended, by name. Returns the name of the source that drives, or a Mix.
-PickRule = Callable[[Mapping[str, Step]], 'str | Mix']
+PickRule = Callable[[Mapping[str, Step]], str | Mix]
 
 
 class _SourceRuntime(ExecutionRuntime):

@@ -37,15 +37,15 @@ uv run --locked python positronic/policy/examples/mix.py
 
 ## The blend selector
 
-`Blend(base, manager, weight=0.5)` in [`blend.py`](../blend.py) is a selector with the two sources of `Dagger`. On a
+`Blend(base, manager, weight=0.5)` in [`dagger.py`](../dagger.py) is a selector with the two sources of `Dagger`. On a
 step where the manager sends commands, the rig gets the mix by `weight`. On the other steps, the rig gets the base
 alone. The end of the manager ends the run at once. After the end of the base, the manager drives alone, and the run
 ends at the first step where the manager sends no commands.
 
-A pick rule gives a mix as `Mix(first, second, weight)`, where `weight` is the share of `second`. The rule gives only
-the names and the weight. The selector loop calls `mix` on the commands of the two named sources, so the record always
-agrees with the commands of the rig. The loop calls `mix` at each weight, so a delta fails on its first step, also
-while the manager sends nothing.
+A pick rule gives a mix as `Mix(first, second, weight)` from [`selector.py`](../selector.py), where `weight` is the
+share of `second`. The rule gives only the names and the weight. The selector loop calls `mix` on the commands of the
+two named sources, so the record always agrees with the commands of the rig. The loop calls `mix` at each weight, so a
+delta fails on its first step, also while the manager sends nothing. A source with no share can have ended.
 
 [`examples/blend.py`](../examples/blend.py) runs a blend for three steps. The manager sends commands on the second step
 only:

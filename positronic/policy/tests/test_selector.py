@@ -7,9 +7,8 @@ from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.eval import InferenceCharge
 from positronic.policy import control, keys
 from positronic.policy.base import Policy, PolicyEnd, Step
-from positronic.policy.blend import Mix
 from positronic.policy.executor import Executor
-from positronic.policy.selector import Role, Selector, Source
+from positronic.policy.selector import Mix, Role, Selector, Source
 
 SOURCE = control.CONTROL_SOURCE
 
@@ -181,3 +180,17 @@ def test_a_mix_with_a_driver_after_a_driver_end_ends_the_run(runtime):
 def test_a_source_with_the_name_of_a_mixed_step_fails():
     with pytest.raises(ValueError, match='mixed step'):
         Selector(Source(control.MIX, Role.DRIVER, Script('a', [])), pick=min)
+
+
+def test_a_mix_that_gives_an_ended_driver_no_share_gives_the_rig_the_other_source(runtime):
+    model = Script('model', [], PolicyEnd.COMPLETE)
+    person = Script('person', [], Step({'joint': 3}, 10))
+    selector = Selector(
+        Source('model', Role.DRIVER, model),
+        Source('person', Role.HELPER, person),
+        pick=lambda steps: Mix('model', 'person', 1.0),
+    )
+    with closing(runtime.start(selector)) as run:
+        assert run.send({}) == Step(
+            {'joint': 3}, 10, {SOURCE: 'person', control.CONTROL_USES: '["person"]', control.CONTROL_WEIGHT: 1.0}
+        )

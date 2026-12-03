@@ -10,7 +10,8 @@ from positronic.eval import InferenceCharge
 from positronic.keys import ROBOT_COMMAND, TARGET_GRIP
 from positronic.policy import control
 from positronic.policy.base import Policy, PolicyEnd, Step
-from positronic.policy.blend import Blend, mix
+from positronic.policy.blend import mix
+from positronic.policy.dagger import Blend
 from positronic.policy.executor import Executor
 
 LEFT = f'{ROBOT_COMMAND}.left'

@@ -9,8 +9,7 @@ from positronic_wire.wire import SESSION_PATH, HostPortAddress, UnixSocketAddres
 
 from positronic import keys
 from positronic.policy import RemotePolicy
-from positronic.policy.blend import Blend
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import Blend, Dagger
 from positronic.teleop.clutch import OperatorPosition
 from positronic.teleop.protocol import DEFAULT_PORT, Arms, default_socket_path, session_query
 from positronic.utils import nebius

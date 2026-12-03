@@ -7,8 +7,8 @@ from contextlib import closing
 
 from positronic.eval import InferenceCharge
 from positronic.policy.base import Policy, PolicyEnd, Step
-from positronic.policy.blend import Blend
 from positronic.policy.control import CONTROL_SOURCE, CONTROL_USES, CONTROL_WEIGHT
+from positronic.policy.dagger import Blend
 from positronic.policy.executor import Executor
 
 
