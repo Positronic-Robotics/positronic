@@ -2031,7 +2031,9 @@ def test_the_guard_report_and_the_reach_limit_flag_keep_their_own_slots():
     shared.encode(state, RobotStatus.AVAILABLE, at_reach_limit=True)
 
     assert shared.at_reach_limit is True
-    np.testing.assert_allclose(shared.guard.committed_target, JOGGED, atol=1e-6)
+    guard = shared.guard
+    assert guard is not None and guard.committed_target is not None
+    np.testing.assert_allclose(guard.committed_target, JOGGED, atol=1e-6)
 
 
 def test_the_arm_state_carries_the_release_instruction_once_while_the_emergency_stop_is_pressed(desk):
