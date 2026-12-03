@@ -10,27 +10,25 @@ its next sub-goal, and hands back. It does not hand back before the grip holds t
 the grasp holds the descent too. An expert that takes over from a source that did not move the arm, as in round 0 of
 DAgger, never hands back::
 
-    expert = BananaInBowlExpert.for_yam(
-        '...', truth, grip_point=grip_point, reach=reach, rest_yaw=rest_yaw, wrist_turn=wrist_turn, park=park
-    )
+    arms = yam_arms(grip_point=grip_point, reach=reach, rest_yaw=rest_yaw, wrist_turn=wrist_turn, park=park)
+    script = partial(BananaInBowlScript, arms=arms)
+    expert = ScriptedExpert(truth, name=BANANA_IN_BOWL_EXPERT, license='...', frames=frames(arms), script=script)
     rollout = Rollout(task, SwitchHold(Dagger(policy, expert), embodiment.commands, {}), writer)
 
-``positronic.cfg.dagger.banana_in_bowl_expert`` gives the statics of the YAM.
+``positronic.cfg.dagger.banana_in_bowl_expert`` gives this expert with the statics of the YAM in RoboLab.
 """
 
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Self
+from typing import Any, ClassVar
 
 import numpy as np
 
-import pimm
 from positronic import geom, keys
 from positronic.dagger.expert import (
     COMMAND_TUNING,
     DOWN,
-    PATH_TUNING,
     ArmStatics,
     CommandedPose,
     CommandTuning,
@@ -38,12 +36,9 @@ from positronic.dagger.expert import (
     GraspPhase,
     IdleArm,
     Move,
-    PathTuning,
-    ScriptedExpert,
     Stillness,
     arm_commands,
     down,
-    frames,
     grip,
     grip_pose,
     holds,
@@ -84,6 +79,7 @@ CLEAR_M = 0.12  # m, the least distance in y of the grip point of an arm out of 
 BANANA_AT = ((0.5097271, -0.1158069, 0.0211774), (0.99999917, -0.00061546825, -0.0011157601, -0.0000106499065))
 BOWL_AT = ((0.5611013, 0.1526149, 0.0303494), (0.9999998, -0.00038121603, -0.00044255334, 0.00005450022))
 LAYOUT_APART_M = 0.2  # m, the least distance in the plane between the banana and the bowl of a layout
+BANANA_IN_BOWL_EXPERT = 'robolab_banana_in_bowl_expert'  # the identity that the expert states
 
 
 class Phase(Enum):
@@ -306,13 +302,19 @@ class BananaInBowl:
         return self._command.advance(goal, now_ns), 1.0 if closed else 0.0
 
 
-class _Script:
-    """The script of the expert in one episode, which starts with ``obs`` and the ground truth ``truth``. ``arms``
-    gives the statics of each arm as its channels name it. It picks the arm that holds the banana, or else the arm
-    whose mount is nearer the banana. It moves the grip point of each other arm to its park position, with the grip
-    open."""
+class BananaInBowlScript:
+    """The script of the expert in one episode, which starts at ``now_ns`` with ``obs`` and the ground truth ``truth``,
+    as ``MakeScript`` says. ``arms`` gives the statics of each arm as its channels name it. It picks the arm that holds
+    the banana, or else the arm whose mount is nearer the banana. It moves the grip point of each other arm to its park
+    position, with the grip open. ``PARK`` is off the path, at the rank of its start."""
 
-    def __init__(self, arms: Mapping[str, ReachStatics], obs: Obs, truth: Mapping[str, Any], now_ns: int):
+    RANK: ClassVar[Mapping[Any, int]] = {
+        Phase.PARK: 0,
+        **{phase: rank for rank, phase in enumerate((*GraspPhase, *Phase)) if phase is not Phase.PARK},
+    }
+    HAND_BACK_FROM: ClassVar[Enum] = Phase.LIFT
+
+    def __init__(self, obs: Obs, truth: Mapping[str, Any], now_ns: int, *, arms: Mapping[str, ReachStatics]):
         self._arms = arms
         self._arm = self._pick_arm(obs, truth)
         self._task = BananaInBowl(self._grip_pose(obs, self._arm), arms[self._arm], now_ns)
@@ -348,74 +350,34 @@ class _Script:
         return Move(commands, self._task.phase, float(np.linalg.norm(self._task.goal.translation - here.translation)))
 
 
-class BananaInBowlExpert(ScriptedExpert):
-    """The scripted expert of ``BananaInBowlTask``, a teleoperator, which states the license ``license``. ``arms`` gives
-    the statics of each arm as its channels name it. ``truth`` gets the ground truth of the env server. ``path`` says
-    when the source that drives leaves the path of the expert."""
-
-    WIRE_NAME = 'robolab_banana_in_bowl_expert'
-    OBJECT = BANANA
-    # How far each phase is along the path of the expert. ``PARK`` is off the path, at the rank of its start. A phase of
-    # a lower rank after a phase is a step back.
-    RANK = {
-        Phase.PARK: 0,
-        **{phase: rank for rank, phase in enumerate((*GraspPhase, *Phase)) if phase is not Phase.PARK},
+def yam_arms(
+    *,
+    grip_point: geom.Transform3D,
+    reach: float,
+    rest_yaw: float,
+    wrist_turn: float,
+    park: np.ndarray,
+    rise_margin: float = 0.03,
+    tilt_per_m: float = TILT_PER_M,
+    max_tilt: float = MAX_TILT,
+    held_grip: tuple[float, float] = HELD_GRIP,
+    command: CommandTuning = COMMAND_TUNING,
+) -> dict[str, ReachStatics]:
+    """The statics of each arm of the two-arm YAM of the RoboLab env server (``yam_spec``), as its channels name it.
+    Each arm has the mount of ``yam_spec`` and the other statics of ``ReachStatics`` that the arguments give."""
+    return {
+        side: ReachStatics(
+            grip_point,
+            np.add(yam_spec.ROOT_IN_RIG_WORLD, yam_spec.mount_xyz(side)),
+            np.asarray(park, dtype=np.float64),
+            reach=reach,
+            rest_yaw=rest_yaw,
+            wrist_turn=wrist_turn,
+            rise_margin=rise_margin,
+            tilt_per_m=tilt_per_m,
+            max_tilt=max_tilt,
+            held_grip=held_grip,
+            command=command,
+        )
+        for side in keys.BIMANUAL_ARMS
     }
-    HAND_BACK_FROM = Phase.LIFT
-
-    def __init__(
-        self,
-        arms: Mapping[str, ReachStatics],
-        license: str,
-        truth: pimm.SignalReceiver[Mapping[str, Any]],
-        *,
-        path: PathTuning = PATH_TUNING,
-    ):
-        super().__init__(license, truth, frames(arms), path)
-        self._arms = dict(arms)
-
-    @classmethod
-    def for_yam(
-        cls,
-        license: str,
-        truth: pimm.SignalReceiver[Mapping[str, Any]],
-        *,
-        grip_point: geom.Transform3D,
-        reach: float,
-        rest_yaw: float,
-        wrist_turn: float,
-        park: np.ndarray,
-        rise_margin: float = 0.03,
-        tilt_per_m: float = TILT_PER_M,
-        max_tilt: float = MAX_TILT,
-        held_grip: tuple[float, float] = HELD_GRIP,
-        command: CommandTuning = COMMAND_TUNING,
-        path: PathTuning = PATH_TUNING,
-    ) -> Self:
-        """The expert of the two-arm YAM of the RoboLab env server (``yam_spec``), with the path tuning ``path``. Each
-        arm has the statics ``grip_point``, ``park``, ``reach``, ``rest_yaw``, ``wrist_turn``, ``rise_margin``,
-        ``tilt_per_m``, ``max_tilt``, ``held_grip`` and ``command`` of ``ReachStatics``."""
-        arms = {
-            side: ReachStatics(
-                grip_point,
-                np.add(yam_spec.ROOT_IN_RIG_WORLD, yam_spec.mount_xyz(side)),
-                np.asarray(park, dtype=np.float64),
-                reach=reach,
-                rest_yaw=rest_yaw,
-                wrist_turn=wrist_turn,
-                rise_margin=rise_margin,
-                tilt_per_m=tilt_per_m,
-                max_tilt=max_tilt,
-                held_grip=held_grip,
-                command=command,
-            )
-            for side in keys.BIMANUAL_ARMS
-        }
-        return cls(arms, license, truth, path=path)
-
-    @property
-    def arms(self) -> Mapping[str, ReachStatics]:
-        return self._arms
-
-    def _script(self, obs: Obs, truth: Mapping[str, Any], now_ns: int) -> _Script:
-        return _Script(self._arms, obs, truth, now_ns)

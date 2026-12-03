@@ -10,7 +10,6 @@ of each arm. While it watches, it sends no commands. An arm of ``None`` is the o
 arm name.
 """
 
-from abc import abstractmethod
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -340,49 +339,56 @@ class Move:
 
 
 class Script(Protocol):
-    """What a scripted expert does in one episode."""
+    """What a scripted expert does in one episode. ``RANK`` gives how far each phase is along its path: a phase of a
+    lower rank after a phase is a step back. The expert hands back from the phase ``HAND_BACK_FROM`` on."""
+
+    RANK: ClassVar[Mapping[Any, int]]
+    HAND_BACK_FROM: ClassVar[Enum]
 
     def move(self, obs: Obs, truth: Mapping[str, Any], now_ns: int, drives: bool) -> Move:
         """The move at ``now_ns`` for ``obs`` and the ground truth ``truth``, while the expert ``drives`` or not."""
         ...
 
 
-class ScriptedExpert(Policy):
-    """A scripted expert, a teleoperator, which states the license ``license`` and the frames ``frames``. ``truth`` gets
-    the ground truth of the sim, which gives the object ``OBJECT``. ``path`` says when the source that drives leaves the
-    path of the expert, whose phases have the ranks ``RANK``. The expert hands back from ``HAND_BACK_FROM`` on."""
+class MakeScript(Protocol):
+    """Makes the script of an episode from ``now_ns``, whose first observation is ``obs`` and ground truth ``truth``."""
 
-    OBJECT: ClassVar[str]
-    RANK: ClassVar[Mapping[Any, int]]
-    HAND_BACK_FROM: ClassVar[Enum]
+    def __call__(self, obs: Obs, truth: Mapping[str, Any], now_ns: int) -> Script: ...
+
+
+class ScriptedExpert(Policy):
+    """A scripted expert, a teleoperator, which states the identity ``name``, the license ``license`` and the frames
+    ``frames``. ``truth`` gets the ground truth of the sim. ``script`` makes the script of each episode. ``path`` says
+    when the source that drives leaves the path of the script."""
 
     def __init__(
         self,
-        license: str,
         truth: pimm.SignalReceiver[Mapping[str, Any]],
+        *,
+        name: str,
+        license: str,
         frames: Mapping[str, EEFrame],
-        path: PathTuning,
+        script: MakeScript,
+        path: PathTuning = PATH_TUNING,
     ):
-        self._license = license
         self._truth = truth
+        self._name = name
+        self._license = license
         self._frames = dict(frames)
+        self._script = script
         self._path = path
 
     def meta(self) -> dict[str, Any]:
-        return {TYPE: self.WIRE_NAME, LICENSE: self._license, **ee_frames_entry(self._frames)}
-
-    @abstractmethod
-    def _script(self, obs: Obs, truth: Mapping[str, Any], now_ns: int) -> Script:
-        """The script of an episode from ``now_ns``, whose first observation is ``obs`` and ground truth ``truth``."""
+        return {TYPE: self._name, LICENSE: self._license, **ee_frames_entry(self._frames)}
 
     def run(self, runtime: Runtime) -> PolicyRun:
         obs = yield
-        script = self._script(obs, read_truth(self._truth, self.OBJECT), runtime.time_ns)
-        console = Console(self.RANK, self.HAND_BACK_FROM, path=self._path)
+        script = self._script(obs, read_truth(self._truth), runtime.time_ns)
+        console = Console(script.RANK, script.HAND_BACK_FROM, path=self._path)
         drives = False
         while True:
             now = runtime.time_ns
-            move = script.move(obs, read_truth(self._truth, self.OBJECT), now, drives)
+            move = script.move(obs, read_truth(self._truth), now, drives)
             drives = console.update(move.phase, move.distance, now) is ExpertState.DRIVES
             obs = yield Step(move.commands if drives else {}, now + PERIOD_NS)
 
@@ -422,19 +428,24 @@ def object_key(name: str, field: str) -> str:
     return f'.{GT_STATE_OBJECTS}.{name}.{field}'
 
 
-def read_truth(truth: pimm.SignalReceiver[Mapping[str, Any]], name: str) -> Mapping[str, Any]:
-    """The last ground truth that ``truth`` got. Raise ``ValueError`` when it gives no pose of the object ``name``."""
+def read_truth(truth: pimm.SignalReceiver[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """The last ground truth that ``truth`` got. Raise ``ValueError`` when it got none."""
     message = truth.read()
-    if message is None or object_key(name, GT_STATE_POSE) not in message.data:
+    if message is None:
         raise ValueError(
-            f'The scripted expert has no ground truth of {name!r}. Connect its receiver to the {GT_STATE_SIGNAL} '
-            'signal of the sim'
+            f'The scripted expert has no ground truth. Connect its receiver to the {GT_STATE_SIGNAL} signal of the sim'
         )
     return message.data
 
 
 def object_pose(truth: Mapping[str, Any], name: str) -> np.ndarray:
-    """The pose of the object ``name`` in the ground truth ``truth``: [x, y, z, qw, qx, qy, qz]."""
+    """The pose of the object ``name`` in the ground truth ``truth``: [x, y, z, qw, qx, qy, qz]. Raise ``ValueError``
+    when ``truth`` gives no pose of the object."""
+    if object_key(name, GT_STATE_POSE) not in truth:
+        raise ValueError(
+            f'The scripted expert has no ground truth of {name!r}. Connect its receiver to the {GT_STATE_SIGNAL} '
+            'signal of the sim'
+        )
     return np.asarray(truth[object_key(name, GT_STATE_POSE)], dtype=np.float64)
 
 

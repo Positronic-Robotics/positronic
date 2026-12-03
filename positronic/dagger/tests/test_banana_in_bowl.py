@@ -9,9 +9,19 @@ from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_POSE
 
 import pimm
 from positronic import geom, keys
+from positronic.cfg import dagger
 from positronic.dagger import banana_in_bowl as expert
 from positronic.dagger.banana_in_bowl import BANANA, BOWL, BananaInBowl, ReachStatics
-from positronic.dagger.expert import APPROACH_HEIGHT, DOWN, PATH_TUNING, CommandTuning, object_key, wrap, yaw
+from positronic.dagger.expert import (
+    APPROACH_HEIGHT,
+    DOWN,
+    PATH_TUNING,
+    CommandTuning,
+    ScriptedExpert,
+    object_key,
+    wrap,
+    yaw,
+)
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.drivers.roboarm.models import GRIPPER_SITE, parse_ee_frames
@@ -67,6 +77,11 @@ class _Truth(pimm.SignalReceiver[Mapping[str, Any]]):
         self.message = pimm.Message(data)
 
 
+def _expert(license: str, truth: pimm.SignalReceiver[Mapping[str, Any]]) -> ScriptedExpert:
+    """The expert of ``banana_in_bowl_expert``, with the arms ``_ARMS``."""
+    return dagger.banana_in_bowl_expert.override(license=license, arms=_ARMS).instantiate()(truth)
+
+
 def _truth(banana: np.ndarray, bowl: np.ndarray, contact: bool) -> dict:
     """The ground truth of a scene with ``banana`` and ``bowl``, as the ``gt_state`` signal of the sim sends it."""
     return {
@@ -106,7 +121,7 @@ class _Run:
         self.time_ns = 0
         self.truth = _Truth()
         self.runtime = Executor(lambda: self.time_ns, simulated=True, charge=InferenceCharge.NONE)
-        self.run = self.runtime.start(expert.BananaInBowlExpert(_ARMS, 'test', self.truth))
+        self.run = self.runtime.start(_expert('test', self.truth))
         self.started = False
 
     def element(self, obs: Obs) -> dict:
@@ -221,9 +236,9 @@ def _moves_toward(start: geom.Transform3D, commanded: geom.Transform3D, goal: np
 
 
 def test_the_expert_states_its_identity_its_license_and_the_frame_of_each_pose_of_each_arm():
-    meta = expert.BananaInBowlExpert(_ARMS, 'CC-BY-4.0', _Truth()).meta()
+    meta = _expert('CC-BY-4.0', _Truth()).meta()
 
-    assert (meta[TYPE], meta[LICENSE]) == (expert.BananaInBowlExpert.WIRE_NAME, 'CC-BY-4.0')
+    assert (meta[TYPE], meta[LICENSE]) == (expert.BANANA_IN_BOWL_EXPERT, 'CC-BY-4.0')
     frames = parse_ee_frames(meta[roboarm_keys.EE_FRAMES])
     poses = {_ee_pose(arm) for arm in _ARMS} | {
         f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}' for arm in _ARMS
@@ -234,7 +249,7 @@ def test_the_expert_states_its_identity_its_license_and_the_frame_of_each_pose_o
 
 def test_the_expert_of_the_yam_has_each_arm_at_the_mount_that_the_env_server_sends_with_the_statics_it_gets():
     statics = {'grip_point': _GRIP_POINT, 'reach': 0.48, 'rest_yaw': 1.5, 'wrist_turn': 1.7, 'park': _PARK}
-    arms = expert.BananaInBowlExpert.for_yam('test', _Truth(), **statics).arms
+    arms = expert.yam_arms(**statics)
 
     assert set(arms) == set(keys.BIMANUAL_ARMS)
     for arm, each in arms.items():

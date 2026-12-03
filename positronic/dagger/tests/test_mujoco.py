@@ -1,5 +1,4 @@
 from collections.abc import Callable
-from functools import partial
 
 import numpy as np
 import pytest
@@ -12,7 +11,7 @@ from positronic.cfg import dagger
 from positronic.cfg.dagger import lift_cube_loaders
 from positronic.dagger.expert import object_key
 from positronic.dagger.hold import SwitchHold
-from positronic.dagger.lift_cube import CUBE, CUBE_HALF, CUBE_NAME, FRAMES, TABLE_TOP, LiftCubeExpert
+from positronic.dagger.lift_cube import CUBE, CUBE_HALF, CUBE_NAME, FRAMES, LIFT_CUBE_EXPERT, TABLE_TOP
 from positronic.dagger.mujoco import GroundTruthSim, LiftCubeRig
 from positronic.dagger.rounds import ModelCommands, RoundZeroPolicy, collect
 from positronic.dagger.teleoperator import Teleoperator
@@ -80,7 +79,8 @@ def _collect(tmp_path, rig: LiftCubeRig, policy: Callable[[Embodiment], Policy],
 
 @pytest.fixture(scope='module')
 def rig() -> LiftCubeRig:
-    return LiftCubeRig(MODEL, lift_cube_loaders.instantiate(), teleoperator=partial(LiftCubeExpert, 'test'))
+    expert = dagger.lift_cube_expert.override(license='test').instantiate()
+    return LiftCubeRig(MODEL, lift_cube_loaders.instantiate(), teleoperator=expert)
 
 
 def test_the_station_has_the_observations_and_the_commands_of_the_mujoco_franka(rig):
@@ -95,7 +95,7 @@ def test_an_expert_that_takes_over_from_the_round_0_policy_lifts_the_cube_and_ne
 
     assert (record[eval_keys.SUCCESS], record[eval_keys.TERMINATED]) == (True, True)
     assert owners(record) == [BASE, MANAGER]
-    assert record[f'{POLICY_META}.{MANAGER}.{TYPE}'] == LiftCubeExpert.WIRE_NAME
+    assert record[f'{POLICY_META}.{MANAGER}.{TYPE}'] == LIFT_CUBE_EXPERT
     assert record[f'{POLICY_META}.{MANAGER}.{LICENSE}'] == 'test'
     assert any(record[GT_STATE_SIGNAL + object_key(CUBE_NAME, GT_STATE_GRIPPER_CONTACT)].values())
 

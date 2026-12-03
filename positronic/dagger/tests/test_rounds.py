@@ -18,9 +18,9 @@ from positronic import geom, keys
 from positronic.cfg import dagger
 from positronic.dagger import DAGGER_ROUND, RECORD_UID
 from positronic.dagger import keys as dagger_keys
-from positronic.dagger.banana_in_bowl import BananaInBowlExpert, layout
+from positronic.dagger.banana_in_bowl import BANANA_IN_BOWL_EXPERT, layout
 from positronic.dagger.env_server import EnvServerRig
-from positronic.dagger.expert import CommandTuning
+from positronic.dagger.expert import CommandTuning, ScriptedExpert
 from positronic.dagger.rounds import (
     LocalTrainer,
     ModelCommands,
@@ -381,10 +381,10 @@ def test_the_robolab_config_builds_the_rig_the_tasks_with_a_layout_each_the_expe
     assert [task.meta[eval_keys.SEED] for task in (first, second)] == [0, 1]
     assert scenes[0][robolab_keys.STATE] == layout(np.random.default_rng(0), 0.05, np.radians(30.0))
     assert scenes[0][robolab_keys.STATE] != scenes[1][robolab_keys.STATE]
-    assert isinstance(teleoperator, BananaInBowlExpert)
+    assert isinstance(teleoperator, ScriptedExpert)
     meta = teleoperator.meta()
-    assert (meta[policy_keys.TYPE], meta[policy_keys.LICENSE]) == (BananaInBowlExpert.WIRE_NAME, 'test')
-    for statics in teleoperator.arms.values():
+    assert (meta[policy_keys.TYPE], meta[policy_keys.LICENSE]) == (BANANA_IN_BOWL_EXPERT, 'test')
+    for statics in dagger.banana_in_bowl_arms.instantiate().values():
         assert (statics.reach, statics.rest_yaw, statics.wrist_turn) == (0.48, np.pi / 2, np.radians(100.0))
         assert np.array_equal(statics.park, dagger.YAM_PARK)
         assert statics.command == CommandTuning()

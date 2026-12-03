@@ -6,7 +6,9 @@ table top. The expert lifts the cube with the Franka arm. It reads the pose of t
     sim = GroundTruthSim(model_path, loaders, objects={CUBE_NAME: CUBE.body_name}, gt_state_fps=50.0)
     done = LiftCubeDone()
     world.connect(sim.gt_state, done.gt_state)
-    expert = LiftCubeExpert('internal', world.pair(sim.gt_state))
+    expert = ScriptedExpert(
+        world.pair(sim.gt_state), name=LIFT_CUBE_EXPERT, license='internal', frames=FRAMES, script=lift_cube_script
+    )
     rollout = Rollout(task, SwitchHold(Dagger(policy, expert), embodiment.commands, {}), writer)
 
 At each step the expert picks its sub-goal from the state: the grasp sub-goals of ``expert.Grasp``, or up past
@@ -20,23 +22,21 @@ DAgger, never hands back.
 
 from collections.abc import Iterator, Mapping
 from enum import Enum
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
+from eval_vocabulary.episode import GT_STATE_POSE
 
 import pimm
 from positronic import geom, keys
 from positronic.dagger.expert import (
     COMMAND_TUNING,
     DOWN,
-    PATH_TUNING,
     CommandedPose,
     CommandTuning,
     Grasp,
     GraspPhase,
     Move,
-    PathTuning,
-    ScriptedExpert,
     Stillness,
     apart,
     arm_commands,
@@ -44,6 +44,7 @@ from positronic.dagger.expert import (
     grip,
     grip_pose,
     holds,
+    object_key,
     object_pose,
     touched,
     wrap,
@@ -68,6 +69,7 @@ HOLD_M = 0.03  # the largest distance from the grip point of the centre of a cub
 HELD_GRIP = (0.15, 0.9)  # the default observed grip of a grip that closes on a cube and stops before its end
 # The frames of the poses that the expert reads and commands: the frames of the one-arm rig.
 FRAMES = frames(keys.ONE_ARM)
+LIFT_CUBE_EXPERT = 'mujoco_lift_cube_expert'  # the identity that the expert states
 
 
 class LiftCubeDone(pimm.ControlSystem):
@@ -82,7 +84,7 @@ class LiftCubeDone(pimm.ControlSystem):
         lifted = False
         while not should_stop.value:
             if (truth := pimm.value_updated(self.gt_state)) is not None:
-                up = object_pose(truth, CUBE_NAME)[2] - CUBE_HALF >= TABLE_TOP + LIFT_HEIGHT
+                up = truth[object_key(CUBE_NAME, GT_STATE_POSE)][2] - CUBE_HALF >= TABLE_TOP + LIFT_HEIGHT
                 if up and not lifted:
                     self.done.emit({eval_keys.SUCCESS: True})
                 lifted = up
@@ -106,6 +108,9 @@ class LiftCube:
     ``rise_margin`` is the margin of ``Grasp``. So that an arm that sags gets to the lift height, ``LIFT`` goes
     ``lift_margin`` past ``LIFT_HEIGHT``. A grip holds the cube at an observed grip in the range ``held_grip``.
     """
+
+    RANK: ClassVar[Mapping[Any, int]] = {phase: rank for rank, phase in enumerate((*GraspPhase, *Phase))}
+    HAND_BACK_FROM: ClassVar[Enum] = Phase.LIFT
 
     def __init__(
         self,
@@ -164,41 +169,19 @@ class LiftCube:
         return Move(commands, phase, float(np.linalg.norm(goal.translation - pose.translation)))
 
 
-class LiftCubeExpert(ScriptedExpert):
-    """The scripted expert of ``lift_cube``, a teleoperator, which states the license ``license``. ``truth`` gets the
-    ``gt_state`` signal of the sim. ``rise_margin``, ``lift_margin`` and ``command`` tune the motion of the arm, and
-    ``held_grip`` the check of the hold, as ``LiftCube`` says. ``path`` says when the source that drives leaves the path
-    of the expert."""
-
-    WIRE_NAME = 'mujoco_lift_cube_expert'
-    OBJECT = CUBE_NAME
-    # How far each phase is along the path of the expert. A phase of a lower rank after a phase is a step back.
-    RANK = {phase: rank for rank, phase in enumerate((*GraspPhase, *Phase))}
-    HAND_BACK_FROM = Phase.LIFT
-
-    def __init__(
-        self,
-        license: str,
-        truth: pimm.SignalReceiver[Mapping[str, Any]],
-        *,
-        rise_margin: float = 0.03,
-        lift_margin: float = 0.06,
-        held_grip: tuple[float, float] = HELD_GRIP,
-        command: CommandTuning = COMMAND_TUNING,
-        path: PathTuning = PATH_TUNING,
-    ):
-        super().__init__(license, truth, FRAMES, path)
-        self._rise_margin = rise_margin
-        self._lift_margin = lift_margin
-        self._held_grip = held_grip
-        self._command = command
-
-    def _script(self, obs: Obs, truth: Mapping[str, Any], now_ns: int) -> LiftCube:
-        return LiftCube(
-            grip_pose(obs),
-            now_ns,
-            rise_margin=self._rise_margin,
-            lift_margin=self._lift_margin,
-            held_grip=self._held_grip,
-            command=self._command,
-        )
+def lift_cube_script(
+    obs: Obs,
+    truth: Mapping[str, Any],
+    now_ns: int,
+    *,
+    rise_margin: float = 0.03,
+    lift_margin: float = 0.06,
+    held_grip: tuple[float, float] = HELD_GRIP,
+    command: CommandTuning = COMMAND_TUNING,
+) -> LiftCube:
+    """The script of an episode from ``now_ns``, whose first observation is ``obs``, as ``MakeScript`` says. The
+    script does not read the first ground truth ``truth``. ``rise_margin``, ``lift_margin``, ``held_grip`` and
+    ``command`` are as ``LiftCube`` says."""
+    return LiftCube(
+        grip_pose(obs), now_ns, rise_margin=rise_margin, lift_margin=lift_margin, held_grip=held_grip, command=command
+    )

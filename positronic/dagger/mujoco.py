@@ -82,8 +82,9 @@ class LiftCubeRig(Rig):
     and the camera of the model that gives it. An episode ends with success when the cube is up.
 
     ``teleoperator`` is a person, as ``HardwareRig`` takes one, or it makes the scripted expert of each Collect step,
-    such as ``LiftCubeExpert``, which reads the ground truth of the cube. A world that a person drives runs no faster
-    than the wall clock. The person takes over in round 0 as on a rig, after the episode starts.
+    such as ``lift_cube_expert`` of ``positronic.cfg.dagger``, which reads the ground truth of the cube. A world that a
+    person drives runs no faster than the wall clock. The person takes over in round 0 as on a rig, after the episode
+    starts.
     """
 
     def __init__(
