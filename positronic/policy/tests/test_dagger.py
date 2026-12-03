@@ -1,20 +1,23 @@
 from contextlib import closing
 
+import numpy as np
 import pytest
 
 from positronic import geom
 from positronic import keys as robot_keys
-from positronic.drivers.roboarm.command import CartesianPosition
+from positronic.drivers.roboarm.command import CartesianPosition, JointPosition, PositionControl
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
 from positronic.eval import InferenceCharge
-from positronic.policy import keys
+from positronic.policy import control, keys
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.dagger import Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.processors import EndOnField
 from positronic.policy.sequential import Sequential
+
+SOURCE = control.CONTROL_SOURCE
 
 
 class Script(Policy):
@@ -53,11 +56,36 @@ def test_manager_owns_whole_robot_until_release_and_base_stays_current(runtime):
         Step({}, 10), Step({'left.pose': 2}, 10, {'grip_error': 0.1}), Step({'left.pose': 3}, 10), Step({}, 10)
     )
     with closing(runtime.start(Dagger(base, manager))) as run:
-        assert run.send({}) == Step({'joint': 0}, 10, {keys.DAGGER_ACTIVE_POLICY: 'base'})
-        assert run.send({}) == Step({'left.pose': 2}, 10, {keys.DAGGER_ACTIVE_POLICY: 'manager', 'grip_error': 0.1})
-        assert run.send({}) == Step({'left.pose': 3}, 10)
-        assert run.send({}) == Step({'joint': 3}, 10, {keys.DAGGER_ACTIVE_POLICY: 'base'})
+        assert run.send({}) == Step({'joint': 0}, 10, {SOURCE: 'base'})
+        assert run.send({}) == Step(
+            {'left.pose': 2}, 10, {SOURCE: 'manager', 'manager.grip_error': 0.1, 'shadow.base.joint': 1}
+        )
+        assert run.send({}) == Step({'left.pose': 3}, 10, {SOURCE: 'manager', 'shadow.base.joint': 2})
+        assert run.send({}) == Step({'joint': 3}, 10, {SOURCE: 'base'})
     assert base.closed and manager.closed
+
+
+def test_the_commands_of_a_base_that_is_not_selected_are_its_shadow_as_plain_values(runtime):
+    command = JointPosition(np.array([0.1, 0.2]), mode=PositionControl(stiffness=(5.0, 6.0)))
+    base_commands = {robot_keys.ROBOT_COMMAND: command, robot_keys.TARGET_GRIP: 0.5}
+    base = Script(Step(base_commands, 20, {'confidence': 0.9}))
+    manager = Script(Step({robot_keys.TARGET_GRIP: 1.0}, 10, {'button': 'b'}))
+    with closing(runtime.start(Dagger(base, manager))) as run:
+        step = run.send({})
+    shadow = {
+        f'shadow.base.{robot_keys.ROBOT_COMMAND}{robot_keys.JOINT_TARGETS_SUFFIX}': [0.1, 0.2],
+        f'shadow.base.{robot_keys.ROBOT_COMMAND}{robot_keys.CONTROL_MODE_SUFFIX}.position_control.stiffness': [5, 6],
+        f'shadow.base.{robot_keys.TARGET_GRIP}': 0.5,
+    }
+    assert step.commands == {robot_keys.TARGET_GRIP: 1.0}
+    assert step.outputs.keys() == {SOURCE, 'manager.button', 'base.confidence', *shadow}
+    assert (step.outputs[SOURCE], step.outputs['manager.button'], step.outputs['base.confidence']) == (
+        'manager',
+        'b',
+        0.9,
+    )
+    for name, value in shadow.items():
+        np.testing.assert_array_equal(step.outputs[name], value)
 
 
 def test_sibling_frame_declarations_do_not_grant_pose_access(runtime):
@@ -79,12 +107,14 @@ def test_base_end_waits_until_handback(runtime):
     base = Script(PolicyEnd.COMPLETE)
     manager = Script(Step({'grip': 1}, 10), Step({'grip': 2}, 10), Step({}, 10))
     with closing(runtime.start(Dagger(base, manager))) as run:
-        assert run.send({}) == Step({'grip': 1}, 10, {keys.DAGGER_ACTIVE_POLICY: 'manager'})
-        assert run.send({}) == Step({'grip': 2}, 10)
-        assert run.send({}) == Step({}, 0, {keys.DAGGER_ACTIVE_POLICY: 'base'})
+        assert run.send({}) == Step({'grip': 1}, 10, {SOURCE: 'manager'})
+        assert run.send({}) == Step({'grip': 2}, 10, {SOURCE: 'manager'})
+        assert run.send({}) == Step({}, 0, {SOURCE: 'base'})
+        assert f'{control.CONTROL_END}.base' not in runtime.metadata_snapshot()
         with pytest.raises(StopIteration) as stop:
             run.send({})
         assert stop.value.value is PolicyEnd.COMPLETE
+    assert runtime.metadata_snapshot()[f'{control.CONTROL_END}.base'] == 'complete'
 
 
 @pytest.mark.parametrize('engaged', [False, True])
@@ -101,15 +131,17 @@ def test_manager_ending_wins(runtime, engaged, manager_end, base_ends):
         with pytest.raises(StopIteration) as stop:
             run.send({})
         assert stop.value.value is manager_end
+    ends = {k: v for k, v in runtime.metadata_snapshot().items() if k.startswith(control.CONTROL_END)}
+    assert ends == {f'{control.CONTROL_END}.manager': manager_end.value}
 
 
 def test_handback_does_not_replay_a_suppressed_base_step(runtime):
     base = Script(Step({'motor': 5}, 10, {'sample': 0.1}), PolicyEnd.COMPLETE)
     manager = Script(Step({'grip': 1}, 10), Step({'grip': 2}, 10), Step({}, 10))
     with closing(runtime.start(Dagger(base, manager))) as run:
-        assert run.send({}) == Step({'grip': 1}, 10, {keys.DAGGER_ACTIVE_POLICY: 'manager'})
-        assert run.send({}) == Step({'grip': 2}, 10)
-        assert run.send({}) == Step({}, 0, {keys.DAGGER_ACTIVE_POLICY: 'base'})
+        assert run.send({}) == Step({'grip': 1}, 10, {SOURCE: 'manager', 'base.sample': 0.1, 'shadow.base.motor': 5})
+        assert run.send({}) == Step({'grip': 2}, 10, {SOURCE: 'manager'})
+        assert run.send({}) == Step({}, 0, {SOURCE: 'base'})
         with pytest.raises(StopIteration) as stop:
             run.send({})
         assert stop.value.value is PolicyEnd.COMPLETE

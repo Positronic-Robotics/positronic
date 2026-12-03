@@ -9,7 +9,7 @@ from typing import Any
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry, parse_ee_frames
-from positronic.policy import keys
+from positronic.policy import control, keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Runtime, Step
 from positronic.policy.executor import ExecutionRuntime
 from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
@@ -46,7 +46,8 @@ class Dagger(Policy):
     """Run both policies on each observation and select the manager when its step has commands.
 
     A manager ending takes priority on any tick. A base that finishes during an intervention
-    returns its saved result on handback.
+    returns its saved result on handback. Each step records the selected role, the outputs of each child under its
+    role, and the commands of a base that is not selected as its shadow (see ``control``).
     """
 
     class Role(StrEnum):
@@ -84,18 +85,27 @@ class Dagger(Policy):
             while True:
                 manager = runs[Dagger.Role.MANAGER](obs)
                 if isinstance(manager, PolicyEnd):
-                    return manager
+                    return self._end(runtime, Dagger.Role.MANAGER, manager)
                 if not isinstance(base, PolicyEnd):
                     base = runs[Dagger.Role.BASE](obs)
                 role, selected = (Dagger.Role.MANAGER, manager) if manager.commands else (Dagger.Role.BASE, base)
-                transition = {keys.DAGGER_ACTIVE_POLICY: role.value} if owner is not role else {}
-                owner = role
+                outputs = {
+                    control.CONTROL_SOURCE: role.value,
+                    **control.role_outputs(Dagger.Role.MANAGER, manager.outputs),
+                }
                 if isinstance(selected, PolicyEnd):
-                    if transition:
-                        yield Step({}, runtime.time_ns, outputs=transition)
-                    return selected
-                if keys.DAGGER_ACTIVE_POLICY in selected.outputs:
-                    raise ValueError(f'Child output conflicts with {keys.DAGGER_ACTIVE_POLICY}')
-                outputs = {**selected.outputs, **transition}
+                    if owner is not role:
+                        yield Step({}, runtime.time_ns, outputs=outputs)
+                    return self._end(runtime, role, selected)
+                owner = role
+                if isinstance(base, Step):
+                    outputs |= control.role_outputs(Dagger.Role.BASE, base.outputs)
+                    if role is Dagger.Role.MANAGER:
+                        outputs |= control.shadow_values(Dagger.Role.BASE, base.commands)
                 due = min(base.resume_at_ns, manager.resume_at_ns) if isinstance(base, Step) else manager.resume_at_ns
                 obs = yield Step(selected.commands, due, outputs=outputs)
+
+    @staticmethod
+    def _end(runtime: Runtime, role: Role, end: PolicyEnd) -> PolicyEnd:
+        runtime.set_metadata(f'{control.CONTROL_END}.{role.value}', end.value)
+        return end

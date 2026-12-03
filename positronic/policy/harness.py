@@ -804,6 +804,8 @@ class Harness(pimm.ControlSystem):
                         f'The step names {unknown}, and the embodiment takes only {sorted(self._embodiment.commands)}'
                     )
                 refuse_unstated_pose_commands(step.commands, stated_poses)
+                if nested := sorted(name for name, value in step.outputs.items() if isinstance(value, Mapping)):
+                    raise ValueError(f'The step gives the outputs {nested} as mappings, and an output must be plain')
                 emit_started_ns = time.perf_counter_ns()
                 self._telemetry.step()
                 output_time = self._record_time() if self._writer is not None and step.outputs else None
