@@ -53,10 +53,11 @@ laptop. The headset video comes over WebRTC on UDP ports that the laptop chooses
 from the headset in.
 
 The URL of the page has the pairing key in its fragment, `#key=<key>`. The page sends controller data and input only
-with the key. A page with no key or a wrong key shows "This page is not paired". The page keeps the key, so later
-visits to `/` need no key. The service keeps the key in a file in the temporary directory, one file for each port. So
-the key stays the same until the temporary directory is cleared, for example at a reboot. `--webxr.pairing_key=<key>`
-sets the key. Over http, the key goes in clear text, so each device on the network that sees the traffic can read it.
+with the key. A page with no key or a wrong key shows "This page is not paired". The page moves the key from its URL to
+the browser storage, so a reload and later visits to `/` use the stored key. The service keeps the key in a file in the
+temporary directory, one file for each port. So the key stays the same until the temporary directory is cleared, for
+example at a reboot. `--webxr.pairing_key=<key>` sets the key. Over http, the key goes in clear text, so each device on
+the network that sees the traffic can read it.
  With https, the browser warns about the self-signed certificate. [Data Collection](../../docs/data-collection.md) shows
 how to accept the warning on the Quest.
 

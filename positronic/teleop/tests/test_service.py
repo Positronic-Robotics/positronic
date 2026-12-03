@@ -11,6 +11,7 @@ import types
 from collections.abc import Callable, Generator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import replace
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -2199,11 +2200,20 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     return _run_page_module('core.js', script, frames)
 
 
-def _keys_after_another_page_stores_a_key(refused: bool) -> dict:
-    """The keys that the headset page sends and stores, when it opens with ``#key=old`` and another page then stores the
-    key ``new``. With ``refused``, the server refuses ``old`` before the other page stores ``new``.
+class _PageEvent(StrEnum):
+    """An event that the headset page gets, after it opens with ``#key=old``"""
 
-    ``startXRApp`` in ``core.js`` runs with a fake WebSocket, a fake window and a fake local storage."""
+    REFUSE = 'refuse'  # the server refuses the key of the last WebSocket
+    STORE = 'store'  # another page stores the key ``new``
+    FRAGMENT = 'fragment'  # the fragment of the page URL changes to ``#key=new``
+    RELOAD = 'reload'  # the browser loads the page again from its URL
+
+
+def _keys_of_the_headset_page(events: list[_PageEvent]) -> dict:
+    """The key of each WebSocket that the headset page opens, the key that it sends to ``/input`` and the stored key,
+    after ``events`` in that order.
+
+    ``startXRApp`` in ``core.js`` runs with a fake WebSocket, a fake window, a fake history and a fake local storage."""
     script = (
         _CORE_JS_STAND_INS
         + """
@@ -2212,10 +2222,14 @@ def _keys_after_another_page_stores_a_key(refused: bool) -> dict:
       constructor(url) { this.url = url; sockets.push(this); }
       addEventListener() {}
     };
-    const listeners = {};
+    let listeners = {};
     globalThis.window = {
-      location: { protocol: 'http:', host: 'page', hash: '#key=old' },
+      location: { protocol: 'http:', host: 'page', pathname: '/', search: '', hash: '#key=old' },
       addEventListener(type, listener) { listeners[type] = listener; },
+    };
+    globalThis.history = {
+      state: null,
+      replaceState(state, unused, url) { window.location.hash = new URL(url, 'http://page').hash; },
     };
     globalThis.document = { getElementById: () => null, createElement: () => ({}), querySelector: () => null };
     const stored = new Map();
@@ -2223,27 +2237,40 @@ def _keys_after_another_page_stores_a_key(refused: bool) -> dict:
     Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true });
     Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
 
-    const { startXRApp, withPairingKey } = await import(coreUrl);
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
-    startXRApp({});
-    if (JSON.parse(input)) sockets.at(-1).onclose({ code: 1008 });
-    stored.set('webxr_pairing_key', 'new');
-    listeners.storage({ key: 'webxr_pairing_key', newValue: 'new' });
+    let page = await import(coreUrl);
+    page.startXRApp({});
+    for (const [index, event] of JSON.parse(input).entries()) {
+      if (event === 'refuse') sockets.at(-1).onclose({ code: 1008 });
+      if (event === 'store') {
+        stored.set('webxr_pairing_key', 'new');
+        listeners.storage({ key: 'webxr_pairing_key', newValue: 'new' });
+      }
+      if (event === 'fragment') {
+        window.location.hash = '#key=new';
+        listeners.hashchange();
+      }
+      if (event === 'reload') {
+        listeners = {};
+        page = await import(`${coreUrl}?load=${index}`);
+        page.startXRApp({});
+      }
+    }
     const key = url => new URL(url, 'http://page').searchParams.get('key');
     console.log(JSON.stringify({
       ws: sockets.map(socket => key(socket.url)),
-      input: key(withPairingKey('/input')),
-      stored: stored.get('webxr_pairing_key'),
+      input: key(page.withPairingKey('/input')),
+      stored: stored.get('webxr_pairing_key') ?? null,
     }));
     """
     )
-    return _run_page_module('core.js', script, refused)
+    return _run_page_module('core.js', script, events)
 
 
 @needs_node
 def test_a_headset_page_that_the_server_refused_connects_again_with_the_key_that_another_page_stores():
-    assert _keys_after_another_page_stores_a_key(refused=True) == {
+    assert _keys_of_the_headset_page([_PageEvent.REFUSE, _PageEvent.STORE]) == {
         'ws': ['old', 'new'],
         'input': 'new',
         'stored': 'new',
@@ -2251,8 +2278,24 @@ def test_a_headset_page_that_the_server_refused_connects_again_with_the_key_that
 
 
 @needs_node
+@pytest.mark.parametrize('new_key', [_PageEvent.STORE, _PageEvent.FRAGMENT])
+def test_a_headset_page_connects_again_with_a_new_key_that_came_before_the_server_refused_its_key(new_key):
+    assert _keys_of_the_headset_page([new_key, _PageEvent.REFUSE]) == {
+        'ws': ['old', 'new'],
+        'input': 'new',
+        'stored': 'new',
+    }
+
+
+@needs_node
+def test_a_reload_of_a_headset_page_sends_the_stored_key_and_not_the_key_of_its_first_url():
+    events = [_PageEvent.REFUSE, _PageEvent.STORE, _PageEvent.RELOAD]
+    assert _keys_of_the_headset_page(events) == {'ws': ['old', 'new', 'new'], 'input': 'new', 'stored': 'new'}
+
+
+@needs_node
 def test_a_paired_headset_page_keeps_its_key_when_another_page_stores_a_key():
-    assert _keys_after_another_page_stores_a_key(refused=False) == {'ws': ['old'], 'input': 'old', 'stored': 'new'}
+    assert _keys_of_the_headset_page([_PageEvent.STORE]) == {'ws': ['old'], 'input': 'old', 'stored': 'new'}
 
 
 def _video_streams_at_each_close() -> list[str | None]:
