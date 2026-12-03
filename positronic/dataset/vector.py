@@ -230,7 +230,9 @@ class SimpleSignalWriter(SignalWriter[T]):
         """The value column of ``values``. pyarrow takes an array of 1 dimension as a list value, and an array of
         more dimensions only as a fixed-shape tensor."""
         if values and isinstance(values[0], np.ndarray) and values[0].ndim > 1:
-            return pa.FixedShapeTensorArray.from_numpy_ndarray(np.stack(cast(Sequence[np.ndarray], values)))
+            # The tensor type takes the memory layout of the array, and every chunk must give the file's type.
+            stacked = np.ascontiguousarray(np.stack(cast(Sequence[np.ndarray], values)))
+            return pa.FixedShapeTensorArray.from_numpy_ndarray(stacked)
         return pa.array(values)
 
     def _write_chunk(self, timestamps: Mapping[str, Sequence[int]], values: Sequence[object]) -> None:
