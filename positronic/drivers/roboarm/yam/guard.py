@@ -11,7 +11,7 @@ from positronic.drivers.roboarm import keys as roboarm_keys
 from ..models import bundled_yam_model
 
 if TYPE_CHECKING:
-    import shared_kinematics as sk
+    import shared_kinematics as sk  # pyright: ignore[reportMissingImports]
 
 _ARM_TABLE = 'yam'
 _GRIPPER_TABLE = 'linear_4310'
@@ -27,7 +27,7 @@ class YamGuard:
 
     def __init__(self, box: 'sk.Box', base_pose: geom.Transform3D):
         with vendor_import('shared_kinematics', 'the YAM guard', hint=_HINT):
-            import shared_kinematics as sk  # noqa: PLC0415
+            import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
         pose = np.eye(4)
         pose[:3, :3] = base_pose.rotation.as_rotation_matrix
