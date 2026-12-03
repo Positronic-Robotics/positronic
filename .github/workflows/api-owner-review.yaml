@@ -33,15 +33,18 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch the pull request head as data
-        run: git fetch --no-tags origin "$HEAD_SHA"
-
       - name: Read the reviews
         run: >-
           gh api --paginate "repos/$GH_REPO/pulls/$PR/reviews"
           --jq '.[] | {login: .user.login, state, commit_id} | tojson' > "$RUNNER_TEMP/reviews.jsonl"
 
-      - name: Find the changes that need an owner approval
+      # An approval of an earlier commit counts when that commit has the same diff, so the check reads its diff too.
+      - name: Fetch the pull request head and the approved commits as data
+        run: >-
+          jq -r 'select(.state == "APPROVED") | .commit_id' "$RUNNER_TEMP/reviews.jsonl" | sort -u
+          | xargs git fetch --no-tags origin "$HEAD_SHA"
+
+      - name: Find the changes that need an API owner approval
         id: check
         run: |
           status=0
@@ -65,8 +68,8 @@ jobs:
             gh api "repos/$GH_REPO/issues/$PR/comments" -F body=@"$RUNNER_TEMP/comment.md" > /dev/null
           fi
 
-      - name: Require an owner approval
+      - name: Require an API owner approval
         if: steps.check.outputs.status != '0'
         run: |
-          echo "::error::This pull request needs an approval of its head commit from an API owner"
+          echo "::error::This pull request needs an API owner approval of its head or of a commit with the same diff"
           exit 1

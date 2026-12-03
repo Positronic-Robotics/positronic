@@ -13,8 +13,8 @@ import json
 import subprocess
 import sys
 import tomllib
-from collections import defaultdict
-from collections.abc import Iterator
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 from fnmatch import fnmatch
@@ -64,6 +64,9 @@ class Config:
 
     def is_exempt(self, path: str) -> bool:
         return any(fnmatch(path, pattern) for pattern in self.exempt_paths)
+
+    def is_guarded(self, path: str) -> bool:
+        return not self.is_exempt(path) and any(fnmatch(path, pattern) for pattern in self.guarded_paths)
 
 
 class ReviewState(StrEnum):
@@ -233,17 +236,31 @@ class Index:
         return None
 
 
-def new_subclasses(base: Index, head: Index, config: Config) -> Iterator[str]:
+def subclasses(index: Index, config: Config) -> dict[tuple[str, str], ClassRef]:
+    """The root of each subclass of a root in `new_subclasses_of` outside the exempt paths, by path and qualname."""
     roots = set(config.new_subclasses_of)
-    for module in head.by_path.values():
+    found = {}
+    for module in index.by_path.values():
         if config.is_exempt(module.path):
             continue
-        old = base.by_path.get(module.path)
         for qualname in module.classes:
             cls = ClassRef(module.name, qualname)
-            root = head.root_of(cls, roots)
-            if root and root != cls and not (old and base.root_of(ClassRef(old.name, qualname), roots)):
-                yield f'New subclass of `{root.qualname}`: `{qualname}` in `{module.path}`'
+            if (root := index.root_of(cls, roots)) and root != cls:
+                found[module.path, qualname] = root
+    return found
+
+
+def new_subclasses(base: Index, head: Index, config: Config) -> Iterator[str]:
+    old, new = subclasses(base, config), subclasses(head, config)
+    # A subclass that leaves one file and comes into another with the same name and root moves, and is not new.
+    moved = Counter((qualname, root) for (path, qualname), root in old.items() if (path, qualname) not in new)
+    for (path, qualname), root in new.items():
+        if (path, qualname) in old:
+            continue
+        if moved[qualname, root]:
+            moved[qualname, root] -= 1
+            continue
+        yield f'New subclass of `{root.qualname}`: `{qualname}` in `{path}`'
 
 
 def is_public(name: str) -> bool:
@@ -355,13 +372,9 @@ def find_changes(
 ) -> list[str]:
     base, head = Index(base_sources), Index(head_sources)
     findings = [
-        f'`{path}` does not parse, so an owner must read it' for path in head.unparsed if not config.is_exempt(path)
+        f'`{path}` does not parse, so an API owner must read it' for path in head.unparsed if not config.is_exempt(path)
     ]
-    findings += [
-        f'Changed guarded file: `{path}`'
-        for path in changed_paths
-        if not config.is_exempt(path) and any(fnmatch(path, pattern) for pattern in config.guarded_paths)
-    ]
+    findings += [f'Changed guarded file: `{path}`' for path in changed_paths if config.is_guarded(path)]
     findings += new_subclasses(base, head, config)
     findings += guarded_class_changes(base, head, config)
     return findings
@@ -371,8 +384,13 @@ def find_changes(
 VERDICT_STATES = frozenset({ReviewState.APPROVED, ReviewState.CHANGES_REQUESTED, ReviewState.DISMISSED})
 
 
-def owner_approval(reviews: list[Review], owners: tuple[str, ...], author: str, head_sha: str) -> str | None:
-    """Why the owner approval holds for the head commit, or None when it does not."""
+def owner_approval(
+    reviews: list[Review], owners: tuple[str, ...], author: str, head_sha: str, diff_id: Callable[[str], str]
+) -> str | None:
+    """Why the owner approval holds for the head commit, or None when it does not.
+
+    An approval holds for each commit whose `diff_id` is the same as that of the approved commit.
+    """
     owner_keys = {owner.casefold() for owner in owners}
     if author.casefold() in owner_keys:
         return f'The author, {author}, is an API owner.'
@@ -380,8 +398,12 @@ def owner_approval(reviews: list[Review], owners: tuple[str, ...], author: str, 
         review.login.casefold(): review for review in reviews if review.login and review.state in VERDICT_STATES
     }
     for login, review in verdicts.items():
-        if login in owner_keys and review.state is ReviewState.APPROVED and review.commit_id == head_sha:
+        if login not in owner_keys or review.state is not ReviewState.APPROVED:
+            continue
+        if review.commit_id == head_sha:
             return f'{review.login} approved {head_sha[:7]}.'
+        if diff_id(review.commit_id) == diff_id(head_sha):
+            return f'{review.login} approved {review.commit_id[:7]}, which has the same diff as {head_sha[:7]}.'
     return None
 
 
@@ -392,14 +414,26 @@ def report(findings: list[str], approval: str | None, owners: tuple[str, ...], h
     owner_list = ', '.join(f'@{owner}' for owner in owners)
     lines += [f'These changes need an approval from an API owner ({owner_list}):', '']
     lines += [f'- {finding}' for finding in findings]
-    status = (
-        approval or f'Waiting for an owner to approve {head_sha[:7]}. An approval of an earlier commit does not count.'
+    status = approval or (
+        f'Waiting for an API owner to approve {head_sha[:7]}. An approval of an earlier commit counts only when that '
+        'commit has the same diff.'
     )
     return '\n'.join([*lines, '', f'**Status:** {status}', ''])
 
 
 def git(repo: Path, *args: str, stdin: bytes | None = None) -> bytes:
     return subprocess.run(['git', '-C', str(repo), *args], input=stdin, capture_output=True, check=True).stdout
+
+
+def commit_diff_id(repo: Path, base: str, commit: str) -> str:
+    """The id of the diff from the merge base of `base` and `commit` to `commit`.
+
+    The id ignores line numbers, so a rebase that changes no line of the diff or of its context keeps it. Whitespace
+    is part of the meaning of Python code, so `--verbatim` keeps it in the id, where `--stable` alone drops it.
+    """
+    merge_base = git(repo, 'merge-base', base, commit).decode().strip()
+    diff = git(repo, 'diff-tree', '-p', '--binary', '--no-renames', merge_base, commit)
+    return git(repo, 'patch-id', '--verbatim', stdin=diff).decode().partition(' ')[0]
 
 
 def read_sources(repo: Path, rev: str) -> dict[str, bytes]:
@@ -437,7 +471,10 @@ def main(argv: list[str] | None = None) -> int:
         read_sources(args.repo, merge_base), read_sources(args.repo, head_sha), list(filter(None, changed)), config
     )
     reviews = [Review.from_json(line) for line in args.reviews.read_text().splitlines()] if args.reviews else []
-    approval = owner_approval(reviews, config.owners, args.author, head_sha) if findings else None
+    approval = None
+    if findings:
+        diff_id = functools.partial(commit_diff_id, args.repo, args.base)
+        approval = owner_approval(reviews, config.owners, args.author, head_sha, diff_id)
     text = report(findings, approval, config.owners, head_sha)
     print(text)
     if args.comment:

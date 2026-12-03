@@ -9,7 +9,7 @@ import threading
 import time
 import types
 from collections.abc import Callable, Generator
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -65,7 +65,7 @@ from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.executor import Executor
 from positronic.policy.keys import END
-from positronic.policy.processors import ChunkedSchedule, EndOnField, InferenceSchedule, RequestTiming, TrajectoryPlayer
+from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.remote import RemotePolicy, declared_stack
 from positronic.policy.sequential import Sequential
 from positronic.teleop import command, protocol, scripted_headset
@@ -691,7 +691,7 @@ def test_control_follows_the_hand_until_the_clutch_turns_off(service, socket_pat
         shift = _target(moved).translation - ROBOT_POSE.translation
         np.testing.assert_allclose(np.linalg.norm(shift), 0.05, atol=1e-6)
         headset.press(a=1.0)
-        _drive_until(run, lambda _: not service.state().control)
+        _drive_until(run, lambda step: not service.state().control and not step.commands)
         headset.pose = HAND
         _assert_no_commands(run)
         run.close()
@@ -705,7 +705,7 @@ def test_a_controller_with_too_few_buttons_turns_control_off_and_stops_sending_c
         _drive_until(run, lambda step: _is_move(step) and step.commands[keys.TARGET_GRIP] == pytest.approx(0.8))
         headset.buttons = ControllerButtons((), ())
         headset.pose = _raised(HAND)
-        _drive_until(run, lambda _: not service.state().control)
+        _drive_until(run, lambda step: not service.state().control and not step.commands)
         headset._samples(3)
         _assert_no_commands(run)
         run.close()
@@ -910,7 +910,7 @@ class _FakeTime:
 
 
 # A client stack the fake teleop server declares on Ready.
-_TELEOP_STACK = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=1.0))
+_TELEOP_STACK = Sequential(EndOnField(), HoldLatestCommands(fps=1.0))
 
 
 class _ReadyWaitOnAFakeClock(wire.ClientConnection):
@@ -973,7 +973,7 @@ def test_a_silent_headset_reads_as_not_tracked_and_turns_control_off(service, so
         headset.press(a=1.0)
         _drive_until(run, lambda _: service.state().control)
         headset.pose = None
-        _drive_until(run, lambda _: not service.state().control)
+        _drive_until(run, lambda step: not service.state().control and not step.commands)
         headset.pose = geom.Transform3D(HAND.translation + np.array([0.0, 0.0, 0.05]), HAND.rotation)
         _assert_no_commands(run)
         run.close()
@@ -1048,12 +1048,10 @@ def test_session_params_refuse_an_operator_position_that_is_no_operator_position
 
 def test_the_client_stack_ends_the_run_outside_a_schedule_that_asks_for_one_frame_at_a_time():
     stack = TeleopModel.client_stack(protocol.SessionParams(cameras=(keys.WRIST_IMAGE,)))
-    end, player, schedule = stack['seq'][:3]
+    end, playback, codec = stack['seq']
     assert end['name'] == EndOnField.WIRE_NAME
-    assert player['name'] == TrajectoryPlayer.WIRE_NAME
-    assert schedule['name'] == InferenceSchedule.WIRE_NAME
-    assert schedule['args']['latency_estimate'] >= 1 / schedule['args']['fps']
-    assert EndCommand.WIRE_NAME in json.dumps(stack['seq'][3])
+    assert playback['name'] == HoldLatestCommands.WIRE_NAME
+    assert EndCommand.WIRE_NAME in json.dumps(codec)
 
 
 @pytest.mark.parametrize('arms', list(protocol.Arms))
@@ -1068,14 +1066,11 @@ def test_the_client_stack_states_the_grip_point_as_the_frame_of_the_pose_and_the
 
 
 @pytest.mark.parametrize(
-    'params, timing',
-    [({}, RequestTiming.before_end()), ({'video_bitrate': 1_000_000, 'video_fps': 15}, RequestTiming.every(1 / 15))],
-    ids=['jpeg', 'h264'],
+    'params, fps', [({}, 100), ({'video_bitrate': 1_000_000, 'video_fps': 15}, 15)], ids=['jpeg', 'h264']
 )
-def test_an_h264_session_asks_for_frames_at_most_at_the_video_frame_rate(params, timing):
+def test_an_h264_session_asks_for_frames_at_most_at_the_video_frame_rate(params, fps):
     stack = TeleopModel.client_stack(protocol.SessionParams(cameras=(keys.WRIST_IMAGE,), **params))
-    schedule = stack['seq'][2]
-    assert schedule['args']['request_timing'] == timing.to_spec()
+    assert stack['seq'][1] == HoldLatestCommands(fps).to_spec()
 
 
 @pytest.mark.parametrize(
@@ -1165,10 +1160,7 @@ def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(soc
     for name in (keys.TARGET_EE_POSE, keys.TARGET_GRIP):
         assert len(episode.signals[name].timestamps(EMITTED_WORLD)) > 0
     names = {span.name for span in telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))}
-    assert {
-        telemetry.component_name(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=1.0))),
-        telemetry_keys.SPAN_POLICY_INFER,
-    } <= names
+    assert {telemetry.component_name(_TELEOP_STACK), telemetry_keys.SPAN_POLICY_INFER} <= names
 
 
 class TestButtonsBetweenTrials:
@@ -2182,6 +2174,39 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     return _run_page_module('core.js', script, frames)
 
 
+def _video_streams_at_each_close() -> list[str | None]:
+    """The stream that the video element of the headset page holds when the page closes each of its video connections.
+    The page gets the track of its first connection and then connects again, as it does when the video is lost."""
+    script = """
+    const { WebRTCVideo } = await import(process.argv[1]);
+    const video = { srcObject: null, play: async () => {}, requestVideoFrameCallback() {} };
+    const connections = [];
+    const heldAtClose = [];
+    globalThis.RTCRtpReceiver = {};
+    globalThis.MediaStream = class { constructor([track]) { this.id = `stream of ${track.id}`; } };
+    globalThis.RTCPeerConnection = class {
+      constructor() { this.id = `connection ${connections.push(this)}`; }
+      addTransceiver() { return {}; }
+      createDataChannel() { return {}; }
+      createOffer() { return new Promise(() => {}); }
+      close() { heldAtClose.push(video.srcObject?.id ?? null); }
+    };
+    const rtc = new WebRTCVideo({ isOpen: true, send() {} }, video);
+    connections[0].ontrack({ track: { id: connections[0].id } });
+    rtc.connect();
+    rtc.close();
+    console.log(JSON.stringify(heldAtClose));
+    """
+    return _run_page_module('webrtc-video.js', script, [])
+
+
+@needs_node
+def test_the_headset_page_takes_the_stream_off_its_video_before_it_closes_the_connection_of_the_stream():
+    # The ended track of a closed connection gives the video one black frame, and the plane shows it until the next
+    # connection sends a frame. With no stream, the plane keeps the last frame.
+    assert _video_streams_at_each_close() == [None, None]
+
+
 def test_the_teleop_command_refuses_a_stale_limit_of_the_headset_above_its_silence_limit():
     # A message that comes later than the silence limit finds control off, so its presses must do nothing
     command_with = command.serve.override(silence_limit=0.1, open_window=False, notice=None)
@@ -2287,18 +2312,19 @@ def test_the_headset_bridge_sends_whether_the_service_gets_controller_data(socke
     assert [state['tracked'] for _, state in sent.emitted] == [False, True]
 
 
-def _until_served(url: str, seconds: float = 10.0) -> None:
-    deadline = time.monotonic() + seconds
+def _until_served(url: str, world_runs: Future) -> None:
     while True:
         try:
             httpx.get(url).raise_for_status()
             return
         except httpx.TransportError:
-            assert time.monotonic() < deadline, f'nothing serves {url}'
+            if world_runs.done():
+                world_runs.result()
+                raise AssertionError(f'the World stopped before anything served {url}') from None
             time.sleep(0.05)
 
 
-@pytest.mark.timeout(60)
+@pytest.mark.timeout(120)
 def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the_page(socket_path, runtime, caplog):
     caplog.set_level(logging.INFO, logger=scripted_headset.__name__)
     port = free_port()
@@ -2316,7 +2342,7 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
         # As in `serve`, the page runs in a process of its own. Its start blocks for a while on some machines.
         loops = pool.submit(world.run, [headset], [webxr])
         try:
-            _until_served(page + STATE_PATH)
+            _until_served(page + STATE_PATH, loops)
             # The hand moves for 2 s, so a loaded machine still turns control on and plays a move in each trial. It
             # moves on half a circle, so a service that reads only its last pose still sees it move.
             trials = pool.submit(scripted_headset.drive, page=page, trials=2, trial_sec=2.0, circle_sec=4.0)
@@ -2503,9 +2529,9 @@ def test_every_end_of_a_session_leaves_no_trial_in_the_service(service, socket_p
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE])
         headset.press(a=1.0)
-        # The run makes two moves: the service keeps a trial whose session ends after one frame.
         _drive_until(run, _is_move)
-        _drive_until(run, _is_move)
+        headset.buttons = _buttons(trigger=0.8)
+        _drive_until(run, lambda step: step.commands.get(keys.TARGET_GRIP) == pytest.approx(0.8))
         assert service.state().task == OBS[keys.TASK] and service.state().cameras == (keys.EXTERIOR_IMAGE,)
         if ending == 'give_up':
             headset.buttons = _buttons(stick=1.0)
@@ -2656,10 +2682,10 @@ def test_the_next_session_of_a_run_starts_a_new_trial_after_the_last_one_ended(s
         _until_cleared(service)
         second = _readied_run(service, headset, runtime, socket_path)
         assert service.phase is Phase.RUNNING
-        # Two moves: the service keeps a trial whose session ends after one frame.
         headset.press(a=1.0)
         _drive_until(second, _is_move)
-        _drive_until(second, _is_move)
+        headset.buttons = _buttons(trigger=0.8)
+        _drive_until(second, lambda step: step.commands.get(keys.TARGET_GRIP) == pytest.approx(0.8))
         second.close()
         _until_cleared(service)
 

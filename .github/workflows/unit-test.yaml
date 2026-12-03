@@ -44,6 +44,10 @@ jobs:
         # A test that hangs fails and names itself, before the timeout-minutes of this job cancels the run.
         run: uv run pytest --timeout=300
 
+      - name: Run Dream adapter tests with the SDK
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+        run: uv run --locked --extra dream pytest --timeout=300 positronic/vendors/dream/tests
+
   gstreamer:
     runs-on: ubuntu-latest
     timeout-minutes: 15

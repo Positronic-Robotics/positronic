@@ -68,6 +68,11 @@ class InstructionBody(BaseModel):
     override: str | None
 
 
+class EpisodeInstructionBody(BaseModel):
+    generation: int
+    text: str
+
+
 class EndBody(BaseModel):
     verdict: Verdict
 
@@ -184,7 +189,6 @@ class StationConsole(pimm.ControlSystem):
             except queue.Empty:
                 break
             rollout = Rollout(task, self._policy, self._writer)
-            self.instruction.emit(task.instruction)
             self._episode = self.perform_task(rollout)
         if self._episode is None or not self._episode.done():
             return
@@ -241,7 +245,15 @@ class StationConsole(pimm.ControlSystem):
 
         @app.post('/episode/start')
         async def start() -> Status:
-            submit(station.start(clock.now()))
+            task = station.start(clock.now())
+            self.instruction.emit(task.instruction)
+            submit(task)
+            return status()
+
+        @app.post('/episode/instruction')
+        async def update_instruction(body: EpisodeInstructionBody) -> Status:
+            station.update_instruction(body.generation, body.text)
+            self.instruction.emit(body.text)
             return status()
 
         @app.post('/episode/end')

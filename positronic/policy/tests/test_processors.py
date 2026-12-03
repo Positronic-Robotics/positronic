@@ -67,11 +67,11 @@ from positronic.policy.processors import (
     DurationEstimate,
     DurationEstimateRun,
     EndOnField,
+    HoldLatestCommands,
     InferenceSchedule,
     Periodic,
     RequestTiming,
     RTCSchedule,
-    TemporalStack,
     Trajectory,
     TrajectoryMerge,
     TrajectoryPlayer,
@@ -239,56 +239,6 @@ def test_sampling_tick_gives_the_inner_run_the_capture_time_of_the_new_sample(pe
         assert inner.observed_ns == [5, 90_000_000]
     finally:
         run.close()
-
-
-def _record_stack_ages(periodic_execution, key: str) -> tuple[list[int | None], int | None]:
-    runtime, now = periodic_execution
-    inner = _RecordObservedTime()
-    run = runtime.start(Sequential(TemporalStack((key,), (-0.5,)), inner))
-    try:
-        for tick, time_ns in enumerate((0, 500_000_000, 1_000_000_000)):
-            now[0] = time_ns
-            runtime.start_tick(time_ns)
-            run.send({key: tick})
-    finally:
-        run.close()
-    return inner.observed_ns, runtime.observed_ns
-
-
-def test_a_stack_of_past_camera_frames_gives_the_inner_run_the_capture_time_of_its_newest_frame(periodic_execution):
-    assert _record_stack_ages(periodic_execution, keys.WRIST_IMAGE) == ([0, 0, 500_000_000], 1_000_000_000)
-
-
-def test_a_stack_of_past_joint_state_keeps_the_capture_time_of_the_current_camera_frames(periodic_execution):
-    assert _record_stack_ages(periodic_execution, POSITION) == ([0, 500_000_000, 1_000_000_000], 1_000_000_000)
-
-
-def test_an_identical_camera_frame_gives_the_inner_run_its_new_capture_time(periodic_execution):
-    runtime, now = periodic_execution
-    inner = _RecordObservedTime()
-    run = runtime.start(Sequential(TemporalStack((keys.WRIST_IMAGE,), (0.0,)), inner))
-    try:
-        for time_ns in (0, 500_000_000, 1_000_000_000):
-            now[0] = time_ns
-            runtime.start_tick(time_ns)
-            run.send({keys.WRIST_IMAGE: 7})
-    finally:
-        run.close()
-    assert inner.observed_ns == [0, 500_000_000, 1_000_000_000]
-
-
-def test_a_past_camera_frame_keeps_its_capture_time_when_identical_frames_follow(periodic_execution):
-    runtime, now = periodic_execution
-    inner = _RecordObservedTime()
-    run = runtime.start(Sequential(TemporalStack((keys.WRIST_IMAGE,), (-0.5,)), inner))
-    try:
-        for time_ns, frame in ((0, 7), (500_000_000, 7), (1_000_000_000, 8)):
-            now[0] = time_ns
-            runtime.start_tick(time_ns)
-            run.send({keys.WRIST_IMAGE: frame})
-    finally:
-        run.close()
-    assert inner.observed_ns == [0, 0, 500_000_000]
 
 
 def test_overlapping_samples_preserve_data_and_deliver_trajectories_in_submission_order(periodic_execution):
@@ -552,8 +502,7 @@ def test_schedule_retries_after_another_branch_releases_runtime_capacity(rtc):
         run.close()
 
 
-@pytest.mark.parametrize('wrapper', [TemporalStack((MOTOR,), (0.0,)), EndOnField()])
-def test_a_wrapper_returns_what_its_inner_run_returned(execution, wrapper):
+def test_end_on_field_returns_what_its_inner_run_returned(execution):
     runtime, _ = execution
 
     def inner():
@@ -562,47 +511,10 @@ def test_a_wrapper_returns_what_its_inner_run_returned(execution, wrapper):
 
     inner_run = inner()
     next(inner_run)
-    run = runtime.start(wrapper, inner_run)
+    run = runtime.start(EndOnField(), inner_run)
     with pytest.raises(StopIteration) as end:
         run.send({MOTOR: 1})
     assert end.value.value is PolicyEnd.COMPLETE
-
-
-@pytest.mark.parametrize('pad_start', [True, False])
-def test_temporal_history_padding_sampling_and_fresh_runs(execution, pad_start):
-    runtime, clock = execution
-    definition = Sequential(TemporalStack((POSITION,), (-0.2, -0.1, 0.0), pad_start), Echo())
-    run = runtime.start(definition)
-    frame = np.array([1])
-    first = run.send({POSITION: frame})
-    np.testing.assert_array_equal(first.commands[POSITION][:, 0], [1, 1, 1] if pad_start else [1])
-    frame[0] = 2
-    clock.advance_to_ns(100_000_000)
-    second = run.send({POSITION: frame})
-    np.testing.assert_array_equal(second.commands[POSITION][:, 0], [1, 1, 2] if pad_start else [1, 2])
-    frame[0] = 3
-    clock.advance_to_ns(200_000_000)
-    third = run.send({POSITION: frame})
-    np.testing.assert_array_equal(third.commands[POSITION][:, 0], [1, 2, 3])
-    run.close()
-    fresh = runtime.start(definition)
-    try:
-        reset = fresh.send({POSITION: frame})
-        np.testing.assert_array_equal(reset.commands[POSITION][:, 0], [3, 3, 3] if pad_start else [3])
-    finally:
-        fresh.close()
-
-
-def test_temporal_history_carries_the_last_sample_before_each_offset(execution):
-    runtime, clock = execution
-    run = runtime.start(Sequential(TemporalStack((POSITION,), (-0.2, -0.1, 0.0)), Echo()))
-    try:
-        for ns, value in [(0, 1), (150_000_000, 2), (300_000_000, 3)]:
-            clock.advance_to_ns(ns)
-            result = run.send({POSITION: np.array([value])})
-        np.testing.assert_array_equal(result.commands[POSITION][:, 0], [1, 2, 3])
-    finally:
-        run.close()
 
 
 class _FutureAnswer(Answer):
@@ -729,36 +641,6 @@ def test_replan_preserves_all_submitted_observations_but_discards_old_prediction
         clock.advance_to_ns(200_000_000)
         run.send({POSITION: 3})
         assert [entry[CALL_ID] for entry in requests[-1][CALL_TIMINGS]] == [0, 1, 2]
-    finally:
-        run.close()
-
-
-def test_temporal_stack_builds_a_stack_on_the_first_read_of_its_key(execution, monkeypatch):
-    runtime, clock = execution
-    requests = []
-    monkeypatch.setattr(
-        runtime, 'submit', lambda function, obs: requests.append(obs) or _FutureAnswer(Future(), runtime)
-    )
-    stacks = []
-    stack = np.stack
-    monkeypatch.setattr(np, 'stack', lambda arrays: stacks.append(1) or stack(arrays))
-    run = runtime.start(
-        Sequential(
-            TemporalStack((POSITION,), (-0.1, 0.0)), TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)
-        ),
-        Mock(),
-    )
-    try:
-        obs = {}  # One dict for every tick, changed in place, so the request must not read it late.
-        for tick in range(4):
-            clock.advance_to_ns(tick * 5_000_000)
-            obs.update({POSITION: np.array([tick]), keys.TASK: f'tick {tick}'})
-            run.send(obs)
-        assert len(requests) == 1 and stacks == []
-        # Tick 0 sampled this window. Later ticks appended to the buffer and did not change it.
-        np.testing.assert_array_equal(requests[0][POSITION][:, 0], [0, 0])
-        assert len(stacks) == 1
-        assert dict(requests[0]).keys() >= {POSITION, keys.TASK} and requests[0][keys.TASK] == 'tick 0'
     finally:
         run.close()
 
@@ -1109,6 +991,52 @@ class SlowModel:
         assert self._pending is not None
         self._pending.set_result(actions)
         self._pending = None
+
+
+def test_hold_latest_commands_replaces_the_whole_reply(execution, monkeypatch):
+    runtime, clock = execution
+    model = SlowModel(runtime)
+    monkeypatch.setattr(runtime, 'submit', model.submit)
+    run = runtime.start(HoldLatestCommands(fps=10), Mock())
+
+    assert run.send({}).commands == {}
+    model.answer_with([{MOTOR: 1, POSITION: 2}])
+    assert run.send({}).commands == {MOTOR: 1, POSITION: 2}
+    assert len(model.calls) == 1
+    clock.advance_to_ns(100_000_000)
+    assert run.send({}).commands == {MOTOR: 1, POSITION: 2}
+    clock.advance_to_ns(300_000_000)
+    fault = {keys.ROBOT_STATUS: RobotStatus.ERROR}
+    assert run.send(fault).commands == {MOTOR: 1, POSITION: 2}
+    assert len(model.calls) == 2
+
+    model.answer_with([{POSITION: 3}])
+    assert run.send(fault).commands == {POSITION: 3}
+    clock.advance_to_ns(400_000_000)
+    assert run.send(fault).commands == {POSITION: 3}
+    model.answer_with([{}])
+    assert run.send(fault).commands == {}
+    assert run.send({}).commands == {}
+    run.close()
+
+
+def test_hold_latest_commands_polls_a_pending_reply_on_its_own_deadlines(execution, monkeypatch):
+    runtime, clock = execution
+    model = SlowModel(runtime)
+    monkeypatch.setattr(runtime, 'submit', model.submit)
+    run = runtime.start(HoldLatestCommands(fps=10), Mock())
+
+    first = run.send({})
+    assert first == Step({}, PERIOD_NS)
+    clock.advance_to_ns(PERIOD_NS // 2)
+    assert run.send({}) == first
+    clock.advance_to_ns(first.resume_at_ns)
+    waiting = run.send({})
+    assert waiting == Step({}, 2 * PERIOD_NS)
+    model.answer_with([{MOTOR: 1}])
+    clock.advance_to_ns(waiting.resume_at_ns)
+    assert run.send({}).commands == {MOTOR: 1}
+    run.close()
 
 
 def _trajectory(values, start_ns=0, *, fps=10):
@@ -2615,11 +2543,7 @@ def test_a_spec_without_a_lead_waits_until_the_chunk_end_even_after_a_slow_answe
 @pytest.mark.parametrize(
     'definition',
     [
-        Sequential(
-            TemporalStack(('a', 'b'), (-0.5, 0.0), pad_start=False),
-            TrajectoryPlayer(replan_on_error=True),
-            ChunkedSchedule(fps=10, horizon_sec=0.5),
-        ),
+        Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, horizon_sec=0.5)),
         Sequential(
             TrajectoryPlayer(replan_on_error=True),
             ChunkedSchedule(fps=10),
@@ -2644,10 +2568,7 @@ def test_stack_specs_round_trip(definition):
         ({'par': []}, ValueError),
         ({'par': [{'name': 'stop_on_fault'}]}, ValueError),
         ({'name': 'unknown'}, ValueError),
-        (
-            {'name': 'temporal_stack', 'version': 2, 'args': {'keys': ['v'], 'offsets_sec': [0.0], 'bogus': 1}},
-            TypeError,
-        ),
+        ({'name': 'periodic', 'args': {'fps': 10, 'bogus': 1}}, TypeError),
     ],
 )
 def test_invalid_stack_specs_are_rejected(node, error):
@@ -2665,11 +2586,11 @@ def test_wire_names_match_the_registered_components():
             latency_estimate=DelayEstimate.max(),
         ),
         'trajectory_player': TrajectoryPlayer(),
+        'hold_latest_commands': HoldLatestCommands(fps=10),
         'encode_images': EncodeImages([['camera']]),
         'encode_video': EncodeVideo([['camera']], bitrate=500_000, fps=30),
         'end_on_field': EndOnField(),
         'end_command': EndCommand(),
-        'temporal_stack': TemporalStack(('v',), (0.0,)),
         'binarize_grip_training': BinarizeGripTraining(('grip',)),
         'binarize_grip_inference': BinarizeGripInference(),
         'flip_grip': FlipGrip(arms=keys.BIMANUAL_ARMS),
@@ -3164,31 +3085,5 @@ def test_rtc_description_preserves_commands_without_a_model_codec(execution, mon
             [[i, i + 1] for i in range(5, 10)],
         )
         assert [action[keys.TARGET_GRIP] for action in prefix[RTC.PREFIX_ACTIONS]] == [1.0, 0.0, 1.0, 0.0, 1.0]
-    finally:
-        run.close()
-
-
-def test_rtc_keeps_camera_history_lazy_until_inference(execution, monkeypatch):
-    runtime, _ = execution
-    submitted = []
-
-    def submit(function, observation):
-        submitted.append(observation)
-        return _FutureAnswer(Future(), runtime)
-
-    monkeypatch.setattr(runtime, 'submit', submit)
-    stack = Mock(wraps=np.stack)
-    monkeypatch.setattr(np, 'stack', stack)
-    schedule = Sequential(
-        TemporalStack(('camera',), (-0.1, 0.0)),
-        TrajectoryPlayer(plan_key=policy_keys.PLAN, record_stats=False),
-        RTCSchedule(fps=10, call_after_sec=0.5, latency_estimate=ConstantDuration()),
-    )
-    run = runtime.start(schedule, Mock())
-    try:
-        run.send({'camera': np.zeros((2, 3, 3), dtype=np.uint8)})
-        stack.assert_not_called()
-        assert submitted[0]['camera'].shape == (2, 2, 3, 3)
-        stack.assert_called_once()
     finally:
         run.close()

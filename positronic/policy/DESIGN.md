@@ -315,9 +315,6 @@ whole definition and sends it to the rig as a description.
   [wire compatibility rules](../offboard/README.md#compatibility-and-deprecation)
   define the details.
 
-The client may reorder a declared stack only where the policy gets the same
-input (`positronic/policy/arrival.py`).
-
 Each remote run opens a server session and runs the declared client stack
 around an ordinary inference function. The session identifies that run's calls
 and owns any server-side episode state. It ends when the run closes or the
@@ -407,8 +404,28 @@ a step for each observation, or return its `PolicyEnd`.
 
 `Step.commands` carries commands for the outer processor to interpret; the outermost
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
-processors. Codecs decode commands, including empty ones, while
+processors. The harness records each outermost output under `policy.<name>`, timestamped at the decision
+before commands are emitted. The `policy.` prefix is reserved for these outputs in recordings.
+Codecs decode commands, including empty ones, while
 preserving outputs and the requested wake-up time.
+
+`--policy=.dagger` runs the configured `base` and `manager` policies on the same observations.
+The defaults are a remote model and the local teleop service. Use `--policy.base.address.host`
+to select a model host and `--policy.manager` to select a different manager.
+The selector asks for the earlier child deadline and advances both policies on each observation.
+Any manager command selects the manager for the whole robot. To keep control between replies,
+the manager must emit a command on each step, including early wakeups. The teleop client uses
+`HoldLatestCommands` for this. A channel omitted by the selected policy receives no new target.
+When the manager yields no commands, the base supplies its current step, which can come from a trajectory
+predicted during intervention. Only the selected step contributes auxiliary outputs to the recording.
+A manager's `complete` or `give_up` ends the rollout immediately, even when the base was driving
+or also finishes on that tick. A base that finishes during an intervention ends the rollout on handback.
+
+The recorded signal `policy.dagger.active_policy` contains `base` or `manager` on the first yielded step
+and each handoff, including a handoff without a robot command. To label a command, read the
+last owner at or before its emission timestamp. Use the emitted wall time to distinguish
+commands that share one simulated instant. Each child's session metadata is recorded under
+`inference.policy.base` or `inference.policy.manager`.
 
 ### Answers
 

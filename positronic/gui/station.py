@@ -114,7 +114,7 @@ class Station:
         instruction removes the override."""
         with self._lock:
             if self._is_open():
-                raise Refused('the instruction is locked while an episode runs')
+                raise Refused('the persistent override is locked while an episode runs')
             override = None if text == self._trial.instruction else text
             if override != self._override:
                 self._override, self._override_since = override, None
@@ -140,6 +140,18 @@ class Station:
             self._generation += 1
             meta = {**trial.meta, eval_keys.TRIAL_INDEX: number - 1, eval_keys.INSTRUCTION_OVERRIDDEN: overridden}
             return replace(trial, meta=meta)
+
+    def update_instruction(self, generation: int, text: str) -> None:
+        """Apply an operator's edit to the running episode shown on their page."""
+        with self._lock:  # Check the displayed revision and update just the open episode together.
+            if self._phase() is not Phase.RUNNING or generation != self._generation:
+                raise Refused('the episode has ended or changed; refresh its instruction before updating')
+            episode = self._episodes[-1]
+            if text == episode.instruction:
+                return
+            episode.instruction = text
+            episode.overridden = True
+            self._generation += 1
 
     def end(self, verdict: Verdict) -> dict[str, Any]:
         """Mark the open episode as ending, and return the ``done`` payload that ends it with ``verdict``."""
