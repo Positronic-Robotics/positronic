@@ -37,8 +37,9 @@ uv run --locked python positronic/policy/examples/mix.py
 
 ## The record of a mixed step
 
-This paragraph gives the rule that the blend selector (plan PR 10) builds. `mix` does not write it. A step with a
-weight between 0 and 1 records `policy.control.source` as `mix`. It also records `policy.control.uses`, the list of
-the roles that it mixes, and `policy.control.weight`, the share of the manager. The source `none` means a hold: a
-layer such as `SwitchHold` replaced the commands. So a mixed step never records `none`. At the weight 0 or 1, the
-source names the one role that drives.
+A selector that mixes records a step with a weight between 0 and 1 in this way. `policy.control.source` is `mix`.
+`policy.control.uses` is the list of the roles that the step mixes. `policy.control.weight` is the share of the manager.
+The source `none` means a hold: a layer such as `SwitchHold` replaced the commands. So a mixed step never records
+`none`. At the weight 0 or 1, the source names the one role that drives. `mix` does not write the record.
+
+TODO: the blend selector (plan PR 10) builds this rule.
