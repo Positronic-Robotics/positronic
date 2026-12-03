@@ -291,16 +291,16 @@ no metadata entry ([`license.py`](license.py)). The source `none` of a hold is n
 
 Each step of a record has these outputs of the `Dagger` and of `SwitchHold`, under `policy.`:
 
-- `control.source`: the role that the `Dagger` picked at the step, `base` or `manager`. The command samples of the
-  step are the commands of that role. While `SwitchHold` holds, the source is `none`: the rig gets the commands that it
+- `control.source`: the source that the `Dagger` picked at the step, `base` or `manager`. The command samples of the
+  step are the commands of that source. While `SwitchHold` holds, the source is `none`: the rig gets the commands that it
   got last.
 - `control.event`: a JSON list with one `hold` event, on a step where a hold starts or where the owner changes during
-  a hold. The event names the role whose commands the rig does not get, and the cause. Other steps have no sample.
-- `shadow.<role>.<channel><suffix>`: the commands of a role that gave commands at the step and did not drive. During a
+  a hold. The event names the source whose commands the rig does not get, and the cause. Other steps have no sample.
+- `shadow.<source>.<channel><suffix>`: the commands of a source that gave commands at the step and did not drive. During a
   hold, the owner has a shadow too.
-- `base.<name>` and `manager.<name>`: the outputs of each role.
+- `base.<name>` and `manager.<name>`: the outputs of each source.
 
-The static item `inference.policy.control.end.<role>` holds the `PolicyEnd` of the role that ended the episode.
+The static item `inference.policy.control.end.<source>` holds the `PolicyEnd` of the source that ended the episode.
 
 `control_steps` ([`policy/control.py`](../policy/control.py)) reads the source and the events of each step by its
 `harness.step`. The DAgger reader puts each run of `manager` steps in a training episode. For a `record` of a round:

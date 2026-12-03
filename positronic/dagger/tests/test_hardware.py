@@ -26,7 +26,7 @@ from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyRun, Runtime
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import BASE, MANAGER
 from positronic.policy.remote import RemotePolicy
 from positronic.teleop.protocol import session_query
 from positronic.teleop.service import TeleopService
@@ -124,8 +124,8 @@ def test_round_0_on_a_hardware_rig_records_a_takeover_through_the_teleop_service
 
     assert headset.takeovers == 1
     [record] = LocalDataset(output / 'round_0' / 'records')
-    assert owners(record) == [Dagger.Role.BASE, Dagger.Role.MANAGER]
-    manager = f'{policy_keys.POLICY_META}.{Dagger.Role.MANAGER}'
+    assert owners(record) == [BASE, MANAGER]
+    manager = f'{policy_keys.POLICY_META}.{MANAGER}'
     assert record.static[f'{manager}.{policy_keys.LICENSE}'] == 'test'
     assert record.static[f'{manager}.{policy_keys.SERVER}.{policy_keys.TYPE}'] == 'teleop'
     [episode] = LocalDataset(output / 'round_0' / 'training_data')
@@ -203,7 +203,7 @@ def test_the_policy_of_the_yambox_rig_holds_at_each_switch_and_its_teleoperator_
     assert isinstance(policy, SwitchHold)
     meta = policy.meta()
     assert meta[policy_keys.TYPE] == 'dagger'
-    assert meta[Dagger.Role.MANAGER][policy_keys.TYPE] == Teleoperator.WIRE_NAME
+    assert meta[MANAGER][policy_keys.TYPE] == Teleoperator.WIRE_NAME
     assert set(rig.step_limits) == set(keys.BIMANUAL_ARMS)
 
 

@@ -1,10 +1,10 @@
 """The license rule: training data keeps a record only when each source that drove has a license that the caller
 allows.
 
-The sources are the roles in the source of each step (``control_steps``), such as the base, the policy of the round, and
+The sources are the names in the source of each step (``control_steps``), such as the base, the policy of the round, and
 the manager, the teleoperator. A step of a hold has the source ``none``, which is not a source. The license of a source
-is in the metadata of its role in the record, under ``inference.policy.<role>``: at ``license``, from the ``meta()`` of
-a local source, and at ``server.license``, from the server metadata of a remote source::
+is in its metadata in the record, under ``inference.policy.<source>``: at ``license``, from the ``meta()`` of a local
+source, and at ``server.license``, from the server metadata of a remote source::
 
     rule = LicenseRule({'apache-2.0', 'internal'})
     if refused := rule.refused(record):

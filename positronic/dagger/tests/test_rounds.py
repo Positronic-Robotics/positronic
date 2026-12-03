@@ -42,7 +42,7 @@ from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyRun, Runtime, Step
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import BASE, MANAGER
 from positronic.policy.executor import Executor
 from positronic.simulator.robolab import keys as robolab_keys
 
@@ -189,7 +189,7 @@ def test_the_training_data_leaves_out_each_record_that_the_license_rule_drops_an
     training = LocalDataset(output / 'round_0' / 'training_data')
     assert [episode[RECORD_UID] for episode in training] == [kept.meta[META_UID]]
     messages = [record.message for record in caplog.records]
-    refused = {Dagger.Role.MANAGER.value: 'gpl-3.0'}
+    refused = {MANAGER: 'gpl-3.0'}
     assert [message for message in messages if 'The license rule drops the record' in message] == [
         f'The license rule drops the record {dropped.meta[META_UID]}: {refused}'
     ]
@@ -322,10 +322,10 @@ def _checkpoint(rounds: Path, index: int) -> str:
 def test_in_round_0_the_expert_takes_over_from_the_round_0_policy_once_and_lifts_the_cube(rounds):
     record = _record(rounds, 0)
 
-    base = f'{policy_keys.POLICY_META}.{Dagger.Role.BASE}'
+    base = f'{policy_keys.POLICY_META}.{BASE}'
     assert record[f'{base}.{policy_keys.TYPE}'] == RoundZeroPolicy.WIRE_NAME
     assert record[f'{base}.{policy_keys.LICENSE}'] == 'test'
-    assert owners(record) == [Dagger.Role.BASE, Dagger.Role.MANAGER]
+    assert owners(record) == [BASE, MANAGER]
     assert record[eval_keys.SUCCESS] is True
 
 
@@ -335,7 +335,7 @@ def test_round_1_runs_the_checkpoint_that_trained_on_the_training_data_of_round_
     record = _record(rounds, 1)
 
     assert _checkpoint(rounds, 0) == stub_model.checkpoint_id(trained_on)
-    server = f'{policy_keys.POLICY_META}.{Dagger.Role.BASE}.{policy_keys.SERVER}'
+    server = f'{policy_keys.POLICY_META}.{BASE}.{policy_keys.SERVER}'
     assert record[f'{server}.{policy_keys.TYPE}'] == stub_model.WIRE_NAME
     assert record[f'{server}.{policy_keys.CHECKPOINT_ID}'] == _checkpoint(rounds, 0)
 
@@ -343,7 +343,7 @@ def test_round_1_runs_the_checkpoint_that_trained_on_the_training_data_of_round_
 @pytest.mark.timeout(600.0)
 def test_the_training_data_of_round_1_holds_the_teleoperator_runs_of_round_0_and_the_corrections_of_round_1(rounds):
     first, second = _record(rounds, 0), _record(rounds, 1)
-    corrections = owners(second).count(Dagger.Role.MANAGER)
+    corrections = owners(second).count(MANAGER)
     [round_0] = LocalDataset(rounds / 'round_0' / 'training_data')
     training = list(LocalDataset(rounds / 'round_1' / 'training_data'))
 

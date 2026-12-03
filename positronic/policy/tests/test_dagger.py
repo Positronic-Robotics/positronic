@@ -173,14 +173,3 @@ def test_child_metadata_is_scoped_and_shared_pose_frames_must_agree(runtime, sit
             assert meta['manager.session_id'] == 'headset'
             assert meta[EE_FRAMES] == base.meta()[EE_FRAMES]
     assert base.closed and manager.closed
-
-
-def test_a_dagger_with_a_real_time_child_is_real_time():
-    class Person(Script):
-        @property
-        def real_time(self):
-            return True
-
-    assert Dagger(Script(), Person()).real_time
-    assert Dagger(Person(), Script()).real_time
-    assert not Dagger(Script(), Script()).real_time

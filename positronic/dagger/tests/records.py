@@ -17,7 +17,7 @@ from positronic.dataset.signal import Signal
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
 from positronic.eval import keys as eval_keys
 from positronic.policy.control import CONTROL_EVENT, CONTROL_SOURCE, Event, control_steps, encode_events
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import BASE, MANAGER
 from positronic.policy.keys import LICENSE, OUTPUT_PREFIX, POLICY_META
 
 ARM = keys.ROBOT_COMMAND
@@ -29,8 +29,8 @@ OBSERVATIONS = [keys.ROBOT_STATE]
 GROUND_TRUTH = ['sim_state', 'gt_state.objects.cube.pose']
 SOURCE = f'{OUTPUT_PREFIX}{CONTROL_SOURCE}'
 # The owner of a step: the policy of the round, the base, or the teleoperator, the manager.
-POLICY = Dagger.Role.BASE
-TELEOPERATOR = Dagger.Role.MANAGER
+POLICY = BASE
+TELEOPERATOR = MANAGER
 PERIOD_NS = 20_000_000
 ALLOWED = 'apache-2.0'
 RULE = LicenseRule({ALLOWED})

@@ -17,7 +17,7 @@ from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.drivers.roboarm.models import GRIPPER_SITE, parse_ee_frames
 from positronic.eval import InferenceCharge
 from positronic.policy.base import Obs
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import BASE, MANAGER
 from positronic.policy.executor import Executor
 from positronic.policy.keys import LICENSE, TYPE
 from positronic.simulator.robolab import keys as robolab_keys
@@ -632,7 +632,7 @@ class _KinematicScene:
     of the banana, which falls into the bowl or onto the table.
 
     As in a ``Dagger``, the expert drives in each step where it sends commands, and the policy drives in the other
-    steps. ``sources`` gives the role that drives, at the start and at each switch."""
+    steps. ``sources`` gives the source that drives, at the start and at each switch."""
 
     def __init__(self, seed: int):
         banana, bowl = _root_poses(expert.layout(np.random.default_rng(seed), 0.05, np.radians(30.0)))
@@ -643,7 +643,7 @@ class _KinematicScene:
         self.arms = dict(_START)
         self.grips = dict.fromkeys(_ARMS, 0.0)
         self.held: tuple[str, geom.Transform3D] | None = None  # the arm that holds the banana, and its banana pose
-        self.sources = [Dagger.Role.BASE]
+        self.sources = [BASE]
 
     def obs(self) -> Obs:
         observed = {arm: self.grips[arm] * (_HELD_GRIP if self.held and self.held[0] == arm else 1.0) for arm in _ARMS}
@@ -654,9 +654,9 @@ class _KinematicScene:
 
     def select(self, commands: Mapping[str, Any]) -> None:
         """Give the arms to the expert for a step where it sends ``commands``, else to the policy."""
-        role = Dagger.Role.MANAGER if commands else Dagger.Role.BASE
-        if role != self.sources[-1]:
-            self.sources.append(role)
+        source = MANAGER if commands else BASE
+        if source != self.sources[-1]:
+            self.sources.append(source)
 
     def apply(self, commands: dict) -> None:
         for arm, statics in _ARMS.items():
@@ -739,7 +739,7 @@ def test_an_expert_that_takes_over_from_a_policy_that_holds_puts_the_banana_in_t
     scene = _KinematicScene(seed)
 
     assert _drive(scene, _hold) is not None
-    assert scene.sources == [Dagger.Role.BASE, Dagger.Role.MANAGER]
+    assert scene.sources == [BASE, MANAGER]
 
 
 @pytest.mark.parametrize('seed', range(5))
@@ -747,4 +747,4 @@ def test_the_expert_takes_over_from_a_policy_that_leaves_its_path_hands_back_and
     scene = _KinematicScene(seed)
 
     assert _drive(scene, _approach_then_pull_back) is not None
-    assert scene.sources[:4] == [Dagger.Role.BASE, Dagger.Role.MANAGER, Dagger.Role.BASE, Dagger.Role.MANAGER]
+    assert scene.sources[:4] == [BASE, MANAGER, BASE, MANAGER]

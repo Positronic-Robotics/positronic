@@ -36,7 +36,7 @@ from positronic.dataset.signal import Signal
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WORLD
 from positronic.eval import keys as eval_keys
 from positronic.policy.control import control_steps
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import MANAGER
 
 # The uid of the record that a training episode comes from, a static item of the episode.
 RECORD_UID = 'record_uid'
@@ -116,8 +116,8 @@ def teleoperator_runs(record: Episode, observations: Collection[str], labels: Se
     name is one of ``observations``, or one of them with a suffix that starts with ``.``."""
     if not labels:
         raise ValueError('The reader takes at least one label')
-    roles = control_steps(record).source
-    if Dagger.Role.MANAGER not in roles:
+    sources = control_steps(record).source
+    if MANAGER not in sources:
         return []
     signals = record.signals
     label_steps = {label: _steps(record[label]) for label in labels}
@@ -134,8 +134,8 @@ def teleoperator_runs(record: Episode, observations: Collection[str], labels: Se
     ]
     return [
         _run(record, steps, np.fromiter(group, dtype=int), instruction, sent, observed)
-        for (role, instruction), group in groupby(range(len(steps)), key=lambda i: (roles[i], instructions[i]))
-        if role == Dagger.Role.MANAGER
+        for (source, instruction), group in groupby(range(len(steps)), key=lambda i: (sources[i], instructions[i]))
+        if source == MANAGER
     ]
 
 

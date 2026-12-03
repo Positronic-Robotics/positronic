@@ -35,7 +35,7 @@ from positronic.keys import (
 )
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.control import CONTROL_EVENT, CONTROL_SOURCE, NO_SOURCE
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.keys import LICENSE, SERVER, TYPE
 from positronic.policy.remote import RemotePolicy
@@ -49,7 +49,7 @@ RIG_FRAMES = {signal: EEFrame(site=GRIPPER_SITE) for signal in (EE_POSE, TARGET_
 POSE_FRAMES = ee_frames_entry(RIG_FRAMES)
 _Q = f'{ROBOT_STATE}{JOINTS_SUFFIX}'
 _POSE = f'{ROBOT_STATE}{EE_POSE_SUFFIX}'
-B, M = Dagger.Role.BASE, Dagger.Role.MANAGER
+B, M = BASE, MANAGER
 # The cause of a hold of joints that are 1 rad from the command
 _FAR = f'a joint of {ROBOT_STATE} is 1.000 rad from its command'
 
@@ -401,7 +401,7 @@ def test_the_frames_that_the_console_of_the_teleoperator_states_as_it_runs_go_in
         runtime.close()
     metadata = runtime.metadata_snapshot()
     assert ee_frames({EE_FRAMES: metadata[EE_FRAMES]}) == RIG_FRAMES
-    assert metadata[f'{Dagger.Role.MANAGER}.{SERVER}'] == {LICENSE: 'internal'}
+    assert metadata[f'{MANAGER}.{SERVER}'] == {LICENSE: 'internal'}
 
 
 def _sample(service: TeleopService, presses: dict[Button, int]) -> None:
@@ -444,7 +444,7 @@ def test_the_teleop_service_in_a_takeover_session_is_the_manager_and_its_clutch_
             stated = ee_frames(runtime.metadata_snapshot())
             assert stated and all(frame == EEFrame(site=GRIPPER_SITE) for frame in stated.values())
             assert f'{ROBOT_COMMAND}{POSE_SUFFIX}' in stated
-            assert runtime.metadata_snapshot()[f'{Dagger.Role.MANAGER}.{SERVER}'][TYPE] == 'teleop'
+            assert runtime.metadata_snapshot()[f'{MANAGER}.{SERVER}'][TYPE] == 'teleop'
             # The clutch takes over only after the first frame of the trial
             deadline = time.monotonic() + 10
             while 'The policy drives' not in service.view_text().lines:

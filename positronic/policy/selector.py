@@ -120,6 +120,10 @@ class Selector(Policy):
     def meta(self) -> dict[str, Any]:
         return {keys.TYPE: self.TYPE, **{name: source.policy.meta() for name, source in self._sources.items()}}
 
+    @property
+    def real_time(self) -> bool:
+        return any(source.policy.real_time for source in self._sources.values())
+
     @contextmanager
     def _runs(self, runtime: Runtime) -> Iterator[dict[str, Callable[[Obs], Step | PolicyEnd]]]:
         with ExitStack() as runs, ExitStack() as workers:
