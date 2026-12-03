@@ -46,9 +46,6 @@ The run gives the observations: descriptor, grip, image.exterior, robot_state.ee
 The run gives the helpers: none
 ```
 
-In a `Sequential`, at most one component states needs. The sequence keeps that entry whole, and it refuses a second
-one.
-
 ## The example
 
 [`examples/needs.py`](../examples/needs.py) states that a policy needs a wrist camera. The rig sends no wrist
