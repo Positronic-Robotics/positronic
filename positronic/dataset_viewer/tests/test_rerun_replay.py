@@ -488,6 +488,24 @@ def test_timeline_kinds_preserve_integer_precision():
         assert array.type == (pa.int64() if index.timeline_name() == 'tick' else pa.duration('ns'))
 
 
+def test_a_matrix_signal_plots_one_line_for_each_element(tmp_path, monkeypatch):
+    sent = {}
+
+    def send_columns(path, indexes, columns, recording=None):
+        sent[path] = [value for column in columns for value in column.as_arrow_array().to_pylist()]
+
+    monkeypatch.setattr(rerun_replay.rr, 'send_columns', send_columns)
+    root = tmp_path / 'ds'
+    poses = [np.arange(16, dtype=float).reshape(4, 4) + 100 * i for i in range(3)]
+    with LocalDatasetWriter(root) as ds, ds.new_episode() as writer:
+        for i, pose in enumerate(poses):
+            writer.append('camera_pose', pose, Time(**{RECEIVED_WORLD: i * 100_000_000}))
+    b''.join(stream_episode_rrd(LocalDataset(root), 0))
+
+    lines = {path: values for path, values in sent.items() if path.startswith('/signals/camera_pose')}
+    assert lines == {f'/signals/camera_pose/{i}': [[pose.flat[i]] for pose in poses] for i in range(16)}
+
+
 @pytest.mark.parametrize(
     'names, expected',
     [

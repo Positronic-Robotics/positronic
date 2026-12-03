@@ -928,8 +928,8 @@ def _log_numeric_signals(
             # Preserve the rest of the episode when one signal cannot be converted.
             logging.error(f'Signal {key!r} holds values that are not numeric: it is absent from the recording')
             continue
-        if vals.ndim == 1:
-            vals = vals.reshape(-1, 1)
+        # One column for each element of a value. `_infer_dims` counts the same elements with `flatten_numeric`.
+        vals = vals.reshape(len(vals), -1)
 
         keep = _sample_indices(timestamps, max_hz)
         timestamps, vals = {name: values[keep] for name, values in timestamps.items()}, vals[keep]
