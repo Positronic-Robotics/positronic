@@ -3090,6 +3090,14 @@ def test_a_clean_start_connects_once_parks_and_streams_the_arm_state(desk, world
     assert len(run.meta.emitted) == 1, 'a clean start sends the robot model once'
 
 
+def test_the_robot_model_a_run_sends_names_no_robot(desk, world):
+    """The embodiment that pairs the arm with a gripper names the robot, so a plain Franka run names none."""
+    run = _start_run(world, _driver(FakeArm(JOGGED)), ticks=3)
+
+    [meta] = [data for _, data in run.meta.emitted]
+    assert roboarm_keys.ROBOT not in meta
+
+
 def test_the_run_streams_the_release_instruction_over_the_missing_connection_while_the_stop_is_pressed(
     desk, world, monkeypatch
 ):
