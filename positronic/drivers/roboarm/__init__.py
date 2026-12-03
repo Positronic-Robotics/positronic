@@ -102,4 +102,12 @@ class State(ABC):
         return None
 
 
-__all__ = ['BoxSide', 'GuardReport', 'RobotStatus', 'State', 'command']
+@dataclass(frozen=True)
+class Setpoint:
+    """The joint positions and the grip that an arm's driver sent to the arm last. ``grip`` is 0 open, 1 closed."""
+
+    q: np.ndarray
+    grip: float
+
+
+__all__ = ['BoxSide', 'GuardReport', 'RobotStatus', 'Setpoint', 'State', 'command']
