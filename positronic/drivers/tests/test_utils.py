@@ -18,9 +18,9 @@ TOL = 0.05
 
 def _accepted(
     target: float | np.ndarray, tol: float = TOL, timeout_s: float = 3.0
-) -> tuple[Moves[float], FakeCall[float, None]]:
+) -> tuple[Moves[float], FakeCall[float, MoveStatus]]:
     moves = _unasked()
-    call = FakeCall[float, None](0.0)
+    call = FakeCall[float, MoveStatus](0.0)
     moves.accept(call, target, tol, now=0.0, timeout_s=timeout_s)
     return moves, call
 
@@ -37,6 +37,7 @@ def test_a_device_within_tolerance_has_arrived():
     assert not moves.active and not moves.errored
     moves.answer()
     assert call.answered and call.exception is None
+    assert call.result is MoveStatus.ARRIVED
 
 
 def test_a_settled_move_waits_for_the_driver_to_publish_before_it_is_answered():
@@ -96,14 +97,14 @@ def test_a_move_that_arrives_clears_the_error_left_by_one_that_did_not():
     moves.settle(0.4, now=3.0)
     assert moves.errored
 
-    moves.accept(FakeCall[float, None](0.0), 1.0, TOL, now=3.0, timeout_s=3.0)
+    moves.accept(FakeCall[float, MoveStatus](0.0), 1.0, TOL, now=3.0, timeout_s=3.0)
     assert moves.settle(1.0, now=3.1) is MoveStatus.ARRIVED
     assert not moves.errored
 
 
 def _unasked() -> Moves[float]:
     """Moves driven by hand rather than asked for: nothing is bound to either way of asking."""
-    handler = pimm.calls.ControlSystemHandler[float, None](Passive())
+    handler = pimm.calls.ControlSystemHandler[float, MoveStatus](Passive())
     return Moves[float](handler, ManualCommandReceiver())
 
 
@@ -111,8 +112,8 @@ def _unasked() -> Moves[float]:
 def asking():
     """The two ways a gripper is asked for a width: a caller wired to the moves it serves, so a test asks
     the way a client does, and the stream its setpoints arrive on."""
-    caller = pimm.calls.ControlSystemCaller[float, None](Passive())
-    handler = pimm.calls.ControlSystemHandler[float, None](Passive())
+    caller = pimm.calls.ControlSystemCaller[float, MoveStatus](Passive())
+    handler = pimm.calls.ControlSystemHandler[float, MoveStatus](Passive())
     stream = ManualCommandReceiver()
     with pimm.World() as world:
         wire_call(world, caller, handler)
@@ -148,7 +149,7 @@ def test_a_grip_call_takes_the_fingers_until_it_arrives(asking):
     assert grip_setpoint(moves, grip=0.7, now=0.2) is None
     assert not moves.active
     moves.answer()
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
 
 
 def test_a_grip_that_gives_up_hands_back_the_width_the_fingers_stopped_at(asking):
@@ -174,7 +175,7 @@ def test_a_grip_asked_for_past_the_range_is_tracked_against_a_width_the_fingers_
     assert grip_setpoint(moves, grip=0.0, now=0.0) == 1.0
     assert grip_setpoint(moves, grip=1.0, now=0.1) is None
     moves.answer()
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
 
 
 def test_a_streamed_grip_waits_for_the_call_queue_to_be_empty(asking):
@@ -255,7 +256,7 @@ def test_a_run_that_dies_with_one_move_settled_and_another_in_flight_answers_bot
     """One outcome each: the settled move earned its answer, the travelling one is owed what killed it."""
     moves, landed = _accepted(0.0)
     moves.settle(TOL / 2, now=0.1)
-    travelling = FakeCall[float, None](0.0)
+    travelling = FakeCall[float, MoveStatus](0.0)
     moves.accept(travelling, 1.0, TOL, now=0.1, timeout_s=3.0)
 
     moves.fail(RuntimeError('the bus went away'))

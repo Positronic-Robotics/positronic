@@ -42,7 +42,7 @@ from positronic.drivers.roboarm.yam import kinematics as yam_kinematics
 from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning
 from positronic.drivers.roboarm.yam.kinematics import IK_POS_TOL, YamKinematics
-from positronic.drivers.utils import RecoveryOutcome
+from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Policy, PolicyRun, Step
@@ -375,7 +375,7 @@ def test_repeated_identical_grip_commands_delay_parking_until_they_stop(rig):
 
 def test_sync_move_starts_idle_time_at_completion(world, rig):
     rig.rest()
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](rig.driver)
     wire_call(world, caller, rig.driver.sync_move)
     answer = caller(command.JointPosition(RAISED))
     while not answer.done():
@@ -831,7 +831,7 @@ def test_a_shutdown_releases_a_chain_whose_control_loop_stopped_with_no_park_and
 
 def test_stop_during_a_move_answers_the_caller_and_parks(world, rig):
     rig.rest()
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](rig.driver)
     wire_call(world, caller, rig.driver.sync_move)
     answer = caller(command.JointPosition(RAISED))
     rig.tick(0.5)
@@ -859,7 +859,7 @@ def test_parking_from_zero_still_measures_the_gap_after_commanding_the_target(ri
 def test_ordinary_move_can_arrive_with_an_error_that_parking_closes(world, rig):
     rig.rest()
     rig.vendor.bias = np.array([0.0, 0.01, 0.0, 0.0, 0.0, 0.0])
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](rig.driver)
     wire_call(world, caller, rig.driver.sync_move)
     answer = caller(command.JointPosition(RAISED))
     rig.tick(3.5)
@@ -872,7 +872,7 @@ def test_ordinary_move_can_arrive_with_an_error_that_parking_closes(world, rig):
 
 
 def _sync_caller(world, rig):
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](rig.driver)
     wire_call(world, caller, rig.driver.sync_move)
     return caller
 
@@ -1549,7 +1549,7 @@ def test_gripper_command_interrupts_idle_parking_and_holds_arm(parking_rig):
 
 
 def test_sync_command_interrupts_idle_parking(world, parking_rig):
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](parking_rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](parking_rig.driver)
     wire_call(world, caller, parking_rig.driver.sync_move)
     target = np.array([0.0, 0.8, 0.8, 0.0, 0.0, 0.0])
     answer = caller(command.JointPosition(target))
@@ -1562,7 +1562,7 @@ def test_sync_command_interrupts_idle_parking(world, parking_rig):
 
 def test_commands_do_not_interrupt_shutdown_parking(world, rig):
     rig.raise_arm()
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](rig.driver)
     wire_call(world, caller, rig.driver.sync_move)
     rig.stop.stopped = True
     rig.tick(0.2)
@@ -1589,7 +1589,7 @@ def test_unstarted_foreground_yam_does_not_connect_on_world_exit():
 
 @pytest.mark.parametrize('failed_read', [1, 2])
 def test_sync_call_is_answered_when_idle_parking_setup_read_fails(world, parking_rig, monkeypatch, failed_read):
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](parking_rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](parking_rig.driver)
     wire_call(world, caller, parking_rig.driver.sync_move)
     answer = caller(command.JointPosition(RAISED))
     read = parking_rig.vendor.get_observations
@@ -1617,7 +1617,7 @@ def test_sync_call_is_answered_when_idle_parking_setup_read_fails(world, parking
 
 
 def test_sync_call_is_answered_when_interrupting_idle_parking_cannot_hold(world, parking_rig, monkeypatch):
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](parking_rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](parking_rig.driver)
     wire_call(world, caller, parking_rig.driver.sync_move)
     answer = caller(command.JointPosition(RAISED))
     error = OSError('CAN write failed')
@@ -2178,8 +2178,8 @@ def test_a_fault_that_prevents_a_verified_park_keeps_the_arm_powered(caplog, sit
     rig.loop.close()
 
 
-def _gripper(world, rig: Rig) -> pimm.calls.Caller[float, None]:
-    caller = pimm.calls.ControlSystemCaller[float, None](rig.driver)
+def _gripper(world, rig: Rig) -> pimm.calls.Caller[float, MoveStatus]:
+    caller = pimm.calls.ControlSystemCaller[float, MoveStatus](rig.driver)
     wire_call(world, caller, rig.driver.sync_grip)
     return caller
 
@@ -2211,7 +2211,7 @@ def test_a_grip_move_with_no_fault_answers_once_the_fingers_arrive(world, rig):
     answer = _gripper(world, rig)(0.8)
     _until_answered(rig, answer)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     assert rig.vendor._pos[6] == pytest.approx(0.2, abs=0.05)
 
 

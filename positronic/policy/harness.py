@@ -34,6 +34,7 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.needs import Needs, check, stated_needs
 from positronic.utils import flatten_dict, frozen_view, merge_dicts
 
 # Harness wake-up intervals on the world's clock.
@@ -514,7 +515,7 @@ class Harness(pimm.ControlSystem):
         self.commands = pimm.EmitterDict(self, names=embodiment.commands)
         self.privileged = pimm.ReceiverDict(self)
         self.ready = pimm.calls.CallerDict[None, None](self, names=embodiment.ready_handlers)
-        self.prepare = pimm.calls.CallerDict[Any, None](self, names=embodiment.prepare_handlers)
+        self.prepare = pimm.calls.CallerDict[Any, Any](self, names=embodiment.prepare_handlers)
 
         self.perform_task = pimm.calls.ControlSystemHandler[Rollout, dict[str, Any]](self)
         self.manual_command = pimm.ControlSystemReceiver(self)
@@ -760,6 +761,7 @@ class Harness(pimm.ControlSystem):
         self,
         withheld_poses: frozenset[str],
         stated_poses: frozenset[str],
+        needs: Needs,
         runtime: Executor,
         policy_run: PolicyRun,
         due_ns: int | None,
@@ -770,7 +772,8 @@ class Harness(pimm.ControlSystem):
 
         ``due_ns`` is the wake-up time the previous step returned, or ``None`` for the first step. The step span
         records the step's durations, and the garbage-collection time before and inside the step. A pose command on a
-        channel whose pose is not in ``stated_poses`` fails the step.
+        channel whose pose is not in ``stated_poses`` fails the step. A first observation that does not give ``needs``
+        fails the step before the policy gets it.
         """
         step_ms: dict[str, float] = {}
         with telemetry.span(telemetry_keys.SPAN_HARNESS_STEP, telemetry.Level.STEP) as span, gc_steps.step(span):
@@ -785,6 +788,8 @@ class Harness(pimm.ControlSystem):
                 step_ms[telemetry_keys.ATTR_STEP_OBSERVE_MS] = (policy_started_ns - observe_started_ns) / 1e6
                 if obs is None:
                     return None
+                if due_ns is None:
+                    check(needs, obs.keys(), helpers=())
                 runtime.start_tick(min(self._frame_ns_by_signal.values(), default=None))
                 started_at_ns = runtime.time_ns
                 try:
@@ -883,6 +888,7 @@ class Harness(pimm.ControlSystem):
         should_stop: pimm.SignalReceiver,
         withheld_poses: frozenset[str],
         stated_poses: frozenset[str],
+        needs: Needs,
         runtime: Executor,
         policy_run: PolicyRun,
         deadline_ns: int | None,
@@ -896,7 +902,7 @@ class Harness(pimm.ControlSystem):
         while not should_stop.value and payload is None:
             sampled_ns = runtime.time_ns
             if completed or resume_at_ns is None or sampled_ns >= resume_at_ns:
-                stepped = self._step(withheld_poses, stated_poses, runtime, policy_run, resume_at_ns, gc_steps)
+                stepped = self._step(withheld_poses, stated_poses, needs, runtime, policy_run, resume_at_ns, gc_steps)
                 if isinstance(stepped, _PolicyEnded):
                     ended = stepped
                 else:
@@ -965,6 +971,7 @@ class Harness(pimm.ControlSystem):
                 policy_run = runtime.start(rollout.policy)
                 stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
                 withheld_poses = self._pose_signals() - stated_poses
+                needs = stated_needs(rollout.policy.meta())
                 deadline_ns = clock.now_ns() + round(task.timeout_sec * 1e9) if task.timeout_sec is not None else None
                 self.deadline_ns.emit(deadline_ns)
                 self._telemetry.start_rollout(clock.now())
@@ -972,7 +979,7 @@ class Harness(pimm.ControlSystem):
                 try:
                     with self._recording(rollout.writer):
                         payload = yield from self._rollout(
-                            should_stop, withheld_poses, stated_poses, runtime, policy_run, deadline_ns, gc_steps
+                            should_stop, withheld_poses, stated_poses, needs, runtime, policy_run, deadline_ns, gc_steps
                         )
                         estopped = self._estop is not None
                         if self._writer is not None:
