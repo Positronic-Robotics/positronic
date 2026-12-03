@@ -350,6 +350,8 @@ class TeleopService:
         self._ready: ReadyAnswer | None = None
         # The events since the previous frame, each with the controller that made it
         self._events: list[tuple[str, Event]] = []
+        # The controllers with a clutch event in ``_events``, so that a sample does not scan the events under the lock
+        self._clutched: set[str] = set()
         self._task = ''
         # The clutch of each arm of the trial, from Ready on. A session that resumes the trial keeps them.
         self._trackers: dict[str | None, Tracker] = {}
@@ -464,11 +466,13 @@ class TeleopService:
                 if self._phase is Phase.READY_WAIT and self._ready is None:
                     self._ready = button_map.ready_answer(state, now_ns)
                 elif self._phase is Phase.RUNNING:
-                    self._events += [(controller, event) for event in button_map.events(state, now_ns)]
+                    events = button_map.events(state, now_ns)
+                    self._events += [(controller, event) for event in events]
+                    if Event.CLUTCH in events:
+                        self._clutched.add(controller)
                 else:
                     button_map.observe(state, now_ns)
-            clutched = {source for source, event in self._events if event is Event.CLUTCH}
-            self._sample = _Sample(now_ns, self._filtered(poses, tracked.keys(), clutched, now_ns), tracked)
+            self._sample = _Sample(now_ns, self._filtered(poses, tracked.keys(), self._clutched, now_ns), tracked)
             self._changed.notify_all()
 
     def _filtered(
@@ -542,7 +546,7 @@ class TeleopService:
         for arm in [arm for arm, tracker in self._trackers.items() if tracker.on]:
             self._log(f'{self._arm_name(arm)} off ({cause})')
         self._set_phase(Phase.IDLE, cause)
-        self._events, self._connection_lost = [], set()
+        self._events, self._clutched, self._connection_lost = [], set(), set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
         self._hand_filters = {}
         self._headset_camera, self._frames, self._resumable_until = None, 0, None
@@ -903,7 +907,7 @@ class TeleopService:
                 for arm in self._trackers
             }
             sample = self._newest_sample()
-            events, self._events = self._events, []
+            events, self._events, self._clutched = self._events, [], set()
             element = self._apply(sample, events, robot_poses)
             self._frames += 1
             return element
