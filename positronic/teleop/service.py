@@ -455,7 +455,7 @@ class TeleopService:
         tracked = {
             name: state for name, state in buttons.items() if state is not None and len(state.values) > max(Button)
         }
-        with self._changed:
+        with self._changed:  # the events, the filters and the sample change as one; two controllers bound the work
             if tracked:
                 self._tracked_at_ns = now_ns
             for controller, button_map in self._buttons.items():
