@@ -38,8 +38,9 @@ real data. It holds its own copy, because no vendor imports another:
 | Action | 50 absolute actions of 14 values → one `JointPosition` and one grip target per arm, with `1 - width` for the grip |
 
 The codec takes the task instruction that ABC's sim reports, and sends the prompt that the checkpoint trained under:
-the task folder name of the ABC-130k release, with underscores as spaces. The session metadata names the prompt of
-each instruction under `pi05_abc.prompts`.
+the task folder name of the ABC-130k release, with underscores as spaces. It also takes that prompt as the
+instruction, for example `turn the mug right side up`. The session metadata names the prompt of each instruction
+under `pi05_abc.prompts`.
 
 The client plays the first 15 actions of each chunk at 30 Hz, and then asks for the next chunk, as the author's
 evaluation does. The gripper outputs can go outside 0 to 1.

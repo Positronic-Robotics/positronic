@@ -157,6 +157,9 @@ ABC4_INSTRUCTION_PROMPTS = [
     ('sweep away paper scraps from the table', 'sweep away the paper scraps from the table'),
     ('turn mug right side up', 'turn the mug right side up'),
     ('load plates into tabletop dish rack', 'load the plates into the dish rack'),
+    ('sweep away the paper scraps from the table', 'sweep away the paper scraps from the table'),
+    ('turn the mug right side up', 'turn the mug right side up'),
+    ('load the plates into the dish rack', 'load the plates into the dish rack'),
 ]
 # rules-allow: hardcoded-keys — pinned apart from the package constants, as above.
 ABC11_INSTRUCTION_PROMPTS = [
