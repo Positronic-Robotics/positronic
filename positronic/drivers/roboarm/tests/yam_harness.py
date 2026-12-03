@@ -48,8 +48,9 @@ JOINT_RANGES = np.array([
     [-2.0944, 2.0944],
 ])
 CHAIN_LIMITS = JOINT_RANGES + np.array([-0.15, 0.15])
-# The right arm of the bimanual YAM station, in the world frame of the bimanual embodiment
+# The arms of the bimanual YAM station, in the world frame of the bimanual embodiment
 RIGHT_MOUNT = geom.Transform3D(np.array([0.30, -0.305, 0.3125]))
+LEFT_MOUNT = geom.Transform3D(np.array([0.30, 0.305, 0.3125]))
 DESK_Z = 0.30  # the desk top of the bimanual YAM station
 # The sides of the work space of the right arm: the mid plane between the two arms, and the desk top
 MID_PLANE = HalfSpace('mid_plane', (0.0, -1.0, 0.0), 0.0)
@@ -193,8 +194,8 @@ def _random_rotation(rng: np.random.Generator, tilt_rad: float) -> geom.Rotation
     return tilt * down
 
 
-def _step(kind: Kind, rng: np.random.Generator) -> command.CommandType:
-    mount, desk_z = RIGHT_MOUNT, DESK_Z
+def _step(kind: Kind, rng: np.random.Generator, mount: geom.Transform3D) -> command.CommandType:
+    desk_z = DESK_Z
     side = -1.0 if mount.translation[1] < 0 else 1.0  # the side of the mid plane that the arm sits on
     match kind:
         case Kind.JOINTS | Kind.BLOCKING:
@@ -221,19 +222,28 @@ def _step(kind: Kind, rng: np.random.Generator) -> command.CommandType:
             return command.JointPosition(q)
 
 
-def random_case(seed: int) -> Case:
-    """A case of streamed and blocking commands at 5 to 30 Hz, with grip commands and the faults of a real chain."""
+# How often each kind of step comes, in the order of ``Kind``
+KIND_WEIGHTS = (3, 2, 3, 2, 3, 2, 1, 1)
+
+
+def random_case(
+    seed: int, mount: geom.Transform3D = RIGHT_MOUNT, weights: tuple[float, ...] = KIND_WEIGHTS, duration_s: float = 0.0
+) -> Case:
+    """A case of streamed and blocking commands at 5 to 30 Hz, with grip commands and the faults of a real chain.
+
+    The case lasts ``duration_s``, or 3 to 8 s where it is 0.
+    """
     rng = np.random.default_rng(seed)
-    duration_s = float(rng.uniform(3.0, 8.0))
+    duration_s = duration_s or float(rng.uniform(3.0, 8.0))
     steps, t = [], 0.0
     kinds = list(Kind)
-    weights = np.array([3, 2, 3, 2, 3, 2, 1, 1], dtype=np.float64)
+    p = np.asarray(weights, dtype=np.float64) / np.sum(weights)
     while t < duration_s:
-        kind = kinds[rng.choice(len(kinds), p=weights / weights.sum())]
+        kind = kinds[rng.choice(len(kinds), p=p)]
         rate_hz = rng.uniform(5.0, 30.0)
         for _ in range(1 if kind == Kind.BLOCKING else int(rng.integers(1, 20))):
             grip = float(rng.random()) if rng.random() < 0.2 else None
-            steps.append(Step(t, kind, _step(kind, rng), grip))
+            steps.append(Step(t, kind, _step(kind, rng, mount), grip))
             t += 1.0 / rate_hz
     return Case(seed, tuple(steps), random_faults(rng, duration_s), duration_s)
 
@@ -241,8 +251,8 @@ def random_case(seed: int) -> Case:
 class _Run:
     """The driver on its ports, on a mock clock."""
 
-    def __init__(self, case: Case, world: pimm.World, robot_kwargs: dict[str, Any]):
-        self.clock = MockClock()
+    def __init__(self, case: Case, world: pimm.World, robot_kwargs: dict[str, Any], clock: MockClock | None = None):
+        self.clock = MockClock() if clock is None else clock
         self.rng = np.random.default_rng(case.seed + 1)
         self.chain = FaultyChain(self.clock, case.faults, np.random.default_rng(case.seed + 2))
         self.commands = ManualCommandReceiver()
@@ -264,16 +274,22 @@ class _Run:
 
         self.ended = False
 
-    def tick(self) -> None:
-        """Run the driver to its next sleep, or mark the run ``ended`` when the driver returns."""
+    def wait(self) -> float:
+        """Run the driver to its next sleep, and return how long it sleeps, late ticks counted. Mark the run ``ended``
+        when the driver returns."""
         try:
             wait = next(self.loop)
         except StopIteration:
             self.ended = True
-            return
-        if isinstance(wait, pimm.Sleep):
-            late = self.rng.random() < self.faults.late_tick_rate
-            self.clock.advance(wait.seconds + (self.faults.late_tick_s if late else 0.0))
+            return 0.0
+        if not isinstance(wait, pimm.Sleep):
+            return 0.0
+        late = self.rng.random() < self.faults.late_tick_rate
+        return wait.seconds + (self.faults.late_tick_s if late else 0.0)
+
+    def tick(self) -> None:
+        """Run the driver to its next sleep, and advance the clock past it."""
+        self.clock.advance(self.wait())
 
     def run_for(self, seconds: float, until: Callable[[], bool] = lambda: False) -> None:
         """Tick for up to ``seconds`` of the mock clock, until ``until`` holds or the run ends."""
@@ -285,9 +301,13 @@ class _Run:
     def _busy(state: State | DeviceFault) -> bool:
         return isinstance(state, State) and state.status == RobotStatus.BUSY
 
+    def settled(self) -> bool:
+        """Whether the driver reports a state that is not busy: a ready arm, or a fault."""
+        return bool(self.states.emitted) and not self._busy(self.states.emitted[-1][1])
+
     def ready(self) -> None:
-        """Tick up to 30 s until the driver reports a state that is not busy: a ready arm, or a fault."""
-        self.run_for(30.0, until=lambda: bool(self.states.emitted) and not self._busy(self.states.emitted[-1][1]))
+        """Tick up to 30 s until the driver ``settled``."""
+        self.run_for(30.0, until=self.settled)
 
     def apply(self, step: Step) -> MoveStatus | Exception | None:
         """Send ``step`` to the driver; a blocking step waits up to 10 s and gives the answer."""
