@@ -720,6 +720,23 @@ def test_with_no_operator_position_the_hand_pose_is_the_robot_pose_and_control_i
         run.close()
 
 
+def test_a_session_with_a_hand_cutoff_moves_the_target_behind_a_step_of_the_hand(service, socket_path, runtime):
+    with _Headset(service) as headset:
+        # A cutoff of 1 Hz lags the hand by 0.16 s, many frames of the run
+        run = _readied_run(service, headset, runtime, socket_path, operator_position=None, hand_cutoff_hz=1.0)
+        _drive_until(run, _is_move)
+        headset.pose = _raised(HAND)
+
+        def shift(step: Step) -> float:
+            return float(_target(step).translation[2] - HAND.translation[2]) if _is_move(step) else 0.0
+
+        first = shift(_drive_until(run, lambda step: shift(step) > 1e-4))
+        last = shift(_drive_until(run, lambda step: shift(step) > 0.05 - 1e-4))
+        assert first < 0.04
+        assert last == pytest.approx(0.05, abs=1e-4)
+        run.close()
+
+
 def _raised(pose: geom.Transform3D) -> geom.Transform3D:
     return geom.Transform3D(pose.translation + np.array([0.0, 0.0, 0.05]), pose.rotation)
 
@@ -1034,6 +1051,8 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(video_bitrate=0)
     with pytest.raises(ValueError, match='video_fps must be a positive integer'):
         session_query(video_fps=2.5)
+    with pytest.raises(ValueError, match='hand_cutoff_hz must be finite and positive'):
+        session_query(hand_cutoff_hz=0)
     with pytest.raises(TypeError, match='warm_up'):
         session_query(warm_up=True)
     assert session_query(operator_position=None, cameras=[keys.WRIST_IMAGE]) == (
