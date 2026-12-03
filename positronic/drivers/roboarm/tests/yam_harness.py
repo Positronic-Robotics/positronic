@@ -66,6 +66,16 @@ class Faults:
     late_tick_s: float = 0.05  # how late a late tick comes
 
 
+class _ControlLoop:
+    """Stands for the CAN motor chain of i2rt: the driver reads ``running`` to see a stopped loop."""
+
+    def __init__(self):
+        self.running = True
+
+    def _set_commands(self, commands: list[Any]) -> list[Any]:
+        return []
+
+
 class FaultyChain(yam._FakeYam):
     """A fake i2rt chain with ``faults``. Each command it takes adds a sample: the time, the command, the arm."""
 
@@ -114,16 +124,6 @@ class FaultyChain(yam._FakeYam):
 
     def zero_torque_mode(self) -> None:
         pass
-
-
-class _ControlLoop:
-    """Stands for the CAN motor chain of i2rt: the driver reads ``running`` to see a stopped loop."""
-
-    def __init__(self):
-        self.running = True
-
-    def _set_commands(self, commands: list[Any]) -> list[Any]:
-        return []
 
 
 class Kind(Enum):
