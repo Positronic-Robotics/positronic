@@ -45,8 +45,8 @@ uv run --locked python positronic/policy/examples/record.py
 ```
 
 ```
-{'joint': 0.0} {'control.source': 'base', 'base.confidence': 0.9}
-{'joint': 1.0} {'control.source': 'manager', 'base.confidence': 0.2}
+Step(commands={'joint': 0.0}, resume_at_ns=10, outputs={'control.source': 'base', 'base.confidence': 0.9})
+Step(commands={'joint': 1.0}, resume_at_ns=10, outputs={'control.source': 'manager', 'base.confidence': 0.2})
 ```
 
 `positronic/policy/examples/tests/test_record_example.py` runs it.

@@ -73,3 +73,8 @@ def test_the_end_and_the_metadata_of_the_policy_pass_through(runtime):
             run.send({})
     assert stop.value.value is end
     assert runtime.metadata_snapshot() == {f'{control.CONTROL_END}.{Dagger.Role.MANAGER}': end.value}
+
+
+def test_a_policy_that_yields_no_step_fails(runtime):
+    with closing(runtime.start(Record(Script(None)))) as run, pytest.raises(TypeError, match='must yield a Step'):
+        run.send({})

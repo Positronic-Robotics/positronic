@@ -40,6 +40,8 @@ class Record(Policy):
                     step = run.send(obs)
                 except StopIteration as end:
                     return end.value
+                if step is None:
+                    raise TypeError('A policy must yield a Step for each observation')
                 outputs = {name: value for name, value in step.outputs.items() if self._kept(name)}
                 obs = yield Step(step.commands, step.resume_at_ns, outputs)
         finally:
