@@ -9,6 +9,7 @@ from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam, Source
 from positronic.drivers.roboarm.tests.test_yam_harness import CASES
+from positronic.drivers.utils import MoveStatus
 
 pytest.importorskip('shared_kinematics')
 
@@ -34,11 +35,17 @@ def test_a_streamed_target_across_the_mid_plane_stops_the_arm_short_of_it(judge_
     assert not on.contacts
 
 
-def test_a_blocking_move_across_the_mid_plane_arrives_where_the_guard_cut_it(judge_model):
+def test_a_blocking_move_across_the_mid_plane_answers_bounded_where_the_guard_cut_it(judge_model):
     case = _one_step(ACROSS, harness.Kind.BLOCKING)
     trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX)
-    assert len(trace.answers) == 1 and not isinstance(trace.answers[0], Exception)
+    assert trace.answers == [MoveStatus.BOUNDED]
     assert not harness.judge_trace(trace, judge_model).contacts
+
+
+def test_a_blocking_move_that_the_guard_does_not_cut_answers_arrived():
+    inside = command.JointPosition(np.array([-0.3, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns away from the other arm
+    trace = harness.run_case(_one_step(inside, harness.Kind.BLOCKING), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.answers == [MoveStatus.ARRIVED]
 
 
 @pytest.mark.parametrize('seed', range(CASES))
