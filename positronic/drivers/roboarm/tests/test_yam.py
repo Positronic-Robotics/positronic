@@ -2327,23 +2327,27 @@ def test_a_target_that_goes_back_over_a_second_during_a_turn_does_not_carry_the_
     assert np.linalg.norm(YamKinematics().fk(asked[-1]).translation - back[-1].translation) < 0.002
 
 
-def test_a_search_of_the_goal_that_runs_over_ticks_of_a_turn_does_not_turn_the_arm_back(rig, caplog, monkeypatch):
-    monkeypatch.setattr(yam._Arm, '_SEARCH_STEPS_PER_TICK', 1)  # each search of the goal runs while the arm turns far
-    monkeypatch.setattr(yam._Arm, '_TRAVEL_COST_M_PER_RAD', 0.01)  # the posture that the turn leaves costs little more
-    rig.ready()
-    target = _start_a_turn(rig, caplog, -185.0)
-    kinematics = YamKinematics()
-    left = kinematics.fk(kinematics.reach(target, _asked(rig)[-1], kinematics.lower, kinematics.upper))
-    # 9 mm and 4° toward the nearest pose of the posture that the turn leaves: the turn keeps the target
-    shift = left.translation - target.translation
-    turn = (target.rotation.inv * left.rotation).as_rotvec
-    moved = geom.Transform3D(
-        target.translation + 0.009 * shift / np.linalg.norm(shift),
-        target.rotation * geom.Rotation.from_rotvec(np.radians(4.0) * turn / np.linalg.norm(turn)),
-    )
-    asked = _stream_poses(rig, [moved] * 300)
-    assert np.min(np.diff(asked[:, 0])) >= 0.0, 'joint 1 turned back toward the posture that the turn left'
-    assert asked[-1][0] > np.radians(120), 'joint 1 did not turn around the other way'
+def test_a_search_of_the_goal_that_runs_over_ticks_of_a_turn_does_not_turn_the_arm_back(caplog):
+    # Each search of the goal runs while the arm turns far, and the posture that the turn leaves costs little more
+    stream = StreamTuning(search_steps_per_tick=FOLLOW_STEPS, travel_cost_m_per_rad=0.01, turn_speed_rad_s=np.pi)
+    rig = Rig(stream=stream)
+    try:
+        rig.ready()
+        target = _start_a_turn(rig, caplog, -185.0)
+        kinematics = YamKinematics()
+        left = kinematics.fk(kinematics.reach(target, _asked(rig)[-1], kinematics.lower, kinematics.upper))
+        # 9 mm and 4° toward the nearest pose of the posture that the turn leaves: the turn keeps the target
+        shift = left.translation - target.translation
+        turn = (target.rotation.inv * left.rotation).as_rotvec
+        moved = geom.Transform3D(
+            target.translation + 0.009 * shift / np.linalg.norm(shift),
+            target.rotation * geom.Rotation.from_rotvec(np.radians(4.0) * turn / np.linalg.norm(turn)),
+        )
+        asked = _stream_poses(rig, [moved] * 300)
+        assert np.min(np.diff(asked[:, 0])) >= 0.0, 'joint 1 turned back toward the posture that the turn left'
+        assert asked[-1][0] > np.radians(120), 'joint 1 did not turn around the other way'
+    finally:
+        rig.loop.close()
 
 
 def test_a_turn_holds_once_the_stream_stops(caplog):
