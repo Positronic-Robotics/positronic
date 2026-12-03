@@ -5,7 +5,7 @@ import numpy as np
 
 import pimm
 from positronic import geom, keys
-from positronic.drivers.roboarm import BoxSide, RobotStatus, State
+from positronic.drivers.roboarm import BoxSide, RobotStatus, Setpoint, State
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
     CartesianPosition,
@@ -63,6 +63,10 @@ class Serializers:
         return entries
 
     @staticmethod
+    def setpoint(setpoint: Setpoint) -> dict[str, np.ndarray | float]:
+        return {keys.JOINTS_SUFFIX: setpoint.q, keys.GRIP_SUFFIX: setpoint.grip}
+
+    @staticmethod
     def _mode_entries(mode: ControlModeType) -> dict[str, np.ndarray | int]:
         match mode:
             case PositionControl(stiffness=None):
@@ -101,6 +105,11 @@ class Serializers:
         if command.mode is not None:
             entries.update(Serializers._mode_entries(command.mode))
         return entries
+
+    @staticmethod
+    def command(value: Any) -> Any:
+        """Serialize the value of any command channel: a ``CommandType`` through ``robot_command``, else as is."""
+        return Serializers.robot_command(value) if isinstance(value, CommandType) else value
 
     @staticmethod
     def camera_images(data: pimm.shared_memory.NumpySMAdapter) -> np.ndarray:

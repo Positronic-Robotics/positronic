@@ -20,6 +20,7 @@ import pimm
 import positronic.cfg.embodiment as embodiment_cfg
 import positronic.cfg.hardware.roboarm as roboarm_cfg
 from pimm.tests.testing import MockClock, wire_call
+from pimm.time import EMITTED_WORLD
 from positronic import geom, keys, telemetry, wire
 from positronic.cfg.eval.real import yam as yam_eval
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
@@ -189,6 +190,7 @@ class Site(Enum):
     ARM_META_EMIT = ('arm_meta', '_emit')
     STATE_EMIT = ('state', '_emit')
     GRIP_EMIT = ('grip', '_emit')
+    SETPOINT_EMIT = ('setpoint', '_emit')
     COMMANDS_READ = ('commands', 'read')
     TARGET_GRIP_READ = ('target_grip', 'read')
     IDLE_PARK_READ = ('idle_park_on', 'read')
@@ -261,7 +263,13 @@ class Rig:
         }
         self.grips = RecordingEmitter()
         self.arm_metas = RecordingEmitter()
-        ports |= {'grip': self.grips, 'robot_meta': RecordingEmitter(), 'arm_meta': self.arm_metas}
+        self.setpoints = RecordingEmitter()
+        ports |= {
+            'grip': self.grips,
+            'robot_meta': RecordingEmitter(),
+            'arm_meta': self.arm_metas,
+            'setpoint': self.setpoints,
+        }
         if watch is not None:
             ports = {port: Watched(target, port, watch) for port, target in ports.items()}
         self.driver = driver or yam.Robot(
@@ -282,6 +290,7 @@ class Rig:
         self.driver.grip._bind(ports['grip'], clock=self.clock)
         self.driver.robot_meta._bind(ports['robot_meta'], clock=self.clock)
         self.driver.arm_meta._bind(ports['arm_meta'], clock=self.clock)
+        self.driver.setpoint._bind(ports['setpoint'], clock=self.clock)
         self.stop = StopFlag()
         self.loop = self.driver.run(self.stop, self.clock)
 
@@ -958,6 +967,27 @@ def test_a_streamed_target_one_tick_of_travel_away_reaches_the_chain_unchanged_a
     assert all(np.array_equal(asked, target) for asked in _asked(rig)[sent:])
 
 
+def test_the_setpoint_is_the_joints_and_the_grip_that_the_chain_received_last(rig):
+    rig.raise_arm()
+    rig.commands.push(command.CartesianPosition(YamKinematics().fk(np.array([0.2, 1.2, 0.9, 0.1, 0.3, 0.0]))))
+    rig.grip.push(0.6)
+    for _ in range(50):
+        rig.tick()
+        sent, setpoint = rig.vendor.targets[-1], _last(rig.setpoints)
+        np.testing.assert_array_equal(setpoint.q, sent[:6])
+        assert setpoint.grip == pytest.approx(1.0 - sent[6])  # the chain's 1 is open
+    assert not np.allclose(_last(rig.setpoints).q, RAISED, atol=0.05)
+    assert _last(rig.setpoints).grip == pytest.approx(0.6)
+
+
+def test_the_driver_sends_a_setpoint_with_each_state_it_publishes(rig):
+    rig.raise_arm()
+    rig.commands.push(command.JointPosition(RAISED + 0.3))
+    rig.tick(3)  # the move, and the idle park after it
+    assert len(rig.setpoints.emitted) == len(rig.states.emitted)
+    assert [t[EMITTED_WORLD] for t, _ in rig.setpoints.emitted] == [t[EMITTED_WORLD] for t, _ in rig.states.emitted]
+
+
 def test_a_far_streamed_target_is_approached_in_a_line_at_the_speed_cap(rig):
     rig.rest()
     sent = len(rig.vendor.targets)
@@ -1084,20 +1114,49 @@ def test_a_blocking_move_past_the_chain_limit_never_sends_a_target_past_it(world
     sent = len(rig.vendor.targets)
     answer = _sync_caller(world, rig)(command.JointPosition(folded))
     _until_answered(rig, answer)
-    with pytest.raises(DeviceFault):
-        answer.result()
+    assert answer.result() is MoveStatus.BOUNDED
     assert np.max(_asked(rig)[sent:, JOINT3]) <= I2RT_YAM_LIMITS[JOINT3, 1] - yam._Arm._CHAIN_LIMIT_MARGIN_RAD + 1e-12
 
 
-def test_a_blocking_move_past_the_joint_range_is_not_taken_for_an_object(world, rig):
+def test_a_blocking_move_past_the_joint_range_answers_once_the_arm_rests_at_the_limit(world, rig):
     rig.raise_arm()
     folded = RAISED.copy()
     folded[JOINT3] = 3.6
+    limit = I2RT_YAM_RANGES[JOINT3, 1]
+    answer = _sync_caller(world, rig)(command.JointPosition(folded))
+    at_limit = None  # when the joint first rests within tolerance of the limit
+    deadline = rig.clock.now() + 60.0
+    while not answer.done():
+        assert rig.clock.now() < deadline, 'the move was never answered'
+        rig.tick()
+        if at_limit is None and abs(rig.vendor._pos[JOINT3] - limit) < yam.MOVE_SETTLE.tolerance_rad:
+            at_limit = rig.clock.now()
+    assert answer.result() is MoveStatus.BOUNDED
+    assert at_limit is not None and rig.clock.now() - at_limit <= yam.MOVE_SETTLE.settle_timeout_s
+    assert _asked(rig)[-1][JOINT3] == pytest.approx(limit)
+    assert rig.states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
+@pytest.mark.parametrize('bad', [np.inf, -np.inf, np.nan])
+def test_a_blocking_move_to_a_joint_target_that_is_not_finite_is_refused_and_moves_nothing(world, rig, bad):
+    rig.raise_arm()
+    target = RAISED.copy()
+    target[JOINT3] = bad
+    sent = len(rig.vendor.targets)
+    answer = _sync_caller(world, rig)(command.JointPosition(target))
+    _until_answered(rig, answer)
+    with pytest.raises(ValueError, match='not a finite position'):
+        answer.result()
+    np.testing.assert_allclose(_asked(rig)[sent:], np.tile(RAISED, (len(rig.vendor.targets) - sent, 1)), atol=0.005)
+
+
+def test_a_blocking_move_inside_the_joint_range_answers_arrived(world, rig):
+    rig.raise_arm()
+    folded = RAISED.copy()
+    folded[JOINT3] = 3.0
     answer = _sync_caller(world, rig)(command.JointPosition(folded))
     _until_answered(rig, answer)
-    with pytest.raises(DeviceFault, match='rests') as answered:
-        answer.result()
-    assert 'something blocks it' not in str(answered.value)
+    assert answer.result() is MoveStatus.ARRIVED
 
 
 def test_the_park_holds_its_correction_past_the_joint_range(rig):
@@ -2446,6 +2505,23 @@ def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:
 def test_an_episode_records_the_compensation_that_each_chain_runs(chains, tmp_path, rig, signals, arm_meta):
     static = _record_an_episode(rig.instantiate(), tmp_path)
     assert {key: static[key] for key in arm_meta} == {key: dict.fromkeys(signals, v) for key, v in arm_meta.items()}
+
+
+@pytest.mark.parametrize(
+    'rig, sides',
+    [(embodiment_cfg.yam_bimanual_yambox.override(cameras={}), keys.BIMANUAL_ARMS), (embodiment_cfg.yam, keys.ONE_ARM)],
+    ids=['yambox', 'one-arm'],
+)
+def test_an_episode_records_the_setpoint_of_each_arm_at_the_rate_of_its_state(chains, tmp_path, rig, sides):
+    _record_an_episode(rig.instantiate(), tmp_path)
+    episode = LocalDataset(tmp_path)[0]
+    for side in sides:
+        joints = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.JOINTS_SUFFIX]
+        grip = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.GRIP_SUFFIX]
+        measured = episode[keys.arm_channel(keys.ROBOT_STATE, side) + keys.JOINTS_SUFFIX]
+        assert len(joints) == len(grip) == len(measured) > 1
+        np.testing.assert_allclose(joints[-1][0], RAISED)  # an idle episode holds the start pose
+        assert grip[-1][0] == OPEN
 
 
 def _all_at(chains: dict[str, yam._FakeYam], joints: np.ndarray) -> bool:
