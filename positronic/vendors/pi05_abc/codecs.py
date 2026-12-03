@@ -26,12 +26,15 @@ BIMANUAL_SIZE = (YAM_JOINTS + 1) * len(keys.BIMANUAL_ARMS)
 TASK = 'put the plastic bottles in the bin'
 BOTTLES_PROMPTS = {TASK: TASK}
 # The prompt of each task in ABC's real data, keyed by the task instruction that ABC's sim reports. The prompt is the
-# task folder name of the ABC-130k release, with underscores as spaces.
+# task folder name of the ABC-130k release, with underscores as spaces. Each task also takes its prompt as a key.
 ABC11_PROMPTS = {
     'put the plastic bottles in the bin': 'put the plastic bottles in the bin',
     'sweep away paper scraps from the table': 'sweep away the paper scraps from the table',
     'turn mug right side up': 'turn the mug right side up',
     'load plates into tabletop dish rack': 'load the plates into the dish rack',
+    'sweep away the paper scraps from the table': 'sweep away the paper scraps from the table',
+    'turn the mug right side up': 'turn the mug right side up',
+    'load the plates into the dish rack': 'load the plates into the dish rack',
     'unload the plates from the dish rack': 'unload the plates from the dish rack',
     'load the cups into the dish rack': 'load the cups into the dish rack',
     'put the screwdriver in the bin': 'put the screwdriver in the bin',
@@ -40,6 +43,14 @@ ABC11_PROMPTS = {
     'place the snacks into the paper bag': 'place the snacks into the paper bag',
     'take the snacks out of the paper bag': 'take the snacks out of the paper bag',
 }
+# Four more tasks, whose instruction is the task folder name.
+ABC15_PROMPTS = {
+    **ABC11_PROMPTS,
+    'unload the cups from the dish rack': 'unload the cups from the dish rack',
+    'set the dinner table for one person': 'set the dinner table for one person',
+    'turn the large container upside down': 'turn the large container upside down',
+    'unscrew the bottle caps': 'unscrew the bottle caps',
+}
 ABC4_PROMPTS = {
     instruction: ABC11_PROMPTS[instruction]
     for instruction in (
@@ -47,6 +58,9 @@ ABC4_PROMPTS = {
         'sweep away paper scraps from the table',
         'turn mug right side up',
         'load plates into tabletop dish rack',
+        'sweep away the paper scraps from the table',
+        'turn the mug right side up',
+        'load the plates into the dish rack',
     )
 }
 # The session metadata fields that name the crop box of each view, in fractions of the frame, and the prompt of each
