@@ -57,14 +57,16 @@ class Mix:
         return tuple(name for name, share in ((self.first, 1 - self.weight), (self.second, self.weight)) if share)
 
     def commands(self, steps: Mapping[str, Step]) -> dict[str, Any]:
-        """``mix`` of the commands of the two sources. A source with no share can have ended."""
+        """``mix`` of the commands of the two sources. A source with no share can have ended or paused."""
         first, second = (
             steps[name].commands if name in steps or name in self.uses else {} for name in (self.first, self.second)
         )
         return mix(first, second, self.weight)
 
 
-# Gets the step of each source that has not ended, by name. Returns the name of the source that drives, or a Mix.
+# Gets the step of each source that has not ended and does not pause, by name. Returns the name of the source that
+# drives, or a Mix. Either can name a source that pauses. The mapping is empty when each source that has not ended
+# pauses.
 PickRule = Callable[[Mapping[str, Step]], str | Mix]
 
 
@@ -98,7 +100,8 @@ class Selector(Policy):
 
     Each step records the source that drives, or ``MIX`` with the mix, the outputs of each source under its name, and
     the commands of each other source as its shadow (see ``control``). A source gets the names of the other helpers as
-    its helpers.
+    its helpers. The loop calls a source that states ``pause_while_not_driving`` only on a step where it has a share of
+    the rig's commands (see ``docs/needs.md``).
     """
 
     TYPE = 'selector'
@@ -164,28 +167,52 @@ class Selector(Policy):
         runtime.set_metadata(f'{control.CONTROL_END}.{name}', end.value)
         return end
 
+    def _call(
+        self,
+        runs: Mapping[str, Callable[[Obs], Step | PolicyEnd]],
+        names: list[str],
+        obs: Obs,
+        steps: dict[str, Step],
+        ended: dict[str, PolicyEnd],
+    ) -> tuple[str, PolicyEnd] | None:
+        """Call each source in ``names``. Return the name and the end of a helper that ends."""
+        for name in names:
+            result = runs[name](obs)
+            if isinstance(result, Step):
+                steps[name] = result
+            elif self._sources[name].role is Role.HELPER:
+                return name, result
+            else:
+                ended[name] = result
+        return None
+
+    def _after_ends(self, choice: str | Mix, ended: Mapping[str, PolicyEnd]) -> tuple[str | Mix, tuple[str, ...]]:
+        """``choice`` and its sources. After a driver ends, its end replaces a choice that uses a driver."""
+        uses = (choice,) if isinstance(choice, str) else choice.uses
+        if ended and any(self._sources[name].role is Role.DRIVER for name in uses):
+            first = next(iter(ended))
+            return first, (first,)
+        return choice, uses
+
     def run(self, runtime: Runtime) -> PolicyRun:
         with self._runs(runtime) as (runs, withheld):
             owner: str | None = None
             ended: dict[str, PolicyEnd] = {}
             order = sorted(self._sources, key=lambda name: self._sources[name].role is Role.DRIVER)
+            paused = {n for n, s in self._sources.items() if stated_needs(s.policy.meta()).pause_while_not_driving}
             obs = yield
             self._check_needs(frozenset(obs.keys()), withheld)
             while True:
                 steps: dict[str, Step] = {}
-                for name in [name for name in order if name not in ended]:
-                    result = runs[name](obs)
-                    if isinstance(result, Step):
-                        steps[name] = result
-                    elif self._sources[name].role is Role.HELPER:
-                        return self._end(runtime, name, result)
-                    else:
-                        ended[name] = result
-                choice = self._pick(steps) if steps else next(iter(ended))
-                uses = (choice,) if isinstance(choice, str) else choice.uses
-                if ended and any(self._sources[name].role is Role.DRIVER for name in uses):
-                    choice = next(iter(ended))
-                    uses = (choice,)
+                calls = [name for name in order if name not in ended and name not in paused]
+                if helper_end := self._call(runs, calls, obs, steps, ended):
+                    return self._end(runtime, *helper_end)
+                picked = self._pick(steps) if len(ended) < len(order) else next(iter(ended))
+                choice, uses = self._after_ends(picked, ended)
+                if waking := [name for name in order if name in uses and name in paused and name not in ended]:
+                    if helper_end := self._call(runs, waking, obs, steps, ended):
+                        return self._end(runtime, *helper_end)
+                    choice, uses = self._after_ends(choice, ended)
                 source = uses[0] if len(uses) == 1 else control.MIX
                 values = {} if isinstance(choice, str) else control.mix_values(uses, choice.weight)
                 for name, step in steps.items():
