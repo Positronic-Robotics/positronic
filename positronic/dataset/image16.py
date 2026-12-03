@@ -4,7 +4,7 @@ The file has the layout of a ``SimpleSignal`` file, with a binary value column t
 schema metadata has ``VALUE_ENCODING_KEY`` set to ``PNG16``, so a reader knows to decode the values.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import cv2
@@ -46,7 +46,7 @@ class Image16SignalWriter(SignalWriter[np.ndarray]):
         self._aborted = False
         self._thread: EncodeThread[tuple[np.ndarray, Time]] | None = None
         self._pngs: list[bytes] = []
-        self._stamps: list[Time] = []
+        self._timestamps: dict[str, list[int]] = {}
         self._writer: pq.ParquetWriter | None = None
 
     def append(self, data: np.ndarray, timestamps: Time) -> None:
@@ -76,21 +76,24 @@ class Image16SignalWriter(SignalWriter[np.ndarray]):
         if not encoded:
             raise ValueError(f'OpenCV cannot encode a uint16 image of shape {image.shape} as a PNG')
         self._pngs.append(png.tobytes())
-        self._stamps.append(timestamps)
+        if not self._timestamps:
+            self._timestamps = {name: [] for name in timestamps}
+        for name, coordinate in timestamps.items():
+            self._timestamps[name].append(coordinate)
         if len(self._pngs) >= self.chunk_size:
             self._write_pending()
 
     @staticmethod
-    def _table(stamps: Sequence[Time], pngs: Sequence[bytes]) -> pa.Table:
-        columns = {name: [stamp[name] for stamp in stamps] for name in (stamps[0] if stamps else ())}
-        table = timestamp_table(columns).append_column(VALUE_COLUMN, pa.array(pngs, pa.binary()))
+    def _table(timestamps: Mapping[str, Sequence[int]], pngs: Sequence[bytes]) -> pa.Table:
+        table = timestamp_table(timestamps).append_column(VALUE_COLUMN, pa.array(pngs, pa.binary()))
         return table.replace_schema_metadata({**table.schema.metadata, VALUE_ENCODING_KEY: PNG16})
 
     def _write_pending(self) -> None:
-        pngs, stamps, self._pngs, self._stamps = self._pngs, self._stamps, [], []
+        pngs, timestamps = self._pngs, self._timestamps
         if not pngs:
             return
-        table = self._table(stamps, pngs)
+        self._pngs, self._timestamps = [], {name: [] for name in timestamps}
+        table = self._table(timestamps, pngs)
         if self._writer is None:
             self._writer = pq.ParquetWriter(self.filepath, table.schema, **parquet_write_options(table.schema))
         self._writer.write_table(table)
@@ -113,7 +116,7 @@ class Image16SignalWriter(SignalWriter[np.ndarray]):
         if error is not None:
             raise RuntimeError(f'Writing {self.filepath} failed') from error
         if self._writer is None:
-            table = self._table([], [])
+            table = self._table(self._timestamps, [])
             pq.write_table(table, self.filepath, **parquet_write_options(table.schema))
 
     def abort(self) -> None:

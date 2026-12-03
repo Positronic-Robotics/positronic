@@ -567,6 +567,16 @@ class TestEpisodeImage16Integration:
         assert [int(value[0, 0]) for value in signal.values()] == [0, 1, 2, 3, 4]
         np.testing.assert_array_equal(signal.time[Time(**{RECORDED_TIME: 3})][0], np.full((2, 3), 3, np.uint16))
 
+    def test_a_png_signal_takes_timestamps_that_list_the_timelines_in_another_order(self, tmp_path):
+        path = tmp_path / 'depth.parquet'
+        with Image16SignalWriter(path, chunk_size=1) as w:
+            w.append(np.full((2, 3), 1, np.uint16), Time(world=1, wall=10))
+            w.append(np.full((2, 3), 2, np.uint16), Time(wall=20, world=2))
+
+        signal = Image16Signal(path)
+        assert [int(value[0, 0]) for value in signal.values()] == [1, 2]
+        assert [time for _, time in signal] == [Time(world=1, wall=10), Time(world=2, wall=20)]
+
     def test_each_image_encodes_off_the_caller_thread_and_the_caller_can_reuse_its_buffer(self, tmp_path, monkeypatch):
         threads = []
         encode = image16.cv2.imencode
