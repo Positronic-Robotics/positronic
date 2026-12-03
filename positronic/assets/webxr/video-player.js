@@ -13,14 +13,14 @@ const PANEL_DISTANCE_M = 2;
 const PANEL_WIDTH_DEG = 50;
 
 // The width and the height in meters of the plane for a video of `aspect` (width over height)
-export function panelSize(aspect) {
+function panelSize(aspect) {
     const width = 2 * PANEL_DISTANCE_M * Math.tan(PANEL_WIDTH_DEG * Math.PI / 360);
     return { width, height: width / aspect };
 }
 
 // The place of the plane in front of `head` (an `XRRigidTransform`, or its `position` and `orientation`): upright, at
 // the height of the head, along the horizontal direction of the head, and turned to the head
-export function panelInFront(head) {
+function panelInFront(head) {
     const { x, y, z, w } = head.orientation;
     // The third and the first column of the rotation matrix. The view looks along minus the third column
     const back = { x: 2 * (x * z + w * y), z: 1 - 2 * (x * x + y * y) };
