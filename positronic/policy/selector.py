@@ -96,7 +96,8 @@ class Selector(Policy):
     """Run each source on each observation and give the rig the commands that ``pick`` names.
 
     Each step records the source that drives, or ``MIX`` with the mix, the outputs of each source under its name, and
-    the commands of each other source as its shadow (see ``control``).
+    the commands of each other source as its shadow (see ``control``). Each source observes
+    ``control.CONTROL_LAST_SOURCE``.
     """
 
     TYPE = 'selector'
@@ -149,9 +150,10 @@ class Selector(Policy):
             order = sorted(self._sources, key=lambda name: self._sources[name].role is Role.DRIVER)
             obs = yield
             while True:
+                seen = obs if owner is None else OverlayMapping(obs, add={control.CONTROL_LAST_SOURCE: owner})
                 steps: dict[str, Step] = {}
                 for name in [name for name in order if name not in ended]:
-                    result = runs[name](obs)
+                    result = runs[name](seen)
                     if isinstance(result, Step):
                         steps[name] = result
                     elif self._sources[name].role is Role.HELPER:

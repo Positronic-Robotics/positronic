@@ -11,6 +11,7 @@ from positronic.policy.executor import Executor
 from positronic.policy.selector import Mix, Role, Selector, Source
 
 SOURCE = control.CONTROL_SOURCE
+LAST = control.CONTROL_LAST_SOURCE
 
 
 class Script(Policy):
@@ -194,3 +195,48 @@ def test_a_mix_that_gives_an_ended_driver_no_share_gives_the_rig_the_other_sourc
         assert run.send({}) == Step(
             {'joint': 3}, 10, {SOURCE: 'person', control.CONTROL_USES: '["person"]', control.CONTROL_WEIGHT: 1.0}
         )
+
+
+class Watch(Policy):
+    """Give ``steps``, one for each observation, and keep each observation."""
+
+    def __init__(self, *steps):
+        self.steps, self.seen = steps, []
+
+    def run(self, runtime):
+        obs = yield
+        for step in self.steps:
+            self.seen.append(dict(obs))
+            obs = yield step
+        return PolicyEnd.COMPLETE
+
+
+def test_each_source_observes_the_source_that_drove_the_last_step_and_nothing_on_the_first_step(runtime):
+    model = Watch(*(Step({'joint': i}, 10) for i in range(4)))
+    program = Watch(*(Step({'joint': -i}, 10) for i in range(4)))
+    person = Watch(Step({}, 10), Step({'grip': 1}, 10), Step({}, 10), Step({}, 10))
+    selector = Selector(
+        Source('model', Role.DRIVER, model),
+        Source('program', Role.DRIVER, program),
+        Source('person', Role.HELPER, person),
+        pick=person_on_commands,
+    )
+    with closing(runtime.start(selector)) as run:
+        commands = [dict(run.send({'q': i}).commands) for i in range(4)]
+    assert commands == [{'joint': 0}, {'grip': 1}, {'joint': 2}, {'joint': 3}]
+    seen = [{'q': 0}, {'q': 1, LAST: 'model'}, {'q': 2, LAST: 'person'}, {'q': 3, LAST: 'model'}]
+    assert model.seen == program.seen == person.seen == seen
+
+
+def test_each_source_observes_mix_after_a_mixed_step(runtime):
+    model = Watch(Step({'joint': 1}, 10), Step({'joint': 1}, 10))
+    person = Watch(Step({'joint': 3}, 10), Step({'joint': 3}, 10))
+    selector = Selector(
+        Source('model', Role.DRIVER, model),
+        Source('person', Role.HELPER, person),
+        pick=lambda steps: Mix('model', 'person', 0.5),
+    )
+    with closing(runtime.start(selector)) as run:
+        run.send({})
+        run.send({})
+    assert model.seen == person.seen == [{}, {LAST: control.MIX}]

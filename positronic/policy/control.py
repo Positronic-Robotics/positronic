@@ -2,7 +2,7 @@
 
 A selector picks one of its named sources at each step, or a mix of two. It records the name, or ``MIX``, as
 ``CONTROL_SOURCE``, the outputs of each source under its name, and the commands of a source that did not drive under
-``SHADOW``.
+``SHADOW``. Each source observes the ``CONTROL_SOURCE`` of the last step as ``CONTROL_LAST_SOURCE``.
 """
 
 import json
@@ -23,6 +23,8 @@ CONTROL_USES = f'{CONTROL}.uses'
 CONTROL_WEIGHT = f'{CONTROL}.weight'
 # The runtime metadata f'{CONTROL_END}.{source}' holds the ``PolicyEnd`` of the source that ended the run.
 CONTROL_END = f'{CONTROL}.end'
+# The observation key that holds the CONTROL_SOURCE of the last step. It is absent on the first step.
+CONTROL_LAST_SOURCE = f'{CONTROL}.last_source'
 SHADOW = 'shadow'
 
 
