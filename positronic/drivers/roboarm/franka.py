@@ -1163,6 +1163,7 @@ class Robot(pimm.ControlSystem):
             sk.arm_table('fr3'),
             sk.gripper_table('robotiq_2f85'),
             base_pose=base_pose,
+            gripper_self_pairs=True,
         )
         box = sk.Box(
             sides=[sk.Side(name=name, kind=side.kind, n=side.n, d=side.d) for name, side in guard.sides.items()],

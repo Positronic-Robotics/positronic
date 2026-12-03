@@ -23,7 +23,8 @@ class Guard:
 
     A finger pad may go below a ``surface`` side named ``desk`` by ``finger_bend_travel``, m. Every other part keeps
     ``margin``, m, inside every side. ``base_pose`` is the arm base in the rig frame. With ``clip_self_collision``,
-    the guard stops each joint move before two arm links come too close. A guard with no side sets no box.
+    the guard stops each joint move before two arm links, or the gripper and an arm link, come too close. A guard
+    with no side sets no box.
     """
 
     sides: Mapping[str, Side]

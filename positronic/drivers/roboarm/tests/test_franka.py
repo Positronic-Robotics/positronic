@@ -3531,6 +3531,15 @@ def test_a_guard_with_no_side_gives_the_arm_no_box(monkeypatch):
     assert built.kwargs['arm_model'] is not None
 
 
+def test_the_guard_model_keeps_the_gripper_clear_of_each_arm_link_two_joints_from_the_flange(monkeypatch):
+    pytest.importorskip('shared_kinematics')
+
+    model = _built_arm(monkeypatch, guard=Guard(sides={})).kwargs['arm_model']
+
+    gripper_pairs = [pair.name for pair in model.self_collision.pairs if pair.gripper]
+    assert gripper_pairs == [f'link{link}-gripper' for link in range(6)]
+
+
 def _distance_to_segment(point: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
     along = np.clip(np.dot(point - a, b - a) / np.dot(b - a, b - a), 0.0, 1.0)
     return float(np.linalg.norm(point - (a + along * (b - a))))
