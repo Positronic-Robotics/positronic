@@ -301,10 +301,10 @@ def test_each_session_opens_its_own_client_and_closes_it_when_the_session_ends_f
     assert all(client['closed'] for client in clients)
 
 
+@pytest.mark.extra('llm-anthropic')
 def test_each_session_draws_a_key_from_the_pool_and_records_only_its_fingerprint(
     model, make_model, monkeypatch, tmp_path
 ):
-    pytest.importorskip('anthropic')
     pool = ['test-secret-first-org', 'test-secret-second-org']
     draws = iter([1, 0])
     monkeypatch.setattr(secrets, 'choice', lambda keys: keys[next(draws)])

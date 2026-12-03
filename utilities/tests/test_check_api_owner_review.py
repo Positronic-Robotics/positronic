@@ -366,6 +366,14 @@ def test_an_owner_approval_of_an_earlier_commit_with_the_same_diff_counts():
     )
 
 
+@pytest.mark.parametrize(
+    'commit_id, diff_id', [(None, SAME_DIFFS), (OLD_SHA, {HEAD_SHA: 'one diff', OLD_SHA: None}.__getitem__)]
+)
+def test_an_owner_approval_of_a_commit_with_no_diff_holds_for_no_head(commit_id, diff_id):
+    reviews = [review('Owner', ReviewState.APPROVED, commit_id)]
+    assert gate.owner_approval(reviews, OWNERS, 'someone', HEAD_SHA, diff_id) is None
+
+
 def test_an_approval_from_a_login_outside_the_owners_does_not_count():
     reviews = [review('someone', ReviewState.APPROVED, OLD_SHA)]
     assert gate.owner_approval(reviews, OWNERS, 'author', HEAD_SHA, SAME_DIFFS) is None
@@ -452,6 +460,14 @@ def test_main_reads_both_revisions_from_git_and_writes_the_comment(repo, run_che
     status, text = run_check(head, approved=head)
     assert status == 0
     assert f'vertix approved {head[:7]}.' in text
+
+
+@pytest.mark.parametrize('approved', [None, 'c' * 40])
+def test_an_approval_of_a_commit_that_the_repository_lacks_holds_for_no_head(repo, run_check, approved):
+    head = git(repo, 'rev-parse', 'topic').strip()
+    status, text = run_check(head, approved=approved)
+    assert status == 1
+    assert f'Waiting for an API owner to approve {head[:7]}' in text
 
 
 def rebase_topic(repo: Path, edit=None) -> tuple[str, str]:
