@@ -1,4 +1,4 @@
-"""Stand-ins for the vendor packages that the drivers import, for a sync without the extra that carries them.
+"""Stand-ins for the vendor packages that the drivers and the GUI import, for a sync that leaves a package out.
 
 The Python-side logic of a driver needs no vendor behaviour, so a stub binds only the names that the driver binds at
 import. A test that needs a vendor to compute something replaces the class that wraps it.
@@ -17,6 +17,7 @@ RCTLSTD = 'rctlstd'
 PYMODBUS = 'pymodbus'
 PYZED = 'pyzed'
 LINUXPY = 'linuxpy'
+DEARPYGUI = 'dearpygui'
 
 
 def _module(name: str, **names) -> types.ModuleType:
@@ -140,6 +141,12 @@ def _linuxpy() -> list[types.ModuleType]:
     return [_module(LINUXPY, video=video), video, device]
 
 
+def _dearpygui() -> list[types.ModuleType]:
+    """``dearpygui.dearpygui``, which an aarch64 sync leaves out. The GUI reaches into it only outside ``__init__``."""
+    dpg = _module(f'{DEARPYGUI}.dearpygui')
+    return [_module(DEARPYGUI, dearpygui=dpg), dpg]
+
+
 _STUBS: dict[str, Callable[[], list[types.ModuleType]]] = {
     FRANKA: _franka,
     I2RT: _i2rt,
@@ -147,6 +154,7 @@ _STUBS: dict[str, Callable[[], list[types.ModuleType]]] = {
     PYMODBUS: _pymodbus,
     PYZED: _pyzed,
     LINUXPY: _linuxpy,
+    DEARPYGUI: _dearpygui,
 }
 # Each driver reaches into these only inside the functions that use them, so an empty module carries the import
 _EMPTY = ('scservo_sdk', 'placo', 'pyaudio', 'depthai')
