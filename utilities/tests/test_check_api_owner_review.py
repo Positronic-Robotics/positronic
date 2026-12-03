@@ -6,12 +6,14 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 from utilities import check_api_owner_review as gate
 from utilities.check_api_owner_review import ReviewState
 
 HEAD_SHA = 'b' * 40
 OLD_SHA = 'a' * 40
+WORKFLOWS = gate.REPO_ROOT / '.github' / 'workflows'
 
 BASE_SOURCES = {
     'pkg/__init__.py': b'',
@@ -322,6 +324,20 @@ def test_each_class_in_the_config_exists_in_this_repository():
     assert [ref for ref in every_dataclass if not gate.dataclass_names(index, ref.module)] == []
     named = [key for key in config.guarded_classes + config.new_subclasses_of if key not in every_dataclass]
     assert [key for key in named if index.find(key) is None] == []
+
+
+def test_each_workflow_of_the_check_is_a_guarded_path():
+    config = gate.Config.load(gate.CONFIG_PATH)
+    workflows = [path.relative_to(gate.REPO_ROOT).as_posix() for path in WORKFLOWS.glob('api-owner-review*.yaml')]
+    assert workflows
+    assert [path for path in workflows if not config.is_guarded(path)] == []
+
+
+def test_only_the_end_of_the_trigger_workflow_starts_the_check():
+    trigger = yaml.safe_load((WORKFLOWS / 'api-owner-review-trigger.yaml').read_text())
+    check = yaml.safe_load((WORKFLOWS / 'api-owner-review.yaml').read_text())
+    # PyYAML reads the key `on` as `True`.
+    assert check[True] == {'workflow_run': {'workflows': [trigger['name']], 'types': ['completed']}}
 
 
 def review(login, state, commit_id=HEAD_SHA):
