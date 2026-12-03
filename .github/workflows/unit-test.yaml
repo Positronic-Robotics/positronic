@@ -33,10 +33,6 @@ jobs:
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           filters: |
-            shared: &shared
-              - '**/pyproject.toml'
-              - uv.lock
-              - .github/workflows/unit-test.yaml
             code:
               # In the default `some` mode, this pattern matches each file that is not Markdown.
               - '!**/*.md'
@@ -47,14 +43,16 @@ jobs:
               - client/**
               - docs/submit-a-policy-image.md
               - positronic/cli/examples/**
-            dependencies:
-              - *shared
+            dependencies: &dependencies
+              - '**/pyproject.toml'
+              - uv.lock
+              - .github/workflows/unit-test.yaml
             evals:
-              - *shared
+              - *dependencies
               - evals/**
               - vocabulary/**
             model-server:
-              - *shared
+              - *dependencies
               - wire/**
               - model_server/**
               - positronic/vendors/gr00t/**
