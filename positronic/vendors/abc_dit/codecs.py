@@ -86,7 +86,8 @@ class AbcObservationCodec(Codec):
     channels-first ``uint8`` RGB image under its ABC camera name. A view with no box goes whole. The state is 14-D:
     per arm, 6 joints then the grip, left arm first. ``FlipGrip`` turns the grip into the gripper width that ABC
     reads. ``prompts`` maps a task instruction to the prompt that the checkpoint trained under, after
-    ``prompt_prefix``, and an instruction it does not hold is refused. With
+    ``prompt_prefix``, and an instruction it does not hold is refused. ``task_aliases`` maps another wording of an
+    instruction to its key in ``prompts``. With
     ``action_prefix``, each request also carries ABC's prefix length and the number of actions the client plays.
     """
 
@@ -99,8 +100,10 @@ class AbcObservationCodec(Codec):
         left_camera: str = keys.WRIST_LEFT_IMAGE,
         right_camera: str = keys.WRIST_RIGHT_IMAGE,
         action_prefix: ActionPrefix | None = None,
+        task_aliases: dict[str, str] | None = None,
     ):
         self._prompt_prefix = prompt_prefix
+        self._task_aliases = dict(task_aliases or {})
         self._action_prefix = action_prefix
         self._prompts = {task: prompt_prefix + prompt for task, prompt in prompts.items()}
         self._cameras = {
@@ -122,7 +125,7 @@ class AbcObservationCodec(Codec):
 
     def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
         task = inputs.get(keys.TASK, '')
-        task = SIM_INSTRUCTIONS.get(task, task)
+        task = self._task_aliases.get(task, task)
         if task not in self._prompts:
             raise ValueError(f'The checkpoint has no prompt for the task {task!r}; it knows {sorted(self._prompts)}')
         request = {
@@ -150,7 +153,7 @@ class AbcObservationCodec(Codec):
 
 
 # The instruction that ABC's sim reports for a task, keyed by the wording of the task in ABC's real data, where the
-# two differ. The codec looks up a prompt by the sim instruction, so both prompt sets take either wording.
+# two differ.
 SIM_INSTRUCTIONS = {
     'sweep away the paper scraps from the table': 'sweep away paper scraps from the table',
     'turn the mug right side up': 'turn mug right side up',
@@ -220,7 +223,12 @@ CROPS = {Crop.NONE: {}, Crop.YAMBOX: YAMBOX_CROPS, Crop.YAMBOX_WIDE_TOP: YAMBOX_
 
 
 @cfn.config(
-    training_fps=FPS, prompts=MULTITASK_200K_PROMPTS, prompt_prefix=SIM_PROMPT_PREFIX, crops=None, action_prefix=None
+    training_fps=FPS,
+    prompts=MULTITASK_200K_PROMPTS,
+    prompt_prefix=SIM_PROMPT_PREFIX,
+    crops=None,
+    action_prefix=None,
+    task_aliases=SIM_INSTRUCTIONS,
 )
 def multitask_200k(
     training_fps: float,
@@ -228,10 +236,17 @@ def multitask_200k(
     prompt_prefix: str,
     crops: dict[str, CropBox] | None,
     action_prefix: ActionPrefix | None,
+    task_aliases: dict[str, str],
 ):
     """The codec of the multi-task checkpoint, with each arm's grip in the gripper width (1 = open) that ABC speaks.
-    ``prompts``, ``prompt_prefix``, ``crops`` and ``action_prefix`` go to ``AbcObservationCodec``."""
-    obs = AbcObservationCodec(prompts=prompts, prompt_prefix=prompt_prefix, crops=crops, action_prefix=action_prefix)
+    ``prompts``, ``prompt_prefix``, ``crops``, ``action_prefix`` and ``task_aliases`` go to ``AbcObservationCodec``."""
+    obs = AbcObservationCodec(
+        prompts=prompts,
+        prompt_prefix=prompt_prefix,
+        crops=crops,
+        action_prefix=action_prefix,
+        task_aliases=task_aliases,
+    )
     pair = codecs.compose(
         obs=obs, action=codecs.joint_actions_for_arms(keys.BIMANUAL_ARMS, YAM_JOINTS), training_fps=training_fps
     )

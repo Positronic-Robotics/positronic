@@ -97,6 +97,12 @@ def test_the_sim_prompts_take_the_wording_of_abcs_real_data_for_a_sim_task(task,
     assert _encode(_obs(**{keys.TASK: task}))[abc_dit.PROMPT] == prompt
 
 
+def test_a_codec_without_task_aliases_looks_up_the_instruction_as_it_comes():
+    codec = codecs.AbcObservationCodec({'turn the mug right side up': 'p'})
+
+    assert codec.encode(_obs(**{keys.TASK: 'turn the mug right side up'}))[abc_dit.PROMPT] == 'p'
+
+
 @pytest.mark.parametrize(
     ('task', 'prompt'),
     [
