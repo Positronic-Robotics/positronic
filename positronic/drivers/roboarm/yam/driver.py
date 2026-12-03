@@ -44,8 +44,9 @@ from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from .grasp import Grasp, GraspTuning, capped_target
 from .kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS, YamKinematics
+from .obstacles import NO_OBSTACLES, Obstacles, bounded_step, box_distances, distances
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
-from .stream import DEFAULT_STREAM, StreamTuning, bounded_step, box_distances, distances
+from .stream import DEFAULT_STREAM, StreamTuning
 
 logger = logging.getLogger(__name__)
 
@@ -380,7 +381,7 @@ def _cross(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 class _Gaps:
-    """The gaps of the points of the arm to the obstacles of ``stream`` at joints ``q``, in the world frame. With
+    """The gaps of the points of the arm to ``obstacles`` at joints ``q``, in the world frame. With
     ``measured`` joints, each gap is the smaller of the gaps at ``q`` and at ``measured``, with the normal of that pose.
     A point stands for the mesh near it, so its gap is its distance less its cover and its clearance.
 
@@ -395,7 +396,7 @@ class _Gaps:
     def __init__(
         self,
         kin: YamKinematics,
-        stream: StreamTuning,
+        obstacles: Obstacles,
         base: geom.Transform3D,
         q: np.ndarray,
         measured: np.ndarray | None = None,
@@ -404,12 +405,12 @@ class _Gaps:
         rotation, shift = matrix[:3, :3], matrix[:3, 3]
         self._kin, self._rotation = kin, rotation
         self._qs = [q] if measured is None else [q, measured]
-        self._shapes, self._boxes = kin.clear_shapes, stream.obstacles
+        self._shapes, self._boxes = kin.clear_shapes, obstacles.boxes
         frames = [kin.clear_bodies(q)] if measured is None else [kin.clear_bodies(q), kin.clear_bodies(measured)]
         self._poses = [(rotation @ f.rotations, f.origins @ rotation.T + shift) for f in frames]
         self._radii = np.array([s.radius_m for s in self._shapes])
         self._clearance = np.array([
-            stream.fingertip_clearance_m if s.fingertip else stream.link_clearance_m for s in self._shapes
+            obstacles.fingertip_clearance_m if s.fingertip else obstacles.link_clearance_m for s in self._shapes
         ])
         self._lower = np.array([box.lower for box in self._boxes])
         self._upper = np.array([box.upper for box in self._boxes])
@@ -611,6 +612,7 @@ class _Arm(DriverRun[command.CommandType]):
         take_gripper_force_cap: Callable[[], float | None],
         grasp_tuning: GraspTuning | None,
         stream: StreamTuning,
+        obstacles: Obstacles,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_CONTROL_HZ)
         self.vendor = vendor
@@ -629,6 +631,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._sent_at = 0.0
         self._sent_speed = np.zeros(len(YAM_JOINT_NAMES))  # rad/s of the last capped step, zero after any other send
         self._stream = stream
+        self._obstacles = obstacles
         self._follow: _Follow | None = None  # None while no stream of world poses runs
         self._warned_at = -np.inf  # when a target out of reach was last logged
         self.meta_out = meta_out
@@ -730,10 +733,10 @@ class _Arm(DriverRun[command.CommandType]):
         """Command the joints and the grip; the vendor takes the grip as open width.
 
         ``receipt`` is of the command that the joints serve; it is applied once the chain takes them. The step from
-        the joints sent keeps the arm clear of the obstacles of the stream, at the joints sent and at the joints read.
+        the joints sent keeps the arm clear of the obstacles, at the joints sent and at the joints read.
         """
         sent = self._sent_joints
-        if self._stream.obstacles and sent is not None:
+        if self._obstacles.boxes and sent is not None:
             joints = sent + self._kept_clear(sent, np.asarray(joints, dtype=np.float64) - sent)
         self._send(joints, aperture.flip_grip(grip))
         if receipt is not None:
@@ -745,8 +748,8 @@ class _Arm(DriverRun[command.CommandType]):
         ``step`` turns its farthest one, and it leaves the joint range only as far as ``step`` does."""
         if self._measured_joints is None:
             raise RuntimeError('the arm keeps clear of the obstacles at the joints it reads; read them first')
-        rate = self._stream.approach_rate_per_s / _CONTROL_HZ
-        gaps = _Gaps(self._kin, self._stream, self._base_pose, sent, self._measured_joints)
+        rate = self._obstacles.approach_rate_per_s / _CONTROL_HZ
+        gaps = _Gaps(self._kin, self._obstacles, self._base_pose, sent, self._measured_joints)
         # A step whose least approach of a body to an obstacle is no less than this keeps each pair of the two
         keeps = _Gaps.ROUNDING_M - rate * np.maximum(gaps.least, 0.0)
 
@@ -809,7 +812,7 @@ class _Arm(DriverRun[command.CommandType]):
         if not len(near):
             return pairs, near, np.empty(0)
         measured = cast(np.ndarray, self._measured_joints)
-        after = _Gaps(self._kin, self._stream, self._base_pose, sent + step, measured + step)
+        after = _Gaps(self._kin, self._obstacles, self._base_pose, sent + step, measured + step)
         gap = after.gaps_of(_Pairs(*(field[near] for field in pairs)))
         deeper = gap < np.minimum(pairs.gap[near], 0.0) - _Gaps.ROUNDING_M
         return pairs, near[deeper], linear[near[deeper]] - gap[deeper]
@@ -820,9 +823,9 @@ class _Arm(DriverRun[command.CommandType]):
 
     def _blocked(self, q: np.ndarray) -> bool:
         """Whether the arm at joints ``q`` is inside the clearance of an obstacle."""
-        if not self._stream.obstacles:
+        if not self._obstacles.boxes:
             return False
-        gaps = _Gaps(self._kin, self._stream, self._base_pose, q)
+        gaps = _Gaps(self._kin, self._obstacles, self._base_pose, q)
         near = np.argwhere(gaps.least < -self._BLOCKED_M + _Gaps.ROUNDING_M)
         # The pair of the least lower limit first: it is the most likely to hold a point inside the clearance
         for key in near[np.argsort(gaps.least[near[:, 0], near[:, 1]])]:
@@ -1633,6 +1636,7 @@ class Robot(pimm.ControlSystem):
         grasp_tuning: GraspTuning | None = None,
         gripper_force_cap_n: float | None = None,
         stream: StreamTuning = DEFAULT_STREAM,
+        obstacles: Obstacles = NO_OBSTACLES,
         connect: Callable = _connect,
     ) -> None:
         """
@@ -1653,6 +1657,7 @@ class Robot(pimm.ControlSystem):
             no force cap, but a ``grasp_tuning`` still caps the launch at its ``touch_effort_nm``. i2rt's own limiter
             still holds a stalled gripper with its force limit, which the arm meta names. i2rt's sim chain runs no cap.
         :param stream: How a streamed target moves this arm.
+        :param obstacles: The fixed obstacles that each command to the chain keeps the arm clear of, in any move.
         :param connect: ``(channel, sim, compensation) -> i2rt Robot`` factory; the fake-mode smoke
             injects ``_FakeYam``.
         """
@@ -1677,6 +1682,7 @@ class Robot(pimm.ControlSystem):
         self._compensation = compensation
         self._connect = connect
         self._stream = stream
+        self._obstacles = obstacles
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, None](self)
@@ -1792,6 +1798,7 @@ class Robot(pimm.ControlSystem):
                 self._take_gripper_force_cap,
                 self._grasp_tuning,
                 self._stream,
+                self._obstacles,
             )
             # rules-allow: swallowed-error — a chain fault comes back, and any other is raised again, after the shutdown
             try:

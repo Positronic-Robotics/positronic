@@ -1,13 +1,15 @@
 # YAM: the stream and the obstacles
 
-`StreamTuning` (`stream.py`) sets how a streamed target moves a YAM arm, and the fixed obstacles that the arm keeps
-clear of. The configs are in `positronic/cfg/hardware/roboarm/__init__.py`:
+`StreamTuning` (`stream.py`) sets how a streamed target moves a YAM arm. `Obstacles` (`obstacles.py`) sets the fixed
+obstacles that each move of the arm keeps clear of. The driver takes each as a parameter of its own: `stream` and
+`obstacles`. The configs are in `positronic/cfg/hardware/roboarm/__init__.py`:
 
-- `yam_stream` has the defaults and no obstacles. Each YAM embodiment except the yambox station uses it.
-- `yambox_stream` is the stream of `yam_bimanual_yambox`. It sets the acceleration cap and the obstacles of the
-  station.
+- `yam_stream` has the stream defaults, and `yam_obstacles` has no obstacles. Each YAM embodiment except the yambox
+  station uses them.
+- `yambox_stream` sets the acceleration cap of `yam_bimanual_yambox`, and `yambox_obstacles` sets the obstacles of the
+  station: the plate, the table, the walls, the camera stand, the floor and the stand under the plate.
 
-## Settings
+## Stream settings
 
 | Setting | Default | What it does |
 | --- | --- | --- |
@@ -15,7 +17,12 @@ clear of. The configs are in `positronic/cfg/hardware/roboarm/__init__.py`:
 | `turn_speed_rad_s` | 1.5 | The joint speed of a turn to another posture. |
 | `turn_after_s` | 0.3 | How long a followed target must miss before the arm checks for another posture. |
 | `travel_cost_m_per_rad` | 0.02 | The cost of joint travel when the arm chooses a posture. A 300° turn costs as much as a miss of 10 cm. A higher value turns less often. |
-| `obstacles` | none | Boxes in the world frame of the embodiment. |
+
+## Obstacle settings
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `boxes` | none | Boxes in the world frame of the embodiment. |
 | `fingertip_clearance_m` | 0.0 | The least gap between a fingertip and an obstacle. A negative value lets the fingertips press into the table. |
 | `link_clearance_m` | 0.01 | The least gap between any other part of the arm and an obstacle. |
 | `approach_rate_per_s` | 2.0 | A point of the arm moves toward an obstacle no faster than this times its gap, to first order in the step: 0.2 m/s at 10 cm. It stops at the gap of zero, checked at the joints each step reaches. Along the obstacle it moves freely. |
@@ -47,10 +54,10 @@ The arms face +x.
    yambox_wall_back = box.override(lower=[-0.65, -0.955, 0.0], upper=[-0.5, 0.985, 2.5])
    ```
 
-3. Add it to the `obstacles` list of `yambox_stream`.
+3. Add it to the `boxes` list of `yambox_obstacles`.
 
 To change a setting or a wall for one run, override it under the path of the embodiment on the command line. For
 the yambox eval, where the embodiment is `--eval.embodiment=@positronic.cfg.embodiment.yam_bimanual_yambox`:
 
-- `--eval.embodiment.stream.link_clearance_m=0.02` sets a setting.
-- `--eval.embodiment.stream.obstacles.2.upper=[1.62,-0.805,1.0]` moves the top of the right wall, the third obstacle.
+- `--eval.embodiment.obstacles.link_clearance_m=0.02` sets a setting.
+- `--eval.embodiment.obstacles.boxes.2.upper=[1.62,-0.805,1.0]` moves the top of the right wall, the third obstacle.

@@ -11,8 +11,9 @@ from positronic.drivers.roboarm.models import DROID_EE_FRAME
 if TYPE_CHECKING:
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
+    from positronic.drivers.roboarm.yam.obstacles import Box, Obstacles
     from positronic.drivers.roboarm.yam.settle import SettleTuning
-    from positronic.drivers.roboarm.yam.stream import Box, StreamTuning
+    from positronic.drivers.roboarm.yam.stream import StreamTuning
 
 # The pose each arm is drawn around at the start of a trial. Where a driver parks is its own and lives with it.
 FRANKA_NOMINAL_JOINTS = [0.0, -0.31, 0.0, -1.65, 0.0, 1.522, 0.0]
@@ -158,19 +159,27 @@ def yam_friction_fade(zero_below_rad_s: float, full_from_rad_s: float) -> 'Frict
 @cfn.config()
 def box(lower: list[float], upper: list[float]) -> 'Box':
     """An axis-aligned box in the world frame, from its lower and its upper corner in meters."""
-    from positronic.drivers.roboarm.yam.stream import Box
+    from positronic.drivers.roboarm.yam.obstacles import Box
 
     (lx, ly, lz), (ux, uy, uz) = lower, upper
     return Box((lx, ly, lz), (ux, uy, uz))
 
 
-@cfn.config(obstacles=[])
-def yam_stream(obstacles: list['Box'], **fields: float | None) -> 'StreamTuning':
-    """How a streamed target moves a YAM arm, and the obstacles in the world frame that the arm keeps clear of. See
-    ``positronic/drivers/roboarm/yam/README.md``."""
+@cfn.config()
+def yam_stream(**fields: float | None) -> 'StreamTuning':
+    """How a streamed target moves a YAM arm. See ``positronic/drivers/roboarm/yam/README.md``."""
     from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM
 
-    return dataclasses.replace(DEFAULT_STREAM, obstacles=tuple(obstacles), **fields)
+    return dataclasses.replace(DEFAULT_STREAM, **fields)
+
+
+@cfn.config(boxes=[])
+def yam_obstacles(boxes: list['Box'], **fields: float) -> 'Obstacles':
+    """The obstacles in the world frame that each move of a YAM arm keeps clear of, and how near the arm comes to them.
+    See ``positronic/drivers/roboarm/yam/README.md``."""
+    from positronic.drivers.roboarm.yam.obstacles import NO_OBSTACLES
+
+    return dataclasses.replace(NO_OBSTACLES, boxes=tuple(boxes), **fields)
 
 
 # The yambox station in the world frame of `yam_bimanual_yambox` (measured 2026-11-28). The feet of the arms stand at
@@ -188,12 +197,28 @@ yambox_wall_front = box.override(lower=[1.47, -0.955, 0.0], upper=[1.62, 0.985, 
 # The stand of the top camera, 50 mm wide and 30 mm deep, behind the middle of the back edge of the plate. The camera
 # is at 1.19 m, above the reach of the arms.
 yambox_camera_stand = box.override(lower=[0.04, -0.025, 0.0], upper=[0.07, 0.025, 1.2])
+# The floor of the room, at z 0
+yambox_floor = box.override(lower=[-0.5, -0.955, -0.1], upper=[1.62, 0.985, 0.0])
+# The stand under the plate and the table. Behind the back edge of the plate the stand is not measured, so this box
+# takes the whole room behind the plate, from the floor up to the table top.
+# TODO: measure the stand behind the plate, and take it in place of this box.
+yambox_stand = box.override(lower=[-0.5, -0.955, 0.0], upper=[0.07, 0.985, 0.2905])
 
-# The stream of the yambox station: a followed Cartesian target, as from teleop, starts and stops its joints smoothly,
-# and each arm keeps clear of the plate, the table, the walls and the camera stand
-yambox_stream = yam_stream.override(
-    max_joint_accel_rad_s2=12.0,
-    obstacles=[yambox_plate, yambox_table, yambox_wall_right, yambox_wall_front, yambox_wall_left, yambox_camera_stand],
+# The stream of the yambox station: a followed Cartesian target, as from teleop, starts and stops its joints smoothly
+yambox_stream = yam_stream.override(max_joint_accel_rad_s2=12.0)
+# The obstacles of the yambox station: each arm keeps clear of the plate, the table, the walls, the camera stand, the
+# floor and the stand under the plate
+yambox_obstacles = yam_obstacles.override(
+    boxes=[
+        yambox_plate,
+        yambox_table,
+        yambox_wall_right,
+        yambox_wall_front,
+        yambox_wall_left,
+        yambox_camera_stand,
+        yambox_floor,
+        yambox_stand,
+    ]
 )
 
 
@@ -208,6 +233,7 @@ yambox_stream = yam_stream.override(
     grasp_tuning=None,
     gripper_force_cap_n=None,
     stream=yam_stream,
+    obstacles=yam_obstacles,
 )
 def yam(
     channel: str,
@@ -220,6 +246,7 @@ def yam(
     grasp_tuning: 'GraspTuning | None',
     gripper_force_cap_n: float | None,
     stream: 'StreamTuning',
+    obstacles: 'Obstacles',
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
 
@@ -234,4 +261,5 @@ def yam(
         grasp_tuning=grasp_tuning,
         gripper_force_cap_n=gripper_force_cap_n,
         stream=stream,
+        obstacles=obstacles,
     )
