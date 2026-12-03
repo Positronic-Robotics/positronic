@@ -50,8 +50,6 @@ with vendor_import(
 logger = logging.getLogger(__name__)
 
 _QUAT = geom.Rotation.Representation.QUAT
-# The key of the self-collision check in ``pf.State.bindings``.
-_SELF_COLLISION_BINDINGS = 'self'
 
 
 @functools.cache
@@ -149,6 +147,9 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
         self.array[FrankaState.STATUS_OFFSET] = status.value
         self._encode_guard(state)
 
+    # The key of the self-collision check in ``pf.State.bindings``.
+    _SELF_COLLISION_BINDINGS = 'self'
+
     def _encode_guard(self, state: pf.State) -> None:
         """Write the report of the guard, or zeros with no box. A side that is not a ``BoxSide`` raises ValueError."""
         self.array[FrankaState.BOUNDS_ENABLED_OFFSET : FrankaState.TOTAL] = 0.0
@@ -157,7 +158,7 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
         self.array[FrankaState.BOUNDS_ENABLED_OFFSET] = 1.0
         sides = list(BoxSide)
         for name, count in state.bindings.items():
-            if name == _SELF_COLLISION_BINDINGS:
+            if name == FrankaState._SELF_COLLISION_BINDINGS:
                 self.array[FrankaState.SELF_BINDINGS_OFFSET] = count
             else:
                 self.array[FrankaState.BINDINGS_OFFSET + sides.index(BoxSide(name))] = count

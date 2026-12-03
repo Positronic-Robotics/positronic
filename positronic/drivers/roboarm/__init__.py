@@ -95,6 +95,7 @@ class State(ABC):
         """Wrench of the robot's end-effector in its own coordinate frame."""
         return None
 
+    # rules-allow: widened-contract — each arm with a guard reports it here; an arm without one has none, as ee_wrench
     @property
     def guard(self) -> GuardReport | None:
         """The report of the guard while the arm holds a workspace box; None with no box."""
