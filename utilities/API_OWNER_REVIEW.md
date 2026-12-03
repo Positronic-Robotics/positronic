@@ -34,7 +34,9 @@ diff and no line of context around it. Each API owner's latest approval, request
 their verdict. Otherwise the check fails and posts one comment that lists the findings. Later runs update that
 comment.
 
-A review runs the check again. On a pull request from a fork, run the check again from the Checks tab.
+The check posts its verdict as the commit status `API owner review` on the head commit. A review runs the check
+again, also on a pull request from a fork. To run the check again by hand, run the job `Start the API owner review`
+again from the Checks tab.
 
 ## Before you change a guarded API
 
