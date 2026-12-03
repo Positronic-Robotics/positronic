@@ -1,0 +1,77 @@
+"""The help request of a base, the answer press of a manager, and the result that ends a request."""
+
+from collections.abc import Mapping
+from enum import StrEnum
+from typing import Any, ClassVar, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from positronic.policy.keys import ANSWER, HELP
+
+
+class _Value(BaseModel):
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+
+class _FieldValue(_Value):
+    """A value that travels in the reserved field ``FIELD`` of a command element, as ``END`` does."""
+
+    FIELD: ClassVar[str]
+
+    def to_commands(self) -> dict[str, Any]:
+        return {self.FIELD: self.model_dump(mode='json')}
+
+    @classmethod
+    def from_commands(cls, commands: Mapping[str, Any]) -> tuple[Self | None, dict[str, Any]]:
+        """Split the value in ``FIELD``, or ``None``, from the other commands."""
+        rest = dict(commands)
+        value = rest.pop(cls.FIELD, None)
+        return (None if value is None else cls.model_validate(value)), rest
+
+
+class HelpKind(StrEnum):
+    TAKEOVER = 'takeover'
+    APPROVE = 'approve'
+
+
+class Help(_FieldValue):
+    """A request of the base for the manager's help. ``reason`` is the text that the person sees."""
+
+    FIELD = HELP
+    kind: HelpKind
+    reason: str
+
+
+class HelpAnswer(StrEnum):
+    YES = 'yes'
+    NO = 'no'
+
+
+class AnswerPress(_FieldValue):
+    """The last answer press of the manager. A new ``time`` is a new press."""
+
+    FIELD = ANSWER
+    answer: HelpAnswer
+    time: int
+
+
+class HelpOutcome(StrEnum):
+    """How a request ended: the manager answered it, or the manager drove and handed back."""
+
+    ANSWERED = 'answered'
+    HANDED_BACK = 'handed_back'
+
+
+class HelpResult(_Value):
+    """The end of a request. ``answer`` is set only for an answer. ``n`` counts the results of the episode."""
+
+    request: Help
+    outcome: HelpOutcome
+    answer: HelpAnswer | None = None
+    n: int = Field(ge=1)
+
+    @model_validator(mode='after')
+    def _answer_only_when_answered(self) -> Self:
+        if (self.answer is not None) != (self.outcome is HelpOutcome.ANSWERED):
+            raise ValueError(f'The outcome {self.outcome} does not agree with the answer {self.answer}')
+        return self
