@@ -1,8 +1,6 @@
 import pytest
 
-pytest.importorskip('transformers')
-
-from positronic.vendors.molmoact2 import server  # noqa: E402
+from positronic.vendors.molmoact2 import server
 
 
 @pytest.mark.parametrize('pipeline', [server.droid, server.droid_3cam, server.yam_bimanual])
