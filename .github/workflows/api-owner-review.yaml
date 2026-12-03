@@ -100,8 +100,10 @@ jobs:
             gh api "repos/$GH_REPO/issues/$PR/comments" -F body=@"$RUNNER_TEMP/comment.md" > /dev/null
           fi
 
+      # A failure to post the comment does not change the verdict, so this step runs after it too.
       - name: Post the verdict on the head commit
-        if: steps.pr.outputs.number
+        id: verdict
+        if: ${{ !cancelled() && steps.pr.outputs.number && steps.check.outputs.status != '' }}
         env:
           STATUS: ${{ steps.check.outputs.status }}
         run: |
@@ -114,13 +116,14 @@ jobs:
           fi
           gh api "repos/$GH_REPO/statuses/$HEAD_SHA" -f state="$state" -f context="$STATUS_CONTEXT" \
             -f description="$description" -f target_url="$RUN_URL" > /dev/null
+          echo "posted=true" >> "$GITHUB_OUTPUT"
           if [ "$state" != success ]; then
             echo "::error::$description"
             exit 1
           fi
 
       - name: Post an error on the head commit
-        if: failure() && steps.pr.outputs.number && steps.check.outputs.status == ''
+        if: failure() && steps.pr.outputs.number && steps.verdict.outputs.posted != 'true'
         run: >-
           gh api "repos/$GH_REPO/statuses/$HEAD_SHA" -f state=error -f context="$STATUS_CONTEXT"
           -f description="The check stopped on an error" -f target_url="$RUN_URL" > /dev/null
