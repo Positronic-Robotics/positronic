@@ -476,27 +476,40 @@ def _sample(level: int) -> dict:
 
 
 class _UploadLog(server.DreamVideoModel):
-    """A `DreamVideoModel` that keeps the sample index of each upload that it took."""
+    """A `DreamVideoModel` that keeps the sample index of each upload that it took, and of each upload that started a
+    prediction that the client then polled for."""
 
     def __init__(self, predictor: server.Model):
         super().__init__(predictor)
         self.indices: list[int] = []
+        self.started: list[int] = []
+        self.polled: list[int] = []
 
     def __call__(self, obs, *, session_id):
         reply = super().__call__(obs, session_id=session_id)
-        if not obs.get(dream.READ_PREDICTION):
+        if obs.get(dream.READ_PREDICTION):
+            self.polled.append(self.started[-1])
+        else:
             self.indices.append(obs[policy_keys.SAMPLE_INDEX])
+            if obs[dream.START_PREDICTION]:
+                self.started.append(obs[policy_keys.SAMPLE_INDEX])
         return reply
+
+    def took(self, index: int) -> bool:
+        """Whether the server took the upload of ``index``, and the client polled for the prediction that it started."""
+        return index in self.indices and (index not in self.started or index in self.polled)
 
 
 def _send_until_uploaded(run, video: _UploadLog, sample: dict, index: int) -> list[dict]:
-    """The commands of each step, as `run` sends `sample` at each tick until the server takes the upload of `index`."""
+    """The commands of each step, as `run` sends `sample` at each tick until `video` took the upload of `index`."""
     # The stream skips a sample while the upload before it runs. A robot sends the sample again at the next tick.
+    # The client polls only after it knows that the server took the upload that starts a prediction. Before that, it
+    # skips the next sample, and nothing wakes the stream to send it again at the same sampling time.
     deadline = time.monotonic() + 5
     commands = []
     while True:
         commands.append(run.send(sample).commands)
-        if index in video.indices:
+        if video.took(index):
             return commands
         assert time.monotonic() < deadline
         time.sleep(1 / dream.FPS)
