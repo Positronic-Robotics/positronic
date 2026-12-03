@@ -1,6 +1,7 @@
 """Timing contracts for processor execution and simulated chunk playback."""
 
 import gc
+import re
 import threading
 import time
 import traceback
@@ -45,6 +46,8 @@ from positronic.eval import (
 )
 from positronic.eval import keys as eval_keys
 from positronic.geom import Rotation, Transform3D
+from positronic.policy import control
+from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
@@ -52,6 +55,7 @@ from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError, SelectOb
 from positronic.policy.dagger import Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
+from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.remote import round_trip
 from positronic.policy.sequential import Sequential
@@ -187,7 +191,9 @@ def observed_harness():
         harness.deadline_ns._bind(Trace(world.clock), clock=world.clock)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
         policy_run = runtime.start(Observe())
-        step = partial(harness._step, frozenset(), frozenset(), runtime, policy_run, None, _GcSteps(harness._gc))
+        step = partial(
+            harness._step, frozenset(), frozenset(), Needs(), runtime, policy_run, None, _GcSteps(harness._gc)
+        )
         try:
             yield world, harness, emitters, serializers, calls, step
         finally:
@@ -2604,7 +2610,7 @@ def test_every_command_is_recorded_when_completions_reenter_at_one_simulated_ins
     assert len(episode[POSITION]) == 1
 
 
-def test_recorded_dagger_ownership_labels_commands_and_an_empty_handback(episode_harness, tmp_path):
+def test_the_design_example_labels_the_commands_of_a_dagger_record_with_an_empty_handback(episode_harness, tmp_path):
     h = episode_harness
 
     class Manager(Policy):
@@ -2620,15 +2626,20 @@ def test_recorded_dagger_ownership_labels_commands_and_an_empty_handback(episode
     answer = h.caller(Rollout(Task('move', 2.0), Dagger(base, Manager()), LocalDatasetWriter(tmp_path)))
     assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
     episode = LocalDataset(tmp_path)[0]
-    ownership = episode['policy.dagger.active_policy']
-    assert list(ownership.values()) == ['base', 'manager', 'base']
+    source = episode[f'policy.{control.CONTROL_SOURCE}']
+    assert list(source.values()) == ['base', 'manager', 'manager', 'base']
     assert list(episode[MOTOR].values()) == [1, 42, 43]
-    for (_, stamp), expected_owner in zip(episode[MOTOR], ['base', 'manager', 'manager'], strict=True):
-        assert ownership.time[stamp[(EMITTED_WALL,)]][0] == expected_owner
-    assert ownership.timestamps(EMITTED_WORLD)[-1] > episode[MOTOR].timestamps(EMITTED_WORLD)[-1]
+    assert source.timestamps(EMITTED_WORLD)[-1] > episode[MOTOR].timestamps(EMITTED_WORLD)[-1]
+    blocks = re.findall(r'```python\n(.*?)```', (Path(dagger_module.__file__).parent / 'DESIGN.md').read_text(), re.S)
+    (example,) = [block for block in blocks if f"episode['policy.{control.CONTROL_SOURCE}']" in block]
+    names = {'episode': episode, 'channel': MOTOR}
+    exec(example, names)
+    assert names['labels'] == ['base', 'manager', 'manager']
+    assert names['base_shadow'] == [2]
+    assert names['ends'] == {f'{policy_keys.POLICY_META}.{control.CONTROL_END}.base': PolicyEnd.COMPLETE}
 
 
-def test_rollout_records_only_the_selected_policy_outputs(episode_harness, tmp_path):
+def test_rollout_records_the_outputs_of_both_dagger_children_under_their_roles(episode_harness, tmp_path):
     class Manager(Policy):
         def run(self, runtime):
             yield
@@ -2642,9 +2653,26 @@ def test_rollout_records_only_the_selected_policy_outputs(episode_harness, tmp_p
     answer = h.caller(Rollout(Task('move', 2.0), Dagger(EndAfter(calls=5), Manager()), LocalDatasetWriter(tmp_path)))
     assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.GIVE_UP
     episode = LocalDataset(tmp_path)[0]
-    assert list(episode['policy.error'].values()) == [0.2]
-    assert list(episode['policy.dagger.active_policy'].values()) == ['base', 'manager', 'base']
+    assert list(episode['policy.manager.error'].values()) == [0.3, 0.2, 0.1]
+    assert list(episode[f'policy.{control.CONTROL_SOURCE}'].values()) == ['base', 'manager', 'base']
+    assert list(episode[f'policy.shadow.base.{MOTOR}'].values()) == [2]
     assert list(episode[MOTOR].values()) == [1, 42, 3]
+    assert episode.static[f'{policy_keys.POLICY_META}.{control.CONTROL_END}.manager'] == PolicyEnd.GIVE_UP
+
+
+def test_an_output_that_is_a_mapping_fails_the_step(episode_harness):
+    class Nested(Policy):
+        def run(self, runtime):
+            yield
+            yield Step({MOTOR: 1}, runtime.time_ns, outputs={'plan': {'x': 1}, 'error': 0.1})
+            return PolicyEnd.COMPLETE
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('move', 2.0), Nested(), h.dataset))
+    with pytest.raises(ValueError, match=r"\['plan'\]"):
+        _until_answered(h, answer)
+    assert h.commands.values == []
 
 
 def test_output_and_command_can_share_a_local_name(episode_harness, tmp_path):
@@ -3018,6 +3046,41 @@ def test_a_policy_that_states_only_the_frame_of_the_pose_it_reads_fails_at_its_f
     assert commands == []
 
 
+class NeedyPolicy(StubPolicy):
+    """A ``StubPolicy`` that states ``needs``."""
+
+    def __init__(self, needs, command=None):
+        super().__init__(command)
+        self.needs = needs
+
+    def meta(self):
+        return needs_entry(self.needs)
+
+
+@pytest.mark.parametrize('in_sequence', [False, True])
+def test_a_first_observation_that_lacks_a_need_fails_the_episode_before_the_policy_gets_it(in_sequence):
+    policy = NeedyPolicy(Needs(observations=(keys.WRIST_IMAGE, keys.EE_POSE, keys.JOINTS), helpers=('manager',)))
+    commands = []
+    with pytest.raises(UnmetNeeds) as error:
+        run_robot_rollout(Sequential(policy) if in_sequence else policy, commands=commands).result()
+    assert str(error.value) == (
+        'This run does not give what the policy needs.\n'
+        '  observation image.wrist: the run gives no image.wrist\n'
+        '  observation robot_state.ee_pose: the run gives no robot_state.ee_pose\n'
+        '  helper manager: the run has no manager\n'
+        'The run gives the observations: descriptor, robot_state.dq, robot_state.q, robot_state.status\n'
+        'The run gives the helpers: none'
+    )
+    assert policy.observations == []
+    assert commands == []
+
+
+def test_a_policy_whose_needs_the_run_gives_gets_each_observation():
+    policy = NeedyPolicy(Needs(observations=(keys.JOINTS, keys.DESCRIPTOR)), JointPosition(positions=np.zeros(7)))
+    assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
+    assert len(policy.observations) == 1
+
+
 class ArmPolicy(FramedPolicy):
     """A ``FramedPolicy`` whose step sends its command on ``channel`` only."""
 
@@ -3241,7 +3304,10 @@ def test_wake_interval_is_clamped_from_call_start(episode_harness, requested_ns,
     runtime = Executor(lambda: now[0], simulated=False, charge=InferenceCharge.NONE)
     run = runtime.start(Slow())
     try:
-        assert h.harness._step(frozenset(), frozenset(), runtime, run, None, _GcSteps(h.harness._gc)) == expected_ns
+        assert (
+            h.harness._step(frozenset(), frozenset(), Needs(), runtime, run, None, _GcSteps(h.harness._gc))
+            == expected_ns
+        )
     finally:
         runtime.close()
         run.close()
@@ -3274,7 +3340,7 @@ def test_robot_observation_serialization_and_typed_command_emission():
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
         run = runtime.start(policy)
         try:
-            harness._step(frozenset(), frozenset(RIG_FRAMES), runtime, run, None, _GcSteps(harness._gc))
+            harness._step(frozenset(), frozenset(RIG_FRAMES), Needs(), runtime, run, None, _GcSteps(harness._gc))
         finally:
             runtime.close()
             run.close()
