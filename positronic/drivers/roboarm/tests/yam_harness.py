@@ -166,6 +166,19 @@ class Trace:
     answers: list[MoveStatus | Exception] = field(default_factory=list)
 
 
+def random_faults(rng: np.random.Generator, duration_s: float) -> Faults:
+    """Faults of a real chain: a lag, read noise, dropped and late commands, sag and, at times, a stop."""
+    return Faults(
+        lag=float(rng.uniform(0.1, 0.6)),
+        sag_rad=float(rng.uniform(0.0, 0.03)) if rng.random() < 0.5 else 0.0,
+        encoder_offset_rad=tuple(rng.uniform(-0.002, 0.002, 6).tolist()) if rng.random() < 0.3 else (0.0,) * 6,
+        noise_rad=float(rng.uniform(0.0, 0.0003)),  # an encoder count is 0.0004 rad
+        drop_rate=float(rng.uniform(0.0, 0.2)) if rng.random() < 0.3 else 0.0,
+        stop_at_s=float(rng.uniform(1.0, duration_s)) if rng.random() < 0.05 else None,
+        late_tick_rate=float(rng.uniform(0.0, 0.1)) if rng.random() < 0.3 else 0.0,
+    )
+
+
 def _random_rotation(rng: np.random.Generator, tilt_rad: float) -> geom.Rotation:
     """The grip pointing down, tilted by up to ``tilt_rad``, at a random turn about the vertical."""
     down = geom.Rotation.from_euler([np.pi, 0.0, rng.uniform(-np.pi, np.pi)])
@@ -200,19 +213,6 @@ def _step(kind: Kind, rng: np.random.Generator) -> command.CommandType:
             q = rng.uniform(JOINT_RANGES[:, 0], JOINT_RANGES[:, 1])
             q[rng.integers(6)] = np.nan
             return command.JointPosition(q)
-
-
-def random_faults(rng: np.random.Generator, duration_s: float) -> Faults:
-    """Faults of a real chain: a lag, read noise, dropped and late commands, sag and, at times, a stop."""
-    return Faults(
-        lag=float(rng.uniform(0.1, 0.6)),
-        sag_rad=float(rng.uniform(0.0, 0.03)) if rng.random() < 0.5 else 0.0,
-        encoder_offset_rad=tuple(rng.uniform(-0.002, 0.002, 6).tolist()) if rng.random() < 0.3 else (0.0,) * 6,
-        noise_rad=float(rng.uniform(0.0, 0.0003)),  # an encoder count is 0.0004 rad
-        drop_rate=float(rng.uniform(0.0, 0.2)) if rng.random() < 0.3 else 0.0,
-        stop_at_s=float(rng.uniform(1.0, duration_s)) if rng.random() < 0.05 else None,
-        late_tick_rate=float(rng.uniform(0.0, 0.1)) if rng.random() < 0.3 else 0.0,
-    )
 
 
 def random_case(seed: int) -> Case:
