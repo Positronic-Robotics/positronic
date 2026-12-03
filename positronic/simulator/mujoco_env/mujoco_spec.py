@@ -67,28 +67,6 @@ class MujocoModel(robot_spec.Part):
     commands: dict[str, MujocoCommand] = {}
 
 
-def entry(spec: robot_spec.DataSpec, name: str) -> MujocoModel:
-    """The checked MuJoCo entry of the spec ``name``. Raise ``SpecError`` when it has none, or with each of its
-    problems. This check loads no model."""
-    if ENGINE not in spec.models:
-        raise robot_spec.SpecError(name, ['models: no mujoco entry; the MuJoCo env server needs one'])
-    parsed = robot_spec.parse_entry(MujocoModel, spec.models[ENGINE], ENGINE, name)
-    problems = [
-        *robot_spec.unknown_part_problems(spec, ENGINE, parsed.arms, parsed.commands),
-        *_command_problems(spec, parsed),
-        *_actuator_problems(spec, parsed),
-        *_prefix_problems(spec, parsed),
-        *robot_spec.quaternion_problems(
-            (robot_spec.place('models', ENGINE, part, 'rot_wxyz'), value.rot_wxyz)
-            for part, value in (('base', parsed.base), ('gripper', parsed.gripper))
-            if value is not None
-        ),
-    ]
-    if problems:
-        raise robot_spec.SpecError(name, problems)
-    return parsed
-
-
 def _command_problems(spec: robot_spec.DataSpec, entry: MujocoModel) -> Iterator[str]:
     for channel, command in spec.commands.items():
         where = robot_spec.place('models', ENGINE, 'commands', channel)
@@ -137,6 +115,28 @@ def _prefix_problems(spec: robot_spec.DataSpec, entry: MujocoModel) -> Iterator[
                 f'{robot_spec.place("models", ENGINE, "arms")}: {names} have the prefix {arm_prefix!r}; MuJoCo needs a '
                 'different prefix for each arm'
             )
+
+
+def entry(spec: robot_spec.DataSpec, name: str) -> MujocoModel:
+    """The checked MuJoCo entry of the spec ``name``. Raise ``SpecError`` when it has none, or with each of its
+    problems. This check loads no model."""
+    if ENGINE not in spec.models:
+        raise robot_spec.SpecError(name, ['models: no mujoco entry; the MuJoCo env server needs one'])
+    parsed = robot_spec.parse_entry(MujocoModel, spec.models[ENGINE], ENGINE, name)
+    problems = [
+        *robot_spec.unknown_part_problems(spec, ENGINE, parsed.arms, parsed.commands),
+        *_command_problems(spec, parsed),
+        *_actuator_problems(spec, parsed),
+        *_prefix_problems(spec, parsed),
+        *robot_spec.quaternion_problems(
+            (robot_spec.place('models', ENGINE, part, 'rot_wxyz'), value.rot_wxyz)
+            for part, value in (('base', parsed.base), ('gripper', parsed.gripper))
+            if value is not None
+        ),
+    ]
+    if problems:
+        raise robot_spec.SpecError(name, problems)
+    return parsed
 
 
 def prefix(entry: MujocoModel, arm: str) -> str:

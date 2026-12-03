@@ -75,6 +75,18 @@ def load(name: str) -> DataSpec:
     return check(spec_object(name), name)
 
 
+def _static_meta_problems(spec: DataSpec) -> Iterator[str]:
+    if spec.static_meta is None:
+        return
+    try:
+        static_meta = import_object(spec.static_meta)
+    except NotFound as error:
+        yield f'static_meta: cannot import {spec.static_meta}: {error}'
+        return
+    if not callable(static_meta):
+        yield f'static_meta: {spec.static_meta} is not a function'
+
+
 def check(spec: object, source: str) -> DataSpec:
     """``spec`` as a checked ``DataSpec``: a mapping from a data file, or the attributes of a code spec.
 
@@ -89,15 +101,3 @@ def check(spec: object, source: str) -> DataSpec:
     if found:
         raise SpecError(source, found)
     return data
-
-
-def _static_meta_problems(spec: DataSpec) -> Iterator[str]:
-    if spec.static_meta is None:
-        return
-    try:
-        static_meta = import_object(spec.static_meta)
-    except NotFound as error:
-        yield f'static_meta: cannot import {spec.static_meta}: {error}'
-        return
-    if not callable(static_meta):
-        yield f'static_meta: {spec.static_meta} is not a function'

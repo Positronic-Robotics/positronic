@@ -271,17 +271,6 @@ def read(path: Path) -> Any:
         raise SpecError(str(path), [f'the file is not valid YAML: {error}']) from None
 
 
-def parse(spec: object, source: str) -> DataSpec:
-    """``spec`` as a ``DataSpec``: a mapping from a data file, or the attributes of a code spec.
-
-    Raise ``SpecError`` with every field that has the wrong type or shape; ``source`` names the spec in the message.
-    """
-    try:
-        return DataSpec.model_validate(spec, from_attributes=True)
-    except ValidationError as error:
-        raise SpecError(source, [_problem(item) for item in error.errors()]) from None
-
-
 def _problem(error: ErrorDetails) -> str:
     """The place and the rule of a pydantic error, in the words of a spec."""
     loc, message, context = error['loc'], error['msg'], error.get('ctx', {})
@@ -295,6 +284,17 @@ def _problem(error: ErrorDetails) -> str:
     if loc and loc[-1] == '[key]':
         return f'{place(*loc[:-2])}: the key {loc[-2]!r}: {message}'
     return f'{place(*loc)}: {message}'
+
+
+def parse(spec: object, source: str) -> DataSpec:
+    """``spec`` as a ``DataSpec``: a mapping from a data file, or the attributes of a code spec.
+
+    Raise ``SpecError`` with every field that has the wrong type or shape; ``source`` names the spec in the message.
+    """
+    try:
+        return DataSpec.model_validate(spec, from_attributes=True)
+    except ValidationError as error:
+        raise SpecError(source, [_problem(item) for item in error.errors()]) from None
 
 
 def place(*parts: str | int) -> str:
