@@ -166,9 +166,7 @@ class TimeGrid(Sequence[Time]):
         return Time(**{name: value + key * self._step[name] for name, value in self._start.items()})
 
 
-def frame_grid(start: Time, finish: Time, fps: float) -> TimeGrid:
-    """The frame times at ``fps`` from ``start`` through the first frame at or after ``finish``."""
-    # `Harness` rounds its recording period the same way, so each step that it records at this rate is on a frame.
-    period = round(1e9 / fps)
-    last = finish + Time(**dict.fromkeys(start.timelines, period - 1))
-    return TimeGrid(start, last, Time(**dict.fromkeys(start.timelines, period)), inclusive=True)
+def covering_grid(start: Time, finish: Time, step: Time) -> TimeGrid:
+    """The grid from ``start`` at ``step`` through the first time of the grid at or after ``finish``."""
+    last = finish + Time(**{name: max(delta - 1, 0) for name, delta in step.items()})
+    return TimeGrid(start, last, step, inclusive=True)

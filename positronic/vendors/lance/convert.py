@@ -35,7 +35,7 @@ from positronic.cfg.ds import apply_codec
 from positronic.dataset import Dataset
 from positronic.dataset.episode import Episode
 from positronic.dataset.signal import Kind
-from positronic.dataset.time import frame_grid
+from positronic.dataset.time import Time, covering_grid
 from positronic.dataset.vector import RECORDED_TIME
 
 
@@ -83,7 +83,7 @@ def _video_columns(name: str, uri: str, meta: dict) -> dict:
 
 
 def _episode_row(episode: Episode, fps: int, output_dir: Path, row_idx: int) -> dict:
-    grid = frame_grid(*episode.bounds((RECORDED_TIME,)), fps)
+    grid = covering_grid(*episode.bounds((RECORDED_TIME,)), Time(**{RECORDED_TIME: round(1e9 / fps)}))
 
     row: dict[str, Any] = {_column(k): v for k, v in episode.static.items()}
     row['trajectory_length'] = len(grid)
