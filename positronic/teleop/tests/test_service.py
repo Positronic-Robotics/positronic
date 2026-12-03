@@ -9,7 +9,7 @@ import threading
 import time
 import types
 from collections.abc import Callable, Generator
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -2317,18 +2317,19 @@ def test_the_headset_bridge_sends_whether_the_service_gets_controller_data(socke
     assert [state['tracked'] for _, state in sent.emitted] == [False, True]
 
 
-def _until_served(url: str, seconds: float = 10.0) -> None:
-    deadline = time.monotonic() + seconds
+def _until_served(url: str, world_runs: Future) -> None:
     while True:
         try:
             httpx.get(url).raise_for_status()
             return
         except httpx.TransportError:
-            assert time.monotonic() < deadline, f'nothing serves {url}'
+            if world_runs.done():
+                world_runs.result()
+                raise AssertionError(f'the World stopped before anything served {url}') from None
             time.sleep(0.05)
 
 
-@pytest.mark.timeout(60)
+@pytest.mark.timeout(120)
 def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the_page(socket_path, runtime, caplog):
     caplog.set_level(logging.INFO, logger=scripted_headset.__name__)
     port = free_port()
@@ -2346,7 +2347,7 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
         # As in `serve`, the page runs in a process of its own. Its start blocks for a while on some machines.
         loops = pool.submit(world.run, [headset], [webxr])
         try:
-            _until_served(page + STATE_PATH)
+            _until_served(page + STATE_PATH, loops)
             # The hand moves for 2 s, so a loaded machine still turns control on and plays a move in each trial. It
             # moves on half a circle, so a service that reads only its last pose still sees it move.
             trials = pool.submit(scripted_headset.drive, page=page, trials=2, trial_sec=2.0, circle_sec=4.0)

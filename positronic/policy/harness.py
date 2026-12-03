@@ -4,7 +4,7 @@ import math
 import threading
 import time
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -439,7 +439,7 @@ def stated_pose_signals(declared: dict[str, EEFrame], rig: dict[str, EEFrame]) -
     return frozenset(declared.keys() & rig.keys())
 
 
-def refuse_unstated_pose_commands(commands: Commands, stated_poses: frozenset[str]) -> None:
+def refuse_unstated_pose_commands(commands: Commands, stated_poses: Collection[str]) -> None:
     """Raise when ``commands`` holds a pose command on a channel whose pose signal is not in ``stated_poses``."""
     unstated = sorted(
         name
@@ -606,7 +606,7 @@ class Harness(pimm.ControlSystem):
 
     def _append(
         self,
-        values: dict[str, Any],
+        values: Mapping[str, Any],
         timestamps: pimm.Time,
         timing: Callable[[], AbstractContextManager[object]] = _record_io_span,
     ) -> None:
@@ -621,13 +621,13 @@ class Harness(pimm.ControlSystem):
         """Record the instruction that the policy gets, at the harness's time, when it differs from the last one."""
         if self._writer is None or instruction == self._recorded_instruction:
             return
+        self._append({eval_keys.INSTRUCTION: instruction}, self._record_time())
+        self._recorded_instruction = instruction
+
+    def _record_time(self) -> pimm.Time:
         assert self._clock is not None, 'an episode records only inside run'
         emitted = emission_time(self._clock)
-        timestamps = pimm.Time(
-            **emitted, **{HARNESS_WORLD: emitted[EMITTED_WORLD], HARNESS_WALL: emitted[EMITTED_WALL]}
-        )
-        self._append({eval_keys.INSTRUCTION: instruction}, timestamps)
-        self._recorded_instruction = instruction
+        return pimm.Time(**emitted, **{HARNESS_WORLD: emitted[EMITTED_WORLD], HARNESS_WALL: emitted[EMITTED_WALL]})
 
     def _convert_and_record(
         self,
@@ -652,6 +652,9 @@ class Harness(pimm.ControlSystem):
         if step_ms is not None:
             step_ms[telemetry_keys.ATTR_STEP_CONVERT_MS_PREFIX + name] = (time.perf_counter_ns() - started_ns) / 1e6
         if self._writer is not None:
+            for signal in values:
+                if signal.startswith(policy_keys.OUTPUT_PREFIX):
+                    raise ValueError(f'Signal {signal!r} uses the reserved policy output prefix')
             world, wall = (RECEIVED_WORLD, RECEIVED_WALL) if RECEIVED_WORLD in stamp else (EMITTED_WORLD, EMITTED_WALL)
             timestamps = pimm.Time(**message.time, **{HARNESS_WORLD: stamp[world], HARNESS_WALL: stamp[wall]})
             self._append(values, timestamps, timing)
@@ -798,9 +801,13 @@ class Harness(pimm.ControlSystem):
                 refuse_unstated_pose_commands(step.commands, stated_poses)
                 emit_started_ns = time.perf_counter_ns()
                 self._telemetry.step()
+                output_time = self._record_time() if self._writer is not None and step.outputs else None
                 messages = {name: self.commands[name].emit(value) for name, value in step.commands.items()}
                 step_ms[telemetry_keys.ATTR_STEP_EMIT_MS] = (time.perf_counter_ns() - emit_started_ns) / 1e6
                 if self._writer is not None:
+                    if output_time is not None:
+                        outputs = {f'{policy_keys.OUTPUT_PREFIX}{k}': v for k, v in step.outputs.items()}
+                        self._append(outputs, output_time)
                     for name, message in messages.items():
                         self._convert_and_record(name, message, self._embodiment.commands[name].serializer)
             finally:
