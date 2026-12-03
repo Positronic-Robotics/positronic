@@ -1,4 +1,4 @@
-"""A selector runs named sources on each observation, and a pick rule names the source that drives."""
+"""A selector runs named sources on each observation, and a pick rule names the source that drives, or a mix."""
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, closing, contextmanager
@@ -12,6 +12,7 @@ from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry, parse_ee_frames
 from positronic.policy import control, keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic.policy.blend import mix
 from positronic.policy.executor import ExecutionRuntime
 from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
 from positronic.utils import merge_compatible
@@ -34,8 +35,36 @@ class Source:
     policy: Policy
 
 
-# Gets the step of each source that has not ended, by name, and returns the name of the source that drives.
-PickRule = Callable[[Mapping[str, Step]], str]
+@dataclass(frozen=True)
+class Mix:
+    """A pick rule's answer: the rig gets ``mix`` of the commands of ``first`` and ``second``.
+
+    ``weight`` is the share of ``second``, from 0 to 1.
+    """
+
+    first: str
+    second: str
+    weight: float
+
+    def __post_init__(self):
+        if not 0 <= self.weight <= 1:
+            raise ValueError(f'The weight {self.weight} is not in [0, 1]')
+
+    @property
+    def uses(self) -> tuple[str, ...]:
+        """The sources that have a share of the rig's commands."""
+        return tuple(name for name, share in ((self.first, 1 - self.weight), (self.second, self.weight)) if share)
+
+    def commands(self, steps: Mapping[str, Step]) -> dict[str, Any]:
+        """``mix`` of the commands of the two sources. A source with no share can have ended."""
+        first, second = (
+            steps[name].commands if name in steps or name in self.uses else {} for name in (self.first, self.second)
+        )
+        return mix(first, second, self.weight)
+
+
+# Gets the step of each source that has not ended, by name. Returns the name of the source that drives, or a Mix.
+PickRule = Callable[[Mapping[str, Step]], str | Mix]
 
 
 class _SourceRuntime(ExecutionRuntime):
@@ -64,10 +93,10 @@ class _SourceRuntime(ExecutionRuntime):
 
 
 class Selector(Policy):
-    """Run each source on each observation and give the rig the commands of the source that ``pick`` names.
+    """Run each source on each observation and give the rig the commands that ``pick`` names.
 
-    Each step records the source that drives, the outputs of each source under its name, and the commands of each
-    other source as its shadow (see ``control``).
+    Each step records the source that drives, or ``MIX`` with the mix, the outputs of each source under its name, and
+    the commands of each other source as its shadow (see ``control``).
     """
 
     TYPE = 'selector'
@@ -84,6 +113,8 @@ class Selector(Policy):
         # The records of a source go under f'{name}.', so a dot lets them land on the records of another name.
         if dotted := sorted(name for name in self._sources if '.' in name):
             raise ValueError(f'A source name has a dot: {dotted}')
+        if control.MIX in self._sources:
+            raise ValueError(f'A source has the name {control.MIX!r}, which the record gives to a mixed step')
         self._pick = pick
 
     def meta(self) -> dict[str, Any]:
@@ -127,10 +158,13 @@ class Selector(Policy):
                         return self._end(runtime, name, result)
                     else:
                         ended[name] = result
-                source = self._pick(steps) if steps else next(iter(ended))
-                if ended and self._sources[source].role is Role.DRIVER:
-                    source = next(iter(ended))
-                values = {}
+                choice = self._pick(steps) if steps else next(iter(ended))
+                uses = (choice,) if isinstance(choice, str) else choice.uses
+                if ended and any(self._sources[name].role is Role.DRIVER for name in uses):
+                    choice = next(iter(ended))
+                    uses = (choice,)
+                source = uses[0] if len(uses) == 1 else control.MIX
+                values = {} if isinstance(choice, str) else control.mix_values(uses, choice.weight)
                 for name, step in steps.items():
                     values |= control.source_outputs(name, step.outputs)
                     if name != source:
@@ -141,4 +175,5 @@ class Selector(Policy):
                     return self._end(runtime, source, ended[source])
                 owner = source
                 due = min(step.resume_at_ns for step in steps.values())
-                obs = yield Step(steps[source].commands, due, {control.CONTROL_SOURCE: source, **values})
+                commands = steps[source].commands if isinstance(choice, str) else choice.commands(steps)
+                obs = yield Step(commands, due, {control.CONTROL_SOURCE: source, **values})

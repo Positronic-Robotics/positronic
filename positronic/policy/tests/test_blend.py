@@ -1,12 +1,21 @@
+import json
+from contextlib import closing
+
 import numpy as np
 import pytest
 
 from positronic import geom
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointDelta, JointPosition
+from positronic.eval import InferenceCharge
 from positronic.keys import ROBOT_COMMAND, TARGET_GRIP
+from positronic.policy import control
+from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.blend import mix
+from positronic.policy.dagger import Blend
+from positronic.policy.executor import Executor
 
 LEFT = f'{ROBOT_COMMAND}.left'
+SOURCE = control.CONTROL_SOURCE
 
 
 def joints(*positions: float) -> JointPosition:
@@ -74,3 +83,65 @@ def test_two_command_types_on_one_channel_are_refused_at_each_weight(weight):
 def test_a_weight_outside_zero_to_one_is_refused(weight):
     with pytest.raises(ValueError, match='not in'):
         mix({}, {}, weight)
+
+
+class Script(Policy):
+    def __init__(self, *steps):
+        self.steps = steps
+
+    def run(self, runtime):
+        yield
+        for step in self.steps:
+            if isinstance(step, PolicyEnd):
+                return step
+            yield step
+        pytest.fail('Script advanced past its last step')
+
+
+@pytest.fixture
+def runtime():
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        yield runtime
+
+
+def record(source, uses, weight, **shadow):
+    values = {SOURCE: source, control.CONTROL_USES: json.dumps(uses), control.CONTROL_WEIGHT: weight}
+    return values | {f'shadow.{name}': value for name, value in shadow.items()}
+
+
+def test_blend_mixes_while_the_manager_sends_commands_and_gives_the_base_alone_otherwise(runtime):
+    base = Script(Step({TARGET_GRIP: 0.0}, 10), Step({TARGET_GRIP: 0.2}, 10), Step({TARGET_GRIP: 0.4}, 10))
+    manager = Script(Step({}, 10), Step({TARGET_GRIP: 1.0}, 10), Step({}, 10))
+    with closing(runtime.start(Blend(base, manager, weight=0.25))) as run:
+        assert run.send({}) == Step({TARGET_GRIP: 0.0}, 10, record('base', ['base'], 0.0))
+        mixed = run.send({})
+        assert run.send({}) == Step({TARGET_GRIP: 0.4}, 10, record('base', ['base'], 0.0))
+    assert mixed.commands[TARGET_GRIP] == pytest.approx(0.4)
+    assert mixed.outputs == record(
+        'mix', ['base', 'manager'], 0.25, **{f'base.{TARGET_GRIP}': 0.2, f'manager.{TARGET_GRIP}': 1.0}
+    )
+
+
+def test_after_the_base_ends_the_manager_drives_alone_until_it_sends_no_commands(runtime):
+    base = Script(Step({TARGET_GRIP: 0.0}, 10), PolicyEnd.COMPLETE)
+    manager = Script(Step({TARGET_GRIP: 1.0}, 10), Step({TARGET_GRIP: 0.8}, 10), Step({}, 10))
+    with closing(runtime.start(Blend(base, manager))) as run:
+        run.send({})
+        assert run.send({}) == Step({TARGET_GRIP: 0.8}, 10, {SOURCE: 'manager'})
+        assert run.send({}) == Step({}, 0, {SOURCE: 'base'})
+        with pytest.raises(StopIteration) as stop:
+            run.send({})
+    assert stop.value.value is PolicyEnd.COMPLETE
+
+
+def test_blend_refuses_a_delta_on_the_first_step_while_the_manager_sends_no_commands(runtime):
+    base = Script(Step({ROBOT_COMMAND: JointDelta(np.array([0.1]))}, 10))
+    with closing(runtime.start(Blend(base, Script(Step({}, 10))))) as run:
+        with pytest.raises(ValueError, match='delta'):
+            run.send({})
+
+
+@pytest.mark.parametrize('weight', [-0.1, 1.1])
+def test_blend_refuses_a_weight_outside_zero_to_one(weight):
+    with pytest.raises(ValueError, match='not in'):
+        Blend(Script(), Script(), weight=weight)
