@@ -52,7 +52,6 @@ from pimm.world import SystemClock
 from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
-from positronic.dagger.keys import CONTROL_GRIP, PRESS_HAND_BACK, PRESS_TAKE_OVER
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.drivers import webxr
 from positronic.drivers.roboarm.ik import ee_frames
@@ -63,7 +62,7 @@ from positronic.eval import keys as eval_keys
 from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import PolicyEnd, Step
-from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand, FieldCommands
+from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.executor import Executor
 from positronic.policy.keys import END
@@ -1078,10 +1077,9 @@ def test_the_client_stack_ends_the_run_outside_a_schedule_that_asks_for_one_fram
     assert EndCommand.WIRE_NAME in json.dumps(codec)
 
 
-def test_the_client_stack_of_a_takeover_session_gives_the_press_fields_as_commands_and_has_no_end():
+def test_the_client_stack_of_a_takeover_session_has_no_end():
     stack = TeleopModel.client_stack(protocol.SessionParams(cameras=(keys.WRIST_IMAGE,), takeover=True))
     spec = json.dumps(stack)
-    assert FieldCommands.WIRE_NAME in spec
     assert EndOnField.WIRE_NAME not in spec
     assert EndCommand.WIRE_NAME not in spec
 
@@ -1446,52 +1444,83 @@ def _press(service: TeleopService, *, stick: float = 0.0, a: float = 0.0, b: flo
     _take(service, _buttons())
 
 
-def test_in_a_takeover_trial_the_target_follows_the_arm_and_a_does_nothing_until_take_over(
-    service, socket_path, connect
-):
+def test_in_a_takeover_trial_a_frame_has_no_commands_while_the_policy_drives(service, socket_path, connect):
     connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
-    first = connection.frame(FRAME_REQUEST)
-    np.testing.assert_allclose(first[ACTION], [*OBS[keys.EE_POSE], OBS[keys.GRIP]])
-    assert (first[PRESS_TAKE_OVER], first[PRESS_HAND_BACK]) == (None, None)
-    assert service.view_text().lines[1:] == ('The policy drives', 'B: Take over')
-
-    _press(service, a=1.0)
-    moved = connection.frame(MOVED_REQUEST)
-    np.testing.assert_allclose(moved[ACTION], [*MOVED_REQUEST[protocol.EE_POSE], 0.8])
-    assert not service.state().control
-    assert (moved[PRESS_TAKE_OVER], moved[PRESS_HAND_BACK]) == (None, None)
+    assert connection.frame(FRAME_REQUEST) == {}
+    assert service.view_text().lines[1:] == (
+        'The policy drives',
+        Badge('Control off (A: on)', TeleopService.CONTROL_OFF_COLOUR),
+        'B: Hold',
+    )
+    assert connection.frame(MOVED_REQUEST) == {}
     connection.close()
 
 
-def test_in_a_takeover_trial_b_takes_over_at_the_arm_and_the_stick_hands_back(service, socket_path, connect):
+def test_in_a_takeover_trial_the_clutch_takes_control_with_no_b_press_from_the_pose_and_the_grip_of_the_arm(
+    service, socket_path, connect
+):
     connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
     connection.frame(FRAME_REQUEST)
-
-    _press(service, b=1.0)
+    _press(service, a=1.0)
     taken = connection.frame(MOVED_REQUEST)
-    assert isinstance(taken[PRESS_TAKE_OVER], int) and taken[PRESS_HAND_BACK] is None
-    np.testing.assert_allclose(taken[ACTION], [*MOVED_REQUEST[protocol.EE_POSE], 0.8])
-    # The target holds at the arm pose of Take over while control is off
-    held = connection.frame(FRAME_REQUEST)
-    np.testing.assert_allclose(held[ACTION], taken[ACTION])
-    assert held[PRESS_TAKE_OVER] == taken[PRESS_TAKE_OVER]
+    np.testing.assert_allclose(taken[ACTION], [*MOVED_REQUEST[protocol.EE_POSE], 0.8], atol=1e-6)
+    assert service.state().control
+    assert service.view_text().lines[1:] == (
+        'You drive',
+        Badge('Control on (A: off)', TeleopService.CONTROL_ON_COLOUR),
+        'Stick: Hand back',
+    )
+    connection.close()
+
+
+def test_in_a_takeover_trial_a_release_of_the_clutch_holds_the_arm_at_its_last_target(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    connection.frame(FRAME_REQUEST)
+    _press(service, a=1.0)
+    connection.frame(FRAME_REQUEST)
+    moved_hand = geom.Transform3D(HAND.translation + np.array([0.0, 0.0, 0.05]), HAND.rotation)
+    service.take_sample({webxr.RIGHT: moved_hand}, {webxr.RIGHT: _buttons()})
+    driven = connection.frame(FRAME_REQUEST)
+    np.testing.assert_allclose(np.linalg.norm(driven[ACTION][:3] - OBS[keys.EE_POSE][:3]), 0.05, atol=1e-6)
+
+    service.take_sample({webxr.RIGHT: moved_hand}, {webxr.RIGHT: _buttons(a=1.0)})
+    service.take_sample({webxr.RIGHT: HAND}, {webxr.RIGHT: _buttons()})
+    for request in (FRAME_REQUEST, MOVED_REQUEST):
+        np.testing.assert_allclose(connection.frame(request)[ACTION], driven[ACTION])
+    assert not service.state().control
+    assert service.view_text().lines[1] == 'You drive'
+    connection.close()
+
+
+def test_in_a_takeover_trial_b_holds_the_arm_until_the_clutch(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    connection.frame(FRAME_REQUEST)
+    _press(service, b=1.0)
+    held = connection.frame(MOVED_REQUEST)
+    np.testing.assert_allclose(held[ACTION], [*MOVED_REQUEST[protocol.EE_POSE], 0.8])
+    np.testing.assert_allclose(connection.frame(FRAME_REQUEST)[ACTION], held[ACTION])
+    assert not service.state().control
     assert service.view_text().lines[1:] == (
         'You drive',
         Badge('Control off (A: on)', TeleopService.CONTROL_OFF_COLOUR),
         'Stick: Hand back',
     )
-
     _press(service, a=1.0)
     connection.frame(FRAME_REQUEST)
     assert service.state().control
+    connection.close()
 
+
+def test_in_a_takeover_trial_the_stick_hands_back_and_the_later_frames_have_no_commands(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    connection.frame(FRAME_REQUEST)
+    _press(service, a=1.0)
+    assert ACTION in connection.frame(FRAME_REQUEST)
     _press(service, stick=1.0)
-    handed = connection.frame(FRAME_REQUEST)
-    assert handed[PRESS_TAKE_OVER] == taken[PRESS_TAKE_OVER]
-    assert isinstance(handed[PRESS_HAND_BACK], int)
+    assert connection.frame(FRAME_REQUEST) == {}
+    assert connection.frame(MOVED_REQUEST) == {}
     assert not service.state().control
-    following = connection.frame(MOVED_REQUEST)
-    np.testing.assert_allclose(following[ACTION], [*MOVED_REQUEST[protocol.EE_POSE], 0.8])
+    assert service.view_text().lines[1] == 'The policy drives'
     connection.close()
 
 
@@ -1500,18 +1529,16 @@ def test_control_after_a_new_take_over_starts_at_the_grip_of_the_frame_request_a
 ):
     connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
     connection.frame(FRAME_REQUEST)
-    # Each sample gives the press counts since the page loaded: Take over, control on, and the trigger
-    driven = {Button.B: 1, Button.A: 1}
-    for trigger, presses in [(0.0, {Button.B: 1}), (0.0, driven), (0.9, driven)]:
-        _take(service, _buttons(trigger=trigger, presses=presses))
+    # Each sample gives the press counts since the page loaded: the clutch takes over, and the trigger closes
+    for trigger in (0.0, 0.9):
+        _take(service, _buttons(trigger=trigger, presses={Button.A: 1}))
         reply = connection.frame(FRAME_REQUEST)
     assert reply[ACTION][-1] == pytest.approx(0.9)
-    # Hand back, Take over again, and control on
-    _take(service, _buttons(presses={Button.B: 1, Button.A: 1, Button.STICK: 1}))
+    # Hand back, and the clutch takes over again
+    _take(service, _buttons(presses={Button.A: 1, Button.STICK: 1}))
     connection.frame(FRAME_REQUEST)
-    for presses in [{Button.B: 2, Button.A: 1, Button.STICK: 1}, {Button.B: 2, Button.A: 2, Button.STICK: 1}]:
-        _take(service, _buttons(presses=presses))
-        reply = connection.frame(MOVED_REQUEST)
+    _take(service, _buttons(presses={Button.A: 2, Button.STICK: 1}))
+    reply = connection.frame(MOVED_REQUEST)
     assert service.state().control
     assert reply[ACTION][-1] == pytest.approx(0.8)
     connection.close()
@@ -1530,21 +1557,60 @@ def test_a_hold_of_b_or_of_the_stick_does_not_end_a_takeover_trial(service, sock
     connection.close()
 
 
-def test_a_take_over_before_the_first_frame_of_a_takeover_trial_comes_in_the_second_frame(
-    service, socket_path, connect
-):
+@pytest.mark.parametrize('button', ['a', 'b'])
+def test_a_press_before_the_first_frame_of_a_takeover_trial_gives_no_control(service, socket_path, connect, button):
     connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
-    _press(service, b=1.0)
-    assert connection.frame(FRAME_REQUEST)[PRESS_TAKE_OVER] is None
-    assert isinstance(connection.frame(FRAME_REQUEST)[PRESS_TAKE_OVER], int)
+    _press(service, **{button: 1.0})
+    assert connection.frame(FRAME_REQUEST) == {}
+    assert connection.frame(FRAME_REQUEST) == {}
+    assert not service.state().control
+    assert service.view_text().lines[1] == 'The policy drives'
+    _press(service, a=1.0)
+    assert ACTION in connection.frame(FRAME_REQUEST)
     connection.close()
 
 
-def test_a_frame_of_a_session_that_is_not_a_takeover_session_has_no_press_field(service, socket_path, connect):
-    connection = _readied_connection(service, socket_path, connect)
-    _press(service, b=1.0)
-    reply = connection.frame(FRAME_REQUEST)
-    assert PRESS_TAKE_OVER not in reply and PRESS_HAND_BACK not in reply
+def test_in_a_takeover_trial_a_lost_headset_sample_holds_the_arm_while_the_person_drives(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    connection.frame(FRAME_REQUEST)
+    _press(service, a=1.0)
+    driven = connection.frame(FRAME_REQUEST)
+    _go_silent(service)
+    # An empty frame gives the arms to the policy, so a frame of the silence holds the arm at its last target
+    for request in (FRAME_REQUEST, MOVED_REQUEST):
+        np.testing.assert_allclose(connection.frame(request)[ACTION], driven[ACTION])
+    assert not service.state().control
+    _take(service, _buttons())
+    np.testing.assert_allclose(connection.frame(MOVED_REQUEST)[ACTION], driven[ACTION])
+    assert service.view_text().lines[1] == 'You drive'
+    connection.close()
+
+
+def test_in_a_takeover_trial_a_hand_back_before_a_silence_does_not_give_the_arm_to_the_policy(
+    service, socket_path, connect
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    connection.frame(FRAME_REQUEST)
+    _press(service, a=1.0)
+    driven = connection.frame(FRAME_REQUEST)
+    _take(service, _buttons(presses={Button.A: 1, Button.STICK: 1}))
+    _go_silent(service)
+    np.testing.assert_allclose(connection.frame(MOVED_REQUEST)[ACTION], driven[ACTION])
+    assert service.view_text().lines[1] == 'You drive'
+    connection.close()
+
+
+def test_in_a_takeover_trial_a_lost_headset_sample_takes_the_arm_from_the_policy_and_holds_it(
+    service, socket_path, connect
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    assert connection.frame(FRAME_REQUEST) == {}
+    _go_silent(service)
+    held = connection.frame(MOVED_REQUEST)
+    np.testing.assert_allclose(held[ACTION], [*MOVED_REQUEST[protocol.EE_POSE], 0.8])
+    _take(service, _buttons())
+    np.testing.assert_allclose(connection.frame(FRAME_REQUEST)[ACTION], held[ACTION])
+    assert service.view_text().lines[1] == 'You drive'
     connection.close()
 
 
@@ -1596,20 +1662,33 @@ def test_control_that_goes_off_and_on_in_one_frame_holds_the_grip_until_the_trig
     connection.close()
 
 
-def test_a_run_of_a_takeover_session_gives_the_press_fields_as_commands_and_holds_the_grip_that_the_rig_got(
+# The observation of a bimanual takeover session: the rig measures an open grip of each arm, and got a closed grip last
+TAKEOVER_OBS = {**BIMANUAL_OBS, **{keys.arm_channel(keys.CONTROL_GRIP, arm): 0.9 for arm in keys.BIMANUAL_ARMS}}
+
+
+def _commands_each_arm(step: Step) -> bool:
+    return all(ARM_COMMANDS[arm] in step.commands for arm in keys.BIMANUAL_ARMS)
+
+
+def test_a_run_of_a_bimanual_takeover_session_holds_each_arm_from_the_clutch_to_hand_back_and_keeps_the_grip(
     service, socket_path, runtime
 ):
-    # The rig measures an open grip, and got a closed grip last
-    obs = {**OBS, CONTROL_GRIP: 0.9}
     with _Headset(service) as headset:
-        run = _readied_run(service, headset, runtime, socket_path, takeover=True)
-        first = _drive_until(run, _is_move, obs=obs)
-        assert (first.commands[PRESS_TAKE_OVER], first.commands[PRESS_HAND_BACK]) == (None, None)
-        assert first.commands[keys.TARGET_GRIP] == pytest.approx(0.9)
-        headset.press(b=1.0)
-        taken = _drive_until(run, lambda step: step.commands.get(PRESS_TAKE_OVER) is not None, obs=obs)
-        assert taken.commands[PRESS_HAND_BACK] is None
-        assert taken.commands[keys.TARGET_GRIP] == pytest.approx(0.9)
+        run = _readied_run(service, headset, runtime, socket_path, takeover=True, arms='BIMANUAL')
+        _assert_no_commands(run, TAKEOVER_OBS)
+        headset.press(a=1.0)
+        taken = _drive_until(run, _commands_each_arm, obs=TAKEOVER_OBS)
+        for arm in keys.BIMANUAL_ARMS:
+            # The person keeps the grip that the policy commanded, not the grip that the rig measures
+            assert taken.commands[ARM_TARGET_GRIPS[arm]] == pytest.approx(0.9)
+            np.testing.assert_allclose(_arm_target(taken, arm).translation, ARM_POSES[arm].translation, atol=1e-6)
+        headset.press(a=1.0)
+        _drive_until(run, lambda _: not service.state().control, obs=TAKEOVER_OBS)
+        steps, end = _drive(run, 0.3, TAKEOVER_OBS)
+        assert end is None and steps and all(_commands_each_arm(step) for step in steps)
+        headset.press(stick=1.0)
+        _drive_until(run, lambda step: not step.commands, obs=TAKEOVER_OBS)
+        _assert_no_commands(run, TAKEOVER_OBS)
         run.close()
         _until_cleared(service)
 

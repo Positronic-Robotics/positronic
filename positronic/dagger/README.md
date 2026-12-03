@@ -12,11 +12,13 @@ On a real rig, these parts do not change:
 
 - `run` and its four steps: Collect, Extract, Train and Run again. Its folders, and its checks of the tasks and of the
   licenses, stay.
-- `RoundZeroPolicy`, the policy of round 0. At each step it commands the joints and the grip of each arm that the rig
-  measured at the first step.
-- `Takeover` ([`takeover.py`](takeover.py)), the policy that runs the policy and the teleoperator and gives the rig the
-  commands of one of them. The harness ([`policy/harness.py`](../policy/harness.py)) records the outputs of each step,
-  and the step number `harness.step`.
+- `RoundZeroPolicy`, the policy of round 0. It sends no command, so the arms stay where they are until the
+  teleoperator takes over, and after each hand back.
+- `Dagger` ([`policy/dagger.py`](../policy/dagger.py)), the policy that runs the policy of the round as its base and
+  the teleoperator as its manager. It gives the rig to the manager at each step in which the manager sends commands,
+  and names the owner in `dagger.active_policy` at each change. `SwitchHold` ([`hold.py`](hold.py)) runs the `Dagger`
+  and holds the arms at each change ([The teleop device](#the-teleop-device)). The harness
+  ([`policy/harness.py`](../policy/harness.py)) records the outputs of each step, and the step number `harness.step`.
 - The DAgger reader, `DaggerDataset` ([`reader.py`](reader.py)). It finds the samples of a step by
   `harness.step`. So a rig with a wall clock gives training episodes in the same form as a simulator.
 - `write_training_data` ([`training_data.py`](training_data.py)), `ModelCommands`, and the LeRobot ACT commands of
@@ -47,14 +49,15 @@ On a real rig, these parts do not change:
   [`cfg/embodiment.py`](../cfg/embodiment.py) makes the `Embodiment` of each rig of positronic, for example
   `yam_bimanual`. `remote_embodiment` in [`simulator/env_server/proxy.py`](../simulator/env_server/proxy.py) makes the
   `Embodiment` of a simulated rig in the same form.
-- **What it gives.** `RoundZeroPolicy` needs the joints, `robot_state.<arm>.q`. The codec `ee` of `lerobot_act`
-  needs the pose, `robot_state.ee_pose`. `ee` is for one arm. The codec `ee_bimanual` is for the two-arm YAM. It needs
-  the pose and the grip of each arm, `robot_state.<arm>.ee_pose` and `grip.<arm>`.
-- **What it takes.** `RoundZeroPolicy` sends a `JointPosition`. `lerobot_act` learns the label `robot_command.pose`, or
-  `robot_command.<arm>.pose` of each arm with `ee_bimanual`.
+- **What it gives.** The step limit of `SwitchHold` needs the joints, `robot_state.<arm>.q`, for a joint command, and
+  the pose for a pose command. The codec `ee` of `lerobot_act` needs the pose, `robot_state.ee_pose`. `ee` is for one
+  arm. The codec `ee_bimanual` is for the two-arm YAM. It needs the pose and the grip of each arm,
+  `robot_state.<arm>.ee_pose` and `grip.<arm>`.
+- **What it takes.** `lerobot_act` learns the label `robot_command.pose`, or `robot_command.<arm>.pose` of each arm with
+  `ee_bimanual`.
   So the teleop device sends a `CartesianPosition`, and ACT sends one too. Each arm takes both kinds of command.
-- **Pose commands.** The harness refuses a pose command whose frame neither the policy nor the teleoperator states. The
-  rig states its frames in `Embodiment.static_meta`, with `ee_frames_entry`
+- **Pose commands.** The harness refuses a pose command whose frame no source states, and `Dagger` refuses one whose
+  frame its own source does not state. The rig states its frames in `Embodiment.static_meta`, with `ee_frames_entry`
   ([`drivers/roboarm/models.py`](../drivers/roboarm/models.py)). `lerobot_act` states its frame at the site `gripper`.
   So the rig states its frames at `gripper`.
 - **Errors.** An arm that can hold an error gives a handler in `Embodiment.ready_handlers`. The harness calls it
@@ -65,7 +68,7 @@ On a real rig, these parts do not change:
 ### The gripper drivers
 
 - **Where it plugs in.** A gripper driver gives the observation `grip.<arm>` and takes the command `target_grip.<arm>`.
-  `RoundZeroPolicy` reads `grip.<arm>` at the first step.
+  `SwitchHold` gives `grip.<arm>` as `control.grip.<arm>` until the rig gets its first grip command.
 - **In positronic.** The drivers in [`gripper`](../drivers/gripper), for example `dh.py` and `robotiq.py`.
 
 ### The camera drivers
@@ -81,42 +84,48 @@ On a real rig, these parts do not change:
 In simulation, the scripted expert is the teleoperator, or a person in a rehearsal. The expert reads the ground truth
 of the simulator on a receiver of its own. On a rig, a person is the teleoperator and gets no ground truth.
 
-- **Where it plugs in.** `Teleoperator(console, license)` runs the console of the person, a policy. Each element of the
-  console holds the commands and the press fields `take_over` and `hand_back`. A press field holds the time of the last
-  press, so a new value is a new press. `license` is the license of the commands of the person
-  ([The identities and the licenses](#the-identities-and-the-licenses)).
+- **Where it plugs in.** `Teleoperator(console, license)` runs the console of the person, a policy, as the manager of
+  the `Dagger`. The console sends commands while the person drives, and no commands while the policy drives. `license`
+  is the license of the commands of the person ([The identities and the licenses](#the-identities-and-the-licenses)).
 - **The console.** The teleop service ([`teleop`](../teleop/README.md)) is the console in a takeover session: a
-  `RemotePolicy` that dials the service with `takeover=true` in the query. In such a session B is Take over and the
-  stick is Hand back, and the episode ends at its time limit or at the `done` signal of the rig operator. The headset
-  shows which source drives.
-- **The presses.** Take over gives the rig to the teleoperator in the step of the press, and Hand back gives it back to
-  the policy. The presses of the first element are not new, so the service sends a press in the second frame or later.
-  While the teleoperator drives, a step with no new element gives the rig the commands of the newest element.
+  `RemotePolicy` that dials the service with `takeover=true` in the query. In such a session the clutch (A, or X for
+  the left arm) takes over while the policy drives, B takes over and holds each arm until the clutch, and the stick
+  hands back. The episode ends at its time limit or at the `done` signal of the rig operator. The headset shows which
+  source drives.
+- **The switches.** `Dagger` gives the rig to the teleoperator in the first step in which the console sends commands,
+  and back to the policy in the first step with no commands. A press before the first frame of a trial does nothing,
+  so the policy drives the first step. Between two replies of the service, the client stack plays the newest reply
+  (`HoldLatestCommands`).
 - **Pose commands.** The harness refuses a pose command whose frame no source states. The client stack of the service
-  states the frame of each pose at `gripper` as the session opens, and `Takeover` puts the frames of both sources in
-  one entry of the episode. The site is the site that the rig states, `gripper`.
-- **The start of control.** At Take over, the rig gets the commands of the element of the press. While the policy
-  drives, the service sends the pose of each arm that the frame request gives, and the grip that the rig got last.
-  `Takeover` gives the teleoperator that grip as `control.grip.<arm>` (`CONTROL_GRIP`). So the arms do not jump at Take
-  over, and a Take over during a grasp keeps the grasp. The service ignores A and X until Take over. After Take over
-  each arm holds until the person turns its control on. The grip then holds until the trigger comes to it. At Hand back
-  control of each arm goes off.
+  states the frame of each pose at `gripper` as the session opens, and `Dagger` puts the frames of both sources in one
+  entry of the episode. The site is the site that the rig states, `gripper`.
+- **The start of control.** The clutch starts from the pose of the arm that the frame request gives, and from the grip
+  that the rig got last. `SwitchHold` gives that grip as `control.grip.<arm>` (`CONTROL_GRIP`). So the arms do not
+  jump at a takeover, and a takeover during a grasp keeps the grasp. While the person drives, the service sends a
+  target for each arm: an arm whose control is off holds at its last target. So a release of the clutch holds the arm,
+  and only the stick gives the rig back. The grip holds until the trigger comes to it. At Hand back control of each arm
+  goes off.
+- **A lost headset.** A frame with no controller data within the silence limit of the service holds each arm, also
+  while the policy drives. The policy gets the rig back only at Hand back.
 - **The step limit.** `Rig.step_limits` gives a `StepLimit` for each arm: the largest distance of a command from the
-  measured state of the arm, in joints, position, rotation and grip. After a switch, the rig keeps the commands that
-  it got last while the commands of the new driver are over the step limit of an arm. During the hold,
-  `control.source` stays the source whose commands the rig keeps, and the log names the cause. So at Hand back in
-  round 0 the arms hold, because `RoundZeroPolicy` commands the pose of the start of the episode. The person can take
-  over again. A simulated rig has no step limit.
-- **Round 0.** `Rig.round_0_driver` names the driver of the first step of round 0. A simulated rig with a scripted
-  expert names the teleoperator, so the expert drives from the start and does not hand back. `HardwareRig` names the
-  policy, because the teleop service starts each session with the policy as the driver. So on a rig the person presses
-  Take over at the start of each episode of round 0, after the episode starts.
+  measured state of the arm, in joints, position, rotation and grip. At each change of `dagger.active_policy`, in both
+  directions, `SwitchHold` keeps the commands that the rig got last while the newest commands of the new owner are over
+  the step limit of an arm. The newest commands of an owner include those of its steps before the switch. After a
+  switch, the command and the grip channel of each arm stay unchecked until a command of the new owner on them is
+  within the limit. So the first pose command after a grip command gets a check too. While the new owner has no command
+  on an unchecked channel, the hold stays on. During the hold, `dagger.active_policy` names the new owner, and the log names the cause. The record has `policy.dagger.hold` true
+  during the hold, and the DAgger reader puts no held step in a training episode. A simulated rig has no step limit.
+- **Round 0.** `RoundZeroPolicy` sends no command, so at Hand back in round 0 the arms stay where the person left them.
+  With a step limit, the rig holds the last commands of the person.
+  The person can take over again. The person takes over after each episode starts. A scripted expert takes over when
+  the source that drives leaves the path of the expert, or stops on it. After a takeover from a source that did not
+  move the arm, the expert never hands back.
 - **Sessions.** Each run of the console opens a session, so each episode opens one. The session waits for Ready on
   the headset before the episode starts, as in an eval. The service serves one session at a time.
 - **In simulation.** `LiftCubeRig` takes a `Teleoperator` in place of a scripted expert, as `HardwareRig` takes it.
   Its world then runs on virtual time no faster than the wall clock: the `wall_paced` world of pimm
-  ([`pimm/time.py`](../../pimm/time.py), `WallPacedClock`). Its `round_0_driver` is then the policy, so in round 0 the
-  person takes over after the episode starts, as on a rig.
+  ([`pimm/time.py`](../../pimm/time.py), `WallPacedClock`). In round 0 the person takes over after the episode starts,
+  as on a rig.
 
 ### The rig operator
 
@@ -219,10 +228,11 @@ The steps:
   `privileged` signals. `collect` in [`rounds.py`](rounds.py) runs `TaskDriver`
   ([`cli/eval/run.py`](../cli/eval/run.py)) on a `Harness` of the station, with `world.run`: the drivers each in a
   process of its own, and the rest in the process of the world. The DAgger reader keeps the observation keys of the
-  `Embodiment` as the observation of a step. `RoundZeroPolicy` holds each arm channel of `Embodiment.commands` at its
-  joints, and each grip channel at its `grip.<arm>` observation.
+  `Embodiment` as the observation of a step. `SwitchHold` gives `control.grip.<arm>` for each grip channel of
+  `Embodiment.commands`.
 - **`step_limits`.** The step limit of each arm ([The teleop device](#the-teleop-device)).
-- **`round_0_driver`.** The driver of the first step of round 0. A real rig names the policy.
+- **`dagger()`.** The policy of a Collect step: `SwitchHold(Dagger(policy, teleoperator), embodiment.commands,
+  step_limits)`. A rig does not change it.
 - **The config.** A config of the rig goes beside `lift_cube_rig` in [`cfg/dagger.py`](../cfg/dagger.py). It gives
   the cameras, the factories of the drivers, the address of the teleop service, and the license of the teleoperator. A
   config makes each value once, and a pimm receiver connects to one emitter only. So `Rig.station` calls the
@@ -237,26 +247,43 @@ rotation and 0.2 of the grip. `yambox_bottles` gives the rig, the task `bottles`
 VM and serves in `.venv-lerobot`. `test_hardware.py` runs round 0 of a `HardwareRig` with fake arms, the teleop service
 and a scripted headset.
 
+`yambox_bottles` is the config that is safe on the rig. Its teleoperator opens a takeover session, so a lost headset
+holds each arm. `Rig.dagger` puts `SwitchHold` around the `Dagger`, so each switch has the step limit. The `yam`
+extra conflicts with `lerobot_0_3_3`, so the policy server runs in the environment `.venv-lerobot`. On the rig host,
+make that environment once. Start the teleop service in one terminal. Then run the rounds in a second terminal, with
+the file of URLs of [Train on a Nebius GPU VM](#train-on-a-nebius-gpu-vm):
+
+```bash
+UV_PROJECT_ENVIRONMENT=.venv-lerobot uv sync --locked --extra lerobot_0_3_3
+uv run --locked positronic teleop
+uv run --locked --extra hardware --extra yam python -m positronic.dagger yambox_bottles --rounds=3 \
+  --output_dir=~/dagger/yambox-1 --trainer.urls=~/dagger/yambox-1.json --round_0_license=internal \
+  --rig.teleoperator.license=internal --model.license=internal --training_licenses='["internal"]'
+```
+
+`test_the_policy_of_the_yambox_rig_holds_at_each_switch_and_its_teleoperator_opens_a_takeover_session` builds that
+policy from the config.
+
 ### The identities and the licenses
 
 Each source states its identity and its license in its `meta()`, or a remote source in its server metadata. The harness
-writes the `meta()` of the `Takeover` under `inference.policy`. That is the `meta()` of the policy, with the `meta()` of
-the teleoperator under `inference.policy.teleoperator`. The metadata of a remote server goes under
-`inference.policy.server`.
+writes the `meta()` of the `Dagger` under `inference.policy`: `type` is `dagger`, with the `meta()` of the policy under
+`inference.policy.base` and the `meta()` of the teleoperator under `inference.policy.manager`. The metadata of a remote
+server goes under `server` of its source, such as `inference.policy.base.server`.
 
 | Source | Identity | License | On a rig |
 |---|---|---|---|
-| `policy` in round 0 | `RoundZeroPolicy.meta()`: `type` is `dagger_round_0` | `round_0_license` of the config of `run` | The same |
-| `policy` after round 0 | The metadata of the ACT server: `type` is `act` | `--model.license`, from the `license` of `lerobot_act` | The same. The license depends on the training data and the backbone weights, so the owner of the records of the rig sets it |
-| `teleoperator` | `Teleoperator.meta()`: `type` is `teleoperator`. The metadata of the teleop service goes under `inference.policy.teleoperator.server`: `type` is `teleop` | The `license` of `Teleoperator`, from the config of the rig | `Teleoperator` states no identity of the person |
+| `base` in round 0 | `RoundZeroPolicy.meta()`: `type` is `dagger_round_0` | `round_0_license` of the config of `run` | The same |
+| `base` after round 0 | The metadata of the ACT server: `type` is `act` | `--model.license`, from the `license` of `lerobot_act` | The same. The license depends on the training data and the backbone weights, so the owner of the records of the rig sets it |
+| `manager` | `Teleoperator.meta()`: `type` is `dagger_teleoperator`. The metadata of the teleop service goes under `inference.policy.manager.server`: `type` is `teleop` | The `license` of `Teleoperator`, from the config of the rig | `Teleoperator` states no identity of the person |
 
 In simulation, the scripted expert states the license that the config of the rig gives it: `license` of
 `lift_cube_expert`, or `license` of `banana_in_bowl_expert`.
 
 `run` takes `training_licenses`, the licenses that allow training. The DAgger reader drops each record in which a
-source that drove or that a step used has a license that is not in that set, a missing license, or no metadata entry
-([`license.py`](license.py)). `run` stops with an error before the first episode when `training_licenses` does not have
-the license of the round 0 policy, of the model or of the teleoperator.
+source that drove, as `policy.dagger.active_policy` names it, has a license that is not in that set, a missing license, or no
+metadata entry ([`license.py`](license.py)). `run` stops with an error before the first episode when
+`training_licenses` does not have the license of the round 0 policy, of the model or of the teleoperator.
 
 ## A rehearsal in simulation
 
@@ -279,8 +306,8 @@ it before a run on a rig.
    ```
 
 3. Open the page that the banner of the service prints, in the browser of the headset.
-4. Press B for Ready. The episode starts, and `RoundZeroPolicy` drives. Then take over, drive and hand back with the
-   buttons of [DAgger takeovers](../teleop/README.md#dagger-takeovers).
+4. Press B for Ready. The episode starts, and `RoundZeroPolicy` drives: it holds the arm still. Then take over, drive
+   and hand back with the buttons of [DAgger takeovers](../teleop/README.md#dagger-takeovers).
 
 - **The output folder.** `run` refuses a folder that has files. Give a new `--output_dir` for each run.
 - **The view.** The headset shows the exterior camera, `image.exterior`. The person stands behind the arm
@@ -290,8 +317,7 @@ it before a run on a rig.
   cameras of `lift_cube_rig` at that pace. On a host with 48 CPU cores, no GPU and a load of about 130, 3 s of world
   time took 29 s of wall time. EGL rendered on the CPU there (`MUJOCO_GL=egl`). With no camera, 2 s of world time took
   2.7 s.
-- **Round 0.** `RoundZeroPolicy` commands the joints of the first step. A simulated rig has no step limit, so at Hand
-  back the arm goes back to these joints.
+- **Round 0.** `RoundZeroPolicy` sends no command, so at Hand back the arm stays where the person left it.
 - **After the episode.** The records are in `round_0/records` of the output folder. The run then goes on to the
   Extract and the Train steps of round 0, and the Train step runs LeRobot ACT. Stop the run after the episode when you
   need no checkpoint.

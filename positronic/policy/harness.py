@@ -463,10 +463,9 @@ class Harness(pimm.ControlSystem):
     handles completions before advancing time, including unrestricted chains of calls at one instant.
 
     Recording samples observations and privileged inputs before policy calls and at ``recording_hz`` between
-    them. Each pass resets the sampling deadline. Harness appends commands and the ``outputs`` of each step after
-    emission, and waits for writer finalization before answering the rollout. A rollout without a writer records
-    nothing. Two outputs of a step that name one signal fail the step. A ``done`` payload that names an item outside
-    ``eval_keys.NAMESPACE`` fails the episode.
+    them. Each pass resets the sampling deadline. Harness appends commands after emission and waits for writer
+    finalization before answering the rollout. A rollout without a writer records nothing. A ``done`` payload that
+    names an item outside ``eval_keys.NAMESPACE`` fails the episode.
 
     Each ``perform_task`` call runs one ``Rollout`` until its deadline, a truthy ``done`` signal, an e-stop, or the
     return of the policy run. A ``done`` or a return after the deadline counts as a timeout. When a ``done`` and a
@@ -638,19 +637,6 @@ class Harness(pimm.ControlSystem):
         emitted = emission_time(self._clock)
         return pimm.Time(**emitted, **self._harness_coordinates(emitted[EMITTED_WORLD], emitted[EMITTED_WALL]))
 
-    @staticmethod
-    def _output_signals(outputs: Mapping[str, Any]) -> dict[str, Any]:
-        """The signals of ``outputs`` under ``policy_keys.OUTPUT_PREFIX``, a dict value expanded as a serializer's value
-        is. Raise when two outputs name one signal."""
-        signals: dict[str, Any] = {}
-        for name, value in outputs.items():
-            for full_name, entry in expand_suffixed(f'{policy_keys.OUTPUT_PREFIX}{name}', value):
-                if full_name in signals:
-                    raise PolicyCommandError(f'The outputs of the step name {full_name!r} twice')
-                if entry is not None:
-                    signals[full_name] = entry
-        return signals
-
     def _convert_and_record(
         self,
         name: str,
@@ -821,14 +807,14 @@ class Harness(pimm.ControlSystem):
                         f'The step names {unknown}, and the embodiment takes only {sorted(self._embodiment.commands)}'
                     )
                 refuse_unstated_pose_commands(step.commands, stated_poses)
-                outputs = self._output_signals(step.outputs)
                 emit_started_ns = time.perf_counter_ns()
                 self._telemetry.step()
-                output_time = self._record_time() if outputs and self._writer is not None else None
+                output_time = self._record_time() if self._writer is not None and step.outputs else None
                 messages = {name: self.commands[name].emit(value) for name, value in step.commands.items()}
                 step_ms[telemetry_keys.ATTR_STEP_EMIT_MS] = (time.perf_counter_ns() - emit_started_ns) / 1e6
                 if self._writer is not None:
                     if output_time is not None:
+                        outputs = {f'{policy_keys.OUTPUT_PREFIX}{k}': v for k, v in step.outputs.items()}
                         self._append(outputs, output_time)
                     for name, message in messages.items():
                         self._convert_and_record(name, message, self._embodiment.commands[name].serializer)

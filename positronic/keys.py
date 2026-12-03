@@ -104,6 +104,9 @@ EE_POSE = f'{ROBOT_STATE}{EE_POSE_SUFFIX}'
 EE_WRENCH = f'{ROBOT_STATE}{EE_WRENCH_SUFFIX}'
 ROBOT_STATUS = f'{ROBOT_STATE}{STATUS_SUFFIX}'
 GRIP = 'grip'
+# The grip command that the rig got last, for each arm by ``arm_channel``, or the measured grip before the first one. A
+# ``SwitchHold`` adds it to the observation, so a teleoperator that takes over during a grasp keeps the grip.
+CONTROL_GRIP = 'control.grip'
 # The embodiment an observation came from, so a multi-embodiment policy can tell which robot it is driving.
 DESCRIPTOR = 'descriptor'
 # The prefix that identifies a camera on the wire: an embodiment declares its cameras by naming

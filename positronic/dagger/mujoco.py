@@ -13,7 +13,6 @@ from positronic.cfg.embodiment import mujoco_franka
 from positronic.dagger.expert import object_key
 from positronic.dagger.lift_cube import CUBE, CUBE_NAME, LiftCubeDone
 from positronic.dagger.rounds import MakeTeleoperator, Rig, Station
-from positronic.dagger.takeover import Driver
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.simulator.mujoco.sim import MujocoSim
 from positronic.simulator.mujoco.transforms import MujocoSceneTransform
@@ -99,10 +98,6 @@ class LiftCubeRig(Rig):
         self._loaders = tuple(loaders)
         self._teleoperator = teleoperator
         self._cameras = dict(cameras or {})
-
-    @property
-    def round_0_driver(self) -> Driver:
-        return Driver.POLICY if isinstance(self._teleoperator, Teleoperator) else Driver.TELEOPERATOR
 
     @contextmanager
     def station(self) -> Iterator[Station]:

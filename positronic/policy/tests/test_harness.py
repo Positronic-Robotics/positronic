@@ -2765,8 +2765,7 @@ def test_a_step_records_each_output_once_before_its_commands_with_the_number_of_
             count = 0
             while True:
                 count += 1
-                outputs = {'probe.count': count, 'probe.arm': {'.pose': np.array([0.0, count]), '.mode': None}}
-                yield Step({MOTOR: count}, runtime.time_ns + 5_000_000, outputs=outputs)
+                yield Step({MOTOR: count}, runtime.time_ns + 5_000_000, outputs={'probe.count': count})
 
     h.observation.emit(10)
     answer = h.caller(Rollout(Task('report', None), Report(), h.dataset))
@@ -2776,37 +2775,17 @@ def test_a_step_records_each_output_once_before_its_commands_with_the_number_of_
     assert not answer.done()
     records = [record for record in h.dataset.episodes[0].records if record[0] != eval_keys.INSTRUCTION]
     names = [name for name, _, _ in records]
-    count, pose = 'policy.probe.count', 'policy.probe.arm.pose'
-    assert names == [POSITION, count, pose, MOTOR, count, pose, MOTOR]
+    count = 'policy.probe.count'
+    assert names == [POSITION, count, MOTOR, count, MOTOR]
     counts = [(data, ts[HARNESS_STEP], ts[HARNESS_WORLD]) for name, data, ts in records if name == count]
     assert counts == [(1, 0, 0), (2, 1, 5_000_000)]
     command_walls = [ts[EMITTED_WALL] for name, _, ts in records if name == MOTOR]
     count_walls = [ts[EMITTED_WALL] for name, _, ts in records if name == count]
     assert all(output <= command for output, command in zip(count_walls, command_walls, strict=True))
-    poses = [data.tolist() for name, data, _ in records if name == pose]
-    assert poses == [[0.0, 1.0], [0.0, 2.0]]
     for name, _, ts in records:
         if name.startswith('policy.'):
             assert set(ts) == {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD, HARNESS_STEP}
             assert ts[HARNESS_WORLD] == ts[EMITTED_WORLD]
-
-
-@pytest.mark.parametrize('records', [True, False], ids=['recording', 'no_writer'])
-def test_two_outputs_that_name_one_signal_fail_the_step_before_its_commands(episode_harness, records):
-    h = episode_harness
-
-    class Clash(Policy):
-        def run(self, runtime):
-            yield
-            while True:
-                yield Step({MOTOR: 1}, runtime.time_ns, outputs={'probe': {'.x': 1}, 'probe.x': 2})
-
-    h.observation.emit(10)
-    answer = h.caller(Rollout(Task('clash', None), Clash(), h.dataset if records else None))
-    next(h.loop)
-    with pytest.raises(PolicyCommandError, match=re.escape('policy.probe.x')):
-        answer.result()
-    assert h.commands.values == []
 
 
 @pytest.mark.parametrize('name', ['probe.fault', eval_keys.NAMESPACE], ids=['other_namespace', 'the_namespace'])

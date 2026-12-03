@@ -7,15 +7,15 @@ table top. The expert lifts the cube with the Franka arm. It reads the pose of t
     done = LiftCubeDone()
     world.connect(sim.gt_state, done.gt_state)
     expert = LiftCubeExpert('internal', world.pair(sim.gt_state))
-    rollout = Rollout(task, Takeover(policy, expert, serializers), writer)
+    rollout = Rollout(task, SwitchHold(Dagger(policy, expert), embodiment.commands, {}), writer)
 
 At each step the expert picks its sub-goal from the state: the grasp sub-goals of ``expert.Grasp``, or up past
 ``LIFT_HEIGHT`` with the cube in the grip. So it can take over at any pose and grip.
 
-Each element also carries the press fields of a console. The expert presses Take over when the source that drives
-leaves its path, drives to its next sub-goal, and presses Hand back. It does not hand back before the grip holds the
-cube, so that a correction before the grasp holds the descent too. An expert that drives from the start of the episode,
-as in round 0 of DAgger, never hands back.
+The expert sends no commands while it watches. It takes over when the source that drives leaves its path, drives to
+its next sub-goal, and hands back. It does not hand back before the grip holds the cube, so that a correction before
+the grasp holds the descent too. An expert that takes over from a source that did not move the arm, as in round 0 of
+DAgger, never hands back.
 """
 
 from collections.abc import Iterator, Mapping

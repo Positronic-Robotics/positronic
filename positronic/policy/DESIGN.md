@@ -351,8 +351,7 @@ samples every millisecond; each sampling pass resets that deadline. Reused input
 original timestamps and are not written twice. Privileged inputs stay outside policy observations.
 Inputs include receipt timestamps; commands use the emission timestamps returned by `emit()`.
 The harness also records the `outputs` of each step of the outermost policy once, under `policy.<name>`. These are the
-values that a run chooses to record itself. A dict value expands into suffixed signals, as the value of a serializer
-does. Two outputs that name one signal fail the step.
+values that a run chooses to record itself.
 Harness adds `harness.world` and `harness.wall` to every sample, marking when it reads an input
 or emits a command. It also adds `harness.step`, the step number. A command has the number of its step. Each other
 sample, such as an input, has the count of the steps before it. So an input that a step reads has the number of that
@@ -416,7 +415,9 @@ Codecs decode commands, including empty ones, while
 preserving outputs and the requested wake-up time.
 
 `--policy=.dagger` runs the configured `base` and `manager` policies on the same observations.
-The defaults are a remote model and the local teleop service. Use `--policy.base.address.host`
+The defaults are a remote model and the local teleop service. It is for a simulator only: when the person is gone, a
+plain teleop session sends frames with no commands, so the base gets the robot. A rig runs the DAgger rounds of
+`positronic/dagger`, whose takeover session holds each arm when the person is gone. Use `--policy.base.address.host`
 to select a model host and `--policy.manager` to select a different manager.
 The selector asks for the earlier child deadline and advances both policies on each observation.
 Any manager command selects the manager for the whole robot. To keep control between replies,

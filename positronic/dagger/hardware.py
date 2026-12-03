@@ -8,8 +8,8 @@ from typing import Any, Protocol
 
 import pimm
 from positronic import telemetry
+from positronic.dagger.hold import StepLimit
 from positronic.dagger.rounds import Rig, Station
-from positronic.dagger.takeover import Driver, StepLimit
 from positronic.eval import Embodiment
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Policy
@@ -25,8 +25,8 @@ class RigOperatorInputs(Protocol):
 
 class HardwareRig(Rig):
     """A real rig with no platform. ``embodiment`` makes the drivers, and ``rig_operator`` the inputs of the rig
-    operator, in the world of each Collect step. ``teleoperator`` is the person, who takes over by a press of their
-    own, also in round 0. ``step_limits`` gives the step limit of each arm. The drivers run in processes of their own,
+    operator, in the world of each Collect step. ``teleoperator`` is the person, who takes over with the clutch, also in
+    round 0. ``step_limits`` gives the step limit of each arm. The drivers run in processes of their own,
     and the rest in the process of the world. A driver opens its device only when its world starts it."""
 
     def __init__(
@@ -44,10 +44,6 @@ class HardwareRig(Rig):
     @property
     def step_limits(self) -> Mapping[str | None, StepLimit]:
         return self._step_limits
-
-    @property
-    def round_0_driver(self) -> Driver:
-        return Driver.POLICY
 
     @contextmanager
     def station(self) -> Iterator[Station]:

@@ -27,23 +27,22 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import configuronic as cfn
-import numpy as np
 from positronic_wire.wire import SESSION_PATH, HostPortAddress
 
 import pimm
-from positronic import keys, wire
+from positronic import wire
 from positronic.cli.eval.run import TaskDriver
+from positronic.dagger.hold import StepLimit, SwitchHold
 from positronic.dagger.keys import NO_LICENSE
 from positronic.dagger.license import LicenseRule
 from positronic.dagger.reader import DaggerDataset
-from positronic.dagger.takeover import Driver, StepLimit, Takeover
 from positronic.dagger.training_data import write_training_data
 from positronic.dataset.dataset import DatasetWriter
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
-from positronic.drivers.roboarm.command import JointPosition
 from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
-from positronic.policy.base import Commands, Obs, Policy, PolicyRun, Runtime, Step
+from positronic.policy.base import Policy, PolicyRun, Runtime, Step
+from positronic.policy.dagger import Dagger
 from positronic.policy.harness import Harness
 from positronic.policy.keys import LICENSE, TYPE
 from positronic.policy.remote import RemotePolicy
@@ -59,42 +58,22 @@ CHECKPOINT = 'checkpoint'
 ROUND_FOLDERS = (RECORDS, TRAINING_DATA, CONVERTED, CHECKPOINT)
 
 
-def _hold(commands: Collection[str], obs: Obs) -> Commands:
-    """The commands on the channels ``commands`` that keep each arm at the joints and the grip that ``obs`` gives."""
-    held: Commands = {}
-    for channel in commands:
-        base, _, name = channel.partition('.')
-        arm = name or None
-        if base == keys.ROBOT_COMMAND:
-            joints = obs[f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.JOINTS_SUFFIX}']
-            held[channel] = JointPosition(positions=np.asarray(joints))
-        elif base == keys.TARGET_GRIP:
-            held[channel] = float(obs[keys.arm_channel(keys.GRIP, arm)])
-        else:
-            raise ValueError(
-                f'The round 0 policy commands only {keys.ROBOT_COMMAND} and {keys.TARGET_GRIP}, not {channel}'
-            )
-    return held
-
-
 class RoundZeroPolicy(Policy):
-    """The driver of DAgger round 0. At each step it commands the joints and the grip of the first observation, on
-    the command channels ``commands`` of the rig."""
+    """The driver of DAgger round 0. It sends no command, so the arms stay where they are until the teleoperator takes
+    over, and after each hand back."""
 
     WIRE_NAME = 'dagger_round_0'
 
-    def __init__(self, license: str, commands: Collection[str]):
+    def __init__(self, license: str):
         self._license = license
-        self._commands = tuple(commands)
 
     def meta(self) -> dict[str, Any]:
         return {TYPE: self.WIRE_NAME, LICENSE: self._license}
 
     def run(self, runtime: Runtime) -> PolicyRun:
-        obs = yield
-        commands = _hold(self._commands, obs)
+        yield
         while True:
-            yield Step(dict(commands), runtime.time_ns + PERIOD_NS)
+            yield Step({}, runtime.time_ns + PERIOD_NS)
 
 
 @dataclass(frozen=True)
@@ -118,14 +97,12 @@ class Rig(ABC):
     @property
     def step_limits(self) -> Mapping[str | None, StepLimit]:
         """The step limit of each arm, by the arm name of its channels. After a switch, the rig keeps the commands that
-        it got last while the commands of the new driver are over the step limit of an arm. None by default."""
+        it got last while the commands of the new owner are over the step limit of an arm. None by default."""
         return {}
 
-    @property
-    def round_0_driver(self) -> Driver:
-        """The driver of the first step of round 0, where the policy only holds the arms: the teleoperator by default,
-        so that a scripted expert drives from the start."""
-        return Driver.TELEOPERATOR
+    def dagger(self, station: Station, policy: Policy) -> SwitchHold:
+        """The policy of a Collect step on ``station``: ``policy``, until the teleoperator of the station takes over."""
+        return SwitchHold(Dagger(policy, station.teleoperator), station.embodiment.commands, self.step_limits)
 
     @abstractmethod
     def station(self) -> AbstractContextManager[Station]:
@@ -253,14 +230,11 @@ def _served(model: ModelCommands, checkpoint: Path) -> Iterator[RemotePolicy]:
         yield policy
 
 
-def _policy(
-    index: int, embodiment: Embodiment, round_0_license: str, model: ModelCommands, output: Path
-) -> AbstractContextManager[Policy]:
-    """The policy of DAgger round ``index`` for the context: ``RoundZeroPolicy`` on the command channels of
-    ``embodiment`` in round 0, and in a later round the policy server of ``model`` for the checkpoint of the round
-    before."""
+def _policy(index: int, round_0_license: str, model: ModelCommands, output: Path) -> AbstractContextManager[Policy]:
+    """The policy of DAgger round ``index`` for the context: ``RoundZeroPolicy`` in round 0, and in a later round the
+    policy server of ``model`` for the checkpoint of the round before."""
     if index == 0:
-        return nullcontext(RoundZeroPolicy(round_0_license, embodiment.commands))
+        return nullcontext(RoundZeroPolicy(round_0_license))
     return _served(model, round_folders(output, index - 1)[CHECKPOINT])
 
 
@@ -294,27 +268,23 @@ def _round(
     can take over from the policy of the round, the training data of ``data`` and of this round, and the convert and
     the train steps of ``model`` on ``trainer``. The value is ``data`` with the data of this round."""
     folders = round_folders(output, index)
-    with rig.station() as station, _policy(index, station.embodiment, round_0_license, model, output) as policy:
+    with rig.station() as station, _policy(index, round_0_license, model, output) as policy:
         teleoperator = station.teleoperator
         _check_license(license_rule, 'the teleoperator', teleoperator.meta().get(LICENSE, NO_LICENSE))
-        serializers = {name: command.serializer for name, command in station.embodiment.commands.items()}
-        first_driver = rig.round_0_driver if index == 0 else Driver.POLICY
-        takeover = Takeover(policy, teleoperator, serializers, rig.step_limits, driver=first_driver)
-        collect(station, tasks, takeover, LocalDatasetWriter(folders[RECORDS]))
+        collect(station, tasks, rig.dagger(station, policy), LocalDatasetWriter(folders[RECORDS]))
     records = LocalDataset(folders[RECORDS])
     this_round = DaggerDataset(records, station.embodiment.observations.keys(), model.labels, license_rule)
     data = [*data, this_round]
     write_training_data(data, folders[TRAINING_DATA])
     logging.info(
         'Round %d: %d episodes, %d did the task, the license rule drops %d; %d teleoperator runs of %d steps in '
-        'all; steps with no shadow action: %s. The training data has %d episodes of rounds 0 to %d.',
+        'all. The training data has %d episodes of rounds 0 to %d.',
         index,
         len(records),
         sum(bool(record.static.get(eval_keys.SUCCESS)) for record in records),
         this_round.dropped_records,
         len(this_round),
-        sum(len(each.episode[model.labels[0]]) for each in this_round.runs),
-        dict(this_round.steps_without_shadow),
+        sum(len(episode[model.labels[0]]) for episode in this_round.runs),
         sum(len(each) for each in data),
         index,
     )

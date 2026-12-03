@@ -8,7 +8,6 @@ round driver writes it as a positronic dataset::
     rule = LicenseRule({'apache-2.0'})
     rounds = [DaggerDataset(LocalDataset(path), embodiment.observations, labels, rule) for path in record_paths]
     write_training_data(rounds, output)
-    steps_without_shadow = [round_data.steps_without_shadow for round_data in rounds]
 """
 
 from positronic.dagger.reader import RECORD_UID
