@@ -12,6 +12,7 @@ from positronic_wire.wire import SESSION_PATH, UnixSocketAddress
 import pimm
 from positronic import keys
 from positronic.cfg import dagger
+from positronic.dagger import keys as dagger_keys
 from positronic.dagger.hardware import HardwareRig
 from positronic.dagger.license import RECORDED_CONTROL_SOURCE
 from positronic.dagger.presigned import PresignedTrainer, write_rig_urls
