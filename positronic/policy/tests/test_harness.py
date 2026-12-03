@@ -2969,10 +2969,10 @@ def test_robot_state_serializer_emits_the_status_beside_the_pose(status):
     assert serialized[keys.STATUS_SUFFIX] is status
 
 
-def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, ticks=1, commands=None):
+def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, ticks=1, commands=None, writer=None):
     """Run one episode of ``policy`` for ``ticks`` world ticks on a robot embodiment that reports the poses
     ``static_meta`` states, and whose arm publishes ``robot_meta`` and stands at ``[0.1, 0.2, 0.3]``. Append each
-    robot command the rig gets to ``commands``."""
+    robot command the rig gets to ``commands``. ``writer`` records the episode."""
     with pimm.World(virtual_time=True) as world:
         device = Passive()
         state_out = pimm.ControlSystemEmitter(device)
@@ -3001,7 +3001,7 @@ def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, ticks=1, com
         loop = world.start([harness, device])
         try:
             state_out.emit(make_robot_state([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]))
-            answer = caller(Rollout(Task('move', None), policy, None))
+            answer = caller(Rollout(Task('move', None), policy, writer))
             for _ in range(ticks):
                 next(loop)
             done.emit({eval_keys.SUCCESS: True})
@@ -3013,6 +3013,41 @@ def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, ticks=1, com
         finally:
             world.request_stop()
             list(loop)
+
+
+BOX = {
+    roboarm_keys.BOUNDS_HASH: '0123456789abcdef',
+    roboarm_keys.BOUNDS_BASE_POSE: np.eye(4).tolist(),
+    roboarm_keys.BOUNDS_SIDES: [
+        {
+            roboarm_keys.SIDE_NAME: 'desk',
+            roboarm_keys.SIDE_KIND: 'surface',
+            roboarm_keys.SIDE_NORMAL: [0.0, 0.0, 1.0],
+            roboarm_keys.SIDE_OFFSET: -0.015,
+            roboarm_keys.SIDE_PAD_ALLOWANCE: 0.004,
+            roboarm_keys.SIDE_RIGID_ALLOWANCE: -0.01,
+        }
+    ],
+}
+
+
+def test_the_box_in_the_robot_model_is_in_the_static_meta_of_the_recorded_episode(tmp_path):
+    policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
+    robot_meta = {**bundled_franka_model(), roboarm_keys.WORKSPACE_BOUNDS: BOX}
+    answer = run_robot_rollout(policy, robot_meta=robot_meta, writer=LocalDatasetWriter(tmp_path))
+
+    assert answer.result()[eval_keys.TERMINATED] is True
+    [episode] = LocalDataset(tmp_path)
+    assert episode.static[roboarm_keys.WORKSPACE_BOUNDS] == BOX
+
+
+def test_a_robot_model_with_no_box_records_no_box(tmp_path):
+    policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
+    answer = run_robot_rollout(policy, robot_meta=bundled_franka_model(), writer=LocalDatasetWriter(tmp_path))
+
+    assert answer.result()[eval_keys.TERMINATED] is True
+    [episode] = LocalDataset(tmp_path)
+    assert roboarm_keys.WORKSPACE_BOUNDS not in episode.static
 
 
 def test_a_policy_that_states_no_frames_observes_no_pose():
