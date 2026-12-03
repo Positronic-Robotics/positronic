@@ -778,14 +778,16 @@ class _Arm(DriverRun[command.CommandType]):
             np.minimum(lower, sent + np.minimum(step, 0.0)) - sent,
             np.maximum(upper, sent + np.maximum(step, 0.0)) - sent,
         )
+        farthest = float(np.max(np.abs(step)))
         if cap is not None:
-            # Each joint changes its speed within the cap and can stop at its limits within it, as ``step`` does
+            # Each joint changes its speed within the cap, can stop at its limits within it, and turns no farther than
+            # the farthest joint of ``step``, as ``step`` does
             accel, elapsed = cap.accel, cap.elapsed
             coast, change = cap.speed * elapsed, accel * elapsed**2
             least = np.maximum(coast - change, -_stop_speed(sent - lower, accel, elapsed) * elapsed)
             most = np.minimum(coast + change, _stop_speed(upper - sent, accel, elapsed) * elapsed)
+            least, most = np.maximum(least, -farthest), np.minimum(most, farthest)
             low, high = np.maximum(low, np.minimum(least, step)), np.minimum(high, np.maximum(most, step))
-        farthest = float(np.max(np.abs(step)))
         chosen: dict[tuple[int, int], tuple[np.ndarray, float]] = {}  # the row and the bound of a point and an obstacle
         for _ in range(self._CLEAR_ROUNDS):
             pairs, bounds = near(step)
@@ -809,8 +811,8 @@ class _Arm(DriverRun[command.CommandType]):
                         chosen[int(pairs.point[i]), int(pairs.box[i])] = (gaps.row(pairs, i), float(bounds[i]))
             rows, row_bounds = zip(*(chosen[key] for key in sorted(chosen)), strict=True)
             step = np.clip(bounded_step(step, np.array(rows), np.array(row_bounds)), low, high)
-            # A shorter step keeps each bound of zero or less, and curves less
-            step = step * min(1.0, farthest / max(float(np.max(np.abs(step))), 1e-12))
+            if cap is None:  # a shorter step keeps each bound of zero or less, and curves less
+                step = step * min(1.0, farthest / max(float(np.max(np.abs(step))), 1e-12))
         pairs, bounds = near(step)
         moves = gaps.approach(pairs, step)
         shrinks = moves < bounds
