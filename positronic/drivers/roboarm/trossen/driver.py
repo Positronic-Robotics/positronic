@@ -462,7 +462,10 @@ class _Arm(DriverRun[command.CommandType]):
             case command.JointPosition(positions):
                 target, self._anchor = np.asarray(positions, dtype=np.float64), None
             case command.JointDelta(velocities=delta):
-                target = (self._target if streamed else self.q) + np.asarray(delta, dtype=np.float64)
+                step = np.asarray(delta, dtype=np.float64)
+                if step.shape != (len(TROSSEN_JOINT_NAMES),):  # one number would broadcast across every joint
+                    raise ValueError(f'{cmd} moves {step.size} joints, not {len(TROSSEN_JOINT_NAMES)}')
+                target = (self._target if streamed else self.q) + step
                 self._anchor = None
             case command.CartesianPosition(pose):
                 target = self._ik(pose, streamed=streamed)

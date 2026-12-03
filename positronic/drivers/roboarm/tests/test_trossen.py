@@ -428,7 +428,7 @@ def test_a_joint_target_outside_the_range_is_clipped_to_it_and_said_so(caplog):
 
 
 def test_a_joint_target_that_is_not_six_finite_joints_moves_nothing(caplog):
-    """One number broadcasts across all six limits, and a NaN clips to itself: neither may reach the arm."""
+    """One number broadcasts across all six joints, and a NaN clips to itself: neither may reach the arm."""
     arm = FakeArm()
     driver, _, loop = _driven(arm)
     commands = ManualCommandReceiver()
@@ -436,8 +436,12 @@ def test_a_joint_target_that_is_not_six_finite_joints_moves_nothing(caplog):
     _homed(loop)
     home = _held(arm)
 
-    for target in (np.array([0.5]), np.array([0.5, np.nan, 0.5, 0.0, 0.0, 0.0])):
-        commands.push(command.JointPosition(target))
+    for cmd in (
+        command.JointPosition(np.array([0.5])),
+        command.JointPosition(np.array([0.5, np.nan, 0.5, 0.0, 0.0, 0.0])),
+        command.JointDelta(np.array([0.1])),
+    ):
+        commands.push(cmd)
         _settle(loop, ticks=5)
 
     np.testing.assert_allclose(_held(arm), home)
