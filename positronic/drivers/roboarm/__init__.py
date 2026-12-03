@@ -101,6 +101,7 @@ class State(ABC):
         """The report of the guard while the arm holds a workspace box; None with no box."""
         return None
 
+    # rules-allow: widened-contract — an arm whose driver holds back a target reports it; another has none, as guard
     @property
     def at_reach_limit(self) -> bool | None:
         """Whether the driver held back the last target it took because the target is past the reach of the arm: it

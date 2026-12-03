@@ -16,7 +16,7 @@ client stack:
 - `hold_latest_commands` emits the latest operator commands on every tick until the next reply replaces them;
 - `change_ee_frame` states the grip point `gripper` as the frame of the pose and of the target of each arm;
 - `observation_codec` sends the task, the pose and the grip of each arm, and the camera images of the robot;
-  `select_present_fields` sends the reach limit of each arm whose driver tells it;
+  `select_observation_fields` sends the reach limit of each arm whose driver tells it;
 - `absolute_position_action` decodes a pose and grip for one arm. A two-arm session uses two instances in parallel,
   one for `action.left` and one for `action.right`. `end_command` gives the end of a trial to `end_on_field`.
 - `encode_images` sends each camera image as JPEG. With the session parameter `video_bitrate`, `encode_video` sends

@@ -31,28 +31,26 @@ def bimanual_joints_state(data: dict[str, Any]) -> np.ndarray:
 
 
 class SelectObservationFields(Codec):
-    """Select and rename literal input fields; contribute no decoded commands."""
+    """Select and rename literal input fields; contribute no decoded commands. With ``skip_missing``, a source that
+    the input lacks gives no field, for a signal that only some embodiments send."""
 
     WIRE_NAME = 'select_observation_fields'
 
-    def __init__(self, mapping: dict[str, str]):
+    def __init__(self, mapping: dict[str, str], *, skip_missing: bool = False):
         self._mapping = dict(mapping)
+        self._skip_missing = skip_missing
 
     def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+        if self._skip_missing:
+            return {name: data[source] for name, source in self._mapping.items() if source in data}
         return {name: data[source] for name, source in self._mapping.items()}
 
     def to_spec(self):
-        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'mapping': dict(self._mapping)}}
-
-
-class SelectPresentFields(SelectObservationFields):
-    """Select and rename the literal input fields that the input has. A source that the input lacks gives no field,
-    for a signal that only some embodiments send."""
-
-    WIRE_NAME = 'select_present_fields'
-
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
-        return {name: data[source] for name, source in self._mapping.items() if source in data}
+        args: dict[str, Any] = {'mapping': dict(self._mapping)}
+        # A remote reader of an older release takes no `skip_missing`, so a spec that does not skip leaves it out.
+        if self._skip_missing:
+            args['skip_missing'] = True
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args}
 
 
 FieldComparator = Callable[[Any, Any], bool]

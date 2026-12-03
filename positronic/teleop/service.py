@@ -46,7 +46,7 @@ from positronic.policy.codecs import (
     EncodeImages,
     EncodeVideo,
     EndCommand,
-    SelectPresentFields,
+    SelectObservationFields,
     StateObservationCodec,
 )
 from positronic.policy.codecs.image import image_observation
@@ -1117,7 +1117,7 @@ class TeleopModel(Model):
             poses += [pose, f'{command}{keys.POSE_SUFFIX}', command]
         observation = (
             StateObservationCodec(state, task_field=TASK)
-            & SelectPresentFields(reach)
+            & SelectObservationFields(reach, skip_missing=True)
             & image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.AREA)
         )
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))

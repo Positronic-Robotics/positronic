@@ -18,7 +18,7 @@ from positronic.policy.codecs.observation import (
     ChangesOnly,
     PackFields,
     RenameObservationFields,
-    SelectPresentFields,
+    SelectObservationFields,
     StateObservationCodec,
     bimanual_joints_state,
 )
@@ -415,11 +415,20 @@ def test_observation_renaming_preserves_training_and_native_results():
     assert codec.decode(result) is result
 
 
-def test_selecting_present_fields_renames_each_source_that_the_input_has_and_skips_the_others():
-    codec = from_spec(SelectPresentFields({'reach.left': 'left.reach', 'reach.right': 'right.reach'}).to_spec())
-    assert isinstance(codec, SelectPresentFields)
+def test_selecting_fields_with_skip_missing_renames_each_source_that_the_input_has_and_skips_the_others():
+    codec = from_spec(
+        SelectObservationFields({'reach.left': 'left.reach', 'reach.right': 'right.reach'}, skip_missing=True).to_spec()
+    )
+    assert isinstance(codec, SelectObservationFields)
     assert codec.encode({'left.reach': True, 'other': 1}) == {'reach.left': True}
     assert codec.encode({}) == {}
+
+
+def test_selecting_fields_without_skip_missing_refuses_an_input_that_lacks_a_source():
+    codec = from_spec(SelectObservationFields({'reach.left': 'left.reach'}).to_spec())
+    assert isinstance(codec, SelectObservationFields)
+    with pytest.raises(KeyError, match='left.reach'):
+        codec.encode({'other': 1})
 
 
 def test_observation_encode_images_and_state_shapes():
