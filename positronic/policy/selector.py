@@ -1,0 +1,144 @@
+"""A selector runs named sources on each observation, and a pick rule names the source that drives."""
+
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
+from enum import StrEnum
+from functools import partial
+from typing import Any
+
+from positronic.drivers.roboarm.ik import ee_frames
+from positronic.drivers.roboarm.keys import EE_FRAMES
+from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry, parse_ee_frames
+from positronic.policy import control, keys
+from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic.policy.executor import ExecutionRuntime
+from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
+from positronic.utils import merge_compatible
+from positronic.utils.lazy import OverlayMapping
+
+
+class Role(StrEnum):
+    """How the loop treats a source. The loop calls each helper before each driver."""
+
+    # Its end ends the run at once.
+    HELPER = 'helper'
+    # The loop does not call it after its end. Its end ends the run at the first step where no helper drives.
+    DRIVER = 'driver'
+
+
+@dataclass(frozen=True)
+class Source:
+    name: str
+    role: Role
+    policy: Policy
+
+
+# Gets the step of each source that has not ended, by name, and returns the name of the source that drives.
+PickRule = Callable[[Mapping[str, Step]], str]
+
+
+class _SourceRuntime(ExecutionRuntime):
+    """Keep one source's metadata under its name and expose its declared pose frames."""
+
+    def __init__(self, runtime: Runtime, name: str, meta: dict[str, Any]):
+        super().__init__(runtime)
+        self._name = name
+        self.frames = ee_frames(meta)
+
+    def set_metadata(self, name: str, value: Any) -> None:
+        if name == EE_FRAMES:
+            # TODO: Revisit this metadata merge if each pose carries its own frame.
+            self.frames = merge_compatible(self.frames, parse_ee_frames(value))
+        super().set_metadata(f'{self._name}.{name}', value)
+
+    def advance(self, run: PolicyRun, withheld: frozenset[str], obs: Obs) -> Step | PolicyEnd:
+        try:
+            step = run.send(OverlayMapping(obs, remove=withheld) if withheld else obs)
+        except StopIteration as end:
+            return policy_end(end)
+        if step is None:
+            raise TypeError('A source policy must yield a Step for each observation')
+        refuse_unstated_pose_commands(step.commands, self.frames.keys())
+        return step
+
+
+class Selector(Policy):
+    """Run each source on each observation and give the rig the commands of the source that ``pick`` names.
+
+    Each step records the source that drives, the outputs of each source under its name, and the commands of each
+    other source as its shadow (see ``control``).
+    """
+
+    TYPE = 'selector'
+    # The selector writes these names in its outputs and its metadata, and the harness reads ``keys.NEEDS`` from its
+    # metadata. A source under one of them would overwrite them.
+    OWN_NAMES = frozenset({control.CONTROL, control.SHADOW, keys.TYPE, keys.NEEDS, EE_FRAMES})
+
+    def __init__(self, *sources: Source, pick: PickRule):
+        self._sources = {source.name: source for source in sources}
+        if len(self._sources) != len(sources):
+            raise ValueError(f'Two sources have one name: {[source.name for source in sources]}')
+        if own := sorted(self.OWN_NAMES & self._sources.keys()):
+            raise ValueError(f'A source has a name that the selector writes: {own}')
+        # The records of a source go under f'{name}.', so a dot lets them land on the records of another name.
+        if dotted := sorted(name for name in self._sources if '.' in name):
+            raise ValueError(f'A source name has a dot: {dotted}')
+        self._pick = pick
+
+    def meta(self) -> dict[str, Any]:
+        return {keys.TYPE: self.TYPE, **{name: source.policy.meta() for name, source in self._sources.items()}}
+
+    @contextmanager
+    def _runs(self, runtime: Runtime) -> Iterator[dict[str, Callable[[Obs], Step | PolicyEnd]]]:
+        with ExitStack() as runs, ExitStack() as workers:
+            started = {}
+            frames: dict[str, EEFrame] = {}
+            for name, source in self._sources.items():
+                child = workers.enter_context(closing(_SourceRuntime(runtime, name, source.policy.meta())))
+                run = runs.enter_context(closing(child.start(source.policy)))
+                started[name] = (child, run)
+                frames = merge_compatible(frames, child.frames, EE_FRAMES)
+            if frames:
+                runtime.set_metadata(EE_FRAMES, ee_frames_entry(frames)[EE_FRAMES])
+            yield {
+                name: partial(child.advance, run, frozenset(frames.keys() - child.frames.keys()))
+                for name, (child, run) in started.items()
+            }
+
+    @staticmethod
+    def _end(runtime: Runtime, name: str, end: PolicyEnd) -> PolicyEnd:
+        runtime.set_metadata(f'{control.CONTROL_END}.{name}', end.value)
+        return end
+
+    def run(self, runtime: Runtime) -> PolicyRun:
+        with self._runs(runtime) as runs:
+            owner: str | None = None
+            ended: dict[str, PolicyEnd] = {}
+            order = sorted(self._sources, key=lambda name: self._sources[name].role is Role.DRIVER)
+            obs = yield
+            while True:
+                steps: dict[str, Step] = {}
+                for name in [name for name in order if name not in ended]:
+                    result = runs[name](obs)
+                    if isinstance(result, Step):
+                        steps[name] = result
+                    elif self._sources[name].role is Role.HELPER:
+                        return self._end(runtime, name, result)
+                    else:
+                        ended[name] = result
+                source = self._pick(steps) if steps else next(iter(ended))
+                if ended and self._sources[source].role is Role.DRIVER:
+                    source = next(iter(ended))
+                values = {}
+                for name, step in steps.items():
+                    values |= control.source_outputs(name, step.outputs)
+                    if name != source:
+                        values |= control.shadow_values(name, step.commands)
+                if source in ended:
+                    if owner != source or values:
+                        yield Step({}, runtime.time_ns, {control.CONTROL_SOURCE: source, **values})
+                    return self._end(runtime, source, ended[source])
+                owner = source
+                due = min(step.resume_at_ns for step in steps.values())
+                obs = yield Step(steps[source].commands, due, {control.CONTROL_SOURCE: source, **values})
