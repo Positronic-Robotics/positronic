@@ -52,6 +52,7 @@ from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError
 from positronic.policy.dagger import Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
+from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.remote import round_trip
 from positronic.policy.sequential import Sequential
@@ -187,7 +188,9 @@ def observed_harness():
         harness.deadline_ns._bind(Trace(world.clock), clock=world.clock)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
         policy_run = runtime.start(Observe())
-        step = partial(harness._step, frozenset(), frozenset(), runtime, policy_run, None, _GcSteps(harness._gc))
+        step = partial(
+            harness._step, frozenset(), frozenset(), Needs(), runtime, policy_run, None, _GcSteps(harness._gc)
+        )
         try:
             yield world, harness, emitters, serializers, calls, step
         finally:
@@ -2992,6 +2995,40 @@ def test_a_policy_that_states_only_the_frame_of_the_pose_it_reads_fails_at_its_f
     assert commands == []
 
 
+class NeedyPolicy(StubPolicy):
+    """A ``StubPolicy`` that states ``needs``."""
+
+    def __init__(self, needs, command=None):
+        super().__init__(command)
+        self.needs = needs
+
+    def meta(self):
+        return needs_entry(self.needs)
+
+
+def test_a_first_observation_that_lacks_a_need_fails_the_episode_before_the_policy_gets_it():
+    policy = NeedyPolicy(Needs(observations=(keys.WRIST_IMAGE, keys.EE_POSE, keys.JOINTS), helpers=('manager',)))
+    commands = []
+    with pytest.raises(UnmetNeeds) as error:
+        run_robot_rollout(policy, commands=commands).result()
+    assert str(error.value) == (
+        'This run does not give what the policy needs.\n'
+        '  observation image.wrist: the run gives no image.wrist\n'
+        '  observation robot_state.ee_pose: the run gives no robot_state.ee_pose\n'
+        '  helper manager: the run has no manager\n'
+        'The run gives the observations: descriptor, robot_state.dq, robot_state.q, robot_state.status\n'
+        'The run gives the helpers: none'
+    )
+    assert policy.observations == []
+    assert commands == []
+
+
+def test_a_policy_whose_needs_the_run_gives_gets_each_observation():
+    policy = NeedyPolicy(Needs(observations=(keys.JOINTS, keys.DESCRIPTOR)), JointPosition(positions=np.zeros(7)))
+    assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
+    assert len(policy.observations) == 1
+
+
 class ArmPolicy(FramedPolicy):
     """A ``FramedPolicy`` whose step sends its command on ``channel`` only."""
 
@@ -3215,7 +3252,10 @@ def test_wake_interval_is_clamped_from_call_start(episode_harness, requested_ns,
     runtime = Executor(lambda: now[0], simulated=False, charge=InferenceCharge.NONE)
     run = runtime.start(Slow())
     try:
-        assert h.harness._step(frozenset(), frozenset(), runtime, run, None, _GcSteps(h.harness._gc)) == expected_ns
+        assert (
+            h.harness._step(frozenset(), frozenset(), Needs(), runtime, run, None, _GcSteps(h.harness._gc))
+            == expected_ns
+        )
     finally:
         runtime.close()
         run.close()
@@ -3248,7 +3288,7 @@ def test_robot_observation_serialization_and_typed_command_emission():
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
         run = runtime.start(policy)
         try:
-            harness._step(frozenset(), frozenset(RIG_FRAMES), runtime, run, None, _GcSteps(harness._gc))
+            harness._step(frozenset(), frozenset(RIG_FRAMES), Needs(), runtime, run, None, _GcSteps(harness._gc))
         finally:
             runtime.close()
             run.close()

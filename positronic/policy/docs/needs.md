@@ -46,6 +46,34 @@ The run gives the observations: descriptor, grip, image.exterior, robot_state.ee
 The run gives the helpers: none
 ```
 
+## The check in a run
+
+The harness reads the `needs` entry of `policy.meta()` after the policy starts, where it reads the pose frames. It
+checks the keys of the first observation before it gives that observation to the policy. The harness has no
+helpers, so a policy that needs a helper fails when it runs alone. The run stops before the first command, and the
+call to perform the task raises `UnmetNeeds`:
+
+```
+This run does not give what the policy needs.
+  observation image.wrist: the run gives no image.wrist
+  observation robot_state.ee_pose: the run gives no robot_state.ee_pose
+  helper manager: the run has no manager
+The run gives the observations: descriptor, robot_state.dq, robot_state.q, robot_state.status
+The run gives the helpers: none
+```
+
+The harness leaves out each pose whose frame the policy does not state, so a policy that needs `robot_state.ee_pose`
+must also state its frame. A remote run writes the metadata of its server under `server`, so the harness does not
+check the needs of a server.
+
+Each run of a policy does the check, for example one simulator trial. Replace `<config>` with the config of your
+policy:
+
+```bash
+uv run --locked positronic eval run --eval=.sim.libero.object --policy=<config> --eval.trial_count=1
+uv run --locked pytest positronic/policy/tests/test_harness.py -k needs
+```
+
 ## The example
 
 [`examples/needs.py`](../examples/needs.py) states that a policy needs a wrist camera. The rig sends no wrist
