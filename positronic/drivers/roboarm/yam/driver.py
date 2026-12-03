@@ -337,8 +337,8 @@ class _Follow:
     out_of_reach: bool = False  # whether `YamKinematics.reach` last found the followed target out of reach
     still: tuple[geom.Transform3D, float] | None = None  # the arm-base target the stream stays near, and since when
     commanded_at: float = -np.inf  # when the stream last sent a command
-    # The last joint step that the follow took, and the move of the target in that tick
-    stepped: tuple[np.ndarray, np.ndarray] = field(default_factory=lambda: (np.zeros(6), np.zeros(3)))
+    # The last joint step that the follow took, and the move of the target in that tick: its shift and its turn
+    stepped: tuple[np.ndarray, np.ndarray] = field(default_factory=lambda: (np.zeros(6), np.zeros(6)))
     turn: _Turn | None = None
     # The search of the postures that runs, and the arm-base target it searches for: the followed target, or the goal of
     # the turn
@@ -636,7 +636,8 @@ class _Arm(DriverRun[command.CommandType]):
         if still is None or not self._near(still[0], target, self._STILL_M, self._STILL_RAD):
             follow.still = still = (target, now)
         step = joints - sent
-        moved = np.zeros(3) if follow.target is None else target.translation - follow.target.translation
+        last = follow.target or target
+        moved = np.concatenate([target.translation - last.translation, (last.rotation.inv * target.rotation).as_rotvec])
         undoes = float(step @ follow.stepped[0]) < 0.0 and float(moved @ follow.stepped[1]) > 0.0
         if (
             follow.out_of_reach
