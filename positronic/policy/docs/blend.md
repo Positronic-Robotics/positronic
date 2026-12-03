@@ -57,6 +57,23 @@ uv run --locked python positronic/policy/examples/blend.py
 The configuration `positronic.cfg.policy.blend` is for a simulator only. A released clutch holds the last target of
 the manager, and the mix of that target with the base moves the arm.
 
+## A weight from the confidence of the base
+
+`weight` can be a function of the step of the base. Then the blend calls it on each step where the manager sends
+commands, and the result is the share of the manager on that step. For example, the manager gets more of the mix when
+the base is less confident:
+
+```python
+def doubt(base: Step) -> float:
+    return 1.0 - base.outputs['confidence']
+
+Blend(model, teleop, weight=doubt)
+```
+
+The function names the output that it reads. A result outside the range 0 to 1 fails the step. `control.weight`
+records the share that the rig got on each step. The second blend of [`examples/blend.py`](../examples/blend.py) runs
+this rule.
+
 ## The record of a mixed step
 
 Each step of a `Mix` answer records these values:
