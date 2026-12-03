@@ -30,13 +30,17 @@ class Scripted(Policy):
         return PolicyEnd.COMPLETE
 
 
-def main() -> list[Step | None]:
+def main() -> list[Step]:
     base = Scripted(Step({'joint': 0.0}, 10, {CONFIDENCE: 0.9}), Step({'joint': 0.1}, 10, {CONFIDENCE: 0.2}))
     manager = Scripted(Step({}, 10), Step({'joint': 1.0}, 10, {'button': 'b'}))
     policy = Record(Dagger(base, manager), keep=(f'{BASE}.{CONFIDENCE}',))
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         with closing(runtime.start(policy)) as run:
-            steps = [run.send({}) for _ in range(2)]
+            steps = []
+            for _ in range(2):
+                step = run.send({})
+                assert step is not None
+                steps.append(step)
     for step in steps:
         print(step)
     return steps
