@@ -64,12 +64,19 @@ jobs:
           gh api --paginate "repos/$GH_REPO/pulls/$PR/reviews"
           --jq '.[] | {login: .user.login, state, commit_id} | tojson' > "$RUNNER_TEMP/reviews.jsonl"
 
-      # An approval of an earlier commit counts when that commit has the same diff, so the check reads its diff too.
-      - name: Fetch the pull request head and the approved commits as data
+      - name: Fetch the pull request head as data
         if: steps.pr.outputs.number
-        run: >-
-          jq -r 'select(.state == "APPROVED") | .commit_id' "$RUNNER_TEMP/reviews.jsonl" | sort -u
-          | xargs git fetch --no-tags origin "$HEAD_SHA"
+        run: git fetch --no-tags origin "$HEAD_SHA"
+
+      # An approval of an earlier commit counts when that commit has the same diff, so the check reads its diff too.
+      # An approval of a commit that the fetch cannot get holds for no head, so a failed fetch does not stop the job.
+      - name: Fetch the approved commits as data
+        if: steps.pr.outputs.number
+        run: |
+          jq -r 'select(.state == "APPROVED") | .commit_id // empty' "$RUNNER_TEMP/reviews.jsonl" | sort -u |
+            while read -r sha; do
+              git fetch --no-tags origin "$sha" || echo "::warning::Cannot fetch the approved commit $sha"
+            done
 
       - name: Find the changes that need an API owner approval
         id: check

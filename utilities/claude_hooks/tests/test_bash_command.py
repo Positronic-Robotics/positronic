@@ -141,3 +141,17 @@ def test_no_line_after_a_heredoc_delimiter_that_the_parse_cannot_read_is_dropped
 )
 def test_gh_command_reads_the_command_words_past_a_repository_flag(words, other):
     assert bash_command.gh_command(words, depth=2) == (['pr', 'create'], other)
+
+
+@pytest.mark.parametrize(
+    'cmd, values',
+    [
+        ('gh pr create --fill', []),
+        ('GH_REPO=owner/repo gh pr create --fill', ['owner/repo']),
+        ("export G''H_REPO=owner/repo; gh pr ready", ['owner/repo']),
+        ("cat > body.md <<'EOF'\nGH_REPO=owner/repo\nEOF\ngh pr create --body-file body.md", []),
+        ('GH_REPO=owner/repo gh pr create --title "x', [bash_command.SUBST]),
+    ],
+)
+def test_gh_repo_values_reads_each_assignment_of_the_variable(cmd, values):
+    assert bash_command.gh_repo_values(cmd) == values
