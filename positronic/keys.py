@@ -14,6 +14,12 @@ JOINTS_SUFFIX = '.q'
 JOINT_VEL_SUFFIX = '.dq'
 EE_POSE_SUFFIX = '.ee_pose'
 EE_WRENCH_SUFFIX = '.ee_wrench'
+# The report of an arm's guard: the bindings and the deepest pass per side, in the order of ``BoxSide``, the
+# bindings of the self-collision check, and the committed joint target.
+GUARD_BINDINGS_SUFFIX = '.guard.bindings'
+GUARD_SELF_BINDINGS_SUFFIX = '.guard.self_bindings'
+GUARD_DEEPEST_SUFFIX = '.guard.deepest'
+GUARD_COMMITTED_TARGET_SUFFIX = '.guard.committed_target'
 POSE_SUFFIX = '.pose'
 STATUS_SUFFIX = '.status'
 
