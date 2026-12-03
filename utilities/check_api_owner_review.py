@@ -81,7 +81,7 @@ class ReviewState(StrEnum):
 class Review:
     login: str | None
     state: ReviewState
-    commit_id: str
+    commit_id: str | None
 
     @classmethod
     def from_json(cls, line: str) -> Review:
@@ -385,11 +385,12 @@ VERDICT_STATES = frozenset({ReviewState.APPROVED, ReviewState.CHANGES_REQUESTED,
 
 
 def owner_approval(
-    reviews: list[Review], owners: tuple[str, ...], author: str, head_sha: str, diff_id: Callable[[str], str]
+    reviews: list[Review], owners: tuple[str, ...], author: str, head_sha: str, diff_id: Callable[[str], str | None]
 ) -> str | None:
     """Why the owner approval holds for the head commit, or None when it does not.
 
-    An approval holds for each commit whose `diff_id` is the same as that of the approved commit.
+    An approval holds for each commit whose `diff_id` is the same as that of the approved commit. An approval of no
+    commit, or of a commit with no `diff_id`, holds for no commit.
     """
     owner_keys = {owner.casefold() for owner in owners}
     if author.casefold() in owner_keys:
@@ -398,11 +399,11 @@ def owner_approval(
         review.login.casefold(): review for review in reviews if review.login and review.state in VERDICT_STATES
     }
     for login, review in verdicts.items():
-        if login not in owner_keys or review.state is not ReviewState.APPROVED:
+        if login not in owner_keys or review.state is not ReviewState.APPROVED or review.commit_id is None:
             continue
         if review.commit_id == head_sha:
             return f'{review.login} approved {head_sha[:7]}.'
-        if diff_id(review.commit_id) == diff_id(head_sha):
+        if (approved_diff := diff_id(review.commit_id)) is not None and approved_diff == diff_id(head_sha):
             return f'{review.login} approved {review.commit_id[:7]}, which has the same diff as {head_sha[:7]}.'
     return None
 
@@ -425,12 +426,19 @@ def git(repo: Path, *args: str, stdin: bytes | None = None) -> bytes:
     return subprocess.run(['git', '-C', str(repo), *args], input=stdin, capture_output=True, check=True).stdout
 
 
-def commit_diff_id(repo: Path, base: str, commit: str) -> str:
-    """The id of the diff from the merge base of `base` and `commit` to `commit`.
+def has_commit(repo: Path, commit: str) -> bool:
+    command = ['git', '-C', str(repo), 'cat-file', '-e', f'{commit}^{{commit}}']
+    return subprocess.run(command, capture_output=True).returncode == 0
+
+
+def commit_diff_id(repo: Path, base: str, commit: str) -> str | None:
+    """The id of the diff from the merge base of `base` and `commit` to `commit`, or None when `repo` lacks `commit`.
 
     The id ignores line numbers, so a rebase that changes no line of the diff or of its context keeps it. Whitespace
     is part of the meaning of Python code, so `--verbatim` keeps it in the id, where `--stable` alone drops it.
     """
+    if not has_commit(repo, commit):
+        return None
     merge_base = git(repo, 'merge-base', base, commit).decode().strip()
     diff = git(repo, 'diff-tree', '-p', '--binary', '--no-renames', merge_base, commit)
     return git(repo, 'patch-id', '--verbatim', stdin=diff).decode().partition(' ')[0]
