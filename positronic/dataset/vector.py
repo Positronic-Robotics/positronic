@@ -282,6 +282,8 @@ class SimpleSignalWriter(SignalWriter[T]):
         else:
             if self._expected_dtype is None:
                 self._expected_dtype = type(value)
+            elif self._expected_shape is not None:
+                raise ValueError(f"Data type {type(value)} doesn't match expected dtype {self._expected_dtype}")
             elif type(value) is not self._expected_dtype:
                 value = _cast_scalar_within_kind(value, self._expected_dtype)
         return value

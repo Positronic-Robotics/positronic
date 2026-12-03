@@ -170,6 +170,7 @@ class TestSignalWriterNumberTypes:
             (np.arange(3), np.arange(3, dtype=np.uint8)),
             (True, 1),
             (0.5, 'a'),
+            (np.full(3, 0.5), 0.5),
         ],
         ids=[
             'float_after_int',
@@ -180,6 +181,7 @@ class TestSignalWriterNumberTypes:
             'unsigned_after_signed',
             'int_after_bool',
             'str_after_float',
+            'scalar_after_array',
         ],
     )
     def test_a_later_value_of_another_kind_raises(self, tmp_path, first, later):
