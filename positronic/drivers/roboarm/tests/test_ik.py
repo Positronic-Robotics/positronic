@@ -472,10 +472,10 @@ def test_the_bundled_trossen_urdf_has_the_joint_range_of_the_trossen_mjcf():
         np.testing.assert_allclose(urdf.joint(name).range, mjcf.joint(name).range, atol=1e-5)
 
 
-def test_the_bundled_trossen_model_carries_every_mesh_its_urdf_names():
+def test_the_bundled_trossen_model_carries_every_file_its_urdf_names():
     model = bundled_trossen_model()
 
-    named = {mesh.get('filename') for mesh in ET.fromstring(model[roboarm_keys.URDF]).iter('mesh')}
+    named = {el.get('filename') for el in ET.fromstring(model[roboarm_keys.URDF]).iter() if 'filename' in el.attrib}
 
     assert named == set(model[roboarm_keys.MESHES]) and all(model[roboarm_keys.MESHES].values())
 

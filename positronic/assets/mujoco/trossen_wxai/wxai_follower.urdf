@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <robot name="wxai">
   <material name="trossen_black">
-    <texture filename="trossen_black.png"/>
+    <color rgba="0.1 0.1 0.1 1"/>
   </material>
   <link name="base_link">
     <inertial>
