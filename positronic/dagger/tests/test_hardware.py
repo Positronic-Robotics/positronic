@@ -12,7 +12,7 @@ from positronic_wire.wire import SESSION_PATH, UnixSocketAddress
 
 import pimm
 from positronic import keys
-from positronic.cfg import dagger
+from positronic.dagger import cfg
 from positronic.dagger.hardware import HardwareRig
 from positronic.dagger.hold import SwitchHold
 from positronic.dagger.presigned import PresignedTrainer, write_rig_urls
@@ -181,20 +181,20 @@ def test_a_hardware_rig_refuses_a_simulated_embodiment():
 
 
 def test_the_yambox_config_builds_a_hardware_rig_of_two_arms_and_the_bottles_task_of_the_rig_operator():
-    rig = dagger.yambox_rig.override(**{'teleoperator.license': 'internal', 'embodiment.cameras': {}}).instantiate()
+    rig = cfg.yambox_rig.override(**{'teleoperator.license': 'internal', 'embodiment.cameras': {}}).instantiate()
     assert isinstance(rig, HardwareRig)
     with rig.station() as station:
         commands = station.embodiment.commands
     assert sorted(commands) == sorted(
         f'{base}.{arm}' for base in (keys.ROBOT_COMMAND, keys.TARGET_GRIP) for arm in keys.BIMANUAL_ARMS
     )
-    task = next(iter(dagger.bottles.instantiate()))
+    task = next(iter(cfg.bottles.instantiate()))
     assert eval_keys.SCENE in task.prepare_args
     assert {keys.arm_channel(eval_keys.ARM, arm) for arm in keys.BIMANUAL_ARMS} <= task.prepare_args.keys()
 
 
 def test_the_policy_of_the_yambox_rig_holds_at_each_switch_and_its_teleoperator_opens_a_takeover_session():
-    config = dagger.yambox_rig.override(**{'teleoperator.license': 'internal', 'embodiment.cameras': {}})
+    config = cfg.yambox_rig.override(**{'teleoperator.license': 'internal', 'embodiment.cameras': {}})
     query = config.kwargs['teleoperator'].kwargs['console'].kwargs['address'].kwargs['query'].instantiate()
     assert parse_qs(query)['takeover'] == ['true']
     rig = config.instantiate()
@@ -210,7 +210,7 @@ def test_the_policy_of_the_yambox_rig_holds_at_each_switch_and_its_teleoperator_
 def test_the_yambox_run_trains_on_a_gpu_vm_and_runs_the_policy_server_in_the_lerobot_environment(tmp_path):
     urls = tmp_path / 'rig.json'
     write_rig_urls(urls, [])
-    config = dagger.yambox_bottles.override(**{'model.license': 'internal', 'trainer.urls': str(urls)})
+    config = cfg.yambox_bottles.override(**{'model.license': 'internal', 'trainer.urls': str(urls)})
 
     model, trainer = config.kwargs['model'].instantiate(), config.kwargs['trainer'].instantiate()
 

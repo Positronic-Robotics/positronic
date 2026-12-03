@@ -9,8 +9,8 @@ from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_POSE
 
 import pimm
 from positronic import geom, keys
-from positronic.cfg import dagger
 from positronic.dagger import banana_in_bowl as expert
+from positronic.dagger import cfg
 from positronic.dagger.banana_in_bowl import BANANA, BOWL, BananaInBowl, ReachStatics
 from positronic.dagger.expert import (
     APPROACH_HEIGHT,
@@ -79,7 +79,7 @@ class _Truth(pimm.SignalReceiver[Mapping[str, Any]]):
 
 def _expert(license: str, truth: pimm.SignalReceiver[Mapping[str, Any]]) -> ScriptedExpert:
     """The expert of ``banana_in_bowl_expert``, with the arms ``_ARMS``."""
-    return dagger.banana_in_bowl_expert.override(license=license, arms=_ARMS).instantiate()(truth)
+    return cfg.banana_in_bowl_expert.override(license=license, arms=_ARMS).instantiate()(truth)
 
 
 def _truth(banana: np.ndarray, bowl: np.ndarray, contact: bool) -> dict:

@@ -7,8 +7,8 @@ from positronic_model_server.websocket_wire import ServedUnixSocket
 
 import pimm
 from positronic import geom, keys
-from positronic.cfg import dagger
-from positronic.cfg.dagger import lift_cube_loaders
+from positronic.dagger import cfg
+from positronic.dagger.cfg import lift_cube_loaders
 from positronic.dagger.expert import object_key
 from positronic.dagger.hold import SwitchHold
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, CUBE_NAME, FRAMES, LIFT_CUBE_EXPERT, TABLE_TOP
@@ -79,7 +79,7 @@ def _collect(tmp_path, rig: LiftCubeRig, policy: Callable[[Embodiment], Policy],
 
 @pytest.fixture(scope='module')
 def rig() -> LiftCubeRig:
-    expert = dagger.lift_cube_expert.override(license='test').instantiate()
+    expert = cfg.lift_cube_expert.override(license='test').instantiate()
     return LiftCubeRig(MODEL, lift_cube_loaders.instantiate(), teleoperator=expert)
 
 
@@ -125,9 +125,7 @@ def test_a_world_that_a_person_drives_runs_no_faster_than_the_wall_clock(tmp_pat
 
 
 @pytest.mark.timeout(180.0)
-@pytest.mark.parametrize(
-    'rounds', [dagger.mujoco_lift_cube_headset, dagger.mujoco_lift_cube_phone], ids=['headset', 'phone']
-)
+@pytest.mark.parametrize('rounds', [cfg.mujoco_lift_cube_headset, cfg.mujoco_lift_cube_phone], ids=['headset', 'phone'])
 def test_round_0_records_a_takeover_and_a_hand_back_of_a_person_at_the_teleop_service(tmp_path, socket_path, rounds):
     labels = (f'{keys.ROBOT_COMMAND}{keys.POSE_SUFFIX}', keys.TARGET_GRIP)
     no_model = ModelCommands(labels=labels, convert=('true',), train=('true',), serve=('true',), license='test')

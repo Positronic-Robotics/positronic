@@ -15,8 +15,7 @@ import pytest
 
 import pimm
 from positronic import geom, keys
-from positronic.cfg import dagger
-from positronic.dagger import DAGGER_ROUND, RECORD_UID
+from positronic.dagger import DAGGER_ROUND, RECORD_UID, cfg
 from positronic.dagger import keys as dagger_keys
 from positronic.dagger.banana_in_bowl import BANANA_IN_BOWL_EXPERT, layout
 from positronic.dagger.env_server import EnvServerRig
@@ -297,7 +296,7 @@ def rounds(tmp_path_factory) -> Path:
     stub model, from the config ``mujoco_lift_cube``. The folder of the rounds."""
     output = tmp_path_factory.mktemp('dagger') / 'rounds'
     overrides = {'rig.teleoperator.license': 'test', 'rig.cameras': None, 'tasks.timeout_sec': 6.0}
-    dagger.mujoco_lift_cube.override(
+    cfg.mujoco_lift_cube.override(
         model=_STUB_MODEL,
         rounds=2,
         episodes=1,
@@ -360,7 +359,7 @@ def test_the_training_data_of_round_1_holds_the_teleoperator_runs_of_round_0_and
 
 
 def test_the_robolab_config_builds_the_rig_the_tasks_with_a_layout_each_the_expert_of_banana_in_bowl_and_two_arm_act():
-    config = dagger.robolab_banana_in_bowl.override(
+    config = cfg.robolab_banana_in_bowl.override(
         output_dir='unused', round_0_license='test', **{'rig.teleoperator.license': 'test', 'model.license': 'test'}
     )
     built = cfn.Config(dict, **config.kwargs).instantiate()
@@ -384,9 +383,9 @@ def test_the_robolab_config_builds_the_rig_the_tasks_with_a_layout_each_the_expe
     assert isinstance(teleoperator, ScriptedExpert)
     meta = teleoperator.meta()
     assert (meta[policy_keys.TYPE], meta[policy_keys.LICENSE]) == (BANANA_IN_BOWL_EXPERT, 'test')
-    for statics in dagger.banana_in_bowl_arms.instantiate().values():
+    for statics in cfg.banana_in_bowl_arms.instantiate().values():
         assert (statics.reach, statics.rest_yaw, statics.wrist_turn) == (0.48, np.pi / 2, np.radians(100.0))
-        assert np.array_equal(statics.park, dagger.YAM_PARK)
+        assert np.array_equal(statics.park, cfg.YAM_PARK)
         assert statics.command == CommandTuning()
     model = built['model']
     assert model.labels == (

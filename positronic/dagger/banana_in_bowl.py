@@ -15,7 +15,7 @@ DAgger, never hands back::
     expert = ScriptedExpert(truth, name=BANANA_IN_BOWL_EXPERT, license='...', frames=frames(arms), script=script)
     rollout = Rollout(task, SwitchHold(Dagger(policy, expert), embodiment.commands, {}), writer)
 
-``positronic.cfg.dagger.banana_in_bowl_expert`` gives this expert with the statics of the YAM in RoboLab.
+``positronic.dagger.cfg.banana_in_bowl_expert`` gives this expert with the statics of the YAM in RoboLab.
 """
 
 from collections.abc import Mapping

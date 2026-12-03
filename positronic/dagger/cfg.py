@@ -42,9 +42,9 @@ from positronic.dagger.hold import StepLimit
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, FRAMES, LIFT_CUBE_EXPERT, TABLE_TOP, lift_cube_script
 from positronic.dagger.mujoco import LiftCubeRig
 from positronic.dagger.presigned import PresignedTrainer
+from positronic.dagger.rig_operator import RigOperatorKeys
 from positronic.dagger.rounds import MakeTeleoperator, ModelCommands, Rig, run
 from positronic.dagger.teleoperator import Teleoperator
-from positronic.drivers.rig_operator import RigOperatorKeys
 from positronic.drivers.roboarm.command import JointPosition
 from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
@@ -164,7 +164,7 @@ def lerobot_act(
 
 
 # The trainer of ``run`` that trains each round on a GPU job of another host, through the presigned URLs of the round
-# driver in the file ``urls``: ``--trainer=@positronic.cfg.dagger.presigned_trainer --trainer.urls=~/dagger/rig.json``.
+# driver in the file ``urls``: ``--trainer=@positronic.dagger.cfg.presigned_trainer --trainer.urls=~/dagger/rig.json``.
 presigned_trainer = cfn.Config(PresignedTrainer)
 
 # DAgger rounds of ``lift_cube`` on the Franka of ``MujocoSim``, with LeRobot ACT.

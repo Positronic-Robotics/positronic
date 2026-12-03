@@ -2,7 +2,7 @@
 
 The round driver, `run` in [`rounds.py`](rounds.py), runs DAgger (dataset aggregation) rounds. Its config gives a rig
 with its teleoperator, a series of tasks and a model. In simulation, `mujoco_lift_cube` (on CPU) and
-`robolab_banana_in_bowl` (on a GPU host) in [`cfg/dagger.py`](../cfg/dagger.py) give them. This document names each part
+`robolab_banana_in_bowl` (on a GPU host) in [`cfg.py`](cfg.py) give them. This document names each part
 that a real rig gives in place of the simulation parts, and where each part plugs in.
 [A rehearsal in simulation](#a-rehearsal-in-simulation) runs `mujoco_lift_cube` with a person as the teleoperator, and
 [a round with the phone](#run-a-round-in-mujoco-with-the-phone) runs it with a person on the phone.
@@ -141,7 +141,7 @@ The rig operator is a person at the rig. In simulation, the simulator does the w
 - **The end of an episode.** The rig operator can end an episode through the `done` signal of `wire_embodiment`
   ([`wire.py`](../wire.py)). A truthy `done` ends the episode, and its payload goes into the answer. So a payload with
   `eval_keys.SUCCESS` gives the success of the episode.
-- **In positronic.** `RigOperatorKeys` in [`drivers/rig_operator.py`](../drivers/rig_operator.py) reads the keys of the
+- **In positronic.** `RigOperatorKeys` in [`rig_operator.py`](rig_operator.py) reads the keys of the
   rig operator in the terminal of the run. Its `scene` handler answers at `r`. Its `done` signal ends the episode at `s`
   with success, and at `f` with no success. The run needs a terminal: with no terminal, `RigOperatorKeys` stops the
   world.
@@ -211,11 +211,11 @@ The steps:
 
 2. Copy the file of URLs, `~/dagger/yambox-1.json`, to the rig host.
 3. On the rig host, run the round driver with the same number of rounds and `PresignedTrainer`. `yambox_bottles` has
-   `PresignedTrainer`, and [`cfg/dagger.py`](../cfg/dagger.py) gives its command. For another config, add the trainer:
+   `PresignedTrainer`, and [`cfg.py`](cfg.py) gives its command. For another config, add the trainer:
 
    ```bash
    uv run --locked --extra lerobot_0_3_3 python -m positronic.dagger <config> --rounds=3 \
-     --trainer=@positronic.cfg.dagger.presigned_trainer --trainer.urls=~/dagger/yambox-1.json
+     --trainer=@positronic.dagger.cfg.presigned_trainer --trainer.urls=~/dagger/yambox-1.json
    ```
 
 ### The `Rig`
@@ -236,14 +236,14 @@ The steps:
 - **`step_limits`.** The step limit of each arm ([The teleop device](#the-teleop-device)).
 - **`dagger()`.** The policy of a Collect step: `SwitchHold(Dagger(policy, teleoperator), embodiment.commands,
   step_limits)`. A rig does not change it.
-- **The config.** A config of the rig goes beside `lift_cube_rig` in [`cfg/dagger.py`](../cfg/dagger.py). It gives
+- **The config.** A config of the rig goes beside `lift_cube_rig` in [`cfg.py`](cfg.py). It gives
   the cameras, the factories of the drivers, the address of the teleop service, and the license of the teleoperator. A
   config makes each value once, and a pimm receiver connects to one emitter only. So `Rig.station` calls the
   factories of the drivers for each world, before the world starts: the world connects the signals when it starts. A
   `run.override` beside `mujoco_lift_cube` gives the rig, the tasks and the model. [`__main__.py`](__main__.py) names
   it.
 
-`yambox_rig` in [`cfg/dagger.py`](../cfg/dagger.py) is the `HardwareRig` of the yambox rig: the two YAM arms and the
+`yambox_rig` in [`cfg.py`](cfg.py) is the `HardwareRig` of the yambox rig: the two YAM arms and the
 three ZED cameras of `yam_bimanual_yambox`, `RigOperatorKeys`, and the teleop service on the same machine, behind the
 arms. Each arm has the step limit of the yambox rig of positronic-next: 0.05 rad of each joint, 0.02 m, 0.1 rad of
 rotation and 0.2 of the grip. `yambox_bottles` gives the rig, the task `bottles` and two-arm ACT, which trains on a GPU
@@ -316,7 +316,7 @@ holds = [(k, event.role, event.cause) for k, events in enumerate(steps.events) f
 
 ## A rehearsal in simulation
 
-`mujoco_lift_cube_headset` in [`cfg/dagger.py`](../cfg/dagger.py) runs the rounds of `mujoco_lift_cube` with a person at
+`mujoco_lift_cube_headset` in [`cfg.py`](cfg.py) runs the rounds of `mujoco_lift_cube` with a person at
 the teleop service as the teleoperator, in place of the scripted expert. A person rehearses Take over and Hand back with
 it before a run on a rig.
 
