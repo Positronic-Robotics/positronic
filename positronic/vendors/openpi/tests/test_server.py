@@ -9,6 +9,10 @@ from unittest import mock
 
 import numpy as np
 import pytest
+from openpi_client import msgpack_numpy
+from platform_client.policy_container import WARMUP_DEADLINE_S
+from websockets.asyncio.server import Server, ServerConnection, serve
+from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 
 from positronic import geom, keys
 from positronic.drivers.roboarm import keys as roboarm_keys
@@ -25,14 +29,6 @@ from positronic.policy.codecs import ACTION
 from positronic.policy.spec import from_spec
 from positronic.vendors import openpi
 from positronic.vendors.openpi import codecs
-
-pytest.importorskip('openpi_client')
-
-from openpi_client import msgpack_numpy
-from platform_client.policy_container import WARMUP_DEADLINE_S
-from websockets.asyncio.server import Server, ServerConnection, serve
-from websockets.exceptions import ConnectionClosed, ConnectionClosedError
-
 from positronic.vendors.openpi.server import COMMANDS, PREALLOCATE_ENV, DeadlineWebsocketClientPolicy, OpenpiSubprocess
 
 

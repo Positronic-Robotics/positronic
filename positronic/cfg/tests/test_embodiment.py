@@ -5,7 +5,6 @@ from unittest.mock import MagicMock
 
 import configuronic as cfn
 import numpy as np
-import pytest
 
 from positronic import geom, keys
 from positronic.cfg import embodiment
@@ -20,6 +19,7 @@ from positronic.drivers.roboarm.command import (
     PositionControl,
 )
 from positronic.drivers.roboarm.yam import driver as yam_driver
+from positronic.drivers.tests import vendor_stubs
 from positronic.eval import keys as eval_keys
 
 
@@ -32,6 +32,14 @@ def test_each_fake_droid_is_built_by_the_droid_factory_over_the_same_cameras():
 
 
 def test_the_fake_droid_builds_without_the_vendor_packages():
+    # The session puts a stub in place of each vendor package, so only a process that blocks them shows that the fake
+    # needs none
+    probe = (
+        f'import sys; sys.modules.update(dict.fromkeys({vendor_stubs.PACKAGES!r})); '
+        'from positronic.cfg import embodiment; embodiment.droid_fake.instantiate()'
+    )
+    result = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
     built = embodiment.droid_fake.instantiate()
 
     assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP, *camera.droid}
@@ -45,8 +53,6 @@ def test_the_droid_names_its_robot_in_the_statics():
 
 
 def test_the_fake_droid_declares_what_the_real_droid_declares(monkeypatch):
-    for vendor in ('positronic_franka', 'pymodbus', 'pyzed'):
-        pytest.importorskip(vendor)
     for serial_env in (camera.FRANKA_WRIST_ZED_SERIAL_ENV, camera.FRANKA_LEFT_ZED_SERIAL_ENV):
         monkeypatch.setenv(serial_env, '1')
     real = embodiment.droid.override(robot_arm=roboarm.franka_droid.override(manage_desk=False)).instantiate()
