@@ -2,8 +2,9 @@ from contextlib import closing
 
 import pytest
 
+from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.eval import InferenceCharge
-from positronic.policy import control
+from positronic.policy import control, keys
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.executor import Executor
 from positronic.policy.selector import Role, Selector, Source
@@ -117,3 +118,9 @@ def test_each_source_that_does_not_drive_records_its_outputs_and_its_commands_as
 def test_two_sources_with_one_name_fail():
     with pytest.raises(ValueError, match='one name'):
         Selector(Source('model', Role.DRIVER, Script('a', [])), Source('model', Role.HELPER, Script('b', [])), pick=min)
+
+
+@pytest.mark.parametrize('name', [control.CONTROL, control.SHADOW, keys.TYPE, EE_FRAMES])
+def test_a_source_under_a_name_that_the_selector_writes_fails(name):
+    with pytest.raises(ValueError, match='a name that the selector writes'):
+        Selector(Source(name, Role.DRIVER, Script('a', [])), Source('model', Role.HELPER, Script('b', [])), pick=min)

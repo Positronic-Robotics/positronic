@@ -71,11 +71,15 @@ class Selector(Policy):
     """
 
     TYPE = 'selector'
+    # The selector writes these names in its outputs and its metadata. A source under one of them would overwrite them.
+    OWN_NAMES = frozenset({control.CONTROL, control.SHADOW, keys.TYPE, EE_FRAMES})
 
     def __init__(self, *sources: Source, pick: PickRule):
         self._sources = {source.name: source for source in sources}
         if len(self._sources) != len(sources):
             raise ValueError(f'Two sources have one name: {[source.name for source in sources]}')
+        if own := sorted(self.OWN_NAMES & self._sources.keys()):
+            raise ValueError(f'A source has a name that the selector writes: {own}')
         self._pick = pick
 
     def meta(self) -> dict[str, Any]:

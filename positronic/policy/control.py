@@ -9,12 +9,13 @@ from typing import Any
 
 from positronic.dataset.serializers import Serializers, expand_suffixed
 
+CONTROL = 'control'
 # The source that the selector picked at this step. The command samples at this step are that source's commands.
 # It is none when a layer gave the rig other commands. A step with a source and no command sample means that the
 # source sent nothing.
-CONTROL_SOURCE = 'control.source'
+CONTROL_SOURCE = f'{CONTROL}.source'
 # The runtime metadata f'{CONTROL_END}.{source}' holds the ``PolicyEnd`` of the source that ended the run.
-CONTROL_END = 'control.end'
+CONTROL_END = f'{CONTROL}.end'
 SHADOW = 'shadow'
 
 
