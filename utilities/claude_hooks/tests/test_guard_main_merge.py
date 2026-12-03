@@ -269,6 +269,10 @@ def test_multiline_command(git):
     assert verdict(git, 'git status\ngit log') is None
 
 
+def test_a_push_on_the_line_after_a_cd_runs_in_the_directory_of_the_cd(git):
+    assert verdict(git, f'cd {CLONE}\ngit push origin HEAD', cwd=INFRA) is not None
+
+
 def test_quoted_multiline_arg_does_not_split_invocation(git):
     assert verdict(git, 'git commit -m "line one\nline two" --amend') is not None
 
@@ -306,6 +310,14 @@ def test_quoted_heredoc_body_is_text_not_commands(git):
 def test_dash_quoted_heredoc_body_is_also_text(git):
     cmd = "cd /w/agent_infra && git commit -F- -- x.py <<-'EOF' && git push origin HEAD\n\tdon't\n\tEOF"
     assert verdict(git, cmd) is None
+
+
+def test_a_here_string_does_not_hide_the_lines_after_it(git):
+    assert verdict(git, "cat <<< 'EOF'\ngit push origin main\nEOF") is not None
+
+
+def test_a_heredoc_opener_in_quotes_does_not_hide_the_lines_after_it(git):
+    assert verdict(git, 'echo "Use <<\'EOF\' for input"\ngit push origin main') is not None
 
 
 def test_commands_after_a_heredoc_are_still_analyzed(git):
