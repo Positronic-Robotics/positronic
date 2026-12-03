@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from functools import reduce
-from importlib.metadata import EntryPoint, entry_points
+from importlib.metadata import EntryPoint, EntryPoints, entry_points
 from operator import and_, or_
 from typing import Any, cast
 
@@ -112,14 +112,18 @@ COMPONENTS[FlipGrip.WIRE_NAME][FlipGrip.ONE_ARM_VERSION] = Version(lambda: FlipG
 COMPONENT_ENTRY_POINTS = 'positronic.policy.components'
 
 
-def _installed_components() -> dict[str, EntryPoint]:
-    """Components that installed packages declare in ``COMPONENT_ENTRY_POINTS``, keyed by wire name."""
-    installed: dict[str, EntryPoint] = {}
-    for entry in entry_points(group=COMPONENT_ENTRY_POINTS):
-        if entry.name in COMPONENTS or entry.name in installed:
-            raise ValueError(f'Component {entry.name!r} has two declarations; {entry.value} repeats it')
-        installed[entry.name] = entry
-    return installed
+def _declared_versions(name: str, installed: EntryPoints) -> dict[int, Version[ComponentFactory]]:
+    declared = installed.select(name=name)
+    if len(declared) + (name in COMPONENTS) > 1:
+        sources = [*(['COMPONENTS'] if name in COMPONENTS else []), *(entry.value for entry in declared)]
+        raise ValueError(f'Component {name!r} has {len(sources)} declarations: {", ".join(sources)}')
+    if name in COMPONENTS:
+        return COMPONENTS[name]
+    if not declared:
+        raise ValueError(
+            f'Unknown local-stack entry {name!r}; this build knows {sorted(COMPONENTS.keys() | installed.names)}'
+        )
+    return _load_component(next(iter(declared)))
 
 
 def _load_component(entry: EntryPoint) -> dict[int, Version[ComponentFactory]]:
@@ -137,8 +141,8 @@ def from_spec(node: dict[str, Any]) -> Processor | Codec:
     Missing versions mean v1; deprecations warn once per component version in this stack. A name outside
     ``COMPONENTS`` resolves only to a class that an installed package declares in ``COMPONENT_ENTRY_POINTS``.
     """
-    installed = _installed_components()
-    catalog: dict[str, dict[int, Version[ComponentFactory]]] = dict(COMPONENTS)
+    installed = entry_points(group=COMPONENT_ENTRY_POINTS)
+    catalog: dict[str, dict[int, Version[ComponentFactory]]] = {}
     selected: dict[str, dict[int, ComponentFactory]] = {}
 
     def build(node: dict[str, Any]) -> Processor | Codec:
@@ -155,12 +159,10 @@ def from_spec(node: dict[str, Any]) -> Processor | Codec:
                 raise ValueError('Parallel specs require at least one codec')
             return reduce(and_, cast(list[Codec], parts))
         name, version = node.get(NAME), node.get(VERSION, 1)
-        if isinstance(name, str) and name not in catalog and name in installed:
-            catalog[name] = _load_component(installed[name])
-        if not isinstance(name, str) or name not in catalog:
-            raise ValueError(
-                f'Unknown local-stack entry {name!r}; this build knows {sorted([*COMPONENTS, *installed])}'
-            )
+        if not isinstance(name, str):
+            raise ValueError(f'Unknown local-stack entry {name!r}')
+        if name not in catalog:
+            catalog[name] = _declared_versions(name, installed)
         if version == LATEST:
             supported = [number for number, entry in catalog[name].items() if entry.implementation is not None]
             if not supported:

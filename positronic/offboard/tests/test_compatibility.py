@@ -445,7 +445,7 @@ def not_a_component():
 
 @pytest.fixture
 def install_plugin(tmp_path, monkeypatch):
-    """Install a package that declares the given ``positronic.components`` entry points."""
+    """Install a package that declares the given ``positronic.policy.components`` entry points."""
 
     def install(entries: dict[str, str]) -> None:
         (tmp_path / f'{PLUGIN_MODULE}.py').write_text(PLUGIN_SOURCE)
@@ -475,10 +475,16 @@ def test_an_unknown_component_lists_installed_names_and_imports_no_package(insta
     assert PLUGIN_MODULE not in sys.modules
 
 
+def test_an_invalid_declaration_of_a_name_the_stack_does_not_use_is_ignored(install_plugin):
+    install_plugin({'flip_grip': 'Shift', 'test_misnamed': 'Misnamed', 'test_shift': 'Shift'})
+    declared = component('test_shift', version=1, offset=3)
+    assert spec.from_spec(declared).to_spec() == declared
+
+
 @pytest.mark.parametrize(
     ('entries', 'name', 'error'),
     [
-        ({'flip_grip': 'Shift'}, 'flip_grip', "Component 'flip_grip' has two declarations"),
+        ({'flip_grip': 'Shift'}, 'flip_grip', "Component 'flip_grip' has 2 declarations"),
         ({'test_shift': 'not_a_component'}, 'test_shift', 'not a Processor or Codec class'),
         ({'test_shift': 'Misnamed'}, 'test_shift', "whose WIRE_NAME is 'another_name'"),
     ],
