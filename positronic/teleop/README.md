@@ -60,6 +60,9 @@ example at a reboot. `--webxr.pairing_key=<key>` sets the key. Over http, the ke
 the network that sees the traffic can read it.
  With https, the browser warns about the self-signed certificate. [Data Collection](../../docs/data-collection.md) shows
 how to accept the warning on the Quest.
+The service makes that certificate and its key in the temporary directory, one pair for each port.
+`--webxr.ssl_keyfile=<key> --webxr.ssl_certfile=<cert>` gives a pair of your own. The service refuses a TLS file that
+another user can change, and a key that all users can read.
 
 The robot moves `sensitivity` times the distance of the controller or the phone, and turns as it turns. The phone
 configs set 2, and `oculus` and `psvr2` set 1. `--webxr.sensitivity=<x>` changes it.

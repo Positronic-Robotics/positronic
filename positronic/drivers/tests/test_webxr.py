@@ -1,17 +1,23 @@
 import asyncio
 import collections
 import contextlib
+import grp
 import itertools
 import json
 import logging
 import os
+import pwd
 import re
 import socket
+import ssl
 import stat
+import subprocess
+import sys
 import tempfile
 import time
 import types
 from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 from typing import cast
 
 import aioice.ice
@@ -71,12 +77,12 @@ def _served_webxr(frontend: Frontend = Frontend.HEADSET, webxr: WebXR | None = N
     stop = types.SimpleNamespace(value=False)
     run = webxr.run(cast(pimm.SignalReceiver, stop), cast(pimm.Clock, None))
     next(run)
-    base = f'http://127.0.0.1:{webxr.port}'
+    base = f'{"https" if webxr.use_https else "http"}://127.0.0.1:{webxr.port}'
     try:
         deadline = time.monotonic() + 10
         while True:
             try:
-                httpx.get(base + '/core.js', timeout=1.0)
+                httpx.get(base + '/core.js', timeout=1.0, verify=False)
                 break
             except httpx.TransportError:
                 assert time.monotonic() < deadline, 'the headset page never answered'
@@ -347,6 +353,11 @@ def _of_another_user(path, monkeypatch):
     monkeypatch.setattr(os, 'getuid', lambda: uid + 1)
 
 
+def _closed_of_another_user(path, monkeypatch):
+    _of_another_user(path, monkeypatch)
+    path.chmod(0)
+
+
 def _link(path, monkeypatch):
     target = path.with_name('known')
     target.write_text('knownkey')
@@ -368,11 +379,12 @@ def _fifo(path, monkeypatch):
     [
         (_readable, PermissionError, 'other users can read it'),
         (_of_another_user, PermissionError, 'belongs to another user'),
+        (_closed_of_another_user, PermissionError, 'belongs to another user'),
         (_link, PermissionError, 'is a link'),
         (_empty, ValueError, 'is empty'),
         (_fifo, PermissionError, 'is not a regular file'),
     ],
-    ids=['readable', 'another user', 'link', 'empty', 'fifo'],
+    ids=['readable', 'another user', 'closed to this user', 'link', 'empty', 'fifo'],
 )
 def test_a_server_with_no_pairing_key_refuses_a_key_file_that_can_give_a_known_key(
     tmp_path, monkeypatch, make, error, match
@@ -385,6 +397,421 @@ def test_a_server_with_no_pairing_key_refuses_a_key_file_that_can_give_a_known_k
     )
     with pytest.raises(error, match=match):
         next(run)
+
+
+def _served_certificate(port: int) -> bytes:
+    """The certificate that the server on ``port`` sends, in DER."""
+    return ssl.PEM_cert_to_DER_cert(ssl.get_server_certificate(('127.0.0.1', port), timeout=5))
+
+
+def _serve_https_once(port: int = 0, ssl_keyfile: str | None = None, ssl_certfile: str | None = None) -> bytes:
+    """The certificate of a ``WebXR`` server on HTTPS on ``port`` with the TLS files ``ssl_keyfile`` and
+    ``ssl_certfile``, which pairs a client and stops before it returns."""
+    served = WebXR(port=port, pairing_key=_KEY, ssl_keyfile=ssl_keyfile, ssl_certfile=ssl_certfile)
+    with _served_webxr(webxr=served) as base:
+        assert httpx.post(base + webxr.INPUT_PATH + _PAIRED, json={}, timeout=1.0, verify=False).status_code == 200
+        return _served_certificate(served.port)
+
+
+def _group_of(members: list[str], monkeypatch) -> None:
+    """Make each group have the ``members``, and make this user ``me``, whose own group holds each new file."""
+    me = pwd.struct_passwd(('me', 'x', os.geteuid(), os.getegid(), '', '/', '/bin/sh'))
+    monkeypatch.setattr(pwd, 'getpwuid', lambda uid: me)
+    monkeypatch.setattr(pwd, 'getpwall', lambda: [me])
+    monkeypatch.setattr(grp, 'getgrgid', lambda gid: grp.struct_group(('team', 'x', gid, members)))
+
+
+@pytest.mark.parametrize('mode', [0o700, 0o1777, 0o770], ids=['private', 'sticky', 'private group'])
+def test_servers_on_one_port_on_https_serve_one_certificate_from_files_that_only_this_user_can_change(
+    tmp_path, monkeypatch, mode
+):
+    tmp_path.chmod(mode)
+    _group_of([], monkeypatch)
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    port = free_port()
+    umask = os.umask(0o002)
+    try:
+        first, second = _serve_https_once(port), _serve_https_once(port)
+    finally:
+        os.umask(umask)
+    assert first == second
+    key, cert = tmp_path / f'webxr_key_{port}.pem', tmp_path / f'webxr_cert_{port}.pem'
+    assert ssl.PEM_cert_to_DER_cert(cert.read_text()) == first
+    assert key.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO) == 0
+    assert cert.stat().st_mode & (stat.S_IWGRP | stat.S_IWOTH) == 0
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted([key.name, cert.name])
+
+
+def _start(server: WebXR) -> None:
+    """Take the first step of ``server``, in which it reads its keys and starts."""
+    next(server.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), cast(pimm.Clock, None)))
+
+
+@pytest.mark.parametrize('scope', ['directory', 'parent'])
+def test_a_server_on_https_refuses_a_tls_directory_when_other_users_can_replace_its_entries(
+    tmp_path, monkeypatch, scope
+):
+    directory = tmp_path / 'tls'
+    directory.mkdir(mode=0o700)
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(directory))
+    monkeypatch.chdir(tmp_path)
+    unsafe = directory if scope == 'directory' else directory.parent
+    unsafe.chmod(0o777)
+    access = 'change' if scope == 'directory' else 'replace'
+    problem = f'{unsafe} has mode 0o777, so other users can {access} {directory}. Set TMPDIR'
+    with pytest.raises(PermissionError, match=re.escape(problem)):
+        _start(WebXR(port=0, pairing_key=_KEY))
+    assert list(directory.iterdir()) == []
+
+
+@pytest.mark.parametrize('missing', ['key', 'cert'])
+def test_a_server_on_https_makes_a_new_pair_when_a_file_of_the_pair_is_missing(tmp_path, monkeypatch, missing):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    port = free_port()
+    first = _serve_https_once(port)
+    (tmp_path / f'webxr_{missing}_{port}.pem').unlink()
+    assert _serve_https_once(port) != first
+
+
+def _key_readable(key, cert, monkeypatch):
+    key.chmod(0o640)
+
+
+def _cert_writable(key, cert, monkeypatch):
+    cert.chmod(0o664)
+
+
+def _pair_of_another_user(key, cert, monkeypatch):
+    uid = os.getuid()
+    monkeypatch.setattr(os, 'getuid', lambda: uid + 1)
+
+
+def _key_closed_of_another_user(key, cert, monkeypatch):
+    _pair_of_another_user(key, cert, monkeypatch)
+    key.chmod(0)
+
+
+def _key_link(key, cert, monkeypatch):
+    target = key.with_name('known.pem')
+    key.rename(target)
+    key.symlink_to(target)
+
+
+def _cert_fifo(key, cert, monkeypatch):
+    cert.unlink()
+    os.mkfifo(cert, 0o644)
+
+
+@pytest.mark.parametrize(
+    ('make', 'match'),
+    [
+        (_key_readable, 'other users can read it'),
+        (_cert_writable, 'other users can change it'),
+        (_pair_of_another_user, 'belongs to another user'),
+        (_key_closed_of_another_user, 'belongs to another user'),
+        (_key_link, 'is a link'),
+        (_cert_fifo, 'is not a regular file'),
+    ],
+    ids=[
+        'readable key',
+        'writable certificate',
+        'another user',
+        'key closed to this user',
+        'key link',
+        'certificate fifo',
+    ],
+)
+def test_a_server_on_https_refuses_tls_files_that_another_user_can_change_or_read(tmp_path, monkeypatch, make, match):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    port = free_port()
+    _serve_https_once(port)
+    make(tmp_path / f'webxr_key_{port}.pem', tmp_path / f'webxr_cert_{port}.pem', monkeypatch)
+    with pytest.raises(PermissionError, match=match):
+        _start(WebXR(port=port, pairing_key=_KEY))
+
+
+def _contents(directory):
+    """Each entry of ``directory`` by name: whether it is a link, and the bytes it reads."""
+    return {path.name: (path.is_symlink(), path.read_bytes()) for path in directory.iterdir()}
+
+
+@pytest.mark.parametrize(
+    ('make', 'problem'),
+    [(_pair_of_another_user, 'belongs to another user'), (_key_link, 'is a link')],
+    ids=['another user', 'key link'],
+)
+def test_a_server_on_https_refuses_a_lone_tls_file_that_fails_a_check_and_leaves_it_as_it_is(
+    tmp_path, monkeypatch, make, problem
+):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    port = free_port()
+    _serve_https_once(port)
+    key, cert = tmp_path / f'webxr_key_{port}.pem', tmp_path / f'webxr_cert_{port}.pem'
+    cert.unlink()
+    make(key, cert, monkeypatch)
+    known = _contents(tmp_path)
+    remedy = 'Use another port, or set ssl_keyfile and ssl_certfile'
+    with pytest.raises(PermissionError, match=re.escape(f'{key} {problem}. {remedy}')):
+        _start(WebXR(port=port, pairing_key=_KEY))
+    assert _contents(tmp_path) == known
+
+
+def _make_tls_pair(directory: Path) -> tuple[Path, Path]:
+    """A new ``key.pem`` in ``directory``, and ``cert.pem`` that the key signs."""
+    key, cert = directory / 'key.pem', directory / 'cert.pem'
+    command = ['openssl', 'req', '-x509', '-nodes', '-days', '1', '-newkey', 'rsa:2048', '-subj', '/CN=localhost']
+    subprocess.run([*command, '-keyout', key, '-out', cert], check=True, capture_output=True)
+    return key, cert
+
+
+def test_a_server_on_https_serves_the_given_pair_with_a_key_that_its_group_can_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (certs := tmp_path / 'certs').mkdir()
+    key, cert = _make_tls_pair(certs)
+    key.chmod(0o640)
+    served = _serve_https_once(ssl_keyfile=str(key), ssl_certfile=str(cert))
+    assert served == ssl.PEM_cert_to_DER_cert(cert.read_text())
+    assert not list(tmp_path.glob('webxr_*'))
+
+
+def test_a_server_on_https_serves_the_pair_of_this_user_in_a_sticky_working_directory_that_all_users_can_change(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (shared := tmp_path / 'shared').mkdir()
+    shared.chmod(0o1777)
+    monkeypatch.chdir(shared)
+    _, cert = _make_tls_pair(shared)
+    assert _serve_https_once() == ssl.PEM_cert_to_DER_cert(cert.read_text())
+    assert not list(tmp_path.glob('webxr_*'))
+
+
+def test_a_server_on_https_serves_the_pair_in_a_working_directory_that_only_the_private_group_of_this_user_can_change(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (work := tmp_path / 'work').mkdir()
+    work.chmod(0o775)
+    monkeypatch.chdir(work)
+    _, cert = _make_tls_pair(work)
+    _group_of([], monkeypatch)
+    assert _serve_https_once() == ssl.PEM_cert_to_DER_cert(cert.read_text())
+
+
+@pytest.mark.parametrize('given', [True, False], ids=['given', 'working directory'])
+def test_a_server_on_https_refuses_a_key_that_all_users_can_read(tmp_path, monkeypatch, given):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (certs := tmp_path / 'certs').mkdir()
+    monkeypatch.chdir(certs)
+    key, cert = _make_tls_pair(certs)
+    key.chmod(0o644)
+    keyfile, certfile = (str(key), str(cert)) if given else (None, None)
+    problem = f'{key} has mode 0o644, so all users can read it. Run chmod o-r {key}'
+    with pytest.raises(PermissionError, match=re.escape(problem)):
+        _start(WebXR(port=0, pairing_key=_KEY, ssl_keyfile=keyfile, ssl_certfile=certfile))
+    assert not list(tmp_path.glob('webxr_*'))
+
+
+def test_a_server_on_https_serves_a_given_pair_in_the_home_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    (certs := tmp_path / 'certs').mkdir()
+    _, cert = _make_tls_pair(certs)
+    served = _serve_https_once(ssl_keyfile='~/certs/key.pem', ssl_certfile='~/certs/cert.pem')
+    assert served == ssl.PEM_cert_to_DER_cert(cert.read_text())
+
+
+def test_a_server_on_https_names_the_tls_files_that_it_cannot_load(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (certs := tmp_path / 'certs').mkdir()
+    (other := tmp_path / 'other').mkdir()
+    key, _ = _make_tls_pair(certs)
+    _, cert = _make_tls_pair(other)
+    with pytest.raises(ssl.SSLError, match=re.escape(f'The TLS key is {key}, and the certificate is {cert}')):
+        _start(WebXR(port=0, pairing_key=_KEY, ssl_keyfile=str(key), ssl_certfile=str(cert)))
+
+
+@pytest.mark.parametrize('missing', ['ssl_keyfile', 'ssl_certfile'])
+def test_a_server_on_https_refuses_a_given_path_with_no_file(tmp_path, monkeypatch, missing):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (certs := tmp_path / 'certs').mkdir()
+    key, cert = _make_tls_pair(certs)
+    files = {'ssl_keyfile': key, 'ssl_certfile': cert}
+    files[missing].unlink()
+    with pytest.raises(FileNotFoundError, match=re.escape(f'There is no {missing} at {files[missing]}')):
+        _start(WebXR(port=0, pairing_key=_KEY, ssl_keyfile=str(key), ssl_certfile=str(cert)))
+    assert not list(tmp_path.glob('webxr_*'))
+
+
+@pytest.mark.parametrize(
+    'files',
+    [{'ssl_keyfile': 'key.pem'}, {'ssl_certfile': 'cert.pem'}, {'ssl_keyfile': '', 'ssl_certfile': 'cert.pem'}],
+    ids=['key alone', 'certificate alone', 'empty key'],
+)
+def test_a_server_refuses_ssl_keyfile_and_ssl_certfile_that_are_not_two_paths(files):
+    with pytest.raises(ValueError, match='Give ssl_keyfile and ssl_certfile as two paths, or neither'):
+        WebXR(port=0, **files)
+
+
+@pytest.mark.parametrize(('there', 'missing'), [('key.pem', 'cert.pem'), ('cert.pem', 'key.pem')])
+def test_a_server_on_https_refuses_a_working_directory_with_one_file_of_the_pair(tmp_path, monkeypatch, there, missing):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (work := tmp_path / 'work').mkdir()
+    monkeypatch.chdir(work)
+    _make_tls_pair(work)
+    (work / missing).unlink()
+    with pytest.raises(FileNotFoundError, match=re.escape(f'{work} has {there} and no {missing}')):
+        _start(WebXR(port=0, pairing_key=_KEY))
+    assert not list(tmp_path.glob('webxr_*'))
+
+
+def _entry_of_another_user(path, monkeypatch):
+    """Make ``os.lstat`` give ``path`` the owner of another user."""
+    lstat, other = os.lstat, os.geteuid() + 1
+
+    def lstat_of_another_user(entry, *args, **kwargs):
+        status = lstat(entry, *args, **kwargs)
+        if os.fspath(entry) != os.fspath(path):
+            return status
+        fields = list(status[:10])
+        fields[4] = other
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, 'lstat', lstat_of_another_user)
+
+
+def _shared_key_of_another_user(work, monkeypatch):
+    _entry_of_another_user(work / 'key.pem', monkeypatch)
+    return work / 'key.pem', 'belongs to another user, so other users can change key.pem'
+
+
+def _shared_key_link_of_another_user(work, monkeypatch):
+    (known := work.parent / 'known').mkdir()
+    (work / 'key.pem').rename(known / 'key.pem')
+    (work / 'key.pem').symlink_to(known / 'key.pem')
+    _entry_of_another_user(work / 'key.pem', monkeypatch)
+    return work / 'key.pem', 'belongs to another user, so other users can replace key.pem'
+
+
+def _shared_directory_not_sticky(work, monkeypatch):
+    work.chmod(0o777)
+    return work, 'has mode 0o777, so other users can replace key.pem'
+
+
+def _shared_group_directory(work, monkeypatch):
+    work.chmod(0o775)
+    _group_of(['other'], monkeypatch)
+    return work, 'has mode 0o775, and this user is not the one member of its group, so other users can replace key.pem'
+
+
+def _shared_directory_with_an_access_acl(work, monkeypatch):
+    work.chmod(0o775)
+    _group_of([], monkeypatch)
+    listxattr = os.listxattr
+
+    def listxattr_with_an_acl(path, **kwargs):
+        return ['system.posix_acl_access'] if os.fspath(path) == os.fspath(work) else listxattr(path, **kwargs)
+
+    monkeypatch.setattr(os, 'listxattr', listxattr_with_an_acl)
+    return work, 'has mode 0o775 and an access ACL, so other users can replace key.pem'
+
+
+def _cert_that_all_users_can_change(work, monkeypatch):
+    (work / 'cert.pem').chmod(0o666)
+    return work / 'cert.pem', 'has mode 0o666, so other users can change cert.pem'
+
+
+def _key_link_to_a_directory_that_is_not_sticky(work, monkeypatch):
+    (elsewhere := work.parent / 'elsewhere').mkdir()
+    elsewhere.chmod(0o777)
+    (work / 'key.pem').rename(elsewhere / 'key.pem')
+    (work / 'key.pem').symlink_to(elsewhere / 'key.pem')
+    return elsewhere, 'has mode 0o777, so other users can replace key.pem'
+
+
+@pytest.mark.parametrize(
+    'make',
+    [
+        _shared_key_of_another_user,
+        _shared_key_link_of_another_user,
+        _shared_directory_not_sticky,
+        _shared_group_directory,
+        pytest.param(
+            _shared_directory_with_an_access_acl,
+            marks=pytest.mark.skipif(sys.platform != 'linux', reason='The check reads an ACL only on Linux'),
+        ),
+        _cert_that_all_users_can_change,
+        _key_link_to_a_directory_that_is_not_sticky,
+    ],
+    ids=[
+        'key of another user',
+        'key link of another user',
+        'not sticky',
+        'shared group',
+        'access ACL',
+        'certificate that all users can change',
+        'key link',
+    ],
+)
+def test_a_server_on_https_refuses_a_pair_in_a_shared_working_directory_that_another_user_can_change(
+    tmp_path, monkeypatch, make
+):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (work := tmp_path / 'shared').mkdir()
+    work.chmod(0o1777)
+    monkeypatch.chdir(work)
+    _make_tls_pair(work)
+    part, problem = make(work, monkeypatch)
+    remedy = 'Run in another directory, or give ssl_keyfile and ssl_certfile'
+    with pytest.raises(PermissionError, match=re.escape(f'{part} {problem}. {remedy}')):
+        _start(WebXR(port=0, pairing_key=_KEY))
+    assert not list(tmp_path.glob('webxr_*'))
+
+
+def _given_pair_in_the_directory(certs, tmp_path):
+    return certs, certs / 'key.pem', certs / 'cert.pem'
+
+
+def _given_pair_through_a_link_in_the_directory(certs, tmp_path):
+    (shared := tmp_path / 'shared').mkdir()
+    (shared / 'certs').symlink_to(certs)
+    return shared, shared / 'certs' / 'key.pem', shared / 'certs' / 'cert.pem'
+
+
+def _given_pair_through_a_second_link_in_the_directory(certs, tmp_path):
+    (shared := tmp_path / 'shared').mkdir()
+    (home := tmp_path / 'home').mkdir()
+    for name in ('key.pem', 'cert.pem'):
+        (shared / name).symlink_to(certs / name)
+        (home / name).symlink_to(shared / name)
+    return shared, home / 'key.pem', home / 'cert.pem'
+
+
+@pytest.mark.parametrize(
+    'make',
+    [
+        _given_pair_in_the_directory,
+        _given_pair_through_a_link_in_the_directory,
+        _given_pair_through_a_second_link_in_the_directory,
+    ],
+    ids=['directory', 'link in the directory', 'second link in the directory'],
+)
+def test_a_server_on_https_refuses_a_given_pair_in_a_directory_that_all_users_can_change_and_is_not_sticky(
+    tmp_path, monkeypatch, make
+):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (certs := tmp_path / 'certs').mkdir()
+    _make_tls_pair(certs)
+    shared, key, cert = make(certs, tmp_path)
+    shared.chmod(0o777)
+    problem = f'{shared} has mode 0o777, so other users can replace {key}'
+    remedy = 'Give a key and a certificate that only this user and root can change or replace'
+    with pytest.raises(PermissionError, match=re.escape(f'{problem}. {remedy}')):
+        _start(WebXR(port=0, pairing_key=_KEY, ssl_keyfile=str(key), ssl_certfile=str(cert)))
 
 
 def test_an_empty_pairing_key_is_refused():

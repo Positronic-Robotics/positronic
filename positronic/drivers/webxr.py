@@ -1,13 +1,18 @@
 import asyncio
+import contextlib
 import errno
+import grp
 import json
 import logging
 import math
 import os
+import pwd
 import secrets
 import socket
+import ssl
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -15,7 +20,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 from urllib.parse import quote
 
 import numpy as np
@@ -115,47 +120,183 @@ def controller_message(
     return {_CONTROLLERS: {side: tracked.get(side) for side in (LEFT, RIGHT)}, _TIMESTAMP: sent}
 
 
-def _get_or_create_ssl_files(port: int, keyfile: str, certfile: str) -> tuple[str, str]:
-    """Return paths to SSL key/cert, creating basic self-signed ones if missing.
-
-    Note: For iPhone/XR Browser development, prefer HTTP (use_https=False).
-    """
-    if os.path.exists(keyfile) and os.path.exists(certfile):
-        return keyfile, certfile
-
-    tmp_dir = tempfile.gettempdir()
-    tmp_key = os.path.join(tmp_dir, f'webxr_key_{port}.pem')
-    tmp_cert = os.path.join(tmp_dir, f'webxr_cert_{port}.pem')
-
-    if os.path.exists(tmp_key) and os.path.exists(tmp_cert):
-        return tmp_key, tmp_cert
-
+def _is_private_group(gid: int) -> bool:
+    """Whether this user is the one member of the group ``gid``, as in a user private group."""
     try:
-        cl = (
-            [
-                'openssl',
-                'req',
-                '-x509',
-                '-nodes',
-                '-days',
-                '365',
-                '-newkey',
-                'rsa:2048',
-                '-keyout',
-                tmp_key,
-                '-out',
-                tmp_cert,
-                '-subj',
-                '/CN=localhost',
-            ],
-        )
-        subprocess.run(*cl, check=True, capture_output=True)
-        logger.info(f'Generated self-signed SSL certs in {tmp_dir}')
-    except Exception as e:
-        logger.warning('Failed to generate SSL certificates via openssl. Provide cert/key files or use HTTP.')
-        raise e
+        user = pwd.getpwuid(os.geteuid()).pw_name
+        members = set(grp.getgrgid(gid).gr_mem)
+    except KeyError:
+        return False
+    members.update(entry.pw_name for entry in pwd.getpwall() if entry.pw_gid == gid)
+    return members == {user}
 
-    return tmp_key, tmp_cert
+
+def _has_access_acl(path: Path) -> bool:
+    """Whether the entry at ``path`` has an access ACL."""
+    # TODO: Read the ACL of an entry on macOS, where Python has no os.listxattr and an ACL does not show in the mode.
+    if sys.platform != 'linux':
+        return False
+    try:
+        return 'system.posix_acl_access' in os.listxattr(path, follow_symlinks=False)
+    except OSError as error:
+        if error.errno == errno.ENOTSUP:
+            return False
+        raise
+
+
+def _problem(path: Path, status: os.stat_result) -> str | None:
+    """Why a user other than this user and root can change the entry at ``path``, with ``status``, or None."""
+    mode = stat.S_IMODE(status.st_mode)
+    if status.st_uid not in (0, os.geteuid()):
+        return 'belongs to another user'
+    if stat.S_ISLNK(status.st_mode):
+        # Nobody can change the target of a link, and the directory that holds it decides who can replace it.
+        return None
+    if stat.S_ISDIR(status.st_mode) and mode & stat.S_ISVTX:
+        # In a sticky directory, as /tmp is, only the owner of an entry or of the directory can replace the entry.
+        return None
+    if mode & stat.S_IWOTH:
+        return f'has mode {mode:#o}'
+    # A user private group, as Debian and Ubuntu make, has one member, and umask 002 gives it write to new directories.
+    if mode & stat.S_IWGRP and not _is_private_group(status.st_gid):
+        return f'has mode {mode:#o}, and this user is not the one member of its group'
+    # With an access ACL, the group bits of the mode are the ACL mask, and the ACL can give write to other users.
+    if mode & stat.S_IWGRP and _has_access_acl(path):
+        return f'has mode {mode:#o} and an access ACL'
+    return None
+
+
+# The most links that the walk of one path follows, as for an open on Linux.
+_MAX_LINKS = 40
+
+
+def _entries(path: Path) -> Iterator[tuple[Path, os.stat_result, bool]]:
+    """Each directory, link and file that the open of ``path`` reads, with its own status, and whether it is the file
+    that the open gives."""
+    real, rest, links = Path('/'), list(path.absolute().parts[1:]), 0
+    yield real, os.lstat(real), not rest
+    while rest:
+        name = rest.pop(0)
+        if name == '..':
+            real = real.parent
+            continue
+        entry = real / name
+        status = os.lstat(entry)
+        if not stat.S_ISLNK(status.st_mode):
+            yield entry, status, not rest
+            real = entry
+            continue
+        yield entry, status, False
+        links += 1
+        if links > _MAX_LINKS:
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+        target = Path(os.readlink(entry))
+        if target.is_absolute():
+            real, rest = Path('/'), [*target.parts[1:], *rest]
+        else:
+            rest = [*target.parts, *rest]
+
+
+def _trusted_real_path(path: Path, instead: str, *, secret: bool) -> Path:
+    """The real path of ``path`` when no user but this user and root can change or replace it, and when not all users
+    can read a ``secret``."""
+    for entry, status, opened in _entries(path):
+        if (problem := _problem(entry, status)) is not None:
+            access = 'change' if opened else 'replace'
+            raise PermissionError(f'{entry} {problem}, so other users can {access} {path}. {instead}')
+        if secret and opened and status.st_mode & stat.S_IROTH:
+            mode = stat.S_IMODE(status.st_mode)
+            raise PermissionError(f'{entry} has mode {mode:#o}, so all users can read it. Run chmod o-r {entry}')
+    return path.resolve(strict=True)
+
+
+@dataclass(frozen=True)
+class _TLSFiles:
+    keyfile: Path
+    certfile: Path
+
+
+@contextlib.contextmanager
+def _open_own_file(path: Path, instead: str, *, secret: bool) -> Iterator[TextIO]:
+    """A regular file of this user that other users cannot change, nor read when it is ``secret``."""
+    # The temporary directory is shared, so another user can put a link, a FIFO or a file of their own at ``path``.
+    # With no O_NONBLOCK, the open of a FIFO waits for a writer.
+    of_another_user = f'{path} belongs to another user. Use another port, or {instead}'
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise PermissionError(f'{path} is a link. Use another port, or {instead}') from None
+        if error.errno == errno.EACCES and path.lstat().st_uid != os.getuid():
+            raise PermissionError(of_another_user) from None
+        raise
+    with os.fdopen(fd) as file:
+        status = os.fstat(file.fileno())
+        mode = stat.S_IMODE(status.st_mode)
+        if status.st_uid != os.getuid():
+            raise PermissionError(of_another_user)
+        if not stat.S_ISREG(status.st_mode):
+            raise PermissionError(f'{path} is not a regular file. Remove it, use another port, or {instead}')
+        if mode & 0o022 or (secret and mode & 0o044):
+            access = 'change' if mode & 0o022 else 'read'
+            raise PermissionError(
+                f'{path} has mode {mode:#o}, and other users can {access} it. Remove it, use another port, or {instead}'
+            )
+        yield file
+
+
+def _get_or_create_ssl_files(port: int, given: _TLSFiles | None) -> _TLSFiles:
+    """The ``given`` TLS files, else ``key.pem`` and ``cert.pem`` in the working directory when both exist, else the
+    automatic pair for ``port`` in the temporary directory."""
+    if given is not None:
+        instead = 'Give a key and a certificate that only this user and root can change or replace'
+        checked = []
+        for path, parameter, secret in ((given.keyfile, 'ssl_keyfile', True), (given.certfile, 'ssl_certfile', False)):
+            try:
+                checked.append(_trusted_real_path(path, instead, secret=secret))
+            except FileNotFoundError:
+                raise FileNotFoundError(f'There is no {parameter} at {path.absolute()}') from None
+        return _TLSFiles(*checked)
+
+    keyfile, certfile = Path('key.pem'), Path('cert.pem')
+    # A link counts, so that the check, not the open of a link that the kernel refuses, gives the error.
+    present = [path for path in (keyfile, certfile) if os.path.lexists(path)]
+    if len(present) == 2:
+        instead = 'Run in another directory, or give ssl_keyfile and ssl_certfile'
+        return _TLSFiles(
+            _trusted_real_path(keyfile, instead, secret=True), _trusted_real_path(certfile, instead, secret=False)
+        )
+    if present:
+        (there,) = present
+        missing = certfile if there == keyfile else keyfile
+        raise FileNotFoundError(f'{Path.cwd()} has {there} and no {missing}. Add {missing}, or remove {there}')
+
+    instead = 'Set TMPDIR to a directory that this user owns and that other users cannot change'
+    tmp_dir = _trusted_real_path(Path(tempfile.gettempdir()), instead, secret=False)
+    automatic = _TLSFiles(tmp_dir / f'webxr_key_{port}.pem', tmp_dir / f'webxr_cert_{port}.pem')
+    candidates = ((automatic.keyfile, True), (automatic.certfile, False))
+    found = [(path, secret) for path, secret in candidates if os.path.lexists(path)]
+    for path, secret in found:
+        with _open_own_file(path, 'set ssl_keyfile and ssl_certfile', secret=secret):
+            pass
+    if len(found) == 2:
+        return automatic
+
+    # OpenSSL needs private output paths. The staging directory must be on the same filesystem for os.replace.
+    with tempfile.TemporaryDirectory(dir=tmp_dir) as made:
+        key, cert = Path(made, 'key.pem'), Path(made, 'cert.pem')
+        command = ['openssl', 'req', '-x509', '-nodes', '-days', '365', '-newkey', 'rsa:2048', '-subj', '/CN=localhost']
+        try:
+            subprocess.run([*command, '-keyout', key, '-out', cert], check=True, capture_output=True)
+        except Exception:
+            logger.warning('Failed to generate SSL certificates via openssl. Provide cert/key files or use HTTP.')
+            raise
+        os.chmod(key, 0o600)
+        os.chmod(cert, 0o644)
+        os.replace(key, automatic.keyfile)
+        os.replace(cert, automatic.certfile)
+    logger.info(f'Generated self-signed SSL certs in {tmp_dir}')
+    return automatic
 
 
 class Frontend(StrEnum):
@@ -255,7 +396,11 @@ class WebXR(pimm.ControlSystem):
 
     Parameters
     - port: TCP port to bind. With 0, ``run`` binds a free port and sets ``port`` to it.
-    - ssl_keyfile, ssl_certfile: TLS files if `use_https=True`.
+    - ssl_keyfile, ssl_certfile: the TLS key and certificate if `use_https=True`, both or neither. With neither, the
+      server uses `key.pem` and `cert.pem` in the working directory when both exist, else its port's automatic pair in
+      the temporary directory. It makes a new automatic pair if either automatic file is missing. It refuses a file, or
+      a directory or a link on the way to it, that a user other than this user and root can change, and a key that
+      all users can read.
     - frontend: the page to serve, a ``Frontend``.
     - session_mode: the WebXR session that the page requests, a ``SessionMode``.
     - use_https: enable HTTPS; set False for iPhone dev.
@@ -272,8 +417,8 @@ class WebXR(pimm.ControlSystem):
     def __init__(
         self,
         port: int,
-        ssl_keyfile: str = 'key.pem',
-        ssl_certfile: str = 'cert.pem',
+        ssl_keyfile: str | None = None,
+        ssl_certfile: str | None = None,
         frontend: Frontend = Frontend.HEADSET,
         session_mode: SessionMode = SessionMode.AR,
         use_https: bool = True,
@@ -286,9 +431,16 @@ class WebXR(pimm.ControlSystem):
         utils.check_finite_positive(stale_limit, 'stale_limit')
         if session_mode is SessionMode.VR and frontend is not Frontend.HEADSET:
             raise ValueError(f'session_mode VR needs the headset frontend, got {frontend!r}')
+        if '' in (ssl_keyfile, ssl_certfile) or (ssl_keyfile is None) != (ssl_certfile is None):
+            raise ValueError(
+                f'Give ssl_keyfile and ssl_certfile as two paths, or neither, got {ssl_keyfile!r}, {ssl_certfile!r}'
+            )
         self.port = port
-        self.ssl_keyfile = ssl_keyfile
-        self.ssl_certfile = ssl_certfile
+        self.ssl_files = (
+            None
+            if ssl_keyfile is None or ssl_certfile is None
+            else _TLSFiles(Path(ssl_keyfile).expanduser(), Path(ssl_certfile).expanduser())
+        )
         self.frontend = frontend
         self.session_mode = session_mode
         self.use_https = use_https
@@ -425,46 +577,31 @@ class WebXR(pimm.ControlSystem):
                     await peer.close()
 
     def _server(self, app: FastAPI) -> uvicorn.Server:
-        keyfile = certfile = None
+        files = None
         if self.use_https:
-            keyfile, certfile = _get_or_create_ssl_files(
-                port=self.port, keyfile=self.ssl_keyfile, certfile=self.ssl_certfile
-            )
+            files = _get_or_create_ssl_files(self.port, self.ssl_files)
+            # uvicorn loads the pair in its server thread, and the error of the load does not name the files.
+            try:
+                ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(files.certfile, files.keyfile)
+            except OSError as error:
+                error.add_note(f'The TLS key is {files.keyfile}, and the certificate is {files.certfile}')
+                raise
         config = uvicorn.Config(
             app,
             host=_HOST,
             port=self.port,
             log_level='warning',
             access_log=False,
-            ssl_keyfile=keyfile,
-            ssl_certfile=certfile,
+            ssl_keyfile=None if files is None else files.keyfile,
+            ssl_certfile=None if files is None else files.certfile,
         )
         return uvicorn.Server(config)
 
     @staticmethod
     def _read_pairing_key(path: Path) -> str:
-        # The temporary directory is shared: a link, a file of another user, or one that other users can read, gives a
-        # known key. The directory is sticky, so a user cannot remove a file of another user. With no O_NONBLOCK, the
-        # open of a FIFO waits for a writer.
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except OSError as error:
-            if error.errno != errno.ELOOP:
-                raise
-            raise PermissionError(f'{path} is a link. Give pairing_key, or use another port') from None
-        with os.fdopen(fd) as file:
-            status = os.fstat(file.fileno())
-            if status.st_uid != os.getuid():
-                raise PermissionError(f'{path} belongs to another user. Give pairing_key, or use another port')
-            if not stat.S_ISREG(status.st_mode):
-                raise PermissionError(f'{path} is not a regular file. Remove it, give pairing_key, or use another port')
-            if stat.S_IMODE(status.st_mode) & 0o077:
-                raise PermissionError(
-                    f'{path} has mode {stat.S_IMODE(status.st_mode):#o}, and other users can read it. Remove it, give '
-                    'pairing_key, or use another port'
-                )
+        with _open_own_file(path, 'give pairing_key', secret=True) as file:
             if not (key := file.read().strip()):
-                raise ValueError(f'{path} is empty. Remove it, give pairing_key, or use another port')
+                raise ValueError(f'{path} is empty. Remove it, use another port, or give pairing_key')
             return key
 
     @classmethod
