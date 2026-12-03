@@ -35,7 +35,7 @@ from positronic.drivers.utils import MoveStatus
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 if TYPE_CHECKING:
-    import shared_kinematics as sk
+    import shared_kinematics as sk  # pyright: ignore[reportMissingImports]
 
 # The joint ranges of the i2rt YAM arm, and the limits that its chain reports: the ranges widened by 0.15 rad.
 JOINT_RANGES = np.array([
@@ -347,7 +347,7 @@ class Summary:
 
 def guard_box() -> 'sk.Box':
     """The sides of the right arm as the box of the YAM guard: the mid plane is a virtual side, the desk a surface."""
-    import shared_kinematics as sk  # noqa: PLC0415  # an optional package
+    import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
     return sk.Box(
         sides=[

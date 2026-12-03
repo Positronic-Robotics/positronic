@@ -48,7 +48,7 @@ from .kinematics import YamKinematics
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
 
 if TYPE_CHECKING:
-    import shared_kinematics as sk
+    import shared_kinematics as sk  # pyright: ignore[reportMissingImports]
 
 logger = logging.getLogger(__name__)
 
