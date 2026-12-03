@@ -724,6 +724,23 @@ def test_the_joints_of_an_arm_are_its_position_actuators_and_not_a_motor(tmp_pat
     assert robot.bindings['robot_command.right'].actuators == ('right_joint1', 'right_joint2', 'right_joint3')
 
 
+def test_a_pose_arm_drives_its_arm_actuators_when_the_gripper_model_has_an_actuator_of_the_same_name(tmp_path):
+    _edit_model(
+        tmp_path, 'fake_gripper.xml', '</actuator>', '  <position name="joint1" joint="finger" kp="10"/>\n  </actuator>'
+    )
+
+    def edit(raw: dict[str, Any]) -> None:
+        raw['commands']['robot_command.left'] = {'kind': 'pose'}
+        del raw['models']['mujoco']['commands']['robot_command.left']
+
+    robot = _build(_write_spec(tmp_path, edit))
+
+    for arm in ('left', 'right'):
+        binding = robot.bindings[f'robot_command.{arm}']
+        assert binding.actuators == tuple(f'{arm}_joint{i}' for i in (1, 2, 3))
+        assert binding.joints == binding.actuators
+
+
 def test_the_model_check_refuses_a_pose_arm_with_a_position_actuator_that_has_no_name(tmp_path):
     _edit_model(tmp_path, 'fake_arm.xml', '</actuator>', '  <position joint="joint3" kp="50"/>\n  </actuator>')
 
