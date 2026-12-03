@@ -724,6 +724,23 @@ def test_the_joints_of_an_arm_are_its_position_actuators_and_not_a_motor(tmp_pat
     assert robot.bindings['robot_command.right'].actuators == ('right_joint1', 'right_joint2', 'right_joint3')
 
 
+def test_the_model_check_refuses_a_pose_arm_with_a_position_actuator_that_has_no_name(tmp_path):
+    _edit_model(tmp_path, 'fake_arm.xml', '</actuator>', '  <position joint="joint3" kp="50"/>\n  </actuator>')
+
+    def edit(raw: dict[str, Any]) -> None:
+        raw['commands']['robot_command.left'] = {'kind': 'pose'}
+        del raw['models']['mujoco']['commands']['robot_command.left']
+
+    with pytest.raises(SpecError) as error:
+        _build(_write_spec(tmp_path, edit))
+
+    assert error.value.problems == [
+        f"commands['robot_command.{arm}']: a pose command drives the position actuators of the arm model, and one of "
+        'them has no name; name it in the arm model'
+        for arm in ('left', 'right')
+    ]
+
+
 def test_the_model_check_refuses_a_pose_arm_without_a_position_actuator(tmp_path):
     _edit_model(tmp_path, 'fake_arm.xml', '<position', '<motor')
     _edit_model(tmp_path, 'fake_arm.xml', ' kp="50" kv="5"', '')

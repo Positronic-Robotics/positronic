@@ -365,11 +365,18 @@ def _model_problems(spec: robot_spec.DataSpec, entry: mujoco_spec.MujocoModel, m
                     f'{", ".join(actuators)}; the position actuators of the arm model, less the grip actuator, are '
                     f'{", ".join(expected)}, in this order'
                 )
-        elif actuators is None and not models.joint_actuators(grip):
-            yield (
-                f'{robot_spec.place("commands", arm.command)}: a pose command drives the position actuators of the arm '
-                'model, less the grip actuator, and the arm model has none'
-            )
+        elif actuators is None:
+            selected = models.joint_actuators(grip)
+            if not selected:
+                yield (
+                    f'{robot_spec.place("commands", arm.command)}: a pose command drives the position actuators of the '
+                    'arm model, less the grip actuator, and the arm model has none'
+                )
+            elif '' in selected:
+                yield (
+                    f'{robot_spec.place("commands", arm.command)}: a pose command drives the position actuators of the '
+                    'arm model, and one of them has no name; name it in the arm model'
+                )
         if grip is not None and grip in found:
             yield from _grip_problems(
                 models, grip, robot_spec.place('models', engine, 'commands', arm.grip, 'actuator')
