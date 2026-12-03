@@ -51,6 +51,17 @@ def act_model(checkpoints_dir: str, checkpoint: str | None, device: str | None, 
     return model
 
 
+def _deployment(codec: Codec, fps: float, horizon_sec: float | None) -> PolicyDeployment:
+    return PolicyDeployment(
+        local=Sequential(
+            TrajectoryPlayer(replan_on_error=True),
+            ChunkedSchedule(fps=fps, horizon_sec=horizon_sec),
+            TransformImages(224, 224, mode=ResizeMode.BOUND),
+        ),
+        codec=codec,
+    )
+
+
 # ``ee_frame`` has no default. A wrong frame raises no error and sends the arm to a different place, so each
 # deployment states the frame of its checkpoint. ``ee_frame=None`` serves a checkpoint that speaks joints only.
 @cfn.config(**{
@@ -60,27 +71,24 @@ def act_model(checkpoints_dir: str, checkpoint: str | None, device: str | None, 
     'obs.image_mappings': {'observation.images.left': keys.WRIST_IMAGE, 'observation.images.side': keys.EXTERIOR_IMAGE},
     'obs.image_size': (224, 224),
     'action': codecs.absolute_pos_action,
+    'fps': 15.0,
+    'horizon_sec': 1.0,
+    'binarize_grip': None,
+    'flip_grip': False,
 })
 def pipeline(
     obs: Codec,
     action: Codec,
     ee_frame: EEFrame | None,
-    fps: float = 15.0,
-    horizon_sec: float | None = 1.0,
-    binarize_grip: tuple[str, ...] | None = None,
-    flip_grip: bool = False,
-    arms: tuple[str | None, ...] = keys.ONE_ARM,
+    fps: float,
+    horizon_sec: float | None,
+    binarize_grip: tuple[str, ...] | None,
+    flip_grip: bool,
 ) -> PolicyDeployment:
-    return PolicyDeployment(
-        local=Sequential(
-            TrajectoryPlayer(replan_on_error=True),
-            ChunkedSchedule(fps=fps, horizon_sec=horizon_sec),
-            TransformImages(224, 224, mode=ResizeMode.BOUND),
-        ),
-        codec=codecs.compose_data(
-            obs=obs, action=action, binarize_grip=binarize_grip, flip_grip=flip_grip, ee_frame=ee_frame, arms=arms
-        ),
+    codec = codecs.compose_data(
+        obs=obs, action=action, binarize_grip=binarize_grip, flip_grip=flip_grip, ee_frame=ee_frame
     )
+    return _deployment(codec, fps, horizon_sec)
 
 
 ee = pipeline
@@ -113,10 +121,27 @@ joints_ik_sim = pipeline.override(**{
 })
 # For checkpoints trained on inverted-grip (1 = open) sim data, which speak the flipped convention.
 ee_flip = pipeline.override(flip_grip=True)
+
+
 # The two-arm YAM: a pose command and a grip for each arm, left arm first.
-ee_bimanual = pipeline.override(
-    obs=codecs.bimanual_eepose_obs, action=lerobot_codecs.bimanual_pos_action, arms=keys.BIMANUAL_ARMS
+@cfn.config(
+    obs=lerobot_codecs.bimanual_eepose_obs,
+    action=lerobot_codecs.bimanual_pos_action,
+    **{name: pipeline.kwargs[name] for name in ('fps', 'horizon_sec', 'binarize_grip', 'flip_grip')},
 )
+def ee_bimanual(
+    obs: Codec,
+    action: Codec,
+    ee_frame: EEFrame | None,
+    fps: float,
+    horizon_sec: float | None,
+    binarize_grip: tuple[str, ...] | None,
+    flip_grip: bool,
+) -> PolicyDeployment:
+    codec = lerobot_codecs.compose_bimanual_data(
+        obs=obs, action=action, binarize_grip=binarize_grip, flip_grip=flip_grip, ee_frame=ee_frame
+    )
+    return _deployment(codec, fps, horizon_sec)
 
 
 # The phail checkpoints speak the real Franka's ``F_T_EE``, the sim_stack and demo ones the sim panda's ``EE_LINK``.

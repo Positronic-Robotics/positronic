@@ -80,23 +80,6 @@ joints_obs = joints_grip_obs.override(
 eepose_joints_obs = eepose_grip_joints_obs.override(
     image_mappings={'observation.images.left': keys.WRIST_IMAGE, 'observation.images.side': keys.EXTERIOR_IMAGE}
 )
-# A two-arm embodiment: the pose and the grip of each arm, left arm first, and the exterior camera and the wrist
-# camera of each arm.
-bimanual_eepose_obs = eepose_grip_obs.override(
-    state_features={
-        name: width
-        for arm in keys.BIMANUAL_ARMS
-        for name, width in (
-            (f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}', 7),
-            (keys.arm_channel(keys.GRIP, arm), 1),
-        )
-    },
-    image_mappings={
-        'observation.images.exterior': keys.EXTERIOR_IMAGE,
-        'observation.images.wrist_left': keys.WRIST_LEFT_IMAGE,
-        'observation.images.wrist_right': keys.WRIST_RIGHT_IMAGE,
-    },
-)
 
 
 # The grip point, where every rig reports its poses.
@@ -111,59 +94,30 @@ yam_grasp_site_frame = gripper_frame.override(offset=YAM_GRASP_SITE_FRAME)
 droid_frame = gripper_frame.override(offset=DROID_EE_FRAME)
 
 
-@cfn.config(binarize_grip=None, flip_grip=False, ee_frame=None, arms=keys.ONE_ARM)
-def compose_data(
-    obs,
-    action,
-    binarize_grip: tuple[str, ...] | None,
-    flip_grip: bool,
-    ee_frame: EEFrame | None,
-    arms: tuple[str | None, ...],
-):
+@cfn.config(binarize_grip=None, flip_grip=False, ee_frame=None)
+def compose_data(obs, action, binarize_grip: tuple[str, ...] | None, flip_grip: bool, ee_frame: EEFrame | None):
     """Compose observation and action conversions, with optional grip and frame conversions.
 
     ``flip_grip`` serves checkpoints that speak the inverted grip convention (see ``FlipGrip``). ``ee_frame`` is the
-    frame the checkpoint speaks its poses in: a ``ChangeEEFrame`` declares it for the poses of each arm of ``arms``
-    and re-expresses a dataset in it for training. A codec that reads or writes poses states one; ``None`` speaks
-    joints only. The grip conversions also act on each arm of ``arms``.
+    frame the checkpoint speaks its poses in: a ``ChangeEEFrame`` declares it and re-expresses a dataset in it for
+    training. A codec that reads or writes poses states one; ``None`` speaks joints only.
     """
     result = obs & action
     if ee_frame is not None:
-        moved = tuple(
-            name
-            for arm in arms
-            for name in (
-                f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}',
-                f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}',
-                keys.arm_channel(keys.ROBOT_COMMAND, arm),
-            )
-        )
-        result = ChangeEEFrame(ee_frame, moved) | result
+        result = ChangeEEFrame(ee_frame) | result
     if flip_grip:
-        # ``FlipGrip()`` publishes wire version 1, which one-arm clients read.
-        named = tuple(arm for arm in arms if arm is not None)
-        result = FlipGrip(named or None) | result
+        result = FlipGrip() | result
     if binarize_grip:
-        for arm in arms:
-            result = BinarizeGripInference(key=keys.arm_channel(keys.TARGET_GRIP, arm)) | result
-        result = BinarizeGripTraining(binarize_grip) | result
+        result = BinarizeGripTraining(binarize_grip) | BinarizeGripInference() | result
     return result
 
 
-@cfn.config(training_fps=15.0, binarize_grip=None, flip_grip=False, ee_frame=None, arms=keys.ONE_ARM)
+@cfn.config(training_fps=15.0, binarize_grip=None, flip_grip=False, ee_frame=None)
 def compose(
-    obs,
-    action,
-    training_fps: float,
-    binarize_grip: tuple[str, ...] | None,
-    flip_grip: bool,
-    ee_frame: EEFrame | None,
-    arms: tuple[str | None, ...],
+    obs, action, training_fps: float, binarize_grip: tuple[str, ...] | None, flip_grip: bool, ee_frame: EEFrame | None
 ):
     """Data conversions with the sampling cadence recorded in training metadata."""
-    result = compose_data(
-        obs=obs, action=action, binarize_grip=binarize_grip, flip_grip=flip_grip, ee_frame=ee_frame, arms=arms
-    )
+    result = compose_data(obs=obs, action=action, binarize_grip=binarize_grip, flip_grip=flip_grip, ee_frame=ee_frame)
     return Metadata({ACTION_FPS: training_fps}) | result
 
 
