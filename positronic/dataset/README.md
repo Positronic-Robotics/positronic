@@ -10,12 +10,13 @@ This is a library for recording, storing, sharing and using robotic datasets. We
 - [Public API](#public-api)
   - [Signal metadata](#signal-metadata)
   - [Signal implementations](#signal-implementations)
-    - [Scalar / Vector](#scalar--vector)
+    - [Scalar / Vector / Array](#scalar--vector--array)
       - [Access semantics](#access-semantics)
     - [Video](#video)
       - [Schema](#schema)
       - [Access semantics](#access-semantics-1)
       - [Recording](#recording)
+    - [16-bit image](#16-bit-image)
 - [Episodes](#episodes)
   - [Recording](#recording-1)
   - [System Metadata (meta)](#system-metadata-meta)
@@ -38,10 +39,12 @@ __Time__ – a moment described by timestamps on one or more named timelines, su
 __Signal__ – strictly typed stepwise function of time, represented as a sequence of `(data, ts)` elements with strictly increasing `ts`.
 Think of it as a time series where each value stays in effect until the next timestamp updates it. Formally, $f(t) = \text{data}_i$ where $i = \max\{j : \text{ts}_j \leq t\}$, and nothing is defined before the very first timestamp. Because values propagate forward like this, every `Signal` can answer "what did we know at time _t_?" with a single lookup.
 
-Three types are currently supported.
+Five types are currently supported.
   * __scalar__ of any supported type
   * __vector__ – of any length
+  * __array__ – of one shape with two or more dimensions, such as a 4x4 camera pose
   * __image__ – 3-channel images (of uint8 dtype)
+  * __16-bit image__ – 1-channel images of uint16 dtype, such as depth
 
 __Episode__ – collection of Signals recorded together plus static, episode-level metadata. Signals may have overlapping or disjoint timelines. A time query selects the signals that contain every requested timeline.
 
@@ -75,7 +78,7 @@ If timelines disagree on order, the two values are incomparable.
 
 ### Storage and compatibility
 
-Scalar/vector signals use one Parquet file with a `value` column and one non-null `int64`
+Scalar, vector and array signals use one Parquet file with a `value` column and one non-null `int64`
 column per timeline: `ts.world`, `ts.wall`, `ts.tick`, etc. Video signals use the same timestamp
 columns in their Parquet frame index. Column order gives no timeline priority. Names are literal:
 `ts.server.wall` represents the name `server.wall`.
@@ -187,11 +190,11 @@ The library provides the full indexing/time behavior so every Signal behaves ide
 the backing store. This keeps implementations small and focused (e.g., Parquet arrays for vectors,
 video decoding for images) while ensuring consistent semantics for the `time` accessor.
 
-We provide implementations for scalar and vector `Signal`s (`SimpleSignal`/`SimpleSignalWriter`) and for image `Signal`s (`VideoSignal`/`VideoSignalWriter`).
+We provide implementations for scalar, vector and array `Signal`s (`SimpleSignal`/`SimpleSignalWriter`), for image `Signal`s (`VideoSignal`/`VideoSignalWriter`), and for 16-bit image `Signal`s (`Image16Signal`/`Image16SignalWriter`).
 
-### Scalar / Vector
+### Scalar / Vector / Array
 
-Each signal uses a Parquet file with `value` and named timestamp columns. Queries binary-search each requested coordinate, taking the earliest of the resulting record indices.
+Each signal uses a Parquet file with `value` and named timestamp columns. A value with two or more dimensions, such as a 4x4 camera pose, is an Arrow fixed-shape tensor (`arrow.fixed_shape_tensor`), and the reader gives the arrays back with their shape. Queries binary-search each requested coordinate, taking the earliest of the resulting record indices.
 
 All the classes are lazy, in the sense that they don't perform any IO or computations until requested. The `SimpleSignal` keeps all the data in numpy arrays in memory after loading from the parquet file. Once the data is loaded into memory, we provide efficient access through views.
 
@@ -239,13 +242,24 @@ Returned frame type is **decoded uint8 image (H×W×3)**. Decoding is on-demand;
 * For every input frame, the timestamp is appended to the `frames.parquet` index.
 * The frame number in the video corresponds to the index position in the timestamp array.
 
+### 16-bit image
+
+A 16-bit image signal is a Parquet signal file, as for scalar and vector signals. Its `value` column is binary and
+holds one 16-bit PNG for each record, so the encoding loses no value. The schema metadata has
+`positronic.value_encoding = png16`, and `DiskEpisode` reads such a file as an `Image16Signal`.
+
+`Image16Signal` decodes an image when a value is requested, and returns a uint16 array of shape (H×W).
+`Image16SignalWriter` encodes the images on a thread of its own, behind a bounded queue, and writes a row group for each
+chunk of PNGs. The first image sets the shape. The episode writer chooses this kind for a 2-D uint16 array.
+
 ## Episodes
 
 An `Episode` is a collection of `Signal`s recorded together plus static, episode-level metadata. Each signal fixes its own timeline set; signals may have no timelines in common.
 
 ### Recording
 
-Episodes are recorded via `EpisodeWriter` implementations. You add time-varying data by calling `append(signal_name, data, timestamps)` where coordinates never decrease and at least one increases per `Signal` name; you add episode-level metadata via `set_static(name, data)`. All static items are stored together in a single `static.json`, while each dynamic `Signal` is stored in its own format, defined by the particular `SignalWriter` implementation (e.g., Parquet for scalar/vector; video file plus frame index for image signals).
+Episodes are recorded via `EpisodeWriter` implementations. You add time-varying data by calling `append(signal_name, data, timestamps)` where coordinates never decrease and at least one increases per `Signal` name; you add episode-level metadata via `set_static(name, data)`. All static items are stored together in a single `static.json`, while each dynamic `Signal` is stored in its own format, defined by the particular `SignalWriter` implementation (e.g., Parquet for scalar/vector; video file plus frame index for image signals; Parquet with PNG values for 16-bit
+image signals).
 
 Name collisions are disallowed: attempting to `append` to a name that already exists as a static item raises an error, and vice versa.
 

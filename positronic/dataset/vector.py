@@ -146,7 +146,7 @@ class ParquetTimeIndex:
 
 
 class SimpleSignal(Signal[T]):
-    """Scalar/vector Parquet signal with independent lazy timestamp and value reads."""
+    """Scalar, vector or array Parquet signal with independent lazy timestamp and value reads."""
 
     def __init__(self, filepath: Path):
         self.filepath = filepath
@@ -168,7 +168,11 @@ class SimpleSignal(Signal[T]):
 
     def _values_at(self, indices: IndicesLike) -> Sequence[T]:
         if self._values is None:
-            values = pq.read_table(self.filepath, columns=[VALUE_COLUMN])[VALUE_COLUMN].to_numpy()
+            column = pq.read_table(self.filepath, columns=[VALUE_COLUMN])[VALUE_COLUMN]
+            if isinstance(column.type, pa.FixedShapeTensorType):
+                values = column.combine_chunks().to_numpy_ndarray()
+            else:
+                values = column.to_numpy()
             if values.dtype == object and len(values) and isinstance(values[0], np.ndarray):
                 values = np.stack(values)
             self._values = values
@@ -179,7 +183,7 @@ class SimpleSignal(Signal[T]):
 
 
 class SimpleSignalWriter(SignalWriter[T]):
-    """Parquet-based writer for scalar and vector Signals.
+    """Parquet-based writer for scalar and vector Signals, and for arrays of one shape with more dimensions.
 
     Writes data in chunks to parquet file for memory efficiency.
     Enforces consistent shape/dtype and strictly increasing timestamps.
@@ -221,8 +225,16 @@ class SimpleSignalWriter(SignalWriter[T]):
             self._chunk_in_flight = self._chunk_writer.submit(self._write_chunk, timestamps, values)
         self._timestamps, self._values = {name: [] for name in timestamps}, []
 
+    @staticmethod
+    def _value_array(values: Sequence[object]) -> pa.Array:
+        """The value column of ``values``. pyarrow takes an array of 1 dimension as a list value, and an array of
+        more dimensions only as a fixed-shape tensor."""
+        if values and isinstance(values[0], np.ndarray) and values[0].ndim > 1:
+            return pa.FixedShapeTensorArray.from_numpy_ndarray(np.stack(cast(Sequence[np.ndarray], values)))
+        return pa.array(values)
+
     def _write_chunk(self, timestamps: Mapping[str, Sequence[int]], values: Sequence[object]) -> None:
-        table = timestamp_table(timestamps).append_column(VALUE_COLUMN, pa.array(values))
+        table = timestamp_table(timestamps).append_column(VALUE_COLUMN, self._value_array(values))
         if self._writer is None:
             self._writer = pq.ParquetWriter(self.filepath, table.schema, **parquet_write_options(table.schema))
         self._writer.write_table(table)
