@@ -62,6 +62,9 @@ The run gives the observations: descriptor, robot_state.dq, robot_state.q, robot
 The run gives the helpers: none
 ```
 
+In a `Sequential`, at most one component states needs. The sequence keeps that entry whole, and it refuses a second
+one.
+
 The harness leaves out each pose whose frame the policy does not state, so a policy that needs `robot_state.ee_pose`
 must also state its frame. A remote run writes the metadata of its server under `server`, so the harness does not
 check the needs of a server.

@@ -3006,11 +3006,12 @@ class NeedyPolicy(StubPolicy):
         return needs_entry(self.needs)
 
 
-def test_a_first_observation_that_lacks_a_need_fails_the_episode_before_the_policy_gets_it():
+@pytest.mark.parametrize('in_sequence', [False, True])
+def test_a_first_observation_that_lacks_a_need_fails_the_episode_before_the_policy_gets_it(in_sequence):
     policy = NeedyPolicy(Needs(observations=(keys.WRIST_IMAGE, keys.EE_POSE, keys.JOINTS), helpers=('manager',)))
     commands = []
     with pytest.raises(UnmetNeeds) as error:
-        run_robot_rollout(policy, commands=commands).result()
+        run_robot_rollout(Sequential(policy) if in_sequence else policy, commands=commands).result()
     assert str(error.value) == (
         'This run does not give what the policy needs.\n'
         '  observation image.wrist: the run gives no image.wrist\n'
