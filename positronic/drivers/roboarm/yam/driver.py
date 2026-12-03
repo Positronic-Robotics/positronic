@@ -543,6 +543,14 @@ class _Gaps:
         return pairs.normal[i] @ shift[at, b] + pairs.lever[i] @ turn[at, b]
 
 
+class _Cap(NamedTuple):
+    """A capped step: the joint speed sent before it, the acceleration cap and the time the step covers."""
+
+    speed: np.ndarray
+    accel: float
+    elapsed: float
+
+
 def _stop_speed(distance: np.ndarray, accel: float, elapsed: float) -> np.ndarray:
     """The highest speed of a step of ``elapsed`` s after which a joint can still stop within the rest of ``distance``,
     by steps of any lengths that each change its speed by ``accel`` times their length at most. Zero for a distance
@@ -729,23 +737,29 @@ class _Arm(DriverRun[command.CommandType]):
         self._sent_speed = np.zeros(len(YAM_JOINT_NAMES))
         self._follow = None
 
-    def command_target(self, joints: np.ndarray, grip: float, receipt: CommandReceipt | None = None) -> None:
+    def command_target(
+        self, joints: np.ndarray, grip: float, receipt: CommandReceipt | None = None, cap: _Cap | None = None
+    ) -> None:
         """Command the joints and the grip; the vendor takes the grip as open width.
 
         ``receipt`` is of the command that the joints serve; it is applied once the chain takes them. The step from
-        the joints sent keeps the arm clear of the obstacles, at the joints sent and at the joints read.
+        the joints sent keeps the arm clear of the obstacles, at the joints sent and at the joints read, and within the
+        acceleration ``cap`` of a capped step.
         """
         sent = self._sent_joints
         if self._obstacles.boxes and sent is not None:
-            joints = sent + self._kept_clear(sent, np.asarray(joints, dtype=np.float64) - sent)
+            joints = sent + self._kept_clear(sent, np.asarray(joints, dtype=np.float64) - sent, cap)
         self._send(joints, aperture.flip_grip(grip))
         if receipt is not None:
             receipt.applied()
 
-    def _kept_clear(self, sent: np.ndarray, step: np.ndarray) -> np.ndarray:
+    def _kept_clear(self, sent: np.ndarray, step: np.ndarray, cap: _Cap | None = None) -> np.ndarray:
         """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
         moves toward an obstacle no faster than ``approach_rate_per_s`` times its gap. It turns no joint farther than
-        ``step`` turns its farthest one, and it leaves the joint range only as far as ``step`` does."""
+        ``step`` turns its farthest one, and it leaves the joint range only as far as ``step`` does.
+
+        Under an acceleration ``cap``, ``step`` is within the cap, and so is the step kept clear, unless only a sharper
+        stop keeps the arm clear."""
         if self._measured_joints is None:
             raise RuntimeError('the arm keeps clear of the obstacles at the joints it reads; read them first')
         rate = self._obstacles.approach_rate_per_s / _CONTROL_HZ
@@ -764,6 +778,13 @@ class _Arm(DriverRun[command.CommandType]):
             np.minimum(lower, sent + np.minimum(step, 0.0)) - sent,
             np.maximum(upper, sent + np.maximum(step, 0.0)) - sent,
         )
+        if cap is not None:
+            # Each joint changes its speed within the cap and can stop at its limits within it, as ``step`` does
+            accel, elapsed = cap.accel, cap.elapsed
+            coast, change = cap.speed * elapsed, accel * elapsed**2
+            least = np.maximum(coast - change, -_stop_speed(sent - lower, accel, elapsed) * elapsed)
+            most = np.minimum(coast + change, _stop_speed(upper - sent, accel, elapsed) * elapsed)
+            low, high = np.maximum(low, np.minimum(least, step)), np.minimum(high, np.maximum(most, step))
         farthest = float(np.max(np.abs(step)))
         chosen: dict[tuple[int, int], tuple[np.ndarray, float]] = {}  # the row and the bound of a point and an obstacle
         for _ in range(self._CLEAR_ROUNDS):
@@ -856,7 +877,8 @@ class _Arm(DriverRun[command.CommandType]):
         top = self._MAX_STREAMED_JOINT_SPEED_RAD_S if top is None else top
         joints = self._next_joints(sent, self._sent_speed, target, elapsed, accel, top)
         kept = self._sent_speed
-        self.command_target(joints, grip, receipt)
+        cap = None if accel is None or elapsed <= 0 else _Cap(kept, accel, elapsed)
+        self.command_target(joints, grip, receipt, cap)
         self._sent_at = now  # the next step covers the time from this one, also when this one took long to compute
         # A step with no acceleration cap can stop from any speed, so the brake must not carry it on. The speed is of
         # the joints the chain took, which the obstacles can hold back
@@ -1188,12 +1210,14 @@ class _Arm(DriverRun[command.CommandType]):
         return target
 
     def _ik(self, world_pose: geom.Transform3D, q: np.ndarray) -> np.ndarray:
-        """IK in the arm-base frame; raise ValueError, with the miss of the nearest pose in the posture of ``q``, where
-        the IK finds no answer."""
+        """IK in the arm-base frame; raise ValueError where each IK answer puts the arm in an obstacle, and with the
+        miss of the nearest pose in the posture of ``q`` where the IK finds no answer."""
         target = self._checked_target(world_pose)
         solution = self._kin.ik(target, q, *self._joint_range, accept=self._unblocked)
         if solution is not None:
             return solution
+        if self._obstacles.boxes and self._kin.ik(target, q, *self._joint_range) is not None:
+            raise ValueError(f'{world_pose} is refused: each IK answer puts the arm in an obstacle')
         pos, rot = self._kin.miss(target, self._kin.reach(target, q, *self._joint_range))
         raise ValueError(
             f'{world_pose} has no IK answer; the nearest pose of this posture is {pos * 1000:.0f} mm and '
@@ -1499,10 +1523,13 @@ class _Arm(DriverRun[command.CommandType]):
         """Settle onto the call's target with the gripper open, then answer the call. On a failure or a stop, hold
         where the arm stopped. A ``ChainFault`` answers the call and is raised. A blocking move is the episode reset, so
         each episode starts with the gripper open. A move that fails answers with an ARM ``DeviceFault``, and a
-        malformed command with its own error. ``receipt`` is of ``call``."""
-        target: np.ndarray | None = None  # stays None for a malformed command, which the arm never sees
+        malformed command or a target in an obstacle with its own error. ``receipt`` is of ``call``."""
+        target: np.ndarray | None = None  # stays None for a command that the arm never sees
         try:
-            target = self.to_joints(call.request, q)
+            joints = self.to_joints(call.request, q)
+            if self._blocked(np.clip(joints, *self._joint_range)):
+                raise ValueError(f'joint target {joints} is refused: it puts the arm in an obstacle')
+            target = joints
             reference = yield from self._settle_onto(
                 target, _OPEN_GRIP, self.move_tuning, interrupt_on_stop=True, within_joint_limits=True, receipt=receipt
             )

@@ -44,6 +44,7 @@ from positronic.drivers.roboarm.yam.kinematics import (
     CLEAR_BODIES,
     FINGER_JOINT_NAMES,
     FINGER_OPENINGS,
+    FINGERTIP_BODIES,
     FOLLOW_STEPS,
     IK_POS_TOL,
     YamKinematics,
@@ -1671,6 +1672,37 @@ def test_a_joint_target_into_the_table_stops_the_arm_at_it():
     rig.loop.close()
 
 
+def test_a_capped_stream_into_the_table_keeps_the_cap_while_the_table_holds_it_back():
+    accel = 12.0
+    rig = Rig(park_after_idle_s=600.0, stream=StreamTuning(max_joint_accel_rad_s2=accel), obstacles=CLEAR)
+    rig.ready()
+    start = YamKinematics().fk(RAISED)
+    below = np.array([0.35, 0.0, -0.10])  # 77 mm under the table top
+    poses = _line(start.translation, below, start.rotation, 0.5) + [geom.Transform3D(below, start.rotation)] * 100
+    asked = _stream_poses(rig, poses)
+    speeds = np.diff(asked, axis=0) * yam._CONTROL_HZ
+    # The wrist runs to its joint limit while the table holds the tool back: it slows within the cap too
+    assert np.all(np.abs(np.diff(speeds, axis=0)) <= accel / yam._CONTROL_HZ * (1 + 1e-6))
+    tips, links = _gaps(asked)
+    assert min(tips.min(), links.min() - CLEAR.link_clearance_m) >= -0.001
+    rig.loop.close()
+
+
+def test_a_blocking_move_to_a_target_in_an_obstacle_is_refused_at_once_for_the_obstacle(world):
+    rig = Rig(park_after_idle_s=60.0, obstacles=CLEAR)
+    rig.ready()
+    into = np.radians([-82.0, 92.0, 18.0, -53.0, -46.0, -20.0])  # the open fingers 17 mm in the table
+    sync = _sync_caller(world, rig)
+    for asked in (command.CartesianPosition(YamKinematics().fk(into)), command.JointPosition(into)):
+        answer = sync(asked)
+        _until_answered(rig, answer, within_s=0.5)
+        with pytest.raises(ValueError, match='puts the arm in an obstacle'):
+            answer.result()
+    tips, links = _gaps(_asked(rig))
+    assert min(tips.min(), links.min() - CLEAR.link_clearance_m) >= -0.001
+    rig.loop.close()
+
+
 def _stream_joints(rig, targets):
     sent = len(rig.vendor.targets)
     for target in targets:
@@ -1791,11 +1823,14 @@ def test_an_arm_that_an_obstacle_stops_turns_to_another_posture_that_reaches_the
 
 
 def test_an_arm_whose_folded_turn_stalls_goes_back_to_the_posture_it_reached_from(caplog):
-    rig = Rig(park_after_idle_s=60.0, obstacles=Obstacles((ELBOW_BLOCK,)))
+    raised = np.array([0.0, 0.0, 0.02])  # the block 20 mm higher stops the turn over the shoulder as it unfolds
+    block = Box(tuple(np.array(ELBOW_BLOCK.lower) + raised), tuple(np.array(ELBOW_BLOCK.upper) + raised))
+    rig = Rig(park_after_idle_s=60.0, obstacles=Obstacles((block,)))
     rig.ready()
-    approach = _toward_over_the_shoulder(0.9)  # the turn over the shoulder stalls as it unfolds
+    approach = _toward_over_the_shoulder(0.9)
     asked = _stream_poses(rig, approach + [approach[-1]] * 2500)
     assert 'turning the joints' in caplog.text, 'the arm did not turn'
+    assert 'stalls' in caplog.text, 'the folded turn did not stall'
     before = YamKinematics().miss(approach[-1], asked[len(approach) - 1])[0]
     # The follow toward this target out of reach moves the arm up to 15 mm from where it rests, now and then
     assert YamKinematics().miss(approach[-1], asked[-1])[0] <= before + 0.02
@@ -1826,7 +1861,7 @@ def test_a_turn_that_an_obstacle_holds_just_short_of_its_goal_ends_without_a_fol
         # The tool pointing down, 0.35 m out, with the fingertips 0.5 mm above the table at the end of the turn
         def at(degrees: float) -> geom.Transform3D:
             turn = geom.Rotation.from_rotvec(np.array([0.0, 0.0, np.radians(degrees)]))
-            return geom.Transform3D(turn(np.array([0.35, 0.0, -0.016])), turn * down)
+            return geom.Transform3D(turn(np.array([0.35, 0.0, -0.0133])), turn * down)
 
         start = YamKinematics().fk(RAISED)
         poses = _line(start.translation, at(0.0).translation, down, 2.0) + [at(0.0)] * 300
@@ -1862,7 +1897,7 @@ def test_a_blocking_move_that_a_wall_holds_back_arrives_after_it_catches_up(worl
 
 
 @pytest.mark.parametrize('opening', np.linspace(0.0, 1.0, FINGER_OPENINGS))
-def test_the_clearance_points_cover_every_mesh_vertex_of_the_arm_at_each_sampled_opening_of_the_fingers(opening):
+def test_the_clearance_points_cover_every_mesh_face_of_the_arm_at_each_sampled_opening_of_the_fingers(opening):
     kinematics = YamKinematics()
     q = np.array([0.3, 1.2, 0.9, 0.4, -0.5, 0.7])
     frames = kinematics.clear_bodies(q)
@@ -1877,17 +1912,33 @@ def test_the_clearance_points_cover_every_mesh_vertex_of_the_arm_at_each_sampled
     for i, name in enumerate(CLEAR_BODIES):
         body = model.body(name).id
         meshes = [g for g in range(model.ngeom) if model.geom_bodyid[g] == body and model.geom_dataid[g] >= 0]
-        vertices = np.vstack([
-            model.mesh_vert[model.mesh_vertadr[model.geom_dataid[g]] :][: model.mesh_vertnum[model.geom_dataid[g]]]
-            @ data.geom_xmat[g].reshape(3, 3).T
-            + data.geom_xpos[g]
-            for g in meshes
-            if model.geom_type[g] == mj.mjtGeom.mjGEOM_MESH
-        ])
+        surface = []
+        for g in meshes:
+            if model.geom_type[g] != mj.mjtGeom.mjGEOM_MESH:
+                continue
+            mesh = model.geom_dataid[g]
+            vertices = (
+                model.mesh_vert[model.mesh_vertadr[mesh] :][: model.mesh_vertnum[mesh]]
+                @ data.geom_xmat[g].reshape(3, 3).T
+                + data.geom_xpos[g]
+            )
+            faces = model.mesh_face[model.mesh_faceadr[mesh] :][: model.mesh_facenum[mesh]]
+            surface += [vertices, *(_on_triangle(vertices[a], vertices[b], vertices[c], 0.004) for a, b, c in faces)]
         shape = kinematics.clear_shapes[i]
         points = shape.points @ frames.rotations[i].T + frames.origins[i]
-        reach = np.linalg.norm(vertices[:, None] - points[None], axis=2) - shape.cover_m
-        assert np.all(reach.min(axis=1) <= 1e-9), f'a mesh vertex of {name} is out of the cover of its points'
+        # A face reaches past the cover of its points only between them, where an edge of an obstacle can meet it
+        allowed = 0.0025 if name in FINGERTIP_BODIES else 0.0045
+        for part in np.array_split(np.vstack(surface), 64):
+            reach = np.linalg.norm(part[:, None] - points[None], axis=2) - shape.cover_m
+            assert np.all(reach.min(axis=1) <= allowed), f'a mesh face of {name} is out of the cover of its points'
+
+
+def _on_triangle(a: np.ndarray, b: np.ndarray, c: np.ndarray, spacing: float) -> np.ndarray:
+    """Points on the triangle ``a``, ``b``, ``c``, no farther apart than ``spacing``."""
+    n = max(1, int(np.ceil(max(np.linalg.norm(b - a), np.linalg.norm(c - a), np.linalg.norm(c - b)) / spacing)))
+    i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1))
+    inside = i + j <= n
+    return a + np.outer(i[inside] / n, b - a) + np.outer(j[inside] / n, c - a)
 
 
 def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_moving_toward_it_faster():

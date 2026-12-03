@@ -32,10 +32,11 @@ REACH_FOLLOWS = 40
 # of FOLLOW_ITERATIONS takes about as long as FOLLOW_STEPS of them, and the check of an IK answer about CHECK_STEPS.
 FOLLOW_STEPS = 7
 CHECK_STEPS = 4
-# The bodies that keep clear of the obstacles, with the cell size of their points: one mesh vertex in each cell, the
-# one nearest the middle of the vertices of the cell. The fingers are open, the widest they go. The points cover the
-# vertices only: against a flat face of an obstacle that is exact, but an edge of an obstacle or a thin obstacle can
-# enter a large face of a link between its vertices, up to 34 mm on a link and 14 mm on a fingertip.
+# The bodies that keep clear of the obstacles, with the cell size of their points. The mesh of a body is its vertices
+# and points on its faces no farther apart than the cell size. Each cell holds one point of the mesh, the one nearest
+# the middle of the cell, and covers the others. The fingers are open, the widest they go. A face reaches past the
+# cover of its points by 4.5 mm at most on a link and 2.5 mm on a fingertip, where an edge of an obstacle meets it
+# between its points.
 CLEAR_BODIES = {
     'link1': 0.01,
     'link2': 0.01,
@@ -43,8 +44,8 @@ CLEAR_BODIES = {
     'link4': 0.01,
     'link5': 0.01,
     'gripper': 0.01,
-    'tip_left': 0.002,
-    'tip_right': 0.002,
+    'tip_left': 0.006,
+    'tip_right': 0.006,
 }
 FINGERTIP_BODIES = ('tip_left', 'tip_right')
 FINGER_JOINT_NAMES = ('joint7', 'joint8')
@@ -52,8 +53,6 @@ FINGER_JOINT_NAMES = ('joint7', 'joint8')
 # open fingers is not where the fingers close. Between two openings, the gap to a flat face is at least the smaller gap
 # of the two. An edge of an obstacle, or an obstacle thinner than the step between two openings, can come between.
 FINGER_OPENINGS = 3
-# The cell size of the fingertip points at the openings short of open
-CLOSING_CELL_M = 0.004
 
 
 class ClearShape(NamedTuple):
@@ -79,6 +78,9 @@ class ClearBodies(NamedTuple):
 class YamKinematics:
     """FK/IK on the vendored YAM MJCF at ``GRIPPER_SITE``, in the arm-base frame."""
 
+    # The clearance shapes of the bundled model, built by the first instance and shared by the others
+    _clear_shapes: tuple[ClearShape, ...] | None = None
+
     def __init__(self):
         model_path = package_assets_path(YAM_MJCF_PATH)
         self._model = mj.MjModel.from_xml_path(model_path)
@@ -94,7 +96,9 @@ class YamKinematics:
             self._model.joint(n).qposadr.item(): self._model.joint(n).range[1] for n in FINGER_JOINT_NAMES
         }
         self._clear_body_ids = np.array([self._model.body(name).id for name in CLEAR_BODIES])
-        self.clear_shapes = self._mesh_points()
+        if YamKinematics._clear_shapes is None:  # the shapes depend only on the bundled model
+            YamKinematics._clear_shapes = self._mesh_points()
+        self.clear_shapes = YamKinematics._clear_shapes
 
     @property
     def lower(self) -> np.ndarray:
@@ -242,7 +246,7 @@ class YamKinematics:
 
     def _mesh_points(self) -> tuple[ClearShape, ...]:
         """The points of each of ``CLEAR_BODIES`` in the frame of its body at open fingers, the fingertip points at
-        each of ``FINGER_OPENINGS``, and how far the farthest mesh vertex of the cell of each point is from it."""
+        each of ``FINGER_OPENINGS``, and how far the farthest point of the mesh in the cell of each point is from it."""
         model, data = self._model, self._data
         data.qpos[:] = 0.0
         mj.mj_kinematics(model, data)
@@ -256,26 +260,61 @@ class YamKinematics:
                 mesh = model.geom_dataid[g]
                 first, count = model.mesh_vertadr[mesh], model.mesh_vertnum[mesh]
                 world = model.mesh_vert[first : first + count] @ data.geom_xmat[g].reshape(3, 3).T + data.geom_xpos[g]
-                vertices.append((world - data.xpos[body]) @ data.xmat[body].reshape(3, 3))
+                local = (world - data.xpos[body]) @ data.xmat[body].reshape(3, 3)
+                faces = model.mesh_face[model.mesh_faceadr[mesh] : model.mesh_faceadr[mesh] + model.mesh_facenum[mesh]]
+                vertices += [local, self._face_points(local[faces], cell)]
             local = np.vstack(vertices)
             cells = [(np.zeros(3), cell)]
             if name in FINGERTIP_BODIES:  # a finger slides along its joint axis in its own frame
                 joint = next(model.joint(n) for n in FINGER_JOINT_NAMES if model.joint(n).bodyid.item() == body)
                 low, high = joint.range
                 closing = np.linspace(low, high, FINGER_OPENINGS)[:-1]
-                cells += [((opening - high) * joint.axis, CLOSING_CELL_M) for opening in closing]
+                cells += [((opening - high) * joint.axis, cell) for opening in closing]
             points, covers = [], []
             for slide, size in cells:
-                _, of_cell = np.unique(np.round(local / size), axis=0, return_inverse=True)
-                for members in (local[of_cell.ravel() == c] for c in range(of_cell.max() + 1)):
-                    point = members[np.argmin(np.linalg.norm(members - members.mean(axis=0), axis=1))]
-                    points.append(point + slide)
-                    covers.append(float(np.max(np.linalg.norm(members - point, axis=1))))
-            at, cover = np.array(points), np.array(covers)
+                point, cover = self._cell_points(local, size)
+                points.append(point + slide)
+                covers.append(cover)
+            at, cover = np.concatenate(points), np.concatenate(covers)
             center = (at.min(axis=0) + at.max(axis=0)) / 2
             radius = float(np.max(np.linalg.norm(at - center, axis=1) + cover))
             shapes.append(ClearShape(at, cover, name in FINGERTIP_BODIES, center, radius))
         return tuple(shapes)
+
+    @staticmethod
+    def _face_points(triangles: np.ndarray, spacing: float) -> np.ndarray:
+        """Points on each of ``triangles`` (F x 3 x 3) on a grid of its edges, no farther apart than ``spacing``."""
+        a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
+        edges = np.stack([b - a, c - a, c - b], axis=1)
+        n = np.ceil(np.linalg.norm(edges, axis=2).max(axis=1) / spacing).astype(int)
+        found = [np.empty((0, 3))]
+        for k in np.unique(n[n > 1]):
+            i, j = np.meshgrid(np.arange(k + 1), np.arange(k + 1))
+            inside = i + j <= k
+            u, v = i[inside] / k, j[inside] / k
+            on = n == k
+            grid = a[on, None] + u[None, :, None] * (b - a)[on, None] + v[None, :, None] * (c - a)[on, None]
+            found.append(grid.reshape(-1, 3))
+        return np.concatenate(found)
+
+    @staticmethod
+    def _cell_points(points: np.ndarray, size: float) -> tuple[np.ndarray, np.ndarray]:
+        """Of each cell of ``size`` that holds some of ``points``, the point nearest the middle of those in the cell,
+        and how far the farthest of them is from it."""
+        cells = np.round(points / size).astype(np.int64)
+        cells -= cells.min(axis=0)
+        span = cells.max(axis=0) + 1
+        _, of_cell = np.unique((cells[:, 0] * span[1] + cells[:, 1]) * span[2] + cells[:, 2], return_inverse=True)
+        count = np.bincount(of_cell)
+        middle = np.stack([np.bincount(of_cell, weights=points[:, k]) for k in range(3)], axis=1) / count[:, None]
+        off = np.linalg.norm(points - middle[of_cell], axis=1)
+        # The member nearest the middle of each cell: sort by cell, then by the distance to the middle
+        order = np.lexsort((off, of_cell))
+        first = order[np.searchsorted(of_cell[order], np.arange(len(count)))]
+        chosen = points[first]
+        cover = np.zeros(len(count))
+        np.maximum.at(cover, of_cell, np.linalg.norm(points - chosen[of_cell], axis=1))
+        return chosen, cover
 
     @staticmethod
     def _reach_postures(x: float, y: float) -> list[np.ndarray]:

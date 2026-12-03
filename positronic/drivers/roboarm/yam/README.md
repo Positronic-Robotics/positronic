@@ -32,14 +32,16 @@ obstacles where one reaches the target. A turn that an obstacle stops on its str
 joints where it started, folds the arm, turns joint 1 and unfolds. The way back takes the arm off the obstacle before it
 folds. A turn that stops again ends, and the arm reaches toward the target from where it is.
 
-The arm keeps clear by points on the vertices of its meshes. That is exact against a flat face of an obstacle, such as
-the table top or a wall. An edge of an obstacle, or a thin obstacle such as the camera stand, can enter a large face of
-a link between its vertices: up to 34 mm on a link and 14 mm on a fingertip. Keep a larger `link_clearance_m` where the
-arm works near the camera stand or an edge of a wall.
+The arm keeps clear by points on its meshes: on the vertices, and on the faces no farther apart than 10 mm on a link
+and 6 mm on a fingertip. Each point covers the mesh near it. An edge of an obstacle, such as the camera stand or the
+edge of a wall, can still meet a face between its points: up to 4.5 mm into the clearance on a link and 2.5 mm on a
+fingertip. The default `link_clearance_m` of 10 mm holds that.
 
 The obstacles apply to each command to the chain: Cartesian and joint targets, policies and teleop, the park, the
-start move and blocking moves. A joint target, or a streamed Cartesian target, inside an obstacle stops at the obstacle.
-A blocking Cartesian move takes only an IK answer clear of the obstacles, and raises `ValueError` where there is none.
+start move and blocking moves. A streamed target inside an obstacle stops the arm at the obstacle. A blocking move
+takes only a target clear of the obstacles: a joint target in an obstacle, or a Cartesian target whose every IK answer
+is in an obstacle, is refused at once with a `ValueError` that names the obstacle. Under an acceleration cap, the step
+that an obstacle holds back keeps the cap, unless only a sharper stop keeps the arm clear.
 
 ## Add or change a wall
 
