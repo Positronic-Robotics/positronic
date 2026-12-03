@@ -90,9 +90,11 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     STATUS_OFFSET = EE_WRENCH_OFFSET + 6
     # 1 while the arm holds a workspace box; the guard slots after it hold a report only then.
     BOUNDS_ENABLED_OFFSET = STATUS_OFFSET + 1
+    # A count takes two slots, count // COUNT_BASE and count % COUNT_BASE: float32 holds each integer below 2**24.
+    COUNT_BASE = 2**24
     BINDINGS_OFFSET = BOUNDS_ENABLED_OFFSET + 1
-    SELF_BINDINGS_OFFSET = BINDINGS_OFFSET + len(BoxSide)
-    DEEPEST_OFFSET = SELF_BINDINGS_OFFSET + 1
+    SELF_BINDINGS_OFFSET = BINDINGS_OFFSET + 2 * len(BoxSide)
+    DEEPEST_OFFSET = SELF_BINDINGS_OFFSET + 2
     # NaN before the first move.
     COMMITTED_TARGET_OFFSET = DEEPEST_OFFSET + len(BoxSide)
     TOTAL = COMMITTED_TARGET_OFFSET + 7
@@ -128,15 +130,21 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     def guard(self) -> GuardReport | None:
         if not self.array[FrankaState.BOUNDS_ENABLED_OFFSET]:
             return None
-        bindings = self.array[FrankaState.BINDINGS_OFFSET : FrankaState.BINDINGS_OFFSET + len(BoxSide)]
         deepest = self.array[FrankaState.DEEPEST_OFFSET : FrankaState.DEEPEST_OFFSET + len(BoxSide)]
         target = self.array[FrankaState.COMMITTED_TARGET_OFFSET : FrankaState.COMMITTED_TARGET_OFFSET + 7].copy()
         return GuardReport(
-            bindings={side: int(count) for side, count in zip(BoxSide, bindings, strict=True)},
-            self_bindings=int(self.array[FrankaState.SELF_BINDINGS_OFFSET]),
+            bindings={side: self._count_at(FrankaState.BINDINGS_OFFSET + 2 * i) for i, side in enumerate(BoxSide)},
+            self_bindings=self._count_at(FrankaState.SELF_BINDINGS_OFFSET),
             deepest={side: float(depth) for side, depth in zip(BoxSide, deepest, strict=True)},
             committed_target=None if np.isnan(target).any() else target,
         )
+
+    def _count_at(self, offset: int) -> int:
+        high, low = self.array[offset : offset + 2]
+        return int(high) * FrankaState.COUNT_BASE + int(low)
+
+    def _put_count(self, offset: int, count: int) -> None:
+        self.array[offset : offset + 2] = divmod(count, FrankaState.COUNT_BASE)
 
     def encode(self, state: pf.State, status: RobotStatus):
         self.array[FrankaState.Q_OFFSET : FrankaState.Q_OFFSET + 7] = state.q
@@ -159,9 +167,9 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
         sides = list(BoxSide)
         for name, count in state.bindings.items():
             if name == FrankaState._SELF_COLLISION_BINDINGS:
-                self.array[FrankaState.SELF_BINDINGS_OFFSET] = count
+                self._put_count(FrankaState.SELF_BINDINGS_OFFSET, count)
             else:
-                self.array[FrankaState.BINDINGS_OFFSET + sides.index(BoxSide(name))] = count
+                self._put_count(FrankaState.BINDINGS_OFFSET + 2 * sides.index(BoxSide(name)), count)
         for name, depth in state.deepest.items():
             self.array[FrankaState.DEEPEST_OFFSET + sides.index(BoxSide(name))] = depth
         target = state.committed_target

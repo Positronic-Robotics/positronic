@@ -1916,6 +1916,18 @@ def test_the_arm_state_carries_the_report_of_the_guard_while_the_arm_holds_a_box
     np.testing.assert_allclose(report.committed_target, JOGGED, atol=1e-6)
 
 
+def test_the_arm_state_carries_binding_counts_past_the_integers_that_float32_holds():
+    arm = FakeArm(PARK)
+    arm.workspace_bounds = DESK_AND_BACK
+    arm.bindings = {'desk': 2**24 + 1, 'self': 2**40 + 3}
+
+    report = _last_state(arm).guard
+
+    assert report is not None
+    assert report.bindings[BoxSide.DESK] == 2**24 + 1
+    assert report.self_bindings == 2**40 + 3
+
+
 def test_the_arm_state_holds_no_committed_target_before_the_first_move_under_a_box():
     arm = FakeArm(PARK)
     arm.workspace_bounds = DESK_AND_BACK
