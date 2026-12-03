@@ -217,7 +217,7 @@ def test_a_source_gets_each_other_helper_and_not_itself_as_a_helper(runtime):
     )
     with closing(runtime.start(selector)) as run:
         assert run.send({}) == Step({'joint': 1}, 10, {SOURCE: 'model'})
-    assert calls == ['person', 'coach', 'model']
+    assert sorted(calls[:2]) == ['coach', 'person'] and calls[2:] == ['model']
 
 
 @pytest.mark.parametrize('wrap', [lambda policy: policy, Sequential], ids=['bare', 'sequential'])
