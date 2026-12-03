@@ -128,22 +128,15 @@ def _is_keyword_attribute(line: str) -> bool:
     return keyword.iskeyword(name) and bool(annotation.strip())
 
 
-def _is_self_reference(line: str) -> bool:
-    """Whether `line` assigns the package to an attribute of itself.
-
-    `import mujoco._specs` in the package root binds `mujoco.mujoco` to the package, and stubgen renders
-    that binding as an assignment with no value. A stub has no use for the attribute, so the line is dropped.
-    """
-    return line.rstrip() == f'{PACKAGE} ='
-
-
 def _parseable(text: str, name: str) -> str:
     """Return `text` with every construct Python's grammar rejects removed, or raise if one stays."""
     lines = []
     for line in text.split('\n'):
         if line.lstrip().startswith('def '):
             lines.append(_drop_unusable_defaults(line))
-        elif not _is_keyword_attribute(line) and not _is_self_reference(line):
+        # `import mujoco._specs` in the package root binds `mujoco.mujoco` to the package, and stubgen writes that
+        # attribute with no value.
+        elif not _is_keyword_attribute(line) and line.rstrip() != f'{PACKAGE} =':
             lines.append(line)
     text = '\n'.join(lines)
     ast.parse(text, filename=name)
