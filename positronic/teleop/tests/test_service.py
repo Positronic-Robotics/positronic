@@ -61,13 +61,14 @@ from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, InferenceClient
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import PolicyEnd, Step
+from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.metadata import ACTION
-from positronic.policy.control import CONTROL_WAITING_HELP
+from positronic.policy.control import CONTROL_LAST_HELP_ANSWER, CONTROL_SOURCE, CONTROL_WAITING_HELP, NO_SOURCE
+from positronic.policy.dagger import Dagger
 from positronic.policy.executor import Executor
-from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind
-from positronic.policy.keys import END
+from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult
+from positronic.policy.keys import ANSWER, END
 from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.remote import RemotePolicy, declared_stack
 from positronic.policy.sequential import Sequential
@@ -122,6 +123,7 @@ ARM_COMMANDS = {arm: keys.arm_channel(keys.ROBOT_COMMAND, arm) for arm in keys.B
 ARM_TARGET_GRIPS = {arm: keys.arm_channel(keys.TARGET_GRIP, arm) for arm in keys.BIMANUAL_ARMS}
 HOLD_SEC = 0.2
 APPROVE = Help(kind=HelpKind.APPROVE, reason='Is the cube in the gripper?')
+TAKEOVER = Help(kind=HelpKind.TAKEOVER, reason='The cube slipped')
 
 
 def _buttons(trigger=0.0, stick=0.0, a=0.0, b=0.0, presses: dict[Button, int] | None = None) -> ControllerButtons:
@@ -235,6 +237,15 @@ class TestButtonMap:
         assert buttons.events(_buttons(), 310_000_000) == []
         assert buttons.events(_buttons(b=1.0), 320_000_000) == []
         assert buttons.events(_buttons(b=1.0), 620_000_000) == [Event.COMPLETE]
+
+    def test_with_answers_a_press_of_b_is_yes_and_of_the_stick_is_no_and_neither_press_holds(self):
+        buttons = _map(HOLD_SEC)
+        assert buttons.events(_buttons(b=1.0), 0, answers=True) == [Event.YES]
+        assert buttons.events(_buttons(b=1.0), 300_000_000, answers=True) == []
+        assert buttons.events(_buttons(), 310_000_000) == []
+        assert buttons.events(_buttons(stick=1.0), 320_000_000, answers=True) == [Event.NO]
+        assert buttons.events(_buttons(stick=1.0), 700_000_000) == []
+        assert buttons.events(_buttons(b=1.0), 710_000_000) == []
 
     def test_the_map_of_the_left_controller_reads_only_x(self):
         buttons = _map(HOLD_SEC, buttons=(Button.X,))
@@ -456,6 +467,47 @@ def test_a_teleoperator_readies_takes_control_and_completes_a_trial(service, soc
         assert end is PolicyEnd.COMPLETE
         run.close()
         _until_cleared(service)
+
+
+class _AsksForHelp(Policy):
+    """A base that asks each of ``requests`` on each step until it observes the result of that request."""
+
+    def __init__(self, *requests: Help):
+        self._requests = requests
+        self.results: list[HelpResult] = []
+
+    def run(self, runtime):
+        obs = yield
+        while True:
+            seen = obs.get(CONTROL_LAST_HELP_ANSWER)
+            if seen is not None and len(self.results) < HelpResult.model_validate_json(seen).n:
+                self.results.append(HelpResult.model_validate_json(seen))
+            asked = self._requests[len(self.results) :]
+            obs = yield Step(asked[0].to_commands() if asked else {}, runtime.time_ns + 10_000_000)
+
+
+def test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide(socket_path, runtime):
+    base = _AsksForHelp(APPROVE, TAKEOVER)
+    with TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=0.3, hold_sec=HOLD_SEC) as served:
+        with _Headset(served) as headset:
+            pressing = _press_ready_when_asked(served, headset, b=1.0)
+            run = runtime.start(Dagger(base, _policy(socket_path)))
+            pressing.join()
+            _drive_until(run, lambda _: APPROVE.reason in served.view_text().lines)
+        # The headset is lost: no answer comes, and the rig holds.
+        held, end = _drive(run, 1.0)
+        assert end is None and not base.results and not served.state().tracked
+        assert all(step.outputs[CONTROL_SOURCE] == NO_SOURCE and not step.commands for step in held)
+        with _Headset(served) as headset:
+            headset.press(b=1.0)
+            _drive_until(run, lambda _: TAKEOVER.reason in served.view_text().lines)
+            assert base.results[0].answer is HelpAnswer.YES and served.phase is Phase.RUNNING
+            headset.press(a=1.0)
+            _drive_until(run, _is_move)
+            headset.press(a=1.0)
+            _drive_until(run, lambda _: len(base.results) == 2)
+        assert base.results[1] == HelpResult(request=TAKEOVER, outcome=HelpOutcome.HANDED_BACK, n=2)
+        run.close()
 
 
 def test_control_that_went_off_in_a_silence_stays_off_until_a_and_the_view_and_the_log_name_the_cause(
@@ -1348,6 +1400,31 @@ def test_a_hold_of_b_completes_in_one_frame(service, socket_path, connect):
     assert ended[END] == PolicyEnd.COMPLETE.value
     assert ACTION not in ended
     assert service.phase is Phase.ENDED
+
+
+def test_b_and_the_stick_answer_only_an_approve_request_and_each_later_element_has_the_press(
+    service, socket_path, connect
+):
+    connection = _readied_connection(service, socket_path, connect)
+    approve = {**FRAME_REQUEST, CONTROL_WAITING_HELP: APPROVE.model_dump_json()}
+    takeover = {**FRAME_REQUEST, CONTROL_WAITING_HELP: TAKEOVER.model_dump_json()}
+    for request in (FRAME_REQUEST, takeover):
+        connection.frame(request)
+        _take(service, _buttons(b=1.0))
+        _take(service, _buttons(stick=1.0))
+        assert connection.frame(request) == {}
+    _take(service, _buttons())
+    assert connection.frame(approve) == {}
+    badge = Badge('Help request', TeleopService.HELP_COLOUR)
+    assert service.view_text(task=False).lines[:3] == (badge, APPROVE.reason, 'Press B: Yes. Press the stick: No')
+    _take(service, _buttons(stick=1.0))
+    time.sleep(HOLD_SEC + 0.05)
+    _take(service, _buttons(stick=1.0))
+    answered = connection.frame(approve)
+    assert AnswerPress.model_validate(answered[ANSWER]).answer is HelpAnswer.NO
+    assert service.phase is Phase.RUNNING, 'the press that answers does not give up'
+    assert connection.frame(FRAME_REQUEST) == answered
+    assert badge not in service.view_text().lines
 
 
 def test_each_frame_request_after_the_end_gets_the_same_end(service, socket_path, connect):

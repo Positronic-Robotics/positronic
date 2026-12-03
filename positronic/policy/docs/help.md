@@ -114,5 +114,4 @@ uv run --locked pytest positronic/policy/examples/tests/test_ask_for_help_exampl
 
 The person of the example reads the request and sends the press through `HelpFields`, the codec that carries them
 between a run and the teleop service (see [the teleop guide](../../teleop/README.md#help-requests)).
-
-TODO: Show the request on the teleop headset, and send the answer press from its buttons.
+The teleop headset shows the request, and its buttons send the answer press (see the same guide).
