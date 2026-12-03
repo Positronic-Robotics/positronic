@@ -112,4 +112,7 @@ uv run --locked python positronic/policy/examples/ask_for_help.py
 uv run --locked pytest positronic/policy/examples/tests/test_ask_for_help_example.py
 ```
 
-TODO: Carry the request to the teleop headset, and carry the answer press back.
+The person of the example reads the request and sends the press through `HelpFields`, the codec that carries them
+between a run and the teleop service (see [the teleop guide](../../teleop/README.md#help-requests)).
+
+TODO: Show the request on the teleop headset, and send the answer press from its buttons.

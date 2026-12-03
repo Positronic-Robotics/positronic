@@ -56,7 +56,7 @@ from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_positive
 
 from .clutch import CONTROLLER_AXES, Tracker
-from .protocol import EE_POSE, GRIP, TASK, VIEW_SIZE, SessionParams, camera_names
+from .protocol import EE_POSE, GRIP, TASK, VIEW_SIZE, HelpFields, SessionParams, camera_names
 
 logger = logging.getLogger(__name__)
 
@@ -1032,7 +1032,7 @@ class TeleopModel(Model):
         )
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
-        codec = frame | (observation & action & EndCommand()) | images
+        codec = frame | (observation & action & EndCommand() & HelpFields()) | images
         return Sequential(EndOnField(), HoldLatestCommands(fps), codec).to_spec()
 
     def prepare_session(self, params: dict[str, Any]) -> TeleopSession:

@@ -64,11 +64,14 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import PolicyEnd, Step
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.metadata import ACTION
+from positronic.policy.control import CONTROL_WAITING_HELP
 from positronic.policy.executor import Executor
+from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind
 from positronic.policy.keys import END
 from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.remote import RemotePolicy, declared_stack
 from positronic.policy.sequential import Sequential
+from positronic.policy.spec import from_spec
 from positronic.teleop import command, protocol, scripted_headset
 from positronic.teleop import service as service_module
 from positronic.teleop.clutch import OperatorPosition
@@ -118,6 +121,7 @@ BIMANUAL_OBS = {
 ARM_COMMANDS = {arm: keys.arm_channel(keys.ROBOT_COMMAND, arm) for arm in keys.BIMANUAL_ARMS}
 ARM_TARGET_GRIPS = {arm: keys.arm_channel(keys.TARGET_GRIP, arm) for arm in keys.BIMANUAL_ARMS}
 HOLD_SEC = 0.2
+APPROVE = Help(kind=HelpKind.APPROVE, reason='Is the cube in the gripper?')
 
 
 def _buttons(trigger=0.0, stick=0.0, a=0.0, b=0.0, presses: dict[Button, int] | None = None) -> ControllerButtons:
@@ -1053,6 +1057,19 @@ def test_the_client_stack_ends_the_run_outside_a_schedule_that_asks_for_one_fram
     assert end['name'] == EndOnField.WIRE_NAME
     assert playback['name'] == HoldLatestCommands.WIRE_NAME
     assert EndCommand.WIRE_NAME in json.dumps(codec)
+
+
+def test_the_client_stack_carries_the_waiting_help_request_to_the_service_and_the_answer_press_back():
+    stack = TeleopModel.client_stack(protocol.SessionParams(cameras=(keys.WRIST_IMAGE,)))
+    assert protocol.HelpFields.WIRE_NAME in json.dumps(stack)
+    fields = from_spec(protocol.HelpFields().to_spec())
+    assert isinstance(fields, protocol.HelpFields)
+    waiting = {CONTROL_WAITING_HELP: APPROVE.model_dump_json()}
+    assert fields.encode({**OBS, **waiting}) == waiting
+    assert fields.encode(OBS) == {}
+    press = AnswerPress(answer=HelpAnswer.NO, time=7).to_commands()
+    target = ROBOT_POSE.as_vector(geom.Rotation.Representation.QUAT).tolist()
+    assert fields.decode([{**press, ACTION: target}, {ACTION: target}]) == [press, {}]
 
 
 @pytest.mark.parametrize('arms', list(protocol.Arms))

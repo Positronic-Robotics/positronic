@@ -4,7 +4,8 @@
 
 The base asks with a `Help` in its commands, and repeats the request until it observes the result. While the request
 waits, the rig gets no commands and the record names the source `none`. The person presses yes on the first request.
-On the second request, the person takes over for two steps and hands back.
+On the second request, the person takes over for two steps and hands back. The person reads the request from a frame
+request and sends the press in a frame element through `HelpFields`, the codec of the teleop service.
 """
 
 from contextlib import closing
@@ -21,9 +22,11 @@ from positronic.policy.control import (
 from positronic.policy.dagger import Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpResult
+from positronic.teleop.protocol import HelpFields
 
 APPROVE = Help(kind=HelpKind.APPROVE, reason='Is the cup in the gripper?')
 TAKEOVER = Help(kind=HelpKind.TAKEOVER, reason='The cup slipped')
+FRAME = HelpFields()
 
 
 def results(obs) -> int:
@@ -51,10 +54,11 @@ class Person(Policy):
     def run(self, runtime):
         obs, driven = (yield), 0
         while True:
-            waiting = obs.get(CONTROL_WAITING_HELP)
+            waiting = FRAME.encode(dict(obs)).get(CONTROL_WAITING_HELP)
             request = None if waiting is None else Help.model_validate_json(waiting)
             if request is not None and request.kind is HelpKind.APPROVE:
-                obs = yield Step(AnswerPress(answer=HelpAnswer.YES, time=1).to_commands(), 10)
+                element = AnswerPress(answer=HelpAnswer.YES, time=1).to_commands()
+                obs = yield Step(FRAME.decode(element), 10)
             elif request is not None and driven < 2:
                 driven += 1
                 obs = yield Step({'joint': 1.0 + 0.1 * driven}, 10)

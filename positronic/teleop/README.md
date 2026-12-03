@@ -143,6 +143,19 @@ A Linux service that runs as a user other than the user at the screen shows the 
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
 only the user at the screen has the sound output.
 
+### Help requests
+
+A run can make the teleop service a helper of a selector, for example the manager of `Dagger`. The base of the
+selector can then ask for help (see [the help doc](../policy/docs/help.md)). `HelpFields` in `protocol.py` is a codec of
+the client stack. It carries two fields:
+
+| Field | Direction | Value |
+|---|---|---|
+| `control.waiting_help` | frame request | The JSON of the `Help` that waits. It is absent while no request waits. |
+| `answer` | frame element | An `AnswerPress` with `answer` (`yes` or `no`) and `time`. The commands keep it as the reserved field `answer`. |
+
+The service does not read the request, and it sends no answer press.
+
 ## Cameras
 
 A run records the union of two camera sets:
