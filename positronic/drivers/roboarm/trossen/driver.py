@@ -208,6 +208,7 @@ class _Arm(DriverRun[command.CommandType]):
         # Whether the arm is in position mode. `set_all_positions` needs it, and the controller refuses a
         # goal without it -- which reads as a dead command channel and sends the run through recovery.
         self.controlled = False
+        self.homing = False  # on the way to the pose a run opens at, where no command is read
         self._output = driver.get_robot_output()
         self._kin = TrossenKinematics()
         self._target = np.asarray(self._output.joint.arm.positions, dtype=np.float64)
@@ -544,11 +545,15 @@ class _Arm(DriverRun[command.CommandType]):
 
     def going_home(self, joints: np.ndarray) -> Iterator[pimm.Command]:
         """Take control and travel to ``joints``, and again if the link drops or a joint runs too fast on the way."""
-        while not self.should_stop.value:
-            yield from self.taking_control()
-            yield from self.travel_to(joints, 'the pose it opens at')
-            if not (self.link_down or self.overspeed):
-                return
+        self.homing = True
+        try:
+            while not self.should_stop.value:
+                yield from self.taking_control()
+                yield from self.travel_to(joints, 'the pose it opens at')
+                if not (self.link_down or self.overspeed):
+                    return
+        finally:
+            self.homing = False
 
     def travel_to(self, joints: np.ndarray, what: str, *, at_teardown: bool = False) -> Iterator[pimm.Command]:
         """Put the arm at ``joints`` and yield until it reads back there.
@@ -722,7 +727,7 @@ class _Arm(DriverRun[command.CommandType]):
         if self.link_down or self.overspeed or self.moves.errored:  # out of reach, running away, or not
             # where the driver put it
             status = RobotStatus.ERROR
-        elif self.moves.active:  # the driver owns the arm until the move settles
+        elif self.moves.active or self.homing:  # the driver owns the arm until the move settles or it is home
             status = RobotStatus.BUSY
         else:
             status = RobotStatus.AVAILABLE

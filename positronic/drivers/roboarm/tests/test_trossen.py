@@ -218,6 +218,18 @@ def test_a_run_opens_by_taking_the_arm_off_its_rest_pose():
     assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
 
 
+def test_a_run_reads_busy_until_the_arm_is_home():
+    """The driver reads no command on its way home, so a policy must not act on that state."""
+    arm = FakeArm()
+    _, states, loop = _driven(arm)
+    for _ in range(5):  # the arm is on its way home
+        next(loop)
+    assert states.emitted[-1][1].status == RobotStatus.BUSY
+
+    _homed(loop)
+    assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
 def test_a_run_that_opens_on_a_moving_arm_waits_for_it_before_it_writes():
     """Position mode on a joint past its limit faults the controller. A goal sent before the mode change is
     refused, and that refusal reads as a dead command channel and sends the run through link recovery."""
@@ -522,7 +534,7 @@ def test_a_read_that_raises_reads_error_and_the_run_carries_on():
 
     arm.raises = None
     next(loop)
-    assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
+    assert states.emitted[-1][1].status == RobotStatus.BUSY  # back, and on its way home again
 
 
 def test_an_arm_that_stops_streaming_reads_error_though_the_read_still_answers():
@@ -1025,4 +1037,5 @@ def test_an_arm_reading_outside_a_joint_range_says_so_and_is_driven_anyway(caplo
     next(loop)
 
     assert 'joint 6 reads' in caplog.text
+    _homed(loop)
     assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
