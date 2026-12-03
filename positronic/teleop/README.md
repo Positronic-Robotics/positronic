@@ -98,8 +98,8 @@ controller, as for one arm.
 | The trial runs | | press A | | press Cross (✕) | control of the right arm on or off |
 | Control of the arm is on | the trigger | the trigger | the trigger | the trigger | the grip of the arm |
 | The trial runs | | hold B for 1 s | | hold Circle (○) for 1 s | Complete: the episode ends |
-| The trial runs | | hold the stick for 1 s | Give up: the episode ends |
-| Each phase | press or hold Y | | the camera and the panel (see Cameras) |
+| The trial runs | | hold the stick for 1 s | | hold the stick for 1 s | Give up: the episode ends |
+| Each phase | press or hold Y | | press or hold Triangle (△) | | the camera and the panel (see Cameras) |
 
 When the left controller is not tracked for 0.5 s, control of the left arm goes off. The right arm does the same with
 the right controller. The headset video shows the control state of each arm on its own line, for example
