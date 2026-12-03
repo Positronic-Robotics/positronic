@@ -25,6 +25,10 @@
 ### Hardware
 - When the Franka arm holds a workspace box at a connection, the robot model that the driver sends carries it as `workspace_bounds`: the hash, the pose of the arm base, and each side with its name, kind, plane and allowances. The model goes into the static meta of each episode that starts after it, so each recording keeps the box. An arm with no box sends the model as before. It needs `positronic-franka` 0.12.5 or newer.
 
+### Teleoperation
+- The WebXR server takes controller data on `/ws` and input on `/input` only from a client that sends the pairing key. The banner prints the page URL with the key in its fragment, `#key=<key>`: open that URL on the headset or the phone. `--webxr.pairing_key` sets the key; with none, the server keeps one key for each port in a file in the temporary directory. `positronic.teleop.scripted_headset --page` takes the URL with the key
+- The WebXR server refuses a TLS file that a user other than this user and root can change, through the file itself or a directory or a link on the way to it. It also refuses a TLS key that all users can read. `--webxr.ssl_keyfile` and `--webxr.ssl_certfile` give a key and a certificate, both or neither, and the server refuses a given path with no file. With neither, the server uses `key.pem` and `cert.pem` in the working directory when both exist, else the automatic pair of its port in the temporary directory
+
 ### Vendors
 - The LeRobot 0.3.3 export gives one frame for an episode of one step. Before, it gave no frame
 - `docker/Dockerfile.training` takes `EXTRAS`, more arguments of `uv sync`. `--build-arg EXTRAS='--extra lerobot_0_3_3 --no-dev'` builds an image with the ACT trainer
