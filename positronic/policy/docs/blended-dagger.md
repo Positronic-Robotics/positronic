@@ -125,8 +125,8 @@ The record design proposes two blocks (design, Q3). Nobody builds them until the
 - The replay is open loop: the next observation does not follow the new choice. The record has the commands of the
   person only on the steps that the person drove, so a selector can differ from the record only there (council review,
   Question 4). For "what would have happened", run the other selector in the simulator.
-- The design gives the replay about 190 lines of code (design, Q6). The rules above, the charge and the new test add to
-  it (council review, Question 6). So it is about 300 lines of code and 300 of tests (inference, an estimate).
+- A replay tool is about 300 lines of code and 300 lines of tests: `Recorded`, `play` with the rules above, an inference
+  charge setting and the test that compares the steps (inference, an estimate).
 
 ## ASPIRE as the base
 
