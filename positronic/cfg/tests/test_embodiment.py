@@ -30,6 +30,7 @@ def test_the_fake_droid_builds_without_the_vendor_packages():
 
     assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP, *camera.droid}
     assert set(built.ready_handlers) == {eval_keys.ARM, eval_keys.GRIPPER, *camera.droid}
+    assert set(built.arm_meta_sources) == {keys.JOINTS}
 
 
 def test_the_droid_names_its_robot_in_the_statics():
@@ -47,6 +48,7 @@ def test_the_fake_droid_declares_what_the_real_droid_declares(monkeypatch):
         name: obs.serializer for name, obs in real.observations.items()
     }
     assert set(fake.ready_handlers) == set(real.ready_handlers)
+    assert set(fake.arm_meta_sources) == set(real.arm_meta_sources)
 
 
 def test_loading_the_configs_imports_no_yam_code():

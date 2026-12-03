@@ -974,8 +974,8 @@ class Robot(pimm.ControlSystem):
         max_gripper_point_speed: float | None = 0.7,
     ) -> None:
         """
-        A run sends the model the arm reports each time it connects, and no model before its first connection. The
-        model carries the workspace box that the arm holds at that connection, if it holds one.
+        A run sends the model the arm reports each time it connects, and no model before its first connection. At each
+        connection it also sends on ``arm_meta`` the workspace box that the arm holds, or an empty dict for no box.
 
         :param ip: IP address of the robot.
         :param relative_dynamics_factor: Relative dynamics factor in (0, 1]. Smaller values are more conservative.
@@ -1010,6 +1010,7 @@ class Robot(pimm.ControlSystem):
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         self.state = pimm.ControlSystemEmitter[FrankaState](self)
         self.robot_meta = pimm.ControlSystemEmitter(self)
+        self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         # FOOTGUN: recovers whatever ``state().error`` reads, since a latched Reflex reads 0.
         self.recover = pimm.calls.ControlSystemHandler[None, RecoveryOutcome](self)
         # The step a recover call is at. A control box reboot holds one for minutes.
@@ -1067,15 +1068,12 @@ class Robot(pimm.ControlSystem):
         # TODO: The arm driver should not own the gripper. Move the 2F-85 model to the gripper driver
         # (drivers/gripper) and compose the arm and gripper together at the embodiment level.
         gripper = attach_robotiq_2f85(root, meshes)
-        meta = {
+        return {
             roboarm_keys.URDF: ET.tostring(root, encoding='unicode'),
             roboarm_keys.JOINT_NAMES: _revolute_joint_names(urdf_xml),
             roboarm_keys.MESHES: meshes,
             roboarm_keys.GRIPPER: gripper,
         }
-        if (bounds := robot.workspace_bounds) is not None:
-            meta[roboarm_keys.WORKSPACE_BOUNDS] = Robot._workspace_bounds_meta(bounds)
-        return meta
 
     def _init_robot(self, robot):
         coeff = self._collision_coeff
@@ -1127,7 +1125,7 @@ class Robot(pimm.ControlSystem):
         )
 
     def _connect(self, arm: _Arm) -> None:
-        """Configure the libfranka handle, publish the model it reports, and drive the arm over it.
+        """Configure the libfranka handle, publish the model and the box it reports, and drive the arm over it.
 
         A handle that fails its configuration or its model read is dropped, so the next connection opens a new one.
         """
@@ -1135,6 +1133,10 @@ class Robot(pimm.ControlSystem):
         try:
             self._init_robot(robot)
             self.robot_meta.emit(self._build_robot_meta(robot))
+            bounds = robot.workspace_bounds
+            self.arm_meta.emit(
+                {} if bounds is None else {roboarm_keys.WORKSPACE_BOUNDS: self._workspace_bounds_meta(bounds)}
+            )
         except Exception:
             try:
                 robot.stop()  # the control loop that `set_control_mode` started
