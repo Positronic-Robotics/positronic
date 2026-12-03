@@ -1,21 +1,9 @@
 """The arm-to-arm guard of one arm: the arm moves only inside its claim, and the other arm must grant each new claim.
 
-A claim is a set of capsules in the world frame, one capsule per row: the ends ``a`` and ``b``, then the radius. Each
-arm sends its ``Claim`` to the other arm through a pimm port: the space where it may move, its open proposal, and the
-proposal of the other arm that it grants. An arm takes new space in two steps:
-
-1. Propose: send the capsules of the next move, and hold still.
-2. Commit: when a message of the other arm grants that proposal, the proposal becomes the claim.
-
-An arm grants a proposal that is clear of its claim and of its own open proposal. When the two open proposals overlap,
-the arm that wins ties keeps its own; the other arm drops its own and grants. Each later message repeats the grant,
-and an arm commits a grant before it judges the proposal in the same message. So the claims of the two arms never
-overlap, also when a message is late, lost or out of order, or never comes. An arm can drop capsules of its claim at
-any time.
-An arm also keeps clear a proposal that it granted, until the other arm commits or drops it.
-
-An arm that will not move again in its run sends a final claim. When that claim names the current run of the other
-arm, the other arm commits each proposal that is clear of it without a grant.
+A claim is a set of capsules in the world frame, one capsule per row (the ends ``a`` and ``b``, then the radius), and
+each arm sends it with its open proposal and its grant to the other arm through a pimm port. An arm grants only a
+proposal that is clear of the space it keeps, so the claims of the two arms never overlap, also when a message is late,
+lost or out of order.
 """
 
 from collections.abc import Sequence
@@ -213,7 +201,10 @@ class ArmToArm:
             self._settle()
 
     def finish(self) -> None:
-        """Drop the open proposal, and make each later message final: the arm does not move again in this run."""
+        """Drop the open proposal, and make each later message final: the arm does not move again in this run.
+
+        Where a final claim names the current run of the other arm, the other arm takes clear space without a grant.
+        """
         self.proposal, self.final = None, True
         self.changed = True
 
