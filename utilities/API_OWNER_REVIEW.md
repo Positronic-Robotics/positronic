@@ -1,7 +1,7 @@
 # API owner review
 
 The `API owner review` check finds the changes in a pull request that need an approval from an API owner.
-`api_owner_review.toml` names the owners and the guarded code. The check reads the pull request head and its
+`api_owner_review.toml` names the API owners and the guarded code. The check reads the pull request head and its
 merge base with `main` as git data, and parses the Python files with `ast`. It does not run the code.
 
 ## What the check finds
@@ -14,23 +14,29 @@ merge base with `main` as git data, and parses the Python files with `ast`. It d
 - **A new subclass.** A class subclasses a root in `new_subclasses_of`, directly or through other classes, in
   any module. The check follows imports, re-exports and aliases such as `Policy = Processor[...]`. When a
   module binds a name more than once, in any scope, the check follows each binding. A class that was a
-  subclass in the same file at the merge base is not new. A base that is not a name, such as a call, is not
-  followed.
+  subclass in the same file at the merge base is not new. A subclass that moves to another file with the same
+  name and the same root is not new either, unless it moves out of an exempt path. A base that is not a name,
+  such as a call, is not followed.
 - **A guarded file changes.** The path matches a glob in `guarded_paths`, such as `pimm/*`. The check's own
   files are in this list, so a change that weakens the check needs an approval too.
-- **A Python file does not parse.** The check cannot read it, so an owner must.
+- **A Python file does not parse.** The check cannot read it, so an API owner must.
 
 A path that matches `exempt_paths` never needs an approval: tests, `tests/` directories and
 `positronic/vendors/`.
 
 ## The verdict
 
-The check passes when it finds nothing. When it finds something, it passes when an owner approved the
-current head commit, or when the author is an owner. An approval of an earlier commit does not count. Each
-owner's latest approval, request for changes or dismissal is their verdict. Otherwise the check fails and
-posts one comment that lists the findings. Later runs update that comment.
+The check passes when it finds nothing. When it finds something, it passes when the author is an API owner, or
+when an API owner approved the head commit or an earlier commit with the same diff. The diff of a commit is its
+change from its merge base with `main`. The check compares two diffs with `git patch-id --verbatim`, which ignores
+the line numbers and keeps the whitespace. So an approval stays valid after a rebase that changes no line of the
+diff and no line of context around it. Each API owner's latest approval, request for changes or dismissal is
+their verdict. Otherwise the check fails and posts one comment that lists the findings. Later runs update that
+comment.
 
-A review runs the check again. On a pull request from a fork, run the check again from the Checks tab.
+The check posts its verdict as the commit status `API owner review` on the head commit. A review runs the check
+again, also on a pull request from a fork. To run the check again by hand, run the job `Start the API owner review`
+again from the Checks tab.
 
 ## Before you change a guarded API
 
@@ -46,7 +52,7 @@ document: `Codec` and `Processor` in `positronic/policy/DESIGN.md`, the eval dat
 3. For each finding that stays, write in the pull request body the problem it solves, and why the current API
    cannot solve it.
 
-An owner refuses these shapes:
+An API owner refuses these shapes:
 
 - **A second source for a value or a decision**, as the rule `second-source` of `CODE_RULES.md` says. For example,
   the run connects one instruction source to `harness.instruction`, and `Embodiment` carries no instruction. A server
@@ -74,7 +80,7 @@ Edit `api_owner_review.toml`:
   `positronic/dataset/*`. A `*` also matches a `/`;
 - add a GitHub login to `owners`.
 
-A change to this file needs an owner approval. `test_each_class_in_the_config_exists_in_this_repository`
+A change to this file needs an API owner approval. `test_each_class_in_the_config_exists_in_this_repository`
 fails when a listed class is not in the repository.
 
 Run the check on a local branch:
