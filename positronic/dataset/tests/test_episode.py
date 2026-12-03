@@ -612,6 +612,18 @@ class TestEpisodeImage16Integration:
 
         assert isinstance(raised.value.__cause__, OSError)
 
+    @pytest.mark.parametrize('cell', [None, b'not a png'], ids=['null', 'not_a_png'])
+    def test_a_cell_that_holds_no_png_raises_when_its_image_is_read(self, tmp_path, cell):
+        path = tmp_path / 'depth.parquet'
+        with Image16SignalWriter(path) as w:
+            w.append(np.zeros((2, 3), np.uint16), Time(**{RECORDED_TIME: 1}))
+        table = pq.read_table(path)
+        index = table.schema.get_field_index(VALUE_COLUMN)
+        pq.write_table(table.set_column(index, VALUE_COLUMN, pa.array([cell], pa.binary())), path)
+
+        with pytest.raises(ValueError, match='holds no 16-bit PNG'):
+            Image16Signal(path).values()[0]
+
     def test_an_aborted_episode_leaves_no_png_signal(self, tmp_path):
         w = DiskEpisodeWriter(tmp_path / 'ep')
         w.append('depth', np.zeros((2, 3), np.uint16), Time(**{RECORDED_TIME: 1}))
