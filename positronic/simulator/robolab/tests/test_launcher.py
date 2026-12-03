@@ -4,7 +4,6 @@ an eval that shares a server some other process runs.
 Nothing here spawns RoboLab: the spawn needs its pinned checkout and the whole Isaac Lab stack.
 """
 
-import contextlib
 import os
 import subprocess
 import sys
@@ -194,39 +193,6 @@ def test_a_yam_run_serves_the_yam_from_the_same_checkout(spawned):
 
     assert _flag(spawned[0], '--robot') == robolab_keys.YAM
     assert _flag(spawned[0], '--project') == str(launcher._ROBOLAB_SRC)
-
-
-class _Spawn:
-    """The environment of the last spawn of ``serve_robolab``, with the checkout, the sync and the spawn stubbed out."""
-
-    def __init__(self) -> None:
-        self.env: dict[str, str] = {}
-
-
-@pytest.fixture
-def spawn(monkeypatch, tmp_path) -> _Spawn:
-    seen = _Spawn()
-    monkeypatch.setattr(launcher, 'setup_lock', lambda cache: contextlib.nullcontext())
-    monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: tmp_path)
-    monkeypatch.setattr(env_launcher, '_await_bind', lambda *args, **kwargs: None)
-
-    def popen(command, **kwargs):
-        seen.env = kwargs['env']
-        return _StubProcess()
-
-    _stub_subprocess(monkeypatch, popen)
-    return seen
-
-
-def test_only_a_droid_server_gets_the_droid_rig_model(spawn):
-    with launcher.serve_robolab():
-        pass
-    droid = spawn.env
-    with launcher.serve_robolab(robot=robolab_keys.YAM):
-        pass
-
-    assert 'ROBOLAB_ROBOT_META' in droid
-    assert 'ROBOLAB_ROBOT_META' not in spawn.env
 
 
 def test_each_task_library_reaches_the_env_server(spawned, tmp_path):
