@@ -239,8 +239,8 @@ class Selector(Policy):
         helpers = [name for name in turn.pressed if self._sources[name].role is Role.HELPER]
         results = [requests.take_answer(name, turn.pressed[name]) for name in helpers]
         results.append(requests.hand_back() if driving and helped else None)
-        request = next((turn.asked[name] for name in driving if turn.asked[name] is not None), None)
-        started = requests.take_request(request) if driving else None
+        starts = [requests.take_request(name, turn.asked[name]) for name in driving]
+        started = next((start for start in starts if start is not None), None)
         # One request waits at a time, so not more than one result ends it.
         result = next((result for result in results if result is not None), None)
         values = {control.CONTROL_HELP_ANSWER: result, control.CONTROL_HELP: started}

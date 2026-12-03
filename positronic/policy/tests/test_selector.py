@@ -439,6 +439,26 @@ def test_a_mix_that_gives_a_helper_a_share_drives_while_a_request_waits_and_a_st
         assert run.send({}) == Step({'joint': 1}, 10, {SOURCE: 'model'})
 
 
+def test_the_same_request_of_another_driver_after_an_answer_holds_the_rig(runtime):
+    asks = APPROVE.to_commands()
+    model = Watch(Step(asks, 10), Step(asks, 10), Step(asks, 10))
+    program = Watch(Step({}, 10), Step({}, 10), Step({'joint': 2, **asks}, 10))
+    person = Watch(Step({}, 10), Step(YES, 10), Step({}, 10))
+    picks = iter(['model', 'model', 'program'])
+    selector = Selector(
+        Source('model', Role.DRIVER, model),
+        Source('program', Role.DRIVER, program),
+        Source('person', Role.HELPER, person),
+        pick=lambda steps: next(picks),
+    )
+    answered = HelpResult(request=APPROVE, outcome=HelpOutcome.ANSWERED, answer=HelpAnswer.YES, n=1)
+    with closing(runtime.start(selector)) as run:
+        assert run.send({}) == Step({}, 10, {SOURCE: control.NO_SOURCE, HELP: APPROVE.model_dump_json()})
+        assert run.send({}) == Step({}, 10, {SOURCE: 'model', ANSWER: answered.model_dump_json()})
+        held = {SOURCE: control.NO_SOURCE, HELP: APPROVE.model_dump_json(), 'shadow.program.joint': 2}
+        assert run.send({}) == Step({}, 10, held)
+
+
 def test_an_old_press_of_one_helper_does_not_answer_a_request_after_a_press_of_another_helper(runtime):
     model = Watch(Step({'joint': 1}, 10), Step(APPROVE.to_commands(), 10), Step(APPROVE.to_commands(), 10))
     no = AnswerPress(answer=HelpAnswer.NO, time=2).to_commands()

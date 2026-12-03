@@ -44,17 +44,18 @@ uv run --locked pytest positronic/policy/examples/tests/test_help_values_example
 
 ## The request that waits
 
-`Requests` holds the one request of the base that waits, and the last result. A selector calls it on each step:
+`Requests` holds the one request of a driver that waits, and the last result. A selector calls it on each step:
 
 | Call | When | What it returns |
 | --- | --- | --- |
-| `take_request(request)` | on each element of the base, with the `Help` or `None` | the request when it starts to wait |
+| `take_request(driver, request)` | on each element of each driver that drives the step alone, with its name and its `Help` or `None` | the request when it starts to wait |
 | `take_answer(helper, press)` | on each element of each helper, with its name and its `AnswerPress` or `None` | the `HelpResult` when a press that is new for the helper ends the request |
 | `hand_back()` | when the manager stops to drive | the `HelpResult` when the hand back ends the request |
 
-A schedule can repeat or drop an element, so the base repeats a request on each element while it waits. A request
-counts one time until an element of the base holds no request or a different one. So the repeat of a request after its
-answer starts nothing. To ask the same thing again, the base sends one element with no request first.
+A schedule can repeat or drop an element, so a driver repeats a request on each element while it waits. A request of
+a driver counts one time until an element of that driver holds no request or a different one. So the repeat of a
+request after its answer starts nothing, and the same request of another driver starts to wait. To ask the same thing
+again, the driver sends one element with no request first.
 
 A request while one waits does not start to wait. A press that equals the last press of its helper ends nothing, also
 when a new request waits. A press while no request waits ends nothing. The count `n` of a result grows by one with each
@@ -78,7 +79,7 @@ does these things in this order:
 
 1. It gives the answer press of each helper to `take_answer`.
 2. When only drivers drive and a helper drove the last step, it calls `hand_back`.
-3. When only drivers drive, it gives the request of those drivers to `take_request`.
+3. When only drivers drive, it gives the request of each of those drivers to `take_request`.
 4. While a request waits and only drivers drive, the rig holds.
 
 A hold gives the rig no commands, so each channel keeps its last target. The selector does not send the last commands
