@@ -594,7 +594,7 @@ class _Arm(DriverRun[command.CommandType]):
     ) -> None:
         """Command the grip, and the joints toward ``goal``: joints, or a world pose followed from the joints sent.
         ``receipt`` is of the command that asked for ``goal``, or None in a tick with no new command. A turn to another
-        posture moves only while commands come: it holds after ``_MISS_DWELL_S`` with no command."""
+        posture moves only while commands come: it holds after ``StreamTuning.turn_after_s`` with no command."""
         sent = self._sent_joints
         if sent is None:
             raise RuntimeError('the chain has received no joints to step from')
