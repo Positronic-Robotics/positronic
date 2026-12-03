@@ -6,12 +6,14 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 from utilities import check_api_owner_review as gate
 from utilities.check_api_owner_review import ReviewState
 
 HEAD_SHA = 'b' * 40
 OLD_SHA = 'a' * 40
+WORKFLOWS = gate.REPO_ROOT / '.github' / 'workflows'
 
 BASE_SOURCES = {
     'pkg/__init__.py': b'',
@@ -150,6 +152,26 @@ class Custom(Base): ...
     assert changes(config, {'other/custom.py': source}) == ['New subclass of `Codec`: `Custom` in `other/custom.py`']
 
 
+def test_a_codec_that_moves_to_another_file_is_not_found(config):
+    media = BASE_SOURCES['pkg/codecs/image.py']
+    assert changes(config, {'pkg/codecs/image.py': b'', 'pkg/codecs/media.py': media}) == []
+
+
+def test_a_codec_copied_to_another_file_is_found(config):
+    assert changes(config, {'pkg/codecs/media.py': BASE_SOURCES['pkg/codecs/image.py']}) == [
+        'New subclass of `Codec`: `ImageCodec` in `pkg/codecs/media.py`'
+    ]
+
+
+def test_a_codec_that_moves_out_of_an_exempt_path_is_found(config):
+    source = b'from pkg.codecs import Codec\n\nclass VendorCodec(Codec): ...\n'
+    base = {**BASE_SOURCES, 'positronic/vendors/acme/codecs.py': source}
+    head = {**BASE_SOURCES, 'positronic/vendors/acme/codecs.py': b'', 'pkg/codecs/vendor.py': source}
+    assert gate.find_changes(base, head, ['positronic/vendors/acme/codecs.py', 'pkg/codecs/vendor.py'], config) == [
+        'New subclass of `Codec`: `VendorCodec` in `pkg/codecs/vendor.py`'
+    ]
+
+
 def test_a_class_that_becomes_a_codec_is_found(config):
     base = {**BASE_SOURCES, 'pkg/plain.py': b'class Plain: ...\n'}
     head = {**BASE_SOURCES, 'pkg/plain.py': b'from pkg.codecs import Codec\n\nclass Plain(Codec): ...\n'}
@@ -275,7 +297,7 @@ def test_a_new_codec_subclass_in_a_test_is_not_found(config):
 
 def test_a_file_that_does_not_parse_is_found(config):
     assert changes(config, {'pkg/broken.py': b'class (:\n'}) == [
-        '`pkg/broken.py` does not parse, so an owner must read it'
+        '`pkg/broken.py` does not parse, so an API owner must read it'
     ]
 
 
@@ -304,35 +326,63 @@ def test_each_class_in_the_config_exists_in_this_repository():
     assert [key for key in named if index.find(key) is None] == []
 
 
+def test_each_workflow_of_the_check_is_a_guarded_path():
+    config = gate.Config.load(gate.CONFIG_PATH)
+    workflows = [path.relative_to(gate.REPO_ROOT).as_posix() for path in WORKFLOWS.glob('api-owner-review*.yaml')]
+    assert workflows
+    assert [path for path in workflows if not config.is_guarded(path)] == []
+
+
+def test_only_the_end_of_the_trigger_workflow_starts_the_check():
+    trigger = yaml.safe_load((WORKFLOWS / 'api-owner-review-trigger.yaml').read_text())
+    check = yaml.safe_load((WORKFLOWS / 'api-owner-review.yaml').read_text())
+    # PyYAML reads the key `on` as `True`.
+    assert check[True] == {'workflow_run': {'workflows': [trigger['name']], 'types': ['completed']}}
+
+
 def review(login, state, commit_id=HEAD_SHA):
     return gate.Review(login=login, state=state, commit_id=commit_id)
 
 
 OWNERS = ('Owner',)
+# The id of the diff of each commit, as `commit_diff_id` gives it.
+OTHER_DIFFS = {HEAD_SHA: 'head diff', OLD_SHA: 'old diff'}.__getitem__
+SAME_DIFFS = {HEAD_SHA: 'one diff', OLD_SHA: 'one diff'}.__getitem__
 
 
 def test_an_owner_approval_of_the_head_commit_counts():
-    assert gate.owner_approval([review('owner', ReviewState.APPROVED)], OWNERS, 'someone', HEAD_SHA)
+    assert gate.owner_approval([review('owner', ReviewState.APPROVED)], OWNERS, 'someone', HEAD_SHA, OTHER_DIFFS)
 
 
-def test_an_owner_approval_of_an_earlier_commit_does_not_count():
-    assert gate.owner_approval([review('Owner', ReviewState.APPROVED, OLD_SHA)], OWNERS, 'someone', HEAD_SHA) is None
+def test_an_owner_approval_of_an_earlier_commit_with_another_diff_does_not_count():
+    reviews = [review('Owner', ReviewState.APPROVED, OLD_SHA)]
+    assert gate.owner_approval(reviews, OWNERS, 'someone', HEAD_SHA, OTHER_DIFFS) is None
+
+
+def test_an_owner_approval_of_an_earlier_commit_with_the_same_diff_counts():
+    reviews = [review('Owner', ReviewState.APPROVED, OLD_SHA)]
+    assert gate.owner_approval(reviews, OWNERS, 'someone', HEAD_SHA, SAME_DIFFS) == (
+        f'Owner approved {OLD_SHA[:7]}, which has the same diff as {HEAD_SHA[:7]}.'
+    )
 
 
 def test_an_approval_from_a_login_outside_the_owners_does_not_count():
-    assert gate.owner_approval([review('someone', ReviewState.APPROVED)], OWNERS, 'author', HEAD_SHA) is None
+    reviews = [review('someone', ReviewState.APPROVED, OLD_SHA)]
+    assert gate.owner_approval(reviews, OWNERS, 'author', HEAD_SHA, SAME_DIFFS) is None
 
 
 def test_the_latest_verdict_of_an_owner_counts():
     approved_then_blocked = [review('Owner', ReviewState.APPROVED), review('Owner', ReviewState.CHANGES_REQUESTED)]
-    assert gate.owner_approval(approved_then_blocked, OWNERS, 'someone', HEAD_SHA) is None
-    assert gate.owner_approval([review('Owner', ReviewState.DISMISSED)], OWNERS, 'someone', HEAD_SHA) is None
+    assert gate.owner_approval(approved_then_blocked, OWNERS, 'someone', HEAD_SHA, SAME_DIFFS) is None
+    assert (
+        gate.owner_approval([review('Owner', ReviewState.DISMISSED)], OWNERS, 'someone', HEAD_SHA, SAME_DIFFS) is None
+    )
     approved_then_commented = [review('Owner', ReviewState.APPROVED), review('Owner', ReviewState.COMMENTED)]
-    assert gate.owner_approval(approved_then_commented, OWNERS, 'someone', HEAD_SHA)
+    assert gate.owner_approval(approved_then_commented, OWNERS, 'someone', HEAD_SHA, SAME_DIFFS)
 
 
 def test_an_author_in_the_owners_needs_no_approval():
-    assert gate.owner_approval([], OWNERS, 'owner', HEAD_SHA) == 'The author, owner, is an API owner.'
+    assert gate.owner_approval([], OWNERS, 'owner', HEAD_SHA, OTHER_DIFFS) == 'The author, owner, is an API owner.'
 
 
 def git(repo: Path, *args: str) -> str:
@@ -340,32 +390,99 @@ def git(repo: Path, *args: str) -> str:
     return subprocess.run(['git', '-C', str(repo), *identity, *args], check=True, capture_output=True, text=True).stdout
 
 
-def test_main_reads_both_revisions_from_git_and_writes_the_comment(tmp_path, config):
-    repo = tmp_path / 'repo'
-    for path, source in BASE_SOURCES.items():
+def commit(repo: Path, files: dict[str, str], message: str) -> str:
+    for path, text in files.items():
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
-        (repo / path).write_bytes(source)
-    git(repo.parent, 'init', '-q', '-b', 'main', str(repo))
+        (repo / path).write_text(text)
     git(repo, 'add', '.')
-    git(repo, 'commit', '-q', '-m', 'base')
-    (repo / 'pkg/codecs/depth.py').write_text('from pkg.codecs import Codec\n\nclass Depth(Codec): ...\n')
-    git(repo, 'add', '.')
-    git(repo, 'commit', '-q', '-m', 'head')
-    head_sha = git(repo, 'rev-parse', 'HEAD').strip()
+    git(repo, 'commit', '-q', '-m', message)
+    return git(repo, 'rev-parse', 'HEAD').strip()
+
+
+DEPTH_CODEC = """from pkg.codecs import Codec
+
+
+class Depth(Codec):
+    def encode(self, data):
+        if data:
+            data = dict(data)
+        return data
+"""
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A repository whose `main` holds the base sources, with the branch `topic` that adds a codec."""
+    root = tmp_path / 'repo'
+    git(tmp_path, 'init', '-q', '-b', 'main', str(root))
+    commit(root, {path: source.decode() for path, source in BASE_SOURCES.items()}, 'base')
+    git(root, 'checkout', '-q', '-b', 'topic')
+    commit(root, {'pkg/codecs/depth.py': DEPTH_CODEC}, 'add a codec')
+    git(root, 'checkout', '-q', 'main')
+    return root
+
+
+@pytest.fixture
+def run_check(tmp_path, repo, config):
+    """Runs the check of a head against `main` with one approval by vertix, and gives the status and the comment."""
     config_path = tmp_path / 'config.toml'
     config_path.write_text(
         '\n'.join(f'{name} = {json.dumps(list(map(str, value)))}' for name, value in vars(config).items())
     )
-    reviews = tmp_path / 'reviews.jsonl'
-    reviews.write_text(json.dumps({'login': 'vertix', 'state': 'APPROVED', 'commit_id': OLD_SHA}) + '\n')
-    comment = tmp_path / 'comment.md'
-    argv = ['--repo', str(repo), '--base', 'HEAD~1', '--config', str(config_path), '--author', 'someone']
-    assert gate.main([*argv, '--reviews', str(reviews), '--comment', str(comment)]) == 1
-    text = comment.read_text()
+    reviews, comment = tmp_path / 'reviews.jsonl', tmp_path / 'comment.md'
+
+    def run(head: str, approved: str) -> tuple[int, str]:
+        reviews.write_text(json.dumps({'login': 'vertix', 'state': 'APPROVED', 'commit_id': approved}) + '\n')
+        argv = ['--repo', str(repo), '--base', 'main', '--head', head, '--config', str(config_path)]
+        status = gate.main([*argv, '--author', 'someone', '--reviews', str(reviews), '--comment', str(comment)])
+        return status, comment.read_text()
+
+    return run
+
+
+def test_main_reads_both_revisions_from_git_and_writes_the_comment(repo, run_check):
+    head = git(repo, 'rev-parse', 'topic').strip()
+    base = git(repo, 'rev-parse', 'main').strip()
+    status, text = run_check(head, approved=base)
+    assert status == 1
     assert text.startswith(gate.COMMENT_MARKER)
     assert 'New subclass of `Codec`: `Depth` in `pkg/codecs/depth.py`' in text
-    assert f'Waiting for an owner to approve {head_sha[:7]}' in text
+    assert f'Waiting for an API owner to approve {head[:7]}' in text
 
-    reviews.write_text(json.dumps({'login': 'vertix', 'state': 'APPROVED', 'commit_id': head_sha}) + '\n')
-    assert gate.main([*argv, '--reviews', str(reviews), '--comment', str(comment)]) == 0
-    assert f'vertix approved {head_sha[:7]}.' in comment.read_text()
+    status, text = run_check(head, approved=head)
+    assert status == 0
+    assert f'vertix approved {head[:7]}.' in text
+
+
+def rebase_topic(repo: Path, edit=None) -> tuple[str, str]:
+    """Moves `main` on by one unrelated commit, rebases `topic` onto it, and gives the old and new head of `topic`."""
+    approved = git(repo, 'rev-parse', 'topic').strip()
+    commit(repo, {'pkg/other.py': 'VALUE = 1\n'}, 'an unrelated change on main')
+    git(repo, 'checkout', '-q', 'topic')
+    git(repo, 'rebase', '-q', 'main')
+    if edit:
+        commit(repo, edit, 'edit the codec')
+    git(repo, 'checkout', '-q', 'main')
+    return approved, git(repo, 'rev-parse', 'topic').strip()
+
+
+def test_an_approval_holds_after_a_rebase_with_the_same_diff(repo, run_check):
+    approved, head = rebase_topic(repo)
+    status, text = run_check(head, approved=approved)
+    assert status == 0
+    assert f'vertix approved {approved[:7]}, which has the same diff as {head[:7]}.' in text
+
+
+@pytest.mark.parametrize(
+    'edit',
+    [
+        DEPTH_CODEC.replace('dict(data)', 'list(data)'),
+        # Only the whitespace changes, and the `return` moves into the `if`.
+        DEPTH_CODEC.replace('        return data', '            return data'),
+    ],
+)
+def test_an_approval_does_not_hold_after_a_rebase_that_changes_the_diff(repo, run_check, edit):
+    approved, head = rebase_topic(repo, edit={'pkg/codecs/depth.py': edit})
+    status, text = run_check(head, approved=approved)
+    assert status == 1
+    assert f'Waiting for an API owner to approve {head[:7]}' in text
