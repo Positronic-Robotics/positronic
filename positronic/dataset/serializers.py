@@ -5,7 +5,7 @@ import numpy as np
 
 import pimm
 from positronic import geom, keys
-from positronic.drivers.roboarm import RobotStatus, State
+from positronic.drivers.roboarm import BoxSide, RobotStatus, State
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
     CartesianPosition,
@@ -45,14 +45,22 @@ class Serializers:
         return x.as_vector(geom.Rotation.Representation.QUAT)
 
     @staticmethod
-    def robot_state(state: State) -> dict[str, np.ndarray | RobotStatus | None]:
-        return {
+    def robot_state(state: State) -> dict[str, np.ndarray | RobotStatus | int | None]:
+        entries: dict[str, np.ndarray | RobotStatus | int | None] = {
             keys.STATUS_SUFFIX: state.status,
             keys.JOINTS_SUFFIX: state.q,
             keys.JOINT_VEL_SUFFIX: state.dq,
             keys.EE_POSE_SUFFIX: Serializers.transform_3d(state.ee_pose),
             keys.EE_WRENCH_SUFFIX: state.ee_wrench,
         }
+        if (guard := state.guard) is not None:
+            entries |= {
+                keys.GUARD_BINDINGS_SUFFIX: np.array([guard.bindings[side] for side in BoxSide], dtype=np.int64),
+                keys.GUARD_SELF_BINDINGS_SUFFIX: guard.self_bindings,
+                keys.GUARD_DEEPEST_SUFFIX: np.array([guard.deepest[side] for side in BoxSide]),
+                keys.GUARD_COMMITTED_TARGET_SUFFIX: guard.committed_target,
+            }
+        return entries
 
     @staticmethod
     def _mode_entries(mode: ControlModeType) -> dict[str, np.ndarray | int]:
