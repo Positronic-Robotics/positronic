@@ -32,6 +32,8 @@ dependencies = [
     "msgpack",
     "msgpack-numpy==0.4.8",
     "mujoco==4.0.1",
+    # The MuJoCo models of a robot spec that names a path `menagerie/<directory>/<file>`. A model downloads on first use.
+    "mujoco-menagerie==2026.11.3",
     "numpy",
     "opencv-python-headless",
     "opentelemetry-api>=1.42",  # no-op span surface; the SDK ships in the `telemetry` extra
@@ -78,6 +80,10 @@ competition-enter="positronic.cli.examples.nebius_competition.enter:main"
 
 [project.entry-points."positronic.policy.components"]
 dream_stream = "positronic.vendors.dream.stream:DreamStream"
+
+# The check of the model entry of each engine, which `python -m positronic.simulator.robot_spec` runs.
+[project.entry-points."positronic.engine_check"]
+mujoco = "positronic.simulator.mujoco_env.build:build"
 
 [project.optional-dependencies]
 openpi = [
@@ -226,6 +232,8 @@ mujoco = "2026-11-12T00:00:00Z"
 mujoco-core = "2026-11-12T00:00:00Z"
 mujoco-studio = "2026-11-12T00:00:00Z"
 mujoco-studio-wasm = "2026-11-12T00:00:00Z"
+# mujoco-menagerie 2026.11.3 came out after `exclude-newer`.
+mujoco-menagerie = "2026-11-11T00:00:00Z"
 # One week before the release of the pinned `dreamlabs-client`; no release of it is older than `exclude-newer`.
 dreamlabs-client = "2026-10-27T00:00:00Z"
 
@@ -351,6 +359,14 @@ extraPaths = [".", "positronic/simulator/env_server"]
 [[tool.basedpyright.executionEnvironments]]
 root = "positronic/simulator/molmo_spaces"
 extraPaths = [".", "positronic/simulator/env_server"]
+
+[[tool.basedpyright.executionEnvironments]]
+root = "positronic/simulator/robot_spec"
+extraPaths = [".", "positronic/simulator/env_server"]
+
+[[tool.basedpyright.executionEnvironments]]
+root = "positronic/simulator/mujoco_env"
+extraPaths = [".", "positronic/simulator/env_server", "positronic/simulator/robot_spec"]
 
 [[tool.basedpyright.executionEnvironments]]
 root = "positronic/simulator/amazon_abc"

@@ -454,7 +454,9 @@ class TestSingleArm:
     def test_the_wire_names_mirror_the_positronic_keys(self):
         assert protocol.ROBOT_COMMAND == keys.ROBOT_COMMAND
         assert protocol.TARGET_GRIP == keys.TARGET_GRIP
-        assert protocol.arm_channel(protocol.ROBOT_COMMAND, 'left') == keys.arm_channel(keys.ROBOT_COMMAND, 'left')
+        assert protocol.IMAGE_PREFIX == keys.IMAGE_PREFIX
+        for arm in (keys.LEFT_ARM, None):
+            assert protocol.arm_channel(protocol.ROBOT_COMMAND, arm) == keys.arm_channel(keys.ROBOT_COMMAND, arm)
         assert protocol.ROBOT_STATE == keys.ROBOT_STATE
         assert protocol.JOINTS_SUFFIX == keys.JOINTS_SUFFIX
         assert protocol.MOUNTS == eval_keys.MOUNTS
