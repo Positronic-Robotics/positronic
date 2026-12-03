@@ -1506,7 +1506,7 @@ requires-dist = [
     { name = "positronic", extras = ["llm"], marker = "extra == 'llm-openai'" },
     { name = "positronic-eval-vocabulary", editable = "../../vocabulary" },
     { name = "positronic-evals", editable = "../../evals" },
-    { name = "positronic-franka", marker = "sys_platform == 'linux' and extra == 'franka'", specifier = ">=0.12.5" },
+    { name = "positronic-franka", marker = "sys_platform == 'linux' and extra == 'franka'", specifier = ">=0.12.6" },
     { name = "positronic-model-server", extras = ["websocket", "grpc"], editable = "../../model_server" },
     { name = "positronic-platform-client", editable = "../../client" },
     { name = "positronic-wire", extras = ["websocket", "grpc"], editable = "../../wire" },
