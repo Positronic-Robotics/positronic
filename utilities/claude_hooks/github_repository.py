@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The GitHub repository, as a casefolded `owner/repo`, that a git remote URL or a GitHub MCP call names.
+"""The GitHub repository, as a casefolded `owner/repo`, that a git remote URL, a gh repository value or a GitHub MCP
+call names.
 
 Stdlib-only, so a hook that imports this still runs without the project venv; the harness runs a hook by path,
 which puts this directory on `sys.path`.
@@ -11,6 +12,8 @@ import re
 
 MCP_OWNER = 'owner'
 MCP_REPO = 'repo'
+# A value of gh's `-R` flag or of `GH_REPO` in the GitHub spellings: `OWNER/REPO`, `github.com/OWNER/REPO` or its URL.
+GH_REPO_VALUE = re.compile(r'(?:https?://)?(?:github\.com/)?([\w.-]+/[\w.-]+?)(?:\.git)?/?', re.IGNORECASE)
 
 
 def repo_slug(url: str) -> str:
@@ -21,6 +24,12 @@ def repo_slug(url: str) -> str:
     """
     url = re.sub(r'\.git/?$', '', url or '')
     m = re.search(r'[:/]([^/:]+/[^/:]+)$', url)
+    return m.group(1).casefold() if m else ''
+
+
+def gh_repo_slug(value: str) -> str:
+    """`owner/repo` that a gh repository value names, casefolded; '' when it has another form."""
+    m = GH_REPO_VALUE.fullmatch(value)
     return m.group(1).casefold() if m else ''
 
 
