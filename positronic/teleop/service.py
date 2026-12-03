@@ -454,7 +454,6 @@ class TeleopService:
             name: state for name, state in buttons.items() if state is not None and len(state.values) > max(Button)
         }
         with self._changed:
-            self._sample = _Sample(now_ns, self._filtered(poses, tracked.keys(), now_ns), tracked)
             if tracked:
                 self._tracked_at_ns = now_ns
             for controller, button_map in self._buttons.items():
@@ -468,19 +467,26 @@ class TeleopService:
                     self._events += [(controller, event) for event in button_map.events(state, now_ns)]
                 else:
                     button_map.observe(state, now_ns)
+            clutched = {source for source, event in self._events if event is Event.CLUTCH}
+            self._sample = _Sample(now_ns, self._filtered(poses, tracked.keys(), clutched, now_ns), tracked)
             self._changed.notify_all()
 
     def _filtered(
-        self, poses: Mapping[str, geom.Transform3D | None], tracked: Collection[str], now_ns: int
+        self,
+        poses: Mapping[str, geom.Transform3D | None],
+        tracked: Collection[str],
+        clutched: Collection[str],
+        now_ns: int,
     ) -> dict[str, geom.Transform3D | None]:
-        """The pose of each controller in ``tracked``, through the filter of its arm where the trial has one. Hold the
-        lock."""
+        """The pose of each controller in ``tracked``, through the filter of its arm where the trial has one. A
+        controller in ``clutched`` has a clutch press that the next frame applies. Hold the lock."""
         filtered = {name: pose for name, pose in poses.items() if name in tracked}
         for arm, hand_filter in self._hand_filters.items():
-            controller = ARM_CONTROLLERS[arm]
+            controller, tracker = ARM_CONTROLLERS[arm], self._trackers[arm]
             pose = filtered.get(controller)
-            # With control off the filter starts again at each pose, so control comes on where the hand is
-            if pose is None or not self._trackers[arm].on:
+            # With control off, or a clutch press not yet applied, the filter starts again at each pose, so
+            # control comes on where the hand is
+            if pose is None or not tracker.on or (controller in clutched and not tracker.is_umi_mode):
                 hand_filter.reset()
             if pose is not None:
                 filtered[controller] = hand_filter.step(pose, now_ns)

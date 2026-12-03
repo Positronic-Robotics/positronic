@@ -344,6 +344,13 @@ class _Headset:
         self.buttons = _buttons()
         self._samples(3)
 
+    def press_a_twice_in_one_sample(self) -> None:
+        """Count two more presses of A on the right controller in one sample, as a quick double press does."""
+        counts = list(self._buttons.presses)
+        counts[Button.A] += 2
+        self._buttons = ControllerButtons(self._buttons.values, tuple(counts))
+        self._samples(3)
+
     def press_left(self, trigger=0.0, stick=0.0, a=0.0, b=0.0) -> None:
         """Press the buttons of the left controller for a few samples, and release them. X is at the index of A."""
         self.left_buttons = _buttons(trigger, stick, a, b)
@@ -751,6 +758,21 @@ def test_with_a_hand_cutoff_control_comes_on_where_the_hand_is_and_holds_while_t
 
         for step in [step for step in steps if _is_move(step)]:
             np.testing.assert_allclose(_target(step).translation, ROBOT_POSE.translation, atol=1e-6)
+        run.close()
+
+
+def test_with_a_hand_cutoff_a_double_press_puts_control_where_the_hand_is(service, socket_path, runtime):
+    with _Headset(service) as headset:
+        run = _readied_run(service, headset, runtime, socket_path, hand_cutoff_hz=1.0)
+        headset.press(a=1.0)
+        _drive_until(run, _is_move)
+        # The hand moves, and A goes down twice in one sample, before a 1 Hz filter could catch up
+        headset.pose = _raised(HAND)
+        headset.press_a_twice_in_one_sample()
+        steps, _ = _drive(run, 0.5)
+
+        moves = [step for step in steps if _is_move(step)]
+        np.testing.assert_allclose(_target(moves[-1]).translation, ROBOT_POSE.translation, atol=1e-6)
         run.close()
 
 
