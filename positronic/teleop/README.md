@@ -23,7 +23,8 @@ client stack:
 
 The service keeps the state of the trial and the clutches. A frame carries a target pose and grip for each arm under
 control. With all clutches off the frame is empty. The final frame carries only the end of the trial.
-The operator's input stays in the service.
+The operator's input stays in the service. A frame of a [DAgger takeover](#dagger-takeovers) session has a target for
+each arm while the person drives, and no target while the policy drives.
 
 The plain form of the policy works too:
 
@@ -90,21 +91,22 @@ A session with `arms=BIMANUAL` drives two arms, for example the bimanual YAM. Th
 and the right controller drives the right arm. Each arm has its own clutch. The other controls stay on the right
 controller, as for one arm.
 
-| Phase | Quest (left controller) | Quest (right controller) | What it does |
-|---|---|---|---|
-| The trial waits for Ready | | press B | Ready: the episode starts |
-| The trial waits for Ready | | press the stick | Cancel (see Limits) |
-| The trial runs | press X | | control of the left arm on or off |
-| The trial runs | | press A | control of the right arm on or off |
-| Control of the arm is on | the trigger | the trigger | the grip of the arm |
-| The trial runs | | hold B for 1 s | Complete: the episode ends |
-| The trial runs | | hold the stick for 1 s | Give up: the episode ends |
-| Each phase | press or hold Y | | the camera and the panel (see Cameras) |
+| Phase | Quest (left controller) | Quest (right controller) | PlayStation VR2 (left controller) | PlayStation VR2 (right controller) | What it does |
+|---|---|---|---|---|---|
+| The trial waits for Ready | | press B | | press Circle (○) | Ready: the episode starts |
+| The trial waits for Ready | | press the stick | | press the stick | Cancel (see Limits) |
+| The trial runs | press X | | press Square (□) | | control of the left arm on or off |
+| The trial runs | | press A | | press Cross (✕) | control of the right arm on or off |
+| Control of the arm is on | the trigger | the trigger | the trigger | the trigger | the grip of the arm |
+| The trial runs | | hold B for 1 s | | hold Circle (○) for 1 s | Complete: the episode ends |
+| The trial runs | | hold the stick for 1 s | | hold the stick for 1 s | Give up: the episode ends |
+| Each phase | press or hold Y | | press or hold Triangle (△) | | the camera and the panel (see Cameras) |
 
 When the left controller is not tracked for 0.5 s, control of the left arm goes off. The right arm does the same with
 the right controller. The headset video shows the control state of each arm on its own line, for example
-`Left on (X: off)` and `Right off (A: on)`. When no controller data comes in the silence limit, the line gives the
-cause, for example `Control off: connection lost (A: on)`. Control stays off when the data comes again, until a press of
+`Left on (X/Square: off)` and `Right off (A/Cross: on)`. The text in the headset video names each button by its Quest
+name and its PlayStation VR2 name. When no controller data comes in the silence limit, the line gives the cause, for
+example `Control off: connection lost (A/Cross: on)`. Control stays off when the data comes again, until a press of
 A or X. The service logs each change of the phase and of control, with its cause. The window and the phone page show
 "Control on" while control of at least one arm is on.
 
@@ -200,6 +202,8 @@ Conversion for training picks its own keys from the recording.
 
    - `stack_cubes_collect` is `stack_cubes` for a person: 20 trials, with 120 s for each trial. The time before
      Ready does not count. Change them with `--eval.trial_count` and `--eval.timeout`.
+   - The sim runs no faster than the wall clock, because each `teleop` config of `positronic.cfg.policy` is
+     `real_time`.
    - It records four cameras: `image.exterior` and `image.wrist` for training, and `image.wrist_upright` and
      `image.handcam_right`. `teleop_collect` shows `image.exterior`, `image.wrist_upright`, `image.handcam_right` and
      `image.wrist`, in that order.
@@ -306,6 +310,7 @@ one service serves runs with different parameters. A parameter that the run does
 | `jpeg_quality` | the JPEG quality of the camera images | 90 |
 | `video_bitrate` | the bit rate of the camera images as H.264, in bits per second, or `None` for JPEG | `None` |
 | `video_fps` | the frame rate that the H.264 encoder spreads `video_bitrate` over | 30 |
+| `takeover` | `true` for the teleoperator of a DAgger run (see [DAgger takeovers](#dagger-takeovers)). It needs an `operator_position` | `false` |
 
 `positronic.teleop.protocol.session_query` builds the query. In `positronic.cfg.policy`, `teleop_query` is the query
 of `teleop` and `teleop_network`, and `teleop_collect_query`, `teleop_molmo_query` and `teleop_yam_query` are the
@@ -313,6 +318,41 @@ queries of `teleop_collect`, `teleop_molmo` and `teleop_yam`. All three set `ope
 `teleop_yam_query` also sets `arms` to `BIMANUAL`. Set one parameter on the command line,
 for example `--policy.address.query.headset_camera=image.wrist`. The episode records the values in
 `inference.policy.server.effective_params`.
+
+## DAgger takeovers
+
+In a session with `takeover=true`, the person is the teleoperator of a DAgger run (see
+[the DAgger README](../dagger/README.md#the-teleop-device)). A policy drives the robot, and the person takes over to
+correct it. `Teleoperator` of `positronic.dagger` runs the session as its console, the manager of a `Dagger`.
+
+| Phase | Quest (right controller) | PlayStation VR2 (right controller) | What it does |
+|---|---|---|---|
+| The trial waits for Ready | press B | press Circle (○) | Ready: the episode starts, and the policy drives |
+| The policy drives | press A (X for the left arm) | press Cross (✕) (Square (□) for the left arm) | Take over: control of the arm comes on, and the person drives |
+| The policy drives | press B | press Circle (○) | Take over: each arm holds where it is until the person turns its control on |
+| The person drives | press A (X for the left arm) | press Cross (✕) (Square (□) for the left arm) | control of the arm on or off, as in an eval |
+| The person drives | press the stick | press the stick | Hand back: control of each arm goes off, and the policy drives |
+
+- While the person drives, each reply has a target for each arm, so the record of a DAgger round has a label of each
+  arm at each step of the person. At a takeover, the target of each arm is the pose of the arm and the grip that the
+  rig got last. The frame request gives both: the client stack reads the grip from `control.grip.<arm>`, which
+  `SwitchHold` of `positronic.dagger` gives. So a takeover during a grasp keeps the grasp. The target of an arm whose
+  control is off is its last target, so a release of the clutch holds the arm.
+- While the policy drives, each reply has no target. `Dagger` gives the robot to the policy at an empty reply. So a
+  frame with no controller data within the silence limit holds each arm: at its last target while the person drives,
+  and where it is while the policy drives. Then the person drives, with control off. The person turns control on, or
+  hands back.
+- A takeover needs no tracked controller. B, or a press of the clutch while the headset does not track the hand, holds
+  each arm.
+- A press before the first frame of the trial does nothing, so the policy drives the first step.
+- No hold ends the trial. The episode ends at its time limit, or when the rig operator ends it.
+- The headset shows "The policy drives" with the control line of each arm and "B/Circle: Hold", or "You drive" with
+  the control line of each arm and "Stick: Hand back".
+
+When control of an arm comes on, in any session, the grip holds at the last grip command of the arm in the trial, or at
+the grip of the arm before the first. In a takeover trial, each takeover and each Hand back clear the last grip command.
+The grip follows the trigger once the trigger comes within 0.05 of it, or passes it. So a closed gripper does not open
+at the start of control.
 
 ## Run the service on another machine
 
