@@ -79,7 +79,7 @@ class HelpResult(_Value):
 
 
 class Requests:
-    """The one help request of the base that waits, and the last result.
+    """The one help request of the base that waits, the last result, and the last answer press of each helper.
 
     A schedule can repeat or drop an element, so the base repeats a request on each element while it waits. A request
     counts one time until an element of the base holds no request or a different one.
@@ -88,7 +88,7 @@ class Requests:
     def __init__(self) -> None:
         self.waiting: Help | None = None
         self.result: HelpResult | None = None
-        self._press: AnswerPress | None = None
+        self._presses: dict[str, AnswerPress] = {}
         self._last_request: Help | None = None
 
     def take_request(self, request: Help | None) -> Help | None:
@@ -107,11 +107,12 @@ class Requests:
         self.waiting = None
         return self.result
 
-    def take_answer(self, press: AnswerPress | None) -> HelpResult | None:
-        """End the request that waits at a new press. A new press while no request waits ends nothing."""
-        if press is None or press == self._press:
+    def take_answer(self, helper: str, press: AnswerPress | None) -> HelpResult | None:
+        """End the request that waits at a press that is new for ``helper``. A new press while no request waits ends
+        nothing."""
+        if press is None or press == self._presses.get(helper):
             return None
-        self._press = press
+        self._presses[helper] = press
         return self._end(HelpOutcome.ANSWERED, press.answer)
 
     def hand_back(self) -> HelpResult | None:

@@ -49,15 +49,16 @@ uv run --locked pytest positronic/policy/examples/tests/test_help_values_example
 | Call | When | What it returns |
 | --- | --- | --- |
 | `take_request(request)` | on each element of the base, with the `Help` or `None` | the request when it starts to wait |
-| `take_answer(press)` | on each element of the manager, with the `AnswerPress` or `None` | the `HelpResult` when a new press ends the request |
+| `take_answer(helper, press)` | on each element of each helper, with its name and its `AnswerPress` or `None` | the `HelpResult` when a press that is new for the helper ends the request |
 | `hand_back()` | when the manager stops to drive | the `HelpResult` when the hand back ends the request |
 
 A schedule can repeat or drop an element, so the base repeats a request on each element while it waits. A request
 counts one time until an element of the base holds no request or a different one. So the repeat of a request after its
 answer starts nothing. To ask the same thing again, the base sends one element with no request first.
 
-A request while one waits does not start to wait. A press that equals the last press ends nothing, also when a new
-request waits. A press while no request waits ends nothing. The count `n` of a result grows by one with each result.
+A request while one waits does not start to wait. A press that equals the last press of its helper ends nothing, also
+when a new request waits. A press while no request waits ends nothing. The count `n` of a result grows by one with each
+result.
 
 `positronic/policy/examples/help_requests.py` repeats a request on five elements, answers it, and then hands back a
 takeover:
@@ -66,3 +67,46 @@ takeover:
 uv run --locked python positronic/policy/examples/help_requests.py
 uv run --locked pytest positronic/policy/examples/tests/test_help_requests_example.py
 ```
+
+## Help in a selector
+
+A `Selector` (and so `Dagger` and `Blend`) runs the help flow. Before the pick rule, it takes `help` and `answer` out
+of the commands of each source. So a helper that sends only an answer press does not take over.
+
+A helper drives a step when it has a share of the commands of the rig, alone or in a mix. On each step, the selector
+does these things in this order:
+
+1. It gives the answer press of each helper to `take_answer`.
+2. When only drivers drive and a helper drove the last step, it calls `hand_back`.
+3. When only drivers drive, it gives the request of those drivers to `take_request`.
+4. While a request waits and only drivers drive, the rig holds.
+
+A hold gives the rig no commands, so each channel keeps its last target. The selector does not send the last commands
+again. A helper still drives a step when it sends commands, also while a request waits. A helper end ends the run at
+once, also while a request waits.
+
+| What | Key in `control.py` | When | Value |
+| --- | --- | --- | --- |
+| Record | `control.help` (`CONTROL_HELP`) | the step where a request starts to wait | the JSON of the `Help` |
+| Record | `control.help_answer` (`CONTROL_HELP_ANSWER`) | the step where the request ends | the JSON of the `HelpResult` |
+| Record | `control.source` = `none` (`NO_SOURCE`) | each step where the rig holds | the driver's commands go under `shadow.` |
+| Observation | `control.waiting_help` (`CONTROL_WAITING_HELP`) | each step while a request waits | the JSON of the `Help` |
+| Observation | `control.last_help_answer` (`CONTROL_LAST_HELP_ANSWER`) | each step after the first result | the JSON of the last `HelpResult` |
+
+Each source gets the two observation keys. A helper reads `control.waiting_help` to show the request. A base reads
+`control.last_help_answer` and compares its `n` to know a new result. When no source sends a help field, the selector
+adds no key to the record and no key to the observation.
+
+A request that nobody answers holds the rig until the run ends. A request of a driver starts to wait only on a step
+that only drivers drive. When a hand back ends a request and the base sends a different request on that step, the rig
+holds again at once.
+
+`positronic/policy/examples/ask_for_help.py` runs a base in `Dagger`. The person presses yes on the first request. On
+the second request, the person takes over for two steps and hands back. The script prints the record of each step:
+
+```bash
+uv run --locked python positronic/policy/examples/ask_for_help.py
+uv run --locked pytest positronic/policy/examples/tests/test_ask_for_help_example.py
+```
+
+TODO: Carry the request to the teleop headset, and carry the answer press back.

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from positronic.policy.dagger import MANAGER
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpResult, Requests
 
 APPROVE = Help(kind=HelpKind.APPROVE, reason='Is the cup in the gripper?')
@@ -34,7 +35,7 @@ def run(steps: list[tuple[dict[str, Any], dict[str, Any], bool]]) -> list[tuple[
     requests = Requests()
     events = []
     for base, manager, handed_back in steps:
-        result = requests.take_answer(AnswerPress.from_commands(manager)[0])
+        result = requests.take_answer(MANAGER, AnswerPress.from_commands(manager)[0])
         if handed_back and result is None:
             result = requests.hand_back()
         events.append((requests.take_request(Help.from_commands(base)[0]), result))

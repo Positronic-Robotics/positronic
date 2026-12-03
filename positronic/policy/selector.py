@@ -1,11 +1,13 @@
 """A selector runs named sources on each observation, and a pick rule names the source that drives, or a mix."""
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import partial
 from typing import Any
+
+from attr import evolve
 
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
@@ -15,6 +17,7 @@ from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Runtime, S
 from positronic.policy.blend import mix
 from positronic.policy.executor import ExecutionRuntime
 from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
+from positronic.policy.help import AnswerPress, Help, Requests
 from positronic.policy.needs import UnmetNeeds, stated_needs, unmet
 from positronic.utils import merge_compatible
 from positronic.utils.lazy import OverlayMapping
@@ -101,7 +104,8 @@ class Selector(Policy):
     Each step records the source that drives, or ``MIX`` with the mix, the outputs of each source under its name, and
     the commands of each other source as its shadow (see ``control``). A source gets the names of the other helpers as
     its helpers. The loop calls a source that states ``pause_while_not_driving`` only on a step where it has a share of
-    the rig's commands (see ``docs/needs.md``).
+    the rig's commands (see ``docs/needs.md``). A driver asks a helper for help with a ``Help`` in its commands. While
+    the request waits and only drivers drive, the rig gets no commands.
     """
 
     TYPE = 'selector'
@@ -120,6 +124,8 @@ class Selector(Policy):
             raise ValueError(f'A source name has a dot: {dotted}')
         if control.MIX in self._sources:
             raise ValueError(f'A source has the name {control.MIX!r}, which the record gives to a mixed step')
+        if control.NO_SOURCE in self._sources:
+            raise ValueError(f'A source has the name {control.NO_SOURCE!r}, which the record gives to a held step')
         self._pick = pick
 
     def meta(self) -> dict[str, Any]:
@@ -194,27 +200,86 @@ class Selector(Policy):
             return first, (first,)
         return choice, uses
 
+    @staticmethod
+    def _observed(requests: Requests) -> dict[str, str]:
+        observed = {}
+        if requests.waiting is not None:
+            observed[control.CONTROL_WAITING_HELP] = requests.waiting.model_dump_json()
+        if requests.result is not None:
+            observed[control.CONTROL_LAST_HELP_ANSWER] = requests.result.model_dump_json()
+        return observed
+
+    def _take_help(
+        self,
+        requests: Requests,
+        asked: Mapping[str, Help | None],
+        pressed: Mapping[str, AnswerPress | None],
+        driving: Sequence[str],
+        helped: bool,
+    ) -> tuple[bool, dict[str, str]]:
+        """Give ``requests`` the help fields of one step. Return whether the rig holds, and the help records.
+
+        ``driving`` holds the drivers that drive the step alone, and is empty when a helper has a share. ``helped``
+        tells that a helper had a share of the last step.
+        """
+        helpers = [name for name in pressed if self._sources[name].role is Role.HELPER]
+        results = [requests.take_answer(name, pressed[name]) for name in helpers]
+        results.append(requests.hand_back() if driving and helped else None)
+        request = next((asked[name] for name in driving if asked[name] is not None), None)
+        started = requests.take_request(request) if driving else None
+        # One request waits at a time, so not more than one result ends it.
+        result = next((result for result in results if result is not None), None)
+        values = {control.CONTROL_HELP_ANSWER: result, control.CONTROL_HELP: started}
+        recorded = {key: value.model_dump_json() for key, value in values.items() if value is not None}
+        return bool(driving) and requests.waiting is not None, recorded
+
+    @staticmethod
+    def _take_help_fields(
+        steps: dict[str, Step], asked: dict[str, Help | None], pressed: dict[str, AnswerPress | None]
+    ) -> None:
+        """Move the help fields out of the commands of each step that ``asked`` does not hold yet, into ``asked`` (the
+        request) and ``pressed`` (the answer press)."""
+        for name in [name for name in steps if name not in asked]:
+            asked[name], commands = Help.from_commands(steps[name].commands)
+            pressed[name], commands = AnswerPress.from_commands(commands)
+            steps[name] = evolve(steps[name], commands=commands)
+
     def run(self, runtime: Runtime) -> PolicyRun:
         with self._runs(runtime) as (runs, withheld):
             owner: str | None = None
             ended: dict[str, PolicyEnd] = {}
+            requests = Requests()
+            helped = False
             order = sorted(self._sources, key=lambda name: self._sources[name].role is Role.DRIVER)
             paused = {n for n, s in self._sources.items() if stated_needs(s.policy.meta()).pause_while_not_driving}
             obs = yield
             self._check_needs(frozenset(obs.keys()), withheld)
             while True:
+                seen = OverlayMapping(obs, add=self._observed(requests))
                 steps: dict[str, Step] = {}
+                asked: dict[str, Help | None] = {}
+                pressed: dict[str, AnswerPress | None] = {}
                 calls = [name for name in order if name not in ended and name not in paused]
-                if helper_end := self._call(runs, calls, obs, steps, ended):
+                if helper_end := self._call(runs, calls, seen, steps, ended):
                     return self._end(runtime, *helper_end)
+                self._take_help_fields(steps, asked, pressed)
                 picked = self._pick(steps) if len(ended) < len(order) else next(iter(ended))
                 choice, uses = self._after_ends(picked, ended)
                 if waking := [name for name in order if name in uses and name in paused and name not in ended]:
-                    if helper_end := self._call(runs, waking, obs, steps, ended):
+                    if helper_end := self._call(runs, waking, seen, steps, ended):
                         return self._end(runtime, *helper_end)
+                    self._take_help_fields(steps, asked, pressed)
                     choice, uses = self._after_ends(choice, ended)
                 source = uses[0] if len(uses) == 1 else control.MIX
                 values = {} if isinstance(choice, str) else control.mix_values(uses, choice.weight)
+                held = False
+                if source not in ended:
+                    helping = any(self._sources[name].role is Role.HELPER for name in uses)
+                    held, help_values = self._take_help(requests, asked, pressed, () if helping else uses, helped)
+                    helped = helping
+                    if held:
+                        source, values = control.NO_SOURCE, {}
+                    values |= help_values
                 for name, step in steps.items():
                     values |= control.source_outputs(name, step.outputs)
                     if name != source:
@@ -225,5 +290,8 @@ class Selector(Policy):
                     return self._end(runtime, source, ended[source])
                 owner = source
                 due = min(step.resume_at_ns for step in steps.values())
-                commands = steps[source].commands if isinstance(choice, str) else choice.commands(steps)
+                if held:
+                    commands = {}
+                else:
+                    commands = steps[source].commands if isinstance(choice, str) else choice.commands(steps)
                 obs = yield Step(commands, due, {control.CONTROL_SOURCE: source, **values})
