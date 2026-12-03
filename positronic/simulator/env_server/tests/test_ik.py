@@ -8,7 +8,6 @@ from positronic.simulator.env_server import dls_ik, mujoco_ik
 from positronic.simulator.env_server.tests.mujoco_chain import hinge_chain_xml
 
 _JOINTS = 6
-_POSITION_TOLERANCE, _ROTATION_TOLERANCE = 1e-3, 1e-2
 
 
 def _model() -> mujoco.MjModel:
@@ -35,26 +34,20 @@ def _site_pose(model: mujoco.MjModel, qpos: np.ndarray) -> tuple[np.ndarray, np.
 def _solve(model: mujoco.MjModel, data: mujoco.MjData, target_pos: np.ndarray, target_rot: np.ndarray):
     joints = _arm_joints(model)
     qpos_ids = model.jnt_qposadr[joints]
-    quat, rotation_error = np.empty(4), np.empty(3)
-
-    def pose_error(site_pos: np.ndarray, site_rot: np.ndarray) -> np.ndarray:
-        mujoco.mju_mat2Quat(quat, np.ascontiguousarray(target_rot @ site_rot.T).reshape(9))
-        mujoco.mju_quat2Vel(rotation_error, quat, 1.0)
-        return np.concatenate([target_pos - site_pos, rotation_error])
-
-    return mujoco_ik.damped_least_squares_ik(
+    kinematics = mujoco_ik.kinematics(
         model,
         live_qpos=data.qpos,
         site_id=mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, 'arm_grasp_site'),
         qpos_ids=qpos_ids,
         dof_ids=model.jnt_dofadr[joints],
-        start_q=data.qpos[qpos_ids],
+    )
+    return dls_ik.solve(
+        kinematics,
+        measured_q=data.qpos[qpos_ids],
         lower=model.jnt_range[joints, 0],
         upper=model.jnt_range[joints, 1],
-        pose_error=pose_error,
-        converged=lambda e: bool(
-            np.linalg.norm(e[:3]) < _POSITION_TOLERANCE and np.linalg.norm(e[3:]) < _ROTATION_TOLERANCE
-        ),
+        target_pos=target_pos,
+        target_rot=target_rot,
     )
 
 
@@ -77,12 +70,12 @@ def test_a_reachable_pose_converges_and_leaves_the_live_scene_unmoved():
 
     solution = _solve(model, data, target_pos, target_rot)
 
-    assert solution.converged
+    assert solution.fit is dls_ik.Fit.CONVERGED
     reached = data.qpos.copy()
     reached[qpos_ids] = solution.q
     reached_pos, reached_rot = _site_pose(model, reached)
-    np.testing.assert_allclose(reached_pos, target_pos, atol=_POSITION_TOLERANCE)
-    np.testing.assert_allclose(reached_rot, target_rot, atol=_ROTATION_TOLERANCE)
+    np.testing.assert_allclose(reached_pos, target_pos, atol=dls_ik.IK_POSITION_TOLERANCE)
+    np.testing.assert_allclose(reached_rot, target_rot, atol=dls_ik.IK_ROTATION_TOLERANCE)
     np.testing.assert_array_equal(data.qpos, live_before)
 
 
@@ -93,7 +86,7 @@ def test_an_unreachable_pose_reports_no_convergence_within_the_joint_range():
 
     solution = _solve(model, data, np.array([5.0, 0.0, 0.0]), np.eye(3))
 
-    assert not solution.converged
+    assert solution.fit is dls_ik.Fit.MISS
     assert np.linalg.norm(solution.residual[:3]) > 4.0
     assert np.all(solution.q >= -3) and np.all(solution.q <= 3)
     np.testing.assert_array_equal(data.qpos, live_before)
