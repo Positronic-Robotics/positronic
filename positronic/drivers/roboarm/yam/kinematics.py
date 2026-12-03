@@ -319,15 +319,9 @@ class YamKinematics:
     @staticmethod
     def _reach_postures(x: float, y: float) -> list[np.ndarray]:
         """IK warm starts toward arm-base point (x, y): joint 1 at the target's azimuth, the elbow folded at two
-        heights, then the same with joint 1 turned half a turn, for a reach over the shoulder. The 6-DoF wrist gives LM
-        no null space, so a seed near the goal makes limit-clamped IK reliable."""
+        heights. The 6-DoF wrist gives LM no null space, so a seed near the goal makes limit-clamped IK reliable."""
         az = np.arctan2(y, x)
-        behind = az - np.pi if az > 0 else az + np.pi
-        return [
-            np.array([a, j2, j3, 0.0, j5, 0.0])
-            for a in (az, behind)
-            for j2, j3, j5 in ((1.8, 2.2, -0.9), (1.2, 1.2, 0.6))
-        ]
+        return [np.array([az, 1.8, 2.2, 0.0, -0.9, 0.0]), np.array([az, 1.2, 1.2, 0.0, 0.6, 0.0])]
 
     @staticmethod
     def _wide_postures(x: float, y: float) -> list[np.ndarray]:
@@ -367,10 +361,13 @@ class YamKinematics:
         accept: Callable[[np.ndarray], bool] = lambda q: True,
     ) -> Generator[int, None, np.ndarray | None]:
         """``ik`` from the live posture and the reach postures only, as steps, on MuJoCo data of its own, so that other
-        calls can run between its steps. It yields 1 after each LM step, and CHECK_STEPS after each answer it refuses.
-        One ``ik_steps`` search runs at a time."""
-        starts = [current_q, *self._reach_postures(*target.translation[:2])]
-        return self._ik_steps(target, starts, lower, upper, accept, self._search_data)
+        calls can run between its steps. Once ``accept`` refuses an answer at the target, it also tries the reach
+        postures with joint 1 turned half a turn, for a reach over the shoulder. It yields 1 after each LM step, and
+        CHECK_STEPS after each answer it refuses. One ``ik_steps`` search runs at a time."""
+        x, y = target.translation[:2]
+        starts = [current_q, *self._reach_postures(x, y)]
+        behind = tuple(self._reach_postures(-x, -y))
+        return self._ik_steps(target, starts, lower, upper, accept, self._search_data, behind)
 
     @staticmethod
     def _into_range(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
@@ -388,7 +385,11 @@ class YamKinematics:
         upper: np.ndarray,
         accept: Callable[[np.ndarray], bool],
         data: mj.MjData,
+        once_refused: tuple[np.ndarray, ...] = (),
     ) -> Generator[int, None, np.ndarray | None]:
+        """The first answer from ``starts`` at the target that ``accept`` takes, then from ``once_refused`` where
+        ``accept`` refused an answer at the target."""
+        starts = list(starts)
         for start in starts:
             data.qpos[:] = 0.0
             data.qpos[self._qpos_ids] = start
@@ -406,11 +407,10 @@ class YamKinematics:
             reached = self.fk(q)
             rot_err = (reached.rotation.inv * target.rotation).angle
             rot_err = min(rot_err, 2 * np.pi - rot_err)
-            if (
-                np.linalg.norm(reached.translation - target.translation) < IK_POS_TOL
-                and rot_err < IK_ROT_TOL
-                and accept(q)
-            ):
-                return q
+            if np.linalg.norm(reached.translation - target.translation) < IK_POS_TOL and rot_err < IK_ROT_TOL:
+                if accept(q):
+                    return q
+                starts += list(once_refused)
+                once_refused = ()
             yield CHECK_STEPS
         return None

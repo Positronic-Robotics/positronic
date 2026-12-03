@@ -41,15 +41,15 @@ GRIPPER_SITE = 'gripper'
 FINGER_CLOSED = 0.0
 FINGER_OPEN = 0.0475
 
-# The bases are 0.61 m apart, in line and parallel, on a 0.022 m plate, as on the rig.
+# The bases are 0.61 m apart, in line and parallel, on a 0.003 m plate, as on the rig.
 MOUNT_Y = 0.305
-PLATE_THICKNESS = 0.022
+PLATE_THICKNESS = 0.003
 # The plate is a box under both bases, its front edge at x 0.037 as measured on the rig. A base footprint is x +-0.035,
 # y +-0.1 about its mount.
-PLATE_SIZE = (0.137, 0.86)
+PLATE_SIZE = (0.137, 0.76)
 PLATE_CENTER_X = -0.0315
 # The robot root in the world frame of the rig recordings: the mounts of ``yam_bimanual_yambox`` minus the plate.
-ROOT_IN_RIG_WORLD = (0.30, 0.0, 0.3125 - PLATE_THICKNESS)
+ROOT_IN_RIG_WORLD = (0.30, 0.0, 0.2935 - PLATE_THICKNESS)
 
 # Arm drives: the i2rt gains, the peak motor torques, and assumed velocity limits (the URDF has 1 rad/s placeholders).
 # The sim robot has gravity off, as the real arm compensates it.

@@ -182,33 +182,33 @@ def yam_obstacles(boxes: list['Box'], **fields: float) -> 'Obstacles':
     return dataclasses.replace(NO_OBSTACLES, boxes=tuple(boxes), **fields)
 
 
-# The yambox station in the world frame of `yam_bimanual_yambox` (measured 2026-11-28). The feet of the arms stand at
-# x 0.30, y +-0.305, z 0.3125, on a plate 24 mm thick, 760 mm wide and 270 mm deep. The table top is level with the
-# bottom of the plate and goes 1130 mm past its front, 205 mm past its right edge and 235 mm past its left edge.
-# TODO: `simulator/robolab/yam_spec.py` and `cfg/embodiment.py` give a plate 22 mm thick and 860 mm wide. Until the
-# station is measured again, the plate takes the larger width and the table top the higher level of the two.
-yambox_plate = box.override(lower=[0.07, -0.43, 0.2885], upper=[0.34, 0.43, 0.3125])
-yambox_table = box.override(lower=[0.07, -0.585, 0.2485], upper=[1.47, 0.615, 0.2905])
+# The yambox station in the world frame of `yam_bimanual_yambox` (measured 2026-12-03). The feet of the arms stand at
+# x 0.30, y +-0.305, z 0.2935, on a plate 3 mm thick, 760 mm wide and 270 mm deep, in the middle of the table. The table
+# top is level with the bottom of the plate and goes 1130 mm past its front and 220 mm past its right and left edges.
+yambox_plate = box.override(lower=[0.07, -0.38, 0.2905], upper=[0.34, 0.38, 0.2935])
+yambox_table = box.override(lower=[0.07, -0.60, 0.2485], upper=[1.47, 0.60, 0.2905])
 # The walls of the room reach from the floor to the ceiling and are 15 cm thick. The front wall touches the front edge
 # of the table. The right and the left walls are 22 cm from the edges of the table.
-yambox_wall_right = box.override(lower=[-0.5, -0.955, 0.0], upper=[1.62, -0.805, 2.5])
-yambox_wall_left = box.override(lower=[-0.5, 0.835, 0.0], upper=[1.62, 0.985, 2.5])
-yambox_wall_front = box.override(lower=[1.47, -0.955, 0.0], upper=[1.62, 0.985, 2.5])
+yambox_wall_right = box.override(lower=[-0.5, -0.97, 0.0], upper=[1.62, -0.82, 2.5])
+yambox_wall_left = box.override(lower=[-0.5, 0.82, 0.0], upper=[1.62, 0.97, 2.5])
+yambox_wall_front = box.override(lower=[1.47, -0.97, 0.0], upper=[1.62, 0.97, 2.5])
 # The stand of the top camera, 50 mm wide and 30 mm deep, behind the middle of the back edge of the plate. The camera
 # is at 1.19 m, above the reach of the arms.
 yambox_camera_stand = box.override(lower=[0.04, -0.025, 0.0], upper=[0.07, 0.025, 1.2])
-# The floor of the room, at z 0
-yambox_floor = box.override(lower=[-0.5, -0.955, -0.1], upper=[1.62, 0.985, 0.0])
+# A floor at z 0, 0.29 m under the table top. The floor of the room is lower, and the arm has no work under the table.
+yambox_floor = box.override(lower=[-0.5, -0.97, -0.1], upper=[1.62, 0.97, 0.0])
 # The stand under the plate and the table. Behind the back edge of the plate the stand is not measured, so this box
 # takes the whole room behind the plate, from the floor up to the table top.
 # TODO: measure the stand behind the plate, and take it in place of this box.
-yambox_stand = box.override(lower=[-0.5, -0.955, 0.0], upper=[0.07, 0.985, 0.2905])
+yambox_stand = box.override(lower=[-0.5, -0.97, 0.0], upper=[0.07, 0.97, 0.2905])
 
 # The stream of the yambox station: a followed Cartesian target, as from teleop, starts and stops its joints smoothly
 yambox_stream = yam_stream.override(max_joint_accel_rad_s2=12.0)
 # The obstacles of the yambox station: each arm keeps clear of the plate, the table, the walls, the camera stand, the
-# floor and the stand under the plate
+# floor and the stand under the plate. The fingertips come 3 mm nearer than their points, whose cover keeps them 3.5 mm
+# off a flat face on average.
 yambox_obstacles = yam_obstacles.override(
+    fingertip_clearance_m=-0.003,
     boxes=[
         yambox_plate,
         yambox_table,
@@ -218,7 +218,7 @@ yambox_obstacles = yam_obstacles.override(
         yambox_camera_stand,
         yambox_floor,
         yambox_stand,
-    ]
+    ],
 )
 
 

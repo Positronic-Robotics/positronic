@@ -26,7 +26,7 @@ from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm import RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm import yam as yam_package
-from positronic.drivers.roboarm.ik import ee_frames
+from positronic.drivers.roboarm.ik import ee_frames, run_to_end
 from positronic.drivers.roboarm.models import (
     GRIPPER_SITE,
     YAM_BASE_IN_EARLIER_BASE,
@@ -725,11 +725,13 @@ def test_the_bimanual_embodiment_states_a_frame_for_each_pose_signal_of_both_arm
 
 def test_the_yambox_obstacles_place_the_plate_the_table_the_walls_the_stands_and_the_floor_in_their_world_frame():
     plate, table, right, front, left, stand, floor, under = roboarm_cfg.yambox_obstacles.instantiate().boxes
-    # The feet stand at z 0.3125. The plate covers both measurements of it, 24 mm thick and 760 mm wide, and 22 mm
-    # thick and 860 mm wide. The table top is level with the bottom of the plate, at the higher of the two.
-    assert plate.upper[2] == pytest.approx(0.3125)
-    assert plate.lower[2] <= 0.3125 - 0.024 and plate.lower[1] <= -0.43 and plate.upper[1] >= 0.43
-    assert table.upper[2] == pytest.approx(0.3125 - 0.022)
+    # The feet stand at z 0.2935, on a plate 3 mm thick and 760 mm wide in the middle of the table
+    assert plate.upper[2] == pytest.approx(0.2935)
+    assert plate.lower[2] == pytest.approx(0.2935 - 0.003) and plate.upper[1] - plate.lower[1] == pytest.approx(0.76)
+    assert table.upper[2] == pytest.approx(plate.lower[2]), 'the table top is level with the bottom of the plate'
+    assert plate.lower[1] - table.lower[1] == pytest.approx(0.22) and table.upper[1] - plate.upper[1] == pytest.approx(
+        0.22
+    )
     assert table.lower[1] - right.upper[1] == pytest.approx(0.22), 'the right wall is 22 cm from the table'
     assert left.lower[1] - table.upper[1] == pytest.approx(0.22), 'the left wall is 22 cm from the table'
     assert front.lower[0] == pytest.approx(table.upper[0]), 'the front wall stands at the front edge of the table'
@@ -753,7 +755,7 @@ def test_the_yambox_station_keeps_its_arms_clear_of_its_obstacles_and_the_other_
 
 
 # The height of the arm-base frame of each bimanual embodiment under the earlier model.
-EARLIER_MOUNT_Z = [(embodiment_cfg.yam_bimanual, 0.311), (embodiment_cfg.yam_bimanual_yambox, 0.322)]
+EARLIER_MOUNT_Z = [(embodiment_cfg.yam_bimanual, 0.311), (embodiment_cfg.yam_bimanual_yambox, 0.303)]
 # The 7 µm between the two models moves an IK answer by less than this.
 SAME_JOINTS_RAD = 3e-4
 
@@ -1880,7 +1882,7 @@ def test_a_turn_that_an_obstacle_holds_just_short_of_its_goal_ends_without_a_fol
 
 def test_a_blocking_move_that_a_wall_holds_back_arrives_after_it_catches_up(world):
     stream = roboarm_cfg.yambox_stream.instantiate()
-    base = geom.Transform3D(np.array([0.30, -0.305, 0.3125]))
+    base = geom.Transform3D(np.array([0.30, -0.305, 0.2935]))
     rig = Rig(
         park_after_idle_s=600.0, stream=stream, obstacles=roboarm_cfg.yambox_obstacles.instantiate(), base_pose=base
     )
@@ -2030,7 +2032,7 @@ def test_a_turn_that_a_wall_stops_folds_the_arm_and_reaches_the_target_behind_it
 
 def test_a_turn_that_an_obstacle_stops_near_its_goal_does_not_swing_back_to_fold(caplog):
     stream = roboarm_cfg.yambox_stream.instantiate()
-    base = geom.Transform3D(np.array([0.30, -0.305, 0.3125]))
+    base = geom.Transform3D(np.array([0.30, -0.305, 0.2935]))
     rig = Rig(
         park_after_idle_s=60.0, stream=stream, obstacles=roboarm_cfg.yambox_obstacles.instantiate(), base_pose=base
     )
@@ -2477,6 +2479,25 @@ def past_full_stretch(kinematics, distance_m: float) -> geom.Transform3D:
     pose = kinematics.fk(STRETCHED)
     away = pose.translation / np.linalg.norm(pose.translation)
     return geom.Transform3D(pose.translation + distance_m * away, pose.rotation)
+
+
+def test_the_posture_search_reaches_over_the_shoulder_only_once_an_answer_in_front_is_refused():
+    kinematics = YamKinematics()
+    lower, upper = kinematics.lower, kinematics.upper
+    # Only a reach over the shoulder takes this target: with no answer refused, the search does not turn there
+    behind_only = kinematics.fk(np.array([-1.63, 0.66, 1.9, -1.33, -1.51, 1.39]))
+    assert run_to_end(kinematics.ik_steps(behind_only, RAISED, lower, upper)) is None
+    # The arm takes this target in front and over the shoulder: an obstacle that refuses the front sends it over
+    both = kinematics.fk(np.array([-2.42, 0.68, 2.12, 0.17, -1.07, 1.89]))
+    azimuth = np.arctan2(both.translation[1], both.translation[0])
+
+    def in_front(q: np.ndarray) -> bool:
+        return abs((q[0] - azimuth + np.pi) % (2 * np.pi) - np.pi) < np.pi / 2
+
+    front = run_to_end(kinematics.ik_steps(both, RAISED, lower, upper))
+    assert front is not None and in_front(front)
+    over = run_to_end(kinematics.ik_steps(both, RAISED, lower, upper, accept=lambda q: not in_front(q)))
+    assert over is not None and not in_front(over)
 
 
 def test_ik_accepts_a_target_past_full_stretch_inside_the_tolerance_from_every_nearly_equal_start():
