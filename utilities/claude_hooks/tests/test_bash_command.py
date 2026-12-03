@@ -73,6 +73,38 @@ def test_a_here_string_opens_no_heredoc(opener):
 
 
 @pytest.mark.parametrize(
+    'text',
+    [
+        '"Use <<EOF for input"',
+        "'Use <<EOF for input'",
+        "$'it\\'s <<EOF here'",
+        '$((1 << 2))',
+        '# <<EOF',
+        "# don't\necho 'Use <<EOF for input'",
+    ],
+    ids=['double-quote', 'single-quote', 'ansi-c-quote', 'arithmetic', 'comment', 'apostrophe-in-comment'],
+)
+def test_a_heredoc_opener_that_the_shell_reads_as_text_drops_no_line(text):
+    cmd = f"printf '%s' {text} > body.md\ngh pr create --body-file body.md"
+    assert bash_command.strip_heredoc_bodies(cmd, bash_command.ANY_HEREDOC) == cmd
+
+
+def test_a_heredoc_in_a_command_substitution_in_double_quotes_has_its_body_dropped():
+    cmd = "git commit -m \"$(cat <<'EOF'\nWe don't git push origin main\nEOF\n)\"\ngit status"
+    assert bash_command.strip_heredoc_bodies(cmd) == 'git commit -m "$(cat <<\'EOF\'\n)"\ngit status'
+
+
+def test_a_heredoc_body_starts_after_the_line_that_a_backslash_continues():
+    cmd = "cat <<'EOF' \\\n> body.md\ngit push origin main\nEOF\ngit status"
+    assert bash_command.strip_heredoc_bodies(cmd) == "cat <<'EOF' \\\n> body.md\ngit status"
+
+
+def test_no_line_after_a_heredoc_delimiter_that_the_parse_cannot_read_is_dropped():
+    cmd = "cat <<\\EOF\n<<'X'\nEOF\ngit push origin main\nX"
+    assert bash_command.strip_heredoc_bodies(cmd) == cmd
+
+
+@pytest.mark.parametrize(
     'words, other',
     [
         (['pr', 'create', '--fill'], ['--fill']),

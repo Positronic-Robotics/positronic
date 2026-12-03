@@ -13,7 +13,7 @@ import os
 import re
 import shlex
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum, StrEnum, auto
 
 # Sentinel for a command-substitution word (`` `…` ``): its runtime value is unknown, so it
 # poisons whatever it appears in — a cd's target, a push's refspec.
@@ -54,6 +54,83 @@ def expand_home(path: str) -> str:
     return os.path.expanduser(path) if path.startswith('~') else path
 
 
+class Context(Enum):
+    """A place in a command where the shell reads quotes, substitutions and heredoc openers by its own rules."""
+
+    CODE = auto()
+    SUBSHELL = auto()  # `$(…)`, `(…)`, `<(…)`
+    BACKTICK = auto()
+    ARITHMETIC = auto()  # `$((…))`, `((…))`
+    DOUBLE_QUOTE = auto()
+    SINGLE_QUOTE = auto()
+    ANSI_C_QUOTE = auto()  # `$'…'`
+
+
+# The shell reads a heredoc opener and a comment only in these contexts.
+CODE_CONTEXTS = frozenset({Context.CODE, Context.SUBSHELL, Context.BACKTICK})
+# A backslash escapes the character after it. A backslash at the end of a line joins the next line to it.
+ESCAPE_TOKEN = r'\\.?'
+CODE_TOKENS = re.compile(ESCAPE_TOKEN + r"""|\$\(\(|\(\(|\$\(|\$'|<<<|<<|[()'"`]|(?<![^\s;&|()<>])#""")
+CONTEXT_TOKENS = {
+    **dict.fromkeys(CODE_CONTEXTS, CODE_TOKENS),
+    Context.ARITHMETIC: re.compile(ESCAPE_TOKEN + r"""|\$\(\(|\$\(|\$'|[()'"`]"""),
+    Context.DOUBLE_QUOTE: re.compile(ESCAPE_TOKEN + r'|\$\(\(|\$\(|["`]'),
+    Context.SINGLE_QUOTE: re.compile("'"),
+    Context.ANSI_C_QUOTE: re.compile(ESCAPE_TOKEN + "|'"),
+}
+CLOSING_TOKENS = {
+    Context.SUBSHELL: ')',
+    Context.BACKTICK: '`',
+    Context.ARITHMETIC: ')',
+    Context.DOUBLE_QUOTE: '"',
+    Context.SINGLE_QUOTE: "'",
+    Context.ANSI_C_QUOTE: "'",
+}
+OPENED_CONTEXTS = {
+    '$((': [Context.ARITHMETIC, Context.ARITHMETIC],
+    '((': [Context.ARITHMETIC, Context.ARITHMETIC],
+    '$(': [Context.SUBSHELL],
+    '(': [Context.SUBSHELL],
+    '`': [Context.BACKTICK],
+    '"': [Context.DOUBLE_QUOTE],
+    "'": [Context.SINGLE_QUOTE],
+    "$'": [Context.ANSI_C_QUOTE],
+}
+
+
+@dataclass
+class LineScan:
+    """The heredoc openers that the shell reads on one line, in order, and whether their bodies start after it."""
+
+    openers: list[re.Match[str]]
+    unreadable_opener: bool  # a `<<` that `ANY_HEREDOC` does not read
+    ends_command_line: bool  # the newline after the line is not quoted or escaped, so the pending bodies start
+
+
+def _scan_line(line: str, contexts: list[Context]) -> LineScan:
+    """The scan of `line` from the open `contexts`, innermost last. It updates `contexts` to the end of the line."""
+    openers: list[re.Match[str]] = []
+    pos = 0
+    while token := CONTEXT_TOKENS[contexts[-1]].search(line, pos):
+        text, pos = token.group(), token.end()
+        if text == '\\':
+            return LineScan(openers, unreadable_opener=False, ends_command_line=False)
+        if text == '#':
+            break
+        if text == '<<':
+            if (opener := ANY_HEREDOC.match(line, token.start())) is None:
+                return LineScan(openers, unreadable_opener=True, ends_command_line=False)
+            openers.append(opener)
+            pos = opener.end()
+        elif text == CLOSING_TOKENS.get(contexts[-1]):
+            contexts.pop()
+        elif text == '(' and contexts[-1] is Context.ARITHMETIC:
+            contexts.append(Context.ARITHMETIC)
+        else:
+            contexts.extend(OPENED_CONTEXTS.get(text, []))
+    return LineScan(openers, unreadable_opener=False, ends_command_line=contexts[-1] in CODE_CONTEXTS)
+
+
 def _heredoc_end(lines: list[str], start: int, dash: bool, delim: str) -> int:
     """The index of the line after the terminator of the heredoc body that starts at line `start`."""
     for i in range(start, len(lines)):
@@ -74,15 +151,31 @@ def strip_heredoc_bodies(cmd: str, opener: re.Pattern[str] = QUOTED_HEREDOC) -> 
     suppresses every expansion: the text reaches the command literally and cannot execute, so a
     backtick in such a body is prose rather than a substitution. An unquoted `<<EOF` body DOES
     expand `$(…)`, so `QUOTED_HEREDOC` leaves it in place, and it keeps failing closed.
+
+    Only a `<<` that the shell reads as an opener opens a body: one in quotes, in a comment or in
+    arithmetic is text. After a `<<` that `ANY_HEREDOC` cannot read, the end of its body is
+    unknown, so nothing after it is dropped.
     """
     lines = cmd.split('\n')
     kept: list[str] = []
+    contexts = [Context.CODE]
+    pending: list[re.Match[str]] = []
     i = 0
     while i < len(lines):
+        scan = _scan_line(lines[i], contexts)
         kept.append(lines[i])
         i += 1
-        for dash, _quote, delim in opener.findall(kept[-1]):
-            i = _heredoc_end(lines, i, bool(dash), delim)
+        if scan.unreadable_opener:
+            return '\n'.join(kept + lines[i:])
+        pending += scan.openers
+        if not scan.ends_command_line:
+            continue
+        for heredoc in pending:
+            end = _heredoc_end(lines, i, bool(heredoc.group(1)), heredoc.group(3))
+            if not opener.match(heredoc.string, heredoc.start()):
+                kept += lines[i:end]
+            i = end
+        pending = []
     return '\n'.join(kept)
 
 

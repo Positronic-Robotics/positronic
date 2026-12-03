@@ -316,6 +316,10 @@ def test_a_here_string_does_not_hide_the_lines_after_it(git):
     assert verdict(git, "cat <<< 'EOF'\ngit push origin main\nEOF") is not None
 
 
+def test_a_heredoc_opener_in_quotes_does_not_hide_the_lines_after_it(git):
+    assert verdict(git, 'echo "Use <<\'EOF\' for input"\ngit push origin main') is not None
+
+
 def test_commands_after_a_heredoc_are_still_analyzed(git):
     """Stripping the body must not swallow what follows the terminator."""
     cmd = "cd /w/positronic && git commit -F- -- x.py <<'EOF'\nmessage\nEOF\ngit push origin main"
