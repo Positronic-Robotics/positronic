@@ -54,6 +54,14 @@ def test_overlap_is_a_touch_of_two_capsules():
     assert not overlap(rod, np.zeros((0, 7)))
 
 
+@pytest.mark.parametrize('scale', [1.0, 1e-3, 1e-6], ids=['1 m', '1 mm', '1 um'])
+def test_a_capsule_lies_inside_itself(scale):
+    rng = np.random.default_rng(1)
+    for _ in range(200):
+        own = capsule(*(scale * rng.uniform(-1.0, 1.0, (2, 3))))
+        assert lies_inside(own, own), own
+
+
 def test_a_capsule_lies_inside_a_capsule_that_holds_both_its_ends():
     rod = capsule([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], radius=0.1)
     assert lies_inside(capsule([0.2, 0.0, 0.0], [0.8, 0.04, 0.0]), rod)
