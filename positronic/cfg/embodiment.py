@@ -7,6 +7,7 @@ import positronic.cfg.hardware.gripper
 import positronic.cfg.hardware.roboarm
 from positronic import keys
 from positronic.dataset.serializers import Serializers
+from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, YAM_BASE_IN_EARLIER_BASE, EEFrame, ee_frames_entry
 from positronic.eval import ROBOT_STATIC_META, Command, Embodiment, Observation
 from positronic.eval import keys as eval_keys
@@ -38,7 +39,7 @@ def droid(robot_arm, gripper, cameras):
         observations=observations,
         commands=commands,
         prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: gripper.sync_move},
-        static_meta=dict(ROBOT_STATIC_META),
+        static_meta={**ROBOT_STATIC_META, roboarm_keys.ROBOT: 'droid'},
         meta_source=robot_arm.robot_meta,
         ready_handlers={
             eval_keys.ARM: robot_arm.ready,
