@@ -4536,6 +4536,27 @@ def test_a_blocking_move_is_timed_once_until_its_first_command_reaches_the_chain
     assert span.end_ns >= sent[0]
 
 
+def test_a_blocking_move_that_brakes_a_capped_stream_is_timed_until_its_first_brake_command(
+    world, tmp_path, monkeypatch
+):
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = geom.Transform3D(start.translation + np.array([0.0, 0.40, -0.10]), start.rotation)
+        _stream_poses(rig, [there] * 40)  # the stream runs up to its speed
+        written_ns = _time_chain_writes(rig, monkeypatch)
+        with telemetry.bind(tmp_path, 'arm', 'run'):
+            answer = _sync_caller(world, rig)(command.JointPosition(RAISED))
+            _until_answered(rig, answer)
+            answer.result()
+        [span] = _command_spans(tmp_path)
+        sent = [w for w in written_ns if w >= span.start_ns]
+        assert sent[0] <= span.end_ns < sent[1], 'the span did not end at the first command of the brake'
+    finally:
+        rig.loop.close()
+
+
 def test_a_blocking_move_stopped_before_its_first_command_is_not_timed(world, rig, tmp_path, monkeypatch):
     rig.rest()
     to_joints = yam._Arm.to_joints
