@@ -3,19 +3,22 @@ name: LIBERO env-server e2e
 # Heavy, GPU-free lane: the env server builds LIBERO's own 3.10 interpreter (via `uv run --no-project`) and runs
 # two on-box checks with software rendering (`MUJOCO_GL=osmesa`, no GPU/display) — a recorded demo replayed over
 # the socket, then `validate.py`'s command-transform + gripper checks against robosuite's own control path.
-# Path-filtered to simulator changes so it never slows unrelated PRs. The replay self-skips until its `.npz`
-# fixture is committed (generate once on a LIBERO box with `make_fixture.py`).
+# Path-filtered to simulator changes and to `docker/Makefile`, which names the openpi commit whose LIBERO eval pins
+# the engine, so it never slows unrelated PRs. The replay self-skips until its `.npz` fixture is committed (generate
+# once on a LIBERO box with `make_fixture.py`).
 
 on:
   push:
     branches: [main]
     paths:
       - 'positronic/simulator/**'
+      - 'docker/Makefile'
       - '.github/workflows/libero-e2e.yaml'
   pull_request:
     branches: [main]
     paths:
       - 'positronic/simulator/**'
+      - 'docker/Makefile'
       - '.github/workflows/libero-e2e.yaml'
 
 jobs:
