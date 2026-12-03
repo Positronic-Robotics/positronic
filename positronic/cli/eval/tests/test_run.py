@@ -294,9 +294,18 @@ def test_a_local_run_stamps_its_charge_on_every_task(run_command, monkeypatch, s
     assert [task.inference_charge for task in seen] == [charged, charged]
 
 
-@pytest.mark.parametrize('states, factor', [({}, None), ({'max_real_time_factor': 0.5}, 0.5)])
-def test_a_local_run_stamps_its_cap_on_the_clock_rate_on_every_task(run_command, monkeypatch, states, factor):
-    made = [Task(instruction='t', timeout_sec=1.0) for _ in range(2)]
+@pytest.mark.parametrize(
+    'own, states, factor',
+    [
+        (None, {}, None),
+        (None, {'max_real_time_factor': 0.5}, 0.5),
+        (2.0, {}, 2.0),
+        (2.0, {'max_real_time_factor': 0.5}, 0.5),
+    ],
+    ids=['no-cap', 'run-cap', 'task-cap-kept-without-the-flag', 'run-cap-replaces-the-task-cap'],
+)
+def test_a_local_run_caps_each_task_by_the_flag_or_else_by_its_own_cap(run_command, monkeypatch, own, states, factor):
+    made = [Task(instruction='t', timeout_sec=1.0, max_real_time_factor=own) for _ in range(2)]
     seen: list[Task] = []
 
     def capture(policy, evals, output_dir, timing, dataset_factory, packages):

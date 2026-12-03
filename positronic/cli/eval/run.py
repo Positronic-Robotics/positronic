@@ -336,8 +336,11 @@ def _print_score(scoring: Scoring, episodes: list[Path]) -> None:
 def _with_clock_settings(
     tasks: Callable[[], Iterable[Task]], charge: InferenceCharge, max_real_time_factor: float | None
 ) -> Iterator[Task]:
-    """Every task the source makes, stamped with the run's inference charge and its cap on the clock's rate."""
-    return (replace(task, inference_charge=charge, max_real_time_factor=max_real_time_factor) for task in tasks())
+    """Every task the source makes, stamped with the run's inference charge, and with the run's cap on the clock's
+    rate where the run states one."""
+    for task in tasks():
+        cap = task.max_real_time_factor if max_real_time_factor is None else max_real_time_factor
+        yield replace(task, inference_charge=charge, max_real_time_factor=cap)
 
 
 def _sample(count: int | None, percent: int | None, seed: int | None) -> Sample | None:
@@ -410,7 +413,7 @@ def run(
     simulated eval; reduce them with ``positronic eval timing-report``. ``inference_charge`` is what each model call
     costs a simulated trial on its clock: ``wall`` (the call's wall time), ``server`` (the compute time its server
     reports) or ``none`` (the world holds still). ``max_real_time_factor`` caps the simulated seconds that a trial
-    advances per wall second; with no value a sim runs as fast as the machine allows.
+    advances per wall second, in place of each task's own cap; with no value each task keeps its own cap.
 
     A run sent to the platform returns the platform's answer, so a caller holding this function has
     the id without parsing what was printed. A local run's result is the dataset it wrote.
