@@ -41,9 +41,10 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 from .. import RobotStatus, Setpoint, State, command
 from .. import keys as roboarm_keys
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
+from .arm_to_arm import Claim
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from .grasp import Grasp, GraspTuning, capped_target
-from .guard import YamGuard
+from .guard import ArmToArmGuard, SharedSpace, YamGuard, yam_box
 from .kinematics import YamKinematics
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
 
@@ -380,6 +381,7 @@ class _Arm(DriverRun[command.CommandType]):
         take_gripper_force_cap: Callable[[], float | None],
         grasp_tuning: GraspTuning | None,
         guard: YamGuard | None,
+        arm_to_arm: ArmToArmGuard | None,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_CONTROL_HZ)
         self.vendor = vendor
@@ -406,6 +408,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._grasp_tuning = grasp_tuning
         self._reported_force_cap_n: float | None = None  # the gripper force cap in the last arm meta
         self._guard = guard
+        self._arm_to_arm = arm_to_arm
 
     @functools.cached_property
     @_chain_call()
@@ -484,28 +487,35 @@ class _Arm(DriverRun[command.CommandType]):
                 self._publish_failure_logged = True
                 logger.exception('Publishing the arm state failed during shutdown; the park goes on without it')
 
-    def _send(self, joints: np.ndarray, open_width: float) -> None:
+    def _send(self, joints: np.ndarray, open_width: float, goal: np.ndarray) -> None:
         # The control thread of the chain can take a command at once, so the newest cap goes in force first. The park on
         # shutdown keeps the cap in force.
         if not self._shutting_down:
             self._force_cap_n = self._take_gripper_force_cap()
-        if self._guard is not None and self._setpoint is not None:
+        if self._guard is not None:
             read = self.observations()[_JOINT_POS]
-            # The park presses joints 2 and 3 past the range onto their stops once the guard passes the move inside
-            inside = np.clip(joints, *self._joint_range)
-            guarded = self._guard.step(np.clip(self._setpoint.q, *self._joint_range), read, inside, 1 / _CONTROL_HZ)
-            joints = joints if np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD) else guarded
+            sent = None if self._setpoint is None else self._setpoint.q
+            if sent is not None:
+                # The park presses joints 2 and 3 past the range onto their stops once the guard passes the move inside
+                inside = np.clip(joints, *self._joint_range)
+                guarded = self._guard.step(np.clip(sent, *self._joint_range), read, inside, 1 / _CONTROL_HZ)
+                joints = joints if np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD) else guarded
+            if self._arm_to_arm is not None:
+                joints = self._arm_to_arm.admit(read if sent is None else sent, read, joints, goal)
         with _chain_call():
             self.vendor.command_joint_pos(np.append(joints, open_width))
         self._setpoint = Setpoint(np.array(joints, dtype=np.float64), aperture.flip_grip(open_width))
         self._sent_at = self.clock.now()
 
-    def command_target(self, joints: np.ndarray, grip: float, receipt: CommandReceipt | None = None) -> None:
+    def command_target(
+        self, joints: np.ndarray, grip: float, receipt: CommandReceipt | None = None, goal: np.ndarray | None = None
+    ) -> None:
         """Command the joints and the grip; the vendor takes the grip as open width.
 
-        ``receipt`` is of the command that the joints serve; it is applied once the chain takes them.
+        ``receipt`` is of the command that the joints serve; it is applied once the chain takes them. ``goal`` is
+        where the arm moves on to after ``joints``, or ``joints`` where it is None.
         """
-        self._send(joints, aperture.flip_grip(grip))
+        self._send(joints, aperture.flip_grip(grip), joints if goal is None else goal)
         if receipt is not None:
             receipt.applied()
 
@@ -522,12 +532,12 @@ class _Arm(DriverRun[command.CommandType]):
         if farthest <= max_step:
             self.command_target(target, grip, receipt)
         else:
-            self.command_target(sent + step * (max_step / farthest), grip, receipt)
+            self.command_target(sent + step * (max_step / farthest), grip, receipt, goal=target)
 
     def hold_where_it_stopped(self) -> tuple[np.ndarray, float]:
         """Hold the measured position, publish it, and return it as the target."""
         obs = self.observations()
-        self._send(obs[_JOINT_POS], obs[_GRIPPER_POS][0])
+        self._send(obs[_JOINT_POS], obs[_GRIPPER_POS][0], obs[_JOINT_POS])
         self.publish(obs)
         return np.asarray(obs[_JOINT_POS], dtype=np.float64), self.read_grip(obs)
 
@@ -569,7 +579,8 @@ class _Arm(DriverRun[command.CommandType]):
         if self._guard is None:
             return target
         start = q if self._setpoint is None else self._setpoint.q
-        return self._guard.clip(start, target)
+        others = [] if self._arm_to_arm is None else self._arm_to_arm.take_other_claim()
+        return self._guard.clip(start, target, others)
 
     def streamed_target(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
         """The joint target of a streamed command, guarded; reject one that is not a finite joint position."""
@@ -602,7 +613,7 @@ class _Arm(DriverRun[command.CommandType]):
         receipt: CommandReceipt | None,
     ) -> None:
         fraction = min(fraction, 1.0)
-        self.command_target((1 - fraction) * start + fraction * target, grip, receipt)
+        self.command_target((1 - fraction) * start + fraction * target, grip, receipt, goal=target)
         self.publish(obs, RobotStatus.BUSY)
 
     def _come_to_rest(
@@ -775,6 +786,8 @@ class _Arm(DriverRun[command.CommandType]):
         try:
             joints, grip, failure = yield from self.park(self.read_grip(self.observations()), interrupt_on_stop=False)
             if failure is None:
+                if self._arm_to_arm is not None:
+                    self._arm_to_arm.finish()
                 return
             hold_target = joints, grip
         # rules-allow: swallowed-error — a failure before a verified park keeps the torque on, unless the loop stopped
@@ -801,6 +814,28 @@ class _Arm(DriverRun[command.CommandType]):
                 logger.exception('Could not hold the arm; shutdown remains blocked')
             yield self.limiter.wait()
 
+    def _reserved(
+        self, q: np.ndarray, asked: np.ndarray, target: np.ndarray
+    ) -> Generator[pimm.Command, None, np.ndarray]:
+        """The guarded target of a blocking move, first ``target``. With a shared space, hold still until the claim of
+        the arm holds the move to it: the guard cuts a target where the claim of the other arm stops the move."""
+        if self._arm_to_arm is None:
+            return target
+        started, timeout_s = self.clock.now(), self._arm_to_arm.shared.grant_timeout_s
+        while not self.should_stop.value:
+            obs = self.observations()
+            sent = q if self._setpoint is None else self._setpoint.q
+            self._arm_to_arm.claim_move(sent, obs[_JOINT_POS], target)
+            if self._arm_to_arm.holds_move(sent, target):
+                return target
+            if self.clock.now() - started > timeout_s:
+                raise TimeoutError(f'the other arm granted no claim of the move to {target} in {timeout_s:g}s')
+            if self._setpoint is not None:
+                self.command_target(self._setpoint.q, self.read_grip(obs), goal=target)
+            yield self.limiter.wait()
+            target = self._guarded(q, asked)
+        return target
+
     def sync_move(
         self,
         call: pimm.calls.Call[command.CommandType, MoveStatus],
@@ -817,6 +852,7 @@ class _Arm(DriverRun[command.CommandType]):
         try:
             asked = self.finite_target(call.request, q)
             target = self._guarded(q, asked)
+            target = yield from self._reserved(q, asked, target)
             reference = yield from self._settle_onto(
                 target, _OPEN_GRIP, self.move_tuning, interrupt_on_stop=True, within_joint_limits=True, receipt=receipt
             )
@@ -943,6 +979,7 @@ class Robot(pimm.ControlSystem):
         grasp_tuning: GraspTuning | None = None,
         gripper_force_cap_n: float | None = None,
         box: 'sk.Box | None' = None,
+        shared_space: SharedSpace | None = None,
         connect: Callable = _connect,
     ) -> None:
         """
@@ -968,6 +1005,8 @@ class Robot(pimm.ControlSystem):
         :param box: The sides of the work space in the world frame. The guard keeps each command inside them, and the
             links clear of each other. None runs no guard. A box needs ``shared_kinematics``; ``guard.yam_box`` sets
             the YAM clearances.
+        :param shared_space: How the arm shares its work space with one other arm, which ``claim`` and
+            ``other_claim`` connect to. None runs no arm-to-arm guard. It needs ``shared_kinematics``, as a box does.
         :param connect: ``(channel, sim, compensation) -> i2rt Robot`` factory; the fake-mode smoke
             injects ``_FakeYam``.
         """
@@ -991,7 +1030,9 @@ class Robot(pimm.ControlSystem):
         self._sim = sim
         self._compensation = compensation
         self._connect = connect
-        self._guard = None if box is None else YamGuard(box, self._base_pose)
+        self._shared_space = shared_space
+        guarded = box is not None or shared_space is not None
+        self._guard = YamGuard(box or yam_box([]), self._base_pose) if guarded else None
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
@@ -1004,6 +1045,9 @@ class Robot(pimm.ControlSystem):
         self.setpoint = pimm.ControlSystemEmitter[Setpoint](self)
         self.robot_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
+        # The claim of this arm to the other arm of ``shared_space``, and the claim of that arm
+        self.claim = pimm.ControlSystemEmitter[Claim](self)
+        self.other_claim = pimm.ControlSystemReceiver[Claim](self)
         # Answers once the arm is at the start pose, and opens a lost chain first. After a miss, each call moves the
         # arm to that pose again and fails until it arrives.
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
@@ -1065,6 +1109,12 @@ class Robot(pimm.ControlSystem):
                 return
             asked = yield from self._hold(error, should_stop, clock)
 
+    def _arm_to_arm(self, clock: pimm.Clock) -> ArmToArmGuard | None:
+        """The arm-to-arm guard of a run of the chain; each run counts from a later time."""
+        if self._shared_space is None or self._guard is None:
+            return None
+        return ArmToArmGuard(self._guard, self._shared_space, clock.now_ns(), self.claim, self.other_claim, clock)
+
     def _drive_chain(
         self,
         kinematics: YamKinematics,
@@ -1111,6 +1161,7 @@ class Robot(pimm.ControlSystem):
                 self._take_gripper_force_cap,
                 self._grasp_tuning,
                 self._guard,
+                self._arm_to_arm(clock),
             )
             # rules-allow: swallowed-error — a chain fault comes back, and any other is raised again, after the shutdown
             try:
