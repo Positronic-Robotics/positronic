@@ -24,18 +24,25 @@ def _sampled_distance(first: np.ndarray, second: np.ndarray) -> float:
     return float(np.min(np.linalg.norm(p[:, None, :] - q[None, :, :], axis=2)))
 
 
-def test_two_capsules_overlap_where_their_radii_reach_over_the_least_distance_of_their_segments():
+@pytest.mark.parametrize('scale', [1.0, 1e-3, 1e-4], ids=['1 m', '1 mm', '0.1 mm'])
+def test_two_capsules_overlap_where_their_radii_reach_over_the_least_distance_of_their_segments(scale):
     rng = np.random.default_rng(0)
-    rows = rng.uniform(-1.0, 1.0, (300, 12))
+    rows = scale * rng.uniform(-1.0, 1.0, (300, 12))
     rows[::7, 3:6] = rows[::7, :3]  # a point
     rows[::11, 9:12] = rows[::11, 6:9]
     rows[::13, 9:12] = rows[::13, 6:9] + 2.0 * (rows[::13, 3:6] - rows[::13, :3])  # parallel
     for row in rows:
-        sampled = _sampled_distance(row[:6], row[6:])  # at most 0.02 above the least distance
-        assert overlap(capsule(row[:3], row[3:6], sampled / 2), capsule(row[6:9], row[9:12], sampled / 2 + 1e-9))
-        if sampled > 0.05:
-            reach = sampled / 2 - 0.025
-            assert not overlap(capsule(row[:3], row[3:6], reach), capsule(row[6:9], row[9:12], reach))
+        sampled = _sampled_distance(row[:6], row[6:])  # at most 0.02 * scale above the least distance
+        touch = sampled / 2 + 1e-9 * scale
+        assert overlap(capsule(row[:3], row[3:6], sampled / 2), capsule(row[6:9], row[9:12], touch)), row
+        if sampled > 0.05 * scale:
+            reach = sampled / 2 - 0.025 * scale
+            assert not overlap(capsule(row[:3], row[3:6], reach), capsule(row[6:9], row[9:12], reach)), row
+
+
+def test_two_short_capsules_that_cross_overlap():
+    short = capsule([0.0, 0.0, 0.0], [0.0005, 0.0, 0.0], 0.0001)
+    assert overlap(short, capsule([0.00025, -0.00025, 0.0], [0.00025, 0.00025, 0.0], 0.0001))
 
 
 def test_overlap_is_a_touch_of_two_capsules():

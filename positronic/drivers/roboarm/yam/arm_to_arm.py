@@ -64,20 +64,39 @@ class Claim:
     final: bool = False  # the arm does not move again in this run
 
 
+def _row_dot(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    return np.einsum('ij,ij->i', u, v)
+
+
+def _segment_point_distances(points: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """The distance of each point to the segment ``a b`` in the same row."""
+    d = b - a
+    dd = _row_dot(d, d)
+    t = np.clip(np.where(dd > 0.0, _row_dot(points - a, d) / np.where(dd > 0.0, dd, 1.0), 0.0), 0.0, 1.0)
+    return np.linalg.norm(points - a - t[:, None] * d, axis=1)
+
+
 def _segment_distances(p0: np.ndarray, p1: np.ndarray, q0: np.ndarray, q1: np.ndarray) -> np.ndarray:
-    """The least distance between each segment ``p0 p1`` and the segment ``q0 q1`` in the same row."""
+    """The least distance between each segment ``p0 p1`` and the segment ``q0 q1`` in the same row.
+
+    It is where the two lines pass closest inside both segments, or at an end of one segment. It uses no fixed
+    tolerance, so it holds for short segments too."""
     d0, d1, r = p1 - p0, q1 - q0, p0 - q0
-    a, e = np.einsum('ij,ij->i', d0, d0), np.einsum('ij,ij->i', d1, d1)
-    b, c, f = np.einsum('ij,ij->i', d0, d1), np.einsum('ij,ij->i', d0, r), np.einsum('ij,ij->i', d1, r)
-    a_safe, e_safe = np.maximum(a, _EPS), np.maximum(e, _EPS)
+    a, e, b = _row_dot(d0, d0), _row_dot(d1, d1), _row_dot(d0, d1)
+    c, f = _row_dot(d0, r), _row_dot(d1, r)
     denom = a * e - b * b
-    s = np.where(denom > _EPS, np.clip((b * f - c * e) / np.maximum(denom, _EPS), 0.0, 1.0), 0.0)
-    t = (b * s + f) / e_safe
-    s = np.where(t < 0.0, np.clip(-c / a_safe, 0.0, 1.0), np.where(t > 1.0, np.clip((b - c) / a_safe, 0.0, 1.0), s))
-    t = np.clip(t, 0.0, 1.0)
-    s, t = np.where(a > _EPS, s, 0.0), np.where(e > _EPS, t, 0.0)
-    s = np.where((e <= _EPS) & (a > _EPS), np.clip(-c / a_safe, 0.0, 1.0), s)
-    return np.linalg.norm(p0 + d0 * s[:, None] - q0 - d1 * t[:, None], axis=1)
+    skew = denom > 0.0
+    safe = np.where(skew, denom, 1.0)
+    s = np.clip(np.where(skew, (b * f - c * e) / safe, 0.0), 0.0, 1.0)
+    t = np.clip(np.where(skew, (a * f - b * c) / safe, 0.0), 0.0, 1.0)
+    inside = np.linalg.norm(r + d0 * s[:, None] - d1 * t[:, None], axis=1)
+    ends = (
+        _segment_point_distances(p0, q0, q1),
+        _segment_point_distances(p1, q0, q1),
+        _segment_point_distances(q0, p0, p1),
+        _segment_point_distances(q1, p0, p1),
+    )
+    return np.minimum(inside, np.min(ends, axis=0))
 
 
 def touching(first: np.ndarray, second: np.ndarray) -> np.ndarray:
