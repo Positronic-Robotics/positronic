@@ -350,7 +350,8 @@ class _Follow:
     out_of_reach: bool = False  # whether `YamKinematics.reach` last found the followed target out of reach
     still: tuple[geom.Transform3D, float] | None = None  # the arm-base target the stream stays near, and since when
     commanded_at: float = -np.inf  # when the stream last sent a command
-    stepped: np.ndarray = field(default_factory=lambda: np.zeros(6))  # the last joint step that the follow took
+    # The last joint step that the follow took, and the move of the target in that tick
+    stepped: tuple[np.ndarray, np.ndarray] = field(default_factory=lambda: (np.zeros(6), np.zeros(3)))
     turn: _Turn | None = None
     failed: tuple[np.ndarray, geom.Transform3D] | None = None  # the goal and the arm-base target of a turn that stalled
     # The search of the postures that runs, and the arm-base target it searches for: the followed target, or the goal of
@@ -898,7 +899,8 @@ class _Arm(DriverRun[command.CommandType]):
         self, goal: np.ndarray | geom.Transform3D, grip: float, receipt: CommandReceipt | None = None
     ) -> None:
         """Command the grip, and the joints toward ``goal``: joints, or a world pose followed from the joints sent.
-        ``receipt`` is of the command that asked for ``goal``."""
+        ``receipt`` is of the command that asked for ``goal``, or None in a tick with no new command. A turn to another
+        posture moves only while commands come: it holds after ``StreamTuning.turn_after_s`` with no command."""
         sent = self._sent_joints
         if sent is None:
             raise RuntimeError('the chain has received no joints to step from')
@@ -947,20 +949,22 @@ class _Arm(DriverRun[command.CommandType]):
         # Near the nearest pose to a target out of reach, the steps turn the joints and bring the tool almost no
         # nearer, so the arm would keep moving after the target stops, and at full stretch a step can undo the last
         # one. Such a step is not taken once the target has stayed within the noise of a sensor for ``_STILL_S``, or
-        # where it turns the joints back against the last step taken. A target that moves on takes the arm along.
+        # where it turns the joints back against the last step taken while the target moves on the same way.
         now = self.clock.now()
         still = follow.still
         if still is None or not self._near(still[0], target, self._STILL_M, self._STILL_RAD):
             follow.still = still = (target, now)
         step = joints - sent
+        moved = np.zeros(3) if follow.target is None else target.translation - follow.target.translation
+        undoes = float(step @ follow.stepped[0]) < 0.0 and float(moved @ follow.stepped[1]) > 0.0
         if (
             follow.out_of_reach
             and self._kin.progress_per_rad(target, sent, joints) < self._MIN_PROGRESS_M_PER_RAD
-            and (now - still[1] >= self._STILL_S or float(step @ follow.stepped) < 0.0)
+            and (now - still[1] >= self._STILL_S or undoes)
         ):
             joints = sent
         elif np.any(step != 0.0):
-            follow.stepped = step
+            follow.stepped = (step, moved)
         return self._checked_reach(follow, goal, target, sent, joints)
 
     def _checked_reach(
