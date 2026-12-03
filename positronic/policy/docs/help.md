@@ -80,7 +80,9 @@ does these things in this order:
 1. It gives the answer press of each helper to `take_answer`.
 2. When only drivers drive and a helper drove the last step, it calls `hand_back`.
 3. When only drivers drive, it gives the request of each of those drivers to `take_request`.
-4. While a request waits and only drivers drive, the rig holds.
+4. While a request waits and only drivers drive, the rig holds. The selector does not call a driver that pauses (see
+   [`needs.md`](needs.md)) on that step. It calls the driver on the step that hands back, or on the step after the
+   answer.
 
 A hold gives the rig no commands, so each channel keeps its last target. The selector does not send the last commands
 again. A helper still drives a step when it sends commands, also while a request waits. A helper end ends the run at

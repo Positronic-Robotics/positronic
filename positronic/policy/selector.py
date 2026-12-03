@@ -124,7 +124,7 @@ class Selector(Policy):
     the commands of each other source as its shadow (see ``control``). A source gets the names of the other helpers as
     its helpers. The loop calls a source that states ``pause_while_not_driving`` only on a step where it has a share of
     the rig's commands (see ``docs/needs.md``). A driver asks a helper for help with a ``Help`` in its commands. While
-    the request waits and only drivers drive, the rig gets no commands.
+    the request waits and only drivers drive, the rig gets no commands, and the loop does not call a driver that pauses.
     """
 
     TYPE = 'selector'
@@ -239,13 +239,15 @@ class Selector(Policy):
         helpers = [name for name in turn.pressed if self._sources[name].role is Role.HELPER]
         results = [requests.take_answer(name, turn.pressed[name]) for name in helpers]
         results.append(requests.hand_back() if driving and helped else None)
-        starts = [requests.take_request(name, turn.asked[name]) for name in driving]
+        called = [name for name in driving if name in turn.asked]
+        starts = [requests.take_request(name, turn.asked[name]) for name in called]
         started = next((start for start in starts if start is not None), None)
         # One request waits at a time, so not more than one result ends it.
         result = next((result for result in results if result is not None), None)
         values = {control.CONTROL_HELP_ANSWER: result, control.CONTROL_HELP: started}
         recorded = {key: value.model_dump_json() for key, value in values.items() if value is not None}
-        return bool(driving) and requests.waiting is not None, recorded
+        # A driver that pauses gets no call while the rig holds, so it has no commands until its next call.
+        return bool(driving) and (requests.waiting is not None or len(called) < len(driving)), recorded
 
     @staticmethod
     def _take_help_fields(
@@ -265,9 +267,11 @@ class Selector(Policy):
         paused: set[str],
         ended: dict[str, PolicyEnd],
         obs: Obs,
+        holding: bool,
     ) -> _Turn | tuple[str, PolicyEnd]:
-        """Call the sources on ``obs`` and pick. Call a source that pauses only when the choice gives it a share. Return
-        the turn, or the name and the end of a helper that ends."""
+        """Call the sources on ``obs`` and pick. Call a source that pauses only when the choice gives it a share, and
+        not when ``holding`` tells that the rig holds while only drivers drive. Return the turn, or the name and the end
+        of a helper that ends."""
         steps: dict[str, Step] = {}
         asked: dict[str, Help | None] = {}
         pressed: dict[str, AnswerPress | None] = {}
@@ -277,6 +281,8 @@ class Selector(Policy):
         self._take_help_fields(steps, asked, pressed)
         picked = self._pick(steps) if len(ended) < len(order) else next(iter(ended))
         choice, uses = self._after_ends(picked, ended)
+        if holding and all(self._sources[name].role is Role.DRIVER for name in uses):
+            return _Turn(steps, asked, pressed, choice, uses)
         if waking := [name for name in order if name in uses and name in paused and name not in ended]:
             if helper_end := self._call(runs, waking, obs, steps, ended):
                 return helper_end
@@ -305,7 +311,11 @@ class Selector(Policy):
             obs = yield
             self._check_needs(frozenset(obs.keys()), withheld)
             while True:
-                turn = self._choose(runs, order, paused, ended, OverlayMapping(obs, add=self._observed(requests)))
+                # A request holds the rig, except on a step of drivers after a helper's share: that step hands back.
+                holding = requests.waiting is not None and not helped
+                turn = self._choose(
+                    runs, order, paused, ended, OverlayMapping(obs, add=self._observed(requests)), holding
+                )
                 if isinstance(turn, tuple):
                     return self._end(runtime, *turn)
                 source, held, help_values = turn.source, False, {}
@@ -321,5 +331,6 @@ class Selector(Policy):
                         yield Step({}, runtime.time_ns, {control.CONTROL_SOURCE: source, **values})
                     return self._end(runtime, source, ended[source])
                 owner = source
-                due = min(step.resume_at_ns for step in turn.steps.values())
+                # While the rig holds, no source has a step when each source that has not ended pauses.
+                due = min((step.resume_at_ns for step in turn.steps.values()), default=runtime.time_ns)
                 obs = yield Step({} if held else turn.commands(), due, {control.CONTROL_SOURCE: source, **values})

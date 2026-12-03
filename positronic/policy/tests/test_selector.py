@@ -499,3 +499,49 @@ def test_a_paused_helper_that_the_pick_rule_wakes_answers_a_request_and_its_pres
         assert run.send({}) == Step({}, 10, {SOURCE: control.NO_SOURCE, HELP: APPROVE.model_dump_json()})
         assert run.send({}) == Step({'joint': 3}, 10, {SOURCE: 'person', ANSWER: answered.model_dump_json()})
     assert calls == ['person']
+
+
+def program_selector(program, person):
+    return Selector(
+        Source('program', Role.DRIVER, program),
+        Source('person', Role.HELPER, person),
+        pick=lambda steps: 'person' if steps['person'].commands else 'program',
+    )
+
+
+def test_a_driver_that_pauses_gets_no_call_while_its_request_holds_the_rig_and_drives_on_after_the_answer(runtime):
+    calls = []
+    program = PausedScript('program', calls, Step({'joint': 1, **APPROVE.to_commands()}, 10), Step({'joint': 2}, 10))
+    person = Script('person', calls, Step({}, 10), Step({}, 10), Step(YES, 10), Step({}, 10))
+    answered = HelpResult(request=APPROVE, outcome=HelpOutcome.ANSWERED, answer=HelpAnswer.YES, n=1)
+    with closing(runtime.start(program_selector(program, person))) as run:
+        held = {SOURCE: control.NO_SOURCE, HELP: APPROVE.model_dump_json(), 'shadow.program.joint': 1}
+        assert run.send({}) == Step({}, 10, held)
+        assert run.send({}) == Step({}, 10, {SOURCE: control.NO_SOURCE})
+        assert run.send({}) == Step({}, 10, {SOURCE: control.NO_SOURCE, ANSWER: answered.model_dump_json()})
+        assert run.send({}) == Step({'joint': 2}, 10, {SOURCE: 'program'})
+    assert calls == ['person', 'program', 'person', 'person', 'person', 'program']
+
+
+def test_a_driver_that_pauses_drives_on_the_step_that_hands_back_its_request(runtime):
+    calls = []
+    program = PausedScript('program', calls, Step({'joint': 1, **TAKEOVER.to_commands()}, 10), Step({'joint': 2}, 10))
+    person = Script('person', calls, Step({}, 10), Step({'grip': 1}, 10), Step({}, 10))
+    handed_back = HelpResult(request=TAKEOVER, outcome=HelpOutcome.HANDED_BACK, n=1)
+    with closing(runtime.start(program_selector(program, person))) as run:
+        held = {SOURCE: control.NO_SOURCE, HELP: TAKEOVER.model_dump_json(), 'shadow.program.joint': 1}
+        assert run.send({}) == Step({}, 10, held)
+        assert run.send({}) == Step({'grip': 1}, 10, {SOURCE: 'person'})
+        assert run.send({}) == Step({'joint': 2}, 10, {SOURCE: 'program', ANSWER: handed_back.model_dump_json()})
+    assert calls == ['person', 'program', 'person', 'person', 'program']
+
+
+def test_a_request_holds_the_rig_with_no_call_when_each_source_pauses(runtime):
+    calls = []
+    program = PausedScript('program', calls, Step({'joint': 1, **APPROVE.to_commands()}, 10))
+    selector = Selector(Source('program', Role.DRIVER, program), pick=lambda steps: 'program')
+    with closing(runtime.start(selector)) as run:
+        held = {SOURCE: control.NO_SOURCE, HELP: APPROVE.model_dump_json(), 'shadow.program.joint': 1}
+        assert run.send({}) == Step({}, 10, held)
+        assert run.send({}) == Step({}, runtime.time_ns, {SOURCE: control.NO_SOURCE})
+    assert calls == ['program']
