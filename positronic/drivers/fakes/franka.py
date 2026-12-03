@@ -3,6 +3,7 @@ from typing import Any
 
 import pimm
 from positronic.drivers.roboarm import State, command
+from positronic.drivers.utils import MoveStatus
 
 
 class FakeFranka(pimm.ControlSystem):
@@ -10,7 +11,7 @@ class FakeFranka(pimm.ControlSystem):
 
     def __init__(self) -> None:
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
-        self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, None](self)
+        self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         self.state = pimm.ControlSystemEmitter[State](self)
         self.robot_meta = pimm.ControlSystemEmitter(self)
