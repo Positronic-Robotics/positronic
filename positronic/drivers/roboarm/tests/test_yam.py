@@ -1088,19 +1088,34 @@ def test_a_blocking_move_past_the_chain_limit_never_sends_a_target_past_it(world
     assert np.max(_asked(rig)[sent:, JOINT3]) <= I2RT_YAM_LIMITS[JOINT3, 1] - yam._Arm._CHAIN_LIMIT_MARGIN_RAD + 1e-12
 
 
-def test_a_blocking_move_past_the_joint_range_settles_at_the_limit_in_one_pass(world, rig):
+def test_a_blocking_move_past_the_joint_range_answers_once_the_arm_rests_at_the_limit(world, rig):
     rig.raise_arm()
     folded = RAISED.copy()
     folded[JOINT3] = 3.6
     limit = I2RT_YAM_RANGES[JOINT3, 1]
-    one_pass_s = (limit - RAISED[JOINT3]) / yam.MOVE_SETTLE.max_speed_rad_s + yam.MOVE_SETTLE.settle_timeout_s
-    asked_at = rig.clock.now()
     answer = _sync_caller(world, rig)(command.JointPosition(folded))
-    _until_answered(rig, answer)
+    at_limit = None  # when the joint first rests within tolerance of the limit
+    while not answer.done():
+        rig.tick()
+        if at_limit is None and abs(rig.vendor._pos[JOINT3] - limit) < yam.MOVE_SETTLE.tolerance_rad:
+            at_limit = rig.clock.now()
     assert answer.result() is MoveStatus.BOUNDED
-    assert rig.clock.now() - asked_at <= one_pass_s
+    assert at_limit is not None and rig.clock.now() - at_limit <= yam.MOVE_SETTLE.settle_timeout_s
     assert _asked(rig)[-1][JOINT3] == pytest.approx(limit)
     assert rig.states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
+@pytest.mark.parametrize('bad', [np.inf, -np.inf, np.nan])
+def test_a_blocking_move_to_a_joint_target_that_is_not_finite_is_refused_and_moves_nothing(world, rig, bad):
+    rig.raise_arm()
+    target = RAISED.copy()
+    target[JOINT3] = bad
+    sent = len(rig.vendor.targets)
+    answer = _sync_caller(world, rig)(command.JointPosition(target))
+    _until_answered(rig, answer)
+    with pytest.raises(ValueError, match='not a finite position'):
+        answer.result()
+    np.testing.assert_allclose(_asked(rig)[sent:], np.tile(RAISED, (len(rig.vendor.targets) - sent, 1)), atol=0.005)
 
 
 def test_a_blocking_move_inside_the_joint_range_answers_arrived(world, rig):

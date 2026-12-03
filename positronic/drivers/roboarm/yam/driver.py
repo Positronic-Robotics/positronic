@@ -536,13 +536,17 @@ class _Arm(DriverRun[command.CommandType]):
             case other:
                 raise NotImplementedError(f'Unsupported command {other}')
 
-    def streamed_target(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
-        """The joint target of a streamed command, inside the joint range; reject one that is not a finite joint
-        position."""
+    def finite_target(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
+        """The joint target of ``cmd``; reject one that is not a finite joint position."""
         target = self.to_joints(cmd, q)
         if target.shape != (len(YAM_JOINT_NAMES),) or not np.all(np.isfinite(target)):
             raise ValueError(f'joint target {target} is not a finite position of the {len(YAM_JOINT_NAMES)} joints')
-        return np.clip(target, *self._joint_range)
+        return target
+
+    def streamed_target(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
+        """The joint target of a streamed command, inside the joint range; reject one that is not a finite joint
+        position."""
+        return np.clip(self.finite_target(cmd, q), *self._joint_range)
 
     def _arrived(self, obs: dict[str, np.ndarray], target: np.ndarray, grip: float, tuning: SettleTuning) -> bool:
         if not np.all(np.abs(obs[_JOINT_POS] - target) < tuning.tolerance_rad):
@@ -783,7 +787,7 @@ class _Arm(DriverRun[command.CommandType]):
         its own error. ``receipt`` is of ``call``."""
         target: np.ndarray | None = None  # stays None for a malformed command, which the arm never sees
         try:
-            asked = self.to_joints(call.request, q)
+            asked = self.finite_target(call.request, q)
             target = np.clip(asked, *self._joint_range)
             reference = yield from self._settle_onto(
                 target, _OPEN_GRIP, self.move_tuning, interrupt_on_stop=True, within_joint_limits=True, receipt=receipt
