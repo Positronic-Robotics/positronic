@@ -201,25 +201,30 @@ def drain() -> None:
         logger.warning(f'The YAM CAN chain log wrote not all of its lines in {_DRAIN_S:g} s')
 
 
-def _tx_packets_path(channel: str) -> Path:
-    return _NET_DEVICES / channel / 'statistics' / 'tx_packets'
-
-
-def _tx_packets(path: Path) -> int | None:
-    """The TX packet count in ``path``, or None where the system has none."""
-    # rules-allow: swallowed-error — a channel with no network device, such as a PCAN one, has no count to log
-    try:
-        return int(path.read_text())
-    except OSError:
-        return None
-
-
 def _log_past_mute(threshold: int, level: int, message: str) -> None:
     """Log ``message`` where ``threshold``, the level of this logger before i2rt set the root logger to ERROR, admits
     ``level``. A call such as ``logger.warning`` drops the record while the root logger reads ERROR."""
     if level >= threshold:
         path, line, function, _ = logger.findCaller()
         logger.handle(logger.makeRecord(logger.name, level, path, line, message, (), None, function))
+
+
+def _answers_text(statuses: list[int | None]) -> str:
+    """The answers of one motor in order, with a run of one status as one entry: '0xd LOST_COMMUNICATION x2, ...'."""
+    runs = []
+    for status, run in itertools.groupby(statuses):
+        text = 'no answer' if status is None else _status_text(status)
+        count = len(list(run))
+        runs.append(text if count == 1 else f'{text} x{count}')
+    return ', '.join(runs)
+
+
+def _log_open(channel: str, answers: dict[int, list[int | None]], opened: bool) -> None:
+    motors = '; '.join(f'{motor_id} {_answers_text(statuses)}' for motor_id, statuses in answers.items())
+    if opened:
+        logger.info(f'CAN chain {channel} opened. Each motor answered its enable with: {motors}')
+    else:
+        logger.warning(f'CAN chain {channel} did not open. Each motor answered its enable with: {motors}')
 
 
 def log_status_at_open(chain_type: type) -> None:
@@ -275,22 +280,19 @@ def log_status_at_open(chain_type: type) -> None:
     chain_type._motor_on = logged_motor_on
 
 
-def _log_open(channel: str, answers: dict[int, list[int | None]], opened: bool) -> None:
-    motors = '; '.join(f'{motor_id} {_answers_text(statuses)}' for motor_id, statuses in answers.items())
-    if opened:
-        logger.info(f'CAN chain {channel} opened. Each motor answered its enable with: {motors}')
-    else:
-        logger.warning(f'CAN chain {channel} did not open. Each motor answered its enable with: {motors}')
+def _flag_text(flag: enum.IntFlag) -> str:
+    return flag.name or f'{int(flag):#x}'
 
 
-def _answers_text(statuses: list[int | None]) -> str:
-    """The answers of one motor in order, with a run of one status as one entry: '0xd LOST_COMMUNICATION x2, ...'."""
-    runs = []
-    for status, run in itertools.groupby(statuses):
-        text = 'no answer' if status is None else _status_text(status)
-        count = len(list(run))
-        runs.append(text if count == 1 else f'{text} x{count}')
-    return ', '.join(runs)
+def _log_error_frame(channel: str, classes: int, data: bytes) -> None:
+    error = CanErrorClass(classes)
+    parts = [f'CAN error frame on {channel}: {_flag_text(error)}']
+    if CanErrorClass.CONTROLLER in error and len(data) > 1:
+        parts.append(f'controller {_flag_text(ControllerState(data[1]))}')
+    if CanErrorClass.ERROR_COUNTERS in error and len(data) > 7:
+        parts.append(f'TX errors {data[6]}, RX errors {data[7]}')
+    parts.append(f'data {data.hex(" ")}')
+    logger.warning('; '.join(parts))
 
 
 class _ErrorFrames:
@@ -325,21 +327,6 @@ class _ErrorFrames:
                 f'CAN error frames on {self._channel}: {held} more since the line before: '
                 f'{_flag_text(CanErrorClass(classes))}'
             )
-
-
-def _flag_text(flag: enum.IntFlag) -> str:
-    return flag.name or f'{int(flag):#x}'
-
-
-def _log_error_frame(channel: str, classes: int, data: bytes) -> None:
-    error = CanErrorClass(classes)
-    parts = [f'CAN error frame on {channel}: {_flag_text(error)}']
-    if CanErrorClass.CONTROLLER in error and len(data) > 1:
-        parts.append(f'controller {_flag_text(ControllerState(data[1]))}')
-    if CanErrorClass.ERROR_COUNTERS in error and len(data) > 7:
-        parts.append(f'TX errors {data[6]}, RX errors {data[7]}')
-    parts.append(f'data {data.hex(" ")}')
-    logger.warning('; '.join(parts))
 
 
 def log_error_frames(interface: object, channel: str) -> None:
@@ -385,6 +372,75 @@ class _Snapshot:
     ticks: list[tuple[float, list[float]]]  # (seconds before the event, ring row) per logged tick, oldest first
     ages: list[float]  # per motor, the seconds since its last reply; inf for none
     statuses: list[int | None]  # per motor, the status of its last reply
+
+
+def _motor_text(snapshot: _Snapshot, motor: int, newest: list[float] | None) -> str:
+    age = snapshot.ages[motor]
+    status = snapshot.statuses[motor]
+    text = 'no reply' if math.isinf(age) else f'last reply {age * 1000:.1f} ms ago'
+    text += ', status ' + ('none' if status is None else _status_text(status))
+    if newest is not None:
+        values = dict(
+            zip(_COMMAND_COLUMNS + _REPLY_COLUMNS, newest[motor * _COLUMNS : (motor + 1) * _COLUMNS], strict=True)
+        )
+        text += (
+            f'; newest tick: MOS {values["temp_mos"]:.0f} C, rotor {values["temp_rotor"]:.0f} C, kp {values["kp"]:g}, '
+            f'kd {values["kd"]:g}, dq_cmd {values["dq_cmd"]:+.3f}'
+        )
+    return text
+
+
+def _tick_text(before: float, row: list[float], offset: list[float], direction: list[float]) -> str:
+    motors = []
+    for i, (off, sign) in enumerate(zip(offset, direction, strict=True)):
+        q_cmd, _, tau_cmd, _, _, q, dq, tau, _, _ = row[i * _COLUMNS : (i + 1) * _COLUMNS]
+        joint = ((q - off) * sign, q_cmd, dq * sign, tau * sign, tau_cmd)
+        motors.append(' '.join(f'{value:+.3f}' for value in joint))
+    return f'  {before * 1000:+8.1f} | ' + ' | '.join(motors)
+
+
+def _log_snapshot(loop: _CanLoop, snapshot: _Snapshot) -> None:
+    ticks = [(before, row) for before, row in snapshot.ticks if before >= -_RING_S]
+    lines = [
+        f'CAN chain {loop.channel}, snapshot at {snapshot.event}: tx_packets {snapshot.tx_packets}, '
+        f'{snapshot.error_frames} error frames since the open, {len(ticks)} logged ticks of the last {_RING_S:g} s'
+    ]
+    newest = ticks[-1][1] if ticks else None
+    for i, (motor_id, motor_type) in enumerate(loop.motor_list):
+        lines.append(f'  motor {motor_id} {motor_type}: {_motor_text(snapshot, i, newest)}')
+    offset = [float(value) for value in loop.motor_offset]
+    direction = [float(value) for value in loop.motor_direction]
+    if ticks:
+        lines.append('  t_ms | per motor: q q_cmd dq tau tau_cmd, in rad, rad/s and Nm, in the joint frame')
+    else:
+        lines.append('  no tick since the snapshot before')
+    lines.extend(_tick_text(before, row, offset, direction) for before, row in ticks)
+    logger.warning('\n'.join(lines))
+
+
+def _tx_packets_path(channel: str) -> Path:
+    return _NET_DEVICES / channel / 'statistics' / 'tx_packets'
+
+
+def _tx_packets(path: Path) -> int | None:
+    """The TX packet count in ``path``, or None where the system has none."""
+    # rules-allow: swallowed-error — a channel with no network device, such as a PCAN one, has no count to log
+    try:
+        return int(path.read_text())
+    except OSError:
+        return None
+
+
+def _log_tx_packets_after(loop: _CanLoop, snapshot: _Snapshot) -> None:
+    """Log the TX packet count of ``loop`` now, beside its count at the event of ``snapshot``. The line gives the time
+    of the read after the event, because a line written before this one can delay the read."""
+    read_at = time.monotonic()
+    later = _tx_packets(_tx_packets_path(loop.channel))
+    change = '' if snapshot.tx_packets is None or later is None else f' ({later - snapshot.tx_packets:+d})'
+    logger.warning(
+        f'CAN chain {loop.channel}: tx_packets {snapshot.tx_packets} at {snapshot.event}, {later} '
+        f'{(read_at - snapshot.at) * 1000:.0f} ms later{change}'
+    )
 
 
 class _Snapshots:
@@ -491,62 +547,6 @@ class _Snapshots:
             self._reporter.submit(functools.partial(_log_tx_packets_after, self._loop, snapshot), at=at + _TX_RECHECK_S)
         except Exception:
             self._fail()
-
-
-def _log_snapshot(loop: _CanLoop, snapshot: _Snapshot) -> None:
-    ticks = [(before, row) for before, row in snapshot.ticks if before >= -_RING_S]
-    lines = [
-        f'CAN chain {loop.channel}, snapshot at {snapshot.event}: tx_packets {snapshot.tx_packets}, '
-        f'{snapshot.error_frames} error frames since the open, {len(ticks)} logged ticks of the last {_RING_S:g} s'
-    ]
-    newest = ticks[-1][1] if ticks else None
-    for i, (motor_id, motor_type) in enumerate(loop.motor_list):
-        lines.append(f'  motor {motor_id} {motor_type}: {_motor_text(snapshot, i, newest)}')
-    offset = [float(value) for value in loop.motor_offset]
-    direction = [float(value) for value in loop.motor_direction]
-    if ticks:
-        lines.append('  t_ms | per motor: q q_cmd dq tau tau_cmd, in rad, rad/s and Nm, in the joint frame')
-    else:
-        lines.append('  no tick since the snapshot before')
-    lines.extend(_tick_text(before, row, offset, direction) for before, row in ticks)
-    logger.warning('\n'.join(lines))
-
-
-def _log_tx_packets_after(loop: _CanLoop, snapshot: _Snapshot) -> None:
-    """Log the TX packet count of ``loop`` now, beside its count at the event of ``snapshot``. The line gives the time
-    of the read after the event, because a line written before this one can delay the read."""
-    read_at = time.monotonic()
-    later = _tx_packets(_tx_packets_path(loop.channel))
-    change = '' if snapshot.tx_packets is None or later is None else f' ({later - snapshot.tx_packets:+d})'
-    logger.warning(
-        f'CAN chain {loop.channel}: tx_packets {snapshot.tx_packets} at {snapshot.event}, {later} '
-        f'{(read_at - snapshot.at) * 1000:.0f} ms later{change}'
-    )
-
-
-def _motor_text(snapshot: _Snapshot, motor: int, newest: list[float] | None) -> str:
-    age = snapshot.ages[motor]
-    status = snapshot.statuses[motor]
-    text = 'no reply' if math.isinf(age) else f'last reply {age * 1000:.1f} ms ago'
-    text += ', status ' + ('none' if status is None else _status_text(status))
-    if newest is not None:
-        values = dict(
-            zip(_COMMAND_COLUMNS + _REPLY_COLUMNS, newest[motor * _COLUMNS : (motor + 1) * _COLUMNS], strict=True)
-        )
-        text += (
-            f'; newest tick: MOS {values["temp_mos"]:.0f} C, rotor {values["temp_rotor"]:.0f} C, kp {values["kp"]:g}, '
-            f'kd {values["kd"]:g}, dq_cmd {values["dq_cmd"]:+.3f}'
-        )
-    return text
-
-
-def _tick_text(before: float, row: list[float], offset: list[float], direction: list[float]) -> str:
-    motors = []
-    for i, (off, sign) in enumerate(zip(offset, direction, strict=True)):
-        q_cmd, _, tau_cmd, _, _, q, dq, tau, _, _ = row[i * _COLUMNS : (i + 1) * _COLUMNS]
-        joint = ((q - off) * sign, q_cmd, dq * sign, tau * sign, tau_cmd)
-        motors.append(' '.join(f'{value:+.3f}' for value in joint))
-    return f'  {before * 1000:+8.1f} | ' + ' | '.join(motors)
 
 
 def record_faults(loop: object) -> None:
