@@ -65,7 +65,11 @@ class EpisodeDictDataset(torch.utils.data.Dataset):
         episode = self.dataset[idx]
         timeline = recording_timeline(episode.timelines)
         start, finish = episode.bounds(timeline)
-        timestamps = [Time(**{timeline: ts}) for ts in np.arange(start, finish, 1e9 / self.fps, dtype=np.int64)]
+        # `Harness` rounds its recording period the same way, so each step it records at this rate falls on a frame.
+        # The last frame is at or after `finish`, so it holds the last step.
+        period = round(1e9 / self.fps)
+        frames = (finish - start + period - 1) // period + 1
+        timestamps = [Time(**{timeline: start + i * period}) for i in range(frames)]
         sampled = episode.time[timestamps]
         # A DataLoader worker pickles its result, and the lazy values of a signal can hold a local function. Indexing up
         # to `len` lets a decode error of a frame reach the caller.
