@@ -419,7 +419,8 @@ A selector runs named sources on each observation, and a pick rule names the sou
 - The loop does not call a `driver` after its end. Its end ends the run at the first step where no helper drives.
 
 `pick` gets the step of each source that has not ended, by name. It returns the name of the source that drives,
-and the rig gets the commands of that source. A rule cannot change the order or the ends.
+and the rig gets the commands of that source. Or it returns a `Mix` of two sources and a weight,
+and the rig gets the mixed commands. A rule cannot change the order or the ends.
 To make a selector, write a pick rule: [examples/confidence_gate.py](examples/confidence_gate.py).
 
 `Dagger(base, manager)` is a selector of a `base` driver and a `manager` helper.
