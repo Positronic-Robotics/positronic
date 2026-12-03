@@ -333,7 +333,7 @@ def _print_score(scoring: Scoring, episodes: list[Path]) -> None:
     print(score_line(scores))
 
 
-def _charged(
+def _with_clock_settings(
     tasks: Callable[[], Iterable[Task]], charge: InferenceCharge, max_real_time_factor: float | None
 ) -> Iterator[Task]:
     """Every task the source makes, stamped with the run's inference charge and its cap on the clock's rate."""
@@ -471,7 +471,7 @@ def run(
                 f'--eval={selected!r} names nothing to run: pass an eval config, or the name of a public eval',
                 Fault.USAGE,
             )
-        chosen = replace(chosen, tasks=partial(_charged, chosen.tasks, charge, max_real_time_factor))
+        chosen = replace(chosen, tasks=partial(_with_clock_settings, chosen.tasks, charge, max_real_time_factor))
         recorded = main(
             policy=policy,
             evals=[chosen],
