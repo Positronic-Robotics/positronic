@@ -90,16 +90,16 @@ A session with `arms=BIMANUAL` drives two arms, for example the bimanual YAM. Th
 and the right controller drives the right arm. Each arm has its own clutch. The other controls stay on the right
 controller, as for one arm.
 
-| Phase | Quest (left controller) | Quest (right controller) | What it does |
-|---|---|---|---|
-| The trial waits for Ready | | press B | Ready: the episode starts |
-| The trial waits for Ready | | press the stick | Cancel (see Limits) |
-| The trial runs | press X | | control of the left arm on or off |
-| The trial runs | | press A | control of the right arm on or off |
-| Control of the arm is on | the trigger | the trigger | the grip of the arm |
-| The trial runs | | hold B for 1 s | Complete: the episode ends |
-| The trial runs | | hold the stick for 1 s | Give up: the episode ends |
-| Each phase | press or hold Y | | the camera and the panel (see Cameras) |
+| Phase | Quest (left controller) | Quest (right controller) | PlayStation VR2 (left controller) | PlayStation VR2 (right controller) | What it does |
+|---|---|---|---|---|---|
+| The trial waits for Ready | | press B | | press Circle (○) | Ready: the episode starts |
+| The trial waits for Ready | | press the stick | | press the stick | Cancel (see Limits) |
+| The trial runs | press X | | press Square (□) | | control of the left arm on or off |
+| The trial runs | | press A | | press Cross (✕) | control of the right arm on or off |
+| Control of the arm is on | the trigger | the trigger | the trigger | the trigger | the grip of the arm |
+| The trial runs | | hold B for 1 s | | hold Circle (○) for 1 s | Complete: the episode ends |
+| The trial runs | | hold the stick for 1 s | | hold the stick for 1 s | Give up: the episode ends |
+| Each phase | press or hold Y | | press or hold Triangle (△) | | the camera and the panel (see Cameras) |
 
 When the left controller is not tracked for 0.5 s, control of the left arm goes off. The right arm does the same with
 the right controller. The headset video shows the control state of each arm on its own line, for example
