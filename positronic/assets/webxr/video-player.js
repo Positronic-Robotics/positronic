@@ -48,6 +48,8 @@ export class WebXRVideoPlayer {
         this.scene = null;
         // Whether the plane has its place in the room. The next `update` places a plane with no place
         this.placed = false;
+        // The reference space that the plane follows
+        this.originSpace = null;
     }
 
     // `signaling` carries the WebRTC setup messages of the video (`SocketSignaling` of core.js)
@@ -125,6 +127,15 @@ export class WebXRVideoPlayer {
     // Place the plane in front of the head at the next `update`
     recenter() {
         this.placed = false;
+    }
+
+    // `refSpace` is the reference space of this frame. A new space, and a reset of the space, which a recenter of the
+    // headset makes, place the plane again
+    followOrigin(refSpace) {
+        if (refSpace === this.originSpace) return;
+        this.originSpace = refSpace;
+        refSpace.addEventListener('reset', () => this.recenter());
+        this.recenter();
     }
 
     // `head` is the pose of the viewer in this frame. The plane keeps its place in the room until a recenter

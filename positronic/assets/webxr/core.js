@@ -106,9 +106,7 @@ export class SocketSignaling {
   }
 }
 
-// `onNewOrigin` runs when the reference space gets a new origin: at the start of a session, and at a reset of the space,
-// which a recenter of the headset makes
-export function startXRApp({ onInit, onFrame, onEveryFrame, onNewOrigin, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
+export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
   let websocket = null;
   const signaling = new SocketSignaling();
   let xrButton = null;
@@ -153,8 +151,6 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onNewOrigin, referen
     try { document.body && document.body.classList.add('xr-active'); } catch {}
     session.requestReferenceSpace(referenceSpace).then((refSpace) => {
       xrRefSpace = refSpace;
-      refSpace.addEventListener('reset', () => onNewOrigin?.());
-      onNewOrigin?.();
       session.requestAnimationFrame(onXRFrame);
     });
   }

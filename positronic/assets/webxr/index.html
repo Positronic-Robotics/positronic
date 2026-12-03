@@ -224,7 +224,10 @@
           const stickPresses = presses.left[RECENTER_BUTTON] ?? 0;
           if (videoPlayer && stickPresses > recenterPresses) videoPlayer.recenter();
           recenterPresses = stickPresses;
-          if (videoPlayer) videoPlayer.update(pose.transform);
+          if (videoPlayer) {
+            videoPlayer.followOrigin(refSpace);
+            videoPlayer.update(pose.transform);
+          }
           return controllers;
         }
 
@@ -327,7 +330,6 @@
           onInit,
           onFrame,
           onEveryFrame: ({ session }) => countPresses(session, pressCounters),
-          onNewOrigin: () => videoPlayer?.recenter(),
         });
       </script>
   </body>
