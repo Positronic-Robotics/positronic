@@ -71,8 +71,9 @@ class Selector(Policy):
     """
 
     TYPE = 'selector'
-    # The selector writes these names in its outputs and its metadata. A source under one of them would overwrite them.
-    OWN_NAMES = frozenset({control.CONTROL, control.SHADOW, keys.TYPE, EE_FRAMES})
+    # The selector writes these names in its outputs and its metadata, and the harness reads ``keys.NEEDS`` from its
+    # metadata. A source under one of them would overwrite them.
+    OWN_NAMES = frozenset({control.CONTROL, control.SHADOW, keys.TYPE, keys.NEEDS, EE_FRAMES})
 
     def __init__(self, *sources: Source, pick: PickRule):
         self._sources = {source.name: source for source in sources}

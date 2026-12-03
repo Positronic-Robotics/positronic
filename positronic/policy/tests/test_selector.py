@@ -120,7 +120,7 @@ def test_two_sources_with_one_name_fail():
         Selector(Source('model', Role.DRIVER, Script('a', [])), Source('model', Role.HELPER, Script('b', [])), pick=min)
 
 
-@pytest.mark.parametrize('name', [control.CONTROL, control.SHADOW, keys.TYPE, EE_FRAMES])
+@pytest.mark.parametrize('name', [control.CONTROL, control.SHADOW, keys.TYPE, keys.NEEDS, EE_FRAMES])
 def test_a_source_under_a_name_that_the_selector_writes_fails(name):
     with pytest.raises(ValueError, match='a name that the selector writes'):
         Selector(Source(name, Role.DRIVER, Script('a', [])), Source('model', Role.HELPER, Script('b', [])), pick=min)
