@@ -34,6 +34,7 @@ from positronic.dataset.time import Time
 from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.drivers.roboarm.ik import ee_frames
+from positronic.drivers.roboarm.keys import WORKSPACE_BOUNDS
 from positronic.drivers.roboarm.models import EEFrame
 from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
@@ -144,6 +145,8 @@ class _Recording:
             keys.TASK: self.instruction(time_ns),
             keys.DESCRIPTOR: self.ep.static.get(eval_keys.EMBODIMENT, ''),
         }
+        if (bounds := self.ep.static.get(WORKSPACE_BOUNDS)) is not None:
+            obs[WORKSPACE_BOUNDS] = bounds
         try:
             step = run.send(obs)
         except StopIteration as end:
