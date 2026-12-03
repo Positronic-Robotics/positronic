@@ -9,7 +9,7 @@ from positronic_wire.wire import SESSION_PATH, HostPortAddress, UnixSocketAddres
 
 from positronic import keys
 from positronic.policy import RemotePolicy
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import Blend, Dagger
 from positronic.teleop.clutch import OperatorPosition
 from positronic.teleop.protocol import DEFAULT_PORT, Arms, default_socket_path, session_query
 from positronic.utils import nebius
@@ -54,6 +54,9 @@ teleop = remote.override(
 )
 
 dagger = cfn.Config(Dagger, base=remote, manager=teleop)
+# For a simulator only. A released clutch holds the manager's last target, and its mix with the base moves the arm.
+# TODO: Give a hold the weight 1, and check a blend against the step limit in `SwitchHold` (plan PR 18).
+blend = cfn.Config(Blend, base=remote, manager=teleop)
 
 # The views of `cfg.eval.sim.positronic.stack_cubes_collect` that a person teleoperates with, the most useful first.
 TELEOP_COLLECT_CAMERAS = (keys.EXTERIOR_IMAGE, keys.WRIST_UPRIGHT_IMAGE, keys.HANDCAM_RIGHT_IMAGE, keys.WRIST_IMAGE)

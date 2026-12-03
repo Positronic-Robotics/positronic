@@ -10,6 +10,8 @@ import robosuite
 import robosuite.models
 import robosuite.models.arenas
 
+from positronic.utils import package_assets_path
+
 RANGE_OR_VALUE = float | tuple[float, float]
 ASSET_DIR_MESSAGE = """
 !!! This spec should be loaded with asset dict.
@@ -95,9 +97,9 @@ def generate_scene(
     # Add boxes
     asset_dict = {}
     # Load Panda robot specification as base
-    panda_spec = mujoco.MjSpec.from_file('assets/mujoco/mjx_panda.xml')
+    panda_spec = mujoco.MjSpec.from_file(package_assets_path('assets/mujoco/mjx_panda.xml'))
     if portable:
-        panda_assets = extract_assets(panda_spec, 'assets/mujoco')
+        panda_assets = extract_assets(panda_spec, package_assets_path('assets/mujoco'))
         asset_dict = {**panda_assets}
 
     # Create temporary spec from the world to merge into Panda spec
@@ -110,7 +112,7 @@ def generate_scene(
     world_spec.lights[0].pos = [1.8, 3.0, 1.5]
     world_spec.lights[0].dir = [-0.2, -0.2, 0]
     world_spec.lights[0].specular = [0.3, 0.3, 0.3]
-    world_spec.lights[0].directional = 0
+    world_spec.lights[0].type = mujoco.mjtLightType.mjLIGHT_SPOT
     world_spec.lights[0].castshadow = 0
 
     # add panda to world
@@ -130,7 +132,7 @@ def generate_scene(
 
         world_spec.assets = asset_dict
     else:
-        world_spec.meshdir = 'assets/mujoco/assets/'
+        world_spec.meshdir = package_assets_path('assets/mujoco/assets/')
 
     # Using custom texts to store metadata about the model
     world_spec.add_text(name='model_suffix', data='_ph')

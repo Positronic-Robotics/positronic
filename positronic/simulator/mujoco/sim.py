@@ -151,7 +151,7 @@ class MujocoSim(pimm.ControlSystem):
         self._last_grip = 0.0
 
         self.commands = pimm.ControlSystemReceiver[roboarm_command.CommandType](self)
-        self.sync_move = pimm.calls.ControlSystemHandler[roboarm_command.CommandType, None](self)
+        self.sync_move = pimm.calls.ControlSystemHandler[roboarm_command.CommandType, MoveStatus](self)
         self.env_reset = pimm.calls.ControlSystemHandler[Any, None](self)
         self.state = pimm.ControlSystemEmitter[MujocoFrankaState](self)
         self.robot_meta = pimm.ControlSystemEmitter(self)
@@ -201,7 +201,7 @@ class MujocoSim(pimm.ControlSystem):
             self._renderer.close()
             self._renderer = None
 
-    def _accept_move(self, call: pimm.calls.Call[roboarm_command.CommandType, None], now: float) -> None:
+    def _accept_move(self, call: pimm.calls.Call[roboarm_command.CommandType, MoveStatus], now: float) -> None:
         """Aim the actuators at what ``call`` asks for; the arm is that move's until it reads back there."""
         with pimm.calls.raise_to(call):
             target = self._to_joints(call.request)

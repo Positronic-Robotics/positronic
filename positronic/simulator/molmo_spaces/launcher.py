@@ -40,7 +40,12 @@ _MOLMO_OVERRIDES = Path(__file__).parent / 'molmo_overrides.txt'
 # MolmoSpaces requires Python 3.11. Filament benchmarks need the alternative mujoco-filament extra.
 # The robot configs import the G1 robot at module level, so every install needs the g1_humanoid extra.
 _MOLMO_PYTHON = '3.11'
-_MOLMO_EXTRAS = 'mujoco,g1_humanoid'
+_MOLMO_EXTRAS = ('mujoco', 'g1_humanoid')
+# Upstream tests MolmoSpaces only in the ranges that it declares, and the constraints or the overrides can move a
+# package out of its range. MolmoSpaces declares `mujoco~=3.5.0`, so this environment stays on MuJoCo 3.5.
+_REQUIREMENTS_CHECK = Path(__file__).parent / 'requirements_check.py'
+# What the check imports beyond the MolmoSpaces environment.
+_REQUIREMENTS_CHECK_DEPS = ('packaging',)
 
 
 def ensure_molmo_venv() -> Path:
@@ -51,7 +56,9 @@ def ensure_molmo_venv() -> Path:
         python = ensure_venv(venv, _MOLMO_PYTHON)
         # uv sync also resolves upstream's unused curobo extra, which requires CUDA to build.
         pins = ['-c', str(_MOLMO_CONSTRAINTS), '--override', str(_MOLMO_OVERRIDES)]
-        uv_pip_install(venv, [*pins, '-e', f'.[{_MOLMO_EXTRAS}]', *SERVER_DEPS], cwd=src)
+        molmo = f'.[{",".join(_MOLMO_EXTRAS)}]'
+        uv_pip_install(venv, [*pins, '-e', molmo, *SERVER_DEPS, *_REQUIREMENTS_CHECK_DEPS], cwd=src)
+        subprocess.run([str(python), str(_REQUIREMENTS_CHECK), *_MOLMO_EXTRAS], check=True)
     return python
 
 
