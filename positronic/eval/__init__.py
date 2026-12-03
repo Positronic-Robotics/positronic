@@ -78,8 +78,9 @@ class Embodiment:
     observations: dict[str, Observation]
     commands: dict[str, Command]
     # Everything a trial readies before it opens, keyed by ``ARM``, ``SCENE`` and the like. One
-    # handler serves one caller, so a device backing several command channels appears here once.
-    prepare_handlers: dict[str, pimm.calls.ControlSystemHandler[Any, None]]
+    # handler serves one caller, so a device backing several command channels appears here once. An arm answers a
+    # ``MoveStatus`` and a scene answers None; the harness waits on each answer and reads no value.
+    prepare_handlers: dict[str, pimm.calls.ControlSystemHandler[Any, Any]]
     static_meta: dict[str, Any]
     meta_source: pimm.ControlSystemEmitter | None
     # One emitter per arm, keyed by its joint signal; statics carry each key as ``{key: {joint signal: value}}``.

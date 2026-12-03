@@ -356,7 +356,7 @@ class _Arm(DriverRun[command.CommandType]):
     def __init__(
         self,
         vendor: Any,
-        sync_move: pimm.calls.ControlSystemHandler[command.CommandType, None],
+        sync_move: pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus],
         async_move: pimm.SignalReceiver[command.CommandType],
         out: pimm.SignalEmitter[YamState],
         grip_out: pimm.SignalEmitter[float],
@@ -771,7 +771,10 @@ class _Arm(DriverRun[command.CommandType]):
             yield self.limiter.wait()
 
     def sync_move(
-        self, call: pimm.calls.Call[command.CommandType, None], q: np.ndarray, receipt: CommandReceipt | None = None
+        self,
+        call: pimm.calls.Call[command.CommandType, MoveStatus],
+        q: np.ndarray,
+        receipt: CommandReceipt | None = None,
     ) -> Generator[pimm.Command, None, tuple[np.ndarray, float]]:
         """Settle onto the call's target with the gripper open, then answer the call. On a failure or a stop, hold
         where the arm stopped. A ``ChainFault`` answers the call and is raised. A blocking move is the episode reset, so
@@ -785,7 +788,7 @@ class _Arm(DriverRun[command.CommandType]):
             )
             if reference is not None:
                 self.publish(self.observations())
-                call.set_result(None)
+                call.set_result(MoveStatus.ARRIVED)
                 return reference, _OPEN_GRIP
         except ChainFault as exc:
             call.set_exception(_chain_fault(exc))
@@ -952,9 +955,9 @@ class Robot(pimm.ControlSystem):
         self._connect = connect
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
-        self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, None](self)
+        self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
         self.target_grip = pimm.ControlSystemReceiver[float](self)
-        self.sync_grip = pimm.calls.ControlSystemHandler[float, None](self)
+        self.sync_grip = pimm.calls.ControlSystemHandler[float, MoveStatus](self)
         self.state = pimm.ControlSystemEmitter[YamState](self)
         self.grip = pimm.ControlSystemEmitter[float](self)
         self.robot_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)

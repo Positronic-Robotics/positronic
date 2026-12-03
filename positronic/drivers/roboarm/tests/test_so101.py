@@ -12,7 +12,7 @@ from positronic.drivers.motors.feetech import MotorBus
 from positronic.drivers.roboarm import RobotStatus, command
 from positronic.drivers.roboarm.so101 import driver as so101
 from positronic.drivers.roboarm.tests.fakes import StopFlag
-from positronic.drivers.utils import MoveAbandoned
+from positronic.drivers.utils import MoveAbandoned, MoveStatus
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
@@ -98,9 +98,9 @@ class WatchingEmitter(pimm.SignalEmitter):
         self.seen.append((data.status, self._answer.done()))
 
 
-def _mover(world: pimm.World, driver: so101.Robot) -> pimm.calls.Caller[command.CommandType, None]:
+def _mover(world: pimm.World, driver: so101.Robot) -> pimm.calls.Caller[command.CommandType, MoveStatus]:
     """A caller on ``driver.sync_move``, for a test that pumps its generator rather than running a World."""
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](driver)
     wire_call(world, caller, driver.sync_move)
     return caller
 
@@ -218,7 +218,7 @@ def test_a_sync_move_answers_once_the_bus_reads_back_at_its_target(world):
 
     _pump(loop, answer)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     np.testing.assert_allclose(bus.targets[-1][:-1], JOGGED)
 
 
