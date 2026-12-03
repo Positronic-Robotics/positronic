@@ -17,7 +17,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import asdict, dataclass
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import numpy as np
 
@@ -43,8 +43,12 @@ from .. import keys as roboarm_keys
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from .grasp import Grasp, GraspTuning, capped_target
+from .guard import YamGuard
 from .kinematics import YamKinematics
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
+
+if TYPE_CHECKING:
+    import shared_kinematics as sk
 
 logger = logging.getLogger(__name__)
 
@@ -373,6 +377,7 @@ class _Arm(DriverRun[command.CommandType]):
         gripper_force_cap_n: float | None,
         take_gripper_force_cap: Callable[[], float | None],
         grasp_tuning: GraspTuning | None,
+        guard: YamGuard | None,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_CONTROL_HZ)
         self.vendor = vendor
@@ -398,6 +403,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._take_gripper_force_cap = take_gripper_force_cap
         self._grasp_tuning = grasp_tuning
         self._reported_force_cap_n: float | None = None  # the gripper force cap in the last arm meta
+        self._guard = guard
 
     @functools.cached_property
     @_chain_call()
@@ -481,6 +487,9 @@ class _Arm(DriverRun[command.CommandType]):
         # shutdown keeps the cap in force.
         if not self._shutting_down:
             self._force_cap_n = self._take_gripper_force_cap()
+        if self._guard is not None and self._setpoint is not None:
+            read = self.observations()[_JOINT_POS]
+            joints = self._guard.step(self._setpoint.q, read, joints, 1 / _CONTROL_HZ)
         with _chain_call():
             self.vendor.command_joint_pos(np.append(joints, open_width))
         self._setpoint = Setpoint(np.array(joints, dtype=np.float64), aperture.flip_grip(open_width))
@@ -549,9 +558,17 @@ class _Arm(DriverRun[command.CommandType]):
         return target
 
     def streamed_target(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
-        """The joint target of a streamed command, inside the joint range; reject one that is not a finite joint
-        position."""
-        return np.clip(self.finite_target(cmd, q), *self._joint_range)
+        """The joint target of a streamed command, guarded; reject one that is not a finite joint position."""
+        return self._guarded(q, self.finite_target(cmd, q))
+
+    def _guarded(self, q: np.ndarray, target: np.ndarray) -> np.ndarray:
+        """``target`` inside the joint range, cut where the guard stops the straight move to it from the joints sent
+        last, or from ``q`` before the first command."""
+        target = np.clip(target, *self._joint_range)
+        if self._guard is None:
+            return target
+        start = q if self._setpoint is None else self._setpoint.q
+        return self._guard.clip(start, target)
 
     def _arrived(self, obs: dict[str, np.ndarray], target: np.ndarray, grip: float, tuning: SettleTuning) -> bool:
         if not np.all(np.abs(obs[_JOINT_POS] - target) < tuning.tolerance_rad):
@@ -793,7 +810,7 @@ class _Arm(DriverRun[command.CommandType]):
         target: np.ndarray | None = None  # stays None for a malformed command, which the arm never sees
         try:
             asked = self.finite_target(call.request, q)
-            target = np.clip(asked, *self._joint_range)
+            target = self._guarded(q, asked)
             reference = yield from self._settle_onto(
                 target, _OPEN_GRIP, self.move_tuning, interrupt_on_stop=True, within_joint_limits=True, receipt=receipt
             )
@@ -919,6 +936,7 @@ class Robot(pimm.ControlSystem):
         move_tuning: SettleTuning = MOVE_SETTLE,
         grasp_tuning: GraspTuning | None = None,
         gripper_force_cap_n: float | None = None,
+        box: 'sk.Box | None' = None,
         connect: Callable = _connect,
     ) -> None:
         """
@@ -941,6 +959,8 @@ class Robot(pimm.ControlSystem):
             above 0 closes slower. None or 0 sets no force cap, but a ``grasp_tuning`` still caps the launch at its
             ``touch_effort_nm``. i2rt's own limiter still holds a stalled gripper with its force limit, which the arm
             meta names. i2rt's sim chain runs no cap.
+        :param box: The sides of the work space in the world frame. The guard keeps each command inside them, and the
+            links clear of each other. None runs no guard. A box needs ``shared_kinematics``.
         :param connect: ``(channel, sim, compensation) -> i2rt Robot`` factory; the fake-mode smoke
             injects ``_FakeYam``.
         """
@@ -964,6 +984,7 @@ class Robot(pimm.ControlSystem):
         self._sim = sim
         self._compensation = compensation
         self._connect = connect
+        self._guard = None if box is None else YamGuard(box, self._base_pose)
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
@@ -1082,6 +1103,7 @@ class Robot(pimm.ControlSystem):
                 self._gripper_force_cap_n,
                 self._take_gripper_force_cap,
                 self._grasp_tuning,
+                self._guard,
             )
             # rules-allow: swallowed-error — a chain fault comes back, and any other is raised again, after the shutdown
             try:
