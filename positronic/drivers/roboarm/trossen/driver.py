@@ -30,7 +30,7 @@ import numpy as np
 import pimm
 from positronic import geom
 from positronic.drivers import vendor_import
-from positronic.drivers.utils import CommandReceipt, DriverRun, MoveStatus
+from positronic.drivers.utils import CommandReceipt, DriverRun, Moves, MoveStatus, grip_setpoint
 
 from .. import RobotStatus, State, command
 from ..models import TROSSEN_JOINT_NAMES, bundled_trossen_model
@@ -166,12 +166,14 @@ class _Arm(DriverRun[command.CommandType]):
         ip: str,
         sync_move: pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus],
         async_move: pimm.SignalReceiver[command.CommandType],
+        fingers: Moves[float],
         out: pimm.SignalEmitter[TrossenState],
         grip_out: pimm.SignalEmitter[float],
         should_stop: pimm.SignalReceiver,
         clock: pimm.Clock,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_HZ)
+        self.fingers = fingers
         self.driver = driver
         self.ip = ip
         self.out = out
@@ -322,6 +324,7 @@ class _Arm(DriverRun[command.CommandType]):
     def __exit__(self, exc_type, exc: BaseException | None, tb) -> None:
         """Answer whatever was waiting on a move; ``_opened`` takes the arm back to idle."""
         self.moves.abandon(exc)
+        self.fingers.abandon(exc)
 
     def read(self) -> None:
         """Take the whole arm off the link, once a tick.
@@ -383,17 +386,6 @@ class _Arm(DriverRun[command.CommandType]):
         step = np.clip(self._wanted - self._target, -self._step_max, self._step_max)
         if np.any(step):
             self._target, self._arm_unsent = self._target + step, True
-
-    def hold_grip(self, grip: float) -> None:
-        """Hold the fingers at ``grip``, and refuse one that is not a number.
-
-        ``np.clip`` carries a NaN through, and the controller takes whatever finger position it is handed.
-        ``advance`` walks the setpoint there, by what the finger drive may travel in a tick.
-        """
-        if not np.isfinite(grip):
-            self.complain(f'The arm at {self.ip} was asked to grip at {grip}', key='grip refused')
-            return
-        self._grip_wanted, self._grip_unsent = float(np.clip(grip, 0.0, 1.0)), True
 
     @property
     def asked_pose(self) -> geom.Transform3D:
@@ -654,6 +646,8 @@ class _Arm(DriverRun[command.CommandType]):
                 # The new session holds the arm where it reads, and a move in flight refuses every request
                 # that would resend its target, so waiting out its deadline is all it could do.
                 self.moves.fail(ConnectionError(f'the link to the arm at {self.ip} dropped during the move'))
+            if self.fingers.active:
+                self.fingers.fail(ConnectionError(f'the link to the arm at {self.ip} dropped during the grip'))
             self.take_control()
         # rules-allow: swallowed-error — an arm still out of reach reads ERROR; the next attempt tries again
         except trossen_arm.RuntimeError as exc:
@@ -668,10 +662,11 @@ class _Arm(DriverRun[command.CommandType]):
         self._note_link(now)
         logger.info(f'The arm at {self.ip} answers again')
 
-    def drive(self, grip: float | None) -> None:
-        """Take this tick's request and ``grip``, and put the setpoint they ask for on the link."""
-        if grip is not None:
-            self.hold_grip(grip)
+    def drive(self) -> None:
+        """Take this tick's requests for the arm and the fingers, and put the setpoint they ask for on the link."""
+        # `advance` walks the finger setpoint to the grip, by what the finger drive may travel in a tick
+        if (grip := grip_setpoint(self.fingers, self._grip_of(self._output), self.clock.now())) is not None:
+            self._grip_wanted, self._grip_unsent = grip, True
         self.settle()
         asked = self.moves.next_request()
         receipt = self.moves.take()
@@ -746,8 +741,8 @@ _REST_JOINTS = np.zeros(6)
 class Robot(pimm.ControlSystem):
     """Drives one Trossen WidowX AI arm over Ethernet, in the arm base frame.
 
-    The gripper shares the arm's controller, so this driver carries the ``grip``/``target_grip`` ports
-    (SO-101 precedent).
+    The gripper shares the arm's controller, so this driver carries the ``grip``/``target_grip``/``sync_grip``
+    ports (SO-101 precedent).
     """
 
     def __init__(self, ip: str, home_joints: Sequence[float], *, connect: Callable[[str], Any] = _connect) -> None:
@@ -765,13 +760,17 @@ class Robot(pimm.ControlSystem):
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
         self.target_grip = pimm.ControlSystemReceiver[float](self)
+        self.sync_grip = pimm.calls.ControlSystemHandler[float, MoveStatus](self)
         self.state = pimm.ControlSystemEmitter[TrossenState](self)
         self.grip = pimm.ControlSystemEmitter[float](self)
         self.robot_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         with _opened(self._connect, self._ip) as driver:
-            arm = _Arm(driver, self._ip, self.sync_move, self.commands, self.state, self.grip, should_stop, clock)
+            fingers = Moves[float](self.sync_grip, self.target_grip)
+            arm = _Arm(
+                driver, self._ip, self.sync_move, self.commands, fingers, self.state, self.grip, should_stop, clock
+            )
             with arm:
                 self.robot_meta.emit(bundled_trossen_model())
                 yield from arm.taking_control()
@@ -788,9 +787,10 @@ class Robot(pimm.ControlSystem):
                         arm.stand_down()
                         arm.settle()
                     else:
-                        arm.drive(pimm.value_updated(self.target_grip))
+                        arm.drive()
                     arm.publish()
                     arm.moves.answer()
+                    arm.fingers.answer()
                     yield arm.limiter.wait()
 
                 # The controller holds the arm only at rest; `_opened` sets it idle, and idle anywhere else

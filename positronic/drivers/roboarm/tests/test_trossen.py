@@ -377,7 +377,7 @@ def test_a_grip_that_is_not_a_number_leaves_the_fingers_alone(caplog):
     next(loop)
 
     assert len(arm.goals) + len(arm.gripper_goals) == written
-    assert 'grip at nan' in caplog.text
+    assert 'nan is not a grip width' in caplog.text
 
 
 def test_a_streamed_command_the_arm_cannot_be_put_at_leaves_it_where_it_is(monkeypatch):
@@ -581,6 +581,25 @@ def test_a_sync_move_answers_once_the_arm_reads_back_at_its_target(world):
     answer.result()
 
     np.testing.assert_allclose(states.emitted[-1][1].q, JOGGED, atol=0.1)
+
+
+def test_a_sync_grip_answers_once_the_fingers_read_back_at_it(world):
+    arm = FakeArm()
+    driver, _, loop = _driven(arm)
+    caller = pimm.calls.ControlSystemCaller[float, None](driver)
+    wire_call(world, caller, driver.sync_grip)
+    _homed(loop)
+
+    answer = caller(0.0)
+    next(loop)
+    assert not answer.done(), 'the fingers had not travelled yet'
+    for _ in range(400):
+        if answer.done():
+            break
+        next(loop)
+    answer.result()
+
+    assert arm.gripper_goals[-1] == pytest.approx(GRIP_TRAVEL_M)
 
 
 def test_a_move_the_world_stops_under_is_handed_back_to_its_asker(world):
