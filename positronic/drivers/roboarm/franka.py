@@ -28,7 +28,7 @@ from positronic.drivers.utils import (
     log_failure,
 )
 
-from . import RobotStatus, State, command
+from . import BoxSide, GuardReport, RobotStatus, State, command
 from .ik import frame_transform
 from .models import FLANGE_LINK, GRIPPER_SITE, attach_robotiq_2f85, bundled_franka_model
 
@@ -50,6 +50,8 @@ with vendor_import(
 logger = logging.getLogger(__name__)
 
 _QUAT = geom.Rotation.Representation.QUAT
+# The key of the self-collision check in ``pf.State.bindings``.
+_SELF_COLLISION_BINDINGS = 'self'
 
 
 @functools.cache
@@ -88,7 +90,14 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     EE_POSE_OFFSET = DQ_OFFSET + 7
     EE_WRENCH_OFFSET = EE_POSE_OFFSET + 7
     STATUS_OFFSET = EE_WRENCH_OFFSET + 6
-    TOTAL = STATUS_OFFSET + 1
+    # 1 while the arm holds a workspace box; the guard slots after it hold a report only then.
+    BOUNDS_ENABLED_OFFSET = STATUS_OFFSET + 1
+    BINDINGS_OFFSET = BOUNDS_ENABLED_OFFSET + 1
+    SELF_BINDINGS_OFFSET = BINDINGS_OFFSET + len(BoxSide)
+    DEEPEST_OFFSET = SELF_BINDINGS_OFFSET + 1
+    # NaN before the first move.
+    COMMITTED_TARGET_OFFSET = DEEPEST_OFFSET + len(BoxSide)
+    TOTAL = COMMITTED_TARGET_OFFSET + 7
 
     def __init__(self):
         super().__init__(shape=(FrankaState.TOTAL,), dtype=np.float32)
@@ -117,6 +126,20 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     def status(self) -> RobotStatus:
         return RobotStatus(int(self.array[FrankaState.STATUS_OFFSET]))
 
+    @property
+    def guard(self) -> GuardReport | None:
+        if not self.array[FrankaState.BOUNDS_ENABLED_OFFSET]:
+            return None
+        bindings = self.array[FrankaState.BINDINGS_OFFSET : FrankaState.BINDINGS_OFFSET + len(BoxSide)]
+        deepest = self.array[FrankaState.DEEPEST_OFFSET : FrankaState.DEEPEST_OFFSET + len(BoxSide)]
+        target = self.array[FrankaState.COMMITTED_TARGET_OFFSET : FrankaState.COMMITTED_TARGET_OFFSET + 7].copy()
+        return GuardReport(
+            bindings={side: int(count) for side, count in zip(BoxSide, bindings, strict=True)},
+            self_bindings=int(self.array[FrankaState.SELF_BINDINGS_OFFSET]),
+            deepest={side: float(depth) for side, depth in zip(BoxSide, deepest, strict=True)},
+            committed_target=None if np.isnan(target).any() else target,
+        )
+
     def encode(self, state: pf.State, status: RobotStatus):
         self.array[FrankaState.Q_OFFSET : FrankaState.Q_OFFSET + 7] = state.q
         self.array[FrankaState.DQ_OFFSET : FrankaState.DQ_OFFSET + 7] = state.dq
@@ -124,6 +147,24 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
         self.array[FrankaState.EE_POSE_OFFSET : FrankaState.EE_POSE_OFFSET + 7] = gripper.as_vector(_QUAT)
         self.array[FrankaState.EE_WRENCH_OFFSET : FrankaState.EE_WRENCH_OFFSET + 6] = state.ee_wrench
         self.array[FrankaState.STATUS_OFFSET] = status.value
+        self._encode_guard(state)
+
+    def _encode_guard(self, state: pf.State) -> None:
+        """Write the report of the guard, or zeros with no box. A side that is not a ``BoxSide`` raises ValueError."""
+        self.array[FrankaState.BOUNDS_ENABLED_OFFSET : FrankaState.TOTAL] = 0.0
+        if not state.bounds_enabled:
+            return
+        self.array[FrankaState.BOUNDS_ENABLED_OFFSET] = 1.0
+        sides = list(BoxSide)
+        for name, count in state.bindings.items():
+            if name == _SELF_COLLISION_BINDINGS:
+                self.array[FrankaState.SELF_BINDINGS_OFFSET] = count
+            else:
+                self.array[FrankaState.BINDINGS_OFFSET + sides.index(BoxSide(name))] = count
+        for name, depth in state.deepest.items():
+            self.array[FrankaState.DEEPEST_OFFSET + sides.index(BoxSide(name))] = depth
+        target = state.committed_target
+        self.array[FrankaState.COMMITTED_TARGET_OFFSET : FrankaState.TOTAL] = np.nan if target is None else target
 
 
 def _revolute_joint_names(urdf_xml):
