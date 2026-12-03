@@ -33,9 +33,6 @@ _ABC_SRC = _ABC_CACHE / 'src'
 
 # ABC declares ``requires-python = ">=3.10"``, so uv would otherwise inherit positronic's interpreter.
 _ABC_PYTHON = '3.12'
-# Installing the ABC project itself would pull its CUDA torch and mujoco-warp.
-# The environment installs only these of its packages.
-_ABC_PACKAGES = ('mujoco', 'gymnasium', 'numpy', 'tyro')
 # On another MuJoCo version, the same actions give other contact rollouts, so every version is pinned.
 # A MuJoCo pin outside the requirement that ABC declares makes the install fail.
 _ABC_CONSTRAINTS = Path(__file__).parent / 'abc_constraints.txt'
@@ -45,6 +42,10 @@ _PREPARE_ONE_TASK = '--sim-task'
 _PREPARE_EVERY_TASK = '--sim'
 # `--sim` leaves out the RoboCasa packs that inhand_transfer needs; `--sim-task` adds them for that task.
 _PREPARE_ROBOCASA = '--sim-robocasa'
+
+# Installing the ABC project itself would pull its CUDA torch and mujoco-warp.
+# The environment installs only these of its packages.
+_ABC_PACKAGES = ('mujoco', 'gymnasium', 'numpy', 'tyro')
 
 
 def _abc_requirements(src: Path) -> list[str]:

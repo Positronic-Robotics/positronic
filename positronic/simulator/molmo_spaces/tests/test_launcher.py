@@ -12,14 +12,6 @@ from packaging.version import Version
 
 from positronic.simulator.molmo_spaces import launcher
 
-_MAIN_LOCK = Path(__file__).resolve().parents[4] / 'uv.lock'
-
-
-# What MolmoSpaces declares, in the form of its `pyproject.toml`: a base requirement and one per extra. No
-# environment of the tests installs these names, so the check finds each one only in the test's own site.
-_BASE, _ENGINE = 'molmo-test-base', 'molmo-test-engine'
-_DECLARED = (_BASE, f'{_ENGINE}~=3.5.0; extra == "mujoco"', f'{_ENGINE}==3.7.1; extra == "mujoco-filament"')
-
 
 class _Site:
     """A directory of installed package metadata, which the requirements check reads from ``PYTHONPATH``."""
@@ -32,6 +24,12 @@ class _Site:
         info.mkdir(parents=True)
         lines = ['Metadata-Version: 2.1', f'Name: {name}', f'Version: {version}']
         (info / 'METADATA').write_text('\n'.join([*lines, *(f'Requires-Dist: {r}' for r in requires)]) + '\n')
+
+
+# What MolmoSpaces declares, in the form of its `pyproject.toml`: a base requirement and one per extra. No
+# environment of the tests installs these names, so the check finds each one only in the test's own site.
+_BASE, _ENGINE = 'molmo-test-base', 'molmo-test-engine'
+_DECLARED = (_BASE, f'{_ENGINE}~=3.5.0; extra == "mujoco"', f'{_ENGINE}==3.7.1; extra == "mujoco-filament"')
 
 
 @pytest.fixture
@@ -100,6 +98,9 @@ def _constrained_version(name: str) -> Version:
     (pin,) = (requirement for requirement in _requirements(launcher._MOLMO_CONSTRAINTS) if requirement.name == name)
     (exact,) = pin.specifier
     return Version(exact.version)
+
+
+_MAIN_LOCK = Path(__file__).resolve().parents[4] / 'uv.lock'
 
 
 def _locked_version(name: str) -> Version:

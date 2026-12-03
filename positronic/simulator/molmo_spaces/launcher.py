@@ -36,16 +36,16 @@ _MOLMO_SRC = Path.home() / '.cache' / 'positronic' / 'molmospaces' / 'src'
 _MOLMO_CONSTRAINTS = Path(__file__).parent / 'molmo_constraints.txt'
 # Packages that upstream requires and the eval never imports, removed so that the install needs no C compiler.
 _MOLMO_OVERRIDES = Path(__file__).parent / 'molmo_overrides.txt'
-# Upstream tests MolmoSpaces only in the ranges that it declares, and the constraints or the overrides can move a
-# package out of its range. MolmoSpaces declares `mujoco~=3.5.0`, so this environment stays on MuJoCo 3.5.
-_REQUIREMENTS_CHECK = Path(__file__).parent / 'requirements_check.py'
-# What the check imports beyond the MolmoSpaces environment.
-_REQUIREMENTS_CHECK_DEPS = ('packaging',)
 
 # MolmoSpaces requires Python 3.11. Filament benchmarks need the alternative mujoco-filament extra.
 # The robot configs import the G1 robot at module level, so every install needs the g1_humanoid extra.
 _MOLMO_PYTHON = '3.11'
 _MOLMO_EXTRAS = ('mujoco', 'g1_humanoid')
+# Upstream tests MolmoSpaces only in the ranges that it declares, and the constraints or the overrides can move a
+# package out of its range. MolmoSpaces declares `mujoco~=3.5.0`, so this environment stays on MuJoCo 3.5.
+_REQUIREMENTS_CHECK = Path(__file__).parent / 'requirements_check.py'
+# What the check imports beyond the MolmoSpaces environment.
+_REQUIREMENTS_CHECK_DEPS = ('packaging',)
 
 
 def ensure_molmo_venv() -> Path:
