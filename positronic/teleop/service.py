@@ -6,7 +6,8 @@ components only in its client stack. The service keeps the trial state and the c
 teleoperator stays in this process. The headset page shows the camera images of the run and the state of the trial.
 The teleoperator uses the buttons of the right controller. In a bimanual session, the left controller drives the left
 arm. In a takeover session the person is the teleoperator of a DAgger run: the policy drives until the person takes
-over with the clutch or B.
+over with the clutch or B. The text of the service names a button by its Quest name and its PlayStation VR2 name, such
+as B/Circle.
 """
 
 import _thread
@@ -72,7 +73,8 @@ class Button(IntEnum):
     STICK = 3
     A = 4
     B = 5
-    # The left controller has X and Y at the indices of A and B.
+    # The left controller has X and Y at the indices of A and B. The PlayStation VR2 has Cross, Circle, Square and
+    # Triangle at the indices of A, B, X and Y.
     X = 4
 
 
@@ -243,7 +245,7 @@ class TrialState:
 
 
 # The use of Y on the left controller, at the bottom of the view
-CAMERA_HINT = 'Y: next camera. Hold Y: panel'
+CAMERA_HINT = 'Y/Triangle: next camera. Hold Y/Triangle: panel'
 # The width of the column of the view that shows the other cameras of the session, half the width of the main camera
 OTHERS_WIDTH = VIEW_SIZE[0] // 2
 
@@ -828,7 +830,7 @@ class TeleopService:
             case Phase.IDLE | Phase.HEADS_UP:
                 return ViewText(('Waiting for a trial',), footer)
             case Phase.READY_WAIT:
-                return ViewText(('Human trial', 'B: Ready', 'Stick: Cancel'), footer)
+                return ViewText(('Human trial', 'B/Circle: Ready', 'Stick: Cancel'), footer)
             case Phase.ENDED:
                 return ViewText(('The trial ended', 'Give the verdict on the console'), footer)
         if snapshot.shown is not None:
@@ -837,18 +839,18 @@ class TeleopService:
             return ViewText(('Trial starting: waiting for the robot',), footer)
         controls = self._control_lines(snapshot.controls, snapshot.connection_lost)
         if not snapshot.takeover:
-            lines = (*controls, 'Hold B: Complete. Hold the stick: Give up')
+            lines = (*controls, 'Hold B/Circle: Complete. Hold the stick: Give up')
         elif snapshot.teleoperator_drives:
             lines = ('You drive', *controls, 'Stick: Hand back')
         else:
-            lines = ('The policy drives', *controls, 'B: Hold')
+            lines = ('The policy drives', *controls, 'B/Circle: Hold')
         return ViewText((snapshot.state.task, *lines) if task else lines, footer)
 
     # The RGB colour behind the control line of an arm whose control is on, and off
     CONTROL_ON_COLOUR = (6, 214, 160)
     CONTROL_OFF_COLOUR = (255, 209, 102)
     # The button that turns control on and off, by controller
-    CLUTCH_BUTTONS = {LEFT: 'X', RIGHT: 'A'}
+    CLUTCH_BUTTONS = {LEFT: 'X/Square', RIGHT: 'A/Cross'}
 
     def _shown_camera(self) -> str | None:
         """The camera that the headset shows. Hold the lock."""
@@ -904,13 +906,13 @@ class TeleopService:
                 self._changed.wait(min(left, self.CANCEL_POLL_SEC))
             ready, tracked_in_wait = self._ready, self._tracked_at_ns != tracked_at_before
             if ready is ReadyAnswer.READY:
-                self._set_phase(Phase.RUNNING, 'B: Ready')
+                self._set_phase(Phase.RUNNING, 'B/Circle: Ready')
                 self._trackers = {
                     arm: Tracker(settings.operator(), self.controller_axes) for arm in settings.arms.value
                 }
                 # In UMI mode control comes on with the trackers
                 for arm in [arm for arm, tracker in self._trackers.items() if tracker.on]:
-                    self._log(f'{self._arm_name(arm)} on (B: Ready, in UMI mode)')
+                    self._log(f'{self._arm_name(arm)} on (B/Circle: Ready, in UMI mode)')
             elif self._stopping or cancelled.is_set():
                 self._clear_trial('the session closed before Ready')
             elif ready is ReadyAnswer.CANCELLED:
@@ -1014,11 +1016,11 @@ class TeleopService:
         for source, event in events:
             match event:
                 case Event.COMPLETE:
-                    return self._end_trial(PolicyEnd.COMPLETE, 'hold B: Complete')
+                    return self._end_trial(PolicyEnd.COMPLETE, 'hold B/Circle: Complete')
                 case Event.GIVE_UP:
                     return self._end_trial(PolicyEnd.GIVE_UP, 'hold the stick: Give up')
                 case Event.TAKE_OVER:
-                    self._switch(event, 'B: Take over')
+                    self._switch(event, 'B/Circle: Take over')
                 case Event.HAND_BACK:
                     self._switch(event, 'the stick: Hand back')
                 case Event.CLUTCH if self._takeover:

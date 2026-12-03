@@ -103,8 +103,9 @@ controller, as for one arm.
 
 When the left controller is not tracked for 0.5 s, control of the left arm goes off. The right arm does the same with
 the right controller. The headset video shows the control state of each arm on its own line, for example
-`Left on (X: off)` and `Right off (A: on)`. When no controller data comes in the silence limit, the line gives the
-cause, for example `Control off: connection lost (A: on)`. Control stays off when the data comes again, until a press of
+`Left on (X/Square: off)` and `Right off (A/Cross: on)`. The text in the headset video names each button by its Quest
+name and its PlayStation VR2 name. When no controller data comes in the silence limit, the line gives the cause, for
+example `Control off: connection lost (A/Cross: on)`. Control stays off when the data comes again, until a press of
 A or X. The service logs each change of the phase and of control, with its cause. The window and the phone page show
 "Control on" while control of at least one arm is on.
 
@@ -344,8 +345,8 @@ correct it. `Teleoperator` of `positronic.dagger` runs the session as its consol
   each arm.
 - A press before the first frame of the trial does nothing, so the policy drives the first step.
 - No hold ends the trial. The episode ends at its time limit, or when the rig operator ends it.
-- The headset shows "The policy drives" with the control line of each arm and "B: Hold", or "You drive" with the
-  control line of each arm and "Stick: Hand back".
+- The headset shows "The policy drives" with the control line of each arm and "B/Circle: Hold", or "You drive" with
+  the control line of each arm and "Stick: Hand back".
 
 When control of an arm comes on, in any session, the grip holds at the last grip command of the arm in the trial, or at
 the grip of the arm before the first. In a takeover trial, each takeover and each Hand back clear the last grip command.
