@@ -151,6 +151,11 @@ class _Part(Enum):
     GRIPPER = 'gripper'
 
 
+# The actuator dynamics under which a position actuator holds its joint at the control value: none, or a filter of the
+# control value. An integrator holds the joint at the integral of the control value.
+_HOLDING_DYNAMICS = (mujoco.mjtDyn.mjDYN_NONE, mujoco.mjtDyn.mjDYN_FILTER, mujoco.mjtDyn.mjDYN_FILTEREXACT)
+
+
 class _Models:
     """The arm model and the gripper model of a spec, each compiled alone, with names before the prefix."""
 
@@ -182,6 +187,7 @@ class _Models:
         joint = model.actuator_trnid[index, 0]
         return (
             mujoco.mjtJoint(model.jnt_type[joint]) in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE)
+            and mujoco.mjtDyn(model.actuator_dyntype[index]) in _HOLDING_DYNAMICS
             and model.actuator_gaintype[index] == mujoco.mjtGain.mjGAIN_FIXED
             and model.actuator_biastype[index] == mujoco.mjtBias.mjBIAS_AFFINE
             and math.isclose(model.actuator_gear[index, 0], 1.0)

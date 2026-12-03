@@ -269,8 +269,17 @@ def test_the_scene_takes_each_kind_of_option_value_that_a_model_gives(tmp_path):
     assert model.opt.disableflags == mujoco.mjtDisableBit.mjDSBL_CONTACT
 
 
-def _option_model(option: str) -> mujoco.MjSpec:
-    return mujoco.MjSpec.from_string(f'<mujoco>{option}</mujoco>')
+_ARM_OPTION = '<option integrator="implicitfast"/>'
+_GRIPPER_OPTION = '<option cone="elliptic" impratio="10"/>'
+
+
+def _scene_with_options(tmp_path: Path, arm_option: str, scene: mujoco.MjSpec | None = None) -> mujoco.MjModel:
+    """The compiled scene of the two-arm spec when its arm model gives ``arm_option`` and its gripper model none."""
+    _edit_model(tmp_path, 'fake_arm.xml', _ARM_OPTION, arm_option)
+    _edit_model(tmp_path, 'fake_gripper.xml', _GRIPPER_OPTION, '')
+    path = _write_spec(tmp_path)
+    model, _ = _compiled(build.build(robot_spec.load(path), path, spec_source.model_directory(path), scene))
+    return model
 
 
 # A value of each option field that is not a field of bits, as the model file writes it.
@@ -281,7 +290,7 @@ _OPTION_VALUES = {
     'ls_tolerance': '0.02',
     'noslip_tolerance': '1e-5',
     'ccd_tolerance': '1e-5',
-    'sleep_tolerance': '1e-3',
+    'sleep_tolerance': '1e-2',
     'gravity': '0 0 -1',
     'wind': '1 0 0',
     'magnetic': '0 1 0',
@@ -290,7 +299,7 @@ _OPTION_VALUES = {
     'o_margin': '0.1',
     'o_solref': '0.03 1',
     'o_solimp': '0.8 0.9 0.01 0.5 2',
-    'o_friction': '1 1 0.005 0.0001 0.0001',
+    'o_friction': '0.5 0.5 0.01 0.001 0.001',
     'integrator': 'RK4',
     'cone': 'elliptic',
     'jacobian': 'sparse',
@@ -304,33 +313,30 @@ _OPTION_VALUES = {
 }
 
 
-@pytest.mark.parametrize('field', [field for field in build._OPTION_FIELDS if field not in build._OPTION_BITS])
-def test_a_model_that_gives_one_option_field_gives_only_that_field(field):
-    model = _option_model(f'<option {field}="{_OPTION_VALUES[field]}"/>')
+@pytest.mark.parametrize('field', list(_OPTION_VALUES))
+def test_the_scene_takes_an_option_field_that_a_model_gives_and_keeps_each_other_option(tmp_path, field):
+    option = f'<option {field}="{_OPTION_VALUES[field]}"/>'
 
-    assert list(build._given_options(model)) == [(field, None)]
+    model = _scene_with_options(tmp_path, option)
 
-
-def _bit(flag: mujoco.mjtDisableBit | mujoco.mjtEnableBit) -> int:
-    return flag.value.bit_length() - 1
-
-
-def test_a_model_gives_each_flag_and_actuator_group_that_its_file_gives():
-    model = _option_model(
-        '<option actuatorgroupdisable="1 2"><flag contact="disable" gravity="enable" energy="enable"/></option>'
-    )
-
-    assert build._given_options(model) == {
-        ('disableflags', _bit(mujoco.mjtDisableBit.mjDSBL_CONTACT)): 1,
-        ('disableflags', _bit(mujoco.mjtDisableBit.mjDSBL_GRAVITY)): 0,
-        ('enableflags', _bit(mujoco.mjtEnableBit.mjENBL_ENERGY)): 1,
-        ('disableactuator', 1): 1,
-        ('disableactuator', 2): 1,
-    }
+    alone = mujoco.MjSpec.from_string(f'<mujoco>{option}</mujoco>').compile()
+    for name in (*_OPTION_VALUES, 'disableflags', 'enableflags', 'disableactuator'):
+        np.testing.assert_array_equal(getattr(model.opt, name), getattr(alone.opt, name), err_msg=name)
 
 
-_ARM_OPTION = '<option integrator="implicitfast"/>'
-_GRIPPER_OPTION = '<option cone="elliptic" impratio="10"/>'
+def test_the_scene_takes_each_flag_and_actuator_group_that_a_model_gives_and_keeps_each_other_bit(tmp_path):
+    disable, enable = mujoco.mjtDisableBit, mujoco.mjtEnableBit
+    scene = mujoco.MjSpec()
+    scene.option.disableflags = disable.mjDSBL_GRAVITY.value | disable.mjDSBL_WARMSTART.value
+    scene.option.enableflags = enable.mjENBL_OVERRIDE.value
+    scene.option.disableactuator = 1 << 3
+    option = '<option actuatorgroupdisable="1 2"><flag contact="disable" gravity="enable" energy="enable"/></option>'
+
+    model = _scene_with_options(tmp_path, option, scene)
+
+    assert model.opt.disableflags == disable.mjDSBL_CONTACT.value | disable.mjDSBL_WARMSTART.value
+    assert model.opt.enableflags == enable.mjENBL_OVERRIDE.value | enable.mjENBL_ENERGY.value
+    assert model.opt.disableactuator == 1 << 1 | 1 << 2 | 1 << 3
 
 
 @pytest.mark.parametrize(
@@ -367,6 +373,15 @@ def test_the_model_check_refuses_two_models_that_give_an_option_different_values
     ]
 
 
+# Each value of an option field of an enum, as the model file writes it, in the order of the enum.
+_ENUM_WORDS = {
+    'integrator': ('Euler', 'RK4', 'implicit', 'implicitfast', 'discrete'),
+    'cone': ('pyramidal', 'elliptic'),
+    'jacobian': ('dense', 'sparse', 'auto'),
+    'solver': ('PGS', 'CG', 'Newton'),
+}
+
+
 @pytest.mark.parametrize(
     ('field', 'enum'),
     [
@@ -376,12 +391,27 @@ def test_the_model_check_refuses_two_models_that_give_an_option_different_values
         ('solver', mujoco.mjtSolver),
     ],
 )
-def test_the_option_words_are_the_words_of_the_model_file_for_each_enum_value(field, enum):
-    words = build._OPTION_WORDS[field]
+def test_the_enum_words_of_the_tests_are_every_value_of_the_enum_in_order(field, enum):
+    options = [
+        mujoco.MjSpec.from_string(f'<mujoco><option {field}="{word}"/></mujoco>').option for word in _ENUM_WORDS[field]
+    ]
 
-    values = [getattr(_option_model(f'<option {field}="{word}"/>').option, field) for word in words]
+    assert [getattr(option, field) for option in options] == [member.value for member in enum.__members__.values()]
 
-    assert values == [member.value for member in enum.__members__.values()]
+
+@pytest.mark.parametrize(('field', 'word'), [(field, word) for field, words in _ENUM_WORDS.items() for word in words])
+def test_a_problem_names_the_value_of_an_enum_option_as_the_model_file_writes_it(tmp_path, field, word):
+    other = next(each for each in _ENUM_WORDS[field] if each != word)
+    _edit_model(tmp_path, 'fake_arm.xml', _ARM_OPTION, f'<option {field}="{other}"/>')
+    _edit_model(tmp_path, 'fake_gripper.xml', _GRIPPER_OPTION, f'<option {field}="{word}"/>')
+
+    with pytest.raises(SpecError) as error:
+        _build(_write_spec(tmp_path))
+
+    assert error.value.problems == [
+        f'models.mujoco.gripper.model: the model gives the option {field} {word}, and the model of models.mujoco.arm '
+        f'gives {field} {other}; the scene has one value of each option, so the two models cannot be used together'
+    ]
 
 
 def _set(value: Any, *path: str) -> Callable[[dict[str, Any]], None]:
@@ -729,11 +759,25 @@ def test_the_joints_of_an_arm_are_its_position_actuators_and_not_a_motor(tmp_pat
     [
         '<position name="joint3_geared" joint="joint3" gear="2" kp="50"/>',
         '<general name="joint3_offset" joint="joint3" gainprm="50" biastype="affine" biasprm="0.1 -50 0"/>',
+        '<intvelocity name="joint3_integral" joint="joint3" kp="50" actrange="-1 1"/>',
     ],
-    ids=['gear', 'bias_offset'],
+    ids=['gear', 'bias_offset', 'integrator'],
 )
 def test_an_actuator_that_holds_its_joint_away_from_its_control_value_is_not_a_joint_of_the_arm(tmp_path, actuator):
     _edit_model(tmp_path, 'fake_arm.xml', '</actuator>', f'  {actuator}\n  </actuator>')
+
+    robot = _build(_write_spec(tmp_path))
+
+    assert robot.bindings['robot_command.right'].actuators == ('right_joint1', 'right_joint2', 'right_joint3')
+
+
+def test_a_position_actuator_with_a_time_constant_is_a_joint_of_the_arm(tmp_path):
+    _edit_model(
+        tmp_path,
+        'fake_arm.xml',
+        'name="joint3" joint="joint3" kp="50"',
+        'name="joint3" joint="joint3" kp="50" timeconst="0.01"',
+    )
 
     robot = _build(_write_spec(tmp_path))
 
