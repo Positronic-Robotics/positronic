@@ -275,13 +275,13 @@ class _Run:
         while not self.ended and not until() and self.clock.now() < deadline:
             self.tick()
 
-    def ready(self) -> None:
-        """Tick up to 30 s until the driver reports a state that is not busy: a ready arm, or a fault."""
-        self.run_for(30.0, until=lambda: bool(self.states.emitted) and not self._busy(self.states.emitted[-1][1]))
-
     @staticmethod
     def _busy(state: State | DeviceFault) -> bool:
         return isinstance(state, State) and state.status == RobotStatus.BUSY
+
+    def ready(self) -> None:
+        """Tick up to 30 s until the driver reports a state that is not busy: a ready arm, or a fault."""
+        self.run_for(30.0, until=lambda: bool(self.states.emitted) and not self._busy(self.states.emitted[-1][1]))
 
     def apply(self, step: Step) -> MoveStatus | Exception | None:
         """Send ``step`` to the driver; a blocking step waits up to 10 s and gives the answer."""

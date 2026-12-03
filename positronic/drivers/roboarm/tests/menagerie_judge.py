@@ -47,25 +47,6 @@ class Part:
 class MenagerieYam:
     """The Menagerie YAM arm with its ``linear_4310`` gripper, mounted at ``base_pose`` in the world frame."""
 
-    def __init__(self, base_pose: geom.Transform3D):
-        self.model = mujoco.MjModel.from_xml_path(str(MODEL_PATH))
-        self.data = mujoco.MjData(self.model)
-        world = base_pose * MENAGERIE_BASE_IN_BASE
-        self._rotation = world.rotation.as_rotation_matrix
-        self._translation = world.translation
-        self._arm_qpos = [self.model.jnt_qposadr[self.model.joint(name).id] for name in ARM_JOINTS]
-        self._finger_qpos = [self.model.jnt_qposadr[self.model.joint(name).id] for name in FINGER_JOINTS]
-        self.parts = self._parts()
-        self._geom_rows: list[tuple[int, slice, np.ndarray]] = []
-        self._part_starts = np.zeros(len(self.parts), dtype=np.intp)
-        row = 0
-        for i, part in enumerate(self.parts):
-            self._part_starts[i] = row
-            for g, local in zip(part.geoms, part.corners, strict=True):
-                self._geom_rows.append((g, slice(row, row + len(local)), local))
-                row += len(local)
-        self._world = np.empty((row, 3))
-
     def _parts(self) -> tuple[Part, ...]:
         model = self.model
         by_body: dict[str, list[int]] = {}
@@ -85,6 +66,25 @@ class MenagerieYam:
                 corners.append(vertices[ConvexHull(vertices).vertices])
             parts.append(Part(body, tuple(geoms), tuple(corners)))
         return tuple(parts)
+
+    def __init__(self, base_pose: geom.Transform3D):
+        self.model = mujoco.MjModel.from_xml_path(str(MODEL_PATH))
+        self.data = mujoco.MjData(self.model)
+        world = base_pose * MENAGERIE_BASE_IN_BASE
+        self._rotation = world.rotation.as_rotation_matrix
+        self._translation = world.translation
+        self._arm_qpos = [self.model.jnt_qposadr[self.model.joint(name).id] for name in ARM_JOINTS]
+        self._finger_qpos = [self.model.jnt_qposadr[self.model.joint(name).id] for name in FINGER_JOINTS]
+        self.parts = self._parts()
+        self._geom_rows: list[tuple[int, slice, np.ndarray]] = []
+        self._part_starts = np.zeros(len(self.parts), dtype=np.intp)
+        row = 0
+        for i, part in enumerate(self.parts):
+            self._part_starts[i] = row
+            for g, local in zip(part.geoms, part.corners, strict=True):
+                self._geom_rows.append((g, slice(row, row + len(local)), local))
+                row += len(local)
+        self._world = np.empty((row, 3))
 
     def pose(self, joints: np.ndarray, opening: float) -> None:
         """Set the arm joints and the fingers; ``opening`` is the open width as a fraction, 0 closed and 1 open."""
