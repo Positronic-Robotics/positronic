@@ -534,6 +534,8 @@ their caller. `Codec.wrap` does not take ownership of the inner run or callable 
   and whether temporal history or server session state needs resetting;
   [#789](https://github.com/Positronic-Robotics/positronic/issues/789).
 - TODO: Let a policy select which answers may wake it early with `wake_on`.
+- Blended DAgger, a selector beside `Dagger` that mixes the commands of its children by a weight;
+  [docs/blended-dagger.md](docs/blended-dagger.md) states the design and its open choices.
 - The shape of the robot description, and a server's ability to refuse one.
 - Inference input/output recording and custom signal recording.
 - Source times for observations — whether the framework passes the
