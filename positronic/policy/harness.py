@@ -514,7 +514,7 @@ class Harness(pimm.ControlSystem):
         self.commands = pimm.EmitterDict(self, names=embodiment.commands)
         self.privileged = pimm.ReceiverDict(self)
         self.ready = pimm.calls.CallerDict[None, None](self, names=embodiment.ready_handlers)
-        self.prepare = pimm.calls.CallerDict[Any, None](self, names=embodiment.prepare_handlers)
+        self.prepare = pimm.calls.CallerDict[Any, Any](self, names=embodiment.prepare_handlers)
 
         self.perform_task = pimm.calls.ControlSystemHandler[Rollout, dict[str, Any]](self)
         self.manual_command = pimm.ControlSystemReceiver(self)

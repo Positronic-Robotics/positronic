@@ -400,12 +400,14 @@ class _Arm(DriverRun[command.CommandType]):
     # How long an error the recovery does not clear holds a waiting sync move before it is refused.
     _RECOVERY_GRACE_S = 2.0
     _TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD = 0.05
+    # The goal statuses that end a move, and the answer each gives
+    _SETTLED = {pf.GoalStatus.REACHED: MoveStatus.ARRIVED, pf.GoalStatus.BOUNDED: MoveStatus.BOUNDED}
     # The FR3 model the joint names and the soft limits come from, with or without a connection to the arm.
     _FR3_URDF = (Path(__file__).resolve().parent / 'fr3.urdf').read_text()
 
     def __init__(
         self,
-        sync_move: pimm.calls.ControlSystemHandler[command.CommandType, None],
+        sync_move: pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus],
         async_move: pimm.SignalReceiver[command.CommandType],
         out: pimm.SignalEmitter[FrankaState],
         dynamics_factor: float,
@@ -434,7 +436,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._emitted_error: str | None = None
         # A sync move that arrived while the arm errors, with its receipt, held until the error clears or the grace
         # runs out.
-        self._held: tuple[pimm.calls.Call[command.CommandType, None], CommandReceipt | None] | None = None
+        self._held: tuple[pimm.calls.Call[command.CommandType, MoveStatus], CommandReceipt | None] | None = None
         self._error_started = 0.0
         self._q_at_error = np.zeros(len(_PARK_JOINTS))
         self._moved_in_error = 0.0
@@ -571,7 +573,7 @@ class _Arm(DriverRun[command.CommandType]):
 
     def next_request(
         self,
-    ) -> tuple[pimm.calls.Call[command.CommandType, None] | command.CommandType | None, CommandReceipt | None]:
+    ) -> tuple[pimm.calls.Call[command.CommandType, MoveStatus] | command.CommandType | None, CommandReceipt | None]:
         """The sync move held through an error, before anything ``moves`` is asked for, with its receipt."""
         if self._held is not None:
             held, self._held = self._held, None
@@ -646,15 +648,15 @@ class _Arm(DriverRun[command.CommandType]):
     def await_goal(
         self, should_stop: Callable[[], bool], pace: Callable[[], pimm.Command]
     ) -> Generator[pimm.Command, None, MoveStatus]:
-        """Poll the goal until the arm arrives, one poll per resume.
+        """Poll the goal until the arm settles, one poll per resume: ARRIVED, BOUNDED, or GAVE_UP on ``should_stop``.
 
         ``pace`` is what to wait between polls, and so how often the goal is asked about.
         """
         while not should_stop():
             with self.lose_control_on_failure():
                 goal = self.robot.goal()
-            if goal.status == pf.GoalStatus.REACHED:
-                return MoveStatus.ARRIVED
+            if (settled := self._SETTLED.get(goal.status)) is not None:
+                return settled
             if goal.status != pf.GoalStatus.IN_FLIGHT:
                 self.note_refusals(goal)
                 raise RuntimeError(f'the arm stopped short of its target: {goal.reason or goal.status}')
@@ -688,9 +690,9 @@ class _Arm(DriverRun[command.CommandType]):
                 cause = f'; safe inputs {triggered} are triggered' if triggered else ''
                 logger.warning(f'The arm refused a move: {goal.reason or goal.status}{cause}')
         self._refused = refused
-        # A goal the arm reached breaks the streak outright; any other unrefused one has to hold for the quiet time.
-        reached = goal.status == pf.GoalStatus.REACHED
-        if self._refusals and (reached or (not refused and self.clock.now() >= self._quiet_at)):
+        # A goal the arm settled breaks the streak outright; any other unrefused one has to hold for the quiet time.
+        settled = goal.status in self._SETTLED
+        if self._refusals and (settled or (not refused and self.clock.now() >= self._quiet_at)):
             if self._refusals > 1:  # the line above already reported a single one, with its reason
                 logger.warning(f'The arm refused {self._refusals} moves in a row; it accepts them again')
             self._refusals = 0
@@ -752,19 +754,21 @@ class _Arm(DriverRun[command.CommandType]):
         def should_stop() -> bool:
             return abandoned() or expired()
 
+        def pace() -> pimm.Command:
+            with self.lose_control_on_failure():
+                st = self.robot.state()
+            self.publish(st, RobotStatus.BUSY)
+            if st.error != 0 and not at_teardown:
+                self.robot.recover_from_errors()
+            return self.limiter.wait()
+
         try:
             self.clear_held_fault()
             self.command_target(target, mode, receipt=receipt)
-            for wait in self.await_goal(should_stop, self.limiter.wait):
-                with self.lose_control_on_failure():
-                    st = self.robot.state()
-                self.publish(st, RobotStatus.BUSY)
-                if st.error != 0 and not at_teardown:
-                    self.robot.recover_from_errors()
-                yield wait
+            settled = yield from self.await_goal(should_stop, pace)
             # The loop exits before it polls again, so a goal that landed as the deadline passed is unseen.
-            if expired():
-                self._hold_a_missed_goal(target)
+            if settled is MoveStatus.GAVE_UP and expired():
+                settled = self._hold_a_missed_goal(target)
         except Exception:
             self.moves.errored = True
             raise
@@ -776,14 +780,14 @@ class _Arm(DriverRun[command.CommandType]):
         with self.lose_control_on_failure():
             arrived = self.robot.state()
         self.publish(arrived)
-        return MoveStatus.ARRIVED
+        return settled
 
-    def _hold_a_missed_goal(self, target: np.ndarray) -> None:
-        """Hold the arm where it stands, and raise ``TimeoutError``, when the goal ``target`` is not reached."""
+    def _hold_a_missed_goal(self, target: np.ndarray) -> MoveStatus:
+        """How the goal ``target`` settled; hold the arm where it stands and raise ``TimeoutError`` if it did not."""
         with self.lose_control_on_failure():
             missed = self.robot.goal()
-        if missed.status == pf.GoalStatus.REACHED:
-            return
+        if (settled := self._SETTLED.get(missed.status)) is not None:
+            return settled
         self.note_refusals(missed)  # the hold target below replaces it, and any refusal it carries
         # The robot still tracks the goal it missed, and would resume the move once the arm comes free.
         with self.lose_control_on_failure():
@@ -838,7 +842,7 @@ class _Arm(DriverRun[command.CommandType]):
         return self._clamp(target)
 
     def sync_move(
-        self, call: pimm.calls.Call[command.CommandType, None], receipt: CommandReceipt | None = None
+        self, call: pimm.calls.Call[command.CommandType, MoveStatus], receipt: CommandReceipt | None = None
     ) -> Iterator[pimm.Command]:
         """Put the arm where ``call`` asks and answer it once the state saying so is out. ``receipt`` is of ``call``.
 
@@ -855,10 +859,10 @@ class _Arm(DriverRun[command.CommandType]):
             call.set_exception(exc)
             return
         try:
-            if (yield from self.move_to(target, cmd.mode, receipt=receipt)) is MoveStatus.ARRIVED:
-                call.set_result(None)
-            else:
+            if (settled := (yield from self.move_to(target, cmd.mode, receipt=receipt))) is MoveStatus.GAVE_UP:
                 call.set_exception(MoveAbandoned())
+            else:
+                call.set_result(settled)
         except Exception as exc:
             try:
                 if self.connected:
@@ -1050,7 +1054,7 @@ class Robot(pimm.ControlSystem):
         self._ip = ip
         self._relative_dynamics_factor = relative_dynamics_factor
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
-        self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, None](self)
+        self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
         # Answers once the arm takes moves. A failed libfranka call holds an ARM fault on ``state``; a ready call
         # answers with it, and only a recover call reconnects, through Desk.
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)

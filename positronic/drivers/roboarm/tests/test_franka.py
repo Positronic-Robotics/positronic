@@ -18,7 +18,7 @@ from positronic.drivers.roboarm import BoxSide, GuardReport, RobotStatus, comman
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import DROID_EE_FRAME
 from positronic.drivers.roboarm.tests.fakes import StopFlag
-from positronic.drivers.utils import MoveAbandoned, RecoveryOutcome, RecoveryStep
+from positronic.drivers.utils import MoveAbandoned, MoveStatus, RecoveryOutcome, RecoveryStep
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
@@ -420,9 +420,9 @@ def _drive_park(driver: franka.Robot, arm: FakeArm) -> MockClock:
     return clock
 
 
-def _mover(world: pimm.World, driver: franka.Robot) -> pimm.calls.Caller[command.CommandType, None]:
+def _mover(world: pimm.World, driver: franka.Robot) -> pimm.calls.Caller[command.CommandType, MoveStatus]:
     """A caller on ``driver.sync_move``, for a test that pumps its generator rather than running a World."""
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](driver)
     wire_call(world, caller, driver.sync_move)
     return caller
 
@@ -879,9 +879,31 @@ def test_a_sync_move_answers_once_the_arm_is_there(world):
             break
         next(loop)
 
-    answer.result()
+    assert answer.result() is MoveStatus.ARRIVED
     np.testing.assert_allclose(arm.targets[-1], JOGGED)
     np.testing.assert_allclose(arm.q, JOGGED)
+
+
+def test_a_sync_move_that_the_guard_shortened_answers_bounded(world):
+    """The guard holds the arm short of the asked target, so the asker hears BOUNDED and not ARRIVED."""
+    arm = FakeArm(PARK)
+    driver = _driver(arm, manage_desk=False)
+    stop = StopFlag()
+    clock = MockClock()
+    loop = driver.run(stop, clock)
+
+    for _ in range(2):  # through the opening move
+        next(loop)
+    arm.goal_status = franka.pf.GoalStatus.BOUNDED
+    answer = _mover(world, driver)(command.JointPosition(JOGGED))
+    for _ in range(20):
+        if answer.done():
+            break
+        next(loop)
+
+    assert answer.result() is MoveStatus.BOUNDED
+    # A settled goal is not a miss: the arm is not held where it stands
+    np.testing.assert_allclose(arm.targets[-1], JOGGED)
 
 
 def test_a_move_the_world_stops_under_is_handed_back_to_its_asker(world):
@@ -1082,6 +1104,24 @@ def test_a_move_that_lands_as_its_deadline_expires_is_an_arrival():
         next(travel)
     assert done.value.value is franka.MoveStatus.ARRIVED
     # Only the goal itself was commanded: an arrival is not answered with a hold at where the arm stands
+    assert arm.calls.count(Call.SET_TARGET_JOINTS) == 1
+
+
+def test_a_move_that_the_guard_shortened_as_its_deadline_expires_is_bounded():
+    """The deadline hides the last poll, so the late read of the goal reports how it settled."""
+    arm = FakeArm(PARK, polls_to_reach=10**9)  # it never lands on a poll of its own
+    driver = _driver(arm, manage_desk=False)
+    clock = MockClock()
+    driver.state._bind(RecordingEmitter(), clock=clock)
+    travel = _arm(driver, clock).move_to(JOGGED, None)
+
+    next(travel)  # the first poll: the goal is in flight
+    clock.advance(60.0)  # the deadline expires
+    arm.goal_status = franka.pf.GoalStatus.BOUNDED  # and the guard settles the goal in the same moment
+
+    with pytest.raises(StopIteration) as done:
+        next(travel)
+    assert done.value.value is MoveStatus.BOUNDED
     assert arm.calls.count(Call.SET_TARGET_JOINTS) == 1
 
 
