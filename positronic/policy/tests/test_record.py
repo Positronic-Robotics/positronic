@@ -53,17 +53,17 @@ def test_the_default_keeps_every_output(runtime):
 
 def test_an_empty_keep_leaves_the_control_outputs_and_the_commands(runtime):
     recorded = steps(runtime, Record(dagger(Step({}, 10), Step({'joint': 5}, 10, {'button': 'b'})), keep=()), 2)
-    assert recorded == [Step({'joint': 0}, 10, {SOURCE: 'base'}), Step({'joint': 5}, 10, {SOURCE: 'manager'})]
+    assert recorded == [Step({'joint': 0}, 10, {SOURCE: BASE}), Step({'joint': 5}, 10, {SOURCE: MANAGER})]
 
 
 def test_a_pattern_keeps_the_shadow_and_drops_the_other_outputs(runtime):
     policy = Record(dagger(Step({'joint': 5}, 10, {'button': 'b'})), keep=(f'{BASE_SHADOW}.*',))
-    assert steps(runtime, policy, 1) == [Step({'joint': 5}, 10, {SOURCE: 'manager', f'{BASE_SHADOW}.joint': 0})]
+    assert steps(runtime, policy, 1) == [Step({'joint': 5}, 10, {SOURCE: MANAGER, f'{BASE_SHADOW}.joint': 0})]
 
 
 def test_the_meta_holds_the_keep_patterns_beside_the_meta_of_the_policy():
-    policy = Record(Script(meta={keys.TYPE: 'script'}), keep=('base.*',))
-    assert policy.meta() == {keys.TYPE: 'script', KEEP: ['base.*']}
+    policy = Record(Script(meta={keys.TYPE: 'script'}), keep=(f'{BASE}.*',))
+    assert policy.meta() == {keys.TYPE: 'script', KEEP: [f'{BASE}.*']}
 
 
 def test_the_end_and_the_metadata_of_the_policy_pass_through(runtime):
