@@ -77,6 +77,11 @@ class Dagger(Policy):
                 for role, (child, run) in children.items()
             }
 
+    @staticmethod
+    def _end(runtime: Runtime, role: Role, end: PolicyEnd) -> PolicyEnd:
+        runtime.set_metadata(f'{control.CONTROL_END}.{role.value}', end.value)
+        return end
+
     def run(self, runtime: Runtime) -> PolicyRun:
         with self._children(runtime) as runs:
             owner: Dagger.Role | None = None
@@ -94,7 +99,7 @@ class Dagger(Policy):
                     **control.role_outputs(Dagger.Role.MANAGER, manager.outputs),
                 }
                 if isinstance(selected, PolicyEnd):
-                    if owner is not role:
+                    if owner is not role or manager.outputs:
                         yield Step({}, runtime.time_ns, outputs=outputs)
                     return self._end(runtime, role, selected)
                 owner = role
@@ -104,8 +109,3 @@ class Dagger(Policy):
                         outputs |= control.shadow_values(Dagger.Role.BASE, base.commands)
                 due = min(base.resume_at_ns, manager.resume_at_ns) if isinstance(base, Step) else manager.resume_at_ns
                 obs = yield Step(selected.commands, due, outputs=outputs)
-
-    @staticmethod
-    def _end(runtime: Runtime, role: Role, end: PolicyEnd) -> PolicyEnd:
-        runtime.set_metadata(f'{control.CONTROL_END}.{role.value}', end.value)
-        return end

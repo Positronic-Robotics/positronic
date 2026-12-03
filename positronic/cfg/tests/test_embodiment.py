@@ -1,8 +1,9 @@
-import ast
+import inspect
 import subprocess
 import sys
-from pathlib import Path
+from unittest.mock import MagicMock
 
+import configuronic as cfn
 import numpy as np
 import pytest
 
@@ -18,7 +19,7 @@ from positronic.drivers.roboarm.command import (
     JointPosition,
     PositionControl,
 )
-from positronic.eval import Command
+from positronic.drivers.roboarm.yam import driver as yam_driver
 from positronic.eval import keys as eval_keys
 
 
@@ -67,22 +68,41 @@ def test_loading_the_configs_imports_no_yam_code():
     assert loaded.strip() == '[]'
 
 
-def test_serializers_command_serializes_each_command_channel_as_its_embodiment_does():
+def test_serializers_command_serializes_each_command_channel_as_its_embodiment_does(monkeypatch):
     """A shadow of ``Dagger`` goes through ``Serializers.command``, and the rig's command goes through its channel."""
-    channels = [
-        node
-        for node in ast.walk(ast.parse(Path(embodiment.__file__).read_text()))
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == Command.__name__
-    ]
-    assert channels
-    assert {ast.unparse(channel.args[1]) for channel in channels} <= {'Serializers.robot_command', 'None'}
+    monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
+    rigs = {
+        embodiment.droid.target: embodiment.droid_fake.instantiate(),
+        embodiment.yam.target: embodiment.yam.target(MagicMock(), cameras={}),
+        embodiment.yam_bimanual.target: embodiment.yam_bimanual.target(
+            'can0',
+            'can1',
+            mounts=dict.fromkeys(keys.BIMANUAL_ARMS, [0.0, 0.0, 0.0]),
+            compensation=MagicMock(),
+            gripper_force_cap_n=None,
+            cameras={},
+            park_after_idle_s=None,
+            park_tuning=MagicMock(),
+            move_tuning=MagicMock(),
+            grasp_tuning=MagicMock(),
+        ),
+        embodiment.mujoco_franka: embodiment.mujoco_franka(MagicMock(), {}),
+    }
+    factories = {value.target for value in vars(embodiment).values() if isinstance(value, cfn.Config)}
+    factories |= {f for f in vars(embodiment).values() if inspect.isfunction(f) and f.__module__ == embodiment.__name__}
+    assert factories == rigs.keys()
     pose = geom.Transform3D(translation=np.array([0.1, 0.2, 0.3]))
-    for command in (
+    commands = (
         CartesianPosition(pose, mode=PositionControl(stiffness=(5.0, 6.0))),
         CartesianDelta(pose),
         JointPosition(np.array([0.1, 0.2])),
         JointDelta(np.array([0.3]), mode=PositionControl()),
-    ):
-        np.testing.assert_equal(Serializers.command(command), Serializers.robot_command(command))
-    for value in (0.5, np.array([1.0, 2.0])):
-        assert Serializers.command(value) is value
+    )
+    for rig in rigs.values():
+        for name, channel in rig.commands.items():
+            if channel.serializer is None:
+                for value in (0.5, np.array([1.0, 2.0])):
+                    assert Serializers.command(value) is value, name
+            else:
+                for command in commands:
+                    np.testing.assert_equal(Serializers.command(command), channel.serializer(command), err_msg=name)

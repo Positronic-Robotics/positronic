@@ -117,6 +117,17 @@ def test_base_end_waits_until_handback(runtime):
     assert runtime.metadata_snapshot()[f'{control.CONTROL_END}.base'] == 'complete'
 
 
+def test_a_base_end_while_the_base_drives_keeps_the_last_manager_outputs(runtime):
+    base = Script(Step({'motor': 1}, 20), PolicyEnd.COMPLETE)
+    manager = Script(Step({}, 10, {'error': 0.2}), Step({}, 10, {'error': 0.1}))
+    with closing(runtime.start(Dagger(base, manager))) as run:
+        assert run.send({}) == Step({'motor': 1}, 10, {SOURCE: 'base', 'manager.error': 0.2})
+        assert run.send({}) == Step({}, 0, {SOURCE: 'base', 'manager.error': 0.1})
+        with pytest.raises(StopIteration) as stop:
+            run.send({})
+        assert stop.value.value is PolicyEnd.COMPLETE
+
+
 @pytest.mark.parametrize('engaged', [False, True])
 @pytest.mark.parametrize('manager_end', list(PolicyEnd))
 @pytest.mark.parametrize('base_ends', [False, True])
