@@ -618,17 +618,17 @@ class Harness(pimm.ControlSystem):
                 self._writer.append(name, value.copy() if isinstance(value, np.ndarray) else value, timestamps)
                 self._recorded_signals.add(name)
 
+    def _record_time(self) -> pimm.Time:
+        assert self._clock is not None, 'an episode records only inside run'
+        emitted = emission_time(self._clock)
+        return pimm.Time(**emitted, **{HARNESS_WORLD: emitted[EMITTED_WORLD], HARNESS_WALL: emitted[EMITTED_WALL]})
+
     def _record_instruction(self, instruction: str) -> None:
         """Record the instruction that the policy gets, at the harness's time, when it differs from the last one."""
         if self._writer is None or instruction == self._recorded_instruction:
             return
         self._append({eval_keys.INSTRUCTION: instruction}, self._record_time())
         self._recorded_instruction = instruction
-
-    def _record_time(self) -> pimm.Time:
-        assert self._clock is not None, 'an episode records only inside run'
-        emitted = emission_time(self._clock)
-        return pimm.Time(**emitted, **{HARNESS_WORLD: emitted[EMITTED_WORLD], HARNESS_WALL: emitted[EMITTED_WALL]})
 
     def _convert_and_record(
         self,
@@ -804,6 +804,8 @@ class Harness(pimm.ControlSystem):
                         f'The step names {unknown}, and the embodiment takes only {sorted(self._embodiment.commands)}'
                     )
                 refuse_unstated_pose_commands(step.commands, stated_poses)
+                if nested := sorted(name for name, value in step.outputs.items() if isinstance(value, Mapping)):
+                    raise ValueError(f'The step gives the outputs {nested} as mappings, and an output must be plain')
                 emit_started_ns = time.perf_counter_ns()
                 self._telemetry.step()
                 output_time = self._record_time() if self._writer is not None and step.outputs else None

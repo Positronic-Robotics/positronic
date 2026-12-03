@@ -36,10 +36,14 @@ NEEDS = 'needs'
 
 # The reserved field of a result element that holds the ``PolicyEnd`` that ends the run.
 END = 'end'
+# The reserved fields of a command element that hold a ``help.Help`` of a base and a ``help.AnswerPress`` of a manager.
+HELP = 'help'
+ANSWER = 'answer'
+# An element that holds only reserved fields has no action.
+RESERVED_FIELDS = frozenset({END, HELP, ANSWER})
 
 POLICY_META = 'inference.policy'
 OUTPUT_PREFIX = 'policy.'
-DAGGER_ACTIVE_POLICY = 'dagger.active_policy'
 SERVER_META = f'{POLICY_META}.{SERVER}'
 
 OBS_TIME_NS = 'obs_time_ns'
