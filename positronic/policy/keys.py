@@ -48,6 +48,8 @@ DAGGER_ACTIVE_POLICY = 'dagger.active_policy'
 SERVER_META = f'{POLICY_META}.{SERVER}'
 
 OBS_TIME_NS = 'obs_time_ns'
+# The age of the camera frames of an observation when the policy gets it, in seconds (``StampObservationAge``).
+OBS_AGE_SEC = 'obs_age_sec'
 SAMPLE_INDEX = 'sample_index'
 SKIPPED_SAMPLES = 'skipped_samples'
 CALL_ID = 'call_id'

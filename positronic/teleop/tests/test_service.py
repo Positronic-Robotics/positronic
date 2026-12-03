@@ -53,7 +53,7 @@ from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
 from positronic.dataset.local_dataset import LocalDataset
-from positronic.drivers import webxr
+from positronic.drivers import webrtc, webxr
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webxr import INPUT_PATH, STATE_PATH, ControllerButtons, WebXR
@@ -66,7 +66,7 @@ from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.executor import Executor
 from positronic.policy.keys import END
-from positronic.policy.processors import EndOnField, HoldLatestCommands
+from positronic.policy.processors import EndOnField, HoldLatestCommands, StampObservationAge
 from positronic.policy.remote import RemotePolicy, declared_stack
 from positronic.policy.sequential import Sequential
 from positronic.teleop import command, protocol, scripted_headset
@@ -99,7 +99,12 @@ OBS = {
     keys.TASK: 'pick up the cube',
     keys.EXTERIOR_IMAGE: np.full((48, 64, 3), 128, dtype=np.uint8),
 }
-FRAME_REQUEST = {protocol.TASK: OBS[keys.TASK], protocol.EE_POSE: OBS[keys.EE_POSE], protocol.GRIP: [OBS[keys.GRIP]]}
+FRAME_REQUEST = {
+    protocol.TASK: OBS[keys.TASK],
+    protocol.EE_POSE: OBS[keys.EE_POSE],
+    protocol.GRIP: [OBS[keys.GRIP]],
+    policy_keys.OBS_AGE_SEC: None,
+}
 ARM_POSES = {
     keys.LEFT_ARM: geom.Transform3D(np.array([0.3, 0.3, 0.4]), geom.Rotation.from_quat([0.0, 1.0, 0.0, 0.0])),
     keys.RIGHT_ARM: geom.Transform3D(np.array([0.3, -0.3, 0.4]), geom.Rotation.from_quat([0.0, 1.0, 0.0, 0.0])),
@@ -645,7 +650,7 @@ def test_the_control_line_of_the_view_is_yellow_while_control_is_off_and_green_w
     service, socket_path, runtime
 ):
     def colours() -> set[str]:
-        view = service.view()
+        view = service.view().image
         shown = {'on': TeleopService.CONTROL_ON_COLOUR, 'off': TeleopService.CONTROL_OFF_COLOUR}
         return {name for name, colour in shown.items() if (view == colour).all(axis=-1).any()}
 
@@ -792,11 +797,45 @@ def test_the_service_shows_the_camera_image_of_the_run(service, socket_path, run
         run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE], **params)
         # The view is black until the first frame request brings the image. The first H.264 frame writes to new memory
         # of the encoder, and on a loaded host its page faults can take 10 s.
-        _drive_until(run, lambda _: service.view()[height // 2, width // 2].any(), seconds=30.0)
-        view = service.view()
+        _drive_until(run, lambda _: service.view().image[height // 2, width // 2].any(), seconds=30.0)
+        view = service.view().image
         assert view.shape == (height, width, 3)
         assert abs(int(view[height // 2, width // 2, 0]) - 128) < 10
         run.close()
+
+
+def test_the_view_carries_the_age_origin_of_the_camera_image_from_the_age_that_the_run_states(
+    service, socket_path, runtime
+):
+    with _Headset(service) as headset:
+        run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE])
+        _drive_until(run, lambda _: service.view().age_origin_ns is not None)
+        runtime.start_tick(time.monotonic_ns() - 300_000_000)
+        sent_ns = time.monotonic_ns()
+        _drive_until(run, lambda _: service.view().age_origin_ns < sent_ns - 250_000_000)
+        assert sent_ns - service.view().age_origin_ns < 1_300_000_000
+        assert service.view(camera=False).age_origin_ns is None, 'a view with no camera image has no age origin'
+        run.close()
+
+
+def test_the_age_of_a_camera_image_starts_at_its_arrival_when_the_run_does_not_know_it(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect, session_query(cameras=[keys.EXTERIOR_IMAGE]))
+    image = encode_jpeg(np.zeros((48, 64, 3), np.uint8))
+    before_ns = time.monotonic_ns()
+    connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: image})
+    assert before_ns <= service.view().age_origin_ns <= time.monotonic_ns()
+    connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: image, policy_keys.OBS_AGE_SEC: 2.0})
+    assert service.view().age_origin_ns <= time.monotonic_ns() - 2_000_000_000
+
+
+def test_the_view_of_two_cameras_carries_the_age_origin_of_the_older_image(service, socket_path, connect):
+    query = session_query(cameras=[keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE])
+    connection = _readied_connection(service, socket_path, connect, query)
+    image = encode_jpeg(np.zeros((48, 64, 3), np.uint8))
+    images = dict.fromkeys((keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE), image)
+    connection.frame({**FRAME_REQUEST, **images, policy_keys.OBS_AGE_SEC: 5.0})
+    service.take_images({keys.EXTERIOR_IMAGE: np.zeros((48, 64, 3), np.uint8)}, 0.0)
+    assert service.view().age_origin_ns <= time.monotonic_ns() - 5_000_000_000
 
 
 def test_the_client_sends_the_cameras_that_the_session_names(service, socket_path, runtime):
@@ -1027,6 +1066,8 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
     with pytest.raises(ValueError, match='must not be a field of a frame request'):
         session_query(cameras=[protocol.TASK])
     with pytest.raises(ValueError, match='must not be a field of a frame request'):
+        session_query(cameras=[policy_keys.OBS_AGE_SEC])
+    with pytest.raises(ValueError, match='must not be a field of a frame request'):
         session_query(arms='BIMANUAL', cameras=[keys.arm_channel(protocol.GRIP, keys.LEFT_ARM)])
     with pytest.raises(ValueError, match='jpeg_quality must be an integer between 0 and 100'):
         session_query(jpeg_quality=90.5)
@@ -1049,8 +1090,9 @@ def test_session_params_refuse_an_operator_position_that_is_no_operator_position
 
 def test_the_client_stack_ends_the_run_outside_a_schedule_that_asks_for_one_frame_at_a_time():
     stack = TeleopModel.client_stack(protocol.SessionParams(cameras=(keys.WRIST_IMAGE,)))
-    end, playback, codec = stack['seq']
+    end, stamp, playback, codec = stack['seq']
     assert end['name'] == EndOnField.WIRE_NAME
+    assert stamp['name'] == StampObservationAge.WIRE_NAME
     assert playback['name'] == HoldLatestCommands.WIRE_NAME
     assert EndCommand.WIRE_NAME in json.dumps(codec)
 
@@ -1071,7 +1113,7 @@ def test_the_client_stack_states_the_grip_point_as_the_frame_of_the_pose_and_the
 )
 def test_an_h264_session_asks_for_frames_at_most_at_the_video_frame_rate(params, fps):
     stack = TeleopModel.client_stack(protocol.SessionParams(cameras=(keys.WRIST_IMAGE,), **params))
-    assert stack['seq'][1] == HoldLatestCommands(fps).to_spec()
+    assert stack['seq'][2] == HoldLatestCommands(fps).to_spec()
 
 
 @pytest.mark.parametrize(
@@ -1415,14 +1457,14 @@ def test_the_view_leaves_the_camera_image_of_the_display_unchanged(service, sock
 
 
 def test_the_service_takes_no_camera_image_outside_a_running_trial(service):
-    service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]})
+    service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]}, None)
     assert service.state().cameras == () and service.camera_feeds() == {}
 
 
 def test_the_camera_feeds_count_the_images_of_the_last_feed_span(service, socket_path, connect, monkeypatch):
     _readied_connection(service, socket_path, connect, session_query(cameras=[keys.EXTERIOR_IMAGE]))
     for _ in range(4):
-        service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]})
+        service.take_images({keys.EXTERIOR_IMAGE: OBS[keys.EXTERIOR_IMAGE]}, None)
     [(name, feed)] = service.camera_feeds().items()
     assert name == keys.EXTERIOR_IMAGE and service.state().cameras == (keys.EXTERIOR_IMAGE,)
     assert feed.rate_hz == 4 / TeleopService.FEED_SEC and 0 <= feed.age_sec < 1
@@ -1443,7 +1485,7 @@ def test_the_headset_shows_the_first_camera_or_the_one_that_the_session_names(so
         encoded = {name: encode_jpeg(image) for name, image in images.items()}
         connection.frame({**FRAME_REQUEST, **encoded})
         shown = keys.WRIST_IMAGE if headset_camera is None else headset_camera
-        assert _main_level(service.view()) == images[shown][0, 0, 0]
+        assert _main_level(service.view().image) == images[shown][0, 0, 0]
         assert service.state().cameras == (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
         connection.close()
 
@@ -1471,25 +1513,25 @@ def test_the_headset_shows_the_other_cameras_in_a_column_beside_the_main_camera(
         connection.frame(frame)
         connection.frame(frame)
         width, height = VIEW_SIZE
-        view = service.view()
+        view = service.view().image
         assert view.shape == (height, width + OTHERS_WIDTH, 3)
         assert _main_level(view) == 200
         assert _column_levels(view, 2) == [50, 120]
         service.choose_camera(keys.WRIST_IMAGE)
-        assert _main_level(service.view()) == 50
-        assert _column_levels(service.view(), 2) == [200, 120]
-        assert _column_levels(service.view(camera=False), 2) == [0, 0], 'a clear panel shows the text alone'
+        assert _main_level(service.view().image) == 50
+        assert _column_levels(service.view().image, 2) == [200, 120]
+        assert _column_levels(service.view(camera=False).image, 2) == [0, 0], 'a clear panel shows the text alone'
         connection.close()
 
 
 def test_the_headset_view_keeps_its_size_from_the_wait_for_a_trial_to_the_trial(socket_path, connect):
     station = (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
     with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, cameras=station) as service:
-        idle = service.view()
+        idle = service.view().image
         connection = _readied_connection(service, socket_path, connect)
         image = encode_jpeg(np.full((24, 32, 3), 50, np.uint8))
         connection.frame({**FRAME_REQUEST, **dict.fromkeys(station, image)})
-        assert service.view().shape == idle.shape
+        assert service.view().image.shape == idle.shape
         connection.close()
 
 
@@ -1505,12 +1547,12 @@ def test_the_wait_for_ready_shows_the_cameras_of_its_session_and_not_those_of_th
         connection = connect(socket_path, session_query(cameras=cameras))
         _until_phase(service, Phase.READY_WAIT)
         assert service.cameras().names == tuple(cameras)
-        waiting = service.view()
+        waiting = service.view().image
         _take(service, _buttons(b=1.0))
         _take(service, _buttons())
         connection.wait_open()
         connection.frame({**FRAME_REQUEST, **dict.fromkeys(cameras, image)})
-        assert service.view().shape == waiting.shape
+        assert service.view().image.shape == waiting.shape
         connection.close()
 
 
@@ -1548,7 +1590,7 @@ def test_a_session_of_one_camera_shows_that_camera_with_no_column(socket_path, c
     with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
         connection = _readied_connection(service, socket_path, connect, query)
         connection.frame({**FRAME_REQUEST, keys.WRIST_IMAGE: encode_jpeg(np.zeros((48, 64, 3), np.uint8))})
-        assert service.view().shape == (48, 64, 3)
+        assert service.view().image.shape == (48, 64, 3)
         connection.close()
 
 
@@ -1592,10 +1634,10 @@ def test_the_camera_that_the_teleoperator_chose_goes_before_the_one_of_the_sessi
         connection.frame(frame)
         connection.frame(frame)
         service.choose_camera(keys.EXTERIOR_IMAGE)
-        assert _main_level(service.view()) == 200
+        assert _main_level(service.view().image) == 200
         assert service.cameras().shown == keys.EXTERIOR_IMAGE
         service.choose_camera(None)
-        assert _main_level(service.view()) == 50
+        assert _main_level(service.view().image) == 50
         service.choose_camera(keys.EXTERIOR_IMAGE)
         connection.close()
         _until_cleared(service)
@@ -1610,34 +1652,34 @@ def test_a_view_with_no_camera_shows_the_text_on_black(socket_path, connect):
         connection = _readied_connection(service, socket_path, connect, query)
         bright = np.full((height, width, 3), 200, np.uint8)
         connection.frame({**FRAME_REQUEST, keys.WRIST_IMAGE: encode_jpeg(bright)})
-        assert service.view()[height // 2, width // 2].min() > 150
-        assert not service.view(camera=False)[height // 2, width // 2].any()
+        assert service.view().image[height // 2, width // 2].min() > 150
+        assert not service.view(camera=False).image[height // 2, width // 2].any()
         connection.close()
 
 
 def test_a_view_with_no_task_shows_the_control_line_and_not_the_task(service, socket_path, connect):
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: 'Pick the cube.'})
-    with_task, no_task = service.view(), service.view(task=False)
+    with_task, no_task = service.view().image, service.view(task=False).image
     other_task = {**FRAME_REQUEST, protocol.TASK: 'Open the drawer and put the cup in it.'}
     connection.frame(other_task)
-    assert not np.array_equal(service.view(), with_task), 'the view with the task shows the new task'
-    np.testing.assert_array_equal(service.view(task=False), no_task, 'the view with no task shows no task')
+    assert not np.array_equal(service.view().image, with_task), 'the view with the task shows the new task'
+    np.testing.assert_array_equal(service.view(task=False).image, no_task, 'the view with no task shows no task')
     _take(service, _buttons(a=1.0))
     _take(service, _buttons())
     connection.frame(other_task)
     assert service.state().control
-    assert not np.array_equal(service.view(task=False), no_task), 'the view with no task shows the control line'
+    assert not np.array_equal(service.view(task=False).image, no_task), 'the view with no task shows the control line'
 
 
 def test_the_bottom_of_the_view_names_the_camera_and_the_use_of_y(socket_path, connect):
     query = session_query(cameras=[keys.WRIST_IMAGE])
     width, height = VIEW_SIZE
     with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC) as service:
-        idle = service.view()
+        idle = service.view().image
         connection = _readied_connection(service, socket_path, connect, query)
         connection.frame({**FRAME_REQUEST, keys.WRIST_IMAGE: encode_jpeg(np.zeros((height, width, 3), np.uint8))})
-        running = service.view(camera=False)
+        running = service.view(camera=False).image
         connection.close()
     # One line of the hint while no camera shows, and the camera above it while one does
     assert idle[height - 26 :].any() and not idle[height - 48 : height - 30].any()
@@ -1652,9 +1694,9 @@ def test_a_long_task_wraps_to_the_width_of_the_main_camera(service, socket_path,
     task = 'Pick each cube from the left bin and place it in the right bin, then close the lid of the box.'
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: 'Pick the cube.'})
-    short = service.view()
+    short = service.view().image
     connection.frame({**FRAME_REQUEST, protocol.TASK: task})
-    long = service.view()
+    long = service.view().image
     assert not long[:, -8:].any(), 'no text reaches the right margin of the view'
     assert text_bottom(long) > text_bottom(short), 'the long task takes more rows'
 
@@ -1666,14 +1708,14 @@ def test_a_long_task_wraps_to_the_width_of_the_main_camera(service, socket_path,
 def test_each_row_of_a_long_task_fits_the_width_of_the_main_camera(service, socket_path, connect, task):
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: task})
-    assert not service.view()[:, -8:].any(), 'no text reaches the right margin of the view'
+    assert not service.view().image[:, -8:].any(), 'no text reaches the right margin of the view'
 
 
 def test_a_task_of_many_rows_leaves_the_state_of_the_trial_at_the_top_of_the_view(service, socket_path, connect):
     task = ' '.join(['Pick each cube from the left bin and place it in the right bin.'] * 6)
     connection = _readied_connection(service, socket_path, connect)
     connection.frame({**FRAME_REQUEST, protocol.TASK: task})
-    view = service.view()
+    view = service.view().image
     middle = view.shape[0] // 2
     assert not view[middle : middle + 30].any(), 'the task, the control line and the line of the ends stay at the top'
 
@@ -1711,9 +1753,9 @@ def test_the_headset_bridge_takes_the_view_that_the_page_asks_for(socket_path, m
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
     asked = []
 
-    def view(camera: bool = True, task: bool = True) -> np.ndarray:
+    def view(camera: bool = True, task: bool = True) -> service_module.HeadsetView:
         asked.append((camera, task))
-        return np.zeros((2, 2, 3), np.uint8)
+        return service_module.HeadsetView(np.zeros((2, 2, 3), np.uint8), None)
 
     monkeypatch.setattr(service, 'view', view)
     bridge = command._Headset(service)
@@ -1736,7 +1778,8 @@ def test_the_headset_bridge_takes_the_view_that_the_page_asks_for(socket_path, m
 
 def test_the_headset_bridge_logs_the_camera_feeds_once_each_log_span(socket_path, monkeypatch, caplog):
     service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC)
-    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
+    view = service_module.HeadsetView(np.zeros((2, 2, 3), np.uint8), None)
+    monkeypatch.setattr(service, 'view', lambda camera=True, task=True: view)
     monkeypatch.setattr(service, 'camera_feeds', lambda: {keys.EXTERIOR_IMAGE: service_module.CameraFeed(9.5, 0.04)})
     bridge = command._Headset(service)
     bridge.page_state._bind(RecordingEmitter[dict](), clock=SystemClock())
@@ -1814,9 +1857,9 @@ def test_the_service_counts_only_the_images_of_the_shown_camera(service, socket_
     _readied_connection(service, socket_path, connect, query)
     image = OBS[keys.EXTERIOR_IMAGE]
     before = service.shown_image_count()
-    service.take_images({keys.EXTERIOR_IMAGE: image})
+    service.take_images({keys.EXTERIOR_IMAGE: image}, None)
     assert service.shown_image_count() == before
-    service.take_images({keys.EXTERIOR_IMAGE: image, keys.WRIST_IMAGE: image})
+    service.take_images({keys.EXTERIOR_IMAGE: image, keys.WRIST_IMAGE: image}, None)
     assert service.shown_image_count() == before + 1
 
 
@@ -2329,6 +2372,218 @@ def test_the_headset_page_takes_the_stream_off_its_video_before_it_closes_the_co
     # The ended track of a closed connection gives the video one black frame, and the plane shows it until the next
     # connection sends a frame. With no stream, the plane keeps the last frame.
     assert _video_streams_at_each_close() == [None, None]
+
+
+# The offset of the RTP timestamps of the frames in the test from their sent times
+RTP_OFFSET = 123_456
+# The sent times of 6 frames at 30 frames per second, in RTP ticks, as a track stamps them: the gaps vary by some ticks
+JITTERED_TICKS = [0, 3037, 6011, 9052, 11_989, 15_023]
+
+
+def _ages_of_shown_frames(
+    ticks: list[int], sent_first: bool, dropped: int = 0, late_clock: bool = False
+) -> list[float | None]:
+    """The age in ms that ``WebRTCVideo.videoAge`` gives at the show of the newest shown frame after each shown frame,
+    or ``None`` while the page does not know it. A frame is sent at each of ``ticks``, and the first ``dropped`` frames
+    do not show. Each frame has an age of 100 ms at the hand-over to the encoder and shows 50 ms after it. Its
+    ``FrameSent`` comes before the show of the frame when ``sent_first``, and after it else. With ``late_clock``, the
+    clock of the service comes after the last frame, and the last age is the one after it."""
+    frames = []
+    for index, sent_ticks in enumerate(ticks):
+        shown = {'presentationTime': sent_ticks / 90 + 50.0, 'rtpTimestamp': (sent_ticks + RTP_OFFSET) % 2**32}
+        sent = webrtc.FrameSent(frame=sent_ticks, age_ms=100.0).model_dump()
+        frames.append({'sent': sent, 'shown': shown if index >= dropped else None})
+    script = """
+    const { WebRTCVideo } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const { frames, sentFirst, lateClock, pongFields } = JSON.parse(input);
+    let onFrame = null;
+    const video = { srcObject: null, play: async () => {}, requestVideoFrameCallback(next) { onFrame = next; } };
+    let channel = null;
+    globalThis.RTCRtpReceiver = {};
+    globalThis.RTCPeerConnection = class {
+      addTransceiver() { return {}; }
+      createDataChannel() { channel = { readyState: 'connecting', send() {} }; return channel; }
+      createOffer() { return new Promise(() => {}); }
+      close() {}
+    };
+    const rtc = new WebRTCVideo({ isOpen: true, send() {} }, video);
+    const receive = (message) => channel.onmessage({ data: JSON.stringify(message) });
+    // A pong with the clock of the service equal to the clock of the page
+    const [pongField, serviceField] = pongFields;
+    const takeClock = () => {
+      const now = performance.now();
+      receive({ [pongField]: now, [serviceField]: now });
+    };
+    let shownAt = null;
+    const age = () => rtc.videoAge(shownAt).ageMs;
+    if (!lateClock) takeClock();
+    const ages = [];
+    for (const { sent, shown } of frames) {
+      if (shown === null) {
+        receive(sent);
+        continue;
+      }
+      const show = () => {
+        shownAt = shown.presentationTime;
+        onFrame(shown.presentationTime, shown);
+      };
+      if (sentFirst) { receive(sent); show(); } else { show(); receive(sent); }
+      ages.push(age());
+    }
+    if (lateClock) {
+      takeClock();
+      ages.push(age());
+    }
+    rtc.close();
+    console.log(JSON.stringify(ages));
+    """
+    data = {
+        'frames': frames,
+        'sentFirst': sent_first,
+        'lateClock': late_clock,
+        'pongFields': list(webrtc.Pong.model_fields),
+    }
+    return _run_page_module('webrtc-video.js', script, data)
+
+
+@needs_node
+@pytest.mark.parametrize('sent_first', [True, False], ids=['timing first', 'timing late'])
+@pytest.mark.parametrize('dropped', [0, 1], ids=['all shown', 'first dropped'])
+def test_the_headset_page_gives_a_shown_frame_its_age_whether_its_timing_comes_before_or_after_the_show(
+    sent_first, dropped
+):
+    ages = _ages_of_shown_frames(JITTERED_TICKS, sent_first, dropped)
+    # The page finds the RTP offset from 3 frames
+    assert ages[:2] == [None, None]
+    assert ages[2:] == pytest.approx([150.0] * (len(ages) - 2), abs=1.0)
+
+
+@needs_node
+def test_the_headset_page_gives_the_newest_frame_its_age_when_the_clock_of_the_service_comes_after_the_frames():
+    ages = _ages_of_shown_frames(JITTERED_TICKS, sent_first=True, late_clock=True)
+    assert ages[:-1] == [None] * len(JITTERED_TICKS)
+    assert ages[-1] == pytest.approx(150.0, abs=1.0)
+
+
+@needs_node
+def test_the_headset_page_gives_the_age_of_each_frame_across_a_wrap_of_the_rtp_clock():
+    # A connection of 13.3 hours: the 32-bit RTP timestamps wrap to 0 between the third and the fourth frame
+    ages = _ages_of_shown_frames([2**32 - 8000 + ticks for ticks in JITTERED_TICKS], sent_first=True)
+    assert ages[:2] == [None, None]
+    assert ages[2:] == pytest.approx([150.0] * (len(ages) - 2), abs=1.0)
+
+
+@needs_node
+@pytest.mark.parametrize('sent_first', [True, False], ids=['timing first', 'timing late'])
+def test_the_headset_page_gives_no_age_when_a_steady_frame_rate_leaves_the_rtp_offset_in_doubt(sent_first):
+    # With equal gaps, a shift by one frame matches as many frames as the true offset once the first frame drops
+    ages = _ages_of_shown_frames([3000 * index for index in range(8)], sent_first, dropped=1)
+    assert ages == [None] * 7
+
+
+def _report_of_the_page(stats: list[dict]) -> webrtc.PageReport:
+    """The report that the headset page sends on its timing channel when its connection gives ``stats``."""
+    script = """
+    const { WebRTCVideo } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const stats = JSON.parse(input);
+    const video = { srcObject: null, play: async () => {}, requestVideoFrameCallback() {} };
+    const sent = [];
+    globalThis.RTCRtpReceiver = {};
+    globalThis.RTCPeerConnection = class {
+      addTransceiver() { return {}; }
+      createDataChannel() { return { readyState: 'open', send: (message) => sent.push(message) }; }
+      createOffer() { return new Promise(() => {}); }
+      async getStats() { return stats; }
+      close() {}
+    };
+    const rtc = new WebRTCVideo({ isOpen: true, send() {} }, video);
+    await rtc.timing.report();
+    rtc.close();
+    console.log(JSON.stringify(sent));
+    """
+    [report] = _run_page_module('webrtc-video.js', script, stats)
+    return webrtc.PageReport.model_validate_json(report)
+
+
+@needs_node
+def test_the_service_reads_each_field_of_the_report_that_the_headset_page_sends():
+    stats = [
+        {'type': 'inbound-rtp', 'kind': 'video', 'packetsLost': 2, 'nackCount': 3, 'pliCount': 1, 'codecId': 'c1'},
+        {'type': 'codec', 'id': 'c1', 'mimeType': 'video/H264'},
+        {'type': 'candidate-pair', 'nominated': True, 'state': 'succeeded', 'currentRoundTripTime': 0.012},
+    ]
+    report = _report_of_the_page(stats).report
+    assert (report.frames, report.ages_ms, report.encoder_ages_ms, report.stalls_ms) == (0, [], [], [])
+    assert (report.packets_lost, report.nacks, report.plis, report.codec) == (2, 3, 1, 'video/H264')
+    assert report.rtt_ms == pytest.approx(12.0)
+
+
+def _reports_around_a_late_clock() -> tuple[list[webrtc.VideoReport], float | None]:
+    """The two reports that the headset page sends, and the age that ``WebRTCVideo.videoAge`` gives at the show of the
+    newest frame when the clock of the service comes. The first 5 frames of ``JITTERED_TICKS`` show before the first
+    report, and the clock of the service comes after it. The last frame shows after the clock, before the second
+    report. Each frame has an age of 100 ms at the hand-over to the encoder and shows 50 ms after it."""
+    frames = []
+    for sent_ticks in JITTERED_TICKS:
+        shown = {'presentationTime': sent_ticks / 90 + 50.0, 'rtpTimestamp': sent_ticks + RTP_OFFSET}
+        frames.append({'sent': webrtc.FrameSent(frame=sent_ticks, age_ms=100.0).model_dump(), 'shown': shown})
+    script = """
+    const { WebRTCVideo } = await import(process.argv[1]);
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const { frames, pongFields } = JSON.parse(input);
+    let onFrame = null;
+    const video = { srcObject: null, play: async () => {}, requestVideoFrameCallback(next) { onFrame = next; } };
+    let channel = null;
+    const reports = [];
+    globalThis.RTCRtpReceiver = {};
+    globalThis.RTCPeerConnection = class {
+      addTransceiver() { return {}; }
+      createDataChannel() {
+        channel = { readyState: 'open', send: (message) => reports.push(JSON.parse(message)) };
+        return channel;
+      }
+      createOffer() { return new Promise(() => {}); }
+      async getStats() { return []; }
+      close() {}
+    };
+    const rtc = new WebRTCVideo({ isOpen: true, send() {} }, video);
+    const receive = (message) => channel.onmessage({ data: JSON.stringify(message) });
+    const showWithTiming = ({ sent, shown }) => {
+      receive(sent);
+      onFrame(shown.presentationTime, shown);
+    };
+    frames.slice(0, -1).forEach(showWithTiming);
+    await rtc.timing.report();
+    // A pong with the clock of the service equal to the clock of the page
+    const [pongField, serviceField] = pongFields;
+    const now = performance.now();
+    receive({ [pongField]: now, [serviceField]: now });
+    const ageAtClock = rtc.videoAge(frames.at(-2).shown.presentationTime).ageMs;
+    showWithTiming(frames.at(-1));
+    await rtc.timing.report();
+    rtc.close();
+    console.log(JSON.stringify([reports, ageAtClock]));
+    """
+    data = {'frames': frames, 'pongFields': list(webrtc.Pong.model_fields)}
+    reports, age_at_clock = _run_page_module('webrtc-video.js', script, data)
+    return [webrtc.PageReport.model_validate(report).report for report in reports], age_at_clock
+
+
+@needs_node
+def test_a_report_of_the_headset_page_holds_only_the_ages_of_the_frames_that_it_counts():
+    reports, age_at_clock = _reports_around_a_late_clock()
+    first, second = reports
+    assert (first.frames, first.ages_ms, first.encoder_ages_ms) == (5, [], [])
+    assert second.frames == 1
+    assert second.ages_ms == pytest.approx([150.0], abs=1.0)
+    assert second.encoder_ages_ms == pytest.approx([50.0], abs=1.0)
+    # The headset still shows the age of a frame of the report before
+    assert age_at_clock == pytest.approx(150.0, abs=1.0)
 
 
 def test_the_teleop_command_refuses_a_stale_limit_of_the_headset_above_its_silence_limit():

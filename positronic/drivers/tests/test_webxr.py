@@ -1027,7 +1027,9 @@ async def test_the_timing_channel_gives_the_rtp_time_of_each_frame_less_one_offs
     parsed = [service_message.validate_json(messages.get_nowait()) for _ in range(messages.qsize())]
     pongs = [message for message in parsed if isinstance(message, webrtc.Pong)]
     assert [pong.pong for pong in pongs] == [12.5] and pongs[0].service_ms > 0
-    sent = [message.frame for message in parsed if isinstance(message, webrtc.FrameSent)]
+    frames_sent = [message for message in parsed if isinstance(message, webrtc.FrameSent)]
+    assert {message.age_ms for message in frames_sent} == {0.0}, 'the age of a frame with no camera time starts here'
+    sent = [message.frame for message in frames_sent]
     # The page finds the offset of the RTP timestamps: the one difference that each shown frame has with a sent time
     # One offset joins each received frame to a sent time. The decoder of aiortc rounds the RTP time by up to 1 tick.
     first, *others = rtp_times
@@ -1037,6 +1039,33 @@ async def test_the_timing_channel_gives_the_rtp_time_of_each_frame_less_one_offs
         if all(any(abs(rtp - other - (first - pts)) <= 1 for other in sent) for rtp in others)
     ]
     assert len(offsets) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_timing_channel_gives_the_age_of_each_frame_from_its_age_origin(world):
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
+    emitter, receiver = world.local_pipe()
+    served.frame._bind(receiver)
+
+    async def emit_captured() -> None:
+        for color in itertools.cycle([40, 200]):
+            captured = pimm.Time(**{webrtc.AGE_ORIGIN_TIMELINE: time.monotonic_ns() - 200_000_000})
+            emitter.emit(np.full((120, 160, 3), color, np.uint8), time=captured)
+            await asyncio.sleep(0.02)
+
+    with _served_webxr(webxr=served) as base:
+        async with _page_peer(base) as (track, timing):
+            messages: asyncio.Queue[str] = asyncio.Queue()
+            timing.on('message', messages.put_nowait)
+            await _open(timing)
+            frames = asyncio.ensure_future(emit_captured())
+            try:
+                for _ in range(5):
+                    await _received_frame(track)
+            finally:
+                frames.cancel()
+    sent = [webrtc.FrameSent.model_validate_json(messages.get_nowait()) for _ in range(messages.qsize())]
+    assert sent and all(200 <= message.age_ms < 1200 for message in sent)
 
 
 @pytest.mark.asyncio
@@ -1050,6 +1079,7 @@ async def test_the_service_logs_each_report_of_the_page_on_its_timing_channel(wo
         seconds=5.0,
         frames=150,
         ages_ms=[30.0, 40.0, 50.0],
+        encoder_ages_ms=[],
         stalls_ms=[300.0],
         packets_lost=2,
         nacks=2,
@@ -1066,7 +1096,8 @@ async def test_the_service_logs_each_report_of_the_page_on_its_timing_channel(wo
                 assert time.monotonic() < deadline, 'the service never logged the report'
                 await asyncio.sleep(0.01)
     assert (
-        'Video over WebRTC: 150 frames in 5.0 s, age 40/49/50 ms (median/95th/max), 1 stalls (300 ms); since '
+        'Video over WebRTC: 150 frames in 5.0 s, age 40/49/50 ms from the camera, unknown from the encoder '
+        '(median/95th/max), 1 stalls (300 ms); since '
         'the connect 2 packets lost, 2 NACK, 0 PLI; RTT 4 ms; video/H264'
     ) in caplog.messages
 

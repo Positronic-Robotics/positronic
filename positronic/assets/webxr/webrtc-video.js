@@ -28,6 +28,8 @@ export class WebRTCVideo {
     this.offerId = 0;
     this.framesDecoded = 0;
     this.lastDecodedAt = performance.now();
+    // The newest shown frame (`FrameTiming`). It holds over a new connection, as the plane keeps the frame
+    this.lastFrame = null;
     signaling.onopen = () => this.connect();
     signaling.onmessage = (message) => this.takeSignal(message);
     if (signaling.isOpen) this.connect();
@@ -42,7 +44,9 @@ export class WebRTCVideo {
     this.connection = connection;
     const transceiver = connection.addTransceiver('video', { direction: 'recvonly' });
     preferH264(transceiver);
-    this.timing = new FrameTiming(connection, connection.createDataChannel(TIMING_CHANNEL), this.video);
+    this.timing = new FrameTiming(
+      connection, connection.createDataChannel(TIMING_CHANNEL), this.video, (frame) => { this.lastFrame = frame; },
+    );
     connection.ontrack = (event) => {
       this.video.srcObject = new MediaStream([event.track]);
       this.video.play().catch((error) => console.error('Cannot play the video:', error));
@@ -97,6 +101,14 @@ export class WebRTCVideo {
     this.connection = null;
   }
 
+  // The age of the newest shown frame at `now`: `ageMs` from its age origin, or null while the page does not know it,
+  // and `shownMs` from its show. Null before the first frame
+  videoAge(now = performance.now()) {
+    if (this.lastFrame === null) return null;
+    const { shownAt, ageOriginAt } = this.lastFrame;
+    return { ageMs: ageOriginAt === null ? null : now - ageOriginAt, shownMs: now - shownAt };
+  }
+
   close() {
     clearInterval(this.watchdog);
     this.signaling.onopen = null;
@@ -113,22 +125,47 @@ const REPORT_MS = 5000;
 const PING_SAMPLES = 10;
 // The RTP clock of video, in ticks per ms
 const RTP_TICKS_PER_MS = 90;
+// The RTP timestamp is 32 bits, so it wraps each 13.3 hours
+const RTP_CYCLE = 2 ** 32;
 // The number of shown frames that must agree on the RTP offset before the page uses it
 const OFFSET_VOTES = 3;
-// The sent times that the page keeps to find the RTP offset: 3 s of frames at 30 frames per second
+// The lead in votes of the RTP offset over each other offset. At a steady frame rate a shift by whole frames gets almost
+// as many votes
+const OFFSET_LEAD = 2;
+// The sent frames and the unsettled shown frames that the page keeps: 3 s at 30 frames per second
 const SENT_KEPT = 90;
 
-// The page end of the timing channel. An age goes from the hand-over of a frame to the encoder to its show on the page.
-// The RTP timestamp of a frame is its sent time plus an offset that only the sender knows, so shown frames vote for it
+// The fields of a `FrameSent` and of a `VideoReport` of `positronic.drivers.webrtc`
+const FRAME_SENT_FIELD = { frame: 'frame', ageMs: 'age_ms' };
+const REPORT_FIELD = {
+  seconds: 'seconds',
+  frames: 'frames',
+  agesMs: 'ages_ms',
+  encoderAgesMs: 'encoder_ages_ms',
+  stallsMs: 'stalls_ms',
+  packetsLost: 'packets_lost',
+  nacks: 'nacks',
+  plis: 'plis',
+  rttMs: 'rtt_ms',
+  codec: 'codec',
+};
+
+// The page end of the timing channel. An encoder age goes from the hand-over of a frame to the encoder to its show, and
+// an age adds the age of the frame at the hand-over (`FrameSent`). `onShown` takes the newest shown frame: `shownAt`,
+// and `ageOriginAt` or null, on the clock of `performance.now()`
 class FrameTiming {
-  constructor(connection, channel, video) {
+  constructor(connection, channel, video, onShown) {
     this.connection = connection;
     this.channel = channel;
     this.video = video;
+    this.onShown = onShown;
     this.closed = false;
     this.clockSamples = [];
     this.clockOffsetMs = null;
     this.sent = [];
+    // The shown frames with no age yet: `rtp`, `at` on the clock of `performance.now()`, and the `report` that counts it
+    this.unsettled = [];
+    this.reportNumber = 0;
     this.votes = new Map();
     this.rtpOffset = null;
     this.lastShownAt = null;
@@ -148,9 +185,11 @@ class FrameTiming {
   }
 
   startReport() {
+    this.reportNumber++;
     this.since = performance.now();
     this.frames = 0;
     this.ages = [];
+    this.encoderAges = [];
     this.stalls = [];
   }
 
@@ -165,9 +204,13 @@ class FrameTiming {
       this.clockSamples = this.clockSamples.slice(-PING_SAMPLES);
       this.clockOffsetMs = this.clockSamples.reduce((best, sample) => (sample.rttMs < best.rttMs ? sample : best))
         .offsetMs;
-    } else if ('frame' in message) {
-      this.sent.push(message.frame % 2 ** 32);
+      this.settle();
+    } else if (FRAME_SENT_FIELD.frame in message) {
+      const sent = { ticks: message[FRAME_SENT_FIELD.frame], ageMs: message[FRAME_SENT_FIELD.ageMs] };
+      this.sent.push(sent);
       if (this.sent.length > SENT_KEPT) this.sent.shift();
+      this.vote(this.unsettled.map(({ rtp }) => rtp), [sent]);
+      this.settle();
     }
   }
 
@@ -176,26 +219,59 @@ class FrameTiming {
     if (this.lastShownAt !== null && at - this.lastShownAt > STALL_MS) this.stalls.push(at - this.lastShownAt);
     this.lastShownAt = at;
     this.frames++;
+    this.onShown({ shownAt: at, ageOriginAt: null });
     const rtp = metadata.rtpTimestamp;
-    if (rtp === undefined || this.clockOffsetMs === null) return;
-    if (this.rtpOffset === null) this.vote(rtp);
-    if (this.rtpOffset === null) return;
-    const encodedMs = ((rtp - this.rtpOffset) >>> 0) / RTP_TICKS_PER_MS;
-    this.ages.push(at + this.clockOffsetMs - encodedMs);
+    if (rtp === undefined) return;
+    this.vote([rtp], this.sent);
+    this.unsettled.push({ rtp, at, report: this.reportNumber });
+    if (this.unsettled.length > SENT_KEPT) this.unsettled.shift();
+    this.settle();
   }
 
-  // The true offset is the same for each shown frame. Another difference repeats only by chance
-  vote(rtp) {
-    for (const ticks of this.sent) {
-      const offset = (rtp - ticks) >>> 0;
-      const votes = (this.votes.get(offset) || 0) + 1;
-      this.votes.set(offset, votes);
-      if (votes >= OFFSET_VOTES) {
-        this.rtpOffset = offset;
-        this.votes.clear();
-        return;
+  // Give an age to each unsettled frame whose `FrameSent` came, and its age origin to the newest shown frame. A report
+  // holds only the ages of the frames that it counts
+  settle() {
+    if (this.rtpOffset === null || this.clockOffsetMs === null) return;
+    this.unsettled = this.unsettled.filter(({ rtp, at, report }) => {
+      // The sent time of the frame is the one of its RTP timestamp nearest to the time of its show
+      const wrapped = (rtp - this.rtpOffset) >>> 0;
+      const shownTicks = (at + this.clockOffsetMs) * RTP_TICKS_PER_MS;
+      const ticks = wrapped + RTP_CYCLE * Math.round((shownTicks - wrapped) / RTP_CYCLE);
+      const sent = this.sent.find((frame) => frame.ticks === ticks);
+      if (sent === undefined) return true;
+      const encoderAgeMs = at + this.clockOffsetMs - ticks / RTP_TICKS_PER_MS;
+      if (report === this.reportNumber) {
+        this.encoderAges.push(encoderAgeMs);
+        this.ages.push(encoderAgeMs + sent.ageMs);
+      }
+      if (at === this.lastShownAt) this.onShown({ shownAt: at, ageOriginAt: at - encoderAgeMs - sent.ageMs });
+      return false;
+    });
+  }
+
+  // The RTP timestamp of a frame is its sent time plus an offset that only the sender knows. Each pair of a shown frame
+  // and a sent frame votes once, when the later of the two comes, as the channel and the video have no order
+  vote(rtps, sent) {
+    if (this.rtpOffset !== null) return;
+    for (const rtp of rtps) {
+      for (const { ticks } of sent) {
+        const offset = (rtp - ticks) >>> 0;
+        const votes = (this.votes.get(offset) || 0) + 1;
+        this.votes.set(offset, votes);
+        if (votes >= OFFSET_VOTES && this.leads(offset, votes)) {
+          this.rtpOffset = offset;
+          this.votes.clear();
+          return;
+        }
       }
     }
+  }
+
+  leads(offset, votes) {
+    for (const [other, otherVotes] of this.votes) {
+      if (other !== offset && otherVotes > votes - OFFSET_LEAD) return false;
+    }
+    return true;
   }
 
   async report() {
@@ -209,15 +285,16 @@ class FrameTiming {
       if (entry.type === 'codec') codecs.set(entry.id, entry.mimeType);
     });
     const report = {
-      seconds: (performance.now() - this.since) / 1000,
-      frames: this.frames,
-      ages_ms: this.ages,
-      stalls_ms: this.stalls,
-      packets_lost: inbound?.packetsLost ?? 0,
-      nacks: inbound?.nackCount ?? 0,
-      plis: inbound?.pliCount ?? 0,
-      rtt_ms: pair?.currentRoundTripTime === undefined ? null : pair.currentRoundTripTime * 1000,
-      codec: codecs.get(inbound?.codecId) ?? null,
+      [REPORT_FIELD.seconds]: (performance.now() - this.since) / 1000,
+      [REPORT_FIELD.frames]: this.frames,
+      [REPORT_FIELD.agesMs]: this.ages,
+      [REPORT_FIELD.encoderAgesMs]: this.encoderAges,
+      [REPORT_FIELD.stallsMs]: this.stalls,
+      [REPORT_FIELD.packetsLost]: inbound?.packetsLost ?? 0,
+      [REPORT_FIELD.nacks]: inbound?.nackCount ?? 0,
+      [REPORT_FIELD.plis]: inbound?.pliCount ?? 0,
+      [REPORT_FIELD.rttMs]: pair?.currentRoundTripTime === undefined ? null : pair.currentRoundTripTime * 1000,
+      [REPORT_FIELD.codec]: codecs.get(inbound?.codecId) ?? null,
     };
     this.startReport();
     if (this.channel.readyState === 'open') this.channel.send(JSON.stringify({ report }));

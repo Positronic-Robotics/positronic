@@ -15,7 +15,7 @@ from positronic_model_server.websocket_wire import ServedUnixSocket
 from positronic import geom, keys
 from positronic.drivers.webxr import RIGHT, ControllerButtons
 from positronic.policy.base import PolicyEnd
-from positronic.policy.keys import END
+from positronic.policy.keys import END, OBS_AGE_SEC
 from positronic.teleop import protocol
 from positronic.teleop.protocol import session_query
 from positronic.teleop.service import Button, Phase, TeleopService
@@ -38,6 +38,7 @@ FRAME_REQUEST = {
     protocol.TASK: 'pick up the cube',
     protocol.EE_POSE: geom.Transform3D().as_vector(geom.Rotation.Representation.QUAT),
     protocol.GRIP: [0.0],
+    OBS_AGE_SEC: None,
 }
 
 
