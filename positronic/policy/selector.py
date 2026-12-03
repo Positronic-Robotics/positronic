@@ -1,11 +1,11 @@
-"""A selector runs named sources on each observation, and a pick rule names the source that drives."""
+"""A selector runs named sources on each observation, and a pick rule names the source that drives, or a mix."""
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
@@ -16,6 +16,9 @@ from positronic.policy.executor import ExecutionRuntime
 from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
 from positronic.utils import merge_compatible
 from positronic.utils.lazy import OverlayMapping
+
+if TYPE_CHECKING:
+    from positronic.policy.blend import Mix
 
 
 class Role(StrEnum):
@@ -34,8 +37,8 @@ class Source:
     policy: Policy
 
 
-# Gets the step of each source that has not ended, by name, and returns the name of the source that drives.
-PickRule = Callable[[Mapping[str, Step]], str]
+# Gets the step of each source that has not ended, by name. Returns the name of the source that drives, or a Mix.
+PickRule = Callable[[Mapping[str, Step]], 'str | Mix']
 
 
 class _SourceRuntime(ExecutionRuntime):
@@ -64,10 +67,10 @@ class _SourceRuntime(ExecutionRuntime):
 
 
 class Selector(Policy):
-    """Run each source on each observation and give the rig the commands of the source that ``pick`` names.
+    """Run each source on each observation and give the rig the commands that ``pick`` names.
 
-    Each step records the source that drives, the outputs of each source under its name, and the commands of each
-    other source as its shadow (see ``control``).
+    Each step records the source that drives, or ``MIX`` with the mix, the outputs of each source under its name, and
+    the commands of each other source as its shadow (see ``control``).
     """
 
     TYPE = 'selector'
@@ -84,6 +87,8 @@ class Selector(Policy):
         # The records of a source go under f'{name}.', so a dot lets them land on the records of another name.
         if dotted := sorted(name for name in self._sources if '.' in name):
             raise ValueError(f'A source name has a dot: {dotted}')
+        if control.MIX in self._sources:
+            raise ValueError(f'A source has the name {control.MIX!r}, which the record gives to a mixed step')
         self._pick = pick
 
     def meta(self) -> dict[str, Any]:
@@ -127,10 +132,13 @@ class Selector(Policy):
                         return self._end(runtime, name, result)
                     else:
                         ended[name] = result
-                source = self._pick(steps) if steps else next(iter(ended))
-                if ended and self._sources[source].role is Role.DRIVER:
-                    source = next(iter(ended))
-                values = {}
+                choice = self._pick(steps) if steps else next(iter(ended))
+                uses = (choice,) if isinstance(choice, str) else choice.uses
+                if ended and any(self._sources[name].role is Role.DRIVER for name in uses):
+                    choice = next(iter(ended))
+                    uses = (choice,)
+                source = uses[0] if len(uses) == 1 else control.MIX
+                values = {} if isinstance(choice, str) else control.mix_values(uses, choice.weight)
                 for name, step in steps.items():
                     values |= control.source_outputs(name, step.outputs)
                     if name != source:
@@ -141,4 +149,5 @@ class Selector(Policy):
                     return self._end(runtime, source, ended[source])
                 owner = source
                 due = min(step.resume_at_ns for step in steps.values())
-                obs = yield Step(steps[source].commands, due, {control.CONTROL_SOURCE: source, **values})
+                commands = steps[source].commands if isinstance(choice, str) else choice.commands(steps)
+                obs = yield Step(commands, due, {control.CONTROL_SOURCE: source, **values})

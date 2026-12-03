@@ -1,3 +1,4 @@
+import json
 from contextlib import closing
 
 import pytest
@@ -6,6 +7,7 @@ from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.eval import InferenceCharge
 from positronic.policy import control, keys
 from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.blend import Mix
 from positronic.policy.executor import Executor
 from positronic.policy.selector import Role, Selector, Source
 
@@ -130,3 +132,52 @@ def test_a_source_under_a_name_that_the_selector_writes_fails(name):
 def test_a_source_name_with_a_dot_fails(name):
     with pytest.raises(ValueError, match='has a dot'):
         Selector(Source('model', Role.DRIVER, Script('a', [])), Source(name, Role.HELPER, Script('b', [])), pick=min)
+
+
+@pytest.mark.parametrize(
+    'weight, source, shadow',
+    [
+        (0.0, 'model', {'shadow.person.joint': 3}),
+        (0.25, 'mix', {'shadow.model.joint': 1, 'shadow.person.joint': 3}),
+        (1.0, 'person', {'shadow.model.joint': 1}),
+    ],
+)
+def test_a_mix_gives_the_rig_the_mixed_commands_and_records_the_one_source_only_at_the_weights_zero_and_one(
+    runtime, weight, source, shadow
+):
+    model = Script('model', [], Step({'joint': 1}, 10))
+    person = Script('person', [], Step({'joint': 3}, 10))
+    selector = Selector(
+        Source('model', Role.DRIVER, model),
+        Source('person', Role.HELPER, person),
+        pick=lambda steps: Mix('model', 'person', weight),
+    )
+    uses = [name for name, share in (('model', 1 - weight), ('person', weight)) if share]
+    with closing(runtime.start(selector)) as run:
+        assert run.send({}) == Step(
+            {'joint': 1 + 2 * weight},
+            10,
+            {SOURCE: source, control.CONTROL_USES: json.dumps(uses), control.CONTROL_WEIGHT: weight, **shadow},
+        )
+
+
+def test_a_mix_with_a_driver_after_a_driver_end_ends_the_run(runtime):
+    program = Script('program', [], PolicyEnd.COMPLETE)
+    model = Script('model', [], Step({'joint': 1}, 10))
+    person = Script('person', [], Step({'joint': 3}, 10))
+    selector = Selector(
+        Source('program', Role.DRIVER, program),
+        Source('model', Role.DRIVER, model),
+        Source('person', Role.HELPER, person),
+        pick=lambda steps: Mix('model', 'person', 0.5),
+    )
+    with closing(runtime.start(selector)) as run:
+        assert run.send({}) == Step({}, 0, {SOURCE: 'program', 'shadow.model.joint': 1, 'shadow.person.joint': 3})
+        with pytest.raises(StopIteration) as stop:
+            run.send({})
+    assert stop.value.value is PolicyEnd.COMPLETE
+
+
+def test_a_source_with_the_name_of_a_mixed_step_fails():
+    with pytest.raises(ValueError, match='mixed step'):
+        Selector(Source(control.MIX, Role.DRIVER, Script('a', [])), pick=min)

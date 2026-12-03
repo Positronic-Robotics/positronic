@@ -1,0 +1,43 @@
+"""A blend: the rig gets half the base and half the manager on a step where the manager sends commands.
+
+uv run --locked python positronic/policy/examples/blend.py
+"""
+
+from contextlib import closing
+
+from positronic.eval import InferenceCharge
+from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.blend import Blend
+from positronic.policy.control import CONTROL_SOURCE, CONTROL_USES, CONTROL_WEIGHT
+from positronic.policy.executor import Executor
+
+
+class Scripted(Policy):
+    """Give ``steps``, one for each observation."""
+
+    def __init__(self, *steps: Step):
+        self._steps = steps
+
+    def run(self, runtime):
+        yield
+        for step in self._steps:  # noqa: UP028
+            yield step
+        return PolicyEnd.COMPLETE
+
+
+def main() -> list[Step | None]:
+    base = Scripted(Step({'joint': 0.0}, 10), Step({'joint': 1.0}, 10), Step({'joint': 2.0}, 10))
+    manager = Scripted(Step({}, 10), Step({'joint': 2.0}, 10), Step({}, 10))
+    blend = Blend(base, manager, weight=0.5)
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        with closing(runtime.start(blend)) as run:
+            steps = [run.send({}) for _ in range(3)]
+    for step in steps:
+        assert step is not None
+        record = [step.outputs[name] for name in (CONTROL_SOURCE, CONTROL_USES, CONTROL_WEIGHT)]
+        print(*record, dict(step.commands))
+    return steps
+
+
+if __name__ == '__main__':
+    main()

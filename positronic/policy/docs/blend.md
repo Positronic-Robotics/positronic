@@ -35,11 +35,42 @@ uv run --locked python positronic/policy/examples/mix.py
   commands are not in one action space.
 - A weight that is not in the range 0 to 1.
 
+## The blend selector
+
+`Blend(base, manager, weight=0.5)` in [`blend.py`](../blend.py) is a selector with the two sources of `Dagger`. On a
+step where the manager sends commands, the rig gets the mix by `weight`. On the other steps, the rig gets the base
+alone. The end of the manager ends the run at once. After the end of the base, the manager drives alone, and the run
+ends at the first step where the manager sends no commands.
+
+A pick rule gives a mix as `Mix(first, second, weight)`, where `weight` is the share of `second`. The rule gives only
+the names and the weight. The selector loop calls `mix` on the commands of the two named sources, so the record always
+agrees with the commands of the rig. The loop calls `mix` at each weight, so a delta fails on its first step, also
+while the manager sends nothing.
+
+[`examples/blend.py`](../examples/blend.py) runs a blend for three steps. The manager sends commands on the second step
+only:
+
+```bash
+uv run --locked python positronic/policy/examples/blend.py
+```
+
+The configuration `positronic.cfg.policy.blend` is for a simulator only. A released clutch holds the last target of
+the manager, and the mix of that target with the base moves the arm.
+
 ## The record of a mixed step
 
-A selector that mixes records a step with a weight between 0 and 1 in this way. `policy.control.source` is `mix`.
-`policy.control.uses` is the list of the roles that the step mixes. `policy.control.weight` is the share of the manager.
-The source `none` means a hold: a layer such as `SwitchHold` replaced the commands. So a mixed step never records
-`none`. At the weight 0 or 1, the source names the one role that drives. `mix` does not write the record.
+Each step of a `Mix` answer records these values:
 
-TODO: the blend selector (plan PR 10) builds this rule.
+| Output | Value |
+| --- | --- |
+| `policy.control.source` | `mix` when the weight is between 0 and 1. At the weight 0 or 1, the name of the one source that the rig got whole. |
+| `policy.control.uses` | The JSON list of the sources that have a share of the commands, for example `["base", "manager"]`. |
+| `policy.control.weight` | The share of the second source. |
+| `policy.shadow.<source>.*` | The commands of each source that is not the source of the step. A mixed step records the commands of the two sources. |
+
+`Blend` gives a `Mix` on each step before the end of the base, also at the weight 0. So each of these steps records
+the weight. After the end of the base, a step records only the source.
+
+The source `none` means a hold: a layer such as `SwitchHold` replaced the commands. So a mixed step never records
+`none`. It does not record `base`, because the rig did not get the commands of the base. A selector refuses a source
+with the name `mix`.
