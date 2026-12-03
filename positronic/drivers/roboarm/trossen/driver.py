@@ -584,7 +584,8 @@ class _Arm(DriverRun[command.CommandType]):
                     self.stand_down()
                     logger.error(f'The arm at {self.ip} ran too fast on its way to {what}; it holds where it is')
                     return
-                if self.clock.now() >= deadline:
+                if self.clock.now() >= deadline:  # a goal left there moves the arm once nothing blocks it
+                    self.hold()
                     logger.error(f'The arm at {self.ip} stopped at {np.round(self.q, 3)}, short of {what}')
                     return
         finally:
@@ -715,6 +716,10 @@ class _Arm(DriverRun[command.CommandType]):
         """Hold the arm where it reads, so nothing is driving it while it runs too fast."""
         if self.moves.active:
             self.moves.fail(RuntimeError(f'the arm at {self.ip} ran too fast to finish the move'))
+        self.hold()
+
+    def hold(self) -> None:
+        """Hold the arm where it reads, and drop whatever it was on its way to."""
         self._target = self._wanted = self.q
         # Where the arm reads is what the next Cartesian step measures from: it is not where it was asked
         # to be, and nothing is owed the rest of a travel it was stopped in.

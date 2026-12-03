@@ -356,6 +356,22 @@ def test_a_joint_that_runs_too_fast_on_the_way_home_holds_the_arm_until_it_slows
     assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
 
 
+def test_an_arm_that_cannot_reach_home_is_held_where_it_stopped():
+    """A goal left at home would move the arm on its own once whatever blocked it goes away."""
+    arm = FakeArm()
+    clock = MockClock()
+    _, states, loop = _driven(arm, clock)
+    for _ in range(5):  # the arm is on its way home
+        next(loop)
+
+    arm.blocked = True
+    clock.advance(trossen_driver._MOVE_TIMEOUT_S + 1)
+    for _ in range(3):
+        next(loop)
+
+    np.testing.assert_allclose(_held(arm), states.emitted[-1][1].q, atol=1e-3)
+
+
 def test_a_new_session_on_an_arm_too_fast_to_take_waits_for_it_to_slow():
     """The controller goes idle with the session it had, so the new one writes nothing until it takes control."""
     arm = FakeArm()
