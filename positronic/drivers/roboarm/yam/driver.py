@@ -357,6 +357,8 @@ class _Arm(DriverRun[command.CommandType]):
     _MAX_STREAMED_JOINT_SPEED_RAD_S = np.pi
     # i2rt halts the chain once a joint reads 0.1 rad past its limits (i2rt/robots/motor_chain_robot.py:254).
     _CHAIN_LIMIT_MARGIN_RAD = 0.15
+    # The float error of a joint step that the guard passes whole
+    _GUARD_ROUNDING_RAD = 1e-9
 
     def __init__(
         self,
@@ -494,10 +496,10 @@ class _Arm(DriverRun[command.CommandType]):
             read = self.observations()[_JOINT_POS]
             sent = None if self._setpoint is None else self._setpoint.q
             if sent is not None:
-                # The park presses joints 2 and 3 past the range onto their stops; the guard checks the part inside it
+                # The park presses joints 2 and 3 past the range onto their stops, once the guard passes the move inside it
                 inside = np.clip(joints, *self._joint_range)
-                step = self._guard.step(np.clip(sent, *self._joint_range), read, inside, 1 / _CONTROL_HZ)
-                joints = step + (joints - inside)
+                guarded = self._guard.step(np.clip(sent, *self._joint_range), read, inside, 1 / _CONTROL_HZ)
+                joints = joints if np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD) else guarded
             if self._arm_to_arm is not None:
                 joints = self._arm_to_arm.admit(read if sent is None else sent, read, joints, goal)
         with _chain_call():

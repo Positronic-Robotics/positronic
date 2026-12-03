@@ -9,6 +9,7 @@ from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam, Source
 from positronic.drivers.roboarm.tests.test_yam_harness import CASES
+from positronic.drivers.roboarm.yam.guard import YamGuard
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 from positronic.drivers.utils import MoveStatus
 
@@ -67,3 +68,19 @@ def test_with_the_guard_a_park_that_rests_above_the_stops_presses_onto_them():
     trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX)
     assert np.min(trace.sent[:, harness.SAG_JOINT]) < -PARK_GAP_RAD + PARK_SETTLE.tolerance_rad
     np.testing.assert_allclose(trace.where[-1][:6], np.zeros(6), atol=PARK_SETTLE.tolerance_rad)
+
+
+def test_a_park_press_past_the_range_waits_until_the_guard_passes_the_move(monkeypatch):
+    """A guard that holds joint 2 above its stop holds the press below the stop too."""
+    floor = 0.02  # where the guard holds joint 2, within a park correction of the stop
+    step = YamGuard.step
+
+    def held_above_the_stop(guard, sent, read, target, dt):
+        joints = step(guard, sent, read, target, dt).copy()
+        joints[harness.SAG_JOINT] = max(joints[harness.SAG_JOINT], floor)
+        return joints
+
+    monkeypatch.setattr(YamGuard, 'step', held_above_the_stop)
+    case = harness.Case(0, (), harness.Faults(sag_rad=PARK_GAP_RAD), duration_s=1.0)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert np.min(trace.sent[1:, harness.SAG_JOINT]) >= floor  # the first command, at the boot pose, has no step
