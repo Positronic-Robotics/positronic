@@ -10,7 +10,7 @@ This is a library for recording, storing, sharing and using robotic datasets. We
 - [Public API](#public-api)
   - [Signal metadata](#signal-metadata)
   - [Signal implementations](#signal-implementations)
-    - [Scalar / Vector / Array](#scalar--vector--array)
+    - [Scalar / Vector](#scalar--vector)
       - [Access semantics](#access-semantics)
     - [Video](#video)
       - [Schema](#schema)
@@ -39,10 +39,9 @@ __Time__ – a moment described by timestamps on one or more named timelines, su
 __Signal__ – strictly typed stepwise function of time, represented as a sequence of `(data, ts)` elements with strictly increasing `ts`.
 Think of it as a time series where each value stays in effect until the next timestamp updates it. Formally, $f(t) = \text{data}_i$ where $i = \max\{j : \text{ts}_j \leq t\}$, and nothing is defined before the very first timestamp. Because values propagate forward like this, every `Signal` can answer "what did we know at time _t_?" with a single lookup.
 
-Five types are currently supported.
+Four types are currently supported.
   * __scalar__ of any supported type
   * __vector__ – of any length
-  * __array__ – of one shape with two or more dimensions, such as a 4x4 camera pose
   * __image__ – 3-channel images (of uint8 dtype)
   * __16-bit image__ – 1-channel images of uint16 dtype, such as depth
 
@@ -78,7 +77,7 @@ If timelines disagree on order, the two values are incomparable.
 
 ### Storage and compatibility
 
-Scalar, vector and array signals use one Parquet file with a `value` column and one non-null `int64`
+Scalar/vector signals use one Parquet file with a `value` column and one non-null `int64`
 column per timeline: `ts.world`, `ts.wall`, `ts.tick`, etc. Video signals use the same timestamp
 columns in their Parquet frame index. Column order gives no timeline priority. Names are literal:
 `ts.server.wall` represents the name `server.wall`.
@@ -190,11 +189,11 @@ The library provides the full indexing/time behavior so every Signal behaves ide
 the backing store. This keeps implementations small and focused (e.g., Parquet arrays for vectors,
 video decoding for images) while ensuring consistent semantics for the `time` accessor.
 
-We provide implementations for scalar, vector and array `Signal`s (`SimpleSignal`/`SimpleSignalWriter`), for image `Signal`s (`VideoSignal`/`VideoSignalWriter`), and for 16-bit image `Signal`s (`Image16Signal`/`Image16SignalWriter`).
+We provide implementations for scalar and vector `Signal`s (`SimpleSignal`/`SimpleSignalWriter`), for image `Signal`s (`VideoSignal`/`VideoSignalWriter`), and for 16-bit image `Signal`s (`Image16Signal`/`Image16SignalWriter`).
 
-### Scalar / Vector / Array
+### Scalar / Vector
 
-Each signal uses a Parquet file with `value` and named timestamp columns. A value with two or more dimensions, such as a 4x4 camera pose, is an Arrow fixed-shape tensor (`arrow.fixed_shape_tensor`), and the reader gives the arrays back with their shape. Queries binary-search each requested coordinate, taking the earliest of the resulting record indices.
+Each signal uses a Parquet file with `value` and named timestamp columns. Queries binary-search each requested coordinate, taking the earliest of the resulting record indices.
 
 All the classes are lazy, in the sense that they don't perform any IO or computations until requested. The `SimpleSignal` keeps all the data in numpy arrays in memory after loading from the parquet file. Once the data is loaded into memory, we provide efficient access through views.
 

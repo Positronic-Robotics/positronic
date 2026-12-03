@@ -588,27 +588,6 @@ class TestSignalDtypeShape:
         assert s.dtype == np.float32
         assert s.shape == (2,)
 
-    def test_a_signal_of_4x4_arrays_gives_them_back_with_their_dtype_and_shape(self, tmp_path):
-        poses = [np.arange(16, dtype=np.float64).reshape(4, 4) + i for i in range(5)]
-        filepath = tmp_path / 'pose.parquet'
-        with SimpleSignalWriter(filepath, chunk_size=2) as writer:
-            for i, pose in enumerate(poses):
-                writer.append(pose, Time(**{RECORDED_TIME: 1000 * (i + 1)}))
-        s = SimpleSignal(filepath)
-        assert s.dtype == np.float64
-        assert s.shape == (4, 4)
-        np.testing.assert_array_equal(np.stack(list(s.values())), np.stack(poses))
-        np.testing.assert_array_equal(s.time[Time(**{RECORDED_TIME: 3500})][0], poses[2])
-
-    def test_arrays_of_another_memory_layout_record_in_one_signal(self, tmp_path):
-        poses = [np.arange(6, dtype=np.float64).reshape(2, 3), np.asfortranarray(np.arange(6.0).reshape(2, 3) + 10)]
-        filepath = tmp_path / 'pose.parquet'
-        with SimpleSignalWriter(filepath, chunk_size=1) as writer:
-            for i, pose in enumerate(poses):
-                writer.append(pose, Time(**{RECORDED_TIME: 1000 * (i + 1)}))
-
-        np.testing.assert_array_equal(np.stack(list(SimpleSignal(filepath).values())), np.stack(poses))
-
     def test_tuple_signal_dtype_shape(self):
         ts = np.array([1000, 2000], dtype=np.int64)
         obj_vals = np.empty(2, dtype=object)

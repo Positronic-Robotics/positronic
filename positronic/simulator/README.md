@@ -8,8 +8,8 @@ this file states those, and each is a claim to check against the running env.
 
 - **Privileged data.** Record every numeric ground-truth signal the simulator reports, through
   `Eval.privileged`: its physics state and its task evaluator's metrics, partial progress included. A recorded
-  signal holds a scalar, a 1-D vector, an array of one fixed shape (such as a 4x4 pose) or a 2-D uint16 image
-  (such as depth) per step.
+  signal holds a scalar, a 1-D vector or a 2-D uint16 image (such as depth) per step, so flatten a value with more
+  dimensions.
 - **Seeded scenes.** The trial seed reaches the simulator's reset and draws the whole scene. The task, the
   seed and the pinned simulator version then rebuild an episode, so the scene is not recorded apart.
 - **Independent episodes.** Each reset starts the robot from its initial pose. Some simulators carry the
