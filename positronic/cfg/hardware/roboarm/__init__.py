@@ -176,8 +176,10 @@ def yam_stream(obstacles: list['Box'], **fields: float | None) -> 'StreamTuning'
 # The yambox station in the world frame of `yam_bimanual_yambox` (measured 2026-11-28). The feet of the arms stand at
 # x 0.30, y +-0.305, z 0.3125, on a plate 24 mm thick, 760 mm wide and 270 mm deep. The table top is level with the
 # bottom of the plate and goes 1130 mm past its front, 205 mm past its right edge and 235 mm past its left edge.
-yambox_plate = box.override(lower=[0.07, -0.38, 0.2885], upper=[0.34, 0.38, 0.3125])
-yambox_table = box.override(lower=[0.07, -0.585, 0.2485], upper=[1.47, 0.615, 0.2885])
+# TODO: `simulator/robolab/yam_spec.py` and `cfg/embodiment.py` give a plate 22 mm thick and 860 mm wide. Until the
+# station is measured again, the plate takes the larger width and the table top the higher level of the two.
+yambox_plate = box.override(lower=[0.07, -0.43, 0.2885], upper=[0.34, 0.43, 0.3125])
+yambox_table = box.override(lower=[0.07, -0.585, 0.2485], upper=[1.47, 0.615, 0.2905])
 # The walls of the room reach from the floor to the ceiling and are 15 cm thick. The front wall touches the front edge
 # of the table. The right and the left walls are 22 cm from the edges of the table.
 yambox_wall_right = box.override(lower=[-0.5, -0.955, 0.0], upper=[1.62, -0.805, 2.5])

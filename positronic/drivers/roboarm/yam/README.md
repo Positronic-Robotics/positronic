@@ -31,7 +31,8 @@ a link between its vertices: up to 34 mm on a link and 14 mm on a fingertip. Kee
 arm works near the camera stand or an edge of a wall.
 
 The obstacles apply to each command to the chain: Cartesian and joint targets, policies and teleop, the park, the
-start move and blocking moves. A move whose target is inside an obstacle stops at the obstacle.
+start move and blocking moves. A joint target, or a streamed Cartesian target, inside an obstacle stops at the obstacle.
+A blocking Cartesian move takes only an IK answer clear of the obstacles, and raises `ValueError` where there is none.
 
 ## Add or change a wall
 

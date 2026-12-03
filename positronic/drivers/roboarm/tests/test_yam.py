@@ -721,9 +721,11 @@ def test_the_bimanual_embodiment_states_a_frame_for_each_pose_signal_of_both_arm
 
 def test_the_yambox_stream_places_the_plate_the_table_the_walls_and_the_camera_stand_in_its_world_frame():
     plate, table, right, front, left, stand = roboarm_cfg.yambox_stream.instantiate().obstacles
-    # The feet stand at z 0.3125 on a plate 24 mm thick, and the table top is level with the bottom of the plate
-    np.testing.assert_allclose([plate.lower, plate.upper], [[0.07, -0.38, 0.2885], [0.34, 0.38, 0.3125]])
-    assert table.upper[2] == pytest.approx(plate.lower[2])
+    # The feet stand at z 0.3125. The plate covers both measurements of it, 24 mm thick and 760 mm wide, and 22 mm
+    # thick and 860 mm wide. The table top is level with the bottom of the plate, at the higher of the two.
+    assert plate.upper[2] == pytest.approx(0.3125)
+    assert plate.lower[2] <= 0.3125 - 0.024 and plate.lower[1] <= -0.43 and plate.upper[1] >= 0.43
+    assert table.upper[2] == pytest.approx(0.3125 - 0.022)
     assert table.lower[1] - right.upper[1] == pytest.approx(0.22), 'the right wall is 22 cm from the table'
     assert left.lower[1] - table.upper[1] == pytest.approx(0.22), 'the left wall is 22 cm from the table'
     assert front.lower[0] == pytest.approx(table.upper[0]), 'the front wall stands at the front edge of the table'
