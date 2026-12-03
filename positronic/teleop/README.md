@@ -301,6 +301,27 @@ Start `positronic teleop` first, as in MuJoCo.
 
 A rig run uses the same policy, with the eval of the rig in place of `amazon_abc`.
 
+## Collect demonstrations on the Trossen WidowX AI
+
+`teleop_trossen` drives one Trossen WidowX AI arm from the right controller. It sets `operator_position` to `BACK`:
+stand behind the arm and look the way it reaches. It sets `hand_cutoff_hz` to 5, which takes the shake of the hand out
+of the target and lags the hand by 32 ms. The station has no camera, so the person sees no video.
+
+1. Start `positronic teleop` with the Quest config, as in MuJoCo.
+2. Start a run on the station, with the address of the arm controller:
+
+   ```bash
+   uv run --locked --extra trossen positronic eval run \
+     --eval=@positronic.cfg.eval.real.trossen.single --eval.trial_count=10 \
+     --eval.embodiment.robot_arm.ip=192.168.1.4 \
+     --policy=@positronic.cfg.policy.teleop_trossen \
+     --output_dir=~/datasets/trossen_demos
+   ```
+
+   Each trial moves the arm to `TROSSEN_NOMINAL_JOINTS` before Ready. At the end of the run the arm goes back to its
+   rest pose, because the controller holds the arm only there.
+3. In the headset, press B for Ready, and A for control. Use the trigger for the grip. Hold B for 1 s for Complete.
+
 ## Time a run with no person
 
 `positronic.teleop.scripted_headset` does the trials in place of the person and the headset. It connects to the page

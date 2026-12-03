@@ -20,6 +20,7 @@ from positronic.drivers.roboarm.command import (
 )
 from positronic.drivers.roboarm.yam import driver as yam_driver
 from positronic.drivers.tests import vendor_stubs
+from positronic.eval import ROBOT_STATIC_META, Embodiment
 from positronic.eval import keys as eval_keys
 
 
@@ -65,6 +66,15 @@ def test_the_fake_droid_declares_what_the_real_droid_declares(monkeypatch):
     assert set(fake.arm_meta_sources) == set(real.arm_meta_sources)
 
 
+def test_the_trossen_states_its_poses_at_gripper_and_moves_the_arm_for_a_trial():
+    built = embodiment.trossen.target(MagicMock(), cameras={})
+
+    assert isinstance(built, Embodiment)
+    assert built.static_meta == ROBOT_STATIC_META
+    assert set(built.prepare_handlers) == {eval_keys.ARM}
+    assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP}
+
+
 def test_loading_the_configs_imports_no_yam_code():
     probe = (
         'import sys, positronic.cfg.embodiment, positronic.cfg.hardware.roboarm; '
@@ -92,6 +102,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             move_tuning=MagicMock(),
             grasp_tuning=MagicMock(),
         ),
+        embodiment.trossen.target: embodiment.trossen.target(MagicMock(), cameras={}),
         embodiment.mujoco_franka: embodiment.mujoco_franka(MagicMock(), {}),
     }
     factories = {value.target for value in vars(embodiment).values() if isinstance(value, cfn.Config)}
