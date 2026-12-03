@@ -71,15 +71,19 @@ def _deployment(codec: Codec, fps: float, horizon_sec: float | None) -> PolicyDe
     'obs.image_mappings': {'observation.images.left': keys.WRIST_IMAGE, 'observation.images.side': keys.EXTERIOR_IMAGE},
     'obs.image_size': (224, 224),
     'action': codecs.absolute_pos_action,
+    'fps': 15.0,
+    'horizon_sec': 1.0,
+    'binarize_grip': None,
+    'flip_grip': False,
 })
 def pipeline(
     obs: Codec,
     action: Codec,
     ee_frame: EEFrame | None,
-    fps: float = 15.0,
-    horizon_sec: float | None = 1.0,
-    binarize_grip: tuple[str, ...] | None = None,
-    flip_grip: bool = False,
+    fps: float,
+    horizon_sec: float | None,
+    binarize_grip: tuple[str, ...] | None,
+    flip_grip: bool,
 ) -> PolicyDeployment:
     codec = codecs.compose_data(
         obs=obs, action=action, binarize_grip=binarize_grip, flip_grip=flip_grip, ee_frame=ee_frame
@@ -120,15 +124,19 @@ ee_flip = pipeline.override(flip_grip=True)
 
 
 # The two-arm YAM: a pose command and a grip for each arm, left arm first.
-@cfn.config(obs=lerobot_codecs.bimanual_eepose_obs, action=lerobot_codecs.bimanual_pos_action)
+@cfn.config(
+    obs=lerobot_codecs.bimanual_eepose_obs,
+    action=lerobot_codecs.bimanual_pos_action,
+    **{name: pipeline.kwargs[name] for name in ('fps', 'horizon_sec', 'binarize_grip', 'flip_grip')},
+)
 def ee_bimanual(
     obs: Codec,
     action: Codec,
     ee_frame: EEFrame | None,
-    fps: float = 15.0,
-    horizon_sec: float | None = 1.0,
-    binarize_grip: tuple[str, ...] | None = None,
-    flip_grip: bool = False,
+    fps: float,
+    horizon_sec: float | None,
+    binarize_grip: tuple[str, ...] | None,
+    flip_grip: bool,
 ) -> PolicyDeployment:
     codec = lerobot_codecs.compose_bimanual_data(
         obs=obs, action=action, binarize_grip=binarize_grip, flip_grip=flip_grip, ee_frame=ee_frame

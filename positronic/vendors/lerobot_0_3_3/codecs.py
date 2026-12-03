@@ -81,7 +81,6 @@ bimanual_eepose_obs = codecs.eepose_grip_obs.override(
 bimanual_pos_action = cfn.Config(PackedPoseAction, arms=keys.BIMANUAL_ARMS)
 
 
-@cfn.config(obs=bimanual_eepose_obs, action=bimanual_pos_action, binarize_grip=None, flip_grip=False, ee_frame=None)
 def compose_bimanual_data(
     obs: Codec, action: Codec, binarize_grip: tuple[str, ...] | None, flip_grip: bool, ee_frame: EEFrame | None
 ) -> Codec:
@@ -107,14 +106,7 @@ def compose_bimanual_data(
     return result
 
 
-@cfn.config(
-    obs=bimanual_eepose_obs,
-    action=bimanual_pos_action,
-    training_fps=15.0,
-    binarize_grip=None,
-    flip_grip=False,
-    ee_frame=None,
-)
+@cfn.config(obs=bimanual_eepose_obs, action=bimanual_pos_action, **codecs.compose.kwargs)
 def ee_bimanual(
     obs: Codec,
     action: Codec,
