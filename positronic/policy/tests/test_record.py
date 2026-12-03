@@ -5,12 +5,12 @@ import pytest
 from positronic.eval import InferenceCharge
 from positronic.policy import control, keys
 from positronic.policy.base import Policy, PolicyEnd, Step
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.record import KEEP, Record
 
 SOURCE = control.CONTROL_SOURCE
-BASE_SHADOW = f'{control.SHADOW}.{Dagger.Role.BASE}'
+BASE_SHADOW = f'{control.SHADOW}.{BASE}'
 
 
 class Script(Policy):
@@ -72,7 +72,7 @@ def test_the_end_and_the_metadata_of_the_policy_pass_through(runtime):
         with pytest.raises(StopIteration) as stop:
             run.send({})
     assert stop.value.value is end
-    assert runtime.metadata_snapshot() == {f'{control.CONTROL_END}.{Dagger.Role.MANAGER}': end.value}
+    assert runtime.metadata_snapshot() == {f'{control.CONTROL_END}.{MANAGER}': end.value}
 
 
 def test_a_policy_that_yields_no_step_fails(runtime):

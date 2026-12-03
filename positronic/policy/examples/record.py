@@ -10,7 +10,7 @@ from contextlib import closing
 
 from positronic.eval import InferenceCharge
 from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Step
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import BASE, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.record import Record
 
@@ -33,7 +33,7 @@ class Scripted(Policy):
 def main() -> list[Step | None]:
     base = Scripted(Step({'joint': 0.0}, 10, {CONFIDENCE: 0.9}), Step({'joint': 0.1}, 10, {CONFIDENCE: 0.2}))
     manager = Scripted(Step({}, 10), Step({'joint': 1.0}, 10, {'button': 'b'}))
-    policy = Record(Dagger(base, manager), keep=(f'{Dagger.Role.BASE}.{CONFIDENCE}',))
+    policy = Record(Dagger(base, manager), keep=(f'{BASE}.{CONFIDENCE}',))
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         with closing(runtime.start(policy)) as run:
             steps = [run.send({}) for _ in range(2)]
