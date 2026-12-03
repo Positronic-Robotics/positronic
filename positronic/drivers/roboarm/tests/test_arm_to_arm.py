@@ -1,12 +1,12 @@
 """The claims of two arms never overlap: proposals at once, lost, late and reordered messages, a stop, a restart."""
 
+import dataclasses
 from dataclasses import dataclass, field
 
 import numpy as np
 import pytest
 
-from positronic.drivers.roboarm.yam import arm_to_arm
-from positronic.drivers.roboarm.yam.arm_to_arm import ArmToArm, Claim, lies_inside, overlap
+from positronic.drivers.roboarm.yam.arm_to_arm import ArmToArm, Claim, Grant, ProposalOutcome, lies_inside, overlap
 
 RADIUS = 0.05
 
@@ -24,16 +24,18 @@ def _sampled_distance(first: np.ndarray, second: np.ndarray) -> float:
     return float(np.min(np.linalg.norm(p[:, None, :] - q[None, :, :], axis=2)))
 
 
-def test_the_segment_distance_is_the_least_distance_over_both_segments():
+def test_two_capsules_overlap_where_their_radii_reach_over_the_least_distance_of_their_segments():
     rng = np.random.default_rng(0)
     rows = rng.uniform(-1.0, 1.0, (300, 12))
     rows[::7, 3:6] = rows[::7, :3]  # a point
     rows[::11, 9:12] = rows[::11, 6:9]
     rows[::13, 9:12] = rows[::13, 6:9] + 2.0 * (rows[::13, 3:6] - rows[::13, :3])  # parallel
-    found = arm_to_arm._segment_distances(rows[:, :3], rows[:, 3:6], rows[:, 6:9], rows[:, 9:12])
-    for row, distance in zip(rows, found, strict=True):
-        assert distance <= _sampled_distance(row[:6], row[6:]) + 1e-12
-        assert distance == pytest.approx(_sampled_distance(row[:6], row[6:]), abs=0.02)
+    for row in rows:
+        sampled = _sampled_distance(row[:6], row[6:])  # at most 0.02 above the least distance
+        assert overlap(capsule(row[:3], row[3:6], sampled / 2), capsule(row[6:9], row[9:12], sampled / 2 + 1e-9))
+        if sampled > 0.05:
+            reach = sampled / 2 - 0.025
+            assert not overlap(capsule(row[:3], row[3:6], reach), capsule(row[6:9], row[9:12], reach))
 
 
 def test_overlap_is_a_touch_of_two_capsules():
@@ -72,16 +74,16 @@ def _exchange(*arms: ArmToArm, rounds: int = 3) -> None:
 def test_a_granted_proposal_becomes_the_claim():
     left, right = _pair()
     move = capsule([-1.0, 0.0, 0.0], [-0.5, 0.0, 0.0])
-    assert left.propose(move)
-    assert left.capsules is not move
+    assert left.propose(move) is ProposalOutcome.OPENED
+    assert not np.array_equal(left.capsules, move)
     _exchange(left, right)
-    assert left.capsules is move and left.proposal is None
+    assert np.array_equal(left.capsules, move) and left.proposal is None
 
 
 def test_with_proposals_at_once_into_the_same_space_only_the_arm_that_wins_ties_commits():
     left, right = _pair()
-    assert left.propose(capsule([-1.0, 0.0, 0.0], [0.1, 0.0, 0.0]))
-    assert right.propose(capsule([1.0, 0.0, 0.0], [-0.1, 0.0, 0.0]))
+    assert left.propose(capsule([-1.0, 0.0, 0.0], [0.1, 0.0, 0.0])) is ProposalOutcome.OPENED
+    assert right.propose(capsule([1.0, 0.0, 0.0], [-0.1, 0.0, 0.0])) is ProposalOutcome.OPENED
     to_right, to_left = left.message(), right.message()  # both messages cross
     right.receive(to_right)
     left.receive(to_left)
@@ -89,12 +91,12 @@ def test_with_proposals_at_once_into_the_same_space_only_the_arm_that_wins_ties_
     _exchange(left, right)
     assert left.capsules[0, 3] == pytest.approx(0.1)
     assert not overlap(left.capsules, right.capsules)
-    assert not right.propose(capsule([1.0, 0.0, 0.0], [-0.1, 0.0, 0.0]))  # it overlaps the claim of left
+    assert right.propose(capsule([1.0, 0.0, 0.0], [-0.1, 0.0, 0.0])) is ProposalOutcome.REFUSED  # left holds it
 
 
 def test_a_lost_grant_commits_nothing_until_the_next_message_comes():
     left, right = _pair()
-    assert left.propose(capsule([-1.0, 0.0, 0.0], [-0.5, 0.0, 0.0]))
+    assert left.propose(capsule([-1.0, 0.0, 0.0], [-0.5, 0.0, 0.0])) is ProposalOutcome.OPENED
     right.receive(left.message())
     right.message()  # the grant is lost
     assert left.proposal is not None
@@ -104,10 +106,10 @@ def test_a_lost_grant_commits_nothing_until_the_next_message_comes():
 
 def test_a_late_grant_of_a_dropped_proposal_commits_nothing():
     left, right = _pair()
-    assert right.propose(capsule([1.0, 0.0, 0.0], [-0.1, 0.0, 0.0]))
+    assert right.propose(capsule([1.0, 0.0, 0.0], [-0.1, 0.0, 0.0])) is ProposalOutcome.OPENED
     left.receive(right.message())  # left grants it
     late = left.message()
-    assert left.propose(capsule([-1.0, 0.0, 0.0], [-0.5, 0.0, 0.0]))
+    assert left.propose(capsule([-1.0, 0.0, 0.0], [-0.5, 0.0, 0.0])) is ProposalOutcome.OPENED
     right.receive(left.message())
     assert right.proposal is None and np.array_equal(right.capsules, capsule([1.0, 0.0, 0.0], [-0.1, 0.0, 0.0]))
     # right committed with the newer message; the late one is older and does not count
@@ -118,20 +120,18 @@ def test_a_late_grant_of_a_dropped_proposal_commits_nothing():
 def test_a_reordered_older_message_does_not_release_a_granted_proposal():
     left, right = _pair()
     old = right.message()
-    assert right.propose(capsule([1.0, 0.0, 0.0], [0.0, 0.0, 0.0]))
+    assert right.propose(capsule([1.0, 0.0, 0.0], [0.0, 0.0, 0.0])) is ProposalOutcome.OPENED
     left.receive(right.message())
-    proposal = right.proposal
-    assert proposal is not None and any(o is proposal.capsules for o in left.others())
     left.receive(old)  # it shows no proposal, but it is older
-    assert any(o is proposal.capsules for o in left.others())
+    assert left.propose(capsule([-1.0, 0.0, 0.0], [-0.02, 0.0, 0.0])) is ProposalOutcome.REFUSED
 
 
 def test_while_the_other_arm_is_stopped_nothing_commits_and_nothing_enters_its_space():
     left, right = _pair()
-    assert right.propose(capsule([1.0, 0.0, 0.0], [0.2, 0.0, 0.0]))
+    assert right.propose(capsule([1.0, 0.0, 0.0], [0.2, 0.0, 0.0])) is ProposalOutcome.OPENED
     left.receive(right.message())  # left grants; right stops before it hears
-    assert not left.propose(capsule([-1.0, 0.0, 0.0], [0.3, 0.0, 0.0]))
-    assert left.propose(capsule([-1.0, 0.0, 0.0], [-0.5, 0.0, 0.0]))
+    assert left.propose(capsule([-1.0, 0.0, 0.0], [0.3, 0.0, 0.0])) is ProposalOutcome.REFUSED
+    assert left.propose(capsule([-1.0, 0.0, 0.0], [-0.5, 0.0, 0.0])) is ProposalOutcome.OPENED
     for _ in range(10):
         left.receive(None)
     assert left.proposal is not None and np.array_equal(left.capsules, capsule([-1.0, 0.0, 0.0]))
@@ -140,13 +140,14 @@ def test_while_the_other_arm_is_stopped_nothing_commits_and_nothing_enters_its_s
 def test_a_proposal_into_space_that_an_earlier_run_granted_is_not_granted():
     left, right = _pair()
     into = capsule([1.0, 0.0, 0.0], [0.2, 0.0, 0.0])
-    assert right.propose(into)
+    assert right.propose(into) is ProposalOutcome.OPENED
     left.receive(right.message())
     grant = left.message()  # the left arm restarts before right hears; the grant is still on its way
     restarted = ArmToArm(capsule([-1.0, 0.0, 0.0]), run=2, wins_ties=True)
     right.receive(grant)
-    assert right.capsules is into
-    assert restarted.propose(capsule([-1.0, 0.0, 0.0], [0.3, 0.0, 0.0]))  # it does not know of the grant
+    assert np.array_equal(right.capsules, into)
+    # it does not know of the grant
+    assert restarted.propose(capsule([-1.0, 0.0, 0.0], [0.3, 0.0, 0.0])) is ProposalOutcome.OPENED
     right.receive(restarted.message())
     restarted.receive(right.message())
     assert restarted.proposal is None and np.array_equal(restarted.capsules, capsule([-1.0, 0.0, 0.0]))
@@ -156,10 +157,10 @@ def test_after_a_final_claim_a_clear_proposal_commits_without_a_grant():
     left, right = _pair()
     right.finish()
     left.receive(right.message())
-    assert not left.propose(capsule([-1.0, 0.0, 0.0], [0.96, 0.0, 0.0]))  # it overlaps the claim of right
+    assert left.propose(capsule([-1.0, 0.0, 0.0], [0.96, 0.0, 0.0])) is ProposalOutcome.REFUSED  # right holds it
     move = capsule([-1.0, 0.0, 0.0], [0.5, 0.0, 0.0])
-    assert left.propose(move)
-    assert left.capsules is move and left.proposal is None
+    assert left.propose(move) is ProposalOutcome.TAKEN
+    assert np.array_equal(left.capsules, move) and left.proposal is None
 
 
 @dataclass
@@ -226,26 +227,33 @@ def test_the_claims_of_two_arms_never_overlap(seed):
     _run_two_arms(seed)
 
 
-class _NoTies(ArmToArm):
-    """An arm that grants each clear proposal, also one that overlaps its own open proposal."""
+class _GrantsEach(ArmToArm):
+    """An arm that grants each proposal of the other arm, clear or not."""
 
-    def _settle(self) -> None:
-        wins_ties, self.wins_ties = self.wins_ties, False
-        proposal = self.proposal
-        super()._settle()
-        self.proposal, self.wins_ties = proposal, wins_ties
+    heard: Claim | None = None
 
+    def receive(self, claim: Claim | None) -> None:
+        super().receive(claim)
+        self.heard = claim or self.heard
 
-class _GrantsIntoItsClaim(ArmToArm):
-    """An arm that judges a proposal as if it claimed no space."""
-
-    def _settle(self) -> None:
-        capsules, self.capsules = self.capsules, np.zeros((0, 7))
-        super()._settle()
-        self.capsules = capsules
+    def message(self) -> Claim:
+        sent = super().message()
+        if self.heard is None or self.heard.proposal is None:
+            return sent
+        return dataclasses.replace(sent, granted=Grant(self.heard.run, self.heard.proposal.id))
 
 
-@pytest.mark.parametrize('broken', [_NoTies, _GrantsIntoItsClaim])
+class _TakesWithoutGrant(ArmToArm):
+    """An arm that takes each of its proposals at once, with no grant."""
+
+    def propose(self, capsules: np.ndarray) -> ProposalOutcome:
+        if super().propose(capsules) is ProposalOutcome.REFUSED:
+            return ProposalOutcome.REFUSED
+        self.capsules, self.proposal = capsules, None
+        return ProposalOutcome.TAKEN
+
+
+@pytest.mark.parametrize('broken', [_GrantsEach, _TakesWithoutGrant])
 def test_the_random_runs_find_an_overlap_of_a_broken_arm_to_arm_guard(broken):
     with pytest.raises(AssertionError, match='the claims overlap'):
         for seed in range(40):

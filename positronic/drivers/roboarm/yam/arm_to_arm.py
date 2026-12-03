@@ -20,6 +20,7 @@ of that claim without a grant.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import Enum
 
 import numpy as np
 from scipy.spatial.distance import cdist
@@ -41,6 +42,14 @@ class Grant:
 
     run: int
     id: int
+
+
+class ProposalOutcome(Enum):
+    """How a proposal ends when the arm makes it."""
+
+    OPENED = 'opened'  # it waits for a grant of the other arm
+    TAKEN = 'taken'  # it is the claim at once, as the other arm sent a final claim
+    REFUSED = 'refused'  # the arm keeps that space clear, a proposal is open, or the other arm wins the tie
 
 
 @dataclass(frozen=True)
@@ -71,14 +80,6 @@ def _segment_distances(p0: np.ndarray, p1: np.ndarray, q0: np.ndarray, q1: np.nd
     return np.linalg.norm(p0 + d0 * s[:, None] - q0 - d1 * t[:, None], axis=1)
 
 
-def _point_segment_distances(points: np.ndarray, capsules: np.ndarray) -> np.ndarray:
-    """The distance of each point (rows) to the axis of each capsule (columns)."""
-    a, b = capsules[None, :, :3], capsules[None, :, 3:6]
-    d = b - a
-    t = np.clip(np.sum((points[:, None, :] - a) * d, axis=2) / np.maximum(np.sum(d * d, axis=2), _EPS), 0.0, 1.0)
-    return np.linalg.norm(points[:, None, :] - a - t[..., None] * d, axis=2)
-
-
 def touching(first: np.ndarray, second: np.ndarray) -> np.ndarray:
     """For each capsule of ``first``, whether it touches a capsule of ``second``."""
     touches = np.zeros(len(first), dtype=bool)
@@ -95,6 +96,14 @@ def touching(first: np.ndarray, second: np.ndarray) -> np.ndarray:
 def overlap(first: np.ndarray, second: np.ndarray) -> bool:
     """Whether a capsule of ``first`` touches a capsule of ``second``."""
     return bool(np.any(touching(first, second)))
+
+
+def _point_segment_distances(points: np.ndarray, capsules: np.ndarray) -> np.ndarray:
+    """The distance of each point (rows) to the axis of each capsule (columns)."""
+    a, b = capsules[None, :, :3], capsules[None, :, 3:6]
+    d = b - a
+    t = np.clip(np.sum((points[:, None, :] - a) * d, axis=2) / np.maximum(np.sum(d * d, axis=2), _EPS), 0.0, 1.0)
+    return np.linalg.norm(points[:, None, :] - a - t[..., None] * d, axis=2)
 
 
 def lies_inside(inner: np.ndarray, outer: np.ndarray) -> bool:
@@ -159,16 +168,18 @@ class ArmToArm:
         """Whether ``capsules`` lie inside the claim."""
         return lies_inside(capsules, self.capsules)
 
-    def propose(self, capsules: np.ndarray) -> bool:
-        """Propose ``capsules`` as the next claim. Return False, and propose nothing, while a proposal is open, or when
-        ``capsules`` overlap the space that this arm keeps clear."""
+    def propose(self, capsules: np.ndarray) -> ProposalOutcome:
+        """Propose ``capsules`` as the next claim."""
         if self.proposal is not None or _overlaps_any(capsules, self.others()):
-            return False
-        self.proposal = Proposal(self._next_id, capsules)
+            return ProposalOutcome.REFUSED
+        proposal = Proposal(self._next_id, capsules)
+        self.proposal = proposal
         self._next_id += 1
         self.changed = True
         self._settle()
-        return True
+        if self.proposal is proposal:
+            return ProposalOutcome.OPENED
+        return ProposalOutcome.TAKEN if self.capsules is capsules else ProposalOutcome.REFUSED
 
     def shrink(self, keep: np.ndarray) -> None:
         """Drop each capsule of the claim that does not touch ``keep``.
