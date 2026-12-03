@@ -24,8 +24,8 @@ Changes from the source:
 
 `gripper` is the middle of the two fingertip pads of the MJCF when the fingers are closed: 0.1487 m along x
 of `link_6` and 1.05 mm along -z of `link_6`. That is 7.4 mm short of `ee_gripper_link` along the approach
-axis. The z axis of `gripper` is the approach axis, x of `link_6`. Its y axis is the axis along which the
-fingers close. `models.bundled_trossen_model()` adds the link `gripper` to the URDF at the same pose.
+axis. The z axis of `gripper` is the approach axis, x of `link_6`. The fingers close along its y axis.
+`models.bundled_trossen_model()` reads this site and adds the link `gripper` to the URDF at the same pose.
 `test_ik.py` pins the site to the pads and the URDF to the MJCF.
 
 No arm measured this point. It comes from the pad geometry of the MJCF only.
