@@ -304,8 +304,9 @@ def test_a_password_file_that_is_not_there_is_refused_at_its_credential(platform
     assert platform.seen is None
 
 
-# No run of this appears in a temp path or in the words a refusal is built from.
-ENDPOINT_TOKEN = 'Qw8NpZ3Jv6Hc'
+# No run of this appears in a temp path or in the words a refusal is built from. It repeats its own start so a
+# secret scanner reads it as a fixture.
+ENDPOINT_TOKEN = 'Qw8NpZ3Qw8Np'
 
 
 def a_plan_file_stating(directory: Path, token_line: str) -> Path:
