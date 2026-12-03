@@ -99,6 +99,14 @@ class Requests:
         self.waiting = request
         return request
 
+    def _end(self, outcome: HelpOutcome, answer: HelpAnswer | None) -> HelpResult | None:
+        if self.waiting is None:
+            return None
+        n = 1 if self.result is None else self.result.n + 1
+        self.result = HelpResult(request=self.waiting, outcome=outcome, answer=answer, n=n)
+        self.waiting = None
+        return self.result
+
     def take_answer(self, press: AnswerPress | None) -> HelpResult | None:
         """End the request that waits at a new press. A new press while no request waits ends nothing."""
         if press is None or press == self._press:
@@ -109,11 +117,3 @@ class Requests:
     def hand_back(self) -> HelpResult | None:
         """End the request that waits, because the manager drove and handed back."""
         return self._end(HelpOutcome.HANDED_BACK, None)
-
-    def _end(self, outcome: HelpOutcome, answer: HelpAnswer | None) -> HelpResult | None:
-        if self.waiting is None:
-            return None
-        n = 1 if self.result is None else self.result.n + 1
-        self.result = HelpResult(request=self.waiting, outcome=outcome, answer=answer, n=n)
-        self.waiting = None
-        return self.result
