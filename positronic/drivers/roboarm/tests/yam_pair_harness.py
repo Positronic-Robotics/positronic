@@ -160,18 +160,22 @@ class _Pair:
         self.clock.set(max(self.clock.now(), self.wake[k]))
         self.wake[k] = self.clock.now() + self.runs[k].wait()
 
+    def _collect(self, k: int) -> None:
+        """Keep the answer of the blocking move of arm ``k`` once it has come."""
+        calling = self.calling[k]
+        if calling is None or not calling.done():
+            return
+        # rules-allow: swallowed-error — a refused move is an outcome of the case, which the trace keeps
+        try:
+            self.answers[k].append(calling.result())
+        except Exception as exc:
+            self.answers[k].append(exc)
+        self.calling[k] = None
+
     def _serve(self, k: int, pending: list[harness.Step], elapsed: float) -> None:
         """Send the due steps of arm ``k``; a blocking step waits for its answer before the next step."""
-        run, calling = self.runs[k], self.calling[k]
-        if calling is not None:
-            if not calling.done():
-                return
-            # rules-allow: swallowed-error — a refused move is an outcome of the case, which the trace keeps
-            try:
-                self.answers[k].append(calling.result())
-            except Exception as exc:
-                self.answers[k].append(exc)
-            self.calling[k] = None
+        run = self.runs[k]
+        self._collect(k)
         while pending and pending[0].at_s <= elapsed and self.calling[k] is None:
             step = pending.pop(0)
             if step.grip is not None:
@@ -203,6 +207,10 @@ class _Pair:
         deadline = self.clock.now() + self.PARK_S
         while self._live() and self.clock.now() < deadline:
             self._tick()
+            for k in range(2):
+                self._collect(k)
+        for k in range(2):
+            self._collect(k)
 
 
 def _box() -> Any:

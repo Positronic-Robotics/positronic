@@ -140,6 +140,12 @@ def test_a_blocking_move_that_gets_no_grant_answers_a_device_fault():
     assert [type(answer) for answer in trace.traces[0].answers] == [DeviceFault]
 
 
+def test_a_blocking_move_that_the_end_of_the_case_cuts_short_still_has_its_answer():
+    """The case ends before either move arrives; the drivers stop and answer each move while the arms park."""
+    trace = pair_harness.run_pair(_into_the_middle(harness.Kind.BLOCKING, duration_s=0.3), guard=True)
+    assert [len(t.answers) for t in trace.traces] == [1, 1]
+
+
 def test_an_arm_stays_out_of_the_claim_of_an_arm_whose_process_stopped(judge_model):
     """The right arm moves first and its process stops on the way; then the left arm reaches into the middle."""
     link = pair_harness.LinkFaults(stop_at_s=0.4, stopped_arm=1)
