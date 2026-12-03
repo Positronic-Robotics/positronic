@@ -324,6 +324,26 @@ def test_a_link_that_drops_on_the_way_home_gets_a_new_session_and_goes_home():
     assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
 
 
+def test_a_joint_that_runs_too_fast_on_the_way_home_holds_the_arm_until_it_slows():
+    """Past its limit the controller faults and drops the arm, so the travel home stops until it slows."""
+    arm = FakeArm()
+    _, states, loop = _driven(arm)
+    for _ in range(5):  # the arm is on its way home
+        next(loop)
+
+    arm.velocities = np.full(ARM, 10.0)
+    for _ in range(3):
+        next(loop)
+    assert states.emitted[-1][1].status == RobotStatus.ERROR
+    np.testing.assert_allclose(_held(arm), states.emitted[-1][1].q, atol=1e-3)
+
+    arm.velocities = np.zeros(ARM)
+    _homed(loop, ticks=200)
+
+    np.testing.assert_allclose(_held(arm), HOME, atol=1e-3)
+    assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
 def test_a_new_session_on_an_arm_too_fast_to_take_waits_for_it_to_slow():
     """The controller goes idle with the session it had, so the new one writes nothing until it takes control."""
     arm = FakeArm()

@@ -525,26 +525,29 @@ class _Arm(DriverRun[command.CommandType]):
             self.complain(f'The arm at {self.ip} stopped short of {goal}: {exc}', key='travel refused')
 
     def taking_control(self) -> Iterator[pimm.Command]:
-        """Yield until the link is up and the arm is in position mode, asking again each tick it is not.
+        """Yield until the link is up, the arm is in position mode and no joint runs too fast.
 
         An arm still running too fast to take is left alone: a goal sent before the mode change is refused,
-        and the refusal reads as a dead command channel and sends the run through link recovery.
+        and the refusal reads as a dead command channel and sends the run through link recovery. An arm
+        already taken that runs too fast is held where it reads.
         """
-        while (self.link_down or not self.controlled) and not self.should_stop.value:
+        while (self.link_down or not self.controlled or self.overspeed) and not self.should_stop.value:
             self.publish()
             yield self.limiter.wait()
             self.read()
             if self.link_down:
                 self.recover()
-            else:
+            elif not self.controlled:
                 self.take_control()
+            elif self.overspeed:
+                self.stand_down()
 
     def going_home(self, joints: np.ndarray) -> Iterator[pimm.Command]:
-        """Take control and travel to ``joints``, and again on a new session if the link drops on the way."""
+        """Take control and travel to ``joints``, and again if the link drops or a joint runs too fast on the way."""
         while not self.should_stop.value:
             yield from self.taking_control()
             yield from self.travel_to(joints, 'the pose it opens at')
-            if not self.link_down:
+            if not (self.link_down or self.overspeed):
                 return
 
     def travel_to(self, joints: np.ndarray, what: str, *, at_teardown: bool = False) -> Iterator[pimm.Command]:
@@ -571,6 +574,10 @@ class _Arm(DriverRun[command.CommandType]):
                     return
                 if self.link_down:
                     logger.error(f'The arm at {self.ip} stopped answering on its way to {what}')
+                    return
+                if self.overspeed:  # a joint past its limit faults the controller and drops the arm
+                    self.stand_down()
+                    logger.error(f'The arm at {self.ip} ran too fast on its way to {what}; it holds where it is')
                     return
                 if self.clock.now() >= deadline:
                     logger.error(f'The arm at {self.ip} stopped at {np.round(self.q, 3)}, short of {what}')
