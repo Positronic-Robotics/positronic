@@ -151,8 +151,8 @@ class _Part(Enum):
     GRIPPER = 'gripper'
 
 
-# The actuator dynamics under which a position actuator holds its joint at the control value: none, or a filter of the
-# control value. An integrator holds the joint at the integral of the control value.
+# The actuator dynamics under which the control value sets the position that a position actuator holds: none, or a
+# filter of the control value. Under an integrator, the integral of the control value sets it.
 _HOLDING_DYNAMICS = (mujoco.mjtDyn.mjDYN_NONE, mujoco.mjtDyn.mjDYN_FILTER, mujoco.mjtDyn.mjDYN_FILTEREXACT)
 
 
@@ -181,7 +181,7 @@ class _Models:
 
     @staticmethod
     def _is_position(model: mujoco.MjModel, index: int) -> bool:
-        """Whether actuator ``index`` holds one hinge or slide joint at its control value."""
+        """Whether actuator ``index`` holds one hinge or slide joint at a position that its control value sets."""
         if model.actuator_trntype[index] != mujoco.mjtTrn.mjTRN_JOINT:
             return False
         joint = model.actuator_trnid[index, 0]
@@ -190,9 +190,7 @@ class _Models:
             and mujoco.mjtDyn(model.actuator_dyntype[index]) in _HOLDING_DYNAMICS
             and model.actuator_gaintype[index] == mujoco.mjtGain.mjGAIN_FIXED
             and model.actuator_biastype[index] == mujoco.mjtBias.mjBIAS_AFFINE
-            and math.isclose(model.actuator_gear[index, 0], 1.0)
             and model.actuator_gainprm[index, 0] > 0
-            and model.actuator_biasprm[index, 0] == 0
             and math.isclose(model.actuator_biasprm[index, 1], -model.actuator_gainprm[index, 0])
         )
 

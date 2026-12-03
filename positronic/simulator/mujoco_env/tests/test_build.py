@@ -757,14 +757,12 @@ def test_the_joints_of_an_arm_are_its_position_actuators_and_not_a_motor(tmp_pat
 @pytest.mark.parametrize(
     'actuator',
     [
-        '<position name="joint3_geared" joint="joint3" gear="2" kp="50"/>',
-        '<general name="joint3_offset" joint="joint3" gainprm="50" biastype="affine" biasprm="0.1 -50 0"/>',
         '<intvelocity name="joint3_integral" joint="joint3" kp="50" actrange="-1 1"/>',
         '<general name="joint3_damper" joint="joint3" gainprm="0" biastype="affine" biasprm="0 0 -5"/>',
     ],
-    ids=['gear', 'bias_offset', 'integrator', 'no_gain'],
+    ids=['integrator', 'no_gain'],
 )
-def test_an_actuator_that_does_not_hold_its_joint_at_its_control_value_is_not_a_joint_of_the_arm(tmp_path, actuator):
+def test_an_actuator_whose_control_value_sets_no_position_of_its_joint_is_not_a_joint_of_the_arm(tmp_path, actuator):
     _edit_model(tmp_path, 'fake_arm.xml', '</actuator>', f'  {actuator}\n  </actuator>')
 
     robot = _build(_write_spec(tmp_path))
@@ -772,13 +770,18 @@ def test_an_actuator_that_does_not_hold_its_joint_at_its_control_value_is_not_a_
     assert robot.bindings['robot_command.right'].actuators == ('right_joint1', 'right_joint2', 'right_joint3')
 
 
-def test_a_position_actuator_with_a_time_constant_is_a_joint_of_the_arm(tmp_path):
-    _edit_model(
-        tmp_path,
-        'fake_arm.xml',
-        'name="joint3" joint="joint3" kp="50"',
-        'name="joint3" joint="joint3" kp="50" timeconst="0.01"',
-    )
+@pytest.mark.parametrize(
+    'actuator',
+    [
+        '<position name="joint3" joint="joint3" kp="50" kv="5" ctrlrange="-2 2" timeconst="0.01"/>',
+        '<position name="joint3" joint="joint3" kp="50" kv="5" ctrlrange="-4 4" gear="2"/>',
+        '<general name="joint3" joint="joint3" gainprm="50" biastype="affine" biasprm="0.1 -50 -5" ctrlrange="-2 2"/>',
+    ],
+    ids=['time_constant', 'gear', 'bias_offset'],
+)
+def test_a_position_actuator_with_a_filter_a_gear_or_a_bias_offset_is_a_joint_of_the_arm(tmp_path, actuator):
+    joint3 = '<position name="joint3" joint="joint3" kp="50" kv="5" ctrlrange="-2 2"/>'
+    _edit_model(tmp_path, 'fake_arm.xml', joint3, actuator)
 
     robot = _build(_write_spec(tmp_path))
 
