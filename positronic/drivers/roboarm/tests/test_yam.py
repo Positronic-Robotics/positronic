@@ -3275,8 +3275,8 @@ class FakeRateRecorder(contextlib.nullcontext):
 
 def _i2rt_chain_on_bus(bus):
     """i2rt's CAN motor chain over a DM4340 and a DM4310, with i2rt's own CAN interface over ``bus``."""
-    dm_driver = pytest.importorskip('i2rt.motor_drivers.dm_driver')
-    utils = pytest.importorskip('i2rt.motor_drivers.utils')
+    from i2rt.motor_drivers import dm_driver, utils  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
     interface = object.__new__(dm_driver.DMSingleMotorCanInterface)
     interface.__dict__.update(
         control_mode=dm_driver.ControlMode.MIT,
@@ -3305,11 +3305,13 @@ def _i2rt_chain_on_bus(bus):
     return chain
 
 
+@pytest.mark.extra('yam')
 def test_the_open_log_reads_the_enable_answers_of_i2rt(monkeypatch, caplog):
     """The open log wraps private members of i2rt's chain and reads the replies of i2rt's ``motor_on``, so an i2rt
     that changes either fails here."""
-    can = pytest.importorskip('can')
-    dm_driver = pytest.importorskip('i2rt.motor_drivers.dm_driver')
+    import can  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+    from i2rt.motor_drivers import dm_driver  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
     monkeypatch.setattr(dm_driver.DMChainCanInterface, '_motor_on', dm_driver.DMChainCanInterface._motor_on)
     monkeypatch.setattr('time.sleep', lambda seconds: None)
     caplog.set_level(logging.INFO)
@@ -3324,10 +3326,12 @@ def test_the_open_log_reads_the_enable_answers_of_i2rt(monkeypatch, caplog):
     assert logging.getLogger().level == logging.INFO
 
 
+@pytest.mark.extra('yam')
 def test_the_snapshots_read_the_control_loop_of_i2rt(monkeypatch, reporter, caplog):
     """The snapshots wrap private members of i2rt's chain and its CAN interface, so an i2rt that changes either fails
     here. The e-stop report still sees the motor that stops answering."""
-    can = pytest.importorskip('can')
+    import can  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
     monkeypatch.setattr('time.sleep', lambda seconds: None)
     bus = FakeDmBus(can, {1: 0x1, 2: 0x1})
     chain = _i2rt_chain_on_bus(bus)
