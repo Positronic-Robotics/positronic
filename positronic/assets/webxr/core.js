@@ -7,7 +7,7 @@ import { WebXRButton } from '/webxr-button.js';
 // The field of the pairing key in the fragment of the page URL and in the query of `/ws` and `/input`
 // (`PAIRING_FIELD` of `positronic/drivers/webxr.py`)
 const PAIRING_FIELD = 'key';
-const PAIRING_STORAGE_KEY = 'webxr_pairing_key';
+export const PAIRING_STORAGE_KEY = 'webxr_pairing_key';
 // The close code of `/ws` for a client with no pairing key or a wrong one (`NOT_PAIRED_CODE` of
 // `positronic/drivers/webxr.py`)
 const NOT_PAIRED_CODE = 1008;
@@ -34,7 +34,7 @@ function storedKey() {
 }
 
 // The key that the page sends: the key in the fragment of the page URL, else the stored key. `startXRApp` replaces it
-// while the page is not paired.
+// when the server refuses it.
 let pairingKey = null;
 
 // `route` with the pairing key in its query
@@ -187,9 +187,12 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
     session.requestAnimationFrame(onXRFrame);
   }
 
-  // A page that is not paired connects again only with a new key: the key of a new fragment, or a key that another
-  // page stored. A retry with the same key fails again, and the server logs each refusal. A paired page keeps its key.
+  // A page that the server refused connects again only with the newest key of a new fragment or of a key that another
+  // page stored, and only when that key is not the key that the page sent. A retry with the same key fails again, and
+  // the server logs each refusal. A paired page keeps its key.
   let notPaired = false;
+  // An event can bring the key before the refusal, while the page waits to connect again after a drop
+  let newestKey = '';
 
   function connectWebSocket() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -200,6 +203,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
       notPaired = event.code === NOT_PAIRED_CODE;
       if (notPaired) {
         showNotPaired(true);
+        connectWithNewestKey();
         return;
       }
       console.log('Controller WebSocket closed, attempting to reconnect...');
@@ -207,18 +211,22 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
     };
   }
 
-  function connectWithNewKey(key) {
-    if (!notPaired || !key) return;
-    pairingKey = key;
+  function connectWithNewestKey() {
+    if (!notPaired || !newestKey || newestKey === pairingKey) return;
+    pairingKey = newestKey;
     notPaired = false;
     connectWebSocket();
   }
 
-  window.addEventListener('hashchange', () => {
-    if (notPaired) connectWithNewKey(storeFragmentKey());
-  });
+  function takeKey(key) {
+    if (!key) return;
+    newestKey = key;
+    connectWithNewestKey();
+  }
+
+  window.addEventListener('hashchange', () => takeKey(storeFragmentKey()));
   window.addEventListener('storage', (event) => {
-    if (event.key === PAIRING_STORAGE_KEY) connectWithNewKey(event.newValue);
+    if (event.key === PAIRING_STORAGE_KEY) takeKey(event.newValue);
   });
   connectWebSocket();
 

@@ -11,6 +11,7 @@ import types
 from collections.abc import Callable, Generator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import replace
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -2410,22 +2411,40 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     return _run_page_module('core.js', script, frames)
 
 
-def _keys_after_another_page_stores_a_key(refused: bool) -> dict:
-    """The keys that the headset page sends and stores, when it opens with ``#key=old`` and another page then stores the
-    key ``new``. With ``refused``, the server refuses ``old`` before the other page stores ``new``.
+class _PageStep(StrEnum):
+    """What happens to the headset page after it opens, in `_keys_after`"""
 
-    ``startXRApp`` in ``core.js`` runs with a fake WebSocket, a fake window and a fake local storage."""
+    OPEN = 'open'  # The last socket opens
+    REFUSE = 'refuse'  # The server closes the last socket with `NOT_PAIRED_CODE`
+    DROP = 'drop'  # The last socket closes with 1006, as when the server stops
+    RETRY = 'retry'  # The first timer that is due runs, as the timer that connects again after a drop
+    STORE = 'store'  # Another page stores the key `new`
+    FRAGMENT = 'fragment'  # The fragment of the page URL changes to the key `new`
+
+
+def _keys_after(steps: list[_PageStep], fragment: str = 'old', stored: str | None = None) -> dict:
+    """The keys that the headset page sends and stores when it opens with the key ``fragment`` in its fragment and
+    ``stored`` in its local storage, takes ``steps``, and then runs each timer that is due.
+
+    ``startXRApp`` in ``core.js`` runs with a fake WebSocket, a fake timer, a fake window and a fake local storage. The
+    page finishes its work after each step and each timer, before the next one."""
     script = (
         _CORE_JS_STAND_INS
         + """
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const { steps, fragment, stored: storedKey, field, notPairedCode } = JSON.parse(input);
+    const hash = key => (key ? `#${field}=${key}` : '');
     const sockets = [];
     globalThis.WebSocket = class {
       constructor(url) { this.url = url; sockets.push(this); }
       addEventListener() {}
     };
+    const timers = [];
+    globalThis.setTimeout = callback => timers.push(callback);
     const listeners = {};
     globalThis.window = {
-      location: { protocol: 'http:', host: 'page', hash: '#key=old' },
+      location: { protocol: 'http:', host: 'page', hash: hash(fragment) },
       addEventListener(type, listener) { listeners[type] = listener; },
     };
     globalThis.document = { getElementById: () => null, createElement: () => ({}), querySelector: () => null };
@@ -2434,27 +2453,81 @@ def _keys_after_another_page_stores_a_key(refused: bool) -> dict:
     Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true });
     Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
 
-    const { startXRApp, withPairingKey } = await import(coreUrl);
-    let input = '';
-    for await (const chunk of process.stdin) input += chunk;
+    // `core.js` logs each drop, and stdout must hold only the result
+    console.log = () => {};
+
+    const { PAIRING_STORAGE_KEY, startXRApp, withPairingKey } = await import(coreUrl);
+    if (storedKey !== null) stored.set(PAIRING_STORAGE_KEY, storedKey);
+    const take = {
+      open: () => sockets.at(-1).onopen(),
+      refuse: () => sockets.at(-1).onclose({ code: notPairedCode }),
+      drop: () => sockets.at(-1).onclose({ code: 1006 }),
+      retry: () => timers.shift()(),
+      store: () => {
+        stored.set(PAIRING_STORAGE_KEY, 'new');
+        listeners.storage({ key: PAIRING_STORAGE_KEY, newValue: 'new' });
+      },
+      fragment: () => {
+        window.location.hash = hash('new');
+        listeners.hashchange({});
+      },
+    };
+    const settle = () => new Promise(resolve => setImmediate(resolve));
     startXRApp({});
-    if (JSON.parse(input)) sockets.at(-1).onclose({ code: 1008 });
-    stored.set('webxr_pairing_key', 'new');
-    listeners.storage({ key: 'webxr_pairing_key', newValue: 'new' });
-    const key = url => new URL(url, 'http://page').searchParams.get('key');
-    console.log(JSON.stringify({
+    for (const step of steps) {
+      take[step]();
+      await settle();
+    }
+    while (timers.length > 0) {
+      timers.shift()();
+      await settle();
+    }
+    const key = url => new URL(url, 'http://page').searchParams.get(field);
+    process.stdout.write(JSON.stringify({
       ws: sockets.map(socket => key(socket.url)),
       input: key(withPairingKey('/input')),
-      stored: stored.get('webxr_pairing_key'),
+      stored: stored.get(PAIRING_STORAGE_KEY),
     }));
     """
     )
-    return _run_page_module('core.js', script, refused)
+    data = {
+        'steps': steps,
+        'fragment': fragment,
+        'stored': stored,
+        'field': webxr.PAIRING_FIELD,
+        'notPairedCode': webxr.NOT_PAIRED_CODE,
+    }
+    return _run_page_module('core.js', script, data)
+
+
+@needs_node
+def test_a_headset_page_sends_the_key_of_its_fragment_and_stores_it_over_the_stored_key():
+    assert _keys_after([], stored='stale') == {'ws': ['old'], 'input': 'old', 'stored': 'old'}
+
+
+@needs_node
+def test_a_headset_page_with_no_key_in_its_fragment_sends_the_stored_key():
+    assert _keys_after([], fragment='', stored='old') == {'ws': ['old'], 'input': 'old', 'stored': 'old'}
 
 
 @needs_node
 def test_a_headset_page_that_the_server_refused_connects_again_with_the_key_that_another_page_stores():
-    assert _keys_after_another_page_stores_a_key(refused=True) == {
+    assert _keys_after([_PageStep.REFUSE, _PageStep.STORE]) == {'ws': ['old', 'new'], 'input': 'new', 'stored': 'new'}
+
+
+@needs_node
+def test_a_paired_headset_page_keeps_its_key_when_another_page_stores_a_key():
+    assert _keys_after([_PageStep.OPEN, _PageStep.STORE]) == {'ws': ['old'], 'input': 'old', 'stored': 'new'}
+
+
+@needs_node
+def test_a_paired_headset_page_keeps_its_key_and_stores_the_key_of_a_new_fragment():
+    assert _keys_after([_PageStep.OPEN, _PageStep.FRAGMENT]) == {'ws': ['old'], 'input': 'old', 'stored': 'new'}
+
+
+@needs_node
+def test_a_headset_page_that_the_server_refused_connects_again_with_the_key_of_a_new_fragment_and_stores_it():
+    assert _keys_after([_PageStep.REFUSE, _PageStep.FRAGMENT]) == {
         'ws': ['old', 'new'],
         'input': 'new',
         'stored': 'new',
@@ -2462,8 +2535,21 @@ def test_a_headset_page_that_the_server_refused_connects_again_with_the_key_that
 
 
 @needs_node
-def test_a_paired_headset_page_keeps_its_key_when_another_page_stores_a_key():
-    assert _keys_after_another_page_stores_a_key(refused=False) == {'ws': ['old'], 'input': 'old', 'stored': 'new'}
+@pytest.mark.parametrize('event', [_PageStep.STORE, _PageStep.FRAGMENT])
+def test_a_headset_page_that_the_server_refuses_after_a_drop_connects_again_with_a_key_that_came_before_the_refusal(
+    event,
+):
+    steps = [_PageStep.OPEN, _PageStep.DROP, event, _PageStep.RETRY, _PageStep.REFUSE]
+    assert _keys_after(steps, fragment='', stored='old') == {
+        'ws': ['old', 'old', 'new'],
+        'input': 'new',
+        'stored': 'new',
+    }
+
+
+@needs_node
+def test_a_headset_page_does_not_connect_again_when_the_server_refuses_the_newest_key():
+    assert _keys_after([_PageStep.REFUSE, _PageStep.STORE, _PageStep.REFUSE])['ws'] == ['old', 'new']
 
 
 def _video_streams_at_each_close() -> list[str | None]:
