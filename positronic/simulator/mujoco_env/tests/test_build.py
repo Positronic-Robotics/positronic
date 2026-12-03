@@ -760,10 +760,11 @@ def test_the_joints_of_an_arm_are_its_position_actuators_and_not_a_motor(tmp_pat
         '<position name="joint3_geared" joint="joint3" gear="2" kp="50"/>',
         '<general name="joint3_offset" joint="joint3" gainprm="50" biastype="affine" biasprm="0.1 -50 0"/>',
         '<intvelocity name="joint3_integral" joint="joint3" kp="50" actrange="-1 1"/>',
+        '<general name="joint3_damper" joint="joint3" gainprm="0" biastype="affine" biasprm="0 0 -5"/>',
     ],
-    ids=['gear', 'bias_offset', 'integrator'],
+    ids=['gear', 'bias_offset', 'integrator', 'no_gain'],
 )
-def test_an_actuator_that_holds_its_joint_away_from_its_control_value_is_not_a_joint_of_the_arm(tmp_path, actuator):
+def test_an_actuator_that_does_not_hold_its_joint_at_its_control_value_is_not_a_joint_of_the_arm(tmp_path, actuator):
     _edit_model(tmp_path, 'fake_arm.xml', '</actuator>', f'  {actuator}\n  </actuator>')
 
     robot = _build(_write_spec(tmp_path))

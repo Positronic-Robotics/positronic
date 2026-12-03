@@ -191,6 +191,7 @@ class _Models:
             and model.actuator_gaintype[index] == mujoco.mjtGain.mjGAIN_FIXED
             and model.actuator_biastype[index] == mujoco.mjtBias.mjBIAS_AFFINE
             and math.isclose(model.actuator_gear[index, 0], 1.0)
+            and model.actuator_gainprm[index, 0] > 0
             and model.actuator_biasprm[index, 0] == 0
             and math.isclose(model.actuator_biasprm[index, 1], -model.actuator_gainprm[index, 0])
         )
