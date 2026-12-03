@@ -159,8 +159,10 @@ MULTITASK_200K_PROMPTS = {
     'hang mug on mug rack': 'hang the mug on the mug rack',
 }
 
-# Tasks that ABC's real data holds and ABC's sim does not. The instruction of each is its prompt.
-ABC_130K_REAL_ONLY_TASKS = (
+# The tasks of ABC's real data, and not of its sim, that a session with real prompts accepts: those that a YAM
+# station lays out with household objects. The instruction of each is its task folder name with spaces, so it is its
+# prompt.
+ABC_130K_SUPPORTED_REAL_TASKS = (
     'unload the plates from the dish rack',
     'load the cups into the dish rack',
     'unload the cups from the dish rack',
@@ -199,7 +201,6 @@ ABC_130K_REAL_ONLY_TASKS = (
     'stack the books and files',
     'stack the hats',
     'erase the whiteboard',
-    'dust the bookshelf with a duster',
     'place and organize the pasta boxes and bags onto the shelf',
     'place and organize the cleaning sponges onto the shelf',
     'place and organize the paper towels onto the shelf',
@@ -222,7 +223,7 @@ ABC_130K_PROMPTS = {
     'sweep away paper scraps from the table': 'sweep away the paper scraps from the table',
     'turn mug right side up': 'turn the mug right side up',
     'load plates into tabletop dish rack': 'load the plates into the dish rack',
-    **{task: task for task in ABC_130K_REAL_ONLY_TASKS},
+    **{task: task for task in ABC_130K_SUPPORTED_REAL_TASKS},
 }
 
 

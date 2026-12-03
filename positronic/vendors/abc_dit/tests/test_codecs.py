@@ -117,8 +117,8 @@ def test_the_sim_prompts_refuse_a_task_that_only_abcs_real_data_holds():
         codec.encode(_obs(**{keys.TASK: 'build the wood block tower'}))
 
 
-@pytest.mark.parametrize('task', codecs.ABC_130K_REAL_ONLY_TASKS)
-def test_the_real_prompts_send_each_task_of_abcs_real_data_only_as_it_is(task):
+@pytest.mark.parametrize('task', codecs.ABC_130K_SUPPORTED_REAL_TASKS)
+def test_the_real_prompts_send_each_supported_task_of_abcs_real_data_as_it_is(task):
     codec = codecs.multitask_200k.override(prompts=codecs.ABC_130K_PROMPTS, prompt_prefix='').instantiate()
 
     assert codec.encode(_obs(**{keys.TASK: task}))[abc_dit.PROMPT] == task
