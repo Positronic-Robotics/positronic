@@ -778,17 +778,19 @@ class _Arm(DriverRun[command.CommandType]):
     ) -> Generator[pimm.Command, None, tuple[np.ndarray, float]]:
         """Settle onto the call's target with the gripper open, then answer the call. On a failure or a stop, hold
         where the arm stopped. A ``ChainFault`` answers the call and is raised. A blocking move is the episode reset, so
-        each episode starts with the gripper open. A move that fails answers with the ``DeviceFault`` of
-        ``_chain_fault``, and a malformed command with its own error. ``receipt`` is of ``call``."""
+        each episode starts with the gripper open. A target past the joint range settles at the limit and answers
+        BOUNDED. A move that fails answers with the ``DeviceFault`` of ``_chain_fault``, and a malformed command with
+        its own error. ``receipt`` is of ``call``."""
         target: np.ndarray | None = None  # stays None for a malformed command, which the arm never sees
         try:
-            target = self.to_joints(call.request, q)
+            asked = self.to_joints(call.request, q)
+            target = np.clip(asked, *self._joint_range)
             reference = yield from self._settle_onto(
                 target, _OPEN_GRIP, self.move_tuning, interrupt_on_stop=True, within_joint_limits=True, receipt=receipt
             )
             if reference is not None:
                 self.publish(self.observations())
-                call.set_result(MoveStatus.ARRIVED)
+                call.set_result(MoveStatus.ARRIVED if np.array_equal(target, asked) else MoveStatus.BOUNDED)
                 return reference, _OPEN_GRIP
         except ChainFault as exc:
             call.set_exception(_chain_fault(exc))

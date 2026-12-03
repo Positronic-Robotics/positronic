@@ -1084,20 +1084,32 @@ def test_a_blocking_move_past_the_chain_limit_never_sends_a_target_past_it(world
     sent = len(rig.vendor.targets)
     answer = _sync_caller(world, rig)(command.JointPosition(folded))
     _until_answered(rig, answer)
-    with pytest.raises(DeviceFault):
-        answer.result()
+    assert answer.result() is MoveStatus.BOUNDED
     assert np.max(_asked(rig)[sent:, JOINT3]) <= I2RT_YAM_LIMITS[JOINT3, 1] - yam._Arm._CHAIN_LIMIT_MARGIN_RAD + 1e-12
 
 
-def test_a_blocking_move_past_the_joint_range_is_not_taken_for_an_object(world, rig):
+def test_a_blocking_move_past_the_joint_range_settles_at_the_limit_in_one_pass(world, rig):
     rig.raise_arm()
     folded = RAISED.copy()
     folded[JOINT3] = 3.6
+    limit = I2RT_YAM_RANGES[JOINT3, 1]
+    one_pass_s = (limit - RAISED[JOINT3]) / yam.MOVE_SETTLE.max_speed_rad_s + yam.MOVE_SETTLE.settle_timeout_s
+    asked_at = rig.clock.now()
     answer = _sync_caller(world, rig)(command.JointPosition(folded))
     _until_answered(rig, answer)
-    with pytest.raises(DeviceFault, match='rests') as answered:
-        answer.result()
-    assert 'something blocks it' not in str(answered.value)
+    assert answer.result() is MoveStatus.BOUNDED
+    assert rig.clock.now() - asked_at <= one_pass_s
+    assert _asked(rig)[-1][JOINT3] == pytest.approx(limit)
+    assert rig.states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
+def test_a_blocking_move_inside_the_joint_range_answers_arrived(world, rig):
+    rig.raise_arm()
+    folded = RAISED.copy()
+    folded[JOINT3] = 3.0
+    answer = _sync_caller(world, rig)(command.JointPosition(folded))
+    _until_answered(rig, answer)
+    assert answer.result() is MoveStatus.ARRIVED
 
 
 def test_the_park_holds_its_correction_past_the_joint_range(rig):
