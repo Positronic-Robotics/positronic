@@ -266,12 +266,11 @@ addopts = [
     # The suite waits on spawned processes and sockets about as much as it computes, so it scales with cores.
     # `-n0` puts it back in one process, which live logs and `--pdb` need.
     "-n", "auto",
-    # Needs the `scenes` extra; the `scenes` job of `unit-test.yaml` runs it by path.
-    "--ignore=positronic/simulator/mujoco/tests/test_scene_builder.py",
     # Needs the `libero` extra and OSMesa; `libero-e2e.yaml` runs it by path, which `--ignore` allows.
     "--ignore=positronic/simulator/libero/tests/test_e2e.py",
     # Each path below imports a package of an extra. The job of that extra in `unit-test.yaml` runs it by this same
     # path, which `--ignore` allows. That job fails if the package is missing.
+    "--ignore=positronic/simulator/mujoco/tests/test_scene_builder.py",
     "--ignore=positronic/vendors/dream/tests/test_server.py",
     "--ignore=positronic/vendors/lerobot/tests",
     "--ignore=positronic/vendors/lerobot_0_3_3/tests",
