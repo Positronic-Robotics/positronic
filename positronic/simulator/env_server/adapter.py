@@ -179,15 +179,14 @@ class WireCommandAdapter(EnvAdapter):
 
     def control_frame(self, arm: str | None = None) -> geom.Transform3D:
         """The frame that the env measures and drives ``arm`` at, measured from ``GRIPPER_SITE``."""
-        if arm not in self._arms:
-            arms = ', '.join(map(repr, self._arms))
-            raise ValueError(
-                f'no arm {arm!r}; the arms are {arms}{" (the arm of a one-arm robot)" if self._arms == (None,) else ""}'
-            )
         return self._channel_frame(keys.arm_channel(keys.ROBOT_COMMAND, arm))
 
     def _channel_frame(self, channel: str) -> geom.Transform3D:
-        return self._control_frames.get(channel, geom.Transform3D.identity)
+        if channel not in self._control_frames:
+            arms = ', '.join(map(repr, self._arms))
+            one_arm = ' (the arm of a one-arm robot)' if self._arms == (None,) else ''
+            raise ValueError(f'no arm has the command channel {channel!r}; the arms are {arms}{one_arm}')
+        return self._control_frames[channel]
 
     def _measure(self, env_pose: geom.Transform3D, joints: np.ndarray, arm: str | None = None) -> geom.Transform3D:
         """The pose the env measures for ``arm``, at ``GRIPPER_SITE``. The pose and ``joints`` also anchor that

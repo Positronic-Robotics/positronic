@@ -74,6 +74,10 @@ with _config_dir.with_name(_config_dir.name + '.lock').open('w') as _config_lock
 from libero.libero import benchmark, get_libero_path  # noqa: E402  # pyright: ignore[reportMissingImports]
 from libero.libero.envs import OffScreenRenderEnv  # noqa: E402  # pyright: ignore[reportMissingImports]
 
+# An IK solve stops within these errors, so a Cartesian delta of a joint mode that is smaller moves no joint.
+_IK_POSITION_TOLERANCE = 1e-4  # m
+_IK_ROTATION_TOLERANCE = 1e-4  # rad
+
 
 class LiberoEnv(EnvProtocol):
     """A LIBERO task behind the ``tasks``/``reset``/``step``/``close`` the env server serves.
@@ -327,6 +331,8 @@ class LiberoEnv(EnvProtocol):
             upper=self._jnt_high,
             target_pos=target_pos,
             target_rot=target_rot,
+            position_tolerance=_IK_POSITION_TOLERANCE,
+            rotation_tolerance=_IK_ROTATION_TOLERANCE,
         ).q
 
     def _observe(self, raw: dict[str, Any]) -> dict[str, Any]:

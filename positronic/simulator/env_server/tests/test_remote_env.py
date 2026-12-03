@@ -387,6 +387,10 @@ class _CommandOnlyAdapter(WireCommandAdapter):
         return None
 
 
+def _two_arm_adapter() -> _CommandOnlyAdapter:
+    return _CommandOnlyAdapter(dict.fromkeys(keys.BIMANUAL_ARMS, geom.Transform3D.identity))
+
+
 class _ArmsAdapter(_CommandOnlyAdapter):
     """A ``_CommandOnlyAdapter`` that observes the arm state and the grip of each of its arms."""
 
@@ -412,7 +416,7 @@ class TestChannelMapAction:
         assert action[keys.TARGET_GRIP] == 0.4
 
     def test_each_channel_keys_the_map_by_its_own_name(self):
-        adapter = _CommandOnlyAdapter()
+        adapter = _two_arm_adapter()
         commands = _held(**{
             'robot_command.left': roboarm_command.JointPosition(np.zeros(6)),
             'target_grip.left': 0.25,
@@ -426,7 +430,7 @@ class TestChannelMapAction:
         assert action['target_grip.right'] == 0.75
 
     def test_a_channel_with_nothing_new_holds_open(self):
-        adapter = _CommandOnlyAdapter()
+        adapter = _two_arm_adapter()
         commands = _held(**{
             'robot_command.left': roboarm_command.JointPosition(np.zeros(6)),
             'robot_command.right': None,
@@ -443,7 +447,7 @@ class TestChannelMapAction:
         np.testing.assert_array_equal(action['hand_command.left'], np.arange(16.0))
 
     def test_a_cartesian_delta_fires_once_on_its_own_channel_only(self):
-        adapter = _CommandOnlyAdapter()
+        adapter = _two_arm_adapter()
         commands = _held(**{
             'robot_command.left': roboarm_command.CartesianDelta(geom.Transform3D(np.array([0.0, 0.0, 0.01]))),
             'robot_command.right': roboarm_command.JointPosition(np.zeros(6)),
@@ -473,7 +477,7 @@ class TestSingleArm:
         assert action[protocol.TARGET_GRIP] == 0.5
 
     def test_it_refuses_a_channel_a_single_arm_env_cannot_drive(self):
-        two_armed = _CommandOnlyAdapter().action(
+        two_armed = _two_arm_adapter().action(
             _held(**{
                 'robot_command.left': roboarm_command.JointPosition(np.zeros(6)),
                 'robot_command.right': roboarm_command.JointPosition(np.zeros(6)),
@@ -686,7 +690,9 @@ class TestEnvControlFrame:
             np.testing.assert_allclose(commanded.as_vector(self.rotmat), eef.as_vector(self.rotmat), atol=1e-6)
 
     def test_the_control_frame_of_an_arm_the_adapter_does_not_have_is_refused(self):
-        with pytest.raises(ValueError, match=r"no arm 'left'; the arms are None \(the arm of a one-arm robot\)"):
+        with pytest.raises(
+            ValueError, match=r"command channel 'robot_command.left'; the arms are None \(the arm of a one-arm robot\)"
+        ):
             _CommandOnlyAdapter().control_frame(keys.LEFT_ARM)
 
 

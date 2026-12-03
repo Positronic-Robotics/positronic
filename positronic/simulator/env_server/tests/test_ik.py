@@ -278,3 +278,35 @@ def test_drop_blocked_also_leaves_out_a_joint_that_the_step_blocks_after_another
     )
 
     np.testing.assert_allclose(solution.q, [1.0, 1.0, -1.5], atol=0.01)
+
+
+def test_a_solve_with_a_smaller_tolerance_follows_a_move_that_the_default_tolerance_holds():
+    model = _model()
+    data = _live_scene(model)
+    joints = _arm_joints(model)
+    qpos_ids = model.jnt_qposadr[joints]
+    site_pos, target_rot = _site_pose(model, data.qpos)
+    target_pos = site_pos + [5e-4, 0.0, 0.0]
+    kinematics = mujoco_ik.kinematics(
+        model,
+        live_qpos=data.qpos,
+        site_id=mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, 'arm_grasp_site'),
+        qpos_ids=qpos_ids,
+        dof_ids=model.jnt_dofadr[joints],
+    )
+    target = {
+        'start_q': data.qpos[qpos_ids],
+        'lower': model.jnt_range[joints, 0],
+        'upper': model.jnt_range[joints, 1],
+        'target_pos': target_pos,
+        'target_rot': target_rot,
+    }
+
+    held = dls_ik.damped_least_squares_ik(kinematics, **target)
+    moved = dls_ik.damped_least_squares_ik(kinematics, position_tolerance=1e-4, rotation_tolerance=1e-4, **target)
+
+    np.testing.assert_array_equal(held.q, data.qpos[qpos_ids])
+    assert moved.fit is dls_ik.Fit.CONVERGED
+    reached = data.qpos.copy()
+    reached[qpos_ids] = moved.q
+    np.testing.assert_allclose(_site_pose(model, reached)[0], target_pos, atol=1e-4)
