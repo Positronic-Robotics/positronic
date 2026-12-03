@@ -237,7 +237,7 @@ def _limit_gripper(
             target = capped_target(closing, q, request, kp, feedforward_and_damping, cap_nm)
         else:
             effort = float(readings.eff[gripper])
-            target = grasp.target(now(), q, request, effort, kp, feedforward_and_damping, cap_nm)
+            target = grasp.target(now(), q, dq, request, effort, kp, feedforward_and_damping, cap_nm)
         if target != request:
             joint_commands.pos[gripper] = target
             chain._last_gripper_command_qpos = joint_commands.pos[gripper]  # the limiter reads the target sent
@@ -920,12 +920,13 @@ class Robot(pimm.ControlSystem):
         :param grasp_tuning: How the gripper closes on an object on this arm. None finds no touch. With None and no
             force cap, the gripper closes at the rate of i2rt. i2rt's sim chain does not run a grasp tuning.
         :param gripper_force_cap_n: The cap in newtons on the force that the gripper closes with, until the
-            ``gripper_force_cap_n`` input carries another cap. Without a ``grasp_tuning`` it acts at all times; with
-            one, only in the launch of a close and after a touch, and the arm meta names that tuning. The cap acts at
-            the state of the last reply, and the motor runs ahead of that state. So without a ``grasp_tuning``, a
-            capped close is slower than an uncapped close, and a lower cap above 0 closes slower. None or 0 sets
-            no force cap, but a ``grasp_tuning`` still caps the launch at its ``touch_effort_nm``. i2rt's own limiter
-            still holds a stalled gripper with its force limit, which the arm meta names. i2rt's sim chain runs no cap.
+            ``gripper_force_cap_n`` input carries another cap. Without a ``grasp_tuning`` it acts at all times. With
+            one, it acts in the launch of a close, after a touch, and while the target rests before a touch. The arm
+            meta names that tuning. The cap acts at the state of the last reply, and the motor runs ahead of that
+            state. So without a ``grasp_tuning``, a capped close is slower than an uncapped close, and a lower cap
+            above 0 closes slower. None or 0 sets no force cap, but a ``grasp_tuning`` still caps the launch at its
+            ``touch_effort_nm``. i2rt's own limiter still holds a stalled gripper with its force limit, which the arm
+            meta names. i2rt's sim chain runs no cap.
         :param connect: ``(channel, sim, compensation) -> i2rt Robot`` factory; the fake-mode smoke
             injects ``_FakeYam``.
         """
