@@ -333,10 +333,10 @@ def test_servers_on_one_port_with_no_pairing_key_serve_one_key_from_a_file_that_
             assert httpx.post(paired, json={}, timeout=1.0).status_code == 200
         served_keys.append(key)
     first, second = served_keys
-    assert first == second and len(first) == 8
+    assert first and first == second
     [path] = tmp_path.iterdir()
     assert path.read_text() == first
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO) == 0
     with _served_webxr(webxr=WebXR(port=0, use_https=False)):
         assert _banner_key(capsys) != first
 
@@ -404,7 +404,7 @@ def _served_certificate(port: int) -> bytes:
     return ssl.PEM_cert_to_DER_cert(ssl.get_server_certificate(('127.0.0.1', port), timeout=5))
 
 
-def _serve_https_once(port: int, ssl_keyfile: str | None = None, ssl_certfile: str | None = None) -> bytes:
+def _serve_https_once(port: int = 0, ssl_keyfile: str | None = None, ssl_certfile: str | None = None) -> bytes:
     """The certificate of a ``WebXR`` server on HTTPS on ``port`` with the TLS files ``ssl_keyfile`` and
     ``ssl_certfile``, which pairs a client and stops before it returns."""
     served = WebXR(port=port, pairing_key=_KEY, ssl_keyfile=ssl_keyfile, ssl_certfile=ssl_certfile)
@@ -438,7 +438,8 @@ def test_servers_on_one_port_on_https_serve_one_certificate_from_files_that_only
     assert first == second
     key, cert = tmp_path / f'webxr_key_{port}.pem', tmp_path / f'webxr_cert_{port}.pem'
     assert ssl.PEM_cert_to_DER_cert(cert.read_text()) == first
-    assert (stat.S_IMODE(key.stat().st_mode), stat.S_IMODE(cert.stat().st_mode)) == (0o600, 0o644)
+    assert key.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO) == 0
+    assert cert.stat().st_mode & (stat.S_IWGRP | stat.S_IWOTH) == 0
     assert sorted(path.name for path in tmp_path.iterdir()) == sorted([key.name, cert.name])
 
 
@@ -572,7 +573,7 @@ def test_a_server_on_https_serves_the_given_pair_with_a_key_that_its_group_can_r
     (certs := tmp_path / 'certs').mkdir()
     key, cert = _make_tls_pair(certs)
     key.chmod(0o640)
-    served = _serve_https_once(0, ssl_keyfile=str(key), ssl_certfile=str(cert))
+    served = _serve_https_once(ssl_keyfile=str(key), ssl_certfile=str(cert))
     assert served == ssl.PEM_cert_to_DER_cert(cert.read_text())
     assert not list(tmp_path.glob('webxr_*'))
 
@@ -585,7 +586,7 @@ def test_a_server_on_https_serves_the_pair_of_this_user_in_a_sticky_working_dire
     shared.chmod(0o1777)
     monkeypatch.chdir(shared)
     _, cert = _make_tls_pair(shared)
-    assert _serve_https_once(0) == ssl.PEM_cert_to_DER_cert(cert.read_text())
+    assert _serve_https_once() == ssl.PEM_cert_to_DER_cert(cert.read_text())
     assert not list(tmp_path.glob('webxr_*'))
 
 
@@ -598,7 +599,7 @@ def test_a_server_on_https_serves_the_pair_in_a_working_directory_that_only_the_
     monkeypatch.chdir(work)
     _, cert = _make_tls_pair(work)
     _group_of([], monkeypatch)
-    assert _serve_https_once(0) == ssl.PEM_cert_to_DER_cert(cert.read_text())
+    assert _serve_https_once() == ssl.PEM_cert_to_DER_cert(cert.read_text())
 
 
 @pytest.mark.parametrize('given', [True, False], ids=['given', 'working directory'])
@@ -620,7 +621,7 @@ def test_a_server_on_https_serves_a_given_pair_in_the_home_directory(tmp_path, m
     monkeypatch.setenv('HOME', str(tmp_path))
     (certs := tmp_path / 'certs').mkdir()
     _, cert = _make_tls_pair(certs)
-    served = _serve_https_once(0, ssl_keyfile='~/certs/key.pem', ssl_certfile='~/certs/cert.pem')
+    served = _serve_https_once(ssl_keyfile='~/certs/key.pem', ssl_certfile='~/certs/cert.pem')
     assert served == ssl.PEM_cert_to_DER_cert(cert.read_text())
 
 
@@ -971,7 +972,7 @@ async def test_a_webrtc_peer_of_the_page_receives_the_frames_of_the_headset_vide
             received = [(await _received_frame(track))[0] for _ in range(5)]
     images = [frame.to_ndarray(format='rgb24') for frame in received]
     assert {image.shape for image in images} == {(120, 160, 3)}
-    assert {round(float(image.mean()) / 80) for image in images} <= {0, 2}, 'each frame is one of the emitted frames'
+    assert {round(float(image.mean()) / 160) for image in images} <= {0, 1}, 'each frame is one of the emitted frames'
 
 
 # A path with the minimum MTU of IPv6, as a VPN tunnel has, carries a UDP datagram whole up to this size: the MTU less

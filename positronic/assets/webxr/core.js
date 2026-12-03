@@ -7,20 +7,26 @@ import { WebXRButton } from '/webxr-button.js';
 // The field of the pairing key in the fragment of the page URL and in the query of `/ws` and `/input`
 // (`PAIRING_FIELD` of `positronic/drivers/webxr.py`)
 const PAIRING_FIELD = 'key';
-export const PAIRING_STORAGE_KEY = 'webxr_pairing_key';
+const PAIRING_STORAGE_KEY = 'webxr_pairing_key';
 // The close code of `/ws` for a client with no pairing key or a wrong one (`NOT_PAIRED_CODE` of
 // `positronic/drivers/webxr.py`)
 const NOT_PAIRED_CODE = 1008;
 
-// Store the pairing key in the fragment of the page URL for a later URL with no key, and return it, or ''
-function storeFragmentKey() {
-  const key = new URLSearchParams(window.location.hash.slice(1)).get(PAIRING_FIELD) || '';
+// Move the pairing key in the fragment of the page URL to the local storage, and return it, or ''. A reload of a URL
+// that keeps an old key would store the old key over a newer one. A key that the page cannot store stays in the URL.
+function takeFragmentKey() {
+  const fragment = new URLSearchParams(window.location.hash.slice(1));
+  const key = fragment.get(PAIRING_FIELD) || '';
   if (!key) return '';
   try {
     localStorage.setItem(PAIRING_STORAGE_KEY, key);
   } catch (error) {
     console.error('Cannot store the pairing key:', error);
+    return key;
   }
+  fragment.delete(PAIRING_FIELD);
+  const hash = fragment.toString();
+  history.replaceState(history.state, '', `${window.location.pathname}${window.location.search}${hash && `#${hash}`}`);
   return key;
 }
 
@@ -34,12 +40,17 @@ function storedKey() {
 }
 
 // The key that the page sends: the key in the fragment of the page URL, else the stored key. `startXRApp` replaces it
-// when the server refuses it.
+// while the page is not paired.
 let pairingKey = null;
+
+// The newest key that the page has: the key in the fragment of the page URL, else the stored key, or ''
+function newestKey() {
+  return takeFragmentKey() || storedKey();
+}
 
 // `route` with the pairing key in its query
 export function withPairingKey(route) {
-  pairingKey ??= storeFragmentKey() || storedKey();
+  pairingKey ??= newestKey();
   return `${route}?${PAIRING_FIELD}=${encodeURIComponent(pairingKey)}`;
 }
 
@@ -187,12 +198,9 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
     session.requestAnimationFrame(onXRFrame);
   }
 
-  // A page that the server refused connects again only with the newest key of a new fragment or of a key that another
-  // page stored, and only when that key is not the key that the page sent. A retry with the same key fails again, and
-  // the server logs each refusal. A paired page keeps its key.
+  // A page that is not paired connects again only with a new key: the key of a new fragment, or a key that another
+  // page stored. A retry with the same key fails again, and the server logs each refusal. A paired page keeps its key.
   let notPaired = false;
-  // An event can bring the key before the refusal, while the page waits to connect again after a drop
-  let newestKey = '';
 
   function connectWebSocket() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -200,33 +208,28 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
     signaling.attach(websocket);
     websocket.addEventListener('open', () => showNotPaired(false));
     websocket.onclose = (event) => {
-      notPaired = event.code === NOT_PAIRED_CODE;
-      if (notPaired) {
-        showNotPaired(true);
-        connectWithNewestKey();
+      if (event.code !== NOT_PAIRED_CODE) {
+        console.log('Controller WebSocket closed, attempting to reconnect...');
+        setTimeout(connectWebSocket, 1000);
         return;
       }
-      console.log('Controller WebSocket closed, attempting to reconnect...');
-      setTimeout(connectWebSocket, 1000);
+      notPaired = true;
+      showNotPaired(true);
+      // Until the refusal, `connectWithNewKey` ignores a new key. So use a key that came while the WebSocket connected.
+      connectWithNewKey(newestKey());
     };
   }
 
-  function connectWithNewestKey() {
-    if (!notPaired || !newestKey || newestKey === pairingKey) return;
-    pairingKey = newestKey;
+  function connectWithNewKey(key) {
+    if (!notPaired || !key || key === pairingKey) return;
+    pairingKey = key;
     notPaired = false;
     connectWebSocket();
   }
 
-  function takeKey(key) {
-    if (!key) return;
-    newestKey = key;
-    connectWithNewestKey();
-  }
-
-  window.addEventListener('hashchange', () => takeKey(storeFragmentKey()));
+  window.addEventListener('hashchange', () => connectWithNewKey(takeFragmentKey()));
   window.addEventListener('storage', (event) => {
-    if (event.key === PAIRING_STORAGE_KEY) takeKey(event.newValue);
+    if (event.key === PAIRING_STORAGE_KEY) connectWithNewKey(event.newValue);
   });
   connectWebSocket();
 
