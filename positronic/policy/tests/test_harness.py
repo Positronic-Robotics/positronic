@@ -1,7 +1,6 @@
 """Timing contracts for processor execution and simulated chunk playback."""
 
 import gc
-import itertools
 import re
 import threading
 import time
@@ -2528,6 +2527,7 @@ def test_a_capped_sim_paces_each_tick_before_the_policy_steps_at_it(tmp_path):
         wire.wire_embodiment(world, harness, embodiment)
         caller = world.pair(harness.perform_task)
         loop = world.start([harness, ticker])
+        start = time.monotonic()
         answer = caller(Rollout(Task('tick', 3.5, max_real_time_factor=4.0), Record(), None))
         try:
             while not answer.done():
@@ -2537,8 +2537,9 @@ def test_a_capped_sim_paces_each_tick_before_the_policy_steps_at_it(tmp_path):
             world.request_stop()
             list(loop)
     assert len(steps) >= 3
-    for (clock_a, wall_a), (clock_b, wall_b) in itertools.pairwise(steps):
-        assert wall_b - wall_a >= 0.9 * (clock_b - clock_a) / 1e9 / 4.0
+    # The cap holds each step to a schedule from the episode start. After a late step, the next gap is shorter.
+    for clock_ns, wall in steps:
+        assert wall - start >= clock_ns / 1e9 / 4.0
 
 
 @pytest.mark.parametrize('name', [POSITION, MOTOR])
