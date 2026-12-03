@@ -4,7 +4,7 @@ import numpy as np
 
 import pimm
 from positronic import geom
-from positronic.drivers.roboarm import RobotStatus, State
+from positronic.drivers.roboarm import GuardReport, RobotStatus, State
 
 
 class StopFlag(pimm.SignalReceiver[bool]):
@@ -28,12 +28,14 @@ class FakeRobotState(State):
         ee_pose: geom.Transform3D,
         status: RobotStatus,
         ee_wrench: np.ndarray | None = None,
+        guard: GuardReport | None = None,
     ) -> None:
         self._q = q
         self._dq = dq
         self._ee_pose = ee_pose
         self._status = status
         self._ee_wrench = ee_wrench
+        self._guard = guard
 
     @property
     def q(self) -> np.ndarray:
@@ -54,6 +56,10 @@ class FakeRobotState(State):
     @property
     def ee_wrench(self) -> np.ndarray | None:
         return None if self._ee_wrench is None else self._ee_wrench.copy()
+
+    @property
+    def guard(self) -> GuardReport | None:
+        return self._guard
 
 
 def make_robot_state(translation, joints, status: RobotStatus = RobotStatus.AVAILABLE) -> FakeRobotState:
