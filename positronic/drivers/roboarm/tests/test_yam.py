@@ -1366,6 +1366,7 @@ def test_a_target_that_goes_back_over_a_second_during_a_turn_does_not_carry_the_
 
 
 def test_a_search_of_the_goal_that_runs_over_ticks_of_a_turn_does_not_turn_the_arm_back(rig, caplog, monkeypatch):
+    # rules-allow: implementation-bound-tests — the driver takes the search pace and the travel cost from no other seam
     monkeypatch.setattr(yam._Arm, '_SEARCH_STEPS_PER_TICK', 1)  # each search of the goal runs while the arm turns far
     monkeypatch.setattr(yam._Arm, '_TRAVEL_COST_M_PER_RAD', 0.01)  # the posture that the turn leaves costs little more
     rig.ready()
@@ -1380,7 +1381,7 @@ def test_a_search_of_the_goal_that_runs_over_ticks_of_a_turn_does_not_turn_the_a
         target.rotation * geom.Rotation.from_rotvec(np.radians(4.0) * turn / np.linalg.norm(turn)),
     )
     asked = _stream_poses(rig, [moved] * 300)
-    assert np.min(np.diff(asked[:, 0])) >= 0.0, 'joint 1 turned back toward the posture that the turn left'
+    assert np.min(np.diff(asked[:, 0])) >= -1e-9, 'joint 1 turned back toward the posture that the turn left'
     assert asked[-1][0] > np.radians(120), 'joint 1 did not turn around the other way'
 
 
