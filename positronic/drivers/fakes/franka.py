@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from typing import Any
 
 import pimm
 from positronic.drivers.roboarm import State, command
@@ -14,6 +15,7 @@ class FakeFranka(pimm.ControlSystem):
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         self.state = pimm.ControlSystemEmitter[State](self)
         self.robot_meta = pimm.ControlSystemEmitter(self)
+        self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
         while not should_stop.value:

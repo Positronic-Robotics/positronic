@@ -24,7 +24,7 @@
 
 ### Hardware
 - While the Franka arm holds a workspace box, its state carries the report of the guard (`State.guard`, a `GuardReport`): per side of the box (`BoxSide`), the moves that the guard shortened and the deepest pass of a bounded part past its floor, the moves that the self-collision check shortened, and the committed joint target. `Serializers.robot_state` writes them as `robot_state.guard.bindings`, `.guard.deepest` (in the order of `BoxSide`), `.guard.self_bindings` and `.guard.committed_target`. An arm with no box, and every other arm, has no report and records no such signal.
-- When the Franka arm holds a workspace box at a connection, the robot model that the driver sends carries it as `workspace_bounds`: the hash, the pose of the arm base, and each side with its name, kind, plane and allowances. The model goes into the static meta of each episode that starts after it, so each recording keeps the box. An arm with no box sends the model as before. It needs `positronic-franka` 0.12.5 or newer.
+- When the Franka arm holds a workspace box at a connection, the driver sends it on its `arm_meta` port as `workspace_bounds`: the hash, the pose of the arm base, and each side with its name, kind, plane and allowances. The `droid` embodiment wires the port under `robot_state.q`, so the static meta of each episode that starts after it holds the box as `workspace_bounds: {robot_state.q: box}`, as the YAM arms hold their arm meta. An arm with no box sends an empty `arm_meta`, and a recording gets no new key. It needs `positronic-franka` 0.12.5 or newer.
 
 ### Vendors
 - The LeRobot 0.3.3 export gives one frame for an episode of one step. Before, it gave no frame

@@ -2862,13 +2862,14 @@ def test_robot_state_serializer_emits_the_status_beside_the_pose(status):
     assert serialized[keys.STATUS_SUFFIX] is status
 
 
-def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, ticks=1, commands=None, writer=None):
+def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, arm_meta=None, ticks=1, commands=None, writer=None):
     """Run one episode of ``policy`` for ``ticks`` world ticks on a robot embodiment that reports the poses
-    ``static_meta`` states, and whose arm publishes ``robot_meta`` and stands at ``[0.1, 0.2, 0.3]``. Append each
-    robot command the rig gets to ``commands``. ``writer`` records the episode."""
+    ``static_meta`` states, and whose arm publishes ``robot_meta`` and ``arm_meta`` and stands at ``[0.1, 0.2, 0.3]``.
+    Append each robot command the rig gets to ``commands``. ``writer`` records the episode."""
     with pimm.World(virtual_time=True) as world:
         device = Passive()
         state_out = pimm.ControlSystemEmitter(device)
+        arm_meta_out = pimm.ControlSystemEmitter(device)
         embodiment = Embodiment(
             descriptor='robot',
             observations={keys.ROBOT_STATE: Observation(state_out, Serializers.robot_state)},
@@ -2879,6 +2880,7 @@ def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, ticks=1, com
             prepare_handlers={},
             static_meta=dict(ROBOT_STATIC_META if static_meta is None else static_meta),
             meta_source=None,
+            arm_meta_sources={keys.JOINTS: arm_meta_out},
             simulated=True,
         )
         harness = Harness(embodiment)
@@ -2894,6 +2896,8 @@ def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, ticks=1, com
         loop = world.start([harness, device])
         try:
             state_out.emit(make_robot_state([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]))
+            if arm_meta is not None:
+                arm_meta_out.emit(arm_meta)
             answer = caller(Rollout(Task('move', None), policy, writer))
             for _ in range(ticks):
                 next(loop)
@@ -2924,19 +2928,23 @@ BOX = {
 }
 
 
-def test_the_box_in_the_robot_model_is_in_the_static_meta_of_the_recorded_episode(tmp_path):
+def test_the_box_of_the_arm_meta_is_in_the_static_meta_of_the_recorded_episode_under_its_joint_signal(tmp_path):
     policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
-    robot_meta = {**bundled_franka_model(), roboarm_keys.WORKSPACE_BOUNDS: BOX}
-    answer = run_robot_rollout(policy, robot_meta=robot_meta, writer=LocalDatasetWriter(tmp_path))
+    arm_meta = {roboarm_keys.WORKSPACE_BOUNDS: BOX}
+    answer = run_robot_rollout(
+        policy, robot_meta=bundled_franka_model(), arm_meta=arm_meta, writer=LocalDatasetWriter(tmp_path)
+    )
 
     assert answer.result()[eval_keys.TERMINATED] is True
     [episode] = LocalDataset(tmp_path)
-    assert episode.static[roboarm_keys.WORKSPACE_BOUNDS] == BOX
+    assert episode.static[roboarm_keys.WORKSPACE_BOUNDS] == {keys.JOINTS: BOX}
 
 
-def test_a_robot_model_with_no_box_records_no_box(tmp_path):
+def test_an_empty_arm_meta_records_no_box(tmp_path):
     policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
-    answer = run_robot_rollout(policy, robot_meta=bundled_franka_model(), writer=LocalDatasetWriter(tmp_path))
+    answer = run_robot_rollout(
+        policy, robot_meta=bundled_franka_model(), arm_meta={}, writer=LocalDatasetWriter(tmp_path)
+    )
 
     assert answer.result()[eval_keys.TERMINATED] is True
     [episode] = LocalDataset(tmp_path)
