@@ -171,7 +171,8 @@ as the table above says. A session in MuJoCo with
 
 While an approve request waits, a press of B or of the stick is an answer and nothing else. The headset then does not
 show "Hold B: Complete". While no request waits, or while a takeover request waits, each button does what the table
-above says. Each frame element after a press carries that press, so a dropped element loses no answer.
+above says. A press counts only when the next frame request holds the request that the headset showed. Each frame
+element after a press carries that press, so a dropped element loses no answer.
 `test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide` in `tests/test_service.py` runs these steps.
 
 ## Cameras

@@ -1408,12 +1408,17 @@ def test_b_and_the_stick_answer_only_an_approve_request_and_each_later_element_h
     connection = _readied_connection(service, socket_path, connect)
     approve = {**FRAME_REQUEST, CONTROL_WAITING_HELP: APPROVE.model_dump_json()}
     takeover = {**FRAME_REQUEST, CONTROL_WAITING_HELP: TAKEOVER.model_dump_json()}
-    for request in (FRAME_REQUEST, takeover):
-        connection.frame(request)
-        _take(service, _buttons(b=1.0))
-        _take(service, _buttons(stick=1.0))
-        assert connection.frame(request) == {}
-    _take(service, _buttons())
+    other = {
+        **FRAME_REQUEST,
+        CONTROL_WAITING_HELP: Help(kind=HelpKind.APPROVE, reason='Is the lid on?').model_dump_json(),
+    }
+    # A press for a request answers nothing when the next frame request holds another request.
+    for asked, then in ((FRAME_REQUEST, FRAME_REQUEST), (takeover, takeover), (approve, takeover), (approve, other)):
+        connection.frame(asked)
+        for down in (_buttons(b=1.0), _buttons(stick=1.0)):
+            _take(service, down)
+            _take(service, _buttons())
+        assert connection.frame(then) == {}
     assert connection.frame(approve) == {}
     badge = Badge('Help request', TeleopService.HELP_COLOUR)
     assert service.view_text(task=False).lines[:3] == (badge, APPROVE.reason, 'Press B: Yes. Press the stick: No')

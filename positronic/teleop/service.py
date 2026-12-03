@@ -897,7 +897,8 @@ class TeleopService:
                 raise ValueError(f'a frame request came in the {self._phase} phase')
             self._task = str(request[TASK])
             waiting = request.get(CONTROL_WAITING_HELP)
-            self._help = None if waiting is None else Help.model_validate_json(waiting)
+            # The presses since the last frame answer the request that the last frame showed.
+            asked, self._help = self._help, None if waiting is None else Help.model_validate_json(waiting)
             assert self._trackers, 'a running trial has the clutches of its Ready'
             robot_poses = {
                 arm: geom.Transform3D.from_vector(np.asarray(request[keys.arm_channel(EE_POSE, arm)]), QUAT)
@@ -905,7 +906,7 @@ class TeleopService:
             }
             sample = self._newest_sample()
             events, self._events = self._events, []
-            element = self._apply(sample, events, robot_poses)
+            element = self._apply(sample, events, robot_poses, asked)
             self._frames += 1
             return element
 
@@ -952,19 +953,21 @@ class TeleopService:
         sample: _Sample | None,
         events: Sequence[tuple[str, Event]],
         robot_poses: Mapping[str | None, geom.Transform3D],
+        asked: Help | None,
     ) -> dict[str, Any]:
         """The frame element of ``sample`` and ``events``. Control of each arm starts from its pose in
-        ``robot_poses``, so the robot does not jump. Hold the lock."""
+        ``robot_poses``, so the robot does not jump. An answer in ``events`` counts only while ``asked`` still waits.
+        Hold the lock."""
         for _, event in events:
             match event:
                 case Event.COMPLETE:
                     return self._end_trial(PolicyEnd.COMPLETE, 'hold B: Complete')
                 case Event.GIVE_UP:
                     return self._end_trial(PolicyEnd.GIVE_UP, 'hold the stick: Give up')
-                case Event.YES | Event.NO if self._help is not None:
+                case Event.YES | Event.NO if asked is not None and asked == self._help:
                     answer = HelpAnswer.YES if event is Event.YES else HelpAnswer.NO
                     self._press = AnswerPress(answer=answer, time=time.monotonic_ns())
-                    self._log(f'Answer {answer} to the help request: {self._help.reason}')
+                    self._log(f'Answer {answer} to the help request: {asked.reason}')
         element = {} if self._press is None else self._press.to_commands()
         for arm, pose in robot_poses.items():
             target = self._drive_arm(arm, sample, events, pose)
