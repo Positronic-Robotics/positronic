@@ -23,10 +23,11 @@ class _FieldValue(_Value):
 
     @classmethod
     def from_commands(cls, commands: Mapping[str, Any]) -> tuple[Self | None, dict[str, Any]]:
-        """Split the value in ``FIELD``, or ``None``, from the other commands."""
+        """Split the value in ``FIELD`` from the other commands. The value is ``None`` when there is no ``FIELD``."""
         rest = dict(commands)
-        value = rest.pop(cls.FIELD, None)
-        return (None if value is None else cls.model_validate(value)), rest
+        if cls.FIELD not in rest:
+            return None, rest
+        return cls.model_validate(rest.pop(cls.FIELD)), rest
 
 
 class HelpKind(StrEnum):
