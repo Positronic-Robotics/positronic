@@ -3,7 +3,7 @@ name: gitleaks
 on:
   pull_request:
   push:
-    branches: [main, main-positronic] # owner-free: allow
+    branches: [main]
 
 permissions:
   contents: read
@@ -17,4 +17,4 @@ jobs:
   gitleaks:
     # Commit of Positronic-Robotics/secret-scanning to run; .gitleaks.toml is a copy of its gitleaks.toml. Public, not a secret.
     # To move it, follow "Upgrading the rules or gitleaks" in that repository's README.
-    uses: Positronic-Robotics/secret-scanning/.github/workflows/gitleaks.yml@17271b2ddeb36438a2650e53a6e0f335832dc87e # owner-free: allow
+    uses: Positronic-Robotics/secret-scanning/.github/workflows/gitleaks.yml@e956c58aeddc90e5a20c9931e79bf940f7dbdc78
