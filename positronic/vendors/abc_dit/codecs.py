@@ -150,21 +150,28 @@ class AbcObservationCodec(Codec):
 
 # The prompt that each sim task's episodes carried in the training of `abc_dit_xl_200k_model.pt`, after
 # `SIM_PROMPT_PREFIX`, keyed by the task instruction that ABC's sim reports. The release's
-# `abc_dit_xl_200k_model.json` records the same map by task name.
+# `abc_dit_xl_200k_model.json` records the same map by task name. A sim task also takes the wording of its
+# instruction in ABC's real data as a key.
 MULTITASK_200K_PROMPTS = {
     'put the plastic bottles in the bin': 'throw plastic bottles in bin',
     'sweep away paper scraps from the table': 'sweep away paper scraps from the table',
     'turn mug right side up': 'turn mug right side up',
     'load plates into tabletop dish rack': 'load plates into tabletop dish rack',
+    'sweep away the paper scraps from the table': 'sweep away paper scraps from the table',
+    'turn the mug right side up': 'turn mug right side up',
+    'load the plates into the dish rack': 'load plates into tabletop dish rack',
     'hang mug on mug rack': 'hang the mug on the mug rack',
 }
 
 # The prompt of each task in ABC's real teleoperation data, keyed by the task instruction. ABC's dataloader makes the
-# prompt from the task folder name of the ABC-130k release, with underscores as spaces. A task of ABC's sim takes the
-# instruction that ABC's sim reports as its key. A task with real data only takes its prompt as its key. The release
+# prompt from the task folder name of the ABC-130k release, with underscores as spaces. Each task takes its prompt as
+# a key, and a task of ABC's sim also takes the instruction that ABC's sim reports. The release
 # holds no real data of `hang mug on mug rack`.
 ABC_130K_PROMPTS = {
     'put the plastic bottles in the bin': 'put the plastic bottles in the bin',
+    'sweep away the paper scraps from the table': 'sweep away the paper scraps from the table',
+    'turn the mug right side up': 'turn the mug right side up',
+    'load the plates into the dish rack': 'load the plates into the dish rack',
     'sweep away paper scraps from the table': 'sweep away the paper scraps from the table',
     'turn mug right side up': 'turn the mug right side up',
     'load plates into tabletop dish rack': 'load the plates into the dish rack',

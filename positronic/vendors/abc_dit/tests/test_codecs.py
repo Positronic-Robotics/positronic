@@ -88,10 +88,25 @@ def test_an_empty_prompt_prefix_sends_the_trained_prompt_without_the_sim_prefix(
 @pytest.mark.parametrize(
     ('task', 'prompt'),
     [
+        ('sweep away the paper scraps from the table', 'sim sweep away paper scraps from the table'),
+        ('turn the mug right side up', 'sim turn mug right side up'),
+        ('load the plates into the dish rack', 'sim load plates into tabletop dish rack'),
+    ],
+)
+def test_the_sim_prompts_take_the_wording_of_abcs_real_data_for_a_sim_task(task, prompt):
+    assert _encode(_obs(**{keys.TASK: task}))[abc_dit.PROMPT] == prompt
+
+
+@pytest.mark.parametrize(
+    ('task', 'prompt'),
+    [
         ('put the plastic bottles in the bin', 'put the plastic bottles in the bin'),
         ('sweep away paper scraps from the table', 'sweep away the paper scraps from the table'),
         ('turn mug right side up', 'turn the mug right side up'),
         ('load plates into tabletop dish rack', 'load the plates into the dish rack'),
+        ('sweep away the paper scraps from the table', 'sweep away the paper scraps from the table'),
+        ('turn the mug right side up', 'turn the mug right side up'),
+        ('load the plates into the dish rack', 'load the plates into the dish rack'),
         ('unload the plates from the dish rack', 'unload the plates from the dish rack'),
         ('load the cups into the dish rack', 'load the cups into the dish rack'),
         ('put the screwdriver in the bin', 'put the screwdriver in the bin'),

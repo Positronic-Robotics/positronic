@@ -20,6 +20,9 @@ example `load_the_plates_into_the_dish_rack`. The release holds no real data of 
 refuses that instruction. The release also holds `throw_the_plastic_bottles_in_the_bin`, a separate task. ABC's sim has no success evaluator for
 `hang_mug_on_mug_rack`, so that task scores no successes.
 
+Both prompt sets also accept the prompt of ABC's real data as the instruction of a sim task, for example
+`turn the mug right side up`. For it, the codec sends the same prompt as for the instruction in the table.
+
 With `prompts=real`, the codec also accepts tasks that only ABC's real data holds, such as
 `build the wood block tower`. The instruction of such a task is its prompt, so the codec sends it as it is.
 
