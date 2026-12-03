@@ -4,7 +4,9 @@ It connects to the page of the service as the headset does. It sends a sample of
 headset, and reads the phase of the trial from the page state. In each trial it presses Ready, turns control on, moves
 the hand on a circle, and holds B for Complete. Start it beside the service and a run with ``--timing=True``:
 
-    uv run --locked python -m positronic.teleop.scripted_headset --page=https://127.0.0.1:5005 --trials=3
+    uv run --locked python -m positronic.teleop.scripted_headset --page='https://127.0.0.1:5005/#key=<key>' --trials=3
+
+``--page`` is the page URL that the banner of the service prints, with the pairing key in its fragment.
 """
 
 import json
@@ -15,7 +17,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import configuronic as cfn
 import httpx
@@ -25,7 +27,14 @@ from websockets.sync.connection import Connection
 
 from pimm.logging import init_logging
 from positronic import geom
-from positronic.drivers.webxr import CONTROLLER_PATH, RIGHT, STATE_PATH, ControllerButtons, controller_message
+from positronic.drivers.webxr import (
+    CONTROLLER_PATH,
+    PAIRING_FIELD,
+    RIGHT,
+    STATE_PATH,
+    ControllerButtons,
+    controller_message,
+)
 from positronic.utils import check_finite_nonnegative, check_finite_positive, check_positive_int
 
 from .command import PageState
@@ -218,10 +227,10 @@ def drive(
     radius: float,
     circle_sec: float,
 ) -> None:
-    """Do ``trials`` trials on the page of ``positronic teleop`` at the URL ``page``. Each trial moves the hand for
-    ``trial_sec`` on a circle of ``radius``, once each ``circle_sec``. ``view_fps`` is the ``--webxr.video_fps`` of
-    the service, and ``stale_limit`` is its ``--webxr.stale_limit``. ``min_hold_sec`` is the shortest release of a
-    button after a press; a loaded machine needs a longer one.
+    """Do ``trials`` trials on the page of ``positronic teleop`` at the URL ``page``, which has the pairing key in its
+    fragment. Each trial moves the hand for ``trial_sec`` on a circle of ``radius``, once each ``circle_sec``.
+    ``view_fps`` is the ``--webxr.video_fps`` of the service, and ``stale_limit`` is its ``--webxr.stale_limit``.
+    ``min_hold_sec`` is the shortest release of a button after a press; a loaded machine needs a longer one.
 
     The page of the service has a self-signed certificate, so the scripted headset does not check it.
     """
@@ -237,14 +246,20 @@ def drive(
         check_finite_positive(value, name)
     check_finite_nonnegative(radius, 'radius')
     url = urlsplit(page)
+    key = parse_qs(url.fragment).get(PAIRING_FIELD, [''])[-1]
+    if not key:
+        raise ValueError(f'page must have the pairing key in its fragment, #{PAIRING_FIELD}=<key>, got {page!r}')
+    url = url._replace(fragment='')
     tls = ssl.create_default_context()
     tls.check_hostname = False
     tls.verify_mode = ssl.CERT_NONE
-    controller_url = url._replace(scheme=_WEBSOCKET_SCHEMES[url.scheme], path=CONTROLLER_PATH).geturl()
+    controller_url = url._replace(
+        scheme=_WEBSOCKET_SCHEMES[url.scheme], path=CONTROLLER_PATH, query=urlencode({PAIRING_FIELD: key})
+    ).geturl()
     with (
         # `connect` refuses a TLS context for a ws URL.
         connect(controller_url, ssl=tls if url.scheme == 'https' else None) as websocket,
-        httpx.Client(base_url=page, verify=tls) as client,
+        httpx.Client(base_url=url.geturl(), verify=tls) as client,
         _Hand(websocket, rate_hz, view_fps, min_hold_sec, radius, circle_sec) as hand,
     ):
         for trial in range(trials):
