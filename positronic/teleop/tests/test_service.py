@@ -737,6 +737,23 @@ def test_a_session_with_a_hand_cutoff_moves_the_target_behind_a_step_of_the_hand
         run.close()
 
 
+def test_with_a_hand_cutoff_control_comes_on_where_the_hand_is_and_holds_while_the_hand_holds(
+    service, socket_path, runtime
+):
+    with _Headset(service) as headset:
+        run = _readied_run(service, headset, runtime, socket_path, hand_cutoff_hz=1.0)
+        _assert_no_commands(run)
+        # The hand moves with the clutch off, and control comes on before a 1 Hz filter could catch up
+        headset.pose = _raised(HAND)
+        headset.press(a=1.0)
+        _drive_until(run, _is_move)
+        steps, _ = _drive(run, 0.5)
+
+        for step in [step for step in steps if _is_move(step)]:
+            np.testing.assert_allclose(_target(step).translation, ROBOT_POSE.translation, atol=1e-6)
+        run.close()
+
+
 def _raised(pose: geom.Transform3D) -> geom.Transform3D:
     return geom.Transform3D(pose.translation + np.array([0.0, 0.0, 0.05]), pose.rotation)
 

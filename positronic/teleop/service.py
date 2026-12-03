@@ -353,8 +353,8 @@ class TeleopService:
         self._task = ''
         # The clutch of each arm of the trial, from Ready on. A session that resumes the trial keeps them.
         self._trackers: dict[str | None, Tracker] = {}
-        # The filter of the pose of each controller, by controller, from Ready on, when the session asks for one
-        self._hand_filters: dict[str, HandFilter] = {}
+        # The filter of the pose of the hand of each arm, from Ready on, when the session asks for one
+        self._hand_filters: dict[str | None, HandFilter] = {}
         # The arms whose control went off because no sample came within the silence limit, until control comes on
         self._connection_lost: set[str | None] = set()
         # The last camera images of the run, by name, in the order that the client sends them.
@@ -473,14 +473,17 @@ class TeleopService:
     def _filtered(
         self, poses: Mapping[str, geom.Transform3D | None], tracked: Collection[str], now_ns: int
     ) -> dict[str, geom.Transform3D | None]:
-        """The pose of each controller in ``tracked``, through its filter where the trial has one. Hold the lock."""
+        """The pose of each controller in ``tracked``, through the filter of its arm where the trial has one. Hold the
+        lock."""
         filtered = {name: pose for name, pose in poses.items() if name in tracked}
-        for name, hand_filter in self._hand_filters.items():
-            pose = filtered.get(name)
-            if pose is None:
+        for arm, hand_filter in self._hand_filters.items():
+            controller = ARM_CONTROLLERS[arm]
+            pose = filtered.get(controller)
+            # With control off the filter starts again at each pose, so control comes on where the hand is
+            if pose is None or not self._trackers[arm].on:
                 hand_filter.reset()
-            else:
-                filtered[name] = hand_filter.step(pose, now_ns)
+            if pose is not None:
+                filtered[controller] = hand_filter.step(pose, now_ns)
         return filtered
 
     @contextmanager
@@ -853,7 +856,7 @@ class TeleopService:
                     arm: Tracker(settings.operator(), self.controller_axes) for arm in settings.arms.value
                 }
                 if (cutoff := settings.hand_cutoff_hz) is not None:
-                    self._hand_filters = {ARM_CONTROLLERS[arm]: HandFilter(cutoff) for arm in settings.arms.value}
+                    self._hand_filters = {arm: HandFilter(cutoff) for arm in settings.arms.value}
                 # In UMI mode control comes on with the trackers
                 for arm in [arm for arm, tracker in self._trackers.items() if tracker.on]:
                     self._log(f'{self._arm_name(arm)} on (B: Ready, in UMI mode)')
