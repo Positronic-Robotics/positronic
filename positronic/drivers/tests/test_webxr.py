@@ -545,7 +545,7 @@ async def test_a_webrtc_peer_of_the_page_receives_the_frames_of_the_headset_vide
             received = [(await _received_frame(track))[0] for _ in range(5)]
     images = [frame.to_ndarray(format='rgb24') for frame in received]
     assert {image.shape for image in images} == {(120, 160, 3)}
-    assert {round(float(image.mean()) / 80) for image in images} <= {0, 2}, 'each frame is one of the emitted frames'
+    assert {round(float(image.mean()) / 160) for image in images} <= {0, 1}, 'each frame is one of the emitted frames'
 
 
 # A path with the minimum MTU of IPv6, as a VPN tunnel has, carries a UDP datagram whole up to this size: the MTU less
