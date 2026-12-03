@@ -10,10 +10,7 @@ from positronic.dataset.transforms import Elementwise, TransformedDataset, lazy_
 from positronic.dataset.transforms.episode import Derive
 from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
-
-pytest.importorskip('lerobot')
-
-from positronic.vendors.lerobot_0_3_3.to_lerobot import EpisodeDictDataset  # noqa: E402
+from positronic.vendors.lerobot_0_3_3.to_lerobot import EpisodeDictDataset
 
 
 @pytest.mark.parametrize(

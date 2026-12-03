@@ -15,16 +15,12 @@ from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.policy.codecs import ACTION, LEROBOT_FEATURES, AbsoluteJointsAction, StateObservationCodec
 
-lerobot = pytest.importorskip('lerobot')
-if not hasattr(lerobot, '__version__') or lerobot.__version__ < '0.4':
-    pytest.skip('Requires lerobot >= 0.4', allow_module_level=True)
-
 os.environ['HF_HUB_OFFLINE'] = '1'
 
-import torch  # noqa: E402
-from lerobot.datasets.lerobot_dataset import LeRobotDataset  # noqa: E402
+import torch
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-from positronic.vendors.lerobot.to_lerobot import EpisodeDictDataset, append_data_to_dataset  # noqa: E402
+from positronic.vendors.lerobot.to_lerobot import EpisodeDictDataset, append_data_to_dataset
 
 
 @pytest.mark.parametrize('timeline', [HARNESS_WORLD, RECEIVED_WORLD, RECORDED_TIME])
