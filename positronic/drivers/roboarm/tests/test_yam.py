@@ -1427,6 +1427,38 @@ def test_a_blocking_move_that_interrupts_a_capped_stream_brakes_it_within_the_ca
         rig.loop.close()
 
 
+def test_a_blocking_move_refused_during_a_capped_stream_at_speed_brakes_the_stream_within_the_cap(world, monkeypatch):
+    accel = 12.0
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = geom.Transform3D(start.translation + np.array([0.0, 0.40, -0.10]), start.rotation)
+        sent, send = [], rig.vendor.command_joint_pos
+
+        def record(joint_pos: np.ndarray) -> None:
+            sent.append((rig.clock.now(), np.array(joint_pos[:6])))
+            send(joint_pos)
+
+        monkeypatch.setattr(rig.vendor, 'command_joint_pos', record)
+        _stream_poses(rig, [there] * 40)  # the stream runs up to its speed
+        streamed = len(sent)
+        refused = geom.Transform3D(np.array([1.0, 0.0, 0.3]), start.rotation)  # out of reach: no IK answer
+        answer = _sync_caller(world, rig)(command.CartesianPosition(refused))
+        _until_answered(rig, answer)
+        with pytest.raises(ValueError):
+            answer.result()
+        rig.tick(1.0)
+        last = dict(sent)
+        times, joints = np.array(list(last)), np.array(list(last.values()))
+        speeds = np.diff(joints, axis=0) / np.diff(times)[:, None]
+        assert np.max(np.abs(speeds[len(dict(sent[:streamed])) - 2])) > 1.0, 'the stream was not at speed'
+        changes = np.abs(np.diff(speeds, axis=0))
+        assert np.all(changes <= accel * np.diff(times)[1:, None] * (1 + 1e-6)), 'the refusal stopped the arm at once'
+    finally:
+        rig.loop.close()
+
+
 def test_a_blocking_move_after_a_joint_stream_at_speed_sends_no_joints_past_the_last_joints_streamed(world):
     """A joint stream is not capped, so it can stop at its goal from full speed. The brake before a blocking move must
     not carry the arm on past the joints streamed."""

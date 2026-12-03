@@ -1511,6 +1511,12 @@ class _Arm(DriverRun[command.CommandType]):
             call.set_exception(_arm_fault(exc))
             raise
         except Exception as exc:
+            if target is None and self._sent_joints is not None:
+                # The arm never saw the command: a stream at speed brakes within the cap, as before a move
+                call.set_exception(exc)
+                grip = self.read_grip(self.observations())
+                yield from self._brake_to_rest(grip, None)
+                return cast(np.ndarray, self._sent_joints), grip
             try:
                 held = self.hold_where_it_stopped()
             finally:  # Answer even if reading the hold position fails.
