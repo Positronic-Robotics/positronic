@@ -56,6 +56,11 @@ def test_an_attribute_named_after_a_keyword_is_dropped_and_its_alias_kept():
     assert gms._parseable(text, 'x.pyi') == 'class MjVisual:\n    global_: Global\n'
 
 
+def test_the_package_bound_to_its_own_attribute_is_dropped():
+    text = 'mjVERSION_HEADER: int = 4000001\nmujoco = \n'
+    assert gms._parseable(gms._normalise(text), 'x.pyi') == 'mjVERSION_HEADER: int = 4000001\n'
+
+
 def test_a_construct_the_grammar_rejects_and_no_rule_covers_raises():
     with pytest.raises(SyntaxError):
         gms._parseable('def f(:\n', 'x.pyi')

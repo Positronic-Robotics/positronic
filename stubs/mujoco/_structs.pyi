@@ -5,7 +5,7 @@ import mujoco._enums
 import numpy
 import numpy.typing
 import typing
-__all__: list[str] = ['MjContact', 'MjData', 'MjLROpt', 'MjModel', 'MjOption', 'MjSolverStat', 'MjStatistic', 'MjTimerStat', 'MjVisual', 'MjWarningStat', 'MjvCamera', 'MjvFigure', 'MjvGLCamera', 'MjvGeom', 'MjvLight', 'MjvOption', 'MjvPerturb', 'MjvScene', 'mjv_averageCamera']
+__all__: list[str] = ['MjContact', 'MjData', 'MjLROpt', 'MjLogConfig', 'MjLogMessage', 'MjModel', 'MjOption', 'MjPreContact', 'MjSolverStat', 'MjStatistic', 'MjTimerStat', 'MjVisual', 'MjWarningStat', 'MjrRect', 'MjrVertexAttribute', 'MjvCamera', 'MjvFigure', 'MjvGLCamera', 'MjvGeom', 'MjvLight', 'MjvOption', 'MjvPerturb', 'MjvScene', 'mjv_averageCamera', 'mjv_camera2GLCamera']
 class MjContact:
     __hash__: typing.ClassVar[None] = None
     def __copy__(self) -> MjContact:
@@ -25,22 +25,28 @@ class MjContact:
     def H(self, arg1: typing.Any) -> None:
         ...
     @property
+    def adhesion(self) -> float:
+        ...
+    @adhesion.setter
+    def adhesion(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
+        ...
+    @property
     def dim(self) -> int:
         ...
     @dim.setter
-    def dim(self, arg1: typing.SupportsInt) -> None:
+    def dim(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def dist(self) -> float:
         ...
     @dist.setter
-    def dist(self, arg1: typing.SupportsFloat) -> None:
+    def dist(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def efc_address(self) -> int:
         ...
     @efc_address.setter
-    def efc_address(self, arg1: typing.SupportsInt) -> None:
+    def efc_address(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def elem(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -52,7 +58,7 @@ class MjContact:
     def exclude(self) -> int:
         ...
     @exclude.setter
-    def exclude(self, arg1: typing.SupportsInt) -> None:
+    def exclude(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def flex(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -82,25 +88,25 @@ class MjContact:
     def geom1(self) -> int:
         ...
     @geom1.setter
-    def geom1(self, arg1: typing.SupportsInt) -> None:
+    def geom1(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def geom2(self) -> int:
         ...
     @geom2.setter
-    def geom2(self, arg1: typing.SupportsInt) -> None:
+    def geom2(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def includemargin(self) -> float:
         ...
     @includemargin.setter
-    def includemargin(self, arg1: typing.SupportsFloat) -> None:
+    def includemargin(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def mu(self) -> float:
         ...
     @mu.setter
-    def mu(self, arg1: typing.SupportsFloat) -> None:
+    def mu(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def pos(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -127,13 +133,23 @@ class MjContact:
     def solreffriction(self, arg1: typing.Any) -> None:
         ...
     @property
+    def surfacevel(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @surfacevel.setter
+    def surfacevel(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def vert(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
     @vert.setter
     def vert(self, arg1: typing.Any) -> None:
         ...
 class MjData:
-    _all_fields: typing.ClassVar[tuple] = ('narena', 'nbuffer', 'nplugin', 'pstack', 'pbase', 'parena', 'maxuse_stack', 'maxuse_arena', 'maxuse_con', 'maxuse_efc', 'ncon', 'ne', 'nf', 'nl', 'nefc', 'nJ', 'nA', 'nisland', 'nidof', 'ntree_awake', 'nbody_awake', 'nparent_awake', 'nv_awake', 'flg_energypos', 'flg_energyvel', 'flg_subtreevel', 'flg_rnepost', 'time', 'threadpool', 'maxuse_threadstack', 'solver', 'solver_niter', 'solver_nnz', 'solver_fwdinv', 'warning', 'timer', 'energy', 'qpos', 'qvel', 'act', 'history', 'qacc_warmstart', 'plugin_state', 'ctrl', 'qfrc_applied', 'xfrc_applied', 'eq_active', 'mocap_pos', 'mocap_quat', 'qacc', 'act_dot', 'userdata', 'sensordata', 'tree_asleep', 'plugin', 'plugin_data', 'xpos', 'xquat', 'xmat', 'xipos', 'ximat', 'xanchor', 'xaxis', 'geom_xpos', 'geom_xmat', 'site_xpos', 'site_xmat', 'cam_xpos', 'cam_xmat', 'light_xpos', 'light_xdir', 'subtree_com', 'cdof', 'cinert', 'flexvert_xpos', 'flexelem_aabb', 'flexedge_J', 'flexedge_length', 'flexvert_J', 'flexvert_length', 'bvh_aabb_dyn', 'ten_wrapadr', 'ten_wrapnum', 'ten_J_rownnz', 'ten_J_rowadr', 'ten_J_colind', 'ten_J', 'ten_length', 'wrap_obj', 'wrap_xpos', 'actuator_length', 'moment_rownnz', 'moment_rowadr', 'moment_colind', 'actuator_moment', 'crb', 'qM', 'M', 'qLD', 'qLDiagInv', 'bvh_active', 'tree_awake', 'body_awake', 'body_awake_ind', 'parent_awake_ind', 'dof_awake_ind', 'flexedge_velocity', 'ten_velocity', 'actuator_velocity', 'cvel', 'cdof_dot', 'qfrc_bias', 'qfrc_spring', 'qfrc_damper', 'qfrc_gravcomp', 'qfrc_fluid', 'qfrc_passive', 'subtree_linvel', 'subtree_angmom', 'qH', 'qHDiagInv', 'qDeriv', 'qLU', 'actuator_force', 'qfrc_actuator', 'qfrc_smooth', 'qacc_smooth', 'qfrc_constraint', 'qfrc_inverse', 'cacc', 'cfrc_int', 'cfrc_ext')
+    _all_fields: typing.ClassVar[tuple] = ('narena', 'nbuffer', 'nplugin', 'pstack', 'pbase', 'parena', 'threadpool', 'maxuse_stack', 'maxuse_arena', 'maxuse_con', 'maxuse_efc', 'ncon', 'ne', 'nf', 'nl', 'nefc', 'nJ', 'efm_active', 'nefmK', 'nefmcon', 'nefmT', 'nefmA', 'nefmdof', 'nefmL', 'nY', 'nA', 'nisland', 'nidof', 'ntree_awake', 'nbody_awake', 'nparent_awake', 'nv_awake', 'flg_energypos', 'flg_energyvel', 'flg_subtreevel', 'flg_rnepost', 'time', 'solver', 'solver_niter', 'solver_nnz', 'solver_fwdinv', 'warning', 'timer', 'energy', 'qpos', 'qvel', 'act', 'history', 'plastic', 'qacc_warmstart', 'plugin_state', 'ctrl', 'qfrc_applied', 'xfrc_applied', 'eq_active', 'mocap_pos', 'mocap_quat', 'qacc', 'act_dot', 'userdata', 'sensordata', 'tree_asleep', 'plugin', 'plugin_data', 'xpos', 'xquat', 'xmat', 'xipos', 'xiquat', 'ximat', 'xanchor', 'xaxis', 'geom_xpos', 'geom_xquat', 'geom_xmat', 'site_xpos', 'site_xquat', 'site_xmat', 'cam_xpos', 'cam_xmat', 'light_xpos', 'light_xdir', 'subtree_com', 'cdof', 'cinert', 'flexvert_xpos', 'flexelem_aabb', 'flexelem_krot', 'flex_hessian_valid', 'flexvert_hessian', 'flexedge_hessian', 'flexedge_J', 'flexedge_length', 'bvh_aabb_dyn', 'flexvert_lambda', 'flexvert_conage', 'ten_wrapadr', 'ten_wrapnum', 'ten_J', 'ten_length', 'wrap_obj', 'wrap_xpos', 'actuator_length', 'moment_rownnz', 'moment_rowadr', 'moment_colind', 'actuator_moment', 'crb', 'M', 'qLD', 'qLDiagInv', 'bvh_active', 'tree_awake', 'body_awake', 'body_awake_ind', 'parent_awake_ind', 'dof_awake_ind', 'flexedge_velocity', 'ten_velocity', 'actuator_velocity', 'cvel', 'cdof_dot', 'qfrc_bias', 'qfrc_spring', 'qfrc_damper', 'qfrc_gravcomp', 'qfrc_fluid', 'qfrc_adhesion', 'qfrc_passive', 'subtree_linvel', 'subtree_angmom', 'qH', 'qHDiagInv', 'qDeriv', 'qLU', 'actuator_force', 'qfrc_actuator', 'qfrc_smooth', 'qacc_smooth', 'qfrc_constraint', 'qfrc_inverse', 'cacc', 'cfrc_int', 'cfrc_ext')
+    flg_energypos: bool
+    flg_energyvel: bool
+    flg_rnepost: bool
+    flg_subtreevel: bool
     @staticmethod
     def bind(data: MjData, specs: typing.Union[typing.Sequence[typing.Union[mujoco._specs.MjsBody, mujoco._specs.MjsFrame, mujoco._specs.MjsGeom, mujoco._specs.MjsJoint, mujoco._specs.MjsLight, mujoco._specs.MjsMaterial, mujoco._specs.MjsSite, mujoco._specs.MjsMesh, mujoco._specs.MjsSkin, mujoco._specs.MjsTexture, mujoco._specs.MjsText, mujoco._specs.MjsTuple, mujoco._specs.MjsCamera, mujoco._specs.MjsFlex, mujoco._specs.MjsHField, mujoco._specs.MjsKey, mujoco._specs.MjsNumeric, mujoco._specs.MjsPair, mujoco._specs.MjsExclude, mujoco._specs.MjsEquality, mujoco._specs.MjsTendon, mujoco._specs.MjsSensor, mujoco._specs.MjsActuator, mujoco._specs.MjsPlugin]], mujoco._specs.MjsBody, mujoco._specs.MjsFrame, mujoco._specs.MjsGeom, mujoco._specs.MjsJoint, mujoco._specs.MjsLight, mujoco._specs.MjsMaterial, mujoco._specs.MjsSite, mujoco._specs.MjsMesh, mujoco._specs.MjsSkin, mujoco._specs.MjsTexture, mujoco._specs.MjsText, mujoco._specs.MjsTuple, mujoco._specs.MjsCamera, mujoco._specs.MjsFlex, mujoco._specs.MjsHField, mujoco._specs.MjsKey, mujoco._specs.MjsNumeric, mujoco._specs.MjsPair, mujoco._specs.MjsExclude, mujoco._specs.MjsEquality, mujoco._specs.MjsTendon, mujoco._specs.MjsSensor, mujoco._specs.MjsActuator, mujoco._specs.MjsPlugin]):
         """
@@ -158,7 +174,7 @@ class MjData:
     def __setstate__(self, arg0: bytes) -> None:
         ...
     @typing.overload
-    def actuator(self, arg0: typing.SupportsInt) -> ...:
+    def actuator(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def actuator(self, name: str = '') -> ...:
@@ -191,67 +207,67 @@ class MjData:
     def bind_scalar(self, spec: mjsTendon_ = None) -> ...:
         ...
     @typing.overload
-    def body(self, arg0: typing.SupportsInt) -> ...:
+    def body(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def body(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def cam(self, arg0: typing.SupportsInt) -> ...:
+    def cam(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def cam(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def camera(self, arg0: typing.SupportsInt) -> ...:
+    def camera(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def camera(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def geom(self, arg0: typing.SupportsInt) -> ...:
+    def geom(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def geom(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def jnt(self, arg0: typing.SupportsInt) -> ...:
+    def jnt(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def jnt(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def joint(self, arg0: typing.SupportsInt) -> ...:
+    def joint(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def joint(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def light(self, arg0: typing.SupportsInt) -> ...:
+    def light(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def light(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def sensor(self, arg0: typing.SupportsInt) -> ...:
+    def sensor(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def sensor(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def site(self, arg0: typing.SupportsInt) -> ...:
+    def site(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def site(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def ten(self, arg0: typing.SupportsInt) -> ...:
+    def ten(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def ten(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def tendon(self, arg0: typing.SupportsInt) -> ...:
+    def tendon(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def tendon(self, name: str = '') -> ...:
@@ -320,7 +336,7 @@ class MjData:
     def bvh_aabb_dyn(self, arg1: typing.Any) -> None:
         ...
     @property
-    def bvh_active(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def bvh_active(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @bvh_active.setter
     def bvh_active(self, arg1: typing.Any) -> None:
@@ -440,13 +456,25 @@ class MjData:
     def efc_R(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @property
+    def efc_Y(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
+    def efc_Y_colind(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @property
+    def efc_Y_rowadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @property
+    def efc_Y_rownnz(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @property
     def efc_aref(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @property
     def efc_b(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @property
-    def efc_diagApprox(self) -> numpy.typing.NDArray[numpy.float64]:
+    def efc_diagA(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @property
     def efc_force(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -476,22 +504,100 @@ class MjData:
     def efc_vel(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @property
+    def efm_K_colind(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @property
+    def efm_K_rowadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @property
+    def efm_K_rownnz(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @property
+    def efm_K_val(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
+    def efm_L(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
+    def efm_active(self) -> int:
+        ...
+    @efm_active.setter
+    def efm_active(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def efm_aid(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @property
+    def efm_ak(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
+    def efm_as(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
+    def efm_c(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
+    def efm_ca(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
+    def efm_ck(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
+    def efm_con_ind(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @property
+    def efm_con_val(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
+    def efm_diag(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
+    def efm_dofid(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @property
+    def efm_fluid(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
+    def efm_sdiag(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
+    def efm_tid(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @property
+    def efm_tk(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
+    def efm_ts(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
     def energy(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @energy.setter
     def energy(self, arg1: typing.Any) -> None:
         ...
     @property
-    def eq_active(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def eq_active(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @eq_active.setter
     def eq_active(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def flex_hessian_valid(self) -> numpy.typing.NDArray[numpy.bool]:
+        ...
+    @flex_hessian_valid.setter
+    def flex_hessian_valid(self, arg1: typing.Any) -> None:
         ...
     @property
     def flexedge_J(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @flexedge_J.setter
     def flexedge_J(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def flexedge_hessian(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @flexedge_hessian.setter
+    def flexedge_hessian(self, arg1: typing.Any) -> None:
         ...
     @property
     def flexedge_length(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -512,46 +618,34 @@ class MjData:
     def flexelem_aabb(self, arg1: typing.Any) -> None:
         ...
     @property
-    def flexvert_J(self) -> numpy.typing.NDArray[numpy.float64]:
+    def flexelem_krot(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
-    @flexvert_J.setter
-    def flexvert_J(self, arg1: typing.Any) -> None:
+    @flexelem_krot.setter
+    def flexelem_krot(self, arg1: typing.Any) -> None:
         ...
     @property
-    def flexvert_length(self) -> numpy.typing.NDArray[numpy.float64]:
+    def flexvert_conage(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
-    @flexvert_length.setter
-    def flexvert_length(self, arg1: typing.Any) -> None:
+    @flexvert_conage.setter
+    def flexvert_conage(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def flexvert_hessian(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @flexvert_hessian.setter
+    def flexvert_hessian(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def flexvert_lambda(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @flexvert_lambda.setter
+    def flexvert_lambda(self, arg1: typing.Any) -> None:
         ...
     @property
     def flexvert_xpos(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @flexvert_xpos.setter
     def flexvert_xpos(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def flg_energypos(self) -> int:
-        ...
-    @flg_energypos.setter
-    def flg_energypos(self, arg1: typing.SupportsInt) -> None:
-        ...
-    @property
-    def flg_energyvel(self) -> int:
-        ...
-    @flg_energyvel.setter
-    def flg_energyvel(self, arg1: typing.SupportsInt) -> None:
-        ...
-    @property
-    def flg_rnepost(self) -> int:
-        ...
-    @flg_rnepost.setter
-    def flg_rnepost(self, arg1: typing.SupportsInt) -> None:
-        ...
-    @property
-    def flg_subtreevel(self) -> int:
-        ...
-    @flg_subtreevel.setter
-    def flg_subtreevel(self, arg1: typing.SupportsInt) -> None:
         ...
     @property
     def geom_xmat(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -566,28 +660,16 @@ class MjData:
     def geom_xpos(self, arg1: typing.Any) -> None:
         ...
     @property
+    def geom_xquat(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @geom_xquat.setter
+    def geom_xquat(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def history(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @history.setter
     def history(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def iLD(self) -> numpy.typing.NDArray[numpy.float64]:
-        ...
-    @property
-    def iLDiagInv(self) -> numpy.typing.NDArray[numpy.float64]:
-        ...
-    @property
-    def iM(self) -> numpy.typing.NDArray[numpy.float64]:
-        ...
-    @property
-    def iM_colind(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @property
-    def iM_rowadr(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @property
-    def iM_rownnz(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
     @property
     def iacc(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -597,21 +679,6 @@ class MjData:
         ...
     @property
     def iefc_D(self) -> numpy.typing.NDArray[numpy.float64]:
-        ...
-    @property
-    def iefc_J(self) -> numpy.typing.NDArray[numpy.float64]:
-        ...
-    @property
-    def iefc_J_colind(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @property
-    def iefc_J_rowadr(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @property
-    def iefc_J_rownnz(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @property
-    def iefc_J_rowsuper(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
     @property
     def iefc_R(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -698,31 +765,25 @@ class MjData:
     def maxuse_arena(self) -> int:
         ...
     @maxuse_arena.setter
-    def maxuse_arena(self, arg1: typing.SupportsInt) -> None:
+    def maxuse_arena(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def maxuse_con(self) -> int:
         ...
     @maxuse_con.setter
-    def maxuse_con(self, arg1: typing.SupportsInt) -> None:
+    def maxuse_con(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def maxuse_efc(self) -> int:
         ...
     @maxuse_efc.setter
-    def maxuse_efc(self, arg1: typing.SupportsInt) -> None:
+    def maxuse_efc(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def maxuse_stack(self) -> int:
         ...
     @maxuse_stack.setter
-    def maxuse_stack(self, arg1: typing.SupportsInt) -> None:
-        ...
-    @property
-    def maxuse_threadstack(self) -> numpy.typing.NDArray[numpy.uint64]:
-        ...
-    @maxuse_threadstack.setter
-    def maxuse_threadstack(self, arg1: typing.Any) -> None:
+    def maxuse_stack(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def mocap_pos(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -761,103 +822,145 @@ class MjData:
     def nA(self) -> int:
         ...
     @nA.setter
-    def nA(self, arg1: typing.SupportsInt) -> None:
+    def nA(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nJ(self) -> int:
         ...
     @nJ.setter
-    def nJ(self, arg1: typing.SupportsInt) -> None:
+    def nJ(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def nY(self) -> int:
+        ...
+    @nY.setter
+    def nY(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def narena(self) -> int:
         ...
     @narena.setter
-    def narena(self, arg1: typing.SupportsInt) -> None:
+    def narena(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nbody_awake(self) -> int:
         ...
     @nbody_awake.setter
-    def nbody_awake(self, arg1: typing.SupportsInt) -> None:
+    def nbody_awake(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nbuffer(self) -> int:
         ...
     @nbuffer.setter
-    def nbuffer(self, arg1: typing.SupportsInt) -> None:
+    def nbuffer(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def ncon(self) -> int:
         ...
     @ncon.setter
-    def ncon(self, arg1: typing.SupportsInt) -> None:
+    def ncon(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def ne(self) -> int:
         ...
     @ne.setter
-    def ne(self, arg1: typing.SupportsInt) -> None:
+    def ne(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nefc(self) -> int:
         ...
     @nefc.setter
-    def nefc(self, arg1: typing.SupportsInt) -> None:
+    def nefc(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def nefmA(self) -> int:
+        ...
+    @nefmA.setter
+    def nefmA(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def nefmK(self) -> int:
+        ...
+    @nefmK.setter
+    def nefmK(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def nefmL(self) -> int:
+        ...
+    @nefmL.setter
+    def nefmL(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def nefmT(self) -> int:
+        ...
+    @nefmT.setter
+    def nefmT(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def nefmcon(self) -> int:
+        ...
+    @nefmcon.setter
+    def nefmcon(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def nefmdof(self) -> int:
+        ...
+    @nefmdof.setter
+    def nefmdof(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nf(self) -> int:
         ...
     @nf.setter
-    def nf(self, arg1: typing.SupportsInt) -> None:
+    def nf(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nidof(self) -> int:
         ...
     @nidof.setter
-    def nidof(self, arg1: typing.SupportsInt) -> None:
+    def nidof(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nisland(self) -> int:
         ...
     @nisland.setter
-    def nisland(self, arg1: typing.SupportsInt) -> None:
+    def nisland(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nl(self) -> int:
         ...
     @nl.setter
-    def nl(self, arg1: typing.SupportsInt) -> None:
+    def nl(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nparent_awake(self) -> int:
         ...
     @nparent_awake.setter
-    def nparent_awake(self, arg1: typing.SupportsInt) -> None:
+    def nparent_awake(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nplugin(self) -> int:
         ...
     @nplugin.setter
-    def nplugin(self, arg1: typing.SupportsInt) -> None:
+    def nplugin(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def ntree_awake(self) -> int:
         ...
     @ntree_awake.setter
-    def ntree_awake(self, arg1: typing.SupportsInt) -> None:
+    def ntree_awake(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nv_awake(self) -> int:
         ...
     @nv_awake.setter
-    def nv_awake(self, arg1: typing.SupportsInt) -> None:
+    def nv_awake(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def parena(self) -> int:
         ...
     @parena.setter
-    def parena(self, arg1: typing.SupportsInt) -> None:
+    def parena(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def parent_awake_ind(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -869,7 +972,13 @@ class MjData:
     def pbase(self) -> int:
         ...
     @pbase.setter
-    def pbase(self, arg1: typing.SupportsInt) -> None:
+    def pbase(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def plastic(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @plastic.setter
+    def plastic(self, arg1: typing.Any) -> None:
         ...
     @property
     def plugin(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -893,7 +1002,7 @@ class MjData:
     def pstack(self) -> int:
         ...
     @pstack.setter
-    def pstack(self, arg1: typing.SupportsInt) -> None:
+    def pstack(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def qDeriv(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -932,12 +1041,6 @@ class MjData:
     def qLU(self, arg1: typing.Any) -> None:
         ...
     @property
-    def qM(self) -> numpy.typing.NDArray[numpy.float64]:
-        ...
-    @qM.setter
-    def qM(self, arg1: typing.Any) -> None:
-        ...
-    @property
     def qacc(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @qacc.setter
@@ -960,6 +1063,12 @@ class MjData:
         ...
     @qfrc_actuator.setter
     def qfrc_actuator(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def qfrc_adhesion(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @qfrc_adhesion.setter
+    def qfrc_adhesion(self, arg1: typing.Any) -> None:
         ...
     @property
     def qfrc_applied(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -1055,6 +1164,12 @@ class MjData:
     def site_xpos(self, arg1: typing.Any) -> None:
         ...
     @property
+    def site_xquat(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @site_xquat.setter
+    def site_xquat(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def solver(self) -> _MjSolverStatList:
         ...
     @property
@@ -1100,24 +1215,6 @@ class MjData:
     def ten_J(self, arg1: typing.Any) -> None:
         ...
     @property
-    def ten_J_colind(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @ten_J_colind.setter
-    def ten_J_colind(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def ten_J_rowadr(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @ten_J_rowadr.setter
-    def ten_J_rowadr(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def ten_J_rownnz(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @ten_J_rownnz.setter
-    def ten_J_rownnz(self, arg1: typing.Any) -> None:
-        ...
-    @property
     def ten_length(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @ten_length.setter
@@ -1148,13 +1245,13 @@ class MjData:
     def threadpool(self) -> int:
         ...
     @threadpool.setter
-    def threadpool(self, arg1: typing.SupportsInt) -> None:
+    def threadpool(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def time(self) -> float:
         ...
     @time.setter
-    def time(self, arg1: typing.SupportsFloat) -> None:
+    def time(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def timer(self) -> _MjTimerStatList:
@@ -1226,6 +1323,12 @@ class MjData:
     def xipos(self, arg1: typing.Any) -> None:
         ...
     @property
+    def xiquat(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @xiquat.setter
+    def xiquat(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def xmat(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @xmat.setter
@@ -1259,67 +1362,145 @@ class MjLROpt:
     def accel(self) -> float:
         ...
     @accel.setter
-    def accel(self, arg0: typing.SupportsFloat) -> None:
+    def accel(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def interval(self) -> float:
         ...
     @interval.setter
-    def interval(self, arg0: typing.SupportsFloat) -> None:
+    def interval(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def inttotal(self) -> float:
         ...
     @inttotal.setter
-    def inttotal(self, arg0: typing.SupportsFloat) -> None:
+    def inttotal(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def maxforce(self) -> float:
         ...
     @maxforce.setter
-    def maxforce(self, arg0: typing.SupportsFloat) -> None:
+    def maxforce(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def mode(self) -> int:
         ...
     @mode.setter
-    def mode(self, arg0: typing.SupportsInt) -> None:
+    def mode(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def timeconst(self) -> float:
         ...
     @timeconst.setter
-    def timeconst(self, arg0: typing.SupportsFloat) -> None:
+    def timeconst(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def timestep(self) -> float:
         ...
     @timestep.setter
-    def timestep(self, arg0: typing.SupportsFloat) -> None:
+    def timestep(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def tolrange(self) -> float:
         ...
     @tolrange.setter
-    def tolrange(self, arg0: typing.SupportsFloat) -> None:
+    def tolrange(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def useexisting(self) -> int:
         ...
     @useexisting.setter
-    def useexisting(self, arg0: typing.SupportsInt) -> None:
+    def useexisting(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def uselimit(self) -> int:
         ...
     @uselimit.setter
-    def uselimit(self, arg0: typing.SupportsInt) -> None:
+    def uselimit(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+class MjLogConfig:
+    __hash__: typing.ClassVar[None] = None
+    logfile: str
+    logto_console: bool
+    logto_file: bool
+    @staticmethod
+    def get() -> MjLogConfig:
+        ...
+    def __copy__(self) -> MjLogConfig:
+        ...
+    def __deepcopy__(self, arg0: dict) -> MjLogConfig:
+        ...
+    def __eq__(self, arg0: typing.Any) -> bool:
+        ...
+    def __init__(self) -> None:
+        ...
+    def __repr__(self) -> str:
+        ...
+    def set(self) -> None:
+        ...
+    @property
+    def topics(self) -> int:
+        ...
+    @topics.setter
+    def topics(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+class MjLogMessage:
+    __hash__: typing.ClassVar[None] = None
+    subject: str
+    timestamp: bool
+    def __copy__(self) -> MjLogMessage:
+        ...
+    def __deepcopy__(self, arg0: dict) -> MjLogMessage:
+        ...
+    def __eq__(self, arg0: typing.Any) -> bool:
+        ...
+    def __init__(self) -> None:
+        ...
+    def __repr__(self) -> str:
+        ...
+    @property
+    def body(self) -> typing.Any:
+        ...
+    @property
+    def file(self) -> typing.Any:
+        ...
+    @property
+    def func(self) -> typing.Any:
+        ...
+    @property
+    def level(self) -> int:
+        ...
+    @level.setter
+    def level(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def line(self) -> int:
+        ...
+    @line.setter
+    def line(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def topic(self) -> int:
+        ...
+    @topic.setter
+    def topic(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
 class MjModel:
-    _all_fields: typing.ClassVar[tuple] = ('nq', 'nv', 'nu', 'na', 'nbody', 'nbvh', 'nbvhstatic', 'nbvhdynamic', 'noct', 'njnt', 'ntree', 'nM', 'nB', 'nC', 'nD', 'ngeom', 'nsite', 'ncam', 'nlight', 'nflex', 'nflexnode', 'nflexvert', 'nflexedge', 'nflexelem', 'nflexelemdata', 'nflexelemedge', 'nflexshelldata', 'nflexevpair', 'nflextexcoord', 'nJfe', 'nJfv', 'nmesh', 'nmeshvert', 'nmeshnormal', 'nmeshtexcoord', 'nmeshface', 'nmeshgraph', 'nmeshpoly', 'nmeshpolyvert', 'nmeshpolymap', 'nskin', 'nskinvert', 'nskintexvert', 'nskinface', 'nskinbone', 'nskinbonevert', 'nhfield', 'nhfielddata', 'ntex', 'ntexdata', 'nmat', 'npair', 'nexclude', 'neq', 'ntendon', 'nwrap', 'nsensor', 'nnumeric', 'nnumericdata', 'ntext', 'ntextdata', 'ntuple', 'ntupledata', 'nkey', 'nmocap', 'nplugin', 'npluginattr', 'nuser_body', 'nuser_jnt', 'nuser_geom', 'nuser_site', 'nuser_cam', 'nuser_tendon', 'nuser_actuator', 'nuser_sensor', 'nnames', 'npaths', 'nnames_map', 'nJmom', 'ngravcomp', 'nemax', 'njmax', 'nconmax', 'nuserdata', 'nsensordata', 'npluginstate', 'nhistory', 'narena', 'nbuffer', 'qpos0', 'qpos_spring', 'body_parentid', 'body_rootid', 'body_weldid', 'body_mocapid', 'body_jntnum', 'body_jntadr', 'body_dofnum', 'body_dofadr', 'body_treeid', 'body_geomnum', 'body_geomadr', 'body_simple', 'body_sameframe', 'body_pos', 'body_quat', 'body_ipos', 'body_iquat', 'body_mass', 'body_subtreemass', 'body_inertia', 'body_invweight0', 'body_gravcomp', 'body_margin', 'body_user', 'body_plugin', 'body_contype', 'body_conaffinity', 'body_bvhadr', 'body_bvhnum', 'bvh_depth', 'bvh_child', 'bvh_nodeid', 'bvh_aabb', 'oct_depth', 'oct_child', 'oct_aabb', 'oct_coeff', 'jnt_type', 'jnt_qposadr', 'jnt_dofadr', 'jnt_bodyid', 'jnt_group', 'jnt_limited', 'jnt_actfrclimited', 'jnt_actgravcomp', 'jnt_solref', 'jnt_solimp', 'jnt_pos', 'jnt_axis', 'jnt_stiffness', 'jnt_range', 'jnt_actfrcrange', 'jnt_margin', 'jnt_user', 'dof_bodyid', 'dof_jntid', 'dof_parentid', 'dof_treeid', 'dof_Madr', 'dof_simplenum', 'dof_solref', 'dof_solimp', 'dof_frictionloss', 'dof_armature', 'dof_damping', 'dof_invweight0', 'dof_M0', 'dof_length', 'tree_bodyadr', 'tree_bodynum', 'tree_dofadr', 'tree_dofnum', 'tree_sleep_policy', 'geom_type', 'geom_contype', 'geom_conaffinity', 'geom_condim', 'geom_bodyid', 'geom_dataid', 'geom_matid', 'geom_group', 'geom_priority', 'geom_plugin', 'geom_sameframe', 'geom_solmix', 'geom_solref', 'geom_solimp', 'geom_size', 'geom_aabb', 'geom_rbound', 'geom_pos', 'geom_quat', 'geom_friction', 'geom_margin', 'geom_gap', 'geom_fluid', 'geom_user', 'geom_rgba', 'site_type', 'site_bodyid', 'site_matid', 'site_group', 'site_sameframe', 'site_size', 'site_pos', 'site_quat', 'site_user', 'site_rgba', 'cam_mode', 'cam_bodyid', 'cam_targetbodyid', 'cam_pos', 'cam_quat', 'cam_poscom0', 'cam_pos0', 'cam_mat0', 'cam_projection', 'cam_fovy', 'cam_ipd', 'cam_resolution', 'cam_output', 'cam_sensorsize', 'cam_intrinsic', 'cam_user', 'light_mode', 'light_bodyid', 'light_targetbodyid', 'light_type', 'light_texid', 'light_castshadow', 'light_bulbradius', 'light_intensity', 'light_range', 'light_active', 'light_pos', 'light_dir', 'light_poscom0', 'light_pos0', 'light_dir0', 'light_attenuation', 'light_cutoff', 'light_exponent', 'light_ambient', 'light_diffuse', 'light_specular', 'flex_contype', 'flex_conaffinity', 'flex_condim', 'flex_priority', 'flex_solmix', 'flex_solref', 'flex_solimp', 'flex_friction', 'flex_margin', 'flex_gap', 'flex_internal', 'flex_selfcollide', 'flex_activelayers', 'flex_passive', 'flex_dim', 'flex_matid', 'flex_group', 'flex_interp', 'flex_nodeadr', 'flex_nodenum', 'flex_vertadr', 'flex_vertnum', 'flex_edgeadr', 'flex_edgenum', 'flex_elemadr', 'flex_elemnum', 'flex_elemdataadr', 'flex_elemedgeadr', 'flex_shellnum', 'flex_shelldataadr', 'flex_evpairadr', 'flex_evpairnum', 'flex_texcoordadr', 'flex_nodebodyid', 'flex_vertbodyid', 'flex_vertedgeadr', 'flex_vertedgenum', 'flex_vertedge', 'flex_edge', 'flex_edgeflap', 'flex_elem', 'flex_elemtexcoord', 'flex_elemedge', 'flex_elemlayer', 'flex_shell', 'flex_evpair', 'flex_vert', 'flex_vert0', 'flex_vertmetric', 'flex_node', 'flex_node0', 'flexedge_length0', 'flexedge_invweight0', 'flex_radius', 'flex_size', 'flex_stiffness', 'flex_bending', 'flex_damping', 'flex_edgestiffness', 'flex_edgedamping', 'flex_edgeequality', 'flex_rigid', 'flexedge_rigid', 'flex_centered', 'flex_flatskin', 'flex_bvhadr', 'flex_bvhnum', 'flexedge_J_rownnz', 'flexedge_J_rowadr', 'flexedge_J_colind', 'flexvert_J_rownnz', 'flexvert_J_rowadr', 'flexvert_J_colind', 'flex_rgba', 'flex_texcoord', 'mesh_vertadr', 'mesh_vertnum', 'mesh_faceadr', 'mesh_facenum', 'mesh_bvhadr', 'mesh_bvhnum', 'mesh_octadr', 'mesh_octnum', 'mesh_normaladr', 'mesh_normalnum', 'mesh_texcoordadr', 'mesh_texcoordnum', 'mesh_graphadr', 'mesh_vert', 'mesh_normal', 'mesh_texcoord', 'mesh_face', 'mesh_facenormal', 'mesh_facetexcoord', 'mesh_graph', 'mesh_scale', 'mesh_pos', 'mesh_quat', 'mesh_pathadr', 'mesh_polynum', 'mesh_polyadr', 'mesh_polynormal', 'mesh_polyvertadr', 'mesh_polyvertnum', 'mesh_polyvert', 'mesh_polymapadr', 'mesh_polymapnum', 'mesh_polymap', 'skin_matid', 'skin_group', 'skin_rgba', 'skin_inflate', 'skin_vertadr', 'skin_vertnum', 'skin_texcoordadr', 'skin_faceadr', 'skin_facenum', 'skin_boneadr', 'skin_bonenum', 'skin_vert', 'skin_texcoord', 'skin_face', 'skin_bonevertadr', 'skin_bonevertnum', 'skin_bonebindpos', 'skin_bonebindquat', 'skin_bonebodyid', 'skin_bonevertid', 'skin_bonevertweight', 'skin_pathadr', 'hfield_size', 'hfield_nrow', 'hfield_ncol', 'hfield_adr', 'hfield_data', 'hfield_pathadr', 'tex_type', 'tex_colorspace', 'tex_height', 'tex_width', 'tex_nchannel', 'tex_adr', 'tex_data', 'tex_pathadr', 'mat_texid', 'mat_texuniform', 'mat_texrepeat', 'mat_emission', 'mat_specular', 'mat_shininess', 'mat_reflectance', 'mat_metallic', 'mat_roughness', 'mat_rgba', 'pair_dim', 'pair_geom1', 'pair_geom2', 'pair_signature', 'pair_solref', 'pair_solreffriction', 'pair_solimp', 'pair_margin', 'pair_gap', 'pair_friction', 'exclude_signature', 'eq_type', 'eq_obj1id', 'eq_obj2id', 'eq_objtype', 'eq_active0', 'eq_solref', 'eq_solimp', 'eq_data', 'tendon_adr', 'tendon_num', 'tendon_matid', 'tendon_group', 'tendon_treenum', 'tendon_treeid', 'tendon_limited', 'tendon_actfrclimited', 'tendon_width', 'tendon_solref_lim', 'tendon_solimp_lim', 'tendon_solref_fri', 'tendon_solimp_fri', 'tendon_range', 'tendon_actfrcrange', 'tendon_margin', 'tendon_stiffness', 'tendon_damping', 'tendon_armature', 'tendon_frictionloss', 'tendon_lengthspring', 'tendon_length0', 'tendon_invweight0', 'tendon_user', 'tendon_rgba', 'wrap_type', 'wrap_objid', 'wrap_prm', 'actuator_trntype', 'actuator_dyntype', 'actuator_gaintype', 'actuator_biastype', 'actuator_trnid', 'actuator_actadr', 'actuator_actnum', 'actuator_group', 'actuator_history', 'actuator_historyadr', 'actuator_delay', 'actuator_ctrllimited', 'actuator_forcelimited', 'actuator_actlimited', 'actuator_dynprm', 'actuator_gainprm', 'actuator_biasprm', 'actuator_actearly', 'actuator_ctrlrange', 'actuator_forcerange', 'actuator_actrange', 'actuator_gear', 'actuator_cranklength', 'actuator_acc0', 'actuator_length0', 'actuator_lengthrange', 'actuator_user', 'actuator_plugin', 'sensor_type', 'sensor_datatype', 'sensor_needstage', 'sensor_objtype', 'sensor_objid', 'sensor_reftype', 'sensor_refid', 'sensor_intprm', 'sensor_dim', 'sensor_adr', 'sensor_cutoff', 'sensor_noise', 'sensor_history', 'sensor_historyadr', 'sensor_delay', 'sensor_interval', 'sensor_user', 'sensor_plugin', 'plugin', 'plugin_stateadr', 'plugin_statenum', 'plugin_attr', 'plugin_attradr', 'numeric_adr', 'numeric_size', 'numeric_data', 'text_adr', 'text_size', 'text_data', 'tuple_adr', 'tuple_size', 'tuple_objtype', 'tuple_objid', 'tuple_objprm', 'key_time', 'key_qpos', 'key_qvel', 'key_act', 'key_mpos', 'key_mquat', 'key_ctrl', 'name_bodyadr', 'name_jntadr', 'name_geomadr', 'name_siteadr', 'name_camadr', 'name_lightadr', 'name_flexadr', 'name_meshadr', 'name_skinadr', 'name_hfieldadr', 'name_texadr', 'name_matadr', 'name_pairadr', 'name_excludeadr', 'name_eqadr', 'name_tendonadr', 'name_actuatoradr', 'name_sensoradr', 'name_numericadr', 'name_textadr', 'name_tupleadr', 'name_keyadr', 'name_pluginadr', 'names', 'names_map', 'paths', 'B_rownnz', 'B_rowadr', 'B_colind', 'M_rownnz', 'M_rowadr', 'M_colind', 'mapM2M', 'D_rownnz', 'D_rowadr', 'D_diag', 'D_colind', 'mapM2D', 'mapD2M')
-    _size_fields: typing.ClassVar[tuple] = ('nq', 'nv', 'nu', 'na', 'nbody', 'nbvh', 'nbvhstatic', 'nbvhdynamic', 'noct', 'njnt', 'ntree', 'nM', 'nB', 'nC', 'nD', 'ngeom', 'nsite', 'ncam', 'nlight', 'nflex', 'nflexnode', 'nflexvert', 'nflexedge', 'nflexelem', 'nflexelemdata', 'nflexelemedge', 'nflexshelldata', 'nflexevpair', 'nflextexcoord', 'nJfe', 'nJfv', 'nmesh', 'nmeshvert', 'nmeshnormal', 'nmeshtexcoord', 'nmeshface', 'nmeshgraph', 'nmeshpoly', 'nmeshpolyvert', 'nmeshpolymap', 'nskin', 'nskinvert', 'nskintexvert', 'nskinface', 'nskinbone', 'nskinbonevert', 'nhfield', 'nhfielddata', 'ntex', 'ntexdata', 'nmat', 'npair', 'nexclude', 'neq', 'ntendon', 'nwrap', 'nsensor', 'nnumeric', 'nnumericdata', 'ntext', 'ntextdata', 'ntuple', 'ntupledata', 'nkey', 'nmocap', 'nplugin', 'npluginattr', 'nuser_body', 'nuser_jnt', 'nuser_geom', 'nuser_site', 'nuser_cam', 'nuser_tendon', 'nuser_actuator', 'nuser_sensor', 'nnames', 'npaths', 'nnames_map', 'nJmom', 'ngravcomp', 'nemax', 'njmax', 'nconmax', 'nuserdata', 'nsensordata', 'npluginstate', 'nhistory', 'narena', 'nbuffer')
+    _all_fields: typing.ClassVar[tuple] = ('nq', 'nv', 'nu', 'nactuator', 'nout', 'na', 'nbody', 'nbvh', 'nbvhstatic', 'nbvhdynamic', 'noct', 'njnt', 'ntree', 'nM', 'nB', 'nC', 'nD', 'ngeom', 'nsite', 'ncam', 'nlight', 'nflex', 'nflexnode', 'nflexvert', 'nflexedge', 'nflexelem', 'nflexelemdata', 'nflexstiffness', 'nflexbending', 'nefm0dof', 'nefm0L', 'nefmCvert', 'nflexelemedge', 'nflexshelldata', 'nflextexcoord', 'nJfe', 'nmesh', 'nmeshvert', 'nmeshnormal', 'nmeshtexcoord', 'nmeshface', 'nmeshgraph', 'nmeshpoly', 'nmeshpolyvert', 'nmeshpolymap', 'nskin', 'nskinvert', 'nskintexvert', 'nskinface', 'nskinbone', 'nskinbonevert', 'nhfield', 'nhfielddata', 'ntex', 'ntexdata', 'nmat', 'npair', 'nexclude', 'neq', 'ntendon', 'nJten', 'nwrap', 'nsensor', 'nnumeric', 'nnumericdata', 'ntext', 'ntextdata', 'ntuple', 'ntupledata', 'nkey', 'nmocap', 'nplugin', 'npluginattr', 'nuser_body', 'nuser_jnt', 'nuser_geom', 'nuser_site', 'nuser_cam', 'nuser_tendon', 'nuser_actuator', 'nuser_sensor', 'nnames', 'npaths', 'nplastic', 'nnames_map', 'nJmom', 'ngravcomp', 'nemax', 'njmax', 'nconmax', 'npolygonmax', 'nmeshdegmax', 'nuserdata', 'nsensordata', 'npluginstate', 'nhistory', 'narena', 'nbuffer', 'qpos0', 'qpos_spring', 'body_parentid', 'body_rootid', 'body_weldid', 'body_mocapid', 'body_jntnum', 'body_jntadr', 'body_dofnum', 'body_dofadr', 'body_treeid', 'body_geomnum', 'body_geomadr', 'body_simple', 'body_sameframe', 'body_pos', 'body_quat', 'body_ipos', 'body_iquat', 'body_mass', 'body_subtreemass', 'body_inertia', 'body_invweight0', 'body_gravcomp', 'body_margin', 'body_user', 'body_plugin', 'body_contype', 'body_conaffinity', 'body_bvhadr', 'body_bvhnum', 'bvh_depth', 'bvh_child', 'bvh_nodeid', 'bvh_aabb', 'oct_depth', 'oct_child', 'oct_aabb', 'oct_coeff', 'jnt_type', 'jnt_qposadr', 'jnt_dofadr', 'jnt_bodyid', 'jnt_actuatorid', 'jnt_group', 'jnt_plasticadr', 'jnt_limited', 'jnt_actfrclimited', 'jnt_actgravcomp', 'jnt_solref', 'jnt_solimp', 'jnt_pos', 'jnt_axis', 'jnt_stiffness', 'jnt_stiffnesspoly', 'jnt_springyield', 'jnt_range', 'jnt_actfrcrange', 'jnt_margin', 'jnt_user', 'dof_bodyid', 'dof_jntid', 'dof_parentid', 'dof_treeid', 'dof_Madr', 'dof_simplenum', 'dof_solref', 'dof_solimp', 'dof_frictionloss', 'dof_armature', 'dof_damping', 'dof_dampingpoly', 'dof_invweight0', 'dof_M0', 'dof_length', 'tree_bodyadr', 'tree_bodynum', 'tree_dofadr', 'tree_dofnum', 'tree_sleep_policy', 'geom_type', 'geom_contype', 'geom_conaffinity', 'geom_condim', 'geom_bodyid', 'geom_dataid', 'geom_matid', 'geom_group', 'geom_priority', 'geom_plugin', 'geom_sameframe', 'geom_castshadow', 'geom_solmix', 'geom_solref', 'geom_solimp', 'geom_size', 'geom_aabb', 'geom_rbound', 'geom_pos', 'geom_quat', 'geom_friction', 'geom_margin', 'geom_gap', 'geom_surfacevel', 'geom_adhesion', 'geom_fluid', 'geom_user', 'geom_rgba', 'site_type', 'site_bodyid', 'site_dataid', 'site_matid', 'site_group', 'site_sameframe', 'site_size', 'site_pos', 'site_quat', 'site_user', 'site_rgba', 'cam_mode', 'cam_bodyid', 'cam_targetbodyid', 'cam_pos', 'cam_quat', 'cam_poscom0', 'cam_pos0', 'cam_mat0', 'cam_projection', 'cam_fovy', 'cam_ipd', 'cam_resolution', 'cam_output', 'cam_sensorsize', 'cam_intrinsic', 'cam_user', 'light_mode', 'light_bodyid', 'light_targetbodyid', 'light_type', 'light_texid', 'light_castshadow', 'light_bulbradius', 'light_intensity', 'light_range', 'light_active', 'light_pos', 'light_dir', 'light_poscom0', 'light_pos0', 'light_dir0', 'light_attenuation', 'light_cutoff', 'light_softness', 'light_exponent', 'light_ambient', 'light_diffuse', 'light_specular', 'flex_contype', 'flex_conaffinity', 'flex_condim', 'flex_priority', 'flex_solmix', 'flex_solref', 'flex_solimp', 'flex_friction', 'flex_margin', 'flex_gap', 'flex_selfcollide', 'flex_activelayers', 'flex_passive', 'flex_dim', 'flex_matid', 'flex_group', 'flex_interp', 'flex_cellnum', 'flex_nodeadr', 'flex_nodenum', 'flex_vertadr', 'flex_vertnum', 'flex_edgeadr', 'flex_edgenum', 'flex_elemadr', 'flex_elemnum', 'flex_elemdataadr', 'flex_stiffnessadr', 'flex_elemedgeadr', 'flex_bendingadr', 'flex_plasticadr', 'flex_plasticmode', 'flex_shellnum', 'flex_shelldataadr', 'flex_texcoordadr', 'flex_nodebodyid', 'flex_vertbodyid', 'flex_vertcell', 'flex_edge', 'flex_edgeflap', 'flex_elem', 'flex_elemtexcoord', 'flex_elemedge', 'flex_elemlayer', 'flex_shell', 'flex_vert', 'flex_vert0', 'flex_node', 'flex_node0', 'flexedge_length0', 'flexedge_invweight0', 'flex_radius', 'flex_size', 'flex_stiffness', 'flex_bending', 'efm0_dofid', 'efm0_L_rownnz', 'efm0_L_rowadr', 'efm0_L_colind', 'efm0_L', 'efmC_perm', 'flex_damping', 'flex_yield', 'flex_edgestiffness', 'flex_edgedamping', 'flex_edgeequality', 'flex_rigid', 'flexedge_rigid', 'flex_centered', 'flex_flatskin', 'flex_bvhadr', 'flex_bvhnum', 'flexedge_J_rownnz', 'flexedge_J_rowadr', 'flexedge_J_colind', 'flex_rgba', 'flex_texcoord', 'mesh_vertadr', 'mesh_vertnum', 'mesh_faceadr', 'mesh_facenum', 'mesh_bvhadr', 'mesh_bvhnum', 'mesh_octadr', 'mesh_octnum', 'mesh_normaladr', 'mesh_normalnum', 'mesh_texcoordadr', 'mesh_texcoordnum', 'mesh_graphadr', 'mesh_extrema', 'mesh_vert', 'mesh_normal', 'mesh_texcoord', 'mesh_face', 'mesh_facenormal', 'mesh_facetexcoord', 'mesh_graph', 'mesh_scale', 'mesh_pos', 'mesh_quat', 'mesh_pathadr', 'mesh_polynum', 'mesh_polyadr', 'mesh_polynormal', 'mesh_polyvertadr', 'mesh_polyvertnum', 'mesh_polyvert', 'mesh_polymapadr', 'mesh_polymapnum', 'mesh_polymap', 'skin_matid', 'skin_group', 'skin_rgba', 'skin_inflate', 'skin_vertadr', 'skin_vertnum', 'skin_texcoordadr', 'skin_faceadr', 'skin_facenum', 'skin_boneadr', 'skin_bonenum', 'skin_vert', 'skin_texcoord', 'skin_face', 'skin_bonevertadr', 'skin_bonevertnum', 'skin_bonebindpos', 'skin_bonebindquat', 'skin_bonebodyid', 'skin_bonevertid', 'skin_bonevertweight', 'skin_pathadr', 'hfield_size', 'hfield_nrow', 'hfield_ncol', 'hfield_adr', 'hfield_data', 'hfield_pathadr', 'tex_type', 'tex_colorspace', 'tex_height', 'tex_width', 'tex_nchannel', 'tex_adr', 'tex_data', 'tex_pathadr', 'tex_contenttypeadr', 'mat_texid', 'mat_texuniform', 'mat_texrepeat', 'mat_emission', 'mat_specular', 'mat_shininess', 'mat_reflectance', 'mat_metallic', 'mat_roughness', 'mat_rgba', 'pair_dim', 'pair_geom1', 'pair_geom2', 'pair_signature', 'pair_solref', 'pair_solreffriction', 'pair_solimp', 'pair_margin', 'pair_gap', 'pair_adhesion', 'pair_friction', 'exclude_signature', 'eq_type', 'eq_obj1id', 'eq_obj2id', 'eq_objtype', 'eq_active0', 'eq_solref', 'eq_solimp', 'eq_data', 'tendon_type', 'tendon_adr', 'tendon_num', 'tendon_matid', 'tendon_actuatorid', 'tendon_group', 'tendon_plasticadr', 'tendon_treenum', 'tendon_treeid', 'ten_J_rownnz', 'ten_J_rowadr', 'ten_J_colind', 'tendon_limited', 'tendon_actfrclimited', 'tendon_width', 'tendon_solref_lim', 'tendon_solimp_lim', 'tendon_solref_fri', 'tendon_solimp_fri', 'tendon_range', 'tendon_actfrcrange', 'tendon_margin', 'tendon_stiffness', 'tendon_stiffnesspoly', 'tendon_damping', 'tendon_dampingpoly', 'tendon_armature', 'tendon_frictionloss', 'tendon_lengthspring', 'tendon_springyield', 'tendon_length0', 'tendon_invweight0', 'tendon_user', 'tendon_rgba', 'wrap_type', 'wrap_objid', 'wrap_prm', 'actuator_trntype', 'actuator_dyntype', 'actuator_gaintype', 'actuator_biastype', 'actuator_ctrladr', 'actuator_ctrlnum', 'actuator_ctrlspec', 'actuator_outadr', 'actuator_outnum', 'actuator_actadr', 'actuator_actnum', 'actuator_trnid', 'actuator_cranklength', 'actuator_dynprm', 'actuator_gainprm', 'actuator_biasprm', 'actuator_actlimited', 'actuator_actrange', 'actuator_actearly', 'actuator_history', 'actuator_historyadr', 'actuator_delay', 'actuator_damping', 'actuator_dampingpoly', 'actuator_armature', 'actuator_group', 'actuator_user', 'actuator_plugin', 'actuator_forcelimited', 'actuator_forcerange', 'actuator_ctrllimited', 'actuator_ctrlrange', 'actuator_gear', 'actuator_acc0', 'actuator_length0', 'actuator_lengthrange', 'sensor_type', 'sensor_datatype', 'sensor_needstage', 'sensor_objtype', 'sensor_objid', 'sensor_reftype', 'sensor_refid', 'sensor_intprm', 'sensor_dim', 'sensor_adr', 'sensor_cutoff', 'sensor_noise', 'sensor_history', 'sensor_historyadr', 'sensor_delay', 'sensor_interval', 'sensor_user', 'sensor_plugin', 'plugin', 'plugin_stateadr', 'plugin_statenum', 'plugin_attr', 'plugin_attradr', 'numeric_adr', 'numeric_size', 'numeric_data', 'text_adr', 'text_size', 'text_data', 'tuple_adr', 'tuple_size', 'tuple_objtype', 'tuple_objid', 'tuple_objprm', 'key_time', 'key_qpos', 'key_qvel', 'key_act', 'key_mpos', 'key_mquat', 'key_ctrl', 'key_plastic', 'name_bodyadr', 'name_jntadr', 'name_geomadr', 'name_siteadr', 'name_camadr', 'name_lightadr', 'name_flexadr', 'name_meshadr', 'name_skinadr', 'name_hfieldadr', 'name_texadr', 'name_matadr', 'name_pairadr', 'name_excludeadr', 'name_eqadr', 'name_tendonadr', 'name_actuatoradr', 'name_sensoradr', 'name_numericadr', 'name_textadr', 'name_tupleadr', 'name_keyadr', 'name_pluginadr', 'names', 'names_map', 'paths', 'B_rownnz', 'B_rowadr', 'B_colind', 'M_rownnz', 'M_rowadr', 'M_colind', 'mapM2M', 'D_rownnz', 'D_rowadr', 'D_diag', 'D_colind', 'mapM2D', 'mapD2M')
+    _setconst_fields: typing.ClassVar[dict] = {'qpos0': (0, 1, 1, 1), 'qpos_spring': (0, 0, 0, 1), 'body_parentid': (1, 1, 1, 1), 'body_rootid': (0, 1, 1, 1), 'body_weldid': (1, 1, 1, 1), 'body_mocapid': (0, 1, 1, 1), 'body_jntnum': (0, 1, 1, 1), 'body_jntadr': (0, 1, 1, 1), 'body_dofnum': (1, 1, 1, 1), 'body_dofadr': (1, 1, 1, 1), 'body_treeid': (2, 1, 1, 1), 'body_geomnum': (1, 1, 1, 1), 'body_geomadr': (1, 1, 1, 1), 'body_simple': (1, 1, 1, 1), 'body_sameframe': (2, 1, 1, 1), 'body_pos': (0, 1, 1, 1), 'body_quat': (0, 1, 1, 1), 'body_ipos': (1, 1, 1, 1), 'body_iquat': (1, 1, 1, 1), 'body_mass': (1, 1, 1, 1), 'body_subtreemass': (2, 1, 1, 1), 'body_inertia': (0, 1, 1, 1), 'body_invweight0': (0, 0, 2, 0), 'body_gravcomp': (1, 0, 0, 0), 'body_margin': (2, 0, 0, 0), 'body_contype': (2, 0, 0, 0), 'body_conaffinity': (2, 0, 0, 0), 'body_bvhadr': (1, 0, 0, 0), 'body_bvhnum': (1, 0, 0, 0), 'bvh_child': (1, 1, 1, 0), 'bvh_nodeid': (1, 1, 1, 0), 'bvh_aabb': (2, 0, 0, 0), 'jnt_type': (0, 1, 1, 1), 'jnt_qposadr': (0, 1, 1, 1), 'jnt_dofadr': (1, 1, 1, 1), 'jnt_bodyid': (1, 1, 1, 0), 'jnt_actuatorid': (2, 0, 1, 0), 'jnt_pos': (0, 1, 1, 1), 'jnt_axis': (0, 1, 1, 1), 'dof_bodyid': (0, 1, 1, 1), 'dof_jntid': (0, 1, 1, 0), 'dof_parentid': (1, 1, 1, 1), 'dof_treeid': (1, 0, 0, 0), 'dof_simplenum': (0, 0, 1, 0), 'dof_armature': (0, 0, 1, 0), 'dof_invweight0': (0, 0, 2, 0), 'dof_M0': (0, 0, 2, 1), 'dof_length': (0, 2, 0, 0), 'tree_bodyadr': (2, 0, 0, 0), 'tree_bodynum': (2, 0, 0, 0), 'tree_dofadr': (2, 0, 0, 0), 'tree_dofnum': (2, 0, 0, 0), 'tree_sleep_policy': (3, 0, 0, 0), 'geom_type': (1, 0, 0, 0), 'geom_contype': (1, 0, 0, 0), 'geom_conaffinity': (1, 0, 0, 0), 'geom_bodyid': (1, 1, 1, 1), 'geom_dataid': (1, 0, 0, 0), 'geom_sameframe': (2, 1, 1, 1), 'geom_size': (3, 1, 1, 1), 'geom_aabb': (3, 0, 0, 0), 'geom_rbound': (2, 1, 0, 0), 'geom_pos': (1, 1, 1, 1), 'geom_quat': (1, 1, 1, 1), 'geom_margin': (1, 0, 0, 0), 'geom_gap': (1, 0, 0, 0), 'geom_surfacevel': (1, 0, 0, 0), 'geom_adhesion': (1, 0, 0, 0), 'geom_fluid': (3, 0, 0, 0), 'site_bodyid': (1, 1, 1, 1), 'site_sameframe': (2, 1, 1, 1), 'site_pos': (1, 1, 1, 1), 'site_quat': (1, 1, 1, 1), 'cam_bodyid': (0, 1, 0, 0), 'cam_targetbodyid': (0, 1, 0, 0), 'cam_pos': (0, 1, 0, 0), 'cam_quat': (0, 1, 0, 0), 'cam_poscom0': (0, 2, 0, 0), 'cam_pos0': (0, 2, 0, 0), 'cam_mat0': (0, 2, 0, 0), 'light_bodyid': (0, 1, 0, 0), 'light_targetbodyid': (0, 1, 0, 0), 'light_pos': (0, 1, 0, 0), 'light_dir': (0, 1, 0, 0), 'light_poscom0': (0, 2, 0, 0), 'light_pos0': (0, 2, 0, 0), 'light_dir0': (0, 2, 0, 0), 'flex_passive': (1, 0, 0, 1), 'flex_dim': (1, 1, 1, 1), 'flex_interp': (1, 1, 1, 1), 'flex_cellnum': (1, 1, 1, 1), 'flex_nodeadr': (1, 1, 1, 0), 'flex_nodenum': (1, 1, 1, 0), 'flex_vertadr': (1, 1, 1, 1), 'flex_vertnum': (1, 1, 1, 1), 'flex_edgeadr': (1, 1, 1, 1), 'flex_edgenum': (1, 1, 1, 1), 'flex_elemadr': (0, 1, 1, 0), 'flex_elemnum': (0, 1, 1, 1), 'flex_elemdataadr': (0, 1, 1, 1), 'flex_stiffnessadr': (1, 0, 0, 1), 'flex_bendingadr': (1, 1, 1, 1), 'flex_nodebodyid': (1, 1, 1, 1), 'flex_vertbodyid': (1, 1, 1, 1), 'flex_vertcell': (0, 1, 1, 0), 'flex_edge': (1, 1, 1, 1), 'flex_edgeflap': (0, 0, 0, 1), 'flex_elem': (0, 1, 1, 1), 'flex_vert': (0, 1, 1, 0), 'flex_vert0': (0, 1, 1, 0), 'flex_node': (0, 1, 1, 0), 'flexedge_length0': (0, 2, 0, 0), 'flexedge_invweight0': (0, 0, 2, 0), 'flex_radius': (0, 1, 1, 0), 'flex_stiffness': (1, 0, 0, 1), 'flex_bending': (1, 1, 1, 1), 'efm0_dofid': (0, 0, 0, 2), 'efm0_L_rownnz': (0, 0, 0, 2), 'efm0_L_rowadr': (0, 0, 0, 2), 'efm0_L_colind': (0, 0, 0, 2), 'efm0_L': (0, 0, 0, 2), 'efmC_perm': (0, 0, 0, 2), 'flex_damping': (1, 1, 1, 1), 'flex_edgestiffness': (1, 1, 1, 0), 'flex_edgedamping': (1, 1, 1, 0), 'flex_edgeequality': (1, 1, 1, 1), 'flex_rigid': (1, 0, 0, 1), 'flexedge_rigid': (0, 0, 1, 0), 'flex_centered': (0, 1, 1, 0), 'flex_bvhadr': (0, 1, 1, 0), 'flex_bvhnum': (0, 1, 1, 0), 'flexedge_J_rownnz': (2, 1, 1, 0), 'flexedge_J_rowadr': (2, 1, 1, 0), 'flexedge_J_colind': (2, 0, 1, 0), 'mesh_polyvertnum': (1, 0, 0, 0), 'mesh_polymapnum': (1, 0, 0, 0), 'hfield_size': (1, 0, 0, 0), 'pair_adhesion': (1, 0, 0, 0), 'eq_type': (0, 1, 0, 0), 'eq_obj1id': (0, 1, 0, 0), 'eq_obj2id': (0, 1, 0, 0), 'eq_objtype': (0, 1, 0, 0), 'eq_data': (0, 3, 0, 0), 'tendon_type': (1, 1, 1, 1), 'tendon_adr': (1, 1, 1, 1), 'tendon_num': (1, 1, 1, 1), 'tendon_actuatorid': (2, 0, 1, 0), 'tendon_treenum': (2, 0, 0, 0), 'tendon_treeid': (2, 0, 0, 0), 'ten_J_rownnz': (2, 1, 1, 1), 'ten_J_rowadr': (2, 1, 1, 1), 'ten_J_colind': (2, 1, 1, 1), 'tendon_stiffness': (1, 0, 0, 0), 'tendon_stiffnesspoly': (1, 0, 0, 0), 'tendon_damping': (1, 0, 0, 0), 'tendon_dampingpoly': (1, 0, 0, 0), 'tendon_armature': (0, 0, 1, 0), 'tendon_length0': (0, 2, 0, 0), 'tendon_invweight0': (0, 0, 2, 0), 'wrap_type': (1, 1, 1, 1), 'wrap_objid': (1, 1, 1, 1), 'wrap_prm': (0, 1, 1, 1), 'actuator_trntype': (1, 1, 1, 1), 'actuator_outadr': (0, 1, 1, 1), 'actuator_trnid': (1, 1, 1, 1), 'actuator_cranklength': (0, 1, 1, 1), 'actuator_damping': (1, 0, 0, 0), 'actuator_dampingpoly': (1, 0, 0, 0), 'actuator_armature': (1, 0, 1, 0), 'actuator_gear': (0, 1, 1, 1), 'actuator_acc0': (0, 0, 2, 0), 'actuator_length0': (0, 2, 0, 0), 'M_rownnz': (0, 0, 1, 0), 'M_rowadr': (0, 0, 1, 0), 'M_colind': (0, 0, 1, 0)}
+    _setconst_groups: typing.ClassVar[tuple] = ('fixed', 'kin0', 'inert0', 'spring')
+    _setconst_inputs: typing.ClassVar[tuple] = ('qpos0', 'qpos_spring', 'body_parentid', 'body_rootid', 'body_weldid', 'body_mocapid', 'body_jntnum', 'body_jntadr', 'body_dofnum', 'body_dofadr', 'body_geomnum', 'body_geomadr', 'body_simple', 'body_pos', 'body_quat', 'body_ipos', 'body_iquat', 'body_mass', 'body_inertia', 'body_gravcomp', 'body_bvhadr', 'body_bvhnum', 'bvh_child', 'bvh_nodeid', 'jnt_type', 'jnt_qposadr', 'jnt_dofadr', 'jnt_bodyid', 'jnt_pos', 'jnt_axis', 'dof_bodyid', 'dof_jntid', 'dof_parentid', 'dof_treeid', 'dof_simplenum', 'dof_armature', 'tree_sleep_policy', 'geom_type', 'geom_contype', 'geom_conaffinity', 'geom_bodyid', 'geom_dataid', 'geom_size', 'geom_aabb', 'geom_pos', 'geom_quat', 'geom_margin', 'geom_gap', 'geom_surfacevel', 'geom_adhesion', 'geom_fluid', 'site_bodyid', 'site_pos', 'site_quat', 'cam_bodyid', 'cam_targetbodyid', 'cam_pos', 'cam_quat', 'light_bodyid', 'light_targetbodyid', 'light_pos', 'light_dir', 'flex_passive', 'flex_dim', 'flex_interp', 'flex_cellnum', 'flex_nodeadr', 'flex_nodenum', 'flex_vertadr', 'flex_vertnum', 'flex_edgeadr', 'flex_edgenum', 'flex_elemadr', 'flex_elemnum', 'flex_elemdataadr', 'flex_stiffnessadr', 'flex_bendingadr', 'flex_nodebodyid', 'flex_vertbodyid', 'flex_vertcell', 'flex_edge', 'flex_edgeflap', 'flex_elem', 'flex_vert', 'flex_vert0', 'flex_node', 'flex_radius', 'flex_stiffness', 'flex_bending', 'flex_damping', 'flex_edgestiffness', 'flex_edgedamping', 'flex_edgeequality', 'flex_rigid', 'flexedge_rigid', 'flex_centered', 'flex_bvhadr', 'flex_bvhnum', 'mesh_polyvertnum', 'mesh_polymapnum', 'hfield_size', 'pair_adhesion', 'eq_type', 'eq_obj1id', 'eq_obj2id', 'eq_objtype', 'eq_data', 'tendon_type', 'tendon_adr', 'tendon_num', 'tendon_stiffness', 'tendon_stiffnesspoly', 'tendon_damping', 'tendon_dampingpoly', 'tendon_armature', 'wrap_type', 'wrap_objid', 'wrap_prm', 'actuator_trntype', 'actuator_outadr', 'actuator_trnid', 'actuator_cranklength', 'actuator_damping', 'actuator_dampingpoly', 'actuator_armature', 'actuator_gear', 'M_rownnz', 'M_rowadr', 'M_colind')
+    _setconst_outputs: typing.ClassVar[tuple] = ('body_treeid', 'body_sameframe', 'body_subtreemass', 'body_invweight0', 'body_margin', 'body_contype', 'body_conaffinity', 'bvh_aabb', 'jnt_actuatorid', 'dof_invweight0', 'dof_M0', 'dof_length', 'tree_bodyadr', 'tree_bodynum', 'tree_dofadr', 'tree_dofnum', 'tree_sleep_policy', 'geom_sameframe', 'geom_size', 'geom_aabb', 'geom_rbound', 'geom_fluid', 'site_sameframe', 'cam_poscom0', 'cam_pos0', 'cam_mat0', 'light_poscom0', 'light_pos0', 'light_dir0', 'flexedge_length0', 'flexedge_invweight0', 'efm0_dofid', 'efm0_L_rownnz', 'efm0_L_rowadr', 'efm0_L_colind', 'efm0_L', 'efmC_perm', 'flexedge_J_rownnz', 'flexedge_J_rowadr', 'flexedge_J_colind', 'eq_data', 'tendon_actuatorid', 'tendon_treenum', 'tendon_treeid', 'ten_J_rownnz', 'ten_J_rowadr', 'ten_J_colind', 'tendon_length0', 'tendon_invweight0', 'actuator_acc0', 'actuator_length0')
+    _setconst_scalars: typing.ClassVar[tuple] = ('ngravcomp', 'npolygonmax', 'nmeshdegmax', 'flg_gravcomp', 'flg_surfacevel', 'flg_adhesion')
+    _size_fields: typing.ClassVar[tuple] = ('nq', 'nv', 'nu', 'nactuator', 'nout', 'na', 'nbody', 'nbvh', 'nbvhstatic', 'nbvhdynamic', 'noct', 'njnt', 'ntree', 'nM', 'nB', 'nC', 'nD', 'ngeom', 'nsite', 'ncam', 'nlight', 'nflex', 'nflexnode', 'nflexvert', 'nflexedge', 'nflexelem', 'nflexelemdata', 'nflexstiffness', 'nflexbending', 'nefm0dof', 'nefm0L', 'nefmCvert', 'nflexelemedge', 'nflexshelldata', 'nflextexcoord', 'nJfe', 'nmesh', 'nmeshvert', 'nmeshnormal', 'nmeshtexcoord', 'nmeshface', 'nmeshgraph', 'nmeshpoly', 'nmeshpolyvert', 'nmeshpolymap', 'nskin', 'nskinvert', 'nskintexvert', 'nskinface', 'nskinbone', 'nskinbonevert', 'nhfield', 'nhfielddata', 'ntex', 'ntexdata', 'nmat', 'npair', 'nexclude', 'neq', 'ntendon', 'nJten', 'nwrap', 'nsensor', 'nnumeric', 'nnumericdata', 'ntext', 'ntextdata', 'ntuple', 'ntupledata', 'nkey', 'nmocap', 'nplugin', 'npluginattr', 'nuser_body', 'nuser_jnt', 'nuser_geom', 'nuser_site', 'nuser_cam', 'nuser_tendon', 'nuser_actuator', 'nuser_sensor', 'nnames', 'npaths', 'nplastic', 'nnames_map', 'nJmom', 'ngravcomp', 'nemax', 'njmax', 'nconmax', 'npolygonmax', 'nmeshdegmax', 'nuserdata', 'nsensordata', 'npluginstate', 'nhistory', 'narena', 'nbuffer')
+    flg_adhesion: bool
+    flg_gravcomp: bool
+    flg_surfacevel: bool
+    opt: MjOption
+    stat: ...
+    vis: MjVisual
     @staticmethod
-    def _from_model_ptr(arg0: typing.SupportsInt) -> MjModel:
+    def _from_model_ptr(arg0: typing.SupportsInt | typing.SupportsIndex) -> MjModel:
         ...
     @staticmethod
     def bind(model: MjModel, specs: typing.Union[typing.Sequence[typing.Union[mujoco._specs.MjsBody, mujoco._specs.MjsFrame, mujoco._specs.MjsGeom, mujoco._specs.MjsJoint, mujoco._specs.MjsLight, mujoco._specs.MjsMaterial, mujoco._specs.MjsSite, mujoco._specs.MjsMesh, mujoco._specs.MjsSkin, mujoco._specs.MjsTexture, mujoco._specs.MjsText, mujoco._specs.MjsTuple, mujoco._specs.MjsCamera, mujoco._specs.MjsFlex, mujoco._specs.MjsHField, mujoco._specs.MjsKey, mujoco._specs.MjsNumeric, mujoco._specs.MjsPair, mujoco._specs.MjsExclude, mujoco._specs.MjsEquality, mujoco._specs.MjsTendon, mujoco._specs.MjsSensor, mujoco._specs.MjsActuator, mujoco._specs.MjsPlugin]], mujoco._specs.MjsBody, mujoco._specs.MjsFrame, mujoco._specs.MjsGeom, mujoco._specs.MjsJoint, mujoco._specs.MjsLight, mujoco._specs.MjsMaterial, mujoco._specs.MjsSite, mujoco._specs.MjsMesh, mujoco._specs.MjsSkin, mujoco._specs.MjsTexture, mujoco._specs.MjsText, mujoco._specs.MjsTuple, mujoco._specs.MjsCamera, mujoco._specs.MjsFlex, mujoco._specs.MjsHField, mujoco._specs.MjsKey, mujoco._specs.MjsNumeric, mujoco._specs.MjsPair, mujoco._specs.MjsExclude, mujoco._specs.MjsEquality, mujoco._specs.MjsTendon, mujoco._specs.MjsSensor, mujoco._specs.MjsActuator, mujoco._specs.MjsPlugin]):
@@ -1335,7 +1516,7 @@ class MjModel:
 
         """
     @staticmethod
-    def from_binary_path(filename: str, assets: collections.abc.Mapping[str, bytes] | None = None) -> MjModel:
+    def from_binary_path(filename: str, assets: collections.abc.Mapping[str, bytes] | None = None, vfs: ... = None) -> MjModel:
         """
         Loads an MjModel from an MJB file and an optional assets dictionary.
 
@@ -1343,17 +1524,14 @@ class MjModel:
         This is useful for example when the MJB is not available as a file on disk.
         """
     @staticmethod
-    def from_xml_path(filename: str, assets: collections.abc.Mapping[str, bytes] | None = None) -> MjModel:
+    def from_xml_path(filename: str, assets: collections.abc.Mapping[str, bytes] | None = None, vfs: ... = None) -> MjModel:
         """
-        Loads an MjModel from an XML file and an optional assets dictionary.
-
-        The filename for the XML can also refer to a key in the assets dictionary.
-        This is useful for example when the XML is not available as a file on disk.
+        Loads an MjModel from an XML file and optional assets dict or VFS.
         """
     @staticmethod
-    def from_xml_string(xml: str, assets: collections.abc.Mapping[str, bytes] | None = None) -> MjModel:
+    def from_xml_string(xml: str, assets: collections.abc.Mapping[str, bytes] | None = None, vfs: ... = None) -> MjModel:
         """
-        Loads an MjModel from an XML string and an optional assets dictionary.
+        Loads an MjModel from an XML string and optional assets dict or VFS.
         """
     def __copy__(self) -> MjModel:
         ...
@@ -1364,7 +1542,7 @@ class MjModel:
     def __setstate__(self, arg0: bytes) -> None:
         ...
     @typing.overload
-    def actuator(self, arg0: typing.SupportsInt) -> ...:
+    def actuator(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def actuator(self, name: str = '') -> ...:
@@ -1430,151 +1608,151 @@ class MjModel:
     def bind_scalar(self, spec: mjsKey_ = None) -> ...:
         ...
     @typing.overload
-    def body(self, arg0: typing.SupportsInt) -> ...:
+    def body(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def body(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def cam(self, arg0: typing.SupportsInt) -> ...:
+    def cam(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def cam(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def camera(self, arg0: typing.SupportsInt) -> ...:
+    def camera(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def camera(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def eq(self, arg0: typing.SupportsInt) -> ...:
+    def eq(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def eq(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def equality(self, arg0: typing.SupportsInt) -> ...:
+    def equality(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def equality(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def exclude(self, arg0: typing.SupportsInt) -> ...:
+    def exclude(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def exclude(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def geom(self, arg0: typing.SupportsInt) -> ...:
+    def geom(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def geom(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def hfield(self, arg0: typing.SupportsInt) -> ...:
+    def hfield(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def hfield(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def jnt(self, arg0: typing.SupportsInt) -> ...:
+    def jnt(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def jnt(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def joint(self, arg0: typing.SupportsInt) -> ...:
+    def joint(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def joint(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def key(self, arg0: typing.SupportsInt) -> ...:
+    def key(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def key(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def keyframe(self, arg0: typing.SupportsInt) -> ...:
+    def keyframe(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def keyframe(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def light(self, arg0: typing.SupportsInt) -> ...:
+    def light(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def light(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def mat(self, arg0: typing.SupportsInt) -> ...:
+    def mat(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def mat(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def material(self, arg0: typing.SupportsInt) -> ...:
+    def material(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def material(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def mesh(self, arg0: typing.SupportsInt) -> ...:
+    def mesh(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def mesh(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def numeric(self, arg0: typing.SupportsInt) -> ...:
+    def numeric(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def numeric(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def pair(self, arg0: typing.SupportsInt) -> ...:
+    def pair(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def pair(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def sensor(self, arg0: typing.SupportsInt) -> ...:
+    def sensor(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def sensor(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def site(self, arg0: typing.SupportsInt) -> ...:
+    def site(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def site(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def skin(self, arg0: typing.SupportsInt) -> ...:
+    def skin(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def skin(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def tendon(self, arg0: typing.SupportsInt) -> ...:
+    def tendon(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def tendon(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def tex(self, arg0: typing.SupportsInt) -> ...:
+    def tex(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def tex(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def texture(self, arg0: typing.SupportsInt) -> ...:
+    def texture(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def texture(self, name: str = '') -> ...:
         ...
     @typing.overload
-    def tuple(self, arg0: typing.SupportsInt) -> ...:
+    def tuple(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> ...:
         ...
     @typing.overload
     def tuple(self, name: str = '') -> ...:
@@ -1658,13 +1836,13 @@ class MjModel:
     def actuator_actadr(self, arg1: typing.Any) -> None:
         ...
     @property
-    def actuator_actearly(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def actuator_actearly(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @actuator_actearly.setter
     def actuator_actearly(self, arg1: typing.Any) -> None:
         ...
     @property
-    def actuator_actlimited(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def actuator_actlimited(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @actuator_actlimited.setter
     def actuator_actlimited(self, arg1: typing.Any) -> None:
@@ -1680,6 +1858,12 @@ class MjModel:
         ...
     @actuator_actrange.setter
     def actuator_actrange(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def actuator_armature(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @actuator_armature.setter
+    def actuator_armature(self, arg1: typing.Any) -> None:
         ...
     @property
     def actuator_biasprm(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -1700,16 +1884,46 @@ class MjModel:
     def actuator_cranklength(self, arg1: typing.Any) -> None:
         ...
     @property
-    def actuator_ctrllimited(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def actuator_ctrladr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @actuator_ctrladr.setter
+    def actuator_ctrladr(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def actuator_ctrllimited(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @actuator_ctrllimited.setter
     def actuator_ctrllimited(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def actuator_ctrlnum(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @actuator_ctrlnum.setter
+    def actuator_ctrlnum(self, arg1: typing.Any) -> None:
         ...
     @property
     def actuator_ctrlrange(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @actuator_ctrlrange.setter
     def actuator_ctrlrange(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def actuator_ctrlspec(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @actuator_ctrlspec.setter
+    def actuator_ctrlspec(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def actuator_damping(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @actuator_damping.setter
+    def actuator_damping(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def actuator_dampingpoly(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @actuator_dampingpoly.setter
+    def actuator_dampingpoly(self, arg1: typing.Any) -> None:
         ...
     @property
     def actuator_delay(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -1730,7 +1944,7 @@ class MjModel:
     def actuator_dyntype(self, arg1: typing.Any) -> None:
         ...
     @property
-    def actuator_forcelimited(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def actuator_forcelimited(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @actuator_forcelimited.setter
     def actuator_forcelimited(self, arg1: typing.Any) -> None:
@@ -1788,6 +2002,18 @@ class MjModel:
         ...
     @actuator_lengthrange.setter
     def actuator_lengthrange(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def actuator_outadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @actuator_outadr.setter
+    def actuator_outadr(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def actuator_outnum(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @actuator_outnum.setter
+    def actuator_outnum(self, arg1: typing.Any) -> None:
         ...
     @property
     def actuator_plugin(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -2138,6 +2364,12 @@ class MjModel:
     def dof_damping(self, arg1: typing.Any) -> None:
         ...
     @property
+    def dof_dampingpoly(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @dof_dampingpoly.setter
+    def dof_dampingpoly(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def dof_frictionloss(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @dof_frictionloss.setter
@@ -2192,7 +2424,43 @@ class MjModel:
     def dof_treeid(self, arg1: typing.Any) -> None:
         ...
     @property
-    def eq_active0(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def efm0_L(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @efm0_L.setter
+    def efm0_L(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def efm0_L_colind(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @efm0_L_colind.setter
+    def efm0_L_colind(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def efm0_L_rowadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @efm0_L_rowadr.setter
+    def efm0_L_rowadr(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def efm0_L_rownnz(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @efm0_L_rownnz.setter
+    def efm0_L_rownnz(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def efm0_dofid(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @efm0_dofid.setter
+    def efm0_dofid(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def efmC_perm(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @efmC_perm.setter
+    def efmC_perm(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def eq_active0(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @eq_active0.setter
     def eq_active0(self, arg1: typing.Any) -> None:
@@ -2258,6 +2526,12 @@ class MjModel:
     def flex_bending(self, arg1: typing.Any) -> None:
         ...
     @property
+    def flex_bendingadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @flex_bendingadr.setter
+    def flex_bendingadr(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def flex_bvhadr(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
     @flex_bvhadr.setter
@@ -2270,7 +2544,13 @@ class MjModel:
     def flex_bvhnum(self, arg1: typing.Any) -> None:
         ...
     @property
-    def flex_centered(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def flex_cellnum(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @flex_cellnum.setter
+    def flex_cellnum(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def flex_centered(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @flex_centered.setter
     def flex_centered(self, arg1: typing.Any) -> None:
@@ -2396,25 +2676,7 @@ class MjModel:
     def flex_elemtexcoord(self, arg1: typing.Any) -> None:
         ...
     @property
-    def flex_evpair(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @flex_evpair.setter
-    def flex_evpair(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def flex_evpairadr(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @flex_evpairadr.setter
-    def flex_evpairadr(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def flex_evpairnum(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @flex_evpairnum.setter
-    def flex_evpairnum(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def flex_flatskin(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def flex_flatskin(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @flex_flatskin.setter
     def flex_flatskin(self, arg1: typing.Any) -> None:
@@ -2436,12 +2698,6 @@ class MjModel:
         ...
     @flex_group.setter
     def flex_group(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def flex_internal(self) -> numpy.typing.NDArray[numpy.uint8]:
-        ...
-    @flex_internal.setter
-    def flex_internal(self, arg1: typing.Any) -> None:
         ...
     @property
     def flex_interp(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -2498,6 +2754,18 @@ class MjModel:
     def flex_passive(self, arg1: typing.Any) -> None:
         ...
     @property
+    def flex_plasticadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @flex_plasticadr.setter
+    def flex_plasticadr(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def flex_plasticmode(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @flex_plasticmode.setter
+    def flex_plasticmode(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def flex_priority(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
     @flex_priority.setter
@@ -2516,7 +2784,7 @@ class MjModel:
     def flex_rgba(self, arg1: typing.Any) -> None:
         ...
     @property
-    def flex_rigid(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def flex_rigid(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @flex_rigid.setter
     def flex_rigid(self, arg1: typing.Any) -> None:
@@ -2576,6 +2844,12 @@ class MjModel:
     def flex_stiffness(self, arg1: typing.Any) -> None:
         ...
     @property
+    def flex_stiffnessadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @flex_stiffnessadr.setter
+    def flex_stiffnessadr(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def flex_texcoord(self) -> numpy.typing.NDArray[numpy.float32]:
         ...
     @flex_texcoord.setter
@@ -2612,34 +2886,22 @@ class MjModel:
     def flex_vertbodyid(self, arg1: typing.Any) -> None:
         ...
     @property
-    def flex_vertedge(self) -> numpy.typing.NDArray[numpy.int32]:
+    def flex_vertcell(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
-    @flex_vertedge.setter
-    def flex_vertedge(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def flex_vertedgeadr(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @flex_vertedgeadr.setter
-    def flex_vertedgeadr(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def flex_vertedgenum(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @flex_vertedgenum.setter
-    def flex_vertedgenum(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def flex_vertmetric(self) -> numpy.typing.NDArray[numpy.float64]:
-        ...
-    @flex_vertmetric.setter
-    def flex_vertmetric(self, arg1: typing.Any) -> None:
+    @flex_vertcell.setter
+    def flex_vertcell(self, arg1: typing.Any) -> None:
         ...
     @property
     def flex_vertnum(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
     @flex_vertnum.setter
     def flex_vertnum(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def flex_yield(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @flex_yield.setter
+    def flex_yield(self, arg1: typing.Any) -> None:
         ...
     @property
     def flexedge_J_colind(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -2672,28 +2934,10 @@ class MjModel:
     def flexedge_length0(self, arg1: typing.Any) -> None:
         ...
     @property
-    def flexedge_rigid(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def flexedge_rigid(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @flexedge_rigid.setter
     def flexedge_rigid(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def flexvert_J_colind(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @flexvert_J_colind.setter
-    def flexvert_J_colind(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def flexvert_J_rowadr(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @flexvert_J_rowadr.setter
-    def flexvert_J_rowadr(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def flexvert_J_rownnz(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @flexvert_J_rownnz.setter
-    def flexvert_J_rownnz(self, arg1: typing.Any) -> None:
         ...
     @property
     def geom_aabb(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -2702,10 +2946,22 @@ class MjModel:
     def geom_aabb(self, arg1: typing.Any) -> None:
         ...
     @property
+    def geom_adhesion(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @geom_adhesion.setter
+    def geom_adhesion(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def geom_bodyid(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
     @geom_bodyid.setter
     def geom_bodyid(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def geom_castshadow(self) -> numpy.typing.NDArray[numpy.bool]:
+        ...
+    @geom_castshadow.setter
+    def geom_castshadow(self, arg1: typing.Any) -> None:
         ...
     @property
     def geom_conaffinity(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -2834,6 +3090,12 @@ class MjModel:
     def geom_solref(self, arg1: typing.Any) -> None:
         ...
     @property
+    def geom_surfacevel(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @geom_surfacevel.setter
+    def geom_surfacevel(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def geom_type(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
     @geom_type.setter
@@ -2882,7 +3144,7 @@ class MjModel:
     def hfield_size(self, arg1: typing.Any) -> None:
         ...
     @property
-    def jnt_actfrclimited(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def jnt_actfrclimited(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @jnt_actfrclimited.setter
     def jnt_actfrclimited(self, arg1: typing.Any) -> None:
@@ -2894,10 +3156,16 @@ class MjModel:
     def jnt_actfrcrange(self, arg1: typing.Any) -> None:
         ...
     @property
-    def jnt_actgravcomp(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def jnt_actgravcomp(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @jnt_actgravcomp.setter
     def jnt_actgravcomp(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def jnt_actuatorid(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @jnt_actuatorid.setter
+    def jnt_actuatorid(self, arg1: typing.Any) -> None:
         ...
     @property
     def jnt_axis(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -2924,7 +3192,7 @@ class MjModel:
     def jnt_group(self, arg1: typing.Any) -> None:
         ...
     @property
-    def jnt_limited(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def jnt_limited(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @jnt_limited.setter
     def jnt_limited(self, arg1: typing.Any) -> None:
@@ -2934,6 +3202,12 @@ class MjModel:
         ...
     @jnt_margin.setter
     def jnt_margin(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def jnt_plasticadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @jnt_plasticadr.setter
+    def jnt_plasticadr(self, arg1: typing.Any) -> None:
         ...
     @property
     def jnt_pos(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -2966,10 +3240,22 @@ class MjModel:
     def jnt_solref(self, arg1: typing.Any) -> None:
         ...
     @property
+    def jnt_springyield(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @jnt_springyield.setter
+    def jnt_springyield(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def jnt_stiffness(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @jnt_stiffness.setter
     def jnt_stiffness(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def jnt_stiffnesspoly(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @jnt_stiffnesspoly.setter
+    def jnt_stiffnesspoly(self, arg1: typing.Any) -> None:
         ...
     @property
     def jnt_type(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -3008,6 +3294,12 @@ class MjModel:
     def key_mquat(self, arg1: typing.Any) -> None:
         ...
     @property
+    def key_plastic(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @key_plastic.setter
+    def key_plastic(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def key_qpos(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @key_qpos.setter
@@ -3026,7 +3318,7 @@ class MjModel:
     def key_time(self, arg1: typing.Any) -> None:
         ...
     @property
-    def light_active(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def light_active(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @light_active.setter
     def light_active(self, arg1: typing.Any) -> None:
@@ -3056,7 +3348,7 @@ class MjModel:
     def light_bulbradius(self, arg1: typing.Any) -> None:
         ...
     @property
-    def light_castshadow(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def light_castshadow(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @light_castshadow.setter
     def light_castshadow(self, arg1: typing.Any) -> None:
@@ -3126,6 +3418,12 @@ class MjModel:
         ...
     @light_range.setter
     def light_range(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def light_softness(self) -> numpy.typing.NDArray[numpy.float32]:
+        ...
+    @light_softness.setter
+    def light_softness(self, arg1: typing.Any) -> None:
         ...
     @property
     def light_specular(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -3224,7 +3522,7 @@ class MjModel:
     def mat_texrepeat(self, arg1: typing.Any) -> None:
         ...
     @property
-    def mat_texuniform(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def mat_texuniform(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @mat_texuniform.setter
     def mat_texuniform(self, arg1: typing.Any) -> None:
@@ -3240,6 +3538,12 @@ class MjModel:
         ...
     @mesh_bvhnum.setter
     def mesh_bvhnum(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def mesh_extrema(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @mesh_extrema.setter
+    def mesh_extrema(self, arg1: typing.Any) -> None:
         ...
     @property
     def mesh_face(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -3440,16 +3744,19 @@ class MjModel:
     def nJfe(self) -> int:
         ...
     @property
-    def nJfv(self) -> int:
+    def nJmom(self) -> int:
         ...
     @property
-    def nJmom(self) -> int:
+    def nJten(self) -> int:
         ...
     @property
     def nM(self) -> int:
         ...
     @property
     def na(self) -> int:
+        ...
+    @property
+    def nactuator(self) -> int:
         ...
     @property
     def name_actuatoradr(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -3623,6 +3930,15 @@ class MjModel:
     def nconmax(self) -> int:
         ...
     @property
+    def nefm0L(self) -> int:
+        ...
+    @property
+    def nefm0dof(self) -> int:
+        ...
+    @property
+    def nefmCvert(self) -> int:
+        ...
+    @property
     def nemax(self) -> int:
         ...
     @property
@@ -3633,6 +3949,9 @@ class MjModel:
         ...
     @property
     def nflex(self) -> int:
+        ...
+    @property
+    def nflexbending(self) -> int:
         ...
     @property
     def nflexedge(self) -> int:
@@ -3647,13 +3966,13 @@ class MjModel:
     def nflexelemedge(self) -> int:
         ...
     @property
-    def nflexevpair(self) -> int:
-        ...
-    @property
     def nflexnode(self) -> int:
         ...
     @property
     def nflexshelldata(self) -> int:
+        ...
+    @property
+    def nflexstiffness(self) -> int:
         ...
     @property
     def nflextexcoord(self) -> int:
@@ -3693,6 +4012,9 @@ class MjModel:
         ...
     @property
     def nmesh(self) -> int:
+        ...
+    @property
+    def nmeshdegmax(self) -> int:
         ...
     @property
     def nmeshface(self) -> int:
@@ -3737,10 +4059,16 @@ class MjModel:
     def noct(self) -> int:
         ...
     @property
+    def nout(self) -> int:
+        ...
+    @property
     def npair(self) -> int:
         ...
     @property
     def npaths(self) -> int:
+        ...
+    @property
+    def nplastic(self) -> int:
         ...
     @property
     def nplugin(self) -> int:
@@ -3750,6 +4078,9 @@ class MjModel:
         ...
     @property
     def npluginstate(self) -> int:
+        ...
+    @property
+    def npolygonmax(self) -> int:
         ...
     @property
     def nq(self) -> int:
@@ -3884,7 +4215,10 @@ class MjModel:
     def oct_depth(self, arg1: typing.Any) -> None:
         ...
     @property
-    def opt(self) -> MjOption:
+    def pair_adhesion(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @pair_adhesion.setter
+    def pair_adhesion(self, arg1: typing.Any) -> None:
         ...
     @property
     def pair_dim(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -4109,6 +4443,12 @@ class MjModel:
     def site_bodyid(self, arg1: typing.Any) -> None:
         ...
     @property
+    def site_dataid(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @site_dataid.setter
+    def site_dataid(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def site_group(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
     @site_group.setter
@@ -4295,10 +4635,25 @@ class MjModel:
     def skin_vertnum(self, arg1: typing.Any) -> None:
         ...
     @property
-    def stat(self) -> ...:
+    def ten_J_colind(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @ten_J_colind.setter
+    def ten_J_colind(self, arg1: typing.Any) -> None:
         ...
     @property
-    def tendon_actfrclimited(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def ten_J_rowadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @ten_J_rowadr.setter
+    def ten_J_rowadr(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def ten_J_rownnz(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @ten_J_rownnz.setter
+    def ten_J_rownnz(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def tendon_actfrclimited(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @tendon_actfrclimited.setter
     def tendon_actfrclimited(self, arg1: typing.Any) -> None:
@@ -4308,6 +4663,12 @@ class MjModel:
         ...
     @tendon_actfrcrange.setter
     def tendon_actfrcrange(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def tendon_actuatorid(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @tendon_actuatorid.setter
+    def tendon_actuatorid(self, arg1: typing.Any) -> None:
         ...
     @property
     def tendon_adr(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -4326,6 +4687,12 @@ class MjModel:
         ...
     @tendon_damping.setter
     def tendon_damping(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def tendon_dampingpoly(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @tendon_dampingpoly.setter
+    def tendon_dampingpoly(self, arg1: typing.Any) -> None:
         ...
     @property
     def tendon_frictionloss(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -4358,7 +4725,7 @@ class MjModel:
     def tendon_lengthspring(self, arg1: typing.Any) -> None:
         ...
     @property
-    def tendon_limited(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def tendon_limited(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @tendon_limited.setter
     def tendon_limited(self, arg1: typing.Any) -> None:
@@ -4380,6 +4747,12 @@ class MjModel:
         ...
     @tendon_num.setter
     def tendon_num(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def tendon_plasticadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @tendon_plasticadr.setter
+    def tendon_plasticadr(self, arg1: typing.Any) -> None:
         ...
     @property
     def tendon_range(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -4418,10 +4791,22 @@ class MjModel:
     def tendon_solref_lim(self, arg1: typing.Any) -> None:
         ...
     @property
+    def tendon_springyield(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @tendon_springyield.setter
+    def tendon_springyield(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def tendon_stiffness(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @tendon_stiffness.setter
     def tendon_stiffness(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def tendon_stiffnesspoly(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @tendon_stiffnesspoly.setter
+    def tendon_stiffnesspoly(self, arg1: typing.Any) -> None:
         ...
     @property
     def tendon_treeid(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -4434,6 +4819,12 @@ class MjModel:
         ...
     @tendon_treenum.setter
     def tendon_treenum(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def tendon_type(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @tendon_type.setter
+    def tendon_type(self, arg1: typing.Any) -> None:
         ...
     @property
     def tendon_user(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -4458,6 +4849,12 @@ class MjModel:
         ...
     @tex_colorspace.setter
     def tex_colorspace(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def tex_contenttypeadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @tex_contenttypeadr.setter
+    def tex_contenttypeadr(self, arg1: typing.Any) -> None:
         ...
     @property
     def tex_data(self) -> numpy.typing.NDArray[numpy.uint8]:
@@ -4571,9 +4968,6 @@ class MjModel:
     def tuple_size(self, arg1: typing.Any) -> None:
         ...
     @property
-    def vis(self) -> MjVisual:
-        ...
-    @property
     def wrap_objid(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
     @wrap_objid.setter
@@ -4593,7 +4987,7 @@ class MjModel:
         ...
 class MjOption:
     __hash__: typing.ClassVar[None] = None
-    _all_fields: typing.ClassVar[tuple] = ('timestep', 'impratio', 'tolerance', 'ls_tolerance', 'noslip_tolerance', 'ccd_tolerance', 'sleep_tolerance', 'density', 'viscosity', 'o_margin', 'gravity', 'wind', 'magnetic', 'o_solref', 'o_solimp', 'o_friction', 'integrator', 'cone', 'jacobian', 'solver', 'iterations', 'ls_iterations', 'noslip_iterations', 'ccd_iterations', 'disableflags', 'enableflags', 'disableactuator', 'sdf_initpoints', 'sdf_iterations')
+    _all_fields: typing.ClassVar[tuple] = ('timestep', 'impratio', 'tolerance', 'ls_tolerance', 'noslip_tolerance', 'ccd_tolerance', 'sleep_tolerance', 'gravity', 'wind', 'magnetic', 'density', 'viscosity', 'o_margin', 'o_solref', 'o_solimp', 'o_friction', 'integrator', 'cone', 'jacobian', 'solver', 'iterations', 'ls_iterations', 'noslip_iterations', 'ccd_iterations', 'disableflags', 'enableflags', 'disableactuator', 'sdf_initpoints', 'sdf_iterations')
     _float_fields: typing.ClassVar[tuple] = ('timestep', 'impratio', 'tolerance', 'ls_tolerance', 'noslip_tolerance', 'ccd_tolerance', 'sleep_tolerance', 'density', 'viscosity', 'o_margin')
     _floatarray_fields: typing.ClassVar[tuple] = ('gravity', 'wind', 'magnetic', 'o_solref', 'o_solimp', 'o_friction')
     _int_fields: typing.ClassVar[tuple] = ('integrator', 'cone', 'jacobian', 'solver', 'iterations', 'ls_iterations', 'noslip_iterations', 'ccd_iterations', 'disableflags', 'enableflags', 'disableactuator', 'sdf_initpoints', 'sdf_iterations')
@@ -4611,43 +5005,43 @@ class MjOption:
     def ccd_iterations(self) -> int:
         ...
     @ccd_iterations.setter
-    def ccd_iterations(self, arg1: typing.SupportsInt) -> None:
+    def ccd_iterations(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def ccd_tolerance(self) -> float:
         ...
     @ccd_tolerance.setter
-    def ccd_tolerance(self, arg1: typing.SupportsFloat) -> None:
+    def ccd_tolerance(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def cone(self) -> int:
         ...
     @cone.setter
-    def cone(self, arg1: typing.SupportsInt) -> None:
+    def cone(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def density(self) -> float:
         ...
     @density.setter
-    def density(self, arg1: typing.SupportsFloat) -> None:
+    def density(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def disableactuator(self) -> int:
         ...
     @disableactuator.setter
-    def disableactuator(self, arg1: typing.SupportsInt) -> None:
+    def disableactuator(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def disableflags(self) -> int:
         ...
     @disableflags.setter
-    def disableflags(self, arg1: typing.SupportsInt) -> None:
+    def disableflags(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def enableflags(self) -> int:
         ...
     @enableflags.setter
-    def enableflags(self, arg1: typing.SupportsInt) -> None:
+    def enableflags(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def gravity(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -4659,37 +5053,37 @@ class MjOption:
     def impratio(self) -> float:
         ...
     @impratio.setter
-    def impratio(self, arg1: typing.SupportsFloat) -> None:
+    def impratio(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def integrator(self) -> int:
         ...
     @integrator.setter
-    def integrator(self, arg1: typing.SupportsInt) -> None:
+    def integrator(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def iterations(self) -> int:
         ...
     @iterations.setter
-    def iterations(self, arg1: typing.SupportsInt) -> None:
+    def iterations(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def jacobian(self) -> int:
         ...
     @jacobian.setter
-    def jacobian(self, arg1: typing.SupportsInt) -> None:
+    def jacobian(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def ls_iterations(self) -> int:
         ...
     @ls_iterations.setter
-    def ls_iterations(self, arg1: typing.SupportsInt) -> None:
+    def ls_iterations(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def ls_tolerance(self) -> float:
         ...
     @ls_tolerance.setter
-    def ls_tolerance(self, arg1: typing.SupportsFloat) -> None:
+    def ls_tolerance(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def magnetic(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -4701,13 +5095,13 @@ class MjOption:
     def noslip_iterations(self) -> int:
         ...
     @noslip_iterations.setter
-    def noslip_iterations(self, arg1: typing.SupportsInt) -> None:
+    def noslip_iterations(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def noslip_tolerance(self) -> float:
         ...
     @noslip_tolerance.setter
-    def noslip_tolerance(self, arg1: typing.SupportsFloat) -> None:
+    def noslip_tolerance(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def o_friction(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -4719,7 +5113,7 @@ class MjOption:
     def o_margin(self) -> float:
         ...
     @o_margin.setter
-    def o_margin(self, arg1: typing.SupportsFloat) -> None:
+    def o_margin(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def o_solimp(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -4737,49 +5131,85 @@ class MjOption:
     def sdf_initpoints(self) -> int:
         ...
     @sdf_initpoints.setter
-    def sdf_initpoints(self, arg1: typing.SupportsInt) -> None:
+    def sdf_initpoints(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def sdf_iterations(self) -> int:
         ...
     @sdf_iterations.setter
-    def sdf_iterations(self, arg1: typing.SupportsInt) -> None:
+    def sdf_iterations(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def sleep_tolerance(self) -> float:
         ...
     @sleep_tolerance.setter
-    def sleep_tolerance(self, arg1: typing.SupportsFloat) -> None:
+    def sleep_tolerance(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def solver(self) -> int:
         ...
     @solver.setter
-    def solver(self, arg1: typing.SupportsInt) -> None:
+    def solver(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def timestep(self) -> float:
         ...
     @timestep.setter
-    def timestep(self, arg1: typing.SupportsFloat) -> None:
+    def timestep(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def tolerance(self) -> float:
         ...
     @tolerance.setter
-    def tolerance(self, arg1: typing.SupportsFloat) -> None:
+    def tolerance(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def viscosity(self) -> float:
         ...
     @viscosity.setter
-    def viscosity(self, arg1: typing.SupportsFloat) -> None:
+    def viscosity(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def wind(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @wind.setter
     def wind(self, arg1: typing.Any) -> None:
+        ...
+class MjPreContact:
+    __hash__: typing.ClassVar[None] = None
+    def __copy__(self) -> MjPreContact:
+        ...
+    def __deepcopy__(self, arg0: dict) -> MjPreContact:
+        ...
+    def __eq__(self, arg0: typing.Any) -> bool:
+        ...
+    def __init__(self) -> None:
+        ...
+    def __repr__(self) -> str:
+        ...
+    @property
+    def dist(self) -> float:
+        ...
+    @dist.setter
+    def dist(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def normal(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @normal.setter
+    def normal(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def pos(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @pos.setter
+    def pos(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def tangent(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @tangent.setter
+    def tangent(self, arg1: typing.Any) -> None:
         ...
 class MjSolverStat:
     __hash__: typing.ClassVar[None] = None
@@ -4797,43 +5227,43 @@ class MjSolverStat:
     def gradient(self) -> float:
         ...
     @gradient.setter
-    def gradient(self, arg1: typing.SupportsFloat) -> None:
+    def gradient(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def improvement(self) -> float:
         ...
     @improvement.setter
-    def improvement(self, arg1: typing.SupportsFloat) -> None:
+    def improvement(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def lineslope(self) -> float:
         ...
     @lineslope.setter
-    def lineslope(self, arg1: typing.SupportsFloat) -> None:
+    def lineslope(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def nactive(self) -> int:
         ...
     @nactive.setter
-    def nactive(self, arg1: typing.SupportsInt) -> None:
+    def nactive(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nchange(self) -> int:
         ...
     @nchange.setter
-    def nchange(self, arg1: typing.SupportsInt) -> None:
+    def nchange(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def neval(self) -> int:
         ...
     @neval.setter
-    def neval(self, arg1: typing.SupportsInt) -> None:
+    def neval(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nupdate(self) -> int:
         ...
     @nupdate.setter
-    def nupdate(self, arg1: typing.SupportsInt) -> None:
+    def nupdate(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
 class MjStatistic:
     __hash__: typing.ClassVar[None] = None
@@ -4857,25 +5287,25 @@ class MjStatistic:
     def extent(self) -> float:
         ...
     @extent.setter
-    def extent(self, arg1: typing.SupportsFloat) -> None:
+    def extent(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def meaninertia(self) -> float:
         ...
     @meaninertia.setter
-    def meaninertia(self, arg1: typing.SupportsFloat) -> None:
+    def meaninertia(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def meanmass(self) -> float:
         ...
     @meanmass.setter
-    def meanmass(self, arg1: typing.SupportsFloat) -> None:
+    def meanmass(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def meansize(self) -> float:
         ...
     @meansize.setter
-    def meansize(self, arg1: typing.SupportsFloat) -> None:
+    def meansize(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
 class MjTimerStat:
     __hash__: typing.ClassVar[None] = None
@@ -4893,13 +5323,13 @@ class MjTimerStat:
     def duration(self) -> float:
         ...
     @duration.setter
-    def duration(self, arg1: typing.SupportsFloat) -> None:
+    def duration(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def number(self) -> int:
         ...
     @number.setter
-    def number(self, arg1: typing.SupportsInt) -> None:
+    def number(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
 class MjVisual:
     class Global:
@@ -4916,79 +5346,79 @@ class MjVisual:
         def azimuth(self) -> float:
             ...
         @azimuth.setter
-        def azimuth(self, arg0: typing.SupportsFloat) -> None:
+        def azimuth(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def bvactive(self) -> int:
             ...
         @bvactive.setter
-        def bvactive(self, arg0: typing.SupportsInt) -> None:
+        def bvactive(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
             ...
         @property
         def cameraid(self) -> int:
             ...
         @cameraid.setter
-        def cameraid(self, arg0: typing.SupportsInt) -> None:
+        def cameraid(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
             ...
         @property
         def elevation(self) -> float:
             ...
         @elevation.setter
-        def elevation(self, arg0: typing.SupportsFloat) -> None:
+        def elevation(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def ellipsoidinertia(self) -> int:
             ...
         @ellipsoidinertia.setter
-        def ellipsoidinertia(self, arg0: typing.SupportsInt) -> None:
+        def ellipsoidinertia(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
             ...
         @property
         def fovy(self) -> float:
             ...
         @fovy.setter
-        def fovy(self, arg0: typing.SupportsFloat) -> None:
+        def fovy(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def glow(self) -> float:
             ...
         @glow.setter
-        def glow(self, arg0: typing.SupportsFloat) -> None:
+        def glow(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def ipd(self) -> float:
             ...
         @ipd.setter
-        def ipd(self, arg0: typing.SupportsFloat) -> None:
+        def ipd(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def linewidth(self) -> float:
             ...
         @linewidth.setter
-        def linewidth(self, arg0: typing.SupportsFloat) -> None:
+        def linewidth(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def offheight(self) -> int:
             ...
         @offheight.setter
-        def offheight(self, arg0: typing.SupportsInt) -> None:
+        def offheight(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
             ...
         @property
         def offwidth(self) -> int:
             ...
         @offwidth.setter
-        def offwidth(self, arg0: typing.SupportsInt) -> None:
+        def offwidth(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
             ...
         @property
         def orthographic(self) -> int:
             ...
         @orthographic.setter
-        def orthographic(self, arg0: typing.SupportsInt) -> None:
+        def orthographic(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
             ...
         @property
         def realtime(self) -> float:
             ...
         @realtime.setter
-        def realtime(self, arg0: typing.SupportsFloat) -> None:
+        def realtime(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
     class Headlight:
         __hash__: typing.ClassVar[None] = None
@@ -5004,7 +5434,7 @@ class MjVisual:
         def active(self) -> int:
             ...
         @active.setter
-        def active(self, arg1: typing.SupportsInt) -> int:
+        def active(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> int:
             ...
         @property
         def ambient(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -5038,79 +5468,79 @@ class MjVisual:
         def actuatortendon(self) -> float:
             ...
         @actuatortendon.setter
-        def actuatortendon(self, arg0: typing.SupportsFloat) -> None:
+        def actuatortendon(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def alpha(self) -> float:
             ...
         @alpha.setter
-        def alpha(self, arg0: typing.SupportsFloat) -> None:
+        def alpha(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def fogend(self) -> float:
             ...
         @fogend.setter
-        def fogend(self, arg0: typing.SupportsFloat) -> None:
+        def fogend(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def fogstart(self) -> float:
             ...
         @fogstart.setter
-        def fogstart(self, arg0: typing.SupportsFloat) -> None:
+        def fogstart(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def force(self) -> float:
             ...
         @force.setter
-        def force(self, arg0: typing.SupportsFloat) -> None:
+        def force(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def haze(self) -> float:
             ...
         @haze.setter
-        def haze(self, arg0: typing.SupportsFloat) -> None:
+        def haze(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def shadowclip(self) -> float:
             ...
         @shadowclip.setter
-        def shadowclip(self, arg0: typing.SupportsFloat) -> None:
+        def shadowclip(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def shadowscale(self) -> float:
             ...
         @shadowscale.setter
-        def shadowscale(self, arg0: typing.SupportsFloat) -> None:
+        def shadowscale(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def stiffness(self) -> float:
             ...
         @stiffness.setter
-        def stiffness(self, arg0: typing.SupportsFloat) -> None:
+        def stiffness(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def stiffnessrot(self) -> float:
             ...
         @stiffnessrot.setter
-        def stiffnessrot(self, arg0: typing.SupportsFloat) -> None:
+        def stiffnessrot(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def torque(self) -> float:
             ...
         @torque.setter
-        def torque(self, arg0: typing.SupportsFloat) -> None:
+        def torque(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def zfar(self) -> float:
             ...
         @zfar.setter
-        def zfar(self, arg0: typing.SupportsFloat) -> None:
+        def zfar(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def znear(self) -> float:
             ...
         @znear.setter
-        def znear(self, arg0: typing.SupportsFloat) -> None:
+        def znear(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
     class Quality:
         __hash__: typing.ClassVar[None] = None
@@ -5126,31 +5556,31 @@ class MjVisual:
         def numquads(self) -> int:
             ...
         @numquads.setter
-        def numquads(self, arg0: typing.SupportsInt) -> None:
+        def numquads(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
             ...
         @property
         def numslices(self) -> int:
             ...
         @numslices.setter
-        def numslices(self, arg0: typing.SupportsInt) -> None:
+        def numslices(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
             ...
         @property
         def numstacks(self) -> int:
             ...
         @numstacks.setter
-        def numstacks(self, arg0: typing.SupportsInt) -> None:
+        def numstacks(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
             ...
         @property
         def offsamples(self) -> int:
             ...
         @offsamples.setter
-        def offsamples(self, arg0: typing.SupportsInt) -> None:
+        def offsamples(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
             ...
         @property
         def shadowsize(self) -> int:
             ...
         @shadowsize.setter
-        def shadowsize(self, arg0: typing.SupportsInt) -> None:
+        def shadowsize(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
             ...
     class Rgba:
         __hash__: typing.ClassVar[None] = None
@@ -5326,105 +5756,111 @@ class MjVisual:
         def actuatorlength(self) -> float:
             ...
         @actuatorlength.setter
-        def actuatorlength(self, arg0: typing.SupportsFloat) -> None:
+        def actuatorlength(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def actuatorwidth(self) -> float:
             ...
         @actuatorwidth.setter
-        def actuatorwidth(self, arg0: typing.SupportsFloat) -> None:
+        def actuatorwidth(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def camera(self) -> float:
             ...
         @camera.setter
-        def camera(self, arg0: typing.SupportsFloat) -> None:
+        def camera(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def com(self) -> float:
             ...
         @com.setter
-        def com(self, arg0: typing.SupportsFloat) -> None:
+        def com(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def connect(self) -> float:
             ...
         @connect.setter
-        def connect(self, arg0: typing.SupportsFloat) -> None:
+        def connect(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def constraint(self) -> float:
             ...
         @constraint.setter
-        def constraint(self, arg0: typing.SupportsFloat) -> None:
+        def constraint(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def contactheight(self) -> float:
             ...
         @contactheight.setter
-        def contactheight(self, arg0: typing.SupportsFloat) -> None:
+        def contactheight(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def contactwidth(self) -> float:
             ...
         @contactwidth.setter
-        def contactwidth(self, arg0: typing.SupportsFloat) -> None:
+        def contactwidth(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def forcewidth(self) -> float:
             ...
         @forcewidth.setter
-        def forcewidth(self, arg0: typing.SupportsFloat) -> None:
+        def forcewidth(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def framelength(self) -> float:
             ...
         @framelength.setter
-        def framelength(self, arg0: typing.SupportsFloat) -> None:
+        def framelength(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def framewidth(self) -> float:
             ...
         @framewidth.setter
-        def framewidth(self, arg0: typing.SupportsFloat) -> None:
+        def framewidth(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def frustum(self) -> float:
             ...
         @frustum.setter
-        def frustum(self, arg0: typing.SupportsFloat) -> None:
+        def frustum(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def jointlength(self) -> float:
             ...
         @jointlength.setter
-        def jointlength(self, arg0: typing.SupportsFloat) -> None:
+        def jointlength(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def jointwidth(self) -> float:
             ...
         @jointwidth.setter
-        def jointwidth(self, arg0: typing.SupportsFloat) -> None:
+        def jointwidth(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def light(self) -> float:
             ...
         @light.setter
-        def light(self, arg0: typing.SupportsFloat) -> None:
+        def light(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def selectpoint(self) -> float:
             ...
         @selectpoint.setter
-        def selectpoint(self, arg0: typing.SupportsFloat) -> None:
+        def selectpoint(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
         @property
         def slidercrank(self) -> float:
             ...
         @slidercrank.setter
-        def slidercrank(self, arg0: typing.SupportsFloat) -> None:
+        def slidercrank(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
             ...
     __hash__: typing.ClassVar[None] = None
+    global_: MjVisual.Global
+    headlight: MjVisual.Headlight
+    map: MjVisual.Map
+    quality: MjVisual.Quality
+    rgba: MjVisual.Rgba
+    scale: MjVisual.Scale
     def __copy__(self) -> MjVisual:
         ...
     def __deepcopy__(self, arg0: dict) -> MjVisual:
@@ -5432,24 +5868,6 @@ class MjVisual:
     def __eq__(self, arg0: typing.Any) -> bool:
         ...
     def __repr__(self) -> str:
-        ...
-    @property
-    def global_(self) -> MjVisual.Global:
-        ...
-    @property
-    def headlight(self) -> MjVisual.Headlight:
-        ...
-    @property
-    def map(self) -> MjVisual.Map:
-        ...
-    @property
-    def quality(self) -> MjVisual.Quality:
-        ...
-    @property
-    def rgba(self) -> MjVisual.Rgba:
-        ...
-    @property
-    def scale(self) -> MjVisual.Scale:
         ...
 class MjWarningStat:
     __hash__: typing.ClassVar[None] = None
@@ -5467,13 +5885,73 @@ class MjWarningStat:
     def lastinfo(self) -> int:
         ...
     @lastinfo.setter
-    def lastinfo(self, arg1: typing.SupportsInt) -> None:
+    def lastinfo(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def number(self) -> int:
         ...
     @number.setter
-    def number(self, arg1: typing.SupportsInt) -> None:
+    def number(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+class MjrRect:
+    __hash__: typing.ClassVar[None] = None
+    def __copy__(self) -> MjrRect:
+        ...
+    def __deepcopy__(self, arg0: dict) -> MjrRect:
+        ...
+    def __eq__(self, arg0: typing.Any) -> bool:
+        ...
+    def __init__(self, left: typing.SupportsInt | typing.SupportsIndex, bottom: typing.SupportsInt | typing.SupportsIndex, width: typing.SupportsInt | typing.SupportsIndex, height: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    def __repr__(self) -> str:
+        ...
+    @property
+    def bottom(self) -> int:
+        ...
+    @bottom.setter
+    def bottom(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def height(self) -> int:
+        ...
+    @height.setter
+    def height(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def left(self) -> int:
+        ...
+    @left.setter
+    def left(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def width(self) -> int:
+        ...
+    @width.setter
+    def width(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+class MjrVertexAttribute:
+    __hash__: typing.ClassVar[None] = None
+    def __copy__(self) -> MjrVertexAttribute:
+        ...
+    def __deepcopy__(self, arg0: dict) -> MjrVertexAttribute:
+        ...
+    def __eq__(self, arg0: typing.Any) -> bool:
+        ...
+    def __init__(self, usage: typing.SupportsInt | typing.SupportsIndex = 0, type: typing.SupportsInt | typing.SupportsIndex = 0) -> None:
+        ...
+    def __repr__(self) -> str:
+        ...
+    @property
+    def type(self) -> int:
+        ...
+    @type.setter
+    def type(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def usage(self) -> int:
+        ...
+    @usage.setter
+    def usage(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
 class MjvCamera:
     __hash__: typing.ClassVar[None] = None
@@ -5491,25 +5969,25 @@ class MjvCamera:
     def azimuth(self) -> float:
         ...
     @azimuth.setter
-    def azimuth(self, arg1: typing.SupportsFloat) -> None:
+    def azimuth(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def distance(self) -> float:
         ...
     @distance.setter
-    def distance(self, arg1: typing.SupportsFloat) -> None:
+    def distance(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def elevation(self) -> float:
         ...
     @elevation.setter
-    def elevation(self, arg1: typing.SupportsFloat) -> None:
+    def elevation(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def fixedcamid(self) -> int:
         ...
     @fixedcamid.setter
-    def fixedcamid(self, arg1: typing.SupportsInt) -> None:
+    def fixedcamid(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def lookat(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -5521,19 +5999,19 @@ class MjvCamera:
     def orthographic(self) -> int:
         ...
     @orthographic.setter
-    def orthographic(self, arg1: typing.SupportsInt) -> None:
+    def orthographic(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def trackbodyid(self) -> int:
         ...
     @trackbodyid.setter
-    def trackbodyid(self, arg1: typing.SupportsInt) -> None:
+    def trackbodyid(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def type(self) -> int:
         ...
     @type.setter
-    def type(self, arg1: typing.SupportsInt) -> None:
+    def type(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
 class MjvFigure:
     minwidth: str
@@ -5557,31 +6035,31 @@ class MjvFigure:
     def flg_barplot(self) -> int:
         ...
     @flg_barplot.setter
-    def flg_barplot(self, arg1: typing.SupportsInt) -> None:
+    def flg_barplot(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def flg_extend(self) -> int:
         ...
     @flg_extend.setter
-    def flg_extend(self, arg1: typing.SupportsInt) -> None:
+    def flg_extend(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def flg_legend(self) -> int:
         ...
     @flg_legend.setter
-    def flg_legend(self, arg1: typing.SupportsInt) -> None:
+    def flg_legend(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def flg_selection(self) -> int:
         ...
     @flg_selection.setter
-    def flg_selection(self, arg1: typing.SupportsInt) -> None:
+    def flg_selection(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def flg_symmetric(self) -> int:
         ...
     @flg_symmetric.setter
-    def flg_symmetric(self, arg1: typing.SupportsInt) -> None:
+    def flg_symmetric(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def flg_ticklabel(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -5605,7 +6083,7 @@ class MjvFigure:
     def gridwidth(self) -> float:
         ...
     @gridwidth.setter
-    def gridwidth(self, arg1: typing.SupportsFloat) -> None:
+    def gridwidth(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def highlight(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -5617,13 +6095,13 @@ class MjvFigure:
     def highlightid(self) -> int:
         ...
     @highlightid.setter
-    def highlightid(self, arg1: typing.SupportsInt) -> None:
+    def highlightid(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def legendoffset(self) -> int:
         ...
     @legendoffset.setter
-    def legendoffset(self, arg1: typing.SupportsInt) -> None:
+    def legendoffset(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def legendrgba(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -5656,7 +6134,7 @@ class MjvFigure:
     def linewidth(self) -> float:
         ...
     @linewidth.setter
-    def linewidth(self, arg1: typing.SupportsFloat) -> None:
+    def linewidth(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def panergba(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -5674,13 +6152,13 @@ class MjvFigure:
     def selection(self) -> float:
         ...
     @selection.setter
-    def selection(self, arg1: typing.SupportsFloat) -> None:
+    def selection(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def subplot(self) -> int:
         ...
     @subplot.setter
-    def subplot(self, arg1: typing.SupportsInt) -> None:
+    def subplot(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def textrgb(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -5734,43 +6212,43 @@ class MjvGLCamera:
     def frustum_bottom(self) -> float:
         ...
     @frustum_bottom.setter
-    def frustum_bottom(self, arg1: typing.SupportsFloat) -> None:
+    def frustum_bottom(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def frustum_center(self) -> float:
         ...
     @frustum_center.setter
-    def frustum_center(self, arg1: typing.SupportsFloat) -> None:
+    def frustum_center(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def frustum_far(self) -> float:
         ...
     @frustum_far.setter
-    def frustum_far(self, arg1: typing.SupportsFloat) -> None:
+    def frustum_far(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def frustum_near(self) -> float:
         ...
     @frustum_near.setter
-    def frustum_near(self, arg1: typing.SupportsFloat) -> None:
+    def frustum_near(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def frustum_top(self) -> float:
         ...
     @frustum_top.setter
-    def frustum_top(self, arg1: typing.SupportsFloat) -> None:
+    def frustum_top(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def frustum_width(self) -> float:
         ...
     @frustum_width.setter
-    def frustum_width(self, arg1: typing.SupportsFloat) -> None:
+    def frustum_width(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def orthographic(self) -> int:
         ...
     @orthographic.setter
-    def orthographic(self, arg1: typing.SupportsInt) -> None:
+    def orthographic(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def pos(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -5801,25 +6279,31 @@ class MjvGeom:
     def camdist(self) -> float:
         ...
     @camdist.setter
-    def camdist(self, arg1: typing.SupportsFloat) -> None:
+    def camdist(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def castshadow(self) -> int:
+        ...
+    @castshadow.setter
+    def castshadow(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def category(self) -> int:
         ...
     @category.setter
-    def category(self, arg1: typing.SupportsInt) -> None:
+    def category(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def dataid(self) -> int:
         ...
     @dataid.setter
-    def dataid(self, arg1: typing.SupportsInt) -> None:
+    def dataid(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def emission(self) -> float:
         ...
     @emission.setter
-    def emission(self, arg1: typing.SupportsFloat) -> None:
+    def emission(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def mat(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -5831,25 +6315,25 @@ class MjvGeom:
     def matid(self) -> int:
         ...
     @matid.setter
-    def matid(self, arg1: typing.SupportsInt) -> None:
+    def matid(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def modelrbound(self) -> float:
         ...
     @modelrbound.setter
-    def modelrbound(self, arg1: typing.SupportsFloat) -> None:
+    def modelrbound(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def objid(self) -> int:
         ...
     @objid.setter
-    def objid(self, arg1: typing.SupportsInt) -> None:
+    def objid(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def objtype(self) -> int:
         ...
     @objtype.setter
-    def objtype(self, arg1: typing.SupportsInt) -> None:
+    def objtype(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def pos(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -5861,7 +6345,7 @@ class MjvGeom:
     def reflectance(self) -> float:
         ...
     @reflectance.setter
-    def reflectance(self, arg1: typing.SupportsFloat) -> None:
+    def reflectance(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def rgba(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -5873,13 +6357,13 @@ class MjvGeom:
     def segid(self) -> int:
         ...
     @segid.setter
-    def segid(self, arg1: typing.SupportsInt) -> None:
+    def segid(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def shininess(self) -> float:
         ...
     @shininess.setter
-    def shininess(self, arg1: typing.SupportsFloat) -> None:
+    def shininess(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def size(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -5891,25 +6375,43 @@ class MjvGeom:
     def specular(self) -> float:
         ...
     @specular.setter
-    def specular(self, arg1: typing.SupportsFloat) -> None:
+    def specular(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def texcoord(self) -> int:
         ...
     @texcoord.setter
-    def texcoord(self, arg1: typing.SupportsInt) -> None:
+    def texcoord(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def texid(self) -> int:
+        ...
+    @texid.setter
+    def texid(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def texrepeat(self) -> numpy.typing.NDArray[numpy.float32]:
+        ...
+    @texrepeat.setter
+    def texrepeat(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def texuniform(self) -> int:
+        ...
+    @texuniform.setter
+    def texuniform(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def transparent(self) -> int:
         ...
     @transparent.setter
-    def transparent(self, arg1: typing.SupportsInt) -> None:
+    def transparent(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def type(self) -> int:
         ...
     @type.setter
-    def type(self, arg1: typing.SupportsInt) -> None:
+    def type(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
 class MjvLight:
     __hash__: typing.ClassVar[None] = None
@@ -5939,19 +6441,19 @@ class MjvLight:
     def bulbradius(self) -> float:
         ...
     @bulbradius.setter
-    def bulbradius(self, arg1: typing.SupportsFloat) -> None:
+    def bulbradius(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def castshadow(self) -> int:
         ...
     @castshadow.setter
-    def castshadow(self, arg1: typing.SupportsInt) -> None:
+    def castshadow(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def cutoff(self) -> float:
         ...
     @cutoff.setter
-    def cutoff(self, arg1: typing.SupportsFloat) -> None:
+    def cutoff(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def diffuse(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -5969,25 +6471,25 @@ class MjvLight:
     def exponent(self) -> float:
         ...
     @exponent.setter
-    def exponent(self, arg1: typing.SupportsFloat) -> None:
+    def exponent(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def headlight(self) -> int:
         ...
     @headlight.setter
-    def headlight(self, arg1: typing.SupportsInt) -> None:
+    def headlight(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def id(self) -> int:
         ...
     @id.setter
-    def id(self, arg1: typing.SupportsInt) -> None:
+    def id(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def intensity(self) -> float:
         ...
     @intensity.setter
-    def intensity(self, arg1: typing.SupportsFloat) -> None:
+    def intensity(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def pos(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -5999,7 +6501,13 @@ class MjvLight:
     def range(self) -> float:
         ...
     @range.setter
-    def range(self, arg1: typing.SupportsFloat) -> None:
+    def range(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def softness(self) -> float:
+        ...
+    @softness.setter
+    def softness(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def specular(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -6011,13 +6519,13 @@ class MjvLight:
     def texid(self) -> int:
         ...
     @texid.setter
-    def texid(self, arg1: typing.SupportsInt) -> None:
+    def texid(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def type(self) -> int:
         ...
     @type.setter
-    def type(self, arg1: typing.SupportsInt) -> None:
+    def type(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
 class MjvOption:
     __hash__: typing.ClassVar[None] = None
@@ -6041,7 +6549,7 @@ class MjvOption:
     def bvh_depth(self) -> int:
         ...
     @bvh_depth.setter
-    def bvh_depth(self, arg1: typing.SupportsInt) -> None:
+    def bvh_depth(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def flags(self) -> numpy.typing.NDArray[numpy.uint8]:
@@ -6053,7 +6561,7 @@ class MjvOption:
     def flex_layer(self) -> int:
         ...
     @flex_layer.setter
-    def flex_layer(self, arg1: typing.SupportsInt) -> None:
+    def flex_layer(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def flexgroup(self) -> numpy.typing.NDArray[numpy.uint8]:
@@ -6065,7 +6573,7 @@ class MjvOption:
     def frame(self) -> int:
         ...
     @frame.setter
-    def frame(self, arg1: typing.SupportsInt) -> None:
+    def frame(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def geomgroup(self) -> numpy.typing.NDArray[numpy.uint8]:
@@ -6083,7 +6591,7 @@ class MjvOption:
     def label(self) -> int:
         ...
     @label.setter
-    def label(self, arg1: typing.SupportsInt) -> None:
+    def label(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def sitegroup(self) -> numpy.typing.NDArray[numpy.uint8]:
@@ -6119,25 +6627,25 @@ class MjvPerturb:
     def active(self) -> int:
         ...
     @active.setter
-    def active(self, arg1: typing.SupportsInt) -> None:
+    def active(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def active2(self) -> int:
         ...
     @active2.setter
-    def active2(self, arg1: typing.SupportsInt) -> None:
+    def active2(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def flexselect(self) -> int:
         ...
     @flexselect.setter
-    def flexselect(self, arg1: typing.SupportsInt) -> None:
+    def flexselect(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def localmass(self) -> float:
         ...
     @localmass.setter
-    def localmass(self, arg1: typing.SupportsFloat) -> None:
+    def localmass(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def localpos(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -6167,19 +6675,19 @@ class MjvPerturb:
     def scale(self) -> float:
         ...
     @scale.setter
-    def scale(self, arg1: typing.SupportsFloat) -> None:
+    def scale(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def select(self) -> int:
         ...
     @select.setter
-    def select(self, arg1: typing.SupportsInt) -> None:
+    def select(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def skinselect(self) -> int:
         ...
     @skinselect.setter
-    def skinselect(self, arg1: typing.SupportsInt) -> None:
+    def skinselect(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
 class MjvScene:
     def __copy__(self) -> MjvScene:
@@ -6190,7 +6698,7 @@ class MjvScene:
     def __init__(self) -> None:
         ...
     @typing.overload
-    def __init__(self, model: MjModel, maxgeom: typing.SupportsInt) -> None:
+    def __init__(self, model: MjModel, maxgeom: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def camera(self) -> tuple:
@@ -6199,7 +6707,7 @@ class MjvScene:
     def enabletransform(self) -> int:
         ...
     @enabletransform.setter
-    def enabletransform(self, arg1: typing.SupportsInt) -> None:
+    def enabletransform(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def flags(self) -> numpy.typing.NDArray[numpy.uint8]:
@@ -6229,7 +6737,7 @@ class MjvScene:
     def flexedgeopt(self) -> int:
         ...
     @flexedgeopt.setter
-    def flexedgeopt(self, arg1: typing.SupportsInt) -> None:
+    def flexedgeopt(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def flexface(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -6253,7 +6761,7 @@ class MjvScene:
     def flexfaceopt(self) -> int:
         ...
     @flexfaceopt.setter
-    def flexfaceopt(self, arg1: typing.SupportsInt) -> None:
+    def flexfaceopt(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def flexfaceused(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -6271,7 +6779,7 @@ class MjvScene:
     def flexskinopt(self) -> int:
         ...
     @flexskinopt.setter
-    def flexskinopt(self, arg1: typing.SupportsInt) -> None:
+    def flexskinopt(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def flextexcoord(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -6301,7 +6809,7 @@ class MjvScene:
     def flexvertopt(self) -> int:
         ...
     @flexvertopt.setter
-    def flexvertopt(self, arg1: typing.SupportsInt) -> None:
+    def flexvertopt(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def framergb(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -6313,7 +6821,7 @@ class MjvScene:
     def framewidth(self) -> int:
         ...
     @framewidth.setter
-    def framewidth(self, arg1: typing.SupportsInt) -> None:
+    def framewidth(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def geomorder(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -6331,31 +6839,31 @@ class MjvScene:
     def maxgeom(self) -> int:
         ...
     @maxgeom.setter
-    def maxgeom(self, arg1: typing.SupportsInt) -> None:
+    def maxgeom(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nflex(self) -> int:
         ...
     @nflex.setter
-    def nflex(self, arg1: typing.SupportsInt) -> None:
+    def nflex(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def ngeom(self) -> int:
         ...
     @ngeom.setter
-    def ngeom(self, arg1: typing.SupportsInt) -> None:
+    def ngeom(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nlight(self) -> int:
         ...
     @nlight.setter
-    def nlight(self, arg1: typing.SupportsInt) -> None:
+    def nlight(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def nskin(self) -> int:
         ...
     @nskin.setter
-    def nskin(self, arg1: typing.SupportsInt) -> None:
+    def nskin(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def rotate(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -6367,7 +6875,7 @@ class MjvScene:
     def scale(self) -> float:
         ...
     @scale.setter
-    def scale(self, arg1: typing.SupportsFloat) -> None:
+    def scale(self, arg1: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def skinfacenum(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -6403,13 +6911,13 @@ class MjvScene:
     def status(self) -> int:
         ...
     @status.setter
-    def status(self, arg1: typing.SupportsInt) -> None:
+    def status(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def stereo(self) -> int:
         ...
     @stereo.setter
-    def stereo(self, arg1: typing.SupportsInt) -> None:
+    def stereo(self, arg1: typing.SupportsInt | typing.SupportsIndex) -> None:
         ...
     @property
     def translate(self) -> numpy.typing.NDArray[numpy.float32]:
@@ -6422,7 +6930,7 @@ class _MjContactList:
     def __eq__(self, arg0: typing.Any) -> bool:
         ...
     @typing.overload
-    def __getitem__(self, arg0: typing.SupportsInt) -> MjContact:
+    def __getitem__(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> MjContact:
         ...
     @typing.overload
     def __getitem__(self, arg0: slice) -> _MjContactList:
@@ -6433,6 +6941,9 @@ class _MjContactList:
         ...
     @property
     def H(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
+    def adhesion(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @property
     def dim(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -6486,6 +6997,9 @@ class _MjContactList:
     def solreffriction(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @property
+    def surfacevel(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @property
     def vert(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
 class _MjDataActuatorViews:
@@ -6514,9 +7028,6 @@ class _MjDataActuatorViews:
         ...
     @property
     def moment(self) -> numpy.typing.NDArray[numpy.float64]:
-        ...
-    @moment.setter
-    def moment(self, arg1: typing.Any) -> None:
         ...
     @property
     def name(self) -> str:
@@ -6609,6 +7120,12 @@ class _MjDataBodyViews:
     def xipos(self, arg1: typing.Any) -> None:
         ...
     @property
+    def xiquat(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @xiquat.setter
+    def xiquat(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def xmat(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @xmat.setter
@@ -6668,6 +7185,12 @@ class _MjDataGeomViews:
     @xpos.setter
     def xpos(self, arg1: typing.Any) -> None:
         ...
+    @property
+    def xquat(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @xquat.setter
+    def xquat(self, arg1: typing.Any) -> None:
+        ...
 class _MjDataJointViews:
     def __repr__(self) -> str:
         ...
@@ -6688,6 +7211,12 @@ class _MjDataJointViews:
         ...
     @property
     def name(self) -> str:
+        ...
+    @property
+    def plastic(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @plastic.setter
+    def plastic(self, arg1: typing.Any) -> None:
         ...
     @property
     def qLDiagInv(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -6836,32 +7365,14 @@ class _MjDataSiteViews:
     @xpos.setter
     def xpos(self, arg1: typing.Any) -> None:
         ...
+    @property
+    def xquat(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @xquat.setter
+    def xquat(self, arg1: typing.Any) -> None:
+        ...
 class _MjDataTendonViews:
     def __repr__(self) -> str:
-        ...
-    @property
-    def J(self) -> numpy.typing.NDArray[numpy.float64]:
-        ...
-    @J.setter
-    def J(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def J_colind(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @J_colind.setter
-    def J_colind(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def J_rowadr(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @J_rowadr.setter
-    def J_rowadr(self, arg1: typing.Any) -> None:
-        ...
-    @property
-    def J_rownnz(self) -> numpy.typing.NDArray[numpy.int32]:
-        ...
-    @J_rownnz.setter
-    def J_rownnz(self, arg1: typing.Any) -> None:
         ...
     @property
     def id(self) -> int:
@@ -6874,6 +7385,12 @@ class _MjDataTendonViews:
         ...
     @property
     def name(self) -> str:
+        ...
+    @property
+    def plastic(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @plastic.setter
+    def plastic(self, arg1: typing.Any) -> None:
         ...
     @property
     def velocity(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -6909,7 +7426,7 @@ class _MjModelActuatorViews:
     def actadr(self, arg1: typing.Any) -> None:
         ...
     @property
-    def actlimited(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def actlimited(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @actlimited.setter
     def actlimited(self, arg1: typing.Any) -> None:
@@ -6945,7 +7462,7 @@ class _MjModelActuatorViews:
     def cranklength(self, arg1: typing.Any) -> None:
         ...
     @property
-    def ctrllimited(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def ctrllimited(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @ctrllimited.setter
     def ctrllimited(self, arg1: typing.Any) -> None:
@@ -6969,7 +7486,7 @@ class _MjModelActuatorViews:
     def dyntype(self, arg1: typing.Any) -> None:
         ...
     @property
-    def forcelimited(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def forcelimited(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @forcelimited.setter
     def forcelimited(self, arg1: typing.Any) -> None:
@@ -7254,7 +7771,7 @@ class _MjModelEqualityViews:
     def __repr__(self) -> str:
         ...
     @property
-    def active0(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def active0(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @active0.setter
     def active0(self, arg1: typing.Any) -> None:
@@ -7324,6 +7841,12 @@ class _MjModelGeomViews:
         ...
     @bodyid.setter
     def bodyid(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def castshadow(self) -> numpy.typing.NDArray[numpy.bool]:
+        ...
+    @castshadow.setter
+    def castshadow(self, arg1: typing.Any) -> None:
         ...
     @property
     def conaffinity(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -7491,6 +8014,12 @@ class _MjModelHfieldViews:
     def nrow(self, arg1: typing.Any) -> None:
         ...
     @property
+    def pathadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @pathadr.setter
+    def pathadr(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def size(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @size.setter
@@ -7536,6 +8065,12 @@ class _MjModelJointViews:
     def damping(self, arg1: typing.Any) -> None:
         ...
     @property
+    def dampingpoly(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @dampingpoly.setter
+    def dampingpoly(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def dofadr(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
     @dofadr.setter
@@ -7569,7 +8104,7 @@ class _MjModelJointViews:
     def jntid(self, arg1: typing.Any) -> None:
         ...
     @property
-    def limited(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def limited(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @limited.setter
     def limited(self, arg1: typing.Any) -> None:
@@ -7588,6 +8123,12 @@ class _MjModelJointViews:
         ...
     @parentid.setter
     def parentid(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def plasticadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @plasticadr.setter
+    def plasticadr(self, arg1: typing.Any) -> None:
         ...
     @property
     def pos(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -7638,10 +8179,22 @@ class _MjModelJointViews:
     def solref(self, arg1: typing.Any) -> None:
         ...
     @property
+    def springyield(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @springyield.setter
+    def springyield(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def stiffness(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @stiffness.setter
     def stiffness(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def stiffnesspoly(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @stiffnesspoly.setter
+    def stiffnesspoly(self, arg1: typing.Any) -> None:
         ...
     @property
     def type(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -7689,6 +8242,12 @@ class _MjModelKeyframeViews:
     def name(self) -> str:
         ...
     @property
+    def plastic(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @plastic.setter
+    def plastic(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def qpos(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @qpos.setter
@@ -7710,7 +8269,7 @@ class _MjModelLightViews:
     def __repr__(self) -> str:
         ...
     @property
-    def active(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def active(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @active.setter
     def active(self, arg1: typing.Any) -> None:
@@ -7734,7 +8293,7 @@ class _MjModelLightViews:
     def bodyid(self, arg1: typing.Any) -> None:
         ...
     @property
-    def castshadow(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def castshadow(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @castshadow.setter
     def castshadow(self, arg1: typing.Any) -> None:
@@ -7869,7 +8428,7 @@ class _MjModelMaterialViews:
     def texrepeat(self, arg1: typing.Any) -> None:
         ...
     @property
-    def texuniform(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def texuniform(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @texuniform.setter
     def texuniform(self, arg1: typing.Any) -> None:
@@ -7900,6 +8459,12 @@ class _MjModelMeshViews:
         ...
     @property
     def name(self) -> str:
+        ...
+    @property
+    def pathadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @pathadr.setter
+    def pathadr(self, arg1: typing.Any) -> None:
         ...
     @property
     def texcoordadr(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -8205,6 +8770,12 @@ class _MjModelSkinViews:
     def name(self) -> str:
         ...
     @property
+    def pathadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @pathadr.setter
+    def pathadr(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def rgba(self) -> numpy.typing.NDArray[numpy.float32]:
         ...
     @rgba.setter
@@ -8232,6 +8803,24 @@ class _MjModelTendonViews:
     def __repr__(self) -> str:
         ...
     @property
+    def J_colind(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @J_colind.setter
+    def J_colind(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def J_rowadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @J_rowadr.setter
+    def J_rowadr(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def J_rownnz(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @J_rownnz.setter
+    def J_rownnz(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def _adr(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
     @_adr.setter
@@ -8242,6 +8831,12 @@ class _MjModelTendonViews:
         ...
     @_damping.setter
     def _damping(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def _dampingpoly(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @_dampingpoly.setter
+    def _dampingpoly(self, arg1: typing.Any) -> None:
         ...
     @property
     def _frictionloss(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -8274,7 +8869,7 @@ class _MjModelTendonViews:
     def _lengthspring(self, arg1: typing.Any) -> None:
         ...
     @property
-    def _limited(self) -> numpy.typing.NDArray[numpy.uint8]:
+    def _limited(self) -> numpy.typing.NDArray[numpy.bool]:
         ...
     @_limited.setter
     def _limited(self, arg1: typing.Any) -> None:
@@ -8340,6 +8935,18 @@ class _MjModelTendonViews:
     def _stiffness(self, arg1: typing.Any) -> None:
         ...
     @property
+    def _stiffnesspoly(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @_stiffnesspoly.setter
+    def _stiffnesspoly(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def _type(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @_type.setter
+    def _type(self, arg1: typing.Any) -> None:
+        ...
+    @property
     def _user(self) -> numpy.typing.NDArray[numpy.float64]:
         ...
     @_user.setter
@@ -8357,14 +8964,38 @@ class _MjModelTendonViews:
     @property
     def name(self) -> str:
         ...
+    @property
+    def plasticadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @plasticadr.setter
+    def plasticadr(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def springyield(self) -> numpy.typing.NDArray[numpy.float64]:
+        ...
+    @springyield.setter
+    def springyield(self, arg1: typing.Any) -> None:
+        ...
 class _MjModelTextureViews:
     def __repr__(self) -> str:
         ...
     @property
-    def adr(self) -> numpy.typing.NDArray[numpy.int32]:
+    def adr(self) -> numpy.typing.NDArray[numpy.int64]:
         ...
     @adr.setter
     def adr(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def colorspace(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @colorspace.setter
+    def colorspace(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def contenttypeadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @contenttypeadr.setter
+    def contenttypeadr(self, arg1: typing.Any) -> None:
         ...
     @property
     def data(self) -> numpy.typing.NDArray[numpy.uint8]:
@@ -8389,6 +9020,12 @@ class _MjModelTextureViews:
         ...
     @nchannel.setter
     def nchannel(self, arg1: typing.Any) -> None:
+        ...
+    @property
+    def pathadr(self) -> numpy.typing.NDArray[numpy.int32]:
+        ...
+    @pathadr.setter
+    def pathadr(self, arg1: typing.Any) -> None:
         ...
     @property
     def type(self) -> numpy.typing.NDArray[numpy.int32]:
@@ -8446,7 +9083,7 @@ class _MjSolverStatList:
     def __eq__(self, arg0: typing.Any) -> bool:
         ...
     @typing.overload
-    def __getitem__(self, arg0: typing.SupportsInt) -> MjSolverStat:
+    def __getitem__(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> MjSolverStat:
         ...
     @typing.overload
     def __getitem__(self, arg0: slice) -> _MjSolverStatList:
@@ -8481,7 +9118,7 @@ class _MjTimerStatList:
     def __eq__(self, arg0: typing.Any) -> bool:
         ...
     @typing.overload
-    def __getitem__(self, arg0: typing.SupportsInt) -> MjTimerStat:
+    def __getitem__(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> MjTimerStat:
         ...
     @typing.overload
     def __getitem__(self, arg0: mujoco._enums.mjtTimer) -> MjTimerStat:
@@ -8504,7 +9141,7 @@ class _MjWarningStatList:
     def __eq__(self, arg0: typing.Any) -> bool:
         ...
     @typing.overload
-    def __getitem__(self, arg0: typing.SupportsInt) -> MjWarningStat:
+    def __getitem__(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> MjWarningStat:
         ...
     @typing.overload
     def __getitem__(self, arg0: mujoco._enums.mjtWarning) -> MjWarningStat:
@@ -8522,9 +9159,13 @@ class _MjWarningStatList:
     @property
     def number(self) -> numpy.typing.NDArray[numpy.int32]:
         ...
-def _recompile_spec_addr(arg0: typing.SupportsInt, arg1: MjModel, arg2: MjData) -> tuple:
+def _recompile_spec_addr(spec_addr: typing.SupportsInt | typing.SupportsIndex, m: MjModel, d: MjData, vfs_addr: typing.SupportsInt | typing.SupportsIndex = 0) -> tuple:
     ...
 def mjv_averageCamera(cam1: MjvGLCamera, cam2: MjvGLCamera) -> MjvGLCamera:
     """
     Return the average of two OpenGL cameras.
+    """
+def mjv_camera2GLCamera(m: MjModel, d: MjData, cam: MjvCamera) -> MjvGLCamera:
+    """
+    Converts a mjvCamera to a mjvGLCamera.
     """

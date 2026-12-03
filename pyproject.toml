@@ -31,7 +31,7 @@ dependencies = [
     "httpx",
     "msgpack",
     "msgpack-numpy==0.4.8",
-    "mujoco",
+    "mujoco==4.0.1",
     "numpy",
     "opencv-python-headless",
     "opentelemetry-api>=1.42",  # no-op span surface; the SDK ships in the `telemetry` extra
@@ -221,6 +221,11 @@ positronic = false
 configuronic = false
 pos3 = false
 positronic-franka = false
+# MuJoCo 4.0.1 came out after `exclude-newer`. `mujoco` pins the other three packages exactly.
+mujoco = "2026-11-12T00:00:00Z"
+mujoco-core = "2026-11-12T00:00:00Z"
+mujoco-studio = "2026-11-12T00:00:00Z"
+mujoco-studio-wasm = "2026-11-12T00:00:00Z"
 # One week before the release of the pinned `dreamlabs-client`; no release of it is older than `exclude-newer`.
 dreamlabs-client = "2026-10-27T00:00:00Z"
 
