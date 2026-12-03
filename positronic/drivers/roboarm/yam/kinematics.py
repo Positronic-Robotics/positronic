@@ -74,7 +74,7 @@ class ClearBodies(NamedTuple):
     rotations: np.ndarray  # B x 3 x 3
 
 
-def into_range(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+def _into_range(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
     """``q`` inside ``[lower, upper]``: a joint out of range turns a full turn back in where that fits, as the same
     pose, and is clipped to its limit where it does not."""
     q = np.where((q > upper) & (q - 2 * np.pi >= lower), q - 2 * np.pi, q)
@@ -363,7 +363,7 @@ class YamKinematics:
                 target.rotation.as_quat,
                 rot_weight=0.5,
             )
-            q = into_range(qpos[self._qpos_ids], lower, upper)
+            q = _into_range(qpos[self._qpos_ids], lower, upper)
             reached = self.fk(q)
             rot_err = (reached.rotation.inv * target.rotation).angle
             rot_err = min(rot_err, 2 * np.pi - rot_err)
