@@ -165,4 +165,5 @@ class Image16Signal(Signal[np.ndarray]):
         return image
 
     def _values_at(self, indices: IndicesLike) -> Sequence[np.ndarray]:
-        return LazySequence(np.arange(len(self))[indices].tolist(), self._decode)
+        rows = range(*indices.indices(len(self))) if isinstance(indices, slice) else [int(i) for i in indices]
+        return LazySequence(rows, self._decode)

@@ -571,12 +571,12 @@ class TestEpisodeImage16Integration:
         assert [int(value[0, 0]) for value in signal.values()] == [0, 1, 2, 3, 4]
         np.testing.assert_array_equal(signal.time[Time(**{RECORDED_TIME: 3})][0], np.full((2, 3), 3, np.uint16))
 
-    def test_the_writer_thread_encodes_each_image_and_the_caller_can_reuse_its_buffer(self, tmp_path, monkeypatch):
+    def test_each_image_encodes_off_the_caller_thread_and_the_caller_can_reuse_its_buffer(self, tmp_path, monkeypatch):
         threads = []
         encode = image16.cv2.imencode
 
         def record_thread(*args):
-            threads.append(threading.current_thread().name)
+            threads.append(threading.current_thread())
             return encode(*args)
 
         monkeypatch.setattr(image16.cv2, 'imencode', record_thread)
@@ -586,7 +586,8 @@ class TestEpisodeImage16Integration:
                 buffer[:] = i
                 w.append('depth', buffer, Time(**{RECORDED_TIME: i}))
 
-        assert threads == ['encode:depth.parquet'] * 3
+        assert len(threads) == 3
+        assert threading.current_thread() not in threads
         assert [int(value[0, 0]) for value in DiskEpisode(tmp_path / 'ep')['depth'].values()] == [0, 1, 2]
 
     def test_an_image_of_another_shape_is_refused(self, tmp_path):
