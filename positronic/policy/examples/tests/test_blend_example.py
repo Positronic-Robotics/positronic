@@ -25,3 +25,15 @@ def test_the_rig_gets_the_mix_only_on_the_step_where_the_manager_sends_commands(
         },
     )
     assert idle_again == Step({'joint': 2.0}, 10, ALONE)
+
+
+def test_the_manager_gets_more_of_the_mix_when_the_base_is_less_confident():
+    idle, unsure, more_unsure = runpy.run_path(str(SCRIPT))['by_confidence']()
+    assert idle == Step({'joint': 1.0}, 10, ALONE | {'base.confidence': 0.5})
+    mixed = {CONTROL_SOURCE: 'mix', CONTROL_USES: '["base", "manager"]', 'shadow.base.joint': 1.0}
+    assert unsure == Step(
+        {'joint': 1.25}, 10, mixed | {CONTROL_WEIGHT: 0.25, 'base.confidence': 0.75, 'shadow.manager.joint': 2.0}
+    )
+    assert more_unsure == Step(
+        {'joint': 1.75}, 10, mixed | {CONTROL_WEIGHT: 0.75, 'base.confidence': 0.25, 'shadow.manager.joint': 2.0}
+    )

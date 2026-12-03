@@ -122,6 +122,23 @@ def test_blend_mixes_while_the_manager_sends_commands_and_gives_the_base_alone_o
     )
 
 
+def test_blend_takes_the_weight_of_each_mixed_step_from_the_base_s_step(runtime):
+    base = Script(*(Step({TARGET_GRIP: 0.0}, 10, {'doubt': d}) for d in (0.5, 0.25, 1.0)))
+    manager = Script(Step({}, 10), Step({TARGET_GRIP: 1.0}, 10), Step({TARGET_GRIP: 1.0}, 10))
+    with closing(runtime.start(Blend(base, manager, weight=lambda step: step.outputs['doubt']))) as run:
+        steps = [run.send({}) for _ in range(3)]
+    assert [step.outputs[control.CONTROL_WEIGHT] for step in steps] == [0.0, 0.25, 1.0]
+    assert [step.outputs[SOURCE] for step in steps] == ['base', 'mix', 'manager']
+    assert [step.commands[TARGET_GRIP] for step in steps] == pytest.approx([0.0, 0.25, 1.0])
+
+
+def test_blend_refuses_a_weight_from_the_base_s_step_outside_zero_to_one(runtime):
+    manager = Script(Step({TARGET_GRIP: 1.0}, 10))
+    with closing(runtime.start(Blend(Script(Step({TARGET_GRIP: 0.0}, 10)), manager, weight=lambda _: 1.5))) as run:
+        with pytest.raises(ValueError, match='not in'):
+            run.send({})
+
+
 def test_after_the_base_ends_the_manager_drives_alone_until_it_sends_no_commands(runtime):
     base = Script(Step({TARGET_GRIP: 0.0}, 10), PolicyEnd.COMPLETE)
     manager = Script(Step({TARGET_GRIP: 1.0}, 10), Step({TARGET_GRIP: 0.8}, 10), Step({}, 10))
