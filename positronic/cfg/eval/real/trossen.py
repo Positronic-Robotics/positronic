@@ -11,8 +11,8 @@ from positronic.eval import keys as eval_keys
 
 
 def _trials(instruction: str, timeout: float | None, trial_count: int) -> list[Task]:
-    """Each trial moves the arm to the nominal pose. A person sets the scene."""
-    start = {eval_keys.ARM: command.JointPosition(np.asarray(TROSSEN_NOMINAL_JOINTS))}
+    """Each trial moves the arm to the nominal pose and opens the gripper. A person sets the scene."""
+    start = {eval_keys.ARM: command.JointPosition(np.asarray(TROSSEN_NOMINAL_JOINTS)), eval_keys.GRIPPER: 0.0}
     return [
         Task(
             instruction=instruction,

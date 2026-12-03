@@ -318,8 +318,8 @@ of the target and lags the hand by 32 ms. The station has no camera, so the pers
      --output_dir=~/datasets/trossen_demos
    ```
 
-   Each trial moves the arm to `TROSSEN_NOMINAL_JOINTS` before Ready. At the end of the run the arm goes back to its
-   rest pose, because the controller holds the arm only there.
+   Each trial moves the arm to `TROSSEN_NOMINAL_JOINTS` and opens the gripper before Ready. At the end of the run
+   the arm goes back to its rest pose, because the controller holds the arm only there.
 3. In the headset, press B for Ready, and A for control. Use the trigger for the grip. Hold B for 1 s for Complete.
 
 ## Time a run with no person

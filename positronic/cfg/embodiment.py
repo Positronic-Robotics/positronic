@@ -108,7 +108,7 @@ def trossen(robot_arm, cameras):
         descriptor='trossen',
         observations=observations,
         commands=commands,
-        prepare_handlers={eval_keys.ARM: robot_arm.sync_move},
+        prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip},
         static_meta=ROBOT_STATIC_META,
         meta_source=robot_arm.robot_meta,
         ready_handlers={name: cam.ready for name, cam in cameras.items()},

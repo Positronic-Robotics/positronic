@@ -8,6 +8,7 @@ import numpy as np
 
 from positronic import geom, keys
 from positronic.cfg import embodiment
+from positronic.cfg.eval.real import trossen as trossen_eval
 from positronic.cfg.hardware import camera, roboarm
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.roboarm import keys as roboarm_keys
@@ -66,13 +67,20 @@ def test_the_fake_droid_declares_what_the_real_droid_declares(monkeypatch):
     assert set(fake.arm_meta_sources) == set(real.arm_meta_sources)
 
 
-def test_the_trossen_states_its_poses_at_gripper_and_moves_the_arm_for_a_trial():
-    built = embodiment.trossen.target(MagicMock(), cameras={})
+def test_the_trossen_states_its_poses_at_gripper_and_moves_the_arm_and_the_fingers_for_a_trial():
+    robot_arm = MagicMock()
+    built = embodiment.trossen.target(robot_arm, cameras={})
 
     assert isinstance(built, Embodiment)
     assert built.static_meta == ROBOT_STATIC_META
-    assert set(built.prepare_handlers) == {eval_keys.ARM}
+    assert built.prepare_handlers == {eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip}
     assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP}
+
+
+def test_each_trossen_trial_starts_with_the_gripper_open():
+    tasks = trossen_eval._trials('pick up the roll of tape', 60.0, 3)
+
+    assert [task.prepare_args[eval_keys.GRIPPER] for task in tasks] == [0.0, 0.0, 0.0]
 
 
 def test_loading_the_configs_imports_no_yam_code():
