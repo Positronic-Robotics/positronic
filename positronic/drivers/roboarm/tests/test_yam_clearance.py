@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 sk = pytest.importorskip('shared_kinematics')
 
-# The error of a side that is measured on the rig: the arm must keep at least this clearance where it really is
+# The least clearance of each part of the arm from each side, where the arm really is
 LEAST_CLEARANCE_M = 0.003
 # A target past each side: joint 1 turns toward the other arm; the grip point goes 0.1 m under the desk top
 PAST = {
@@ -60,6 +60,6 @@ def test_the_yam_clearances_keep_the_arm_off_each_side_under_the_worst_faults(si
 
 
 def test_with_no_pad_margin_the_fingertips_come_closer_to_the_desk_than_the_least_clearance(judge_model):
-    """The check above has teeth: the clearance of the shared-kinematics defaults is too small for it."""
+    """With the shared-kinematics defaults the fingertips come closer to the desk than ``LEAST_CLEARANCE_M``."""
     box = sk.Box(sides=harness.guard_box().sides)
     assert _least_clearance(harness.DESK_TOP.name, box, 1.0, judge_model) < LEAST_CLEARANCE_M
