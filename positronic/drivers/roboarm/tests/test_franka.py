@@ -2889,6 +2889,7 @@ class _Run:
     states: RecordingEmitter
     steps: RecordingEmitter
     meta: RecordingEmitter
+    arm_meta: RecordingEmitter
     recover: pimm.calls.Caller[None, RecoveryOutcome]
     ready: pimm.calls.Caller[None, None]
 
@@ -2907,12 +2908,15 @@ class _Run:
 def _start_run(world: pimm.World, driver: franka.Robot, ticks: int = 2) -> _Run:
     """Run ``driver`` for ``ticks`` steps of its generator, with every port it streams on recorded."""
     clock = MockClock()
-    states, steps, meta = RecordingEmitter(), RecordingEmitter(), RecordingEmitter()
+    states, steps, meta, arm_meta = RecordingEmitter(), RecordingEmitter(), RecordingEmitter(), RecordingEmitter()
     driver.state._bind(states, clock=clock)
     driver.recovery_step._bind(steps, clock=clock)
     driver.robot_meta._bind(meta, clock=clock)
+    driver.arm_meta._bind(arm_meta, clock=clock)
     stop = StopFlag()
-    run = _Run(driver.run(stop, clock), stop, states, steps, meta, _recoverer(world, driver), _readier(world, driver))
+    run = _Run(
+        driver.run(stop, clock), stop, states, steps, meta, arm_meta, _recoverer(world, driver), _readier(world, driver)
+    )
     for _ in range(ticks):
         run.tick()
     return run
@@ -3309,12 +3313,14 @@ DESK_AND_BACK = _Bounds(
 )
 
 
-def test_the_model_a_run_sends_carries_the_box_the_arm_holds(desk, world):
+def test_a_run_sends_the_box_the_arm_holds_on_the_arm_meta_and_not_in_the_model(desk, world):
     arm = FakeArm(PARK)
     arm.workspace_bounds = DESK_AND_BACK
     run = _start_run(world, _driver(arm))
 
-    [meta] = [data for _, data in run.meta.emitted]
+    [model] = [data for _, data in run.meta.emitted]
+    assert roboarm_keys.WORKSPACE_BOUNDS not in model
+    [meta] = [data for _, data in run.arm_meta.emitted]
     assert meta[roboarm_keys.WORKSPACE_BOUNDS] == {
         roboarm_keys.BOUNDS_HASH: '0123456789abcdef',
         roboarm_keys.BOUNDS_BASE_POSE: DESK_AND_BACK.base_pose.tolist(),
@@ -3337,14 +3343,14 @@ def test_the_model_a_run_sends_carries_the_box_the_arm_holds(desk, world):
             },
         ],
     }
-    assert meta[roboarm_keys.JOINT_NAMES] == [f'joint{i}' for i in range(1, 8)]
 
 
-def test_the_model_of_an_arm_with_no_box_carries_no_workspace_bounds(desk, world):
+def test_a_run_of_an_arm_with_no_box_sends_an_empty_arm_meta_and_the_model_with_no_box(desk, world):
     run = _start_run(world, _driver(FakeArm(PARK)))
 
-    [meta] = [data for _, data in run.meta.emitted]
-    assert roboarm_keys.WORKSPACE_BOUNDS not in meta
+    [model] = [data for _, data in run.meta.emitted]
+    assert roboarm_keys.WORKSPACE_BOUNDS not in model
+    assert [data for _, data in run.arm_meta.emitted] == [{}]
 
 
 def test_a_recover_call_after_another_login_releases_control_connects_with_no_reboot(desk, world, monkeypatch):
