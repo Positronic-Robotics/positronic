@@ -14,8 +14,8 @@ overlap, also when a message is late, lost or out of order, or never comes. An a
 any time.
 An arm also keeps clear a proposal that it granted, until the other arm commits or drops it.
 
-An arm that will not move again in its run sends a final claim. The other arm then commits each proposal that is clear
-of that claim without a grant.
+An arm that will not move again in its run sends a final claim. When that claim names the current run of the other
+arm, the other arm commits each proposal that is clear of it without a grant.
 """
 
 from collections.abc import Sequence
@@ -46,7 +46,7 @@ class ProposalOutcome(Enum):
     """How a proposal ends when the arm makes it."""
 
     OPENED = 'opened'  # it waits for a grant of the other arm
-    TAKEN = 'taken'  # it is the claim at once, as the other arm sent a final claim
+    TAKEN = 'taken'  # it is the claim at once, as the other arm sent a final claim in this run
     REFUSED = 'refused'  # the arm keeps that space clear, a proposal is open, or the other arm wins the tie
 
 
@@ -60,6 +60,7 @@ class Claim:
     proposal: Proposal | None
     granted: Grant | None
     final: bool = False  # the arm does not move again in this run
+    heard_run: int | None = None  # the run of the other arm in the last message that this arm took
 
 
 def _row_dot(u: np.ndarray, v: np.ndarray) -> np.ndarray:
@@ -220,7 +221,8 @@ class ArmToArm:
         """The message to send to the other arm."""
         self._seq += 1
         self.changed = False
-        return Claim(self.run, self._seq, self.capsules, self.proposal, self._granted, self.final)
+        heard_run = None if self._other is None else self._other.run
+        return Claim(self.run, self._seq, self.capsules, self.proposal, self._granted, self.final, heard_run)
 
     def _settle(self) -> None:
         """Drop the own proposal where it overlaps the space kept clear, and grant the proposal of the other arm where
@@ -229,7 +231,7 @@ class ArmToArm:
             self.proposal = None
             self.changed = True
         other = self._other
-        if self.proposal is not None and other is not None and other.final:
+        if self.proposal is not None and other is not None and other.final and other.heard_run == self.run:
             self.capsules, self.proposal = self.proposal.capsules, None
             self.changed = True
         if other is None or other.proposal is None:

@@ -121,6 +121,16 @@ def test_a_lost_grant_commits_nothing_until_the_next_message_comes():
 
 def test_a_late_grant_of_a_dropped_proposal_commits_nothing():
     left, right = _pair()
+    assert right.propose(capsule([1.0, 0.0, 0.0], [0.2, 0.0, 0.0])) is ProposalOutcome.OPENED
+    left.receive(right.message())  # left grants it
+    late = left.message()
+    right.finish()  # right drops its proposal before the grant comes
+    right.receive(late)
+    assert right.proposal is None and np.array_equal(right.capsules, capsule([1.0, 0.0, 0.0]))
+
+
+def test_an_older_grant_after_the_commit_changes_nothing():
+    left, right = _pair()
     assert right.propose(capsule([1.0, 0.0, 0.0], [-0.1, 0.0, 0.0])) is ProposalOutcome.OPENED
     left.receive(right.message())  # left grants it
     late = left.message()
@@ -176,6 +186,22 @@ def test_after_a_final_claim_a_clear_proposal_commits_without_a_grant():
     move = capsule([-1.0, 0.0, 0.0], [0.5, 0.0, 0.0])
     assert left.propose(move) is ProposalOutcome.TAKEN
     assert np.array_equal(left.capsules, move) and left.proposal is None
+
+
+def test_final_claims_from_before_a_restart_of_both_arms_let_nothing_in_without_a_grant():
+    """A port keeps its last message, so each restarted arm can first read the final claim of the old run."""
+    left, right = _pair()
+    left.finish()
+    right.finish()
+    stale_left, stale_right = left.message(), right.message()
+    left = ArmToArm(capsule([-1.0, 0.0, 0.0]), run=2, wins_ties=True)
+    right = ArmToArm(capsule([1.0, 0.0, 0.0]), run=2, wins_ties=False)
+    left.receive(stale_right)
+    right.receive(stale_left)
+    assert left.propose(capsule([-1.0, 0.0, 0.0], [0.1, 0.0, 0.0])) is ProposalOutcome.OPENED
+    assert right.propose(capsule([1.0, 0.0, 0.0], [-0.1, 0.0, 0.0])) is ProposalOutcome.OPENED
+    _exchange(left, right)
+    assert not overlap(left.capsules, right.capsules)
 
 
 @dataclass
