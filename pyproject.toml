@@ -276,14 +276,31 @@ addopts = [
     "-n", "auto",
     # Needs the `libero` extra and OSMesa; `libero-e2e.yaml` runs it by path, which `--ignore` allows.
     "--ignore=positronic/simulator/libero/tests/test_e2e.py",
-    # Needs the `scenes` extra; the `scenes` job of `unit-test.yaml` runs it by path.
+    # Each path below imports a package of an extra. The job of that extra in `unit-test.yaml` runs it by this same
+    # path, which `--ignore` allows. That job fails if the package is missing.
     "--ignore=positronic/simulator/mujoco/tests/test_scene_builder.py",
+    "--ignore=positronic/vendors/dream/tests/test_server.py",
+    "--ignore=positronic/vendors/lerobot/tests",
+    "--ignore=positronic/vendors/lerobot_0_3_3/tests",
+    "--ignore=positronic/vendors/llm/tests/test_client.py",
+    "--ignore=positronic/vendors/llm/tests/test_policy.py",
+    "--ignore=positronic/vendors/llm/tests/test_rollout.py",
+    "--ignore=positronic/vendors/llm/tests/test_server.py",
+    "--ignore=positronic/vendors/molmoact2/tests/test_policy.py",
+    "--ignore=positronic/vendors/molmoact2/tests/test_server.py",
+    "--ignore=positronic/vendors/openpi/tests/test_server.py",
+    # TODO: no CI job runs these two. Each needs the native environment of its serving image.
+    "--ignore=positronic/vendors/flux3_action/serving/tests/test_native.py",
+    "--ignore=positronic/vendors/gr00t/serving/tests/test_native.py",
+    # A test in a file that the default run keeps can need an extra too. The job of that extra selects it with `-m ''`.
+    "-m", "not extra",
 ]
 filterwarnings = [
     "ignore:.*DISPLAY environment variable is missing:glfw.GLFWError",
 ]
 markers = [
     "endpoint: what a served endpoint must do. Runs in-process, or against the endpoint POSITRONIC_ENDPOINT_WIRE, _HOST and _PORT name",
+    "extra(name): needs a package of the extra `name`. The default run deselects it, and the job of that extra runs it",
 ]
 
 [tool.coverage.run]
