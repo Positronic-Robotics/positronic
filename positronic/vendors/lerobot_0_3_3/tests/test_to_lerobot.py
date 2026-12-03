@@ -1,7 +1,9 @@
+import importlib.util
 import json
 import pickle
 import subprocess
 import sys
+from importlib import resources
 
 import numpy as np
 import pytest
@@ -18,6 +20,8 @@ from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
 
 pytest.importorskip('lerobot')
+
+from lerobot.configs.train import TRAIN_CONFIG_NAME, TrainPipelineConfig  # noqa: E402
 
 from positronic.vendors.lerobot_0_3_3.tests import records  # noqa: E402
 from positronic.vendors.lerobot_0_3_3.to_lerobot import EpisodeDictDataset  # noqa: E402
@@ -96,3 +100,20 @@ def test_the_convert_command_of_the_dagger_model_converts_the_training_data_of_a
     width = 8 * len(arms)
     assert (info['features']['observation.state']['shape'], info['features']['action']['shape']) == ([width], [width])
     assert sum(name.startswith('observation.images.') for name in info['features']) == len(cameras)
+
+
+# LeRobot 0.3.3 installs no `torchcodec` on Linux aarch64.
+@pytest.mark.parametrize(('installed', 'backend'), [(True, 'torchcodec'), (False, 'pyav')])
+def test_the_train_config_reads_videos_with_pyav_when_torchcodec_is_absent(monkeypatch, installed, backend):
+    find_spec = importlib.util.find_spec
+    spec = find_spec('json')
+
+    def fake_find_spec(name, *args):
+        if name == 'torchcodec':
+            return spec if installed else None
+        return find_spec(name, *args)
+
+    monkeypatch.setattr(importlib.util, 'find_spec', fake_find_spec)
+    path = resources.files('positronic.vendors.lerobot_0_3_3').joinpath(TRAIN_CONFIG_NAME)
+    config = TrainPipelineConfig.from_pretrained(str(path))
+    assert config.dataset.video_backend == backend
