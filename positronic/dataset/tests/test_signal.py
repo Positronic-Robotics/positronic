@@ -506,6 +506,14 @@ class TestCoreSignalTime:
             (50, Time(**{RECORDED_TIME: 5500})),
         ]
 
+    def test_a_covering_grid_reaches_the_finish_on_each_timeline(self):
+        grid = covering_grid(Time(a=0, b=0), Time(a=10, b=100), Time(a=10, b=10))
+        assert len(grid) == 11 and grid[10] == Time(a=100, b=100)
+
+    def test_a_covering_grid_refuses_a_step_of_0_on_a_timeline_that_must_move(self):
+        with pytest.raises(ValueError, match='A step of 0'):
+            covering_grid(Time(a=0, b=0), Time(a=10, b=100), Time(a=10, b=0))
+
     def test_a_covering_grid_ends_at_the_finish_when_the_finish_is_on_the_grid(self, sig_simple):
         grid = covering_grid(
             Time(**{RECORDED_TIME: 1000}), Time(**{RECORDED_TIME: 5000}), Time(**{RECORDED_TIME: 1000})
