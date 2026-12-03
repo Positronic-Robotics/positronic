@@ -78,15 +78,31 @@ def test_a_here_string_opens_no_heredoc(opener):
         '"Use <<EOF for input"',
         "'Use <<EOF for input'",
         "$'it\\'s <<EOF here'",
-        '$((1 << 2))',
+        '$((1 <<EOF))',
+        '${x:- <<EOF }',
+        '"${x:-"Use <<EOF here"}"',
         '# <<EOF',
         "# don't\necho 'Use <<EOF for input'",
     ],
-    ids=['double-quote', 'single-quote', 'ansi-c-quote', 'arithmetic', 'comment', 'apostrophe-in-comment'],
+    ids=[
+        'double-quote',
+        'single-quote',
+        'ansi-c-quote',
+        'arithmetic',
+        'parameter',
+        'quote-in-parameter-in-quote',
+        'comment',
+        'apostrophe-in-comment',
+    ],
 )
 def test_a_heredoc_opener_that_the_shell_reads_as_text_drops_no_line(text):
-    cmd = f"printf '%s' {text} > body.md\ngh pr create --body-file body.md"
+    cmd = f"printf '%s' {text} > body.md\ngh pr create --body-file body.md\nEOF"
     assert bash_command.strip_heredoc_bodies(cmd, bash_command.ANY_HEREDOC) == cmd
+
+
+def test_a_heredoc_body_with_no_terminator_drops_no_line():
+    cmd = "cat <<'EOF'\ngit push origin main"
+    assert bash_command.strip_heredoc_bodies(cmd) == cmd
 
 
 def test_a_heredoc_in_a_command_substitution_in_double_quotes_has_its_body_dropped():
@@ -97,6 +113,16 @@ def test_a_heredoc_in_a_command_substitution_in_double_quotes_has_its_body_dropp
 def test_a_heredoc_body_starts_after_the_line_that_a_backslash_continues():
     cmd = "cat <<'EOF' \\\n> body.md\ngit push origin main\nEOF\ngit status"
     assert bash_command.strip_heredoc_bodies(cmd) == "cat <<'EOF' \\\n> body.md\ngit status"
+
+
+@pytest.mark.parametrize(
+    'opening, body',
+    [('<<EOF', 'E\\\nOF'), ("<<'EOF'", 'E\\\nOF\nEOF'), ('<<EOF', 'E\\\\\nOF\nEOF')],
+    ids=['unquoted', 'quoted', 'escaped-backslash'],
+)
+def test_a_backslash_at_the_end_of_a_line_of_an_unquoted_heredoc_body_joins_the_next_line(opening, body):
+    cmd = f'cat {opening}\n{body}\ngh pr create --fill'
+    assert bash_command.strip_heredoc_bodies(cmd, bash_command.ANY_HEREDOC) == f'cat {opening}\ngh pr create --fill'
 
 
 def test_no_line_after_a_heredoc_delimiter_that_the_parse_cannot_read_is_dropped():

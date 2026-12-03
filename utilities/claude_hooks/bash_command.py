@@ -61,6 +61,7 @@ class Context(Enum):
     SUBSHELL = auto()  # `$(…)`, `(…)`, `<(…)`
     BACKTICK = auto()
     ARITHMETIC = auto()  # `$((…))`, `((…))`
+    PARAMETER = auto()  # `${…}`
     DOUBLE_QUOTE = auto()
     SINGLE_QUOTE = auto()
     ANSI_C_QUOTE = auto()  # `$'…'`
@@ -70,11 +71,12 @@ class Context(Enum):
 CODE_CONTEXTS = frozenset({Context.CODE, Context.SUBSHELL, Context.BACKTICK})
 # A backslash escapes the character after it. A backslash at the end of a line joins the next line to it.
 ESCAPE_TOKEN = r'\\.?'
-CODE_TOKENS = re.compile(ESCAPE_TOKEN + r"""|\$\(\(|\(\(|\$\(|\$'|<<<|<<|[()'"`]|(?<![^\s;&|()<>])#""")
+CODE_TOKENS = re.compile(ESCAPE_TOKEN + r"""|\$\(\(|\(\(|\$\(|\$\{|\$'|<<<|<<|[()'"`]|(?<![^\s;&|()<>])#""")
 CONTEXT_TOKENS = {
     **dict.fromkeys(CODE_CONTEXTS, CODE_TOKENS),
-    Context.ARITHMETIC: re.compile(ESCAPE_TOKEN + r"""|\$\(\(|\$\(|\$'|[()'"`]"""),
-    Context.DOUBLE_QUOTE: re.compile(ESCAPE_TOKEN + r'|\$\(\(|\$\(|["`]'),
+    Context.ARITHMETIC: re.compile(ESCAPE_TOKEN + r"""|\$\(\(|\$\(|\$\{|\$'|[()'"`]"""),
+    Context.PARAMETER: re.compile(ESCAPE_TOKEN + r"""|\$\(\(|\$\(|\$\{|[}'"`]"""),
+    Context.DOUBLE_QUOTE: re.compile(ESCAPE_TOKEN + r'|\$\(\(|\$\(|\$\{|["`]'),
     Context.SINGLE_QUOTE: re.compile("'"),
     Context.ANSI_C_QUOTE: re.compile(ESCAPE_TOKEN + "|'"),
 }
@@ -82,6 +84,7 @@ CLOSING_TOKENS = {
     Context.SUBSHELL: ')',
     Context.BACKTICK: '`',
     Context.ARITHMETIC: ')',
+    Context.PARAMETER: '}',
     Context.DOUBLE_QUOTE: '"',
     Context.SINGLE_QUOTE: "'",
     Context.ANSI_C_QUOTE: "'",
@@ -91,6 +94,7 @@ OPENED_CONTEXTS = {
     '((': [Context.ARITHMETIC, Context.ARITHMETIC],
     '$(': [Context.SUBSHELL],
     '(': [Context.SUBSHELL],
+    '${': [Context.PARAMETER],
     '`': [Context.BACKTICK],
     '"': [Context.DOUBLE_QUOTE],
     "'": [Context.SINGLE_QUOTE],
@@ -103,7 +107,7 @@ class LineScan:
     """The heredoc openers that the shell reads on one line, in order, and whether their bodies start after it."""
 
     openers: list[re.Match[str]]
-    unreadable_opener: bool  # a `<<` that `ANY_HEREDOC` does not read
+    unreadable_opener: bool  # the line has a `<<` that `ANY_HEREDOC` does not read
     ends_command_line: bool  # the newline after the line is not quoted or escaped, so the pending bodies start
 
 
@@ -131,13 +135,28 @@ def _scan_line(line: str, contexts: list[Context]) -> LineScan:
     return LineScan(openers, unreadable_opener=False, ends_command_line=contexts[-1] in CODE_CONTEXTS)
 
 
-def _heredoc_end(lines: list[str], start: int, dash: bool, delim: str) -> int:
-    """The index of the line after the terminator of the heredoc body that starts at line `start`."""
-    for i in range(start, len(lines)):
+def _ends_in_escape(line: str) -> bool:
+    """Whether the last character of `line` is a backslash that no other backslash escapes."""
+    return (len(line) - len(line.rstrip('\\'))) % 2 == 1
+
+
+def _heredoc_end(lines: list[str], start: int, heredoc: re.Match[str]) -> int | None:
+    """The index of the line after the terminator of the body of `heredoc` that starts at line `start`, if any.
+
+    In a body behind an unquoted delimiter, a backslash at the end of a line joins the next line to it.
+    """
+    dash, quote, delim = heredoc.groups()
+    i = start
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        while not quote and i < len(lines) and _ends_in_escape(line):
+            line = line[:-1] + lines[i]
+            i += 1
         # `<<-` lets the terminator be indented with tabs.
-        if (lines[i].lstrip('\t') if dash else lines[i]) == delim:
-            return i + 1
-    return len(lines)
+        if (line.lstrip('\t') if dash else line) == delim:
+            return i
+    return None
 
 
 def strip_heredoc_bodies(cmd: str, opener: re.Pattern[str] = QUOTED_HEREDOC) -> str:
@@ -152,9 +171,10 @@ def strip_heredoc_bodies(cmd: str, opener: re.Pattern[str] = QUOTED_HEREDOC) -> 
     backtick in such a body is prose rather than a substitution. An unquoted `<<EOF` body DOES
     expand `$(…)`, so `QUOTED_HEREDOC` leaves it in place, and it keeps failing closed.
 
-    Only a `<<` that the shell reads as an opener opens a body: one in quotes, in a comment or in
-    arithmetic is text. After a `<<` that `ANY_HEREDOC` cannot read, the end of its body is
-    unknown, so nothing after it is dropped.
+    Only a `<<` that the shell reads as an opener opens a body: one in quotes, in a comment, in
+    arithmetic or in `${…}` is text. After a `<<` that `ANY_HEREDOC` cannot read, or one whose
+    body has no terminator, nothing is dropped. So a `<<` that the scan reads by mistake does not
+    hide the commands after it.
     """
     lines = cmd.split('\n')
     kept: list[str] = []
@@ -171,7 +191,8 @@ def strip_heredoc_bodies(cmd: str, opener: re.Pattern[str] = QUOTED_HEREDOC) -> 
         if not scan.ends_command_line:
             continue
         for heredoc in pending:
-            end = _heredoc_end(lines, i, bool(heredoc.group(1)), heredoc.group(3))
+            if (end := _heredoc_end(lines, i, heredoc)) is None:
+                return '\n'.join(kept + lines[i:])
             if not opener.match(heredoc.string, heredoc.start()):
                 kept += lines[i:end]
             i = end
