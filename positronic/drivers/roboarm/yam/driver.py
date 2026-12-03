@@ -543,14 +543,6 @@ class _Gaps:
         return pairs.normal[i] @ shift[at, b] + pairs.lever[i] @ turn[at, b]
 
 
-class _Cap(NamedTuple):
-    """A capped step: the joint speed sent before it, the acceleration cap and the time the step covers."""
-
-    speed: np.ndarray
-    accel: float
-    elapsed: float
-
-
 def _stop_speed(distance: np.ndarray, accel: float, elapsed: float) -> np.ndarray:
     """The highest speed of a step of ``elapsed`` s after which a joint can still stop within the rest of ``distance``,
     by steps of any lengths that each change its speed by ``accel`` times their length at most. Zero for a distance
@@ -562,6 +554,14 @@ def _stop_speed(distance: np.ndarray, accel: float, elapsed: float) -> np.ndarra
     brake = accel * elapsed
     # The root in this form keeps a tiny distance exact
     return reach / (np.sqrt(brake**2 + reach) + brake)
+
+
+class _Cap(NamedTuple):
+    """A capped step: the joint speed sent before it, the acceleration cap and the time the step covers."""
+
+    speed: np.ndarray
+    accel: float
+    elapsed: float
 
 
 class _Arm(DriverRun[command.CommandType]):

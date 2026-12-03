@@ -35,7 +35,9 @@ folds. A turn that stops again ends, and the arm reaches toward the target from 
 The arm keeps clear by points on its meshes: on the vertices, and on the faces no farther apart than 10 mm on a link
 and 6 mm on a fingertip. Each point covers the mesh near it. An edge of an obstacle, such as the camera stand or the
 edge of a wall, can still meet a face between its points: up to 4.5 mm into the clearance on a link and 2.5 mm on a
-fingertip. The default `link_clearance_m` of 10 mm holds that.
+fingertip. The default `link_clearance_m` of 10 mm holds that. The other way, the cover of a point keeps the mesh off a
+flat face by more than the clearance: a fingertip stops 3.5 mm on average and up to 6 mm farther from the table top.
+A negative `fingertip_clearance_m` brings the fingertips nearer.
 
 The obstacles apply to each command to the chain: Cartesian and joint targets, policies and teleop, the park, the
 start move and blocking moves. A streamed target inside an obstacle stops the arm at the obstacle. A blocking move

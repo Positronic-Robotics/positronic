@@ -1830,7 +1830,9 @@ def test_an_arm_whose_folded_turn_stalls_goes_back_to_the_posture_it_reached_fro
     approach = _toward_over_the_shoulder(0.9)
     asked = _stream_poses(rig, approach + [approach[-1]] * 2500)
     assert 'turning the joints' in caplog.text, 'the arm did not turn'
-    assert 'stalls' in caplog.text, 'the folded turn did not stall'
+    reached_from = asked[len(approach) - 1]
+    assert np.abs(asked[len(approach) :, 0] - reached_from[0]).max() > 1.0, 'joint 1 did not turn'
+    assert np.abs(asked[-1] - reached_from).max() < 0.2, 'the arm did not go back to the posture it reached from'
     before = YamKinematics().miss(approach[-1], asked[len(approach) - 1])[0]
     # The follow toward this target out of reach moves the arm up to 15 mm from where it rests, now and then
     assert YamKinematics().miss(approach[-1], asked[-1])[0] <= before + 0.02
