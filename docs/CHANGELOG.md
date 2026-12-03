@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Data
+- A scalar or vector signal casts a later value to the type of its first value when both are floats, or both are integers of the same signedness. A policy whose joint targets change between float32 and float64, or whose grip changes between a numpy float and a Python float, records one type and does not stop the episode. A value of another kind, or an integer outside the first type, still raises `ValueError`
 - The `PUBLIC` profile (`s3://PUBLIC@positronic-public/...`) reads the public bucket from `https://s3.phail.ai`, which serves the read-only S3 API with no key. The object keys and the local cache paths do not change. `utilities/release_phail.py` writes to the store's own S3 endpoint, which its `write_endpoint` setting names.
 
 ### Telemetry

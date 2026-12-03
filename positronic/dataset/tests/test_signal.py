@@ -130,6 +130,65 @@ class TestSignalWriterContext:
             w.append(2, Time(**{RECORDED_TIME: 2000}))
 
 
+class TestSignalWriterNumberTypes:
+    @pytest.mark.parametrize(
+        ('first', 'later', 'recorded_type'),
+        [
+            (np.full(3, 0.25, dtype=np.float32), np.full(3, 0.5), pa.list_(pa.float32())),
+            (np.full(3, 0.25), np.full(3, 0.5, dtype=np.float32), pa.list_(pa.float64())),
+            (np.arange(3, dtype=np.int64), np.arange(3, dtype=np.int32), pa.list_(pa.int64())),
+            (np.float32(0.25), 0.5, pa.float32()),
+            (0.25, np.float32(0.5), pa.float64()),
+            (np.int8(1), 2, pa.int8()),
+        ],
+        ids=[
+            'float64_after_float32',
+            'float32_after_float64',
+            'int32_after_int64',
+            'float_after_np_float32',
+            'np_float32_after_float',
+            'int_after_np_int8',
+        ],
+    )
+    def test_a_later_value_of_the_same_kind_records_in_the_type_of_the_first(
+        self, tmp_path, first, later, recorded_type
+    ):
+        path = write_data(tmp_path, [(first, 1000), (later, 2000)])
+
+        column = pq.read_table(path).column(VALUE_COLUMN)
+        assert column.type == recorded_type
+        assert column.to_pylist() == [np.asarray(first).tolist(), np.asarray(later).tolist()]
+
+    @pytest.mark.parametrize(
+        ('first', 'later'),
+        [
+            (1, 0.5),
+            (np.arange(3), np.full(3, 0.5)),
+            (np.full(3, 0.5), np.arange(3)),
+            (np.arange(3, dtype=np.int8), np.array([1, 2, 300])),
+            (np.int8(1), 300),
+            (np.arange(3), np.arange(3, dtype=np.uint8)),
+            (True, 1),
+            (0.5, 'a'),
+        ],
+        ids=[
+            'float_after_int',
+            'float_array_after_int_array',
+            'int_array_after_float_array',
+            'int_out_of_range_of_int8',
+            'int_out_of_range_of_np_int8',
+            'unsigned_after_signed',
+            'int_after_bool',
+            'str_after_float',
+        ],
+    )
+    def test_a_later_value_of_another_kind_raises(self, tmp_path, first, later):
+        with SimpleSignalWriter(tmp_path / 'sig.parquet') as writer:
+            writer.append(first, Time(**{RECORDED_TIME: 1000}))
+            with pytest.raises(ValueError, match='expected'):
+                writer.append(later, Time(**{RECORDED_TIME: 2000}))
+
+
 @pytest.fixture
 def chunk_writer():
     with ThreadPoolExecutor(max_workers=1) as executor:

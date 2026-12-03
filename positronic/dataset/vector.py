@@ -178,6 +178,34 @@ class SimpleSignal(Signal[T]):
         return self._time_index.search(queries)
 
 
+_FLOAT_AND_INTEGER_KINDS = 'fiu'
+
+
+def _cast_within_kind(value: Any, target: np.dtype) -> np.ndarray:
+    """``value`` as an array of ``target``, the dtype that the first value of a signal fixed.
+
+    A float casts to a float, and an integer to an integer of the same signedness. So a source that sends float32 and
+    float64 in turn records one dtype. Any other pair raises ``ValueError``, as does an integer outside ``target``.
+    """
+    given = np.asarray(value)
+    if target.kind not in _FLOAT_AND_INTEGER_KINDS or given.dtype.kind != target.kind:
+        found = value.dtype if isinstance(value, np.ndarray) else type(value)
+        raise ValueError(f"Data type {found} doesn't match expected type {target}")
+    cast_value = given.astype(target)
+    if target.kind != 'f' and not np.array_equal(cast_value, given):
+        raise ValueError(f'Data {value} is outside expected type {target}')
+    return cast_value
+
+
+def _cast_scalar_within_kind(value: Any, expected: type) -> Any:
+    """``value`` as an ``expected``, the type that the first scalar of a signal fixed.
+
+    The cast follows the rule of ``_cast_within_kind``."""
+    if not issubclass(expected, int | float | np.number):
+        raise ValueError(f"Data type {type(value)} doesn't match expected type {expected}")
+    return expected(_cast_within_kind(value, np.dtype(expected)).item())
+
+
 class SimpleSignalWriter(SignalWriter[T]):
     """Parquet-based writer for scalar and vector Signals.
 
@@ -250,13 +278,12 @@ class SimpleSignalWriter(SignalWriter[T]):
                 if value.shape != self._expected_shape:
                     raise ValueError(f"Data shape {value.shape} doesn't match expected shape {self._expected_shape}")
                 if value.dtype != self._expected_dtype:
-                    raise ValueError(f"Data dtype {value.dtype} doesn't match expected dtype {self._expected_dtype}")
+                    value = _cast_within_kind(value, np.dtype(self._expected_dtype))
         else:
             if self._expected_dtype is None:
                 self._expected_dtype = type(value)
-            else:
-                if type(value) is not self._expected_dtype:
-                    raise ValueError(f"Data type {type(value)} doesn't match expected type {self._expected_dtype}")
+            elif type(value) is not self._expected_dtype:
+                value = _cast_scalar_within_kind(value, self._expected_dtype)
         return value
 
     def append(self, data: T, timestamps: Time) -> None:
