@@ -103,9 +103,12 @@ class AbcObservationCodec(Codec):
         task_aliases: dict[str, str] | None = None,
     ):
         self._prompt_prefix = prompt_prefix
-        self._task_aliases = dict(task_aliases or {})
         self._action_prefix = action_prefix
-        self._prompts = {task: prompt_prefix + prompt for task, prompt in prompts.items()}
+        aliases = task_aliases or {}
+        if unknown := set(aliases.values()) - set(prompts):
+            raise ValueError(f'Task aliases name tasks with no prompt: {sorted(unknown)}')
+        merged = {**prompts, **{alias: prompts[task] for alias, task in aliases.items()}}
+        self._prompts = {task: prompt_prefix + prompt for task, prompt in merged.items()}
         self._cameras = {
             abc_dit.TOP_CAMERA: top_camera,
             abc_dit.LEFT_CAMERA: left_camera,
@@ -125,7 +128,6 @@ class AbcObservationCodec(Codec):
 
     def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
         task = inputs.get(keys.TASK, '')
-        task = self._task_aliases.get(task, task)
         if task not in self._prompts:
             raise ValueError(f'The checkpoint has no prompt for the task {task!r}; it knows {sorted(self._prompts)}')
         request = {

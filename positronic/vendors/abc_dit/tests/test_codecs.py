@@ -206,6 +206,17 @@ def test_the_codec_metadata_names_its_crop_boxes_and_prompt_prefix():
     assert meta[codecs.PROMPTS_META][TASK] == 'throw plastic bottles in bin'
 
 
+def test_the_codec_metadata_names_the_prompt_of_each_task_alias():
+    meta = codecs.multitask_200k.override(prompt_prefix='').instantiate().meta
+
+    assert meta[codecs.PROMPTS_META]['turn the mug right side up'] == 'turn mug right side up'
+
+
+def test_a_task_alias_that_names_no_prompt_is_refused():
+    with pytest.raises(ValueError, match='no prompt'):
+        codecs.AbcObservationCodec({TASK: 'p'}, task_aliases={'another wording': 'a task with no prompt'})
+
+
 def test_a_crop_box_keeps_only_the_part_of_the_view_inside_it():
     box = codecs.CropBox(0.5, 0.0, 1.0, 1.0)
     view = np.zeros((300, 400, 3), dtype=np.uint8)
