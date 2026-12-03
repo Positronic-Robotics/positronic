@@ -14,8 +14,8 @@ GRIPPER_SIGNAL = 'signal'
 GRIPPER_JOINTS = 'joints'
 GRIPPER_TRAVEL = 'travel'
 
-# The arm meta key of the workspace box that an arm's guard holds when its driver connects. Statics hold it per joint
-# signal. A run with no box records no such key.
+# The arm meta key of the workspace box that an arm's guard holds when its driver connects. A run with no box records
+# no such key.
 WORKSPACE_BOUNDS = 'workspace_bounds'
 # The 16 hex digits that the guard reports for the box, its pose of the arm base in the rig frame (4x4), and its sides.
 BOUNDS_HASH = 'hash'
