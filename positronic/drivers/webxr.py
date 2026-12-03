@@ -1,9 +1,12 @@
 import asyncio
+import errno
 import json
 import logging
 import math
 import os
+import secrets
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -11,8 +14,9 @@ import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote
 
 import numpy as np
 import uvicorn
@@ -30,6 +34,10 @@ LEFT, RIGHT = 'left', 'right'
 
 # The routes of the page state and of the controller stream.
 STATE_PATH, CONTROLLER_PATH, INPUT_PATH = '/state', '/ws', '/input'
+# The query field of the pairing key on ``CONTROLLER_PATH`` and ``INPUT_PATH``, and its field in the URL fragment of
+# the page. ``CONTROLLER_PATH`` closes a client with no key or a wrong key with ``NOT_PAIRED_CODE``.
+PAIRING_FIELD = 'key'
+NOT_PAIRED_CODE = 1008
 
 # The fields of a message of the page on ``/ws``. The orientation is a wxyz quaternion. The timestamp is the time in
 # milliseconds on the monotonic clock of the page at which the page sent the message.
@@ -237,9 +245,11 @@ class WebXR(pimm.ControlSystem):
     - `/`                -> selected frontend; it redirects a URL with a query to `/`
     - `/state`           -> the last `page_state` value as JSON
     - `/input`           -> POST a JSON object from the page, such as a choice of the teleoperator; ``page_input``
-                            emits it
-    - `/ws`              -> JSON controller stream from client to server. A message with a ``webrtc`` field carries a
-                            WebRTC setup message of the video (``positronic.drivers.webrtc``), in both directions
+                            emits it. The query has the pairing key, and a POST with no key or a wrong key gets 403
+    - `/ws`              -> JSON controller stream from client to server. The query has the pairing key, and the
+                            server closes a client with no key or a wrong key with ``NOT_PAIRED_CODE``. A message
+                            with a ``webrtc`` field carries a WebRTC setup message of the video
+                            (``positronic.drivers.webrtc``), in both directions
     - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
     - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`
 
@@ -252,6 +262,11 @@ class WebXR(pimm.ControlSystem):
     - stale_limit: how many seconds later than the delay base of its connection a message on ``/ws`` may come and
       still count its presses. A later message, as in a backlog after a stall of the network, presses nothing.
     - video_fps: the frame rate of the frames that ``frame`` receives.
+    - pairing_key: the key that a client of `/ws` and `/input` sends. Each client that sends it is paired. With None,
+      the server reads the key from a file in the temporary directory when it starts, and makes the file when it is
+      missing. So each server on this host and port has the same key until the temporary directory is cleared, such as
+      at a reboot. The banner prints the key in the fragment of the page URL. Over HTTP (`use_https=False`), the key
+      goes in clear text in each request, so it keeps out only a client that cannot see the traffic.
     """
 
     def __init__(
@@ -265,6 +280,7 @@ class WebXR(pimm.ControlSystem):
         sensitivity: float = 1.0,
         stale_limit: float = 0.5,
         video_fps: int = 30,
+        pairing_key: str | None = None,
     ):
         utils.check_positive_int(video_fps, 'video_fps')
         utils.check_finite_positive(stale_limit, 'stale_limit')
@@ -288,6 +304,9 @@ class WebXR(pimm.ControlSystem):
         self.sensitivity = sensitivity
         self.stale_limit = stale_limit
         self.video_fps = video_fps
+        if pairing_key == '':
+            raise ValueError('pairing_key must not be empty. Give a key, or None for the key file')
+        self.pairing_key = pairing_key
 
     def _next_frame(self, last_sent_time: pimm.Time | None) -> pimm.Message | None:
         """The frame the video track sends next. ``None`` while no new frame arrived or the camera is lost."""
@@ -305,7 +324,11 @@ class WebXR(pimm.ControlSystem):
 
         return serve
 
-    def _add_page_routes(self, app: FastAPI) -> None:
+    @staticmethod
+    def _is_key(sent: str | None, key: str) -> bool:
+        return sent is not None and secrets.compare_digest(sent.encode(), key.encode())
+
+    def _add_page_routes(self, app: FastAPI, key: str) -> None:
         """The page and its scripts, from the package assets."""
 
         @app.get('/')
@@ -323,12 +346,8 @@ class WebXR(pimm.ControlSystem):
 
         @app.post(INPUT_PATH)
         async def page_input(request: Request):
-            # A browser sends `Origin` with each cross-site POST: a page on another site cannot choose for the
-            # teleoperator. A client that sends none passes, as the controller stream does.
-            origin = request.headers.get('origin')
-            parsed = None if origin is None else urlparse(origin)
-            if parsed is not None and (parsed.scheme, parsed.netloc) != (request.url.scheme, request.url.netloc):
-                raise HTTPException(403, 'cross-origin request refused')
+            if not self._is_key(request.query_params.get(PAIRING_FIELD), key):
+                raise HTTPException(403, 'not paired: open the address that the WebXR server prints, with its key')
             try:
                 body = await request.json()
             except ValueError:
@@ -350,14 +369,19 @@ class WebXR(pimm.ControlSystem):
                 f'export const SESSION_MODE = {json.dumps(self.session_mode.value)};\n', media_type='text/javascript'
             )
 
-    def _add_controller_route(self, app: FastAPI, should_stop: pimm.SignalReceiver) -> None:
+    def _add_controller_route(self, app: FastAPI, should_stop: pimm.SignalReceiver, key: str) -> None:
         """``/ws``: the controller stream from the page, and the setup messages of its video. The video peer of a socket
         closes with the socket."""
 
-        # TODO: Require a pairing key before `/ws` accepts a client. Any client that can reach the port sends input.
         @app.websocket(CONTROLLER_PATH)
         async def websocket_endpoint(websocket: WebSocket):
+            # The page gets `NOT_PAIRED_CODE` only from a close after the accept. A close before the accept gives it
+            # 1006.
             await websocket.accept()
+            if not self._is_key(websocket.query_params.get(PAIRING_FIELD), key):
+                logger.warning('WebSocket connection refused: no pairing key or a wrong one')
+                await websocket.close(code=NOT_PAIRED_CODE, reason='not paired')
+                return
             logger.info('WebSocket connection accepted')
             presses = _ConnectionPresses(self.stale_limit)
             peer: VideoPeer | None = None
@@ -417,13 +441,56 @@ class WebXR(pimm.ControlSystem):
         )
         return uvicorn.Server(config)
 
+    @staticmethod
+    def _read_pairing_key(path: Path) -> str:
+        # The temporary directory is shared: a link, a file of another user, or one that other users can read, gives a
+        # known key. The directory is sticky, so a user cannot remove a file of another user. With no O_NONBLOCK, the
+        # open of a FIFO waits for a writer.
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as error:
+            if error.errno != errno.ELOOP:
+                raise
+            raise PermissionError(f'{path} is a link. Give pairing_key, or use another port') from None
+        with os.fdopen(fd) as file:
+            status = os.fstat(file.fileno())
+            if status.st_uid != os.getuid():
+                raise PermissionError(f'{path} belongs to another user. Give pairing_key, or use another port')
+            if not stat.S_ISREG(status.st_mode):
+                raise PermissionError(f'{path} is not a regular file. Remove it, give pairing_key, or use another port')
+            if stat.S_IMODE(status.st_mode) & 0o077:
+                raise PermissionError(
+                    f'{path} has mode {stat.S_IMODE(status.st_mode):#o}, and other users can read it. Remove it, give '
+                    'pairing_key, or use another port'
+                )
+            if not (key := file.read().strip()):
+                raise ValueError(f'{path} is empty. Remove it, give pairing_key, or use another port')
+            return key
+
+    @classmethod
+    def _get_or_create_pairing_key(cls, port: int) -> str:
+        """The pairing key in the key file of ``port``. Make the file with a new key when it is missing."""
+        path = Path(tempfile.gettempdir(), f'webxr_pairing_key_{port}')
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return cls._read_pairing_key(path)
+        # A person types the key on a headset keyboard, so its alphabet has no characters that look alike.
+        alphabet, length = 'abcdefghjkmnpqrstuvwxyz23456789', 8
+        key = ''.join(secrets.choice(alphabet) for _ in range(length))
+        with os.fdopen(fd, 'w') as file:
+            file.write(key)
+        logger.info(f'Made the pairing key file {path}')
+        return key
+
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
-        app = FastAPI()
-        self._add_page_routes(app)
-        self._add_controller_route(app, should_stop)
         listener = socket.create_server((_HOST, self.port))
         self.port = listener.getsockname()[1]
         try:
+            key = self._get_or_create_pairing_key(self.port) if self.pairing_key is None else self.pairing_key
+            app = FastAPI()
+            self._add_page_routes(app, key)
+            self._add_controller_route(app, should_stop, key)
             server = self._server(app)
         except BaseException:
             listener.close()
@@ -432,7 +499,7 @@ class WebXR(pimm.ControlSystem):
         self.server_thread.start()
 
         primary_host = utils.resolve_host_ip()
-        url = _build_access_url(primary_host, self.port, self.use_https)
+        url = _build_access_url(primary_host, self.port, self.use_https) + f'#{PAIRING_FIELD}={quote(key, safe="")}'
         banner = '=' * 80
         print(banner)
         print(f' >>> WEBXR interface available at: {url} <<<')

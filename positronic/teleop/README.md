@@ -38,10 +38,10 @@ The plain form of the policy works too:
 
 | Device | Browser | Service config | Page |
 |---|---|---|---|
-| iPhone | XR Browser | `--webxr=@positronic.cfg.webxr.iphone` (http) | `http://<laptop>:5005/` |
-| Android phone | Chrome | `--webxr=@positronic.cfg.webxr.android` (https) | `https://<laptop>:5005/` |
-| Meta Quest | Oculus Browser | `--webxr=@positronic.cfg.webxr.oculus` (https, the default) | `https://<laptop>:5005/` |
-| PlayStation VR2 | Chrome on the PC | `--webxr=@positronic.cfg.webxr.psvr2` (https) | `https://localhost:5005/` |
+| iPhone | XR Browser | `--webxr=@positronic.cfg.webxr.iphone` (http) | `http://<laptop>:5005/#key=<key>` |
+| Android phone | Chrome | `--webxr=@positronic.cfg.webxr.android` (https) | `https://<laptop>:5005/#key=<key>` |
+| Meta Quest | Oculus Browser | `--webxr=@positronic.cfg.webxr.oculus` (https, the default) | `https://<laptop>:5005/#key=<key>` |
+| PlayStation VR2 | Chrome on the PC | `--webxr=@positronic.cfg.webxr.psvr2` (https) | `https://localhost:5005/#key=<key>` |
 
 The PlayStation VR2 has no browser of its own. It connects to a PC through the PC adapter and SteamVR, and Chrome on
 that PC opens the page. The address above is for a service that runs on the same PC; on another machine, use its
@@ -50,7 +50,14 @@ address.
 The banner of `positronic teleop` prints the URL of the page, and the IPv4 address of each network interface with its
 name. Use the address of the network that the phone or the headset is on. Open port 5005 in the firewall of the
 laptop. The headset video comes over WebRTC on UDP ports that the laptop chooses, so the firewall must also let UDP
-from the headset in. With https, the browser warns about the self-signed certificate. [Data Collection](../../docs/data-collection.md) shows
+from the headset in.
+
+The URL of the page has the pairing key in its fragment, `#key=<key>`. The page sends controller data and input only
+with the key. A page with no key or a wrong key shows "This page is not paired". The page keeps the key, so later
+visits to `/` need no key. The service keeps the key in a file in the temporary directory, one file for each port. So
+the key stays the same until the temporary directory is cleared, for example at a reboot. `--webxr.pairing_key=<key>`
+sets the key. Over http, the key goes in clear text, so each device on the network that sees the traffic can read it.
+ With https, the browser warns about the self-signed certificate. [Data Collection](../../docs/data-collection.md) shows
 how to accept the warning on the Quest.
 
 The robot moves `sensitivity` times the distance of the controller or the phone, and turns as it turns. The phone
@@ -196,7 +203,7 @@ Conversion for training picks its own keys from the recording.
      on by the trial count (1, 21, 41, ...), or leave out `--eval.seed` to get a random scene for each trial. Use a new
      `--output_dir` for each session too.
 
-3. On the phone, open the page, tap **ENTER VR**, and allow the camera and the motion sensors. Hold the phone upright.
+3. On the phone, open the page URL that the service prints, with its key, tap **ENTER VR**, and allow the camera and the motion sensors. Hold the phone upright.
 4. For each trial:
    1. When the phase line says "Human trial: tap Ready", hold the phone in a working pose and tap
       **Ready**.
@@ -267,8 +274,10 @@ Ready, turns control on, and moves the hand on a circle of 5 cm for 20 s. Then i
 3. Start the scripted headset with the same number of trials:
 
    ```bash
-   uv run python -m positronic.teleop.scripted_headset --page=https://127.0.0.1:5005 --trials=2
+   uv run python -m positronic.teleop.scripted_headset --page='https://127.0.0.1:5005/#key=<key>' --trials=2
    ```
+
+   `--page` is the page URL that the banner of the service prints, with its pairing key. Use `127.0.0.1` as the host.
 
 4. After the run, read the report: `positronic eval timing-report --run_dir=<the output_dir of the run>`.
 
