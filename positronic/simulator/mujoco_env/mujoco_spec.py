@@ -3,8 +3,8 @@
 This module must work in an isolated interpreter without positronic installed, so the MuJoCo env server can read a
 spec::
 
-    spec = load(name)
-    actuators = entry(spec, name).commands['robot_command'].actuators
+    spec = load(path)
+    actuators = entry(spec, str(path)).commands['robot_command'].actuators
 """
 
 from collections import Counter
@@ -60,7 +60,7 @@ class MujocoModel(robot_spec.Part):
 
     arm: Path
     gripper: MujocoGripper | None = None  # None when the arm model includes its gripper
-    # The base of the arm model, measured from the base of the ``static_meta`` model. None means the same place.
+    # The base of the arm model, measured from the mount of its arm. None means the base is at the mount.
     base: Frame | None = None
     arms: dict[str, MujocoArm] = {}
     # A joints command needs ``actuators``, and a grip command needs ``actuator``. A pose command needs no entry.

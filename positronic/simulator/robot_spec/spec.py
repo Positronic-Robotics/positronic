@@ -1,4 +1,6 @@
-"""A robot spec, its parts, and the rules that a spec keeps.
+"""A robot spec, its parts, the rules that a spec keeps, and the load of a spec file::
+
+    spec = load(Path('yam_bimanual.robot.yaml'))
 
 This module must work in an isolated interpreter without Positronic installed, so an env server can read and check
 a spec.
@@ -7,27 +9,14 @@ a spec.
 import math
 import re
 from collections import Counter
-from collections.abc import Hashable, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Any, LiteralString, NamedTuple, Self, TypeVar
+from typing import Annotated, Any, LiteralString, NamedTuple, TypeVar
 
 import yaml
-from pydantic import (
-    AfterValidator,
-    BaseModel,
-    BeforeValidator,
-    ConfigDict,
-    Discriminator,
-    Field,
-    ModelWrapValidatorHandler,
-    Tag,
-    ValidationError,
-    ValidatorFunctionWrapHandler,
-    WrapValidator,
-    model_validator,
-)
-from pydantic_core import ErrorDetails, PydanticCustomError
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Discriminator, Field, Tag, ValidationError
+from pydantic_core import PydanticCustomError
 
 if __package__:
     from positronic.simulator.env_server import protocol
@@ -43,59 +32,10 @@ class CommandKind(StrEnum):
     GRIP = 'grip'
 
 
-def _validation_error(title: str, errors: list[ErrorDetails]) -> ValidationError:
-    """A ``ValidationError`` with ``errors``, each as a custom error with its own type and message.
-
-    ``from_exception_data`` takes a type name only for the types that pydantic knows.
-    """
-    return ValidationError.from_exception_data(
-        title,
-        [
-            {
-                # pydantic_core types the error type and the template as LiteralString. Here they are the type and the
-                # message of an error that pydantic made.
-                'type': PydanticCustomError(
-                    error['type'],  # pyright: ignore[reportArgumentType]
-                    error['msg'],  # pyright: ignore[reportArgumentType]
-                    error.get('ctx'),
-                ),
-                'loc': error['loc'],
-                'input': error['input'],
-            }
-            for error in errors
-        ],
-    )
-
-
-def _without_tag(value: Any, handler: ValidatorFunctionWrapHandler) -> Any:
-    """``handler(value)`` for a tagged union, with the tag taken out of the place of each error."""
-    try:
-        return handler(value)
-    except ValidationError as error:
-        raise _validation_error(error.title, [{**item, 'loc': item['loc'][1:]} for item in error.errors()]) from None
-
-
 class Part(BaseModel):
     """A part of a robot spec. Each field that the part does not have is an error."""
 
     model_config = ConfigDict(frozen=True, extra='forbid')
-
-    @model_validator(mode='wrap')
-    @classmethod
-    def _refuse_unknown_fields(cls, data: Any, handler: ModelWrapValidatorHandler[Self]) -> Self:
-        """The part from ``data``. Each unknown field of a mapping is an error that names the fields of the part."""
-        unknown = [key for key in data if key not in cls.model_fields] if isinstance(data, dict) else []
-        if not unknown:
-            return handler(data)
-        message = f'not a field of {cls.__name__}; its fields are {", ".join(cls.model_fields)}'
-        errors: list[ErrorDetails] = [
-            {'type': 'unknown_field', 'loc': (key,), 'msg': message, 'input': data[key]} for key in unknown
-        ]
-        try:
-            handler({key: value for key, value in data.items() if key in cls.model_fields})
-        except ValidationError as error:
-            errors += error.errors()
-        raise _validation_error(cls.__name__, errors)
 
 
 def _count(count: int) -> BeforeValidator:
@@ -126,7 +66,8 @@ def _matches(pattern: str, message: LiteralString) -> AfterValidator:
     return AfterValidator(matched)
 
 
-_ONE, _PER_ENGINE = 'one', 'per_engine'  # the tags of the two forms of a value of a per-engine type
+# The tags of the two forms of a value of a per-engine type. The place of an error in a problem leaves them out.
+_ONE, _PER_ENGINE = '<one>', '<per engine>'
 
 
 def _form(one: type | tuple[type, ...], message: str) -> Discriminator:
@@ -151,26 +92,21 @@ IDENTITY: Quaternion = (1.0, 0.0, 0.0, 0.0)
 Names = Annotated[
     Annotated[str, Tag(_ONE)] | Annotated[dict[Engine, str], Tag(_PER_ENGINE)],
     _form(str, 'needs a name, or a name for each engine'),
-    WrapValidator(_without_tag),
 ]
 Positions = Annotated[
     Annotated[Vector3, Tag(_ONE)] | Annotated[dict[Engine, Vector3], Tag(_PER_ENGINE)],
     _form((list, tuple), 'needs 3 numbers, or 3 numbers for each engine'),
-    WrapValidator(_without_tag),
 ]
 Rotations = Annotated[
     Annotated[Quaternion, Tag(_ONE)] | Annotated[dict[Engine, Quaternion], Tag(_PER_ENGINE)],
     _form((list, tuple), 'needs a quaternion, or a quaternion for each engine'),
-    WrapValidator(_without_tag),
 ]
 # A name that a channel carries after a dot, such as the arm in ``robot_command.left``.
 ChannelName = Annotated[str, _matches(r'[A-Za-z0-9_]+', 'not a name of letters, digits and underscores')]
-ImportPath = Annotated[str, _matches(r'[\w.]+:\w+', 'not an import path module:attr')]
 _Descriptor = Annotated[str, Field(min_length=1)]
 Descriptors = Annotated[
     Annotated[_Descriptor, Tag(_ONE)] | Annotated[dict[Engine, _Descriptor], Tag(_PER_ENGINE)],
     _form(str, 'needs a descriptor, or a descriptor for each engine'),
-    WrapValidator(_without_tag),
 ]
 
 
@@ -194,6 +130,15 @@ class Command(Part):
     kind: CommandKind
 
 
+class Intrinsics(Part):
+    """The pinhole intrinsics of a camera, in pixels. The centre of a pixel is at whole numbers, as in OpenCV."""
+
+    fx: Annotated[float, Field(gt=0)]
+    fy: Annotated[float, Field(gt=0)]
+    cx: float
+    cy: float
+
+
 class Camera(Part):
     wire: str  # the observation key of the image
     parent: Names  # the body that holds the camera: a name in the built scene
@@ -201,11 +146,11 @@ class Camera(Part):
     rot_wxyz: Rotations
     # The width and the height, in pixels.
     size: Annotated[tuple[Annotated[int, Field(gt=0)], Annotated[int, Field(gt=0)]], _count(2)]
-    focal_px: Annotated[float, Field(gt=0)]
+    intrinsics: Intrinsics
 
 
 class DataSpec(Part):
-    """A robot spec. A code spec is any object whose attributes validate as one."""
+    """A robot spec."""
 
     # What the harness sends to the policy and records. The eval config takes the value for the engine of its env.
     descriptor: Descriptors
@@ -216,10 +161,9 @@ class DataSpec(Part):
     commands: dict[str, Command]  # by positronic command channel
     cameras: dict[str, Camera] = {}
     camera_sets: dict[str, Annotated[tuple[str, ...], Field(min_length=1)]] = {}
-    static_meta: ImportPath | None = None  # the function that gives the robot's static meta
 
 
-# The suffix of a spec data file. Every other spec name is an import path ``module:attr``.
+# The suffix of a spec file.
 DATA_SUFFIX = '.robot.yaml'
 
 
@@ -231,33 +175,10 @@ class SpecError(ValueError):
         super().__init__('\n  - '.join([f'robot spec {source} has {len(problems)} problem(s):', *problems]))
 
 
-_MERGE_TAG = 'tag:yaml.org,2002:merge'  # the tag of a ``<<`` key, which merges another mapping in
-
-
-class UniqueKeyLoader(yaml.SafeLoader):
-    """A YAML loader that refuses a key given twice in one mapping. ``yaml.safe_load`` keeps the last one."""
-
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
-        seen = set()
-        for key_node, _ in node.value:
-            if key_node.tag == _MERGE_TAG:
-                continue
-            key = self.construct_object(key_node, deep=deep)
-            # The base loader refuses a key that is not hashable.
-            if not isinstance(key, Hashable):
-                continue
-            if key in seen:
-                raise yaml.constructor.ConstructorError(
-                    problem=f'the key {key!r} is given twice', problem_mark=key_node.start_mark
-                )
-            seen.add(key)
-        return super().construct_mapping(node, deep=deep)
-
-
 def read(path: Path) -> Any:
     """The data in the spec file at ``path``. Raise ``SpecError`` when it cannot be read or is not valid YAML."""
     try:
-        return yaml.load(path.read_text(), Loader=UniqueKeyLoader)
+        return yaml.safe_load(path.read_text())
     except FileNotFoundError:
         raise SpecError(str(path), ['the file does not exist']) from None
     except OSError as error:
@@ -271,38 +192,31 @@ def read(path: Path) -> Any:
         raise SpecError(str(path), [f'the file is not valid YAML: {error}']) from None
 
 
-def _problem(error: ErrorDetails) -> str:
-    """The place and the rule of a pydantic error, in the words of a spec."""
-    loc, message, context = error['loc'], error['msg'], error.get('ctx', {})
-    match error['type']:
-        case 'enum':
-            message = f'must be {context["expected"]}'
-        case 'too_short':
-            message = f'has {context["actual_length"]} entries, and needs at least {context["min_length"]}'
-        case 'missing' if len(loc) == 3 and loc[0] == 'commands' and loc[2] == 'kind':
-            loc, message = loc[:-1], f'needs a kind: {", ".join(CommandKind)}'
-    if loc and loc[-1] == '[key]':
-        return f'{place(*loc[:-2])}: the key {loc[-2]!r}: {message}'
-    return f'{place(*loc)}: {message}'
-
-
-def parse(spec: object, source: str) -> DataSpec:
-    """``spec`` as a ``DataSpec``: a mapping from a data file, or the attributes of a code spec.
-
-    Raise ``SpecError`` with every field that has the wrong type or shape; ``source`` names the spec in the message.
-    """
-    try:
-        return DataSpec.model_validate(spec, from_attributes=True)
-    except ValidationError as error:
-        raise SpecError(source, [_problem(item) for item in error.errors()]) from None
-
-
 def place(*parts: str | int) -> str:
     """The place of a value in a spec, such as ``models.mujoco.commands['robot_command.left'].actuators``."""
     text = ''
     for part in map(str, parts):
         text += f"['{part}']" if '.' in part else f'.{part}' if text else part
     return text or 'spec'
+
+
+def _problems(error: ValidationError, *before: str) -> list[str]:
+    """A problem for each error of ``error``, with the place of the error after ``before``."""
+    return [
+        f'{place(*before, *(part for part in item["loc"] if part not in (_ONE, _PER_ENGINE)))}: {item["msg"]}'
+        for item in error.errors()
+    ]
+
+
+def parse(data: object, source: str) -> DataSpec:
+    """``data`` of a spec file as a ``DataSpec``.
+
+    Raise ``SpecError`` with every field that has the wrong type or shape; ``source`` names the spec in the message.
+    """
+    try:
+        return DataSpec.model_validate(data)
+    except ValidationError as error:
+        raise SpecError(source, _problems(error)) from None
 
 
 T = TypeVar('T', bound=str | tuple[float, ...])  # the value of a per-engine type for one engine
@@ -431,19 +345,36 @@ def problems(spec: DataSpec) -> list[str]:
     return [*_command_problems(spec), *_engine_problems(spec), *_camera_problems(spec), *_rotation_problems(spec)]
 
 
+def check(data: object, source: str) -> DataSpec:
+    """``data`` of a spec file as a checked ``DataSpec``.
+
+    ``SpecError`` gives every problem of the first stage that fails: the types and shapes of the fields, then the rules
+    of a spec. ``source`` names the spec in the message.
+    """
+    spec = parse(data, source)
+    found = problems(spec)
+    if found:
+        raise SpecError(source, found)
+    return spec
+
+
+def load(path: Path) -> DataSpec:
+    """The checked robot spec in the spec file at ``path``."""
+    return check(read(path), str(path))
+
+
 P = TypeVar('P', bound=Part)
 
 
 def parse_entry(entry_type: type[P], entry: object, engine: Engine, source: str) -> P:
-    """``entry``, the model entry of ``engine`` in a spec, as ``entry_type``: a mapping, or an object with attributes.
+    """``entry``, the model entry of ``engine`` in a spec, as ``entry_type``.
 
     Raise ``SpecError`` with every field that has the wrong type or shape; ``source`` names the spec in the message.
     """
     try:
-        return entry_type.model_validate(entry, from_attributes=True)
+        return entry_type.model_validate(entry)
     except ValidationError as error:
-        problems = [_problem({**item, 'loc': ('models', engine, *item['loc'])}) for item in error.errors()]
-        raise SpecError(source, problems) from None
+        raise SpecError(source, _problems(error, 'models', engine)) from None
 
 
 def unknown_part_problems(

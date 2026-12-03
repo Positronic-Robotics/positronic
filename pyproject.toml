@@ -81,10 +81,6 @@ competition-enter="positronic.cli.examples.nebius_competition.enter:main"
 [project.entry-points."positronic.policy.components"]
 dream_stream = "positronic.vendors.dream.stream:DreamStream"
 
-# The check of the model entry of each engine, which `python -m positronic.simulator.robot_spec` runs.
-[project.entry-points."positronic.engine_check"]
-mujoco = "positronic.simulator.mujoco_env.build:build"
-
 [project.optional-dependencies]
 openpi = [
     "openpi-client",  # TODO: replace with positronic-native WebSocket client using positronic.utils.serialization

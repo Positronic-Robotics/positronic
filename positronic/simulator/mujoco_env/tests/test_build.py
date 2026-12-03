@@ -6,7 +6,6 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -19,13 +18,12 @@ import yaml
 from positronic.simulator import robot_spec
 from positronic.simulator.env_server import protocol
 from positronic.simulator.mujoco_env import build, mujoco_spec
-from positronic.simulator.robot_spec import CommandKind, SpecError, spec_source
+from positronic.simulator.robot_spec import CommandKind, SpecError
 from positronic.simulator.robot_spec import spec as spec_module
-from positronic.simulator.robot_spec.tests import fake_spec
 
-FAKE = Path(fake_spec.__file__).with_name('fake.robot.yaml')
+FAKE = Path(spec_module.__file__).parent / 'tests' / 'fake.robot.yaml'
+ONE_ARM = FAKE.with_name('fake_one_arm.robot.yaml')
 MODELS = FAKE.with_name('models')
-ONE_ARM = 'positronic.simulator.robot_spec.tests.fake_spec:OneArmSpec'
 # Every MuJoCo warning is an error here: an attach that drops or renames a part of a model warns.
 pytestmark = pytest.mark.filterwarnings('error')
 
@@ -46,14 +44,14 @@ print(json.dumps({'actuators': [model.actuator(i).name for i in range(model.nu)]
 """
 
 
-def _write_spec(tmp_path: Path, edit: Callable[[dict[str, Any]], Any] = lambda raw: None) -> str:
+def _write_spec(tmp_path: Path, edit: Callable[[dict[str, Any]], Any] = lambda raw: None) -> Path:
     raw = yaml.safe_load(FAKE.read_text())
     edit(raw)
     if not (tmp_path / 'models').exists():
         shutil.copytree(MODELS, tmp_path / 'models')
     path = tmp_path / 'edited.robot.yaml'
     path.write_text(yaml.safe_dump(raw, sort_keys=False))
-    return str(path)
+    return path
 
 
 def _edit_model(tmp_path: Path, name: str, old: str, new: str) -> None:
@@ -65,8 +63,8 @@ def _edit_model(tmp_path: Path, name: str, old: str, new: str) -> None:
     path.write_text(text.replace(old, new))
 
 
-def _build(name: str) -> build.Robot:
-    return build.build(robot_spec.load(name), name, spec_source.model_directory(name))
+def _build(path: Path) -> build.Robot:
+    return build.build(robot_spec.load(path), str(path), path.parent)
 
 
 def _compiled(robot: build.Robot) -> tuple[mujoco.MjModel, mujoco.MjData]:
@@ -77,7 +75,7 @@ def _compiled(robot: build.Robot) -> tuple[mujoco.MjModel, mujoco.MjData]:
 
 
 def test_the_two_arm_spec_builds_each_arm_and_gripper_with_its_prefix():
-    robot = _build(str(FAKE))
+    robot = _build(FAKE)
     model, _ = _compiled(robot)
 
     assert [model.body(i).name for i in range(model.nbody)] == [
@@ -130,8 +128,8 @@ def test_the_one_arm_spec_builds_its_arm_under_the_arm_name_with_no_warning(tmp_
 
 
 def test_each_arm_base_is_at_its_mount_moved_by_the_model_base():
-    spec = robot_spec.load(str(FAKE))
-    model, data = _compiled(_build(str(FAKE)))
+    spec = robot_spec.load(FAKE)
+    model, data = _compiled(_build(FAKE))
 
     mujoco_entry = mujoco_spec.entry(spec, str(FAKE))
     assert mujoco_entry.base is not None
@@ -153,14 +151,14 @@ def test_a_rotated_model_base_turns_the_arm(tmp_path):
 
 
 def test_the_gripper_is_at_the_attach_to_site_of_its_arm():
-    _, data = _compiled(_build(str(FAKE)))
+    _, data = _compiled(_build(FAKE))
 
     for prefix in ('left_', 'right_'):
         np.testing.assert_allclose(data.body(f'{prefix}gripper/base').xpos, data.site(f'{prefix}tip').xpos, atol=1e-9)
 
 
 def test_the_gripper_has_the_axes_of_the_attach_to_site_without_a_rotation():
-    _, data = _compiled(_build(str(FAKE)))
+    _, data = _compiled(_build(FAKE))
 
     for prefix in ('left_', 'right_'):
         np.testing.assert_allclose(
@@ -182,29 +180,48 @@ def test_a_rotated_gripper_turns_at_the_attach_to_site(tmp_path):
         np.testing.assert_allclose(gripper.xmat.reshape(3, 3), site.xmat.reshape(3, 3) @ turn.reshape(3, 3), atol=1e-9)
 
 
-def test_each_camera_has_its_pose_in_its_parent_and_the_fovy_of_its_focal_length():
-    spec = robot_spec.load(str(FAKE))
-    model, _ = _compiled(_build(str(FAKE)))
+def test_each_camera_has_its_pose_in_its_parent():
+    spec = robot_spec.load(FAKE)
+    model, _ = _compiled(_build(FAKE))
 
     for key, parent in (('top_cam', 'root'), ('left_wrist_cam', 'left_link_3')):
         camera, expected = model.camera(f'camera/{key}'), spec.cameras[key]
-        width, height = expected.size
         assert model.body(camera.bodyid[0]).name == parent
         np.testing.assert_allclose(camera.pos, robot_spec.engine_value(expected.pos, mujoco_spec.ENGINE))
         np.testing.assert_allclose(
             camera.quat, robot_spec.engine_value(expected.rot_wxyz, mujoco_spec.ENGINE), atol=1e-6
         )
-        # The focal length in pixels of a pinhole camera with this vertical field of view.
-        focal_px = height / 2.0 / math.tan(math.radians(model.cam_fovy[camera.id]) / 2.0)
-        assert focal_px == pytest.approx(expected.focal_px)
-        assert tuple(model.cam_resolution[camera.id]) == (width, height)
+
+
+def test_each_camera_has_the_size_and_the_intrinsics_of_its_spec_with_a_sensor_in_pixels(tmp_path):
+    side_cam = {
+        'wire': 'image.side',
+        'parent': 'root',
+        'pos': [1.0, 0.0, 0.5],
+        'rot_wxyz': [1.0, 0.0, 0.0, 0.0],
+        'size': [80, 60],
+        'intrinsics': {'fx': 70.0, 'fy': 65.0, 'cx': 30.0, 'cy': 35.0},
+    }
+    model, _ = _compiled(_build(_write_spec(tmp_path, _set(side_cam, 'cameras', 'side_cam'))))
+
+    # MuJoCo gives fx, fy, and the offset from the principal point to the centre of the image.
+    expected = {
+        'top_cam': ((64, 48), (50.0, 50.0, 0.0, 0.0)),
+        'left_wrist_cam': ((64, 48), (40.0, 40.0, 0.0, 0.0)),
+        'side_cam': ((80, 60), (70.0, 65.0, 9.5, -5.5)),
+    }
+    for key, (size, intrinsic) in expected.items():
+        camera = model.camera(f'camera/{key}').id
+        assert tuple(model.cam_resolution[camera]) == size
+        np.testing.assert_array_equal(model.cam_sensorsize[camera], size)
+        np.testing.assert_allclose(model.cam_intrinsic[camera], intrinsic)
 
 
 def test_the_build_puts_the_robot_in_the_scene_it_is_given():
     scene = mujoco.MjSpec()
     scene.worldbody.add_body(name='table').add_geom(size=(0.5, 0.5, 0.02), type=mujoco.mjtGeom.mjGEOM_BOX)
 
-    model, _ = _compiled(build.build(robot_spec.load(str(FAKE)), str(FAKE), MODELS.parent, scene))
+    model, _ = _compiled(build.build(robot_spec.load(FAKE), str(FAKE), MODELS.parent, scene))
 
     assert model.body('table') is not None
     assert model.body('left_gripper/base') is not None
@@ -220,7 +237,7 @@ def test_the_build_compensates_gravity_on_each_arm_and_gripper_body_and_not_on_t
     cube.add_freejoint()
     cube.add_geom(size=(0.02, 0.02, 0.02), type=mujoco.mjtGeom.mjGEOM_BOX, mass=0.05)
 
-    model, _ = _compiled(build.build(robot_spec.load(str(FAKE)), str(FAKE), MODELS.parent, scene))
+    model, _ = _compiled(build.build(robot_spec.load(FAKE), str(FAKE), MODELS.parent, scene))
 
     gravcomp = _gravcomp(model)
     assert {name: gravcomp.pop(name) for name in ('world', 'cube', 'root')} == {'world': 0.0, 'cube': 0.0, 'root': 0.0}
@@ -247,7 +264,7 @@ def test_the_scene_takes_the_option_values_of_each_model():
     scene = mujoco.MjSpec()
     scene.option.integrator = mujoco.mjtIntegrator.mjINT_RK4
 
-    model, _ = _compiled(build.build(robot_spec.load(str(FAKE)), str(FAKE), MODELS.parent, scene))
+    model, _ = _compiled(build.build(robot_spec.load(FAKE), str(FAKE), MODELS.parent, scene))
 
     assert model.opt.integrator == mujoco.mjtIntegrator.mjINT_IMPLICITFAST  # from the arm model
     assert (model.opt.cone, model.opt.impratio) == (mujoco.mjtCone.mjCONE_ELLIPTIC, 10.0)  # from the gripper model
@@ -278,7 +295,7 @@ def _scene_with_options(tmp_path: Path, arm_option: str, scene: mujoco.MjSpec | 
     _edit_model(tmp_path, 'fake_arm.xml', _ARM_OPTION, arm_option)
     _edit_model(tmp_path, 'fake_gripper.xml', _GRIPPER_OPTION, '')
     path = _write_spec(tmp_path)
-    model, _ = _compiled(build.build(robot_spec.load(path), path, spec_source.model_directory(path), scene))
+    model, _ = _compiled(build.build(robot_spec.load(path), str(path), path.parent, scene))
     return model
 
 
@@ -436,34 +453,13 @@ _ENTRY = ('models', 'mujoco')
 
 
 def test_the_mujoco_entry_of_the_fake_spec_has_every_part():
-    entry = mujoco_spec.entry(robot_spec.load(str(FAKE)), str(FAKE))
+    entry = mujoco_spec.entry(robot_spec.load(FAKE), str(FAKE))
 
     assert entry.base == mujoco_spec.Frame(pos=(0.0, 0.0, 0.01), rot_wxyz=(1.0, 0.0, 0.0, 0.0))
     assert entry.gripper == mujoco_spec.MujocoGripper(model=Path('models/fake_gripper.xml'), attach_to='tip')
     assert entry.arms['left'].prefix == 'left_'
     assert entry.commands['robot_command.left'].actuators == ('joint1', 'joint2', 'joint3')
     assert entry.commands['target_grip.left'].closed == 255
-
-
-def test_a_code_spec_with_a_mujoco_command_object_loads_the_fields_of_its_kind():
-    @dataclass(frozen=True)
-    class Joints:
-        actuators: tuple[str, ...] = ('joint1', 'joint2', 'joint3')
-        actuator: str | None = None
-        closed: float | None = None
-
-    @dataclass(frozen=True)
-    class Entry:
-        arm: str = 'models/fake_arm.xml'
-        commands = {'robot_command': Joints()}
-
-    class ObjectEntry(fake_spec.OneArmSpec):
-        models = {mujoco_spec.ENGINE: Entry()}
-        commands = {'robot_command': robot_spec.Command(kind=CommandKind.JOINTS)}
-
-    entry = mujoco_spec.entry(robot_spec.check(ObjectEntry(), 'ObjectEntry'), 'ObjectEntry')
-
-    assert entry.commands['robot_command'].actuators == ('joint1', 'joint2', 'joint3')
 
 
 def test_the_fields_of_each_kind_of_command_are_the_fields_of_a_mujoco_command():
@@ -489,8 +485,7 @@ def test_the_fields_of_each_kind_of_command_are_the_fields_of_a_mujoco_command()
         ),
         pytest.param(
             _set('tip', *_ENTRY, 'commands', 'robot_command.left', 'site'),
-            "models.mujoco.commands['robot_command.left'].site: not a field of MujocoCommand; its fields are "
-            'actuators, actuator, closed',
+            "models.mujoco.commands['robot_command.left'].site: Extra inputs are not permitted",
             id='unknown field of a command',
         ),
         pytest.param(
@@ -527,10 +522,7 @@ def test_the_fields_of_each_kind_of_command_are_the_fields_of_a_mujoco_command()
         ),
         pytest.param(
             _set({'terms': 'left_arm'}, *_ENTRY, 'commands', 'robot_command.left'),
-            [
-                "models.mujoco.commands['robot_command.left'].terms: not a field of MujocoCommand; its fields are "
-                'actuators, actuator, closed'
-            ],
+            ["models.mujoco.commands['robot_command.left'].terms: Extra inputs are not permitted"],
             id='field of another engine',
         ),
         pytest.param(
@@ -584,7 +576,7 @@ def test_the_mujoco_check_refuses_a_broken_mujoco_entry(tmp_path, edit, problems
     spec = robot_spec.load(path)
 
     with pytest.raises(SpecError) as error:
-        mujoco_spec.entry(spec, path)
+        mujoco_spec.entry(spec, str(path))
 
     assert error.value.problems == ([problems] if isinstance(problems, str) else problems)
 
@@ -843,13 +835,12 @@ def test_the_model_check_refuses_a_pose_arm_without_a_position_actuator(tmp_path
 
 
 def test_the_build_refuses_a_spec_without_a_mujoco_model():
-    class NoModels(fake_spec.OneArmSpec):
-        models = {}
-
-    spec = robot_spec.check(NoModels(), 'NoModels')
+    data = yaml.safe_load(ONE_ARM.read_text())
+    del data['models']
+    spec = robot_spec.check(data, str(ONE_ARM))
 
     with pytest.raises(SpecError) as error:
-        build.build(spec, 'NoModels', MODELS.parent)
+        build.build(spec, str(ONE_ARM), ONE_ARM.parent)
 
     assert error.value.problems == ['models: no mujoco entry; the MuJoCo env server needs one']
 
@@ -913,9 +904,11 @@ commands:
   target_grip.right: {kind: grip}
 cameras:
   top_cam: {wire: image.exterior, parent: root, pos: [-0.1274, 0.049, 0.915],
-            rot_wxyz: [0.658569, 0.25417, -0.22937, -0.670129], size: [960, 600], focal_px: 364.8}
+            rot_wxyz: [0.658569, 0.25417, -0.22937, -0.670129], size: [960, 600],
+            intrinsics: {fx: 364.8, fy: 364.8, cx: 479.5, cy: 299.5}}
   left_wrist_cam: {wire: image.wrist_left, parent: left_link_6, pos: [-0.0035, 0.0624, 0.1163],
-                   rot_wxyz: [0.013562, 0.014213, -0.948384, -0.316515], size: [960, 600], focal_px: 322.5}
+                   rot_wxyz: [0.013562, 0.014213, -0.948384, -0.316515], size: [960, 600],
+                   intrinsics: {fx: 322.5, fy: 322.5, cx: 479.5, cy: 299.5}}
 """
 
 
@@ -926,7 +919,7 @@ def test_the_menagerie_yam_builds_from_its_spec(tmp_path):
     path = tmp_path / 'yam.robot.yaml'
     path.write_text(_YAM)
 
-    robot = build.build(robot_spec.load(str(path)), str(path), tmp_path)
+    robot = build.build(robot_spec.load(path), str(path), path.parent)
     model = robot.scene.compile()
 
     joints = tuple(f'left_joint{i}' for i in range(1, 7))
@@ -972,7 +965,7 @@ def test_the_menagerie_fr3_with_the_2f85_builds_from_its_spec(tmp_path):
     path = tmp_path / 'droid.robot.yaml'
     path.write_text(_DROID)
 
-    robot = build.build(robot_spec.load(str(path)), str(path), tmp_path)
+    robot = build.build(robot_spec.load(path), str(path), path.parent)
     model, data = _compiled(robot)
 
     joints = tuple(f'main/fr3_joint{i}' for i in range(1, 8))

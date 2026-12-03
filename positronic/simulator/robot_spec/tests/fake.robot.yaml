@@ -24,9 +24,9 @@ commands:
   target_grip.right: {kind: grip}
 cameras:
   top_cam: {wire: image.exterior, parent: root, pos: [0.0, 0.0, 1.0], rot_wxyz: [0.0, 1.0, 0.0, 0.0],
-            size: [64, 48], focal_px: 50.0}
+            size: [64, 48], intrinsics: {fx: 50.0, fy: 50.0, cx: 31.5, cy: 23.5}}
   left_wrist_cam: {wire: image.wrist_left, parent: {isaac: left_link3, mujoco: left_link_3},
                    pos: {isaac: [0.0, 0.0, 0.05], mujoco: [0.0, 0.05, 0.0]},
                    rot_wxyz: {isaac: [0.5, 0.5, -0.5, -0.5], mujoco: [0.707107, 0.0, 0.707107, 0.0]},
-                   size: [64, 48], focal_px: 40.0}
+                   size: [64, 48], intrinsics: {fx: 40.0, fy: 40.0, cx: 31.5, cy: 23.5}}
 camera_sets: {top_and_wrist: [top_cam, left_wrist_cam]}

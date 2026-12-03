@@ -1,7 +1,7 @@
-"""The robot seam: the robot spec, its loader and its check.
+"""The robot seam: the robot spec, its load and its check.
 
-A robot spec lives outside the ``positronic`` package. positronic loads it only by its name: a data file that ends in
-``.robot.yaml``, or an import path ``module:attr``.
+A robot spec is a file that ends in ``.robot.yaml``, outside the ``positronic`` package. positronic loads it by its
+path.
 """
 
 from positronic.simulator.robot_spec.spec import (
@@ -12,9 +12,11 @@ from positronic.simulator.robot_spec.spec import (
     ControlFrame,
     DataSpec,
     Engine,
+    Intrinsics,
     SpecError,
     arm_channels,
+    check,
     engine_value,
     grip_arms,
+    load,
 )
-from positronic.simulator.robot_spec.spec_source import check, load

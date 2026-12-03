@@ -3,7 +3,7 @@
 This module must work in an isolated interpreter without positronic installed, so the MuJoCo env server can build a
 robot::
 
-    robot = build(spec, name, spec_source.model_directory(name), scene)
+    robot = build(load(path), str(path), path.parent, scene)
     model = robot.scene.compile()
     closed = robot.entry.commands['target_grip'].closed
 """
@@ -69,11 +69,6 @@ def model_path(path: Path, directory: Path) -> Path:
     if len(parts) > 2 and parts[0] == MENAGERIE:
         return mujoco_menagerie.get(parts[1]).path().joinpath(*parts[2:])
     return directory / path
-
-
-def fovy(camera: robot_spec.Camera) -> float:
-    """The vertical field of view of ``camera``, in degrees."""
-    return math.degrees(2.0 * math.atan(camera.size[1] / (2.0 * camera.focal_px)))
 
 
 # The fields of ``mjOption`` in the order of ``MJOPTION_FIELDS`` in mujoco/mjxmacro.h. Bit i of
@@ -298,12 +293,18 @@ def _add_cameras(spec: robot_spec.DataSpec, entry: mujoco_spec.MujocoModel, name
     if problems:
         raise robot_spec.SpecError(name, problems)
     for key, camera in spec.cameras.items():
+        width, height = camera.size
+        intrinsics = camera.intrinsics
+        # The sensor has the size of the image, so each length on the sensor is in pixels. The principal offset of
+        # MuJoCo goes from the principal point to the centre of the image.
         scene.body(parents[key]).add_camera(
             name=CAMERA_PREFIX + key,
             pos=robot_spec.engine_value(camera.pos, engine),
             quat=robot_spec.engine_value(camera.rot_wxyz, engine),
-            fovy=fovy(camera),
             resolution=camera.size,
+            sensor_size=camera.size,
+            focal_length=(intrinsics.fx, intrinsics.fy),
+            principal_length=((width - 1) / 2 - intrinsics.cx, (height - 1) / 2 - intrinsics.cy),
         )
 
 
@@ -369,9 +370,8 @@ def _bindings(spec: robot_spec.DataSpec, entry: mujoco_spec.MujocoModel, models:
 def build(spec: robot_spec.DataSpec, name: str, directory: Path, scene: mujoco.MjSpec | None = None) -> Robot:
     """The robot of the checked ``spec``, built in ``scene``, or in an empty scene when it is None.
 
-    ``name`` is the spec name that ``robot_spec.load`` takes. Raise ``SpecError`` with each problem of the model check,
-    with ``name`` in the message. After a camera problem, ``scene`` holds the arms. Relative model paths start at
-    ``directory``.
+    ``name`` names the spec in the messages. Raise ``SpecError`` with each problem of the model check. After a camera
+    problem, ``scene`` holds the arms. Relative model paths start at ``directory``.
     """
     entry = mujoco_spec.entry(spec, name)
     paths = {_Part.ARM: (robot_spec.place('models', mujoco_spec.ENGINE, 'arm'), entry.arm)}
