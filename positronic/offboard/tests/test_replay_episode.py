@@ -13,6 +13,7 @@ from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.drivers.roboarm import command
+from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.eval import keys as eval_keys
 from positronic.offboard.replay_episode import NOT_RECORDED, play
@@ -27,10 +28,12 @@ CHUNK = 3
 FPS = 10
 
 
-def _episode(timeline: str = HARNESS_WORLD, signals: dict[str, DummySignal] | None = None) -> EpisodeContainer:
+def _episode(
+    timeline: str = HARNESS_WORLD, signals: dict[str, DummySignal] | None = None, static: dict[str, Any] | None = None
+) -> EpisodeContainer:
     """A 3 s episode at 10 Hz: each joint holds ``t``, the pose is at ``t`` in x, and the recorded target is ``-t``.
 
-    Each of ``signals`` adds a signal or takes the place of one.
+    Each of ``signals`` adds a signal or takes the place of one. Each of ``static`` adds a static entry.
     """
     seconds = np.array(TIMES_NS) / 1e9
 
@@ -44,6 +47,7 @@ def _episode(timeline: str = HARNESS_WORLD, signals: dict[str, DummySignal] | No
         keys.TARGET_JOINTS: signal([np.full(7, -t) for t in seconds]),
         keys.TARGET_GRIP: signal([1.0] * len(TIMES_NS)),
         **(signals or {}),
+        **(static or {}),
         keys.TASK: 'Put the cup in the bowl',
         eval_keys.EMBODIMENT: 'test.franka',
         **ee_frames_entry({keys.EE_POSE: EEFrame(site=GRIPPER_SITE), keys.TARGET_EE_POSE: EEFrame(site=GRIPPER_SITE)}),
@@ -147,6 +151,38 @@ def test_a_policy_that_states_the_frame_of_the_pose_gets_the_pose():
     play(_episode(), policy, out=lambda _: None)
 
     np.testing.assert_allclose(policy.seen[2][keys.EE_POSE], [0.2, 0, 0, 1, 0, 0, 0])
+
+
+BOX = {
+    roboarm_keys.BOUNDS_HASH: '0123456789abcdef',
+    roboarm_keys.BOUNDS_BASE_POSE: np.eye(4).tolist(),
+    roboarm_keys.BOUNDS_SIDES: [
+        {
+            roboarm_keys.SIDE_NAME: 'desk',
+            roboarm_keys.SIDE_KIND: 'surface',
+            roboarm_keys.SIDE_NORMAL: [0.0, 0.0, 1.0],
+            roboarm_keys.SIDE_OFFSET: -0.015,
+            roboarm_keys.SIDE_PAD_ALLOWANCE: 0.004,
+            roboarm_keys.SIDE_RIGID_ALLOWANCE: -0.01,
+        }
+    ],
+}
+
+
+def test_the_replay_of_an_episode_with_a_box_gives_the_policy_the_box_of_its_static_meta():
+    policy = _Local()
+
+    play(_episode(static={roboarm_keys.WORKSPACE_BOUNDS: {keys.JOINTS: BOX}}), policy, out=lambda _: None)
+
+    assert [obs[roboarm_keys.WORKSPACE_BOUNDS] for obs in policy.seen] == [{keys.JOINTS: BOX}] * 3
+
+
+def test_the_replay_of_an_episode_with_no_box_gives_the_policy_no_box():
+    policy = _Local()
+
+    play(_episode(), policy, out=lambda _: None)
+
+    assert [roboarm_keys.WORKSPACE_BOUNDS in obs for obs in policy.seen] == [False] * 3
 
 
 def test_a_policy_that_states_another_site_than_the_recording_raises():
