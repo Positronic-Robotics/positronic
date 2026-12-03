@@ -1043,7 +1043,7 @@ async def test_the_timing_channel_gives_the_rtp_time_of_each_frame_less_one_offs
 
 @pytest.mark.asyncio
 async def test_the_timing_channel_gives_the_age_of_each_frame_from_its_age_origin(world):
-    served = WebXR(port=0, use_https=False)
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
 
