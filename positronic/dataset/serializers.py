@@ -5,7 +5,7 @@ import numpy as np
 
 import pimm
 from positronic import geom, keys
-from positronic.drivers.roboarm import BoxSide, RobotStatus, State
+from positronic.drivers.roboarm import BoxSide, RobotStatus, Setpoint, State
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
     CartesianPosition,
@@ -61,6 +61,10 @@ class Serializers:
                 keys.GUARD_COMMITTED_TARGET_SUFFIX: guard.committed_target,
             }
         return entries
+
+    @staticmethod
+    def setpoint(setpoint: Setpoint) -> dict[str, np.ndarray | float]:
+        return {keys.JOINTS_SUFFIX: setpoint.q, keys.GRIP_SUFFIX: setpoint.grip}
 
     @staticmethod
     def _mode_entries(mode: ControlModeType) -> dict[str, np.ndarray | int]:
