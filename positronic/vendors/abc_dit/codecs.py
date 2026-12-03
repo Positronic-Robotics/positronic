@@ -87,7 +87,7 @@ class AbcObservationCodec(Codec):
     per arm, 6 joints then the grip, left arm first. ``FlipGrip`` turns the grip into the gripper width that ABC
     reads. ``prompts`` maps a task instruction to the prompt that the checkpoint trained under, after
     ``prompt_prefix``, and an instruction it does not hold is refused. ``task_aliases`` maps another wording of an
-    instruction to its key in ``prompts``. With
+    instruction to its key in ``prompts``; an alias of a task that ``prompts`` does not hold is not accepted. With
     ``action_prefix``, each request also carries ABC's prefix length and the number of actions the client plays.
     """
 
@@ -104,9 +104,7 @@ class AbcObservationCodec(Codec):
     ):
         self._prompt_prefix = prompt_prefix
         self._action_prefix = action_prefix
-        aliases = task_aliases or {}
-        if unknown := set(aliases.values()) - set(prompts):
-            raise ValueError(f'Task aliases name tasks with no prompt: {sorted(unknown)}')
+        aliases = {alias: task for alias, task in (task_aliases or {}).items() if task in prompts}
         merged = {**prompts, **{alias: prompts[task] for alias, task in aliases.items()}}
         self._prompts = {task: prompt_prefix + prompt for task, prompt in merged.items()}
         self._cameras = {

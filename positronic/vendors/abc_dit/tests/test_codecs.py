@@ -212,9 +212,12 @@ def test_the_codec_metadata_names_the_prompt_of_each_task_alias():
     assert meta[codecs.PROMPTS_META]['turn the mug right side up'] == 'turn mug right side up'
 
 
-def test_a_task_alias_that_names_no_prompt_is_refused():
+def test_a_partial_prompt_map_keeps_only_the_aliases_of_its_own_tasks():
+    codec = codecs.multitask_200k.override(prompts={TASK: 'p'}, prompt_prefix='').instantiate()
+
+    assert codec.encode(_obs())[abc_dit.PROMPT] == 'p'
     with pytest.raises(ValueError, match='no prompt'):
-        codecs.AbcObservationCodec({TASK: 'p'}, task_aliases={'another wording': 'a task with no prompt'})
+        codec.encode(_obs(**{keys.TASK: 'turn the mug right side up'}))
 
 
 def test_a_crop_box_keeps_only_the_part_of_the_view_inside_it():
