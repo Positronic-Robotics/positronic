@@ -33,6 +33,7 @@ import positronic.cfg.embodiment
 import positronic.cfg.policy
 from positronic import geom, keys
 from positronic.cfg.eval.sim.robolab import yam_camera_dict, yam_embodiment
+from positronic.cfg.hardware.roboarm import YAM_NOMINAL_JOINTS
 from positronic.dagger.banana_in_bowl import BananaInBowlExpert, layout
 from positronic.dagger.env_server import EnvServerRig
 from positronic.dagger.expert import CommandTuning, PathTuning
@@ -45,7 +46,6 @@ from positronic.dagger.rounds import MakeTeleoperator, ModelCommands, Rig, run
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.drivers.rig_operator import RigOperatorKeys
 from positronic.drivers.roboarm.command import JointPosition
-from positronic.drivers.roboarm.yam.driver import OPEN_GRIP, START_JOINTS
 from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.simulator.mujoco.transforms import SetBodyPosition
@@ -313,14 +313,17 @@ def yambox_rig(
 @cfn.config(timeout_sec=60.0)
 def bottles(timeout_sec: float) -> Iterator[Task]:
     """The bottles task of the yambox rig in each episode, with the time limit ``timeout_sec``. The rig operator sets
-    the scene, and each arm moves to the start pose of the YAM driver with its gripper open."""
+    the scene, and each arm moves to the nominal pose with its gripper open."""
     prepare_args = {
         eval_keys.SCENE: (
             'Put the bin between the arms. Put the bottles on the table, each at a different place than in the last '
             'episode.'
         ),
-        **{keys.arm_channel(eval_keys.ARM, arm): JointPosition(positions=START_JOINTS) for arm in keys.BIMANUAL_ARMS},
-        **{keys.arm_channel(eval_keys.GRIPPER, arm): OPEN_GRIP for arm in keys.BIMANUAL_ARMS},
+        **{
+            keys.arm_channel(eval_keys.ARM, arm): JointPosition(positions=np.asarray(YAM_NOMINAL_JOINTS))
+            for arm in keys.BIMANUAL_ARMS
+        },
+        **{keys.arm_channel(eval_keys.GRIPPER, arm): 0.0 for arm in keys.BIMANUAL_ARMS},
     }
     return repeat(Task('put the plastic bottles in the bin', timeout_sec, prepare_args=prepare_args))
 

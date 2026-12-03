@@ -51,8 +51,8 @@ logger = logging.getLogger(__name__)
 # Joints 2 and 3 rest on their lower mechanical stops at zero.
 _PARK_JOINTS = np.zeros(6)
 # The menagerie "home" keyframe, folded up and back.
-START_JOINTS = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
-OPEN_GRIP = 0.0  # positronic grip convention: 0 is open
+_START_JOINTS = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
+_OPEN_GRIP = 0.0  # positronic grip convention: 0 is open
 _CONTROL_HZ = 100
 # The vendor's observation contract
 _JOINT_POS, _JOINT_VEL, _GRIPPER_POS = 'joint_pos', 'joint_vel', 'gripper_pos'
@@ -714,7 +714,7 @@ class _Arm(DriverRun[command.CommandType]):
         # rules-allow: swallowed-error — an arm that will not reach its start pose reads ERROR; the run goes on
         try:
             reference = yield from self._settle_onto(
-                START_JOINTS, OPEN_GRIP, self.move_tuning, interrupt_on_stop=True, within_joint_limits=True
+                _START_JOINTS, _OPEN_GRIP, self.move_tuning, interrupt_on_stop=True, within_joint_limits=True
             )
         except ChainFault:
             raise
@@ -725,7 +725,7 @@ class _Arm(DriverRun[command.CommandType]):
             return *self.hold_where_it_stopped(), InterruptedError(
                 'The driver stopped before the arm reached the start pose'
             )
-        return reference, OPEN_GRIP, None
+        return reference, _OPEN_GRIP, None
 
     def _report_parked(self) -> None:
         """Publish the parked state; a failure is logged, because the park is verified already."""
@@ -781,12 +781,12 @@ class _Arm(DriverRun[command.CommandType]):
         try:
             target = self.to_joints(call.request, q)
             reference = yield from self._settle_onto(
-                target, OPEN_GRIP, self.move_tuning, interrupt_on_stop=True, within_joint_limits=True, receipt=receipt
+                target, _OPEN_GRIP, self.move_tuning, interrupt_on_stop=True, within_joint_limits=True, receipt=receipt
             )
             if reference is not None:
                 self.publish(self.observations())
                 call.set_result(None)
-                return reference, OPEN_GRIP
+                return reference, _OPEN_GRIP
         except ChainFault as exc:
             call.set_exception(_chain_fault(exc))
             raise
@@ -1360,8 +1360,8 @@ if __name__ == '__main__':
 
         if fake is not None:
             # State round-trip: the chain at its start pose comes back through the driver's FK.
-            assert np.allclose(state.value.q, START_JOINTS, atol=MOVE_SETTLE.tolerance_rad), state.value.q
-            start_err = np.linalg.norm(state.value.ee_pose.translation - kin.fk(START_JOINTS).translation)
+            assert np.allclose(state.value.q, _START_JOINTS, atol=MOVE_SETTLE.tolerance_rad), state.value.q
+            start_err = np.linalg.norm(state.value.ee_pose.translation - kin.fk(_START_JOINTS).translation)
             assert start_err < 0.02, start_err
 
             # Grip round-trip: polarity inverted on the way out (command) and on the way back (observation).
