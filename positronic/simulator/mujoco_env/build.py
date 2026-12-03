@@ -174,12 +174,6 @@ class _Models:
         model = self.models[part]
         return model, mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
 
-    def joint_actuators(self, grip: str | None) -> tuple[str, ...]:
-        """The position actuators of the arm model less ``grip``, in model order."""
-        model = self.models[_Part.ARM]
-        names = (model.actuator(index).name for index in range(model.nu) if self._is_position(model, index))
-        return tuple(name for name in names if name != grip)
-
     @staticmethod
     def _is_position(model: mujoco.MjModel, index: int) -> bool:
         """Whether actuator ``index`` holds one hinge or slide joint at its control value."""
@@ -192,6 +186,12 @@ class _Models:
             and model.actuator_biastype[index] == mujoco.mjtBias.mjBIAS_AFFINE
             and math.isclose(model.actuator_biasprm[index, 1], -model.actuator_gainprm[index, 0])
         )
+
+    def joint_actuators(self, grip: str | None) -> tuple[str, ...]:
+        """The position actuators of the arm model less ``grip``, in model order."""
+        model = self.models[_Part.ARM]
+        names = (model.actuator(index).name for index in range(model.nu) if self._is_position(model, index))
+        return tuple(name for name in names if name != grip)
 
 
 def _grip_problems(models: _Models, grip: str, where: str) -> Iterator[str]:
