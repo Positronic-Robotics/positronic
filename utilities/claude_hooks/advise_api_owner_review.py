@@ -117,24 +117,29 @@ HEAD_MOVES_FIRST = Unchecked(
     'the command moves HEAD before it opens the pull request, so the hook cannot check that revision. Run the git '
     'command and the pull request command as two tool calls.'
 )
-OTHER_REPOSITORY = Unchecked('the call or `GH_REPO` names a repository, and the hook checks only the local checkout.')
+OTHER_REPOSITORY = Unchecked(
+    'the call or `GH_REPO` names a repository other than `origin`, and the hook checks only the local checkout.'
+)
 FORK_HEAD = Unchecked('the head of the pull request is in a fork, and the hook checks only local branches.')
 NAMED_PULL_REQUEST = Unchecked('the command names a pull request, and the hook checks only the current branch.')
 HEAD_FLAGS = ('-H', '--head')
 MCP_HEAD = 'head'
 
 
-def flag_value(args: list[str], names: tuple[str, ...]) -> str | None:
-    """The value of the first flag in `args` that has one of `names`: `-H value`, `-Hvalue` or `--head=value`."""
+def split_flag(args: list[str], names: tuple[str, ...]) -> tuple[str | None, list[str]]:
+    """The value of the first flag in `args` that has one of `names`, and `args` without that flag and its value.
+
+    The flag has one of the forms `-H value`, `-Hvalue` or `--head=value`.
+    """
     for i, arg in enumerate(args):
         if arg in names:
-            return args[i + 1] if i + 1 < len(args) else None
+            return (args[i + 1] if i + 1 < len(args) else None), args[:i] + args[i + 2 :]
         name, _, value = arg.partition('=')
         if value and name in names:
-            return value
+            return value, args[:i] + args[i + 1 :]
         if not arg.startswith('--') and len(arg) > 2 and arg[:2] in names:
-            return arg[2:]
-    return None
+            return arg[2:], args[:i] + args[i + 1 :]
+    return None, args
 
 
 def head_revision(directory: Path, head: str | None) -> Revision | Unchecked:
@@ -143,18 +148,19 @@ def head_revision(directory: Path, head: str | None) -> Revision | Unchecked:
     return FORK_HEAD if ':' in head else Revision(directory, head)
 
 
-def pull_request_target(call: bash_command.Invocation, gh_repo_set: bool) -> Revision | Unchecked | None:
+def pull_request_target(call: bash_command.Invocation, gh_repo_values: list[str]) -> Revision | Unchecked | None:
     """The revision that a gh call opens, or None when the call is not `gh pr create` or `gh pr ready`."""
     command, args = bash_command.gh_command(call.words, depth=2)
     if command not in PULL_REQUEST_COMMANDS or not bash_command.GH_HELP_FLAGS.isdisjoint(args):
         return None
     if call.dir is None:
         return UNRESOLVED_DIRECTORY
-    if gh_repo_set or flag_value(args, bash_command.GH_REPO_FLAGS) is not None:
+    repo_flag, args = split_flag(args, bash_command.GH_REPO_FLAGS)
+    if names_other_repository([*gh_repo_values, *filter(None, [repo_flag])], Path(call.dir)):
         return OTHER_REPOSITORY
     if command[1] == 'ready':
         return NAMED_PULL_REQUEST if any(not arg.startswith('-') for arg in args) else Revision(Path(call.dir))
-    return head_revision(Path(call.dir), flag_value(args, HEAD_FLAGS))
+    return head_revision(Path(call.dir), split_flag(args, HEAD_FLAGS)[0])
 
 
 def origin_slug(directory: Path) -> str:
@@ -163,6 +169,14 @@ def origin_slug(directory: Path) -> str:
         ['git', '-C', str(directory), 'remote', 'get-url', 'origin'], capture_output=True, text=True
     )
     return github_repository.repo_slug(result.stdout.strip()) if result.returncode == 0 else ''
+
+
+def names_other_repository(gh_repo_values: list[str], directory: Path) -> bool:
+    """Whether one of `gh_repo_values` names a repository other than the `origin` of `directory`."""
+    if not gh_repo_values:
+        return False
+    origin = origin_slug(directory)
+    return not origin or any(github_repository.gh_repo_slug(value) != origin for value in gh_repo_values)
 
 
 def mcp_target(payload: dict) -> Revision | Unchecked:
@@ -188,13 +202,13 @@ def pull_request_targets(payload: dict) -> list[Revision | Unchecked]:
         command, str(call_directory(payload)), dropped_heredocs=bash_command.ANY_HEREDOC
     )
     # gh also reads `GH_REPO` from the environment of the session, which the hook inherits.
-    gh_repo_set = bool(os.environ.get(bash_command.GH_REPO_ENV)) or bash_command.sets_gh_repo(command)
+    gh_repo_values = [*filter(None, [os.environ.get(bash_command.GH_REPO_ENV)]), *bash_command.gh_repo_values(command)]
     targets: list[Revision | Unchecked] = []
     head_moves = False
     for call in calls:
         if call.kind is bash_command.Tool.GIT:
             head_moves = head_moves or bash_command.subcommand(call.words)[0] in MOVES_HEAD
-        elif call.kind is bash_command.Tool.GH and (target := pull_request_target(call, gh_repo_set)) is not None:
+        elif call.kind is bash_command.Tool.GH and (target := pull_request_target(call, gh_repo_values)) is not None:
             targets.append(HEAD_MOVES_FIRST if head_moves else target)
     return targets
 
