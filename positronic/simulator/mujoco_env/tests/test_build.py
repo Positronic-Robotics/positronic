@@ -724,6 +724,22 @@ def test_the_joints_of_an_arm_are_its_position_actuators_and_not_a_motor(tmp_pat
     assert robot.bindings['robot_command.right'].actuators == ('right_joint1', 'right_joint2', 'right_joint3')
 
 
+@pytest.mark.parametrize(
+    'actuator',
+    [
+        '<position name="joint3_geared" joint="joint3" gear="2" kp="50"/>',
+        '<general name="joint3_offset" joint="joint3" gainprm="50" biastype="affine" biasprm="0.1 -50 0"/>',
+    ],
+    ids=['gear', 'bias_offset'],
+)
+def test_an_actuator_that_holds_its_joint_away_from_its_control_value_is_not_a_joint_of_the_arm(tmp_path, actuator):
+    _edit_model(tmp_path, 'fake_arm.xml', '</actuator>', f'  {actuator}\n  </actuator>')
+
+    robot = _build(_write_spec(tmp_path))
+
+    assert robot.bindings['robot_command.right'].actuators == ('right_joint1', 'right_joint2', 'right_joint3')
+
+
 def test_a_pose_arm_drives_its_arm_actuators_when_the_gripper_model_has_an_actuator_of_the_same_name(tmp_path):
     _edit_model(
         tmp_path, 'fake_gripper.xml', '</actuator>', '  <position name="joint1" joint="finger" kp="10"/>\n  </actuator>'
