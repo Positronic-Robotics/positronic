@@ -178,22 +178,22 @@ franka_takeover_console = positronic.cfg.policy.teleop_collect.override(**{
 })
 
 # The DAgger rounds of ``mujoco_lift_cube`` with a person at the teleop service as the teleoperator, in place of the
-# scripted expert. A person rehearses the takeovers of a rig with it.
-mujoco_lift_cube_headset = mujoco_lift_cube.override(
-    rig=lift_cube_rig.override(teleoperator=cfn.Config(Teleoperator, console=franka_takeover_console))
-)
+# scripted expert. A person rehearses the takeovers of a rig with it. Each call costs the episode its wall time, so the
+# sim keeps the pace of the person: a world that falls behind the wall clock does not make up the lag, and with no
+# charge the sim holds its clock in each frame request of the service.
+mujoco_lift_cube_headset = mujoco_lift_cube.override(**{
+    'rig': lift_cube_rig.override(teleoperator=cfn.Config(Teleoperator, console=franka_takeover_console)),
+    'tasks.inference_charge': InferenceCharge.WALL,
+})
 
 # A person with the phone, behind the Franka of ``lift_cube_rig``, through the teleop service on this machine, in a
 # takeover session. The window of the service shows the exterior and the wrist cameras.
 phone_console = franka_takeover_console.override(**{'address.query.cameras': [keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE]})
 
-# The DAgger rounds of ``mujoco_lift_cube_headset`` with a person on the phone. Each call costs the episode its wall
-# time, so the sim keeps the pace of the person: a world that falls behind the wall clock does not make up the lag, and
-# with no charge the sim holds its clock in each frame request of the service.
+# The DAgger rounds of ``mujoco_lift_cube_headset`` with a person on the phone.
 mujoco_lift_cube_phone = mujoco_lift_cube_headset.override(**{
     'rig.teleoperator.console': phone_console,
     'tasks.timeout_sec': 30.0,
-    'tasks.inference_charge': InferenceCharge.WALL,
     'rounds': 2,
     'episodes': 3,
 })
