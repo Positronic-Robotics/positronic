@@ -705,7 +705,6 @@ class _Arm(DriverRun[command.CommandType]):
         """
         try:
             reachable = np.clip(goal, *self._joint_range) if within_joint_limits else goal.copy()
-            self.at_reach_limit = not np.array_equal(reachable, goal)
             reference = reachable
             for _ in range(tuning.attempts):
                 rest = yield from self._come_to_rest(
@@ -747,6 +746,7 @@ class _Arm(DriverRun[command.CommandType]):
         """Settle onto the parking pose, and return the joints and grip to hold, with the failure that stopped the
         settle or None. On a failure or a stop, hold where the arm stopped. A ``ChainFault`` is raised."""
         logger.info('Moving the arm to the parking pose')
+        self.at_reach_limit = False
         try:
             reference = yield from self._settle_onto(
                 _PARK_JOINTS, grip, self.park_tuning, interrupt_on_stop=interrupt_on_stop, within_joint_limits=False
@@ -770,6 +770,7 @@ class _Arm(DriverRun[command.CommandType]):
         stopped. A ``ChainFault`` is raised."""
         logger.info('Moving the arm to the start pose')
         # rules-allow: swallowed-error — an arm that will not reach its start pose reads ERROR; the run goes on
+        self.at_reach_limit = False
         try:
             reference = yield from self._settle_onto(
                 _START_JOINTS, _OPEN_GRIP, self.move_tuning, interrupt_on_stop=True, within_joint_limits=True
@@ -867,6 +868,7 @@ class _Arm(DriverRun[command.CommandType]):
         target: np.ndarray | None = None  # stays None for a malformed command, which the arm never sees
         try:
             asked = self.finite_target(call.request, q)
+            self.at_reach_limit = not np.array_equal(np.clip(asked, *self._joint_range), asked)
             target = self._guarded(q, asked)
             target = yield from self._reserved(q, asked, target)
             reference = yield from self._settle_onto(

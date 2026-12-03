@@ -1139,6 +1139,17 @@ def test_the_state_tells_that_the_arm_is_at_its_reach_limit_after_a_blocking_mov
     assert rig.states.emitted[-1][1].at_reach_limit is False
 
 
+def test_the_state_tells_that_the_arm_is_at_its_reach_limit_after_a_blocking_move_past_the_joint_range(world, rig):
+    rig.raise_arm()
+    move = _sync_caller(world, rig)
+    answer = move(command.JointPosition(FOLDED_PAST_THE_RANGE))
+    _until_answered(rig, answer)
+    assert answer.result() is MoveStatus.BOUNDED
+    assert rig.states.emitted[-1][1].at_reach_limit is True
+    _until_answered(rig, move(command.JointPosition(RAISED)))
+    assert rig.states.emitted[-1][1].at_reach_limit is False
+
+
 def test_a_blocking_move_past_the_chain_limit_never_sends_a_target_past_it(world, rig):
     rig.raise_arm()
     folded = RAISED.copy()
