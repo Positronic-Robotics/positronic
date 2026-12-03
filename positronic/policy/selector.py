@@ -73,7 +73,7 @@ class Selector(Policy):
     TYPE = 'selector'
 
     def __init__(self, *sources: Source, pick: PickRule):
-        self._sources = {source.name: source for source in sorted(sources, key=lambda s: s.role is Role.DRIVER)}
+        self._sources = {source.name: source for source in sources}
         if len(self._sources) != len(sources):
             raise ValueError(f'Two sources have one name: {[source.name for source in sources]}')
         self._pick = pick
@@ -107,10 +107,11 @@ class Selector(Policy):
         with self._runs(runtime) as runs:
             owner: str | None = None
             ended: dict[str, PolicyEnd] = {}
+            order = sorted(self._sources, key=lambda name: self._sources[name].role is Role.DRIVER)
             obs = yield
             while True:
                 steps: dict[str, Step] = {}
-                for name in [name for name in self._sources if name not in ended]:
+                for name in [name for name in order if name not in ended]:
                     result = runs[name](obs)
                     if isinstance(result, Step):
                         steps[name] = result
