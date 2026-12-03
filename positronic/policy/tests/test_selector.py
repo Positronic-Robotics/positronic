@@ -13,6 +13,7 @@ from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.executor import Executor
 from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
 from positronic.policy.selector import Mix, Role, Selector, Source
+from positronic.policy.sequential import Sequential
 
 SOURCE = control.CONTROL_SOURCE
 
@@ -219,14 +220,15 @@ def test_a_source_gets_each_other_helper_and_not_itself_as_a_helper(runtime):
     assert calls == ['person', 'coach', 'model']
 
 
-def test_one_error_names_each_unmet_need_of_each_source_before_any_source_runs(runtime):
+@pytest.mark.parametrize('wrap', [lambda policy: policy, Sequential], ids=['bare', 'sequential'])
+def test_one_error_names_each_unmet_need_of_each_source_before_any_source_runs(runtime, wrap):
     calls = []
     model_needs = Needs(observations=(keys.EE_POSE, keys.WRIST_IMAGE, keys.TASK), helpers=('person', 'coach'))
     model = Script('model', calls, Step({'joint': 1}, 10), meta=needs_entry(model_needs))
     person_meta = {**needs_entry(Needs(helpers=('person',))), **ee_frames_entry({keys.EE_POSE: EEFrame(site='tcp')})}
     person = Script('person', calls, Step({}, 10), meta=person_meta)
     selector = Selector(
-        Source('model', Role.DRIVER, model), Source('person', Role.HELPER, person), pick=person_on_commands
+        Source('model', Role.DRIVER, wrap(model)), Source('person', Role.HELPER, wrap(person)), pick=person_on_commands
     )
     with closing(runtime.start(selector)) as run, pytest.raises(UnmetNeeds) as error:
         run.send({keys.EE_POSE: 0, keys.TASK: 'stack'})
