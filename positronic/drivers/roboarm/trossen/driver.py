@@ -300,7 +300,15 @@ class _Arm(DriverRun[command.CommandType]):
         self._target = self._wanted = self.q
         self._goal_time = _STREAM_GOAL_TIME_S
         self._grip_target = self._grip_wanted = self._grip_of(self._output)
-        self.driver.set_all_modes(trossen_arm.Mode.position)
+        try:
+            self.driver.set_all_modes(trossen_arm.Mode.position)
+        # rules-allow: swallowed-error — a link that refuses the mode change reads ERROR, and a new session
+        # takes control again
+        except trossen_arm.RuntimeError as exc:
+            self.complain(f'The arm at {self.ip} did not take position mode: {exc}')
+            self._command_dead = True
+            self._note_link(self.clock.now())
+            return
         self.controlled = True
         self._anchor = None  # wherever the arm is now is what a Cartesian target steps on from
         self._travel_to = None  # and nothing is owed the rest of a travel across a new session
@@ -531,7 +539,9 @@ class _Arm(DriverRun[command.CommandType]):
             self.publish()
             yield self.limiter.wait()
             self.read()
-            if not self.link_down:
+            if self.link_down:
+                self.recover()
+            else:
                 self.take_control()
 
     def travel_to(self, joints: np.ndarray, what: str, *, at_teardown: bool = False) -> Iterator[pimm.Command]:
@@ -648,6 +658,8 @@ class _Arm(DriverRun[command.CommandType]):
         # rules-allow: swallowed-error — an arm still out of reach reads ERROR; the next attempt tries again
         except trossen_arm.RuntimeError as exc:
             self.complain(f'The arm at {self.ip} did not take a new session: {exc}')
+            self._command_dead = True
+        if self._command_dead:  # the session failed, or it refused position mode
             self._reconnect_every = min(self._reconnect_every * 2, _RECONNECT_MAX_S)
             return
         self._reconnect_every = _RECONNECT_EVERY_S
@@ -746,6 +758,8 @@ class Robot(pimm.ControlSystem):
         """
         self._ip = ip
         self._home_joints = np.asarray(home_joints, dtype=np.float64)
+        if self._home_joints.shape != (_ARM_JOINTS,) or not np.all(np.isfinite(self._home_joints)):
+            raise ValueError(f'home_joints {home_joints} are not six finite joints')
         self._connect = connect
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)

@@ -237,6 +237,48 @@ def test_a_run_that_opens_on_a_moving_arm_waits_for_it_before_it_writes():
     np.testing.assert_allclose(_held(arm), HOME, atol=1e-3)
 
 
+def test_a_run_whose_first_mode_change_is_refused_takes_a_new_session_and_goes_home():
+    arm = FakeArm()
+    arm.write_raises = trossen_driver.trossen_arm.RuntimeError('Broken pipe')
+    clock = MockClock()
+    _, states, loop = _driven(arm, clock)
+
+    for _ in range(5):
+        next(loop)
+    assert states.emitted[-1][1].status == RobotStatus.ERROR
+
+    arm.write_raises = None
+    clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
+    _homed(loop)
+
+    assert arm.sessions == 2
+    np.testing.assert_allclose(_held(arm), HOME, atol=1e-3)
+
+
+def test_a_link_that_drops_while_the_run_waits_for_a_moving_arm_gets_a_new_session():
+    arm = FakeArm()
+    arm.velocities = np.full(ARM, 10.0)
+    clock = MockClock()
+    _, _, loop = _driven(arm, clock)
+    for _ in range(5):
+        next(loop)
+
+    arm.frozen = True
+    next(loop)
+    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    next(loop)
+    clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
+    next(loop)
+
+    assert arm.sessions == 2
+
+
+@pytest.mark.parametrize('home_joints', [[0.5], [0.0, 1.571, np.nan, 0.0, 0.0, 0.0]])
+def test_home_joints_that_are_not_six_finite_joints_are_refused(home_joints):
+    with pytest.raises(ValueError, match='six finite joints'):
+        trossen_driver.Robot('192.168.1.4', home_joints, connect=lambda ip: FakeArm())
+
+
 def test_a_run_ends_by_putting_the_arm_back_on_it():
     """The controller holds the arm only at rest: `_opened` sets it idle, and idle anywhere else falls."""
     arm = FakeArm()
