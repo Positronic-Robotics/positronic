@@ -22,7 +22,7 @@ new_subclasses_of = [
 guarded_paths = [
     "pimm/*",
     ".github/workflows/api-owner-review.yaml",
-    ".github/workflows/api-owner-review-rerun.yaml",
+    ".github/workflows/api-owner-review-trigger.yaml",
     "utilities/check_api_owner_review.py",
     "utilities/api_owner_review.toml",
 ]
