@@ -1071,12 +1071,6 @@ class Robot(pimm.ControlSystem):
             roboarm_keys.GRIPPER: gripper,
         }
 
-    @staticmethod
-    def _build_arm_meta(robot) -> dict[str, Any]:
-        if (bounds := robot.workspace_bounds) is None:
-            return {}
-        return {roboarm_keys.WORKSPACE_BOUNDS: Robot._workspace_bounds_meta(bounds)}
-
     def _init_robot(self, robot):
         coeff = self._collision_coeff
         torque_threshold_acceleration = np.array([20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0])
@@ -1135,7 +1129,10 @@ class Robot(pimm.ControlSystem):
         try:
             self._init_robot(robot)
             self.robot_meta.emit(self._build_robot_meta(robot))
-            self.arm_meta.emit(self._build_arm_meta(robot))
+            bounds = robot.workspace_bounds
+            self.arm_meta.emit(
+                {} if bounds is None else {roboarm_keys.WORKSPACE_BOUNDS: self._workspace_bounds_meta(bounds)}
+            )
         except Exception:
             try:
                 robot.stop()  # the control loop that `set_control_mode` started
