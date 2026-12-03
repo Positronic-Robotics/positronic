@@ -29,7 +29,7 @@ from pimm.logging import init_logging
 from positronic import keys, utils
 from positronic.cfg.ds import apply_codec
 from positronic.dataset import Dataset
-from positronic.dataset.time import Time
+from positronic.dataset.time import frame_grid
 from positronic.policy.codecs import ACTION, LEROBOT_FEATURES
 
 
@@ -64,13 +64,7 @@ class EpisodeDictDataset(torch.utils.data.Dataset):
     def __getitem__(self, idx: int) -> dict:
         episode = self.dataset[idx]
         timeline = recording_timeline(episode.timelines)
-        start, finish = episode.bounds(timeline)
-        # `Harness` rounds its recording period the same way, so each step it records at this rate falls on a frame.
-        # The last frame is at or after `finish`, so it holds the last step.
-        period = round(1e9 / self.fps)
-        frames = (finish - start + period - 1) // period + 1
-        timestamps = [Time(**{timeline: start + i * period}) for i in range(frames)]
-        sampled = episode.time[timestamps]
+        sampled = episode.time[frame_grid(*episode.bounds((timeline,)), self.fps)]
         # A DataLoader worker pickles its result, and the lazy values of a signal can hold a local function. Indexing up
         # to `len` lets a decode error of a frame reach the caller.
         signals = episode.signals

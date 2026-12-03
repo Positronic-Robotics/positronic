@@ -11,7 +11,7 @@ from eval_vocabulary.episode import LEGACY_TIME_COLUMN, TIMELINE_METADATA_KEY
 from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.local_dataset import DiskEpisode, DiskEpisodeWriter
 from positronic.dataset.signal import Kind
-from positronic.dataset.time import Time, TimeBounds
+from positronic.dataset.time import Time, TimeBounds, frame_grid
 from positronic.dataset.transforms.signals import Join, diff, norm
 from positronic.dataset.vector import (
     RECORDED_TIME,
@@ -494,6 +494,19 @@ class TestCoreSignalTime:
         ]
         with pytest.raises(ValueError):
             sig_simple.time[[Time(**{RECORDED_TIME: t}) for t in [3000, 1000, 3000]]]
+
+    def test_a_frame_grid_keeps_the_last_record_that_is_between_two_frames(self, sig_simple):
+        grid = frame_grid(Time(**{RECORDED_TIME: 1000}), Time(**{RECORDED_TIME: 5000}), 1e9 / 1500)
+        assert list(sig_simple.time[grid]) == [
+            (10, Time(**{RECORDED_TIME: 1000})),
+            (20, Time(**{RECORDED_TIME: 2500})),
+            (40, Time(**{RECORDED_TIME: 4000})),
+            (50, Time(**{RECORDED_TIME: 5500})),
+        ]
+
+    def test_a_frame_grid_ends_at_the_finish_when_the_finish_is_on_a_frame(self, sig_simple):
+        grid = frame_grid(Time(**{RECORDED_TIME: 1000}), Time(**{RECORDED_TIME: 5000}), 1e9 / 1000)
+        assert [time[RECORDED_TIME] for time in grid] == [1000, 2000, 3000, 4000, 5000]
 
 
 class TestCoreSignalViews:
