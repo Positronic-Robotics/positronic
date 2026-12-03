@@ -5,6 +5,7 @@ from positronic import keys
 from positronic.cfg import embodiment
 from positronic.cfg.hardware import camera, roboarm
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.tests import vendor_stubs
 from positronic.eval import keys as eval_keys
 
 
@@ -17,12 +18,14 @@ def test_each_fake_droid_is_built_by_the_droid_factory_over_the_same_cameras():
 
 
 def test_the_fake_droid_builds_without_the_vendor_packages():
-    # The session stubs the vendor packages, so only a process that blocks them shows that the fake needs none
+    # The session puts a stub in place of each vendor package, so only a process that blocks them shows that the fake
+    # needs none
     probe = (
-        "import sys; sys.modules.update(dict.fromkeys(('positronic_franka', 'pymodbus', 'pyzed'))); "
+        f'import sys; sys.modules.update(dict.fromkeys({vendor_stubs.PACKAGES!r})); '
         'from positronic.cfg import embodiment; embodiment.droid_fake.instantiate()'
     )
-    subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, check=True)
+    result = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
     built = embodiment.droid_fake.instantiate()
 
     assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP, *camera.droid}

@@ -157,8 +157,8 @@ After validating the task in simulation, use the same policy with `positronic-in
 ## Tests
 
 ```bash
-uv run --extra llm pytest positronic/vendors/llm/tests
-uv run --extra llm-openai --extra llm-anthropic pytest positronic/vendors/llm/tests
+uv run --extra llm pytest -o addopts= -m 'not extra' positronic/vendors/llm/tests
+uv run --extra llm-openai --extra llm-anthropic pytest -o addopts= positronic/vendors/llm/tests
 ```
 
-The core suite uses Pydantic AI's in-process test model without provider SDKs. Mocked OpenAI and Anthropic HTTP tests check endpoint configuration, images, tools, cache points, and client cleanup; each skips when its provider SDK is absent. Policy tests cover history retention, deadlines, errors, motion, budgets, and recording, including the full harness with a deterministic robot. Provider-specific serialization and SDK retries are handled by Pydantic AI. Tests need no API credentials or hardware.
+`-o addopts=` clears the `--ignore` paths of the default run, which leaves out each file that needs Pydantic AI. The core suite uses Pydantic AI's in-process test model without provider SDKs. Mocked OpenAI and Anthropic HTTP tests check endpoint configuration, images, tools, cache points, and client cleanup; each carries the `extra` mark, so the first command leaves it out. Policy tests cover history retention, deadlines, errors, motion, budgets, and recording, including the full harness with a deterministic robot. Provider-specific serialization and SDK retries are handled by Pydantic AI. Tests need no API credentials or hardware.

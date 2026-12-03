@@ -264,7 +264,7 @@ addopts = [
     # Needs the `libero` extra and OSMesa; `libero-e2e.yaml` runs it by path, which `--ignore` allows.
     "--ignore=positronic/simulator/libero/tests/test_e2e.py",
     # Each path below imports a package of an extra. The job of that extra in `unit-test.yaml` runs it by this same
-    # path, which `--ignore` allows, and fails if the package is missing.
+    # path, which `--ignore` allows. That job fails if the package is missing.
     "--ignore=positronic/vendors/dream/tests/test_server.py",
     "--ignore=positronic/vendors/lerobot/tests",
     "--ignore=positronic/vendors/lerobot_0_3_3/tests",
