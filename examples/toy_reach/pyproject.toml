@@ -9,11 +9,11 @@ dependencies = ["positronic"]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
-# Inside the positronic monorepo, the package takes positronic from the checkout. A repository of its own takes
-# positronic from git instead:
+# Inside the positronic monorepo, the package is a workspace member and takes positronic from the checkout. A
+# repository of its own takes positronic from git instead:
 # positronic = { git = "https://github.com/Positronic-Robotics/positronic", rev = "<commit>" }
 [tool.uv.sources]
-positronic = { path = "../..", editable = true }
+positronic = { workspace = true }
 
 [dependency-groups]
 dev = ["pytest", "pytest-timeout"]

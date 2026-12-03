@@ -16,11 +16,11 @@ positronic dataset episode per trial. Each episode holds `eval.success`, the sce
 ## Test it
 
 ```bash
-uv run --locked pytest
+uv run --locked --package toy-reach pytest examples/toy_reach
 ```
 
-CI runs the same command in this directory on each pull request. A change to the dependencies of positronic needs
-`uv lock` in this directory too.
+Run the command from the root of positronic: the package is a member of the positronic workspace, and the lock of
+positronic holds its dependencies. CI runs the same command on each pull request.
 
 ## What each file does
 
@@ -39,5 +39,5 @@ CI runs the same command in this directory on each pull request. A change to the
 
 ## Take it to a repository of your own
 
-Copy this directory. In `pyproject.toml`, replace the `positronic` path source with the git source in the comment
-above it.
+Copy this directory. In `pyproject.toml`, replace the `positronic` workspace source with the git source in the comment
+above it. Then run `uv lock` in the copy, and run the tests with `uv run --locked pytest`.

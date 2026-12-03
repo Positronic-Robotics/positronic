@@ -44,6 +44,9 @@ jobs:
         # A test that hangs fails and names itself, before the timeout-minutes of this job cancels the run.
         run: uv run pytest --timeout=300
 
+      - name: Run the toy_reach example tests
+        run: uv run --locked --package toy-reach pytest --timeout=300 examples/toy_reach
+
       - name: Run Dream adapter tests with the SDK
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
         run: uv run --locked --extra dream pytest --timeout=300 positronic/vendors/dream/tests
@@ -298,26 +301,6 @@ jobs:
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
         run: uv run pytest positronic/drivers/roboarm/tests/test_yam.py
-
-  # The example is a copy of an outside repository: it installs positronic from this checkout through its own lock.
-  toy-reach-example:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: examples/toy_reach
-    steps:
-      - uses: actions/checkout@v4
-      - name: Enable caching
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
-      - name: Set up Python
-        run: uv venv --python 3.13
-
-      - name: Run the example tests
-        run: uv run --locked pytest
 
   lockfile-portability:
     strategy:

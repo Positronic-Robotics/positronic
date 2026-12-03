@@ -180,7 +180,7 @@ dev = [
 
 [tool.uv.workspace]
 # Each member builds an independently installable distribution.
-members = ["client", "evals", "wire", "model_server", "vocabulary"]
+members = ["client", "evals", "wire", "model_server", "vocabulary", "examples/toy_reach"]
 
 [tool.uv]
 # lerobot_0_3_3 extra pulls in lerobot==0.3.3 which declares rerun-sdk<0.23,
