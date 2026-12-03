@@ -49,6 +49,7 @@ from positronic.policy import executor as executor_module
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
 from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError
+from positronic.policy.dagger import Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
@@ -2603,6 +2604,74 @@ def test_every_command_is_recorded_when_completions_reenter_at_one_simulated_ins
     assert len(episode[POSITION]) == 1
 
 
+def test_recorded_dagger_ownership_labels_commands_and_an_empty_handback(episode_harness, tmp_path):
+    h = episode_harness
+
+    class Manager(Policy):
+        def run(self, runtime):
+            yield
+            for commands in ({}, {MOTOR: 42}, {MOTOR: 43}, {}):
+                yield Step(commands, runtime.time_ns + 5_000_000)
+
+            return PolicyEnd.GIVE_UP
+
+    base = EndAfter(calls=3)
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('move', 2.0), Dagger(base, Manager()), LocalDatasetWriter(tmp_path)))
+    assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
+    episode = LocalDataset(tmp_path)[0]
+    ownership = episode['policy.dagger.active_policy']
+    assert list(ownership.values()) == ['base', 'manager', 'base']
+    assert list(episode[MOTOR].values()) == [1, 42, 43]
+    for (_, stamp), expected_owner in zip(episode[MOTOR], ['base', 'manager', 'manager'], strict=True):
+        assert ownership.time[stamp[(EMITTED_WALL,)]][0] == expected_owner
+    assert ownership.timestamps(EMITTED_WORLD)[-1] > episode[MOTOR].timestamps(EMITTED_WORLD)[-1]
+
+
+def test_rollout_records_only_the_selected_policy_outputs(episode_harness, tmp_path):
+    class Manager(Policy):
+        def run(self, runtime):
+            yield
+            yield Step({}, runtime.time_ns, outputs={'error': 0.3})
+            yield Step({MOTOR: 42}, runtime.time_ns, outputs={'error': 0.2})
+            yield Step({}, runtime.time_ns, outputs={'error': 0.1})
+            return PolicyEnd.GIVE_UP
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('move', 2.0), Dagger(EndAfter(calls=5), Manager()), LocalDatasetWriter(tmp_path)))
+    assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.GIVE_UP
+    episode = LocalDataset(tmp_path)[0]
+    assert list(episode['policy.error'].values()) == [0.2]
+    assert list(episode['policy.dagger.active_policy'].values()) == ['base', 'manager', 'base']
+    assert list(episode[MOTOR].values()) == [1, 42, 3]
+
+
+def test_output_and_command_can_share_a_local_name(episode_harness, tmp_path):
+    class Move(Policy):
+        def run(self, runtime):
+            yield
+            yield Step({MOTOR: 1}, runtime.time_ns, outputs={MOTOR: 7})
+            return PolicyEnd.COMPLETE
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('move', 2.0), Move(), LocalDatasetWriter(tmp_path)))
+    assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
+    episode = LocalDataset(tmp_path)[0]
+    assert list(episode[MOTOR].values()) == [1]
+    assert list(episode[f'policy.{MOTOR}'].values()) == [7]
+
+
+def test_recorded_observations_cannot_use_the_policy_prefix():
+    with _episode_ports(observed=('policy.error',)) as h:
+        h.observation.emit(1)
+        h.device_observations['policy.error'].emit(1)
+        answer = h.caller(Rollout(Task('move', 2.0), EndAfter(1), h.dataset))
+        with pytest.raises(ValueError, match=r'policy\.error'):
+            _until_answered(h, answer)
+
+
 def test_inputs_are_written_before_the_policy_and_commands_after_emission(episode_harness):
     h = episode_harness
     commands = np.array([0])
@@ -2793,10 +2862,10 @@ def test_robot_state_serializer_emits_the_status_beside_the_pose(status):
     assert serialized[keys.STATUS_SUFFIX] is status
 
 
-def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, ticks=1, commands=None):
+def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, ticks=1, commands=None, writer=None):
     """Run one episode of ``policy`` for ``ticks`` world ticks on a robot embodiment that reports the poses
     ``static_meta`` states, and whose arm publishes ``robot_meta`` and stands at ``[0.1, 0.2, 0.3]``. Append each
-    robot command the rig gets to ``commands``."""
+    robot command the rig gets to ``commands``. ``writer`` records the episode."""
     with pimm.World(virtual_time=True) as world:
         device = Passive()
         state_out = pimm.ControlSystemEmitter(device)
@@ -2825,7 +2894,7 @@ def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, ticks=1, com
         loop = world.start([harness, device])
         try:
             state_out.emit(make_robot_state([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]))
-            answer = caller(Rollout(Task('move', None), policy, None))
+            answer = caller(Rollout(Task('move', None), policy, writer))
             for _ in range(ticks):
                 next(loop)
             done.emit({eval_keys.SUCCESS: True})
@@ -2837,6 +2906,41 @@ def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, ticks=1, com
         finally:
             world.request_stop()
             list(loop)
+
+
+BOX = {
+    roboarm_keys.BOUNDS_HASH: '0123456789abcdef',
+    roboarm_keys.BOUNDS_BASE_POSE: np.eye(4).tolist(),
+    roboarm_keys.BOUNDS_SIDES: [
+        {
+            roboarm_keys.SIDE_NAME: 'desk',
+            roboarm_keys.SIDE_KIND: 'surface',
+            roboarm_keys.SIDE_NORMAL: [0.0, 0.0, 1.0],
+            roboarm_keys.SIDE_OFFSET: -0.015,
+            roboarm_keys.SIDE_PAD_ALLOWANCE: 0.004,
+            roboarm_keys.SIDE_RIGID_ALLOWANCE: -0.01,
+        }
+    ],
+}
+
+
+def test_the_box_in_the_robot_model_is_in_the_static_meta_of_the_recorded_episode(tmp_path):
+    policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
+    robot_meta = {**bundled_franka_model(), roboarm_keys.WORKSPACE_BOUNDS: BOX}
+    answer = run_robot_rollout(policy, robot_meta=robot_meta, writer=LocalDatasetWriter(tmp_path))
+
+    assert answer.result()[eval_keys.TERMINATED] is True
+    [episode] = LocalDataset(tmp_path)
+    assert episode.static[roboarm_keys.WORKSPACE_BOUNDS] == BOX
+
+
+def test_a_robot_model_with_no_box_records_no_box(tmp_path):
+    policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
+    answer = run_robot_rollout(policy, robot_meta=bundled_franka_model(), writer=LocalDatasetWriter(tmp_path))
+
+    assert answer.result()[eval_keys.TERMINATED] is True
+    [episode] = LocalDataset(tmp_path)
+    assert roboarm_keys.WORKSPACE_BOUNDS not in episode.static
 
 
 def test_a_policy_that_states_no_frames_observes_no_pose():
