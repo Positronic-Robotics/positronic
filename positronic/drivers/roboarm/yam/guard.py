@@ -30,7 +30,7 @@ def yam_box(
     A rig with more sag or a less exact measure of its sides sets larger clearances.
     """
     with vendor_import('shared_kinematics', 'the YAM guard', hint=_HINT):
-        import shared_kinematics as sk  # noqa: PLC0415
+        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
     return sk.Box(sides=list(sides), pad_margin=pad_margin_m, margin=rigid_margin_m)
 
