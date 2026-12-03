@@ -563,6 +563,11 @@ def _set(value: Any, *path: str) -> Callable[[dict[str, Any]], None]:
             id='quaternion not unit',
         ),
         pytest.param(
+            _set([float('nan'), 0.0, 0.0, 0.0], 'cameras', 'top_cam', 'rot_wxyz'),
+            'cameras.top_cam.rot_wxyz: the length of the quaternion is nan, not 1',
+            id='quaternion with nan',
+        ),
+        pytest.param(
             _set({'isaac': [0.0, 0.0, 0.05]}, 'cameras', 'left_wrist_cam', 'pos'),
             'cameras.left_wrist_cam.pos: no position for mujoco, which models has',
             id='per-engine pos misses an engine',

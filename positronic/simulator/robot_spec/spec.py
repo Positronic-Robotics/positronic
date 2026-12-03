@@ -409,7 +409,7 @@ def quaternion_problems(rotations: Iterable[tuple[str, Quaternion]]) -> Iterator
     """A problem for each quaternion of ``rotations`` whose length is not 1. Each quaternion comes with its place."""
     for where, rotation in rotations:
         length = math.hypot(*rotation)
-        if abs(length - 1.0) > _UNIT_TOLERANCE:
+        if not math.isfinite(length) or abs(length - 1.0) > _UNIT_TOLERANCE:
             yield f'{where}: the length of the quaternion is {length:.4f}, not 1'
 
 

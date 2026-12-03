@@ -78,12 +78,12 @@ class Robot:
     home_ctrl: dict[str, float]
 
 
-def model_path(path: str, directory: Path) -> Path:
+def model_path(path: Path, directory: Path) -> Path:
     """The file of the model path ``path`` of a spec whose relative paths start at ``directory``.
 
     A path ``menagerie/<directory>/<file>`` is in the Menagerie model ``<directory>``, which downloads on first use.
     """
-    parts = Path(path).parts
+    parts = path.parts
     if len(parts) > 2 and parts[0] == MENAGERIE:
         return mujoco_menagerie.get(parts[1]).path().joinpath(*parts[2:])
     return directory / path
@@ -92,6 +92,102 @@ def model_path(path: str, directory: Path) -> Path:
 def fovy(camera: robot_spec.Camera) -> float:
     """The vertical field of view of ``camera``, in degrees."""
     return math.degrees(2.0 * math.atan(camera.size[1] / (2.0 * camera.focal_px)))
+
+
+class _Models:
+    """The arm model and the gripper model of a spec, each compiled alone, with names before the prefix."""
+
+    def __init__(self, models: dict[str, mujoco.MjModel]):
+        self.models = models
+
+    def holders(self, kind: mujoco.mjtObj, name: str) -> list[str]:
+        """The parts whose model has an object of ``kind`` called ``name``."""
+        return [part for part, model in self.models.items() if mujoco.mj_name2id(model, kind, name) >= 0]
+
+    def where(self) -> str:
+        return 'the arm model' + (' or the gripper model' if _GRIPPER in self.models else '')
+
+    def actuator(self, name: str) -> tuple[str, mujoco.MjModel, int]:
+        """The part, the model and the id of the actuator ``name``, which is in one part."""
+        (part,) = self.holders(mujoco.mjtObj.mjOBJ_ACTUATOR, name)
+        model = self.models[part]
+        return part, model, mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
+
+    def joint_actuators(self, grip: str | None) -> tuple[str, ...]:
+        """The position actuators of the arm model less ``grip``, in model order."""
+        model = self.models[_ARM]
+        names = (model.actuator(index).name for index in range(model.nu) if _is_position(model, index))
+        return tuple(name for name in names if name != grip)
+
+
+def _is_position(model: mujoco.MjModel, index: int) -> bool:
+    """Whether actuator ``index`` holds one hinge or slide joint at its control value."""
+    if model.actuator_trntype[index] != mujoco.mjtTrn.mjTRN_JOINT:
+        return False
+    joint = model.actuator_trnid[index, 0]
+    return (
+        mujoco.mjtJoint(model.jnt_type[joint]) in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE)
+        and model.actuator_gaintype[index] == mujoco.mjtGain.mjGAIN_FIXED
+        and model.actuator_biastype[index] == mujoco.mjtBias.mjBIAS_AFFINE
+        and math.isclose(model.actuator_biasprm[index, 1], -model.actuator_gainprm[index, 0])
+    )
+
+
+def _full(entry: mujoco_spec.MujocoModel, arm: str, part: str, name: str) -> str:
+    """The name in the built scene of the object ``name`` of the model ``part`` of ``arm``."""
+    return mujoco_spec.prefix(entry, arm) + (GRIPPER_PREFIX if part == _GRIPPER else '') + name
+
+
+def _qpos_end(model: mujoco.MjModel, joint: int) -> int:
+    """The end of the ``qpos`` values of ``joint``."""
+    width = {mujoco.mjtJoint.mjJNT_FREE: 7, mujoco.mjtJoint.mjJNT_BALL: 4}
+    return model.jnt_qposadr[joint] + width.get(mujoco.mjtJoint(model.jnt_type[joint]), 1)
+
+
+def _home(
+    spec: robot_spec.DataSpec, entry: mujoco_spec.MujocoModel, models: _Models
+) -> tuple[dict[str, tuple[float, ...]], dict[str, float]]:
+    qpos, ctrl = {}, {}
+    for part, model in models.models.items():
+        key = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, HOME)
+        if key < 0:
+            continue
+        for arm in spec.arms:
+            for joint in range(model.njnt):
+                # An unnamed joint has no name in the scene, so it starts at qpos0.
+                if model.joint(joint).name:
+                    values = model.key_qpos[key, model.jnt_qposadr[joint] : _qpos_end(model, joint)]
+                    qpos[_full(entry, arm, part, model.joint(joint).name)] = tuple(values.tolist())
+            for actuator in range(model.nu):
+                if model.actuator(actuator).name:
+                    name = _full(entry, arm, part, model.actuator(actuator).name)
+                    ctrl[name] = float(model.key_ctrl[key, actuator])
+    return qpos, ctrl
+
+
+def _bindings(spec: robot_spec.DataSpec, entry: mujoco_spec.MujocoModel, models: _Models) -> dict[str, Binding]:
+    def binding(arm: str, kind: robot_spec.CommandKind, actuators: tuple[str, ...]) -> Binding:
+        names, joints = [], []
+        for actuator in actuators:
+            part, model, index = models.actuator(actuator)
+            names.append(_full(entry, arm, part, actuator))
+            moves_joint = model.actuator_trntype[index] == mujoco.mjtTrn.mjTRN_JOINT
+            joint = model.joint(model.actuator_trnid[index, 0]).name if moves_joint else None
+            joints.append(None if joint is None else _full(entry, arm, part, joint))
+        site_name = robot_spec.engine_value(spec.arms[arm].site, mujoco_spec.ENGINE)
+        (site_part,) = models.holders(mujoco.mjtObj.mjOBJ_SITE, site_name)
+        return Binding(kind, _full(entry, arm, site_part, site_name), tuple(names), tuple(joints))
+
+    bindings = {}
+    for arm in robot_spec.arm_channels(spec):
+        actuators = mujoco_spec.joint_actuators(spec, entry, arm.command)
+        grip = mujoco_spec.grip_actuator(spec, entry, arm.grip)
+        if actuators is None:
+            actuators = models.joint_actuators(grip)
+        bindings[arm.command] = binding(arm.name, spec.commands[arm.command].kind, actuators)
+        if grip is not None:
+            bindings[arm.grip] = binding(arm.name, robot_spec.CommandKind.GRIP, (grip,))
+    return bindings
 
 
 def build(spec: robot_spec.DataSpec, name: str, directory: Path, scene: mujoco.MjSpec | None = None) -> Robot:
@@ -141,10 +237,11 @@ def build(spec: robot_spec.DataSpec, name: str, directory: Path, scene: mujoco.M
 
 
 def _with_gravcomp(path: Path) -> mujoco.MjSpec:
-    """The model at ``path``, with ``gravcomp`` 1 on each body when the model sets ``gravcomp`` on no body."""
+    """The model at ``path``, with ``gravcomp`` 1 on each body when no body of the model has a nonzero ``gravcomp``."""
     model = mujoco.MjSpec.from_file(str(path))
     bodies = model.worldbody.find_all(mujoco.mjtObj.mjOBJ_BODY)
-    # A model that sets ``gravcomp`` keeps its values: Menagerie's YAM leaves its wrist camera at 0, as the rig does.
+    # A model with a nonzero ``gravcomp`` keeps its values: Menagerie's YAM leaves its wrist camera at 0, as the rig
+    # does. MuJoCo's default is 0, so a ``gravcomp="0"`` in the file and no ``gravcomp`` give the same body here.
     if not any(body.gravcomp for body in bodies):
         for body in bodies:
             body.gravcomp = 1.0
@@ -231,45 +328,6 @@ def _full_names(spec: robot_spec.DataSpec, entry: mujoco_spec.MujocoModel, scene
     return f', such as {" or ".join(found)}' if found else ''
 
 
-class _Models:
-    """The arm model and the gripper model of a spec, each compiled alone, with names before the prefix."""
-
-    def __init__(self, models: dict[str, mujoco.MjModel]):
-        self.models = models
-
-    def holders(self, kind: mujoco.mjtObj, name: str) -> list[str]:
-        """The parts whose model has an object of ``kind`` called ``name``."""
-        return [part for part, model in self.models.items() if mujoco.mj_name2id(model, kind, name) >= 0]
-
-    def where(self) -> str:
-        return 'the arm model' + (' or the gripper model' if _GRIPPER in self.models else '')
-
-    def actuator(self, name: str) -> tuple[str, mujoco.MjModel, int]:
-        """The part, the model and the id of the actuator ``name``, which is in one part."""
-        (part,) = self.holders(mujoco.mjtObj.mjOBJ_ACTUATOR, name)
-        model = self.models[part]
-        return part, model, mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
-
-    def joint_actuators(self, grip: str | None) -> tuple[str, ...]:
-        """The position actuators of the arm model less ``grip``, in model order."""
-        model = self.models[_ARM]
-        names = (model.actuator(index).name for index in range(model.nu) if _is_position(model, index))
-        return tuple(name for name in names if name != grip)
-
-
-def _is_position(model: mujoco.MjModel, index: int) -> bool:
-    """Whether actuator ``index`` holds one hinge or slide joint at its control value."""
-    if model.actuator_trntype[index] != mujoco.mjtTrn.mjTRN_JOINT:
-        return False
-    joint = model.actuator_trnid[index, 0]
-    return (
-        mujoco.mjtJoint(model.jnt_type[joint]) in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE)
-        and model.actuator_gaintype[index] == mujoco.mjtGain.mjGAIN_FIXED
-        and model.actuator_biastype[index] == mujoco.mjtBias.mjBIAS_AFFINE
-        and math.isclose(model.actuator_biasprm[index, 1], -model.actuator_gainprm[index, 0])
-    )
-
-
 def _model_problems(spec: robot_spec.DataSpec, entry: mujoco_spec.MujocoModel, models: _Models) -> Iterator[str]:
     engine = mujoco_spec.ENGINE
     if entry.gripper is not None and _ARM not in models.holders(mujoco.mjtObj.mjOBJ_SITE, entry.gripper.attach_to):
@@ -325,60 +383,3 @@ def _grip_problems(models: _Models, grip: str, where: str) -> Iterator[str]:
     low, high = model.actuator_ctrlrange[index]
     if not model.actuator_ctrllimited[index] or low == high:
         yield f'{where}: the actuator {grip!r} has no control range, and a grip scales onto that range'
-
-
-def _full(entry: mujoco_spec.MujocoModel, arm: str, part: str, name: str) -> str:
-    """The name in the built scene of the object ``name`` of the model ``part`` of ``arm``."""
-    return mujoco_spec.prefix(entry, arm) + (GRIPPER_PREFIX if part == _GRIPPER else '') + name
-
-
-def _qpos_end(model: mujoco.MjModel, joint: int) -> int:
-    """The end of the ``qpos`` values of ``joint``."""
-    width = {mujoco.mjtJoint.mjJNT_FREE: 7, mujoco.mjtJoint.mjJNT_BALL: 4}
-    return model.jnt_qposadr[joint] + width.get(mujoco.mjtJoint(model.jnt_type[joint]), 1)
-
-
-def _home(
-    spec: robot_spec.DataSpec, entry: mujoco_spec.MujocoModel, models: _Models
-) -> tuple[dict[str, tuple[float, ...]], dict[str, float]]:
-    qpos, ctrl = {}, {}
-    for part, model in models.models.items():
-        key = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, HOME)
-        if key < 0:
-            continue
-        for arm in spec.arms:
-            for joint in range(model.njnt):
-                # An unnamed joint has no name in the scene, so it starts at qpos0.
-                if model.joint(joint).name:
-                    values = model.key_qpos[key, model.jnt_qposadr[joint] : _qpos_end(model, joint)]
-                    qpos[_full(entry, arm, part, model.joint(joint).name)] = tuple(values.tolist())
-            for actuator in range(model.nu):
-                if model.actuator(actuator).name:
-                    name = _full(entry, arm, part, model.actuator(actuator).name)
-                    ctrl[name] = float(model.key_ctrl[key, actuator])
-    return qpos, ctrl
-
-
-def _bindings(spec: robot_spec.DataSpec, entry: mujoco_spec.MujocoModel, models: _Models) -> dict[str, Binding]:
-    def binding(arm: str, kind: robot_spec.CommandKind, actuators: tuple[str, ...]) -> Binding:
-        names, joints = [], []
-        for actuator in actuators:
-            part, model, index = models.actuator(actuator)
-            names.append(_full(entry, arm, part, actuator))
-            moves_joint = model.actuator_trntype[index] == mujoco.mjtTrn.mjTRN_JOINT
-            joint = model.joint(model.actuator_trnid[index, 0]).name if moves_joint else None
-            joints.append(None if joint is None else _full(entry, arm, part, joint))
-        site_name = robot_spec.engine_value(spec.arms[arm].site, mujoco_spec.ENGINE)
-        (site_part,) = models.holders(mujoco.mjtObj.mjOBJ_SITE, site_name)
-        return Binding(kind, _full(entry, arm, site_part, site_name), tuple(names), tuple(joints))
-
-    bindings = {}
-    for arm in robot_spec.arm_channels(spec):
-        actuators = mujoco_spec.joint_actuators(spec, entry, arm.command)
-        grip = mujoco_spec.grip_actuator(spec, entry, arm.grip)
-        if actuators is None:
-            actuators = models.joint_actuators(grip)
-        bindings[arm.command] = binding(arm.name, spec.commands[arm.command].kind, actuators)
-        if grip is not None:
-            bindings[arm.grip] = binding(arm.name, robot_spec.CommandKind.GRIP, (grip,))
-    return bindings

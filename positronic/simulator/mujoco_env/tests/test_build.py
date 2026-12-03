@@ -409,7 +409,7 @@ def test_the_mujoco_entry_of_the_fake_spec_has_every_part():
     entry = mujoco_spec.entry(robot_spec.load(str(FAKE)), str(FAKE))
 
     assert entry.base == mujoco_spec.Frame(pos=(0.0, 0.0, 0.01), rot_wxyz=(1.0, 0.0, 0.0, 0.0))
-    assert entry.gripper == mujoco_spec.MujocoGripper(model='models/fake_gripper.xml', attach_to='tip')
+    assert entry.gripper == mujoco_spec.MujocoGripper(model=Path('models/fake_gripper.xml'), attach_to='tip')
     assert entry.arms['left'].prefix == 'left_'
     assert entry.commands['robot_command.left'].actuators == ('joint1', 'joint2', 'joint3')
     assert entry.commands['target_grip.left'].closed == 255
@@ -564,7 +564,7 @@ def test_a_base_without_rotation_has_the_identity_rotation():
 
 
 def test_a_gripper_without_rotation_has_the_identity_rotation():
-    assert mujoco_spec.MujocoGripper(model='2f85.xml', attach_to='flange').rot_wxyz == (1.0, 0.0, 0.0, 0.0)
+    assert mujoco_spec.MujocoGripper(model=Path('2f85.xml'), attach_to='flange').rot_wxyz == (1.0, 0.0, 0.0, 0.0)
 
 
 @pytest.mark.parametrize(
@@ -757,14 +757,14 @@ def test_the_build_refuses_a_spec_without_a_mujoco_model():
 
 
 def test_a_relative_model_path_starts_at_the_directory_of_the_spec():
-    assert build.model_path('models/fake_arm.xml', FAKE.parent) == MODELS / 'fake_arm.xml'
+    assert build.model_path(Path('models/fake_arm.xml'), FAKE.parent) == MODELS / 'fake_arm.xml'
 
 
 def test_a_menagerie_model_path_is_a_file_of_the_menagerie_model(tmp_path, monkeypatch):
     monkeypatch.setenv('MENAGERIE_ROOT', str(tmp_path))
     (tmp_path / 'i2rt_yam').mkdir()
 
-    path = build.model_path('menagerie/i2rt_yam/yam_linear_4310.xml', MODELS)
+    path = build.model_path(Path('menagerie/i2rt_yam/yam_linear_4310.xml'), MODELS)
 
     assert path == tmp_path / 'i2rt_yam' / 'yam_linear_4310.xml'
 
@@ -840,7 +840,9 @@ def test_the_menagerie_yam_builds_from_its_spec(tmp_path):
     assert model.body(model.camera('camera/left_wrist_cam').bodyid[0]).name == 'left_link_6'
     assert model.opt.integrator == mujoco.mjtIntegrator.mjINT_IMPLICITFAST
     # The YAM model sets `gravcomp`, so it keeps its values, and its wrist camera keeps its weight.
-    yam = mujoco.MjSpec.from_file(str(build.model_path('menagerie/i2rt_yam/yam_linear_4310.xml', tmp_path))).compile()
+    yam = mujoco.MjSpec.from_file(
+        str(build.model_path(Path('menagerie/i2rt_yam/yam_linear_4310.xml'), tmp_path))
+    ).compile()
     gravcomp, own = _gravcomp(model), _gravcomp(yam)
     del own['world']
     for prefix in ('left_', 'right_'):

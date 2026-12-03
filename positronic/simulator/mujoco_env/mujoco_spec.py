@@ -9,6 +9,7 @@ spec::
 
 from collections import Counter
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Annotated
 
 from pydantic import Field
@@ -22,7 +23,7 @@ ENGINE = 'mujoco'  # the name of this engine: the key of its entry in ``models``
 
 
 class MujocoGripper(robot_spec.Part):
-    model: str
+    model: Path
     attach_to: str  # the site that the gripper attaches at: a name in the arm model, before the prefix
     rot_wxyz: robot_spec.Quaternion = robot_spec.IDENTITY  # the turn of the gripper model at ``attach_to``
 
@@ -57,7 +58,7 @@ COMMAND_FIELDS = {
 class MujocoModel(robot_spec.Part):
     """The MuJoCo entry of a spec. ``arms`` and ``commands`` take the names of the arms and the commands of the spec."""
 
-    arm: str
+    arm: Path
     gripper: MujocoGripper | None = None  # None when the arm model includes its gripper
     # The base of the arm model, measured from the base of the ``static_meta`` model. None means the same place.
     base: Frame | None = None
