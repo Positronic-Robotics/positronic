@@ -1191,6 +1191,21 @@ def test_a_slow_target_out_of_reach_takes_the_arm_along_with_few_stops_and_no_bu
     assert np.sum(np.abs(steps[:, 2])) < np.radians(90), 'joint 3 went back and forth'
 
 
+def test_a_target_out_of_reach_that_turns_in_place_does_not_make_the_arm_buzz(rig):
+    rig.ready()
+    start = YamKinematics().fk(RAISED)
+    far = np.array([1.0, -0.15, 0.30])  # out of reach
+    _stream_poses(
+        rig, _line(start.translation, far, start.rotation, 1.0) + [geom.Transform3D(far, start.rotation)] * 200
+    )
+    turning = [
+        geom.Transform3D(far, start.rotation * geom.Rotation.from_rotvec(np.array([0.0, 0.0, np.radians(0.2 * k)])))
+        for k in range(1, 301)
+    ]
+    steps = np.diff(_stream_poses(rig, turning), axis=0)
+    assert np.sum(np.abs(steps[:, 2])) < np.radians(90), 'joint 3 went back and forth'
+
+
 def test_a_target_out_of_reach_led_aside_and_back_brings_the_arm_back_to_where_it_reached_it_first(rig):
     rig.ready()
     start = YamKinematics().fk(RAISED)
