@@ -3,8 +3,8 @@
 This note designs blended DAgger, a second selector beside `Dagger` ([`dagger.py`](../dagger.py)), with the same
 `base` and `manager` children. It mixes their commands by a weight, and does not switch. Blending is a separate block:
 a run with no blend behaves as `Dagger` does, and `Dagger` stays as it is. Each claim names its source: a code path, a
-paper in [References](#references), the record design (*design*), its *council review*, or *inference*, a proposal of
-this note. The rig code (`positronic/dagger/`, `positronic/teleop/service.py`) is on `dagger/integration` and in #1512.
+paper in [References](#references), the record design (*design*), or *inference*, a proposal of this note. The rig
+code (`positronic/dagger/`, `positronic/teleop/service.py`) is on `dagger/integration` and in #1512.
 
 ## What blended DAgger is
 
@@ -47,8 +47,8 @@ A weight source gives a goal for `w` on each step. The selector uses the goal on
 
 ## What each step records
 
-The names below come from the record design for DAgger and its council review (owner pages, 2026-12-02). They are
-not built, and the final names come from that design.
+The names below come from the record design for DAgger (owner pages, 2026-12-02). They are not built, and the final
+names come from that design.
 
 - `Dagger` records `policy.dagger.active_policy` on the first step and at each change of owner, and the outputs of the
   selected step only (code: `Dagger.run`). The harness records each output as `policy.<name>` (code: `harness.py`).
@@ -116,15 +116,15 @@ The record design proposes two blocks (design, Q3). Nobody builds them until the
   streams. A live model can take the place of the recorded base. The reader reads the replay record as a live record.
 - `Recorded` answers by time with the commands of the last recorded step at or before the call. It wakes at the next
   step where the commands of the role change, a release included. It states the pose frames of the role, and gives
-  back its outputs and the recorded end (council review, change 3).
+  back its outputs and the recorded end (inference).
 - `play` cannot repeat an episode step for step. The harness polls at most every 5 ms (code: `MIN_POLL_PERIOD_SEC` in
   `harness.py`), and `play` merges the steps at one instant. So a test compares the source and the commands of each
-  replay step with the source episode at that time (council review, change 4).
+  replay step with the source episode at that time (inference).
 - `play` has no inference charge setting (code: `_LimitedExecutor` in `replay_episode.py` fixes it). So a live model
-  answers with no delay on the episode clock, and the recorded remote base had a real delay (council review, change 8).
+  answers with no delay on the episode clock, and the recorded remote base had a real delay (inference).
 - The replay is open loop: the next observation does not follow the new choice. The record has the commands of the
-  person only on the steps that the person drove, so a selector can differ from the record only there (council review,
-  Question 4). For "what would have happened", run the other selector in the simulator.
+  person only on the steps that the person drove, so a selector can differ from the record only there (inference).
+  For "what would have happened", run the other selector in the simulator.
 - A replay tool is about 300 lines of code and 300 lines of tests: `Recorded`, `play` with the rules above, an inference
   charge setting and the test that compares the steps (inference, an estimate).
 
