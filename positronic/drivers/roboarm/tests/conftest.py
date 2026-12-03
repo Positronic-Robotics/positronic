@@ -31,6 +31,7 @@ def _install_vendor_stub() -> None:
         REACHED = 'reached'
         IN_FLIGHT = 'in_flight'
         ABORTED = 'aborted'
+        BOUNDED = 'bounded'
 
     class InternalImpedance:
         def __init__(self, k_theta=(3000.0, 3000.0, 3000.0, 2500.0, 2500.0, 2000.0, 2000.0)):

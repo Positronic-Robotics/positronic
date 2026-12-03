@@ -11,8 +11,9 @@ import types
 from collections.abc import Callable, Generator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import replace
+from enum import StrEnum
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 
 import httpx
@@ -1874,6 +1875,17 @@ def test_a_scripted_headset_radius_that_is_negative_or_not_finite_is_refused(rad
         scripted_headset.drive(page='http://127.0.0.1:1', trials=1, radius=radius)
 
 
+@pytest.mark.parametrize('page', ['http://127.0.0.1:1', 'http://127.0.0.1:1/#key=', 'http://127.0.0.1:1/#other=x'])
+def test_a_scripted_headset_page_with_no_pairing_key_in_its_fragment_is_refused(page):
+    with pytest.raises(ValueError, match='page must have the pairing key in its fragment'):
+        scripted_headset.drive(page=page, trials=1)
+
+
+# The pairing key of each WebXR page that the scripted headset drives.
+PAIRING_KEY = 'pairkey2'
+PAIRED_FRAGMENT = f'#{webxr.PAIRING_FIELD}={PAIRING_KEY}'
+
+
 class _PagePassingASampleAtEachPoll:
     """A page of ``service`` that passes the latest sample of the headset to the service only when the page state is
     polled. So the service reads no sample of a press that starts and ends between two polls."""
@@ -1882,7 +1894,7 @@ class _PagePassingASampleAtEachPoll:
         self._service = service
         self._latest: dict | None = None
         self._server = serve(self._take_samples, '127.0.0.1', 0, process_request=self._answer_state)
-        self.url = f'http://127.0.0.1:{self._server.socket.getsockname()[1]}'
+        self.url = f'http://127.0.0.1:{self._server.socket.getsockname()[1]}/{PAIRED_FRAGMENT}'
 
     def __enter__(self) -> '_PagePassingASampleAtEachPoll':
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
@@ -2037,7 +2049,7 @@ QUEST_3 = ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-
 needs_node = pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the headset page')
 
 
-def _run_page_module(module: str, script: str, data: list) -> list:
+def _run_page_module(module: str, script: str, data: object) -> Any:
     """The JSON that ``script`` prints under node for ``data`` on its input, with the URL of page ``module`` as its
     first argument."""
     url = Path(package_assets_path(f'assets/webxr/{module}')).as_uri()
@@ -2079,17 +2091,11 @@ def test_the_headset_page_counts_each_press_of_a_button_once():
     assert _press_counts(frames) == [[0, 0], [1, 0], [1, 0], [1, 1], [2, 1], [2, 1]]
 
 
-def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | None]:
-    """The press counts that the headset page sends for a right controller in each of ``frames``, or ``None`` for a
-    frame that sends no controller. Each frame gives the state of each button, and ``'pose'``, ``'no_grip_pose'`` (the
-    controller has no pose) or ``'no_viewer_pose'`` (the headset has no pose, so the page draws no frame).
-
-    The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
-    page hooks are those of the headset page."""
-    script = """
+# The start of a node script that imports ``core.js`` from the URL in its first argument, as ``coreUrl``. The server
+# serves two modules of ``core.js``, and the script has a stand-in for each.
+_CORE_JS_STAND_INS = """
     import { register } from 'node:module';
     const coreUrl = process.argv[1];
-    // The server serves these two modules of core.js; the test has a stand-in for each
     const served = {
       '/session-mode.js': 'export const SESSION_MODE = "immersive-ar";',
       '/webxr-button.js':
@@ -2103,11 +2109,30 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
         }
         return next(specifier, context);
       }`));
+"""
 
+
+def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | None]:
+    """The press counts that the headset page sends for a right controller in each of ``frames``, or ``None`` for a
+    frame that sends no controller. Each frame gives the state of each button, and ``'pose'``, ``'no_grip_pose'`` (the
+    controller has no pose) or ``'no_viewer_pose'`` (the headset has no pose, so the page draws no frame).
+
+    The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
+    page hooks are those of the headset page."""
+    script = (
+        _CORE_JS_STAND_INS
+        + """
     const sent = [];
-    globalThis.WebSocket = class { static OPEN = 1; readyState = 1; send(text) { sent.push(JSON.parse(text)); } };
+    globalThis.WebSocket = class {
+      static OPEN = 1;
+      readyState = 1;
+      send(text) { sent.push(JSON.parse(text)); }
+      addEventListener() {}
+    };
     const element = () => ({ appendChild() {}, classList: { add() {}, remove() {} } });
-    globalThis.window = { location: { protocol: 'http:', host: 'page' }, innerWidth: 1, innerHeight: 1 };
+    globalThis.window = {
+      location: { protocol: 'http:', host: 'page', hash: '' }, innerWidth: 1, innerHeight: 1, addEventListener() {},
+    };
     globalThis.document = { body: element(), createElement: element, querySelector: () => null };
     const matrix = () => ({ fromArray() {} });
     globalThis.THREE = {
@@ -2171,7 +2196,106 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     });
     console.log(JSON.stringify(read));
     """
+    )
     return _run_page_module('core.js', script, frames)
+
+
+class _PageEvent(StrEnum):
+    """An event that the headset page gets, after it opens with ``#key=old``"""
+
+    REFUSE = 'refuse'  # the server refuses the key of the last WebSocket
+    STORE = 'store'  # another page stores the key ``new``
+    FRAGMENT = 'fragment'  # the fragment of the page URL changes to ``#key=new``
+    RELOAD = 'reload'  # the browser loads the page again from its URL
+
+
+def _keys_of_the_headset_page(events: list[_PageEvent]) -> dict:
+    """The key of each WebSocket that the headset page opens, the key that it sends to ``/input`` and the stored key,
+    after ``events`` in that order.
+
+    ``startXRApp`` in ``core.js`` runs with a fake WebSocket, a fake window, a fake history and a fake local storage."""
+    script = (
+        _CORE_JS_STAND_INS
+        + """
+    const sockets = [];
+    globalThis.WebSocket = class {
+      constructor(url) { this.url = url; sockets.push(this); }
+      addEventListener() {}
+    };
+    let listeners = {};
+    globalThis.window = {
+      location: { protocol: 'http:', host: 'page', pathname: '/', search: '', hash: '#key=old' },
+      addEventListener(type, listener) { listeners[type] = listener; },
+    };
+    globalThis.history = {
+      state: null,
+      replaceState(state, unused, url) { window.location.hash = new URL(url, 'http://page').hash; },
+    };
+    globalThis.document = { getElementById: () => null, createElement: () => ({}), querySelector: () => null };
+    const stored = new Map();
+    const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) };
+    Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true });
+    Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    let page = await import(coreUrl);
+    page.startXRApp({});
+    for (const [index, event] of JSON.parse(input).entries()) {
+      if (event === 'refuse') sockets.at(-1).onclose({ code: 1008 });
+      if (event === 'store') {
+        stored.set('webxr_pairing_key', 'new');
+        listeners.storage({ key: 'webxr_pairing_key', newValue: 'new' });
+      }
+      if (event === 'fragment') {
+        window.location.hash = '#key=new';
+        listeners.hashchange();
+      }
+      if (event === 'reload') {
+        listeners = {};
+        page = await import(`${coreUrl}?load=${index}`);
+        page.startXRApp({});
+      }
+    }
+    const key = url => new URL(url, 'http://page').searchParams.get('key');
+    console.log(JSON.stringify({
+      ws: sockets.map(socket => key(socket.url)),
+      input: key(page.withPairingKey('/input')),
+      stored: stored.get('webxr_pairing_key') ?? null,
+    }));
+    """
+    )
+    return _run_page_module('core.js', script, events)
+
+
+@needs_node
+def test_a_headset_page_that_the_server_refused_connects_again_with_the_key_that_another_page_stores():
+    assert _keys_of_the_headset_page([_PageEvent.REFUSE, _PageEvent.STORE]) == {
+        'ws': ['old', 'new'],
+        'input': 'new',
+        'stored': 'new',
+    }
+
+
+@needs_node
+@pytest.mark.parametrize('new_key', [_PageEvent.STORE, _PageEvent.FRAGMENT])
+def test_a_headset_page_connects_again_with_a_new_key_that_came_before_the_server_refused_its_key(new_key):
+    assert _keys_of_the_headset_page([new_key, _PageEvent.REFUSE]) == {
+        'ws': ['old', 'new'],
+        'input': 'new',
+        'stored': 'new',
+    }
+
+
+@needs_node
+def test_a_reload_of_a_headset_page_sends_the_stored_key_and_not_the_key_of_its_first_url():
+    events = [_PageEvent.REFUSE, _PageEvent.STORE, _PageEvent.RELOAD]
+    assert _keys_of_the_headset_page(events) == {'ws': ['old', 'new', 'new'], 'input': 'new', 'stored': 'new'}
+
+
+@needs_node
+def test_a_paired_headset_page_keeps_its_key_when_another_page_stores_a_key():
+    assert _keys_of_the_headset_page([_PageEvent.STORE]) == {'ws': ['old'], 'input': 'old', 'stored': 'new'}
 
 
 def _video_streams_at_each_close() -> list[str | None]:
@@ -2329,7 +2453,7 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
     caplog.set_level(logging.INFO, logger=scripted_headset.__name__)
     port = free_port()
     page = f'http://127.0.0.1:{port}'
-    webxr = WebXR(port, use_https=False)
+    webxr = WebXR(port, use_https=False, pairing_key=PAIRING_KEY)
     # A loaded machine starts the page and the scripted headset slowly, so the ready limit is long. On a loaded machine,
     # two samples can come more than 0.5 s apart. Then control goes off for the rest of the trial, so the silence limit
     # is long too.
@@ -2345,7 +2469,9 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
             _until_served(page + STATE_PATH, loops)
             # The hand moves for 2 s, so a loaded machine still turns control on and plays a move in each trial. It
             # moves on half a circle, so a service that reads only its last pose still sees it move.
-            trials = pool.submit(scripted_headset.drive, page=page, trials=2, trial_sec=2.0, circle_sec=4.0)
+            trials = pool.submit(
+                scripted_headset.drive, page=page + '/' + PAIRED_FRAGMENT, trials=2, trial_sec=2.0, circle_sec=4.0
+            )
             ends, moves = [], []
             for _ in range(2):
                 started = pool.submit(runtime.start, _policy(socket_path, operator_position='BACK'))
