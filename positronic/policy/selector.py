@@ -15,6 +15,7 @@ from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Runtime, S
 from positronic.policy.blend import mix
 from positronic.policy.executor import ExecutionRuntime
 from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
+from positronic.policy.needs import UnmetNeeds, stated_needs, unmet
 from positronic.utils import merge_compatible
 from positronic.utils.lazy import OverlayMapping
 
@@ -96,7 +97,8 @@ class Selector(Policy):
     """Run each source on each observation and give the rig the commands that ``pick`` names.
 
     Each step records the source that drives, or ``MIX`` with the mix, the outputs of each source under its name, and
-    the commands of each other source as its shadow (see ``control``).
+    the commands of each other source as its shadow (see ``control``). A source gets the names of the other helpers as
+    its helpers.
     """
 
     TYPE = 'selector'
@@ -121,7 +123,9 @@ class Selector(Policy):
         return {keys.TYPE: self.TYPE, **{name: source.policy.meta() for name, source in self._sources.items()}}
 
     @contextmanager
-    def _runs(self, runtime: Runtime) -> Iterator[dict[str, Callable[[Obs], Step | PolicyEnd]]]:
+    def _runs(
+        self, runtime: Runtime
+    ) -> Iterator[tuple[dict[str, Callable[[Obs], Step | PolicyEnd]], dict[str, frozenset[str]]]]:
         with ExitStack() as runs, ExitStack() as workers:
             started = {}
             frames: dict[str, EEFrame] = {}
@@ -132,10 +136,28 @@ class Selector(Policy):
                 frames = merge_compatible(frames, child.frames, EE_FRAMES)
             if frames:
                 runtime.set_metadata(EE_FRAMES, ee_frames_entry(frames)[EE_FRAMES])
-            yield {
-                name: partial(child.advance, run, frozenset(frames.keys() - child.frames.keys()))
-                for name, (child, run) in started.items()
-            }
+            withheld = {name: frozenset(frames.keys() - child.frames.keys()) for name, (child, _) in started.items()}
+            yield (
+                {name: partial(child.advance, run, withheld[name]) for name, (child, run) in started.items()},
+                withheld,
+            )
+
+    def _check_needs(self, observations: frozenset[str], withheld: Mapping[str, frozenset[str]]) -> None:
+        helpers = {name for name, source in self._sources.items() if source.role is Role.HELPER}
+        missing = [
+            f'  {name}: {item}'
+            for name, source in self._sources.items()
+            for item in unmet(stated_needs(source.policy.meta()), observations - withheld[name], helpers - {name})
+        ]
+        if missing:
+            raise UnmetNeeds(
+                '\n'.join([
+                    'This run does not give what the sources of the selector need.',
+                    *missing,
+                    f'The run gives the observations: {", ".join(sorted(observations)) or "none"}',
+                    f'The selector gives the helpers: {", ".join(sorted(helpers)) or "none"}',
+                ])
+            )
 
     @staticmethod
     def _end(runtime: Runtime, name: str, end: PolicyEnd) -> PolicyEnd:
@@ -143,11 +165,12 @@ class Selector(Policy):
         return end
 
     def run(self, runtime: Runtime) -> PolicyRun:
-        with self._runs(runtime) as runs:
+        with self._runs(runtime) as (runs, withheld):
             owner: str | None = None
             ended: dict[str, PolicyEnd] = {}
             order = sorted(self._sources, key=lambda name: self._sources[name].role is Role.DRIVER)
             obs = yield
+            self._check_needs(frozenset(obs.keys()), withheld)
             while True:
                 steps: dict[str, Step] = {}
                 for name in [name for name in order if name not in ended]:
