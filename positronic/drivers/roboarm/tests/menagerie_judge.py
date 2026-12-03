@@ -104,8 +104,9 @@ class MenagerieYam:
         The distance of a mesh to a plane is least at a corner of its hull, so this is exact for the mesh.
         """
         self.pose(joints, opening)
-        normals = np.array([np.asarray(s.normal) / np.linalg.norm(s.normal) for s in sides])
-        offsets = np.array([s.offset for s in sides])
+        norms = np.array([np.linalg.norm(s.normal) for s in sides])
+        normals = np.array([s.normal for s in sides]) / norms[:, None]
+        offsets = np.array([s.offset for s in sides]) / norms
         return np.minimum.reduceat(self.corners() @ normals.T + offsets, self._part_starts, axis=0)
 
 

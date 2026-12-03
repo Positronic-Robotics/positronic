@@ -55,8 +55,8 @@ def test_a_side_distance_is_the_least_distance_over_every_mesh_vertex(judge_mode
                 vertices.append(local @ data.geom_xmat[g].reshape(3, 3).T + data.geom_xpos[g])
             points = np.vstack(vertices) @ world.rotation.as_rotation_matrix.T + world.translation
             for column, side in enumerate(sides):
-                normal = np.asarray(side.normal) / np.linalg.norm(side.normal)
-                assert found[row, column] == pytest.approx((points @ normal + side.offset).min(), abs=1e-9)
+                signed = (points @ np.asarray(side.normal) + side.offset) / np.linalg.norm(side.normal)
+                assert found[row, column] == pytest.approx(signed.min(), abs=1e-9)
 
 
 def test_the_judge_measures_each_moving_body_and_no_camera_that_the_rigs_lack(judge_model):
