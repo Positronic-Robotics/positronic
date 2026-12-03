@@ -8,8 +8,9 @@ policy sends travels in a reserved field of a command element, the same way `end
 | Value | Who sends it | Reserved field | What it holds |
 | --- | --- | --- | --- |
 | `Help` | the base | `help` (`keys.HELP`) | `kind` (`takeover` or `approve`) and `reason`, the text that the person sees |
-| `AnswerPress` | the manager | `answer` (`keys.ANSWER`) | `answer` (`yes` or `no`) and `time`. A new `time` is a new press |
-| `HelpResult` | the selector | none | the request, the outcome (`answered` or `handed_back`), the answer, and the count `n` |
+| `AnswerPress` | the manager | `answer` (`keys.ANSWER`) | `answer` (`yes` or `no`), `time` and `n`. A new `time` is a new press. `n` is the number of the request that it answers |
+| `WaitingHelp` | the selector | none | the `Help` that waits and its number `n` |
+| `HelpResult` | the selector | none | the request, the outcome (`answered` or `handed_back`), the answer, and the number `n` of the request |
 
 A `takeover` request asks the person to drive. The person hands back to end it. An `approve` request asks a question.
 The person presses `yes` or `no` to end it. Only an answered result has an answer.
@@ -49,7 +50,7 @@ uv run --locked pytest positronic/policy/examples/tests/test_help_values_example
 | Call | When | What it returns |
 | --- | --- | --- |
 | `take_request(driver, request)` | on each element of each driver that drives the step alone, with its name and its `Help` or `None` | the request when it starts to wait |
-| `take_answer(helper, press)` | on each element of each helper, with its name and its `AnswerPress` or `None` | the `HelpResult` when a press that is new for the helper ends the request |
+| `take_answer(helper, press)` | on each element of each helper, with its name and its `AnswerPress` or `None` | the `HelpResult` when a press that is new for the helper and names the request ends it |
 | `hand_back()` | when the manager stops to drive | the `HelpResult` when the hand back ends the request |
 
 A schedule can repeat or drop an element, so a driver repeats a request on each element while it waits. A request of
@@ -57,9 +58,12 @@ a driver counts one time until an element of that driver holds no request or a d
 request after its answer starts nothing, and the same request of another driver starts to wait. To ask the same thing
 again, the driver sends one element with no request first.
 
-A request while one waits does not start to wait. A press that equals the last press of its helper ends nothing, also
-when a new request waits. A press while no request waits ends nothing. The count `n` of a result grows by one with each
-result.
+A request while one waits does not start to wait. `Requests` gives each request a number `n` when it starts to wait:
+1, 2, 3 in the episode. `waiting` holds the request and its number in a `WaitingHelp`, and the result that ends the
+request has the same `n`. A press ends only the request with the number of the press. A press for another request
+ends nothing, and is used up. So a press that comes late, after its request ended, does not answer the next request.
+A press that equals the last press of its helper ends nothing, also when a new request waits. A press while no request
+waits ends nothing.
 
 `positronic/policy/examples/help_requests.py` repeats a request on five elements, answers it, and then hands back a
 takeover:
@@ -93,19 +97,20 @@ once, also while a request waits.
 | Record | `control.help` (`CONTROL_HELP`) | the step where a request starts to wait | the JSON of the `Help` |
 | Record | `control.help_answer` (`CONTROL_HELP_ANSWER`) | the step where the request ends | the JSON of the `HelpResult` |
 | Record | `control.source` = `none` (`NO_SOURCE`) | each step where the rig holds | the driver's commands go under `shadow.` |
-| Observation | `control.waiting_help` (`CONTROL_WAITING_HELP`) | each step while a request waits | the JSON of the `Help` |
+| Observation | `control.waiting_help` (`CONTROL_WAITING_HELP`) | each step while a request waits | the JSON of the `WaitingHelp` |
 | Observation | `control.last_help_answer` (`CONTROL_LAST_HELP_ANSWER`) | each step after the first result | the JSON of the last `HelpResult` |
 
-Each source gets the two observation keys. A helper reads `control.waiting_help` to show the request. A base reads
-`control.last_help_answer` and compares its `n` to know a new result. When no source sends a help field, the selector
-adds no key to the record and no key to the observation.
+Each source gets the two observation keys. A helper reads `control.waiting_help` to show the request, and puts its
+`n` in each answer press. A base reads `control.last_help_answer` and compares its `n` to know a new result. When no
+source sends a help field, the selector adds no key to the record and no key to the observation.
 
 A request that nobody answers holds the rig until the run ends. A request of a driver starts to wait only on a step
 that only drivers drive. When a hand back ends a request and the base sends a different request on that step, the rig
 holds again at once.
 
 `positronic/policy/examples/ask_for_help.py` runs a base in `Dagger`. The person presses yes on the first request. On
-the second request, the person takes over for two steps and hands back. The script prints the record of each step:
+the second request, a late press for the first request ends nothing, and the rig holds. Then the person takes over for
+two steps and hands back. The script prints the record of each step:
 
 ```bash
 uv run --locked python positronic/policy/examples/ask_for_help.py

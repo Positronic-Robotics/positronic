@@ -11,7 +11,7 @@ from positronic.policy import control
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.executor import Executor
-from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult
+from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
 from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
 from positronic.policy.selector import Mix, Role, Selector, Source
 from positronic.policy.sequential import Sequential
@@ -381,7 +381,7 @@ class Watch(Policy):
 
 APPROVE = Help(kind=HelpKind.APPROVE, reason='Is the cup in the gripper?')
 TAKEOVER = Help(kind=HelpKind.TAKEOVER, reason='The cup slipped')
-YES = AnswerPress(answer=HelpAnswer.YES, time=1).to_commands()
+YES = AnswerPress(answer=HelpAnswer.YES, time=1, n=1).to_commands()
 HELP = control.CONTROL_HELP
 ANSWER = control.CONTROL_HELP_ANSWER
 
@@ -402,7 +402,7 @@ def test_a_request_holds_the_rig_until_an_answer_press_that_does_not_take_over(r
         assert run.send({}) == Step({}, 10, {SOURCE: control.NO_SOURCE})
         assert run.send({}) == Step({}, 10, {SOURCE: 'model', ANSWER: result.model_dump_json()})
         assert run.send({}) == Step({}, 10, {SOURCE: 'model'})
-    waits = {control.CONTROL_WAITING_HELP: APPROVE.model_dump_json()}
+    waits = {control.CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
     answered = {control.CONTROL_LAST_HELP_ANSWER: result.model_dump_json()}
     assert model.seen == person.seen == [{}, {}, waits, waits, answered]
 
@@ -410,7 +410,8 @@ def test_a_request_holds_the_rig_until_an_answer_press_that_does_not_take_over(r
 def test_a_hand_back_ends_a_request_and_a_new_request_at_once_holds_again(runtime):
     asks = TAKEOVER.to_commands()
     model = Watch(Step(asks, 10), Step(asks, 10), Step(APPROVE.to_commands(), 10), Step({'joint': 1}, 10))
-    person = Watch(Step({}, 10), Step({'grip': 1}, 10), Step({}, 10), Step(YES, 10))
+    yes = AnswerPress(answer=HelpAnswer.YES, time=1, n=2).to_commands()
+    person = Watch(Step({}, 10), Step({'grip': 1}, 10), Step({}, 10), Step(yes, 10))
     handed_back = HelpResult(request=TAKEOVER, outcome=HelpOutcome.HANDED_BACK, n=1)
     answered = HelpResult(request=APPROVE, outcome=HelpOutcome.ANSWERED, answer=HelpAnswer.YES, n=2)
     with closing(runtime.start(help_selector(model, person))) as run:
@@ -461,7 +462,7 @@ def test_the_same_request_of_another_driver_after_an_answer_holds_the_rig(runtim
 
 def test_an_old_press_of_one_helper_does_not_answer_a_request_after_a_press_of_another_helper(runtime):
     model = Watch(Step({'joint': 1}, 10), Step(APPROVE.to_commands(), 10), Step(APPROVE.to_commands(), 10))
-    no = AnswerPress(answer=HelpAnswer.NO, time=2).to_commands()
+    no = AnswerPress(answer=HelpAnswer.NO, time=2, n=1).to_commands()
     person = Watch(*(Step(YES, 10) for _ in range(3)))
     remote = Watch(*(Step(no, 10) for _ in range(3)))
     selector = Selector(
@@ -474,6 +475,24 @@ def test_an_old_press_of_one_helper_does_not_answer_a_request_after_a_press_of_a
         assert run.send({}) == Step({'joint': 1}, 10, {SOURCE: 'model'})
         assert run.send({}) == Step({}, 10, {SOURCE: control.NO_SOURCE, HELP: APPROVE.model_dump_json()})
         assert run.send({}) == Step({}, 10, {SOURCE: control.NO_SOURCE})
+
+
+def test_a_late_press_for_a_request_that_ended_does_not_answer_the_next_request_and_the_rig_holds(runtime):
+    asks = APPROVE.to_commands()
+    model = Watch(Step(asks, 10), Step({}, 10), *(Step(asks, 10) for _ in range(3)))
+    late = AnswerPress(answer=HelpAnswer.YES, time=2, n=1).to_commands()
+    no = AnswerPress(answer=HelpAnswer.NO, time=3, n=2).to_commands()
+    person = Watch(Step({}, 10), Step(YES, 10), Step({}, 10), Step(late, 10), Step(no, 10))
+    first = HelpResult(request=APPROVE, outcome=HelpOutcome.ANSWERED, answer=HelpAnswer.YES, n=1)
+    second = HelpResult(request=APPROVE, outcome=HelpOutcome.ANSWERED, answer=HelpAnswer.NO, n=2)
+    with closing(runtime.start(help_selector(model, person))) as run:
+        assert run.send({}) == Step({}, 10, {SOURCE: control.NO_SOURCE, HELP: APPROVE.model_dump_json()})
+        assert run.send({}) == Step({}, 10, {SOURCE: 'model', ANSWER: first.model_dump_json()})
+        assert run.send({}) == Step({}, 10, {SOURCE: control.NO_SOURCE, HELP: APPROVE.model_dump_json()})
+        assert run.send({}) == Step({}, 10, {SOURCE: control.NO_SOURCE})
+        assert run.send({}) == Step({}, 10, {SOURCE: 'model', ANSWER: second.model_dump_json()})
+    waits = WaitingHelp(request=APPROVE, n=2).model_dump_json()
+    assert person.seen[3][control.CONTROL_WAITING_HELP] == waits
 
 
 def test_a_helper_end_ends_the_run_at_once_while_a_request_waits(runtime):

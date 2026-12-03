@@ -3,10 +3,20 @@ from pydantic import ValidationError
 
 from positronic.policy import keys
 from positronic.policy.dagger import BASE, MANAGER
-from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, Requests
+from positronic.policy.help import (
+    AnswerPress,
+    Help,
+    HelpAnswer,
+    HelpKind,
+    HelpOutcome,
+    HelpResult,
+    Requests,
+    WaitingHelp,
+)
 
 REQUEST = Help(kind=HelpKind.APPROVE, reason='Is the cup in the gripper?')
-PRESS = AnswerPress(answer=HelpAnswer.YES, time=3)
+PRESS = AnswerPress(answer=HelpAnswer.YES, time=3, n=1)
+FIRST = WaitingHelp(request=REQUEST, n=1)
 
 
 @pytest.mark.parametrize(('value', 'field'), [(REQUEST, keys.HELP), (PRESS, keys.ANSWER)])
@@ -46,7 +56,7 @@ TAKEOVER = Help(kind=HelpKind.TAKEOVER, reason='The cup slipped')
 def test_a_request_that_repeats_on_five_elements_starts_to_wait_one_time():
     requests = Requests()
     assert [requests.take_request(BASE, REQUEST) for _ in range(5)] == [REQUEST, None, None, None, None]
-    assert requests.waiting == REQUEST
+    assert requests.waiting == FIRST
 
 
 def test_a_new_answer_press_ends_the_request_and_the_same_press_again_ends_nothing():
@@ -57,7 +67,7 @@ def test_a_new_answer_press_ends_the_request_and_the_same_press_again_ends_nothi
     assert requests.waiting is None and requests.result == result
     requests.take_request(BASE, None)
     requests.take_request(BASE, REQUEST)
-    assert requests.take_answer(MANAGER, PRESS) is None and requests.waiting == REQUEST
+    assert requests.take_answer(MANAGER, PRESS) is None and requests.waiting == WaitingHelp(request=REQUEST, n=2)
 
 
 def test_the_repeat_of_an_answered_request_does_not_start_a_new_one():
@@ -79,7 +89,18 @@ def test_a_press_while_no_request_waits_ends_nothing_and_does_not_end_a_later_re
     requests = Requests()
     assert requests.take_answer(MANAGER, PRESS) is None
     requests.take_request(BASE, REQUEST)
-    assert requests.take_answer(MANAGER, PRESS) is None and requests.waiting == REQUEST
+    assert requests.take_answer(MANAGER, PRESS) is None and requests.waiting == FIRST
+
+
+def test_a_late_press_for_a_request_that_ended_does_not_end_the_next_request_and_a_press_for_it_does():
+    requests = Requests()
+    requests.take_request(BASE, REQUEST)
+    requests.hand_back()
+    requests.take_request(BASE, None)
+    requests.take_request(BASE, REQUEST)
+    assert requests.take_answer(MANAGER, PRESS) is None and requests.waiting == WaitingHelp(request=REQUEST, n=2)
+    result = requests.take_answer(MANAGER, AnswerPress(answer=HelpAnswer.NO, time=4, n=2))
+    assert result == HelpResult(request=REQUEST, outcome=HelpOutcome.ANSWERED, answer=HelpAnswer.NO, n=2)
 
 
 def test_a_press_of_one_helper_does_not_hide_the_same_press_of_another_helper():
@@ -101,7 +122,7 @@ def test_the_same_request_of_another_driver_after_an_answer_starts_to_wait():
 def test_a_different_request_while_one_waits_is_not_taken():
     requests = Requests()
     requests.take_request(BASE, REQUEST)
-    assert requests.take_request(BASE, TAKEOVER) is None and requests.waiting == REQUEST
+    assert requests.take_request(BASE, TAKEOVER) is None and requests.waiting == FIRST
 
 
 def test_a_hand_back_ends_the_request_and_the_count_grows_with_each_result():

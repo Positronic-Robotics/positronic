@@ -17,7 +17,7 @@ from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, Help
 
 APPROVE = Help(kind=HelpKind.APPROVE, reason='Is the cup in the gripper?')
 TAKEOVER = Help(kind=HelpKind.TAKEOVER, reason='The cup slipped')
-YES = AnswerPress(answer=HelpAnswer.YES, time=1)
+YES = AnswerPress(answer=HelpAnswer.YES, time=1, n=1)
 
 # (the base's commands, the manager's commands, the manager hands back) on each step.
 STEPS: list[tuple[dict[str, Any], dict[str, Any], bool]] = [

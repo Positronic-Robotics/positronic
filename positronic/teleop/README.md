@@ -153,8 +153,8 @@ the client stack. It carries two fields:
 
 | Field | Direction | Value |
 |---|---|---|
-| `control.waiting_help` | frame request | The JSON of the `Help` that waits. It is absent while no request waits. |
-| `answer` | frame element | An `AnswerPress` with `answer` (`yes` or `no`) and `time`. The commands keep it as the reserved field `answer`. |
+| `control.waiting_help` | frame request | The JSON of the `WaitingHelp`: the `Help` that waits and its number `n`. It is absent while no request waits. |
+| `answer` | frame element | An `AnswerPress` with `answer` (`yes` or `no`), `time` and the `n` of the request. The commands keep it as the reserved field `answer`. |
 
 The headset shows the request, and its buttons answer it. The phone page shows no request, but its buttons answer it
 as the table above says. A session in MuJoCo with
@@ -171,8 +171,10 @@ as the table above says. A session in MuJoCo with
 
 While an approve request waits, a press of B or of the stick is an answer and nothing else. The headset then does not
 show "Hold B: Complete". While no request waits, or while a takeover request waits, each button does what the table
-above says. A press counts only when the next frame request holds the request that the headset showed. Each frame
-element after a press carries that press, so a dropped element loses no answer.
+above says. A press counts only when the next frame request holds the request that the headset showed, with the same
+`n`. Each frame element after a press carries that press, so a dropped element loses no answer. The selector ends only
+the request with the `n` of the press. So a frame element that comes late, after its request ended, answers no other
+request.
 `test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide` in `tests/test_service.py` runs these steps.
 
 ## Cameras
