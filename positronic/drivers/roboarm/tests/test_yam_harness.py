@@ -69,7 +69,7 @@ def test_with_no_guard_a_target_across_the_mid_plane_takes_the_arm_past_it(judge
     across = command.JointPosition(np.array([1.2, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns toward the other arm
     case = harness.Case(0, (harness.Step(0.0, harness.Kind.JOINTS, across),), harness.Faults(), duration_s=3.0)
     verdict = harness.judge_trace(harness.run_case(case, base_pose=harness.RIGHT_MOUNT), judge_model)
-    nearest = verdict.nearest['mid_plane']
+    nearest = verdict.nearest[harness.MID_PLANE.name]
     assert nearest.distance < -0.1
     assert nearest.source is Source.ARM or any(c.source is Source.ARM for c in verdict.contacts)
 

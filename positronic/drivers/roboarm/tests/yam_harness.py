@@ -47,7 +47,8 @@ CHAIN_LIMITS = JOINT_RANGES + np.array([-0.15, 0.15])
 RIGHT_MOUNT = geom.Transform3D(np.array([0.30, -0.305, 0.3125]))
 DESK_Z = 0.30  # the desk top of the bimanual YAM station
 # The sides of the work space of the right arm: the mid plane between the two arms, and the desk top
-RIGHT_ARM_SIDES = (HalfSpace('mid_plane', (0.0, -1.0, 0.0), 0.0), HalfSpace('desk', (0.0, 0.0, 1.0), -DESK_Z))
+MID_PLANE = HalfSpace('mid_plane', (0.0, -1.0, 0.0), 0.0)
+RIGHT_ARM_SIDES = (MID_PLANE, HalfSpace('desk', (0.0, 0.0, 1.0), -DESK_Z))
 SAG_JOINT = 1  # joint 2 carries the arm against gravity
 
 
