@@ -50,8 +50,6 @@ with vendor_import(
 logger = logging.getLogger(__name__)
 
 _QUAT = geom.Rotation.Representation.QUAT
-# The goal statuses that end a move, and the answer each gives
-_SETTLED = {pf.GoalStatus.REACHED: MoveStatus.ARRIVED, pf.GoalStatus.BOUNDED: MoveStatus.BOUNDED}
 
 
 @functools.cache
@@ -352,6 +350,8 @@ class _Arm(DriverRun[command.CommandType]):
     # How long an error the recovery does not clear holds a waiting sync move before it is refused.
     _RECOVERY_GRACE_S = 2.0
     _TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD = 0.05
+    # The goal statuses that end a move, and the answer each gives
+    _SETTLED = {pf.GoalStatus.REACHED: MoveStatus.ARRIVED, pf.GoalStatus.BOUNDED: MoveStatus.BOUNDED}
     # The FR3 model the joint names and the soft limits come from, with or without a connection to the arm.
     _FR3_URDF = (Path(__file__).resolve().parent / 'fr3.urdf').read_text()
 
@@ -605,7 +605,7 @@ class _Arm(DriverRun[command.CommandType]):
         while not should_stop():
             with self.lose_control_on_failure():
                 goal = self.robot.goal()
-            if (settled := _SETTLED.get(goal.status)) is not None:
+            if (settled := self._SETTLED.get(goal.status)) is not None:
                 return settled
             if goal.status != pf.GoalStatus.IN_FLIGHT:
                 self.note_refusals(goal)
@@ -641,7 +641,7 @@ class _Arm(DriverRun[command.CommandType]):
                 logger.warning(f'The arm refused a move: {goal.reason or goal.status}{cause}')
         self._refused = refused
         # A goal the arm settled breaks the streak outright; any other unrefused one has to hold for the quiet time.
-        settled = goal.status in _SETTLED
+        settled = goal.status in self._SETTLED
         if self._refusals and (settled or (not refused and self.clock.now() >= self._quiet_at)):
             if self._refusals > 1:  # the line above already reported a single one, with its reason
                 logger.warning(f'The arm refused {self._refusals} moves in a row; it accepts them again')
@@ -736,7 +736,7 @@ class _Arm(DriverRun[command.CommandType]):
         """How the goal ``target`` settled; hold the arm where it stands and raise ``TimeoutError`` if it did not."""
         with self.lose_control_on_failure():
             missed = self.robot.goal()
-        if (settled := _SETTLED.get(missed.status)) is not None:
+        if (settled := self._SETTLED.get(missed.status)) is not None:
             return settled
         self.note_refusals(missed)  # the hold target below replaces it, and any refusal it carries
         # The robot still tracks the goal it missed, and would resume the move once the arm comes free.
