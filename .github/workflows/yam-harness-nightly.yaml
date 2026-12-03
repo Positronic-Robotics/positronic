@@ -37,6 +37,7 @@ jobs:
         run: >-
           uv run pytest -n 4 --timeout=600 positronic/drivers/roboarm/tests/test_yam_harness.py
           positronic/drivers/roboarm/tests/test_yam_guard.py
+          positronic/drivers/roboarm/tests/test_yam_clearance.py
 
       - name: Write what the judge found in 500 cases, with no guard and with the guard
         if: always()

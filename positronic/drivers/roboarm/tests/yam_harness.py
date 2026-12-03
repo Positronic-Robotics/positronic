@@ -30,6 +30,7 @@ from positronic.drivers.roboarm import RobotStatus, State, command
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Nearest, Source, Verdict, judge
 from positronic.drivers.roboarm.yam import driver as yam
+from positronic.drivers.roboarm.yam.guard import yam_box
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
 from positronic.drivers.utils import MoveStatus
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
@@ -52,7 +53,8 @@ RIGHT_MOUNT = geom.Transform3D(np.array([0.30, -0.305, 0.3125]))
 DESK_Z = 0.30  # the desk top of the bimanual YAM station
 # The sides of the work space of the right arm: the mid plane between the two arms, and the desk top
 MID_PLANE = HalfSpace('mid_plane', (0.0, -1.0, 0.0), 0.0)
-RIGHT_ARM_SIDES = (MID_PLANE, HalfSpace('desk', (0.0, 0.0, 1.0), -DESK_Z))
+DESK_TOP = HalfSpace('desk', (0.0, 0.0, 1.0), -DESK_Z)
+RIGHT_ARM_SIDES = (MID_PLANE, DESK_TOP)
 SAG_JOINT = 1  # joint 2 carries the arm against gravity
 
 
@@ -346,15 +348,14 @@ class Summary:
 
 
 def guard_box() -> 'sk.Box':
-    """The sides of the right arm as the box of the YAM guard: the mid plane is a virtual side, the desk a surface."""
+    """The sides of the right arm as the box of the YAM guard, with the YAM clearances: the mid plane is a virtual side,
+    the desk a surface."""
     import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-    return sk.Box(
-        sides=[
-            sk.Side(name=s.name, kind='virtual' if s is MID_PLANE else 'surface', n=s.normal, d=s.offset)
-            for s in RIGHT_ARM_SIDES
-        ]
-    )
+    return yam_box([
+        sk.Side(name=s.name, kind='virtual' if s is MID_PLANE else 'surface', n=s.normal, d=s.offset)
+        for s in RIGHT_ARM_SIDES
+    ])
 
 
 def summary(seed: int, guard: bool) -> Summary:
