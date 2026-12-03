@@ -273,6 +273,86 @@ def test_a_link_that_drops_while_the_run_waits_for_a_moving_arm_gets_a_new_sessi
     assert arm.sessions == 2
 
 
+class DropsAfterTheFirstRead(FakeArm):
+    """The read that opens the run answers, and every read after it raises until ``raises`` is cleared."""
+
+    def __init__(self):
+        super().__init__()
+        self._answered = False
+
+    def get_robot_output(self):
+        out = super().get_robot_output()
+        if not self._answered:
+            self._answered, self.raises = True, trossen_driver.trossen_arm.RuntimeError('Broken pipe')
+        return out
+
+
+def test_a_link_that_drops_before_the_run_takes_control_does_not_end_the_run():
+    arm = DropsAfterTheFirstRead()
+    _, states, loop = _driven(arm)
+
+    for _ in range(3):
+        next(loop)
+    assert states.emitted[-1][1].status == RobotStatus.ERROR
+
+    arm.raises = None
+    _homed(loop)
+
+    np.testing.assert_allclose(_held(arm), HOME, atol=1e-3)
+    assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
+def test_a_link_that_drops_on_the_way_home_gets_a_new_session_and_goes_home():
+    """The arm rests where Cartesian targets have no solution in half the directions, so a run homes first."""
+    arm = FakeArm()
+    clock = MockClock()
+    _, states, loop = _driven(arm, clock)
+    for _ in range(5):  # the arm is on its way home
+        next(loop)
+
+    arm.frozen = True
+    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    next(loop)
+    clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
+    next(loop)
+    assert arm.sessions == 2
+
+    arm.frozen = False
+    _homed(loop, ticks=200)
+
+    np.testing.assert_allclose(_held(arm), HOME, atol=1e-3)
+    assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
+def test_a_new_session_on_an_arm_too_fast_to_take_waits_for_it_to_slow():
+    """The controller goes idle with the session it had, so the new one writes nothing until it takes control."""
+    arm = FakeArm()
+    clock = MockClock()
+    _, states, loop = _driven(arm, clock)
+    _homed(loop)
+
+    arm.frozen = True
+    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    next(loop)
+    arm.velocities = np.full(ARM, 10.0)
+    clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
+    next(loop)
+    assert arm.sessions == 2
+
+    arm.frozen = False
+    for _ in range(5):
+        next(loop)
+    assert states.emitted[-1][1].status == RobotStatus.ERROR
+
+    arm.velocities = np.zeros(ARM)
+    for _ in range(5):
+        next(loop)
+
+    assert arm.mode is trossen_driver.trossen_arm.Mode.position
+    assert states.emitted[-1][1].status == RobotStatus.AVAILABLE
+    assert arm.sessions == 2
+
+
 @pytest.mark.parametrize('home_joints', [[0.5], [0.0, 1.571, np.nan, 0.0, 0.0, 0.0]])
 def test_home_joints_that_are_not_six_finite_joints_are_refused(home_joints):
     with pytest.raises(ValueError, match='six finite joints'):

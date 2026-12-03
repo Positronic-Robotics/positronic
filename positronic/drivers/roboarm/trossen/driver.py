@@ -289,9 +289,9 @@ class _Arm(DriverRun[command.CommandType]):
         tick it starts servoing. Reading first is what makes a session opened mid-run resume without a jump:
         the arm is wherever it ended up, not where the last session was driving it.
         """
-        self._output = self.driver.get_robot_output()
-        dq = np.abs(np.asarray(self._output.joint.arm.velocities, dtype=np.float64))
-        self.overspeed = bool(np.any(dq > self._dq_max))
+        self.read()
+        if self.link_down:
+            return
         if self.overspeed:
             # Position mode on a joint already past its limit is what faults the controller and drops the
             # arm. `controlled` stays false, so nothing is written and `run` asks again once it has slowed.
@@ -522,12 +522,12 @@ class _Arm(DriverRun[command.CommandType]):
             self.complain(f'The arm at {self.ip} stopped short of {goal}: {exc}', key='travel refused')
 
     def taking_control(self) -> Iterator[pimm.Command]:
-        """Yield until the arm is in position mode, asking again each tick it is not.
+        """Yield until the link is up and the arm is in position mode, asking again each tick it is not.
 
         An arm still running too fast to take is left alone: a goal sent before the mode change is refused,
         and the refusal reads as a dead command channel and sends the run through link recovery.
         """
-        while not self.controlled and not self.should_stop.value:
+        while (self.link_down or not self.controlled) and not self.should_stop.value:
             self.publish()
             yield self.limiter.wait()
             self.read()
@@ -535,6 +535,14 @@ class _Arm(DriverRun[command.CommandType]):
                 self.recover()
             else:
                 self.take_control()
+
+    def going_home(self, joints: np.ndarray) -> Iterator[pimm.Command]:
+        """Take control and travel to ``joints``, and again on a new session if the link drops on the way."""
+        while not self.should_stop.value:
+            yield from self.taking_control()
+            yield from self.travel_to(joints, 'the pose it opens at')
+            if not self.link_down:
+                return
 
     def travel_to(self, joints: np.ndarray, what: str, *, at_teardown: bool = False) -> Iterator[pimm.Command]:
         """Put the arm at ``joints`` and yield until it reads back there.
@@ -641,6 +649,7 @@ class _Arm(DriverRun[command.CommandType]):
             # replacement still has to be opened
             except trossen_arm.RuntimeError as exc:
                 logger.error(f'The old session with the arm at {self.ip} did not close: {exc}')
+            self.controlled = False  # the controller goes idle with the session it had
             _configure(self.driver, self.ip, _RECONNECT_TIMEOUT_S)
             if self.moves.active:
                 # The new session holds the arm where it reads, and a move in flight refuses every request
@@ -648,12 +657,15 @@ class _Arm(DriverRun[command.CommandType]):
                 self.moves.fail(ConnectionError(f'the link to the arm at {self.ip} dropped during the move'))
             if self.fingers.active:
                 self.fingers.fail(ConnectionError(f'the link to the arm at {self.ip} dropped during the grip'))
+            # The new session starts with the link up; taking control says if either half is still down
+            self._stream_stale = self._command_dead = False
+            self._stamp_at = now
             self.take_control()
         # rules-allow: swallowed-error — an arm still out of reach reads ERROR; the next attempt tries again
         except trossen_arm.RuntimeError as exc:
             self.complain(f'The arm at {self.ip} did not take a new session: {exc}')
             self._command_dead = True
-        if self._command_dead:  # the session failed, or it refused position mode
+        if self.link_down:  # the session failed, or taking control of it did
             self._reconnect_every = min(self._reconnect_every * 2, _RECONNECT_MAX_S)
             return
         self._reconnect_every = _RECONNECT_EVERY_S
@@ -773,8 +785,7 @@ class Robot(pimm.ControlSystem):
             )
             with arm:
                 self.robot_meta.emit(bundled_trossen_model())
-                yield from arm.taking_control()
-                yield from arm.travel_to(self._home_joints, 'the pose it opens at')
+                yield from arm.going_home(self._home_joints)
 
                 while not should_stop.value:
                     arm.read()
