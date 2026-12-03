@@ -1539,7 +1539,9 @@ def test_ik_clips_an_answer_just_below_the_range_of_a_joint_to_its_lower_limit()
     held = asked.copy()
     held[3] = kinematics.lower[3]
     # The solver starts at ``asked`` and stays there, so the answer is ``asked`` brought into the range
-    np.testing.assert_allclose(kinematics.ik(kinematics.fk(asked), asked, kinematics.lower, kinematics.upper), held)
+    solution = kinematics.ik(kinematics.fk(asked), asked, kinematics.lower, kinematics.upper)
+    assert solution is not None
+    np.testing.assert_allclose(solution, held)
 
 
 def test_ik_turns_an_answer_a_full_turn_below_the_range_of_a_joint_back_into_it():
