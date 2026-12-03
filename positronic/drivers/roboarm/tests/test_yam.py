@@ -1125,7 +1125,9 @@ def test_a_blocking_move_past_the_joint_range_answers_once_the_arm_rests_at_the_
     limit = I2RT_YAM_RANGES[JOINT3, 1]
     answer = _sync_caller(world, rig)(command.JointPosition(folded))
     at_limit = None  # when the joint first rests within tolerance of the limit
+    deadline = rig.clock.now() + 60.0
     while not answer.done():
+        assert rig.clock.now() < deadline, 'the move was never answered'
         rig.tick()
         if at_limit is None and abs(rig.vendor._pos[JOINT3] - limit) < yam.MOVE_SETTLE.tolerance_rad:
             at_limit = rig.clock.now()
