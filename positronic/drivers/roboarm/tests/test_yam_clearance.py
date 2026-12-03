@@ -16,7 +16,7 @@ from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam
 from positronic.drivers.roboarm.yam import guard
 
 if TYPE_CHECKING:
-    from shared_kinematics import Box
+    from shared_kinematics import Box  # pyright: ignore[reportMissingImports]
 
 sk = pytest.importorskip('shared_kinematics')
 
