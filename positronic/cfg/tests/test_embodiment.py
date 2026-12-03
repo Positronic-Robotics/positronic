@@ -6,6 +6,7 @@ import pytest
 from positronic import keys
 from positronic.cfg import embodiment
 from positronic.cfg.hardware import camera, roboarm
+from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.eval import keys as eval_keys
 
 
@@ -22,6 +23,11 @@ def test_the_fake_droid_builds_without_the_vendor_packages():
 
     assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP, *camera.droid}
     assert set(built.ready_handlers) == {eval_keys.ARM, eval_keys.GRIPPER, *camera.droid}
+
+
+def test_the_droid_names_its_robot_in_the_statics():
+    """The Franka arm with the Robotiq gripper is a DROID rig, so each recording of it says so."""
+    assert embodiment.droid_fake.instantiate().static_meta[roboarm_keys.ROBOT] == 'droid'
 
 
 def test_the_fake_droid_declares_what_the_real_droid_declares(monkeypatch):
