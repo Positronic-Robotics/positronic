@@ -159,9 +159,9 @@ MULTITASK_200K_PROMPTS = {
     'hang mug on mug rack': 'hang the mug on the mug rack',
 }
 
-# The tasks of ABC's real data, and not of its sim, that a session with real prompts accepts: those that a YAM
-# station lays out with household objects. The instruction of each is its task folder name with spaces, so it is its
-# prompt.
+# A session with real prompts accepts these tasks. ABC's real data holds them and ABC's sim does not. A YAM station
+# lays each of them out with household objects. The instruction of each is its task folder name with spaces, so it is
+# also its prompt.
 ABC_130K_SUPPORTED_REAL_TASKS = (
     'unload the plates from the dish rack',
     'load the cups into the dish rack',
