@@ -242,6 +242,9 @@ class TrialState:
     tracked: bool
     # The count of the heads-ups that started
     heads_ups: int
+    # The trial is of a takeover session, and the teleoperator drives
+    takeover: bool
+    teleoperator_drives: bool
 
 
 # The use of Y on the left controller, at the bottom of the view
@@ -547,7 +550,16 @@ class TeleopService:
         tracked = (
             self._tracked_at_ns is not None and time.monotonic_ns() - self._tracked_at_ns < self.silence_limit * 1e9
         )
-        return TrialState(self._phase, self._task, control, tuple(self._images), tracked, self._heads_ups)
+        return TrialState(
+            self._phase,
+            self._task,
+            control,
+            tuple(self._images),
+            tracked,
+            self._heads_ups,
+            self._takeover,
+            self._teleoperator_drives,
+        )
 
     def state(self) -> TrialState:
         with self._locked():
@@ -762,9 +774,6 @@ class TeleopService:
         answered: bool
         # Each arm, by the arm name of its channels, and whether its control is on
         controls: tuple[tuple[str | None, bool], ...]
-        # The trial is of a takeover session, and the teleoperator drives
-        takeover: bool
-        teleoperator_drives: bool
         # The arms whose control went off because no controller data came
         connection_lost: frozenset[str | None]
         names: tuple[str, ...]
@@ -797,17 +806,7 @@ class TeleopService:
         # The task and the state of the arms come with the first frame request.
         answered = self._frames > 0
         connection_lost = frozenset(self._connection_lost)
-        return self._ViewSnapshot(
-            state,
-            shown,
-            answered,
-            controls,
-            self._takeover,
-            self._teleoperator_drives,
-            connection_lost,
-            names,
-            dict(self._images),
-        )
+        return self._ViewSnapshot(state, shown, answered, controls, connection_lost, names, dict(self._images))
 
     def _control_lines(
         self, controls: Sequence[tuple[str | None, bool]], connection_lost: frozenset[str | None]
@@ -838,9 +837,9 @@ class TeleopService:
         if not snapshot.answered:
             return ViewText(('Trial starting: waiting for the robot',), footer)
         controls = self._control_lines(snapshot.controls, snapshot.connection_lost)
-        if not snapshot.takeover:
+        if not snapshot.state.takeover:
             lines = (*controls, 'Hold B/Circle: Complete. Hold the stick: Give up')
-        elif snapshot.teleoperator_drives:
+        elif snapshot.state.teleoperator_drives:
             lines = ('You drive', *controls, 'Stick: Hand back')
         else:
             lines = ('The policy drives', *controls, 'B/Circle: Hold')

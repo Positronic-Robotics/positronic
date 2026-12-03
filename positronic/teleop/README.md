@@ -114,9 +114,10 @@ The phone is one controller, so a phone drives only a one-arm session. In a one-
 drives no arm.
 
 The phone page shows the phase above its buttons. It colours Control green while control is on and grey while it is
-off. The B button is labelled with what it does: Ready, or Complete while the trial runs. It pulses orange while the
-trial waits for Ready, and it is green while the trial runs. At each new trial and at each end the page opens the grip
-slider, so a closed gripper does not close again at the next Control.
+off. The B button is labelled with what it does: Ready, or Complete while the trial runs (Take over in a
+[takeover trial](#dagger-takeovers)). It pulses orange while the trial waits for Ready, and it is green while the trial
+runs. At each new trial and at each end the page opens the grip slider, so a closed gripper does not close again at the
+next Control.
 
 The Quest shows the phase, the task and the control state on its video. While a trial waits for Ready, the video shows
 no task. From Ready to the first frame request of the run, the video shows "Trial starting: waiting for the robot" and
@@ -325,13 +326,13 @@ In a session with `takeover=true`, the person is the teleoperator of a DAgger ru
 [the DAgger README](../dagger/README.md#the-teleop-device)). A policy drives the robot, and the person takes over to
 correct it. `Teleoperator` of `positronic.dagger` runs the session as its console, the manager of a `Dagger`.
 
-| Phase | Quest (right controller) | PlayStation VR2 (right controller) | What it does |
-|---|---|---|---|
-| The trial waits for Ready | press B | press Circle (○) | Ready: the episode starts, and the policy drives |
-| The policy drives | press A (X for the left arm) | press Cross (✕) (Square (□) for the left arm) | Take over: control of the arm comes on, and the person drives |
-| The policy drives | press B | press Circle (○) | Take over: each arm holds where it is until the person turns its control on |
-| The person drives | press A (X for the left arm) | press Cross (✕) (Square (□) for the left arm) | control of the arm on or off, as in an eval |
-| The person drives | press the stick | press the stick | Hand back: control of each arm goes off, and the policy drives |
+| Phase | Phone | Quest (right controller) | PlayStation VR2 (right controller) | What it does |
+|---|---|---|---|---|
+| The trial waits for Ready | tap **Ready** | press B | press Circle (○) | Ready: the episode starts, and the policy drives |
+| The policy drives | tap **Control** | press A (X for the left arm) | press Cross (✕) (Square (□) for the left arm) | Take over: control of the arm comes on, and the person drives |
+| The policy drives | tap **Take over** | press B | press Circle (○) | Take over: each arm holds where it is until the person turns its control on |
+| The person drives | tap **Control** | press A (X for the left arm) | press Cross (✕) (Square (□) for the left arm) | control of the arm on or off, as in an eval |
+| The person drives | tap **Hand back** | press the stick | press the stick | Hand back: control of each arm goes off, and the policy drives |
 
 - While the person drives, each reply has a target for each arm, so the record of a DAgger round has a label of each
   arm at each step of the person. At a takeover, the target of each arm is the pose of the arm and the grip that the
@@ -348,6 +349,10 @@ correct it. `Teleoperator` of `positronic.dagger` runs the session as its consol
 - No hold ends the trial. The episode ends at its time limit, or when the rig operator ends it.
 - The headset shows "The policy drives" with the control line of each arm and "B/Circle: Hold", or "You drive" with
   the control line of each arm and "Stick: Hand back".
+- The page state has `takeover`, true in a takeover trial, and `teleoperator_drives`, true while the person drives. The
+  phone page shows "The policy drives" or "You drive" above its buttons, and the panel of the headset page shows the
+  same. While the trial runs, the phone page labels its B button **Take over** and its Cancel button
+  **Hand back**. The phone drives one arm only.
 
 When control of an arm comes on, in any session, the grip holds at the last grip command of the arm in the trial, or at
 the grip of the arm before the first. In a takeover trial, each takeover and each Hand back clear the last grip command.
