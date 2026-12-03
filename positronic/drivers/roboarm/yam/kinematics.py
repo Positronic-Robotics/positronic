@@ -385,11 +385,11 @@ class YamKinematics:
         upper: np.ndarray,
         accept: Callable[[np.ndarray], bool],
         data: mj.MjData,
-        once_refused: tuple[np.ndarray, ...] = (),
+        fallback_starts: tuple[np.ndarray, ...] = (),
     ) -> Generator[int, None, np.ndarray | None]:
-        """The first answer from ``starts`` at the target that ``accept`` takes, then from ``once_refused`` where
-        ``accept`` refused an answer at the target."""
-        starts = list(starts)
+        """The first answer from ``starts`` at the target that ``accept`` takes, then from ``fallback_starts`` once
+        ``accept`` refuses an answer at the target."""
+        starts, fallback = list(starts), list(fallback_starts)
         for start in starts:
             data.qpos[:] = 0.0
             data.qpos[self._qpos_ids] = start
@@ -410,7 +410,7 @@ class YamKinematics:
             if np.linalg.norm(reached.translation - target.translation) < IK_POS_TOL and rot_err < IK_ROT_TOL:
                 if accept(q):
                     return q
-                starts += list(once_refused)
-                once_refused = ()
+                starts += fallback
+                fallback = []
             yield CHECK_STEPS
         return None
