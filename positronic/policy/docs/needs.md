@@ -14,9 +14,11 @@ def meta(self):
 
 - `observations`: the keys that each observation must hold.
 - `helpers`: the roles that the run must fill. A `manager` is a role that can drive, such as a person.
-- `pause_while_not_driving`: do not call the policy on a step that it does not drive.
+- `pause_while_not_driving`: do not call the policy on a step that it does not drive. [The pause](#the-pause) tells
+  which policy sets it.
 
-A policy with no `needs` entry needs nothing, and the default `Needs()` states the same.
+A policy with no `needs` entry needs nothing, and the default `Needs()` states the same. A policy states only its
+own needs. A policy that combines other policies reads their needs, and does not set them.
 
 ## The pause
 
@@ -43,6 +45,9 @@ This run does not give what the policy needs.
 The run gives the observations: descriptor, grip, image.exterior, robot_state.ee_pose, task
 The run gives the helpers: none
 ```
+
+In a `Sequential`, at most one component states needs. The sequence keeps that entry whole, and it refuses a second
+one.
 
 ## The example
 
