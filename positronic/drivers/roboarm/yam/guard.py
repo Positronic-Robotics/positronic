@@ -22,12 +22,17 @@ PAD_MARGIN_M = 0.005
 RIGID_MARGIN_M = 0.010
 
 
-def yam_box(sides: Sequence['sk.Side']) -> 'sk.Box':
-    """The box of ``sides`` with the YAM clearances."""
+def yam_box(
+    sides: Sequence['sk.Side'], pad_margin_m: float = PAD_MARGIN_M, rigid_margin_m: float = RIGID_MARGIN_M
+) -> 'sk.Box':
+    """The box of ``sides`` with the clearance of each fingertip pad and of each other part, in m.
+
+    A rig with more sag or a less exact measure of its sides sets larger clearances.
+    """
     with vendor_import('shared_kinematics', 'the YAM guard', hint=_HINT):
         import shared_kinematics as sk  # noqa: PLC0415
 
-    return sk.Box(sides=list(sides), pad_margin=PAD_MARGIN_M, margin=RIGID_MARGIN_M)
+    return sk.Box(sides=list(sides), pad_margin=pad_margin_m, margin=rigid_margin_m)
 
 
 class YamGuard:

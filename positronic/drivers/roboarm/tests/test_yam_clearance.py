@@ -13,6 +13,7 @@ from positronic import geom
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam
+from positronic.drivers.roboarm.yam import guard
 
 if TYPE_CHECKING:
     from shared_kinematics import Box
@@ -30,12 +31,15 @@ PAST = {
 }
 
 
-def _worst_faults(offset_sign: float) -> harness.Faults:
-    """The largest faults of ``harness.random_faults``, all at once."""
+OFFSET_RAD = 0.002  # the largest encoder offset of ``harness.random_faults``
+
+
+def _worst_faults(offsets: np.ndarray) -> harness.Faults:
+    """The largest faults of ``harness.random_faults``, all at once, with the encoder offsets ``offsets``."""
     return harness.Faults(
         lag=0.1,
         sag_rad=0.03,
-        encoder_offset_rad=(offset_sign * 0.002,) * 6,
+        encoder_offset_rad=tuple(offsets.tolist()),
         noise_rad=0.0003,
         drop_rate=0.2,
         late_tick_rate=0.1,
@@ -47,19 +51,39 @@ def judge_model():
     return MenagerieYam(harness.RIGHT_MOUNT)
 
 
-def _least_clearance(side: str, box: 'Box', offset_sign: float, judge_model: MenagerieYam) -> float:
-    case = harness.Case(0, (harness.Step(0.0, harness.Kind.JOINTS, PAST[side]),), _worst_faults(offset_sign), 4.0)
-    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=box)
-    return harness.judge_trace(trace, judge_model).nearest[side].distance
+def _run(side: str, box: 'Box', offsets: np.ndarray) -> harness.Trace:
+    case = harness.Case(0, (harness.Step(0.0, harness.Kind.JOINTS, PAST[side]),), _worst_faults(offsets), 4.0)
+    return harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=box)
 
 
-@pytest.mark.parametrize('offset_sign', [1.0, -1.0])
+def _least_clearance(side: str, box: 'Box', offsets: np.ndarray, judge_model: MenagerieYam) -> float:
+    return harness.judge_trace(_run(side, box, offsets), judge_model).nearest[side].distance
+
+
+# Each sign of the 6 encoder offsets: both corners, and for each side the mix that left the least clearance in a run of
+# all 64 mixes at the largest offset
+OFFSET_SIGNS = {
+    'all positive': (1, 1, 1, 1, 1, 1),
+    'all negative': (-1, -1, -1, -1, -1, -1),
+    'nearest the mid plane': (-1, -1, 1, -1, 1, -1),
+    'nearest the desk': (-1, -1, 1, 1, 1, -1),
+}
+
+
+@pytest.mark.parametrize('signs', list(OFFSET_SIGNS))
 @pytest.mark.parametrize('side', list(PAST))
-def test_the_yam_clearances_keep_the_arm_off_each_side_under_the_worst_faults(side, offset_sign, judge_model):
-    assert _least_clearance(side, harness.guard_box(), offset_sign, judge_model) >= LEAST_CLEARANCE_M
+def test_the_yam_clearances_keep_the_arm_off_each_side_under_the_worst_faults(side, signs, judge_model):
+    offsets = OFFSET_RAD * np.array(OFFSET_SIGNS[signs], dtype=np.float64)
+    assert _least_clearance(side, harness.guard_box(), offsets, judge_model) >= LEAST_CLEARANCE_M
 
 
 def test_with_no_pad_margin_the_fingertips_come_closer_to_the_desk_than_the_least_clearance(judge_model):
-    """With the shared-kinematics defaults the fingertips come closer to the desk than ``LEAST_CLEARANCE_M``."""
-    box = sk.Box(sides=harness.guard_box().sides)
-    assert _least_clearance(harness.DESK_TOP.name, box, 1.0, judge_model) < LEAST_CLEARANCE_M
+    """With no pad margin, and the rigid margin of the YAM guard, the fingertips come closer to the desk than
+    ``LEAST_CLEARANCE_M``."""
+    box = sk.Box(sides=harness.guard_box().sides, pad_margin=0.0, margin=guard.RIGID_MARGIN_M)
+    assert _least_clearance(harness.DESK_TOP.name, box, np.full(6, OFFSET_RAD), judge_model) < LEAST_CLEARANCE_M
+
+
+def test_a_rig_sets_its_own_clearances_on_the_box():
+    box = guard.yam_box(harness.guard_box().sides, pad_margin_m=0.007, rigid_margin_m=0.015)
+    assert (box.pad_margin, box.margin) == (0.007, 0.015)
