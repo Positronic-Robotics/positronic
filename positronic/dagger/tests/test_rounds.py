@@ -21,7 +21,6 @@ from positronic.dagger import keys as dagger_keys
 from positronic.dagger.banana_in_bowl import BananaInBowlExpert, layout
 from positronic.dagger.env_server import EnvServerRig
 from positronic.dagger.expert import CommandTuning
-from positronic.dagger.license import RECORDED_ACTIVE_POLICY
 from positronic.dagger.rounds import (
     LocalTrainer,
     ModelCommands,
@@ -34,6 +33,7 @@ from positronic.dagger.rounds import (
 )
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.dagger.tests import rigs, stub_model
+from positronic.dagger.tests.records import owners
 from positronic.dataset.episode import META_UID
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.drivers.roboarm.command import CartesianPosition
@@ -325,7 +325,7 @@ def test_in_round_0_the_expert_takes_over_from_the_round_0_policy_once_and_lifts
     base = f'{policy_keys.POLICY_META}.{Dagger.Role.BASE}'
     assert record[f'{base}.{policy_keys.TYPE}'] == RoundZeroPolicy.WIRE_NAME
     assert record[f'{base}.{policy_keys.LICENSE}'] == 'test'
-    assert list(record[RECORDED_ACTIVE_POLICY].values()) == [Dagger.Role.BASE, Dagger.Role.MANAGER]
+    assert owners(record) == [Dagger.Role.BASE, Dagger.Role.MANAGER]
     assert record[eval_keys.SUCCESS] is True
 
 
@@ -343,7 +343,7 @@ def test_round_1_runs_the_checkpoint_that_trained_on_the_training_data_of_round_
 @pytest.mark.timeout(600.0)
 def test_the_training_data_of_round_1_holds_the_teleoperator_runs_of_round_0_and_the_corrections_of_round_1(rounds):
     first, second = _record(rounds, 0), _record(rounds, 1)
-    corrections = list(second[RECORDED_ACTIVE_POLICY].values()).count(Dagger.Role.MANAGER)
+    corrections = owners(second).count(Dagger.Role.MANAGER)
     [round_0] = LocalDataset(rounds / 'round_0' / 'training_data')
     training = list(LocalDataset(rounds / 'round_1' / 'training_data'))
 

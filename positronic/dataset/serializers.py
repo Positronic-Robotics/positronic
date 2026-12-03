@@ -95,6 +95,11 @@ class Serializers:
         return entries
 
     @staticmethod
+    def command(value: Any) -> Any:
+        """Serialize the value of any command channel: a ``CommandType`` through ``robot_command``, else as is."""
+        return Serializers.robot_command(value) if isinstance(value, CommandType) else value
+
+    @staticmethod
     def camera_images(data: pimm.shared_memory.NumpySMAdapter) -> np.ndarray:
         """Extract array from NumpySMAdapter for storage."""
         return data.array

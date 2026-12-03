@@ -1,9 +1,10 @@
 """The license rule: training data keeps a record only when each source that drove has a license that the caller
 allows.
 
-The sources are the roles in ``policy.dagger.active_policy``: the base, the policy of the round, and the manager, the
-teleoperator. The license of a source is in the metadata of the source in the record (``SOURCE_META``): at ``license``,
-from the ``meta()`` of a local source, and at ``server.license``, from the server metadata of a remote source::
+The sources are the roles in the source of each step (``control_steps``), such as the base, the policy of the round, and
+the manager, the teleoperator. A step of a hold has the source ``none``, which is not a source. The license of a source
+is in the metadata of its role in the record, under ``inference.policy.<role>``: at ``license``, from the ``meta()`` of
+a local source, and at ``server.license``, from the server metadata of a remote source::
 
     rule = LicenseRule({'apache-2.0', 'internal'})
     if refused := rule.refused(record):
@@ -14,22 +15,14 @@ from collections.abc import Collection
 
 from positronic.dagger.keys import NO_LICENSE
 from positronic.dataset.episode import Episode
-from positronic.policy.dagger import Dagger
-from positronic.policy.keys import DAGGER_ACTIVE_POLICY, LICENSE, OUTPUT_PREFIX, POLICY_META, SERVER
-
-# The signal that a record keeps the output ``dagger.active_policy`` in.
-RECORDED_ACTIVE_POLICY = f'{OUTPUT_PREFIX}{DAGGER_ACTIVE_POLICY}'
-
-# The record keeps the metadata of each source under its prefix, as ``Dagger`` scopes it by role.
-SOURCE_META = {role: f'{POLICY_META}.{role}' for role in Dagger.Role}
+from positronic.policy.control import NO_SOURCE, control_steps
+from positronic.policy.keys import LICENSE, POLICY_META, SERVER
 
 
-def license_keys(name: str) -> tuple[str, ...]:
+def license_keys(name: str) -> tuple[str, str]:
     """The keys of the license of the source ``name`` in a record: from its ``meta()``, and from its server
-    metadata. A source with no metadata in the record has no keys."""
-    if name not in SOURCE_META:
-        return ()
-    prefix = f'{SOURCE_META[Dagger.Role(name)]}.'
+    metadata."""
+    prefix = f'{POLICY_META}.{name}.'
     return prefix + LICENSE, f'{prefix}{SERVER}.{LICENSE}'
 
 
@@ -54,7 +47,7 @@ class LicenseRule:
     @staticmethod
     def _sources(record: Episode) -> set[str]:
         """The name of each source that drove in ``record``."""
-        return set(record[RECORDED_ACTIVE_POLICY].values()) if RECORDED_ACTIVE_POLICY in record else set()
+        return set(control_steps(record).source) - {NO_SOURCE}
 
     @staticmethod
     def _licenses(record: Episode, name: str) -> list[str]:

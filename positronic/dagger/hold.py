@@ -1,10 +1,11 @@
 """The hold of a DAgger run at each switch: a policy that runs a ``Dagger`` and keeps the commands that the rig got
-last, after each change of ``dagger.active_policy``, while the commands of the new owner are far from the arm::
+last, after each change of ``control.source``, while the commands of the new owner are far from the arm::
 
     SwitchHold(Dagger(policy, teleoperator), embodiment.commands, {'left': limit, 'right': limit})
 
 Its policies also observe the grip command that each arm got last (``CONTROL_GRIP``), so a teleoperator that takes
-over during a grasp keeps the grip. Its outputs give ``HOLD`` at each start and each end of a hold.
+over during a grasp keeps the grip. While it holds, its outputs give the source ``none`` and the commands of the owner
+as its shadow. A ``hold`` event names the owner and the cause at each start of a hold, and at each switch during one.
 """
 
 import logging
@@ -17,10 +18,9 @@ from attr import evolve
 from pydantic import BaseModel, ConfigDict, Field
 
 from positronic import geom, keys
-from positronic.dagger.keys import HOLD
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointDelta, JointPosition
+from positronic.policy import control
 from positronic.policy.base import Commands, Policy, PolicyRun, Runtime
-from positronic.policy.keys import DAGGER_ACTIVE_POLICY
 from positronic.utils import frozen_view
 
 logger = logging.getLogger(__name__)
@@ -74,10 +74,13 @@ class StepLimit(BaseModel):
 
 @dataclass(frozen=True)
 class _RigCommands:
-    """The commands that the rig gets in one step, and whether they are the held commands of a step before a switch."""
+    """The commands that the rig gets in one step. While they are the held commands of a step before a switch,
+    ``held_back`` is the owner whose commands the rig does not get, and ``cause`` is the cause at a start of the hold or
+    at a switch during it."""
 
     commands: Commands
-    held: bool
+    held_back: str | None = None
+    cause: str | None = None
 
 
 class _Hold:
@@ -133,6 +136,7 @@ class _Hold:
         """The commands that the rig gets for ``commands``, the commands of the owner. ``owner`` is the owner that the
         outputs of the step name, or ``None`` when they name none."""
         switched = owner is not None and self._owner is not None and owner != self._owner
+        was_holding, cause = self._holding, None
         if owner is not None:
             self._owner = owner
         if switched:
@@ -144,6 +148,7 @@ class _Hold:
                 channel: target for channel, target in {**targets, **commands}.items() if channel in self._unchecked
             }
             if (over := self._over_limit(newest, obs)) is not None:
+                cause = over
                 if not self._hold_logged:
                     self._hold_logged = True
                     logger.warning('The rig holds its commands after the switch to the %s: %s', self._owner, over)
@@ -154,20 +159,21 @@ class _Hold:
                     logger.info('The commands of the %s pass to the rig', self._owner)
                     self._holding, self._hold_logged = False, False
             elif switched:
-                logger.warning('The rig holds its commands after the switch to the %s: it has no command yet', owner)
+                cause = 'it has no command yet'
+                logger.warning('The rig holds its commands after the switch to the %s: %s', owner, cause)
                 self._holding = True
         if self._holding:
-            return _RigCommands(dict(self._sent), held=True)
+            started = switched or not was_holding
+            return _RigCommands(dict(self._sent), self._owner, cause if started else None)
         self._merge(self._sent, commands)
-        return _RigCommands(commands, held=False)
+        return _RigCommands(commands)
 
 
 class SwitchHold(Policy):
-    """Run ``policy``, which names its owner in ``dagger.active_policy``, and give the rig the commands of the owner.
+    """Run ``policy``, which names its owner in ``control.source``, and give the rig the commands of the owner.
     ``channels`` are the command channels of the rig. After a switch, the rig keeps the commands that it got last while
     the commands of the new owner are over the step limit of an arm in ``step_limits``, by the arm name of its channels,
-    or while the new owner has no command yet. ``policy`` also observes ``CONTROL_GRIP``. The outputs give ``HOLD``
-    true at the step at which a hold starts, and false at the step at which it ends."""
+    or while the new owner has no command yet. ``policy`` also observes ``CONTROL_GRIP``."""
 
     def __init__(self, policy: Policy, channels: Collection[str], step_limits: Mapping[str | None, StepLimit]):
         self._policy = policy
@@ -183,7 +189,6 @@ class SwitchHold(Policy):
 
     def run(self, runtime: Runtime) -> PolicyRun:
         hold = _Hold(self._channels, self._step_limits)
-        held = False
         run = runtime.start(self._policy)
         try:
             obs = yield
@@ -193,10 +198,17 @@ class SwitchHold(Policy):
                 except StopIteration as end:
                     return end.value
                 assert step is not None, 'a policy must yield a Step for each observation'
-                rig = hold.step(step.commands, step.outputs.get(DAGGER_ACTIVE_POLICY), obs)
-                if rig.held != held:
-                    held = rig.held
-                    step = evolve(step, outputs={**step.outputs, HOLD: held})
-                obs = yield step if rig.commands is step.commands else evolve(step, commands=rig.commands)
+                rig = hold.step(step.commands, step.outputs.get(control.CONTROL_SOURCE), obs)
+                if rig.held_back is not None:
+                    outputs = {
+                        **step.outputs,
+                        control.CONTROL_SOURCE: control.NO_SOURCE,
+                        **control.shadow_values(rig.held_back, step.commands),
+                    }
+                    if rig.cause is not None:
+                        event = control.Event(kind='hold', role=rig.held_back, cause=rig.cause)
+                        outputs[control.CONTROL_EVENT] = control.encode_events([event])
+                    step = evolve(step, commands=rig.commands, outputs=outputs)
+                obs = yield step
         finally:
             run.close()

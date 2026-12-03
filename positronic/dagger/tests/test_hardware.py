@@ -15,12 +15,12 @@ from positronic import keys
 from positronic.cfg import dagger
 from positronic.dagger.hardware import HardwareRig
 from positronic.dagger.hold import SwitchHold
-from positronic.dagger.license import RECORDED_ACTIVE_POLICY
 from positronic.dagger.presigned import PresignedTrainer, write_rig_urls
 from positronic.dagger.rounds import ModelCommands, RoundZeroPolicy, run
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.dagger.tests import rigs
 from positronic.dagger.tests.headset import Headset
+from positronic.dagger.tests.records import owners
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
@@ -64,7 +64,7 @@ class _RigOperator(pimm.ControlSystem):
 
 class _WatchedConsole(Policy):
     """``console``, which sets ``drives`` once it sends commands. ``Dagger`` gives it the rig at that step, and the
-    record names the manager in ``policy.dagger.active_policy``."""
+    record names the manager in ``policy.control.source``."""
 
     def __init__(self, console: Policy, drives: threading.Event):
         self._console = console
@@ -124,8 +124,7 @@ def test_round_0_on_a_hardware_rig_records_a_takeover_through_the_teleop_service
 
     assert headset.takeovers == 1
     [record] = LocalDataset(output / 'round_0' / 'records')
-    owners = list(record[RECORDED_ACTIVE_POLICY].values())
-    assert owners == [Dagger.Role.BASE, Dagger.Role.MANAGER]
+    assert owners(record) == [Dagger.Role.BASE, Dagger.Role.MANAGER]
     manager = f'{policy_keys.POLICY_META}.{Dagger.Role.MANAGER}'
     assert record.static[f'{manager}.{policy_keys.LICENSE}'] == 'test'
     assert record.static[f'{manager}.{policy_keys.SERVER}.{policy_keys.TYPE}'] == 'teleop'

@@ -12,12 +12,12 @@ from positronic.cfg import dagger
 from positronic.cfg.dagger import lift_cube_loaders
 from positronic.dagger.expert import object_key
 from positronic.dagger.hold import SwitchHold
-from positronic.dagger.license import RECORDED_ACTIVE_POLICY, SOURCE_META
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, CUBE_NAME, FRAMES, TABLE_TOP, LiftCubeExpert
 from positronic.dagger.mujoco import GroundTruthSim, LiftCubeRig
 from positronic.dagger.rounds import ModelCommands, RoundZeroPolicy, collect
 from positronic.dagger.teleoperator import Teleoperator
 from positronic.dagger.tests.headset import Headset
+from positronic.dagger.tests.records import owners
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.drivers.recording import HARNESS_WALL, HARNESS_WORLD
 from positronic.drivers.roboarm.command import CartesianPosition
@@ -26,7 +26,7 @@ from positronic.eval import Embodiment, InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Policy, PolicyRun, Runtime, Step
 from positronic.policy.dagger import Dagger
-from positronic.policy.keys import LICENSE, TYPE
+from positronic.policy.keys import LICENSE, POLICY_META, TYPE
 from positronic.simulator.mujoco.transforms import SetBodyPosition
 from positronic.teleop.service import TeleopService
 from positronic.tests.testing_coutils import drive_scheduler
@@ -94,9 +94,9 @@ def test_an_expert_that_takes_over_from_the_round_0_policy_lifts_the_cube_and_ne
     record = _collect(tmp_path, rig, lambda embodiment: RoundZeroPolicy('test'), timeout_sec=10.0)
 
     assert (record[eval_keys.SUCCESS], record[eval_keys.TERMINATED]) == (True, True)
-    assert list(record[RECORDED_ACTIVE_POLICY].values()) == [Dagger.Role.BASE, Dagger.Role.MANAGER]
-    assert record[f'{SOURCE_META[Dagger.Role.MANAGER]}.{TYPE}'] == LiftCubeExpert.WIRE_NAME
-    assert record[f'{SOURCE_META[Dagger.Role.MANAGER]}.{LICENSE}'] == 'test'
+    assert owners(record) == [Dagger.Role.BASE, Dagger.Role.MANAGER]
+    assert record[f'{POLICY_META}.{Dagger.Role.MANAGER}.{TYPE}'] == LiftCubeExpert.WIRE_NAME
+    assert record[f'{POLICY_META}.{Dagger.Role.MANAGER}.{LICENSE}'] == 'test'
     assert any(record[GT_STATE_SIGNAL + object_key(CUBE_NAME, GT_STATE_GRIPPER_CONTACT)].values())
 
 
@@ -104,7 +104,7 @@ def test_an_expert_that_takes_over_from_the_round_0_policy_lifts_the_cube_and_ne
 def test_the_expert_takes_over_from_a_policy_that_moves_on_and_then_leaves_its_path_and_hands_back(tmp_path, rig):
     record = _collect(tmp_path, rig, lambda embodiment: _ComesThenGoes(), timeout_sec=6.0)
 
-    roles = list(record[RECORDED_ACTIVE_POLICY].values())
+    roles = owners(record)
     assert roles.count(Dagger.Role.MANAGER) >= 2
     assert roles.count(Dagger.Role.BASE) >= 2
 
@@ -156,7 +156,7 @@ def test_round_0_of_the_headset_config_records_a_takeover_and_a_hand_back_of_a_p
 
     assert (headset.takeovers, headset.hand_backs) == (1, 1)
     [record] = LocalDataset(output / 'round_0' / 'records')
-    roles = list(record[RECORDED_ACTIVE_POLICY].values())
+    roles = owners(record)
     assert roles == [Dagger.Role.BASE, Dagger.Role.MANAGER, Dagger.Role.BASE]
     assert len(LocalDataset(output / 'round_0' / 'training_data')) == 1
 

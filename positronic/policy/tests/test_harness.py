@@ -46,6 +46,8 @@ from positronic.eval import (
 )
 from positronic.eval import keys as eval_keys
 from positronic.geom import Rotation, Transform3D
+from positronic.policy import control
+from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
@@ -2607,7 +2609,7 @@ def test_every_command_is_recorded_when_completions_reenter_at_one_simulated_ins
     assert len(episode[POSITION]) == 1
 
 
-def test_recorded_dagger_ownership_labels_commands_and_an_empty_handback(episode_harness, tmp_path):
+def test_the_design_example_labels_the_commands_of_a_dagger_record_with_an_empty_handback(episode_harness, tmp_path):
     h = episode_harness
 
     class Manager(Policy):
@@ -2623,15 +2625,20 @@ def test_recorded_dagger_ownership_labels_commands_and_an_empty_handback(episode
     answer = h.caller(Rollout(Task('move', 2.0), Dagger(base, Manager()), LocalDatasetWriter(tmp_path)))
     assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
     episode = LocalDataset(tmp_path)[0]
-    ownership = episode['policy.dagger.active_policy']
-    assert list(ownership.values()) == ['base', 'manager', 'base']
+    source = episode[f'policy.{control.CONTROL_SOURCE}']
+    assert list(source.values()) == ['base', 'manager', 'manager', 'base']
     assert list(episode[MOTOR].values()) == [1, 42, 43]
-    for (_, stamp), expected_owner in zip(episode[MOTOR], ['base', 'manager', 'manager'], strict=True):
-        assert ownership.time[stamp[(EMITTED_WALL,)]][0] == expected_owner
-    assert ownership.timestamps(EMITTED_WORLD)[-1] > episode[MOTOR].timestamps(EMITTED_WORLD)[-1]
+    assert source.timestamps(EMITTED_WORLD)[-1] > episode[MOTOR].timestamps(EMITTED_WORLD)[-1]
+    blocks = re.findall(r'```python\n(.*?)```', (Path(dagger_module.__file__).parent / 'DESIGN.md').read_text(), re.S)
+    (example,) = [block for block in blocks if 'control_steps(episode)' in block]
+    names = {'episode': episode, 'channel': MOTOR}
+    exec(example, names)
+    assert names['labels'] == ['base', 'manager', 'manager']
+    assert names['base_shadow'] == [2]
+    assert names['ends'] == {f'{policy_keys.POLICY_META}.{control.CONTROL_END}.base': PolicyEnd.COMPLETE}
 
 
-def test_rollout_records_only_the_selected_policy_outputs(episode_harness, tmp_path):
+def test_rollout_records_the_outputs_of_both_dagger_children_under_their_roles(episode_harness, tmp_path):
     class Manager(Policy):
         def run(self, runtime):
             yield
@@ -2645,9 +2652,26 @@ def test_rollout_records_only_the_selected_policy_outputs(episode_harness, tmp_p
     answer = h.caller(Rollout(Task('move', 2.0), Dagger(EndAfter(calls=5), Manager()), LocalDatasetWriter(tmp_path)))
     assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.GIVE_UP
     episode = LocalDataset(tmp_path)[0]
-    assert list(episode['policy.error'].values()) == [0.2]
-    assert list(episode['policy.dagger.active_policy'].values()) == ['base', 'manager', 'base']
+    assert list(episode['policy.manager.error'].values()) == [0.3, 0.2, 0.1]
+    assert list(episode[f'policy.{control.CONTROL_SOURCE}'].values()) == ['base', 'manager', 'base']
+    assert list(episode[f'policy.shadow.base.{MOTOR}'].values()) == [2]
     assert list(episode[MOTOR].values()) == [1, 42, 3]
+    assert episode.static[f'{policy_keys.POLICY_META}.{control.CONTROL_END}.manager'] == PolicyEnd.GIVE_UP
+
+
+def test_an_output_that_is_a_mapping_fails_the_step(episode_harness):
+    class Nested(Policy):
+        def run(self, runtime):
+            yield
+            yield Step({MOTOR: 1}, runtime.time_ns, outputs={'plan': {'x': 1}, 'error': 0.1})
+            return PolicyEnd.COMPLETE
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('move', 2.0), Nested(), h.dataset))
+    with pytest.raises(ValueError, match=r"\['plan'\]"):
+        _until_answered(h, answer)
+    assert h.commands.values == []
 
 
 def test_output_and_command_can_share_a_local_name(episode_harness, tmp_path):

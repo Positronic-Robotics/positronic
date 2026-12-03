@@ -16,9 +16,10 @@ On a real rig, these parts do not change:
   teleoperator takes over, and after each hand back.
 - `Dagger` ([`policy/dagger.py`](../policy/dagger.py)), the policy that runs the policy of the round as its base and
   the teleoperator as its manager. It gives the rig to the manager at each step in which the manager sends commands,
-  and names the owner in `dagger.active_policy` at each change. `SwitchHold` ([`hold.py`](hold.py)) runs the `Dagger`
+  and names the owner in `control.source` at each step. `SwitchHold` ([`hold.py`](hold.py)) runs the `Dagger`
   and holds the arms at each change ([The teleop device](#the-teleop-device)). The harness
-  ([`policy/harness.py`](../policy/harness.py)) records the outputs of each step, and the step number `harness.step`.
+  ([`policy/harness.py`](../policy/harness.py)) records the outputs of each step, and the step number `harness.step`
+  ([The record of a round](#the-record-of-a-round)).
 - The DAgger reader, `DaggerDataset` ([`reader.py`](reader.py)). It finds the samples of a step by
   `harness.step`. So a rig with a wall clock gives training episodes in the same form as a simulator.
 - `write_training_data` ([`training_data.py`](training_data.py)), `ModelCommands`, and the LeRobot ACT commands of
@@ -108,13 +109,14 @@ of the simulator on a receiver of its own. On a rig, a person is the teleoperato
 - **A lost headset.** A frame with no controller data within the silence limit of the service holds each arm, also
   while the policy drives. The policy gets the rig back only at Hand back.
 - **The step limit.** `Rig.step_limits` gives a `StepLimit` for each arm: the largest distance of a command from the
-  measured state of the arm, in joints, position, rotation and grip. At each change of `dagger.active_policy`, in both
+  measured state of the arm, in joints, position, rotation and grip. At each change of `control.source`, in both
   directions, `SwitchHold` keeps the commands that the rig got last while the newest commands of the new owner are over
   the step limit of an arm. The newest commands of an owner include those of its steps before the switch. After a
   switch, the command and the grip channel of each arm stay unchecked until a command of the new owner on them is
   within the limit. So the first pose command after a grip command gets a check too. While the new owner has no command
-  on an unchecked channel, the hold stays on. During the hold, `dagger.active_policy` names the new owner, and the log names the cause. The record has `policy.dagger.hold` true
-  during the hold, and the DAgger reader puts no held step in a training episode. A simulated rig has no step limit.
+  on an unchecked channel, the hold stays on. During the hold, the source of each step is `none`, and a `hold` event
+  names the new owner and the cause. The DAgger reader puts no held step in a training episode. A simulated rig has no
+  step limit.
 - **Round 0.** `RoundZeroPolicy` sends no command, so at Hand back in round 0 the arms stay where the person left them.
   With a step limit, the rig holds the last commands of the person.
   The person can take over again. The person takes over after each episode starts. A scripted expert takes over when
@@ -281,9 +283,35 @@ In simulation, the scripted expert states the license that the config of the rig
 `lift_cube_expert`, or `license` of `banana_in_bowl_expert`.
 
 `run` takes `training_licenses`, the licenses that allow training. The DAgger reader drops each record in which a
-source that drove, as `policy.dagger.active_policy` names it, has a license that is not in that set, a missing license, or no
-metadata entry ([`license.py`](license.py)). `run` stops with an error before the first episode when
+source that drove, as `policy.control.source` names it, has a license that is not in that set, a missing license, or
+no metadata entry ([`license.py`](license.py)). The source `none` of a hold is not a source. `run` stops with an error before the first episode when
 `training_licenses` does not have the license of the round 0 policy, of the model or of the teleoperator.
+
+## The record of a round
+
+Each step of a record has these outputs of the `Dagger` and of `SwitchHold`, under `policy.`:
+
+- `control.source`: the role that the `Dagger` picked at the step, `base` or `manager`. The command samples of the
+  step are the commands of that role. While `SwitchHold` holds, the source is `none`: the rig gets the commands that it
+  got last.
+- `control.event`: a JSON list with one `hold` event, on a step where a hold starts or where the owner changes during
+  a hold. The event names the role whose commands the rig does not get, and the cause. Other steps have no sample.
+- `shadow.<role>.<channel><suffix>`: the commands of a role that gave commands at the step and did not drive. During a
+  hold, the owner has a shadow too.
+- `base.<name>` and `manager.<name>`: the outputs of each role.
+
+The static item `inference.policy.control.end.<role>` holds the `PolicyEnd` of the role that ended the episode.
+
+`control_steps` ([`policy/control.py`](../policy/control.py)) reads the source and the events of each step by its
+`harness.step`. The DAgger reader puts each run of `manager` steps in a training episode. For a `record` of a round:
+
+```python
+from positronic.policy.control import control_steps
+
+steps = control_steps(record)
+manager_steps = [k for k, source in enumerate(steps.source) if source == 'manager']
+holds = [(k, event.role, event.cause) for k, events in enumerate(steps.events) for event in events]
+```
 
 ## A rehearsal in simulation
 
