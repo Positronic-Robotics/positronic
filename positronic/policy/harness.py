@@ -26,7 +26,7 @@ from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition
 from positronic.drivers.roboarm.ik import ee_frames
-from positronic.drivers.roboarm.keys import EE_FRAMES
+from positronic.drivers.roboarm.keys import EE_FRAMES, WORKSPACE_BOUNDS
 from positronic.drivers.roboarm.models import EEFrame
 from positronic.eval import Embodiment, InferenceCharge, Task, only_keep_written_signals
 from positronic.eval import keys as eval_keys
@@ -739,6 +739,7 @@ class Harness(pimm.ControlSystem):
         Conversion errors propagate.
         Put each signal's read and conversion durations into ``step_ms``.
         Record the latest instruction for this episode when a returned observation uses it for the first time.
+        Add the workspace box of each arm that holds one, keyed by its joint signal. It is not a recorded signal.
         """
         if (instruction := pimm.value_updated(self.instruction)) is not None:
             self._instruction = instruction
@@ -763,6 +764,8 @@ class Harness(pimm.ControlSystem):
             inputs[keys.TASK] = self._instruction
             self._record_instruction(self._instruction)
         inputs[keys.DESCRIPTOR] = self._embodiment.descriptor
+        if (bounds := self._arm_statics().get(WORKSPACE_BOUNDS)) is not None:
+            inputs[WORKSPACE_BOUNDS] = bounds
         return frozen_view(inputs)
 
     def _step(
