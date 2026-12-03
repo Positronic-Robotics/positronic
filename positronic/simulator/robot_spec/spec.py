@@ -305,11 +305,6 @@ def place(*parts: str | int) -> str:
     return text or 'spec'
 
 
-def problems(spec: DataSpec) -> list[str]:
-    """Each rule of a robot spec that ``spec`` breaks, with its place in the spec."""
-    return [*_command_problems(spec), *_engine_problems(spec), *_camera_problems(spec), *_rotation_problems(spec)]
-
-
 T = TypeVar('T', bound=str | tuple[float, ...])  # the value of a per-engine type for one engine
 
 
@@ -365,26 +360,35 @@ def _command_problems(spec: DataSpec) -> Iterator[str]:
             yield f'commands: no {arm.command}; each arm needs one'
 
 
+class _FieldKind(StrEnum):
+    """What a field that takes one value for each engine holds, as the noun of its problems."""
+
+    DESCRIPTOR = 'descriptor'
+    NAME = 'name'
+    POSITION = 'position'
+    ROTATION = 'rotation'
+
+
+def _per_engine_fields(spec: DataSpec) -> Iterator[tuple[str, _FieldKind, Any]]:
+    """The place, the kind and the value of each field that takes one value for each engine."""
+    yield 'descriptor', _FieldKind.DESCRIPTOR, spec.descriptor
+    for name, arm in spec.arms.items():
+        yield place('arms', name, 'site'), _FieldKind.NAME, arm.site
+        if arm.control_frame is not None:
+            yield place('arms', name, 'control_frame', 'pos'), _FieldKind.POSITION, arm.control_frame.pos
+            yield place('arms', name, 'control_frame', 'rot_wxyz'), _FieldKind.ROTATION, arm.control_frame.rot_wxyz
+    for name, camera in spec.cameras.items():
+        yield place('cameras', name, 'parent'), _FieldKind.NAME, camera.parent
+        yield place('cameras', name, 'pos'), _FieldKind.POSITION, camera.pos
+        yield place('cameras', name, 'rot_wxyz'), _FieldKind.ROTATION, camera.rot_wxyz
+
+
 def _engine_problems(spec: DataSpec) -> Iterator[str]:
     engines = tuple(spec.models)
-    for where, noun, values in _per_engine_fields(spec):
+    for where, kind, values in _per_engine_fields(spec):
         if isinstance(values, dict):
-            yield from (f'{where}: no {noun} for {e}, which models has' for e in engines if e not in values)
-            yield from (f'{where}: a {noun} for {e}, which models does not have' for e in values if e not in engines)
-
-
-def _per_engine_fields(spec: DataSpec) -> Iterator[tuple[str, str, Any]]:
-    """The place, the noun and the value of each field that takes one value for each engine."""
-    yield 'descriptor', 'descriptor', spec.descriptor
-    for name, arm in spec.arms.items():
-        yield place('arms', name, 'site'), 'name', arm.site
-        if arm.control_frame is not None:
-            yield place('arms', name, 'control_frame', 'pos'), 'position', arm.control_frame.pos
-            yield place('arms', name, 'control_frame', 'rot_wxyz'), 'rotation', arm.control_frame.rot_wxyz
-    for name, camera in spec.cameras.items():
-        yield place('cameras', name, 'parent'), 'name', camera.parent
-        yield place('cameras', name, 'pos'), 'position', camera.pos
-        yield place('cameras', name, 'rot_wxyz'), 'rotation', camera.rot_wxyz
+            yield from (f'{where}: no {kind} for {e}, which models has' for e in engines if e not in values)
+            yield from (f'{where}: a {kind} for {e}, which models does not have' for e in values if e not in engines)
 
 
 def _camera_problems(spec: DataSpec) -> Iterator[str]:
@@ -415,11 +419,16 @@ def quaternion_problems(rotations: Iterable[tuple[str, Quaternion]]) -> Iterator
 
 def _rotation_problems(spec: DataSpec) -> Iterator[str]:
     rotations = []
-    for where, noun, value in _per_engine_fields(spec):
-        if noun == 'rotation':
+    for where, kind, value in _per_engine_fields(spec):
+        if kind is _FieldKind.ROTATION:
             values = value.items() if isinstance(value, dict) else [('', value)]
             rotations += [(f'{where}.{engine}' if engine else where, rotation) for engine, rotation in values]
     yield from quaternion_problems(rotations)
+
+
+def problems(spec: DataSpec) -> list[str]:
+    """Each rule of a robot spec that ``spec`` breaks, with its place in the spec."""
+    return [*_command_problems(spec), *_engine_problems(spec), *_camera_problems(spec), *_rotation_problems(spec)]
 
 
 P = TypeVar('P', bound=Part)
