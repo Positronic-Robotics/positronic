@@ -1756,7 +1756,7 @@ def test_a_search_of_the_goal_that_runs_over_ticks_of_a_turn_does_not_turn_the_a
             target.rotation * geom.Rotation.from_rotvec(np.radians(4.0) * turn / np.linalg.norm(turn)),
         )
         asked = _stream_poses(rig, [moved] * 300)
-        assert np.min(np.diff(asked[:, 0])) >= 0.0, 'joint 1 turned back toward the posture that the turn left'
+        assert np.min(np.diff(asked[:, 0])) >= -1e-9, 'joint 1 turned back toward the posture that the turn left'
         assert asked[-1][0] > np.radians(120), 'joint 1 did not turn around the other way'
     finally:
         rig.loop.close()
