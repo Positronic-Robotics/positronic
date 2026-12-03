@@ -34,12 +34,16 @@ from positronic.drivers.roboarm.models import (
     ROBOLAB_EE_FRAME,
     ROBOLAB_EEF_LINK,
     ROBOTIQ_2F85_PADS,
+    TROSSEN_JOINT_NAMES,
+    TROSSEN_MJCF_PATH,
+    TROSSEN_WRIST_LINK,
     YAM_GRASP_SITE_FRAME,
     YAM_JOINT_NAMES,
     YAM_WRIST_LINK,
     EEFrame,
     bundled_franka_model,
     bundled_panda_model,
+    bundled_trossen_model,
     bundled_yam_model,
     ee_frames_entry,
 )
@@ -248,7 +252,9 @@ def test_frame_transform_reproduces_robolab_eef_across_configs():
 
 
 @pytest.mark.parametrize(
-    'model', [bundled_franka_model(), bundled_panda_model(), bundled_yam_model()], ids=['franka', 'panda', 'yam']
+    'model',
+    [bundled_franka_model(), bundled_panda_model(), bundled_yam_model(), bundled_trossen_model()],
+    ids=['franka', 'panda', 'yam', 'trossen'],
 )
 def test_bundled_model_has_the_site_its_embodiment_reports_at(model):
     frame_transform(model[roboarm_keys.URDF], GRIPPER_SITE, GRIPPER_SITE)
@@ -399,6 +405,75 @@ def test_the_bundled_yam_urdf_has_the_joint_range_of_the_yam_mjcf():
 
 def test_the_bundled_yam_model_carries_every_mesh_its_urdf_names():
     model = bundled_yam_model()
+
+    named = {mesh.get('filename') for mesh in ET.fromstring(model[roboarm_keys.URDF]).iter('mesh')}
+
+    assert named == set(model[roboarm_keys.MESHES]) and all(model[roboarm_keys.MESHES].values())
+
+
+# Joint configs inside the Trossen's joint range: rest, the start pose of its driver, and two that bend every joint.
+TROSSEN_CONFIGS = [
+    np.zeros(6),
+    np.array([0.0, 1.571, 1.178, 0.0, 0.0, 0.0]),
+    np.array([0.7, 0.4, 2.0, -1.2, 0.9, 2.5]),
+    np.array([-2.5, 2.9, 0.3, 1.4, -1.3, -1.8]),
+]
+# rules-allow: hardcoded-keys — the finger joints and bodies of the Trossen MJCF are this test's input, not shared names
+TROSSEN_FINGER_JOINTS, TROSSEN_FINGERS = (
+    ('left_carriage_joint', 'right_carriage_joint'),
+    ('carriage_left', 'carriage_right'),
+)
+# rules-allow: hardcoded-keys — the fingertip pad geoms of the Trossen MJCF are this test's input, not shared names
+TROSSEN_PADS = ('left_pad', 'right_pad')
+
+
+def _posed(model, joint_names, q):
+    """``mj.MjData`` of ``model`` with the joints ``joint_names`` at ``q`` and the rest at zero."""
+    data = mj.MjData(model)  # pyright: ignore[reportAttributeAccessIssue]
+    data.qpos[[model.joint(name).qposadr.item() for name in joint_names]] = q
+    mj.mj_kinematics(model, data)  # pyright: ignore[reportAttributeAccessIssue]
+    return data
+
+
+@pytest.mark.parametrize('q', TROSSEN_CONFIGS)
+def test_the_bundled_trossen_urdf_puts_every_link_and_gripper_where_the_trossen_mjcf_does(q):
+    urdf = _prepare_spec(bundled_trossen_model()[roboarm_keys.URDF], GRIPPER_SITE).compile()
+    mjcf = mj.MjModel.from_xml_path(package_assets_path(TROSSEN_MJCF_PATH))
+    joints, links = (
+        (*TROSSEN_JOINT_NAMES, *TROSSEN_FINGER_JOINTS),
+        (*(f'link_{i}' for i in range(1, 7)), *TROSSEN_FINGERS),
+    )
+    for opening in (0.0, 0.044):
+        in_urdf, in_mjcf = (_posed(model, joints, [*q, opening, opening]) for model in (urdf, mjcf))
+        for link in links:
+            np.testing.assert_allclose(in_urdf.body(link).xpos, in_mjcf.body(link).xpos, atol=1e-6)
+            np.testing.assert_allclose(in_urdf.body(link).xmat, in_mjcf.body(link).xmat, atol=1e-6)
+        np.testing.assert_allclose(in_urdf.site(GRIPPER_SITE).xpos, in_mjcf.site(GRIPPER_SITE).xpos, atol=1e-6)
+        np.testing.assert_allclose(in_urdf.site(GRIPPER_SITE).xmat, in_mjcf.site(GRIPPER_SITE).xmat, atol=1e-6)
+
+
+@pytest.mark.parametrize('q', TROSSEN_CONFIGS)
+def test_the_trossen_gripper_is_where_the_closed_fingertip_pads_meet_with_z_along_the_approach(q):
+    mjcf = mj.MjModel.from_xml_path(package_assets_path(TROSSEN_MJCF_PATH))
+    data = _posed(mjcf, (*TROSSEN_JOINT_NAMES, *TROSSEN_FINGER_JOINTS), [*q, 0.0, 0.0])
+    left, right = (data.geom(pad).xpos for pad in TROSSEN_PADS)
+    gripper, wrist = data.site(GRIPPER_SITE).xmat.reshape(3, 3), data.body(TROSSEN_WRIST_LINK).xmat.reshape(3, 3)
+
+    np.testing.assert_allclose(data.site(GRIPPER_SITE).xpos, (left + right) / 2, atol=1e-9)
+    np.testing.assert_allclose(gripper[:, 2], wrist[:, 0], atol=1e-6)
+    np.testing.assert_allclose(gripper[:, 1], (left - right) / np.linalg.norm(left - right), atol=1e-6)
+
+
+def test_the_bundled_trossen_urdf_has_the_joint_range_of_the_trossen_mjcf():
+    urdf = _prepare_spec(bundled_trossen_model()[roboarm_keys.URDF]).compile()
+    mjcf = mj.MjModel.from_xml_path(package_assets_path(TROSSEN_MJCF_PATH))
+
+    for name in TROSSEN_JOINT_NAMES:
+        np.testing.assert_allclose(urdf.joint(name).range, mjcf.joint(name).range, atol=1e-5)
+
+
+def test_the_bundled_trossen_model_carries_every_mesh_its_urdf_names():
+    model = bundled_trossen_model()
 
     named = {mesh.get('filename') for mesh in ET.fromstring(model[roboarm_keys.URDF]).iter('mesh')}
 

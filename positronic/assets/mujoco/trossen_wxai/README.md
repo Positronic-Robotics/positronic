@@ -6,19 +6,26 @@ Robot description (MJCF) of the Trossen WidowX AI arm, from
 [`8d9389b`](https://github.com/TrossenRobotics/trossen_arm_mujoco/commit/8d9389b46ba02bdbf6d5e086e09d20717ccfed68)),
 BSD 3-Clause, see [LICENSE](./LICENSE).
 
-`meshdir` names `assets`, the directory beside this file that holds the meshes.
-
-`ee_site` is the frame the arm controller reports its Cartesian position in: the site sits 0.156 m along
-the flange's x axis, which is the `t_flange_tool` offset the `trossen_arm` SDK carries for the standard
-`wxai_v0` end effector. Forward kinematics on this model and the pose the controller reports agree to
-0.13 mm and 0.01 degrees, measured on firmware 1.11.1.
-
 `wxai_follower.urdf` is the same arm as URDF, from
 [trossen_arm_description](https://github.com/TrossenRobotics/trossen_arm_description)
-(`urdf/generated/wxai/wxai_follower.urdf`), BSD 3-Clause, with `meshes/trossen_black.png` beside the STLs
-it already shares with the MJCF. The driver solves against the MJCF and the codecs against the URDF, so
-`ee_gripper_link` of the URDF and `ee_site` of the MJCF must name one place:
-`test_the_trossen_urdf_and_its_mjcf_put_the_control_frame_in_the_same_place` measures that they do.
+(`urdf/generated/wxai/wxai_follower.urdf`), BSD 3-Clause. `assets` holds the meshes of both models and
+`trossen_black.png`.
 
-The URDF names its meshes the way its own ROS package does; the driver shortens each to the file beside
-this README before it publishes the model.
+Changes from the source:
+
+- Each mesh `filename` of the URDF is the file name only. The source names it by its ROS package path.
+- `wxai_follower.xml` has no `ee_site`. That site is the tool frame of the `trossen_arm` SDK for the
+  `wxai_v0` end effector, at the tips of the fingers, 0.156 m along x of `link_6`. The URDF names the same
+  point `ee_gripper_link`.
+- `wxai_follower.xml` has the site `gripper` in the body `link_6`, and names the fingertip pads
+  `left_pad` and `right_pad`.
+
+## The `gripper` site
+
+`gripper` is the middle of the two fingertip pads of the MJCF when the fingers are closed: 0.1487 m along x
+of `link_6` and 1.05 mm along -z of `link_6`. That is 7.4 mm short of `ee_gripper_link` along the approach
+axis. The z axis of `gripper` is the approach axis, x of `link_6`. Its y axis is the axis along which the
+fingers close. `models.bundled_trossen_model()` adds the link `gripper` to the URDF at the same pose.
+`test_ik.py` pins the site to the pads and the URDF to the MJCF.
+
+No arm measured this point. It comes from the pad geometry of the MJCF only.

@@ -302,6 +302,32 @@ def bundled_yam_model() -> dict:
     }
 
 
+TROSSEN_JOINT_NAMES = ('joint_0', 'joint_1', 'joint_2', 'joint_3', 'joint_4', 'joint_5')
+TROSSEN_WRIST_LINK = 'link_6'
+# The vendored Trossen WidowX AI MJCF, relative to the package: the model the driver solves FK and IK on, at
+# ``GRIPPER_SITE``.
+TROSSEN_MJCF_PATH = 'assets/mujoco/trossen_wxai/wxai_follower.xml'
+# ``GRIPPER_SITE`` in ``TROSSEN_WRIST_LINK``: the middle of the two fingertip pads of the MJCF when the fingers are
+# closed. The approach axis is x of ``TROSSEN_WRIST_LINK``, and the fingers close along its y axis.
+_GRIPPER_TROSSEN_XYZ, _GRIPPER_TROSSEN_RPY = '0.1487 0 -0.00105', '0 1.5707963268 0'
+
+
+@lru_cache(maxsize=1)
+def bundled_trossen_model() -> dict:
+    """Trossen WidowX AI model metadata: its URDF and meshes, and its joint names."""
+    urdf_path = Path(__file__).resolve().parents[2] / 'assets' / 'mujoco' / 'trossen_wxai' / 'wxai_follower.urdf'
+    root = ET.fromstring(urdf_path.read_text())
+    mesh_dir = urdf_path.parent / 'assets'
+    mesh_files = {mesh.attrib['filename'] for mesh in root.iter('mesh')}
+    attach_frame(root, GRIPPER_SITE, TROSSEN_WRIST_LINK, _GRIPPER_TROSSEN_XYZ, _GRIPPER_TROSSEN_RPY)
+    return {
+        roboarm_keys.ROBOT: 'trossen_wxai',
+        roboarm_keys.URDF: ET.tostring(root, encoding='unicode'),
+        roboarm_keys.MESHES: {name: (mesh_dir / name).read_bytes() for name in sorted(mesh_files)},
+        roboarm_keys.JOINT_NAMES: list(TROSSEN_JOINT_NAMES),
+    }
+
+
 @lru_cache(maxsize=1)
 def bundled_panda_model() -> dict:
     """The bundled simulated Franka panda (arm + hand) for the 3D viewer and offline IK: the panda

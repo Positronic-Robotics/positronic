@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <robot name="wxai">
   <material name="trossen_black">
-    <texture filename="package://trossen_arm_description/meshes/trossen_black.png"/>
+    <texture filename="trossen_black.png"/>
   </material>
   <link name="base_link">
     <inertial>
@@ -12,14 +12,14 @@
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/base_link.stl"/>
+        <mesh filename="base_link.stl"/>
       </geometry>
       <material name="trossen_black"/>
     </visual>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/base_link.stl"/>
+        <mesh filename="base_link.stl"/>
       </geometry>
     </collision>
   </link>
@@ -32,14 +32,14 @@
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/link_1.stl"/>
+        <mesh filename="link_1.stl"/>
       </geometry>
       <material name="trossen_black"/>
     </visual>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/link_1.stl"/>
+        <mesh filename="link_1.stl"/>
       </geometry>
     </collision>
   </link>
@@ -59,14 +59,14 @@
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/link_2.stl"/>
+        <mesh filename="link_2.stl"/>
       </geometry>
       <material name="trossen_black"/>
     </visual>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/link_2.stl"/>
+        <mesh filename="link_2.stl"/>
       </geometry>
     </collision>
   </link>
@@ -86,14 +86,14 @@
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/link_3.stl"/>
+        <mesh filename="link_3.stl"/>
       </geometry>
       <material name="trossen_black"/>
     </visual>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/link_3.stl"/>
+        <mesh filename="link_3.stl"/>
       </geometry>
     </collision>
   </link>
@@ -113,14 +113,14 @@
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/link_4.stl"/>
+        <mesh filename="link_4.stl"/>
       </geometry>
       <material name="trossen_black"/>
     </visual>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/link_4.stl"/>
+        <mesh filename="link_4.stl"/>
       </geometry>
     </collision>
   </link>
@@ -140,14 +140,14 @@
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/link_5.stl"/>
+        <mesh filename="link_5.stl"/>
       </geometry>
       <material name="trossen_black"/>
     </visual>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/link_5.stl"/>
+        <mesh filename="link_5.stl"/>
       </geometry>
     </collision>
   </link>
@@ -167,14 +167,14 @@
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/link_6.stl"/>
+        <mesh filename="link_6.stl"/>
       </geometry>
       <material name="trossen_black"/>
     </visual>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/link_6.stl"/>
+        <mesh filename="link_6.stl"/>
       </geometry>
     </collision>
   </link>
@@ -194,14 +194,14 @@
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/carriage_right.stl"/>
+        <mesh filename="carriage_right.stl"/>
       </geometry>
       <material name="trossen_black"/>
     </visual>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/carriage_right.stl"/>
+        <mesh filename="carriage_right.stl"/>
       </geometry>
     </collision>
   </link>
@@ -222,14 +222,14 @@
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/carriage_left.stl"/>
+        <mesh filename="carriage_left.stl"/>
       </geometry>
       <material name="trossen_black"/>
     </visual>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/carriage_left.stl"/>
+        <mesh filename="carriage_left.stl"/>
       </geometry>
     </collision>
   </link>
@@ -249,14 +249,14 @@
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/camera_mount_d405.stl"/>
+        <mesh filename="camera_mount_d405.stl"/>
       </geometry>
       <material name="trossen_black"/>
     </visual>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/camera_mount_d405.stl"/>
+        <mesh filename="camera_mount_d405.stl"/>
       </geometry>
     </collision>
   </link>
@@ -280,7 +280,7 @@
     <visual>
       <origin rpy="1.5707963267948966 0 1.5707963267948966" xyz="0.0038 -0.009 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/peripherals/d405.stl" scale="0.001 0.001 0.001"/>
+        <mesh filename="d405.stl" scale="0.001 0.001 0.001"/>
       </geometry>
       <material name="aluminum">
         <color rgba="0.5 0.5 0.5 1"/>
@@ -355,14 +355,14 @@
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/gripper_left.stl"/>
+        <mesh filename="gripper_left.stl"/>
       </geometry>
       <material name="trossen_black"/>
     </visual>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/gripper_left.stl"/>
+        <mesh filename="gripper_left.stl"/>
       </geometry>
     </collision>
   </link>
@@ -380,14 +380,14 @@
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/gripper_right.stl"/>
+        <mesh filename="gripper_right.stl"/>
       </geometry>
       <material name="trossen_black"/>
     </visual>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-        <mesh filename="package://trossen_arm_description/meshes/wxai/gripper_right.stl"/>
+        <mesh filename="gripper_right.stl"/>
       </geometry>
     </collision>
   </link>
