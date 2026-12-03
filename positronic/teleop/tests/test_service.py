@@ -2116,12 +2116,16 @@ _CORE_JS_STAND_INS = """
 """
 
 
-# A fake browser for ``startXRApp`` of ``core.js``: a fake XR session (``session``) with a fake reference space
-# (``refSpace``), a fake WebSocket that keeps each message in ``sent``, and the button of the page as
-# ``globalThis.xrButton``
-_FAKE_XR = (
-    _CORE_JS_STAND_INS
-    + """
+def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | None]:
+    """The press counts that the headset page sends for a right controller in each of ``frames``, or ``None`` for a
+    frame that sends no controller. Each frame gives the state of each button, and ``'pose'``, ``'no_grip_pose'`` (the
+    controller has no pose) or ``'no_viewer_pose'`` (the headset has no pose, so the page draws no frame).
+
+    The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
+    page hooks are those of the headset page."""
+    script = (
+        _CORE_JS_STAND_INS
+        + """
     const sent = [];
     globalThis.WebSocket = class {
       static OPEN = 1;
@@ -2149,30 +2153,16 @@ _FAKE_XR = (
       },
     };
     let nextFrame = null;
-    const refSpace = { listeners: {}, addEventListener(type, listener) { this.listeners[type] = listener; } };
     const session = {
       inputSources: [],
       renderState: { baseLayer: { getViewport: () => ({ x: 0, y: 0, width: 1, height: 1 }) } },
       addEventListener() {},
-      requestReferenceSpace: async () => refSpace,
+      requestReferenceSpace: async () => ({}),
       requestAnimationFrame: callback => { nextFrame = callback; },
     };
     const xr = { isSessionSupported: async () => true, requestSession: async () => session };
     Object.defineProperty(globalThis, 'navigator', { value: { xr }, configurable: true });
-"""
-)
 
-
-def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | None]:
-    """The press counts that the headset page sends for a right controller in each of ``frames``, or ``None`` for a
-    frame that sends no controller. Each frame gives the state of each button, and ``'pose'``, ``'no_grip_pose'`` (the
-    controller has no pose) or ``'no_viewer_pose'`` (the headset has no pose, so the page draws no frame).
-
-    The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
-    page hooks are those of the headset page."""
-    script = (
-        _FAKE_XR
-        + """
     const { controllerSample, startXRApp } = await import(coreUrl);
     const { PressCounter, controllerInFrame, countPresses } = await import(new URL('press-count.js', coreUrl));
     const counters = { left: new PressCounter(), right: new PressCounter() };
@@ -2312,31 +2302,6 @@ def test_a_paired_headset_page_keeps_its_key_when_another_page_stores_a_key():
     assert _keys_of_the_headset_page([_PageEvent.STORE]) == {'ws': ['old'], 'input': 'old', 'stored': 'new'}
 
 
-def _new_origins_at_start_and_reset() -> list[int]:
-    """The number of calls of the ``onNewOrigin`` hook of ``startXRApp`` when the XR session starts, and after its
-    reference space resets."""
-    script = (
-        _FAKE_XR
-        + """
-    const { startXRApp } = await import(coreUrl);
-    let origins = 0;
-    startXRApp({ onNewOrigin: () => { origins += 1; } });
-    await globalThis.xrButton.onRequestSession();
-    await new Promise(resolve => setTimeout(resolve));
-    const read = [origins];
-    refSpace.listeners.reset();
-    read.push(origins);
-    console.log(JSON.stringify(read));
-    """
-    )
-    return _run_page_module('core.js', script, [])
-
-
-@needs_node
-def test_the_headset_page_gets_a_new_origin_at_the_start_of_the_session_and_at_a_reset_of_the_reference_space():
-    assert _new_origins_at_start_and_reset() == [1, 2]
-
-
 def _video_streams_at_each_close() -> list[str | None]:
     """The stream that the video element of the headset page holds when the page closes each of its video connections.
     The page gets the track of its first connection and then connects again, as it does when the video is lost."""
@@ -2373,7 +2338,8 @@ def test_the_headset_page_takes_the_stream_off_its_video_before_it_closes_the_co
 def _panel_after_each(steps: list[dict]) -> list[dict]:
     """The place and the size of the video panel of the headset page after each of ``steps``. A step is ``{'head':
     <viewer pose>}`` for a frame, ``{'recenter': True}`` for a recenter, or ``{'video': [width, height]}`` for a video
-    of a new size."""
+    of a new size. A step can also carry ``{'origin': <name>}``, the reference space of its frame, before the head, and
+    ``{'reset': <name>}``, a reset of that space before the frame."""
     script = """
     const { WebXRVideoPlayer } = await import(process.argv[1]);
     // The player logs its steps; the output is only the panels
@@ -2425,7 +2391,13 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
 
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
+    const spaces = {};
+    const space = name => (spaces[name] ??= {
+      listeners: {}, addEventListener(type, listener) { this.listeners[type] = listener; },
+    });
     const panels = JSON.parse(input).map(step => {
+      if (step.reset) space(step.reset).listeners.reset();
+      if (step.origin) player.followOrigin(space(step.origin));
       if (step.head) player.update(step.head);
       if (step.recenter) player.recenter();
       if (step.video) {
@@ -2468,6 +2440,19 @@ def _in_front(position: tuple[float, float, float], yaw: float) -> dict:
 
 def _place(panel: dict) -> dict:
     return {'position': panel['position'], 'orientation': panel['orientation']}
+
+
+@needs_node
+def test_the_headset_panel_moves_in_front_of_the_head_at_a_new_reference_space_and_at_a_reset_of_the_space():
+    first, second, third = (0, 1.6, 0), (0.5, 1.5, 0.3), (-0.4, 1.7, 1.0)
+    steps = [
+        {'origin': 'a', 'head': _head(first)},
+        {'origin': 'a', 'head': _head(second, yaw=60)},
+        {'reset': 'a', 'origin': 'a', 'head': _head(second, yaw=60)},
+        {'origin': 'b', 'head': _head(third, yaw=-45)},
+    ]
+    places = [_place(panel) for panel in _panel_after_each(steps)]
+    assert places == [_in_front(first, 0), _in_front(first, 0), _in_front(second, 60), _in_front(third, -45)]
 
 
 @needs_node
