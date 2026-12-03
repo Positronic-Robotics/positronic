@@ -9,14 +9,11 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 from contextlib import AbstractContextManager
 from functools import partial
 from pathlib import Path
 
-from positronic.drivers.roboarm.models import bundled_franka_model
 from positronic.simulator.env_server.launcher import ensure_pinned_checkout, serve_subprocess, setup_lock, terminate
-from positronic.simulator.env_server.protocol import encode
 from positronic.simulator.env_server.server import DEFAULT_JOIN_DEADLINE
 from positronic.simulator.robolab import keys
 from positronic.simulator.robolab.task_catalog import METADATA as TASK_LIB_METADATA
@@ -102,15 +99,9 @@ def _spawn(
         '--headless',
     ]
     # Isaac Sim prompts for its EULA on stdin at first launch; the server is headless, so accept it here.
-    env = {**os.environ, 'PYTHONPATH': str(_ENV_SERVER_DIR), 'OMNI_KIT_ACCEPT_EULA': 'Y'}
-    if robot == keys.DROID:
-        # env.py cannot build the DROID model, so it reads this encoded copy and sends it as ``robot_meta``.
-        # One temp file per spawn, off the shared cache, where a concurrent rewrite could tear a reader.
-        fd, meta_path = tempfile.mkstemp(prefix='robolab_robot_meta_', suffix='.bin')
-        with os.fdopen(fd, 'wb') as meta_file:
-            meta_file.write(encode(bundled_franka_model()))
-        env['ROBOLAB_ROBOT_META'] = meta_path
-    return subprocess.Popen(command, env=env)
+    return subprocess.Popen(
+        command, env={**os.environ, 'PYTHONPATH': str(_ENV_SERVER_DIR), 'OMNI_KIT_ACCEPT_EULA': 'Y'}
+    )
 
 
 def serve_robolab(
