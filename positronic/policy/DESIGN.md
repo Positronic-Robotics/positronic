@@ -410,6 +410,20 @@ An output whose value is a mapping fails the step.
 Codecs decode commands, including empty ones, while
 preserving outputs and the requested wake-up time.
 
+### Selectors
+
+A selector runs named sources on each observation, and a pick rule names the source that drives.
+`Selector(*sources, pick=...)` in [selector.py](selector.py) is the loop. Each `Source(name, role, policy)` has a role:
+
+- The loop calls each `helper` before each `driver`. The end of a helper ends the run at once.
+- The loop does not call a `driver` after its end. Its end ends the run at the first step where no helper drives.
+
+`pick` gets the step of each source that has not ended, by name. It returns the name of the source that drives,
+and the rig gets the commands of that source. A rule cannot change the order or the ends.
+To make a selector, write a pick rule: [examples/confidence_gate.py](examples/confidence_gate.py).
+
+`Dagger(base, manager)` is a selector of a `base` driver and a `manager` helper.
+Its rule is "the manager drives when it sends commands".
 `--policy=.dagger` runs the configured `base` and `manager` policies on the same observations.
 The defaults are a remote model and the local teleop service. Use `--policy.base.address.host`
 to select a model host and `--policy.manager` to select a different manager.
@@ -424,16 +438,15 @@ or also finishes on that tick. A base that finishes during an intervention ends 
 
 The selector records these outputs on each step. `positronic.policy.control` holds their names.
 
-- `policy.control.source` names the role that the selector picked at this step, `base` or `manager`.
-  The command samples at this step are that role's commands. It is none when a layer gave the rig
-  other commands. A step with a source and no command sample means that the role sent nothing.
-- `policy.base.<name>` and `policy.manager.<name>` hold the outputs of each child, on each step where
-  the child gives the output.
-- `policy.shadow.<role>.<channel><suffix>` holds the commands of a role that gave commands at this step
+- `policy.control.source` names the source that the selector picked at this step, such as `base` or `manager`.
+  The command samples at this step are that source's commands. It is none when a layer gave the rig
+  other commands. A step with a source and no command sample means that the source sent nothing.
+- `policy.<source>.<name>` holds the outputs of each source, on each step where the source gives the output.
+- `policy.shadow.<source>.<channel><suffix>` holds the commands of a source that gave commands at this step
   and did not drive. `Serializers.command` makes them plain values with the suffixes of the rig's command signals.
 
-The static item `inference.policy.control.end.<role>` holds the `PolicyEnd` of the role that ended the rollout.
-Each child's session metadata is recorded under `inference.policy.base` or `inference.policy.manager`.
+The static item `inference.policy.control.end.<source>` holds the `PolicyEnd` of the source that ended the rollout.
+The session metadata of each source is recorded under `inference.policy.<source>`.
 To label a command, read the `policy.control.source` sample at or before its emission time.
 Use the emitted wall time to separate the steps at one simulated instant.
 For an `episode` of a dataset and a command `channel`:
