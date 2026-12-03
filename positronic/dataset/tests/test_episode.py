@@ -29,10 +29,6 @@ from positronic.dataset.video import DEFAULT_VIDEO_ENCODER, FrameSize, LibavEnco
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.utils.tests.test_git import WHEEL_COMMIT, git_repo, install_as, vcs_wheel
 
-# A value of each kind of signal that the episode writer chooses: a scalar, a video frame and a 16-bit image.
-_VALUES = [42, np.zeros((32, 32, 3), dtype=np.uint8), np.zeros((32, 32), dtype=np.uint16)]
-_VALUE_IDS = ['scalar', 'image', 'image16']
-
 
 def test_episode_writer_and_reader_basic(tmp_path):
     ep_dir = tmp_path / 'ep1'
@@ -886,6 +882,11 @@ def test_group_first_transform_takes_precedence(tmp_path):
     result = Group(Derive(existing=FromValue('overwritten'), missing=FromValue('filled')), Identity())(ep)
     assert result['existing'] == 'overwritten'
     assert result['missing'] == 'filled'
+
+
+# A value of each kind of signal that the episode writer chooses: a scalar, a video frame and a 16-bit image.
+_VALUES = [42, np.zeros((32, 32, 3), dtype=np.uint8), np.zeros((32, 32), dtype=np.uint16)]
+_VALUE_IDS = ['scalar', 'image', 'image16']
 
 
 @pytest.mark.parametrize('data', _VALUES, ids=_VALUE_IDS)
