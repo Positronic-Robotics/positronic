@@ -25,8 +25,6 @@ from enum import Enum
 import numpy as np
 from scipy.spatial.distance import cdist
 
-_EPS = 1e-12
-
 
 @dataclass(frozen=True)
 class Proposal:
@@ -121,7 +119,9 @@ def _point_segment_distances(points: np.ndarray, capsules: np.ndarray) -> np.nda
     """The distance of each point (rows) to the axis of each capsule (columns)."""
     a, b = capsules[None, :, :3], capsules[None, :, 3:6]
     d = b - a
-    t = np.clip(np.sum((points[:, None, :] - a) * d, axis=2) / np.maximum(np.sum(d * d, axis=2), _EPS), 0.0, 1.0)
+    dd = np.sum(d * d, axis=2)
+    along = np.sum((points[:, None, :] - a) * d, axis=2)
+    t = np.clip(np.where(dd > 0.0, along / np.where(dd > 0.0, dd, 1.0), 0.0), 0.0, 1.0)
     return np.linalg.norm(points[:, None, :] - a - t[..., None] * d, axis=2)
 
 
