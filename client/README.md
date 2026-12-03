@@ -13,11 +13,12 @@ the eval names and definitions (`evals/`). So a service that only speaks to the 
 its own, at the exact version it was written against:
 
 ```bash
-uv add "positronic-platform-client==0.41.2"
+uv add "positronic-platform-client==<version>"
 uv add "positronic-platform-client @ git+https://github.com/Positronic-Robotics/positronic@<tag or commit>#subdirectory=client"
 ```
 
-The package is on PyPI, and the first line installs a released version. The second line installs from
+The package is on PyPI, and the first line installs a released version: replace `<version>` with the
+release you tested against. The second line installs from
 git, pinned to a tag or a commit. The client pins `positronic-evals` exactly, and the index supplies it.
 So a git install of an unreleased client needs that `positronic-evals` version released first. The
 platform serves the same contract as an OpenAPI schema at `<platform>/openapi.json`, and `/docs`
