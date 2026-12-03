@@ -1,9 +1,8 @@
 import mujoco
 import pytest
 
+from positronic.simulator.mujoco import scene_builder
 from positronic.simulator.mujoco.transforms import load_spec_from_file
-
-scene_builder = pytest.importorskip('positronic.simulator.mujoco.scene_builder', exc_type=ImportError)
 
 
 @pytest.fixture(scope='module')
