@@ -187,7 +187,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
       // Allow page to update scene and compute controllers
       let controllers = null;
       if (typeof onFrame === 'function') {
-        controllers = onFrame({ frame, session, refSpace: xrRefSpace, pose, view, scene, camera, renderer, everyFrame });
+        controllers = onFrame({ frame, session, refSpace: xrRefSpace, view, scene, camera, renderer, everyFrame });
       }
 
       renderer.render(scene, camera);
