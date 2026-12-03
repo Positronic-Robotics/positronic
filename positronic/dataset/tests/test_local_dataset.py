@@ -1,8 +1,12 @@
 import json
+import pickle
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 import numpy as np
+import pos3
 import pytest
 
 from positronic.dataset import Episode, edits
@@ -14,11 +18,126 @@ from positronic.dataset.local_dataset import (
     LocalDatasetWriter,
     load_all_datasets,
     load_dataset,
+    sync_recording_dir,
 )
 from positronic.dataset.time import Time
 from positronic.dataset.vector import RECORDED_TIME
 
 from .test_dataset import build_dataset_with_signal, episode_ids
+from .test_video import FakeEncoder, create_frame
+from .utils import InMemoryS3
+
+
+def test_unopened_writer_serializes_without_touching_its_destination(tmp_path):
+    root = tmp_path / 'recordings'
+    writer = LocalDatasetWriter(root)
+    snapshot = pickle.dumps(writer)
+    assert not root.exists()
+    for value in (1, 2):
+        with pickle.loads(snapshot) as received, received.new_episode() as episode:
+            episode.set_static('value', value)
+    assert [episode['value'] for episode in LocalDataset(root)] == [1, 2]
+
+
+def test_writer_requires_context_entry_and_retains_allocations_across_reopens(tmp_path):
+    writer = LocalDatasetWriter(tmp_path / 'recordings')
+    with pytest.raises(RuntimeError, match='context manager'):
+        writer.new_episode()
+    with writer:
+        with pytest.raises(RuntimeError, match='already open'):
+            writer.__enter__()
+        with writer.new_episode() as aborted:
+            aborted.abort()
+    with pytest.raises(RuntimeError, match='context manager'):
+        writer.new_episode()
+    with writer, writer.new_episode() as episode:
+        assert episode.path != aborted.path
+
+
+def test_a_new_episode_opens_the_encoders_for_the_frame_sizes_of_the_last_closed_episode(tmp_path):
+    encoder = FakeEncoder()
+    with LocalDatasetWriter(tmp_path, video_encoder=encoder) as writer:
+        with writer.new_episode() as first:
+            assert encoder.opened == []
+            first.append('cam', create_frame(0, (6, 8, 3)), Time(**{RECORDED_TIME: 1000}))
+        with writer.new_episode() as second:
+            assert encoder.opened == [(8, 6, 100, 30), (8, 6, 100, 30)]
+            second.append('cam', create_frame(0, (6, 8, 3)), Time(**{RECORDED_TIME: 1000}))
+    assert len(encoder.opened) == 2
+    assert [session.ended for session in encoder.sessions] == ['finish', 'finish']
+
+
+def test_writer_excludes_other_instances_and_releases_after_error(tmp_path):
+    first = LocalDatasetWriter(tmp_path)
+    second = LocalDatasetWriter(tmp_path)
+    with pytest.raises(ValueError, match='recording failed'), first:
+        with pytest.raises(RuntimeError, match='already open for writing'):
+            with second:
+                pytest.fail('Concurrent writer entered')
+        with LocalDatasetWriter(tmp_path / 'independent'):
+            pass
+        raise ValueError('recording failed')
+    with second, second.new_episode() as episode:
+        episode.set_static('value', 1)
+    assert LocalDataset(tmp_path)[0]['value'] == 1
+
+
+def test_writer_releases_lock_when_entry_fails(tmp_path, monkeypatch):
+    writer = LocalDatasetWriter(tmp_path)
+    with monkeypatch.context() as patch:
+
+        def fail_scan(self):
+            raise OSError('scan failed')
+
+        patch.setattr(LocalDatasetWriter, '_compute_next_episode_id', fail_scan)
+        with pytest.raises(OSError, match='scan failed'):
+            writer.__enter__()
+    with LocalDatasetWriter(tmp_path):
+        pass
+    with writer:
+        pass
+
+
+def test_writer_lock_excludes_another_process(tmp_path):
+    script = """
+import sys
+from pathlib import Path
+from positronic.dataset.local_dataset import LocalDatasetWriter
+
+with LocalDatasetWriter(Path(sys.argv[1])) as writer, writer.new_episode() as episode:
+    episode.set_static('value', 42)
+"""
+    with LocalDatasetWriter(tmp_path):
+        result = subprocess.run([sys.executable, '-c', script, str(tmp_path)], capture_output=True, timeout=30)
+        assert result.returncode != 0
+        assert b'Dataset is already open for writing' in result.stderr
+    subprocess.run([sys.executable, '-c', script, str(tmp_path)], check=True, capture_output=True, timeout=30)
+    assert LocalDataset(tmp_path)[0]['value'] == 42
+
+
+def test_writer_adds_no_file_beside_the_episodes_while_open_or_after_close(tmp_path):
+    with LocalDatasetWriter(tmp_path) as writer:
+        assert list(tmp_path.iterdir()) == []
+        with writer.new_episode() as episode:
+            episode.set_static('value', 1)
+        assert [path.name for path in tmp_path.iterdir()] == ['000000000000']
+    assert [path.name for path in tmp_path.iterdir()] == ['000000000000']
+
+
+def test_writer_lock_releases_after_process_exit_without_cleanup(tmp_path):
+    script = """
+import os
+import sys
+from pathlib import Path
+from positronic.dataset.local_dataset import LocalDatasetWriter
+
+with LocalDatasetWriter(Path(sys.argv[1])):
+    os._exit(0)
+"""
+    subprocess.run([sys.executable, '-c', script, str(tmp_path)], check=True, capture_output=True, timeout=30)
+    assert list(tmp_path.iterdir()) == []
+    with LocalDatasetWriter(tmp_path), LocalDatasetWriter(tmp_path / 'independent'):
+        pass
 
 
 def test_local_dataset_writer_creates_structure_and_persists(tmp_path):
@@ -55,12 +174,10 @@ def test_local_dataset_writer_creates_structure_and_persists(tmp_path):
 def test_local_dataset_writer_appends_existing(tmp_path):
     root = tmp_path / 'append'
 
-    writer = LocalDatasetWriter(root)
-    with writer.new_episode() as episode:
+    with LocalDatasetWriter(root) as writer, writer.new_episode() as episode:
         episode.append('test_signal', np.array([1.0], dtype=np.float32), Time(**{RECORDED_TIME: 1}))
 
-    writer = LocalDatasetWriter(root)
-    with writer.new_episode() as episode:
+    with LocalDatasetWriter(root) as writer, writer.new_episode() as episode:
         episode.append('test_signal', np.array([2.0], dtype=np.float32), Time(**{RECORDED_TIME: 2}))
 
     ds = LocalDataset(root)
@@ -83,8 +200,8 @@ def test_local_dataset_ignores_unfinished_episodes(tmp_path):
         with w.new_episode() as ew:
             ew.set_static('id', 0)
 
-    writer = LocalDatasetWriter(root)
-    unfinished = writer.new_episode()
+    with LocalDatasetWriter(root) as writer:
+        unfinished = writer.new_episode()
     marker = unfinished.path / UNFINISHED_MARKER
     assert marker.exists()
 
@@ -778,3 +895,53 @@ def test_load_all_datasets_keeps_all_dropped_dataset(tmp_path):
         load_dataset(tmp_path / 'ds1').drop(ds[i].meta['uid'])
     # All episodes are curated out, but the directory is still a dataset: an empty view, not an error
     assert len(load_all_datasets(tmp_path)) == 0
+
+
+BUCKET = 'recordings'
+PREFIX = f's3://{BUCKET}/run/'
+
+
+@pytest.fixture
+def s3(monkeypatch):
+    storage = InMemoryS3()
+    monkeypatch.setattr(pos3._Mirror, '_get_client', lambda self, profile=None: storage)
+    return storage
+
+
+def _record_one_episode(root: Path) -> None:
+    with LocalDatasetWriter(root) as w, w.new_episode() as ew:
+        ew.set_static('id', 0)
+
+
+def test_a_recording_sync_keeps_a_key_that_another_writer_put_after_it_started(tmp_path, s3):
+    with pos3.mirror(cache_root=str(tmp_path / 'cache'), show_progress=False):
+        root = sync_recording_dir(PREFIX)
+        s3.objects[BUCKET, 'run/other/meta.json'] = b'{}'
+        _record_one_episode(root)
+
+    assert s3.objects[BUCKET, 'run/other/meta.json'] == b'{}'
+
+
+def test_an_episode_that_a_sync_caught_open_lists_as_finished_in_s3(tmp_path, s3):
+    with pos3.mirror(cache_root=str(tmp_path / 'cache'), show_progress=False):
+        root = sync_recording_dir(PREFIX)
+        with LocalDatasetWriter(root) as w, w.new_episode() as ew:
+            ew.set_static('id', 0)
+            # `_sync_uploads` and `_uploads` are pos3 internals: they run the 300 s background sync now.
+            mirror = pos3._require_active_mirror()
+            mirror._sync_uploads(list(mirror._uploads.values()))
+
+    assert not [key for _, key in s3.objects if key.endswith(UNFINISHED_MARKER)]
+    with pos3.mirror(cache_root=str(tmp_path / 'reader'), show_progress=False):
+        assert [ep['id'] for ep in LocalDataset(pos3.download(PREFIX))] == [0]
+
+
+def test_a_recording_sync_does_not_revert_edits_that_grew_in_s3(tmp_path, s3):
+    key = f'run/{edits.EDITS_FILE}'
+    s3.objects[BUCKET, key] = b'{"op": "drop"}\n'
+    with pos3.mirror(cache_root=str(tmp_path / 'cache'), show_progress=False):
+        root = sync_recording_dir(PREFIX)
+        s3.objects[BUCKET, key] += b'{"op": "undrop"}\n'
+        _record_one_episode(root)
+
+    assert s3.objects[BUCKET, key] == b'{"op": "drop"}\n{"op": "undrop"}\n'

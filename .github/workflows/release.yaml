@@ -14,6 +14,7 @@ jobs:
   # put a distribution on the index first.
   verify-release:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -44,6 +45,7 @@ jobs:
   # failed release.
   publish-client-pypi:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: publish-evals-pypi
     steps:
       - name: Checkout
@@ -72,6 +74,7 @@ jobs:
 
   publish-wire-pypi:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: verify-release
     steps:
       - name: Checkout
@@ -100,6 +103,7 @@ jobs:
 
   publish-model-server-pypi:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: publish-wire-pypi
     steps:
       - name: Checkout
@@ -128,6 +132,7 @@ jobs:
 
   publish-vocabulary-pypi:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: verify-release
     steps:
       - name: Checkout
@@ -156,6 +161,7 @@ jobs:
 
   publish-evals-pypi:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: publish-vocabulary-pypi
     steps:
       - name: Checkout
@@ -184,6 +190,7 @@ jobs:
 
   publish-pypi:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [verify-release, publish-client-pypi, publish-evals-pypi, publish-wire-pypi, publish-model-server-pypi, publish-vocabulary-pypi]
     steps:
       - name: Checkout
@@ -212,9 +219,18 @@ jobs:
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}
 
+  # `positro/openpi` and `positro/pi05-droid` build on this base.
+  openpi-base:
+    needs: verify-release
+    uses: ./.github/workflows/docker-openpi-base.yaml
+    with:
+      push: true
+    secrets: inherit
+
   publish-docker:
     runs-on: ubuntu-latest
-    needs: publish-pypi
+    timeout-minutes: 90
+    needs: [publish-pypi, openpi-base]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -230,6 +246,17 @@ jobs:
           sudo rm -rf /usr/lib/jvm
           sudo docker system prune -af || true
           df -h
+
+      # Docker 29 defaults to the containerd image store, which keeps each layer twice
+      # (compressed and unpacked); this job builds every image and fills the disk with it.
+      - name: Use the classic Docker image store
+        run: |
+          conf=/etc/docker/daemon.json
+          sudo test -s "$conf" || echo '{}' | sudo tee "$conf" > /dev/null
+          sudo jq '.features["containerd-snapshotter"] = false' "$conf" | sudo tee "$conf.new" > /dev/null
+          sudo mv "$conf.new" "$conf"
+          sudo systemctl restart docker
+          test "$(docker info -f '{{.Driver}}')" = overlay2
 
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
@@ -250,7 +277,7 @@ jobs:
 
   # Each serving image holds its weights, so each builds on a runner of its own.
   publish-serve-images:
-    needs: publish-pypi
+    needs: [publish-pypi, openpi-base]
     strategy:
       fail-fast: false
       matrix:
@@ -258,5 +285,14 @@ jobs:
     uses: ./.github/workflows/docker-serve-image.yaml
     with:
       name: ${{ matrix.name }}
+      release: true
+    secrets: inherit
+
+  # The RTC image starts positro/gr00t-n17-droid with `droid_rtc`, and its build reads that image from the registry.
+  publish-serve-gr00t-n17-droid-rtc:
+    needs: publish-serve-images
+    uses: ./.github/workflows/docker-serve-image.yaml
+    with:
+      name: gr00t-n17-droid-rtc
       release: true
     secrets: inherit

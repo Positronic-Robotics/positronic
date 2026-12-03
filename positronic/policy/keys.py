@@ -9,6 +9,10 @@ CHECKPOINT_ID = 'checkpoint_id'
 CHECKPOINT_PATH = 'checkpoint_path'
 EXPERIMENT_NAME = 'experiment_name'
 CONFIG_NAME = 'config_name'
+# The `provider:model` id that an API policy calls.
+MODEL = 'model'
+# The `TYPE` of an LLM policy, which the results tables name by its `MODEL`.
+LLM_TYPE = 'llm'
 ACTION_HORIZON_SEC = 'action_horizon_sec'
 ACTION_FPS = 'action_fps'
 JPEG_QUALITY = 'jpeg_quality'
@@ -18,11 +22,45 @@ POSITRONIC_VERSION = 'positronic_version'
 # The name of the endpoint that served the episode.
 LABEL = 'label'
 SERVER = 'server'
+# The server-issued ID of the session that served the episode.
+SESSION_ID = 'session_id'
 TRANSCRIPT = 'transcript'
 STOP_REASON = 'stop_reason'
 HINDSIGHT = 'hindsight'
+# The SHA-256 prefix of the API key that an episode drew from a key pool.
+API_KEY_FINGERPRINT = 'api_key_fingerprint'
+# The token counts of an API policy's model calls, summed over the episode.
+USAGE = 'usage'
+# What the policy needs from a run, as a dumped ``needs.Needs``.
+NEEDS = 'needs'
+
+# The reserved field of a result element that holds the ``PolicyEnd`` that ends the run.
+END = 'end'
+# The reserved fields of a command element that hold a ``help.Help`` of a base and a ``help.AnswerPress`` of a manager.
+HELP = 'help'
+ANSWER = 'answer'
+# An element that holds only reserved fields has no action.
+RESERVED_FIELDS = frozenset({END, HELP, ANSWER})
 
 POLICY_META = 'inference.policy'
+OUTPUT_PREFIX = 'policy.'
 SERVER_META = f'{POLICY_META}.{SERVER}'
 
 OBS_TIME_NS = 'obs_time_ns'
+SAMPLE_INDEX = 'sample_index'
+SKIPPED_SAMPLES = 'skipped_samples'
+CALL_ID = 'call_id'
+CALL_TIMINGS = 'call_timings'
+ELAPSED_SEC = 'elapsed_sec'
+
+PLAN = 'plan'
+REPLAN_NOW = 'replan_now'
+
+
+class RTC:
+    """Observation fields describing the scheduler's remaining plan and timing."""
+
+    ACTION_PREFIX = 'action_prefix'
+    PREFIX_ACTIONS = 'actions'
+    CHUNK_OFFSET_SEC = 'chunk_offset_sec'
+    OBSERVATION_OFFSET_SEC = 'observation_offset_sec'

@@ -2,44 +2,92 @@ import dataclasses
 import http.server
 import json
 import logging
+import math
 import pathlib
+import re
+import socket
 import threading
 import time
 from collections.abc import Mapping
-from contextlib import suppress
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, suppress
+from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 from positronic_model_server import keys as offboard_keys
-from positronic_model_server import protocol, spec
+from positronic_model_server import protocol, spec, websocket_wire
 from positronic_wire import grpc, registry, websocket, wire
 
 from positronic import keys, telemetry, telemetry_keys
 from positronic.cfg import codecs
+from positronic.cfg import codecs as cfg_codecs
+from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import CartesianPosition
-from positronic.geom import Transform3D
+from positronic.drivers.roboarm.models import (
+    EE_LINK,
+    FRANKA_HAND_FRAME,
+    GRIPPER_SITE,
+    EEFrame,
+    bundled_franka_model,
+    ee_frames_entry,
+    parse_ee_frames,
+)
+from positronic.eval import InferenceCharge
+from positronic.eval import keys as eval_keys
+from positronic.geom import Rotation, Transform3D
 from positronic.gui.station import Outcome, Phase
+from positronic.gui.video_stream import AnnexBDecoder
 from positronic.gui.web import EndBody
 from positronic.offboard import protocol as legacy_protocol
 from positronic.offboard.client import (
+    CANCEL_POLL_S,
+    DEFAULT_CONNECT_DEADLINE,
     DEFAULT_INFER_TIMEOUT,
     DEFAULT_OPEN_TIMEOUT,
+    DEFAULT_UNRESOLVED_HOST_DEADLINE,
+    DOWNLINK_MS,
+    STATUS_UPDATE_TIMEOUT_S,
+    UPLINK_MS,
     ConnectRetries,
     InferenceClient,
     InferenceSession,
+    SessionOpeningCancelled,
+    server_compute_ms,
 )
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs, Step
-from positronic.policy.codecs import ChangeEEFrame, Codec, RestrictImageSize
-from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.base import Obs, PolicyEnd, Step
+from positronic.policy.codecs import (
+    ChangeEEFrame,
+    ChangesOnly,
+    Codec,
+    EncodeVideo,
+    EndCommand,
+    PolicyCommandError,
+    ResizeMode,
+    TransformImages,
+)
+from positronic.policy.executor import Executor, WaitStatus, _UnchargedAnswer
 from positronic.policy.keys import ACTION_FPS
-from positronic.policy.processors import ChunkedSchedule, ConstantDuration, PauseOnUnavailable, TemporalStack
+from positronic.policy.processors import (
+    ChunkedSchedule,
+    ConstantDuration,
+    EndOnField,
+    InferenceSchedule,
+    Periodic,
+    RequestTiming,
+    TrajectoryMerge,
+    TrajectoryPlayer,
+)
 from positronic.policy.remote import RemotePolicy, prepare_obs, round_trip
 from positronic.policy.sequential import Sequential
 from positronic.policy.spec import from_spec
+from positronic.policy.tests.test_harness import run_robot_rollout
 from positronic.tests.testing_inference import post, read_status, run_attended, wait
+from positronic.utils import flatten_dict
 
 CHUNKED_STACK = {'local_stack': {'name': 'chunked_schedule', 'version': 2, 'args': {'fps': 10}}}
 
@@ -63,7 +111,7 @@ class _FakeWire(wire.ClientWire[wire.HostPortAddress]):
     ) -> wire.Refusal | None:
         return None
 
-    def keepalive(self, address, headers, timeout):
+    def keepalive(self, address, headers, timeout) -> int | None:
         raise wire.KeepaliveUnsupported('this wire answers sessions alone')
 
     def dial(self, address: wire.HostPortAddress, headers: Mapping[str, str] | None, open_timeout: float):
@@ -72,6 +120,32 @@ class _FakeWire(wire.ClientWire[wire.HostPortAddress]):
         if isinstance(outcome, wire.ConnectRefused):
             raise outcome
         return outcome
+
+
+class _SlowWire(_FakeWire):
+    """A wire to a server that answers each dial after a delay on ``clock``, from ``answers``: (delay, outcome).
+
+    A dial whose open timeout ends first is refused as silent, as a dial to a server that answers nothing is.
+    """
+
+    def __init__(self, clock, *answers: tuple[float, wire.ClientConnection | wire.ConnectRefused | None]):
+        super().__init__()
+        self._clock = clock
+        self._answers = list(answers)
+
+    def dial(self, address: wire.HostPortAddress, headers: Mapping[str, str] | None, open_timeout: float):
+        self.dials.append((address, headers, open_timeout))
+        delay, outcome = self._answers.pop(0)
+        if not self._clock.answer(delay, open_timeout):
+            raise wire.ConnectRefused(wire.Refusal.SILENT, 'no answer within the open timeout')
+        if isinstance(outcome, wire.ConnectRefused):
+            raise outcome
+        assert outcome is not None
+        return outcome
+
+
+# A delay no timeout of these tests outlasts: a server that never answers.
+_NEVER = math.inf
 
 
 def _address(host: str, port: int, query: str = '') -> wire.HostPortAddress:
@@ -85,6 +159,8 @@ _ADDRESS = wire.HostPortAddress('localhost', 8000, wire.SESSION_PATH, '')
 def _mock_session(metadata=None):
     session = MagicMock()
     session.metadata = metadata or {}
+    session.sent_alone = None
+    session.max_in_flight = 1
     session.infer.return_value = {'action': 'test'}
     return session
 
@@ -105,7 +181,7 @@ def _make_image(h, w):
 
 
 class TestPrepareObs:
-    """The border's own settings. Image geometry is the declared stack's business (see RestrictImageSize)."""
+    """The border's own settings. Image geometry is the declared stack's business (see TransformImages)."""
 
     def test_images_pass_through_untouched_by_default(self):
         obs = {'cam': _make_image(480, 640), 'state': np.array([1.0])}
@@ -179,129 +255,234 @@ def _refused(refusal: wire.Refusal) -> wire.ConnectRefused:
 class TestNewSessionRetriesRefusedConnects:
     """Which refusals are a backend still coming up, and which are the endpoint saying no."""
 
+    @pytest.mark.usefixtures('fake_clock')
     def test_a_forbidden_refusal_retries_and_the_session_that_follows_is_returned(self):
         fake = _FakeWire(_refused(wire.Refusal.FORBIDDEN), MagicMock())
-        with (
-            patch('positronic.offboard.client.InferenceSession') as mock_session_cls,
-            patch('positronic.offboard.client.time.sleep'),
-        ):
+        with patch('positronic.offboard.client.InferenceSession') as mock_session_cls:
             session = InferenceClient(fake, _ADDRESS).new_session()
 
         assert len(fake.dials) == 2
         assert session is mock_session_cls.return_value
 
+    @pytest.mark.usefixtures('fake_clock')
     def test_a_forbidden_refusal_gives_up_once_its_attempts_are_spent(self):
         fake = _FakeWire(*[_refused(wire.Refusal.FORBIDDEN)] * (ConnectRetries.MAX_FORBIDDEN_ATTEMPTS + 5))
-        with (
-            patch('positronic.offboard.client.InferenceSession'),
-            patch('positronic.offboard.client.time.sleep'),
-            pytest.raises(wire.ConnectRefused),
-        ):
+        with patch('positronic.offboard.client.InferenceSession'), pytest.raises(wire.ConnectRefused):
             InferenceClient(fake, _ADDRESS).new_session()
 
         assert len(fake.dials) == ConnectRetries.MAX_FORBIDDEN_ATTEMPTS
 
+    @pytest.mark.usefixtures('fake_clock')
     def test_a_final_refusal_is_raised_at_once(self):
         fake = _FakeWire(_refused(wire.Refusal.FINAL))
-        with (
-            patch('positronic.offboard.client.InferenceSession'),
-            patch('positronic.offboard.client.time.sleep'),
-            pytest.raises(wire.ConnectRefused) as refused,
-        ):
+        with patch('positronic.offboard.client.InferenceSession'), pytest.raises(wire.ConnectRefused) as refused:
             InferenceClient(fake, _ADDRESS).new_session()
 
         assert len(fake.dials) == 1
         assert refused.value.refusal is wire.Refusal.FINAL
 
+    @pytest.mark.usefixtures('fake_clock')
     @pytest.mark.parametrize('refusal', [wire.Refusal.COLD, wire.Refusal.SILENT])
     def test_a_server_not_up_yet_retries_to_the_deadline(self, refusal):
         fake = _FakeWire(_refused(refusal))
         with (
             patch('positronic.offboard.client.InferenceSession'),
-            patch('positronic.offboard.client.time.sleep'),
             pytest.raises(TimeoutError, match='fake://localhost:8000'),
         ):
             InferenceClient(fake, _ADDRESS, connect_deadline=0.0).new_session()
 
         assert len(fake.dials) == 1
 
+    @pytest.mark.usefixtures('fake_clock')
     def test_each_session_opens_on_a_full_budget(self):
         """A client that spent forbidden refusals opening one session still gets all of them for the next."""
         one_session = [_refused(wire.Refusal.FORBIDDEN)] * (ConnectRetries.MAX_FORBIDDEN_ATTEMPTS - 1) + [MagicMock()]
         fake = _FakeWire(*one_session * 2)
-        with patch('positronic.offboard.client.InferenceSession'), patch('positronic.offboard.client.time.sleep'):
+        with patch('positronic.offboard.client.InferenceSession'):
             client = InferenceClient(fake, _ADDRESS)
             client.new_session()
             client.new_session()
 
         assert len(fake.dials) == 2 * len(one_session)
 
+    @pytest.mark.usefixtures('fake_clock')
     def test_no_attempt_begins_past_the_connect_deadline(self):
         """An attempt that begins past the deadline runs a whole `open_timeout`, which the caller never granted."""
         deadline = 1.0
         fake = _FakeWire(*[_refused(wire.Refusal.COLD)] * 5)
-        clock = [0.0]
 
-        with (
-            patch('positronic.offboard.client.InferenceSession'),
-            patch('positronic.offboard.client.time.monotonic', side_effect=lambda: clock[0]),
-            patch(
-                'positronic.offboard.client.time.sleep',
-                side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
-            ),
-            pytest.raises(TimeoutError),
-        ):
+        with patch('positronic.offboard.client.InferenceSession'), pytest.raises(TimeoutError):
             InferenceClient(fake, _ADDRESS, connect_deadline=deadline).new_session()
 
         assert len(fake.dials) == 1, f'the loop dialled {len(fake.dials)} times inside a {deadline}s deadline'
 
+    @pytest.mark.usefixtures('fake_clock')
     def test_a_wait_that_leaves_budget_still_retries(self):
         deadline = 3.0
         fake = _FakeWire(*[_refused(wire.Refusal.COLD)] * 5)
-        clock = [0.0]
 
-        with (
-            patch('positronic.offboard.client.InferenceSession'),
-            patch('positronic.offboard.client.time.monotonic', side_effect=lambda: clock[0]),
-            patch(
-                'positronic.offboard.client.time.sleep',
-                side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
-            ),
-            pytest.raises(TimeoutError),
-        ):
+        with patch('positronic.offboard.client.InferenceSession'), pytest.raises(TimeoutError):
             InferenceClient(fake, _ADDRESS, connect_deadline=deadline).new_session()
 
         assert len(fake.dials) == 2, f'a {deadline}s deadline took {len(fake.dials)} attempt(s)'
 
-    def test_a_connect_backoff_does_not_sleep_past_the_deadline(self):
+    def test_a_connect_backoff_does_not_sleep_past_the_deadline(self, fake_clock):
         deadline = 0.5
         fake = _FakeWire(*[_refused(wire.Refusal.COLD)] * 5)
-        clock = [0.0]
-        slept: list[float] = []
 
-        def sleep(seconds: float) -> None:
-            slept.append(seconds)
-            clock[0] += seconds
-
-        with (
-            patch('positronic.offboard.client.InferenceSession'),
-            patch('positronic.offboard.client.time.monotonic', side_effect=lambda: clock[0]),
-            patch('positronic.offboard.client.time.sleep', side_effect=sleep),
-            pytest.raises(TimeoutError),
-        ):
+        with patch('positronic.offboard.client.InferenceSession'), pytest.raises(TimeoutError):
             InferenceClient(fake, _ADDRESS, connect_deadline=deadline).new_session()
 
-        assert slept == [deadline], f'a {deadline}s connect deadline slept {slept}'
+        assert fake_clock.now == deadline, f'a {deadline}s connect deadline gave up at {fake_clock.now}s'
+
+    def test_the_first_dial_waits_no_longer_than_the_connect_deadline(self, fake_clock):
+        fake = _SlowWire(fake_clock, *[(_NEVER, None)] * 5)
+        with pytest.raises(TimeoutError):
+            InferenceClient(fake, _ADDRESS, open_timeout=5.0, connect_deadline=2.0).new_session()
+
+        assert fake_clock.now <= 2.0
+
+    def test_the_default_deadline_keeps_the_whole_open_timeout_and_status_wait(self, fake_clock):
+        """The server answers the dial and sends Ready each just inside the default waits, and the session opens."""
+        slow = fake_clock.connection((STATUS_UPDATE_TIMEOUT_S - 1.0, _ready('slow')))
+        fake = _SlowWire(fake_clock, (DEFAULT_OPEN_TIMEOUT - 1.0, slow))
+
+        assert InferenceClient(fake, _ADDRESS).new_session().session_id == 'slow'
+        assert fake_clock.now == DEFAULT_OPEN_TIMEOUT + STATUS_UPDATE_TIMEOUT_S - 2.0
+
+    def test_a_retry_dials_with_no_more_than_the_time_left_to_connect(self, fake_clock):
+        """The first dial is refused after 40 s, and every retry dials a server that never answers."""
+        fake = _SlowWire(fake_clock, (40.0, _refused(wire.Refusal.COLD)), *[(_NEVER, None)] * 5)
+        with pytest.raises(TimeoutError):
+            InferenceClient(fake, _ADDRESS, open_timeout=900.0, connect_deadline=60.0).new_session()
+
+        assert fake_clock.now <= 60.0
+
+
+class TestAHostNameThatDoesNotResolve:
+    """A resolver with no answer for the host name gets a limit of its own on the retries, not the deadline."""
+
+    def test_a_name_that_never_resolves_fails_at_the_limit_not_at_the_deadline(self, fake_clock):
+        fake = _SlowWire(fake_clock, *[(0.0, _refused(wire.Refusal.UNRESOLVED))] * 40)
+        with pytest.raises(wire.ConnectRefused) as refused:
+            InferenceClient(fake, _ADDRESS).new_session()
+
+        assert refused.value.refusal is wire.Refusal.UNRESOLVED
+        assert fake_clock.now == DEFAULT_UNRESOLVED_HOST_DEADLINE < DEFAULT_CONNECT_DEADLINE
+
+    def test_a_name_that_resolves_inside_the_limit_still_connects(self, fake_clock):
+        """The name resolves on the attempt at 271 s, the last one before the limit, and the server answers."""
+        refusals = [(0.0, _refused(wire.Refusal.UNRESOLVED))] * 13
+        fake = _SlowWire(fake_clock, *refusals, (0.0, fake_clock.connection((0.0, _ready('resolved')))))
+
+        assert InferenceClient(fake, _ADDRESS).new_session().session_id == 'resolved'
+        assert fake_clock.now == 271.0
+
+    def test_a_name_that_resolved_between_failures_starts_a_new_limit(self, fake_clock):
+        """The name resolves at 241 s to a server still starting, and stops resolving again at 271 s."""
+        answers = [(0.0, _refused(wire.Refusal.UNRESOLVED))] * 12 + [(0.0, _refused(wire.Refusal.COLD))]
+        answers += [(0.0, _refused(wire.Refusal.UNRESOLVED))] * 40
+        fake = _SlowWire(fake_clock, *answers)
+        with pytest.raises(wire.ConnectRefused):
+            InferenceClient(fake, _ADDRESS).new_session()
+
+        assert fake_clock.now == 271.0 + DEFAULT_UNRESOLVED_HOST_DEADLINE
+
+    def test_a_websocket_dial_to_a_name_that_never_resolves_names_the_host(self, fake_clock, monkeypatch):
+        def no_answer_yet(*_args, **_kwargs):
+            raise socket.gaierror(socket.EAI_AGAIN, 'Temporary failure in name resolution')
+
+        monkeypatch.setattr(websocket, 'connect', no_answer_yet)
+        address = _address('policy.example', 8000)
+        with pytest.raises(wire.ConnectRefused, match='policy.example') as refused:
+            InferenceClient(websocket.WebsocketClientWire(), address).new_session()
+
+        assert refused.value.refusal is wire.Refusal.UNRESOLVED
+        assert fake_clock.now == DEFAULT_UNRESOLVED_HOST_DEADLINE
+
+    def test_a_remote_policy_retries_a_name_for_the_limit_it_was_given(self, fake_clock, monkeypatch):
+        """Attempts at 0, 1, 3, 7, 15 and 31 s are refused, and the pause after the last ends at the 60 s limit."""
+
+        def no_answer_yet(*_args, **_kwargs):
+            raise socket.gaierror(socket.EAI_AGAIN, 'Temporary failure in name resolution')
+
+        monkeypatch.setattr(websocket, 'connect', no_answer_yet)
+        policy = RemotePolicy('websocket', _address('policy.example', 8000), unresolved_host_deadline=60.0)
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+        with pytest.raises(wire.ConnectRefused) as refused:
+            runtime.start(policy)
+
+        assert refused.value.refusal is wire.Refusal.UNRESOLVED
+        assert fake_clock.now == 60.0
+
+
+class TestACancelledSessionOpening:
+    """A caller that gives up on a server ends the opening's retries, in place of waiting out the deadline."""
+
+    def test_a_cancel_before_the_opening_dials_nothing(self):
+        fake = _FakeWire(MagicMock())
+        with patch('positronic.offboard.client.InferenceSession'), pytest.raises(SessionOpeningCancelled):
+            InferenceClient(fake, _ADDRESS).new_session(cancelled=lambda: True)
+
+        assert fake.dials == []
+
+    def test_a_cancel_ends_the_pause_it_comes_in_and_no_attempt_follows(self, fake_clock):
+        """Attempts at 0, 1 and 3 s are refused; the cancel comes in the 4 s pause after the third."""
+        fake = _SlowWire(fake_clock, *[(0.0, _refused(wire.Refusal.SILENT))] * 10)
+        cancel_at = 5.05
+        with pytest.raises(SessionOpeningCancelled) as cancelled:
+            InferenceClient(fake, _ADDRESS).new_session(cancelled=lambda: fake_clock.now >= cancel_at)
+
+        assert len(fake.dials) == 3
+        assert cancel_at <= fake_clock.now <= cancel_at + CANCEL_POLL_S
+        assert isinstance(cancelled.value.__cause__, wire.ConnectRefused)
+
+    def test_the_cancel_names_the_session_url_once_and_the_last_refusal(self, fake_clock):
+        fake = _SlowWire(fake_clock, (0.0, wire.ConnectRefused(wire.Refusal.SILENT, 'nothing answered')))
+        with pytest.raises(SessionOpeningCancelled) as cancelled:
+            InferenceClient(fake, _ADDRESS).new_session(cancelled=lambda: fake_clock.now > 0)
+
+        assert 'nothing answered' in str(cancelled.value)
+        assert str(cancelled.value).count('fake://localhost:8000') == 1
+
+    @pytest.mark.usefixtures('fake_clock')
+    def test_an_opening_whose_cancel_never_comes_opens_its_session(self):
+        fake = _FakeWire(_refused(wire.Refusal.SILENT), MagicMock())
+        with patch('positronic.offboard.client.InferenceSession') as mock_session_cls:
+            session = InferenceClient(fake, _ADDRESS).new_session(cancelled=lambda: False)
+
+        assert session is mock_session_cls.return_value
+
+    def test_a_cancel_ends_a_remote_run_whose_session_is_still_opening(self, never_accepting_port):
+        """The first dial runs out its open timeout; the cancel then ends the 1 s pause after it."""
+        policy = RemotePolicy('websocket', _address('localhost', never_accepting_port), open_timeout=0.2)
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+        asked = []
+
+        def cancelled() -> bool:
+            asked.append(True)
+            return len(asked) > 1
+
+        started = time.monotonic()
+        with pytest.raises(SessionOpeningCancelled):
+            runtime.start(policy, cancelled=cancelled)
+
+        assert time.monotonic() - started < 1.0
 
 
 def _ready(
-    session_id: str, meta: dict | None = None, *, version: protocol.ProtocolVersion = protocol.ProtocolVersion.V2
+    session_id: str,
+    meta: dict | None = None,
+    *,
+    version: protocol.ProtocolVersion = protocol.ProtocolVersion.V2,
+    max_in_flight: int | None = None,
 ) -> bytes:
     return legacy_protocol.serialise({
         protocol.STATUS: protocol.ServerStatus.READY,
         protocol.PROTOCOL_VERSION: version.value,
         protocol.META: meta if meta is not None else {'model_name': 'test'},
         protocol.SESSION_ID: session_id,
+        **({protocol.MAX_IN_FLIGHT: max_in_flight} if max_in_flight is not None else {}),
     })
 
 
@@ -324,9 +505,109 @@ def _observations_sent(conn: MagicMock) -> list:
     ]
 
 
+@pytest.mark.parametrize('version', list(protocol.ProtocolVersion))
+@pytest.mark.parametrize('limit', [None, 1, 20])
+def test_session_reads_capacity_separately_from_metadata(version, limit):
+    conn = _connection(_ready('test', version=version, max_in_flight=limit))
+    session = InferenceClient(_FakeWire(conn), _ADDRESS).new_session()
+    assert session.max_in_flight == (1 if limit is None else limit)
+    assert protocol.MAX_IN_FLIGHT not in session.metadata
+
+
+class TestTheInferTimeoutCoversTheSend:
+    """A peer that stops reading stalls a write. The infer timeout counts from before the write."""
+
+    def test_a_send_that_never_ends_fails_the_inference_at_the_infer_timeout(self, fake_clock):
+        conn = fake_clock.connection((0.0, _ready('stalled')), send_s=_NEVER)
+        session = InferenceClient(_FakeWire(conn), _ADDRESS, infer_timeout=15.0).new_session()
+        sent_at = fake_clock.now
+        with pytest.raises(TimeoutError, match='No inference response within 15.0s'):
+            session.infer({})
+        assert fake_clock.now - sent_at == 15.0
+
+    def test_a_slow_send_leaves_the_answer_only_the_rest_of_the_infer_timeout(self, fake_clock):
+        conn = fake_clock.connection((0.0, _ready('slow')), (6.0, _answer(None)), send_s=10.0)
+        session = InferenceClient(_FakeWire(conn), _ADDRESS, infer_timeout=15.0).new_session()
+        sent_at = fake_clock.now
+        with pytest.raises(TimeoutError):
+            session.infer({})
+        assert fake_clock.now - sent_at == 15.0
+
+    def test_a_send_and_an_answer_inside_the_infer_timeout_return_the_answer(self, fake_clock):
+        conn = fake_clock.connection((0.0, _ready('quick')), (4.0, _answer([{'action': [1]}])), send_s=10.0)
+        session = InferenceClient(_FakeWire(conn), _ADDRESS, infer_timeout=15.0).new_session()
+        assert session.infer({}) == [{'action': [1]}]
+
+    @pytest.mark.parametrize('send_s', [10.0, _NEVER], ids=['slow', 'never-ends'])
+    def test_the_end_of_session_send_and_its_acknowledgement_share_the_infer_timeout(self, fake_clock, send_s):
+        end = legacy_protocol.serialise({protocol.SESSION_ID: 'slow-end', protocol.END_SESSION: True})
+        conn = fake_clock.connection((0.0, _ready('slow-end')), (6.0, end), send_s=send_s)
+        session = InferenceClient(_FakeWire(conn), _ADDRESS, infer_timeout=15.0).new_session()
+        closing_at = fake_clock.now
+        with pytest.raises(TimeoutError):
+            session.close()
+        assert fake_clock.now - closing_at == 15.0
+
+
 class TestADroppedConnectionReconnects:
     """A connection that drops before the server's first answer opens a new session and sends the observation
     again. A new session holds no state, so this is safe only while the dropped one had answered nothing."""
+
+    def test_close_during_reconnect_releases_the_replacement_session(self):
+        reconnecting, finish_reconnect = threading.Event(), threading.Event()
+        end_ack = legacy_protocol.serialise({protocol.SESSION_ID: 'second', protocol.END_SESSION: True})
+        replies = iter([_ready('second'), end_ack])
+
+        def recv(timeout=None):
+            reconnecting.set()
+            assert finish_reconnect.wait(3)
+            return next(replies)
+
+        dropped = _connection(_ready('first'), wire.PeerDisconnected('dropped'))
+        reopened = _connection()
+        reopened.recv.side_effect = recv
+        session = InferenceClient(_FakeWire(dropped, reopened), _ADDRESS).new_session()
+        with ThreadPoolExecutor() as pool:
+            answer = pool.submit(session.infer, {'image': 'test'})
+            try:
+                assert reconnecting.wait(3)
+                session.close()
+            finally:
+                finish_reconnect.set()
+            with pytest.raises(RuntimeError, match='session is closing'):
+                answer.result(timeout=3)
+
+        assert _observations_sent(reopened) == []
+        assert legacy_protocol.deserialise(reopened.send.call_args.args[0]) == {
+            protocol.SESSION_ID: 'second',
+            protocol.END_SESSION: True,
+        }
+        reopened.close.assert_called_once()
+
+    def test_late_inference_does_not_interrupt_the_end_session_acknowledgement(self):
+        ending, acknowledge = threading.Event(), threading.Event()
+        end_ack = legacy_protocol.serialise({protocol.SESSION_ID: 'first', protocol.END_SESSION: True})
+        conn = _connection(_ready('first'), _answer(None))
+        session = InferenceClient(_FakeWire(conn), _ADDRESS).new_session()
+        session.infer({})
+
+        def recv(timeout=None):
+            ending.set()
+            assert acknowledge.wait(3)
+            conn.close.assert_not_called()
+            return end_ack
+
+        conn.recv.side_effect = recv
+        with ThreadPoolExecutor() as pool:
+            closing = pool.submit(session.close)
+            try:
+                assert ending.wait(3)
+                with pytest.raises(RuntimeError, match='session is closing'):
+                    session.infer({})
+            finally:
+                acknowledge.set()
+            closing.result(timeout=3)
+        conn.close.assert_called_once()
 
     def test_a_drop_before_the_first_answer_sends_the_observation_on_a_new_session(self):
         dropped = _connection(_ready('first'), wire.PeerDisconnected('dropped'))
@@ -339,6 +620,30 @@ class TestADroppedConnectionReconnects:
         assert _observations_sent(reopened) == [{'image': 'test'}]
         assert legacy_protocol.deserialise(reopened.send.call_args.args[0])[protocol.SESSION_ID] == 'second'
         assert session.session_id == 'second'
+
+    def test_startup_retry_replays_initial_field_values(self):
+        dropped = _connection(_ready('first'), wire.PeerDisconnected('dropped'))
+        reopened = _connection(_ready('second'), _answer(None), _answer(None))
+        session = InferenceClient(_FakeWire(dropped, reopened), _ADDRESS).new_session()
+        infer = ChangesOnly(['prompt']).wrap(session.infer)
+
+        infer({'prompt': 'pick', 'frame': 1})
+        infer({'prompt': 'pick', 'frame': 2})
+
+        assert _observations_sent(reopened) == [{'prompt': 'pick', 'frame': 1}, {'frame': 2}]
+
+    def test_a_drop_before_the_first_answer_closes_the_dropped_connection_before_it_dials_again(self):
+        # A Modal wire parks the dropped connection's session on close, and the next dial takes it.
+        dropped = _connection(_ready('first'), wire.PeerDisconnected('dropped'))
+        reopened = _connection(_ready('second'), _answer({'action_data': [1]}))
+        fake = _FakeWire(dropped, reopened)
+        dials_at_close: list[int] = []
+        dropped.close.side_effect = lambda: dials_at_close.append(len(fake.dials))
+        session = InferenceClient(fake, _ADDRESS).new_session()
+
+        session.infer({'image': 'test'})
+
+        assert dials_at_close == [1]
 
     @pytest.mark.parametrize('version', list(protocol.ProtocolVersion))
     def test_numpy_metadata_survives_a_reconnect_and_reordered_mapping(self, version):
@@ -367,9 +672,22 @@ class TestADroppedConnectionReconnects:
         reopened = _connection(_ready('second', second_meta, version=version), end_ack)
         session = InferenceClient(_FakeWire(dropped, reopened), _ADDRESS).new_session()
 
-        with pytest.raises(wire.PeerDisconnected, match='other metadata'):
+        with pytest.raises(wire.PeerDisconnected, match='other session settings'):
             session.infer({'image': 'test'})
 
+        assert _observations_sent(reopened) == []
+        reopened.close.assert_called_once()
+
+    def test_changed_capacity_refuses_a_reconnect(self):
+        dropped = _connection(_ready('first', max_in_flight=3), wire.PeerDisconnected('dropped'))
+        end_ack = legacy_protocol.serialise({protocol.SESSION_ID: 'second', protocol.END_SESSION: True})
+        reopened = _connection(_ready('second', max_in_flight=2), end_ack)
+        session = InferenceClient(_FakeWire(dropped, reopened), _ADDRESS).new_session()
+
+        with pytest.raises(wire.PeerDisconnected, match='other session settings'):
+            session.infer({'image': 'test'})
+
+        assert session.max_in_flight == 3
         assert _observations_sent(reopened) == []
         reopened.close.assert_called_once()
 
@@ -414,12 +732,13 @@ class TestADroppedConnectionReconnects:
         fake = _FakeWire(_connection(_ready('first'), wire.PeerDisconnected('dropped')), reopened)
         session = InferenceClient(fake, _ADDRESS).new_session()
 
-        with pytest.raises(wire.PeerDisconnected, match='other metadata'):
+        with pytest.raises(wire.PeerDisconnected, match='other session settings'):
             session.infer({'image': 'test'})
 
         assert _observations_sent(reopened) == []
         reopened.close.assert_called_once()
 
+    @pytest.mark.usefixtures('fake_clock')
     def test_a_reconnect_retries_a_refused_connect(self):
         """A restarted backend refuses connects for a moment, and the reconnect waits it out."""
         fake = _FakeWire(
@@ -427,38 +746,119 @@ class TestADroppedConnectionReconnects:
             _refused(wire.Refusal.COLD),
             _connection(_ready('second'), _answer({'action_data': [1]})),
         )
-        with patch('positronic.offboard.client.time.sleep'):
-            session = InferenceClient(fake, _ADDRESS).new_session()
-            assert session.infer({'image': 'test'}) == {'action_data': [1]}
+        session = InferenceClient(fake, _ADDRESS).new_session()
+        assert session.infer({'image': 'test'}) == {'action_data': [1]}
 
         assert len(fake.dials) == 3
 
-    def test_the_reconnect_deadline_bounds_a_handshake_that_never_reaches_ready(self):
+    def test_a_reconnect_dials_no_longer_than_the_reconnect_deadline(self, fake_clock):
+        """A long open timeout serves a cold first connect. A reconnect holds the arm still, so its dial stops at
+        the reconnect deadline."""
+        cold_start = 500.0
+        fake = _SlowWire(
+            fake_clock,
+            (cold_start, _connection(_ready('first'), wire.PeerDisconnected('dropped'))),
+            *[(_NEVER, None)] * 5,
+        )
+        session = InferenceClient(fake, _ADDRESS, open_timeout=600.0, reconnect_deadline=45.0).new_session()
+        assert fake_clock.now == cold_start
+
+        with pytest.raises(TimeoutError):
+            session.infer({'image': 'test'})
+        assert fake_clock.now - cold_start <= 45.0
+
+    def test_the_reconnect_deadline_bounds_a_handshake_that_never_reaches_ready(self, fake_clock):
         """A server that sends status updates while it loads keeps the arm waiting only for the deadline."""
-        clock = [0.0]
         loading = legacy_protocol.serialise({
             protocol.STATUS: protocol.ServerStatus.LOADING,
             legacy_protocol.MESSAGE: 'loading',
         })
 
         def recv_loading(timeout: float | None = None) -> bytes:
-            clock[0] += 5.0
-            assert clock[0] < 100.0, 'the handshake outlived its deadline'
+            fake_clock.now += 5.0
+            assert fake_clock.now < 100.0, 'the handshake outlived its deadline'
             return loading
 
         loads_for_ever = MagicMock(spec=wire.ClientConnection)
         loads_for_ever.recv.side_effect = recv_loading
         fake = _FakeWire(_connection(_ready('first'), wire.PeerDisconnected('dropped')), loads_for_ever)
-        with (
-            patch('positronic.offboard.client.time.monotonic', side_effect=lambda: clock[0]),
-            patch('positronic.offboard.client.time.sleep', side_effect=lambda s: clock.__setitem__(0, clock[0] + s)),
-        ):
-            session = InferenceClient(fake, _ADDRESS, reconnect_deadline=20.0).new_session()
-            started = clock[0]
-            with pytest.raises(TimeoutError):
-                session.infer({'image': 'test'})
+        session = InferenceClient(fake, _ADDRESS, reconnect_deadline=20.0).new_session()
+        started = fake_clock.now
+        with pytest.raises(TimeoutError):
+            session.infer({'image': 'test'})
 
-        assert clock[0] - started <= 20.0
+        assert fake_clock.now - started <= 20.0
+
+
+class TestWaitForServer:
+    """Waiting for a server opens no session."""
+
+    class _ProbedWire(_FakeWire):
+        def __init__(self, *answers: wire.Refusal | None):
+            super().__init__()
+            self._answers = list(answers)
+            self.probes = 0
+            self.open_timeouts: list[float] = []
+
+        def probe(self, address, headers, open_timeout):
+            self.probes += 1
+            self.open_timeouts.append(open_timeout)
+            return self._answers.pop(0)
+
+    @pytest.mark.usefixtures('fake_clock')
+    def test_a_cold_server_is_probed_until_it_answers(self):
+        fake = self._ProbedWire(wire.Refusal.COLD, wire.Refusal.SILENT, None)
+        InferenceClient(fake, _ADDRESS).wait_for_server()
+
+        assert fake.probes == 3
+        assert fake.dials == []
+
+    def test_a_final_refusal_is_raised_at_once(self):
+        fake = self._ProbedWire(wire.Refusal.FINAL)
+        with pytest.raises(wire.ConnectRefused) as refused:
+            InferenceClient(fake, _ADDRESS).wait_for_server()
+
+        assert refused.value.refusal is wire.Refusal.FINAL
+        assert fake.probes == 1
+
+    class _KeptAliveWire(_FakeWire):
+        """A wire that carries no probe, and answers each keepalive from ``answers``: a refusal raises."""
+
+        def __init__(self, *answers: wire.Refusal | None):
+            super().__init__()
+            self._answers = list(answers)
+            self.keepalives = 0
+
+        def probe(self, address, headers, open_timeout):
+            raise wire.ProbeUnsupported('this wire carries no probe')
+
+        def keepalive(self, address, headers, timeout):
+            self.keepalives += 1
+            if (refusal := self._answers.pop(0)) is not None:
+                raise wire.ConnectRefused(refusal, 'refused')
+            return 60
+
+    @pytest.mark.usefixtures('fake_clock')
+    def test_a_wire_without_a_probe_is_kept_alive_until_the_server_answers(self):
+        fake = self._KeptAliveWire(wire.Refusal.COLD, None)
+        InferenceClient(fake, _ADDRESS).wait_for_server()
+
+        assert fake.keepalives == 2
+        assert fake.dials == []
+
+    def test_a_retried_probe_waits_no_more_than_the_time_left(self, fake_clock):
+        """The first probe is refused after 40 s, and every retry probes a server that never answers."""
+        answers = [(40.0, wire.Refusal.COLD)] + [(_NEVER, None)] * 5
+
+        class _SlowProbedWire(_FakeWire):
+            def probe(self, address, headers, open_timeout):
+                delay, refusal = answers.pop(0)
+                return refusal if fake_clock.answer(delay, open_timeout) else wire.Refusal.SILENT
+
+        with pytest.raises(TimeoutError):
+            InferenceClient(_SlowProbedWire(), _ADDRESS, open_timeout=900.0, connect_deadline=60.0).wait_for_server()
+
+        assert fake_clock.now <= 60.0
 
 
 def test_remote_policy_hands_the_wire_the_server_and_the_headers_to_the_client():
@@ -467,6 +867,11 @@ def test_remote_policy_hands_the_wire_the_server_and_the_headers_to_the_client()
     client = policy._client
     assert client.session_url == 'wss://example.com/api/v1/session?fps=2.5'
     assert client.headers == headers
+
+
+def test_remote_policy_hands_the_connect_timeouts_to_the_client():
+    policy = RemotePolicy('websocket_tls', _address('example.com', 443), open_timeout=600.0, connect_deadline=700.0)
+    assert (policy._client.open_timeout, policy._client.connect_deadline) == (600.0, 700.0)
 
 
 class FixedModel(Model):
@@ -494,7 +899,9 @@ def served(start_server):
     def start(*, codec=None, local=None, transport='websocket', model=None):
         model = FixedModel() if model is None else model
         pipeline = PolicyDeployment(
-            local if local is not None else Sequential(PauseOnUnavailable(), ChunkedSchedule(fps=10, horizon_sec=0.2)),
+            local
+            if local is not None
+            else Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, horizon_sec=0.2)),
             codec=codec,
         )
         server = start_server(model, pipeline, grpc=transport == 'grpc')
@@ -532,30 +939,27 @@ def test_background_console_sends_remote_policy_rollouts_and_receives_their_resu
     [status] = statuses
     assert status is not None
     assert [episode.outcome for episode in status.run.episodes] == [Outcome.PASS, Outcome.FAIL]
-    assert model.end_session.call_count == 3  # Metadata and two completed episodes.
+    assert model.end_session.call_count == 2
 
 
 @pytest.mark.parametrize('transport', ['websocket', 'grpc'])
 @pytest.mark.parametrize('resize_first', [False, True])
 @pytest.mark.parametrize('lead_sec', [0.0, 0.05])
 def test_remote_chunk_cadence_and_fresh_episode_state(served, transport, resize_first, lead_sec):
-    resize = RestrictImageSize(8, 8)
-    schedule = ChunkedSchedule(fps=10, horizon_sec=0.2, inference_lead=ConstantDuration(lead_sec))
-    local = (
-        Sequential(resize, PauseOnUnavailable(), schedule)
-        if resize_first
-        else Sequential(PauseOnUnavailable(), schedule, resize)
+    resize = TransformImages(8, 8, mode=ResizeMode.BOUND)
+    schedule = Sequential(
+        TrajectoryPlayer(replan_on_error=True),
+        ChunkedSchedule(fps=10, horizon_sec=0.2, inference_lead=ConstantDuration(lead_sec)),
     )
+    local = Sequential(resize, schedule) if resize_first else Sequential(schedule, resize)
     address, model, pipeline = served(local=local, transport=transport)
     policy = RemotePolicy(transport, address)
-    assert policy.meta()['server.model_name'] == 'fixed'
-    assert policy.meta()['server.action_fps'] == 10
-    assert policy.meta()['server.action_horizon_sec'] == 0.2
-    assert len(model.ended_sessions) == 1  # The metadata probe also ends its session.
+    assert policy.meta() == {policy_keys.TYPE: 'remote'}
+    assert model.ended_sessions == []
     obs = {'image': np.zeros((16, 16, 3), dtype=np.uint8)}
     for episode in range(2):
         now = [0]
-        runtime = Executor(lambda now=now: now[0], simulated=True, charge_inference_time=False)
+        runtime = Executor(lambda now=now: now[0], simulated=True, charge=InferenceCharge.NONE)
         run = runtime.start(policy)
         try:
             first = run.send(obs)
@@ -587,10 +991,80 @@ def test_remote_chunk_cadence_and_fresh_episode_state(served, transport, resize_
         finally:
             runtime.close()
             run.close()
-        assert len(model.ended_sessions) == episode + 2
+        assert len(model.ended_sessions) == episode + 1
         assert model.session_ids[-2:] == [model.ended_sessions[-1]] * 2
-    assert len(set(model.ended_sessions)) == 3
+        episode_meta = flatten_dict(runtime.metadata_snapshot())
+        assert episode_meta['server.model_name'] == 'fixed'
+        assert episode_meta['server.action_fps'] == 10
+        assert episode_meta['server.action_horizon_sec'] == 0.2
+        assert episode_meta[policy_keys.SESSION_ID] == model.ended_sessions[-1]
+    assert len(set(model.ended_sessions)) == 2
     assert from_spec(pipeline.local.to_spec()).to_spec() == pipeline.local.to_spec()
+
+
+@pytest.mark.parametrize('transport', ['websocket', 'grpc'])
+def test_periodic_jpeg_history_and_prediction_share_one_call(served, transport):
+    class HistoryModel(Model):
+        def __init__(self):
+            self.observations = []
+            self.session_ids = []
+            self.ended_sessions = []
+
+        def __call__(self, obs: Obs, *, session_id: str):
+            self.observations.append(obs)
+            self.session_ids.append(session_id)
+            index = obs[policy_keys.SAMPLE_INDEX]
+            if index == 1:
+                return None
+            return [{'value': index * 10 + i} for i in range(10)]
+
+        def end_session(self, session_id: str) -> None:
+            self.ended_sessions.append(session_id)
+
+    local = Sequential(
+        TrajectoryPlayer(),
+        Periodic(10),
+        InferenceSchedule(
+            50,
+            request_timing=RequestTiming.every(0.1),
+            merge=TrajectoryMerge.at_observation(),
+            latency_estimate=ConstantDuration(0),
+        ),
+    )
+    address, model, _ = served(local=local, model=HistoryModel(), transport=transport)
+    policy = RemotePolicy(transport, address)
+    for episode in range(2):
+        now = [0]
+        runtime = Executor(lambda now=now: now[0], simulated=True, charge=InferenceCharge.NONE)
+        run = runtime.start(policy)
+        try:
+            for index in range(3):
+                now[0] = index * 100_000_000
+                obs = {'image': np.full((16, 16, 3), index * 50, dtype=np.uint8)}
+                first = run.send(obs)
+                assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+                step = run.send(obs)
+                assert isinstance(first, Step) and isinstance(step, Step)
+                commands = [item.commands['value'] for item in (first, step) if item.commands]
+                assert commands == ([0] if index == 0 else [5] if index == 1 else [9, 20])
+                assert step.resume_at_ns == now[0] + 20_000_000
+            observations = model.observations[episode * 3 :]
+            assert [obs[policy_keys.SAMPLE_INDEX] for obs in observations] == [0, 1, 2]
+            assert [obs[policy_keys.OBS_TIME_NS] for obs in observations] == [0, 100_000_000, 200_000_000]
+            assert [obs[policy_keys.CALL_ID] for obs in observations] == [0, 1, 2]
+            assert [obs[policy_keys.CALL_TIMINGS] for obs in observations] == [
+                [],
+                [{policy_keys.CALL_ID: 0, policy_keys.ELAPSED_SEC: 0.0}],
+                [{policy_keys.CALL_ID: 1, policy_keys.ELAPSED_SEC: 0.0}],
+            ]
+            for index, obs in enumerate(observations):
+                np.testing.assert_allclose(obs['image'], index * 50, atol=1)
+                assert obs['image'].shape == (16, 16, 3)
+        finally:
+            runtime.close()
+            run.close()
+        assert model.session_ids[-3:] == [model.ended_sessions[-1]] * 3
+    assert len(set(model.ended_sessions)) == 2
 
 
 class DeclaredPromptModel(FixedModel):
@@ -598,14 +1072,13 @@ class DeclaredPromptModel(FixedModel):
         return {'model_name': 'fixed', 'prompt': 'A prompt this deployment declares.'}
 
 
-def test_a_declared_prompt_is_in_policy_meta_and_the_task_reaches_the_model_unchanged(served):
-    """A ``prompt`` in the handshake appears unchanged in the policy's meta, under the server block. The task an
+def test_a_declared_prompt_is_in_episode_meta_and_the_task_reaches_the_model_unchanged(served):
+    """A ``prompt`` in the handshake appears unchanged in the episode metadata, under the server block. The task an
     episode sends reaches the model unchanged, with no prompt beside it."""
     address, model, _ = served(model=DeclaredPromptModel())
     policy = RemotePolicy('websocket', address)
-    assert policy.meta()[f'{policy_keys.SERVER}.prompt'] == 'A prompt this deployment declares.'
 
-    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     run = runtime.start(policy)
     try:
         run.send({keys.TASK: 'the task this episode sends'})
@@ -613,13 +1086,76 @@ def test_a_declared_prompt_is_in_policy_meta_and_the_task_reaches_the_model_unch
     finally:
         runtime.close()
         run.close()
+    server_meta = runtime.metadata_snapshot()[policy_keys.SERVER]
+    assert server_meta['prompt'] == 'A prompt this deployment declares.'
     assert model.observations[-1][keys.TASK] == 'the task this episode sends'
     assert 'prompt' not in model.observations[-1]
 
 
+class UsageModel(FixedModel):
+    """A model whose usage grows with each call of a session."""
+
+    def usage(self, session_id: str) -> dict:
+        calls = self.session_ids.count(session_id)
+        return {'input_tokens': 100 * calls, 'output_tokens': 10 * calls, 'details': {'reasoning_tokens': calls}}
+
+
+def _run_two_calls(policy: RemotePolicy) -> Executor:
+    """Run one episode of ``policy`` through two calls to the server, and return its runtime."""
+    now = [0]
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    run = runtime.start(policy)
+    try:
+        for now[0] in (0, 200_000_000):
+            run.send({})
+            assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+            run.send({})
+            now[0] += 100_000_000
+            run.send({})
+    finally:
+        runtime.close()
+        run.close()
+    return runtime
+
+
+@pytest.mark.parametrize('transport', ['websocket', 'grpc'])
+def test_the_episode_records_the_usage_totals_of_the_last_answer(served, transport):
+    address, model, _ = served(model=UsageModel(), transport=transport)
+    runtime = _run_two_calls(RemotePolicy(transport, address))
+    assert len(model.observations) == 2
+    assert flatten_dict(runtime.metadata_snapshot()[policy_keys.USAGE]) == {
+        'input_tokens': 200,
+        'output_tokens': 20,
+        'details.reasoning_tokens': 2,
+    }
+
+
+def test_a_server_that_states_no_usage_gives_the_episode_no_usage(served):
+    address, model, _ = served()
+    runtime = _run_two_calls(RemotePolicy('websocket', address))
+    assert len(model.observations) == 2
+    assert policy_keys.USAGE not in runtime.metadata_snapshot()
+
+
+def test_an_answer_without_usage_keeps_the_totals_of_the_answer_before():
+    usage = {'input_tokens': 100}
+    session = InferenceSession(
+        _connection(
+            _ready('s'), legacy_protocol.serialise({protocol.RESULT: [], legacy_protocol.USAGE: usage}), _answer([])
+        )
+    )
+    assert session.usage is None
+    session.infer({})
+    assert session.usage == usage
+    session.infer({})
+    assert session.usage == usage
+
+
 @pytest.mark.parametrize('transport', ['websocket', 'grpc'])
 @pytest.mark.parametrize('payload', [{protocol.OBSERVATION: {}}, {protocol.END_SESSION: True}], ids=['infer', 'end'])
-def test_wrong_session_id_closes_only_the_requesting_session(served, transport, payload):
+def test_wrong_session_id_closes_only_the_requesting_session(served, transport, payload, monkeypatch):
+    # The websocket server ends a refused session when its client does not close it within the close timeout.
+    monkeypatch.setattr(websocket_wire.WebsocketWire, 'CLOSE_TIMEOUT_SEC', 0.5)
     address, model, _ = served(transport=transport)
     client = InferenceClient(registry.client_wire(transport), address)
     first, second = client.new_session(), client.new_session()
@@ -651,6 +1187,118 @@ def test_wrong_session_id_closes_only_the_requesting_session(served, transport, 
         first.close()
         second.close()
     assert model.ended_sessions == [first.session_id, second.session_id]
+
+
+@pytest.mark.parametrize('server_offset_ms', [0, 100, -100])
+def test_the_one_way_times_hold_the_clock_offset_and_their_sum_does_not(monkeypatch, server_offset_ms):
+    offset_ns = server_offset_ms * 1_000_000
+    timing = {
+        protocol.TIMING_RECEIVED_NS: 1_010_000_000 + offset_ns,
+        protocol.TIMING_SENT_NS: 1_045_000_000 + offset_ns,
+    }
+    session = InferenceSession(
+        _connection(
+            legacy_protocol.serialise({
+                protocol.STATUS: protocol.ServerStatus.READY,
+                protocol.META: {},
+                protocol.SESSION_ID: 's',
+                protocol.PROTOCOL_VERSION: 2,
+            }),
+            legacy_protocol.serialise({protocol.RESULT: [], protocol.TIMING: timing}),
+        )
+    )
+    # The send starts at 1000 ms and ends at 1002 ms; the answer arrives at 1050 ms.
+    clock = iter([1_000_000_000, 1_002_000_000, 1_050_000_000])
+    monkeypatch.setattr(
+        'positronic.offboard.client.time', SimpleNamespace(monotonic=time.monotonic, time_ns=clock.__next__)
+    )
+    session.infer({})
+    assert session.wire_timing[UPLINK_MS] == 10 + server_offset_ms
+    assert session.wire_timing[DOWNLINK_MS] == 5 - server_offset_ms
+
+
+def test_a_call_sent_behind_another_gives_no_one_way_times():
+    stamped = legacy_protocol.serialise({
+        protocol.RESULT: [],
+        protocol.TIMING: {protocol.TIMING_RECEIVED_NS: time.time_ns(), protocol.TIMING_SENT_NS: time.time_ns()},
+    })
+    # The handshake and a first call settle the session; then one call waits in its receive until a second one sends.
+    replies = [_ready('s', max_in_flight=2), stamped]
+    first_waits, second_sent = threading.Event(), threading.Event()
+
+    def recv(timeout=None):
+        if replies:
+            return replies.pop(0)
+        if not second_sent.is_set():
+            first_waits.set()
+            assert second_sent.wait(timeout=5)
+        return stamped
+
+    conn = MagicMock(spec=wire.ClientConnection)
+    conn.recv.side_effect = recv
+    session = InferenceSession(conn)
+    session.infer({})
+    conn.send.side_effect = lambda _message, timeout=None: first_waits.is_set() and second_sent.set()
+
+    def one_way_times() -> set[str]:
+        session.infer({})
+        return {UPLINK_MS, DOWNLINK_MS} & set(session.wire_timing)
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(one_way_times)
+        assert first_waits.wait(timeout=5)
+        second = pool.submit(one_way_times)
+        assert first.result(timeout=5) == {UPLINK_MS, DOWNLINK_MS}
+        assert second.result(timeout=5) == set()
+
+
+def test_each_call_says_whether_it_went_with_no_earlier_call_in_flight():
+    # The handshake and a first call settle the session; then one call waits in its receive until a second one sends.
+    replies = [_ready('s', max_in_flight=2), legacy_protocol.serialise({protocol.RESULT: []})]
+    first_waits, second_sent = threading.Event(), threading.Event()
+
+    def recv(timeout=None):
+        if replies:
+            return replies.pop(0)
+        if not second_sent.is_set():
+            first_waits.set()
+            assert second_sent.wait(timeout=5)
+        return legacy_protocol.serialise({protocol.RESULT: []})
+
+    conn = MagicMock(spec=wire.ClientConnection)
+    conn.recv.side_effect = recv
+    session = InferenceSession(conn)
+    session.infer({})
+    assert session.sent_alone is True  # a server with no timing marks still gets the mark
+    conn.send.side_effect = lambda _message, timeout=None: first_waits.is_set() and second_sent.set()
+
+    def sent_alone() -> bool | None:
+        session.infer({})
+        return session.sent_alone
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(sent_alone)
+        assert first_waits.wait(timeout=5)
+        second = pool.submit(sent_alone)
+        assert first.result(timeout=5) is True  # a call sent after it does not delay its answer
+        assert second.result(timeout=5) is False
+
+
+def test_a_server_that_stamps_no_receipt_gives_no_one_way_times():
+    session = InferenceSession(
+        _connection(
+            legacy_protocol.serialise({
+                protocol.STATUS: protocol.ServerStatus.READY,
+                protocol.META: {},
+                protocol.SESSION_ID: 's',
+                protocol.PROTOCOL_VERSION: 2,
+            }),
+            legacy_protocol.serialise({protocol.RESULT: [], protocol.TIMING: {protocol.TIMING_SERVED: 3.0}}),
+        )
+    )
+    session.infer({})
+    assert UPLINK_MS not in session.wire_timing
+    assert DOWNLINK_MS not in session.wire_timing
 
 
 def test_fatal_server_error_closes_client_without_masking_the_error():
@@ -750,7 +1398,9 @@ def test_server_codec_wraps_model_and_errors_leave_connection_usable(served, tra
 def test_model_timing_excludes_codec_work_and_belongs_to_each_request(served, monkeypatch):
     transport = 'websocket'
     now_ns = 0
-    monkeypatch.setattr('positronic.offboard.server.time.time_ns', lambda: now_ns)
+    clock = SimpleNamespace(monotonic=time.monotonic, time_ns=lambda: now_ns)
+    monkeypatch.setattr('positronic.offboard.server.time', clock)
+    monkeypatch.setattr(telemetry, 'time', clock)
 
     class TimedModel(FixedModel):
         def __call__(self, obs: Obs, *, session_id: str):
@@ -832,15 +1482,16 @@ def test_act_codec_can_run_on_either_side_of_the_connection(served):
         keys.EXTERIOR_IMAGE: np.full((224, 224, 3), 64, dtype=np.uint8),
         keys.TASK: 'stack',
     }
+    encoded_fields = codec.encode(obs).keys()
     outputs = []
     inputs = []
     for placement in (
         {'codec': codec},
-        {'local': Sequential(PauseOnUnavailable(), ChunkedSchedule(fps=10), codec)},
-        {'local': Sequential(PauseOnUnavailable(), codec, ChunkedSchedule(fps=10))},
+        {'local': Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10), codec)},
+        {'local': Sequential(codec, TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10))},
     ):
         address, model, _ = served(model=EchoStateModel(), **placement)
-        runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
         run = runtime.start(RemotePolicy(transport, address))
         try:
             first = run.send(obs)
@@ -849,67 +1500,182 @@ def test_act_codec_can_run_on_either_side_of_the_connection(served):
             completed = run.send(obs)
             assert isinstance(completed, Step)
             outputs.append(legacy_protocol.serialise(dict(first.commands) | dict(completed.commands)))
-            inputs.append(legacy_protocol.serialise(model.observations[0]))
+            inputs.append(legacy_protocol.serialise({name: model.observations[0][name] for name in encoded_fields}))
         finally:
             runtime.close()
             run.close()
     assert inputs[0] == inputs[1] == inputs[2]
     assert outputs[0] == outputs[1] == outputs[2]
+    assert model.observations[0][policy_keys.CALL_ID] == 0
+    assert model.observations[0][policy_keys.CALL_TIMINGS] == []
 
 
 def test_pipeline_rejects_frame_conversion_on_both_sides():
-    local = Sequential(ChangeEEFrame(Transform3D.identity), ChunkedSchedule(fps=10))
+    local = Sequential(
+        ChangeEEFrame(EEFrame(site=GRIPPER_SITE)), TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)
+    )
     with pytest.raises(ValueError, match='Only one side'):
-        PolicyDeployment(local, codec=ChangeEEFrame(Transform3D.identity))
+        PolicyDeployment(local, codec=ChangeEEFrame(EEFrame(site=GRIPPER_SITE)))
+
+
+def test_pipeline_takes_frame_conversions_of_different_signals_on_each_side():
+    local = Sequential(
+        ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)),
+        TrajectoryPlayer(replan_on_error=True),
+        ChunkedSchedule(fps=10),
+    )
+    PolicyDeployment(local, codec=ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.TARGET_EE_POSE,)))
 
 
 @pytest.fixture
 def runtime():
-    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     try:
         yield runtime
     finally:
         runtime.close()
 
 
-@pytest.mark.parametrize('declaration', [None, {'seq': []}, {'name': 'run_arbitrary_code'}, {'name': 'flip_grip'}])
-def test_invalid_declaration_fails_before_inference_and_closes_connection(runtime, declaration):
+@pytest.mark.parametrize(
+    'declaration',
+    [
+        None,
+        {'seq': []},
+        {'name': 'run_arbitrary_code'},
+        {'name': 'flip_grip'},
+        # A frame codec with no site: its factory raises a KeyError.
+        {'name': 'change_ee_frame', 'version': 2, 'args': {'transform': [0, 0, 0, 1, 0, 0, 0]}},
+    ],
+)
+def test_invalid_declaration_fails_as_a_policy_command_error_before_inference_and_closes_connection(
+    runtime, declaration
+):
     metadata = {} if declaration is None else {offboard_keys.LOCAL_STACK: declaration}
     policy, session = _mock_remote_policy(metadata)
-    with pytest.raises(ValueError):
+    with pytest.raises(PolicyCommandError):
         runtime.start(policy)
     session.infer.assert_not_called()
     session.close.assert_called_once()
 
 
-def test_stack_failure_finishes_active_inference_before_closing_session(runtime):
-    started, release = threading.Event(), threading.Event()
-    order = []
-    stack = Sequential(TemporalStack(('image',), (0.0,)), ChunkedSchedule(fps=10))
-    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: stack.to_spec()})
+@pytest.fixture
+def video_stack():
+    schedule = InferenceSchedule(
+        10,
+        request_timing=RequestTiming.every(0.1),
+        merge=TrajectoryMerge.at_observation(),
+        latency_estimate=ConstantDuration(),
+    )
+    return Sequential(schedule, EncodeVideo([['cam']], bitrate=500_000, fps=10))
+
+
+def test_each_policy_run_starts_a_decodable_video_stream_even_after_a_startup_reconnect(runtime, video_stack):
+    metadata = {offboard_keys.LOCAL_STACK: video_stack.to_spec()}
+
+    def ready(session_id):
+        return _ready(session_id, metadata, version=protocol.ProtocolVersion.V3)
+
+    def serving(session_id):
+        end = legacy_protocol.serialise({protocol.SESSION_ID: session_id, protocol.END_SESSION: True})
+        return _connection(ready(session_id), _answer(None), _answer(None), end)
+
+    dropped = _connection(ready('dropped'), wire.PeerDisconnected('first answer lost'))
+    reopened, following = serving('reopened'), serving('following')
+    policy = RemotePolicy('websocket', _ADDRESS)
+    policy._client = InferenceClient(_FakeWire(dropped, reopened, following), _ADDRESS)
+
+    for connection, levels in [(reopened, (50, 60)), (following, (70, 80))]:
+        with closing(runtime.start(policy)) as run:
+            for index, level in enumerate(levels):
+                image = np.full((48, 64, 3), level, dtype=np.uint8)
+                run.send({policy_keys.OBS_TIME_NS: index * 100_000_000, 'cam': image})
+                assert runtime.wait(timeout_sec=3).status is WaitStatus.ANSWERS_READY
+        decoder = AnnexBDecoder()
+        for request, level in zip(_observations_sent(connection), levels, strict=True):
+            assert decoder.decode(request['cam']).mean() == pytest.approx(level, abs=3)
+
+    assert _observations_sent(dropped)[0]['cam'] == _observations_sent(reopened)[0]['cam']
+
+
+def test_a_stack_with_a_video_codec_keeps_one_call_in_flight_when_the_server_allows_more(runtime, video_stack):
+    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: video_stack.to_spec()})
+    session.protocol_version = protocol.ProtocolVersion.V3
+    session.max_in_flight = 3
+    started = threading.Event()
+    release = threading.Event()
 
     def infer(obs):
         started.set()
-        assert release.wait(5), 'inference was not released'
-        order.append('inference finished')
-        return [{}]
+        assert release.wait(timeout=5)
 
     session.infer.side_effect = infer
-    session.close.side_effect = lambda: order.append('session closed')
+    image = np.zeros((16, 16, 3), dtype=np.uint8)
     run = runtime.start(policy)
-    releaser = threading.Timer(0.05, release.set)
     try:
-        run.send({'image': _make_image(8, 8)})
-        assert started.wait(5)
-        releaser.start()
-        with pytest.raises(KeyError, match='image'):
-            run.send({})
+        run.send({policy_keys.OBS_TIME_NS: 0, 'cam': image})
+        assert started.wait(timeout=2)
+        run.send({policy_keys.OBS_TIME_NS: 100_000_000, 'cam': image})
+        assert runtime.metadata_snapshot()[policy_keys.SKIPPED_SAMPLES] == 1
+        assert session.infer.call_count == 1
     finally:
         release.set()
-        releaser.cancel()
         runtime.close()
         run.close()
-    assert order == ['inference finished', 'session closed']
+
+
+@pytest.mark.parametrize('capacity', [1, 3, 20])
+def test_session_controls_its_own_capacity_and_workers(runtime, capacity):
+    schedule = InferenceSchedule(
+        10,
+        request_timing=RequestTiming.every(0.1),
+        merge=TrajectoryMerge.at_observation(),
+        latency_estimate=ConstantDuration(),
+    )
+    metadata = {offboard_keys.LOCAL_STACK: schedule.to_spec()}
+    policy, session = _mock_remote_policy(metadata)
+    session.protocol_version = protocol.ProtocolVersion.V3
+    session.max_in_flight = capacity
+    started = [threading.Event() for _ in range(capacity)]
+    release = threading.Event()
+
+    def infer(obs):
+        started[obs[policy_keys.CALL_ID]].set()
+        assert release.wait(timeout=5)
+
+    session.infer.side_effect = infer
+    occupied = runtime.submit(release.wait, 5)
+    run = runtime.start(policy)
+    try:
+        for index in range(capacity):
+            run.send({policy_keys.OBS_TIME_NS: index * 100_000_000})
+        assert all(event.wait(timeout=2) for event in started)
+        run.send({policy_keys.OBS_TIME_NS: capacity * 100_000_000})
+        assert runtime.metadata_snapshot()[policy_keys.SKIPPED_SAMPLES] == 1
+        assert session.infer.call_count == capacity
+        release.set()
+        completed = 0
+        while completed < capacity + 1:
+            result = runtime.wait(timeout_sec=2)
+            assert result.status is WaitStatus.ANSWERS_READY
+            completed += len(result.completed)
+        occupied.result()
+        while runtime.has_ready_answers():
+            run.send({policy_keys.OBS_TIME_NS: capacity * 100_000_000})
+    finally:
+        release.set()
+        runtime.close()
+        run.close()
+
+
+@pytest.mark.parametrize('limit', [None, 0, -1, True, 2.5, '2'])
+def test_invalid_session_capacity_refuses_the_handshake(limit):
+    ready = legacy_protocol.deserialise(_ready('test'))
+    ready[protocol.MAX_IN_FLIGHT] = limit
+    conn = _connection(legacy_protocol.serialise(ready))
+    with pytest.raises(ValueError, match='max_in_flight'):
+        InferenceClient(_FakeWire(conn), _ADDRESS).new_session()
+    conn.send.assert_not_called()
+    conn.close.assert_called_once()
 
 
 def test_a_failed_session_close_reaches_the_caller(runtime):
@@ -983,54 +1749,298 @@ def test_the_configured_jpeg_quality_reaches_the_encoder(runtime, monkeypatch):
 
 
 @pytest.mark.parametrize('compressed', [False, True])
-def test_policy_meta_records_the_jpeg_quality_only_when_images_are_compressed(compressed):
+def test_a_run_records_the_jpeg_quality_only_when_images_are_compressed(runtime, compressed):
     policy = RemotePolicy('websocket', _address('localhost', 0), jpeg_quality=75)
     policy._client = MagicMock()
-    policy._client.new_session.return_value = _mock_session({policy_keys.COMPRESS_IMAGES: compressed})
-    meta = policy.meta()
+    policy._client.new_session.return_value = _mock_session({**CHUNKED_STACK, policy_keys.COMPRESS_IMAGES: compressed})
+    runtime.start(policy).close()
+    meta = runtime.metadata_snapshot()
     if compressed:
         assert meta[policy_keys.JPEG_QUALITY] == 75
     else:
         assert policy_keys.JPEG_QUALITY not in meta
 
 
-@pytest.mark.parametrize('start_run', [False, True], ids=['meta', 'run'])
-def test_invalid_v3_stack_does_not_cache_metadata(runtime, start_run):
+def test_a_run_records_its_session_and_the_session_a_reconnect_opens(runtime):
+    session = _mock_session(CHUNKED_STACK)
+    session.session_id = 'first'
+
+    def reconnect(obs):
+        session.session_id = 'reopened'
+        return [{'value': 42}]
+
+    session.infer.side_effect = reconnect
+    policy = RemotePolicy('websocket', _address('localhost', 0))
+    policy._client = MagicMock()
+    policy._client.new_session.return_value = session
+    run = runtime.start(policy)
+    try:
+        assert runtime.metadata_snapshot()[policy_keys.SESSION_ID] == 'first'
+        run.send({})
+        assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+        run.send({})
+        assert runtime.metadata_snapshot()[policy_keys.SESSION_ID] == 'reopened'
+    finally:
+        runtime.close()
+        run.close()
+
+
+def test_a_run_keeps_the_dropped_session_when_the_reopened_one_never_answers(runtime):
+    session = _mock_session(CHUNKED_STACK)
+    session.session_id = 'first'
+
+    def reconnect_then_fail(obs):
+        session.session_id = 'reopened'
+        raise RuntimeError('Server error: TimeoutError: ')
+
+    session.infer.side_effect = reconnect_then_fail
+    policy = RemotePolicy('websocket', _address('localhost', 0))
+    policy._client = MagicMock()
+    policy._client.new_session.return_value = session
+    run = runtime.start(policy)
+    try:
+        with pytest.raises(RuntimeError, match='Server error'):
+            run.send({})
+            runtime.wait(timeout_sec=5)
+            run.send({})
+        assert runtime.metadata_snapshot()[policy_keys.SESSION_ID] == 'first'
+    finally:
+        runtime.close()
+        run.close()
+
+
+def _frames_meta(meta):
+    return {name: frame.site for name, frame in parse_ee_frames(meta[roboarm_keys.EE_FRAMES]).items()}
+
+
+def _recorded_frames(policy, runtime):
+    """The site of each pose signal that one run of ``policy`` records as it starts."""
+    runtime.start(policy).close()
+    return _frames_meta(runtime.metadata_snapshot())
+
+
+def test_a_run_records_the_frames_the_server_codec_states(runtime):
+    server_frames = ee_frames_entry({keys.EE_POSE: EEFrame(site=GRIPPER_SITE)})
+    policy, session = _mock_remote_policy({**CHUNKED_STACK, **server_frames})
+    session.protocol_version = protocol.ProtocolVersion.V3
+    assert _recorded_frames(policy, runtime) == {keys.EE_POSE: GRIPPER_SITE}
+
+
+def test_a_run_records_the_frames_both_sides_of_a_split_deployment_state(served, runtime):
+    local = Sequential(
+        ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)),
+        TrajectoryPlayer(replan_on_error=True),
+        ChunkedSchedule(fps=10, horizon_sec=0.2),
+    )
+    codec = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.TARGET_EE_POSE,))
+    address, _, _ = served(local=local, codec=codec)
+    frames = _recorded_frames(RemotePolicy('websocket', address), runtime)
+    assert frames == {keys.EE_POSE: GRIPPER_SITE, keys.TARGET_EE_POSE: GRIPPER_SITE}
+
+
+def test_a_server_built_for_the_franka_hand_frame_states_its_poses_at_the_franka_hand_point(served, runtime):
+    local = Sequential(
+        ChangeEEFrame(cfg_codecs.franka_hand_frame.instantiate()),
+        TrajectoryPlayer(replan_on_error=True),
+        ChunkedSchedule(fps=10, horizon_sec=0.2),
+    )
+    address, _, _ = served(local=local)
+    runtime.start(RemotePolicy('websocket', address)).close()
+    frame = parse_ee_frames(runtime.metadata_snapshot()[roboarm_keys.EE_FRAMES])[keys.EE_POSE]
+    assert (frame.site, frame.offset) == (GRIPPER_SITE, FRANKA_HAND_FRAME)
+
+
+def test_a_run_records_no_frames_for_a_server_that_states_none(runtime):
+    policy, session = _mock_remote_policy(CHUNKED_STACK)
+    session.protocol_version = protocol.ProtocolVersion.V3
+    runtime.start(policy).close()
+    assert roboarm_keys.EE_FRAMES not in runtime.metadata_snapshot()
+
+
+def _v3_policy_framing_each_pose(times, server_meta=None):
+    """A v3 server whose declared stack runs ``times`` frame codecs for the same poses ahead of the schedule.
+
+    ``server_meta`` adds entries to the server's own metadata.
+    """
+    frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE)).to_spec()
+    stack = spec.sequence(*[frame] * times, spec.component('chunked_schedule', version=2, fps=10))
+    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: stack, **(server_meta or {})})
+    session.protocol_version = protocol.ProtocolVersion.V3
+    return policy, session
+
+
+@pytest.mark.parametrize(
+    'times, server_meta',
+    [
+        (2, None),
+        (1, ee_frames_entry({keys.EE_POSE: EEFrame(site=GRIPPER_SITE, offset=FRANKA_HAND_FRAME)})),
+        (1, {roboarm_keys.EE_FRAMES: GRIPPER_SITE}),
+    ],
+    ids=['two-codecs-for-one-pose', 'metadata-and-stack-disagree', 'frames-not-a-mapping'],
+)
+def test_server_metadata_this_client_cannot_use_fails_as_a_policy_command_error_before_inference(
+    runtime, times, server_meta
+):
+    policy, session = _v3_policy_framing_each_pose(times, server_meta)
+    with pytest.raises(PolicyCommandError, match='metadata that the server states'):
+        runtime.start(policy)
+    session.infer.assert_not_called()
+    session.close.assert_called_once()
+
+
+def test_server_frames_that_do_not_parse_fail_the_run_as_a_policy_command_error_that_quotes_the_parse_error(runtime):
+    # An offset takes a translation and a rotation: seven numbers, not three.
+    unparsable = {roboarm_keys.EE_FRAMES: {keys.EE_POSE: {'site': GRIPPER_SITE, 'offset': [0.0, 0.0, 0.0]}}}
+    policy, session = _mock_remote_policy({**CHUNKED_STACK, **unparsable})
+    session.protocol_version = protocol.ProtocolVersion.V3
+    with pytest.raises(PolicyCommandError, match='Quaternion must be non-zero'):
+        runtime.start(policy)
+    session.infer.assert_not_called()
+    session.close.assert_called_once()
+
+
+def test_a_server_whose_metadata_repeats_the_frame_of_its_stack_records_that_frame(runtime):
+    policy, _ = _v3_policy_framing_each_pose(1, ee_frames_entry({keys.EE_POSE: EEFrame(site=GRIPPER_SITE)}))
+    assert _recorded_frames(policy, runtime)[keys.EE_POSE] == GRIPPER_SITE
+
+
+def test_a_v3_stack_that_frames_a_pose_once_records_its_frame(runtime):
+    policy, _ = _v3_policy_framing_each_pose(1)
+    assert _recorded_frames(policy, runtime)[keys.EE_POSE] == GRIPPER_SITE
+
+
+def test_a_frame_codec_around_a_server_that_states_none_states_the_frames_for_it():
+    """A server that knows nothing of ``ee_frames`` reads poses at a frame the client side states for it."""
+    policy, session = _mock_remote_policy(CHUNKED_STACK)
+    session.protocol_version = protocol.ProtocolVersion.V3
+    framed = Sequential(ChangeEEFrame(EEFrame(site=GRIPPER_SITE)), policy)
+    assert _frames_meta(framed.meta())[keys.EE_POSE] == GRIPPER_SITE
+
+
+@pytest.mark.parametrize('side', ['client_stack', 'server_meta'])
+def test_a_remote_server_that_states_its_frames_gets_the_pose_on_one_session(side):
+    if side == 'client_stack':
+        stack = Sequential(
+            ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)),
+            TrajectoryPlayer(replan_on_error=True),
+            ChunkedSchedule(fps=10),
+        )
+        metadata = {offboard_keys.LOCAL_STACK: stack.to_spec()}
+    else:
+        metadata = {**CHUNKED_STACK, **ee_frames_entry({keys.EE_POSE: EEFrame(site=GRIPPER_SITE)})}
+    policy, session = _mock_remote_policy(metadata, infer_return=[{keys.TARGET_GRIP: 0.5}])
+    session.protocol_version = protocol.ProtocolVersion.V3
+
+    assert run_robot_rollout(policy, ticks=5).result()[eval_keys.TERMINATED] is True
+    np.testing.assert_allclose(session.infer.call_args_list[0].args[0][keys.EE_POSE][:3], [0.1, 0.2, 0.3])
+    client = policy._client
+    assert isinstance(client, MagicMock)
+    client.new_session.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    'version, schedule',
+    [
+        (protocol.ProtocolVersion.V1, spec.component('chunked_schedule', version=1)),
+        (protocol.ProtocolVersion.V2, spec.component('chunked_schedule', version=2, fps=10)),
+    ],
+    ids=['v1', 'v2'],
+)
+def test_a_v1_or_v2_server_whose_client_stack_states_the_frame_gets_the_pose_in_that_frame(version, schedule):
+    frame = ChangeEEFrame(cfg_codecs.franka_hand_frame.instantiate(), keys=(keys.EE_POSE,))
+    policy, session = _mock_remote_policy(
+        {offboard_keys.LOCAL_STACK: spec.sequence(frame.to_spec(), schedule)}, infer_return=[{keys.TARGET_GRIP: 0.5}]
+    )
+    session.protocol_version = version
+
+    assert run_robot_rollout(policy, ticks=5).result()[eval_keys.TERMINATED] is True
+    expected = (Transform3D(np.array([0.1, 0.2, 0.3])) * FRANKA_HAND_FRAME).as_vector(Rotation.Representation.QUAT)
+    np.testing.assert_allclose(session.infer.call_args_list[0].args[0][keys.EE_POSE], expected, atol=1e-6)
+
+
+def test_a_remote_server_that_states_no_frames_gets_no_pose():
+    policy, session = _mock_remote_policy(CHUNKED_STACK, infer_return=[{keys.TARGET_GRIP: 0.5}])
+    session.protocol_version = protocol.ProtocolVersion.V3
+
+    assert run_robot_rollout(policy, robot_meta=bundled_franka_model(), ticks=5).result()[eval_keys.TERMINATED] is True
+    sent = session.infer.call_args_list[0].args[0]
+    assert keys.EE_POSE not in sent
+    assert keys.JOINTS in sent
+
+
+def test_a_remote_server_that_states_another_site_is_refused_before_it_gets_an_observation():
+    policy, session = _mock_remote_policy({**CHUNKED_STACK, **ee_frames_entry({keys.EE_POSE: EEFrame(site=EE_LINK)})})
+    session.protocol_version = protocol.ProtocolVersion.V3
+
+    with pytest.raises(ValueError, match=EE_LINK):
+        run_robot_rollout(policy).result()
+    session.infer.assert_not_called()
+    session.close.assert_called_once()
+
+
+def test_a_remote_server_that_states_two_frames_for_one_pose_is_refused_before_it_gets_an_observation():
+    offset = EEFrame(site=GRIPPER_SITE, offset=Transform3D(np.array([0.0, 0.0, 0.1])))
+    stack = Sequential(
+        ChangeEEFrame(offset, keys=(keys.EE_POSE,)), TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)
+    )
+    metadata = {
+        offboard_keys.LOCAL_STACK: stack.to_spec(),
+        **ee_frames_entry({keys.EE_POSE: EEFrame(site=GRIPPER_SITE)}),
+    }
+    policy, session = _mock_remote_policy(metadata)
+    session.protocol_version = protocol.ProtocolVersion.V3
+
+    with pytest.raises(ValueError, match=re.escape(keys.EE_POSE)):
+        run_robot_rollout(policy).result()
+    session.infer.assert_not_called()
+    session.close.assert_called_once()
+
+
+def test_a_remote_server_that_repeats_its_client_stack_frame_in_its_metadata_runs(runtime):
+    frame = cfg_codecs.droid_frame.instantiate()
+    stack = Sequential(
+        ChangeEEFrame(frame, keys=(keys.EE_POSE,)), TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)
+    )
+    policy, session = _mock_remote_policy({
+        offboard_keys.LOCAL_STACK: stack.to_spec(),
+        **ee_frames_entry({keys.EE_POSE: frame}),
+    })
+    session.protocol_version = protocol.ProtocolVersion.V3
+    assert _recorded_frames(policy, runtime) == {keys.EE_POSE: GRIPPER_SITE}
+
+
+def test_policy_meta_holds_only_client_values_and_makes_no_call():
+    policy = RemotePolicy('websocket', _address('localhost', 0))
+    client = MagicMock()
+    policy._client = client
+
+    assert policy.meta() == {policy_keys.TYPE: 'remote'}
+    assert client.method_calls == []
+
+
+def test_waiting_for_the_server_opens_no_session():
+    policy = RemotePolicy('websocket', _address('localhost', 0))
+    client = MagicMock()
+    policy._client = client
+
+    policy.wait_for_server()
+    client.wait_for_server.assert_called_once()
+    client.new_session.assert_not_called()
+
+
+def test_a_run_with_an_invalid_v3_stack_records_no_metadata(runtime):
     policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: spec.component('unknown_processor')})
     session.protocol_version = protocol.ProtocolVersion.V3
 
     with pytest.raises(ValueError, match='Unknown local-stack entry'):
-        if start_run:
-            runtime.start(policy)
-        else:
-            policy.meta()
-    with pytest.raises(ValueError, match='Unknown local-stack entry'):
-        policy.meta()
-    assert session.close.call_count == 2
+        runtime.start(policy)
+    assert runtime.metadata_snapshot() == {}
+    assert session.close.call_count == 1
 
     session.metadata = CHUNKED_STACK
-    metadata = policy.meta()
-    assert metadata[ACTION_FPS] == 10
-    assert policy.meta() == metadata
-    assert session.close.call_count == 3
-
-
-def test_failed_metadata_session_close_does_not_cache_metadata():
-    policy, session = _mock_remote_policy(CHUNKED_STACK)
-    session.protocol_version = protocol.ProtocolVersion.V3
-    session.close.side_effect = RuntimeError('cleanup failed')
-
-    for _ in range(2):
-        with pytest.raises(RuntimeError, match='cleanup failed'):
-            policy.meta()
+    runtime.start(policy).close()
+    assert runtime.metadata_snapshot()[ACTION_FPS] == 10
     assert session.close.call_count == 2
-
-    session.close.side_effect = None
-    session.metadata = {offboard_keys.LOCAL_STACK: ChunkedSchedule(fps=20).to_spec()}
-    metadata = policy.meta()
-    assert metadata[ACTION_FPS] == 20
-    assert policy.meta() == metadata
-    assert session.close.call_count == 3
 
 
 @pytest.mark.parametrize('fails', [False, True])
@@ -1059,11 +2069,125 @@ def test_inference_telemetry_excludes_image_preparation_and_records_failures(tmp
     assert prepare.end_ns <= spans[telemetry_keys.SPAN_POLICY_INFER].start_ns
 
 
+@pytest.mark.parametrize('one_way', [{UPLINK_MS: 12.0, DOWNLINK_MS: 3.0}, {}], ids=['stamped', 'unstamped'])
+def test_the_inference_span_carries_the_one_way_times_and_their_sum(tmp_path, one_way):
+    session = _mock_session()
+    session.served_timing = {}
+    session.wire_timing = one_way
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-network'):
+        round_trip(session, {}, compress_images=False)
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    [infer] = [s for s in spans if s.name == telemetry_keys.SPAN_POLICY_INFER]
+    network_keys = (
+        telemetry_keys.ATTR_WIRE_UPLINK_MS,
+        telemetry_keys.ATTR_WIRE_DOWNLINK_MS,
+        telemetry_keys.ATTR_WIRE_NETWORK_MS,
+    )
+    expected = (12.0, 3.0, 15.0) if one_way else (None, None, None)
+    assert tuple(infer.attrs.get(key) for key in network_keys) == expected
+
+
+@pytest.mark.parametrize(
+    'served, charged_ms',
+    [
+        # The wait for the slot is a phase of its own, as `PolicyServer` reports it.
+        ({protocol.TIMING_SERVED: 900.0, protocol.TIMING_DECODE: 5.0, protocol.TIMING_QUEUED: 600.0}, 300.0),
+        # The encode follows the span, as `ModelServer` reports it.
+        ({protocol.TIMING_SERVED: 900.0, protocol.TIMING_QUEUED: 600.0, protocol.TIMING_ENCODE: 4.0}, 304.0),
+        # The wait sits inside `infer_ms`.
+        ({protocol.TIMING_SERVED: 900.0, protocol.TIMING_INFER: 895.0, protocol.TIMING_QUEUED: 600.0}, 300.0),
+        # No queue at all.
+        ({protocol.TIMING_SERVED: 120.0}, 120.0),
+    ],
+)
+def test_a_server_charge_costs_the_server_span_without_its_wait_for_the_slot(served, charged_ms):
+    session = _mock_session()
+    session.served_timing = served
+    session.wire_timing = {}
+    now = [0]
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.SERVER)
+    try:
+        answer = cast(_UnchargedAnswer, runtime.submit(round_trip, session, {}, False))
+        assert answer.call.result(timeout=5) == {'action': 'test'}
+        now[0] = round(charged_ms * 1e6)
+        assert answer.done()
+        assert answer.elapsed_sec == pytest.approx(charged_ms / 1e3)
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize('served', [{}, {protocol.TIMING_INFER: 50.0, protocol.TIMING_QUEUED: 10.0}])
+def test_a_server_that_reports_no_span_reports_no_compute_time(served):
+    assert server_compute_ms(served) is None
+
+
+@pytest.mark.parametrize('sent_alone', [True, False])
+def test_the_inference_span_says_whether_the_call_went_alone(tmp_path, sent_alone):
+    session = _mock_session()
+    session.served_timing = session.wire_timing = {}
+    session.sent_alone = sent_alone
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-alone'):
+        round_trip(session, {}, compress_images=False)
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    [infer] = [s for s in spans if s.name == telemetry_keys.SPAN_POLICY_INFER]
+    assert infer.attrs[telemetry_keys.ATTR_WIRE_SENT_ALONE] is sent_alone
+
+
+def test_an_inference_span_of_a_call_that_never_sent_carries_no_alone_mark(tmp_path):
+    session = _mock_session()
+    session.served_timing = session.wire_timing = {}
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-unsent'):
+        round_trip(session, {}, compress_images=False)
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    [infer] = [s for s in spans if s.name == telemetry_keys.SPAN_POLICY_INFER]
+    assert telemetry_keys.ATTR_WIRE_SENT_ALONE not in infer.attrs
+
+
+def _wire_sends(tmp_path) -> list:
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    return sorted((s for s in spans if s.name == telemetry_keys.SPAN_WIRE_SEND), key=lambda s: s.start_ns)
+
+
+def _connection_marks(send) -> tuple:
+    return (
+        send.attrs[telemetry_keys.ATTR_WIRE_NEW_CONNECTION],
+        send.attrs.get(telemetry_keys.ATTR_WIRE_ENDPOINT),
+        telemetry_keys.ATTR_WIRE_CONNECT_MS in send.attrs,
+    )
+
+
+def test_only_the_first_send_on_a_connection_carries_the_dialed_endpoint_and_connect_time(tmp_path):
+    conn = _connection(_ready('only'), _answer({'action_data': [1]}), _answer({'action_data': [2]}))
+    fake = _FakeWire(conn)
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-connection'):
+        session = InferenceClient(fake, _ADDRESS).new_session()
+        session.infer({'image': 'a'})
+        session.infer({'image': 'b'})
+    endpoint = fake.session_url(_ADDRESS)
+    assert [_connection_marks(send) for send in _wire_sends(tmp_path)] == [(True, endpoint, True), (False, None, False)]
+
+
+def test_the_first_send_after_a_reconnect_is_on_a_new_connection(tmp_path):
+    dropped = _connection(_ready('first'), wire.PeerDisconnected('dropped'))
+    reopened = _connection(_ready('second'), _answer({'action_data': [1]}), _answer({'action_data': [2]}))
+    fake = _FakeWire(dropped, reopened)
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-reconnect'):
+        session = InferenceClient(fake, _ADDRESS).new_session()
+        session.infer({'image': 'a'})
+        session.infer({'image': 'b'})
+    marks = [send.attrs[telemetry_keys.ATTR_WIRE_NEW_CONNECTION] for send in _wire_sends(tmp_path)]
+    assert marks == [True, True, False]
+
+
 @pytest.mark.parametrize('transport', ['websocket', 'grpc'])
 def test_bare_commands_cross_the_wire_as_typed_commands(start_server, make_mock_model, runtime, transport, tmp_path):
     pose = [0.4, 0.0, 0.6, 1, 0, 0, 0, 1, 0, 0, 0, 1]
     model = make_mock_model([{keys.ROBOT_COMMAND: {'type': 'cartesian_pos', 'pose': pose}}], {})
-    server = start_server(model, PolicyDeployment(ChunkedSchedule(fps=10)), grpc=transport == 'grpc')
+    server = start_server(
+        model,
+        PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10))),
+        grpc=transport == 'grpc',
+    )
     address = server.ws()[1] if transport == 'websocket' else server.grpc()[1]
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'remote-stack'):
         run = runtime.start(RemotePolicy(transport, address))
@@ -1084,13 +2208,84 @@ def test_bare_commands_cross_the_wire_as_typed_commands(start_server, make_mock_
     for parent_name in (
         telemetry_keys.SPAN_POLICY_INFER,
         telemetry_keys.SPAN_POLICY_SUBMIT,
-        'chunked_schedule',
+        'inference_schedule',
+        'trajectory_player',
+        'sequential',
         'remote_policy',
     ):
         assert span.parent_id is not None
         span = spans[span.parent_id]
         assert span.name == parent_name
     assert span.parent_id is None
+
+
+@pytest.mark.parametrize('transport', ['websocket', 'grpc'])
+def test_a_legacy_command_mapping_with_no_positions_fails_as_a_policy_command_error(
+    start_server, make_mock_model, runtime, transport
+):
+    model = make_mock_model([{keys.ROBOT_COMMAND: {'type': 'joint_pos'}}], {})
+    server = start_server(
+        model,
+        PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10))),
+        grpc=transport == 'grpc',
+    )
+    address = server.ws()[1] if transport == 'websocket' else server.grpc()[1]
+    run = runtime.start(RemotePolicy(transport, address))
+    try:
+        run.send({})
+        assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+        with pytest.raises(PolicyCommandError) as raised:
+            run.send({})
+        assert isinstance(raised.value.__cause__, KeyError)
+    finally:
+        runtime.close()
+        run.close()
+
+
+def test_a_v3_answer_whose_command_channel_name_is_bytes_fails_as_a_policy_command_error(runtime):
+    policy, session = _mock_remote_policy(CHUNKED_STACK, infer_return=[{keys.ROBOT_COMMAND.encode(): [0.0] * 7}])
+    session.protocol_version = protocol.ProtocolVersion.V3
+    run = runtime.start(policy)
+    try:
+        with pytest.raises(PolicyCommandError) as raised:
+            run.send({})
+            runtime.wait(timeout_sec=5)
+            run.send({})
+        assert isinstance(raised.value.__cause__, TypeError)
+    finally:
+        runtime.close()
+        run.close()
+
+
+@pytest.mark.parametrize(
+    'metadata',
+    [[offboard_keys.LOCAL_STACK], {**CHUNKED_STACK, policy_keys.COMPRESS_IMAGES: np.array([True, False])}],
+    ids=['not-a-mapping', 'compress-flag-with-no-truth-value'],
+)
+def test_server_metadata_this_client_cannot_read_fails_as_a_policy_command_error_before_inference(runtime, metadata):
+    policy, session = _mock_remote_policy(metadata)
+    with pytest.raises(PolicyCommandError, match='metadata that the server states'):
+        runtime.start(policy)
+    session.infer.assert_not_called()
+    session.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    'failure', [RuntimeError('Server error: model failed'), wire.PeerDisconnected('closed'), TimeoutError('stalled')]
+)
+def test_a_server_error_or_a_lost_connection_reaches_the_caller_unchanged(runtime, failure):
+    policy, session = _mock_remote_policy(CHUNKED_STACK)
+    session.infer.side_effect = failure
+    run = runtime.start(policy)
+    try:
+        with pytest.raises(type(failure)) as raised:
+            run.send({})
+            runtime.wait(timeout_sec=5)
+            run.send({})
+        assert raised.value is failure
+    finally:
+        runtime.close()
+        run.close()
 
 
 def test_a_client_refuses_a_wire_handed_the_other_wire_address():
@@ -1104,12 +2299,48 @@ def test_a_client_refuses_a_wire_handed_the_other_wire_address():
         InferenceClient(websocket.WebsocketUnixClientWire(), _ADDRESS)
 
 
-def test_a_websocket_port_that_never_answers_is_named_at_the_deadline():
+def test_a_websocket_port_that_never_answers_is_named_once_at_the_deadline():
     """Nothing listens on port 1; the refused connect is a backend that is not ready, and the deadline ends it."""
     address = dataclasses.replace(_ADDRESS, port=1)
     client = InferenceClient(websocket.WebsocketClientWire(), address, open_timeout=0.2, connect_deadline=0.0)
-    with pytest.raises(TimeoutError, match='ws://localhost:1'):
+    with pytest.raises(TimeoutError) as timed_out:
         client.new_session()
+
+    assert str(timed_out.value).count('ws://localhost:1/') == 1
+
+
+# What a wall-clock test grants past a deadline: a thread start and a closed socket, on a loaded machine.
+_DEADLINE_SLACK_S = 2.0
+
+
+def test_a_port_that_never_accepts_ends_the_opening_by_the_connect_deadline(never_accepting_port):
+    address = dataclasses.replace(_ADDRESS, port=never_accepting_port)
+    client = InferenceClient(websocket.WebsocketClientWire(), address, open_timeout=10.0, connect_deadline=0.5)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match=f'ws://localhost:{never_accepting_port}'):
+        client.new_session()
+
+    assert time.monotonic() - started < 0.5 + _DEADLINE_SLACK_S
+
+
+def test_a_server_that_accepts_and_never_answers_ends_the_opening_by_the_connect_deadline(silent_websocket_port):
+    address = dataclasses.replace(_ADDRESS, port=silent_websocket_port)
+    client = InferenceClient(websocket.WebsocketClientWire(), address, connect_deadline=0.5)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match=f'ws://localhost:{silent_websocket_port}'):
+        client.new_session()
+
+    assert time.monotonic() - started < 0.5 + _DEADLINE_SLACK_S
+
+
+def test_a_server_that_answers_no_close_ends_the_opening_by_the_connect_deadline(unanswering_websocket_port):
+    address = dataclasses.replace(_ADDRESS, port=unanswering_websocket_port)
+    client = InferenceClient(websocket.WebsocketClientWire(), address, connect_deadline=0.5)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match=f'ws://localhost:{unanswering_websocket_port}'):
+        client.new_session()
+
+    assert time.monotonic() - started < 0.5 + _DEADLINE_SLACK_S
 
 
 def test_a_wire_no_registry_member_carries_is_refused():
@@ -1165,7 +2396,9 @@ class TestEveryWireSpendsTheCallersBudgetOnce:
         budget = 2.0
         address = keepalive_server(delay_s=0.5)
         with (
-            patch('positronic_wire.websocket.time.monotonic', side_effect=self._clock_after_a_connect_that_took(1.8)),
+            patch(
+                'positronic_wire.websocket.time', SimpleNamespace(monotonic=self._clock_after_a_connect_that_took(1.8))
+            ),
             pytest.raises(wire.ConnectRefused),
         ):
             websocket.WebsocketClientWire().keepalive(address, None, budget)
@@ -1173,7 +2406,9 @@ class TestEveryWireSpendsTheCallersBudgetOnce:
     def test_the_websocket_wire_takes_an_answer_inside_what_the_connect_left(self, keepalive_server):
         budget = 2.0
         address = keepalive_server(delay_s=0.0)
-        with patch('positronic_wire.websocket.time.monotonic', side_effect=self._clock_after_a_connect_that_took(1.0)):
+        with patch(
+            'positronic_wire.websocket.time', SimpleNamespace(monotonic=self._clock_after_a_connect_that_took(1.0))
+        ):
             assert websocket.WebsocketClientWire().keepalive(address, None, budget) is None
 
     def test_the_grpc_wire_gives_the_call_what_the_channel_left(self):
@@ -1193,3 +2428,51 @@ class TestEveryWireSpendsTheCallersBudgetOnce:
 
         given = unary.call_args.kwargs['timeout']
         assert given <= budget - on_the_channel, f'the channel spent {on_the_channel}s and the call still got {given}s'
+
+
+class _EndingModel(FixedModel):
+    def __call__(self, obs: Obs, *, session_id: str):
+        self.observations.append(obs)
+        pose = np.array([0.1, -0.2, 0.3, 1.0, 0.0, 0.0, 0.0, 0.5])
+        return [{'action': pose}, {'action': pose, policy_keys.END: 'complete'}]
+
+
+@pytest.mark.parametrize('transport', ['websocket', 'grpc'])
+@pytest.mark.parametrize('side', ['server', 'client'])
+def test_an_end_command_in_the_codec_ends_the_client_run_when_its_element_plays(served, transport, side):
+    codec = codecs.absolute_pos_action.override(tgt_ee_pose_key='pose', tgt_grip_key='grip').instantiate()
+    codec = codec & EndCommand()
+    if side == 'server':  # openpi, galaxea, lerobot: the action codec is the deployment codec
+        placement = {
+            'codec': codec,
+            'local': Sequential(
+                EndOnField(),
+                TrajectoryPlayer(replan_on_error=True),
+                ChunkedSchedule(fps=10),
+                TransformImages(640, 640, mode=ResizeMode.BOUND),
+            ),
+        }
+    else:  # dreamzero: the action codec sits in the client stack, inside the schedule
+        placement = {
+            'local': Sequential(EndOnField(), TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10), codec)
+        }
+    address, _, _ = served(model=_EndingModel(), transport=transport, **placement)
+    now = [0]
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    run = runtime.start(RemotePolicy(transport, address))
+    try:
+        run.send({})
+        assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+        first = run.send({})
+        assert first is not None
+        assert keys.ROBOT_COMMAND in first.commands and policy_keys.END not in first.commands
+        now[0] = 100_000_000
+        last = run.send({})
+        assert last is not None
+        assert keys.ROBOT_COMMAND in last.commands and policy_keys.END not in last.commands
+        with pytest.raises(StopIteration) as end:
+            run.send({})
+        assert end.value.value is PolicyEnd.COMPLETE
+    finally:
+        runtime.close()
+        run.close()

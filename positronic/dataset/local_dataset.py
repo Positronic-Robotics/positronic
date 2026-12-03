@@ -1,27 +1,32 @@
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import platform
 import shutil
 import sys
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Iterator
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, suppress
 from functools import lru_cache, partial
 from importlib import metadata as importlib_metadata
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
+import pos3
 from eval_vocabulary.episode import META_FILE, SIGNAL_FILE_SUFFIX, STATIC_FILE
 
 from positronic.utils.git import get_package_git_state
 from positronic.utils.lazy import LazyDict
 
 from .dataset import ConcatDataset, Dataset, DatasetWriter
-from .edits import EditedDataset
+from .edits import EDITS_FILE, EditedDataset
 from .episode import (
     EPISODE_SCHEMA_VERSION,
     META_CREATED_TS_NS,
@@ -38,9 +43,19 @@ from .episode import (
 from .signal import Signal
 from .time import Time
 from .vector import SimpleSignal, SimpleSignalWriter
-from .video import DEFAULT_VIDEO_ENCODER, VideoEncoder, VideoSignal, VideoSignalWriter
+from .video import DEFAULT_VIDEO_ENCODER, FrameSize, VideoEncoder, VideoSignal, VideoSignalWriter
 
 UNFINISHED_MARKER = '.unfinished'
+
+
+def sync_recording_dir(output_dir: str) -> Path:
+    """Mirror the directory a run records into, and return its local path."""
+    # The remote side can hold keys this run never downloaded: another writer's episodes, or edits appended since.
+    # So the mirror deletes no remote key. With no remote delete, an uploaded `.unfinished` outlives the local one
+    # and hides the finished episode, and a stale `edits.jsonl` overwrites the newer remote one, so neither uploads.
+    return pos3.sync(
+        output_dir, sync_on_error=True, delete_remote=False, upload_exclude=[UNFINISHED_MARKER, EDITS_FILE]
+    )
 
 
 def _is_numeric_dir(p: Path) -> bool:
@@ -74,7 +89,7 @@ def _cached_env_writer_info() -> dict:
         info['version'] = importlib_metadata.version('positronic')
     except Exception:
         info['version'] = ''
-    git_state = get_package_git_state()
+    git_state = get_package_git_state('positronic')
     if git_state is not None:
         info['git'] = git_state
     return info
@@ -91,6 +106,7 @@ class DiskEpisodeWriter(EpisodeWriter):
         created_ts_ns: int | None = None,
         uid: str | None = None,
         video_encoder: VideoEncoder = DEFAULT_VIDEO_ENCODER,
+        video_frame_sizes: Mapping[str, FrameSize] = MappingProxyType({}),
     ) -> None:
         """Initialize episode writer.
 
@@ -102,6 +118,8 @@ class DiskEpisodeWriter(EpisodeWriter):
             uid: Optional episode identity (defaults to a fresh uuid4 hex).
                 Use this to preserve identity when copying an existing recording.
             video_encoder: The encoder for video signals.
+            video_frame_sizes: The frame size of each video signal whose encoder opens here, before its first frame.
+                A signal whose first frame has another size opens a new encoder.
         """
         self._path = directory
         assert not self._path.exists(), f'Writing to existing directory {self._path}'
@@ -110,6 +128,9 @@ class DiskEpisodeWriter(EpisodeWriter):
         _mark_unfinished(self._path)
 
         self._writers: dict[str, SimpleSignalWriter | VideoSignalWriter] = {}
+        self._chunk_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f'chunks:{directory.name}')
+        # Video writers with an open encoder, until the first frame of their signal
+        self._waiting: dict[str, VideoSignalWriter] = {}
         # Accumulated static items to be stored in a single static.json
         self._static_items: dict[str, Any] = {}
         self._finished = False
@@ -131,9 +152,35 @@ class DiskEpisodeWriter(EpisodeWriter):
         }
         self._meta[META_PATH] = str(self._path.resolve(strict=True))
 
+        try:
+            for name, frame_size in video_frame_sizes.items():
+                writer = self._waiting[name] = self._video_writer(name)
+                writer.open_encoder(frame_size)
+        except Exception:
+            self.abort()
+            raise
+
     @property
     def path(self) -> Path:
         return self._path
+
+    @property
+    def video_frame_sizes(self) -> dict[str, FrameSize]:
+        """The frame size of each video signal that got a frame."""
+        return {
+            name: frame_size
+            for name, writer in self._writers.items()
+            if isinstance(writer, VideoSignalWriter) and (frame_size := writer.frame_size) is not None
+        }
+
+    @staticmethod
+    def _is_video_frame(data: Any) -> bool:
+        return isinstance(data, np.ndarray) and data.dtype == np.uint8 and data.ndim == 3 and data.shape[2] == 3
+
+    def _video_writer(self, signal_name: str) -> VideoSignalWriter:
+        video_path = self._path / f'{signal_name}.mp4'
+        frames_index = self._path / f'{signal_name}.frames{SIGNAL_FILE_SUFFIX}'
+        return VideoSignalWriter(video_path, frames_index, self._video_encoder)
 
     def append(self, signal_name: str, data: Any, timestamps: Time) -> None:
         """Append data to a named signal.
@@ -154,12 +201,17 @@ class DiskEpisodeWriter(EpisodeWriter):
             self._writers[signal_name].append(data, timestamps)
             return
 
-        if isinstance(data, np.ndarray) and data.dtype == np.uint8 and data.ndim == 3 and data.shape[2] == 3:
-            video_path = self._path / f'{signal_name}.mp4'
-            frames_index = self._path / f'{signal_name}.frames{SIGNAL_FILE_SUFFIX}'
-            writer = VideoSignalWriter(video_path, frames_index, self._video_encoder)
-        else:
-            writer = SimpleSignalWriter(self._path / f'{signal_name}{SIGNAL_FILE_SUFFIX}')
+        writer = self._waiting.pop(signal_name, None)
+        if writer is not None and not (self._is_video_frame(data) and data.shape[:2] == writer.frame_size):
+            writer.abort()
+            writer = None
+        if writer is None:
+            if self._is_video_frame(data):
+                writer = self._video_writer(signal_name)
+            else:
+                writer = SimpleSignalWriter(
+                    self._path / f'{signal_name}{SIGNAL_FILE_SUFFIX}', chunk_writer=self._chunk_writer
+                )
 
         try:
             writer.append(data, timestamps)
@@ -205,14 +257,14 @@ class DiskEpisodeWriter(EpisodeWriter):
                 self.abort()
             return
 
-        # Always try to close all signal writers
-        for writer in self._writers.values():
-            try:
-                writer.__exit__(exc_type, exc, tb)
-            except Exception:
-                # Do not suppress exceptions, just ensure we attempt to close others
-                if exc is None:
-                    raise
+        with self._chunk_writer:
+            self._abort_waiting()
+            for writer in self._writers.values():
+                try:
+                    writer.__exit__(exc_type, exc, tb)
+                except Exception:
+                    if exc is None:
+                        raise
 
         if self._aborted:
             return
@@ -239,11 +291,19 @@ class DiskEpisodeWriter(EpisodeWriter):
         if self._finished:
             raise RuntimeError('Cannot abort a finished writer')
 
-        for w in list(self._writers.values()):
-            w.abort()
+        with self._chunk_writer:
+            self._abort_waiting()
+            for w in list(self._writers.values()):
+                w.abort()
 
         shutil.rmtree(self._path, ignore_errors=True)
         self._aborted = True
+
+    def _abort_waiting(self) -> None:
+        """Close each open encoder whose signal got no frame. Such a signal leaves no file."""
+        for writer in self._waiting.values():
+            writer.abort()
+        self._waiting.clear()
 
     @property
     def meta(self) -> dict:
@@ -460,16 +520,35 @@ class LocalDatasetWriter(DatasetWriter):
     """Writer that appends Episodes into a local directory structure.
 
     - Stores episodes under root / {block:012d} / {episode_id:012d}
-    - Scans existing structure on init to continue episode numbering safely.
+    - Exclusively locks the directory and scans existing episode numbers on context entry.
     - `new_episode()` allocates a new episode directory and returns a
       DiskEpisodeWriter.
+    - Each new episode opens its video encoders for the frame sizes of the last closed episode.
     """
 
     def __init__(self, root: Path, *, video_encoder: VideoEncoder = DEFAULT_VIDEO_ENCODER) -> None:
         self.root = root.expanduser()
-        self.root.mkdir(parents=True, exist_ok=True)
-        self._next_episode_id = self._compute_next_episode_id()
+        video_encoder.ensure_available()
         self._video_encoder = video_encoder
+        self._next_episode_id = 0
+        self._lock: ExitStack | None = None
+        self._video_frame_sizes: dict[str, FrameSize] = {}
+
+    def __enter__(self) -> LocalDatasetWriter:
+        if self._lock is not None:
+            raise RuntimeError('Dataset writer is already open')
+        self.root.mkdir(parents=True, exist_ok=True)
+        with ExitStack() as stack:
+            # Lock the directory itself: a lock file in it would go to every mirror of the dataset.
+            lock = os.open(self.root, os.O_RDONLY)
+            stack.callback(os.close, lock)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError(f'Dataset is already open for writing: {self.root}') from exc
+            self._next_episode_id = max(self._next_episode_id, self._compute_next_episode_id())
+            self._lock = stack.pop_all()
+        return self
 
     def _compute_next_episode_id(self) -> int:
         max_id = -1
@@ -493,6 +572,8 @@ class LocalDatasetWriter(DatasetWriter):
             uid: Optional episode identity (defaults to a fresh uuid4 hex).
                 Use this to preserve identity when copying an existing recording.
         """
+        if self._lock is None:
+            raise RuntimeError('Open the dataset writer with a context manager before allocating an episode')
         eid = self._next_episode_id
         self._next_episode_id += 1  # Reserve id immediately
 
@@ -501,11 +582,22 @@ class LocalDatasetWriter(DatasetWriter):
         # responsible for creating it and expects it to not exist yet.
         ep_dir = block_dir / f'{eid:012d}'
 
-        writer = DiskEpisodeWriter(ep_dir, created_ts_ns=created_ts_ns, uid=uid, video_encoder=self._video_encoder)
-        return writer
+        return DiskEpisodeWriter(
+            ep_dir,
+            on_close=self._keep_video_frame_sizes,
+            created_ts_ns=created_ts_ns,
+            uid=uid,
+            video_encoder=self._video_encoder,
+            video_frame_sizes=self._video_frame_sizes,
+        )
+
+    def _keep_video_frame_sizes(self, episode: DiskEpisodeWriter) -> None:
+        self._video_frame_sizes = episode.video_frame_sizes
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        pass
+        if self._lock is not None:
+            self._lock.close()
+            self._lock = None
 
 
 def load_dataset(root: Path) -> EditedDataset:

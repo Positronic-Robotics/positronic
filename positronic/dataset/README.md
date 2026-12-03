@@ -234,7 +234,7 @@ Returned frame type is **decoded uint8 image (H×W×3)**. Decoding is on-demand;
 #### Recording
 `VideoSignalWriter` takes the path to the video file, frame index file, and encoding settings (codec, GOP size, fps).
 
-* Frame dimensions (width, height) are automatically inferred from the first frame.
+* The first frame sets the frame size. `open_encoder(frame_size)` opens the encoder for a size before the first frame.
 * Writer encodes frames to video file using the specified codec (default: H.264).
 * For every input frame, the timestamp is appended to the `frames.parquet` index.
 * The frame number in the video corresponds to the index position in the timestamp array.
@@ -257,7 +257,7 @@ Aborting: `abort()` stops recording, asks each underlying `Signal` writer to abo
 - Purpose: store system-generated, immutable information separate from user static items.
 - Storage: sidecar JSON file `meta.json` inside the `Episode` directory.
 - Accessor: `Episode.meta` (read-only dict). Not included in `Episode.keys` and not accessible via `__getitem__`.
-- Written: immediately on `EpisodeWriter` creation (side-effect of constructing the writer).
+- Written: when the `EpisodeWriter` closes.
 - Contents (concise schema):
   - `schema_version: int` – manifest version (starts at 1).
   - `uid: str` – episode identity (uuid4 hex), stamped at recording time; episodes lacking one derive a stable `ts-<created_ts_ns>` uid from their recording timestamp. Stable across views, copies, and exports; position in a dataset is access, the uid is reference.
@@ -284,8 +284,8 @@ sampled = episode.time[[Time(world=1000), Time(world=2000)]]
 sampled = episode.time[Time(world=1000):Time(world=3000):Time(world=500)]
 ```
 
-`bounds(names)` takes the coordinatewise maximum of eligible signals' starts and ends. No eligible
-signals, or an eligible signal without bounds, raises `ValueError`. Bounds need not identify a
+`bounds(names)` takes the coordinatewise maximum of eligible signals' starts and ends. It skips an
+eligible signal with no samples. No eligible signal with samples raises `ValueError`. Bounds need not identify a
 stored record. Subtract the endpoints to obtain spans; a tick span is a tick count, not nanoseconds.
 
 All queries return a dictionary. Points contain signal values; batches and stepped slices contain

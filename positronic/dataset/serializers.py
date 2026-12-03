@@ -5,7 +5,7 @@ import numpy as np
 
 import pimm
 from positronic import geom, keys
-from positronic.drivers.roboarm import RobotStatus, State
+from positronic.drivers.roboarm import BoxSide, RobotStatus, Setpoint, State
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
     CartesianPosition,
@@ -45,27 +45,41 @@ class Serializers:
         return x.as_vector(geom.Rotation.Representation.QUAT)
 
     @staticmethod
-    def robot_state(state: State) -> dict[str, np.ndarray | RobotStatus]:
-        return {
+    def robot_state(state: State) -> dict[str, np.ndarray | RobotStatus | int | None]:
+        entries: dict[str, np.ndarray | RobotStatus | int | None] = {
             keys.STATUS_SUFFIX: state.status,
             keys.JOINTS_SUFFIX: state.q,
             keys.JOINT_VEL_SUFFIX: state.dq,
             keys.EE_POSE_SUFFIX: Serializers.transform_3d(state.ee_pose),
+            keys.EE_WRENCH_SUFFIX: state.ee_wrench,
         }
+        if (guard := state.guard) is not None:
+            entries |= {
+                keys.GUARD_BINDINGS_SUFFIX: np.array([guard.bindings[side] for side in BoxSide], dtype=np.int64),
+                keys.GUARD_SELF_BINDINGS_SUFFIX: guard.self_bindings,
+                keys.GUARD_DEEPEST_SUFFIX: np.array([guard.deepest[side] for side in BoxSide]),
+                keys.GUARD_COMMITTED_TARGET_SUFFIX: guard.committed_target,
+            }
+        return entries
+
+    @staticmethod
+    def setpoint(setpoint: Setpoint) -> dict[str, np.ndarray | float]:
+        return {keys.JOINTS_SUFFIX: setpoint.q, keys.GRIP_SUFFIX: setpoint.grip}
 
     @staticmethod
     def _mode_entries(mode: ControlModeType) -> dict[str, np.ndarray | int]:
         match mode:
             case PositionControl(stiffness=None):
-                return {'.mode.position_control': 1}
+                return {f'{keys.CONTROL_MODE_SUFFIX}.position_control': 1}
             case PositionControl(stiffness=stiffness):
-                return {'.mode.position_control.stiffness': np.asarray(stiffness)}
-            case Impedance(kq=kq, kqd=kqd, kx=kx, kxd=kxd):
+                return {f'{keys.CONTROL_MODE_SUFFIX}.position_control.stiffness': np.asarray(stiffness)}
+            case Impedance(kq=kq, kqd=kqd, kx=kx, kxd=kxd, frame=frame):
                 return {
-                    '.mode.impedance.kq': np.asarray(kq),
-                    '.mode.impedance.kqd': np.asarray(kqd),
-                    '.mode.impedance.kx': np.asarray(kx),
-                    '.mode.impedance.kxd': np.asarray(kxd),
+                    f'{keys.CONTROL_MODE_SUFFIX}.impedance.kq': np.asarray(kq),
+                    f'{keys.CONTROL_MODE_SUFFIX}.impedance.kqd': np.asarray(kqd),
+                    f'{keys.CONTROL_MODE_SUFFIX}.impedance.kx': np.asarray(kx),
+                    f'{keys.CONTROL_MODE_SUFFIX}.impedance.kxd': np.asarray(kxd),
+                    keys.IMPEDANCE_FRAME_SUFFIX: Serializers.transform_3d(frame),
                 }
 
     # TODO: a command writes only the entries its own form has, so a signal here is sparse — `.mode.*` has
@@ -91,6 +105,11 @@ class Serializers:
         if command.mode is not None:
             entries.update(Serializers._mode_entries(command.mode))
         return entries
+
+    @staticmethod
+    def command(value: Any) -> Any:
+        """Serialize the value of any command channel: a ``CommandType`` through ``robot_command``, else as is."""
+        return Serializers.robot_command(value) if isinstance(value, CommandType) else value
 
     @staticmethod
     def camera_images(data: pimm.shared_memory.NumpySMAdapter) -> np.ndarray:

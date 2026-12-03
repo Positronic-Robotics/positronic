@@ -6,16 +6,45 @@ from pydantic import ValidationError
 from scipy.spatial.transform import Rotation
 
 from positronic import geom, keys
-from positronic.vendors.llm.motion import Motion, MoveTo
+from positronic.vendors.llm.motion import (
+    Motion,
+    MoveArmsPath,
+    MovePath,
+    Waypoint,
+    closest_approach,
+    closest_hand_distances,
+)
+
+# The cases below are written around these bounds, not around the defaults.
+SHORT_BOUNDS = {'max_translation': 0.05, 'max_rotation': math.radians(20), 'linear_speed': 0.05}
+
+
+def played(motion: Motion, start: geom.Transform3D, grip: float, path: list[Waypoint]):
+    held = {None: Waypoint.at(start, grip)}
+    bounded, parts, _ = motion.trajectory({None: start}, held, [{None: waypoint} for waypoint in path])
+    return [targets[None] for targets in bounded], [command for part in parts for command in part]
+
+
+def at(x: float, y: float = 0.0, gripper: float = 0.0) -> Waypoint:
+    return Waypoint(x=x, y=y, z=0, roll=0, pitch=0, yaw=0, gripper=gripper)
+
+
+def arm_command(command: dict, arm: str) -> np.ndarray:
+    return command[keys.arm_channel(keys.ROBOT_COMMAND, arm)].pose.translation
+
+
+def two_arms(left_x: float = 0.0, right_x: float = 0.0, y: float = 0.3):
+    starts = {keys.LEFT_ARM: geom.Transform3D([left_x, y, 0]), keys.RIGHT_ARM: geom.Transform3D([right_x, -y, 0])}
+    return starts, {arm: Waypoint.at(pose, 0) for arm, pose in starts.items()}
 
 
 @pytest.mark.parametrize('quaternion_sign', [1, -1])
 def test_motion_uses_short_rotation_path_and_respects_speed(quaternion_sign):
     start = geom.Transform3D([0, 0, 0], geom.Rotation.from_euler([0, 0, math.radians(179)]))
     start.rotation = geom.Rotation.from_quat(quaternion_sign * start.rotation.as_quat)
-    target = MoveTo(x=0.05, y=0, z=0, roll=0, pitch=0, yaw=math.radians(-179), gripper=0.7, note='approach')
-    motion = Motion()
-    bounded, trajectory = motion.trajectory(start, target)
+    target = Waypoint(x=0.05, y=0, z=0, roll=0, pitch=0, yaw=math.radians(-179), gripper=0.7)
+    motion = Motion(**SHORT_BOUNDS)
+    (bounded,), trajectory = played(motion, start, 0.7, [target])
     assert bounded == target
     previous, previous_time = start, 0
     for index, action in enumerate(trajectory, 1):
@@ -38,17 +67,16 @@ def test_motion_uses_short_rotation_path_and_respects_speed(quaternion_sign):
 def test_translation_clamps_distance_preserving_direction(offset):
     start = geom.Transform3D([0.3, -0.2, 0.1])
     x, y, z = start.translation + offset
-    target = MoveTo(x=x, y=y, z=z, roll=0, pitch=0, yaw=0, gripper=0.7, note='approach')
+    target = Waypoint(x=x, y=y, z=z, roll=0, pitch=0, yaw=0, gripper=0.7)
     original = target.model_dump()
-    motion = Motion()
-    bounded, trajectory = motion.trajectory(start, target)
+    motion = Motion(**SHORT_BOUNDS)
+    (bounded,), trajectory = played(motion, start, 0.7, [target])
     offset = np.asarray(offset)
     distance = math.hypot(*offset)
     expected = offset / distance * motion.max_translation if distance > motion.max_translation else offset
     np.testing.assert_allclose(bounded.pose.translation, start.translation + expected)
     assert target.model_dump() == original
     assert bounded.gripper == target.gripper
-    assert bounded.note == target.note
     if distance < motion.max_translation:
         assert bounded == target
     previous, previous_time = start, 0
@@ -71,9 +99,9 @@ def test_rotation_clamps_shortest_arc_independently_of_translation(quaternion_si
     start = geom.Transform3D([0, 0, 0], geom.Rotation.from_rotation_matrix(initial.as_matrix()))
     start.rotation = geom.Rotation.from_quat(quaternion_sign * start.rotation.as_quat)
     roll, pitch, yaw = requested.as_euler('xyz')
-    target = MoveTo(x=0.2, y=0, z=0, roll=roll, pitch=pitch, yaw=yaw, gripper=0.3, note='turn')
-    motion = Motion()
-    bounded, trajectory = motion.trajectory(start, target)
+    target = Waypoint(x=0.2, y=0, z=0, roll=roll, pitch=pitch, yaw=yaw, gripper=0.3)
+    motion = Motion(**SHORT_BOUNDS)
+    (bounded,), trajectory = played(motion, start, 0.3, [target])
     relative = initial.inv() * requested
     fraction = min(1, motion.max_rotation / relative.magnitude()) if relative.magnitude() > 0 else 1
     expected = initial * Rotation.from_rotvec(relative.as_rotvec() * fraction)
@@ -89,16 +117,141 @@ def test_rotation_clamps_shortest_arc_independently_of_translation(quaternion_si
     np.testing.assert_allclose(previous.as_matrix(), expected.as_matrix(), atol=1e-9)
 
 
+def test_each_waypoint_is_clamped_from_the_previous_clamped_waypoint():
+    motion = Motion(**SHORT_BOUNDS)
+    path = [Waypoint(x=x, y=0, z=0, roll=0, pitch=0, yaw=0, gripper=0) for x in (0.2, 0.02)]
+    bounded, trajectory = played(motion, geom.Transform3D([0, 0, 0]), 0, path)
+    assert [waypoint.x for waypoint in bounded] == pytest.approx([0.05, 0.02])
+    xs = [action[keys.ROBOT_COMMAND].pose.translation[0] for action in trajectory]
+    assert max(xs) == pytest.approx(0.05)
+    assert xs[-1] == pytest.approx(0.02)
+    assert len(trajectory) == round((0.05 + 0.03) / motion.linear_speed * motion.fps)
+
+
+@pytest.mark.parametrize('grip', [0.0, 1.0])
+def test_a_waypoint_that_changes_the_gripper_holds_still_at_it(grip):
+    motion = Motion(**SHORT_BOUNDS)
+    path = [
+        Waypoint(x=0.01, y=0, z=0, roll=0, pitch=0, yaw=0, gripper=0),
+        Waypoint(x=0.01, y=0, z=0, roll=0, pitch=0, yaw=0, gripper=1),
+        Waypoint(x=0.01, y=0, z=0.01, roll=0, pitch=0, yaw=0, gripper=1),
+    ]
+    _, trajectory = played(motion, geom.Transform3D([0, 0, 0]), grip, path)
+    hold = math.ceil(motion.grip_hold * motion.fps)
+    segment = round(0.01 / motion.linear_speed * motion.fps)
+    holds = (grip != 0) + 1
+    assert len(trajectory) == 2 * segment + 1 + holds * hold
+    closing = trajectory[-segment - hold :]
+    assert [action[keys.TARGET_GRIP] for action in closing] == [1] * len(closing)
+    np.testing.assert_allclose(closing[0][keys.ROBOT_COMMAND].pose.translation, [0.01, 0, 0])
+    np.testing.assert_allclose(closing[hold - 1][keys.ROBOT_COMMAND].pose.translation, [0.01, 0, 0])
+    np.testing.assert_allclose(trajectory[-1][keys.ROBOT_COMMAND].pose.translation, [0.01, 0, 0.01])
+
+
 @pytest.mark.parametrize(
     'change', [{'x': float('nan')}, {'yaw': float('inf')}, {'gripper': 2}, {'extra': 1}, {'x': '0'}]
 )
 def test_invalid_tool_numbers_cannot_reach_motion(change):
-    values = {'x': 0, 'y': 0, 'z': 0, 'roll': 0, 'pitch': 0, 'yaw': 0, 'gripper': 0, 'note': 'approach'}
+    values = {'x': 0, 'y': 0, 'z': 0, 'roll': 0, 'pitch': 0, 'yaw': 0, 'gripper': 0}
     with pytest.raises(ValidationError):
-        MoveTo(**(values | change))
+        Waypoint(**(values | change))
 
 
-@pytest.mark.parametrize('change', [{'fps': 0}, {'max_translation': float('inf')}, {'linear_speed': 0.00001}])
+@pytest.mark.parametrize('waypoints', [[], [{}]])
+def test_a_path_needs_a_waypoint_and_an_arm_waypoint_needs_an_arm(waypoints):
+    with pytest.raises(ValidationError):
+        MovePath(waypoints=waypoints, note='approach')
+    with pytest.raises(ValidationError):
+        MoveArmsPath(waypoints=waypoints, note='approach')
+
+
+def test_arms_reach_each_waypoint_together_at_the_pace_of_the_slower_arm():
+    motion = Motion(**SHORT_BOUNDS)
+    parts = motion.trajectory(*two_arms(), [{'left': at(0.04, 0.3), 'right': at(0.01, -0.3)}]).parts
+    (segment,) = parts
+    assert len(segment) == round(0.04 / motion.linear_speed * motion.fps)
+    left = [arm_command(command, keys.LEFT_ARM) for command in segment]
+    right = [arm_command(command, keys.RIGHT_ARM) for command in segment]
+    np.testing.assert_allclose(left[len(segment) // 2 - 1], [0.02, 0.3, 0])
+    np.testing.assert_allclose(right[len(segment) // 2 - 1], [0.005, -0.3, 0])
+    np.testing.assert_allclose([left[-1], right[-1]], [[0.04, 0.3, 0], [0.01, -0.3, 0]])
+    assert {command[keys.arm_channel(keys.TARGET_GRIP, keys.LEFT_ARM)] for command in segment} == {0}
+
+
+def test_a_gripper_change_of_one_arm_holds_every_hand_still():
+    motion = Motion(**SHORT_BOUNDS)
+    _, hold = motion.trajectory(*two_arms(), [{'right': at(0.01, -0.3, gripper=1)}]).parts
+    assert len(hold) == math.ceil(motion.grip_hold * motion.fps)
+    np.testing.assert_allclose(arm_command(hold[0], keys.LEFT_ARM), [0, 0.3, 0])
+    np.testing.assert_allclose(arm_command(hold[-1], keys.RIGHT_ARM), [0.01, -0.3, 0])
+    grips = [hold[0][keys.arm_channel(keys.TARGET_GRIP, arm)] for arm in keys.BIMANUAL_ARMS]
+    assert grips == [0, 1]
+
+
+def test_an_arm_that_a_waypoint_leaves_out_holds_its_previous_clamped_target():
+    motion = Motion(**SHORT_BOUNDS)
+    bounded, parts, _ = motion.trajectory(*two_arms(), [{'left': at(1.0, 0.3)}, {'right': at(0.01, -0.3)}])
+    assert [targets[keys.LEFT_ARM].x for targets in bounded] == pytest.approx([0.05, 0.05])
+    np.testing.assert_allclose(arm_command(parts[-1][-1], keys.LEFT_ARM), [0.05, 0.3, 0])
+
+
+@pytest.mark.parametrize('held_x,clamped', [(1.0, True), (0.04, False)])
+def test_a_left_out_arm_is_clamped_from_its_measured_pose_toward_its_held_target(held_x, clamped):
+    starts, held = two_arms()
+    held = {**held, keys.LEFT_ARM: at(held_x, 0.3)}
+    trajectory = Motion(**SHORT_BOUNDS).trajectory(starts, held, [{'right': at(0.01, -0.3)}])
+    assert trajectory.bounded[0][keys.LEFT_ARM].x == pytest.approx(min(held_x, 0.05))
+    assert trajectory.clamped is clamped
+
+
+def test_the_closest_hands_are_measured_along_the_path_and_one_arm_has_no_partner():
+    motion = Motion(**SHORT_BOUNDS)
+    starts, held = two_arms(right_x=0.04, y=0.05)
+    crossing = motion.trajectory(starts, held, [{'left': at(0.04, 0.05), 'right': at(0, -0.05)}])
+    assert closest_hand_distances(starts, crossing.parts, keys.BIMANUAL_ARMS) == {
+        keys.BIMANUAL_ARMS: pytest.approx(0.1)
+    }
+    start = geom.Transform3D([0, 0, 0])
+    alone = motion.trajectory({None: start}, {None: Waypoint.at(start, 0)}, [{None: at(0.01)}]).parts
+    assert closest_hand_distances({None: start}, alone, keys.ONE_ARM) == {}
+
+
+def test_the_closest_hands_are_measured_between_the_commands_and_from_the_measured_hands():
+    starts = {keys.LEFT_ARM: geom.Transform3D([-0.003, 0.05, 0]), keys.RIGHT_ARM: geom.Transform3D([0.003, -0.0499, 0])}
+    held = {arm: Waypoint.at(pose, 0) for arm, pose in starts.items()}
+    swing = Motion(**SHORT_BOUNDS).trajectory(starts, held, [{'left': at(0.003, 0.05), 'right': at(-0.003, -0.0499)}])
+    assert closest_hand_distances(starts, swing.parts, keys.BIMANUAL_ARMS) == {
+        keys.BIMANUAL_ARMS: pytest.approx(0.0999, abs=1e-9)
+    }
+
+
+@pytest.mark.parametrize(
+    'start,end,expected',
+    [
+        ((0.0, 0.1), (0.0, 0.1), 0.1),
+        ((0.0, 0.1), (0.0, 0.3), 0.1),
+        ((0.0, 0.3), (0.0, 0.1), 0.1),
+        ((0.0, 0.1), (0.0, -0.3), 0.0),
+        ((0.1, 0.0), (0.0, 0.1), math.sqrt(0.005)),
+        ((-0.003, 0.08), (0.003, 0.08), 0.08),
+    ],
+)
+def test_the_closest_approach_is_the_shortest_length_on_the_line_from_start_to_end(start, end, expected):
+    assert closest_approach(np.array(start), np.array(end)) == pytest.approx(expected)
+
+
+def test_a_gripper_hold_is_a_part_of_its_own():
+    motion = Motion(**SHORT_BOUNDS)
+    path = [{None: Waypoint(x=0.01, y=0, z=0, roll=0, pitch=0, yaw=0, gripper=g)} for g in (0, 1)]
+    start = geom.Transform3D([0, 0, 0])
+    parts = motion.trajectory({None: start}, {None: Waypoint.at(start, 0)}, path).parts
+    assert [len(part) for part in parts] == [5, 1, math.ceil(motion.grip_hold * motion.fps)]
+    assert {command[keys.TARGET_GRIP] for command in parts[-1]} == {1}
+
+
+@pytest.mark.parametrize(
+    'change', [{'fps': 0}, {'max_translation': float('inf')}, {'linear_speed': 0.00001}, {'max_waypoints': 0.5}]
+)
 def test_invalid_motion_configuration_fails(change):
     with pytest.raises(ValueError):
         Motion(**change)
@@ -107,13 +260,13 @@ def test_invalid_motion_configuration_fails(change):
 @pytest.mark.parametrize('change', [{'fps': 0.1}, {'max_translation': 0.5}, {'max_translation': 0.45, 'fps': 1.25}])
 def test_motion_duration_bound_includes_sampling_and_expiry(change):
     with pytest.raises(ValueError, match='10 second trajectory'):
-        Motion(**change)
+        Motion(**SHORT_BOUNDS | change)
 
 
 @pytest.mark.parametrize(('fps', 'max_translation'), [(0.2, 0.05), (2, 0.475)])
 def test_motion_can_expire_at_duration_bound(fps, max_translation):
-    motion = Motion(max_translation=max_translation, fps=fps)
+    motion = Motion(**SHORT_BOUNDS | {'max_translation': max_translation, 'fps': fps})
     start = geom.Transform3D([0, 0, 0])
-    target = MoveTo(x=max_translation, y=0, z=0, roll=0, pitch=0, yaw=0, gripper=0, note='approach')
-    _, trajectory = motion.trajectory(start, target)
+    target = Waypoint(x=max_translation, y=0, z=0, roll=0, pitch=0, yaw=0, gripper=0)
+    _, trajectory = played(motion, start, 0, [target])
     assert (len(trajectory) + 1) / motion.fps == pytest.approx(10)

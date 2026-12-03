@@ -1,26 +1,51 @@
+import asyncio
+import contextlib
 import json
+import threading
+import time
+from collections.abc import Awaitable, Callable, Iterator
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
 import pytest
+from openpi_client import msgpack_numpy
+from platform_client.policy_container import WARMUP_DEADLINE_S
+from websockets.asyncio.server import Server, ServerConnection, serve
+from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 
 from positronic import geom, keys
+from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import CartesianDelta
+from positronic.drivers.roboarm.models import (
+    FRANKA_HAND_FRAME,
+    GRIPPER_SITE,
+    PANDA_HAND_FRAME,
+    EEFrame,
+    parse_ee_frames,
+)
+from positronic.offboard import server_utils
 from positronic.policy.codecs import ACTION
 from positronic.policy.spec import from_spec
 from positronic.vendors import openpi
 from positronic.vendors.openpi import codecs
+from positronic.vendors.openpi.server import COMMANDS, PREALLOCATE_ENV, DeadlineWebsocketClientPolicy, OpenpiSubprocess
 
-pytest.importorskip('openpi_client')
 
-from positronic.vendors.openpi.server import COMMANDS, PREALLOCATE_ENV, OpenpiSubprocess
+def _stub_popen(monkeypatch) -> mock.Mock:
+    """The ``subprocess.Popen`` of the openpi server module, which spawns nothing."""
+    popen = mock.Mock()
+    monkeypatch.setattr('positronic.vendors.openpi.server.subprocess', SimpleNamespace(Popen=popen))
+    return popen
 
 
 def _subprocess_env(monkeypatch) -> dict[str, str]:
     """The environment ``start`` gives the openpi subprocess."""
     monkeypatch.setattr(OpenpiSubprocess, '_wait_for_ready', lambda self: None)
-    with mock.patch('subprocess.Popen') as popen:
-        OpenpiSubprocess(checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_positronic_lowmem').start()
+    popen = _stub_popen(monkeypatch)
+    OpenpiSubprocess(
+        checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_positronic_lowmem', infer_timeout=120.0
+    ).start()
     return popen.call_args.kwargs['env']
 
 
@@ -34,6 +59,132 @@ def test_the_preallocation_setting_of_the_environment_reaches_the_subprocess(mon
     monkeypatch.setenv(PREALLOCATE_ENV, 'true')
 
     assert _subprocess_env(monkeypatch)[PREALLOCATE_ENV] == 'true'
+
+
+@pytest.mark.parametrize('name', ['serve', 'ee', 'ee_joints', 'ee_traj', 'ee_joints_traj', 'ee_flip_grip'])
+def test_a_pose_pipeline_that_states_no_frame_fails_to_build(name):
+    with pytest.raises(TypeError, match='ee_frame'):
+        COMMANDS[name].kwargs['pipeline'].instantiate()
+
+
+@pytest.mark.parametrize(
+    'name, offset', [('phail', FRANKA_HAND_FRAME), ('sim_stack', PANDA_HAND_FRAME), ('libero', PANDA_HAND_FRAME)]
+)
+def test_a_bound_checkpoint_states_the_frame_it_was_trained_in(name, offset):
+    deployment = COMMANDS[name].kwargs['pipeline'].instantiate()
+    frame = parse_ee_frames(deployment.meta()[roboarm_keys.EE_FRAMES])[keys.EE_POSE]
+    assert frame == EEFrame(site=GRIPPER_SITE, offset=offset)
+
+
+@contextlib.contextmanager
+def _openpi_server(before_answer: Callable[[], Awaitable[None]]) -> Iterator[int]:
+    """The port of a server that speaks openpi's protocol. It awaits ``before_answer`` before each answer."""
+
+    async def handler(connection: ServerConnection) -> None:
+        await connection.send(msgpack_numpy.Packer().pack({}))
+        async for message in connection:
+            obs = msgpack_numpy.unpackb(message)
+            await before_answer()
+            with contextlib.suppress(ConnectionClosed):
+                await connection.send(msgpack_numpy.Packer().pack({'echo': obs['value']}))
+
+    async def start() -> Server:
+        return await serve(handler, '127.0.0.1', 0)
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    server = asyncio.run_coroutine_threadsafe(start(), loop).result(timeout=5)
+    try:
+        yield server.sockets[0].getsockname()[1]
+    finally:
+        loop.call_soon_threadsafe(server.close)
+        asyncio.run_coroutine_threadsafe(server.wait_closed(), loop).result(timeout=5)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+
+
+@pytest.fixture
+def short_keepalive(monkeypatch):
+    monkeypatch.setattr(DeadlineWebsocketClientPolicy, 'PING_INTERVAL_S', 0.1)
+    monkeypatch.setattr(DeadlineWebsocketClientPolicy, 'PING_TIMEOUT_S', 0.1)
+
+
+@pytest.mark.usefixtures('short_keepalive')
+def test_the_subprocess_client_closes_when_the_subprocess_answers_no_ping():
+    async def block_the_event_loop() -> None:
+        time.sleep(1.0)
+
+    with _openpi_server(block_the_event_loop) as port:
+        client = DeadlineWebsocketClientPolicy(host='127.0.0.1', port=port, infer_timeout=30.0)
+        with pytest.raises(ConnectionClosedError, match='keepalive ping timeout'):
+            client.infer({'value': 1})
+
+
+@pytest.mark.usefixtures('short_keepalive')
+def test_an_inference_that_outlasts_the_keepalive_window_returns_within_the_deadline():
+    with _openpi_server(lambda: asyncio.sleep(0.6)) as port:
+        client = DeadlineWebsocketClientPolicy(host='127.0.0.1', port=port, infer_timeout=5.0)
+        try:
+            assert client.infer({'value': 7}) == {'echo': 7}
+        finally:
+            client._ws.close()
+
+
+@pytest.mark.usefixtures('short_keepalive')
+def test_an_inference_past_the_deadline_fails_and_closes_the_connection():
+    with _openpi_server(lambda: asyncio.sleep(1.5)) as port:
+        client = DeadlineWebsocketClientPolicy(host='127.0.0.1', port=port, infer_timeout=0.5)
+        with pytest.raises(TimeoutError, match=r'no inference result within infer_timeout=0\.5s'):
+            client.infer({'value': 1})
+        with pytest.raises(ConnectionClosed):
+            client.infer({'value': 2})
+
+
+def _first_answer_waits(wait: Callable[[], Awaitable[None]]) -> Callable[[], Awaitable[None]]:
+    """A ``before_answer`` that awaits ``wait`` before the first answer and answers every later one at once."""
+    waited = threading.Event()
+
+    async def before_answer() -> None:
+        if not waited.is_set():
+            waited.set()
+            await wait()
+
+    return before_answer
+
+
+def _subprocess_on(port: int, infer_timeout: float) -> OpenpiSubprocess:
+    return OpenpiSubprocess(
+        checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_droid', infer_timeout=infer_timeout, ws_port=port
+    )
+
+
+@pytest.mark.usefixtures('short_keepalive')
+def test_the_inference_after_a_keepalive_timeout_reaches_the_subprocess_again():
+    async def block_the_event_loop() -> None:
+        time.sleep(1.0)
+
+    with _openpi_server(_first_answer_waits(block_the_event_loop)) as port:
+        subproc = _subprocess_on(port, infer_timeout=30.0)
+        try:
+            with pytest.raises(ConnectionClosedError, match='keepalive ping timeout'):
+                subproc.client.infer({'value': 1})
+            assert subproc.client.infer({'value': 2}) == {'echo': 2}
+        finally:
+            subproc.stop()
+
+
+@pytest.mark.usefixtures('short_keepalive')
+def test_the_inference_after_a_missed_deadline_reaches_the_subprocess_again():
+    with _openpi_server(_first_answer_waits(lambda: asyncio.sleep(1.5))) as port:
+        subproc = _subprocess_on(port, infer_timeout=0.5)
+        try:
+            with pytest.raises(TimeoutError, match='no inference result'):
+                subproc.client.infer({'value': 1})
+            assert subproc.client.infer({'value': 2}) == {'echo': 2}
+        finally:
+            subproc.stop()
 
 
 @pytest.mark.parametrize('dtype', [np.float32, np.float64])
@@ -83,3 +234,34 @@ def test_other_server_presets_preserve_native_predictions(preset):
         chunk = model({}, session_id='test')
 
     np.testing.assert_array_equal(np.stack([record[ACTION] for record in chunk]), predictions, strict=True)
+
+
+class _Clock:
+    """A monotonic clock that each sleep moves forward."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _start_ready_after(monkeypatch, seconds: float) -> None:
+    """Start the subprocess on a fake clock, with a server that accepts connections `seconds` after the start."""
+    clock = _Clock()
+    monkeypatch.setattr(server_utils, 'time', clock)
+    monkeypatch.setattr(OpenpiSubprocess, '_is_ready', lambda self: clock.now >= seconds)
+    _stub_popen(monkeypatch).return_value.poll.return_value = None
+    OpenpiSubprocess(checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_droid', infer_timeout=120.0).start()
+
+
+def test_a_subprocess_that_starts_slower_than_300_s_still_serves(monkeypatch):
+    _start_ready_after(monkeypatch, 301.0)
+
+
+def test_a_subprocess_that_does_not_start_within_the_published_deadline_fails(monkeypatch):
+    with pytest.raises(RuntimeError, match='did not become ready'):
+        _start_ready_after(monkeypatch, WARMUP_DEADLINE_S + 10.0)

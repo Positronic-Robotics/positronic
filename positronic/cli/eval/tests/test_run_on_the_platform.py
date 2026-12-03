@@ -8,12 +8,24 @@ import pytest
 from platform_client import routes
 from platform_client.enums import ErrorCode, OnExhausted, QuotaSubject, ReasonCode, SubmissionStatus
 from platform_client.errors import EVALS_DETAIL, QUOTA_DETAIL, TASKS_DETAIL
-from platform_client.ids import SubmissionId
+from platform_client.eval_plan import Endpoint, EvalPlan, PrivateEval
+from platform_client.ids import OrgSlug, SubmissionId
+from platform_client.leaderboards import (
+    PRIMARY_METRIC,
+    LeaderboardDescriptor,
+    LeaderboardListResponse,
+    LeaderboardRef,
+    LeaderboardSummary,
+    Metric,
+    TagPosition,
+)
 from platform_client.responses import QUOTA_SUBMISSIONS_DAY, QuotaLimit, SubmissionCreateResponse
+from positronic_evals.evals import EvalRef
 
 from positronic.cli.account.gateway import CommandFailed, Fault
 from positronic.cli.conftest import ID, KEY, SUBMISSION, refusal, runs_of_four
 from positronic.cli.eval.run import run
+from positronic.cli.examples.nebius_competition.leaderboards import LEADERBOARD_TAG
 
 
 def _created(status: SubmissionStatus, **fields) -> SubmissionCreateResponse:
@@ -115,6 +127,160 @@ def test_an_eval_the_platform_does_not_offer_is_answered_with_the_ones_it_does(p
     assert f'  {EVALS_DETAIL}: ["fake.smoke", "robolab.public_subset"]' in str(exit_info.value)
 
 
+LEADERBOARD_EVAL = 'fake.leaderboard'
+
+
+def _summary(
+    index: int, eval_name: str | None, *, method: str = 'best_submission', robot: str | None = None
+) -> LeaderboardSummary:
+    """One leaderboard of the tag, at place `index`, that ranks `eval_name`, or no eval where it is None."""
+    return LeaderboardSummary(
+        leaderboard=LeaderboardRef(f'leaderboard-{index}'),
+        title=f'Leaderboard {index}',
+        method=method,
+        tags=[TagPosition(tag=LEADERBOARD_TAG, position=index)],
+        descriptor=LeaderboardDescriptor(
+            eval=EvalRef(eval_name) if eval_name is not None else None,
+            robot=robot,
+            metrics=[Metric(key=PRIMARY_METRIC, name='success_rate', decimals=3)],
+            ranked_by=PRIMARY_METRIC,
+        ),
+    )
+
+
+def _listed(*evals: str | None) -> LeaderboardListResponse:
+    """What `leaderboards.list` answers for the tag: one leaderboard for each of `evals`."""
+    return LeaderboardListResponse(
+        tag=LEADERBOARD_TAG, leaderboards=[_summary(index, name) for index, name in enumerate(evals)]
+    )
+
+
+def test_a_run_that_names_no_eval_runs_the_eval_that_the_tagged_leaderboard_ranks(platform, run_command, capsys):
+    platform.answer_by_route({
+        routes.LEADERBOARDS_LIST: (_listed(LEADERBOARD_EVAL), 200),
+        routes.SUBMISSIONS_CREATE: (_created(SubmissionStatus.pending), 200),
+    })
+
+    run_command(run, policy_image='org/p:v1', transaction_key='retry-1')
+
+    assert platform.paths == [routes.LEADERBOARDS_LIST, routes.SUBMISSIONS_CREATE]
+    assert platform.body['eval'] == LEADERBOARD_EVAL
+    out = capsys.readouterr().out
+    assert f'eval {LEADERBOARD_EVAL}, which the {LEADERBOARD_TAG} leaderboards rank' in out
+
+
+def test_two_leaderboards_over_one_eval_name_that_eval(platform, run_command):
+    platform.answer_by_route({
+        routes.LEADERBOARDS_LIST: (_listed(LEADERBOARD_EVAL, LEADERBOARD_EVAL), 200),
+        routes.SUBMISSIONS_CREATE: (_created(SubmissionStatus.pending), 200),
+    })
+
+    run_command(run, policy_image='org/p:v1')
+
+    assert platform.body['eval'] == LEADERBOARD_EVAL
+
+
+@pytest.mark.parametrize(
+    ('evals', 'named'),
+    [((), 'no eval'), ((None,), 'no eval'), (('fake.one', 'fake.two'), 'fake.one, fake.two')],
+    ids=['none', 'rig-only', 'two'],
+)
+def test_leaderboards_that_rank_no_single_eval_leave_the_eval_to_the_caller(platform, run_command, evals, named):
+    platform.answer_by_route({routes.LEADERBOARDS_LIST: (_listed(*evals), 200)})
+
+    with pytest.raises(
+        CommandFailed, match=f'the {LEADERBOARD_TAG} leaderboards rank {named}: pass --eval=<name>'
+    ) as exit_info:
+        run_command(run, policy_image='org/p:v1')
+
+    assert exit_info.value.fault is Fault.USAGE
+    assert platform.paths == [routes.LEADERBOARDS_LIST]
+    assert dict(platform.request.url.params) == {'tag': LEADERBOARD_TAG}
+
+
+def test_the_leaderboard_read_sends_no_key(platform, run_command):
+    platform.answer_by_route({routes.LEADERBOARDS_LIST: (_listed(), 200)})
+
+    with pytest.raises(CommandFailed):
+        run_command(run, policy_image='org/p:v1')
+
+    assert 'authorization' not in platform.request.headers
+
+
+def test_a_leaderboard_that_ranks_no_eval_does_not_count_beside_one_that_does(platform, run_command):
+    platform.answer_by_route({
+        routes.LEADERBOARDS_LIST: (_listed(None, LEADERBOARD_EVAL), 200),
+        routes.SUBMISSIONS_CREATE: (_created(SubmissionStatus.pending), 200),
+    })
+
+    run_command(run, policy_image='org/p:v1')
+
+    assert platform.body['eval'] == LEADERBOARD_EVAL
+
+
+def test_a_leaderboard_with_a_method_and_a_robot_this_client_has_no_name_for_still_names_its_eval(
+    platform, run_command
+):
+    later = _summary(0, LEADERBOARD_EVAL, method='a_method_this_client_has_no_name_for', robot='A later robot')
+    platform.answer_by_route({
+        routes.LEADERBOARDS_LIST: (LeaderboardListResponse(tag=LEADERBOARD_TAG, leaderboards=[later]), 200),
+        routes.SUBMISSIONS_CREATE: (_created(SubmissionStatus.pending), 200),
+    })
+
+    run_command(run, policy_image='org/p:v1')
+
+    assert platform.body['eval'] == LEADERBOARD_EVAL
+
+
+def test_a_leaderboard_that_the_full_list_read_refuses_still_names_its_eval(platform, run_command):
+    # No metrics breaks a rule of the full descriptor; the run reads the slug and the eval alone.
+    listed = {  # rules-allow: hardcoded-keys — a wire fixture pins the server's spelling
+        'tag': LEADERBOARD_TAG,
+        'leaderboards': [{'leaderboard': 'leaderboard-0', 'descriptor': {'eval': LEADERBOARD_EVAL, 'metrics': []}}],
+    }
+    platform.answer_by_route({
+        routes.LEADERBOARDS_LIST: (listed, 200),
+        routes.SUBMISSIONS_CREATE: (_created(SubmissionStatus.pending), 200),
+    })
+
+    run_command(run, policy_image='org/p:v1')
+
+    assert platform.body['eval'] == LEADERBOARD_EVAL
+
+
+@pytest.mark.parametrize(
+    'unreadable',
+    [{'tag': LEADERBOARD_TAG, 'leaderboards': [{'leaderboard': 'leaderboard-0'}]}, {}],
+    ids=['entry-with-no-descriptor', 'empty-body'],
+)  # rules-allow: hardcoded-keys — a wire fixture pins the server's spelling
+def test_a_leaderboard_answer_the_client_cannot_read_is_the_platforms_fault(platform, run_command, unreadable):
+    platform.answer_by_route({routes.LEADERBOARDS_LIST: (unreadable, 200)})
+
+    with pytest.raises(
+        CommandFailed, match='the platform answered with a response the client cannot read'
+    ) as exit_info:
+        run_command(run, policy_image='org/p:v1')
+
+    assert exit_info.value.fault is Fault.PLATFORM
+    assert platform.paths == [routes.LEADERBOARDS_LIST]
+
+
+def test_a_run_that_names_its_eval_does_not_read_the_leaderboards(platform, run_command):
+    platform.answer(_created(SubmissionStatus.pending))
+
+    run_command(run, eval='fake.smoke', policy_image='org/p:v1')
+
+    assert routes.LEADERBOARDS_LIST not in platform.paths
+
+
+def test_a_private_run_that_names_no_eval_is_refused_before_anything_is_sent(platform, run_command):
+    with pytest.raises(CommandFailed, match='a private run names its eval') as exit_info:
+        run_command(run, policy_image='org/p:v1', org='acme')
+
+    assert exit_info.value.fault is Fault.USAGE
+    assert platform.seen is None
+
+
 @pytest.mark.parametrize(
     ('status', 'code', 'details', 'printed'),
     [
@@ -189,7 +355,14 @@ def test_a_value_the_wire_types_refuse_is_a_refusal_naming_it_rather_than_a_trac
 
 @pytest.mark.parametrize(
     'platform_only',
-    [{'alias': 'demo'}, {'transaction_key': 'k'}, {'platform_url': 'http://x.test'}, {'sample_count': 5}],
+    [
+        {'alias': 'demo'},
+        {'transaction_key': 'k'},
+        {'platform_url': 'http://x.test'},
+        {'sample_count': 5},
+        {'policy_query': 'horizon_sec=0.5'},
+        {'min_vram_gb': 48},
+    ],
 )
 def test_a_local_run_refuses_what_only_a_platform_run_can_mean(platform, run_command, platform_only: dict):
     # The mirror of the check below it: no place may drop another place's arguments in silence.
@@ -204,6 +377,36 @@ def test_the_sample_flags_state_the_sample_the_platform_draws(platform, run_comm
     run_command(run, eval='fake.smoke', policy_image='org/p:v1', sample_percent=10, sample_seed=7)
 
     assert platform.body['sample'] == {'count': None, 'percent': 10, 'seed': 7}
+
+
+def test_a_policy_query_states_the_session_params_of_the_image(platform, run_command):
+    platform.answer(_created(SubmissionStatus.pending))
+
+    run_command(run, eval='fake.smoke', policy_image='org/p:v1', policy_query='horizon_sec=0.5')
+
+    assert [entry['query'] for entry in platform.body['endpoints']] == ['horizon_sec=0.5']
+
+
+def test_min_vram_gb_states_the_gpu_memory_a_private_run_of_the_image_needs(platform, run_command):
+    platform.answer(_created(SubmissionStatus.pending))
+
+    run_command(run, eval='fake.smoke', policy_image='org/p:v1', org='acme', min_vram_gb=48)
+
+    plan = EvalPlan[Endpoint].model_validate(platform.body)
+    assert plan.request_type == PrivateEval(org=OrgSlug('acme'))
+    assert [endpoint.min_vram_gb for endpoint in plan.endpoints] == [48]
+
+
+def test_a_min_vram_gb_below_one_is_refused_before_anything_is_sent(platform, run_command):
+    with pytest.raises(SystemExit, match='min_vram_gb'):
+        run_command(run, eval='fake.smoke', policy_image='org/p:v1', org='acme', min_vram_gb=0)
+    assert platform.seen is None
+
+
+def test_a_policy_query_with_a_leading_question_mark_is_refused_before_anything_is_sent(platform, run_command):
+    with pytest.raises(SystemExit, match='starts with `\\?`'):
+        run_command(run, eval='fake.smoke', policy_image='org/p:v1', policy_query='?horizon_sec=0.5')
+    assert platform.seen is None
 
 
 def test_a_sample_seed_alone_is_refused_before_anything_is_sent(platform, run_command):
@@ -224,7 +427,7 @@ def test_a_run_cannot_be_both_here_and_there(platform, run_command):
     assert platform.seen is None
 
 
-@pytest.mark.parametrize('local_only', [{'timing': True}, {'output_dir': '/tmp/x'}, {'charge_inference_time': False}])
+@pytest.mark.parametrize('local_only', [{'timing': True}, {'output_dir': '/tmp/x'}, {'inference_charge': 'none'}])
 def test_a_platform_run_refuses_what_only_a_local_run_can_mean(platform, run_command, local_only: dict):
     # The platform owns its own trial sweep, output and telemetry, so silently dropping these would
     # hand back a run the caller believes they configured.
@@ -233,7 +436,7 @@ def test_a_platform_run_refuses_what_only_a_local_run_can_mean(platform, run_com
     assert platform.seen is None
 
 
-@pytest.mark.parametrize('already_so', [{'timing': False}, {'charge_inference_time': True}])
+@pytest.mark.parametrize('already_so', [{'timing': False}, {'inference_charge': 'wall'}])
 def test_a_platform_run_takes_a_local_switch_stated_at_what_it_already_does(platform, run_command, already_so: dict):
     # A switch reads the same whether it was left at its default or stated there, and either way asks
     # for what the platform already does, so it refuses neither.

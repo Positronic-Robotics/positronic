@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from positronic_evals.labels import Outcome, Stage
-from positronic_evals.slug import Slugged, members_by_slug, slug_of
-from pydantic import BaseModel, ValidationError
+from positronic_evals.slug import Name, Slugged, members_by_slug, slug_of
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 
 class Holder(BaseModel):
@@ -33,6 +35,21 @@ def test_serialization_carries_the_slug_not_the_int():
 def test_an_unknown_slug_is_rejected(value: str):
     with pytest.raises(ValidationError):
         Holder.model_validate({'stage': value})
+
+
+@pytest.mark.parametrize('value', ['nonsense', 30, Outcome.safety])
+def test_an_unknown_value_gets_one_error_that_lists_the_slugs(value: object):
+    with pytest.raises(ValidationError) as refusal:
+        Holder.model_validate({'stage': value})
+    (error,) = refusal.value.errors()
+    assert error['loc'] == ('stage',)
+    assert all(repr(slug) in error['msg'] for slug in members_by_slug(Stage))
+
+
+def test_the_sentinel_is_refused_as_an_unset_value():
+    with pytest.raises(ValidationError, match='Stage.INVALID is an unset sentinel') as refusal:
+        Holder(stage=Stage.INVALID)
+    assert len(refusal.value.errors()) == 1
 
 
 def test_the_sentinel_is_not_a_wire_value():
@@ -65,3 +82,22 @@ def test_slug_of_is_the_lowercased_name():
 def test_the_generated_schema_advertises_the_slugs():
     schema = Holder.model_json_schema()['properties']['stage']
     assert set(schema.get('enum', [])) == set(members_by_slug(Stage))
+
+
+@pytest.mark.parametrize('value', ['', 'two words'])
+def test_the_base_name_type_refuses_a_value_by_its_class_name(value: str):
+    refusal = f'^not a Name: {re.escape(repr(value))}$'
+    with pytest.raises(ValueError, match=refusal):
+        Name(value)
+    with pytest.raises(ValidationError, match=f'not a Name: {re.escape(repr(value))}'):
+        TypeAdapter(Name).validate_python(value)
+
+
+def test_a_name_refuses_exactly_the_characters_that_str_isspace_names():
+    refused = []
+    for c in map(chr, range(0x110000)):
+        try:
+            Name(f'a{c}b')
+        except ValueError:
+            refused.append(c)
+    assert refused == [c for c in map(chr, range(0x110000)) if c.isspace()]

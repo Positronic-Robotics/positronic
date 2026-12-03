@@ -5,10 +5,13 @@ The wrapper owns transport, sessions, serialization and cleanup. Vendor scripts 
 model directly in the same process and describe the client pipeline as plain data.
 
 ```bash
-uv pip install "positronic-model-server==0.2.3"
-uv pip install "positronic-model-server[websocket]==0.2.3"
-uv pip install "positronic-model-server[grpc]==0.2.3"
+uv pip install positronic-model-server
+uv pip install "positronic-model-server[websocket]"
+uv pip install "positronic-model-server[grpc]"
 ```
+
+To match a `positronic` release, pin the version that its `pyproject.toml` names:
+`positronic-model-server==<version>`.
 
 The core depends on NumPy, Pillow, msgpack and `positronic-wire`'s dependency-free transport
 definitions. The extras select transport libraries independently; combine them as
@@ -23,12 +26,17 @@ This test server returns each observation as a one-element result list:
 ```python
 from positronic_model_server.server import Model, ModelServer, Session
 from positronic_model_server.server_wire import ServedHostPort
-from positronic_model_server.spec import component
+from positronic_model_server.spec import component, sequence
 from positronic_model_server.websocket_wire import WebsocketWire
 
 class EchoSession(Session):
     def __init__(self, fps):
-        super().__init__(component("chunked_schedule", fps=fps))
+        super().__init__(sequence(
+            component("trajectory_player", replan_on_error=True),
+            component("inference_schedule", fps=fps,
+                      request_timing={"reference": "before_end"},
+                      merge={"start": "after_previous"}, latency_estimate=0.0),
+        ))
 
     def infer(self, observation):
         return [observation]
@@ -65,6 +73,22 @@ meaning and completes configuration-specific warm-up. It returns a `Session` onl
 real inference needs no deferred loading or compilation. Warm-up must preserve the intended initial
 session state. A preparation that raises owns cleanup of anything it acquired.
 
+`Model.preparation_cancelled` is a `threading.Event`. The server gives each preparation its own event, and
+sets it when the session can no longer open: its opener left, or the server stops. A preparation that waits
+for an event outside the server, such as a person, watches it and raises `PreparationCancelled`. A model
+that does not wait for such an event ignores it. The server logs any other failure of a preparation with no
+opener as an error. A preparation whose opener left before it began does not run. A session whose
+preparation ends after its opener left is closed. The client sends nothing before `ready`, so the server
+reads the connection during preparation, and sees at once that the opener closed it.
+
+A client names why it opens a session in the session header `positronic-session-purpose`
+(`positronic_wire.wire.SESSION_PURPOSE_HEADER`). A warm-up session has the value `warm-up`
+(`WARM_UP_PURPOSE`). Each wire reads the header, and `ServerConnection.session_purpose` gives its value, or
+`None` when the session has none. The server gives the value to the model as `Model.session_purpose`, as it
+gives `preparation_cancelled`: for one preparation only, and `None` outside a preparation. A model that has no
+use for it ignores it, and a server that does not read the header opens a normal session. The header is not a
+session parameter, so the parameter rule does not apply to it.
+
 The server sends `waiting` messages during preparation, including while another session holds the
 model. It then sends `ready` with a session ID, protocol v3, the pipeline description and metadata:
 
@@ -75,6 +99,8 @@ model. It then sends `ready` with a session ID, protocol v3, the pipeline descri
 
 The client may report any additional metadata and owns how it records or combines that information.
 The server checks description structure without importing client components.
+`Session(max_in_flight=...)` sets the client’s outstanding-call limit and worker count (default one),
+sent as a separate field in the ready handshake. Completed answers occupy capacity until the client reads them.
 
 All model operations run on one worker thread in the server process: load, preparation, inference,
 session cleanup and model cleanup. Each session retains its own settings and history.
@@ -82,6 +108,10 @@ Inference is serialized across all listeners. Queue time is reported separately 
 time. The event loop answers keepalive while the worker is busy; no waiting messages interrupt an
 inference response. A failed inference reports an error and keeps the session open. A malformed
 session request ends that session.
+
+Clients may pipeline inference requests. Each request receives exactly one response, in request
+order, including `None` results and inference errors. No unsolicited application messages may
+interrupt these replies. Pipelining does not require concurrent model execution.
 
 Clients own recovery from reported inference errors. The recommended client behavior is to close
 the affected session and, if retrying, open a fresh session and wait for `ready`. Continuing in the
@@ -120,7 +150,10 @@ and instantiates their implementations:
 from positronic_model_server.spec import component, parallel, sequence
 
 description = sequence(
-    component("chunked_schedule", fps=20),
+    component("trajectory_player", replan_on_error=True),
+    component("inference_schedule", fps=20,
+              request_timing={"reference": "before_end"},
+              merge={"start": "after_previous"}, latency_estimate=0.0),
     parallel(
         component("restrict_image_size", width=320, height=180),
         component("metadata", values={"model": "example"}),

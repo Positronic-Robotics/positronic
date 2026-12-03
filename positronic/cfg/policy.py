@@ -7,7 +7,11 @@ from platform_client.policy_container import AUTH_TOKEN_ENV
 from positronic_model_server.protocol import AUTH_HEADER, bearer
 from positronic_wire.wire import SESSION_PATH, HostPortAddress, UnixSocketAddress
 
+from positronic import keys
 from positronic.policy import RemotePolicy
+from positronic.policy.dagger import Blend, Dagger
+from positronic.teleop.clutch import OperatorPosition
+from positronic.teleop.protocol import DEFAULT_PORT, Arms, default_socket_path, session_query
 from positronic.utils import nebius
 
 
@@ -39,6 +43,43 @@ def socket_address(uds: str, query: str) -> UnixSocketAddress:
 
 
 remote = cfn.Config(RemotePolicy, wire='websocket', address=network_address)
+
+# A person, through the teleop service on this machine: an ordinary remote policy on the socket of the service. A frame
+# waits at most the silence limit of the service, so a short infer timeout bounds it.
+teleop_query = cfn.Config(session_query)
+teleop = remote.override(
+    wire='websocket_unix',
+    address=socket_address.override(uds=str(default_socket_path()), query=teleop_query),
+    infer_timeout=10.0,
+)
+
+dagger = cfn.Config(Dagger, base=remote, manager=teleop)
+# For a simulator only. A released clutch holds the manager's last target, and its mix with the base moves the arm.
+# TODO: Give a hold the weight 1, and check a blend against the step limit in `SwitchHold` (plan PR 18).
+blend = cfn.Config(Blend, base=remote, manager=teleop)
+
+# The views of `cfg.eval.sim.positronic.stack_cubes_collect` that a person teleoperates with, the most useful first.
+TELEOP_COLLECT_CAMERAS = (keys.EXTERIOR_IMAGE, keys.WRIST_UPRIGHT_IMAGE, keys.HANDCAM_RIGHT_IMAGE, keys.WRIST_IMAGE)
+teleop_collect_query = teleop_query.override(
+    operator_position=OperatorPosition.BACK.name, cameras=list(TELEOP_COLLECT_CAMERAS)
+)
+teleop_collect = teleop.override(**{'address.query': teleop_collect_query})
+
+# A person on MolmoSpaces. The eval puts each shoulder camera in one exterior slot at random, so the person sees both
+# exteriors.
+TELEOP_MOLMO_CAMERAS = (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2, keys.WRIST_IMAGE)
+teleop_molmo_query = teleop_query.override(
+    operator_position=OperatorPosition.BACK.name, cameras=list(TELEOP_MOLMO_CAMERAS)
+)
+teleop_molmo = teleop.override(**{'address.query': teleop_molmo_query})
+
+# A person on the bimanual YAM, behind the arms: the left controller drives the left arm, and the right controller the
+# right arm. The cameras of `cfg.embodiment.yam_bimanual` and `cfg.eval.sim.amazon_abc`.
+TELEOP_YAM_CAMERAS = (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)
+teleop_yam_query = teleop_query.override(
+    operator_position=OperatorPosition.BACK.name, arms=Arms.BIMANUAL.name, cameras=list(TELEOP_YAM_CAMERAS)
+)
+teleop_yam = teleop.override(**{'address.query': teleop_yam_query})
 
 
 @cfn.config()
@@ -80,3 +121,10 @@ def file_headers(path: str) -> dict[str, str]:
 authed_remote = cfn.Config(RemotePolicy, address=network_address, headers=bearer_headers)
 nebius_remote = cfn.Config(RemotePolicy, address=network_address, headers=nebius_bearer_headers)
 file_authed_remote = cfn.Config(RemotePolicy, address=network_address, headers=file_headers)
+
+# A person, through a teleop service on another machine: `--policy.address.host` names it. The token in `AUTH_TOKEN_ENV`
+# is the token of the service, and `--policy.headers=None` dials a service with no token.
+# `--policy.address.query=@positronic.cfg.policy.teleop_molmo_query` sets the cameras.
+teleop_network = teleop.override(
+    wire='websocket', address=network_address.override(port=DEFAULT_PORT, query=teleop_query), headers=bearer_headers
+)

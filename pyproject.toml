@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "positronic"
-version = "0.3.0"
+version = "0.4.13"
 description = "Positronic robotics project"
 requires-python = ">=3.11, <3.14"
 readme = { file = "README.md", content-type = "text/markdown" }
@@ -15,6 +15,8 @@ classifiers = [
   "Programming Language :: Python :: 3 :: Only",
 ]
 dependencies = [
+    # The WebRTC peer of the headset video (`positronic.drivers.webrtc`).
+    "aiortc",
     "av",
     "coloredlogs>=15.0.1",
     "configuronic>=0.7.0",
@@ -35,31 +37,30 @@ dependencies = [
     "opentelemetry-api>=1.42",  # no-op span surface; the SDK ships in the `telemetry` extra
     # openpi-client: optional, see [project.optional-dependencies] openpi
     "plotly>=6.5.0",
-    "pos3>=0.3.1",
+    "pos3>=0.5.0",
     # The platform's wire contract, which `positronic eval run --policy-image` and
     # `positronic account` speak. A workspace member in a clone (see [tool.uv.sources]); a released
     # `positronic` resolves it from the index, so the client is published first
     # (.github/workflows/release.yaml). Pinned exactly, because that package guarantees no
     # backwards compatibility: a floating requirement would let a fresh install of THIS release
     # resolve a contract it was never built against.
-    "positronic-platform-client==0.37.1",
+    "positronic-platform-client==0.47.51",
     # The client side of every wire and the facts both ends share. A workspace member in a clone;
     # a released `positronic` resolves it from the index, so it is published first, and it is pinned
     # exactly for the same reason the client is (wire/README.md).
-    "positronic-wire[websocket,grpc]==0.12.0",
-    "positronic-model-server[websocket,grpc]==0.2.3",
+    "positronic-wire[websocket,grpc]==0.12.10",
+    "positronic-model-server[websocket,grpc]==0.3.16",
     # The words an attended rollout records, which the rollouts viewer colours and counts.
-    "positronic-eval-vocabulary==0.4.0",
+    "positronic-eval-vocabulary==0.7.7",
     # The public evals that `positronic eval run` runs here, and the episode lists the MolmoSpaces sim server
     # reads. A workspace member in a clone; pinned exactly for the same reason the client is.
-    "positronic-evals==0.1.0",
-    "psutil",  # `positronic-server` enumerates local interfaces to name a wildcard bind's addresses
+    "positronic-evals==0.2.26",
+    "psutil",  # `positronic-dataset-viewer` enumerates local interfaces to name a wildcard bind's addresses
     "pyarrow",
     "pydantic",
     "pyturbojpeg<2",
     "pyyaml",
     "rerun-sdk==0.30.0",
-    "robosuite",
     "ruckig",
     "scipy",
     "uvicorn[standard]>=0.35",
@@ -69,12 +70,14 @@ dependencies = [
 
 [project.scripts]
 positronic="positronic.cli:_internal_main"
-positronic-server="positronic.server.positronic_server:_internal_main"
+positronic-dataset-viewer="positronic.dataset_viewer.web_app:_internal_main"
 positronic-inference="positronic.inference:_internal_main"
-positronic-data-collection="positronic.data_collection:_internal_main"
 # The one engagement command, kept in the engagement's own directory (positronic/cli/tests/test_vocabulary.py).
 competition-enter="positronic.cli.examples.nebius_competition.enter:main"
 
+
+[project.entry-points."positronic.policy.components"]
+dream_stream = "positronic.vendors.dream.stream:DreamStream"
 
 [project.optional-dependencies]
 openpi = [
@@ -95,7 +98,12 @@ hardware = [
 # The Franka arm, apart from `hardware`, because `positronic-franka` ships no wheel: it builds against a
 # libfranka that the machine must already carry. A station with no Franka installs `hardware` without it.
 franka = [
-    "positronic-franka>=0.8.1; sys_platform == 'linux'",
+    "positronic-franka>=0.12.6; sys_platform == 'linux'",
+]
+# The MuJoCo scene builder (`simulator/mujoco/scene_builder.py`). It is not in the core: on Linux, `robosuite`
+# needs `pynput`, which needs `evdev`, and `evdev` ships no wheel, so its build needs a C compiler.
+scenes = [
+    "robosuite",
 ]
 lerobot_0_3_3 = [
     "lerobot==0.3.3",
@@ -140,6 +148,10 @@ llm = [
 llm-openai = ["positronic[llm]", "pydantic-ai-slim[openai]"]
 llm-anthropic = ["positronic[llm]", "pydantic-ai-slim[anthropic]"]
 llm-google = ["positronic[llm]", "pydantic-ai-slim[google]"]
+# Dream-1 of Dream Labs (`positronic/vendors/dream`). Its server reads the trace id of a reply off a private part of
+# the client, so the version is pinned. The client has no release older than `exclude-newer`, so it has a date of its
+# own below. The client wheel also carries `shared.faceblur`, the face blurrer that the server runs.
+dream = ["dreamlabs-client==1.0.9"]
 
 # A dependency group rather than an extra, so `uv run` and `uv sync` include it without being asked.
 # An extra has to be named on every invocation, and one command that forgets uninstalls the tools the
@@ -163,6 +175,7 @@ dev = [
     "rerun-sdk[notebook]",
     "cryptography",  # the server's certificate tests read the certificate itself
     "positronic[telemetry]",  # the telemetry tests exercise the SDK and the samplers
+    "positronic[scenes]",  # the type check reads the scene builder's imports
 ]
 
 [tool.uv.workspace]
@@ -202,10 +215,14 @@ conflicts = [
 ]
 
 [tool.uv.exclude-newer-package]
+# certifi 2026.10.23 removes the compromised eMudhra intermediate CAs.
+certifi = "2026-10-27T00:00:00Z"
 positronic = false
 configuronic = false
 pos3 = false
 positronic-franka = false
+# One week before the release of the pinned `dreamlabs-client`; no release of it is older than `exclude-newer`.
+dreamlabs-client = "2026-10-27T00:00:00Z"
 
 [tool.uv.sources]
 positronic-platform-client = { workspace = true }
@@ -226,6 +243,15 @@ pyzed = [
 ]
 openpi-client = { git = "https://github.com/Positronic-Robotics/openpi.git", rev = "main-positronic", subdirectory = "packages/openpi-client" }
 i2rt = { git = "https://github.com/i2rt-robotics/i2rt.git", rev = "5d47b358bafb30c65e397f2ece506550a0db4594" }
+# Linux x86_64 takes the CUDA 12.8 build: the PyPI build has no Blackwell (sm_120) kernels.
+# The README install section states the driver that this build needs.
+torch = [{ index = "pytorch-cu128", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }]
+torchvision = [{ index = "pytorch-cu128", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
 
 [tool.pytest.ini_options]
 # Search roots, not a list of suites, so a new `tests/` directory is collected without being registered
@@ -237,12 +263,30 @@ addopts = [
     "-n", "auto",
     # Needs the `libero` extra and OSMesa; `libero-e2e.yaml` runs it by path, which `--ignore` allows.
     "--ignore=positronic/simulator/libero/tests/test_e2e.py",
+    # Each path below imports a package of an extra. The job of that extra in `unit-test.yaml` runs it by this same
+    # path, which `--ignore` allows. That job fails if the package is missing.
+    "--ignore=positronic/vendors/dream/tests/test_server.py",
+    "--ignore=positronic/vendors/lerobot/tests",
+    "--ignore=positronic/vendors/lerobot_0_3_3/tests",
+    "--ignore=positronic/vendors/llm/tests/test_client.py",
+    "--ignore=positronic/vendors/llm/tests/test_policy.py",
+    "--ignore=positronic/vendors/llm/tests/test_rollout.py",
+    "--ignore=positronic/vendors/llm/tests/test_server.py",
+    "--ignore=positronic/vendors/molmoact2/tests/test_policy.py",
+    "--ignore=positronic/vendors/molmoact2/tests/test_server.py",
+    "--ignore=positronic/vendors/openpi/tests/test_server.py",
+    # TODO: no CI job runs these two. Each needs the native environment of its serving image.
+    "--ignore=positronic/vendors/flux3_action/serving/tests/test_native.py",
+    "--ignore=positronic/vendors/gr00t/serving/tests/test_native.py",
+    # A test in a file that the default run keeps can need an extra too. The job of that extra selects it with `-m ''`.
+    "-m", "not extra",
 ]
 filterwarnings = [
     "ignore:.*DISPLAY environment variable is missing:glfw.GLFWError",
 ]
 markers = [
     "endpoint: what a served endpoint must do. Runs in-process, or against the endpoint POSITRONIC_ENDPOINT_WIRE, _HOST and _PORT name",
+    "extra(name): needs a package of the extra `name`. The default run deselects it, and the job of that extra runs it",
 ]
 
 [tool.coverage.run]
@@ -314,8 +358,16 @@ root = "positronic/simulator/robolab"
 extraPaths = [".", "positronic/simulator/env_server"]
 
 [[tool.basedpyright.executionEnvironments]]
+root = "positronic/simulator/libero"
+extraPaths = [".", "positronic/simulator/env_server"]
+
+[[tool.basedpyright.executionEnvironments]]
 root = "positronic/simulator/molmo_spaces"
 extraPaths = [".", "positronic/simulator/env_server"]
+
+[[tool.basedpyright.executionEnvironments]]
+root = "positronic/simulator/amazon_abc"
+extraPaths = [".", "positronic/simulator/env_server", "positronic/drivers/gripper"]
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -331,8 +383,11 @@ positronic = [
   "drivers/**/*.xml",
   "drivers/**/*.urdf",
   "gui/static/**",
-  "server/static/**",
-  "server/templates/**",
+  "dataset_viewer/static/**",
+  "dataset_viewer/templates/**",
+  "teleop/static/**",
   # The launcher needs these dependency constraints in installed distributions too.
   "simulator/molmo_spaces/molmo_constraints.txt",
+  "simulator/molmo_spaces/molmo_overrides.txt",
+  "simulator/amazon_abc/abc_constraints.txt",
 ]

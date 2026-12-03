@@ -1,7 +1,8 @@
+import importlib.metadata
 import logging
 import os
 import uuid
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
@@ -9,10 +10,11 @@ from pathlib import Path
 from typing import Any
 
 import configuronic as cfn
-import pos3
 from platform_client.eval_plan import Sample
 from platform_client.responses import SubmissionCreateResponse
-from positronic_evals.evals import EvalRef, public_eval
+from positronic_evals.evals import EvalDefinition, EvalRef, public_eval
+from positronic_evals.labels import label
+from positronic_evals.scoring import Scores, Scoring, score
 
 import pimm
 import positronic.cfg.policy as policy_cfg
@@ -21,8 +23,11 @@ from positronic.cfg.eval import unset
 from positronic.cli.account.gateway import CommandFailed, Fault, refusing_bad_input
 from positronic.cli.eval.plan import file_plan, given, plan_source, read_plan
 from positronic.cli.eval.submit import submit
-from positronic.eval import Embodiment, Eval, Task
-from positronic.policy import Policy
+from positronic.dataset.dataset import DatasetFactory, DatasetWriter
+from positronic.dataset.episode import META_PATH
+from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter, sync_recording_dir
+from positronic.eval import Embodiment, Eval, InferenceCharge, Task
+from positronic.policy import Policy, RemotePolicy
 from positronic.policy.harness import Harness, Rollout
 from positronic.simulator.env_server.telemetry import ATTR_RUN_ID, ENV_RUN_ID, ENV_TELEMETRY_DIR
 from positronic.utils.git import get_package_git_state
@@ -35,9 +40,9 @@ def _is_on_the_path_to(failed: str | None, directory: Path) -> bool:
     return failed is not None and (Path(failed).is_relative_to(directory) or directory.is_relative_to(failed))
 
 
-def prepare_output_dir(output_dir: str | Path | None) -> Path | None:
+def prepare_output_dir(output_dir: str | Path | None, packages: Sequence[str] = ()) -> Path | None:
     """Resolve where a run records: sync the directory, snapshot the sources into it, and point the telemetry
-    sidecars at it.
+    sidecars at it. The snapshot records the revision of each of ``packages`` beside positronic's.
 
     Returns the local path each episode records into, or ``None`` when the run records nothing.
 
@@ -48,15 +53,15 @@ def prepare_output_dir(output_dir: str | Path | None) -> Path | None:
     if output_dir is None:
         os.environ.pop(ENV_TELEMETRY_DIR, None)
         return None
-    local_dir = pos3.sync(str(output_dir), sync_on_error=True)
+    local_dir = sync_recording_dir(str(output_dir))
     try:
         local_dir.mkdir(parents=True, exist_ok=True)
-        utils.save_run_metadata(local_dir, patterns=['*.py', '*.toml'])
+        utils.save_run_metadata(local_dir, patterns=['*.py', '*.toml'], packages=packages)
     except OSError as exc:
         if not _is_on_the_path_to(exc.filename, local_dir):
             raise
         raise CommandFailed(f'--output_dir={output_dir}: {exc.filename}: {exc.strerror}', Fault.USAGE) from exc
-    # `pos3.sync` mirrors the whole local directory, so a sidecar written inside it uploads with the episodes.
+    # The sync mirrors the whole local directory, so a sidecar written inside it uploads with the episodes.
     # Pointed anywhere else the spans stay on the box that ran, and somebody copies them off by hand.
     os.environ[ENV_TELEMETRY_DIR] = str(local_dir / telemetry.TELEMETRY_SUBDIR)
     return local_dir
@@ -85,19 +90,22 @@ class TaskDriver(pimm.ControlSystem):
     stopping the world — once the last has ended.
 
     It makes the plan on its first turn and submits one task at a time. The harness owns each episode's
-    policy run and cleanup; every episode records into ``output_path``. Each task runs once, and a failed episode
+    policy run and cleanup; every episode records through ``writer``. Each task runs once, and a failed episode
     ends the run.
     """
 
-    def __init__(self, tasks: Callable[[], Iterable[Task]], policy: Policy, output_path: Path | None):
+    def __init__(self, tasks: Callable[[], Iterable[Task]], policy: Policy, writer: DatasetWriter | None):
         self._tasks = tasks
         self._policy = policy
-        self._output_path = output_path
+        self._writer = writer
+        self.instruction = pimm.ControlSystemEmitter[str](self)
         self.perform_task = pimm.calls.ControlSystemCaller[Rollout, dict[str, Any]](self)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         for task in self._tasks():
-            answer = self.perform_task(Rollout(task, self._policy, self._output_path))
+            rollout = Rollout(task, self._policy, self._writer)
+            self.instruction.emit(task.instruction)
+            answer = self.perform_task(rollout)
             while not answer.done():
                 if should_stop.value:
                     return
@@ -109,24 +117,24 @@ def run_world(
     embodiment: Embodiment,
     driver,
     *,
-    record: bool = True,
+    instruction: pimm.ControlSystemEmitter[str] | None = None,
     privileged: dict[str, pimm.ControlSystemEmitter] | None = None,
     done: pimm.ControlSystemEmitter | None = None,
 ) -> None:
     """Wire one embodiment under a fresh Harness + World, and run it until a control system returns.
 
     An attended run and an unattended one differ only by their driver: any control system with a ``perform_task``
-    caller — a plan walked to its end, a person at a keyboard, a console of somebody's own. The driver reads what it
-    decides from itself, so the runner wires nothing of it but that call. ``record`` off disables recording and
-    leaves privileged sources disconnected. Each rollout names its output path, or ``None`` to write nothing.
+    caller and an instruction source. The driver supplies the instruction by default. A run can instead wire an
+    instruction source from its environment. Each rollout supplies its writer, or ``None`` to write nothing.
     ``done`` ends an episode from outside the policy: the env's terminal in a sim eval, the operator in an attended run.
     """
-    privileged = (privileged or {}) if record else {}
-    if record:
-        embodiment.video_encoder.ensure_available()
-    harness = Harness(embodiment, record=record)
-    with pimm.World(virtual_time=embodiment.simulated) as world:
+    harness = Harness(embodiment)
+    with (
+        telemetry.one_run_id(),
+        pimm.World(virtual_time=embodiment.simulated, process_scope=telemetry.bind_from_env) as world,
+    ):
         wire.wire_embodiment(world, harness, embodiment, privileged=privileged, done=done)
+        world.connect(driver.instruction if instruction is None else instruction, harness.instruction)
         world.connect(driver.perform_task, harness.perform_task)
 
         producers = [cs for cs in embodiment.control_systems if cs is not None]
@@ -200,28 +208,56 @@ def timed_pass(output_dir: str | Path | None, timing: bool, policy):
             yield
 
 
-def main(policy, *, evals: list[Eval], output_dir: str | Path | None = None, timing: bool = False):
+def _episode_paths(dataset_dir: Path) -> set[Path]:
+    return {Path(episode.meta[META_PATH]) for episode in LocalDataset(dataset_dir)}
+
+
+def main(
+    policy,
+    *,
+    evals: list[Eval],
+    output_dir: str | Path | None = None,
+    timing: bool = False,
+    dataset_factory: DatasetFactory = LocalDatasetWriter,
+    packages: Sequence[str] = (),
+) -> list[Path]:
     """Run an unattended sweep: a driver walks each eval's tasks, rebuilding the World per eval.
 
-    A sweep reuses the policy definition; each harness owns its episode's runtime and generator.
+    A sweep reuses the policy definition; each harness owns its episode's runtime and generator. Returns the
+    directories of the episodes that the sweep recorded, in recording order.
 
     ``timing`` records wall-clock telemetry sidecars under ``output_dir`` (spans + a machine-load stats
     stream). It needs an ``output_dir`` and an all-simulated sweep: everything under the bound tracer enters
     the report, so a real embodiment in a timed sweep is rejected rather than allowed to pollute it.
+
+    ``packages`` names the distributions whose revision the run metadata records beside positronic's.
     """
     # Validate timing up front, before the policy warmup, so a rejected sweep fails before it spends anything.
     if timing:
         _validate_timing([ev.embodiment for ev in evals], output_dir)
 
-    logger.info('Warming up policy endpoints')
-    # Reading remote metadata waits for model loading and warmup, keeping startup outside the timed sweep.
-    policy.meta()
+    if isinstance(policy, RemotePolicy):
+        logger.info('Waiting for the policy server')
+        # The server loads and warms its model before it answers, which keeps the load outside the timed sweep.
+        # TODO: The preparation of each session falls inside the `eval.pass` span, and a one-time warm-up in the
+        # first one depresses the real-time factor. Time the session preparation as its own span, outside the factor.
+        policy.wait_for_server()
     with scoped_env_var(ENV_TELEMETRY_DIR):
-        output_path = prepare_output_dir(output_dir)
+        output_path = prepare_output_dir(output_dir, packages)
+        earlier = set() if output_path is None else _episode_paths(output_path)
         with timed_pass(output_path, timing, policy):
             for ev in evals:
-                driver = TaskDriver(ev.tasks, policy, output_path)
-                run_world(ev.embodiment, driver, record=output_path is not None, privileged=ev.privileged, done=ev.done)
+                driver = TaskDriver(ev.tasks, policy, dataset_factory(output_path) if output_path is not None else None)
+                run_world(
+                    ev.embodiment,
+                    driver,
+                    instruction=ev.instruction,
+                    privileged=ev.privileged if output_path is not None else None,
+                    done=ev.done,
+                )
+    if output_path is None:
+        return []
+    return sorted(_episode_paths(output_path) - earlier)
 
 
 def _refuse(inapplicable: dict[str, object], where: str) -> None:
@@ -243,7 +279,7 @@ _NO_POLICY_NAMED = (
 
 def _warn_on_revision_mismatch(revision: str) -> None:
     """Warn when the installed positronic is not `revision`, the commit the platform runs the eval at."""
-    installed = get_package_git_state()
+    installed = get_package_git_state('positronic')
     if installed is None:
         logger.warning(
             'The installed positronic has no git revision. The platform runs this eval at positronic %s, '
@@ -266,20 +302,40 @@ def _eval_at(eval: Eval) -> Eval:
     return eval
 
 
-def _public_eval_config(name: str) -> cfn.Config:
-    """The config of the public eval `name`, on the installed positronic."""
+def _public_eval_definition(name: str) -> EvalDefinition:
+    """The definition of the public eval `name`, with a warning when the installed positronic is not its commit."""
     try:
         definition = public_eval(EvalRef(name))
     except (ValueError, LookupError) as e:
         raise CommandFailed(f'--eval={name!r}: {e}. --policy-image runs an eval on the platform', Fault.USAGE) from None
     _warn_on_revision_mismatch(definition.positronic_revision)
+    return definition
+
+
+def _public_eval_config(definition: EvalDefinition) -> cfn.Config:
+    """The config of a public eval, on the installed positronic."""
     overrides = {f'eval.{arg}': value for arg, value in definition.args.items()}
     return _eval_at.override(eval=definition.config).override_data(**overrides)
 
 
-def _charged(tasks: Callable[[], Iterable[Task]], charge: bool) -> Iterator[Task]:
-    """Every task the source makes, stamped with the run's inference-time policy."""
-    return (replace(task, charge_inference_time=charge) for task in tasks())
+SCORE_LINE_PREFIX = 'score '
+
+
+def score_line(scores: Scores) -> str:
+    """The line that a local run prints for its `scores`."""
+    return f'{SCORE_LINE_PREFIX}{scores.primary:.3f} over {scores.episodes} episodes, {scores.unscored} unscored'
+
+
+def _print_score(scoring: Scoring, episodes: list[Path]) -> None:
+    """Print the score that the platform gives the recorded `episodes`, under the eval's `scoring`."""
+    labelled = [label(episode, scoring.labelers) for episode in episodes]
+    scores = score(scoring, [None if given is None else given[1] for given in labelled])
+    print(score_line(scores))
+
+
+def _charged(tasks: Callable[[], Iterable[Task]], charge: InferenceCharge) -> Iterator[Task]:
+    """Every task the source makes, stamped with the run's inference charge."""
+    return (replace(task, inference_charge=charge) for task in tasks())
 
 
 def _sample(count: int | None, percent: int | None, seed: int | None) -> Sample | None:
@@ -292,13 +348,23 @@ def _sample(count: int | None, percent: int | None, seed: int | None) -> Sample 
         return Sample(count=count, percent=percent, seed=seed)
 
 
+def _defining_distributions(config: cfn.Config) -> list[str]:
+    """The distributions that hold the module which defines `config`."""
+    # TODO(Positronic-Robotics/configuronic): read the module through a public accessor, not the private field.
+    module = config._creator_module
+    if module is None:
+        return []
+    return importlib.metadata.packages_distributions().get(module.__name__.partition('.')[0], [])
+
+
 @cfn.config(eval=unset, policy=policy_cfg.unset)
 def run(
-    eval: Eval | str | None,
+    eval: cfn.Config | str | None,
     policy,
     output_dir=None,
-    charge_inference_time: bool = True,
+    inference_charge: str = InferenceCharge.WALL.value,
     timing=False,
+    dataset_factory: DatasetFactory = LocalDatasetWriter,
     policy_image: str | None = None,
     alias: str | None = None,
     from_file: str | None = None,
@@ -310,26 +376,37 @@ def run(
     sample_count: int | None = None,
     sample_percent: int | None = None,
     sample_seed: int | None = None,
+    policy_query: str | None = None,
+    min_vram_gb: int | None = None,
 ) -> SubmissionCreateResponse | None:
     """Run a selected eval (an embodiment and the tasks to run on it), in one of three places.
 
     Here by default: ``--eval`` is an eval config, or the name of a public eval, and ``--policy`` the
     policy that drives it. A public eval runs the config, the arguments and the trials the platform runs
     under that name, on the installed positronic, and warns when that is not the commit the platform runs.
+    With ``--output_dir`` it then prints the score that the platform gives the episodes it recorded.
     ``--policy-image`` instead sends the run to the platform, which pulls that image and runs the
     eval of that NAME on the embodiment the eval names — a name the platform offers, not a config,
-    since the platform owns the evals it offers. ``--from-file`` files an eval plan for the lab rig,
-    as a YAML or JSON file. Two or more endpoints in it make one blind sample. ``--org`` names the
+    since the platform owns the evals it offers. With no ``--eval``, it runs the eval that the
+    platform's leaderboards rank. ``--from-file`` files an eval plan from a YAML or JSON file. A plan
+    that names an ``eval`` runs on the platform's simulator. Any other plan runs on the lab rig, and
+    two or more endpoints in it make one blind sample. ``--org`` names the
     organisation a private run is for: beside ``--from-file`` it states the plan's request type, and
     with ``--policy-image`` it makes a private run instead of a `nebius_competition` one. A filed run —
     the platform's and the rig's — answers a submission id, which ``positronic eval status`` reads; a
     run here answers the dataset it wrote. ``--registry-username`` and ``--registry-password-file``
     open a registry that serves ``--policy-image`` to no anonymous caller. ``--sample-count`` or
     ``--sample-percent`` runs a random subset of the eval's trials on the platform, and
-    ``--sample-seed`` picks the draw: the same seed draws the same trials.
+    ``--sample-seed`` picks the draw: the same seed draws the same trials. ``--policy-query`` holds the
+    params the platform puts on each session URL of ``--policy-image``, for example ``horizon_sec=0.5``.
+    ``--min-vram-gb`` is the least GPU memory ``--policy-image`` needs, in GB of 10^9 bytes. With no
+    value the image gets a 24 GB slice. A private run (``--org``) gets the smallest slice that holds the
+    value. Without ``--org``, a value above 25 is refused.
 
     ``timing`` records wall-clock telemetry sidecars under ``output_dir`` (spans + machine-load stats) for a
-    simulated eval; reduce them with ``positronic eval timing-report``.
+    simulated eval; reduce them with ``positronic eval timing-report``. ``inference_charge`` is what each model call
+    costs a simulated trial on its clock: ``wall`` (the call's wall time), ``server`` (the compute time its server
+    reports) or ``none`` (the world holds still).
 
     A run sent to the platform returns the platform's answer, so a caller holding this function has
     the id without parsing what was printed. A local run's result is the dataset it wrote.
@@ -338,12 +415,15 @@ def run(
         raise CommandFailed(
             '--policy runs the eval here and --policy-image runs it on the platform; pass one', Fault.USAGE
         )
+    with refusing_bad_input():
+        charge = InferenceCharge(inference_charge)
     # A switch stated at what every place already does asks for nothing, so it normalises to unstated.
     # Only a switch does: `--alias=False` stays a value, and is refused like `--alias=''`.
     local_only = {
         '--output-dir': output_dir,
-        '--charge-inference-time': None if charge_inference_time else False,
+        '--inference-charge': None if charge is InferenceCharge.WALL else inference_charge,
         '--timing': timing or None,
+        '--dataset-factory': None if dataset_factory is LocalDatasetWriter else dataset_factory,
     }
     platform_only = {
         '--registry-username': registry_username,
@@ -351,10 +431,17 @@ def run(
         '--sample-count': sample_count,
         '--sample-percent': sample_percent,
         '--sample-seed': sample_seed,
+        '--policy-query': policy_query,
+        '--min-vram-gb': min_vram_gb,
     }
-    source = plan_source(eval, from_file)
+    if isinstance(eval, cfn.Config):
+        packages = _defining_distributions(eval)
+        selected: Eval | str | None = eval.instantiate()
+    else:
+        packages, selected = [], eval
+    source = plan_source(selected, from_file)
 
-    if isinstance(eval, Eval) or policy is not None:
+    if isinstance(selected, Eval) or policy is not None:
         _refuse(
             {
                 '--alias': alias,
@@ -368,28 +455,45 @@ def run(
         )
         if policy is None:
             raise CommandFailed(_NO_POLICY_NAMED, Fault.USAGE)
-        if isinstance(eval, str):
-            chosen: Eval = _public_eval_config(eval).instantiate()
-        elif isinstance(eval, Eval):
-            chosen = eval
+        definition = None
+        if isinstance(selected, str):
+            definition = _public_eval_definition(selected)
+            chosen: Eval = _public_eval_config(definition).instantiate()
+        elif isinstance(selected, Eval):
+            chosen = selected
         else:
             raise CommandFailed(
-                f'--eval={eval!r} names nothing to run: pass an eval config, or the name of a public eval', Fault.USAGE
+                f'--eval={selected!r} names nothing to run: pass an eval config, or the name of a public eval',
+                Fault.USAGE,
             )
-        chosen = replace(chosen, tasks=partial(_charged, chosen.tasks, charge_inference_time))
-        main(policy=policy, evals=[chosen], output_dir=output_dir, timing=timing)
+        chosen = replace(chosen, tasks=partial(_charged, chosen.tasks, charge))
+        recorded = main(
+            policy=policy,
+            evals=[chosen],
+            output_dir=output_dir,
+            timing=timing,
+            dataset_factory=dataset_factory,
+            packages=packages,
+        )
+        if definition is not None:
+            if output_dir is None:
+                logger.warning('The run has no score: pass --output_dir to record the episodes that a score reads.')
+            else:
+                _print_score(definition.scoring, recorded)
         return None
 
     if policy_image is not None:
         # The platform owns its own trial sweep, its own output and its own telemetry.
         _refuse({**local_only, '--from-file': from_file}, 'platform')
-        if not isinstance(eval, str):
+        if selected is None and org is not None:
+            raise CommandFailed('a private run names its eval: pass --eval=<name>', Fault.USAGE)
+        if selected is not None and not isinstance(selected, str):
             raise CommandFailed(
                 'the platform names its own evals: pass --eval=<name>; a refused run lists the ones on offer',
                 Fault.USAGE,
             )
         return submit(
-            eval,
+            selected,
             policy_image,
             alias=alias,
             transaction_key=transaction_key,
@@ -398,6 +502,8 @@ def run(
             registry_username=registry_username,
             registry_password_file=registry_password_file,
             sample=_sample(sample_count, sample_percent, sample_seed),
+            query=policy_query,
+            min_vram_gb=min_vram_gb,
         )
 
     if source is not None:

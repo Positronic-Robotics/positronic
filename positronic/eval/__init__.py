@@ -1,15 +1,38 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 import pimm
 from positronic.dataset.serializers import Serializer
-from positronic.dataset.video import DEFAULT_VIDEO_ENCODER, VideoEncoder
+from positronic.drivers.roboarm.keys import EE_FRAMES
+from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.eval import keys as eval_keys
 from positronic.keys import EE_POSE, JOINTS, TARGET_EE_POSE
 
-# Embodiment-level static meta: how recorded signals map to the canonical robot fields.
-ROBOT_STATIC_META = {eval_keys.JOINT_SIGNALS: [JOINTS], eval_keys.POSE_SIGNALS: [EE_POSE, TARGET_EE_POSE]}
+# Embodiment-level static meta of one arm: how recorded signals map to the canonical robot fields, and the site
+# each pose signal is reported at.
+ROBOT_STATIC_META = {
+    eval_keys.JOINT_SIGNALS: [JOINTS],
+    eval_keys.POSE_SIGNALS: [EE_POSE, TARGET_EE_POSE],
+    **ee_frames_entry({signal: EEFrame(site=GRIPPER_SITE) for signal in (EE_POSE, TARGET_EE_POSE)}),
+}
+
+
+# The meta of an arm that publishes no model: no pose signal has a frame, so its rig runs joint-only policies only.
+NO_MODEL_ROBOT_META = {eval_keys.POSE_SIGNALS: [], EE_FRAMES: {}}
+
+
+def only_keep_written_signals(static: dict[str, Any], written: set[str]) -> dict[str, Any]:
+    """Filter ``joint_signals`` and ``pose_signals`` to names the episode actually recorded."""
+    return {
+        **static,
+        **{
+            key: [name for name in static[key] if name in written]
+            for key in (eval_keys.JOINT_SIGNALS, eval_keys.POSE_SIGNALS)
+            if key in static
+        },
+    }
 
 
 @dataclass
@@ -55,39 +78,50 @@ class Embodiment:
     observations: dict[str, Observation]
     commands: dict[str, Command]
     # Everything a trial readies before it opens, keyed by ``ARM``, ``SCENE`` and the like. One
-    # handler serves one caller, so a device backing several command channels appears here once.
-    prepare_handlers: dict[str, pimm.calls.ControlSystemHandler[Any, None]]
+    # handler serves one caller, so a device backing several command channels appears here once. An arm answers a
+    # ``MoveStatus``, and a scene answers None.
+    prepare_handlers: dict[str, pimm.calls.ControlSystemHandler[Any, Any]]
     static_meta: dict[str, Any]
     meta_source: pimm.ControlSystemEmitter | None
+    # One emitter per arm, keyed by its joint signal; statics carry each key as ``{key: {joint signal: value}}``.
+    arm_meta_sources: dict[str, pimm.ControlSystemEmitter] = field(default_factory=dict)
     # One handler per device that can hold an error, called with no argument before each episode and before
     # ``prepare_handlers``. A handler named like an observation is also called between episodes while that observation
     # carries a ``pimm.SignalError``. A device answers once it gives valid data, or with the error it cannot clear.
     ready_handlers: dict[str, pimm.calls.ControlSystemHandler[None, None]] = field(default_factory=dict)
     control_systems: tuple[pimm.ControlSystem, ...] = ()
     simulated: bool = False
-    # How the recorder encodes the camera signals
-    video_encoder: VideoEncoder = DEFAULT_VIDEO_ENCODER
+    # The input of each device that moves to a park pose after a time with no command while the input is True.
+    # Each input is False from the ready call of an episode until the harness answers the call, and True after.
+    idle_park_inputs: tuple[pimm.ControlSystemReceiver[bool], ...] = ()
+
+
+class InferenceCharge(StrEnum):
+    """What a model call costs a simulated episode on its clock."""
+
+    # The world holds still until the call answers, so the call costs no episode time.
+    NONE = 'none'
+    # The wall time the call took, with every wait on its way: the network and a queue at a shared server.
+    WALL = 'wall'
+    # The time the server reports it computed for the call, without its wait for a slot that other sessions hold.
+    # A call that reports no server time costs its wall time.
+    SERVER = 'server'
 
 
 @dataclass
 class Task:
     """One trial: the goal the policy conditions on, the time budget it runs under, and what sets it up."""
 
-    instruction_source: str | Callable[[], str]
+    # The initial instruction a driver can publish when it starts the trial.
+    instruction: str
     # Time budget for a rollout; ``None`` ends on ``Eval.done`` alone.
     timeout_sec: float | None
     # What to ask for, keyed as ``Embodiment.prepare_handlers`` is; a handler this does not name goes unasked
     prepare_args: dict[str, Any] = field(default_factory=dict)
     # What the episode records as this trial's identity: its seed, its place in the sweep, its scene
     meta: dict[str, Any] = field(default_factory=dict)
-    # Charge the trial the wall time each model call takes. Only a sim states it off: a real rig pays it.
-    charge_inference_time: bool = True
-
-    @property
-    def instruction(self) -> str:
-        """An embodiment that learns its task on reset has one to report only once that reset has run."""
-        src = self.instruction_source
-        return src if isinstance(src, str) else src()
+    # What each model call costs the trial on its clock. Only a sim reads it: a real rig pays the wall time.
+    inference_charge: InferenceCharge = InferenceCharge.WALL
 
 
 # rules-allow: stale-doc — a plan is read for what is left, which needs the landed steps marked
@@ -97,7 +131,7 @@ class Task:
 # [✓] ``privileged``, ``done`` and ``reset`` are per-run: they move to ``Eval``.
 # [✓] ``trials`` becomes ``list[Task]``, one per trial; a ``Task`` carries what ``reset`` is called with.
 # [✓] A driver walks the list and calls ``perform_task(task)``; the Harness keeps no plan.
-# [✓] ``charge_inference_time`` is a ``Task`` field, not a context key.
+# [✓] ``inference_charge`` is a ``Task`` field, not a context key.
 # [✓] Split the reset token from the policy input: the instruction is all a trial gives the policy.
 # [✓] Homing becomes a ``prepare`` call the arm and gripper answer once in place; ``Command.home`` goes with it.
 # [✓] A trial's reset is every ``prepare`` it asks for — scene, arm, gripper — and it opens once all answer.
@@ -110,7 +144,7 @@ class Task:
 # [✓] The episode call carries the session that runs it, so the Harness holds no policy.
 # [✓] The episode call names where it records, so the Harness holds no dataset.
 # [✓] A benchmark answers ``tasks(spec)``, so positronic holds no task table of its own.
-# [ ] A task carries its instruction as data, so no trial reads it after the reset.
+# [✓] A task carries its instruction as data, so no trial reads it after the reset.
 # [ ] A sim eval config names a selection, and a spec flag narrows it to one task.
 # [ ] A task names its model, and a routed policy serves the mix.
 # [ ] A session logs the trials it ran, and a later run replays that log.
@@ -127,3 +161,5 @@ class Eval:
     tasks: Callable[[], Iterable[Task]]
     privileged: dict[str, pimm.ControlSystemEmitter] = field(default_factory=dict)
     done: pimm.ControlSystemEmitter | None = None
+    # Source of the initial instruction and subsequent updates when the run uses an external source.
+    instruction: pimm.ControlSystemEmitter[str] | None = None

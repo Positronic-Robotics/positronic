@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+from collections import deque
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ from typing import Any
 import configuronic as cfn
 import numpy as np
 import pos3
-from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY
+from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY, check_int_range
 from positronic_model_server.server import Model, ModelServer, Session
 from positronic_model_server.server_wire import ServedHostPort
 from positronic_model_server.websocket_wire import WebsocketWire
@@ -101,13 +102,89 @@ def resolve_checkpoint(
     }
 
 
+def _is_finite_number(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
+
+
 class Gr00tSession(Session):
-    def __init__(self, policy: Any, client_stack: dict[str, Any]):
+    def __init__(self, policy: Any, client_stack: dict[str, Any], rtc: dict[str, float] | None = None, *, fps: float):
         super().__init__(client_stack)
         self._policy = policy
+        self._rtc = rtc
+        self._fps = fps
+        self._previous_poses: np.ndarray | None = None
+        self._latencies: deque[float] = deque(maxlen=5)
+
+    def _record_timings(self, timings: list[dict[str, Any]]) -> None:
+        for timing in timings:
+            elapsed_sec = timing[keys.ELAPSED_SEC]
+            if not _is_finite_number(elapsed_sec) or elapsed_sec < 0:
+                raise ValueError(f'{keys.ELAPSED_SEC} must be finite, non-negative seconds')
+            self._latencies.append(elapsed_sec)
+
+    def _rtc_options(self, context: dict[str, Any]) -> dict[str, Any] | None:
+        for name in (keys.RTC.CHUNK_OFFSET_SEC, keys.RTC.OBSERVATION_OFFSET_SEC):
+            value = context[name]
+            if not _is_finite_number(value) or (name != keys.RTC.OBSERVATION_OFFSET_SEC and value < 0):
+                raise ValueError(f'{name} must be finite seconds, non-negative except for the observation offset')
+        targets = context[ACTION]
+        if not isinstance(targets, list) or any(not isinstance(target, dict) for target in targets):
+            raise ValueError('GR00T RTC actions must be a list of dictionaries')
+        if not targets:
+            return None
+        if self._previous_poses is None:
+            raise ValueError('RTC overlap requires a preceding prediction in this session')
+        horizon = len(self._policy.get_modality_config()[ACTION].delta_indices)
+        source_position = context[keys.RTC.CHUNK_OFFSET_SEC] * self._fps
+        start = round(source_position)
+        if not math.isclose(source_position, start, abs_tol=1e-6) or start + len(targets) > horizon:
+            raise ValueError('GR00T prefix must align with the preceding prediction and fit its horizon')
+        if context[keys.RTC.OBSERVATION_OFFSET_SEC] > 0:
+            raise ValueError('GR00T prefix must cover the observation moment')
+        skipped = math.floor(round(-context[keys.RTC.OBSERVATION_OFFSET_SEC] * 1e9) * self._fps / 1e9)
+        available = len(targets) - skipped
+        if available <= 0:
+            return None
+        assert self._rtc is not None
+        delay_sec = min(max(self._latencies, default=0.0), self._rtc[keys.RTC.MAX_DELAY_SEC])
+        frozen = min(available, math.ceil(round(delay_sec * 1e9) * self._fps / 1e9))
+        overlap = min(available, frozen + math.ceil(self._rtc[keys.RTC.BLEND_SEC] * self._fps))
+        actions = {EE_POSE: self._previous_poses[start + skipped : start + skipped + overlap].copy()}
+        targets = targets[skipped : skipped + overlap]
+        if any(set(target) != {JOINT_POSITION, GRIP} for target in targets):
+            raise ValueError('GR00T RTC targets must contain joint_position and gripper_position')
+        for name in (JOINT_POSITION, GRIP):
+            values = np.asarray([target[name] for target in targets], dtype=np.float32)
+            if values.shape != (overlap, STATE_DIMS[name]) or not np.isfinite(values).all():
+                raise ValueError(f'Invalid RTC target for {name}')
+            actions[name] = values
+        # Checkpoint normalization statistics have a full time axis, before processor padding.
+        actions = {
+            name: np.pad(values, ((0, horizon - len(values)), (0, 0)), mode='edge') for name, values in actions.items()
+        }
+        return {
+            ACTION: actions,
+            keys.RTC.ACTION_HORIZON: overlap,
+            keys.RTC.OVERLAP_STEPS: overlap,
+            keys.RTC.FROZEN_STEPS: frozen,
+            keys.RTC.NATIVE_RAMP_RATE: self._rtc[keys.RTC.RAMP_RATE],
+        }
 
     def infer(self, observation: Any) -> Any:
-        return self._policy.get_action(observation)
+        if self._rtc is None:
+            if keys.RTC.FIELD in observation:
+                raise ValueError('This session does not enable RTC')
+            return self._policy.get_action(observation)
+        self._record_timings(observation[keys.RTC.FIELD][keys.CALL_TIMINGS])
+        options = self._rtc_options(observation[keys.RTC.FIELD])
+        inputs = {name: value for name, value in observation.items() if name != keys.RTC.FIELD}
+        result = self._policy.get_action(inputs, options=options)
+        self._previous_poses = result[0][EE_POSE][0].copy()
+        return result
+
+    def close(self) -> None:
+        self._previous_poses = None
+        self._latencies.clear()
 
 
 class Gr00tModel(Model):
@@ -121,8 +198,10 @@ class Gr00tModel(Model):
         *,
         fps: float | None = None,
         horizon_sec: float | None = 1.0,
+        inference_lead: float = 0.0,
         compress_images: bool = True,
         jpeg_quality: int = DEFAULT_JPEG_QUALITY,
+        rtc: dict[str, float] | None = None,
     ):
         self._policy = policy
         self._settings = json.loads(json.dumps(settings, allow_nan=False))
@@ -131,9 +210,11 @@ class Gr00tModel(Model):
             parameters={
                 keys.FPS: settings[model_settings.ACTION_FPS] if fps is None else fps,
                 keys.HORIZON_SEC: horizon_sec,
+                keys.INFERENCE_LEAD: inference_lead,
                 model_settings.IMAGE_MAPPINGS: settings[model_settings.IMAGE_MAPPINGS],
                 keys.COMPRESS_IMAGES: compress_images,
                 keys.JPEG_QUALITY: jpeg_quality,
+                keys.RTC.FIELD: rtc,
             },
             metadata={**metadata, keys.TYPE: 'groot', keys.EMBODIMENT: EMBODIMENT},
         )
@@ -155,6 +236,32 @@ class Gr00tModel(Model):
             expected = (1, action_horizon, STATE_DIMS[name])
             if actions[name].shape != expected:
                 raise ValueError(f'Checkpoint action {name} has shape {actions[name].shape}, expected {expected}')
+        if rtc is not None:
+            warm = Gr00tSession(policy, {}, rtc, fps=self.parameters[keys.FPS])
+            warm.infer({
+                **observation,
+                keys.RTC.FIELD: {
+                    ACTION: [],
+                    keys.RTC.CHUNK_OFFSET_SEC: 0.0,
+                    keys.RTC.OBSERVATION_OFFSET_SEC: 0.0,
+                    keys.CALL_ID: 0,
+                    keys.CALL_TIMINGS: [],
+                },
+            })
+            targets = [
+                {name: actions[name][0, index] for name in (JOINT_POSITION, GRIP)} for index in range(action_horizon)
+            ]
+            warm.infer({
+                **observation,
+                keys.RTC.FIELD: {
+                    ACTION: targets,
+                    keys.RTC.CHUNK_OFFSET_SEC: 0.0,
+                    keys.RTC.OBSERVATION_OFFSET_SEC: 0.0,
+                    keys.CALL_ID: 1,
+                    keys.CALL_TIMINGS: [{keys.CALL_ID: 0, keys.ELAPSED_SEC: 1 / self.parameters[keys.FPS]}],
+                },
+            })
+            warm.close()
         policy.reset()
         logger.info('GR00T model is warm')
 
@@ -178,23 +285,38 @@ class Gr00tModel(Model):
         return action_horizon
 
     def prepare_session(self, params: dict[str, Any]) -> Gr00tSession:
+        rtc = params[keys.RTC.FIELD]
+        if rtc is not None:
+            if self.parameters[keys.RTC.FIELD] is None:
+                raise ValueError('Launch droid_rtc to enable warmed RTC sessions')
+            expected = {keys.RTC.CALL_AFTER_SEC, keys.RTC.BLEND_SEC, keys.RTC.MAX_DELAY_SEC, keys.RTC.RAMP_RATE}
+            if not isinstance(rtc, dict) or set(rtc) != expected:
+                raise ValueError(f'rtc must be None or contain {sorted(expected)}')
+            for name, value in rtc.items():
+                if not _is_finite_number(value) or value <= 0:
+                    raise ValueError(f'rtc.{name} must be positive and finite')
         fps, horizon = params[keys.FPS], params[keys.HORIZON_SEC]
+        if rtc is not None and horizon is not None:
+            raise ValueError('RTC uses call_after_sec; set horizon_sec=None')
+        lead = params[keys.INFERENCE_LEAD]
+        if not _is_finite_number(lead) or lead < 0:
+            raise ValueError(f'{keys.INFERENCE_LEAD} must be finite and not negative')
+        if rtc is not None and lead:
+            raise ValueError(f'RTC uses call_after_sec; set {keys.INFERENCE_LEAD}=0')
         for name, value in ((keys.FPS, fps), (keys.HORIZON_SEC, horizon)):
             if name == keys.HORIZON_SEC and value is None:
                 continue
-            if isinstance(value, bool) or not isinstance(value, int | float) or not 0 < value < math.inf:
+            if not _is_finite_number(value) or value <= 0:
                 raise ValueError(f'{name} must be positive and finite')
         cameras = params[model_settings.IMAGE_MAPPINGS]
         if not isinstance(cameras, dict) or cameras.keys() != self._settings[model_settings.IMAGE_MAPPINGS].keys():
             raise ValueError('image_mappings must retain the checkpoint camera names')
         if any(not isinstance(source, str) or not source for source in cameras.values()):
             raise ValueError('Camera source names must be nonempty strings')
-        quality = params[keys.JPEG_QUALITY]
-        if type(quality) is not int or not 0 <= quality <= 100:
-            raise ValueError('jpeg_quality must be an integer between 0 and 100')
+        check_int_range(params[keys.JPEG_QUALITY], 0, 100, keys.JPEG_QUALITY)
         if type(params[keys.COMPRESS_IMAGES]) is not bool:
             raise ValueError('compress_images must be a boolean')
-        return Gr00tSession(self._policy, recipe.client_stack(self._settings, **params))
+        return Gr00tSession(self._policy, recipe.client_stack(self._settings, **params), rtc, fps=fps)
 
     def close(self) -> None:
         del self._policy
@@ -209,24 +331,28 @@ def load_model(
     device: str = 'cuda',
     fps: float | None = None,
     horizon_sec: float | None = 1.0,
+    inference_lead: float = 0.0,
     compress_images: bool = True,
     jpeg_quality: int = DEFAULT_JPEG_QUALITY,
+    rtc: dict[str, float] | None = None,
 ) -> Gr00tModel:
     path, metadata = resolve_checkpoint(model_source, checkpoint, revision)
     model_settings.validate(settings, path)
     # CLI inspection and checkpoint validation do not load the CUDA runtime.
-    from gr00t.policy.gr00t_policy import Gr00tPolicy  # noqa: PLC0415
+    from .native import Policy  # noqa: PLC0415
 
     logger.info('Loading GR00T checkpoint %s on %s', path, device)
-    policy = Gr00tPolicy(embodiment_tag=EMBODIMENT, model_path=str(path), device=device, strict=True)
+    policy = Policy(embodiment_tag=EMBODIMENT, model_path=str(path), device=device, strict=True)
     return Gr00tModel(
         policy,
         settings,
         metadata,
         fps=fps,
         horizon_sec=horizon_sec,
+        inference_lead=inference_lead,
         compress_images=compress_images,
         jpeg_quality=jpeg_quality,
+        rtc=rtc,
     )
 
 
@@ -247,8 +373,10 @@ def grpc(served_address: dict[str, Any]):
         'settings': model_settings.droid(),
         keys.FPS: None,
         keys.HORIZON_SEC: 1.0,
+        keys.INFERENCE_LEAD: 0.0,
         keys.COMPRESS_IMAGES: True,
         keys.JPEG_QUALITY: DEFAULT_JPEG_QUALITY,
+        keys.RTC.FIELD: None,
     },
     websocket=websocket,
     grpc=None,
@@ -270,7 +398,16 @@ def main() -> None:
     droid = serve.override(**{'model.model_source': os.environ.get(MODEL_SOURCE_ENV, HF_MODEL_PREFIX + BASE_MODEL)})
     three_cameras = droid.override(**{'pipeline.settings': model_settings.droid_three_cameras()})
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
-    cfn.cli({'serve': droid, 'droid': droid, 'droid_three_cameras': three_cameras})
+    rtc = droid.override(**{
+        'pipeline.rtc': {
+            keys.RTC.CALL_AFTER_SEC: 0.5,
+            keys.RTC.BLEND_SEC: 0.5,
+            keys.RTC.MAX_DELAY_SEC: 1.0,
+            keys.RTC.RAMP_RATE: 5.0,
+        },
+        'pipeline.horizon_sec': None,
+    })
+    cfn.cli({'serve': droid, 'droid': droid, 'droid_three_cameras': three_cameras, 'droid_rtc': rtc})
 
 
 if __name__ == '__main__':

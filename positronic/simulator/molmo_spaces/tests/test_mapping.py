@@ -1,4 +1,4 @@
-"""Benchmark selection, seed handling and command conversion checks without the MolmoSpaces runtime."""
+"""Benchmark selection and seed handling, checked without the MolmoSpaces runtime."""
 
 import types
 from pathlib import Path
@@ -9,17 +9,7 @@ from positronic_evals.evals import MOLMO_CONFIG, PUBLIC_EVALS, public_eval
 from positronic_evals.molmo_spaces import RIGHT_VIEW_BLOCKED_PATH, read_episode_list
 from scipy.spatial.transform import Rotation
 
-from positronic.simulator.env_server import protocol
 from positronic.simulator.molmo_spaces import mapping
-
-_JOINTS = 7
-_MEASURED_EEF = (np.zeros(3), np.eye(3))
-
-
-def _action(command, current, *, ik=lambda _pos, _rot: np.zeros(_JOINTS), current_eef=_MEASURED_EEF) -> np.ndarray:
-    target = mapping.wire_command_to_arm_action(command, current, ik=ik, current_eef=current_eef)
-    assert target is not None
-    return target
 
 
 def test_grip_qpos_normalization():
@@ -38,124 +28,15 @@ def test_grip_command_to_actuator():
     assert mapping.grip_command_to_actuator(2.0) == 255.0
 
 
-def test_wire_command_joint_pos_passthrough():
-    current = np.arange(_JOINTS, dtype=np.float32)
-    q = np.full(_JOINTS, 0.3, dtype=np.float32)
-    out = _action({protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: q}, current)
-    assert out.dtype == np.float32 and out.shape == (_JOINTS,)
-    assert np.array_equal(out, q)
+def test_a_horizon_converts_to_policy_steps_and_none_keeps_the_benchmark_horizon():
+    assert mapping.horizon_steps(120.0, 66.0) == round(120_000 / 66)
+    assert mapping.horizon_steps(0.07, 100.0) == 1
+    assert mapping.horizon_steps(None, 100.0) is None
 
 
-def test_wire_command_joint_delta_adds_to_measured():
-    current = np.arange(_JOINTS, dtype=np.float32)
-    dq = np.full(_JOINTS, 0.1, dtype=np.float32)
-    out = _action({protocol.COMMAND_TYPE: protocol.JOINT_DELTA, protocol.COMMAND_JOINT_DELTA: dq}, current)
-    assert np.allclose(out, current + dq)
-
-
-def test_wire_command_hold_recommands_measured():
-    current = np.linspace(-1.0, 1.0, _JOINTS, dtype=np.float32)
-    out = _action({protocol.COMMAND_TYPE: protocol.HOLD}, current)
-    assert np.array_equal(out, current)
-
-
-def test_wire_command_joint_count_mismatch_raises():
-    current = np.zeros(_JOINTS, dtype=np.float32)
-    with pytest.raises(ValueError):
-        _action(
-            {protocol.COMMAND_TYPE: protocol.JOINT_DELTA, protocol.COMMAND_JOINT_DELTA: np.zeros(6, dtype=np.float32)},
-            current,
-        )
-
-
-def test_unpack_wire_pose_round_trips_translation_and_rotation():
-    rot = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])  # +90 deg about z
-    pos, out = mapping.unpack_wire_pose(np.concatenate([[1.0, 2.0, 3.0], rot.reshape(-1)]))
-    assert np.array_equal(pos, [1.0, 2.0, 3.0])
-    assert np.array_equal(out, rot)
-
-
-def test_unpack_wire_pose_rejects_wrong_width():
-    with pytest.raises(ValueError):
-        mapping.unpack_wire_pose(np.zeros(7))
-
-
-def test_compose_reference_delta_adds_translation_and_left_multiplies_rotation():
-    cur_rot = np.eye(3)
-    delta_rot = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
-    pos, rot = mapping.compose_reference_delta([1.0, 0.0, 0.0], cur_rot, [0.0, 2.0, 0.0], delta_rot)
-    assert np.allclose(pos, [1.0, 2.0, 0.0])
-    assert np.allclose(rot, delta_rot)
-
-
-def test_cartesian_command_resolves_through_the_supplied_ik():
-    solved = np.arange(_JOINTS, dtype=np.float64)
-    seen = {}
-
-    def ik(pos, rot):
-        seen['pos'], seen['rot'] = pos, rot
-        return solved
-
-    rot = np.eye(3)
-    cmd = {
-        protocol.COMMAND_TYPE: protocol.CARTESIAN,
-        protocol.COMMAND_POSE: np.concatenate([[0.4, 0.1, 0.3], rot.reshape(-1)]),
-    }
-    out = _action(cmd, np.zeros(_JOINTS), ik=ik)
-    assert out.dtype == np.float32 and np.allclose(out, solved)
-    assert np.allclose(seen['pos'], [0.4, 0.1, 0.3]) and np.allclose(seen['rot'], rot)
-
-
-def test_cartesian_delta_composes_onto_the_measured_eef_before_solving():
-    seen = {}
-
-    def ik(pos, rot):
-        seen['pos'], seen['rot'] = pos, rot
-        return np.zeros(_JOINTS)
-
-    cmd = {
-        protocol.COMMAND_TYPE: protocol.CARTESIAN_DELTA,
-        protocol.COMMAND_DELTA: np.concatenate([[0.0, 0.1, 0.0], np.eye(3).reshape(-1)]),
-    }
-    _action(cmd, np.zeros(_JOINTS), ik=ik, current_eef=(np.array([0.5, 0.0, 0.2]), np.eye(3)))
-    assert np.allclose(seen['pos'], [0.5, 0.1, 0.2])
-
-
-@pytest.mark.parametrize('command_type', [protocol.CARTESIAN, protocol.CARTESIAN_DELTA])
-def test_a_pose_the_ik_cannot_solve_gives_no_target(command_type):
-    pose = np.concatenate([np.zeros(3), np.eye(3).reshape(-1)])
-    field = protocol.COMMAND_POSE if command_type == protocol.CARTESIAN else protocol.COMMAND_DELTA
-    command = {protocol.COMMAND_TYPE: command_type, field: pose}
-    no_solution = mapping.wire_command_to_arm_action(
-        command, np.zeros(_JOINTS), ik=lambda *_: None, current_eef=_MEASURED_EEF
-    )
-    assert no_solution is None
-
-
-def test_unknown_command_names_the_canonical_contract():
-    with pytest.raises(ValueError, match='cartesian'):
-        _action({protocol.COMMAND_TYPE: 'wrench'}, np.zeros(_JOINTS))
-
-
-@pytest.mark.parametrize('command_type', protocol.CANONICAL_COMMAND_TYPES)
-def test_every_canonical_command_type_converts_to_joint_targets(command_type):
-    pose = np.concatenate([np.zeros(3), np.eye(3).reshape(-1)])
-    payload = {
-        protocol.JOINT_POS: {protocol.COMMAND_JOINT_POS: np.zeros(_JOINTS)},
-        protocol.JOINT_DELTA: {protocol.COMMAND_JOINT_DELTA: np.zeros(_JOINTS)},
-        protocol.HOLD: {},
-        protocol.CARTESIAN: {protocol.COMMAND_POSE: pose},
-        protocol.CARTESIAN_DELTA: {protocol.COMMAND_DELTA: pose},
-    }[command_type]
-
-    target = _action(
-        {protocol.COMMAND_TYPE: command_type, **payload},
-        np.zeros(_JOINTS),
-        ik=lambda _pos, _rot: np.zeros(_JOINTS),
-        current_eef=(np.zeros(3), np.eye(3)),
-    )
-
-    assert target.shape == (_JOINTS,)
+def test_a_horizon_shorter_than_one_policy_step_is_refused():
+    with pytest.raises(ValueError, match='shorter than one policy step'):
+        mapping.horizon_steps(0.01, 100.0)
 
 
 def test_episode_seed_prefers_the_override_then_the_spec_then_the_index():
@@ -224,6 +105,25 @@ def test_discovery_raises_on_a_directory_it_cannot_read(tmp_path: Path):
 def test_discovery_raises_when_the_asset_directory_holds_no_benchmarks_root(tmp_path: Path):
     with pytest.raises(FileNotFoundError):
         mapping.discover_benchmarks(tmp_path)
+
+
+def test_a_user_scene_set_lists_its_ceiling_scenes_by_house_index_up_to_the_first_gap(tmp_path: Path):
+    scenes = tmp_path / mapping.ASSETS_USER_SCENES_DIR / 'procthor-gen-val'
+    scenes.mkdir(parents=True)
+    for name in ('val_1_ceiling.xml', 'val_0_ceiling.xml', 'val_0.xml', 'val_3_ceiling.xml', 'train_2_ceiling.xml'):
+        (scenes / name).write_text('<mujoco/>')
+    assert mapping.user_scene_xml_paths(tmp_path, 'procthor-gen', 'val') == [
+        scenes / 'val_0_ceiling.xml',
+        scenes / 'val_1_ceiling.xml',
+    ]
+
+
+def test_a_user_scene_set_with_no_first_house_is_refused(tmp_path: Path):
+    scenes = tmp_path / mapping.ASSETS_USER_SCENES_DIR / 'procthor-gen-val'
+    scenes.mkdir(parents=True)
+    (scenes / 'val_1_ceiling.xml').write_text('<mujoco/>')
+    with pytest.raises(ValueError, match='holds no val_0_ceiling.xml'):
+        mapping.user_scene_xml_paths(tmp_path, 'procthor-gen', 'val')
 
 
 def test_selection_pins_any_dimension_by_a_name_or_a_list_and_leaves_the_rest_open():

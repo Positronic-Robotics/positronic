@@ -11,15 +11,24 @@ Run on a box with the asset packs (a GPU-less one uses mesa software EGL)::
 """
 
 import os
+import subprocess
 from pathlib import Path
 
+import mujoco as mj
 import numpy as np
 import pytest
 from positronic_evals.molmo_spaces import RIGHT_VIEW_BLOCKED_PATH
 
+import pimm
+from positronic import geom, keys
+from positronic.drivers.roboarm import command as roboarm_command
+from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.ik import _prepare_spec
+from positronic.drivers.roboarm.models import GRIPPER_SITE
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.client import EnvConnection
 from positronic.simulator.molmo_spaces import launcher, mapping
+from positronic.simulator.molmo_spaces.adapter import WRIST_CAMERAS, MolmoAdapter, ShoulderSide, camera_dict
 from positronic.simulator.molmo_spaces.tests import make_replay_fixture as fixture_fields
 from positronic.simulator.molmo_spaces.tests.make_replay_fixture import replay_commands
 
@@ -38,14 +47,16 @@ def _skip_unless_present(bench: mapping.BenchmarkPath) -> None:
         pytest.skip(f'{benchmark_dir} is absent — this asset pack cannot replay the fixture')
 
 
+# The object image points sensor only observes, so a replay without it follows the same trajectory.
+@pytest.mark.parametrize('with_object_image_points', [True, False], ids=['image_points', 'no_image_points'])
 @pytest.mark.parametrize('fixture_path', FIXTURES, ids=lambda path: path.stem)
-def test_recorded_rollout_replays_the_pinned_trajectory(fixture_path: Path):
+def test_recorded_rollout_replays_the_pinned_trajectory(fixture_path: Path, with_object_image_points: bool):
     fixture = np.load(fixture_path, allow_pickle=False)
     commands, grips = fixture[fixture_fields.FIELD_COMMANDS], fixture[fixture_fields.FIELD_GRIPS]
     episode_index = int(fixture[fixture_fields.FIELD_EPISODE_INDEX])
     bench = mapping.BenchmarkPath.parse(str(fixture[fixture_fields.FIELD_BENCHMARK_PATH]))
     _skip_unless_present(bench)
-    states = replay_commands(bench, episode_index, commands, grips)
+    states = replay_commands(bench, episode_index, commands, grips, with_object_image_points)
 
     assert len(states) == len(commands), (
         f'replay of episode {episode_index} terminated after {len(states)} of {len(commands)} recorded steps '
@@ -66,11 +77,36 @@ _OPEN_BENCHMARK = mapping.BenchmarkPath(
 )
 
 
-# Episode 246 opens a drawer that is part of an iThor scene and is in no object package.
-# Episode 236 opens a fridge from the thor object library.
-@pytest.mark.parametrize('episode_index', [246, 236], ids=['ithor_scene_drawer', 'thor_library_fridge'])
-def test_an_open_episode_resets_its_articulated_object(episode_index: int):
+def _assets_without_grasps(tmp_path: Path, uids: list[str]) -> Path:
+    """A copy of the asset packs, made of links, where no grasp library holds grasps for ``uids``."""
+    assets = Path(os.environ[mapping.ASSETS_DIR_ENV])
+    copy = tmp_path / 'assets'
+    copy.mkdir()
+    # filelock refuses a lock file that is a symlink, so the server makes its own lock file in the copy.
+    for entry in assets.iterdir():
+        if entry.name not in (mapping.ASSETS_GRASPS_DIR, mapping.ASSETS_LOCK_FILE):
+            (copy / entry.name).symlink_to(entry)
+    for library in (assets / mapping.ASSETS_GRASPS_DIR).iterdir():
+        (copy / mapping.ASSETS_GRASPS_DIR / library.name).mkdir(parents=True)
+        for obj in library.iterdir():
+            if obj.name not in uids:
+                (copy / mapping.ASSETS_GRASPS_DIR / library.name / obj.name).symlink_to(obj)
+    return copy
+
+
+# Episode 246 opens a drawer, on a slide joint, that is part of an iThor scene and is in no object package.
+# Episode 236 opens the door of a fridge from the thor object library, on a hinge.
+# The values are the asset ids of their objects.
+_OPEN_EPISODES = {246: 'Drawer_fbe3655c', 236: 'Fridge_21'}
+
+
+@pytest.mark.parametrize('episode_index', list(_OPEN_EPISODES), ids=['ithor_scene_drawer', 'thor_library_fridge'])
+def test_an_open_episode_resets_an_articulated_object_that_has_no_joint_grasp_file(
+    episode_index: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     _skip_unless_present(_OPEN_BENCHMARK)
+    assets = _assets_without_grasps(tmp_path, list(_OPEN_EPISODES.values()))
+    monkeypatch.setenv(mapping.ASSETS_DIR_ENV, str(assets))
     with launcher.serve_molmo_spaces() as (host, port):
         conn = EnvConnection(host, port)
         try:
@@ -117,6 +153,93 @@ def test_an_episode_without_the_right_shoulder_serves_the_left_shoulder_alone():
     assert any(name in obs for name in mapping.LEFT_SHOULDER_CAMERAS) and mapping.RIGHT_SHOULDER_CAMERA not in obs
 
 
+def _hook_file(path: Path, source: str) -> mapping.HookFile:
+    path.write_text(source)
+    return mapping.HookFile.read(path)
+
+
+def _wrist_frame(frame: dict) -> np.ndarray:
+    obs = frame[protocol.FRAME_OBS]
+    return obs[next(camera for camera in WRIST_CAMERAS if camera in obs)]
+
+
+def test_each_reset_runs_the_hook_of_its_token_and_a_reset_without_one_builds_the_bundled_robot(tmp_path):
+    _skip_unless_present(_HARD_BENCHMARK)
+    # The hook changes the robot config in place: it takes the stand away, so the wrist camera sees the scene lower.
+    hook_file = _hook_file(
+        tmp_path / 'site_hook.py',
+        'from env_hook import EnvHook\n\n'
+        'class NoStand(EnvHook):\n'
+        '    def eval_config(self, cfg, episode):\n'
+        '        cfg.robot_config.base_size = None\n\n'
+        '    def grip(self, gripper_qpos):\n'
+        '        return 0.25\n\n'
+        'HOOK = NoStand()\n',
+    )
+    spec = {**_HARD_BENCHMARK._asdict(), mapping.SELECT_EPISODES: [1], mapping.WITH_RIGHT_SHOULDER: False}
+    token = {**_HARD_BENCHMARK._asdict(), mapping.TOKEN_EPISODE_INDEX: 1, mapping.WITH_RIGHT_SHOULDER: False}
+    with launcher.serve_molmo_spaces(hook_root=tmp_path) as (host, port):
+        conn = EnvConnection(host, port)
+        try:
+            [listed] = conn.tasks({**spec, **hook_file.request()})
+            stock = conn.reset(token)
+            hooked = conn.reset({**token, **hook_file.request()})
+            again = conn.reset(token)
+        finally:
+            conn.close()
+    assert listed[mapping.TASK_ENV_HOOK] == hook_file.record
+    assert [frame[protocol.FRAME_META][mapping.META_ENV_HOOK] for frame in (stock, hooked, again)] == [
+        None,
+        hook_file.record,
+        None,
+    ]
+    assert hooked[protocol.FRAME_OBS][protocol.OBS_GRIP] == np.float32(0.25)
+    assert not np.array_equal(_wrist_frame(hooked), _wrist_frame(stock))
+    np.testing.assert_array_equal(_wrist_frame(again), _wrist_frame(stock))
+    assert again[protocol.FRAME_OBS][protocol.OBS_GRIP] == stock[protocol.FRAME_OBS][protocol.OBS_GRIP]
+
+
+def test_a_script_that_imports_the_server_answers_help_with_its_own_flags():
+    _skip_unless_present(_HARD_BENCHMARK)
+    validate = Path(__file__).with_name('validate.py')
+    result = subprocess.run(
+        [str(launcher.ensure_molmo_venv()), str(validate), '-h'],
+        env=launcher.molmo_subprocess_env(),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert '--benchmark' in result.stdout
+    assert '--right-view-blocked' not in result.stdout
+
+
+def test_a_hook_sees_the_right_shoulder_camera_when_the_server_lists_and_when_it_builds(tmp_path):
+    _skip_unless_present(_HARD_BENCHMARK)
+    seen = tmp_path / 'seen.txt'
+    hook_file = _hook_file(
+        tmp_path / 'camera_hook.py',
+        'from env_hook import EnvHook\n\n'
+        'class Cameras(EnvHook):\n'
+        '    def eval_config(self, cfg, episode):\n'
+        f'        with open({str(seen)!r}, "a") as f:\n'
+        '            f.write(" ".join(camera.name for camera in episode.cameras) + "\\n")\n\n'
+        'HOOK = Cameras()\n',
+    )
+    spec = {**_HARD_BENCHMARK._asdict(), mapping.SELECT_EPISODES: [1], mapping.WITH_RIGHT_SHOULDER: True}
+    token = {**_HARD_BENCHMARK._asdict(), mapping.TOKEN_EPISODE_INDEX: 1, mapping.WITH_RIGHT_SHOULDER: True}
+    spec, token = ({**request, **hook_file.request()} for request in (spec, token))
+    with launcher.serve_molmo_spaces(hook_root=tmp_path) as (host, port):
+        conn = EnvConnection(host, port)
+        try:
+            conn.tasks(spec)
+            conn.reset(token)
+        finally:
+            conn.close()
+    listed, built = seen.read_text().splitlines()
+    assert listed == built
+    assert mapping.RIGHT_SHOULDER_CAMERA in built.split()
+
+
 def test_a_selection_without_the_right_shoulder_keeps_the_episodes_it_hides():
     _skip_unless_present(_HARD_BENCHMARK)
     blocked = sorted(mapping.load_right_view_blocked(RIGHT_VIEW_BLOCKED_PATH)[_HARD_BENCHMARK])
@@ -130,3 +253,82 @@ def test_a_selection_without_the_right_shoulder_keeps_the_episodes_it_hides():
             conn.close()
     assert [r[mapping.TOKEN_EPISODE_INDEX] for r in records] == blocked
     assert len(open_records) == 200
+
+
+# The model the MolmoSpaces eval records beside every episode.
+_RECORDED_MODEL = MolmoAdapter(camera_dict([ShoulderSide.LEFT]), with_right_shoulder=False).robot_model
+# The MolmoSpaces FR3 and the recorded FR3 differ slightly: their grasp sites are less than 1 mm and 0.1 degrees apart.
+_FK_POS_ATOL = 1e-3  # metres
+_FK_ROT_ATOL = 5e-3  # radians
+_JOINT_STEP = 0.05  # radians on every joint, a reachable move from the start pose
+_REACH_POS_ATOL = 5e-3  # metres
+_REACH_STEPS = 30
+
+
+def _recorded_model_fk(q: np.ndarray) -> geom.Transform3D:
+    """The pose of ``GRIPPER_SITE`` at joints ``q`` on the recorded model, in the model's root frame."""
+    model = _prepare_spec(_RECORDED_MODEL[roboarm_keys.URDF], GRIPPER_SITE).compile()
+    data = mj.MjData(model)  # pyright: ignore[reportAttributeAccessIssue]
+    data.qpos[[model.joint(n).qposadr.item() for n in _RECORDED_MODEL[roboarm_keys.JOINT_NAMES]]] = q
+    mj.mj_forward(model, data)  # pyright: ignore[reportAttributeAccessIssue]
+    site = mj.mj_name2id(model, mj.mjtObj.mjOBJ_SITE, GRIPPER_SITE)  # pyright: ignore[reportAttributeAccessIssue]
+    return geom.Transform3D(
+        data.site_xpos[site].copy(), geom.Rotation.from_rotation_matrix(data.site_xmat[site].reshape(3, 3))
+    )
+
+
+def _adapter() -> MolmoAdapter:
+    return MolmoAdapter(camera_dict([ShoulderSide.LEFT]), with_right_shoulder=False)
+
+
+def _reported_ee_pose(obs: dict) -> geom.Transform3D:
+    return _adapter().observations(obs)[keys.ROBOT_STATE].ee_pose
+
+
+def _joint_pos_action(q: np.ndarray) -> dict:
+    return protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: q}, 0.0)
+
+
+def _cartesian_action(pose: geom.Transform3D) -> dict:
+    command = roboarm_command.CartesianPosition(pose)
+    wire = _adapter().action({keys.ROBOT_COMMAND: pimm.Message(command)})[keys.ROBOT_COMMAND]
+    return protocol.single_arm_action(wire, 0.0)
+
+
+def _episode_token(bench: mapping.BenchmarkPath) -> dict:
+    return {**bench._asdict(), mapping.TOKEN_EPISODE_INDEX: 1, mapping.WITH_RIGHT_SHOULDER: False}
+
+
+def test_the_reported_ee_pose_is_forward_kinematics_of_the_joints_on_the_recorded_model():
+    _skip_unless_present(_OPEN_BENCHMARK)
+    with launcher.serve_molmo_spaces() as (host, port):
+        conn = EnvConnection(host, port)
+        try:
+            observations = [conn.reset(_episode_token(_OPEN_BENCHMARK))[protocol.FRAME_OBS]]
+            start = np.asarray(observations[0][protocol.OBS_JOINT_POS], dtype=np.float64)
+            for sign in (1.0, -1.0):
+                observations.append(conn.step(_joint_pos_action(start + sign * _JOINT_STEP))[protocol.FRAME_OBS])
+        finally:
+            conn.close()
+    for obs in observations:
+        reported = _reported_ee_pose(obs)
+        expected = _recorded_model_fk(np.asarray(obs[protocol.OBS_JOINT_POS], dtype=np.float64))
+        np.testing.assert_allclose(reported.translation, expected.translation, atol=_FK_POS_ATOL)
+        assert (reported.rotation * expected.rotation.inv).angle < _FK_ROT_ATOL
+
+
+def test_a_cartesian_target_on_the_recorded_model_drives_the_joints_to_it():
+    _skip_unless_present(_OPEN_BENCHMARK)
+    with launcher.serve_molmo_spaces() as (host, port):
+        conn = EnvConnection(host, port)
+        try:
+            start = conn.reset(_episode_token(_OPEN_BENCHMARK))[protocol.FRAME_OBS][protocol.OBS_JOINT_POS]
+            target = _recorded_model_fk(np.asarray(start, dtype=np.float64) + _JOINT_STEP)
+            steps = [conn.step(_cartesian_action(target))[protocol.FRAME_OBS] for _ in range(_REACH_STEPS)]
+        finally:
+            conn.close()
+    assert not any(obs[protocol.OBS_ARM_ERROR] for obs in steps), (
+        'the server found no IK solution for a reachable target'
+    )
+    reached = _recorded_model_fk(np.asarray(steps[-1][protocol.OBS_JOINT_POS], dtype=np.float64))
+    np.testing.assert_allclose(reached.translation, target.translation, atol=_REACH_POS_ATOL)

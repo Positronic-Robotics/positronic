@@ -15,11 +15,22 @@ import numpy as np
 import pimm
 from positronic import geom
 from positronic.drivers import vendor_import
+from positronic.drivers.faults import DeviceFault, FaultKind, device_fault, raise_as_device_fault
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.utils import DriverRun, MoveAbandoned, MoveRefused, MoveStatus, RecoveryOutcome, log_failure
+from positronic.drivers.utils import (
+    CommandReceipt,
+    DriverRun,
+    MoveAbandoned,
+    MoveRefused,
+    MoveStatus,
+    RecoveryOutcome,
+    RecoveryStep,
+    log_failure,
+)
 
-from . import RobotStatus, State, command
-from .models import DEFAULT_FRAME, EE_LINK, add_default_frame, attach_robotiq_2f85
+from . import BoxSide, GuardReport, RobotStatus, State, command
+from .ik import frame_transform
+from .models import FLANGE_LINK, GRIPPER_SITE, attach_robotiq_2f85, bundled_franka_model
 
 with vendor_import(
     'positronic_franka',
@@ -28,9 +39,23 @@ with vendor_import(
     platforms=('linux',),
 ):
     import positronic_franka._franka as pf
-    from positronic_franka.desk import Desk, SafetyControllerError
+    from positronic_franka.desk import (
+        SELF_TEST_LEAD_SEC,
+        ControlHeldElsewhere,
+        Desk,
+        ProgrammingModeError,
+        SafetyControllerError,
+    )
 
 logger = logging.getLogger(__name__)
+
+_QUAT = geom.Rotation.Representation.QUAT
+
+
+@functools.cache
+def _flange_to_gripper() -> geom.Transform3D:
+    """``GRIPPER_SITE`` measured from the flange, on the FR3 model with the 2F-85 that the driver publishes."""
+    return frame_transform(bundled_franka_model()[roboarm_keys.URDF], FLANGE_LINK, GRIPPER_SITE)
 
 
 def _check_error(is_error, was_error):
@@ -63,7 +88,16 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     EE_POSE_OFFSET = DQ_OFFSET + 7
     EE_WRENCH_OFFSET = EE_POSE_OFFSET + 7
     STATUS_OFFSET = EE_WRENCH_OFFSET + 6
-    TOTAL = STATUS_OFFSET + 1
+    # 1 while the arm holds a workspace box; the guard slots after it hold a report only then.
+    BOUNDS_ENABLED_OFFSET = STATUS_OFFSET + 1
+    # A count takes two slots, count // COUNT_BASE and count % COUNT_BASE: float32 holds each integer below 2**24.
+    COUNT_BASE = 2**24
+    BINDINGS_OFFSET = BOUNDS_ENABLED_OFFSET + 1
+    SELF_BINDINGS_OFFSET = BINDINGS_OFFSET + 2 * len(BoxSide)
+    DEEPEST_OFFSET = SELF_BINDINGS_OFFSET + 2
+    # NaN before the first move.
+    COMMITTED_TARGET_OFFSET = DEEPEST_OFFSET + len(BoxSide)
+    TOTAL = COMMITTED_TARGET_OFFSET + 7
 
     def __init__(self):
         super().__init__(shape=(FrankaState.TOTAL,), dtype=np.float32)
@@ -92,12 +126,54 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     def status(self) -> RobotStatus:
         return RobotStatus(int(self.array[FrankaState.STATUS_OFFSET]))
 
+    @property
+    def guard(self) -> GuardReport | None:
+        if not self.array[FrankaState.BOUNDS_ENABLED_OFFSET]:
+            return None
+        deepest = self.array[FrankaState.DEEPEST_OFFSET : FrankaState.DEEPEST_OFFSET + len(BoxSide)]
+        target = self.array[FrankaState.COMMITTED_TARGET_OFFSET : FrankaState.COMMITTED_TARGET_OFFSET + 7].copy()
+        return GuardReport(
+            bindings={side: self._count_at(FrankaState.BINDINGS_OFFSET + 2 * i) for i, side in enumerate(BoxSide)},
+            self_bindings=self._count_at(FrankaState.SELF_BINDINGS_OFFSET),
+            deepest={side: float(depth) for side, depth in zip(BoxSide, deepest, strict=True)},
+            committed_target=None if np.isnan(target).any() else target,
+        )
+
+    def _count_at(self, offset: int) -> int:
+        high, low = self.array[offset : offset + 2]
+        return int(high) * FrankaState.COUNT_BASE + int(low)
+
+    def _put_count(self, offset: int, count: int) -> None:
+        self.array[offset : offset + 2] = divmod(count, FrankaState.COUNT_BASE)
+
     def encode(self, state: pf.State, status: RobotStatus):
         self.array[FrankaState.Q_OFFSET : FrankaState.Q_OFFSET + 7] = state.q
         self.array[FrankaState.DQ_OFFSET : FrankaState.DQ_OFFSET + 7] = state.dq
-        self.array[FrankaState.EE_POSE_OFFSET : FrankaState.EE_POSE_OFFSET + 7] = state.end_effector_pose
+        gripper = geom.Transform3D.from_vector(np.asarray(state.flange_pose), _QUAT) * _flange_to_gripper()
+        self.array[FrankaState.EE_POSE_OFFSET : FrankaState.EE_POSE_OFFSET + 7] = gripper.as_vector(_QUAT)
         self.array[FrankaState.EE_WRENCH_OFFSET : FrankaState.EE_WRENCH_OFFSET + 6] = state.ee_wrench
         self.array[FrankaState.STATUS_OFFSET] = status.value
+        self._encode_guard(state)
+
+    # The key of the self-collision check in ``pf.State.bindings``.
+    _SELF_COLLISION_BINDINGS = 'self'
+
+    def _encode_guard(self, state: pf.State) -> None:
+        """Write the report of the guard, or zeros with no box. A side that is not a ``BoxSide`` raises ValueError."""
+        self.array[FrankaState.BOUNDS_ENABLED_OFFSET : FrankaState.TOTAL] = 0.0
+        if not state.bounds_enabled:
+            return
+        self.array[FrankaState.BOUNDS_ENABLED_OFFSET] = 1.0
+        sides = list(BoxSide)
+        for name, count in state.bindings.items():
+            if name == FrankaState._SELF_COLLISION_BINDINGS:
+                self._put_count(FrankaState.SELF_BINDINGS_OFFSET, count)
+            else:
+                self._put_count(FrankaState.BINDINGS_OFFSET + 2 * sides.index(BoxSide(name)), count)
+        for name, depth in state.deepest.items():
+            self.array[FrankaState.DEEPEST_OFFSET + sides.index(BoxSide(name))] = depth
+        target = state.committed_target
+        self.array[FrankaState.COMMITTED_TARGET_OFFSET : FrankaState.TOTAL] = np.nan if target is None else target
 
 
 def _revolute_joint_names(urdf_xml):
@@ -111,10 +187,33 @@ _PARK_JOINTS = np.array([0.0, -0.31, 0.0, -1.65, 0.0, 1.522, 0.0])
 
 # The field Desk answers the safe inputs in.
 SAFE_INPUT_STATE = 'safeInputState'
+# The field Desk answers the recoverable safety errors in, each by name.
+RECOVERABLE_ERRORS = 'recoverableErrors'
 # The safe input the emergency stop is wired to.
 EMERGENCY_STOP_INPUT = 'x31'
 # The error the arm's state carries, and a ready call answers, while the emergency stop is pressed.
 EMERGENCY_STOP_PRESSED = 'Release the emergency stop button'
+# How the error the arm's state carries starts, and a ready call answers, while the driver has no connection to the
+# arm. The error adds the reason after this text. Only a recover call connects again.
+NO_CONNECTION = 'The driver has no connection to the arm'
+# The recoverable error that Desk reports for a lost safety bus. Desk refuses to open the brakes until a reboot.
+FSOE_CONNECTION_ERROR = 'fsoeConnectionError'
+# The field Desk answers the seconds until its next TD2 self-test is due in.
+TIME_TO_TD2 = 'timeToTd2'
+# How the error starts that the arm's state carries while the safety controller holds the arm for one of those faults.
+# The error adds the faults after this text.
+SAFETY_CONTROLLER_STOP = "The arm's safety controller stopped it for a fault of the control box"
+
+
+class ControlBoxFault(StrEnum):
+    """A recoverable error of the control box's own fault, by the name Desk reports it under. A person's stop and a
+    policy's collision raise none of them."""
+
+    # The TD2 self-test deadline passed, and the safety controller stopped the arm.
+    TD2_TIMEOUT = 'td2Timeout'
+    FSOE_CONNECTION_ERROR = FSOE_CONNECTION_ERROR
+    # A fault of a joint.
+    GENERIC_JOINT_ERROR = 'genericJointError'
 
 
 class _SafeInputLevel(StrEnum):
@@ -127,15 +226,17 @@ class _SafeInputLevel(StrEnum):
 
 
 class _Reading(NamedTuple):
-    """One reading of the safe inputs, published in one assignment so a reader never sees half of it."""
+    """One reading of the safe inputs and the recoverable safety errors, published in one assignment so a reader
+    never sees half of it."""
 
     sampled: bool
     triggered: frozenset[str]
     levels: Mapping[str, _SafeInputLevel | None] = {}
+    recoverable_errors: frozenset[str] = frozenset()
 
 
 class _SafeInputs:
-    """The control box's safe inputs, which libfranka does not report and Desk does.
+    """The control box's safe inputs and its recoverable safety errors, which libfranka does not report and Desk does.
 
     A thread reads them every ``_POLL_S``, over a Desk client this owns: the read needs no control
     token, and the session that drives the arm must stay on one thread.
@@ -161,6 +262,9 @@ class _SafeInputs:
         self._unreadable = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # `renew` swaps the client while the watch thread may read over the old one: unguarded, that thread's failure
+        # handler wipes the fresh reading, or the two threads open two Desk logins.
+        self._reading_lock = threading.Lock()
 
     @property
     def triggered(self) -> list[str]:
@@ -178,10 +282,22 @@ class _SafeInputs:
         reading = self._reading
         return reading.sampled and not reading.triggered
 
+    @property
+    def why_not_clear(self) -> str:
+        """Why no reading shows every safe input clear: the inputs it found triggered, or no reading in hand."""
+        triggered = self.triggered
+        return f'safe inputs {triggered} are triggered' if triggered else 'no reading shows every safe input clear'
+
     def level(self, name: str) -> _SafeInputLevel | None:
         """The level the last reading found for the safe input ``name``; None where no reading is in hand."""
         reading = self._reading
         return reading.levels.get(name) if reading.sampled else None
+
+    @property
+    def recoverable_errors(self) -> list[str]:
+        """The recoverable safety errors the last reading found active; empty where no reading is in hand."""
+        reading = self._reading
+        return sorted(reading.recoverable_errors) if reading.sampled else []
 
     @staticmethod
     def _level(reading: object) -> _SafeInputLevel | None:
@@ -201,6 +317,17 @@ class _SafeInputs:
 
     def sample(self) -> None:
         """Take one reading, and log a safe input that changed."""
+        with self._reading_lock:
+            self._sample()
+
+    def renew(self) -> None:
+        """Take a reading over a new Desk client, as after a control box reboot ended the login of the old one."""
+        with self._reading_lock:
+            self._desk = None
+            self._reading = self._reading._replace(sampled=False)
+            self._sample()
+
+    def _sample(self) -> None:
         credentials = self._credentials
         if credentials is None:
             return
@@ -210,7 +337,7 @@ class _SafeInputs:
                 desk = Desk(self._ip, *credentials)
                 desk._authenticate()  # Desk publishes the read; the login behind it stays underscored
                 self._desk = desk
-            self._note(desk.safety_status()[SAFE_INPUT_STATE])
+            self._note(desk.safety_status())
         # rules-allow: swallowed-error — a control box that stops answering must not end the run; the
         # reading goes stale instead, and a stale reading names no input.
         except Exception as exc:
@@ -219,9 +346,10 @@ class _SafeInputs:
             self._desk, self._unreadable = None, True
             self._reading = self._reading._replace(sampled=False)
 
-    def _note(self, state: Mapping[str, object]) -> None:
-        """Record a reading, and log a safe input whose state changed."""
-        sampled, was_triggered, _ = self._reading
+    def _note(self, status: Mapping[str, Any]) -> None:
+        """Record a reading of Desk's safety status, and log a safe input whose state changed."""
+        state: Mapping[str, object] = status[SAFE_INPUT_STATE]
+        sampled, was_triggered, *_ = self._reading
         if not sampled:
             logger.info(f'The control box reports its safe inputs as {dict(state)}')
         self._unreadable = False
@@ -232,7 +360,8 @@ class _SafeInputs:
                 logger.warning(f'The control box prohibits motion: safe inputs {sorted(triggered)} are triggered')
             else:
                 logger.info('The control box permits motion: every safe input is clear')
-        self._reading = _Reading(True, triggered, levels)
+        recoverable = frozenset(name for name, active in status[RECOVERABLE_ERRORS].items() if active)
+        self._reading = _Reading(True, triggered, levels, recoverable)
 
     def __enter__(self) -> '_SafeInputs':
         """Take the first reading, then keep it fresh on a thread until the block ends."""
@@ -254,7 +383,8 @@ class _SafeInputs:
 
 
 class _Arm(DriverRun[command.CommandType]):
-    """The arm the driver drives: the robot handle, and the state and moves that go with it."""
+    """The arm the driver drives: the robot handle while the driver has a connection, and the state and moves that
+    go with it."""
 
     # A move needs a deadline at all because the robot reports a goal it abandons, but a goal it never
     # converges on stays in flight for as long as the arm is pushed off course.
@@ -262,43 +392,57 @@ class _Arm(DriverRun[command.CommandType]):
     _MAX_JOINT_VELOCITY = np.array([2.62, 2.62, 2.62, 2.62, 5.26, 4.18, 5.26])
     # On top of the travel itself: the robot's controller ramps in and out of its speed cap, and settles late
     _MOVE_GRACE_S = 5.0
+    # At least the length of the chain from joint 2, which sits on the joint 1 axis, to the 2F-85 grip point (1.141 m
+    # in the bundled model), so no joint axis is farther from the grip point.
+    _GRIP_POINT_REACH_M = 1.15
     # How long the arm must accept moves again before the count of the moves it refused is logged.
     _REFUSAL_QUIET_S = 2.0
     # How long an error the recovery does not clear holds a waiting sync move before it is refused.
     _RECOVERY_GRACE_S = 2.0
     _TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD = 0.05
+    # The goal statuses that end a move, and the answer each gives
+    _SETTLED = {pf.GoalStatus.REACHED: MoveStatus.ARRIVED, pf.GoalStatus.BOUNDED: MoveStatus.BOUNDED}
+    # The FR3 model the joint names and the soft limits come from, with or without a connection to the arm.
+    _FR3_URDF = (Path(__file__).resolve().parent / 'fr3.urdf').read_text()
 
     def __init__(
         self,
-        robot: pf.Robot,
-        sync_move: pimm.calls.ControlSystemHandler[command.CommandType, None],
+        sync_move: pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus],
         async_move: pimm.SignalReceiver[command.CommandType],
         out: pimm.SignalEmitter[FrankaState],
         dynamics_factor: float,
         should_stop: pimm.SignalReceiver,
         clock: pimm.Clock,
         safe_inputs: _SafeInputs,
+        max_reference_speed: float,
+        max_gripper_point_speed: float | None,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=2000)
-        self.robot = robot
-        # The failure of a Desk step that turned FCI off and did not connect again; None while ``robot`` drives the arm.
-        self.disconnect_cause: Exception | None = None
+        self._robot: pf.Robot | None = None
+        # Why the driver has no connection to the arm; None while ``robot`` drives the arm.
+        self.disconnect_cause: Exception | None = RuntimeError('the driver has not connected yet')
+        # Whether FCI is on. A libfranka failure leaves it on, and a Desk step that fails after FCI off leaves it off.
+        self.fci_active = False
         self.out = out
         self.state = FrankaState()
         self._dynamics_factor = dynamics_factor
         self.safe_inputs = safe_inputs
+        self._max_reference_speed = max_reference_speed
+        self._max_gripper_point_speed = max_gripper_point_speed
         self._refusals = 0
         self._refused = False
         self._quiet_at = 0.0
-        self._stop_emitted = False
-        # A sync move that arrived while the arm errors, held until the error clears or the grace runs out.
-        self._held: pimm.calls.Call[command.CommandType, None] | None = None
+        # The error last emitted in place of the state, so that each one goes out once.
+        self._emitted_error: str | None = None
+        # A sync move that arrived while the arm errors, with its receipt, held until the error clears or the grace
+        # runs out.
+        self._held: tuple[pimm.calls.Call[command.CommandType, MoveStatus], CommandReceipt | None] | None = None
         self._error_started = 0.0
         self._q_at_error = np.zeros(len(_PARK_JOINTS))
         self._moved_in_error = 0.0
-        model = robot.get_robot_model()
-        self._joint_names = _revolute_joint_names(model)
-        soft_limits = ET.fromstring(model).findall("joint[@type='revolute']/safety_controller")
+        model = ET.fromstring(self._FR3_URDF)
+        self._joint_names = _revolute_joint_names(self._FR3_URDF)
+        soft_limits = model.findall("joint[@type='revolute']/safety_controller")
         margin = self._TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD
         self._lowest_target = np.array([float(c.attrib['soft_lower_limit']) for c in soft_limits]) + margin
         self._highest_target = np.array([float(c.attrib['soft_upper_limit']) for c in soft_limits]) - margin
@@ -310,17 +454,42 @@ class _Arm(DriverRun[command.CommandType]):
     def __exit__(self, exc_type, exc, tb) -> None:
         """Answer a move still held, then halt the control thread."""
         if self._held is not None:
-            self._held.set_exception(MoveAbandoned())
+            self._held[0].set_exception(MoveAbandoned())
             self._held = None
-        # Before ``_desk_session`` deactivates FCI, or the thread dies mid-control with
+        # Before the Desk session deactivates FCI, or the thread dies mid-control with
         # "TCP connection got interrupted".
-        self.robot.stop()
+        self.halt()
 
-    def publish(self, st: pf.State) -> None:
-        """Ship the arm as it is reported, marked ERROR while it is not where the driver put it and no clear a
-        caller asked for has worked since."""
-        faulted = self.moves.errored or st.error != 0  # the robot reports its own faults; a stall is not one
-        self.state.encode(st, RobotStatus.ERROR if faulted else RobotStatus.AVAILABLE)
+    @property
+    def robot(self) -> pf.Robot:
+        """The configured handle that drives the arm."""
+        assert self._robot is not None, f'{NO_CONNECTION}: {self.disconnect_cause}'
+        return self._robot
+
+    @property
+    def connected(self) -> bool:
+        return self._robot is not None
+
+    def connect(self, robot: pf.Robot) -> None:
+        """Drive the arm over ``robot``, a handle already configured."""
+        self._robot, self.disconnect_cause = robot, None
+
+    def disconnect(self, cause: Exception) -> None:
+        """Drive the arm no more, for ``cause``, and stream the error that says so."""
+        self._robot, self.disconnect_cause = None, cause
+        self.emit_state()
+
+    def halt(self) -> None:
+        """Stop the control loop, where there is a connection that runs one."""
+        if self._robot is not None:
+            self._robot.stop()
+
+    def publish(self, st: pf.State, status: RobotStatus | None = None) -> None:
+        """Publish a reading with an explicit status, or derive AVAILABLE/ERROR from robot and move faults."""
+        if status is None:
+            faulted = self.moves.errored or st.error != 0
+            status = RobotStatus.ERROR if faulted else RobotStatus.AVAILABLE
+        self.state.encode(st, status)
         self.emit_state()
 
     @property
@@ -333,18 +502,48 @@ class _Arm(DriverRun[command.CommandType]):
         """Whether the last reading found the emergency stop pressed."""
         return self.safe_inputs.level(EMERGENCY_STOP_INPUT) is _SafeInputLevel.INACTIVE
 
+    @property
+    def no_connection(self) -> str:
+        """The error that says the driver has no connection to the arm, and why."""
+        return f'{NO_CONNECTION}: {self.disconnect_cause}'
+
+    @property
+    def control_box_fault(self) -> str | None:
+        """The error that names the faults of the control box the last reading found; None where it found none."""
+        held = self.safe_inputs.recoverable_errors
+        faults = sorted(fault.value for fault in ControlBoxFault if fault in held)
+        return f'{SAFETY_CONTROLLER_STOP}: {", ".join(faults)}' if faults else None
+
     def emit_state(self) -> None:
-        """Emit ``self.state``, or the emergency stop's error once in its place while the stop is pressed.
+        """Emit ``self.state``, or an error once in its place: the emergency stop's while the stop is pressed, the
+        missing connection's while the driver has none, and an ARM fault while the safety controller holds the arm for
+        a fault of the control box.
 
         Once, because a reader keeps the last value and the link queues every error it carries.
         """
-        if not self.stop_pressed:
-            self._stop_emitted = False
+        fault = self._fault_in_place_of_state()
+        if fault is None:
+            self._emitted_error = None
             self.out.emit(self.state)
-        elif not self._stop_emitted:
+        elif str(fault) != self._emitted_error:
             # The Message types do not name the SignalError that any message can carry.
-            self.out.emit(cast(FrankaState, pimm.SignalError(EMERGENCY_STOP_PRESSED)))
-            self._stop_emitted = True
+            self.out.emit(cast(FrankaState, fault))
+            self._emitted_error = str(fault)
+
+    def _fault_in_place_of_state(self) -> DeviceFault | None:
+        """The typed fault ``emit_state`` puts in place of the state, or None where the state goes out."""
+        if self.stop_pressed:
+            return DeviceFault(EMERGENCY_STOP_PRESSED, FaultKind.E_STOP)
+        if not self.connected:
+            return self.no_connection_fault()
+        if (stopped := self.control_box_fault) is not None:
+            return DeviceFault(stopped, FaultKind.ARM)
+        return None
+
+    def no_connection_fault(self) -> DeviceFault:
+        """The ARM fault that says the driver has no connection to the arm, with the reason as its cause."""
+        cause = self.disconnect_cause or RuntimeError('the driver has no connection')
+        return device_fault(cause, FaultKind.ARM, self.no_connection)
 
     def hold_through_error(self, st: pf.State, entered: bool, outcome: 'RecoveryOutcome') -> None:
         """Take one tick of an arm error for the sync move that waits on it.
@@ -359,7 +558,7 @@ class _Arm(DriverRun[command.CommandType]):
         self.moves.drain_async()
         if self._held is None:
             asked = self.moves.next_request()
-            self._held = asked if isinstance(asked, pimm.calls.Call) else None
+            self._held = (asked, self.moves.take()) if isinstance(asked, pimm.calls.Call) else None
         if outcome is RecoveryOutcome.CLEARED:
             logger.info(f'The arm error cleared after {now - self._error_started:.1f}s')
         elif self._held is not None and now - self._error_started >= self._RECOVERY_GRACE_S:
@@ -367,59 +566,115 @@ class _Arm(DriverRun[command.CommandType]):
                 f'The arm error persists after {self._RECOVERY_GRACE_S}s; refusing the waiting move: '
                 f'{st.error_message}, moved {self._moved_in_error:.3f} rad'
             )
-            self._held.set_exception(MoveRefused(st.error_message, self._moved_in_error))
+            self._held[0].set_exception(
+                device_fault(MoveRefused(st.error_message, self._moved_in_error), FaultKind.ARM)
+            )
             self._held = None
 
-    def next_request(self) -> pimm.calls.Call[command.CommandType, None] | command.CommandType | None:
-        """The sync move held through an error, before anything ``moves`` is asked for."""
+    def next_request(
+        self,
+    ) -> tuple[pimm.calls.Call[command.CommandType, MoveStatus] | command.CommandType | None, CommandReceipt | None]:
+        """The sync move held through an error, before anything ``moves`` is asked for, with its receipt."""
         if self._held is not None:
             held, self._held = self._held, None
             return held
-        return self.moves.next_request()
+        return self.moves.next_request(), self.moves.take()
+
+    def lose_control(self, cause: Exception) -> None:
+        """Stop the control loop, and drive the arm no more, for ``cause``, until a recover call connects again."""
+        logger.error(f'The driver lost control of the arm: {cause}')
+        try:
+            self.halt()
+        # rules-allow: swallowed-error — the connection is lost already, and the state holds that fault
+        except RuntimeError as stop_failed:
+            logger.error(f'Cannot stop the control loop of the lost connection: {stop_failed}')
+        self.disconnect(cause)
+
+    @contextlib.contextmanager
+    def lose_control_on_failure(self) -> Iterator[None]:
+        """End the driver's control of the arm when a libfranka read or send in the block fails, and raise the
+        failure again.
+
+        Not once the world stops: the teardown stops the arm itself.
+        """
+        try:
+            yield
+        except RuntimeError as exc:  # pybind11 raises every libfranka failure as a RuntimeError
+            if self.connected and not self.should_stop.value:
+                self.lose_control(exc)
+            raise
 
     def refuse_moves(self) -> None:
         """Answer every waiting sync move with the failure that ended the connection, and drop a streamed one."""
-        while isinstance(asked := self.next_request(), pimm.calls.Call):
-            asked.set_exception(RuntimeError(f'the driver has no connection to the arm: {self.disconnect_cause}'))
+        while isinstance(asked := self.next_request()[0], pimm.calls.Call):
+            asked.set_exception(self.no_connection_fault())
 
-    @staticmethod
-    def _to_pf_mode(mode: command.ControlModeType | None) -> pf.InternalImpedance | pf.SoftwareImpedance:
+    def _to_pf_mode(self, mode: command.ControlModeType | None) -> pf.InternalImpedance | pf.SoftwareImpedance:
         """The pf mode carrying ``mode``'s gains; ``None`` — no pin — and a bare ``PositionControl`` take pf's own."""
         match mode:
             case None:
                 return pf.InternalImpedance()
             case command.PositionControl(stiffness=stiffness):
                 return pf.InternalImpedance() if stiffness is None else pf.InternalImpedance(k_theta=list(stiffness))
-            case command.Impedance(kq=kq, kqd=kqd, kx=kx, kxd=kxd):
-                return pf.SoftwareImpedance(kq=list(kq), kqd=list(kqd), kx=list(kx), kxd=list(kxd))
+            case command.Impedance(kq=kq, kqd=kqd, kx=kx, kxd=kxd, frame=frame):
+                if frame.rotation != geom.Rotation.identity:
+                    raise ValueError(f'this arm takes a stiffness point, not a turned stiffness frame: {frame}')
+                point = (_flange_to_gripper() * frame).translation
+                return pf.SoftwareImpedance(
+                    kq=list(kq),
+                    kqd=list(kqd),
+                    kx=list(kx),
+                    kxd=list(kxd),
+                    stiffness_point=point.tolist(),
+                    max_reference_speed=[self._max_reference_speed] * len(self._joint_names),
+                    max_tool_point_speed=self._max_gripper_point_speed,
+                    tool_point=_flange_to_gripper().translation.tolist(),
+                )
 
-    def command_target(self, target: np.ndarray, mode: command.ControlModeType | None) -> None:
-        """Put the arm under ``mode`` and publish ``target`` to it, in that order with nothing in between."""
-        self.robot.set_control_mode(self._to_pf_mode(mode))  # the robot no-ops a mode already running
-        self.robot.set_target_joints(target)
+    def command_target(
+        self, target: np.ndarray, mode: command.ControlModeType | None, *, receipt: CommandReceipt | None = None
+    ) -> None:
+        """Put the arm under ``mode`` and publish ``target`` to it, in that order with nothing in between.
+
+        ``receipt`` is of the command that asked for ``target``; it is applied once the arm takes the target.
+        """
+        with self.lose_control_on_failure():
+            self.robot.set_control_mode(self._to_pf_mode(mode))  # the robot no-ops a mode already running
+            self.robot.set_target_joints(target)
+        if receipt is not None:
+            receipt.applied()
         self._refused = False  # the goal just dispatched is not the one the last reading found refused
 
     def await_goal(
         self, should_stop: Callable[[], bool], pace: Callable[[], pimm.Command]
     ) -> Generator[pimm.Command, None, MoveStatus]:
-        """Poll the goal until the arm arrives, one poll per resume.
+        """Poll the goal until the arm settles, one poll per resume: ARRIVED, BOUNDED, or GAVE_UP on ``should_stop``.
 
         ``pace`` is what to wait between polls, and so how often the goal is asked about.
         """
         while not should_stop():
-            goal = self.robot.goal()
-            if goal.status == pf.GoalStatus.REACHED:
-                return MoveStatus.ARRIVED
+            with self.lose_control_on_failure():
+                goal = self.robot.goal()
+            if (settled := self._SETTLED.get(goal.status)) is not None:
+                return settled
             if goal.status != pf.GoalStatus.IN_FLIGHT:
                 self.note_refusals(goal)
                 raise RuntimeError(f'the arm stopped short of its target: {goal.reason or goal.status}')
             yield pace()
         return MoveStatus.GAVE_UP
 
-    def _travel_s(self, q: np.ndarray, target: np.ndarray) -> float:
-        """How long the arm may take to reach ``target``, from the speed its dynamics factor allows."""
-        cap = self._MAX_JOINT_VELOCITY * self._dynamics_factor
-        return self._MOVE_GRACE_S + float(np.max(np.abs(target - q) / cap))
+    def _travel_s(self, q: np.ndarray, target: np.ndarray, mode: command.ControlModeType | None) -> float:
+        """How long the arm may take to reach ``target``, from the speed its dynamics factor allows, and under an
+        ``Impedance`` mode from the reference speed caps too, where they are slower."""
+        step = np.abs(target - q)
+        travel = float(np.max(step / (self._MAX_JOINT_VELOCITY * self._dynamics_factor)))
+        if isinstance(mode, command.Impedance):
+            reference = float(np.max(step)) / self._max_reference_speed
+            if self._max_gripper_point_speed is not None:
+                # The grip point travels at most its reach times the joint path, so the point cap holds it that long.
+                reference += self._GRIP_POINT_REACH_M * float(np.sum(step)) / self._max_gripper_point_speed
+            travel = max(travel, reference)
+        return self._MOVE_GRACE_S + travel
 
     def note_refusals(self, goal: pf.Goal) -> None:
         """Log the moves the arm refuses: the first one as it happens, the rest as a count once they stop.
@@ -435,16 +690,16 @@ class _Arm(DriverRun[command.CommandType]):
                 cause = f'; safe inputs {triggered} are triggered' if triggered else ''
                 logger.warning(f'The arm refused a move: {goal.reason or goal.status}{cause}')
         self._refused = refused
-        # A goal the arm reached breaks the streak outright; any other unrefused one has to hold for the quiet time.
-        reached = goal.status == pf.GoalStatus.REACHED
-        if self._refusals and (reached or (not refused and self.clock.now() >= self._quiet_at)):
+        # A goal the arm settled breaks the streak outright; any other unrefused one has to hold for the quiet time.
+        settled = goal.status in self._SETTLED
+        if self._refusals and (settled or (not refused and self.clock.now() >= self._quiet_at)):
             if self._refusals > 1:  # the line above already reported a single one, with its reason
                 logger.warning(f'The arm refused {self._refusals} moves in a row; it accepts them again')
             self._refusals = 0
 
     def recover(self) -> RecoveryOutcome:
         """Run the vendor's error recovery. NOT_CLEARED with no connection: only the Desk step reaches the arm then."""
-        if self.disconnect_cause is not None:
+        if not self.connected:
             return RecoveryOutcome.NOT_CLEARED
         return RecoveryOutcome.CLEARED if self.robot.recover_from_errors() else RecoveryOutcome.NOT_CLEARED
 
@@ -471,18 +726,24 @@ class _Arm(DriverRun[command.CommandType]):
             )
 
     def move_to(
-        self, target: np.ndarray, mode: command.ControlModeType | None, *, at_teardown: bool = False
+        self,
+        target: np.ndarray,
+        mode: command.ControlModeType | None,
+        *,
+        at_teardown: bool = False,
+        receipt: CommandReceipt | None = None,
     ) -> Generator[pimm.Command, None, MoveStatus]:
-        """Travel to ``target`` under ``mode``, yielding until it arrives.
+        """Travel to ``target`` under ``mode``, yielding until it arrives. ``receipt`` is of the call that asked for it.
 
         ``at_teardown`` is for the move the driver makes on its way out. The stop is already set by then, so
         heeding it would abandon the move before it began, and recovering from a fault cancels the goal.
         """
         # The first emit must not ship an unfilled state.
-        self.state.encode(self.robot.state(), RobotStatus.BUSY)
-        self.emit_state()
+        with self.lose_control_on_failure():
+            first = self.robot.state()
+        self.publish(first, RobotStatus.BUSY)
 
-        deadline = self.clock.now() + self._travel_s(self.state.q, target)
+        deadline = self.clock.now() + self._travel_s(self.state.q, target, mode)
 
         def expired() -> bool:
             return self.clock.now() >= deadline
@@ -493,22 +754,21 @@ class _Arm(DriverRun[command.CommandType]):
         def should_stop() -> bool:
             return abandoned() or expired()
 
+        def pace() -> pimm.Command:
+            with self.lose_control_on_failure():
+                st = self.robot.state()
+            self.publish(st, RobotStatus.BUSY)
+            if st.error != 0 and not at_teardown:
+                self.robot.recover_from_errors()
+            return self.limiter.wait()
+
         try:
             self.clear_held_fault()
-            self.command_target(target, mode)
-            for wait in self.await_goal(should_stop, self.limiter.wait):
-                st = self.robot.state()
-                self.state.encode(st, RobotStatus.BUSY)
-                self.emit_state()
-                if st.error != 0 and not at_teardown:
-                    self.robot.recover_from_errors()
-                yield wait
+            self.command_target(target, mode, receipt=receipt)
+            settled = yield from self.await_goal(should_stop, pace)
             # The loop exits before it polls again, so a goal that landed as the deadline passed is unseen.
-            if expired() and (missed := self.robot.goal()).status != pf.GoalStatus.REACHED:
-                self.note_refusals(missed)  # the hold target below replaces it, and any refusal it carries
-                # The robot still tracks the goal it missed, and would resume the move once the arm comes free.
-                self.robot.set_target_joints(self.robot.state().q)
-                raise TimeoutError(f'the arm stopped short of {target}')
+            if settled is MoveStatus.GAVE_UP and expired():
+                settled = self._hold_a_missed_goal(target)
         except Exception:
             self.moves.errored = True
             raise
@@ -517,8 +777,23 @@ class _Arm(DriverRun[command.CommandType]):
             return MoveStatus.GAVE_UP
         self.moves.errored = False
         # The poll that reports arrival ends the loop, so the sample before it was taken mid-travel
-        self.publish(self.robot.state())
-        return MoveStatus.ARRIVED
+        with self.lose_control_on_failure():
+            arrived = self.robot.state()
+        self.publish(arrived)
+        return settled
+
+    def _hold_a_missed_goal(self, target: np.ndarray) -> MoveStatus:
+        """How the goal ``target`` settled; hold the arm where it stands and raise ``TimeoutError`` if it did not."""
+        with self.lose_control_on_failure():
+            missed = self.robot.goal()
+        if (settled := self._SETTLED.get(missed.status)) is not None:
+            return settled
+        self.note_refusals(missed)  # the hold target below replaces it, and any refusal it carries
+        # The robot still tracks the goal it missed, and would resume the move once the arm comes free.
+        with self.lose_control_on_failure():
+            q = self.robot.state().q
+            self.robot.set_target_joints(q)
+        raise TimeoutError(f'the arm stopped short of {target}')
 
     def _clamp(self, target: np.ndarray) -> np.ndarray:
         """``target`` a margin inside the soft limits; logs the first of a run of clamped commands, and its length."""
@@ -539,8 +814,9 @@ class _Arm(DriverRun[command.CommandType]):
         return clamped
 
     def _ik(self, pose: geom.Transform3D) -> np.ndarray:
-        """The joints that put the end effector at ``pose``, within the arm's limits."""
-        return self.robot.inverse_kinematics_with_limits(np.asarray([*pose.translation, *pose.rotation.as_quat]))
+        """The joints that put ``GRIPPER_SITE`` at ``pose``, within the arm's limits."""
+        flange = pose * _flange_to_gripper().inv
+        return self.robot.inverse_kinematics_with_limits(flange.as_vector(_QUAT))
 
     def to_joints(self, cmd: command.CommandType) -> np.ndarray:
         """The joints ``cmd`` asks for, a margin inside the soft limits, not applied yet.
@@ -548,6 +824,7 @@ class _Arm(DriverRun[command.CommandType]):
         Solved here so that a malformed command raises before anything changes; ``command_target``
         applies the result.
         """
+        self._to_pf_mode(cmd.mode)  # refuses a mode the arm cannot run
         match cmd:
             case command.CartesianPosition(pose):
                 target = self._ik(pose)
@@ -564,25 +841,36 @@ class _Arm(DriverRun[command.CommandType]):
             raise ValueError(f'{cmd} does not name a joint target this arm can hold: {target}')
         return self._clamp(target)
 
-    def sync_move(self, call: pimm.calls.Call[command.CommandType, None]) -> Iterator[pimm.Command]:
-        """Put the arm where ``call`` asks and answer it once the state saying so is out.
+    def sync_move(
+        self, call: pimm.calls.Call[command.CommandType, MoveStatus], receipt: CommandReceipt | None = None
+    ) -> Iterator[pimm.Command]:
+        """Put the arm where ``call`` asks and answer it once the state saying so is out. ``receipt`` is of ``call``.
 
-        Answer with the release instruction, and send no target, while the emergency stop is pressed.
+        Answer with the release instruction, and send no target, while the emergency stop is pressed. Answer a move
+        that fails with an ARM ``DeviceFault``, and a malformed command with its own error.
         """
         if self.stop_pressed:
-            call.set_exception(pimm.SignalError(EMERGENCY_STOP_PRESSED))
+            call.set_exception(DeviceFault(EMERGENCY_STOP_PRESSED, FaultKind.E_STOP))
             return
         cmd = call.request
         try:
-            if (yield from self.move_to(self.to_joints(cmd), cmd.mode)) is MoveStatus.ARRIVED:
-                call.set_result(None)
-            else:
+            target = self.to_joints(cmd)
+        except Exception as exc:  # a malformed command, which the arm never sees
+            call.set_exception(exc)
+            return
+        try:
+            if (settled := (yield from self.move_to(target, cmd.mode, receipt=receipt))) is MoveStatus.GAVE_UP:
                 call.set_exception(MoveAbandoned())
+            else:
+                call.set_result(settled)
         except Exception as exc:
             try:
-                self.publish(self.robot.state())
-            finally:
-                call.set_exception(exc)  # an arm the driver cannot read still leaves nobody waiting
+                if self.connected:
+                    self.publish(self.robot.state())
+            except RuntimeError as lost:  # pybind11 raises every libfranka failure as a RuntimeError
+                self.lose_control(lost)
+            finally:  # an arm the driver cannot read still leaves nobody waiting
+                call.set_exception(device_fault(exc, FaultKind.ARM))
 
     def park(self, *, at_teardown: bool = False) -> Iterator[pimm.Command]:
         """Move the arm to ``_PARK_JOINTS``, logging a failure rather than raising it."""
@@ -592,8 +880,64 @@ class _Arm(DriverRun[command.CommandType]):
             # The park pose is a long way off, and only the native law shapes the reference on the way there.
             yield from self.move_to(_PARK_JOINTS, None, at_teardown=at_teardown)
         # rules-allow: swallowed-error — a failed park reads ERROR on the arm and ends neither run nor shutdown
-        except Exception:
-            logger.exception('The arm did not reach the park pose, it stays where it stands')
+        except Exception as exc:
+            logger.error(f'The arm did not reach the park pose ({type(exc).__name__}: {exc}); it stays where it stands')
+
+
+class _DeskSession:
+    """The Desk session that holds robot control for the run, opened at first use.
+
+    A control box reboot ends the session, and the next use opens a new one. On exit the open session turns FCI off,
+    locks the brakes and releases control.
+    """
+
+    def __init__(self, ip: str, credentials: tuple[str, str] | None):
+        self._ip = ip
+        self._credentials = credentials
+        self._stack = contextlib.ExitStack()
+        self.desk: Desk | None = None
+
+    @property
+    def managed(self) -> bool:
+        """Whether the driver runs the Desk session, rather than the operator."""
+        return self._credentials is not None
+
+    @property
+    def login(self) -> str | None:
+        return self._credentials[0] if self._credentials is not None else None
+
+    def take_control(self) -> Desk:
+        """The open session, with robot control. Raises ``ControlHeldElsewhere`` while another session holds it."""
+        assert self._credentials is not None, 'the driver runs no Desk session'
+        if self.desk is None:
+            self.desk = self._stack.enter_context(Desk(self._ip, *self._credentials))
+        else:
+            self.desk.ensure_control()
+        return self.desk
+
+    def reboot(self) -> None:
+        """Reboot the control box, wait until it settles, and end the session.
+
+        The reboot resets FCI, the brakes and every control token, so it needs no control of its own.
+        """
+        assert self._credentials is not None, 'the driver runs no Desk session'
+        desk = self.desk or Desk(self._ip, *self._credentials)
+        try:
+            desk.reboot(wait=True)
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        self.desk = None
+        self._stack.close()
+
+    def __enter__(self) -> '_DeskSession':
+        if self._credentials is None:
+            logger.info('Desk is not managed by the driver; brakes must be open and FCI active before the run')
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
 
 class _Brakes:
@@ -603,8 +947,8 @@ class _Brakes:
     open for the whole run.
     """
 
-    def __init__(self, desk: Desk | None, arm: _Arm, clock: pimm.Clock, after_idle_s: float | None):
-        self._desk = desk
+    def __init__(self, session: _DeskSession, arm: _Arm, clock: pimm.Clock, after_idle_s: float | None):
+        self._session = session
         self._arm = arm
         self._clock = clock
         self._after_idle_s = after_idle_s
@@ -613,9 +957,10 @@ class _Brakes:
 
     def close(self) -> None:
         """Halt the control loop and lock the brakes."""
-        assert self._desk is not None, 'only a Desk session closes the brakes'
-        self._arm.robot.stop()  # the brakes cannot engage on an arm the control loop still drives
-        self._desk.close_brakes()
+        desk = self._session.desk
+        assert desk is not None, 'only a Desk session closes the brakes'
+        self._arm.halt()  # the brakes cannot engage on an arm the control loop still drives
+        desk.close_brakes()
         self._closed = True
 
     def record_opened(self) -> None:
@@ -627,9 +972,10 @@ class _Brakes:
     def opened(self) -> Iterator[None]:
         """Open the brakes for the block, and count the idle time from the moment the block ends."""
         if self._closed:
-            assert self._desk is not None, 'only a Desk session closes the brakes'
+            desk = self._session.desk
+            assert desk is not None, 'only a Desk session closes the brakes'
             logger.info('A command arrived, opening the brakes')
-            self._desk.open_brakes()
+            desk.open_brakes()
             self._closed = False
         try:
             yield
@@ -642,7 +988,7 @@ class _Brakes:
         A streamed setpoint is published and done with, so ``goal`` is the only thing that says the arm is
         still travelling towards it.
         """
-        if self._closed or self._desk is None or self._after_idle_s is None:
+        if self._closed or self._session.desk is None or self._after_idle_s is None:
             return
         if goal.status == pf.GoalStatus.IN_FLIGHT:
             self._idle_since = self._clock.now()
@@ -673,25 +1019,33 @@ class Robot(pimm.ControlSystem):
         load: tuple | None = None,
         collision_coeff: float = 2.0,
         manage_desk: bool = True,
-        reboot_on_safety_error: bool = False,
         brake_after_idle_s: float | None = None,
+        max_reference_speed: float = 1.0,
+        max_gripper_point_speed: float | None = 0.7,
     ) -> None:
         """
+        A run sends the model the arm reports each time it connects, and no model before its first connection. At each
+        connection it also sends on ``arm_meta`` the workspace box that the arm holds, or an empty dict for no box.
+
         :param ip: IP address of the robot.
         :param relative_dynamics_factor: Relative dynamics factor in (0, 1]. Smaller values are more conservative.
         :param collision_coeff: Multiplier for collision thresholds. Higher = more tolerant.
         :param manage_desk: Run the Desk session from the driver: open the brakes and activate FCI on start, close
-            them on stop. Requires ``FRANKA_DESK_USER`` and ``FRANKA_DESK_PASSWORD`` in the environment. Set to
-            False to leave brakes and FCI to the operator; the driver then never contacts Desk and expects FCI to
-            be up already.
-        :param reboot_on_safety_error: When the control box is in an unrecoverable ``SafetyError`` on start, reboot
-            it, wait for it to come back, and try once more before giving up. Only applies when ``manage_desk`` is
-            set.
+            them on stop. Requires ``FRANKA_DESK_USER`` and ``FRANKA_DESK_PASSWORD`` in the environment. A start that
+            Desk or libfranka refuses leaves the driver running with no connection to the arm, and a recover call
+            connects it. Set to False to leave brakes and FCI to the operator; the driver then never contacts Desk,
+            expects FCI to be up already, and a failed connection ends the run.
         :param brake_after_idle_s: How long the arm may sit with no command and no move in flight before the driver
             closes the brakes; the next command opens them again. None holds the brakes open for the whole run.
             Needs ``manage_desk``.
+        :param max_reference_speed: Under an ``Impedance`` mode, the speed in rad/s at which the reference moves each
+            joint to a new target.
+        :param max_gripper_point_speed: Under an ``Impedance`` mode, the most speed in m/s at which the reference
+            moves the gripper point. None caps nothing.
         """
         assert 0 < relative_dynamics_factor <= 1, relative_dynamics_factor
+        assert max_reference_speed > 0, max_reference_speed
+        assert max_gripper_point_speed is None or max_gripper_point_speed > 0, max_gripper_point_speed
         assert brake_after_idle_s is None or brake_after_idle_s > 0, brake_after_idle_s
         if brake_after_idle_s is not None and not manage_desk:
             raise ValueError(
@@ -700,17 +1054,42 @@ class Robot(pimm.ControlSystem):
         self._ip = ip
         self._relative_dynamics_factor = relative_dynamics_factor
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
-        self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, None](self)
+        self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
+        # Answers once the arm takes moves. A failed libfranka call holds an ARM fault on ``state``; a ready call
+        # answers with it, and only a recover call reconnects, through Desk.
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         self.state = pimm.ControlSystemEmitter[FrankaState](self)
         self.robot_meta = pimm.ControlSystemEmitter(self)
+        self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         # FOOTGUN: recovers whatever ``state().error`` reads, since a latched Reflex reads 0.
         self.recover = pimm.calls.ControlSystemHandler[None, RecoveryOutcome](self)
+        # The step a recover call is at. A control box reboot holds one for minutes.
+        self.recovery_step = pimm.ControlSystemEmitter[RecoveryStep](self)
         self._load = load
         self._collision_coeff = collision_coeff
         self._desk_credentials = _read_desk_credentials() if manage_desk else None
-        self._reboot_on_safety_error = reboot_on_safety_error
         self._brake_after_idle_s = brake_after_idle_s
+        self._max_reference_speed = max_reference_speed
+        self._max_gripper_point_speed = max_gripper_point_speed
+
+    @staticmethod
+    def _workspace_bounds_meta(bounds: 'pf.WorkspaceBounds') -> dict[str, Any]:
+        """The box as plain values, in the shape that ``roboarm_keys.WORKSPACE_BOUNDS`` states."""
+        return {
+            roboarm_keys.BOUNDS_HASH: bounds.hash,
+            roboarm_keys.BOUNDS_BASE_POSE: np.asarray(bounds.base_pose, dtype=np.float64).tolist(),
+            roboarm_keys.BOUNDS_SIDES: [
+                {
+                    roboarm_keys.SIDE_NAME: side.name,
+                    roboarm_keys.SIDE_KIND: side.kind.name.lower(),
+                    roboarm_keys.SIDE_NORMAL: np.asarray(side.n, dtype=np.float64).tolist(),
+                    roboarm_keys.SIDE_OFFSET: float(side.d),
+                    roboarm_keys.SIDE_PAD_ALLOWANCE: float(side.pad_allowance),
+                    roboarm_keys.SIDE_RIGID_ALLOWANCE: float(side.rigid_allowance),
+                }
+                for side in bounds.sides
+            ],
+        }
 
     @staticmethod
     def _build_robot_meta(robot) -> dict:
@@ -739,12 +1118,10 @@ class Robot(pimm.ControlSystem):
         # TODO: The arm driver should not own the gripper. Move the 2F-85 model to the gripper driver
         # (drivers/gripper) and compose the arm and gripper together at the embodiment level.
         gripper = attach_robotiq_2f85(root, meshes)
-        add_default_frame(root, EE_LINK)
         return {
             roboarm_keys.URDF: ET.tostring(root, encoding='unicode'),
             roboarm_keys.JOINT_NAMES: _revolute_joint_names(urdf_xml),
-            'meshes': meshes,
-            roboarm_keys.CONTROL_FRAME: DEFAULT_FRAME,
+            roboarm_keys.MESHES: meshes,
             roboarm_keys.GRIPPER: gripper,
         }
 
@@ -764,38 +1141,12 @@ class Robot(pimm.ControlSystem):
             lower_force_threshold_nominal=(coeff * force_threshold_nominal).tolist(),
             upper_force_threshold_nominal=(coeff * force_threshold_nominal * 2).tolist(),
         )
-        robot.set_control_mode(_Arm._to_pf_mode(None))
+        robot.set_control_mode(pf.InternalImpedance())
         if self._load is not None:
             logger.info(f'Setting load to {self._load}')
             robot.set_load(*self._load)
         else:
             robot.set_load(0.0, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
-
-    @contextlib.contextmanager
-    def _desk_session(self):
-        """Bracket the run with a Franka Desk session that opens brakes and activates FCI, and always releases
-        control on exit. Hands both over to the operator when the driver does not manage Desk. When configured,
-        recover a control box stuck in ``SafetyError`` by rebooting it once and retrying."""
-        if self._desk_credentials is None:
-            logger.info('Desk is not managed by the driver; brakes must be open and FCI active before the run')
-            yield
-            return
-        rebooted = False
-        while True:
-            with Desk(self._ip, *self._desk_credentials) as desk:
-                try:
-                    desk.prepare()
-                except SafetyControllerError:
-                    if rebooted or not self._reboot_on_safety_error:
-                        raise
-                    logger.warning('Control box in SafetyError; rebooting it (unreachable ~40s) and retrying once')
-                    desk.reboot(wait=True)
-                    rebooted = True
-                else:
-                    if rebooted:
-                        logger.info('Control box recovered after reboot')
-                    yield desk
-                    return
 
     @functools.cached_property
     def _robot(self) -> pf.Robot:
@@ -804,10 +1155,14 @@ class Robot(pimm.ControlSystem):
             self._ip, realtime_config=pf.RealtimeConfig.Ignore, relative_dynamics_factor=self._relative_dynamics_factor
         )
 
+    def _forget_connection(self) -> None:
+        """Drop the libfranka handle, so that the next connection opens a new one."""
+        with contextlib.suppress(AttributeError):  # no handle is cached until the first connection
+            del self._robot
+
     def _arm(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock, safe_inputs: _SafeInputs) -> _Arm:
-        """The arm this run drives, built from the driver's configuration."""
+        """The arm this run drives, built from the driver's configuration, with no connection yet."""
         return _Arm(
-            self._robot,
             self.sync_move,
             self.commands,
             self.state,
@@ -815,126 +1170,294 @@ class Robot(pimm.ControlSystem):
             should_stop,
             clock,
             safe_inputs,
+            self._max_reference_speed,
+            self._max_gripper_point_speed,
         )
 
-    def _clear_with_desk_prepare(self, desk: Desk | None, arm: _Arm, brakes: _Brakes) -> RecoveryOutcome:
-        """Take Desk control again where another login held it, lock the brakes and turn FCI off, run
-        ``Desk.prepare()`` as a run starts, connect to the arm again, and run the recovery on the new connection.
+    def _connect(self, arm: _Arm) -> None:
+        """Configure the libfranka handle, publish the model and the box it reports, and drive the arm over it.
 
-        It runs only where the driver holds a Desk session, and on a reading that found every safe input clear:
-        a person may hold the arm, and only they release it. A failure once FCI is off leaves the driver with no
-        connection to the arm, and only this step connects again.
+        A handle that fails its configuration or its model read is dropped, so the next connection opens a new one.
         """
-        if desk is None:
-            return RecoveryOutcome.NOT_CLEARED
-        if not arm.safe_inputs.confirmed_clear:
-            logger.warning(
-                'The recovery did not clear the fault; no reading shows every safe input clear, so Desk does '
-                'not prepare the arm again'
+        robot = self._robot
+        try:
+            self._init_robot(robot)
+            self.robot_meta.emit(self._build_robot_meta(robot))
+            bounds = robot.workspace_bounds
+            self.arm_meta.emit(
+                {} if bounds is None else {roboarm_keys.WORKSPACE_BOUNDS: self._workspace_bounds_meta(bounds)}
             )
-            return RecoveryOutcome.NOT_CLEARED
-        logger.warning('The recovery did not clear the fault; preparing the arm through Desk as a run starts')
-        desk.ensure_control()
-        arm.robot.stop()  # no control loop may drive the arm when FCI goes down
+        except Exception:
+            try:
+                robot.stop()  # the control loop that `set_control_mode` started
+            finally:
+                self._forget_connection()
+            raise
+        # A Desk.prepare() before the connection acknowledges the faults Desk held; a reading older than it would put
+        # a cleared fault in place of the first states.
+        arm.safe_inputs.sample()
+        arm.connect(robot)
+
+    def _start(self, session: _DeskSession, arm: _Arm, brakes: _Brakes) -> None:
+        """Prepare the arm through Desk and connect to it, as a run starts.
+
+        Where the driver runs the Desk session, a failure leaves the run with no connection. Without one, the
+        failure ends the run.
+        """
+        if not session.managed:
+            self._connect(arm)
+            return
+        try:
+            session.take_control().prepare()
+            arm.fci_active = True
+            brakes.record_opened()
+            self._connect(arm)
+        # rules-allow: swallowed-error — the arm streams the failure, and a recover call connects again
+        except Exception as exc:
+            # One line: a run log reads a traceback as a crash, and this run goes on.
+            logger.error(
+                f'The arm did not come up ({type(exc).__name__}: {exc}); '
+                'the run goes on with no connection until a recover call'
+            )
+            arm.disconnect(exc)
+            self._lock_open_brakes(session, brakes)
+
+    @staticmethod
+    def _lock_open_brakes(session: _DeskSession, brakes: _Brakes) -> None:
+        """Lock the brakes a failed Desk step left open: with no connection nothing drives the arm."""
+        if session.desk is None:
+            return  # the brakes belong to the session that holds control
+        try:
+            if _BrakeState.UNLOCKED in session.desk.safety_status()[BRAKE_STATE]:
+                brakes.close()
+        # rules-allow: swallowed-error — the caller gets the step's own failure, and the session teardown locks them
+        except Exception as exc:
+            logger.error(f'Cannot lock the brakes that the failed Desk step left open ({type(exc).__name__}: {exc})')
+
+    def _prepare_and_connect(self, session: _DeskSession, arm: _Arm, brakes: _Brakes) -> RecoveryOutcome:
+        """Take Desk control again, lock the brakes and turn FCI off, run ``Desk.prepare()`` as a run starts, connect
+        to the arm again, and run the recovery on the new connection.
+
+        A failure once FCI is off leaves the driver with no connection to the arm.
+        """
+        desk = session.take_control()
+        arm.halt()  # no control loop may drive the arm when FCI goes down
         # A self-test that Desk.prepare() runs needs locked brakes. A safety stop can lock them before the driver does.
         if _BrakeState.UNLOCKED in desk.safety_status()[BRAKE_STATE]:
             brakes.close()
-        # A failed step turned FCI off, and a box in Recovery refuses requests until prepare() acknowledges the error.
-        if arm.disconnect_cause is None:
+        # A box in Recovery refuses requests until prepare() acknowledges the error, so FCI goes off once.
+        if arm.fci_active:
             desk.deactivate_fci()
-            del self._robot  # FCI off ended the connection this handle holds
+            arm.fci_active = False
+            self._forget_connection()  # FCI off ended the connection this handle holds
         try:
             desk.prepare()
+            arm.fci_active = True
             brakes.record_opened()
-            self._init_robot(self._robot)
+            self._connect(arm)
         except Exception as exc:
-            arm.disconnect_cause = exc
+            arm.disconnect(exc)
+            self._lock_open_brakes(session, brakes)
             raise
-        arm.robot, arm.disconnect_cause = self._robot, None  # only a configured handle drives the arm
         cleared = arm.robot.recover_from_errors()
         logger.info(f'After Desk prepared the arm, recover_from_errors returned {cleared}')
         return RecoveryOutcome.CLEARED if cleared else RecoveryOutcome.NOT_CLEARED
 
+    @staticmethod
+    def _safe_to_prepare(arm: _Arm) -> bool:
+        """Whether a reading found every safe input clear: a person may hold the arm, and only they release it."""
+        if not arm.safe_inputs.confirmed_clear:
+            logger.warning('No reading shows every safe input clear, so Desk does not prepare the arm again')
+        return arm.safe_inputs.confirmed_clear
+
+    @staticmethod
+    def _held_by_the_safe_inputs(arm: _Arm) -> RecoveryOutcome:
+        """NOT_CLEARED. An arm with no connection streams the safe inputs as the reason, not an earlier failure."""
+        if not arm.connected:
+            arm.disconnect(RuntimeError(f'the safe inputs stop the reconnect: {arm.safe_inputs.why_not_clear}'))
+        return RecoveryOutcome.NOT_CLEARED
+
+    @staticmethod
+    def _why_only_a_reboot_clears(session: _DeskSession, exc: Exception) -> str | None:
+        """Why only a control box reboot clears ``exc``, the failure of a Desk step; None where a reboot does not.
+
+        A control token of the driver's own Desk login that the session cannot take is stranded. Every actor that
+        shares the login reads as that name, so the reboot also stops a run that one of them started by hand.
+        """
+        if isinstance(exc, SafetyControllerError):
+            return 'the safety controller is in SafetyError'
+        if isinstance(exc, ProgrammingModeError):
+            return 'Desk is in Programming mode'
+        if isinstance(exc, ControlHeldElsewhere):
+            # The checker runs without the Franka package, so it cannot narrow `exc` to its error.
+            holder = exc.holder  # pyright: ignore[reportAttributeAccessIssue]
+            return 'a control token of this Desk login is stranded' if holder == session.login else None
+        if session.desk is not None and Robot._reports_fsoe_error(session.desk):
+            return f'Desk reports {FSOE_CONNECTION_ERROR}'
+        return None
+
+    @staticmethod
+    def _reports_fsoe_error(desk: Desk) -> bool:
+        try:
+            return bool(desk.safety_status()[RECOVERABLE_ERRORS].get(FSOE_CONNECTION_ERROR))
+        # rules-allow: swallowed-error — an unread status names no error, and the caller raises the step's own failure
+        except Exception:
+            return False
+
+    def _clear_with_desk_prepare(self, session: _DeskSession, arm: _Arm, brakes: _Brakes) -> RecoveryOutcome:
+        """Run ``_prepare_and_connect`` where the driver runs the Desk session and every safe input reads clear."""
+        if not session.managed:
+            return RecoveryOutcome.NOT_CLEARED
+        if not self._safe_to_prepare(arm):
+            return self._held_by_the_safe_inputs(arm)
+        logger.warning('The recovery did not clear the fault; preparing the arm through Desk as a run starts')
+        self.recovery_step.emit(RecoveryStep.CONNECTING)
+        return self._prepare_and_connect(session, arm, brakes)
+
+    def _clear_with_desk_prepare_or_reboot(self, session: _DeskSession, arm: _Arm, brakes: _Brakes) -> RecoveryOutcome:
+        """Run ``_clear_with_desk_prepare``. A failure that only a reboot clears reboots the control box once, and
+        ``recovery_step`` says so. The step then reads the safe inputs again and runs once more."""
+        try:
+            return self._clear_with_desk_prepare(session, arm, brakes)
+        except Exception as exc:
+            if (why := self._why_only_a_reboot_clears(session, exc)) is None:
+                raise
+            refused = exc
+        logger.warning(f'Desk refused the step: {why}. Rebooting the control box, then preparing the arm again')
+        self.recovery_step.emit(RecoveryStep.REBOOTING)
+        arm.halt()
+        arm.disconnect(refused)
+        self._forget_connection()  # the reboot ends every connection
+        session.reboot()
+        arm.fci_active = False
+        arm.safe_inputs.renew()
+        return self._clear_with_desk_prepare(session, arm, brakes)
+
     def _recover(
-        self, desk: Desk | None, arm: _Arm, brakes: _Brakes, asked: list[pimm.calls.Call[None, RecoveryOutcome]]
+        self, session: _DeskSession, arm: _Arm, brakes: _Brakes, asked: list[pimm.calls.Call[None, RecoveryOutcome]]
     ) -> RecoveryOutcome:
         """Run the arm's error recovery once, answer every caller that asked for it on this tick, and return
         what it did.
 
-        When a caller asked and the recovery leaves the fault, ``_clear_with_desk_prepare`` runs. A throw reaches
-        the callers that asked and counts as NOT_CLEARED; one nobody asked for reaches no caller, so it ends the run.
+        When a caller asked and the recovery leaves the fault, ``_clear_with_desk_prepare_or_reboot`` runs. A throw
+        reaches the callers that asked and counts as NOT_CLEARED. One nobody asked for ends the driver's control of the
+        arm.
         """
         try:
             outcome = arm.recover()
             if asked:
                 logger.info(f'A console asked to clear a fault; the recovery returned {outcome.name}')
+            if asked and outcome is RecoveryOutcome.CLEARED and (held := arm.safe_inputs.recoverable_errors):
+                # libfranka sees no error here while Desk holds the arm, so only the Desk step clears it.
+                logger.warning(f'The recovery returned CLEARED, and Desk still reports {held}')
+                outcome = RecoveryOutcome.NOT_CLEARED
             if asked and outcome is RecoveryOutcome.NOT_CLEARED:
-                outcome = self._clear_with_desk_prepare(desk, arm, brakes)
+                outcome = self._clear_with_desk_prepare_or_reboot(session, arm, brakes)
             if asked and outcome is RecoveryOutcome.CLEARED:
                 arm.forget_missed_target()
-        # rules-allow: swallowed-error — the throw is handed to every caller that asked
+        # rules-allow: swallowed-error — the throw is handed to every caller that asked, or held on the state
         except Exception as exc:
             if not asked:
-                raise
-            logger.exception('The recovery a console asked for failed')
+                arm.lose_control(exc)
+                return RecoveryOutcome.NOT_CLEARED
+            logger.error(f'The recovery a console asked for failed ({type(exc).__name__}: {exc})')
             for call in asked:
-                call.set_exception(exc)
+                call.set_exception(device_fault(exc, FaultKind.ARM))
             return RecoveryOutcome.NOT_CLEARED
-        for call in asked:
-            call.set_result(outcome)
-        return outcome
+        else:
+            for call in asked:
+                call.set_result(outcome)
+            return outcome
+        finally:
+            # Every call that asked holds its answer before IDLE goes out.
+            if asked:
+                self.recovery_step.emit(RecoveryStep.IDLE)
 
-    def _ready(self, desk: Desk | None, arm: _Arm, brakes: _Brakes, call: pimm.calls.Call[None, None]) -> None:
+    @staticmethod
+    def _self_test_due(session: _DeskSession) -> bool:
+        """Whether Desk's next TD2 self-test is due within ``SELF_TEST_LEAD_SEC``. False with no Desk session, and
+        where Desk does not answer."""
+        if session.desk is None:
+            return False
+        try:
+            return session.desk.safety_status()[TIME_TO_TD2] <= SELF_TEST_LEAD_SEC
+        # rules-allow: swallowed-error — an unread deadline runs no self-test; the ready call answers on the arm's state
+        except Exception as exc:
+            logger.error(f'Cannot read when the TD2 self-test is due ({type(exc).__name__}: {exc})')
+            return False
+
+    def _ready(self, session: _DeskSession, arm: _Arm, brakes: _Brakes, call: pimm.calls.Call[None, None]) -> None:
         """Answer ``call`` once the arm takes moves, clearing an error or a fault it holds first.
 
-        Where the recovery leaves the error, or the driver has no connection to the arm, ``_clear_with_desk_prepare``
-        runs. Answer with the error instead when it stays. A pressed emergency stop gets the release instruction, and
-        no recovery.
+        Answer with the error where the recovery leaves it, and with the missing connection where there is none. A
+        pressed emergency stop gets the release instruction, and no recovery. ``Desk.prepare()`` runs the TD2
+        self-test first where it is due within ``SELF_TEST_LEAD_SEC`` and every safe input reads clear, so its deadline
+        cannot pass during the episode. A fault of the control box that Desk holds gets the Desk step too, but never a
+        reboot: a refusal that only a reboot clears answers the call, and a recover call reboots. Otherwise a ready
+        call takes no Desk control and opens no brakes: the harness asks again and again between episodes, with nobody
+        at the rig.
         """
-        with pimm.calls.raise_to(call):
+        with pimm.calls.raise_to(call), raise_as_device_fault(FaultKind.ARM):
             if arm.stop_pressed:
-                raise pimm.SignalError(EMERGENCY_STOP_PRESSED)
-            if (
-                (arm.disconnect_cause is not None or arm.robot.state().error != 0)
-                and arm.recover() is RecoveryOutcome.NOT_CLEARED
-                and self._clear_with_desk_prepare(desk, arm, brakes) is RecoveryOutcome.NOT_CLEARED
-            ):
-                # Desk's step may have replaced the connection, or left none
-                remaining = arm.disconnect_cause or arm.robot.state().error_message
+                raise DeviceFault(EMERGENCY_STOP_PRESSED, FaultKind.E_STOP)
+            if not arm.connected:
+                raise arm.no_connection_fault()
+            if self._self_test_due(session) and self._safe_to_prepare(arm):
+                logger.info(f'The TD2 self-test is due within {SELF_TEST_LEAD_SEC}s; Desk runs it before the episode')
+                self._prepare_and_connect(session, arm, brakes)
+            if (held := arm.control_box_fault) is not None:
+                logger.warning(f'{held}; Desk clears it before the episode')
+                try:
+                    self._clear_with_desk_prepare(session, arm, brakes)
+                except Exception as exc:
+                    if (why := self._why_only_a_reboot_clears(session, exc)) is None:
+                        raise
+                    raise RuntimeError(
+                        f'{why}; only a control box reboot clears it, and a recover call runs one'
+                    ) from exc
+                if (still := arm.control_box_fault) is not None:
+                    raise RuntimeError(still)
+            with arm.lose_control_on_failure():
+                faulted = arm.robot.state().error != 0
+            if faulted and arm.recover() is RecoveryOutcome.NOT_CLEARED:
+                with arm.lose_control_on_failure():
+                    remaining = arm.robot.state().error_message
                 raise RuntimeError(f'the arm holds an error that the recovery did not clear: {remaining}')
             arm.clear_held_fault()
             if arm.rejects_moves and not arm.safe_inputs.confirmed_clear:
-                triggered = arm.safe_inputs.triggered
-                cause = (
-                    f'safe inputs {triggered} are triggered' if triggered else 'no reading shows every safe input clear'
-                )
-                raise RuntimeError(f'the arm rejects every move, and its fault stays: {cause}')
+                raise RuntimeError(f'the arm rejects every move, and its fault stays: {arm.safe_inputs.why_not_clear}')
             call.set_result(None)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         safe_inputs = _SafeInputs(self._ip, self._desk_credentials)
-        with self._desk_session() as desk, safe_inputs, self._arm(should_stop, clock, safe_inputs) as arm:
-            self._init_robot(arm.robot)
-            self.robot_meta.emit(Robot._build_robot_meta(arm.robot))
-            brakes = _Brakes(desk, arm, clock, self._brake_after_idle_s)
+        session = _DeskSession(self._ip, self._desk_credentials)
+        with session, safe_inputs, self._arm(should_stop, clock, safe_inputs) as arm:
+            self.recovery_step.emit(RecoveryStep.IDLE)
+            brakes = _Brakes(session, arm, clock, self._brake_after_idle_s)
+            self._start(session, arm, brakes)
 
-            with brakes.opened():
-                yield from arm.park()
+            if arm.connected:
+                with brakes.opened():
+                    yield from arm.park()
 
             in_error = False
 
             while not should_stop.value:
                 for call in self.ready.incoming():
-                    self._ready(desk, arm, brakes, call)
-                if arm.disconnect_cause is not None:
+                    self._ready(session, arm, brakes, call)
+                if not arm.connected:
+                    arm.emit_state()  # the emergency stop's error comes and goes over the missing connection's
                     arm.refuse_moves()
                     if asked_to_recover := list(self.recover.incoming()):
-                        self._recover(desk, arm, brakes, asked_to_recover)
+                        self._recover(session, arm, brakes, asked_to_recover)
                     yield arm.limiter.wait()
                     continue
-                st = arm.robot.state()
+                try:
+                    st, goal = arm.robot.state(), arm.robot.goal()
+                except RuntimeError as exc:  # pybind11 raises every libfranka failure as a RuntimeError
+                    arm.lose_control(exc)
+                    continue
                 arm.publish(st)
-                goal = arm.robot.goal()
                 arm.note_refusals(goal)
 
                 in_error, entered_error = _check_error(st.error != 0, in_error)
@@ -943,26 +1466,26 @@ class Robot(pimm.ControlSystem):
 
                 asked_to_recover = list(self.recover.incoming())
                 if asked_to_recover or in_error:
-                    outcome = self._recover(desk, arm, brakes, asked_to_recover)
+                    outcome = self._recover(session, arm, brakes, asked_to_recover)
                     if in_error:
                         arm.hold_through_error(st, entered_error, outcome)
                     # This tick commands nothing; the next one reads the arm the recovery left behind.
                     yield arm.limiter.wait()
                     continue
 
-                asked = arm.next_request()
+                asked, receipt = arm.next_request()
                 if isinstance(asked, pimm.calls.Call):
                     with brakes.opened():
-                        yield from arm.sync_move(asked)
+                        yield from arm.sync_move(asked, receipt)
                 elif asked is not None:
                     with brakes.opened(), log_failure(asked):
-                        arm.command_target(arm.to_joints(asked), asked.mode)
+                        arm.command_target(arm.to_joints(asked), asked.mode, receipt=receipt)
                 else:
                     brakes.close_if_idle(goal)
 
                 yield arm.limiter.wait()
 
-            if arm.disconnect_cause is None:
+            if arm.connected:
                 with brakes.opened():
                     yield from arm.park(at_teardown=True)
 

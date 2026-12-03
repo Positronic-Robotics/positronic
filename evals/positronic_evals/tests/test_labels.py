@@ -3,13 +3,16 @@
 The MolmoSpaces fixture holds 20 episodes of one sweep of `pi05_droid_jointpos`, in the `<block>/<episode>` layout that
 positronic records: each `static.json`, the id from each `meta.json`, and the time column of each `robot_state.q`
 signal. The labeler reads each end from that signal. The RoboLab fixture holds six episodes of one sweep of a pi05
-policy: each `static.json`, the id from each `meta.json`, and the last 15 samples of each `subtask` signal.
+policy: each `static.json`, the id from each `meta.json`, and the last 15 samples of each `subtask` signal. The ABC
+fixture holds one episode of ABC's put-bottles task, where a policy held the joints until a 3 s timeout: its
+`static.json`, the id from its `meta.json`, and its `task_eval.reward` signal.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -18,9 +21,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from eval_vocabulary.episode import (
+    ABC_REWARD_SIGNAL,
     BENCHMARK_TASK,
     ENDED_BY,
-    ENDED_BY_OPERATOR,
+    GT_STATE_PROGRESS,
+    GT_STATE_SIGNAL,
+    LEGACY_FRAMES_TIME_COLUMN,
     LEGACY_TIME_COLUMN,
     META_FILE,
     SIGNAL_FILE_SUFFIX,
@@ -30,13 +36,17 @@ from eval_vocabulary.episode import (
     SUCCESS,
     TASK,
     TERMINATED,
+    TIMELINE_METADATA_KEY,
     TIMESTAMP_COLUMN_PREFIX,
     UID,
     VALUE_COLUMN,
+    EndedBy,
 )
-from eval_vocabulary.timeline import EMITTED_WALL, EMITTED_WORLD
+from eval_vocabulary.progress import STATE_SIGNAL
+from eval_vocabulary.timeline import EMITTED_WALL, EMITTED_WORLD, HARNESS_WORLD, RECEIVED_WORLD, RECORDED_TIME
 from positronic_evals import labels
 from positronic_evals.labels import (
+    ABC_LABELER,
     MOLMO_LABELER,
     PUBLIC_LABELERS,
     ROBOLAB_LABELER,
@@ -53,10 +63,14 @@ from positronic_evals.labels import (
     StageReached,
     SubtaskAchieved,
     Success,
+    TryWindow,
+    abc_label,
+    abc_max_progress,
     label,
     molmo_label,
     read_static,
     recorded_task_and_outcome,
+    recorded_try_window,
     robolab_label,
 )
 from positronic_evals.slug import slug_of
@@ -117,7 +131,7 @@ def test_a_label_reads_back_from_its_wire_form():
 
 @pytest.mark.parametrize('value', ['', ' ', 'two words'])
 def test_a_value_that_could_never_name_a_labeler_is_refused(value: str):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=f'^not a labeler name: {re.escape(repr(value))}$'):
         LabelerRef(value)
 
 
@@ -420,10 +434,17 @@ def test_a_trial_that_ran_out_of_time_has_a_label_with_no_end_event(tmp_path: Pa
     assert ran_out is not None and ran_out.outcome is Outcome.out_of_time
 
 
-def test_a_trial_that_an_operator_ended_has_no_label(tmp_path: Path):
-    (episode,) = _episodes(tmp_path, {TASK: CUP, SUCCESS: True, ENDED_BY: ENDED_BY_OPERATOR})
+@pytest.mark.parametrize('ended_by', [EndedBy.OPERATOR, EndedBy.STATION])
+def test_a_trial_that_an_operator_or_the_station_ended_has_no_label(tmp_path: Path, ended_by: EndedBy):
+    (episode,) = _episodes(tmp_path, {TASK: CUP, SUCCESS: True, ENDED_BY: ended_by})
     _write_timed_signal(episode, 'grip', [0, 1_000_000_000])
     assert molmo_label(episode) is None
+
+
+def test_a_trial_that_the_policy_ended_keeps_the_label_of_its_recorded_end(tmp_path: Path):
+    (episode,) = _episodes(tmp_path, {TASK: CUP, SUCCESS: True, ENDED_BY: EndedBy.POLICY})
+    _write_timed_signal(episode, 'grip', [0, 1_000_000_000])
+    assert molmo_label(episode) == _label(Success(seconds=1.0), seconds_to_end=1.0, annotator=MOLMO_LABELER)
 
 
 def test_the_end_is_the_span_of_all_signals_on_the_world_clock(tmp_path: Path):
@@ -437,7 +458,9 @@ def test_an_older_recording_takes_its_end_from_the_first_and_last_samples_of_its
     (episode,) = _episodes(tmp_path, {TASK: CUP, SUCCESS: True})
     _write_signal(episode, 'grip', [2_000_000_000, 3_000_000_000])
     _write_signal(episode, 'robot_state.q', [1_000_000_000, 4_500_000_000])
-    pq.write_table(pa.table({'ts_ns': [0, 9_000_000_000]}), episode / f'image.frames{SIGNAL_FILE_SUFFIX}')
+    pq.write_table(
+        pa.table({LEGACY_FRAMES_TIME_COLUMN: [0, 9_000_000_000]}), episode / f'image.frames{SIGNAL_FILE_SUFFIX}'
+    )
     assert molmo_label(episode) == _label(Success(seconds=3.5), seconds_to_end=3.5, annotator=MOLMO_LABELER)
 
 
@@ -457,6 +480,137 @@ def test_a_signal_that_does_not_parse_leaves_the_episode_without_a_label(
     (episode / f'grip{SIGNAL_FILE_SUFFIX}').write_bytes(b'not parquet')
     with caplog.at_level(logging.ERROR, logger=labels.__name__):
         assert molmo_label(episode) is None
+    assert 'does not parse' in caplog.records[0].getMessage()
+
+
+NS_PER_S = 1_000_000_000
+TRY_OPEN_NS = 1000 * NS_PER_S
+ANNOTATOR_STATE = 'data_annotation.state'
+
+
+def _at(*seconds: float) -> list[int]:
+    """The world times `seconds` after `TRY_OPEN_NS`."""
+    return [TRY_OPEN_NS + round(s * NS_PER_S) for s in seconds]
+
+
+def _window(start_s: float, end_s: float) -> TryWindow:
+    start_ns, end_ns = _at(start_s, end_s)
+    return TryWindow(start_ns, end_ns)
+
+
+def _write_clocked_signal(episode: Path, name: str, timelines: dict[str, list[int]]) -> None:
+    """A signal in the format with named timelines."""
+    columns = {f'{TIMESTAMP_COLUMN_PREFIX}{timeline}': times for timeline, times in timelines.items()}
+    pq.write_table(pa.table(columns), episode / f'{name}{SIGNAL_FILE_SUFFIX}')
+
+
+def test_a_held_first_reading_does_not_start_the_try_and_the_next_sample_starts_it(tmp_path: Path):
+    _write_clocked_signal(tmp_path, 'grip', {HARNESS_WORLD: _at(-405.6, 0.03, 0.05, 9.0)})
+    _write_signal(tmp_path, STATE_SIGNAL, _at(0.5))
+    assert recorded_try_window(tmp_path) == _window(0.03, 9.0)
+
+
+@pytest.mark.parametrize(
+    ('gap_ns', 'start_ns'), [(NS_PER_S, 0), (NS_PER_S + 1, NS_PER_S + 1)], ids=['at-1s', 'over-1s']
+)
+def test_a_first_sample_starts_the_try_only_when_the_next_follows_within_one_second(
+    tmp_path: Path, gap_ns: int, start_ns: int
+):
+    _write_clocked_signal(tmp_path, 'grip', {HARNESS_WORLD: [TRY_OPEN_NS, TRY_OPEN_NS + gap_ns, *_at(5.0)]})
+    assert recorded_try_window(tmp_path) == TryWindow(TRY_OPEN_NS + start_ns, *_at(5.0))
+
+
+@pytest.mark.parametrize('mark', [STATE_SIGNAL, ANNOTATOR_STATE])
+def test_a_mark_with_one_sample_starts_the_try(tmp_path: Path, mark: str):
+    _write_signal(tmp_path, mark, _at(0.0))
+    _write_clocked_signal(tmp_path, 'grip', {HARNESS_WORLD: _at(0.7, 0.72, 20.0)})
+    assert recorded_try_window(tmp_path) == _window(0.0, 20.0)
+
+
+def test_a_mark_starts_the_try_although_the_next_mark_comes_much_later(tmp_path: Path):
+    _write_signal(tmp_path, STATE_SIGNAL, _at(0.0, 20.0))
+    _write_clocked_signal(tmp_path, 'grip', {HARNESS_WORLD: _at(0.7, 0.72, 9.0)})
+    assert recorded_try_window(tmp_path) == _window(0.0, 20.0)
+
+
+def test_a_signal_other_than_a_mark_with_one_sample_does_not_start_the_try_but_can_end_it(tmp_path: Path):
+    _write_clocked_signal(tmp_path, 'target_grip', {HARNESS_WORLD: _at(-86.5)})
+    _write_clocked_signal(tmp_path, 'grip', {HARNESS_WORLD: _at(0.0, 0.02, 9.0)})
+    _write_clocked_signal(tmp_path, 'robot_command.joints', {HARNESS_WORLD: _at(12.0)})
+    assert recorded_try_window(tmp_path) == _window(0.0, 12.0)
+
+
+def test_a_signal_whose_name_holds_the_progress_channel_further_in_is_not_a_mark(tmp_path: Path):
+    _write_clocked_signal(
+        tmp_path, f'{GT_STATE_SIGNAL}.{GT_STATE_PROGRESS}.0.cube.0.grabbed', {HARNESS_WORLD: _at(-3.0)}
+    )
+    _write_clocked_signal(tmp_path, 'grip', {HARNESS_WORLD: _at(0.0, 0.02, 9.0)})
+    assert recorded_try_window(tmp_path) == _window(0.0, 9.0)
+
+
+def test_a_signal_on_none_of_the_reading_timelines_places_nothing(tmp_path: Path):
+    _write_signal(tmp_path, STATE_SIGNAL, _at(0.0, 12.0))
+    world = _at(-50.0, -49.98, 30.0)
+    _write_clocked_signal(tmp_path, 'grip', {EMITTED_WORLD: world, EMITTED_WALL: world})
+    assert recorded_try_window(tmp_path) == _window(0.0, 12.0)
+
+
+def test_each_signal_is_read_on_harness_world_then_received_world_then_recorded(tmp_path: Path):
+    _write_clocked_signal(
+        tmp_path, 'grip', {RECORDED_TIME: _at(-3.0, 0.0), RECEIVED_WORLD: _at(-2.0, 0.0), HARNESS_WORLD: _at(-1.0, 0.0)}
+    )
+    _write_clocked_signal(tmp_path, 'target_grip', {RECORDED_TIME: _at(30.0, 50.0), RECEIVED_WORLD: _at(20.0, 40.0)})
+    _write_clocked_signal(tmp_path, 'robot_state.q', {RECORDED_TIME: _at(0.0, 0.01, 45.0)})
+    assert recorded_try_window(tmp_path) == _window(-1.0, 45.0)
+
+
+@pytest.mark.parametrize(
+    ('declared', 'start_s', 'end_s'),
+    [
+        (RECEIVED_WORLD.encode(), -5.0, 20.0),
+        (EMITTED_WORLD.encode(), 0.0, 12.0),
+        (b'world', 0.0, 12.0),
+        (None, -5.0, 20.0),
+    ],
+    ids=['received-world', 'emitted-world', 'world', 'undeclared'],
+)
+def test_an_older_signal_is_read_on_the_timeline_its_file_declares_and_else_on_recorded(
+    tmp_path: Path, declared: bytes | None, start_s: float, end_s: float
+):
+    _write_signal(tmp_path, STATE_SIGNAL, _at(0.0, 12.0))
+    grip = pa.table({LEGACY_TIME_COLUMN: _at(-5.0, -4.98, 20.0)})
+    if declared is not None:
+        grip = grip.replace_schema_metadata({TIMELINE_METADATA_KEY: declared})
+    pq.write_table(grip, tmp_path / f'grip{SIGNAL_FILE_SUFFIX}')
+    assert recorded_try_window(tmp_path) == _window(start_s, end_s)
+
+
+def test_an_older_recording_places_its_try_by_its_signals_and_its_video_frames(tmp_path: Path):
+    _write_signal(tmp_path, 'grip', _at(0.0, 0.02, 46.18))
+    pq.write_table(
+        pa.table({LEGACY_FRAMES_TIME_COLUMN: _at(0.005, 0.04, 46.19)}),
+        tmp_path / f'image.exterior.frames{SIGNAL_FILE_SUFFIX}',
+    )
+    assert recorded_try_window(tmp_path) == _window(0.0, 46.19)
+
+
+def test_a_recording_with_no_signal_that_starts_its_try_has_no_try_window_and_is_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    _write_clocked_signal(tmp_path, 'target_grip', {HARNESS_WORLD: _at(-86.5)})
+    _write_clocked_signal(tmp_path, 'grip', {HARNESS_WORLD: []})
+    with caplog.at_level(logging.ERROR, logger=labels.__name__):
+        assert recorded_try_window(tmp_path) is None
+    assert [record.levelno for record in caplog.records] == [logging.ERROR]
+
+
+def test_a_signal_that_does_not_parse_leaves_the_episode_without_a_try_window(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    _write_signal(tmp_path, STATE_SIGNAL, _at(0.0, 12.0))
+    (tmp_path / f'grip{SIGNAL_FILE_SUFFIX}').write_bytes(b'not parquet')
+    with caplog.at_level(logging.ERROR, logger=labels.__name__):
+        assert recorded_try_window(tmp_path) is None
     assert 'does not parse' in caplog.records[0].getMessage()
 
 
@@ -604,6 +758,96 @@ def test_a_subtask_signal_of_reset_frames_only_states_no_total(tmp_path: Path):
     assert (given.total_subtasks, given.subtask_score) == (None, None)
 
 
+# --- ABC
+
+
+ABC_SWEEP = sorted(p for p in (Path(__file__).parent / 'fixtures' / 'abc_sweep').glob('*/*') if p.is_dir())
+BOTTLES = 'put_plastic_bottles_in_bin'
+BOTTLES_PROMPT = 'put the plastic bottles in the bin'
+
+
+def _write_reward(episode: Path, rewards: list[float]) -> None:
+    """A `task_eval.reward` signal with one sample a second on the world clock."""
+    columns = {
+        f'{TIMESTAMP_COLUMN_PREFIX}{EMITTED_WORLD}': pa.array([s * 1_000_000_000 for s in range(len(rewards))]),
+        VALUE_COLUMN: pa.array(rewards, type=pa.float64()),
+    }
+    pq.write_table(pa.table(columns), episode / f'{ABC_REWARD_SIGNAL}{SIGNAL_FILE_SUFFIX}')
+
+
+def test_the_recorded_abc_episode_ran_out_of_time_and_made_no_progress():
+    (episode,) = ABC_SWEEP
+
+    given = abc_label(episode)
+
+    assert given is not None
+    assert (given.uid, given.task, given.annotator) == ('882b1e12c8c748a49636dd4090ed6724', BOTTLES, ABC_LABELER)
+    assert (given.outcome, given.events) == (Outcome.out_of_time, ())
+    assert given.seconds_to_end == pytest.approx(3.026)
+    assert abc_max_progress(episode) == 0.0
+
+
+@pytest.mark.parametrize(
+    ('verdict', 'events'),
+    [
+        ({SUCCESS: True, TERMINATED: True}, (Success(seconds=2.0),)),
+        ({SUCCESS: False, TERMINATED: True}, (Fail(seconds=2.0),)),
+        ({TERMINATED: False}, ()),
+    ],
+    ids=['success', 'fail', 'out_of_time'],
+)
+def test_an_abc_trial_ends_on_the_verdict_it_recorded(tmp_path: Path, verdict: dict[str, object], events: tuple):
+    (episode,) = _episodes(tmp_path, {TASK: BOTTLES_PROMPT, BENCHMARK_TASK: BOTTLES, **verdict})
+    _write_reward(episode, [0.0, 0.5, 0.25])
+
+    assert abc_label(episode) == _label(*events, task=BOTTLES, seconds_to_end=2.0, annotator=ABC_LABELER)
+
+
+def test_an_abc_label_groups_by_the_task_id_and_not_by_the_prompt(tmp_path: Path):
+    spelled = [
+        {TASK: 'spell the word on the table', BENCHMARK_TASK: task, SUCCESS: False, TERMINATED: True}
+        for task in ('spell_cat', 'spell_dog')
+    ]
+    for episode in _episodes(tmp_path, *spelled):
+        _write_reward(episode, [0.0, 0.0])
+    given = [abc_label(episode) for episode in sorted(tmp_path.iterdir())]
+
+    assert [given_label.task if given_label else None for given_label in given] == ['spell_cat', 'spell_dog']
+
+
+def test_an_abc_trial_with_no_task_id_or_no_statics_has_no_label(tmp_path: Path):
+    no_task_id, no_statics = _episodes(tmp_path, {TASK: BOTTLES_PROMPT, SUCCESS: True, TERMINATED: True}, None)
+    for episode in (no_task_id, no_statics):
+        _write_reward(episode, [0.0, 1.0])
+
+    assert [abc_label(no_task_id), abc_label(no_statics)] == [None, None]
+
+
+def test_the_abc_progress_is_the_largest_reward_of_the_episode_and_not_the_last(tmp_path: Path):
+    (episode,) = _episodes(tmp_path, {BENCHMARK_TASK: BOTTLES, TERMINATED: False})
+    _write_reward(episode, [0.0, 0.75, 0.5])
+
+    assert abc_max_progress(episode) == 0.75
+
+
+def test_an_episode_with_no_reward_sample_has_no_abc_progress(tmp_path: Path):
+    missing, empty = _episodes(tmp_path, *[{BENCHMARK_TASK: BOTTLES, TERMINATED: False}] * 2)
+    _write_reward(empty, [])
+
+    assert [abc_max_progress(missing), abc_max_progress(empty)] == [None, None]
+
+
+def test_a_reward_signal_that_does_not_parse_has_no_abc_progress_and_is_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    (episode,) = _episodes(tmp_path, {BENCHMARK_TASK: BOTTLES, TERMINATED: False})
+    (episode / f'{ABC_REWARD_SIGNAL}{SIGNAL_FILE_SUFFIX}').write_bytes(b'not a parquet file')
+
+    with caplog.at_level(logging.ERROR, logger=labels.__name__):
+        assert abc_max_progress(episode) is None
+    assert [record.levelno for record in caplog.records] == [logging.ERROR]
+
+
 # --- the recorded verdict
 
 
@@ -697,5 +941,5 @@ def test_label_takes_the_first_labeler_that_labels_the_episode():
 
 
 def test_label_refuses_a_labeler_that_the_table_does_not_hold():
-    with pytest.raises(LookupError, match="no labeler 'held_out'; the labelers are molmo, robolab$"):
+    with pytest.raises(LookupError, match="no labeler 'held_out'; the labelers are abc, molmo, robolab$"):
         label(SWEEP[0], (MOLMO_LABELER, LabelerRef('held_out')))

@@ -133,6 +133,11 @@ answer when it arrives. After the setup, the server only answers these
 calls. A stateless model answers from its arguments alone; a stateful model
 keeps its history in a server session tied to the policy run's lifetime.
 
+The local policy knows the planned commands and execution timing; the model
+knows how to use that context when predicting. A call supplies the context the
+model needs, while leaving its interpretation to the model. Each side makes
+the decisions for which it has the necessary knowledge.
+
 The framework records sensor and executed-command signals, along with timing
 logs. Recording inputs and outputs at every policy and inference boundary is
 part of the debugging goal. The episode ends when the framework closes the
@@ -156,7 +161,7 @@ One algorithm may drive several robots at once.
   supplies an input and gets an output back.
 - The framework receives a complete policy definition, creates one runtime per
   episode, and starts the policy. The definition resolves its own dependencies;
-  child runs share the runtime and receive their dependencies explicitly.
+  inner runs share the runtime and receive their dependencies explicitly.
 - Whoever starts a run is responsible for closing it and the resources it owns.
   Submitted work must finish before those resources close. Closure happens
   between resumptions, never while the run is processing an input.
@@ -227,6 +232,8 @@ real latency.
 - Submission returns an answer handle. The run can check it without waiting
   when it next has control. Reading a result before it is available on the
   episode clock raises an error.
+- `runtime.has_ready_answers()` checks for completed, unread answers anywhere
+  in the processor stack.
 - If a call raises — for example, on a lost connection or a value that does
   not serialize — reading its result raises the failure. A call that never
   finishes can leave its handle pending indefinitely.
@@ -241,6 +248,10 @@ real latency.
 
 Real execution exposes finished answers immediately. Charged simulation exposes
 them only when simulated time includes their queueing and execution duration.
+A simulation that charges server time instead charges the compute time that a
+remote call reports through `report_server_time`, and holds the world while the
+call runs, because that time is known only at the answer. A call that reports
+none costs its duration.
 Uncharged simulation waits for completion before advancing time. An unlimited chain of
 uncharged submissions can therefore keep the simulator at one instant.
 
@@ -254,14 +265,18 @@ returned, blend a late plan into the motion underway. The API gives each
 kind its own shape. A codec transforms data and does not see time. A
 processor can keep state in its run and use the episode clock.
 
+Keeping these responsibilities separate lets a data transform serve different
+scheduling algorithms through the same interface. Their composition makes
+explicit which data reaches each component and which transformations it applies.
+
 ![Composed runs across time](docs/chain.svg)
 
 - Sequential composition nests components from outermost to innermost. It is
   itself a processor definition; starting it creates the component runs.
-- Dependencies are supplied explicitly when starting a run: live child runs or
-  ordinary callables. Sequential passes each child to the component outside it.
-- The parent decides what input its child receives, whether to call it, and
-  how often. A custom processor may use several children. Calls at the same
+- Dependencies are supplied explicitly when starting a run: live inner runs or
+  ordinary callables. Sequential passes each inner run or callable to the component outside it.
+- The outer processor decides what input its inner run receives, whether to call it,
+  and how often. A custom processor may use several inner runs. Calls at the same
   clock time are allowed; code must not assume a positive time step.
 - Runs share the episode runtime. Each reads the clock when it needs it;
   real time continues to pass while synchronous code executes.
@@ -305,10 +320,17 @@ around an ordinary inference function. The session identifies that run's calls
 and owns any server-side episode state. It ends when the run closes or the
 connection is lost, after outstanding calls finish using its resources.
 
-A session does not require the model to be stateful. Stateless models can serve
-several sessions without keeping episode history. Stateful models must keep
+A session defines state ownership and lifetime; whether history is needed is
+the model implementation's choice. Stateless models can serve several sessions
+without keeping episode history. Stateful models must keep
 each session's history separate or reject overlapping sessions. Ending a session
 releases its episode state, not the shared loaded model.
+
+A remote model ends the run through the reserved field `end` of a result element. One declared component,
+`EndOnField`, sits outermost in the client stack and turns a step's `end` into the run's `PolicyEnd`. The
+codec `EndCommand`, composed in parallel with the action codec, decodes the model's decision into `end`. The
+schedules carry `end` as an opaque command.
+`docs/connect-your-model.md` states what a model that ends sends.
 
 A server deployment brings together the model to load, the client stack, and
 any data conversion performed on the server. Loading and serving models belong
@@ -328,9 +350,9 @@ It records new inputs before each policy call and commands after emission. Betwe
 samples every millisecond; each sampling pass resets that deadline. Reused inputs keep their
 original timestamps and are not written twice. Privileged inputs stay outside policy observations.
 Inputs include receipt timestamps; commands use the emission timestamps returned by `emit()`.
-Harness adds `harness.world` and `harness.wall` to every record: first receipt for inputs,
-emission for commands. These coordinates align training, replay, and viewing without changing
-the original message timestamps. Producer timelines cannot use these two names.
+Harness adds `harness.world` and `harness.wall` to every record, marking when it reads an input
+or emits a command. These coordinates align training, replay, and viewing while preserving
+the original message timestamps. These two names are reserved for the harness.
 Writing is synchronous and may slow execution. An episode's answer waits for recording to close.
 The harness stores episode metadata with the policy definition metadata before policy cleanup.
 TODO: Add per-call records for the policy stack, remote inference payloads, and custom values.
@@ -359,6 +381,7 @@ Commands = Mapping[str, Any]
 class Step:
     commands: Commands
     resume_at_ns: int
+    outputs: Mapping[str, Any] = field(factory=dict)
 
 
 class PolicyEnd(StrEnum):
@@ -379,11 +402,76 @@ The runtime primes a generator to its first yield, which must be `None`.
 After that, sending an input returns its next output. A policy run must yield
 a step for each observation, or return its `PolicyEnd`.
 
+`Step.commands` carries commands for the outer processor to interpret; the outermost
+policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
+processors. The harness records each outermost output under `policy.<name>`, timestamped at the decision
+before commands are emitted. The `policy.` prefix is reserved for these outputs in recordings.
+An output whose value is a mapping fails the step.
+Codecs decode commands, including empty ones, while
+preserving outputs and the requested wake-up time.
+
+### Selectors
+
+A selector runs named sources on each observation, and a pick rule names the source that drives.
+`Selector(*sources, pick=...)` in [selector.py](selector.py) is the loop. Each `Source(name, role, policy)` has a role:
+
+- The loop calls each `helper` before each `driver`. The end of a helper ends the run at once.
+- The loop does not call a `driver` after its end. Its end ends the run at the first step where no helper drives.
+
+`pick` gets the step of each source that has not ended, by name. It returns the name of the source that drives,
+and the rig gets the commands of that source. Or it returns a `Mix` of two sources and a weight,
+and the rig gets the mixed commands. A rule cannot change the order or the ends.
+To make a selector, write a pick rule: [examples/confidence_gate.py](examples/confidence_gate.py).
+
+`Dagger(base, manager)` is a selector of a `base` driver and a `manager` helper.
+Its rule is "the manager drives when it sends commands".
+`--policy=.dagger` runs the configured `base` and `manager` policies on the same observations.
+The defaults are a remote model and the local teleop service. Use `--policy.base.address.host`
+to select a model host and `--policy.manager` to select a different manager.
+The selector asks for the earlier child deadline and advances both policies on each observation.
+Any manager command selects the manager for the whole robot. To keep control between replies,
+the manager must emit a command on each step, including early wakeups. The teleop client uses
+`HoldLatestCommands` for this. A channel omitted by the selected policy receives no new target.
+When the manager yields no commands, the base supplies its current step, which can come from a trajectory
+predicted during intervention.
+A manager's `complete` or `give_up` ends the rollout immediately, even when the base was driving
+or also finishes on that tick. A base that finishes during an intervention ends the rollout on handback.
+
+The selector records these outputs on each step. `positronic.policy.control` holds their names.
+
+- `policy.control.source` names the source that the selector picked at this step, such as `base` or `manager`.
+  The command samples at this step are that source's commands. It is none when a layer gave the rig
+  other commands. A step with a source and no command sample means that the source sent nothing.
+- `policy.<source>.<name>` holds the outputs of each source, on each step where the source gives the output.
+- `policy.shadow.<source>.<channel><suffix>` holds the commands of a source that gave commands at this step
+  and did not drive. `Serializers.command` makes them plain values with the suffixes of the rig's command signals.
+
+The static item `inference.policy.control.end.<source>` holds the `PolicyEnd` of the source that ended the rollout.
+The session metadata of each source is recorded under `inference.policy.<source>`.
+To label a command, read the `policy.control.source` sample at or before its emission time.
+Use the emitted wall time to separate the steps at one simulated instant.
+For an `episode` of a dataset and a command `channel`:
+
+```python
+source = episode['policy.control.source']
+labels = [source.time[stamp[('emitted.wall',)]][0] for _, stamp in episode[channel]]
+base_shadow = list(episode[f'policy.shadow.base.{channel}'].values())
+ends = {name: end for name, end in episode.static.items() if name.startswith('inference.policy.control.end.')}
+```
+
 ### Answers
 
 ```python
 class Answer(ABC, Generic[T]):
     def done(self) -> bool: ...
+
+    # Seconds from submission to completion, including queueing.
+    @property
+    def elapsed_sec(self) -> float: ...
+
+    # Seconds from callable start to completion, excluding queueing.
+    @property
+    def execution_sec(self) -> float: ...
 
     # Returns the result, re-raises the failure, or raises NotAnswered before done().
     def result(self) -> T: ...
@@ -412,6 +500,8 @@ class Runtime(ABC):
     def submit(
         self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
     ) -> Answer[T]: ...
+
+    def has_ready_answers(self) -> bool: ...
 ```
 
 ### Processors and policies
@@ -459,21 +549,25 @@ class Codec:
     ) -> Callable[[Obs], Any] | ProcessorRun[Obs, Any]: ...
 ```
 
-For example, `runtime.start(Sequential(PauseOnUnavailable(), ChunkedSchedule(fps=20)), infer)`
+For example, `runtime.start(Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=20)), infer)`
 passes the inference callable into the scheduler, and the scheduler's live run
-into `PauseOnUnavailable`. The caller sends observations to the returned run.
+into `TrajectoryPlayer`. The caller sends observations to the returned run.
 
 Codecs compose with `|` for sequential conversion and `&` for parallel conversion.
 `Sequential.meta()` flattens and combines component metadata, with later
 components winning on shared keys.
 
 Sequential closes the runs it creates. External dependencies remain owned by
-their caller. `Codec.wrap` does not take ownership of the child it wraps.
+their caller. `Codec.wrap` does not take ownership of the inner run or callable it wraps.
 
 ## Deferred, not to decide now
 
-- Plan invalidation and recovery after robot unavailability; [#789](https://github.com/Positronic-Robotics/positronic/issues/789).
+- Coordinating recovery across guards and schedulers, including pending inference
+  and whether temporal history or server session state needs resetting;
+  [#789](https://github.com/Positronic-Robotics/positronic/issues/789).
 - TODO: Let a policy select which answers may wake it early with `wake_on`.
+- Blended DAgger, a selector beside `Dagger` that mixes the commands of its children by a weight;
+  [docs/blended-dagger.md](docs/blended-dagger.md) states the design and its open choices.
 - The shape of the robot description, and a server's ability to refuse one.
 - Inference input/output recording and custom signal recording.
 - Source times for observations — whether the framework passes the

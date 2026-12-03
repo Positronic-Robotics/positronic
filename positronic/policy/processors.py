@@ -1,4 +1,4 @@
-"""Policy processors for scheduling, fault handling, and temporal frame stacking.
+"""Policy processors for scheduling, fault handling, and ending a run.
 
 Constructors hold configuration. ``run(runtime, *dependencies)`` creates an episode generator whose
 locals hold its state. Control processors yield a ``Step`` with commands and the next wake-up time.
@@ -7,91 +7,104 @@ Describe a local stack without creating episode state::
 
     from positronic.policy.sequential import Sequential
 
-    definition = Sequential(
-        PauseOnUnavailable(), TemporalStack(keys=('image',), offsets_sec=(-0.2, -0.1, 0.0)), ChunkedSchedule(fps=20)
-    )
+    definition = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=20))
     episode = runtime.start(definition, infer)
     step = episode.send(obs)
 """
 
 from abc import ABC, abstractmethod
-from bisect import insort
+from bisect import bisect_right, insort
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 from enum import Enum
-from math import isfinite
+from functools import partial
+from math import inf
 from statistics import fmean
 from sys import maxsize
-from typing import Any, Self, TypeVar
+from typing import Any, Self
 
-import numpy as np
+from attr import asdict, dataclass, evolve
+from positronic_model_server.serialization import check_int_range
 from positronic_model_server.spec import ARGS, NAME, VERSION
 
 from positronic import keys
 from positronic.drivers.roboarm import RobotStatus
-from positronic.drivers.roboarm.command import interpolate_commands
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import (
-    Answer,
-    Commands,
-    Obs,
-    Policy,
-    PolicyRun,
-    Processor,
-    ProcessorRun,
-    ReturnT,
-    Runtime,
-    Step,
-)
-from positronic.policy.keys import ACTION_FPS
+from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun, QueueFull, Runtime, Step
+from positronic.policy.keys import ACTION_FPS, END
+from positronic.utils import check_finite_nonnegative, check_finite_positive
+from positronic.utils.lazy import LazyDict, OverlayMapping
 
 
-# TODO(#638): the arm is found by name because the harness serializes before the stack sees anything. Once
-# domain types reach the border, this reads the status off the value.
-def _is_robot_status(name: str) -> bool:
-    """Whether ``name`` is an arm's status: ``robot_state.status``, or an arm's ``robot_state.{side}.status``."""
-    return name.startswith(f'{keys.ROBOT_STATE}.') and name.endswith(keys.STATUS_SUFFIX)
+class EndOnField(Policy):
+    """End the run when a step of the inner run carries the reserved field ``END``.
 
-
-def _arms_available(obs) -> bool:
-    """Whether every arm in the observation will take a command; one naming no arm status has none to stop for.
-
-    The wire carries a status as its number, so this is where one becomes a ``RobotStatus`` again.
-    """
-    return all(RobotStatus(v) is RobotStatus.AVAILABLE for name, v in obs.items() if _is_robot_status(name))
-
-
-MILLISECOND_NS = 10**6
-
-
-class PauseOnUnavailable(Policy):
-    """Withhold commands and child calls while any arm is unavailable.
-
-    An unavailable arm causes an empty command set and a status check one millisecond later. Once every
-    arm is available, calls resume on the same child policy, retaining queued commands and pending answers.
-
-    TODO(#789): Define plan invalidation and recovery after robot unavailability.
+    An end-only step returns its ``PolicyEnd`` immediately. If there are other commands or outputs, the run yields
+    them first. A schedule can drop the element that holds ``END`` before it plays, so a model that ends puts
+    ``END``, with the same value, on every element of every later answer.
     """
 
-    WIRE_NAME = 'stop_on_fault'
-    WIRE_VERSION = 2
+    WIRE_NAME = 'end_on_field'
+    WIRE_VERSION = 1
 
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
         obs = yield
         while True:
-            if _arms_available(obs):
-                try:
-                    step = inner.send(obs)
-                except StopIteration as end:
-                    return end.value
-                obs = yield step
-            else:
-                obs = yield Step({}, runtime.time_ns + MILLISECOND_NS)
+            try:
+                step = inner.send(obs)
+            except StopIteration as stop:
+                return stop.value
+            if step is not None and END in step.commands:
+                commands = dict(step.commands)
+                end = PolicyEnd(commands.pop(END))
+                if commands or step.outputs:
+                    yield Step(commands, runtime.time_ns, outputs=step.outputs)
+                return end
+            obs = yield step
 
     def to_spec(self) -> dict[str, Any]:
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
+
+
+class HoldLatestCommands(Policy):
+    """Poll for one set of commands at a time and emit it until the next reply replaces it.
+
+    An empty command mapping releases all commands.
+    """
+
+    WIRE_NAME = 'hold_latest_commands'
+
+    def __init__(self, fps: float) -> None:
+        check_finite_positive(fps, 'fps')
+        self._period_ns = max(1, round(1e9 / fps))
+
+    def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands]]) -> PolicyRun:
+        latest: Commands = {}
+        pending: Answer[Sequence[Commands]] | None = None
+        next_poll_ns = runtime.time_ns
+        obs = yield
+        try:
+            while True:
+                now_ns = runtime.time_ns
+                if pending is not None and pending.done():
+                    (latest,) = pending.result()
+                    pending = None
+                if now_ns >= next_poll_ns:
+                    if pending is None and END not in latest:
+                        pending = runtime.submit(infer, obs)
+                    next_poll_ns = now_ns + self._period_ns
+                obs = yield Step(latest, next_poll_ns)
+        finally:
+            if pending is not None:
+                pending.cancel()
+
+    def meta(self) -> dict[str, Any]:
+        return {ACTION_FPS: 1e9 / self._period_ns}
+
+    def to_spec(self) -> dict[str, Any]:
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'fps': 1e9 / self._period_ns}}
 
 
 class DurationEstimateRun(ABC):
@@ -99,7 +112,7 @@ class DurationEstimateRun(ABC):
 
     @abstractmethod
     def update(self, delay_sec: float) -> float:
-        """Record a delay from submission to reading the answer, and return the updated estimate."""
+        """Record a completed call's elapsed duration and return the updated estimate."""
 
 
 class DurationEstimate(ABC):
@@ -134,8 +147,7 @@ class ConstantDuration(DurationEstimate):
             return self._strategy._seconds
 
     def __init__(self, seconds: float = 0.0) -> None:
-        if not isfinite(seconds) or seconds < 0:
-            raise ValueError('seconds must be finite and not negative')
+        check_finite_nonnegative(seconds, 'seconds')
         self._seconds = seconds
 
     def run(self) -> DurationEstimateRun:
@@ -168,10 +180,8 @@ class DelayEstimate(DurationEstimate):
             return min(value, strategy._max_sec)
 
     def __init__(self, statistic: Statistic, last: int, max_sec: float) -> None:
-        if isinstance(last, bool) or not isinstance(last, int) or not 1 <= last <= maxsize:
-            raise ValueError(f'last must be an integer between 1 and {maxsize}')
-        if not isfinite(max_sec) or max_sec < 0:
-            raise ValueError('max_sec must be finite and not negative')
+        check_int_range(last, 1, maxsize, 'last')
+        check_finite_nonnegative(max_sec, 'max_sec')
         self._statistic = statistic
         self._last = last
         self._max_sec = max_sec
@@ -193,8 +203,662 @@ class DelayEstimate(DurationEstimate):
         return cls(cls.Statistic.MAX, last, max_sec)
 
 
-class ChunkedSchedule(Policy):
-    """Request action chunks asynchronously and emit their commands at a fixed cadence.
+@dataclass(frozen=True)
+class Waypoint:
+    """Commands held from ``due_ns`` until the next waypoint."""
+
+    commands: Commands
+    due_ns: int
+
+
+@dataclass
+class Trajectory:
+    """Commands spaced by ``1 / fps`` from ``start_ns``, with an effective scheduling end.
+
+    ``end_ns`` can shorten the final command's period: at 10 Hz, commands at 0 and 100 ms
+    can cover a 150 ms horizon, rather than the 200 ms implied by their count and rate.
+    The robot keeps holding its last issued command after this scheduling boundary.
+    """
+
+    commands: Sequence[Commands]
+    start_ns: int
+    fps: float
+    end_ns: int
+
+    @property
+    def period_ns(self) -> float:
+        """Time between commands in nanoseconds."""
+        return (1 / self.fps) * 1e9
+
+    def due_ns(self, index: int) -> int:
+        """Scheduled time of the command at ``index``."""
+        return self.start_ns + round(index * self.period_ns)
+
+    def waypoints(self) -> list[Waypoint]:
+        """Commands paired with their scheduled times, without copying command values."""
+        return [Waypoint(command, self.due_ns(i)) for i, command in enumerate(self.commands)]
+
+    def __attrs_post_init__(self) -> None:
+        check_finite_positive(self.fps, 'fps')
+        if not self.start_ns <= self.end_ns <= self.start_ns + round(len(self.commands) / self.fps * 1e9):
+            raise ValueError('end_ns must lie within the trajectory duration')
+
+
+class TrajectoryPlayer(Policy):
+    """Play an inner run's timed trajectories independently of its inference cadence.
+
+    The inner run yields a ``Step`` whose command dictionary contains the fields of ``Trajectory``.
+    The player converts it to a ``Trajectory`` and emits due commands. It advances the inner run
+    at its requested deadline or when any runtime answer is ready. A waypoint deadline alone
+    does not advance the inner run.
+
+    A new trajectory replaces the plan from its start time, skipping elapsed actions.
+    Empty step commands keep the plan; a trajectory with no commands removes its future
+    from that start time. Auxiliary outputs pass through unchanged.
+
+    Args:
+        plan_key: Observation field containing the remaining plan as a list of ``Waypoint`` values.
+            It includes the command held now, followed by future commands. The last emitted
+            command stays in context until replaced or recovery clears it. ``None`` omits this context.
+        record_stats: Record scheduled, emitted and dropped waypoint counts, command lateness,
+            gaps between emissions, and holds between chunks in episode metadata.
+        replan_on_error: Clear the plan on an arm's ``ERROR`` status and advance the inner run
+            immediately with ``replan_now=True``. Pending calls from the inner run are not cancelled.
+            Further resets are suppressed until commands are emitted; ``False`` leaves playback unchanged by arm errors.
+    """
+
+    WIRE_NAME = 'trajectory_player'
+    WIRE_VERSION = 1
+
+    def __init__(
+        self, *, plan_key: str | None = None, record_stats: bool = True, replan_on_error: bool = False
+    ) -> None:
+        self._plan_key = plan_key
+        self._record_stats = record_stats
+        self._replan_on_error = replan_on_error
+
+    @dataclass(frozen=True)
+    class _Waypoint(Waypoint):
+        """A queued waypoint; ``starts_chunk`` resets gap statistics on emission."""
+
+        starts_chunk: bool
+        chunk_end_ns: int
+
+    @classmethod
+    def _update_plan(cls, plan: deque[_Waypoint], update: Trajectory, now_ns: int) -> int:
+        incoming = [
+            cls._Waypoint(command, update.due_ns(i), starts_chunk=i == 0, chunk_end_ns=update.end_ns)
+            for i, command in enumerate(update.commands)
+        ]
+        planned = len(incoming)
+        if update.start_ns <= now_ns:
+            plan.clear()
+            running = max(0, bisect_right(incoming, now_ns, key=lambda point: point.due_ns) - 1)
+            incoming = incoming[running:]
+            if incoming:
+                first = incoming[0]
+                incoming[0] = cls._Waypoint(
+                    first.commands, first.due_ns, starts_chunk=True, chunk_end_ns=first.chunk_end_ns
+                )
+        while plan and plan[-1].due_ns >= update.start_ns:
+            plan.pop()
+        # A retained chunk now ends where the new one starts.
+        for index in range(len(plan) - 1, -1, -1):
+            if plan[index].chunk_end_ns <= update.start_ns:
+                break
+            plan[index] = evolve(plan[index], chunk_end_ns=update.start_ns)
+        plan.extend(incoming)
+        return planned
+
+    @staticmethod
+    def _remaining_plan(plan: Sequence[Waypoint], current: Waypoint | None, now_ns: int) -> list[Waypoint]:
+        running = bisect_right(plan, now_ns, key=lambda point: point.due_ns) - 1
+        if running >= 0:
+            remaining = plan[running:]
+        else:
+            remaining = [current, *plan] if current is not None else plan
+        return [Waypoint(point.commands, point.due_ns) for point in remaining]
+
+    class _Stats:
+        """How the schedule played its waypoints.
+
+        A round sends the commands of every due waypoint, and on each channel the last one wins. The due
+        waypoints before the last one count as dropped, also when one of their channels went out. The due
+        waypoints that a new chunk replaces count as dropped too.
+
+        A hold is the time from the end of the plan to the first command of the next chunk. The arm keeps its last
+        target during a hold, also through a waypoint with no commands. The wait for the first chunk and a hold that
+        the episode end cuts do not count.
+        """
+
+        def __init__(self, runtime: Runtime) -> None:
+            self._runtime = runtime
+            self._scheduled = 0
+            self._sorted_late_ns: list[int] = []
+            self._gap_max_ns = 0
+            self._last_emit_ns: int | None = None
+            self._round_due_ns: int | None = None
+            # The end of the chunk that plays now, and of the chunk whose first round comes next.
+            self._played_end_ns: int | None = None
+            self._starting_chunk_end_ns: int | None = None
+            self._hold_sum_ns = 0
+            self._hold_max_ns = 0
+
+        def record_trajectory(self, trajectory: Trajectory, now_ns: int) -> None:
+            self.cut_plan(max(trajectory.start_ns, now_ns))
+
+        def cut_plan(self, cut_ns: int) -> None:
+            """End the plan at ``cut_ns`` at the latest."""
+            if self._played_end_ns is not None:
+                self._played_end_ns = min(self._played_end_ns, cut_ns)
+
+        def record_waypoint(self, point: 'TrajectoryPlayer._Waypoint') -> None:
+            self._round_due_ns = point.due_ns
+            if point.starts_chunk:
+                self._last_emit_ns = None
+                self._starting_chunk_end_ns = point.chunk_end_ns
+
+        def count_round(self, planned: int | None, now_ns: int, queued: int, *, sent: bool) -> None:
+            """Count new waypoints and the due commands emitted together at ``now_ns``; ``sent`` if any went out."""
+            if planned is None and self._round_due_ns is None:
+                return
+            if planned is not None:
+                self._scheduled += planned
+            if self._round_due_ns is not None:
+                insort(self._sorted_late_ns, now_ns - self._round_due_ns)
+                if sent:
+                    if self._last_emit_ns is None:
+                        self._end_hold(now_ns)
+                    else:
+                        self._gap_max_ns = max(self._gap_max_ns, now_ns - self._last_emit_ns)
+                    self._last_emit_ns = now_ns
+                self._round_due_ns = None
+            self._write(queued)
+
+        def _end_hold(self, now_ns: int) -> None:
+            if self._starting_chunk_end_ns is None:
+                return
+            if self._played_end_ns is not None:
+                hold_ns = max(0, now_ns - self._played_end_ns)
+                self._hold_sum_ns += hold_ns
+                self._hold_max_ns = max(self._hold_max_ns, hold_ns)
+            self._played_end_ns = max(self._starting_chunk_end_ns, now_ns)
+            self._starting_chunk_end_ns = None
+
+        def _write(self, queued: int) -> None:
+            values: dict[str, float] = {
+                eval_keys.SCHEDULED: self._scheduled,
+                eval_keys.EMITTED: len(self._sorted_late_ns),
+                eval_keys.DROPPED: self._scheduled - len(self._sorted_late_ns) - queued,
+                eval_keys.HOLD_SUM_MS: self._hold_sum_ns / 1e6,
+                eval_keys.HOLD_MAX_MS: self._hold_max_ns / 1e6,
+            }
+            if self._sorted_late_ns:
+                values[eval_keys.LATE_P50_MS] = self._percentile_of_sorted(self._sorted_late_ns, 0.5) / 1e6
+                values[eval_keys.LATE_P90_MS] = self._percentile_of_sorted(self._sorted_late_ns, 0.9) / 1e6
+                values[eval_keys.LATE_MAX_MS] = self._sorted_late_ns[-1] / 1e6
+                values[eval_keys.GAP_MAX_MS] = self._gap_max_ns / 1e6
+            for name, value in values.items():
+                self._runtime.set_metadata(f'{eval_keys.SCHEDULE}.{name}', value)
+
+        @staticmethod
+        def _percentile_of_sorted(values: Sequence[int], fraction: float) -> float:
+            """``np.percentile``'s linear interpolation in constant time: the control thread calls it each round."""
+            position = fraction * (len(values) - 1)
+            low = int(position)
+            high = min(low + 1, len(values) - 1)
+            return values[low] + (values[high] - values[low]) * (position - low)
+
+    def _need_recover(self, obs: Obs) -> bool:
+        # TODO(#638): Read status from domain values when the harness preserves their types.
+        return self._replan_on_error and any(
+            RobotStatus(obs[name]) is RobotStatus.ERROR for name in obs if keys.is_robot_status(name)
+        )
+
+    def _with_plan(self, obs: Obs, plan: deque[_Waypoint], current: _Waypoint | None, now_ns: int) -> Obs:
+        if self._plan_key is None:
+            return obs
+        return OverlayMapping(
+            obs, add=LazyDict({}, {self._plan_key: partial(self._remaining_plan, tuple(plan), current, now_ns)})
+        )
+
+    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
+        plan: deque[TrajectoryPlayer._Waypoint] = deque()
+        current_wp: TrajectoryPlayer._Waypoint | None = None
+        inner_resume_at_ns = 0
+        recovering = False
+        stats = self._Stats(runtime) if self._record_stats else None
+        obs = yield
+        while True:
+            now_ns = runtime.time_ns
+            planned = None
+            if not recovering and self._need_recover(obs):
+                plan.clear()
+                current_wp = None
+                inner_resume_at_ns = now_ns
+                planned, recovering = 0, True
+                if stats is not None:
+                    stats.cut_plan(now_ns)
+                obs = OverlayMapping(obs, add={policy_keys.REPLAN_NOW: True})
+
+            outputs: Mapping[str, Any] = {}
+            if now_ns >= inner_resume_at_ns or obs.get(policy_keys.REPLAN_NOW, False) or runtime.has_ready_answers():
+                try:
+                    step = inner.send(self._with_plan(obs, plan, current_wp, now_ns))
+                except StopIteration as end:
+                    return end.value
+                if step is None:
+                    raise TypeError('TrajectoryPlayer requires its inner run to yield a Step')
+                inner_resume_at_ns, outputs = step.resume_at_ns, step.outputs
+                if step.commands:
+                    update = Trajectory(**step.commands)
+                    planned = self._update_plan(plan, update, now_ns)
+                    if stats is not None:
+                        stats.record_trajectory(update, now_ns)
+
+            commands: dict[str, Any] = {}
+            while plan and plan[0].due_ns <= now_ns:
+                current_wp = plan.popleft()
+                commands.update(current_wp.commands)
+                if stats is not None:
+                    stats.record_waypoint(current_wp)
+            recovering = recovering and not commands
+            if stats is not None:
+                stats.count_round(planned, now_ns, queued=len(plan), sent=bool(commands))
+            resume_at_ns = min(inner_resume_at_ns, plan[0].due_ns) if plan else inner_resume_at_ns
+            obs = yield Step(commands, resume_at_ns, outputs=outputs)
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            NAME: self.WIRE_NAME,
+            VERSION: self.WIRE_VERSION,
+            ARGS: {
+                'plan_key': self._plan_key,
+                'record_stats': self._record_stats,
+                'replan_on_error': self._replan_on_error,
+            },
+        }
+
+
+class Periodic(Policy):
+    """Sample observations on a fixed grid while allowing answers to be handled between samples.
+
+    ``fps`` sets the sampling rate, independently of action playback. Each sample copies the latest
+    observation and adds ``SAMPLE_INDEX`` and its actual sampling time under ``obs_time_key`` (nanoseconds).
+    Late ticks skip grid positions; unchanged camera frames are still sampled. Answer wakeups reuse
+    the last sample. Inner request deadlines are serviced on sampling ticks; ``REPLAN_NOW`` is
+    forwarded immediately.
+    """
+
+    WIRE_NAME = 'periodic'
+    WIRE_VERSION = 1
+
+    def __init__(self, fps: float, *, obs_time_key: str = policy_keys.OBS_TIME_NS) -> None:
+        check_finite_positive(fps, 'fps')
+        if fps > 1e9:
+            raise ValueError('sampling fps must be at most 1 GHz')
+        self._fps = fps
+        self._obs_time_key = obs_time_key
+
+    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
+        obs = yield
+        origin_ns = next_sample_ns = runtime.time_ns
+        period_ns = (1 / self._fps) * 1e9
+        next_index = 0
+        sample: Obs = {}
+        sample_observed_ns: int | None = None
+        while True:
+            now_ns = runtime.time_ns
+            sampling = now_ns >= next_sample_ns
+            if sampling:
+                index = max(next_index, int((now_ns - origin_ns) / period_ns))
+                sample = {
+                    **deepcopy(dict(OverlayMapping(obs, remove=(policy_keys.REPLAN_NOW,)))),
+                    policy_keys.SAMPLE_INDEX: index,
+                    self._obs_time_key: now_ns,
+                }
+                sample_observed_ns = runtime.observed_ns
+                next_index = index + 1
+                next_sample_ns = origin_ns + round(next_index * period_ns)
+            step = Step({}, next_sample_ns)
+            if sampling or runtime.has_ready_answers() or obs.get(policy_keys.REPLAN_NOW, False):
+                inner_obs = sample
+                if policy_keys.REPLAN_NOW in obs:
+                    inner_obs = OverlayMapping(sample, add={policy_keys.REPLAN_NOW: obs[policy_keys.REPLAN_NOW]})
+                step_observed_ns = runtime.observed_ns
+                runtime.observed_ns = sample_observed_ns
+                try:
+                    result = inner.send(inner_obs)
+                except StopIteration as end:
+                    return end.value
+                finally:
+                    runtime.observed_ns = step_observed_ns
+                if result is None:
+                    raise TypeError('Periodic requires its inner run to yield a Step')
+                resume_at_ns = (
+                    min(next_sample_ns, result.resume_at_ns) if runtime.has_ready_answers() else next_sample_ns
+                )
+                step = Step(result.commands, resume_at_ns, outputs=result.outputs)
+            obs = yield step
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            NAME: self.WIRE_NAME,
+            VERSION: self.WIRE_VERSION,
+            ARGS: {'fps': self._fps, 'obs_time_key': self._obs_time_key},
+        }
+
+
+class RequestTiming:
+    """Choose when to request inference: periodically, after a trajectory starts, or before it ends.
+
+    ``every(seconds)`` keeps a fixed rhythm from the first submission. ``after_start(seconds)`` uses
+    the returned trajectory's start; ``before_end()`` uses its end minus the estimated inference time.
+    """
+
+    class Reference(Enum):
+        BEFORE_END = 'before_end'
+        AFTER_START = 'after_start'
+        EVERY = 'every'
+
+    def __init__(self, reference: Reference, seconds: float = 0.0) -> None:
+        check_finite_nonnegative(seconds, 'seconds')
+        self._reference = reference
+        self.duration_ns = seconds * 1e9
+        if reference is self.Reference.EVERY and self.duration_ns < 1:
+            raise ValueError('request interval must be at least one nanosecond')
+
+    @classmethod
+    def before_end(cls) -> Self:
+        """Request before the trajectory ends, using the estimated duration as the lead."""
+        return cls(cls.Reference.BEFORE_END)
+
+    @classmethod
+    def after_start(cls, seconds: float) -> Self:
+        """Request a fixed interval after the trajectory starts."""
+        return cls(cls.Reference.AFTER_START, seconds)
+
+    @classmethod
+    def every(cls, seconds: float) -> Self:
+        """Request on a fixed grid from the first submission, skipping missed slots."""
+        return cls(cls.Reference.EVERY, seconds)
+
+    class _Run:
+        def __init__(self, strategy: 'RequestTiming') -> None:
+            self._strategy = strategy
+            self._first_call_ns: int | None = None
+            self._last_obs_ns: int | None = None
+            self.next_call_ns: int | None = 0
+
+        def is_due(self, obs_time_ns: int) -> bool:
+            inference_due = self.next_call_ns is not None and obs_time_ns >= self.next_call_ns
+            new_obs = self._last_obs_ns is None or obs_time_ns > self._last_obs_ns
+            return inference_due and new_obs
+
+        def update_after_attempt(self, obs_time_ns: int | None, now_ns: int, *, pending: bool) -> None:
+            """Advance timing after a submission attempt, including a skipped sample."""
+            self._last_obs_ns = obs_time_ns
+            self.next_call_ns = None if pending else now_ns
+            if self._strategy._reference is not RequestTiming.Reference.EVERY:
+                return
+            sample_time_ns = now_ns if obs_time_ns is None else obs_time_ns
+            if self._first_call_ns is None:
+                self._first_call_ns = sample_time_ns
+            periods = int((sample_time_ns - self._first_call_ns) / self._strategy.duration_ns) + 1
+            self.next_call_ns = self._first_call_ns + round(periods * self._strategy.duration_ns)
+            if self.next_call_ns <= sample_time_ns:
+                self.next_call_ns = self._first_call_ns + round((periods + 1) * self._strategy.duration_ns)
+
+        def update_after_answer(self, trajectory: Trajectory | None, estimated_latency_sec: float, now_ns: int) -> None:
+            if self.next_call_ns is not None:
+                return
+            self.next_call_ns = now_ns
+            if trajectory is None:
+                return
+            if self._strategy._reference is RequestTiming.Reference.AFTER_START:
+                self.next_call_ns = trajectory.start_ns + round(self._strategy.duration_ns)
+            elif self._strategy._reference is RequestTiming.Reference.BEFORE_END and trajectory.commands:
+                lead_ns = min(estimated_latency_sec * 1e9, trajectory.end_ns - trajectory.start_ns)
+                self.next_call_ns = trajectory.end_ns - round(lead_ns)
+
+        def request_now(self, now_ns: int) -> None:
+            if self.next_call_ns is not None:
+                self.next_call_ns = now_ns
+
+    def run(self) -> _Run:
+        """Create timing for one episode, anchoring periodic calls at the first submission."""
+        return self._Run(self)
+
+    def to_spec(self) -> dict[str, Any]:
+        return {'reference': self._reference.value, 'seconds': self.duration_ns / 1e9}
+
+    @classmethod
+    def from_spec(cls, spec: Mapping[str, Any]) -> Self:
+        return cls(cls.Reference(spec['reference']), spec.get('seconds', 0.0))
+
+
+class TrajectoryMerge:
+    """Place predictions on the playback timeline and limit their duration."""
+
+    class Start(Enum):
+        AFTER_PREVIOUS = 'after_previous'
+        OBSERVATION = 'observation'
+
+    def __init__(self, start: Start, horizon_sec: float | None = None) -> None:
+        if horizon_sec is not None:
+            check_finite_positive(horizon_sec, 'horizon_sec')
+        self._start = start
+        self.horizon_sec = horizon_sec
+
+    @classmethod
+    def after_previous(cls, horizon_sec: float | None = None) -> Self:
+        """Start after the preceding trajectory, or now if its end has passed."""
+        return cls(cls.Start.AFTER_PREVIOUS, horizon_sec)
+
+    @classmethod
+    def at_observation(cls) -> Self:
+        """Start at the request's observation time, except the first prediction starts now."""
+        return cls(cls.Start.OBSERVATION)
+
+    def to_spec(self) -> dict[str, Any]:
+        return {'start': self._start.value, 'horizon_sec': self.horizon_sec}
+
+    @classmethod
+    def from_spec(cls, spec: Mapping[str, Any]) -> Self:
+        return cls(cls.Start(spec['start']), spec.get('horizon_sec'))
+
+    def plan(
+        self, chunk: Sequence[Commands], fps: float, previous: Trajectory | None, now_ns: int, obs_time_ns: int
+    ) -> Trajectory:
+        if previous is None:
+            start_ns = now_ns
+        elif self._start is self.Start.OBSERVATION:
+            start_ns = obs_time_ns
+        else:
+            start_ns = max(now_ns, previous.end_ns)
+        duration_sec = min(len(chunk) / fps, self.horizon_sec or inf)
+        trajectory = Trajectory(chunk, start_ns, fps, start_ns + round(duration_sec * 1e9))
+        if self.horizon_sec is not None:
+            trajectory.commands = [
+                command for i, command in enumerate(chunk) if trajectory.due_ns(i) < trajectory.end_ns
+            ]
+        return trajectory
+
+
+class InferenceSchedule(Policy):
+    """Schedule inference calls and publish completed predictions as trajectories.
+
+    Optional observation fields ``PLAN`` and ``REPLAN_NOW`` provide playback context and request
+    replanning. ``PLAN`` becomes RTC context; ``REPLAN_NOW`` remains available to inference codecs.
+    ``RequestTiming.every(seconds)`` queues calls at a fixed interval. Other timing strategies keep at
+    most one call outstanding. Answers are consumed in submission order, one per resumption.
+    ``obs_time_key`` selects the observation timestamp in nanoseconds for request eligibility and
+    trajectory placement; without that field, the current runtime time is used.
+    Runtime capacity bounds outstanding calls. Samples at capacity are skipped and counted in
+    episode metadata; recovery intent is retained until a call can carry it.
+    Replanning ignores predictions from earlier calls while letting those calls finish.
+    Each accepted call carries a per-run ``call_id`` and unreported completions in ``call_timings``.
+    """
+
+    WIRE_NAME = 'inference_schedule'
+    WIRE_VERSION = 1
+
+    def __init__(
+        self,
+        fps: float,
+        *,
+        request_timing: RequestTiming,
+        merge: TrajectoryMerge,
+        latency_estimate: DurationEstimate,
+        obs_time_key: str = policy_keys.OBS_TIME_NS,
+    ) -> None:
+        check_finite_positive(fps, 'fps')
+        self._fps = fps
+        self._request_timing = request_timing
+        self._merge = merge
+        self._latency_estimate = latency_estimate
+        self._obs_time_key = obs_time_key
+
+    def _call_obs(
+        self, obs: Obs, trajectory: Trajectory | None, obs_time_ns: int, *, update: Trajectory | None, replan: bool
+    ) -> Obs:
+        if replan:
+            obs = OverlayMapping(obs, add={policy_keys.REPLAN_NOW: True})
+        if policy_keys.PLAN not in obs:
+            return obs
+        plan = update.waypoints() if update is not None else obs[policy_keys.PLAN]
+        start_ns = obs_time_ns if trajectory is None else trajectory.start_ns
+        end_ns = obs_time_ns if trajectory is None else trajectory.end_ns
+        running = max(0, bisect_right(plan, obs_time_ns, key=lambda point: point.due_ns) - 1)
+        remaining = plan[running:] if obs_time_ns < end_ns else ()
+        due_ns = remaining[0].due_ns if remaining else end_ns
+        prefix = {
+            policy_keys.RTC.PREFIX_ACTIONS: [dict(point.commands) for point in remaining],
+            policy_keys.RTC.CHUNK_OFFSET_SEC: round((due_ns - start_ns) * self._fps / 1e9) / self._fps,
+            policy_keys.RTC.OBSERVATION_OFFSET_SEC: (due_ns - obs_time_ns) / 1e9,
+        }
+        return OverlayMapping(obs, add={policy_keys.RTC.ACTION_PREFIX: prefix}, remove=(policy_keys.PLAN,))
+
+    class _CallQueue:
+        """Consume calls in submission order and carry completed timings into accepted submissions."""
+
+        @dataclass(frozen=True)
+        class _PendingCall:
+            answer: Answer[Sequence[Commands] | None]
+            observation_time_ns: int
+            call_id: int
+
+        def __init__(self, runtime: Runtime):
+            self._runtime = runtime
+            self._pending: deque[InferenceSchedule._CallQueue._PendingCall] = deque()
+            self._timings: list[dict[str, int | float]] = []
+            self.next_call_id = 0
+
+        def __bool__(self) -> bool:
+            return bool(self._pending)
+
+        def submit(self, infer: Callable[[Obs], Sequence[Commands] | None], obs: Obs, observation_time_ns: int) -> None:
+            obs = OverlayMapping(
+                obs, add={policy_keys.CALL_ID: self.next_call_id, policy_keys.CALL_TIMINGS: self._timings}
+            )
+            self._pending.append(
+                self._PendingCall(
+                    answer=self._runtime.submit(infer, obs),
+                    observation_time_ns=observation_time_ns,
+                    call_id=self.next_call_id,
+                )
+            )
+            self.next_call_id += 1
+            self._timings = []
+
+        def pop_ready(self) -> _PendingCall | None:
+            if not self._pending or not self._pending[0].answer.done():
+                return None
+            call = self._pending.popleft()
+            self._timings.append({policy_keys.CALL_ID: call.call_id, policy_keys.ELAPSED_SEC: call.answer.elapsed_sec})
+            return call
+
+        def close(self) -> None:
+            for call in self._pending:
+                call.answer.cancel()
+
+    def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands] | None]) -> PolicyRun:
+        duration = self._latency_estimate.run()
+        timing = self._request_timing.run()
+        calls = self._CallQueue(runtime)
+        first_valid_call_id = 0
+        previous: Trajectory | None = None
+        skipped = 0
+        replan = False
+        obs = yield
+        try:
+            while True:
+                now_ns = runtime.time_ns
+                update = None
+                if obs.get(policy_keys.REPLAN_NOW, False):
+                    first_valid_call_id = calls.next_call_id
+                    previous = None
+                    timing.request_now(now_ns)
+                    replan = True
+                sample_time_ns: int = obs.get(self._obs_time_key, now_ns)
+
+                if (call := calls.pop_ready()) is not None:
+                    estimated_latency_sec = duration.update(call.answer.elapsed_sec)
+                    check_finite_nonnegative(estimated_latency_sec, 'duration estimate')
+                    chunk = call.answer.result()
+                    if chunk is not None and call.call_id >= first_valid_call_id:
+                        update = self._merge.plan(chunk, self._fps, previous, now_ns, call.observation_time_ns)
+                        previous = update
+                    timing.update_after_answer(update, estimated_latency_sec, now_ns)
+
+                if timing.is_due(sample_time_ns):
+                    try:
+                        call_obs = self._call_obs(obs, previous, sample_time_ns, update=update, replan=replan)
+                        calls.submit(infer, call_obs, sample_time_ns)
+                        replan = False
+                    except QueueFull:
+                        skipped += 1
+                        runtime.set_metadata(policy_keys.SKIPPED_SAMPLES, skipped)
+                    timing.update_after_attempt(obs.get(self._obs_time_key), now_ns, pending=bool(calls))
+                if update is not None and now_ns >= update.end_ns:
+                    update = Trajectory([], update.start_ns, update.fps, update.start_ns)
+                commands = {} if update is None else asdict(update, recurse=False)
+                resume_at_ns = timing.next_call_ns
+                if calls or resume_at_ns is None:
+                    resume_at_ns = now_ns
+                obs = yield Step(commands, resume_at_ns)
+        finally:
+            calls.close()
+
+    def meta(self) -> dict[str, Any]:
+        meta = {ACTION_FPS: self._fps}
+        if self._merge.horizon_sec is not None:
+            meta[policy_keys.ACTION_HORIZON_SEC] = self._merge.horizon_sec
+        return meta
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            NAME: self.WIRE_NAME,
+            VERSION: self.WIRE_VERSION,
+            ARGS: {
+                'fps': self._fps,
+                'request_timing': self._request_timing.to_spec(),
+                'merge': self._merge.to_spec(),
+                'latency_estimate': self._latency_estimate.to_spec(),
+                'obs_time_key': self._obs_time_key,
+            },
+        }
+
+    @classmethod
+    def from_spec_args(cls, **args: Any) -> Self:
+        args['request_timing'] = RequestTiming.from_spec(args['request_timing'])
+        args['merge'] = TrajectoryMerge.from_spec(args['merge'])
+        args['latency_estimate'] = DurationEstimate.from_spec(args['latency_estimate'])
+        return cls(**args)
+
+
+class ChunkedSchedule(InferenceSchedule):
+    """Request action chunks asynchronously and return timed trajectories for playback.
 
         step                0  1  2  3  4  5  6  7  8  9  10 11 12 13 14 15 16 17
         observation T0      ^
@@ -217,287 +881,45 @@ class ChunkedSchedule(Policy):
     If the answer arrives after the old chunk ends, the last target stays in force until
     the answer is read. A zero lead starts the next request at step 13 instead.
 
-    ``infer`` returns an ordered sequence of command sets and must not mutate episode state. The first
+    ``infer`` returns command sets or ``None`` to leave playback unchanged, and must not mutate episode state. The first
     command is due when the completed answer is read; regular playback waits for the previous chunk to end.
     Subsequent commands are spaced by ``1 / fps``. A chunk of K commands covers K periods, including the
     final command's execution period. ``horizon_sec`` limits that duration and discards commands at or
     beyond the horizon.
 
     At most one call is pending. ``inference_lead`` estimates how many seconds before a chunk ends to
-    request the next one, bounded by the chunk's duration. The default is zero: request at the end.
+    request the next one, bounded by the chunk's duration. The default is zero: request at the end. A lead of the
+    whole chunk requests the next one in the round that reads the answer.
     The first request starts immediately. Later deadlines use the delays of completed calls in this
     episode. An early answer waits behind the remaining commands; the new chunk starts from its first
     action. The observation is read at the request, before commands emitted in that same round.
-    With ``record_stats``, each round that plans or emits a waypoint writes the waypoint counters into the
-    episode metadata.
 
-    ``replan_on_error=True`` clears the remaining plan on an arm's ``ERROR`` and makes inference due
-    immediately. A pending call is kept and its answer starts playback on arrival. Further resets wait
-    until a command is emitted. Set it to ``False`` to keep regular scheduling through errors.
+    Inference observations include completed call timings; the lead estimate stays local.
+
+    The optional observation argument ``replan_now`` defaults to ``False``. When true, inference is due
+    immediately and its answer can start immediately. An existing pending call is kept. The argument
+    remains available to inference codecs.
     """
 
-    WIRE_NAME = 'chunked_schedule'
-    WIRE_VERSION = 3
     FPS_ARG = 'fps'
     HORIZON_SEC_ARG = 'horizon_sec'
-    RECORD_STATS_ARG = 'record_stats'
     INFERENCE_LEAD_ARG = 'inference_lead'
-    REPLAN_ON_ERROR_ARG = 'replan_on_error'
-
-    @dataclass(frozen=True)
-    class _Waypoint:
-        commands: Commands
-        due_ns: int
-        starts_chunk: bool
-
-    class _Stats:
-        """How the schedule played its waypoints.
-
-        A round sends the commands of every due waypoint, and on each channel the last one wins. The due
-        waypoints before the last one count as dropped, also when one of their channels went out. The due
-        waypoints that a new chunk replaces count as dropped too.
-        """
-
-        def __init__(self, runtime: Runtime) -> None:
-            self._runtime = runtime
-            self._scheduled = 0
-            self._sorted_late_ns: list[int] = []
-            self._gap_max_ns = 0
-            self._last_emit_ns: int | None = None
-
-        def count_round(
-            self, planned: int | None, due_ns: int | None, now_ns: int, queued: int, *, starts_chunk: bool
-        ) -> None:
-            """Count the ``planned`` waypoints of a new chunk and the one emitted at ``now_ns``, if any."""
-            if planned is None and due_ns is None:
-                return
-            if planned is not None:
-                self._scheduled += planned
-            if starts_chunk:
-                self._last_emit_ns = None
-            if due_ns is not None:
-                insort(self._sorted_late_ns, now_ns - due_ns)
-                if self._last_emit_ns is not None:
-                    self._gap_max_ns = max(self._gap_max_ns, now_ns - self._last_emit_ns)
-                self._last_emit_ns = now_ns
-            self._write(queued)
-
-        def _write(self, queued: int) -> None:
-            late_ns = self._sorted_late_ns
-            values: dict[str, float] = {
-                eval_keys.SCHEDULED: self._scheduled,
-                eval_keys.EMITTED: len(late_ns),
-                eval_keys.DROPPED: self._scheduled - len(late_ns) - queued,
-            }
-            if late_ns:
-                values[eval_keys.LATE_P50_MS] = self._percentile_of_sorted(late_ns, 0.5) / 1e6
-                values[eval_keys.LATE_P90_MS] = self._percentile_of_sorted(late_ns, 0.9) / 1e6
-                values[eval_keys.LATE_MAX_MS] = late_ns[-1] / 1e6
-                values[eval_keys.GAP_MAX_MS] = self._gap_max_ns / 1e6
-            for name, value in values.items():
-                self._runtime.set_metadata(f'{eval_keys.SCHEDULE}.{name}', value)
-
-        @staticmethod
-        def _percentile_of_sorted(values: Sequence[int], fraction: float) -> float:
-            """``np.percentile``'s linear interpolation in constant time: the control thread calls it each round."""
-            position = fraction * (len(values) - 1)
-            low = int(position)
-            high = min(low + 1, len(values) - 1)
-            return values[low] + (values[high] - values[low]) * (position - low)
 
     def __init__(
-        self,
-        fps: float,
-        horizon_sec: float | None = None,
-        record_stats: bool = True,
-        inference_lead: DurationEstimate | None = None,
-        replan_on_error: bool = True,
+        self, fps: float, horizon_sec: float | None = None, inference_lead: DurationEstimate | None = None
     ) -> None:
-        if not isfinite(fps) or fps <= 0:
-            raise ValueError('fps must be finite and positive')
-        if horizon_sec is not None and (not isfinite(horizon_sec) or horizon_sec <= 0):
-            raise ValueError('horizon_sec must be finite and positive')
-        self._fps = fps
-        self._horizon_sec = horizon_sec
-        self._record_stats = record_stats
-        self._inference_lead = ConstantDuration() if inference_lead is None else inference_lead
-        self._replan_on_error = replan_on_error
-
-    @staticmethod
-    def _next_call_ns(start_ns: int, end_ns: int, lead_sec: float) -> int:
-        if not isfinite(lead_sec) or lead_sec < 0:
-            raise ValueError('inference_lead must return a finite, nonnegative duration')
-        return end_ns - round(min(lead_sec * 1e9, end_ns - start_ns))
-
-    def _plan_chunk(self, chunk: Sequence[Commands], start_ns: int) -> tuple[list[_Waypoint], int]:
-        period_sec = 1 / self._fps
-        duration_sec = len(chunk) * period_sec
-        if self._horizon_sec is not None:
-            duration_sec = min(duration_sec, self._horizon_sec)
-        waypoints = [
-            self._Waypoint(waypoint, start_ns + round(i * period_sec * 1e9), starts_chunk=i == 0)
-            for i, waypoint in enumerate(chunk)
-            if i * period_sec < duration_sec
-        ]
-        return waypoints, start_ns + round(duration_sec * 1e9)
-
-    def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands]]) -> PolicyRun:
-        answer: Answer[Sequence[Commands]] | None = None
-        recovering = False
-        trajectory: deque[ChunkedSchedule._Waypoint] = deque()
-        end_ns = 0
-        call_ns = 0
-        called_at_ns = 0
-        lead = self._inference_lead.run()
-        stats = self._Stats(runtime) if self._record_stats else None
-
-        obs = yield
-        try:
-            while True:
-                now_ns = runtime.time_ns
-                planned = None
-                statuses = (RobotStatus(obs[name]) for name in obs if _is_robot_status(name))
-                needs_recovery = self._replan_on_error and not recovering and RobotStatus.ERROR in statuses
-                if needs_recovery:
-                    trajectory.clear()
-                    end_ns = call_ns = now_ns
-                    planned, recovering = 0, True
-                if answer is None and now_ns >= call_ns:
-                    answer, called_at_ns = runtime.submit(infer, obs), now_ns
-                if answer is not None and answer.done():
-                    chunk, answer = answer.result(), None
-                    lead_sec = lead.update((now_ns - called_at_ns) / 1e9)
-                    start_ns = max(now_ns, end_ns)
-                    waypoints, end_ns = self._plan_chunk(chunk, start_ns)
-                    call_ns = self._next_call_ns(start_ns, end_ns, lead_sec) if waypoints else now_ns
-                    # A regular early answer waits behind the commands that are still due.
-                    trajectory = deque(waypoints) if start_ns == now_ns else deque([*trajectory, *waypoints])
-                    planned = len(waypoints)
-
-                commands: dict[str, Any] = {}
-                due_ns = None
-                starts_chunk = False
-                while trajectory and trajectory[0].due_ns <= now_ns:
-                    waypoint = trajectory.popleft()
-                    due_ns = waypoint.due_ns
-                    starts_chunk |= waypoint.starts_chunk
-                    commands.update(waypoint.commands)
-                recovering = recovering and not commands
-                if stats is not None:
-                    stats.count_round(planned, due_ns, now_ns, queued=len(trajectory), starts_chunk=starts_chunk)
-                resume_at_ns = min(trajectory[0].due_ns, call_ns) if trajectory else call_ns
-                # Pending inference asks for the earliest allowed poll; action cadence is independent.
-                obs = yield Step(commands, now_ns if answer is not None else resume_at_ns)
-        finally:
-            if answer is not None:
-                answer.cancel()
-
-    def meta(self) -> dict[str, Any]:
-        meta = {ACTION_FPS: self._fps}
-        if self._horizon_sec is not None:
-            meta[policy_keys.ACTION_HORIZON_SEC] = self._horizon_sec
-        return meta
-
-    def to_spec(self) -> dict[str, Any]:
-        args: dict[str, Any] = {self.FPS_ARG: self._fps}
-        if self._horizon_sec is not None:
-            args[self.HORIZON_SEC_ARG] = self._horizon_sec
-        if not self._record_stats:
-            args[self.RECORD_STATS_ARG] = False
-        if not self._replan_on_error:
-            args[self.REPLAN_ON_ERROR_ARG] = False
-        lead = self._inference_lead.to_spec()
-        if lead != 0:
-            args[self.INFERENCE_LEAD_ARG] = lead
-        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args}
-
-    @classmethod
-    def from_spec_args(cls, **args: Any) -> Self:
-        args[cls.INFERENCE_LEAD_ARG] = DurationEstimate.from_spec(args.get(cls.INFERENCE_LEAD_ARG, 0.0))
-        return cls(**args)
+        super().__init__(
+            fps,
+            request_timing=RequestTiming.before_end(),
+            merge=TrajectoryMerge.after_previous(horizon_sec),
+            latency_estimate=ConstantDuration() if inference_lead is None else inference_lead,
+        )
 
 
-class PrefixSampling(Enum):
-    """How `RTCSchedule` reads an old action for a time of the new chunk.
+class RTCSchedule(InferenceSchedule):
+    """Request overlapping trajectories for an outer ``TrajectoryPlayer`` to execute.
 
-    The new chunk is timed from its call, so its times can fall between two old due times.
-    At 0.52 s, with old actions o5 due at 0.5 s and o6 due at 0.6 s:
-
-    * `PREVIOUS` gives o5, the action that the robot executes at that time.
-    * `NEAREST` gives o5, the action with the closest due time. At 0.57 s it gives o6.
-      A tie, at 0.55 s, gives the earlier one.
-    * `NEXT` gives o6, the first action due at or after that time.
-    * `INTERPOLATE` gives the point 20% of the way from o5 to o6: see `interpolate_commands`.
-    """
-
-    PREVIOUS = 'previous'
-    NEAREST = 'nearest'
-    NEXT = 'next'
-    INTERPOLATE = 'interpolate'
-
-
-class _TimedChunk:
-    """A chunk whose action i is due at ``start_ns + i / fps``, executed in due order."""
-
-    def __init__(self, actions: Sequence[Commands], start_ns: int, fps: float, now_ns: int):
-        self._actions = actions
-        self._start_ns = start_ns
-        self._fps = fps
-        self._next_index = self._running_index(now_ns)
-
-    def _due_ns(self, index: int) -> int:
-        return self._start_ns + round(index * 1e9 / self._fps)
-
-    def _running_index(self, time_ns: int) -> int:
-        """The index of the action that runs at ``time_ns``, or ``len(actions)`` after the chunk ends."""
-        return next((i for i in range(len(self._actions)) if self._due_ns(i + 1) > time_ns), len(self._actions))
-
-    def prefix(self, now_ns: int, duration_sec: float, sampling: PrefixSampling) -> list[Commands]:
-        """This chunk sampled at ``now_ns + k / fps`` for each k that falls before ``now_ns + duration_sec``.
-
-        Stops at the first time that ``sampling`` gives no action for.
-        """
-        end_ns = now_ns + round(duration_sec * 1e9)
-        prefix: list[Commands] = []
-        while (slot_ns := now_ns + round(len(prefix) * 1e9 / self._fps)) < end_ns:
-            action = self._sample(slot_ns, sampling)
-            if action is None:
-                break
-            prefix.append(action)
-        return prefix
-
-    def _sample(self, time_ns: int, sampling: PrefixSampling) -> Commands | None:
-        """The action ``sampling`` gives at ``time_ns``, or ``None`` after the chunk ends."""
-        running = self._running_index(time_ns)
-        last = len(self._actions) - 1
-        if running > last:
-            return None
-        if sampling is PrefixSampling.PREVIOUS or (running == last and sampling is not PrefixSampling.NEXT):
-            return self._actions[running]
-        if sampling is PrefixSampling.NEXT:
-            following = running if self._due_ns(running) == time_ns else running + 1
-            return self._actions[following] if following <= last else None
-        since_ns, until_ns = time_ns - self._due_ns(running), self._due_ns(running + 1) - time_ns
-        if sampling is PrefixSampling.NEAREST:
-            return self._actions[running + 1 if until_ns < since_ns else running]
-        fraction = since_ns / (since_ns + until_ns)
-        return interpolate_commands(self._actions[running], self._actions[running + 1], fraction)
-
-    def take_due(self, now_ns: int) -> dict[str, Any]:
-        """The merged commands of every action due by ``now_ns`` and not taken yet."""
-        commands: dict[str, Any] = {}
-        while self._next_index < len(self._actions) and self._due_ns(self._next_index) <= now_ns:
-            commands.update(self._actions[self._next_index])
-            self._next_index += 1
-        return commands
-
-    def next_due_ns(self) -> int | None:
-        """When the next action not taken yet is due, or ``None`` after the last one."""
-        return self._due_ns(self._next_index) if self._next_index < len(self._actions) else None
-
-
-class RTCSchedule(Policy):
-    """Run action chunks from a model, and ask for the next chunk while the current one runs.
+    One handover at 10 fps, with ``call_after_sec=0.5`` and inference taking 0.3 seconds::
 
         step              0  1  2  3  4  5  6  7  8  9  10 11 12 13 14 15 16 17
         observation T0    ^
@@ -506,210 +928,48 @@ class RTCSchedule(Policy):
         old chunk                  o0 o1 o2 o3 o4 o5 o6 o7 o8 o9
         call_after_sec             |--------------|
         observation T1                            ^
-        prefix                                    o5 o6 o7
+        prefix                                    o5 o6 o7 o8 o9
         inference                                 |--------|
         answer                                             ^
         new chunk                                 n0 n1 n2 n3 n4 n5 n6 n7 n8 n9
         robot executes    -- -- -- o0 o1 o2 o3 o4 o5 o6 o7 n3 n4 n5 n6 n7 n8 n9
 
-    A chunk holds one action per 1 / `fps` seconds. Its action i is due at the time of
-    its observation + i / `fps`. The policy executes each action when its due time comes.
+    A chunk holds one action per ``1 / fps`` seconds. The first chunk starts when its answer
+    arrives: there is no preceding plan to execute while waiting. Later chunks start at their
+    observation time, so action i is due at ``observation_time + i / fps``.
 
-    `call_after_sec` after T0, the policy takes the observation T1 and calls `infer`.
-    The call also gets a prefix: the old chunk read at the new chunk's due times T1,
-    T1 + 1 / `fps`, ..., for the duration estimated by `prefix_duration`, and not past
-    the end of the old chunk. The prefix tells the model what the robot does while the model
-    computes. Its length is the delay estimate: the server reads it as the number of
-    prefix actions / `fps`. The server decides how to use the prefix.
+    ``call_after_sec`` after the chunk starts, the policy takes observation T1 and requests
+    another prediction. The request includes the entire remaining plan, including the action
+    currently running: o5 through o9 in the drawing. These are planned commands, with their
+    original values and spacing. The server chooses which of them to use for conditioning.
 
-    When T1 falls between two old due times, each new due time falls between two old
-    actions. `prefix_sampling` decides which value the prefix holds there; see
-    `PrefixSampling`. On the grid, as in the drawing, every choice gives the same prefix.
+    Two offsets locate the prefix. ``chunk_offset_sec`` is the first action's time within the
+    preceding prediction: 0.5 seconds for o5. ``observation_offset_sec`` is that action's due
+    time minus T1: zero in the drawing. If T1 falls 0.02 seconds after o5 became due, the prefix
+    still starts with o5 and this offset is -0.02. The scheduler does not resample the plan.
 
-    Until the answer arrives, the policy executes the old chunk. When the answer arrives,
-    the policy executes the new chunk, from the action that is due now. If the old chunk
-    ends before the answer arrives, the policy executes no action until the answer arrives.
+    Completed call timings travel separately from the prefix, in seconds. The server estimates
+    how long to freeze actions. Before the first answer, the timings and prefix are empty.
 
-    Only one call runs at a time. If an answer arrives more than `call_after_sec` after
-    its observation, the next call starts at once.
+    Until the answer arrives, the player executes the old chunk. On arrival, it switches to the
+    new chunk at the action due now: n0 through n2 have elapsed, so it starts with n3. If the old
+    chunk ends before the answer arrives, playback emits no commands while waiting.
 
-    The first call has no old chunk, so its prefix is empty, and the robot executes no
-    action until its answer arrives (-- in the drawing).
+    Only one call runs at a time. If an answer arrives after the next request is already due,
+    that request starts immediately. Composed codecs prepare the observation and planned commands
+    for the model and decode its reply into commands. ``None`` leaves the trajectory unchanged.
 
-    `infer` gets the observation and the prefix, in the command format that `infer`
-    returns, and converts both to the model's format.
-
-    Only a model with absolute actions works with this policy. No codec converts a
-    command back to a relative model action, so the prefix cannot be given to a
-    model with relative actions.
+    When the observation contains ``PLAN``, the scheduler consumes it to prepare the model prefix,
+    excluding the held command once its prediction has expired. Without ``PLAN``, no prefix is added.
     """
 
-    def __init__(
-        self,
-        fps: float,
-        call_after_sec: float,
-        prefix_duration: DurationEstimate,
-        prefix_sampling: PrefixSampling = PrefixSampling.PREVIOUS,
-    ) -> None:
-        if not isfinite(fps) or fps <= 0:
-            raise ValueError('fps must be finite and positive')
-        if not isfinite(call_after_sec) or call_after_sec < 0:
-            raise ValueError('call_after_sec must be finite and not negative')
-        self._fps = fps
-        self._call_after_ns = round(call_after_sec * 1e9)
-        self._prefix_duration = prefix_duration
-        self._prefix_sampling = prefix_sampling
+    CALL_AFTER_ARG = 'call_after_sec'
+    LATENCY_ESTIMATE_ARG = 'latency_estimate'
 
-    def run(self, runtime: Runtime, infer: Callable[[Obs, Sequence[Commands]], Sequence[Commands]]) -> PolicyRun:
-        duration = self._prefix_duration.run()
-        prefix_sec = 0.0
-        answer: Answer[Sequence[Commands]] | None = None
-        called_at_ns = 0
-        chunk: _TimedChunk | None = None
-        next_call_ns = 0
-        obs = yield
-        try:
-            while True:
-                now_ns = runtime.time_ns
-                if answer is not None and answer.done():
-                    prefix_sec = duration.update((now_ns - called_at_ns) / 1e9)
-                    # The first chunk counts from its answer: the robot did not move while it waited.
-                    start_ns = now_ns if chunk is None else called_at_ns
-                    chunk = _TimedChunk(answer.result(), start_ns, self._fps, now_ns)
-                    answer = None
-                    next_call_ns = start_ns + self._call_after_ns
-
-                if answer is None and now_ns >= next_call_ns:
-                    prefix = []
-                    if chunk is not None:
-                        prefix = chunk.prefix(now_ns, prefix_sec, self._prefix_sampling)
-                    called_at_ns = now_ns
-                    answer = runtime.submit(infer, obs, prefix)
-
-                commands = {} if chunk is None else chunk.take_due(now_ns)
-                next_due_ns = None if chunk is None else chunk.next_due_ns()
-                if answer is not None:
-                    # Pending inference asks for the earliest allowed poll; action cadence is independent.
-                    resume_at_ns = now_ns
-                elif next_due_ns is not None:
-                    resume_at_ns = min(next_call_ns, next_due_ns)
-                else:
-                    resume_at_ns = next_call_ns
-                obs = yield Step(commands, resume_at_ns)
-        finally:
-            if answer is not None:
-                answer.cancel()
-
-    def meta(self) -> dict[str, Any]:
-        return {ACTION_FPS: self._fps}
-
-
-class _StackedObs(Mapping[str, Any]):
-    """``obs`` with each buffered key replaced by its stack, built on the first read of that key."""
-
-    def __init__(self, obs: Obs, picked: list[dict[str, np.ndarray]]):
-        self._obs = obs
-        self._picked = picked
-        self._stacks: dict[str, np.ndarray] = {}
-
-    def __getitem__(self, key: str) -> Any:
-        if key not in self._picked[0]:
-            return self._obs[key]
-        if key not in self._stacks:
-            self._stacks[key] = np.stack([entry[key] for entry in self._picked])
-        return self._stacks[key]
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._obs)
-
-    def __len__(self) -> int:
-        return len(self._obs)
-
-
-class _StackBuffer:
-    """Time-ordered history of ``(timestamp, values)`` entries, capped to the sampled window.
-
-    ``values`` is a dict of key → array; every entry holds the same keys. ``append`` copies each new
-    entry but skips one byte-identical to the previous — a source slower than the control loop repeats
-    its value, and carry-over sampling reuses the stored one — then drops entries before the oldest
-    sampled offset, keeping the one at or before it. ``sample`` replaces each key of an observation
-    with a stack holding, for each offset, the latest value at or before that time — carry-over, never
-    the future. Offsets that precede the first entry either repeat the oldest entry (``pad_start=True``,
-    a fixed ``len(offsets_sec)``-long stack) or are dropped (``pad_start=False``, the stack grows from 1
-    to ``len(offsets_sec)`` as history accumulates).
-    """
-
-    def __init__(self, offsets_sec: tuple[float, ...], pad_start: bool = True):
-        self._offsets_sec = offsets_sec
-        self._pad_start = pad_start
-        self._entries: deque[tuple[float, dict[str, np.ndarray]]] = deque()
-
-    def reset(self):
-        self._entries.clear()
-
-    def append(self, now: float, values: dict[str, np.ndarray]):
-        if self._entries and all(np.array_equal(self._entries[-1][1][k], v) for k, v in values.items()):
-            return
-        self._entries.append((now, {k: np.array(v) for k, v in values.items()}))
-        cutoff = now + min(self._offsets_sec)
-        while len(self._entries) >= 2 and self._entries[1][0] <= cutoff:
-            self._entries.popleft()
-
-    def sample(self, now: float, obs: Obs) -> Obs:
-        times = np.array([t for t, _ in self._entries])
-        targets = [now + off for off in self._offsets_sec]
-        if not self._pad_start:
-            targets = [t for t in targets if t >= times[0]]
-        return _StackedObs(dict(obs), [self._entries[self._at_or_before(times, t)][1] for t in targets])
-
-    @staticmethod
-    def _at_or_before(times: np.ndarray, target: float) -> int:
-        """Index of the latest entry at or before ``target``; clamps to the oldest when none precedes it."""
-        return max(int(np.searchsorted(times, target, side='right')) - 1, 0)
-
-
-OutputT = TypeVar('OutputT')
-
-
-class TemporalStack(Processor[Obs, OutputT, ReturnT]):
-    """Replaces each named observation entry with a temporal stack of recent samples.
-
-    Every sent observation records the selected channels on the runtime's clock, then passes the stacked
-    observations to ``inner`` and yields its result. A stack is built when ``inner`` first reads its key, so
-    a call that reads none builds none. Offsets are ascending seconds relative to now.
-    Wrap a scheduling policy to collect frames on control ticks while inference is pending.
-
-    With ``pad_start=True``, missing history repeats the oldest sample. Otherwise unavailable offsets
-    are omitted, and the stack grows until the full window has been observed.
-    """
-
-    WIRE_NAME = 'temporal_stack'
-    WIRE_VERSION = 2
-
-    def __init__(self, keys: tuple[str, ...], offsets_sec: tuple[float, ...], pad_start: bool = True) -> None:
-        self._keys = tuple(keys)
-        self._offsets_sec = tuple(offsets_sec)
-        self._pad_start = pad_start
-        assert pad_start or 0.0 in self._offsets_sec, (
-            'pad_start=False requires 0.0 in offsets_sec: with only past offsets the first observation has no '
-            'in-range targets and the stack would be empty'
+    def __init__(self, fps: float, call_after_sec: float, latency_estimate: DurationEstimate) -> None:
+        super().__init__(
+            fps,
+            request_timing=RequestTiming.after_start(call_after_sec),
+            merge=TrajectoryMerge.at_observation(),
+            latency_estimate=latency_estimate,
         )
-
-    def run(self, runtime: Runtime, inner: ProcessorRun[Obs, OutputT, ReturnT]) -> ProcessorRun[Obs, OutputT, ReturnT]:
-        buffer = _StackBuffer(self._offsets_sec, pad_start=self._pad_start)
-        obs = yield
-        while True:
-            now_sec = runtime.time_ns / 1e9
-            buffer.append(now_sec, {k: obs[k] for k in self._keys})
-            try:
-                output = inner.send(buffer.sample(now_sec, obs))
-            except StopIteration as end:
-                return end.value
-            obs = yield output
-
-    def to_spec(self) -> dict[str, Any]:
-        return {
-            NAME: self.WIRE_NAME,
-            VERSION: self.WIRE_VERSION,
-            ARGS: {'keys': list(self._keys), 'offsets_sec': list(self._offsets_sec), 'pad_start': self._pad_start},
-        }

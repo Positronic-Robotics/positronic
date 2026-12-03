@@ -15,8 +15,8 @@
 Positronic is the open stack behind **[PhAIL](https://phail.ai)** — independent evaluation of VLA models on real robots and in simulation, through one API. It's the full engine underneath: bring robots online, capture and curate data, run inference across model vendors, and **evaluate policies** in sim and on real hardware.
 
 **→ Evaluating a model? Start here: [docs/evaluation.md](docs/evaluation.md).** Submitting one to
-the platform? [docs/submit-a-policy-image.md](docs/submit-a-policy-image.md). Entering the Physical AI
-Competition? [docs/nebius-competition.md](docs/nebius-competition.md).
+the platform? [docs/submit-a-policy-image.md](docs/submit-a-policy-image.md) lists five example images
+to start from. Entering the Physical AI Competition? [docs/nebius-competition.md](docs/nebius-competition.md).
 
 ## The Problem
 
@@ -147,31 +147,42 @@ uv sync --locked --extra hardware --extra franka   # a Franka station
 uv sync --locked --extra hardware --extra yam      # a YAM station
 ```
 
+The Franka robot's system version sets the libfranka version: 0.15.3 for system version 5.7.2 up to, not including,
+5.9.0, and 0.21.3 from 5.9.0. `positronic-franka` builds against either one. Its
+[README](https://github.com/Positronic-Robotics/positronic-franka#which-libfranka) lists the packages each version
+needs, and how to rebuild the extension after a change of libfranka.
+
 After installation, the following command-line scripts will be available:
-- `positronic-data-collection`: Collect demonstrations in simulation or on hardware
-- `positronic-server`: Browse and inspect datasets
+- `positronic-dataset-viewer`: Browse and inspect datasets
 - `lerobot-0_3_3-convert`: Convert datasets to model format
 - `positronic`: Run evals in simulation or on hardware, and read back the ones sent to the platform
 - `positronic-inference`: Run an attended session on hardware, from the keyboard or from a browser console
 
-All commands work both inside an activated virtual environment and with `uv run --locked` prefix (e.g., `uv run --locked positronic-server`). Use `--locked` so the installed environment matches the committed `uv.lock` — uv errors loudly if you edited `pyproject.toml` without re-running `uv lock`.
+All commands work both inside an activated virtual environment and with `uv run --locked` prefix (e.g., `uv run --locked positronic-dataset-viewer`). Use `--locked` so the installed environment matches the committed `uv.lock` — uv errors loudly if you edited `pyproject.toml` without re-running `uv lock`.
+
+On Linux x86_64, the extras that pull torch (`molmoact2`, `lerobot`, `lerobot_0_3_3`) install its CUDA 12.8 build. That build needs NVIDIA driver 570 or newer.
 
 For training and inference servers, use vendor-specific Docker services (see [Training Workflow](docs/training-workflow.md)).
 
 ## Quick Start — 30 Seconds to Data Collection
 
+In terminal 1, start the teleop service for a phone. In terminal 2, start a MuJoCo run that the person drives:
+
 ```bash
-uv run --locked positronic-data-collection sim \
-    --output_dir=~/datasets/stack_cubes_raw \
-    --sound=None --webxr=.iphone
+uv run --locked positronic teleop --webxr=@positronic.cfg.webxr.iphone
+uv run --locked positronic eval run \
+    --eval=@positronic.cfg.eval.sim.positronic.stack_cubes_collect \
+    --policy=@positronic.cfg.policy.teleop_collect \
+    --output_dir=~/datasets/stack_cubes_raw
 ```
 
-Opens MuJoCo simulation with phone-based teleoperation. Record demonstrations by moving your phone to control the robot arm and using the on-screen controls to open/close the gripper and start/stop recording.
+Open the page that the service prints on the phone. Move the phone to control the arm, and use the on-screen controls
+for the grip and for the end of each trial.
 
 Then browse your episodes:
 
 ```bash
-uv run --locked positronic-server --dataset.path=~/datasets/stack_cubes_raw --port=5001
+uv run --locked positronic-dataset-viewer --dataset.path=~/datasets/stack_cubes_raw --port=5001
 ```
 
 Visit `http://localhost:5001` to view episodes. Continue to full workflow below.
@@ -182,37 +193,19 @@ The usual loop is: collect demonstrations → review and curate → train → va
 
 ### 1. Collect Demonstrations
 
-Use the [data collection script](positronic/data_collection.py) for both simulation and hardware captures.
-
-**Quick start in simulation:**
-
-```bash
-uv run --locked positronic-data-collection sim \
-    --output_dir=~/datasets/stack_cubes_raw \
-    --sound=None --webxr=.iphone --operator_position=.BACK
-```
-
-Loads the MuJoCo scene, starts the DearPyGui UI, and records episodes into the local dataset.
-
-**Teleoperation:**
-- Phone (iPhone/Android) or VR headset (Oculus) control the robot in 6-DOF
-- Browser shows AR interface with Track, Record, Reset buttons
-- See [Data Collection Guide](docs/data-collection.md) for complete setup
-
-**Physical robots:**
-
-```bash
-uv run --locked positronic-data-collection real  --output_dir=~/datasets/franka_kitchen
-uv run --locked positronic-data-collection so101 --output_dir=~/datasets/so101_runs
-uv run --locked positronic-data-collection droid --output_dir=~/datasets/droid_runs
-```
+A person records demonstrations through the teleop service, `positronic teleop`, as the policy of an ordinary
+`eval run`. The same run works in simulation and on a rig:
+- a phone (iPhone or Android) or a VR headset (Meta Quest, PlayStation VR2) controls the robot in 6-DOF;
+- the [Teleoperation Guide](positronic/teleop/README.md) gives the commands for MuJoCo, MolmoSpaces and the bimanual
+  YAM, and the controls;
+- the [Data Collection Guide](docs/data-collection.md) gives the headset setup and the hardware setup.
 
 ### 2. Review and Curate
 
-Browse datasets with the [positronic-server](positronic/server/positronic_server.py):
+Browse datasets with the [positronic-dataset-viewer](positronic/dataset_viewer/web_app.py):
 
 ```bash
-uv run --locked positronic-server \
+uv run --locked positronic-dataset-viewer \
     --dataset.path=~/datasets/stack_cubes_raw \
     --port=5001
 ```
@@ -222,7 +215,7 @@ Visit `http://localhost:5001` to view episodes. The viewer is read-only for now:
 To preview exactly what the training will see, pass the same codec configuration you'll use for conversion:
 
 ```bash
-uv run --locked positronic-server \
+uv run --locked positronic-dataset-viewer \
     --dataset=@positronic.cfg.ds.local_all \
     --dataset.path=~/datasets/stack_cubes_raw \
     --dataset.codec=@positronic.vendors.openpi.codecs.ee \
@@ -235,7 +228,7 @@ Convert curated runs using a codec:
 
 ```bash
 cd docker && docker compose run --rm lerobot-0_3_3-convert convert \
-    --dataset.dataset=.local \
+    --dataset.dataset=@positronic.cfg.ds.local \
     --dataset.dataset.path=~/datasets/stack_cubes_raw \
     --dataset.codec=@positronic.vendors.lerobot.codecs.ee \
     --output_dir=~/datasets/lerobot/stack_cubes \
@@ -268,7 +261,8 @@ Run a model server on the same machine or a GPU host, then connect it to the
 ```bash
 # On inference server (the subcommand selects the codec pipeline; must match training):
 cd docker && docker compose run --rm --service-ports lerobot-server ee \
-    --model.checkpoints_dir=~/checkpoints/lerobot/<run_id>
+    --model.checkpoints_dir=~/checkpoints/lerobot/<run_id> \
+    --pipeline.ee_frame=@positronic.cfg.codecs.gripper_frame
 
 # On the simulator machine:
 uv run --locked positronic eval run --eval=.sim.positronic.stack_cubes \
@@ -294,7 +288,7 @@ Monitor performance, collect edge cases, and iterate. See [Inference Guide](docs
 **Guides:**
 - [Architecture](ARCHITECTURE.md) — the goals and principles behind the design, who owns the control loop, and how foreign components plug in
 - [Model Selection](docs/model-selection.md) | [Codecs](positronic/policy/codecs/README.md) | [Training](docs/training-workflow.md)
-- [Data Collection](docs/data-collection.md) | [Inference](docs/inference.md)
+- [Data Collection](docs/data-collection.md) | [Inference](docs/inference.md) | [Teleoperation](positronic/teleop/README.md)
 
 **Hardware:**
 - [Drivers](positronic/drivers/) — Robot arms, cameras, grippers

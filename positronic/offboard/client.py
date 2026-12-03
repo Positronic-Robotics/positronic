@@ -1,11 +1,12 @@
 import logging
 import math
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from enum import Enum
-from types import MappingProxyType
-from typing import Any
+from threading import Condition, Lock, local
+from typing import Any, NamedTuple, TypeVar
 
 from positronic_model_server import protocol, serialization
 from positronic_wire import wire
@@ -13,28 +14,72 @@ from positronic_wire.wire import ClientWire
 
 from positronic import telemetry, telemetry_keys
 from positronic.offboard import protocol as legacy_protocol
+from positronic.utils import check_positive_int
 from positronic.utils.versions import Version, resolve_version
 
 from .protocol import deserialise, serialise, typed_commands
 
 logger = logging.getLogger(__name__)
 
-# A first ``infer`` can include the backend's own startup cost, such as a JAX compilation. Bound each ``recv``
-# generously enough to outlast that (still surfacing a stalled/half-open connection), and let callers override
-# per use.
+# A first ``infer`` can include the backend's own startup cost, such as a JAX compilation. Bound the send and the
+# answer of each ``infer`` together, generously enough to outlast that (still surfacing a stalled/half-open
+# connection), and let callers override per use.
 DEFAULT_INFER_TIMEOUT = 180.0
 # One transport handshake, whichever the wire makes, and the retries until a cold backend answers.
 DEFAULT_OPEN_TIMEOUT = 10.0
 DEFAULT_CONNECT_DEADLINE = 900.0
+# How long one session opening retries a host name the resolver has no answer for, inside the connect deadline.
+DEFAULT_UNRESOLVED_HOST_DEADLINE = 300.0
+# How often a pause between connect attempts asks the caller's cancel.
+CANCEL_POLL_S = 0.1
 # How long ``infer`` retries to rebuild a connection that dropped before its first answer.
 # FOOTGUN: the arm holds its last setpoint throughout, and an attended trial (``timeout_sec=None``) has no
 # episode deadline behind this one to end that stall.
 DEFAULT_RECONNECT_DEADLINE = 45.0
+# How long a session opening waits for each status update from a server that loads its model.
+STATUS_UPDATE_TIMEOUT_S = 30.0
 
-# What ``wire_timing`` reports: the uplink, and the wait that follows it. The link and the receiver
+
+def time_left(deadline: float) -> float:
+    """The seconds left before the ``time.monotonic()`` instant ``deadline``, and 0 once it has passed."""
+    return max(0.0, deadline - time.monotonic())
+
+
+class SessionOpeningCancelled(Exception):
+    """The caller cancelled a session opening before the server answered. The last refused attempt is the cause."""
+
+
+# What ``wire_timing`` reports: the send, and the wait that follows it. The link and the receiver
 # cost the two minus ``served_ms``, because the server's own span sits inside the second one.
 SEND_MS = 'send_ms'
 RECV_MS = 'recv_ms'
+# From the start of the send to the server's read of the request, and from the server's send to the receipt here. Only
+# a server that stamps the two gives them, and only for a call sent with no other call in flight: a server reads a
+# request after it answers the one before. Each one holds the offset between the two clocks; their sum does not.
+UPLINK_MS = 'uplink_ms'
+DOWNLINK_MS = 'downlink_ms'
+
+
+def server_compute_ms(served: Mapping[str, float]) -> float | None:
+    """The time a server worked on one call, from its timing: its span less the wait for its inference slot, plus
+    the encode that follows the span. ``None`` for a server that reports no span.
+
+    A server may count the wait inside another phase, as ``infer_ms``, so only the span and the wait decide.
+    """
+    if protocol.TIMING_SERVED not in served:
+        return None
+    return (
+        served[protocol.TIMING_SERVED]
+        - served.get(protocol.TIMING_QUEUED, 0.0)
+        + served.get(protocol.TIMING_ENCODE, 0.0)
+    )
+
+
+class Dial(NamedTuple):
+    """The dial that opened a connection: the URL it dialed, and its milliseconds."""
+
+    endpoint: str
+    connect_ms: float
 
 
 class InferenceSession:
@@ -42,15 +87,9 @@ class InferenceSession:
 
     ``reopen`` returns a new session on the same server. A connection that drops before the server's first
     answer reconnects through it, once, and sends the observation again. ``ready_by`` is the
-    ``time.monotonic()`` instant past which the status handshake waits for no further update.
+    ``time.monotonic()`` instant past which the status handshake waits for no further update. ``dial`` is the
+    dial that opened ``conn``, which the first send records.
     """
-
-    # The timing block of the last decoded inference response; empty when the server sent none, and
-    # empty while a round trip is in flight. Declared here so an implementation that skips ``__init__``
-    # still carries it.
-    served_timing: Mapping[str, float] = MappingProxyType({})
-    # This client's own halves of the last round trip, under ``SEND_MS`` and ``RECV_MS``.
-    wire_timing: Mapping[str, float] = MappingProxyType({})
 
     def __init__(
         self,
@@ -59,8 +98,11 @@ class InferenceSession:
         *,
         ready_by: float = math.inf,
         reopen: Callable[[], 'InferenceSession'] | None = None,
+        dial: Dial | None = None,
     ):
         self._conn = conn
+        self._dial = dial
+        self._sent_on_conn = False
         self._infer_timeout = infer_timeout
         self._reopen = reopen
         ready = self._handshake(ready_by)
@@ -70,18 +112,55 @@ class InferenceSession:
             'policy protocol',
         )
         self._metadata = ready[protocol.META]
+        self._max_in_flight = check_positive_int(ready.get(protocol.MAX_IN_FLIGHT, 1), protocol.MAX_IN_FLIGHT)
         self._session_id = None if self._protocol is protocol.ProtocolVersion.V1 else ready[protocol.SESSION_ID]
+        self._usage: dict[str, Any] | None = None
         self._closed = False
+        self._closing = False
         self._answered = False
+        self._startup = Lock()
+        self._send_lock = Lock()
+        self._responses = Condition()
+        self._pending: deque[object] = deque()
+        self._timings = local()
+        self.served_timing = self.wire_timing = {}
+        self.sent_alone = None
 
-    def _handshake(self, ready_by: float, timeout_per_message: float = 30.0) -> dict[str, Any]:
+    @property
+    def sent_alone(self) -> bool | None:
+        """Whether this thread's latest call went with no earlier call in flight; ``None`` before it sends."""
+        return self._timings.alone
+
+    @sent_alone.setter
+    def sent_alone(self, value: bool | None) -> None:
+        self._timings.alone = value
+
+    @property
+    def served_timing(self) -> Mapping[str, float]:
+        """Server timings of this thread's latest call."""
+        return self._timings.served
+
+    @served_timing.setter
+    def served_timing(self, value: Mapping[str, float]) -> None:
+        self._timings.served = value
+
+    @property
+    def wire_timing(self) -> Mapping[str, float]:
+        """Send, response-wait and one-way timings of this thread's latest call."""
+        return self._timings.wire
+
+    @wire_timing.setter
+    def wire_timing(self, value: Mapping[str, float]) -> None:
+        self._timings.wire = value
+
+    def _handshake(self, ready_by: float, timeout_per_message: float = STATUS_UPDATE_TIMEOUT_S) -> dict[str, Any]:
         """Receive status updates until server is ready.
 
-        The server must send an update at least every ``timeout_per_message`` seconds. No wait for a further
-        update begins past ``ready_by``, so a server that reports loading for ever is left there.
+        The server must send an update at least every ``timeout_per_message`` seconds. No wait for an update
+        lasts past ``ready_by``, so a server that reports loading for ever, or says nothing, is left there.
         """
-        wait = timeout_per_message
         while True:
+            wait = min(timeout_per_message, time_left(ready_by))
             try:
                 raw = self._conn.recv(timeout=wait)
                 response = serialization.deserialise(raw)
@@ -106,10 +185,8 @@ class InferenceSession:
 
             message = response.get(legacy_protocol.MESSAGE, status)
             logger.info(f'Server status: [{status}] {message}')
-            left = ready_by - time.monotonic()
-            if left <= 0:
+            if time_left(ready_by) <= 0:
                 raise TimeoutError('Server was not ready in the time left to connect')
-            wait = min(timeout_per_message, left)
 
     @property
     def protocol_version(self) -> protocol.ProtocolVersion:
@@ -123,13 +200,35 @@ class InferenceSession:
     def metadata(self) -> dict[str, Any]:
         return self._metadata
 
+    @property
+    def usage(self) -> dict[str, Any] | None:
+        """The server's running totals from the latest answer that carries them; ``None`` before one does."""
+        return self._usage
+
+    @property
+    def max_in_flight(self) -> int:
+        """Server-declared client capacity, including completed answers not yet read."""
+        return self._max_in_flight
+
     def infer(self, obs: dict[str, Any]) -> Any:
         """Send an observation and receive native v3 data, or typed robot commands for legacy versions.
 
         ``obs`` must be wire-serializable: plain-data containers and scalars, plus numeric numpy
         arrays/scalars, and no arbitrary Python objects. The result is whatever the server's session
         returned — canonically a list of action dicts, but a bare dict or ``None`` too.
+
+        Concurrent calls consume replies in actual send order, independent of observation timestamps.
+        The first answer establishes the session before further sends, so a startup reconnect cannot
+        lose queued observations.
         """
+        self.served_timing = self.wire_timing = {}
+        self.sent_alone = None
+        with self._startup:
+            if not self._answered:
+                return self._first_call(obs)
+        return self._round_trip(obs)
+
+    def _first_call(self, obs: dict[str, Any]) -> Any:
         if self._closed:
             raise wire.PeerDisconnected('The inference session is closed')
         try:
@@ -159,12 +258,20 @@ class InferenceSession:
     def _adopt(self, reopened: 'InferenceSession') -> None:
         """Carry on over ``reopened``'s connection, which must serve what this session opened on."""
         # The caller built its rig-side stack from this session's handshake, and the episode records that handshake.
-        if reopened.protocol_version is not self._protocol or not self._wire_values_equal(
-            reopened.metadata, self._metadata
+        if (
+            reopened.protocol_version is not self._protocol
+            or reopened.max_in_flight != self._max_in_flight
+            or not self._wire_values_equal(reopened.metadata, self._metadata)
         ):
             reopened.close()
-            raise wire.PeerDisconnected('The server this session reconnected to declares other metadata')
-        self._conn, self._session_id, self._closed = reopened._conn, reopened.session_id, False
+            raise wire.PeerDisconnected('The server this session reconnected to declares other session settings')
+        with self._send_lock:
+            if not self._closing:
+                self._conn, self._session_id, self._closed = reopened._conn, reopened.session_id, False
+                self._dial, self._sent_on_conn = reopened._dial, False
+                return
+        reopened.close()
+        raise RuntimeError('The inference session is closing')
 
     def _round_trip(self, obs: dict[str, Any]) -> Any:
         self.served_timing = self.wire_timing = {}
@@ -177,22 +284,49 @@ class InferenceSession:
             serialization.serialise(request) if self._protocol is protocol.ProtocolVersion.V3 else serialise(request)
         )
         logger.debug('Size of serialised obs: %1.f KiB', len(serialised) / 1024)
-        # The pair reads as the uplink and then the wait the server's own time sits inside: each span
-        # holds the socket alone. A send outlasting its own bytes is an uplink too slow for the payload.
-        wire_bytes = {telemetry_keys.ATTR_WIRE_BYTES: len(serialised)}
+        send_attrs: dict[str, Any] = {telemetry_keys.ATTR_WIRE_BYTES: len(serialised)}
         send_started = time.time_ns()
+        # The send counts toward the answer's timeout: a peer that stops reading stalls the write, not the read.
+        deadline = time.monotonic() + self._infer_timeout
+        token = object()
         try:
             try:
-                self._conn.send(serialised)
+                with self._send_lock:
+                    if self._closed:
+                        raise wire.PeerDisconnected('The inference session is closed')
+                    if self._closing:
+                        raise RuntimeError('The inference session is closing')
+                    with self._responses:
+                        self._pending.append(token)
+                        sent_alone = len(self._pending) == 1
+                    self.sent_alone = sent_alone
+                    send_attrs.update(self._connection_attrs())
+                    self._conn.send(serialised, timeout=time_left(deadline))
             finally:
                 # A send that raises gets timed too, so the span is recorded on the way out.
                 sent = time.time_ns()
-                telemetry.record_span(telemetry_keys.SPAN_WIRE_SEND, send_started, sent, **wire_bytes)
+                telemetry.record_span(telemetry_keys.SPAN_WIRE_SEND, send_started, sent, **send_attrs)
             try:
-                received = self._conn.recv(timeout=self._infer_timeout)
+                with self._responses:
+                    ready = self._responses.wait_for(
+                        lambda: self._closed or self._pending[0] is token, timeout=time_left(deadline)
+                    )
+                    if self._closed:
+                        raise wire.PeerDisconnected('The inference session is closed')
+                    if not ready:
+                        raise TimeoutError()
+                received = self._conn.recv(timeout=time_left(deadline))
             finally:
                 answered = time.time_ns()
                 telemetry.record_span(telemetry_keys.SPAN_WIRE_RECV, sent, answered)
+            wire_timing = {SEND_MS: (sent - send_started) / 1e6, RECV_MS: (answered - sent) / 1e6}
+            self.wire_timing = wire_timing
+            result = self._decode_answer(received)
+            served = self.served_timing
+            if sent_alone and protocol.TIMING_RECEIVED_NS in served and protocol.TIMING_SENT_NS in served:
+                wire_timing[UPLINK_MS] = (served[protocol.TIMING_RECEIVED_NS] - send_started) / 1e6
+                wire_timing[DOWNLINK_MS] = (answered - served[protocol.TIMING_SENT_NS]) / 1e6
+            return result
         except TimeoutError:
             # The observation is in flight but unanswered; the server's late response would sit in the socket and
             # the next ``recv`` would pair it with a future observation. Close so the desynced session can't be
@@ -206,8 +340,25 @@ class InferenceSession:
             self._closed = True
             self._conn.close()
             raise
+        finally:
+            with self._responses:
+                if token in self._pending:
+                    self._pending.remove(token)
+                self._responses.notify_all()
+
+    def _connection_attrs(self) -> dict[str, Any]:
+        """The connection's attributes of the send about to go out on it. Call it under the send lock."""
+        if self._sent_on_conn:
+            return {telemetry_keys.ATTR_WIRE_NEW_CONNECTION: False}
+        self._sent_on_conn = True
+        attrs: dict[str, Any] = {telemetry_keys.ATTR_WIRE_NEW_CONNECTION: True}
+        if self._dial is not None:
+            attrs[telemetry_keys.ATTR_WIRE_ENDPOINT] = self._dial.endpoint
+            attrs[telemetry_keys.ATTR_WIRE_CONNECT_MS] = self._dial.connect_ms
+        return attrs
+
+    def _decode_answer(self, received: bytes) -> Any:
         self._answered = True
-        self.wire_timing = {SEND_MS: (sent - send_started) / 1e6, RECV_MS: (answered - sent) / 1e6}
         response = (
             serialization.deserialise(received)
             if self._protocol is protocol.ProtocolVersion.V3
@@ -222,23 +373,33 @@ class InferenceSession:
                 self._conn.close()
             raise RuntimeError(f'Server error: {response[protocol.ERROR]}')
 
+        if (usage := response.get(legacy_protocol.USAGE)) is not None:
+            self._usage = usage
         result = response[protocol.RESULT]
         return result if self._protocol is protocol.ProtocolVersion.V3 else typed_commands(result)
 
     def close(self) -> None:
         """End the server session and wait for its cleanup before closing the connection."""
+        with self._send_lock:
+            self._closing = True
+        with self._responses:
+            drained = self._responses.wait_for(lambda: not self._pending or self._closed, timeout=self._infer_timeout)
+            if not drained:
+                self._closed = True
+                self._responses.notify_all()
+                self._conn.close()
+                raise TimeoutError('Pending inference calls did not finish before session close')
         if self._closed:
             return
-        self._closed = True
-        if self._protocol is protocol.ProtocolVersion.V1:
-            logger.info('InferenceSession.close: %s', self._conn.close())
-            return
-        message = {protocol.SESSION_ID: self._session_id, protocol.END_SESSION: True}
         try:
+            if self._protocol is protocol.ProtocolVersion.V1:
+                return
+            message = {protocol.SESSION_ID: self._session_id, protocol.END_SESSION: True}
+            deadline = time.monotonic() + self._infer_timeout
             # The server can acknowledge and close before the transport confirms the final write.
             with suppress(wire.PeerDisconnected):
-                self._conn.send(serialization.serialise(message))
-            raw = self._conn.recv(timeout=self._infer_timeout)
+                self._conn.send(serialization.serialise(message), timeout=time_left(deadline))
+            raw = self._conn.recv(timeout=time_left(deadline))
             response = (
                 serialization.deserialise(raw) if self._protocol is protocol.ProtocolVersion.V3 else deserialise(raw)
             )
@@ -247,6 +408,7 @@ class InferenceSession:
             if response != message:
                 raise RuntimeError(f'Unexpected end-session response: {response}')
         finally:
+            self._closed = True
             logger.info('InferenceSession.close: %s', self._conn.close())
 
 
@@ -259,22 +421,40 @@ class ConnectRetries:
     """The retry policy over one run of refused connect attempts.
 
     ``COLD`` and ``SILENT`` retry to the deadline. A ``FORBIDDEN`` refusal means a cold backend or a refused
-    credential, and gets ``MAX_FORBIDDEN_ATTEMPTS`` attempts.
+    credential, and gets ``MAX_FORBIDDEN_ATTEMPTS`` attempts. An ``UNRESOLVED`` host name retries for
+    ``unresolved_host_deadline`` seconds from the first of an unbroken run of them, and an attempt at that limit is
+    its last.
     """
 
     MAX_FORBIDDEN_ATTEMPTS = 3
 
-    def __init__(self) -> None:
+    def __init__(self, unresolved_host_deadline: float = DEFAULT_UNRESOLVED_HOST_DEADLINE) -> None:
         self._forbidden_attempts = 0
+        self._unresolved_host_deadline = unresolved_host_deadline
+        # The ``time.monotonic()`` instant the current run of ``UNRESOLVED`` refusals surfaces at.
+        self._unresolved_until: float | None = None
 
     def take(self, refusal: wire.Refusal) -> ConnectOutcome:
         """Spend a refused connect against the budget."""
+        if refusal is not wire.Refusal.UNRESOLVED:
+            self._unresolved_until = None
         if refusal is wire.Refusal.FORBIDDEN:
             self._forbidden_attempts += 1
             again = self._forbidden_attempts < self.MAX_FORBIDDEN_ATTEMPTS
+        elif refusal is wire.Refusal.UNRESOLVED:
+            if self._unresolved_until is None:
+                self._unresolved_until = time.monotonic() + self._unresolved_host_deadline
+            again = time_left(self._unresolved_until) > 0
         else:
             again = refusal in (wire.Refusal.COLD, wire.Refusal.SILENT)
         return ConnectOutcome.RETRY if again else ConnectOutcome.SURFACE
+
+    def longest_pause(self) -> float:
+        """The longest pause before the next attempt that lets it begin by the limit of a refusal run."""
+        return math.inf if self._unresolved_until is None else time_left(self._unresolved_until)
+
+
+T = TypeVar('T')
 
 
 class InferenceClient:
@@ -282,9 +462,14 @@ class InferenceClient:
 
     ``headers`` carry the credentials; the address carries none. ``open_timeout`` bounds one transport
     handshake, whichever the wire makes — a TCP or TLS one, or a connect to a Unix socket —
-    ``connect_deadline`` the retries until a cold backend answers, ``infer_timeout`` one inference
-    round trip, and ``reconnect_deadline`` the rebuild of a connection that drops before its first answer.
-    No attempt begins past a deadline, and no handshake waits for a further status update past it.
+    ``connect_deadline`` one session opening with its retries while a backend is cold, ``unresolved_host_deadline``
+    the retries inside it while the resolver has no answer for the host name, ``infer_timeout`` one inference round
+    trip, and ``reconnect_deadline`` the rebuild of a connection that drops before its first answer. No dial, status
+    wait or pause lasts past a deadline.
+
+    An edge that holds a dial while it starts a backend wants an ``open_timeout`` and a ``connect_deadline`` as
+    long as the cold start: one dial then waits through it. A shorter one makes the client re-dial, and such an
+    edge can start a backend for each dial the client gave up on.
     """
 
     def __init__(
@@ -295,6 +480,7 @@ class InferenceClient:
         headers: dict[str, str] | None = None,
         open_timeout: float = DEFAULT_OPEN_TIMEOUT,
         connect_deadline: float = DEFAULT_CONNECT_DEADLINE,
+        unresolved_host_deadline: float = DEFAULT_UNRESOLVED_HOST_DEADLINE,
         infer_timeout: float = DEFAULT_INFER_TIMEOUT,
         reconnect_deadline: float = DEFAULT_RECONNECT_DEADLINE,
     ):
@@ -309,38 +495,101 @@ class InferenceClient:
         self.headers = dict(headers) if headers else None
         self.open_timeout = open_timeout
         self.connect_deadline = connect_deadline
+        self.unresolved_host_deadline = unresolved_host_deadline
         self.infer_timeout = infer_timeout
         self.reconnect_deadline = reconnect_deadline
 
-    def _open_session(self, ready_by: float, reopen: Callable[[], InferenceSession] | None) -> InferenceSession:
-        """One attempt at a session, whose handshake waits for no status update past the ``time.monotonic()``
-        instant ``ready_by``. The connection closes when the handshake does not finish.
+    def _open_session(
+        self, ready_by: float, reopen: Callable[[], InferenceSession] | None, open_timeout: float
+    ) -> InferenceSession:
+        """One attempt at a session, whose dial waits ``open_timeout`` at most and whose handshake waits for no
+        status update past the ``time.monotonic()`` instant ``ready_by``. The connection closes when the handshake
+        does not finish.
 
         A refusal sent as a protocol frame (a rejected session param) raises past every
         transport handler, and a connection may hold a reader thread until it is closed.
         """
-        conn = self._wire.dial(self._address, self.headers, self.open_timeout)
+        dial_started = time.monotonic()
+        conn = self._wire.dial(self._address, self.headers, open_timeout)
+        dial = Dial(self.session_url, (time.monotonic() - dial_started) * 1000.0)
         try:
-            return InferenceSession(conn, infer_timeout=self.infer_timeout, ready_by=ready_by, reopen=reopen)
+            return InferenceSession(conn, infer_timeout=self.infer_timeout, ready_by=ready_by, reopen=reopen, dial=dial)
         except BaseException:
-            conn.close()
+            conn.close(timeout=time_left(ready_by))
             raise
 
-    def new_session(self) -> InferenceSession:
+    def new_session(self, cancelled: Callable[[], bool] | None = None) -> InferenceSession:
         """Creates a new inference session on the server's model.
 
-        Raises ``wire.ConnectRefused`` when the wire refuses the session and no retry clears it.
+        Raises ``wire.ConnectRefused`` when the wire refuses the session and no retry clears it. ``cancelled`` lets
+        another thread or process end the opening: it is asked before each attempt and every ``CANCEL_POLL_S`` of
+        each pause, and once it answers True no attempt begins and ``SessionOpeningCancelled`` is raised. An attempt
+        in flight finishes first, and its dial waits ``open_timeout`` at most.
         """
-        return self._connect(self.connect_deadline, reopen=lambda: self._connect(self.reconnect_deadline, reopen=None))
+        return self._connect(
+            self.connect_deadline,
+            reopen=lambda: self._connect(self.reconnect_deadline, reopen=None),
+            cancelled=cancelled,
+        )
 
-    def _connect(self, deadline_sec: float, reopen: Callable[[], InferenceSession] | None) -> InferenceSession:
-        """A session on the server, retrying a cold backend for ``deadline_sec`` of wall clock."""
-        deadline = time.monotonic() + deadline_sec
-        backoff = 1.0
-        retries = ConnectRetries()
-        while True:
+    def wait_for_server(self) -> None:
+        """Return once a server answers on the address, without opening a session.
+
+        Retries a cold server as ``new_session`` does, until the connect deadline. Raises ``wire.ConnectRefused``
+        when the wire refuses the server and no retry clears it. On a wire that carries no probe, a keepalive that
+        returns is the answer.
+        """
+
+        def probe(open_timeout: float) -> None:
             try:
-                return self._open_session(deadline, reopen)
+                refusal = self._wire.probe(self._address, self.headers, open_timeout)
+            except wire.ProbeUnsupported:
+                self._wire.keepalive(self._address, self.headers, open_timeout)
+                return
+            if refusal is not None:
+                raise wire.ConnectRefused(refusal, f'{self.session_url} refused the probe: {refusal.value}')
+
+        self._retry(time.monotonic() + self.connect_deadline, probe)
+
+    def _connect(
+        self,
+        deadline_sec: float,
+        reopen: Callable[[], InferenceSession] | None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> InferenceSession:
+        """A session on the server, retrying a cold backend, by ``deadline_sec`` of wall clock from now."""
+        deadline = time.monotonic() + deadline_sec
+        return self._retry(deadline, lambda open_timeout: self._open_session(deadline, reopen, open_timeout), cancelled)
+
+    @staticmethod
+    def _pause(seconds: float, cancelled: Callable[[], bool] | None) -> None:
+        """Sleep ``seconds``, or less once ``cancelled`` answers True. It is asked every ``CANCEL_POLL_S``."""
+        if cancelled is None:
+            time.sleep(seconds)
+            return
+        until = time.monotonic() + seconds
+        while (left := time_left(until)) > 0 and not cancelled():
+            time.sleep(min(CANCEL_POLL_S, left))
+
+    def _retry(self, deadline: float, attempt: Callable[[float], T], cancelled: Callable[[], bool] | None = None) -> T:
+        """``attempt``, retried while the server is cold, until the ``time.monotonic()`` instant ``deadline``.
+
+        ``attempt`` takes the seconds its dial may wait: ``open_timeout`` or the time left, whichever is shorter.
+        ``cancelled`` ends the retries as ``new_session`` says.
+        """
+        pauses = wire.retry_pauses()
+        retries = ConnectRetries(self.unresolved_host_deadline)
+        not_ready: Exception | None = None
+        while True:
+            if cancelled is not None and cancelled():
+                raise SessionOpeningCancelled(
+                    f'The caller cancelled the session opening: {self._naming_the_url(not_ready)}'
+                ) from not_ready
+            if not_ready is not None and time_left(deadline) <= 0:
+                raise TimeoutError(self._naming_the_url(not_ready)) from not_ready
+            open_timeout = min(self.open_timeout, time_left(deadline))
+            try:
+                return attempt(open_timeout)
             except wire.ConnectRefused as e:
                 refusal, not_ready = e.refusal, e
             # A status handshake the server did not finish: a backend that is not ready.
@@ -348,11 +597,16 @@ class InferenceClient:
                 refusal, not_ready = wire.Refusal.COLD, e
             if retries.take(refusal) is ConnectOutcome.SURFACE:
                 raise not_ready
-            logger.info('Server not ready (cold start?): %s; retrying in %.0fs', not_ready, backoff)
-            time.sleep(max(0.0, min(backoff, deadline - time.monotonic())))
-            backoff = min(backoff * 2, 30.0)
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f'{not_ready} (connecting to {self.session_url})') from not_ready
+            pause = next(pauses)
+            logger.info('Server not ready (cold start?): %s; retrying in %.0fs', not_ready, pause)
+            self._pause(min(pause, retries.longest_pause(), time_left(deadline)), cancelled)
+
+    def _naming_the_url(self, failure: Exception | None) -> str:
+        """What ``failure`` says, with the session URL where it does not name the URL itself."""
+        if failure is None:
+            return f'no attempt began (connecting to {self.session_url})'
+        said = str(failure)
+        return said if self.session_url in said else f'{said} (connecting to {self.session_url})'
 
     def keepalive(self) -> int | None:
         """Reset the server's idle timer, outside any session. Returns the seconds the server stays alive after

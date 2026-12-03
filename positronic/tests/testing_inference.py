@@ -1,5 +1,7 @@
 """Shared devices and browser-world setup for attended inference tests."""
 
+import os
+import random
 import socket
 from collections.abc import Callable, Iterator
 from functools import partial
@@ -65,13 +67,30 @@ def make_embodiment(simulated: bool = False, move_s: float = 0.0, arm_failures: 
 
 def make_trial(instruction: str = 'stub') -> Callable[[], Task]:
     prepare_args = {eval_keys.ARM: 'start-pose', eval_keys.GRIPPER: 0.0}
-    return partial(Task, instruction_source=instruction, timeout_sec=None, prepare_args=prepare_args)
+    return partial(Task, instruction=instruction, timeout_sec=None, prepare_args=prepare_args)
+
+
+# Below the range Linux and macOS hand out for port 0, so that a server that binds port 0 in another test cannot take
+# the port between this probe and the console's own bind. Each xdist worker draws from its own block of ports.
+_FIRST_PORT = 20000
+_PORTS_PER_WORKER = 400
+_WORKER_BLOCKS = 30
+# pytest-xdist names each worker process in this variable, as `gw<N>`.
+_XDIST_WORKER_ENV = 'PYTEST_XDIST_WORKER'
+_XDIST_WORKER_PREFIX = 'gw'
 
 
 def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(('127.0.0.1', 0))
-        return probe.getsockname()[1]
+    worker = os.environ.get(_XDIST_WORKER_ENV, '').removeprefix(_XDIST_WORKER_PREFIX)
+    first = _FIRST_PORT + (int(worker) % _WORKER_BLOCKS if worker.isdigit() else 0) * _PORTS_PER_WORKER
+    for port in random.sample(range(first, first + _PORTS_PER_WORKER), _PORTS_PER_WORKER):
+        with socket.socket() as probe:
+            try:
+                probe.bind(('127.0.0.1', port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError(f'no free port in {first}-{first + _PORTS_PER_WORKER - 1}')
 
 
 def read_status(base: str) -> Status | None:
@@ -117,6 +136,7 @@ def run_attended(
     operator = PageOperator(partial(script, f'http://127.0.0.1:{port}'))
     with pimm.World() as world:
         wire.wire_embodiment(world, harness, embodiment, done=console.done)
+        world.connect(console.instruction, harness.instruction)
         world.connect(console.perform_task, harness.perform_task)
         world.run([operator, harness, *embodiment.control_systems], [console])
 

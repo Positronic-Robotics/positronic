@@ -23,6 +23,8 @@ class Outcome(StrEnum):
     # The policy ended the episode. The console gives no verdict for it.
     # TODO: Ask the operator for the verdict after a policy end, and write it into the episode's edit log.
     POLICY_ENDED = 'policy_ended'
+    # A person ended the episode with no verdict, as with a press of the e-stop.
+    NO_VERDICT = 'no_verdict'
     ERROR = 'error'
 
 
@@ -31,15 +33,17 @@ Verdict = Literal[Outcome.PASS, Outcome.FAIL]
 
 def terminal_payload(verdict: Verdict) -> dict[str, Any]:
     """The ``done`` payload that ends an episode with ``verdict``. The harness records it in the episode's statics."""
-    return {eval_keys.ENDED_BY: eval_keys.ENDED_BY_OPERATOR, eval_keys.SUCCESS: verdict is Outcome.PASS}
+    return {eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.SUCCESS: verdict is Outcome.PASS}
 
 
 def outcome_of(result: dict[str, Any]) -> Outcome:
     """The outcome that the harness's answer to an episode carries."""
     if not result[eval_keys.TERMINATED]:
         return Outcome.TIMEOUT
-    if result.get(eval_keys.ENDED_BY) == eval_keys.ENDED_BY_POLICY:
+    if result.get(eval_keys.ENDED_BY) == eval_keys.EndedBy.POLICY:
         return Outcome.POLICY_ENDED
+    if eval_keys.SUCCESS not in result:
+        return Outcome.NO_VERDICT
     return Outcome.PASS if result[eval_keys.SUCCESS] else Outcome.FAIL
 
 
@@ -88,12 +92,11 @@ class Station:
     """The console's record of one run. Each method takes a lock, so the web server and the control loop share it.
 
     ``next_task`` makes a trial before it is needed, so the page shows the instruction that the next Start sends.
-    A trial must carry that instruction as a string: one known only after the trial's reset has nothing to show.
     """
 
     def __init__(self, next_task: Callable[[], Task]):
         self._next_task = next_task
-        self._trial = self._draw()
+        self._trial = next_task()
         self._override: str | None = None
         self._override_since: int | None = None
         self._episodes: list[Episode] = []
@@ -103,12 +106,6 @@ class Station:
         self._generation = time.time_ns() // 1000
         self._lock = threading.Lock()
 
-    def _draw(self) -> Task:
-        trial = self._next_task()
-        if not isinstance(trial.instruction_source, str):
-            raise TypeError('the station console shows the instruction before Start, so it must be a string')
-        return trial
-
     def _is_open(self) -> bool:
         return bool(self._episodes) and self._episodes[-1].outcome is None
 
@@ -117,7 +114,7 @@ class Station:
         instruction removes the override."""
         with self._lock:
             if self._is_open():
-                raise Refused('the instruction is locked while an episode runs')
+                raise Refused('the persistent override is locked while an episode runs')
             override = None if text == self._trial.instruction else text
             if override != self._override:
                 self._override, self._override_since = override, None
@@ -130,11 +127,11 @@ class Station:
                 raise Refused('the run has ended')
             if self._is_open():
                 raise Refused('an episode is already running')
-            trial, self._trial = self._trial, self._draw()
+            trial, self._trial = self._trial, self._next_task()
             number = len(self._episodes) + 1
             override = self._override
             if override is not None:
-                trial = replace(trial, instruction_source=override)
+                trial = replace(trial, instruction=override)
                 if self._override_since is None:
                     self._override_since = number
             overridden = override is not None
@@ -143,6 +140,18 @@ class Station:
             self._generation += 1
             meta = {**trial.meta, eval_keys.TRIAL_INDEX: number - 1, eval_keys.INSTRUCTION_OVERRIDDEN: overridden}
             return replace(trial, meta=meta)
+
+    def update_instruction(self, generation: int, text: str) -> None:
+        """Apply an operator's edit to the running episode shown on their page."""
+        with self._lock:  # Check the displayed revision and update just the open episode together.
+            if self._phase() is not Phase.RUNNING or generation != self._generation:
+                raise Refused('the episode has ended or changed; refresh its instruction before updating')
+            episode = self._episodes[-1]
+            if text == episode.instruction:
+                return
+            episode.instruction = text
+            episode.overridden = True
+            self._generation += 1
 
     def end(self, verdict: Verdict) -> dict[str, Any]:
         """Mark the open episode as ending, and return the ``done`` payload that ends it with ``verdict``."""

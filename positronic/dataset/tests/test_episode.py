@@ -1,21 +1,30 @@
 import json
+import threading
 import uuid
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from eval_vocabulary.episode import LEGACY_TIME_COLUMN, TIMESTAMP_COLUMN_PREFIX
+from av.error import FFmpegError
+from eval_vocabulary.episode import LEGACY_FRAMES_TIME_COLUMN, LEGACY_TIME_COLUMN, TIMESTAMP_COLUMN_PREFIX
 
 from pimm.time import RECEIVED_WALL
 from positronic.dataset import Episode
 from positronic.dataset.episode import META_WRITER_VIDEO_ENCODER
 from positronic.dataset.local_dataset import UNFINISHED_MARKER, DiskEpisode, DiskEpisodeWriter, _cached_env_writer_info
-from positronic.dataset.tests.test_video import assert_frames_equal, create_frame
+from positronic.dataset.tests.test_video import FakeEncoder, assert_frames_equal, create_frame
+from positronic.dataset.tests.utils import hold_parquet_writes
 from positronic.dataset.time import Time
 from positronic.dataset.transforms.episode import Derive, FromValue, Get, Group, Identity
-from positronic.dataset.vector import RECORDED_TIME, SIGNAL_VERSION, SIGNAL_VERSION_KEY, VALUE_COLUMN
-from positronic.dataset.video import DEFAULT_VIDEO_ENCODER, LibavEncoder
+from positronic.dataset.vector import (
+    DEFAULT_CHUNK_SIZE,
+    RECORDED_TIME,
+    SIGNAL_VERSION,
+    SIGNAL_VERSION_KEY,
+    VALUE_COLUMN,
+)
+from positronic.dataset.video import DEFAULT_VIDEO_ENCODER, FrameSize, LibavEncoder
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.utils.tests.test_git import WHEEL_COMMIT, git_repo, install_as, vcs_wheel
 
@@ -58,6 +67,33 @@ def test_episode_bounds(tmp_path):
     ep = DiskEpisode(ep_dir)
     assert ep.bounds(RECORDED_TIME).start == 1500
     assert ep.bounds(RECORDED_TIME).finish == 2500
+
+
+def write_empty_scalar_file(ep_dir, name):
+    """A signal file with its columns and no rows, as a tool writes when it removes the last mark."""
+    table = pa.table({LEGACY_TIME_COLUMN: pa.array([], pa.int64()), VALUE_COLUMN: pa.array([], pa.string())})
+    pq.write_table(table, ep_dir / f'{name}.parquet')
+
+
+def test_a_signal_with_no_rows_does_not_bound_the_episode(tmp_path):
+    ep_dir = tmp_path / 'ep'
+    with DiskEpisodeWriter(ep_dir) as w:
+        w.append('a', 1, Time(**{RECORDED_TIME: 1000}))
+        w.append('a', 2, Time(**{RECORDED_TIME: 2000}))
+        write_empty_scalar_file(ep_dir, 'marks')
+
+    ep = DiskEpisode(ep_dir)
+    assert len(ep.signals['marks']) == 0
+    assert ep.bounds(RECORDED_TIME) == (1000, 2000)
+
+
+def test_an_episode_whose_only_signal_has_no_rows_has_no_bounds(tmp_path):
+    ep_dir = tmp_path / 'ep'
+    with DiskEpisodeWriter(ep_dir):
+        write_empty_scalar_file(ep_dir, 'marks')
+
+    with pytest.raises(ValueError, match='no signals'):
+        DiskEpisode(ep_dir).bounds(RECORDED_TIME)
 
 
 def test_episode_getitem_returns_signal(tmp_path):
@@ -178,6 +214,106 @@ def test_episode_writer_marks_unfinished_and_clears_on_close(tmp_path):
         w.set_static('id', 1)
 
     assert not (ep_dir / UNFINISHED_MARKER).exists()
+
+
+def test_an_episode_finishes_only_after_the_chunk_written_at_the_chunk_boundary(tmp_path, monkeypatch):
+    started, release = hold_parquet_writes(monkeypatch)
+    ep_dir = tmp_path / 'ep'
+    writer = DiskEpisodeWriter(ep_dir)
+    for i in range(DEFAULT_CHUNK_SIZE):
+        writer.append('q', np.array([i, -i], dtype=np.float32), Time(**{RECORDED_TIME: i + 1}))
+    assert started.wait(timeout=5)
+
+    closer = threading.Thread(target=writer.__exit__, args=(None, None, None))
+    closer.start()
+    closer.join(timeout=0.2)
+    assert closer.is_alive()
+    assert (ep_dir / UNFINISHED_MARKER).exists()
+    release.set()
+    closer.join(timeout=5)
+    assert not closer.is_alive()
+    assert not (ep_dir / UNFINISHED_MARKER).exists()
+    q = DiskEpisode(ep_dir)['q']
+    assert len(q) == DEFAULT_CHUNK_SIZE
+    np.testing.assert_array_equal(q[-1][0], [DEFAULT_CHUNK_SIZE - 1, 1 - DEFAULT_CHUNK_SIZE])
+
+
+@pytest.fixture
+def threads_before() -> set[threading.Thread]:
+    return set(threading.enumerate())
+
+
+def _disk_full(*args, **kwargs) -> None:
+    raise OSError('disk full')
+
+
+def _append_rows(writer: DiskEpisodeWriter, rows: int = DEFAULT_CHUNK_SIZE) -> None:
+    for i in range(rows):
+        writer.append('q', i, Time(**{RECORDED_TIME: i + 1}))
+
+
+def test_a_closed_episode_ends_its_chunk_thread(tmp_path, threads_before):
+    with DiskEpisodeWriter(tmp_path / 'ep') as writer:
+        _append_rows(writer)
+
+    assert set(threading.enumerate()) <= threads_before
+    assert len(DiskEpisode(tmp_path / 'ep')['q']) == DEFAULT_CHUNK_SIZE
+
+
+def test_an_aborted_episode_ends_its_chunk_thread(tmp_path, threads_before):
+    writer = DiskEpisodeWriter(tmp_path / 'ep')
+    _append_rows(writer)
+    writer.abort()
+
+    assert set(threading.enumerate()) <= threads_before
+    assert not (tmp_path / 'ep').exists()
+
+
+def test_an_episode_whose_abort_failed_ends_its_chunk_thread_and_can_be_aborted_again(
+    tmp_path, monkeypatch, threads_before
+):
+    writer = DiskEpisodeWriter(tmp_path / 'ep')
+    _append_rows(writer)
+    with monkeypatch.context() as patch:
+        patch.setattr(pq.ParquetWriter, 'close', _disk_full)
+        with pytest.raises(OSError, match='disk full'):
+            writer.abort()
+
+    assert set(threading.enumerate()) <= threads_before
+    writer.abort()
+    assert not (tmp_path / 'ep').exists()
+
+
+def test_an_episode_whose_close_failed_ends_its_chunk_thread_and_can_be_aborted(tmp_path, monkeypatch, threads_before):
+    monkeypatch.setattr(pq.ParquetWriter, 'write_table', _disk_full)
+    writer = DiskEpisodeWriter(tmp_path / 'ep')
+    _append_rows(writer)
+    with pytest.raises(OSError, match='disk full'):
+        writer.__exit__(None, None, None)
+
+    assert set(threading.enumerate()) <= threads_before
+    writer.abort()
+    assert not (tmp_path / 'ep').exists()
+
+
+def test_a_failed_chunk_write_raises_on_append_and_the_episode_is_removed(tmp_path, monkeypatch, threads_before):
+    monkeypatch.setattr(pq.ParquetWriter, 'write_table', _disk_full)
+    with pytest.raises(OSError, match='disk full'), DiskEpisodeWriter(tmp_path / 'ep') as writer:
+        _append_rows(writer, rows=2 * DEFAULT_CHUNK_SIZE)
+
+    assert set(threading.enumerate()) <= threads_before
+    assert not (tmp_path / 'ep').exists()
+
+
+def test_an_exception_in_the_caller_reaches_it_when_the_abort_fails(tmp_path, monkeypatch, threads_before):
+    with monkeypatch.context() as patch:
+        patch.setattr(pq.ParquetWriter, 'close', _disk_full)
+        with pytest.raises(ValueError, match='caller'), DiskEpisodeWriter(tmp_path / 'ep') as writer:
+            _append_rows(writer)
+            raise ValueError('caller')
+
+    assert set(threading.enumerate()) <= threads_before
+    assert (tmp_path / 'ep' / UNFINISHED_MARKER).exists()
 
 
 def test_episode_reader_rejects_unfinished(tmp_path):
@@ -355,6 +491,52 @@ class TestEpisodeVideoIntegration:
         assert snap['a'] == 2
         cam_frame = snap['cam']
         assert_frames_equal(cam_frame, create_frame(10), tolerance=25)
+
+    def test_an_encoder_opened_for_a_frame_size_takes_the_frames_of_that_size(self, tmp_path):
+        encoder = FakeEncoder()
+        sizes = {'cam': FrameSize(6, 8)}
+        with DiskEpisodeWriter(tmp_path / 'ep', video_encoder=encoder, video_frame_sizes=sizes) as w:
+            assert encoder.opened == [(8, 6, 100, 30)]
+            for i in range(3):
+                w.append('cam', create_frame(i, (6, 8, 3)), Time(**{RECORDED_TIME: 1000 * (i + 1)}))
+
+        assert encoder.opened == [(8, 6, 100, 30)]
+        assert encoder.sessions[0].writes == [(0, 0), (1, 1), (2, 2)]
+        assert encoder.sessions[0].ended == 'finish'
+        assert w.video_frame_sizes == sizes
+
+    @pytest.mark.parametrize('first', [create_frame(0, (4, 4, 3)), 7], ids=['another size', 'not a frame'])
+    def test_a_first_value_that_does_not_fit_the_open_encoder_closes_it(self, tmp_path, first):
+        encoder = FakeEncoder()
+        with DiskEpisodeWriter(tmp_path / 'ep', video_encoder=encoder, video_frame_sizes={'cam': FrameSize(6, 8)}) as w:
+            w.append('cam', first, Time(**{RECORDED_TIME: 1000}))
+
+        assert encoder.sessions[0].ended == 'abort'
+        if isinstance(first, np.ndarray):
+            assert encoder.opened == [(8, 6, 100, 30), (4, 4, 100, 30)]
+            assert w.video_frame_sizes == {'cam': FrameSize(4, 4)}
+        else:
+            assert DiskEpisode(w.path)['cam'][0] == (7, Time(**{RECORDED_TIME: 1000}))
+
+    @pytest.mark.parametrize('end', ['close', 'abort'])
+    def test_an_encoder_opened_for_a_signal_that_gets_no_frame_leaves_no_file(self, tmp_path, end):
+        encoder = FakeEncoder()
+        path = tmp_path / 'ep'
+        with DiskEpisodeWriter(path, video_encoder=encoder, video_frame_sizes={'cam': FrameSize(6, 8)}) as w:
+            w.append('a', 1, Time(**{RECORDED_TIME: 1000}))
+            if end == 'abort':
+                w.abort()
+
+        assert encoder.sessions[0].ended == 'abort'
+        if end == 'close':
+            assert set(DiskEpisode(path).signals) == {'a'}
+            assert not list(path.glob('cam.*'))
+
+    def test_an_encoder_that_fails_to_open_leaves_no_episode(self, tmp_path):
+        encoder = LibavEncoder(options=(('preset', 'no-such-preset'),))
+        with pytest.raises(FFmpegError):
+            DiskEpisodeWriter(tmp_path / 'ep', video_encoder=encoder, video_frame_sizes={'cam': FrameSize(64, 64)})
+        assert not (tmp_path / 'ep').exists()
 
 
 class TestCoreEpisodeTime:
@@ -575,7 +757,7 @@ class TestLazyMetaProperties:
         with DiskEpisodeWriter(ep_dir):
             # Write a frames parquet file directly (simulating video migration)
             timestamps = [2000, 3000, 8000]
-            table = pa.table({'ts_ns': timestamps})
+            table = pa.table({LEGACY_FRAMES_TIME_COLUMN: timestamps})
             pq.write_table(table, ep_dir / 'cam.frames.parquet')
             # Also need to create dummy video file for completeness
             (ep_dir / 'cam.mp4').write_bytes(b'dummy')

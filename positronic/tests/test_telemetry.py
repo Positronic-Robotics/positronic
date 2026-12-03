@@ -2,11 +2,13 @@ import contextvars
 import json
 import logging
 import os
+import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import psutil
 import pynvml
@@ -120,7 +122,7 @@ def test_scoped_spans_nest_without_an_episode_anchor(tmp_path):
 
 def test_timing_sink_without_exporter_reports_failures_and_restores_scope(monkeypatch):
     now = 0
-    monkeypatch.setattr(telemetry.time, 'time_ns', lambda: now)
+    monkeypatch.setattr(telemetry, 'time', SimpleNamespace(time_ns=lambda: now))
     timings = []
     with telemetry.timings_to(lambda *args: timings.append(args)):
         with pytest.raises(ValueError, match='failed'):
@@ -466,6 +468,157 @@ def test_stats_sample_skips_failing_device(tmp_path, monkeypatch):
     sampler._nvml.shutdown()
 
 
+def _refuse_nvml_utilisation(monkeypatch):
+    """NVML as a Jetson's: it opens the GPU and refuses every utilisation and memory query."""
+    _install_fake_nvml(monkeypatch)
+
+    def _refuse(handle):
+        raise pynvml.NVMLError(pynvml.NVML_ERROR_NOT_SUPPORTED)
+
+    monkeypatch.setattr(pynvml, 'nvmlDeviceGetUtilizationRates', _refuse)
+    monkeypatch.setattr(pynvml, 'nvmlDeviceGetMemoryInfo', _refuse)
+
+
+def test_a_jetson_gpu_sample_takes_its_load_from_sysfs_when_nvml_refuses(tmp_path, monkeypatch):
+    _refuse_nvml_utilisation(monkeypatch)
+    load = tmp_path / 'load'
+    load.write_text('204\n')
+    sampler = telemetry.StatsSampler(tmp_path / f'{HARNESS_PROCESS}{telemetry.STATS_SUFFIX}', tegra_gpu_load_path=load)
+    sample = sampler._sample()
+    sampler._nvml.shutdown()
+    assert sample[telemetry.STAT_GPU_COUNT] == 1
+    [gpu] = sample[telemetry.STAT_GPUS]
+    assert gpu[telemetry.GPU_UTIL_PCT] == pytest.approx(20.4)
+    assert gpu[telemetry.GPU_MEM_USED_B] is None
+
+
+def test_a_jetson_whose_nvml_sample_comes_back_empty_still_reads_one_sysfs_gpu(tmp_path, monkeypatch):
+    _install_fake_nvml(monkeypatch)
+    monkeypatch.setattr(pynvml, 'nvmlDeviceGetCount', lambda: 3)
+    load = tmp_path / 'load'
+    load.write_text('500\n')
+    sampler = telemetry.StatsSampler(tmp_path / f'{HARNESS_PROCESS}{telemetry.STATS_SUFFIX}', tegra_gpu_load_path=load)
+    sample = sampler._sample()
+    sampler._nvml.shutdown()
+    assert sample[telemetry.STAT_GPU_COUNT] == 1
+    assert [gpu[telemetry.GPU_UTIL_PCT] for gpu in sample[telemetry.STAT_GPUS]] == [pytest.approx(50.0)]
+
+
+def test_a_box_with_no_sysfs_gpu_load_reads_its_gpus_through_nvml(tmp_path, monkeypatch):
+    _install_fake_nvml(monkeypatch)
+    sampler = telemetry.StatsSampler(
+        tmp_path / f'{HARNESS_PROCESS}{telemetry.STATS_SUFFIX}', tegra_gpu_load_path=tmp_path / 'absent'
+    )
+    sample = sampler._sample()
+    sampler._nvml.shutdown()
+    assert [gpu[telemetry.GPU_UTIL_PCT] for gpu in sample[telemetry.STAT_GPUS]] == [_FakeUtil.gpu]
+
+
+def test_a_box_with_no_sysfs_gpu_load_keeps_an_empty_gpu_list(tmp_path, monkeypatch):
+    _refuse_nvml_utilisation(monkeypatch)
+    sampler = telemetry.StatsSampler(
+        tmp_path / f'{HARNESS_PROCESS}{telemetry.STATS_SUFFIX}', tegra_gpu_load_path=tmp_path / 'absent'
+    )
+    sample = sampler._sample()
+    sampler._nvml.shutdown()
+    assert sample[telemetry.STAT_GPUS] == []
+
+
+class _UnreadableProc:
+    """A child whose every read raises ``error``."""
+
+    pid = 4_000_001
+
+    def __init__(self, error: type[psutil.Error]):
+        self._error = error
+
+    def cpu_percent(self, interval=None):
+        raise self._error(self.pid)
+
+    def memory_info(self):
+        raise self._error(self.pid)
+
+
+def test_stats_sample_drops_a_child_that_exits_before_its_first_read(tmp_path, monkeypatch, caplog):
+    """A child can exit between the tree listing and its first CPU read. The sample keeps the rest of the tree."""
+    _install_fake_nvml(monkeypatch)
+    sampler = telemetry.StatsSampler(tmp_path / f'{HARNESS_PROCESS}{telemetry.STATS_SUFFIX}')
+    monkeypatch.setattr(sampler._self, 'children', lambda recursive=False: [_UnreadableProc(psutil.NoSuchProcess)])
+
+    with caplog.at_level(logging.ERROR, logger=telemetry.__name__):
+        sample = sampler._sample()
+
+    assert sample[telemetry.STAT_RSS_PROC_B] > 0
+    assert _UnreadableProc.pid not in sampler._proc_cache
+    assert not caplog.records
+    sampler._nvml.shutdown()
+
+
+def test_stats_sample_logs_a_child_it_may_not_read(tmp_path, monkeypatch, caplog):
+    """A child that refuses a read is left out of the sample, and the log names it."""
+    _install_fake_nvml(monkeypatch)
+    sampler = telemetry.StatsSampler(tmp_path / f'{HARNESS_PROCESS}{telemetry.STATS_SUFFIX}')
+    monkeypatch.setattr(sampler._self, 'children', lambda recursive=False: [_UnreadableProc(psutil.AccessDenied)])
+
+    with caplog.at_level(logging.ERROR, logger=telemetry.__name__):
+        sample = sampler._sample()
+
+    assert sample[telemetry.STAT_RSS_PROC_B] > 0
+    assert _UnreadableProc.pid not in sampler._proc_cache
+    assert str(_UnreadableProc.pid) in caplog.records[0].getMessage()
+    sampler._nvml.shutdown()
+
+
+@contextmanager
+def _sleeping_child():
+    # The child runs its code only after its start-up exec, so its OS name is final once it prints.
+    child = subprocess.Popen(
+        [sys.executable, '-c', 'import time; print(flush=True); time.sleep(60)'], stdout=subprocess.PIPE
+    )
+    try:
+        assert child.stdout is not None
+        child.stdout.readline()
+        yield child
+    finally:
+        child.kill()
+        child.wait()
+
+
+def _first_written_sample(path, process_names=None):
+    """Run a sampler until it writes one sample to ``path``, and return that sample as the reader parses it."""
+    deadline = time.monotonic() + 5.0
+    with telemetry.StatsSampler(path, hz=200.0, process_names=process_names):
+        while not path.exists() or not path.read_text():
+            assert time.monotonic() < deadline, 'the sampler wrote no sample within 5 s'
+            time.sleep(0.01)
+    return next(telemetry.read_stats(path))
+
+
+def test_stats_sample_lists_each_process_under_the_callers_name(tmp_path, monkeypatch):
+    _install_fake_nvml(monkeypatch)
+    with _sleeping_child() as child:
+        sample = _first_written_sample(
+            tmp_path / f'{HARNESS_PROCESS}{telemetry.STATS_SUFFIX}', process_names=lambda: {child.pid: 'Camera.run'}
+        )
+
+    procs = {proc[telemetry.PROC_PID]: proc for proc in sample[telemetry.STAT_PROCS]}
+    assert procs[child.pid][telemetry.PROC_NAME] == 'Camera.run'
+    assert procs[child.pid][telemetry.PROC_RSS_B] > 0
+    assert procs[os.getpid()][telemetry.PROC_NAME] == psutil.Process().name()
+    assert sample[telemetry.STAT_RSS_PROC_B] == sum(proc[telemetry.PROC_RSS_B] for proc in procs.values())
+    assert sample[telemetry.STAT_CPU_PROC_PCT] == sum(proc[telemetry.PROC_CPU_PCT] for proc in procs.values())
+
+
+def test_stats_sample_names_a_process_by_the_os_without_a_mapping(tmp_path, monkeypatch):
+    _install_fake_nvml(monkeypatch)
+    with _sleeping_child() as child:
+        os_name = psutil.Process(child.pid).name()
+        sample = _first_written_sample(tmp_path / f'{HARNESS_PROCESS}{telemetry.STATS_SUFFIX}')
+
+    procs = {proc[telemetry.PROC_PID]: proc for proc in sample[telemetry.STAT_PROCS]}
+    assert procs[child.pid][telemetry.PROC_NAME] == os_name
+
+
 def test_stats_sample_without_gpu(tmp_path, monkeypatch):
     def _raise():
         raise pynvml.NVMLError(pynvml.NVML_ERROR_DRIVER_NOT_LOADED)
@@ -569,6 +722,63 @@ def test_bind_from_env_records_under_the_process_it_names(tmp_path, monkeypatch)
     assert _run_id(path) == 'rollout-1'
 
 
+# Module scope: a World pickles a background loop into the child that runs it.
+def _one_span_then_idle(stop_reader, clock):
+    with telemetry.span('driver.tick'):
+        pass
+    telemetry.force_flush()
+    while not stop_reader.read().data:
+        yield pimm.Sleep(0.01)
+
+
+def test_a_background_process_writes_its_own_sidecar_under_the_run_id(tmp_path, monkeypatch):
+    """A World that binds each child from the environment gives a driver its own file, apart from the harness's."""
+    monkeypatch.setenv(ENV_TELEMETRY_DIR, str(tmp_path / telemetry.TELEMETRY_SUBDIR))
+    monkeypatch.setenv(ENV_RUN_ID, 'rollout-1')
+    path = tmp_path / telemetry.TELEMETRY_SUBDIR / f'_one_span_then_idle{telemetry.SPANS_SUFFIX}'
+    with pimm.World(process_scope=telemetry.bind_from_env) as world:
+        world.start_in_subprocess(_one_span_then_idle)
+        deadline = time.monotonic() + 30
+        while not path.exists() or not path.read_text():
+            assert time.monotonic() < deadline, 'the background process wrote no sidecar'
+            time.sleep(0.01)
+    assert _spans_by_name(path)['driver.tick'].process == '_one_span_then_idle'
+    assert _run_id(path) == 'rollout-1'
+    assert _env_sidecars(tmp_path) == [path]
+
+
+def test_one_run_id_gives_a_background_process_the_id_of_the_process_that_spawned_it(tmp_path, monkeypatch):
+    """With no run id set, a child binding from the environment would mint its own and join no run."""
+    monkeypatch.setenv(ENV_TELEMETRY_DIR, str(tmp_path / telemetry.TELEMETRY_SUBDIR))
+    monkeypatch.delenv(ENV_RUN_ID, raising=False)
+    path = tmp_path / telemetry.TELEMETRY_SUBDIR / f'_one_span_then_idle{telemetry.SPANS_SUFFIX}'
+    with telemetry.one_run_id(), pimm.World(process_scope=telemetry.bind_from_env) as world:
+        run_id = os.environ[ENV_RUN_ID]
+        world.start_in_subprocess(_one_span_then_idle)
+        deadline = time.monotonic() + 30
+        while not path.exists() or not path.read_text():
+            assert time.monotonic() < deadline, 'the background process wrote no sidecar'
+            time.sleep(0.01)
+    assert _run_id(path) == run_id
+    assert ENV_RUN_ID not in os.environ
+
+
+def test_one_run_id_keeps_a_run_id_set_before_it_and_restores_it(monkeypatch):
+    monkeypatch.setenv(ENV_RUN_ID, 'given')
+    with telemetry.one_run_id():
+        assert os.environ[ENV_RUN_ID] == 'given'
+        os.environ[ENV_RUN_ID] = 'changed in the block'
+    assert os.environ[ENV_RUN_ID] == 'given'
+
+
+def test_one_run_id_replaces_an_empty_run_id_and_restores_it(monkeypatch):
+    """bind_from_env reads an empty run id as absent, so one_run_id must hold a real id for it."""
+    monkeypatch.setenv(ENV_RUN_ID, '')
+    with telemetry.one_run_id():
+        assert os.environ[ENV_RUN_ID]
+    assert os.environ[ENV_RUN_ID] == ''
+
+
 def test_bind_from_env_records_nothing_when_the_sidecar_cannot_open(tmp_path, monkeypatch, caplog):
     """Every recording run binds from the environment, so a sidecar that refuses to open must cost its
     timings and not the run. The warning names the path, so the loss is in the log rather than silent."""
@@ -598,6 +808,8 @@ def test_bind_from_env_without_the_telemetry_extra_runs_on(tmp_path, monkeypatch
                 pass
 
     assert 'telemetry extra' in caplog.text
+    assert '--timing' not in caplog.text, 'the run did not ask for timing'
+    assert 'Traceback' not in caplog.text
     assert _env_sidecars(tmp_path) == []
 
 
@@ -615,3 +827,90 @@ def test_bind_from_env_defers_to_a_provider_already_bound(tmp_path, monkeypatch)
     assert set(_spans_by_name(path)) == {'client', 'after'}
     assert _run_id(path) == 'from-the-cli'
     assert not (tmp_path / 'ignored').exists()
+
+
+def _record_one_of_each(level):
+    """Open a call span holding a step span, and record a step span by its bounds, through each helper."""
+    with _anchored('episode'):
+        with telemetry.span('call'):
+            with telemetry.span('step', level):
+                pass
+        telemetry.record_span('recorded', time.time_ns(), time.time_ns(), level)
+        telemetry.traced('traced', level)(lambda: None)()
+        telemetry.start_span('started', level).end()
+
+
+@pytest.mark.parametrize(
+    ('bound', 'names'),
+    [
+        (telemetry.Level.CALL, ['call', 'episode']),
+        (telemetry.Level.STEP, ['call', 'episode', 'recorded', 'started', 'step', 'traced']),
+    ],
+)
+def test_a_bound_process_records_the_spans_up_to_its_level(tmp_path, bound, names):
+    with telemetry.bind(tmp_path, HARNESS_PROCESS, 'levels', level=bound):
+        _record_one_of_each(telemetry.Level.STEP)
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, HARNESS_PROCESS))
+    assert sorted(span.name for span in spans) == names
+
+
+def test_a_span_above_the_level_builds_no_attributes(tmp_path):
+    """An object that json cannot encode raises when a span encodes its attributes, so a quiet run proves that
+    nothing encoded them."""
+    unencodable = object()
+    with telemetry.bind(tmp_path, HARNESS_PROCESS, 'inert', level=telemetry.Level.CALL):
+        with telemetry.span('step', telemetry.Level.STEP, value=unencodable) as span:
+            telemetry.set_attrs(span, value=unencodable)
+        telemetry.record_span('step', 0, 1, telemetry.Level.STEP, value=unencodable)
+        telemetry.start_span('step', telemetry.Level.STEP, value=unencodable).end()
+        first = telemetry.span('step', telemetry.Level.STEP)
+        assert telemetry.span('other', telemetry.Level.STEP) is first
+        assert not telemetry.enabled(telemetry.Level.STEP)
+        assert telemetry.enabled(telemetry.Level.CALL)
+
+
+def test_a_call_span_inside_an_unrecorded_step_span_parents_to_the_anchor(tmp_path):
+    with telemetry.bind(tmp_path, HARNESS_PROCESS, 'parent', level=telemetry.Level.CALL):
+        with _anchored('episode'):
+            with telemetry.span('step', telemetry.Level.STEP):
+                with telemetry.span('call'):
+                    pass
+    spans = _spans_by_name(telemetry.spans_path(tmp_path, HARNESS_PROCESS))
+    assert spans['call'].parent_id == spans['episode'].span_id
+
+
+def test_a_timing_sink_outside_a_bind_gets_the_step_spans():
+    timings = []
+    with telemetry.timings_to(lambda *args: timings.append(args)):
+        with telemetry.span('step', telemetry.Level.STEP):
+            pass
+    assert [name for name, _, _ in timings] == ['step']
+
+
+def test_bind_records_every_span_unless_the_environment_names_a_level(tmp_path, monkeypatch):
+    monkeypatch.delenv(telemetry.ENV_TELEMETRY_LEVEL, raising=False)
+    with telemetry.bind(tmp_path / 'default', HARNESS_PROCESS, 'default'):
+        assert telemetry.enabled(telemetry.Level.STEP)
+    monkeypatch.setenv(telemetry.ENV_TELEMETRY_LEVEL, 'call')
+    with telemetry.bind(tmp_path / 'named', HARNESS_PROCESS, 'named'):
+        assert not telemetry.enabled(telemetry.Level.STEP)
+
+
+@pytest.mark.parametrize(('name', 'step_spans'), [(None, False), ('call', False), ('step', True)])
+def test_bind_from_env_records_the_step_spans_only_when_the_environment_asks(tmp_path, monkeypatch, name, step_spans):
+    monkeypatch.setenv(ENV_TELEMETRY_DIR, str(tmp_path))
+    if name is None:
+        monkeypatch.delenv(telemetry.ENV_TELEMETRY_LEVEL, raising=False)
+    else:
+        monkeypatch.setenv(telemetry.ENV_TELEMETRY_LEVEL, name)
+    with telemetry.bind_from_env(HARNESS_PROCESS):
+        assert telemetry.enabled(telemetry.Level.CALL)
+        assert telemetry.enabled(telemetry.Level.STEP) is step_spans
+    assert telemetry.enabled(telemetry.Level.STEP) is False
+
+
+def test_bind_from_env_refuses_a_level_name_that_is_not_valid(tmp_path, monkeypatch):
+    monkeypatch.setenv(ENV_TELEMETRY_DIR, str(tmp_path))
+    monkeypatch.setenv(telemetry.ENV_TELEMETRY_LEVEL, 'full')
+    with pytest.raises(ValueError, match='call, step'), telemetry.bind_from_env(HARNESS_PROCESS):
+        pass

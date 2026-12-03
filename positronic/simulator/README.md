@@ -4,17 +4,34 @@ positronic drives a simulator as an embodiment: the same signals, commands and r
 `env_server/adapter.py` maps between the two. Some of what the adapter needs is known only to the simulator;
 this file states those, and each is a claim to check against the running env.
 
+## What a new integration provides
+
+- **Privileged data.** Record every numeric ground-truth signal the simulator reports, through
+  `Eval.privileged`: its physics state and its task evaluator's metrics, partial progress included. A recorded
+  signal holds a scalar or a 1-D vector per step, so flatten a value with more dimensions.
+- **Seeded scenes.** The trial seed reaches the simulator's reset and draws the whole scene. The task, the
+  seed and the pinned simulator version then rebuild an episode, so the scene is not recorded apart.
+- **Independent episodes.** Each reset starts the robot from its initial pose. Some simulators carry the
+  robot's state into the next reset unless told not to.
+- **The simulator's own budget.** The trial timeout covers the simulator's own episode budget, so a trial is
+  not shorter than the simulator's evaluation assumes.
+- **Camera size.** Render each camera in the shape of the rig's camera, with at least 256 pixels on the short
+  side.
+- **Unreachable poses.** When the solver cannot reach a Cartesian command, log it and hold the arm, as the
+  rig's driver does. The episode goes on.
+- **Success.** The simulator's own evaluator decides success, and the adapter passes its verdict through.
+
 ## The end-effector frame
 
-positronic reports `robot_state.ee_pose` at the frame its model calls `default` (see
+positronic reports `robot_state.ee_pose` at the site its model calls `gripper` (see
 [the frame contract](../drivers/roboarm/README.md)). A simulator measures and drives at a frame of its own.
 `WireCommandAdapter` converts with one constant, `env_control_frame`, placing the env's frame relative to
-`default`.
+`gripper`.
 
 **State that constant against a body both models carry, and check it against the running env.** Use the
 flange: it is a mounting face, so the hardware dictates where it sits rather than whoever authored the model.
 
-    default -> env frame  =  (default -> flange, ours)  ∘  (flange -> env frame, the env's)
+    gripper -> env frame  =  (gripper -> flange, ours)  ∘  (flange -> env frame, the env's)
 
 Naming a gripper frame instead assumes both projects chose the same gripper geometry.
 
@@ -25,10 +42,12 @@ lower eval score.
 The env's own frame round-tripping (`robolab/validate.py:_check_eef_offset`, `libero/e2e.py`) is a separate
 claim, and holds whether or not the constant is right.
 
-| Integration | `env_control_frame` | Checked against `default` |
+| Integration | `env_control_frame` | Checked against the model |
 | --- | --- | --- |
-| RoboLab | `models.DROID_EE_FRAME` | `robolab/validate.py:_check_flange_to_eef`, against RoboLab's own scene |
-| LIBERO | identity — the grip site is taken to be `default` | `libero/validate.py:_check_flange_to_eef`, and it diverges: 38.1 mm and 90° ([#557](https://github.com/Positronic-Robotics/positronic/issues/557)) |
+| RoboLab, DROID | `models.ROBOLAB_EE_FRAME` | `robolab/validate.py:_check_flange_to_eef`, against RoboLab's own scene |
+| RoboLab, YAM | identity — the env measures at the `<side>_gripper` link, at the i2rt `gripper` site | `robolab/tests/test_yam_spec.py`, against the i2rt MJCF; `robolab/validate.py:_check_yam_eef_pose`, against the running env |
+| MolmoSpaces | identity — the env drives the 2F-85 grip point | |
+| LIBERO | `models.PANDA_HAND_FRAME` — the grip site is taken to be the panda's `end_effector` | `libero/validate.py:_check_flange_to_eef`, and it diverges: 38.1 mm and 90° ([#557](https://github.com/Positronic-Robotics/positronic/issues/557)) |
 
 TODO: have the env report the offset itself, so positronic stops restating it from a robot model that is not
 the env's.
@@ -39,3 +58,7 @@ The env server and its harness send raw frames, and neither end accepts permessa
 the harness's machine, where deflate saves no time and costs ~140 ms of CPU per step on two 720p frames. A sim on
 another machine needs an image codec, as the policy wire has (`compress_images` sends JPEG frames,
 `positronic/policy/remote.py`): deflate shrinks camera frames only to about half.
+
+Each task record that an env lists carries `instruction`. By default, the driver publishes that text at episode
+start. An eval can wire the simulator's instruction signal to the harness instead. That simulator sends the initial
+text as `goal` in its reset frame and sends a new `goal` whenever the instruction changes.

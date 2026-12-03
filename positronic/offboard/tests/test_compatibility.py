@@ -5,7 +5,7 @@ import logging
 import threading
 from concurrent.futures import Future
 from datetime import date
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
@@ -15,32 +15,90 @@ from positronic_wire import wire
 
 from positronic import keys
 from positronic.drivers.roboarm import RobotStatus
+from positronic.eval import InferenceCharge
 from positronic.offboard import protocol as legacy_protocol
 from positronic.offboard.client import InferenceClient, InferenceSession
 from positronic.offboard.server import PolicyServer
 from positronic.offboard.spec import PolicyDeployment
 from positronic.policy import PolicyEnd, spec
-from positronic.policy.base import Step
-from positronic.policy.codecs import RestrictImageSize
-from positronic.policy.compatibility import V1_SERVER_DEFAULT_ACTION_FPS, StampObservationTimes, from_v1_spec
-from positronic.policy.executor import Executor, WaitStatus, _UnchargedAnswer
+from positronic.policy.base import Answer, Step
+from positronic.policy.codecs import Codec, ResizeMode, TransformImages
+from positronic.policy.compatibility import (
+    V1_SERVER_DEFAULT_ACTION_FPS,
+    PauseOnUnavailable,
+    RTCScheduleV1,
+    StampObservationTimes,
+    from_v1_spec,
+)
+from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.keys import ACTION_FPS
-from positronic.policy.processors import ChunkedSchedule
+from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.remote import RemotePolicy
+from positronic.policy.sequential import Sequential
 from positronic.utils import flatten_dict
 from positronic.utils.versions import Deprecation, Version
+
+
+@pytest.mark.parametrize('status', [RobotStatus.ERROR, RobotStatus.BUSY])
+@pytest.mark.parametrize('channel', [keys.ROBOT_STATUS, 'robot_state.left.status', 'robot_state.right.status'])
+def test_unavailability_withholds_commands_and_resumes_on_recovery(controlled_runtime, status, channel):
+    runtime, now, _ = controlled_runtime
+    inner = Mock(send=Mock(side_effect=lambda obs: Step(obs, 100_000_000)))
+    run = runtime.start(spec.from_spec(PauseOnUnavailable().to_spec()), inner)
+    try:
+        obs = {keys.ROBOT_STATUS: RobotStatus.AVAILABLE, channel: status}
+        assert run.send(obs) == Step({}, now[0] + 1_000_000)
+        inner.send.assert_not_called()
+        obs[channel] = RobotStatus.AVAILABLE
+        assert run.send(obs) == Step(obs, 100_000_000)
+        assert run.send({'value': 1}) == Step({'value': 1}, 100_000_000)
+    finally:
+        run.close()
+
+
+def test_legacy_pause_returns_the_inner_run_result(controlled_runtime):
+    runtime, _, _ = controlled_runtime
+
+    def inner():
+        yield
+        return PolicyEnd.COMPLETE
+
+    inner_run = inner()
+    next(inner_run)
+    run = runtime.start(PauseOnUnavailable(), inner_run)
+    with pytest.raises(StopIteration) as end:
+        run.send({})
+    assert end.value.value is PolicyEnd.COMPLETE
+
+
+@pytest.mark.parametrize('sizes', [[224, 224], {'camera': [320, 180]}])
+def test_image_sizes_from_old_server_stacks_remain_descriptive_metadata(sizes):
+    values = {'image_sizes': sizes}
+    codec = spec.from_spec(component('metadata', version=1, values=values))
+    assert isinstance(codec, Codec)
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    observation = {'camera': frame}
+    assert codec.meta == values
+    assert codec.encode(observation) is observation
 
 
 @pytest.fixture
 def controlled_runtime(monkeypatch):
     now = [1_000_000_000]
     calls = []
-    runtime = Executor(lambda: now[0], simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
 
     def submit(function, obs):
         future = Future()
         calls.append((future, obs, function))
-        return _UnchargedAnswer(future)
+        return MagicMock(
+            spec=Answer,
+            done=future.done,
+            result=future.result,
+            cancel=future.cancel,
+            elapsed_sec=0.0,
+            execution_sec=0.0,
+        )
 
     monkeypatch.setattr(runtime, 'submit', submit)
     yield runtime, now, calls
@@ -123,18 +181,16 @@ def test_v1_server_without_action_fps_runs_at_the_default_rate_and_warns(caplog)
     assert 'Rebuild the server on current positronic' in caplog.text
 
 
-def test_v1_fault_pauses_and_keeps_the_pending_answer_and_history(controlled_runtime):
+def test_v1_stack_rejects_an_rtc_schedule():
+    rtc = RTCScheduleV1(fps=15, call_after_sec=0.8, latency_estimate=0.0).to_spec()
+    with pytest.raises(ValueError, match='over protocol v2'):
+        from_v1_spec({'seq': [{'name': 'stop_on_fault'}, rtc]}, {ACTION_FPS: 15.0}, spec.from_spec)
+
+
+def test_v1_fault_pauses_and_keeps_the_pending_answer(controlled_runtime):
     runtime, now, calls = controlled_runtime
     stack = from_v1_spec(
-        {
-            'seq': [
-                {'name': 'stop_on_fault'},
-                {'name': 'temporal_stack', 'args': {'keys': ['image'], 'offsets_sec': [-0.3, 0], 'pad_start': False}},
-                {'name': 'chunked_schedule'},
-            ]
-        },
-        {'action_fps': 10},
-        spec.from_spec,
+        {'seq': [{'name': 'stop_on_fault'}, {'name': 'chunked_schedule'}]}, {'action_fps': 10}, spec.from_spec
     )
     run = runtime.start(stack, MagicMock(return_value=[{'value': 'kept', 'timestamp': 0}, {'timestamp': 0.1}]))
     try:
@@ -150,7 +206,7 @@ def test_v1_fault_pauses_and_keeps_the_pending_answer_and_history(controlled_run
         now[0] += 100_000_000
         run.send({'image': np.array([4])})
         assert len(calls) == 2
-        np.testing.assert_array_equal(calls[1][1]['image'], [[1], [4]])
+        np.testing.assert_array_equal(calls[1][1]['image'], [4])
     finally:
         run.close()
 
@@ -158,7 +214,7 @@ def test_v1_fault_pauses_and_keeps_the_pending_answer_and_history(controlled_run
 def test_v1_ticks_that_send_nothing_encode_no_image(controlled_runtime, monkeypatch):
     runtime, now, calls = controlled_runtime
     encoded = []
-    monkeypatch.setattr(RestrictImageSize, 'encode', lambda self, data: encoded.append(data) or data)
+    monkeypatch.setattr(TransformImages, 'encode', lambda self, data: encoded.append(data) or data)
     stack = from_v1_spec(
         {
             'seq': [
@@ -186,7 +242,7 @@ def test_v1_ticks_that_send_nothing_encode_no_image(controlled_runtime, monkeypa
 def test_v1_codec_above_a_layer_still_encodes_on_every_tick(controlled_runtime, monkeypatch):
     runtime, now, calls = controlled_runtime
     encoded = []
-    monkeypatch.setattr(RestrictImageSize, 'encode', lambda self, data: encoded.append(data) or data)
+    monkeypatch.setattr(TransformImages, 'encode', lambda self, data: encoded.append(data) or data)
     stack = from_v1_spec(
         {
             'seq': [
@@ -280,10 +336,14 @@ def test_new_client_runs_an_unversioned_server(start_server, make_mock_model, mo
             disconnected.set()
 
     monkeypatch.setattr(PolicyServer, '_serve_session', v1_session)
-    served = start_server(make_mock_model([], {}), PolicyDeployment(ChunkedSchedule(fps=10)), grpc=transport == 'grpc')
+    served = start_server(
+        make_mock_model([], {}),
+        PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10))),
+        grpc=transport == 'grpc',
+    )
     address = served.ws()[1] if transport == 'websocket' else served.grpc()[1]
     now = [1_000_000_000]
-    runtime = Executor(lambda: now[0], simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
     run = runtime.start(RemotePolicy(transport, address))
     try:
         first = run.send({'image': np.array([1, 2])})
@@ -308,7 +368,9 @@ def test_new_client_runs_an_unversioned_server(start_server, make_mock_model, mo
 def test_unknown_protocol_closes_before_any_request(start_server, make_mock_model, monkeypatch, version):
     monkeypatch.setattr(legacy_protocol, 'CURRENT_VERSION', version)
     model = make_mock_model([], {})
-    served = start_server(model, PolicyDeployment(ChunkedSchedule(fps=10)))
+    served = start_server(
+        model, PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)))
+    )
     with pytest.raises(ValueError, match=f'Unsupported policy protocol version {version}'):
         InferenceClient(*served.ws()).new_session()
     model.assert_not_called()
@@ -321,7 +383,11 @@ def test_component_versions_are_independent_and_exact():
             {'name': 'restrict_image_size', 'version': 1, 'args': {'width': 32, 'height': 32}},
         ]
     })
-    assert [part['version'] for part in stack.to_spec()['seq']] == [2, 1]
+    assert stack.to_spec() == sequence(
+        TrajectoryPlayer().to_spec(),
+        ChunkedSchedule(fps=10).to_spec(),
+        TransformImages(32, 32, mode=ResizeMode.BOUND).to_spec(),
+    )
     for version in (1, 99):
         with pytest.raises(ValueError, match=f'Unsupported.*version {version}'):
             spec.from_spec({'name': 'chunked_schedule', 'version': version, 'args': {'fps': 10}})

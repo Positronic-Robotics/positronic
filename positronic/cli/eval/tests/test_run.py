@@ -1,38 +1,70 @@
 import importlib
+import importlib.metadata
 import inspect
+import json
 import logging
 import os
 import re
+import subprocess
 import sys
 from contextlib import contextmanager
 from functools import partial
 from itertools import islice
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
+import configuronic as cfn
 import numpy as np
 import pos3
 import pytest
-from eval_vocabulary.episode import SUBTASK_SIGNAL
-from positronic_evals.evals import MOLMO_EPISODE_INDEX_KEY, MOLMO_SCORING, PUBLIC_EVALS, EvalRef, public_eval
-from positronic_evals.labels import MOLMO_LABELER, ROBOLAB_LABELER, Fail, Label, SubtaskAchieved, Success, label
-from positronic_evals.scoring import score
+import yaml
+from eval_vocabulary.episode import ABC_REWARD_SIGNAL, SIGNAL_FILE_SUFFIX, SUBTASK_SIGNAL
+from eval_vocabulary.timeline import HARNESS_WORLD
+from positronic_evals.evals import (
+    MOLMO_EPISODE_INDEX_KEY,
+    MOLMO_SCORING,
+    MOLMO_STRICT_SUCCESS_PROFILE,
+    PUBLIC_EVALS,
+    EvalRef,
+    public_eval,
+)
+from positronic_evals.labels import (
+    ABC_LABELER,
+    MOLMO_LABELER,
+    ROBOLAB_LABELER,
+    Fail,
+    Label,
+    SubtaskAchieved,
+    Success,
+    TryWindow,
+    abc_max_progress,
+    label,
+    recorded_try_window,
+)
+from positronic_evals.scoring import Scores, score
 
 import pimm
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, Time
 from positronic import keys, telemetry, telemetry_keys
 from positronic.cfg.eval import number_trials, spec
 from positronic.cfg.eval.real import droid as real_droid
+from positronic.cfg.video_encoder import jetson_h264
 from positronic.cli.account.gateway import CommandFailed, Fault
 from positronic.cli.eval.run import TaskDriver, _pass_span, main, prepare_output_dir, scoped_env_var, timed_pass
-from positronic.dataset.episode import META_UID
-from positronic.dataset.local_dataset import LocalDatasetWriter
-from positronic.eval import Embodiment, Eval, Task
+from positronic.dataset.episode import META_UID, META_WRITER_VIDEO_ENCODER
+from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
+from positronic.dataset.vector import SimpleSignalWriter
+from positronic.dataset.video import LibavEncoder
+from positronic.eval import Embodiment, Eval, InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy, PolicyRun, Runtime, Step
 from positronic.policy.harness import Rollout
 from positronic.simulator.env_server.telemetry import ENV_TELEMETRY_DIR
 from positronic.simulator.molmo_spaces import keys as molmo_keys
+from positronic.simulator.molmo_spaces.success_profile import SuccessProfile
+from positronic.tests.testing_inference import make_embodiment
 
 
 def _eval(simulated: bool) -> Eval:
@@ -71,6 +103,57 @@ def test_an_exhausted_trial_plan_ends_the_sweep():
     main(policy=_IdlePolicy(), evals=[Eval(embodiment=embodiment, tasks=partial(iter, ()))])
 
 
+@pytest.mark.parametrize('record', [False, True])
+def test_eval_uses_the_supplied_writer_only_when_recording(tmp_path, record):
+    embodiment = make_embodiment(simulated=True)
+    tasks = partial(iter, [Task('wait', timeout_sec=0.05)])
+    encoder = LibavEncoder(options=(('preset', 'ultrafast'),))
+    factory = Mock(wraps=partial(LocalDatasetWriter, video_encoder=encoder))
+    output = tmp_path / 'recording'
+    with pos3.mirror(cache_root=str(tmp_path / 'mirror'), show_progress=False):
+        main(
+            _IdlePolicy(),
+            evals=[Eval(embodiment=embodiment, tasks=tasks)],
+            output_dir=output if record else None,
+            dataset_factory=factory,
+        )
+    if record:
+        factory.assert_called_once_with(output)
+        assert LocalDataset(output)[0].meta['writer'][META_WRITER_VIDEO_ENCODER] == repr(encoder)
+    else:
+        factory.assert_not_called()
+
+
+def _record(output_dir, successes: list[bool]) -> list:
+    """Record one MolmoSpaces episode per entry of `successes`, and return their directories."""
+    paths = []
+    with LocalDatasetWriter(output_dir) as writer:
+        for success in successes:
+            with writer.new_episode() as episode:
+                episode.set_static(keys.TASK, 'pick up the cup.')
+                episode.set_static(eval_keys.SUCCESS, success)
+                episode.set_static(eval_keys.TERMINATED, True)
+                for world_ns in (0, 1_000_000_000):
+                    episode.append(keys.GRIP, 0.0, Time(**{EMITTED_WORLD: world_ns, EMITTED_WALL: world_ns}))
+            paths.append(episode.path)
+    return paths
+
+
+def test_a_sweep_returns_the_episodes_it_recorded_and_not_the_earlier_ones(tmp_path, monkeypatch):
+    dataset_dir = tmp_path / 'run'
+    earlier = _record(dataset_dir, [False])
+    swept: list = []
+    monkeypatch.setattr(
+        run_module, 'run_world', lambda *args, **kwargs: swept.extend(_record(dataset_dir, [True, True]))
+    )
+
+    with pos3.mirror(cache_root=str(tmp_path / 'mirror'), show_progress=False):
+        recorded = main(policy=_IdlePolicy(), evals=[_eval(True)], output_dir=dataset_dir)
+
+    assert recorded == swept
+    assert not set(earlier) & set(recorded)
+
+
 class _ArmThatStopsShort(pimm.ControlSystem):
     """An arm whose every move stops short. It counts the moves it is asked for."""
 
@@ -99,7 +182,7 @@ def test_a_home_that_stops_short_ends_an_unattended_run():
         control_systems=(arm,),
         simulated=True,
     )
-    tasks = [Task(instruction_source='stack', timeout_sec=0.05, prepare_args={eval_keys.ARM: 'home'})] * 2
+    tasks = [Task(instruction='stack', timeout_sec=0.05, prepare_args={eval_keys.ARM: 'home'})] * 2
     with pytest.raises(RuntimeError, match='stopped short'):
         main(policy=_IdlePolicy(), evals=[Eval(embodiment=embodiment, tasks=partial(iter, tasks))])
     assert arm.asked == 1
@@ -126,7 +209,7 @@ class _EpisodeStub(pimm.ControlSystem):
 def test_the_driver_asks_for_its_tasks_one_at_a_time():
     """The plan belongs to the driver: it asks for each task in turn, and only once the running episode has
     answered."""
-    tasks = [Task(instruction_source='stack', timeout_sec=0.05, meta={eval_keys.TRIAL_INDEX: i}) for i in range(2)]
+    tasks = [Task(instruction='stack', timeout_sec=0.05, meta={eval_keys.TRIAL_INDEX: i}) for i in range(2)]
     stub = _EpisodeStub()
     driver = TaskDriver(partial(iter, tasks), _IdlePolicy(), None)
     with pimm.World(virtual_time=True) as world:
@@ -166,7 +249,7 @@ def _drive(tasks: list[Task], episodes: _ScriptedEpisodes) -> None:
 
 
 def _tasks(count: int) -> list[Task]:
-    return [Task(instruction_source='stack', timeout_sec=0.05, meta={eval_keys.TRIAL_INDEX: i}) for i in range(count)]
+    return [Task(instruction='stack', timeout_sec=0.05, meta={eval_keys.TRIAL_INDEX: i}) for i in range(count)]
 
 
 @pytest.mark.timeout(3.0)
@@ -186,41 +269,150 @@ def test_a_failed_episode_ends_the_run_and_no_task_runs_twice(failure):
 run_module = importlib.import_module('positronic.cli.eval.run')
 
 
-@pytest.mark.parametrize('states, charged', [({}, True), ({'charge_inference_time': False}, False)])
-def test_a_local_run_stamps_its_charge_on_every_task(run_command, monkeypatch, states: dict, charged: bool):
-    """A local run charges inference time unless it states otherwise, and stamps that on every task the
-    eval makes."""
-    made = [Task(instruction_source='t', timeout_sec=1.0) for _ in range(2)]
+@pytest.mark.parametrize(
+    'states, charged',
+    [
+        ({}, InferenceCharge.WALL),
+        ({'inference_charge': 'server'}, InferenceCharge.SERVER),
+        ({'inference_charge': 'none'}, InferenceCharge.NONE),
+    ],
+)
+def test_a_local_run_stamps_its_charge_on_every_task(run_command, monkeypatch, states: dict, charged: InferenceCharge):
+    """A local run charges the wall time of each call unless it states another charge, and stamps that on every
+    task the eval makes."""
+    made = [Task(instruction='t', timeout_sec=1.0) for _ in range(2)]
     seen: list[Task] = []
 
-    def capture(policy, evals, output_dir, timing):
+    def capture(policy, evals, output_dir, timing, dataset_factory, packages):
         seen.extend(evals[0].tasks())
 
     monkeypatch.setattr(run_module, 'main', capture)
-    eval_cfg = Eval(embodiment=cast(Embodiment, SimpleNamespace(simulated=True)), tasks=partial(iter, made))
+    eval_cfg = cfn.Config(Eval, embodiment=SimpleNamespace(simulated=True), tasks=partial(iter, made))
 
     run_command(run_module.run, eval=eval_cfg, policy='a policy', **states)
 
-    assert [task.charge_inference_time for task in seen] == [charged, charged]
+    assert [task.inference_charge for task in seen] == [charged, charged]
+
+
+def test_a_local_run_refuses_an_unknown_charge(run_command):
+    eval_cfg = cfn.Config(Eval, embodiment=SimpleNamespace(simulated=True), tasks=partial(iter, []))
+    with pytest.raises(SystemExit, match='model'):
+        run_command(run_module.run, eval=eval_cfg, policy='a policy', inference_charge='model')
+
+
+TOY_REACH_EVALS = """
+from functools import partial
+
+import configuronic as cfn
+
+from positronic.eval import Embodiment, Eval
+
+stub = cfn.Config(
+    Embodiment,
+    descriptor='toy_reach',
+    observations={},
+    commands={},
+    prepare_handlers={},
+    static_meta={},
+    meta_source=None,
+    simulated=True,
+)
+reach = cfn.Config(Eval, embodiment=stub, tasks=partial(iter, ()))
+"""
+
+
+def _install_toy_reach(tmp_path: Path, monkeypatch) -> str:
+    """Install `toy-reach` 0.1.0 as an editable distribution from a git checkout, and return its commit."""
+    checkout = tmp_path / 'toy_reach_checkout'
+    (checkout / 'toy_reach').mkdir(parents=True)
+    (checkout / 'toy_reach' / '__init__.py').write_text('')
+    (checkout / 'toy_reach' / 'evals.py').write_text(TOY_REACH_EVALS)
+    env = {'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t'}
+    for args in (['init', '-q'], ['add', '.'], ['commit', '-q', '-m', 'init'], ['rev-parse', 'HEAD']):
+        done = subprocess.run(['git', '-C', str(checkout), *args], check=True, capture_output=True, text=True, env=env)
+
+    dist_info = tmp_path / 'site' / 'toy_reach-0.1.0.dist-info'
+    dist_info.mkdir(parents=True)
+    (dist_info / 'METADATA').write_text('Metadata-Version: 2.1\nName: toy-reach\nVersion: 0.1.0\n')
+    (dist_info / 'top_level.txt').write_text('toy_reach\n')
+    (dist_info / 'direct_url.json').write_text(json.dumps({'url': checkout.as_uri(), 'dir_info': {'editable': True}}))
+    monkeypatch.syspath_prepend(str(tmp_path / 'site'))
+    monkeypatch.syspath_prepend(str(checkout))
+    for module in ('toy_reach', 'toy_reach.evals'):
+        monkeypatch.delitem(sys.modules, module, raising=False)
+    return done.stdout.strip()
+
+
+def test_a_run_of_an_eval_from_another_package_records_that_packages_revision(run_command, tmp_path, monkeypatch):
+    commit = _install_toy_reach(tmp_path, monkeypatch)
+    output = tmp_path / 'recording'
+
+    with pos3.mirror(cache_root=str(tmp_path / 'mirror'), show_progress=False):
+        run_command(run_module.run, eval='@toy_reach.evals.reach', policy=_IdlePolicy(), output_dir=output)
+
+    (metadata_file,) = output.glob('run_metadata_*.yaml')
+    metadata = yaml.safe_load(metadata_file.read_text())
+    assert metadata['toy-reach_version'] == '0.1.0'
+    assert metadata['git.toy-reach']['commit'] == commit
+    assert metadata['positronic_version'] == importlib.metadata.version('positronic')
 
 
 SMOKE = 'molmo.franka_pick_mini_smoke'
 
 
+def test_local_eval_accepts_a_writer_preset_from_the_cli(run_command, monkeypatch):
+    launch = Mock()
+    monkeypatch.setattr(run_module, 'main', launch)
+    run_command(run_module.run, eval=SMOKE, policy='a policy', dataset_factory='@positronic.cfg.dataset_writer.jetson')
+    factory = launch.call_args.kwargs['dataset_factory']
+    assert factory.func is LocalDatasetWriter
+    assert factory.keywords == {'video_encoder': jetson_h264.instantiate()}
+
+
 def test_a_local_run_of_a_public_eval_runs_the_config_its_definition_names(run_command, monkeypatch):
     seen: list[Eval] = []
-    monkeypatch.setattr(run_module, 'main', lambda policy, evals, output_dir, timing: seen.extend(evals))
+    monkeypatch.setattr(
+        run_module, 'main', lambda policy, evals, output_dir, timing, dataset_factory, packages: seen.extend(evals)
+    )
 
     run_command(run_module.run, eval=SMOKE, policy='a policy')
 
     assert [ev.embodiment.descriptor for ev in seen] == ['remote.molmo_spaces.droid']
 
 
+def test_a_local_run_of_a_public_eval_prints_the_score_of_the_episodes_it_recorded(
+    run_command, monkeypatch, capsys, tmp_path
+):
+    _record(tmp_path, [False, False])  # an earlier run's episodes, which the sweep does not return
+    monkeypatch.setattr(
+        run_module,
+        'main',
+        lambda policy, evals, output_dir, timing, dataset_factory, packages: _record(
+            output_dir, [True, False, True, True]
+        ),
+    )
+
+    run_command(run_module.run, eval=SMOKE, policy='a policy', output_dir=tmp_path)
+
+    expected = run_module.score_line(Scores(primary=0.75, episodes=4, unscored=0))
+    assert capsys.readouterr().out.splitlines()[-1] == expected == 'score 0.750 over 4 episodes, 0 unscored'
+
+
+def test_a_local_run_of_a_public_eval_without_an_output_dir_prints_no_score(run_command, monkeypatch, capsys, caplog):
+    monkeypatch.setattr(run_module, 'main', lambda policy, evals, output_dir, timing, dataset_factory, packages: [])
+
+    with caplog.at_level(logging.WARNING, logger=run_module.logger.name):
+        run_command(run_module.run, eval=SMOKE, policy='a policy')
+
+    assert capsys.readouterr().out == ''
+    assert 'pass --output_dir' in caplog.text
+
+
 @pytest.mark.parametrize('name', PUBLIC_EVALS)
 def test_a_public_eval_binds_its_arguments_on_the_installed_positronic(name: str):
     definition = public_eval(EvalRef(name))
 
-    config = run_module._public_eval_config(name)
+    config = run_module._public_eval_config(definition)
 
     eval_config = config.kwargs['eval']
     assert set(definition.args) <= set(inspect.signature(eval_config.target).parameters)
@@ -230,6 +422,10 @@ def test_a_public_eval_binds_its_arguments_on_the_installed_positronic(name: str
 
 def test_the_molmo_trial_key_of_a_public_eval_is_the_one_molmo_spaces_reads():
     assert MOLMO_EPISODE_INDEX_KEY == molmo_keys.EPISODE_INDEX
+
+
+def test_the_strict_profile_of_a_public_eval_is_the_one_molmo_spaces_judges_by():
+    assert SuccessProfile(MOLMO_STRICT_SUCCESS_PROFILE) is SuccessProfile.STRICT_V1
 
 
 def test_the_molmo_labeler_reads_the_outcome_that_positronic_records(tmp_path):
@@ -256,6 +452,20 @@ def test_the_molmo_labeler_reads_the_outcome_that_positronic_records(tmp_path):
     assert score(MOLMO_SCORING, [given_label]).model_dump() == {'primary': 1.0, 'episodes': 1, 'unscored': 0}
 
 
+def test_the_try_window_reads_an_episode_that_positronic_records(tmp_path):
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+    with LocalDatasetWriter(tmp_path) as writer, writer.new_episode() as episode:
+        # The first grip sample is a held reading, 400 s before the try.
+        for world_ns in (0, 400_000_000_000, 400_020_000_000, 460_000_000_000):
+            episode.append(keys.GRIP, 0.0, Time(**{HARNESS_WORLD: world_ns}))
+        for world_ns in (400_010_000_000, 400_043_000_000, 461_000_000_000):
+            episode.append(keys.EXTERIOR_IMAGE, frame, Time(**{HARNESS_WORLD: world_ns}))
+    with SimpleSignalWriter(episode.path / f'{keys.TARGET_GRIP}{SIGNAL_FILE_SUFFIX}'):
+        pass
+
+    assert recorded_try_window(episode.path) == TryWindow(400_000_000_000, 461_000_000_000)
+
+
 def test_the_robolab_labeler_reads_the_progress_that_positronic_records(tmp_path):
     with LocalDatasetWriter(tmp_path) as writer, writer.new_episode() as episode:
         episode.set_static(keys.TASK, 'put all the cubes and blocks in the bin')
@@ -277,6 +487,21 @@ def test_the_robolab_labeler_reads_the_progress_that_positronic_records(tmp_path
             events=(SubtaskAchieved(seconds=1.0, achieved=1, score=0.5), Fail(seconds=2.0)),
         ),
     )
+
+
+def test_the_abc_labeler_reads_the_outcome_and_the_progress_that_positronic_records(tmp_path):
+    with LocalDatasetWriter(tmp_path) as writer, writer.new_episode() as episode:
+        episode.set_static(keys.TASK, 'put the plastic bottles in the bin')
+        episode.set_static(eval_keys.TASK, 'put_plastic_bottles_in_bin')
+        episode.set_static(eval_keys.TERMINATED, False)
+        for world_ns, reward in ((0, 0.0), (1_000_000_000, 0.5), (2_000_000_000, 0.25)):
+            episode.append(ABC_REWARD_SIGNAL, reward, Time(**{EMITTED_WORLD: world_ns, EMITTED_WALL: 10 * world_ns}))
+
+    assert label(episode.path, (ABC_LABELER,)) == (
+        ABC_LABELER,
+        Label(uid=episode.meta[META_UID], task='put_plastic_bottles_in_bin', annotator=ABC_LABELER, seconds_to_end=2.0),
+    )
+    assert abc_max_progress(episode.path) == 0.5
 
 
 @pytest.mark.parametrize('name', ['molmo.held_out', ''])
@@ -307,10 +532,10 @@ PINNED = public_eval(EvalRef(SMOKE)).positronic_revision
 def test_a_public_eval_warns_unless_the_installed_positronic_is_the_platforms(
     monkeypatch, caplog, installed: dict | None, warns: bool
 ):
-    monkeypatch.setattr(run_module, 'get_package_git_state', lambda: installed)
+    monkeypatch.setattr(run_module, 'get_package_git_state', lambda distribution: installed)
 
     with caplog.at_level(logging.WARNING, logger=run_module.logger.name):
-        run_module._public_eval_config(SMOKE)
+        run_module._public_eval_definition(SMOKE)
 
     assert (PINNED in caplog.text) is warns
 
@@ -324,8 +549,8 @@ def test_a_spec_carries_only_what_the_eval_binds():
 
 def test_a_sweep_numbers_its_trials_across_every_task():
     """Trials of tasks that differ are numbered once over the whole plan."""
-    quick = Task(instruction_source='quick', timeout_sec=1.0)
-    slow = Task(instruction_source='slow', timeout_sec=90.0)
+    quick = Task(instruction='quick', timeout_sec=1.0)
+    slow = Task(instruction='slow', timeout_sec=90.0)
     pairs = [(quick, {eval_keys.TASK: 'quick'}), (slow, {eval_keys.TASK: 'slow'}), (slow, {eval_keys.TASK: 'slow'})]
     trials = number_trials(pairs)
 

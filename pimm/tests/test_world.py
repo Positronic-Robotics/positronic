@@ -1,3 +1,4 @@
+import gc
 import logging
 import multiprocessing as mp
 import os
@@ -9,13 +10,15 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Generator, Iterator
-from contextlib import nullcontext
+from collections.abc import Callable, Generator, Iterator
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from multiprocessing.context import SpawnProcess
-from queue import Empty, Full
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 
@@ -38,23 +41,28 @@ from pimm.core import (
 )
 from pimm.logging import LOG_LEVEL_ENV
 from pimm.shared_memory import SMCompliant
-from pimm.tests.sigterm_probe import CHILD_PID_FILE, SHUT_DOWN_FILE
+from pimm.tests.sigterm_probe import CHILD_PID_FILE, POLL_WITHOUT_SLEEP, SHUT_DOWN_FILE
 from pimm.tests.testing import MockClock
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, RECEIVED_WALL, RECEIVED_WORLD, Time
 from pimm.utils import map as pimm_map
 from pimm.world import (
-    EventReceiver,
+    BackgroundProcessError,
     LocalQueueEmitter,
     MultiprocessEmitter,
     MultiprocessReceiver,
-    QueueEmitter,
+    StopFlagReceiver,
     SystemClock,
     TransportMode,
     VirtualClock,
     World,
     _bg_wrapper,
     _stop_when_orphaned,
+    _StopFlag,
 )
+
+
+def _new_stop_flag() -> _StopFlag:
+    return _StopFlag(mp.get_context('spawn'))
 
 
 @pytest.mark.parametrize('transport', ['local', 'queue', 'shared_memory'])
@@ -135,7 +143,7 @@ def test_fanout_preserves_emission_but_stamps_each_receiver(monkeypatch):
         return value + 1
 
     wall = iter(range(100, 200))
-    monkeypatch.setattr('pimm.time.time.monotonic_ns', lambda: next(wall))
+    monkeypatch.setattr('pimm.time.time', SimpleNamespace(monotonic=time.monotonic, monotonic_ns=lambda: next(wall)))
     with World(virtual_time=True) as world:
         first_receiver = world.pair(system.emitter, emitter_wrapper=pimm_map(increment))
         second_receiver = world.pair(system.emitter)
@@ -243,6 +251,121 @@ class StopWatcher(ControlSystem):
             yield Sleep(0.01)
 
 
+class HeapCounter(ControlSystem):
+    """Records how many objects a full collection would scan, at the start and at the end of its loop."""
+
+    def __init__(self, counts: list[int], loop_s: float = 0.01):
+        self._counts = counts
+        self._loop_s = loop_s
+
+    def run(self, should_stop, clock):
+        self._counts.append(len(gc.get_objects()))
+        yield Sleep(self._loop_s)
+        self._counts.append(len(gc.get_objects()))
+
+
+def _in_a_fresh_process(check: Callable[[], None]) -> None:
+    """Run ``check`` in a new process: the collector state belongs to the process, and other tests leave theirs."""
+    with ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context('spawn')) as pool:
+        pool.submit(check).result(timeout=60)
+
+
+def _check_a_world_keeps_its_heap_out_of_collections_while_it_runs() -> None:
+    import_heap = [[i] for i in range(50_000)]
+    counts: list[int] = []
+
+    with World() as world:
+        world.run([HeapCounter(counts)])
+
+    assert max(counts) < len(import_heap) / 10
+    assert len(gc.get_objects()) > len(import_heap), 'a full collection scans the heap again after the run'
+
+
+def test_a_full_collection_in_a_running_world_skips_the_heap_made_before_it():
+    """Every loop of the process stops while a full collection scans, so the scan must stay short."""
+    _in_a_fresh_process(_check_a_world_keeps_its_heap_out_of_collections_while_it_runs)
+
+
+def _check_a_world_returns_the_heap_to_collections_when_objects_were_frozen_before_it() -> None:
+    gc.freeze()
+    import_heap = [[i] for i in range(50_000)]
+
+    with World() as world:
+        world.run([HeapCounter([])])
+
+    assert len(gc.get_objects()) > len(import_heap), 'the heap stays out of collections after the run'
+
+
+def test_a_world_returns_the_heap_to_collections_when_objects_were_frozen_before_it():
+    """CPython 3.12 freezes objects at interpreter startup, before any World starts."""
+    _in_a_fresh_process(_check_a_world_returns_the_heap_to_collections_when_objects_were_frozen_before_it)
+
+
+def _check_a_world_that_starts_while_another_world_ends_keeps_the_heap_out_of_collections() -> None:
+    import_heap = [[i] for i in range(50_000)]
+    unfreeze = gc.unfreeze
+    first_world_unfreezes = threading.Event()
+
+    def slow_unfreeze():
+        first_world_unfreezes.set()
+        time.sleep(0.2)
+        unfreeze()
+
+    gc.unfreeze = slow_unfreeze
+
+    def first_world():
+        with World() as world:
+            world.run([HeapCounter([])])
+
+    first = threading.Thread(target=first_world)
+    first.start()
+    assert first_world_unfreezes.wait(5.0)
+    counts: list[int] = []
+    with World() as world:
+        world.run([HeapCounter(counts, loop_s=0.4)])
+    first.join(5.0)
+
+    assert counts[-1] < len(import_heap) / 10
+
+
+def test_a_world_that_starts_while_another_world_ends_keeps_the_heap_out_of_collections():
+    """Worlds in two threads share the process's collector, so the end of one must not undo the start of the other."""
+    _in_a_fresh_process(_check_a_world_that_starts_while_another_world_ends_keeps_the_heap_out_of_collections)
+
+
+class HeapReporter(ControlSystem):
+    """Holds 50,000 objects, and writes how many objects a full collection in its process would scan."""
+
+    def __init__(self, scanned):
+        self._scanned = scanned
+        self._heap = [[i] for i in range(50_000)]
+
+    def run(self, should_stop, clock):
+        self._scanned.value = len(gc.get_objects())
+        yield Sleep(0.01)
+
+
+def test_a_full_collection_in_a_background_process_skips_the_heap_made_before_its_loop():
+    """A full collection stops the loop of a background process too, so the scan there must stay short."""
+    scanned = mp.get_context('spawn').Value('q', -1)
+
+    with World() as world:
+        world.run(StopWatcher(mp.Value('i', 0)), HeapReporter(scanned))
+
+    assert 0 <= scanned.value < 5_000
+
+
+def test_a_world_starts_its_loops_without_a_full_collection(monkeypatch):
+    """A full collection stops the process while it scans, so the first loop step must not wait for one."""
+    collections = Mock()
+    monkeypatch.setattr(gc, 'collect', collections)
+
+    with World() as world:
+        world.run([HeapCounter([])])
+
+    collections.assert_not_called()
+
+
 class DummySMValue(SMCompliant):
     """Simple SMCompliant payload used to test adaptive transports."""
 
@@ -262,105 +385,37 @@ class DummySMValue(SMCompliant):
         self.value = struct.unpack('d', buffer[:8])[0]
 
 
-class TestQueueEmitter:
-    """Test the QueueEmitter class."""
-
-    def test_queue_emitter_emit_success(self):
-        """Test successful emission to queue."""
-        queue = mp.Manager().Queue()
-        emitter = QueueEmitter(queue, SystemClock())
-
-        emitter.emit('test_data')
-        # Verify the message was added to the queue
-        message = queue.get_nowait()
-        assert isinstance(message, Message)
-        assert message.data == 'test_data'
-        assert isinstance(message.time[EMITTED_WALL], int)
-
-    def test_queue_emitter_emit_with_timestamp(self):
-        """Test emission with explicit timestamp."""
-        queue = mp.Manager().Queue()
-        emitter = QueueEmitter(queue, SystemClock())
-        timestamp = 1234567890
-
-        emitter.emit('test_data', time=Time(source=timestamp))
-
-        message = queue.get_nowait()
-        assert message.data == 'test_data'
-        assert message is not None
-        assert message.time['source'] == timestamp
-
-    def test_queue_emitter_full_queue_removes_old_message(self):
-        """Test that full queue removes old message before adding new one."""
-        queue = mp.Manager().Queue(maxsize=1)
-        emitter = QueueEmitter(queue, SystemClock())
-
-        # Fill the queue
-        emitter.emit('old_data')
-
-        # Add another message (should remove old one)
-        emitter.emit('new_data')
-
-        # Only new message should be in queue
-        message = queue.get_nowait()
-        assert message.data == 'new_data'
-
-        # Queue should be empty now
-        with pytest.raises(Empty):
-            queue.get_nowait()
-
-    @patch('multiprocessing.Queue')
-    def test_queue_emitter_handles_full_exception(self, mock_queue_class):
-        """Test handling of Full exception when queue put fails."""
-        mock_queue = Mock()
-        mock_queue.put_nowait.side_effect = Full()  # put fails
-        mock_queue.get_nowait.side_effect = Full()  # get also fails (queue behavior)
-        mock_queue_class.return_value = mock_queue
-
-        emitter = QueueEmitter(mock_queue, SystemClock())
-        emitter.emit('test_data')
-        mock_queue.put_nowait.assert_called_once()  # Only called once since get_nowait fails
-
-
-class TestEventReceiver:
-    """Test the EventReceiver class."""
-
-    def test_event_reader_unset_event(self):
-        """Test reading from an unset event."""
-        event = mp.Event()
-        reader = EventReceiver(event, SystemClock())
+class TestStopFlagReceiver:
+    def test_reads_an_unset_flag(self):
+        reader = StopFlagReceiver(_new_stop_flag(), SystemClock())
 
         result = reader.read()
         assert isinstance(result, Message)
         assert result.data is False
         assert isinstance(result.time[RECEIVED_WALL], int)
 
-    def test_event_reader_set_event(self):
-        """Test reading from a set event."""
-        event = mp.Event()
-        event.set()
-        reader = EventReceiver(event, SystemClock())
+    def test_reads_a_set_flag(self):
+        flag = _new_stop_flag()
+        flag.set()
+        reader = StopFlagReceiver(flag, SystemClock())
 
         result = reader.read()
         assert isinstance(result, Message)
         assert result.data is True
         assert isinstance(result.time[RECEIVED_WALL], int)
 
-    def test_event_reader_uses_clock(self):
-        """Test that EventReceiver uses clocks for timestamps."""
-        event = mp.Event()
+    def test_stamps_a_read_with_its_clock(self):
         clk = MockClock()
         clk.set(0.987654321)
-        reader = EventReceiver(event, clk)
+        reader = StopFlagReceiver(_new_stop_flag(), clk)
 
         result = reader.read()
         assert result is not None
         assert result.time[RECEIVED_WORLD] == 987654321
 
-    def test_event_reader_updated_flag(self):
-        """EventReceiver should toggle updated when event state changes."""
-        event = mp.Event()
-        reader = EventReceiver(event, SystemClock())
+    def test_marks_a_read_updated_only_when_the_flag_changes(self):
+        flag = _new_stop_flag()
+        reader = StopFlagReceiver(flag, SystemClock())
 
         first = reader.read()
         assert first.updated is True
@@ -368,7 +423,7 @@ class TestEventReceiver:
         second = reader.read()
         assert second.updated is False
 
-        event.set()
+        flag.set()
         third = reader.read()
         assert third.updated is True
 
@@ -405,6 +460,54 @@ def heartbeat_loop(emitter, stop_reader, clock):
         yield Sleep(0.01)
 
 
+# Module scope, for the same reason: `World` pickles the process scope into every child it spawns.
+SCOPE_DIR_ENV = 'PIMM_TEST_SCOPE_DIR'
+
+
+@contextmanager
+def mark_scope(name: str) -> Iterator[None]:
+    """Write a file named after the process while the scope is open, and one more when it closes."""
+    directory = Path(os.environ[SCOPE_DIR_ENV])
+    (directory / f'{name}.entered').write_text(str(os.getpid()))
+    try:
+        yield
+    finally:
+        (directory / f'{name}.exited').write_text(str(os.getpid()))
+
+
+def idle_loop(stop_reader, clock):
+    while not stop_reader.read().data:
+        yield Sleep(0.01)
+
+
+def _wait_for(paths: list[Path]) -> None:
+    deadline = time.monotonic() + 30
+    while not all(path.exists() for path in paths):
+        assert time.monotonic() < deadline, f'never written: {[p.name for p in paths if not p.exists()]}'
+        time.sleep(0.01)
+
+
+class TestProcessScope:
+    def test_each_background_process_runs_inside_the_scope_under_its_own_name(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(SCOPE_DIR_ENV, str(tmp_path))
+        with World(process_scope=mark_scope) as world:
+            world.start_in_subprocess(idle_loop)
+            _wait_for([tmp_path / 'idle_loop.entered'])
+            pid = int((tmp_path / 'idle_loop.entered').read_text())
+        assert pid not in (os.getpid(), 0)
+        _wait_for([tmp_path / 'idle_loop.exited'])
+
+    def test_two_background_processes_of_one_name_get_two_names(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(SCOPE_DIR_ENV, str(tmp_path))
+        with World(process_scope=mark_scope) as world:
+            world.start_in_subprocess(idle_loop, idle_loop)
+            names = [process.name for process in world.background_processes]
+            _wait_for([tmp_path / f'{name}.entered' for name in names])
+        assert names == ['idle_loop', 'idle_loop.2']
+        pids = {(tmp_path / f'{name}.entered').read_text() for name in names}
+        assert len(pids) == 2
+
+
 class TestWorld:
     """Test the World class."""
 
@@ -428,15 +531,14 @@ class TestWorld:
             assert len(world.background_processes) == 1
 
             # Stopping before the child reaches its loop body would leave the loop untested: the generator
-            # sees a set event on its first condition and returns without ever running the body.
+            # sees a set flag on its first condition and returns without ever running the body.
             deadline = time.monotonic() + 30
             while receiver.read() is None:
                 assert time.monotonic() < deadline, 'background process never entered its control loop'
                 time.sleep(0.01)
 
-            # We have to set the private event manually, because out of the scope of the context manager
-            # we can't access exit code of the process
-            world._stop_event.set()
+            # Set the private flag by hand: outside the context manager the process exit code is unreachable.
+            world._stop_flag.set()
             world.background_processes[0].join(timeout=30)
             assert not world.background_processes[0].is_alive()
             assert world.background_processes[0].exitcode == 0
@@ -674,6 +776,49 @@ class TestWorld:
             emitter.emit('again', time=Time(capture=3))
             assert self._read(reader).data == 'again'
 
+    @pytest.mark.parametrize('transport', [TransportMode.QUEUE, TransportMode.SHARED_MEMORY])
+    def test_a_pipe_carries_a_payload_of_a_module_that_the_manager_process_cannot_import(self, monkeypatch, transport):
+        module = ModuleType('pimm_tests_module_of_this_process_only')
+        payload_type = type('Payload', (DummySMValue,), {'__module__': module.__name__})
+        vars(module)[payload_type.__name__] = payload_type
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        with World() as world:
+            emitter, reader = self._one_mp_pipe(world, transport)
+            emitter.emit(payload_type(2.0))
+            message = self._read(reader)
+            assert (type(message.data), message.data.value) == (payload_type, pytest.approx(2.0))
+
+    def test_a_read_during_an_emit_onto_a_full_queue_gets_the_new_message(self, monkeypatch):
+        class ReadAfterEachCall:
+            """Stands for an emitter's message store, and makes ``reader`` read once after each call to the store."""
+
+            def __init__(self, store: Any, reader: SignalReceiver):
+                self._store = store
+                self._reader = reader
+                self.reads: list[Message | None] = []
+
+            def __getattr__(self, name: str) -> Any:
+                method = getattr(self._store, name)
+
+                def call(*args: Any, **kwargs: Any) -> Any:
+                    try:
+                        return method(*args, **kwargs)
+                    finally:
+                        self.reads.append(self._reader.read())
+
+                return call
+
+        with World() as world:
+            emitter, reader = self._one_mp_pipe(world, TransportMode.QUEUE)
+            emitter.emit('old')
+            store = ReadAfterEachCall(emitter._queues[0], reader)
+            monkeypatch.setattr(emitter, '_queues', [store])
+
+            emitter.emit('new')
+
+            assert all(message is not None and message.updated for message in store.reads)
+            assert self._read(reader).data == 'new'
+
 
 class TestWorldControlSystems:
     """Tests exercising ControlSystem wiring and scheduling."""
@@ -789,8 +934,8 @@ class TestWorldControlSystems:
             assert len(consumer.invocations) == 1
             producer_stop_reader, producer_clock = producer.invocations[0]
             consumer_stop_reader, consumer_clock = consumer.invocations[0]
-            assert isinstance(producer_stop_reader, EventReceiver)
-            assert isinstance(consumer_stop_reader, EventReceiver)
+            assert isinstance(producer_stop_reader, StopFlagReceiver)
+            assert isinstance(consumer_stop_reader, StopFlagReceiver)
             assert producer_clock is world.clock
             assert consumer_clock is world.clock
 
@@ -831,7 +976,7 @@ class TestWorldControlSystems:
             assert sleeps == [Yield()]
             assert len(main_cs.invocations) == 1
             stop_reader, used_clock = main_cs.invocations[0]
-            assert isinstance(stop_reader, EventReceiver)
+            assert isinstance(stop_reader, StopFlagReceiver)
             assert used_clock is world.clock
 
     def test_start_cross_process_local_emitter_uses_world_clock(self, monkeypatch):
@@ -872,7 +1017,7 @@ class TestWorldControlSystems:
             assert sleeps == [Yield()]
             assert len(main_cs.invocations) == 1
             stop_reader, used_clock = main_cs.invocations[0]
-            assert isinstance(stop_reader, EventReceiver)
+            assert isinstance(stop_reader, StopFlagReceiver)
             assert used_clock is world.clock
 
     def test_start_handles_empty_main_process(self, monkeypatch):
@@ -923,6 +1068,29 @@ class TestWorldControlSystems:
                 world.start(main_process=main_cs, background=[background_cs, main_cs])
 
 
+def _kill_own_process(signum: int) -> None:
+    os.kill(os.getpid(), signum)
+
+
+def _raise_in_own_process() -> None:
+    raise RuntimeError('the device is gone')
+
+
+class EndsItsProcess(ControlSystem):
+    """Waits in a background process until `after` is set, then calls `end` in that process."""
+
+    def __init__(self, end: Callable[[], object], after):
+        self._end = end
+        self._after = after
+
+    def run(self, should_stop, clock):
+        while not self._after.is_set():
+            yield Sleep(0.01)
+        self._end()
+        while not should_stop.value:
+            yield Sleep(0.01)
+
+
 # Integration tests
 class TestAnyControlSystemEndsTheWorld:
     """Either foreground or background completion stops the world."""
@@ -937,6 +1105,39 @@ class TestAnyControlSystemEndsTheWorld:
         seen = mp.Value('i', 0)
         with World() as world:
             world.run(StopWatcher(seen), Finisher(3))
+        assert seen.value == 1
+
+    @pytest.mark.parametrize(
+        ('end', 'exitcode'),
+        [
+            (partial(_kill_own_process, signal.SIGKILL), -signal.SIGKILL),
+            (partial(os._exit, 3), 3),
+            (_raise_in_own_process, 1),
+        ],
+        ids=['signal', 'non-zero-exit', 'raise'],
+    )
+    def test_a_failed_background_process_stops_the_world_and_raises_after_the_teardown(self, end, exitcode):
+        ctx = mp.get_context('spawn')
+        ready, holding, release, closed = (ctx.Event() for _ in range(4))
+        release.set()
+        survivor = ShutdownWaiter(ready, holding, release, closed)
+        seen = mp.Value('i', 0)
+        with pytest.raises(BackgroundProcessError) as raised:
+            with World() as world:
+                world.run(StopWatcher(seen, rounds=3000), [EndsItsProcess(end, after=ready), survivor])
+        assert seen.value == 1
+        assert closed.is_set()
+        assert raised.value.exitcode == exitcode
+        assert 'EndsItsProcess.run' in str(raised.value)
+
+    def test_a_background_process_ended_by_a_stop_signal_stops_the_world_with_no_error(self):
+        started = mp.get_context('spawn').Event()
+        started.set()
+        seen = mp.Value('i', 0)
+        with World() as world:
+            world.run(
+                StopWatcher(seen, rounds=3000), EndsItsProcess(partial(_kill_own_process, signal.SIGTERM), started)
+            )
         assert seen.value == 1
 
 
@@ -959,25 +1160,6 @@ class TestIntegration:
 
             assert result1.data == 'message1'
             assert result2.data == 'message2'
-
-    def test_event_reader_integration(self):
-        """Test EventReceiver with actual multiprocessing Event."""
-        event = mp.Event()
-        reader = EventReceiver(event, SystemClock())
-
-        # Initially event is not set
-        result = reader.read()
-        assert result.data is False
-
-        # Set the event
-        event.set()
-        result = reader.read()
-        assert result.data is True
-
-        # Clear the event
-        event.clear()
-        result = reader.read()
-        assert result.data is False
 
 
 class TestWorldInterleave:
@@ -1079,7 +1261,7 @@ class TestWorldInterleave:
             assert 'before_exception' in execution_order
 
     def test_interleave_stop_behavior(self):
-        """Test stop event behavior: early stopping and completion detection."""
+        """Test stop flag behavior: early stopping and completion detection."""
 
         with World(virtual_time=True) as world:
             execution_order = []
@@ -1099,7 +1281,7 @@ class TestWorldInterleave:
                     execution_order.append(f'short_{i}')
                     yield Sleep(0.1)
 
-            # The short loop should complete first and set the stop event
+            # The short loop should complete first and set the stop flag
             sleep_times = list(world.interleave(stop_checking_loop, short_loop))
 
             # Both loops should run some steps
@@ -1110,7 +1292,7 @@ class TestWorldInterleave:
             assert any(item.startswith('step_') for item in execution_order)
             assert any(item.startswith('short_') for item in execution_order)
 
-            # The stop_checking_loop should detect the stop event and exit early
+            # The stop_checking_loop should detect the stop flag and exit early
             assert any(item.startswith('stopped_at_') for item in execution_order)
 
     def test_interleave_scheduling_order(self):
@@ -1791,7 +1973,7 @@ def test_an_interrupted_sleep_closes_foreground_loops_on_the_owner_thread(monkey
     def interrupted(seconds):
         raise failure
 
-    monkeypatch.setattr(time, 'sleep', interrupted)
+    monkeypatch.setattr('pimm.world.time', SimpleNamespace(sleep=interrupted))
     with pytest.raises(KeyboardInterrupt) as raised:
         with World() as world:
             world.run(Holding())
@@ -2293,7 +2475,6 @@ def test_a_signal_stops_a_protected_world_and_takes_effect_after_the_park(monkey
                 world.run(device)
         assert saw_stop == [True]
         assert parked == [device]
-        # The handler may interrupt the main thread inside the stop event's lock, so another thread sets it.
         assert stopped_by[0] is not threading.main_thread()
     finally:
         signal.signal(signum, previous)
@@ -2324,7 +2505,8 @@ def _gone(pid: int) -> bool:
     try:
         with open(f'/proc/{pid}/stat') as stat:
             return stat.read().split(')')[-1].split()[0] == 'Z'
-    except FileNotFoundError:
+    # A process that exits between the open and the read makes the read fail with ESRCH.
+    except (FileNotFoundError, ProcessLookupError):
         return True
 
 
@@ -2356,6 +2538,19 @@ def test_a_signalled_parent_leaves_no_child_running(tmp_path, parent_signal):
 
 
 @pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads child state from /proc')
+@pytest.mark.parametrize('attempt', range(5))
+def test_a_parent_killed_while_it_reads_the_stop_flag_leaves_no_child_running(tmp_path, attempt):
+    # The parent reads the flag nonstop, so the kill lands inside a read most of the time.
+    command = [sys.executable, '-m', 'pimm.tests.sigterm_probe', str(tmp_path), POLL_WITHOUT_SLEEP]
+    parent = subprocess.Popen(command)
+    child = _wait_for_probe_child(parent, tmp_path)
+    parent.kill()
+    parent.wait(timeout=30)
+    _wait_until_gone(child)
+    assert (tmp_path / SHUT_DOWN_FILE).exists()
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads child state from /proc')
 def test_a_sigterm_to_the_process_group_still_runs_the_protected_child_shutdown(tmp_path):
     parent = subprocess.Popen([sys.executable, '-m', 'pimm.tests.sigterm_probe', str(tmp_path)], start_new_session=True)
     child = _wait_for_probe_child(parent, tmp_path)
@@ -2365,17 +2560,24 @@ def test_a_sigterm_to_the_process_group_still_runs_the_protected_child_shutdown(
     assert (tmp_path / SHUT_DOWN_FILE).exists()
 
 
+def _becomes_set_within(flag: _StopFlag, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while not flag.is_set() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return flag.is_set()
+
+
 def test_a_child_whose_parent_is_already_gone_stops_at_once():
-    stop = mp.get_context('spawn').Event()
+    stop = _new_stop_flag()
     _stop_when_orphaned(stop, 'probe', parent_pid=os.getpid())
-    assert stop.wait(5)
+    assert _becomes_set_within(stop, 5)
 
 
 def test_a_child_whose_parent_is_alive_keeps_running():
-    stop = mp.get_context('spawn').Event()
+    stop = _new_stop_flag()
     _stop_when_orphaned(stop, 'probe', parent_pid=os.getppid())
     try:
-        assert not stop.wait(1.0)
+        assert not _becomes_set_within(stop, 1.0)
     finally:
         stop.set()
 
@@ -2386,9 +2588,9 @@ def _mark_started(marker, should_stop, clock) -> Iterator[Command]:
 
 
 def _run_wrapper_in_a_child(tmp_path, parent_pid: int, *, stopped: bool = False):
-    """Run `_bg_wrapper` in a spawned child that names `parent_pid` as its parent; return the marker and stop event."""
+    """Run `_bg_wrapper` in a spawned child that names `parent_pid` as its parent; return the marker and stop flag."""
     ctx = mp.get_context('spawn')
-    stop, marker = ctx.Event(), tmp_path / 'started'
+    stop, marker = _StopFlag(ctx), tmp_path / 'started'
     if stopped:
         stop.set()
     args = (partial(_mark_started, marker), stop, SystemClock(), 'probe', {}, ShutdownPolicy.BEST_EFFORT, parent_pid)

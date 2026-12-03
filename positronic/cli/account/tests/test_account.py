@@ -23,6 +23,7 @@ from platform_client.device_flow import WORKOS_CLIENT_ID_ENV
 from platform_client.enums import BillingMode, BillingRole, ErrorCode, KeyStatus
 from platform_client.identity_providers import GITHUB_REGISTER_TIMEOUT, WORKOS, timeout_after_deadline
 from platform_client.ids import ApiKey, OrgSlug, PackageId, PurchaseId
+from platform_client.requests import TEAM_NAME_RULE
 from platform_client.responses import MeResponse, RegisterResponse
 from pydantic import ValidationError
 
@@ -44,9 +45,9 @@ def test_register_saves_the_minted_key_in_the_record(platform, run_command, caps
 
     run_command(register, alias='demo')
 
-    assert platform.request.url.path == routes.USERS_REGISTER
-    assert 'authorization' not in platform.request.headers
-    assert platform.body == {'credential': 'token', 'alias': 'demo', 'rotate': False}
+    assert platform.request_to(routes.USERS_REGISTER).url.path == routes.USERS_REGISTER
+    assert 'authorization' not in platform.request_to(routes.USERS_REGISTER).headers
+    assert platform.body_to(routes.USERS_REGISTER) == {'credential': 'token', 'alias': 'demo', 'rotate': False}
     saved = read_config(config_dir(os.environ))
     assert saved is not None and saved.api_key == 'pk_new'
     out = capsys.readouterr().out
@@ -74,8 +75,8 @@ def test_a_registration_goes_to_the_platform_it_names_whatever_the_record_holds(
     run_command(register, platform_url='http://other.test')
 
     assert platform.base_url == 'http://other.test'
-    assert platform.request.url.path == routes.USERS_REGISTER
-    assert 'authorization' not in platform.request.headers
+    assert platform.request_to(routes.USERS_REGISTER).url.path == routes.USERS_REGISTER
+    assert 'authorization' not in platform.request_to(routes.USERS_REGISTER).headers
 
 
 def test_a_config_directory_that_cannot_be_named_stops_before_a_key_is_minted(platform, run_command, monkeypatch):
@@ -112,7 +113,7 @@ def test_a_registration_naming_its_platform_reads_no_key_and_no_record(platform,
 
     run_command(register, platform_url='http://other.test')
 
-    assert platform.request.url.path == routes.USERS_REGISTER
+    assert platform.request_to(routes.USERS_REGISTER).url.path == routes.USERS_REGISTER
 
 
 def test_a_registration_naming_its_platform_replaces_a_malformed_record(platform, run_command, monkeypatch):
@@ -126,7 +127,7 @@ def test_a_registration_naming_its_platform_replaces_a_malformed_record(platform
 
     run_command(register, platform_url='http://other.test')
 
-    assert platform.request.url.path == routes.USERS_REGISTER
+    assert platform.request_to(routes.USERS_REGISTER).url.path == routes.USERS_REGISTER
     saved = read_config(config_dir(os.environ))
     assert saved is not None and saved.api_key == 'pk_new'
 
@@ -139,6 +140,7 @@ WORKOS_DEVICE = {
     'device_code': 'device-1',
     'user_code': 'BCDF-GHJK',
     'verification_uri': 'https://a.authkit.app/device',
+    'verification_uri_complete': 'https://a.authkit.app/device?user_code=BCDF-GHJK',
     'interval': 0.001,
     'expires_in': 60,
 }
@@ -171,12 +173,12 @@ def test_register_without_a_credential_signs_in_through_the_provider_the_platfor
 
     run_command(register, alias='demo', plaintext_http=True)
 
-    assert platform.paths == [routes.AUTH_CONFIG, routes.USERS_REGISTER]
-    assert platform.body == {'credential': 'eyJ.access', 'alias': 'demo', 'rotate': False}
+    assert platform.paths == [routes.AUTH_CONFIG, routes.USERS_REGISTER, routes.TERMS_GET]
+    assert platform.body_to(routes.USERS_REGISTER) == {'credential': 'eyJ.access', 'alias': 'demo', 'rotate': False}
     saved = read_config(config_dir(os.environ))
     assert saved is not None and saved.api_key == 'pk_new'
     captured = capsys.readouterr()
-    assert 'BCDF-GHJK' in captured.err
+    assert WORKOS_DEVICE['verification_uri_complete'] in captured.err and 'expires in 1 minute' in captured.err
     assert 'refresh' not in captured.out + captured.err
 
 
@@ -186,8 +188,8 @@ def test_register_with_a_credential_runs_no_sign_in_and_waits_out_the_longest_ch
 
     run_command(register)
 
-    assert platform.paths == [routes.AUTH_CONFIG, routes.USERS_REGISTER]
-    assert platform.request.extensions['timeout'] == timeout_after_deadline(75.0).as_dict()
+    assert platform.paths == [routes.AUTH_CONFIG, routes.USERS_REGISTER, routes.TERMS_GET]
+    assert platform.request_to(routes.USERS_REGISTER).extensions['timeout'] == timeout_after_deadline(75.0).as_dict()
 
 
 def test_an_empty_credential_is_refused_rather_than_read_as_a_request_to_sign_in(platform, run_command, monkeypatch):
@@ -266,10 +268,24 @@ def test_a_value_of_the_wrong_kind_is_a_refusal_naming_the_field(
     assert platform.seen is None
 
 
+@pytest.mark.parametrize('credential', ['token', None], ids=['with a credential', 'signing in'])
+def test_an_alias_that_breaks_the_team_name_rule_is_refused_before_any_request(
+    platform, workos, run_command, monkeypatch, credential
+):
+    # `workos` scripts a sign-in that a refusal must not start, and unsets the credential.
+    if credential is not None:
+        monkeypatch.setenv(gateway_module.CREDENTIAL_ENV, credential)
+    with pytest.raises(CommandFailed) as raised:
+        run_command(register, alias='Rocket\u202eTeam', plaintext_http=True)
+    assert TEAM_NAME_RULE in str(raised.value) and raised.value.fault is Fault.USAGE
+    assert platform.seen is None
+
+
 def test_a_registration_whose_answer_is_lost_names_rotate_as_the_recovery(platform, run_command, monkeypatch):
     """The gateway may have minted the key before the answer was lost, so a plain retry finds no key."""
     monkeypatch.setattr(PlatformClient, 'register_timeout', lambda _self: GITHUB_REGISTER_TIMEOUT)
     platform.no_answer = httpx.ReadTimeout('no answer', request=httpx.Request('POST', f'{BASE}{routes.USERS_REGISTER}'))
+    platform.no_answer_on = routes.USERS_REGISTER
 
     with pytest.raises(CommandFailed) as raised:
         run_command(register)
@@ -288,12 +304,16 @@ def test_an_auth_config_lost_in_transit_does_not_name_rotate(platform, workos, r
     assert '--rotate' not in str(raised.value) and raised.value.fault is Fault.PLATFORM
 
 
-def test_register_says_no_key_came_back_for_an_existing_registration(platform, run_command, capsys):
+def test_register_tells_an_existing_account_to_set_its_key_and_that_rotate_stops_it(platform, run_command, capsys):
     platform.answer(EXISTING)
 
     run_command(register)
 
-    assert 'no key issued' in capsys.readouterr().out
+    # rules-allow: hardcoded-keys — the test pins the exact text that a person reads.
+    assert capsys.readouterr().out.endswith(
+        'You already have an API key. Set POSITRONIC_PLATFORM_API_KEY to it. '
+        'Lost it? Run positronic account register --rotate. This stops the old key.\n'
+    )
     # A repeat registration mints no key, so no record is written.
     assert read_config(config_dir(os.environ)) is None
 

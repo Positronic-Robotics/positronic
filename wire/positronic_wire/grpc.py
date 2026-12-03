@@ -127,13 +127,20 @@ class GrpcClientConnection(wire.ClientConnection):
             # The call is over, so no further frame leaves the iterator. Release a send waiting on one.
             self._written.put(False)
 
-    def send(self, message: bytes) -> None:
+    def send(self, message: bytes, timeout: float | None = None) -> None:
         if self._closed or self._ended:
             raise wire.PeerDisconnected(f'The session on {self._target} has ended')
         self._outbox.put(message)
         # The call's end releases this wait, so a dead connection raises here instead of blocking. The end is
         # recorded here too: the receipt queue says it once, and a later send must not wait for it again.
-        if not self._written.get():
+        try:
+            written = self._written.get(timeout=timeout)
+        except queue.Empty:
+            # Cancel the call, so the late frame never leaves and ``close`` does not wait for the server.
+            self._ended = True
+            self._responses.cancel()
+            raise TimeoutError(f'gRPC wrote no frame to {self._target} within {timeout}s') from None
+        if not written:
             self._ended = True
             raise wire.PeerDisconnected(f'{self._target} ended the session: {self._stopped_by}') from self._stopped_by
 
@@ -159,22 +166,20 @@ class GrpcClientConnection(wire.ClientConnection):
         self._received = True
         return answer
 
-    def close(self) -> str:
+    def close(self, timeout: float | None = None) -> str:
         if self._closed:
             return 'already closed'
         self._closed = True
         self._outbox.put(None)
         # The half-close ends the server's session, and the server then ends the stream. A channel closed
         # before that cuts the server's cleanup short.
-        self._reader.join(timeout=_CLOSE_TIMEOUT_SEC)
+        wait = _CLOSE_TIMEOUT_SEC if timeout is None else min(timeout, _CLOSE_TIMEOUT_SEC)
+        self._reader.join(timeout=wait)
         server_ended_stream = not self._reader.is_alive()
         self._channel.close()
         # A stream the server never ended means the server still holds this session, and the next session's
         # handshake waits on its slot.
-        return (
-            f'peer had ended the stream {self._ended}, '
-            f'server ended it within {_CLOSE_TIMEOUT_SEC}s {server_ended_stream}'
-        )
+        return f'peer had ended the stream {self._ended}, server ended it within {wait}s {server_ended_stream}'
 
 
 # The largest share of one connect attempt's budget the refusal probe may spend. Both waits fit inside

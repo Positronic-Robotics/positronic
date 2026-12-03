@@ -4,7 +4,8 @@ from ctypes import c_uint16
 
 import pimm
 from positronic.drivers import vendor_import
-from positronic.drivers.utils import Moves, grip_setpoint
+from positronic.drivers.gripper import aperture
+from positronic.drivers.utils import Moves, MoveStatus, grip_setpoint
 
 with vendor_import('pymodbus', 'Gripper support'):
     import pymodbus.client as ModbusClient
@@ -15,7 +16,7 @@ class DHGripper(pimm.ControlSystem):
         self.port = port
         self.grip = pimm.ControlSystemEmitter[float](self)
         self.target_grip = pimm.ControlSystemReceiver[float](self)
-        self.sync_move = pimm.calls.ControlSystemHandler[float, None](self)
+        self.sync_move = pimm.calls.ControlSystemHandler[float, MoveStatus](self)
         self.force = pimm.DefaultingReceiver(self, default=100)
         self.speed = pimm.DefaultingReceiver(self, default=100)
 
@@ -37,11 +38,11 @@ class DHGripper(pimm.ControlSystem):
     @staticmethod
     def _width(client) -> float:
         """How closed the fingers read back."""
-        return 1 - client.read_holding_registers(0x202, count=1, slave=1).registers[0] / 1000
+        return aperture.flip_grip(client.read_holding_registers(0x202, count=1, slave=1).registers[0] / 1000)
 
     def _command(self, client, grip: float) -> None:
         """Put ``grip`` on the fingers, at the force and speed asked for."""
-        client.write_register(0x103, c_uint16(round((1 - grip) * 1000)).value, slave=1)
+        client.write_register(0x103, c_uint16(round(aperture.flip_grip(grip) * 1000)).value, slave=1)
         client.write_register(0x101, c_uint16(self.force.value).value, slave=1)
         client.write_register(0x104, c_uint16(self.speed.value).value, slave=1)
 

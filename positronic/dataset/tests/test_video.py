@@ -1,3 +1,5 @@
+import gc
+import pickle
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -7,11 +9,26 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from av.codec.codec import UnknownCodecError
+from av.codec.context import CodecContext
+from av.error import FFmpegError
+from eval_vocabulary.episode import LEGACY_FRAMES_TIME_COLUMN
 
+from positronic.cfg import video_encoder
 from positronic.dataset.signal import Kind
 from positronic.dataset.time import Time
 from positronic.dataset.vector import RECORDED_TIME, SIGNAL_VERSION, SIGNAL_VERSION_KEY
-from positronic.dataset.video import LibavEncoder, VideoSignal, VideoSignalWriter
+from positronic.dataset.video import FrameSize, LibavEncoder, VideoSignal, VideoSignalWriter
+
+
+def _nvenc_opens() -> bool:
+    try:
+        video_encoder.nvenc_h264.instantiate().ensure_available()
+    except (UnknownCodecError, RuntimeError):
+        return False
+    return True
+
+
+NVENC_OPENS = _nvenc_opens()
 
 
 @pytest.fixture
@@ -139,6 +156,28 @@ class TestVideoSignalWriter:
             with pytest.raises(ValueError, match='Frame shape'):
                 w.append(create_frame(0, (50, 50, 3)), Time(**{RECORDED_TIME: 2000}))
 
+    def test_a_frame_must_fit_an_encoder_opened_before_it(self, writer):
+        writer.open_encoder(FrameSize(100, 100))
+        with writer as w:
+            with pytest.raises(ValueError, match='Frame shape'):
+                w.append(create_frame(0, (50, 50, 3)), Time(**{RECORDED_TIME: 1000}))
+            with pytest.raises(ValueError, match='Expected frame shape'):
+                w.append(np.zeros((100, 100), dtype=np.uint8), Time(**{RECORDED_TIME: 2000}))
+            w.append(create_frame(0, (100, 100, 3)), Time(**{RECORDED_TIME: 3000}))
+
+    def test_the_encoder_opens_once_and_only_on_an_open_writer(self, video_paths):
+        writer = VideoSignalWriter(video_paths['video'], video_paths['frames'])
+        writer.open_encoder(FrameSize(8, 8))
+        with pytest.raises(RuntimeError, match='already open'):
+            writer.open_encoder(FrameSize(8, 8))
+        writer.abort()
+        with pytest.raises(RuntimeError, match='closed writer'):
+            writer.open_encoder(FrameSize(8, 8))
+        with VideoSignalWriter(video_paths['video'], video_paths['frames']) as finished:
+            pass
+        with pytest.raises(RuntimeError, match='closed writer'):
+            finished.open_encoder(FrameSize(8, 8))
+
     def test_append_after_context_exit(self, writer):
         """Test that appending after finish raises an error."""
         frame = create_frame()
@@ -202,6 +241,19 @@ class TestVideoEncoderSeam:
         assert session.ended == 'finish'
         assert len(pq.read_table(video_paths['frames'])) == 20
 
+    def test_an_encoder_opened_before_the_first_frame_gets_every_frame(self, video_paths):
+        encoder = FakeEncoder()
+        w = VideoSignalWriter(video_paths['video'], video_paths['frames'], encoder, gop_size=12, fps=50)
+        w.open_encoder(FrameSize(6, 8))
+        assert encoder.opened == [(8, 6, 50, 12)]
+        with w:
+            for i in range(3):
+                w.append(create_frame(i, (6, 8, 3)), Time(**{RECORDED_TIME: 1000 * (i + 1)}))
+
+        assert encoder.opened == [(8, 6, 50, 12)]
+        assert encoder.sessions[0].writes == [(0, 0), (1, 1), (2, 2)]
+        assert encoder.sessions[0].ended == 'finish'
+
     def test_empty_writer_never_opens_the_encoder(self, video_paths):
         encoder = FakeEncoder()
         with VideoSignalWriter(video_paths['video'], video_paths['frames'], encoder):
@@ -262,6 +314,86 @@ class TestLibavEncoder:
         with pytest.raises(ValueError, match='not a video codec'):
             LibavEncoder(codec='aac').ensure_available()
         LibavEncoder().ensure_available()
+
+    def test_open_sets_up_the_codec_so_options_it_refuses_fail_there_and_leave_no_file(self, video_paths):
+        encoder = LibavEncoder(options=(('preset', 'no-such-preset'),))
+        with pytest.raises(FFmpegError):
+            encoder.open(video_paths['video'], 64, 64, 30, 30)
+        assert not video_paths['video'].exists()
+
+    def test_an_encoder_opened_before_its_first_frame_writes_no_file_until_a_frame(self, video_paths):
+        w = VideoSignalWriter(video_paths['video'], video_paths['frames'], LibavEncoder())
+        w.open_encoder(FrameSize(64, 64))
+        assert not video_paths['video'].exists()
+        w.abort()
+        assert not video_paths['video'].exists()
+        assert not video_paths['frames'].exists()
+
+    @staticmethod
+    def _written_video(video_path: Path, frames_index_path: Path):
+        """The frames index, the stream settings, the packet timing and the decoded frames of a written video.
+
+        libx264 can write other bytes for the same frames, and those bytes decode to the same frames.
+        """
+        with av.open(str(video_path)) as container:
+            (stream,) = container.streams.video
+            settings = (stream.codec_context.name, stream.width, stream.height, stream.format.name, stream.average_rate)
+            packets = [(p.pts, p.dts, p.is_keyframe) for p in container.demux(stream) if p.size]
+        signal = VideoSignal(video_path, frames_index_path)
+        decoded = [signal[i][0].tobytes() for i in range(len(signal))]
+        return frames_index_path.read_bytes(), settings, packets, decoded
+
+    def test_an_encoder_opened_before_the_first_frame_writes_the_same_video(self, tmp_path):
+        frames = [create_frame(i * 6, (64, 96, 3)) for i in range(40)]
+        outputs = []
+        for name, frame_size in (('lazy', None), ('early', FrameSize(64, 96))):
+            paths = (tmp_path / f'{name}.mp4', tmp_path / f'{name}.frames.parquet')
+            w = VideoSignalWriter(*paths, LibavEncoder())
+            if frame_size is not None:
+                w.open_encoder(frame_size)
+            with w:
+                for i, frame in enumerate(frames):
+                    w.append(frame, Time(**{RECORDED_TIME: 1000 * (i + 1)}))
+            outputs.append(self._written_video(*paths))
+
+        assert outputs[0] == outputs[1]
+
+    @pytest.mark.parametrize('end', ['close', 'abort'])
+    def test_a_closed_writer_releases_its_codec(self, video_paths, end):
+        def live_codecs() -> int:
+            return sum(isinstance(o, CodecContext) for o in gc.get_objects())
+
+        gc.collect()
+        before = live_codecs()
+        w = VideoSignalWriter(video_paths['video'], video_paths['frames'], LibavEncoder())
+        w.append(create_frame(0), Time(**{RECORDED_TIME: 1000}))
+        assert live_codecs() == before + 1
+        if end == 'close':
+            w.__exit__(None, None, None)
+        else:
+            w.abort()
+        assert live_codecs() == before
+
+    def test_the_check_opens_a_session_so_options_the_codec_refuses_fail_there(self):
+        with pytest.raises(RuntimeError, match='cannot open an encoder session'):
+            LibavEncoder(options=(('preset', 'no-such-preset'),)).ensure_available()
+
+    @pytest.mark.skipif(not NVENC_OPENS, reason='needs a GPU and driver that open an NVENC session')
+    def test_nvenc_writes_a_file_that_reads_back_at_every_index(self, video_paths):
+        encoder = video_encoder.nvenc_h264.instantiate()
+        frames = [create_frame(i * 4, (720, 1280, 3)) for i in range(45)]
+        with VideoSignalWriter(video_paths['video'], video_paths['frames'], encoder) as w:
+            for i, frame in enumerate(frames):
+                w.append(frame, Time(**{RECORDED_TIME: 1000 * (i + 1)}))
+
+        signal = VideoSignal(video_paths['video'], video_paths['frames'])
+        assert len(signal) == len(frames)
+        for i in (0, 29, 30, 44):
+            read, _ = signal[i]
+            assert_frames_equal(read, frames[i])
+        with av.open(str(video_paths['video'])) as container:
+            (stream,) = container.streams.video
+            assert (stream.codec_context.name, stream.codec_context.profile) == ('h264', 'High')
 
 
 class TestVideoSignalStartLastTs:
@@ -387,11 +519,26 @@ def test_video_named_timelines(video_paths, count):
         assert_frames_equal(frame, create_frame(0))
 
 
+def test_a_frames_index_is_zstd_with_delta_times(video_paths):
+    with VideoSignalWriter(video_paths['video'], video_paths['frames']) as writer:
+        for i in range(3):
+            writer.append(create_frame(i * 100), Time(camera=1000 + i * 100))
+    column = pq.ParquetFile(video_paths['frames']).metadata.row_group(0).column(0)
+    assert (column.compression, [e for e in column.encodings if e != 'RLE']) == ('ZSTD', ['DELTA_BINARY_PACKED'])
+
+
 def test_legacy_video_queries(video_paths):
     create_video_signal(video_paths, [(create_frame(40), 1000)])
-    pq.write_table(pa.table({'ts_ns': [1000], 'ts_ns.wall': [900]}), video_paths['frames'])
+    pq.write_table(pa.table({LEGACY_FRAMES_TIME_COLUMN: [1000], 'ts_ns.wall': [900]}), video_paths['frames'])
     signal = VideoSignal(video_paths['video'], video_paths['frames'])
     assert signal.timelines == (RECORDED_TIME,)
     frame, ts = signal.time[Time(**{RECORDED_TIME: 1000})]
     assert ts == Time(**{RECORDED_TIME: 1000})
     assert_frames_equal(frame, create_frame(40))
+
+
+def test_a_video_signal_pickles_after_it_reads_its_frames_index(video_paths):
+    signal = create_video_signal(video_paths, [(create_frame(10), 1000), (create_frame(200), 2000)])
+    assert signal.bounds(RECORDED_TIME) == (1000, 2000)
+    copy = pickle.loads(pickle.dumps(signal))
+    assert_frames_equal(copy[1][0], create_frame(200))

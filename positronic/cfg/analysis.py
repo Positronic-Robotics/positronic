@@ -1,3 +1,4 @@
+import re
 from collections import defaultdict
 from datetime import datetime
 from functools import partial
@@ -5,24 +6,23 @@ from functools import partial
 import configuronic as cfn
 import numpy as np
 import pos3
+from eval_vocabulary.timeline import recording_timeline
 from positronic_model_server import keys as offboard_keys
 
 import positronic.cfg.ds as base_cfg
 from pimm.logging import init_logging
-from pimm.time import RECEIVED_WORLD
 from positronic import keys
 from positronic.cfg.ds import internal
 from positronic.cfg.eval.real import tasks
 from positronic.dataset.episode import META_CREATED_TS_NS, Episode
 from positronic.dataset.time import Time
 from positronic.dataset.transforms.episode import Derive, FromValue, Group, Identity
-from positronic.dataset.vector import RECORDED_TIME
-from positronic.drivers.recording import HARNESS_WORLD
+from positronic.dataset_viewer.rerun_replay import DURATION_COLUMN, INDEX_COLUMN
+from positronic.dataset_viewer.web_app import ColumnConfig as C
+from positronic.dataset_viewer.web_app import GroupTableConfig, RendererConfig, SortConfig
+from positronic.dataset_viewer.web_app import main as server_main
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
-from positronic.server.positronic_server import ColumnConfig as C
-from positronic.server.positronic_server import GroupTableConfig, RendererConfig, SortConfig
-from positronic.server.positronic_server import main as server_main
 
 
 def task_code(ep: Episode) -> str:
@@ -51,11 +51,33 @@ def _model_label_from_path(model_type: str, checkpoint_path: str) -> str | None:
     return None
 
 
+# Keys are model ids without the provider prefix and the release date, so one model has one name on every provider.
+SHORT_MODEL_NAMES = {
+    'gpt-4.1': 'gpt4.1',
+    'gpt-6-astra': 'gpt6-astra',
+    'claude-opus-5-5': 'opus5.5',
+    'claude-fable-5-1': 'fable5.1',
+    'claude-sonnet-5-5': 'sonnet5.5',
+}
+_RELEASE_DATE = re.compile(r'-(\d{4}-\d{2}-\d{2}|\d{8})$')
+
+
+def short_model_name(model_id: str) -> str:
+    """The family and version of a `provider:model` id, or the id without prefix and date for an unknown model."""
+    name = _RELEASE_DATE.sub('', model_id.split(':', 1)[-1])
+    return SHORT_MODEL_NAMES.get(name, name)
+
+
 def model(ep: Episode) -> str:
     policy_type = ep.get(f'{policy_keys.POLICY_META}.{policy_keys.TYPE}', '')
 
+    if policy_type == policy_keys.LLM_TYPE:
+        return short_model_name(ep[f'{policy_keys.POLICY_META}.{policy_keys.MODEL}'])
+
     if policy_type == 'remote':
         server_type = ep.get(f'{policy_keys.SERVER_META}.{policy_keys.TYPE}', '')
+        if server_type == policy_keys.LLM_TYPE:
+            return short_model_name(ep[f'{policy_keys.SERVER_META}.{policy_keys.MODEL}'])
         path_label = _model_label_from_path(
             server_type, ep.get(f'{policy_keys.SERVER_META}.{policy_keys.CHECKPOINT_PATH}', '')
         )
@@ -130,9 +152,7 @@ def uph(ep: Episode) -> float | None:
     u = units(ep)
     if not u:
         return None
-    timelines = ep.timelines
-    # TODO: Remove the received.world fallback when teleoperation becomes a Harness policy.
-    timeline = next((name for name in (HARNESS_WORLD, RECEIVED_WORLD) if name in timelines), RECORDED_TIME)
+    timeline = recording_timeline(ep.timelines)
     first, last = ep.bounds(timeline)
     return u / ((last - first) / 1e9 / 3600)
 
@@ -167,9 +187,7 @@ def unified_uph(ep: Episode) -> float | None:
         items = ep['eval.successful_items']
         if items == 0:
             return None
-        timelines = ep.timelines
-        # TODO: Remove the received.world fallback when teleoperation becomes a Harness policy.
-        timeline = next((name for name in (HARNESS_WORLD, RECEIVED_WORLD) if name in timelines), RECORDED_TIME)
+        timeline = recording_timeline(ep.timelines)
         first, last = ep.bounds(timeline)
         return items / ((last - first) / 1e9 / 3600)
     if 'stacking_success' in ep:
@@ -213,8 +231,8 @@ episodes = base_cfg.transform.override(
 @cfn.config()
 def episodes_table():
     return {
-        '__index__': C(label='#', format='%d'),
-        '__duration__': C(label='Duration', format='%.1f sec'),
+        INDEX_COLUMN: C(label='#', format='%d'),
+        DURATION_COLUMN: C(label='Duration', format='%.1f sec'),
         'task_code': C(label='Task', filter=True),
         'model': C(label='Model', filter=True),
         'checkpoint': C(label='Checkpoint', filter=True),
@@ -238,9 +256,7 @@ def checkpoint_table():
         count = len(episodes)
         total_duration = 0.0
         for ep in episodes:
-            timelines = ep.timelines
-            # TODO: Remove the received.world fallback when teleoperation becomes a Harness policy.
-            timeline = next((name for name in (HARNESS_WORLD, RECEIVED_WORLD) if name in timelines), RECORDED_TIME)
+            timeline = recording_timeline(ep.timelines)
             first, last = ep.bounds(timeline)
             total_duration += (last - first) / 1e9
 
@@ -309,10 +325,7 @@ def success(episode: Episode, score_threshold: float = 0.95) -> bool:
 
     in_success = False
     success_start_ts = None
-    # TODO: Remove the received.world fallback when teleoperation becomes a Harness policy.
-    timeline = next(
-        (name for name in (HARNESS_WORLD, RECEIVED_WORLD) if name in success_signal.timelines), RECORDED_TIME
-    )
+    timeline = recording_timeline(success_signal.timelines)
 
     for value, timestamps in success_signal:
         timestamp = timestamps[timeline]
@@ -340,10 +353,7 @@ def success_time(episode: Episode, score_threshold: float = 0.95) -> float | Non
     threshold_ns = int(0.25 * 1e9)  # 0.25 seconds in nanoseconds
     in_success = False
     success_start_ts = None
-    # TODO: Remove the received.world fallback when teleoperation becomes a Harness policy.
-    timeline = next(
-        (name for name in (HARNESS_WORLD, RECEIVED_WORLD) if name in success_signal.timelines), RECORDED_TIME
-    )
+    timeline = recording_timeline(success_signal.timelines)
 
     for value, timestamps in success_signal:
         timestamp = timestamps[timeline]
@@ -426,8 +436,8 @@ stacking_episodes = base_cfg.transform.override(
 @cfn.config()
 def stacking_episodes_table():
     return {
-        '__index__': C(label='#', format='%d'),
-        '__duration__': C(label='Duration', format='%.2f sec'),
+        INDEX_COLUMN: C(label='#', format='%d'),
+        DURATION_COLUMN: C(label='Duration', format='%.2f sec'),
         'model': C(label='Model', filter=True, display=False),
         'checkpoint': C(label='CKPT', filter=True),
         'success': C(
@@ -450,9 +460,7 @@ def _effective_duration(key: str, ep: Episode) -> float:
     t = ep.get(key)
     if t is not None:
         return t
-    timelines = ep.timelines
-    # TODO: Remove the received.world fallback when teleoperation becomes a Harness policy.
-    timeline = next((name for name in (HARNESS_WORLD, RECEIVED_WORLD) if name in timelines), RECORDED_TIME)
+    timeline = recording_timeline(ep.timelines)
     first, last = ep.bounds(timeline)
     return (last - first) / 1e9
 
@@ -545,9 +553,7 @@ def calculate_units(episode: Episode) -> int:  # noqa: C901
     pose_sig = episode.signals[keys.EE_POSE]
 
     # Sample signals at 10Hz to reduce noise and computation
-    timelines = episode.timelines
-    # TODO: Remove the received.world fallback when teleoperation becomes a Harness policy.
-    timeline = next((name for name in (HARNESS_WORLD, RECEIVED_WORLD) if name in timelines), RECORDED_TIME)
+    timeline = recording_timeline(episode.timelines)
     first, last = episode.bounds(timeline)
     times = [Time(**{timeline: t}) for t in range(first, last, int(1e8))]
     if len(times) == 0:
@@ -644,9 +650,7 @@ def phail_uph(ep: Episode) -> float | None:
     items = ep.get('eval.successful_items', 0)
     if not items:
         return None
-    timelines = ep.timelines
-    # TODO: Remove the received.world fallback when teleoperation becomes a Harness policy.
-    timeline = next((name for name in (HARNESS_WORLD, RECEIVED_WORLD) if name in timelines), RECORDED_TIME)
+    timeline = recording_timeline(ep.timelines)
     duration = ep.get(eval_keys.DURATION) or (ep.bounds(timeline).finish - ep.bounds(timeline).start) / 1e9
     if not duration:
         return None
@@ -711,9 +715,7 @@ phail_inference = base_cfg.transform.override(
 def _baseline_uph(ep: Episode, items: int) -> float | None:
     if not items:
         return None
-    timelines = ep.timelines
-    # TODO: Remove the received.world fallback when teleoperation becomes a Harness policy.
-    timeline = next((name for name in (HARNESS_WORLD, RECEIVED_WORLD) if name in timelines), RECORDED_TIME)
+    timeline = recording_timeline(ep.timelines)
     first, last = ep.bounds(timeline)
     return items / ((last - first) / 1e9 / 3600)
 
@@ -888,7 +890,7 @@ phail_human_release = base_cfg.transform.override(
 @cfn.config()
 def phail_episodes_table():
     return {
-        '__index__': C(label='#', format='%d'),
+        INDEX_COLUMN: C(label='#', format='%d'),
         'model': C(label='Model', filter=True),
         'variant': C(label='Variant', filter=True),
         'eval.object': C(label='Task', filter=True),

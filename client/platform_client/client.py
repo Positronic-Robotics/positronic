@@ -15,18 +15,32 @@ from __future__ import annotations
 
 import os
 from enum import Enum, auto
+from importlib.metadata import version
 from types import TracebackType
 from typing import Any, ClassVar, Self, TypeVar
 
 import httpx
+from packaging.version import InvalidVersion, Version
 from platform_client import routes
-from platform_client.billing import BillingAccount, PurchaseListResponse, PurchaseView
+from platform_client.billing import BillingAccount, CouponRedemption, PurchaseListResponse, PurchaseView
 from platform_client.boards import BoardRef
 from platform_client.catalog import EvalListResponse, TaskListResponse
 from platform_client.errors import PlatformError
-from platform_client.eval_plan import REVEAL_REGISTRY_PASSWORD, EvalPlan
+from platform_client.eval_plan import REVEAL_SECRETS, EvalPlan
 from platform_client.identity_providers import longest_register_timeout
-from platform_client.ids import ApiKey, OrgSlug, PurchaseId, SubmissionId
+from platform_client.ids import ApiKey, CouponCode, LeaderboardVersionId, OrgSlug, PurchaseId, SubmissionId
+from platform_client.leaderboards import (
+    LeaderboardChartsResponse,
+    LeaderboardEpisodesResponse,
+    LeaderboardEvalListResponse,
+    LeaderboardListResponse,
+    LeaderboardModelsResponse,
+    LeaderboardProgressResponse,
+    LeaderboardRef,
+    LeaderboardResponse,
+    LeaderboardTag,
+    LeaderboardTaskId,
+)
 from platform_client.requests import (
     DEFAULT_PURCHASE_PAGE_SIZE,
     BillingOrgQuery,
@@ -34,6 +48,11 @@ from platform_client.requests import (
     BillingPurchaseGetQuery,
     BillingPurchaseListQuery,
     CancelRequest,
+    CouponRedeemRequest,
+    LeaderboardChartsQuery,
+    LeaderboardListQuery,
+    LeaderboardPartQuery,
+    LeaderboardQuery,
     RankingsQuery,
     RegisterRequest,
     SubmissionArtifactsQuery,
@@ -53,6 +72,16 @@ from platform_client.responses import (
     SubmissionListResponse,
     SubmissionView,
 )
+from platform_client.terms import (
+    AcceptTermsRequest,
+    Program,
+    ProgramEntry,
+    ProgramEntryResponse,
+    ProgramQuery,
+    Terms,
+    TermsResponse,
+)
+from positronic_evals.evals import EvalRef
 from pydantic import BaseModel, TypeAdapter
 
 M = TypeVar('M', bound=BaseModel)
@@ -65,6 +94,14 @@ DEFAULT_PLATFORM_URL = 'https://platform.positronic.ro'
 # What an authenticated call sends, what `users.register` must not, and what a caller's own client
 # may therefore not default — three places that have to agree.
 AUTH_HEADER = 'Authorization'
+
+# The header every request carries, naming this client's version.
+CLIENT_VERSION_HEADER = 'X-Positronic-Client-Version'
+# The header an answer names its platform's contract version under: the version of this package it is built against.
+PLATFORM_VERSION_HEADER = 'X-Positronic-Platform-Version'
+CLIENT_VERSION = Version(version('positronic-platform-client'))
+# The oldest contract this client reads.
+MIN_PLATFORM_VERSION = Version('0.40.0')
 
 API_URL_ENV = 'POSITRONIC_PLATFORM_URL'
 API_KEY_ENV = 'POSITRONIC_PLATFORM_API_KEY'
@@ -157,6 +194,7 @@ class PlatformClient:
                 )
         self._client = client
         self.api_key = resolve_api_key(api_key)
+        self._platform_version_checked = False
 
     @property
     def base_url(self) -> str:
@@ -197,6 +235,19 @@ class PlatformClient:
     def me(self) -> MeResponse:
         return self._get(routes.USERS_ME, MeResponse)
 
+    def program_terms(self, program: Program) -> Terms | None:
+        """The current terms of `program`, or None where it has none. It sends no key."""
+        return self._get(routes.TERMS_GET, TermsResponse, query=ProgramQuery(program=program), auth=Auth.NONE).terms
+
+    def program_entry(self, program: Program) -> ProgramEntry | None:
+        """The caller's entry in `program`, which holds the terms version it accepted last."""
+        return self._get(routes.PROGRAMS_ENTRY, ProgramEntryResponse, query=ProgramQuery(program=program)).entry
+
+    def accept_platform_terms(self, version: str) -> ProgramEntry:
+        """Record that the person accepted the platform terms of `version`. A repeat keeps the time of the first
+        acceptance."""
+        return self._post(routes.PLATFORM_ACCEPT_TERMS, AcceptTermsRequest(terms_version=version), ProgramEntry)
+
     def billing_account(self, org: OrgSlug) -> BillingAccount:
         return self._get(routes.BILLING_ACCOUNT, BillingAccount, query=BillingOrgQuery(org=org))
 
@@ -213,9 +264,14 @@ class PlatformClient:
         query = BillingPurchaseListQuery(org=org, after=after, limit=limit)
         return self._get(routes.BILLING_PURCHASES_LIST, PurchaseListResponse, query=query)
 
+    def redeem_coupon(self, code: CouponCode) -> CouponRedemption:
+        """Add the credits of a coupon to the caller's personal organization. The platform refuses a code that is
+        unknown, used, expired or revoked."""
+        return self._post(routes.BILLING_COUPONS_REDEEM, CouponRedeemRequest(code=code), CouponRedemption)
+
     def create_submission(self, plan: EvalPlan) -> SubmissionCreateResponse:
-        """Run one plan. A plan that states its own tasks needs a customer grant: a key without one
-        is refused `forbidden`."""
+        """Run one plan. A plan that states its own tasks runs for an organization of the caller. The
+        caller's personal organization runs one with no customer grant."""
         return self._post(routes.SUBMISSIONS_CREATE, plan, SubmissionCreateResponse)
 
     def resolve_plan(self, plan: EvalPlan) -> ResolvedPlan:
@@ -242,6 +298,7 @@ class PlatformClient:
         self,
         submission_id: SubmissionId,
         *,
+        eval: EvalRef | None = None,
         prefix: str | None = None,
         after: str | None = None,
         limit: int | None = None,
@@ -249,9 +306,12 @@ class PlatformClient:
         """One page of the objects a finished submission wrote, in key order.
 
         `prefix` keeps the page to one directory under the submission, and a page's `next` is the
-        `after` of the page behind it. A submission short of finished is refused `bad_request`.
+        `after` of the page behind it. A failed submission that carries `scores` lists too. Any other
+        submission short of finished is refused `bad_request`. `eval` picks one eval of a submission of several;
+        None lists the records of its first eval. An eval the submission does not run is refused `bad_request`. A
+        platform that sends no `evals` on a view ignores `eval`.
         """
-        query = SubmissionArtifactsQuery(id=submission_id, prefix=prefix, after=after, limit=limit)
+        query = SubmissionArtifactsQuery(id=submission_id, eval=eval, prefix=prefix, after=after, limit=limit)
         return self._get(routes.SUBMISSIONS_ARTIFACTS, ArtifactListResponse, query=query)
 
     def cancel_submission(self, request: CancelRequest) -> CancelResponse:
@@ -266,12 +326,57 @@ class PlatformClient:
         """The boards this caller can read: the public ones, plus their tenant's once a key is set."""
         return self._get(routes.RANKINGS_LIST, BoardListResponse, auth=Auth.OPTIONAL)
 
+    def list_leaderboards(self, tag: LeaderboardTag) -> LeaderboardListResponse:
+        """The leaderboards of one tag, in the order of their positions in it."""
+        query = LeaderboardListQuery(tag=tag)
+        return self._get(routes.LEADERBOARDS_LIST, LeaderboardListResponse, query=query, auth=Auth.NONE)
+
+    def list_leaderboard_evals(self, tag: LeaderboardTag) -> LeaderboardEvalListResponse:
+        """The leaderboards of one tag, read for the slug and the eval of each alone."""
+        query = LeaderboardListQuery(tag=tag)
+        return self._get(routes.LEADERBOARDS_LIST, LeaderboardEvalListResponse, query=query, auth=Auth.NONE)
+
+    def get_leaderboard(self, leaderboard: LeaderboardRef) -> LeaderboardResponse:
+        """One leaderboard and its rows. The parts of the same version take the `version` it answers."""
+        query = LeaderboardQuery(leaderboard=leaderboard)
+        return self._get(routes.LEADERBOARDS_GET, LeaderboardResponse, query=query, auth=Auth.NONE)
+
+    def leaderboard_charts(
+        self,
+        leaderboard: LeaderboardRef,
+        *,
+        version: LeaderboardVersionId | None = None,
+        task: LeaderboardTaskId | None = None,
+    ) -> LeaderboardChartsResponse:
+        """The charts over one task, or over every task."""
+        query = LeaderboardChartsQuery(leaderboard=leaderboard, version=version, task=task)
+        return self._get(routes.LEADERBOARDS_CHARTS, LeaderboardChartsResponse, query=query, auth=Auth.NONE)
+
+    def leaderboard_episodes(
+        self, leaderboard: LeaderboardRef, *, version: LeaderboardVersionId | None = None
+    ) -> LeaderboardEpisodesResponse:
+        """Every episode that the leaderboard lists."""
+        query = LeaderboardPartQuery(leaderboard=leaderboard, version=version)
+        return self._get(routes.LEADERBOARDS_EPISODES, LeaderboardEpisodesResponse, query=query, auth=Auth.NONE)
+
+    def leaderboard_progress(
+        self, leaderboard: LeaderboardRef, *, version: LeaderboardVersionId | None = None
+    ) -> LeaderboardProgressResponse:
+        """The progress panels of each row."""
+        query = LeaderboardPartQuery(leaderboard=leaderboard, version=version)
+        return self._get(routes.LEADERBOARDS_PROGRESS, LeaderboardProgressResponse, query=query, auth=Auth.NONE)
+
+    def leaderboard_models(self) -> LeaderboardModelsResponse:
+        """The model families that a leaderboard row can name."""
+        return self._get(routes.LEADERBOARDS_MODELS, LeaderboardModelsResponse, auth=Auth.NONE)
+
     def catalog_evals(self) -> EvalListResponse:
-        """The evals a plan names, for this key's grant. The catalogue expands one into its tasks."""
+        """The evals a plan of this key may name. The catalogue expands one into its tasks."""
         return self._get(routes.CATALOG_EVALS, EvalListResponse)
 
     def catalog_tasks(self) -> TaskListResponse:
-        """The tasks a plan may compose, for this key's grant. A key with no customer grant is refused `forbidden`."""
+        """The tasks a plan may compose, for each organization of this key. A key in no organization is refused
+        `forbidden`."""
         return self._get(routes.CATALOG_TASKS, TaskListResponse)
 
     # --- plumbing ----------------------------------------------------------------------------
@@ -290,13 +395,39 @@ class PlatformClient:
         auth: Auth = Auth.REQUIRED,
         timeout: httpx.Timeout | None = None,
     ) -> M:
-        # This dump reveals the registry password. Every other dump masks it.
-        body = request.model_dump(mode='json', context={REVEAL_REGISTRY_PASSWORD: True})
+        # A write is applied before its answer names the platform's version, so the version is read first.
+        if not self._platform_version_checked:
+            self.auth_config()
+        # This dump reveals the secrets a request carries. Every other dump masks them.
+        body = request.model_dump(mode='json', context={REVEAL_SECRETS: True})
         # None keeps the client's own timeout.
         sent = self._send(
             'POST', path, json=body, auth=auth, timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout
         )
         return model.model_validate_json(sent.content)
+
+    @staticmethod
+    def _require_platform_version(response: httpx.Response) -> None:
+        """Refuse an answer from a platform that serves a contract older than `MIN_PLATFORM_VERSION`."""
+        named = response.headers.get(PLATFORM_VERSION_HEADER)
+        try:
+            served = Version(named) if named is not None else None
+        except InvalidVersion:
+            served = None
+        if served is not None and served >= MIN_PLATFORM_VERSION:
+            return
+        if named is None:
+            serves = 'a contract too old to name its version'
+        elif served is None:
+            serves = f'a contract it names as {named!r}, which is not a version'
+        else:
+            serves = f'contract {served}'
+        raise PlatformError.synthesized(
+            response.status_code,
+            f'{response.request.url.host} serves {serves}; positronic-platform-client {CLIENT_VERSION} '
+            f'needs {MIN_PLATFORM_VERSION} or later. Use a client older than {MIN_PLATFORM_VERSION}, or ask the '
+            'platform operator to upgrade the platform',
+        )
 
     def _send(
         self, method: str, path: str, *, query: BaseModel | None = None, auth: Auth = Auth.REQUIRED, **kwargs: Any
@@ -305,7 +436,7 @@ class PlatformClient:
         # value, which the gateway would have to tell apart from a caller that meant the empty string.
         if query is not None:
             kwargs['params'] = query.model_dump(mode='json', exclude_none=True)
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = {CLIENT_VERSION_HEADER: str(CLIENT_VERSION)}
         if auth is Auth.REQUIRED and self.api_key is None:
             raise ValueError(f'{path} needs an API key: pass api_key=, set {API_KEY_ENV}, or call register() first')
         if auth is not Auth.NONE and self.api_key is not None:
@@ -320,6 +451,9 @@ class PlatformClient:
                 # A failure need not carry an envelope at all: a proxy's HTML 502 arrives here too.
                 payload = response.text
             raise PlatformError.from_payload(response.status_code, payload)
+        # Only a 2xx: a proxy's error page names no version, and calling it an old platform would hide the fault.
+        self._require_platform_version(response)
+        self._platform_version_checked = True
         return response
 
     def close(self) -> None:

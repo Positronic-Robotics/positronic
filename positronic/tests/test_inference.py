@@ -23,17 +23,18 @@ from websockets.sync.client import connect
 import pimm
 from pimm.shared_memory import NumpySMAdapter
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, RECEIVED_WALL, RECEIVED_WORLD
-from positronic import keys, wire
-from positronic.dataset.local_dataset import LocalDataset
+from positronic import inference, keys, wire
+from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter, load_all_datasets
 from positronic.dataset.serializers import Serializers
+from positronic.dataset.tests.utils import InMemoryS3
 from positronic.dataset.video import VideoSignal
 from positronic.drivers import keyboard
 from positronic.drivers.recording import HARNESS_WALL, HARNESS_WORLD
 from positronic.eval import Embodiment, Observation, Task
 from positronic.eval import keys as eval_keys
 from positronic.gui.station import Episode, Outcome, Phase, Verdict
-from positronic.gui.web import EndBody, InstructionBody, StationConsole, Status
-from positronic.inference import KeyboardOperator, real, web
+from positronic.gui.web import EndBody, EpisodeInstructionBody, InstructionBody, StationConsole, Status
+from positronic.inference import KeyboardOperator, real, stats, web
 from positronic.policy import Policy
 from positronic.policy.base import Step
 from positronic.policy.harness import Harness, Rollout
@@ -69,6 +70,30 @@ class _IdlePolicy(Policy):
                 obs = yield Step({}, runtime.time_ns + 100_000_000)
         finally:
             self.closed = True
+
+
+def test_stats_writes_nothing_to_the_prefix_it_reads(tmp_path, monkeypatch):
+    storage = InMemoryS3()
+    monkeypatch.setattr(pos3._Mirror, '_get_client', lambda self, profile=None: storage)
+    recorded = tmp_path / 'recorded'
+    with LocalDatasetWriter(recorded) as w, w.new_episode() as ew:
+        ew.set_static('eval.object', 'cube')
+    for path in recorded.rglob('*'):
+        if path.is_file():
+            storage.objects['recordings', f'run/{path.relative_to(recorded)}'] = path.read_bytes()
+    expected = dict(storage.objects)
+    uploaded_meanwhile = ('recordings', 'run/000000000000/000000000001/meta.json')
+    expected[uploaded_meanwhile] = b'{}'
+
+    def load_while_a_run_uploads(path):
+        storage.objects[uploaded_meanwhile] = b'{}'
+        return load_all_datasets(path)
+
+    monkeypatch.setattr(inference, 'load_all_datasets', load_while_a_run_uploads)
+    with pos3.mirror(cache_root=str(tmp_path / 'cache'), show_progress=False):
+        stats(output_dir='s3://recordings/run/', fields=['eval.object'])
+
+    assert storage.objects == expected
 
 
 @pytest.mark.timeout(30.0)
@@ -116,14 +141,14 @@ def test_a_keypress_opens_an_episode_and_another_ends_it(monkeypatch, caplog):
 
     assert policy.observations, 'the episode never opened'
     assert policy.observations[0][keys.TASK] == 'pick up the cube'
-    assert eval_keys.ENDED_BY_OPERATOR in caplog.text
+    assert eval_keys.EndedBy.OPERATOR in caplog.text
     assert policy.closed
 
 
 def test_a_task_failure_is_reported_without_stopping_the_operator(monkeypatch, caplog):
     presses = iter(['s'])
     monkeypatch.setattr(keyboard, 'key_reader', partial(nullcontext, lambda: next(presses, None)))
-    operator = KeyboardOperator(lambda: Task(instruction_source='pick', timeout_sec=None), _IdlePolicy(), None)
+    operator = KeyboardOperator(lambda: Task(instruction='pick', timeout_sec=None), _IdlePolicy(), None)
     with pimm.World(virtual_time=True) as world:
         handler = world.pair(operator.perform_task)
 
@@ -138,7 +163,7 @@ def test_a_task_failure_is_reported_without_stopping_the_operator(monkeypatch, c
 
 def test_the_operator_declines_a_press_while_an_episode_runs(monkeypatch, caplog):
     """One episode at a time is the operator's own rule: the second press never reaches the harness."""
-    task = Task(instruction_source='pick', timeout_sec=None)
+    task = Task(instruction='pick', timeout_sec=None)
     presses = iter(['s', 's'])
     monkeypatch.setattr(keyboard, 'key_reader', partial(nullcontext, lambda: next(presses, None)))
     operator = KeyboardOperator(lambda: task, _IdlePolicy(), None)
@@ -218,7 +243,26 @@ class _MarkingPolicy(Policy):
             if self._camera_key is not None:
                 frames_seen.add(obs[self._camera_key].tobytes())
             if steps >= 5 and (self._camera_key is None or len(frames_seen) >= 5):
-                (self._marks / f'episode-{number}').touch()
+                (self._marks / f'episode-{number}').write_text(obs[keys.TASK])
+
+
+class _ProcessCheckedWriter(LocalDatasetWriter):
+    def __init__(self, root: Path, *, owner_pid: int, events: Path):
+        super().__init__(root)
+        self.owner_pid = owner_pid
+        self.events = events
+
+    def __enter__(self):
+        assert os.getpid() == self.owner_pid
+        super().__enter__()
+        with self.events.open('a') as stream:
+            stream.write('open\n')
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        super().__exit__(exc_type, exc, tb)
+        with self.events.open('a') as stream:
+            stream.write('close\n')
 
 
 def _serve_station(port: int, output_dir: Path, marks: Path) -> None:
@@ -239,6 +283,7 @@ def _serve_station(port: int, output_dir: Path, marks: Path) -> None:
             make_trial('pick up the cube'),
             output_dir=str(output_dir),
             port=port,
+            dataset_factory=partial(_ProcessCheckedWriter, owner_pid=os.getpid(), events=marks / 'writer-events'),
         )
 
 
@@ -251,9 +296,14 @@ def _wait_for(condition: Callable[[], Any], what: str, timeout: float = 90.0) ->
     raise AssertionError(f'timed out waiting for {what}')
 
 
-def _run_episode(base: str, marks: Path, number: int, verdict: Verdict) -> Episode:
-    httpx.post(f'{base}/episode/start').raise_for_status()
-    _wait_for((marks / f'episode-{number}').exists, f'episode {number} to open')
+def _run_episode(base: str, marks: Path, number: int, verdict: Verdict, update: str | None = None) -> Episode:
+    start = httpx.post(f'{base}/episode/start').raise_for_status()
+    mark = marks / f'episode-{number}'
+    _wait_for(mark.exists, f'episode {number} to open')
+    if update is not None:
+        edit = EpisodeInstructionBody(generation=Status.model_validate(start.json()).run.generation, text=update)
+        httpx.post(f'{base}/episode/instruction', json=edit.model_dump()).raise_for_status()
+        _wait_for(lambda: mark.read_text() == update, 'the policy to observe the live edit')
     httpx.post(f'{base}/episode/end', json=EndBody(verdict=verdict).model_dump(mode='json')).raise_for_status()
 
     def closed() -> Status | None:
@@ -277,6 +327,7 @@ def test_the_web_console_records_each_episode_with_its_instruction_and_verdict(t
     try:
         status = _wait_for(lambda: (s := read_status(base)) and s.cameras[0].live and s, 'the camera to be live')
         assert status.run.configured == 'pick up the cube'
+        assert not (marks / 'writer-events').exists()
         with connect(f'ws://127.0.0.1:{port}/video/{keys.WRIST_IMAGE}', open_timeout=10) as tile:
             codec, _init, fragment = (tile.recv(timeout=10) for _ in range(3))
             assert isinstance(codec, str) and codec.startswith('avc1.')
@@ -286,9 +337,12 @@ def test_the_web_console_records_each_episode_with_its_instruction_and_verdict(t
         httpx.post(f'{base}/instruction', json=override).raise_for_status()
         last_frame = -1
         for number, verdict in enumerate((Outcome.PASS, Outcome.FAIL), start=1):
-            assert _run_episode(base, marks, number, verdict).outcome is verdict
+            update = 'put down the cube' if number == 1 else None
+            assert _run_episode(base, marks, number, verdict, update).outcome is verdict
             dataset = LocalDataset(output_dir)
             assert len(dataset) == number
+            expected = ['pick up the red cube'] + ([update] if update is not None else [])
+            assert [text for text, _ in dataset[number - 1][eval_keys.INSTRUCTION]] == expected
             camera = dataset[number - 1][keys.WRIST_IMAGE]
             assert isinstance(camera, VideoSignal)
             assert len(camera) >= 5
@@ -324,11 +378,13 @@ def test_the_web_console_records_each_episode_with_its_instruction_and_verdict(t
             run.kill()
 
     first, second = (episode.static for episode in LocalDataset(output_dir))
-    assert first[keys.TASK] == 'pick up the red cube'
+    assert (marks / 'writer-events').read_text().splitlines() == ['open', 'close', 'open', 'close']
+    assert first[keys.TASK] == 'put down the cube'
+    assert second[keys.TASK] == 'pick up the red cube'
     assert first[eval_keys.INSTRUCTION_OVERRIDDEN] is True
     assert first[eval_keys.TRIAL_INDEX] == 0
     assert first[eval_keys.SUCCESS] is True
-    assert first[eval_keys.ENDED_BY] == eval_keys.ENDED_BY_OPERATOR
+    assert first[eval_keys.ENDED_BY] == eval_keys.EndedBy.OPERATOR
     assert second[eval_keys.TRIAL_INDEX] == 1
     assert second[eval_keys.SUCCESS] is False
 
@@ -351,16 +407,16 @@ def test_an_early_verdict_is_discarded_and_a_retry_can_end_the_running_episode(r
 
         def script(clock):
             answers.append(caller(Rollout(Task('pick', 0.05), policy, None)))
-            done.emit({eval_keys.ENDED_BY: eval_keys.ENDED_BY_OPERATOR, eval_keys.SUCCESS: True})
+            done.emit({eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.SUCCESS: True})
             yield from wait(lambda: policy.observations, 'an observation', clock)
             if retry:
-                done.emit({eval_keys.ENDED_BY: eval_keys.ENDED_BY_OPERATOR, eval_keys.SUCCESS: True})
+                done.emit({eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.SUCCESS: True})
             yield from wait(answers[0].done, 'the answer', clock)
 
         drive_scheduler(world.start([harness, *embodiment.control_systems, PageOperator(script)]))
     assert policy.observations
     expected = (
-        {eval_keys.ENDED_BY: eval_keys.ENDED_BY_OPERATOR, eval_keys.SUCCESS: True, eval_keys.TERMINATED: True}
+        {eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.SUCCESS: True, eval_keys.TERMINATED: True}
         if retry
         else {eval_keys.TERMINATED: False}
     )

@@ -25,7 +25,7 @@ GR00T and OpenPI training scripts expect the 0.3.3 LeRobot dataset format, so th
 
 ```bash
 cd docker && docker compose run --rm lerobot-0_3_3-convert convert \
-  --dataset.dataset=.local \
+  --dataset.dataset=@positronic.cfg.ds.local \
   --dataset.dataset.path=~/datasets/stack_cubes_raw \
   --dataset.codec=@positronic.vendors.lerobot_0_3_3.codecs.ee \
   --output_dir=~/datasets/lerobot/stack_cubes
@@ -35,13 +35,13 @@ cd docker && docker compose run --rm lerobot-0_3_3-convert convert \
 
 | Parameter | Description | Example |
 |-----------|-------------|---------|
-| `--dataset.dataset` | Dataset configuration | `.local` for local directories, `@positronic.cfg.phail.v1_0.ds.teleop` for public datasets |
-| `--dataset.dataset.path` | Path to raw Positronic dataset (only for `.local`, not needed for phail datasets) | `~/datasets/stack_cubes_raw` |
+| `--dataset.dataset` | Dataset configuration | `@positronic.cfg.ds.local` for local directories, `@positronic.cfg.phail.v1_0.ds.teleop` for public datasets |
+| `--dataset.dataset.path` | Path to raw Positronic dataset (only for `@positronic.cfg.ds.local`, not needed for phail datasets) | `~/datasets/stack_cubes_raw` |
 | `--dataset.codec` | Codec for observation/action encoding | `@positronic.vendors.lerobot_0_3_3.codecs.ee` |
 | `--output_dir` | Destination for converted dataset | `~/datasets/lerobot/stack_cubes` or `s3://bucket/path` |
 | `--task` | (Optional) Task description to embed | `"pick up the green cube"` |
 
-**Note:** `--dataset.dataset.path` is only required when providing your own local datasets (with `--dataset.dataset=.local`). For available phail datasets (like `@positronic.cfg.ds.sim.sim_stack_cubes`), this parameter is not needed.
+**Note:** `--dataset.dataset.path` is only required when providing your own local datasets (with `--dataset.dataset=@positronic.cfg.ds.local`). For available phail datasets (like `@positronic.cfg.ds.sim.sim_stack_cubes`), this parameter is not needed.
 
 ### Available Public Datasets
 
@@ -69,7 +69,7 @@ See the [Codecs Guide](../positronic/policy/codecs/README.md) for detailed codec
 |-------|---------------|
 | **SmolVLA / LeRobot 0.4.x** | `ee`, `joints` (512x512 images) |
 | **LeRobot ACT (0.3.3)** | `ee`, `joints`, `ee_traj`, `joints_traj` |
-| **GR00T N1.7** | `droid`, `droid_three_cameras` |
+| **GR00T N1.7** | `droid`, `droid_three_cameras`, `droid_molmo`, `droid_molmo_three_cameras` |
 | **OpenPI** | `ee`, `ee_joints`, `droid` |
 
 ### S3 Support
@@ -90,7 +90,7 @@ To add more data to an existing LeRobot dataset:
 ```bash
 cd docker && docker compose run --rm lerobot-0_3_3-convert append \
   --output_dir=~/datasets/lerobot/stack_cubes \
-  --dataset.dataset=.local \
+  --dataset.dataset=@positronic.cfg.ds.local \
   --dataset.dataset.path=~/datasets/stack_cubes_new \
   --dataset.codec=@positronic.vendors.lerobot_0_3_3.codecs.ee
 ```
@@ -182,6 +182,7 @@ Start an inference server that exposes a unified API over a WebSocket or a gRPC 
 ```bash
 cd docker && docker compose run --rm --service-ports lerobot-server ee \
   --model.checkpoints_dir=~/checkpoints/lerobot/experiment_v1/ \
+  --pipeline.ee_frame=@positronic.cfg.codecs.gripper_frame \
   --websocket.served_address.port=8000
 ```
 
@@ -190,6 +191,7 @@ cd docker && docker compose run --rm --service-ports lerobot-server ee \
 ```bash
 cd docker && docker compose run --rm --service-ports lerobot-0_3_3-server ee \
   --model.checkpoints_dir=~/checkpoints/lerobot/experiment_v1/ \
+  --pipeline.ee_frame=@positronic.cfg.codecs.gripper_frame \
   --websocket.served_address.port=8000
 ```
 
@@ -205,7 +207,7 @@ cd docker && docker compose run --rm --service-ports -v "$PWD/groot-data:/data" 
 ```bash
 cd docker && docker compose run --rm --service-ports openpi-server ee \
   --model.checkpoints_dir=~/checkpoints/openpi/pi05_positronic_lowmem/experiment_v1/ \
-  --pipeline.ee_frame=None
+  --pipeline.ee_frame=@positronic.cfg.codecs.gripper_frame
 ```
 
 ### Server Parameters
@@ -216,7 +218,7 @@ cd docker && docker compose run --rm --service-ports openpi-server ee \
 | `--model.checkpoints_dir` | Path to experiment directory (contains checkpoint folders) | `~/checkpoints/lerobot/experiment_v1/` |
 | `--model.model_source` | GR00T: Hugging Face model or experiment directory | `hf://nvidia/GR00T-N1.7-DROID` |
 | `--model.checkpoint` | (Optional) Specific checkpoint ID to load | `10000`, `20000` |
-| `--pipeline.ee_frame` | OpenPI only: the EE frame the checkpoint speaks, relative to the rig's `default` | `None` |
+| `--pipeline.ee_frame` | LeRobot and OpenPI: the EE frame the checkpoint speaks, as an offset from a site of the rig's model. Required on a pose pipeline; a pipeline that speaks joints only sets `None` | `@positronic.cfg.codecs.gripper_frame` |
 | `--websocket.served_address.port` | WebSocket wire port | `8000` (default) |
 | `--websocket.served_address.host` | WebSocket wire host | `0.0.0.0` (default, binds to all interfaces) |
 | `--websocket.served_address` | The address that wire binds; `@positronic.offboard.server.socket_at` binds a Unix socket, which takes `.uds` and names no host and no port | `--websocket.served_address=@positronic.offboard.server.socket_at --websocket.served_address.uds=/run/policy.sock` |
@@ -246,11 +248,12 @@ See [Inference Guide](inference.md) for detailed deployment and evaluation patte
 ### Experiment Workflow
 
 ```bash
-# 1. Collect demonstrations
-uv run positronic-data-collection sim --output_dir=~/datasets/my_task
+# 1. Collect demonstrations (with `positronic teleop` running, see the Teleoperation Guide)
+uv run positronic eval run --eval=@positronic.cfg.eval.sim.positronic.stack_cubes_collect \
+  --policy=@positronic.cfg.policy.teleop_collect --output_dir=~/datasets/my_task
 
 # 2. Review in viewer
-uv run positronic-server --dataset.path=~/datasets/my_task
+uv run positronic-dataset-viewer --dataset.path=~/datasets/my_task
 
 # 3. Bake dataset into LeRobot format
 cd docker && docker compose run --rm lerobot-convert convert \
@@ -267,7 +270,8 @@ cd docker && docker compose run --rm lerobot-train expert_only \
 
 # 5. Evaluate
 cd docker && docker compose run --rm --service-ports lerobot-server ee \
-  --model.checkpoints_dir=~/checkpoints/lerobot/baseline_v1/ &
+  --model.checkpoints_dir=~/checkpoints/lerobot/baseline_v1/ \
+  --pipeline.ee_frame=@positronic.cfg.codecs.gripper_frame &
 
 uv run positronic eval run --eval=.sim.positronic.stack_cubes \
   --policy=.remote \

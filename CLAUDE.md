@@ -4,6 +4,8 @@
   what this repository builds on top of it
 - Read `CODE_RULES.md` before writing code here — the named rules it carries govern authoring, not only
   review, and `check-rules` is how you check a change against them
+- Read `utilities/API_OWNER_REVIEW.md` before you change an API that the API owner guards. Agree on the problem
+  and the planned change with the API owner before you write the change
 - Don't restore code that you wrote and I deleted
 - Fix a defect when you find it, whether or not a current path reaches it. An unexercised wrong path
   produces no signal until something depends on it, so the failure surfaces later and further from its
@@ -47,8 +49,10 @@
   two classes become structurally identical only after their serializers are unified — merge them)
 
 # Code style
-- No imports inside functions/methods; always place imports at the top of the file
-- Exception: circular dependencies or cases with no other resolution
+- Put imports at the top of the file. Do not import inside a function or method, except in two cases
+- A large dependency that the usual paths do not need: import it inside the function that uses it, and mark the
+  import `# noqa: PLC0415`
+- A circular dependency, or a case with no other resolution
 - No `hasattr`/`getattr` hacks for type dispatch; use `isinstance` with proper base classes or protocols
 - Judge names at the call site (`ds`, `teleop` — not `dataset`, `teleoperation`) and against the roadmap
   (`mujoco_franka`, not `sim` — more sims will exist)

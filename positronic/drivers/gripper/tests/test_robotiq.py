@@ -1,16 +1,19 @@
-"""What the Robotiq driver logs of the gripper's status, and how it re-activates the gripper when asked."""
+"""What the Robotiq driver logs of the gripper's status, how it re-activates the gripper when asked, and how it
+holds a lost gripper until a call activates it again."""
 
 import logging
+from enum import Enum, auto
 from types import SimpleNamespace
 
 import pytest
 
 import pimm
 from pimm.tests.testing import MockClock, wire_call
+from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.gripper import robotiq
 from positronic.drivers.gripper.robotiq import Activation, Fingers
 from positronic.drivers.roboarm.tests.fakes import StopFlag
-from positronic.drivers.utils import RecoveryOutcome
+from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 ACTIVATION_READS = 3
@@ -28,7 +31,9 @@ class FakeBus:
     leaves the fingers open, obeying again, and with the fault byte ``fault_after_activation``. With
     ``completes`` off the activation never ends. A position request moves the fingers ``STEP`` counts a read,
     to no more than ``SHUT``, and closing stops at ``object_at``. With ``obeying`` off the fingers stay where
-    they stand, and the gripper reports them at the request. A read raises ``raises`` once it is set.
+    they stand, and the gripper reports them at the request. A read raises ``raises`` once it is set, and
+    answers with an exception response while ``refuses`` is on, and a write while ``refuses_writes`` is on.
+    ``connect`` answers ``answers``.
     """
 
     def __init__(self, object_at: int | None = None):
@@ -41,6 +46,9 @@ class FakeBus:
         self.fault = 0
         self.position = 0
         self.raises: Exception | None = None
+        self.refuses = False
+        self.refuses_writes = False
+        self.answers = True
         self._act = False
         self._go = False
         self._requested = 0
@@ -49,13 +57,15 @@ class FakeBus:
         self._fingers = Fingers.AT_REQUEST
 
     def connect(self) -> bool:
-        return True
+        return self.answers
 
     def close(self) -> None:
         pass
 
-    def write_registers(self, address: int, values: list[int], device_id: int) -> None:
+    def write_registers(self, address: int, values: list[int], device_id: int) -> SimpleNamespace:
         assert (address, device_id) == (0x03E8, 9)
+        if self.refuses_writes:
+            return SimpleNamespace(isError=lambda: True)
         self.writes.append(list(values))
         action = values[0] >> 8
         act, self._go = bool(action & 0x01), bool(action & 0x08)
@@ -67,22 +77,26 @@ class FakeBus:
         if self._go:
             self._requested = values[1] & 0xFF
             self._fingers = Fingers.MOVING
+        return SimpleNamespace(isError=lambda: False)
 
     def read_input_registers(self, address: int, count: int, device_id: int) -> SimpleNamespace:
         assert (address, count, device_id) == (0x07D0, 3, 9)
         if self.raises is not None:
             raise self.raises
+        if self.refuses:
+            return SimpleNamespace(registers=[], isError=lambda: True)
         self._step()
         status = self._fingers.value << 6 | self._activation.value << 4 | self._go << 3 | self._act
-        return SimpleNamespace(registers=[status << 8, self.fault << 8 | self._requested, self.position << 8])
+        registers = [status << 8, self.fault << 8 | self._requested, self.position << 8]
+        return SimpleNamespace(registers=registers, isError=lambda: False)
 
     def _step(self) -> None:
         if self._activation is Activation.IN_PROGRESS:
             if self.completes:
                 self._activation_left -= 1
                 if self._activation_left == 0:
-                    self._activation, self.position, self.obeying = Activation.COMPLETED, 0, True
-                    self.fault = self.fault_after_activation
+                    self._activation, self.fault = Activation.COMPLETED, self.fault_after_activation
+                    self.position, self.obeying = 0, True
         elif self._fingers is Fingers.MOVING and not self.obeying:
             self._fingers = Fingers.AT_REQUEST
         elif self._fingers is Fingers.MOVING:
@@ -107,11 +121,14 @@ def logs(caplog):
     return caplog
 
 
-def _driven(monkeypatch, bus: FakeBus, clock: MockClock):
-    """A driver over ``bus``, the receiver its grip requests arrive on, and its loop past the activation."""
+def _driven(monkeypatch, bus: FakeBus, clock: MockClock, widths: RecordingEmitter | None = None):
+    """A driver over ``bus``, the receiver its grip requests arrive on, and its loop past the activation.
+
+    The driver emits its widths to ``widths``.
+    """
     monkeypatch.setattr(robotiq, 'ModbusClient', SimpleNamespace(ModbusSerialClient=lambda **_kwargs: bus))
     driver = robotiq.Robotiq2F(port='/dev/null')
-    driver.grip._bind(RecordingEmitter(), clock=clock)
+    driver.grip._bind(widths or RecordingEmitter(), clock=clock)
     requests = ManualCommandReceiver()
     driver.target_grip._bind(requests)
     loop = driver.run(StopFlag(), clock)
@@ -275,15 +292,371 @@ def test_speed_and_force_reach_their_own_bytes(monkeypatch):
     assert bus.writes[-1][2] == 10 << 8 | 200
 
 
-def test_a_bus_error_during_recover_reaches_the_caller_and_ends_the_run(monkeypatch, world):
+def _readier(world: pimm.World, driver: robotiq.Robotiq2F) -> pimm.calls.Caller[None, None]:
+    """A caller on ``driver.ready``, wired for a test that pumps the driver's generator itself."""
+    caller = pimm.calls.ControlSystemCaller[None, None](driver)
+    wire_call(world, caller, driver.ready)
+    return caller
+
+
+def _mover(world: pimm.World, driver: robotiq.Robotiq2F) -> pimm.calls.Caller[float, MoveStatus]:
+    """A caller on ``driver.sync_move``, wired for a test that pumps the driver's generator itself."""
+    caller = pimm.calls.ControlSystemCaller[float, MoveStatus](driver)
+    wire_call(world, caller, driver.sync_move)
+    return caller
+
+
+def _bind_shut(bus: FakeBus, requests: ManualCommandReceiver, loop, clock: MockClock) -> None:
+    """Close the fingers on nothing, then stop them obeying, as a gripper bound shut does."""
+    requests.push(1.0)
+    _pump(loop, clock, 10)
+    bus.obeying = False
+
+
+def test_a_move_on_fingers_bound_shut_holds_a_gripper_fault_and_answers_the_move_with_it(monkeypatch, world):
+    """A gripper bound shut takes an open request and reports the fingers at it, with no fault, while they stay
+    shut. A move a caller waits on puts a GRIPPER fault on the width and answers with it, and activates nothing."""
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    driver, requests, loop = _driven(monkeypatch, bus, clock, widths)
+    _bind_shut(bus, requests, loop, clock)
+    before = len(bus.writes)
+
+    move = _mover(world, driver)(0.0)
+    _pump(loop, clock, 5)
+
+    with pytest.raises(DeviceFault, match='reports its fingers at the request') as raised:
+        move.result()
+    assert raised.value.kind is FaultKind.GRIPPER
+    assert _errors(widths) == [raised.value]
+    assert [0x0100, 0x0000, 0x0000] not in bus.writes[before:]
+
+
+@pytest.mark.parametrize(('ask', 'cleared'), [(_readier, None), (_recoverer, RecoveryOutcome.CLEARED)])
+def test_a_ready_or_recover_call_reactivates_a_gripper_held_for_fingers_bound_shut(monkeypatch, world, ask, cleared):
     bus, clock = FakeBus(), MockClock()
-    driver, _, loop = _driven(monkeypatch, bus, clock)
+    driver, requests, loop = _driven(monkeypatch, bus, clock)
+    _bind_shut(bus, requests, loop, clock)
+    mover = _mover(world, driver)
+    move = mover(0.0)
+    _pump(loop, clock, 5)
+    with pytest.raises(DeviceFault):
+        move.result()
+
+    answer = ask(world, driver)(None)
+    _pump(loop, clock, ACTIVATION_READS + 3)
+    assert answer.result() is cleared
+
+    move = mover(0.0)
+    _pump(loop, clock, 20)
+    assert move.result() is MoveStatus.ARRIVED
+    assert bus.position == 0
+
+
+def test_a_streamed_width_on_fingers_bound_shut_holds_no_fault(monkeypatch):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    _, requests, loop = _driven(monkeypatch, bus, clock, widths)
+    _bind_shut(bus, requests, loop, clock)
+    before = len(bus.writes)
+
+    requests.push(0.0)
+    _pump(loop, clock, 40, seconds=0.1)
+
+    assert bus.position == SHUT
+    assert _errors(widths) == []
+    actions = [write[0] for write in bus.writes[before:]]
+    assert actions and set(actions) == {0x0900}, f'a streamed width started an activation: {actions}'
+
+
+@pytest.mark.parametrize('object_at', [None, OBJECT])
+def test_a_move_that_closes_on_nothing_or_on_an_object_holds_no_fault(monkeypatch, world, object_at):
+    """A full close stops short of the request, and an object stops the fingers far from it. The move gives up
+    when its time runs out, and the gripper holds no fault."""
+    bus, clock, widths = FakeBus(object_at=object_at), MockClock(), RecordingEmitter()
+    driver, _, loop = _driven(monkeypatch, bus, clock, widths)
+
+    move = _mover(world, driver)(1.0)
+    _pump(loop, clock, 40, seconds=0.1)
+
+    with pytest.raises(TimeoutError, match='short of 1.0'):
+        move.result()
+    assert _errors(widths) == []
+    assert bus.position == (SHUT if object_at is None else OBJECT)
+
+
+def _last(widths: RecordingEmitter):
+    return widths.emitted[-1][1]
+
+
+def _errors(widths: RecordingEmitter) -> list[pimm.SignalError]:
+    return [data for _, data in widths.emitted if isinstance(data, pimm.SignalError)]
+
+
+class BusFault(Enum):
+    """How the bus fails the driver."""
+
+    NO_ANSWER = auto()
+    PORT_GONE = auto()
+    EXCEPTION_RESPONSE = auto()
+
+
+def _lose(bus: FakeBus, fault: BusFault) -> None:
+    """Make every read fail the way ``fault`` names."""
+    match fault:
+        case BusFault.NO_ANSWER:
+            bus.raises = robotiq.ModbusException('No response received after 3 retries')
+        case BusFault.PORT_GONE:
+            bus.raises = OSError('[Errno 5] Input/output error')
+        case BusFault.EXCEPTION_RESPONSE:
+            bus.refuses = True
+
+
+def _restore(bus: FakeBus) -> None:
+    bus.raises, bus.refuses = None, False
+
+
+@pytest.mark.parametrize('fault', list(BusFault))
+def test_a_lost_bus_puts_an_error_on_the_width_and_the_run_goes_on(monkeypatch, world, fault):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    driver, _, loop = _driven(monkeypatch, bus, clock, widths)
+    move = _mover(world, driver)(1.0)
+    _pump(loop, clock, 1)
+
+    _lose(bus, fault)
+    _pump(loop, clock, 5)
+
+    assert len(_errors(widths)) == 1
+    error = _last(widths)
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.GRIPPER
+    with pytest.raises(DeviceFault, match='The Robotiq gripper is lost') as raised:
+        move.result()
+    assert raised.value.kind is FaultKind.GRIPPER
+
+
+def test_a_write_the_gripper_refuses_puts_an_error_on_the_width_and_answers_the_move(monkeypatch, world):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    driver, _, loop = _driven(monkeypatch, bus, clock, widths)
+    _pump(loop, clock, 1)
+
+    bus.refuses_writes = True
+    move = _mover(world, driver)(1.0)
+    _pump(loop, clock, 3)
+
+    assert len(_errors(widths)) == 1
+    error = _last(widths)
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.GRIPPER
+    with pytest.raises(DeviceFault, match='refused a write') as raised:
+        move.result()
+    assert raised.value.kind is FaultKind.GRIPPER
+
+
+def test_a_move_on_a_lost_gripper_is_answered_with_its_error_and_reaches_no_register(monkeypatch, world):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    driver, requests, loop = _driven(monkeypatch, bus, clock, widths)
+    _lose(bus, BusFault.NO_ANSWER)
+    _pump(loop, clock, 1)
+    before = len(bus.writes)
+
+    move = _mover(world, driver)(1.0)
+    requests.push(0.5)
+    _pump(loop, clock, 3)
+
+    with pytest.raises(pimm.SignalError, match='The Robotiq gripper is lost'):
+        move.result()
+    assert bus.writes[before:] == []
+
+
+@pytest.mark.parametrize('fault', list(BusFault))
+def test_a_ready_call_activates_a_lost_gripper_and_the_width_comes_back(monkeypatch, world, fault):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    driver, requests, loop = _driven(monkeypatch, bus, clock, widths)
+    _lose(bus, fault)
+    _pump(loop, clock, 3)
+    _restore(bus)
+
+    answer = _readier(world, driver)(None)
+    _pump(loop, clock, ACTIVATION_READS + 3)
+
+    assert answer.result() is None
+    assert not isinstance(_last(widths), pimm.SignalError)
+    requests.push(1.0)
+    _pump(loop, clock, 10)
+    assert bus.position == SHUT, 'the fingers do not move after the repair'
+
+
+def test_a_ready_call_on_a_bus_that_stays_down_answers_the_error_and_the_next_one_repairs(monkeypatch, world):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    driver, _, loop = _driven(monkeypatch, bus, clock, widths)
+    _lose(bus, BusFault.NO_ANSWER)
+    _pump(loop, clock, 1)
+
+    ready = _readier(world, driver)
+    first = ready(None)
+    _pump(loop, clock, 2)
+
+    with pytest.raises(pimm.SignalError, match='No response received'):
+        first.result()
+    assert isinstance(_last(widths), pimm.SignalError)
+
+    _restore(bus)
+    second = ready(None)
+    _pump(loop, clock, ACTIVATION_READS + 3)
+    assert second.result() is None
+
+
+def test_a_ready_call_on_a_lost_gripper_that_activates_with_a_fault_answers_an_error(monkeypatch, world):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    driver, _, loop = _driven(monkeypatch, bus, clock, widths)
+    _lose(bus, BusFault.NO_ANSWER)
+    _pump(loop, clock, 1)
+    _restore(bus)
+    bus.fault_after_activation = 0x0D
+
+    answer = _readier(world, driver)(None)
+    _pump(loop, clock, ACTIVATION_READS + 3)
+
+    with pytest.raises(pimm.SignalError, match='did not activate'):
+        answer.result()
+    assert isinstance(_last(widths), pimm.SignalError)
+
+
+def test_a_ready_call_on_a_gripper_that_answers_is_answered_at_once(monkeypatch, world):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    driver, _, loop = _driven(monkeypatch, bus, clock, widths)
+    before = len(bus.writes)
+
+    answer = _readier(world, driver)(None)
+    _pump(loop, clock, 1)
+
+    assert answer.result() is None
+    assert bus.writes[before:] == [], 'a ready call re-activated a gripper that answers'
+
+
+def test_a_gripper_absent_at_start_holds_an_error_until_a_ready_call_opens_it(monkeypatch, world):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    bus.answers = False
+    monkeypatch.setattr(robotiq, 'ModbusClient', SimpleNamespace(ModbusSerialClient=lambda **_kwargs: bus))
+    driver = robotiq.Robotiq2F(port='/dev/null')
+    driver.grip._bind(widths, clock=clock)
+    loop = driver.run(StopFlag(), clock)
+    _pump(loop, clock, 3)
+
+    assert [str(error) for error in _errors(widths)] == [
+        'The Robotiq gripper is lost: no Robotiq gripper answers at /dev/null'
+    ]
+
+    bus.answers = True
+    answer = _readier(world, driver)(None)
+    _pump(loop, clock, ACTIVATION_READS + 3)
+    assert answer.result() is None
+
+
+def test_a_bus_error_during_recover_reaches_the_caller_and_the_gripper_holds_it(monkeypatch, world):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    driver, _, loop = _driven(monkeypatch, bus, clock, widths)
 
     answer = _recoverer(world, driver)(None)
     _pump(loop, clock, 1)
-    bus.raises = ConnectionError('the serial port is gone')
-    with pytest.raises(ConnectionError):
-        _pump(loop, clock, 1)
+    _lose(bus, BusFault.PORT_GONE)
+    _pump(loop, clock, 2)
 
-    with pytest.raises(ConnectionError):
+    with pytest.raises(DeviceFault) as answered:
         answer.result()
+    assert answered.value.kind is FaultKind.GRIPPER
+    assert isinstance(answered.value.__cause__, OSError)
+    assert len(_errors(widths)) == 1
+
+
+def test_a_recover_call_on_a_lost_gripper_activates_it(monkeypatch, world):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    driver, _, loop = _driven(monkeypatch, bus, clock, widths)
+    _lose(bus, BusFault.NO_ANSWER)
+    _pump(loop, clock, 1)
+    _restore(bus)
+
+    answer = _recoverer(world, driver)(None)
+    _pump(loop, clock, ACTIVATION_READS + 3)
+
+    assert answer.result() is RecoveryOutcome.CLEARED
+    assert not isinstance(_last(widths), pimm.SignalError)
+
+
+def test_a_gripper_that_activates_with_a_fault_at_start_holds_an_error_until_a_ready_call(monkeypatch, world):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    bus.fault_after_activation = 0x0D
+    driver, _, loop = _driven(monkeypatch, bus, clock, widths)
+    move = _mover(world, driver)(1.0)
+    _pump(loop, clock, 2)
+
+    [error] = _errors(widths)
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.GRIPPER
+    assert 'did not activate' in str(error)
+    with pytest.raises(DeviceFault, match='did not activate'):
+        move.result()
+
+    bus.fault_after_activation = 0
+    answer = _readier(world, driver)(None)
+    _pump(loop, clock, ACTIVATION_READS + 3)
+    assert answer.result() is None
+    assert not isinstance(_last(widths), pimm.SignalError)
+
+
+def test_a_gripper_whose_activation_does_not_complete_at_start_holds_an_error(monkeypatch):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    bus.completes = False
+    _, _, loop = _driven(monkeypatch, bus, clock, widths)
+    _pump(loop, clock, int(robotiq.TUNING_2F85.activation_timeout_s) + 1, seconds=1.0)
+
+    [error] = _errors(widths)
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.GRIPPER
+    assert 'did not activate' in str(error)
+
+
+def test_a_recover_call_whose_activation_ends_in_a_fault_holds_an_error_until_a_ready_call(monkeypatch, world):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    driver, _, loop = _driven(monkeypatch, bus, clock, widths)
+    bus.fault_after_activation = 0x0D
+
+    recovered = _recoverer(world, driver)(None)
+    _pump(loop, clock, ACTIVATION_READS + 2)
+
+    assert recovered.result() is RecoveryOutcome.NOT_CLEARED
+    [error] = _errors(widths)
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.GRIPPER
+    assert 'did not activate' in str(error)
+
+    bus.fault_after_activation = 0
+    answer = _readier(world, driver)(None)
+    _pump(loop, clock, ACTIVATION_READS + 3)
+    assert answer.result() is None
+
+
+def test_a_recover_call_that_activates_a_gripper_that_answers_puts_no_error_on_the_width(monkeypatch, world):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    driver, _, loop = _driven(monkeypatch, bus, clock, widths)
+
+    recovered = _recoverer(world, driver)(None)
+    _pump(loop, clock, ACTIVATION_READS + 2)
+
+    assert recovered.result() is RecoveryOutcome.CLEARED
+    assert _errors(widths) == []
+
+
+def test_a_fault_the_gripper_reports_puts_no_error_on_the_width(monkeypatch):
+    """``gFLT`` is a status the gripper reports over a bus that answers, so the width stays a width."""
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    driver, _, loop = _driven(monkeypatch, bus, clock, widths)
+
+    bus.fault = 0x0E
+    _pump(loop, clock, 5)
+
+    assert _errors(widths) == []
+
+
+def test_an_error_that_is_not_the_bus_ends_the_run(monkeypatch):
+    bus, clock, widths = FakeBus(), MockClock(), RecordingEmitter()
+    _, _, loop = _driven(monkeypatch, bus, clock, widths)
+
+    bus.raises = ValueError('a bug in the driver')
+
+    with pytest.raises(ValueError, match='a bug in the driver'):
+        _pump(loop, clock, 1)

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Mapping
+from concurrent.futures import Executor as WorkerExecutor
 from functools import partial
 from typing import Any, ClassVar, Generic, ParamSpec, Self
 
-from attr import dataclass
+from attr import dataclass, field
 from eval_vocabulary.episode import PolicyEnd
 from typing_extensions import TypeAliasType, TypeVar
 
@@ -30,6 +31,16 @@ class Answer(ABC, Generic[T]):
     @abstractmethod
     def done(self) -> bool: ...
 
+    @property
+    @abstractmethod
+    def elapsed_sec(self) -> float:
+        """Submission to completion, including queueing; zero in uncharged simulation."""
+
+    @property
+    @abstractmethod
+    def execution_sec(self) -> float:
+        """Callable start to completion, excluding runtime queueing; zero in uncharged simulation."""
+
     @abstractmethod
     def result(self) -> T:
         """What the function returned. Raises what the function raised, or ``NotAnswered`` before it answers."""
@@ -45,7 +56,7 @@ Commands = Mapping[str, Any]
 
 @dataclass
 class Step:
-    """Commands to emit now and the next requested call time.
+    """Commands for the outer processor, auxiliary outputs, and the next requested call time.
 
     Any submitted call becoming ready may resume the policy sooner, including at the same clock time.
     """
@@ -53,6 +64,7 @@ class Step:
     # TODO: Allow selecting which answers can wake the policy early, alongside its time deadline.
     commands: Commands
     resume_at_ns: int
+    outputs: Mapping[str, Any] = field(factory=dict)
 
 
 P = ParamSpec('P')
@@ -63,6 +75,10 @@ ReturnT = TypeVar('ReturnT', default=Any)
 ProcessorRun = TypeAliasType(
     'ProcessorRun', Generator[OutputT | None, InputT, ReturnT], type_params=(InputT, OutputT, ReturnT)
 )
+
+
+class QueueFull(RuntimeError):
+    """The runtime cannot accept another call until queue capacity becomes available."""
 
 
 class Runtime(ABC):
@@ -87,6 +103,18 @@ class Runtime(ABC):
         """The current tick number."""
         pass
 
+    @property
+    @abstractmethod
+    def observed_ns(self) -> int | None:
+        """The capture time of the observation that the next submitted call uses, on this runtime's clock.
+
+        ``None`` when unknown. A processor that passes on an older observation sets the capture time of that one.
+        """
+
+    @observed_ns.setter
+    @abstractmethod
+    def observed_ns(self, value: int | None) -> None: ...
+
     @staticmethod
     def _timed_run(run: ProcessorRun[InputT, OutputT, ReturnT], name: str) -> ProcessorRun[InputT, OutputT, ReturnT]:
         """Time each resumption, leaving no span active while the generator is suspended."""
@@ -101,7 +129,7 @@ class Runtime(ABC):
                     resume = partial(run.throw, exc)
                 else:
                     resume = partial(run.send, value)
-                with telemetry.span(name):
+                with telemetry.span(name, telemetry.Level.STEP):
                     try:
                         result = resume()
                     except StopIteration as end:
@@ -121,14 +149,25 @@ class Runtime(ABC):
         if initial is not None:
             run.close()
             raise AssertionError('a processor must yield None before receiving its first input')
-        if not telemetry.enabled():
+        if not telemetry.enabled(telemetry.Level.STEP):
             return run
         timed = self._timed_run(run, telemetry.component_name(processor))
         next(timed)
         return timed
 
     @abstractmethod
-    def submit(self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Answer[T]: ...
+    def submit(self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Answer[T]:
+        """Submit without waiting; raise ``QueueFull`` if the runtime's admission capacity is exhausted."""
+
+    @abstractmethod
+    def _submit_on(
+        self, workers: WorkerExecutor, limit: int, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+    ) -> Answer[T]:
+        """Track a call on an execution owner's workers, sharing episode timing and completion delivery."""
+
+    @abstractmethod
+    def has_ready_answers(self) -> bool:
+        """Whether any non-cancelled call is ready and its result has not been read."""
 
 
 class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
@@ -149,8 +188,20 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
     def run(self, runtime: Runtime, *args: Any, **kwargs: Any) -> ProcessorRun[InputT, OutputT, ReturnT]: ...
 
     def meta(self) -> dict[str, Any]:
-        """Model and configuration metadata shared across episodes."""
+        """Model and configuration metadata shared across episodes.
+
+        The harness reads two entries. ``needs`` states what the policy needs from a run, as
+        ``positronic/policy/docs/needs.md`` says. ``ee_frames``, nested and keyed by pose signal, states the frame of
+        each pose signal the policy reads. A run that learns its frames only as it starts, such as a remote run, writes
+        the same entry with ``runtime.set_metadata`` before its first yield. ``positronic/drivers/roboarm/README.md``
+        says what the harness does with the entry, and with a policy that states none.
+        """
         return {}
+
+    @property
+    def ordered(self) -> bool:
+        """Each call of a run depends on the call before it, so the calls run one at a time."""
+        return False
 
     def to_spec(self) -> dict[str, Any]:
         """A versioned component declaration with plain-data arguments."""

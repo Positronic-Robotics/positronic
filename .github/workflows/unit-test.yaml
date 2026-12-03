@@ -8,9 +8,61 @@ on:
     branches:
       - main
 
+# A new push to a pull request cancels the run of the push before it. A group on the ref would also cancel a queued run
+# on main, so each run on main has a group of its own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
+  # A pull request runs only the jobs that its changed files can affect. A push to main runs every job.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' }}
+      dependencies: ${{ github.event_name != 'pull_request' || steps.filter.outputs.dependencies == 'true' }}
+      evals: ${{ github.event_name != 'pull_request' || steps.filter.outputs.evals == 'true' }}
+      model-server: ${{ github.event_name != 'pull_request' || steps.filter.outputs.model-server == 'true' }}
+    steps:
+      - id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            code:
+              # In the default `some` mode, this pattern matches each file that is not Markdown.
+              - '!**/*.md'
+              # The Markdown that a package build or a test reads.
+              - README.md
+              - '*/README.md'
+              - CODE_RULES.md
+              - client/**
+              - docs/submit-a-policy-image.md
+              - positronic/cli/examples/**
+            dependencies: &dependencies
+              - '**/pyproject.toml'
+              - uv.lock
+              - .github/workflows/unit-test.yaml
+            evals:
+              - *dependencies
+              - evals/**
+              - vocabulary/**
+            model-server:
+              - *dependencies
+              - wire/**
+              - model_server/**
+              - positronic/vendors/gr00t/**
+              - utilities/check_model_server_package.py
+
   core:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -34,10 +86,18 @@ jobs:
       - name: Run tests
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
-        run: uv run pytest
+        # A test that hangs fails and names itself, before the timeout-minutes of this job cancels the run.
+        run: uv run pytest --timeout=300
+
+      - name: Run Dream adapter tests with the SDK
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+        run: uv run --locked --extra dream pytest --timeout=300 positronic/vendors/dream/tests/test_server.py
 
   gstreamer:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Enable caching
@@ -45,11 +105,39 @@ jobs:
         with:
           enable-cache: true
 
+      # The runner's Ubuntu mirror is slow at times, and 127 archive fetches then outlast the job.
+      - name: List the GStreamer packages
+        id: gst-packages
+        run: |
+          # The job needs nothing from the Microsoft source, and its fetch can fail the update.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
+          sudo apt-get update
+          mkdir -p "$RUNNER_TEMP/apt-archives/partial" "$RUNNER_TEMP/apt-empty/partial"
+          echo "names=$GST_PACKAGES" >> "$GITHUB_OUTPUT"
+          # The key hashes archive names and sizes; the mirror host in each URI changes per run.
+          echo "versions=$(apt-get install --print-uris -qq --no-install-recommends \
+            -o Dir::Cache::Archives="$RUNNER_TEMP/apt-empty" $GST_PACKAGES \
+            | awk '{print $2, $3}' | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        env:
+          GST_PACKAGES: >-
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
+
+      - name: Restore the GStreamer archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/apt-archives
+          key: gstreamer-apt-${{ runner.os }}-${{ steps.gst-packages.outputs.versions }}
+          restore-keys: gstreamer-apt-${{ runner.os }}-
+
       - name: Install GStreamer
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gstreamer1.0-tools gstreamer1.0-plugins-base \
-            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            -o Dir::Cache::Archives="$RUNNER_TEMP/apt-archives" -o APT::Keep-Downloaded-Packages=true \
+            ${{ steps.gst-packages.outputs.names }}
+          # A fallback restore brings superseded archives; drop them so the saved cache does not grow.
+          sudo apt-get autoclean -o Dir::Cache::Archives="$RUNNER_TEMP/apt-archives"
+          sudo chown -R "$USER" "$RUNNER_TEMP/apt-archives"
 
       - name: Set up Python
         run: uv venv --python 3.13
@@ -69,7 +157,10 @@ jobs:
         run: uv run pytest positronic/dataset/tests/test_gst_video.py
 
   packaging:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -86,7 +177,10 @@ jobs:
 
   # The evals install with no positronic and no client, and their tests pass in that environment.
   evals-packaging:
+    needs: changes
+    if: needs.changes.outputs.evals == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -106,14 +200,17 @@ jobs:
         run: /tmp/evals-package/bin/python -I -m pytest -p no:cacheprovider -c /dev/null --import-mode=importlib evals/positronic_evals/tests
 
   model-server-packaging:
+    needs: changes
+    if: needs.changes.outputs.model-server == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         python: ['3.11', '3.12']
         transport:
           - {extra: '', wires: ''}
-          - {extra: '[websocket]', wires: 'websocket websocket_tls websocket_unix roboarena'}
+          - {extra: '[websocket]', wires: 'websocket websocket_tls websocket_unix roboarena modal_websocket_tls'}
           - {extra: '[grpc]', wires: 'grpc grpc_tls'}
     steps:
       - uses: actions/checkout@v4
@@ -135,7 +232,10 @@ jobs:
           /tmp/model-package/bin/python -I -m pytest -p no:cacheprovider -c /dev/null --import-mode=importlib model_server/positronic_model_server/tests
 
   lerobot:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Enable caching
@@ -155,7 +255,10 @@ jobs:
         run: uv run pytest positronic/vendors/lerobot_0_3_3/tests
 
   lerobot-latest:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Enable caching
@@ -175,21 +278,34 @@ jobs:
         run: uv run pytest positronic/vendors/lerobot/tests
 
   llm:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       matrix:
-        extra: [llm, llm-openai]
+        include:
+          # The `llm` extra alone keeps the default deselection of the tests that need the SDK of a provider.
+          - {name: llm, extras: --extra llm, select: not extra}
+          - {name: llm-openai-anthropic, extras: --extra llm-openai --extra llm-anthropic, select: ''}
+    name: llm (${{ matrix.name }})
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
       - run: uv venv --python 3.11
-      - run: uv sync --locked --extra ${{ matrix.extra }}
-      - run: uv run --no-sync pytest positronic/vendors/llm/tests
+      - run: uv sync --locked ${{ matrix.extras }}
+      - run: >-
+          uv run --no-sync pytest -m '${{ matrix.select }}'
+          positronic/vendors/llm/tests/test_client.py positronic/vendors/llm/tests/test_policy.py
+          positronic/vendors/llm/tests/test_rollout.py positronic/vendors/llm/tests/test_server.py
 
   openpi:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Enable caching
@@ -206,15 +322,66 @@ jobs:
       - name: Run openpi vendor tests
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
-        run: uv run pytest positronic/vendors/openpi/tests
+        run: uv run pytest positronic/vendors/openpi/tests/test_server.py
+
+  molmoact2:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable caching
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv venv --python 3.13
+
+      - name: Install dependencies
+        run: uv sync --locked --extra molmoact2
+
+      - name: Run molmoact2 vendor tests
+        env:
+          PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
+        run: uv run pytest positronic/vendors/molmoact2/tests/test_policy.py positronic/vendors/molmoact2/tests/test_server.py
+
+  yam:
+    # The YAM driver reads private members of i2rt's chain; this job runs its tests against the pinned i2rt
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable caching
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv venv --python 3.13
+
+      - name: Install dependencies
+        run: uv sync --locked --extra yam
+
+      # `-m ''` also selects the tests marked `extra`, which the default run deselects.
+      - name: Run YAM driver tests against i2rt
+        env:
+          PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
+        run: uv run pytest -m '' positronic/drivers/roboarm/tests/test_yam.py
 
   lockfile-portability:
+    needs: changes
+    if: needs.changes.outputs.dependencies == 'true'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         python: ['3.11', '3.12', '3.13']
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -224,3 +391,26 @@ jobs:
         run: uv venv --python ${{ matrix.python }}
       - name: uv sync --locked succeeds on ${{ matrix.os }} (py${{ matrix.python }})
         run: uv sync --locked
+
+  install-without-compiler:
+    # The guides install with `uv tool install` on a machine that may have no C compiler and no X libraries.
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    container: debian:bookworm-slim
+    timeout-minutes: 20
+    steps:
+      - name: Install git and uv
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - name: No C compiler is present
+        run: if command -v cc gcc clang; then exit 1; fi
+      - name: The guide's install succeeds
+        run: uv tool install --managed-python --python 3.13 .
+      - name: The commands start
+        run: |
+          positronic --help
+          "$(uv tool dir)/positronic/bin/python" -c 'import positronic.cfg.eval.sim.molmo'

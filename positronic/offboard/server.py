@@ -7,6 +7,7 @@ import math
 import os
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
 from contextlib import contextmanager
 from functools import partial
 from importlib.metadata import version as _pkg_version
@@ -35,9 +36,9 @@ logger = logging.getLogger(__name__)
 class _ServedTiming:
     """What one inference cost the server, in milliseconds on the server's own clock.
 
-    Every figure is a duration. ``served_ms`` opens when the observation arrives and brackets the
-    phases inside it. The answer's serialisation and send fall outside every figure: the report rides
-    in that answer.
+    Every figure is a duration, except the instants ``received_ns`` and ``sent_ns``. ``served_ms`` opens when the
+    observation arrives and brackets the phases inside it. The answer's serialisation and send fall outside every
+    figure: the report rides in that answer.
     """
 
     def __init__(self) -> None:
@@ -58,7 +59,13 @@ class _ServedTiming:
 
     def report(self) -> dict[str, float]:
         """The phases closed so far, under the span bracketing them."""
-        return {protocol.TIMING_SERVED: (time.time_ns() - self._opened) / 1e6, **self._phases}
+        now = time.time_ns()
+        return {
+            protocol.TIMING_SERVED: (now - self._opened) / 1e6,
+            **self._phases,
+            protocol.TIMING_RECEIVED_NS: self._opened,
+            protocol.TIMING_SENT_NS: now,
+        }
 
     def _record_span(self, name: str, start_ns: int, end_ns: int) -> None:
         key = protocol.timing_key(name)
@@ -72,6 +79,11 @@ class _ServedTiming:
         """Bind this request's timing for the duration of the call."""
         with telemetry.timings_to(self._record_span):
             return function(obs)
+
+
+def _error_text(error: Exception) -> str:
+    """The error a client reads: the type names an exception whose text is empty, such as a bare ``TimeoutError``."""
+    return f'{type(error).__name__}: {error}'
 
 
 class PolicyServer:
@@ -158,9 +170,14 @@ class PolicyServer:
         return self._pipeline_cfg.override_data(**params).instantiate()
 
     async def _answer_observations(
-        self, conn: server_wire.ServerConnection, infer: Callable[[Obs], Any], session_id: str
+        self,
+        conn: server_wire.ServerConnection,
+        infer: Callable[[Obs], Any],
+        usage: Callable[[], dict[str, Any] | None],
+        session_id: str,
     ) -> None:
-        """Answer observations until the client ends this session or disconnects."""
+        """Answer observations until the client ends this session or disconnects. Each answer carries the
+        ``usage`` that the model states after its call, if any."""
         while True:
             message = await conn.receive()
             self._last_activity = time.monotonic()
@@ -188,13 +205,16 @@ class PolicyServer:
                             raise
                 finally:
                     self._infer_lock.release()
-                answer = serialise({protocol.RESULT: actions, protocol.TIMING: timing.report()})
-                await conn.send(answer)
+                spent = usage()
+                answer = {protocol.RESULT: actions, protocol.TIMING: timing.report()}
+                if spent is not None:
+                    answer[legacy_protocol.USAGE] = spent
+                await conn.send(serialise(answer))
             except wire.PeerDisconnected:
                 raise
             except Exception as e:
                 logger.error(f'Error processing message: {e}', exc_info=True)
-                await conn.send(serialise({protocol.ERROR: str(e)}))
+                await conn.send(serialise({protocol.ERROR: _error_text(e)}))
 
     async def _serve_session(self, conn: server_wire.ServerConnection):
         logger.info(f'Connected to {conn.peer}')
@@ -209,8 +229,7 @@ class PolicyServer:
             meta = {
                 **conn.served_address.meta,
                 **model.meta(),
-                **(pipeline.codec.meta if pipeline.codec is not None else {}),
-                **pipeline.local.meta(),
+                **pipeline.meta(),
                 offboard_keys.LOCAL_STACK: pipeline.local.to_spec(),
                 policy_keys.COMPRESS_IMAGES: pipeline.compress_images,
                 policy_keys.POSITRONIC_VERSION: _pkg_version('positronic'),
@@ -228,10 +247,13 @@ class PolicyServer:
                         protocol.SESSION_ID: session_id,
                     })
                 )
-                await self._answer_observations(conn, infer, session_id)
+                await self._answer_observations(conn, infer, partial(model.usage, session_id), session_id)
             finally:
+                # Serialize access to model state until the model hands off its independent cleanup.
                 async with self._infer_lock:
-                    await asyncio.to_thread(model.end_session, session_id)
+                    cleanup = await asyncio.to_thread(model.end_session, session_id)
+                if isinstance(cleanup, Future):
+                    await asyncio.shield(asyncio.wrap_future(cleanup))
             await conn.send(serialise({protocol.SESSION_ID: session_id, protocol.END_SESSION: True}))
 
         except wire.PeerDisconnected:
@@ -239,8 +261,10 @@ class PolicyServer:
         except Exception as e:
             logger.error(f'Failed session: {e}', exc_info=True)
             try:
-                await conn.send(serialise({protocol.STATUS: protocol.ServerStatus.ERROR, protocol.ERROR: str(e)}))
-                await conn.refuse(str(e))
+                await conn.send(
+                    serialise({protocol.STATUS: protocol.ServerStatus.ERROR, protocol.ERROR: _error_text(e)})
+                )
+                await conn.refuse(_error_text(e))
             except wire.PeerDisconnected:
                 logger.debug('The client was gone before the error reached it', exc_info=True)
             except Exception:
@@ -346,6 +370,23 @@ def socket_at(uds: str) -> websocket_wire.ServedUnixSocket:
     return websocket_wire.ServedUnixSocket(Path(uds))
 
 
+def serve_model(
+    build_model: Callable[[], Model],
+    pipeline: cfn.Config | PolicyDeployment,
+    wires: Sequence[server_wire.Wire],
+    idle_timeout_min: float | None,
+) -> None:
+    """Serve ``build_model`` through ``pipeline`` on every wire in ``wires``, until the server stops.
+
+    The bearer token comes from ``AUTH_TOKEN_ENV``; a flag would put a secret in the process arguments.
+    Unset serves open.
+    """
+    server = PolicyServer(
+        build_model, pipeline, idle_timeout_min=idle_timeout_min, auth_token=os.environ.get(AUTH_TOKEN_ENV)
+    )
+    server.serve(wires)
+
+
 @cfn.config(websocket=websocket, grpc=None, idle_timeout_min=None)
 def serve(
     model: cfn.Config,
@@ -354,8 +395,8 @@ def serve(
     grpc: server_wire.Wire | None,
     idle_timeout_min: float | None,
 ):
-    """The CLI entry point every vendor server exposes: bind ``model`` and ``pipeline``, and the commands are
-    configs of this.
+    """The CLI entry point of a vendor server that binds a ``model`` config and a ``pipeline`` config; the
+    commands are configs of this.
 
     ``model`` names the one checkpoint the server loads: ``--model.checkpoints_dir=...`` for LeRobot and
     OpenPI, ``--model.model_source=...`` for GR00T. ``pipeline`` is the rig-side stack and the server codec.
@@ -366,8 +407,6 @@ def serve(
         --websocket.served_address=@positronic.offboard.server.socket_at --websocket.served_address.uds=/run/p.sock
         --grpc=@positronic.offboard.server.grpc --grpc.served_address.port=8001
 
-    The bearer token comes from ``AUTH_TOKEN_ENV``; a flag would put a secret in the process arguments.
-    Unset serves open.
+    The bearer token comes from ``AUTH_TOKEN_ENV``, as ``serve_model`` reads it.
     """
-    server = PolicyServer(model, pipeline, idle_timeout_min=idle_timeout_min, auth_token=os.environ.get(AUTH_TOKEN_ENV))
-    server.serve([w for w in (websocket, grpc) if w is not None])
+    serve_model(model, pipeline, [w for w in (websocket, grpc) if w is not None], idle_timeout_min)

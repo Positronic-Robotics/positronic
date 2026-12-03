@@ -6,8 +6,11 @@ import configuronic as cfn
 import positronic.cfg.hardware.motors
 from positronic.drivers.fakes.franka import FakeFranka
 from positronic.drivers.roboarm import command
+from positronic.drivers.roboarm.models import DROID_EE_FRAME
 
 if TYPE_CHECKING:
+    from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
+    from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.settle import SettleTuning
 
 # The pose each arm is drawn around at the start of a trial. Where a driver parks is its own and lives with it.
@@ -16,12 +19,14 @@ YAM_NOMINAL_JOINTS = [0.0, 1.047, 1.047, 0.0, 0.0, 0.0]
 SO101_NOMINAL_JOINTS = [0.0, 0.0, 0.0, 0.0, 0.0]
 # How far, per joint, a start pose drawn around the Franka's nominal may sit from it.
 FRANKA_JOINTS_SPREAD = [0.03, 0.05, 0.08, 0.08, 0.10, 0.10, 0.10]
-# The gains DROID's Franka ran, which its pretrained checkpoints were trained under.
+# The law that DROID-pretrained checkpoints run under: the joint gains and the Cartesian damping of DROID's Franka,
+# and a Cartesian stiffness at the flange, where DROID measures its poses.
 DROID_IMPEDANCE = command.Impedance(
     kq=(40.0, 30.0, 50.0, 25.0, 35.0, 25.0, 10.0),
     kqd=(4.0, 6.0, 5.0, 5.0, 3.0, 2.0, 1.0),
-    kx=(750.0, 750.0, 750.0, 15.0, 15.0, 15.0),
+    kx=(400.0, 400.0, 400.0, 15.0, 15.0, 15.0),
     kxd=(37.0, 37.0, 37.0, 2.0, 2.0, 2.0),
+    frame=DROID_EE_FRAME,
 )
 
 
@@ -31,8 +36,9 @@ DROID_IMPEDANCE = command.Impedance(
     load=None,
     collision_coeff=2.0,
     manage_desk=True,
-    reboot_on_safety_error=False,
     brake_after_idle_s=None,
+    max_reference_speed=1.0,
+    max_gripper_point_speed=0.7,
 )
 def franka(
     ip: str,
@@ -40,8 +46,9 @@ def franka(
     load: tuple | None = None,
     collision_coeff: float = 2.0,
     manage_desk: bool = True,
-    reboot_on_safety_error: bool = False,
     brake_after_idle_s: float | None = None,
+    max_reference_speed: float = 1.0,
+    max_gripper_point_speed: float | None = 0.7,
 ):
     from positronic.drivers.roboarm import franka  # noqa: F401
 
@@ -51,8 +58,9 @@ def franka(
         load=load,
         collision_coeff=collision_coeff,
         manage_desk=manage_desk,
-        reboot_on_safety_error=reboot_on_safety_error,
         brake_after_idle_s=brake_after_idle_s,
+        max_reference_speed=max_reference_speed,
+        max_gripper_point_speed=max_gripper_point_speed,
     )
 
 
@@ -65,6 +73,43 @@ def kinova(ip, relative_dynamics_factor):
     from positronic.drivers.roboarm.kinova.driver import Robot
 
     return Robot(ip=ip, relative_dynamics_factor=relative_dynamics_factor)
+
+
+# The DH AG-160-95 on its adapter in the collision model, on the axis of the flange, as spheres (centre, radius) in
+# metres: 225 mm from the flange to the finger tips; the levers of the jaws stick out to 162 mm across from about the
+# middle to the jaws, along the y axis of the flange (horizontal in the start pose); the open jaws are 95 mm apart
+# inside
+_DH_GRIPPER_SPHERES = [
+    *(([0.0, 0.0, z], 0.045) for z in (0.03, 0.07)),
+    *(([0.0, y, z], 0.031) for z in (0.11, 0.15, 0.19) for y in (-0.05, 0.0, 0.05)),
+    *(([0.0, y, 0.215], 0.025) for y in (-0.035, 0.035)),
+]
+
+
+# tool_length: a DH Robotics AG-160-95 on its flange adapter, from the flange to the middle of the finger pads
+@cfn.config(
+    ip='192.168.68.63',
+    relative_dynamics_factor=0.2,
+    power_off_on_exit=True,
+    tool_length=0.195,
+    projects=(),
+    tool_spheres=_DH_GRIPPER_SPHERES,
+)
+def cron(ip, relative_dynamics_factor, power_off_on_exit, tool_length, projects, tool_spheres):
+    from positronic.drivers.roboarm.cron.driver import Robot
+
+    return Robot(
+        ip=ip,
+        relative_dynamics_factor=relative_dynamics_factor,
+        power_off_on_exit=power_off_on_exit,
+        tool_length=tool_length,
+        projects=projects,
+        tool_spheres=tool_spheres,
+    )
+
+
+# A CRON arm with the DH gripper on its wrist: the arm starts the bridge project to the gripper on its control box
+cron_with_gripper = cron.override(projects=['gripper_bridge'])
 
 
 @cfn.config(motor_bus=positronic.cfg.hardware.motors.so101_follower)
@@ -88,23 +133,48 @@ def yam_move_tuning(**fields: float) -> 'SettleTuning':
     return dataclasses.replace(MOVE_SETTLE, **fields)
 
 
+@cfn.config()
+def yam_grasp_tuning(**fields: float) -> 'GraspTuning':
+    from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP
+
+    return dataclasses.replace(DEFAULT_GRASP, **fields)
+
+
+@cfn.config()
+def yam_compensation(**fields) -> 'Compensation':
+    from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION
+
+    return dataclasses.replace(I2RT_COMPENSATION, **fields)
+
+
+@cfn.config()
+def yam_friction_fade(zero_below_rad_s: float, full_from_rad_s: float) -> 'FrictionFade':
+    from positronic.drivers.roboarm.yam.compensation import FrictionFade
+
+    return FrictionFade(zero_below_rad_s=zero_below_rad_s, full_from_rad_s=full_from_rad_s)
+
+
 @cfn.config(
     channel='can0',
     sim=False,
     base_pose=None,
-    gravity_comp_factor=None,
+    compensation=yam_compensation,
     park_after_idle_s=60.0,
     park_tuning=yam_park_tuning,
     move_tuning=yam_move_tuning,
+    grasp_tuning=None,
+    gripper_force_cap_n=None,
 )
 def yam(
     channel: str,
     sim: bool,
     base_pose,
-    gravity_comp_factor,
+    compensation: 'Compensation',
     park_after_idle_s: float | None,
     park_tuning: 'SettleTuning',
     move_tuning: 'SettleTuning',
+    grasp_tuning: 'GraspTuning | None',
+    gripper_force_cap_n: float | None,
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
 
@@ -112,8 +182,10 @@ def yam(
         channel,
         base_pose=base_pose,
         sim=sim,
-        gravity_comp_factor=gravity_comp_factor,
+        compensation=compensation,
         park_after_idle_s=park_after_idle_s,
         park_tuning=park_tuning,
         move_tuning=move_tuning,
+        grasp_tuning=grasp_tuning,
+        gripper_force_cap_n=gripper_force_cap_n,
     )

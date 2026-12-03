@@ -13,13 +13,14 @@ the eval names and definitions (`evals/`). So a service that only speaks to the 
 its own, at the exact version it was written against:
 
 ```bash
-uv add "positronic-platform-client==0.37.1"
+uv add "positronic-platform-client==<version>"
 uv add "positronic-platform-client @ git+https://github.com/Positronic-Robotics/positronic@<tag or commit>#subdirectory=client"
 ```
 
-The package is not on PyPI yet. Until it is, use the second line, pinned to a tag or a commit. The
-client pins `positronic-evals` exactly, and the index supplies it. So a git install of an unreleased
-client needs that `positronic-evals` version released first. The
+The package is on PyPI, and the first line installs a released version: replace `<version>` with the
+release you tested against. The second line installs from
+git, pinned to a tag or a commit. The client pins `positronic-evals` exactly, and the index supplies it.
+So a git install of an unreleased client needs that `positronic-evals` version released first. The
 platform serves the same contract as an OpenAPI schema at `<platform>/openapi.json`, and `/docs`
 browses it.
 
@@ -30,9 +31,11 @@ package.
 
 ## Registering
 
-`platform-register` mints the API key that every other call needs. It runs a device flow: it
-prints a short code and a URL, waits while you sign in and approve the code in a browser, and
-registers the account that signed in. The package install above puts the command on your path.
+`platform-register` mints the API key that every other call needs. It runs a device flow: it prints
+a sign-in link, a short code and the time that the code stays valid, waits while you sign in and
+approve the code in a browser, and registers the account that signed in. When the identity provider
+sends a link that carries the code, the command prints that link, and you type no code. The package
+install above puts the command on your path.
 
 ```bash
 platform-register --alias=<display name>
@@ -43,7 +46,8 @@ The platform names its identity provider at `GET /v1/auth.config`, and the comma
 flow of that provider:
 
 - WorkOS, when the platform names a WorkOS client. You sign in with the methods that the platform's
-  WorkOS environment offers, such as Google, GitHub or an email code.
+  WorkOS environment offers, such as Google, GitHub or an email code. A mail provider can put the
+  code mail in spam, so the sign-in line also tells you to look in your spam folder.
   `--workos-client-id` and `POSITRONIC_PLATFORM_WORKOS_CLIENT_ID` name another client instead.
 - GitHub, when the platform takes GitHub tokens and names no WorkOS client. The command uses the
   platform's own OAuth app, whose client id it carries as its default. `--client-id` and
@@ -69,13 +73,48 @@ first loses the key the platform minted. Pass `timeout=client.register_timeout()
 deadline for the WorkOS check, and covers the longest check the platform runs. Without `timeout`,
 `register` sends one request and waits 90 s.
 
+## Platform terms
+
+The platform can refuse a call from an account that has not accepted its terms. The refusal is
+`403 forbidden`, and its message names the version, the page of the terms, and the command that
+accepts them. A person reads the terms and accepts them once. A new version of the terms can need a
+new acceptance.
+
+`PlatformClient.program_terms(Program.platform)` reads the current version and the page, with no key.
+`program_entry(Program.platform)` reads the version that the account accepted last. `accept_platform_terms(version)`
+records the acceptance. The version is a check, and the platform refuses one that is not current. The
+models live in `platform_client.terms`.
+
+From the command line, `positronic account terms` prints the terms and the acceptance on record, and
+`positronic account accept-terms` accepts the version that you read. `positronic account register`
+prints the terms after it registers, and `--accept_terms` accepts them with the key that it mints.
+A version such as `1.3` reads as a number on the command line, so quote it with inner quotes.
+
+```bash
+uv run positronic account terms
+uv run positronic account accept-terms --version='"<version>"'
+uv run positronic account register --alias=<display name> --accept_terms='"<version>"'
+```
+
+## Coupons
+
+`PlatformClient.redeem_coupon(code)` redeems a code and answers the organization and the credit units it got. From the
+command line, `positronic account redeem` prints the credits that it added. `--json` prints the answer as JSON. Quote a
+code of digits with inner quotes.
+
+```bash
+uv run positronic account redeem --code=<code>
+```
+
 ## Credit accounts
+
+[Credits and billing](../docs/credits-and-billing.md) gives the cost of a run, the hold and the charge.
 
 `PlatformClient.billing_account(org)` reads the member's billing role, credit balance, tariff, and configured purchase packages.
 One credit is `60_000_000_000` integer units.
 The account response carries the operator-configured tariff for recorded episodes and duration.
 The gateway freezes the accepted request's quote and reserves its full maximum before execution.
-The gateway configures `duration_rounding_sec`, with a default of 30 seconds, and rounds each episode duration up to that interval.
+The tariff's `duration_rounding_sec` sets the interval that the gateway rounds each episode duration up to.
 `Tariff.for_rates` requires an explicit interval. Use zero for exact nanosecond pricing.
 The quote reserves the charge for the rounded cap. Zero duration adds no duration charge.
 Tariffs without that field use exact nanosecond pricing and the v1 version hash.
@@ -87,6 +126,8 @@ The `packaged` mode uses the organization's configured invoice terms. The `pay_a
 `PlatformClient.create_purchase` takes a `BillingPurchaseCreateRequest` with an organization, package id, and transaction key.
 Reuse the same key to read the same owned purchase after a lost response. A new purchase requires the billing spender role.
 The configured package fixes its credit units, currency, and amount in currency minor units.
+A personal organization can buy any whole number of credits N between the smallest and the largest purchase: the package id is `credits-N`.
+The account response of such an organization lists one example package, `credits-20`.
 `currency` is the lowercase ISO 4217 code used to verify the Stripe price and payment.
 For example, `amount_minor=17` means 17 yen for `jpy`, or 0.17 dollars for `usd`.
 The currency does not change the package's credit units.
@@ -102,6 +143,7 @@ An organization member can read purchase history. A reviewed or credited purchas
 ```bash
 positronic account credits account --org=acme
 positronic account credits buy --org=acme --package-id=<configured-package> --transaction-key=<stable-key>
+positronic account credits buy --org=acme --package-id=credits-50 --transaction-key=<stable-key>
 positronic account credits get-purchase --id=<purchase-id>
 positronic account credits list-purchases --org=acme
 positronic account credits list-purchases --org=acme --limit=50 --after='"last-purchase-id"'
@@ -124,9 +166,22 @@ An eval is a list of tasks. The platform offers named evals, and a customer comp
 episodes each endpoint takes on each task. A plan either states its own `tasks` or names an `eval`
 the catalogue expands into them; both arrive at the same set. The plan states the count once. A task may override it for that task, and an endpoint may
 override it for that endpoint, so a 10 + 10 + 2 round is one plan. The scene fields sit on the
-plan and on a task: `tote_placement`, `camera_vantage`, `external_cameras`, `clutter` and
-`start_pose`. An endpoint states only its count. `episodes_total` is a checksum a caller may state.
-`max_cap_per_episode_sec` is the upper bound on every task's cap.
+plan and on a task: `tote_placement`, `camera_vantage`, `external_cameras`, `clutter`, `scene_seed`
+and `start_pose`. An endpoint states its count, its `cap_per_episode_sec` and its `policy_preset`, and
+no other field of the cascade. `episodes_total` is a checksum a caller may state.
+`max_cap_per_episode_sec` is the upper bound on every cap a plan states, an endpoint's cap included.
+
+An endpoint's cap and preset take the same order as its count: the entry on the task, then the plan
+endpoint that a bare label names, then the task, then the plan. So one task can run several policies,
+each with its own episode window, in one random episode order. A task or the plan still states a cap and
+a preset.
+
+On a real robot, `cap_per_episode_sec` is wall-clock time from the start of the episode, and it includes the
+time of each policy call. The episode ends at the cap, also while a call waits for its answer.
+
+On a Franka DROID task, if you set `external_cameras: {side: left}`, `image.exterior` is the left camera and
+`image.exterior_2` the right one. With `right`, it is the other way round. With no side, or with `random`, the
+platform picks the side for each task.
 
 `request_type` is required and states the rules a plan runs under. `private_eval` runs for the org
 it names, and the caller must be a member of that org. The org's approvals decide the evals, the
@@ -134,15 +189,18 @@ tasks and the endpoint kinds it may use. `nebius_competition` names one eval and
 endpoint, and counts against the daily quota. `--org` states a `private_eval` on the command line.
 
 `rig_shape` names the embodiment a plan that states its tasks runs on: `franka`, a single-arm Franka,
-or `yam`, a bimanual YAM. A plan that names none runs on a `franka`. The platform picks the rig of
-that shape. A plan that names an eval runs on the embodiment the eval pins, and it is refused when it
-names a `rig_shape` other than `franka`. The gateway refuses `sim`. The platform runs every task of a
-plan on the rig its `rig_shape` names, and it does not check that a task suits that rig: a plan of
-two-arm tasks states `rig_shape: yam`.
+`yam`, a bimanual YAM, `molmospaces`, the MolmoSpaces simulator, `robolab`, the RoboLab simulator,
+or `abc`, the ABC simulator. The client refuses every other name, and the refusal lists these five.
+A plan that names none runs on a `franka`. The platform picks the rig of that shape. A plan that names an eval runs on the
+embodiment the eval pins, and it is refused when it names a `rig_shape` other than `franka`. The
+platform runs every task of a plan on the rig its `rig_shape` names. Each task in `catalog.tasks` lists the shapes it runs on in
+`embodiments`. A plan that states its tasks is refused when its `rig_shape` is not one of a task's
+`embodiments`, and the error names the task and the shapes it accepts. So a plan of two-arm tasks
+states `rig_shape: yam`.
 
 ```yaml
 request_type: {type: private_eval, org: acme}   # or {type: nebius_competition}
-rig_shape: franka                        # franka | yam
+rig_shape: franka                        # franka | yam | molmospaces | robolab | abc
 tasks:
   - eight-spoons-into-grey-tote          # a bare id takes the plan's endpoints and counts
   - task_id: marker-in-mug               # a mapping overrides for that task alone
@@ -157,6 +215,7 @@ endpoints:
     kind: served
     spec: dreamzero
     wire: grpc
+    cap_per_episode_sec: 240              # an endpoint may state its own window and preset
 episodes_per_endpoint: 10
 episodes_total: 22
 cap_per_episode_sec: 180
@@ -164,13 +223,17 @@ max_cap_per_episode_sec: 300
 policy_preset: production
 tote_placement: random                   # left | right | random | none
 external_cameras: {side: random}         # per mount, by the task's name for it
-start_pose: droid_reset                  # nominal | droid_reset
+scene_seed: spoons-scene-a               # the organization's later plans with this seed replay the recorded parts
+start_pose: droid_reset                  # nominal | droid_reset | abc_init | yam_<reach>_<height>
 ```
 
-`start_pose` names where the arm starts each episode: `nominal`, the rig's own pose, or
-`droid_reset`, the reset pose of the DROID data collection. A plan that names none takes the pose
-of each task's catalogue entry. A `yam` rig opens each episode at its own pose, whatever the plan
-names.
+`start_pose` names where the arm starts each episode: `nominal`, the rig's own pose;
+`droid_reset`, the reset pose of the DROID data collection; `abc_init`, the start pose of the
+ABC sim; or a `yam_<reach>_<height>` pose. The reach (`near`, `mid`, `far`) says how far forward
+the grippers sit, and the height (`low`, `raised`, `high`) says how high they sit:
+`yam_near_high`, `yam_near_raised`, `yam_mid_low`, `yam_far_low` and `yam_far_raised`.
+`droid_reset` is a `franka` pose. `abc_init` and each `yam_<reach>_<height>` pose are `yam`
+poses, one per arm. A plan that names none takes the pose of each task's catalogue entry.
 
 An endpoint states where its policy comes from (`kind`) and the wire a session runs over (`wire`).
 Every kind names its wire. There is no default.
@@ -199,10 +262,37 @@ Each kind carries its own locator:
 - A record carries no URL. A `url` field is refused. A scheme in `host` is refused.
 - The kinds refuse each other's fields. An entry carries one answer to each question.
 
-A `remote` endpoint may state `max_concurrent_sessions`, an integer of 1 or more. The platform then
-holds at most that many sessions open to the policy at once. A server that serves one session at a
-time states 1. With no value, the platform picks the count. Only an entry that names its `address`
-states it: a label on a task takes the value of the plan endpoint it names.
+An endpoint may state `max_concurrent_sessions`, an integer of 1 or more. The platform then holds at
+most that many sessions open to the policy at once. A server that serves one session at a time states
+1. With no value, the platform picks the count. Only an entry that names its `address`, its `spec` or
+its `image` states it: a label on a task takes the value of the plan endpoint it names. A
+`nebius_competition` plan states no limit: the run opens the published count of sessions.
+
+An `image` endpoint may state `min_vram_gb`, the least GPU memory the image needs, in GB of 10^9
+bytes. The platform gives the run the smallest GPU slice that holds it. With no value, the image gets
+the published slice of 24192 MiB. A need that no slice of the run's GPU holds is refused at submit,
+and so is a need above the published slice on a `nebius_competition` plan. Only an entry that names
+its `image` states it. `positronic eval run --min-vram-gb` states it beside `--policy-image`.
+
+An `image` endpoint may state `query`, the session params the platform puts on each session URL of
+the image, for example `horizon_sec=0.5`. It holds the grammar of an address `query` (the table
+below), and it may not be empty. A `remote` endpoint writes its params in `address.query`, and a
+`served` endpoint states none. Only an entry that names its `image` states it.
+
+A `remote` endpoint may state `policy_spec`: the policy its server serves, by the `spec` a `served`
+endpoint would name, for example `pi05`. It names the policy that the episodes of that endpoint run.
+The platform refuses a value that names no policy it serves. With no value, the platform does not
+know which policy the server runs. Only an entry that names its `address` states it: a label on a
+task takes the value of the plan endpoint it names. A `served` endpoint names its policy in `spec`,
+and an `image` endpoint states no `policy_spec`.
+
+```yaml
+endpoints:
+  - name: baseline
+    wire: roboarena
+    address: {host: baseline.example, port: 8000}
+    policy_spec: pi05
+```
 
 Each address field holds one grammar. The wire writes each value into what it dials with no change,
 so the grammar admits only a value the wire can write as it is:
@@ -221,28 +311,57 @@ Percent-encode a character that `query` refuses: a space is `%20`, and `#` is `%
 JSON, and an `--eval` value is a name. Two or more endpoints make one blind sample: the operator is
 told no policy, and each episode records which one served it. `eval status` and `eval list` read it back by
 the submission id every run carries. The platform records the plan, the rollouts coordinator runs
-it on a rig of the shape it names, and a `blocked` run waits on what its `reason` names. A plan that states its own
-tasks needs a customer grant; a key without one is refused `forbidden`, and so is `catalog.tasks`.
-Write to hi@phail.ai for a grant. A rig plan queues for an operator, so it answers `pending` with a
-`queue_position`, and it does not count against the `submissions.day` quota: that quota counts the
-image runs the platform executes itself. `users.me` names the grant's client in `client`.
+it on a rig of the shape it names, and a `blocked` run waits on what its `reason` names. A rig plan
+queues for an operator, so it answers `pending` with a `queue_position`, and it does not count against
+the `submissions.day` quota: that quota counts the image runs the platform executes itself.
+
+Each account has a personal organization. Name it with `--org`, and a plan can state its own tasks
+with no grant. Its credits pay for the run ([Credit accounts](#credit-accounts)). The plan can use
+`image` and `remote` endpoints, and the tasks that `positronic eval catalog` lists for every
+registered user. A `served` endpoint, or a task that a grant adds, needs a grant: write to
+hi@phail.ai.
 
 Each run of a rig plan carries `episodes`: what the run took on, and what it recorded. `done` moves
 as the rig records each episode. A finished rig plan also carries `replay`, a page that plays back its
-episodes, and `outcome`, the kept, judged and successful episodes per endpoint. `replay` is absent
-until the platform has built the page. The rig writes the episodes to the org's own bucket, and
-`artifacts.result` names the prefix they landed under. Read it with the org's own credential for that
-bucket: `submissions.artifacts` refuses a rig plan.
+episodes, `report`, a page that shows their results, and `outcome`, the kept, judged and successful
+episodes per endpoint. `replay` and `report` are absent until the platform has built each page.
+An endpoint of `outcome` also carries `items_succeeded` and `items_total`: the items that its kept episodes
+succeeded on, and all the items that their tasks give. The two are absent where no kept episode has an item count, and in
+an answer from a platform that does not send them. `positronic eval status` prints the outcome of each endpoint,
+the report and the replay as plain lines.
+`artifacts.result` names the prefix of the episodes. To download them, call `submissions.artifacts`
+as the account that filed the plan, or as a member of the organization it was filed for: it gives a
+signed URL for each file. An episode is every file
+under its prefix. An organization with a customer grant also finds the episodes in its client's bucket.
 
 The answer to `submissions.create` carries `resolved`, the plan as the rig runs it:
 `episodes_total`, and for each task the count per endpoint, the cap, the preset, each side, the
-vantage, the clutter objects and the episode order. A level states a value, else the task's
+vantage, the clutter objects and the episode order. An endpoint that states its own cap or preset
+carries it, and an episode on an endpoint that states none runs with the task's
+(`ResolvedTask.cap_of`, `ResolvedTask.preset_of`). A level states a value, else the task's
 catalogue entry gives it, else the platform draws it. The platform makes each draw once per plan, so every run of
 the plan lays out that scene and that table, and runs the episodes in that order.
 `submissions.get` carries the same `resolved`. A rig plan whose task resolves no
 `cap_per_episode_sec` or no `policy_preset` at any level is refused `bad_request`, and the refusal
 names each task and what it lacks. Name a preset the rig carries: `production` serves each
 episode from one of the plan's endpoints.
+
+Each plan draws its scene again, so two plans of one task can lay out different scenes. A plan or a task that
+states `scene_seed` draws every random part of the task's scene from that seed alone. These parts are the
+table, the tote side and each camera side, where no level states the side or a level states `random`. The
+platform records each part the first time a plan of the organization draws it for that task under that seed.
+Every later plan of the organization with that seed and task lays out the recorded part, at any place in the
+task list and under any `transaction_key`. A change to the object kit or the task catalogue does not change a
+recorded part. A level that states a side lays out that side. The platform records one table for each
+`clutter` block that a plan states for the task, and one table for a plan that states none, drawn within the
+task's own block. A later plan with the same seed that states the same block, or states none, lays out the
+recorded table, whatever block the task catalogue gives the task now. A plan that states another block draws
+its own table and records it. `submissions.create` refuses a plan `bad_request` when the task no longer offers
+a recorded side or no longer defines a recorded camera mount, or when an object of the recorded table has left
+the kit or the task now names it. The refusal names the task and the side, the mount or the object. To file
+the plan, state the side, state another `clutter` block, or state another `scene_seed`. Another organization
+draws its own scene from the same seed. `submissions.resolve` shows the recorded scene, refuses the same
+plans, and records nothing. The episode order does not come from the seed: each plan draws its own.
 
 `submissions.resolve` takes the same plan and answers with `resolved` alone. For a pay_as_you_go
 organization, that `ResolvedPlan` carries a `credit_quote`. It files nothing, spends no quota and
@@ -264,7 +383,7 @@ A plan that names an eval may run a random sample of the eval's trials. `sample`
 `count`, a number of trials, or as `percent`, a share of the eval's trials rounded up, and a `seed`
 (0 when none is given). The same seed draws the same trials, and the run takes them in the eval's
 own order. A count larger than the eval's trials is refused `bad_request`. A sampled run ranks on no
-board. A plan that states its own tasks takes no sample. On the command line, `--sample-count` or
+leaderboard. A plan that states its own tasks takes no sample. On the command line, `--sample-count` or
 `--sample-percent` states the size and `--sample-seed` the seed.
 
 ```yaml
@@ -274,9 +393,11 @@ sample: {percent: 10, seed: 7}           # or {count: 50, seed: 7}
 
 An `image` endpoint whose registry serves no anonymous caller states `image_credential`. A plan
 file names the registry user and the FILE the password is in. `positronic eval run --from-file`
-reads it as `EvalPlan[RegistryCredentialFile]`, then `plan_with_passwords_read` gives the `EvalPlan`
+reads it as `EvalPlan[EndpointFile]`, then `plan_with_secrets_read` gives the `EvalPlan`
 a request carries, whose `RegistryCredential` holds the password. From Python, `credential_from_file`
-builds that credential.
+builds that credential. The platform copies the image when you file the plan, and the run pulls that
+copy. The plan is `pending` while the copy runs. The password must stay valid until the copy ends
+([A private image](../docs/submit-a-policy-image.md#a-private-image)).
 
 ```yaml
 endpoints:
@@ -289,10 +410,28 @@ endpoints:
       password_file: ~/.config/positronic/registry-password
 ```
 
+A `remote` endpoint whose server checks a bearer token states `auth_token_file`, the FILE the token
+is in. The platform presents `Authorization: Bearer <token>` to that endpoint only, and deletes the
+token when the run ends. The token is 1 to 4096 characters of visible ASCII, and the last line
+ending of the file comes off. A plan file never states the token itself. `plan_with_secrets_read`
+reads the file, and the request carries the token as `auth_token`. A `served` or an `image`
+endpoint takes no token, and neither do the `websocket_unix` and `modal_websocket_tls` wires: no session
+on them carries the endpoint's headers. On the `websocket`, `grpc` and `roboarena` wires, which have no TLS, the
+token travels in clear.
+
+```yaml
+endpoints:
+  - name: policy
+    wire: websocket_tls
+    address: {host: policy.example.com, port: 443, path: /api/v1/session}
+    auth_token_file: ~/.config/positronic/policy-token
+```
+
 `positronic eval catalog` prints what the key may name: `catalog.evals` lists the evals a plan
-names, and `catalog.tasks` the tasks a plan may compose, each with its `embodiment`. Every registered
-user sees the evals a submission can name. A customer grant adds the rig's evals and tasks, filtered
-to the entries offered to the grant's client.
+names, and `catalog.tasks` the tasks a plan may compose, each with the `embodiments` it runs on, for
+example `["franka", "yam"]` or `["yam"]`. Every registered user sees the evals a submission can name,
+and the tasks that its personal organization can run. A customer grant adds the rig's evals and
+tasks, filtered to the entries offered to the grant's client.
 
 From Python, `PlatformClient` takes and answers the models in `platform_client.eval_plan` and
 `platform_client.catalog`. The rollouts coordinator's request record is a subclass of `EvalPlan`, so the ask has one
@@ -328,9 +467,11 @@ uv run positronic eval status --id=<hex id>
 uv run positronic eval list
 uv run positronic eval cancel --id=<hex id>
 uv run positronic eval catalog
+uv run positronic eval download --id=<hex id> --output_dir=<dir>
 ```
 
 `positronic/cli/examples/` runs the whole flow end to end.
+`eval download` downloads each file of a finished run ([usage](../positronic/cli/eval/download.md)).
 
 A command that fails exits with a status that tells whose fault the failure is:
 
@@ -366,33 +507,50 @@ The record's key and its platform are read one at a time. A command that names a
 no key, sends the record's key to the platform it names. The client speaks one wire contract and runs
 against any platform that serves it, but it is built for ours. You take the risk of another one.
 
-`rankings.list` names the boards, and `rankings.get?board=<slug>` reads one. From the command line,
-`positronic/cli/examples/nebius_competition/standings.py` prints the boards, or the rows of one:
+Each side refuses a version of the other that is too old:
+
+- Every request names the client's version in `X-Positronic-Client-Version`. The platform refuses a
+  call with an API key from a client older than the oldest it accepts, with `bad_request` and the
+  version to install. Upgrade `positronic`, or `positronic-platform-client` alone. Your own HTTP code that
+  calls with an API key sends the header too.
+- Every answer names the contract version the platform serves in `X-Positronic-Platform-Version`. The
+  client refuses a successful answer that names none, or one older than
+  `platform_client.client.MIN_PLATFORM_VERSION`.
+  Before its first write, a client reads `auth.config` and checks the version there, so it sends no
+  write to a platform it cannot read.
+
+`leaderboards.list?tag=<tag>` names the leaderboards of one tag, and `leaderboards.get?leaderboard=<slug>`
+reads one. From the command line, `positronic/cli/examples/nebius_competition/standings.py` prints the
+leaderboards that rank `nebius_competition` runs, or the rows of one:
 
 ```bash
 uv run positronic/cli/examples/nebius_competition/standings.py
 uv run positronic/cli/examples/nebius_competition/standings.py --board=<slug>
 ```
 
-From Python, `PlatformClient.list_boards` and `.rankings` read them, the latter taking a `BoardRef`
-(`platform_client.boards`). Both take the key when one is set and work without: a public board is
-readable by anyone, a tenant's board only by its members.
+From Python, `PlatformClient.list_leaderboards` and `.get_leaderboard` read them, the latter taking a
+`LeaderboardRef`. Neither sends a key: a published leaderboard is readable by anyone.
 
-A board row reads `<display name>#<tag>`. The name is an alias and is not unique — a board may hide
-it altogether — so the tag is what tells two rows apart, and it is how you find your own: it is the
-same on every board you appear on.
+A team row reads `<display name>#<user tag>`. Two rows can show the same name, so the user tag tells two
+rows apart. It is the same on every leaderboard you appear on, so you find your own row by it. The name
+has 1 to 64 characters after the spaces at its ends are removed, and no control or text-direction
+character (Unicode Cc, or Bidi_Control). `--alias` refuses any other name before the sign-in, and the
+platform refuses it too.
 
 A row with `baseline` set is a reference model, and `baseline.publisher` names the organization that
-released it. A baseline row has no `rank`. The other rows rank 1..N among themselves, and the board
-lists every row in score order.
+released it. A baseline row has no `rank`. The `rank` of each other row gives the best and the worst
+place it can take, and the leaderboard lists every row in score order.
 
-Each row carries `replay`, a page that plays back the camera video of the row's submission, with the
-task and outcome of each episode. The page opens without a key, and `replay` is absent until the
-platform has built it.
+The `submission` of a team row carries `replay`, a page that plays back the camera video of the
+submission, with the task and outcome of each episode. The page opens without a key, and `replay` is
+absent until the platform has built it. A submission that runs in more than one simulator also carries
+`score_replays`: by the metric key of each score, one such page for each part of that score, with the eval
+that the part ran, in part order. `part_replays` holds the page of the first part of each score, by the same
+key. `replay` is then the page of the first part.
 
 `replay.data_url` names the JSON object the page renders from. `about` identifies the submission,
 and each episode carries its values and one absolute URL per camera video. A page on another origin
-can read the object, the videos and both `rankings` routes with no key:
+can read the object, the videos and the `leaderboards` routes with no key:
 
 ```json
 {
@@ -435,13 +593,13 @@ together.
 ```python
 from platform_client.client import PlatformClient
 from platform_client.eval_plan import plan_of_image
+from platform_client.leaderboards import LeaderboardTag
 from platform_client.policy_images import PolicyImage
 
 with PlatformClient(api_key=key) as client:
-    boards = client.list_boards().boards  # public; each names the eval it ranks
-    for board in boards:
-        print(board.board, board.eval, board.primary_metric)
-    created = client.create_submission(plan_of_image(PolicyImage('org/policy:v1'), boards[0].eval))
+    listed = client.list_leaderboards(LeaderboardTag('<tag>')).leaderboards  # no key; each names its eval
+    ranked = [summary.descriptor.eval for summary in listed if summary.descriptor.eval is not None]
+    created = client.create_submission(plan_of_image(PolicyImage('org/policy:v1'), ranked[0]))
     view = client.get_submission(created.submission_id)
 ```
 
@@ -454,9 +612,11 @@ runs it — one simulator, or one real robot — so there is no second axis to g
 owns the set of names, and `PUBLIC_EVALS` names only the public ones. Do not copy a name from a
 document; read it from the platform:
 
-- `rankings.list` needs no key. Each board it returns names the eval it ranks.
+- `leaderboards.list` needs no key. Each leaderboard of a simulator names the eval it ranks.
+  `PlatformClient.list_leaderboard_evals` reads the slug and the eval of each leaderboard alone. It also
+  reads a leaderboard whose other fields this client version refuses.
 - `submissions.create` with a name the platform does not offer raises a `PlatformError` whose
-  `evals` carries every eval on offer, with a board or without one.
+  `evals` carries every eval on offer, with a leaderboard or without one.
 
 Ids are 64-bit ints in Python and bare lowercase hex on the wire; closed sets are `IntEnum`s carried
 as slugs. A non-2xx response raises `PlatformError`, which carries the parsed error envelope: `code`
@@ -469,19 +629,36 @@ or the caller's, which charges it.
 
 `submissions.get` answers one model per status. A finished run reads its score off `scores` and its
 outputs off `artifacts`. A failed run reads `reason_code` and `reason`, and `artifacts` links the
-records the run wrote: `result` is its outcome, and `diagnostics` says why its policy failed.
-`policy_log` is the policy container's own output, and a finished or failed run carries it. Each
-link is a signed URL, because the submitter holds no credential for the bucket. `artifacts` is
-absent on a run that wrote nothing, `diagnostics` on a run whose record was not written, and
-`policy_log` on a run whose container printed nothing.
+records the run wrote: `result` is its outcome, and `diagnostics` says why its policy failed. A
+failed run that published episodes before it failed also carries `scores` over those episodes, and
+`episodes` counts them against the episodes that the run asked for. `policy_log` is the policy
+container's own output, and a finished or failed run carries it. Each link is a signed URL, because
+the submitter holds no credential for the bucket. `artifacts` is absent on a run that wrote nothing,
+`diagnostics` on a run whose record was not written, and `policy_log` on a run whose log is empty
+([What `policy_log` holds](../docs/submit-a-policy-image.md#what-policy_log-holds)).
 
-`submissions.artifacts` lists what a finished run wrote, one page at a time. Each entry names its
-`key` under the submission's own prefix, its `size`, and a signed `url` that expires. Pass `prefix`
-to keep the page to one part of the tree, so one attempt's episodes are `attempts/<n>/episodes/`
-and `result.json`'s `attempt_location` names the attempt that scored. Pass `after` with the `next`
-of the page before it to read the rest. The route answers a finished run alone: a run still going
-has a part-written prefix, and a run that failed reads its records off `submissions.get`. It refuses
-a rig plan, whose episodes are in the org's own bucket (§Eval plans).
+A running run reads `running_since`. A finished, failed or cancelled run reads the same time as
+`started_at`, and that field is absent where the platform recorded no start. A short run can start
+and finish between two reads, so `started_at` tells a reader that never saw `running` that the run
+did run.
+
+`evals` lists what the view shows for each eval of the submission, as an `EvalView`: the `eval`, its
+`status`, `scores`, `artifacts`, `episodes` and `runs`. A submission of one eval has one entry. A
+submission of an eval made of several evals has one entry per part, in the order of its parts. The wire
+carries these fields only in `evals`. `scores`, `artifacts`, `episodes` and `runs` on the view are Python
+properties that read the first entry, and a dump of the view does not hold them. A platform that sends no
+`evals` gives one entry, built from those fields.
+
+`submissions.artifacts` lists what a finished run wrote, one page at a time. It also lists a failed
+run that carries `scores`. Each entry names its `key` under the submission's own prefix, its `size`,
+and a signed `url` that expires. Pass `prefix` to keep the page to one part of the tree. To find
+the episodes, read `result.json`. Its `episode_locations` lists their addresses. Where it is absent,
+`attempt_location` gives the address. Pass `after` with the `next` of the page before it to read the rest. Pass `eval`
+to list the records of one eval of a submission of several; without it, the page lists the first. The route
+refuses an `eval` that the submission does not run. A platform that sends no `evals` ignores `eval`. The route
+refuses every other run: a run still going has a part-written prefix, and a run that failed with no
+`scores` reads its records off `submissions.get`. It also lists a finished rig plan, for the account
+that filed it (§Eval plans).
 
 `users.me` reports the plan's rules as a list of `QuotaLimit`, each with its own key, window and
 subject; `MeResponse.quota_for(QUOTA_SUBMISSIONS_DAY)` reads one by key, from the keys the package

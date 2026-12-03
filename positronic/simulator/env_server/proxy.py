@@ -11,11 +11,13 @@ back — so only raw arrays cross the boundary and the World's virtual clock adv
 
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack
+from dataclasses import dataclass
 from typing import Any
 
 import pimm
 from positronic import keys, telemetry, telemetry_keys
 from positronic.dataset.serializers import Serializers
+from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.eval import Command, Embodiment, Observation
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import protocol
@@ -27,9 +29,28 @@ from positronic.simulator.env_server.client import EnvConnection
 _IDLE_DT = 0.1
 
 
+@dataclass(frozen=True)
+class EnvTask:
+    """A task an env lists: the text the policy gets, and the trial params that reset the env to the task."""
+
+    instruction: str
+    params: dict[str, Any]
+
+
 class RemoteEnvControlSystem(pimm.ControlSystem):
-    def __init__(self, adapter: EnvAdapter, serve: AbstractContextManager[tuple[str, int]]):
+    def __init__(
+        self,
+        adapter: EnvAdapter,
+        serve: AbstractContextManager[tuple[str, int]],
+        batch_size: int | None = None,
+        *,
+        refill: bool = False,
+    ):
         self._adapter = adapter
+        # How many proxies start each batch of a shared server; ``None`` asks for every slot of the server.
+        self._batch_size = batch_size
+        # Whether each reset resets this proxy's slot alone into the batch that runs on a shared server.
+        self._refill = refill
         # The server this proxy talks to: a context manager yielding its ``(host, port)`` and owning its lifetime
         # (a launched subprocess, or an already-running server whose address it just hands back). Entered when the
         # proxy connects, exited after the socket closes — so the server outlives every request and dies last.
@@ -41,6 +62,7 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
         self.observations: pimm.EmitterDict = pimm.EmitterDict(self)
         self.privileged: pimm.EmitterDict = pimm.EmitterDict(self)
         self.robot_meta = pimm.ControlSystemEmitter[dict](self)
+        self.instruction = pimm.ControlSystemEmitter[str](self)
         self.done = pimm.ControlSystemEmitter[dict](self)
         self.env_reset = pimm.calls.ControlSystemHandler[Any, None](self)
 
@@ -49,15 +71,6 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
         self._active = False
         # The latest env frame (``obs`` + ``control_dt``), refreshed by ``reset`` and each ``step``.
         self._frame: dict[str, Any] | None = None
-        # The scene meta the env reports at ``reset`` (the task/prompt, scene ids) — constant for the trial; read
-        # by the client's ``Task`` for its live instruction. ``step`` omits it.
-        self._meta: dict[str, Any] | None = None
-
-    @property
-    def meta(self) -> dict[str, Any]:
-        """The env's scene meta from the latest ``reset`` (suite, task, …); a client reads its task from here."""
-        assert self._meta is not None, 'meta read before the first reset'
-        return self._meta
 
     def _connect(self) -> EnvConnection:
         """The connection to the env server, started and opened on the first call.
@@ -71,14 +84,18 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
             self._cleanup.callback(self._conn.close)
         return self._conn
 
-    def tasks(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
-        """The tasks the env has for ``spec``, as the trial params an eval builds its sweep from."""
+    def tasks(self, spec: dict[str, Any]) -> list[EnvTask]:
+        """The tasks the env has for ``spec``, which an eval builds its sweep from."""
         try:
-            params = self._adapter.task_params(self._connect().tasks(spec))
-            if not params:
+            records = self._connect().tasks(spec)
+            if not records:
                 # A sweep of no trials writes nothing and ends at once, which reads as a run that succeeded.
                 raise ValueError(f'the env has no task for {spec!r}')
-            return params
+            params = self._adapter.task_params(records)
+            return [
+                EnvTask(record[protocol.TASK_INSTRUCTION], task_params)
+                for record, task_params in zip(records, params, strict=True)
+            ]
         except BaseException:
             # The listing runs before ``run``, so its failure is the only path that closes the server.
             self._cleanup.close()
@@ -91,22 +108,27 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
         model, a full observation payload and a non-terminal ``done``. Stale commands queued while inactive
         are dropped so the first step doesn't apply them.
         """
+        # A reset that fails leaves no trial live, so the proxy does not step the scene it drew or the one before.
+        self._active = False
         conn = self._connect()
         for _, receiver in self.commands.items():
             receiver.read()
-        self._frame = conn.reset(self._adapter.reset_token(params))
-        self._meta = self._frame[protocol.FRAME_META]
+        self._frame = conn.reset(self._adapter.reset_token(params), self._batch_size, refill=self._refill)
+        self._adapter.check_reset(params, self._frame)
         self._active = True
         self.robot_meta.emit(self._frame[protocol.FRAME_ROBOT_META])
-        self._emit_payload(self._frame[protocol.FRAME_OBS])
+        self._emit_payload(self._frame)
         # An empty payload clears the wire: a terminal the previous trial reached would end this one at once.
         self.done.emit({})
 
-    def _emit_payload(self, raw_obs: dict[str, Any]) -> None:
+    def _emit_payload(self, frame: dict[str, Any]) -> None:
+        raw_obs = frame[protocol.FRAME_OBS]
         for name, value in self._adapter.observations(raw_obs).items():
             self.observations[name].emit(value)
         for name, value in self._adapter.privileged(raw_obs).items():
             self.privileged[name].emit(value)
+        if protocol.FRAME_GOAL in frame:
+            self.instruction.emit(frame[protocol.FRAME_GOAL])
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         try:
@@ -119,10 +141,10 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
                         call.set_result(None)
                 elif self._active:
                     # The materialize span nests inside the step span, so a reduce can split the two costs.
-                    with telemetry.span(telemetry_keys.SPAN_ENV_STEP):
+                    with telemetry.span(telemetry_keys.SPAN_ENV_STEP, telemetry.Level.STEP):
                         self._frame = self._step_env()
-                        with telemetry.span(telemetry_keys.SPAN_MATERIALIZE):
-                            self._emit_payload(self._frame[protocol.FRAME_OBS])
+                        with telemetry.span(telemetry_keys.SPAN_MATERIALIZE, telemetry.Level.STEP):
+                            self._emit_payload(self._frame)
         finally:
             self._cleanup.close()
 
@@ -163,10 +185,13 @@ def remote_embodiment(
         **{name: Command(proxy.commands[name], Serializers.robot_command) for name in commanded},
         **{name: Command(proxy.commands[name], None) for name in target_grips},
     }
+    pose_signals = [f'{name}{keys.EE_POSE_SUFFIX}' for name in states] + [
+        f'{name}{keys.POSE_SUFFIX}' for name in commanded
+    ]
     signal_meta = {
         eval_keys.JOINT_SIGNALS: [f'{name}{keys.JOINTS_SUFFIX}' for name in states],
-        eval_keys.POSE_SIGNALS: [f'{name}{keys.EE_POSE_SUFFIX}' for name in states]
-        + [f'{name}{keys.POSE_SUFFIX}' for name in commanded],
+        eval_keys.POSE_SIGNALS: pose_signals,
+        **ee_frames_entry({name: EEFrame(site=GRIPPER_SITE) for name in pose_signals}),
     }
     return Embodiment(
         descriptor=descriptor,

@@ -1,6 +1,7 @@
 from collections.abc import Iterator
 
 import pimm
+from positronic.drivers.utils import MoveStatus
 
 
 class FakeRobotiq2F(pimm.ControlSystem):
@@ -9,7 +10,8 @@ class FakeRobotiq2F(pimm.ControlSystem):
     def __init__(self) -> None:
         self.grip = pimm.ControlSystemEmitter(self)
         self.target_grip = pimm.ControlSystemReceiver[float](self)
-        self.sync_move = pimm.calls.ControlSystemHandler[float, None](self)
+        self.sync_move = pimm.calls.ControlSystemHandler[float, MoveStatus](self)
+        self.ready = pimm.calls.ControlSystemHandler[None, None](self)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
         while not should_stop.value:

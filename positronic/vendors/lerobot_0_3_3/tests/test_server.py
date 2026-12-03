@@ -1,24 +1,25 @@
 from unittest.mock import MagicMock
 
+import configuronic as cfn
 import pytest
+import torch
+from lerobot.configs.types import FeatureType, PolicyFeature
+from lerobot.policies.act.configuration_act import ACTConfig
 from positronic_model_server import server_wire
 from positronic_wire import wire
 
+from positronic import keys
+from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.models import FRANKA_HAND_FRAME, GRIPPER_SITE, PANDA_HAND_FRAME, parse_ee_frames
 from positronic.offboard.protocol import deserialise
+from positronic.offboard.server import PolicyServer
 from positronic.offboard.spec import PolicyDeployment
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs.observation import TASK_FIELD
-from positronic.policy.processors import ChunkedSchedule
-
-torch = pytest.importorskip('torch')
-pytest.importorskip('lerobot')
-
-from lerobot.configs.types import FeatureType, PolicyFeature  # noqa: E402
-from lerobot.policies.act.configuration_act import ACTConfig  # noqa: E402
-
-from positronic.offboard.server import PolicyServer  # noqa: E402
-from positronic.vendors.lerobot_0_3_3 import server as lerobot_server  # noqa: E402
-from positronic.vendors.lerobot_0_3_3.policy import LerobotModel, warm_observation  # noqa: E402
+from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
+from positronic.policy.sequential import Sequential
+from positronic.vendors.lerobot_0_3_3 import server as lerobot_server
+from positronic.vendors.lerobot_0_3_3.policy import LerobotModel, warm_observation
 
 STATE_FEATURE = 'observation.state'
 CAMERA_FEATURE = 'observation.images.left'
@@ -78,7 +79,9 @@ def _make_server(monkeypatch, checkpoint: str | None) -> tuple[PolicyServer, Mag
     monkeypatch.setattr(lerobot_server, 'warmup', lambda *_args, **_kwargs: None)
     monkeypatch.setattr(lerobot_server.ACTPolicy, 'from_pretrained', lambda *_args, **_kwargs: MagicMock())
     model_cfg = lerobot_server.act_model.override(checkpoints_dir='s3://bucket/exp', checkpoint=checkpoint)
-    return PolicyServer(model_cfg, PolicyDeployment(local=ChunkedSchedule(fps=15))), build
+    return PolicyServer(
+        model_cfg, PolicyDeployment(local=Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=15)))
+    ), build
 
 
 @pytest.mark.asyncio
@@ -119,3 +122,26 @@ def test_warmup_observation_matches_the_features_the_policy_declares():
     # The model callable accepts channels-last images.
     assert obs[CAMERA_FEATURE].shape == (224, 320, 3)
     assert obs[TASK_FIELD] == ''
+
+
+def _pipeline(name: str) -> cfn.Config:
+    return lerobot_server.COMMANDS[name].kwargs['pipeline']
+
+
+@pytest.mark.parametrize('name', ['serve', 'ee', 'joints', 'ee_traj', 'ee_flip'])
+def test_a_pose_pipeline_that_states_no_frame_fails_to_build(name):
+    with pytest.raises(TypeError, match='ee_frame'):
+        _pipeline(name).instantiate()
+
+
+@pytest.mark.parametrize('name', ['joints_traj', 'joints_ik', 'joints_ik_sim'])
+def test_a_joint_pipeline_builds_with_no_frame(name):
+    assert roboarm_keys.EE_FRAMES not in _pipeline(name).instantiate().meta()
+
+
+@pytest.mark.parametrize(
+    'name, offset', [('phail', FRANKA_HAND_FRAME), ('sim_stack', PANDA_HAND_FRAME), ('demo', PANDA_HAND_FRAME)]
+)
+def test_a_bound_checkpoint_states_the_frame_it_was_trained_in(name, offset):
+    frame = parse_ee_frames(_pipeline(name).instantiate().meta()[roboarm_keys.EE_FRAMES])[keys.EE_POSE]
+    assert (frame.site, frame.offset) == (GRIPPER_SITE, offset)

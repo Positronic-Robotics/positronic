@@ -80,6 +80,12 @@ class SubmissionId(Id64):
     __slots__ = ()
 
 
+class LeaderboardVersionId(Id64):
+    """One version of a leaderboard. The numbers of a published version do not change."""
+
+    __slots__ = ()
+
+
 # A client-supplied dedup token, opaque to the platform: whatever the caller sends, echoed by nothing.
 # Two submissions under one key are one transaction — the second returns the first, and is not charged.
 TransactionKey = NewType('TransactionKey', str)
@@ -90,6 +96,8 @@ OrgSlug = NewType('OrgSlug', str)
 
 PurchaseId = NewType('PurchaseId', str)
 PackageId = NewType('PackageId', str)
+# The code of a credit coupon, as its mail gives it.
+CouponCode = NewType('CouponCode', str)
 
 # The plaintext API key, returned by `users.register` exactly once and stored only as a hash.
 ApiKey = NewType('ApiKey', str)

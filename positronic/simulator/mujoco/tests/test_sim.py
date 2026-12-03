@@ -1,14 +1,23 @@
 """The sim's arm under a synchronous move: it travels through the physics, and answers once it is there."""
 
+import re
+
+import mujoco as mj
 import numpy as np
 import pytest
 
 import pimm
+from positronic import geom
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm import command as roboarm_command
+from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.ik import _prepare_spec
+from positronic.drivers.roboarm.models import GRIPPER_SITE, bundled_panda_model
+from positronic.drivers.utils import MoveStatus
 from positronic.geom import Transform3D
-from positronic.simulator.mujoco.sim import MujocoSim
-from positronic.tests.testing_coutils import drive_scheduler
+from positronic.simulator.mujoco.sim import SCENE_XML, MujocoSim
+from positronic.simulator.mujoco.transforms import MujocoSceneTransform
+from positronic.tests.testing_coutils import ManualDriver, drive_scheduler
 
 MODEL = 'positronic/assets/mujoco/franka_table.xml'
 
@@ -44,7 +53,7 @@ def test_a_sync_move_travels_the_arm_to_the_joints_it_asks_for():
 
         answer = move(roboarm_command.JointPosition(target))
 
-        assert _answered(scheduler, answer, _turns(sim, 5.0)).result() is None
+        assert _answered(scheduler, answer, _turns(sim, 5.0)).result() is MoveStatus.ARRIVED
         np.testing.assert_allclose(state.value.q, target, atol=sim._MOVE_TOL)
 
 
@@ -260,3 +269,114 @@ def test_a_redraw_publishes_the_scene_before_it_answers():
                 assert pimm.value_updated(meta) is not None, 'the redraw answered before it published the scene'
                 return
         pytest.fail('the redraw never answered')
+
+
+JOINT_SETS = [
+    np.array([0.0, -0.31, 0.0, -1.65, 0.0, 1.522, 0.0]),
+    np.array([0.5, 0.3, -0.4, -1.2, 0.8, 1.0, -0.3]),
+    np.array([-0.8, -1.0, 0.6, -2.5, -0.3, 2.5, 0.9]),
+]
+
+
+class _MoveTheArmBase(MujocoSceneTransform):
+    def apply(self, spec):
+        base = spec.body('world_ph')
+        base.pos = np.array([0.3, -0.2, 0.1])
+        base.quat = np.array([np.cos(0.35), 0.0, 0.0, np.sin(0.35)])
+        return spec
+
+
+def _model_pose(urdf: str, q: np.ndarray, frame: str) -> geom.Transform3D:
+    """The pose of ``frame`` at joints ``q`` in a URDF, in the arm base."""
+    model = _prepare_spec(urdf, frame).compile()
+    data = mj.MjData(model)
+    data.qpos[[model.joint(f'joint{i}').qposadr.item() for i in range(1, 8)]] = q
+    mj.mj_forward(model, data)
+    site = data.site(frame)
+    return geom.Transform3D(site.xpos.copy(), geom.Rotation.from_rotation_matrix(site.xmat.reshape(3, 3)))
+
+
+def _assert_reports_the_gripper_site_of_the_recorded_model(sim: MujocoSim) -> None:
+    urdf = bundled_panda_model()[roboarm_keys.URDF]
+    for q in JOINT_SETS:
+        sim.data.qpos[[sim.model.joint(f'joint{i}_ph').qposadr.item() for i in range(1, 8)]] = q
+        mj.mj_forward(sim.model, sim.data)
+        base = sim.data.body('link0_ph')
+        base_pose = geom.Transform3D(base.xpos.copy(), geom.Rotation.from_rotation_matrix(base.xmat.reshape(3, 3)))
+        got = base_pose.inv * sim._ee_pose
+        want = _model_pose(urdf, q, GRIPPER_SITE)
+        np.testing.assert_allclose(got.translation, want.translation, atol=1e-6)
+        assert (want.rotation.inv * got.rotation).angle < 1e-6
+
+
+@pytest.mark.parametrize('loaders', [(), (_MoveTheArmBase(),)], ids=['scene-base', 'moved-base'])
+def test_the_reported_pose_is_the_gripper_site_of_the_recorded_model(loaders):
+    _assert_reports_the_gripper_site_of_the_recorded_model(MujocoSim(MODEL, loaders=loaders))
+
+
+def test_a_recorded_scene_with_no_gripper_site_reports_at_the_gripper_site():
+    sim = MujocoSim(MODEL, loaders=())
+    unnamed = re.sub(f'<site name="{GRIPPER_SITE}_ph"[^>]*/>', '', sim.scene_xml)
+    assert unnamed != sim.scene_xml, 'the scene carries no gripper site to delete'
+    sim.load_state({**sim.save_state(), SCENE_XML: unnamed})
+    _assert_reports_the_gripper_site_of_the_recorded_model(sim)
+
+
+@pytest.mark.parametrize(
+    'mode',
+    [
+        roboarm_command.Impedance(kq=(40.0,) * 7, kqd=(4.0,) * 7, kx=(750.0,) * 6, kxd=(37.0,) * 6),
+        roboarm_command.PositionControl(),
+    ],
+    ids=['impedance', 'position_control'],
+)
+def test_mujoco_runs_a_command_that_pins_a_control_mode(mode):
+    """The actuators run their own law, so what a command pins makes no difference to what it does."""
+    sim = MujocoSim('positronic/assets/mujoco/franka_table.xml', loaders=())
+    target = np.asarray(sim.initial_ctrl[:7], dtype=np.float64).copy()
+    target[0] += 0.1
+    cmd = roboarm_command.JointPosition(positions=target, mode=mode)
+
+    with pimm.World(virtual_time=True) as world:
+        commands = world.pair(sim.commands)
+        driver = ManualDriver([(lambda: commands.emit(cmd), 0.1)])
+        scheduler = world.start([sim, driver])
+        drive_scheduler(scheduler, steps=50)
+
+    np.testing.assert_allclose(sim.data.ctrl[:7], target)
+
+
+def test_mujoco_grip_one_is_closed():
+    sim = MujocoSim('positronic/assets/mujoco/franka_table.xml', loaders=())
+
+    def finger_qpos() -> float:
+        """Physical finger travel: 0 = fingers together (closed), 0.04 m = fully apart (open)."""
+        return sim.data.joint('finger_joint1_ph').qpos.item()
+
+    # The pose the scene is built in leaves the gripper open.
+    assert finger_qpos() > 0.03
+
+    snapshots = {}
+    with pimm.World(virtual_time=True) as world:
+        target_grip = world.pair(sim.target_grip)
+        grip = world.pair(sim.grip)
+
+        def grip_value() -> float:
+            message = grip.read()
+            assert message is not None
+            return message.data
+
+        driver = ManualDriver([
+            (lambda: target_grip.emit(1.0), 0.5),
+            (lambda: snapshots.update(closed=finger_qpos(), closed_grip=grip_value()), 0.0),
+            (lambda: target_grip.emit(0.0), 0.5),
+            (lambda: snapshots.update(opened=finger_qpos(), opened_grip=grip_value()), 0.0),
+        ])
+
+        scheduler = world.start([sim, driver])
+        drive_scheduler(scheduler, steps=2000)
+
+    assert snapshots['closed'] < 0.005
+    assert snapshots['closed_grip'] > 0.9
+    assert snapshots['opened'] > 0.035
+    assert snapshots['opened_grip'] < 0.1

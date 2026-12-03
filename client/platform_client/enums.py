@@ -196,6 +196,7 @@ class Wire(IntEnum):
     grpc = 4
     grpc_tls = 5
     roboarena = 6
+    modal_websocket_tls = 7
 
 
 @unique
@@ -223,18 +224,32 @@ class CameraVantage(IntEnum):
 
 @unique
 class RigShape(IntEnum):
-    """The embodiment a rig plan runs on: a single-arm Franka, a bimanual YAM, or a simulation."""
+    """The embodiment a rig plan runs on: a single-arm Franka, a bimanual YAM, or one of three simulators."""
 
     INVALID = 0
     franka = 1
     yam = 2
-    sim = 3
+    # 3 named every simulator as one shape. Do not reuse it: a stored 3 must not read as a new shape.
+    molmospaces = 4
+    robolab = 5
+    abc = 6
 
 
 @unique
 class StartPose(IntEnum):
-    """Where the arm starts each episode: the rig's own pose, or the reset pose of the DROID data collection."""
+    """Where the arm starts each episode.
+
+    `nominal` is the rig's own pose. `droid_reset` is the reset pose of the DROID data collection, a
+    Franka pose. `abc_init` is the start pose of the ABC sim, a two-arm YAM pose. Each `yam_<reach>_<height>`
+    is a two-arm YAM pose, named by how far forward and how high the grippers sit.
+    """
 
     INVALID = 0
     nominal = 1
     droid_reset = 2
+    abc_init = 3
+    yam_near_raised = 4
+    yam_far_low = 5
+    yam_near_high = 6
+    yam_mid_low = 7
+    yam_far_raised = 8

@@ -1,7 +1,8 @@
 """Registry and wire-spec decoding for client-side processors and codecs."""
 
 from collections.abc import Callable
-from functools import reduce
+from functools import cache, reduce
+from importlib.metadata import EntryPoint, distribution
 from operator import and_, or_
 from typing import Any, cast
 
@@ -14,9 +15,11 @@ from positronic.policy.codecs import (
     ChangeEEFrame,
     Codec,
     EncodeImages,
+    EncodeVideo,
+    EndCommand,
     FlipGrip,
     Metadata,
-    RestrictImageSize,
+    TransformImages,
 )
 from positronic.policy.codecs.action import (
     AbsoluteJointsAction,
@@ -25,34 +28,61 @@ from positronic.policy.codecs.action import (
     JointDeltaAction,
     JointPositionAction,
     SetControlMode,
-    UnpackActionChunk,
+    SplitActionChunk,
 )
 from positronic.policy.codecs.geometry import ConvertPose
-from positronic.policy.codecs.observation import ObservationCodec, PackObservationFields, RenameObservationFields
-from positronic.policy.compatibility import ChunkedScheduleV2
-from positronic.policy.processors import ChunkedSchedule, PauseOnUnavailable, TemporalStack
+from positronic.policy.codecs.observation import (
+    ChangesOnly,
+    PackFields,
+    RenameObservationFields,
+    SelectObservationFields,
+    StateObservationCodec,
+)
+from positronic.policy.compatibility import (
+    BIMANUAL_CARTESIAN_ACTION,
+    BIMANUAL_JOINTS_ACTION,
+    CHUNKED_SCHEDULE,
+    ObservationCodecV1,
+    PauseOnUnavailable,
+    RTCScheduleV1,
+    bimanual_cartesian_action_v1,
+    bimanual_joints_action_v1,
+    chunked_schedule_v2,
+    chunked_schedule_v3,
+    pack_observation_fields_v1,
+    restrict_image_size_v1,
+    unpack_action_chunk_v1,
+)
+from positronic.policy.processors import EndOnField, HoldLatestCommands, InferenceSchedule, Periodic, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 from positronic.utils.versions import Version, resolve_version
 
-ComponentFactory = Callable[..., Processor | Codec]
+ComponentFactory = Callable[..., Processor | Codec | dict[str, Any]]
 
 
 COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
     component.WIRE_NAME: {component.WIRE_VERSION: Version(component.from_spec_args)}
     for component in (
-        ChunkedSchedule,
         EncodeImages,
-        PauseOnUnavailable,
-        TemporalStack,
+        EncodeVideo,
+        EndCommand,
+        EndOnField,
+        HoldLatestCommands,
+        InferenceSchedule,
+        Periodic,
+        TrajectoryPlayer,
         BinarizeGripTraining,
         BinarizeGripInference,
         FlipGrip,
         Metadata,
-        RestrictImageSize,
+        TransformImages,
         ChangeEEFrame,
         ConvertPose,
-        ObservationCodec,
-        PackObservationFields,
+        ObservationCodecV1,
+        StateObservationCodec,
+        SelectObservationFields,
+        ChangesOnly,
+        PackFields,
         RenameObservationFields,
         AbsolutePositionAction,
         CartesianDeltaAction,
@@ -60,43 +90,76 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
         JointDeltaAction,
         JointPositionAction,
         SetControlMode,
-        UnpackActionChunk,
+        SplitActionChunk,
     )
 }
 
 
-COMPONENTS[ChunkedSchedule.WIRE_NAME][ChunkedScheduleV2.WIRE_VERSION] = Version(ChunkedScheduleV2.from_spec_args)
+COMPONENTS.update({
+    BIMANUAL_CARTESIAN_ACTION: {1: Version(bimanual_cartesian_action_v1)},
+    BIMANUAL_JOINTS_ACTION: {1: Version(bimanual_joints_action_v1)},
+    PauseOnUnavailable.WIRE_NAME: {PauseOnUnavailable.WIRE_VERSION: Version(PauseOnUnavailable.from_spec_args)},
+    'pack_observation_fields': {1: Version(pack_observation_fields_v1)},
+    'unpack_action_chunk': {1: Version(unpack_action_chunk_v1)},
+    'restrict_image_size': {1: Version(restrict_image_size_v1)},
+})
+COMPONENTS[CHUNKED_SCHEDULE] = {2: Version(chunked_schedule_v2), 3: Version(chunked_schedule_v3)}
+COMPONENTS[RTCScheduleV1.WIRE_NAME] = {1: Version(RTCScheduleV1.from_spec_args)}
+# Version 1 takes no arguments and flips the one-arm channels.
+COMPONENTS[FlipGrip.WIRE_NAME][FlipGrip.ONE_ARM_VERSION] = Version(lambda: FlipGrip())
+
+
+@cache
+def _packaged_components() -> dict[str, EntryPoint]:
+    """Client components shipped by this distribution, loaded only when a server declares one."""
+    entries = distribution('positronic').entry_points.select(group='positronic.policy.components')
+    return {entry.name: entry for entry in entries}
+
+
+def _component_versions(name: str) -> dict[int, Version[ComponentFactory]]:
+    if name in COMPONENTS:
+        return COMPONENTS[name]
+    packaged = _packaged_components()
+    if name in packaged:
+        component = packaged[name].load()
+        return {component.WIRE_VERSION: Version(component.from_spec_args)}
+    raise ValueError(f'Unknown local-stack entry {name!r}; this build knows {sorted(COMPONENTS.keys() | packaged)}')
 
 
 def from_spec(node: dict[str, Any]) -> Processor | Codec:
-    """Resolve latest or pinned versions. Missing versions mean v1; warn once per component version."""
+    """Resolve versioned components and expand config translations before constructing their replacements.
+
+    Missing versions mean v1; deprecations warn once per component version in this stack.
+    """
     selected: dict[str, dict[int, ComponentFactory]] = {}
 
     def build(node: dict[str, Any]) -> Processor | Codec:
         if SEQ in node:
-            parts = [build(child) for child in node[SEQ]]
+            parts = [build(entry) for entry in node[SEQ]]
             if not parts:
                 raise ValueError('A sequential spec must contain at least one component')
             if all(isinstance(part, Codec) for part in parts):
                 return reduce(or_, cast(list[Codec], parts))
             return Sequential(parts[0], *parts[1:])
         if PAR in node:
-            parts = [build(child) for child in node[PAR]]
+            parts = [build(entry) for entry in node[PAR]]
             if not parts or not all(isinstance(part, Codec) for part in parts):
                 raise ValueError('Parallel specs require at least one codec')
             return reduce(and_, cast(list[Codec], parts))
         name, version = node.get(NAME), node.get(VERSION, 1)
-        if not isinstance(name, str) or name not in COMPONENTS:
-            raise ValueError(f'Unknown local-stack entry {name!r}; this build knows {sorted(COMPONENTS)}')
+        if not isinstance(name, str):
+            raise ValueError(f'Unknown local-stack entry {name!r}')
+        available = _component_versions(name)
         if version == LATEST:
-            supported = [number for number, entry in COMPONENTS[name].items() if entry.implementation is not None]
+            supported = [number for number, entry in available.items() if entry.implementation is not None]
             if not supported:
                 raise ValueError(f'No supported versions of component {name!r}. Upgrade the client.')
             version = max(supported)
         versions = selected.setdefault(name, {})
         if type(version) is not int or version not in versions:
-            factory = resolve_version(COMPONENTS[name], version, f'component {name!r}')
+            factory = resolve_version(available, version, f'component {name!r}')
             versions[version] = factory
-        return versions[version](**node.get(ARGS, {}))
+        result = versions[version](**node.get(ARGS, {}))
+        return build(result) if isinstance(result, dict) else result
 
     return build(node)

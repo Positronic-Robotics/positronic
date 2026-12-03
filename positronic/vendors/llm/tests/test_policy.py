@@ -3,6 +3,8 @@ import json
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import replace
+from itertools import pairwise
 from typing import cast
 from unittest.mock import Mock
 
@@ -11,6 +13,7 @@ import pytest
 from PIL import Image
 from pydantic_ai.messages import (
     BinaryContent,
+    CachePoint,
     ModelRequest,
     ModelResponse,
     TextPart,
@@ -19,16 +22,18 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.settings import ModelSettings
 
 from pimm.world import VirtualClock
 from positronic import keys
 from positronic.drivers.roboarm import RobotStatus
+from positronic.eval import InferenceCharge
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, PolicyEnd, Step
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.vendors.llm.client import Endpoint
-from positronic.vendors.llm.motion import Motion
-from positronic.vendors.llm.policy import Images, LLMPolicy, Tool, llm
+from positronic.vendors.llm.motion import Motion, MoveArmsPath, MovePath
+from positronic.vendors.llm.policy import Conversation, Images, LLMPolicy, Tool, llm, llm_bimanual
 
 
 def observation(x=0.0):
@@ -43,19 +48,20 @@ def observation(x=0.0):
     }
 
 
-def move(x: float | str = 0.01):
+def move(*xs: float | str):
+    waypoints = [{'x': x, 'y': 0, 'z': 0, 'roll': 0, 'pitch': 0, 'yaw': 0, 'gripper': 0} for x in xs or (0.01,)]
     return ModelResponse([
-        ToolCallPart(
-            'move_to',
-            {'x': x, 'y': 0, 'z': 0, 'roll': 0, 'pitch': 0, 'yaw': 0, 'gripper': 0, 'note': 'Approach the cube.'},
-            tool_call_id='move',
-        )
+        ToolCallPart(Tool.MOVE_PATH.value, {'waypoints': waypoints, 'note': 'Approach the cube.'}, tool_call_id='move')
     ])
 
 
-def finish(tool='done'):
+def finish():
     return ModelResponse([
-        ToolCallPart(tool, {'reason': 'Attempt ended.', 'hindsight': 'Inspect the final image.'}, tool_call_id='finish')
+        ToolCallPart(
+            Tool.DONE.value,
+            {'reason': 'Attempt ended.', 'hindsight': 'Inspect the final image.'},
+            tool_call_id='finish',
+        )
     ])
 
 
@@ -75,7 +81,7 @@ def model(monkeypatch):
 @contextmanager
 def execution(policy):
     clock = VirtualClock()
-    runtime = Executor(clock.now_ns, simulated=True, charge_inference_time=False)
+    runtime = Executor(clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
     run = cast(Generator[Step, Obs, PolicyEnd], runtime.start(policy))
     try:
         yield run, runtime, clock
@@ -117,37 +123,57 @@ def frames(messages):
     ]
 
 
-def test_history_keeps_two_observations_images_and_reports_actual_pose(model):
+def test_history_keeps_the_frames_of_the_last_observations_and_reports_actual_pose(model):
     requests, replies = model
-    replies.extend([move(), move(), finish()])
+    replies.extend([move(), move(), move(), finish()])
     policy = LLMPolicy(Endpoint('test'), Motion(), image_size=8)
     with execution(policy) as (run, runtime, clock):
         decisions = []
-        for second in range(3):
+        for second in range(4):
             clock.advance_to_ns(second * 1_000_000_000)
             decisions.append(complete(run, runtime, clock, observation()))
         assert decisions[-1] is PolicyEnd.COMPLETE
         assert runtime.metadata_snapshot()[policy_keys.STOP_REASON] == 'done'
         assert runtime.metadata_snapshot()[policy_keys.HINDSIGHT] == 'Inspect the final image.'
         events = runtime.metadata_snapshot()[policy_keys.TRANSCRIPT]
-    assert [len(frames(messages)) for messages, _ in requests] == [2, 4, 4]
+    assert [len(frames(messages)) for messages, _ in requests] == [2, 4, 6, 6]
+    assert str(requests[-1][0]).count('[older camera frame omitted]') == 2
     states = [e for e in events if e['event'] == 'observation']
     assert states[1]['remaining_translation_m'] == [0.01, 0.0, 0.0]
     assert 'privileged-value-never-send' not in str(requests)
     assert Image.open(io.BytesIO(frames(requests[-1][0])[0].data)).size == (8, 4)
-    assert [e[policy_keys.OBS_TIME_NS] for e in states] == [0, 1_000_000_000, 2_000_000_000]
-    assert [e['call'] for e in events if e['event'] == 'accepted'] == [1, 2, 3]
+    assert [e[policy_keys.OBS_TIME_NS] for e in states] == [0, 1_000_000_000, 2_000_000_000, 3_000_000_000]
+    assert [e['call'] for e in events if e['event'] == 'accepted'] == [1, 2, 3, 4]
     assert len([e for e in events if e['event'] == 'instructions']) == 1
     assert 'privileged-value-never-send' not in json.dumps(events)
     with execution(policy) as (fresh, runtime, clock):
         assert runtime.metadata_snapshot()[policy_keys.TRANSCRIPT] == []
-        replies.append(finish('give_up'))
-        assert complete(fresh, runtime, clock, observation()) is PolicyEnd.GIVE_UP
+        replies.append(finish())
+        assert complete(fresh, runtime, clock, observation()) is PolicyEnd.COMPLETE
         assert len(frames(requests[-1][0])) == 2
         assert 'Inspect the final image.' not in str(requests[-1][0])
         assert [e['call'] for e in runtime.metadata_snapshot()[policy_keys.TRANSCRIPT] if e['event'] == 'request'] == [
             1
         ]
+
+
+def test_image_horizon_must_be_positive():
+    with pytest.raises(ValueError, match='image horizon'):
+        LLMPolicy(Endpoint('test'), Motion(), image_horizon=0)
+
+
+def test_cache_ttl_must_be_one_of_the_ttls_that_providers_accept():
+    with pytest.raises(ValueError, match='cache_ttl'):
+        LLMPolicy(Endpoint('test'), Motion(), cache_ttl='2h')
+
+
+@pytest.mark.parametrize(
+    'setting',
+    ['anthropic_cache_tool_definitions', 'anthropic_cache', 'bedrock_cache_messages', 'openrouter_cache_instructions'],
+)
+def test_policy_refuses_a_provider_cache_setting(setting):
+    with pytest.raises(ValueError, match=f'provider caching.*{setting}'):
+        LLMPolicy(Endpoint('test', settings=cast(ModelSettings, {setting: True})), Motion())
 
 
 def test_on_demand_pictures_reveal_only_requested_cameras(model):
@@ -167,18 +193,103 @@ def test_on_demand_pictures_reveal_only_requested_cameras(model):
     assert [e['call'] for e in events if e['event'] == 'rejected'] == [2]
 
 
+def prompt(requests) -> str:
+    """The system prompt of the first request."""
+    return requests[0][0][0].parts[0].content
+
+
 @pytest.mark.parametrize('images', list(Images))
-@pytest.mark.parametrize('image_horizon', [1, 2])
-def test_retained_history_prunes_images_by_observation(model, images, image_horizon):
+def test_the_prompt_names_reveal_frames_only_when_frames_are_revealed_on_demand(model, images):
     requests, replies = model
-    policy = LLMPolicy(Endpoint('test'), Motion(), images=images, image_horizon=image_horizon)
+    replies.append(finish())
+    with execution(LLMPolicy(Endpoint('test'), Motion(), images=images)) as (run, runtime, clock):
+        complete(run, runtime, clock, observation())
+    assert (Tool.REVEAL_FRAMES.value in prompt(requests)) == (images is Images.ON_DEMAND)
+
+
+WRIST_MOUNT = {
+    'camera': keys.WRIST_IMAGE,
+    'position_m': (-0.074, 0.031, -0.126),
+    'view': (0.313, 0.008, 0.95),
+    'image_up': (-0.95, -0.016, 0.313),
+}
+
+
+def test_a_camera_mount_is_stated_with_its_hand_position_and_directions(model):
+    requests, replies = model
+    replies.extend([finish(), finish(), finish()])
+    left = {**WRIST_MOUNT, 'camera': keys.WRIST_LEFT_IMAGE, 'arm': keys.LEFT_ARM}
+    for policy, obs in [
+        (llm(model='test', camera_mounts=[WRIST_MOUNT]), observation()),
+        (llm_bimanual(model='test', camera_mounts=[left]), bimanual_observation()),
+        (llm(model='test'), observation()),
+    ]:
+        with execution(policy) as (run, runtime, clock):
+            complete(run, runtime, clock, obs)
+    one, named, bare = (str(messages[0]) for messages, _ in requests)
+    position = 'its lens is at [-0.074, 0.031, -0.126] m, it looks along [0.313, 0.008, 0.95], and the top of its '
+    assert f'Camera {keys.WRIST_IMAGE} is attached to the hand. In the axes of the hand, {position}' in one
+    left_hand = f'hand {keys.LEFT_ARM}'
+    assert f'Camera {keys.WRIST_LEFT_IMAGE} is attached to {left_hand}. In the axes of {left_hand}, {position}' in named
+    assert 'lens' not in bare
+    assert all('The axes of a hand start at its measured position' in text for text in (one, named, bare))
+    assert not any('grip point' in text for text in (one, named, bare))
+    assert llm(model='test', camera_mounts=[WRIST_MOUNT]).meta()['camera_mounts'] == [
+        {
+            'camera': keys.WRIST_IMAGE,
+            'arm': None,
+            'position_m': [-0.074, 0.031, -0.126],
+            'view': [0.313, 0.008, 0.95],
+            'image_up': [-0.95, -0.016, 0.313],
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    'change, match',
+    [
+        ({'camera_mounts': (WRIST_MOUNT, WRIST_MOUNT)}, 'distinct cameras'),
+        ({'camera_mounts': ({**WRIST_MOUNT, 'camera': 'image.side'},)}, 'distinct cameras'),
+        ({'camera_mounts': ({**WRIST_MOUNT, 'arm': keys.LEFT_ARM},)}, 'must name no arm'),
+        ({'camera_mounts': ({**WRIST_MOUNT, 'view': (0, 0, 2), 'image_up': (1, 0, 0)},)}, 'unit'),
+        ({'camera_mounts': ({**WRIST_MOUNT, 'image_up': (0.313, 0.008, 0.95)},)}, 'perpendicular'),
+        ({'camera_mounts': ({**WRIST_MOUNT, 'position_m': (np.inf, 0, 0)},)}, 'finite'),
+    ],
+)
+def test_camera_mounts_are_checked(change, match):
+    with pytest.raises(ValueError, match=match):
+        llm(model='test', **change)
+
+
+def test_a_camera_mount_of_named_arms_must_name_one_of_them():
+    with pytest.raises(ValueError, match=r"must name one of the arms \['left', 'right'\]"):
+        llm_bimanual(model='test', camera_mounts=[{**WRIST_MOUNT, 'camera': keys.WRIST_LEFT_IMAGE}])
+
+
+def without_cache_points(messages):
+    """The indices of the messages that end with a cache point, and the request as the stored history holds it."""
+    marked, stored = [], []
+    for index, message in enumerate(messages):
+        *parts, part = message.parts
+        if isinstance(part, UserPromptPart) and not isinstance(part.content, str) and part.content[-1] == CachePoint():
+            marked.append(index)
+            *content, _ = part.content
+            text = content[0] if len(content) == 1 and isinstance(content[0], str) else content
+            message = replace(message, parts=[*parts, replace(part, content=text)])
+        stored.append(message)
+    assert 'CachePoint' not in str(stored)
+    return marked, stored
+
+
+@pytest.mark.parametrize('images', list(Images))
+def test_each_request_keeps_the_previous_request_up_to_its_newest_stub(model, images):
+    requests, replies = model
+    policy = LLMPolicy(Endpoint('test'), Motion(), images=images, image_horizon=2)
     pictured, motion_replies = [], []
     with execution(policy) as (run, runtime, clock):
-        for second in range(1, 5):
-            time_ns = second * 1_000_000_000
-            clock.advance_to_ns(time_ns)
-            if images is Images.ALWAYS or second != 3:
-                pictured.append(time_ns)
+        for second in range(1, 7):
+            clock.advance_to_ns(second * 1_000_000_000)
+            pictured.append(images is Images.ALWAYS or second != 3)
             if images is Images.ON_DEMAND and second != 3:
                 replies.extend(
                     ModelResponse([
@@ -192,19 +303,17 @@ def test_retained_history_prunes_images_by_observation(model, images, image_hori
             motion_replies.append(reply)
             replies.append(reply)
             complete(run, runtime, clock, observation())
-            messages = requests[-1][0]
-            assert len(frames(messages)) == 2 * min(len(pictured), image_horizon)
-        messages = requests[-1][0]
-        retained = [
-            message.metadata[policy_keys.OBS_TIME_NS]
-            for message in messages
-            if isinstance(message, ModelRequest) and message.metadata is not None and frames([message])
-        ]
-        assert set(retained) == set(pictured[-image_horizon:])
-        assert '[older camera frame omitted]' in str(messages)
-        assert all(reply in messages for reply in motion_replies[:-1])
-    first_pictures = next(messages for messages, _ in requests if frames(messages))
-    assert len(frames(first_pictures)) == (2 if images is Images.ALWAYS else 1)
+            assert len(frames(requests[-1][0])) == 2 * sum(pictured[-2:])
+        assert all(reply in requests[-1][0] for reply in motion_replies[:-1])
+    sent = [without_cache_points(messages) for messages, _ in requests]
+    assert all(len(marked) <= 2 and marked[-1] == len(stored) - 1 for marked, stored in sent)
+    for (marked, earlier), (_, later) in pairwise(sent):
+        anchor = marked[0] if len(marked) == 2 else -1
+        pairs = zip(earlier, later, strict=False)
+        changed = next((i for i, (old, new) in enumerate(pairs) if old != new), len(earlier))
+        assert changed > anchor
+        assert changed == len(earlier) or (frames([earlier[changed]]) and not frames([later[changed]]))
+    assert any(len(marked) == 2 for marked, _ in sent)
 
 
 @pytest.mark.parametrize(
@@ -245,8 +354,10 @@ def test_follow_up_needs_another_tick_and_uses_the_frozen_observation(model, rep
     [
         move('invalid'),
         ModelResponse([TextPart('I will move.')]),
-        ModelResponse([ToolCallPart('move_to', '{broken')]),
-        ModelResponse([ToolCallPart('done', {}), ToolCallPart('give_up', {})]),
+        ModelResponse([ToolCallPart(Tool.MOVE_PATH.value, '{broken')]),
+        move(*[0.01] * 6),
+        ModelResponse([ToolCallPart(Tool.DONE.value, {}), ToolCallPart(Tool.DONE.value, {})]),
+        ModelResponse([ToolCallPart('give_up', {'reason': 'x', 'hindsight': 'x'})]),
         ModelResponse([ToolCallPart('run_code', {'code': 'print(1)'})]),
         ModelResponse([ToolCallPart('done', {'reason': 'x', 'hindsight': 'x'})], finish_reason='length'),
     ],
@@ -261,15 +372,13 @@ def test_invalid_reply_gets_correction_and_has_finite_retry_budget(model, bad):
     assert 'Rejected' in str(requests[-1][0])
 
 
-@pytest.mark.parametrize(
-    'ending,end', [('done', PolicyEnd.COMPLETE), ('give_up', PolicyEnd.GIVE_UP), ('call_budget', PolicyEnd.GIVE_UP)]
-)
+@pytest.mark.parametrize('ending,end', [('done', PolicyEnd.COMPLETE), ('call_budget', PolicyEnd.GIVE_UP)])
 def test_a_finished_run_returns_its_end_and_a_new_run_starts_fresh(model, ending, end):
     requests, replies = model
     replies.append(
         ModelResponse([ToolCallPart(Tool.REVEAL_FRAMES.value, {'cameras': [], 'note': 'Look.'})])
         if ending == 'call_budget'
-        else finish(ending)
+        else finish()
     )
     policy = llm(model='test', images='on_demand', max_calls=1)
     with execution(policy) as (run, runtime, clock):
@@ -313,7 +422,7 @@ def test_unavailable_arm_does_not_pause_inference_or_commands(model, status):
         command = run.send(obs).commands[keys.ROBOT_COMMAND]
         assert 0.02 < command.pose.translation[0] <= 0.04
         accepted = [e for e in runtime.metadata_snapshot()[policy_keys.TRANSCRIPT] if e['event'] == 'accepted']
-        assert accepted[0]['target']['x'] == 0.04
+        assert accepted[0]['waypoints'][-1]['x'] == 0.04
     assert len(requests) == 1
 
 
@@ -377,14 +486,14 @@ def test_motion_uses_delivery_pose_and_waits_for_final_period_before_observing(
 ):
     requests, replies = model
     replies.extend([move(requested_x), finish()])
-    with execution(LLMPolicy(Endpoint('test'), Motion())) as (run, runtime, clock):
+    with execution(LLMPolicy(Endpoint('test'), Motion(max_translation=0.05))) as (run, runtime, clock):
         assert run.send(observation()) == Step({}, 0)
         runtime.wait(5)
         clock.advance_to_ns(5_000_000_000)
         step = run.send(observation(x=current_x))
         assert step == Step({}, 5_040_000_000)
         accepted = [e for e in runtime.metadata_snapshot()[policy_keys.TRANSCRIPT] if e['event'] == 'accepted'][0]
-        assert accepted['target']['x'] == pytest.approx(expected_x)
+        assert accepted['waypoints'][-1]['x'] == pytest.approx(expected_x)
         assert accepted['clamped'] is (requested_x != expected_x)
         end_ns = 5_000_000_000 + round(accepted['duration_s'] * 1e9)
         clock.advance_to_ns(end_ns - 40_000_000)
@@ -408,10 +517,10 @@ def test_motion_uses_delivery_pose_and_waits_for_final_period_before_observing(
         if isinstance(part, ToolReturnPart)
     )
     content = result.model_response_object()
-    assert content['target'] == accepted['target']
+    assert content['waypoints'] == accepted['waypoints']
     assert content['duration_s'] == accepted['duration_s']
     state = [e for e in events if e['event'] == 'observation'][-1]
-    assert state['previous_target'] == accepted['target']
+    assert state['previous_target'] == accepted['waypoints'][-1]
     assert state['remaining_translation_m'] == pytest.approx([0, 0, 0])
 
 
@@ -426,3 +535,333 @@ def test_late_resume_emits_final_command_before_requesting_next_decision(model):
         assert len(requests) == 1
         assert complete(run, runtime, clock, observation(x=0.01)) is PolicyEnd.COMPLETE
         assert len(requests) == 2
+
+
+def test_a_late_step_does_not_combine_commands_past_a_waypoint(model):
+    requests, replies = model
+    replies.extend([move(0.04, 0.0), finish()])
+    with execution(LLMPolicy(Endpoint('test'), Motion(linear_speed=0.05))) as (run, runtime, clock):
+        complete(run, runtime, clock, observation())
+        clock.advance_to_ns(10_000_000_000)
+        step = run.send(observation())
+        assert step.commands[keys.ROBOT_COMMAND].pose.translation[0] == pytest.approx(0.04)
+        assert step.resume_at_ns == 10_040_000_000
+        clock.advance_to_ns(20_000_000_000)
+        step = run.send(observation())
+        assert step.commands[keys.ROBOT_COMMAND].pose.translation[0] == pytest.approx(0)
+        assert len(requests) == 1
+
+
+def test_a_gripper_hold_after_a_late_step_lasts_its_full_duration(model):
+    requests, replies = model
+    waypoints = [{'x': x, 'y': 0, 'z': 0, 'roll': 0, 'pitch': 0, 'yaw': 0, 'gripper': 1} for x in (0.04, 0.0)]
+    replies.extend([
+        ModelResponse([
+            ToolCallPart(Tool.MOVE_PATH.value, {'waypoints': waypoints, 'note': 'Grasp.'}, tool_call_id='m')
+        ]),
+        finish(),
+    ])
+    motion = Motion(linear_speed=0.05)
+    with execution(LLMPolicy(Endpoint('test'), motion)) as (run, runtime, clock):
+        complete(run, runtime, clock, observation())
+        clock.advance_to_ns(10_000_000_000)
+        assert run.send(observation()).commands[keys.TARGET_GRIP] == 1
+        clock.advance_to_ns(10_040_000_000)
+        assert run.send(observation()).commands[keys.ROBOT_COMMAND].pose.translation[0] == pytest.approx(0.04)
+        clock.advance_to_ns(10_040_000_000 + round(motion.grip_hold * 1e9 / 2))
+        step = run.send(observation())
+        assert step.commands[keys.ROBOT_COMMAND].pose.translation[0] == pytest.approx(0.04)
+        assert len(requests) == 1
+
+
+def test_a_path_plays_every_waypoint_before_the_next_decision(model):
+    requests, replies = model
+    replies.extend([move(0.04, 0.0), finish()])
+    motion = Motion(linear_speed=0.05)
+    with execution(LLMPolicy(Endpoint('test'), motion)) as (run, runtime, clock):
+        step = complete(run, runtime, clock, observation())
+        xs = []
+        while step.commands or len(requests) == 1:
+            xs.extend([step.commands[keys.ROBOT_COMMAND].pose.translation[0]] if step.commands else [])
+            clock.advance_to_ns(step.resume_at_ns)
+            step = run.send(observation())
+            assert runtime.wait(5).status is not WaitStatus.TIMED_OUT
+        assert len(requests) == 2
+        accepted = [e for e in runtime.metadata_snapshot()[policy_keys.TRANSCRIPT] if e['event'] == 'accepted'][0]
+    assert max(xs) == pytest.approx(0.04)
+    assert xs[-1] == pytest.approx(0)
+    assert [waypoint['x'] for waypoint in accepted['waypoints']] == [0.04, 0.0]
+    assert accepted['duration_s'] == pytest.approx(0.08 / motion.linear_speed + 1 / motion.fps)
+
+
+def bimanual_observation(left_x=0.0, right_x=0.0):
+    poses = {keys.LEFT_ARM: [left_x, 0.3, 0.1, 1, 0, 0, 0], keys.RIGHT_ARM: [right_x, -0.3, 0.1, 1, 0, 0, 0]}
+    return {
+        **{f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}': np.array(p) for arm, p in poses.items()},
+        **{keys.arm_channel(keys.GRIP, arm): 0.0 for arm in keys.BIMANUAL_ARMS},
+        keys.TASK: 'Pass the cube.',
+        **{
+            name: np.zeros((10, 20, 3), dtype=np.uint8)
+            for name in (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)
+        },
+    }
+
+
+def move_arms(*waypoints: dict[str, tuple[float, float]]):
+    path = [
+        {arm: {'x': x, 'y': y, 'z': 0.1, 'roll': 0, 'pitch': 0, 'yaw': 0, 'gripper': 0} for arm, (x, y) in w.items()}
+        for w in waypoints
+    ]
+    return ModelResponse([ToolCallPart(Tool.MOVE_PATH.value, {'waypoints': path, 'note': 'Reach.'}, tool_call_id='m')])
+
+
+def decide(conversation: Conversation, obs, response):
+    conversation.request(obs, 0)
+    decision = conversation.respond(response)
+    assert decision is not None
+    return conversation.accept(*decision, obs, 0)
+
+
+def right_hand(parts) -> list[np.ndarray]:
+    channel = keys.arm_channel(keys.ROBOT_COMMAND, keys.RIGHT_ARM)
+    return [command[channel].pose.translation for part in parts for command in part]
+
+
+def test_an_arm_that_a_waypoint_leaves_out_holds_its_previous_target_or_else_its_measured_pose():
+    metadata = {}
+    conversation = Conversation(llm_bimanual(model='test', image_size=8), metadata.__setitem__)
+    parts = decide(conversation, bimanual_observation(right_x=0.01), move_arms({'left': (0.05, 0.3)}))
+    np.testing.assert_allclose(right_hand(parts), [[0.01, -0.3, 0.1]] * len(right_hand(parts)))
+    decide(conversation, bimanual_observation(left_x=0.05), move_arms({'left': (0.05, 0.3), 'right': (0.02, -0.3)}))
+    parts = decide(conversation, bimanual_observation(left_x=0.05, right_x=0.015), move_arms({'left': (0.08, 0.3)}))
+    np.testing.assert_allclose(right_hand(parts)[-1], [0.02, -0.3, 0.1])
+    observed = [e for e in metadata[policy_keys.TRANSCRIPT] if e['event'] == 'observation'][-1]
+    assert list(observed['arms']) == [keys.LEFT_ARM, keys.RIGHT_ARM]
+    assert observed['arms']['right']['position_m'] == pytest.approx([0.015, -0.3, 0.1])
+    assert observed['arms']['right']['previous_target']['x'] == pytest.approx(0.02)
+    assert observed['cameras'] == [keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE]
+    accepted = [e for e in metadata[policy_keys.TRANSCRIPT] if e['event'] == 'accepted'][-1]
+    assert [(w['left']['x'], w['right']['x']) for w in accepted['waypoints']] == [(0.08, 0.02)]
+
+
+def test_a_path_with_an_unknown_arm_is_rejected():
+    metadata = {}
+    conversation = Conversation(llm_bimanual(model='test', image_size=8), metadata.__setitem__)
+    conversation.request(bimanual_observation(), 0)
+    assert conversation.respond(move_arms({'left': (0.0, 0.3), 'middle': (0.0, 0.0)})) is None
+    (rejected,) = [e for e in metadata[policy_keys.TRANSCRIPT] if e['event'] == 'rejected']
+    assert "Unknown arms ['middle']" in rejected['reason']
+
+
+def hands_at(obs, positions: dict[str, tuple[float, float]]):
+    for arm, (x, y) in positions.items():
+        obs[f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}'][:2] = [x, y]
+    return obs
+
+
+@pytest.mark.parametrize(
+    'start,path,accepted',
+    [
+        ({'left': (0.0, 0.3), 'right': (0.0, -0.3)}, {'left': (0.0, 0.05), 'right': (0.0, -0.03)}, False),
+        ({'left': (0.0, 0.3), 'right': (0.0, -0.3)}, {'left': (0.0, 0.15), 'right': (0.0, -0.15)}, True),
+        ({'left': (0.0, 0.04), 'right': (0.0, -0.04)}, {'left': (0.0, 0.3), 'right': (0.0, -0.3)}, True),
+        ({'left': (0.054, 0.042), 'right': (0.094, -0.042)}, {'left': (0.004, 0.042), 'right': (0.044, -0.042)}, True),
+        ({'left': (0.0, 0.04), 'right': (0.0, -0.04)}, {'left': (0.0, 0.03), 'right': (0.0, -0.03)}, False),
+        ({'left': (0.0, 0.04), 'right': (0.0, -0.04)}, {'left': (0.0, 0.04), 'right': (0.0, -0.039995)}, False),
+    ],
+)
+def test_a_path_that_brings_hands_closer_than_the_limit_or_than_they_start_plays_nothing(start, path, accepted):
+    metadata = {}
+    conversation = Conversation(llm_bimanual(model='test', image_size=8), metadata.__setitem__)
+    obs = hands_at(bimanual_observation(), start)
+    parts = decide(conversation, obs, move_arms(path))
+    rejected = [e for e in metadata[policy_keys.TRANSCRIPT] if e['event'] == 'rejected']
+    assert (parts != [[]]) is accepted
+    assert (not rejected) is accepted
+    if not accepted:
+        assert 'Rejected: The path brings hands left and right' in str(conversation.request(obs, 1))
+
+
+@pytest.mark.parametrize(
+    'y,target,measured,path',
+    [
+        (0.04, {}, {'left': (0.0, 0.0405)}, {'right': (0.0, -0.04)}),
+        (0.04, {}, {'left': (0.0, 0.0395)}, {'left': (0.0, 0.0395), 'right': (0.0, -0.04)}),
+        (0.04, {'left': (-0.002, 0.04)}, {'left': (0.002, 0.04)}, {'left': (0.028, 0.04), 'right': (0.03, -0.04)}),
+        (
+            0.01,
+            {'left': (-0.002, 0.01), 'right': (0.002, -0.01)},
+            {'left': (0.002, 0.01), 'right': (-0.002, -0.01)},
+            {'left': (0.028, 0.01), 'right': (0.032, -0.01)},
+        ),
+    ],
+)
+def test_hands_inside_the_limit_can_keep_their_gap_while_a_hand_trails_its_target(y, target, measured, path):
+    conversation = Conversation(llm_bimanual(model='test', image_size=8), lambda *_: None)
+    close = {'left': (0.0, y), 'right': (0.0, -y)}
+    assert decide(conversation, hands_at(bimanual_observation(), close), move_arms(close | target)) != [[]]
+    off = hands_at(bimanual_observation(), close | measured)
+    assert decide(conversation, off, move_arms(path)) != [[]]
+
+
+@pytest.mark.parametrize('arm,x', [('left', -0.003), ('right', 0.003)])
+@pytest.mark.parametrize('max_tracking_error,accepted', [(0.0061, True), (0.0059, False)])
+def test_hands_come_closer_than_both_of_their_gaps_only_within_the_tracking_error(arm, x, max_tracking_error, accepted):
+    metadata = {}
+    policy = llm_bimanual(model='test', image_size=8, max_tracking_error=max_tracking_error)
+    conversation = Conversation(policy, metadata.__setitem__)
+    close = {'left': (0.0, 0.04), 'right': (0.0, -0.04)}
+    y = close[arm][1]
+    assert decide(conversation, hands_at(bimanual_observation(), close), move_arms({arm: (x, y)})) != [[]]
+    off = hands_at(bimanual_observation(), close | {arm: (-x, y)})
+    assert (decide(conversation, off, move_arms({'left': (0.027, 0.04), 'right': (0.03, -0.04)})) != [[]]) is accepted
+    assert f'within {max_tracking_error} m of its previous target' in str(conversation.request(off, 2))
+    reasons = [e['reason'] for e in metadata[policy_keys.TRANSCRIPT] if e['event'] == 'rejected']
+    assert reasons == (
+        []
+        if accepted
+        else [
+            'The path brings hands left and right 0.0800 m apart. They are 0.0801 m apart, and their previous '
+            f'targets are 0.0801 m apart. Hand {arm} is more than {max_tracking_error} m off its previous target'
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    'y,measured,path,reason',
+    [
+        (
+            0.04,
+            {'left': (0.0, 0.0405)},
+            {'right': (0.0, -0.03)},
+            '0.0700 m apart. They are 0.0805 m apart, and their previous targets are 0.0800 m apart',
+        ),
+        (
+            0.04,
+            {'left': (0.0, 0.07)},
+            {'right': (0.0, -0.03)},
+            '0.0700 m apart. They are 0.1100 m apart, and their previous targets are 0.0800 m apart',
+        ),
+        (
+            0.06,
+            {'left': (0.0, 0.02)},
+            {'right': (0.0, 0.0)},
+            '0.0600 m apart. They are 0.0800 m apart, and their previous targets are 0.1200 m apart',
+        ),
+        (
+            0.05,
+            {'left': (0.1, -0.05)},
+            {'left': (0.0995, -0.05)},
+            '0.0995 m apart. Keep them at least 0.1000 m apart. Hand left is more than 0.005 m off its previous target',
+        ),
+    ],
+)
+def test_hands_off_their_targets_may_not_come_closer_than_the_limit_or_both_of_their_gaps(y, measured, path, reason):
+    metadata = {}
+    conversation = Conversation(llm_bimanual(model='test', image_size=8), metadata.__setitem__)
+    targets = {'left': (0.0, y), 'right': (0.0, -y)}
+    assert decide(conversation, hands_at(bimanual_observation(), targets), move_arms(targets)) != [[]]
+    off = hands_at(bimanual_observation(), targets | measured)
+    assert decide(conversation, off, move_arms(path)) == [[]]
+    (rejected,) = [e for e in metadata[policy_keys.TRANSCRIPT] if e['event'] == 'rejected']
+    assert rejected['reason'] == f'The path brings hands left and right {reason}'
+
+
+def test_a_rejected_path_leaves_the_held_targets_as_they_were():
+    metadata = {}
+    conversation = Conversation(llm_bimanual(model='test', image_size=8), metadata.__setitem__)
+    obs = bimanual_observation()
+    decide(conversation, obs, move_arms({'left': (0.0, 0.15), 'right': (0.0, -0.15)}))
+    assert decide(conversation, obs, move_arms({'left': (0.0, 0.05), 'right': (0.0, -0.03)})) == [[]]
+    parts = decide(conversation, obs, move_arms({'right': (0.01, -0.15)}))
+    left = keys.arm_channel(keys.ROBOT_COMMAND, keys.LEFT_ARM)
+    np.testing.assert_allclose(parts[-1][-1][left].pose.translation, [0.0, 0.15, 0.1])
+    observed = [e for e in metadata[policy_keys.TRANSCRIPT] if e['event'] == 'observation'][-1]
+    assert observed['arms']['left']['previous_target']['y'] == pytest.approx(0.15)
+
+
+def test_each_pair_of_hands_keeps_its_own_distance():
+    metadata = {}
+    policy = LLMPolicy(Endpoint('test'), Motion(), arms=('a', 'b', 'c'), camera_keys=(keys.EXTERIOR_IMAGE,))
+    conversation = Conversation(policy, metadata.__setitem__)
+    obs = {
+        **{
+            f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}': np.array([0, y, 0.1, 1, 0, 0, 0])
+            for arm, y in (('a', 0.01), ('b', -0.01), ('c', 0.3))
+        },
+        **{keys.arm_channel(keys.GRIP, arm): 0.0 for arm in 'abc'},
+        keys.TASK: 'Pass the cube.',
+        keys.EXTERIOR_IMAGE: np.zeros((10, 20, 3), dtype=np.uint8),
+    }
+    assert decide(conversation, obs, move_arms({'c': (0.0, 0.04)})) == [[]]
+    (rejected,) = [e for e in metadata[policy_keys.TRANSCRIPT] if e['event'] == 'rejected']
+    assert 'hands a and c' in rejected['reason']
+
+
+def test_an_arm_off_its_target_keeps_the_relief_of_a_pair_it_is_not_in():
+    policy = LLMPolicy(Endpoint('test'), Motion(), arms=('a', 'b', 'c'), camera_keys=(keys.EXTERIOR_IMAGE,))
+    conversation = Conversation(policy, lambda *_: None)
+
+    def obs(positions):
+        return {
+            **{
+                f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}': np.array([x, y, 0.1, 1, 0, 0, 0])
+                for arm, (x, y) in positions.items()
+            },
+            **{keys.arm_channel(keys.GRIP, arm): 0.0 for arm in 'abc'},
+            keys.TASK: 'Pass the cube.',
+            keys.EXTERIOR_IMAGE: np.zeros((10, 20, 3), dtype=np.uint8),
+        }
+
+    start = {'a': (0.0, 0.01), 'b': (0.0, -0.01), 'c': (0.0, 0.3)}
+    assert decide(conversation, obs(start), move_arms({'a': (-0.002, 0.01), 'b': (0.002, -0.01)})) != [[]]
+    off = obs({'a': (0.002, 0.01), 'b': (-0.002, -0.01), 'c': (0.05, 0.3)})
+    assert decide(conversation, off, move_arms({'a': (0.028, 0.01), 'b': (0.032, -0.01)})) != [[]]
+
+
+def test_named_arms_get_the_arm_path_and_their_names_and_one_arm_keeps_its_own(model):
+    requests, replies = model
+    replies.extend([finish(), finish()])
+    for policy, obs in [(llm_bimanual(model='test'), bimanual_observation()), (llm(model='test'), observation())]:
+        with execution(policy) as (run, runtime, clock):
+            complete(run, runtime, clock, obs)
+    (named, named_tools), (one, one_tools) = requests
+    schemas = {tool.name: tool.parameters_json_schema for tool in named_tools}
+    assert schemas[Tool.MOVE_PATH.value] == MoveArmsPath.model_json_schema()
+    assert {t.name: t.parameters_json_schema for t in one_tools}[Tool.MOVE_PATH.value] == MovePath.model_json_schema()
+    for fact in (*keys.BIMANUAL_ARMS, '0.1 m', '0.005 m'):
+        assert fact in str(named[0])
+        assert fact not in str(one[0])
+
+
+@pytest.mark.parametrize(
+    'change',
+    [
+        {'arms': ()},
+        {'arms': ('left', 'left')},
+        {'arms': (None, 'left')},
+        {'arms': ('',)},
+        {'arms': ('a.b',)},
+        {'arms': (1,)},
+    ],
+)
+def test_arms_are_one_arm_or_distinct_names(change):
+    with pytest.raises(ValueError, match='arms'):
+        LLMPolicy(Endpoint('test'), Motion(), **change)
+    assert LLMPolicy(Endpoint('test'), Motion()).arms == keys.ONE_ARM
+
+
+@pytest.mark.parametrize(
+    'change',
+    [
+        {'min_hand_distance': 0},
+        {'min_hand_distance': np.inf},
+        {'max_tracking_error': -0.001},
+        {'max_tracking_error': np.inf},
+        {'max_tracking_error': 0.1},
+    ],
+)
+def test_the_hand_distance_and_the_tracking_error_are_checked(change):
+    with pytest.raises(ValueError, match=next(iter(change))):
+        LLMPolicy(Endpoint('test'), Motion(), arms=keys.BIMANUAL_ARMS, **change)
+    assert LLMPolicy(Endpoint('test'), Motion(), arms=keys.BIMANUAL_ARMS, max_tracking_error=0).max_tracking_error == 0

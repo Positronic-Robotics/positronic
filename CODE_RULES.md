@@ -347,6 +347,15 @@ Where a change must be referenced, cite something durable — a ticket, a tag, a
 that look like history and stay: a footgun the reader can still walk into, and a current limitation
 with its workaround.
 
+### document-scope
+
+Preserve each document's purpose and level of abstraction. Before adding material, read the surrounding
+document and check whether it belongs there. A feature does not automatically warrant documentation.
+Update existing explanations when they become incorrect; add material only when the reader needs it
+to understand an architectural decision, a public contract, or a user workflow. Do not turn a design
+document into a catalogue of components or duplicate implementation details readily available in code
+or docstrings. Shortening an out-of-scope section does not make it belong.
+
 ### grandfathered-violation
 
 Don't silence a violation in code you write or touch — fix it. An exception list — a type-check
@@ -412,4 +421,91 @@ _PARK_MAX_CORRECTION_RAD = 0.05
 @dataclass(frozen=True)
 class SettleTuning:
     max_correction_rad: float = 0.05
+```
+
+### implementation-bound-tests
+
+Test the API's promised behavior, not incidental implementation choices. Assert observable results,
+errors and guarantees; don't freeze private call order, helper structure or same-invocation completion
+unless the API promises them. A refactor that preserves the contract should not require rewriting
+assertions.
+
+Use controlled asynchronous completion when testing asynchronous behavior. Assert timing, call counts
+or ordering when they are part of the contract—for example, keeping at most one request pending.
+
+### work-under-lock
+
+Don't do non-trivial work while you hold a lock. A mutex, a database write lock, a transaction that
+blocks other writers and a file lock all make each other user wait until you release them. So the
+time you hold the lock adds to the latency of every path that takes it, and the site that takes the
+lock does not show those paths.
+
+Keep in the critical section only short, bounded steps that must be atomic: read a few rows by key,
+compare, write. Trivial work does no I/O outside the guarded state, and its time does not grow with
+the data. Move everything else out: a call to another service or process, a scan, a large read, the
+build of a large result, a sleep, a retry. Read, release, compute, then take the lock again to
+write, and check there that what you read is still true.
+
+Where one owner must hold a resource for longer than a short step — a job that one worker runs, a
+device that one process drives — consider a lease in place of a held lock. A lease is a
+time-bounded claim, recorded in the guarded state, that its holder renews and that expires when the
+holder stops. It fits only where a holder can lose the claim safely and another holder can take
+over, so it is not always the answer.
+
+Argue each critical section at the site, in one line: what must be atomic, and what bounds the time
+the lock is held. Work that stays under the lock with no stated bound is the violation.
+
+```python
+# Bad — the scan grows with the table, and every writer waits for the scan and the build
+with self._write_lock:
+    rows = conn.execute('SELECT * FROM episodes').fetchall()
+    board = build_board(rows)
+    conn.execute('UPDATE boards SET body = ? WHERE id = ?', (board, board_id))
+
+# Good — scan and build on a reader connection, then hold the lock for one keyed write
+seen = reader.execute('SELECT max(revision) FROM episodes').fetchone()[0]
+rows = reader.execute('SELECT * FROM episodes WHERE revision <= ?', (seen,)).fetchall()
+board = build_board(rows)
+with self._write_lock:  # one keyed UPDATE; it keeps a board built from newer rows
+    conn.execute(
+        'UPDATE boards SET body = ?, revision = ? WHERE id = ? AND revision < ?',
+        (board, seen, board_id, seen),
+    )
+```
+
+### second-source
+
+Don't give a value or a decision a second source, and choose between the sources with a precedence rule or a
+fallback. Give it one owner: the party that has the information. Route every reader to that owner, and delete the
+old source.
+
+Two sources go out of step the first time only one of them is set. The precedence rule is a branch that every
+reader must know. The old path stays alive after nothing needs it. The same holds for a decision across a
+boundary: the side that has the information decides, and the other side passes the data through.
+
+```python
+# Bad: the harness chooses between two sources of one instruction
+def _instruction(self, task):
+    return self._goal if self._goal is not None else task.instruction
+
+# Good: the run connects one source, and the harness reads one receiver
+world.connect(instruction_source, harness.instruction)
+```
+
+### widened-contract
+
+Don't widen a shared contract for one feature. A shared contract is a base class, a protocol or a core dataclass.
+Build the feature from what the contract already offers: a parameter of an existing implementation, a composition
+of existing implementations, or a transport that exists. Widen the contract only when each implementer has a real
+answer, and state the new member in the contract's docs.
+
+A method on a base class is a question that each subclass must answer and each reader must keep in mind. A class
+for one variant copies its sibling and drifts from it.
+
+```python
+# Bad: a class for one arm count, which copies the one-arm codec
+class BimanualCartesianAction(CommandsPathCodec): ...
+
+# Good: the one-arm codec takes the arm as a parameter, and two of them compose
+AbsolutePositionAction(channel_suffix='left') & AbsolutePositionAction(channel_suffix='right')
 ```

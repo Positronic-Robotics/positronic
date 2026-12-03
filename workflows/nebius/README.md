@@ -114,7 +114,7 @@ nebius compute filesystem create \
 # --volume needs the filesystem ID, not its name. Grab it and export it:
 nebius compute filesystem list --parent-id "$PARENT_ID" --format json \
   | jq -r '.items[] | select(.metadata.name=="positronic-serverless-cache") | .metadata.id'
-# → computefilesystem-...   (pass via NEBIUS_CACHE_FS, or rely on the script default)
+# → computefilesystem-...   (export it as NEBIUS_CACHE_FS; the scripts have no default)
 ```
 
 The filesystem is RWX — many jobs/endpoints attach it concurrently. pos3's own cache
@@ -239,7 +239,7 @@ the contact address. The server listens on port 8000 for the WebSocket wire, and
 the gRPC one, so the endpoint returns two URLs. `--grpc.served_address.port=<port>` moves the second one, and
 `NEBIUS_GRPC_PORT=` drops the gRPC wire and its URL. The URLs
 survive endpoint stop/start; deleting an endpoint retires them, so a re-created one of the same name
-gets new ones. Supported vendors: `lerobot_0_3_3`, `lerobot`, `openpi`, `gr00t`, `dreamzero` and
+gets new ones. Supported vendors: `lerobot_0_3_3`, `lerobot`, `openpi`, `gr00t` and
 `molmoact2`, the set `serve.sh` accepts.
 
 `serve.sh` declares the gRPC port as an ordinary HTTP port, so its front selects HTTP/2 over ALPN
@@ -267,20 +267,22 @@ Or against your own trained checkpoint:
 
 ```bash
 bash workflows/nebius/serve.sh lerobot_0_3_3 act-server ee \
-  --model.checkpoints_dir=s3://<your-bucket>/checkpoints/lerobot/<exp_name>/
+  --model.checkpoints_dir=s3://<your-bucket>/checkpoints/lerobot/<exp_name>/ \
+  --pipeline.ee_frame=@positronic.cfg.codecs.gripper_frame
 ```
 
 Use the vendor's model option to select the matching checkpoint (`--model.model_source` for GR00T,
-`--model.checkpoints_dir` for LeRobot and OpenPI):
+`--model.checkpoints_dir` for LeRobot and OpenPI). A LeRobot or OpenPI pose pipeline also takes
+`--pipeline.ee_frame`, the EE frame the checkpoint speaks; a pipeline that speaks joints only sets `None` itself:
 
 ```bash
 bash workflows/nebius/serve.sh lerobot smolvla-server ee \
-  --model.checkpoints_dir=s3://<your-bucket>/checkpoints/smolvla/<exp_name>/
+  --model.checkpoints_dir=s3://<your-bucket>/checkpoints/smolvla/<exp_name>/ \
+  --pipeline.ee_frame=@positronic.cfg.codecs.gripper_frame
 
-# --pipeline.ee_frame states the EE frame the checkpoint speaks; None means the rig's `default`
 bash workflows/nebius/serve.sh openpi my-openpi ee \
   --model.checkpoints_dir=s3://<your-bucket>/checkpoints/openpi/<exp_name>/ \
-  --pipeline.ee_frame=None
+  --pipeline.ee_frame=@positronic.cfg.codecs.gripper_frame
 
 bash workflows/nebius/serve.sh gr00t groot-server droid \
   --model.model_source=s3://<your-bucket>/checkpoints/groot/<exp_name>/
@@ -497,7 +499,7 @@ project — **external users must override them** with their own project + subne
 | `WANDB_SECRET` | `positronic-serverless-wandb-api-key` | MysteryBox secret name for the WandB key. Set empty (`WANDB_SECRET=`) to skip wandb entirely. |
 | `NEBIUS_AUTH_TOKEN_SECRET` | `positronic-serverless-inference-token` | `serve.sh` and `eval.sh` only. MysteryBox secret name (payload key `AUTH_TOKEN`) injected as the container's `AUTH_TOKEN`. There is no open-endpoint mode. See [Authenticated inference](#authenticated-inference). |
 | `NEBIUS_HF_TOKEN_SECRET` | `huggingface-read-token` | GR00T training and serving only. MysteryBox secret name with payload key `HF_TOKEN`. |
-| `NEBIUS_CACHE_FS` | `computefilesystem-e00f6jyfr5wkawyrab` | Shared filesystem **ID** (not name — `--volume` rejects names) mounted RW at `/cache` for the `uv`/HF/openpi caches (`UV_CACHE_DIR`, `HF_HOME`, `OPENPI_DATA_HOME`). Not used by pos3. The default is Positronic-internal; external users must override with their own filesystem ID. |
+| `NEBIUS_CACHE_FS` | none, required | Shared filesystem **ID** (not name — `--volume` rejects names) mounted RW at `/cache` for the `uv`/HF/openpi caches (`UV_CACHE_DIR`, `HF_HOME`, `OPENPI_DATA_HOME`). Not used by pos3. A script that mounts it stops before it creates anything when this is unset. See [Shared cache filesystem](#shared-cache-filesystem). |
 | `NEBIUS_IMAGE_REPO` | `positro/robolab` | *(`eval.sh` only)* Image repository the RoboLab eval job pulls, without the tag. Defaults to the Docker Hub `positro/robolab`; set it to an in-region Nebius Container Registry path (`cr.<region>.nebius.cloud/<registry-id>/robolab`) to skip the cross-cloud Docker Hub pull. `<registry-id>` is the Container Registry ID **without** the `registry-` prefix (from `nebius registry list`) — NOT the project ID. Combined with `NEBIUS_IMAGE_TAG` as `${NEBIUS_IMAGE_REPO}:${NEBIUS_IMAGE_TAG}`. |
 | `NEBIUS_IMAGE_TAG` | `latest` | Docker image tag the job/endpoint pulls (`positro/<image>:<tag>`). `cd docker && make push-* IMAGE_TAG=<branch>` pushes that tag unconditionally; set `NEBIUS_IMAGE_TAG=<branch>` to run a branch build remotely without clobbering `:latest`. `make push-*` only updates `:latest` when run with `CI` set. Note `convert.sh openpi` chains a stats job on the `positro/openpi` image, so with `NEBIUS_IMAGE_TAG=<branch>` you must also have pushed `positro/openpi:<branch>` (not just `positro/positronic:<branch>`); otherwise leave `NEBIUS_IMAGE_TAG` unset so stats uses `:latest`. |
 

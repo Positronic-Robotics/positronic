@@ -1,5 +1,6 @@
 """The roboarena client, driven against a fake connection."""
 
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -10,6 +11,7 @@ from websockets.exceptions import ConnectionClosedError
 
 from positronic.offboard import roboarena
 from positronic.offboard.client import ConnectRetries
+from positronic.offboard.tests.conftest import FakeClock
 
 
 def _client(connection) -> roboarena.RoboarenaClient:
@@ -49,6 +51,24 @@ def test_a_failed_exchange_drops_the_connection_and_raises(exchange, failure):
 
 
 @pytest.mark.parametrize(
+    ('exchange', 'limit'),
+    [
+        (lambda client: client.infer({}), roboarena.INFER_TIMEOUT_S),
+        (lambda client: client.reset(session_id='an-episode'), roboarena.RESET_TIMEOUT_S),
+    ],
+    ids=['infer', 'reset'],
+)
+def test_the_send_and_the_answer_of_an_exchange_share_its_timeout(exchange, limit, fake_clock):
+    """Each half fits the timeout alone, and the two together do not."""
+    connection = fake_clock.connection((limit * 0.6, serialize({})), send_s=limit * 0.6)
+
+    with pytest.raises(TimeoutError):
+        exchange(_client(connection))
+
+    assert fake_clock.now == limit
+
+
+@pytest.mark.parametrize(
     'failure', [TimeoutError('timed out'), wire.PeerDisconnected('gone'), roboarena_wire.TextAnswer('x')]
 )
 def test_a_handshake_that_fails_closes_the_connection_it_opened_and_raises(failure):
@@ -62,6 +82,52 @@ def test_a_handshake_that_fails_closes_the_connection_it_opened_and_raises(failu
 
     connection.close.assert_called_once()
     assert client._connection is None
+
+
+# What a wall-clock test grants past a deadline: a thread start and a closed socket, on a loaded machine.
+_DEADLINE_SLACK_S = 2.0
+
+
+def test_a_port_that_never_accepts_ends_the_connect_by_its_deadline(never_accepting_port):
+    client = roboarena.RoboarenaClient('localhost', never_accepting_port, connect_deadline=0.5)
+    started = time.monotonic()
+    with pytest.raises(wire.ConnectRefused):
+        client.connect()
+
+    assert time.monotonic() - started < 0.5 + _DEADLINE_SLACK_S
+
+
+def test_a_server_that_never_announces_its_config_ends_the_connect_by_its_deadline(silent_websocket_port):
+    client = roboarena.RoboarenaClient('localhost', silent_websocket_port, connect_deadline=0.5)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        client.connect()
+
+    assert time.monotonic() - started < 0.5 + _DEADLINE_SLACK_S
+
+
+def test_a_server_that_answers_no_close_ends_the_connect_by_its_deadline(unanswering_websocket_port):
+    client = roboarena.RoboarenaClient('localhost', unanswering_websocket_port, connect_deadline=0.5)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        client.connect()
+
+    assert time.monotonic() - started < 0.5 + _DEADLINE_SLACK_S
+
+
+def test_the_default_deadline_gives_the_dial_and_the_config_read_a_handshake_timeout_each(fake_clock):
+    """The server answers the dial and announces its config each just inside one handshake timeout."""
+    almost = roboarena.HANDSHAKE_TIMEOUT_S - 1.0
+    client = roboarena.RoboarenaClient('a-partner-host', 8000)
+
+    def dial(address, headers, open_timeout):
+        assert fake_clock.answer(almost, open_timeout), 'the dial timed out'
+        return fake_clock.connection((almost, _ANNOUNCEMENT))
+
+    with patch.object(roboarena_wire.RoboarenaClientWire, 'dial', side_effect=dial):
+        assert client.connect() == deserialize(_ANNOUNCEMENT)
+
+    assert fake_clock.now == 2 * almost
 
 
 def test_the_client_hands_its_headers_to_every_handshake_it_opens():
@@ -239,3 +305,54 @@ def test_a_backend_not_up_yet_stays_not_ready_past_the_forbidden_attempts(refusa
         client_wire.probe.return_value = refusal
         for _ in range(ConnectRetries.MAX_FORBIDDEN_ATTEMPTS + 1):
             assert client.probe() is refusal
+
+
+def _probes_at(
+    clock: FakeClock, client: roboarena.RoboarenaClient, *answers: tuple[float, wire.Refusal | None]
+) -> list:
+    """Probe `client` once at each instant, with the wire answering as given. Returns each probe's result."""
+    results = []
+    with patch.object(client, '_wire') as client_wire:
+        for now, answer in answers:
+            clock.now, client_wire.probe.return_value = now, answer
+            try:
+                results.append(client.probe())
+            except wire.ConnectRefused as e:
+                results.append(e)
+    return results
+
+
+def test_readiness_raises_an_unresolved_host_at_the_limit_the_client_was_given(fake_clock):
+    client = roboarena.RoboarenaClient('a-partner-host', 8000, unresolved_host_deadline=60.0)
+
+    *waiting, surfaced = _probes_at(fake_clock, client, *[(at, wire.Refusal.UNRESOLVED) for at in (0.0, 59.0, 60.0)])
+
+    assert waiting == [wire.Refusal.UNRESOLVED] * 2
+    assert isinstance(surfaced, wire.ConnectRefused) and surfaced.refusal is wire.Refusal.UNRESOLVED
+
+
+def test_a_server_that_answers_ends_the_run_of_unresolved_probes(fake_clock):
+    """The name resolves at 200 s and stops resolving at 250 s: the limit counts from 250 s, not from 0 s."""
+    client = roboarena.RoboarenaClient('a-partner-host', 8000)
+
+    results = _probes_at(
+        fake_clock,
+        client,
+        (0.0, wire.Refusal.UNRESOLVED),
+        (200.0, None),
+        (250.0, wire.Refusal.UNRESOLVED),
+        (549.0, wire.Refusal.UNRESOLVED),
+        (550.0, wire.Refusal.UNRESOLVED),
+    )
+
+    assert results[:4] == [wire.Refusal.UNRESOLVED, None, wire.Refusal.UNRESOLVED, wire.Refusal.UNRESOLVED]
+    assert isinstance(results[4], wire.ConnectRefused)
+
+
+def test_a_server_that_answers_gives_the_next_forbidden_refusals_their_full_attempts(fake_clock):
+    client = roboarena.RoboarenaClient('a-partner-host', 8000)
+    forbidden = [(0.0, wire.Refusal.FORBIDDEN)] * (ConnectRetries.MAX_FORBIDDEN_ATTEMPTS - 1)
+
+    results = _probes_at(fake_clock, client, *forbidden, (0.0, None), *forbidden)
+
+    assert not any(isinstance(result, wire.ConnectRefused) for result in results)

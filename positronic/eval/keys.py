@@ -1,16 +1,16 @@
 """The keys a trial writes: what it readies, the conditions it runs under and the verdict it ends on."""
 
+from eval_vocabulary import episode as vocabulary
 from eval_vocabulary.episode import BENCHMARK_TASK
 
 # How a trial ended, in its episode's statics: the harness's ``TERMINATED``, False when the budget ran out, the env's
 # ``SUCCESS``, which a failure can leave absent, ``ENDED_BY``, who ended it when the env did not, and ``POLICY_END``,
 # what the policy said when it ended it.
 from eval_vocabulary.episode import ENDED_BY as ENDED_BY
-from eval_vocabulary.episode import ENDED_BY_OPERATOR as ENDED_BY_OPERATOR
-from eval_vocabulary.episode import ENDED_BY_POLICY as ENDED_BY_POLICY
 from eval_vocabulary.episode import POLICY_END as POLICY_END
 from eval_vocabulary.episode import SUCCESS as SUCCESS
 from eval_vocabulary.episode import TERMINATED as TERMINATED
+from eval_vocabulary.episode import EndedBy as EndedBy
 
 DURATION = 'eval.duration'
 
@@ -28,12 +28,14 @@ JOINT_SIGNALS = 'joint_signals'
 POSE_SIGNALS = 'pose_signals'
 MOUNTS = 'mounts'
 
-# Whether the trial charged each model call the wall time it really took. True on a real rig whatever the
-# task asked, since it cannot hold the world still while the model thinks.
-CHARGE_INFERENCE_TIME = 'eval.charge_inference_time'
-# True when the operator replaced the trial's own instruction. The episode's ``keys.TASK`` holds the text that
-# the policy got.
+# What the trial charged each model call on the episode clock, an ``InferenceCharge`` value. ``wall`` on a real rig
+# whatever the task asked, since it cannot hold the world still while the model thinks.
+INFERENCE_CHARGE = 'eval.inference_charge'
+
+
+# True when the episode started with an operator override of the trial's instruction.
 INSTRUCTION_OVERRIDDEN = 'eval.instruction_overridden'
+INSTRUCTION = vocabulary.INSTRUCTION
 
 # The conditions the trial ran under, stamped into its episode's statics. ``UNIVERSE`` is ``'sim'`` or
 # ``'real'``; ``TIMEOUT`` is absent from an episode whose task set no budget.
@@ -43,7 +45,7 @@ TIMEOUT = 'eval.timeout'
 
 # A trial's place in its eval's sweep, stamped into every trial's params and recorded in its episode's
 # statics. ``SEED`` also rides an env's reset token, where absent means the env draws its own.
-SEED = 'eval.seed'
+SEED = vocabulary.SEED
 TRIAL_INDEX = 'eval.trial_index'
 TRIAL_COUNT = 'eval.trial_count'
 
@@ -57,8 +59,11 @@ SCHEDULE = 'eval.schedule'
 SCHEDULED = 'scheduled'
 EMITTED = 'emitted'
 DROPPED = 'dropped'
-# Milliseconds. ``GAP_MAX_MS`` is the largest time between two emits of one chunk.
+# Milliseconds. ``GAP_MAX_MS`` is the largest time between two emits of one chunk. ``HOLD_SUM_MS`` and
+# ``HOLD_MAX_MS`` are the total and the longest time that the arm holds its last target between two chunks.
 LATE_P50_MS = 'late_p50_ms'
 LATE_P90_MS = 'late_p90_ms'
 LATE_MAX_MS = 'late_max_ms'
 GAP_MAX_MS = 'gap_max_ms'
+HOLD_SUM_MS = 'hold_sum_ms'
+HOLD_MAX_MS = 'hold_max_ms'

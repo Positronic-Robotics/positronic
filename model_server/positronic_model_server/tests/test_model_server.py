@@ -1,21 +1,25 @@
 """Native model lifecycle over independently installed transports, without Positronic."""
 
 import asyncio
+import logging
 import os
 import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.client import HTTPConnection
 from importlib.util import find_spec
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 from positronic_model_server import keys, protocol, serialization, server_wire, spec
-from positronic_model_server.server import Model, ModelServer, Session
+from positronic_model_server import server as server_module
+from positronic_model_server.server import Model, ModelServer, PreparationCancelled, Session
 from positronic_wire import wire
 
 TRANSPORTS = []
@@ -42,6 +46,7 @@ class Probe(Model):
         self.inferring = threading.Event()
         self.infer_release = threading.Event()
         self.cleaned = threading.Event()
+        self.cancelled: list[threading.Event] = []
         for gate in (self.load_release, self.prepare_release, self.infer_release):
             gate.set()
 
@@ -58,7 +63,9 @@ class Probe(Model):
         self.record('close_model')
 
     def prepare_session(self, params: dict[str, Any]) -> Session:
+        cancelled = self.preparation_cancelled
         self.record('prepare')
+        self.cancelled.append(cancelled)
         self.preparing.set()
         assert self.prepare_release.wait(10)
         if not isinstance(params['scale'], int):
@@ -67,8 +74,8 @@ class Probe(Model):
 
 
 class ProbeSession(Session):
-    def __init__(self, probe: Probe, scale: int):
-        super().__init__(spec.component('chunked_schedule', version=2, fps=20))
+    def __init__(self, probe: Probe, scale: int, *, max_in_flight: int = 1):
+        super().__init__(spec.component('chunked_schedule', version=2, fps=20), max_in_flight=max_in_flight)
         self._probe = probe
         self._scale = scale
         self._count = 0
@@ -92,6 +99,7 @@ class Peer:
     connection: wire.ClientConnection
     session_id: str
     metadata: dict
+    max_in_flight: int
 
     def infer(self, observation: Any) -> dict:
         self.connection.send(
@@ -135,7 +143,9 @@ class Running:
                 raise RuntimeError(message[protocol.ERROR])
             if message[protocol.STATUS] == protocol.ServerStatus.READY:
                 assert message[protocol.PROTOCOL_VERSION] == protocol.ProtocolVersion.V3
-                return Peer(connection, message[protocol.SESSION_ID], message[protocol.META])
+                return Peer(
+                    connection, message[protocol.SESSION_ID], message[protocol.META], message[protocol.MAX_IN_FLIGHT]
+                )
             assert message[protocol.STATUS] == protocol.ServerStatus.WAITING
 
 
@@ -183,6 +193,24 @@ def start(transport_types):
         assert not running.errors
 
 
+@pytest.mark.parametrize('limit', [None, 0, -1, True, 2.5, '2'])
+def test_session_requires_positive_integer_capacity(limit):
+    with pytest.raises(ValueError, match='max_in_flight'):
+        ProbeSession(Probe(), 1, max_in_flight=limit)
+
+
+@pytest.mark.parametrize('limit', [1, 20])
+def test_capacity_is_a_separate_handshake_field(start, limit):
+    class LimitedProbe(Probe):
+        def prepare_session(self, params):
+            return ProbeSession(self, params['scale'], max_in_flight=limit)
+
+    peer = start(LimitedProbe()).session()
+    assert peer.max_in_flight == limit
+    assert protocol.MAX_IN_FLIGHT not in peer.metadata
+    peer.close()
+
+
 def test_sessions_keep_parameters_history_and_native_results(start):
     running = start()
     first = running.session('scale=3')
@@ -191,6 +219,7 @@ def test_sessions_keep_parameters_history_and_native_results(start):
     assert first.metadata[keys.EFFECTIVE_PARAMS] == {'scale': 3}
     assert second.metadata[keys.SESSION_PARAMS] == {}
     assert second.metadata[keys.EFFECTIVE_PARAMS] == {'scale': 1}
+    assert first.max_in_flight == second.max_in_flight == 1
     assert first.session_id != second.session_id
     native = {'value': 2, 'robot_command': {'vendor': 'opaque'}, b'__cmd__': 'opaque', 'array': np.arange(6)}
     answer = first.infer(native)
@@ -222,6 +251,16 @@ def test_inference_error_keeps_the_session_usable(start):
     peer = start().session()
     assert 'model rejected' in peer.infer({'fail': True})[protocol.ERROR]
     assert peer.infer({})[protocol.RESULT]['count'] == 1
+    peer.close()
+
+
+def test_an_answer_times_its_encode_and_stamps_its_receipt_and_its_send(start):
+    peer = start().session()
+    before_ns = time.time_ns()
+    timing = peer.infer({})[protocol.TIMING]
+    after_ns = time.time_ns()
+    assert before_ns <= timing[protocol.TIMING_RECEIVED_NS] <= timing[protocol.TIMING_SENT_NS] <= after_ns
+    assert timing[protocol.TIMING_ENCODE] >= 0
     peer.close()
 
 
@@ -264,7 +303,7 @@ def test_shutdown_before_the_event_loop_starts_is_not_lost(start, monkeypatch):
         assert release.wait(5)
         return run(coro)
 
-    monkeypatch.setattr(asyncio, 'run', delayed_run)
+    monkeypatch.setattr(server_module, 'asyncio', SimpleNamespace(**(vars(asyncio) | {'run': delayed_run})))
     running = start(wait=False)
     try:
         assert entered.wait(5)
@@ -336,7 +375,7 @@ def test_waiting_keeps_preparation_alive_and_keepalive_answers(start):
         message = serialization.deserialise(connection.recv(timeout=5))
         if message[protocol.STATUS] == protocol.ServerStatus.READY:
             break
-    peer = Peer(connection, message[protocol.SESSION_ID], message[protocol.META])
+    peer = Peer(connection, message[protocol.SESSION_ID], message[protocol.META], message[protocol.MAX_IN_FLIGHT])
     assert peer.infer({})[protocol.RESULT]['count'] == 1
     peer.close()
 
@@ -356,7 +395,47 @@ def test_shutdown_waits_for_inference_before_session_and_model_cleanup(start):
     assert [name for name, *_ in probe.calls][-3:] == ['infer', 'close_session', 'close_model']
 
 
-def test_disconnect_during_preparation_releases_the_prepared_session(start):
+def test_an_operation_outlasts_every_cancellation_of_its_caller():
+    server = ModelServer(Probe().load)
+    release = threading.Event()
+
+    async def scenario() -> None:
+        call = asyncio.create_task(server._call(lambda: release.wait(5)))
+        for _ in range(2):
+            await asyncio.sleep(0.05)
+            call.cancel()
+        await asyncio.sleep(0.05)
+        assert not call.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    with ThreadPoolExecutor(1) as worker:
+        server._worker = worker
+        asyncio.run(scenario())
+
+
+def test_disconnect_during_preparation_cancels_it_and_releases_the_prepared_session(start):
+    probe = Probe()
+    probe.prepare_release.clear()
+    running = start(probe)
+    # No waiting status falls due within the test, so only the receive can find that the opener left.
+    running.server.WAITING_INTERVAL_SEC = 30
+    connection = running.connect()
+    assert probe.preparing.wait(5)
+    # A gRPC close waits for the server to end the stream, which it does once the preparation ends.
+    closing_thread = threading.Thread(target=connection.close)
+    closing_thread.start()
+    assert probe.cancelled[0].wait(1)
+    probe.prepare_release.set()
+    assert probe.cleaned.wait(5)
+    closing_thread.join(5)
+
+
+def test_a_session_prepared_after_its_opener_closed_the_connection_is_released(start, monkeypatch):
+    if find_spec('grpc') is not None:
+        # A gRPC client closes its channel this long after its half-close, and the server then cancels the session.
+        monkeypatch.setattr('positronic_wire.grpc._CLOSE_TIMEOUT_SEC', 0.1)
     probe = Probe()
     probe.prepare_release.clear()
     running = start(probe)
@@ -365,6 +444,126 @@ def test_disconnect_during_preparation_releases_the_prepared_session(start):
     connection.close()
     probe.prepare_release.set()
     assert probe.cleaned.wait(5)
+
+
+class PersonWait(Probe):
+    """A preparation that waits for an event outside the server, as one that waits for a person does."""
+
+    def prepare_session(self, params: dict[str, Any]) -> Session:
+        cancelled = self.preparation_cancelled
+        self.record('prepare')
+        self.cancelled.append(cancelled)
+        self.preparing.set()
+        while not self.prepare_release.wait(0.01):
+            if cancelled.is_set():
+                raise PreparationCancelled('the opener left')
+        return ProbeSession(self, params['scale'])
+
+
+def test_a_cancelled_preparation_frees_the_worker_for_the_next_session(start):
+    probe = PersonWait()
+    probe.prepare_release.clear()
+    running = start(probe)
+    first = running.connect()
+    assert probe.preparing.wait(5)
+    first.close()
+    assert probe.cancelled[0].wait(5)
+    probe.preparing.clear()
+    connection = running.connect()
+    assert probe.preparing.wait(5)
+    probe.prepare_release.set()
+    message = serialization.deserialise(connection.recv(timeout=5))
+    while message[protocol.STATUS] == protocol.ServerStatus.WAITING:
+        message = serialization.deserialise(connection.recv(timeout=5))
+    assert message[protocol.STATUS] == protocol.ServerStatus.READY
+    assert not probe.cancelled[1].is_set()
+    assert not probe.cleaned.is_set()
+
+
+def wait_for_log(caplog, message: str) -> None:
+    deadline = time.monotonic() + 5
+    while not any(message in record.getMessage() for record in caplog.records):
+        assert time.monotonic() < deadline, f'no log record with {message!r}'
+        time.sleep(0.01)
+
+
+def test_a_preparation_whose_opener_left_before_it_began_does_not_run(start, caplog):
+    caplog.set_level(logging.INFO, logger='positronic_model_server.server')
+    probe = Probe()
+    probe.prepare_release.clear()
+    running = start(probe)
+    first = running.connect()
+    assert probe.preparing.wait(5)
+    second = running.connect()
+    assert serialization.deserialise(second.recv(timeout=5))[protocol.STATUS] == protocol.ServerStatus.WAITING
+    # A gRPC close waits for the server to end the stream, which it does once the worker is free.
+    closing_thread = threading.Thread(target=second.close)
+    closing_thread.start()
+    wait_for_log(caplog, 'Cancelled the preparation of a session')
+    probe.prepare_release.set()
+    closing_thread.join(5)
+    while serialization.deserialise(first.recv(timeout=5))[protocol.STATUS] != protocol.ServerStatus.READY:
+        pass
+    assert [name for name, *_ in probe.calls].count('prepare') == 1
+
+
+class FailingWhenCancelled(PersonWait):
+    """A preparation that fails with an error of its own once the server cancels it."""
+
+    def prepare_session(self, params: dict[str, Any]) -> Session:
+        cancelled = self.preparation_cancelled
+        self.record('prepare')
+        self.cancelled.append(cancelled)
+        self.preparing.set()
+        assert cancelled.wait(5)
+        raise RuntimeError('the preparation broke')
+
+
+@pytest.mark.parametrize(
+    ('probe_type', 'logged_as_error'), [(PersonWait, False), (FailingWhenCancelled, True)], ids=['cancelled', 'failed']
+)
+def test_only_a_failure_of_a_preparation_with_no_opener_is_an_error(start, caplog, probe_type, logged_as_error):
+    caplog.set_level(logging.INFO, logger='positronic_model_server.server')
+    probe = probe_type()
+    probe.prepare_release.clear()
+    running = start(probe)
+    connection = running.connect()
+    assert probe.preparing.wait(5)
+    connection.close()
+    wait_for_log(caplog, 'Session disconnected')
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert [record.getMessage() for record in errors] == (
+        ['A preparation failed after its opener left'] if logged_as_error else []
+    )
+
+
+def test_a_message_sent_before_ready_is_the_first_request(start):
+    probe = Probe()
+    probe.prepare_release.clear()
+    running = start(probe)
+    connection = running.connect()
+    assert probe.preparing.wait(5)
+    connection.send(serialization.serialise({protocol.SESSION_ID: 'not-this-session', protocol.OBSERVATION: 1}))
+    probe.prepare_release.set()
+    message = serialization.deserialise(connection.recv(timeout=5))
+    while message[protocol.STATUS] == protocol.ServerStatus.WAITING:
+        message = serialization.deserialise(connection.recv(timeout=5))
+    assert message[protocol.STATUS] == protocol.ServerStatus.READY
+    answer = serialization.deserialise(connection.recv(timeout=5))
+    assert 'does not belong' in answer[protocol.ERROR]
+
+
+def test_shutdown_cancels_a_preparation(start):
+    probe = PersonWait()
+    probe.prepare_release.clear()
+    running = start(probe)
+    running.connect()
+    assert probe.preparing.wait(5)
+    running.server.shutdown()
+    running.thread.join(5)
+    assert not running.thread.is_alive()
+    assert probe.cancelled[0].is_set()
+    assert [name for name, *_ in probe.calls] == ['load', 'prepare', 'close_model']
 
 
 def test_sessions_serialize_inference_and_keep_independent_state(start):
@@ -420,6 +619,34 @@ def test_authentication_gates_sessions(start):
         is None
     )
     peer = running.session(headers={protocol.AUTH_HEADER: protocol.bearer('secret')})
+    assert peer.infer({})[protocol.RESULT]['count'] == 1
+    peer.close()
+
+
+WARM_UP = {wire.SESSION_PURPOSE_HEADER: wire.WARM_UP_PURPOSE}
+
+
+def test_the_session_purpose_reaches_only_the_preparation_of_its_own_session(start):
+    class PurposeProbe(Probe):
+        def __init__(self):
+            super().__init__()
+            self.purposes: list[str | None] = []
+
+        def prepare_session(self, params):
+            self.purposes.append(self.session_purpose)
+            return super().prepare_session(params)
+
+    probe = PurposeProbe()
+    running = start(probe)
+    for headers in (WARM_UP, None, {wire.SESSION_PURPOSE_HEADER: 'other'}):
+        running.session(headers=headers).close()
+    assert probe.purposes == [wire.WARM_UP_PURPOSE, None, 'other']
+    assert probe.session_purpose is None
+
+
+def test_a_model_that_ignores_the_session_purpose_opens_a_normal_session_for_a_warm_up(start):
+    peer = start().session(headers=WARM_UP)
+    assert peer.metadata[keys.SESSION_PARAMS] == {}
     assert peer.infer({})[protocol.RESULT]['count'] == 1
     peer.close()
 

@@ -3,10 +3,11 @@
 import contextlib
 import ctypes
 import functools
+import gc
 import heapq
-import importlib
 import logging
 import multiprocessing as mp
+import multiprocessing.connection
 import multiprocessing.shared_memory
 import os
 import pickle
@@ -21,11 +22,11 @@ from enum import IntEnum
 from multiprocessing import resource_tracker
 from multiprocessing.context import BaseContext
 from multiprocessing.managers import SyncManager
-from multiprocessing.synchronize import Event as EventClass
+from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Lock as LockClass
-from queue import Empty, Full, Queue
+from queue import Empty, Queue
 from types import FrameType
-from typing import TypeVar, cast, overload
+from typing import Any, TypeVar, cast, overload
 
 from .calls import ControlSystemCaller, ControlSystemHandler, handlers_of
 from .core import (
@@ -51,6 +52,10 @@ from .time import SystemClock, Time, VirtualClock
 from .utils import identity
 
 logger = logging.getLogger(__name__)
+
+# A scope that every background process opens around its loop, given the process's name. It is pickled into each
+# child, so it must be a module-level callable.
+ProcessScope = Callable[[str], contextlib.AbstractContextManager[object]]
 
 T = TypeVar('T')
 Req = TypeVar('Req')
@@ -96,23 +101,6 @@ class _SharedTime:
         self._size.value = len(payload)
 
 
-class QueueEmitter(SignalEmitter[T]):
-    def __init__(self, queue: Queue, clock: Clock):
-        self._queue = queue
-        self._clock = clock
-
-    def _emit(self, data: T, time: Time):
-        try:
-            self._queue.put_nowait(Message(data, time))
-        except Full:
-            # Queue is full, try to remove old message and try again
-            try:
-                self._queue.get_nowait()
-                self._queue.put_nowait(Message(data, time))
-            except (Empty, Full):
-                pass
-
-
 class MultiprocessEmitter(SignalEmitter[T]):
     """Signal emitter that transparently bridges processes.
 
@@ -127,13 +115,13 @@ class MultiprocessEmitter(SignalEmitter[T]):
     def __init__(
         self,
         clock: Clock,
-        queues: list[Queue],
+        queues: list[deque[bytes]],
         mode_value: ctypes.c_int,
         lock: LockClass,
         time_value: _SharedTime,
         up_values: list[ctypes.c_bool],
         error_flags: list[ctypes.c_bool],
-        sm_queues: list[Queue],
+        sm_queues: list[Queue[bytes]],
         *,
         forced_mode: TransportMode | None = None,
     ):
@@ -181,23 +169,10 @@ class MultiprocessEmitter(SignalEmitter[T]):
             self._set_mode(TransportMode.QUEUE)
         return self._mode
 
-    def _emit_queue(self, data: T, time: Time) -> bool:
-        msg = Message(data, time)
-        success = False
-
+    def _emit_queue(self, data: T, time: Time) -> None:
+        payload = pickle.dumps(Message(data, time), protocol=pickle.HIGHEST_PROTOCOL)
         for q in self._queues:
-            try:
-                q.put_nowait(msg)
-                success = True
-            except Full:
-                try:
-                    q.get_nowait()  # drop oldest
-                    q.put_nowait(msg)
-                    success = True
-                except (Empty, Full):
-                    pass  # try next queue
-
-        return success
+            q.append(payload)
 
     def _emit_shared_memory(self, data: SMCompliant, time: Time) -> bool:
         if self._data_type is None:
@@ -214,7 +189,7 @@ class MultiprocessEmitter(SignalEmitter[T]):
             # support multiple receivers
             for sm_q in self._sm_queues:
                 metadata = (self._sm.name, buf_size, self._data_type, data.instantiation_params())
-                sm_q.put(metadata)
+                sm_q.put(pickle.dumps(metadata, protocol=pickle.HIGHEST_PROTOCOL))
         else:
             assert self._expected_buf_size == buf_size, (
                 f'Buffer size mismatch: expected {self._expected_buf_size}, got {buf_size}. '
@@ -277,14 +252,14 @@ class MultiprocessReceiver(SignalReceiver[T]):
 
     def __init__(
         self,
-        queue: Queue,
+        queue: deque[bytes],
         clock: Clock,
         mode_value: ctypes.c_int,
         lock: LockClass,
         time_value: _SharedTime,
         up_value: ctypes.c_bool,
         error_flag: ctypes.c_bool,
-        sm_queue: Queue,
+        sm_queue: Queue[bytes],
         *,
         forced_mode: TransportMode | None = None,
     ):
@@ -322,10 +297,11 @@ class MultiprocessReceiver(SignalReceiver[T]):
 
     def _read_queue(self) -> Message[T] | None:
         try:
-            message = self._queue.get_nowait()
-        except Empty:
+            payload = self._queue.popleft()
+        except IndexError:
             message = None
         else:
+            message = pickle.loads(payload)
             self._last_queue_message = message._received(self._clock)
             if self._mode is TransportMode.UNDECIDED and not isinstance(message.data, SignalError):
                 self._mode = TransportMode.QUEUE
@@ -341,7 +317,7 @@ class MultiprocessReceiver(SignalReceiver[T]):
             return True
 
         try:
-            sm_name, buf_size, data_type, instantiation_params = self._sm_queue.get_nowait()
+            sm_name, buf_size, data_type, instantiation_params = pickle.loads(self._sm_queue.get_nowait())
         except Empty:
             return False
 
@@ -390,11 +366,7 @@ class MultiprocessReceiver(SignalReceiver[T]):
         if not self._error_flag.value:
             return
         self._error_flag.value = False
-        while True:
-            try:
-                self._queue.get_nowait()
-            except Empty:
-                break
+        self._queue.clear()
 
     def read(self) -> Message[T] | None:
         mode = self.transport_mode
@@ -464,14 +436,31 @@ class LocalQueueReceiver(SignalReceiver[T]):
         return Message(self._last_value.data, self._last_value.time, False)
 
 
-class EventReceiver(SignalReceiver[bool]):
-    def __init__(self, event: EventClass, clock: Clock):
-        self._event = event
+class _StopFlag:
+    """A World's stop flag in shared memory, read and set with no lock.
+
+    A process killed while it holds a lock never releases it, so a lock here would block every other process of
+    the World.
+    """
+
+    def __init__(self, ctx: BaseContext):
+        self._value = ctx.RawValue(ctypes.c_bool, False)
+
+    def is_set(self) -> bool:
+        return self._value.value
+
+    def set(self) -> None:
+        self._value.value = True
+
+
+class StopFlagReceiver(SignalReceiver[bool]):
+    def __init__(self, stop_flag: _StopFlag, clock: Clock):
+        self._stop_flag = stop_flag
         self._clock = clock
         self._last_value: Message[bool] | None = None
 
     def read(self) -> Message[bool] | None:
-        value = self._event.is_set()
+        value = self._stop_flag.is_set()
         if self._last_value is None or value != self._last_value.data:
             self._last_value = Message(value)._received(self._clock)
             return self._last_value
@@ -504,14 +493,14 @@ def _parent_is_gone(parent_pid: int) -> bool:
     return os.getppid() != parent_pid
 
 
-def _stop_when_orphaned(stop_event: EventClass, name: str, parent_pid: int) -> None:
+def _stop_when_orphaned(stop_flag: _StopFlag, name: str, parent_pid: int) -> None:
     """Stop this child's World once its parent is gone."""
 
     def watch() -> None:
-        while not stop_event.is_set():
+        while not stop_flag.is_set():
             if _parent_is_gone(parent_pid):
                 logger.warning(f'{name}: the parent process {parent_pid} is gone; stopping')
-                stop_event.set()
+                stop_flag.set()
                 return
             time.sleep(_ORPHAN_POLL_S)
 
@@ -520,15 +509,16 @@ def _stop_when_orphaned(stop_event: EventClass, name: str, parent_pid: int) -> N
 
 def _bg_wrapper(
     run_func: ControlLoop,
-    stop_event: EventClass,
+    stop_flag: _StopFlag,
     clock: Clock,
     name: str,
     parent_component_levels: Mapping[str, int],
     shutdown_policy: ShutdownPolicy,
     parent_pid: int,
+    process_scope: ProcessScope | None = None,
 ):
     if shutdown_policy is ShutdownPolicy.WAIT_FOR_COMPLETION:
-        # Stop only on the parent's stop event, so the device finishes its shutdown.
+        # Stop only on the parent's stop flag, so the device finishes its shutdown.
         for signum in _STOP_SIGNALS:
             signal.signal(signum, signal.SIG_IGN)
     try:
@@ -539,18 +529,21 @@ def _bg_wrapper(
         if _parent_is_gone(parent_pid):
             logger.warning(f'{name}: the parent process {parent_pid} is gone; not starting')
             return
-        if stop_event.is_set():
+        if stop_flag.is_set():
             logger.info(f'{name}: the World stopped before this process started; not starting')
             return
-        _stop_when_orphaned(stop_event, name, parent_pid)
-        for command in run_func(EventReceiver(stop_event, clock), clock):
-            match command:
-                case Sleep(seconds):
-                    time.sleep(seconds)
-                case Yield():
-                    time.sleep(0)  # hand the OS scheduler a turn, like a zero-length sleep
-                case _:
-                    raise ValueError(f'Unknown command: {command}')
+        _stop_when_orphaned(stop_flag, name, parent_pid)
+        scope = process_scope(name) if process_scope is not None else contextlib.nullcontext()
+        # A spawned process imports the parent's main module again, so its heap is as large as the parent's.
+        with scope, World._heap_out_of_collections():
+            for command in run_func(StopFlagReceiver(stop_flag, clock), clock):
+                match command:
+                    case Sleep(seconds):
+                        time.sleep(seconds)
+                    case Yield():
+                        time.sleep(0)  # hand the OS scheduler a turn, like a zero-length sleep
+                    case _:
+                        raise ValueError(f'Unknown command: {command}')
     except KeyboardInterrupt:
         # Silently handle KeyboardInterrupt in background processes
         pass
@@ -561,11 +554,12 @@ def _bg_wrapper(
         print(traceback.format_exc(), file=sys.stderr)
         print(f'{"=" * 60}\n', file=sys.stderr)
         logger.error(f'Error in control system {name}:\n{traceback.format_exc()}')
+        sys.exit(1)
     finally:
-        # Whatever ended this loop — a return, a raise, an interrupt — ends the WORLD: the event is
-        # the one every other control system reads, in this process and in the parent.
+        # Whatever ended this loop — a return, a raise, an interrupt — ends the WORLD: every other
+        # control system reads this flag, in this process and in the parent.
         logger.info(f'Stopping background process by {name}')
-        stop_event.set()
+        stop_flag.set()
 
 
 class _WallOnlyClock(SystemClock):
@@ -575,24 +569,61 @@ class _WallOnlyClock(SystemClock):
         return Time(wall=self.now_ns())
 
 
+class _PipeManager(SyncManager):
+    """A ``SyncManager`` that also serves ``deque``, the store of each queue transport.
+
+    Each message and each description of a shared-memory buffer reaches the manager pickled, so the manager imports no
+    module of a payload. Such an import blocks the emit that causes it, for seconds on a loaded host. The store is slow:
+    each read and each emit to each receiver is a round trip to the manager process. A pickled message in a
+    shared-memory slot, as ``_SharedTime`` keeps a time, would cost no round trip. The manager stays because it needs
+    no server code in a pimm process.
+    """
+
+    deque: Callable[..., deque[Any]]
+
+
+# A full deque drops its oldest message in the call that appends, so a reader never finds the store empty.
+_PipeManager.register('deque', deque)
+
+
+class BackgroundProcessError(RuntimeError):
+    """The process of a background control system ended with a non-zero exit code or by a signal."""
+
+    def __init__(self, name: str, pid: int, exitcode: int):
+        super().__init__(name, pid, exitcode)
+        self.name = name
+        self.pid = pid
+        self.exitcode = exitcode
+
+    def __str__(self) -> str:
+        process = f'Background process {self.name!r} (pid {self.pid})'
+        if self.exitcode < 0:
+            signum = -self.exitcode
+            return f'{process} ended by signal {signum} ({signal.strsignal(signum)})'
+        return f'{process} exited with code {self.exitcode}'
+
+
 class World:
     """Utility class to bind and run control loops."""
 
-    def __init__(self, *, virtual_time: bool = False):
+    def __init__(self, *, virtual_time: bool = False, process_scope: ProcessScope | None = None):
+        """``process_scope`` opens in each background process around its loop, under the process's name. No two
+        background processes of one World share a name."""
         # Enforce "spawn" multiprocessing context. This makes process boundaries explicit:
         # background control systems must be picklable, and fork-only implicit state sharing
         # is disallowed (catching many cross-process foot-guns early).
         self._mp_ctx = mp.get_context('spawn')
 
-        # TODO: stop_signal should be a shared variable, since we should be able to track if background
-        # processes are still running
         # virtual_time runs a VirtualClock the world advances itself (simulation); otherwise a SystemClock
         # follows wall time (real hardware). This single flag is the only sim-vs-real switch.
         self._clock: Clock = VirtualClock() if virtual_time else SystemClock()
 
-        self._stop_event = self._mp_ctx.Event()
+        self._stop_flag = _StopFlag(self._mp_ctx)
         self.background_processes = []
+        self._process_scope = process_scope
+        self._background_names: Counter[str] = Counter()
         self._shutdown_policies = {}
+        self._exit_watchers: dict[BaseProcess, threading.Thread] = {}
         self._protected_foreground_loops: list[Iterator[Command]] = []
         self._foreground_cleanup: list[Callable[[], None]] = []
         self._cleanup_emitters_readers = []
@@ -630,8 +661,8 @@ class World:
                 return
             if self._stopped_by_signal is None:
                 self._stopped_by_signal = signum
-            # FOOTGUN: a handler runs where the main thread stopped, which can be inside the stop event's lock.
-            # `request_stop` here would deadlock, so the relay thread raises the stop.
+            # FOOTGUN: a handler runs wherever the main thread stopped, so it only writes to the pipe.
+            # The relay thread logs and raises the stop.
             os.write(write_fd, bytes([signum]))
 
         self._previous_handlers = {}
@@ -686,6 +717,7 @@ class World:
 
     def _join_background_processes(self) -> None:
         logger.info(f'Waiting for {len(self.background_processes)} background processes to terminate...')
+        errors: list[BackgroundProcessError] = []
         for process in self.background_processes:
             policy = self._shutdown_policies[process]
             process.join(timeout=None if policy is ShutdownPolicy.WAIT_FOR_COMPLETION else 90.0)
@@ -697,8 +729,16 @@ class World:
                     logger.warning(f'Process {process.name} (pid {process.pid}) still alive, killing...')
                     process.kill()
                     process.join()
+            # A stop signal ends a process with no error, as it ends the World.
+            elif (exitcode := process.exitcode) and -exitcode not in _STOP_SIGNALS:
+                errors.append(BackgroundProcessError(process.name, process.pid, exitcode))
+            self._exit_watchers[process].join()
             logger.info(f'Process {process.name} (pid {process.pid}) finished')
             process.close()
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup('Background processes failed', errors)
 
     def __exit__(self, exc_type, exc_value, traceback):
         def close_foreground() -> None:
@@ -738,7 +778,7 @@ class World:
             self._deliver_signal(self._stopped_by_signal, None)
 
     def request_stop(self):
-        self._stop_event.set()
+        self._stop_flag.set()
 
     @property
     def clock(self) -> Clock:
@@ -751,10 +791,10 @@ class World:
 
     @property
     def should_stop(self) -> bool:
-        return self._stop_event.is_set()
+        return self._stop_flag.is_set()
 
     def should_stop_reader(self) -> SignalReceiver[bool]:
-        return EventReceiver(self._stop_event, self._clock)
+        return StopFlagReceiver(self._stop_flag, self._clock)
 
     def _advance_to(self, target_ns: int) -> None:
         """Move simulated time forward to ``target_ns``. Wall time advances on its own,
@@ -782,10 +822,10 @@ class World:
         passes on its own; the yielded ``Sleep`` is the wait the caller honours so each
         loop keeps its real rate (a ``Yield`` means "no wait, run again now").
 
-        When a loop finishes (``StopIteration``) the stop event is set so the others can
+        When a loop finishes (``StopIteration``) the stop flag is set so the others can
         observe ``should_stop`` and exit. The iterator ends once no loop is left. A BACKGROUND
-        control system finishing sets the same event (``_bg_wrapper``), so any control system —
-        background or foreground — ending by returning, raising or being interrupted stops the world.
+        process ending sets the same flag, however it ends, so any control system — background or
+        foreground — ending by returning, raising, being interrupted or crashing stops the world.
 
         A ``Yield`` is only legitimate when another loop in the same instant sleeps to pace it.
         A round where every due loop yields and none sleeps cannot move the clock; finite yield-only
@@ -800,6 +840,32 @@ class World:
         scheduler = run_loops()
         self._foreground_cleanup.append(scheduler.close)
         return scheduler
+
+    # Worlds can run in threads of one process, and the freeze belongs to the process.
+    _heap_freeze_lock = threading.Lock()
+    _schedulers_running_in_process = 0
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _heap_out_of_collections() -> Iterator[None]:
+        """Keep the objects that exist when the first loop driver of the process starts out of each collection.
+
+        A full collection stops every loop of the process while it scans. An import heap of about 140,000 objects
+        takes about 100 ms to scan on an ARM robot computer. The last driver unfreezes the whole permanent
+        generation: a freeze has no owner, and CPython 3.12 freezes objects at startup.
+        """
+        with World._heap_freeze_lock:
+            if World._schedulers_running_in_process == 0:
+                # No collection first: it would stop the process for as long as the passes this freeze avoids.
+                gc.freeze()
+            World._schedulers_running_in_process += 1
+        try:
+            yield
+        finally:
+            with World._heap_freeze_lock:
+                World._schedulers_running_in_process -= 1
+                if World._schedulers_running_in_process == 0:
+                    gc.unfreeze()
 
     def _interleave(self, iters: list[Iterator[Command]]) -> Generator[Command, None, None]:
         with contextlib.ExitStack() as scope:
@@ -818,6 +884,7 @@ class World:
                     raise BaseExceptionGroup('Foreground shutdown failed', errors)
 
             self._foreground_cleanup.append(scope.close)
+            scope.enter_context(self._heap_out_of_collections())
             scope.callback(close_loops)
             scheduler = self._schedule(iters)
             scope.callback(scheduler.close)
@@ -1125,6 +1192,20 @@ class World:
         """
         self._drive(self.start(main_process, background))
 
+    def _stop_when_ended(self, process: BaseProcess) -> threading.Thread:
+        """Stop the World once ``process`` ends, however it ends."""
+        name, sentinel = process.name, process.sentinel
+
+        def watch() -> None:
+            multiprocessing.connection.wait([sentinel])
+            if not self._stop_flag.is_set():
+                logger.warning(f'{name}: the background process ended without a stop; stopping the World')
+                self.request_stop()
+
+        watcher = threading.Thread(target=watch, name=f'{name}.exit-watch', daemon=True)
+        watcher.start()
+        return watcher
+
     def start_in_subprocess(
         self, *background_loops: ControlLoop, shutdown_policy: ShutdownPolicy = ShutdownPolicy.BEST_EFFORT
     ):
@@ -1138,16 +1219,20 @@ class World:
                 name = f'{bg_loop.__self__.__class__.__name__}.{bg_loop.__name__}'
             else:
                 name = getattr(bg_loop, '__name__', 'anonymous')
+            self._background_names[name] += 1
+            if self._background_names[name] > 1:
+                name = f'{name}.{self._background_names[name]}'
             p = self._mp_ctx.Process(
                 target=_bg_wrapper,
                 args=(
                     bg_loop,
-                    self._stop_event,
+                    self._stop_flag,
                     self._background_clock,
                     name,
                     parent_component_levels,
                     shutdown_policy,
                     os.getpid(),
+                    self._process_scope,
                 ),
                 daemon=True,
                 name=name,
@@ -1168,6 +1253,7 @@ class World:
                     'inside the background process or run them in the main process.'
                 ) from e
             self.background_processes.append(p)
+            self._exit_watchers[p] = self._stop_when_ended(p)
             logger.info(f'Started background process {name} (pid {p.pid})')
 
     def local_pipe(self, maxsize: int = 1) -> tuple[SignalEmitter[T], SignalReceiver[T]]:
@@ -1187,11 +1273,8 @@ class World:
     def _manager(self):
         """A spawn-context manager, so queues and values behave synchronously even within a single process."""
         # It runs as a process of its own, so a world that opens no mp pipe never starts one.
-        manager = SyncManager(ctx=self._mp_ctx)
-        # The manager serves each connection on a thread of its own, and it unpickles each message there. If pimm is not
-        # imported yet, two first messages import `pimm` and `pimm.shared_memory` at once, and CPython can raise
-        # `_DeadlockError` between a package and its submodule. So the manager imports pimm before it serves.
-        manager.start(importlib.import_module, (__package__,))
+        manager = _PipeManager(ctx=self._mp_ctx)
+        manager.start()
         return manager
 
     def mp_pipes(
@@ -1235,7 +1318,7 @@ class World:
         if len(receiver_clocks) != num_receivers:
             raise ValueError('Each receiver needs one clock')
 
-        message_queues = [self._manager.Queue(maxsize=maxsize) for _ in range(num_receivers)]
+        message_queues = [self._manager.deque(maxlen=maxsize or None) for _ in range(num_receivers)]
         sm_queues = [self._manager.Queue() for _ in range(num_receivers)]
         # Every emit and read touches these, and a manager proxy costs a round trip per access.
         lock = self._mp_ctx.Lock()

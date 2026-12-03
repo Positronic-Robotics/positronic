@@ -26,7 +26,7 @@ from platform_client.enums import (
     SubmissionStatus,
     Wire,
 )
-from platform_client.eval_plan import Clutter, EndpointAddress
+from platform_client.eval_plan import Clutter, EndpointAddress, SessionQuery
 from platform_client.ids import ApiKey, OrgSlug, SubmissionId, UserId
 from platform_client.tasks import TaskRef
 from positronic_evals.evals import EvalRef
@@ -35,7 +35,7 @@ from pydantic import AwareDatetime, BaseModel, Discriminator, Field, Tag, model_
 
 
 class Scores(BaseModel):
-    """A finished run's published score. `primary` is its value under the eval's primary metric."""
+    """A run's published score. `primary` is its value under the eval's primary metric."""
 
     primary: float | None = None
 
@@ -73,9 +73,10 @@ class ArtifactRefs(BaseModel):
     `diagnostics` is why a failed run's policy failed. It is absent on a run that succeeded, and on
     a failed run whose record was not written.
 
-    `policy_log` is the text the submitter's own policy container printed, stdout and stderr
-    together, from the attempt that decided the run. It is absent where the container printed
-    nothing.
+    `policy_log` is what the submitter's own policy container printed to stdout and stderr while it
+    served the run. It leaves out lines from a time when the container served a run of another
+    account, and it is absent where the log is empty (docs/submit-a-policy-image.md §What
+    `policy_log` holds).
     """
 
     result: str
@@ -140,17 +141,41 @@ class ReplayLink(BaseModel):
     expires_at: AwareDatetime | None = None
 
 
+# rules-allow: earn-its-place — the type names what the link opens: a report, which is not a replay
+class ReportLink(BaseModel):
+    """A page that shows the results of a run's episodes. `expires_at` is unset on a link that does not expire."""
+
+    url: str
+    expires_at: AwareDatetime | None = None
+
+
 class EndpointOutcome(BaseModel):
     """One endpoint's recorded episodes.
 
     `kept` leaves out an episode a reviewer ruled out. `judged` counts the kept episodes that have a
-    verdict, and `succeeded` the judged ones whose verdict is a success.
+    verdict, and `succeeded` the judged ones whose verdict is a success. `items_succeeded` sums the items that
+    the kept episodes with an item count succeeded on, and `items_total` sums all the items their tasks give.
+    Both are absent where no kept episode has an item count.
     """
 
     endpoint: str
     kept: int = Field(ge=0)
     judged: int = Field(ge=0)
     succeeded: int = Field(ge=0)
+    items_succeeded: int | None = Field(default=None, ge=0)
+    items_total: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode='after')
+    def _items_succeeded_are_of_the_items_total(self) -> Self:
+        if (self.items_succeeded is None) != (self.items_total is None):
+            raise ValueError('items_succeeded and items_total are both set or both absent')
+        if (
+            self.items_succeeded is not None
+            and self.items_total is not None
+            and self.items_succeeded > self.items_total
+        ):
+            raise ValueError(f'{self.items_succeeded} items succeeded is above the {self.items_total} items in total')
+        return self
 
 
 class PlanOutcome(BaseModel):
@@ -172,7 +197,8 @@ class PlanOutcome(BaseModel):
 
 
 class ResolvedEndpoint(BaseModel):
-    """One endpoint of a resolved task: where its policy comes from, and the episodes it takes there."""
+    """One endpoint of a resolved task: where its policy comes from, the episodes it takes there, and the
+    window and the preset it states for itself."""
 
     name: str
     kind: Slugged[EndpointKind]
@@ -183,7 +209,14 @@ class ResolvedEndpoint(BaseModel):
     provider: str | None = None
     # The checkpoint a served endpoint runs; None on a remote or image endpoint.
     spec: str | None = None
+    # The session params of an image endpoint; None where it states none, and on every other kind.
+    query: SessionQuery | None = None
+    # The policy spec a remote endpoint's server serves; None where it states none, and on every other kind.
+    policy_spec: str | None = None
     episodes: int = Field(ge=1)
+    # None where the endpoint states no value of its own: its episodes run with the task's (`ResolvedTask.cap_of`).
+    cap_per_episode_sec: int | None = Field(default=None, ge=1)
+    policy_preset: str | None = Field(default=None, min_length=1)
 
 
 # The sides a resolution may not carry: a draw is made before the plan is answered.
@@ -199,12 +232,14 @@ class ResolvedTask(BaseModel):
     """One task of a plan as the rig runs it: every property with its final value.
 
     The nearest level that states a value gives it; where none does, the task's catalogue entry gives
-    it, and where that gives none, the platform draws it (`README.md` §Eval plans).
-    `ResolvedPlan.tasks` lists the tasks in the plan's order.
+    it, and where that gives none, the platform draws it (`README.md` §Eval plans). An endpoint that
+    states its own window or preset carries it, and `cap_of` and `preset_of` give the value an episode
+    on an endpoint runs with. `ResolvedPlan.tasks` lists the tasks in the plan's order.
     """
 
     task_id: TaskRef
     endpoints: list[ResolvedEndpoint] = Field(min_length=1)
+    # The task's episode window and preset. An endpoint that states its own runs with that one instead.
     cap_per_episode_sec: int = Field(ge=1)
     policy_preset: str = Field(min_length=1)
     # `none` where the task has no tote.
@@ -225,6 +260,20 @@ class ResolvedTask(BaseModel):
     def episodes(self) -> int:
         """Every episode this task takes, over all of its endpoints."""
         return sum(endpoint.episodes for endpoint in self.endpoints)
+
+    def cap_of(self, endpoint: str) -> int:
+        """The episode window of an episode on the endpoint named `endpoint`: its own, else the task's."""
+        own = self._endpoint(endpoint).cap_per_episode_sec
+        return own if own is not None else self.cap_per_episode_sec
+
+    def preset_of(self, endpoint: str) -> str:
+        """The preset of an episode on the endpoint named `endpoint`: its own, else the task's."""
+        own = self._endpoint(endpoint).policy_preset
+        return own if own is not None else self.policy_preset
+
+    def _endpoint(self, name: str) -> ResolvedEndpoint:
+        """The endpoint of this task named `name`. Raises `KeyError` where the task runs none of that name."""
+        return {endpoint.name: endpoint for endpoint in self.endpoints}[name]
 
     @model_validator(mode='after')
     def _every_side_is_drawn(self) -> Self:
@@ -302,7 +351,7 @@ class AuthConfig(BaseModel):
 
 
 class MeResponse(BaseModel):
-    """`users.me`. `client` is the client a grant lets the caller file rig plans for, unset without one."""
+    """`users.me`. `client` names the client of the caller's customer grant, unset without one."""
 
     user_id: UserId
     alias: str | None = None
@@ -349,6 +398,7 @@ class SubmissionListRow(_ReasonBearing):
     """One row of `submissions.list`. `user_id` attributes it — an admin listing spans users.
 
     `eval` is the name the catalogue expanded, and is absent on a run that stated its own tasks.
+    `estimated_end_at` is the platform's estimate of `ended_at`; each time is absent until it is known.
     """
 
     id: SubmissionId
@@ -357,6 +407,9 @@ class SubmissionListRow(_ReasonBearing):
     eval: EvalRef | None = None
     episodes: EpisodeCounts = Field(default_factory=EpisodeCounts)
     received_at: AwareDatetime
+    started_at: AwareDatetime | None = None
+    ended_at: AwareDatetime | None = None
+    estimated_end_at: AwareDatetime | None = None
 
 
 class SubmissionListResponse(BaseModel):
@@ -377,19 +430,56 @@ STATUS_FIELD = 'status'
 ID_FIELD = 'id'
 
 
+class EvalView(BaseModel):
+    """What a submission shows for one of its evals. A submission of one eval has one; a submission of a composite
+    eval has one per part, in the part order of the composite. `eval` is absent for a rig plan, and in a payload from
+    a platform that sends no list.
+
+    `episodes` counts what the run asked for and what it has landed, and `runs` lists the launches that served it.
+    A run the platform executes itself reports one launch; a plan the lab rig serves reports one per start.
+    """
+
+    eval: EvalRef | None = None
+    status: Slugged[SubmissionStatus]
+    scores: Scores | None = None
+    artifacts: ArtifactRefs | None = None
+    episodes: EpisodeCounts = Field(default_factory=EpisodeCounts)
+    runs: list[RunSummary] = Field(default_factory=list)
+
+
+# The list of a view's evals, and the field of an entry that names its eval, named for the same reason.
+EVALS_FIELD, EVAL_FIELD = 'evals', 'eval'
+# The fields of a finished view that hold its results, named for the same reason.
+OUTCOME_FIELD, REPORT_FIELD, REPLAY_FIELD = 'outcome', 'report', 'replay'
+# The fields of an `EvalView` that a platform with no `evals` sends on the view itself.
+_PER_EVAL_FIELDS = frozenset(EvalView.model_fields) - {EVAL_FIELD, STATUS_FIELD}
+
+
 class _TaggedView(BaseModel):
     """One `submissions.get` variant. The union selects it by its `status` default, so a payload
     carrying any other status belongs to a different variant and is refused rather than validated
     into this one.
+
+    `evals` holds what the submission shows for each of its evals, and always has an entry. `episodes` and `runs`
+    read the first entry, and so do `scores` and `artifacts` where a variant has them. They are not serialized. A
+    payload with no `evals` comes from an older platform: its `episodes`, `runs`, `scores` and `artifacts` make the
+    one entry.
     """
 
     status: Slugged[SubmissionStatus]
-    # What the run asked for and what it has landed, and the launches that served it. A run the
-    # platform executes itself reports one launch; a plan the lab rig serves reports one per start.
-    episodes: EpisodeCounts = Field(default_factory=EpisodeCounts)
-    runs: list[RunSummary] = Field(default_factory=list)
+    evals: list[EvalView] = Field(default_factory=list)
     # A rig plan as it runs; `submissions.create` answered with the same. None on a simulator run.
     resolved: ResolvedPlan | None = None
+
+    @model_validator(mode='before')
+    @classmethod
+    def _one_eval_from_an_older_platform(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or data.get(EVALS_FIELD):
+            return data
+        single = {name: data[name] for name in _PER_EVAL_FIELDS if name in data}
+        rest = {name: value for name, value in data.items() if name not in _PER_EVAL_FIELDS}
+        status = data.get(STATUS_FIELD, cls.model_fields[STATUS_FIELD].default)
+        return {**rest, EVALS_FIELD: [{STATUS_FIELD: status, **single}]}
 
     @model_validator(mode='after')
     def _the_status_is_this_variants_tag(self) -> Self:
@@ -397,6 +487,14 @@ class _TaggedView(BaseModel):
         if self.status is not tag:
             raise ValueError(f'{type(self).__name__} carries status {self.status.name}, not {tag.name}')
         return self
+
+    @property
+    def episodes(self) -> EpisodeCounts:
+        return self.evals[0].episodes
+
+    @property
+    def runs(self) -> list[RunSummary]:
+        return self.evals[0].runs
 
 
 class PendingSubmissionView(_TaggedView):
@@ -423,25 +521,56 @@ class RunningSubmissionView(_TaggedView):
 class ErroredSubmissionView(_TaggedView):
     """Terminal failure. `reason_code` is the machine-readable taxonomy; `reason` is for humans.
 
-    `artifacts` reads the run's own records. It is absent where the run wrote none.
+    `artifacts` reads the run's own records. It is absent where the run wrote none. `scores` covers the
+    episodes that closed before the run failed, and is absent where the run published no episode.
+    `episodes` then counts the closed episodes against the episodes that the run asked for.
     """
 
     id: SubmissionId
     reason_code: Slugged[ReasonCode] | None = None
     reason: str | None = None
-    artifacts: ArtifactRefs | None = None
+    # When the run started. None where the platform recorded no start.
+    started_at: AwareDatetime | None = None
     status: Slugged[SubmissionStatus] = SubmissionStatus.errored
+
+    @property
+    def artifacts(self) -> ArtifactRefs | None:
+        return self.evals[0].artifacts
+
+    @property
+    def scores(self) -> Scores | None:
+        return self.evals[0].scores
 
 
 class FinishedSubmissionView(_TaggedView):
-    """Terminal success. `replay` plays the recorded episodes back, and `outcome` counts them per endpoint."""
+    """Terminal success. The first entry of `evals` carries `artifacts`.
+
+    `replay` plays the recorded episodes back, `report` shows their results, and `outcome` counts them per endpoint.
+    """
 
     id: SubmissionId
-    scores: Scores = Field(default_factory=Scores)
-    artifacts: ArtifactRefs
     replay: ReplayLink | None = None
+    report: ReportLink | None = None
     outcome: PlanOutcome | None = None
+    # When the run started. None where the platform recorded no start.
+    started_at: AwareDatetime | None = None
     status: Slugged[SubmissionStatus] = SubmissionStatus.finished
+
+    @model_validator(mode='after')
+    def _the_first_eval_carries_artifacts(self) -> Self:
+        if self.evals[0].artifacts is None:
+            raise ValueError('a finished submission carries the artifacts of its first eval')
+        return self
+
+    @property
+    def artifacts(self) -> ArtifactRefs:
+        artifacts = self.evals[0].artifacts
+        assert artifacts is not None, 'the validator requires them'
+        return artifacts
+
+    @property
+    def scores(self) -> Scores:
+        return self.evals[0].scores or Scores()
 
 
 class CancelledSubmissionView(_TaggedView):
@@ -449,6 +578,8 @@ class CancelledSubmissionView(_TaggedView):
 
     id: SubmissionId
     cancelled_at: AwareDatetime | None = None
+    # When the run started. None where the platform recorded no start.
+    started_at: AwareDatetime | None = None
     status: Slugged[SubmissionStatus] = SubmissionStatus.cancelled
 
 

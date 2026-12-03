@@ -8,7 +8,7 @@ spells whatever its library takes.
 
 import abc
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from enum import Enum
 from pathlib import Path
 from typing import ClassVar, Generic, Self, TypeVar
@@ -19,6 +19,10 @@ SESSION_PATH = f'{API_PATH}/session'
 # The keepalive route beside the session, and the key its JSON answer carries the seconds under.
 KEEPALIVE_PATH = f'{API_PATH}/keepalive'
 ALIVE_SECONDS = 'alive_seconds'
+# The session header that names why a client opens a session.
+SESSION_PURPOSE_HEADER = 'positronic-session-purpose'
+# The session purpose of a warm-up session.
+WARM_UP_PURPOSE = 'warm-up'
 
 
 def bracket_ipv6(host: str) -> str:
@@ -92,6 +96,10 @@ class KeepaliveUnsupported(Exception):
     """The server answers sessions but not the keepalive call."""
 
 
+class ProbeUnsupported(Exception):
+    """The wire carries no probe. A caller asks ``keepalive`` whether the server is up."""
+
+
 class Refusal(Enum):
     """What a refused connect says about the server."""
 
@@ -100,6 +108,16 @@ class Refusal(Enum):
     FINAL = 'final'  # a permanent refusal; surface at once
     # Nothing answered: no connection, or none before the timeout or the close. Retry to the deadline.
     SILENT = 'silent'
+    # The resolver had no answer for the host name yet. Retry for a limited time, then surface.
+    UNRESOLVED = 'unresolved'
+
+
+def retry_pauses() -> Iterator[float]:
+    """The seconds to pause before each retry of a refused call: 1, then double the last, up to 30."""
+    pause = 1.0
+    while True:
+        yield pause
+        pause = min(pause * 2, 30.0)
 
 
 class ConnectRefused(Exception):
@@ -156,7 +174,7 @@ class ClientWire(abc.ABC, Generic[AddressT]):
         the server behind it, so the probe wakes what a session would reach. ``None`` when a server answers.
         A ``Refusal`` says why none did, in the terms ``dial`` uses: ``COLD`` for a backend still starting,
         ``SILENT`` for a port nothing answers on, ``FORBIDDEN`` for a credential the edge refused, ``FINAL`` for
-        a refusal no retry reaches.
+        a refusal no retry reaches. Raises ``ProbeUnsupported`` on a wire that carries no probe.
         """
 
 
@@ -164,11 +182,11 @@ class ClientConnection(abc.ABC):
     """A client's end of one open session."""
 
     @abc.abstractmethod
-    def send(self, message: bytes) -> None:
+    def send(self, message: bytes, timeout: float | None = None) -> None:
         """Send one message, and return once the wire has written it.
 
-        The caller starts the answer's timeout when this returns, so a send that returns early bills its
-        own upload to that timeout. Raises ``PeerDisconnected`` once the session has ended.
+        Raises ``TimeoutError`` when the wire cannot write it within ``timeout`` seconds, and the session is then
+        unusable. Raises ``PeerDisconnected`` once the session has ended.
         """
 
     @abc.abstractmethod
@@ -180,9 +198,11 @@ class ClientConnection(abc.ABC):
         """
 
     @abc.abstractmethod
-    def close(self) -> str:
+    def close(self, timeout: float | None = None) -> str:
         """Close this end, and report what the wire saw, for the log.
 
+        ``timeout`` shortens the wait for the peer to answer the close. It never lengthens the wire's own bound,
+        and ``None`` keeps that bound.
         The report says whether the peer answered the close, in the wire's own terms. A server that still
         holds a session strands the next session's handshake, and only the wire can see that.
         """

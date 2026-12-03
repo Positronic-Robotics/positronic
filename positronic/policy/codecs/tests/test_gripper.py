@@ -1,5 +1,8 @@
+import json
+
 import numpy as np
 import pytest
+from positronic_model_server.spec import ARGS, NAME, VERSION
 
 from positronic import keys as obs_keys
 from positronic.dataset.episode import EpisodeContainer
@@ -7,7 +10,8 @@ from positronic.dataset.tests.utils import DummySignal
 from positronic.geom import Rotation
 from positronic.policy.codecs import ACTION, BinarizeGripInference, BinarizeGripTraining, FlipGrip
 from positronic.policy.codecs.action import AbsoluteJointsAction, AbsolutePositionAction
-from positronic.policy.codecs.observation import ObservationCodec
+from positronic.policy.codecs.observation import StateObservationCodec
+from positronic.policy.spec import from_spec
 
 
 def test_binarize_grip_inference():
@@ -83,8 +87,100 @@ def test_flip_grip():
     ]
 
 
+_LEFT, _RIGHT = (obs_keys.arm_channel(obs_keys.GRIP, arm) for arm in obs_keys.BIMANUAL_ARMS)
+_TARGETS = [obs_keys.arm_channel(obs_keys.TARGET_GRIP, arm) for arm in obs_keys.BIMANUAL_ARMS]
+_LEFT_COMMAND = obs_keys.arm_channel(obs_keys.ROBOT_COMMAND, obs_keys.LEFT_ARM)
+
+
+def test_flip_grip_with_arms_flips_the_grip_of_each_arm():
+    flip = FlipGrip(arms=obs_keys.BIMANUAL_ARMS)
+    obs = {_LEFT: 0.2, _RIGHT: 1.0, obs_keys.GRIP: 0.3, obs_keys.TASK: 'fold'}
+    assert flip.encode(obs) == {
+        _LEFT: pytest.approx(0.8),
+        _RIGHT: pytest.approx(0.0),
+        obs_keys.GRIP: 0.3,
+        obs_keys.TASK: 'fold',
+    }
+    assert obs[_LEFT] == 0.2
+
+    decoded = flip._decode_single(dict(zip(_TARGETS, (0.9, 0.25), strict=True)))
+    assert decoded == {_TARGETS[0]: pytest.approx(0.1), _TARGETS[1]: pytest.approx(0.75)}
+
+
+def test_flip_grip_without_arms_leaves_the_channels_of_each_arm():
+    flip = FlipGrip()
+    assert flip.encode({_LEFT: 0.2, _RIGHT: 1.0}) == {_LEFT: 0.2, _RIGHT: 1.0}
+    assert flip._decode_single({_TARGETS[0]: 0.9}) == {_TARGETS[0]: 0.9}
+
+
+def test_flip_grip_without_arms_publishes_version_1_with_no_arguments():
+    assert FlipGrip().to_spec() == {NAME: 'flip_grip', VERSION: 1}
+
+
+def test_flip_grip_with_arms_publishes_version_2_with_the_arms():
+    spec = FlipGrip(arms=obs_keys.BIMANUAL_ARMS).to_spec()
+    assert spec == {NAME: 'flip_grip', VERSION: 2, ARGS: {'arms': ['left', 'right']}}
+
+
+def test_flip_grip_with_a_commands_path_publishes_version_2_with_the_path():
+    spec = FlipGrip(commands_path=('plan', 'commands')).to_spec()
+    assert spec == {NAME: 'flip_grip', VERSION: 2, ARGS: {'commands_path': ['plan', 'commands']}}
+
+
+def test_flip_grip_with_a_commands_path_flips_the_target_grips_of_each_command():
+    flip = FlipGrip(arms=obs_keys.BIMANUAL_ARMS, commands_path=('plan', 'commands'))
+    commands = [{_TARGETS[0]: 0.25, _TARGETS[1]: 1.0, _LEFT_COMMAND: 'kept'}]
+
+    encoded = flip.encode({'plan': {'commands': commands, 'offset': 0.2}, _LEFT: 0.2, obs_keys.TASK: 'fold'})
+
+    assert encoded == {
+        'plan': {
+            'commands': [{_TARGETS[0]: pytest.approx(0.75), _TARGETS[1]: pytest.approx(0.0), _LEFT_COMMAND: 'kept'}],
+            'offset': 0.2,
+        },
+        _LEFT: pytest.approx(0.8),
+        obs_keys.TASK: 'fold',
+    }
+    assert commands[0][_TARGETS[0]] == 0.25
+    assert flip.encode({_LEFT: 0.2}) == {_LEFT: pytest.approx(0.8)}
+
+
+@pytest.mark.parametrize('flip', [FlipGrip(), FlipGrip(arms=obs_keys.BIMANUAL_ARMS)], ids=['one_arm', 'two_arms'])
+def test_flip_grip_without_a_commands_path_leaves_the_commands_alone(flip):
+    commands = [{obs_keys.TARGET_GRIP: 0.25, _TARGETS[0]: 0.25}]
+    assert flip.encode({'plan': {'commands': commands}}) == {'plan': {'commands': commands}}
+
+
+@pytest.mark.parametrize(
+    'flip',
+    [
+        FlipGrip(),
+        FlipGrip(arms=obs_keys.BIMANUAL_ARMS),
+        FlipGrip(commands_path=('plan', 'commands')),
+        FlipGrip(arms=obs_keys.BIMANUAL_ARMS, commands_path=('plan', 0, 'commands')),
+    ],
+    ids=['v1', 'v2', 'v2_one_arm_commands', 'v2_two_arm_commands'],
+)
+def test_a_client_builds_each_flip_grip_version_from_its_spec(flip):
+    rebuilt = from_spec(json.loads(json.dumps(flip.to_spec())))
+    assert isinstance(rebuilt, FlipGrip)
+    assert rebuilt.to_spec() == flip.to_spec()
+    obs = {obs_keys.GRIP: 0.2, _LEFT: 0.2, _RIGHT: 0.6}
+    assert rebuilt.encode(obs) == flip.encode(obs)
+
+
+def test_flip_grip_version_1_refuses_arguments():
+    with pytest.raises(TypeError):
+        from_spec({NAME: 'flip_grip', VERSION: 1, ARGS: {'arms': ['left', 'right']}})
+
+
+def test_an_unknown_flip_grip_version_is_refused():
+    with pytest.raises(ValueError, match='Unsupported component .flip_grip. version 3; supported versions: \\[1, 2\\]'):
+        from_spec({NAME: 'flip_grip', VERSION: 3})
+
+
 def test_flip_grip_composed_with_obs_and_action():
-    obs = ObservationCodec(state={'observation.state': {obs_keys.GRIP: 1}}, images={})
+    obs = StateObservationCodec(state={'observation.state': {obs_keys.GRIP: 1}})
     action = AbsolutePositionAction(obs_keys.TARGET_EE_POSE, obs_keys.TARGET_GRIP, Rotation.Representation.QUAT)
     composed = FlipGrip() | (obs & action)
 

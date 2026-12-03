@@ -11,8 +11,8 @@ from positronic.drivers.roboarm import RobotStatus, State
 from positronic.drivers.roboarm import command as roboarm_command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.kinematics import Kinematics
-from positronic.drivers.roboarm.models import DEFAULT_FRAME, add_default_frame
-from positronic.drivers.utils import DriverRun, MoveStatus, log_failure
+from positronic.drivers.roboarm.models import GRIPPER_SITE, attach_frame
+from positronic.drivers.utils import CommandReceipt, DriverRun, MoveStatus, log_failure
 
 
 class SO101State(State, pimm.shared_memory.NumpySMAdapter):
@@ -69,7 +69,7 @@ class _Arm(DriverRun[roboarm_command.CommandType]):
     def __init__(
         self,
         bus: MotorBus,
-        sync_move: pimm.calls.ControlSystemHandler[roboarm_command.CommandType, None],
+        sync_move: pimm.calls.ControlSystemHandler[roboarm_command.CommandType, MoveStatus],
         async_move: pimm.SignalReceiver[roboarm_command.CommandType],
         out: pimm.SignalEmitter[SO101State],
         grip_out: pimm.SignalEmitter[float],
@@ -89,6 +89,8 @@ class _Arm(DriverRun[roboarm_command.CommandType]):
         self._qpos, self._grip = np.asarray(self.q_norm[:-1]), float(self.q_norm[-1])
         # Nothing has asked the arm to be anywhere, and the bus holds whatever it was left holding
         self._unsent = False
+        # The receipt of the command that asked for ``_qpos``, until the bus takes it
+        self._qpos_receipt: CommandReceipt | None = None
 
     def _norm_to_rad(self, qpos: np.ndarray) -> np.ndarray:
         """The bus's normalized 0..1 range mapped onto the joint's own travel, in radians."""
@@ -142,21 +144,25 @@ class _Arm(DriverRun[roboarm_command.CommandType]):
         if self.moves.settle(self.q_norm[:-1], self.clock.now()) is MoveStatus.GAVE_UP:
             # Holding the target the arm stopped short of would resume the move once whatever blocked
             # it goes away, long after its asker was told it failed.
-            self._qpos, self._unsent = np.asarray(self.q_norm[:-1]), True
+            self._qpos, self._qpos_receipt, self._unsent = np.asarray(self.q_norm[:-1]), None, True
 
     def hold_grip(self, grip: float) -> None:
         """Hold the fingers at ``grip``."""
         self._grip, self._unsent = grip, True
 
-    def track(self, cmd: roboarm_command.CommandType) -> None:
-        """Hold the arm at the setpoint ``cmd`` asks for, with nobody waiting on the arrival."""
-        self._qpos, self._unsent = self._target_qpos(cmd), True
+    def track(self, cmd: roboarm_command.CommandType, receipt: CommandReceipt | None) -> None:
+        """Hold the arm at the setpoint ``cmd`` asks for, with nobody waiting on the arrival. ``receipt`` is of
+        ``cmd``."""
+        self._qpos, self._qpos_receipt, self._unsent = self._target_qpos(cmd), receipt, True
 
-    def sync_move(self, call: pimm.calls.Call[roboarm_command.CommandType, None]) -> None:
-        """Hold the arm where ``call`` asks; ``settle`` answers it once the bus reads back there."""
+    def sync_move(
+        self, call: pimm.calls.Call[roboarm_command.CommandType, MoveStatus], receipt: CommandReceipt | None
+    ) -> None:
+        """Hold the arm where ``call`` asks; ``settle`` answers it once the bus reads back there. ``receipt`` is of
+        ``call``."""
         with pimm.calls.raise_to(call):
             target = self._target_qpos(call.request)
-            self._qpos, self._unsent = target, True
+            self._qpos, self._qpos_receipt, self._unsent = target, receipt, True
             self.moves.accept(call, target, self._ARRIVED_TOL, self.clock.now(), self._MOVE_TIMEOUT_S)
 
     def write(self) -> None:
@@ -167,8 +173,12 @@ class _Arm(DriverRun[roboarm_command.CommandType]):
         """
         if not self._unsent:
             return
+        # The first write of the setpoint carries its receipt; a write that fails applies nothing
+        receipt, self._qpos_receipt = self._qpos_receipt, None
         self.bus.set_target_position(np.concatenate([self._qpos, [self._grip]]))
         self._unsent = False
+        if receipt is not None:
+            receipt.applied()
 
     def publish(self) -> None:
         """Ship the arm as the bus reports it, arm and fingers."""
@@ -188,7 +198,7 @@ class _Arm(DriverRun[roboarm_command.CommandType]):
         """Leave the arm holding where the bus reads it, then answer whatever was waiting on the move."""
         try:
             if self.moves.active:  # the servos chase the goal they were last given, run or no run
-                self._qpos, self._unsent = np.asarray(self.q_norm[:-1]), True
+                self._qpos, self._qpos_receipt, self._unsent = np.asarray(self.q_norm[:-1]), None, True
                 self.write()
         finally:  # a bus that will not take the hold is the asker's to hear about, not a reason to go quiet
             self.moves.abandon(exc)
@@ -199,7 +209,7 @@ class Robot(pimm.ControlSystem):
         self.motor_bus = motor_bus
         self.mujoco_model_path = 'positronic/drivers/roboarm/so101/so101.xml'
         self.commands = pimm.ControlSystemReceiver[roboarm_command.CommandType](self)
-        self.sync_move = pimm.calls.ControlSystemHandler[roboarm_command.CommandType, None](self)
+        self.sync_move = pimm.calls.ControlSystemHandler[roboarm_command.CommandType, MoveStatus](self)
         self.target_grip = pimm.ControlSystemReceiver[float](self)
 
         self.grip = pimm.ControlSystemEmitter[float](self)
@@ -217,12 +227,8 @@ class Robot(pimm.ControlSystem):
     @staticmethod
     def _build_robot_meta() -> dict:
         urdf = ET.fromstring(Path(_SO101_URDF_PATH).read_text())
-        add_default_frame(urdf, _SO101_EE_LINK)
-        return {
-            roboarm_keys.URDF: ET.tostring(urdf, encoding='unicode'),
-            roboarm_keys.JOINT_NAMES: _SO101_JOINT_NAMES,
-            roboarm_keys.CONTROL_FRAME: DEFAULT_FRAME,
-        }
+        attach_frame(urdf, GRIPPER_SITE, _SO101_EE_LINK)
+        return {roboarm_keys.URDF: ET.tostring(urdf, encoding='unicode'), roboarm_keys.JOINT_NAMES: _SO101_JOINT_NAMES}
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         # The bus opens first and closes last, so a failure building the arm still gives the port back
@@ -235,11 +241,12 @@ class Robot(pimm.ControlSystem):
                     arm.hold_grip(grip)
                 arm.settle()
                 asked = arm.moves.next_request()
+                receipt = arm.moves.take()
                 if isinstance(asked, pimm.calls.Call):
-                    arm.sync_move(asked)
+                    arm.sync_move(asked, receipt)
                 elif asked is not None:
                     with log_failure(asked):
-                        arm.track(asked)
+                        arm.track(asked, receipt)
 
                 arm.write()
                 arm.publish()

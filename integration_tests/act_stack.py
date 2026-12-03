@@ -12,20 +12,19 @@ import av
 import configuronic as cfn
 import mujoco as mj
 import numpy as np
+from eval_vocabulary.timeline import recording_timeline
 
-from pimm.time import RECEIVED_WORLD
 from positronic import keys
 from positronic.cfg.simulator import STACK_GREEN_CUBE, STACK_RED_CUBE
 from positronic.dataset.episode import Episode
 from positronic.dataset.local_dataset import LocalDataset
-from positronic.dataset.vector import RECORDED_TIME
 from positronic.dataset.video import VideoSignal
-from positronic.drivers.recording import HARNESS_WORLD
+from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.simulator.mujoco.sim import SCENE_XML, SIM_STATE_INTEGRATION
 from positronic.simulator.mujoco.transforms import load_spec
-from positronic.utils import package_assets_path
+from positronic.utils import check_finite_positive, package_assets_path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REFERENCE_DIR = Path(__file__).resolve().parent / 'fixtures' / 'act_stack'
@@ -62,7 +61,7 @@ def run_episode(wire: str, host: str, port: int, output: Path, seed: int, wall_t
         f'--eval.seed={seed}',
         '--eval.trial_count=1',
         f'--eval.timeout={EPISODE_SECONDS}',
-        '--charge_inference_time=False',
+        '--inference_charge=none',
         f'--output_dir={output}',
     ]
     log = output.with_suffix('.log')
@@ -81,7 +80,7 @@ def read_episode(output: Path, seed: int) -> Episode:
     expected = {
         eval_keys.SEED: seed,
         eval_keys.TIMEOUT: EPISODE_SECONDS,
-        eval_keys.CHARGE_INFERENCE_TIME: False,
+        eval_keys.INFERENCE_CHARGE: InferenceCharge.NONE.value,
         eval_keys.TERMINATED: False,
         f'{policy_keys.SERVER_META}.{policy_keys.CHECKPOINT_PATH}': CHECKPOINT_PATH,
     }
@@ -127,9 +126,7 @@ def cube_trace(
 
 
 def read_trace(episode: Episode) -> dict[str, np.ndarray]:
-    timelines = episode.timelines
-    # TODO: Remove the received.world fallback when teleoperation becomes a Harness policy.
-    timeline = next((name for name in (HARNESS_WORLD, RECEIVED_WORLD) if name in timelines), RECORDED_TIME)
+    timeline = recording_timeline(episode.timelines)
     trace = cube_trace(episode, timeline)
     start = episode.bounds(timeline).start
     for name in RECORDED_SIGNALS:
@@ -231,8 +228,7 @@ def run(
 ):
     """Run the ACT stacking episodes against the server at ``host:port``, retaining their recordings and logs."""
     check_seeds(seeds)
-    if not np.isfinite(wall_timeout) or wall_timeout <= 0:
-        raise ValueError('wall_timeout must be finite and positive')
+    check_finite_positive(wall_timeout, 'wall_timeout')
     output_root, reference = Path(output_dir).expanduser().resolve(), Path(reference_dir).expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=False)
     for seed in seeds:

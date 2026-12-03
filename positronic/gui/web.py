@@ -25,6 +25,7 @@ from starlette.requests import HTTPConnection
 
 import pimm
 from positronic import keys
+from positronic.dataset.dataset import DatasetWriter
 from positronic.eval import Task
 from positronic.gui.station import Outcome, Refused, RunView, Station, Verdict, outcome_of
 from positronic.gui.video_stream import VideoStream, codec_string
@@ -65,6 +66,11 @@ class Status(BaseModel):
 
 class InstructionBody(BaseModel):
     override: str | None
+
+
+class EpisodeInstructionBody(BaseModel):
+    generation: int
+    text: str
 
 
 class EndBody(BaseModel):
@@ -111,17 +117,18 @@ class StationConsole(pimm.ControlSystem):
     """
 
     def __init__(
-        self, next_task: Callable[[], Task], policy: Policy, output_path: Path | None, *, host: str, port: int
+        self, next_task: Callable[[], Task], policy: Policy, writer: DatasetWriter | None, *, host: str, port: int
     ):
         self._next_task = next_task
         self._policy = policy
-        self._output_path = output_path
+        self._writer = writer
         logger.info('Reading the policy metadata')
         self._policy_label = policy.meta().get(policy_keys.TYPE, type(policy).__name__)
         self._host = host
         self._port = port
         self.cameras = pimm.ReceiverDict(self)
         self.perform_task = pimm.calls.ControlSystemCaller[Rollout, dict[str, Any]](self)
+        self.instruction = pimm.ControlSystemEmitter[str](self)
         self.done = pimm.ControlSystemEmitter[dict[str, Any]](self)
         # The open episode's answer.
         self._episode: pimm.calls.Answer[dict[str, Any]] | None = None
@@ -181,7 +188,8 @@ class StationConsole(pimm.ControlSystem):
                 task = tasks.get_nowait()
             except queue.Empty:
                 break
-            self._episode = self.perform_task(Rollout(task, self._policy, self._output_path))
+            rollout = Rollout(task, self._policy, self._writer)
+            self._episode = self.perform_task(rollout)
         if self._episode is None or not self._episode.done():
             return
         episode, self._episode = self._episode, None
@@ -237,7 +245,15 @@ class StationConsole(pimm.ControlSystem):
 
         @app.post('/episode/start')
         async def start() -> Status:
-            submit(station.start(clock.now()))
+            task = station.start(clock.now())
+            self.instruction.emit(task.instruction)
+            submit(task)
+            return status()
+
+        @app.post('/episode/instruction')
+        async def update_instruction(body: EpisodeInstructionBody) -> Status:
+            station.update_instruction(body.generation, body.text)
+            self.instruction.emit(body.text)
             return status()
 
         @app.post('/episode/end')

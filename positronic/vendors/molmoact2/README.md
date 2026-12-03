@@ -30,9 +30,10 @@ Or from a checkout:
 uv run --python 3.13 --extra molmoact2 python -m positronic.vendors.molmoact2.server
 ```
 
-The server serves the HuggingFace model through a named policy pipeline, the codec. MolmoAct2 ships one
-pipeline, `droid`, which is the default subcommand. The codec lives server-side, so clients send raw
-observations and receive decoded joint commands. `--websocket`, `--grpc` and
+The server serves the HuggingFace model through a named policy pipeline, the codec. `droid` is the
+default subcommand; `droid_3cam` and `yam_bimanual` are the others. The codec lives server-side, so clients send raw
+observations and receive decoded joint commands. Each pipeline asks the client to send its camera frames as JPEG
+(`--pipeline.compress_images`, true by default), and the server decodes them before the codec. `--websocket`, `--grpc` and
 `--idle_timeout_min` are the server's flags: each wire carries the address it binds, so
 `--websocket.served_address.port` moves the WebSocket wire and
 `--websocket.served_address=@positronic.offboard.server.socket_at --websocket.served_address.uds=/run/policy.sock` binds it to a
@@ -67,12 +68,16 @@ See the [offboard README](../../offboard/README.md) for the session-param rules.
 
 ## Codec
 
-A [codec](../../policy/codecs/README.md) maps raw recordings into the state/action space the model expects. MolmoAct2
-ships one, `droid` (source: [`codecs.py`](./codecs.py)):
+A [codec](../../policy/codecs/README.md) maps raw recordings into the state/action space the model expects. The DROID
+checkpoint takes three cameras, ordered `[exterior_1, exterior_2, wrist]` (source: [`codecs.py`](./codecs.py)):
 
 | Codec | Observation | Action |
 |-------|-------------|--------|
-| `droid` | 3 cameras (raw RGB, ordered `[exterior_1, exterior_2, wrist]`) + 8-D state `[joints(7), grip(1)]` + language task | Absolute joint positions (7) + grip → `JointPosition` command |
+| `droid_3cam` | `image.exterior`, `image.exterior_2`, `image.wrist` (raw RGB) + 8-D state `[joints(7), grip(1)]` + language task | Absolute joint positions (7) + grip → `JointPosition` command |
+| `droid` | `image.exterior` in both exterior slots, then `image.wrist`, for an eval with one exterior view; the rest as `droid_3cam` | as `droid_3cam` |
+
+`docker/Dockerfile.serve-molmoact2-droid` serves `droid_3cam`; its `PIPELINE` build arg, or `MOLMOACT2_PIPELINE`
+at run time, selects another.
 
 ## Bimanual YAM
 
@@ -88,7 +93,7 @@ On the rig, point the `.real.yam.bimanual` eval at the server:
 
 ```bash
 uv run --locked --extra yam positronic eval run --eval=.real.yam.bimanual \
-  --eval.instruction='fold the towel' \
+  --eval.instruction='put the plastic bottles in the bin' \
   --policy=.remote --policy.address.host=<server> --policy.address.port=8000 \
   --output_dir=~/datasets/molmoact2_yam
 ```
@@ -97,8 +102,9 @@ uv run --locked --extra yam positronic eval run --eval=.real.yam.bimanual \
 |-------|-------------|--------|
 | `yam_bimanual` | 3 cameras `[top, left wrist, right wrist]` + 14-D state, per arm `[joints(6), gripper width(1)]`, left first | 14-D, split into a `JointPosition` and a grip target per arm |
 
-The checkpoint speaks the i2rt gripper width (1 open, 0 closed), so the codec inverts the grip both ways. It
-predicts 30 steps at 30 Hz, and the client executes the first 25, as the upstream YAM example does.
+The checkpoint speaks the i2rt gripper width (1 open, 0 closed), so the codec composes `FlipGrip(arms=…)`, which
+inverts the grip of each arm both ways. It predicts 30 steps at 30 Hz, and the client executes the first 25, as the upstream YAM example
+does.
 
 ## Technical details
 
@@ -107,5 +113,5 @@ predicts 30 steps at 30 Hz, and the client executes the first 25, as the upstrea
   see [Control mode](../../policy/codecs/README.md#control-mode)).
 - **Observation**: 3 cameras (2 exterior + 1 wrist) + 8-D state + language prompt.
 - **Inference**: `norm_tag='franka_droid'`, continuous action mode; the model emits a 15-step action chunk at
-  15 Hz, executed in full by the client's declared `ChunkedSchedule`.
+  15 Hz, scheduled by `ChunkedSchedule` and executed in full by `TrajectoryPlayer`.
 - **Wire protocol**: Positronic's standard WebSocket protocol — see [Connect Your Model](../../../docs/connect-your-model.md).

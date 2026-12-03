@@ -55,6 +55,7 @@ from platform_client.ids import ApiKey, OrgSlug, PackageId, PurchaseId, Submissi
 from platform_client.model_config import INPUT_MODEL_CONFIG
 from platform_client.policy_images import PolicyImage
 from platform_client.requests import (
+    TEAM_NAME_RULE,
     BillingOrgQuery,
     BillingPurchaseCreateRequest,
     BillingPurchaseGetQuery,
@@ -66,9 +67,14 @@ from platform_client.requests import (
     SubmissionListQuery,
 )
 from platform_client.responses import (
+    EVAL_FIELD,
+    EVALS_FIELD,
     ID_FIELD,
+    OUTCOME_FIELD,
     QUOTA_SUBMISSIONS_CONCURRENT,
     QUOTA_SUBMISSIONS_DAY,
+    REPLAY_FIELD,
+    REPORT_FIELD,
     STATUS_FIELD,
     ArtifactEntry,
     ArtifactListResponse,
@@ -84,6 +90,7 @@ from platform_client.responses import (
     EndpointOutcome,
     EpisodeCounts,
     ErroredSubmissionView,
+    EvalView,
     FinishedSubmissionView,
     MeResponse,
     PendingSubmissionView,
@@ -93,6 +100,7 @@ from platform_client.responses import (
     RankingsResponse,
     RegisterResponse,
     ReplayLink,
+    ReportLink,
     ResolvedEndpoint,
     ResolvedPlan,
     ResolvedTask,
@@ -124,6 +132,7 @@ EPISODE_URL = 'https://pp-artifacts.example/users/a0/submissions/1f/episodes/000
 EPISODE_KEY = 'episodes/0000/meta.json'
 REPLAY_URL = 'https://replays.example/r/token/index.html'
 REPLAY_DATA_URL = 'https://replays.example/r/token/replay.json'
+REPORT_URL = 'https://reports.example/r/token/report.html'
 
 DAILY = QuotaLimit(
     key=QUOTA_SUBMISSIONS_DAY,
@@ -239,7 +248,10 @@ MODELS: list[BaseModel] = [
     ArtifactRefs(result=RESULT_URL, diagnostics=DIAGNOSTICS_URL, policy_log=POLICY_LOG_URL),
     RegisterRequest(credential='token', alias='demo', rotate=True),
     TaskSummary(
-        id=TaskRef('stack-the-cubes'), embodiment='franka', task='Stack the cubes', start_pose=StartPose.droid_reset
+        id=TaskRef('stack-the-cubes'),
+        embodiments=[RigShape.franka, RigShape.yam],
+        task='Stack the cubes',
+        start_pose=StartPose.droid_reset,
     ),
     PLAN_OF_AN_IMAGE,
     CancelRequest(id=SUB),
@@ -275,7 +287,12 @@ MODELS: list[BaseModel] = [
                 status=SubmissionStatus.running,
                 eval=EvalRef('fake.smoke'),
                 received_at=AT,
-            )
+                started_at=AT,
+                estimated_end_at=AT,
+            ),
+            SubmissionListRow(
+                id=SUB, user_id=USER, status=SubmissionStatus.finished, received_at=AT, started_at=AT, ended_at=AT
+            ),
         ]
     ),
     PendingSubmissionView(id=SUB, alias='demo', received_at=AT, queued_at=AT, queue_position=1),
@@ -286,24 +303,59 @@ MODELS: list[BaseModel] = [
         id=SUB,
         reason_code=ReasonCode.policy_oom,
         reason='policy ran out of memory',
-        artifacts=ArtifactRefs(result=RESULT_URL, diagnostics=DIAGNOSTICS_URL),
+        evals=[
+            EvalView(
+                status=SubmissionStatus.errored, artifacts=ArtifactRefs(result=RESULT_URL, diagnostics=DIAGNOSTICS_URL)
+            )
+        ],
     ),
-    FinishedSubmissionView(id=SUB, scores=SCORES, artifacts=ArtifactRefs(result='s3://b/result.json')),
+    ErroredSubmissionView(
+        id=SUB,
+        reason_code=ReasonCode.policy_inference_crash,
+        evals=[
+            EvalView(
+                status=SubmissionStatus.errored,
+                artifacts=ArtifactRefs(result=RESULT_URL),
+                scores=SCORES,
+                episodes=EpisodeCounts(total=12, done=6, outstanding=6),
+            )
+        ],
+    ),
     FinishedSubmissionView(
         id=SUB,
-        artifacts=ArtifactRefs(result='s3://b/episodes/'),
+        evals=[
+            EvalView(
+                status=SubmissionStatus.finished, scores=SCORES, artifacts=ArtifactRefs(result='s3://b/result.json')
+            )
+        ],
+    ),
+    FinishedSubmissionView(
+        id=SUB,
         replay=ReplayLink(url='https://viewer.example/v/token/', expires_at=AT),
-        outcome=PlanOutcome(endpoints=[EndpointOutcome(endpoint='a', kept=9, judged=4, succeeded=3)]),
-        runs=[
-            RunSummary(
-                run_tag='blind_20260904-160621',
-                started_at=AT,
-                ended_at=AT,
-                episodes=EpisodeCounts(total=10, done=9, outstanding=1),
+        report=ReportLink(url=REPORT_URL, expires_at=AT),
+        outcome=PlanOutcome(
+            endpoints=[
+                EndpointOutcome(endpoint='a', kept=9, judged=4, succeeded=3, items_succeeded=7, items_total=8),
+                EndpointOutcome(endpoint='b', kept=1, judged=1, succeeded=1),
+            ]
+        ),
+        evals=[
+            EvalView(
+                status=SubmissionStatus.finished,
+                artifacts=ArtifactRefs(result='s3://b/episodes/'),
+                runs=[
+                    RunSummary(
+                        run_tag='blind_20260904-160621',
+                        started_at=AT,
+                        ended_at=AT,
+                        episodes=EpisodeCounts(total=10, done=9, outstanding=1),
+                    )
+                ],
             )
         ],
     ),
     CancelledSubmissionView(id=SUB, cancelled_at=AT),
+    CancelledSubmissionView(id=SUB, cancelled_at=AT, started_at=AT),
     CancelResponse(status=SubmissionStatus.cancelled, refunded=True),
     RankingsResponse(
         board=BoardRef('smoke'),
@@ -354,8 +406,16 @@ MODELS: list[BaseModel] = [
     SubmissionListQuery(),
     BlockedSubmissionView(
         id=SUB,
-        episodes=EpisodeCounts(total=24, done=3, outstanding=21),
-        runs=[RunSummary(run_tag='blind_20260904-160621', started_at=AT), RunSummary(run_tag='blind_20260904-170000')],
+        evals=[
+            EvalView(
+                status=SubmissionStatus.blocked,
+                episodes=EpisodeCounts(total=24, done=3, outstanding=21),
+                runs=[
+                    RunSummary(run_tag='blind_20260904-160621', started_at=AT),
+                    RunSummary(run_tag='blind_20260904-170000'),
+                ],
+            )
+        ],
         reason='the rig is not ready',
     ),
 ]
@@ -371,6 +431,30 @@ def test_a_model_round_trips_through_a_real_json_string(model: BaseModel):
     assert type(model).model_validate_json(model.model_dump_json()) == model
 
 
+REFUSED_TEAM_NAMES = {
+    'longer than 64 characters': 'x' * 65,
+    'empty after the trim': ' \t ',
+    'a control character': 'Rocket\x07Team',
+    'a newline': 'Rocket\nTeam',
+    'a right-to-left override': 'Rocket\u202eTeam',
+    'a right-to-left mark': 'Rocket\u200f',
+    'a first-strong isolate': '\u2068Rocket',
+}
+
+
+@pytest.mark.parametrize('name', REFUSED_TEAM_NAMES.values(), ids=REFUSED_TEAM_NAMES.keys())
+def test_a_registration_refuses_an_alias_that_breaks_the_team_name_rule(name: str):
+    with pytest.raises(ValidationError) as raised:
+        RegisterRequest(credential='token', alias=name)
+
+    assert TEAM_NAME_RULE in str(raised.value)
+
+
+@pytest.mark.parametrize('name', ['x' * 64, 'Équipe Ünïcode 東京 🤖'])
+def test_a_registration_keeps_an_alias_inside_the_team_name_rule_without_the_spaces_at_its_ends(name: str):
+    assert RegisterRequest(credential='token', alias=f' {name}\t').alias == name
+
+
 def test_the_published_scores_are_a_subset_of_the_record():
     record = scoring.Scores(primary=0.25, episodes=20, unscored=0).model_dump(mode='json')
     assert set(Scores.model_fields) < set(scoring.Scores.model_fields)
@@ -378,9 +462,21 @@ def test_the_published_scores_are_a_subset_of_the_record():
     assert published == {name: record[name] for name in Scores.model_fields}
 
 
+# One `catalog.tasks` entry as the wire carries it, with no optional field stated.
+TASK_SUMMARY_WIRE = {'id': 'fold-the-towel', 'embodiments': ['yam'], 'task': 'Fold the towel'}
+
+
 def test_a_task_summary_that_states_no_start_pose_reads_the_nominal():
-    summary = TaskSummary.model_validate({'id': 'stack-the-cubes', 'embodiment': 'franka', 'task': 'Stack the cubes'})
-    assert summary.start_pose is StartPose.nominal
+    assert TaskSummary.model_validate(TASK_SUMMARY_WIRE).start_pose is StartPose.nominal
+
+
+def test_a_task_summary_reads_the_embodiments_the_task_runs_on():
+    assert TaskSummary.model_validate(TASK_SUMMARY_WIRE).embodiments == [RigShape.yam]
+
+
+def test_a_task_summary_that_names_one_embodiment_and_no_list_is_refused():
+    with pytest.raises(ValidationError, match='embodiments'):
+        TaskSummary.model_validate({'id': 'fold-the-towel', 'embodiment': 'yam', 'task': 'Fold the towel'})
 
 
 def test_ids_and_statuses_leave_as_wire_values():
@@ -452,6 +548,30 @@ def test_a_reason_code_is_refused_on_a_status_that_did_not_fail():
             'status': 'pending',
             'reason_code': 'image_unpullable',
         })
+
+
+def test_a_listed_row_reads_its_run_times_from_the_wire():
+    row = SubmissionListRow.model_validate({
+        'id': '1f',
+        'user_id': 'a0',
+        'status': 'running',
+        'received_at': '2026-08-13T10:00:00Z',
+        'started_at': '2026-08-13T10:01:00Z',
+        'estimated_end_at': '2026-08-13T11:50:00Z',
+    })
+    assert row.started_at == datetime(2026, 8, 13, 10, 1, tzinfo=UTC)
+    assert row.estimated_end_at == datetime(2026, 8, 13, 11, 50, tzinfo=UTC)
+    assert row.ended_at is None
+
+
+def test_a_listed_row_that_has_not_started_has_no_run_times():
+    row = SubmissionListRow.model_validate({
+        'id': '1f',
+        'user_id': 'a0',
+        'status': 'pending',
+        'received_at': '2026-08-13T10:00:00Z',
+    })
+    assert (row.started_at, row.ended_at, row.estimated_end_at) == (None, None, None)
 
 
 def test_a_listed_row_refuses_the_same_pairing():
@@ -526,8 +646,43 @@ def test_a_board_row_has_a_rank_exactly_when_it_is_not_a_baseline():
 
 
 def test_a_finished_run_replay_carries_no_data_object():
-    view = FinishedSubmissionView(id=SUB, artifacts=ArtifactRefs(result=RESULT_URL), replay=ReplayLink(url=REPLAY_URL))
+    view = FinishedSubmissionView(
+        id=SUB,
+        evals=[EvalView(status=SubmissionStatus.finished, artifacts=ArtifactRefs(result=RESULT_URL))],
+        replay=ReplayLink(url=REPLAY_URL),
+    )
     assert view.model_dump(mode='json')['replay'] == {'url': REPLAY_URL, 'expires_at': None}
+
+
+def test_a_finished_run_reads_the_link_to_its_report():
+    payload = {'id': '1f', 'status': 'finished', 'artifacts': {'result': RESULT_URL}}
+    expiring = {'url': REPORT_URL, 'expires_at': AT.isoformat()}
+    assert FinishedSubmissionView.model_validate({**payload, 'report': expiring}).report == ReportLink(
+        url=REPORT_URL, expires_at=AT
+    )
+    lasting = FinishedSubmissionView.model_validate({**payload, 'report': {'url': REPORT_URL}})
+    assert lasting.report == ReportLink(url=REPORT_URL)
+    assert lasting.model_dump(mode='json')['report'] == {'url': REPORT_URL, 'expires_at': None}
+
+
+def test_a_finished_run_reads_when_it_started_from_the_wire():
+    payload = {'id': '1f', 'status': 'finished', 'artifacts': {'result': RESULT_URL}}
+    view = FinishedSubmissionView.model_validate({**payload, 'started_at': '2026-08-13T10:01:00Z'})
+    assert view.started_at == datetime(2026, 8, 13, 10, 1, tzinfo=UTC)
+    assert FinishedSubmissionView.model_validate(payload).started_at is None
+
+
+@pytest.mark.parametrize(
+    'payload',
+    [
+        {'id': '1f', 'status': 'errored', 'reason': 'the image did not pull'},
+        {'id': '1f', 'status': 'cancelled', 'cancelled_at': AT.isoformat()},
+    ],
+)
+def test_a_run_that_ended_before_it_started_has_no_start(payload: dict):
+    view = SUBMISSION_VIEWS.validate_python(payload)
+    assert isinstance(view, ErroredSubmissionView | CancelledSubmissionView)
+    assert view.started_at is None
 
 
 def test_an_id_reaches_the_query_string_in_its_hex_wire_form():
@@ -580,8 +735,14 @@ def test_the_status_slug_selects_the_view_variant(payload: dict, expected: type[
 )
 def test_the_published_field_names_are_ones_every_variant_declares(variant: type[BaseModel]):
     # `positronic eval status` prints these two on its header line and excludes them from the body
-    # by these names, so a name that outlived its field would print it twice.
-    assert {ID_FIELD, STATUS_FIELD} <= set(variant.model_fields)
+    # by these names, so a name that outlived its field would print it twice. It prints the one entry
+    # of `evals` in place of the list, by the names of the list and of the entry's eval.
+    assert {ID_FIELD, STATUS_FIELD, EVALS_FIELD} <= set(variant.model_fields)
+    assert {EVAL_FIELD, STATUS_FIELD} <= set(EvalView.model_fields)
+
+
+def test_the_published_plain_line_field_names_are_ones_a_finished_view_declares():
+    assert {OUTCOME_FIELD, REPORT_FIELD, REPLAY_FIELD} <= set(FinishedSubmissionView.model_fields)
 
 
 def test_a_view_refuses_a_status_that_is_not_its_own_tag():
@@ -628,14 +789,37 @@ def test_a_failed_run_that_wrote_no_record_carries_no_link():
     # A plan the lab rig never ran wrote nothing to link to. Absence is None.
     view = ErroredSubmissionView(id=SUB, reason='the rig is not ready')
     assert view.artifacts is None
-    assert 'artifacts' in view.model_dump(mode='json')
+    assert 'artifacts' in view.model_dump(mode='json')['evals'][0]
+
+
+def test_a_failed_run_carries_the_score_of_the_episodes_that_closed():
+    payload = {
+        'id': '1f',
+        'reason_code': 'policy_inference_crash',
+        'artifacts': {'result': RESULT_URL},
+        'scores': {'primary': 0.5},
+        'episodes': {'total': 12, 'done': 6, 'outstanding': 6},
+        'status': 'errored',
+    }
+    view = SUBMISSION_VIEWS.validate_python(payload)
+    assert isinstance(view, ErroredSubmissionView)
+    assert view.scores == Scores(primary=0.5)
+    assert view.episodes == EpisodeCounts(total=12, done=6, outstanding=6)
+
+
+def test_a_failed_run_that_published_no_episodes_carries_no_score():
+    view = SUBMISSION_VIEWS.validate_python({'id': '1f', 'reason_code': 'policy_oom', 'status': 'errored'})
+    assert isinstance(view, ErroredSubmissionView)
+    assert view.scores is None
 
 
 def test_a_failed_run_whose_diagnostics_were_not_written_still_links_its_result():
     # The two records are written apart, and the second write may be refused, so the pair is not
     # all-or-nothing.
     view = ErroredSubmissionView(
-        id=SUB, reason_code=ReasonCode.internal_error, artifacts=ArtifactRefs(result=RESULT_URL)
+        id=SUB,
+        reason_code=ReasonCode.internal_error,
+        evals=[EvalView(status=SubmissionStatus.errored, artifacts=ArtifactRefs(result=RESULT_URL))],
     )
     assert view.artifacts is not None
     assert view.artifacts.diagnostics is None
@@ -662,7 +846,12 @@ def test_a_failed_run_links_its_record_and_its_log_together():
     view = ErroredSubmissionView(
         id=SUB,
         reason_code=ReasonCode.policy_setup_crash,
-        artifacts=ArtifactRefs(result=RESULT_URL, diagnostics=DIAGNOSTICS_URL, policy_log=POLICY_LOG_URL),
+        evals=[
+            EvalView(
+                status=SubmissionStatus.errored,
+                artifacts=ArtifactRefs(result=RESULT_URL, diagnostics=DIAGNOSTICS_URL, policy_log=POLICY_LOG_URL),
+            )
+        ],
     )
     assert view.artifacts is not None
     assert view.artifacts.diagnostics == DIAGNOSTICS_URL
@@ -1003,6 +1192,62 @@ def test_the_episode_order_serves_each_endpoint_its_count():
         ResolvedTask.model_validate({**RESOLVED_TASK.model_dump(mode='json'), 'episode_order': ['pi05', 'baseline']})
 
 
+def test_an_episode_runs_with_the_window_and_preset_its_endpoint_states():
+    own = ResolvedEndpoint(
+        name='pi05',
+        kind=EndpointKind.served,
+        wire=Wire.websocket_unix,
+        provider='droid_cohost',
+        spec='pi05',
+        episodes=1,
+        cap_per_episode_sec=480,
+        policy_preset='long',
+    )
+    task = RESOLVED_TASK.model_copy()
+    task.endpoints = [RESOLVED_TASK.endpoints[0], own]
+    assert (task.cap_of('pi05'), task.preset_of('pi05')) == (480, 'long')
+
+
+def test_a_resolved_image_endpoint_carries_its_session_params():
+    image = ResolvedEndpoint(
+        name='policy', kind=EndpointKind.image, wire=Wire.websocket, episodes=1, query='horizon_sec=0.5'
+    )
+    assert ResolvedEndpoint.model_validate(image.model_dump(mode='json')).query == 'horizon_sec=0.5'
+    # An answer from a platform that names no query on an endpoint.
+    unstated = image.model_dump(mode='json')
+    del unstated['query']
+    assert ResolvedEndpoint.model_validate(unstated).query is None
+
+
+def test_a_resolved_remote_endpoint_carries_the_policy_its_server_serves():
+    address = RoboarenaAddress(host='baseline.example', port=8000)
+    remote = ResolvedEndpoint(
+        name='baseline', kind=EndpointKind.remote, wire=Wire.roboarena, address=address, episodes=1, policy_spec='pi05'
+    )
+    assert ResolvedEndpoint.model_validate(remote.model_dump(mode='json')).policy_spec == 'pi05'
+    # An answer from a platform that names no policy spec on an endpoint.
+    unstated = remote.model_dump(mode='json')
+    del unstated['policy_spec']
+    assert ResolvedEndpoint.model_validate(unstated).policy_spec is None
+
+
+def test_an_endpoint_that_states_no_window_or_preset_runs_with_the_task_s():
+    assert (RESOLVED_TASK.cap_of('baseline'), RESOLVED_TASK.preset_of('baseline')) == (90, 'example_candidate')
+
+
+def test_an_answer_with_no_endpoint_window_reads_the_task_s():
+    # An answer from a platform that names no window on an endpoint.
+    payload = RESOLVED_TASK.model_dump(mode='json')
+    for endpoint in payload['endpoints']:
+        del endpoint['cap_per_episode_sec'], endpoint['policy_preset']
+    assert ResolvedTask.model_validate(payload).cap_of('pi05') == 90
+
+
+def test_the_window_of_an_endpoint_the_task_does_not_run_is_refused():
+    with pytest.raises(KeyError):
+        RESOLVED_TASK.cap_of('phantom')
+
+
 def test_a_resolved_endpoint_names_a_wire():
     # A resolved endpoint is concrete: every kind names the wire its session runs over.
     payload = RESOLVED_TASK.endpoints[0].model_dump(mode='json')
@@ -1047,10 +1292,21 @@ def test_a_plan_outcome_totals_its_endpoints():
     assert (outcome.kept, outcome.judged, outcome.succeeded) == (19, 14, 9)
 
 
+def test_an_endpoint_outcome_from_a_gateway_that_sends_no_item_count_reads_none():
+    entry = EndpointOutcome.model_validate({'endpoint': 'a', 'kept': 1, 'judged': 1, 'succeeded': 0})
+    assert (entry.items_succeeded, entry.items_total) == (None, None)
+
+
+@pytest.mark.parametrize(('succeeded', 'total'), [(7, None), (None, 8), (9, 8)])
+def test_an_endpoint_outcome_refuses_an_item_count_without_its_total_or_above_it(succeeded, total):
+    with pytest.raises(ValidationError):
+        EndpointOutcome(endpoint='a', kept=1, judged=1, succeeded=0, items_succeeded=succeeded, items_total=total)
+
+
 def test_a_view_from_a_gateway_that_sends_no_outcome_reads_as_none():
     """The fields are additive: a payload that carries none of them still validates."""
     view = FinishedSubmissionView.model_validate({'id': '1f', 'status': 'finished', 'artifacts': {'result': 's3://b/'}})
-    assert view.replay is None and view.outcome is None
+    assert view.replay is None and view.report is None and view.outcome is None
 
 
 @pytest.mark.parametrize(
@@ -1204,3 +1460,76 @@ def test_billing_modes_require_the_matching_hold_state():
 def test_a_credit_balance_refuses_reserved_credits_above_posted_credits():
     with pytest.raises(ValidationError, match='exceed'):
         CreditBalance(posted_units=10, reserved_units=11)
+
+
+_PART_A, _PART_B = EvalRef('example.part_a'), EvalRef('example.part_b')
+_FINISHED_TWO_EVALS = {
+    'status': 'finished',
+    'id': SUB.to_str(),
+    'evals': [
+        {
+            'eval': _PART_A,
+            'status': 'finished',
+            'scores': {'primary': 0.6},
+            'artifacts': {'result': RESULT_URL},
+            'episodes': {'total': 3, 'done': 3},
+        },
+        {'eval': _PART_B, 'status': 'errored', 'episodes': {'total': 2, 'done': 1, 'outstanding': 1}},
+    ],
+}
+
+
+def test_the_single_accessors_of_a_view_of_several_evals_read_its_first_eval():
+    view = SUBMISSION_VIEWS.validate_python(_FINISHED_TWO_EVALS)
+    assert isinstance(view, FinishedSubmissionView)
+    assert [entry.eval for entry in view.evals] == [_PART_A, _PART_B]
+    assert view.scores == Scores(primary=0.6) and view.episodes == EpisodeCounts(total=3, done=3)
+    assert view.artifacts.result == RESULT_URL
+
+
+def test_a_dump_states_the_list_and_no_single_field():
+    dumped = SUBMISSION_VIEWS.dump_python(SUBMISSION_VIEWS.validate_python(_FINISHED_TWO_EVALS), mode='json')
+    assert len(dumped['evals']) == 2
+    assert {'scores', 'artifacts', 'episodes', 'runs'}.isdisjoint(dumped)
+
+
+def test_a_payload_with_the_list_ignores_single_fields_that_disagree_with_it():
+    view = SUBMISSION_VIEWS.validate_python({**_FINISHED_TWO_EVALS, 'scores': {'primary': 0.9}})
+    assert view.evals[0].scores == Scores(primary=0.6)
+    assert isinstance(view, FinishedSubmissionView) and view.scores == Scores(primary=0.6)
+
+
+def test_a_copy_with_a_new_list_reads_the_new_first_eval():
+    view = FinishedSubmissionView.model_validate(_FINISHED_TWO_EVALS)
+    first = EvalView(status=SubmissionStatus.finished, scores=SCORES, artifacts=ArtifactRefs(result=RESULT_URL))
+    copy = view.model_copy()
+    copy.evals = [first]
+    assert copy.scores == SCORES
+
+
+def test_a_single_accessor_refuses_assignment():
+    view = FinishedSubmissionView.model_validate(_FINISHED_TWO_EVALS)
+    with pytest.raises(AttributeError):
+        view.scores = SCORES  # pyright: ignore[reportAttributeAccessIssue]
+
+
+def test_a_view_refuses_a_list_of_evals_that_is_not_a_list():
+    with pytest.raises(ValidationError):
+        SUBMISSION_VIEWS.validate_python({**_FINISHED_TWO_EVALS, 'evals': 'not a list'})
+
+
+def test_a_view_from_a_platform_that_sends_no_list_reads_as_one_eval():
+    view = SUBMISSION_VIEWS.validate_python({
+        'status': 'errored',
+        'id': SUB.to_str(),
+        'scores': {'primary': 0.2},
+        'episodes': {'total': 4, 'done': 2},
+    })
+    assert isinstance(view, ErroredSubmissionView)
+    assert len(view.evals) == 1 and view.evals[0].eval is None and view.scores == Scores(primary=0.2)
+
+
+def test_a_finished_view_whose_first_eval_names_no_artifacts_is_refused():
+    payload = {'status': 'finished', 'id': SUB.to_str(), 'evals': [{'eval': _PART_A, 'status': 'finished'}]}
+    with pytest.raises(ValidationError, match='artifacts'):
+        SUBMISSION_VIEWS.validate_python(payload)

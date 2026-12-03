@@ -40,12 +40,25 @@ def _mujoco_franka_eval(mujoco_model_path, loaders, camera_fps, camera_dict, ins
     privileged = {SIM_STATE: sim.sim_state}
     return Eval(
         embodiment,
-        partial(build_tasks, Task(instruction_source=instruction, timeout_sec=timeout), seed, trial_count),
+        partial(build_tasks, [(Task(instruction=instruction, timeout_sec=timeout), {})], seed, trial_count),
         privileged=privileged,
     )
 
 
 stack_cubes = _mujoco_franka_eval.override(instruction='Pick up the green cube and place it on the red cube.')
+
+# Demonstrations by a person: the wrist and the exterior cameras of `stack_cubes`, and two more views that a person
+# teleoperates with. A trial gives a person two minutes.
+stack_cubes_collect = stack_cubes.override(
+    camera_dict={
+        keys.WRIST_IMAGE: 'handcam_left_ph',
+        keys.EXTERIOR_IMAGE: 'back_view_ph',
+        keys.HANDCAM_RIGHT_IMAGE: 'handcam_right_ph',
+        keys.WRIST_UPRIGHT_IMAGE: 'wrist_cam_upright_ph',
+    },
+    timeout=120,
+    trial_count=20,
+)
 
 multi_tote = _mujoco_franka_eval.override(
     loaders=positronic.cfg.simulator.multi_tote_loaders,

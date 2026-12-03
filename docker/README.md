@@ -40,6 +40,33 @@ Now you are ready to build our Docker.
 docker/build.sh
 ```
 
+The image builds libfranka 0.15.3, for a Franka robot system version from 5.7.2 up to, not including, 5.9.0.
+For system version 5.9.0 and later, build it with libfranka 0.21.3:
+```bash
+LIBFRANKA_VERSION=0.21.3 docker/build.sh
+```
+
+## Policy serving images
+
+Each `Dockerfile.serve-*` recipe builds an inference server image for one public DROID checkpoint. CI
+publishes each image to Docker Hub as a `positro/*` image:
+
+| Recipe | Image | Model |
+|---|---|---|
+| [`Dockerfile.serve-pi05-droid`](Dockerfile.serve-pi05-droid) | `positro/pi05-droid` | openpi π0.5 DROID |
+| [`Dockerfile.serve-gr00t-n17-droid`](Dockerfile.serve-gr00t-n17-droid) | `positro/gr00t-n17-droid` | GR00T N1.7 DROID |
+| [`Dockerfile.serve-gr00t-n17-droid-rtc`](Dockerfile.serve-gr00t-n17-droid-rtc) | `positro/gr00t-n17-droid-rtc` | GR00T N1.7 DROID with real-time chunking |
+| [`Dockerfile.serve-molmoact2-droid`](Dockerfile.serve-molmoact2-droid) | `positro/molmoact2-droid` | MolmoAct2 DROID |
+| [`Dockerfile.serve-flux3-action`](Dockerfile.serve-flux3-action) | `positro/flux3-action` | FLUX 3 Action DROID |
+| [`Dockerfile.serve-cosmos3-nano`](Dockerfile.serve-cosmos3-nano) | `positro/cosmos3-nano` | Cosmos3-Nano DROID |
+
+[Example images](../docs/submit-a-policy-image.md#example-images) gives the base, the build command and
+the memory that each image uses. The last two need more GPU memory than the 24 GB that a platform run
+gets by default.
+
+DreamZero's self-contained DROID build lives in
+[`vendors/dreamzero`](../positronic/vendors/dreamzero/README.md#self-contained-droid-image), with separate serving and training Dockerfiles.
+
 ## GR00T N1.7 containers
 
 `make build-groot` pulls the published `positro/gr00t-base:latest` image. The fork image contains

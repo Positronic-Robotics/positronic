@@ -4,17 +4,24 @@
 CPU rendering on Linux requires OSMesa or software EGL.
 """
 
-import fcntl
+import argparse
+import functools
 import os
 import subprocess
-import sys
-from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager
 from pathlib import Path
 
 from positronic_evals.molmo_spaces import RIGHT_VIEW_BLOCKED_PATH
 
-from positronic.simulator.env_server.launcher import ensure_pinned_checkout, serve_subprocess
+from positronic.simulator.env_server.launcher import (
+    SERVER_DEPS,
+    ensure_pinned_checkout,
+    ensure_venv,
+    mujoco_server_env,
+    serve_subprocess,
+    setup_lock,
+    uv_pip_install,
+)
 from positronic.simulator.molmo_spaces import mapping
 
 _ENV_SCRIPT = Path(__file__).parent / 'env.py'
@@ -22,68 +29,67 @@ _ENV_SERVER_DIR = Path(__file__).parents[1] / 'env_server'
 _MAPPING_DIR = Path(__file__).parent
 
 _MOLMO_REPO = 'https://github.com/allenai/molmospaces.git'
-_MOLMO_COMMIT = '713fd12ab593c3bbb4abfaa76622e14249aa36b3'
+_MOLMO_COMMIT = '67acef9a17bb8212a18aadfc8f62ff6171d84891'
 _MOLMO_SRC = Path.home() / '.cache' / 'positronic' / 'molmospaces' / 'src'
 
 # Version constraints compensate for MolmoSpaces' missing lockfile; the file documents how to regenerate them.
 _MOLMO_CONSTRAINTS = Path(__file__).parent / 'molmo_constraints.txt'
+# Packages that upstream requires and the eval never imports, removed so that the install needs no C compiler.
+_MOLMO_OVERRIDES = Path(__file__).parent / 'molmo_overrides.txt'
 
 # MolmoSpaces requires Python 3.11. Filament benchmarks need the alternative mujoco-filament extra.
+# The robot configs import the G1 robot at module level, so every install needs the g1_humanoid extra.
 _MOLMO_PYTHON = '3.11'
-_MOLMO_EXTRA = 'mujoco'
-
-# The isolated env server requires these independently of MolmoSpaces' dependencies.
-_WIRE_DEPS = ('websockets>=15.0.1', 'msgpack')
-
-
-@contextmanager
-def _checkout_lock() -> Iterator[None]:
-    """Prevent concurrent checkout and installation in the shared cache."""
-    _MOLMO_SRC.parent.mkdir(parents=True, exist_ok=True)
-    with open(_MOLMO_SRC.parent / 'setup.lock', 'w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+_MOLMO_EXTRAS = 'mujoco,g1_humanoid'
 
 
 def ensure_molmo_venv() -> Path:
     """Return the Python executable after preparing the pinned MolmoSpaces environment."""
-    venv = _MOLMO_SRC / '.venv'
-    with _checkout_lock():
+    with setup_lock(_MOLMO_SRC.parent):
         src = ensure_pinned_checkout(_MOLMO_REPO, _MOLMO_COMMIT, _MOLMO_SRC)
-        if not venv.exists():
-            subprocess.run(['uv', 'venv', '--python', _MOLMO_PYTHON, str(venv)], check=True)
+        venv = _MOLMO_SRC / '.venv'
+        python = ensure_venv(venv, _MOLMO_PYTHON)
         # uv sync also resolves upstream's unused curobo extra, which requires CUDA to build.
-        subprocess.run(
-            ['uv', 'pip', 'install', '-c', str(_MOLMO_CONSTRAINTS), '-e', f'.[{_MOLMO_EXTRA}]', *_WIRE_DEPS],
-            cwd=str(src),
-            env={**os.environ, 'VIRTUAL_ENV': str(venv)},
-            check=True,
-        )
-    return venv / 'bin' / 'python'
-
-
-_GL_BACKEND_ENV = 'MUJOCO_GL'
-PYTHONPATH_ENV = 'PYTHONPATH'
+        pins = ['-c', str(_MOLMO_CONSTRAINTS), '--override', str(_MOLMO_OVERRIDES)]
+        uv_pip_install(venv, [*pins, '-e', f'.[{_MOLMO_EXTRAS}]', *SERVER_DEPS], cwd=src)
+    return python
 
 
 def molmo_subprocess_env() -> dict[str, str]:
     """Subprocess environment with the server's Python paths and GL backend."""
-    return {
-        **os.environ,
-        PYTHONPATH_ENV: os.pathsep.join([str(_ENV_SERVER_DIR), str(_MAPPING_DIR)]),
-        _GL_BACKEND_ENV: os.environ.get(_GL_BACKEND_ENV, 'cgl' if sys.platform == 'darwin' else 'egl'),
-    }
+    return mujoco_server_env([_ENV_SERVER_DIR, _MAPPING_DIR])
 
 
-def _spawn(host: str, port: int) -> subprocess.Popen:
+def _spawn(hook_root: Path | None, host: str, port: int) -> subprocess.Popen:
     if not os.environ.get(mapping.ASSETS_DIR_ENV):
         raise ValueError(f'{mapping.ASSETS_DIR_ENV} must point at the MolmoSpaces asset packs')
     python = ensure_molmo_venv()
     command = [str(python), str(_ENV_SCRIPT), '--host', host, '--port', str(port)]
     command += ['--right-view-blocked', str(RIGHT_VIEW_BLOCKED_PATH)]
+    if hook_root is not None:
+        command += ['--hook-root', str(hook_root)]
     return subprocess.Popen(command, env=molmo_subprocess_env())
 
 
-def serve_molmo_spaces(host: str = 'localhost') -> AbstractContextManager[tuple[str, int]]:
-    """Run a MolmoSpaces server for the context's lifetime and yield its address."""
-    return serve_subprocess(_spawn, host)
+def serve_molmo_spaces(
+    host: str = 'localhost', hook_root: Path | None = None
+) -> AbstractContextManager[tuple[str, int]]:
+    """Run a MolmoSpaces server for the context's lifetime and yield its address.
+
+    The server loads only the hook files under ``hook_root``, and none without it.
+    """
+    return serve_subprocess(functools.partial(_spawn, hook_root), host)
+
+
+def main() -> None:
+    """Run a MolmoSpaces server that evals dial with ``--eval.env_server``, one run after another, until Ctrl-C."""
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument('--host', default='localhost')
+    parser.add_argument('--port', type=int, required=True)
+    parser.add_argument('--hook-root', type=Path, help='the directory of the hook files that an eval can name')
+    args = parser.parse_args()
+    raise SystemExit(_spawn(args.hook_root, args.host, args.port).wait())
+
+
+if __name__ == '__main__':
+    main()

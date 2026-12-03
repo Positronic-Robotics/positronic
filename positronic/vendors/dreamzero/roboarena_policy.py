@@ -14,13 +14,16 @@ from threading import Lock
 from typing import Any
 
 import numpy as np
+from positronic_model_server.serialization import check_int_range
 from positronic_wire import roboarena as roboarena_wire
 
-from positronic.offboard.roboarena import RoboarenaClient
+from positronic.offboard import roboarena as offboard_roboarena
+from positronic.offboard.roboarena import DEFAULT_CONNECT_DEADLINE_S, RoboarenaClient
 from positronic.policy import Policy, PolicyRun, Runtime, Sequential
 from positronic.policy.codecs import ACTION
+from positronic.policy.executor import report_server_time
 from positronic.policy.keys import ACTION_FPS
-from positronic.policy.processors import ChunkedSchedule
+from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.vendors.dreamzero import codecs, roboarena
 
 # The action space this codec decodes: seven absolute joint positions and a gripper. A server announcing
@@ -45,11 +48,7 @@ def wanted_keys(config: Mapping[str, Any]) -> frozenset[str]:
     if config[roboarena.NEEDS_WRIST_CAMERA]:
         keys.add(roboarena.WRIST_IMAGE)
     exteriors = config[roboarena.NUM_EXTERIOR_CAMERAS]
-    if not 0 <= exteriors <= EXTERIOR_IMAGES:
-        raise ValueError(
-            f'the roboarena server asks for {exteriors} exterior cameras, and this codec writes '
-            f'{EXTERIOR_IMAGES}; every observation would miss a key that server requires'
-        )
+    check_int_range(exteriors, 0, EXTERIOR_IMAGES, 'exterior cameras')
     keys.update(exterior_camera(i) for i in range(exteriors))
     if config[roboarena.NEEDS_SESSION_ID]:
         keys.add(roboarena.SESSION_ID)
@@ -98,10 +97,10 @@ IMAGE_SIZE_OVERRIDE = 'obs.image_size'
 def local_stack(config: Mapping[str, Any]) -> Sequential:
     """The stack in front of a server announcing `config`: the codec, and a schedule at its training cadence.
 
-    `ChunkedSchedule` plays each chunk from the moment it arrives.
+    `ChunkedSchedule` dates each chunk from the moment it arrives; `TrajectoryPlayer` plays it.
     """
     codec = CODEC.override(**{IMAGE_SIZE_OVERRIDE: image_size(config)}).instantiate()
-    return Sequential(ChunkedSchedule(fps=codec.meta[ACTION_FPS]), codec)
+    return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=codec.meta[ACTION_FPS]), codec)
 
 
 # The keys the chunk can arrive under in the server's reply, which is a mapping. The first key that the reply
@@ -114,7 +113,10 @@ JOINT_POSITION_WIDTH = 8
 
 
 class RoboarenaEndpoint:
-    """The inference function one episode submits: an observation in, the chunk the server answers."""
+    """The inference function one episode submits: an observation in, the chunk the server answers.
+
+    It gives the server's own ``infer_ms`` to ``report_server_time``.
+    """
 
     def __init__(self, client: RoboarenaClient, config: Mapping[str, Any]):
         self._client = client
@@ -140,6 +142,8 @@ class RoboarenaEndpoint:
             raise RuntimeError(
                 f'the roboarena server at {self._client.url} answered an error instead of an action chunk: {e.text}'
             ) from e
+        if (timing := reply.get(offboard_roboarena.SERVER_TIMING)) is not None:
+            report_server_time(timing[offboard_roboarena.INFER_MS] / 1e3)
         field = next((field for field in ACTIONS_FIELDS if field in reply), None)
         if field is None:
             raise ValueError(
@@ -169,17 +173,23 @@ class RoboarenaEndpoint:
 class RoboarenaPolicy(Policy):
     """A policy served by the roboarena server at `address`, with the DROID codec in front of it.
 
-    Each episode opens its own connection, with `headers` on its handshake. The codec's geometry and the cameras
-    it sends come from the config the server announces on that connection, so the stack is built when the episode
-    starts.
+    Each episode opens its own connection, with `headers` on its handshake, and `connect_deadline` bounds that
+    opening as in `RoboarenaClient`. The codec's geometry and the cameras it sends come from the config the server
+    announces on that connection, so the stack is built when the episode starts.
     """
 
-    def __init__(self, address: roboarena_wire.RoboarenaAddress, headers: Mapping[str, str] | None = None):
+    def __init__(
+        self,
+        address: roboarena_wire.RoboarenaAddress,
+        headers: Mapping[str, str] | None = None,
+        connect_deadline: float = DEFAULT_CONNECT_DEADLINE_S,
+    ):
         self._address = address
         self._headers = headers
+        self._connect_deadline = connect_deadline
 
     def run(self, runtime: Runtime) -> PolicyRun:
-        client = RoboarenaClient(self._address.host, self._address.port, self._headers)
+        client = RoboarenaClient(self._address.host, self._address.port, self._headers, self._connect_deadline)
         # Held by each inference, so a failure that closes the episode waits for the one in flight.
         connection_lock = Lock()
         config = client.connect()

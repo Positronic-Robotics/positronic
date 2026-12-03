@@ -6,6 +6,7 @@ import configuronic as cfn
 
 from positronic.eval import Task
 from positronic.eval import keys as eval_keys
+from positronic.utils import check_finite_positive
 
 
 @cfn.config()
@@ -13,6 +14,19 @@ def unset():
     """No eval. It lives in this package so a relative ``--eval=.sim.positronic.stack_cubes`` resolves
     against it, and it instantiates to None so ``run`` can act on the absence."""
     return None
+
+
+def require_finite_positive(arg: str, value: float | None) -> None:
+    if value is not None:
+        check_finite_positive(value, f'--eval.{arg}')
+
+
+def env_server_address(env_server: str) -> tuple[str, int]:
+    """The ``(host, port)`` of an ``--eval.env_server`` given as ``host:port``."""
+    host, _, port = env_server.rpartition(':')
+    if not host or not port.isdigit():
+        raise ValueError(f'--eval.env_server is host:port, not {env_server!r}')
+    return host, int(port)
 
 
 def spec(**selection) -> dict[str, Any]:
@@ -33,15 +47,15 @@ def number_trials(trials: list[tuple[Task, dict]]) -> list[Task]:
     ]
 
 
-def build_tasks(task: Task, seed: int | None, trial_count: int, scenes: list[dict] | None = None) -> list[Task]:
-    """The sweep an eval runs: one copy of ``task`` per (scene, seed) pair.
+def build_tasks(task_scenes: list[tuple[Task, dict]], seed: int | None, trial_count: int) -> list[Task]:
+    """The sweep an eval runs: one copy of each task per seed, with the seed beside its scene.
 
-    Each ``scenes`` entry is a scene-spec base (LIBERO's suite and task id, say) swept over the seed set;
-    ``None`` sweeps the seed alone (an eval with no scene axis). ``seed`` ``None`` draws an independent
+    Each ``task_scenes`` entry is a task and its scene-spec base (LIBERO's suite and task id, say), swept over the seed
+    set; an eval with no scene axis passes one task with an empty scene. ``seed`` ``None`` draws an independent
     random seed per trial; an int runs ``seed .. seed + trial_count - 1`` for every scene.
     """
     return number_trials([
         (task, {**scene, eval_keys.SEED: seed + s if seed is not None else random.randrange(2**31)})
-        for scene in (scenes if scenes is not None else [{}])
+        for task, scene in task_scenes
         for s in range(trial_count)
     ])

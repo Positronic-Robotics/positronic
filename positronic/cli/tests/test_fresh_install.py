@@ -18,24 +18,45 @@ import shutil
 import subprocess
 import threading
 from collections.abc import Iterator
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from platform_client import routes
-from platform_client.client import API_KEY_ENV, API_URL_ENV, CREDENTIAL_ENV
+from platform_client.billing import CouponRedemption
+from platform_client.client import API_KEY_ENV, API_URL_ENV, CLIENT_VERSION, CREDENTIAL_ENV, PLATFORM_VERSION_HEADER
 from platform_client.config import CONFIG_DIR_ENV
+from platform_client.ids import OrgSlug
 from platform_client.responses import QUOTA_SUBMISSIONS_DAY
+from platform_client.terms import Program, ProgramEntry, ProgramEntryResponse, Terms, TermsResponse
+
+from positronic.cli.examples.nebius_competition.leaderboards import LEADERBOARD_TAG
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SUBMISSION = '5f3a91c2b7d40e18'
 TASK = 'eight-spoons-into-grey-tote'
 AT = '2026-03-04T05:06:07Z'
+LEADERBOARD_DESCRIPTOR = {
+    'eval': 'fake.smoke',
+    'metrics': [{'key': 'primary', 'name': 'success_rate', 'decimals': 3}],
+    'ranked_by': 'primary',
+}
 
 # One canned answer per route, each the shape its response model requires. A submission is finished
 # the first time it is read, so a polling example terminates on its first pass.
 ANSWERS: dict[str, object] = {
     routes.AUTH_CONFIG: {'github_registration': True, 'workos': None},
+    routes.TERMS_GET: TermsResponse(
+        program=Program.platform, terms=Terms(version='1.3', url='https://example.com/terms')
+    ).model_dump(mode='json'),
+    routes.PROGRAMS_ENTRY: ProgramEntryResponse(program=Program.platform, entry=None).model_dump(mode='json'),
+    routes.PLATFORM_ACCEPT_TERMS: ProgramEntry(
+        program=Program.platform, entered_at=datetime.fromisoformat(AT), terms_version='1.3'
+    ).model_dump(mode='json'),
+    routes.BILLING_COUPONS_REDEEM: CouponRedemption(org=OrgSlug('user-a0'), units=60_000_000_000).model_dump(
+        mode='json'
+    ),
     routes.USERS_REGISTER: {
         'user_id': 'a0',
         'artifact_location': 's3://bucket/users/a0/',
@@ -83,33 +104,38 @@ ANSWERS: dict[str, object] = {
         ]
     },
     routes.SUBMISSIONS_CANCEL: {'status': 'cancelled', 'refunded': True},
-    routes.RANKINGS_GET: {
-        'board': 'fake.smoke',
-        'eval': 'fake.smoke',
-        'primary_metric': 'success_rate',
-        'rankings': [
+    # `eval download` writes nothing into the checkout from an empty listing.
+    routes.SUBMISSIONS_ARTIFACTS: {'artifacts': []},
+    routes.LEADERBOARDS_GET: {
+        'leaderboard': 'fake.smoke',
+        'title': 'Fake smoke',
+        'method': 'best_submission',
+        'descriptor': LEADERBOARD_DESCRIPTOR,
+        'computed_at': AT,
+        'rows': [
             {
-                'rank': 1,
+                'key': 'team-1',
                 'display_name': 'demo',
-                'tag': '0ddba7',
-                'scores': {'primary': 0.5, 'episodes': 4},
-                'submission_id': SUBMISSION,
-                'submitted_at': AT,
+                'user_tag': '0ddba7',
+                'rank': {'best': 1, 'worst': 1},
+                'metrics': {'primary': {'value': 0.5, 'low': 0.5, 'high': 0.5}},
+                'submission': {'id': SUBMISSION, 'submitted_at': AT},
             }
         ],
     },
     routes.CATALOG_EVALS: {'evals': [{'id': 'fake.smoke', 'embodiment': 'franka', 'tasks': [], 'composable': True}]},
-    routes.CATALOG_TASKS: {'tasks': [{'id': TASK, 'embodiment': 'franka', 'task': 'spoons into a tote'}]},
-    routes.RANKINGS_LIST: {
-        'boards': [
+    routes.CATALOG_TASKS: {'tasks': [{'id': TASK, 'embodiments': ['franka', 'yam'], 'task': 'spoons into a tote'}]},
+    routes.LEADERBOARDS_LIST: {
+        'tag': LEADERBOARD_TAG,
+        'leaderboards': [
             {
-                'board': 'fake.smoke',
+                'leaderboard': 'fake.smoke',
                 'title': 'Fake smoke',
-                'eval': 'fake.smoke',
-                'primary_metric': 'success_rate',
-                'visibility': 'public',
+                'method': 'best_submission',
+                'tags': [{'tag': LEADERBOARD_TAG, 'position': 0}],
+                'descriptor': LEADERBOARD_DESCRIPTOR,
             }
-        ]
+        ],
     },
 }
 
@@ -125,6 +151,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
+        self.send_header(PLATFORM_VERSION_HEADER, str(CLIENT_VERSION))
         self.end_headers()
         self.wfile.write(body)
 
@@ -159,6 +186,10 @@ def platform_url() -> Iterator[str]:
         server.server_close()
 
 
+# A cold `uv run` creates the environment and installs every dependency, which can take minutes.
+UV_RUN_TIMEOUT_S = 1800
+
+
 def run_from_a_clean_environment(
     command: list[str], *, platform_url: str, config_dir: Path
 ) -> subprocess.CompletedProcess:
@@ -174,11 +205,23 @@ def run_from_a_clean_environment(
         API_KEY_ENV: 'pk_live_fake',
         CREDENTIAL_ENV: 'token',
     }
-    return subprocess.run(command, cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=1800)
+    return subprocess.run(command, cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=UV_RUN_TIMEOUT_S)
 
 
 DOCUMENTED_COMMANDS = {
     'account-register': ['uv', 'run', 'positronic', 'account', 'register', '--alias=demo'],
+    'account-register-accepting-the-terms': [
+        'uv',
+        'run',
+        'positronic',
+        'account',
+        'register',
+        '--alias=demo',
+        '--accept_terms="1.3"',
+    ],
+    'account-terms': ['uv', 'run', 'positronic', 'account', 'terms'],
+    'account-accept-terms': ['uv', 'run', 'positronic', 'account', 'accept-terms', '--version="1.3"'],
+    'account-redeem': ['uv', 'run', 'positronic', 'account', 'redeem', '--code=PCR-7K2M-9QXA'],
     'eval-run-on-platform': [
         'uv',
         'run',
@@ -210,6 +253,7 @@ DOCUMENTED_COMMANDS = {
     'eval-list': ['uv', 'run', 'positronic', 'eval', 'list'],
     'eval-cancel': ['uv', 'run', 'positronic', 'eval', 'cancel', f'--id={SUBMISSION}'],
     'eval-catalog': ['uv', 'run', 'positronic', 'eval', 'catalog'],
+    'eval-download': ['uv', 'run', 'positronic', 'eval', 'download', f'--id={SUBMISSION}', '--output_dir=downloaded'],
     'walkthrough': [
         'uv',
         'run',
@@ -229,6 +273,8 @@ DOCUMENTED_COMMANDS = {
 }
 
 
+# Longer than the subprocess timeout, so a slow install fails on that timeout and keeps its output.
+@pytest.mark.timeout(UV_RUN_TIMEOUT_S + 60)
 @pytest.mark.parametrize('command', DOCUMENTED_COMMANDS.values(), ids=DOCUMENTED_COMMANDS.keys())
 def test_a_documented_command_runs_with_nothing_installed(
     command: list[str], platform_url: str, uv: str, tmp_path: Path

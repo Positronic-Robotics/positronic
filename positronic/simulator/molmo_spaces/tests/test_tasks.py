@@ -2,11 +2,13 @@
 
 import logging
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pos3
 import pytest
+from eval_vocabulary.episode import MOLMO_REWARD_SIGNAL, MOLMO_TASK_METRICS_SIGNAL
 
 from positronic import keys
 from positronic.cfg.eval.sim import molmo as molmo_cfg
@@ -18,12 +20,13 @@ from positronic.drivers.roboarm.command import JointPosition
 from positronic.eval import keys as eval_keys
 from positronic.policy.tests.test_harness import StubPolicy
 from positronic.simulator.env_server import protocol
-from positronic.simulator.env_server.proxy import RemoteEnvControlSystem
+from positronic.simulator.env_server.proxy import EnvTask, RemoteEnvControlSystem
 from positronic.simulator.env_server.server import EnvProtocol
 from positronic.simulator.env_server.tests.conftest import serve_env
 from positronic.simulator.molmo_spaces import keys as molmo_keys
 from positronic.simulator.molmo_spaces import mapping
 from positronic.simulator.molmo_spaces.adapter import ShoulderSide, camera_dict
+from positronic.simulator.molmo_spaces.success_profile import SuccessProfile
 from positronic.simulator.molmo_spaces.tests.make_fixture import build_payload
 
 _SUITE, _SCENE_DATASET, _TASK_CONFIG, _BENCHMARK = molmo_keys.BENCHMARK_DIMENSIONS
@@ -43,21 +46,27 @@ def asked(monkeypatch) -> list[Any]:
     """Specs sent to the proxy, which returns one episode from each of two benchmarks."""
     specs: list[Any] = []
 
-    def tasks(self, selection: Any) -> list[dict[str, Any]]:
+    def tasks(self, selection: Any) -> list[EnvTask]:
         specs.append(selection)
         return [
-            {
-                **_PICK,
-                eval_keys.TASK: 'put the banana in the bowl',
-                molmo_keys.EPISODE_INDEX: 0,
-                molmo_keys.TASK_HORIZON: _PICK_HORIZON_SEC,
-            },
-            {
-                **_PLACE,
-                eval_keys.TASK: 'put the mug on the shelf',
-                molmo_keys.EPISODE_INDEX: 0,
-                molmo_keys.TASK_HORIZON: _PLACE_HORIZON_SEC,
-            },
+            EnvTask(
+                'put the banana in the bowl',
+                {
+                    **_PICK,
+                    eval_keys.TASK: 'put the banana in the bowl',
+                    molmo_keys.EPISODE_INDEX: 0,
+                    molmo_keys.TASK_HORIZON: _PICK_HORIZON_SEC,
+                },
+            ),
+            EnvTask(
+                'put the mug on the shelf',
+                {
+                    **_PLACE,
+                    eval_keys.TASK: 'put the mug on the shelf',
+                    molmo_keys.EPISODE_INDEX: 0,
+                    molmo_keys.TASK_HORIZON: _PLACE_HORIZON_SEC,
+                },
+            ),
         ]
 
     monkeypatch.setattr(RemoteEnvControlSystem, 'tasks', tasks)
@@ -81,6 +90,9 @@ def test_the_env_answers_which_episodes_the_sweep_runs(asked):
     assert all(eval_keys.SEED not in scene for scene in scenes)
     assert [trial.meta[eval_keys.TRIAL_INDEX] for trial in trials] == [0, 1, 2, 3]
     assert trials[0].meta[_BENCHMARK] == 'pick_20251231'
+    assert [trial.instruction for trial in trials] == ['put the banana in the bowl'] * 2 + [
+        'put the mug on the shelf'
+    ] * 2
 
 
 def test_the_benchmark_dimensions_and_the_episode_selection_ride_the_spec(asked):
@@ -94,6 +106,120 @@ def test_the_benchmark_dimensions_and_the_episode_selection_ride_the_spec(asked)
             mapping.WITH_RIGHT_SHOULDER: True,
         }
     ]
+
+
+def test_a_horizon_override_rides_the_spec_and_no_override_sends_none(asked):
+    benchmarks.override(horizon_sec=120.0).instantiate().tasks()
+    benchmarks.instantiate().tasks()
+    assert asked == [
+        {mapping.SELECT_HORIZON_SEC: 120.0, mapping.WITH_RIGHT_SHOULDER: True},
+        {mapping.WITH_RIGHT_SHOULDER: True},
+    ]
+
+
+@pytest.mark.parametrize('horizon_sec', [0.0, -1.0, float('nan'), float('inf')])
+def test_an_invalid_horizon_override_is_refused(horizon_sec):
+    with pytest.raises(ValueError, match='horizon_sec must be finite and positive'):
+        benchmarks.override(horizon_sec=horizon_sec).instantiate()
+
+
+def test_the_collection_config_asks_the_pick_mini_benchmark_for_a_two_minute_horizon(asked):
+    molmo_cfg.pick_mini_collect.instantiate().tasks()
+    assert asked == [
+        {
+            'suite': 'molmospaces-bench-v2',
+            'scene_dataset': 'procthor-10k',
+            'task_config': 'FrankaPickDroidMiniBench',
+            'benchmark': 'FrankaPickDroidMiniBench_json_benchmark_20251231',
+            mapping.SELECT_HORIZON_SEC: 120.0,
+            mapping.WITH_RIGHT_SHOULDER: True,
+        }
+    ]
+    assert molmo_cfg.pick_mini_collect.kwargs['with_object_image_points'] is False
+
+
+def _listing_of(selection: dict[str, Any]) -> list[EnvTask]:
+    """What the env lists for a selection of one benchmark and pinned episodes."""
+    bench = {
+        key: selection[dimension]
+        for dimension, key in zip(mapping.BenchmarkPath._fields, molmo_keys.BENCHMARK_DIMENSIONS, strict=True)
+    }
+    return [
+        EnvTask(
+            f'pick it, episode {i}',
+            {
+                **bench,
+                eval_keys.TASK: 'pick it',
+                molmo_keys.EPISODE_INDEX: i,
+                molmo_keys.TASK_HORIZON: _PICK_HORIZON_SEC,
+            },
+        )
+        for i in selection[mapping.SELECT_EPISODES]
+    ]
+
+
+def test_episode_paths_list_each_benchmark_once_and_run_the_pins_in_their_order(monkeypatch):
+    specs: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        RemoteEnvControlSystem, 'tasks', lambda self, selection: specs.append(selection) or _listing_of(selection)
+    )
+    pick = 'molmospaces-bench-v1/procthor-10k/FrankaPickDroidMiniBench/pick_20251231'
+    hard = 'molmospaces-bench-v1/holodeck-objaverse/FrankaPickHardBench/hard_20260206'
+    paths = [f'{pick}/11', f'{hard}/0', f'{pick}/49', f'{hard}/295']
+
+    trials = benchmarks.override(episode_paths=paths, trial_count=2).instantiate().tasks()
+
+    assert [s[mapping.SELECT_EPISODES] for s in specs] == [[11, 49], [0, 295]]
+    assert [mapping.BenchmarkPath(*(s[f] for f in mapping.BenchmarkPath._fields)).scene_dataset for s in specs] == [
+        'procthor-10k',
+        'holodeck-objaverse',
+    ]
+    scenes = [trial.prepare_args[eval_keys.SCENE] for trial in trials]
+    assert [(scene[_SCENE_DATASET], scene[molmo_keys.EPISODE_INDEX]) for scene in scenes] == [
+        ('procthor-10k', 11),
+        ('procthor-10k', 11),
+        ('holodeck-objaverse', 0),
+        ('holodeck-objaverse', 0),
+        ('procthor-10k', 49),
+        ('procthor-10k', 49),
+        ('holodeck-objaverse', 295),
+        ('holodeck-objaverse', 295),
+    ]
+    assert [trial.instruction for trial in trials[::2]] == [f'pick it, episode {i}' for i in (11, 0, 49, 295)]
+
+
+def test_episode_paths_carry_the_horizon_override(monkeypatch):
+    specs: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        RemoteEnvControlSystem, 'tasks', lambda self, selection: specs.append(selection) or _listing_of(selection)
+    )
+    path = 'molmospaces-bench-v1/procthor-10k/FrankaPickDroidMiniBench/pick_20251231/11'
+
+    benchmarks.override(episode_paths=[path], horizon_sec=120.0).instantiate().tasks()
+    benchmarks.override(episode_paths=[path]).instantiate().tasks()
+
+    assert [s.get(mapping.SELECT_HORIZON_SEC) for s in specs] == [120.0, None]
+
+
+@pytest.mark.parametrize('bound', [{'suite': 'molmospaces-bench-v1'}, {'episodes': [0]}, {'task_config': 'A'}])
+def test_episode_paths_refuse_a_benchmark_dimension_or_episodes_beside_them(asked, bound):
+    path = 'molmospaces-bench-v1/procthor-10k/FrankaPickDroidMiniBench/pick_20251231/11'
+    with pytest.raises(ValueError, match=f'--eval.{next(iter(bound))} must be unset'):
+        benchmarks.override(episode_paths=[path], **bound).instantiate()
+    assert asked == []
+
+
+@pytest.mark.parametrize('path', ['procthor-10k/FrankaPickDroidMiniBench/pick_20251231/11', 'a/b/c/d/x', 'a/b/c/d'])
+def test_a_malformed_episode_path_is_refused(asked, path):
+    with pytest.raises(ValueError):
+        benchmarks.override(episode_paths=[path]).instantiate()
+    assert asked == []
+
+
+def test_an_empty_episode_path_list_is_refused(asked):
+    with pytest.raises(ValueError, match='--eval.episode_paths must name at least one episode'):
+        benchmarks.override(episode_paths=[]).instantiate()
+    assert asked == []
 
 
 def test_an_explicit_seed_sweeps_each_episode(asked):
@@ -158,11 +284,19 @@ def test_an_explicit_timeout_replaces_the_backstop_and_warns(asked, caplog):
     assert len(caplog.records) == 2
 
 
+def _hook_record(request: dict[str, Any]) -> str | None:
+    """The record of the hook file that a selection or a reset token names, as the server states it."""
+    hook_file = mapping.HookFile.of(request)
+    return hook_file.record if hook_file is not None else None
+
+
 class _MolmoObservationEnv(EnvProtocol):
     BENCHMARK = mapping.BenchmarkPath(
         'molmospaces-bench-v1', 'procthor-10k', 'FrankaPickDroidMiniBench', 'pick_20251231'
     )
     INSTRUCTION = 'Hold the arm still'
+    # The scene meta of a reset, which the policy never gets: the listing gives each task its instruction.
+    RESET_TASK = 'the text of the reset meta'
     CONTROL_DT = 0.1
     HORIZON_STEPS = 5
 
@@ -171,7 +305,15 @@ class _MolmoObservationEnv(EnvProtocol):
         self.selections = []
         self.tokens = []
         self.actions = []
-        self.observation = {**build_payload(), mapping.OBS_SIM_STATE: np.arange(10, dtype=np.float64)}
+        self.observation = {
+            **build_payload(),
+            mapping.OBS_SIM_STATE: np.arange(10, dtype=np.float64),
+            mapping.OBS_TASK_METRICS: protocol.numeric_signals({
+                mapping.TASK_METRIC_REWARD: 0.25,
+                'success': False,
+                'receptacle_pos_displacement': [0.0, 0.01, 0.0],
+            }),
+        }
 
     def tasks(self, spec):
         self.selections.append(spec)
@@ -180,16 +322,22 @@ class _MolmoObservationEnv(EnvProtocol):
                 **self.BENCHMARK._asdict(),
                 mapping.TOKEN_EPISODE_INDEX: 3,
                 mapping.TASK_NAME: self.INSTRUCTION,
+                protocol.TASK_INSTRUCTION: self.INSTRUCTION,
                 mapping.TASK_HORIZON_SEC: self.HORIZON_STEPS * self.CONTROL_DT,
+                mapping.TASK_ENV_HOOK: _hook_record(spec),
             }
         ]
 
-    def reset(self, token):
+    def reset(self, token, slots=None):
         self.tokens.append(token)
         self.actions.clear()
         return {
             protocol.SLOTS: [{protocol.FRAME_OBS: self.observation}],
-            protocol.FRAME_META: {mapping.META_TASK: self.INSTRUCTION},
+            protocol.FRAME_META: {
+                mapping.META_TASK: self.RESET_TASK,
+                mapping.META_SUCCESS_PROFILE: token[mapping.TOKEN_SUCCESS_PROFILE],
+                mapping.META_ENV_HOOK: _hook_record(token),
+            },
             protocol.FRAME_ROBOT_META: {},
             protocol.FRAME_CONTROL_DT: self.CONTROL_DT,
         }
@@ -216,10 +364,10 @@ class _MolmoObservationEnv(EnvProtocol):
 @pytest.mark.parametrize(('done_after', 'timeout', 'seed'), [(5, None, 7), (None, 0.3, None)])
 def test_molmo_eval_carries_observations_commands_and_trial_results(monkeypatch, tmp_path, done_after, timeout, seed):
     env = _MolmoObservationEnv(done_after)
-    joints = env.observation[mapping.OBS_JOINT_POS]
+    joints = env.observation[protocol.OBS_JOINT_POS]
     policy = StubPolicy(command=JointPosition(joints), target_grip=0.0)
     with serve_env(env) as address, pos3.mirror():
-        monkeypatch.setattr(molmo_cfg, 'serve_molmo_spaces', lambda: nullcontext(address))
+        monkeypatch.setattr(molmo_cfg, 'serve_molmo_spaces', lambda hook_root: nullcontext(address))
         ev = benchmarks.override(**env.BENCHMARK._asdict(), episodes=3, seed=seed, timeout=timeout).instantiate()
         main(policy=policy, evals=[ev], output_dir=tmp_path)
 
@@ -232,13 +380,15 @@ def test_molmo_eval_carries_observations_commands_and_trial_results(monkeypatch,
             mapping.TOKEN_EPISODE_INDEX: 3,
             mapping.TOKEN_SEED: seed,
             mapping.WITH_RIGHT_SHOULDER: True,
+            mapping.WITH_OBJECT_IMAGE_POINTS: True,
+            mapping.TOKEN_SUCCESS_PROFILE: SuccessProfile.MOLMO_NATIVE.value,
         }
     ]
     assert policy.observations
     last_obs = policy.observations[-1]
     assert last_obs[keys.TASK] == env.INSTRUCTION
     np.testing.assert_array_equal(last_obs[keys.JOINTS], joints)
-    assert last_obs[keys.GRIP] == env.observation[mapping.OBS_GRIP]
+    assert last_obs[keys.GRIP] == env.observation[protocol.OBS_GRIP]
     dataset = LocalDataset(tmp_path)
     assert len(dataset) == 1
     episode = dataset[0]
@@ -262,3 +412,161 @@ def test_molmo_eval_carries_observations_commands_and_trial_results(monkeypatch,
         assert eval_keys.SUCCESS not in episode.static
     recorded = {keys.JOINTS, keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2, mapping.OBS_SIM_STATE}
     assert recorded <= episode.signals.keys()
+    assert {v for v, _ in episode.signals[MOLMO_REWARD_SIGNAL]} == {0.25}
+    assert not any(v for v, _ in episode.signals[f'{MOLMO_TASK_METRICS_SIGNAL}.success'])
+    displacement, _ = episode.signals[f'{MOLMO_TASK_METRICS_SIGNAL}.receptacle_pos_displacement'][0]
+    np.testing.assert_array_equal(displacement, [0.0, 0.01, 0.0])
+
+
+@pytest.mark.timeout(60.0)
+def test_an_eval_without_the_object_image_points_asks_each_reset_to_drop_them(monkeypatch, tmp_path):
+    env = _MolmoObservationEnv(done_after=2)
+    policy = StubPolicy(command=JointPosition(env.observation[protocol.OBS_JOINT_POS]), target_grip=0.0)
+    with serve_env(env) as address, pos3.mirror():
+        monkeypatch.setattr(molmo_cfg, 'serve_molmo_spaces', lambda hook_root: nullcontext(address))
+        ev = benchmarks.override(**env.BENCHMARK._asdict(), episodes=3, with_object_image_points=False).instantiate()
+        main(policy=policy, evals=[ev], output_dir=tmp_path)
+
+    assert [token[mapping.WITH_OBJECT_IMAGE_POINTS] for token in env.tokens] == [False]
+
+
+@pytest.mark.timeout(60.0)
+def test_an_eval_asks_each_reset_for_its_success_profile_and_records_it(monkeypatch, tmp_path):
+    env = _MolmoObservationEnv(done_after=2)
+    policy = StubPolicy(command=JointPosition(env.observation[protocol.OBS_JOINT_POS]), target_grip=0.0)
+    with serve_env(env) as address, pos3.mirror():
+        monkeypatch.setattr(molmo_cfg, 'serve_molmo_spaces', lambda hook_root: nullcontext(address))
+        ev = benchmarks.override(**env.BENCHMARK._asdict(), episodes=3, success_profile='strict_v1').instantiate()
+        main(policy=policy, evals=[ev], output_dir=tmp_path)
+
+    assert [token[mapping.TOKEN_SUCCESS_PROFILE] for token in env.tokens] == [SuccessProfile.STRICT_V1.value]
+    assert LocalDataset(tmp_path)[0].static[molmo_keys.SUCCESS_PROFILE] == SuccessProfile.STRICT_V1.value
+
+
+def test_an_eval_refuses_a_success_profile_that_it_does_not_know():
+    with pytest.raises(ValueError, match='strict_v0'):
+        benchmarks.override(success_profile='strict_v0').instantiate()
+
+
+def _no_launch(hook_root):
+    raise AssertionError('the eval launched an env server')
+
+
+@pytest.mark.timeout(60.0)
+def test_an_eval_with_an_env_server_dials_it_and_launches_none(monkeypatch, tmp_path):
+    env = _MolmoObservationEnv(done_after=2)
+    policy = StubPolicy(command=JointPosition(env.observation[protocol.OBS_JOINT_POS]), target_grip=0.0)
+    monkeypatch.setattr(molmo_cfg, 'serve_molmo_spaces', _no_launch)
+    with serve_env(env) as (host, port), pos3.mirror():
+        ev = benchmarks.override(**env.BENCHMARK._asdict(), episodes=3, env_server=f'{host}:{port}').instantiate()
+        main(policy=policy, evals=[ev], output_dir=tmp_path)
+
+    assert len(env.tokens) == 1
+    assert len(env.actions) == 2
+    assert LocalDataset(tmp_path)[0].static[molmo_keys.ENV_HOOK] is None
+
+
+@pytest.mark.timeout(60.0)
+def test_an_eval_with_a_hook_names_it_in_each_selection_and_reset_token_of_a_dialed_server_and_records_it(
+    monkeypatch, tmp_path
+):
+    hook = tmp_path / 'site_hook.py'
+    hook.write_text('HOOK = None\n')
+    hook_file = mapping.HookFile.read(hook)
+    env = _MolmoObservationEnv(done_after=2)
+    policy = StubPolicy(command=JointPosition(env.observation[protocol.OBS_JOINT_POS]), target_grip=0.0)
+    monkeypatch.setattr(molmo_cfg, 'serve_molmo_spaces', _no_launch)
+    with serve_env(env) as (host, port), pos3.mirror():
+        ev = benchmarks.override(
+            **env.BENCHMARK._asdict(), episodes=3, env_hook=str(hook), env_server=f'{host}:{port}'
+        ).instantiate()
+        main(policy=policy, evals=[ev], output_dir=tmp_path / 'run')
+
+    assert [mapping.HookFile.of(selection) for selection in env.selections] == [hook_file]
+    assert [mapping.HookFile.of(token) for token in env.tokens] == [hook_file]
+    assert LocalDataset(tmp_path / 'run')[0].static[molmo_keys.ENV_HOOK] == hook_file.record
+
+
+@pytest.mark.timeout(60.0)
+def test_an_eval_with_a_hook_launches_its_server_with_the_directory_of_the_hook_as_its_hook_root(monkeypatch, tmp_path):
+    hook = tmp_path / 'hooks' / 'site_hook.py'
+    hook.parent.mkdir()
+    hook.write_text('HOOK = None\n')
+    hook_roots: list[Path | None] = []
+    env = _MolmoObservationEnv(done_after=2)
+    policy = StubPolicy(command=JointPosition(env.observation[protocol.OBS_JOINT_POS]), target_grip=0.0)
+    with serve_env(env) as address, pos3.mirror():
+        monkeypatch.setattr(
+            molmo_cfg, 'serve_molmo_spaces', lambda hook_root: hook_roots.append(hook_root) or nullcontext(address)
+        )
+        ev = benchmarks.override(**env.BENCHMARK._asdict(), episodes=3, env_hook=str(hook)).instantiate()
+        main(policy=policy, evals=[ev], output_dir=tmp_path / 'run')
+
+    assert hook_roots == [hook.parent.resolve()]
+
+
+@pytest.mark.parametrize('env_server', ['localhost', 'localhost:port', ':8765'])
+def test_an_env_server_without_a_host_and_a_port_is_refused(env_server):
+    with pytest.raises(ValueError, match='--eval.env_server is host:port'):
+        benchmarks.override(env_server=env_server).instantiate()
+
+
+# An episode camera that the policy sees in place of the default camera of its image key.
+_EPISODE_CAMERA = 'exo_camera_2'
+
+
+@pytest.mark.timeout(60.0)
+def test_an_episode_camera_serves_that_camera_under_its_image_key_and_the_trial_records_it(monkeypatch, tmp_path):
+    env = _MolmoObservationEnv(done_after=2)
+    env.observation[_EPISODE_CAMERA] = np.full_like(env.observation[mapping.RIGHT_SHOULDER_CAMERA], 7)
+    policy = StubPolicy(command=JointPosition(env.observation[protocol.OBS_JOINT_POS]), target_grip=0.0)
+    episode_cameras = {keys.EXTERIOR_IMAGE_2: _EPISODE_CAMERA}
+    with serve_env(env) as address, pos3.mirror():
+        monkeypatch.setattr(molmo_cfg, 'serve_molmo_spaces', lambda hook_root: nullcontext(address))
+        ev = benchmarks.override(
+            **env.BENCHMARK._asdict(), episodes=3, with_right_shoulder=False, episode_cameras=episode_cameras
+        ).instantiate()
+        main(policy=policy, evals=[ev], output_dir=tmp_path)
+
+    last_obs = policy.observations[-1]
+    np.testing.assert_array_equal(last_obs[keys.EXTERIOR_IMAGE_2], env.observation[_EPISODE_CAMERA])
+    np.testing.assert_array_equal(last_obs[keys.EXTERIOR_IMAGE], env.observation[mapping.LEFT_SHOULDER_CAMERAS[-1]])
+    assert [token[mapping.WITH_RIGHT_SHOULDER] for token in env.tokens] == [False]
+    static = LocalDataset(tmp_path)[0].static
+    assert static[molmo_keys.EPISODE_CAMERAS] == episode_cameras
+    assert static[molmo_keys.EXTERIOR_SIDES] == [ShoulderSide.LEFT.value]
+    assert static[molmo_keys.ENV_HOOK] is None
+
+
+def test_an_episode_camera_in_place_of_the_first_exterior_records_no_exterior_sides(asked):
+    episode_cameras = {keys.EXTERIOR_IMAGE: _EPISODE_CAMERA}
+    ev = benchmarks.override(with_right_shoulder=False, episode_cameras=episode_cameras).instantiate()
+    for trial in ev.tasks():
+        assert molmo_keys.EXTERIOR_SIDES not in trial.meta
+        assert trial.meta[molmo_keys.EPISODE_CAMERAS] == episode_cameras
+
+
+def test_an_episode_camera_for_a_drawn_exterior_is_refused():
+    with pytest.raises(ValueError, match='set with_right_shoulder=False'):
+        benchmarks.override(episode_cameras={keys.EXTERIOR_IMAGE_2: _EPISODE_CAMERA}).instantiate()
+
+
+@pytest.mark.parametrize('camera', [mapping.RIGHT_SHOULDER_CAMERA, *mapping.LEFT_SHOULDER_CAMERAS])
+def test_an_episode_camera_that_is_a_shoulder_camera_is_refused(camera):
+    with pytest.raises(ValueError, match='shoulder camera'):
+        benchmarks.override(with_right_shoulder=False, episode_cameras={keys.EXTERIOR_IMAGE_2: camera}).instantiate()
+
+
+def test_an_episode_camera_for_a_key_other_than_the_wrist_and_the_exteriors_is_refused():
+    with pytest.raises(ValueError, match='not one of'):
+        benchmarks.override(episode_cameras={'image.top': _EPISODE_CAMERA}).instantiate()
+
+
+def test_the_listing_of_an_eval_with_a_hook_names_the_hook_file_with_the_digest_of_its_bytes(asked, tmp_path):
+    hook = tmp_path / 'hook.py'
+    hook.write_text('HOOK = None\n')
+
+    benchmarks.override(env_hook=str(hook)).instantiate().tasks()
+
+    (selection,) = asked
+    assert mapping.HookFile.of(selection) == mapping.HookFile.read(hook)

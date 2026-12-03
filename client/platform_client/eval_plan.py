@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from abc import abstractmethod
 from collections import Counter
 from pathlib import Path
-from typing import Annotated, Generic, Literal, Self
+from typing import Annotated, ClassVar, Generic, Literal, Self
 
 from platform_client.enums import CameraVantage, EndpointKind, Placement, RequestType, RigShape, StartPose, Wire
 from platform_client.ids import OrgSlug, TransactionKey
@@ -25,6 +26,7 @@ from pydantic import (
     SecretStr,
     SerializationInfo,
     SerializerFunctionWrapHandler,
+    field_serializer,
     model_serializer,
     model_validator,
 )
@@ -68,6 +70,10 @@ class Cascade(BaseModel):
 
     model_config = INPUT_MODEL_CONFIG
 
+    # A dump leaves out each of these while it holds None, so a plan that states none of them reads the same to a
+    # platform that does not declare them.
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = ('scene_seed',)
+
     # Episodes each endpoint of each task under this level takes.
     episodes_per_endpoint: int | None = Field(default=None, ge=1)
     cap_per_episode_sec: int | None = Field(default=None, ge=1)
@@ -77,7 +83,18 @@ class Cascade(BaseModel):
     # Per external camera the task defines, keyed by the mount name the task gives it.
     external_cameras: dict[str, Slugged[Placement]] = Field(default_factory=dict)
     clutter: Clutter | None = None
+    # Later plans of the organization with this seed replay the sides recorded for a task, and the table recorded for
+    # a task and the `clutter` block the plan states, or none; another block draws its own table (`README.md`).
+    scene_seed: str | None = Field(default=None, min_length=1)
     start_pose: Slugged[StartPose] | None = None
+
+    @model_serializer(mode='wrap')
+    def _without_unstated_optional_fields(self, handler: SerializerFunctionWrapHandler):
+        serialized: dict[str, object] = handler(self)
+        for name in self._OMITTED_WHEN_NONE:
+            if serialized.get(name) is None:
+                serialized.pop(name, None)
+        return serialized
 
 
 # Each address field holds what the table in the client README states, and no other value.
@@ -187,11 +204,18 @@ ADDRESS_OF_WIRE: dict[Wire, type[EndpointAddress]] = {
     Wire.grpc: HostPortAddress,
     Wire.grpc_tls: HostPortAddress,
     Wire.roboarena: RoboarenaAddress,
+    Wire.modal_websocket_tls: HostPortAddress,
 }
 
 
-# The serialisation context key under which a registry password dumps as plaintext.
-REVEAL_REGISTRY_PASSWORD = 'reveal_registry_password'
+# The serialisation context key under which the secrets of a request dump as plaintext: each registry password and
+# each endpoint token.
+REVEAL_SECRETS = 'reveal_secrets'
+
+
+def _dumped(secret: SecretStr, info: SerializationInfo) -> str:
+    """`secret` as a JSON dump writes it: plaintext under `REVEAL_SECRETS`, masked in every other dump."""
+    return secret.get_secret_value() if (info.context or {}).get(REVEAL_SECRETS) else str(secret)
 
 
 class RegistryCredential(BaseModel):
@@ -210,14 +234,13 @@ class RegistryCredential(BaseModel):
 
     @model_serializer(mode='plain', when_used='json')
     def _dump(self, info: SerializationInfo) -> dict[str, str]:
-        reveal = (info.context or {}).get(REVEAL_REGISTRY_PASSWORD)
-        return {'username': self.username, 'password': self.plaintext_password() if reveal else str(self.password)}
+        return {'username': self.username, 'password': _dumped(self.password, info)}
 
 
 class RegistryCredentialFile(BaseModel):
     """A registry credential as a plan file states it: the username, and the file the password is in.
 
-    A request carries no such model. `plan_with_passwords_read` turns a plan of it into the plan a
+    A request carries no such model. `plan_with_secrets_read` turns a plan of it into the plan a
     request carries.
     """
 
@@ -232,24 +255,32 @@ class RegistryCredentialFile(BaseModel):
         return SecretStr(password_from_file(self.password_file))
 
 
+def _secret_from_file(secret_file: Path, holds: Literal['password', 'token']) -> str:
+    """The text of the file a caller names, with its last line ending off.
+
+    A path that is mistyped, names a directory, or cannot be read raises `ValueError`.
+    """
+    # No message names the path: a caller who pastes the secret in its place would see it printed.
+    try:
+        path = secret_file.expanduser()
+    except RuntimeError as exc:  # `~name` for a user this machine does not have
+        raise ValueError(f'the {holds} file path names no home directory') from exc
+    try:
+        if not path.is_file():
+            raise ValueError(f'the {holds} file path names no file')
+        held = path.read_text()
+    except OSError as exc:
+        raise ValueError(f'the {holds} file cannot be read: {exc.strerror}') from exc
+    return held.removesuffix('\n').removesuffix('\r')
+
+
 def password_from_file(password_file: Path) -> str:
     """The registry password a caller states as a path, read from the file it names.
 
     The file's last line ending comes off. A path that is mistyped, names a directory, cannot be
     read, or holds only whitespace raises `ValueError`.
     """
-    # No message names the path: a caller who pastes the password in its place would see it printed.
-    try:
-        path = password_file.expanduser()
-    except RuntimeError as exc:  # `~name` for a user this machine does not have
-        raise ValueError('the password file path names no home directory') from exc
-    try:
-        if not path.is_file():
-            raise ValueError('the password file path names no file')
-        held = path.read_text()
-    except OSError as exc:
-        raise ValueError(f'the password file cannot be read: {exc.strerror}') from exc
-    password = held.removesuffix('\n').removesuffix('\r')
+    password = _secret_from_file(password_file, 'password')
     if not password.strip():
         raise ValueError('the password file holds no password')
     return password
@@ -260,17 +291,12 @@ def credential_from_file(username: str, password_file: Path) -> RegistryCredenti
     return RegistryCredential(username=username, password=SecretStr(password_from_file(password_file)))
 
 
-# The credential an image endpoint carries. A request carries a `RegistryCredential`, and so does a
-# plan with no parameter. A plan file carries a `RegistryCredentialFile`.
-Credential = TypeVar('Credential', RegistryCredential, RegistryCredentialFile, default=RegistryCredential)
+# An endpoint overrides its count, its episode window and its preset; every other property of `Cascade` is per task.
+_ENDPOINT_OVERRIDES = frozenset({'episodes_per_endpoint', 'cap_per_episode_sec', 'policy_preset'})
+_PER_TASK_ONLY = frozenset(Cascade.model_fields) - _ENDPOINT_OVERRIDES
 
 
-# An endpoint overrides one cascading property; every other property of `Cascade` is per task.
-_ENDPOINT_OVERRIDES = 'episodes_per_endpoint'
-_PER_TASK_ONLY = frozenset(Cascade.model_fields) - {_ENDPOINT_OVERRIDES}
-
-
-class Endpoint(Cascade, Generic[Credential]):
+class _EndpointBase(Cascade):
     """One policy to run, where it comes from, and the wire a session with it runs over.
 
     * `remote` — the caller provides the server, and `address` carries the fields its `wire` dials.
@@ -281,8 +307,19 @@ class Endpoint(Cascade, Generic[Credential]):
       `image_credential` opens the registry that serves it to no anonymous caller.
     * no locator at all — the entry sits on a task and names one of the plan's endpoints.
 
-    Every kind that names a locator names its wire.
+    Every kind that names a locator names its wire. A remote endpoint at a network address may state a
+    bearer token, which the platform presents to that endpoint alone, and the `policy_spec` its server serves.
+
+    `Endpoint` is the form a request carries, and `EndpointFile` the form a plan file states.
     """
+
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (
+        *Cascade._OMITTED_WHEN_NONE,
+        'max_concurrent_sessions',
+        'min_vram_gb',
+        'query',
+        'policy_spec',
+    )
 
     name: str = Field(min_length=1)
     kind: Slugged[EndpointKind] = EndpointKind.remote
@@ -293,16 +330,15 @@ class Endpoint(Cascade, Generic[Credential]):
     # A `PolicyImage`, so a reference the registry could never resolve is refused in the caller's own
     # process instead of spending a round trip to learn it.
     image: PolicyImage | None = None
-    image_credential: Credential | None = None
-    # The most sessions the platform holds open to a remote policy at once. None leaves the count to the platform.
+    # The most sessions the platform holds open to the policy at once. None leaves the count to the platform.
     max_concurrent_sessions: int | None = Field(default=None, ge=1)
-
-    @model_serializer(mode='wrap')
-    def _without_an_unstated_session_limit(self, handler: SerializerFunctionWrapHandler):
-        serialized: dict[str, object] = handler(self)
-        if self.max_concurrent_sessions is None:
-            serialized.pop('max_concurrent_sessions', None)
-        return serialized
+    # The least GPU memory an image needs, in GB of 10**9 bytes. The platform gives the run a GPU slice that
+    # holds it. None takes the published slice.
+    min_vram_gb: int | None = Field(default=None, ge=1)
+    # The params the platform puts on each session URL of the image, as `address.query` does for a remote endpoint.
+    query: SessionQuery | None = Field(default=None, min_length=1)
+    # The `spec` of the policy that the server at a remote endpoint's address serves, as a served endpoint names it.
+    policy_spec: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode='before')
     @classmethod
@@ -361,31 +397,77 @@ class Endpoint(Cascade, Generic[Credential]):
     def _a_credential_opens_the_image_this_entry_names(self) -> Self:
         """Refuse a credential on an entry that names no image. A bare label runs a plan endpoint,
         which carries its own credential."""
-        if self.image_credential is not None and self.image is None:
+        if self.states_an_image_credential and self.image is None:
             raise ValueError(
                 f'endpoint {self.name!r} states image_credential and names no image; a credential opens the '
                 'image the entry that states it names'
             )
         return self
 
-    @model_validator(mode='after')
-    def _a_session_limit_bounds_a_remote_address(self) -> Self:
-        if self.max_concurrent_sessions is None:
-            return self
+    def _refuse_off_a_remote_address(self, stated: str, served_reason: str) -> None:
+        """Refuse `stated` on an entry that is not a remote endpoint at an address."""
         if self.kind is not EndpointKind.remote:
             raise ValueError(
-                f'{slug_of(self.kind)} endpoint {self.name!r} states max_concurrent_sessions, which only a remote '
-                'endpoint carries: the platform serves this policy and opens its sessions'
+                f'{slug_of(self.kind)} endpoint {self.name!r} states {stated}, which only a remote endpoint '
+                f'carries: {served_reason}'
             )
         if self.address is None:
             raise ValueError(
-                f'endpoint {self.name!r} states max_concurrent_sessions and names no address: state it on the plan '
-                'endpoint this label names'
+                f'endpoint {self.name!r} states {stated} and names no address: state it on the plan endpoint this '
+                'label names'
+            )
+
+    @model_validator(mode='after')
+    def _a_session_limit_bounds_an_endpoint_that_names_its_policy(self) -> Self:
+        if self.max_concurrent_sessions is not None and not self.names_a_locator:
+            raise ValueError(
+                f'endpoint {self.name!r} states max_concurrent_sessions and names no address, spec or image: state '
+                'it on the plan endpoint this label names'
             )
         return self
 
     @model_validator(mode='after')
-    def _overrides_only_the_count(self) -> Self:
+    def _a_memory_need_sizes_an_image(self) -> Self:
+        if self.min_vram_gb is None:
+            return self
+        if not self.names_a_locator:
+            raise ValueError(
+                f'endpoint {self.name!r} states min_vram_gb and names no image: state it on the plan endpoint '
+                'this label names'
+            )
+        if self.kind is not EndpointKind.image:
+            raise ValueError(
+                f'{slug_of(self.kind)} endpoint {self.name!r} states min_vram_gb, which only an image endpoint '
+                'carries: the platform sizes the GPU of the image it runs'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _a_query_opens_the_sessions_of_an_image(self) -> Self:
+        if self.query is None:
+            return self
+        if not self.names_a_locator:
+            raise ValueError(
+                f'endpoint {self.name!r} states a query and names no image: state it on the plan endpoint '
+                'this label names'
+            )
+        if self.kind is not EndpointKind.image:
+            raise ValueError(
+                f'{slug_of(self.kind)} endpoint {self.name!r} states a query, which only an image endpoint carries: '
+                'a remote endpoint writes its session params in `address.query`'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _a_policy_spec_names_what_a_remote_address_serves(self) -> Self:
+        if self.policy_spec is not None:
+            self._refuse_off_a_remote_address(
+                'policy_spec', 'a served endpoint names its policy in `spec`, and an image endpoint in `image`'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _overrides_only_its_own_settings(self) -> Self:
         # A dump carries every field, and a plan read back from its own JSON therefore sets them
         # all, so what is refused is a per-task field carrying a value rather than one a dump names.
         fields = type(self).model_fields
@@ -397,7 +479,22 @@ class Endpoint(Cascade, Generic[Credential]):
         if stated:
             raise ValueError(
                 f'endpoint {self.name!r} states {", ".join(stated)}, which are per-task properties: '
-                f'an endpoint overrides only {_ENDPOINT_OVERRIDES}'
+                f'an endpoint overrides only {", ".join(sorted(_ENDPOINT_OVERRIDES))}'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _a_token_opens_a_remote_address(self) -> Self:
+        if not self.states_a_token:
+            return self
+        self._refuse_off_a_remote_address(
+            'a bearer token', "the platform serves this policy and gives it the run's own token"
+        )
+        # The session dial of these wires carries no header of the endpoint, so no bearer token reaches the server.
+        if self.wire is Wire.websocket_unix or self.wire is Wire.modal_websocket_tls:
+            raise ValueError(
+                f'endpoint {self.name!r} states a bearer token on the {slug_of(self.wire)} wire, whose session '
+                'carries no endpoint header'
             )
         return self
 
@@ -406,6 +503,100 @@ class Endpoint(Cascade, Generic[Credential]):
         """Whether this entry says where its policy comes from: the `address` a remote one dials, the
         `spec` a served one names, or the `image` the platform runs."""
         return self.address is not None or self.spec is not None or self.image is not None
+
+    @property
+    @abstractmethod
+    def states_an_image_credential(self) -> bool:
+        """Whether this entry states the credential that opens its image."""
+
+    @property
+    @abstractmethod
+    def states_a_token(self) -> bool:
+        """Whether this entry states a bearer token for its endpoint."""
+
+
+MAX_BEARER_TOKEN_LENGTH = 4096
+
+
+def _a_valid_token(token: str) -> str:
+    # No message quotes the token.
+    if not token:
+        raise ValueError('the bearer token is empty')
+    if len(token) > MAX_BEARER_TOKEN_LENGTH:
+        raise ValueError(f'the bearer token is longer than {MAX_BEARER_TOKEN_LENGTH} characters')
+    if not _VISIBLE_ASCII.fullmatch(token):
+        raise ValueError('the bearer token holds a space, a line ending or a character outside visible ASCII')
+    return token
+
+
+def _a_valid_secret_token(token: SecretStr) -> SecretStr:
+    _a_valid_token(token.get_secret_value())
+    return token
+
+
+# The token a request carries for the platform to present to one endpoint as `Authorization: Bearer <token>`.
+EndpointToken = Annotated[SecretStr, AfterValidator(_a_valid_secret_token)]
+
+
+class Endpoint(_EndpointBase):
+    """An endpoint as a request carries it: a token as its value."""
+
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (*_EndpointBase._OMITTED_WHEN_NONE, 'auth_token')
+
+    image_credential: RegistryCredential | None = None
+    auth_token: EndpointToken | None = None
+
+    @field_serializer('auth_token', when_used='json')
+    def _dump_token(self, token: SecretStr | None, info: SerializationInfo) -> str | None:
+        return None if token is None else _dumped(token, info)
+
+    @property
+    def states_an_image_credential(self) -> bool:
+        return self.image_credential is not None
+
+    @property
+    def states_a_token(self) -> bool:
+        return self.auth_token is not None
+
+
+def token_from_file(token_file: Path) -> str:
+    """The bearer token a caller states as a path, read from the file it names.
+
+    The file's last line ending comes off. A path that is mistyped, names a directory, or cannot be
+    read raises `ValueError`, and so does a token that is empty, longer than `MAX_BEARER_TOKEN_LENGTH`, or
+    not all visible ASCII.
+    """
+    return _a_valid_token(_secret_from_file(token_file, 'token'))
+
+
+class EndpointFile(_EndpointBase):
+    """An endpoint as a plan file states it: a token by the file it is in.
+
+    A request carries no such model. `plan_with_secrets_read` turns a plan of it into the plan a
+    request carries.
+    """
+
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (*_EndpointBase._OMITTED_WHEN_NONE, 'auth_token_file')
+
+    image_credential: RegistryCredentialFile | None = None
+    auth_token_file: Path | None = None
+
+    @property
+    def auth_token(self) -> SecretStr | None:
+        """The token the file holds, read on each access."""
+        return None if self.auth_token_file is None else SecretStr(token_from_file(self.auth_token_file))
+
+    @property
+    def states_an_image_credential(self) -> bool:
+        return self.image_credential is not None
+
+    @property
+    def states_a_token(self) -> bool:
+        return self.auth_token_file is not None
+
+
+# An `Endpoint` in a request and in a plan with no parameter, an `EndpointFile` in a plan file.
+EndpointForm = TypeVar('EndpointForm', Endpoint, EndpointFile, default=Endpoint)
 
 
 class NebiusCompetition(BaseModel):
@@ -459,7 +650,7 @@ class Sample(BaseModel):
         return self
 
 
-class TaskNode(Cascade, Generic[Credential]):
+class TaskNode(Cascade, Generic[EndpointForm]):
     """One task of a plan, by its catalogue id, and what this plan changes for it.
 
     `endpoints`, when given, replaces the plan's list for this task; an entry with no locator refers
@@ -468,7 +659,7 @@ class TaskNode(Cascade, Generic[Credential]):
     """
 
     task_id: TaskRef
-    endpoints: list[Endpoint[Credential]] | None = Field(default=None, min_length=1)
+    endpoints: list[EndpointForm] | None = Field(default=None, min_length=1)
 
     @model_validator(mode='before')
     @classmethod
@@ -481,25 +672,28 @@ class TaskNode(Cascade, Generic[Credential]):
         return self
 
 
-class EvalPlan(Cascade, Generic[Credential]):
+class EvalPlan(Cascade, Generic[EndpointForm]):
     """`submissions.create` — one eval to run: the tasks, the endpoints each task runs, and the
     count per endpoint.
 
     The plan states the count once. A task may override it for that task, and an endpoint for that
-    endpoint. It either states its own tasks or names an eval the platform offers, and the catalogue
-    expands that name into the same tasks. The plan carries no client field: the gateway reads the
-    client from the key's grant.
+    endpoint; an endpoint may also state its own episode window and preset. It either states its own
+    tasks or names an eval the platform offers, and the catalogue expands that name into the same
+    tasks. The plan carries no client field: a plan that states its own tasks runs for the organization
+    that `request_type` names.
     """
+
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (*Cascade._OMITTED_WHEN_NONE, 'sample')
 
     # The rules, the approvals and the board this plan runs under.
     request_type: PlanRequestType
     # The rig shape a plan that states its tasks runs on.
     rig_shape: Slugged[RigShape] = RigShape.franka
-    tasks: list[TaskNode[Credential]] = Field(default_factory=list)
+    tasks: list[TaskNode[EndpointForm]] = Field(default_factory=list)
     # The eval whose tasks this plan runs. The catalogue expands it, so a plan states `tasks` or
     # names an eval, and both arrive at the same set.
     eval: EvalRef | None = None
-    endpoints: list[Endpoint[Credential]] = Field(default_factory=list)
+    endpoints: list[EndpointForm] = Field(default_factory=list)
     # What a reader calls this run. It names nothing and identifies nothing.
     alias: str | None = None
     # A checksum. When stated, it must equal the sum over the leaves; when absent, the platform fills it in.
@@ -510,13 +704,6 @@ class EvalPlan(Cascade, Generic[Credential]):
     transaction_key: TransactionKey | None = Field(default=None, min_length=1)
     # The trials of the named eval this run takes. None runs every trial.
     sample: Sample | None = None
-
-    @model_serializer(mode='wrap')
-    def _without_an_unused_sample(self, handler: SerializerFunctionWrapHandler):
-        serialized: dict[str, object] = handler(self)
-        if self.sample is None:
-            serialized.pop('sample', None)
-        return serialized
 
     @property
     def names_an_eval(self) -> bool:
@@ -556,6 +743,18 @@ class EvalPlan(Cascade, Generic[Credential]):
     def _a_competition_run_names_an_eval(self) -> Self:
         if isinstance(self.request_type, NebiusCompetition) and not self.names_an_eval:
             raise ValueError('a nebius_competition plan names an eval and states no tasks')
+        return self
+
+    @model_validator(mode='after')
+    def _a_competition_run_opens_the_published_count_of_sessions(self) -> Self:
+        if not isinstance(self.request_type, NebiusCompetition):
+            return self
+        limited = sorted(entry.name for entry in self.endpoints if entry.max_concurrent_sessions is not None)
+        if limited:
+            raise ValueError(
+                f'a nebius_competition plan states max_concurrent_sessions on {", ".join(limited)}: the run opens '
+                'the published count of sessions'
+            )
         return self
 
     @model_validator(mode='after')
@@ -624,6 +823,12 @@ class EvalPlan(Cascade, Generic[Credential]):
                 raise ValueError(
                     f'task {task.task_id!r} takes {cap} s per episode, over the plan ceiling of {ceiling} s'
                 )
+        for entry in self.endpoints + [entry for task in self.tasks for entry in task.endpoints or []]:
+            cap = entry.cap_per_episode_sec
+            if cap is not None and cap > ceiling:
+                raise ValueError(
+                    f'endpoint {entry.name!r} takes {cap} s per episode, over the plan ceiling of {ceiling} s'
+                )
         return self
 
     @model_validator(mode='after')
@@ -636,11 +841,11 @@ class EvalPlan(Cascade, Generic[Credential]):
             )
         return self
 
-    def task_endpoints(self, task: TaskNode[Credential]) -> list[Endpoint[Credential]]:
+    def task_endpoints(self, task: TaskNode[EndpointForm]) -> list[EndpointForm]:
         """The endpoints `task` runs on: its own list, else the plan's."""
         return self.endpoints if task.endpoints is None else task.endpoints
 
-    def episodes_on(self, task: TaskNode[Credential], entry: Endpoint[Credential]) -> int:
+    def episodes_on(self, task: TaskNode[EndpointForm], entry: EndpointForm) -> int:
         """The episodes `entry` takes for `task`.
 
         The count comes from `entry`, then from its definition, then from `task`, then from the plan.
@@ -664,12 +869,13 @@ class EvalPlan(Cascade, Generic[Credential]):
         return sum(self.episodes_on(task, entry) for task in self.tasks for entry in self.task_endpoints(task))
 
 
-def plan_with_passwords_read(plan: EvalPlan[RegistryCredentialFile]) -> EvalPlan:
-    """The plan a request carries: `plan`, with the password of each credential read from its file.
+def plan_with_secrets_read(plan: EvalPlan[EndpointFile]) -> EvalPlan:
+    """The plan a request carries: `plan`, with the password of each credential and the token of each
+    endpoint read from its file.
 
-    A file that gives no password raises `ValidationError` at the place of its credential in the plan.
+    A file that gives no secret raises `ValidationError` at the place of its secret in the plan.
     """
-    return EvalPlan[RegistryCredential].model_validate(plan, from_attributes=True)
+    return EvalPlan[Endpoint].model_validate(plan, from_attributes=True)
 
 
 # The name the one endpoint of an image run carries. Such a run serves one policy, so nothing picks
@@ -686,6 +892,8 @@ def plan_of_image(
     credential: RegistryCredential | None = None,
     org: OrgSlug | None = None,
     sample: Sample | None = None,
+    query: SessionQuery | None = None,
+    min_vram_gb: int | None = None,
 ) -> EvalPlan:
     """The plan a policy image runs as: one image endpoint, and the eval naming the tasks.
 
@@ -693,7 +901,8 @@ def plan_of_image(
     The catalogue expands the eval name into tasks and the count each takes, so such a plan states
     neither. `credential` opens the registry when `image` is not public. The plan is a
     `nebius_competition` run, or a private run for `org` where one is given. `sample` runs a random
-    subset of the eval's trials.
+    subset of the eval's trials. `query` holds the params the platform puts on each session URL.
+    `min_vram_gb` is the least GPU memory the image needs, which sizes its GPU slice.
     """
     return EvalPlan(
         request_type=NebiusCompetition() if org is None else PrivateEval(org=org),
@@ -705,6 +914,8 @@ def plan_of_image(
                 wire=Wire.websocket,
                 image=image,
                 image_credential=credential,
+                query=query,
+                min_vram_gb=min_vram_gb,
             )
         ],
         alias=alias,

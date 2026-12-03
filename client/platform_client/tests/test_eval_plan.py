@@ -14,10 +14,12 @@ from platform_client.eval_plan import (
     _ENDPOINT_OVERRIDES,
     _PER_TASK_ONLY,
     ADDRESS_OF_WIRE,
-    REVEAL_REGISTRY_PASSWORD,
+    MAX_BEARER_TOKEN_LENGTH,
+    REVEAL_SECRETS,
     SESSION_ROUTE,
     Cascade,
     Endpoint,
+    EndpointFile,
     EvalPlan,
     Host,
     HostPortAddress,
@@ -25,7 +27,6 @@ from platform_client.eval_plan import (
     Port,
     PrivateEval,
     RegistryCredential,
-    RegistryCredentialFile,
     RoboarenaAddress,
     Sample,
     SessionPath,
@@ -36,7 +37,8 @@ from platform_client.eval_plan import (
     credential_from_file,
     password_from_file,
     plan_of_image,
-    plan_with_passwords_read,
+    plan_with_secrets_read,
+    token_from_file,
 )
 from platform_client.ids import OrgSlug
 from platform_client.policy_images import PolicyImage
@@ -125,9 +127,16 @@ def test_a_task_label_names_a_plan_endpoint():
         a_plan(tasks=[{'task_id': SPOONS, 'endpoints': ['phantom']}])
 
 
-def test_an_endpoint_overrides_only_its_count():
-    with pytest.raises(ValidationError, match='per-task properties'):
-        a_plan(endpoints=[{**BASELINE, 'cap_per_episode_sec': 60}])
+def test_an_endpoint_states_its_own_cap_and_preset():
+    plan = a_plan(endpoints=[{**BASELINE, 'cap_per_episode_sec': 480, 'policy_preset': 'long'}, CANDIDATE])
+    assert plan.endpoints[0].cap_per_episode_sec == 480 and plan.endpoints[0].policy_preset == 'long'
+    assert plan.endpoints[1].cap_per_episode_sec is None and plan.endpoints[1].policy_preset is None
+
+
+def test_a_task_entry_states_its_own_cap_and_preset():
+    plan = a_plan(tasks=[{'task_id': SPOONS, 'endpoints': [{'name': 'baseline', 'cap_per_episode_sec': 480}]}])
+    entries = plan.tasks[0].endpoints
+    assert entries is not None and entries[0].cap_per_episode_sec == 480
 
 
 def test_a_served_endpoint_names_its_spec_and_its_wire_and_no_address():
@@ -138,12 +147,16 @@ def test_a_served_endpoint_names_its_spec_and_its_wire_and_no_address():
         Endpoint.model_validate({**remote('pi05'), 'kind': 'served', 'provider': 'cohost', 'spec': 's'})
 
 
-def test_an_endpoint_states_only_a_locator_and_its_own_count():
+def test_an_endpoint_states_only_a_locator_and_its_own_settings():
     # The check names what an endpoint may state, so a field added to `Cascade` is refused here
     # rather than accepted in silence, and the refusal names every field it found.
     with pytest.raises(ValidationError, match='which are per-task properties'):
-        Endpoint.model_validate({**BASELINE, 'policy_preset': 'p'})
-    with pytest.raises(ValidationError, match='cap_per_episode_sec, tote_placement'):
+        Endpoint.model_validate({**BASELINE, 'scene_seed': 'scene-a'})
+    with pytest.raises(ValidationError, match='start_pose, tote_placement'):
+        Endpoint.model_validate({**BASELINE, 'tote_placement': 'left', 'start_pose': 'droid_reset'})
+    with pytest.raises(
+        ValidationError, match='overrides only cap_per_episode_sec, episodes_per_endpoint, policy_preset'
+    ):
         Endpoint.model_validate({**BASELINE, 'tote_placement': 'left', 'cap_per_episode_sec': 30})
     allowed = Endpoint.model_validate({**BASELINE, 'episodes_per_endpoint': 2})
     assert allowed.episodes_per_endpoint == 2
@@ -152,25 +165,29 @@ def test_an_endpoint_states_only_a_locator_and_its_own_count():
 def test_an_endpoint_reads_back_from_its_own_dump():
     # A dump names every field, so the check reads what each one carries: a plan the client sends
     # is one the platform validates from that JSON.
-    entry = Endpoint.model_validate({**BASELINE, 'episodes_per_endpoint': 2})
+    entry = Endpoint.model_validate({
+        **BASELINE,
+        'episodes_per_endpoint': 2,
+        'cap_per_episode_sec': 480,
+        'policy_preset': 'long',
+    })
     assert Endpoint.model_validate(entry.model_dump(mode='json')) == entry
 
 
 A_PER_TASK_VALUE = {
-    'cap_per_episode_sec': 60,
-    'policy_preset': 'other',
     'tote_placement': 'left',
     'camera_vantage': 'phail',
     'external_cameras': {'side': 'left'},
     'clutter': {'count_min': 1, 'count_max': 2},
+    'scene_seed': 'scene-a',
     'start_pose': 'droid_reset',
 }
 
 
 def test_an_endpoint_refuses_every_per_task_property():
-    """An endpoint refuses every property of `Cascade` but the count. The equality assert keeps
+    """An endpoint refuses every property of `Cascade` but the ones it overrides. The equality assert keeps
     `A_PER_TASK_VALUE` complete, so a field added to `Cascade` fails here until it has a value."""
-    assert _ENDPOINT_OVERRIDES in Cascade.model_fields
+    assert _ENDPOINT_OVERRIDES <= set(Cascade.model_fields)
     assert set(A_PER_TASK_VALUE) == _PER_TASK_ONLY
     # A field of `Endpoint` itself does not cascade, so it is never per task.
     assert not _PER_TASK_ONLY & (set(Endpoint.model_fields) - set(Cascade.model_fields))
@@ -179,8 +196,13 @@ def test_an_endpoint_refuses_every_per_task_property():
             Endpoint.model_validate({**BASELINE, name: value})
 
 
-def test_an_endpoint_states_the_one_property_it_overrides():
-    assert Endpoint.model_validate({**BASELINE, _ENDPOINT_OVERRIDES: 2}).episodes_per_endpoint == 2
+AN_ENDPOINT_SETTING = {'episodes_per_endpoint': 2, 'cap_per_episode_sec': 480, 'policy_preset': 'long'}
+
+
+def test_an_endpoint_states_each_property_it_overrides():
+    assert set(AN_ENDPOINT_SETTING) == _ENDPOINT_OVERRIDES
+    for name, value in AN_ENDPOINT_SETTING.items():
+        assert getattr(Endpoint.model_validate({**BASELINE, name: value}), name) == value
 
 
 def test_a_scene_is_flat_on_every_level():
@@ -212,6 +234,39 @@ def test_a_plan_and_a_task_each_state_a_start_pose():
         a_plan(start_pose='home')
 
 
+def test_a_plan_and_a_task_each_state_a_scene_seed():
+    plan = a_plan(scene_seed='scene-a', tasks=[SPOONS, {'task_id': MUG, 'scene_seed': 'scene-b'}])
+    assert (plan.scene_seed, plan.tasks[0].scene_seed, plan.tasks[1].scene_seed) == ('scene-a', None, 'scene-b')
+    sent = plan.model_dump(mode='json')
+    assert sent['scene_seed'] == 'scene-a' and sent['tasks'][1]['scene_seed'] == 'scene-b'
+    assert EvalPlan.model_validate(sent) == plan
+
+
+def test_an_empty_scene_seed_is_refused_at_every_level():
+    with pytest.raises(ValidationError, match='at least 1 character'):
+        a_plan(scene_seed='')
+    with pytest.raises(ValidationError, match='at least 1 character'):
+        a_plan(tasks=[{'task_id': SPOONS, 'scene_seed': ''}])
+
+
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_a_level_without_a_scene_seed_omits_it_from_its_dump(mode: str):
+    """A platform that does not declare the field refuses it as unknown, so a plan that states no seed
+    must send none."""
+    sent = a_plan().model_dump(mode=mode)
+    assert 'scene_seed' not in sent
+    assert 'scene_seed' not in sent['tasks'][0]
+    assert not any('scene_seed' in entry for entry in sent['endpoints'])
+    stated = a_plan(tasks=[{'task_id': SPOONS, 'scene_seed': 'scene-a'}]).model_dump(mode=mode)
+    assert stated['tasks'][0]['scene_seed'] == 'scene-a' and 'scene_seed' not in stated
+
+
+@pytest.mark.parametrize('model', [Cascade, TaskNode, Endpoint, EndpointFile, EvalPlan])
+def test_every_field_a_dump_omits_while_none_is_a_field_of_the_model(model: type[Cascade]):
+    """The serializer reads these names off the dump, so a renamed field would be sent as null."""
+    assert set(model._OMITTED_WHEN_NONE) <= set(model.model_fields)
+
+
 def test_a_scene_value_outside_the_closed_set_is_refused():
     with pytest.raises(ValidationError):
         a_plan(tote_placement='middle')
@@ -223,6 +278,22 @@ def test_every_cap_sits_under_the_ceiling():
     assert a_plan(max_cap_per_episode_sec=100, cap_per_episode_sec=100).cap_per_episode_sec == 100
 
 
+def test_the_ceiling_bounds_the_cap_of_a_plan_endpoint():
+    with pytest.raises(ValidationError, match="endpoint 'baseline' takes 120 s per episode, over the plan ceiling"):
+        a_plan(max_cap_per_episode_sec=100, endpoints=[{**BASELINE, 'cap_per_episode_sec': 120}, CANDIDATE])
+
+
+def test_the_ceiling_bounds_the_cap_of_a_task_entry():
+    entry = {'name': 'baseline', 'cap_per_episode_sec': 120}
+    with pytest.raises(ValidationError, match="endpoint 'baseline' takes 120 s per episode, over the plan ceiling"):
+        a_plan(max_cap_per_episode_sec=100, tasks=[{'task_id': SPOONS, 'endpoints': [entry]}])
+
+
+def test_an_endpoint_cap_at_the_ceiling_passes():
+    plan = a_plan(max_cap_per_episode_sec=100, endpoints=[{**BASELINE, 'cap_per_episode_sec': 100}, CANDIDATE])
+    assert plan.endpoints[0].cap_per_episode_sec == 100
+
+
 def test_a_plan_names_its_rig_shape_and_runs_on_a_franka_when_it_names_none():
     assert a_plan().rig_shape is RigShape.franka
     yam = a_plan(rig_shape='yam')
@@ -231,9 +302,17 @@ def test_a_plan_names_its_rig_shape_and_runs_on_a_franka_when_it_names_none():
     assert EvalPlan.model_validate(yam.model_dump(mode='json')) == yam
 
 
-def test_a_rig_shape_outside_the_closed_set_is_refused():
-    with pytest.raises(ValidationError):
-        a_plan(rig_shape='ur5')
+@pytest.mark.parametrize('shape', [shape for shape in RigShape if shape is not RigShape.INVALID])
+def test_a_plan_names_each_rig_shape_it_takes(shape: RigShape):
+    plan = a_plan(rig_shape=slug_of(shape))
+    assert plan.rig_shape is shape
+    assert EvalPlan.model_validate(plan.model_dump(mode='json')) == plan
+
+
+@pytest.mark.parametrize('shape', ['ur5', 'sim'])
+def test_a_rig_shape_outside_the_closed_set_is_refused_with_the_shapes_it_takes(shape: str):
+    with pytest.raises(ValidationError, match="rig_shape\n.*'franka', 'yam', 'molmospaces', 'robolab' or 'abc'"):
+        a_plan(rig_shape=shape)
 
 
 def test_a_plan_naming_an_eval_runs_on_the_embodiment_the_eval_pins():
@@ -279,6 +358,9 @@ def test_a_remote_endpoint_names_no_bring_up():
         Endpoint(name='baseline', wire=Wire.websocket, image=PolicyImage('org/policy:v1'))
 
 
+_IMAGE_ENTRY = {'name': 'policy', 'kind': 'image', 'image': 'org/p:v1', 'wire': 'websocket'}
+
+
 def test_a_remote_endpoint_states_the_most_sessions_the_platform_opens_to_it():
     entry = Endpoint.model_validate(remote('baseline', max_concurrent_sessions=1))
     assert entry.max_concurrent_sessions == 1
@@ -292,22 +374,29 @@ def test_a_session_limit_below_one_is_refused(limit: int):
         Endpoint.model_validate(remote('baseline', max_concurrent_sessions=limit))
 
 
-def test_a_served_or_an_image_endpoint_states_no_session_limit():
-    with pytest.raises(ValidationError, match='which only a remote endpoint carries'):
-        Endpoint(name='candidate', kind=EndpointKind.served, spec='pi05', wire=Wire.grpc, max_concurrent_sessions=1)
-    with pytest.raises(ValidationError, match='which only a remote endpoint carries'):
-        Endpoint.model_validate({
-            'name': 'policy',
-            'kind': 'image',
-            'image': 'org/p:v1',
-            'wire': 'websocket',
-            'max_concurrent_sessions': 1,
-        })
+def test_an_image_endpoint_states_the_most_sessions_the_platform_opens_to_it():
+    entry = Endpoint.model_validate({**_IMAGE_ENTRY, 'max_concurrent_sessions': 1})
+    assert entry.max_concurrent_sessions == 1
+    assert Endpoint.model_validate(entry.model_dump(mode='json')) == entry
+    assert Endpoint.model_validate(_IMAGE_ENTRY).max_concurrent_sessions is None
 
 
-def test_a_label_states_no_session_limit_of_its_own():
+_SERVED_ENTRY = {'name': 'candidate', 'kind': 'served', 'spec': 'pi05', 'wire': 'grpc'}
+
+
+def test_a_served_endpoint_states_the_most_sessions_the_platform_opens_to_it():
+    entry = Endpoint.model_validate({**_SERVED_ENTRY, 'max_concurrent_sessions': 1})
+    assert entry.max_concurrent_sessions == 1
+    assert Endpoint.model_validate(entry.model_dump(mode='json')) == entry
+    assert Endpoint.model_validate(_SERVED_ENTRY).max_concurrent_sessions is None
+
+
+@pytest.mark.parametrize(
+    'label', [{'name': 'baseline'}, {'name': 'baseline', 'kind': 'image'}, {'name': 'baseline', 'kind': 'served'}]
+)
+def test_a_label_states_no_session_limit_of_its_own(label: dict[str, str]):
     with pytest.raises(ValidationError, match='state it on the plan endpoint this label names'):
-        a_plan(tasks=[{'task_id': SPOONS, 'endpoints': [{'name': 'baseline', 'max_concurrent_sessions': 1}]}])
+        a_plan(tasks=[{'task_id': SPOONS, 'endpoints': [{**label, 'max_concurrent_sessions': 1}]}])
 
 
 def test_a_task_entry_that_names_its_address_states_a_session_limit():
@@ -320,6 +409,116 @@ def test_an_endpoint_without_a_session_limit_omits_it_from_its_dump(mode: str):
     assert 'max_concurrent_sessions' not in Endpoint.model_validate(BASELINE).model_dump(mode=mode)
     stated = Endpoint.model_validate(remote('baseline', max_concurrent_sessions=3)).model_dump(mode=mode)
     assert stated['max_concurrent_sessions'] == 3
+
+
+def test_an_image_endpoint_states_the_least_gpu_memory_it_needs():
+    entry = Endpoint.model_validate({**_IMAGE_ENTRY, 'min_vram_gb': 40})
+    assert entry.min_vram_gb == 40
+    assert Endpoint.model_validate(entry.model_dump(mode='json')) == entry
+    assert Endpoint.model_validate(_IMAGE_ENTRY).min_vram_gb is None
+
+
+@pytest.mark.parametrize('need', [0, -1])
+def test_a_memory_need_below_one_gb_is_refused(need: int):
+    with pytest.raises(ValidationError, match='greater than or equal to 1'):
+        Endpoint.model_validate({**_IMAGE_ENTRY, 'min_vram_gb': need})
+
+
+def test_a_remote_or_a_served_endpoint_states_no_memory_need():
+    with pytest.raises(ValidationError, match='which only an image endpoint carries'):
+        Endpoint.model_validate(remote('baseline', min_vram_gb=40))
+    with pytest.raises(ValidationError, match='which only an image endpoint carries'):
+        Endpoint(name='candidate', kind=EndpointKind.served, spec='pi05', wire=Wire.grpc, min_vram_gb=40)
+
+
+@pytest.mark.parametrize('label', [{'name': 'policy'}, {'name': 'policy', 'kind': 'image'}])
+def test_a_label_states_no_memory_need_of_its_own(label: dict[str, str]):
+    with pytest.raises(ValidationError, match='state it on the plan endpoint this label names'):
+        Endpoint.model_validate({**label, 'min_vram_gb': 40})
+
+
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_an_endpoint_without_a_memory_need_omits_it_from_its_dump(mode: str):
+    assert 'min_vram_gb' not in Endpoint.model_validate(_IMAGE_ENTRY).model_dump(mode=mode)
+    assert Endpoint.model_validate({**_IMAGE_ENTRY, 'min_vram_gb': 48}).model_dump(mode=mode)['min_vram_gb'] == 48
+
+
+def test_an_image_endpoint_states_the_session_params_of_its_image():
+    entry = Endpoint.model_validate({**_IMAGE_ENTRY, 'query': 'horizon_sec=0.5'})
+    assert entry.query == 'horizon_sec=0.5'
+    assert Endpoint.model_validate(entry.model_dump(mode='json')) == entry
+    assert Endpoint.model_validate(_IMAGE_ENTRY).query is None
+
+
+@pytest.mark.parametrize('query', ['', '?horizon_sec=0.5', 'horizon_sec=0.5#x', 'prompt=a b'])
+def test_an_image_query_holds_the_grammar_of_an_address_query(query: str):
+    with pytest.raises(ValidationError):
+        Endpoint.model_validate({**_IMAGE_ENTRY, 'query': query})
+
+
+def test_a_remote_or_a_served_endpoint_states_no_image_query():
+    with pytest.raises(ValidationError, match='only an image endpoint carries'):
+        Endpoint.model_validate(remote('baseline', query='horizon_sec=0.5'))
+    with pytest.raises(ValidationError, match='only an image endpoint carries'):
+        Endpoint.model_validate({**_SERVED_ENTRY, 'query': 'horizon_sec=0.5'})
+
+
+@pytest.mark.parametrize('label', [{'name': 'policy'}, {'name': 'policy', 'kind': 'image'}])
+def test_a_label_states_no_image_query_of_its_own(label: dict[str, str]):
+    with pytest.raises(ValidationError, match='state it on the plan endpoint this label names'):
+        Endpoint.model_validate({**label, 'query': 'horizon_sec=0.5'})
+
+
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_an_image_endpoint_without_a_query_omits_it_from_its_dump(mode: str):
+    assert 'query' not in Endpoint.model_validate(_IMAGE_ENTRY).model_dump(mode=mode)
+    stated = Endpoint.model_validate({**_IMAGE_ENTRY, 'query': 'horizon_sec=0.5'}).model_dump(mode=mode)
+    assert stated['query'] == 'horizon_sec=0.5'
+
+
+def test_a_private_plan_of_an_image_carries_its_memory_need():
+    plan = plan_of_image(PolicyImage('org/policy:v1'), EvalRef('molmo.x'), org=OrgSlug('acme'), min_vram_gb=48)
+    assert isinstance(plan.request_type, PrivateEval)
+    assert [entry.min_vram_gb for entry in plan.endpoints] == [48]
+    assert plan_of_image(PolicyImage('org/policy:v1'), EvalRef('molmo.x')).endpoints[0].min_vram_gb is None
+
+
+def test_a_competition_plan_of_an_image_carries_its_query():
+    plan = plan_of_image(PolicyImage('org/policy:v1'), EvalRef('molmo.x'), query='horizon_sec=0.5')
+    assert isinstance(plan.request_type, NebiusCompetition)
+    assert [entry.query for entry in plan.endpoints] == ['horizon_sec=0.5']
+    assert plan_of_image(PolicyImage('org/policy:v1'), EvalRef('molmo.x')).endpoints[0].query is None
+
+
+@pytest.mark.parametrize('model', [Endpoint, EndpointFile])
+def test_a_remote_endpoint_states_the_policy_its_server_serves(model: type[Endpoint] | type[EndpointFile]):
+    entry = model.model_validate(remote('baseline', policy_spec='pi05'))
+    assert entry.policy_spec == 'pi05'
+    assert model.model_validate(entry.model_dump(mode='json')) == entry
+    assert model.model_validate(BASELINE).policy_spec is None
+
+
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_a_remote_endpoint_without_a_policy_spec_omits_it_from_its_dump(mode: str):
+    assert 'policy_spec' not in Endpoint.model_validate(BASELINE).model_dump(mode=mode)
+    stated = Endpoint.model_validate(remote('baseline', policy_spec='pi05')).model_dump(mode=mode)
+    assert stated['policy_spec'] == 'pi05'
+
+
+@pytest.mark.parametrize('entry', [_SERVED_ENTRY, _IMAGE_ENTRY], ids=['served', 'image'])
+def test_a_served_or_an_image_endpoint_states_no_policy_spec(entry: dict):
+    with pytest.raises(ValidationError, match='only a remote endpoint carries'):
+        Endpoint.model_validate({**entry, 'policy_spec': 'pi05'})
+
+
+def test_a_label_states_no_policy_spec_of_its_own():
+    with pytest.raises(ValidationError, match='state it on the plan endpoint this label names'):
+        Endpoint.model_validate({'name': 'baseline', 'policy_spec': 'pi05'})
+
+
+def test_a_policy_spec_is_not_empty():
+    with pytest.raises(ValidationError):
+        Endpoint.model_validate(remote('baseline', policy_spec=''))
 
 
 def test_an_image_endpoint_names_the_image_and_its_wire_and_nothing_else():
@@ -786,16 +985,16 @@ def test_a_tilde_naming_no_user_is_refused():
 
 
 def test_a_request_refuses_a_credential_that_names_a_file(password_file: Path):
-    # The gateway validates the request model, so it never opens a path a caller sends.
+    # A request names no path: only a plan file reads one.
     with pytest.raises(ValidationError, match='password_file'):
         a_plan_with({'username': 'a-reader', 'password_file': str(password_file)})
 
 
-def a_plan_file_with(credential: dict, *, on_task: dict | None = None) -> EvalPlan[RegistryCredentialFile]:
+def a_plan_file_with(credential: dict, *, on_task: dict | None = None) -> EvalPlan[EndpointFile]:
     task = (
         SPOONS if on_task is None else {'task_id': SPOONS, 'endpoints': [an_image_endpoint(image_credential=on_task)]}
     )
-    return EvalPlan[RegistryCredentialFile].model_validate({
+    return EvalPlan[EndpointFile].model_validate({
         'request_type': PRIVATE,
         'tasks': [task],
         'endpoints': [an_image_endpoint(image_credential=credential)],
@@ -822,7 +1021,7 @@ def test_each_password_file_of_a_plan_is_read_into_its_credential(tmp_path: Path
         on_task={'username': 'a-reader', 'password_file': str(on_task)},
     )
 
-    plan = plan_with_passwords_read(stated)
+    plan = plan_with_secrets_read(stated)
 
     task_endpoints = plan.tasks[0].endpoints
     assert task_endpoints is not None
@@ -841,7 +1040,7 @@ def test_a_password_file_that_is_not_there_is_refused_at_its_credential(tmp_path
         on_task={'username': 'a-reader', 'password_file': str(tmp_path / 'never-written')},
     )
     with pytest.raises(ValidationError, match=r'tasks\.0\.endpoints\.0\.image_credential\.password') as caught:
-        plan_with_passwords_read(stated)
+        plan_with_secrets_read(stated)
     assert A_PASSWORD not in str(caught.value)
 
 
@@ -887,7 +1086,7 @@ def test_the_wire_shape_reads_back_as_the_same_credential(credential: dict):
     """The platform validates a request as an `EvalPlan`, so what the send path dumps must be a plan
     this model accepts."""
     plan = a_plan_with(credential)
-    sent = plan.model_dump(mode='json', context={REVEAL_REGISTRY_PASSWORD: True})
+    sent = plan.model_dump(mode='json', context={REVEAL_SECRETS: True})
 
     received = EvalPlan.model_validate(sent)
 
@@ -897,13 +1096,184 @@ def test_the_wire_shape_reads_back_as_the_same_credential(credential: dict):
 
 
 def test_only_the_send_path_serialises_the_password_as_itself(credential: dict):
-    """The `REVEAL_REGISTRY_PASSWORD` context dumps the password as plaintext; every other dump
+    """The `REVEAL_SECRETS` context dumps the password as plaintext; every other dump
     masks it."""
     plan = a_plan_with(credential)
-    sent = plan.model_dump(mode='json', context={REVEAL_REGISTRY_PASSWORD: True})
+    sent = plan.model_dump(mode='json', context={REVEAL_SECRETS: True})
     assert sent['endpoints'][0]['image_credential'] == {'username': 'a-reader', 'password': A_PASSWORD}
     assert A_PASSWORD not in json.dumps(plan.model_dump(mode='json'))
     assert A_PASSWORD not in plan.model_dump_json()
+
+
+# No assertion below may find this value, or the path of the file that holds it, in a rendering or a refusal.
+A_TOKEN = 'the-endpoint-token'
+
+
+@pytest.fixture
+def token_file(tmp_path: Path) -> Path:
+    """The file a plan names. It ends in a newline, as one written with `echo` does."""
+    path = tmp_path / 'endpoint-token'
+    path.write_text(f'{A_TOKEN}\n')
+    return path
+
+
+def a_plan_file_of(endpoints: list[dict]) -> EvalPlan[EndpointFile]:
+    return EvalPlan[EndpointFile].model_validate({
+        'request_type': PRIVATE,
+        'tasks': [SPOONS],
+        'endpoints': endpoints,
+        'episodes_per_endpoint': 2,
+    })
+
+
+def a_plan_carrying(token: str) -> EvalPlan:
+    return a_plan(endpoints=[remote('baseline', auth_token=token), CANDIDATE])
+
+
+def test_a_plan_file_s_token_file_is_read_into_the_request(token_file: Path):
+    plan = plan_with_secrets_read(a_plan_file_of([remote('baseline', auth_token_file=str(token_file))]))
+
+    token = plan.endpoints[0].auth_token
+    assert token is not None and token.get_secret_value() == A_TOKEN
+
+
+def test_only_the_endpoint_that_states_a_token_carries_one(token_file: Path):
+    stated = a_plan_file_of([remote('baseline', auth_token_file=str(token_file)), CANDIDATE])
+
+    plan = plan_with_secrets_read(stated)
+
+    first, second = plan.endpoints
+    assert first.auth_token is not None and first.auth_token.get_secret_value() == A_TOKEN
+    assert second.auth_token is None
+
+
+def test_a_token_dumps_as_itself_only_on_the_send_path():
+    plan = a_plan_carrying(A_TOKEN)
+
+    sent = plan.model_dump(mode='json', context={REVEAL_SECRETS: True})
+
+    assert sent['endpoints'][0]['auth_token'] == A_TOKEN
+    assert A_TOKEN not in json.dumps(plan.model_dump(mode='json'))
+    assert A_TOKEN not in plan.model_dump_json()
+    assert A_TOKEN not in str(plan.model_dump())
+    assert A_TOKEN not in repr(plan)
+    assert A_TOKEN not in str(plan)
+    received = EvalPlan.model_validate(sent).endpoints[0].auth_token
+    assert received is not None and received.get_secret_value() == A_TOKEN
+
+
+@pytest.mark.parametrize('context', [None, {REVEAL_SECRETS: True}])
+def test_a_plan_with_no_token_dumps_no_token_field(context: dict | None):
+    sent = a_plan().model_dump(mode='json', context=context)
+    assert not any('auth_token' in entry for entry in sent['endpoints'])
+    stated = a_plan_file_of([BASELINE]).model_dump(mode='json', context=context)
+    assert not any('auth_token_file' in entry for entry in stated['endpoints'])
+
+
+@pytest.mark.parametrize(
+    'entry',
+    [
+        {'name': 'pi05', 'kind': 'served', 'spec': 'pi05-droid', 'wire': 'grpc'},
+        an_image_endpoint(),
+        {'name': 'baseline'},
+        {'name': 'local', 'wire': 'websocket_unix', 'address': {'uds': '/run/policy.sock', 'path': SESSION}},
+        {
+            'name': 'modal',
+            'wire': 'modal_websocket_tls',
+            'address': {'host': 'h.example', 'port': 443, 'path': SESSION},
+        },
+    ],
+    ids=['served', 'image', 'bare label', 'websocket_unix', 'modal_websocket_tls'],
+)
+def test_a_token_is_refused_where_the_platform_cannot_present_it(token_file: Path, entry: dict):
+    with pytest.raises(ValidationError, match='bearer token') as caught:
+        EndpointFile.model_validate({**entry, 'auth_token_file': str(token_file)})
+    assert str(token_file) not in str(caught.value)
+    with pytest.raises(ValidationError, match='bearer token') as caught:
+        Endpoint.model_validate({**entry, 'auth_token': A_TOKEN})
+    assert A_TOKEN not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    'wire, address',
+    [
+        ('websocket', {'host': 'h.example', 'port': 8000, 'path': SESSION}),
+        ('grpc', {'host': 'h.example', 'port': 8001, 'path': SESSION}),
+        ('roboarena', {'host': 'h.example', 'port': 8000}),
+    ],
+)
+def test_a_token_is_taken_on_a_wire_with_no_tls(token_file: Path, wire: str, address: dict):
+    entry = {'name': 'baseline', 'wire': wire, 'address': address, 'auth_token_file': str(token_file)}
+    assert EndpointFile.model_validate(entry).states_a_token
+
+
+def test_a_plan_file_refuses_a_token_it_states():
+    with pytest.raises(ValidationError, match=r'endpoints\.0\.auth_token\n') as caught:
+        a_plan_file_of([remote('baseline', auth_token=A_TOKEN)])
+    assert A_TOKEN not in str(caught.value)
+
+
+def test_a_request_refuses_a_token_that_names_a_file(token_file: Path):
+    # A request names no path: only a plan file reads one.
+    with pytest.raises(ValidationError, match='auth_token_file'):
+        a_plan(endpoints=[remote('baseline', auth_token_file=str(token_file))])
+
+
+def a_token_file_holding(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / 'endpoint-token'
+    path.write_text(text)
+    return path
+
+
+@pytest.mark.parametrize(
+    ('held', 'refusal'),
+    [
+        ('', 'empty'),
+        ('a token\n', 'outside visible ASCII'),
+        ('a\ttoken', 'outside visible ASCII'),
+        ('a\ntoken\n', 'outside visible ASCII'),
+        ('t' * (MAX_BEARER_TOKEN_LENGTH + 1), f'longer than {MAX_BEARER_TOKEN_LENGTH}'),
+    ],
+    ids=['empty', 'space', 'tab', 'line feed', 'too long'],
+)
+def test_a_token_file_that_holds_no_valid_token_is_refused(tmp_path: Path, held: str, refusal: str):
+    path = a_token_file_holding(tmp_path, held)
+    with pytest.raises(ValueError, match=refusal) as caught:
+        token_from_file(path)
+    assert str(path) not in str(caught.value)
+    if held:
+        assert held.strip() not in str(caught.value)
+
+
+@pytest.mark.parametrize('token', ['', 'a token', 'a\ttoken', 'a\ntoken', 't' * (MAX_BEARER_TOKEN_LENGTH + 1)])
+def test_a_request_refuses_a_token_outside_the_valid_set(token: str):
+    with pytest.raises(ValidationError) as caught:
+        a_plan_carrying(token)
+    if token:
+        assert token not in str(caught.value)
+
+
+def test_a_token_file_that_is_not_there_is_refused(tmp_path: Path):
+    with pytest.raises(ValueError, match='names no file') as caught:
+        token_from_file(tmp_path / 'never-written')
+    assert str(tmp_path) not in str(caught.value)
+    with pytest.raises(ValueError, match='names no file'):
+        token_from_file(tmp_path)
+
+
+def test_the_longest_token_of_visible_ascii_is_read_whole(tmp_path: Path):
+    longest = ('!~' + 'a-Token.0' * MAX_BEARER_TOKEN_LENGTH)[:MAX_BEARER_TOKEN_LENGTH]
+    path = a_token_file_holding(tmp_path, f'{longest}\n')
+
+    assert token_from_file(path) == longest
+    assert a_plan_carrying(longest).endpoints[0].auth_token is not None
+
+
+def test_a_token_file_that_is_not_there_is_refused_at_its_endpoint(tmp_path: Path):
+    stated = a_plan_file_of([remote('baseline', auth_token_file=str(tmp_path / 'never-written'))])
+    with pytest.raises(ValidationError, match=r'endpoints\.0\.auth_token') as caught:
+        plan_with_secrets_read(stated)
+    assert str(tmp_path) not in str(caught.value)
 
 
 def test_a_plan_states_its_request_type():
@@ -920,6 +1290,29 @@ def test_a_competition_plan_names_an_eval_and_states_no_tasks():
         a_plan(request_type={'type': 'nebius_competition'})
     with pytest.raises(ValidationError, match='org'):
         a_plan(request_type={'type': 'nebius_competition', 'org': 'acme'})
+
+
+@pytest.mark.parametrize('entry', [_IMAGE_ENTRY, _SERVED_ENTRY])
+def test_a_competition_plan_states_no_session_limit(entry: dict[str, str]):
+    limited = {**entry, 'max_concurrent_sessions': 1}
+    with pytest.raises(
+        ValidationError, match=f'nebius_competition plan states max_concurrent_sessions on {entry["name"]}'
+    ):
+        EvalPlan.model_validate({
+            'request_type': {'type': 'nebius_competition'},
+            'eval': 'molmo.x',
+            'endpoints': [limited],
+        })
+
+
+@pytest.mark.parametrize('entry', [_IMAGE_ENTRY, _SERVED_ENTRY])
+def test_a_private_plan_of_a_named_eval_states_a_session_limit_on_its_endpoint(entry: dict[str, str]):
+    plan = EvalPlan.model_validate({
+        'request_type': PRIVATE,
+        'eval': 'molmo.x',
+        'endpoints': [{**entry, 'max_concurrent_sessions': 1}],
+    })
+    assert plan.endpoints[0].max_concurrent_sessions == 1
 
 
 def test_an_image_plan_is_a_competition_run_unless_it_names_an_org():

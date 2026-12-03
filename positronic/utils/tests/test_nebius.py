@@ -1,6 +1,7 @@
 import json
 import subprocess
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -24,9 +25,19 @@ def _cli(*responses):
     return run
 
 
-def test_auth_token_reads_the_payload_of_the_secret_named():
-    with patch('subprocess.run', side_effect=_cli(_SECRET, _PAYLOAD)) as run:
-        assert nebius.auth_token(secret='a-secret', parent_id='project-1') == 'a-token'
+def _stub_run(monkeypatch, **behaviour) -> Mock:
+    """The ``subprocess.run`` of ``nebius``, a ``Mock`` made with ``behaviour``."""
+    run = Mock(**behaviour)
+    stub = SimpleNamespace(
+        run=run, TimeoutExpired=subprocess.TimeoutExpired, CalledProcessError=subprocess.CalledProcessError
+    )
+    monkeypatch.setattr(nebius, 'subprocess', stub)
+    return run
+
+
+def test_auth_token_reads_the_payload_of_the_secret_named(monkeypatch):
+    run = _stub_run(monkeypatch, side_effect=_cli(_SECRET, _PAYLOAD))
+    assert nebius.auth_token(secret='a-secret', parent_id='project-1') == 'a-token'
     lookup, fetch = (call.args[0] for call in run.call_args_list)
     assert lookup[:4] == ['nebius', 'mysterybox', 'secret', 'get-by-name']
     assert lookup[lookup.index('--name') + 1] == 'a-secret'
@@ -35,25 +46,47 @@ def test_auth_token_reads_the_payload_of_the_secret_named():
     assert fetch[fetch.index('--secret-id') + 1] == 'mbsec-abc'
 
 
-def test_an_empty_payload_is_not_passed_off_as_a_token():
-    with patch('subprocess.run', side_effect=_cli(_SECRET, {'data': {'string_value': ''}})):
-        with pytest.raises(RuntimeError, match='no AUTH_TOKEN'):
-            nebius.auth_token()
+def test_an_empty_payload_is_not_passed_off_as_a_token(monkeypatch):
+    _stub_run(monkeypatch, side_effect=_cli(_SECRET, {'data': {'string_value': ''}}))
+    with pytest.raises(RuntimeError, match='no AUTH_TOKEN'):
+        nebius.auth_token()
 
 
-def test_a_missing_cli_names_the_alternative():
-    with patch('subprocess.run', side_effect=FileNotFoundError):
-        with pytest.raises(RuntimeError, match='authed_remote'):
-            nebius.auth_token()
+def test_a_missing_cli_names_the_alternative(monkeypatch):
+    _stub_run(monkeypatch, side_effect=FileNotFoundError)
+    with pytest.raises(RuntimeError, match='authed_remote'):
+        nebius.auth_token()
 
 
-def test_a_login_prompt_fails_instead_of_waiting_for_a_human():
-    with patch('subprocess.run', side_effect=subprocess.TimeoutExpired('nebius', 30.0)):
-        with pytest.raises(RuntimeError, match='login'):
-            nebius.auth_token()
+def test_a_login_prompt_fails_instead_of_waiting_for_a_human(monkeypatch):
+    _stub_run(monkeypatch, side_effect=subprocess.TimeoutExpired('nebius', 30.0))
+    with pytest.raises(RuntimeError, match='login'):
+        nebius.auth_token()
 
 
-def test_a_failing_call_surfaces_what_the_cli_said():
-    with patch('subprocess.run', side_effect=subprocess.CalledProcessError(1, 'nebius', stderr='denied')):
-        with pytest.raises(RuntimeError, match='denied'):
-            nebius.auth_token()
+def test_a_failing_call_surfaces_what_the_cli_said(monkeypatch):
+    _stub_run(monkeypatch, side_effect=subprocess.CalledProcessError(1, 'nebius', stderr='denied'))
+    with pytest.raises(RuntimeError, match='denied'):
+        nebius.auth_token()
+
+
+def test_a_missing_resource_raises_not_found(monkeypatch):
+    stderr = 'Error: rpc error: code = NotFound desc = not found'
+    _stub_run(monkeypatch, side_effect=subprocess.CalledProcessError(1, 'nebius', stderr=stderr))
+    with pytest.raises(nebius.NebiusNotFound):
+        nebius.call('ai', 'endpoint', 'get-by-name', '--name', 'x')
+
+
+def test_a_failure_other_than_not_found_is_not_read_as_absence(monkeypatch):
+    stderr = 'Error: rpc error: code = Unavailable desc = connection reset'
+    _stub_run(monkeypatch, side_effect=subprocess.CalledProcessError(1, 'nebius', stderr=stderr))
+    with pytest.raises(nebius.NebiusError) as error:
+        nebius.call('ai', 'endpoint', 'get-by-name', '--name', 'x')
+    assert not isinstance(error.value, nebius.NebiusNotFound)
+
+
+def test_output_that_is_not_json_raises_a_nebius_error(monkeypatch):
+    printed = subprocess.CompletedProcess(['nebius'], 0, stdout='A new version is available\n{}', stderr='')
+    _stub_run(monkeypatch, return_value=printed)
+    with pytest.raises(nebius.NebiusError, match='printed no JSON'):
+        nebius.call('ai', 'job', 'get', '--id', 'x')

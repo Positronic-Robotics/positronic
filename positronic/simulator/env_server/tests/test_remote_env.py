@@ -26,26 +26,30 @@ from positronic.cli.eval.run import main
 from positronic.dataset import Episode
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.drivers.roboarm import command as roboarm_command
-from positronic.eval import Task
+from positronic.drivers.roboarm.ik import ee_frames
+from positronic.drivers.roboarm.models import GRIPPER_SITE
+from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy
-from positronic.policy.processors import ChunkedSchedule
+from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
+from positronic.policy.sequential import Sequential
 from positronic.policy.tests.test_harness import StubPolicy
-from positronic.simulator.env_server import protocol
+from positronic.simulator.env_server import launcher, protocol
 from positronic.simulator.env_server.adapter import EnvAdapter, WireCommandAdapter, _in_env_control_frame, _wire_command
 from positronic.simulator.env_server.client import _CLOSE_ACK_TIMEOUT, EnvConnection
 from positronic.simulator.env_server.launcher import free_port, serve_subprocess
-from positronic.simulator.env_server.proxy import RemoteEnvControlSystem, remote_embodiment
+from positronic.simulator.env_server.proxy import EnvTask, RemoteEnvControlSystem, remote_embodiment
 from positronic.simulator.env_server.server import EnvProtocol
 from positronic.simulator.env_server.tests.conftest import serve_env
 from positronic.simulator.env_server.tests.mujoco_env import (
     CAMERAS,
     SCENE_NAME,
+    STACK_CUBES_INSTRUCTION,
     make_mujoco_env,
     remote_stack_cubes_eval,
 )
 from positronic.simulator.mujoco.sim import SCENE_XML, SIM_STATE, SIM_STATE_INTEGRATION
-from positronic.simulator.robolab.adapter import RobolabAdapter
+from positronic.simulator.robolab.adapter import RobolabDroidAdapter
 from positronic.tests.testing_coutils import drive_scheduler
 
 
@@ -97,18 +101,76 @@ def test_serve_subprocess_reports_a_server_that_dies_before_binding():
         pass
 
 
+# Binds its port once it reads a line on stdin, then listens until it is terminated.
+_LISTEN_SCRIPT = (
+    'import socket,sys,time\nsys.stdin.readline()\ns=socket.socket()\ns.bind(("localhost",int(sys.argv[1])))\n'
+    's.listen()\ntime.sleep(30)'
+)
+
+
+def _spawn_unbound(host, port):
+    return subprocess.Popen([sys.executable, '-c', _LISTEN_SCRIPT, str(port)], stdin=subprocess.PIPE, text=True)
+
+
+def _let_bind(proc: subprocess.Popen) -> None:
+    assert proc.stdin is not None
+    proc.stdin.write('\n')
+    proc.stdin.flush()
+
+
+def _listening_spawn(host, port):
+    proc = _spawn_unbound(host, port)
+    _let_bind(proc)
+    return proc
+
+
 @pytest.mark.timeout(30.0)
 def test_serve_subprocess_yields_once_the_port_accepts():
-    script = (
-        'import socket,sys,time\ns=socket.socket()\ns.bind(("localhost",int(sys.argv[1])))\ns.listen()\ntime.sleep(30)'
-    )
-
-    def spawn(host, port):
-        return subprocess.Popen([sys.executable, '-c', script, str(port)])
-
-    with serve_subprocess(spawn, 'localhost') as (host, port):
+    with serve_subprocess(_listening_spawn, 'localhost') as (host, port):
         with socket.create_connection((host, port), timeout=1.0):
             pass
+
+
+@pytest.mark.timeout(30.0)
+def test_serve_subprocess_never_gives_the_port_of_a_server_that_has_not_bound_yet(monkeypatch, tmp_path):
+    monkeypatch.setattr(launcher, '_PORT_LOCKS', tmp_path)
+    starting: list[tuple[int, subprocess.Popen]] = []
+    spawned, finished = threading.Event(), threading.Event()
+
+    def spawn_unbound(host, port):
+        proc = _spawn_unbound(host, port)
+        starting.append((port, proc))
+        spawned.set()
+        return proc
+
+    def first_launcher():
+        with serve_subprocess(spawn_unbound, 'localhost'):
+            finished.wait()
+
+    first = threading.Thread(target=first_launcher, daemon=True)
+    first.start()
+    assert spawned.wait(10.0)
+    first_port, first_server = starting[0]
+    try:
+        # The kernel gives the same free port again, as it can while the first server is still in its imports.
+        given = iter([first_port])
+        monkeypatch.setattr(launcher, 'free_port', lambda: next(given, None) or free_port())
+        with serve_subprocess(_listening_spawn, 'localhost') as (_, port):
+            assert port != first_port
+    finally:
+        finished.set()
+        _let_bind(first_server)
+        first.join(10.0)
+
+
+@pytest.mark.timeout(30.0)
+def test_serve_subprocess_gives_again_the_port_of_a_launcher_that_exited(monkeypatch, tmp_path):
+    monkeypatch.setattr(launcher, '_PORT_LOCKS', tmp_path)
+    port = free_port()
+    monkeypatch.setattr(launcher, 'free_port', lambda: port)
+    for _ in range(2):
+        with serve_subprocess(_listening_spawn, 'localhost') as (_, given):
+            assert given == port
 
 
 @pytest.mark.timeout(60.0)
@@ -147,8 +209,9 @@ def test_the_env_answers_its_own_task_list(env_server):
     """Unknown task specifications must reach the environment and return its errors."""
     host, port = env_server
     conn = EnvConnection(host, port)
-    assert conn.tasks({}) == [{'name': SCENE_NAME}]
-    assert conn.tasks({'task': SCENE_NAME}) == [{'name': SCENE_NAME}]
+    listed = [{'name': SCENE_NAME, protocol.TASK_INSTRUCTION: STACK_CUBES_INSTRUCTION}]
+    assert conn.tasks({}) == listed
+    assert conn.tasks({'task': SCENE_NAME}) == listed
     with pytest.raises(RuntimeError, match='nosuchscene'):
         conn.tasks({'task': 'nosuchscene'})
     conn.close()
@@ -366,14 +429,19 @@ class TestChannelMapAction:
         assert action['robot_command.right'][protocol.COMMAND_TYPE] == protocol.HOLD
         assert action['target_grip.right'] == 0.0
 
-    def test_a_delta_fires_once_on_its_own_channel_only(self):
+    def test_a_vector_on_a_non_robot_channel_passes_through(self):
+        adapter = _CommandOnlyAdapter()
+        action = adapter.action(_held(**{'hand_command.left': np.arange(16.0)}))
+        np.testing.assert_array_equal(action['hand_command.left'], np.arange(16.0))
+
+    def test_a_cartesian_delta_fires_once_on_its_own_channel_only(self):
         adapter = _CommandOnlyAdapter()
         commands = _held(**{
-            'robot_command.left': roboarm_command.JointDelta(np.ones(6)),
+            'robot_command.left': roboarm_command.CartesianDelta(geom.Transform3D(np.array([0.0, 0.0, 0.01]))),
             'robot_command.right': roboarm_command.JointPosition(np.zeros(6)),
         })
         action = adapter.action(commands)
-        assert action['robot_command.left'][protocol.COMMAND_TYPE] == protocol.JOINT_DELTA
+        assert action['robot_command.left'][protocol.COMMAND_TYPE] == protocol.CARTESIAN_DELTA
         assert action['robot_command.right'][protocol.COMMAND_TYPE] == protocol.JOINT_POS
         action = adapter.action(_held(**{'robot_command.left': None, 'robot_command.right': None}))
         assert action['robot_command.left'][protocol.COMMAND_TYPE] == protocol.HOLD
@@ -386,6 +454,10 @@ class TestSingleArm:
     def test_the_wire_names_mirror_the_positronic_keys(self):
         assert protocol.ROBOT_COMMAND == keys.ROBOT_COMMAND
         assert protocol.TARGET_GRIP == keys.TARGET_GRIP
+        assert protocol.arm_channel(protocol.ROBOT_COMMAND, 'left') == keys.arm_channel(keys.ROBOT_COMMAND, 'left')
+        assert protocol.ROBOT_STATE == keys.ROBOT_STATE
+        assert protocol.JOINTS_SUFFIX == keys.JOINTS_SUFFIX
+        assert protocol.MOUNTS == eval_keys.MOUNTS
 
     def test_it_returns_the_two_channels(self):
         action = protocol.single_arm(protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.HOLD}, 0.5))
@@ -409,6 +481,12 @@ class TestRemoteEmbodimentChannels:
     def _embodiment(self, arms):
         proxy = RemoteEnvControlSystem(_CommandOnlyAdapter(), nullcontext(('localhost', 0)))
         return remote_embodiment(proxy, {keys.EXTERIOR_IMAGE: 'cam'}, descriptor='remote.test', arms=arms)
+
+    def test_each_pose_signal_sits_at_the_gripper_site(self):
+        frames = ee_frames(self._embodiment(('left', 'right')).static_meta)
+
+        assert len(frames) == 4
+        assert {frame.site for frame in frames.values()} == {GRIPPER_SITE}
 
     def test_one_unnamed_arm_keeps_the_bare_names(self):
         embodiment = self._embodiment((None,))
@@ -453,45 +531,80 @@ class TestEnvControlFrame:
     """Commands must target the frame the environment measures, even when it differs from the default."""
 
     frame = geom.Transform3D(np.array([0.0, 0.0, 0.1]), geom.Rotation.from_euler([0.0, 0.0, np.pi / 2]))
+    measured = geom.Transform3D(np.array([0.5, 0.0, 0.4]), geom.Rotation.from_euler([np.pi, 0.1, 0.0]))
     rotmat = geom.Rotation.Representation.ROTATION_MATRIX
 
     def test_an_absolute_pose_arrives_in_the_env_frame(self):
         pose = geom.Transform3D(np.array([0.4, 0.1, 0.3]), geom.Rotation.from_euler([0.1, 0.2, 0.3]))
-        wired = _wire_command(_in_env_control_frame(roboarm_command.CartesianPosition(pose), self.frame))
+        wired = _wire_command(_in_env_control_frame(roboarm_command.CartesianPosition(pose), self.frame, None))
         np.testing.assert_allclose(wired[protocol.COMMAND_POSE], (pose * self.frame).as_vector(self.rotmat), atol=1e-12)
 
     def test_a_delta_already_in_the_env_frame_wires_bare(self):
         delta = geom.Transform3D(np.array([0.0, 0.0, 0.04]), geom.Rotation.identity)
         cmd = roboarm_command.CartesianDelta(delta, frame=self.frame)
-        wired = _wire_command(_in_env_control_frame(cmd, self.frame))
+        wired = _wire_command(_in_env_control_frame(cmd, self.frame, None))
         np.testing.assert_allclose(wired[protocol.COMMAND_DELTA], delta.as_vector(self.rotmat), atol=1e-12)
 
     def test_a_command_re_expressed_for_the_env_keeps_its_mode(self):
         mode = roboarm_command.Impedance(kq=(40.0,) * 7, kqd=(4.0,) * 7, kx=(750.0,) * 6, kxd=(37.0,) * 6)
         pose = geom.Transform3D(np.array([0.4, 0.1, 0.3]), geom.Rotation.identity)
-        moved = _in_env_control_frame(roboarm_command.CartesianPosition(pose, mode=mode), self.frame)
+        moved = _in_env_control_frame(roboarm_command.CartesianPosition(pose, mode=mode), self.frame, None)
         assert moved.mode == mode
-        delta = _in_env_control_frame(roboarm_command.CartesianDelta(pose, mode=mode), self.frame)
+        delta = _in_env_control_frame(roboarm_command.CartesianDelta(pose, mode=mode), self.frame, self.measured)
         assert delta.mode == mode
 
-    def test_a_delta_outside_the_env_frame_is_refused(self):
+    def test_a_delta_outside_the_env_frame_is_refused_on_the_wire(self):
         """A delta needs the measured pose in its own frame, which the wire does not supply."""
         delta = geom.Transform3D(np.array([0.0, 0.0, 0.04]), geom.Rotation.identity)
         with pytest.raises(ValueError, match='control frame'):
-            _wire_command(_in_env_control_frame(roboarm_command.CartesianDelta(delta), self.frame))
+            _wire_command(roboarm_command.CartesianDelta(delta, frame=self.frame))
+
+    def test_a_delta_at_default_arrives_as_the_target_it_composes_at_the_measured_pose(self):
+        delta = geom.Transform3D(np.array([0.01, -0.02, 0.03]), geom.Rotation.from_euler([0.0, 0.0, 0.2]))
+        cmd = roboarm_command.CartesianDelta(delta)
+        wired = _wire_command(_in_env_control_frame(cmd, self.frame, self.measured))
+        expected = cmd.apply(self.measured * self.frame.inv) * self.frame
+        assert wired[protocol.COMMAND_TYPE] == protocol.CARTESIAN
+        np.testing.assert_allclose(wired[protocol.COMMAND_POSE], expected.as_vector(self.rotmat), atol=1e-12)
+
+    def test_a_delta_at_default_before_any_measurement_is_refused(self):
+        delta = geom.Transform3D(np.array([0.0, 0.0, 0.04]), geom.Rotation.identity)
+        with pytest.raises(ValueError, match='measured pose'):
+            _in_env_control_frame(roboarm_command.CartesianDelta(delta), self.frame, None)
+
+    def test_a_one_arm_adapter_composes_a_delta_at_the_pose_its_observation_measured(self):
+        adapter = RobolabDroidAdapter(camera_dict={})
+        eef = geom.Transform3D(np.array([0.4, 0.1, 0.3]), geom.Rotation.from_euler([0.1, 0.2, 0.3]))
+        adapter.observations({
+            protocol.OBS_EEF_POS: eef.translation,
+            protocol.OBS_EEF_QUAT: eef.rotation.as_quat,
+            protocol.OBS_JOINT_POS: np.zeros(7),
+            protocol.OBS_JOINT_VEL: np.zeros(7),
+            protocol.OBS_GRIP: 0.0,
+        })
+        delta = geom.Transform3D(np.array([0.01, -0.02, 0.03]), geom.Rotation.from_euler([0.0, 0.0, 0.2]))
+        cmd = roboarm_command.CartesianDelta(delta)
+
+        wired = adapter.action({keys.ROBOT_COMMAND: pimm.Message(cmd)})[keys.ROBOT_COMMAND]
+
+        expected = cmd.apply(eef * adapter.env_control_frame.inv) * adapter.env_control_frame
+        assert wired[protocol.COMMAND_TYPE] == protocol.CARTESIAN
+        np.testing.assert_allclose(wired[protocol.COMMAND_POSE], expected.as_vector(self.rotmat), atol=1e-12)
 
     def test_robolab_reports_and_drives_the_same_frame(self):
-        adapter = RobolabAdapter(camera_dict={})
+        adapter = RobolabDroidAdapter(camera_dict={})
         eef = geom.Transform3D(np.array([0.4, 0.1, 0.3]), geom.Rotation.from_euler([0.1, 0.2, 0.3]))
         raw = {
-            'eef_pos': eef.translation,
-            'eef_quat': eef.rotation.as_quat,
-            'joint_pos': np.zeros(7),
-            'joint_vel': np.zeros(7),
-            'grip': 0.0,
+            protocol.OBS_EEF_POS: eef.translation,
+            protocol.OBS_EEF_QUAT: eef.rotation.as_quat,
+            protocol.OBS_JOINT_POS: np.zeros(7),
+            protocol.OBS_JOINT_VEL: np.zeros(7),
+            protocol.OBS_GRIP: 0.0,
         }
         reported = adapter.observations(raw)[keys.ROBOT_STATE].ee_pose
-        commanded = _in_env_control_frame(roboarm_command.CartesianPosition(reported), adapter.env_control_frame).pose
+        commanded = _in_env_control_frame(
+            roboarm_command.CartesianPosition(reported), adapter.env_control_frame, None
+        ).pose
         np.testing.assert_allclose(commanded.as_vector(self.rotmat), eef.as_vector(self.rotmat), atol=1e-6)
 
 
@@ -546,9 +659,9 @@ class _CountdownEnv(EnvProtocol):
         names = [selection] if isinstance(selection, str) else list(selection)
         if any(name != _COUNTDOWN for name in names):
             raise ValueError(f'_CountdownEnv serves {_COUNTDOWN!r}, not {names}')
-        return [{'name': name} for name in names]
+        return [{'name': name, protocol.TASK_INSTRUCTION: f'count down from {name}'} for name in names]
 
-    def reset(self, token):
+    def reset(self, token, slots=None):
         self._steps = 0
         meta = {'task': _COUNTDOWN}
         return {
@@ -600,7 +713,9 @@ def test_the_proxy_connects_on_a_tasks_call_before_any_reset():
         obs_rx = world.pair(proxy.observations['value'])
         world.start([proxy])
 
-        assert proxy.tasks({'task': _COUNTDOWN}) == [{eval_keys.TASK: _COUNTDOWN}]
+        assert proxy.tasks({'task': _COUNTDOWN}) == [
+            EnvTask(f'count down from {_COUNTDOWN}', {eval_keys.TASK: _COUNTDOWN})
+        ]
 
         proxy.reset({eval_keys.SEED: 0})
         np.testing.assert_array_equal(obs_rx.value, np.zeros(7))
@@ -654,18 +769,92 @@ def test_proxy_publishes_the_reset_frame_then_free_runs():
         assert obs_rx.read().data[0] >= 1
 
 
+class _RefusingAdapter(_CountdownAdapter):
+    def check_reset(self, params, frame):
+        raise ValueError(f'the env answered seed {params.get(eval_keys.SEED)} with another judge')
+
+
 @pytest.mark.timeout(60.0)
-def test_proxy_caches_reset_meta_as_live_instruction_source():
-    """Live instruction callbacks must retain reset metadata across steps that omit it."""
+def test_a_reset_answer_that_the_adapter_refuses_fails_the_reset_and_publishes_nothing():
     with serve_env(_CountdownEnv()) as (host, port), pimm.World(virtual_time=True) as world:
-        proxy = RemoteEnvControlSystem(_CountdownAdapter(), nullcontext((host, port)))
-        task = Task(instruction_source=lambda: proxy.meta['task'], timeout_sec=1.0)
+        proxy = RemoteEnvControlSystem(_RefusingAdapter(), nullcontext((host, port)))
+        obs_rx = world.pair(proxy.observations['value'])
+        world.start([proxy])
+
+        with pytest.raises(ValueError, match='another judge'):
+            proxy.reset({eval_keys.SEED: 0})
+        assert obs_rx.read() is None
+
+
+class _RefusingSeedOneAdapter(_CountdownAdapter):
+    def check_reset(self, params, frame):
+        if params.get(eval_keys.SEED) == 1:
+            raise ValueError('the env answered seed 1 with another judge')
+
+
+@pytest.mark.timeout(60.0)
+def test_a_refused_reset_during_a_live_trial_leaves_the_proxy_stepping_nothing():
+    env = _CountdownEnv()
+    with serve_env(env) as (host, port), pimm.World(virtual_time=True) as world:
+        proxy = RemoteEnvControlSystem(_RefusingSeedOneAdapter(), nullcontext((host, port)))
         scheduler = world.start([proxy])
 
         proxy.reset({eval_keys.SEED: 0})
-        assert task.instruction == 'countdown'
+        drive_scheduler(scheduler, steps=3)
+        assert env._steps >= 1
+
+        with pytest.raises(ValueError, match='another judge'):
+            proxy.reset({eval_keys.SEED: 1})
+        drive_scheduler(scheduler, steps=3)
+        assert env._steps == 0, 'the proxy stepped the scene of the refused reset'
+
+
+@pytest.mark.timeout(60.0)
+def test_an_env_that_keeps_the_listed_instruction_publishes_no_goal():
+    with serve_env(_CountdownEnv()) as (host, port), pimm.World(virtual_time=True) as world:
+        proxy = RemoteEnvControlSystem(_CountdownAdapter(), nullcontext((host, port)))
+        goal_rx = world.pair(proxy.instruction)
+        scheduler = world.start([proxy])
+
+        proxy.reset({eval_keys.SEED: 0})
         drive_scheduler(scheduler, steps=4)
-        assert task.instruction == 'countdown'
+        assert goal_rx.read() is None
+
+
+class _GoalPerStepEnv(_CountdownEnv):
+    """Draws the goal ``reset`` at the reset and moves it to ``step <n>`` at each step, as a task with several
+    targets in turn does."""
+
+    def __init__(self):
+        super().__init__()
+        self.goals: list[str] = []
+
+    def reset(self, token, slots=None):
+        frame = super().reset(token)
+        self.goals = ['reset']
+        frame[protocol.SLOTS][0][protocol.FRAME_GOAL] = self.goals[-1]
+        return frame
+
+    def step(self, actions):
+        frame = super().step(actions)
+        self.goals.append(f'step {self._steps}')
+        frame[protocol.SLOTS][0][protocol.FRAME_GOAL] = self.goals[-1]
+        return frame
+
+
+@pytest.mark.timeout(60.0)
+def test_each_goal_the_env_reports_reaches_the_goal_signal():
+    env = _GoalPerStepEnv()
+    with serve_env(env) as (host, port), pimm.World(virtual_time=True) as world:
+        proxy = RemoteEnvControlSystem(_CountdownAdapter(), nullcontext((host, port)))
+        goal_rx = world.pair(proxy.instruction)
+        scheduler = world.start([proxy])
+
+        proxy.reset({eval_keys.SEED: 0})
+        assert goal_rx.value == 'reset'
+        drive_scheduler(scheduler, steps=4)
+        assert len(env.goals) > 1
+        assert goal_rx.value == env.goals[-1]
 
 
 def test_the_canonical_contract_is_exactly_what_a_client_can_emit():
@@ -679,6 +868,43 @@ def test_the_canonical_contract_is_exactly_what_a_client_can_emit():
     ]
     tags = {_wire_command(command)[protocol.COMMAND_TYPE] for command in commands}
     assert tags == set(protocol.CANONICAL_COMMAND_TYPES)
+
+
+def test_every_sim_reports_an_arm_under_the_shared_wire_names():
+    names = (
+        protocol.OBS_JOINT_POS,
+        protocol.OBS_JOINT_VEL,
+        protocol.OBS_EEF_POS,
+        protocol.OBS_EEF_QUAT,
+        protocol.OBS_GRIP,
+    )
+    assert names == ('joint_pos', 'joint_vel', 'eef_pos', 'eef_quat', 'grip')
+
+
+def test_the_task_metrics_keep_every_numeric_entry_as_a_suffixed_signal():
+    signals = protocol.numeric_signals({
+        'reward': 0.5,
+        'success': False,
+        'num_bottles_in_bin': 1,
+        'bottle_in_bin_mask': [True, False, False],
+    })
+
+    assert signals['.reward'] == 0.5
+    assert signals['.success'] == np.False_
+    assert signals['.num_bottles_in_bin'] == 1
+    assert np.array_equal(signals['.bottle_in_bin_mask'], [True, False, False])
+
+
+def test_a_task_metric_with_rows_arrives_flat():
+    signals = protocol.numeric_signals({'bottle_center_offsets': [[0.0, 0.0, 0.1], [0.0, 0.0, 0.2]]})
+
+    assert np.array_equal(signals['.bottle_center_offsets'], [0.0, 0.0, 0.1, 0.0, 0.0, 0.2])
+
+
+def test_the_task_metrics_drop_names_and_empty_lists():
+    signals = protocol.numeric_signals({'bottles_in_bin': ['bottle_0'], 'bottle_names': [], 'reward': 1.0})
+
+    assert set(signals) == {'.reward'}
 
 
 @pytest.mark.timeout(60.0)
@@ -725,7 +951,11 @@ class _JointposChunks(Policy):
         self.chunks = 0
 
     def run(self, runtime):
-        return (yield from ChunkedSchedule(self.fps).run(runtime, self.infer))
+        return (
+            yield from Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(self.fps)).run(
+                runtime, self.infer
+            )
+        )
 
     def infer(self, obs):
         self.chunks += 1
@@ -748,7 +978,7 @@ def test_full_chunk_executes_between_replans(env_server, tmp_path):
     policy = raw
     with pos3.mirror():
         ev = remote_stack_cubes_eval(host, port, camera_dict=CAMERAS)
-        task = replace(next(iter(ev.tasks())), timeout_sec=20 * control_dt, charge_inference_time=False)
+        task = replace(next(iter(ev.tasks())), timeout_sec=20 * control_dt, inference_charge=InferenceCharge.NONE)
         trial = number_trials([(task, {eval_keys.SEED: 100})])[0]
         main(policy=policy, evals=[replace(ev, tasks=partial(iter, [trial]))], output_dir=str(tmp_path))
 
