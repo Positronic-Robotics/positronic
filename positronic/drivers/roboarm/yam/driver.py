@@ -334,10 +334,12 @@ class _Follow:
     target: geom.Transform3D | None = None  # the arm-base target of the last step
     missing_since: float | None = None  # when the followed pose started to miss its target
     out_of_reach: bool = False  # whether `YamKinematics.reach` last found the followed target out of reach
-    still: tuple[geom.Transform3D, float] | None = None  # the arm-base target the stream stays near, and since when
+    still_near: geom.Transform3D | None = None  # the arm-base target that the stream stays near
+    still_since: float = 0.0  # since when the stream stays near ``still_near``
     commanded_at: float = -np.inf  # when the stream last sent a command
-    # The last joint step that the follow took, and the move of the target in that tick: its shift and its turn
-    stepped: tuple[np.ndarray, np.ndarray] = field(default_factory=lambda: (np.zeros(6), np.zeros(6)))
+    stepped: np.ndarray = field(default_factory=lambda: np.zeros(6))  # the last joint step that the follow took
+    # The move of the target in the tick of ``stepped``: its shift and its turn
+    stepped_with: np.ndarray = field(default_factory=lambda: np.zeros(6))
     turn: _Turn | None = None
     # The search of the postures that runs, and the arm-base target it searches for: the followed target, or the goal of
     # the turn
@@ -566,21 +568,20 @@ class _Arm(DriverRun[command.CommandType]):
         # one. Such a step is not taken once the target has stayed within the noise of a sensor for ``_STILL_S``, or
         # where it turns the joints back against the last step taken while the target moves on the same way.
         now = self.clock.now()
-        still = follow.still
-        if still is None or not self._near(still[0], target, self._STILL_M, self._STILL_RAD):
-            follow.still = still = (target, now)
+        if follow.still_near is None or not self._near(follow.still_near, target, self._STILL_M, self._STILL_RAD):
+            follow.still_near, follow.still_since = target, now
         step = joints - sent
         last = follow.target or target
         moved = np.concatenate([target.translation - last.translation, (last.rotation.inv * target.rotation).as_rotvec])
-        undoes = float(step @ follow.stepped[0]) < 0.0 and float(moved @ follow.stepped[1]) > 0.0
+        undoes = float(step @ follow.stepped) < 0.0 and float(moved @ follow.stepped_with) > 0.0
         if (
             follow.out_of_reach
             and self._kin.progress_per_rad(target, sent, joints) < self._MIN_PROGRESS_M_PER_RAD
-            and (now - still[1] >= self._STILL_S or undoes)
+            and (now - follow.still_since >= self._STILL_S or undoes)
         ):
             joints = sent
         elif np.any(step != 0.0):
-            follow.stepped = (step, moved)
+            follow.stepped, follow.stepped_with = step, moved
         return self._checked_reach(follow, goal, target, sent, joints)
 
     def _checked_reach(

@@ -6,12 +6,11 @@ import subprocess
 import sys
 import time
 import types
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
-import mujoco as mj
 import numpy as np
 import pytest
 
@@ -38,7 +37,7 @@ from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning
-from positronic.drivers.roboarm.yam.kinematics import IK_POS_TOL, YamKinematics, into_range
+from positronic.drivers.roboarm.yam.kinematics import IK_POS_TOL, YamKinematics
 from positronic.drivers.utils import RecoveryOutcome
 from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
@@ -1226,18 +1225,26 @@ def test_a_stream_commands_the_arm_each_tick_while_a_slow_computer_searches_the_
     far = np.array([1.0, 0.0, 0.30])  # out of reach, so the arm searches its postures every `_MISS_DWELL_S`
     poses = _line(start.translation, far, start.rotation, 1.0) + [geom.Transform3D(far, start.rotation)] * 200
 
-    slow_s = []
+    spent = []
 
-    def slow(kinematics: Callable[[Any, Any], None]) -> Callable[[Any, Any], None]:
-        def call(model: Any, data: Any) -> None:
-            rig.clock.advance(2e-4)  # each kinematics call takes 0.2 ms of the clock of the rig
-            slow_s.append(2e-4)
-            kinematics(model, data)
+    def slow(steps: Callable[..., Generator[int, None, Any]]) -> Callable[..., Generator[int, None, Any]]:
+        """``steps``, with each unit of work it yields taking 0.7 ms of the clock of the rig."""
 
-        return call
+        def run(*args: Any, **kwargs: Any) -> Generator[int, None, Any]:
+            work = steps(*args, **kwargs)
+            while True:
+                try:
+                    units = next(work)
+                except StopIteration as done:
+                    return done.value
+                rig.clock.advance(7e-4 * units)
+                spent.append(units)
+                yield units
 
-    monkeypatch.setattr(mj, 'mj_kinematics', slow(mj.mj_kinematics))
-    monkeypatch.setattr(mj, 'mj_fwdPosition', slow(mj.mj_fwdPosition))
+        return run
+
+    monkeypatch.setattr(YamKinematics, 'reach_steps', slow(YamKinematics.reach_steps))
+    monkeypatch.setattr(YamKinematics, 'ik_steps', slow(YamKinematics.ik_steps))
     sent_at, send = [], rig.vendor.command_joint_pos
 
     def timed_send(joint_pos: np.ndarray) -> None:
@@ -1247,7 +1254,7 @@ def test_a_stream_commands_the_arm_each_tick_while_a_slow_computer_searches_the_
     monkeypatch.setattr(rig.vendor, 'command_joint_pos', timed_send)
     _stream_poses(rig, poses)
     assert 'is out of reach; the arm reaches toward it' in caplog.text, 'no search of the postures ended'
-    assert sum(slow_s) > 0.3, 'the computer was not slow: the search makes other calls'
+    assert 7e-4 * sum(spent) > 0.3, 'the computer was not slow'
     assert np.max(np.diff(sent_at)) < 1.5 / yam._CONTROL_HZ, 'a tick of the stream came late'
     rig.loop.close()
 
@@ -1525,22 +1532,25 @@ def test_ik_refuses_a_target_farther_past_full_stretch_than_the_tolerance():
     assert kinematics.ik(target, STRETCHED, kinematics.lower, kinematics.upper) is None
 
 
-def test_a_joint_just_below_its_range_is_clipped_to_its_lower_limit():
+def test_ik_clips_an_answer_just_below_the_range_of_a_joint_to_its_lower_limit():
     kinematics = YamKinematics()
     asked = RAISED.copy()
     asked[3] = kinematics.lower[3] - 0.002
     held = asked.copy()
     held[3] = kinematics.lower[3]
-    np.testing.assert_array_equal(into_range(asked, kinematics.lower, kinematics.upper), held)
+    # The solver starts at ``asked`` and stays there, so the answer is ``asked`` brought into the range
+    np.testing.assert_allclose(kinematics.ik(kinematics.fk(asked), asked, kinematics.lower, kinematics.upper), held)
 
 
-def test_a_joint_a_full_turn_below_its_range_turns_back_into_it():
+def test_ik_turns_an_answer_a_full_turn_below_the_range_of_a_joint_back_into_it():
     kinematics = YamKinematics()
     inside = RAISED.copy()
     inside[0] = 2.98  # a full turn below is past joint 1's lower limit, and the turn fits its range
     a_turn_below = inside.copy()
     a_turn_below[0] -= 2 * np.pi
-    np.testing.assert_allclose(into_range(a_turn_below, kinematics.lower, kinematics.upper), inside)
+    solution = kinematics.ik(kinematics.fk(inside), a_turn_below, kinematics.lower, kinematics.upper)
+    assert solution is not None
+    np.testing.assert_allclose(solution, inside)
 
 
 @pytest.mark.parametrize('positions', [[np.nan, 1.047, 1.047, 0.0, 0.0, 0.0], [0.5]])
