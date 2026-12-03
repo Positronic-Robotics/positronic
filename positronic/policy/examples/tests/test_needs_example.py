@@ -5,6 +5,7 @@ from pathlib import Path
 
 from positronic.policy import control
 from positronic.policy.base import Step
+from positronic.policy.dagger import BASE
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'needs.py'
 
@@ -30,5 +31,5 @@ def test_a_base_that_needs_a_manager_fails_alone_and_starts_in_dagger(capsys):
         'The run gives the observations: descriptor, grip, image.exterior, robot_state.ee_pose, task\n'
         'The run gives the helpers: none'
     )
-    assert step == Step({'joint': 0.0}, 10, {control.CONTROL_SOURCE: 'base'})
+    assert step == Step({'joint': 0.0}, 10, {control.CONTROL_SOURCE: BASE})
     assert capsys.readouterr().out == f'Alone:\n{alone}\nIn Dagger: {step}\n'
