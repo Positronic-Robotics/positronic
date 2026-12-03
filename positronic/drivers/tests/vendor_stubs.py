@@ -91,7 +91,7 @@ def _franka() -> list[types.ModuleType]:
 
 
 def _i2rt() -> list[types.ModuleType]:
-    """The names the YAM driver imports. A test hands the driver a chain of its own."""
+    """The names the YAM driver imports."""
 
     def get_yam_robot(*_args, **_kwargs):
         raise RuntimeError('no YAM chain here; a test replaces this factory')
@@ -109,13 +109,13 @@ def _i2rt() -> list[types.ModuleType]:
 
 
 def _rctlstd() -> list[types.ModuleType]:
-    """The module the CRON controller imports. A test replaces the handle ``controller.rctl`` with a fake."""
+    """The module the CRON controller imports."""
     rctlext = _module(f'{RCTLSTD}.rctlext')
     return [_module(RCTLSTD, rctlext=rctlext), rctlext]
 
 
 def _pymodbus() -> list[types.ModuleType]:
-    """The names the gripper drivers import. A test hands the driver a fake client of its own."""
+    """The names the gripper drivers import."""
     client = _module(f'{PYMODBUS}.client')
     modbus_exception = type('ModbusException', (Exception,), {})
     exceptions = _module(
