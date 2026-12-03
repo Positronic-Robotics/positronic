@@ -16,7 +16,8 @@ from positronic import geom, telemetry
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm import BoxSide, GuardReport, RobotStatus, command, franka
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.models import DROID_EE_FRAME
+from positronic.drivers.roboarm.guard import Guard, Side
+from positronic.drivers.roboarm.models import DROID_EE_FRAME, FLANGE_LINK, GRIPPER_SITE
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import MoveAbandoned, MoveStatus, RecoveryOutcome, RecoveryStep
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
@@ -3474,6 +3475,85 @@ def test_a_run_of_an_arm_with_no_box_sends_an_empty_arm_meta_and_the_model_with_
     [model] = [data for _, data in run.meta.emitted]
     assert roboarm_keys.WORKSPACE_BOUNDS not in model
     assert [data for _, data in run.arm_meta.emitted] == [{}]
+
+
+class _BuiltArm:
+    """A ``pf.Robot`` that keeps the arguments it was built with."""
+
+    def __init__(self, *args, **kwargs):
+        self.args = args
+        self.kwargs = kwargs
+
+
+def _built_arm(monkeypatch, **kwargs) -> _BuiltArm:
+    """The ``pf.Robot`` that a driver built with ``kwargs`` opens at its first connection."""
+    monkeypatch.setattr(franka.pf, 'Robot', _BuiltArm)
+    return franka.Robot('192.0.2.1', manage_desk=False, **kwargs)._robot
+
+
+def test_a_driver_with_no_guard_builds_the_arm_with_no_guard_arguments(monkeypatch):
+    built = _built_arm(monkeypatch)
+
+    assert built.args == ('192.0.2.1',)
+    assert built.kwargs == {'realtime_config': franka.pf.RealtimeConfig.Ignore, 'relative_dynamics_factor': 0.2}
+
+
+def test_a_guard_gives_the_arm_its_sides_allowances_and_base_pose(monkeypatch):
+    pytest.importorskip('shared_kinematics')
+    base_pose = geom.Transform3D(np.array([0.2, 0.0, 0.0]))
+    guard = Guard(
+        sides={'desk': Side('surface', (0.0, 0.0, 1.0), -0.015), 'back': Side('virtual', (1.0, 0.0, 0.0), 0.1)},
+        finger_bend_travel=0.004,
+        margin=0.01,
+        base_pose=base_pose,
+    )
+
+    built = _built_arm(monkeypatch, guard=guard)
+
+    bounds = built.kwargs['workspace_bounds']
+    sides = {s.name: (s.kind, list(s.n), s.d, s.pad_allowance, s.rigid_allowance) for s in bounds.sides}
+    assert sides == {
+        'desk': (franka.pf.SideKind.SURFACE, [0.0, 0.0, 1.0], -0.015, 0.004, -0.01),
+        'back': (franka.pf.SideKind.VIRTUAL, [1.0, 0.0, 0.0], 0.1, 0.0, -0.01),
+    }
+    np.testing.assert_array_equal(bounds.base_pose, base_pose.as_matrix)
+    np.testing.assert_array_equal(built.kwargs['arm_model'].base_pose, base_pose.as_matrix)
+    assert built.kwargs['clip_joint_targets_self_collision'] is True
+
+
+def test_a_guard_with_no_side_gives_the_arm_no_box(monkeypatch):
+    pytest.importorskip('shared_kinematics')
+
+    built = _built_arm(monkeypatch, guard=Guard(sides={}, clip_self_collision=False))
+
+    assert built.kwargs['workspace_bounds'] is None
+    assert built.kwargs['clip_joint_targets_self_collision'] is False
+    assert built.kwargs['arm_model'] is not None
+
+
+def _distance_to_segment(point: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    along = np.clip(np.dot(point - a, b - a) / np.dot(b - a, b - a), 0.0, 1.0)
+    return float(np.linalg.norm(point - (a + along * (b - a))))
+
+
+def test_the_pads_of_the_guard_model_meet_at_the_gripper_point(monkeypatch):
+    sk = pytest.importorskip('shared_kinematics')
+    model = _built_arm(monkeypatch, guard=Guard(sides={})).kwargs['arm_model']
+    flange_to_gripper = franka._flange_to_gripper().as_matrix
+
+    flange, frames = model.chain.find(FLANGE_LINK), model.chain.frames(PARK)
+    gripper = frames[model.chain.find(GRIPPER_SITE)]
+    np.testing.assert_allclose(np.linalg.inv(frames[flange]) @ gripper, flange_to_gripper, atol=1e-12)
+
+    pads = [body.capsule for body in model.bodies if body.role == sk.Role.PAD]
+    assert len(pads) == 2 and all(pad.link == flange for pad in pads)
+    point = flange_to_gripper[:3, 3]
+    for pad in pads:
+        assert _distance_to_segment(point, pad.a, pad.b) <= pad.radius
+    # The pads close along y of the gripper point, so each pad is the mirror image of the other across its x-z plane
+    to_gripper = np.linalg.inv(flange_to_gripper)
+    ends = [[(to_gripper @ np.append(end, 1.0))[:3] for end in (pad.a, pad.b)] for pad in pads]
+    np.testing.assert_allclose(np.array(ends[0]) * [1.0, -1.0, 1.0], np.array(ends[1]), atol=1e-3)
 
 
 def test_a_recover_call_after_another_login_releases_control_connects_with_no_reboot(desk, world, monkeypatch):
