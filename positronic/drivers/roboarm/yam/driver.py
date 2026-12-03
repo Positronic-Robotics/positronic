@@ -494,7 +494,10 @@ class _Arm(DriverRun[command.CommandType]):
             read = self.observations()[_JOINT_POS]
             sent = None if self._setpoint is None else self._setpoint.q
             if sent is not None:
-                joints = self._guard.step(sent, read, joints, 1 / _CONTROL_HZ)
+                # The park presses joints 2 and 3 past the range onto their stops; the guard checks the part inside it
+                inside = np.clip(joints, *self._joint_range)
+                step = self._guard.step(np.clip(sent, *self._joint_range), read, inside, 1 / _CONTROL_HZ)
+                joints = step + (joints - inside)
             if self._arm_to_arm is not None:
                 joints = self._arm_to_arm.admit(read if sent is None else sent, read, joints, goal)
         with _chain_call():

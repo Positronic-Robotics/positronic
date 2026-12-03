@@ -9,6 +9,7 @@ from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam, Source
 from positronic.drivers.roboarm.tests.test_yam_harness import CASES
+from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 from positronic.drivers.utils import MoveStatus
 
 pytest.importorskip('shared_kinematics')
@@ -55,3 +56,14 @@ def test_with_the_guard_no_random_case_sends_the_arm_past_a_side(seed, judge_mod
     verdict = harness.judge_trace(trace, judge_model)
     sent = [c for c in verdict.contacts if c.source is Source.SENT]
     assert not sent, sent[0]
+
+
+# A real YAM park rests 22-27 mrad short of the parking pose on joints 2-4, so it corrects past the stops
+PARK_GAP_RAD = 0.027
+
+
+def test_with_the_guard_a_park_that_rests_above_the_stops_presses_onto_them():
+    case = harness.Case(0, (), harness.Faults(sag_rad=PARK_GAP_RAD), duration_s=1.0)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert np.min(trace.sent[:, harness.SAG_JOINT]) < -PARK_GAP_RAD + PARK_SETTLE.tolerance_rad
+    np.testing.assert_allclose(trace.where[-1][:6], np.zeros(6), atol=PARK_SETTLE.tolerance_rad)
