@@ -1530,6 +1530,19 @@ def test_a_slow_target_out_of_reach_takes_the_arm_along_with_few_stops_and_no_bu
     assert np.sum(np.abs(steps[:, 2])) < np.radians(90), 'joint 3 went back and forth'
 
 
+def test_a_target_out_of_reach_led_aside_and_back_brings_the_arm_back_to_where_it_reached_it_first(rig):
+    rig.ready()
+    start = YamKinematics().fk(RAISED)
+    far = np.array([1.0, -0.15, 0.30])  # out of reach
+    reached = _stream_poses(
+        rig, _line(start.translation, far, start.rotation, 1.0) + [geom.Transform3D(far, start.rotation)] * 200
+    )
+    first = YamKinematics().fk(reached[-1]).translation
+    aside = [geom.Transform3D(far + np.array([0.0, 0.001 * k, 0.0]), start.rotation) for k in range(1, 301)]
+    back = _stream_poses(rig, aside + aside[::-1] + [geom.Transform3D(far, start.rotation)] * 200)
+    assert np.linalg.norm(YamKinematics().fk(back[-1]).translation - first) < 0.002, 'the arm rests off to one side'
+
+
 def test_a_stream_commands_the_arm_each_tick_while_a_slow_computer_searches_the_postures(monkeypatch, caplog):
     rig = Rig(park_after_idle_s=60.0)
     rig.ready()
