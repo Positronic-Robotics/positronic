@@ -51,7 +51,7 @@ dependencies = [
     # a released `positronic` resolves it from the index, so it is published first, and it is pinned
     # exactly for the same reason the client is (wire/README.md).
     "positronic-wire[websocket,grpc]==0.12.10",
-    "positronic-model-server[websocket,grpc]==0.3.16",
+    "positronic-model-server[websocket,grpc]==0.3.17",
     # The words an attended rollout records, which the rollouts viewer colours and counts.
     "positronic-eval-vocabulary==0.7.7",
     # The public evals that `positronic eval run` runs here, and the episode lists the MolmoSpaces sim server
@@ -80,6 +80,7 @@ competition-enter="positronic.cli.examples.nebius_competition.enter:main"
 
 [project.entry-points."positronic.policy.components"]
 dream_stream = "positronic.vendors.dream.stream:DreamStream"
+teleop_help_fields = "positronic.teleop.protocol:HelpFields"
 
 [project.optional-dependencies]
 openpi = [
@@ -101,6 +102,8 @@ hardware = [
 # libfranka that the machine must already carry. A station with no Franka installs `hardware` without it.
 franka = [
     "positronic-franka>=0.12.6; sys_platform == 'linux'",
+    # The arm model that a guard of the arm needs. Its wheels are for Linux only.
+    "shared-kinematics>=0.1.1; sys_platform == 'linux'",
 ]
 # The MuJoCo scene builder (`simulator/mujoco/scene_builder.py`). It is not in the core: on Linux, `robosuite`
 # needs `pynput`, which needs `evdev`, and `evdev` ships no wheel, so its build needs a C compiler.
@@ -135,6 +138,8 @@ lance = [
 ]
 yam = [
     "i2rt",  # i2rt YAM arm: joint-space position-PD + gravity-comp over CAN; not on PyPI, see [tool.uv.sources]
+    # The arm model that the YAM guard needs. Its wheels are for Linux only.
+    "shared-kinematics>=0.1.1; sys_platform == 'linux'",
 ]
 telemetry = [
     # Recording telemetry only: the OTel SDK + exporter that write the span sidecars, and the
@@ -178,6 +183,7 @@ dev = [
     "cryptography",  # the server's certificate tests read the certificate itself
     "positronic[telemetry]",  # the telemetry tests exercise the SDK and the samplers
     "positronic[scenes]",  # the type check reads the scene builder's imports
+    "shared-kinematics>=0.1.1; sys_platform == 'linux'",  # the Franka guard tests build the arm model
 ]
 
 [tool.uv.workspace]
@@ -225,13 +231,14 @@ positronic = false
 configuronic = false
 pos3 = false
 positronic-franka = false
+shared-kinematics = false
+# One week before the release of the pinned `dreamlabs-client`; no release of it is older than `exclude-newer`.
+dreamlabs-client = "2026-10-27T00:00:00Z"
 # MuJoCo 4.0.1 came out after `exclude-newer`. `mujoco` pins the other three packages exactly.
 mujoco = "2026-11-12T00:00:00Z"
 mujoco-core = "2026-11-12T00:00:00Z"
 mujoco-studio = "2026-11-12T00:00:00Z"
 mujoco-studio-wasm = "2026-11-12T00:00:00Z"
-# One week before the release of the pinned `dreamlabs-client`; no release of it is older than `exclude-newer`.
-dreamlabs-client = "2026-10-27T00:00:00Z"
 
 [tool.uv.sources]
 positronic-platform-client = { workspace = true }
@@ -393,6 +400,10 @@ include = [
     "positronic*",
     "pimm*",
 ]
+
+[tool.setuptools.exclude-package-data]
+# The test judge's model needs its meshes, which the wheel does not carry, so the wheel carries none of it.
+positronic = ["drivers/roboarm/tests/menagerie_i2rt_yam/*"]
 
 [tool.setuptools.package-data]
 # Include static assets and XML files needed at runtime

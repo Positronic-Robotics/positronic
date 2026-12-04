@@ -49,11 +49,13 @@ class HelpAnswer(StrEnum):
 
 
 class AnswerPress(_FieldValue):
-    """The last answer press of the manager. A new ``time`` is a new press."""
+    """The last answer press of the manager. A new ``time`` is a new press. ``n`` is the number of the request that it
+    answers."""
 
     FIELD = ANSWER
     answer: HelpAnswer
     time: int
+    n: int = Field(ge=1)
 
 
 class HelpOutcome(StrEnum):
@@ -63,8 +65,15 @@ class HelpOutcome(StrEnum):
     HANDED_BACK = 'handed_back'
 
 
+class WaitingHelp(_Value):
+    """The help request that waits, and its number in the episode."""
+
+    request: Help
+    n: int = Field(ge=1)
+
+
 class HelpResult(_Value):
-    """The end of a request. ``answer`` is set only for an answer. ``n`` counts the results of the episode."""
+    """The end of a request. ``answer`` is set only for an answer. ``n`` is the number of the request that it ends."""
 
     request: Help
     outcome: HelpOutcome
@@ -79,39 +88,44 @@ class HelpResult(_Value):
 
 
 class Requests:
-    """The one help request of the base that waits, and the last result.
+    """The one help request of a driver that waits, the last result, the last request of each driver, and the last
+    answer press of each helper.
 
-    A schedule can repeat or drop an element, so the base repeats a request on each element while it waits. A request
-    counts one time until an element of the base holds no request or a different one.
+    A schedule can repeat or drop an element, so a driver repeats a request on each element while it waits. A request
+    of a driver counts one time until an element of that driver holds no request or a different one.
     """
 
     def __init__(self) -> None:
-        self.waiting: Help | None = None
+        self.waiting: WaitingHelp | None = None
         self.result: HelpResult | None = None
-        self._press: AnswerPress | None = None
-        self._last_request: Help | None = None
+        self._presses: dict[str, AnswerPress] = {}
+        self._requests: dict[str, Help | None] = {}
 
-    def take_request(self, request: Help | None) -> Help | None:
-        """Return the request when it starts to wait. The same request on the last element is a repeat."""
-        repeat, self._last_request = request == self._last_request, request
+    def take_request(self, driver: str, request: Help | None) -> Help | None:
+        """Return the request of ``driver`` when it starts to wait, and keep it with the next number in ``waiting``. The
+        same request on the last element of ``driver`` is a repeat."""
+        repeat = request == self._requests.get(driver)
+        self._requests[driver] = request
         if request is None or repeat or self.waiting is not None:
             return None
-        self.waiting = request
+        self.waiting = WaitingHelp(request=request, n=1 if self.result is None else self.result.n + 1)
         return request
 
     def _end(self, outcome: HelpOutcome, answer: HelpAnswer | None) -> HelpResult | None:
         if self.waiting is None:
             return None
-        n = 1 if self.result is None else self.result.n + 1
-        self.result = HelpResult(request=self.waiting, outcome=outcome, answer=answer, n=n)
+        self.result = HelpResult(request=self.waiting.request, outcome=outcome, answer=answer, n=self.waiting.n)
         self.waiting = None
         return self.result
 
-    def take_answer(self, press: AnswerPress | None) -> HelpResult | None:
-        """End the request that waits at a new press. A new press while no request waits ends nothing."""
-        if press is None or press == self._press:
+    def take_answer(self, helper: str, press: AnswerPress | None) -> HelpResult | None:
+        """End the request that waits at a press of ``helper`` that is new for it and names the request. Any other new
+        press ends nothing and is used up."""
+        if press is None or press == self._presses.get(helper):
             return None
-        self._press = press
+        self._presses[helper] = press
+        if self.waiting is None or press.n != self.waiting.n:
+            return None
         return self._end(HelpOutcome.ANSWERED, press.answer)
 
     def hand_back(self) -> HelpResult | None:
