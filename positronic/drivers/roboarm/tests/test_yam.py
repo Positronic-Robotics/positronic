@@ -1413,12 +1413,12 @@ def test_a_blocking_move_that_interrupts_a_capped_stream_brakes_it_within_the_ca
         rest = streamed - 2 + int(np.argmax(np.all(speeds[streamed - 2 :] == 0.0, axis=1)))
         changes = np.abs(np.diff(speeds[streamed - 2 : rest + 1], axis=0))
         assert np.all(changes <= accel * np.diff(times)[streamed - 1 : rest + 1, None] * (1 + 1e-6)), 'no brake'
-        # The tool stops near the line it moved along when the move came: 14 mm off it here
+        # The tool stops within 25 mm of the line it moved along when the move came
         tool = np.array([YamKinematics().fk(q).translation for q in joints[streamed - 2 : rest + 2]])
         line = (tool[1] - tool[0]) / np.linalg.norm(tool[1] - tool[0])
         off = tool - tool[0]
         bend = float(np.max(np.linalg.norm(off - np.outer(off @ line, line), axis=1)))
-        assert bend < 0.025, f'the brake bent the tool path by {1000 * bend:.1f} mm'  # 43 mm for joints braked alone
+        assert bend < 0.025, f'the brake bent the tool path by {1000 * bend:.1f} mm'
     finally:
         rig.loop.close()
 
