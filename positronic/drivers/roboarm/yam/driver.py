@@ -38,7 +38,7 @@ from positronic.drivers.utils import (
 )
 from positronic.utils import check_finite_nonnegative, check_finite_positive
 
-from .. import RobotStatus, Setpoint, State, command
+from .. import MotorTemperatures, RobotStatus, Setpoint, State, command
 from .. import keys as roboarm_keys
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from . import chain_log
@@ -46,7 +46,7 @@ from .arm_to_arm import Claim
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from .grasp import Grasp, GraspTuning, capped_target
 from .guard import ArmToArmGuard, SharedSpace, YamGuard, yam_box
-from .heat import DEFAULT_HEAT_LIMITS, HeatGuard, HeatLimits
+from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import YamKinematics
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
 
@@ -87,16 +87,17 @@ class ChainStopped(ChainFault):
 
 
 class MotorsHot(ChainFault):
-    """A reading with a motor at a stop level of the ``HeatLimits``, or at the resume level when the chain opens."""
+    """A reading with a motor at a stop level of the ``HeatLimits``, or at the resume level at an open of the chain or
+    at a ready or a recover call."""
 
 
 def _chain_fault(exc: Exception) -> DeviceFault:
-    """The ``DeviceFault`` for ``exc``: E_STOP for a ``ChainStopped``, else ARM."""
+    """The ``DeviceFault`` for ``exc``: E_STOP for a ``ChainStopped``, OVERHEAT for a ``MotorsHot``, else ARM."""
     if isinstance(exc, ChainStopped):
         message = f'The YAM arm stopped: {exc}. Release the e-stop, then start the run again'
         return device_fault(exc, FaultKind.E_STOP, message)
     if isinstance(exc, MotorsHot):
-        return device_fault(exc, FaultKind.ARM, f'The YAM arm parks and powers off to cool: {exc}')
+        return device_fault(exc, FaultKind.OVERHEAT, f'The YAM arm parks and powers off to cool: {exc}')
     return device_fault(exc, FaultKind.ARM, f'The YAM arm is lost: {exc}' if isinstance(exc, ChainFault) else '')
 
 
@@ -291,11 +292,16 @@ def _connect(channel: str, sim: bool, compensation: Compensation):
 
 
 class YamState(State, pimm.shared_memory.NumpySMAdapter):
+    """The state of one YAM arm. The motor temperatures are NaN, and ``motor_temperatures`` None, from a chain that
+    reads none, such as i2rt's sim chain."""
+
     Q_OFFSET = 0
     DQ_OFFSET = Q_OFFSET + 6
     EE_POSE_OFFSET = DQ_OFFSET + 6
     STATUS_OFFSET = EE_POSE_OFFSET + 7
-    TOTAL = STATUS_OFFSET + 1
+    TEMP_MOS_OFFSET = STATUS_OFFSET + 1  # 6 joint motors, then the gripper motor
+    TEMP_ROTOR_OFFSET = TEMP_MOS_OFFSET + 7
+    TOTAL = TEMP_ROTOR_OFFSET + 7
 
     def __init__(self):
         super().__init__(shape=(YamState.TOTAL,), dtype=np.dtype(np.float32))
@@ -320,12 +326,28 @@ class YamState(State, pimm.shared_memory.NumpySMAdapter):
     def status(self) -> RobotStatus:
         return RobotStatus(int(self.array[YamState.STATUS_OFFSET]))
 
-    def encode(self, q: np.ndarray, dq: np.ndarray, ee_pose: geom.Transform3D, status: RobotStatus):
+    @property
+    def motor_temperatures(self) -> MotorTemperatures | None:
+        mos = self.array[YamState.TEMP_MOS_OFFSET : YamState.TEMP_MOS_OFFSET + 7].copy()
+        rotor = self.array[YamState.TEMP_ROTOR_OFFSET : YamState.TEMP_ROTOR_OFFSET + 7].copy()
+        return None if np.isnan(mos).any() else MotorTemperatures(mos=mos, rotor=rotor)
+
+    def encode(
+        self,
+        q: np.ndarray,
+        dq: np.ndarray,
+        ee_pose: geom.Transform3D,
+        status: RobotStatus,
+        temperatures: MotorTemperatures | None = None,
+    ):
         self.array[YamState.Q_OFFSET : YamState.Q_OFFSET + 6] = q
         self.array[YamState.DQ_OFFSET : YamState.DQ_OFFSET + 6] = dq
         self.array[YamState.EE_POSE_OFFSET : YamState.EE_POSE_OFFSET + 3] = ee_pose.translation
         self.array[YamState.EE_POSE_OFFSET + 3 : YamState.EE_POSE_OFFSET + 7] = ee_pose.rotation.as_quat
         self.array[YamState.STATUS_OFFSET] = status.value
+        mos, rotor = (np.nan, np.nan) if temperatures is None else (temperatures.mos, temperatures.rotor)
+        self.array[YamState.TEMP_MOS_OFFSET : YamState.TEMP_MOS_OFFSET + 7] = mos
+        self.array[YamState.TEMP_ROTOR_OFFSET : YamState.TEMP_ROTOR_OFFSET + 7] = rotor
 
 
 @runtime_checkable
@@ -430,7 +452,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._reported_force_cap_n: float | None = None  # the gripper force cap in the last arm meta
         self._guard = guard
         self._arm_to_arm = arm_to_arm
-        self._heat = HeatGuard(heat_limits)
+        self._heat_limits = heat_limits
 
     @functools.cached_property
     @_chain_call()
@@ -468,14 +490,11 @@ class _Arm(DriverRun[command.CommandType]):
         self.meta_out.emit(meta)
 
     def _guard_heat(self, obs: dict[str, np.ndarray]) -> None:
-        """Warn of each motor that reaches a warn level. Raise ``MotorsHot`` at a stop level, except in the shutdown:
-        its park lets the motors cool. A chain that reads no temperatures, such as i2rt's sim chain, has no guard."""
-        if _TEMP_MOS not in obs:
-            return
-        mos, rotor = obs[_TEMP_MOS], obs[_TEMP_ROTOR]
-        self._heat.warn(mos, rotor)
-        if not self._shutting_down and (reason := self._heat.stop_reason(mos, rotor)) is not None:
-            raise MotorsHot(reason)
+        """Raise ``MotorsHot`` at a stop level, except in the shutdown: its park lets the motors cool. A chain that
+        reads no temperatures, such as i2rt's sim chain, has no guard."""
+        if _TEMP_MOS in obs and not self._shutting_down:
+            if (reason := self._heat_limits.stop_reason(obs[_TEMP_MOS], obs[_TEMP_ROTOR])) is not None:
+                raise MotorsHot(reason)
 
     def observations(self) -> dict[str, np.ndarray]:
         with _chain_call():
@@ -490,7 +509,7 @@ class _Arm(DriverRun[command.CommandType]):
     def refuse_while_hot(self) -> None:
         """Raise ``MotorsHot`` where a motor reads at or above the resume level."""
         obs = self.observations()
-        if _TEMP_MOS in obs and (reason := self._heat.open_refusal(obs[_TEMP_MOS], obs[_TEMP_ROTOR])) is not None:
+        if _TEMP_MOS in obs and (reason := self._heat_limits.open_refusal(obs[_TEMP_MOS], obs[_TEMP_ROTOR])):
             raise MotorsHot(reason)
 
     def _loop_stopped(self) -> bool:
@@ -510,7 +529,8 @@ class _Arm(DriverRun[command.CommandType]):
         if status is None:
             status = RobotStatus.ERROR if self.moves.errored else RobotStatus.AVAILABLE
         q = obs[_JOINT_POS]
-        self.state.encode(q, obs[_JOINT_VEL], self._base_pose * self._kin.fk(q), status)
+        temperatures = MotorTemperatures(obs[_TEMP_MOS], obs[_TEMP_ROTOR]) if _TEMP_MOS in obs else None
+        self.state.encode(q, obs[_JOINT_VEL], self._base_pose * self._kin.fk(q), status, temperatures)
         # rules-allow: swallowed-error — in shutdown a failed report must not stop the park
         try:
             self.out.emit(self.state)
@@ -1049,8 +1069,9 @@ class Robot(pimm.ControlSystem):
             the YAM clearances.
         :param shared_space: How the arm shares its work space with one other arm, which ``claim`` and
             ``other_claim`` connect to. None runs no arm-to-arm guard. It needs ``shared_kinematics``, as a box does.
-        :param heat_limits: The motor temperatures at which the driver warns, parks the arm and powers it off, and opens
-            it again. A chain that reads no temperatures, such as i2rt's sim chain, runs no heat guard.
+        :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it
+            again. The state gives the temperatures of each motor. A chain that reads no temperatures, such as i2rt's
+            sim chain, runs no heat guard and gives none.
         :param connect: ``(channel, sim, compensation) -> i2rt Robot`` factory; the fake-mode smoke
             injects ``_FakeYam``.
         """
@@ -1336,18 +1357,23 @@ class Robot(pimm.ControlSystem):
     def _serve_start_calls(
         self, arm: _Arm, serving: _Serving, asked: list[pimm.calls.Call[None, None]], clock: pimm.Clock, *, move: bool
     ) -> Generator[pimm.Command, None, None]:
-        """Answer ``asked``. Where ``move`` says so, move the arm to the start pose first, and answer with its miss."""
+        """Answer ``asked``. Where ``move`` says so, move the arm to the start pose first, and answer with its miss.
+
+        While a motor reads at or above the resume level, raise ``MotorsHot`` as the open of the chain does, and answer
+        ``asked`` with its fault.
+        """
         missed = None
-        if move:
-            if serving.parking is not None:
-                serving.parking.close()
-                serving.parking = None
-            with contextlib.ExitStack() as answers:
-                for call in asked:
-                    answers.enter_context(self._answer_failed_setup(call))
+        with contextlib.ExitStack() as answers:
+            for call in asked:
+                answers.enter_context(self._answer_failed_setup(call))
+            arm.refuse_while_hot()
+            if move:
+                if serving.parking is not None:
+                    serving.parking.close()
+                    serving.parking = None
                 serving.q_target, serving.grip_target, serving.failed_move = yield from arm.go_to_start()
-            serving.idle_since = clock.now()
-            missed = serving.failed_move
+                serving.idle_since = clock.now()
+                missed = serving.failed_move
         self._answer_start_calls(asked, missed)
 
     def _take_request(

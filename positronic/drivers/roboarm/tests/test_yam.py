@@ -24,6 +24,7 @@ from pimm.time import EMITTED_WORLD
 from positronic import geom, keys, telemetry, wire
 from positronic.cfg.eval.real import yam as yam_eval
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
+from positronic.dataset.serializers import Serializers
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm import RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
@@ -1968,24 +1969,34 @@ _RESUMES = 'a ready call opens the arm once each motor reads below 60 C'
 _REACH = np.array([0.3, 1.0, 1.2, 0.0, 0.2, 0.0])
 
 
-def _heat_warnings(caplog) -> list[str]:
-    return [record.getMessage() for record in caplog.records if record.name == yam_heat.__name__]
+def _assert_cools(rig: Rig, reason: str) -> None:
+    """Assert that the state and the grip carry the heat fault with ``reason``."""
+    for emitter in (rig.states, rig.grips):
+        error = _last(emitter)
+        assert isinstance(error, DeviceFault) and error.kind is FaultKind.OVERHEAT
+        assert str(error) == f'The YAM arm parks and powers off to cool: {reason}; {_RESUMES}'
 
 
-def test_a_motor_at_a_warn_level_logs_one_warning_until_it_reads_below_the_resume_level(rig, caplog):
-    rig.raise_arm()
-    for rotor in (80.0, 85.0, 79.0, 61.0, 80.0, 59.0, 80.0):
-        rig.vendor.temp_rotor[2] = rotor
-        rig.tick(0.1)
-    rig.vendor.temp_mos[6] = 100.0
-    rig.tick(0.1)
+def test_the_state_gives_the_temperature_of_each_motor(rig):
+    rig.vendor.temp_mos[:] = np.arange(30.0, 37.0)
+    rig.vendor.temp_rotor[:] = np.arange(40.0, 47.0)
+    rig.ready()
 
-    assert _heat_warnings(caplog) == [
-        'The YAM joint3 motor reads rotor 80 C, at or above its warn level 80 C',
-        'The YAM joint3 motor reads rotor 80 C, at or above its warn level 80 C',
-        'The YAM gripper motor reads MOS 100 C, at or above its warn level 100 C',
-    ]
-    assert not any(isinstance(state, pimm.SignalError) for _, state in rig.states.emitted)
+    temperatures = _last(rig.states).motor_temperatures
+    np.testing.assert_array_equal(temperatures.mos, np.arange(30.0, 37.0))
+    np.testing.assert_array_equal(temperatures.rotor, np.arange(40.0, 47.0))
+    entries = Serializers.robot_state(_last(rig.states))
+    np.testing.assert_array_equal(entries[keys.MOTOR_TEMP_MOS_SUFFIX], np.arange(30.0, 37.0))
+    np.testing.assert_array_equal(entries[keys.MOTOR_TEMP_ROTOR_SUFFIX], np.arange(40.0, 47.0))
+
+
+def test_the_state_of_a_chain_that_reads_no_temperatures_gives_none():
+    rig = Rig(driver=yam.Robot(connect=lambda channel, sim, compensation: yam._FakeYam()))
+    rig.ready()
+
+    assert _last(rig.states).motor_temperatures is None
+    assert keys.MOTOR_TEMP_MOS_SUFFIX not in Serializers.robot_state(_last(rig.states))
+    rig.loop.close()
 
 
 def test_motors_just_below_their_stop_levels_keep_the_arm_taking_commands(rig):
@@ -2017,10 +2028,7 @@ def test_a_motor_at_its_stop_level_ends_the_commands_and_parks_and_powers_off_th
     np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
     assert rig.vendor.closed
     assert [interface.off for interface in opened] == [[1, 2, 3, 4, 5, 6, 7]]
-    for emitter in (rig.states, rig.grips):
-        error = _last(emitter)
-        assert isinstance(error, DeviceFault) and error.kind is FaultKind.ARM
-        assert str(error) == f'The YAM arm parks and powers off to cool: the joint3 motor reads {reading}; {_RESUMES}'
+    _assert_cools(rig, f'the joint3 motor reads {reading}')
     sent = len(rig.vendor.targets)
     rig.commands.push(command.JointPosition(_REACH))
     rig.tick(1)
@@ -2034,8 +2042,11 @@ def test_a_blocking_move_whose_motor_reaches_its_stop_level_is_answered_with_the
     rig.vendor.temp_rotor[0] = 95.0
     _until_answered(rig, answer)
 
-    with pytest.raises(DeviceFault, match='the joint1 motor reads rotor 95 C, at or above its stop level 90 C'):
+    with pytest.raises(
+        DeviceFault, match='the joint1 motor reads rotor 95 C, at or above its stop level 90 C'
+    ) as fault:
         answer.result()
+    assert fault.value.kind is FaultKind.OVERHEAT
     rig.tick(10)
     np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
 
@@ -2046,9 +2057,7 @@ def test_an_arm_does_not_open_while_a_motor_reads_the_resume_level_and_opens_onc
 
     assert rig.vendor.closed
     assert all(np.max(np.abs(target[:6] - PARK)) < 0.1 for target in rig.vendor.targets), 'the arm left its park'
-    refusal = f'the joint3 motor reads rotor 60 C, at or above the resume level 60 C; {_RESUMES}'
-    for emitter in (rig.states, rig.grips):
-        assert str(_last(emitter)) == f'The YAM arm parks and powers off to cool: {refusal}'
+    _assert_cools(rig, 'the joint3 motor reads rotor 60 C, at or above the resume level 60 C')
 
     still_hot = FakeYam()
     still_hot.temp_mos[0] = 75.0
@@ -2070,9 +2079,40 @@ def test_an_arm_does_not_open_while_a_motor_reads_the_resume_level_and_opens_onc
     np.testing.assert_allclose(cooled._pos[:6], RAISED, atol=0.005)
 
 
-@pytest.mark.parametrize('limits', [{'resume_c': 85.0}, {'rotor_warn_c': 95.0}, {'mos_stop_c': float('nan')}], ids=str)
+@pytest.mark.parametrize('call', ['ready', 'recover'])
+def test_a_ready_or_recover_call_on_an_open_arm_with_a_motor_at_the_resume_level_parks_and_powers_off_the_arm(
+    world, rig, call
+):
+    rig.raise_arm()
+    rig.vendor.temp_rotor[4] = 61.0
+    caller = _readier(world, rig) if call == 'ready' else _recoverer(world, rig)
+    answer = caller(None)
+    _until_answered(rig, answer)
+
+    with pytest.raises(
+        DeviceFault, match='the joint5 motor reads rotor 61 C, at or above the resume level 60 C'
+    ) as fault:
+        answer.result()
+    assert fault.value.kind is FaultKind.OVERHEAT
+    rig.tick(10)
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
+    assert rig.vendor.closed
+    _assert_cools(rig, 'the joint5 motor reads rotor 61 C, at or above the resume level 60 C')
+
+
+def test_a_ready_call_on_an_open_arm_whose_motors_read_below_the_resume_level_is_answered_at_once(world, rig):
+    rig.raise_arm()
+    rig.vendor.temp_rotor[:] = rig.vendor.temp_mos[:] = 59.0
+    answer = _readier(world, rig)(None)
+    rig.tick()
+
+    assert answer.result() is None
+    assert not rig.vendor.closed
+
+
+@pytest.mark.parametrize('limits', [{'resume_c': 95.0}, {'rotor_stop_c': 50.0}, {'mos_stop_c': float('nan')}], ids=str)
 def test_heat_limits_out_of_order_are_refused(limits):
-    with pytest.raises(ValueError, match='resume_c <= each warn level <= its stop level'):
+    with pytest.raises(ValueError, match='needs finite levels, with resume_c at or below each stop level'):
         yam_heat.HeatLimits(**limits)
 
 
@@ -3265,7 +3305,7 @@ def test_a_chain_logs_the_temperatures_of_its_motors_and_their_peaks_every_10_s(
     ],
     ids=lambda status: status.name,
 )
-def test_a_motor_reply_with_a_heat_or_load_fault_logs_the_fault_by_name_with_the_temperatures(reporter, caplog, status):
+def test_a_heat_or_load_fault_of_a_motor_logs_its_name_and_the_last_reading_before_it(reporter, caplog, status):
     loop = FakeChainLoop()
     chain_log.record_faults(loop)
     loop.replies[1].temperature_rotor = 99.0
@@ -3277,7 +3317,8 @@ def test_a_motor_reply_with_a_heat_or_load_fault_logs_the_fault_by_name_with_the
 
     fault, snapshot, _ = _chain_log_lines(caplog)
     named = f'{status:#x} {status.name}'
-    assert fault == f'CAN chain can_arm: motor 2 DM4310 replies {named}; newest tick: MOS 35 C, rotor 99 C'
+    before = 'last reading before the fault: MOS 35 C, rotor 99 C'
+    assert fault == f'CAN chain can_arm: motor 2 DM4310 replies {named}; {before}'
     assert snapshot.splitlines()[0].startswith('CAN chain can_arm, snapshot at the chain fault: ')
     assert (
         snapshot.splitlines()[2].split(' ms ago, ')[1].startswith(f'status {named}; newest tick: MOS 35 C, rotor 99 C')

@@ -33,7 +33,6 @@ _SPARSE_EVERY = 10
 _TX_RECHECK_S = 0.1  # the second read of the TX packet count follows the event by this
 _ERROR_FRAME_PERIOD_S = 1.0  # at most one error frame line per CAN interface in this time
 _DRAIN_S = 2.0  # longer than the latest time a call can wait for: the end of an error frame period
-_TEMPERATURE_LINE_S = 10.0  # one line of the motor temperatures of a chain in this time
 _NET_DEVICES = Path('/sys/class/net')  # the network devices of Linux, a SocketCAN channel among them
 _OPEN_LOG = '_logs_motor_status'  # marks the wrapper of `_motor_on`, so that a second install wraps nothing
 
@@ -470,13 +469,15 @@ def _log_temperatures(loop: _CanLoop, newest: list[float], peak_mos: list[float]
 
 
 def _log_motor_fault(loop: _CanLoop, motor: int, status: int, newest: list[float] | None) -> None:
+    """Log the fault ``status`` of ``motor`` with its temperatures at the tick ``newest``: i2rt raises at the reply with
+    the fault before it reads the temperatures of that reply."""
     motor_id, motor_type = loop.motor_list[motor]
     text = f'CAN chain {loop.channel}: motor {motor_id} {motor_type} replies {_status_text(status)}'
     if newest is None:
-        text += '; no tick before the reply'
+        text += '; no reading before the fault'
     else:
         values = _motor_values(newest, motor)
-        text += f'; newest tick: MOS {values["temp_mos"]:.0f} C, rotor {values["temp_rotor"]:.0f} C'
+        text += f'; last reading before the fault: MOS {values["temp_mos"]:.0f} C, rotor {values["temp_rotor"]:.0f} C'
     logger.error(text)
 
 
@@ -486,10 +487,11 @@ class _Snapshots:
     ``send`` and ``receive`` take the place of the ``_set_commands`` of the chain and the ``_receive_message`` of its
     interface. A snapshot logs the ticks of the last ``_RING_S`` that no snapshot logged before it. Each
     ``_TEMPERATURE_LINE_S`` from the first tick, one line gives the temperatures of each motor at the newest tick and
-    their peaks since the line before. Each motor reply with a heat or load fault gets a line of its own: i2rt raises at
-    that reply and returns no tick for it.
+    their peaks since the line before. Each motor reply with a heat or load fault gets a line of its own, with the
+    temperatures of the tick before it: i2rt raises at that reply and returns no tick for it.
     """
 
+    _TEMPERATURE_LINE_S = 10.0  # one line of the motor temperatures of a chain in this time
     _HEAT_AND_LOAD_FAULTS = frozenset({
         MotorStatus.MOS_OVER_TEMPERATURE,
         MotorStatus.ROTOR_OVER_TEMPERATURE,
@@ -547,13 +549,13 @@ class _Snapshots:
     def _take_temperature_line(self, row: list[float], now: float) -> None:
         """Submit the temperature line of the tick ``row`` where its time came, and start the peaks again."""
         if self._temperature_line_at is None:
-            self._temperature_line_at = now + _TEMPERATURE_LINE_S
+            self._temperature_line_at = now + self._TEMPERATURE_LINE_S
         if now < self._temperature_line_at:
             return
         peaks = self._peak_mos, self._peak_rotor
         motors = len(self._peak_mos)
         self._peak_mos, self._peak_rotor = [-math.inf] * motors, [-math.inf] * motors
-        self._temperature_line_at = now + _TEMPERATURE_LINE_S
+        self._temperature_line_at = now + self._TEMPERATURE_LINE_S
         self._reporter.submit(functools.partial(_log_temperatures, self._loop, row[:], *peaks), at=now)
 
     def send(self, commands: list[_Command]) -> list[_Reply]:

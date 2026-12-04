@@ -87,7 +87,7 @@ def test_an_arm_state_of_six_joints_records_as_a_yam_state():
     for state in (arm, yam):
         state.encode(np.arange(6), np.full(6, 0.5), pose, RobotStatus.AVAILABLE)
 
-    np.testing.assert_array_equal(arm.array, yam.array)
+    np.testing.assert_array_equal(arm.array, yam.array[: YamState.TEMP_MOS_OFFSET])
     for name, value in Serializers.robot_state(arm).items():
         np.testing.assert_array_equal(value, Serializers.robot_state(yam)[name])
 
