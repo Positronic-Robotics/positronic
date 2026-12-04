@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -30,7 +31,6 @@ from positronic.simulator.robot_spec import arm_channels, load
 from positronic.simulator.robot_spec.spec import DATA_SUFFIX, SpecError
 
 _ENV_SERVER_DIR = Path(__file__).parents[1]
-_ROOT = Path(__file__).resolve().parents[4]
 
 # The websockets that RoboLab's Isaac Lab venv resolves to.
 _OLDEST_WEBSOCKETS = '12.0'
@@ -150,7 +150,23 @@ def test_a_server_on_the_oldest_websockets_frees_the_slot_of_a_client_that_drops
 # Whether the interpreter of the server can import positronic.
 _FINDS_POSITRONIC = "import importlib.util; print(importlib.util.find_spec('positronic') is not None)"
 
+# Opens a GL context with the backend that the server takes.
+_OPENS_GL = 'import mujoco; mujoco.GLContext(8, 8).free()'
 
+
+def _server_gl_opens() -> bool:
+    probe = subprocess.run([sys.executable, '-c', _OPENS_GL], env=mujoco_server_env([]), capture_output=True)
+    return probe.returncode == 0
+
+
+# CI installs EGL on Linux, so there a server that cannot render fails its test. CGL needs an accelerated pixel format,
+# which a Mac with no GPU, such as a GitHub macOS runner, does not give.
+_RENDERS = pytest.mark.skipif(
+    sys.platform == 'darwin' and not _server_gl_opens(), reason='the GL backend of the server opens no context here'
+)
+
+
+@_RENDERS
 def test_the_mujoco_env_server_runs_a_spec_in_an_interpreter_without_positronic(uv, tmp_path):
     with serve_mujoco(FAKE) as (host, port):
         conn = EnvConnection(host, port)
@@ -179,6 +195,10 @@ def test_the_mujoco_env_server_runs_a_spec_in_an_interpreter_without_positronic(
     assert isolated.stdout.strip() == 'False'
 
 
+_ROOT = Path(__file__).resolve().parents[4]
+
+
+@_RENDERS
 @pytest.mark.parametrize('path', sorted((_ROOT / 'specs').glob(f'*/*{DATA_SUFFIX}')), ids=lambda path: path.parent.name)
 def test_the_mujoco_env_server_serves_each_spec_file_of_the_repository(uv, path):
     spec = load(path)

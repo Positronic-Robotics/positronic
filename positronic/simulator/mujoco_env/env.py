@@ -63,18 +63,6 @@ class _Camera:
     renderer: mujoco.Renderer
 
 
-def _moving_gripper_bodies(model: mujoco.MjModel, site_body: int) -> set[int]:
-    """The bodies below ``site_body`` with a joint on the body or on a body between it and ``site_body``."""
-    below, moving = {site_body}, set()
-    for body in range(site_body + 1, model.nbody):  # a body comes after its parent
-        parent = int(model.body_parentid[body])
-        if parent in below:
-            below.add(body)
-            if model.body_jntnum[body] or parent in moving:
-                moving.add(body)
-    return moving
-
-
 @dataclass(frozen=True)
 class _Grip:
     actuator: int
@@ -125,6 +113,18 @@ class _Arm:
 class _Scene:
     """The robot of a spec built on the scene of one task, compiled, with a renderer for each camera."""
 
+    @staticmethod
+    def _moving_gripper_bodies(model: mujoco.MjModel, site_body: int) -> set[int]:
+        """The bodies below ``site_body`` with a joint on the body or on a body between it and ``site_body``."""
+        below, moving = {site_body}, set()
+        for body in range(site_body + 1, model.nbody):  # a body comes after its parent
+            parent = int(model.body_parentid[body])
+            if parent in below:
+                below.add(body)
+                if model.body_jntnum[body] or parent in moving:
+                    moving.add(body)
+        return moving
+
     def __init__(
         self,
         spec: robot_spec.DataSpec,
@@ -154,7 +154,7 @@ class _Scene:
             self.arms.append(_Arm(self.model, arm, robot.bindings[arm.command], grip))
         site_bodies = [self.model.site_bodyid[arm.site_id] for arm in self.arms]
         self.moving_gripper_bodies = frozenset(
-            body for site_body in site_bodies for body in _moving_gripper_bodies(self.model, site_body)
+            body for site_body in site_bodies for body in self._moving_gripper_bodies(self.model, site_body)
         )
         self.cubes = {self.model.body(scene.CUBE_PREFIX + cube.name).id: cube.name for cube in task.cubes}
         self.home_qpos = [(self.model.joint(name).qposadr[0], values) for name, values in robot.home_qpos.items()]
