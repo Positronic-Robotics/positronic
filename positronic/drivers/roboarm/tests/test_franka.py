@@ -1,4 +1,5 @@
 import dataclasses
+import hashlib
 import logging
 import sys
 import time
@@ -17,7 +18,7 @@ from positronic import geom, telemetry
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm import BoxSide, GuardReport, RobotStatus, command, franka
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.guard import Guard, Side
+from positronic.drivers.roboarm.guard import Guard, Side, WorkspaceBox
 from positronic.drivers.roboarm.models import DROID_EE_FRAME, FLANGE_LINK, GRIPPER_SITE
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import MoveAbandoned, MoveStatus, RecoveryOutcome, RecoveryStep
@@ -56,6 +57,7 @@ class Call(StrEnum):
     SET_CONTROL_MODE = 'set_control_mode'
     INVERSE_KINEMATICS = 'inverse_kinematics'
     SET_LOAD = 'set_load'
+    SET_WORKSPACE_BOUNDS = 'set_workspace_bounds'
     OPEN_BRAKES = 'open_brakes'
     CLOSE_BRAKES = 'close_brakes'
     DEACTIVATE_FCI = 'deactivate_fci'
@@ -139,6 +141,19 @@ class _Bounds:
     sides: list[_Side]
     base_pose: np.ndarray
     hash: str
+
+
+def _held_bounds(bounds) -> _Bounds:
+    """``bounds``, a ``pf.WorkspaceBounds``, as the arm holds it, with a hash of its names, kinds and numbers."""
+    sides = [
+        _Side(
+            side.name, _SideKind[side.kind.name], np.asarray(side.n), side.d, side.pad_allowance, side.rigid_allowance
+        )
+        for side in bounds.sides
+    ]
+    base_pose = np.asarray(bounds.base_pose, dtype=np.float64)
+    digest = hashlib.sha256(repr(([dataclasses.astuple(side) for side in sides], base_pose.tolist())).encode())
+    return _Bounds(sides, base_pose, digest.hexdigest()[:16])
 
 
 class FakeArm:
@@ -246,6 +261,15 @@ class FakeArm:
 
     def set_load(self, *load) -> None:
         self._record(Call.SET_LOAD)
+
+    def set_workspace_bounds(self, bounds) -> None:
+        """Hold ``bounds``, a ``pf.WorkspaceBounds``, or no box for None; raise as pf does while a move is in flight."""
+        self._record(Call.SET_WORKSPACE_BOUNDS)
+        if self.goal_status == franka.pf.GoalStatus.IN_FLIGHT or (
+            self.goal_status is None and self.targets and self._polls < self.polls_to_reach
+        ):
+            raise RuntimeError('workspace bounds change only at rest: a move is in flight or the arm moves')
+        self.workspace_bounds = None if bounds is None else _held_bounds(bounds)
 
 
 # The safe inputs as the lab control box reports them while the arm moves under a policy.
@@ -3507,13 +3531,15 @@ def test_a_driver_with_no_guard_builds_the_arm_with_no_guard_arguments(monkeypat
 def test_a_guard_gives_the_arm_its_sides_allowances_and_base_pose(monkeypatch):
     base_pose = geom.Transform3D(np.array([0.2, 0.0, 0.0]))
     guard = Guard(
-        sides={
-            BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), -0.015),
-            BoxSide.BACK: Side('virtual', (1.0, 0.0, 0.0), 0.1),
-        },
-        finger_bend_travel=0.004,
-        margin=0.01,
-        base_pose=base_pose,
+        WorkspaceBox(
+            sides={
+                BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), -0.015),
+                BoxSide.BACK: Side('virtual', (1.0, 0.0, 0.0), 0.1),
+            },
+            finger_bend_travel=0.004,
+            margin=0.01,
+            base_pose=base_pose,
+        )
     )
 
     built = _built_arm(monkeypatch, guard=guard)
@@ -3529,16 +3555,21 @@ def test_a_guard_gives_the_arm_its_sides_allowances_and_base_pose(monkeypatch):
     assert built.kwargs['clip_joint_targets_self_collision'] is True
 
 
-def test_a_guard_takes_a_side_by_its_string_and_refuses_a_side_that_the_state_cannot_report():
-    assert list(Guard(sides={'desk': Side('surface', (0.0, 0.0, 1.0), 0.0)}).sides) == [BoxSide.DESK]  # pyright: ignore[reportArgumentType]
+def test_a_box_takes_a_side_by_its_string_and_refuses_a_side_that_the_state_cannot_report():
+    assert list(WorkspaceBox(sides={'desk': Side('surface', (0.0, 0.0, 1.0), 0.0)}).sides) == [BoxSide.DESK]  # pyright: ignore[reportArgumentType]
     with pytest.raises(ValueError, match='top'):
-        Guard(sides={'top': Side('virtual', (0.0, 0.0, -1.0), 0.9)})  # pyright: ignore[reportArgumentType]
+        WorkspaceBox(sides={'top': Side('virtual', (0.0, 0.0, -1.0), 0.9)})  # pyright: ignore[reportArgumentType]
+
+
+def test_a_box_with_no_side_is_refused():
+    with pytest.raises(ValueError, match='no side'):
+        WorkspaceBox(sides={})
 
 
 @needs_arm_model
-def test_a_guard_with_no_side_gives_the_arm_no_box(monkeypatch):
+def test_a_guard_with_no_box_gives_the_arm_no_box(monkeypatch):
 
-    built = _built_arm(monkeypatch, guard=Guard(sides={}, clip_self_collision=False))
+    built = _built_arm(monkeypatch, guard=Guard(clip_self_collision=False))
 
     assert built.kwargs['workspace_bounds'] is None
     assert built.kwargs['clip_joint_targets_self_collision'] is False
@@ -3548,7 +3579,7 @@ def test_a_guard_with_no_side_gives_the_arm_no_box(monkeypatch):
 @needs_arm_model
 def test_the_guard_model_keeps_the_gripper_clear_of_each_arm_link_two_joints_from_the_flange(monkeypatch):
 
-    model = _built_arm(monkeypatch, guard=Guard(sides={})).kwargs['arm_model']
+    model = _built_arm(monkeypatch, guard=Guard()).kwargs['arm_model']
 
     gripper_pairs = [pair.name for pair in model.self_collision.pairs if pair.gripper]
     assert gripper_pairs == [f'link{link}-gripper' for link in range(6)]
@@ -3563,7 +3594,7 @@ def _distance_to_segment(point: np.ndarray, a: np.ndarray, b: np.ndarray) -> flo
 def test_the_pads_of_the_guard_model_meet_at_the_gripper_point(monkeypatch):
     import shared_kinematics as sk  # noqa: PLC0415
 
-    model = _built_arm(monkeypatch, guard=Guard(sides={})).kwargs['arm_model']
+    model = _built_arm(monkeypatch, guard=Guard()).kwargs['arm_model']
     flange_to_gripper = franka._flange_to_gripper().as_matrix
 
     flange, frames = model.chain.find(FLANGE_LINK), model.chain.frames(PARK)
@@ -3579,6 +3610,145 @@ def test_the_pads_of_the_guard_model_meet_at_the_gripper_point(monkeypatch):
     to_gripper = np.linalg.inv(flange_to_gripper)
     ends = [[(to_gripper @ np.append(end, 1.0))[:3] for end in (pad.a, pad.b)] for pad in pads]
     np.testing.assert_allclose(np.array(ends[0]) * [1.0, -1.0, 1.0], np.array(ends[1]), atol=1e-3)
+
+
+# The box that a set_bounds call gives the arm: a desk under the arm base and a virtual side in front of it.
+DESK_AND_FRONT = WorkspaceBox(
+    sides={
+        BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), -0.02),
+        BoxSide.FRONT: Side('virtual', (-1.0, 0.0, 0.0), 0.8),
+    },
+    finger_bend_travel=0.003,
+    margin=0.01,
+    base_pose=geom.Transform3D(np.array([0.1, 0.0, 0.0])),
+)
+GUARD = Guard(DESK_AND_FRONT)
+
+
+def _bounder(world: pimm.World, driver: franka.Robot) -> pimm.calls.Caller[WorkspaceBox | None, str | None]:
+    """A caller on ``driver.set_bounds``, for a test that pumps its generator rather than running a World."""
+    caller = pimm.calls.ControlSystemCaller[WorkspaceBox | None, str | None](driver)
+    wire_call(world, caller, driver.set_bounds)
+    return caller
+
+
+def _answer(run: _Run, answer: pimm.calls.Answer) -> Any:
+    for _ in range(20):
+        if answer.done():
+            break
+        run.tick()
+    return answer.result()
+
+
+@needs_arm_model
+def test_a_set_bounds_call_at_rest_gives_the_arm_the_box_and_answers_its_hash(desk, world):
+    arm = FakeArm(PARK)
+    driver = _driver(arm, guard=Guard())
+    run = _start_run(world, driver)
+
+    answer = _answer(run, _bounder(world, driver)(DESK_AND_FRONT))
+
+    assert arm.workspace_bounds is not None
+    sides = {
+        s.name: (s.kind, s.n.tolist(), s.d, s.pad_allowance, s.rigid_allowance) for s in arm.workspace_bounds.sides
+    }
+    assert sides == {
+        'desk': (_SideKind.SURFACE, [0.0, 0.0, 1.0], -0.02, 0.003, -0.01),
+        'front': (_SideKind.VIRTUAL, [-1.0, 0.0, 0.0], 0.8, 0.0, -0.01),
+    }
+    np.testing.assert_array_equal(arm.workspace_bounds.base_pose, DESK_AND_FRONT.base_pose.as_matrix)
+    assert answer == arm.workspace_bounds.hash
+
+
+@needs_arm_model
+def test_a_new_box_goes_out_on_the_arm_meta(desk, world):
+    arm = FakeArm(PARK)
+    arm.workspace_bounds = DESK_AND_BACK
+    driver = _driver(arm, guard=GUARD)
+    run = _start_run(world, driver)
+
+    answer = _answer(run, _bounder(world, driver)(DESK_AND_FRONT))
+
+    [at_connection, after_call] = [data for _, data in run.arm_meta.emitted]
+    assert at_connection[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == DESK_AND_BACK.hash
+    box = after_call[roboarm_keys.WORKSPACE_BOUNDS]
+    assert box[roboarm_keys.BOUNDS_HASH] == answer
+    assert [side[roboarm_keys.SIDE_NAME] for side in box[roboarm_keys.BOUNDS_SIDES]] == ['desk', 'front']
+
+
+@needs_arm_model
+def test_a_set_bounds_call_while_the_arm_moves_is_refused_and_changes_nothing(desk, world):
+    arm = FakeArm(PARK)
+    arm.workspace_bounds = DESK_AND_BACK
+    driver = _driver(arm, guard=GUARD)
+    feed = ManualCommandReceiver()
+    driver.commands._bind(feed)
+    run = _start_run(world, driver, ticks=3)
+    arm.polls_to_reach = 1000  # the streamed move is in flight when the call comes
+    feed.push(command.JointPosition(JOGGED))
+    run.tick()
+
+    with pytest.raises(RuntimeError, match='only at rest'):
+        _answer(run, _bounder(world, driver)(DESK_AND_FRONT))
+
+    assert arm.workspace_bounds is DESK_AND_BACK
+    assert len(run.arm_meta.emitted) == 1
+
+
+def test_a_set_bounds_call_with_no_box_turns_the_guard_off_and_answers_none(desk, world):
+    arm = FakeArm(PARK)
+    arm.workspace_bounds = DESK_AND_BACK
+    driver = _driver(arm, guard=GUARD)
+    run = _start_run(world, driver)
+
+    answer = _answer(run, _bounder(world, driver)(None))
+
+    assert answer is None
+    assert arm.workspace_bounds is None
+    assert [data for _, data in run.arm_meta.emitted][-1] == {}
+
+
+def test_a_set_bounds_call_with_a_box_on_an_arm_with_no_guard_is_refused(desk, world):
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    run = _start_run(world, driver)
+
+    with pytest.raises(ValueError, match='guard'):
+        _answer(run, _bounder(world, driver)(DESK_AND_FRONT))
+
+    assert Call.SET_WORKSPACE_BOUNDS not in arm.calls
+    assert len(run.arm_meta.emitted) == 1
+
+
+def test_a_set_bounds_call_with_no_connection_answers_the_error(desk, world):
+    desk.holder = 'safe'
+    arm = FakeArm(PARK)
+    driver = _driver(arm, guard=GUARD)
+    run = _start_run(world, driver)
+
+    with pytest.raises(DeviceFault, match=franka.NO_CONNECTION):
+        _answer(run, _bounder(world, driver)(None))
+
+    assert Call.SET_WORKSPACE_BOUNDS not in arm.calls
+
+
+@needs_arm_model
+@pytest.mark.parametrize('box', [DESK_AND_FRONT, None])
+def test_a_new_connection_gives_the_arm_the_box_of_the_last_set_bounds_call(desk, world, monkeypatch, box):
+    arm = FakeArm(PARK)
+    driver = _driver(arm, guard=Guard(WorkspaceBox(sides={BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), 0.0)})))
+    run = _start_run(world, driver)
+    _answer(run, _bounder(world, driver)(box))
+
+    driver._forget_connection()
+    monkeypatch.setattr(franka.pf, 'Robot', _BuiltArm)
+    bounds = driver._robot.kwargs['workspace_bounds']
+
+    if box is None:
+        assert bounds is None
+    else:
+        assert [side.name for side in bounds.sides] == ['desk', 'front']
+        np.testing.assert_array_equal(bounds.base_pose, box.base_pose.as_matrix)
 
 
 def test_a_recover_call_after_another_login_releases_control_connects_with_no_reboot(desk, world, monkeypatch):
