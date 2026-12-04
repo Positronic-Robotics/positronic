@@ -3432,7 +3432,7 @@ DESK_AND_BACK = _Bounds(
         _Side('desk', _SideKind.SURFACE, np.array([0.0, 0.0, 1.0]), -0.015, 0.004, -0.01),
     ],
     base_pose=np.array([[1.0, 0.0, 0.0, 0.2], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),
-    hash='0123456789abcdef',
+    hash='deadbeefdeadbeef',
 )
 
 
@@ -3445,7 +3445,7 @@ def test_a_run_sends_the_box_the_arm_holds_on_the_arm_meta_and_not_in_the_model(
     assert roboarm_keys.WORKSPACE_BOUNDS not in model
     [meta] = [data for _, data in run.arm_meta.emitted]
     assert meta[roboarm_keys.WORKSPACE_BOUNDS] == {
-        roboarm_keys.BOUNDS_HASH: '0123456789abcdef',
+        roboarm_keys.BOUNDS_HASH: 'deadbeefdeadbeef',
         roboarm_keys.BOUNDS_BASE_POSE: DESK_AND_BACK.base_pose.tolist(),
         roboarm_keys.BOUNDS_SIDES: [
             {

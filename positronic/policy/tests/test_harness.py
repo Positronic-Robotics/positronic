@@ -3036,7 +3036,7 @@ def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, arm_meta=Non
 
 
 BOX = {
-    roboarm_keys.BOUNDS_HASH: '0123456789abcdef',
+    roboarm_keys.BOUNDS_HASH: 'deadbeefdeadbeef',
     roboarm_keys.BOUNDS_BASE_POSE: np.eye(4).tolist(),
     roboarm_keys.BOUNDS_SIDES: [
         {
