@@ -30,38 +30,14 @@ pytestmark = pytest.mark.usefixtures('fake_renderer')
 _LEFT, _RIGHT = 'left', 'right'
 
 
-def _channel(channel: str, arm: str) -> str:
-    return protocol.arm_channel(channel, arm)
-
-
 def _action(left: dict = HOLD, right: dict = HOLD, grips: dict[str, float] | None = None) -> dict:
     """The action of the fake two-arm spec, with the grip of each arm in ``grips``."""
     action: dict[str, Any] = {
-        _channel(protocol.ROBOT_COMMAND, _LEFT): left,
-        _channel(protocol.ROBOT_COMMAND, _RIGHT): right,
+        protocol.arm_channel(protocol.ROBOT_COMMAND, _LEFT): left,
+        protocol.arm_channel(protocol.ROBOT_COMMAND, _RIGHT): right,
     }
-    action.update({_channel(protocol.TARGET_GRIP, arm): grip for arm, grip in (grips or {}).items()})
+    action.update({protocol.arm_channel(protocol.TARGET_GRIP, arm): grip for arm, grip in (grips or {}).items()})
     return action
-
-
-def _run(served: env.MujocoSpecEnv, action: dict, steps: int) -> dict:
-    """The frame after ``action`` and then ``steps`` steps that hold."""
-    frame = protocol.slot_frame(served.step({0: action}), 0)
-    for _ in range(steps):
-        frame = protocol.slot_frame(served.step({0: _action()}), 0)
-    return frame
-
-
-def _edited_spec(tmp_path: Path, edit=lambda raw: None, arm_model=lambda text: text) -> Path:
-    """A copy of the fake spec in ``tmp_path``, with ``edit`` applied to its data and ``arm_model`` to the arm model."""
-    shutil.copytree(FAKE.with_name('models'), tmp_path / 'models')
-    arm = tmp_path / 'models' / 'fake_arm.xml'
-    arm.write_text(arm_model(arm.read_text()))
-    raw = yaml.safe_load(FAKE.read_text())
-    edit(raw)
-    path = tmp_path / 'edited.robot.yaml'
-    path.write_text(yaml.safe_dump(raw, sort_keys=False))
-    return path
 
 
 def test_the_same_reset_token_gives_the_same_state():
@@ -76,6 +52,14 @@ def test_the_same_reset_token_gives_the_same_state():
 
     for first, second in zip(*runs, strict=True):
         np.testing.assert_array_equal(first, second)
+
+
+def _run(served: env.MujocoSpecEnv, action: dict, steps: int) -> dict:
+    """The frame after ``action`` and then ``steps`` steps that hold."""
+    frame = protocol.slot_frame(served.step({0: action}), 0)
+    for _ in range(steps):
+        frame = protocol.slot_frame(served.step({0: _action()}), 0)
+    return frame
 
 
 def test_a_reset_with_the_same_token_restores_the_scene_it_drew():
@@ -124,6 +108,18 @@ def test_a_reset_token_with_no_task_is_refused_with_the_fields_of_a_token():
         fake_env().reset({env.TOKEN_SEED: 3})
 
 
+def _edited_spec(tmp_path: Path, edit=lambda raw: None, arm_model=lambda text: text) -> Path:
+    """A copy of the fake spec in ``tmp_path``, with ``edit`` applied to its data and ``arm_model`` to the arm model."""
+    shutil.copytree(FAKE.with_name('models'), tmp_path / 'models')
+    arm = tmp_path / 'models' / 'fake_arm.xml'
+    arm.write_text(arm_model(arm.read_text()))
+    raw = yaml.safe_load(FAKE.read_text())
+    edit(raw)
+    path = tmp_path / 'edited.robot.yaml'
+    path.write_text(yaml.safe_dump(raw, sort_keys=False))
+    return path
+
+
 def test_a_spec_that_the_model_check_refuses_stops_the_env_before_it_serves(tmp_path):
     spec = _edited_spec(tmp_path)
     gripper = tmp_path / 'models' / 'fake_gripper.xml'
@@ -152,9 +148,9 @@ def test_the_observed_pose_of_an_arm_is_its_site_in_the_rig_world_frame():
     expected = (
         np.array([0.3, 0.0, 0.2]) + [0.0, 0.3, 0.0] + [0.0, 0.0, 0.01] + [0.0, 0.0, 0.04 + 0.1 + 0.1 + 0.08 + 0.05]
     )
-    np.testing.assert_allclose(obs[_channel(protocol.OBS_EEF_POS, _LEFT)], expected, atol=1e-6)
-    np.testing.assert_allclose(obs[_channel(protocol.OBS_EEF_QUAT, _LEFT)], [1.0, 0.0, 0.0, 0.0], atol=1e-6)
-    np.testing.assert_array_equal(obs[_channel(protocol.OBS_JOINT_POS, _LEFT)], np.zeros(3))
+    np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_EEF_POS, _LEFT)], expected, atol=1e-6)
+    np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_EEF_QUAT, _LEFT)], [1.0, 0.0, 0.0, 0.0], atol=1e-6)
+    np.testing.assert_array_equal(obs[protocol.arm_channel(protocol.OBS_JOINT_POS, _LEFT)], np.zeros(3))
 
 
 def test_a_joints_command_moves_the_arm_to_its_targets():
@@ -164,8 +160,8 @@ def test_a_joints_command_moves_the_arm_to_its_targets():
     obs = _run(served, _action(joints_command([0.4, -0.3, 0.6])), 100)[protocol.FRAME_OBS]
 
     # Gravity pulls the position actuators a little short of their targets.
-    np.testing.assert_allclose(obs[_channel(protocol.OBS_JOINT_POS, _LEFT)], [0.4, -0.3, 0.6], atol=0.03)
-    np.testing.assert_allclose(obs[_channel(protocol.OBS_JOINT_POS, _RIGHT)], np.zeros(3), atol=1e-6)
+    np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_JOINT_POS, _LEFT)], [0.4, -0.3, 0.6], atol=0.03)
+    np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_JOINT_POS, _RIGHT)], np.zeros(3), atol=1e-6)
 
 
 def test_a_joints_command_moves_a_pose_arm_to_its_targets_as_the_hold_of_the_selector_does():
@@ -175,8 +171,8 @@ def test_a_joints_command_moves_a_pose_arm_to_its_targets_as_the_hold_of_the_sel
     obs = _run(served, _action(right=joints_command([0.4, -0.3, 0.6])), 100)[protocol.FRAME_OBS]
 
     # Gravity pulls the position actuators a little short of their targets.
-    np.testing.assert_allclose(obs[_channel(protocol.OBS_JOINT_POS, _RIGHT)], [0.4, -0.3, 0.6], atol=0.03)
-    np.testing.assert_allclose(obs[_channel(protocol.OBS_JOINT_POS, _LEFT)], np.zeros(3), atol=1e-6)
+    np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_JOINT_POS, _RIGHT)], [0.4, -0.3, 0.6], atol=0.03)
+    np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_JOINT_POS, _LEFT)], np.zeros(3), atol=1e-6)
 
 
 def test_a_joints_command_moves_a_geared_joint_to_its_target(tmp_path):
@@ -190,7 +186,7 @@ def test_a_joints_command_moves_a_geared_joint_to_its_target(tmp_path):
     held = _run(served, _action(), 50)[protocol.FRAME_OBS]
     obs = _run(served, _action(joints_command([0.4, -0.3, 0.6])), 100)[protocol.FRAME_OBS]
 
-    joints = _channel(protocol.OBS_JOINT_POS, _LEFT)
+    joints = protocol.arm_channel(protocol.OBS_JOINT_POS, _LEFT)
     np.testing.assert_allclose(held[joints], start[joints], atol=0.03)
     np.testing.assert_allclose(obs[joints], [0.4, -0.3, 0.6], atol=0.03)
 
@@ -206,17 +202,24 @@ def _reachable_pose(arm: str) -> geom.Transform3D:
     served = fake_env()
     reset(served)
     reached = _run(
-        served, {**_action(), _channel(protocol.ROBOT_COMMAND, other): joints_command([0.3, 0.6, -0.5])}, 100
+        served,
+        {**_action(), protocol.arm_channel(protocol.ROBOT_COMMAND, other): joints_command([0.3, 0.6, -0.5])},
+        100,
     )
     obs = reached[protocol.FRAME_OBS]
-    pos, quat = obs[_channel(protocol.OBS_EEF_POS, other)], obs[_channel(protocol.OBS_EEF_QUAT, other)]
+    pos, quat = (
+        obs[protocol.arm_channel(protocol.OBS_EEF_POS, other)],
+        obs[protocol.arm_channel(protocol.OBS_EEF_QUAT, other)],
+    )
     return geom.Transform3D(
         pos.astype(np.float64) + [0.0, shift, 0.0], geom.Rotation.from_quat(quat.astype(np.float64))
     )
 
 
 def _observed_pose(obs: dict, arm: str) -> geom.Transform3D:
-    pos, quat = (obs[_channel(key, arm)].astype(np.float64) for key in (protocol.OBS_EEF_POS, protocol.OBS_EEF_QUAT))
+    pos, quat = (
+        obs[protocol.arm_channel(key, arm)].astype(np.float64) for key in (protocol.OBS_EEF_POS, protocol.OBS_EEF_QUAT)
+    )
     return geom.Transform3D(pos, geom.Rotation.from_quat(quat))
 
 
@@ -232,11 +235,13 @@ def test_a_pose_or_a_pose_delta_moves_the_site_of_a_joints_arm_or_a_pose_arm_to_
         delta = geom.Transform3D(target.translation - start.translation, target.rotation * start.rotation.inv)
         command = {protocol.COMMAND_TYPE: command_type, protocol.COMMAND_DELTA: delta.as_vector(ROTMAT)}
 
-    obs = _run(served, {**_action(), _channel(protocol.ROBOT_COMMAND, arm): command}, 100)[protocol.FRAME_OBS]
+    obs = _run(served, {**_action(), protocol.arm_channel(protocol.ROBOT_COMMAND, arm): command}, 100)[
+        protocol.FRAME_OBS
+    ]
 
-    np.testing.assert_allclose(obs[_channel(protocol.OBS_EEF_POS, arm)], target.translation, atol=2e-3)
+    np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_EEF_POS, arm)], target.translation, atol=2e-3)
     held = _run(served, _action(), 50)[protocol.FRAME_OBS]
-    np.testing.assert_allclose(held[_channel(protocol.OBS_EEF_POS, arm)], target.translation, atol=2e-3)
+    np.testing.assert_allclose(held[protocol.arm_channel(protocol.OBS_EEF_POS, arm)], target.translation, atol=2e-3)
 
 
 _JOINT_DELTA = {protocol.COMMAND_TYPE: protocol.JOINT_DELTA, protocol.COMMAND_JOINT_DELTA: np.zeros(3)}
@@ -247,7 +252,7 @@ def test_a_joint_delta_on_a_pose_channel_is_refused():
     start = reset(served)[protocol.FRAME_OBS]
 
     with pytest.raises(ValueError) as error:
-        served.step({0: {**_action(right=_JOINT_DELTA), _channel(protocol.TARGET_GRIP, _LEFT): 1.0}})
+        served.step({0: {**_action(right=_JOINT_DELTA), protocol.arm_channel(protocol.TARGET_GRIP, _LEFT): 1.0}})
 
     assert str(error.value) == (
         'robot_command.right: the spec gives the kind pose, which takes cartesian, cartesian_delta or joint_pos '
@@ -255,9 +260,9 @@ def test_a_joint_delta_on_a_pose_channel_is_refused():
     )
     obs = _run(served, _action(), 20)[protocol.FRAME_OBS]  # the refused action, its grip too, moved nothing
     for arm in (_LEFT, _RIGHT):
-        joints = _channel(protocol.OBS_JOINT_POS, arm)
+        joints = protocol.arm_channel(protocol.OBS_JOINT_POS, arm)
         np.testing.assert_allclose(obs[joints], start[joints], atol=1e-6)
-    assert obs[_channel(protocol.OBS_GRIP, _LEFT)] == pytest.approx(0.0, abs=0.02)
+    assert obs[protocol.arm_channel(protocol.OBS_GRIP, _LEFT)] == pytest.approx(0.0, abs=0.02)
 
 
 def test_a_joint_delta_moves_a_joints_arm_by_the_delta():
@@ -267,16 +272,12 @@ def test_a_joint_delta_moves_a_joints_arm_by_the_delta():
 
     obs = _run(served, _action(delta), 100)[protocol.FRAME_OBS]
 
-    np.testing.assert_allclose(obs[_channel(protocol.OBS_JOINT_POS, _LEFT)], [0.3, -0.2, 0.4], atol=0.03)
+    np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_JOINT_POS, _LEFT)], [0.3, -0.2, 0.4], atol=0.03)
 
 
 _FAR = {
     protocol.COMMAND_TYPE: protocol.CARTESIAN,
     protocol.COMMAND_POSE: geom.Transform3D(np.array([2.0, 0.0, 2.0]), geom.Rotation.identity).as_vector(ROTMAT),
-}
-_POSE_DELTA = {
-    protocol.COMMAND_TYPE: protocol.CARTESIAN_DELTA,
-    protocol.COMMAND_DELTA: geom.Transform3D.identity.as_vector(ROTMAT),
 }
 
 
@@ -284,7 +285,7 @@ _POSE_DELTA = {
 def test_a_pose_that_ik_cannot_solve_leaves_the_actuators_at_their_last_targets_with_one_warning(arm, caplog):
     served = fake_env()
     reset(served)
-    command = _channel(protocol.ROBOT_COMMAND, arm)
+    command = protocol.arm_channel(protocol.ROBOT_COMMAND, arm)
     _run(served, {**_action(), command: joints_command([0.4, -0.3, 0.6])}, 50)
     actuators = next(
         served_arm.actuators for served_arm in served._scene.arms if served_arm.channels.channel_arm == arm
@@ -296,11 +297,17 @@ def test_a_pose_that_ik_cannot_solve_leaves_the_actuators_at_their_last_targets_
     obs = protocol.slot_frame(served.step({0: {**_action(), command: _FAR}}), 0)[protocol.FRAME_OBS]
 
     np.testing.assert_array_equal(served._scene.data.ctrl[actuators], targets)
-    np.testing.assert_allclose(obs[_channel(protocol.OBS_JOINT_POS, arm)], [0.4, -0.3, 0.6], atol=0.03)
+    np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_JOINT_POS, arm)], [0.4, -0.3, 0.6], atol=0.03)
     (record,) = caplog.records
     assert record.getMessage().startswith(
         f'cartesian command not applied, the {arm} arm keeps its last targets: no IK solution'
     )
+
+
+_POSE_DELTA = {
+    protocol.COMMAND_TYPE: protocol.CARTESIAN_DELTA,
+    protocol.COMMAND_DELTA: geom.Transform3D.identity.as_vector(ROTMAT),
+}
 
 
 def test_a_refused_pose_warns_again_after_a_command_that_the_env_applies(caplog):
@@ -321,7 +328,7 @@ def test_the_observed_grip_is_the_commanded_grip_on_the_same_scale(grip):
     obs = _run(served, _action(grips={_LEFT: grip, _RIGHT: grip}), 100)[protocol.FRAME_OBS]
 
     for arm in (_LEFT, _RIGHT):
-        assert obs[_channel(protocol.OBS_GRIP, arm)] == pytest.approx(grip, abs=0.02)
+        assert obs[protocol.arm_channel(protocol.OBS_GRIP, arm)] == pytest.approx(grip, abs=0.02)
 
 
 def test_a_grip_of_1_drives_the_actuator_to_closed_and_0_to_the_other_end_of_its_range(tmp_path):
@@ -338,7 +345,7 @@ def test_a_grip_of_1_drives_the_actuator_to_closed_and_0_to_the_other_end_of_its
         obs = _run(served, _action(grips={_LEFT: grip, _RIGHT: grip}), 100)[protocol.FRAME_OBS]
         assert data.joint('left_gripper/finger').qpos[0] == pytest.approx(left_finger, abs=1e-3)
         assert data.joint('right_gripper/finger').qpos[0] == pytest.approx(right_finger, abs=1e-3)
-        assert obs[_channel(protocol.OBS_GRIP, _RIGHT)] == pytest.approx(grip, abs=0.02)
+        assert obs[protocol.arm_channel(protocol.OBS_GRIP, _RIGHT)] == pytest.approx(grip, abs=0.02)
 
 
 def test_the_home_keyframes_of_the_arm_and_gripper_models_set_where_their_joints_start(tmp_path):
@@ -354,8 +361,8 @@ def test_the_home_keyframes_of_the_arm_and_gripper_models_set_where_their_joints
     held = _run(served, _action(), 50)[protocol.FRAME_OBS]
 
     for arm in (_LEFT, _RIGHT):
-        np.testing.assert_allclose(start[_channel(protocol.OBS_JOINT_POS, arm)], [0.1, 0.2, 0.3], atol=1e-6)
-        np.testing.assert_allclose(held[_channel(protocol.OBS_JOINT_POS, arm)], [0.1, 0.2, 0.3], atol=0.03)
+        np.testing.assert_allclose(start[protocol.arm_channel(protocol.OBS_JOINT_POS, arm)], [0.1, 0.2, 0.3], atol=1e-6)
+        np.testing.assert_allclose(held[protocol.arm_channel(protocol.OBS_JOINT_POS, arm)], [0.1, 0.2, 0.3], atol=0.03)
     np.testing.assert_allclose(fingers, [0.02, 0.02], atol=1e-9)
 
 

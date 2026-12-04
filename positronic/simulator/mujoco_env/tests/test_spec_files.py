@@ -25,23 +25,14 @@ _SPECS = sorted((ROOT / 'specs').glob(f'*/*{DATA_SUFFIX}'))
 _SPEC_IDS = [path.parent.name for path in _SPECS]
 
 
-def _spec_of_kind(path: Path, kind: CommandKind, tmp_path: Path) -> env.MujocoSpecEnv:
-    """The env of a copy of the spec file at ``path`` where the command of each arm has ``kind``."""
-    spec = load(path)
-    robot = build.build(spec, str(path), path.parent)
-    raw = yaml.safe_load(path.read_text())
-    commands = raw['models'][mujoco_spec.ENGINE].setdefault('commands', {})
-    for arm in arm_channels(spec):
-        raw['commands'][arm.command] = {'kind': str(kind)}
-        commands.pop(arm.command, None)
-        if kind == CommandKind.JOINTS:
-            prefix = mujoco_spec.prefix(robot.entry, arm.name)
-            commands[arm.command] = {
-                'actuators': [name.removeprefix(prefix) for name in robot.bindings[arm.command].actuators]
-            }
-    copy = tmp_path / path.name
-    copy.write_text(yaml.safe_dump(raw, sort_keys=False))
-    return env.MujocoSpecEnv(load(copy), str(copy), path.parent)
+def test_each_spec_gives_its_descriptor_for_the_mujoco_env_server():
+    descriptors = {path.parent.name: engine_value(load(path).descriptor, mujoco_spec.ENGINE) for path in _SPECS}
+
+    assert descriptors == {
+        'droid': 'remote.mujoco.droid',
+        'ur5e': 'remote.mujoco.ur5e',
+        'yam': 'remote.mujoco.yam_bimanual',
+    }
 
 
 def _hold_all(served: env.MujocoSpecEnv, grip: float | None = None) -> dict:
@@ -56,40 +47,6 @@ def _steps(served: env.MujocoSpecEnv, action: dict, steps: int) -> dict:
     for _ in range(steps - 1):
         served.step({0: action})
     return protocol.slot_frame(served.step({0: action}), 0)
-
-
-def _observed_pose(obs: dict, arm: env._Arm) -> geom.Transform3D:
-    pos, quat = (obs[arm.channel(key)].astype(np.float64) for key in (protocol.OBS_EEF_POS, protocol.OBS_EEF_QUAT))
-    return geom.Transform3D(pos, geom.Rotation.from_quat(quat))
-
-
-def _site_pose(served: env.MujocoSpecEnv, arm: env._Arm, q: np.ndarray) -> geom.Transform3D:
-    """The pose of the site of ``arm`` in the rig's world frame when its joints are at ``q``."""
-    model = served._scene.model
-    data = mujoco.MjData(model)
-    data.qpos[arm.qpos_ids] = q
-    mujoco.mj_kinematics(model, data)
-    rotation = geom.Rotation.from_rotation_matrix(data.site_xmat[arm.site_id].reshape(3, 3))
-    return geom.Transform3D(data.site_xpos[arm.site_id].copy(), rotation)
-
-
-def _angle(first: geom.Rotation, second: geom.Rotation) -> float:
-    return float(np.linalg.norm((first.inv * second).as_rotvec))
-
-
-def _moved(arm: env._Arm, home: np.ndarray) -> np.ndarray:
-    """Joint targets 0.15 rad from ``home``, in the joint limits."""
-    return np.clip(home + 0.15, arm.lower + 0.05, arm.upper - 0.05)
-
-
-def test_each_spec_gives_its_descriptor_for_the_mujoco_env_server():
-    descriptors = {path.parent.name: engine_value(load(path).descriptor, mujoco_spec.ENGINE) for path in _SPECS}
-
-    assert descriptors == {
-        'droid': 'remote.mujoco.droid',
-        'ur5e': 'remote.mujoco.ur5e',
-        'yam': 'remote.mujoco.yam_bimanual',
-    }
 
 
 @pytest.mark.parametrize('path', _SPECS, ids=_SPEC_IDS)
@@ -113,6 +70,30 @@ def test_each_spec_starts_at_the_home_keyframe_of_its_arm_model_and_holds_there(
         np.testing.assert_allclose(held[arm.channel(protocol.OBS_JOINT_POS)], expected, atol=0.01)
 
 
+def _spec_of_kind(path: Path, kind: CommandKind, tmp_path: Path) -> env.MujocoSpecEnv:
+    """The env of a copy of the spec file at ``path`` where the command of each arm has ``kind``."""
+    spec = load(path)
+    robot = build.build(spec, str(path), path.parent)
+    raw = yaml.safe_load(path.read_text())
+    commands = raw['models'][mujoco_spec.ENGINE].setdefault('commands', {})
+    for arm in arm_channels(spec):
+        raw['commands'][arm.command] = {'kind': str(kind)}
+        commands.pop(arm.command, None)
+        if kind == CommandKind.JOINTS:
+            prefix = mujoco_spec.prefix(robot.entry, arm.name)
+            commands[arm.command] = {
+                'actuators': [name.removeprefix(prefix) for name in robot.bindings[arm.command].actuators]
+            }
+    copy = tmp_path / path.name
+    copy.write_text(yaml.safe_dump(raw, sort_keys=False))
+    return env.MujocoSpecEnv(load(copy), str(copy), path.parent)
+
+
+def _moved(arm: env._Arm, home: np.ndarray) -> np.ndarray:
+    """Joint targets 0.15 rad from ``home``, in the joint limits."""
+    return np.clip(home + 0.15, arm.lower + 0.05, arm.upper - 0.05)
+
+
 @pytest.mark.parametrize('path', _SPECS, ids=_SPEC_IDS)
 def test_each_spec_moves_its_joints_to_the_targets_of_a_joints_command(path, tmp_path):
     served = _spec_of_kind(path, CommandKind.JOINTS, tmp_path)
@@ -131,6 +112,25 @@ def test_each_spec_moves_its_joints_to_the_targets_of_a_joints_command(path, tmp
         np.testing.assert_allclose(
             obs[protocol.FRAME_OBS][arm.channel(protocol.OBS_JOINT_POS)], targets[arm.channels.channel_arm], atol=0.015
         )
+
+
+def _observed_pose(obs: dict, arm: env._Arm) -> geom.Transform3D:
+    pos, quat = (obs[arm.channel(key)].astype(np.float64) for key in (protocol.OBS_EEF_POS, protocol.OBS_EEF_QUAT))
+    return geom.Transform3D(pos, geom.Rotation.from_quat(quat))
+
+
+def _site_pose(served: env.MujocoSpecEnv, arm: env._Arm, q: np.ndarray) -> geom.Transform3D:
+    """The pose of the site of ``arm`` in the rig's world frame when its joints are at ``q``."""
+    model = served._scene.model
+    data = mujoco.MjData(model)
+    data.qpos[arm.qpos_ids] = q
+    mujoco.mj_kinematics(model, data)
+    rotation = geom.Rotation.from_rotation_matrix(data.site_xmat[arm.site_id].reshape(3, 3))
+    return geom.Transform3D(data.site_xpos[arm.site_id].copy(), rotation)
+
+
+def _angle(first: geom.Rotation, second: geom.Rotation) -> float:
+    return float(np.linalg.norm((first.inv * second).as_rotvec))
 
 
 def _target_q(served: env.MujocoSpecEnv, arm: env._Arm) -> np.ndarray:
