@@ -15,7 +15,7 @@ import stat
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -57,7 +57,7 @@ from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_positive
 
-from .clutch import CONTROLLER_AXES, Tracker
+from .clutch import CONTROLLER_AXES, HandFilter, Tracker
 from .protocol import EE_POSE, GRIP, TASK, VIEW_SIZE, HelpFields, SessionParams, camera_names
 
 logger = logging.getLogger(__name__)
@@ -362,9 +362,13 @@ class TeleopService:
         self._ready: ReadyAnswer | None = None
         # The events since the previous frame, each with the controller that made it
         self._events: list[tuple[str, Event]] = []
+        # The controllers with a clutch event in ``_events``, so that a sample does not scan the events under the lock
+        self._clutched: set[str] = set()
         self._task = ''
         # The clutch of each arm of the trial, from Ready on. A session that resumes the trial keeps them.
         self._trackers: dict[str | None, Tracker] = {}
+        # The filter of the pose of the hand of each arm, from Ready on, when the session asks for one
+        self._hand_filters: dict[str | None, HandFilter] = {}
         # The arms whose control went off because no sample came within the silence limit, until control comes on
         self._connection_lost: set[str | None] = set()
         # The last camera images of the run, by name, in the order that the client sends them.
@@ -467,9 +471,7 @@ class TeleopService:
         tracked = {
             name: state for name, state in buttons.items() if state is not None and len(state.values) > max(Button)
         }
-        poses = {name: pose for name, pose in poses.items() if name in tracked}
-        with self._changed:
-            self._sample = _Sample(now_ns, poses, tracked)
+        with self._changed:  # the events, the filters and the sample change as one; two controllers bound the work
             if tracked:
                 self._tracked_at_ns = now_ns
             for controller, button_map in self._buttons.items():
@@ -481,10 +483,35 @@ class TeleopService:
                     self._ready = button_map.ready_answer(state, now_ns)
                 elif self._phase is Phase.RUNNING:
                     answers = self._help is not None and self._help.request.kind is HelpKind.APPROVE
-                    self._events += [(controller, event) for event in button_map.events(state, now_ns, answers)]
+                    events = button_map.events(state, now_ns, answers)
+                    self._events += [(controller, event) for event in events]
+                    if Event.CLUTCH in events:
+                        self._clutched.add(controller)
                 else:
                     button_map.observe(state, now_ns)
+            self._sample = _Sample(now_ns, self._filtered(poses, tracked.keys(), self._clutched, now_ns), tracked)
             self._changed.notify_all()
+
+    def _filtered(
+        self,
+        poses: Mapping[str, geom.Transform3D | None],
+        tracked: Collection[str],
+        clutched: Collection[str],
+        now_ns: int,
+    ) -> dict[str, geom.Transform3D | None]:
+        """The pose of each controller in ``tracked``, through the filter of its arm where the trial has one. A
+        controller in ``clutched`` has a clutch press that the next frame applies. Hold the lock."""
+        filtered = {name: pose for name, pose in poses.items() if name in tracked}
+        for arm, hand_filter in self._hand_filters.items():
+            controller, tracker = ARM_CONTROLLERS[arm], self._trackers[arm]
+            pose = filtered.get(controller)
+            # With control off, or a clutch press not yet applied, the filter starts again at each pose, so
+            # control comes on where the hand is
+            if pose is None or not tracker.on or (controller in clutched and not tracker.is_umi_mode):
+                hand_filter.reset()
+            if pose is not None:
+                filtered[controller] = hand_filter.step(pose, now_ns)
+        return filtered
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
@@ -536,8 +563,9 @@ class TeleopService:
         for arm in [arm for arm, tracker in self._trackers.items() if tracker.on]:
             self._log(f'{self._arm_name(arm)} off ({cause})')
         self._set_phase(Phase.IDLE, cause)
-        self._events, self._connection_lost = [], set()
+        self._events, self._clutched, self._connection_lost = [], set(), set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
+        self._hand_filters = {}
         self._headset_camera, self._frames, self._resumable_until = None, 0, None
         self._end, self._heads_up_until, self._help, self._press = None, None, None, None
 
@@ -862,6 +890,8 @@ class TeleopService:
                 self._trackers = {
                     arm: Tracker(settings.operator(), self.controller_axes) for arm in settings.arms.value
                 }
+                if (cutoff := settings.hand_cutoff_hz) is not None:
+                    self._hand_filters = {arm: HandFilter(cutoff) for arm in settings.arms.value}
                 # In UMI mode control comes on with the trackers
                 for arm in [arm for arm, tracker in self._trackers.items() if tracker.on]:
                     self._log(f'{self._arm_name(arm)} on (B: Ready, in UMI mode)')
@@ -905,7 +935,7 @@ class TeleopService:
                 for arm in self._trackers
             }
             sample = self._newest_sample()
-            events, self._events = self._events, []
+            events, self._events, self._clutched = self._events, [], set()
             element = self._apply(sample, events, robot_poses, asked)
             self._frames += 1
             return element
@@ -1062,7 +1092,7 @@ class TeleopModel(Model):
             state[keys.arm_channel(GRIP, arm)] = {keys.arm_channel(keys.GRIP, arm): 1}
             poses += [pose, f'{command}{keys.POSE_SUFFIX}', command]
         observation = StateObservationCodec(state, task_field=TASK) & (
-            image_observation({name: (name, VIEW_SIZE) for name in settings.cameras})
+            image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.AREA)
         )
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
