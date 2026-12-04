@@ -325,11 +325,7 @@ class TestWorldConnect:
         assert isinstance(client.results[0], HandlerStopped)
 
     def test_an_interrupt_inside_a_manager_call_ends_the_run_as_an_interrupt(self):
-        """SIGINT reaches every process of a run at once, and it can land between a request and its reply.
-
-        The next read on that connection then returns the reply to the interrupted call. Calls that the
-        handler never reached stay unanswered, so the run ends on the interrupt and not on a misread reply.
-        """
+        """SIGINT can land between a manager request and its reply. The queued call then stays unanswered."""
         source, reader = GripSource(), GripReader()
         with World() as world:
             world.connect(source.add, reader.add)
