@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.settle import SettleTuning
+    from positronic.drivers.roboarm.yam.stream import StreamTuning
 
 # The pose each arm is drawn around at the start of a trial. Where a driver parks is its own and lives with it.
 FRANKA_NOMINAL_JOINTS = [0.0, -0.31, 0.0, -1.65, 0.0, 1.522, 0.0]
@@ -154,6 +155,17 @@ def yam_friction_fade(zero_below_rad_s: float, full_from_rad_s: float) -> 'Frict
     return FrictionFade(zero_below_rad_s=zero_below_rad_s, full_from_rad_s=full_from_rad_s)
 
 
+@cfn.config()
+def yam_stream(**fields: float | None) -> 'StreamTuning':
+    from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM
+
+    return dataclasses.replace(DEFAULT_STREAM, **fields)
+
+
+# The stream of the yambox station: a followed Cartesian target, as from teleop, starts and stops its joints smoothly
+yambox_stream = yam_stream.override(max_joint_accel_rad_s2=12.0)
+
+
 @cfn.config(
     channel='can0',
     sim=False,
@@ -164,6 +176,7 @@ def yam_friction_fade(zero_below_rad_s: float, full_from_rad_s: float) -> 'Frict
     move_tuning=yam_move_tuning,
     grasp_tuning=None,
     gripper_force_cap_n=None,
+    stream=yam_stream,
 )
 def yam(
     channel: str,
@@ -175,6 +188,7 @@ def yam(
     move_tuning: 'SettleTuning',
     grasp_tuning: 'GraspTuning | None',
     gripper_force_cap_n: float | None,
+    stream: 'StreamTuning',
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
 
@@ -188,4 +202,5 @@ def yam(
         move_tuning=move_tuning,
         grasp_tuning=grasp_tuning,
         gripper_force_cap_n=gripper_force_cap_n,
+        stream=stream,
     )
