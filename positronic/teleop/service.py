@@ -299,32 +299,6 @@ class ViewText:
     footer: tuple[str, ...]
 
 
-class _Grip:
-    """The grip command of one arm while its control is on: ``start`` when control came on, until the trigger comes
-    within ``catch`` of it or passes it, and then the trigger."""
-
-    def __init__(self, start: float, trigger: float, catch: float):
-        self.command = start
-        self._above = trigger > start
-        self._catch = catch
-        self._caught = False
-
-    def update(self, trigger: float) -> float:
-        if not self._caught:
-            self._caught = abs(trigger - self.command) <= self._catch or (trigger > self.command) != self._above
-        if self._caught:
-            self.command = trigger
-        return self.command
-
-
-@dataclass(frozen=True)
-class _ArmState:
-    """The pose and the grip of an arm in a frame request."""
-
-    pose: geom.Transform3D
-    grip: float
-
-
 class TeleopService:
     """Serve one teleop session at a time at ``served_address``, as a model server.
 
@@ -422,7 +396,7 @@ class TeleopService:
         self._end: dict[str, Any] | None = None
         # The last grip command of each arm in the trial. Control that comes on starts at it, or at the grip of the arm
         # in the frame request when the arm has none.
-        self._grips: dict[str | None, _Grip] = {}
+        self._grips: dict[str | None, TeleopService._Grip] = {}
         # A grip command that starts when control comes on follows the trigger once the trigger is this near to it.
         self._grip_catch = grip_catch
         # The help request that waits, from the last frame request
@@ -970,11 +944,35 @@ class TeleopService:
             self._frames += 1
             return element
 
+    class _Grip:
+        """The grip command of one arm while its control is on: ``start`` when control came on, until the trigger comes
+        within ``catch`` of it or passes it, and then the trigger."""
+
+        def __init__(self, start: float, trigger: float, catch: float):
+            self.command = start
+            self._above = trigger > start
+            self._catch = catch
+            self._caught = False
+
+        def update(self, trigger: float) -> float:
+            if not self._caught:
+                self._caught = abs(trigger - self.command) <= self._catch or (trigger > self.command) != self._above
+            if self._caught:
+                self.command = trigger
+            return self.command
+
+    @dataclass(frozen=True)
+    class _ArmState:
+        """The pose and the grip of an arm in a frame request."""
+
+        pose: geom.Transform3D
+        grip: float
+
     @staticmethod
     def _arm_state(request: Mapping[str, Any], arm: str | None) -> _ArmState:
         pose = np.asarray(request[keys.arm_channel(EE_POSE, arm)], dtype=float)
         grip = np.asarray(request[keys.arm_channel(GRIP, arm)], dtype=float).reshape(-1)[0]
-        return _ArmState(geom.Transform3D.from_vector(pose, QUAT), float(grip))
+        return TeleopService._ArmState(geom.Transform3D.from_vector(pose, QUAT), float(grip))
 
     def _end_trial(self, end: PolicyEnd, cause: str) -> dict[str, Any]:
         """End the trial with ``end``, and return the element that ends it. Hold the lock."""
@@ -1016,7 +1014,7 @@ class TeleopService:
             # Each change of control starts the grip again.
             if clutches or arm not in self._grips:
                 start = self._grips[arm].command if arm in self._grips else robot.grip
-                self._grips[arm] = _Grip(start, trigger, self._grip_catch)
+                self._grips[arm] = self._Grip(start, trigger, self._grip_catch)
             return np.append(target.as_vector(QUAT), self._grips[arm].update(trigger))
         return None
 
