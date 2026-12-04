@@ -35,6 +35,11 @@ class Script(Policy):
         pytest.fail('Script advanced past its last step')
 
 
+class PausedScript(Script):
+    def meta(self):
+        return needs_entry(Needs(pause_while_not_driving=True))
+
+
 def person_on_commands(steps):
     return 'person' if steps['person'].commands else 'model'
 
@@ -122,6 +127,115 @@ def test_each_source_that_does_not_drive_records_its_outputs_and_its_commands_as
                 'shadow.person.grip': 1,
             },
         )
+
+
+def test_a_source_that_pauses_is_not_called_while_another_drives_and_drives_on_from_where_it_stopped(runtime):
+    calls = []
+    program = PausedScript('program', calls, Step({'joint': 1}, 10), Step({'joint': 2}, 10), Step({'joint': 3}, 10))
+    person = Script('person', calls, Step({}, 20), Step({'grip': 1}, 20), Step({'grip': 2}, 20), Step({}, 20))
+    selector = Selector(
+        Source('program', Role.DRIVER, program),
+        Source('person', Role.HELPER, person),
+        pick=lambda steps: 'person' if steps['person'].commands else 'program',
+    )
+    with closing(runtime.start(selector)) as run:
+        assert run.send({}) == Step({'joint': 1}, 10, {SOURCE: 'program'})
+        assert run.send({}) == Step({'grip': 1}, 20, {SOURCE: 'person'})
+        assert run.send({}) == Step({'grip': 2}, 20, {SOURCE: 'person'})
+        assert run.send({}) == Step({'joint': 2}, 10, {SOURCE: 'program'})
+    assert calls == ['person', 'program', 'person', 'person', 'person', 'program']
+
+
+def test_a_source_that_pauses_in_a_sequence_is_not_called_while_another_drives(runtime):
+    calls = []
+    program = PausedScript('program', calls, Step({'joint': 1}, 10), Step({'joint': 2}, 10))
+    person = Script('person', calls, Step({}, 20), Step({'grip': 1}, 20), Step({}, 20))
+    selector = Selector(
+        Source('program', Role.DRIVER, Sequential(program)),
+        Source('person', Role.HELPER, person),
+        pick=lambda steps: 'person' if steps['person'].commands else 'program',
+    )
+    with closing(runtime.start(selector)) as run:
+        assert run.send({}) == Step({'joint': 1}, 10, {SOURCE: 'program'})
+        assert run.send({}) == Step({'grip': 1}, 20, {SOURCE: 'person'})
+        assert run.send({}) == Step({'joint': 2}, 10, {SOURCE: 'program'})
+    assert calls == ['person', 'program', 'person', 'person', 'program']
+
+
+@pytest.mark.parametrize('weight, called', [(0.0, ['model']), (0.5, ['model', 'program']), (1.0, ['model', 'program'])])
+def test_a_mix_calls_a_source_that_pauses_only_when_the_source_has_a_share(runtime, weight, called):
+    calls = []
+    model = Script('model', calls, Step({'joint': 1}, 10))
+    program = PausedScript('program', calls, Step({'joint': 3}, 10))
+
+    def pick(steps):
+        assert set(steps) == {'model'}
+        return Mix('model', 'program', weight)
+
+    selector = Selector(Source('model', Role.DRIVER, model), Source('program', Role.DRIVER, program), pick=pick)
+    with closing(runtime.start(selector)) as run:
+        assert run.send({}).commands == {'joint': 1 + 2 * weight}
+    assert calls == called
+
+
+def test_a_mix_wakes_a_paused_helper_before_a_paused_driver_so_a_helper_end_stops_the_driver(runtime):
+    calls = []
+    program = PausedScript('program', calls, Step({'joint': 1}, 10))
+    person = PausedScript('person', calls, PolicyEnd.COMPLETE)
+    selector = Selector(
+        Source('program', Role.DRIVER, program),
+        Source('person', Role.HELPER, person),
+        pick=lambda steps: Mix('program', 'person', 0.5),
+    )
+    with closing(runtime.start(selector)) as run, pytest.raises(StopIteration) as stop:
+        run.send({})
+    assert stop.value.value is PolicyEnd.COMPLETE
+    assert calls == ['person']
+
+
+def test_a_source_that_states_nothing_is_called_on_each_step_and_records_its_shadow(runtime):
+    calls = []
+    model = Script('model', calls, Step({'joint': 1}, 10), Step({'joint': 2}, 10), Step({'joint': 3}, 10))
+    person = Script('person', calls, Step({}, 20), Step({'grip': 1}, 20), Step({}, 20))
+    selector = Selector(
+        Source('model', Role.DRIVER, model), Source('person', Role.HELPER, person), pick=person_on_commands
+    )
+    with closing(runtime.start(selector)) as run:
+        assert run.send({}) == Step({'joint': 1}, 10, {SOURCE: 'model'})
+        assert run.send({}) == Step({'grip': 1}, 10, {SOURCE: 'person', 'shadow.model.joint': 2})
+        assert run.send({}) == Step({'joint': 3}, 10, {SOURCE: 'model'})
+    assert calls == ['person', 'model'] * 3
+
+
+def test_a_source_that_pauses_and_ends_when_the_rule_picks_it_ends_the_run(runtime):
+    calls = []
+    program = PausedScript('program', calls, PolicyEnd.COMPLETE)
+    person = Script('person', calls, Step({'grip': 1}, 20), Step({}, 20))
+    selector = Selector(
+        Source('program', Role.DRIVER, program),
+        Source('person', Role.HELPER, person),
+        pick=lambda steps: 'person' if steps['person'].commands else 'program',
+    )
+    with closing(runtime.start(selector)) as run:
+        assert run.send({}) == Step({'grip': 1}, 20, {SOURCE: 'person'})
+        assert run.send({}) == Step({}, 0, {SOURCE: 'program'})
+        with pytest.raises(StopIteration) as stop:
+            run.send({})
+    assert stop.value.value is PolicyEnd.COMPLETE
+    assert calls == ['person', 'person', 'program']
+    assert ends(runtime) == {f'{control.CONTROL_END}.program': 'complete'}
+
+
+def test_the_rule_picks_the_driver_when_each_source_pauses(runtime):
+    calls = []
+    first = PausedScript('first', calls, Step({'joint': 1}, 10))
+    second = PausedScript('second', calls, Step({'joint': 2}, 10))
+    selector = Selector(
+        Source('first', Role.DRIVER, first), Source('second', Role.DRIVER, second), pick=lambda steps: 'second'
+    )
+    with closing(runtime.start(selector)) as run:
+        assert run.send({}) == Step({'joint': 2}, 10, {SOURCE: 'second'})
+    assert calls == ['second']
 
 
 def test_two_sources_with_one_name_fail():
