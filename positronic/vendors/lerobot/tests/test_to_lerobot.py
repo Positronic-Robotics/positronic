@@ -45,8 +45,8 @@ def test_export_keeps_actions_and_observations_aligned_on_the_recording_clock(tm
     encoder = codec.training_encoder
     dataset = TransformedDataset(LocalDataset(source), encoder)
     rows = EpisodeDictDataset(dataset, fps=20)[0]
-    np.testing.assert_array_equal(rows['state'], [[1], [1], [2], [2]])
-    np.testing.assert_allclose(rows[ACTION], [[10, 0.1], [10, 0.1], [20, 0.2], [20, 0.2]])
+    np.testing.assert_array_equal(rows['state'], [[1], [1], [2], [2], [3]])
+    np.testing.assert_allclose(rows[ACTION], [[10, 0.1], [10, 0.1], [20, 0.2], [20, 0.2], [30, 0.3]])
 
     output = tmp_path / 'lerobot'
     target = LeRobotDataset.create(
@@ -54,8 +54,8 @@ def test_export_keeps_actions_and_observations_aligned_on_the_recording_clock(tm
     )
     append_data_to_dataset(target, dataset, fps=20, task='test task', num_workers=0)
     loaded = LeRobotDataset(repo_id='local', root=output)
-    assert len(loaded) == 4
-    for index in range(4):
+    assert len(loaded) == 5
+    for index in range(5):
         np.testing.assert_allclose(loaded[index][ACTION].numpy(), rows[ACTION][index])
         np.testing.assert_array_equal(loaded[index]['state'].numpy(), rows['state'][index])
 
@@ -69,7 +69,39 @@ def test_export_uses_the_preferred_clock(tmp_path, preferred, other):
         for i in range(3):
             writer.append('value', i, Time(**{preferred: i * 100_000_000, other: i * 1_000_000_000}))
     rows = EpisodeDictDataset(LocalDataset(tmp_path), fps=20)[0]
-    np.testing.assert_array_equal(rows['value'], [0, 0, 1, 1])
+    np.testing.assert_array_equal(rows['value'], [0, 0, 1, 1, 2])
+
+
+def test_export_gives_one_row_for_an_episode_of_one_step(tmp_path):
+    with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as writer:
+        writer.append('value', 7, Time(**{HARNESS_WORLD: 100_000_000}))
+    rows = EpisodeDictDataset(LocalDataset(tmp_path), fps=20)[0]
+    np.testing.assert_array_equal(rows['value'], [7])
+
+
+def test_export_has_a_frame_for_each_step_at_the_export_rate(tmp_path):
+    with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as writer:
+        for i in range(3):
+            writer.append('value', i, Time(**{HARNESS_WORLD: i * 100_000_000}))
+    rows = EpisodeDictDataset(LocalDataset(tmp_path), fps=10)[0]
+    np.testing.assert_array_equal(rows['value'], [0, 1, 2])
+
+
+def test_export_has_a_frame_for_each_step_of_the_harness_period(tmp_path):
+    period = round(1e9 / 15)
+    with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as writer:
+        for i in range(5):
+            writer.append('value', i, Time(**{HARNESS_WORLD: i * period}))
+    rows = EpisodeDictDataset(LocalDataset(tmp_path), fps=15)[0]
+    np.testing.assert_array_equal(rows['value'], [0, 1, 2, 3, 4])
+
+
+def test_export_keeps_the_last_step_that_is_between_two_frames(tmp_path):
+    with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as writer:
+        for i, ts in enumerate((0, 100_000_000, 150_000_000)):
+            writer.append('value', i, Time(**{HARNESS_WORLD: ts}))
+    rows = EpisodeDictDataset(LocalDataset(tmp_path), fps=10)[0]
+    np.testing.assert_array_equal(rows['value'], [0, 1, 2])
 
 
 class _MockTimeIndex:
@@ -91,7 +123,7 @@ class _MockEpisode:
     timelines = (RECORDED_TIME,)
 
     def __init__(self, num_frames, fps):
-        self._bounds = (Time(**{RECORDED_TIME: 0}), Time(**{RECORDED_TIME: int(num_frames * 1e9 / fps)}))
+        self._bounds = (Time(**{RECORDED_TIME: 0}), Time(**{RECORDED_TIME: (num_frames - 1) * round(1e9 / fps)}))
         data = {
             'observation.state': np.random.randn(num_frames, 8).astype(np.float32),
             'action': np.random.randn(num_frames, 8).astype(np.float32),
@@ -129,7 +161,7 @@ def test_export_rows_survive_the_pickle_of_a_dataloader_worker(tmp_path):
     offset = 10
     shifted = Derive(value=lambda episode: Elementwise(episode['value'], lazy_sequence(lambda value: value + offset)))
     rows = EpisodeDictDataset(TransformedDataset(LocalDataset(tmp_path), shifted), fps=20)[0]
-    np.testing.assert_array_equal(pickle.loads(pickle.dumps(rows))['value'], [10, 10, 11, 11])
+    np.testing.assert_array_equal(pickle.loads(pickle.dumps(rows))['value'], [10, 10, 11, 11, 12])
 
 
 def test_export_rows_of_a_video_survive_the_pickle_of_a_dataloader_worker(tmp_path):
@@ -140,7 +172,7 @@ def test_export_rows_of_a_video_survive_the_pickle_of_a_dataloader_worker(tmp_pa
     rows = EpisodeDictDataset(LocalDataset(tmp_path), fps=20)[0]
     assert isinstance(rows['image'], list)
     frames = pickle.loads(pickle.dumps(rows))['image']
-    np.testing.assert_allclose([np.median(frame) for frame in frames], [0, 0, 40, 40], atol=5)
+    np.testing.assert_allclose([np.median(frame) for frame in frames], [0, 0, 40, 40, 80], atol=5)
 
 
 def test_export_raises_the_error_of_a_frame_that_does_not_decode(tmp_path):
