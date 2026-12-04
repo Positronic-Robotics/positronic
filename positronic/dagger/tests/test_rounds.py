@@ -50,15 +50,15 @@ _STUB_MODEL = ModelCommands(
 )
 _NO_MODEL = ModelCommands(labels=_LABELS, convert=('true',), train=('true',), serve=('true',), license='test')
 _LOCAL_TRAINER = LocalTrainer()
+_ROUND_0 = RoundZeroPolicy('test')
 
 
-def test_the_round_0_policy_sends_no_command():
+def test_the_round_0_policy_sends_no_command_and_steps_at_its_period():
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    policy_run = runtime.start(RoundZeroPolicy('test'))
+    policy_run = runtime.start(RoundZeroPolicy('test', period_ns=5_000_000))
     obs = {keys.JOINTS: np.array([0.1, 0.2]), keys.GRIP: 0.3}
     for _ in range(3):
-        step = policy_run.send(obs)
-        assert step is not None and step.commands == {}
+        assert policy_run.send(obs) == Step({}, 5_000_000)
 
 
 def test_a_model_command_that_does_not_fill_fails_when_the_config_is_made():
@@ -135,7 +135,7 @@ def _run(
     rounds: int = 2,
     episodes: int = 1,
     model: ModelCommands = _NO_MODEL,
-    round_0_license: str = 'test',
+    round_0: Policy = _ROUND_0,
     training_licenses=('test',),
     trainer: Trainer = _LOCAL_TRAINER,
 ) -> Path:
@@ -147,7 +147,7 @@ def _run(
         rounds=rounds,
         episodes=episodes,
         output_dir=str(output),
-        round_0_license=round_0_license,
+        round_0=round_0,
         training_licenses=training_licenses,
         trainer=trainer,
     ).instantiate()
@@ -168,7 +168,8 @@ def test_a_run_refuses_a_folder_that_has_files(tmp_path):
     [
         (_Holds(), {'training_licenses': ('test', NO_LICENSE)}, 'missing license'),
         (_Holds(), {'training_licenses': ()}, 'No license allows training'),
-        (_Holds(), {'round_0_license': 'gpl-3.0'}, "not have 'gpl-3.0', the license of the round 0 policy"),
+        (_Holds(), {'round_0': RoundZeroPolicy('gpl-3.0')}, "not have 'gpl-3.0', the license of the round 0 policy"),
+        (_Holds(), {'round_0': _Holds(license=NO_LICENSE)}, 'The round 0 policy states no license'),
         (_Holds(license='gpl-3.0'), {}, "not have 'gpl-3.0', the license of the teleoperator"),
         (_Holds(license=NO_LICENSE), {}, 'The teleoperator states no license'),
         (_Holds(), {'model': replace(_NO_MODEL, license='gpl-3.0')}, "not have 'gpl-3.0', the license of the model"),
@@ -393,7 +394,7 @@ def rounds(tmp_path_factory) -> Path:
         rounds=2,
         episodes=1,
         output_dir=str(output),
-        round_0_license='test',
+        round_0=_ROUND_0,
         training_licenses=['test'],
         trainer=_LOCAL_TRAINER,
     ).instantiate()

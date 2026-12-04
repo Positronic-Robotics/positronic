@@ -51,14 +51,12 @@ def _last_at(signal: Signal, steps: np.ndarray) -> np.ndarray:
     return np.searchsorted(_steps(signal), steps, side='right') - 1
 
 
-def _step_times(used: Collection[tuple[Signal, np.ndarray]], steps: np.ndarray) -> list[Time]:
+def _step_times(used: Collection[Signal], steps: np.ndarray) -> list[Time]:
     """The time of each of ``steps`` in a training episode: the step number, and the latest ``harness.world`` time of
-    the samples up to that step. ``used`` holds each signal with the mask of the steps that use it. The signal has a
-    sample at or before each such step."""
+    the samples of ``used`` up to that step. Each signal of ``used`` has a sample at or before the first step."""
     latest = np.full(len(steps), np.iinfo(np.int64).min)
-    for signal, uses in used:
-        world = np.asarray(signal.timestamps(HARNESS_WORLD))[_last_at(signal, steps)]
-        latest = np.where(uses, np.maximum(latest, world), latest)
+    for signal in used:
+        latest = np.maximum(latest, np.asarray(signal.timestamps(HARNESS_WORLD))[_last_at(signal, steps)])
     return [
         Time(**{HARNESS_STEP: int(step), HARNESS_WORLD: int(ns)})
         for step, ns in zip(steps, np.maximum.accumulate(latest), strict=True)
@@ -97,18 +95,13 @@ def _run(
                 f'In the record {uid}, the label {label!r} has no sample at the step {HARNESS_STEP}={missing}'
             )
     signals = record.signals
-    every = np.ones(len(run), dtype=bool)
-    used = {name: every for name in observed if _steps(signals[name])[0] <= steps[run[0]]}
-    used.update(dict.fromkeys(sent, every))
-    times = _step_times([(signals[name], uses) for name, uses in used.items()], steps[run])
+    used = [*(name for name in observed if _steps(signals[name])[0] <= steps[run[0]]), *sent]
+    times = _step_times([signals[name] for name in used], steps[run])
     data = {name: value for name, value in record.static.items() if name != keys.TASK}
     data[RECORD_UID] = uid
     if instruction is not None:
         data[keys.TASK] = instruction
-    data.update({
-        name: signals[name].time[[time for time, use in zip(times, uses, strict=True) if use]]
-        for name, uses in used.items()
-    })
+    data.update({name: signals[name].time[times] for name in used})
     return EpisodeContainer(data)
 
 

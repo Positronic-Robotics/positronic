@@ -7,7 +7,7 @@
         rounds=3,
         episodes=20,
         output_dir='~/dagger/1',
-        round_0_license='internal',
+        round_0=RoundZeroPolicy('internal'),
         training_licenses=['internal', 'apache-2.0'],
     )
 
@@ -44,7 +44,7 @@ from positronic.policy.keys import LICENSE, TYPE
 from positronic.policy.remote import RemotePolicy
 from positronic.simulator.env_server.launcher import serve_subprocess
 
-# The time between two steps of ``RoundZeroPolicy``.
+# The default time between two steps of ``RoundZeroPolicy``.
 PERIOD_NS = 20_000_000
 # The folders of a DAgger round. The converter and the trainer get them by these names.
 RECORDS = 'records'
@@ -60,8 +60,9 @@ class RoundZeroPolicy(Policy):
 
     WIRE_NAME = 'dagger_round_0'
 
-    def __init__(self, license: str):
+    def __init__(self, license: str, period_ns: int = PERIOD_NS):
         self._license = license
+        self._period_ns = period_ns
 
     def meta(self) -> dict[str, Any]:
         return {TYPE: self.WIRE_NAME, LICENSE: self._license}
@@ -69,7 +70,7 @@ class RoundZeroPolicy(Policy):
     def run(self, runtime: Runtime) -> PolicyRun:
         yield
         while True:
-            yield Step({}, runtime.time_ns + PERIOD_NS)
+            yield Step({}, runtime.time_ns + self._period_ns)
 
 
 @dataclass(frozen=True)
@@ -189,11 +190,11 @@ def _served(model: ModelCommands, checkpoint: Path) -> Iterator[RemotePolicy]:
         yield policy
 
 
-def _policy(index: int, round_0_license: str, model: ModelCommands, output: Path) -> AbstractContextManager[Policy]:
-    """The policy of DAgger round ``index`` for the context: ``RoundZeroPolicy`` in round 0, and in a later round the
-    policy server of ``model`` for the checkpoint of the round before."""
+def _policy(index: int, round_0: Policy, model: ModelCommands, output: Path) -> AbstractContextManager[Policy]:
+    """The policy of DAgger round ``index`` for the context: ``round_0`` in round 0, and in a later round the policy
+    server of ``model`` for the checkpoint of the round before."""
     if index == 0:
-        return nullcontext(RoundZeroPolicy(round_0_license))
+        return nullcontext(round_0)
     return _served(model, round_folders(output, index - 1)[CHECKPOINT])
 
 
@@ -219,7 +220,7 @@ def _round(
     model: ModelCommands,
     trainer: Trainer,
     output: Path,
-    round_0_license: str,
+    round_0: Policy,
     license_rule: LicenseRule,
     data: Sequence[DaggerDataset],
 ) -> list[DaggerDataset]:
@@ -238,7 +239,7 @@ def _round(
         yield from tasks
         ended = True
 
-    with _policy(index, round_0_license, model, output) as policy:
+    with _policy(index, round_0, model, output) as policy:
         run_world(
             station.embodiment,
             TaskDriver(plan, rig.dagger(station, policy), LocalDatasetWriter(folders[RECORDS])),
@@ -277,18 +278,18 @@ def run(
     rounds: int,
     episodes: int,
     output_dir: str,
-    round_0_license: str,
+    round_0: Policy,
     training_licenses: Collection[str],
     trainer: Trainer,
 ) -> None:
     """Run ``rounds`` DAgger rounds of ``episodes`` episodes each on ``rig``, with the teleoperator of ``rig`` as the
-    second source. Each episode takes the next task of ``tasks``. ``round_0_license`` is the license of
+    second source. Each episode takes the next task of ``tasks``. ``round_0`` drives round 0, such as
     ``RoundZeroPolicy``. The training data holds the teleoperator runs of each record that the license rule keeps with
     ``training_licenses``. ``trainer`` runs the convert and the train steps of each round."""
     if rounds < 1 or episodes < 1:
         raise ValueError(f'A run has at least one round of at least one episode, not {rounds} of {episodes}')
     license_rule = LicenseRule(training_licenses)
-    _check_license(license_rule, 'the round 0 policy', round_0_license)
+    _check_license(license_rule, 'the round 0 policy', round_0.meta().get(LICENSE, NO_LICENSE))
     if rounds > 1:
         _check_license(license_rule, 'the model', model.license)
     output = Path(output_dir).expanduser()
@@ -300,7 +301,7 @@ def run(
         round_tasks = list(islice(plan, episodes))
         if len(round_tasks) < episodes:
             raise ValueError(f'Round {index} has {episodes} episodes, but the tasks gave only {len(round_tasks)}')
-        data = _round(index, rig, round_tasks, model, trainer, output, round_0_license, license_rule, data)
+        data = _round(index, rig, round_tasks, model, trainer, output, round_0, license_rule, data)
     logging.info(
         'The checkpoint of the last round, the result of the run, is in %s',
         round_folders(output, rounds - 1)[CHECKPOINT],
