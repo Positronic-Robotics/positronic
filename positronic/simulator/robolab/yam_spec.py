@@ -41,15 +41,17 @@ GRIPPER_SITE = 'gripper'
 FINGER_CLOSED = 0.0
 FINGER_OPEN = 0.0475
 
-# The bases are 0.61 m apart, in line and parallel, on a 0.003 m plate, as on the rig.
+# The bases are 0.61 m apart, in line and parallel, on a 0.003 m plate, as on the rig. A base frame is 9.5 mm under the
+# top of the plate, as on every YAM mount: the base meshes stand that much into the plate.
 MOUNT_Y = 0.305
 PLATE_THICKNESS = 0.003
+BASE_UNDER_PLATE_TOP = 0.0095
 # The plate is a box under both bases, from x -0.23 to 0.04, as `yambox_plate` of `positronic.cfg.hardware.roboarm`
 # gives it. A base footprint is x +-0.035, y +-0.1 about its mount.
 PLATE_SIZE = (0.27, 0.76)
 PLATE_CENTER_X = -0.095
-# The robot root in the world frame of the rig recordings: the mounts of ``yam_bimanual_yambox`` minus the plate.
-ROOT_IN_RIG_WORLD = (0.30, 0.0, 0.2935 - PLATE_THICKNESS)
+# The robot root in the world frame of the rig recordings: the bottom of the plate, on the table top.
+ROOT_IN_RIG_WORLD = (0.30, 0.0, 0.30)
 
 # Arm drives: the i2rt gains, the peak motor torques, and assumed velocity limits (the URDF has 1 rad/s placeholders).
 # The sim robot has gravity off, as the real arm compensates it.
@@ -145,7 +147,7 @@ I2RT_URDF = Path(__file__).resolve().parents[2] / 'assets' / 'i2rt_yam' / 'yam.u
 
 def mount_xyz(side: str) -> tuple[float, float, float]:
     """The arm base frame of ``side`` in the robot root frame."""
-    return (0.0, MOUNT_Y if side == LEFT else -MOUNT_Y, PLATE_THICKNESS)
+    return (0.0, MOUNT_Y if side == LEFT else -MOUNT_Y, PLATE_THICKNESS - BASE_UNDER_PLATE_TOP)
 
 
 @dataclass(frozen=True)

@@ -48,7 +48,8 @@ that an obstacle holds back keeps the cap, unless only a sharper stop keeps the 
 ## Add or change a wall
 
 An obstacle is a `box` config: its lower and its upper corner in meters, in the world frame of the embodiment. The
-world frame of `yam_bimanual_yambox` has the feet of the arms at x 0.30, y ±0.305, z 0.2935. The left arm is at +y.
+world frame of `yam_bimanual_yambox` has the table top at z 0.30 and the feet of the arms at x 0.30, y ±0.305, z 0.303.
+The left arm is at +y.
 The arms face +x.
 
 1. Measure the wall from the feet of an arm, and add the position of the feet.

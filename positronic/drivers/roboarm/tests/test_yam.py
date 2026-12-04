@@ -725,9 +725,12 @@ def test_the_bimanual_embodiment_states_a_frame_for_each_pose_signal_of_both_arm
 
 def test_the_yambox_obstacles_place_the_plate_the_table_the_walls_the_stands_and_the_floor_in_their_world_frame():
     plate, table, right, front, left, stand, floor, under = roboarm_cfg.yambox_obstacles.instantiate().boxes
-    # The feet stand at z 0.2935, on a plate 3 mm thick and 760 mm wide in the middle of the table
-    assert plate.upper[2] == pytest.approx(0.2935)
-    assert plate.lower[2] == pytest.approx(0.2935 - 0.003) and plate.upper[1] - plate.lower[1] == pytest.approx(0.76)
+    # The feet stand on a plate 3 mm thick and 760 mm wide in the middle of the table, whose top is at z 0.30
+    assert plate.lower[2] == pytest.approx(0.30)
+    assert plate.upper[2] == pytest.approx(0.303) and plate.upper[1] - plate.lower[1] == pytest.approx(0.76)
+    # The base frame of each arm is 9.5 mm under the top of the plate, as on every YAM mount
+    for mount in embodiment_cfg.yam_bimanual_yambox.kwargs['mounts'].values():
+        assert plate.upper[2] - mount[2] == pytest.approx(0.0095)
     assert table.upper[2] == pytest.approx(plate.lower[2]), 'the table top is level with the bottom of the plate'
     assert plate.lower[1] - table.lower[1] == pytest.approx(0.22) and table.upper[1] - plate.upper[1] == pytest.approx(
         0.22
