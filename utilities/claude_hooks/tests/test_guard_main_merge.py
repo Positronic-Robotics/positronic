@@ -148,6 +148,7 @@ BLOCKED = [
     f'git -C {INFRA} push --repo={POSITRONIC_URL} HEAD:main',
     f'git -C {INFRA} push https://github.com/Positronic-Robotics/positronic HEAD:main',
     f'git -C {INFRA} push {CLONE} HEAD:main',  # local-path destination, resolved via its origin
+    f'git -C {INFRA} push ../positronic HEAD:main',  # a relative path is read from the directory of the push
     f'git -C {INFRA} push just-added-remote HEAD:main',  # unresolvable remote name
     # a failed cd leaves the shell in the guarded repo, so the later push runs there
     'cd /missing; git push',
@@ -196,6 +197,7 @@ ALLOWED = [
     # a different-origin repo runs its own push contract
     f'git -C {INFRA} push',
     f'git -C {INFRA} push origin main',
+    f'git -C {INFRA} push ../agent_infra HEAD:main',  # a relative path is read from the directory of the push
     f'git -C {INFRA} commit --amend --no-edit',
     f'cd {INFRA} && git add x && git commit -m "msg" && git push',
     f'git -C {INFRA} push origin HEAD:main',

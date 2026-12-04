@@ -792,7 +792,8 @@ def _push_dest_slug(inv_dir: Path | None, rest: list[str], git: GitInfo) -> str:
     if remote.startswith('file://'):
         remote = remote[len('file://') :]
     if remote.startswith(('/', './', '../', '~')):
-        return repo_slug(git.origin_url(expand_home(remote)))
+        # git reads a relative path from the directory the push runs in.
+        return repo_slug(git.origin_url(inv_dir / expand_home(remote))) if inv_dir is not None else ''
     if '://' in remote or re.match(r'^[^/\s]+@[^/\s]+:', remote):
         return repo_slug(remote)
     if inv_dir is None:
