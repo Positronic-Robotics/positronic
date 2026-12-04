@@ -4,7 +4,7 @@
 ``dropped_records``.
 
 The reader finds the samples of each step of a record by the step number on ``harness.step``. The steps are the numbers
-from 0 to the highest step number of a label sample. Each run of consecutive steps whose source (``control_steps``)
+from 0 to the highest step number of a label sample. Each run of consecutive steps whose source (``step_sources``)
 names the manager, the teleoperator, and whose instruction (``eval.instruction``) is the same becomes one training
 episode. A step of a hold has the source ``none``, so it is in no run. The ``task`` of an
 episode is its instruction, and its ``record_uid`` is the uid of the record. A record can give more than one training
@@ -35,7 +35,7 @@ from positronic.dataset.episode import META_UID, Episode, EpisodeContainer
 from positronic.dataset.signal import Signal
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WORLD
 from positronic.eval import keys as eval_keys
-from positronic.policy.control import control_steps
+from positronic.policy.control import step_sources
 from positronic.policy.dagger import MANAGER
 
 # The uid of the record that a training episode comes from, a static item of the episode.
@@ -116,7 +116,7 @@ def teleoperator_runs(record: Episode, observations: Collection[str], labels: Se
     name is one of ``observations``, or one of them with a suffix that starts with ``.``."""
     if not labels:
         raise ValueError('The reader takes at least one label')
-    sources = control_steps(record).source
+    sources = step_sources(record)
     if MANAGER not in sources:
         return []
     signals = record.signals

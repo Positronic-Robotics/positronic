@@ -302,15 +302,14 @@ Each step of a record has these outputs of the `Dagger` and of `SwitchHold`, und
 
 The static item `inference.policy.control.end.<source>` holds the `PolicyEnd` of the source that ended the episode.
 
-`control_steps` ([`policy/control.py`](../policy/control.py)) reads the source and the events of each step by its
-`harness.step`. The DAgger reader puts each run of `manager` steps in a training episode. For a `record` of a round:
+`step_sources` and `step_events` ([`policy/control.py`](../policy/control.py)) read the source and the events of each
+step by its `harness.step`. The DAgger reader puts each run of `manager` steps in a training episode. For a `record` of a round:
 
 ```python
-from positronic.policy.control import control_steps
+from positronic.policy.control import step_events, step_sources
 
-steps = control_steps(record)
-manager_steps = [k for k, source in enumerate(steps.source) if source == 'manager']
-holds = [(k, event.role, event.cause) for k, events in enumerate(steps.events) for event in events]
+manager_steps = [k for k, source in enumerate(step_sources(record)) if source == 'manager']
+holds = [(k, event.role, event.cause) for k, events in enumerate(step_events(record)) for event in events]
 ```
 
 ## A rehearsal in simulation

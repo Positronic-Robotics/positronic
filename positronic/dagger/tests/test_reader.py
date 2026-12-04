@@ -75,7 +75,7 @@ def test_the_readme_example_gives_the_steps_of_the_manager_and_the_hold_events_o
     hold = Event(kind='hold', role=TELEOPERATOR, cause='it has no command yet')
     record = write_record(tmp_path, [POLICY, NO_SOURCE, TELEOPERATOR, TELEOPERATOR, POLICY], events={1: hold})
     readme = (Path(__file__).parents[1] / 'README.md').read_text()
-    (example,) = [block for block in re.findall(r'```python\n(.*?)```', readme, re.S) if 'control_steps' in block]
+    (example,) = [block for block in re.findall(r'```python\n(.*?)```', readme, re.S) if 'step_events' in block]
 
     names = {'record': record}
     exec(example, names)

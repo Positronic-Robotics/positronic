@@ -164,7 +164,7 @@ as the table above says. A session in MuJoCo with
 
 1. Press B: Ready. The trial starts.
 2. The base asks to approve. The robot holds. The headset shows "Help request" on red, the reason of the request, and
-   "Press B: Yes. Press the stick: No".
+   "Press B/Circle: Yes. Press the stick: No".
 3. When the headset loses the connection, the request still waits and the robot still holds.
 4. Press B for Yes, or press the stick for No. The press does not hold, so it does not end the trial. The base gets the
    answer and drives again.
@@ -172,7 +172,7 @@ as the table above says. A session in MuJoCo with
 6. Press A again to hand back. The base gets the hand back and drives again.
 
 While an approve request waits, a press of B or of the stick is an answer and nothing else. The headset then does not
-show "Hold B: Complete". While no request waits, or while a takeover request waits, each button does what the table
+show "Hold B/Circle: Complete". While no request waits, or while a takeover request waits, each button does what the table
 above says. A press counts only when the next frame request holds the request that the headset showed, with the same
 `n`. Each frame element after a press carries that press, so a dropped element loses no answer. The selector ends only
 the request with the `n` of the press. So a frame element that comes late, after its request ended, answers no other

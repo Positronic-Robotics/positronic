@@ -1,7 +1,7 @@
 """The license rule: training data keeps a record only when each source that drove has a license that the caller
 allows.
 
-The sources are the names in the source of each step (``control_steps``), such as the base, the policy of the round, and
+The sources are the names in the source of each step (``step_sources``), such as the base, the policy of the round, and
 the manager, the teleoperator. A step of a hold has the source ``none``, which is not a source. The license of a source
 is in its metadata in the record, under ``inference.policy.<source>``: at ``license``, from the ``meta()`` of a local
 source, and at ``server.license``, from the server metadata of a remote source::
@@ -15,7 +15,7 @@ from collections.abc import Collection
 
 from positronic.dagger.keys import NO_LICENSE
 from positronic.dataset.episode import Episode
-from positronic.policy.control import NO_SOURCE, control_steps
+from positronic.policy.control import NO_SOURCE, step_sources
 from positronic.policy.keys import LICENSE, POLICY_META, SERVER
 
 
@@ -47,7 +47,7 @@ class LicenseRule:
     @staticmethod
     def _sources(record: Episode) -> set[str]:
         """The name of each source that drove in ``record``."""
-        return set(control_steps(record).source) - {NO_SOURCE}
+        return set(step_sources(record)) - {NO_SOURCE}
 
     @staticmethod
     def _licenses(record: Episode, name: str) -> list[str]:

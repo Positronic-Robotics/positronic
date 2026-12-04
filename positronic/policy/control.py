@@ -3,17 +3,19 @@
 A selector picks one of its named sources at each step, or a mix of two. It records the name, or ``MIX``, as
 ``CONTROL_SOURCE``, the outputs of each source under its name, and the commands of a source that did not drive under
 ``SHADOW``. Each source observes the state of the help request of a driver. ``step_sources`` reads the source of
-each step of a record by its ``harness.step``::
+each step of a record by its ``harness.step``, and ``step_events`` reads the events of each step::
 
     sources = step_sources(episode)
-    sources[k]  # 'base' or 'manager'
+    sources[k]  # 'base', 'manager' or 'none'
+    step_events(episode)[k]  # (Event(kind='hold', role='manager', cause='...'),) or ()
 """
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from positronic.dataset.episode import META_UID, Episode
 from positronic.dataset.serializers import Serializers, expand_suffixed
@@ -34,6 +36,8 @@ NO_SOURCE = 'none'
 CONTROL_USES = f'{CONTROL}.uses'
 # The share of the second source of the mix in the command samples, on each step that a pick rule mixes.
 CONTROL_WEIGHT = f'{CONTROL}.weight'
+# The events of a step, as a JSON list of ``Event``. A step with no event has no sample.
+CONTROL_EVENT = f'{CONTROL}.event'
 # The JSON of the ``Help`` that starts to wait at this step.
 CONTROL_HELP = f'{CONTROL}.help'
 # The JSON of the ``HelpResult`` that ends the request at this step.
@@ -45,6 +49,24 @@ CONTROL_WAITING_HELP = f'{CONTROL}.waiting_help'
 # The observation key that holds the JSON of the last ``HelpResult``. It is absent before the first result.
 CONTROL_LAST_HELP_ANSWER = f'{CONTROL}.last_help_answer'
 SHADOW = 'shadow'
+
+
+class Event(BaseModel):
+    """A fact about the control of a step that its source does not show: a ``hold`` of the commands of the source
+    ``role``."""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    kind: Literal['hold']
+    role: str
+    cause: str
+
+
+_EVENTS = TypeAdapter(tuple[Event, ...])
+
+
+def encode_events(events: Sequence[Event]) -> str:
+    return _EVENTS.dump_json(tuple(events)).decode()
 
 
 def source_outputs(source: str, outputs: Mapping[str, Any]) -> dict[str, Any]:
@@ -81,3 +103,13 @@ def step_sources(episode: Episode) -> tuple[str, ...]:
             f'In the record {episode.meta.get(META_UID)}, {name} has not one sample at {HARNESS_STEP}={wrong[0]}'
         )
     return tuple(signal.values())
+
+
+def step_events(episode: Episode) -> tuple[tuple[Event, ...], ...]:
+    """The events of each step of ``episode``, by its ``harness.step``. A record with no source has no steps."""
+    events: list[tuple[Event, ...]] = [()] * len(step_sources(episode))
+    if (name := f'{OUTPUT_PREFIX}{CONTROL_EVENT}') in episode:
+        recorded = episode[name]
+        for step, text in zip(recorded.timestamps(HARNESS_STEP), recorded.values(), strict=True):
+            events[step] = _EVENTS.validate_json(text)
+    return tuple(events)

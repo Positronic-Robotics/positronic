@@ -16,7 +16,7 @@ from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.signal import Signal
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
 from positronic.eval import keys as eval_keys
-from positronic.policy.control import CONTROL_EVENT, CONTROL_SOURCE, Event, control_steps, encode_events
+from positronic.policy.control import CONTROL_EVENT, CONTROL_SOURCE, Event, encode_events, step_sources
 from positronic.policy.dagger import BASE, MANAGER
 from positronic.policy.keys import LICENSE, OUTPUT_PREFIX, POLICY_META
 
@@ -95,4 +95,4 @@ def step_numbers(signal: Signal) -> list[int]:
 
 def owners(record: Episode) -> list[str]:
     """The source of each run of steps of ``record`` that have one source."""
-    return [source for source, _ in groupby(control_steps(record).source)]
+    return [source for source, _ in groupby(step_sources(record))]

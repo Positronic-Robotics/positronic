@@ -248,6 +248,20 @@ def test_two_sources_with_one_name_fail():
         Selector(Source('model', Role.DRIVER, Script('a', [])), Source('model', Role.HELPER, Script('b', [])), pick=min)
 
 
+def test_a_selector_with_a_real_time_source_is_real_time():
+    class Person(Script):
+        @property
+        def real_time(self):
+            return True
+
+    def selector(model, person):
+        return Selector(Source('model', Role.DRIVER, model), Source('person', Role.HELPER, person), pick=min)
+
+    assert selector(Script('model', []), Person('person', [])).real_time
+    assert selector(Person('model', []), Script('person', [])).real_time
+    assert not selector(Script('model', []), Script('person', [])).real_time
+
+
 @pytest.mark.parametrize('name', [control.CONTROL, control.SHADOW, policy_keys.TYPE, policy_keys.NEEDS, EE_FRAMES])
 def test_a_source_under_a_name_that_the_selector_writes_fails(name):
     with pytest.raises(ValueError, match='a name that the selector writes'):
