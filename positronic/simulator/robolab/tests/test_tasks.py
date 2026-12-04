@@ -22,11 +22,14 @@ from positronic import geom, keys
 from positronic.cfg.eval.sim import robolab as robolab_cfg
 from positronic.dataset.serializers import expand_suffixed
 from positronic.drivers.roboarm import command as roboarm_command
+from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.models import bundled_franka_model
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.proxy import RemoteEnvControlSystem
 from positronic.simulator.robolab import keys as robolab_keys
 from positronic.simulator.robolab.adapter import RobolabDroidAdapter, RobolabYamAdapter
+from positronic.simulator.robolab.scene_key import SceneKey, scene_key
 
 
 class _Listing:
@@ -77,13 +80,21 @@ def test_the_adapter_names_a_task_the_way_the_reset_token_does():
     assert params == [
         {eval_keys.TASK: 'AnimalsInBinTask', robolab_keys.EPISODE_LENGTH: 90.0, robolab_keys.INSTRUCTION_TYPE: 'vague'}
     ]
-    token = adapter.reset_token(params[0])
-    assert token == {robolab_keys.TOKEN_TASK: 'AnimalsInBinTask', robolab_keys.TOKEN_INSTRUCTION_TYPE: 'vague'}
+    token = adapter.reset_token({**params[0], robolab_keys.CAMERAS: robolab_keys.WRIST_LEFT})
+    assert token == {
+        robolab_keys.TOKEN_TASK: 'AnimalsInBinTask',
+        robolab_keys.TOKEN_INSTRUCTION_TYPE: 'vague',
+        robolab_keys.TOKEN_CAMERAS: robolab_keys.WRIST_LEFT,
+    }
 
 
 def test_the_reset_token_carries_an_episode_length_only_when_one_replaces_the_budget():
     adapter = RobolabDroidAdapter({keys.EXTERIOR_IMAGE: 'over_shoulder_left_camera'})
-    params = {eval_keys.TASK: 'AnimalsInBinTask', robolab_keys.INSTRUCTION_TYPE: 'default'}
+    params = {
+        eval_keys.TASK: 'AnimalsInBinTask',
+        robolab_keys.INSTRUCTION_TYPE: 'default',
+        robolab_keys.CAMERAS: robolab_keys.WRIST_LEFT,
+    }
 
     budget = adapter.reset_token({**params, robolab_keys.EPISODE_LENGTH: 90.0})
     override = adapter.reset_token({
@@ -94,6 +105,26 @@ def test_the_reset_token_carries_an_episode_length_only_when_one_replaces_the_bu
 
     assert robolab_keys.TOKEN_EPISODE_LENGTH_S not in budget
     assert override[robolab_keys.TOKEN_EPISODE_LENGTH_S] == 240.0
+
+
+@pytest.mark.parametrize('cameras', list(robolab_keys.CAMERA_SETS))
+def test_each_reset_token_names_the_camera_set_of_its_eval(listing, cameras):
+    trials = list(robolab_cfg.benchmark.override(cameras=cameras).instantiate().tasks())
+    adapter = RobolabDroidAdapter({})
+
+    tokens = [adapter.reset_token(trial.prepare_args[eval_keys.SCENE]) for trial in trials]
+    assert [token[robolab_keys.TOKEN_CAMERAS] for token in tokens] == [cameras, cameras]
+
+
+def test_two_camera_sets_of_one_task_have_two_scene_keys():
+    adapter = RobolabDroidAdapter({})
+    params = {eval_keys.TASK: 'BananaInBowlTask', robolab_keys.INSTRUCTION_TYPE: 'default'}
+
+    def key(cameras: str) -> SceneKey:
+        return scene_key(adapter.reset_token({**params, robolab_keys.CAMERAS: cameras}), 4)
+
+    assert key(robolab_keys.WRIST_LEFT_RIGHT) != key(robolab_keys.EXTERIOR_PAIR_WRIST)
+    assert key(robolab_keys.WRIST_LEFT_RIGHT) == key(robolab_keys.WRIST_LEFT_RIGHT)
 
 
 def test_the_env_answers_which_tasks_the_sweep_runs(asked):
@@ -113,6 +144,7 @@ def test_the_env_answers_which_tasks_the_sweep_runs(asked):
         eval_keys.TASK: 'BananaInBowlTask',
         robolab_keys.EPISODE_LENGTH: 50.0,
         robolab_keys.INSTRUCTION_TYPE: 'specific',
+        robolab_keys.CAMERAS: robolab_keys.WRIST_LEFT_RIGHT,
     }
 
 
@@ -237,13 +269,19 @@ def test_a_horizon_and_a_timeout_must_be_finite_and_positive(arg, value):
         ({protocol.FRAME_DONE: True, protocol.FRAME_SUCCESS: False}, {eval_keys.SUCCESS: False}),
         (
             {protocol.FRAME_DONE: True, protocol.FRAME_SUCCESS: False, robolab_keys.FRAME_FAULT: 'not finite'},
-            {eval_keys.SUCCESS: False, robolab_keys.FAULT: 'not finite'},
+            {eval_keys.SUCCESS: False, eval_keys.FAULT: 'not finite'},
         ),
     ],
     ids=['running', 'success', 'failure', 'fault'],
 )
 def test_the_terminal_payload_carries_the_verdict_and_a_fault(frame, recorded):
     assert RobolabDroidAdapter({}).terminal(frame) == recorded
+
+
+def test_a_droid_eval_carries_the_rig_model_that_the_env_server_cannot_build():
+    static_meta = robolab_cfg.banana_in_bowl.instantiate().embodiment.static_meta
+
+    assert static_meta[roboarm_keys.URDF] == bundled_franka_model()[roboarm_keys.URDF]
 
 
 def test_a_yam_eval_drives_both_arms_and_reads_the_three_yam_cameras(listing):

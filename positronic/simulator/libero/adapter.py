@@ -23,7 +23,7 @@ from positronic.simulator.mujoco.sim import MujocoFrankaState
 class LiberoAdapter(WireCommandAdapter):
     def __init__(self, camera_dict: dict[str, str]):
         # TODO(#557): LIBERO's grip site is taken to be the sim panda's ``EE_LINK``, and the two diverge.
-        super().__init__(PANDA_HAND_FRAME)
+        super().__init__({None: PANDA_HAND_FRAME})
         self._camera_dict = camera_dict  # logical observation name -> the LIBERO obs image key
 
     def task_params(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -53,7 +53,8 @@ class LiberoAdapter(WireCommandAdapter):
         ee_pose = self._measure(
             geom.Transform3D(
                 raw_obs[protocol.OBS_EEF_POS], geom.Rotation.from_quat_xyzw(raw_obs[protocol.OBS_EEF_QUAT])
-            )
+            ),
+            raw_obs[protocol.OBS_JOINT_POS],
         )
         state = MujocoFrankaState()
         state.encode(raw_obs[protocol.OBS_JOINT_POS], raw_obs[protocol.OBS_JOINT_VEL], ee_pose)

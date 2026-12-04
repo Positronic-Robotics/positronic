@@ -8,7 +8,8 @@ benchmark ships one adapter (``vendors/``-style); the native ``MujocoSim`` fixtu
 """
 
 from abc import ABC, abstractmethod
-from typing import Any, final
+from collections.abc import Mapping, Sequence
+from typing import Any, NamedTuple, final
 
 import numpy as np
 
@@ -19,7 +20,11 @@ from positronic.simulator.env_server import protocol
 
 
 class EnvAdapter(ABC):
-    """The mappings between the canonical embodiment contract and an env's raw wire payloads."""
+    """The mappings between the canonical embodiment contract and an env's raw wire payloads.
+
+    ``arms`` and ``grip_arms`` state the arms of the robot and the arms with a grip; the embodiment names its channels
+    from them.
+    """
 
     @abstractmethod
     def task_params(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -31,6 +36,16 @@ class EnvAdapter(ABC):
 
         Called at each trial start; clear any per-trial command state here.
         """
+
+    @property
+    @abstractmethod
+    def arms(self) -> Sequence[str | None]:
+        """The arms of the robot, as its channels name them. The arm of a one-arm robot is None."""
+
+    @property
+    @abstractmethod
+    def grip_arms(self) -> Sequence[str | None]:
+        """The arms in ``arms`` that have a grip channel."""
 
     def check_reset(self, params: dict[str, Any], frame: dict[str, Any]) -> None:
         """Raise when the env's reset answer ``frame`` does not serve the trial ``params``. Any answer serves here."""
@@ -63,7 +78,8 @@ class EnvAdapter(ABC):
 
         ``done`` is truthy-valued: a non-empty payload ends the trial and is recorded into the episode's
         static data; ``None`` or an empty ``{}`` keeps it running. ``{}`` is reserved as the non-terminal
-        value ``reset`` republishes to clear the prior trial's terminal.
+        value ``reset`` republishes to clear the prior trial's terminal. Each name of the payload is under
+        ``eval_keys.NAMESPACE``.
         """
 
 
@@ -118,31 +134,70 @@ def _wire_command(cmd: Any) -> dict[str, Any]:
     return wire
 
 
+class _Measured(NamedTuple):
+    """What the env last measured of one arm, in the frame it measures and drives."""
+
+    pose: geom.Transform3D
+    joints: np.ndarray
+
+
 class WireCommandAdapter(EnvAdapter):
     """An adapter whose action is one wire payload per command channel.
 
     The command side of every remote benchmark adapter: it holds an absolute setpoint until the next command
-    arrives and fires a relative delta once. All action *encoding* — how the tagged command becomes the env's
-    native action — stays server-side with the env's own model. Subclasses implement ``_reset_token`` (the
-    base clears the per-trial command state around it) and keep the task, observation and terminal mappings
-    to themselves.
+    arrives. A joint delta becomes the absolute target ``q + delta`` at the measured joints and is held the same
+    way, as the arm's driver holds it. A Cartesian delta fires once. All action *encoding* — how the tagged
+    command becomes the env's native action — stays server-side with the env's own model. Subclasses implement
+    ``_reset_token`` (the base clears the per-trial command state around it) and keep the task, observation and
+    terminal mappings to themselves.
     """
 
-    def __init__(self, env_control_frame: geom.Transform3D | None = None):
-        """``env_control_frame`` places the frame the env measures and drives relative to the embodiment's
-        ``GRIPPER_SITE``; the adapter re-expresses outgoing commands into it, and observations back out of it."""
-        self.env_control_frame = env_control_frame if env_control_frame is not None else geom.Transform3D.identity
-        self._measured: dict[str, geom.Transform3D] = {}  # the last pose the env measured, per command channel
+    def __init__(
+        self,
+        control_frames: Mapping[str | None, geom.Transform3D] | None = None,
+        grip_arms: Sequence[str | None] | None = None,
+    ):
+        """``control_frames`` gives, for each arm of the robot, the frame that the env measures and drives the arm at,
+        measured from the embodiment's ``GRIPPER_SITE``. The arm of a one-arm robot is None. None gives one arm at
+        ``GRIPPER_SITE``. The adapter moves each command of an arm into its frame, and each observation out of it.
+        ``grip_arms`` names the arms that have a grip channel, and None names each arm."""
+        frames = {None: geom.Transform3D.identity} if control_frames is None else control_frames
+        self._arms = tuple(frames)
+        self._grip_arms = self._arms if grip_arms is None else tuple(grip_arms)
+        if unknown := [arm for arm in self._grip_arms if arm not in self._arms]:
+            raise ValueError(f'grip_arms names {unknown}, which are not in the arms {list(self._arms)}')
+        self._control_frames = {keys.arm_channel(keys.ROBOT_COMMAND, arm): frame for arm, frame in frames.items()}
+        self._measured: dict[str, _Measured] = {}  # per command channel
         self._reset_command_state()
 
-    def _measure(self, env_pose: geom.Transform3D, arm: str | None = None) -> geom.Transform3D:
-        """The pose the env measures for ``arm``, at ``GRIPPER_SITE``. It also anchors that arm's next Cartesian
-        delta.
+    @property
+    def arms(self) -> Sequence[str | None]:
+        return self._arms
+
+    @property
+    def grip_arms(self) -> Sequence[str | None]:
+        return self._grip_arms
+
+    def control_frame(self, arm: str | None = None) -> geom.Transform3D:
+        """The frame that the env measures and drives ``arm`` at, measured from ``GRIPPER_SITE``."""
+        return self._channel_frame(keys.arm_channel(keys.ROBOT_COMMAND, arm))
+
+    def _channel_frame(self, channel: str) -> geom.Transform3D:
+        if channel not in self._control_frames:
+            arms = ', '.join(map(repr, self._arms))
+            one_arm = ' (the arm of a one-arm robot)' if self._arms == (None,) else ''
+            raise ValueError(f'no arm has the command channel {channel!r}; the arms are {arms}{one_arm}')
+        return self._control_frames[channel]
+
+    def _measure(self, env_pose: geom.Transform3D, joints: np.ndarray, arm: str | None = None) -> geom.Transform3D:
+        """The pose the env measures for ``arm``, at ``GRIPPER_SITE``. The pose and ``joints`` also anchor that
+        arm's next delta.
 
         ``arm`` is None on a one-arm robot, whose command channel has the bare name.
         """
-        self._measured[keys.arm_channel(keys.ROBOT_COMMAND, arm)] = env_pose
-        return env_pose * self.env_control_frame.inv
+        channel = keys.arm_channel(keys.ROBOT_COMMAND, arm)
+        self._measured[channel] = _Measured(env_pose, np.array(joints))
+        return env_pose * self._channel_frame(channel).inv
 
     def _reset_command_state(self) -> None:
         self._held: dict[str, Any] = {}  # last command per channel — re-sent until the next one arrives
@@ -162,14 +217,30 @@ class WireCommandAdapter(EnvAdapter):
                 self._held[name] = msg.data
         return {name: self._channel_payload(name) for name in commands}
 
+    @staticmethod
+    def _joint_target(measured: _Measured | None, delta: np.ndarray) -> np.ndarray:
+        """The absolute joint target of ``delta`` applied at the measured joints."""
+        if measured is None:
+            raise ValueError('a JointDelta needs the measured joints first')
+        delta = np.asarray(delta, dtype=np.float64)
+        if delta.shape != measured.joints.shape:
+            raise ValueError(f'joint delta {delta.shape} vs measured joints {measured.joints.shape}')
+        return measured.joints + delta
+
     def _channel_payload(self, name: str) -> Any:
         if not keys.is_robot_command(name):
             return self._held.get(name, 0.0)
-        # The server maps the held command into its controller's action. A delta — Cartesian or joint — is a
-        # one-shot relative motion, forwarded once then dropped: re-sending a stale delta would re-compose it
-        # against the moving arm every tick (the eef drifts, or the joints walk toward their limits), so after
-        # one step the arm holds its measured pose.
+        # The server maps the held command into its controller's action. Re-sending a stale delta would
+        # re-compose it against the moving arm every tick, so a delta is never held as a delta.
         cmd = self._held.get(name)
-        if isinstance(cmd, roboarm_command.CartesianDelta | roboarm_command.JointDelta):
-            self._held.pop(name)
-        return _wire_command(_in_env_control_frame(cmd, self.env_control_frame, self._measured.get(name)))
+        measured = self._measured.get(name)
+        match cmd:
+            case roboarm_command.JointDelta(velocities, mode):
+                # The driver's target ``q + delta`` holds until the next command, so a gap between commands
+                # does not move the arm under a torque the target does not balance.
+                cmd = self._held[name] = roboarm_command.JointPosition(self._joint_target(measured, velocities), mode)
+            case roboarm_command.CartesianDelta():
+                # A one-shot relative motion, forwarded once then dropped: after it the arm holds its measured pose.
+                self._held.pop(name)
+        pose = None if measured is None else measured.pose
+        return _wire_command(_in_env_control_frame(cmd, self._channel_frame(name), pose))

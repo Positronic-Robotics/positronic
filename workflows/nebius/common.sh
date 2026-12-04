@@ -16,7 +16,26 @@ SUBNET_ID="${NEBIUS_SUBNET_ID:-vpcsubnet-e00pk1j1x6hjmr4m92}"
 
 # Shared filesystem (RWX) holding the uv / HF / openpi caches across cold starts. An ID, not a name
 # — `--volume` rejects names. pos3's cache stays on local disk (~/.cache/positronic/s3).
-CACHE_FS="${NEBIUS_CACHE_FS:-computefilesystem-e00f6jyfr5wkawyrab}"
+CACHE_FS="${NEBIUS_CACHE_FS:-}"
+
+require_cache_fs() {
+  if [ -z "$CACHE_FS" ]; then
+    echo "NEBIUS_CACHE_FS is not set. Create a shared filesystem (workflows/nebius/README.md" \
+      "§ Shared cache filesystem) and export its ID." >&2
+    exit 1
+  fi
+}
+
+# The endpoint of the checkpoint store, which pos3 reaches as `s3://store@...`. No default: the deployment owns it.
+STORE_ENDPOINT="${POSITRONIC_STORE_ENDPOINT:-}"
+
+require_store_endpoint() {
+  if [ -z "$STORE_ENDPOINT" ]; then
+    echo "POSITRONIC_STORE_ENDPOINT is not set. Export the endpoint of your checkpoint store" \
+      "(workflows/nebius/README.md § One-time setup)." >&2
+    exit 1
+  fi
+}
 
 # Docker image tag every job and endpoint pulls. `make push-*` only updates `:latest` under CI;
 # locally it pushes `:<branch>`/`:<sha>`. To run a branch build: `make push-<x> IMAGE_TAG=<branch>`
@@ -41,4 +60,9 @@ S3_ENV_FLAGS=(
   --env-secret AWS_SECRET_ACCESS_KEY=positronic-serverless-aws-secret-access-key
   --env AWS_ENDPOINT_URL=https://storage.eu-north1.nebius.cloud:443
   --env AWS_DEFAULT_REGION=eu-north1
+  # The checkpoint store, which pos3 reaches as `s3://store@...`. `write_store_profile` in
+  # `positronic_model_server.store_profile` writes the pos3 profile from these three variables.
+  --env-secret POSITRONIC_STORE_ACCESS_KEY_ID=positronic-serverless-store-access-key-id
+  --env-secret POSITRONIC_STORE_SECRET_ACCESS_KEY=positronic-serverless-store-secret-access-key
+  --env "POSITRONIC_STORE_ENDPOINT=${STORE_ENDPOINT}"
 )

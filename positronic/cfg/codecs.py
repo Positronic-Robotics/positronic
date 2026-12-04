@@ -1,5 +1,8 @@
 """Configuration for policy codecs (observation encoders and action decoders)."""
 
+from functools import reduce
+from operator import and_
+
 import configuronic as cfn
 
 from positronic import geom, keys
@@ -23,6 +26,7 @@ from positronic.policy.codecs import (
     Resample,
     SetControlMode,
 )
+from positronic.policy.codecs.action import AbsoluteJointsAction
 from positronic.policy.codecs.image import image_observation as image_inference
 from positronic.policy.codecs.observation import TASK_FIELD, StateObservationCodec
 from positronic.policy.compatibility import WithTraining
@@ -126,19 +130,23 @@ def absolute_pos_action(rotation_rep: str | None, tgt_ee_pose_key: str, tgt_grip
     return AbsolutePositionAction(tgt_ee_pose_key, tgt_grip_key, rotation_rep=rot_rep)
 
 
+def joint_actions_for_arms(arms, num_joints):
+    """Decode each named arm's joint targets and grip independently."""
+    return reduce(and_, (AbsoluteJointsAction(channel_suffix=arm, num_joints=num_joints) for arm in arms))
+
+
 @cfn.config(num_joints=7)
 def absolute_joints_action(tgt_joints_key: str, tgt_grip_key: str, num_joints: int):
     """Absolute joint position action codec."""
-    from positronic.policy.codecs.action import AbsoluteJointsAction
 
     return AbsoluteJointsAction(tgt_joints_key, tgt_grip_key, num_joints=num_joints)
 
 
-@cfn.config(num_joints=7)
-def joint_delta_action(num_joints: int):
+@cfn.config(num_joints=7, channel_suffix=None)
+def joint_delta_action(num_joints: int, channel_suffix: str | None):
     from positronic.policy.codecs.action import JointDeltaAction
 
-    return JointDeltaAction(num_joints=num_joints)
+    return JointDeltaAction(num_joints=num_joints, channel_suffix=channel_suffix)
 
 
 @cfn.config()

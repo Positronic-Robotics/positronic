@@ -11,7 +11,7 @@ You ship a new checkpoint and want a clean answer to one question: is it actuall
 - **One checkpoint, every target.** Sim: LIBERO, RoboLab (NVIDIA Isaac Lab), MolmoSpaces. Real hardware: the DROID setup (Franka FR3 + Robotiq 2F-85), bimanual next. Serve a DROID policy once and it runs across all of them, and on the rig, with nothing to port. Sim for cheap, broad iteration; real hardware as ground truth.
 - **Blinded A/B.** Your checkpoint against your own previous checkpoints, or against our maintained baselines (π0.5, GR00T, SmolVLA, ACT) — randomized and blinded, so lighting and setup drift don't bias the result.
 - **Every run returned.** Multi-view video, full telemetry, and the complete run dataset — not just a success rate. Yours to analyze.
-- **Latency-honest execution.** On real hardware, inference and network delay are real — a slow model is scored as slow. Sim charges the model's measured inference time too, so sim scores reflect the delay the robot would actually feel — something sim-only harnesses can't model. Pass `--charge_inference_time=False` to pause the world during inference instead, which scores a slow model as if it answered at once.
+- **Latency-honest execution.** On real hardware, inference and network delay are real — a slow model is scored as slow. Sim charges the model's measured inference time too, so sim scores reflect the delay the robot would actually feel — something sim-only harnesses can't model. Pass `--inference_charge=none` to pause the world during inference instead, which scores a slow model as if it answered at once. Pass `--inference_charge=server` to charge only the time that the server reports it computed for each call. The network and a wait at a server that other sessions share then cost the episode nothing. A server that reports no time costs its wall time.
 
 ## How it works
 
@@ -39,7 +39,7 @@ uv run positronic-dataset-viewer --dataset.path=~/evals/libero \
 
 **One server, many targets.** Every target publishes the same observation keys (see [the wire format](connect-your-model.md#the-wire-format)), so a DROID policy served once is scored on LIBERO, RoboLab, MolmoSpaces and our rig without a restart. Running everywhere is not the same as being comparable everywhere: each benchmark points `image.exterior` at its own camera, so a checkpoint scored on a target it was never trained for measures the viewpoint gap as much as the policy. Your own model is served the same way — [Connect your model](connect-your-model.md).
 
-`--eval` takes any target the catalog exposes: a whole benchmark (`.sim.libero.all`), a suite or category (`.sim.robolab.visual`), or one task (`.sim.robolab.banana_in_bowl`). A sim run charges the model's inference time; add `--charge_inference_time=False` to pause the world during inference instead. Every trial is recorded as a Positronic dataset under `--output_dir`, carrying whatever verdict its benchmark reported.
+`--eval` takes any target the catalog exposes: a whole benchmark (`.sim.libero.all`), a suite or category (`.sim.robolab.visual`), or one task (`.sim.robolab.banana_in_bowl`). A sim run charges the model's inference time; add `--inference_charge=none` to pause the world during inference instead. Every trial is recorded as a Positronic dataset under `--output_dir`, carrying whatever verdict its benchmark reported.
 
 `--eval` also takes the name of a public platform eval. The run then uses the config, the arguments and the trials that the platform runs under that name. It runs on the positronic you installed, and it warns when that positronic is not the commit that the platform runs ([Public evals](../client/README.md#public-evals)):
 
@@ -49,7 +49,7 @@ uv run positronic eval run --eval=molmo.franka_pick_mini_smoke \
   --output_dir=~/evals/molmo_smoke
 ```
 
-Real-hardware DROID evals take the same model endpoint, but we run them for you — operated and operator-scored on our fleet, not self-driven in sim. Write to hi@phail.ai for those.
+Real-hardware DROID evals take the same model endpoint. An operator runs and scores them on our robots. File one yourself as an [eval plan](../client/README.md#eval-plans): it names the tasks and your image or server. Credits pay for it, unless your organization is on invoice terms ([Credits and billing](credits-and-billing.md)). Write to hi@phail.ai if you want us to set up the run.
 
 ## What a run cost
 
@@ -62,10 +62,10 @@ scores never do. See [Eval telemetry](telemetry.md).
 
 1. **Run it yourself, in sim.** Self-serve, on your own compute — the reference-policy path above. RoboLab renders in Isaac Sim and wants an RTX-class host.
 2. **Have us run the sim.** Point us at your endpoint and we run the suite on our GPUs and return the runs, so nobody on your side provisions a GPU or installs Isaac.
-3. **Get evaluated on real hardware.** The same endpoint, on our rigs, operated and operator-scored. The first one is on us, with full results back within a day.
+3. **Get evaluated on real hardware.** The same endpoint, on our rigs, operated and operator-scored. File an [eval plan](../client/README.md#eval-plans) yourself. Credits pay for it, unless your organization is on invoice terms. Welcome credits can pay for your first run ([Credits and billing](credits-and-billing.md#credits)).
 4. **Submit a policy image to the platform.** Self-serve: the platform pulls an image that serves your model, runs a named eval on its own GPUs, and scores it. [Submit a policy image](submit-a-policy-image.md) is the path, with a recipe per model family.
 
-The second and the third start at hi@phail.ai.
+Write to hi@phail.ai for the second, or for a third that we set up for you.
 
 ## Public or private
 

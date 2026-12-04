@@ -1,10 +1,10 @@
-import logging
 from enum import Enum
 from typing import Any
 
 import numpy as np
 
 from positronic import geom
+from positronic.utils import check_finite_positive
 
 # The axes of a Quest controller in the frame of the headset, as a teleoperator holds it: x to the right, y back to
 # the teleoperator, z down. A quarter turn about the x axis; checked by an operator on the CRON stand. The default of
@@ -49,11 +49,9 @@ class Tracker:
     def turn_on(self, robot_pos: geom.Transform3D, hand_pos: geom.Transform3D):
         operator = self._operator_position
         if operator is None:
-            logging.info('Ignoring tracking on/off in UMI mode')
             return
 
         self.on = True
-        logging.info('Starting tracking')
         self._axes = operator.rotation
         if self._controller_axes is not None:
             # How far the controller is turned from the way the operator holds it facing ahead, in the robot frame
@@ -65,10 +63,8 @@ class Tracker:
 
     def turn_off(self):
         if self.is_umi_mode:
-            logging.info('Ignoring tracking on/off in UMI mode')
             return
         self.on = False
-        logging.info('Stopped tracking')
 
     def update(self, tracker_pos: geom.Transform3D):
         operator = self._operator_position
@@ -79,6 +75,33 @@ class Tracker:
         shift = axes(tracker_pos.translation - start.translation)
         turn = axes * tracker_pos.rotation * start.rotation.inv * axes.inv
         return geom.Transform3D(self._robot_start.translation + shift, turn * self._robot_start.rotation)
+
+
+class HandFilter:
+    """A first-order low-pass filter on the pose of one hand, on the shift and on the turn, at ``cutoff_hz``. It lags
+    the hand by ``1 / (2 pi cutoff_hz)``. ``step`` skips a pose that is not finite, which would stay in the filter."""
+
+    def __init__(self, cutoff_hz: float):
+        check_finite_positive(cutoff_hz, 'cutoff_hz')
+        self._time_constant = 1.0 / (2.0 * np.pi * cutoff_hz)
+        self._pose: geom.Transform3D | None = None
+        self._at_ns = 0
+
+    def reset(self) -> None:
+        """Start again at the next pose, as when the headset does not track the hand."""
+        self._pose = None
+
+    def step(self, pose: geom.Transform3D, at_ns: int) -> geom.Transform3D | None:
+        """The filtered pose after ``pose`` at the instant ``at_ns``, or None before the first finite pose."""
+        if not (np.all(np.isfinite(pose.translation)) and np.all(np.isfinite(pose.rotation.as_quat))):
+            return self._pose
+        if self._pose is None:
+            self._pose, self._at_ns = pose.copy(), at_ns
+            return self._pose
+        dt = max(at_ns - self._at_ns, 0) / 1e9
+        self._at_ns = at_ns
+        self._pose = self._pose.interpolate(pose, dt / (dt + self._time_constant))
+        return self._pose
 
 
 class OperatorPosition(Enum):

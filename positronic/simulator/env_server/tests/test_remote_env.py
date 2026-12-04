@@ -28,6 +28,7 @@ from positronic.dataset.local_dataset import LocalDataset
 from positronic.drivers.roboarm import command as roboarm_command
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE
+from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
@@ -35,6 +36,7 @@ from positronic.policy.sequential import Sequential
 from positronic.policy.tests.test_harness import StubPolicy
 from positronic.simulator.env_server import launcher, protocol
 from positronic.simulator.env_server.adapter import EnvAdapter, WireCommandAdapter, _in_env_control_frame, _wire_command
+from positronic.simulator.env_server.arm_observations import arm_observations
 from positronic.simulator.env_server.client import _CLOSE_ACK_TIMEOUT, EnvConnection
 from positronic.simulator.env_server.launcher import free_port, serve_subprocess
 from positronic.simulator.env_server.proxy import EnvTask, RemoteEnvControlSystem, remote_embodiment
@@ -385,6 +387,17 @@ class _CommandOnlyAdapter(WireCommandAdapter):
         return None
 
 
+def _two_arm_adapter() -> _CommandOnlyAdapter:
+    return _CommandOnlyAdapter(dict.fromkeys(keys.BIMANUAL_ARMS, geom.Transform3D.identity))
+
+
+class _ArmsAdapter(_CommandOnlyAdapter):
+    """A ``_CommandOnlyAdapter`` that observes the arm state and the grip of each of its arms."""
+
+    def observations(self, raw_obs):
+        return arm_observations(raw_obs, self.arms, self.grip_arms, self._measure)
+
+
 def _held(**channels) -> dict[str, pimm.Message | None]:
     """Command messages keyed by channel; ``None`` is a channel with nothing new."""
     return {name: (None if value is None else pimm.Message(value)) for name, value in channels.items()}
@@ -403,7 +416,7 @@ class TestChannelMapAction:
         assert action[keys.TARGET_GRIP] == 0.4
 
     def test_each_channel_keys_the_map_by_its_own_name(self):
-        adapter = _CommandOnlyAdapter()
+        adapter = _two_arm_adapter()
         commands = _held(**{
             'robot_command.left': roboarm_command.JointPosition(np.zeros(6)),
             'target_grip.left': 0.25,
@@ -417,7 +430,7 @@ class TestChannelMapAction:
         assert action['target_grip.right'] == 0.75
 
     def test_a_channel_with_nothing_new_holds_open(self):
-        adapter = _CommandOnlyAdapter()
+        adapter = _two_arm_adapter()
         commands = _held(**{
             'robot_command.left': roboarm_command.JointPosition(np.zeros(6)),
             'robot_command.right': None,
@@ -433,14 +446,14 @@ class TestChannelMapAction:
         action = adapter.action(_held(**{'hand_command.left': np.arange(16.0)}))
         np.testing.assert_array_equal(action['hand_command.left'], np.arange(16.0))
 
-    def test_a_delta_fires_once_on_its_own_channel_only(self):
-        adapter = _CommandOnlyAdapter()
+    def test_a_cartesian_delta_fires_once_on_its_own_channel_only(self):
+        adapter = _two_arm_adapter()
         commands = _held(**{
-            'robot_command.left': roboarm_command.JointDelta(np.ones(6)),
+            'robot_command.left': roboarm_command.CartesianDelta(geom.Transform3D(np.array([0.0, 0.0, 0.01]))),
             'robot_command.right': roboarm_command.JointPosition(np.zeros(6)),
         })
         action = adapter.action(commands)
-        assert action['robot_command.left'][protocol.COMMAND_TYPE] == protocol.JOINT_DELTA
+        assert action['robot_command.left'][protocol.COMMAND_TYPE] == protocol.CARTESIAN_DELTA
         assert action['robot_command.right'][protocol.COMMAND_TYPE] == protocol.JOINT_POS
         action = adapter.action(_held(**{'robot_command.left': None, 'robot_command.right': None}))
         assert action['robot_command.left'][protocol.COMMAND_TYPE] == protocol.HOLD
@@ -464,7 +477,7 @@ class TestSingleArm:
         assert action[protocol.TARGET_GRIP] == 0.5
 
     def test_it_refuses_a_channel_a_single_arm_env_cannot_drive(self):
-        two_armed = _CommandOnlyAdapter().action(
+        two_armed = _two_arm_adapter().action(
             _held(**{
                 'robot_command.left': roboarm_command.JointPosition(np.zeros(6)),
                 'robot_command.right': roboarm_command.JointPosition(np.zeros(6)),
@@ -477,9 +490,10 @@ class TestSingleArm:
 class TestRemoteEmbodimentChannels:
     """The embodiment names one set of channels per arm, and reports their signals as its static meta."""
 
-    def _embodiment(self, arms):
-        proxy = RemoteEnvControlSystem(_CommandOnlyAdapter(), nullcontext(('localhost', 0)))
-        return remote_embodiment(proxy, {keys.EXTERIOR_IMAGE: 'cam'}, descriptor='remote.test', arms=arms)
+    def _embodiment(self, arms: tuple[str | None, ...], grip_arms: tuple[str | None, ...] | None = None):
+        adapter = _CommandOnlyAdapter(dict.fromkeys(arms, geom.Transform3D()), grip_arms)
+        proxy = RemoteEnvControlSystem(adapter, nullcontext(('localhost', 0)))
+        return remote_embodiment(proxy, {keys.EXTERIOR_IMAGE: 'cam'}, descriptor='remote.test')
 
     def test_each_pose_signal_sits_at_the_gripper_site(self):
         frames = ee_frames(self._embodiment(('left', 'right')).static_meta)
@@ -516,6 +530,22 @@ class TestRemoteEmbodimentChannels:
             'robot_command.left.pose',
             'robot_command.right.pose',
         ]
+
+    def test_an_arm_not_in_the_grip_arms_of_the_adapter_has_no_grip_observation_and_no_grip_command(self):
+        embodiment = self._embodiment(('left', 'right'), grip_arms=('left',))
+        assert set(embodiment.commands) == {'robot_command.left', 'robot_command.right', 'target_grip.left'}
+        assert set(embodiment.observations) == {
+            'robot_state.left',
+            'robot_state.right',
+            'grip.left',
+            keys.EXTERIOR_IMAGE,
+        }
+
+    def test_an_adapter_with_a_grip_arm_that_is_not_an_arm_is_refused(self):
+        with pytest.raises(
+            ValueError, match=r"grip_arms names \['middle'\], which are not in the arms \['left', 'right'\]"
+        ):
+            _CommandOnlyAdapter(dict.fromkeys(('left', 'right'), geom.Transform3D()), ('middle',))
 
 
 def test_a_pinned_control_mode_rides_the_wire():
@@ -586,7 +616,7 @@ class TestEnvControlFrame:
 
         wired = adapter.action({keys.ROBOT_COMMAND: pimm.Message(cmd)})[keys.ROBOT_COMMAND]
 
-        expected = cmd.apply(eef * adapter.env_control_frame.inv) * adapter.env_control_frame
+        expected = cmd.apply(eef * adapter.control_frame().inv) * adapter.control_frame()
         assert wired[protocol.COMMAND_TYPE] == protocol.CARTESIAN
         np.testing.assert_allclose(wired[protocol.COMMAND_POSE], expected.as_vector(self.rotmat), atol=1e-12)
 
@@ -602,9 +632,68 @@ class TestEnvControlFrame:
         }
         reported = adapter.observations(raw)[keys.ROBOT_STATE].ee_pose
         commanded = _in_env_control_frame(
-            roboarm_command.CartesianPosition(reported), adapter.env_control_frame, None
+            roboarm_command.CartesianPosition(reported), adapter.control_frame(), None
         ).pose
         np.testing.assert_allclose(commanded.as_vector(self.rotmat), eef.as_vector(self.rotmat), atol=1e-6)
+
+    def _two_arms(self) -> _ArmsAdapter:
+        """A two-arm adapter whose right arm has a control frame other than the left's."""
+        right = geom.Transform3D(np.array([0.02, -0.03, 0.05]), geom.Rotation.from_euler([0.3, 0.0, -0.4]))
+        return _ArmsAdapter({keys.LEFT_ARM: self.frame, keys.RIGHT_ARM: right})
+
+    @staticmethod
+    def _raw_arms(eef: dict[str, geom.Transform3D]) -> dict:
+        raw = {}
+        for arm, pose in eef.items():
+            raw.update({
+                protocol.arm_channel(protocol.OBS_EEF_POS, arm): pose.translation,
+                protocol.arm_channel(protocol.OBS_EEF_QUAT, arm): pose.rotation.as_quat,
+                protocol.arm_channel(protocol.OBS_JOINT_POS, arm): np.zeros(6),
+                protocol.arm_channel(protocol.OBS_JOINT_VEL, arm): np.zeros(6),
+                protocol.arm_channel(protocol.OBS_GRIP, arm): 0.0,
+            })
+        return raw
+
+    def test_each_arm_composes_a_delta_at_the_pose_its_observation_measured_in_its_own_frame(self):
+        adapter = self._two_arms()
+        eef = {
+            keys.LEFT_ARM: geom.Transform3D(np.array([0.4, 0.1, 0.3]), geom.Rotation.from_euler([0.1, 0.2, 0.3])),
+            keys.RIGHT_ARM: geom.Transform3D(np.array([0.4, -0.2, 0.3]), geom.Rotation.from_euler([0.2, -0.1, 0.0])),
+        }
+        adapter.observations(self._raw_arms(eef))
+        delta = geom.Transform3D(np.array([0.01, -0.02, 0.03]), geom.Rotation.from_euler([0.0, 0.0, 0.2]))
+        cmd = roboarm_command.CartesianDelta(delta)
+        channels = {arm: keys.arm_channel(keys.ROBOT_COMMAND, arm) for arm in keys.BIMANUAL_ARMS}
+
+        action = adapter.action({channel: pimm.Message(cmd) for channel in channels.values()})
+
+        assert not np.allclose(
+            adapter.control_frame(keys.LEFT_ARM).as_matrix, adapter.control_frame(keys.RIGHT_ARM).as_matrix
+        )
+        for arm, channel in channels.items():
+            frame = adapter.control_frame(arm)
+            expected = cmd.apply(eef[arm] * frame.inv) * frame
+            assert action[channel][protocol.COMMAND_TYPE] == protocol.CARTESIAN
+            np.testing.assert_allclose(
+                action[channel][protocol.COMMAND_POSE], expected.as_vector(self.rotmat), atol=1e-12
+            )
+
+    def test_each_arm_reports_and_drives_the_same_frame(self):
+        adapter = self._two_arms()
+        eef = geom.Transform3D(np.array([0.4, 0.1, 0.3]), geom.Rotation.from_euler([0.1, 0.2, 0.3]))
+        obs = adapter.observations(self._raw_arms(dict.fromkeys(keys.BIMANUAL_ARMS, eef)))
+        for arm in keys.BIMANUAL_ARMS:
+            reported = obs[keys.arm_channel(keys.ROBOT_STATE, arm)].ee_pose
+            commanded = _in_env_control_frame(
+                roboarm_command.CartesianPosition(reported), adapter.control_frame(arm), None
+            ).pose
+            np.testing.assert_allclose(commanded.as_vector(self.rotmat), eef.as_vector(self.rotmat), atol=1e-6)
+
+    def test_the_control_frame_of_an_arm_the_adapter_does_not_have_is_refused(self):
+        with pytest.raises(
+            ValueError, match=r"command channel 'robot_command.left'; the arms are None \(the arm of a one-arm robot\)"
+        ):
+            _CommandOnlyAdapter().control_frame(keys.LEFT_ARM)
 
 
 @pytest.mark.timeout(60.0)
@@ -685,6 +774,14 @@ class _CountdownEnv(EnvProtocol):
 
 
 class _CountdownAdapter(EnvAdapter):
+    @property
+    def arms(self) -> tuple[str | None, ...]:
+        return ()
+
+    @property
+    def grip_arms(self) -> tuple[str | None, ...]:
+        return ()
+
     def task_params(self, records):
         return [{eval_keys.TASK: record['name']} for record in records]
 
@@ -812,7 +909,7 @@ def test_a_refused_reset_during_a_live_trial_leaves_the_proxy_stepping_nothing()
 def test_an_env_that_keeps_the_listed_instruction_publishes_no_goal():
     with serve_env(_CountdownEnv()) as (host, port), pimm.World(virtual_time=True) as world:
         proxy = RemoteEnvControlSystem(_CountdownAdapter(), nullcontext((host, port)))
-        goal_rx = world.pair(proxy.goal)
+        goal_rx = world.pair(proxy.instruction)
         scheduler = world.start([proxy])
 
         proxy.reset({eval_keys.SEED: 0})
@@ -846,7 +943,7 @@ def test_each_goal_the_env_reports_reaches_the_goal_signal():
     env = _GoalPerStepEnv()
     with serve_env(env) as (host, port), pimm.World(virtual_time=True) as world:
         proxy = RemoteEnvControlSystem(_CountdownAdapter(), nullcontext((host, port)))
-        goal_rx = world.pair(proxy.goal)
+        goal_rx = world.pair(proxy.instruction)
         scheduler = world.start([proxy])
 
         proxy.reset({eval_keys.SEED: 0})
@@ -977,7 +1074,7 @@ def test_full_chunk_executes_between_replans(env_server, tmp_path):
     policy = raw
     with pos3.mirror():
         ev = remote_stack_cubes_eval(host, port, camera_dict=CAMERAS)
-        task = replace(next(iter(ev.tasks())), timeout_sec=20 * control_dt, charge_inference_time=False)
+        task = replace(next(iter(ev.tasks())), timeout_sec=20 * control_dt, inference_charge=InferenceCharge.NONE)
         trial = number_trials([(task, {eval_keys.SEED: 100})])[0]
         main(policy=policy, evals=[replace(ev, tasks=partial(iter, [trial]))], output_dir=str(tmp_path))
 

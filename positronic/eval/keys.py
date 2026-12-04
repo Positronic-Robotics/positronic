@@ -7,12 +7,16 @@ from eval_vocabulary.episode import BENCHMARK_TASK
 # ``SUCCESS``, which a failure can leave absent, ``ENDED_BY``, who ended it when the env did not, and ``POLICY_END``,
 # what the policy said when it ended it.
 from eval_vocabulary.episode import ENDED_BY as ENDED_BY
-from eval_vocabulary.episode import ENDED_BY_OPERATOR as ENDED_BY_OPERATOR
-from eval_vocabulary.episode import ENDED_BY_POLICY as ENDED_BY_POLICY
 from eval_vocabulary.episode import POLICY_END as POLICY_END
 from eval_vocabulary.episode import SUCCESS as SUCCESS
 from eval_vocabulary.episode import TERMINATED as TERMINATED
 from eval_vocabulary.episode import EndedBy as EndedBy
+
+# The namespace of the names that a trial owns in its record. Each name of a ``done`` payload is under it.
+NAMESPACE = 'eval'
+# The fault of a trial that the env ended because the robot could not go on, as the env names it. Absent for any
+# other trial.
+FAULT = 'eval.fault'
 
 DURATION = 'eval.duration'
 
@@ -30,11 +34,12 @@ JOINT_SIGNALS = 'joint_signals'
 POSE_SIGNALS = 'pose_signals'
 MOUNTS = 'mounts'
 
-# Whether the trial charged each model call the wall time it really took. True on a real rig whatever the
-# task asked, since it cannot hold the world still while the model thinks.
-CHARGE_INFERENCE_TIME = 'eval.charge_inference_time'
-# True when the operator replaced the trial's own instruction. The episode's ``keys.TASK`` holds the text that
-# the policy got.
+# What the trial charged each model call on the episode clock, an ``InferenceCharge`` value. ``wall`` on a real rig
+# whatever the task asked, since it cannot hold the world still while the model thinks.
+INFERENCE_CHARGE = 'eval.inference_charge'
+
+
+# True when the episode started with an operator override of the trial's instruction.
 INSTRUCTION_OVERRIDDEN = 'eval.instruction_overridden'
 INSTRUCTION = vocabulary.INSTRUCTION
 

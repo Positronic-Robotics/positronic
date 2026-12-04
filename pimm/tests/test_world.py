@@ -16,6 +16,7 @@ from contextlib import contextmanager, nullcontext
 from functools import partial
 from multiprocessing.context import SpawnProcess
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -142,7 +143,7 @@ def test_fanout_preserves_emission_but_stamps_each_receiver(monkeypatch):
         return value + 1
 
     wall = iter(range(100, 200))
-    monkeypatch.setattr('pimm.time.time.monotonic_ns', lambda: next(wall))
+    monkeypatch.setattr('pimm.time.time', SimpleNamespace(monotonic=time.monotonic, monotonic_ns=lambda: next(wall)))
     with World(virtual_time=True) as world:
         first_receiver = world.pair(system.emitter, emitter_wrapper=pimm_map(increment))
         second_receiver = world.pair(system.emitter)
@@ -774,6 +775,18 @@ class TestWorld:
 
             emitter.emit('again', time=Time(capture=3))
             assert self._read(reader).data == 'again'
+
+    @pytest.mark.parametrize('transport', [TransportMode.QUEUE, TransportMode.SHARED_MEMORY])
+    def test_a_pipe_carries_a_payload_of_a_module_that_the_manager_process_cannot_import(self, monkeypatch, transport):
+        module = ModuleType('pimm_tests_module_of_this_process_only')
+        payload_type = type('Payload', (DummySMValue,), {'__module__': module.__name__})
+        vars(module)[payload_type.__name__] = payload_type
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        with World() as world:
+            emitter, reader = self._one_mp_pipe(world, transport)
+            emitter.emit(payload_type(2.0))
+            message = self._read(reader)
+            assert (type(message.data), message.data.value) == (payload_type, pytest.approx(2.0))
 
     def test_a_read_during_an_emit_onto_a_full_queue_gets_the_new_message(self, monkeypatch):
         class ReadAfterEachCall:
@@ -1960,7 +1973,7 @@ def test_an_interrupted_sleep_closes_foreground_loops_on_the_owner_thread(monkey
     def interrupted(seconds):
         raise failure
 
-    monkeypatch.setattr(time, 'sleep', interrupted)
+    monkeypatch.setattr('pimm.world.time', SimpleNamespace(sleep=interrupted))
     with pytest.raises(KeyboardInterrupt) as raised:
         with World() as world:
             world.run(Holding())

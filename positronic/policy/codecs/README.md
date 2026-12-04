@@ -63,11 +63,53 @@ Shared conversion settings keep training and inference consistent. Some codecs a
 
 That dual structure is also why codecs **compose**. Each codec is a small piece that owns both directions, and two operators combine them so that the training transform and the inference transform compose together in lock-step:
 
-- `&` (parallel): both sides see the same input and their outputs are merged. The standard pairing is `observation & action` — one encodes what the model sees, the other what it predicts.
+- `&` (parallel) gives both codecs the same input. Encoding and decoding merge dictionaries by key and equal-length
+  timestep lists by index. At a shared leaf, both values must agree exactly, including array shape and dtype.
+  Swapping the codecs gives the same result. A conflict raises an error naming the field or timestep.
 - `|` (sequential): the left codec transforms the data before the right one sees it. Use it for steps that must run first — binarizing the grip signal, or replacing an end-effector target with a joint target (below) — ahead of the observation and action encoders.
 
 Sequential decoding runs in reverse order. For example, `BinarizeGripInference() | action`
 decodes the model output with `action` first, then thresholds the decoded grip.
+
+### Stateful inference codecs
+
+A codec may keep state between calls in a policy run. Its wire spec contains only the configuration needed to
+construct a fresh instance. Each `RemotePolicy` run builds its own declared stack, and each server session owns
+the corresponding receive state. For example, `EncodeVideo` starts each camera stream with a key frame that a
+fresh H.264 decoder can read.
+
+If decoding a request depends on earlier requests, the codec declares `ordered = True`. The remote policy allows
+one inference call in flight for the whole stack. Place the codec inside the inference schedule so its state
+advances only for observations the schedule sends. The server consumes them in order.
+
+If the connection drops before the first answer, the client can replay the first encoded observation on a fresh
+session with matching settings. That observation must be sufficient to initialize the receiver. After an answer,
+a disconnect reaches the caller. Starting another run starts a fresh stream.
+
+Use `ChangesOnly` to encode the initial values of selected fields and each subsequent change.
+Create one `RetainedFields` per server session and use its declaration as the innermost codec, after the schedule
+and model input mapping:
+
+```python
+from positronic_model_server.changes_only import RetainedFields
+
+# In the server session constructor, with the existing inference schedule.
+self.fields = RetainedFields(['prompt', 'goal_image', 'demo'])
+codec_spec = self.fields.client_spec(comparators={'goal_image': 'array_equal'})
+super().__init__(spec.sequence(schedule_spec, codec_spec))
+
+# In Session.infer, before calling the model.
+observation = self.fields.restore(observation)
+```
+
+Each client input supplies every selected field. The first request contains them all. Subsequent requests carry
+the changes, including an explicit `None` to clear a value. All other observation fields travel on every call.
+The server can inspect which fields arrived before restoring them, for example to prepare a changed demo once.
+`ChangesOnly` uses `==` for each field unless its name appears in `comparators`. Here the prompt and demo bytes
+use `==`. The client resolves `'array_equal'` to `np.array_equal` for goal images. The codec keeps references
+to the last included values. Producers must publish a new value when the content changes, for example a fresh
+image array for a new goal.
+Locally constructed codecs can take any equality callable for a field via `ChangesOnly(fields, comparators=...)`.
 
 ## Reusable codec catalog
 
@@ -86,6 +128,7 @@ These are the public codec classes exported by this package. Each name links to 
 |-------|--------------|----------------|
 | [`StateObservationCodec`](observation.py) | Concatenates fields into float32 vectors and carries the task prompt. | Build model state vectors from robot observations. |
 | [`SelectObservationFields`](observation.py) | Selects and renames literal input fields. Contributes no decoded commands. | Build an observation branch that runs beside an action decoder. |
+| [`ChangesOnly`](observation.py) | Encodes selected fields in full once, then includes each field when its value changes. | Reuse per-session values as described in [Stateful inference codecs](#stateful-inference-codecs). |
 | [`RenameObservationFields`](observation.py) | Renames literal top-level inference fields. Training columns and decoded actions pass through. | The model's inference input names differ from the training column names. |
 | [`PackFields`](observation.py) | Arranges model inputs and outputs and adds or removes batch dimensions. | Match the model’s field layout in either direction. |
 
@@ -105,6 +148,12 @@ Decoding runs right-to-left: unpack fields, split timesteps, then construct comm
 
 ### Actions
 
+The absolute and delta action codecs take an optional `channel_suffix` for the default action, command and grip fields. For example,
+`AbsolutePositionAction(channel_suffix='left') & AbsolutePositionAction(channel_suffix='right')` reads `action.left` and
+`action.right`. Each named codec emits commands only when its model fields are present.
+`CartesianDeltaAction(action_key=...)` and `JointPositionAction(joints_key=..., grip_key=...)` use the supplied
+model field names verbatim. The suffix selects their robot command and grip channels.
+
 Each action codec that builds commands from model values also takes `commands_path`. It then encodes the commands at
 that path back into model values, such as an RTC prefix.
 
@@ -113,8 +162,6 @@ that path back into model values, such as an RTC prefix.
 | [`SplitActionChunk`](action.py) | Splits prediction arrays into one record per timestep. | Feed a chunk of predictions to action decoders. |
 | [`AbsolutePositionAction`](action.py) | Builds pose/grip training labels and decodes predictions into `CartesianPosition` commands plus grip. | The model predicts absolute end-effector poses in a chosen rotation representation. |
 | [`AbsoluteJointsAction`](action.py) | Builds joint/grip training labels and decodes predictions into `JointPosition` commands plus grip. | The model predicts absolute joint positions. |
-| [`BimanualJointsAction`](action.py) | Inference: decodes a two-arm action into one `JointPosition` command and one grip target per arm. Per arm, the action holds the joints and then the grip, left arm first. | The model predicts absolute joints for two arms, as MolmoAct2-BimanualYAM and ABC-DiT do. [`bimanual_joints_state`](observation.py) packs the state in the same layout. Compose `FlipGrip(arms=…)` for a model that speaks a gripper width. |
-| [`BimanualCartesianAction`](action.py) | Decodes a two-arm action into one `CartesianPosition` command and one grip target per arm. Per arm, the action holds the pose as xyz and a wxyz quaternion, and then the grip, left arm first. | The policy gives an absolute end-effector pose for each of two arms, as the teleop service does for a bimanual session. |
 | [`JointPositionAction`](action.py) | Decodes named joint and grip predictions into `JointPosition` commands plus grip. | Convert between model values and absolute robot commands, including planned actions sent with a request. |
 | [`CartesianDeltaAction`](action.py) | Inference: decodes translation in metres, rotation in the selected `rotation_rep` format (default `rotvec`) and grip closure into a `CartesianDelta` command plus absolute grip. | Predictions describe per-step Cartesian deltas in physical units. |
 | [`IKJointsAction`](action.py) | Training: replaces pose targets with joint targets through inverse kinematics. Inference: passes through. | Train a joint-position model from recorded pose targets; compose before `AbsoluteJointsAction`. |

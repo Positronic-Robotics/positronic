@@ -14,6 +14,12 @@ JOINTS_SUFFIX = '.q'
 JOINT_VEL_SUFFIX = '.dq'
 EE_POSE_SUFFIX = '.ee_pose'
 EE_WRENCH_SUFFIX = '.ee_wrench'
+# The report of an arm's guard: the bindings and the deepest pass per side, in the order of ``BoxSide``, the
+# bindings of the self-collision check, and the committed joint target.
+GUARD_BINDINGS_SUFFIX = '.guard.bindings'
+GUARD_SELF_BINDINGS_SUFFIX = '.guard.self_bindings'
+GUARD_DEEPEST_SUFFIX = '.guard.deepest'
+GUARD_COMMITTED_TARGET_SUFFIX = '.guard.committed_target'
 POSE_SUFFIX = '.pose'
 STATUS_SUFFIX = '.status'
 
@@ -34,9 +40,16 @@ TARGET_JOINTS = f'{ROBOT_COMMAND}{JOINT_TARGETS_SUFFIX}'
 TARGET_JOINT_DELTAS = f'{ROBOT_COMMAND}{JOINT_DELTAS_SUFFIX}'
 TARGET_EE_POSE_DELTA = f'{ROBOT_COMMAND}{POSE_DELTA_SUFFIX}'
 TARGET_EE_POSE_DELTA_FRAME = f'{ROBOT_COMMAND}{POSE_DELTA_FRAME_SUFFIX}'
+# The suffixes that a command on the arm's channel unfolds into, besides its control mode.
+COMMAND_SUFFIXES = (JOINT_TARGETS_SUFFIX, JOINT_DELTAS_SUFFIX, POSE_SUFFIX, POSE_DELTA_SUFFIX, POSE_DELTA_FRAME_SUFFIX)
 
 # The gripper's command channel: a scalar target beside the arm's ``ROBOT_COMMAND``.
 TARGET_GRIP = 'target_grip'
+
+# The arm's setpoint channel: the joints and the grip that its driver sent to the arm last, after it converted a
+# command. The suffixes are ``Serializers.setpoint``'s: ``JOINTS_SUFFIX`` and ``GRIP_SUFFIX``.
+ROBOT_SETPOINT = 'robot_setpoint'
+GRIP_SUFFIX = '.grip'
 
 
 def is_robot_command(name: str) -> bool:
@@ -52,6 +65,33 @@ def is_control_mode(name: str) -> bool:
     ``robot_command.{arm}.mode.…``."""
     channel, _, rest = name.partition('.')
     return channel == ROBOT_COMMAND and CONTROL_MODE_SUFFIX.removeprefix('.') in rest.split('.')[:2]
+
+
+def is_robot_status(name: str) -> bool:
+    """Whether ``name`` holds an arm's status: ``robot_state.status``, or an arm's ``robot_state.{arm}.status``."""
+    return name.startswith(f'{ROBOT_STATE}.') and name.endswith(STATUS_SUFFIX)
+
+
+def command_channel(signal: str) -> str | None:
+    """The channel whose command a recorded ``signal`` unfolds from, or ``None`` for a signal that records no command.
+
+    ``robot_command.left.joints`` unfolds from ``robot_command.left``, and ``target_grip`` from ``target_grip``.
+    """
+    if signal.partition('.')[0] == TARGET_GRIP:
+        return signal
+    if not is_robot_command(signal):
+        return None
+    if is_control_mode(signal):
+        return signal[: signal.index(CONTROL_MODE_SUFFIX)]
+    for suffix in COMMAND_SUFFIXES:
+        if signal.endswith(suffix):
+            return signal.removesuffix(suffix)
+    return None
+
+
+def is_observation(name: str) -> bool:
+    """Whether ``name`` is a signal an embodiment sends a policy: an arm state, an arm setpoint, a grip or a camera."""
+    return name.startswith((f'{ROBOT_STATE}.', f'{ROBOT_SETPOINT}.', IMAGE_PREFIX)) or name.partition('.')[0] == GRIP
 
 
 def arm_channel(channel: str, arm: str | None) -> str:

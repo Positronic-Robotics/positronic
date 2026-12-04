@@ -266,7 +266,8 @@ that you used for `positronic account register`.
 - Reuse the transaction key only to retry the same submission. The same key returns the same submission,
   and it does not count again. A new image or another eval needs a new key: the platform refuses a changed
   request under a used key with `transaction_conflict`.
-- You can make one submission per day. [Submissions per day](#submissions-per-day) says what counts.
+- Your team has a daily limit of submissions. [Submissions per day](#submissions-per-day) says where to
+  read the limit and what counts.
 - [Read the outcome](#read-the-outcome) says what the status tells you.
 - To run another eval, add `--eval=<name>`. `positronic eval catalog` lists the evals that you can name.
   Such a submission counts for the day, and the leaderboard does not rank it.
@@ -328,8 +329,9 @@ plays the competition eval against the server in the image over the network.
   for CUDA 12.8 or newer (`cu128`): the PyPI build of torch 2.7.1 stops at `sm_90`. To check, run
   `python -c "import torch; print(torch.cuda.get_arch_list())"` in the image on a machine with a GPU. The
   list must contain `sm_120`.
-- The platform runs the image digest that it found when you submitted. It pulls that digest from your
-  registry when the run starts, and it keeps no copy of the image.
+- The platform runs the image digest that it found when you submitted. It pulls a public image from your
+  registry when the run starts. It copies a private image when you submit, and the run pulls that copy
+  ([A private image](#a-private-image)).
 - The [rules](https://competition.phail.ai/rules#limits) give the other limits on
   the image.
 
@@ -377,17 +379,24 @@ What the platform does with your credential:
 
 - When you submit, the platform reads your image with the credential. If your registry refuses it, the
   submission fails with `image_unpullable`, and the submission counts.
-- The platform keeps the credential as a secret for that one submission. No API response and no log
-  shows the password.
-- When the run starts, the machine that runs your image logs in to your registry with the credential. It
-  pulls the image, and then it logs out. Your container never gets the credential.
-- The platform deletes the credential when the submission ends. The secret store keeps a deleted secret
-  until it purges it.
-- Only the services that start the run, the machine that runs your image and the platform administrators
-  can read the credential.
-- Keep the image and the credential valid until the submission ends. Then you can revoke the token.
+- The platform answers the submission after that read. Then it copies the image into a private registry
+  of its own, with the same credential. The submission stays `pending` while the copy runs, and the run
+  starts after the copy.
+- The copy keeps the digest you pinned. For a multi-platform image, the platform copies every platform.
+- The platform uses the password only at submission and during the copy. It keeps the password in memory
+  only, and discards it when the copy ends. No API response and no log shows the password.
+- The run pulls the copy. It does not use your registry or your credential. Your container never gets a
+  registry credential.
+- The platform deletes the copy after the submission ends. Only the services that start the run, the
+  machine that runs your image and the platform administrators can read the copy.
+- Keep the credential valid until the copy ends, not only at submission. A large image takes longer to
+  copy. A submission is `running` only after its copy ends. Then you can revoke the token or let it expire.
+- If the copy fails, for any reason, the submission ends `errored` with `internal_error`, and it does not
+  count. Submit again with a new transaction key.
 - A retry with the same `--transaction-key` returns the first submission, also with a new credential. To
   use a new credential, use a new transaction key.
+- For an image in Amazon ECR, use the user name `AWS` and a password from `aws ecr get-login-password`:
+  [An image in Amazon ECR](https://github.com/Positronic-Robotics/positronic/blob/main/docs/submit-a-policy-image.md#an-image-in-amazon-ecr).
 
 ## Build and test on a Nebius VM
 
@@ -536,8 +545,33 @@ The example image serves the cameras of `droid_molmo`, so the image needs no oth
 
 ## Submissions per day
 
-You can make one submission per day. The count starts again at 00:00 UTC each day, so you can submit at
-23:00 UTC and again at 01:00 UTC on the next day.
+Your team has a daily limit of submissions. The [rules](https://competition.phail.ai/rules) state the
+current limit. The count starts again at 00:00 UTC each day.
+
+`users.me` tells how many submissions your team used today, and how many are left. Save this as
+`quota.py`:
+
+```python
+import os
+
+from platform_client.client import PlatformClient
+from platform_client.config import api_key_from, platform_url_from, record_if_needed
+from platform_client.responses import QUOTA_SUBMISSIONS_DAY
+
+record = record_if_needed(os.environ, None)  # the key that `positronic account register` saved
+client = PlatformClient(platform_url_from(os.environ, None, record), api_key=api_key_from(os.environ, record))
+day = client.me().quota_for(QUOTA_SUBMISSIONS_DAY)
+print(f'{day.used} of {day.limit} used, {day.remaining} left, until {day.resets_at}')
+```
+
+Run it with the Python of the installed commands:
+
+```bash
+"$(uv tool dir)/positronic/bin/python" quota.py
+```
+
+`users.me` carries this rule only for an account that has entered. For another account, `quota_for`
+returns `None`.
 
 - A submission counts from the time that the platform accepts it. Your cancel never gives it back, also
   when you cancel before the run starts.
@@ -578,8 +612,11 @@ and `reason` tell you why it failed.
 | link | content | when it is there |
 |---|---|---|
 | `result` | the run, where its episodes are, and `scores` with `primary`, `episodes` and `unscored` | in all `artifacts` |
-| `policy_log` | the stdout and stderr of your container | when your container printed something |
+| `policy_log` | the stdout and stderr of your container while it served this run | when it is not empty ([What `policy_log` holds](https://github.com/Positronic-Robotics/positronic/blob/main/docs/submit-a-policy-image.md#what-policy_log-holds)) |
 | `diagnostics` | why the run failed, and the state of the machine | on a failed run, when the run wrote it |
+
+`positronic eval download --id=<submission id> --output_dir=<dir>` downloads each file of a run
+([usage](../positronic/cli/eval/download.md)).
 
 The links expire after 15 minutes. Run `positronic eval status` again to get new links. On a failed run,
 read `policy_log` first, if it is there. In `diagnostics`, a `vram_peak_mib` near 25 means that the

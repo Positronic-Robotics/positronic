@@ -12,6 +12,9 @@ from typing import Any, cast
 import msgpack
 import numpy as np
 
+# How long either end waits for a pong, in seconds. A native scene load can block the server's heartbeat for minutes.
+HEARTBEAT_TIMEOUT_S = 600.0
+
 CMD = 'cmd'
 OK = 'ok'
 TASKS = 'tasks'
@@ -21,6 +24,8 @@ ACTION = 'action'
 ERROR = 'error'
 # How many slots the batch has, in the reset that starts a batch.
 BATCH_SIZE = 'batch_size'
+# In a reset: reset this slot alone into the batch that runs, with the batch's own token.
+REFILL = 'refill'
 # The text the policy gets for a task, in each record an env answers ``tasks`` with.
 TASK_INSTRUCTION = 'instruction'
 
@@ -67,8 +72,7 @@ FRAME_ROBOT_META = 'robot_meta'
 FRAME_CONTROL_DT = 'control_dt'
 FRAME_DONE = 'done'
 FRAME_SUCCESS = 'success'
-# A slot's goal text, in a frame where the env moved its goal away from the listed instruction of the slot's task, or
-# from the goal it reported last in the episode.
+# A simulator that supplies the instruction sets this on reset and on each subsequent change.
 FRAME_GOAL = 'goal'
 # Whether the environment reports an arm error in this observation.
 OBS_ARM_ERROR = 'arm_error'

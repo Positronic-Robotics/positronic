@@ -13,7 +13,7 @@ from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.gripper import robotiq
 from positronic.drivers.gripper.robotiq import Activation, Fingers
 from positronic.drivers.roboarm.tests.fakes import StopFlag
-from positronic.drivers.utils import RecoveryOutcome
+from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 ACTIVATION_READS = 3
@@ -299,9 +299,9 @@ def _readier(world: pimm.World, driver: robotiq.Robotiq2F) -> pimm.calls.Caller[
     return caller
 
 
-def _mover(world: pimm.World, driver: robotiq.Robotiq2F) -> pimm.calls.Caller[float, None]:
+def _mover(world: pimm.World, driver: robotiq.Robotiq2F) -> pimm.calls.Caller[float, MoveStatus]:
     """A caller on ``driver.sync_move``, wired for a test that pumps the driver's generator itself."""
-    caller = pimm.calls.ControlSystemCaller[float, None](driver)
+    caller = pimm.calls.ControlSystemCaller[float, MoveStatus](driver)
     wire_call(world, caller, driver.sync_move)
     return caller
 
@@ -348,7 +348,7 @@ def test_a_ready_or_recover_call_reactivates_a_gripper_held_for_fingers_bound_sh
 
     move = mover(0.0)
     _pump(loop, clock, 20)
-    assert move.result() is None
+    assert move.result() is MoveStatus.ARRIVED
     assert bus.position == 0
 
 

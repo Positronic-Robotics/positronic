@@ -1,15 +1,27 @@
 import asyncio
+import contextlib
+import errno
+import grp
 import json
 import logging
+import math
 import os
+import pwd
+import secrets
+import socket
+import ssl
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
-import traceback
-from collections.abc import Iterator, Mapping, Sequence
+import time
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import Any
-from urllib.parse import urlparse
+from pathlib import Path
+from typing import Any, TextIO
+from urllib.parse import quote
 
 import numpy as np
 import uvicorn
@@ -18,7 +30,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 
 import pimm
 from positronic import geom, utils
-from positronic.gui.video_stream import AnnexBEncoder
+from positronic.drivers.webrtc import VideoPeer
 
 logger = logging.getLogger(__name__)
 
@@ -27,108 +39,271 @@ LEFT, RIGHT = 'left', 'right'
 
 # The routes of the page state and of the controller stream.
 STATE_PATH, CONTROLLER_PATH, INPUT_PATH = '/state', '/ws', '/input'
+# The query field of the pairing key on ``CONTROLLER_PATH`` and ``INPUT_PATH``, and its field in the URL fragment of
+# the page. ``CONTROLLER_PATH`` closes a client with no key or a wrong key with ``NOT_PAIRED_CODE``.
+PAIRING_FIELD = 'key'
+NOT_PAIRED_CODE = 1008
 
-# The fields of a message of the page on ``/ws``. The orientation is a wxyz quaternion.
+# The fields of a message of the page on ``/ws``. The orientation is a wxyz quaternion. The timestamp is the time in
+# milliseconds on the monotonic clock of the page at which the page sent the message.
 _CONTROLLERS, _POSITION, _ORIENTATION, _BUTTONS = 'controllers', 'position', 'orientation', 'buttons'
+_PRESSES, _TIMESTAMP = 'presses', 'timestamp'
+# The field of a message on ``/ws`` that carries a WebRTC setup message of the video, from the page or to it.
+SIGNAL_FIELD = 'webrtc'
+# The button values of a controller in the xr-standard gamepad layout, up to B or Y at index 5
+_CONTROLLER_BUTTONS = 6
+# The server listens on all interfaces, so a headset or a phone on the network reaches it.
+_HOST = '0.0.0.0'
+
+
+@dataclass(frozen=True)
+class ControllerButtons:
+    """The value of each button of a controller, and the number of presses of each button that the page counted since
+    it loaded."""
+
+    values: tuple[float, ...]
+    presses: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if len(self.presses) != len(self.values):
+            raise ValueError(
+                f'a controller has a press count for each button value, got {len(self.presses)} counts and '
+                f'{len(self.values)} values'
+            )
+        if not all(isinstance(count, int) and count >= 0 for count in self.presses):
+            raise ValueError(f'a press count is an integer of at least 0, got {list(self.presses)}')
 
 
 def parse_controller_message(
     data: Mapping[str, Any],
-) -> tuple[dict[str, geom.Transform3D | None], dict[str, np.ndarray | None]]:
+) -> tuple[dict[str, geom.Transform3D | None], dict[str, ControllerButtons | None]]:
     """The poses and the buttons of the controllers in a message of the page on ``/ws``, the inverse of
-    ``controller_message``. A controller that the page does not track has ``None`` for both."""
+    ``controller_message``. A controller that the page does not track has ``None`` for both, and a tracked
+    controller has at least ``_CONTROLLER_BUTTONS`` button values."""
     controller_positions: dict[str, geom.Transform3D | None] = {LEFT: None, RIGHT: None}
-    buttons_dict: dict[str, np.ndarray | None] = {LEFT: None, RIGHT: None}
+    buttons_dict: dict[str, ControllerButtons | None] = {LEFT: None, RIGHT: None}
     for side in [RIGHT, LEFT]:
-        if data[_CONTROLLERS][side] is not None:
-            translation = np.array(data[_CONTROLLERS][side][_POSITION], dtype=np.float64)
-            rotation = np.array(data[_CONTROLLERS][side][_ORIENTATION], dtype=np.float64)
-            buttons = np.array(data[_CONTROLLERS][side][_BUTTONS], dtype=np.float64)
+        controller = data[_CONTROLLERS][side]
+        # A hand that the headset tracks with no controller in it has fewer values than a controller, or none. The pose
+        # and the buttons go out on two signals, so only here is the pose known to be of the hand.
+        if controller is not None and len(controller[_BUTTONS]) >= _CONTROLLER_BUTTONS:
+            translation = np.array(controller[_POSITION], dtype=np.float64)
+            rotation = np.array(controller[_ORIENTATION], dtype=np.float64)
             controller_positions[side] = geom.Transform3D(translation, geom.Rotation.from_quat(rotation))
-            buttons_dict[side] = buttons
+            values = tuple(float(value) for value in controller[_BUTTONS])
+            buttons_dict[side] = ControllerButtons(values, tuple(controller[_PRESSES]))
 
     return controller_positions, buttons_dict
 
 
 def controller_message(
-    positions: Mapping[str, geom.Transform3D], buttons: Mapping[str, Sequence[float]]
+    positions: Mapping[str, geom.Transform3D], buttons: Mapping[str, ControllerButtons], sent_ms: float | None = None
 ) -> dict[str, Any]:
-    """The message of the page on ``/ws`` for the controllers that ``positions`` and ``buttons`` name. The page
-    does not track the others."""
+    """The message of the page on ``/ws`` for the controllers that ``positions`` and ``buttons`` name, sent at
+    ``sent_ms`` on a monotonic clock in milliseconds, or now. The page does not track the others."""
     if positions.keys() != buttons.keys():
         raise ValueError(
             f'positions and buttons must name the same controllers, got {list(positions)}, {list(buttons)}'
         )
+    if short := {side: len(state.values) for side, state in buttons.items() if len(state.values) < _CONTROLLER_BUTTONS}:
+        raise ValueError(f'a controller has at least {_CONTROLLER_BUTTONS} button values, got {short}')
     tracked = {
         side: {
             _POSITION: pose.translation.tolist(),
             _ORIENTATION: pose.rotation.as_quat.tolist(),
-            _BUTTONS: [float(value) for value in buttons[side]],
+            _BUTTONS: list(buttons[side].values),
+            _PRESSES: list(buttons[side].presses),
         }
         for side, pose in positions.items()
     }
-    return {_CONTROLLERS: {side: tracked.get(side) for side in (LEFT, RIGHT)}}
+    sent = time.monotonic() * 1000 if sent_ms is None else sent_ms
+    return {_CONTROLLERS: {side: tracked.get(side) for side in (LEFT, RIGHT)}, _TIMESTAMP: sent}
 
 
-def _get_or_create_ssl_files(port: int, keyfile: str, certfile: str) -> tuple[str, str]:
-    """Return paths to SSL key/cert, creating basic self-signed ones if missing.
-
-    Note: For iPhone/XR Browser development, prefer HTTP (use_https=False).
-    """
-    if os.path.exists(keyfile) and os.path.exists(certfile):
-        return keyfile, certfile
-
-    tmp_dir = tempfile.gettempdir()
-    tmp_key = os.path.join(tmp_dir, f'webxr_key_{port}.pem')
-    tmp_cert = os.path.join(tmp_dir, f'webxr_cert_{port}.pem')
-
-    if os.path.exists(tmp_key) and os.path.exists(tmp_cert):
-        return tmp_key, tmp_cert
-
+def _is_private_group(gid: int) -> bool:
+    """Whether this user is the one member of the group ``gid``, as in a user private group."""
     try:
-        cl = (
-            [
-                'openssl',
-                'req',
-                '-x509',
-                '-nodes',
-                '-days',
-                '365',
-                '-newkey',
-                'rsa:2048',
-                '-keyout',
-                tmp_key,
-                '-out',
-                tmp_cert,
-                '-subj',
-                '/CN=localhost',
-            ],
+        user = pwd.getpwuid(os.geteuid()).pw_name
+        members = set(grp.getgrgid(gid).gr_mem)
+    except KeyError:
+        return False
+    members.update(entry.pw_name for entry in pwd.getpwall() if entry.pw_gid == gid)
+    return members == {user}
+
+
+def _has_access_acl(path: Path) -> bool:
+    """Whether the entry at ``path`` has an access ACL."""
+    # TODO: Read the ACL of an entry on macOS, where Python has no os.listxattr and an ACL does not show in the mode.
+    if sys.platform != 'linux':
+        return False
+    try:
+        return 'system.posix_acl_access' in os.listxattr(path, follow_symlinks=False)
+    except OSError as error:
+        if error.errno == errno.ENOTSUP:
+            return False
+        raise
+
+
+def _problem(path: Path, status: os.stat_result) -> str | None:
+    """Why a user other than this user and root can change the entry at ``path``, with ``status``, or None."""
+    mode = stat.S_IMODE(status.st_mode)
+    if status.st_uid not in (0, os.geteuid()):
+        return 'belongs to another user'
+    if stat.S_ISLNK(status.st_mode):
+        # Nobody can change the target of a link, and the directory that holds it decides who can replace it.
+        return None
+    if stat.S_ISDIR(status.st_mode) and mode & stat.S_ISVTX:
+        # In a sticky directory, as /tmp is, only the owner of an entry or of the directory can replace the entry.
+        return None
+    if mode & stat.S_IWOTH:
+        return f'has mode {mode:#o}'
+    # A user private group, as Debian and Ubuntu make, has one member, and umask 002 gives it write to new directories.
+    if mode & stat.S_IWGRP and not _is_private_group(status.st_gid):
+        return f'has mode {mode:#o}, and this user is not the one member of its group'
+    # With an access ACL, the group bits of the mode are the ACL mask, and the ACL can give write to other users.
+    if mode & stat.S_IWGRP and _has_access_acl(path):
+        return f'has mode {mode:#o} and an access ACL'
+    return None
+
+
+# The most links that the walk of one path follows, as for an open on Linux.
+_MAX_LINKS = 40
+
+
+def _entries(path: Path) -> Iterator[tuple[Path, os.stat_result, bool]]:
+    """Each directory, link and file that the open of ``path`` reads, with its own status, and whether it is the file
+    that the open gives."""
+    real, rest, links = Path('/'), list(path.absolute().parts[1:]), 0
+    yield real, os.lstat(real), not rest
+    while rest:
+        name = rest.pop(0)
+        if name == '..':
+            real = real.parent
+            continue
+        entry = real / name
+        status = os.lstat(entry)
+        if not stat.S_ISLNK(status.st_mode):
+            yield entry, status, not rest
+            real = entry
+            continue
+        yield entry, status, False
+        links += 1
+        if links > _MAX_LINKS:
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+        target = Path(os.readlink(entry))
+        if target.is_absolute():
+            real, rest = Path('/'), [*target.parts[1:], *rest]
+        else:
+            rest = [*target.parts, *rest]
+
+
+def _trusted_real_path(path: Path, instead: str, *, secret: bool) -> Path:
+    """The real path of ``path`` when no user but this user and root can change or replace it, and when not all users
+    can read a ``secret``."""
+    for entry, status, opened in _entries(path):
+        if (problem := _problem(entry, status)) is not None:
+            access = 'change' if opened else 'replace'
+            raise PermissionError(f'{entry} {problem}, so other users can {access} {path}. {instead}')
+        if secret and opened and status.st_mode & stat.S_IROTH:
+            mode = stat.S_IMODE(status.st_mode)
+            raise PermissionError(f'{entry} has mode {mode:#o}, so all users can read it. Run chmod o-r {entry}')
+    return path.resolve(strict=True)
+
+
+@dataclass(frozen=True)
+class _TLSFiles:
+    keyfile: Path
+    certfile: Path
+
+
+@contextlib.contextmanager
+def _open_own_file(path: Path, instead: str, *, secret: bool) -> Iterator[TextIO]:
+    """A regular file of this user that other users cannot change, nor read when it is ``secret``."""
+    # The temporary directory is shared, so another user can put a link, a FIFO or a file of their own at ``path``.
+    # With no O_NONBLOCK, the open of a FIFO waits for a writer.
+    of_another_user = f'{path} belongs to another user. Use another port, or {instead}'
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise PermissionError(f'{path} is a link. Use another port, or {instead}') from None
+        if error.errno == errno.EACCES and path.lstat().st_uid != os.getuid():
+            raise PermissionError(of_another_user) from None
+        raise
+    with os.fdopen(fd) as file:
+        status = os.fstat(file.fileno())
+        mode = stat.S_IMODE(status.st_mode)
+        if status.st_uid != os.getuid():
+            raise PermissionError(of_another_user)
+        if not stat.S_ISREG(status.st_mode):
+            raise PermissionError(f'{path} is not a regular file. Remove it, use another port, or {instead}')
+        if mode & 0o022 or (secret and mode & 0o044):
+            access = 'change' if mode & 0o022 else 'read'
+            raise PermissionError(
+                f'{path} has mode {mode:#o}, and other users can {access} it. Remove it, use another port, or {instead}'
+            )
+        yield file
+
+
+def _get_or_create_ssl_files(port: int, given: _TLSFiles | None) -> _TLSFiles:
+    """The ``given`` TLS files, else ``key.pem`` and ``cert.pem`` in the working directory when both exist, else the
+    automatic pair for ``port`` in the temporary directory."""
+    if given is not None:
+        instead = 'Give a key and a certificate that only this user and root can change or replace'
+        checked = []
+        for path, parameter, secret in ((given.keyfile, 'ssl_keyfile', True), (given.certfile, 'ssl_certfile', False)):
+            try:
+                checked.append(_trusted_real_path(path, instead, secret=secret))
+            except FileNotFoundError:
+                raise FileNotFoundError(f'There is no {parameter} at {path.absolute()}') from None
+        return _TLSFiles(*checked)
+
+    keyfile, certfile = Path('key.pem'), Path('cert.pem')
+    # A link counts, so that the check, not the open of a link that the kernel refuses, gives the error.
+    present = [path for path in (keyfile, certfile) if os.path.lexists(path)]
+    if len(present) == 2:
+        instead = 'Run in another directory, or give ssl_keyfile and ssl_certfile'
+        return _TLSFiles(
+            _trusted_real_path(keyfile, instead, secret=True), _trusted_real_path(certfile, instead, secret=False)
         )
-        subprocess.run(*cl, check=True, capture_output=True)
-        logger.info(f'Generated self-signed SSL certs in {tmp_dir}')
-    except Exception as e:
-        logger.warning('Failed to generate SSL certificates via openssl. Provide cert/key files or use HTTP.')
-        raise e
+    if present:
+        (there,) = present
+        missing = certfile if there == keyfile else keyfile
+        raise FileNotFoundError(f'{Path.cwd()} has {there} and no {missing}. Add {missing}, or remove {there}')
 
-    return tmp_key, tmp_cert
+    instead = 'Set TMPDIR to a directory that this user owns and that other users cannot change'
+    tmp_dir = _trusted_real_path(Path(tempfile.gettempdir()), instead, secret=False)
+    automatic = _TLSFiles(tmp_dir / f'webxr_key_{port}.pem', tmp_dir / f'webxr_cert_{port}.pem')
+    candidates = ((automatic.keyfile, True), (automatic.certfile, False))
+    found = [(path, secret) for path, secret in candidates if os.path.lexists(path)]
+    for path, secret in found:
+        with _open_own_file(path, 'set ssl_keyfile and ssl_certfile', secret=secret):
+            pass
+    if len(found) == 2:
+        return automatic
 
-
-# The query that shows the phone page with the labels of ``positronic teleop``.
-PHONE_TELEOP_QUERY = 'mode=teleop'
+    # OpenSSL needs private output paths. The staging directory must be on the same filesystem for os.replace.
+    with tempfile.TemporaryDirectory(dir=tmp_dir) as made:
+        key, cert = Path(made, 'key.pem'), Path(made, 'cert.pem')
+        command = ['openssl', 'req', '-x509', '-nodes', '-days', '365', '-newkey', 'rsa:2048', '-subj', '/CN=localhost']
+        try:
+            subprocess.run([*command, '-keyout', key, '-out', cert], check=True, capture_output=True)
+        except Exception:
+            logger.warning('Failed to generate SSL certificates via openssl. Provide cert/key files or use HTTP.')
+            raise
+        os.chmod(key, 0o600)
+        os.chmod(cert, 0o644)
+        os.replace(key, automatic.keyfile)
+        os.replace(cert, automatic.certfile)
+    logger.info(f'Generated self-signed SSL certs in {tmp_dir}')
+    return automatic
 
 
 class Frontend(StrEnum):
     """The page that ``WebXR`` serves."""
 
     HEADSET = 'headset'
-    IPHONE = 'iphone'
-    # The phone page with the labels of ``positronic teleop``.
-    IPHONE_TELEOP = 'iphone_teleop'
-
-    @property
-    def url_query(self) -> str:
-        """The query of the page URL, empty when the page has none."""
-        return PHONE_TELEOP_QUERY if self is Frontend.IPHONE_TELEOP else ''
+    PHONE = 'phone'
 
 
 class SessionMode(StrEnum):
@@ -143,11 +318,62 @@ def _build_access_url(host: str, port: int, use_https: bool) -> str:
     return f'{scheme}://{host}:{port}/'
 
 
+# How fast the delay base of a connection on ``/ws`` may rise, in ms per ms of arrival time. It is far above the drift
+# of a clock, so the base follows a page clock that runs slow.
+_DELAY_BASE_RISE = 1e-3
+
+
+class _ConnectionPresses:
+    """The press counts of one connection on ``/ws``, from a base for each controller.
+
+    The first message of a controller sets its base, so a press that the page counted before it connected does
+    nothing. The delay of a message is its arrival time less its timestamp, so it holds the offset of the two clocks
+    too. The delay base is the least delay of the connection. It rises at ``_DELAY_BASE_RISE`` with the arrival time,
+    and never above the delay of the newest fresh message. A message whose delay is more than ``stale_limit`` seconds
+    above the delay base is stale, as in a backlog after a stall of the network: its counts become the base, so the
+    presses of the stall do nothing. Only differences of delays count, so the clocks need not agree."""
+
+    def __init__(self, stale_limit: float) -> None:
+        self._stale_ms = stale_limit * 1000
+        # Infinite until the first message, whose delay then becomes the delay base
+        self._delay_base_ms = math.inf
+        self._fresh_delay_ms = math.inf
+        self._last_received_ms = 0.0
+        self._base: dict[str, tuple[int, ...]] = {}
+
+    def counted(
+        self, buttons: Mapping[str, ControllerButtons | None], sent_ms: float, received_ms: float
+    ) -> dict[str, ControllerButtons | None]:
+        """``buttons`` of a message sent at ``sent_ms`` by the page clock and received at ``received_ms``, with the
+        presses since the base of each controller."""
+        delay_ms = received_ms - sent_ms
+        risen_ms = self._delay_base_ms + _DELAY_BASE_RISE * (received_ms - self._last_received_ms)
+        self._delay_base_ms = min(risen_ms, self._fresh_delay_ms, delay_ms)
+        self._last_received_ms = received_ms
+        stale = delay_ms - self._delay_base_ms > self._stale_ms
+        if not stale:
+            self._fresh_delay_ms = delay_ms
+        return {
+            side: None if state is None else self._since_base(side, state, stale) for side, state in buttons.items()
+        }
+
+    def _since_base(self, side: str, buttons: ControllerButtons, stale: bool) -> ControllerButtons:
+        """A stale message, counts that go down, or a new number of counts set the base again."""
+        base = self._base.setdefault(side, buttons.presses)
+        if (
+            stale
+            or len(base) != len(buttons.presses)
+            or any(now < then for now, then in zip(buttons.presses, base, strict=True))
+        ):
+            base = self._base[side] = buttons.presses
+        return replace(buttons, presses=tuple(now - then for now, then in zip(buttons.presses, base, strict=True)))
+
+
 class WebXR(pimm.ControlSystem):
-    """WebXR server for a headset or an iPhone AR controller.
+    """WebXR server for a headset or a phone AR controller.
 
     Serves a single frontend at a time and streams controller/pose data back
-    to the application over WebSocket, with an optional H.264 video stream.
+    to the application over WebSocket. The headset page gets the frames of ``frame`` as a WebRTC video track.
 
     Important for iPhone
     - Use a WebXR-capable browser (XR Browser recommended).
@@ -157,47 +383,64 @@ class WebXR(pimm.ControlSystem):
     - If HTTPS is required, provide a cert trusted by the device.
 
     Endpoints
-    - `/`                -> selected frontend; it redirects to `/?mode=teleop` for phone teleop, and to `/` for
-                            any other query
+    - `/`                -> selected frontend; it redirects a URL with a query to `/`
     - `/state`           -> the last `page_state` value as JSON
     - `/input`           -> POST a JSON object from the page, such as a choice of the teleoperator; ``page_input``
-                            emits it
-    - `/ws`              -> JSON controller stream from client to server
-    - `/video`           -> optional H.264 video (server to client): a JSON ``DecoderConfig`` text message before
-                            each key frame, and each frame as a binary Annex B access unit
+                            emits it. The query has the pairing key, and a POST with no key or a wrong key gets 403
+    - `/ws`              -> JSON controller stream from client to server. The query has the pairing key, and the
+                            server closes a client with no key or a wrong key with ``NOT_PAIRED_CODE``. A message
+                            with a ``webrtc`` field carries a WebRTC setup message of the video
+                            (``positronic.drivers.webrtc``), in both directions
     - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
-    - Headset-only: `/video-player.js`
+    - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`
 
     Parameters
-    - port: TCP port to bind.
-    - ssl_keyfile, ssl_certfile: TLS files if `use_https=True`.
+    - port: TCP port to bind. With 0, ``run`` binds a free port and sets ``port`` to it.
+    - ssl_keyfile, ssl_certfile: the TLS key and certificate if `use_https=True`, both or neither. With neither, the
+      server uses `key.pem` and `cert.pem` in the working directory when both exist, else its port's automatic pair in
+      the temporary directory. It makes a new automatic pair if either automatic file is missing. It refuses a file, or
+      a directory or a link on the way to it, that a user other than this user and root can change, and a key that
+      all users can read.
     - frontend: the page to serve, a ``Frontend``.
     - session_mode: the WebXR session that the page requests, a ``SessionMode``.
     - use_https: enable HTTPS; set False for iPhone dev.
-    - video_bitrate: the target bit rate of the video stream, in bits per second.
-    - video_fps: the frame rate of the frames that ``frame`` receives. The video stream sends a key frame once each
-      second.
+    - stale_limit: how many seconds later than the delay base of its connection a message on ``/ws`` may come and
+      still count its presses. A later message, as in a backlog after a stall of the network, presses nothing.
+    - video_fps: the frame rate of the frames that ``frame`` receives.
+    - pairing_key: the key that a client of `/ws` and `/input` sends. Each client that sends it is paired. With None,
+      the server reads the key from a file in the temporary directory when it starts, and makes the file when it is
+      missing. So each server on this host and port has the same key until the temporary directory is cleared, such as
+      at a reboot. The banner prints the key in the fragment of the page URL. Over HTTP (`use_https=False`), the key
+      goes in clear text in each request, so it keeps out only a client that cannot see the traffic.
     """
 
     def __init__(
         self,
         port: int,
-        ssl_keyfile: str = 'key.pem',
-        ssl_certfile: str = 'cert.pem',
+        ssl_keyfile: str | None = None,
+        ssl_certfile: str | None = None,
         frontend: Frontend = Frontend.HEADSET,
         session_mode: SessionMode = SessionMode.AR,
         use_https: bool = True,
         sensitivity: float = 1.0,
-        video_bitrate: int = 4_000_000,
+        stale_limit: float = 0.5,
         video_fps: int = 30,
+        pairing_key: str | None = None,
     ):
-        utils.check_positive_int(video_bitrate, 'video_bitrate')
         utils.check_positive_int(video_fps, 'video_fps')
+        utils.check_finite_positive(stale_limit, 'stale_limit')
         if session_mode is SessionMode.VR and frontend is not Frontend.HEADSET:
             raise ValueError(f'session_mode VR needs the headset frontend, got {frontend!r}')
+        if '' in (ssl_keyfile, ssl_certfile) or (ssl_keyfile is None) != (ssl_certfile is None):
+            raise ValueError(
+                f'Give ssl_keyfile and ssl_certfile as two paths, or neither, got {ssl_keyfile!r}, {ssl_certfile!r}'
+            )
         self.port = port
-        self.ssl_keyfile = ssl_keyfile
-        self.ssl_certfile = ssl_certfile
+        self.ssl_files = (
+            None
+            if ssl_keyfile is None or ssl_certfile is None
+            else _TLSFiles(Path(ssl_keyfile).expanduser(), Path(ssl_certfile).expanduser())
+        )
         self.frontend = frontend
         self.session_mode = session_mode
         self.use_https = use_https
@@ -211,27 +454,42 @@ class WebXR(pimm.ControlSystem):
         self.controller_positions = pimm.ControlSystemEmitter(self)
         self.buttons = pimm.ControlSystemEmitter(self)
         self.sensitivity = sensitivity
-        self.video_bitrate = video_bitrate
+        self.stale_limit = stale_limit
         self.video_fps = video_fps
+        if pairing_key == '':
+            raise ValueError('pairing_key must not be empty. Give a key, or None for the key file')
+        self.pairing_key = pairing_key
 
     def _next_frame(self, last_sent_time: pimm.Time | None) -> pimm.Message | None:
-        """The frame the video stream sends next. ``None`` while no new frame arrived or the camera is lost."""
+        """The frame the video track sends next. ``None`` while no new frame arrived or the camera is lost."""
         msg = self.frame.read()
         if msg is None or isinstance(msg.data, pimm.SignalError) or msg.time == last_sent_time:
             return None
         return msg
 
-    def _add_page_routes(self, app: FastAPI) -> None:
+    @staticmethod
+    def _file_route(path):
+        """A route handler that serves the file at ``path``."""
+
+        async def serve():
+            return FileResponse(path)
+
+        return serve
+
+    @staticmethod
+    def _is_key(sent: str | None, key: str) -> bool:
+        return sent is not None and secrets.compare_digest(sent.encode(), key.encode())
+
+    def _add_page_routes(self, app: FastAPI, key: str) -> None:
         """The page and its scripts, from the package assets."""
 
         @app.get('/')
         async def root(request: Request):
-            query = self.frontend.url_query
-            if request.url.query != query:
-                return RedirectResponse(f'/?{query}' if query else '/')
+            if request.url.query:
+                return RedirectResponse('/')
             if self.frontend is Frontend.HEADSET:
                 return FileResponse(utils.package_assets_path('assets/webxr/index.html'))
-            return FileResponse(utils.package_assets_path('assets/webxr_iphone/index.html'))
+            return FileResponse(utils.package_assets_path('assets/webxr_phone/index.html'))
 
         @app.get(STATE_PATH)
         async def page_state():
@@ -240,12 +498,8 @@ class WebXR(pimm.ControlSystem):
 
         @app.post(INPUT_PATH)
         async def page_input(request: Request):
-            # A browser sends `Origin` with each cross-site POST: a page on another site cannot choose for the
-            # teleoperator. A client that sends none passes, as the controller stream does.
-            origin = request.headers.get('origin')
-            parsed = None if origin is None else urlparse(origin)
-            if parsed is not None and (parsed.scheme, parsed.netloc) != (request.url.scheme, request.url.netloc):
-                raise HTTPException(403, 'cross-origin request refused')
+            if not self._is_key(request.query_params.get(PAIRING_FIELD), key):
+                raise HTTPException(403, 'not paired: open the address that the WebXR server prints, with its key')
             try:
                 body = await request.json()
             except ValueError:
@@ -255,17 +509,11 @@ class WebXR(pimm.ControlSystem):
             self.page_input.emit(body)
             return JSONResponse({})
 
-        @app.get('/three.min.js')
-        async def three_min():
-            return FileResponse(utils.package_assets_path('assets/webxr/three.min.js'))
-
-        @app.get('/webxr-button.js')
-        async def webxr_button():
-            return FileResponse(utils.package_assets_path('assets/webxr/webxr-button.js'))
-
-        @app.get('/core.js')
-        async def webxr_core():
-            return FileResponse(utils.package_assets_path('assets/webxr/core.js'))
+        scripts = ['three.min.js', 'webxr-button.js', 'core.js']
+        if self.frontend is Frontend.HEADSET:
+            scripts += ['video-player.js', 'webrtc-video.js', 'quest-trigger.js', 'press-count.js']
+        for script in scripts:
+            app.get(f'/{script}')(self._file_route(utils.package_assets_path(f'assets/webxr/{script}')))
 
         @app.get('/session-mode.js')
         async def session_mode():
@@ -273,70 +521,48 @@ class WebXR(pimm.ControlSystem):
                 f'export const SESSION_MODE = {json.dumps(self.session_mode.value)};\n', media_type='text/javascript'
             )
 
-        if self.frontend is Frontend.HEADSET:
+    def _add_controller_route(self, app: FastAPI, should_stop: pimm.SignalReceiver, key: str) -> None:
+        """``/ws``: the controller stream from the page, and the setup messages of its video. The video peer of a socket
+        closes with the socket."""
 
-            @app.get('/video-player.js')
-            async def video_player():
-                return FileResponse(utils.package_assets_path('assets/webxr/video-player.js'))
-
-    def _add_video_route(self, app: FastAPI, should_stop: pimm.SignalReceiver) -> None:
-        """``/video``: each new frame as H.264. Each socket has its own encoder, so its stream starts at a key frame."""
-
-        @app.websocket('/video')
-        async def video_stream(websocket: WebSocket):
-            await websocket.accept()
-            logger.info('Video WebSocket connection accepted')
-            # The page sends nothing on `/video`, so the first message it receives is the disconnect. Without a
-            # receive, a closed socket stays unseen until the next frame goes out.
-            closed = asyncio.ensure_future(websocket.receive())
-            try:
-                encoder = AnnexBEncoder(self.video_fps, self.video_fps, self.video_bitrate)
-                fps = pimm.utils.RateCounter('Video Stream')
-                last_sent_time = None
-                while not should_stop.value and not closed.done():
-                    await asyncio.sleep(1 / 60)
-
-                    msg = self._next_frame(last_sent_time)
-                    if msg is None:
-                        continue
-                    last_sent_time = msg.time
-                    for unit in encoder.encode(msg.data):
-                        if unit.config is not None:
-                            await websocket.send_text(unit.config.model_dump_json())
-                        await websocket.send_bytes(unit.data)
-                    fps.tick()
-            except Exception as e:
-                logger.error(f'Video WebSocket error: {e}')
-                logger.error(traceback.format_exc())
-            finally:
-                closed.cancel()
-                logger.info('Video WebSocket connection closed')
-
-    def _add_controller_route(self, app: FastAPI, should_stop: pimm.SignalReceiver) -> None:
-        """``/ws``: the controller stream from the page."""
-
-        # TODO: Require a pairing key before `/ws` accepts a client. Any client that can reach the port sends input.
         @app.websocket(CONTROLLER_PATH)
         async def websocket_endpoint(websocket: WebSocket):
+            # The page gets `NOT_PAIRED_CODE` only from a close after the accept. A close before the accept gives it
+            # 1006.
             await websocket.accept()
+            if not self._is_key(websocket.query_params.get(PAIRING_FIELD), key):
+                logger.warning('WebSocket connection refused: no pairing key or a wrong one')
+                await websocket.close(code=NOT_PAIRED_CODE, reason='not paired')
+                return
             logger.info('WebSocket connection accepted')
+            presses = _ConnectionPresses(self.stale_limit)
+            peer: VideoPeer | None = None
+
+            async def send_signal(message: dict[str, Any]) -> None:
+                await websocket.send_json({SIGNAL_FIELD: message})
+
             try:
                 fps = pimm.utils.RateCounter('Websocket')
                 while not should_stop.value:
                     try:
                         # Use asyncio.wait_for with timeout to avoid blocking indefinitely
                         data = await asyncio.wait_for(websocket.receive_json(), timeout=1)
+                        if SIGNAL_FIELD in data:
+                            peer = peer or VideoPeer(self._next_frame, send_signal)
+                            peer.signal(data[SIGNAL_FIELD])
+                            continue
+                        received_ms = time.monotonic() * 1000
                         controller_positions, buttons = parse_controller_message(data)
+                        buttons = presses.counted(buttons, float(data[_TIMESTAMP]), received_ms)
 
                         # apply scaling
                         for transform in controller_positions.values():
                             if transform is not None:
                                 transform.translation *= self.sensitivity
 
-                        if controller_positions[LEFT] is not None or controller_positions[RIGHT] is not None:
-                            self.controller_positions.emit(controller_positions)
-                        if buttons[LEFT] is not None or buttons[RIGHT] is not None:
-                            self.buttons.emit(buttons)
+                        # A sample with no controller in it tells a reader that the controllers are not tracked
+                        self.controller_positions.emit(controller_positions)
+                        self.buttons.emit(buttons)
                         fps.tick()
                     except TimeoutError:
                         # Timeout is normal, just continue to check should_stop
@@ -346,37 +572,71 @@ class WebXR(pimm.ControlSystem):
                         break
             except Exception as e:
                 logger.error(f'WebSocket error: {e}')
+            finally:
+                if peer is not None:
+                    await peer.close()
 
     def _server(self, app: FastAPI) -> uvicorn.Server:
-        keyfile = certfile = None
+        files = None
         if self.use_https:
-            keyfile, certfile = _get_or_create_ssl_files(
-                port=self.port, keyfile=self.ssl_keyfile, certfile=self.ssl_certfile
-            )
+            files = _get_or_create_ssl_files(self.port, self.ssl_files)
+            # uvicorn loads the pair in its server thread, and the error of the load does not name the files.
+            try:
+                ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(files.certfile, files.keyfile)
+            except OSError as error:
+                error.add_note(f'The TLS key is {files.keyfile}, and the certificate is {files.certfile}')
+                raise
         config = uvicorn.Config(
             app,
-            host='0.0.0.0',
+            host=_HOST,
             port=self.port,
             log_level='warning',
             access_log=False,
-            ssl_keyfile=keyfile,
-            ssl_certfile=certfile,
+            ssl_keyfile=None if files is None else files.keyfile,
+            ssl_certfile=None if files is None else files.certfile,
         )
         return uvicorn.Server(config)
 
+    @staticmethod
+    def _read_pairing_key(path: Path) -> str:
+        with _open_own_file(path, 'give pairing_key', secret=True) as file:
+            if not (key := file.read().strip()):
+                raise ValueError(f'{path} is empty. Remove it, use another port, or give pairing_key')
+            return key
+
+    @classmethod
+    def _get_or_create_pairing_key(cls, port: int) -> str:
+        """The pairing key in the key file of ``port``. Make the file with a new key when it is missing."""
+        path = Path(tempfile.gettempdir(), f'webxr_pairing_key_{port}')
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return cls._read_pairing_key(path)
+        # A person types the key on a headset keyboard, so its alphabet has no characters that look alike.
+        alphabet, length = 'abcdefghjkmnpqrstuvwxyz23456789', 8
+        key = ''.join(secrets.choice(alphabet) for _ in range(length))
+        with os.fdopen(fd, 'w') as file:
+            file.write(key)
+        logger.info(f'Made the pairing key file {path}')
+        return key
+
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
-        app = FastAPI()
-        self._add_page_routes(app)
-        self._add_video_route(app, should_stop)
-        self._add_controller_route(app, should_stop)
-        server = self._server(app)
-        self.server_thread = threading.Thread(target=server.run, daemon=True)
+        listener = socket.create_server((_HOST, self.port))
+        self.port = listener.getsockname()[1]
+        try:
+            key = self._get_or_create_pairing_key(self.port) if self.pairing_key is None else self.pairing_key
+            app = FastAPI()
+            self._add_page_routes(app, key)
+            self._add_controller_route(app, should_stop, key)
+            server = self._server(app)
+        except BaseException:
+            listener.close()
+            raise
+        self.server_thread = threading.Thread(target=server.run, args=([listener],), daemon=True)
         self.server_thread.start()
 
         primary_host = utils.resolve_host_ip()
-        url = _build_access_url(primary_host, self.port, self.use_https)
-        if self.frontend.url_query:
-            url += f'?{self.frontend.url_query}'
+        url = _build_access_url(primary_host, self.port, self.use_https) + f'#{PAIRING_FIELD}={quote(key, safe="")}'
         banner = '=' * 80
         print(banner)
         print(f' >>> WEBXR interface available at: {url} <<<')

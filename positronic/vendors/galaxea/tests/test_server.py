@@ -1,6 +1,7 @@
 import threading
 from dataclasses import dataclass, field
 from functools import partial
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgpack
@@ -207,7 +208,7 @@ def test_subprocess_preserves_venv_and_checkpoint_symlinks(tmp_path, monkeypatch
     checkpoint = tmp_path / 'model_state_dict.pt'
     checkpoint.symlink_to(weights)
     popen = Mock()
-    monkeypatch.setattr(server.subprocess, 'Popen', popen)
+    monkeypatch.setattr(server, 'subprocess', SimpleNamespace(Popen=popen))
     monkeypatch.setattr(server, 'wait_for_subprocess_ready', Mock())
     backend = server._BackendProcess(tmp_path, checkpoint, 'cuda', 0)
     backend.start()

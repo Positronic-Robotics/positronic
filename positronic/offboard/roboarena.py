@@ -23,8 +23,13 @@ RESET_ACKNOWLEDGEMENT = 'reset successful'
 # The session a frame belongs to, on a server that keeps per-session history.
 SESSION_ID = 'session_id'
 
-# How long each read waits, in seconds: a backbone loading, one forward pass, one acknowledgement.
+# What an openpi-style server adds to an answer: its timing, and in it the milliseconds its model took for the call.
+SERVER_TIMING = 'server_timing'
+INFER_MS = 'infer_ms'
+
+# How long the dial or the config read waits, in seconds, while a backbone loads.
 HANDSHAKE_TIMEOUT_S = 60.0
+# How long the send and the read of one exchange wait together, in seconds: one forward pass, and one acknowledgement.
 INFER_TIMEOUT_S = 120.0
 RESET_TIMEOUT_S = 10.0
 # How long a connect may take by default: the dial and the config read, each up to `HANDSHAKE_TIMEOUT_S`.
@@ -110,9 +115,10 @@ class RoboarenaClient:
         if self._connection is None:
             self.connect()
         assert self._connection is not None
+        deadline = time.monotonic() + INFER_TIMEOUT_S
         try:
-            self._connection.send(serialize({**observation, ENDPOINT: INFER}))
-            answer = self._connection.recv(timeout=INFER_TIMEOUT_S)
+            self._connection.send(serialize({**observation, ENDPOINT: INFER}), timeout=time_left(deadline))
+            answer = self._connection.recv(timeout=time_left(deadline))
         except BaseException:
             # A reply that arrives after this read gave up stays queued, and the next inference reads it as its own.
             self.close()
@@ -130,9 +136,10 @@ class RoboarenaClient:
         frame: dict[str, Any] = {ENDPOINT: RESET}
         if session_id is not None:
             frame[SESSION_ID] = session_id
+        deadline = time.monotonic() + RESET_TIMEOUT_S
         try:
-            self._connection.send(serialize(frame))
-            self._connection.recv(timeout=RESET_TIMEOUT_S)
+            self._connection.send(serialize(frame), timeout=time_left(deadline))
+            self._connection.recv(timeout=time_left(deadline))
         except roboarena_wire.TextAnswer as e:
             # The peer ends the exchange with any text, so this connection carries nothing more.
             self.close()

@@ -61,7 +61,7 @@ def start_server() -> Generator[StartServer, None, None]:
     running: list[tuple[PolicyServer, threading.Thread]] = []
 
     def start(model: Model, pipeline, *, grpc: bool = False, uds: str | None = None, **server_kwargs) -> Served:
-        host = server_kwargs.pop('host', 'localhost')
+        host = server_kwargs.pop('host', '127.0.0.1')
         server = PolicyServer(lambda: model, pipeline, **server_kwargs)
         binds: server_wire.ServedAddress = (
             server_wire.ServedHostPort(host, 0) if uds is None else websocket_wire.ServedUnixSocket(Path(uds))
@@ -106,6 +106,7 @@ def make_mock_model():
         model = MagicMock(spec=Model)
         model.return_value = action
         model.meta.return_value = meta
+        model.usage.return_value = None
         return model
 
     return make
@@ -228,18 +229,21 @@ class FakeClock:
         self.now += after
         return True
 
-    def connection(self, *answers: tuple[float, bytes | Exception]) -> wire.ClientConnection:
-        """A connection whose peer sends each of ``answers`` after its delay, counted from the previous one."""
-        return _ConnectionOnAFakeClock(self, list(answers))
+    def connection(self, *answers: tuple[float, bytes | Exception], send_s: float = 0.0) -> wire.ClientConnection:
+        """A connection whose peer sends each of ``answers`` after its delay, counted from the previous one, and
+        takes ``send_s`` seconds to read each message sent to it."""
+        return _ConnectionOnAFakeClock(self, list(answers), send_s)
 
 
 class _ConnectionOnAFakeClock(wire.ClientConnection):
-    def __init__(self, clock: FakeClock, answers: list[tuple[float, bytes | Exception]]):
+    def __init__(self, clock: FakeClock, answers: list[tuple[float, bytes | Exception]], send_s: float):
         self._clock = clock
         self._answers = answers
+        self._send_s = send_s
 
-    def send(self, message: bytes) -> None:
-        pass
+    def send(self, message: bytes, timeout: float | None = None) -> None:
+        if not self._clock.answer(self._send_s, timeout):
+            raise TimeoutError('the peer read nothing within the timeout')
 
     def recv(self, timeout: float | None = None) -> bytes:
         after, answer = self._answers[0]
