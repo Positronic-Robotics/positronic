@@ -18,7 +18,7 @@ from positronic.policy.blend import mix
 from positronic.policy.executor import ExecutionRuntime
 from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
 from positronic.policy.help import AnswerPress, Help, Requests
-from positronic.policy.needs import UnmetNeeds, stated_needs, unmet
+from positronic.policy.needs import Needs, UnmetNeeds, joined_needs, stated_needs, unmet
 from positronic.utils import merge_compatible
 from positronic.utils.lazy import OverlayMapping
 
@@ -74,17 +74,20 @@ PickRule = Callable[[Mapping[str, Step]], str | Mix]
 
 
 class _SourceRuntime(ExecutionRuntime):
-    """Keep one source's metadata under its name and expose its declared pose frames."""
+    """Keep one source's metadata under its name and expose its declared pose frames and needs."""
 
     def __init__(self, runtime: Runtime, name: str, meta: dict[str, Any]):
         super().__init__(runtime)
         self._name = name
         self.frames = ee_frames(meta)
+        self.needs = stated_needs(meta)
 
     def set_metadata(self, name: str, value: Any) -> None:
         if name == EE_FRAMES:
             # TODO: Revisit this metadata merge if each pose carries its own frame.
             self.frames = merge_compatible(self.frames, parse_ee_frames(value))
+        elif name == keys.NEEDS:
+            self.needs = joined_needs(self.needs, Needs.model_validate(value))
         super().set_metadata(f'{self._name}.{name}', value)
 
     def advance(self, run: PolicyRun, withheld: frozenset[str], obs: Obs) -> Step | PolicyEnd:
@@ -153,7 +156,7 @@ class Selector(Policy):
     @contextmanager
     def _runs(
         self, runtime: Runtime
-    ) -> Iterator[tuple[dict[str, Callable[[Obs], Step | PolicyEnd]], dict[str, frozenset[str]]]]:
+    ) -> Iterator[tuple[dict[str, Callable[[Obs], Step | PolicyEnd]], dict[str, frozenset[str]], dict[str, Needs]]]:
         with ExitStack() as runs, ExitStack() as workers:
             started = {}
             frames: dict[str, EEFrame] = {}
@@ -168,14 +171,17 @@ class Selector(Policy):
             yield (
                 {name: partial(child.advance, run, withheld[name]) for name, (child, run) in started.items()},
                 withheld,
+                {name: child.needs for name, (child, _) in started.items()},
             )
 
-    def _check_needs(self, observations: frozenset[str], withheld: Mapping[str, frozenset[str]]) -> None:
+    def _check_needs(
+        self, observations: frozenset[str], withheld: Mapping[str, frozenset[str]], needs: Mapping[str, Needs]
+    ) -> None:
         helpers = {name for name, source in self._sources.items() if source.role is Role.HELPER}
         missing = [
             f'  {name}: {item}'
-            for name, source in self._sources.items()
-            for item in unmet(stated_needs(source.policy.meta()), observations - withheld[name], helpers - {name})
+            for name, stated in needs.items()
+            for item in unmet(stated, observations - withheld[name], helpers - {name})
         ]
         if missing:
             raise UnmetNeeds(
@@ -301,15 +307,18 @@ class Selector(Policy):
         return values
 
     def run(self, runtime: Runtime) -> PolicyRun:
-        with self._runs(runtime) as (runs, withheld):
+        with self._runs(runtime) as (runs, withheld, needs):
             owner: str | None = None
             ended: dict[str, PolicyEnd] = {}
             requests = Requests()
             helped = False
             order = sorted(self._sources, key=lambda name: self._sources[name].role is Role.DRIVER)
             paused = {n for n, s in self._sources.items() if stated_needs(s.policy.meta()).pause_while_not_driving}
+            # ``Dagger`` and ``Blend`` check the pause of their sources when they are built, before any run starts.
+            if late := sorted({name for name, stated in needs.items() if stated.pause_while_not_driving} - paused):
+                raise ValueError(f'The sources {late} state pause_while_not_driving as they start, not in meta()')
             obs = yield
-            self._check_needs(frozenset(obs.keys()), withheld)
+            self._check_needs(frozenset(obs.keys()), withheld, needs)
             while True:
                 # A request holds the rig, except on a step of drivers after a helper's share: that step hands back.
                 holding = requests.waiting is not None and not helped

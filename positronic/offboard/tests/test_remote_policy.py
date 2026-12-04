@@ -66,12 +66,14 @@ from positronic.policy.codecs import (
     Codec,
     EncodeVideo,
     EndCommand,
+    Metadata,
     PolicyCommandError,
     ResizeMode,
     TransformImages,
 )
 from positronic.policy.executor import Executor, WaitStatus, _UnchargedAnswer
 from positronic.policy.keys import ACTION_FPS
+from positronic.policy.needs import Needs, UnmetNeeds, needs_entry, stated_needs
 from positronic.policy.processors import (
     ChunkedSchedule,
     ConstantDuration,
@@ -1838,6 +1840,20 @@ def test_a_run_records_the_frames_both_sides_of_a_split_deployment_state(served,
     assert frames == {keys.EE_POSE: GRIPPER_SITE, keys.TARGET_EE_POSE: GRIPPER_SITE}
 
 
+def test_a_run_records_the_needs_of_the_model_and_both_sides_of_a_split_deployment(served, make_mock_model, runtime):
+    model = make_mock_model([{}], needs_entry(Needs(observations=(keys.TASK,))))
+    codec = Metadata(needs_entry(Needs(observations=(keys.EXTERIOR_IMAGE,))))
+    local = Sequential(
+        Metadata(needs_entry(Needs(observations=(keys.WRIST_IMAGE,)))),
+        TrajectoryPlayer(replan_on_error=True),
+        ChunkedSchedule(fps=10, horizon_sec=0.2),
+    )
+    address, _, _ = served(model=model, codec=codec, local=local)
+    runtime.start(RemotePolicy('websocket', address)).close()
+    recorded = stated_needs(runtime.metadata_snapshot()).observations
+    assert sorted(recorded) == sorted([keys.TASK, keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE])
+
+
 def test_a_server_built_for_the_franka_hand_frame_states_its_poses_at_the_franka_hand_point(served, runtime):
     local = Sequential(
         ChangeEEFrame(cfg_codecs.franka_hand_frame.instantiate()),
@@ -2007,6 +2023,65 @@ def test_a_remote_server_that_repeats_its_client_stack_frame_in_its_metadata_run
     })
     session.protocol_version = protocol.ProtocolVersion.V3
     assert _recorded_frames(policy, runtime) == {keys.EE_POSE: GRIPPER_SITE}
+
+
+WRIST_NEEDS = Needs(observations=(keys.WRIST_IMAGE,))
+
+
+def _policy_stating_needs(stack_needs=None, server_needs=None, version=protocol.ProtocolVersion.V3):
+    """A server whose declared stack states ``stack_needs`` ahead of its schedule, and whose metadata states
+    ``server_needs``."""
+    schedule = spec.component('chunked_schedule', version=2, fps=10)
+    stack = schedule if stack_needs is None else spec.sequence(Metadata(needs_entry(stack_needs)).to_spec(), schedule)
+    server_meta = {} if server_needs is None else needs_entry(server_needs)
+    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: stack, **server_meta})
+    session.protocol_version = version
+    return policy, session
+
+
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+@pytest.mark.parametrize(
+    'stack_needs, server_needs',
+    [(WRIST_NEEDS, None), (None, WRIST_NEEDS), (WRIST_NEEDS, WRIST_NEEDS)],
+    ids=['stack', 'server', 'server-repeats-stack'],
+)
+def test_a_run_records_the_needs_that_the_server_or_its_declared_stack_states(
+    runtime, version, stack_needs, server_needs
+):
+    policy, _ = _policy_stating_needs(stack_needs, server_needs, version)
+    runtime.start(policy).close()
+    assert runtime.metadata_snapshot()[policy_keys.NEEDS] == needs_entry(WRIST_NEEDS)[policy_keys.NEEDS]
+
+
+def test_a_run_records_no_needs_for_a_server_that_states_none(runtime):
+    policy, _ = _policy_stating_needs()
+    runtime.start(policy).close()
+    assert policy_keys.NEEDS not in runtime.metadata_snapshot()
+
+
+def test_a_run_records_the_needs_of_the_server_and_of_its_declared_stack_as_one_entry(runtime):
+    policy, _ = _policy_stating_needs(WRIST_NEEDS, Needs(observations=(keys.TASK,), pause_while_not_driving=True))
+    runtime.start(policy).close()
+    needs = stated_needs(runtime.metadata_snapshot())
+    assert sorted(needs.observations) == sorted([keys.TASK, keys.WRIST_IMAGE])
+    assert needs.pause_while_not_driving
+
+
+def test_a_remote_server_that_needs_an_observation_the_run_lacks_is_refused_before_it_gets_an_observation():
+    policy, session = _policy_stating_needs(WRIST_NEEDS)
+    commands = []
+    with pytest.raises(UnmetNeeds, match=re.escape(f'observation {keys.WRIST_IMAGE}: the run gives no')):
+        run_robot_rollout(policy, commands=commands).result()
+    assert commands == []
+    session.infer.assert_not_called()
+    session.close.assert_called_once()
+
+
+def test_a_remote_server_whose_needs_the_run_gives_gets_each_observation():
+    policy, session = _policy_stating_needs(Needs(observations=(keys.JOINTS,)))
+    session.infer.return_value = [{keys.TARGET_GRIP: 0.5}]
+    assert run_robot_rollout(policy, robot_meta=bundled_franka_model(), ticks=5).result()[eval_keys.TERMINATED] is True
+    assert keys.JOINTS in session.infer.call_args_list[0].args[0]
 
 
 def test_policy_meta_holds_only_client_values_and_makes_no_call():
