@@ -13,6 +13,7 @@ import hook_payload  # noqa: E402
 
 HOOK = Path(advise.__file__)
 REPORT = '### API owner review\n\n- Changed guarded file: `pimm/world.py`'
+ORIGIN = 'https://github.com/Owner/Repo.git'
 
 
 def edit(path, session='session', tool='Edit'):
@@ -263,6 +264,38 @@ def test_a_pull_request_with_gh_repo_in_the_environment_says_the_hook_did_not_ch
     assert text is not None
     assert 'names a repository' in text
     assert commands == []
+
+
+@pytest.mark.parametrize(
+    'command',
+    [
+        'gh -R owner/repo pr create --fill',
+        'gh pr create --repo=https://github.com/Owner/Repo --fill',
+        'gh --repo github.com/owner/repo.git pr ready',
+        'GH_REPO=Owner/Repo gh pr create --fill',
+    ],
+)
+def test_a_pull_request_that_names_the_origin_repository_runs_the_check(command, other_checkout):
+    subprocess.run(['git', '-C', str(other_checkout), 'remote', 'add', 'origin', ORIGIN], check=True)
+    text = advise.advice(bash(command, cwd=other_checkout))
+    assert text is not None
+    assert REPORT in text
+
+
+def test_a_pull_request_with_the_origin_repository_in_gh_repo_of_the_environment_runs_the_check(
+    other_checkout, monkeypatch
+):
+    subprocess.run(['git', '-C', str(other_checkout), 'remote', 'add', 'origin', ORIGIN], check=True)
+    monkeypatch.setenv(advise.bash_command.GH_REPO_ENV, 'owner/repo')
+    text = advise.advice(bash('gh pr create --fill', cwd=other_checkout))
+    assert text is not None
+    assert REPORT in text
+
+
+def test_a_pull_request_that_names_a_repository_from_a_checkout_with_no_origin_says_so(other_checkout):
+    text = advise.advice(bash('gh -R owner/repo pr create --fill', cwd=other_checkout))
+    assert text is not None
+    assert 'names a repository' in text
 
 
 def test_a_github_call_that_names_another_repository_says_the_hook_did_not_check_it(check_run):

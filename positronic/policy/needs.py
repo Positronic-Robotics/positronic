@@ -40,16 +40,21 @@ def stated_needs(meta: Mapping[str, Any]) -> Needs:
     return Needs.model_validate(meta.get(policy_keys.NEEDS, {}))
 
 
+def unmet(needs: Needs, observations: Iterable[str], helpers: Iterable[str]) -> list[str]:
+    """One line for each item of ``needs`` that a run with ``observations`` and ``helpers`` lacks."""
+    observations, helpers = set(observations), set(helpers)
+    missing = [f'observation {key}: the run gives no {key}' for key in needs.observations if key not in observations]
+    return missing + [f'helper {role}: the run has no {role}' for role in needs.helpers if role not in helpers]
+
+
 def check(needs: Needs, observations: Iterable[str], helpers: Iterable[str]) -> None:
     """Raise ``UnmetNeeds`` that names each item of ``needs`` that a run with ``observations`` and ``helpers`` lacks."""
     observations, helpers = sorted(observations), sorted(helpers)
-    missing = [f'  observation {key}: the run gives no {key}' for key in needs.observations if key not in observations]
-    missing += [f'  helper {role}: the run has no {role}' for role in needs.helpers if role not in helpers]
-    if missing:
+    if missing := unmet(needs, observations, helpers):
         raise UnmetNeeds(
             '\n'.join([
                 'This run does not give what the policy needs.',
-                *missing,
+                *(f'  {item}' for item in missing),
                 f'The run gives the observations: {", ".join(observations) or "none"}',
                 f'The run gives the helpers: {", ".join(helpers) or "none"}',
             ])
