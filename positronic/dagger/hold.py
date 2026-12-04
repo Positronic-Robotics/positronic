@@ -95,7 +95,8 @@ class _Hold:
     unchecked until a target of the new owner on it is within the limit. The rig gets no command, so it keeps its last
     targets, while a target on an unchecked channel is over the limit, and from the switch until a target on one is
     within the limit. A target is the newest absolute command of the owner on a channel, also from before the switch, or
-    its delta of the step. The rig gets each target that comes within the limit."""
+    its delta of the step. The rig gets each target that comes within the limit, and at the end of a hold the newest
+    command that the owner sent during the hold on each channel."""
 
     def __init__(self, channels: Collection[str], step_limits: Mapping[str | None, StepLimit]):
         self._channels = channels
@@ -110,6 +111,8 @@ class _Hold:
         # The newest absolute command on each channel that the rig got, and that each owner sent
         self._sent: dict[str, Any] = {}
         self._targets: dict[str | None, dict[str, Any]] = {}
+        # The newest absolute command on each channel that the owner sent during the hold
+        self._withheld: dict[str, Any] = {}
         self._holding = False
         # The log has the over-limit cause of the hold
         self._hold_logged = False
@@ -142,13 +145,18 @@ class _Hold:
 
     def step(self, commands: Commands, owner: str | None, obs: Mapping[str, Any]) -> _RigCommands:
         """The commands that the rig gets for ``commands``, the commands of the owner. ``owner`` is the source that the
-        outputs of the step name, or ``None`` when they name no source, as on a step that a help request holds."""
+        outputs of the step name, or ``None`` when they name none. At a step of ``NO_SOURCE`` the policy gives the rig
+        its own commands, such as none while a help request waits. The rig gets them, and the owner and the hold
+        stay."""
+        if owner == control.NO_SOURCE:
+            self._merge(self._sent, commands)
+            return _RigCommands(dict(commands))
         switched = owner is not None and self._owner is not None and owner != self._owner
         was_holding, cause = self._holding, None
         if owner is not None:
             self._owner = owner
         if switched:
-            self._unchecked, self._hold_logged = set(self._limited), False
+            self._unchecked, self._hold_logged, self._withheld = set(self._limited), False, {}
         targets = self._targets.setdefault(self._owner, {})
         self._merge(targets, commands)
         checked: Commands = {}
@@ -173,9 +181,11 @@ class _Hold:
                 logger.warning('The rig holds its commands after the switch to the %s: %s', owner, cause)
                 self._holding = True
         if self._holding:
+            self._merge(self._withheld, commands)
             started = switched or not was_holding
             return _RigCommands({}, self._owner, cause if started else None)
-        rig = {**checked, **commands}
+        rig = {**self._withheld, **checked, **commands}
+        self._withheld = {}
         self._merge(self._sent, rig)
         return _RigCommands(rig)
 
@@ -215,8 +225,7 @@ class SwitchHold(Policy):
                 except StopIteration as end:
                     return end.value
                 assert step is not None, 'a policy must yield a Step for each observation'
-                source = step.outputs.get(control.CONTROL_SOURCE)
-                rig = hold.step(step.commands, None if source == control.NO_SOURCE else source, obs)
+                rig = hold.step(step.commands, step.outputs.get(control.CONTROL_SOURCE), obs)
                 outputs = dict(step.outputs)
                 if rig.held_back is not None:
                     outputs[control.CONTROL_SOURCE] = control.NO_SOURCE
