@@ -112,6 +112,15 @@ COMPONENTS[FlipGrip.WIRE_NAME][FlipGrip.ONE_ARM_VERSION] = Version(lambda: FlipG
 COMPONENT_ENTRY_POINTS = 'positronic.policy.components'
 
 
+def _load_component(entry: EntryPoint) -> dict[int, Version[ComponentFactory]]:
+    component = entry.load()
+    if not (isinstance(component, type) and issubclass(component, Processor | Codec)):
+        raise TypeError(f'Component {entry.name!r} names {entry.value}, which is not a Processor or Codec class')
+    if component.WIRE_NAME != entry.name:
+        raise ValueError(f'Component {entry.name!r} names {entry.value}, whose WIRE_NAME is {component.WIRE_NAME!r}')
+    return {component.WIRE_VERSION: Version(component.from_spec_args)}
+
+
 def _declared_versions(name: str, installed: EntryPoints) -> dict[int, Version[ComponentFactory]]:
     declared = installed.select(name=name)
     if len(declared) + (name in COMPONENTS) > 1:
@@ -124,15 +133,6 @@ def _declared_versions(name: str, installed: EntryPoints) -> dict[int, Version[C
             f'Unknown local-stack entry {name!r}; this build knows {sorted(COMPONENTS.keys() | installed.names)}'
         )
     return _load_component(next(iter(declared)))
-
-
-def _load_component(entry: EntryPoint) -> dict[int, Version[ComponentFactory]]:
-    component = entry.load()
-    if not (isinstance(component, type) and issubclass(component, Processor | Codec)):
-        raise TypeError(f'Component {entry.name!r} names {entry.value}, which is not a Processor or Codec class')
-    if component.WIRE_NAME != entry.name:
-        raise ValueError(f'Component {entry.name!r} names {entry.value}, whose WIRE_NAME is {component.WIRE_NAME!r}')
-    return {component.WIRE_VERSION: Version(component.from_spec_args)}
 
 
 def from_spec(node: dict[str, Any]) -> Processor | Codec:
