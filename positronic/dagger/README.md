@@ -341,10 +341,11 @@ it before a run on a rig.
 - **The view.** The headset shows the exterior camera, `image.exterior`. The person stands behind the arm
   (`OperatorPosition.BACK`).
 - **The end.** The episode ends when the cube is up, or at `--tasks.timeout_sec` of world time.
-- **The pace.** The world runs no faster than the wall clock. It runs slower when the host cannot render the two
-  cameras of `lift_cube_rig` at that pace. On a host with 48 CPU cores, no GPU and a load of about 130, 3 s of world
-  time took 29 s of wall time. EGL rendered on the CPU there (`MUJOCO_GL=egl`). With no camera, 2 s of world time took
-  2.7 s.
+- **The pace.** The tasks charge each call its wall time (`InferenceCharge.WALL`), so the world keeps the pace of the
+  wall clock. The world runs no faster than the wall clock. It runs slower when the host cannot render the two cameras
+  of `lift_cube_rig` at that pace. On a host with 48 CPU cores, no GPU and a load of about 130, 3 s of world time took
+  29 s of wall time. EGL rendered on the CPU there (`MUJOCO_GL=egl`). With no camera, 2 s of world time took 2.7 s.
+  These two runs charged no time for a call (`InferenceCharge.NONE`).
 - **Round 0.** `RoundZeroPolicy` sends no command, so at Hand back the arm stays where the person left it.
 - **After the episode.** The records are in `round_0/records` of the output folder. The run then goes on to the
   Extract and the Train steps of round 0, and the Train step runs LeRobot ACT. Stop the run after the episode when you
@@ -388,9 +389,9 @@ take over in each episode. After round 0 the round driver trains ACT on the take
 records of each round are in `round_<k>/records` of the output folder, and the training episodes in
 `round_<k>/training_data`.
 
-- **The pace.** The tasks charge each call its wall time (`InferenceCharge.WALL`), so the sim keeps the pace of the
-  wall clock. The charge does not cover the render of the cameras. So the pace needs hardware rendering: with software
-  rendering (`llvmpipe`) the sim runs many times slower than the wall clock.
+- **The pace.** As in the rehearsal, the tasks charge each call its wall time (`InferenceCharge.WALL`), so the sim
+  keeps the pace of the wall clock. The charge does not cover the render of the cameras. So the pace needs hardware
+  rendering: with software rendering (`llvmpipe`) the sim runs many times slower than the wall clock.
 - **A lost phone.** Keep the page in VR. When no data of the phone comes within the silence limit of the service, the
   arm holds and the person drives, with control off.
 - **The training steps.** `--model.num_train_steps` sets the training steps of each round. The default, 50 000, takes
