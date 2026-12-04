@@ -510,34 +510,41 @@ def test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide(soc
         run.close()
 
 
+def _go_silent(service: TeleopService) -> None:
+    """Make the silence limit of ``service`` short, and send no sample for longer than it."""
+    service.silence_limit = 0.1
+    time.sleep(service.silence_limit + 0.05)
+    assert not service.state().tracked, 'the service sees the silence'
+
+
 def test_control_that_went_off_in_a_silence_stays_off_until_a_and_the_view_and_the_log_name_the_cause(
-    socket_path, connect, caplog
+    service, socket_path, connect, caplog
 ):
     caplog.set_level(logging.INFO, logger=service_module.__name__)
-    with TeleopService(ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=0.3, hold_sec=HOLD_SEC) as served:
-        connection = _readied_connection(served, socket_path, connect)
-        _take(served, _buttons(a=1.0))
-        _take(served, _buttons())
-        connection.frame(FRAME_REQUEST)
-        assert served.state().control
-        time.sleep(served.silence_limit + 0.05)
-        connection.frame(FRAME_REQUEST)
-        _take(served, _buttons())
-        connection.frame(FRAME_REQUEST)
-        assert not served.state().control, 'samples that come again do not turn control on'
-        assert (
-            Badge('Control off: connection lost (A: on)', TeleopService.CONTROL_OFF_COLOUR) in served.view_text().lines
-        )
-        silences = [record for record in caplog.records if 'silence limit' in record.getMessage()]
-        assert len(silences) == 1
-        assert silences[0].levelno == logging.INFO
-        assert 'Control off' in silences[0].getMessage()
-        _take(served, _buttons(a=1.0))
-        _take(served, _buttons())
-        connection.frame(FRAME_REQUEST)
-        assert served.state().control
-        assert Badge('Control on (A: off)', TeleopService.CONTROL_ON_COLOUR) in served.view_text().lines
-        connection.close()
+    connection = _readied_connection(service, socket_path, connect)
+    _take(service, _buttons(a=1.0))
+    _take(service, _buttons())
+    connection.frame(FRAME_REQUEST)
+    assert service.state().control
+    silence_limit = service.silence_limit
+    _go_silent(service)
+    connection.frame(FRAME_REQUEST)
+    # The long limit again, because a loaded host can answer a frame more than the short limit after its sample.
+    service.silence_limit = silence_limit
+    _take(service, _buttons())
+    connection.frame(FRAME_REQUEST)
+    assert not service.state().control, 'samples that come again do not turn control on'
+    assert Badge('Control off: connection lost (A: on)', TeleopService.CONTROL_OFF_COLOUR) in service.view_text().lines
+    silences = [record for record in caplog.records if 'silence limit' in record.getMessage()]
+    assert len(silences) == 1
+    assert silences[0].levelno == logging.INFO
+    assert 'Control off' in silences[0].getMessage()
+    _take(service, _buttons(a=1.0))
+    _take(service, _buttons())
+    connection.frame(FRAME_REQUEST)
+    assert service.state().control
+    assert Badge('Control on (A: off)', TeleopService.CONTROL_ON_COLOUR) in service.view_text().lines
+    connection.close()
 
 
 class _LockProbe(logging.Handler):
@@ -609,13 +616,6 @@ def _control_off_with_a(service: TeleopService, connection) -> None:
     _press_a(service, connection)
     _press_a(service, connection)
     connection.close()
-
-
-def _go_silent(service: TeleopService) -> None:
-    """Make the silence limit of ``service`` short, and send no sample for longer than it."""
-    service.silence_limit = 0.1
-    time.sleep(service.silence_limit + 0.05)
-    assert not service.state().tracked, 'the service sees the silence'
 
 
 def _control_off_in_a_silence(service: TeleopService, connection) -> None:
