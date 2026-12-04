@@ -86,29 +86,37 @@ confirms that the person holds the controller. The window on the laptop offers o
 When control comes on, the hand moves the robot from its current pose, so the robot does not jump. A turn of the hand
 turns the gripper about its grip point. When the phone or the controller is not tracked for 0.5 s, control goes off.
 
+When control of an arm comes on, its grip holds at the last grip command of the arm in the trial. Before the first
+command, it holds at the grip of the arm. The grip follows the trigger or the slider once they come within 0.05 of it,
+or pass it. `--grip_catch=<x>` changes 0.05. So control that comes on with the trigger released does not open a closed
+gripper.
+
 ### Two arms
 
 A session with `arms=BIMANUAL` drives two arms, for example the bimanual YAM. The left controller drives the left arm,
 and the right controller drives the right arm. Each arm has its own clutch. The other controls stay on the right
 controller, as for one arm.
 
-| Phase | Quest (left controller) | Quest (right controller) | What it does |
-|---|---|---|---|
-| The trial waits for Ready | | press B | Ready: the episode starts |
-| The trial waits for Ready | | press the stick | Cancel (see Limits) |
-| The trial runs | press X | | control of the left arm on or off |
-| The trial runs | | press A | control of the right arm on or off |
-| Control of the arm is on | the trigger | the trigger | the grip of the arm |
-| The trial runs | | hold B for 1 s | Complete: the episode ends |
-| The trial runs | | hold the stick for 1 s | Give up: the episode ends |
-| Each phase | press or hold Y | | the camera and the panel (see Cameras) |
+| Phase | Quest (left controller) | Quest (right controller) | PlayStation VR2 (left controller) | PlayStation VR2 (right controller) | What it does |
+|---|---|---|---|---|---|
+| The trial waits for Ready | | press B | | press Circle (○) | Ready: the episode starts |
+| The trial waits for Ready | | press the stick | | press the stick | Cancel (see Limits) |
+| The trial runs | press X | | press Square (□) | | control of the left arm on or off |
+| The trial runs | | press A | | press Cross (✕) | control of the right arm on or off |
+| Control of the arm is on | the trigger | the trigger | the trigger | the trigger | the grip of the arm |
+| The trial runs | | hold B for 1 s | | hold Circle (○) for 1 s | Complete: the episode ends |
+| The trial runs | | hold the stick for 1 s | | hold the stick for 1 s | Give up: the episode ends |
+| An approve request waits | | press B | | press Circle (○) | Yes (see Help requests) |
+| An approve request waits | | press the stick | | press the stick | No (see Help requests) |
+| Each phase | press or hold Y | | press or hold Triangle (△) | | the camera and the panel (see Cameras) |
 
 When the left controller is not tracked for 0.5 s, control of the left arm goes off. The right arm does the same with
 the right controller. The headset video shows the control state of each arm on its own line, for example
-`Left on (X: off)` and `Right off (A: on)`. When no controller data comes in the silence limit, the line gives the
-cause, for example `Control off: connection lost (A: on)`. Control stays off when the data comes again, until a press of
-A or X. The service logs each change of the phase and of control, with its cause. The window and the phone page show
-"Control on" while control of at least one arm is on.
+`Left on (X/Square: off)` and `Right off (A/Cross: on)`. The text in the headset video names each button by its Quest
+name and its PlayStation VR2 name. When no controller data comes in the silence limit, the line gives the cause, for
+example `Control off: connection lost (A/Cross: on)`. Control stays off when the data comes again, until a press of
+A/Cross or X/Square. The service logs each change of the phase and of control, with its cause. The window and the phone
+page show "Control on" while control of at least one arm is on.
 
 The phone is one controller, so a phone drives only a one-arm session. In a one-arm session, the left controller
 drives no arm.
@@ -123,9 +131,10 @@ no task. From Ready to the first frame request of the run, the video shows "Tria
 no control state. The control state of an arm is on green while control is on, and on yellow while it is off. The window
 on the laptop shows the same state, and the control state.
 
-The page sends controller data only in VR, so outside VR a press of B does nothing. `tracked` in `GET /status` of the
-window and in the page state is false when no controller data came in the silence limit (0.5 s). While a trial waits
-for Ready or runs, the window and the headset page show a notice when `tracked` is false. To send controller data again:
+The page sends controller data only in VR, so outside VR a press of B/Circle does nothing. `tracked` in `GET /status`
+of the window and in the page state is false when no controller data came in the silence limit (0.5 s). While a trial
+waits for Ready or runs, the window and the headset page show a notice when `tracked` is false. To send controller
+data again:
 1. On the headset page, press ENTER VR.
 2. If the button shows EXIT VR, press it, reload the page, and press ENTER VR again.
 
@@ -138,8 +147,8 @@ plays the sound with `paplay`. The window manager puts the dialog, for example i
 A run can open a warm-up session before its episodes, with the session header `positronic-session-purpose: warm-up`.
 A warm-up session starts no trial and does not wait for Ready. It opens at once. Only the dialog shows the heads-up: "A run with a teleop
 episode is starting. The episode comes later." The window, the headset and the phone page show "Waiting for a trial".
-The heads-up stays until a trial waits for Ready, or for 30 min at most (`--heads_up_limit`, in seconds). A press of B
-in the heads-up does nothing.
+The heads-up stays until a trial waits for Ready, or for 30 min at most (`--heads_up_limit`, in seconds). A press of
+B/Circle in the heads-up does nothing.
 
 A Linux service that runs as a user other than the user at the screen shows the dialog only with `DISPLAY=:0` and an X
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
@@ -160,21 +169,21 @@ The headset shows the request, and its buttons answer it. The phone page shows n
 as the table above says. A session in MuJoCo with
 `--policy=.dagger` and a base that asks for help has these steps:
 
-1. Press B: Ready. The trial starts.
+1. Press B/Circle: Ready. The trial starts.
 2. The base asks to approve. The robot holds. The headset shows "Help request" on red, the reason of the request, and
-   "Press B: Yes. Press the stick: No".
+   "Press B/Circle: Yes. Press the stick: No".
 3. When the headset loses the connection, the request still waits and the robot still holds.
-4. Press B for Yes, or press the stick for No. The press does not hold, so it does not end the trial. The base gets the
-   answer and drives again.
-5. The base asks for a takeover. The headset shows "Control on: help. Control off: hand back". Press A, and drive.
-6. Press A again to hand back. The base gets the hand back and drives again.
+4. Press B/Circle for Yes, or press the stick for No. The press does not hold, so it does not end the trial. The base
+   gets the answer and drives again.
+5. The base asks for a takeover. The headset shows "Control on: help. Control off: hand back". Press A/Cross, and drive.
+6. Press A/Cross again to hand back. The base gets the hand back and drives again.
 
-While an approve request waits, a press of B or of the stick is an answer and nothing else. The headset then does not
-show "Hold B: Complete". While no request waits, or while a takeover request waits, each button does what the table
-above says. A press counts only when the next frame request holds the request that the headset showed, with the same
-`n`. Each frame element after a press carries that press, so a dropped element loses no answer. The selector ends only
-the request with the `n` of the press. So a frame element that comes late, after its request ended, answers no other
-request.
+While an approve request waits, a press of B/Circle or of the stick is an answer and nothing else. The headset then
+does not show "Hold B/Circle: Complete". While no request waits, or while a takeover request waits, each button does
+what the table above says. A press counts only when the next frame request holds the request that the headset showed,
+with the same `n`. Each frame element after a press carries that press, so a dropped element loses no answer. The
+selector ends only the request with the `n` of the press. So a frame element that comes late, after its request
+ended, answers no other request.
 `test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide` in `tests/test_service.py` runs these steps.
 
 ## Cameras
@@ -198,12 +207,11 @@ Conversion for training picks its own keys from the recording.
 - The panel in the headset has the aspect of the video: 4:3 for one camera, 2:1 with the column.
 - The headset page (before Enter AR) shows the state of the cameras: each camera, a green dot on each camera whose
   images came in the last 30 s (also between trials), and the camera that the headset shows.
-- In the headset, Y on the left controller works the video panel. On the PlayStation VR2 it is Triangle (△). A press
-  of Y makes the next camera whose images come now the main camera. A hold of 1 s cycles the panel: on black with the
-  camera, on black with the camera and no task (the control line and the hints stay), the text alone over the room
-  (the service then sends the view with no camera, and the page shows black as clear), and hidden. A page that loads
-  starts on black with the task, and the stage holds over the trials. The bottom of the view names the camera and the
-  use of Y, with the Quest names as for B and A.
+- In the headset, Y/Triangle on the left controller works the video panel. A press of Y/Triangle makes the next camera
+  whose images come now the main camera. A hold of 1 s cycles the panel: on black with the camera, on black with the
+  camera and no task (the control line and the hints stay), the text alone over the room (the service then sends the
+  view with no camera, and the page shows black as clear), and hidden. A page that loads starts on black with the task,
+  and the stage holds over the trials. The bottom of the view names the camera and the use of Y/Triangle.
 - The phone page shows no video.
 - Each frame request carries the camera images at 640 x 480, as JPEG. A camera with another aspect gets black bars.
 - A session that sets `video_bitrate` sends each camera as an H.264 stream in place of JPEG. H.264 sends only the
@@ -296,8 +304,8 @@ Start `positronic teleop` first, as in MuJoCo.
    ```
 
    The first run prepares the ABC environment and its assets, which takes some minutes.
-3. In the headset, press B for Ready. Press X and A to turn on control of the left arm and the right arm. Use the
-   two triggers for the two grips. Hold B for 1 s for Complete.
+3. In the headset, press B/Circle for Ready. Press X/Square and A/Cross to turn on control of the left arm and the
+   right arm. Use the two triggers for the two grips. Hold B/Circle for 1 s for Complete.
 
 A rig run uses the same policy, with the eval of the rig in place of `amazon_abc`.
 
@@ -320,7 +328,8 @@ of the target and lags the hand by 32 ms. The station has no camera, so the pers
 
    Each trial moves the arm to `TROSSEN_NOMINAL_JOINTS` and opens the gripper before Ready. At the end of the run
    the arm goes back to its rest pose, because the controller holds the arm only there.
-3. In the headset, press B for Ready, and A for control. Use the trigger for the grip. Hold B for 1 s for Complete.
+3. In the headset, press B/Circle for Ready, and A/Cross for control. Use the trigger for the grip. Hold B/Circle for
+   1 s for Complete.
 
 ## Time a run with no person
 

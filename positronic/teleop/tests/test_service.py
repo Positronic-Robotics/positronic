@@ -91,6 +91,7 @@ from positronic.teleop.service import (
     TeleopModel,
     TeleopService,
     TrialState,
+    ViewText,
 )
 from positronic.tests.testing_coutils import ManualCommandReceiver, MutableShouldStop, RecordingEmitter
 from positronic.tests.testing_inference import free_port
@@ -106,6 +107,8 @@ OBS = {
     keys.EXTERIOR_IMAGE: np.full((48, 64, 3), 128, dtype=np.uint8),
 }
 FRAME_REQUEST = {protocol.TASK: OBS[keys.TASK], protocol.EE_POSE: OBS[keys.EE_POSE], protocol.GRIP: [OBS[keys.GRIP]]}
+# A frame request of the arm with a closed grip
+CLOSED_REQUEST = {**FRAME_REQUEST, protocol.GRIP: [0.8]}
 ARM_POSES = {
     keys.LEFT_ARM: geom.Transform3D(np.array([0.3, 0.3, 0.4]), geom.Rotation.from_quat([0.0, 1.0, 0.0, 0.0])),
     keys.RIGHT_ARM: geom.Transform3D(np.array([0.3, -0.3, 0.4]), geom.Rotation.from_quat([0.0, 1.0, 0.0, 0.0])),
@@ -556,7 +559,8 @@ def test_control_that_went_off_in_a_silence_stays_off_until_a_and_the_view_and_t
     _take(service, _buttons())
     connection.frame(FRAME_REQUEST)
     assert not service.state().control, 'samples that come again do not turn control on'
-    assert Badge('Control off: connection lost (A: on)', TeleopService.CONTROL_OFF_COLOUR) in service.view_text().lines
+    lost = Badge('Control off: connection lost (A/Cross: on)', TeleopService.CONTROL_OFF_COLOUR)
+    assert lost in service.view_text().lines
     silences = [record for record in caplog.records if 'silence limit' in record.getMessage()]
     assert len(silences) == 1
     assert silences[0].levelno == logging.INFO
@@ -565,7 +569,7 @@ def test_control_that_went_off_in_a_silence_stays_off_until_a_and_the_view_and_t
     _take(service, _buttons())
     connection.frame(FRAME_REQUEST)
     assert service.state().control
-    assert Badge('Control on (A: off)', TeleopService.CONTROL_ON_COLOUR) in service.view_text().lines
+    assert Badge('Control on (A/Cross: off)', TeleopService.CONTROL_ON_COLOUR) in service.view_text().lines
     connection.close()
 
 
@@ -611,8 +615,8 @@ def test_the_service_logs_each_change_of_the_phase_and_of_control_with_its_cause
     connection.close()
     _until_phase(service, Phase.IDLE)
     messages = [message for message, _ in lock_probe.lines]
-    changes = ['-> ready_wait', '-> running (B: Ready)', 'Control on (A)', 'Control off (A)']
-    changes += ['-> ended (hold B: Complete)', '-> idle (the session ended)']
+    changes = ['-> ready_wait', '-> running (B/Circle: Ready)', 'Control on (A/Cross)', 'Control off (A/Cross)']
+    changes += ['-> ended (hold B/Circle: Complete)', '-> idle (the session ended)']
     unread = iter(messages)
     for change in changes:
         assert any(change in message for message in unread), f'no log line with {change!r} in order in {messages}'
@@ -673,9 +677,9 @@ def _control_off_at_the_end_of_a_dropped_trial(service: TeleopService, connectio
 @pytest.mark.parametrize(
     ('umi', 'drive', 'line'),
     [
-        (True, _ready_in_umi_mode, 'Control on (B: Ready, in UMI mode)'),
-        (False, _control_on_with_a, 'Control on (A)'),
-        (False, _control_off_with_a, 'Control off (A)'),
+        (True, _ready_in_umi_mode, 'Control on (B/Circle: Ready, in UMI mode)'),
+        (False, _control_on_with_a, 'Control on (A/Cross)'),
+        (False, _control_off_with_a, 'Control off (A/Cross)'),
         (False, _control_off_in_a_silence, 'Control off: connection lost, no controller data within the silence limit'),
         (False, _control_off_with_an_untracked_controller, 'Control off: the headset does not track the controller'),
         (False, _control_off_at_the_end_of_the_session, 'Control off (the session ended)'),
@@ -714,7 +718,7 @@ def test_a_silence_in_umi_mode_leaves_control_on_and_logs_no_change_of_control(
     _go_silent(service)
     connection.frame(FRAME_REQUEST)
     assert service.state().control
-    assert Badge('Control on (A: off)', TeleopService.CONTROL_ON_COLOUR) in service.view_text().lines
+    assert Badge('Control on (A/Cross: off)', TeleopService.CONTROL_ON_COLOUR) in service.view_text().lines
     assert [message for message, _ in lock_probe.lines if message.startswith('Control off')] == []
     connection.close()
 
@@ -743,9 +747,19 @@ def test_the_view_shows_that_the_trial_starts_until_its_first_frame(service, soc
     connection.frame(FRAME_REQUEST)
     running = service.view_text().lines
     assert OBS[keys.TASK] in running
-    assert Badge('Control off (A: on)', TeleopService.CONTROL_OFF_COLOUR) in running
+    assert Badge('Control off (A/Cross: on)', TeleopService.CONTROL_OFF_COLOUR) in running
+    assert 'Hold B/Circle: Complete. Hold the stick: Give up' in running
     assert 'Trial starting: waiting for the robot' not in running
     connection.close()
+
+
+def test_the_view_names_each_button_by_its_quest_name_and_its_playstation_vr2_name(service, socket_path):
+    websocket = _raw_connection(socket_path)
+    _until_phase(service, Phase.READY_WAIT)
+    assert service.view_text() == ViewText(
+        ('Human trial', 'B/Circle: Ready', 'Stick: Cancel'), ('Y/Triangle: next camera. Hold Y/Triangle: panel',)
+    )
+    websocket.close()
 
 
 def test_a_dropped_trial_with_no_frame_ends_at_once_and_the_view_waits_for_a_trial(service, socket_path, connect):
@@ -780,6 +794,7 @@ def test_a_controller_with_too_few_buttons_turns_control_off_and_stops_sending_c
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path)
         headset.press(a=1.0)
+        _drive_until(run, lambda _: service.state().control)
         headset.buttons = _buttons(trigger=0.8)
         _drive_until(run, lambda step: _is_move(step) and step.commands[keys.TARGET_GRIP] == pytest.approx(0.8))
         headset.buttons = ControllerButtons((), ())
@@ -882,7 +897,7 @@ def test_in_a_bimanual_session_each_controller_drives_its_arm_from_where_its_con
 
         headset.press(a=1.0)
         # A frame applies the press, so the hand moves only after control of the right arm is on.
-        right_on = Badge('Right on (A: off)', TeleopService.CONTROL_ON_COLOUR)
+        right_on = Badge('Right on (A/Cross: off)', TeleopService.CONTROL_ON_COLOUR)
         _drive_until(run, lambda _: right_on in service.view_text().lines, obs=BIMANUAL_OBS)
         headset.pose = _raised(_raised(HAND))
         right = keys.RIGHT_ARM
@@ -1401,6 +1416,12 @@ def test_a_time_limit_that_is_not_finite_and_positive_is_refused(socket_path, na
         TeleopService(ServedUnixSocket(socket_path), hold_sec=HOLD_SEC, **limits)
 
 
+@pytest.mark.parametrize('value', [-0.1, float('nan'), float('inf')])
+def test_a_grip_catch_that_is_not_finite_and_nonnegative_is_refused(socket_path, value):
+    with pytest.raises(ValueError, match='grip_catch must be finite and nonnegative'):
+        TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, grip_catch=value)
+
+
 def test_a_socket_directory_that_others_can_open_is_refused(tmp_path):
     shared = tmp_path / 'shared'
     shared.mkdir(mode=0o755)
@@ -1489,7 +1510,11 @@ def test_b_and_the_stick_answer_only_an_approve_request_and_each_later_element_h
         assert connection.frame(then) == {}
     assert connection.frame(approve) == {}
     badge = Badge('Help request', TeleopService.HELP_COLOUR)
-    assert service.view_text(task=False).lines[:3] == (badge, APPROVE.reason, 'Press B: Yes. Press the stick: No')
+    assert service.view_text(task=False).lines[:3] == (
+        badge,
+        APPROVE.reason,
+        'Press B/Circle: Yes. Press the stick: No',
+    )
     _take(service, _buttons(stick=1.0))
     time.sleep(HOLD_SEC + 0.05)
     _take(service, _buttons(stick=1.0))
@@ -1558,6 +1583,52 @@ def test_two_presses_of_a_between_two_samples_take_control_again_from_the_new_pl
     reply = connection.frame(FRAME_REQUEST)
     assert service.state().control
     np.testing.assert_allclose(reply[ACTION][:3], OBS[keys.EE_POSE][:3], atol=1e-6)
+
+
+def test_the_grip_holds_when_control_comes_on_and_follows_the_trigger_once_the_trigger_comes_to_it(
+    service, socket_path, connect
+):
+    connection = _readied_connection(service, socket_path, connect)
+    connection.frame(CLOSED_REQUEST)
+    _take(service, _buttons(a=1.0))
+    assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == 0.8, 'a released trigger does not open a closed grip'
+    _take(service, _buttons(trigger=0.5))
+    assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == 0.8
+    _take(service, _buttons(trigger=0.9))
+    assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == pytest.approx(0.9)
+    _take(service, _buttons(trigger=0.3))
+    assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == pytest.approx(0.3)
+
+
+@pytest.mark.parametrize(('grip_catch', 'follows'), [(0.05, False), (0.35, True)])
+def test_the_grip_follows_the_trigger_once_the_trigger_is_within_the_grip_catch_of_the_service(
+    socket_path, connect, grip_catch, follows
+):
+    with TeleopService(
+        ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC, grip_catch=grip_catch
+    ) as service:
+        connection = _readied_connection(service, socket_path, connect)
+        connection.frame(CLOSED_REQUEST)
+        _take(service, _buttons(a=1.0))
+        assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == 0.8
+        _take(service, _buttons(trigger=0.5))
+        assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == pytest.approx(0.5 if follows else 0.8)
+        connection.close()
+
+
+def test_control_that_goes_off_and_on_in_one_frame_holds_the_grip_until_the_trigger_comes_to_it_again(
+    service, socket_path, connect
+):
+    connection = _readied_connection(service, socket_path, connect)
+    connection.frame(CLOSED_REQUEST)
+    _take(service, _buttons(a=1.0))
+    connection.frame(CLOSED_REQUEST)
+    _take(service, _buttons(trigger=0.9))
+    assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == pytest.approx(0.9)
+    # A goes off and on again between two frames, with the trigger released. The trigger keeps its press count.
+    _take(service, _buttons(presses={Button.TRIGGER: 1, Button.A: 2}))
+    assert service.state().control
+    assert connection.frame(CLOSED_REQUEST)[ACTION][-1] == pytest.approx(0.9)
 
 
 def test_a_frame_with_no_sample_within_the_silence_limit_has_no_pose_and_turns_control_off(

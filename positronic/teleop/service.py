@@ -5,7 +5,7 @@ session waits for Ready, and each frame request gets targets for the arms under 
 components only in its client stack. The service keeps the trial state and the clutch, so the input of the
 teleoperator stays in this process. The headset page shows the camera images of the run and the state of the trial.
 The teleoperator uses the buttons of the right controller. In a bimanual session, the left controller drives the left
-arm.
+arm. The text of the service names a button by its Quest name and its PlayStation VR2 name, such as B/Circle.
 """
 
 import _thread
@@ -55,7 +55,7 @@ from positronic.policy.help import AnswerPress, HelpAnswer, HelpKind, WaitingHel
 from positronic.policy.keys import END
 from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.sequential import Sequential
-from positronic.utils import check_finite_positive
+from positronic.utils import check_finite_nonnegative, check_finite_positive
 
 from .clutch import CONTROLLER_AXES, HandFilter, Tracker
 from .protocol import EE_POSE, GRIP, TASK, VIEW_SIZE, HelpFields, SessionParams, camera_names
@@ -73,7 +73,8 @@ class Button(IntEnum):
     STICK = 3
     A = 4
     B = 5
-    # The left controller has X and Y at the indices of A and B.
+    # The left controller has X and Y at the indices of A and B. The PlayStation VR2 has Cross, Circle, Square and
+    # Triangle at the indices of A, B, X and Y.
     X = 4
 
 
@@ -243,7 +244,7 @@ class TrialState:
 
 
 # The use of Y on the left controller, at the bottom of the view
-CAMERA_HINT = 'Y: next camera. Hold Y: panel'
+CAMERA_HINT = 'Y/Triangle: next camera. Hold Y/Triangle: panel'
 # The width of the column of the view that shows the other cameras of the session, half the width of the main camera
 OTHERS_WIDTH = VIEW_SIZE[0] // 2
 
@@ -334,10 +335,12 @@ class TeleopService:
         cameras: Sequence[str] = (),
         controller_axes: geom.Rotation | None = CONTROLLER_AXES,
         heads_up_limit: float = 30 * 60.0,
+        grip_catch: float = 0.05,
     ):
         limits = (('ready_limit', ready_limit), ('silence_limit', silence_limit), ('heads_up_limit', heads_up_limit))
         for name, value in limits:
             check_finite_positive(value, name)
+        check_finite_nonnegative(grip_catch, 'grip_catch')
         self._binds = served_address
         self._auth_token = auth_token
         # The cameras of the station: a session that names no cameras gets these
@@ -392,6 +395,11 @@ class TeleopService:
         # The element that ended the trial. Each later frame request gets it again, because the client can drop it
         # before it plays.
         self._end: dict[str, Any] | None = None
+        # The last grip command of each arm in the trial. Control that comes on starts at it, or at the grip of the arm
+        # in the frame request when the arm has none.
+        self._grips: dict[str | None, TeleopService._Grip] = {}
+        # A grip command that starts when control comes on follows the trigger once the trigger is this near to it.
+        self._grip_catch = grip_catch
         # The help request that waits, from the last frame request
         self._help: WaitingHelp | None = None
         # The last answer press of the trial. Each later frame element has it, so a dropped element loses no press.
@@ -567,7 +575,7 @@ class TeleopService:
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
         self._hand_filters = {}
         self._headset_camera, self._frames, self._resumable_until = None, 0, None
-        self._end, self._heads_up_until, self._help, self._press = None, None, None, None
+        self._end, self._heads_up_until, self._grips, self._help, self._press = None, None, {}, None, None
 
     def _forget_what_expired(self) -> None:
         """Show no trial once no session can resume it, and no heads-up once it expired. Hold the lock."""
@@ -808,7 +816,7 @@ class TeleopService:
             case Phase.IDLE | Phase.HEADS_UP:
                 return ViewText(('Waiting for a trial',), footer)
             case Phase.READY_WAIT:
-                return ViewText(('Human trial', 'B: Ready', 'Stick: Cancel'), footer)
+                return ViewText(('Human trial', 'B/Circle: Ready', 'Stick: Cancel'), footer)
             case Phase.ENDED:
                 return ViewText(('The trial ended', 'Give the verdict on the console'), footer)
         if snapshot.shown is not None:
@@ -816,10 +824,10 @@ class TeleopService:
         if not snapshot.answered:
             return ViewText(('Trial starting: waiting for the robot',), footer)
         request: tuple[str | Badge, ...] = ()
-        ends: tuple[str, ...] = ('Hold B: Complete. Hold the stick: Give up',)
+        ends: tuple[str, ...] = ('Hold B/Circle: Complete. Hold the stick: Give up',)
         if snapshot.help is not None:
             approve = snapshot.help.request.kind is HelpKind.APPROVE
-            how = 'Press B: Yes. Press the stick: No' if approve else 'Control on: help. Control off: hand back'
+            how = 'Press B/Circle: Yes. Press the stick: No' if approve else 'Control on: help. Control off: hand back'
             request = (Badge('Help request', self.HELP_COLOUR), snapshot.help.request.reason, how)
             # A press of B or of the stick answers an approve request, so it does not hold.
             ends = () if approve else ends
@@ -831,7 +839,7 @@ class TeleopService:
     CONTROL_OFF_COLOUR = (255, 209, 102)
     HELP_COLOUR = (239, 71, 111)
     # The button that turns control on and off, by controller
-    CLUTCH_BUTTONS = {LEFT: 'X', RIGHT: 'A'}
+    CLUTCH_BUTTONS = {LEFT: 'X/Square', RIGHT: 'A/Cross'}
 
     def _shown_camera(self) -> str | None:
         """The camera that the headset shows. Hold the lock."""
@@ -886,7 +894,7 @@ class TeleopService:
                 self._changed.wait(min(left, self.CANCEL_POLL_SEC))
             ready, tracked_in_wait = self._ready, self._tracked_at_ns != tracked_at_before
             if ready is ReadyAnswer.READY:
-                self._set_phase(Phase.RUNNING, 'B: Ready')
+                self._set_phase(Phase.RUNNING, 'B/Circle: Ready')
                 self._trackers = {
                     arm: Tracker(settings.operator(), self.controller_axes) for arm in settings.arms.value
                 }
@@ -894,7 +902,7 @@ class TeleopService:
                     self._hand_filters = {arm: HandFilter(cutoff) for arm in settings.arms.value}
                 # In UMI mode control comes on with the trackers
                 for arm in [arm for arm, tracker in self._trackers.items() if tracker.on]:
-                    self._log(f'{self._arm_name(arm)} on (B: Ready, in UMI mode)')
+                    self._log(f'{self._arm_name(arm)} on (B/Circle: Ready, in UMI mode)')
             elif self._stopping or cancelled.is_set():
                 self._clear_trial('the session closed before Ready')
             elif ready is ReadyAnswer.CANCELLED:
@@ -930,15 +938,42 @@ class TeleopService:
             # The presses since the last frame answer the request that the last frame showed.
             asked, self._help = self._help, None if waiting is None else WaitingHelp.model_validate_json(waiting)
             assert self._trackers, 'a running trial has the clutches of its Ready'
-            robot_poses = {
-                arm: geom.Transform3D.from_vector(np.asarray(request[keys.arm_channel(EE_POSE, arm)]), QUAT)
-                for arm in self._trackers
-            }
+            robot = {arm: self._arm_state(request, arm) for arm in self._trackers}
             sample = self._newest_sample()
             events, self._events, self._clutched = self._events, [], set()
-            element = self._apply(sample, events, robot_poses, asked)
+            element = self._apply(sample, events, robot, asked)
             self._frames += 1
             return element
+
+    class _Grip:
+        """The grip command of one arm while its control is on: ``start`` when control came on, until the trigger comes
+        within ``catch`` of it or passes it, and then the trigger."""
+
+        def __init__(self, start: float, trigger: float, catch: float):
+            self.command = start
+            self._above = trigger > start
+            self._catch = catch
+            self._caught = False
+
+        def update(self, trigger: float) -> float:
+            if not self._caught:
+                self._caught = abs(trigger - self.command) <= self._catch or (trigger > self.command) != self._above
+            if self._caught:
+                self.command = trigger
+            return self.command
+
+    @dataclass(frozen=True)
+    class _ArmState:
+        """The pose and the grip of an arm in a frame request."""
+
+        pose: geom.Transform3D
+        grip: float
+
+    @staticmethod
+    def _arm_state(request: Mapping[str, Any], arm: str | None) -> _ArmState:
+        pose = np.asarray(request[keys.arm_channel(EE_POSE, arm)], dtype=float)
+        grip = np.asarray(request[keys.arm_channel(GRIP, arm)], dtype=float).reshape(-1)[0]
+        return TeleopService._ArmState(geom.Transform3D.from_vector(pose, QUAT), float(grip))
 
     def _end_trial(self, end: PolicyEnd, cause: str) -> dict[str, Any]:
         """End the trial with ``end``, and return the element that ends it. Hold the lock."""
@@ -947,7 +982,7 @@ class TeleopService:
         return self._end
 
     def _drive_arm(
-        self, arm: str | None, sample: _Sample | None, events: Sequence[tuple[str, Event]], robot_pose: geom.Transform3D
+        self, arm: str | None, sample: _Sample | None, events: Sequence[tuple[str, Event]], robot: _ArmState
     ) -> np.ndarray | None:
         """Apply clutch presses and return a target only while the controller drives the arm. Hold the lock."""
         tracker, controller = self._trackers[arm], ARM_CONTROLLERS[arm]
@@ -957,12 +992,13 @@ class TeleopService:
         target = None if pose is None else tracker.update(pose)
         # In UMI mode control is always on, and the clutch does nothing
         umi = tracker.is_umi_mode
-        for _ in [event for source, event in events if source == controller and event is Event.CLUTCH and not umi]:
+        clutches = [] if umi else [event for source, event in events if source == controller and event is Event.CLUTCH]
+        for _ in clutches:
             if tracker.on:
                 tracker.turn_off()
                 self._log(f'{name} off ({clutch})')
             elif pose is not None:
-                tracker.turn_on(robot_pose, pose)
+                tracker.turn_on(robot.pose, pose)
                 target = tracker.update(pose)
                 self._connection_lost.discard(arm)
                 self._log(f'{name} on ({clutch})')
@@ -975,23 +1011,28 @@ class TeleopService:
             else:
                 self._log(f'{name} off: the headset does not track the controller')
         if tracker.on and target is not None:
-            return np.append(target.as_vector(QUAT), 0.0 if buttons is None else ButtonMap.grip(buttons.values))
+            trigger = 0.0 if buttons is None else ButtonMap.grip(buttons.values)
+            # Each change of control starts the grip again.
+            if clutches or arm not in self._grips:
+                start = self._grips[arm].command if arm in self._grips else robot.grip
+                self._grips[arm] = self._Grip(start, trigger, self._grip_catch)
+            return np.append(target.as_vector(QUAT), self._grips[arm].update(trigger))
         return None
 
     def _apply(
         self,
         sample: _Sample | None,
         events: Sequence[tuple[str, Event]],
-        robot_poses: Mapping[str | None, geom.Transform3D],
+        robot: Mapping[str | None, _ArmState],
         asked: WaitingHelp | None,
     ) -> dict[str, Any]:
-        """The frame element of ``sample`` and ``events``. Control of each arm starts from its pose in
-        ``robot_poses``, so the robot does not jump. An answer in ``events`` counts only while ``asked`` still waits.
-        Hold the lock."""
+        """The frame element of ``sample`` and ``events``. Control of each arm starts from its pose and its grip in
+        ``robot``, so the robot does not jump. An answer in ``events`` counts only while ``asked`` still waits. Hold the
+        lock."""
         for _, event in events:
             match event:
                 case Event.COMPLETE:
-                    return self._end_trial(PolicyEnd.COMPLETE, 'hold B: Complete')
+                    return self._end_trial(PolicyEnd.COMPLETE, 'hold B/Circle: Complete')
                 case Event.GIVE_UP:
                     return self._end_trial(PolicyEnd.GIVE_UP, 'hold the stick: Give up')
                 case Event.YES | Event.NO if asked is not None and asked == self._help:
@@ -999,8 +1040,8 @@ class TeleopService:
                     self._press = AnswerPress(answer=answer, time=time.monotonic_ns(), n=asked.n)
                     self._log(f'Answer {answer} to the help request {asked.n}: {asked.request.reason}')
         element = {} if self._press is None else self._press.to_commands()
-        for arm, pose in robot_poses.items():
-            target = self._drive_arm(arm, sample, events, pose)
+        for arm, state in robot.items():
+            target = self._drive_arm(arm, sample, events, state)
             if target is not None:
                 element[keys.arm_channel(ACTION, arm)] = target
         return element

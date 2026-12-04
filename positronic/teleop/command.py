@@ -260,6 +260,7 @@ def serve(
     cameras: Sequence[str] = (),
     controller_axes: geom.Rotation | None = CONTROLLER_AXES,
     heads_up_limit: float = 30 * 60.0,
+    grip_catch: float = 0.05,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -274,6 +275,8 @@ def serve(
     ``controller_axes`` turns the axes of the moves of the teleoperator by the heading of the controller, so the way the
     teleoperator faces does not count; it puts the axes of the controller in the frame of the headset.
     ``--controller_axes=None`` counts the moves in the axes of the headset.
+    When control of an arm comes on, its grip command stays at the held grip until the trigger is within ``grip_catch``
+    of it or passes it.
     ``webxr.stale_limit`` must not exceed ``silence_limit``: a message that comes later than the silence limit finds
     control off, so its presses must do nothing.
     """
@@ -305,10 +308,11 @@ def serve(
         cameras=cameras,
         controller_axes=controller_axes,
         heads_up_limit=heads_up_limit,
+        grip_catch=grip_catch,
     )
     headset = _Headset(service, webxr.video_fps)
     ready_text = (
-        f'A teleoperation trial waits for Ready. Within {ready_limit:g} s, press B on the Quest, '
+        f'A teleoperation trial waits for Ready. Within {ready_limit:g} s, press B/Circle on the headset, '
         'or tap Ready on the phone page.'
     )
     texts = {
