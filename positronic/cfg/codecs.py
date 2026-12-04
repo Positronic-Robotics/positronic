@@ -1,7 +1,7 @@
 """Configuration for policy codecs (observation encoders and action decoders)."""
 
 from functools import reduce
-from operator import and_
+from operator import and_, or_
 
 import configuronic as cfn
 
@@ -94,30 +94,57 @@ yam_grasp_site_frame = gripper_frame.override(offset=YAM_GRASP_SITE_FRAME)
 droid_frame = gripper_frame.override(offset=DROID_EE_FRAME)
 
 
-@cfn.config(binarize_grip=None, flip_grip=False, ee_frame=None)
-def compose_data(obs, action, binarize_grip: tuple[str, ...] | None, flip_grip: bool, ee_frame: EEFrame | None):
+@cfn.config(binarize_grip=None, flip_grip=False, ee_frame=None, arms=None)
+def compose_data(
+    obs,
+    action,
+    binarize_grip: tuple[str, ...] | None,
+    flip_grip: bool,
+    ee_frame: EEFrame | None,
+    arms: tuple[str, ...] | None,
+):
     """Compose observation and action conversions, with optional grip and frame conversions.
 
     ``flip_grip`` serves checkpoints that speak the inverted grip convention (see ``FlipGrip``). ``ee_frame`` is the
     frame the checkpoint speaks its poses in: a ``ChangeEEFrame`` declares it and re-expresses a dataset in it for
-    training. A codec that reads or writes poses states one; ``None`` speaks joints only.
+    training. A codec that reads or writes poses states one; ``None`` speaks joints only. ``arms`` names the arms of
+    the embodiment, as in ``FlipGrip``. The frame and grip conversions then act on the channels of each arm.
     """
+    names = keys.ONE_ARM if arms is None else arms
     result = obs & action
     if ee_frame is not None:
-        result = ChangeEEFrame(ee_frame) | result
+        poses = tuple(
+            name
+            for arm in names
+            for name in (
+                f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}',
+                f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}',
+                keys.arm_channel(keys.ROBOT_COMMAND, arm),
+            )
+        )
+        result = ChangeEEFrame(ee_frame, poses) | result
     if flip_grip:
-        result = FlipGrip() | result
+        result = FlipGrip(arms) | result
     if binarize_grip:
-        result = BinarizeGripTraining(binarize_grip) | BinarizeGripInference() | result
+        targets = (BinarizeGripInference(key=keys.arm_channel(keys.TARGET_GRIP, arm)) for arm in names)
+        result = BinarizeGripTraining(binarize_grip) | reduce(or_, targets) | result
     return result
 
 
-@cfn.config(training_fps=15.0, binarize_grip=None, flip_grip=False, ee_frame=None)
+@cfn.config(training_fps=15.0, binarize_grip=None, flip_grip=False, ee_frame=None, arms=None)
 def compose(
-    obs, action, training_fps: float, binarize_grip: tuple[str, ...] | None, flip_grip: bool, ee_frame: EEFrame | None
+    obs,
+    action,
+    training_fps: float,
+    binarize_grip: tuple[str, ...] | None,
+    flip_grip: bool,
+    ee_frame: EEFrame | None,
+    arms: tuple[str, ...] | None,
 ):
     """Data conversions with the sampling cadence recorded in training metadata."""
-    result = compose_data(obs=obs, action=action, binarize_grip=binarize_grip, flip_grip=flip_grip, ee_frame=ee_frame)
+    result = compose_data(
+        obs=obs, action=action, binarize_grip=binarize_grip, flip_grip=flip_grip, ee_frame=ee_frame, arms=arms
+    )
     return Metadata({ACTION_FPS: training_fps}) | result
 
 
