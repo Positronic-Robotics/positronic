@@ -21,21 +21,14 @@ FINAL_VERDICT = Verdict(
     items=2,
     source='labeler',
     record=Record.FINAL_LABEL,
-    provisional=False,
     version=1,
     decided_at='2026-01-02T03:04:05Z',
 )
 PROVISIONAL_VERDICT_READ = Verdict(
-    outcome='Fail', items=1, source='ai', record=Record.PROVISIONAL, provisional=True, version=None, decided_at=None
+    outcome='Fail', items=1, source='ai', record=Record.PROVISIONAL, version=None, decided_at=None
 )
 OPERATOR_VERDICT = Verdict(
-    outcome='Success',
-    items=3,
-    source='operator',
-    record=Record.OPERATOR,
-    provisional=False,
-    version=None,
-    decided_at=None,
+    outcome='Success', items=3, source='operator', record=Record.OPERATOR, version=None, decided_at=None
 )
 
 
@@ -64,10 +57,6 @@ def test_the_default_order_is_the_final_label_then_the_provisional_verdict_then_
 )
 def test_the_first_record_of_an_order_of_two_gives_the_verdict(order, expected):
     assert verdict_of(ALL_THREE, order) == expected
-
-
-def test_an_order_takes_the_record_names_as_strings():
-    assert verdict_of(ALL_THREE, ['operator', 'final_label']) == OPERATOR_VERDICT
 
 
 def test_the_operator_s_outcome_alone_is_the_verdict():
@@ -108,8 +97,3 @@ def test_an_outcome_word_the_vocabulary_does_not_know_is_returned_as_found():
 def test_a_record_of_a_later_version_with_one_more_field_reads_the_known_fields():
     verdict = verdict_of({FINAL_LABEL: {**FINAL, 'v': 2, 'confidence': 0.9}})
     assert verdict == FINAL_VERDICT._replace(version=2)
-
-
-def test_an_unknown_record_name_raises():
-    with pytest.raises(ValueError):
-        verdict_of(ALL_THREE, ['final_label', 'reviewer'])

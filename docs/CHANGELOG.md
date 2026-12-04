@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Data
-- `eval_vocabulary.verdict.verdict_of` returns the verdict that counts for an episode: the final label `eval.final_label`, else the provisional verdict `eval.provisional_verdict`, else the operator's `eval.outcome`, with its source and its format version. An order of the records sets which one counts. `python -m positronic.cfg.verdict` prints the verdict of each episode of a dataset, and its `dataset` config adds the verdict to each episode. The variants `human_only` and `operator_only` set the order ([The verdict of an episode](../positronic/dataset/README.md#the-verdict-of-an-episode)). `positronic-eval-vocabulary` goes to 0.7.8
+- `eval_vocabulary.verdict.verdict_of` returns the verdict that counts for an episode: the final label `eval.final_label`, else the provisional verdict `eval.provisional_verdict`, else the operator's `eval.outcome`, with its source and its format version. An order of the records sets which one counts. `python -m positronic.cfg.verdict` prints the verdict of each episode of a dataset, and its `dataset` config adds the verdict to each episode. The variants `human_only` and `operator_only` set the order ([The verdict that counts](../vocabulary/README.md#the-verdict-that-counts)). `positronic-eval-vocabulary` goes to 0.7.8
 - The `PUBLIC` profile (`s3://PUBLIC@positronic-public/...`) reads the public bucket from `https://s3.phail.ai`, which serves the read-only S3 API with no key. The object keys and the local cache paths do not change. `utilities/release_phail.py` writes to the store's own S3 endpoint, which its `write_endpoint` setting names.
 
 ### Telemetry

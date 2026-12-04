@@ -22,7 +22,6 @@ FINAL_LINE = {
     'items': 2,
     'source': 'labeler',
     'record': 'final_label',
-    'provisional': False,
     'version': 1,
     'decided_at': '2026-01-02T03:04:05Z',
 }
@@ -31,7 +30,6 @@ PROVISIONAL_LINE = {
     'items': 1,
     'source': 'ai',
     'record': 'provisional',
-    'provisional': True,
     'version': None,
     'decided_at': None,
 }
@@ -40,7 +38,6 @@ OPERATOR_LINE = {
     'items': 3,
     'source': 'operator',
     'record': 'operator',
-    'provisional': False,
     'version': None,
     'decided_at': None,
 }

@@ -25,7 +25,6 @@ This is a library for recording, storing, sharing and using robotic datasets. We
   - [Local dataset](#local-dataset)
   - [Writing datasets](#writing-datasets)
   - [Editing datasets](#editing-datasets)
-  - [The verdict of an episode](#the-verdict-of-an-episode)
 - [Transforms](#transforms)
   - [Building blocks](#building-blocks)
   - [Derived helpers](#derived-helpers)
@@ -353,32 +352,6 @@ ds = ds.drop(bad_episode.meta['uid'])  # remove from the view; the recording sta
 Each line of `edits.jsonl` is one JSON record carrying its op. `{"op": "set_static", "v": 1, "ep": "<uid>", "data": {...}}` merges static items over the episode's recorded ones, in log order with last-write-wins per key; values follow the same restrictions as `EpisodeWriter.set_static`, and a key colliding with a signal name raises when that key is read (identity stays readable, so a colliding episode can still be filtered or dropped). `{"op": "drop", "v": 1, "ep": "<uid>"}` removes the episode from the loaded view; `{"op": "undrop", "v": 1, "ep": "<uid>"}` restores it (the last drop/undrop wins). Records target episodes by `meta['uid']`; corrupt or unrecognized records fail loudly when the log is loaded.
 
 `EditedDataset(base, dataset_log_dirs)` reads the log of each episode of `base` that has a directory, hides dropped episodes, and overlays each remaining episode's static edits. A directory in `dataset_log_dirs` can hold an `edits.jsonl` with records for any of its episodes: that log is read, never written, applies to the episodes under that directory, and the episodes' own logs apply after it. Copies of an episode keep its uid, so an edit goes to the log of every copy the dataset holds, and each copy reads only its own log. `load_dataset`/`load_all_datasets` compose it over a `LocalDataset` and pass the dataset directories, while `LocalDataset` itself always reads the raw recordings. The log is plain appendable JSON so external tools can write it; an episode directory has a single writer.
-
-### The verdict of an episode
-
-An episode can hold three verdicts in its statics. `eval.outcome` and `eval.successful_items` hold the operator's score. `eval.provisional_verdict` holds an automatic verdict that review can replace. `eval.final_label` holds the verdict after review. An edit can add the last two after the recording.
-
-`eval_vocabulary.verdict.verdict_of(episode, order)` returns the verdict of the first record in `order` that holds one: the outcome, the item count, the source, the record and its format version. The default order is the final label, then the provisional verdict, then the operator's score. An episode with none of them gives `UNSCORED` with no source.
-
-`positronic.cfg.verdict` sets the order with configuronic. Its `dataset` adds the keys `verdict.outcome`, `verdict.items`, `verdict.source`, `verdict.record`, `verdict.provisional`, `verdict.version` and `verdict.decided_at` to each episode. The variant `human_only` skips the provisional verdict, and `operator_only` reads the operator's score alone. Run the module to print one JSON line for each episode:
-
-```bash
-uv run --locked python -m positronic.cfg.verdict --dataset.base.path=s3://<profile>@<bucket>/<prefix>/
-uv run --locked python -m positronic.cfg.verdict --dataset.base.path=~/datasets/<name> \
-    --dataset.verdict=@positronic.cfg.verdict.human_only
-uv run --locked python -m positronic.cfg.verdict --dataset.base.path=~/datasets/<name> \
-    --dataset.verdict.order='["operator","final_label"]'
-```
-
-```python
-import pos3
-from positronic.cfg import verdict as verdict_cfg
-
-with pos3.mirror():
-    episodes = verdict_cfg.dataset.override(**{'base.path': '~/datasets/<name>', 'verdict': verdict_cfg.human_only})
-    for episode in episodes.instantiate():
-        print(episode['verdict.outcome'], episode['verdict.source'])
-```
 
 Recording and playback are application consumers of this library. See
 [`positronic.drivers.recording`](../drivers/recording/README.md) for the PIMM agents and timeline conventions.
