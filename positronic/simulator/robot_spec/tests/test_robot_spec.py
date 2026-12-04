@@ -28,38 +28,6 @@ ONE_ARM = FAKE.with_name('fake_one_arm.robot.yaml')
 MODELS = FAKE.with_name('models')
 ISAAC, MUJOCO = 'isaac', mujoco_spec.ENGINE  # the engines of the model entries of the fake spec
 
-# Imports the spec module as a flat file, as an env server does, and reads and checks a spec file with one problem.
-_CHECK_WITHOUT_POSITRONIC = """
-import json
-import sys
-from pathlib import Path
-
-import spec
-
-data = spec.read(Path('flat.robot.yaml'))
-positronic = sorted(name for name in sys.modules if name.partition('.')[0] == 'positronic')
-print(json.dumps({'problems': spec.problems(spec.parse(data, 'flat')), 'positronic': positronic}))
-"""
-
-_FLAT_SPEC = """
-descriptor: fake.flat
-arms:
-  main: {mount: [0, 0, 0], site: tip}
-commands:
-  robot_command: {kind: joints}
-cameras:
-  top_cam: {wire: exterior, parent: base, pos: [0, 0, 1], rot_wxyz: [1, 0, 0, 0], size: [64, 48],
-            intrinsics: {fx: 50.0, fy: 50.0, cx: 31.5, cy: 23.5}}
-"""
-
-
-def _write(tmp_path: Path, edit: Callable[[dict[str, Any]], Any]) -> Path:
-    raw = yaml.safe_load(FAKE.read_text())
-    edit(raw)
-    path = tmp_path / 'broken.robot.yaml'
-    path.write_text(yaml.safe_dump(raw, sort_keys=False))
-    return path
-
 
 def pass_each_entry(spec: DataSpec, name: str, directory: Path) -> None:
     """An engine check that finds no problem."""
@@ -115,6 +83,14 @@ def test_the_check_command_passes_each_good_spec(capsys):
         f'robot spec {FAKE}: no problems',
         f'robot spec {ONE_ARM}: no problems',
     ]
+
+
+def _write(tmp_path: Path, edit: Callable[[dict[str, Any]], Any]) -> Path:
+    raw = yaml.safe_load(FAKE.read_text())
+    edit(raw)
+    path = tmp_path / 'broken.robot.yaml'
+    path.write_text(yaml.safe_dump(raw, sort_keys=False))
+    return path
 
 
 @pytest.mark.usefixtures('fake_isaac_check')
@@ -207,6 +183,32 @@ def test_the_check_command_runs_as_a_module(tmp_path):
     assert result.returncode == 1
     assert result.stdout.splitlines()[0] == f'robot spec {ONE_ARM}: no problems'
     assert 'descriptor: String should have at least 1 character' in result.stdout
+
+
+# Imports the spec module as a flat file, as an env server does, and reads and checks a spec file with one problem.
+_CHECK_WITHOUT_POSITRONIC = """
+import json
+import sys
+from pathlib import Path
+
+import spec
+
+data = spec.read(Path('flat.robot.yaml'))
+positronic = sorted(name for name in sys.modules if name.partition('.')[0] == 'positronic')
+print(json.dumps({'problems': spec.problems(spec.parse(data, 'flat')), 'positronic': positronic}))
+"""
+
+
+_FLAT_SPEC = """
+descriptor: fake.flat
+arms:
+  main: {mount: [0, 0, 0], site: tip}
+commands:
+  robot_command: {kind: joints}
+cameras:
+  top_cam: {wire: exterior, parent: base, pos: [0, 0, 1], rot_wxyz: [1, 0, 0, 0], size: [64, 48],
+            intrinsics: {fx: 50.0, fy: 50.0, cx: 31.5, cy: 23.5}}
+"""
 
 
 def test_an_env_server_reads_and_checks_a_spec_file_without_positronic(tmp_path):
