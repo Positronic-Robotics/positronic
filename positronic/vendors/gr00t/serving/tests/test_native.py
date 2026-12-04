@@ -6,15 +6,13 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import torch
 
 from .. import ACTION, EMBODIMENT, JOINT_POSITION, STATE, keys
-
-torch = pytest.importorskip('torch', reason='Requires the native GR00T environment')
 
 
 @pytest.fixture
 def policy():
-    pytest.importorskip('gr00t', reason='Requires the native GR00T environment')
     native = import_module('..native', __package__)
     processing = import_module('gr00t.data.state_action.state_action_processor')
     modalities = {

@@ -27,6 +27,7 @@ jobs:
       dependencies: ${{ github.event_name != 'pull_request' || steps.filter.outputs.dependencies == 'true' }}
       evals: ${{ github.event_name != 'pull_request' || steps.filter.outputs.evals == 'true' }}
       model-server: ${{ github.event_name != 'pull_request' || steps.filter.outputs.model-server == 'true' }}
+      yam: ${{ github.event_name != 'pull_request' || steps.filter.outputs.yam == 'true' }}
     steps:
       - id: filter
         if: github.event_name == 'pull_request'
@@ -57,6 +58,15 @@ jobs:
               - model_server/**
               - positronic/vendors/gr00t/**
               - utilities/check_model_server_package.py
+            yam:
+              - *dependencies
+              - positronic/drivers/roboarm/yam/**
+              - positronic/drivers/roboarm/models.py
+              - positronic/drivers/roboarm/tests/yam_harness.py
+              - positronic/drivers/roboarm/tests/menagerie_judge.py
+              - positronic/drivers/roboarm/tests/test_yam_harness.py
+              - positronic/drivers/roboarm/tests/menagerie_i2rt_yam/**
+              - positronic/assets/i2rt_yam/**
 
   core:
     needs: changes
@@ -91,8 +101,32 @@ jobs:
 
       - name: Run Dream adapter tests with the SDK
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
-        run: uv run --locked --extra dream pytest --timeout=300 positronic/vendors/dream/tests
+        run: uv run --locked --extra dream pytest --timeout=300 positronic/vendors/dream/tests/test_server.py
 
+
+  # Random commands and chain faults through the YAM driver, judged by the independent Menagerie YAM model.
+  yam-harness:
+    needs: changes
+    if: needs.changes.outputs.yam == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable caching
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv venv --python 3.13
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Run the YAM harness
+        env:
+          YAM_HARNESS_CASES: 100
+        run: uv run pytest -n 4 --timeout=600 positronic/drivers/roboarm/tests/test_yam_harness.py
   gstreamer:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -284,15 +318,22 @@ jobs:
     timeout-minutes: 10
     strategy:
       matrix:
-        extra: [llm, llm-openai]
+        include:
+          # The `llm` extra alone keeps the default deselection of the tests that need the SDK of a provider.
+          - {name: llm, extras: --extra llm, select: not extra}
+          - {name: llm-openai-anthropic, extras: --extra llm-openai --extra llm-anthropic, select: ''}
+    name: llm (${{ matrix.name }})
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
       - run: uv venv --python 3.11
-      - run: uv sync --locked --extra ${{ matrix.extra }}
-      - run: uv run --no-sync pytest positronic/vendors/llm/tests
+      - run: uv sync --locked ${{ matrix.extras }}
+      - run: >-
+          uv run --no-sync pytest -m '${{ matrix.select }}'
+          positronic/vendors/llm/tests/test_client.py positronic/vendors/llm/tests/test_policy.py
+          positronic/vendors/llm/tests/test_rollout.py positronic/vendors/llm/tests/test_server.py
 
   openpi:
     needs: changes
@@ -315,7 +356,7 @@ jobs:
       - name: Run openpi vendor tests
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
-        run: uv run pytest positronic/vendors/openpi/tests
+        run: uv run pytest positronic/vendors/openpi/tests/test_server.py
 
   molmoact2:
     needs: changes
@@ -338,7 +379,7 @@ jobs:
       - name: Run molmoact2 vendor tests
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
-        run: uv run pytest positronic/vendors/molmoact2/tests
+        run: uv run pytest positronic/vendors/molmoact2/tests/test_policy.py positronic/vendors/molmoact2/tests/test_server.py
 
   yam:
     # The YAM driver reads private members of i2rt's chain; this job runs its tests against the pinned i2rt
@@ -359,10 +400,11 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --extra yam
 
+      # `-m ''` also selects the tests marked `extra`, which the default run deselects.
       - name: Run YAM driver tests against i2rt
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
-        run: uv run pytest positronic/drivers/roboarm/tests/test_yam.py
+        run: uv run pytest -m '' positronic/drivers/roboarm/tests/test_yam.py
 
   lockfile-portability:
     needs: changes

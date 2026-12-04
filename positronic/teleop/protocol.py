@@ -16,8 +16,12 @@ from typing import Any
 from urllib.parse import urlencode
 
 from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY, check_int_range
+from positronic_model_server.spec import NAME, VERSION
 
 from positronic import geom, keys
+from positronic.policy.codecs import Codec
+from positronic.policy.control import CONTROL_WAITING_HELP
+from positronic.policy.keys import ANSWER
 from positronic.utils import check_positive_int
 
 from .clutch import OperatorPosition
@@ -29,6 +33,22 @@ TASK = 'task'
 EE_POSE = 'ee_pose'
 # The observed grip of each arm, named by `keys.arm_channel`.
 GRIP = 'grip'
+
+
+class HelpFields(Codec):
+    """Put the help request that waits in the frame request, and the answer press of a frame element in the commands.
+    A run with no selector sends no request, and a frame element with no press gives no answer."""
+
+    WIRE_NAME = 'teleop_help_fields'
+
+    def encode(self, data: dict) -> dict:
+        return {CONTROL_WAITING_HELP: data[CONTROL_WAITING_HELP]} if CONTROL_WAITING_HELP in data else {}
+
+    def _decode_single(self, data: dict) -> dict:
+        return {ANSWER: data[ANSWER]} if ANSWER in data else {}
+
+    def to_spec(self) -> dict[str, Any]:
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
 
 
 class Arms(Enum):

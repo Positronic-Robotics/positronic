@@ -15,6 +15,7 @@ import pos3
 from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY, check_int_range
 from positronic_model_server.server import Model, ModelServer, Session
 from positronic_model_server.server_wire import ServedHostPort
+from positronic_model_server.store_profile import write_store_profile
 from positronic_model_server.websocket_wire import WebsocketWire
 
 from . import (
@@ -395,6 +396,7 @@ def serve(model: dict[str, Any], pipeline: dict[str, Any], websocket, grpc, idle
 
 
 def main() -> None:
+    write_store_profile(os.environ)
     droid = serve.override(**{'model.model_source': os.environ.get(MODEL_SOURCE_ENV, HF_MODEL_PREFIX + BASE_MODEL)})
     three_cameras = droid.override(**{'pipeline.settings': model_settings.droid_three_cameras()})
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')

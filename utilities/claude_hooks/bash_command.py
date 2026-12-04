@@ -14,9 +14,9 @@ import re
 import shlex
 from dataclasses import dataclass
 from enum import Enum, StrEnum, auto
+from pathlib import Path
 
-# Sentinel for a command-substitution word (`` `…` ``): its runtime value is unknown, so it
-# poisons whatever it appears in — a cd's target, a push's refspec.
+# The word that stands for a value the parse cannot know, such as a word with a backtick command substitution in it.
 SUBST = '\x00subst'
 
 # gh's own spellings of the flag that selects a repository.
@@ -47,11 +47,11 @@ class Tool(StrEnum):
 class Invocation:
     kind: Tool
     words: list[str]  # tokens after the git/gh word
-    dir: str | None  # effective working dir; None = unresolvable -> guarded
+    dir: Path | None  # the directory it runs in; None when the parse cannot resolve it
 
 
-def expand_home(path: str) -> str:
-    return os.path.expanduser(path) if path.startswith('~') else path
+def expand_home(word: str) -> Path:
+    return Path(os.path.expanduser(word))
 
 
 class Context(Enum):
@@ -162,14 +162,13 @@ def _heredoc_end(lines: list[str], start: int, heredoc: re.Match[str]) -> int | 
 def strip_heredoc_bodies(cmd: str, opener: re.Pattern[str] = QUOTED_HEREDOC) -> str:
     """`cmd` with the bodies of the heredocs that `opener` matches removed.
 
-    A heredoc body is stdin DATA, never command words — but the tokenizer reads it as words
-    anyway, so a single apostrophe in a commit message ("don't") leaves the whole command
-    unparseable and every invocation in it falls back to guarded.
+    A heredoc body is the stdin of a command, not command words. The tokenizer reads it as words,
+    so one apostrophe in a commit message ("don't") makes the whole command unreadable, and each
+    invocation in it gets a None directory.
 
-    Dropping a body behind a QUOTED delimiter loses nothing analyzable, because the quoting
-    suppresses every expansion: the text reaches the command literally and cannot execute, so a
-    backtick in such a body is prose rather than a substitution. An unquoted `<<EOF` body DOES
-    expand `$(…)`, so `QUOTED_HEREDOC` leaves it in place, and it keeps failing closed.
+    A body behind a quoted delimiter runs no expansion, so the drop of it loses no command, and a
+    backtick in it is text. A body behind an unquoted delimiter, such as `<<EOF`, runs its `$(…)`
+    substitutions, so `QUOTED_HEREDOC` keeps it and the parse reads it as commands.
 
     Only a `<<` that the shell reads as an opener opens a body: one in quotes, in a comment, in
     arithmetic or in `${…}` is text. After a `<<` that `ANY_HEREDOC` cannot read, or one whose
@@ -208,10 +207,9 @@ def split_commands(cmd: str) -> list[list[str]]:
     """Quote-aware token lists for each simple-command segment, with `<group>` marker segments.
 
     Splits on ; & | && || and on newlines between tokens. Grouping tokens ( ) { } become
-    `['<group>']` markers — a `cd` inside a subshell may not apply to later segments, so the
-    walker poisons its dir tracking there. A word carrying a backtick command substitution is
-    replaced in place by the SUBST sentinel (its runtime value is unknown). Raises ValueError
-    on unbalanced quoting.
+    `['<group>']` markers, because a `cd` inside a subshell may not apply to later segments. A
+    word with a backtick command substitution in it becomes SUBST. Raises ValueError on
+    unbalanced quoting.
     """
     stream = io.StringIO(cmd)
     lex = shlex.shlex(stream, posix=True, punctuation_chars=True)
@@ -241,18 +239,19 @@ def split_commands(cmd: str) -> list[list[str]]:
     return [s for s in found if s]
 
 
-def sets_gh_repo(cmd: str) -> bool:
-    """Whether `cmd` sets `GH_REPO` for anything it runs.
+def gh_repo_values(cmd: str) -> list[str]:
+    """The values that `cmd` assigns to `GH_REPO` for anything it runs.
 
     The shell removes quotes before it reads an assignment, so `G''H_REPO=x` sets the variable
-    while the raw text never spells its name. Quoting the tokenizer cannot read is itself an
-    answer of yes, since what it hides could be the assignment.
+    while the raw text never spells its name. Quoting that the tokenizer cannot read gives one
+    SUBST value, since what it hides could be the assignment.
     """
     try:
         segments = split_commands(strip_heredoc_bodies(cmd))
     except ValueError:
-        return True
-    return any(word.startswith(GH_REPO_ENV + '=') for segment in segments for word in segment)
+        return [SUBST]
+    assignment = GH_REPO_ENV + '='
+    return [word.removeprefix(assignment) for segment in segments for word in segment if word.startswith(assignment)]
 
 
 def find_tool(seg: list[str]) -> tuple[int, Tool | None]:
@@ -269,7 +268,7 @@ def find_tool(seg: list[str]) -> tuple[int, Tool | None]:
 def _parse_lossy(cmd: str) -> list[Invocation]:
     """Fallback for unparseable quoting (e.g. a heredoc body with a stray apostrophe).
 
-    Coarse operator-split scan; every invocation gets a None dir, so it stays guarded.
+    Coarse operator-split scan; every invocation gets a None dir.
     """
     invs = []
     for chunk in re.split(r'[;&|\n]+', cmd):
@@ -279,34 +278,33 @@ def _parse_lossy(cmd: str) -> list[Invocation]:
     return invs
 
 
-def _cd_target(args: list[str], cur: str | None, path_exists) -> str | None:
+def _cd_target(args: list[str], cur: Path | None, path_exists) -> Path | None:
     """Dir after a `cd …` segment. `cd -`, flags, unexpanded variables, and targets that do not
-    exist all -> None (guarded): a failed `cd` leaves the shell in the ORIGINAL dir, so a later
-    command runs there, not at the missing target."""
+    exist all -> None: a failed `cd` leaves the shell in the original dir, not at the missing
+    target, and a later command may not run at all."""
     if not args:
-        return os.path.expanduser('~')
+        return expand_home('~')
     target = args[0]
     if target.startswith('-') or '$' in target or '`' in target:
         return None
-    target = expand_home(target)
-    if not os.path.isabs(target):
+    path = expand_home(target)
+    if not path.is_absolute():
         if cur is None:
             return None
-        target = os.path.join(cur, target)
-    return target if path_exists(target) else None
+        path = cur / path
+    return path if path_exists(path) else None
 
 
-# git global options that redirect it onto ANOTHER repo than cwd/-C imply; their presence
-# poisons the invocation's dir (fail closed).
+# git global options that point git at another repo than the dir and `-C` give. An invocation
+# with one of them gets a None dir.
 GIT_DIR_REDIRECT_OPTS = ('--git-dir', '--work-tree', '--namespace')
 
 
-def _apply_dash_c(words: list[str], base: str | None) -> str | None:
+def _apply_dash_c(words: list[str], base: Path | None) -> Path | None:
     """Apply `-C` values the way git composes them (a relative -C chains onto the previous).
 
-    `--git-dir` / `--work-tree` / `--namespace` redirect git onto a different repo than cwd
-    implies; rather than resolve them, their presence poisons the dir so the invocation is
-    guarded regardless of where it was launched.
+    With `--git-dir`, `--work-tree` or `--namespace` in `words`, the dir is None: the parse
+    does not resolve them.
     """
     i = 0
     while i < len(words):
@@ -317,10 +315,10 @@ def _apply_dash_c(words: list[str], base: str | None) -> str | None:
             if i + 1 >= len(words) or '$' in words[i + 1] or words[i + 1] == SUBST:
                 return None
             val = expand_home(words[i + 1])
-            if os.path.isabs(val):
+            if val.is_absolute():
                 base = val
             elif base is not None:
-                base = os.path.join(base, val)
+                base = base / val
             i += 2
             continue
         i += 1
@@ -328,7 +326,7 @@ def _apply_dash_c(words: list[str], base: str | None) -> str | None:
 
 
 def parse_invocations(
-    cmd: str, cwd: str, path_exists=os.path.isdir, dropped_heredocs: re.Pattern[str] = QUOTED_HEREDOC
+    cmd: str, cwd: Path, path_exists=os.path.isdir, dropped_heredocs: re.Pattern[str] = QUOTED_HEREDOC
 ) -> list[Invocation]:
     """The git and gh invocations of `cmd` run from `cwd`, without the heredoc bodies that `dropped_heredocs` opens."""
     cmd = strip_heredoc_bodies(cmd, dropped_heredocs)
@@ -337,12 +335,12 @@ def parse_invocations(
     except ValueError:
         return _parse_lossy(cmd)
     invs = []
-    cur: str | None = cwd
+    cur: Path | None = cwd
     for seg in segs:
         if seg == ['<group>']:
             # A subshell / brace group breaks the linear cd model: `cd /a && (cd /b && git push)`
-            # runs the push from /b, not /a. Poison the tracked dir; an absolute -C or a later
-            # plain absolute cd re-establishes certainty.
+            # runs the push from /b, not /a. The dir is None from here, until an absolute -C or a
+            # later plain absolute cd.
             cur = None
             continue
         has_subst = SUBST in seg

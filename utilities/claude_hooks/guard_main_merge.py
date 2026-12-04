@@ -44,13 +44,13 @@ from bash_command import (
     Tool,
     expand_home,
     find_tool,
+    gh_repo_values,
     parse_invocations,
-    sets_gh_repo,
     split_commands,
     strip_heredoc_bodies,
     subcommand,
 )
-from github_repository import mcp_slug, repo_slug
+from github_repository import gh_repo_slug, mcp_slug, repo_slug
 
 DENY_TAIL = (
     ' Merging to main requires a PR and an explicit human/operator command — a named human must run the merge'
@@ -122,23 +122,23 @@ MAIN_REF_RE = re.compile(rf'(^|[:/+]){re.escape(GUARDED_BRANCH)}(?![\w/\-])')
 class GitInfo:
     """Read-only git state queries, faked in tests."""
 
-    def _run(self, dirpath: str, *args: str) -> str:
+    def _run(self, dirpath: Path, *args: str) -> str:
         try:
             r = subprocess.run(['git', '-C', dirpath, *args], capture_output=True, text=True, timeout=5)
         except (OSError, subprocess.SubprocessError):
             return ''
         return r.stdout.strip() if r.returncode == 0 else ''
 
-    def branch(self, dirpath: str) -> str:
+    def branch(self, dirpath: Path) -> str:
         return self._run(dirpath, 'branch', '--show-current')
 
-    def remote_url(self, dirpath: str, name: str) -> str:
+    def remote_url(self, dirpath: Path, name: str) -> str:
         return self._run(dirpath, 'remote', 'get-url', name)
 
-    def origin_url(self, dirpath: str) -> str:
+    def origin_url(self, dirpath: Path) -> str:
         return self.remote_url(dirpath, 'origin')
 
-    def config(self, dirpath: str, key: str) -> str:
+    def config(self, dirpath: Path, key: str) -> str:
         return self._run(dirpath, 'config', '--get', key)
 
 
@@ -562,7 +562,7 @@ def _carries_expansion(cmd: str) -> bool:
     return any(_builds_arguments(s) for s in segments if any(os.path.basename(w) == 'gh' for w in s))
 
 
-def _gh_repo(explicit: str, inv_dir: str | None, git: GitInfo, cmd: str, gh_repo_env: str) -> str:
+def _gh_repo(explicit: str, inv_dir: Path | None, git: GitInfo, cmd: str, gh_repo_env: str) -> str:
     """The repository a `gh` invocation acts on, or '' when that cannot be established.
 
     `-R` names it outright, and `GH_REPO` does the same from the environment — which is not
@@ -570,7 +570,7 @@ def _gh_repo(explicit: str, inv_dir: str | None, git: GitInfo, cmd: str, gh_repo
     the repository from the working directory, which is why an unresolvable directory gives up
     too: a merge is not this repository's just because nothing said otherwise.
     """
-    if gh_repo_env or sets_gh_repo(cmd):
+    if gh_repo_env or gh_repo_values(cmd):
         return ''
     if explicit:
         return explicit.casefold()
@@ -647,8 +647,6 @@ def _gh_pr_merge(words: list[str]) -> tuple[bool, int | None, str]:
     return True, int(target) if target.isdigit() else None, repo
 
 
-# The `-R` value read as another repository. gh accepts other spellings too; they stay guarded.
-GH_REPO_SELECTOR_RE = re.compile(r'(?:https?://)?(?:github\.com/)?([\w.-]+/[\w.-]+?)(?:\.git)?/?', re.IGNORECASE)
 # The flags the exact form takes after `pr merge <number>`, each with the name it is counted under:
 # one merge method, each other flag at most once, `-R` exactly once.
 EXACT_MERGE_FLAGS: dict[str, str] = {
@@ -684,8 +682,8 @@ def _repository_of_exact_merge_form(words: list[str]) -> str:
             if value is None:
                 return ''
         seen[name] = value
-    m = GH_REPO_SELECTOR_RE.fullmatch(seen.get(GH_REPO_FLAGS[-1], ''))
-    return m.group(1).casefold() if m else ''
+    # gh accepts other spellings of the `-R` value too. They give '', so the merge stays guarded.
+    return gh_repo_slug(seen.get(GH_REPO_FLAGS[-1], ''))
 
 
 def _substitutions_as_words(cmd: str) -> str:
@@ -740,7 +738,7 @@ def _is_exact_merge_in_another_repository(
     Any substitution, expansion or `GH_REPO` can still select the guarded repository, so each one says no.
     The merge runs alone, as a guarded one must, so one command makes only the two lookups of one merge.
     """
-    if gh_repo_env or sets_gh_repo(cmd) or _carries_substitution(cmd) or _carries_expansion(cmd):
+    if gh_repo_env or gh_repo_values(cmd) or _carries_substitution(cmd) or _carries_expansion(cmd):
         return False
     if not (_merge_runs_alone(cmd) and _runs_gh_directly(cmd)):
         return False
@@ -750,7 +748,7 @@ def _is_exact_merge_in_another_repository(
     return not _names_guarded(repo, guarded_slug, canonical)
 
 
-def _push_dest_slug(inv_dir: str | None, rest: list[str], git: GitInfo) -> str:  # noqa: C901
+def _push_dest_slug(inv_dir: Path | None, rest: list[str], git: GitInfo) -> str:  # noqa: C901
     """Destination slug of one push invocation, resolved from the repo it runs in.
 
     The `<repository>` positional (or `--repo=`) may be a URL (slugged directly), a local path
@@ -794,7 +792,8 @@ def _push_dest_slug(inv_dir: str | None, rest: list[str], git: GitInfo) -> str: 
     if remote.startswith('file://'):
         remote = remote[len('file://') :]
     if remote.startswith(('/', './', '../', '~')):
-        return repo_slug(git.origin_url(expand_home(remote)))
+        # git reads a relative path from the directory the push runs in.
+        return repo_slug(git.origin_url(inv_dir / expand_home(remote))) if inv_dir is not None else ''
     if '://' in remote or re.match(r'^[^/\s]+@[^/\s]+:', remote):
         return repo_slug(remote)
     if inv_dir is None:
@@ -804,7 +803,7 @@ def _push_dest_slug(inv_dir: str | None, rest: list[str], git: GitInfo) -> str: 
 
 def analyze(  # noqa: C901
     cmd: str,
-    cwd: str,
+    cwd: Path,
     guarded_slug: str,
     git: GitInfo,
     path_exists=os.path.isdir,
@@ -842,13 +841,13 @@ def analyze(  # noqa: C901
     invs = parse_invocations(cmd, cwd, path_exists)
     git_invs = [(inv, *subcommand(inv.words)) for inv in invs if inv.kind is Tool.GIT]
 
-    def exempt(inv_dir: str | None) -> bool:
+    def exempt(inv_dir: Path | None) -> bool:
         if not guarded_slug or inv_dir is None:
             return False
         slug = repo_slug(git.origin_url(inv_dir))
         return bool(slug) and slug != guarded_slug
 
-    def on_main(inv_dir: str | None) -> bool:
+    def on_main(inv_dir: Path | None) -> bool:
         return True if inv_dir is None else git.branch(inv_dir) == GUARDED_BRANCH
 
     def switches_to_main() -> bool:
@@ -859,7 +858,7 @@ def analyze(  # noqa: C901
             for inv, sub, rest in git_invs
         )
 
-    def targets_main(inv_dir: str | None) -> bool:
+    def targets_main(inv_dir: Path | None) -> bool:
         return on_main(inv_dir) or switches_to_main()
 
     pending_merge = None
@@ -999,7 +998,7 @@ def main() -> int:
         # The raw text is searched for the MCP prefix, since the tool name is unreadable too.
         return _refuse(MCP_UNREADABLE_MSG) if GITHUB_MCP_PREFIX in raw else 0
     git = GitInfo()
-    guarded_slug = repo_slug(git.origin_url(os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd()))
+    guarded_slug = repo_slug(git.origin_url(Path(os.environ.get('CLAUDE_PROJECT_DIR') or Path.cwd())))
     tool = hook_payload.tool_name(payload)
     if tool.startswith(GITHUB_MCP_PREFIX):
         try:
@@ -1012,9 +1011,8 @@ def main() -> int:
     cmd = hook_payload.command(payload)
     if not cmd:
         return 0
-    cwd = payload.get(hook_payload.CWD) or os.getcwd()
     try:
-        deny = analyze(cmd, cwd, guarded_slug, git, gh_repo_env=os.environ.get(GH_REPO_ENV, ''))
+        deny = analyze(cmd, hook_payload.cwd(payload), guarded_slug, git, gh_repo_env=os.environ.get(GH_REPO_ENV, ''))
     except RepositoryLookupError as e:
         deny = REPOSITORY_LOOKUP_MSG.format(reason=e)
     return _refuse(deny) if deny else 0

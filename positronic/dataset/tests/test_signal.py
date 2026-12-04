@@ -11,7 +11,7 @@ from eval_vocabulary.episode import LEGACY_TIME_COLUMN, TIMELINE_METADATA_KEY
 from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.local_dataset import DiskEpisode, DiskEpisodeWriter
 from positronic.dataset.signal import Kind
-from positronic.dataset.time import Time, TimeBounds
+from positronic.dataset.time import Time, TimeBounds, covering_grid
 from positronic.dataset.transforms.signals import Join, diff, norm
 from positronic.dataset.vector import (
     RECORDED_TIME,
@@ -555,6 +555,37 @@ class TestCoreSignalTime:
         ]
         with pytest.raises(ValueError):
             sig_simple.time[[Time(**{RECORDED_TIME: t}) for t in [3000, 1000, 3000]]]
+
+    def test_a_covering_grid_keeps_the_last_record_that_is_between_two_times_of_the_grid(self, sig_simple):
+        grid = covering_grid(
+            Time(**{RECORDED_TIME: 1000}), Time(**{RECORDED_TIME: 5000}), Time(**{RECORDED_TIME: 1500})
+        )
+        assert list(sig_simple.time[grid]) == [
+            (10, Time(**{RECORDED_TIME: 1000})),
+            (20, Time(**{RECORDED_TIME: 2500})),
+            (40, Time(**{RECORDED_TIME: 4000})),
+            (50, Time(**{RECORDED_TIME: 5500})),
+        ]
+
+    def test_a_covering_grid_reaches_the_finish_on_each_timeline(self):
+        grid = covering_grid(Time(a=0, b=0), Time(a=10, b=100), Time(a=10, b=10))
+        assert len(grid) == 11 and grid[10] == Time(a=100, b=100)
+
+    def test_a_covering_grid_refuses_a_step_of_0_on_a_timeline_that_must_move(self):
+        with pytest.raises(ValueError, match='A step of 0'):
+            covering_grid(Time(a=0, b=0), Time(a=10, b=100), Time(a=10, b=0))
+
+    def test_a_covering_grid_refuses_a_finish_or_a_step_on_other_timelines(self):
+        with pytest.raises(ValueError, match='same timeline names'):
+            covering_grid(Time(a=0), Time(a=10, b=100), Time(a=10))
+        with pytest.raises(ValueError, match='same timeline names'):
+            covering_grid(Time(a=0), Time(a=10), Time(a=10, b=10))
+
+    def test_a_covering_grid_ends_at_the_finish_when_the_finish_is_on_the_grid(self, sig_simple):
+        grid = covering_grid(
+            Time(**{RECORDED_TIME: 1000}), Time(**{RECORDED_TIME: 5000}), Time(**{RECORDED_TIME: 1000})
+        )
+        assert [time[RECORDED_TIME] for time in grid] == [1000, 2000, 3000, 4000, 5000]
 
 
 class TestCoreSignalViews:

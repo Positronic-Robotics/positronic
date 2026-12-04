@@ -29,7 +29,7 @@ from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
-from positronic.drivers.recording import HARNESS_WALL, HARNESS_WORLD
+from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointPosition, from_wire, to_wire
@@ -51,8 +51,8 @@ from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
-from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError
-from positronic.policy.dagger import Dagger
+from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError, SelectObservationFields
+from positronic.policy.dagger import MANAGER, Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
 from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
@@ -2487,7 +2487,7 @@ def test_a_command_without_a_device_records_simulation_timestamps(tmp_path):
             list(loop)
     command = LocalDataset(tmp_path)[0][MOTOR]
     assert list(command.timestamps(EMITTED_WORLD)) == [0]
-    assert set(command.timelines) == {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD}
+    assert set(command.timelines) == {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD, HARNESS_STEP}
 
 
 def test_policy_completion_resets_the_sampling_deadline(episode_harness):
@@ -2604,9 +2604,11 @@ def test_every_command_is_recorded_when_completions_reenter_at_one_simulated_ins
     episode = LocalDataset(tmp_path)[0]
     commands = episode[MOTOR]
     assert list(commands.values()) == list(range(5))
-    assert set(commands.timelines) == {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD}
+    assert set(commands.timelines) == {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD, HARNESS_STEP}
     assert list(commands.timestamps(EMITTED_WORLD)) == [0] * 5
     assert np.all(np.diff(commands.timestamps(EMITTED_WALL)) > 0)
+    # Each step has its own number, also when the steps have one time.
+    assert list(commands.timestamps(HARNESS_STEP)) == [0, 1, 2, 3, 4]
     assert len(episode[POSITION]) == 1
 
 
@@ -2631,7 +2633,7 @@ def test_the_design_example_labels_the_commands_of_a_dagger_record_with_an_empty
     assert list(episode[MOTOR].values()) == [1, 42, 43]
     assert source.timestamps(EMITTED_WORLD)[-1] > episode[MOTOR].timestamps(EMITTED_WORLD)[-1]
     blocks = re.findall(r'```python\n(.*?)```', (Path(dagger_module.__file__).parent / 'DESIGN.md').read_text(), re.S)
-    (example,) = [block for block in blocks if f"episode['policy.{control.CONTROL_SOURCE}']" in block]
+    (example,) = [block for block in blocks if 'step_sources(episode)' in block]
     names = {'episode': episode, 'channel': MOTOR}
     exec(example, names)
     assert names['labels'] == ['base', 'manager', 'manager']
@@ -2738,8 +2740,10 @@ def test_inputs_are_written_before_the_policy_and_commands_after_emission(episod
     assert [data for name, data, _ in episode.records if name == eval_keys.INSTRUCTION] == ['move']
     inputs_and_commands = [data.tolist() for name, data, _ in episode.records if name != eval_keys.INSTRUCTION]
     assert inputs_and_commands == [[10], [1], [20], [2]]
+    steps = [(data.tolist(), ts[HARNESS_STEP]) for name, data, ts in episode.records if name in (POSITION, MOTOR)]
+    assert steps == [([10], 0), ([1], 0), ([20], 1), ([2], 1)]
     for name, _, ts in episode.records:
-        expected = {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD}
+        expected = {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD, HARNESS_STEP}
         if name == POSITION:
             expected |= {RECEIVED_WALL, RECEIVED_WORLD}
             assert ts[HARNESS_WORLD] == ts[RECEIVED_WORLD]
@@ -2748,6 +2752,67 @@ def test_inputs_are_written_before_the_policy_and_commands_after_emission(episod
             assert ts[HARNESS_WORLD] == ts[EMITTED_WORLD]
             assert ts[HARNESS_WALL] == ts[EMITTED_WALL]
         assert set(ts) == expected
+
+
+def test_an_input_that_the_harness_reads_between_two_steps_goes_with_the_next_step(episode_harness):
+    h = episode_harness
+    calls = []
+
+    class Move(Policy):
+        def run(self, runtime):
+            obs = yield
+            while True:
+                calls.append(obs[POSITION])
+                obs = yield Step({MOTOR: len(calls)}, runtime.time_ns + 5_000_000)
+
+    h.observation.emit(10)
+    answer = h.caller(Rollout(Task('move', None), Move(), h.dataset))
+    next(h.loop)
+    h.world.clock.advance_to_ns(1_000_000)
+    h.observation.emit(20)
+    h.world.clock.advance_to_ns(2_000_000)
+    next(h.loop)
+    h.world.clock.advance_to_ns(5_000_000)
+    next(h.loop)
+    assert not answer.done()
+    assert calls == [10, 20]
+    records = h.dataset.episodes[0].records
+    positions = [(data, ts[HARNESS_WORLD], ts[HARNESS_STEP]) for name, data, ts in records if name == POSITION]
+    assert positions == [(10, 0, 0), (20, 2_000_000, 1)]
+    commands = [(ts[HARNESS_WORLD], ts[HARNESS_STEP]) for name, _, ts in records if name == MOTOR]
+    assert commands == [(0, 0), (5_000_000, 1)]
+
+
+def test_a_step_records_each_output_once_before_its_commands_with_the_number_of_the_step(episode_harness):
+    h = episode_harness
+
+    class Report(Policy):
+        def run(self, runtime):
+            yield
+            count = 0
+            while True:
+                count += 1
+                yield Step({MOTOR: count}, runtime.time_ns + 5_000_000, outputs={'probe.count': count})
+
+    h.observation.emit(10)
+    answer = h.caller(Rollout(Task('report', None), Report(), h.dataset))
+    next(h.loop)
+    h.world.clock.advance_to_ns(5_000_000)
+    next(h.loop)
+    assert not answer.done()
+    records = [record for record in h.dataset.episodes[0].records if record[0] != eval_keys.INSTRUCTION]
+    names = [name for name, _, _ in records]
+    count = 'policy.probe.count'
+    assert names == [POSITION, count, MOTOR, count, MOTOR]
+    counts = [(data, ts[HARNESS_STEP], ts[HARNESS_WORLD]) for name, data, ts in records if name == count]
+    assert counts == [(1, 0, 0), (2, 1, 5_000_000)]
+    command_walls = [ts[EMITTED_WALL] for name, _, ts in records if name == MOTOR]
+    count_walls = [ts[EMITTED_WALL] for name, _, ts in records if name == count]
+    assert all(output <= command for output, command in zip(count_walls, command_walls, strict=True))
+    for name, _, ts in records:
+        if name.startswith('policy.'):
+            assert set(ts) == {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD, HARNESS_STEP}
+            assert ts[HARNESS_WORLD] == ts[EMITTED_WORLD]
 
 
 def test_recorded_arrays_do_not_change_when_the_policy_mutates_inputs(episode_harness, tmp_path):
@@ -2805,10 +2870,10 @@ def test_a_held_input_records_once_at_the_read_and_keeps_its_receipt_times(name)
         assert timestamps[RECEIVED_WORLD] == original_time[RECEIVED_WORLD] == 1_000_000
         assert timestamps[RECEIVED_WALL] == original_time[RECEIVED_WALL]
         assert message.time is original_time
-        assert HARNESS_WORLD not in message.time and HARNESS_WALL not in message.time
+        assert not {HARNESS_WORLD, HARNESS_WALL, HARNESS_STEP} & set(message.time)
 
 
-@pytest.mark.parametrize('timeline', [HARNESS_WORLD, HARNESS_WALL])
+@pytest.mark.parametrize('timeline', [HARNESS_WORLD, HARNESS_WALL, HARNESS_STEP])
 def test_producer_cannot_overwrite_harness_recording_timestamps(episode_harness, timeline):
     h = episode_harness
     h.observation.emit(1, time=pimm.Time(**{timeline: 123}))
@@ -2941,7 +3006,7 @@ def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, arm_meta=Non
 
 
 BOX = {
-    roboarm_keys.BOUNDS_HASH: '0123456789abcdef',
+    roboarm_keys.BOUNDS_HASH: 'deadbeefdeadbeef',
     roboarm_keys.BOUNDS_BASE_POSE: np.eye(4).tolist(),
     roboarm_keys.BOUNDS_SIDES: [
         {
@@ -2977,6 +3042,32 @@ def test_an_empty_arm_meta_records_no_box(tmp_path):
     assert answer.result()[eval_keys.TERMINATED] is True
     [episode] = LocalDataset(tmp_path)
     assert roboarm_keys.WORKSPACE_BOUNDS not in episode.static
+
+
+def test_a_codec_stack_that_names_the_workspace_box_gets_the_box_of_each_arm_under_its_joint_signal():
+    inner = StubPolicy(command=JointPosition(positions=np.zeros(7)))
+    policy = Sequential(SelectObservationFields({'box': roboarm_keys.WORKSPACE_BOUNDS}), inner)
+    arm_meta = {roboarm_keys.WORKSPACE_BOUNDS: BOX}
+    assert run_robot_rollout(policy, arm_meta=arm_meta).result()[eval_keys.TERMINATED] is True
+    assert inner.observations[0] == {'box': {keys.JOINTS: BOX}}
+
+
+@pytest.mark.parametrize('arm_meta', [None, {}], ids=['no_arm_meta', 'empty_arm_meta'])
+def test_a_rig_with_no_box_gives_the_policy_no_workspace_box(arm_meta):
+    policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
+    assert run_robot_rollout(policy, arm_meta=arm_meta).result()[eval_keys.TERMINATED] is True
+    assert roboarm_keys.WORKSPACE_BOUNDS not in policy.observations[0]
+
+
+def test_the_workspace_box_the_policy_gets_is_not_a_recorded_signal(tmp_path):
+    policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
+    arm_meta = {roboarm_keys.WORKSPACE_BOUNDS: BOX}
+    answer = run_robot_rollout(policy, arm_meta=arm_meta, writer=LocalDatasetWriter(tmp_path))
+
+    assert answer.result()[eval_keys.TERMINATED] is True
+    assert policy.observations[0][roboarm_keys.WORKSPACE_BOUNDS] == {keys.JOINTS: BOX}
+    [episode] = LocalDataset(tmp_path)
+    assert not any(name.startswith(roboarm_keys.WORKSPACE_BOUNDS) for name in episode.signals)
 
 
 def test_a_policy_that_states_no_frames_observes_no_pose():
@@ -3053,6 +3144,25 @@ def test_a_policy_whose_needs_the_run_gives_gets_each_observation():
     policy = NeedyPolicy(Needs(observations=(keys.JOINTS, keys.DESCRIPTOR)), JointPosition(positions=np.zeros(7)))
     assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
     assert len(policy.observations) == 1
+
+
+def test_a_dagger_in_a_run_gives_its_base_the_manager_and_fails_on_an_observation_that_the_base_lacks():
+    class Idle(Policy):
+        def run(self, runtime):
+            yield
+            while True:
+                yield Step({}, runtime.time_ns + 100_000_000)
+
+    met = NeedyPolicy(Needs(observations=(keys.JOINTS,), helpers=(MANAGER,)), JointPosition(positions=np.zeros(7)))
+    assert run_robot_rollout(Dagger(met, Idle())).result()[eval_keys.TERMINATED] is True
+    assert len(met.observations) == 1
+
+    lacking = NeedyPolicy(Needs(observations=(keys.WRIST_IMAGE,), helpers=(MANAGER,)))
+    commands = []
+    with pytest.raises(UnmetNeeds, match='\n  base: observation image.wrist: the run gives no image.wrist\n'):
+        run_robot_rollout(Dagger(lacking, Idle()), commands=commands).result()
+    assert lacking.observations == []
+    assert commands == []
 
 
 class ArmPolicy(FramedPolicy):
