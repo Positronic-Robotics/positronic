@@ -59,7 +59,7 @@ from positronic.utils import check_finite_positive
 
 from .clutch import CONTROLLER_AXES, HandFilter, Tracker
 from .contact import ContactChange, ContactSense
-from .protocol import EE_POSE, EE_WRENCH, GRIP, TASK, VIEW_SIZE, HelpFields, SessionParams, camera_names
+from .protocol import EE_POSE, EE_WRENCH, GRIP, TASK, VIEW_SIZE, SessionParams, camera_names
 
 logger = logging.getLogger(__name__)
 
@@ -1130,7 +1130,8 @@ class TeleopModel(Model):
         )
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
-        codec = frame | (observation & action & EndCommand() & HelpFields()) | images
+        # HACK: try-out only. The franka-lab console (positronic 0770610f) does not know `teleop_help_fields`.
+        codec = frame | (observation & action & EndCommand()) | images
         return Sequential(EndOnField(), HoldLatestCommands(fps), codec).to_spec()
 
     def prepare_session(self, params: dict[str, Any]) -> TeleopSession:
