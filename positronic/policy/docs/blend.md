@@ -45,7 +45,7 @@ ends at the first step where the manager sends no commands.
 A pick rule gives a mix as `Mix(first, second, weight)` from [`selector.py`](../selector.py), where `weight` is the
 share of `second`. The rule gives only the names and the weight. The selector loop calls `mix` on the commands of the
 two named sources, so the record always agrees with the commands of the rig. The loop calls `mix` at each weight, so a
-delta fails on its first step, also while the manager sends nothing. A source with no share can have ended.
+delta fails on its first step, also while the manager sends nothing. A source with no share can have ended or paused.
 
 [`examples/blend.py`](../examples/blend.py) runs a blend for three steps. The manager sends commands on the second step
 only:
