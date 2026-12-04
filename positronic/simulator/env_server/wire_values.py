@@ -20,8 +20,6 @@ else:
     import protocol
     import spec as robot_spec
 
-_MAX_DEPTH_MM = np.iinfo(np.uint16).max
-
 
 def check_channels(spec: robot_spec.DataSpec, action: Mapping[str, Any]) -> None:
     """Raise when ``action`` has a channel that ``spec`` gives no command for, such as the grip of an arm with no grip,
@@ -125,6 +123,9 @@ def camera_pose(quat_wxyz: ArrayLike, position: ArrayLike) -> np.ndarray:
     # are the spec axes turned 180 degrees about their own x axis: (w, x, y, z) * (0, 1, 0, 0) = (-x, w, z, -y).
     w, x, y, z = np.asarray(quat_wxyz, dtype=np.float64)
     return np.concatenate([np.asarray(position, dtype=np.float64), [-x, w, z, -y]])
+
+
+_MAX_DEPTH_MM = np.iinfo(np.uint16).max
 
 
 def depth_mm(depth_m: Any, far_m: float) -> np.ndarray:

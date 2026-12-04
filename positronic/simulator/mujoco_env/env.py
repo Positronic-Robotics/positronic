@@ -62,18 +62,6 @@ def _hold_ctrl(model: mujoco.MjModel, actuators: np.ndarray, length: np.ndarray)
 
 
 @dataclass(frozen=True)
-class _Camera:
-    id: int  # the id of the camera in the model
-    name: str  # the name of the camera in the model
-    renderer: mujoco.Renderer
-
-    def pose(self, data: mujoco.MjData) -> np.ndarray:
-        quat = np.empty(4)
-        mujoco.mju_mat2Quat(quat, data.cam_xmat[self.id])
-        return wire_values.camera_pose(quat, data.cam_xpos[self.id])
-
-
-@dataclass(frozen=True)
 class _Grip:
     actuator: int
     open: float  # the control value of grip 0: the end of the control range farther from ``closed``
@@ -111,6 +99,18 @@ class _Arm:
 
     def channel(self, channel: str) -> str:
         return protocol.arm_channel(channel, self.channels.channel_arm)
+
+
+@dataclass(frozen=True)
+class _Camera:
+    id: int  # the id of the camera in the model
+    name: str  # the name of the camera in the model
+    renderer: mujoco.Renderer
+
+    def pose(self, data: mujoco.MjData) -> np.ndarray:
+        quat = np.empty(4)
+        mujoco.mju_mat2Quat(quat, data.cam_xmat[self.id])
+        return wire_values.camera_pose(quat, data.cam_xpos[self.id])
 
 
 class _Scene:

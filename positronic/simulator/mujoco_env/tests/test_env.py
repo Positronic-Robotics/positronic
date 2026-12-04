@@ -682,6 +682,22 @@ def test_the_adapter_gives_the_depth_and_the_pose_that_the_run_asks_for():
     np.testing.assert_array_equal(obs[extras[2]], raw[extras[2]])
 
 
+# EGL is a Linux library, and CI installs it on Linux only.
+_EGL = pytest.mark.skipif(sys.platform == 'darwin', reason='macOS has no EGL')
+
+
+def _run_with_egl(script: str, *args: str) -> Any:
+    """What ``script`` prints as JSON, run with ``args`` in a process that renders with EGL."""
+    result = subprocess.run(
+        [sys.executable, '-c', script, *args],
+        env={**os.environ, 'MUJOCO_GL': 'egl'},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
 # Renders the image of a camera over the table with EGL, in a process of its own: MuJoCo picks its GL backend when the
 # process imports it.
 _RENDER = """
@@ -709,21 +725,6 @@ print(json.dumps({
     'depth_median': float(np.median(depth)),
 }))
 """
-
-# EGL is a Linux library, and CI installs it on Linux only.
-_EGL = pytest.mark.skipif(sys.platform == 'darwin', reason='macOS has no EGL')
-
-
-def _run_with_egl(script: str, *args: str) -> Any:
-    """What ``script`` prints as JSON, run with ``args`` in a process that renders with EGL."""
-    result = subprocess.run(
-        [sys.executable, '-c', script, *args],
-        env={**os.environ, 'MUJOCO_GL': 'egl'},
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return json.loads(result.stdout)
 
 
 @_EGL
