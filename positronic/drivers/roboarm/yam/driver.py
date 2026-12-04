@@ -275,7 +275,8 @@ class YamState(State, pimm.shared_memory.NumpySMAdapter):
     DQ_OFFSET = Q_OFFSET + 6
     EE_POSE_OFFSET = DQ_OFFSET + 6
     STATUS_OFFSET = EE_POSE_OFFSET + 7
-    TOTAL = STATUS_OFFSET + 1
+    AT_REACH_LIMIT_OFFSET = STATUS_OFFSET + 1
+    TOTAL = AT_REACH_LIMIT_OFFSET + 1
 
     def __init__(self):
         super().__init__(shape=(YamState.TOTAL,), dtype=np.dtype(np.float32))
@@ -300,12 +301,19 @@ class YamState(State, pimm.shared_memory.NumpySMAdapter):
     def status(self) -> RobotStatus:
         return RobotStatus(int(self.array[YamState.STATUS_OFFSET]))
 
-    def encode(self, q: np.ndarray, dq: np.ndarray, ee_pose: geom.Transform3D, status: RobotStatus):
+    @property
+    def at_reach_limit(self) -> bool:
+        return bool(self.array[YamState.AT_REACH_LIMIT_OFFSET])
+
+    def encode(
+        self, q: np.ndarray, dq: np.ndarray, ee_pose: geom.Transform3D, status: RobotStatus, at_reach_limit: bool
+    ):
         self.array[YamState.Q_OFFSET : YamState.Q_OFFSET + 6] = q
         self.array[YamState.DQ_OFFSET : YamState.DQ_OFFSET + 6] = dq
         self.array[YamState.EE_POSE_OFFSET : YamState.EE_POSE_OFFSET + 3] = ee_pose.translation
         self.array[YamState.EE_POSE_OFFSET + 3 : YamState.EE_POSE_OFFSET + 7] = ee_pose.rotation.as_quat
         self.array[YamState.STATUS_OFFSET] = status.value
+        self.array[YamState.AT_REACH_LIMIT_OFFSET] = at_reach_limit
 
 
 @runtime_checkable
@@ -409,6 +417,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._reported_force_cap_n: float | None = None  # the gripper force cap in the last arm meta
         self._guard = guard
         self._arm_to_arm = arm_to_arm
+        self.at_reach_limit = False  # see `State.at_reach_limit`
 
     @functools.cached_property
     @_chain_call()
@@ -471,7 +480,7 @@ class _Arm(DriverRun[command.CommandType]):
         if status is None:
             status = RobotStatus.ERROR if self.moves.errored else RobotStatus.AVAILABLE
         q = obs[_JOINT_POS]
-        self.state.encode(q, obs[_JOINT_VEL], self._base_pose * self._kin.fk(q), status)
+        self.state.encode(q, obs[_JOINT_VEL], self._base_pose * self._kin.fk(q), status, self.at_reach_limit)
         # rules-allow: swallowed-error — in shutdown a failed report must not stop the park
         try:
             self.out.emit(self.state)
@@ -542,9 +551,10 @@ class _Arm(DriverRun[command.CommandType]):
         return np.asarray(obs[_JOINT_POS], dtype=np.float64), self.read_grip(obs)
 
     def _ik(self, world_pose: geom.Transform3D, q: np.ndarray) -> np.ndarray:
-        """IK in the arm-base frame."""
+        """IK in the arm-base frame. Set ``at_reach_limit`` for a pose that is out of reach."""
         solution = self._kin.ik(self._base_pose.inv * world_pose, q, *self._joint_range)
         if solution is None:
+            self.at_reach_limit = True
             raise ValueError(f'{world_pose} is out of reach')
         return solution
 
@@ -583,8 +593,11 @@ class _Arm(DriverRun[command.CommandType]):
         return self._guard.clip(start, target, others)
 
     def streamed_target(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
-        """The joint target of a streamed command, guarded; reject one that is not a finite joint position."""
-        return self._guarded(q, self.finite_target(cmd, q))
+        """The joint target of a streamed command, guarded; reject one that is not a finite joint position. Set
+        ``at_reach_limit`` for a target past the joint range."""
+        target = self.finite_target(cmd, q)
+        self.at_reach_limit = not np.array_equal(np.clip(target, *self._joint_range), target)
+        return self._guarded(q, target)
 
     def _arrived(self, obs: dict[str, np.ndarray], target: np.ndarray, grip: float, tuning: SettleTuning) -> bool:
         if not np.all(np.abs(obs[_JOINT_POS] - target) < tuning.tolerance_rad):
@@ -731,6 +744,7 @@ class _Arm(DriverRun[command.CommandType]):
         """Settle onto the parking pose, and return the joints and grip to hold, with the failure that stopped the
         settle or None. On a failure or a stop, hold where the arm stopped. A ``ChainFault`` is raised."""
         logger.info('Moving the arm to the parking pose')
+        self.at_reach_limit = False
         try:
             reference = yield from self._settle_onto(
                 _PARK_JOINTS, grip, self.park_tuning, interrupt_on_stop=interrupt_on_stop, within_joint_limits=False
@@ -754,6 +768,7 @@ class _Arm(DriverRun[command.CommandType]):
         stopped. A ``ChainFault`` is raised."""
         logger.info('Moving the arm to the start pose')
         # rules-allow: swallowed-error — an arm that will not reach its start pose reads ERROR; the run goes on
+        self.at_reach_limit = False
         try:
             reference = yield from self._settle_onto(
                 _START_JOINTS, _OPEN_GRIP, self.move_tuning, interrupt_on_stop=True, within_joint_limits=True
@@ -851,6 +866,7 @@ class _Arm(DriverRun[command.CommandType]):
         target: np.ndarray | None = None  # stays None for a malformed command, which the arm never sees
         try:
             asked = self.finite_target(call.request, q)
+            self.at_reach_limit = not np.array_equal(np.clip(asked, *self._joint_range), asked)
             target = self._guarded(q, asked)
             target = yield from self._reserved(q, asked, target)
             reference = yield from self._settle_onto(

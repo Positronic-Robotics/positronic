@@ -4,7 +4,7 @@ from typing import cast
 import numpy as np
 import pytest
 from positronic_model_server.changes_only import RetainedFields
-from positronic_model_server.spec import ARGS, component
+from positronic_model_server.spec import ARGS, NAME, VERSION, component
 
 from pimm.time import RECEIVED_WALL, RECEIVED_WORLD
 from positronic import keys as obs_keys
@@ -18,6 +18,7 @@ from positronic.policy.codecs.observation import (
     ChangesOnly,
     PackFields,
     RenameObservationFields,
+    SelectObservationFields,
     StateObservationCodec,
     bimanual_joints_state,
 )
@@ -412,6 +413,36 @@ def test_observation_renaming_preserves_training_and_native_results():
 
     assert codec.training_encoder(episode) is episode
     assert codec.decode(result) is result
+
+
+def test_selecting_fields_with_skip_missing_renames_each_source_that_the_input_has_and_skips_the_others():
+    codec = from_spec(
+        SelectObservationFields({'reach.left': 'left.reach', 'reach.right': 'right.reach'}, skip_missing=True).to_spec()
+    )
+    assert isinstance(codec, SelectObservationFields)
+    assert codec.encode({'left.reach': True, 'other': 1}) == {'reach.left': True}
+    assert codec.encode({}) == {}
+
+
+def test_selecting_fields_publishes_version_1_without_skip_missing_and_version_2_with_it():
+    plain = SelectObservationFields({'reach.left': 'left.reach'}).to_spec()
+    skipping = SelectObservationFields({'reach.left': 'left.reach'}, skip_missing=True).to_spec()
+
+    assert (plain[VERSION], plain[ARGS]) == (1, {'mapping': {'reach.left': 'left.reach'}})
+    assert (skipping[VERSION], skipping[ARGS]) == (2, {'mapping': {'reach.left': 'left.reach'}, 'skip_missing': True})
+
+
+def test_a_version_1_field_selection_refuses_skip_missing():
+    spec = {NAME: SelectObservationFields.WIRE_NAME, VERSION: 1, ARGS: {'mapping': {'a': 'b'}, 'skip_missing': True}}
+    with pytest.raises(TypeError, match='skip_missing'):
+        from_spec(spec)
+
+
+def test_selecting_fields_without_skip_missing_refuses_an_input_that_lacks_a_source():
+    codec = from_spec(SelectObservationFields({'reach.left': 'left.reach'}).to_spec())
+    assert isinstance(codec, SelectObservationFields)
+    with pytest.raises(KeyError, match='left.reach'):
+        codec.encode({'other': 1})
 
 
 def test_observation_encode_images_and_state_shapes():

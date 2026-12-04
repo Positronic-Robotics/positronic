@@ -16,6 +16,7 @@ client stack:
 - `hold_latest_commands` emits the latest operator commands on every tick until the next reply replaces them;
 - `change_ee_frame` states the grip point `gripper` as the frame of the pose and of the target of each arm;
 - `observation_codec` sends the task, the pose and the grip of each arm, and the camera images of the robot;
+  `select_observation_fields` sends the reach limit of each arm whose driver tells it;
 - `absolute_position_action` decodes a pose and grip for one arm. A two-arm session uses two instances in parallel,
   one for `action.left` and one for `action.right`. `end_command` gives the end of a trial to `end_on_field`.
 - `encode_images` sends each camera image as JPEG. With the session parameter `video_bitrate`, `encode_video` sends
@@ -122,6 +123,11 @@ The Quest shows the phase, the task and the control state on its video. While a 
 no task. From Ready to the first frame request of the run, the video shows "Trial starting: waiting for the robot" and
 no control state. The control state of an arm is on green while control is on, and on yellow while it is off. The window
 on the laptop shows the same state, and the control state.
+
+While control is on and the driver of the arm holds back the target because it is past the reach of the arm, the
+line of the arm is on red, for example `Right on: reach limit (A: off)`. The arm then stops. Move the hand back toward
+the robot, and the line goes green again. The YAM and the Franka drivers tell this state; with another driver the line
+stays green.
 
 The page sends controller data only in VR, so outside VR a press of B does nothing. `tracked` in `GET /status` of the
 window and in the page state is false when no controller data came in the silence limit (0.5 s). While a trial waits

@@ -127,7 +127,7 @@ These are the public codec classes exported by this package. Each name links to 
 | Codec | What it does | When to use it |
 |-------|--------------|----------------|
 | [`StateObservationCodec`](observation.py) | Concatenates fields into float32 vectors and carries the task prompt. | Build model state vectors from robot observations. |
-| [`SelectObservationFields`](observation.py) | Selects and renames literal input fields. Contributes no decoded commands. | Build an observation branch that runs beside an action decoder. |
+| [`SelectObservationFields`](observation.py) | Selects and renames literal input fields. Contributes no decoded commands. With `skip_missing=True`, it skips each source that the input lacks, and publishes version 2. | Build an observation branch that runs beside an action decoder. Read a signal that only some embodiments send. |
 | [`ChangesOnly`](observation.py) | Encodes selected fields in full once, then includes each field when its value changes. | Reuse per-session values as described in [Stateful inference codecs](#stateful-inference-codecs). |
 | [`RenameObservationFields`](observation.py) | Renames literal top-level inference fields. Training columns and decoded actions pass through. | The model's inference input names differ from the training column names. |
 | [`PackFields`](observation.py) | Arranges model inputs and outputs and adds or removes batch dimensions. | Match the model’s field layout in either direction. |

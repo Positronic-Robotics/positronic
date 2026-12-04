@@ -107,6 +107,10 @@ COMPONENTS[CHUNKED_SCHEDULE] = {2: Version(chunked_schedule_v2), 3: Version(chun
 COMPONENTS[RTCScheduleV1.WIRE_NAME] = {1: Version(RTCScheduleV1.from_spec_args)}
 # Version 1 takes no arguments and flips the one-arm channels.
 COMPONENTS[FlipGrip.WIRE_NAME][FlipGrip.ONE_ARM_VERSION] = Version(lambda: FlipGrip())
+# Version 1 takes the mapping only.
+COMPONENTS[SelectObservationFields.WIRE_NAME][SelectObservationFields.MAPPING_ONLY_VERSION] = Version(
+    lambda mapping: SelectObservationFields(mapping)
+)
 
 
 COMPONENT_ENTRY_POINTS = 'positronic.policy.components'

@@ -31,18 +31,27 @@ def bimanual_joints_state(data: dict[str, Any]) -> np.ndarray:
 
 
 class SelectObservationFields(Codec):
-    """Select and rename literal input fields; contribute no decoded commands."""
+    """Select and rename literal input fields; contribute no decoded commands. With ``skip_missing``, a source that
+    the input lacks gives no field, for a signal that only some embodiments send."""
 
     WIRE_NAME = 'select_observation_fields'
+    WIRE_VERSION = 2
+    MAPPING_ONLY_VERSION = 1
 
-    def __init__(self, mapping: dict[str, str]):
+    def __init__(self, mapping: dict[str, str], *, skip_missing: bool = False):
         self._mapping = dict(mapping)
+        self._skip_missing = skip_missing
 
     def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+        if self._skip_missing:
+            return {name: data[source] for name, source in self._mapping.items() if source in data}
         return {name: data[source] for name, source in self._mapping.items()}
 
     def to_spec(self):
-        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'mapping': dict(self._mapping)}}
+        args: dict[str, Any] = {'mapping': dict(self._mapping)}
+        if not self._skip_missing:
+            return {NAME: self.WIRE_NAME, VERSION: self.MAPPING_ONLY_VERSION, ARGS: args}
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args | {'skip_missing': True}}
 
 
 FieldComparator = Callable[[Any, Any], bool]

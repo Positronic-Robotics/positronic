@@ -33,6 +33,7 @@
 - The session parameter `hand_cutoff_hz` filters the pose of each controller that drives an arm with a first-order low-pass filter at that cutoff. A cutoff `f` lags the hand by `1 / (2 pi f)` s. The default, `None`, does not filter
 - The WebXR server takes controller data on `/ws` and input on `/input` only from a client that sends the pairing key. The banner prints the page URL with the key in its fragment, `#key=<key>`: open that URL on the headset or the phone. `--webxr.pairing_key` sets the key; with none, the server keeps one key for each port in a file in the temporary directory. `positronic.teleop.scripted_headset --page` takes the URL with the key
 - The WebXR server refuses a TLS file that a user other than this user and root can change, through the file itself or a directory or a link on the way to it. It also refuses a TLS key that all users can read. `--webxr.ssl_keyfile` and `--webxr.ssl_certfile` give a key and a certificate, both or neither, and the server refuses a given path with no file. With neither, the server uses `key.pem` and `cert.pem` in the working directory when both exist, else the automatic pair of its port in the temporary directory
+- The headset video shows `Control on: reach limit (A: off)` on red while the driver of the arm holds back the target of the teleoperator, because the target is past the reach of the arm. A YAM or a Franka episode records this state as `robot_state.at_reach_limit`
 
 ### Vendors
 - The LeRobot 0.3.3 export gives one frame for an episode of one step. Before, it gave no frame

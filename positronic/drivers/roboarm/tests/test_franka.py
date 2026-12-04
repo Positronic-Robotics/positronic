@@ -612,6 +612,30 @@ def test_a_joint_command_a_margin_inside_the_soft_limits_reaches_the_arm_unchang
     assert 'soft limits' not in caplog.text
 
 
+def test_the_state_tells_that_the_arm_is_at_its_reach_limit_while_its_streamed_target_is_clamped(desk):
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    feed = ManualCommandReceiver()
+    driver.commands._bind(feed)
+    states = RecordingEmitter()
+    clock = MockClock()
+    driver.state._bind(states, clock=clock)
+    loop = driver.run(StopFlag(), clock)
+
+    def reach_limit_after_streaming(positions: np.ndarray) -> bool:
+        """The ``at_reach_limit`` of the last state, a few ticks after ``positions`` is streamed."""
+        feed.push(command.JointPosition(positions=positions))
+        for _ in range(10):
+            next(loop)
+        return states.emitted[-1][1].at_reach_limit
+
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    assert states.emitted[-1][1].at_reach_limit is False
+    assert reach_limit_after_streaming(PAST_J4) is True
+    assert reach_limit_after_streaming(JOGGED) is False
+
+
 def test_a_run_of_clamped_commands_logs_its_first_command_and_its_length(desk, caplog):
     """A policy that pushes against a limit does so on every step, and a line per step buries the one that names it."""
     watching = _arm(_driver(FakeArm(PARK)), MockClock())
@@ -1994,7 +2018,20 @@ def test_a_guard_report_of_a_side_that_is_no_box_side_is_refused():
     state.bounds_enabled, state.bindings = True, {'ceiling': 1}
 
     with pytest.raises(ValueError, match='ceiling'):
-        franka.FrankaState().encode(state, RobotStatus.AVAILABLE)
+        franka.FrankaState().encode(state, RobotStatus.AVAILABLE, at_reach_limit=False)
+
+
+def test_the_guard_report_and_the_reach_limit_flag_keep_their_own_slots():
+    state = FakeArm(PARK).state()
+    state.bounds_enabled, state.committed_target = True, JOGGED
+    shared = franka.FrankaState()
+
+    shared.encode(state, RobotStatus.AVAILABLE, at_reach_limit=True)
+
+    assert shared.at_reach_limit is True
+    guard = shared.guard
+    assert guard is not None and guard.committed_target is not None
+    np.testing.assert_allclose(guard.committed_target, JOGGED, atol=1e-6)
 
 
 def test_the_arm_state_carries_the_release_instruction_once_while_the_emergency_stop_is_pressed(desk):
