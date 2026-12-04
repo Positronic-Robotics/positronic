@@ -4,6 +4,27 @@ The round driver, `run` in [`rounds.py`](rounds.py), runs DAgger (dataset aggreg
 with its teleoperator, a series of tasks and a model. The docstring of [`rounds.py`](rounds.py) shows a call of `run`.
 This document states the contract of a rig: the `Rig` and the `Station`, the record of a round and the licenses.
 
+## Run the rounds in MuJoCo
+
+`mujoco_lift_cube` in [`cfg/dagger.py`](../cfg/dagger.py) runs the rounds on CPU: `LiftCubeRig`
+([`mujoco.py`](mujoco.py)) with the `lift_cube` task, its scripted expert ([`lift_cube.py`](lift_cube.py)) as the
+teleoperator, and LeRobot ACT as the model. Run it from the root of the repository, with the `lerobot_0_3_3` extra. Give
+the license of each source, and list the licenses in `training_licenses`:
+
+```bash
+uv run --locked --extra lerobot_0_3_3 python -m positronic.dagger mujoco_lift_cube --output_dir=~/dagger/1 \
+  --round_0.license=internal --rig.teleoperator.license=internal --model.license=internal \
+  --training_licenses='["internal"]'
+```
+
+- The world runs on virtual time. The sim and the expert run in the process of the world.
+- The expert reads the ground truth of the sim: the pose of the cube, and whether a finger touches it. The record keeps
+  it as the privileged signal `gt_state`. The policy does not observe it.
+- The expert takes over when the policy leaves its path or stops on it. It hands back after the grip holds the cube.
+  After a takeover from `Idle`, it does not hand back.
+- An episode ends with success when the cube is up, or at `--tasks.timeout_sec` of world time.
+- `python -m positronic.dagger run` takes the rig, the tasks and the model as arguments.
+
 ## A round
 
 Each round has four steps:
@@ -71,7 +92,7 @@ server goes under `server` of its source, such as `inference.policy.base.server`
 |---|---|---|
 | `base` in round 0 | `Idle.meta()`: `type` is `idle` | The `license` of `round_0` |
 | `base` after round 0 | The metadata of the model server | `license` of `ModelCommands`, which the serve command gets |
-| `manager` | The `meta()` of the teleoperator | The `license` in the `meta()` of the teleoperator |
+| `manager` | The `meta()` of the teleoperator. The expert of `mujoco_lift_cube` states `type` `mujoco_lift_cube_expert` | The `license` in the `meta()` of the teleoperator: `--rig.teleoperator.license` for the expert |
 
 `run` takes `training_licenses`, the licenses that allow training. The license rule ([`license.py`](license.py)) drops
 each record in which a source that drove, as `policy.control.source` names it, has a license that is not in that set, a
