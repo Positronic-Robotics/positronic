@@ -44,33 +44,12 @@ from positronic.policy.keys import LICENSE, TYPE
 from positronic.policy.remote import RemotePolicy
 from positronic.simulator.env_server.launcher import serve_subprocess
 
-# The default time between two steps of ``Idle``.
-PERIOD_NS = 20_000_000
 # The folders of a DAgger round. The converter and the trainer get them by these names.
 RECORDS = 'records'
 TRAINING_DATA = 'training_data'
 CONVERTED = 'converted'
 CHECKPOINT = 'checkpoint'
 ROUND_FOLDERS = (RECORDS, TRAINING_DATA, CONVERTED, CHECKPOINT)
-
-
-class Idle(Policy):
-    """A policy that sends no command, steps each ``period_ns`` and does not end. It states ``license`` in its
-    ``meta()``."""
-
-    WIRE_NAME = 'idle'
-
-    def __init__(self, license: str, period_ns: int = PERIOD_NS):
-        self._license = license
-        self._period_ns = period_ns
-
-    def meta(self) -> dict[str, Any]:
-        return {TYPE: self.WIRE_NAME, LICENSE: self._license}
-
-    def run(self, runtime: Runtime) -> PolicyRun:
-        yield
-        while True:
-            yield Step({}, runtime.time_ns + self._period_ns)
 
 
 @dataclass(frozen=True)
@@ -106,6 +85,19 @@ class Rig(ABC):
         """The parts of one Collect step, new for each call: a world connects each receiver to one emitter."""
 
 
+def round_folders(output: Path, index: int) -> dict[str, Path]:
+    """The folders of DAgger round ``index``, by the names that the commands of the model give them."""
+    return {name: output / f'round_{index}' / name for name in ROUND_FOLDERS}
+
+
+def _server_values(checkpoint: Path, host: str, port: int, license: str) -> dict[str, Any]:
+    return {CHECKPOINT: checkpoint, 'host': host, 'port': port, 'license': license}
+
+
+def _arguments(command: Sequence[str], values: Mapping[str, Any]) -> list[str]:
+    return [argument.format(**values) for argument in command]
+
+
 @dataclass(frozen=True)
 class ModelCommands:
     """The model that the DAgger rounds train: the labels that it learns, and the commands of its converter, its
@@ -139,25 +131,6 @@ class ModelCommands:
                 raise ValueError(f'The {name} command gets only {", ".join(values)}, but: {error!r}') from error
 
 
-def round_folders(output: Path, index: int) -> dict[str, Path]:
-    """The folders of DAgger round ``index``, by the names that the commands of the model give them."""
-    return {name: output / f'round_{index}' / name for name in ROUND_FOLDERS}
-
-
-def _server_values(checkpoint: Path, host: str, port: int, license: str) -> dict[str, Any]:
-    return {CHECKPOINT: checkpoint, 'host': host, 'port': port, 'license': license}
-
-
-def _arguments(command: Sequence[str], values: Mapping[str, Any]) -> list[str]:
-    return [argument.format(**values) for argument in command]
-
-
-def _run(command: Sequence[str], values: Mapping[str, Any]) -> None:
-    arguments = _arguments(command, values)
-    logging.info('Running %s', ' '.join(arguments))
-    subprocess.run(arguments, check=True)
-
-
 class Trainer(ABC):
     """The host of the convert and the train steps of each round."""
 
@@ -172,7 +145,9 @@ class LocalTrainer(Trainer):
 
     def train(self, index: int, commands: Sequence[Sequence[str]], folders: Mapping[str, Path]) -> None:
         for command in commands:
-            _run(command, folders)
+            arguments = _arguments(command, folders)
+            logging.info('Running %s', ' '.join(arguments))
+            subprocess.run(arguments, check=True)
 
 
 @contextmanager
@@ -188,6 +163,29 @@ def _served(model: ModelCommands, checkpoint: Path) -> Iterator[RemotePolicy]:
         policy = RemotePolicy(model.wire, HostPortAddress(host, port, SESSION_PATH, ''))
         policy.wait_for_server()
         yield policy
+
+
+# The default time between two steps of ``Idle``.
+PERIOD_NS = 20_000_000
+
+
+class Idle(Policy):
+    """A policy that sends no command, steps each ``period_ns`` and does not end. It states ``license`` in its
+    ``meta()``."""
+
+    WIRE_NAME = 'idle'
+
+    def __init__(self, license: str, period_ns: int = PERIOD_NS):
+        self._license = license
+        self._period_ns = period_ns
+
+    def meta(self) -> dict[str, Any]:
+        return {TYPE: self.WIRE_NAME, LICENSE: self._license}
+
+    def run(self, runtime: Runtime) -> PolicyRun:
+        yield
+        while True:
+            yield Step({}, runtime.time_ns + self._period_ns)
 
 
 def _policy(index: int, round_0: Idle, model: ModelCommands, output: Path) -> AbstractContextManager[Policy]:
