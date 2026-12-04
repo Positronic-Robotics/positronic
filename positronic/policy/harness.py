@@ -465,7 +465,8 @@ class Harness(pimm.ControlSystem):
 
     Recording samples observations and privileged inputs before policy calls and at ``recording_hz`` between
     them. Each pass resets the sampling deadline. Harness appends commands after emission and waits for writer
-    finalization before answering the rollout. A rollout without a writer records nothing.
+    finalization before answering the rollout. A rollout without a writer records nothing. A ``done`` payload that
+    names an item outside ``eval_keys.NAMESPACE`` fails the episode.
 
     Each ``perform_task`` call runs one ``Rollout`` until its deadline, a truthy ``done`` signal, an e-stop, or the
     return of the policy run. A ``done`` or a return after the deadline counts as a timeout. When a ``done`` and a
@@ -841,6 +842,10 @@ class Harness(pimm.ControlSystem):
 
         The env's ``done`` is its ground truth, so it ends the episode in place of a policy end of the same iteration.
         """
+        if done is not None and (
+            outside := sorted(name for name in done.data if not name.startswith(f'{eval_keys.NAMESPACE}.'))
+        ):
+            raise ValueError(f'The done payload names {outside}, which are not under {eval_keys.NAMESPACE!r}')
         if done is not None and done.data and (deadline_ns is None or done.time[timeline] <= deadline_ns):
             return {**done.data, eval_keys.TERMINATED: True}
         if ended is not None and (deadline_ns is None or ended.time_ns <= deadline_ns):

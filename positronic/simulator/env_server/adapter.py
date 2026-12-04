@@ -78,7 +78,8 @@ class EnvAdapter(ABC):
 
         ``done`` is truthy-valued: a non-empty payload ends the trial and is recorded into the episode's
         static data; ``None`` or an empty ``{}`` keeps it running. ``{}`` is reserved as the non-terminal
-        value ``reset`` republishes to clear the prior trial's terminal.
+        value ``reset`` republishes to clear the prior trial's terminal. Each name of the payload is under
+        ``eval_keys.NAMESPACE``.
         """
 
 
