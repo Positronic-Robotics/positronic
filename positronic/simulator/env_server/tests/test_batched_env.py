@@ -666,6 +666,14 @@ def test_a_step_before_the_first_reset_is_refused():
 class _GripAdapter(EnvAdapter):
     """Commands the grip its policy names and reports the grip its clone last received."""
 
+    @property
+    def arms(self) -> tuple[str | None, ...]:
+        return ()
+
+    @property
+    def grip_arms(self) -> tuple[str | None, ...]:
+        return ()
+
     def __init__(self, grip: float):
         self._grip = grip
 

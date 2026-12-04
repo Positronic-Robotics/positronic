@@ -13,6 +13,7 @@ import abc_sim  # pyright: ignore[reportMissingImports] -- installed only in ABC
 import aperture
 import arm_action
 import camera_fit
+import dls_ik
 import mapping
 import mujoco
 import mujoco_ik
@@ -26,9 +27,6 @@ logger = logging.getLogger(__name__)
 # `make_env` lays out one scene from an unseeded draw, which fails for about 1 draw in 150 on put_relative.
 # The seeded reset replaces that scene, so another build leaves the trial's scene as its seed names it.
 _BUILD_ATTEMPTS = 3
-# The YAM driver's acceptance of an IK solution.
-_IK_POSITION_TOLERANCE = 1e-3  # m
-_IK_ROTATION_TOLERANCE = 1e-2  # rad
 
 
 class _Arm:
@@ -190,13 +188,16 @@ class AbcEnv(EnvProtocol):
         for index, arm in enumerate(self._arms):
             command = action[protocol.arm_channel(protocol.ROBOT_COMMAND, arm.name)]
             measured = self._measured_q(arm)
-            joints = arm_action.arm_targets(
+            targets = arm_action.arm_targets(
                 command,
                 measured,
                 ik=functools.partial(self._ik, arm),
                 read_eef=functools.partial(self._measured_eef, arm),
-                arm=arm.name,
-            ).q
+            )
+            if targets.refusal is not None:
+                kind = command[protocol.COMMAND_TYPE]
+                logger.warning(f'{kind} command not applied, the {arm.name} arm holds: {targets.refusal}')
+            joints = targets.q
             grip = action[protocol.arm_channel(protocol.TARGET_GRIP, arm.name)]
             opening = aperture.flip_grip(grip) if np.isfinite(grip) else self._last_reported_apertures[index]
             per_arm.append(np.append(joints, opening))
@@ -225,40 +226,29 @@ class AbcEnv(EnvProtocol):
         return data.site_xpos[arm.site_id].copy(), data.site_xmat[arm.site_id].reshape(3, 3).copy()
 
     def _ik(self, arm: _Arm, target_pos: np.ndarray, target_rot: np.ndarray) -> np.ndarray | None:
-        """The arm's joints at the target, solved without moving the live scene; None where it does not
-        converge."""
-        rotation_error = np.empty(3)
-        quat = np.empty(4)
-
-        def pose_error(site_pos: np.ndarray, site_rot: np.ndarray) -> np.ndarray:
-            mujoco.mju_mat2Quat(quat, np.ascontiguousarray(target_rot @ site_rot.T).reshape(9))
-            mujoco.mju_quat2Vel(rotation_error, quat, 1.0)
-            return np.concatenate([target_pos - site_pos, rotation_error])
-
-        def converged(error: np.ndarray) -> bool:
-            return bool(
-                np.linalg.norm(error[:3]) < _IK_POSITION_TOLERANCE
-                and np.linalg.norm(error[3:]) < _IK_ROTATION_TOLERANCE
-            )
-
-        solution = mujoco_ik.damped_least_squares_ik(
+        """The arm's joints at the target, or a near solution (``dls_ik.solve``), solved without moving the live scene;
+        None where the solve misses."""
+        kinematics = mujoco_ik.kinematics(
             self._env.model,
             live_qpos=self._env.data.qpos,
             site_id=arm.site_id,
             qpos_ids=arm.qpos_ids,
             dof_ids=arm.dof_ids,
-            start_q=self._measured_q(arm),
+        )
+        solution = dls_ik.solve(
+            kinematics,
+            measured_q=self._measured_q(arm),
             lower=arm.lower,
             upper=arm.upper,
-            pose_error=pose_error,
-            converged=converged,
+            target_pos=target_pos,
+            target_rot=target_rot,
         )
-        if solution.converged:
+        if solution.fit is not dls_ik.Fit.MISS:
             return solution.q
         logger.debug(
-            f'IK for the {arm.name} arm did not converge in {mujoco_ik.IK_ITERATIONS} iterations: '
+            f'IK for the {arm.name} arm missed from either start: '
             f'{np.linalg.norm(solution.residual[:3]):.2e} m and {np.linalg.norm(solution.residual[3:]):.2e} rad '
-            f'short of {target_pos.tolist()}'
+            f'short of {target_pos.tolist()} from the measured joints'
         )
         return None
 
