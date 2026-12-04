@@ -29,33 +29,6 @@ TURN_RAD = 1.2  # joint 1 of each arm turns this far toward the other arm
 CLEAN_LINK = pair_harness.LinkFaults()
 
 
-@pytest.fixture(scope='module')
-def judge_model() -> MenagerieYamPair:
-    return MenagerieYamPair(pair_harness.MOUNTS)
-
-
-def _into_the_middle(
-    kind: harness.Kind = harness.Kind.JOINTS,
-    link: pair_harness.LinkFaults = CLEAN_LINK,
-    at_s: tuple[float, float] = (0.0, 0.0),
-    duration_s: float = 4.0,
-) -> pair_harness.PairCase:
-    """Each arm turns toward the other arm, into the space between them; the left arm starts at ``at_s[0]``, the right
-    arm at ``at_s[1]``."""
-    arms = []
-    for sign, start_s in zip((-1.0, 1.0), at_s, strict=True):
-        target = command.JointPosition(np.array([sign * TURN_RAD, 1.2, 1.0, 0.0, 0.0, 0.0]))
-        arms.append(harness.Case(0, (harness.Step(start_s, kind, target),), harness.Faults(), duration_s=duration_s))
-    return pair_harness.PairCase(0, tuple(arms), link, duration_s=duration_s)
-
-
-def _gaps(case: pair_harness.PairCase, judge_model: MenagerieYamPair, guarded: bool):
-    trace = pair_harness.run_pair(case, guarded)
-    if guarded:
-        assert not pair_harness.overlapping_claims(trace)
-    return trace, pair_harness.judge_pair(trace, judge_model)
-
-
 def test_the_link_loses_only_a_message_that_a_newer_message_replaces():
     """A pimm port keeps the newest message, so the last message of an arm comes, as a final claim does."""
     clock = MockClock()
@@ -87,6 +60,33 @@ def test_the_pair_report_names_how_each_blocking_move_ended():
         ValueError(),
     ]
     assert [pair_harness.MoveEnd.of(answer) for answer in answers] == list(pair_harness.MoveEnd)
+
+
+@pytest.fixture(scope='module')
+def judge_model() -> MenagerieYamPair:
+    return MenagerieYamPair(pair_harness.MOUNTS)
+
+
+def _into_the_middle(
+    kind: harness.Kind = harness.Kind.JOINTS,
+    link: pair_harness.LinkFaults = CLEAN_LINK,
+    at_s: tuple[float, float] = (0.0, 0.0),
+    duration_s: float = 4.0,
+) -> pair_harness.PairCase:
+    """Each arm turns toward the other arm, into the space between them; the left arm starts at ``at_s[0]``, the right
+    arm at ``at_s[1]``."""
+    arms = []
+    for sign, start_s in zip((-1.0, 1.0), at_s, strict=True):
+        target = command.JointPosition(np.array([sign * TURN_RAD, 1.2, 1.0, 0.0, 0.0, 0.0]))
+        arms.append(harness.Case(0, (harness.Step(start_s, kind, target),), harness.Faults(), duration_s=duration_s))
+    return pair_harness.PairCase(0, tuple(arms), link, duration_s=duration_s)
+
+
+def _gaps(case: pair_harness.PairCase, judge_model: MenagerieYamPair, guarded: bool):
+    trace = pair_harness.run_pair(case, guarded)
+    if guarded:
+        assert not pair_harness.overlapping_claims(trace)
+    return trace, pair_harness.judge_pair(trace, judge_model)
 
 
 def test_without_the_guard_two_arms_that_reach_into_the_middle_touch(judge_model):
