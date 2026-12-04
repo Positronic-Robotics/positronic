@@ -1,7 +1,8 @@
 """Launches the RoboLab env server as a subprocess and owns its lifetime.
 
-The server runs ``env.py`` in the interpreter of the pinned RoboLab checkout, through ``uv run --project``. The
-positronic-free ``env_server`` package is on its ``PYTHONPATH``; positronic is not importable there.
+The server runs ``serve.py`` in the interpreter of the pinned RoboLab checkout, through ``uv run --project``. The
+positronic-free ``env_server`` package and the directory of the robot module are on its ``PYTHONPATH``; positronic
+is not importable there.
 """
 
 import argparse
@@ -12,13 +13,22 @@ import sys
 from contextlib import AbstractContextManager
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+import configuronic as cfn
 
 from positronic.simulator.env_server.launcher import ensure_pinned_checkout, serve_subprocess, setup_lock, terminate
 from positronic.simulator.env_server.server import DEFAULT_JOIN_DEADLINE
 from positronic.simulator.robolab import keys
 from positronic.simulator.robolab.task_catalog import METADATA as TASK_LIB_METADATA
 
-_ENV_SCRIPT = Path(__file__).parent / 'env.py'
+if TYPE_CHECKING:
+    from positronic.simulator.robolab.adapter import RobolabRobot
+
+_ENV_SCRIPT = Path(__file__).parent / 'serve.py'
+# The directory of the robot modules that positronic holds, and the ``RobolabEnv`` subclass of each of its robots.
+ROBOT_DIR = Path(__file__).parent
+ROBOT_ENVS = {keys.DROID: 'droid_env:DroidEnv', keys.YAM: 'yam_env:YamEnv'}
 _ENV_SERVER_DIR = Path(__file__).parents[1] / 'env_server'
 
 _ROBOLAB_REPO = 'https://github.com/NVLabs/RoboLab.git'
@@ -46,12 +56,18 @@ def _require_uv_version() -> None:
 def _spawn(
     host: str,
     port: int,
-    robot: str,
+    env: str,
+    env_dir: Path,
     max_envs: int,
     join_deadline: float = DEFAULT_JOIN_DEADLINE,
     task_libs: tuple[Path, ...] = (),
 ) -> subprocess.Popen:
-    # A missing library fails here, before the Isaac boot, rather than in the server after it.
+    # A malformed robot or a missing library fails here, before the Isaac boot, rather than in the server after it.
+    module, _, cls = env.partition(':')
+    if not module or not cls:
+        raise ValueError(f'a robot env is named as module:Class, not {env!r}')
+    if not env_dir.is_dir():
+        raise FileNotFoundError(f'the directory {env_dir} of the robot env {env} does not exist')
     for lib in task_libs:
         if not (lib / TASK_LIB_METADATA).is_file():
             raise FileNotFoundError(f'{lib} is no task library: it has no {TASK_LIB_METADATA}')
@@ -90,7 +106,7 @@ def _spawn(
         '--port',
         str(port),
         '--robot',
-        robot,
+        env,
         '--max-envs',
         str(max_envs),
         '--join-deadline',
@@ -99,32 +115,52 @@ def _spawn(
         '--headless',
     ]
     # Isaac Sim prompts for its EULA on stdin at first launch; the server is headless, so accept it here.
-    return subprocess.Popen(
-        command, env={**os.environ, 'PYTHONPATH': str(_ENV_SERVER_DIR), 'OMNI_KIT_ACCEPT_EULA': 'Y'}
-    )
+    python_path = os.pathsep.join((str(_ENV_SERVER_DIR), str(env_dir)))
+    return subprocess.Popen(command, env={**os.environ, 'PYTHONPATH': python_path, 'OMNI_KIT_ACCEPT_EULA': 'Y'})
+
+
+def _env_and_dir(robot: 'str | RobolabRobot | cfn.Config') -> tuple[str, Path]:
+    """The ``module:Class`` of the robot's ``RobolabEnv`` subclass, and the directory of that module."""
+    if isinstance(robot, str):
+        if robot not in ROBOT_ENVS:
+            raise ValueError(f'a robot name is one of {keys.ROBOTS}, not {robot!r}')
+        return ROBOT_ENVS[robot], ROBOT_DIR
+    if isinstance(robot, cfn.Config):
+        robot = cast('RobolabRobot', robot.instantiate())
+    return robot.env, robot.env_dir
 
 
 def serve_robolab(
-    *, host: str = 'localhost', robot: str = keys.DROID, max_envs: int = 1, task_libs: tuple[Path, ...] = ()
+    *,
+    host: str = 'localhost',
+    # rules-allow: primitive-type — a platform passes the robot of an eval config's kwargs, and it converts here
+    robot: 'str | RobolabRobot | cfn.Config' = keys.DROID,
+    max_envs: int = 1,
+    task_libs: tuple[Path, ...] = (),
 ) -> AbstractContextManager[tuple[str, int]]:
     """The RoboLab env server as a ``serve`` context manager (the ``serve_subprocess`` contract).
 
-    ``robot`` names the robot that the server puts in the task scenes, one of ``keys.ROBOTS``. Each reset token names
-    the camera set that the server renders, one of ``keys.ROBOT_CAMERA_SETS[robot]``.
+    ``robot`` is the robot that the server puts in the task scenes: a name of ``keys.ROBOTS``, or a ``RobolabRobot``
+    or its config, whose ``env`` module in ``env_dir`` the server imports. Each reset token names the camera set that
+    the server renders, one of the robot's sets.
 
     ``max_envs`` is the most clones of the scene the one Isaac process steps together. Each batch of evals gets as
     many clones as the batch size its first reset carries.
 
     ``task_libs`` are task library directories on this host (see ``task_catalog``); their tasks run by name.
     """
-    return serve_subprocess(partial(_spawn, robot=robot, max_envs=max_envs, task_libs=task_libs), host)
+    env, env_dir = _env_and_dir(robot)
+    return serve_subprocess(partial(_spawn, env=env, env_dir=env_dir, max_envs=max_envs, task_libs=task_libs), host)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         description='Serve RoboLab to several evals, one scene clone each, batch after batch until it is stopped.'
     )
-    parser.add_argument('--robot', default=keys.DROID, choices=keys.ROBOTS)
+    robot = parser.add_mutually_exclusive_group()
+    robot.add_argument('--robot', default=keys.DROID, choices=keys.ROBOTS)
+    robot.add_argument('--robot-env', help='the RobolabEnv subclass of a robot from another package, as module:Class')
+    parser.add_argument('--robot-dir', type=Path, help='the directory of the --robot-env module')
     parser.add_argument('--max-envs', type=int, required=True, help='the most scene clones, one per eval of a batch')
     parser.add_argument(
         '--join-deadline',
@@ -138,7 +174,10 @@ def main() -> None:
         '--task-lib', type=Path, action='append', default=[], help='a task library directory; repeatable'
     )
     args = parser.parse_args()
-    proc = _spawn(args.host, args.port, args.robot, args.max_envs, args.join_deadline, tuple(args.task_lib))
+    if (args.robot_env is None) != (args.robot_dir is None):
+        parser.error('--robot-env and --robot-dir go together')
+    env, env_dir = _env_and_dir(args.robot) if args.robot_env is None else (args.robot_env, args.robot_dir)
+    proc = _spawn(args.host, args.port, env, env_dir, args.max_envs, args.join_deadline, tuple(args.task_lib))
     try:
         sys.exit(proc.wait())
     finally:
