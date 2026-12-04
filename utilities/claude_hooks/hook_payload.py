@@ -7,6 +7,8 @@ project venv; the harness runs a hook by path, which puts this directory on `sys
 
 from __future__ import annotations
 
+from pathlib import Path
+
 TOOL_NAME = 'tool_name'
 TOOL_INPUT = 'tool_input'
 SESSION_ID = 'session_id'
@@ -39,6 +41,11 @@ def tool_input(payload: dict) -> dict:
 def command(payload: dict) -> str:
     """The shell command a Bash tool call runs, or '' when the payload carries none."""
     return str((payload.get(TOOL_INPUT) or {}).get(COMMAND) or '')
+
+
+def cwd(payload: dict) -> Path:
+    """The directory a tool call runs in, or the hook's own when the payload names none."""
+    return Path(payload.get(CWD) or Path.cwd())
 
 
 def target_path(payload: dict) -> str:
