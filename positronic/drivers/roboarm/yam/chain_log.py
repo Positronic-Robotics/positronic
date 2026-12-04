@@ -144,27 +144,6 @@ class _Reporter:
     """One thread that runs the log calls of every chain, so that no control loop formats or writes a line. The calls
     run in the order of their monotonic times."""
 
-    def __init__(self) -> None:
-        self._calls: queue.SimpleQueue[tuple[float, Callable[[], None]]] = queue.SimpleQueue()
-        self._lock = threading.Lock()
-        self._latest = -math.inf  # the latest time of a call submitted so far
-        threading.Thread(target=self._run, name='yam-chain-log', daemon=True).start()
-
-    def submit(self, call: Callable[[], None], at: float | None = None) -> None:
-        """Run ``call`` at the monotonic time ``at``, or now."""
-        at = time.monotonic() if at is None else at
-        with self._lock:  # a drain must see the time of each call before it; one max and one put that never blocks
-            self._latest = max(self._latest, at)
-            self._calls.put((at, call))
-
-    def drain(self, timeout: float) -> bool:
-        """Wait until each call submitted before this one has run, for at most ``timeout`` seconds. The thread is a
-        daemon, so a process that exits first loses the calls that are not due yet."""
-        drained = threading.Event()
-        with self._lock:  # no call may come between the read of the latest time and the put; one put that never blocks
-            self._calls.put((self._latest, drained.set))  # the submit order puts it after the calls of the same time
-        return drained.wait(timeout)
-
     def _run(self) -> None:
         due: list[tuple[float, int, Callable[[], None]]] = []  # a heap; the count keeps the submit order of one time
         order = itertools.count()
@@ -187,6 +166,27 @@ class _Reporter:
                     call()
                 except Exception:
                     logger.exception('A line of the YAM CAN chain log failed')
+
+    def __init__(self) -> None:
+        self._calls: queue.SimpleQueue[tuple[float, Callable[[], None]]] = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._latest = -math.inf  # the latest time of a call submitted so far
+        threading.Thread(target=self._run, name='yam-chain-log', daemon=True).start()
+
+    def submit(self, call: Callable[[], None], at: float | None = None) -> None:
+        """Run ``call`` at the monotonic time ``at``, or now."""
+        at = time.monotonic() if at is None else at
+        with self._lock:  # a drain must see the time of each call before it; one max and one put that never blocks
+            self._latest = max(self._latest, at)
+            self._calls.put((at, call))
+
+    def drain(self, timeout: float) -> bool:
+        """Wait until each call submitted before this one has run, for at most ``timeout`` seconds. The thread is a
+        daemon, so a process that exits first loses the calls that are not due yet."""
+        drained = threading.Event()
+        with self._lock:  # no call may come between the read of the latest time and the put; one put that never blocks
+            self._calls.put((self._latest, drained.set))  # the submit order puts it after the calls of the same time
+        return drained.wait(timeout)
 
 
 @functools.cache
@@ -306,17 +306,6 @@ class _ErrorFrames:
         self._held: queue.SimpleQueue[int] = queue.SimpleQueue()  # the error classes of the frames with no line
         self.count = 0  # the frames taken
 
-    def take(self, frame: _Frame, now: float) -> None:
-        self.count += 1
-        if now < self._quiet_until:
-            self._held.put(frame.arbitration_id)
-            return
-        self._quiet_until = now + _ERROR_FRAME_PERIOD_S
-        self._reporter.submit(
-            functools.partial(_log_error_frame, self._channel, frame.arbitration_id, bytes(frame.data)), at=now
-        )
-        self._reporter.submit(self._log_held, at=self._quiet_until)
-
     def _log_held(self) -> None:
         held, classes = 0, 0
         while not self._held.empty():
@@ -327,6 +316,17 @@ class _ErrorFrames:
                 f'CAN error frames on {self._channel}: {held} more since the line before: '
                 f'{_flag_text(CanErrorClass(classes))}'
             )
+
+    def take(self, frame: _Frame, now: float) -> None:
+        self.count += 1
+        if now < self._quiet_until:
+            self._held.put(frame.arbitration_id)
+            return
+        self._quiet_until = now + _ERROR_FRAME_PERIOD_S
+        self._reporter.submit(
+            functools.partial(_log_error_frame, self._channel, frame.arbitration_id, bytes(frame.data)), at=now
+        )
+        self._reporter.submit(self._log_held, at=self._quiet_until)
 
 
 def log_error_frames(interface: object, channel: str) -> None:
@@ -470,6 +470,31 @@ class _Snapshots:
         self._set_commands = loop._set_commands
         self._receive_message = loop.motor_interface._receive_message
 
+    def _fail(self) -> None:
+        self._failed = True
+        logger.exception(f'The log of CAN chain {self._loop.channel} failed, and it records nothing more')
+
+    def _take_snapshot(self, event: str) -> None:
+        """Copy what the snapshot of ``event`` logs, and leave the format and the lines to the reporter."""
+        # rules-allow: swallowed-error — the chain fault that is raised must stay the error that i2rt sees
+        try:
+            at = time.monotonic()
+            tx_packets = _tx_packets(self._tx_path)
+            first = max(self._logged_ticks, self._ticks - _RING_TICKS)
+            dense = max(first, self._ticks - _DENSE_TICKS)
+            ticks = [
+                (self._times[tick % _RING_TICKS] - at, self._rows[tick % _RING_TICKS][:])
+                for tick in (*range(first, dense, _SPARSE_EVERY), *range(dense, self._ticks))
+            ]
+            ages = [at - answered_at for answered_at in self._answered_at]
+            error_frames = self._error_frames.count
+            snapshot = _Snapshot(event, at, tx_packets, error_frames, ticks, ages, list(self._statuses))
+            self._logged_ticks = self._ticks
+            self._reporter.submit(functools.partial(_log_snapshot, self._loop, snapshot), at=at)
+            self._reporter.submit(functools.partial(_log_tx_packets_after, self._loop, snapshot), at=at + _TX_RECHECK_S)
+        except Exception:
+            self._fail()
+
     def send(self, commands: list[_Command]) -> list[_Reply]:
         try:
             replies = self._set_commands(commands)
@@ -522,31 +547,6 @@ class _Snapshots:
         except Exception:
             self._fail()
         return frame
-
-    def _fail(self) -> None:
-        self._failed = True
-        logger.exception(f'The log of CAN chain {self._loop.channel} failed, and it records nothing more')
-
-    def _take_snapshot(self, event: str) -> None:
-        """Copy what the snapshot of ``event`` logs, and leave the format and the lines to the reporter."""
-        # rules-allow: swallowed-error — the chain fault that is raised must stay the error that i2rt sees
-        try:
-            at = time.monotonic()
-            tx_packets = _tx_packets(self._tx_path)
-            first = max(self._logged_ticks, self._ticks - _RING_TICKS)
-            dense = max(first, self._ticks - _DENSE_TICKS)
-            ticks = [
-                (self._times[tick % _RING_TICKS] - at, self._rows[tick % _RING_TICKS][:])
-                for tick in (*range(first, dense, _SPARSE_EVERY), *range(dense, self._ticks))
-            ]
-            ages = [at - answered_at for answered_at in self._answered_at]
-            error_frames = self._error_frames.count
-            snapshot = _Snapshot(event, at, tx_packets, error_frames, ticks, ages, list(self._statuses))
-            self._logged_ticks = self._ticks
-            self._reporter.submit(functools.partial(_log_snapshot, self._loop, snapshot), at=at)
-            self._reporter.submit(functools.partial(_log_tx_packets_after, self._loop, snapshot), at=at + _TX_RECHECK_S)
-        except Exception:
-            self._fail()
 
 
 def record_faults(loop: object) -> None:
