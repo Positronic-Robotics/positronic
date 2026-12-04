@@ -1965,7 +1965,7 @@ def test_a_control_loop_that_stops_while_its_motors_answer_holds_the_arm_as_lost
         assert 'The YAM arm is lost: the control loop of the chain stopped' in str(fault)
 
 
-_RESUMES = 'a ready call opens the arm once each motor reads below 60 C'
+_RESUMES = 'a ready call reads the motors again after 60 s, and opens the arm once each motor reads below 60 C'
 _REACH = np.array([0.3, 1.0, 1.2, 0.0, 0.2, 0.0])
 
 
@@ -2064,19 +2064,66 @@ def test_an_arm_does_not_open_while_a_motor_reads_the_resume_level_and_opens_onc
     rig.driver._connect = lambda channel, sim, compensation: still_hot
     ready = _readier(world, rig)
     refused = ready(None)
-    rig.tick(10)
+    _until_answered(rig, refused, within_s=70.0)
     with pytest.raises(DeviceFault, match='the joint1 motor reads MOS 75 C, at or above the resume level 60 C'):
         refused.result()
+    rig.tick(10)
     assert still_hot.closed
 
     cooled = FakeYam()
     cooled.temp_rotor[:] = cooled.temp_mos[:] = 59.0
     rig.driver._connect = lambda channel, sim, compensation: cooled
     opened = ready(None)
-    rig.tick(0.1)
+    _until_answered(rig, opened, within_s=70.0)
     rig.ready()
     assert opened.result() is None
     np.testing.assert_allclose(cooled._pos[:6], RAISED, atol=0.005)
+
+
+def _refuse_hot(rig: Rig) -> list[float]:
+    """Refuse the open of a chain with a hot motor and run past its park. Return the times at which the driver opens
+    the next chain, a cool one, from then on."""
+    rig.vendor.temp_rotor[2] = 60.0
+    rig.tick(10)
+    assert rig.vendor.closed
+    opens: list[float] = []
+    cooled = FakeYam()
+    cooled.temp_rotor[:] = cooled.temp_mos[:] = 50.0
+
+    def connect(channel, sim, compensation):
+        opens.append(rig.clock.now())
+        return cooled
+
+    rig.driver._connect = connect
+    return opens
+
+
+@pytest.mark.parametrize('call', ['ready', 'recover'])
+def test_a_call_after_an_overheat_waits_with_the_chain_closed_and_then_reads_the_motors(world, rig, caplog, call):
+    caplog.set_level(logging.INFO, logger=yam.__name__)
+    opens = _refuse_hot(rig)
+    answer = (_readier(world, rig) if call == 'ready' else _recoverer(world, rig))(None)
+    rig.tick(49)
+
+    assert not answer.done()
+    assert opens == []
+    assert caplog.text.count('waits') == 1
+    _until_answered(rig, answer, within_s=20.0)
+    assert opens and opens[0] >= 60.0
+    assert answer.result() is (None if call == 'ready' else RecoveryOutcome.CLEARED)
+    assert not [record for record in caplog.records if record.exc_info], 'an overheat logged a traceback'
+
+
+def test_a_call_that_waits_for_hot_motors_to_cool_gets_the_heat_fault_when_the_world_stops(world, rig):
+    opens = _refuse_hot(rig)
+    answer = _readier(world, rig)(None)
+    rig.tick(5)
+    rig.finish()
+
+    with pytest.raises(DeviceFault, match='at or above the resume level 60 C') as fault:
+        answer.result()
+    assert fault.value.kind is FaultKind.OVERHEAT
+    assert opens == []
 
 
 @pytest.mark.parametrize('call', ['ready', 'recover'])
@@ -2114,6 +2161,12 @@ def test_a_ready_call_on_an_open_arm_whose_motors_read_below_the_resume_level_is
 def test_heat_limits_out_of_order_are_refused(limits):
     with pytest.raises(ValueError, match='needs finite levels, with resume_c at or below each stop level'):
         yam_heat.HeatLimits(**limits)
+
+
+@pytest.mark.parametrize('recheck_s', [-1.0, float('inf'), float('nan')])
+def test_a_heat_recheck_wait_that_is_negative_or_not_finite_is_refused(recheck_s):
+    with pytest.raises(ValueError, match='needs a finite recheck_s of zero or more'):
+        yam_heat.HeatLimits(recheck_s=recheck_s)
 
 
 def test_a_ready_call_whose_chain_does_not_open_answers_its_error_and_the_next_one_opens_it(world, rig):

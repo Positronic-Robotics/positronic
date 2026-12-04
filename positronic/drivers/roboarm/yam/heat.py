@@ -17,16 +17,22 @@ class HeatLimits:
     leaves enable mode, so its torque goes to zero and the arm falls: a YAM arm has no brakes. The MOS cutoff is 120 C.
     The rotor cutoff is the ``OT_Value`` register of the motor, and the vendor advises 100 C at most. Each stop level is
     below its cutoff, so that the arm parks before a motor cuts out.
+
+    After the arm stops hot, the driver keeps each ready call for ``recheck_s`` with the chain closed, so that the
+    motors stay off while they cool. Then it opens the chain and reads them again.
     """
 
     rotor_stop_c: float = 90.0
     mos_stop_c: float = 110.0
     resume_c: float = 60.0  # the arm opens only while each motor reads below this
+    recheck_s: float = 60.0
 
     def __post_init__(self) -> None:
         levels = (self.resume_c, self.rotor_stop_c, self.mos_stop_c)
         if not all(math.isfinite(level) for level in levels) or self.resume_c > min(levels[1:]):
             raise ValueError(f'{self} needs finite levels, with resume_c at or below each stop level')
+        if not math.isfinite(self.recheck_s) or self.recheck_s < 0:
+            raise ValueError(f'{self} needs a finite recheck_s of zero or more')
 
     def _first_at(self, mos: np.ndarray, rotor: np.ndarray, mos_c: float, rotor_c: float, level: str) -> str | None:
         for motor, mos_reading, rotor_reading in zip(_MOTORS, mos, rotor, strict=True):
@@ -34,7 +40,8 @@ class HeatLimits:
                 if reading >= limit_c:
                     return (
                         f'the {motor} motor reads {sensor} {reading:.0f} C, at or above {level} {limit_c:g} C; a ready '
-                        f'call opens the arm once each motor reads below {self.resume_c:g} C'
+                        f'call reads the motors again after {self.recheck_s:g} s, and opens the arm once each motor '
+                        f'reads below {self.resume_c:g} C'
                     )
         return None
 

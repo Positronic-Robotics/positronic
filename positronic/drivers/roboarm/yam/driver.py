@@ -1173,7 +1173,9 @@ class Robot(pimm.ControlSystem):
             error = yield from self._drive_chain(kinematics, state, meta, asked, should_stop, clock)
             if error is None:
                 return
-            asked = yield from self._hold(error, should_stop, clock)
+            hot = error.kind is FaultKind.OVERHEAT
+            cool_until = clock.now() + self._heat_limits.recheck_s if hot else None
+            asked = yield from self._hold(error, should_stop, clock, cool_until=cool_until)
 
     def _arm_to_arm(self, clock: pimm.Clock) -> ArmToArmGuard | None:
         """The arm-to-arm guard of a run of the chain; each run counts from a later time."""
@@ -1243,7 +1245,8 @@ class Robot(pimm.ControlSystem):
                 serving = _Serving(joints, grip, missed, idle_since=clock.now())
                 yield from self._serve(arm, serving, should_stop, clock)
             except ChainFault as exc:
-                logger.exception('The chain failed during the run; parking the arm before it lets go')
+                if not isinstance(exc, MotorsHot):  # its reason names the hot motor and its reading
+                    logger.exception('The chain failed during the run; parking the arm before it lets go')
                 lost = self._report_lost(exc)
                 for call in asked:
                     call.set_exception(lost)
@@ -1298,25 +1301,35 @@ class Robot(pimm.ControlSystem):
         return [self._Recovery(call) for call in self.recover.incoming()]
 
     def _hold(
-        self, error: DeviceFault, should_stop: pimm.SignalReceiver, clock: pimm.Clock
+        self, error: DeviceFault, should_stop: pimm.SignalReceiver, clock: pimm.Clock, *, cool_until: float | None
     ) -> Generator[pimm.Command, None, list[pimm.calls.Call[None, None]]]:
         """Answer every move with ``error``, which is on the state and the grip already, until a ready or a recover
-        call.
+        call. Keep such a call until ``cool_until``, with the chain closed, so that hot motors stay off while they cool.
 
-        Return those calls, or none when the world stops first.
+        Return those calls. Where the world stops first, answer them with ``error`` and return none.
         """
         limiter = pimm.RateLimiter(clock, hz=_CONTROL_HZ)
         refused = (
             Moves[command.CommandType](self.sync_move, self.commands),
             Moves[float](self.sync_grip, self.target_grip),
         )
+        asked: list[pimm.calls.Call[None, None]] = []
         while not should_stop.value:
             for moves in refused:
                 while isinstance(move := moves.next_request(), pimm.calls.Call):
                     move.set_exception(error)
-            if asked := [*self.ready.incoming(), *self._recoveries()]:
+            if taken := [*self.ready.incoming(), *self._recoveries()]:
+                asked += taken
+                if cool_until is not None and clock.now() < cool_until:
+                    logger.warning(
+                        f'A ready call waits {cool_until - clock.now():.0f} s with the motors off, then the driver '
+                        'reads their temperatures'
+                    )
+            if asked and (cool_until is None or clock.now() >= cool_until):
                 return asked
             yield limiter.wait()
+        for call in asked:
+            call.set_exception(error)
         return []
 
     def _serve(
