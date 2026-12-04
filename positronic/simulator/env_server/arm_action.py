@@ -3,7 +3,6 @@
 This module must work in an isolated interpreter without Positronic installed.
 """
 
-import logging
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
@@ -13,8 +12,6 @@ if __package__:
     from positronic.simulator.env_server import protocol
 else:
     import protocol
-
-logger = logging.getLogger(__name__)
 
 
 def unpack_wire_pose(vector: Any) -> tuple[np.ndarray, np.ndarray]:
@@ -55,6 +52,13 @@ def _joint_values(values: Any, joints: int) -> np.ndarray:
     return q
 
 
+def _wire_pose(vector: Any) -> tuple[np.ndarray, np.ndarray]:
+    pos, rot = unpack_wire_pose(vector)
+    if not (np.isfinite(pos).all() and np.isfinite(rot).all()):
+        raise _Refused('a value is not finite')
+    return pos, rot
+
+
 def _solved(q: Any, joints: int) -> np.ndarray:
     if q is None:
         raise _Refused('no IK solution')
@@ -67,14 +71,13 @@ def arm_targets(
     *,
     ik: Callable[[np.ndarray, np.ndarray], Any],
     read_eef: Callable[[], tuple[Any, Any]],
-    arm: str | None = None,
 ) -> ArmTargets:
     """The absolute joint targets of one arm's wire command, or the measured joints for a command that the env refuses.
 
-    The env refuses a target or a joint delta of the wrong width, a value that is not finite, and a pose that ``ik``
-    cannot solve, with one warning that names ``arm``. A command type that is not canonical and a pose that is not 12
-    values raise ``ValueError``. ``ik`` and ``read_eef`` use poses in the frame the env measures; only a Cartesian delta
-    calls ``read_eef``.
+    The env refuses a target or a joint delta of the wrong width, a value that is not finite, also in a pose, and a pose
+    that ``ik`` cannot solve. A command type that is not canonical and a pose that is not 12 values raise
+    ``ValueError``. ``ik`` and ``read_eef`` use poses in the frame the env measures; only a Cartesian delta calls
+    ``read_eef``.
     """
     measured = np.asarray(measured_q, dtype=np.float32).reshape(-1)
     kind = command[protocol.COMMAND_TYPE]
@@ -87,9 +90,9 @@ def arm_targets(
             case protocol.HOLD:
                 q = measured
             case protocol.CARTESIAN:
-                q = _solved(ik(*unpack_wire_pose(command[protocol.COMMAND_POSE])), measured.size)
+                q = _solved(ik(*_wire_pose(command[protocol.COMMAND_POSE])), measured.size)
             case protocol.CARTESIAN_DELTA:
-                delta_pos, delta_rot = unpack_wire_pose(command[protocol.COMMAND_DELTA])
+                delta_pos, delta_rot = _wire_pose(command[protocol.COMMAND_DELTA])
                 q = _solved(ik(*compose_reference_delta(*read_eef(), delta_pos, delta_rot)), measured.size)
             case other:
                 raise ValueError(
@@ -97,6 +100,5 @@ def arm_targets(
                     f'{list(protocol.CANONICAL_COMMAND_TYPES)}'
                 )
     except _Refused as refusal:
-        logger.warning('%s command not applied, the %s holds: %s', kind, f'{arm} arm' if arm else 'arm', refusal)
         return ArmTargets(measured, str(refusal))
     return ArmTargets(q, None)

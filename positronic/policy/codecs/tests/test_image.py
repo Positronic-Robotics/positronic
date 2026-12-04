@@ -25,6 +25,7 @@ from positronic.policy.codecs import (
     ResizeMode,
     TransformImages,
 )
+from positronic.policy.codecs.image import image_observation as image_inference
 from positronic.policy.keys import RTC
 from positronic.policy.processors import EndOnField
 from positronic.policy.sequential import Sequential
@@ -70,6 +71,14 @@ def test_image_observations_preserve_pixels_training_timelines_and_metadata(shap
         LEROBOT_FEATURES: {'video': {'shape': (6, 6, 3), 'names': ['height', 'width', 'channel'], 'dtype': 'video'}}
     }
     assert codec.decode({'action': 1}) == {}
+
+
+def test_an_image_observation_resizes_with_pillow_bilinear_by_default():
+    frame = np.random.default_rng(0).integers(0, 256, (60, 96, 3), dtype=np.uint8)
+    codec = image_inference({'video': ('camera', (64, 48))})
+    expected = np.zeros((48, 64, 3), dtype=np.uint8)
+    expected[4:44] = np.asarray(PilImage.fromarray(frame).resize((64, 40), PilImage.Resampling.BILINEAR))
+    np.testing.assert_array_equal(codec.encode({'camera': frame})['video'], expected, strict=True)
 
 
 @pytest.mark.parametrize('as_list', [False, True])
