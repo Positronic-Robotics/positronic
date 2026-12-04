@@ -19,6 +19,7 @@ from positronic.dataset.serializers import expand_suffixed
 from positronic.simulator.env_server import protocol, wire_values
 from positronic.simulator.robot_spec import load
 from positronic.simulator.robot_spec import tests as robot_spec_tests
+from positronic.simulator.robot_spec.spec import Intrinsics
 
 FAKE = Path(robot_spec_tests.__file__).with_name('fake.robot.yaml')  # two arms
 # One arm that takes poses, with no grip command.
@@ -148,26 +149,34 @@ def test_each_camera_can_send_its_depth_each_step_and_only_a_moving_camera_its_p
     spec = load(ONE_ARM_WITH_CAMERAS)
 
     assert wire_values.camera_extras(spec, ENGINE, None, STAND) == [
-        'image.exterior.depth',
-        'image.wrist.depth',
-        'image.wrist.pose',
+        keys.EXTERIOR_IMAGE + protocol.DEPTH_SUFFIX,
+        keys.WRIST_IMAGE + protocol.DEPTH_SUFFIX,
+        keys.WRIST_IMAGE + protocol.POSE_SUFFIX,
     ]
-    assert wire_values.camera_extras(spec, ENGINE, 'top', STAND) == ['image.exterior.depth']
+    assert wire_values.camera_extras(spec, ENGINE, 'top', STAND) == [keys.EXTERIOR_IMAGE + protocol.DEPTH_SUFFIX]
 
 
 def test_an_extra_that_the_cameras_do_not_send_each_step_names_the_set_and_the_extras_that_they_send():
     spec = load(ONE_ARM_WITH_CAMERAS)
 
-    wire_values.check_extras(spec, ENGINE, None, STAND, ['image.exterior.depth', 'image.wrist.pose'])
+    wire_values.check_extras(
+        spec,
+        ENGINE,
+        None,
+        STAND,
+        [keys.EXTERIOR_IMAGE + protocol.DEPTH_SUFFIX, keys.WRIST_IMAGE + protocol.POSE_SUFFIX],
+    )
     with pytest.raises(
         ValueError, match=r"the camera set 'top' of fake.one_arm_with_cameras sends no \['image.wrist.dep"
     ):
-        wire_values.check_extras(spec, ENGINE, 'top', STAND, ['image.wrist.depth'])
+        wire_values.check_extras(spec, ENGINE, 'top', STAND, [keys.WRIST_IMAGE + protocol.DEPTH_SUFFIX])
     with pytest.raises(ValueError, match=r"every camera of fake.one_arm_with_cameras sends no \['image.top.pose'\]"):
         wire_values.check_extras(spec, ENGINE, None, STAND, ['image.top.pose'])
 
 
-@pytest.mark.parametrize('extra', ['image.exterior.intrinsics', 'image.exterior.pose'])
+@pytest.mark.parametrize(
+    'extra', [keys.EXTERIOR_IMAGE + protocol.INTRINSICS_SUFFIX, keys.EXTERIOR_IMAGE + protocol.POSE_SUFFIX]
+)
 def test_the_intrinsics_and_the_pose_of_a_fixed_camera_are_no_extras_of_a_step(extra):
     with pytest.raises(ValueError, match=r'each step, and robot_meta holds the intrinsics of each camera and the pose'):
         wire_values.check_extras(load(ONE_ARM_WITH_CAMERAS), ENGINE, None, STAND, [extra])
@@ -210,9 +219,16 @@ def test_robot_meta_gives_the_intrinsics_of_each_camera_of_the_camera_set_as_the
     every = wire_values.robot_meta(spec, None)
     top = wire_values.robot_meta(spec, 'top')
 
-    assert set(every) == {protocol.MOUNTS, 'image.exterior.intrinsics', 'image.wrist.intrinsics'}
-    assert every['image.wrist.intrinsics'] == {'fx': 20.0, 'fy': 20.0, 'cx': 15.5, 'cy': 11.5}
-    assert set(top) == {protocol.MOUNTS, 'image.exterior.intrinsics'}
+    assert set(every) == {
+        protocol.MOUNTS,
+        keys.EXTERIOR_IMAGE + protocol.INTRINSICS_SUFFIX,
+        keys.WRIST_IMAGE + protocol.INTRINSICS_SUFFIX,
+    }
+    assert (
+        every[keys.WRIST_IMAGE + protocol.INTRINSICS_SUFFIX]
+        == Intrinsics(fx=20.0, fy=20.0, cx=15.5, cy=11.5).model_dump()
+    )
+    assert set(top) == {protocol.MOUNTS, keys.EXTERIOR_IMAGE + protocol.INTRINSICS_SUFFIX}
 
 
 _POSE = protocol.object_key('banana', protocol.GT_STATE_POSE)

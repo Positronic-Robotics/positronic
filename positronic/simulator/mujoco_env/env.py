@@ -103,8 +103,14 @@ class _Arm:
 
 @dataclass(frozen=True)
 class _Camera:
+    id: int  # the id of the camera in the model
     name: str  # the name of the camera in the model
     renderer: mujoco.Renderer
+
+    def pose(self, data: mujoco.MjData) -> np.ndarray:
+        quat = np.empty(4)
+        mujoco.mju_mat2Quat(quat, data.cam_xmat[self.id])
+        return wire_values.camera_pose(quat, data.cam_xpos[self.id])
 
 
 class _Scene:

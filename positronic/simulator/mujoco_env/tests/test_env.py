@@ -583,7 +583,11 @@ def test_a_camera_renders_and_sends_only_the_extras_that_the_reset_token_names(m
 
 @pytest.mark.parametrize(
     'extra',
-    ['image.exterior.intrinsics', 'image.exterior.pose', 'image.wrist_right.depth'],
+    [
+        keys.EXTERIOR_IMAGE + protocol.INTRINSICS_SUFFIX,
+        keys.EXTERIOR_IMAGE + protocol.POSE_SUFFIX,
+        keys.WRIST_RIGHT_IMAGE + protocol.DEPTH_SUFFIX,
+    ],
     ids=['intrinsics', 'pose of a fixed camera', 'no such camera'],
 )
 def test_a_reset_token_that_names_a_key_that_no_camera_sends_each_step_is_refused(extra):
@@ -652,21 +656,32 @@ def test_the_adapter_gives_the_image_of_each_camera_of_its_spec():
 
 
 def test_the_adapter_names_the_extras_of_the_run_in_each_reset_token():
-    extras = ('image.exterior.depth', 'image.wrist_left.pose')
+    extras = (keys.EXTERIOR_IMAGE + protocol.DEPTH_SUFFIX, keys.WRIST_LEFT_IMAGE + protocol.POSE_SUFFIX)
     adapter = MujocoAdapter(load(FAKE), camera_extras=extras)
 
     assert adapter.camera_extras == extras
     assert adapter.reset_token({eval_keys.TASK: 'lift_cube', eval_keys.SEED: 4}) == token('lift_cube', 4, extras)
 
 
-@pytest.mark.parametrize('extra', ['image.wrist_left.intrinsics', 'image.exterior.pose', 'image.wrist_right.depth'])
+@pytest.mark.parametrize(
+    'extra',
+    [
+        keys.WRIST_LEFT_IMAGE + protocol.INTRINSICS_SUFFIX,
+        keys.EXTERIOR_IMAGE + protocol.POSE_SUFFIX,
+        keys.WRIST_RIGHT_IMAGE + protocol.DEPTH_SUFFIX,
+    ],
+)
 def test_the_adapter_refuses_an_extra_that_no_camera_of_its_spec_sends_each_step(extra):
     with pytest.raises(ValueError, match=rf"every camera of fake.two_arm sends no \['{re.escape(extra)}'\] each step"):
-        MujocoAdapter(load(FAKE), camera_extras=('image.exterior.depth', extra))
+        MujocoAdapter(load(FAKE), camera_extras=(keys.EXTERIOR_IMAGE + protocol.DEPTH_SUFFIX, extra))
 
 
 def test_the_adapter_gives_the_depth_and_the_pose_that_the_run_asks_for():
-    extras = ('image.exterior.depth', 'image.wrist_left.depth', 'image.wrist_left.pose')
+    extras = (
+        keys.EXTERIOR_IMAGE + protocol.DEPTH_SUFFIX,
+        keys.WRIST_LEFT_IMAGE + protocol.DEPTH_SUFFIX,
+        keys.WRIST_LEFT_IMAGE + protocol.POSE_SUFFIX,
+    )
     adapter = MujocoAdapter(load(FAKE), camera_extras=extras)
     raw = reset(fake_env(), token(extras=extras))[protocol.FRAME_OBS]
 
