@@ -21,6 +21,7 @@ PYMODBUS = 'pymodbus'
 PYZED = 'pyzed'
 LINUXPY = 'linuxpy'
 DEARPYGUI = 'dearpygui'
+TROSSEN = 'trossen_arm'
 
 
 def _module(name: str, **names) -> types.ModuleType:
@@ -171,6 +172,28 @@ def _dearpygui() -> list[types.ModuleType]:
     return [_module(DEARPYGUI, dearpygui=dpg), dpg]
 
 
+def _trossen() -> list[types.ModuleType]:
+    """The names ``trossen_arm`` gives the Trossen driver, which reaches them as ``trossen_arm.*``."""
+
+    class Mode(Enum):
+        idle = 'idle'
+        position = 'position'
+
+    class Model(Enum):
+        wxai_v0 = 'wxai_v0'
+
+    return [
+        _module(
+            TROSSEN,
+            Mode=Mode,
+            Model=Model,
+            StandardEndEffector=types.SimpleNamespace(wxai_v0_follower=object()),
+            TrossenArmDriver=object,
+            RuntimeError=type('RuntimeError', (RuntimeError,), {}),
+        )
+    ]
+
+
 _STUBS: dict[str, Callable[[], list[types.ModuleType]]] = {
     FRANKA: _franka,
     I2RT: _i2rt,
@@ -179,6 +202,7 @@ _STUBS: dict[str, Callable[[], list[types.ModuleType]]] = {
     PYZED: _pyzed,
     LINUXPY: _linuxpy,
     DEARPYGUI: _dearpygui,
+    TROSSEN: _trossen,
 }
 # Each driver reaches into these only inside the functions that use them, so an empty module carries the import
 _EMPTY = ('scservo_sdk', 'placo', 'pyaudio', 'depthai')

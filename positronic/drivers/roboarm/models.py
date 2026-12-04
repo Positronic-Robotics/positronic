@@ -302,6 +302,39 @@ def bundled_yam_model() -> dict:
     }
 
 
+TROSSEN_JOINT_NAMES = ('joint_0', 'joint_1', 'joint_2', 'joint_3', 'joint_4', 'joint_5')
+TROSSEN_WRIST_LINK = 'link_6'
+# The vendored Trossen WidowX AI MJCF, relative to the package: the model the driver solves FK and IK on, at
+# ``GRIPPER_SITE``.
+TROSSEN_MJCF_PATH = 'assets/mujoco/trossen_wxai/wxai_follower.xml'
+
+
+@lru_cache(maxsize=1)
+def bundled_trossen_model() -> dict:
+    """Trossen WidowX AI model metadata: its URDF and meshes, and its joint names."""
+    package = Path(__file__).resolve().parents[2]
+    urdf_path = package / 'assets' / 'mujoco' / 'trossen_wxai' / 'wxai_follower.urdf'
+    root = ET.fromstring(urdf_path.read_text())
+    mesh_dir = urdf_path.parent / 'assets'
+    mesh_files = {mesh.attrib['filename'] for mesh in root.iter('mesh')}
+    # The URDF gets ``GRIPPER_SITE`` from the site of the MJCF, in the same body
+    site = ET.parse(package / TROSSEN_MJCF_PATH).find(
+        f".//body[@name='{TROSSEN_WRIST_LINK}']/site[@name='{GRIPPER_SITE}']"
+    )
+    if site is None:
+        raise ValueError(f'{TROSSEN_MJCF_PATH} has no site {GRIPPER_SITE!r} in the body {TROSSEN_WRIST_LINK!r}')
+    gripper = geom.Transform3D(
+        np.fromstring(site.attrib['pos'], sep=' '), geom.Rotation.from_quat(np.fromstring(site.attrib['quat'], sep=' '))
+    )
+    attach_frame(root, GRIPPER_SITE, TROSSEN_WRIST_LINK, *_urdf_origin(gripper))
+    return {
+        roboarm_keys.ROBOT: 'trossen_wxai',
+        roboarm_keys.URDF: ET.tostring(root, encoding='unicode'),
+        roboarm_keys.MESHES: {name: (mesh_dir / name).read_bytes() for name in sorted(mesh_files)},
+        roboarm_keys.JOINT_NAMES: list(TROSSEN_JOINT_NAMES),
+    }
+
+
 @lru_cache(maxsize=1)
 def bundled_panda_model() -> dict:
     """The bundled simulated Franka panda (arm + hand) for the 3D viewer and offline IK: the panda
