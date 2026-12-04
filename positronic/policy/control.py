@@ -1,15 +1,24 @@
-"""The outputs that a selector records about the control of each step.
+"""The outputs that a selector records about the control of each step, and their reader.
 
 A selector picks one of its named sources at each step, or a mix of two. It records the name, or ``MIX``, as
 ``CONTROL_SOURCE``, the outputs of each source under its name, and the commands of a source that did not drive under
-``SHADOW``. Each source observes the state of the help request of a driver.
+``SHADOW``. Each source observes the state of the help request of a driver. ``step_sources`` reads the source of
+each step of a record by its ``harness.step``::
+
+    sources = step_sources(episode)
+    sources[k]  # 'base' or 'manager'
 """
 
 import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import numpy as np
+
+from positronic.dataset.episode import META_UID, Episode
 from positronic.dataset.serializers import Serializers, expand_suffixed
+from positronic.drivers.recording import HARNESS_STEP
+from positronic.policy.keys import OUTPUT_PREFIX
 
 CONTROL = 'control'
 # The source that the selector picked at this step. The command samples at this step are that source's commands.
@@ -53,3 +62,22 @@ def shadow_values(source: str, commands: Mapping[str, Any]) -> dict[str, Any]:
 
 def mix_values(uses: Sequence[str], weight: float) -> dict[str, Any]:
     return {CONTROL_USES: json.dumps(list(uses)), CONTROL_WEIGHT: weight}
+
+
+def step_sources(episode: Episode) -> tuple[str, ...]:
+    """The source of each step of ``episode``, by its ``harness.step``. A record with no source has no steps."""
+    name = f'{OUTPUT_PREFIX}{CONTROL_SOURCE}'
+    if name not in episode:
+        return ()
+    signal = episode[name]
+    if HARNESS_STEP not in signal.timelines:
+        raise ValueError(
+            f'The record {episode.meta.get(META_UID)} has no step numbers on {HARNESS_STEP}: a harness wrote it before '
+            'it numbered the steps. Leave the record out, or record it again'
+        )
+    steps = np.asarray(signal.timestamps(HARNESS_STEP))
+    if wrong := np.flatnonzero(steps != np.arange(len(steps))).tolist():
+        raise ValueError(
+            f'In the record {episode.meta.get(META_UID)}, {name} has not one sample at {HARNESS_STEP}={wrong[0]}'
+        )
+    return tuple(signal.values())

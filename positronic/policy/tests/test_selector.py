@@ -3,13 +3,17 @@ from contextlib import closing
 
 import pytest
 
+from pimm import Time
 from positronic import keys
+from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
+from positronic.drivers.recording import HARNESS_STEP, HARNESS_WORLD
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
 from positronic.eval import InferenceCharge
 from positronic.policy import control
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.control import step_sources
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
 from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
@@ -564,3 +568,29 @@ def test_a_request_holds_the_rig_with_no_call_when_each_source_pauses(runtime):
         assert run.send({}) == Step({}, 10, held)
         assert run.send({}) == Step({}, runtime.time_ns, {SOURCE: control.NO_SOURCE})
     assert calls == ['program']
+
+
+def test_step_sources_of_a_record_whose_source_misses_a_step_fails(tmp_path):
+    name = f'{policy_keys.OUTPUT_PREFIX}{SOURCE}'
+    with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
+        for step in (0, 2):
+            episode.append(name, 'manager', Time(**{HARNESS_WORLD: step, HARNESS_STEP: step}))
+
+    with pytest.raises(ValueError, match=f'{name} has not one sample at {HARNESS_STEP}=1'):
+        step_sources(LocalDataset(tmp_path)[-1])
+
+
+def test_step_sources_of_a_record_with_no_step_numbers_fails(tmp_path):
+    with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
+        episode.append(f'{policy_keys.OUTPUT_PREFIX}{SOURCE}', 'manager', Time(**{HARNESS_WORLD: 1}))
+
+    before = 'a harness wrote it before it numbered the steps'
+    with pytest.raises(ValueError, match=f'no step numbers on {HARNESS_STEP}: {before}'):
+        step_sources(LocalDataset(tmp_path)[-1])
+
+
+def test_step_sources_of_a_record_with_no_source_has_no_steps(tmp_path):
+    with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
+        episode.append('motor', 1, Time(**{HARNESS_WORLD: 1, HARNESS_STEP: 0}))
+
+    assert step_sources(LocalDataset(tmp_path)[-1]) == ()

@@ -1,6 +1,7 @@
 import importlib.metadata
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -108,3 +109,49 @@ def test_run_metadata_records_the_installed_revision_and_no_diff_for_a_wheel(cwd
     assert 'git.positronic.diff' not in metadata
     assert metadata['git.current']['commit'] == cwd_repo
     assert metadata['git.current']['dirty'] is True
+
+
+# It repeats its own start so a secret scanner reads it as a fixture.
+SECRET = 'Zx9QvT7Zx9Qv'
+
+
+def test_run_metadata_blanks_the_value_of_each_flag_that_names_a_secret(cwd_repo, monkeypatch):
+    install_as(monkeypatch, vcs_wheel())
+    argv = ['pos', f'--policy.headers={{"Modal-Key": "{SECRET}"}}', '--policy.headers.Modal-Secret=' + SECRET]
+    argv += ['--policy.api_key', SECRET, f'--password={SECRET}', '--policy.max_tokens=512', '--output_dir', 'out']
+    monkeypatch.setattr(sys, 'argv', argv)
+
+    metadata = utils.run_metadata(add_uv_lock=False)
+
+    assert metadata['command'] == [
+        'pos',
+        f'--policy.headers={utils.REDACTED}',
+        f'--policy.headers.Modal-Secret={utils.REDACTED}',
+        '--policy.api_key',
+        utils.REDACTED,
+        f'--password={utils.REDACTED}',
+        '--policy.max_tokens=512',
+        '--output_dir',
+        'out',
+    ]
+
+
+def test_run_metadata_blanks_a_literal_that_a_diff_line_gives_to_a_secret_name(cwd_repo, tmp_path, monkeypatch):
+    install_as(monkeypatch, vcs_wheel())
+    monkeypatch.setattr(sys, 'argv', ['pos'])
+    lines = {
+        f'API_TOKEN = "{SECRET}"': f'API_TOKEN = "{utils.REDACTED}"',
+        f"headers = {{'Modal-Key': '{SECRET}'}}": f"headers = {{'Modal-Key': '{utils.REDACTED}'}}",
+        f'api_key = "it\'s {SECRET}"': f'api_key = "{utils.REDACTED}"',
+        f'password = "a\\"{SECRET}"': f'password = "{utils.REDACTED}"',
+        f'auth_token = """{SECRET}"""': f'auth_token = """{utils.REDACTED}"""',
+        f'hf_token: str = "{SECRET}"': f'hf_token: str = "{utils.REDACTED}"',
+        "max_tokens = '512'": "max_tokens = '512'",
+    }
+    Path('f').write_text(''.join(f'{line}\n' for line in lines))
+
+    written = utils.save_run_metadata(tmp_path / 'out', patterns=['f'], add_uv_lock=False).read_text()
+
+    assert SECRET not in written
+    for redacted in lines.values():
+        assert f'+{redacted}\n' in written

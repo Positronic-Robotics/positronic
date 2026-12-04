@@ -8,8 +8,9 @@ import subprocess
 import threading
 import time
 import types
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
@@ -299,6 +300,18 @@ def _pressed_after(previous: ControllerButtons, buttons: ControllerButtons) -> C
     return ControllerButtons(buttons.values, counts)
 
 
+@contextmanager
+def _in_thread(target: Callable[..., object], *args: object) -> Iterator[None]:
+    """A block in which ``target`` runs in a thread of its own. The exit waits for ``target`` and raises its
+    failure."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        done = pool.submit(target, *args)
+        try:
+            yield
+        finally:
+            done.result()
+
+
 class _Headset:
     """A headset that sends one sample of both controllers every 10 ms, with the poses and the button values that a
     test sets. It counts the presses as the page does. ``pose`` and ``buttons`` are of the right controller."""
@@ -311,7 +324,7 @@ class _Headset:
         self._left_buttons = _buttons()
         self.sent = 0
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._send, daemon=True)
+        self._sending = ExitStack()
 
     @property
     def buttons(self) -> ControllerButtons:
@@ -337,12 +350,12 @@ class _Headset:
             time.sleep(0.01)
 
     def __enter__(self) -> '_Headset':
-        self._thread.start()
+        self._sending.enter_context(_in_thread(self._send))
         return self
 
     def __exit__(self, *exc: object) -> None:
         self._stop.set()
-        self._thread.join()
+        self._sending.close()
 
     def _samples(self, samples: int) -> None:
         """Wait for at least ``samples`` samples, so a loaded machine does not miss the buttons that they send."""
@@ -388,15 +401,18 @@ def _until_cleared(service: TeleopService) -> None:
     assert (state.task, state.control, state.cameras) == ('', False, ())
 
 
-def _press_ready_when_asked(service: TeleopService, headset: _Headset, **buttons: float) -> threading.Thread:
+@contextmanager
+def _press_in_ready_wait(service: TeleopService, headset: _Headset, **buttons: float) -> Iterator[None]:
+    """A block in which ``headset`` presses and releases ``buttons`` of the right controller when the service waits
+    for Ready. Use it inside the ``with`` of ``headset``: the press waits for the samples of ``headset``."""
+
     def press() -> None:
         # A loaded host can take seconds to open the session.
         _until_phase(service, Phase.READY_WAIT, seconds=60)
         headset.press(**buttons)
 
-    thread = threading.Thread(target=press, daemon=True)
-    thread.start()
-    return thread
+    with _in_thread(press):
+        yield
 
 
 def _drive(run, seconds: float, obs: dict = OBS) -> tuple[list[Step], PolicyEnd | None]:
@@ -446,10 +462,9 @@ def _target(step: Step) -> geom.Transform3D:
 
 def _readied_run(service: TeleopService, headset: '_Headset', runtime: Executor, socket_path: Path, **params):
     """A run of a remote policy that the teleoperator readied. Its session prepares until Ready."""
-    pressing = _press_ready_when_asked(service, headset, b=1.0)
-    run = runtime.start(_policy(socket_path, **params))
     # The press releases B after Ready. A test press before that release would be lost in it.
-    pressing.join()
+    with _press_in_ready_wait(service, headset, b=1.0):
+        run = runtime.start(_policy(socket_path, **params))
     return run
 
 
@@ -497,9 +512,8 @@ def test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide(soc
     base = _AsksForHelp(APPROVE, TAKEOVER)
     with TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=0.3, hold_sec=HOLD_SEC) as served:
         with _Headset(served) as headset:
-            pressing = _press_ready_when_asked(served, headset, b=1.0)
-            run = runtime.start(Dagger(base, _policy(socket_path)))
-            pressing.join()
+            with _press_in_ready_wait(served, headset, b=1.0):
+                run = runtime.start(Dagger(base, _policy(socket_path)))
             _drive_until(run, lambda _: APPROVE.reason in served.view_text().lines)
         # The headset is lost: no answer comes, and the rig holds.
         held, end = _drive(run, 1.0)
@@ -924,11 +938,9 @@ def test_the_client_sends_the_cameras_that_the_session_names(service, socket_pat
 
 
 def test_a_cancel_fails_the_run_before_its_first_step(service, socket_path, runtime):
-    with _Headset(service) as headset:
-        pressing = _press_ready_when_asked(service, headset, stick=1.0)
+    with _Headset(service) as headset, _press_in_ready_wait(service, headset, stick=1.0):
         with pytest.raises(RuntimeError, match='cancelled the trial'):
             runtime.start(_policy(socket_path))
-        pressing.join()
     _until_cleared(service)
 
 
@@ -991,11 +1003,9 @@ def test_a_ready_wait_longer_than_the_infer_timeout_still_ends_with_ready(socket
                 time.sleep(2.5)
                 headset.press(b=1.0)
 
-            pressing = threading.Thread(target=press_late, daemon=True)
-            pressing.start()
-            run = runtime.start(policy)
-            assert service.phase is Phase.RUNNING
-            pressing.join()
+            with _in_thread(press_late):
+                run = runtime.start(policy)
+                assert service.phase is Phase.RUNNING
             run.close()
 
 
@@ -1273,8 +1283,7 @@ def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(soc
 
     service = TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=0.1, hold_sec=HOLD_SEC)
     policy = _policy(socket_path, operator_position='BACK', cameras=[keys.EXTERIOR_IMAGE])
-    with service, _Headset(service) as headset, pos3.mirror():
-        threading.Thread(target=teleoperate, args=(service, headset), daemon=True).start()
+    with service, _Headset(service) as headset, pos3.mirror(), _in_thread(teleoperate, service, headset):
         main(policy=policy, evals=[ev], output_dir=str(tmp_path))
 
     [episode] = LocalDataset(tmp_path)
@@ -1395,21 +1404,25 @@ def test_a_socket_directory_that_others_can_open_is_refused(tmp_path):
             pass
 
 
+@contextmanager
+def _cancel_in_ready_wait(service: TeleopService) -> Iterator[None]:
+    """A block in which the window on the station screen cancels the trial when the service waits for Ready."""
+
+    def cancel() -> None:
+        _until_phase(service, Phase.READY_WAIT)
+        service.cancel_ready_wait()
+
+    with _in_thread(cancel):
+        yield
+
+
 def test_a_service_on_a_host_and_a_port_with_no_token_opens_a_session_with_no_token():
     with TeleopService(ServedHostPort('127.0.0.1', 0), 5.0, 0.1, HOLD_SEC) as service:
         served = service.served_address
         assert isinstance(served, ServedHostPort)
         address = HostPortAddress(served.host, served.port, SESSION_PATH, '')
-
-        def cancel_when_asked() -> None:
-            _until_phase(service, Phase.READY_WAIT)
-            service.cancel_ready_wait()
-
-        opening = threading.Thread(target=cancel_when_asked)
-        opening.start()
-        with pytest.raises(RuntimeError, match='cancelled the trial'):
+        with _cancel_in_ready_wait(service), pytest.raises(RuntimeError, match='cancelled the trial'):
             InferenceClient(registry.client_wire('websocket'), address, connect_deadline=5.0).new_session()
-        opening.join()
 
 
 def test_a_service_on_a_host_and_a_port_opens_a_session_only_with_its_token():
@@ -1421,16 +1434,8 @@ def test_a_service_on_a_host_and_a_port_opens_a_session_only_with_its_token():
         with pytest.raises(wire.ConnectRefused, match='HTTP 403'):
             client_wire.dial(address, None, DEFAULT_OPEN_TIMEOUT)
         token = {AUTH_HEADER: bearer('secret')}
-
-        def cancel_when_asked() -> None:
-            _until_phase(service, Phase.READY_WAIT)
-            service.cancel_ready_wait()
-
-        opening = threading.Thread(target=cancel_when_asked)
-        opening.start()
-        with pytest.raises(RuntimeError, match='cancelled the trial'):
+        with _cancel_in_ready_wait(service), pytest.raises(RuntimeError, match='cancelled the trial'):
             InferenceClient(client_wire, address, headers=token, connect_deadline=5.0).new_session()
-        opening.join()
 
 
 def test_the_default_socket_with_no_runtime_directory_is_in_a_directory_of_the_user(monkeypatch):
@@ -1674,16 +1679,8 @@ def test_the_wait_for_ready_shows_the_cameras_of_its_session_and_not_those_of_th
 def test_a_wait_for_ready_that_fails_leaves_the_cameras_of_the_station(socket_path):
     session = protocol.SessionParams(cameras=(keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2))
     with TeleopService(ServedUnixSocket(socket_path), 5.0, 0.05, HOLD_SEC, cameras=[keys.WRIST_IMAGE]) as service:
-
-        def cancel_when_asked() -> None:
-            _until_phase(service, Phase.READY_WAIT)
-            service.cancel_ready_wait()
-
-        cancelling = threading.Thread(target=cancel_when_asked)
-        cancelling.start()
-        with pytest.raises(service_module.TrialNotStarted, match='cancelled the trial'):
+        with _cancel_in_ready_wait(service), pytest.raises(service_module.TrialNotStarted, match='cancelled the trial'):
             service.wait_for_ready(session, threading.Event())
-        cancelling.join()
         assert service.cameras().names == (keys.WRIST_IMAGE,)
 
 
@@ -2052,13 +2049,15 @@ class _PagePassingASampleAtEachPoll:
         self._latest: dict | None = None
         self._server = serve(self._take_samples, '127.0.0.1', 0, process_request=self._answer_state)
         self.url = f'http://127.0.0.1:{self._server.socket.getsockname()[1]}/{PAIRED_FRAGMENT}'
+        self._serving = ExitStack()
 
     def __enter__(self) -> '_PagePassingASampleAtEachPoll':
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        self._serving.enter_context(_in_thread(self._server.serve_forever))
         return self
 
     def __exit__(self, *exc: object) -> None:
         self._server.shutdown()
+        self._serving.close()
 
     def _take_samples(self, connection: ServerConnection) -> None:
         for message in connection:
