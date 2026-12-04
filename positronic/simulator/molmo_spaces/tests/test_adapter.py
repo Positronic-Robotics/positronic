@@ -27,7 +27,8 @@ _LEFT_FIRST = (ShoulderSide.LEFT, ShoulderSide.RIGHT)
 
 
 def _payload() -> dict:
-    return dict(np.load(FIXTURE).items())
+    with np.load(FIXTURE) as npz:
+        return dict(npz)
 
 
 def _adapter(exterior_sides=_LEFT_FIRST) -> MolmoAdapter:
