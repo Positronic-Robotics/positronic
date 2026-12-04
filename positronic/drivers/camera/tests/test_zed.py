@@ -1044,8 +1044,9 @@ def test_a_mono_camera_refuses_a_consumer_of_its_intrinsics(zed_module):
         next(camera.run(stop, clock))
 
 
+@pytest.mark.extra('hardware')
 def test_each_depth_mode_of_the_driver_is_a_depth_mode_of_the_installed_sdk():
-    sl = pytest.importorskip('pyzed.sl', exc_type=ImportError)
+    sl = importlib.import_module('pyzed.sl')
     zed = importlib.import_module('positronic.drivers.camera.zed')
     depth_mode = inspect.signature(zed.SLCamera).parameters['depth_mode'].annotation
     assert {name.upper() for name in typing.get_args(depth_mode)} <= set(sl.DEPTH_MODE.__members__)
