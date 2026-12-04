@@ -1,7 +1,5 @@
 """One arm's wire command as absolute joint targets, checked without any benchmark runtime."""
 
-import logging
-
 import numpy as np
 import pytest
 
@@ -143,6 +141,8 @@ def test_every_canonical_command_type_converts_to_joint_targets(command_type):
         ),
         ({protocol.COMMAND_TYPE: protocol.CARTESIAN, protocol.COMMAND_POSE: _POSE}, 'no IK solution'),
         ({protocol.COMMAND_TYPE: protocol.CARTESIAN_DELTA, protocol.COMMAND_DELTA: _POSE}, 'no IK solution'),
+        ({protocol.COMMAND_TYPE: protocol.CARTESIAN, protocol.COMMAND_POSE: np.full(12, np.nan)}, 'not finite'),
+        ({protocol.COMMAND_TYPE: protocol.CARTESIAN_DELTA, protocol.COMMAND_DELTA: np.full(12, np.inf)}, 'not finite'),
     ],
     ids=[
         'delta too wide',
@@ -151,26 +151,20 @@ def test_every_canonical_command_type_converts_to_joint_targets(command_type):
         'target not finite',
         'pose with no IK solution',
         'pose delta with no IK solution',
+        'pose not finite',
+        'pose delta not finite',
     ],
 )
-def test_a_command_the_env_refuses_holds_the_measured_joints_with_one_warning_that_names_the_arm(
-    command, refusal, caplog
-):
+def test_a_command_the_env_refuses_holds_the_measured_joints_and_gives_the_reason(command, refusal):
     measured = np.arange(_JOINTS, dtype=np.float32)
 
-    target = arm_action.arm_targets(command, measured, ik=lambda *_: None, read_eef=_measured_eef, arm='left')
+    target = arm_action.arm_targets(command, measured, ik=lambda *_: None, read_eef=_measured_eef)
 
     np.testing.assert_array_equal(target.q, measured)
     assert refusal in target.refusal
-    (record,) = caplog.records
-    assert record.levelno == logging.WARNING
-    assert (
-        record.getMessage()
-        == f'{command[protocol.COMMAND_TYPE]} command not applied, the left arm holds: {target.refusal}'
-    )
 
 
-def test_a_command_the_env_accepts_passes_through_with_no_log(caplog):
+def test_a_command_the_env_accepts_passes_through_with_no_refusal():
     q = np.full(_JOINTS, 0.3, dtype=np.float32)
     command = {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: q}
 
@@ -178,4 +172,3 @@ def test_a_command_the_env_accepts_passes_through_with_no_log(caplog):
 
     np.testing.assert_array_equal(target.q, q)
     assert target.refusal is None
-    assert not caplog.records

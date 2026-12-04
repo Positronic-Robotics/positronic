@@ -44,12 +44,13 @@ _INSTRUCTION_TYPE = 'default'
 
 def _load_fixture(path: str) -> list[tuple[np.ndarray, dict]]:
     """The ``(actions, initial_state)`` episodes ``make_fixture.py`` packed into a fixture."""
-    data = np.load(path)
+    with np.load(path) as npz:
+        data = dict(npz)
     episodes = []
-    for i in range(sum(k.startswith('actions_') for k in data.files)):
+    for i in range(sum(k.startswith('actions_') for k in data)):
         prefix = f'initial_state_{i}/'
         state: dict = {}
-        for key in data.files:
+        for key in data:
             if key.startswith(prefix):
                 node = state
                 *parents, leaf = key[len(prefix) :].split('/')

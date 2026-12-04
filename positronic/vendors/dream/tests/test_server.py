@@ -250,7 +250,8 @@ def test_the_session_keeps_each_chunk_as_answered_and_as_limited(gateway, model,
     model(_request(), session_id='a')
     model.end_session('a')
 
-    chunks = np.load(tmp_path / 'a.npz')
+    with np.load(tmp_path / 'a.npz') as npz:
+        chunks = dict(npz)
     assert chunks['answered'].shape == chunks['limited'].shape == (1, ROWS, 14)
     assert chunks['answered'][0, 0, 0] == pytest.approx(1.5) and chunks['limited'][0, 0, 0] < 1.0
 
@@ -270,7 +271,8 @@ def test_a_chunk_drops_the_rows_that_the_client_plays_before_it_and_keeps_the_ex
     assert len(first) == KEPT and len(second) == KEPT
     calls = _record(tmp_path, 'a')['calls']
     assert [call['dropped'] for call in calls] == [0, 10] and {call['mode'] for call in calls} == {dream_pacing.ASYNC}
-    limited = np.load(tmp_path / 'a.npz')['limited']
+    with np.load(tmp_path / 'a.npz') as npz:
+        limited = npz['limited']
     assert np.isnan(limited[1, :10]).all() and np.isnan(limited[1, 10 + KEPT :]).all()
     np.testing.assert_array_equal(limited[1, 10 : 10 + KEPT], second)
 
@@ -475,6 +477,46 @@ def _sample(level: int) -> dict:
     return sample
 
 
+class _UploadLog(server.DreamVideoModel):
+    """A `DreamVideoModel` that keeps the sample index of each upload that it took, and of each upload that started a
+    prediction that the client then polled for."""
+
+    def __init__(self, predictor: server.Model):
+        super().__init__(predictor)
+        self.indices: list[int] = []
+        self.started: list[int] = []
+        self.polled: list[int] = []
+
+    def __call__(self, obs, *, session_id):
+        reply = super().__call__(obs, session_id=session_id)
+        if obs.get(dream.READ_PREDICTION):
+            self.polled.append(self.started[-1])
+        else:
+            self.indices.append(obs[policy_keys.SAMPLE_INDEX])
+            if obs[dream.START_PREDICTION]:
+                self.started.append(obs[policy_keys.SAMPLE_INDEX])
+        return reply
+
+    def took(self, index: int) -> bool:
+        """Whether the server took the upload of ``index``, and the client polled for the prediction that it started."""
+        return index in self.indices and (index not in self.started or index in self.polled)
+
+
+def _send_until_uploaded(run, video: _UploadLog, sample: dict, index: int) -> list[dict]:
+    """The commands of each step, as `run` sends `sample` at each tick until `video` took the upload of `index`."""
+    # The stream skips a sample while the upload before it runs. A robot sends the sample again at the next tick.
+    # The client polls only after it knows that the server took the upload that starts a prediction. Before that, it
+    # skips the next sample, and nothing wakes the stream to send it again at the same sampling time.
+    deadline = time.monotonic() + 5
+    commands = []
+    while True:
+        commands.append(run.send(sample).commands)
+        if video.took(index):
+            return commands
+        assert time.monotonic() < deadline
+        time.sleep(1 / dream.FPS)
+
+
 def test_periodic_camera_history_and_commands_round_trip_through_the_dream_sdk(start_server, model, gateway, tmp_path):
     predicting, release = threading.Event(), threading.Event()
     observations = []
@@ -488,7 +530,8 @@ def test_periodic_camera_history_and_commands_round_trip_through_the_dream_sdk(s
         return hold(observation)
 
     gateway.chunk = predict
-    served = start_server(server.DreamVideoModel(model), server.pipeline)
+    video = _UploadLog(model)
+    served = start_server(video, server.pipeline)
     wire, address = served.ws()
     clock = [0]
     runtime = Executor(lambda: clock[0], simulated=False, charge=InferenceCharge.WALL)
@@ -497,8 +540,7 @@ def test_periodic_camera_history_and_commands_round_trip_through_the_dream_sdk(s
     cameras = (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)
     commands = []
     try:
-        started = time.monotonic()
-        deadline = started + 20
+        deadline = time.monotonic() + 20
         tick = 0
         while len(observations) < 2 or not commands:
             assert time.monotonic() < deadline
@@ -508,12 +550,10 @@ def test_periodic_camera_history_and_commands_round_trip_through_the_dream_sdk(s
             sample[keys.TASK] = str(index)
             for camera, name in enumerate(cameras):
                 sample[name] = np.full_like(sample[name], 10 * (index % 12) + 50 * camera)
-            step = run.send(sample)
-            if step.commands:
-                commands.append(step.commands)
-            time.sleep(max(0, started + (tick + 1) / dream.FPS - time.monotonic()))
+            commands.extend(filter(None, _send_until_uploaded(run, video, sample, index)))
             if tick == 0:
                 assert predicting.wait(10)
+            time.sleep(1 / dream.FPS)
             if tick == 40:
                 assert not commands
                 release.set()
@@ -556,10 +596,10 @@ def test_video_keeps_arriving_while_dream_predicts_and_a_replan_discards_the_sta
         return [{keys.arm_channel(ACTION, arm): np.full(7, len(requests), dtype=float) for arm in keys.BIMANUAL_ARMS}]
 
     predictor = Mock(spec=server.Model, side_effect=predict)
-    model = server.DreamVideoModel(predictor)
+    video = _UploadLog(predictor)
     deployment = server.pipeline.instantiate()
     predictor.meta.return_value = {}
-    served = start_server(model, deployment)
+    served = start_server(video, deployment)
     wire, address = served.ws()
     clock = [0]
     runtime = Executor(lambda: clock[0], simulated=False, charge=InferenceCharge.WALL)
@@ -570,10 +610,10 @@ def test_video_keeps_arriving_while_dream_predicts_and_a_replan_discards_the_sta
             if index == missed_sample:
                 continue
             clock[0] = index * 200_000_000
-            assert not run.send({**_sample(index * 10), policy_keys.REPLAN_NOW: index == 4}).commands
+            sample = {**_sample(index * 10), policy_keys.REPLAN_NOW: index == 4}
+            assert not any(_send_until_uploaded(run, video, sample, index))
             if index == 0:
                 assert started.wait(5)
-            time.sleep(0.03)
         release.set()
         deadline = time.monotonic() + 5
         while not (actions := run.send(_sample(120)).commands):

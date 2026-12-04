@@ -350,9 +350,12 @@ It records new inputs before each policy call and commands after emission. Betwe
 samples every millisecond; each sampling pass resets that deadline. Reused inputs keep their
 original timestamps and are not written twice. Privileged inputs stay outside policy observations.
 Inputs include receipt timestamps; commands use the emission timestamps returned by `emit()`.
-Harness adds `harness.world` and `harness.wall` to every record, marking when it reads an input
-or emits a command. These coordinates align training, replay, and viewing while preserving
-the original message timestamps. These two names are reserved for the harness.
+Harness adds `harness.world` and `harness.wall` to every sample, marking when it reads an input
+or emits a command. It also adds `harness.step`, the step number. A command has the number of its step. Each other
+sample, such as an input, has the count of the steps before it. So an input that a step reads has the number of that
+step. An input that the harness reads after the last step has a number that no step has. These coordinates align
+training, replay, and viewing while preserving the original message timestamps. These three names are reserved for
+the harness.
 Writing is synchronous and may slow execution. An episode's answer waits for recording to close.
 The harness stores episode metadata with the policy definition metadata before policy cleanup.
 TODO: Add per-call records for the policy stack, remote inference payloads, and custom values.
@@ -448,13 +451,16 @@ The selector records these outputs on each step. `positronic.policy.control` hol
 
 The static item `inference.policy.control.end.<source>` holds the `PolicyEnd` of the source that ended the rollout.
 The session metadata of each source is recorded under `inference.policy.<source>`.
-To label a command, read the `policy.control.source` sample at or before its emission time.
-Use the emitted wall time to separate the steps at one simulated instant.
+To label a command, read the source of its step: `step_sources` gives the source of each step by its
+`harness.step`. It raises on a record with no step numbers, or with not one source sample at each step.
+[examples/step_sources.py](examples/step_sources.py) runs a `Dagger` for four steps and prints the source of each step.
 For an `episode` of a dataset and a command `channel`:
 
 ```python
-source = episode['policy.control.source']
-labels = [source.time[stamp[('emitted.wall',)]][0] for _, stamp in episode[channel]]
+from positronic.policy.control import step_sources
+
+sources = step_sources(episode)
+labels = [sources[k] for k in episode[channel].timestamps('harness.step')]
 base_shadow = list(episode[f'policy.shadow.base.{channel}'].values())
 ends = {name: end for name, end in episode.static.items() if name.startswith('inference.policy.control.end.')}
 ```
