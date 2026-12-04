@@ -51,7 +51,7 @@ def read_request(motor_id: int, register: int) -> bytes:
 
 def register_value(data: bytes, motor_id: int, register: int) -> float | None:
     """The value of ``register`` in ``data``, a reply of ``motor_id``. None where ``data`` is no such reply."""
-    if len(data) != 8 or data[0] != motor_id & 0xFF or data[2] != _READ or data[3] != register:
+    if len(data) != 8 or data[:4] != read_request(motor_id, register)[:4]:
         return None
     return struct.unpack('<f', bytes(data[4:8]))[0]
 

@@ -36,17 +36,19 @@ def test_a_read_request_names_the_motor_the_read_command_and_the_register():
 
 def test_a_reply_gives_the_value_of_its_register_as_a_little_endian_float():
     assert motor_registers.register_value(_reply(2, 0x02, 100.0), 2, 0x02) == 100.0
+    assert motor_registers.register_value(_reply(0x102, 0x02, 100.0), 0x102, 0x02) == 100.0
 
 
 @pytest.mark.parametrize(
     'data',
     [
         _reply(3, 0x02, 100.0),  # another motor
+        _reply(0x102, 0x02, 100.0),  # another motor with the same low byte
         _reply(2, 0x00, 15.0),  # another register
         bytes([0x02, 0x00, 0x55, 0x02]) + struct.pack('<f', 100.0),  # a write, not a read
         _reply(2, 0x02, 100.0)[:7],
     ],
-    ids=['motor', 'register', 'command', 'length'],
+    ids=['motor', 'motor-high-byte', 'register', 'command', 'length'],
 )
 def test_a_frame_that_is_not_the_reply_gives_no_value(data):
     assert motor_registers.register_value(data, 2, 0x02) is None
