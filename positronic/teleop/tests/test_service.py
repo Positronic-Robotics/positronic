@@ -505,9 +505,8 @@ def test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide(soc
     base = _AsksForHelp(APPROVE, TAKEOVER)
     with TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=0.3, hold_sec=HOLD_SEC) as served:
         with _Headset(served) as headset:
-            pressing = _press_ready_when_asked(served, headset, b=1.0)
-            run = runtime.start(Dagger(base, _policy(socket_path)))
-            pressing.join()
+            with _press_in_ready_wait(served, headset, b=1.0):
+                run = runtime.start(Dagger(base, _policy(socket_path)))
             _drive_until(run, lambda _: APPROVE.reason in served.view_text().lines)
         # The headset is lost: no answer comes, and the rig holds.
         held, end = _drive(run, 1.0)
