@@ -265,11 +265,6 @@ def _environment(add_uv_lock: bool) -> dict:
 # one of these words: `--policy.headers.Modal-Key=...`, `--policy.api_key ...`, `API_TOKEN = "..."`.
 _SECRET_WORDS = frozenset({'headers', 'token', 'key', 'password'})
 REDACTED = '<redacted>'
-# The name may have a type annotation. The literal runs to its closing delimiter, which an escaped one does not
-# close, or to the end of the line.
-_NAMED_LITERAL = re.compile(
-    r"""(['"]?)([\w.-]+)\1([ \t]*(?::[^:=\n'"]*=|[:=])[ \t]*)("{3}|'{3}|["'])((?:\\.|(?!\4).)*)"""
-)
 
 
 def _names_a_secret(name: str) -> bool:
@@ -288,6 +283,13 @@ def _redact_command(argv: Sequence[str]) -> list[str]:
         value_is_secret = not sep and arg.startswith('--') and _names_a_secret(arg)
         redacted.append(arg)
     return redacted
+
+
+# The name may have a type annotation. The literal runs to its closing delimiter, which an escaped one does not
+# close, or to the end of the line.
+_NAMED_LITERAL = re.compile(
+    r"""(['"]?)([\w.-]+)\1([ \t]*(?::[^:=\n'"]*=|[:=])[ \t]*)("{3}|'{3}|["'])((?:\\.|(?!\4).)*)"""
+)
 
 
 def _redact_diff(diff: str) -> str:
