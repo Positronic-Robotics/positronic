@@ -8,6 +8,7 @@ import numpy as np
 
 from positronic import geom, keys
 from positronic.cfg import embodiment
+from positronic.cfg.eval.real import trossen as trossen_eval
 from positronic.cfg.hardware import camera, roboarm
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.roboarm import keys as roboarm_keys
@@ -20,6 +21,7 @@ from positronic.drivers.roboarm.command import (
 )
 from positronic.drivers.roboarm.yam import driver as yam_driver
 from positronic.drivers.tests import vendor_stubs
+from positronic.eval import ROBOT_STATIC_META, Embodiment
 from positronic.eval import keys as eval_keys
 
 
@@ -65,6 +67,22 @@ def test_the_fake_droid_declares_what_the_real_droid_declares(monkeypatch):
     assert set(fake.arm_meta_sources) == set(real.arm_meta_sources)
 
 
+def test_the_trossen_states_its_poses_at_gripper_and_moves_the_arm_and_the_fingers_for_a_trial():
+    robot_arm = MagicMock()
+    built = embodiment.trossen.target(robot_arm, cameras={})
+
+    assert isinstance(built, Embodiment)
+    assert built.static_meta == ROBOT_STATIC_META
+    assert built.prepare_handlers == {eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip}
+    assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP}
+
+
+def test_each_trossen_trial_starts_with_the_gripper_open():
+    tasks = trossen_eval._trials('pick up the roll of tape', 60.0, 3)
+
+    assert [task.prepare_args[eval_keys.GRIPPER] for task in tasks] == [0.0, 0.0, 0.0]
+
+
 def test_loading_the_configs_imports_no_yam_code():
     probe = (
         'import sys, positronic.cfg.embodiment, positronic.cfg.hardware.roboarm; '
@@ -92,6 +110,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             move_tuning=MagicMock(),
             grasp_tuning=MagicMock(),
         ),
+        embodiment.trossen.target: embodiment.trossen.target(MagicMock(), cameras={}),
         embodiment.mujoco_franka: embodiment.mujoco_franka(MagicMock(), {}),
     }
     factories = {value.target for value in vars(embodiment).values() if isinstance(value, cfn.Config)}
