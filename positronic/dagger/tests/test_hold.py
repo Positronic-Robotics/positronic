@@ -24,6 +24,7 @@ from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.control import CONTROL_EVENT, CONTROL_GRIP, CONTROL_SOURCE, NO_SOURCE
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
+from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind
 from positronic.policy.keys import TYPE
 from positronic.policy.needs import Needs, needs_entry
 
@@ -168,6 +169,18 @@ def test_a_withheld_command_of_the_new_owner_reaches_the_rig_when_it_comes_withi
     steps = _held_steps(base, [{}, teleop, teleop, {}], observations)
     assert _sources(steps) == [B, M, M, NO_SOURCE, NO_SOURCE, B]
     np.testing.assert_allclose(steps[5].commands[ROBOT_COMMAND].positions, [0.5, 0.5])
+
+
+def test_a_help_request_that_the_manager_answers_with_no_take_over_is_no_switch_and_holds_nothing():
+    asks = Help(kind=HelpKind.APPROVE, reason='Is the cup in the gripper?').to_commands()
+    yes = AnswerPress(answer=HelpAnswer.YES, time=1, n=1).to_commands()
+    base = [{ROBOT_COMMAND: _joints(0.5, 0.5)}, asks, asks, {ROBOT_COMMAND: _joints(1.0, 1.0)}]
+    # The arm moves to the target of the base while the request waits
+    observations = [{_Q: [0.0, 0.0]}, {_Q: [0.2, 0.2]}, {_Q: [0.3, 0.3]}, {_Q: [0.4, 0.4]}]
+    steps = _held_steps(base, [{}, {}, yes, {}], observations)
+    assert _sources(steps) == [B, NO_SOURCE, B, B]
+    np.testing.assert_allclose(_rig_joints(steps), [[0.5, 0.5], [0.5, 0.5], [0.5, 0.5], [1, 1]])
+    assert _events(steps) == {}
 
 
 @pytest.mark.parametrize('step_limits', [{None: LIMIT}, {}], ids=['step-limit', 'no-step-limit'])

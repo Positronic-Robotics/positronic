@@ -141,8 +141,8 @@ class _Hold:
                 targets[channel] = command
 
     def step(self, commands: Commands, owner: str | None, obs: Mapping[str, Any]) -> _RigCommands:
-        """The commands that the rig gets for ``commands``, the commands of the owner. ``owner`` is the owner that the
-        outputs of the step name, or ``None`` when they name none."""
+        """The commands that the rig gets for ``commands``, the commands of the owner. ``owner`` is the source that the
+        outputs of the step name, or ``None`` when they name no source, as on a step that a help request holds."""
         switched = owner is not None and self._owner is not None and owner != self._owner
         was_holding, cause = self._holding, None
         if owner is not None:
@@ -215,7 +215,8 @@ class SwitchHold(Policy):
                 except StopIteration as end:
                     return end.value
                 assert step is not None, 'a policy must yield a Step for each observation'
-                rig = hold.step(step.commands, step.outputs.get(control.CONTROL_SOURCE), obs)
+                source = step.outputs.get(control.CONTROL_SOURCE)
+                rig = hold.step(step.commands, None if source == control.NO_SOURCE else source, obs)
                 outputs = dict(step.outputs)
                 if rig.held_back is not None:
                     outputs[control.CONTROL_SOURCE] = control.NO_SOURCE
