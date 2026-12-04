@@ -97,13 +97,15 @@ def _fake_chain(channel: str, sim: bool, compensation: Compensation) -> yam._Fak
 
 
 class _Operator(pimm.ControlSystem):
-    """Waits for the arm to come up, streams ``target``, and keeps the last joints and grip the arm reports."""
+    """Waits for the arm to come up, streams ``ACROSS``, and keeps the last joints and grip the arm reports."""
 
-    def __init__(self, target: command.CommandType, hold_s: float, up_timeout_s: float):
+    UP_TIMEOUT_S = 60.0  # a spawned process imports the whole driver before the arm moves
+    HOLD_S = 5.0
+
+    def __init__(self):
         self.state = pimm.ControlSystemReceiver[yam.YamState](self)
         self.grip = pimm.ControlSystemReceiver[float](self)
         self.commands = pimm.ControlSystemEmitter[command.CommandType](self)
-        self._target, self._hold_s, self._up_timeout_s = target, hold_s, up_timeout_s
         self.came_up = False
         self.q: np.ndarray | None = None
         self.opening = 1.0
@@ -113,14 +115,14 @@ class _Operator(pimm.ControlSystem):
         return message is not None and message.data.status == RobotStatus.AVAILABLE
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Generator[pimm.Command, None, None]:
-        deadline = clock.now() + self._up_timeout_s
+        deadline = clock.now() + self.UP_TIMEOUT_S
         while not self._available() and not should_stop.value and clock.now() < deadline:
             yield pimm.Sleep(0.05)
         if not self._available():
             return
         self.came_up = True
-        self.commands.emit(self._target)
-        until = clock.now() + self._hold_s
+        self.commands.emit(ACROSS)
+        until = clock.now() + self.HOLD_S
         while not should_stop.value and clock.now() < until:
             yield pimm.Sleep(0.05)
         self.q = self.state.value.q.copy()
@@ -131,7 +133,7 @@ class _Operator(pimm.ControlSystem):
 def test_a_driver_with_a_box_runs_in_a_background_process_and_keeps_its_guard(judge_model):
     """A real run spawns the arm in a background process, so the World pickles the driver with its box."""
     robot = yam.Robot('can0', base_pose=harness.RIGHT_MOUNT, box=BOX, park_after_idle_s=None, connect=_fake_chain)
-    operator = _Operator(ACROSS, hold_s=5.0, up_timeout_s=60.0)
+    operator = _Operator()
     with pimm.World() as world:
         world.connect(robot.state, operator.state)
         world.connect(robot.grip, operator.grip)
