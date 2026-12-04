@@ -20,9 +20,9 @@ Each round has four steps:
 
 Round `k` writes to the folder `output_dir/round_k`: `records`, `training_data`, `converted` and `checkpoint`.
 
-- **Round 0.** The `round_0` policy of `run` drives round 0, such as `RoundZeroPolicy`. `RoundZeroPolicy` sends no command, so the arms stay where they are until the
-  teleoperator takes over, and after each hand back. It does not end its run, so an episode ends at the time limit of
-  its task or at the `done` signal of the rig.
+- **Round 0.** `RoundZeroPolicy`, the `round_0` of `run`, drives round 0. It sends no command, so the arms stay where
+  they are until the teleoperator takes over, and after each hand back. It does not end its run, so an episode ends at
+  the time limit of its task or at the `done` signal of the rig.
 - **The policy of a Collect step.** `SwitchHold(Dagger(policy, teleoperator), embodiment.commands, step_limits)`.
   `Dagger` ([`policy/dagger.py`](../policy/dagger.py)) runs the policy of the round as its base and the teleoperator as
   its manager. It gives the rig to the manager at each step in which the manager sends commands. `SwitchHold`
@@ -69,13 +69,15 @@ server goes under `server` of its source, such as `inference.policy.base.server`
 
 | Source | Identity | License |
 |---|---|---|
-| `base` in round 0 | The `meta()` of `round_0`. For `RoundZeroPolicy`, `type` is `dagger_round_0` | The `license` in the `meta()` of `round_0` |
+| `base` in round 0 | `RoundZeroPolicy.meta()`: `type` is `dagger_round_0` | The `license` of `round_0` |
 | `base` after round 0 | The metadata of the model server | `license` of `ModelCommands`, which the serve command gets |
 | `manager` | The `meta()` of the teleoperator | The `license` in the `meta()` of the teleoperator |
 
 `run` takes `training_licenses`, the licenses that allow training. The license rule ([`license.py`](license.py)) drops
 each record in which a source that drove, as `policy.control.source` names it, has a license that is not in that set, a
-missing license, or no metadata entry. The source `none` of a hold is not a source.
+missing license, or no metadata entry. The source `none` of a hold is not a source. `run` checks the license of each
+source before the first episode, so a teleoperator states its license in its `meta()`, also when it runs a remote
+console, such as the teleop service.
 
 ## The record of a round
 

@@ -135,7 +135,7 @@ def _run(
     rounds: int = 2,
     episodes: int = 1,
     model: ModelCommands = _NO_MODEL,
-    round_0: Policy = _ROUND_0,
+    round_0: RoundZeroPolicy = _ROUND_0,
     training_licenses=('test',),
     trainer: Trainer = _LOCAL_TRAINER,
 ) -> Path:
@@ -169,7 +169,7 @@ def test_a_run_refuses_a_folder_that_has_files(tmp_path):
         (_Holds(), {'training_licenses': ('test', NO_LICENSE)}, 'missing license'),
         (_Holds(), {'training_licenses': ()}, 'No license allows training'),
         (_Holds(), {'round_0': RoundZeroPolicy('gpl-3.0')}, "not have 'gpl-3.0', the license of the round 0 policy"),
-        (_Holds(), {'round_0': _Holds(license=NO_LICENSE)}, 'The round 0 policy states no license'),
+        (_Holds(), {'round_0': RoundZeroPolicy(NO_LICENSE)}, 'The round 0 policy states no license'),
         (_Holds(license='gpl-3.0'), {}, "not have 'gpl-3.0', the license of the teleoperator"),
         (_Holds(license=NO_LICENSE), {}, 'The teleoperator states no license'),
         (_Holds(), {'model': replace(_NO_MODEL, license='gpl-3.0')}, "not have 'gpl-3.0', the license of the model"),

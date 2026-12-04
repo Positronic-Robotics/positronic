@@ -190,7 +190,7 @@ def _served(model: ModelCommands, checkpoint: Path) -> Iterator[RemotePolicy]:
         yield policy
 
 
-def _policy(index: int, round_0: Policy, model: ModelCommands, output: Path) -> AbstractContextManager[Policy]:
+def _policy(index: int, round_0: RoundZeroPolicy, model: ModelCommands, output: Path) -> AbstractContextManager[Policy]:
     """The policy of DAgger round ``index`` for the context: ``round_0`` in round 0, and in a later round the policy
     server of ``model`` for the checkpoint of the round before."""
     if index == 0:
@@ -202,8 +202,8 @@ def _check_license(rule: LicenseRule, source: str, license: str) -> None:
     """Raise when ``rule`` does not allow ``license``, the license of ``source``."""
     if license == NO_LICENSE:
         raise ValueError(
-            f'{source.capitalize()} states no license, so the license rule drops each record in which it drives. Give '
-            f'{source} a license'
+            f'{source.capitalize()} states no license, so run cannot check it before the first episode. Give {source} '
+            'a license'
         )
     if not rule.allows(license):
         raise ValueError(
@@ -220,7 +220,7 @@ def _round(
     model: ModelCommands,
     trainer: Trainer,
     output: Path,
-    round_0: Policy,
+    round_0: RoundZeroPolicy,
     license_rule: LicenseRule,
     data: Sequence[DaggerDataset],
 ) -> list[DaggerDataset]:
@@ -278,14 +278,14 @@ def run(
     rounds: int,
     episodes: int,
     output_dir: str,
-    round_0: Policy,
+    round_0: RoundZeroPolicy,
     training_licenses: Collection[str],
     trainer: Trainer,
 ) -> None:
     """Run ``rounds`` DAgger rounds of ``episodes`` episodes each on ``rig``, with the teleoperator of ``rig`` as the
-    second source. Each episode takes the next task of ``tasks``. ``round_0`` drives round 0, such as
-    ``RoundZeroPolicy``. The training data holds the teleoperator runs of each record that the license rule keeps with
-    ``training_licenses``. ``trainer`` runs the convert and the train steps of each round."""
+    second source. Each episode takes the next task of ``tasks``. ``round_0`` drives round 0. The training data holds
+    the teleoperator runs of each record that the license rule keeps with ``training_licenses``. ``trainer`` runs the
+    convert and the train steps of each round."""
     if rounds < 1 or episodes < 1:
         raise ValueError(f'A run has at least one round of at least one episode, not {rounds} of {episodes}')
     license_rule = LicenseRule(training_licenses)
