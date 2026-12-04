@@ -9,7 +9,7 @@ back — so only raw arrays cross the boundary and the World's virtual clock adv
 ``control_dt`` is whatever the latest observation reports (``reset`` and every ``step``).
 """
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from typing import Any
@@ -71,6 +71,10 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
         self._active = False
         # The latest env frame (``obs`` + ``control_dt``), refreshed by ``reset`` and each ``step``.
         self._frame: dict[str, Any] | None = None
+
+    @property
+    def adapter(self) -> EnvAdapter:
+        return self._adapter
 
     def _connect(self) -> EnvConnection:
         """The connection to the env server, started and opened on the first call.
@@ -164,18 +168,19 @@ def remote_embodiment(
     camera_dict: Mapping[str, object],
     *,
     descriptor: str,
-    arms: Sequence[str | None] = (None,),
     static_meta: dict[str, Any] | None = None,
 ) -> Embodiment:
-    """The canonical embodiment over a remote env proxy, with one set of channels per arm in ``arms``.
+    """The canonical embodiment over a remote env proxy, with one set of channels per arm of the proxy's adapter.
 
-    An unnamed arm keeps the bare channel names; a named arm suffixes them with its name. ``static_meta``
-    adds the robot-model payload when the env server cannot import positronic to emit it via ``robot_meta``.
+    An unnamed arm keeps the bare channel names; a named arm suffixes them with its name. Only an arm in the adapter's
+    ``grip_arms`` has a grip observation and a grip command. ``static_meta`` adds the robot-model payload when the env
+    server cannot import positronic to emit it via ``robot_meta``.
     """
+    arms, grip_arms = proxy.adapter.arms, proxy.adapter.grip_arms
     states = [keys.arm_channel(keys.ROBOT_STATE, arm) for arm in arms]
-    grips = [keys.arm_channel(keys.GRIP, arm) for arm in arms]
+    grips = [keys.arm_channel(keys.GRIP, arm) for arm in grip_arms]
     commanded = [keys.arm_channel(keys.ROBOT_COMMAND, arm) for arm in arms]
-    target_grips = [keys.arm_channel(keys.TARGET_GRIP, arm) for arm in arms]
+    target_grips = [keys.arm_channel(keys.TARGET_GRIP, arm) for arm in grip_arms]
     observations = {
         **{name: Observation(proxy.observations[name], Serializers.robot_state) for name in states},
         **{name: Observation(proxy.observations[name], None) for name in grips},

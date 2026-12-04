@@ -93,10 +93,6 @@ def checkout_of(path: Path) -> Path | None:
     return root if (root / CHECK_FILE).is_file() else None
 
 
-def call_directory(payload: dict) -> Path:
-    return Path(payload.get(hook_payload.CWD) or Path.cwd())
-
-
 @dataclass(frozen=True)
 class Revision:
     """The directory of a pull request call, and the revision that the pull request opens."""
@@ -156,11 +152,11 @@ def pull_request_target(call: bash_command.Invocation, gh_repo_values: list[str]
     if call.dir is None:
         return UNRESOLVED_DIRECTORY
     repo_flag, args = split_flag(args, bash_command.GH_REPO_FLAGS)
-    if names_other_repository([*gh_repo_values, *filter(None, [repo_flag])], Path(call.dir)):
+    if names_other_repository([*gh_repo_values, *filter(None, [repo_flag])], call.dir):
         return OTHER_REPOSITORY
     if command[1] == 'ready':
-        return NAMED_PULL_REQUEST if any(not arg.startswith('-') for arg in args) else Revision(Path(call.dir))
-    return head_revision(Path(call.dir), split_flag(args, HEAD_FLAGS)[0])
+        return NAMED_PULL_REQUEST if any(not arg.startswith('-') for arg in args) else Revision(call.dir)
+    return head_revision(call.dir, split_flag(args, HEAD_FLAGS)[0])
 
 
 def origin_slug(directory: Path) -> str:
@@ -181,7 +177,7 @@ def names_other_repository(gh_repo_values: list[str], directory: Path) -> bool:
 
 def mcp_target(payload: dict) -> Revision | Unchecked:
     """The revision that a GitHub MCP call opens a pull request from."""
-    arguments, directory = hook_payload.tool_input(payload), call_directory(payload)
+    arguments, directory = hook_payload.tool_input(payload), hook_payload.cwd(payload)
     slug = github_repository.mcp_slug(arguments)
     if slug and slug != origin_slug(directory):
         return OTHER_REPOSITORY
@@ -199,7 +195,7 @@ def pull_request_targets(payload: dict) -> list[Revision | Unchecked]:
     # The hook reads each heredoc body as text, such as a pull request body. It only advises, so it can miss a
     # command substitution in an unquoted body.
     calls = bash_command.parse_invocations(
-        command, str(call_directory(payload)), dropped_heredocs=bash_command.ANY_HEREDOC
+        command, hook_payload.cwd(payload), dropped_heredocs=bash_command.ANY_HEREDOC
     )
     # gh also reads `GH_REPO` from the environment of the session, which the hook inherits.
     gh_repo_values = [*filter(None, [os.environ.get(bash_command.GH_REPO_ENV)]), *bash_command.gh_repo_values(command)]
@@ -270,7 +266,7 @@ def advice(payload: dict) -> str | None:
         return '\n\n'.join(texts) or None
     if hook_payload.tool_name(payload) not in EDIT_TOOLS or not hook_payload.target_path(payload):
         return None
-    return edit_advice(payload, (call_directory(payload) / hook_payload.target_path(payload)).resolve())
+    return edit_advice(payload, (hook_payload.cwd(payload) / hook_payload.target_path(payload)).resolve())
 
 
 def main() -> int:

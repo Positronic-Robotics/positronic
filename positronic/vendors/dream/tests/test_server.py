@@ -250,7 +250,8 @@ def test_the_session_keeps_each_chunk_as_answered_and_as_limited(gateway, model,
     model(_request(), session_id='a')
     model.end_session('a')
 
-    chunks = np.load(tmp_path / 'a.npz')
+    with np.load(tmp_path / 'a.npz') as npz:
+        chunks = dict(npz)
     assert chunks['answered'].shape == chunks['limited'].shape == (1, ROWS, 14)
     assert chunks['answered'][0, 0, 0] == pytest.approx(1.5) and chunks['limited'][0, 0, 0] < 1.0
 
@@ -270,7 +271,8 @@ def test_a_chunk_drops_the_rows_that_the_client_plays_before_it_and_keeps_the_ex
     assert len(first) == KEPT and len(second) == KEPT
     calls = _record(tmp_path, 'a')['calls']
     assert [call['dropped'] for call in calls] == [0, 10] and {call['mode'] for call in calls} == {dream_pacing.ASYNC}
-    limited = np.load(tmp_path / 'a.npz')['limited']
+    with np.load(tmp_path / 'a.npz') as npz:
+        limited = npz['limited']
     assert np.isnan(limited[1, :10]).all() and np.isnan(limited[1, 10 + KEPT :]).all()
     np.testing.assert_array_equal(limited[1, 10 : 10 + KEPT], second)
 

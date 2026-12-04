@@ -51,7 +51,8 @@ def _skip_unless_present(bench: mapping.BenchmarkPath) -> None:
 @pytest.mark.parametrize('with_object_image_points', [True, False], ids=['image_points', 'no_image_points'])
 @pytest.mark.parametrize('fixture_path', FIXTURES, ids=lambda path: path.stem)
 def test_recorded_rollout_replays_the_pinned_trajectory(fixture_path: Path, with_object_image_points: bool):
-    fixture = np.load(fixture_path, allow_pickle=False)
+    with np.load(fixture_path, allow_pickle=False) as npz:
+        fixture = dict(npz)
     commands, grips = fixture[fixture_fields.FIELD_COMMANDS], fixture[fixture_fields.FIELD_GRIPS]
     episode_index = int(fixture[fixture_fields.FIELD_EPISODE_INDEX])
     bench = mapping.BenchmarkPath.parse(str(fixture[fixture_fields.FIELD_BENCHMARK_PATH]))
