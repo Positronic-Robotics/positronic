@@ -17,7 +17,7 @@ The wire contract:
   success stays.
 - A clone that terminates freezes, with a zero action, on its verdict until the slowest clone of the batch ends, or
   until its slot resets alone into the batch (``reset_slot``), with the batch's task.
-- ``gt_state`` (``keys.GT_STATE``) holds per slot, for each contact object but the table, its pose (position in the
+- ``gt_state`` (``protocol.GT_STATE``) holds per slot, for each contact object but the table, its pose (position in the
   frame of ``_ENV_IN_WORLD``; rotation in the world frame) and whether the contact sensor of the robot's gripper label
   (``_gripper``) touches it; and RoboLab's progress through each condition chain of the current subtask.
 - ``--task-lib`` adds a task library (``task_catalog``) to the server: its tasks run by name beside the
@@ -506,14 +506,14 @@ class RobolabEnv(EnvProtocol):
 
     @telemetry.traced('gt_state')
     def _gt_state(self, slots: list[int], *, reset: bool) -> list[dict[str, Any]]:
-        """The ``keys.GT_STATE`` entry of each slot of ``slots``: a flat dict from a recorded suffix to its value."""
+        """The ``gt_state`` entry of each slot of ``slots``: a flat dict from a recorded suffix to its value."""
         states: list[dict[str, Any]] = [{} for _ in slots]
         for name in self._objects:
             pos, quat = link_pose.object_pose(self._world, name, self._links)
             poses = torch.cat([pos, quat], dim=-1).cpu().numpy().astype(np.float32)
             poses[:, :3] += self._ENV_IN_WORLD
             for state, slot in zip(states, slots, strict=True):
-                state[f'.{keys.GT_STATE_OBJECTS}.{name}.{keys.GT_STATE_POSE}'] = poses[slot]
+                state[protocol.object_key(name, protocol.GT_STATE_POSE)] = poses[slot]
         for slot, state in zip(slots, states, strict=True):
             # On a reset frame the contact sensor still holds the prior trial's last physics step.
             touched = (
@@ -522,7 +522,7 @@ class RobolabEnv(EnvProtocol):
                 else set(self._world.get_objects_in_contact_with(self._gripper, self._objects, env_id=slot))
             )
             for name in self._objects:
-                state[f'.{keys.GT_STATE_OBJECTS}.{name}.{keys.GT_STATE_GRIPPER_CONTACT}'] = name in touched
+                state[protocol.object_key(name, protocol.GT_STATE_GRIPPER_CONTACT)] = name in touched
             state.update(self._progress(slot))
         return states
 
@@ -544,7 +544,7 @@ class RobolabEnv(EnvProtocol):
     @staticmethod
     def _chain_progress(chains: Any) -> dict[str, bool]:
         """Per condition of each chain that one RoboLab chain machine tracks, whether it is done."""
-        prefix = f'.{keys.GT_STATE_PROGRESS}.{chains.subtask_group_id}'
+        prefix = f'.{protocol.GT_STATE_PROGRESS}.{chains.subtask_group_id}'
         progress = {}
         for group, done in chains.object_completed_table.items():
             for index, ((condition, _score), condition_done) in enumerate(
@@ -566,7 +566,7 @@ class RobolabEnv(EnvProtocol):
                 **arms[slot],
                 **{name: frame[slot].cpu().numpy() for name, frame in images.items()},
                 keys.SUBTASK: subtask[slot],
-                keys.GT_STATE: gt_state,
+                protocol.GT_STATE: gt_state,
             }
             for slot, gt_state in zip(slots, gt_states, strict=True)
         ]
