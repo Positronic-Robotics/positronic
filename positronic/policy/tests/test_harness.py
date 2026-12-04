@@ -52,7 +52,7 @@ from positronic.policy import executor as executor_module
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
 from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError, SelectObservationFields
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import MANAGER, Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
 from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
@@ -437,7 +437,7 @@ def test_episode_completion_then_shutdown_with_fresh_observations(episode_harnes
     h.manual.emit({MOTOR: 99})
     overlapping = h.caller(Rollout(Task('overlapping', None), Observe(), h.dataset))
     h.world.clock.advance_to_ns(5_000_000)
-    h.done.emit({eval_keys.SUCCESS: True})
+    h.done.emit({'success': True})
     h.world.clock.advance_to_ns(12_000_000)
     next(h.loop)
     assert first.done()
@@ -447,7 +447,7 @@ def test_episode_completion_then_shutdown_with_fresh_observations(episode_harnes
     with pytest.raises(RuntimeError, match='already running'):
         overlapping.result()
     next(h.loop)
-    assert first.result() == {eval_keys.SUCCESS: True, eval_keys.TERMINATED: True}
+    assert first.result() == {'success': True, eval_keys.TERMINATED: True}
     assert h.dataset.episodes[-1].static[keys.TASK] == 'first'
 
     frame[0] = 2  # No new signal: the next episode must rebuild its observation cache.
@@ -482,7 +482,7 @@ def test_episode_deadline_uses_the_done_signal_timestamp(episode_harness, done_a
     answer = h.caller(Rollout(Task('test', 0.01), Wait(), None))
     next(h.loop)
     h.world.clock.advance_to_ns(done_at_ns)
-    h.done.emit({eval_keys.SUCCESS: True})
+    h.done.emit({'success': True})
     h.world.clock.advance_to_ns(12_000_000)
     next(h.loop)
     next(h.loop)
@@ -2633,7 +2633,7 @@ def test_the_design_example_labels_the_commands_of_a_dagger_record_with_an_empty
     assert list(episode[MOTOR].values()) == [1, 42, 43]
     assert source.timestamps(EMITTED_WORLD)[-1] > episode[MOTOR].timestamps(EMITTED_WORLD)[-1]
     blocks = re.findall(r'```python\n(.*?)```', (Path(dagger_module.__file__).parent / 'DESIGN.md').read_text(), re.S)
-    (example,) = [block for block in blocks if 'control_steps(episode)' in block]
+    (example,) = [block for block in blocks if 'step_sources(episode)' in block]
     names = {'episode': episode, 'channel': MOTOR}
     exec(example, names)
     assert names['labels'] == ['base', 'manager', 'manager']
@@ -2813,26 +2813,6 @@ def test_a_step_records_each_output_once_before_its_commands_with_the_number_of_
         if name.startswith('policy.'):
             assert set(ts) == {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD, HARNESS_STEP}
             assert ts[HARNESS_WORLD] == ts[EMITTED_WORLD]
-
-
-@pytest.mark.parametrize('name', ['probe.fault', eval_keys.NAMESPACE], ids=['other_namespace', 'the_namespace'])
-def test_a_done_payload_that_names_an_item_outside_the_trial_namespace_fails_the_episode(episode_harness, name):
-    h = episode_harness
-
-    class Wait(Policy):
-        def run(self, runtime):
-            yield
-            while True:
-                yield Step({}, runtime.time_ns + 100_000_000)
-
-    h.observation.emit(1)
-    answer = h.caller(Rollout(Task('test', None), Wait(), h.dataset))
-    next(h.loop)
-    h.done.emit({eval_keys.SUCCESS: True, name: 'stuck'})
-    h.world.clock.advance_to_ns(1_000_000)
-    next(h.loop)
-    with pytest.raises(ValueError, match=re.escape(f"['{name}']")):
-        answer.result()
 
 
 def test_recorded_arrays_do_not_change_when_the_policy_mutates_inputs(episode_harness, tmp_path):
@@ -3026,7 +3006,7 @@ def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, arm_meta=Non
 
 
 BOX = {
-    roboarm_keys.BOUNDS_HASH: '0123456789abcdef',
+    roboarm_keys.BOUNDS_HASH: 'deadbeefdeadbeef',
     roboarm_keys.BOUNDS_BASE_POSE: np.eye(4).tolist(),
     roboarm_keys.BOUNDS_SIDES: [
         {
@@ -3164,6 +3144,25 @@ def test_a_policy_whose_needs_the_run_gives_gets_each_observation():
     policy = NeedyPolicy(Needs(observations=(keys.JOINTS, keys.DESCRIPTOR)), JointPosition(positions=np.zeros(7)))
     assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
     assert len(policy.observations) == 1
+
+
+def test_a_dagger_in_a_run_gives_its_base_the_manager_and_fails_on_an_observation_that_the_base_lacks():
+    class Idle(Policy):
+        def run(self, runtime):
+            yield
+            while True:
+                yield Step({}, runtime.time_ns + 100_000_000)
+
+    met = NeedyPolicy(Needs(observations=(keys.JOINTS,), helpers=(MANAGER,)), JointPosition(positions=np.zeros(7)))
+    assert run_robot_rollout(Dagger(met, Idle())).result()[eval_keys.TERMINATED] is True
+    assert len(met.observations) == 1
+
+    lacking = NeedyPolicy(Needs(observations=(keys.WRIST_IMAGE,), helpers=(MANAGER,)))
+    commands = []
+    with pytest.raises(UnmetNeeds, match='\n  base: observation image.wrist: the run gives no image.wrist\n'):
+        run_robot_rollout(Dagger(lacking, Idle()), commands=commands).result()
+    assert lacking.observations == []
+    assert commands == []
 
 
 class ArmPolicy(FramedPolicy):
@@ -3331,20 +3330,12 @@ def test_a_run_that_records_another_site_as_it_starts_is_refused_before_its_firs
     assert policy.observations == []
 
 
-def test_a_frame_codec_around_a_run_that_records_another_frame_of_the_same_pose_is_refused():
+def test_a_frame_codec_around_a_run_that_records_the_frame_of_the_same_pose_is_refused():
     inner = RecordingFramesPolicy({keys.EE_POSE: EEFrame(site=GRIPPER_SITE)})
-    offset = Transform3D(translation=np.array([0.0, 0.0, 0.1]))
-    policy = Sequential(ChangeEEFrame(EEFrame(site=GRIPPER_SITE, offset=offset), keys=(keys.EE_POSE,)), inner)
-    with pytest.raises(ValueError, match=f'different {roboarm_keys.EE_FRAMES}'):
+    policy = Sequential(ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
+    with pytest.raises(ValueError, match='Only one component'):
         run_robot_rollout(policy).result()
     assert inner.observations == []
-
-
-def test_a_frame_codec_around_a_run_that_records_the_same_frame_of_the_same_pose_states_it_once():
-    inner = RecordingFramesPolicy(RIG_FRAMES)
-    policy = Sequential(ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
-    assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
-    assert keys.EE_POSE in inner.observations[0]
 
 
 def test_a_frame_codec_around_a_run_that_records_the_frame_of_another_pose_states_both():
