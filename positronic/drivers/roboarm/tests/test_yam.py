@@ -1724,7 +1724,7 @@ def test_a_capped_stream_of_fast_moves_near_the_yambox_table_keeps_the_cap_and_t
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
-        # Moves of 0.12 s to 0.35 s between points from 20 mm under the plate top to 50 mm over it
+        # Moves of 0.12 s to 0.35 s between points from 20 mm under the base frame to 50 mm over it
         rng, here, poses = np.random.default_rng(17), start.translation, []
         for _ in range(12):
             there = np.array([rng.uniform(0.2, 0.5), rng.uniform(-0.3, 0.3), rng.uniform(-0.02, 0.05)])
@@ -1783,7 +1783,8 @@ def test_a_gripper_led_into_a_wall_stops_at_it_and_slides_along_it():
     rig.loop.close()
 
 
-def test_a_fast_move_toward_the_table_slows_with_its_gap(monkeypatch):
+@pytest.mark.parametrize('late_s', [0.0, 0.017], ids=['on-time', 'late'])
+def test_a_fast_move_toward_the_table_slows_with_its_gap(monkeypatch, late_s):
     rig = Rig(park_after_idle_s=60.0, obstacles=CLEAR)
     rig.ready()
     above, below = np.array([0.35, -0.10, 0.15]), np.array([0.35, -0.10, -0.10])
@@ -1794,13 +1795,17 @@ def test_a_fast_move_toward_the_table_slows_with_its_gap(monkeypatch):
     def timed_send(joint_pos: np.ndarray) -> None:
         sent_at.append(rig.clock.now())
         send(joint_pos)
+        rig.clock.advance(late_s)  # a tick that takes long, as on a busy computer
 
     monkeypatch.setattr(rig.vendor, 'command_joint_pos', timed_send)
     asked = _stream_poses(rig, [geom.Transform3D(below, _pointing_down())] * 200)
     tips, _ = _gaps(asked)
     approach = -np.diff(tips) / np.diff(sent_at)
+    allowed = CLEAR.approach_rate_per_s * np.maximum(tips[:-1], 0.0)
     # Linearized per tick, the approach keeps to its rate within a rounding of the step
-    assert np.all(approach <= CLEAR.approach_rate_per_s * np.maximum(tips[:-1], 0.0) + 0.02)
+    assert np.all(approach <= allowed + 0.02)
+    far = tips[:-1] > 0.02
+    assert np.max(approach[far] / allowed[far]) > 0.8, 'the approach is slower than its rate'
     assert tips.min() >= -0.001
     assert tips[-1] < 0.003, 'the fingertips stopped short of the table'
     rig.loop.close()

@@ -737,6 +737,10 @@ class _Arm(DriverRun[command.CommandType]):
         self._sent_speed = np.zeros(len(YAM_JOINT_NAMES))
         self._follow = None
 
+    def _since_sent(self) -> float:
+        """The time since the joints sent, within one tick and ``_MAX_CATCH_UP_S``: the time the next step covers."""
+        return min(max(self.clock.now() - self._sent_at, 1 / _CONTROL_HZ), self._MAX_CATCH_UP_S)
+
     def command_target(
         self, joints: np.ndarray, grip: float, receipt: CommandReceipt | None = None, cap: _Cap | None = None
     ) -> None:
@@ -762,7 +766,7 @@ class _Arm(DriverRun[command.CommandType]):
         stop keeps the arm clear."""
         if self._measured_joints is None:
             raise RuntimeError('the arm keeps clear of the obstacles at the joints it reads; read them first')
-        rate = self._obstacles.approach_rate_per_s / _CONTROL_HZ
+        rate = self._obstacles.approach_rate_per_s * (self._since_sent() if cap is None else cap.elapsed)
         gaps = _Gaps(self._kin, self._obstacles, self._base_pose, sent, self._measured_joints)
         # A step whose least approach of a body to an obstacle is no less than this keeps each pair of the two
         keeps = _Gaps.ROUNDING_M - rate * np.maximum(gaps.least, 0.0)
@@ -1322,7 +1326,7 @@ class _Arm(DriverRun[command.CommandType]):
         point = (1 - fraction) * start + fraction * target
         sent = self._sent_joints
         if sent is not None:
-            elapsed = min(max(self.clock.now() - self._sent_at, 1 / _CONTROL_HZ), self._MAX_CATCH_UP_S)
+            elapsed = self._since_sent()
             step, most = point - sent, speed_rad_s * elapsed * (1 + 1e-9)
             point = sent + step * min(1.0, most / max(float(np.max(np.abs(step))), 1e-12))
         self.command_target(point, grip, receipt)
