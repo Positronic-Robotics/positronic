@@ -1,4 +1,4 @@
-"""The round driver: a command that runs DAgger rounds, and the driver of round 0, ``RoundZeroPolicy``::
+"""The round driver: a command that runs DAgger rounds. ``Idle`` drives round 0::
 
     run(
         rig=rig,
@@ -7,7 +7,7 @@
         rounds=3,
         episodes=20,
         output_dir='~/dagger/1',
-        round_0=RoundZeroPolicy('internal'),
+        round_0=Idle('internal'),
         training_licenses=['internal', 'apache-2.0'],
     )
 
@@ -44,7 +44,7 @@ from positronic.policy.keys import LICENSE, TYPE
 from positronic.policy.remote import RemotePolicy
 from positronic.simulator.env_server.launcher import serve_subprocess
 
-# The default time between two steps of ``RoundZeroPolicy``.
+# The default time between two steps of ``Idle``.
 PERIOD_NS = 20_000_000
 # The folders of a DAgger round. The converter and the trainer get them by these names.
 RECORDS = 'records'
@@ -54,11 +54,11 @@ CHECKPOINT = 'checkpoint'
 ROUND_FOLDERS = (RECORDS, TRAINING_DATA, CONVERTED, CHECKPOINT)
 
 
-class RoundZeroPolicy(Policy):
-    """The driver of DAgger round 0. It sends no command, so the arms stay where they are until the teleoperator takes
-    over, and after each hand back."""
+class Idle(Policy):
+    """A policy that sends no command, steps each ``period_ns`` and does not end. It states ``license`` in its
+    ``meta()``."""
 
-    WIRE_NAME = 'dagger_round_0'
+    WIRE_NAME = 'idle'
 
     def __init__(self, license: str, period_ns: int = PERIOD_NS):
         self._license = license
@@ -190,7 +190,7 @@ def _served(model: ModelCommands, checkpoint: Path) -> Iterator[RemotePolicy]:
         yield policy
 
 
-def _policy(index: int, round_0: RoundZeroPolicy, model: ModelCommands, output: Path) -> AbstractContextManager[Policy]:
+def _policy(index: int, round_0: Idle, model: ModelCommands, output: Path) -> AbstractContextManager[Policy]:
     """The policy of DAgger round ``index`` for the context: ``round_0`` in round 0, and in a later round the policy
     server of ``model`` for the checkpoint of the round before."""
     if index == 0:
@@ -220,7 +220,7 @@ def _round(
     model: ModelCommands,
     trainer: Trainer,
     output: Path,
-    round_0: RoundZeroPolicy,
+    round_0: Idle,
     license_rule: LicenseRule,
     data: Sequence[DaggerDataset],
 ) -> list[DaggerDataset]:
@@ -278,7 +278,7 @@ def run(
     rounds: int,
     episodes: int,
     output_dir: str,
-    round_0: RoundZeroPolicy,
+    round_0: Idle,
     training_licenses: Collection[str],
     trainer: Trainer,
 ) -> None:

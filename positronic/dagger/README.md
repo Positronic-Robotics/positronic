@@ -20,8 +20,8 @@ Each round has four steps:
 
 Round `k` writes to the folder `output_dir/round_k`: `records`, `training_data`, `converted` and `checkpoint`.
 
-- **Round 0.** `RoundZeroPolicy`, the `round_0` of `run`, drives round 0. It sends no command, so the arms stay where
-  they are until the teleoperator takes over, and after each hand back. It does not end its run, so an episode ends at
+- **Round 0.** `Idle`, the `round_0` of `run`, drives round 0. It sends no command, so the arms stay where they are
+  until the teleoperator takes over, and after each hand back. It does not end its run, so an episode ends at
   the time limit of its task or at the `done` signal of the rig.
 - **The policy of a Collect step.** `SwitchHold(Dagger(policy, teleoperator), embodiment.commands, step_limits)`.
   `Dagger` ([`policy/dagger.py`](../policy/dagger.py)) runs the policy of the round as its base and the teleoperator as
@@ -69,7 +69,7 @@ server goes under `server` of its source, such as `inference.policy.base.server`
 
 | Source | Identity | License |
 |---|---|---|
-| `base` in round 0 | `RoundZeroPolicy.meta()`: `type` is `dagger_round_0` | The `license` of `round_0` |
+| `base` in round 0 | `Idle.meta()`: `type` is `idle` | The `license` of `round_0` |
 | `base` after round 0 | The metadata of the model server | `license` of `ModelCommands`, which the serve command gets |
 | `manager` | The `meta()` of the teleoperator | The `license` in the `meta()` of the teleoperator |
 

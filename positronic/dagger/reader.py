@@ -63,20 +63,6 @@ def _step_times(used: Collection[Signal], steps: np.ndarray) -> list[Time]:
     ]
 
 
-def _is_observation(name: str, observations: Collection[str]) -> bool:
-    return any(name == base or name.startswith(f'{base}.') for base in observations)
-
-
-def _last_values(record: Episode, name: str, steps: np.ndarray) -> list[Any]:
-    """The last sample of the signal ``name`` of ``record`` at or before each of ``steps``, or ``None`` when the step
-    has none."""
-    if name not in record:
-        return [None] * len(steps)
-    signal = record[name]
-    values = signal.values()
-    return [values[i] if i >= 0 else None for i in _last_at(signal, steps)]
-
-
 def _run(
     record: Episode,
     steps: np.ndarray,
@@ -103,6 +89,20 @@ def _run(
         data[keys.TASK] = instruction
     data.update({name: signals[name].time[times] for name in used})
     return EpisodeContainer(data)
+
+
+def _is_observation(name: str, observations: Collection[str]) -> bool:
+    return any(name == base or name.startswith(f'{base}.') for base in observations)
+
+
+def _last_values(record: Episode, name: str, steps: np.ndarray) -> list[Any]:
+    """The last sample of the signal ``name`` of ``record`` at or before each of ``steps``, or ``None`` when the step
+    has none."""
+    if name not in record:
+        return [None] * len(steps)
+    signal = record[name]
+    values = signal.values()
+    return [values[i] if i >= 0 else None for i in _last_at(signal, steps)]
 
 
 def teleoperator_runs(record: Episode, observations: Collection[str], labels: Sequence[str]) -> list[Episode]:

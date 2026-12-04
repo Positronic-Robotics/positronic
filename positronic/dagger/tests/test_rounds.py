@@ -14,16 +14,7 @@ import pimm
 from positronic import geom, keys
 from positronic.dagger import DAGGER_ROUND, RECORD_UID
 from positronic.dagger.license import NO_LICENSE
-from positronic.dagger.rounds import (
-    LocalTrainer,
-    ModelCommands,
-    Rig,
-    RoundZeroPolicy,
-    Station,
-    Trainer,
-    round_folders,
-    run,
-)
+from positronic.dagger.rounds import Idle, LocalTrainer, ModelCommands, Rig, Station, Trainer, round_folders, run
 from positronic.dagger.tests import rigs, stub_model
 from positronic.dagger.tests.records import owners
 from positronic.dataset.episode import META_UID
@@ -50,12 +41,12 @@ _STUB_MODEL = ModelCommands(
 )
 _NO_MODEL = ModelCommands(labels=_LABELS, convert=('true',), train=('true',), serve=('true',), license='test')
 _LOCAL_TRAINER = LocalTrainer()
-_ROUND_0 = RoundZeroPolicy('test')
+_ROUND_0 = Idle('test')
 
 
-def test_the_round_0_policy_sends_no_command_and_steps_at_its_period():
+def test_idle_sends_no_command_and_steps_at_its_period():
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    policy_run = runtime.start(RoundZeroPolicy('test', period_ns=5_000_000))
+    policy_run = runtime.start(Idle('test', period_ns=5_000_000))
     obs = {keys.JOINTS: np.array([0.1, 0.2]), keys.GRIP: 0.3}
     for _ in range(3):
         assert policy_run.send(obs) == Step({}, 5_000_000)
@@ -135,7 +126,7 @@ def _run(
     rounds: int = 2,
     episodes: int = 1,
     model: ModelCommands = _NO_MODEL,
-    round_0: RoundZeroPolicy = _ROUND_0,
+    round_0: Idle = _ROUND_0,
     training_licenses=('test',),
     trainer: Trainer = _LOCAL_TRAINER,
 ) -> Path:
@@ -168,8 +159,8 @@ def test_a_run_refuses_a_folder_that_has_files(tmp_path):
     [
         (_Holds(), {'training_licenses': ('test', NO_LICENSE)}, 'missing license'),
         (_Holds(), {'training_licenses': ()}, 'No license allows training'),
-        (_Holds(), {'round_0': RoundZeroPolicy('gpl-3.0')}, "not have 'gpl-3.0', the license of the round 0 policy"),
-        (_Holds(), {'round_0': RoundZeroPolicy(NO_LICENSE)}, 'The round 0 policy states no license'),
+        (_Holds(), {'round_0': Idle('gpl-3.0')}, "not have 'gpl-3.0', the license of the round 0 policy"),
+        (_Holds(), {'round_0': Idle(NO_LICENSE)}, 'The round 0 policy states no license'),
         (_Holds(license='gpl-3.0'), {}, "not have 'gpl-3.0', the license of the teleoperator"),
         (_Holds(license=NO_LICENSE), {}, 'The teleoperator states no license'),
         (_Holds(), {'model': replace(_NO_MODEL, license='gpl-3.0')}, "not have 'gpl-3.0', the license of the model"),
@@ -415,7 +406,7 @@ def test_in_round_0_the_teleoperator_takes_over_from_the_round_0_policy_once(rou
     record = _record(rounds, 0)
 
     base = f'{policy_keys.POLICY_META}.{BASE}'
-    assert record[f'{base}.{policy_keys.TYPE}'] == RoundZeroPolicy.WIRE_NAME
+    assert record[f'{base}.{policy_keys.TYPE}'] == Idle.WIRE_NAME
     assert record[f'{base}.{policy_keys.LICENSE}'] == 'test'
     assert owners(record) == [BASE, MANAGER]
 
