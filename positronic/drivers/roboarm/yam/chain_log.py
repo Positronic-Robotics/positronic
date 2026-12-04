@@ -50,13 +50,6 @@ class MotorStatus(enum.IntEnum):
     OVERLOAD = 0xE
 
 
-_KNOWN_STATUSES = frozenset(MotorStatus)
-
-
-def _status_text(status: int) -> str:
-    return f'{status:#x} {MotorStatus(status).name}' if status in _KNOWN_STATUSES else f'{status:#x}'
-
-
 class CanErrorClass(enum.IntFlag):
     """The error class in the CAN ID of a SocketCAN error frame (``linux/can/error.h``)."""
 
@@ -214,6 +207,13 @@ def _log_past_mute(threshold: int, level: int, message: str) -> None:
     if level >= threshold:
         path, line, function, _ = logger.findCaller()
         logger.handle(logger.makeRecord(logger.name, level, path, line, message, (), None, function))
+
+
+_KNOWN_STATUSES = frozenset(MotorStatus)
+
+
+def _status_text(status: int) -> str:
+    return f'{status:#x} {MotorStatus(status).name}' if status in _KNOWN_STATUSES else f'{status:#x}'
 
 
 def _answers_text(statuses: list[int | None]) -> str:

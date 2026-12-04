@@ -1536,14 +1536,6 @@ def test_a_parked_shutdown_disables_the_motors_after_it_closes_the_chain(rig, mo
     assert opened[0].opened_with == {'channel': 'can_arm', 'control_mode': 'mit', 'name': 'power-off'}
 
 
-def test_a_parked_shutdown_writes_the_chain_log_lines_that_wait_for_their_time(rig, motors, reporter, caplog):
-    """The process can exit after the power-off, and the log thread is a daemon, so a line due later is lost."""
-    reporter.submit(functools.partial(chain_log.logger.warning, 'a line due in 1 s'), at=time.monotonic() + 1.0)
-    rig.raise_arm()
-    rig.finish()
-    assert 'a line due in 1 s' in _chain_log_lines(caplog)
-
-
 def test_a_motor_that_will_not_answer_leaves_the_others_disabled(rig, motors, caplog):
     opened, refuses = motors
     refuses.add(3)
@@ -2900,6 +2892,14 @@ def reporter(monkeypatch, tmp_path, caplog):
     monkeypatch.setattr(chain_log, '_NET_DEVICES', tmp_path)
     monkeypatch.setattr(chain_log, '_TX_RECHECK_S', 0.0)
     return lines
+
+
+def test_a_parked_shutdown_writes_the_chain_log_lines_that_wait_for_their_time(rig, motors, reporter, caplog):
+    """The process can exit after the power-off, and the log thread is a daemon, so a line due later is lost."""
+    reporter.submit(functools.partial(chain_log.logger.warning, 'a line due in 1 s'), at=time.monotonic() + 1.0)
+    rig.raise_arm()
+    rig.finish()
+    assert 'a line due in 1 s' in _chain_log_lines(caplog)
 
 
 class FakeEnablingChain:
