@@ -65,6 +65,7 @@ jobs:
               - positronic/drivers/roboarm/tests/yam_harness.py
               - positronic/drivers/roboarm/tests/menagerie_judge.py
               - positronic/drivers/roboarm/tests/test_yam_harness.py
+              - positronic/drivers/roboarm/tests/test_yam_guard.py
               - positronic/drivers/roboarm/tests/menagerie_i2rt_yam/**
               - positronic/assets/i2rt_yam/**
 
@@ -126,7 +127,9 @@ jobs:
       - name: Run the YAM harness
         env:
           YAM_HARNESS_CASES: 100
-        run: uv run pytest -n 4 --timeout=600 positronic/drivers/roboarm/tests/test_yam_harness.py
+        run: >-
+          uv run pytest -n 4 --timeout=600 positronic/drivers/roboarm/tests/test_yam_harness.py
+          positronic/drivers/roboarm/tests/test_yam_guard.py
   gstreamer:
     needs: changes
     if: needs.changes.outputs.code == 'true'
