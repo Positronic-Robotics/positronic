@@ -52,7 +52,6 @@ class CommandTuning:
     # How long the grip closes, from the first observed grip past ``open_grip``, before the expert checks that it holds
     # the object.
     close_sec: float = 0.6
-    open_sec: float = 0.6  # how long the grip opens before the expert checks where the object is
 
 
 def yaw(rotation: geom.Rotation) -> float:
