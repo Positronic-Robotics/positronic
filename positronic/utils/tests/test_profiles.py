@@ -2,7 +2,13 @@ import os
 import subprocess
 import sys
 
-from positronic.utils import write_store_profile
+from positronic.utils import (
+    POS3_PROFILES_FILE_ENV,
+    STORE_ACCESS_KEY_ID_ENV,
+    STORE_ENDPOINT_ENV,
+    STORE_SECRET_ACCESS_KEY_ENV,
+    write_store_profile,
+)
 
 
 def test_registration_reaches_every_import_path():
@@ -20,15 +26,17 @@ def test_registration_reaches_every_import_path():
 
 
 _STORE_ENV = {
-    'POSITRONIC_STORE_ENDPOINT': 'https://store.example.com',
-    'POSITRONIC_STORE_ACCESS_KEY_ID': 'TESTKEYID0000000000A',
-    'POSITRONIC_STORE_SECRET_ACCESS_KEY': 'test/secret+value=with%chars',
+    STORE_ENDPOINT_ENV: 'https://store.example.com',
+    STORE_ACCESS_KEY_ID_ENV: 'TESTKEYID0000000000A',
+    STORE_SECRET_ACCESS_KEY_ENV: 'test/secret+value=with%chars',
 }
+
+_SET_PROFILES_FILE = '/etc/pos3/profiles.toml'
 
 
 def test_store_profile_from_the_environment_resolves_in_a_fresh_process():
     # A serverless job sets only the three variables; importing positronic.utils must make s3://store@... resolve.
-    env = {k: v for k, v in os.environ.items() if k != 'POS3_PROFILES_FILE'} | _STORE_ENV
+    env = {k: v for k, v in os.environ.items() if k != POS3_PROFILES_FILE_ENV} | _STORE_ENV
     code = (
         'import os, stat\nimport positronic.utils\nfrom pos3.profiles import _resolve_profile\n'
         'p = _resolve_profile("store")\n'
@@ -42,13 +50,13 @@ def test_store_profile_from_the_environment_resolves_in_a_fresh_process():
 
 
 def test_store_profile_keeps_a_profiles_file_that_is_set():
-    environ = {**_STORE_ENV, 'POS3_PROFILES_FILE': '/etc/pos3/profiles.toml'}
+    environ = {**_STORE_ENV, POS3_PROFILES_FILE_ENV: _SET_PROFILES_FILE}
     write_store_profile(environ)
-    assert environ['POS3_PROFILES_FILE'] == '/etc/pos3/profiles.toml'
+    assert environ[POS3_PROFILES_FILE_ENV] == _SET_PROFILES_FILE
 
 
 def test_store_profile_needs_the_endpoint_and_both_keys():
     for missing in _STORE_ENV:
         environ = {k: v for k, v in _STORE_ENV.items() if k != missing}
         write_store_profile(environ)
-        assert 'POS3_PROFILES_FILE' not in environ
+        assert POS3_PROFILES_FILE_ENV not in environ
