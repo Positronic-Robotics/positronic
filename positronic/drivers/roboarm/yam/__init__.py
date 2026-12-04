@@ -1,10 +1,11 @@
 """The i2rt YAM arm: the driver in `driver`, its FK/IK in `kinematics`, its settle tuning in `settle`, how its gripper
 closes on an object in `grasp`, the torque it asks i2rt to add in `compensation`, the log of its CAN chain in
-`chain_log`, the temperature limits of its motors in `heat`."""
+`chain_log`, the temperature limits of its motors in `heat`, and a read of the registers of a motor in
+`motor_registers`."""
 
 import importlib
 
-_SUBMODULES = ('driver', 'kinematics', 'settle', 'grasp', 'compensation', 'chain_log', 'heat')
+_SUBMODULES = ('driver', 'kinematics', 'settle', 'grasp', 'compensation', 'chain_log', 'heat', 'motor_registers')
 
 
 def __getattr__(name: str):
