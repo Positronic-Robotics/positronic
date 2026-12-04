@@ -9,7 +9,10 @@ import importlib.util
 import sys
 import types
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from enum import Enum
+
+import numpy as np
 
 FRANKA = 'positronic_franka'
 I2RT = 'i2rt'
@@ -60,6 +63,24 @@ def _franka() -> list[types.ModuleType]:
             self.max_tool_point_speed = max_tool_point_speed
             self.tool_point = list(tool_point)
 
+    class SideKind(Enum):
+        SURFACE = 0
+        VIRTUAL = 1
+
+    @dataclass(frozen=True)
+    class Side:
+        name: str
+        kind: SideKind
+        n: np.ndarray
+        d: float
+        pad_allowance: float = field(kw_only=True)
+        rigid_allowance: float = field(kw_only=True)
+
+    @dataclass(frozen=True)
+    class WorkspaceBounds:
+        sides: list[Side]
+        base_pose: np.ndarray = field(default_factory=lambda: np.eye(4))
+
     class ControlHeldElsewhere(RuntimeError):
         def __init__(self, host: str, holder: str | None):
             super().__init__(host, holder)
@@ -73,6 +94,9 @@ def _franka() -> list[types.ModuleType]:
     vendor = _module(
         f'{FRANKA}._franka',
         GoalStatus=GoalStatus,
+        SideKind=SideKind,
+        Side=Side,
+        WorkspaceBounds=WorkspaceBounds,
         Goal=object,
         State=object,
         Robot=object,
