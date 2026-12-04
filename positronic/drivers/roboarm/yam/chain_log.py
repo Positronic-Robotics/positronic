@@ -365,7 +365,8 @@ def log_error_frames(interface: object, channel: str) -> None:
 
 # A ring row holds per motor the command of the tick in the joint frame, then the reply in the motor frame
 _COMMAND_COLUMNS = ('q_cmd', 'dq_cmd', 'tau_cmd', 'kp', 'kd')
-_REPLY_COLUMNS = ('q', 'dq', 'tau', 'temp_mos', 'temp_rotor')
+_TEMP_MOS, _TEMP_ROTOR = 'temp_mos', 'temp_rotor'
+_REPLY_COLUMNS = ('q', 'dq', 'tau', _TEMP_MOS, _TEMP_ROTOR)
 _COLUMNS = len(_COMMAND_COLUMNS) + len(_REPLY_COLUMNS)
 
 
@@ -395,7 +396,7 @@ def _motor_text(snapshot: _Snapshot, motor: int, newest: list[float] | None) -> 
     if newest is not None:
         values = _motor_values(newest, motor)
         text += (
-            f'; newest tick: MOS {values["temp_mos"]:.0f} C, rotor {values["temp_rotor"]:.0f} C, kp {values["kp"]:g}, '
+            f'; newest tick: MOS {values[_TEMP_MOS]:.0f} C, rotor {values[_TEMP_ROTOR]:.0f} C, kp {values["kp"]:g}, '
             f'kd {values["kd"]:g}, dq_cmd {values["dq_cmd"]:+.3f}'
         )
     return text
@@ -459,8 +460,8 @@ def _log_temperatures(loop: _CanLoop, newest: list[float], peak_mos: list[float]
     for i, (motor_id, _) in enumerate(loop.motor_list):
         values = _motor_values(newest, i)
         motors.append(
-            f'motor {motor_id} MOS {values["temp_mos"]:.0f} ({peak_mos[i]:.0f}), '
-            f'rotor {values["temp_rotor"]:.0f} ({peak_rotor[i]:.0f})'
+            f'motor {motor_id} MOS {values[_TEMP_MOS]:.0f} ({peak_mos[i]:.0f}), '
+            f'rotor {values[_TEMP_ROTOR]:.0f} ({peak_rotor[i]:.0f})'
         )
     logger.info(
         f'CAN chain {loop.channel}, motor temperatures in C at the newest tick (peak since the line before): '
@@ -477,7 +478,7 @@ def _log_motor_fault(loop: _CanLoop, motor: int, status: int, newest: list[float
         text += '; no reading before the fault'
     else:
         values = _motor_values(newest, motor)
-        text += f'; last reading before the fault: MOS {values["temp_mos"]:.0f} C, rotor {values["temp_rotor"]:.0f} C'
+        text += f'; last reading before the fault: MOS {values[_TEMP_MOS]:.0f} C, rotor {values[_TEMP_ROTOR]:.0f} C'
     logger.error(text)
 
 
