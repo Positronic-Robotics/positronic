@@ -67,7 +67,7 @@ from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.control import CONTROL_LAST_HELP_ANSWER, CONTROL_SOURCE, CONTROL_WAITING_HELP, NO_SOURCE
 from positronic.policy.dagger import Dagger
 from positronic.policy.executor import Executor
-from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult
+from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
 from positronic.policy.keys import ANSWER, END
 from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.remote import RemotePolicy, declared_stack
@@ -1116,10 +1116,10 @@ def test_the_client_stack_carries_the_waiting_help_request_to_the_service_and_th
     assert protocol.HelpFields.WIRE_NAME in json.dumps(stack)
     fields = from_spec(protocol.HelpFields().to_spec())
     assert isinstance(fields, protocol.HelpFields)
-    waiting = {CONTROL_WAITING_HELP: APPROVE.model_dump_json()}
+    waiting = {CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
     assert fields.encode({**OBS, **waiting}) == waiting
     assert fields.encode(OBS) == {}
-    press = AnswerPress(answer=HelpAnswer.NO, time=7).to_commands()
+    press = AnswerPress(answer=HelpAnswer.NO, time=7, n=1).to_commands()
     target = ROBOT_POSE.as_vector(geom.Rotation.Representation.QUAT).tolist()
     assert fields.decode([{**press, ACTION: target}, {ACTION: target}]) == [press, {}]
 
@@ -1406,14 +1406,13 @@ def test_b_and_the_stick_answer_only_an_approve_request_and_each_later_element_h
     service, socket_path, connect
 ):
     connection = _readied_connection(service, socket_path, connect)
-    approve = {**FRAME_REQUEST, CONTROL_WAITING_HELP: APPROVE.model_dump_json()}
-    takeover = {**FRAME_REQUEST, CONTROL_WAITING_HELP: TAKEOVER.model_dump_json()}
-    other = {
-        **FRAME_REQUEST,
-        CONTROL_WAITING_HELP: Help(kind=HelpKind.APPROVE, reason='Is the lid on?').model_dump_json(),
-    }
-    # A press for a request answers nothing when the next frame request holds another request.
-    for asked, then in ((FRAME_REQUEST, FRAME_REQUEST), (takeover, takeover), (approve, takeover), (approve, other)):
+    approve, takeover, again = (
+        {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=request, n=n).model_dump_json()}
+        for request, n in ((APPROVE, 1), (TAKEOVER, 1), (APPROVE, 2))
+    )
+    # A press for a request answers nothing when the next frame request holds another request, also the same `Help`
+    # with a new number.
+    for asked, then in ((FRAME_REQUEST, FRAME_REQUEST), (takeover, takeover), (approve, takeover), (approve, again)):
         connection.frame(asked)
         for down in (_buttons(b=1.0), _buttons(stick=1.0)):
             _take(service, down)
@@ -1426,7 +1425,8 @@ def test_b_and_the_stick_answer_only_an_approve_request_and_each_later_element_h
     time.sleep(HOLD_SEC + 0.05)
     _take(service, _buttons(stick=1.0))
     answered = connection.frame(approve)
-    assert AnswerPress.model_validate(answered[ANSWER]).answer is HelpAnswer.NO
+    press = AnswerPress.model_validate(answered[ANSWER])
+    assert (press.answer, press.n) == (HelpAnswer.NO, 1)
     assert service.phase is Phase.RUNNING, 'the press that answers does not give up'
     assert connection.frame(FRAME_REQUEST) == answered
     assert badge not in service.view_text().lines

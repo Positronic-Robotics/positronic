@@ -51,7 +51,7 @@ from positronic.policy.codecs import (
 from positronic.policy.codecs.image import image_observation
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.control import CONTROL_WAITING_HELP
-from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind
+from positronic.policy.help import AnswerPress, HelpAnswer, HelpKind, WaitingHelp
 from positronic.policy.keys import END
 from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.sequential import Sequential
@@ -389,7 +389,7 @@ class TeleopService:
         # before it plays.
         self._end: dict[str, Any] | None = None
         # The help request that waits, from the last frame request
-        self._help: Help | None = None
+        self._help: WaitingHelp | None = None
         # The last answer press of the trial. Each later frame element has it, so a dropped element loses no press.
         self._press: AnswerPress | None = None
         # The `time.monotonic()` instant until which a new session resumes this trial, after its session dropped
@@ -480,7 +480,7 @@ class TeleopService:
                 if self._phase is Phase.READY_WAIT and self._ready is None:
                     self._ready = button_map.ready_answer(state, now_ns)
                 elif self._phase is Phase.RUNNING:
-                    answers = self._help is not None and self._help.kind is HelpKind.APPROVE
+                    answers = self._help is not None and self._help.request.kind is HelpKind.APPROVE
                     self._events += [(controller, event) for event in button_map.events(state, now_ns, answers)]
                 else:
                     button_map.observe(state, now_ns)
@@ -727,7 +727,7 @@ class TeleopService:
         connection_lost: frozenset[str | None]
         names: tuple[str, ...]
         images: Mapping[str, np.ndarray]
-        help: Help | None
+        help: WaitingHelp | None
 
     def view_text(self, task: bool = True) -> ViewText:
         """The text of the headset view in the state of the trial. A running trial shows its task only with ``task``."""
@@ -790,9 +790,9 @@ class TeleopService:
         request: tuple[str | Badge, ...] = ()
         ends: tuple[str, ...] = ('Hold B: Complete. Hold the stick: Give up',)
         if snapshot.help is not None:
-            approve = snapshot.help.kind is HelpKind.APPROVE
+            approve = snapshot.help.request.kind is HelpKind.APPROVE
             how = 'Press B: Yes. Press the stick: No' if approve else 'Control on: help. Control off: hand back'
-            request = (Badge('Help request', self.HELP_COLOUR), snapshot.help.reason, how)
+            request = (Badge('Help request', self.HELP_COLOUR), snapshot.help.request.reason, how)
             # A press of B or of the stick answers an approve request, so it does not hold.
             ends = () if approve else ends
         lines = (*request, *self._control_lines(snapshot.controls, snapshot.connection_lost), *ends)
@@ -898,7 +898,7 @@ class TeleopService:
             self._task = str(request[TASK])
             waiting = request.get(CONTROL_WAITING_HELP)
             # The presses since the last frame answer the request that the last frame showed.
-            asked, self._help = self._help, None if waiting is None else Help.model_validate_json(waiting)
+            asked, self._help = self._help, None if waiting is None else WaitingHelp.model_validate_json(waiting)
             assert self._trackers, 'a running trial has the clutches of its Ready'
             robot_poses = {
                 arm: geom.Transform3D.from_vector(np.asarray(request[keys.arm_channel(EE_POSE, arm)]), QUAT)
@@ -953,7 +953,7 @@ class TeleopService:
         sample: _Sample | None,
         events: Sequence[tuple[str, Event]],
         robot_poses: Mapping[str | None, geom.Transform3D],
-        asked: Help | None,
+        asked: WaitingHelp | None,
     ) -> dict[str, Any]:
         """The frame element of ``sample`` and ``events``. Control of each arm starts from its pose in
         ``robot_poses``, so the robot does not jump. An answer in ``events`` counts only while ``asked`` still waits.
@@ -966,8 +966,8 @@ class TeleopService:
                     return self._end_trial(PolicyEnd.GIVE_UP, 'hold the stick: Give up')
                 case Event.YES | Event.NO if asked is not None and asked == self._help:
                     answer = HelpAnswer.YES if event is Event.YES else HelpAnswer.NO
-                    self._press = AnswerPress(answer=answer, time=time.monotonic_ns())
-                    self._log(f'Answer {answer} to the help request: {asked.reason}')
+                    self._press = AnswerPress(answer=answer, time=time.monotonic_ns(), n=asked.n)
+                    self._log(f'Answer {answer} to the help request {asked.n}: {asked.request.reason}')
         element = {} if self._press is None else self._press.to_commands()
         for arm, pose in robot_poses.items():
             target = self._drive_arm(arm, sample, events, pose)

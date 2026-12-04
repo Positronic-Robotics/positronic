@@ -6,6 +6,9 @@ The base asks with a `Help` in its commands, and repeats the request until it ob
 waits, the rig gets no commands and the record names the source `none`. The person presses yes on the first request.
 On the second request, the person takes over for two steps and hands back. The person reads the request from a frame
 request and sends the press in a frame element through `HelpFields`, the codec of the teleop service.
+
+Each press names the number `n` of the request that it answers. A late second press for the first request comes on the
+first step of the second request, as a frame reply that was on its way. It ends nothing, and the rig holds.
 """
 
 from contextlib import closing
@@ -21,7 +24,7 @@ from positronic.policy.control import (
 )
 from positronic.policy.dagger import Dagger
 from positronic.policy.executor import Executor
-from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpResult
+from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpResult, WaitingHelp
 from positronic.teleop.protocol import HelpFields
 
 APPROVE = Help(kind=HelpKind.APPROVE, reason='Is the cup in the gripper?')
@@ -49,17 +52,21 @@ class Base(Policy):
 
 
 class Person(Policy):
-    """Press yes on an ``approve`` request. On a ``takeover`` request, drive two steps and hand back."""
+    """Press yes on an ``approve`` request. On a ``takeover`` request, press yes for the first request late, then drive
+    two steps and hand back."""
 
     def run(self, runtime):
-        obs, driven = (yield), 0
+        obs, driven, late = (yield), 0, False
         while True:
-            waiting = FRAME.encode(dict(obs)).get(CONTROL_WAITING_HELP)
-            request = None if waiting is None else Help.model_validate_json(waiting)
-            if request is not None and request.kind is HelpKind.APPROVE:
-                element = AnswerPress(answer=HelpAnswer.YES, time=1).to_commands()
+            field = FRAME.encode(dict(obs)).get(CONTROL_WAITING_HELP)
+            waiting = None if field is None else WaitingHelp.model_validate_json(field)
+            if waiting is not None and waiting.request.kind is HelpKind.APPROVE:
+                element = AnswerPress(answer=HelpAnswer.YES, time=1, n=waiting.n).to_commands()
                 obs = yield Step(FRAME.decode(element), 10)
-            elif request is not None and driven < 2:
+            elif waiting is not None and not late:
+                late, element = True, AnswerPress(answer=HelpAnswer.YES, time=2, n=1).to_commands()
+                obs = yield Step(FRAME.decode(element), 10)
+            elif waiting is not None and driven < 2:
                 driven += 1
                 obs = yield Step({'joint': 1.0 + 0.1 * driven}, 10)
             else:
@@ -69,7 +76,7 @@ class Person(Policy):
 def main() -> list[Step | None]:
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         with closing(runtime.start(Dagger(Base(), Person()))) as run:
-            steps = [run.send({}) for _ in range(9)]
+            steps = [run.send({}) for _ in range(10)]
     for i, step in enumerate(steps, start=1):
         assert step is not None
         record = ''

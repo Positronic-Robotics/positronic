@@ -1,4 +1,4 @@
-"""`ask_for_help.py` runs, and its record shows the hold, the answer, the takeover and the hand back."""
+"""`ask_for_help.py` runs, and its record shows the hold, the answer, the late press, the takeover and the hand back."""
 
 import runpy
 from pathlib import Path
@@ -13,7 +13,7 @@ APPROVE = Help(kind=HelpKind.APPROVE, reason='Is the cup in the gripper?')
 TAKEOVER = Help(kind=HelpKind.TAKEOVER, reason='The cup slipped')
 
 
-def test_the_rig_holds_while_each_request_waits_and_the_record_has_each_request_and_result(capsys):
+def test_the_rig_holds_while_each_request_waits_also_at_a_late_press_and_the_record_has_each_request_and_result(capsys):
     steps = runpy.run_path(str(SCRIPT))['main']()
     answered = HelpResult(request=APPROVE, outcome=HelpOutcome.ANSWERED, answer=HelpAnswer.YES, n=1)
     handed_back = HelpResult(request=TAKEOVER, outcome=HelpOutcome.HANDED_BACK, n=2)
@@ -23,6 +23,7 @@ def test_the_rig_holds_while_each_request_waits_and_the_record_has_each_request_
         Step({}, 10, {CONTROL_SOURCE: BASE, CONTROL_HELP_ANSWER: answered.model_dump_json()}),
         Step({'joint': 0.5}, 10, {CONTROL_SOURCE: BASE}),
         Step({}, 10, {CONTROL_SOURCE: NO_SOURCE, CONTROL_HELP: TAKEOVER.model_dump_json()}),
+        Step({}, 10, {CONTROL_SOURCE: NO_SOURCE}),
         Step({'joint': 1.1}, 10, {CONTROL_SOURCE: MANAGER}),
         Step({'joint': 1.2}, 10, {CONTROL_SOURCE: MANAGER}),
         Step({}, 10, {CONTROL_SOURCE: BASE, CONTROL_HELP_ANSWER: handed_back.model_dump_json()}),
@@ -34,8 +35,9 @@ def test_the_rig_holds_while_each_request_waits_and_the_record_has_each_request_
         'step 3: base {} | ends answered',
         "step 4: base {'joint': 0.5}",
         'step 5: none {} | asks takeover',
-        "step 6: manager {'joint': 1.1}",
-        "step 7: manager {'joint': 1.2}",
-        'step 8: base {} | ends handed_back',
-        "step 9: base {'joint': 0.9}",
+        'step 6: none {}',
+        "step 7: manager {'joint': 1.1}",
+        "step 8: manager {'joint': 1.2}",
+        'step 9: base {} | ends handed_back',
+        "step 10: base {'joint': 0.9}",
     ]
