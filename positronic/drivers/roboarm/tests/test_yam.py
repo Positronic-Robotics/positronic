@@ -2888,7 +2888,7 @@ class FakeReporter:
 
     def drain(self, timeout):
         self.run()
-        return True
+        return chain_log.DrainOutcome.WRITTEN
 
 
 @pytest.fixture
@@ -3187,15 +3187,21 @@ def test_a_drain_waits_until_a_call_that_waits_for_its_time_has_run():
     reporter = chain_log._Reporter()
     ran = threading.Event()
     reporter.submit(ran.set, at=time.monotonic() + 0.2)
-    assert reporter.drain(5.0)
+    assert reporter.drain(5.0) is chain_log.DrainOutcome.WRITTEN
     assert ran.is_set()
+
+
+def test_a_drain_that_ends_before_a_waiting_call_has_run_says_it_timed_out():
+    reporter = chain_log._Reporter()
+    reporter.submit(lambda: None, at=time.monotonic() + 5.0)
+    assert reporter.drain(0.1) is chain_log.DrainOutcome.TIMED_OUT
 
 
 def test_a_drain_with_no_waiting_call_returns_at_once():
     reporter = chain_log._Reporter()
     reporter.submit(lambda: None, at=time.monotonic() - 1.0)
     start = time.monotonic()
-    assert reporter.drain(5.0)
+    assert reporter.drain(5.0) is chain_log.DrainOutcome.WRITTEN
     assert time.monotonic() - start < 0.5
 
 
@@ -3217,7 +3223,7 @@ def test_a_call_submitted_while_a_slow_line_runs_runs_before_a_later_call_that_w
     reporter.submit(lambda: ran.append('earlier'), at=start + 0.1)
     threading.Event().wait(0.3)  # both calls are due when the slow line ends
     release.set()
-    assert reporter.drain(5.0)
+    assert reporter.drain(5.0) is chain_log.DrainOutcome.WRITTEN
     assert ran == ['earlier', 'later']
 
 

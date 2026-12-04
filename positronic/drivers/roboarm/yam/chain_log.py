@@ -140,6 +140,13 @@ class _CanLoop(Protocol):
     _set_commands: Callable[[list[_Command]], list[_Reply]]
 
 
+class DrainOutcome(enum.Enum):
+    """How a drain of the chain log ended."""
+
+    WRITTEN = 'written'  # each call submitted before the drain ran
+    TIMED_OUT = 'timed_out'  # the timeout passed first
+
+
 class _Reporter:
     """One thread that runs the log calls of every chain, so that no control loop formats or writes a line. The calls
     run in the order of their monotonic times."""
@@ -180,13 +187,13 @@ class _Reporter:
             self._latest = max(self._latest, at)
             self._calls.put((at, call))
 
-    def drain(self, timeout: float) -> bool:
+    def drain(self, timeout: float) -> DrainOutcome:
         """Wait until each call submitted before this one has run, for at most ``timeout`` seconds. The thread is a
         daemon, so a process that exits first loses the calls that are not due yet."""
         drained = threading.Event()
         with self._lock:  # no call may come between the read of the latest time and the put; one put that never blocks
             self._calls.put((self._latest, drained.set))  # the submit order puts it after the calls of the same time
-        return drained.wait(timeout)
+        return DrainOutcome.WRITTEN if drained.wait(timeout) else DrainOutcome.TIMED_OUT
 
 
 @functools.cache
@@ -197,7 +204,7 @@ def _reporter() -> _Reporter:
 def drain() -> None:
     """Write each line of the chain log that waits for its time, or wait ``_DRAIN_S`` at most. Call it before the
     process exits."""
-    if not _reporter().drain(_DRAIN_S):
+    if _reporter().drain(_DRAIN_S) is DrainOutcome.TIMED_OUT:
         logger.warning(f'The YAM CAN chain log wrote not all of its lines in {_DRAIN_S:g} s')
 
 
