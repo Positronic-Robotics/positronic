@@ -13,6 +13,10 @@ signal files. The RoboLab labeler also reads the subtasks that the trial complet
 signal, and the ABC progress reader reads ABC's progress from the `task_eval.reward` signal. `eval_vocabulary.episode` names the files, the keys and that signal. `eval_vocabulary.timeline`
 names the timelines whose columns hold those times, and the order in which a reader picks one.
 
+An episode can hold three verdicts: the operator's `eval.outcome`, a provisional automatic verdict and a final
+label that review gives. `eval_vocabulary.verdict.verdict_of` returns the verdict of the first record in an order
+that holds one, with its source and its format version.
+
 This distribution defines those words once. It depends on nothing, so any of those
 programs installs it alone.
 
