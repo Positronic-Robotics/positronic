@@ -35,6 +35,8 @@ class SelectObservationFields(Codec):
     the input lacks gives no field, for a signal that only some embodiments send."""
 
     WIRE_NAME = 'select_observation_fields'
+    WIRE_VERSION = 2
+    MAPPING_ONLY_VERSION = 1
 
     def __init__(self, mapping: dict[str, str], *, skip_missing: bool = False):
         self._mapping = dict(mapping)
@@ -47,10 +49,9 @@ class SelectObservationFields(Codec):
 
     def to_spec(self):
         args: dict[str, Any] = {'mapping': dict(self._mapping)}
-        # A remote reader of an older release takes no `skip_missing`, so a spec that does not skip leaves it out.
-        if self._skip_missing:
-            args['skip_missing'] = True
-        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args}
+        if not self._skip_missing:
+            return {NAME: self.WIRE_NAME, VERSION: self.MAPPING_ONLY_VERSION, ARGS: args}
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args | {'skip_missing': True}}
 
 
 FieldComparator = Callable[[Any, Any], bool]
