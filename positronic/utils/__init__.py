@@ -47,13 +47,13 @@ STORE_SECRET_ACCESS_KEY_ENV = 'POSITRONIC_STORE_SECRET_ACCESS_KEY'
 POS3_PROFILES_FILE_ENV = 'POS3_PROFILES_FILE'
 
 
-def write_store_profile(environ: MutableMapping[str, str]) -> Path | None:
+def write_store_profile(environ: MutableMapping[str, str]) -> None:
     """Write a pos3 profiles file with the store profile from `environ`, and point `POS3_PROFILES_FILE` at it."""
     endpoint, key_id, secret = (
         environ.get(n) for n in (STORE_ENDPOINT_ENV, STORE_ACCESS_KEY_ID_ENV, STORE_SECRET_ACCESS_KEY_ENV)
     )
     if POS3_PROFILES_FILE_ENV in environ or not (endpoint and key_id and secret):
-        return None
+        return
     directory = Path(tempfile.mkdtemp(prefix='pos3-profiles-'))
     # pos3 reads the file with the default interpolation, which reads `%%` as `%`.
     credentials = configparser.ConfigParser()
@@ -66,10 +66,8 @@ def write_store_profile(environ: MutableMapping[str, str]) -> Path | None:
         f'[profiles.{STORE_PROFILE}]\nendpoint = {json.dumps(endpoint)}\ncredentials_file = "store.creds"\n'
     )
     environ[POS3_PROFILES_FILE_ENV] = str(profiles)
-    return profiles
 
 
-# Every S3 entrypoint imports this module, and the child processes of a job inherit the variable it sets.
 write_store_profile(os.environ)
 
 

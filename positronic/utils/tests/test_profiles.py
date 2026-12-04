@@ -43,12 +43,12 @@ def test_store_profile_from_the_environment_resolves_in_a_fresh_process():
 
 def test_store_profile_keeps_a_profiles_file_that_is_set():
     environ = {**_STORE_ENV, 'POS3_PROFILES_FILE': '/etc/pos3/profiles.toml'}
-    assert write_store_profile(environ) is None
+    write_store_profile(environ)
     assert environ['POS3_PROFILES_FILE'] == '/etc/pos3/profiles.toml'
 
 
 def test_store_profile_needs_the_endpoint_and_both_keys():
     for missing in _STORE_ENV:
         environ = {k: v for k, v in _STORE_ENV.items() if k != missing}
-        assert write_store_profile(environ) is None
+        write_store_profile(environ)
         assert 'POS3_PROFILES_FILE' not in environ
