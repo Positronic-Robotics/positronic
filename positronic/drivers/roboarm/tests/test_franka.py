@@ -1,5 +1,6 @@
 import dataclasses
 import logging
+import sys
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -3485,6 +3486,10 @@ class _BuiltArm:
         self.kwargs = kwargs
 
 
+# `shared-kinematics` ships wheels for Linux only
+needs_arm_model = pytest.mark.skipif(sys.platform != 'linux', reason='the guard model needs shared-kinematics')
+
+
 def _built_arm(monkeypatch, **kwargs) -> _BuiltArm:
     """The ``pf.Robot`` that a driver built with ``kwargs`` opens at its first connection."""
     monkeypatch.setattr(franka.pf, 'Robot', _BuiltArm)
@@ -3498,11 +3503,14 @@ def test_a_driver_with_no_guard_builds_the_arm_with_no_guard_arguments(monkeypat
     assert built.kwargs == {'realtime_config': franka.pf.RealtimeConfig.Ignore, 'relative_dynamics_factor': 0.2}
 
 
+@needs_arm_model
 def test_a_guard_gives_the_arm_its_sides_allowances_and_base_pose(monkeypatch):
-    pytest.importorskip('shared_kinematics')
     base_pose = geom.Transform3D(np.array([0.2, 0.0, 0.0]))
     guard = Guard(
-        sides={'desk': Side('surface', (0.0, 0.0, 1.0), -0.015), 'back': Side('virtual', (1.0, 0.0, 0.0), 0.1)},
+        sides={
+            BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), -0.015),
+            BoxSide.BACK: Side('virtual', (1.0, 0.0, 0.0), 0.1),
+        },
         finger_bend_travel=0.004,
         margin=0.01,
         base_pose=base_pose,
@@ -3521,8 +3529,14 @@ def test_a_guard_gives_the_arm_its_sides_allowances_and_base_pose(monkeypatch):
     assert built.kwargs['clip_joint_targets_self_collision'] is True
 
 
+def test_a_guard_takes_a_side_by_its_string_and_refuses_a_side_that_the_state_cannot_report():
+    assert list(Guard(sides={'desk': Side('surface', (0.0, 0.0, 1.0), 0.0)}).sides) == [BoxSide.DESK]  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValueError, match='top'):
+        Guard(sides={'top': Side('virtual', (0.0, 0.0, -1.0), 0.9)})  # pyright: ignore[reportArgumentType]
+
+
+@needs_arm_model
 def test_a_guard_with_no_side_gives_the_arm_no_box(monkeypatch):
-    pytest.importorskip('shared_kinematics')
 
     built = _built_arm(monkeypatch, guard=Guard(sides={}, clip_self_collision=False))
 
@@ -3531,8 +3545,8 @@ def test_a_guard_with_no_side_gives_the_arm_no_box(monkeypatch):
     assert built.kwargs['arm_model'] is not None
 
 
+@needs_arm_model
 def test_the_guard_model_keeps_the_gripper_clear_of_each_arm_link_two_joints_from_the_flange(monkeypatch):
-    pytest.importorskip('shared_kinematics')
 
     model = _built_arm(monkeypatch, guard=Guard(sides={})).kwargs['arm_model']
 
@@ -3545,8 +3559,10 @@ def _distance_to_segment(point: np.ndarray, a: np.ndarray, b: np.ndarray) -> flo
     return float(np.linalg.norm(point - (a + along * (b - a))))
 
 
+@needs_arm_model
 def test_the_pads_of_the_guard_model_meet_at_the_gripper_point(monkeypatch):
-    sk = pytest.importorskip('shared_kinematics')
+    import shared_kinematics as sk  # noqa: PLC0415
+
     model = _built_arm(monkeypatch, guard=Guard(sides={})).kwargs['arm_model']
     flange_to_gripper = franka._flange_to_gripper().as_matrix
 

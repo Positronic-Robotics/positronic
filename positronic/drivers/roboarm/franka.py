@@ -1166,7 +1166,7 @@ class Robot(pimm.ControlSystem):
             gripper_self_pairs=True,
         )
         box = sk.Box(
-            sides=[sk.Side(name=name, kind=side.kind, n=side.n, d=side.d) for name, side in guard.sides.items()],
+            sides=[sk.Side(name=name.value, kind=side.kind, n=side.n, d=side.d) for name, side in guard.sides.items()],
             finger_bend_travel=guard.finger_bend_travel,
             margin=guard.margin,
         )
