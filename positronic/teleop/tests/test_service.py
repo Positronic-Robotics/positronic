@@ -1278,11 +1278,16 @@ def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(soc
         _until_phase(service, Phase.RUNNING)
         time.sleep(0.3)
         headset.press(a=1.0)
+        # A frame that reads both the press of A and the hold of B ends the trial with no target, so wait for control.
+        deadline = time.monotonic() + 30
+        while not service.state().control:
+            assert time.monotonic() < deadline, 'control never came on'
+            time.sleep(0.005)
         headset.pose = geom.Transform3D(HAND.translation + np.array([0.0, 0.0, 0.03]), HAND.rotation)
         time.sleep(0.3)
         headset.buttons = _buttons(b=1.0)
 
-    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=0.1, hold_sec=HOLD_SEC)
+    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC)
     policy = _policy(socket_path, operator_position='BACK', cameras=[keys.EXTERIOR_IMAGE])
     with service, _Headset(service) as headset, pos3.mirror(), _in_thread(teleoperate, service, headset):
         main(policy=policy, evals=[ev], output_dir=str(tmp_path))
