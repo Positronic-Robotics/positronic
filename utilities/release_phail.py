@@ -68,10 +68,12 @@ class _ModelLayout:
 
 
 MODEL_SOURCES: dict[str, _ModelLayout] = {
-    'openpi': _ModelLayout(source='s3://checkpoints/phail_unified/openpi/pi05_positronic_lowmem/270226-ee/'),
-    'gr00t': _ModelLayout(source='s3://checkpoints/phail_unified/groot/270226-ee_rot6d_rel/', prefix='checkpoint-'),
-    'smolvla': _ModelLayout(source='s3://checkpoints/phail_unified/smolvla/170316_ee/', inner_dir='checkpoints'),
-    'act': _ModelLayout(source='s3://checkpoints/phail_unified/lerobot/270226-ee/', inner_dir='checkpoints'),
+    'openpi': _ModelLayout(source='s3://store@checkpoints/phail_unified/openpi/pi05_positronic_lowmem/270226-ee/'),
+    'gr00t': _ModelLayout(
+        source='s3://store@checkpoints/phail_unified/groot/270226-ee_rot6d_rel/', prefix='checkpoint-'
+    ),
+    'smolvla': _ModelLayout(source='s3://store@checkpoints/phail_unified/smolvla/170316_ee/', inner_dir='checkpoints'),
+    'act': _ModelLayout(source='s3://store@checkpoints/phail_unified/lerobot/270226-ee/', inner_dir='checkpoints'),
 }
 
 

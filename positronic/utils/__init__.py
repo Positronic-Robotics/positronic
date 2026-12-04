@@ -18,6 +18,7 @@ import numpy as np
 import pos3
 import psutil
 import yaml
+from positronic_model_server.store_profile import write_store_profile
 
 from positronic import __file__ as pkg_init_file
 from positronic import geom
@@ -35,6 +36,10 @@ PUBLIC = pos3.Profile(local_name='positronic-public', endpoint='https://s3.phail
 pos3.register_profile(
     'PUBLIC', PUBLIC.endpoint, public=PUBLIC.public, region=PUBLIC.region, local_name=PUBLIC.local_name
 )
+
+# The profile `store` of Positronic's checkpoint store, as in `s3://store@checkpoints/...`, for a job that gets it in
+# the environment.
+write_store_profile(os.environ)
 
 
 def _host_ip_candidates() -> Iterator[str]:
