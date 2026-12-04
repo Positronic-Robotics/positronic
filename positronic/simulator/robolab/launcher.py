@@ -1,6 +1,6 @@
 """Launches the RoboLab env server as a subprocess and owns its lifetime.
 
-The server runs ``env.py`` in the interpreter of the pinned RoboLab checkout, through ``uv run --project``. The
+The server runs ``serve.py`` in the interpreter of the pinned RoboLab checkout, through ``uv run --project``. The
 positronic-free ``env_server`` package is on its ``PYTHONPATH``; positronic is not importable there.
 """
 
@@ -18,7 +18,7 @@ from positronic.simulator.env_server.server import DEFAULT_JOIN_DEADLINE
 from positronic.simulator.robolab import keys
 from positronic.simulator.robolab.task_catalog import METADATA as TASK_LIB_METADATA
 
-_ENV_SCRIPT = Path(__file__).parent / 'env.py'
+_ENV_SCRIPT = Path(__file__).parent / 'serve.py'
 _ENV_SERVER_DIR = Path(__file__).parents[1] / 'env_server'
 
 _ROBOLAB_REPO = 'https://github.com/NVLabs/RoboLab.git'
