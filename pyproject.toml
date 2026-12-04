@@ -78,6 +78,7 @@ competition-enter="positronic.cli.examples.nebius_competition.enter:main"
 
 [project.entry-points."positronic.policy.components"]
 dream_stream = "positronic.vendors.dream.stream:DreamStream"
+teleop_help_fields = "positronic.teleop.protocol:HelpFields"
 
 [project.optional-dependencies]
 openpi = [
