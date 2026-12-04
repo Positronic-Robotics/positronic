@@ -2471,7 +2471,7 @@ def test_a_sim_episode_runs_no_faster_than_its_cap_on_the_clock_rate_and_records
         caller = world.pair(harness.perform_task)
         loop = world.start([harness, motion])
         started = time.monotonic()
-        answer = caller(Rollout(Task('hold', 0.3, max_real_time_factor=factor), Hold(), LocalDatasetWriter(tmp_path)))
+        answer = caller(Rollout(Task('hold', 0.3), Hold(), LocalDatasetWriter(tmp_path), factor))
         try:
             while not answer.done():
                 next(loop)
@@ -2528,7 +2528,7 @@ def test_a_capped_sim_paces_each_tick_before_the_policy_steps_at_it(tmp_path):
         caller = world.pair(harness.perform_task)
         loop = world.start([harness, ticker])
         start = time.monotonic()
-        answer = caller(Rollout(Task('tick', 3.5, max_real_time_factor=4.0), Record(), None))
+        answer = caller(Rollout(Task('tick', 3.5), Record(), None, 4.0))
         try:
             while not answer.done():
                 next(loop)

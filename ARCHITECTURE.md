@@ -136,7 +136,8 @@ device.
 ordinary functions through its runtime. A simulated task states its
 `inference_charge`: `wall` (the default) makes answer availability include queueing and
 execution time, `server` only the compute time that the server reports, and `none` holds the world until the
-answer arrives. A simulated task can also cap the rate of its clock (`max_real_time_factor`). The runtime exposes one clock to the policy, without revealing whether
+answer arrives. A rollout can also cap the rate of its clock (`max_real_time_factor`), so one task can run
+against several policies at different rates. The runtime exposes one clock to the policy, without revealing whether
 that clock is simulated. Scheduling processors read it when they anchor a chunk.
 
 **Recordings are canonical; codecs bind the dialect late.** The dataset records every run in the

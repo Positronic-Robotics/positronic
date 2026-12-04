@@ -45,16 +45,18 @@ MAX_POLL_PERIOD_SEC = 1.0
 
 @dataclass
 class Rollout:
-    """One trial, its policy definition, and its unopened recording writer.
+    """One trial, its policy definition, its unopened recording writer, and the cap on the rate of its clock.
 
     The harness creates and owns the runtime and the generator returned by
     ``runtime.start(policy)``. The policy supplies its own dependencies.
-    A ``writer`` of ``None`` records nothing.
+    A ``writer`` of ``None`` records nothing. ``max_real_time_factor`` is the most seconds the trial's clock advances
+    per wall second; ``None`` lets a sim run as fast as the machine allows, and a real rig ignores it.
     """
 
     task: Task
     policy: Policy
     writer: DatasetWriter | None
+    max_real_time_factor: float | None = None
 
 
 # The schedule's entries of the policy's metadata that the episode span carries, by span attribute.
@@ -593,8 +595,8 @@ class Harness(pimm.ControlSystem):
         meta[eval_keys.EMBODIMENT] = self._embodiment.descriptor
         charge = task.inference_charge if self._embodiment.simulated else InferenceCharge.WALL
         meta[eval_keys.INFERENCE_CHARGE] = charge.value
-        if self._embodiment.simulated and task.max_real_time_factor is not None:
-            meta[eval_keys.MAX_REAL_TIME_FACTOR] = task.max_real_time_factor
+        if self._embodiment.simulated and rollout.max_real_time_factor is not None:
+            meta[eval_keys.MAX_REAL_TIME_FACTOR] = rollout.max_real_time_factor
         if task.timeout_sec is not None:  # the recorder takes no nulls, and an unbounded episode has none
             meta[eval_keys.TIMEOUT] = task.timeout_sec
         meta.update(self._recorded_policy_meta(rollout.policy.meta(), runtime.metadata_snapshot()))
@@ -972,7 +974,7 @@ class Harness(pimm.ControlSystem):
             clock.now_ns,
             simulated=self._embodiment.simulated,
             charge=task.inference_charge,
-            max_real_time_factor=task.max_real_time_factor,
+            max_real_time_factor=rollout.max_real_time_factor,
         )
         # Start the policy in the scope, so that the calls it submits before its first step count too.
         with self._telemetry.counting_encodes():

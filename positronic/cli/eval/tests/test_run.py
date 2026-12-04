@@ -225,6 +225,7 @@ class _ScriptedEpisodes(pimm.ControlSystem):
 
     def __init__(self, outcomes: list[dict | Exception]):
         self.asked: list[Task] = []
+        self.caps: list[float | None] = []
         self._outcomes = list(outcomes)
         self.perform_task = pimm.calls.ControlSystemHandler[Rollout, dict](self)
 
@@ -232,6 +233,7 @@ class _ScriptedEpisodes(pimm.ControlSystem):
         while not should_stop.value:
             for call in self.perform_task.incoming():
                 self.asked.append(call.request.task)
+                self.caps.append(call.request.max_real_time_factor)
                 outcome = self._outcomes.pop(0)
                 if isinstance(outcome, Exception):
                     call.set_exception(outcome)
@@ -240,8 +242,8 @@ class _ScriptedEpisodes(pimm.ControlSystem):
             yield pimm.Sleep(0.01)
 
 
-def _drive(tasks: list[Task], episodes: _ScriptedEpisodes) -> None:
-    driver = TaskDriver(partial(iter, tasks), _IdlePolicy(), None)
+def _drive(tasks: list[Task], episodes: _ScriptedEpisodes, max_real_time_factor: float | None = None) -> None:
+    driver = TaskDriver(partial(iter, tasks), _IdlePolicy(), None, max_real_time_factor=max_real_time_factor)
     with pimm.World(virtual_time=True) as world:
         world.connect(driver.perform_task, episodes.perform_task)
         for _ in islice(world.start([driver, episodes]), 200):
@@ -265,6 +267,15 @@ def test_a_failed_episode_ends_the_run_and_no_task_runs_twice(failure):
     assert episodes.asked == [tasks[0]]
 
 
+@pytest.mark.timeout(3.0)
+@pytest.mark.parametrize('factor', [None, 0.5])
+def test_the_driver_runs_every_rollout_under_its_cap_on_the_clock_rate(factor):
+    episodes = _ScriptedEpisodes([{}, {}])
+    _drive(_tasks(2), episodes, max_real_time_factor=factor)
+
+    assert episodes.caps == [factor, factor]
+
+
 # `positronic.cli.eval` exports a command named `run`, which takes the attribute path to this module.
 run_module = importlib.import_module('positronic.cli.eval.run')
 
@@ -283,7 +294,7 @@ def test_a_local_run_stamps_its_charge_on_every_task(run_command, monkeypatch, s
     made = [Task(instruction='t', timeout_sec=1.0) for _ in range(2)]
     seen: list[Task] = []
 
-    def capture(policy, evals, output_dir, timing, dataset_factory, packages):
+    def capture(policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor):
         seen.extend(evals[0].tasks())
 
     monkeypatch.setattr(run_module, 'main', capture)
@@ -294,29 +305,19 @@ def test_a_local_run_stamps_its_charge_on_every_task(run_command, monkeypatch, s
     assert [task.inference_charge for task in seen] == [charged, charged]
 
 
-@pytest.mark.parametrize(
-    'own, states, factor',
-    [
-        (None, {}, None),
-        (None, {'max_real_time_factor': 0.5}, 0.5),
-        (2.0, {}, 2.0),
-        (2.0, {'max_real_time_factor': 0.5}, 0.5),
-    ],
-    ids=['no-cap', 'run-cap', 'task-cap-kept-without-the-flag', 'run-cap-replaces-the-task-cap'],
-)
-def test_a_local_run_caps_each_task_by_the_flag_or_else_by_its_own_cap(run_command, monkeypatch, own, states, factor):
-    made = [Task(instruction='t', timeout_sec=1.0, max_real_time_factor=own) for _ in range(2)]
-    seen: list[Task] = []
+@pytest.mark.parametrize('states, factor', [({}, None), ({'max_real_time_factor': 0.5}, 0.5)])
+def test_a_local_run_passes_its_cap_on_the_clock_rate_to_the_sweep(run_command, monkeypatch, states, factor):
+    seen: list[float | None] = []
 
-    def capture(policy, evals, output_dir, timing, dataset_factory, packages):
-        seen.extend(evals[0].tasks())
+    def capture(policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor):
+        seen.append(max_real_time_factor)
 
     monkeypatch.setattr(run_module, 'main', capture)
-    eval_cfg = cfn.Config(Eval, embodiment=SimpleNamespace(simulated=True), tasks=partial(iter, made))
+    eval_cfg = cfn.Config(Eval, embodiment=SimpleNamespace(simulated=True), tasks=partial(iter, []))
 
     run_command(run_module.run, eval=eval_cfg, policy='a policy', **states)
 
-    assert [task.max_real_time_factor for task in seen] == [factor, factor]
+    assert seen == [factor]
 
 
 def test_a_local_run_refuses_an_unknown_charge(run_command):
@@ -397,7 +398,9 @@ def test_local_eval_accepts_a_writer_preset_from_the_cli(run_command, monkeypatc
 def test_a_local_run_of_a_public_eval_runs_the_config_its_definition_names(run_command, monkeypatch):
     seen: list[Eval] = []
     monkeypatch.setattr(
-        run_module, 'main', lambda policy, evals, output_dir, timing, dataset_factory, packages: seen.extend(evals)
+        run_module,
+        'main',
+        lambda policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor: seen.extend(evals),
     )
 
     run_command(run_module.run, eval=SMOKE, policy='a policy')
@@ -412,7 +415,7 @@ def test_a_local_run_of_a_public_eval_prints_the_score_of_the_episodes_it_record
     monkeypatch.setattr(
         run_module,
         'main',
-        lambda policy, evals, output_dir, timing, dataset_factory, packages: _record(
+        lambda policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor: _record(
             output_dir, [True, False, True, True]
         ),
     )
@@ -424,7 +427,11 @@ def test_a_local_run_of_a_public_eval_prints_the_score_of_the_episodes_it_record
 
 
 def test_a_local_run_of_a_public_eval_without_an_output_dir_prints_no_score(run_command, monkeypatch, capsys, caplog):
-    monkeypatch.setattr(run_module, 'main', lambda policy, evals, output_dir, timing, dataset_factory, packages: [])
+    monkeypatch.setattr(
+        run_module,
+        'main',
+        lambda policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor: [],
+    )
 
     with caplog.at_level(logging.WARNING, logger=run_module.logger.name):
         run_command(run_module.run, eval=SMOKE, policy='a policy')
