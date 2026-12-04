@@ -57,11 +57,6 @@ def _hold_ctrl(model: mujoco.MjModel, actuators: np.ndarray, length: np.ndarray)
     return -(bias[:, 0] + bias[:, 1] * length) / gain
 
 
-def _joint_ctrl(model: mujoco.MjModel, actuators: np.ndarray, q: np.ndarray) -> np.ndarray:
-    """The control values that hold the position ``actuators`` at the joint positions ``q``."""
-    return _hold_ctrl(model, actuators, model.actuator_gear[actuators, 0] * q)
-
-
 @dataclass(frozen=True)
 class _Camera:
     name: str  # the name of the camera in the model
@@ -263,6 +258,11 @@ class MujocoSpecEnv(EnvProtocol):
     def _control_dt(self) -> float:
         return self._scene.substeps * float(self._scene.model.opt.timestep)
 
+    @staticmethod
+    def _joint_ctrl(model: mujoco.MjModel, actuators: np.ndarray, q: np.ndarray) -> np.ndarray:
+        """The control values that hold the position ``actuators`` at the joint positions ``q``."""
+        return _hold_ctrl(model, actuators, model.actuator_gear[actuators, 0] * q)
+
     def _act(self, action: dict[str, Any]) -> None:
         wire_values.check_channels(self._spec, action)
         arms = self._scene.arms
@@ -289,7 +289,7 @@ class MujocoSpecEnv(EnvProtocol):
                 )
             arm.refusal = targets.refusal
             if targets.refusal is None:
-                data.ctrl[arm.actuators] = _joint_ctrl(model, arm.actuators, targets.q.astype(np.float64))
+                data.ctrl[arm.actuators] = self._joint_ctrl(model, arm.actuators, targets.q.astype(np.float64))
 
     def _eef(self, arm: _Arm) -> tuple[np.ndarray, np.ndarray]:
         data = self._scene.data

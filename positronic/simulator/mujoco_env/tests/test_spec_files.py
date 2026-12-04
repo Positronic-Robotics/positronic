@@ -23,11 +23,6 @@ pytestmark = pytest.mark.usefixtures('fake_renderer')
 ROOT = Path(__file__).resolve().parents[4]
 _SPECS = sorted((ROOT / 'specs').glob(f'*/*{DATA_SUFFIX}'))
 _SPEC_IDS = [path.parent.name for path in _SPECS]
-# The model that positronic uses for the arms of each spec, by the directory of the spec file.
-_POSITRONIC_MODELS = {'droid': bundled_franka_model, 'yam': bundled_yam_model}
-_MODEL_SPECS = [path for path in _SPECS if path.parent.name in _POSITRONIC_MODELS]
-_MODEL_SPEC_IDS = [path.parent.name for path in _MODEL_SPECS]
-_CUBE = scene.CUBE_PREFIX + scene.RED.name
 
 
 def _spec_of_kind(path: Path, kind: CommandKind, tmp_path: Path) -> env.MujocoSpecEnv:
@@ -278,6 +273,9 @@ _LIFT_CASES = [
 ]
 
 
+_CUBE = scene.CUBE_PREFIX + scene.RED.name
+
+
 @pytest.mark.parametrize(('path', 'seed'), _LIFT_CASES)
 def test_each_spec_lifts_the_cube_of_lift_cube_with_a_scripted_grasp_and_holds_it(path, seed):
     """The arm nearest the cube takes it from above, lifts it 2 cm past the lift height, and holds it for 2 s."""
@@ -336,6 +334,12 @@ def test_each_spec_lifts_the_cube_of_lift_cube_with_a_scripted_grasp_and_holds_i
         heights.append(data.body(_CUBE).xpos[2] - cube[2])
         assert frame[protocol.FRAME_SUCCESS] and frame[protocol.FRAME_DONE]
     assert min(heights) >= scene.LIFT_HEIGHT
+
+
+# The model that positronic uses for the arms of each spec, by the directory of the spec file.
+_POSITRONIC_MODELS = {'droid': bundled_franka_model, 'yam': bundled_yam_model}
+_MODEL_SPECS = [path for path in _SPECS if path.parent.name in _POSITRONIC_MODELS]
+_MODEL_SPEC_IDS = [path.parent.name for path in _MODEL_SPECS]
 
 
 def _positronic_model(path: Path) -> tuple[dict, mujoco.MjModel, mujoco.MjData]:
