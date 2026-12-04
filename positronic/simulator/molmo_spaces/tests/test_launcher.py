@@ -3,6 +3,7 @@
 import subprocess
 import sys
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -79,6 +80,32 @@ def test_the_install_ignores_what_molmospaces_declares_for_an_extra_it_does_not_
     site.install(_ENGINE, '3.5.0')
 
     run()
+
+
+def test_the_install_checks_the_requirements_with_a_bound_before_it_releases_the_setup_lock(install, monkeypatch):
+    site, run = install
+    site.install(_ENGINE, '3.5.0')
+    events: list[str] = []
+    timeouts: list[float] = []
+
+    @contextmanager
+    def setup_lock(cache):
+        events.append('lock')
+        yield
+        events.append('unlock')
+
+    def check(command, **kwargs):
+        events.append('check')
+        timeouts.append(kwargs['timeout'])
+        return subprocess.run(command, **kwargs)
+
+    monkeypatch.setattr(launcher, 'setup_lock', setup_lock)
+    monkeypatch.setattr(launcher, 'subprocess', SimpleNamespace(run=check))
+
+    run()
+
+    assert events == ['lock', 'check', 'unlock']
+    assert timeouts == [launcher._REQUIREMENTS_CHECK_TIMEOUT_S]
 
 
 def _requirements(path: Path) -> list[Requirement]:

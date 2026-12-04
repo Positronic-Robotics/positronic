@@ -46,6 +46,7 @@ _MOLMO_EXTRAS = ('mujoco', 'g1_humanoid')
 _REQUIREMENTS_CHECK = Path(__file__).parent / 'requirements_check.py'
 # What the check imports beyond the MolmoSpaces environment.
 _REQUIREMENTS_CHECK_DEPS = ('packaging',)
+_REQUIREMENTS_CHECK_TIMEOUT_S = 60.0
 
 
 def ensure_molmo_venv() -> Path:
@@ -58,7 +59,9 @@ def ensure_molmo_venv() -> Path:
         pins = ['-c', str(_MOLMO_CONSTRAINTS), '--override', str(_MOLMO_OVERRIDES)]
         molmo = f'.[{",".join(_MOLMO_EXTRAS)}]'
         uv_pip_install(venv, [*pins, '-e', molmo, *SERVER_DEPS, *_REQUIREMENTS_CHECK_DEPS], cwd=src)
-        subprocess.run([str(python), str(_REQUIREMENTS_CHECK), *_MOLMO_EXTRAS], check=True)
+        # Under the lock: the next setup installs into this venv and can rewrite the metadata that the check reads.
+        command = [str(python), str(_REQUIREMENTS_CHECK), *_MOLMO_EXTRAS]
+        subprocess.run(command, check=True, timeout=_REQUIREMENTS_CHECK_TIMEOUT_S)
     return python
 
 
