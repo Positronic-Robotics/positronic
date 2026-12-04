@@ -49,7 +49,7 @@ dependencies = [
     # a released `positronic` resolves it from the index, so it is published first, and it is pinned
     # exactly for the same reason the client is (wire/README.md).
     "positronic-wire[websocket,grpc]==0.12.10",
-    "positronic-model-server[websocket,grpc]==0.3.16",
+    "positronic-model-server[websocket,grpc]==0.3.17",
     # The words an attended rollout records, which the rollouts viewer colours and counts.
     "positronic-eval-vocabulary==0.7.7",
     # The public evals that `positronic eval run` runs here, and the episode lists the MolmoSpaces sim server
@@ -380,6 +380,10 @@ include = [
     "positronic*",
     "pimm*",
 ]
+
+[tool.setuptools.exclude-package-data]
+# The test judge's model needs its meshes, which the wheel does not carry, so the wheel carries none of it.
+positronic = ["drivers/roboarm/tests/menagerie_i2rt_yam/*"]
 
 [tool.setuptools.package-data]
 # Include static assets and XML files needed at runtime

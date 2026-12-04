@@ -9,12 +9,12 @@ Example:
     cd docker && docker compose run --rm lerobot-train expert_only \\
       --input_path=s3://interim/sim_stack/lerobot_04/ee/ \\
       --exp_name=my_experiment \\
-      --output_dir=s3://checkpoints/lerobot/
+      --output_dir=s3://store@checkpoints/lerobot/
 
     cd docker && docker compose run --rm lerobot-train full_finetune \\
       --input_path=s3://interim/sim_stack/lerobot_04/ee/ \\
       --exp_name=my_experiment_ft \\
-      --output_dir=s3://checkpoints/lerobot/
+      --output_dir=s3://store@checkpoints/lerobot/
 """
 
 import logging

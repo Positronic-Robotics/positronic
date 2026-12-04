@@ -684,7 +684,7 @@ _phail_derives = Derive(
 )
 
 phail_inference = base_cfg.transform.override(
-    base=base_cfg.local_all.override(path='s3://inference/phail_final/'),
+    base=base_cfg.local_all.override(path='s3://store@inference/phail_final/'),
     transforms=[
         Group(
             Identity(
@@ -789,8 +789,8 @@ def _raw_model(ep: Episode) -> str:
 phail_inference_release = base_cfg.transform.override(
     base=base_cfg.concat_ds.override(
         datasets=[
-            base_cfg.local_all.override(path='s3://inference/phail_final/'),
-            base_cfg.local_all.override(path='s3://inference/phail_act_groot/'),
+            base_cfg.local_all.override(path='s3://store@inference/phail_final/'),
+            base_cfg.local_all.override(path='s3://store@inference/phail_act_groot/'),
         ]
     ),
     transforms=[
@@ -960,13 +960,13 @@ def phail_leaderboard():
 # ========================================================================================
 #
 # Cube-stacking evaluation:
-#   uv run --locked python -m positronic.cfg.analysis stacking --dataset.base.path=s3://inference/sim_stack_validation/090226/
+#   uv run --locked python -m positronic.cfg.analysis stacking --dataset.base.path=s3://store@inference/sim_stack_validation/090226/
 #
 # Real (unified) evaluation:
-#   uv run --locked python -m positronic.cfg.analysis real --dataset.base.path=s3://inference/real/191225/
+#   uv run --locked python -m positronic.cfg.analysis real --dataset.base.path=s3://store@inference/real/191225/
 #
 # PhAIL benchmark:
-#   uv run --locked python -m positronic.cfg.analysis phail --dataset.datasets.0.base.path=s3://inference/phail_final/
+#   uv run --locked python -m positronic.cfg.analysis phail --dataset.datasets.0.base.path=s3://store@inference/phail_final/
 # ========================================================================================
 
 server = server_main.override(
