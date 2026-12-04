@@ -21,6 +21,9 @@ machine-load sample per line). The env server writes its own set; nothing rides 
 
 Instrumented code sees one seam: ``from positronic import telemetry`` then ``with telemetry.span('reset'):``.
 Spans need no caller-side check: without an exporter or a ``timings_to`` sink they emit nothing.
+
+Each span has a ``Level``, and a bound process records the spans at or below its active level. A span above it
+returns a shared inert span: it builds no attributes and queues nothing for export.
 The pass-level report is an offline reduce over the raw files (``positronic.cli.eval.timing_report``).
 
 An instrumented call site needs only the OTel API, a default dependency, for the no-op span surface. The
@@ -28,6 +31,7 @@ An instrumented call site needs only the OTel API, a default dependency, for the
 recording run warns.
 """
 
+import enum
 import functools
 import io
 import json
@@ -39,7 +43,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Generator, Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, NamedTuple
@@ -77,6 +81,8 @@ _MISSING_EXTRA = (
 # The subdirectory under a run's output dir where every process's sidecars live. The eval CLI writer, a
 # launched env server (via the env-var it is handed) and the offline reduce all resolve to this same dir.
 TELEMETRY_SUBDIR = 'telemetry'
+# The level that a bound process records at, by its name in lower case. A process that a run spawns inherits it.
+ENV_TELEMETRY_LEVEL = 'POSITRONIC_TELEMETRY_LEVEL'
 # A span file compressed as one zstd frame.
 COMPRESSED_SPANS_SUFFIX = f'{SPANS_SUFFIX}.zst'
 
@@ -108,6 +114,32 @@ GPU_POWER_W = 'power_w'
 GPU_PROC_MEM_B = 'proc_mem_b'
 GPU_PROC_UTIL_PCT = 'proc_util_pct'
 
+
+class Level(enum.IntEnum):
+    """How often a span opens. A bound process records each span whose level is at or below its active level.
+
+    ``CALL`` records the spans of a pass, an episode, a reset and a policy call: a few spans for each call.
+    ``STEP`` adds the spans of each control step, of each processor in it and of each device command: hundreds of
+    spans each second on a real robot. The environment variable ``POSITRONIC_TELEMETRY_LEVEL`` holds the name in
+    lower case, ``call`` or ``step``.
+    """
+
+    CALL = 1
+    STEP = 2
+
+
+def level_from_env(default: Level) -> Level:
+    """The level that ``POSITRONIC_TELEMETRY_LEVEL`` names, or ``default`` when it is unset or empty."""
+    name = os.environ.get(ENV_TELEMETRY_LEVEL, '')
+    if not name:
+        return default
+    try:
+        return Level[name.upper()]
+    except KeyError:
+        names = ', '.join(level.name.lower() for level in Level)
+        raise ValueError(f'{ENV_TELEMETRY_LEVEL}={name!r} names no telemetry level; use one of: {names}') from None
+
+
 # The bound provider is process-global; the anchor stack is per-context. An anchor is a long-running span its
 # owner holds open (a pass, a rollout).
 #
@@ -117,6 +149,8 @@ GPU_PROC_UTIL_PCT = 'proc_util_pct'
 # - A copied context carries the anchors it was copied with; a push or pop after the copy does not reach it.
 # - The stack stands in for OTel's ambient context, which does not survive the scheduler's generator hops.
 _provider: 'TracerProvider | None' = None
+# The level of the bound provider. Unbound, a timing sink gets every span.
+_level = Level.STEP
 _anchors: ContextVar[tuple[Span, ...]] = ContextVar('positronic_telemetry_anchors', default=())
 _active_span: ContextVar[Span | None] = ContextVar('positronic_active_span', default=None)
 
@@ -124,6 +158,10 @@ _active_span: ContextVar[Span | None] = ContextVar('positronic_active_span', def
 # The unbound fallback is a PRIVATE no-op, never ``trace.get_tracer``: a host application embedding this code
 # may have configured OTel's global provider, and an untimed run must not export spans through it.
 _NOOP_TRACER = trace.NoOpTracer()
+
+# The load of a Tegra integrated GPU (a Jetson), in tenths of a percent, at its path on an Orin. Other Jetson models
+# put the file elsewhere, so `StatsSampler` takes the path as an argument.
+TEGRA_GPU_LOAD_PATH = Path('/sys/devices/platform/gpu.0/load')
 
 # NVML's uint64 "value not available" sentinel. On a driver that cannot attribute a process's GPU memory, the
 # query succeeds and pynvml surfaces this raw value in ``usedGpuMemory`` rather than ``None``.
@@ -165,11 +203,11 @@ def _encode_attrs(attrs: dict[str, Any]) -> dict[str, Any]:
 
 
 @contextmanager
-def _bind_to(path: Path, process: str, run_id: str) -> Generator['TracerProvider', None, None]:
-    """Provider lifecycle for one process's telemetry: stream spans to ``path`` under a resource block
-    carrying this process's identity, and register the provider so ``span`` records. The batch processor is
-    flushed and shut down on exit — an abrupt exit would otherwise lose its queued tail."""
-    global _provider
+def _bind_to(path: Path, process: str, run_id: str, level: Level) -> Generator['TracerProvider', None, None]:
+    """Provider lifecycle for one process's telemetry: stream the spans up to ``level`` to ``path`` under a
+    resource block carrying this process's identity, and register the provider so ``span`` records. The batch
+    processor is flushed and shut down on exit — an abrupt exit would otherwise lose its queued tail."""
+    global _provider, _level
     try:  # the OTel SDK and its file exporter ship in the optional `telemetry` extra
         from opentelemetry.exporter.otlp.json.file import FileSpanExporter  # noqa: PLC0415
         from opentelemetry.sdk.resources import Resource  # noqa: PLC0415
@@ -195,19 +233,26 @@ def _bind_to(path: Path, process: str, run_id: str) -> Generator['TracerProvider
     # line — otherwise read_spans merges the first new record into the fragment and skips both.
     _seal_truncated_line(path)
     provider.add_span_processor(BatchSpanProcessor(FileSpanExporter(path)))
-    _provider = provider
+    logger.info('telemetry: recording the spans up to the %s level to %s', level.name.lower(), path)
+    _provider, _level = provider, level
     try:
         yield provider
     finally:
         provider.force_flush()
         provider.shutdown()
-        _provider = None
+        _provider, _level = None, Level.STEP
 
 
 @contextmanager
-def bind(out_dir: Path | str, process: str, run_id: str) -> Generator['TracerProvider', None, None]:
-    """``_bind_to`` for a run's output directory, which holds the spans at ``<process>.spans.jsonl``."""
-    with _bind_to(spans_path(out_dir, process), process, run_id) as provider:
+def bind(
+    out_dir: Path | str, process: str, run_id: str, level: Level | None = None
+) -> Generator['TracerProvider', None, None]:
+    """``_bind_to`` for a run's output directory, which holds the spans at ``<process>.spans.jsonl``.
+
+    A caller of ``bind`` asked for telemetry, so ``level`` defaults to the environment's level, else ``STEP``.
+    """
+    level = level if level is not None else level_from_env(Level.STEP)
+    with _bind_to(spans_path(out_dir, process), process, run_id, level) as provider:
         yield provider
 
 
@@ -219,6 +264,10 @@ def bind_from_env(process: str) -> Iterator[None]:
     mints a run id when the environment sets none. Every record holds the run id in its resource block, and
     the reduce keys an episode by it. Two runs that share one file therefore stay apart.
 
+    The level is the environment's level, else ``CALL``: a run that records episodes writes this sidecar
+    whether or not its user asked for timing, so it pays for the spans of each step only on request. A level
+    name that is not valid raises.
+
     Inert while the directory is unset, while a provider is already bound, and where the sidecar refuses to
     open: a run this fails on still delivers its episodes. ``bind`` serves a caller that asked for telemetry
     and still raises.
@@ -227,11 +276,12 @@ def bind_from_env(process: str) -> Iterator[None]:
     if directory is None or _provider is not None:
         yield
         return
+    level = level_from_env(Level.CALL)
     run_id = os.environ.get(ENV_RUN_ID) or uuid.uuid4().hex
     path = Path(directory) / f'{process}{SPANS_SUFFIX}'
     with ExitStack() as opened:
         try:
-            opened.enter_context(_bind_to(path, process, run_id))
+            opened.enter_context(_bind_to(path, process, run_id, level))
         except Exception as error:
             # rules-allow: swallowed-error — the warning IS the report; there is no caller to raise to that
             # would not also lose the episodes.
@@ -295,23 +345,28 @@ def _anchor_parent() -> Any:
     return _anchor_context()
 
 
-def start_span(name: str, **attrs: Any) -> Span:
+def start_span(name: str, level: Level = Level.CALL, /, **attrs: Any) -> Span:
     """Start a span its caller holds and ends itself, without entering it as the OTel-current span. A no-op
-    while unbound returns an invalid span the caller ends harmlessly."""
+    while unbound, or above the active level, returns an invalid span the caller ends harmlessly."""
+    if level > _level:
+        return trace.INVALID_SPAN
     return _tracer().start_span(name, context=_anchor_context(), attributes=_encode_attrs(attrs))
 
 
 def set_attrs(span: Span, **attrs: Any) -> None:
-    """Stamp attributes on a span the caller holds, coerced to what OTel accepts."""
-    span.set_attributes(_encode_attrs(attrs))
+    """Stamp attributes on a span the caller holds, coerced to what OTel accepts. Inert on a span that records
+    nothing."""
+    if span.is_recording():
+        span.set_attributes(_encode_attrs(attrs))
 
 
 _timing_sink: ContextVar[Callable[[str, int, int], None] | None] = ContextVar('timing_sink', default=None)
 
 
-def enabled() -> bool:
-    """Whether an exporter or a timing sink is active."""
-    return _provider is not None or _timing_sink.get() is not None
+def enabled(level: Level = Level.CALL) -> bool:
+    """Whether a span at ``level`` records: an exporter or a timing sink is active, and ``level`` is not above the
+    active level."""
+    return level <= _level and (_provider is not None or _timing_sink.get() is not None)
 
 
 @contextmanager
@@ -324,12 +379,20 @@ def timings_to(sink: Callable[[str, int, int], None]) -> Iterator[None]:
         _timing_sink.reset(token)
 
 
+# What ``span`` returns for a span that records nothing. One shared object, so an inert span allocates nothing.
+_INERT_SPAN: AbstractContextManager[Span] = nullcontext(trace.INVALID_SPAN)
+
+
+def span(name: str, level: Level = Level.CALL, /, **attrs: Any) -> AbstractContextManager[Span]:
+    """Time a block and make it the parent of nested spans. Inert without an exporter or timing sink, and above
+    the active level."""
+    if not enabled(level):
+        return _INERT_SPAN
+    return _recorded_span(name, attrs)
+
+
 @contextmanager
-def span(name: str, **attrs: Any) -> Iterator[Span]:
-    """Time a block and make it the parent of nested spans. Inert without an exporter or timing sink."""
-    if not enabled():
-        yield trace.INVALID_SPAN
-        return
+def _recorded_span(name: str, attrs: dict[str, Any]) -> Iterator[Span]:
     sink = _timing_sink.get()
     started = time.time_ns() if sink is not None else 0
     try:
@@ -352,15 +415,15 @@ def component_name(component: object) -> str:
     return re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', name).lower()
 
 
-def traced(name: str, **attrs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+def traced(name: str, level: Level = Level.CALL, /, **attrs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator form of ``span``, timing the whole function call."""
 
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            if not enabled():
+            if not enabled(level):
                 return func(*args, **kwargs)
-            with span(name, **attrs):
+            with _recorded_span(name, attrs):
                 return func(*args, **kwargs)
 
         return wrapper
@@ -368,8 +431,11 @@ def traced(name: str, **attrs: Any) -> Callable[[Callable[..., Any]], Callable[.
     return decorator
 
 
-def record_span(name: str, start_ns: int, end_ns: int, **attrs: Any) -> None:
-    """Record a completed span with explicit wall-clock bounds. Parents like ``span``, and reaches a timing sink."""
+def record_span(name: str, start_ns: int, end_ns: int, level: Level = Level.CALL, /, **attrs: Any) -> None:
+    """Record a completed span with explicit wall-clock bounds. Parents like ``span``, and reaches a timing sink.
+    Inert without an exporter or timing sink, and above the active level."""
+    if not enabled(level):
+        return
     sink = _timing_sink.get()
     if sink is not None:
         sink(name, start_ns, end_ns)
@@ -589,6 +655,44 @@ class _Nvml:
                 pass
 
 
+class _TegraGpu:
+    """The load of a Jetson's integrated GPU, from sysfs. Absent on any other box. The GPU shares the host's memory and
+    has no power sensor of its own, so only its load is a reading."""
+
+    def __init__(self, path: Path) -> None:
+        self._path: Path | None = path if os.access(path, os.R_OK) else None
+        self._warned = False
+
+    @property
+    def device_count(self) -> int:
+        return 0 if self._path is None else 1
+
+    def sample(self) -> list[dict[str, Any]]:
+        if self._path is None:
+            return []
+        try:
+            load = int(self._path.read_text())
+        except (OSError, ValueError) as error:
+            # A stats sample must not stop the run it measures; one error per process keeps the log readable.
+            if not self._warned:
+                logger.error(
+                    'telemetry: Tegra GPU load at %s unreadable (%r); GPU sample left empty', self._path, error
+                )
+                self._warned = True
+            return []
+        return [
+            {
+                GPU_INDEX: 0,
+                GPU_UTIL_PCT: load / 10.0,
+                GPU_MEM_USED_B: None,
+                GPU_MEM_TOTAL_B: None,
+                GPU_POWER_W: None,
+                GPU_PROC_MEM_B: None,
+                GPU_PROC_UTIL_PCT: None,
+            }
+        ]
+
+
 class StatsSampler:
     """A daemon thread sampling host CPU/memory, this process tree's CPU/memory, and per-GPU load at ``hz``,
     writing one JSON line per sample to ``out_path`` (flushed per line, so a crash keeps every prior sample).
@@ -599,10 +703,17 @@ class StatsSampler:
 
     Each sample also lists every process of the tree by name. ``process_names`` maps a pid to a name for it; a pid
     it omits takes the OS process name. It is called from the sampler thread, so it reads only state that is safe
-    to read from another thread."""
+    to read from another thread.
+
+    A box with a readable ``tegra_gpu_load_path`` is a Jetson: its GPU sample comes from that file, because a
+    Jetson's NVML refuses every utilisation query. Every other box samples its GPUs through NVML."""
 
     def __init__(
-        self, out_path: Path | str, hz: float = 1.0, process_names: Callable[[], Mapping[int, str]] | None = None
+        self,
+        out_path: Path | str,
+        hz: float = 1.0,
+        process_names: Callable[[], Mapping[int, str]] | None = None,
+        tegra_gpu_load_path: Path = TEGRA_GPU_LOAD_PATH,
     ) -> None:
         global psutil, pynvml
         try:  # the sampler's probes ship in the optional `telemetry` extra
@@ -615,6 +726,7 @@ class StatsSampler:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, name='telemetry-stats', daemon=True)
         self._nvml = _Nvml()
+        self._tegra = _TegraGpu(tegra_gpu_load_path)
         self._self = psutil.Process(os.getpid())
         self._proc_cache: dict[int, psutil.Process] = {}
         self._process_names = process_names
@@ -671,8 +783,8 @@ class StatsSampler:
             STAT_MEM_SYS_USED_B: int(psutil.virtual_memory().used),
             STAT_CPU_PROC_PCT: sum(proc[PROC_CPU_PCT] for proc in procs),
             STAT_RSS_PROC_B: sum(proc[PROC_RSS_B] for proc in procs),
-            STAT_GPU_COUNT: self._nvml.device_count,
-            STAT_GPUS: self._nvml.sample(tree_pids),
+            STAT_GPU_COUNT: self._tegra.device_count or self._nvml.device_count,
+            STAT_GPUS: self._tegra.sample() if self._tegra.device_count else self._nvml.sample(tree_pids),
             STAT_PROCS: procs,
         }
 

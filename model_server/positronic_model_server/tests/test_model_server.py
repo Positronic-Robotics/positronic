@@ -12,11 +12,13 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.client import HTTPConnection
 from importlib.util import find_spec
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 from positronic_model_server import keys, protocol, serialization, server_wire, spec
+from positronic_model_server import server as server_module
 from positronic_model_server.server import Model, ModelServer, PreparationCancelled, Session
 from positronic_wire import wire
 
@@ -301,7 +303,7 @@ def test_shutdown_before_the_event_loop_starts_is_not_lost(start, monkeypatch):
         assert release.wait(5)
         return run(coro)
 
-    monkeypatch.setattr(asyncio, 'run', delayed_run)
+    monkeypatch.setattr(server_module, 'asyncio', SimpleNamespace(**(vars(asyncio) | {'run': delayed_run})))
     running = start(wait=False)
     try:
         assert entered.wait(5)
@@ -617,6 +619,34 @@ def test_authentication_gates_sessions(start):
         is None
     )
     peer = running.session(headers={protocol.AUTH_HEADER: protocol.bearer('secret')})
+    assert peer.infer({})[protocol.RESULT]['count'] == 1
+    peer.close()
+
+
+WARM_UP = {wire.SESSION_PURPOSE_HEADER: wire.WARM_UP_PURPOSE}
+
+
+def test_the_session_purpose_reaches_only_the_preparation_of_its_own_session(start):
+    class PurposeProbe(Probe):
+        def __init__(self):
+            super().__init__()
+            self.purposes: list[str | None] = []
+
+        def prepare_session(self, params):
+            self.purposes.append(self.session_purpose)
+            return super().prepare_session(params)
+
+    probe = PurposeProbe()
+    running = start(probe)
+    for headers in (WARM_UP, None, {wire.SESSION_PURPOSE_HEADER: 'other'}):
+        running.session(headers=headers).close()
+    assert probe.purposes == [wire.WARM_UP_PURPOSE, None, 'other']
+    assert probe.session_purpose is None
+
+
+def test_a_model_that_ignores_the_session_purpose_opens_a_normal_session_for_a_warm_up(start):
+    peer = start().session(headers=WARM_UP)
+    assert peer.metadata[keys.SESSION_PARAMS] == {}
     assert peer.infer({})[protocol.RESULT]['count'] == 1
     peer.close()
 

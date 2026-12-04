@@ -129,7 +129,7 @@ class Runtime(ABC):
                     resume = partial(run.throw, exc)
                 else:
                     resume = partial(run.send, value)
-                with telemetry.span(name):
+                with telemetry.span(name, telemetry.Level.STEP):
                     try:
                         result = resume()
                     except StopIteration as end:
@@ -149,7 +149,7 @@ class Runtime(ABC):
         if initial is not None:
             run.close()
             raise AssertionError('a processor must yield None before receiving its first input')
-        if not telemetry.enabled():
+        if not telemetry.enabled(telemetry.Level.STEP):
             return run
         timed = self._timed_run(run, telemetry.component_name(processor))
         next(timed)
@@ -190,10 +190,11 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
     def meta(self) -> dict[str, Any]:
         """Model and configuration metadata shared across episodes.
 
-        The harness reads one entry: ``ee_frames``, nested and keyed by pose signal, states the frame of each pose
-        signal the policy reads. A run that learns its frames only as it starts, such as a remote run, writes the
-        same entry with ``runtime.set_metadata`` before its first yield. ``positronic/drivers/roboarm/README.md`` says
-        what the harness does with the entry, and with a policy that states none.
+        The harness reads two entries. ``needs`` states what the policy needs from a run, as
+        ``positronic/policy/docs/needs.md`` says. ``ee_frames``, nested and keyed by pose signal, states the frame of
+        each pose signal the policy reads. A run that learns its frames only as it starts, such as a remote run, writes
+        the same entry with ``runtime.set_metadata`` before its first yield. ``positronic/drivers/roboarm/README.md``
+        says what the harness does with the entry, and with a policy that states none.
         """
         return {}
 

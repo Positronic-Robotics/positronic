@@ -5,7 +5,6 @@ import ctypes
 import functools
 import gc
 import heapq
-import importlib
 import logging
 import multiprocessing as mp
 import multiprocessing.connection
@@ -116,13 +115,13 @@ class MultiprocessEmitter(SignalEmitter[T]):
     def __init__(
         self,
         clock: Clock,
-        queues: list[deque[Message[T]]],
+        queues: list[deque[bytes]],
         mode_value: ctypes.c_int,
         lock: LockClass,
         time_value: _SharedTime,
         up_values: list[ctypes.c_bool],
         error_flags: list[ctypes.c_bool],
-        sm_queues: list[Queue],
+        sm_queues: list[Queue[bytes]],
         *,
         forced_mode: TransportMode | None = None,
     ):
@@ -171,9 +170,9 @@ class MultiprocessEmitter(SignalEmitter[T]):
         return self._mode
 
     def _emit_queue(self, data: T, time: Time) -> None:
-        msg = Message(data, time)
+        payload = pickle.dumps(Message(data, time), protocol=pickle.HIGHEST_PROTOCOL)
         for q in self._queues:
-            q.append(msg)
+            q.append(payload)
 
     def _emit_shared_memory(self, data: SMCompliant, time: Time) -> bool:
         if self._data_type is None:
@@ -190,7 +189,7 @@ class MultiprocessEmitter(SignalEmitter[T]):
             # support multiple receivers
             for sm_q in self._sm_queues:
                 metadata = (self._sm.name, buf_size, self._data_type, data.instantiation_params())
-                sm_q.put(metadata)
+                sm_q.put(pickle.dumps(metadata, protocol=pickle.HIGHEST_PROTOCOL))
         else:
             assert self._expected_buf_size == buf_size, (
                 f'Buffer size mismatch: expected {self._expected_buf_size}, got {buf_size}. '
@@ -253,14 +252,14 @@ class MultiprocessReceiver(SignalReceiver[T]):
 
     def __init__(
         self,
-        queue: deque[Message[T]],
+        queue: deque[bytes],
         clock: Clock,
         mode_value: ctypes.c_int,
         lock: LockClass,
         time_value: _SharedTime,
         up_value: ctypes.c_bool,
         error_flag: ctypes.c_bool,
-        sm_queue: Queue,
+        sm_queue: Queue[bytes],
         *,
         forced_mode: TransportMode | None = None,
     ):
@@ -298,10 +297,11 @@ class MultiprocessReceiver(SignalReceiver[T]):
 
     def _read_queue(self) -> Message[T] | None:
         try:
-            message = self._queue.popleft()
+            payload = self._queue.popleft()
         except IndexError:
             message = None
         else:
+            message = pickle.loads(payload)
             self._last_queue_message = message._received(self._clock)
             if self._mode is TransportMode.UNDECIDED and not isinstance(message.data, SignalError):
                 self._mode = TransportMode.QUEUE
@@ -317,7 +317,7 @@ class MultiprocessReceiver(SignalReceiver[T]):
             return True
 
         try:
-            sm_name, buf_size, data_type, instantiation_params = self._sm_queue.get_nowait()
+            sm_name, buf_size, data_type, instantiation_params = pickle.loads(self._sm_queue.get_nowait())
         except Empty:
             return False
 
@@ -572,10 +572,11 @@ class _WallOnlyClock(SystemClock):
 class _PipeManager(SyncManager):
     """A ``SyncManager`` that also serves ``deque``, the store of each queue transport.
 
-    The store is slow: each read and each emit to each receiver is a round trip to the manager process, and each
-    message is pickled twice, into the manager and out of it. A pickled message in a shared-memory slot, as
-    ``_SharedTime`` keeps a time, would cost one pickle and no round trip. The manager stays because it needs no server
-    code in a pimm process.
+    Each message and each description of a shared-memory buffer reaches the manager pickled, so the manager imports no
+    module of a payload. Such an import blocks the emit that causes it, for seconds on a loaded host. The store is slow:
+    each read and each emit to each receiver is a round trip to the manager process. A pickled message in a
+    shared-memory slot, as ``_SharedTime`` keeps a time, would cost no round trip. The manager stays because it needs
+    no server code in a pimm process.
     """
 
     deque: Callable[..., deque[Any]]
@@ -1273,10 +1274,7 @@ class World:
         """A spawn-context manager, so queues and values behave synchronously even within a single process."""
         # It runs as a process of its own, so a world that opens no mp pipe never starts one.
         manager = _PipeManager(ctx=self._mp_ctx)
-        # The manager serves each connection on a thread of its own, and it unpickles each message there. If pimm is not
-        # imported yet, two first messages import `pimm` and `pimm.shared_memory` at once, and CPython can raise
-        # `_DeadlockError` between a package and its submodule. So the manager imports pimm before it serves.
-        manager.start(importlib.import_module, (__package__,))
+        manager.start()
         return manager
 
     def mp_pipes(

@@ -33,6 +33,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.usage import RequestUsage
 
 from positronic import geom, keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
@@ -185,7 +186,7 @@ class _Observation:
 
 
 class Conversation:
-    """One episode's conversation with the model: prompts, tool replies, call budget and transcript.
+    """One episode's conversation with the model: prompts, tool replies, call budget, transcript and token usage.
 
     ``set_metadata`` receives the episode values.
     """
@@ -203,6 +204,8 @@ class Conversation:
         self._revealed: set[str] = set()
         self._failures = 0
         self._calls = 0
+        # The sum of each response's usage, in the fields that each response of the transcript records.
+        self._usage = RequestUsage()
         self._targets: dict[str | None, Waypoint] = {}
 
     def _record(self, event: dict[str, Any]) -> None:
@@ -342,6 +345,8 @@ class Conversation:
             ],
             'text': [part.content for part in response.parts if isinstance(part, TextPart)],
         })
+        self._usage.incr(response.usage)
+        self._set_metadata(policy_keys.USAGE, asdict(self._usage))
         self._messages.append(response)
         calls = [part for part in response.parts if isinstance(part, ToolCallPart)]
         try:

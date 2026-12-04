@@ -1,14 +1,16 @@
 """The command ``positronic teleop``: the teleop service, the WebXR page of the headset, and the window."""
 
 import logging
+import math
 import os
 import subprocess
 import sys
 import webbrowser
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from enum import Enum
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import configuronic as cfn
 from platform_client.policy_container import AUTH_TOKEN_ENV
@@ -23,7 +25,7 @@ from positronic.utils import check_finite_positive
 
 from .clutch import CONTROLLER_AXES
 from .protocol import DEFAULT_PORT, default_socket_path
-from .service import Phase, TeleopService
+from .service import Phase, TeleopService, TrialState
 from .window import Window, window_app
 
 logger = logging.getLogger(__name__)
@@ -40,6 +42,12 @@ class PageState:
     live: tuple[str, ...] = ()
     shown: str | None = None
     chosen: str | None = None
+    # A sample that tracks a controller came within the silence limit of the service
+    tracked: bool = False
+
+    def to_json(self) -> dict[str, Any]:
+        """The page state as JSON values."""
+        return {name: value.value if isinstance(value, Enum) else value for name, value in asdict(self).items()}
 
 
 # The field of a page input that chooses the camera of the headset: a camera name, or null for the camera of the
@@ -48,10 +56,24 @@ HEADSET_CAMERA = 'headset_camera'
 # The field of a page input that asks for the text of the view with no camera image, so that a page that shows black
 # as clear shows only the text: true or false.
 TEXT_ONLY = 'headset_text_only'
+# The field of a page input that asks for the view of a running trial with no task: true or false.
+TASK_HIDDEN = 'headset_task_hidden'
 
 
 class _Headset(pimm.ControlSystem):
-    """Pass the samples of the headset to the service, and the view of the service to the headset."""
+    """Pass the samples of the headset to the service, and the view of the service to the headset.
+
+    The bridge sends the view on a new image of the shown camera or a change that the page asks for, and else once each
+    `REFRESH_PERIODS` view periods. It sends at most one view each view period, so a new image that comes sooner waits
+    for the next one, and the view then shows the newest image.
+    """
+
+    # How often the bridge logs the camera feeds that reach the service.
+    FEED_LOG_SEC = 10.0
+    # How often the bridge reads the headset and looks for a new image of the shown camera. It also wakes at each slot.
+    POLL_SEC = 0.005
+    # How many view periods the bridge waits with no new image or page change before it sends the view again.
+    REFRESH_PERIODS = 2
 
     def __init__(self, service: TeleopService, view_fps: float = 30.0):
         check_finite_positive(view_fps, 'view_fps')
@@ -62,12 +84,24 @@ class _Headset(pimm.ControlSystem):
         # What the headset page asks for, as a JSON object
         self.page_input = pimm.ControlSystemReceiver(self)
         self._text_only = False
+        self._task_hidden = False
         self.view = pimm.ControlSystemEmitter(self)
-        # The state of the trial, as a `PageState` mapping.
+        # The state of the trial, as the JSON values of a `PageState`.
         self.page_state = pimm.ControlSystemEmitter(self)
 
+    def _log_feeds(self) -> None:
+        feeds = self._service.camera_feeds()
+        if feeds:
+            parts = [f'{name} at {f.rate_hz:.1f} Hz, the last {f.age_sec:.2f} s ago' for name, f in feeds.items()]
+            logger.info('Camera images: %s', '; '.join(parts))
+
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
+        next_log = clock.now() + self.FEED_LOG_SEC
+        last_view, sent_count, page_changed = -math.inf, None, False
         while not should_stop.value:
+            if clock.now() >= next_log:
+                next_log = clock.now() + self.FEED_LOG_SEC
+                self._log_feeds()
             positions = pimm.read_updated(self.controller_positions)
             if positions is not None:
                 buttons = self.buttons.read()
@@ -84,48 +118,74 @@ class _Headset(pimm.ControlSystem):
                         logger.warning('The headset page chose no camera: %s', refused)
             if page_input is not None and TEXT_ONLY in page_input.data:
                 self._text_only = page_input.data[TEXT_ONLY] is True
-            self.view.emit(self._service.view(camera=not self._text_only))
-            state, cameras = self._service.state(), self._service.cameras()
-            self.page_state.emit(
-                asdict(
-                    PageState(state.phase, state.control, cameras.names, cameras.live, cameras.shown, cameras.chosen)
-                )
-            )
-            yield pimm.Sleep(self._view_period_sec)
+            if page_input is not None and TASK_HIDDEN in page_input.data:
+                self._task_hidden = page_input.data[TASK_HIDDEN] is True
+            page_changed = page_changed or page_input is not None
+            image_count = self._service.shown_image_count()
+            now = clock.now()
+            changed = image_count != sent_count or page_changed
+            if now >= last_view + self._view_period_sec and (
+                changed or now >= last_view + self.REFRESH_PERIODS * self._view_period_sec
+            ):
+                last_view, sent_count, page_changed = now, image_count, False
+                self._send_view()
+            next_slot = last_view + self._view_period_sec
+            yield pimm.Sleep(min(self.POLL_SEC, next_slot - now) if next_slot > now else self.POLL_SEC)
+
+    def _send_view(self) -> None:
+        self.view.emit(self._service.view(camera=not self._text_only, task=not self._task_hidden))
+        state, cameras = self._service.state(), self._service.cameras()
+        page_state = PageState(
+            state.phase, state.control, cameras.names, cameras.live, cameras.shown, cameras.chosen, state.tracked
+        )
+        self.page_state.emit(page_state.to_json())
+
+
+@dataclass(frozen=True)
+class NoticeText:
+    """The title and the message of a notice."""
+
+    title: str
+    message: str
 
 
 class Notice(Protocol):
     """A notice to the teleoperator on the computer of the service."""
 
-    def show(self, text: str) -> None: ...
+    def show(self, text: NoticeText) -> None: ...
 
     def hide(self) -> None: ...
 
 
-class _ReadyNotice(pimm.ControlSystem):
-    """Show ``text`` with ``notice`` while a trial waits for Ready."""
+class _PhaseNotice(pimm.ControlSystem):
+    """Show the text of each phase in ``texts`` with ``notice`` while the trial that ``state`` gives is in that phase.
+    Each new heads-up shows its text again."""
 
-    def __init__(self, notice: Notice, text: str):
+    def __init__(self, notice: Notice, texts: Mapping[Phase, NoticeText], state: Callable[[], TrialState]):
         self._notice = notice
-        self._text = text
-        # The state of the trial, as a `PageState` mapping.
-        self.page_state = pimm.ControlSystemReceiver(self)
+        self._texts = dict(texts)
+        self._state = state
+
+    def _switch(self, shown: NoticeText | None, text: NoticeText | None) -> None:
+        """Hide the notice of ``shown``, and show ``text``. ``None`` is no notice."""
+        if shown is not None:
+            self._notice.hide()
+        if text is not None:
+            self._notice.show(text)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
-        waiting = False
+        shown: NoticeText | None = None
+        heads_ups = None
         try:
             while not should_stop.value:
-                state = pimm.read_updated(self.page_state)
-                if state is not None:
-                    was_waiting, waiting = waiting, PageState(**state.data).phase is Phase.READY_WAIT
-                    if waiting and not was_waiting:
-                        self._notice.show(self._text)
-                    elif was_waiting and not waiting:
-                        self._notice.hide()
+                state = self._state()
+                text = self._texts.get(state.phase)
+                if text != shown or state.heads_ups != heads_ups:
+                    self._switch(shown, text)
+                    shown, heads_ups = text, state.heads_ups
                 yield pimm.Sleep(0.1)
         finally:
-            if waiting:
-                self._notice.hide()
+            self._switch(shown, None)
 
 
 _MACOS_SOUND, _LINUX_SOUND = '/System/Library/Sounds/Glass.aiff', '/usr/share/sounds/freedesktop/stereo/complete.oga'
@@ -135,12 +195,7 @@ class DesktopNotice:
     """A dialog with ``sound`` on the screen of this computer: ``osascript`` and ``afplay`` on macOS, else ``zenity`` on
     ``DISPLAY`` and ``paplay``."""
 
-    def __init__(
-        self,
-        title: str = 'Teleoperation trial',
-        sound: str = _MACOS_SOUND if sys.platform == 'darwin' else _LINUX_SOUND,
-    ):
-        self._title = title
+    def __init__(self, sound: str = _MACOS_SOUND if sys.platform == 'darwin' else _LINUX_SOUND):
         self._sound = Path(sound)
         self._dialog: subprocess.Popen | None = None
 
@@ -157,13 +212,14 @@ class DesktopNotice:
             logger.error('Cannot show the notice with %s: %s', command[0], error)
             return None
 
-    def show(self, text: str) -> None:
+    def show(self, text: NoticeText) -> None:
         if sys.platform == 'darwin':
             self._start(['afplay', str(self._sound)])
-            script = f'display alert {self._applescript_string(self._title)} message {self._applescript_string(text)}'
-            self._dialog = self._start(['osascript', '-e', script])
+            title, message = self._applescript_string(text.title), self._applescript_string(text.message)
+            self._dialog = self._start(['osascript', '-e', f'display alert {title} message {message}'])
         else:
-            dialog = ['zenity', '--info', '--no-markup', '--width=700', f'--title={self._title}', f'--text={text}']
+            dialog = ['zenity', '--info', '--no-markup', '--width=700']
+            dialog += [f'--title={text.title}', f'--text={text.message}']
             # GTK waits some seconds for the session bus and the accessibility bus of the screen. A user other than the
             # user at the screen cannot reach them, and the dialog needs neither.
             self._dialog = self._start(
@@ -199,10 +255,11 @@ def serve(
     notice: Notice | None,
     silence_limit: float = 0.5,
     hold_sec: float = 1.0,
-    press_threshold: float = 0.6,
+    hold_threshold: float = 0.6,
     open_window: bool = True,
     cameras: Sequence[str] = (),
     controller_axes: geom.Rotation | None = CONTROLLER_AXES,
+    heads_up_limit: float = 30 * 60.0,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -210,13 +267,21 @@ def serve(
     ``--served_address=@positronic.teleop.command.network`` serves on a host and a port. It checks the bearer token in
     ``AUTH_TOKEN_ENV``, and serves open when that is unset. A run sets the parameters of its session (``SessionParams``)
     in the query of its address.
-    ``notice`` shows on this computer while a trial waits for Ready. ``--notice=None`` turns it off.
+    ``notice`` shows on this computer while a trial waits for Ready, and in the heads-up of a run that has a teleop
+    episode. ``--notice=None`` turns it off. The heads-up shows for ``heads_up_limit`` seconds at most.
     ``cameras`` names the cameras of the station, such as ``'["image.exterior", "image.wrist"]'``. A run whose address
     names no cameras sends these, and the headset page offers them.
     ``controller_axes`` turns the axes of the moves of the teleoperator by the heading of the controller, so the way the
     teleoperator faces does not count; it puts the axes of the controller in the frame of the headset.
     ``--controller_axes=None`` counts the moves in the axes of the headset.
+    ``webxr.stale_limit`` must not exceed ``silence_limit``: a message that comes later than the silence limit finds
+    control off, so its presses must do nothing.
     """
+    if webxr.stale_limit > silence_limit:
+        raise ValueError(
+            f'the stale_limit of the headset must not exceed silence_limit, got {webxr.stale_limit:g} s and '
+            f'{silence_limit:g} s'
+        )
     # TODO: Set the ready limit and the silence limit for a rig.
     # The socket is in a directory of this user only, so it takes no token. A token in the environment then does not
     # lock out `cfg.policy.teleop`, which sends none.
@@ -235,26 +300,31 @@ def serve(
         ready_limit,
         silence_limit,
         hold_sec,
-        press_threshold,
+        hold_threshold,
         auth_token=auth_token,
         cameras=cameras,
         controller_axes=controller_axes,
+        heads_up_limit=heads_up_limit,
     )
     headset = _Headset(service, webxr.video_fps)
-    text = (
+    ready_text = (
         f'A teleoperation trial waits for Ready. Within {ready_limit:g} s, press B on the Quest, '
         'or tap Ready on the phone page.'
     )
-    ready_notice = None if notice is None else _ReadyNotice(notice, text)
+    texts = {
+        Phase.HEADS_UP: NoticeText(
+            'Teleoperation run', 'A run with a teleop episode is starting. The episode comes later.'
+        ),
+        Phase.READY_WAIT: NoticeText('Teleoperation trial', ready_text),
+    }
+    phase_notice = None if notice is None else _PhaseNotice(notice, texts, service.state)
     with service, Window(window_app(service), window_port) as window, pimm.World() as world:
         world.connect(webxr.controller_positions, headset.controller_positions)
         world.connect(webxr.buttons, headset.buttons)
         world.connect(webxr.page_input, headset.page_input)
         world.connect(headset.view, webxr.frame)
         world.connect(headset.page_state, webxr.page_state)
-        if ready_notice is not None:
-            world.connect(headset.page_state, ready_notice.page_state)
         logger.info('The teleop service serves on %s. Its window is %s', service.served_address, window.url)
         if open_window:
             webbrowser.open(window.url)
-        world.run([headset, ready_notice], [webxr])
+        world.run([headset, phase_notice], [webxr])

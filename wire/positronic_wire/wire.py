@@ -19,6 +19,10 @@ SESSION_PATH = f'{API_PATH}/session'
 # The keepalive route beside the session, and the key its JSON answer carries the seconds under.
 KEEPALIVE_PATH = f'{API_PATH}/keepalive'
 ALIVE_SECONDS = 'alive_seconds'
+# The session header that names why a client opens a session.
+SESSION_PURPOSE_HEADER = 'positronic-session-purpose'
+# The session purpose of a warm-up session.
+WARM_UP_PURPOSE = 'warm-up'
 
 
 def bracket_ipv6(host: str) -> str:
@@ -104,6 +108,8 @@ class Refusal(Enum):
     FINAL = 'final'  # a permanent refusal; surface at once
     # Nothing answered: no connection, or none before the timeout or the close. Retry to the deadline.
     SILENT = 'silent'
+    # The resolver had no answer for the host name yet. Retry for a limited time, then surface.
+    UNRESOLVED = 'unresolved'
 
 
 def retry_pauses() -> Iterator[float]:
@@ -176,11 +182,11 @@ class ClientConnection(abc.ABC):
     """A client's end of one open session."""
 
     @abc.abstractmethod
-    def send(self, message: bytes) -> None:
+    def send(self, message: bytes, timeout: float | None = None) -> None:
         """Send one message, and return once the wire has written it.
 
-        The caller starts the answer's timeout when this returns, so a send that returns early bills its
-        own upload to that timeout. Raises ``PeerDisconnected`` once the session has ended.
+        Raises ``TimeoutError`` when the wire cannot write it within ``timeout`` seconds, and the session is then
+        unusable. Raises ``PeerDisconnected`` once the session has ended.
         """
 
     @abc.abstractmethod

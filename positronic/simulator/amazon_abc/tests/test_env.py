@@ -136,7 +136,7 @@ def env(monkeypatch, scene: _FakeScene) -> Any:
 
     abc_sim.__dict__.update(get_task_spec=lambda name: task, list_task_specs=lambda: [task], make_env=make_env)
     monkeypatch.setitem(sys.modules, 'abc_sim', abc_sim)
-    for name in ('protocol', 'arm_action', 'mujoco_state', 'server'):
+    for name in ('protocol', 'arm_action', 'dls_ik', 'mujoco_ik', 'mujoco_state', 'server'):
         monkeypatch.setitem(sys.modules, name, _load(name, _SERVER_DIR / f'{name}.py'))
     monkeypatch.setitem(sys.modules, 'mapping', _load('mapping', _ABC_DIR / 'mapping.py'))
     monkeypatch.setitem(sys.modules, 'aperture', _load('aperture', _APERTURE_PATH))
@@ -175,7 +175,8 @@ def test_a_reset_answers_one_slot_beside_the_scene_meta_and_the_control_period(e
     assert protocol.arm_channel(protocol.OBS_JOINT_POS, 'right') in slot[protocol.FRAME_OBS]
     assert frame[protocol.FRAME_META] == {mapping.META_TASK: _PROMPT}
     assert frame[protocol.FRAME_CONTROL_DT] == pytest.approx(_TIMESTEP * _DECIMATION)
-    assert protocol.FRAME_GOAL not in slot, 'the reset keeps the prompt that the listing states'
+    assert slot[protocol.FRAME_GOAL] == _PROMPT
+    assert env.reset(_TOKEN)[protocol.SLOTS][0][protocol.FRAME_GOAL] == _PROMPT
 
 
 def test_the_listing_states_each_tasks_prompt_as_its_instruction(env):

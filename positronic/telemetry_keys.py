@@ -37,6 +37,39 @@ ATTR_EPISODE_INDEX = 'episode.index'
 ATTR_EPISODE_STEPS = 'episode.steps'
 ATTR_EPISODE_VIRTUAL_S = 'episode.virtual_s'
 ATTR_EPISODE_PARTIAL = 'episode.partial'
+# On `episode`: the count of harness steps that start N ms or more after their due time (`steps_late_ge_<N>ms`),
+# the count of the episode's `policy.encode` spans, the count of those that take more than N ms
+# (`encodes_gt_<N>ms`), and the sum of their durations.
+ATTR_EPISODE_STEPS_LATE_GE_1MS = 'episode.steps_late_ge_1ms'
+ATTR_EPISODE_STEPS_LATE_GE_2MS = 'episode.steps_late_ge_2ms'
+ATTR_EPISODE_STEPS_LATE_GE_5MS = 'episode.steps_late_ge_5ms'
+ATTR_EPISODE_STEPS_LATE_GE_10MS = 'episode.steps_late_ge_10ms'
+ATTR_EPISODE_STEPS_LATE_GE_20MS = 'episode.steps_late_ge_20ms'
+ATTR_EPISODE_STEPS_LATE_GE_50MS = 'episode.steps_late_ge_50ms'
+ATTR_EPISODE_ENCODES = 'episode.encodes'
+ATTR_EPISODE_ENCODES_GT_5MS = 'episode.encodes_gt_5ms'
+ATTR_EPISODE_ENCODES_GT_10MS = 'episode.encodes_gt_10ms'
+ATTR_EPISODE_ENCODES_GT_15MS = 'episode.encodes_gt_15ms'
+ATTR_EPISODE_ENCODES_GT_30MS = 'episode.encodes_gt_30ms'
+ATTR_EPISODE_ENCODES_GT_60MS = 'episode.encodes_gt_60ms'
+ATTR_EPISODE_ENCODES_SUM_MS = 'episode.encodes_sum_ms'
+# On `episode`: the camera frame reads of the steps, the count of those whose frame waits N ms or more after its
+# hand-off, and the sum of the waits. Then the camera frames whose driver stamps a capture time, the count of those
+# whose driver takes N ms or more from capture to hand-off, and the sum of the driver times.
+ATTR_EPISODE_FRAME_READS = 'episode.frame_reads'
+ATTR_EPISODE_FRAME_READS_WAIT_GE_5MS = 'episode.frame_reads_wait_ge_5ms'
+ATTR_EPISODE_FRAME_READS_WAIT_GE_10MS = 'episode.frame_reads_wait_ge_10ms'
+ATTR_EPISODE_FRAME_READS_WAIT_GE_20MS = 'episode.frame_reads_wait_ge_20ms'
+ATTR_EPISODE_FRAME_READS_WAIT_GE_50MS = 'episode.frame_reads_wait_ge_50ms'
+ATTR_EPISODE_FRAME_READS_WAIT_GE_100MS = 'episode.frame_reads_wait_ge_100ms'
+ATTR_EPISODE_FRAME_READS_WAIT_SUM_MS = 'episode.frame_reads_wait_sum_ms'
+ATTR_EPISODE_FRAMES_DRIVER_TIMED = 'episode.frames_driver_timed'
+ATTR_EPISODE_FRAMES_DRIVER_GE_10MS = 'episode.frames_driver_ge_10ms'
+ATTR_EPISODE_FRAMES_DRIVER_GE_20MS = 'episode.frames_driver_ge_20ms'
+ATTR_EPISODE_FRAMES_DRIVER_GE_50MS = 'episode.frames_driver_ge_50ms'
+ATTR_EPISODE_FRAMES_DRIVER_GE_100MS = 'episode.frames_driver_ge_100ms'
+ATTR_EPISODE_FRAMES_DRIVER_GE_200MS = 'episode.frames_driver_ge_200ms'
+ATTR_EPISODE_FRAMES_DRIVER_SUM_MS = 'episode.frames_driver_sum_ms'
 ATTR_PASS_FAILED = 'pass.failed'
 
 # What the server reported, stamped on `policy.infer` under this prefix — `served.infer_ms`, its sibling
@@ -46,6 +79,9 @@ ATTR_SERVED_PREFIX = 'served.'
 # On `policy.submit`: the age in milliseconds of the newest frame of each camera that the harness reads, the oldest
 # of them, when the call starts. The history frames of a temporal stack do not count.
 ATTR_OBS_AGE_MS = 'obs.age_ms'
+# On `policy.submit`, in a sim that charges server time: the milliseconds of episode time that the call costs. It is the
+# server's own compute time, or the wall time from submission to completion for a call that reports none.
+ATTR_CHARGED_MS = 'charged_ms'
 
 # Which codec a `policy.encode` span timed, and how many bytes the observation took on the wire.
 ATTR_CODEC = 'codec'
@@ -57,6 +93,11 @@ ATTR_WIRE_DOWNLINK_MS = 'wire.downlink_ms'
 ATTR_WIRE_NETWORK_MS = 'wire.network_ms'
 # On `policy.infer`: whether the client sent the call with no earlier call in flight (docs/telemetry.md).
 ATTR_WIRE_SENT_ALONE = 'wire.sent_alone'
+# On `wire.send`: whether the send is the first on its connection. The first send also carries the URL that the
+# client dialed and the milliseconds that the dial took.
+ATTR_WIRE_NEW_CONNECTION = 'wire.new_connection'
+ATTR_WIRE_ENDPOINT = 'wire.endpoint'
+ATTR_WIRE_CONNECT_MS = 'wire.connect_ms'
 
 # The harness process's sidecar name — the discriminator between client-side spans (episode, client env.step)
 # and an env server's own file, which reduces rely on.
@@ -72,6 +113,7 @@ ATTR_STEP_EMIT_MS = 'step.emit_ms'
 ATTR_STEP_GC_WAIT_MS = 'step.gc_wait_ms'
 ATTR_STEP_GC_MS = 'step.gc_ms'
 ATTR_STEP_GC_GENERATION = 'step.gc_generation'
+ATTR_STEP_RECORD_WAIT_MS = 'step.record_wait_ms'
 # The signal's name follows each prefix.
 ATTR_STEP_READ_MS_PREFIX = 'step.read_ms.'
 ATTR_STEP_CONVERT_MS_PREFIX = 'step.convert_ms.'

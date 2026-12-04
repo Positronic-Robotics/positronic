@@ -70,8 +70,11 @@ from platform_client.responses import (
     EVAL_FIELD,
     EVALS_FIELD,
     ID_FIELD,
+    OUTCOME_FIELD,
     QUOTA_SUBMISSIONS_CONCURRENT,
     QUOTA_SUBMISSIONS_DAY,
+    REPLAY_FIELD,
+    REPORT_FIELD,
     STATUS_FIELD,
     ArtifactEntry,
     ArtifactListResponse,
@@ -330,7 +333,12 @@ MODELS: list[BaseModel] = [
         id=SUB,
         replay=ReplayLink(url='https://viewer.example/v/token/', expires_at=AT),
         report=ReportLink(url=REPORT_URL, expires_at=AT),
-        outcome=PlanOutcome(endpoints=[EndpointOutcome(endpoint='a', kept=9, judged=4, succeeded=3)]),
+        outcome=PlanOutcome(
+            endpoints=[
+                EndpointOutcome(endpoint='a', kept=9, judged=4, succeeded=3, items_succeeded=7, items_total=8),
+                EndpointOutcome(endpoint='b', kept=1, judged=1, succeeded=1),
+            ]
+        ),
         evals=[
             EvalView(
                 status=SubmissionStatus.finished,
@@ -347,6 +355,7 @@ MODELS: list[BaseModel] = [
         ],
     ),
     CancelledSubmissionView(id=SUB, cancelled_at=AT),
+    CancelledSubmissionView(id=SUB, cancelled_at=AT, started_at=AT),
     CancelResponse(status=SubmissionStatus.cancelled, refunded=True),
     RankingsResponse(
         board=BoardRef('smoke'),
@@ -656,6 +665,26 @@ def test_a_finished_run_reads_the_link_to_its_report():
     assert lasting.model_dump(mode='json')['report'] == {'url': REPORT_URL, 'expires_at': None}
 
 
+def test_a_finished_run_reads_when_it_started_from_the_wire():
+    payload = {'id': '1f', 'status': 'finished', 'artifacts': {'result': RESULT_URL}}
+    view = FinishedSubmissionView.model_validate({**payload, 'started_at': '2026-08-13T10:01:00Z'})
+    assert view.started_at == datetime(2026, 8, 13, 10, 1, tzinfo=UTC)
+    assert FinishedSubmissionView.model_validate(payload).started_at is None
+
+
+@pytest.mark.parametrize(
+    'payload',
+    [
+        {'id': '1f', 'status': 'errored', 'reason': 'the image did not pull'},
+        {'id': '1f', 'status': 'cancelled', 'cancelled_at': AT.isoformat()},
+    ],
+)
+def test_a_run_that_ended_before_it_started_has_no_start(payload: dict):
+    view = SUBMISSION_VIEWS.validate_python(payload)
+    assert isinstance(view, ErroredSubmissionView | CancelledSubmissionView)
+    assert view.started_at is None
+
+
 def test_an_id_reaches_the_query_string_in_its_hex_wire_form():
     assert SubmissionGetQuery(id=SUB).model_dump(mode='json') == {'id': SUB.to_str()}
 
@@ -710,6 +739,10 @@ def test_the_published_field_names_are_ones_every_variant_declares(variant: type
     # of `evals` in place of the list, by the names of the list and of the entry's eval.
     assert {ID_FIELD, STATUS_FIELD, EVALS_FIELD} <= set(variant.model_fields)
     assert {EVAL_FIELD, STATUS_FIELD} <= set(EvalView.model_fields)
+
+
+def test_the_published_plain_line_field_names_are_ones_a_finished_view_declares():
+    assert {OUTCOME_FIELD, REPORT_FIELD, REPLAY_FIELD} <= set(FinishedSubmissionView.model_fields)
 
 
 def test_a_view_refuses_a_status_that_is_not_its_own_tag():
@@ -1257,6 +1290,17 @@ def test_a_plan_outcome_totals_its_endpoints():
         ]
     )
     assert (outcome.kept, outcome.judged, outcome.succeeded) == (19, 14, 9)
+
+
+def test_an_endpoint_outcome_from_a_gateway_that_sends_no_item_count_reads_none():
+    entry = EndpointOutcome.model_validate({'endpoint': 'a', 'kept': 1, 'judged': 1, 'succeeded': 0})
+    assert (entry.items_succeeded, entry.items_total) == (None, None)
+
+
+@pytest.mark.parametrize(('succeeded', 'total'), [(7, None), (None, 8), (9, 8)])
+def test_an_endpoint_outcome_refuses_an_item_count_without_its_total_or_above_it(succeeded, total):
+    with pytest.raises(ValidationError):
+        EndpointOutcome(endpoint='a', kept=1, judged=1, succeeded=0, items_succeeded=succeeded, items_total=total)
 
 
 def test_a_view_from_a_gateway_that_sends_no_outcome_reads_as_none():

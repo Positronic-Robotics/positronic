@@ -141,6 +141,10 @@ The client names each part: `--policy=.remote --policy.wire=websocket --policy.a
 --policy.address.query='fps=10'`, and forwards the query string verbatim. Credentials stay a
 separate `headers` argument.
 
+A warm-up session carries the header `positronic-session-purpose: warm-up` in `headers`, not a session
+parameter. `ModelServer` gives its value to the model as `Model.session_purpose`. `PolicyServer` does not read it,
+and opens a normal session.
+
 ### Session Flow
 
 #### 1. Handshake
@@ -209,7 +213,9 @@ This metadata tells the client:
   preserving the step's wake-up time. A codec inside the scheduler runs with submitted inference
   and decodes whole chunks. Codec specs also support `"par"` composition.
   Processor and codec names and versions resolve only through `COMPONENTS` in
-  `positronic.policy.spec`; an unsupported declaration fails before the policy emits commands.
+  `positronic.policy.spec`, or through a Processor or Codec class that an installed package declares
+  under its `WIRE_NAME` in the `positronic.policy.components` entry-point group. The client imports such a
+  class only when a stack names it. An unsupported declaration fails before the policy emits commands.
 - `compress_images` — whether the client JPEG-encodes frames before
   sending. It is true unless the deployment sets it false.
   The client sets the quality with `RemotePolicy(jpeg_quality=...)`, 90 by default, and
@@ -316,6 +322,11 @@ scheduler supplies timing; commands carry no timestamps or end-of-chunk sentinel
   ]
 }
 ```
+
+Beside `result`, an answer can carry `usage`: a mapping of what the session spent so far, such as the token counts of
+an API model. Each answer carries the running totals, so the latest one holds the total. The server sends it when
+`model.usage(session_id)` gives one. `RemotePolicy` records the `usage` of the latest answer as
+`inference.policy.usage`. A server that sends no `usage` gives the episode no `usage` keys.
 
 A command's `type` selects the fields beside it: `cartesian_pos` (`pose`), `joint_pos` (`positions`), `joint_delta` (`velocities`), and `cartesian_delta` (`delta`, `frame`). A pose is translation followed by a row-major 3x3 rotation.
 
@@ -439,6 +450,71 @@ A complete prefix can support stateless inference, but models may retain session
 history. [GR00T](../vendors/gr00t/README.md#real-time-chunking) uses cached pose
 predictions alongside client-supplied joint and grip targets.
 
+## Replay an episode
+
+`positronic.offboard.replay_episode` plays the observations of a recorded episode to a policy server. The client stack
+that the server declares runs as on a rig. The clock of the episode stops during each call. Each command prints beside
+the command that the episode recorded at the same time.
+
+A public episode is at `s3://positronic-public/datasets/droid-3cam-pi05/v1/`. In it, the π0.5 DROID policy of the
+`positro/pi05-droid` image takes a marker out of a mug on a Franka DROID rig, in 90 s. The episode records
+`image.exterior`, `image.exterior_2` and `image.wrist` at 1280 × 720, the arm state, the grip and the policy commands.
+
+Make one call on the observation 10 s into the episode:
+
+```bash
+uv run python -m positronic.offboard.replay_episode \
+  --dataset.path=s3://PUBLIC@positronic-public/datasets/droid-3cam-pi05/v1/ \
+  --policy.address.host=localhost --policy.address.port=8000 \
+  --start_sec=10 --calls=1
+```
+
+`PUBLIC@` reads the bucket with no credentials. The tool prints each command of the answer at the time that the client
+plays it. In this output, the server answers the joint positions that it gets:
+
+```
+Episode of 89.9 s on harness.world: 'Take the marker out of the mug and put it on the table'
+Observations sent: ['grip', 'image.exterior', 'image.exterior_2', 'image.wrist', 'robot_state.dq', 'robot_state.ee_wrench', 'robot_state.q', 'robot_state.status']
+  10.000 s  call 1 answered in 79 ms
+  10.000 s  robot_command = JointPosition(positions=array([-0.011,  0.497, -0.035, -1.583,  0.104,  1.535,  0.156], dtype=float32), mode=None)
+  10.000 s  target_grip = 0.7372549019607844
+  10.000 s  recorded robot_command.joints = [-0.011  0.504 -0.034 -1.575  0.106  1.526  0.175]
+  10.000 s  recorded target_grip = 1.0
+  10.067 s  robot_command = JointPosition(positions=array([-0.011,  0.497, -0.035, -1.583,  0.104,  1.535,  0.156], dtype=float32), mode=None)
+  ...
+1 calls answered
+```
+
+- Remove `--start_sec` and `--calls` to play the whole episode. `--end_sec` stops the play at that time.
+- `--dataset.path` also takes a local directory, such as the `--output_dir` of an eval. `--episode` selects an
+  episode of a dataset that holds more than one.
+- The server gets `robot_state.ee_pose` only when it states the frame of that pose, at the site the recording
+  reports it at, as on a rig
+  ([State the end-effector frame](../../docs/connect-your-model.md#state-the-end-effector-frame)).
+- Each observation comes from the recording, whatever the server commands.
+- The recorded commands are the commands of π0.5. Compare the type, the size and the range of your commands with them.
+- A command on a channel that the episode records no command on prints with the mark
+  `(the episode records no command on this channel)`. The tool does not refuse it, because a rig can take a channel
+  that the recorded policy did not use.
+- A pose command whose frame the server does not state stops the play with a `PolicyCommandError`. A rig refuses the
+  same step.
+- `--calls` is the most calls that the client sends. The play stops when the client asks for one more call.
+
+### Replay to a remote server
+
+Name the public host and port of the server:
+
+```bash
+uv run python -m positronic.offboard.replay_episode \
+  --dataset.path=s3://PUBLIC@positronic-public/datasets/droid-3cam-pi05/v1/ \
+  --policy.address.host=policy.example.com --policy.address.port=8000 \
+  --start_sec=10 --calls=1
+```
+
+For a server with a token and TLS, put the token in `AUTH_TOKEN` and add
+`--policy=@positronic.cfg.policy.authed_remote --policy.wire=websocket_tls --policy.address.port=443`.
+For a server on the gRPC wire, add `--policy.wire=grpc`, or `--policy.wire=grpc_tls` behind a TLS edge.
+
 ## Classes
 
 ### `server.PolicyServer`
@@ -534,8 +610,9 @@ action = session.infer(observation)
 
 `new_session` retries a cold backend until `connect_deadline`, and raises `TimeoutError` when it stays cold.
 The deadline bounds the whole opening: each dial gets `open_timeout` or the time left, whichever is shorter,
-and no status wait lasts past the deadline. `RemotePolicy` takes both settings. A refusal that no retry clears raises `wire.ConnectRefused`, whose `refusal` says
-what the server answered: `FORBIDDEN` for a refused credential, `FINAL` for a permanent refusal. `new_session`
+and no status wait lasts past the deadline. `RemotePolicy` takes these settings. A refusal that no retry clears raises `wire.ConnectRefused`, whose `refusal` says
+what the server answered: `FORBIDDEN` for a refused credential, `FINAL` for a permanent refusal,
+`UNRESOLVED` for a host name the resolver had no answer for during `unresolved_host_deadline` (300 s). `new_session`
 raises no exception of the WebSocket or gRPC library.
 
 `wait_for_server()` returns once a server answers a probe, and opens no session. It retries as `new_session`

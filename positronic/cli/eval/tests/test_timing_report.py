@@ -32,6 +32,7 @@ from positronic.telemetry import (
     STAT_T_NS,
     STATS_SUFFIX,
     TELEMETRY_SUBDIR,
+    read_spans,
 )
 from positronic.telemetry_keys import (
     ATTR_CODEC,
@@ -41,6 +42,7 @@ from positronic.telemetry_keys import (
     ATTR_STEP_GC_MS,
     ATTR_STEP_LATE_MS,
     ATTR_STEP_POLICY_MS,
+    ATTR_STEP_RECORD_WAIT_MS,
     ATTR_WAYPOINTS_DROPPED,
     ATTR_WAYPOINTS_EMITTED,
     ATTR_WAYPOINTS_LATE_MAX_MS,
@@ -195,6 +197,22 @@ def test_report_aggregates(tmp_path, nested_inference):
     assert report.gpu.sim.peak_vram_gb == pytest.approx(4.0)
     assert report.gpu.sim.peak_proc_vram_gb == pytest.approx(2.0)
     assert report.gpu.policy is None
+
+
+def test_the_record_io_share_counts_the_recording_between_steps_that_the_step_spans_carry(tmp_path):
+    _fixture(tmp_path / TELEMETRY_SUBDIR)
+    spans = _read_spans_dir(tmp_path / TELEMETRY_SUBDIR)
+    steps = [
+        _span(SPAN_HARNESS_STEP, base + 35, base + 36, f'hstep{i}', f'ep{i}', {ATTR_STEP_RECORD_WAIT_MS: 2000.0})
+        for i, base in enumerate((0, 50))
+    ]
+    _write_lines(tmp_path / 'steps.jsonl', steps)
+    spans += list(read_spans(tmp_path / 'steps.jsonl'))
+    split = _build_report(spans, _read_stats_dir(tmp_path / TELEMETRY_SUBDIR), policy_gpu=None).wall_split
+
+    assert split.record_io == pytest.approx(0.12)  # 4 s of record.io spans and 2 s between steps, per episode
+    assert split.overhead == pytest.approx(0.34)
+    assert sum(vars(split).values()) == pytest.approx(1.0)
 
 
 def test_render_shows_shares_as_percentages(tmp_path):
@@ -391,6 +409,29 @@ def test_multi_gpu_peak_vram_sums_devices_per_sample(tmp_path):
     assert 'util 50%  peak VRAM' in _render(report)
     # Every sample has a GPU with no per-process attribution, so no sample can carry a box-wide process total.
     assert sim.peak_proc_vram_gb is None
+
+
+def test_jetson_samples_with_no_gpu_memory_give_a_mean_load_and_no_vram_peak(tmp_path):
+    telemetry_dir = tmp_path / TELEMETRY_SUBDIR
+    telemetry_dir.mkdir()
+    _write_lines(telemetry_dir / f'{HARNESS_PROCESS}{SPANS_SUFFIX}', [_span(SPAN_EVAL_PASS, 0, 10, 'pass0')])
+    stats = [
+        {
+            STAT_T_NS: t,
+            STAT_GPU_COUNT: 1,
+            STAT_GPUS: [{GPU_INDEX: 0, GPU_UTIL_PCT: util, GPU_MEM_USED_B: None, GPU_PROC_MEM_B: None}],
+        }
+        for t, util in ((1, 20.0), (2, 40.0))
+    ]
+    (telemetry_dir / f'{HARNESS_PROCESS}{STATS_SUFFIX}').write_text(''.join(json.dumps(s) + '\n' for s in stats))
+
+    report = _build_report(_read_spans_dir(telemetry_dir), _read_stats_dir(telemetry_dir), policy_gpu=None)
+
+    sim = report.gpu.sim
+    assert sim is not None
+    assert sim.mean_util_pct == pytest.approx(30.0)
+    assert (sim.peak_vram_gb, sim.peak_proc_vram_gb) == (None, None)
+    _render(report)
 
 
 def test_partial_per_gpu_proc_vram_excluded_from_peak(tmp_path):
