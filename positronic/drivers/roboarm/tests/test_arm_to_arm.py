@@ -71,6 +71,26 @@ def test_a_capsule_lies_inside_a_capsule_that_holds_both_its_ends():
     assert lies_inside(np.concatenate([capsule([0.5, 0.0, 0.0]), capsule([1.0, 0.5, 0.0])]), two)
 
 
+@pytest.mark.parametrize('scale', [1.0, 1e-3, 1e3], ids=['1 m', '1 mm', '1 km'])
+def test_a_point_on_the_axis_of_a_slanted_capsule_of_the_same_radius_lies_inside_it(scale):
+    rng = np.random.default_rng(2)
+    for _ in range(200):
+        a, b = scale * rng.uniform(-1.0, 1.0, (2, 3))
+        on_axis = a + rng.uniform(0.0, 1.0) * (b - a)
+        assert lies_inside(capsule(on_axis, radius=0.05 * scale), capsule(a, b, radius=0.05 * scale)), (a, b)
+    assert lies_inside(capsule([0.1, 0.1, 0.1]), capsule([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]))
+
+
+@pytest.mark.parametrize('scale', [1.0, 1e-3, 1e3], ids=['1 m', '1 mm', '1 km'])
+def test_a_point_a_micron_off_the_axis_of_a_capsule_of_the_same_radius_lies_outside_it(scale):
+    rng = np.random.default_rng(3)
+    for _ in range(200):
+        a, b = scale * rng.uniform(-1.0, 1.0, (2, 3))
+        normal = np.cross(b - a, rng.normal(size=3))
+        off_axis = a + rng.uniform(0.0, 1.0) * (b - a) + 1e-6 * scale * normal / np.linalg.norm(normal)
+        assert not lies_inside(capsule(off_axis, radius=0.05 * scale), capsule(a, b, radius=0.05 * scale)), (a, b)
+
+
 def _pair(left_at=(-1.0, 0.0, 0.0), right_at=(1.0, 0.0, 0.0)) -> tuple[ArmToArm, ArmToArm]:
     left = ArmToArm(capsule(left_at), run=1, wins_ties=True)
     right = ArmToArm(capsule(right_at), run=1, wins_ties=False)
