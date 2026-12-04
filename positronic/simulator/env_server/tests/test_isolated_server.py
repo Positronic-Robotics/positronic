@@ -10,11 +10,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import mujoco
+import numpy as np
 import pytest
 from websockets.sync.client import connect
 
 from positronic import keys
-from positronic.simulator.env_server import protocol
+from positronic.simulator.env_server import protocol, wire_values
 from positronic.simulator.env_server.client import EnvConnection
 from positronic.simulator.env_server.launcher import (
     PYTHONPATH_ENV,
@@ -25,7 +26,7 @@ from positronic.simulator.env_server.launcher import (
 )
 from positronic.simulator.mujoco_env import env as mujoco_env
 from positronic.simulator.mujoco_env import launcher as mujoco_launcher
-from positronic.simulator.mujoco_env import scene
+from positronic.simulator.mujoco_env import mujoco_spec, scene
 from positronic.simulator.mujoco_env.launcher import SERVER_PATH, serve_mujoco, server_command
 from positronic.simulator.mujoco_env.tests.fakes import FAKE
 from positronic.simulator.robot_spec import arm_channels, load
@@ -205,10 +206,16 @@ def test_the_mujoco_env_server_serves_each_spec_file_of_the_repository(uv, path)
     spec = load(path)
     if spec.cameras and _RENDER_GAP is not None:
         pytest.skip(_CANNOT_RENDER)
+    extras = wire_values.camera_extras(spec, mujoco_spec.ENGINE, None, mujoco_env.FIXED_LINKS)
+    fixed = wire_values.fixed_cameras(spec, mujoco_spec.ENGINE, None, mujoco_env.FIXED_LINKS)
     with serve_mujoco(path) as (host, port):
         conn = EnvConnection(host, port)
         try:
-            reset = conn.reset({protocol.TOKEN_TASK: 'lift_cube', mujoco_env.TOKEN_SEED: 3})
+            reset = conn.reset({
+                protocol.TOKEN_TASK: 'lift_cube',
+                mujoco_env.TOKEN_SEED: 3,
+                protocol.TOKEN_EXTRAS: extras,
+            })
             step = conn.step({arm.grip: 1.0 for arm in arm_channels(spec)})
         finally:
             conn.close()
@@ -216,11 +223,23 @@ def test_the_mujoco_env_server_serves_each_spec_file_of_the_repository(uv, path)
     for frame in (reset, step):
         obs = frame[protocol.FRAME_OBS]
         images = {key for key in obs if key.startswith(protocol.IMAGE_PREFIX)}
-        # An image of each camera and no other. The DROID spec has no camera, so it serves no image: no source in
-        # positronic gives the values of the DROID cameras.
-        assert images == {camera.wire for camera in spec.cameras.values()}
+        # An image of each camera, with the depth and the pose that the token asks for, and no other. The DROID spec has
+        # no camera, so it serves no image: no source in positronic gives the values of the DROID cameras.
+        assert images == {camera.wire for camera in spec.cameras.values()} | set(extras)
         for camera in spec.cameras.values():
             assert obs[camera.wire].shape == (camera.size[1], camera.size[0], 3)
+            assert obs[camera.wire + protocol.DEPTH_SUFFIX].shape == (camera.size[1], camera.size[0])
+            assert obs[camera.wire + protocol.DEPTH_SUFFIX].dtype == np.uint16
+            if camera.wire not in fixed:
+                assert obs[camera.wire + protocol.POSE_SUFFIX].shape == (7,)
+    robot_meta = reset[protocol.FRAME_ROBOT_META]
+    for camera in spec.cameras.values():
+        assert robot_meta[camera.wire + protocol.INTRINSICS_SUFFIX] == camera.intrinsics.model_dump()
+    assert {key for key in robot_meta if key.endswith(protocol.POSE_SUFFIX)} == {
+        wire + protocol.POSE_SUFFIX for wire in fixed
+    }
+    for wire in fixed:
+        assert np.shape(robot_meta[wire + protocol.POSE_SUFFIX]) == (7,)
     joints = {protocol.arm_channel(protocol.OBS_JOINT_POS, arm.channel_arm) for arm in arm_channels(spec)}
     assert joints <= set(step[protocol.FRAME_OBS])
     assert step[protocol.FRAME_DONE] is False
