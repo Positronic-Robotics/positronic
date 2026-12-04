@@ -138,7 +138,7 @@ def _robolab_eval(
     """
     require_finite_positive('timeout', timeout)
     require_finite_positive('horizon_sec', horizon_sec)
-    if isinstance(robot, str):  # the name that a platform reads from the eval's kwargs
+    if isinstance(robot, str):
         if robot not in _ROBOTS:
             raise ValueError(f'a robot name is one of {robolab_keys.ROBOTS}, not {robot!r}')
         robot = _ROBOTS[robot].instantiate()
