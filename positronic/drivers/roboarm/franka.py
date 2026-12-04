@@ -1186,11 +1186,11 @@ class Robot(pimm.ControlSystem):
         """The ``pf.Robot`` arguments that hold ``guard`` with ``box`` on the FR3 with the 2F-85."""
         import shared_kinematics as sk  # noqa: PLC0415
 
+        # pf.Robot places the model at the base pose of the bounds, so the model holds no base pose of its own
         model = sk.load_arm(
             bundled_franka_model()[roboarm_keys.URDF],
             sk.arm_table('fr3'),
             sk.gripper_table('robotiq_2f85'),
-            base_pose=np.eye(4) if box is None else box.base_pose.as_matrix,
             gripper_self_pairs=True,
         )
         return {

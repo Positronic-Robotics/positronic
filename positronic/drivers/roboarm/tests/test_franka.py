@@ -3551,7 +3551,6 @@ def test_a_guard_gives_the_arm_its_sides_allowances_and_base_pose(monkeypatch):
         'back': (franka.pf.SideKind.VIRTUAL, [1.0, 0.0, 0.0], 0.1, 0.0, -0.01),
     }
     np.testing.assert_array_equal(bounds.base_pose, base_pose.as_matrix)
-    np.testing.assert_array_equal(built.kwargs['arm_model'].base_pose, base_pose.as_matrix)
     assert built.kwargs['clip_joint_targets_self_collision'] is True
 
 
@@ -3734,21 +3733,32 @@ def test_a_set_bounds_call_with_no_connection_answers_the_error(desk, world):
 
 @needs_arm_model
 @pytest.mark.parametrize('box', [DESK_AND_FRONT, None])
-def test_a_new_connection_gives_the_arm_the_box_of_the_last_set_bounds_call(desk, world, monkeypatch, box):
+def test_a_reconnection_gives_the_arm_the_box_of_the_last_set_bounds_call(desk, world, monkeypatch, box):
+    reconnected = FakeArm(PARK)
+
+    def connect(*_args, workspace_bounds=None, **_kwargs) -> FakeArm:
+        reconnected.workspace_bounds = None if workspace_bounds is None else _held_bounds(workspace_bounds)
+        return reconnected
+
+    monkeypatch.setattr(franka.pf, 'Robot', connect)
     arm = FakeArm(PARK)
     driver = _driver(arm, guard=Guard(WorkspaceBox(sides={BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), 0.0)})))
-    run = _start_run(world, driver)
-    _answer(run, _bounder(world, driver)(box))
+    run = _start_run(world, driver, ticks=3)
+    applied = _answer(run, _bounder(world, driver)(box))
+    arm.error = 1  # a fault that only the Desk step clears, so the recovery opens a new connection
 
-    driver._forget_connection()
-    monkeypatch.setattr(franka.pf, 'Robot', _BuiltArm)
-    bounds = driver._robot.kwargs['workspace_bounds']
+    recovered = run.recover(None)
+    run.tick()
 
+    assert recovered.result() is RecoveryOutcome.CLEARED
+    [_, _, at_reconnection] = [data for _, data in run.arm_meta.emitted]
     if box is None:
-        assert bounds is None
+        assert reconnected.workspace_bounds is None
+        assert at_reconnection == {}
     else:
-        assert [side.name for side in bounds.sides] == ['desk', 'front']
-        np.testing.assert_array_equal(bounds.base_pose, box.base_pose.as_matrix)
+        assert reconnected.workspace_bounds is not None
+        assert reconnected.workspace_bounds.hash == applied
+        assert at_reconnection[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == applied
 
 
 def test_a_recover_call_after_another_login_releases_control_connects_with_no_reboot(desk, world, monkeypatch):
