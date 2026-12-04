@@ -34,9 +34,9 @@ _STORE_ENV = {
 _SET_PROFILES_FILE = '/etc/pos3/profiles.toml'
 
 
-def test_store_profile_from_the_environment_resolves_in_a_fresh_process():
+def test_store_profile_from_the_environment_resolves_in_a_fresh_process(tmp_path):
     # A serverless job sets only the three variables; importing positronic.utils must make s3://store@... resolve.
-    env = {k: v for k, v in os.environ.items() if k != POS3_PROFILES_FILE_ENV} | _STORE_ENV
+    env = {k: v for k, v in os.environ.items() if k != POS3_PROFILES_FILE_ENV} | _STORE_ENV | {'TMPDIR': str(tmp_path)}
     code = (
         'import os, stat\nimport positronic.utils\nfrom pos3.profiles import _resolve_profile\n'
         'p = _resolve_profile("store")\n'
