@@ -31,9 +31,6 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
-      - name: Install the workspace guard
-        run: .github/install-shared-kinematics.sh
-
       - name: Run the YAM harness
         env:
           YAM_HARNESS_CASES: ${{ inputs.cases || '2000' }}

@@ -67,7 +67,6 @@ jobs:
               - positronic/drivers/roboarm/tests/test_yam_harness.py
               - positronic/drivers/roboarm/tests/test_yam_guard.py
               - positronic/drivers/roboarm/tests/menagerie_i2rt_yam/**
-              - .github/install-shared-kinematics.sh
               - positronic/assets/i2rt_yam/**
 
   core:
@@ -124,9 +123,6 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --locked
-
-      - name: Install the workspace guard
-        run: .github/install-shared-kinematics.sh
 
       - name: Run the YAM harness
         env:

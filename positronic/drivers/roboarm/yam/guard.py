@@ -15,8 +15,7 @@ if TYPE_CHECKING:
 
 _ARM_TABLE = 'yam'
 _GRIPPER_TABLE = 'linear_4310'
-# shared-kinematics is not on PyPI yet, so no extra carries it
-_HINT = 'Build and install it as .github/install-shared-kinematics.sh does.\n'
+_HINT = 'Re-run with the yam extra:\n  uv run --locked --extra yam ...\n'
 
 
 class YamGuard:
