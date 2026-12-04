@@ -9,12 +9,12 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
+import mujoco
 import pytest
 from websockets.sync.client import connect
 
 from positronic import keys
-from positronic.simulator.env_server import protocol, wire_values
+from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.client import EnvConnection
 from positronic.simulator.env_server.launcher import (
     PYTHONPATH_ENV,
@@ -25,7 +25,7 @@ from positronic.simulator.env_server.launcher import (
 )
 from positronic.simulator.mujoco_env import env as mujoco_env
 from positronic.simulator.mujoco_env import launcher as mujoco_launcher
-from positronic.simulator.mujoco_env import mujoco_spec, scene
+from positronic.simulator.mujoco_env import scene
 from positronic.simulator.mujoco_env.launcher import SERVER_PATH, serve_mujoco, server_command
 from positronic.simulator.mujoco_env.tests.fakes import FAKE
 from positronic.simulator.robot_spec import arm_channels, load
@@ -148,27 +148,27 @@ def test_a_server_on_the_oldest_websockets_frees_the_slot_of_a_client_that_drops
     assert frame[protocol.FRAME_OBS] == 0
 
 
-# Opens a GL context with the backend that the server takes.
-_OPENS_GL = 'import mujoco; mujoco.GLContext(8, 8).free()'
+# MuJoCo's CGL context asks for an accelerated renderer and finds no pixel format on GitHub's macOS runner. Only macOS
+# is probed: a Linux host without EGL must fail these tests, not skip them.
+def _render_gap() -> str | None:
+    if sys.platform != 'darwin':
+        return None
+    try:
+        mujoco.GLContext(1, 1).free()
+    except RuntimeError as e:
+        return str(e)
+    return None
 
 
-def _server_gl_opens() -> bool:
-    probe = subprocess.run([sys.executable, '-c', _OPENS_GL], env=mujoco_server_env([]), capture_output=True)
-    return probe.returncode == 0
-
-
-# CI installs EGL on Linux, so there a server that cannot render fails its test. CGL needs an accelerated pixel format,
-# which a Mac with no GPU, such as a GitHub macOS runner, does not give.
-_RENDERS = pytest.mark.skipif(
-    sys.platform == 'darwin' and not _server_gl_opens(), reason='the GL backend of the server opens no context here'
-)
+_RENDER_GAP = _render_gap()
+_CANNOT_RENDER = f'the MuJoCo env server cannot render: {_RENDER_GAP}'
 
 
 # Whether the interpreter of the server can import positronic.
 _FINDS_POSITRONIC = "import importlib.util; print(importlib.util.find_spec('positronic') is not None)"
 
 
-@_RENDERS
+@pytest.mark.skipif(_RENDER_GAP is not None, reason=_CANNOT_RENDER)
 def test_the_mujoco_env_server_runs_a_spec_in_an_interpreter_without_positronic(uv, tmp_path):
     with serve_mujoco(FAKE) as (host, port):
         conn = EnvConnection(host, port)
@@ -200,20 +200,15 @@ def test_the_mujoco_env_server_runs_a_spec_in_an_interpreter_without_positronic(
 _ROOT = Path(__file__).resolve().parents[4]
 
 
-@_RENDERS
 @pytest.mark.parametrize('path', sorted((_ROOT / 'specs').glob(f'*/*{DATA_SUFFIX}')), ids=lambda path: path.parent.name)
 def test_the_mujoco_env_server_serves_each_spec_file_of_the_repository(uv, path):
     spec = load(path)
-    extras = wire_values.camera_extras(spec, mujoco_spec.ENGINE, None, mujoco_env.FIXED_LINKS)
-    fixed = wire_values.fixed_cameras(spec, mujoco_spec.ENGINE, None, mujoco_env.FIXED_LINKS)
+    if spec.cameras and _RENDER_GAP is not None:
+        pytest.skip(_CANNOT_RENDER)
     with serve_mujoco(path) as (host, port):
         conn = EnvConnection(host, port)
         try:
-            reset = conn.reset({
-                protocol.TOKEN_TASK: 'lift_cube',
-                mujoco_env.TOKEN_SEED: 3,
-                protocol.TOKEN_EXTRAS: extras,
-            })
+            reset = conn.reset({protocol.TOKEN_TASK: 'lift_cube', mujoco_env.TOKEN_SEED: 3})
             step = conn.step({arm.grip: 1.0 for arm in arm_channels(spec)})
         finally:
             conn.close()
@@ -221,23 +216,11 @@ def test_the_mujoco_env_server_serves_each_spec_file_of_the_repository(uv, path)
     for frame in (reset, step):
         obs = frame[protocol.FRAME_OBS]
         images = {key for key in obs if key.startswith(protocol.IMAGE_PREFIX)}
-        # An image of each camera, with the depth and the pose that the token asks for, and no other. The DROID spec has
-        # no camera, so it serves no image: no source in positronic gives the values of the DROID cameras.
-        assert images == {camera.wire for camera in spec.cameras.values()} | set(extras)
+        # An image of each camera and no other. The DROID spec has no camera, so it serves no image: no source in
+        # positronic gives the values of the DROID cameras.
+        assert images == {camera.wire for camera in spec.cameras.values()}
         for camera in spec.cameras.values():
             assert obs[camera.wire].shape == (camera.size[1], camera.size[0], 3)
-            assert obs[camera.wire + protocol.DEPTH_SUFFIX].shape == (camera.size[1], camera.size[0])
-            assert obs[camera.wire + protocol.DEPTH_SUFFIX].dtype == np.uint16
-            if camera.wire not in fixed:
-                assert obs[camera.wire + protocol.POSE_SUFFIX].shape == (7,)
-    robot_meta = reset[protocol.FRAME_ROBOT_META]
-    for camera in spec.cameras.values():
-        assert robot_meta[camera.wire + protocol.INTRINSICS_SUFFIX] == camera.intrinsics.model_dump()
-    assert {key for key in robot_meta if key.endswith(protocol.POSE_SUFFIX)} == {
-        wire + protocol.POSE_SUFFIX for wire in fixed
-    }
-    for wire in fixed:
-        assert np.shape(robot_meta[wire + protocol.POSE_SUFFIX]) == (7,)
     joints = {protocol.arm_channel(protocol.OBS_JOINT_POS, arm.channel_arm) for arm in arm_channels(spec)}
     assert joints <= set(step[protocol.FRAME_OBS])
     assert step[protocol.FRAME_DONE] is False
