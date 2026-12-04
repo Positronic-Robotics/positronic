@@ -12,6 +12,7 @@ Frames:
 
 import copy
 import functools
+import logging
 import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -28,6 +29,8 @@ else:
     import dls_ik  # pyright: ignore[reportMissingImports]
     import keys  # pyright: ignore[reportMissingImports]
     import protocol  # pyright: ignore[reportMissingImports]
+
+logger = logging.getLogger(__name__)
 
 # The arm sides, as the wire channels and ``positronic.keys.BIMANUAL_ARMS`` name them. A test keeps them the same.
 LEFT, RIGHT = 'left', 'right'
@@ -539,13 +542,17 @@ def action(wire: dict[str, Any], measured: np.ndarray, grips: np.ndarray) -> Act
         grip = float(wire[protocol.arm_channel(protocol.TARGET_GRIP, side)])
         grip = grip if math.isfinite(grip) else float(grips[i])
         joints, chain = np.asarray(measured[i], dtype=np.float64), chains[side]
+        command = wire[protocol.arm_channel(protocol.ROBOT_COMMAND, side)]
         targets = arm_action.arm_targets(
-            wire[protocol.arm_channel(protocol.ROBOT_COMMAND, side)],
+            command,
             joints,
             ik=functools.partial(_solve_pose, chain, joints),
             read_eef=functools.partial(_site_pose, chain, joints),
-            arm=side,
-        ).q
-        values += [targets, [grip]]
+        )
+        if targets.refusal is not None:
+            logger.warning(
+                f'{command[protocol.COMMAND_TYPE]} command not applied, the {side} arm holds: {targets.refusal}'
+            )
+        values += [targets.q, [grip]]
         new_grips.append(grip)
     return Action(np.concatenate(values).astype(np.float32), np.asarray(new_grips, dtype=np.float32))
