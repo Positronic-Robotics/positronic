@@ -141,6 +141,10 @@ yam = [
     # The arm model that the YAM guard needs. Its wheels are for Linux only.
     "shared-kinematics>=0.1.1; sys_platform == 'linux'",
 ]
+trossen = [
+    # Trossen WidowX AI arm, over Ethernet. The SDK version must match the arm firmware version.
+    "trossen-arm>=1.11,<1.12",
+]
 telemetry = [
     # Recording telemetry only: the OTel SDK + exporter that write the span sidecars, and the
     # machine-load sampler's probes.
