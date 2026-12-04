@@ -383,9 +383,10 @@ takeovers of the round train the model of the next round. The run has 2 rounds o
       the policy drives also takes over, and control comes on at once.
    4. Tap **Hand back**. The policy drives again.
 
-The episode ends at its time limit. In round 0 the policy holds the arm at its start pose, so take over in each
-episode. After round 0 the round driver trains ACT on the takeovers, and ACT drives round 1. The records of each round
-are in `round_<k>/records` of the output folder, and the training episodes in `round_<k>/training_data`.
+The episode ends when the cube is up, or at its time limit. In round 0 the policy holds the arm at its start pose, so
+take over in each episode. After round 0 the round driver trains ACT on the takeovers, and ACT drives round 1. The
+records of each round are in `round_<k>/records` of the output folder, and the training episodes in
+`round_<k>/training_data`.
 
 - **The pace.** The tasks charge each call its wall time (`InferenceCharge.WALL`), so the sim keeps the pace of the
   wall clock. The charge does not cover the render of the cameras. So the pace needs hardware rendering: with software
