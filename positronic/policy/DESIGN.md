@@ -444,8 +444,8 @@ The selector records these outputs on each step. `positronic.policy.control` hol
 
 - `policy.control.source` names the source that the selector picked at this step, such as `base` or `manager`.
   The command samples at this step are that source's commands. It is `none` when a layer, such as `SwitchHold`
-  ([`dagger/hold.py`](../dagger/hold.py)), gave the rig other commands. A step with a source and no command sample
-  means that the source sent nothing.
+  ([`dagger/hold.py`](../dagger/hold.py)), gave the rig other commands or no command. A step with a source and no
+  command sample means that the source sent nothing.
 - `policy.control.event` holds a JSON list of `Event`, on a step with an event. A layer writes an event for a fact that
   the source does not show. A `hold` event names the source whose commands `SwitchHold` keeps from the rig, and the
   cause.

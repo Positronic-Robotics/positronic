@@ -1,5 +1,6 @@
-"""The hold of a DAgger run at each switch: a policy that runs a ``Dagger`` and keeps the commands that the rig got
-last, after each change of ``control.source``, while the commands of the new owner are far from the arm::
+"""The hold of a DAgger run at each switch: a policy that runs a ``Dagger`` and gives the rig no command, so the arms
+keep their last targets, after each change of ``control.source``, while the commands of the new owner are far from the
+arm::
 
     SwitchHold(Dagger(policy, teleoperator), embodiment.commands, {'left': limit, 'right': limit})
 
@@ -73,9 +74,9 @@ class StepLimit(BaseModel):
 
 @dataclass(frozen=True)
 class _RigCommands:
-    """The commands that the rig gets in one step. While they are the held commands of a step before a switch,
-    ``held_back`` is the owner whose commands the rig does not get, and ``cause`` is the cause at a start of the hold or
-    at a switch during it."""
+    """The commands that the rig gets in one step. While the rig holds, ``commands`` is empty, ``held_back`` is the
+    owner whose commands the rig does not get, and ``cause`` is the cause at a start of the hold or at a switch during
+    it."""
 
     commands: Commands
     held_back: str | None = None
@@ -84,10 +85,10 @@ class _RigCommands:
 
 class _Hold:
     """The commands that the rig gets in one run of a ``SwitchHold``. After a switch, each channel with a step limit is
-    unchecked until a target of the new owner on it is within the limit. The rig keeps the absolute commands that it got
-    last while a target on an unchecked channel is over the limit, and from the switch until a target on one is within
-    the limit. A target is the newest absolute command of the owner on a channel, also from before the switch, or its
-    delta of the step."""
+    unchecked until a target of the new owner on it is within the limit. The rig gets no command, so it keeps its last
+    targets, while a target on an unchecked channel is over the limit, and from the switch until a target on one is
+    within the limit. A target is the newest absolute command of the owner on a channel, also from before the switch, or
+    its delta of the step. The rig gets each target that comes within the limit."""
 
     def __init__(self, channels: Collection[str], step_limits: Mapping[str | None, StepLimit]):
         self._channels = channels
@@ -143,6 +144,7 @@ class _Hold:
             self._unchecked, self._hold_logged = set(self._limited), False
         targets = self._targets.setdefault(self._owner, {})
         self._merge(targets, commands)
+        checked: Commands = {}
         if self._unchecked:
             newest = {
                 channel: target for channel, target in {**targets, **commands}.items() if channel in self._unchecked
@@ -155,6 +157,7 @@ class _Hold:
                 self._holding = True
             elif newest:
                 self._unchecked -= newest.keys()
+                checked = newest
                 if self._holding:
                     logger.info('The commands of the %s pass to the rig', self._owner)
                     self._holding, self._hold_logged = False, False
@@ -164,16 +167,17 @@ class _Hold:
                 self._holding = True
         if self._holding:
             started = switched or not was_holding
-            return _RigCommands(dict(self._sent), self._owner, cause if started else None)
-        self._merge(self._sent, commands)
-        return _RigCommands(commands)
+            return _RigCommands({}, self._owner, cause if started else None)
+        rig = {**checked, **commands}
+        self._merge(self._sent, rig)
+        return _RigCommands(rig)
 
 
 class SwitchHold(Policy):
     """Run ``policy``, which names its owner in ``control.source``, and give the rig the commands of the owner.
-    ``channels`` are the command channels of the rig. After a switch, the rig keeps the commands that it got last while
-    the commands of the new owner are over the step limit of an arm in ``step_limits``, by the arm name of its channels,
-    or while the new owner has no command yet. ``policy`` also observes ``CONTROL_GRIP``."""
+    ``channels`` are the command channels of the rig. After a switch, the rig gets no command while the commands of the
+    new owner are over the step limit of an arm in ``step_limits``, by the arm name of its channels, or while the new
+    owner has no command yet. ``policy`` also observes ``CONTROL_GRIP``."""
 
     def __init__(self, policy: Policy, channels: Collection[str], step_limits: Mapping[str | None, StepLimit]):
         self._policy = policy
@@ -195,16 +199,13 @@ class SwitchHold(Policy):
                     return end.value
                 assert step is not None, 'a policy must yield a Step for each observation'
                 rig = hold.step(step.commands, step.outputs.get(control.CONTROL_SOURCE), obs)
+                outputs = dict(step.outputs)
                 if rig.held_back is not None:
-                    outputs = {
-                        **step.outputs,
-                        control.CONTROL_SOURCE: control.NO_SOURCE,
-                        **control.shadow_values(rig.held_back, step.commands),
-                    }
+                    outputs[control.CONTROL_SOURCE] = control.NO_SOURCE
+                    outputs.update(control.shadow_values(rig.held_back, step.commands))
                     if rig.cause is not None:
                         event = control.Event(kind='hold', source=rig.held_back, cause=rig.cause)
                         outputs[control.CONTROL_EVENT] = control.encode_events([event])
-                    step = Step(rig.commands, step.resume_at_ns, outputs=outputs)
-                obs = yield step
+                obs = yield Step(rig.commands, step.resume_at_ns, outputs=outputs)
         finally:
             run.close()

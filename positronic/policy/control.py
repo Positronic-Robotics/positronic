@@ -23,13 +23,13 @@ from positronic.policy.keys import OUTPUT_PREFIX
 
 CONTROL = 'control'
 # The source that the selector picked at this step. The command samples at this step are that source's commands.
-# It is ``NO_SOURCE`` when the selector or a layer gave the rig other commands. A step with a source and no command
-# sample means that the source sent nothing. It is MIX when the command samples mix the commands of the sources in
-# CONTROL_USES.
+# It is ``NO_SOURCE`` when the selector or a layer gave the rig other commands or no command. A step with a source and
+# no command sample means that the source sent nothing. It is MIX when the command samples mix the commands of the
+# sources in CONTROL_USES.
 CONTROL_SOURCE = f'{CONTROL}.source'
 MIX = 'mix'
-# The source of a step at which the selector or a layer, such as a hold, gave the rig other commands than those of the
-# picked source.
+# The source of a step at which the selector or a layer gave the rig other commands than those of the picked source,
+# or no command, as a hold does.
 NO_SOURCE = 'none'
 # The JSON list of the sources that have a share of the command samples, on each step that a pick rule mixes.
 CONTROL_USES = f'{CONTROL}.uses'

@@ -107,8 +107,14 @@ def _held_steps(
         run.close()
 
 
-def _commanded(steps: list[Step]) -> list[np.ndarray]:
-    return [np.asarray(step.commands[ROBOT_COMMAND].positions) for step in steps]
+def _rig_joints(steps: list[Step]) -> list[np.ndarray]:
+    """The joint target of the rig after each of ``steps``: the newest joint command that the rig got."""
+    targets, target = [], None
+    for step in steps:
+        if ROBOT_COMMAND in step.commands:
+            target = step.commands[ROBOT_COMMAND].positions
+        targets.append(np.asarray(target))
+    return targets
 
 
 def _sources(steps: list[Step]) -> list[str]:
@@ -126,7 +132,7 @@ def test_after_hand_back_the_rig_keeps_the_last_commands_until_the_base_is_withi
     observations = [{_Q: [0.0, 0.0]}, at_teleop, at_teleop, at_teleop, at_teleop, near_base]
     steps = _held_steps([{ROBOT_COMMAND: _joints(0.0, 0.0)}], [{}, teleop, teleop, {}], observations)
 
-    np.testing.assert_allclose(_commanded(steps), [[0, 0], [1, 1], [1, 1], [1, 1], [1, 1], [0, 0]])
+    np.testing.assert_allclose(_rig_joints(steps), [[0, 0], [1, 1], [1, 1], [1, 1], [1, 1], [0, 0]])
     assert _sources(steps) == [B, M, M, NO_SOURCE, NO_SOURCE, B]
     assert _events(steps) == {3: [{'kind': 'hold', 'source': B, 'cause': _FAR}]}
 
@@ -136,11 +142,31 @@ def test_a_hold_gives_the_source_none_the_shadow_of_the_owner_and_one_hold_event
     observations = [{_Q: [0.0, 0.0]}] * 3 + [{_Q: [1.0, 1.0]}] * 2
     steps = _held_steps([{ROBOT_COMMAND: _joints(0.0, 0.0)}], [{}, teleop], observations)
 
-    np.testing.assert_allclose(_commanded(steps), [[0, 0], [0, 0], [0, 0], [1, 1], [1, 1]])
+    np.testing.assert_allclose(_rig_joints(steps), [[0, 0], [0, 0], [0, 0], [1, 1], [1, 1]])
     assert _sources(steps) == [B, NO_SOURCE, NO_SOURCE, M, M]
     assert _events(steps) == {1: [{'kind': 'hold', 'source': M, 'cause': _FAR}]}
     shadows = [{name for name in step.outputs if name.startswith(f'shadow.{M}.{ROBOT_COMMAND}')} for step in steps]
     assert [bool(names) for names in shadows] == [False, True, True, False, False]
+
+
+@pytest.mark.parametrize(
+    'last', [_joints(0.0, 0.0), JointDelta(velocities=np.array([0.01, 0.0]))], ids=['position', 'delta']
+)
+def test_a_held_step_gives_the_rig_no_command_so_the_driver_keeps_its_last_target(last):
+    teleop = {ROBOT_COMMAND: _joints(1.0, 1.0)}
+    steps = _held_steps([{ROBOT_COMMAND: last}], [{}, teleop, teleop], [{_Q: [0.0, 0.0]}] * 3)
+    assert [step.commands for step in steps[1:]] == [{}, {}]
+    assert _sources(steps) == [B, NO_SOURCE, NO_SOURCE]
+
+
+def test_a_withheld_command_of_the_new_owner_reaches_the_rig_when_it_comes_within_the_step_limit():
+    teleop = {ROBOT_COMMAND: _joints(1.0, 1.0)}
+    # After the hand back the base sends one command and then none, as a trajectory player does between waypoints
+    base = [{ROBOT_COMMAND: _joints(0.0, 0.0)}, {}, {}, {ROBOT_COMMAND: _joints(0.5, 0.5)}, {}]
+    observations = [{_Q: [0.0, 0.0]}] + [{_Q: [1.0, 1.0]}] * 4 + [{_Q: [0.5, 0.5]}]
+    steps = _held_steps(base, [{}, teleop, teleop, {}], observations)
+    assert _sources(steps) == [B, M, M, NO_SOURCE, NO_SOURCE, B]
+    np.testing.assert_allclose(steps[5].commands[ROBOT_COMMAND].positions, [0.5, 0.5])
 
 
 @pytest.mark.parametrize('step_limits', [{None: LIMIT}, {}], ids=['step-limit', 'no-step-limit'])
@@ -150,17 +176,15 @@ def test_a_hand_back_to_a_base_that_sends_no_command_holds_the_arms_where_the_te
     steps = _held_steps([{}], [{}, teleop, teleop, {}], observations, step_limits)
 
     assert _sources(steps) == [B, M, M, *([NO_SOURCE] * 2 if step_limits else [B] * 2)]
-    # The rig does not send the arms back to the start pose: with a step limit it holds the last commands of the
-    # teleoperator, and with none it gets no new target
-    held = teleop if step_limits else {}
-    assert [step.commands for step in steps] == [{}, teleop, teleop, held, held]
+    # The rig gets no new target, so it does not send the arms back to the start pose
+    assert [step.commands for step in steps] == [{}, teleop, teleop, {}, {}]
 
 
 def test_a_take_over_at_the_measured_state_of_the_arm_passes_at_once_with_no_hold():
     teleop = {ROBOT_COMMAND: _joints(0.5, 0.5), TARGET_GRIP: 0.1}
     observations = [{_Q: [0.5, 0.5], GRIP: 0.0}] * 2
     steps = _held_steps([{ROBOT_COMMAND: _joints(0.0, 0.0), TARGET_GRIP: 0.0}], [{}, teleop], observations)
-    np.testing.assert_allclose(_commanded(steps)[1], [0.5, 0.5])
+    np.testing.assert_allclose(_rig_joints(steps)[1], [0.5, 0.5])
     assert _sources(steps) == [B, M]
 
 
@@ -168,7 +192,8 @@ def test_a_grip_over_the_step_limit_holds_the_rig_after_a_switch():
     teleop = {ROBOT_COMMAND: _joints(0.0, 0.0), TARGET_GRIP: 1.0}
     observations = [{_Q: [0.0, 0.0], GRIP: 0.0}] * 2
     steps = _held_steps([{ROBOT_COMMAND: _joints(0.0, 0.0), TARGET_GRIP: 0.0}], [{}, teleop], observations)
-    assert steps[1].commands[TARGET_GRIP] == 0.0
+    assert steps[1].commands == {}
+    assert _sources(steps) == [B, NO_SOURCE]
 
 
 @pytest.mark.parametrize(
@@ -184,7 +209,7 @@ def test_a_pose_command_passes_after_a_switch_only_within_the_position_and_the_r
     target = CartesianPosition(pose=Transform3D(np.array([0.4, 0.0, 0.3])))
     observations = [{_POSE: measured.as_vector(Rotation.Representation.QUAT)}] * 2
     steps = _held_steps([{ROBOT_COMMAND: _joints(0.0, 0.0)}], [{}, {ROBOT_COMMAND: target}], observations)
-    assert isinstance(steps[1].commands[ROBOT_COMMAND], CartesianPosition) is passes
+    assert isinstance(steps[1].commands.get(ROBOT_COMMAND), CartesianPosition) is passes
 
 
 @pytest.mark.parametrize('limit', [0.0, -0.1, float('nan'), float('inf')])
@@ -199,8 +224,8 @@ def test_a_base_step_with_no_command_keeps_the_hold_while_the_newest_target_of_t
     # After its first step the base gives no command, as a trajectory player does between waypoints
     base = [{ROBOT_COMMAND: _joints(0.0, 0.0)}, {}]
     steps = _held_steps(base, [{}, teleop, {}], [at_teleop] * 4 + [near_base])
-    np.testing.assert_allclose(_commanded(steps[:4]), [[0, 0], [1, 1], [1, 1], [1, 1]])
-    assert ROBOT_COMMAND not in steps[4].commands
+    # At the end of the hold, the rig gets the target of the base that came within the limit
+    np.testing.assert_allclose(_rig_joints(steps), [[0, 0], [1, 1], [1, 1], [1, 1], [0, 0]])
     assert _sources(steps) == [B, M, NO_SOURCE, NO_SOURCE, B]
 
 
@@ -210,7 +235,7 @@ def test_a_hand_back_to_a_base_with_no_command_yet_holds_until_its_first_command
     # The base gives its first command after the hand back, as a trajectory player does between waypoints
     base = [{}, {}, {}, {}, {ROBOT_COMMAND: _joints(0.0, 0.0)}]
     steps = _held_steps(base, [{}, teleop, teleop, {}], [at_teleop] * 5 + [near_base])
-    np.testing.assert_allclose(_commanded(steps[1:]), [[1, 1], [1, 1], [1, 1], [1, 1], [0, 0]])
+    np.testing.assert_allclose(_rig_joints(steps)[1:], [[1, 1], [1, 1], [1, 1], [1, 1], [0, 0]])
     assert _sources(steps) == [B, M, M, NO_SOURCE, NO_SOURCE, B]
     # The cause changes at step 4, to the over-limit command, and the hold keeps its one event
     assert _events(steps) == {3: [{'kind': 'hold', 'source': B, 'cause': 'it has no command yet'}]}
@@ -222,8 +247,8 @@ def test_a_grip_command_of_the_new_owner_within_the_step_limit_does_not_let_its_
     base = [{}, {}, {}, grip, {**grip, ROBOT_COMMAND: _joints(0.0, 0.0)}]
     steps = _held_steps(base, [{}, teleop, teleop, {}], [{_Q: [1.0, 1.0], GRIP: 0.6}] * 5)
     assert steps[3].commands == grip
-    np.testing.assert_allclose(_commanded(steps[4:]), [[1, 1]])
-    assert steps[4].commands[TARGET_GRIP] == 0.6
+    assert steps[4].commands == {}
+    np.testing.assert_allclose(_rig_joints(steps)[4], [1, 1])
     assert _sources(steps) == [B, M, M, B, NO_SOURCE]
     assert _events(steps) == {4: [{'kind': 'hold', 'source': B, 'cause': _FAR}]}
 
@@ -260,6 +285,19 @@ def test_the_policies_observe_the_grip_that_the_rig_got_last_after_a_step_with_n
     assert _observed_grips([{TARGET_GRIP: 0.7}, {}], 3) == ([0.1, 0.7, 0.7], [0.1, 0.7, 0.7])
 
 
+def test_during_a_hold_the_policies_observe_the_grip_that_the_rig_got_last():
+    base, manager = Source([{TARGET_GRIP: 0.0}]), Source([{}, {TARGET_GRIP: 1.0}])
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    run = runtime.start(SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}))
+    try:
+        steps = [_send(run, {_Q: [0.0, 0.0], GRIP: 0.3}) for _ in range(3)]
+    finally:
+        runtime.close()
+        run.close()
+    assert _sources(steps) == [B, NO_SOURCE, NO_SOURCE]
+    assert [obs[CONTROL_GRIP] for obs in manager.observations] == [0.3, 0.0, 0.0]
+
+
 @pytest.mark.parametrize(
     ('delta', 'passes'),
     [(JointDelta(velocities=np.array([0.01, 0.0])), True), (JointDelta(velocities=np.array([1.0, 0.0])), False)],
@@ -268,7 +306,7 @@ def test_the_policies_observe_the_grip_that_the_rig_got_last_after_a_step_with_n
 def test_a_delta_command_after_a_switch_passes_only_when_its_size_is_within_the_step_limit(delta, passes):
     teleop = {ROBOT_COMMAND: _joints(1.0, 1.0)}
     steps = _held_steps([{ROBOT_COMMAND: delta}], [{}, teleop, {}], [{_Q: [1.0, 1.0]}] * 3)
-    assert isinstance(steps[2].commands[ROBOT_COMMAND], JointDelta) is passes
+    assert isinstance(steps[2].commands.get(ROBOT_COMMAND), JointDelta) is passes
     assert _sources(steps) == [B, M, B if passes else NO_SOURCE]
 
 
@@ -281,7 +319,8 @@ def test_a_pose_delta_in_a_frame_of_its_own_is_checked_by_the_move_of_the_arm_th
     teleop = {ROBOT_COMMAND: CartesianPosition(pose=Transform3D.identity)}
     observations = [{_POSE: Transform3D.identity.as_vector(Rotation.Representation.QUAT)}] * 3
     steps = _held_steps([{ROBOT_COMMAND: delta}], [{}, teleop, {}], observations)
-    assert isinstance(steps[2].commands[ROBOT_COMMAND], CartesianPosition)
+    assert steps[2].commands == {}
+    assert _sources(steps) == [B, M, NO_SOURCE]
 
 
 def test_a_delta_of_the_base_in_an_earlier_step_does_not_hold_the_rig_after_hand_back():
@@ -344,7 +383,7 @@ def test_an_end_of_the_base_during_an_intervention_ends_the_rollout_at_the_hand_
     steps, ended = _rollout(base, manager, {_Q: [1.0, 1.0]})
     assert ended is PolicyEnd.GIVE_UP
     assert _sources(steps) == [B, M, M, M, NO_SOURCE]
-    np.testing.assert_allclose(_commanded(steps), [[0, 0], [1, 1], [1, 1], [1, 1], [1, 1]])
+    np.testing.assert_allclose(_rig_joints(steps), [[0, 0], [1, 1], [1, 1], [1, 1], [1, 1]])
 
 
 def test_the_hold_states_the_metadata_of_its_policy():
