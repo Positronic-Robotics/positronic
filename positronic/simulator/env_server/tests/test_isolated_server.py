@@ -175,12 +175,17 @@ def test_the_mujoco_env_server_runs_a_spec_in_an_interpreter_without_positronic(
         try:
             tasks = conn.tasks({})
             reset = conn.reset({protocol.TOKEN_TASK: 'lift_cube', mujoco_env.TOKEN_SEED: 3})
-            step = conn.step({'target_grip.left': 1.0})
+            step = conn.step({protocol.arm_channel(protocol.TARGET_GRIP, 'left'): 1.0})
         finally:
             conn.close()
 
     assert [task[mujoco_env.TASK_NAME] for task in tasks] == list(scene.TASKS)
-    expected = {'joint_pos.left', 'joint_pos.right', keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE}
+    expected = {
+        protocol.arm_channel(protocol.OBS_JOINT_POS, 'left'),
+        protocol.arm_channel(protocol.OBS_JOINT_POS, 'right'),
+        keys.EXTERIOR_IMAGE,
+        keys.WRIST_LEFT_IMAGE,
+    }
     assert expected <= set(reset[protocol.FRAME_OBS])
     assert reset[protocol.FRAME_OBS][keys.EXTERIOR_IMAGE].shape == (48, 64, 3)
     assert step[protocol.FRAME_DONE] is False

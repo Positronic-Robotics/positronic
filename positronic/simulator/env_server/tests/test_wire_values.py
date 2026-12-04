@@ -35,11 +35,19 @@ _HOLD = {protocol.COMMAND_TYPE: protocol.HOLD}
 
 def test_a_channel_of_no_arm_is_refused():
     spec = load(FAKE)
-    wire_values.check_channels(spec, {'robot_command.left': _HOLD, 'target_grip.right': 0.0})
+    wire_values.check_channels(
+        spec,
+        {
+            protocol.arm_channel(protocol.ROBOT_COMMAND, 'left'): _HOLD,
+            protocol.arm_channel(protocol.TARGET_GRIP, 'right'): 0.0,
+        },
+    )
     with pytest.raises(
         ValueError, match=r"this robot has no channels \['robot_command'\]; its channels are \['robot_command.left', "
     ):
-        wire_values.check_channels(spec, {'robot_command.left': {}, protocol.ROBOT_COMMAND: {}})
+        wire_values.check_channels(
+            spec, {protocol.arm_channel(protocol.ROBOT_COMMAND, 'left'): {}, protocol.ROBOT_COMMAND: {}}
+        )
 
 
 def test_a_grip_channel_of_an_arm_with_no_grip_command_is_refused():
@@ -83,12 +91,19 @@ def test_each_arm_sends_its_five_fields_on_its_channels_as_float32_with_a_float_
             protocol.OBS_GRIP,
         )
     }
-    np.testing.assert_allclose(fields['eef_pos.left'], [0.4, 0.2, 0.5])
-    np.testing.assert_allclose(fields['joint_vel.right'], -_RIGHT)
-    assert fields['eef_pos.left'].dtype == fields['joint_pos.right'].dtype == fields['eef_quat.left'].dtype
-    assert fields['eef_pos.left'].dtype == np.float32
-    np.testing.assert_array_equal(fields['eef_quat.right'], quat)
-    assert type(fields['grip.left']) is float and fields['grip.left'] == 0.5
+    np.testing.assert_allclose(fields[protocol.arm_channel(protocol.OBS_EEF_POS, 'left')], [0.4, 0.2, 0.5])
+    np.testing.assert_allclose(fields[protocol.arm_channel(protocol.OBS_JOINT_VEL, 'right')], -_RIGHT)
+    assert (
+        fields[protocol.arm_channel(protocol.OBS_EEF_POS, 'left')].dtype
+        == fields[protocol.arm_channel(protocol.OBS_JOINT_POS, 'right')].dtype
+        == fields[protocol.arm_channel(protocol.OBS_EEF_QUAT, 'left')].dtype
+    )
+    assert fields[protocol.arm_channel(protocol.OBS_EEF_POS, 'left')].dtype == np.float32
+    np.testing.assert_array_equal(fields[protocol.arm_channel(protocol.OBS_EEF_QUAT, 'right')], quat)
+    assert (
+        type(fields[protocol.arm_channel(protocol.OBS_GRIP, 'left')]) is float
+        and fields[protocol.arm_channel(protocol.OBS_GRIP, 'left')] == 0.5
+    )
 
 
 def test_an_arm_with_no_grip_command_has_no_grip_field_also_when_it_reads_a_grip_and_one_arm_uses_the_bare_channels():

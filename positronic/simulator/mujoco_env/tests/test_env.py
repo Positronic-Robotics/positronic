@@ -335,7 +335,7 @@ def test_a_grip_of_1_drives_the_actuator_to_closed_and_0_to_the_other_end_of_its
     """The fake gripper opens its finger to 0.04 m at the top of its control range, 255."""
 
     def closed_at_0(raw):
-        raw['models']['mujoco']['commands']['target_grip.right']['closed'] = 0
+        raw['models']['mujoco']['commands'][protocol.arm_channel(protocol.TARGET_GRIP, 'right')]['closed'] = 0
 
     served = fake_env(_edited_spec(tmp_path, closed_at_0))
     reset(served)
@@ -371,7 +371,7 @@ def test_an_action_on_a_channel_that_the_robot_does_not_have_is_refused():
     reset(served)
 
     with pytest.raises(ValueError, match='robot_command.middle'):
-        served.step({0: {**_action(), 'robot_command.middle': HOLD}})
+        served.step({0: {**_action(), protocol.arm_channel(protocol.ROBOT_COMMAND, 'middle'): HOLD}})
 
 
 def test_a_one_arm_robot_uses_the_bare_channels_and_reports_no_grip_without_a_grip_command():
@@ -425,10 +425,6 @@ def _gt_state(frame: dict) -> dict:
     return frame[protocol.FRAME_OBS][protocol.GT_STATE]
 
 
-def _object(cube: str, field: str) -> str:
-    return f'.{protocol.GT_STATE_OBJECTS}.{cube}.{field}'
-
-
 def _progress(condition: scene.Condition) -> str:
     return f'.{protocol.GT_STATE_PROGRESS}.{env.GT_STATE_SUBTASK}.{condition.cube}.0.{condition.name}'
 
@@ -444,7 +440,7 @@ def test_gt_state_gives_a_pose_and_a_contact_for_each_cube_and_a_bool_progress_f
     assert wire_values.gt_state_problems(step, cubes, reset=False) == []
     fields = (protocol.GT_STATE_POSE, protocol.GT_STATE_GRIPPER_CONTACT)
     progress = {_progress(condition) for condition in scene.TASKS[task].conditions}
-    assert set(step) == {_object(cube, field) for cube in cubes for field in fields} | progress
+    assert set(step) == {protocol.object_key(cube, field) for cube in cubes for field in fields} | progress
 
 
 @pytest.mark.parametrize('task', list(scene.TASKS))
@@ -455,14 +451,14 @@ def test_the_gt_state_pose_of_a_cube_is_its_centre_and_its_orientation_in_the_ri
     # A cube starts with a turn about z only, from the quaternion of its free joint.
     for cube in cubes:
         address = model.joint(scene.CUBE_PREFIX + cube.name).qposadr[0]
-        pose = start[_object(cube.name, protocol.GT_STATE_POSE)]
+        pose = start[protocol.object_key(cube.name, protocol.GT_STATE_POSE)]
         np.testing.assert_allclose(pose[3:], data.qpos[address + 3 : address + 7], atol=1e-6)
         np.testing.assert_allclose(pose[4:6], 0.0, atol=1e-6)
 
     settled = _gt_state(_run(served, _action(), 10))
 
     for name, position in scene.cube_positions(scene.TASKS[task], data).items():
-        pose = settled[_object(name, protocol.GT_STATE_POSE)]
+        pose = settled[protocol.object_key(name, protocol.GT_STATE_POSE)]
         np.testing.assert_allclose(pose[:3], position, atol=1e-6)
         np.testing.assert_allclose(pose[3:], data.body(scene.CUBE_PREFIX + name).xquat, atol=1e-6)
 
@@ -482,7 +478,7 @@ def test_the_gripper_contact_of_a_cube_goes_true_when_a_finger_closes_on_it():
     data.qpos[joint.qposadr[0] : joint.qposadr[0] + 7] = (*centre, *data.xquat[finger.id])
     data.qvel[joint.dofadr[0] : joint.dofadr[0] + 6] = 0.0
     assert base.id not in served._scene.moving_gripper_bodies
-    contact = _object(scene.RED.name, protocol.GT_STATE_GRIPPER_CONTACT)
+    contact = protocol.object_key(scene.RED.name, protocol.GT_STATE_GRIPPER_CONTACT)
 
     apart = _gt_state(_run(served, _action(grips={_LEFT: 0.0}), 0))
     closing = [_gt_state(_run(served, _action(grips={_LEFT: 1.0}), 0))[contact] for _ in range(20)]
