@@ -813,15 +813,40 @@ class _Arm(DriverRun[command.CommandType]):
             step = np.clip(bounded_step(step, np.array(rows), np.array(row_bounds)), low, high)
             if cap is None:  # a shorter step keeps each bound of zero or less, and curves less
                 step = step * min(1.0, farthest / max(float(np.max(np.abs(step))), 1e-12))
-        pairs, bounds = near(step)
-        moves = gaps.approach(pairs, step)
-        shrinks = moves < bounds
-        step = step * float(np.min(bounds[shrinks] / moves[shrinks], initial=1.0))
-        for _ in range(self._KEPT_OUT_HALVINGS):
-            if not len(self._entered(gaps, sent, step)[1]):
-                return step
-            step = step / 2.0
-        return np.zeros_like(step)
+        # The step shrinks toward the slowest step within the cap. That step brakes as hard as the cap lets it, so the
+        # arm takes it where it keeps each point out of its clearance, though it comes nearer than the approach rate.
+        # Only where it does not, the step shrinks toward rest.
+        rest = np.zeros_like(step)
+        slowest = np.clip(rest, low, high)
+        towards = [slowest, rest] if np.any(slowest) else [rest]
+        part = self._kept_part(gaps, rate, step, slowest)
+        if part is None and self._kept_part(gaps, 1.0, slowest, slowest) is None:
+            towards = [rest]
+            part = self._kept_part(gaps, rate, step, rest)
+        step = towards[0] + (step - towards[0]) * (part or 0.0)
+        # A step that curves into a clearance halves toward the same steps, and toward rest where those curve in too
+        for toward in towards:
+            for _ in range(self._KEPT_OUT_HALVINGS):
+                if not len(self._entered(gaps, sent, step)[1]):
+                    return step
+                step = toward + (step - toward) / 2.0
+        return rest
+
+    @staticmethod
+    def _kept_part(gaps: _Gaps, rate: float, step: np.ndarray, toward: np.ndarray) -> float | None:
+        """The largest part, up to 1, of the way from ``toward`` to ``step`` whose joint step moves each point toward
+        an obstacle no farther than ``rate`` times its gap. None where no part does."""
+        keeps = _Gaps.ROUNDING_M - rate * np.maximum(gaps.least, 0.0)
+        found = gaps.pairs(np.argwhere(np.minimum(gaps.least_approach(step), gaps.least_approach(toward)) < keeps))
+        bounds = -rate * np.maximum(found.gap, 0.0)
+        # The approach is linear along the way, so the parts that keep each pair are a range
+        base = gaps.approach(found, toward)
+        change = gaps.approach(found, step) - base
+        with np.errstate(divide='ignore', invalid='ignore'):
+            limit = (bounds - base) / change
+        most = min(1.0, float(np.min(limit[change < 0], initial=1.0)))
+        least = max(0.0, float(np.max(limit[change > 0], initial=0.0)))
+        return most if least <= most and np.all(base[change == 0] >= bounds[change == 0]) else None
 
     def _entered(self, gaps: _Gaps, sent: np.ndarray, step: np.ndarray) -> tuple[_Pairs, np.ndarray, np.ndarray]:
         """The pairs near enough for ``step`` to bring into a clearance, the index of each pair that the joints the step

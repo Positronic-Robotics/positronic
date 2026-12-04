@@ -1690,6 +1690,30 @@ def test_a_capped_stream_into_the_table_keeps_the_cap_while_the_table_holds_it_b
     rig.loop.close()
 
 
+def test_a_capped_stream_of_fast_moves_near_the_yambox_table_keeps_the_cap_and_the_clearance():
+    stream, obstacles = roboarm_cfg.yambox_stream.instantiate(), roboarm_cfg.yambox_obstacles.instantiate()
+    accel = stream.max_joint_accel_rad_s2
+    assert accel is not None
+    base = geom.Transform3D(np.array([0.30, -0.305, 0.2935]))
+    rig = Rig(park_after_idle_s=600.0, stream=stream, obstacles=obstacles, base_pose=base)
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        # Moves of 0.12 s to 0.35 s between points from 20 mm under the plate top to 50 mm over it
+        rng, here, poses = np.random.default_rng(17), start.translation, []
+        for _ in range(12):
+            there = np.array([rng.uniform(0.2, 0.5), rng.uniform(-0.3, 0.3), rng.uniform(-0.02, 0.05)])
+            poses += _line(here, there, start.rotation, rng.uniform(0.12, 0.35))
+            here = there
+        asked = _stream_poses(rig, [base * pose for pose in poses])
+        speeds = np.diff(asked, axis=0) * yam._CONTROL_HZ
+        assert np.all(np.abs(np.diff(speeds, axis=0)) <= accel / yam._CONTROL_HZ * (1 + 1e-6))
+        tips, links = _gaps(asked, boxes=obstacles.boxes, base=base)
+        assert min(tips.min() - obstacles.fingertip_clearance_m, links.min() - obstacles.link_clearance_m) >= -0.001
+    finally:
+        rig.loop.close()
+
+
 def test_a_blocking_move_to_a_target_in_an_obstacle_is_refused_at_once_for_the_obstacle(world):
     rig = Rig(park_after_idle_s=60.0, obstacles=CLEAR)
     rig.ready()
