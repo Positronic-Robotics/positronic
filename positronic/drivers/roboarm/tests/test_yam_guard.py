@@ -2,13 +2,18 @@
 independent Menagerie YAM model. The guard needs ``shared_kinematics``; the ``yam-harness`` CI job installs it.
 """
 
+from collections.abc import Generator
+
 import numpy as np
 import pytest
 
-from positronic.drivers.roboarm import command
+import pimm
+from positronic.drivers.roboarm import RobotStatus, command
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam, Source
 from positronic.drivers.roboarm.tests.test_yam_harness import CASES
+from positronic.drivers.roboarm.yam import driver as yam
+from positronic.drivers.roboarm.yam.compensation import Compensation
 from positronic.drivers.roboarm.yam.guard import YamGuard
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 from positronic.drivers.utils import MoveStatus
@@ -84,3 +89,65 @@ def test_a_park_press_past_the_range_waits_until_the_guard_passes_the_move(monke
     case = harness.Case(0, (), harness.Faults(sag_rad=PARK_GAP_RAD), duration_s=1.0)
     trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX)
     assert np.min(trace.sent[1:, harness.SAG_JOINT]) >= floor  # the first command, at the boot pose, has no step
+
+
+def _fake_chain(channel: str, sim: bool, compensation: Compensation) -> yam._FakeYam:
+    """A chain factory that a background process can unpickle."""
+    return yam._FakeYam()
+
+
+class _Operator(pimm.ControlSystem):
+    """Waits for the arm to come up, streams ``target``, and keeps the last joints and grip the arm reports."""
+
+    def __init__(self, target: command.CommandType, hold_s: float, up_timeout_s: float):
+        self.state = pimm.ControlSystemReceiver[yam.YamState](self)
+        self.grip = pimm.ControlSystemReceiver[float](self)
+        self.commands = pimm.ControlSystemEmitter[command.CommandType](self)
+        self._target, self._hold_s, self._up_timeout_s = target, hold_s, up_timeout_s
+        self.came_up = False
+        self.q: np.ndarray | None = None
+        self.opening = 1.0
+
+    def _available(self) -> bool:
+        message = self.state.read()
+        return message is not None and message.data.status == RobotStatus.AVAILABLE
+
+    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Generator[pimm.Command, None, None]:
+        deadline = clock.now() + self._up_timeout_s
+        while not self._available() and not should_stop.value and clock.now() < deadline:
+            yield pimm.Sleep(0.05)
+        if not self._available():
+            return
+        self.came_up = True
+        self.commands.emit(self._target)
+        until = clock.now() + self._hold_s
+        while not should_stop.value and clock.now() < until:
+            yield pimm.Sleep(0.05)
+        self.q = self.state.value.q.copy()
+        if (grip := self.grip.read()) is not None:
+            self.opening = 1.0 - grip.data
+
+
+def test_a_driver_with_a_box_runs_in_a_background_process_and_keeps_its_guard(judge_model):
+    """A real run spawns the arm in a background process, so the World pickles the driver with its box."""
+    robot = yam.Robot('can0', base_pose=harness.RIGHT_MOUNT, box=BOX, park_after_idle_s=None, connect=_fake_chain)
+    operator = _Operator(ACROSS, hold_s=5.0, up_timeout_s=60.0)
+    with pimm.World() as world:
+        world.connect(robot.state, operator.state)
+        world.connect(robot.grip, operator.grip)
+        world.connect(operator.commands, robot.commands)
+        world.run([operator], [robot])
+    assert operator.came_up, 'the arm in the background process never reported AVAILABLE'
+    assert operator.q is not None
+    assert operator.q[0] > 0.1  # the arm turned toward the other arm
+    mid_plane = judge_model.side_distances(operator.q, operator.opening, (harness.MID_PLANE,))
+    assert np.min(mid_plane) >= 0.0
+
+
+def test_a_box_that_the_guard_refuses_raises_when_the_driver_is_built():
+    """The parent process raises, before the World spawns the arm."""
+    import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    flat = yam.yam_box([sk.Side(name='desk', kind='surface', n=(0.0, 0.0, 0.0), d=0.0)])
+    with pytest.raises(ValueError, match='finite direction'):
+        yam.Robot('can0', box=flat, connect=_fake_chain)
