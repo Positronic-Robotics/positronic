@@ -1,14 +1,23 @@
 import asyncio
 import collections
 import contextlib
+import grp
 import itertools
 import json
 import logging
+import os
+import pwd
+import re
 import socket
+import ssl
+import stat
+import subprocess
+import sys
 import tempfile
 import time
 import types
 from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 from typing import cast
 
 import aioice.ice
@@ -19,6 +28,7 @@ import psutil
 import pytest
 from aiortc import MediaStreamTrack, RTCConfiguration, RTCDataChannel, RTCPeerConnection, RTCSessionDescription
 from pydantic import TypeAdapter
+from websockets import exceptions as ws_exceptions
 from websockets.asyncio.client import connect as ws_connect
 from websockets.sync import client as ws_client
 
@@ -29,6 +39,11 @@ from positronic.drivers import webrtc, webxr
 from positronic.drivers.webxr import Frontend, SessionMode, WebXR
 from positronic.geom import Rotation, Transform3D
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
+from positronic.tests.testing_inference import free_port
+
+_KEY = 'pairkey2'
+# The query that gives `_KEY` to `/ws` and `/input`.
+_PAIRED = f'?{webxr.PAIRING_FIELD}={_KEY}'
 
 
 @pytest.fixture
@@ -58,16 +73,16 @@ def test_the_headset_video_skips_a_lost_camera_and_resumes_on_its_next_frame(wor
 def _served_webxr(frontend: Frontend = Frontend.HEADSET, webxr: WebXR | None = None) -> Iterator[str]:
     """A ``WebXR`` server of ``frontend`` on a free port, or ``webxr`` when given, and its base URL once it answers."""
     if webxr is None:
-        webxr = WebXR(port=0, frontend=frontend, use_https=False)
+        webxr = WebXR(port=0, frontend=frontend, use_https=False, pairing_key=_KEY)
     stop = types.SimpleNamespace(value=False)
     run = webxr.run(cast(pimm.SignalReceiver, stop), cast(pimm.Clock, None))
     next(run)
-    base = f'http://127.0.0.1:{webxr.port}'
+    base = f'{"https" if webxr.use_https else "http"}://127.0.0.1:{webxr.port}'
     try:
         deadline = time.monotonic() + 10
         while True:
             try:
-                httpx.get(base + '/core.js', timeout=1.0)
+                httpx.get(base + '/core.js', timeout=1.0, verify=False)
                 break
             except httpx.TransportError:
                 assert time.monotonic() < deadline, 'the headset page never answered'
@@ -79,7 +94,7 @@ def _served_webxr(frontend: Frontend = Frontend.HEADSET, webxr: WebXR | None = N
 
 
 def test_a_server_on_port_0_holds_a_free_port_and_gives_it_once_it_starts():
-    served = WebXR(port=0, use_https=False)
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     with _served_webxr(webxr=served) as base:
         assert served.port > 0 and base == f'http://127.0.0.1:{served.port}'
         with socket.socket() as other, pytest.raises(OSError):
@@ -141,7 +156,7 @@ def test_the_phone_page_is_served_at_the_root():
 
 @pytest.mark.parametrize(('preset', 'session'), [(cfg_webxr.oculus, 'immersive-ar'), (cfg_webxr.psvr2, 'immersive-vr')])
 def test_the_headset_page_serves_the_session_mode_of_its_preset(preset, session):
-    served = preset.override(port=0, use_https=False).instantiate()
+    served = preset.override(port=0, use_https=False, pairing_key=_KEY).instantiate()
     with _served_webxr(webxr=served) as base:
         assert httpx.get(base + '/', timeout=1.0).status_code == 200
         script = httpx.get(base + '/session-mode.js', timeout=1.0)
@@ -179,7 +194,7 @@ def test_a_video_rate_that_is_not_a_positive_integer_is_refused(fps):
 
 
 def test_the_page_state_is_empty_until_something_sends_one(world):
-    served = WebXR(port=0, frontend=Frontend.PHONE, use_https=False)
+    served = WebXR(port=0, frontend=Frontend.PHONE, use_https=False, pairing_key=_KEY)
     emitter, receiver = world.local_pipe()
     served.page_state._bind(receiver)
     with _served_webxr(webxr=served) as base:
@@ -188,20 +203,20 @@ def test_the_page_state_is_empty_until_something_sends_one(world):
         assert httpx.get(base + '/state', timeout=1.0).json() == {'phase': 'running', 'control': True}
 
 
-def test_the_page_input_emits_each_object_that_the_page_posts(world):
-    """The teleoperator chooses on the page, such as the camera of the headset. A page on another site cannot."""
-    served = WebXR(port=0, use_https=False)
+def test_the_page_input_emits_each_object_that_a_paired_page_posts_and_refuses_a_page_with_no_key_or_a_wrong_key(world):
+    """The teleoperator chooses on the page, such as the camera of the headset. A client that is not paired cannot."""
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     inputs = RecordingEmitter()
     served.page_input._bind(inputs, clock=world.clock)
     with _served_webxr(webxr=served) as base:
-        assert httpx.post(base + '/input', json={'headset_camera': keys.WRIST_IMAGE}, timeout=1.0).status_code == 200
-        assert httpx.post(base + '/input', json=['not', 'an', 'object'], timeout=1.0).status_code == 422
-        assert httpx.post(base + '/input', content=b'not json', timeout=1.0).status_code == 422
-        foreign = {'origin': 'https://elsewhere.example'}
-        assert httpx.post(base + '/input', json={}, headers=foreign, timeout=1.0).status_code == 403
-        other_scheme = {'origin': base.replace('http://', 'https://')}
-        assert httpx.post(base + '/input', json={}, headers=other_scheme, timeout=1.0).status_code == 403
-        assert httpx.post(base + '/input', json={'x': 1}, headers={'origin': base}, timeout=1.0).status_code == 200
+        paired = base + webxr.INPUT_PATH + _PAIRED
+        assert httpx.post(paired, json={'headset_camera': keys.WRIST_IMAGE}, timeout=1.0).status_code == 200
+        assert httpx.post(paired, json=['not', 'an', 'object'], timeout=1.0).status_code == 422
+        assert httpx.post(paired, content=b'not json', timeout=1.0).status_code == 422
+        assert httpx.post(base + webxr.INPUT_PATH, json={'x': 0}, timeout=1.0).status_code == 403
+        wrong = f'{base}{webxr.INPUT_PATH}?{webxr.PAIRING_FIELD}=wrongkey'
+        assert httpx.post(wrong, json={'x': 0}, timeout=1.0).status_code == 403
+        assert httpx.post(paired, json={'x': 1}, timeout=1.0).status_code == 200
     assert [data for _, data in inputs.emitted] == [{'headset_camera': keys.WRIST_IMAGE}, {'x': 1}]
 
 
@@ -245,7 +260,7 @@ def test_a_hand_with_too_few_button_values_parses_as_a_controller_that_is_not_tr
 
 
 def test_the_controller_stream_emits_a_sample_in_which_no_controller_is_tracked(world):
-    served = WebXR(port=0, use_https=False)
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     positions, buttons = RecordingEmitter(), RecordingEmitter()
     served.controller_positions._bind(positions, clock=world.clock)
     served.buttons._bind(buttons, clock=world.clock)
@@ -253,7 +268,7 @@ def test_the_controller_stream_emits_a_sample_in_which_no_controller_is_tracked(
     hand = _hand_message([])
     with (
         _served_webxr(webxr=served) as base,
-        ws_client.connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH) as ws,
+        ws_client.connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED) as ws,
     ):
         ws.send(json.dumps(controller))
         ws.send(json.dumps(hand))
@@ -267,7 +282,7 @@ def test_the_controller_stream_emits_a_sample_in_which_no_controller_is_tracked(
 
 
 def test_the_socket_sends_the_hands_whose_buzz_count_grew_after_a_message_of_the_page_and_no_buzz_from_before_it(world):
-    served = WebXR(port=0, use_https=False)
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
     served.buttons._bind(RecordingEmitter(), clock=world.clock)
     buzz = ManualCommandReceiver[dict[str, int]]()
@@ -276,7 +291,7 @@ def test_the_socket_sends_the_hands_whose_buzz_count_grew_after_a_message_of_the
     buzz.push({webxr.LEFT: 3, webxr.RIGHT: 1})
     with (
         _served_webxr(webxr=served) as base,
-        ws_client.connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH) as ws,
+        ws_client.connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED) as ws,
     ):
         ws.send(controller)
         with pytest.raises(TimeoutError):
@@ -293,11 +308,557 @@ def test_the_socket_sends_the_hands_whose_buzz_count_grew_after_a_message_of_the
             ws.recv(timeout=0.3)
 
 
+def _sample(x: float) -> str:
+    """A page message of a right controller at ``x`` along x of the headset."""
+    return json.dumps(webxr.controller_message({webxr.RIGHT: Transform3D([x, 0, 0])}, {webxr.RIGHT: RELEASED}))
+
+
+def _assert_closed_as_not_paired(url: str) -> None:
+    with ws_client.connect(url) as ws:
+        with contextlib.suppress(ws_exceptions.ConnectionClosed):
+            ws.send(_sample(9.0))
+        with pytest.raises(ws_exceptions.ConnectionClosed) as closed:
+            ws.recv(timeout=5)
+    assert closed.value.rcvd is not None and closed.value.rcvd.code == webxr.NOT_PAIRED_CODE
+
+
+@pytest.mark.parametrize('query', ['', f'?{webxr.PAIRING_FIELD}=wrongkey'], ids=['no key', 'wrong key'])
+def test_the_controller_stream_closes_a_client_that_is_not_paired_with_code_1008_and_emits_none_of_its_samples(
+    world, query
+):
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
+    positions = RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(RecordingEmitter(), clock=world.clock)
+    with _served_webxr(webxr=served) as base:
+        url = base.replace('http', 'ws') + webxr.CONTROLLER_PATH
+        _assert_closed_as_not_paired(url + query)
+        with ws_client.connect(url + _PAIRED) as paired:
+            paired.send(_sample(1.0))
+            deadline = time.monotonic() + 5
+            while not positions.emitted:
+                assert time.monotonic() < deadline, 'the stream emitted no sample of the paired client'
+                time.sleep(0.01)
+    assert [sample[webxr.RIGHT].translation[0] for _, sample in positions.emitted] == [1.0]
+
+
+def _banner_key(capsys) -> str:
+    """The pairing key in the page URL of the last banner that a server printed."""
+    *_, url = re.findall(r'>>> WEBXR interface available at: (\S+) <<<', capsys.readouterr().out)
+    return url.split(f'#{webxr.PAIRING_FIELD}=')[1]
+
+
+def test_servers_on_one_port_with_no_pairing_key_serve_one_key_from_a_file_that_only_this_user_can_read(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    port = free_port()
+    served_keys = []
+    for _ in range(2):
+        with _served_webxr(webxr=WebXR(port=port, use_https=False)) as base:
+            key = _banner_key(capsys)
+            paired = f'{base}{webxr.INPUT_PATH}?{webxr.PAIRING_FIELD}={key}'
+            assert httpx.post(paired, json={}, timeout=1.0).status_code == 200
+        served_keys.append(key)
+    first, second = served_keys
+    assert first and first == second
+    [path] = tmp_path.iterdir()
+    assert path.read_text() == first
+    assert path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO) == 0
+    with _served_webxr(webxr=WebXR(port=0, use_https=False)):
+        assert _banner_key(capsys) != first
+
+
+def _readable(path, monkeypatch):
+    path.write_text('knownkey')
+    path.chmod(0o644)
+
+
+def _of_another_user(path, monkeypatch):
+    path.write_text('knownkey')
+    path.chmod(0o600)
+    uid = os.getuid()
+    monkeypatch.setattr(os, 'getuid', lambda: uid + 1)
+
+
+def _closed_of_another_user(path, monkeypatch):
+    _of_another_user(path, monkeypatch)
+    path.chmod(0)
+
+
+def _link(path, monkeypatch):
+    target = path.with_name('known')
+    target.write_text('knownkey')
+    target.chmod(0o600)
+    path.symlink_to(target)
+
+
+def _empty(path, monkeypatch):
+    path.write_text('')
+    path.chmod(0o600)
+
+
+def _fifo(path, monkeypatch):
+    os.mkfifo(path, 0o600)
+
+
+@pytest.mark.parametrize(
+    ('make', 'error', 'match'),
+    [
+        (_readable, PermissionError, 'other users can read it'),
+        (_of_another_user, PermissionError, 'belongs to another user'),
+        (_closed_of_another_user, PermissionError, 'belongs to another user'),
+        (_link, PermissionError, 'is a link'),
+        (_empty, ValueError, 'is empty'),
+        (_fifo, PermissionError, 'is not a regular file'),
+    ],
+    ids=['readable', 'another user', 'closed to this user', 'link', 'empty', 'fifo'],
+)
+def test_a_server_with_no_pairing_key_refuses_a_key_file_that_can_give_a_known_key(
+    tmp_path, monkeypatch, make, error, match
+):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    port = free_port()
+    make(tmp_path / f'webxr_pairing_key_{port}', monkeypatch)
+    run = WebXR(port=port, use_https=False).run(
+        cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), cast(pimm.Clock, None)
+    )
+    with pytest.raises(error, match=match):
+        next(run)
+
+
+def _served_certificate(port: int) -> bytes:
+    """The certificate that the server on ``port`` sends, in DER."""
+    return ssl.PEM_cert_to_DER_cert(ssl.get_server_certificate(('127.0.0.1', port), timeout=5))
+
+
+def _serve_https_once(port: int = 0, ssl_keyfile: str | None = None, ssl_certfile: str | None = None) -> bytes:
+    """The certificate of a ``WebXR`` server on HTTPS on ``port`` with the TLS files ``ssl_keyfile`` and
+    ``ssl_certfile``, which pairs a client and stops before it returns."""
+    served = WebXR(port=port, pairing_key=_KEY, ssl_keyfile=ssl_keyfile, ssl_certfile=ssl_certfile)
+    with _served_webxr(webxr=served) as base:
+        assert httpx.post(base + webxr.INPUT_PATH + _PAIRED, json={}, timeout=1.0, verify=False).status_code == 200
+        return _served_certificate(served.port)
+
+
+def _group_of(members: list[str], monkeypatch) -> None:
+    """Make each group have the ``members``, and make this user ``me``, whose own group holds each new file."""
+    me = pwd.struct_passwd(('me', 'x', os.geteuid(), os.getegid(), '', '/', '/bin/sh'))
+    monkeypatch.setattr(pwd, 'getpwuid', lambda uid: me)
+    monkeypatch.setattr(pwd, 'getpwall', lambda: [me])
+    monkeypatch.setattr(grp, 'getgrgid', lambda gid: grp.struct_group(('team', 'x', gid, members)))
+
+
+@pytest.mark.parametrize('mode', [0o700, 0o1777, 0o770], ids=['private', 'sticky', 'private group'])
+def test_servers_on_one_port_on_https_serve_one_certificate_from_files_that_only_this_user_can_change(
+    tmp_path, monkeypatch, mode
+):
+    tmp_path.chmod(mode)
+    _group_of([], monkeypatch)
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    port = free_port()
+    umask = os.umask(0o002)
+    try:
+        first, second = _serve_https_once(port), _serve_https_once(port)
+    finally:
+        os.umask(umask)
+    assert first == second
+    key, cert = tmp_path / f'webxr_key_{port}.pem', tmp_path / f'webxr_cert_{port}.pem'
+    assert ssl.PEM_cert_to_DER_cert(cert.read_text()) == first
+    assert key.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO) == 0
+    assert cert.stat().st_mode & (stat.S_IWGRP | stat.S_IWOTH) == 0
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted([key.name, cert.name])
+
+
+def _start(server: WebXR) -> None:
+    """Take the first step of ``server``, in which it reads its keys and starts."""
+    next(server.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), cast(pimm.Clock, None)))
+
+
+@pytest.mark.parametrize('scope', ['directory', 'parent'])
+def test_a_server_on_https_refuses_a_tls_directory_when_other_users_can_replace_its_entries(
+    tmp_path, monkeypatch, scope
+):
+    directory = tmp_path / 'tls'
+    directory.mkdir(mode=0o700)
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(directory))
+    monkeypatch.chdir(tmp_path)
+    unsafe = directory if scope == 'directory' else directory.parent
+    unsafe.chmod(0o777)
+    access = 'change' if scope == 'directory' else 'replace'
+    problem = f'{unsafe} has mode 0o777, so other users can {access} {directory}. Set TMPDIR'
+    with pytest.raises(PermissionError, match=re.escape(problem)):
+        _start(WebXR(port=0, pairing_key=_KEY))
+    assert list(directory.iterdir()) == []
+
+
+@pytest.mark.parametrize('missing', ['key', 'cert'])
+def test_a_server_on_https_makes_a_new_pair_when_a_file_of_the_pair_is_missing(tmp_path, monkeypatch, missing):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    port = free_port()
+    first = _serve_https_once(port)
+    (tmp_path / f'webxr_{missing}_{port}.pem').unlink()
+    assert _serve_https_once(port) != first
+
+
+def _key_readable(key, cert, monkeypatch):
+    key.chmod(0o640)
+
+
+def _cert_writable(key, cert, monkeypatch):
+    cert.chmod(0o664)
+
+
+def _pair_of_another_user(key, cert, monkeypatch):
+    uid = os.getuid()
+    monkeypatch.setattr(os, 'getuid', lambda: uid + 1)
+
+
+def _key_closed_of_another_user(key, cert, monkeypatch):
+    _pair_of_another_user(key, cert, monkeypatch)
+    key.chmod(0)
+
+
+def _key_link(key, cert, monkeypatch):
+    target = key.with_name('known.pem')
+    key.rename(target)
+    key.symlink_to(target)
+
+
+def _cert_fifo(key, cert, monkeypatch):
+    cert.unlink()
+    os.mkfifo(cert, 0o644)
+
+
+@pytest.mark.parametrize(
+    ('make', 'match'),
+    [
+        (_key_readable, 'other users can read it'),
+        (_cert_writable, 'other users can change it'),
+        (_pair_of_another_user, 'belongs to another user'),
+        (_key_closed_of_another_user, 'belongs to another user'),
+        (_key_link, 'is a link'),
+        (_cert_fifo, 'is not a regular file'),
+    ],
+    ids=[
+        'readable key',
+        'writable certificate',
+        'another user',
+        'key closed to this user',
+        'key link',
+        'certificate fifo',
+    ],
+)
+def test_a_server_on_https_refuses_tls_files_that_another_user_can_change_or_read(tmp_path, monkeypatch, make, match):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    port = free_port()
+    _serve_https_once(port)
+    make(tmp_path / f'webxr_key_{port}.pem', tmp_path / f'webxr_cert_{port}.pem', monkeypatch)
+    with pytest.raises(PermissionError, match=match):
+        _start(WebXR(port=port, pairing_key=_KEY))
+
+
+def _contents(directory):
+    """Each entry of ``directory`` by name: whether it is a link, and the bytes it reads."""
+    return {path.name: (path.is_symlink(), path.read_bytes()) for path in directory.iterdir()}
+
+
+@pytest.mark.parametrize(
+    ('make', 'problem'),
+    [(_pair_of_another_user, 'belongs to another user'), (_key_link, 'is a link')],
+    ids=['another user', 'key link'],
+)
+def test_a_server_on_https_refuses_a_lone_tls_file_that_fails_a_check_and_leaves_it_as_it_is(
+    tmp_path, monkeypatch, make, problem
+):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    port = free_port()
+    _serve_https_once(port)
+    key, cert = tmp_path / f'webxr_key_{port}.pem', tmp_path / f'webxr_cert_{port}.pem'
+    cert.unlink()
+    make(key, cert, monkeypatch)
+    known = _contents(tmp_path)
+    remedy = 'Use another port, or set ssl_keyfile and ssl_certfile'
+    with pytest.raises(PermissionError, match=re.escape(f'{key} {problem}. {remedy}')):
+        _start(WebXR(port=port, pairing_key=_KEY))
+    assert _contents(tmp_path) == known
+
+
+def _make_tls_pair(directory: Path) -> tuple[Path, Path]:
+    """A new ``key.pem`` in ``directory``, and ``cert.pem`` that the key signs."""
+    key, cert = directory / 'key.pem', directory / 'cert.pem'
+    command = ['openssl', 'req', '-x509', '-nodes', '-days', '1', '-newkey', 'rsa:2048', '-subj', '/CN=localhost']
+    subprocess.run([*command, '-keyout', key, '-out', cert], check=True, capture_output=True)
+    return key, cert
+
+
+def test_a_server_on_https_serves_the_given_pair_with_a_key_that_its_group_can_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (certs := tmp_path / 'certs').mkdir()
+    key, cert = _make_tls_pair(certs)
+    key.chmod(0o640)
+    served = _serve_https_once(ssl_keyfile=str(key), ssl_certfile=str(cert))
+    assert served == ssl.PEM_cert_to_DER_cert(cert.read_text())
+    assert not list(tmp_path.glob('webxr_*'))
+
+
+def test_a_server_on_https_serves_the_pair_of_this_user_in_a_sticky_working_directory_that_all_users_can_change(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (shared := tmp_path / 'shared').mkdir()
+    shared.chmod(0o1777)
+    monkeypatch.chdir(shared)
+    _, cert = _make_tls_pair(shared)
+    assert _serve_https_once() == ssl.PEM_cert_to_DER_cert(cert.read_text())
+    assert not list(tmp_path.glob('webxr_*'))
+
+
+def test_a_server_on_https_serves_the_pair_in_a_working_directory_that_only_the_private_group_of_this_user_can_change(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (work := tmp_path / 'work').mkdir()
+    work.chmod(0o775)
+    monkeypatch.chdir(work)
+    _, cert = _make_tls_pair(work)
+    _group_of([], monkeypatch)
+    assert _serve_https_once() == ssl.PEM_cert_to_DER_cert(cert.read_text())
+
+
+@pytest.mark.parametrize('given', [True, False], ids=['given', 'working directory'])
+def test_a_server_on_https_refuses_a_key_that_all_users_can_read(tmp_path, monkeypatch, given):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (certs := tmp_path / 'certs').mkdir()
+    monkeypatch.chdir(certs)
+    key, cert = _make_tls_pair(certs)
+    key.chmod(0o644)
+    keyfile, certfile = (str(key), str(cert)) if given else (None, None)
+    problem = f'{key} has mode 0o644, so all users can read it. Run chmod o-r {key}'
+    with pytest.raises(PermissionError, match=re.escape(problem)):
+        _start(WebXR(port=0, pairing_key=_KEY, ssl_keyfile=keyfile, ssl_certfile=certfile))
+    assert not list(tmp_path.glob('webxr_*'))
+
+
+def test_a_server_on_https_serves_a_given_pair_in_the_home_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    (certs := tmp_path / 'certs').mkdir()
+    _, cert = _make_tls_pair(certs)
+    served = _serve_https_once(ssl_keyfile='~/certs/key.pem', ssl_certfile='~/certs/cert.pem')
+    assert served == ssl.PEM_cert_to_DER_cert(cert.read_text())
+
+
+def test_a_server_on_https_names_the_tls_files_that_it_cannot_load(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (certs := tmp_path / 'certs').mkdir()
+    (other := tmp_path / 'other').mkdir()
+    key, _ = _make_tls_pair(certs)
+    _, cert = _make_tls_pair(other)
+    with pytest.raises(ssl.SSLError, match=re.escape(f'The TLS key is {key}, and the certificate is {cert}')):
+        _start(WebXR(port=0, pairing_key=_KEY, ssl_keyfile=str(key), ssl_certfile=str(cert)))
+
+
+@pytest.mark.parametrize('missing', ['ssl_keyfile', 'ssl_certfile'])
+def test_a_server_on_https_refuses_a_given_path_with_no_file(tmp_path, monkeypatch, missing):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (certs := tmp_path / 'certs').mkdir()
+    key, cert = _make_tls_pair(certs)
+    files = {'ssl_keyfile': key, 'ssl_certfile': cert}
+    files[missing].unlink()
+    with pytest.raises(FileNotFoundError, match=re.escape(f'There is no {missing} at {files[missing]}')):
+        _start(WebXR(port=0, pairing_key=_KEY, ssl_keyfile=str(key), ssl_certfile=str(cert)))
+    assert not list(tmp_path.glob('webxr_*'))
+
+
+@pytest.mark.parametrize(
+    'files',
+    [{'ssl_keyfile': 'key.pem'}, {'ssl_certfile': 'cert.pem'}, {'ssl_keyfile': '', 'ssl_certfile': 'cert.pem'}],
+    ids=['key alone', 'certificate alone', 'empty key'],
+)
+def test_a_server_refuses_ssl_keyfile_and_ssl_certfile_that_are_not_two_paths(files):
+    with pytest.raises(ValueError, match='Give ssl_keyfile and ssl_certfile as two paths, or neither'):
+        WebXR(port=0, **files)
+
+
+@pytest.mark.parametrize(('there', 'missing'), [('key.pem', 'cert.pem'), ('cert.pem', 'key.pem')])
+def test_a_server_on_https_refuses_a_working_directory_with_one_file_of_the_pair(tmp_path, monkeypatch, there, missing):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (work := tmp_path / 'work').mkdir()
+    monkeypatch.chdir(work)
+    _make_tls_pair(work)
+    (work / missing).unlink()
+    with pytest.raises(FileNotFoundError, match=re.escape(f'{work} has {there} and no {missing}')):
+        _start(WebXR(port=0, pairing_key=_KEY))
+    assert not list(tmp_path.glob('webxr_*'))
+
+
+def _entry_of_another_user(path, monkeypatch):
+    """Make ``os.lstat`` give ``path`` the owner of another user."""
+    lstat, other = os.lstat, os.geteuid() + 1
+
+    def lstat_of_another_user(entry, *args, **kwargs):
+        status = lstat(entry, *args, **kwargs)
+        if os.fspath(entry) != os.fspath(path):
+            return status
+        fields = list(status[:10])
+        fields[4] = other
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, 'lstat', lstat_of_another_user)
+
+
+def _shared_key_of_another_user(work, monkeypatch):
+    _entry_of_another_user(work / 'key.pem', monkeypatch)
+    return work / 'key.pem', 'belongs to another user, so other users can change key.pem'
+
+
+def _shared_key_link_of_another_user(work, monkeypatch):
+    (known := work.parent / 'known').mkdir()
+    (work / 'key.pem').rename(known / 'key.pem')
+    (work / 'key.pem').symlink_to(known / 'key.pem')
+    _entry_of_another_user(work / 'key.pem', monkeypatch)
+    return work / 'key.pem', 'belongs to another user, so other users can replace key.pem'
+
+
+def _shared_directory_not_sticky(work, monkeypatch):
+    work.chmod(0o777)
+    return work, 'has mode 0o777, so other users can replace key.pem'
+
+
+def _shared_group_directory(work, monkeypatch):
+    work.chmod(0o775)
+    _group_of(['other'], monkeypatch)
+    return work, 'has mode 0o775, and this user is not the one member of its group, so other users can replace key.pem'
+
+
+def _shared_directory_with_an_access_acl(work, monkeypatch):
+    work.chmod(0o775)
+    _group_of([], monkeypatch)
+    listxattr = os.listxattr
+
+    def listxattr_with_an_acl(path, **kwargs):
+        return ['system.posix_acl_access'] if os.fspath(path) == os.fspath(work) else listxattr(path, **kwargs)
+
+    monkeypatch.setattr(os, 'listxattr', listxattr_with_an_acl)
+    return work, 'has mode 0o775 and an access ACL, so other users can replace key.pem'
+
+
+def _cert_that_all_users_can_change(work, monkeypatch):
+    (work / 'cert.pem').chmod(0o666)
+    return work / 'cert.pem', 'has mode 0o666, so other users can change cert.pem'
+
+
+def _key_link_to_a_directory_that_is_not_sticky(work, monkeypatch):
+    (elsewhere := work.parent / 'elsewhere').mkdir()
+    elsewhere.chmod(0o777)
+    (work / 'key.pem').rename(elsewhere / 'key.pem')
+    (work / 'key.pem').symlink_to(elsewhere / 'key.pem')
+    return elsewhere, 'has mode 0o777, so other users can replace key.pem'
+
+
+@pytest.mark.parametrize(
+    'make',
+    [
+        _shared_key_of_another_user,
+        _shared_key_link_of_another_user,
+        _shared_directory_not_sticky,
+        _shared_group_directory,
+        pytest.param(
+            _shared_directory_with_an_access_acl,
+            marks=pytest.mark.skipif(sys.platform != 'linux', reason='The check reads an ACL only on Linux'),
+        ),
+        _cert_that_all_users_can_change,
+        _key_link_to_a_directory_that_is_not_sticky,
+    ],
+    ids=[
+        'key of another user',
+        'key link of another user',
+        'not sticky',
+        'shared group',
+        'access ACL',
+        'certificate that all users can change',
+        'key link',
+    ],
+)
+def test_a_server_on_https_refuses_a_pair_in_a_shared_working_directory_that_another_user_can_change(
+    tmp_path, monkeypatch, make
+):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (work := tmp_path / 'shared').mkdir()
+    work.chmod(0o1777)
+    monkeypatch.chdir(work)
+    _make_tls_pair(work)
+    part, problem = make(work, monkeypatch)
+    remedy = 'Run in another directory, or give ssl_keyfile and ssl_certfile'
+    with pytest.raises(PermissionError, match=re.escape(f'{part} {problem}. {remedy}')):
+        _start(WebXR(port=0, pairing_key=_KEY))
+    assert not list(tmp_path.glob('webxr_*'))
+
+
+def _given_pair_in_the_directory(certs, tmp_path):
+    return certs, certs / 'key.pem', certs / 'cert.pem'
+
+
+def _given_pair_through_a_link_in_the_directory(certs, tmp_path):
+    (shared := tmp_path / 'shared').mkdir()
+    (shared / 'certs').symlink_to(certs)
+    return shared, shared / 'certs' / 'key.pem', shared / 'certs' / 'cert.pem'
+
+
+def _given_pair_through_a_second_link_in_the_directory(certs, tmp_path):
+    (shared := tmp_path / 'shared').mkdir()
+    (home := tmp_path / 'home').mkdir()
+    for name in ('key.pem', 'cert.pem'):
+        (shared / name).symlink_to(certs / name)
+        (home / name).symlink_to(shared / name)
+    return shared, home / 'key.pem', home / 'cert.pem'
+
+
+@pytest.mark.parametrize(
+    'make',
+    [
+        _given_pair_in_the_directory,
+        _given_pair_through_a_link_in_the_directory,
+        _given_pair_through_a_second_link_in_the_directory,
+    ],
+    ids=['directory', 'link in the directory', 'second link in the directory'],
+)
+def test_a_server_on_https_refuses_a_given_pair_in_a_directory_that_all_users_can_change_and_is_not_sticky(
+    tmp_path, monkeypatch, make
+):
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    (certs := tmp_path / 'certs').mkdir()
+    _make_tls_pair(certs)
+    shared, key, cert = make(certs, tmp_path)
+    shared.chmod(0o777)
+    problem = f'{shared} has mode 0o777, so other users can replace {key}'
+    remedy = 'Give a key and a certificate that only this user and root can change or replace'
+    with pytest.raises(PermissionError, match=re.escape(f'{problem}. {remedy}')):
+        _start(WebXR(port=0, pairing_key=_KEY, ssl_keyfile=str(key), ssl_certfile=str(cert)))
+
+
+def test_an_empty_pairing_key_is_refused():
+    with pytest.raises(ValueError, match='must not be empty'):
+        WebXR(port=0, pairing_key='')
+
+
+def test_the_banner_prints_the_page_url_with_the_pairing_key_in_its_fragment(capsys):
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
+    with _served_webxr(webxr=served):
+        pass
+    assert f':{served.port}/#{webxr.PAIRING_FIELD}={_KEY} <<<' in capsys.readouterr().out
+
+
 def _presses_of_a(world, connections: list[list[tuple[int, float]]]) -> list[int]:
     """The presses of A that the controller stream emits for ``connections``, one after the other. Each message of a
     connection is the count of A presses on the page and how many milliseconds before it reaches the stream the page
     sent it. The page clock is far from the clock of the stream."""
-    served = WebXR(port=0, use_https=False)
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     buttons = RecordingEmitter()
     served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
     served.buttons._bind(buttons, clock=world.clock)
@@ -310,7 +871,7 @@ def _presses_of_a(world, connections: list[list[tuple[int, float]]]) -> list[int
 
     with _served_webxr(webxr=served) as base:
         for messages in connections:
-            with ws_client.connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH) as ws:
+            with ws_client.connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED) as ws:
                 sent = len(buttons.emitted) + len(messages)
                 for presses_of_a, delay_ms in messages:
                     ws.send(message(presses_of_a, delay_ms))
@@ -374,7 +935,7 @@ def test_a_controller_message_refuses_a_controller_with_fewer_button_values_than
 async def _page_peer(base: str, offer_id: int = 1) -> AsyncIterator[tuple[MediaStreamTrack, RTCDataChannel]]:
     """A page on ``/ws`` of ``base`` whose peer connection receives the headset video: its video track and its timing
     channel, once the service answers its offer ``offer_id``."""
-    async with ws_connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH) as page:
+    async with ws_connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED) as page:
         connection = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         connection.addTransceiver('video', direction='recvonly')
         timing = connection.createDataChannel(webrtc.TIMING_CHANNEL)
@@ -431,7 +992,7 @@ async def _open(channel: RTCDataChannel) -> None:
 
 @pytest.mark.asyncio
 async def test_a_webrtc_peer_of_the_page_receives_the_frames_of_the_headset_video_as_a_video_track(world):
-    served = WebXR(port=0, use_https=False)
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     with _served_webxr(webxr=served) as base:
@@ -439,7 +1000,7 @@ async def test_a_webrtc_peer_of_the_page_receives_the_frames_of_the_headset_vide
             received = [(await _received_frame(track))[0] for _ in range(5)]
     images = [frame.to_ndarray(format='rgb24') for frame in received]
     assert {image.shape for image in images} == {(120, 160, 3)}
-    assert {round(float(image.mean()) / 80) for image in images} <= {0, 2}, 'each frame is one of the emitted frames'
+    assert {round(float(image.mean()) / 160) for image in images} <= {0, 1}, 'each frame is one of the emitted frames'
 
 
 # A path with the minimum MTU of IPv6, as a VPN tunnel has, carries a UDP datagram whole up to this size: the MTU less
@@ -463,7 +1024,7 @@ def datagram_sizes(monkeypatch) -> list[int]:
 
 @pytest.mark.asyncio
 async def test_each_datagram_of_the_headset_video_fits_a_tunnel_with_the_minimum_mtu_of_ipv6(world, datagram_sizes):
-    served = WebXR(port=0, use_https=False)
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     rng = np.random.default_rng(0)
@@ -478,7 +1039,7 @@ async def test_each_datagram_of_the_headset_video_fits_a_tunnel_with_the_minimum
 
 @pytest.mark.asyncio
 async def test_the_timing_channel_gives_the_rtp_time_of_each_frame_less_one_offset_and_answers_a_ping(world):
-    served = WebXR(port=0, use_https=False)
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     with _served_webxr(webxr=served) as base:
@@ -509,7 +1070,7 @@ async def test_the_timing_channel_gives_the_rtp_time_of_each_frame_less_one_offs
 @pytest.mark.asyncio
 async def test_the_service_logs_each_report_of_the_page_on_its_timing_channel(world, caplog):
     caplog.set_level(logging.INFO, logger=webrtc.__name__)
-    served = WebXR(port=0, use_https=False)
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     emitter.emit(np.zeros((120, 160, 3), np.uint8))
@@ -540,11 +1101,11 @@ async def test_the_service_logs_each_report_of_the_page_on_its_timing_channel(wo
 
 @pytest.mark.asyncio
 async def test_a_bad_setup_message_logs_an_error_and_the_next_offer_still_gets_the_video(world, caplog):
-    served = WebXR(port=0, use_https=False)
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     with _served_webxr(webxr=served) as base:
-        async with ws_connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH) as page:
+        async with ws_connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED) as page:
             await page.send(json.dumps({webxr.SIGNAL_FIELD: webrtc.Offer(id=1, sdp='not an offer').model_dump()}))
             deadline = time.monotonic() + 10
             while not any(record.levelno == logging.ERROR for record in caplog.records):
@@ -583,7 +1144,7 @@ async def test_a_video_peer_closes_its_connection_when_the_page_is_gone_before_t
 @pytest.mark.asyncio
 async def test_the_video_connection_closes_with_the_socket_of_the_page(world, caplog):
     caplog.set_level(logging.INFO, logger=webrtc.__name__)
-    served = WebXR(port=0, use_https=False)
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     with _served_webxr(webxr=served) as base:

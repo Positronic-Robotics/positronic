@@ -41,6 +41,16 @@ uv run positronic-dataset-viewer --dataset.path=~/evals/libero \
 
 `--eval` takes any target the catalog exposes: a whole benchmark (`.sim.libero.all`), a suite or category (`.sim.robolab.visual`), or one task (`.sim.robolab.banana_in_bowl`). A sim run charges the model's inference time; add `--inference_charge=none` to pause the world during inference instead. Every trial is recorded as a Positronic dataset under `--output_dir`, carrying whatever verdict its benchmark reported.
 
+With `--inference_charge=none` the simulator stops while the model computes each answer, so thinking time costs the episode nothing. The score then shows what the policy does, apart from its speed:
+
+```bash
+uv run positronic eval run --eval=.sim.libero.object \
+  --policy=.remote --policy.address.host=localhost --policy.address.port=8000 \
+  --eval.trial_count=10 --inference_charge=none --output_dir=~/evals/libero_no_charge
+```
+
+A real robot does not stop: on the rig the model's latency always counts.
+
 `--eval` also takes the name of a public platform eval. The run then uses the config, the arguments and the trials that the platform runs under that name. It runs on the positronic you installed, and it warns when that positronic is not the commit that the platform runs ([Public evals](../client/README.md#public-evals)):
 
 ```bash
@@ -49,7 +59,7 @@ uv run positronic eval run --eval=molmo.franka_pick_mini_smoke \
   --output_dir=~/evals/molmo_smoke
 ```
 
-Real-hardware DROID evals take the same model endpoint. An operator runs and scores them on our robots. File one yourself as an [eval plan](../client/README.md#eval-plans): it names the tasks and your image or server, and your credits pay for it. Write to hi@phail.ai if you want us to set up the run.
+Real-hardware DROID evals take the same model endpoint. An operator runs and scores them on our robots. File one yourself as an [eval plan](../client/README.md#eval-plans): it names the tasks and your image or server. Credits pay for it, unless your organization is on invoice terms ([Credits and billing](credits-and-billing.md)). Write to hi@phail.ai if you want us to set up the run.
 
 ## What a run cost
 
@@ -62,7 +72,7 @@ scores never do. See [Eval telemetry](telemetry.md).
 
 1. **Run it yourself, in sim.** Self-serve, on your own compute — the reference-policy path above. RoboLab renders in Isaac Sim and wants an RTX-class host.
 2. **Have us run the sim.** Point us at your endpoint and we run the suite on our GPUs and return the runs, so nobody on your side provisions a GPU or installs Isaac.
-3. **Get evaluated on real hardware.** The same endpoint, on our rigs, operated and operator-scored. The first one is on us, with full results back within a day. Or file an [eval plan](../client/README.md#eval-plans) yourself and pay with credits.
+3. **Get evaluated on real hardware.** The same endpoint, on our rigs, operated and operator-scored. File an [eval plan](../client/README.md#eval-plans) yourself. Credits pay for it, unless your organization is on invoice terms. Welcome credits can pay for your first run ([Credits and billing](credits-and-billing.md#credits)).
 4. **Submit a policy image to the platform.** Self-serve: the platform pulls an image that serves your model, runs a named eval on its own GPUs, and scores it. [Submit a policy image](submit-a-policy-image.md) is the path, with a recipe per model family.
 
 Write to hi@phail.ai for the second, or for a third that we set up for you.

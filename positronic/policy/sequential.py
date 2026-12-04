@@ -6,8 +6,10 @@ from typing import Any
 from positronic_model_server.spec import SEQ
 
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.policy import keys as policy_keys
 from positronic.policy.base import InputT, OutputT, Processor, ProcessorRun, ReturnT, Runtime
 from positronic.policy.codecs import Codec
+from positronic.policy.needs import joined_needs_entry
 from positronic.utils import flatten_dict
 
 
@@ -58,19 +60,24 @@ class Sequential(Processor[InputT, OutputT, ReturnT]):
 
     def meta(self) -> dict[str, Any]:
         """Combine metadata, allowing one frame conversion per pose signal; later components override other shared
-        keys. ``EE_FRAMES`` stays one entry keyed by pose signal."""
+        keys. ``EE_FRAMES`` stays one entry keyed by pose signal, and ``NEEDS`` joins the needs of the components."""
+        metas = [
+            dict(component.meta() if isinstance(component, Processor) else component.meta)
+            for component in self._components
+        ]
+        needs = joined_needs_entry(*metas)
         meta: dict[str, Any] = {}
         frames: dict[str, Any] = {}
-        for component in self._components:
-            values = dict(component.meta() if isinstance(component, Processor) else component.meta)
+        for values in metas:
             declared = values.pop(roboarm_keys.EE_FRAMES, {})
             if both := frames.keys() & declared.keys():
                 raise ValueError(f'Only one component in a sequence may convert the frame of {sorted(both)}')
             frames.update(declared)
+            values.pop(policy_keys.NEEDS, None)
             meta.update(flatten_dict(values))
         if frames:
             meta[roboarm_keys.EE_FRAMES] = frames
-        return meta
+        return meta | needs
 
     @property
     def ordered(self) -> bool:

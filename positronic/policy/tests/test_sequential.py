@@ -9,13 +9,14 @@ from contextlib import nullcontext
 import numpy as np
 import pytest
 
-from positronic import telemetry, telemetry_keys
+from positronic import keys, telemetry, telemetry_keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.eval import InferenceCharge
 from positronic.geom import Transform3D
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import ChangeEEFrame, Codec, Metadata, ResizeMode, TransformImages
 from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.needs import Needs, needs_entry, stated_needs
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 from positronic.policy.spec import from_spec
@@ -107,6 +108,19 @@ def test_sequential_combines_component_metadata():
             return {'config': {'fault_handling': True, 'fps': 20}}
 
     assert Sequential(NamedPlayer(), NamedSchedule(fps=10)).meta() == {'config.fault_handling': True, 'config.fps': 10}
+
+
+def test_sequential_joins_the_needs_of_its_components():
+    class NeedySchedule(ChunkedSchedule):
+        def meta(self):
+            return needs_entry(Needs(observations=(keys.TASK,), pause_while_not_driving=True))
+
+    stack = Sequential(TrajectoryPlayer(replan_on_error=True), NeedySchedule(fps=10))
+    assert stated_needs(stack.meta()) == Needs(observations=(keys.TASK,), pause_while_not_driving=True)
+    wrist = Metadata(needs_entry(Needs(observations=(keys.WRIST_IMAGE, keys.TASK))))
+    assert stated_needs(Sequential(wrist, stack).meta()) == Needs(
+        observations=(keys.WRIST_IMAGE, keys.TASK), pause_while_not_driving=True
+    )
 
 
 @pytest.mark.parametrize('with_codec', [False, True])

@@ -2402,14 +2402,6 @@
             {
                 "code": "reportMissingImports",
                 "range": {
-                    "startColumn": 5,
-                    "endColumn": 24,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingImports",
-                "range": {
                     "startColumn": 7,
                     "endColumn": 24,
                     "lineCount": 1
@@ -2428,22 +2420,6 @@
                 "range": {
                     "startColumn": 5,
                     "endColumn": 38,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingImports",
-                "range": {
-                    "startColumn": 5,
-                    "endColumn": 64,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingImports",
-                "range": {
-                    "startColumn": 5,
-                    "endColumn": 25,
                     "lineCount": 1
                 }
             }
@@ -2464,22 +2440,6 @@
                 "range": {
                     "startColumn": 7,
                     "endColumn": 12,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingImports",
-                "range": {
-                    "startColumn": 5,
-                    "endColumn": 24,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingImports",
-                "range": {
-                    "startColumn": 5,
-                    "endColumn": 25,
                     "lineCount": 1
                 }
             }

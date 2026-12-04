@@ -1,11 +1,27 @@
+import inspect
 import subprocess
 import sys
+from unittest.mock import MagicMock
 
-import pytest
+import configuronic as cfn
+import numpy as np
 
-from positronic import keys
+from positronic import geom, keys
 from positronic.cfg import embodiment
+from positronic.cfg.eval.real import trossen as trossen_eval
 from positronic.cfg.hardware import camera, roboarm
+from positronic.dataset.serializers import Serializers
+from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.command import (
+    CartesianDelta,
+    CartesianPosition,
+    JointDelta,
+    JointPosition,
+    PositionControl,
+)
+from positronic.drivers.roboarm.yam import driver as yam_driver
+from positronic.drivers.tests import vendor_stubs
+from positronic.eval import ROBOT_STATIC_META, Embodiment
 from positronic.eval import keys as eval_keys
 
 
@@ -18,15 +34,27 @@ def test_each_fake_droid_is_built_by_the_droid_factory_over_the_same_cameras():
 
 
 def test_the_fake_droid_builds_without_the_vendor_packages():
+    # The session puts a stub in place of each vendor package, so only a process that blocks them shows that the fake
+    # needs none
+    probe = (
+        f'import sys; sys.modules.update(dict.fromkeys({vendor_stubs.PACKAGES!r})); '
+        'from positronic.cfg import embodiment; embodiment.droid_fake.instantiate()'
+    )
+    result = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
     built = embodiment.droid_fake.instantiate()
 
     assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP, *camera.droid}
     assert set(built.ready_handlers) == {eval_keys.ARM, eval_keys.GRIPPER, *camera.droid}
+    assert set(built.arm_meta_sources) == {keys.JOINTS}
+
+
+def test_the_droid_names_its_robot_in_the_statics():
+    """The Franka arm with the Robotiq gripper is a DROID rig, so each recording of it says so."""
+    assert embodiment.droid_fake.instantiate().static_meta[roboarm_keys.ROBOT] == 'droid'
 
 
 def test_the_fake_droid_declares_what_the_real_droid_declares(monkeypatch):
-    for vendor in ('positronic_franka', 'pymodbus', 'pyzed'):
-        pytest.importorskip(vendor)
     for serial_env in (camera.FRANKA_WRIST_ZED_SERIAL_ENV, camera.FRANKA_LEFT_ZED_SERIAL_ENV):
         monkeypatch.setenv(serial_env, '1')
     real = embodiment.droid.override(robot_arm=roboarm.franka_droid.override(manage_desk=False)).instantiate()
@@ -36,6 +64,23 @@ def test_the_fake_droid_declares_what_the_real_droid_declares(monkeypatch):
         name: obs.serializer for name, obs in real.observations.items()
     }
     assert set(fake.ready_handlers) == set(real.ready_handlers)
+    assert set(fake.arm_meta_sources) == set(real.arm_meta_sources)
+
+
+def test_the_trossen_states_its_poses_at_gripper_and_moves_the_arm_and_the_fingers_for_a_trial():
+    robot_arm = MagicMock()
+    built = embodiment.trossen.target(robot_arm, cameras={})
+
+    assert isinstance(built, Embodiment)
+    assert built.static_meta == ROBOT_STATIC_META
+    assert built.prepare_handlers == {eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip}
+    assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP}
+
+
+def test_each_trossen_trial_starts_with_the_gripper_open():
+    tasks = trossen_eval._trials('pick up the roll of tape', 60.0, 3)
+
+    assert [task.prepare_args[eval_keys.GRIPPER] for task in tasks] == [0.0, 0.0, 0.0]
 
 
 def test_loading_the_configs_imports_no_yam_code():
@@ -45,3 +90,44 @@ def test_loading_the_configs_imports_no_yam_code():
     )
     loaded = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, check=True).stdout
     assert loaded.strip() == '[]'
+
+
+def test_serializers_command_serializes_each_command_channel_as_its_embodiment_does(monkeypatch):
+    """A shadow of ``Dagger`` goes through ``Serializers.command``, and the rig's command goes through its channel."""
+    monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
+    rigs = {
+        embodiment.droid.target: embodiment.droid_fake.instantiate(),
+        embodiment.yam.target: embodiment.yam.target(MagicMock(), cameras={}),
+        embodiment.yam_bimanual.target: embodiment.yam_bimanual.target(
+            'can0',
+            'can1',
+            mounts=dict.fromkeys(keys.BIMANUAL_ARMS, [0.0, 0.0, 0.0]),
+            compensation=MagicMock(),
+            gripper_force_cap_n=None,
+            cameras={},
+            park_after_idle_s=None,
+            park_tuning=MagicMock(),
+            move_tuning=MagicMock(),
+            grasp_tuning=MagicMock(),
+        ),
+        embodiment.trossen.target: embodiment.trossen.target(MagicMock(), cameras={}),
+        embodiment.mujoco_franka: embodiment.mujoco_franka(MagicMock(), {}),
+    }
+    factories = {value.target for value in vars(embodiment).values() if isinstance(value, cfn.Config)}
+    factories |= {f for f in vars(embodiment).values() if inspect.isfunction(f) and f.__module__ == embodiment.__name__}
+    assert factories == rigs.keys()
+    pose = geom.Transform3D(translation=np.array([0.1, 0.2, 0.3]))
+    commands = (
+        CartesianPosition(pose, mode=PositionControl(stiffness=(5.0, 6.0))),
+        CartesianDelta(pose),
+        JointPosition(np.array([0.1, 0.2])),
+        JointDelta(np.array([0.3]), mode=PositionControl()),
+    )
+    for rig in rigs.values():
+        for name, channel in rig.commands.items():
+            if channel.serializer is None:
+                for value in (0.5, np.array([1.0, 2.0])):
+                    assert Serializers.command(value) is value, name
+            else:
+                for command in commands:
+                    np.testing.assert_equal(Serializers.command(command), channel.serializer(command), err_msg=name)

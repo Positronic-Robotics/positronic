@@ -15,6 +15,7 @@
       body > canvas { display: none; }
       h1 { margin: 0; font-size: 26px; font-weight: 650; }
       header p { margin: 6px 0 0; color: #6b6b6b; font-size: 17px; }
+      header #not-paired { color: #b42318; font-weight: 600; }
       /* The Enter button of webxr-button.js, with a system font: its own CSS loads the Karla font from the web */
       header button.webvr-ui-button { display: flex; flex-direction: row-reverse; align-items: center;
                                       justify-content: center; gap: 14px; width: 100%; height: auto; min-height: 88px;
@@ -79,7 +80,7 @@
         import { bendQuestTrigger } from './quest-trigger.js';
         import { buzz } from './haptics.js';
         import { PressCounter, controllerInFrame, countPresses } from './press-count.js';
-        import { controllerSample, startXRApp } from '/core.js';
+        import { controllerSample, startXRApp, withPairingKey } from '/core.js';
 
         // The routes of the page and the fields of the page state (`PageState` of `positronic.teleop.command`).
         const ROUTES = { state: '/state', input: '/input' };
@@ -277,7 +278,7 @@
 
         async function sendInput(input) {
           try {
-            await fetch(ROUTES.input, {
+            await fetch(withPairingKey(ROUTES.input), {
               method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input),
             });
           } catch (error) {

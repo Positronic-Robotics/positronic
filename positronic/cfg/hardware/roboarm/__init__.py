@@ -6,6 +6,7 @@ import configuronic as cfn
 import positronic.cfg.hardware.motors
 from positronic.drivers.fakes.franka import FakeFranka
 from positronic.drivers.roboarm import command
+from positronic.drivers.roboarm.guard import Guard
 from positronic.drivers.roboarm.models import DROID_EE_FRAME
 
 if TYPE_CHECKING:
@@ -17,6 +18,9 @@ if TYPE_CHECKING:
 FRANKA_NOMINAL_JOINTS = [0.0, -0.31, 0.0, -1.65, 0.0, 1.522, 0.0]
 YAM_NOMINAL_JOINTS = [0.0, 1.047, 1.047, 0.0, 0.0, 0.0]
 SO101_NOMINAL_JOINTS = [0.0, 0.0, 0.0, 0.0, 0.0]
+# Mid-range on every joint, with the gripper at [0.50, 0, 0.23] in the arm base frame. The Trossen rests on the lower
+# limit of joints 1 and 2, where half the directions have no IK solution.
+TROSSEN_NOMINAL_JOINTS = [0.0, 1.571, 1.178, 0.0, 0.0, 0.0]
 # How far, per joint, a start pose drawn around the Franka's nominal may sit from it.
 FRANKA_JOINTS_SPREAD = [0.03, 0.05, 0.08, 0.08, 0.10, 0.10, 0.10]
 # The law that DROID-pretrained checkpoints run under: the joint gains and the Cartesian damping of DROID's Franka,
@@ -39,6 +43,7 @@ DROID_IMPEDANCE = command.Impedance(
     brake_after_idle_s=None,
     max_reference_speed=1.0,
     max_gripper_point_speed=0.7,
+    guard=None,
 )
 def franka(
     ip: str,
@@ -49,6 +54,7 @@ def franka(
     brake_after_idle_s: float | None = None,
     max_reference_speed: float = 1.0,
     max_gripper_point_speed: float | None = 0.7,
+    guard: Guard | None = None,
 ):
     from positronic.drivers.roboarm import franka  # noqa: F401
 
@@ -61,6 +67,7 @@ def franka(
         brake_after_idle_s=brake_after_idle_s,
         max_reference_speed=max_reference_speed,
         max_gripper_point_speed=max_gripper_point_speed,
+        guard=guard,
     )
 
 
@@ -117,6 +124,13 @@ def so101(motor_bus):
     from positronic.drivers.roboarm.so101.driver import Robot
 
     return Robot(motor_bus=motor_bus)
+
+
+@cfn.config(ip='192.168.1.4', home_joints=TROSSEN_NOMINAL_JOINTS)
+def trossen(ip: str, home_joints: list[float]):
+    from positronic.drivers.roboarm.trossen.driver import Robot
+
+    return Robot(ip, home_joints)
 
 
 @cfn.config()

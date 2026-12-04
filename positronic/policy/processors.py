@@ -41,8 +41,8 @@ from positronic.utils.lazy import LazyDict, OverlayMapping
 class EndOnField(Policy):
     """End the run when a step of the inner run carries the reserved field ``END``.
 
-    The step's other commands go out, and the run returns the ``END`` value as a ``PolicyEnd`` at the next
-    observation. A schedule can drop the element that holds ``END`` before it plays, so a model that ends puts
+    An end-only step returns its ``PolicyEnd`` immediately. If there are other commands or outputs, the run yields
+    them first. A schedule can drop the element that holds ``END`` before it plays, so a model that ends puts
     ``END``, with the same value, on every element of every later answer.
     """
 
@@ -59,7 +59,8 @@ class EndOnField(Policy):
             if step is not None and END in step.commands:
                 commands = dict(step.commands)
                 end = PolicyEnd(commands.pop(END))
-                yield Step(commands, runtime.time_ns, outputs=step.outputs)
+                if commands or step.outputs:
+                    yield Step(commands, runtime.time_ns, outputs=step.outputs)
                 return end
             obs = yield step
 

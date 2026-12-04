@@ -190,10 +190,12 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
     def meta(self) -> dict[str, Any]:
         """Model and configuration metadata shared across episodes.
 
-        The harness reads one entry: ``ee_frames``, nested and keyed by pose signal, states the frame of each pose
-        signal the policy reads. A run that learns its frames only as it starts, such as a remote run, writes the
-        same entry with ``runtime.set_metadata`` before its first yield. ``positronic/drivers/roboarm/README.md`` says
-        what the harness does with the entry, and with a policy that states none.
+        The harness reads two entries. ``needs`` states what the policy needs from a run, as
+        ``positronic/policy/docs/needs.md`` says. ``ee_frames``, nested and keyed by pose signal, states the frame of
+        each pose signal the policy reads. A run that learns its frames or its needs only as it starts, such as a remote
+        run, writes that entry with ``runtime.set_metadata`` once, before its first yield. Only one run on a runtime
+        may write ``needs``: a second write replaces the first. ``positronic/drivers/roboarm/README.md`` says what the
+        harness does with the frames, and with a policy that states none.
         """
         return {}
 

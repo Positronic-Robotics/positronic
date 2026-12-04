@@ -2,6 +2,43 @@
 
 ## [Unreleased]
 
+### Inference
+- A remote run stops before the first command with `UnmetNeeds` when the rollout lacks an observation that the server needs. The run writes the needs that its server and the declared client stack state to the episode metadata as `needs`. The harness and a selector check them on the first observation, as they check the needs of `meta()`. A `Sequential`, a server and a run join statements of needs: each observation and helper once, and the pause when any states it. A `Sequential` no longer refuses a second `needs` entry. Codecs composed with `|` or `&` still refuse it. A server `needs` entry that the client cannot read fails the run with `PolicyCommandError`. A selector raises `ValueError` when a run writes the pause and the `meta()` of its source does not state it ([What a policy needs](../positronic/policy/docs/needs.md#the-check-in-a-run))
+- The policy gets `workspace_bounds` in each observation on a rig whose arm holds a workspace box: the box of each arm, keyed by its joint signal, as the static meta of the episode holds it. The key is not a recorded signal. A rig with no box sends no such key. `python -m positronic.offboard.replay_episode` sends the box of the static meta of the episode in the same key ([Connect your model](connect-your-model.md#observation-client--server)).
+
+### Evals
+- The RoboLab env server keeps each robot in a module of its own, `droid_env.py` and `yam_env.py`, and `serve.py` runs the server. The on-box checks run as `droid_validate.py` and `yam_validate.py`, in place of `validate.py` and `validate.py --robot yam`
+- A RoboLab eval takes a robot from another package: `--eval.robot=@package.module.config` names its `RobolabRobot` config. The config names the robot's `RobolabEnv` subclass as `module:Class` and the directory of that module, which the launcher puts on the env server's `PYTHONPATH`. The robot needs no edit in positronic. `robot='droid'` and `robot='yam'` work as before, and so do `serve_robolab(robot=...)` and the launcher's `--robot droid|yam`. A shared server of a robot from another package takes `--robot-env module:Class --robot-dir <dir>`
+- A RoboLab episode that the env ended for a fault records the fault as `eval.fault` in place of `robolab.fault`. Each name of a `done` payload is under `eval` (`eval_keys.NAMESPACE`). The harness fails an episode whose `done` payload names an item outside it
+
+### Hardware
+- The `franka` config takes `guard`, a `Guard` of `positronic.drivers.roboarm.guard`: the workspace box at the start, a `WorkspaceBox` or None, and the self-collision clip. A `WorkspaceBox` holds the sides of the box by `BoxSide`, the finger-bend travel, the margin, and the pose of the arm base in the rig frame. With a guard, the driver gives `pf.Robot` the box and the FR3 model with the 2F-85 gripper, and the guard keeps the arm in the box and its links apart. The default, `guard=None`, gives `pf.Robot` the same arguments as before, so a rig with no guard moves as before. The `franka` extra requires `shared-kinematics` 0.1.0 or newer on Linux, which builds the arm model
+- The Franka driver has a `set_bounds` call port. A call gives the arm a `WorkspaceBox`, or no box for None, and answers the hash of the box that the arm holds, or None. The arm takes a change at rest only: a call while a move is in flight or the arm moves answers with the error of `positronic-franka`, and the arm keeps its box. Each applied call sends the box on `arm_meta`, and a later connection gives the arm that box. An arm with no `guard` answers a call with a box with an error, so a rig with no guard moves as before.
+- `positronic.drivers.roboarm.trossen` drives the Trossen WidowX AI arm and its gripper over Ethernet (`--extra trossen`, `cfg.hardware.roboarm.trossen`). The driver reports `ee_pose` at `gripper`, where the closed fingertip pads meet, and solves IK there on the vendored model. No arm has checked this point yet.
+- While the Franka arm holds a workspace box, its state carries the report of the guard (`State.guard`, a `GuardReport`): per side of the box (`BoxSide`), the moves that the guard shortened and the deepest pass of a bounded part past its floor, the moves that the self-collision check shortened, and the committed joint target. `Serializers.robot_state` writes them as `robot_state.guard.bindings`, `.guard.deepest` (in the order of `BoxSide`), `.guard.self_bindings` and `.guard.committed_target`. An arm with no box, and every other arm, has no report and records no such signal.
+- When the Franka arm holds a workspace box at a connection, the driver sends it on its `arm_meta` port as `workspace_bounds`: the hash, the pose of the arm base, and each side with its name, kind, plane and allowances. The `droid` embodiment wires the port under `robot_state.q`, so the static meta of each episode that starts after it holds the box as `workspace_bounds: {robot_state.q: box}`, as the YAM arms hold their arm meta. An arm with no box sends an empty `arm_meta`, and a recording gets no new key. It needs `positronic-franka` 0.12.5 or newer.
+
+### Teleoperation
+- `cfg.policy.teleop_trossen` and `cfg.eval.real.trossen.single` collect demonstrations on a Trossen WidowX AI arm with no camera: the person stands behind the arm, and the service filters the hand pose at 5 Hz ([Trossen](../positronic/teleop/README.md#collect-demonstrations-on-the-trossen-widowx-ai))
+- The session parameter `hand_cutoff_hz` filters the pose of each controller that drives an arm with a first-order low-pass filter at that cutoff. A cutoff `f` lags the hand by `1 / (2 pi f)` s. The default, `None`, does not filter
+- The WebXR server takes controller data on `/ws` and input on `/input` only from a client that sends the pairing key. The banner prints the page URL with the key in its fragment, `#key=<key>`: open that URL on the headset or the phone. `--webxr.pairing_key` sets the key; with none, the server keeps one key for each port in a file in the temporary directory. `positronic.teleop.scripted_headset --page` takes the URL with the key
+- The WebXR server refuses a TLS file that a user other than this user and root can change, through the file itself or a directory or a link on the way to it. It also refuses a TLS key that all users can read. `--webxr.ssl_keyfile` and `--webxr.ssl_certfile` give a key and a certificate, both or neither, and the server refuses a given path with no file. With neither, the server uses `key.pem` and `cert.pem` in the working directory when both exist, else the automatic pair of its port in the temporary directory
+
+### Vendors
+- The LeRobot exports and the Lance export keep the last step of each episode. They sample at the times of `positronic.dataset.time.covering_grid`: `start + i * round(1e9 / fps)`, the period that `Harness` records at, up to the first time at or after the end of the episode. Before, the last step made no frame, and the LeRobot 0.4 export gave no frame for an episode of one step. The Lance export made a frame for the last step only when it was on a frame, and its `trajectory_length` could differ from the number of frames by one
+
+## [0.4.13] - 2026-12-01
+
+This release publishes `positronic-platform-client` 0.47.51, and `positronic` requires that version. `positronic eval download` downloads the files that a finished run stored. `positronic eval status` prints, for each endpoint of a rig plan, the items that it succeeded on of all the items, and the report and the replay as plain lines. `python -m positronic.offboard.replay_episode` plays a recorded episode to a policy server. The `PUBLIC` profile reads the public bucket with no key. Each telemetry span has a level, and a recording run records the `call` level unless you set another.
+
+| Distribution | Version |
+|---|---|
+| `positronic-platform-client` | 0.47.51 |
+| `positronic-evals` | 0.2.26 |
+| `positronic-eval-vocabulary` | 0.7.7 |
+| `positronic-model-server` | 0.3.16 |
+| `positronic-wire` | 0.12.10 |
+
 ### Data
 - The `PUBLIC` profile (`s3://PUBLIC@positronic-public/...`) reads the public bucket from `https://s3.phail.ai`, which serves the read-only S3 API with no key. The object keys and the local cache paths do not change. `utilities/release_phail.py` writes to the store's own S3 endpoint, which its `write_endpoint` setting names.
 

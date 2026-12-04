@@ -38,7 +38,7 @@ def all_tasks(task, trial_count, timeout, camera_dict, camera_height, camera_wid
     episode_steps = mapping.ABC_EVAL_STEPS if timeout is None else mapping.episode_steps(timeout)
     proxy = RemoteEnvControlSystem(AbcAdapter(camera_dict), serve_abc(mapping.task_names(task)))
     embodiment = remote_embodiment(
-        proxy, camera_dict, descriptor='remote.abc.yam_bimanual', arms=mapping.ARMS, static_meta=bundled_yam_model()
+        proxy, camera_dict, descriptor='remote.abc.yam_bimanual', static_meta=bundled_yam_model()
     )
     privileged = {
         mapping.OBS_SIM_STATE: proxy.privileged[mapping.OBS_SIM_STATE],
