@@ -42,6 +42,13 @@ def test_a_channel_of_no_arm_is_refused():
         wire_values.check_channels(spec, {'robot_command.left': {}, protocol.ROBOT_COMMAND: {}})
 
 
+def test_a_grip_channel_of_an_arm_with_no_grip_command_is_refused():
+    with pytest.raises(
+        ValueError, match=r"this robot has no channels \['target_grip'\]; its channels are \['robot_command'\]"
+    ):
+        wire_values.check_channels(load(ONE_ARM), {protocol.TARGET_GRIP: 1.0})
+
+
 @pytest.mark.parametrize('command_type', [protocol.JOINT_DELTA, 'joint_velocity'])
 def test_an_arm_command_of_a_type_that_the_kind_of_its_channel_does_not_take_is_refused(command_type):
     spec = load(ONE_ARM)

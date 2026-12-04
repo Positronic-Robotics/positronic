@@ -21,13 +21,11 @@ else:
 
 
 def check_channels(spec: robot_spec.DataSpec, action: Mapping[str, Any]) -> None:
-    """Raise when ``action`` has a channel that no arm of ``spec`` has, or an arm command of a type that the kind of its
-    channel does not take."""
-    arms = list(robot_spec.arm_channels(spec))
-    channels = {channel for arm in arms for channel in (arm.command, arm.grip)}
-    if unknown := sorted(set(action) - channels):
-        raise ValueError(f'this robot has no channels {unknown}; its channels are {sorted(channels)}')
-    for arm in arms:
+    """Raise when ``action`` has a channel that ``spec`` gives no command for, such as the grip of an arm with no grip,
+    or an arm command of a type that the kind of its channel does not take."""
+    if unknown := sorted(set(action) - set(spec.commands)):
+        raise ValueError(f'this robot has no channels {unknown}; its channels are {sorted(spec.commands)}')
+    for arm in robot_spec.arm_channels(spec):
         if (command := action.get(arm.command)) is None:
             continue
         kind = spec.commands[arm.command].kind
