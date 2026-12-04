@@ -6,7 +6,7 @@ touches the marker. This package adds the arm to positronic and changes no file 
 ## Run it
 
 ```bash
-uv run positronic eval run --eval=@toy_reach.evals.reach --policy=@toy_reach.policies.go_to_marker \
+uv run --package toy-reach positronic eval run --eval=@toy_reach.evals.reach --policy=@toy_reach.policies.go_to_marker \
     --output_dir=~/datasets/toy_reach
 ```
 
