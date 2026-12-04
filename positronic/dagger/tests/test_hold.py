@@ -25,6 +25,7 @@ from positronic.policy.control import CONTROL_EVENT, CONTROL_GRIP, CONTROL_SOURC
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.keys import TYPE
+from positronic.policy.needs import Needs, needs_entry
 
 CHANNELS = (ROBOT_COMMAND, TARGET_GRIP)
 LIMIT = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
@@ -212,6 +213,12 @@ def test_a_pose_command_passes_after_a_switch_only_within_the_position_and_the_r
     assert isinstance(steps[1].commands.get(ROBOT_COMMAND), CartesianPosition) is passes
 
 
+def test_a_pose_command_after_a_switch_with_no_measured_pose_fails_with_the_name_of_the_pose():
+    target = {ROBOT_COMMAND: CartesianPosition(pose=Transform3D(np.array([0.4, 0.0, 0.3])))}
+    with pytest.raises(ValueError, match=f'needs the measured pose {_POSE}'):
+        _held_steps([{ROBOT_COMMAND: _joints(0.0, 0.0)}], [{}, target], [{_Q: [0.0, 0.0]}] * 2)
+
+
 @pytest.mark.parametrize('limit', [0.0, -0.1, float('nan'), float('inf')])
 def test_a_step_limit_that_is_not_finite_and_positive_is_refused(limit):
     with pytest.raises(ValueError, match='joints'):
@@ -389,3 +396,9 @@ def test_an_end_of_the_base_during_an_intervention_ends_the_rollout_at_the_hand_
 def test_the_hold_states_the_metadata_of_its_policy():
     policy = Dagger(Source([{}], meta={TYPE: 'model'}), Source([{}], meta={TYPE: 'teleop'}))
     assert SwitchHold(policy, CHANNELS, {}).meta() == policy.meta()
+
+
+def test_a_hold_of_a_base_that_pauses_while_it_does_not_drive_is_refused():
+    base = Source([{}], meta=needs_entry(Needs(pause_while_not_driving=True)))
+    with pytest.raises(ValueError, match=f"does not support a source that pauses while it does not drive: \\['{B}'\\]"):
+        SwitchHold(Dagger(base, Source([{}])), CHANNELS, {})

@@ -21,6 +21,7 @@ from positronic import geom, keys
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointDelta, JointPosition
 from positronic.policy import control
 from positronic.policy.base import Commands, Policy, PolicyRun, Runtime, Step
+from positronic.policy.needs import stated_needs
 from positronic.utils import frozen_view
 
 logger = logging.getLogger(__name__)
@@ -55,7 +56,13 @@ class StepLimit(BaseModel):
             if (far := float(np.max(np.abs(command.positions - measured_joints)))) > self.joints:
                 return f'a joint of {state} is {far:.3f} rad from its command'
         elif isinstance(command, CartesianPosition | CartesianDelta):
-            measured_pose = np.asarray(obs[state + keys.EE_POSE_SUFFIX], dtype=float)
+            pose = state + keys.EE_POSE_SUFFIX
+            if pose not in obs:
+                raise ValueError(
+                    f'The step limit of a pose command needs the measured pose {pose}. The harness gives this pose '
+                    'only when a source states its frame'
+                )
+            measured_pose = np.asarray(obs[pose], dtype=float)
             measured = geom.Transform3D.from_vector(measured_pose, geom.Rotation.Representation.QUAT)
             # The driver composes a delta onto the pose that it measures, in the frame of the delta.
             target = command.pose if isinstance(command, CartesianPosition) else command.apply(measured)
@@ -177,9 +184,19 @@ class SwitchHold(Policy):
     """Run ``policy``, which names its owner in ``control.source``, and give the rig the commands of the owner.
     ``channels`` are the command channels of the rig. After a switch, the rig gets no command while the commands of the
     new owner are over the step limit of an arm in ``step_limits``, by the arm name of its channels, or while the new
-    owner has no command yet. ``policy`` also observes ``CONTROL_GRIP``."""
+    owner has no command yet. ``policy`` also observes ``CONTROL_GRIP``. A source that pauses while it does not drive
+    is not supported."""
 
     def __init__(self, policy: Policy, channels: Collection[str], step_limits: Mapping[str | None, StepLimit]):
+        # TODO: Support a source that pauses. The selector calls it at each held step, because it does not know about
+        # the hold, so the clock of the source moves while the rig gets no command.
+        # A selector states the metadata of each source under the name of the source.
+        if pausing := sorted(
+            name
+            for name, meta in policy.meta().items()
+            if isinstance(meta, Mapping) and stated_needs(meta).pause_while_not_driving
+        ):
+            raise ValueError(f'The hold does not support a source that pauses while it does not drive: {pausing}')
         self._policy = policy
         self._channels = tuple(channels)
         self._step_limits = dict(step_limits)
