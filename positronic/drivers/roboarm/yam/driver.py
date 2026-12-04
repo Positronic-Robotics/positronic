@@ -825,7 +825,7 @@ class _Arm(DriverRun[command.CommandType]):
             part = self._kept_part(gaps, rate, step, rest)
         step = towards[0] + (step - towards[0]) * (part or 0.0)
         # A step that curves into a clearance halves toward the same steps, and toward rest where those curve in too
-        for toward in towards:
+        for toward in [toward for toward in towards if np.any(toward != step)]:
             for _ in range(self._KEPT_OUT_HALVINGS):
                 if not len(self._entered(gaps, sent, step)[1]):
                     return step
