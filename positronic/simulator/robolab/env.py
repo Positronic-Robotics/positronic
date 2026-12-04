@@ -1,17 +1,15 @@
-"""RoboLab behind the env-server protocol, in RoboLab's own interpreter, as ``launcher.py`` runs it.
+"""RoboLab behind the env-server protocol, in RoboLab's own interpreter: ``RobolabEnv``, the base of each robot that an
+env server puts in the task scenes. ``serve.py`` runs the server, as ``launcher.py`` spawns it.
 
-It imports only robolab, isaaclab and the modules beside it, never positronic. One server serves one robot
-(``--robot``) and every camera set of that robot, and steps at most ``--max-envs`` scene clones, one per slot.
+It imports only robolab, isaaclab and the modules beside it, never positronic, and importing it launches the Isaac
+app. A robot module (``droid_env``, ``yam_env``) subclasses ``RobolabEnv``. It imports this module before any isaaclab
+or robolab module, and imports only env_server, robolab, isaaclab and the modules beside it. One server serves one
+robot (``--robot``, as ``module:Class``) and every camera set of that robot, and steps at most ``--max-envs`` scene
+clones, one per slot.
 
 The wire contract:
 
-- DROID: the env steps RoboLab's 8 joint-position values at 15 Hz. ``joint_pos`` passes through bit-identically,
-  ``joint_vel`` anchors on the measured joints, ``hold`` re-commands them, and a pose solves through ``pose_ik``
-  once per step. Poses are in the eef control frame (``eef_frame``): position env-local, rotation world.
-- YAM: the env steps the 14 values of ``yam_spec.ACTION_TERMS``, from one command and one grip per arm on the
-  ``protocol.arm_channel`` channels. A pose solves to the joints of its arm through ``dls_ik`` once per step. Every
-  pose is in the rig world frame (``yam_spec.ROOT_IN_RIG_WORLD``), and ``robot_meta`` carries the arm mounts in that
-  frame.
+- The robot module states the action that the env steps from the wire commands, and the arm fields of an observation.
 - The reset token names the RoboLab env, the instruction variant and the camera set, and carries no seed: RoboLab's
   eval path has no seed hook. A reset rebuilds the scene only when its ``scene_key`` changes.
 - A success ends its episode ``success_tail.TAIL_SEC`` later, or earlier at the time limit or at a fault of its arm
@@ -20,22 +18,18 @@ The wire contract:
 - A clone that terminates freezes, with a zero action, on its verdict until the slowest clone of the batch ends, or
   until its slot resets alone into the batch (``reset_slot``), with the batch's task.
 - ``gt_state`` (``keys.GT_STATE``) holds per slot, for each contact object but the table, its pose (position in the
-  clone frame, for the YAM in the rig world; rotation in the world frame) and whether the gripper contact sensor
-  touches it (for the YAM, any finger of either hand); and RoboLab's progress through each condition chain of the
-  current subtask.
+  frame of ``_ENV_IN_WORLD``; rotation in the world frame) and whether the contact sensor of the robot's gripper label
+  (``_gripper``) touches it; and RoboLab's progress through each condition chain of the current subtask.
 - ``--task-lib`` adds a task library (``task_catalog``) to the server: its tasks run by name beside the
-  benchmark. On a DROID server, the camera sets its ``cameras.py`` returns join RoboLab's presets for the reset
-  token; the YAM renders its own three cameras.
+  benchmark. The robot module states whether the camera sets of the library's ``cameras.py`` join its own.
 """
 
 import argparse
-import functools
 import math
-import sys
 import tempfile
 from abc import abstractmethod
-from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -44,15 +38,13 @@ import cv2  # noqa: F401 -- robolab requires cv2 imported before isaaclab
 import keys
 import link_pose
 import numpy as np
-import pose_ik
 import protocol  # pyright: ignore[reportMissingImports]
 import success_tail
 import torch
-import yam_spec
 from isaaclab.app import AppLauncher
 from scene_key import scene_key
-from server import DEFAULT_JOIN_DEADLINE, EnvProtocol, EnvServer
-from task_catalog import TaskCatalog, camera_sets
+from server import DEFAULT_JOIN_DEADLINE, EnvProtocol
+from task_catalog import TaskCatalog
 
 
 class _NoopTelemetry:
@@ -86,11 +78,11 @@ except ImportError:
 
 # Isaac's rigid bring-up order: parse CLI args, launch the app, and only then import anything that touches the
 # omni/isaaclab runtime — which forces the second import block below and the module-level parse. ``validate.py``
-# imports this module without ``--port``, so ``main`` checks the port instead of argparse.
+# imports this module without ``--port`` and ``--robot``, so ``serve.py`` checks them instead of argparse.
 parser = argparse.ArgumentParser(description='Serve RoboLab over the env-server protocol.')
 parser.add_argument('--host', default='localhost')
 parser.add_argument('--port', type=int)
-parser.add_argument('--robot', default=keys.DROID, choices=keys.ROBOTS)
+parser.add_argument('--robot', help='the RobolabEnv subclass of the served robot, as module:Class')
 parser.add_argument('--max-envs', type=int, default=1, help='the most scene clones this server steps at once')
 parser.add_argument(
     '--join-deadline',
@@ -106,13 +98,6 @@ simulation_app = AppLauncher(args).app
 
 import omni.kit.app  # noqa: E402
 import omni.timeline  # noqa: E402
-from isaaclab.utils.math import (  # noqa: E402
-    matrix_from_quat,
-    quat_from_matrix,
-    quat_inv,
-    quat_mul,
-    subtract_frame_transforms,
-)
 from pxr import Usd, UsdPhysics  # noqa: E402  # pyright: ignore[reportMissingImports]
 
 import robolab.constants  # noqa: E402
@@ -130,9 +115,6 @@ from robolab.core.task.instruction import (  # noqa: E402  # pyright: ignore[rep
 from robolab.core.task.task import resolve_instruction  # noqa: E402  # pyright: ignore[reportMissingImports]
 from robolab.core.utils.function_loader import get_callable_info  # noqa: E402  # pyright: ignore[reportMissingImports]
 from robolab.core.world.world_state import get_world  # noqa: E402  # pyright: ignore[reportMissingImports]
-from robolab.registrations.droid import camera_presets  # noqa: E402  # pyright: ignore[reportMissingImports]
-from robolab.registrations.droid.auto_env_registrations_jointpos import auto_register_droid_envs  # noqa: E402
-from robolab.robots.droid import EEF_OFFSET_ROT, DroidCfg  # noqa: E402
 
 # Both flags gate recorder construction in the env cfg's ``__post_init__``, so they are set before any
 # ``create_env``: subtask progress feeds the wire ``subtask`` observation; per-step image recording only bloats
@@ -589,299 +571,3 @@ class RobolabEnv(EnvProtocol):
         if self._env is not None:
             self._env.close()
             self._env = None
-
-
-@contextmanager
-def _no_table_fixture() -> Iterator[None]:
-    """Register a task library's task on no robot table fixture: its scene holds the robot base.
-
-    RoboLab spawns the table fixture that the robot cfg names (``DroidCfg.table_fixture``) into every task scene
-    when the task registers.
-    """
-    fixture, DroidCfg.table_fixture = DroidCfg.table_fixture, None
-    try:
-        yield
-    finally:
-        DroidCfg.table_fixture = fixture
-
-
-class DroidEnv(RobolabEnv):
-    """The DROID rig in a RoboLab task: one Franka arm with a Robotiq 2F-85 gripper, and the 8-dim jointpos action."""
-
-    def __init__(self, max_envs: int = 1):
-        super().__init__(max_envs)
-        self._body_idx = None
-        self._link0_idx = None
-        self._eef_frame_idx = None
-        self._eef_offset_rot = None
-        self._far_past_limit_solves: list[int] = []  # per slot, this episode's IK solves with a joint far past a limit
-        presets = {
-            keys.WRIST_LEFT_RIGHT: camera_presets.WRIST_LEFT_RIGHT,
-            keys.WRIST_LEFT: camera_presets.WRIST_LEFT,
-            keys.WRIST_RIGHT: camera_presets.WRIST_RIGHT,
-        }
-        self._camera_sets = camera_sets(args.task_lib, presets, keys.CAMERA_SETS)
-
-    def _register(self, task: str, cameras: str) -> None:
-        if cameras not in self._camera_sets:
-            sets = sorted(self._camera_sets)
-            raise ValueError(f'no task library gives the camera set {cameras!r}; this server has {sets}')
-        # A library task registers by its file path; RoboLab names the env by the Task class in that file.
-        with _no_table_fixture() if task in self._catalog.library else nullcontext():
-            auto_register_droid_envs(task=[self._catalog.register_target(task)], cameras=self._camera_sets[cameras])
-
-    def _bind_robot(self) -> None:
-        robot = self._robot
-        self._joint_ids = [i for i, name in enumerate(robot.data.joint_names) if name.startswith('panda_joint')]
-        self._body_idx = robot.data.body_names.index('base_link')  # the Robotiq gripper mount flange
-        self._link0_idx = robot.data.body_names.index('panda_link0')
-        self._eef_frame_idx = self._env.scene['frames'].data.target_frame_names.index('eef_frame')
-        # One row per slot: isaaclab's quat ops require both operands to share a shape.
-        self._eef_offset_rot = torch.tensor(
-            [EEF_OFFSET_ROT] * self._num_envs, dtype=torch.float32, device=self._env.device
-        )
-        self._grip = torch.zeros(self._num_envs, dtype=torch.float32, device=self._env.device)
-        (self._gripper,) = self._env_cfg.contact_gripper
-        self._far_past_limit_solves = [0] * self._num_envs
-
-    def _robot_meta(self) -> dict[str, Any]:
-        return {}
-
-    def _end_episode(self, slots: list[int] | None = None) -> None:
-        """Print the count of this episode's IK solves with a joint far past a limit of each slot of ``slots``, or of
-        every slot, then zero those counts."""
-        for slot in range(len(self._far_past_limit_solves)) if slots is None else slots:
-            solves, self._far_past_limit_solves[slot] = self._far_past_limit_solves[slot], 0
-            if solves:
-                print(
-                    f'{self._episode_task} episode {self._episode} slot {slot}: {solves} IK solves with a joint '
-                    f'more than {pose_ik.MAX_JOINT_STEP} rad past a limit',
-                    file=sys.stderr,
-                )
-
-    def _action(self, actions: dict[int, dict[str, Any]]) -> torch.Tensor:
-        wires = {slot: protocol.single_arm(action) for slot, action in actions.items()}
-        for slot, wire in wires.items():
-            grip = float(wire[protocol.TARGET_GRIP])
-            if math.isfinite(grip):  # the rig refuses a grip that is not finite, so the slot keeps its last grip
-                self._grip[slot] = grip
-        act = torch.zeros(self._num_envs, 8, device=self._env.device)
-        act[:, :7] = self._joint_targets({slot: wire[protocol.ROBOT_COMMAND] for slot, wire in wires.items()})
-        # The binary gripper term closes above 0.5, so the wire grip ([0, 1], 1 = closed) feeds it as-is.
-        act[:, 7] = self._grip
-        return act
-
-    def _arm_observations(self, proprio: dict[str, Any]) -> list[dict[str, Any]]:
-        # The eef pose is reported in the control frame Cartesian commands arrive in (``eef_frame``: env-local
-        # position, world quat wxyz), so the observed and commanded pose share a frame. The proprio group has
-        # no joint velocities, so they read straight from the articulation.
-        joint_vel = self._robot.data.joint_vel[:, self._joint_ids].cpu().numpy()
-        return [
-            {
-                protocol.OBS_JOINT_POS: proprio['arm_joint_pos'][slot].cpu().numpy(),
-                protocol.OBS_JOINT_VEL: joint_vel[slot],
-                protocol.OBS_EEF_POS: proprio['eef_pos'][slot].cpu().numpy(),
-                protocol.OBS_EEF_QUAT: proprio['eef_quat'][slot].cpu().numpy(),
-                protocol.OBS_GRIP: float(proprio['gripper_pos'][slot, 0]),
-            }
-            for slot in range(self._num_envs)
-        ]
-
-    def _joint_targets(self, commands: dict[int, dict[str, Any]]) -> torch.Tensor:
-        """The ``(num_envs, 7)`` absolute joint targets the substrate steps, from each slot's wire command.
-
-        A slot with no command, or with a command whose targets are not finite, holds its measured joints.
-        """
-        measured = self._measured_q()
-        targets = measured.clone()  # what ``hold`` commands, and the neutral row for every other case
-        cur_pos, cur_quat = self._eef_pose()
-        pose_pos, pose_quat = cur_pos.clone(), cur_quat.clone()
-        pose_slots = []
-        for slot, command in commands.items():
-            match command[protocol.COMMAND_TYPE]:
-                case protocol.JOINT_POS:  # pass through untouched — bit-identical to RoboLab's own leaderboard stack
-                    targets[slot] = torch.as_tensor(
-                        command[protocol.COMMAND_JOINT_POS], dtype=torch.float32, device=self._env.device
-                    )
-                case protocol.JOINT_DELTA:  # a per-step joint delta (positronic applies ``JointDelta`` as q + dq)
-                    dq = torch.as_tensor(
-                        command[protocol.COMMAND_JOINT_DELTA], dtype=torch.float32, device=self._env.device
-                    )
-                    targets[slot] = measured[slot] + dq
-                case protocol.HOLD:  # re-command the measured joints; a zero action drives the arm to zero
-                    pass
-                case protocol.CARTESIAN:
-                    pose_pos[slot], pose_quat[slot] = self._wire_pose(command[protocol.COMMAND_POSE])
-                    pose_slots.append(slot)
-                case protocol.CARTESIAN_DELTA:
-                    delta_pos, delta_quat = self._wire_pose(command[protocol.COMMAND_DELTA])
-                    # The world-frame compose of positronic's ``CartesianDelta.apply``: translation adds and
-                    # rotation left-multiplies onto the measured eef pose.
-                    pose_pos[slot] = cur_pos[slot] + delta_pos
-                    pose_quat[slot] = quat_mul(delta_quat.unsqueeze(0), cur_quat[slot].unsqueeze(0)).squeeze(0)
-                    pose_slots.append(slot)
-                case other:
-                    raise ValueError(f'unknown command type {other!r}')
-        if pose_slots:
-            # ``pose_ik`` cannot solve from a faulted arm state or towards a pose that is not finite, so the slot holds.
-            finite = torch.isfinite(pose_pos).all(dim=1) & torch.isfinite(pose_quat).all(dim=1)
-            solvable = [slot for slot in pose_slots if finite[slot] and self._faults[slot] is None]
-            if solvable:
-                targets[solvable] = self._solve_ik(pose_pos, pose_quat, solvable)
-        # The rig's driver refuses a command that is not finite. Holding it here keeps the clone's physics finite.
-        # The row of a slot with a nonfinite fault stays not finite, because its measured joints are not finite.
-        refused = ~torch.isfinite(targets).all(dim=1)
-        targets[refused] = measured[refused]
-        return targets
-
-    def _solve_ik(self, target_pos: torch.Tensor, target_quat: torch.Tensor, slots: list[int]) -> torch.Tensor:
-        """The ``(len(slots), 7)`` joint targets of ``pose_ik`` towards each slot's eef-control-frame pose.
-
-        The solve tracks base_link in the panda_link0 frame. The commanded eef_frame orientation is un-offset first
-        (``q_base = q_eef ⊗ R_offset⁻¹``, the ``run_abs_ik_demo.py`` conversion; positions are shared — the offset
-        translation is zero). The flange-to-base_link transform comes from the measured joints and base_link pose.
-        """
-        robot = self._robot
-        link0_pos_w = robot.data.body_pos_w[:, self._link0_idx]
-        link0_quat_w = robot.data.body_quat_w[:, self._link0_idx]
-        target = self._link0_poses(
-            link0_pos_w,
-            link0_quat_w,
-            target_pos + self._env.scene.env_origins,
-            quat_mul(target_quat, quat_inv(self._eef_offset_rot)),
-        )
-        measured = self._link0_poses(
-            link0_pos_w,
-            link0_quat_w,
-            robot.data.body_pos_w[:, self._body_idx],
-            robot.data.body_quat_w[:, self._body_idx],
-        )
-        joint_pos = self._measured_q().double().cpu().numpy()
-        limits = robot.data.joint_pos_limits[:, self._joint_ids].double().cpu().numpy()
-        targets = []
-        for slot in slots:
-            flange_to_tool = np.linalg.inv(pose_ik.panda_flange(joint_pos[slot])) @ measured[slot]
-            lower, upper = limits[slot, :, 0], limits[slot, :, 1]
-            past = np.maximum(np.maximum(lower - joint_pos[slot], joint_pos[slot] - upper), 0.0)
-            if past.max() > pose_ik.MAX_JOINT_STEP:
-                # The solve clamps such a joint to its limit. Print it, so that a physics fault stays visible.
-                self._far_past_limit_solves[slot] += 1
-                if self._far_past_limit_solves[slot] == 1:
-                    print(
-                        f'{self._episode_task} episode {self._episode} slot {slot}: joints '
-                        f'{np.round(past, 3).tolist()} rad past their limits; the count of such solves follows at the '
-                        'episode end',
-                        file=sys.stderr,
-                    )
-            targets.append(pose_ik.joint_targets(target[slot], joint_pos[slot], flange_to_tool, lower, upper))
-        return torch.as_tensor(np.stack(targets), dtype=torch.float32, device=self._env.device)
-
-    @staticmethod
-    def _link0_poses(link0_pos_w: torch.Tensor, link0_quat_w: torch.Tensor, pos_w: Any, quat_w: Any) -> np.ndarray:
-        """World poses as ``(num_envs, 4, 4)`` poses in the panda_link0 frame."""
-        pos, quat = subtract_frame_transforms(link0_pos_w, link0_quat_w, pos_w, quat_w)
-        poses = np.tile(np.eye(4), (len(pos), 1, 1))
-        poses[:, :3, :3] = matrix_from_quat(quat).double().cpu().numpy()
-        poses[:, :3, 3] = pos.double().cpu().numpy()
-        return poses
-
-    def _eef_pose(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Every slot's measured eef control-frame pose: env-local position ``(num_envs, 3)``, world-frame
-        quat wxyz ``(num_envs, 4)``."""
-        frames = self._env.scene['frames'].data
-        pos = frames.target_pos_w[:, self._eef_frame_idx] - self._env.scene.env_origins
-        return pos, frames.target_quat_w[:, self._eef_frame_idx]
-
-    def _wire_pose(self, vec: Any) -> tuple[torch.Tensor, torch.Tensor]:
-        """One slot's flat ``[translation(3), rotation_matrix(9)]`` wire pose as ``(pos (3,), quat (4,))``."""
-        vec = torch.as_tensor(vec, dtype=torch.float32, device=self._env.device)
-        return vec[:3], quat_from_matrix(vec[3:].reshape(1, 3, 3)).squeeze(0)
-
-
-class YamEnv(RobolabEnv):
-    """The two-arm YAM robot of ``yam_spec`` in a RoboLab task, with the 14-value joint position action.
-
-    The robot root is at the env origin, so the server adds ``yam_spec.ROOT_IN_RIG_WORLD`` to every position.
-    """
-
-    _ENV_IN_WORLD = np.asarray(yam_spec.ROOT_IN_RIG_WORLD, dtype=np.float32)
-
-    def __init__(self, max_envs: int = 1):
-        super().__init__(max_envs)
-        import yam_robolab  # noqa: PLC0415 -- the YAM configs, which a DROID server does not use
-
-        # The robot USD is converted once per server, into a directory of its own.
-        robot_usd, stand_usd = yam_robolab.convert(Path(tempfile.mkdtemp(prefix='robolab-yam-')))
-        self._register_envs = functools.partial(yam_robolab.register_envs, robot_usd=robot_usd, stand_usd=stand_usd)
-
-    def _register(self, task: str, cameras: str) -> None:
-        keys.camera_set(keys.YAM, cameras)  # a set of another robot fails; the YAM renders its own cameras
-        # A library task registers by its file path, and keeps the YAM stand fixture.
-        self._register_envs([self._catalog.register_target(task)])
-
-    def _bind_robot(self) -> None:
-        names = self._robot.data.joint_names
-        self._joint_ids = [names.index(f'{side}_{joint}') for side in yam_spec.SIDES for joint in yam_spec.ARM_JOINTS]
-        self._grip = torch.zeros(self._num_envs, len(yam_spec.SIDES), dtype=torch.float32, device=self._env.device)
-        self._gripper = yam_spec.CONTACT_GRIPPERS
-
-    def _robot_meta(self) -> dict[str, Any]:
-        # The client holds the arm model, so the meta holds only where each arm stands.
-        return {
-            protocol.MOUNTS: {
-                protocol.arm_channel(protocol.ROBOT_STATE, side) + protocol.JOINTS_SUFFIX: [
-                    float(v) for v in np.add(yam_spec.mount_xyz(side), self._ENV_IN_WORLD)
-                ]
-                for side in yam_spec.SIDES
-            }
-        }
-
-    def _action(self, actions: dict[int, dict[str, Any]]) -> torch.Tensor:
-        # Every slot's measured joints per arm, (num_envs, arms, 6).
-        measured = self._measured_q().cpu().numpy().reshape(self._num_envs, len(yam_spec.SIDES), -1)
-        # A slot with no wire action holds its measured joints and its grips.
-        rows = np.concatenate([measured, self._grip.cpu().numpy()[:, :, None]], axis=2).reshape(self._num_envs, -1)
-        for slot, wire in actions.items():
-            act = yam_spec.action(wire, measured[slot], self._grip[slot].cpu().numpy())
-            rows[slot] = act.values
-            self._grip[slot] = torch.as_tensor(act.grips, device=self._env.device)
-        return torch.as_tensor(rows, dtype=torch.float32, device=self._env.device)
-
-    def _arm_observations(self, proprio: dict[str, Any]) -> list[dict[str, Any]]:
-        # The proprio group holds no joint velocities, so they come from the articulation.
-        joint_vel = self._robot.data.joint_vel[:, self._joint_ids].cpu().numpy()
-        joint_vel = joint_vel.reshape(self._num_envs, len(yam_spec.SIDES), -1)
-        observations: list[dict[str, Any]] = [{} for _ in range(self._num_envs)]
-        for arm, side in enumerate(yam_spec.SIDES):
-            terms = (
-                yam_spec.PROPRIO_JOINT_POS,
-                yam_spec.PROPRIO_GRIP,
-                yam_spec.PROPRIO_EE_POS,
-                yam_spec.PROPRIO_EE_QUAT,
-            )
-            joint_pos, grip, ee_pos, ee_quat = (proprio[yam_spec.proprio_term(side, t)].cpu().numpy() for t in terms)
-            ee_pos = ee_pos + self._ENV_IN_WORLD
-            for slot, observation in enumerate(observations):
-                observation.update({
-                    protocol.arm_channel(protocol.OBS_JOINT_POS, side): joint_pos[slot],
-                    protocol.arm_channel(protocol.OBS_JOINT_VEL, side): joint_vel[slot, arm],
-                    protocol.arm_channel(protocol.OBS_EEF_POS, side): ee_pos[slot],
-                    protocol.arm_channel(protocol.OBS_EEF_QUAT, side): ee_quat[slot],
-                    protocol.arm_channel(protocol.OBS_GRIP, side): float(grip[slot, 0]),
-                })
-        return observations
-
-
-def main() -> None:
-    if args.port is None:
-        parser.error('--port is required')
-    # Under --timing the parent forwards the telemetry dir + run id via the environment; the server then
-    # writes its own ``env.spans.jsonl`` sidecar. Inert otherwise.
-    with telemetry.bind_from_env():
-        env = {keys.DROID: DroidEnv, keys.YAM: YamEnv}[args.robot](args.max_envs)
-        EnvServer(env, args.host, args.port, join_deadline=args.join_deadline).serve_forever()
-    simulation_app.close()
-
-
-if __name__ == '__main__':
-    main()

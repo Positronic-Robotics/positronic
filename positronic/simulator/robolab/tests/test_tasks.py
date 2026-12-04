@@ -296,7 +296,7 @@ def test_a_yam_eval_drives_both_arms_and_reads_the_three_yam_cameras(listing):
 
 
 def test_an_eval_that_names_only_the_yam_renders_the_three_yam_cameras(listing):
-    ev = robolab_cfg.banana_in_bowl.override(robot=robolab_keys.YAM).instantiate()
+    ev = robolab_cfg.banana_in_bowl.override(robot=robolab_cfg.yam).instantiate()
 
     cameras = {keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE}
     assert cameras <= set(ev.embodiment.observations)
@@ -355,7 +355,7 @@ def test_the_yam_adapter_sends_each_arm_its_own_command_and_grip():
 
 
 def test_the_exterior_pair_set_binds_both_exteriors_and_the_wrist():
-    wire = robolab_cfg._droid_camera_dict(robolab_keys.camera_set(robolab_keys.DROID, robolab_keys.EXTERIOR_PAIR_WRIST))
+    wire = robolab_cfg.droid.instantiate().camera_dict(robolab_keys.EXTERIOR_PAIR_WRIST)
 
     assert wire == {
         keys.EXTERIOR_IMAGE: robolab_keys.EXTERIOR_CAMERA,

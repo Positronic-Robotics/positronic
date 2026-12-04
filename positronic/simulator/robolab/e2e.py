@@ -30,7 +30,7 @@ from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.client import EnvConnection
 from positronic.simulator.robolab import keys as robolab_keys
 from positronic.simulator.robolab.adapter import RobolabDroidAdapter
-from positronic.simulator.robolab.launcher import serve_robolab
+from positronic.simulator.robolab.launcher import ROBOT_DIR, serve_robolab
 
 # Keep re-sending the last action after the log ends, matching RoboLab's own replay tail: the final placement
 # can settle (and the success term fire) a few control steps after the last recorded command.
@@ -120,7 +120,7 @@ def run_replay(fixture_path: str, *, task: str) -> float:
     episodes = _load_fixture(fixture_path)
     successes = 0
     seen: set[str] = set()
-    with serve_robolab() as (host, port):
+    with serve_robolab('droid_env:DroidEnv', ROBOT_DIR) as (host, port):
         conn = EnvConnection(host, port)
         try:
             instruction = _check_task_list(conn, task)
