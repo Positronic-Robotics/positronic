@@ -42,7 +42,7 @@ A negative `fingertip_clearance_m` brings the fingertips nearer.
 The obstacles apply to each command to the chain: Cartesian and joint targets, policies and teleop, the park, the
 start move and blocking moves. A streamed target inside an obstacle stops the arm at the obstacle. A blocking move
 takes only a target clear of the obstacles: a joint target in an obstacle, or a Cartesian target whose every IK answer
-is in an obstacle, is refused at once with a `ValueError` that names the obstacle. Under an acceleration cap, the step
+is in an obstacle, is refused at once with a `ValueError`. Under an acceleration cap, the step
 that an obstacle holds back keeps the cap, unless only a sharper stop keeps the arm clear.
 
 ## Add or change a wall
