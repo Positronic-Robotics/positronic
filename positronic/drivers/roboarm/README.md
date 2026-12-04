@@ -73,8 +73,8 @@ An arm whose controller runs settings of its own emits the values that the contr
 that emitter in `arm_meta_sources`, keyed by the arm's joint signal, and the harness records each key as
 `{key: {joint signal: value}}`.
 
-For a remote benchmark env that measures somewhere else, give `WireCommandAdapter` an
-`env_control_frame` — the transform from `gripper` to what the env uses — and it converts both paths
+For a remote benchmark env that measures somewhere else, give `WireCommandAdapter` a control frame
+for each arm — the transform from `gripper` to what the env uses for that arm — and it converts both paths
 (`RobolabDroidAdapter`).
 
 An arm mounted away from the world origin reports poses in its own base frame, and the model carries no base
