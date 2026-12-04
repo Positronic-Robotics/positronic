@@ -78,7 +78,7 @@ COMMANDS = {
     'joints_ik': serve.override(model=lerobot_model, pipeline=joints_ik),
     'joints_ik_sim': serve.override(model=lerobot_model, pipeline=joints_ik_sim),
     'phail': serve.override(
-        model=lerobot_model.override(checkpoints_dir='s3://checkpoints/phail_unified/smolvla/170316_ee/'),
+        model=lerobot_model.override(checkpoints_dir='s3://store@checkpoints/phail_unified/smolvla/170316_ee/'),
         pipeline=ee.override(codec=lerobot_codecs.phail_v1, ee_frame=franka_hand_frame),
     ),
 }

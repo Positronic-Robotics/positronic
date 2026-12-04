@@ -213,7 +213,9 @@ This metadata tells the client:
   preserving the step's wake-up time. A codec inside the scheduler runs with submitted inference
   and decodes whole chunks. Codec specs also support `"par"` composition.
   Processor and codec names and versions resolve only through `COMPONENTS` in
-  `positronic.policy.spec`; an unsupported declaration fails before the policy emits commands.
+  `positronic.policy.spec`, or through a Processor or Codec class that an installed package declares
+  under its `WIRE_NAME` in the `positronic.policy.components` entry-point group. The client imports such a
+  class only when a stack names it. An unsupported declaration fails before the policy emits commands.
 - `compress_images` — whether the client JPEG-encodes frames before
   sending. It is true unless the deployment sets it false.
   The client sets the quality with `RemotePolicy(jpeg_quality=...)`, 90 by default, and

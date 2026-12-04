@@ -299,7 +299,7 @@ COMMANDS = {
     # Trained on phail recordings, whose poses are the real Franka's ``F_T_EE``.
     'phail': serve.override(
         model=openpi_model.override(
-            checkpoints_dir='s3://checkpoints/phail_unified/openpi/pi05_positronic_lowmem/270226-ee/'
+            checkpoints_dir='s3://store@checkpoints/phail_unified/openpi/pi05_positronic_lowmem/270226-ee/'
         ),
         pipeline=ee.override(codec=codecs.phail_v1, ee_frame=franka_hand_frame),
     ),
@@ -307,7 +307,7 @@ COMMANDS = {
     # Its poses are the sim panda's ``EE_LINK``.
     'sim_stack': serve.override(
         model=openpi_model.override(
-            checkpoints_dir='s3://checkpoints/sim_stack/openpi/ee/pi05_positronic_lowmem/230226/'
+            checkpoints_dir='s3://store@checkpoints/sim_stack/openpi/ee/pi05_positronic_lowmem/230226/'
         ),
         pipeline=ee_flip_grip.override(ee_frame=panda_hand_frame),
     ),

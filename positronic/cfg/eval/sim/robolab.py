@@ -43,11 +43,7 @@ def _droid_embodiment(proxy: RemoteEnvControlSystem, camera_dict: dict[str, str]
 def _yam_embodiment(proxy: RemoteEnvControlSystem, camera_dict: dict[str, str]) -> Embodiment:
     # The env server holds no positronic, so the client carries the arm model, as the rig records it.
     return remote_embodiment(
-        proxy,
-        camera_dict,
-        descriptor='remote.robolab.yam_bimanual',
-        arms=keys.BIMANUAL_ARMS,
-        static_meta=bundled_yam_model(),
+        proxy, camera_dict, descriptor='remote.robolab.yam_bimanual', static_meta=bundled_yam_model()
     )
 
 
