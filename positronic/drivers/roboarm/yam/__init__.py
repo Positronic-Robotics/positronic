@@ -1,9 +1,10 @@
 """The i2rt YAM arm: the driver in `driver`, its FK/IK in `kinematics`, its settle tuning in `settle`, how its gripper
-closes on an object in `grasp`, the torque it asks i2rt to add in `compensation`."""
+closes on an object in `grasp`, the torque it asks i2rt to add in `compensation`, the log of its CAN chain in
+`chain_log`."""
 
 import importlib
 
-_SUBMODULES = ('driver', 'kinematics', 'settle', 'grasp', 'compensation')
+_SUBMODULES = ('driver', 'kinematics', 'settle', 'grasp', 'compensation', 'chain_log')
 
 
 def __getattr__(name: str):

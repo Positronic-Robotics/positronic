@@ -20,21 +20,33 @@ class Side:
 
 
 @dataclass(frozen=True)
-class Guard:
-    """The workspace guard of one arm: the box sides, the allowances, and the self-collision clip.
+class WorkspaceBox:
+    """The workspace box of one arm: its sides by name, the allowances, and the arm base pose in the rig frame.
 
     A finger pad may go below a ``surface`` desk side by ``finger_bend_travel``, m. Every other part keeps ``margin``,
-    m, inside every side. ``base_pose`` is the arm base in the rig frame. With ``clip_self_collision``, the guard stops
-    each joint move before two arm links, or the gripper and an arm link, come too close. A guard with no side sets no
-    box. A key of ``sides`` that is not a ``BoxSide`` raises ValueError.
+    m, inside every side. ``base_pose`` is the arm base in the rig frame. A box with no side, or with a key of
+    ``sides`` that is not a ``BoxSide``, raises ValueError.
     """
 
     sides: Mapping[BoxSide, Side]
     finger_bend_travel: float = 0.0
     margin: float = 0.005
     base_pose: geom.Transform3D = field(default_factory=geom.Transform3D)
-    clip_self_collision: bool = True
 
     def __post_init__(self):
+        if not self.sides:
+            raise ValueError('a workspace box with no side bounds nothing; use None for no box')
         # A config file names a side by its string
         object.__setattr__(self, 'sides', {BoxSide(name): side for name, side in self.sides.items()})
+
+
+@dataclass(frozen=True)
+class Guard:
+    """The workspace guard of one arm: the box that the arm holds at the start, and the self-collision clip.
+
+    ``box`` None starts the arm with no box. With ``clip_self_collision``, the guard stops each joint move before two
+    arm links, or the gripper and an arm link, come too close.
+    """
+
+    box: WorkspaceBox | None = None
+    clip_self_collision: bool = True

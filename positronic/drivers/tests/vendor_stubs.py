@@ -21,6 +21,7 @@ PYMODBUS = 'pymodbus'
 PYZED = 'pyzed'
 LINUXPY = 'linuxpy'
 DEARPYGUI = 'dearpygui'
+TROSSEN = 'trossen_arm'
 
 
 def _module(name: str, **names) -> types.ModuleType:
@@ -127,7 +128,15 @@ def _i2rt() -> list[types.ModuleType]:
     get_robot = _module(f'{I2RT}.robots.get_robot', get_yam_robot=get_yam_robot)
     utils = _module(f'{I2RT}.robots.utils', GripperType=Enum('GripperType', ['LINEAR_4310']))
     robots = _module(f'{I2RT}.robots', get_robot=get_robot, utils=utils)
-    dm_driver = _module(f'{I2RT}.motor_drivers.dm_driver', DMSingleMotorCanInterface=motor_interface)
+
+    class DMChainCanInterface:
+        """i2rt's CAN motor chain. The driver hooks its class at each open; a test replaces the chain itself."""
+
+    dm_driver = _module(
+        f'{I2RT}.motor_drivers.dm_driver',
+        DMSingleMotorCanInterface=motor_interface,
+        DMChainCanInterface=DMChainCanInterface,
+    )
     motor_drivers = _module(f'{I2RT}.motor_drivers', dm_driver=dm_driver)
     package = _module(I2RT, robots=robots, motor_drivers=motor_drivers)
     return [package, robots, get_robot, utils, motor_drivers, dm_driver]
@@ -171,6 +180,28 @@ def _dearpygui() -> list[types.ModuleType]:
     return [_module(DEARPYGUI, dearpygui=dpg), dpg]
 
 
+def _trossen() -> list[types.ModuleType]:
+    """The names ``trossen_arm`` gives the Trossen driver, which reaches them as ``trossen_arm.*``."""
+
+    class Mode(Enum):
+        idle = 'idle'
+        position = 'position'
+
+    class Model(Enum):
+        wxai_v0 = 'wxai_v0'
+
+    return [
+        _module(
+            TROSSEN,
+            Mode=Mode,
+            Model=Model,
+            StandardEndEffector=types.SimpleNamespace(wxai_v0_follower=object()),
+            TrossenArmDriver=object,
+            RuntimeError=type('RuntimeError', (RuntimeError,), {}),
+        )
+    ]
+
+
 _STUBS: dict[str, Callable[[], list[types.ModuleType]]] = {
     FRANKA: _franka,
     I2RT: _i2rt,
@@ -179,6 +210,7 @@ _STUBS: dict[str, Callable[[], list[types.ModuleType]]] = {
     PYZED: _pyzed,
     LINUXPY: _linuxpy,
     DEARPYGUI: _dearpygui,
+    TROSSEN: _trossen,
 }
 # Each driver reaches into these only inside the functions that use them, so an empty module carries the import
 _EMPTY = ('scservo_sdk', 'placo', 'pyaudio', 'depthai')
