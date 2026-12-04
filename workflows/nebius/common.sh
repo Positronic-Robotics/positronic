@@ -60,8 +60,8 @@ S3_ENV_FLAGS=(
   --env-secret AWS_SECRET_ACCESS_KEY=positronic-serverless-aws-secret-access-key
   --env AWS_ENDPOINT_URL=https://storage.eu-north1.nebius.cloud:443
   --env AWS_DEFAULT_REGION=eu-north1
-  # The checkpoint store, which pos3 reaches as `s3://store@...`. Importing `positronic.utils` writes the pos3
-  # profile from these three variables.
+  # The checkpoint store, which pos3 reaches as `s3://store@...`. `write_store_profile` in
+  # `positronic_model_server.store_profile` writes the pos3 profile from these three variables.
   --env-secret POSITRONIC_STORE_ACCESS_KEY_ID=positronic-serverless-store-access-key-id
   --env-secret POSITRONIC_STORE_SECRET_ACCESS_KEY=positronic-serverless-store-secret-access-key
   --env "POSITRONIC_STORE_ENDPOINT=${STORE_ENDPOINT}"
