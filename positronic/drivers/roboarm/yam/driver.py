@@ -557,10 +557,6 @@ class _Arm(DriverRun[command.CommandType]):
             raise ValueError(f'joint target {target} is not a finite position of the {len(YAM_JOINT_NAMES)} joints')
         return target
 
-    def streamed_target(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
-        """The joint target of a streamed command, guarded; reject one that is not a finite joint position."""
-        return self._guarded(q, self.finite_target(cmd, q))
-
     def _guarded(self, q: np.ndarray, target: np.ndarray) -> np.ndarray:
         """``target`` inside the joint range, cut where the guard stops the straight move to it from the joints sent
         last, or from ``q`` before the first command."""
@@ -569,6 +565,10 @@ class _Arm(DriverRun[command.CommandType]):
             return target
         start = q if self._setpoint is None else self._setpoint.q
         return self._guard.clip(start, target)
+
+    def streamed_target(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
+        """The joint target of a streamed command, guarded; reject one that is not a finite joint position."""
+        return self._guarded(q, self.finite_target(cmd, q))
 
     def _arrived(self, obs: dict[str, np.ndarray], target: np.ndarray, grip: float, tuning: SettleTuning) -> bool:
         if not np.all(np.abs(obs[_JOINT_POS] - target) < tuning.tolerance_rad):
