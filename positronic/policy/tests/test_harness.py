@@ -52,7 +52,7 @@ from positronic.policy import executor as executor_module
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
 from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError, SelectObservationFields
-from positronic.policy.dagger import Dagger
+from positronic.policy.dagger import MANAGER, Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
 from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
@@ -3079,6 +3079,25 @@ def test_a_policy_whose_needs_the_run_gives_gets_each_observation():
     policy = NeedyPolicy(Needs(observations=(keys.JOINTS, keys.DESCRIPTOR)), JointPosition(positions=np.zeros(7)))
     assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
     assert len(policy.observations) == 1
+
+
+def test_a_dagger_in_a_run_gives_its_base_the_manager_and_fails_on_an_observation_that_the_base_lacks():
+    class Idle(Policy):
+        def run(self, runtime):
+            yield
+            while True:
+                yield Step({}, runtime.time_ns + 100_000_000)
+
+    met = NeedyPolicy(Needs(observations=(keys.JOINTS,), helpers=(MANAGER,)), JointPosition(positions=np.zeros(7)))
+    assert run_robot_rollout(Dagger(met, Idle())).result()[eval_keys.TERMINATED] is True
+    assert len(met.observations) == 1
+
+    lacking = NeedyPolicy(Needs(observations=(keys.WRIST_IMAGE,), helpers=(MANAGER,)))
+    commands = []
+    with pytest.raises(UnmetNeeds, match='\n  base: observation image.wrist: the run gives no image.wrist\n'):
+        run_robot_rollout(Dagger(lacking, Idle()), commands=commands).result()
+    assert lacking.observations == []
+    assert commands == []
 
 
 class ArmPolicy(FramedPolicy):
