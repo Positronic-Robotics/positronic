@@ -514,6 +514,12 @@ class TestCoreSignalTime:
         with pytest.raises(ValueError, match='A step of 0'):
             covering_grid(Time(a=0, b=0), Time(a=10, b=100), Time(a=10, b=0))
 
+    def test_a_covering_grid_refuses_a_finish_or_a_step_on_other_timelines(self):
+        with pytest.raises(ValueError, match='same timeline names'):
+            covering_grid(Time(a=0), Time(a=10, b=100), Time(a=10))
+        with pytest.raises(ValueError, match='same timeline names'):
+            covering_grid(Time(a=0), Time(a=10), Time(a=10, b=10))
+
     def test_a_covering_grid_ends_at_the_finish_when_the_finish_is_on_the_grid(self, sig_simple):
         grid = covering_grid(
             Time(**{RECORDED_TIME: 1000}), Time(**{RECORDED_TIME: 5000}), Time(**{RECORDED_TIME: 1000})

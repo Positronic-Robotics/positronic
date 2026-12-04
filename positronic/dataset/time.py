@@ -168,6 +168,8 @@ class TimeGrid(Sequence[Time]):
 
 def covering_grid(start: Time, finish: Time, step: Time) -> TimeGrid:
     """The grid from ``start`` at ``step`` through its first time that is at or after ``finish`` on each timeline."""
+    start._validate_timelines(finish)
+    start._validate_timelines(step)
     if any(not delta and finish[name] > start[name] for name, delta in step.items()):
         raise ValueError(f'A step of 0 on a timeline does not reach {finish} from {start}')
     count = max([0, *(-((start[name] - finish[name]) // delta) for name, delta in step.items() if delta)])
