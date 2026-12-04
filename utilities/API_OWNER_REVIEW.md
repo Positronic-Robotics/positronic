@@ -29,12 +29,17 @@ A path that matches `exempt_paths` never needs an approval: tests, `tests/` dire
 The check passes when it finds nothing. When it finds something, it passes when the author is an API owner, or
 when an API owner approved the head commit or an earlier commit with the same diff. The diff of a commit is its
 change from its merge base with `main`. The check compares two diffs with `git patch-id --verbatim`, which ignores
-the line numbers and keeps the whitespace. So an approval stays valid after a rebase that changes no line of the
-diff and no line of context around it. Each API owner's latest approval, request for changes or dismissal is
-their verdict. Otherwise the check fails and posts one comment that lists the findings. Later runs update that
-comment.
+the line numbers and keeps the whitespace. An approval of a commit that the check cannot read holds for no commit.
+Each API owner's latest approval, request for changes or dismissal is their verdict. Otherwise the check fails and
+posts one comment that lists the findings. Later runs update that comment.
 
-A review runs the check again. On a pull request from a fork, run the check again from the Checks tab.
+GitHub keeps an approval at a push that keeps the diff, such as a rebase onto a newer `main` or a merge of `main`,
+and names the new head as the approved commit. At a push that changes the diff, GitHub dismisses the approval, and
+the API owner must approve again.
+
+The check posts its verdict as the commit status `API owner review` on the head commit. A review runs the check
+again, also on a pull request from a fork. To run the check again by hand, run the job `Start the API owner review`
+again from the Checks tab.
 
 ## Before you change a guarded API
 

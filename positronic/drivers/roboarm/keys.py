@@ -1,6 +1,8 @@
 """The keys of the robot model an episode carries, of the frame each of its pose signals is stated in, and of the
 settings each arm runs with."""
 
+# The robot type an episode records as a static: ``i2rt_yam``, ``droid``.
+ROBOT = 'robot'
 # The robot model, carried in episode statics for the transforms that solve against it (``IKJointsAction``).
 URDF = 'urdf'
 JOINT_NAMES = 'joint_names'
@@ -12,7 +14,7 @@ GRIPPER_SIGNAL = 'signal'
 GRIPPER_JOINTS = 'joints'
 GRIPPER_TRAVEL = 'travel'
 
-# The workspace box that an arm's guard holds when its driver connects. A run with no box records no such key.
+# The workspace box that an arm's guard holds when its driver connects. It is an arm meta key and an observation key.
 WORKSPACE_BOUNDS = 'workspace_bounds'
 # The 16 hex digits that the guard reports for the box, its pose of the arm base in the rig frame (4x4), and its sides.
 BOUNDS_HASH = 'hash'

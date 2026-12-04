@@ -6,12 +6,14 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 from utilities import check_api_owner_review as gate
 from utilities.check_api_owner_review import ReviewState
 
 HEAD_SHA = 'b' * 40
 OLD_SHA = 'a' * 40
+WORKFLOWS = gate.REPO_ROOT / '.github' / 'workflows'
 
 BASE_SOURCES = {
     'pkg/__init__.py': b'',
@@ -324,6 +326,20 @@ def test_each_class_in_the_config_exists_in_this_repository():
     assert [key for key in named if index.find(key) is None] == []
 
 
+def test_each_workflow_of_the_check_is_a_guarded_path():
+    config = gate.Config.load(gate.CONFIG_PATH)
+    workflows = [path.relative_to(gate.REPO_ROOT).as_posix() for path in WORKFLOWS.glob('api-owner-review*.yaml')]
+    assert workflows
+    assert [path for path in workflows if not config.is_guarded(path)] == []
+
+
+def test_only_the_end_of_the_trigger_workflow_starts_the_check():
+    trigger = yaml.safe_load((WORKFLOWS / 'api-owner-review-trigger.yaml').read_text())
+    check = yaml.safe_load((WORKFLOWS / 'api-owner-review.yaml').read_text())
+    # PyYAML reads the key `on` as `True`.
+    assert check[True] == {'workflow_run': {'workflows': [trigger['name']], 'types': ['completed']}}
+
+
 def review(login, state, commit_id=HEAD_SHA):
     return gate.Review(login=login, state=state, commit_id=commit_id)
 
@@ -348,6 +364,14 @@ def test_an_owner_approval_of_an_earlier_commit_with_the_same_diff_counts():
     assert gate.owner_approval(reviews, OWNERS, 'someone', HEAD_SHA, SAME_DIFFS) == (
         f'Owner approved {OLD_SHA[:7]}, which has the same diff as {HEAD_SHA[:7]}.'
     )
+
+
+@pytest.mark.parametrize(
+    'commit_id, diff_id', [(None, SAME_DIFFS), (OLD_SHA, {HEAD_SHA: 'one diff', OLD_SHA: None}.__getitem__)]
+)
+def test_an_owner_approval_of_a_commit_with_no_diff_holds_for_no_head(commit_id, diff_id):
+    reviews = [review('Owner', ReviewState.APPROVED, commit_id)]
+    assert gate.owner_approval(reviews, OWNERS, 'someone', HEAD_SHA, diff_id) is None
 
 
 def test_an_approval_from_a_login_outside_the_owners_does_not_count():
@@ -436,6 +460,14 @@ def test_main_reads_both_revisions_from_git_and_writes_the_comment(repo, run_che
     status, text = run_check(head, approved=head)
     assert status == 0
     assert f'vertix approved {head[:7]}.' in text
+
+
+@pytest.mark.parametrize('approved', [None, 'c' * 40])
+def test_an_approval_of_a_commit_that_the_repository_lacks_holds_for_no_head(repo, run_check, approved):
+    head = git(repo, 'rev-parse', 'topic').strip()
+    status, text = run_check(head, approved=approved)
+    assert status == 1
+    assert f'Waiting for an API owner to approve {head[:7]}' in text
 
 
 def rebase_topic(repo: Path, edit=None) -> tuple[str, str]:

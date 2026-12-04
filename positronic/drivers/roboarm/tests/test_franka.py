@@ -2,7 +2,7 @@ import dataclasses
 import logging
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
@@ -14,11 +14,11 @@ import pimm
 from pimm.tests.testing import MockClock, wire_call
 from positronic import geom, telemetry
 from positronic.drivers.faults import DeviceFault, FaultKind
-from positronic.drivers.roboarm import RobotStatus, command, franka
+from positronic.drivers.roboarm import BoxSide, GuardReport, RobotStatus, command, franka
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import DROID_EE_FRAME
 from positronic.drivers.roboarm.tests.fakes import StopFlag
-from positronic.drivers.utils import MoveAbandoned, RecoveryOutcome, RecoveryStep
+from positronic.drivers.utils import MoveAbandoned, MoveStatus, RecoveryOutcome, RecoveryStep
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
@@ -107,6 +107,10 @@ class _ArmState:
     ee_wrench: np.ndarray
     error: int
     error_message: str
+    bounds_enabled: bool = False
+    bindings: dict[str, int] = field(default_factory=dict)
+    deepest: dict[str, float] = field(default_factory=dict)
+    committed_target: np.ndarray | None = None
 
 
 class _SideKind(Enum):
@@ -164,6 +168,10 @@ class FakeArm:
         # The flange pose every state reports, and the flange pose each IK call was asked for.
         self.flange_pose = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
         self.workspace_bounds: _Bounds | None = None
+        # What the guard reports in each state while the arm holds a box.
+        self.bindings: dict[str, int] = {}
+        self.deepest: dict[str, float] = {}
+        self.committed_target: np.ndarray | None = None
         self.ik_targets: list[np.ndarray] = []
 
     def _record(self, call: Call) -> None:
@@ -177,7 +185,16 @@ class FakeArm:
     def state(self) -> _ArmState:
         self._record(Call.STATE)
         return _ArmState(
-            self.q.copy(), np.zeros(7), self.flange_pose.copy(), np.zeros(6), self.error, self.error_message
+            self.q.copy(),
+            np.zeros(7),
+            self.flange_pose.copy(),
+            np.zeros(6),
+            self.error,
+            self.error_message,
+            self.workspace_bounds is not None,
+            dict(self.bindings),
+            dict(self.deepest),
+            self.committed_target,
         )
 
     def goal(self) -> _Goal:
@@ -403,9 +420,9 @@ def _drive_park(driver: franka.Robot, arm: FakeArm) -> MockClock:
     return clock
 
 
-def _mover(world: pimm.World, driver: franka.Robot) -> pimm.calls.Caller[command.CommandType, None]:
+def _mover(world: pimm.World, driver: franka.Robot) -> pimm.calls.Caller[command.CommandType, MoveStatus]:
     """A caller on ``driver.sync_move``, for a test that pumps its generator rather than running a World."""
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](driver)
     wire_call(world, caller, driver.sync_move)
     return caller
 
@@ -862,9 +879,31 @@ def test_a_sync_move_answers_once_the_arm_is_there(world):
             break
         next(loop)
 
-    answer.result()
+    assert answer.result() is MoveStatus.ARRIVED
     np.testing.assert_allclose(arm.targets[-1], JOGGED)
     np.testing.assert_allclose(arm.q, JOGGED)
+
+
+def test_a_sync_move_that_the_guard_shortened_answers_bounded(world):
+    """The guard holds the arm short of the asked target, so the asker hears BOUNDED and not ARRIVED."""
+    arm = FakeArm(PARK)
+    driver = _driver(arm, manage_desk=False)
+    stop = StopFlag()
+    clock = MockClock()
+    loop = driver.run(stop, clock)
+
+    for _ in range(2):  # through the opening move
+        next(loop)
+    arm.goal_status = franka.pf.GoalStatus.BOUNDED
+    answer = _mover(world, driver)(command.JointPosition(JOGGED))
+    for _ in range(20):
+        if answer.done():
+            break
+        next(loop)
+
+    assert answer.result() is MoveStatus.BOUNDED
+    # A settled goal is not a miss: the arm is not held where it stands
+    np.testing.assert_allclose(arm.targets[-1], JOGGED)
 
 
 def test_a_move_the_world_stops_under_is_handed_back_to_its_asker(world):
@@ -1065,6 +1104,24 @@ def test_a_move_that_lands_as_its_deadline_expires_is_an_arrival():
         next(travel)
     assert done.value.value is franka.MoveStatus.ARRIVED
     # Only the goal itself was commanded: an arrival is not answered with a hold at where the arm stands
+    assert arm.calls.count(Call.SET_TARGET_JOINTS) == 1
+
+
+def test_a_move_that_the_guard_shortened_as_its_deadline_expires_is_bounded():
+    """The deadline hides the last poll, so the late read of the goal reports how it settled."""
+    arm = FakeArm(PARK, polls_to_reach=10**9)  # it never lands on a poll of its own
+    driver = _driver(arm, manage_desk=False)
+    clock = MockClock()
+    driver.state._bind(RecordingEmitter(), clock=clock)
+    travel = _arm(driver, clock).move_to(JOGGED, None)
+
+    next(travel)  # the first poll: the goal is in flight
+    clock.advance(60.0)  # the deadline expires
+    arm.goal_status = franka.pf.GoalStatus.BOUNDED  # and the guard settles the goal in the same moment
+
+    with pytest.raises(StopIteration) as done:
+        next(travel)
+    assert done.value.value is MoveStatus.BOUNDED
     assert arm.calls.count(Call.SET_TARGET_JOINTS) == 1
 
 
@@ -1870,6 +1927,72 @@ def _shipped(desk: FakeDesk, stop: str) -> list[Any]:
     for _ in range(3):
         arm.publish(arm.robot.state())
     return [data for _, data in states.emitted]
+
+
+def _last_state(arm: FakeArm) -> franka.FrankaState:
+    driver = _driver(arm, manage_desk=False)
+    states = RecordingEmitter()
+    driver.state._bind(states, clock=MockClock())
+    loop = driver.run(StopFlag(), MockClock())
+    for _ in range(2):
+        next(loop)
+    return states.emitted[-1][1]
+
+
+def test_the_arm_state_carries_the_report_of_the_guard_while_the_arm_holds_a_box():
+    arm = FakeArm(PARK)
+    arm.workspace_bounds = DESK_AND_BACK
+    arm.bindings = {'desk': 3, 'back': 1, 'self': 2}
+    arm.deepest = {'desk': 0.004}
+    arm.committed_target = JOGGED
+
+    report = _last_state(arm).guard
+
+    assert report is not None
+    assert report.bindings == {BoxSide.DESK: 3, BoxSide.FRONT: 0, BoxSide.LEFT: 0, BoxSide.RIGHT: 0, BoxSide.BACK: 1}
+    assert report.self_bindings == 2
+    assert report.deepest == pytest.approx({side: 0.004 if side is BoxSide.DESK else 0.0 for side in BoxSide})
+    assert report.committed_target is not None
+    np.testing.assert_allclose(report.committed_target, JOGGED, atol=1e-6)
+
+
+def test_the_arm_state_carries_binding_counts_past_the_integers_that_float32_holds():
+    arm = FakeArm(PARK)
+    arm.workspace_bounds = DESK_AND_BACK
+    arm.bindings = {'desk': 2**24 + 1, 'self': 2**40 + 3}
+
+    report = _last_state(arm).guard
+
+    assert report is not None
+    assert report.bindings[BoxSide.DESK] == 2**24 + 1
+    assert report.self_bindings == 2**40 + 3
+
+
+def test_the_arm_state_holds_no_committed_target_before_the_first_move_under_a_box():
+    arm = FakeArm(PARK)
+    arm.workspace_bounds = DESK_AND_BACK
+
+    report = _last_state(arm).guard
+
+    assert report == GuardReport(
+        bindings=dict.fromkeys(BoxSide, 0), self_bindings=0, deepest=dict.fromkeys(BoxSide, 0.0), committed_target=None
+    )
+
+
+def test_the_arm_state_of_an_arm_with_no_box_carries_no_report_of_the_guard():
+    arm = FakeArm(PARK)
+    arm.bindings = {'self': 2}  # the self-collision clip counts with no box too
+    arm.committed_target = JOGGED
+
+    assert _last_state(arm).guard is None
+
+
+def test_a_guard_report_of_a_side_that_is_no_box_side_is_refused():
+    state = FakeArm(PARK).state()
+    state.bounds_enabled, state.bindings = True, {'ceiling': 1}
+
+    with pytest.raises(ValueError, match='ceiling'):
+        franka.FrankaState().encode(state, RobotStatus.AVAILABLE)
 
 
 def test_the_arm_state_carries_the_release_instruction_once_while_the_emergency_stop_is_pressed(desk):
@@ -2889,6 +3012,7 @@ class _Run:
     states: RecordingEmitter
     steps: RecordingEmitter
     meta: RecordingEmitter
+    arm_meta: RecordingEmitter
     recover: pimm.calls.Caller[None, RecoveryOutcome]
     ready: pimm.calls.Caller[None, None]
 
@@ -2907,12 +3031,15 @@ class _Run:
 def _start_run(world: pimm.World, driver: franka.Robot, ticks: int = 2) -> _Run:
     """Run ``driver`` for ``ticks`` steps of its generator, with every port it streams on recorded."""
     clock = MockClock()
-    states, steps, meta = RecordingEmitter(), RecordingEmitter(), RecordingEmitter()
+    states, steps, meta, arm_meta = RecordingEmitter(), RecordingEmitter(), RecordingEmitter(), RecordingEmitter()
     driver.state._bind(states, clock=clock)
     driver.recovery_step._bind(steps, clock=clock)
     driver.robot_meta._bind(meta, clock=clock)
+    driver.arm_meta._bind(arm_meta, clock=clock)
     stop = StopFlag()
-    run = _Run(driver.run(stop, clock), stop, states, steps, meta, _recoverer(world, driver), _readier(world, driver))
+    run = _Run(
+        driver.run(stop, clock), stop, states, steps, meta, arm_meta, _recoverer(world, driver), _readier(world, driver)
+    )
     for _ in range(ticks):
         run.tick()
     return run
@@ -3005,6 +3132,14 @@ def test_a_clean_start_connects_once_parks_and_streams_the_arm_state(desk, world
     assert desk.calls == [Call.PREPARE]
     assert run.step_names == [RecoveryStep.IDLE]
     assert len(run.meta.emitted) == 1, 'a clean start sends the robot model once'
+
+
+def test_the_robot_model_a_run_sends_names_no_robot(desk, world):
+    """The embodiment that pairs the arm with a gripper names the robot, so a plain Franka run names none."""
+    run = _start_run(world, _driver(FakeArm(JOGGED)), ticks=3)
+
+    [meta] = [data for _, data in run.meta.emitted]
+    assert roboarm_keys.ROBOT not in meta
 
 
 def test_the_run_streams_the_release_instruction_over_the_missing_connection_while_the_stop_is_pressed(
@@ -3301,12 +3436,14 @@ DESK_AND_BACK = _Bounds(
 )
 
 
-def test_the_model_a_run_sends_carries_the_box_the_arm_holds(desk, world):
+def test_a_run_sends_the_box_the_arm_holds_on_the_arm_meta_and_not_in_the_model(desk, world):
     arm = FakeArm(PARK)
     arm.workspace_bounds = DESK_AND_BACK
     run = _start_run(world, _driver(arm))
 
-    [meta] = [data for _, data in run.meta.emitted]
+    [model] = [data for _, data in run.meta.emitted]
+    assert roboarm_keys.WORKSPACE_BOUNDS not in model
+    [meta] = [data for _, data in run.arm_meta.emitted]
     assert meta[roboarm_keys.WORKSPACE_BOUNDS] == {
         roboarm_keys.BOUNDS_HASH: '0123456789abcdef',
         roboarm_keys.BOUNDS_BASE_POSE: DESK_AND_BACK.base_pose.tolist(),
@@ -3329,14 +3466,14 @@ def test_the_model_a_run_sends_carries_the_box_the_arm_holds(desk, world):
             },
         ],
     }
-    assert meta[roboarm_keys.JOINT_NAMES] == [f'joint{i}' for i in range(1, 8)]
 
 
-def test_the_model_of_an_arm_with_no_box_carries_no_workspace_bounds(desk, world):
+def test_a_run_of_an_arm_with_no_box_sends_an_empty_arm_meta_and_the_model_with_no_box(desk, world):
     run = _start_run(world, _driver(FakeArm(PARK)))
 
-    [meta] = [data for _, data in run.meta.emitted]
-    assert roboarm_keys.WORKSPACE_BOUNDS not in meta
+    [model] = [data for _, data in run.meta.emitted]
+    assert roboarm_keys.WORKSPACE_BOUNDS not in model
+    assert [data for _, data in run.arm_meta.emitted] == [{}]
 
 
 def test_a_recover_call_after_another_login_releases_control_connects_with_no_reboot(desk, world, monkeypatch):
