@@ -33,10 +33,23 @@ converter with their own codec namespace.
 ## S3 Convention
 
 ```
-s3://interim/{dataset}/{vendor}/{codec}/                    — converted LeRobot datasets
-s3://checkpoints/{dataset}/{vendor}/{codec_or_experiment}/  — training output
-s3://inference/{dataset}/{date_or_exp}/{vendor}/            — inference eval results
+s3://interim/{dataset}/{vendor}/{codec}/                          — converted LeRobot datasets
+s3://store@checkpoints/{dataset}/{vendor}/{codec_or_experiment}/  — training output
+s3://inference/{dataset}/{date_or_exp}/{vendor}/                  — inference eval results
 ```
+
+The bucket `checkpoints` is in Positronic's checkpoint store, which pos3 reaches through the profile `store`
+(`s3://store@checkpoints/...`). On a machine, define the profile in `~/.config/pos3/profiles.toml`:
+
+```toml
+[profiles.store]
+endpoint = "<store endpoint>"
+credentials_file = "store.creds"  # [store] aws_access_key_id, aws_secret_access_key; mode 0600
+```
+
+A serverless job gets the profile from the variables `POSITRONIC_STORE_ENDPOINT`, `POSITRONIC_STORE_ACCESS_KEY_ID`
+and `POSITRONIC_STORE_SECRET_ACCESS_KEY`, which `workflows/nebius/common.sh` sets. The other buckets use the
+default S3 endpoint.
 
 Every run writes a `run_metadata_*.yaml` into its output directory capturing the
 full CLI command plus a snapshot of the code state (`*.py`/`*.toml`). See
@@ -151,14 +164,14 @@ flags. `--resume=true` resumes an interrupted run.
 bash workflows/nebius/train.sh lerobot_0_3_3 \
   --input_path=s3://interim/sim_stack/lerobot/ee/ \
   --exp_name=act_sim_stack_v1 \
-  --output_dir=s3://checkpoints/sim_stack/lerobot/ \
+  --output_dir=s3://store@checkpoints/sim_stack/lerobot/ \
   --num_train_steps=50000 --save_freq=10000
 
 # OpenPI — needs --stats_path from the convert step's chained stats job
 bash workflows/nebius/train.sh openpi \
   --input_path=s3://interim/sim_stack/openpi/ee/ \
   --stats_path=s3://interim/sim_stack/openpi/stats/assets/ \
-  --output_path=s3://checkpoints/sim_stack/openpi/ \
+  --output_path=s3://store@checkpoints/sim_stack/openpi/ \
   --exp_name=pi_sim_stack_v1 \
   --num_train_steps=30000
 # openpi checkpoint lands at <output_path>/pi05_positronic_lowmem/<exp_name>/
@@ -320,11 +333,11 @@ guessing.
 
 ```bash
 # List the metadata files under a checkpoint/dataset output dir
-aws s3 ls s3://checkpoints/sim_stack/openpi/ee/pi05_positronic_lowmem/<exp>/ \
-  --recursive | grep run_metadata_
+uv run --locked pos3 ls -r s3://store@checkpoints/sim_stack/openpi/ee/pi05_positronic_lowmem/<exp>/ \
+  | grep run_metadata_
 
 # Read one (full command + code snapshot)
-aws s3 cp s3://checkpoints/.../run_metadata_YYYYMMDD_HHMMSS.yaml - | less
+uv run --locked pos3 download s3://store@checkpoints/.../run_metadata_YYYYMMDD_HHMMSS.yaml --local run_metadata.yaml
 ```
 
 To reproduce a run, copy the command recorded in `run_metadata_*.yaml` and

@@ -1,12 +1,15 @@
+import configparser
 import importlib.metadata
+import json
 import logging
 import os
 import platform
 import socket
 import sys
+import tempfile
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime
 from math import isfinite
@@ -34,6 +37,40 @@ PUBLIC = pos3.Profile(local_name='positronic-public', endpoint='https://s3.phail
 pos3.register_profile(
     'PUBLIC', PUBLIC.endpoint, public=PUBLIC.public, region=PUBLIC.region, local_name=PUBLIC.local_name
 )
+
+# Positronic's private checkpoint store, as in `s3://store@checkpoints/...`. A machine defines the profile in its
+# pos3 profiles file. A serverless job has no such file: it gets the endpoint and the key pair in the environment.
+STORE_PROFILE = 'store'
+STORE_ENDPOINT_ENV = 'POSITRONIC_STORE_ENDPOINT'
+STORE_ACCESS_KEY_ID_ENV = 'POSITRONIC_STORE_ACCESS_KEY_ID'
+STORE_SECRET_ACCESS_KEY_ENV = 'POSITRONIC_STORE_SECRET_ACCESS_KEY'
+POS3_PROFILES_FILE_ENV = 'POS3_PROFILES_FILE'
+
+
+def write_store_profile(environ: MutableMapping[str, str]) -> Path | None:
+    """Write a pos3 profiles file with the store profile from `environ`, and point `POS3_PROFILES_FILE` at it."""
+    endpoint, key_id, secret = (
+        environ.get(n) for n in (STORE_ENDPOINT_ENV, STORE_ACCESS_KEY_ID_ENV, STORE_SECRET_ACCESS_KEY_ENV)
+    )
+    if POS3_PROFILES_FILE_ENV in environ or not (endpoint and key_id and secret):
+        return None
+    directory = Path(tempfile.mkdtemp(prefix='pos3-profiles-'))
+    # pos3 reads the file with the default interpolation, which reads `%%` as `%`.
+    credentials = configparser.ConfigParser()
+    credentials[STORE_PROFILE] = {'aws_access_key_id': key_id, 'aws_secret_access_key': secret.replace('%', '%%')}
+    with os.fdopen(os.open(directory / 'store.creds', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
+        credentials.write(f)
+    profiles = directory / 'profiles.toml'
+    # A JSON string is a valid TOML basic string.
+    profiles.write_text(
+        f'[profiles.{STORE_PROFILE}]\nendpoint = {json.dumps(endpoint)}\ncredentials_file = "store.creds"\n'
+    )
+    environ[POS3_PROFILES_FILE_ENV] = str(profiles)
+    return profiles
+
+
+# Every S3 entrypoint imports this module, and the child processes of a job inherit the variable it sets.
+write_store_profile(os.environ)
 
 
 def _host_ip_candidates() -> Iterator[str]:

@@ -112,12 +112,12 @@ cd docker
 CACHE_ROOT=/home/<user> docker --context <h100> compose run --rm dreamzero-train \
   wan22_full_h100x1 \
   --input_path=s3://interim/sim_stack/dreamzero/joints_ik \
-  --output_path=s3://checkpoints/sim_stack/dreamzero/ \
+  --output_path=s3://store@checkpoints/sim_stack/dreamzero/ \
   --exp_name=<exp_name> \
   --max_steps=30000 --save_steps=2500 --gradient_accumulation_steps=4 --save_total_limit=9999
 ```
 
-Checkpoints land at `s3://checkpoints/sim_stack/dreamzero/<exp_name>/checkpoint-<step>`.
+Checkpoints land at `s3://store@checkpoints/sim_stack/dreamzero/<exp_name>/checkpoint-<step>`.
 
 **Warm-start** from a prior run's weights to continue training. The DreamZero trainer does not persist
 optimizer state, so resuming restarts Adam from scratch (the optimizer state is lost) — warm-starting just
@@ -125,7 +125,7 @@ loads the weights and accepts a fresh optimizer + schedule, so aim to reach `--m
 
 ```bash
   ... dreamzero-train wan22_full_h100x1 ... \
-  --init_from_checkpoint=s3://checkpoints/sim_stack/dreamzero/<prior_exp>/checkpoint-<step>
+  --init_from_checkpoint=s3://store@checkpoints/sim_stack/dreamzero/<prior_exp>/checkpoint-<step>
 ```
 
 Multi-GPU presets (`*_h100x8`) run `torchrun --nproc_per_node=8`, so use them on an 8-GPU box.

@@ -95,6 +95,22 @@ nebius mysterybox secret create \
     '[{key:"HF_TOKEN",string_value:$v}]')"
 ```
 
+The checkpoint store (`s3://store@checkpoints/...`) takes two more single-key secrets with the store's key
+pair. Export the pair as `STORE_ACCESS_KEY_ID` and `STORE_SECRET_ACCESS_KEY` first. jq reads them from the
+environment, so no value goes on a command line. The scripts pass `POSITRONIC_STORE_ENDPOINT` to each job; set it
+to the endpoint of your store.
+
+```bash
+for pair in positronic-serverless-store-access-key-id:POSITRONIC_STORE_ACCESS_KEY_ID:STORE_ACCESS_KEY_ID \
+            positronic-serverless-store-secret-access-key:POSITRONIC_STORE_SECRET_ACCESS_KEY:STORE_SECRET_ACCESS_KEY; do
+  IFS=: read -r name key var <<<"$pair"
+  jq -n --arg p "$PARENT_ID" --arg n "$name" --arg k "$key" --arg var "$var" \
+    '{metadata: {parent_id: $p, name: $n},
+      spec: {secret_version: {payload: [{key: $k, string_value: $ENV[$var]}]}}}' \
+    | nebius mysterybox secret create -f /dev/stdin
+done
+```
+
 The names matter — `convert.sh`, `train.sh`, `serve.sh`, and `eval.sh` reference the secrets by
 name. If a secret with one of these names already exists, the create call fails; skip it.
 

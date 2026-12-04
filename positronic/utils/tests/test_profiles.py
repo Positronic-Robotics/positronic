@@ -1,5 +1,8 @@
+import os
 import subprocess
 import sys
+
+from positronic.utils import write_store_profile
 
 
 def test_registration_reaches_every_import_path():
@@ -14,3 +17,38 @@ def test_registration_reaches_every_import_path():
         code = f'{import_stmt}\nfrom pos3.profiles import _resolve_profile\nassert _resolve_profile("PUBLIC").public\n'
         result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
         assert result.returncode == 0, f'{import_stmt!r} did not register PUBLIC:\n{result.stderr}'
+
+
+_STORE_ENV = {
+    'POSITRONIC_STORE_ENDPOINT': 'https://store.example.com',
+    'POSITRONIC_STORE_ACCESS_KEY_ID': 'TESTKEYID0000000000A',
+    'POSITRONIC_STORE_SECRET_ACCESS_KEY': 'test/secret+value=with%chars',
+}
+
+
+def test_store_profile_from_the_environment_resolves_in_a_fresh_process():
+    # A serverless job sets only the three variables; importing positronic.utils must make s3://store@... resolve.
+    env = {k: v for k, v in os.environ.items() if k != 'POS3_PROFILES_FILE'} | _STORE_ENV
+    code = (
+        'import os, stat\nimport positronic.utils\nfrom pos3.profiles import _resolve_profile\n'
+        'p = _resolve_profile("store")\n'
+        'print(p.endpoint, p.access_key, p.secret_key)\n'
+        'creds = os.path.join(os.path.dirname(os.environ["POS3_PROFILES_FILE"]), "store.creds")\n'
+        'print(oct(stat.S_IMODE(os.stat(creds).st_mode)))\n'
+    )
+    result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == [*_STORE_ENV.values(), '0o600']
+
+
+def test_store_profile_keeps_a_profiles_file_that_is_set():
+    environ = {**_STORE_ENV, 'POS3_PROFILES_FILE': '/etc/pos3/profiles.toml'}
+    assert write_store_profile(environ) is None
+    assert environ['POS3_PROFILES_FILE'] == '/etc/pos3/profiles.toml'
+
+
+def test_store_profile_needs_the_endpoint_and_both_keys():
+    for missing in _STORE_ENV:
+        environ = {k: v for k, v in _STORE_ENV.items() if k != missing}
+        assert write_store_profile(environ) is None
+        assert 'POS3_PROFILES_FILE' not in environ
