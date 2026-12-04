@@ -6,6 +6,7 @@ import configuronic as cfn
 import positronic.cfg.hardware.motors
 from positronic.drivers.fakes.franka import FakeFranka
 from positronic.drivers.roboarm import command
+from positronic.drivers.roboarm.guard import Guard
 from positronic.drivers.roboarm.models import DROID_EE_FRAME
 
 if TYPE_CHECKING:
@@ -39,6 +40,7 @@ DROID_IMPEDANCE = command.Impedance(
     brake_after_idle_s=None,
     max_reference_speed=1.0,
     max_gripper_point_speed=0.7,
+    guard=None,
 )
 def franka(
     ip: str,
@@ -49,6 +51,7 @@ def franka(
     brake_after_idle_s: float | None = None,
     max_reference_speed: float = 1.0,
     max_gripper_point_speed: float | None = 0.7,
+    guard: Guard | None = None,
 ):
     from positronic.drivers.roboarm import franka  # noqa: F401
 
@@ -61,6 +64,7 @@ def franka(
         brake_after_idle_s=brake_after_idle_s,
         max_reference_speed=max_reference_speed,
         max_gripper_point_speed=max_gripper_point_speed,
+        guard=guard,
     )
 
 

@@ -79,8 +79,8 @@ def _within(error: np.ndarray, position: float, rotation: float) -> bool:
     return bool(np.linalg.norm(error[:3]) < position and np.linalg.norm(error[3:]) < rotation)
 
 
-def _fit(error: np.ndarray) -> Fit:
-    return Fit.CONVERGED if _within(error, IK_POSITION_TOLERANCE, IK_ROTATION_TOLERANCE) else Fit.MISS
+def _fit(error: np.ndarray, position: float, rotation: float) -> Fit:
+    return Fit.CONVERGED if _within(error, position, rotation) else Fit.MISS
 
 
 def _error_at(kinematics: Kinematics, q: np.ndarray, target_pos: Any, target_rot: Any) -> tuple[np.ndarray, np.ndarray]:
@@ -102,15 +102,18 @@ def damped_least_squares_ik(
     target_pos: Any,
     target_rot: Any,
     drop_blocked: bool = False,
+    position_tolerance: float = IK_POSITION_TOLERANCE,
+    rotation_tolerance: float = IK_ROTATION_TOLERANCE,
 ) -> IkSolution:
     """One damped-least-squares solve from ``start_q``, with the joints clipped to ``[lower, upper]`` at the start and
     at each step. With ``drop_blocked``, each step leaves out each joint at a limit that the step moves past it, and
-    solves again with the others. Without convergence, ``q`` holds the joints after the last step."""
+    solves again with the others. The solve converges when its error is within ``position_tolerance`` (m) and
+    ``rotation_tolerance`` (rad). Without convergence, ``q`` holds the joints after the last step."""
     lower, upper = np.asarray(lower, dtype=np.float64), np.asarray(upper, dtype=np.float64)
     q = np.clip(np.array(start_q, dtype=np.float64), lower, upper)
     for _ in range(IK_ITERATIONS):
         error, jac = _error_at(kinematics, q, target_pos, target_rot)
-        if _within(error, IK_POSITION_TOLERANCE, IK_ROTATION_TOLERANCE):
+        if _within(error, position_tolerance, rotation_tolerance):
             return IkSolution(q, error, Fit.CONVERGED)
         dq, free = _step(jac, error), np.ones(q.size, dtype=bool)
         while drop_blocked and (blocked := free & (((q <= lower) & (dq < 0)) | ((q >= upper) & (dq > 0)))).any():
@@ -118,7 +121,7 @@ def damped_least_squares_ik(
             dq = _step(jac * free, error)
         q = np.clip(q + dq, lower, upper)
     error, _ = _error_at(kinematics, q, target_pos, target_rot)
-    return IkSolution(q, error, _fit(error))
+    return IkSolution(q, error, _fit(error, position_tolerance, rotation_tolerance))
 
 
 def middle(lower: Any, upper: Any) -> np.ndarray:
