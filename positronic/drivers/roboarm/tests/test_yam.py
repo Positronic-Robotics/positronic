@@ -155,7 +155,8 @@ class FakeYam(yam._FakeYam):
         self.temp_rotor = np.full(7, 40.0)
 
     def get_observations(self):
-        return {**super().get_observations(), 'temp_mos': self.temp_mos.copy(), 'temp_rotor': self.temp_rotor.copy()}
+        temperatures = {yam._TEMP_MOS: self.temp_mos.copy(), yam._TEMP_ROTOR: self.temp_rotor.copy()}
+        return {**super().get_observations(), **temperatures}
 
     def stop_loop(self, error: Exception | None = SILENT_MOTOR):
         """Stop the control loop as i2rt does when a cycle raises ``error``, or when a joint passes its limit for
@@ -2898,8 +2899,8 @@ def test_each_reading_of_the_hardware_chain_of_i2rt_gives_the_temperatures_of_it
     chain = _open_on_motors(monkeypatch, motors, I2RT_COMPENSATION)
     chain.close()
     reading = chain.get_observations()
-    np.testing.assert_array_equal(reading['temp_mos'], np.full(7, 41.0))
-    np.testing.assert_array_equal(reading['temp_rotor'], np.full(7, 43.0))
+    np.testing.assert_array_equal(reading[yam._TEMP_MOS], np.full(7, 41.0))
+    np.testing.assert_array_equal(reading[yam._TEMP_ROTOR], np.full(7, 43.0))
 
 
 @pytest.mark.extra('yam')
