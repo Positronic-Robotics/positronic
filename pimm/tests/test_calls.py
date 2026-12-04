@@ -1,11 +1,16 @@
 import multiprocessing as mp
 import pickle
+import signal
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from itertools import islice
+from multiprocessing.connection import Connection
 
 import pytest
 
 from pimm.calls import Answer, CallerDict, ControlSystemCaller, ControlSystemHandler, HandlerStopped, all_of, raise_to
-from pimm.core import ControlSystem, NoValueException, Sleep
+from pimm.core import ControlSystem, ControlSystemEmitter, ControlSystemReceiver, NoValueException, Sleep
 from pimm.tests.testing import Passive, wire_call
 from pimm.world import World
 
@@ -175,6 +180,58 @@ class Deaf(ControlSystem):
         yield Sleep(0.001)
 
 
+@contextmanager
+def _sigint_inside_the_next_manager_call() -> Iterator[None]:
+    """Send SIGINT once the next manager call of this thread has sent its request, before it reads the reply."""
+    recv = Connection.recv
+    caller = threading.current_thread()
+
+    def interrupted_recv(self: Connection) -> object:
+        if threading.current_thread() is caller:
+            Connection.recv = recv
+            signal.raise_signal(signal.SIGINT)
+        return recv(self)
+
+    Connection.recv = interrupted_recv
+    try:
+        yield
+    finally:
+        Connection.recv = recv
+
+
+class GripSource(ControlSystem):
+    """Calls ``add`` once, emits two grip values, then says it is done and waits for the World to stop."""
+
+    def __init__(self):
+        self.add = ControlSystemCaller[tuple[int, int], int](self)
+        self.grip = ControlSystemEmitter[float](self)
+        self.done = ControlSystemEmitter[bool](self)
+
+    def run(self, should_stop, clock):
+        self.add((1, 2))
+        for value in (0.1, 0.2):
+            self.grip.emit(value)
+        self.done.emit(True)
+        while not should_stop.value:
+            yield Sleep(0.001)
+
+
+class GripReader(ControlSystem):
+    """Never reaches its calls, and the operator interrupts it inside its first read of a grip value."""
+
+    def __init__(self):
+        self.add = ControlSystemHandler[tuple[int, int], int](self)
+        self.grip = ControlSystemReceiver[float](self, maxsize=0)
+        self.done = ControlSystemReceiver[bool](self)
+
+    def run(self, should_stop, clock):
+        while self.done.read() is None:
+            yield Sleep(0.001)
+        with _sigint_inside_the_next_manager_call():
+            self.grip.read()
+        yield Sleep(0.001)
+
+
 class TestAllOf:
     def test_one_answer_stands_for_many(self, bound):
         caller, handler = bound
@@ -266,6 +323,20 @@ class TestWorldConnect:
             world.connect(client.add, deaf.add)
             world.run([client, deaf])
         assert isinstance(client.results[0], HandlerStopped)
+
+    def test_an_interrupt_inside_a_manager_call_ends_the_run_as_an_interrupt(self):
+        """SIGINT reaches every process of a run at once, and it can land between a request and its reply.
+
+        The next read on that connection then returns the reply to the interrupted call. Calls that the
+        handler never reached stay unanswered, so the run ends on the interrupt and not on a misread reply.
+        """
+        source, reader = GripSource(), GripReader()
+        with World() as world:
+            world.connect(source.add, reader.add)
+            world.connect(source.grip, reader.grip)
+            world.connect(source.done, reader.done)
+            with pytest.raises(KeyboardInterrupt):
+                world.run(reader, background=source)
 
     def test_a_stopped_handler_survives_the_trip_to_another_process(self):
         """A reply crosses a pipe as pickle, and an exception is rebuilt by calling its class with its args."""
