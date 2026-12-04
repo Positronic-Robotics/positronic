@@ -10,8 +10,9 @@ from av.error import FFmpegError
 from eval_vocabulary.episode import LEGACY_FRAMES_TIME_COLUMN, LEGACY_TIME_COLUMN, TIMESTAMP_COLUMN_PREFIX
 
 from pimm.time import RECEIVED_WALL
-from positronic.dataset import Episode
+from positronic.dataset import Episode, image16
 from positronic.dataset.episode import META_WRITER_VIDEO_ENCODER
+from positronic.dataset.image16 import PNG16, VALUE_ENCODING_KEY, Image16Signal, Image16SignalWriter
 from positronic.dataset.local_dataset import UNFINISHED_MARKER, DiskEpisode, DiskEpisodeWriter, _cached_env_writer_info
 from positronic.dataset.tests.test_video import FakeEncoder, assert_frames_equal, create_frame
 from positronic.dataset.tests.utils import hold_parquet_writes
@@ -539,6 +540,108 @@ class TestEpisodeVideoIntegration:
         assert not (tmp_path / 'ep').exists()
 
 
+class TestEpisodeImage16Integration:
+    def test_episode_writer_routes_a_uint16_image_to_a_png_signal_and_reads_it_back_unchanged(self, tmp_path):
+        ep_dir = tmp_path / 'ep'
+        images = [np.arange(12, dtype=np.uint16).reshape(3, 4) * 5957 + i for i in range(3)]
+        with DiskEpisodeWriter(ep_dir) as w:
+            for i, image in enumerate(images):
+                w.append('depth', image, Time(**{RECORDED_TIME: 1000 * (i + 1)}))
+
+        assert pq.read_schema(ep_dir / 'depth.parquet').metadata[VALUE_ENCODING_KEY] == PNG16
+        signal = DiskEpisode(ep_dir)['depth']
+        assert isinstance(signal, Image16Signal)
+        assert signal.meta.dtype == np.uint16 and signal.meta.shape == (3, 4)
+        for i, (value, time) in enumerate(signal):
+            np.testing.assert_array_equal(value, images[i])
+            assert time == Time(**{RECORDED_TIME: 1000 * (i + 1)})
+
+    def test_a_png_signal_writes_a_row_group_for_each_chunk_and_reads_every_image(self, tmp_path):
+        path = tmp_path / 'depth.parquet'
+        with Image16SignalWriter(path, chunk_size=2) as w:
+            for i in range(5):
+                w.append(np.full((2, 3), i, np.uint16), Time(**{RECORDED_TIME: i}))
+
+        assert pq.ParquetFile(path).metadata.num_row_groups == 3
+        signal = Image16Signal(path)
+        assert [int(value[0, 0]) for value in signal.values()] == [0, 1, 2, 3, 4]
+        np.testing.assert_array_equal(signal.time[Time(**{RECORDED_TIME: 3})][0], np.full((2, 3), 3, np.uint16))
+
+    def test_a_png_signal_takes_timestamps_that_list_the_timelines_in_another_order(self, tmp_path):
+        path = tmp_path / 'depth.parquet'
+        with Image16SignalWriter(path, chunk_size=1) as w:
+            w.append(np.full((2, 3), 1, np.uint16), Time(world=1, wall=10))
+            w.append(np.full((2, 3), 2, np.uint16), Time(wall=20, world=2))
+
+        signal = Image16Signal(path)
+        assert [int(value[0, 0]) for value in signal.values()] == [1, 2]
+        assert [time for _, time in signal] == [Time(world=1, wall=10), Time(world=2, wall=20)]
+
+    def test_each_image_encodes_off_the_caller_thread_and_the_caller_can_reuse_its_buffer(self, tmp_path, monkeypatch):
+        threads = []
+        encode = image16.cv2.imencode
+
+        def record_thread(*args):
+            threads.append(threading.current_thread())
+            return encode(*args)
+
+        monkeypatch.setattr(image16.cv2, 'imencode', record_thread)
+        buffer = np.zeros((2, 3), np.uint16)
+        with DiskEpisodeWriter(tmp_path / 'ep') as w:
+            for i in range(3):
+                buffer[:] = i
+                w.append('depth', buffer, Time(**{RECORDED_TIME: i}))
+
+        assert len(threads) == 3
+        assert threading.current_thread() not in threads
+        assert [int(value[0, 0]) for value in DiskEpisode(tmp_path / 'ep')['depth'].values()] == [0, 1, 2]
+
+    def test_an_image_of_another_shape_is_refused(self, tmp_path):
+        with DiskEpisodeWriter(tmp_path / 'ep') as w:
+            w.append('depth', np.zeros((2, 3), np.uint16), Time(**{RECORDED_TIME: 1}))
+            with pytest.raises(ValueError, match="doesn't match expected"):
+                w.append('depth', np.zeros((3, 2), np.uint16), Time(**{RECORDED_TIME: 2}))
+
+        assert len(DiskEpisode(tmp_path / 'ep')['depth']) == 1
+
+    def test_a_failed_encode_raises_when_the_episode_closes(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(image16.cv2, 'imencode', lambda *_: (False, None))
+        with pytest.raises(RuntimeError, match='Writing .*depth.parquet failed'):
+            with DiskEpisodeWriter(tmp_path / 'ep') as w:
+                w.append('depth', np.zeros((2, 3), np.uint16), Time(**{RECORDED_TIME: 1}))
+
+    @pytest.mark.timeout(10)
+    def test_a_failed_final_write_raises_when_the_episode_closes(self, tmp_path, monkeypatch):
+        def full_disk(*_, **__):
+            raise OSError(28, 'No space left on device')
+
+        monkeypatch.setattr(image16.pq, 'ParquetWriter', full_disk)
+        with pytest.raises(RuntimeError, match='Writing .*depth.parquet failed') as raised:
+            with DiskEpisodeWriter(tmp_path / 'ep') as w:
+                w.append('depth', np.zeros((2, 3), np.uint16), Time(**{RECORDED_TIME: 1}))
+
+        assert isinstance(raised.value.__cause__, OSError)
+
+    @pytest.mark.parametrize('cell', [None, b'not a png'], ids=['null', 'not_a_png'])
+    def test_a_cell_that_holds_no_png_raises_when_its_image_is_read(self, tmp_path, cell):
+        path = tmp_path / 'depth.parquet'
+        with Image16SignalWriter(path) as w:
+            w.append(np.zeros((2, 3), np.uint16), Time(**{RECORDED_TIME: 1}))
+        table = pq.read_table(path)
+        index = table.schema.get_field_index(VALUE_COLUMN)
+        pq.write_table(table.set_column(index, VALUE_COLUMN, pa.array([cell], pa.binary())), path)
+
+        with pytest.raises(ValueError, match='holds no 16-bit PNG'):
+            Image16Signal(path).values()[0]
+
+    def test_an_aborted_episode_leaves_no_png_signal(self, tmp_path):
+        w = DiskEpisodeWriter(tmp_path / 'ep')
+        w.append('depth', np.zeros((2, 3), np.uint16), Time(**{RECORDED_TIME: 1}))
+        w.abort()
+
+        assert not (tmp_path / 'ep').exists()
+
+
 class TestCoreEpisodeTime:
     @pytest.fixture(autouse=True)
     def _setup(self, tmp_path):
@@ -803,7 +906,12 @@ def test_group_first_transform_takes_precedence(tmp_path):
     assert result['missing'] == 'filled'
 
 
-@pytest.mark.parametrize('data', [42, np.zeros((32, 32, 3), dtype=np.uint8)], ids=['scalar', 'image'])
+# A value of each kind of signal that the episode writer chooses: a scalar, a video frame and a 16-bit image.
+_VALUES = [42, np.zeros((32, 32, 3), dtype=np.uint8), np.zeros((32, 32), dtype=np.uint16)]
+_VALUE_IDS = ['scalar', 'image', 'image16']
+
+
+@pytest.mark.parametrize('data', _VALUES, ids=_VALUE_IDS)
 @pytest.mark.parametrize('timestamps, error', [({'world': 10}, TypeError), (Time(world=2**63), OverflowError)])
 def test_writer_rejects_invalid_timestamps_without_recording(tmp_path, data, timestamps, error):
     path = tmp_path / 'episode'
@@ -816,7 +924,7 @@ def test_writer_rejects_invalid_timestamps_without_recording(tmp_path, data, tim
     assert [time['world'] for time in signal.timestamps(('world',))] == [10]
 
 
-@pytest.mark.parametrize('data', [42, np.zeros((32, 32, 3), dtype=np.uint8)], ids=['scalar', 'image'])
+@pytest.mark.parametrize('data', _VALUES, ids=_VALUE_IDS)
 def test_failed_first_append_leaves_no_signal(tmp_path, data):
     path = tmp_path / 'episode'
     with DiskEpisodeWriter(path) as writer:
@@ -830,7 +938,7 @@ def test_failed_first_append_leaves_no_signal(tmp_path, data):
     assert not list(path.glob('rejected.*'))
 
 
-@pytest.mark.parametrize('data', [42, np.zeros((32, 32, 3), dtype=np.uint8)], ids=['scalar', 'image'])
+@pytest.mark.parametrize('data', _VALUES, ids=_VALUE_IDS)
 def test_failed_first_append_does_not_reserve_name(tmp_path, data):
     path = tmp_path / 'episode'
     with DiskEpisodeWriter(path) as writer:
@@ -842,7 +950,7 @@ def test_failed_first_append_does_not_reserve_name(tmp_path, data):
     assert not episode.signals
 
 
-@pytest.mark.parametrize('data', [42, np.zeros((32, 32, 3), dtype=np.uint8)], ids=['scalar', 'image'])
+@pytest.mark.parametrize('data', _VALUES, ids=_VALUE_IDS)
 def test_writer_records_immutable_timestamps(tmp_path, data):
     path = tmp_path / 'episode'
     coordinates = {'world': 10, 'wall': 20}
@@ -854,13 +962,13 @@ def test_writer_records_immutable_timestamps(tmp_path, data):
         writer.append('signal', data + 1, Time(**coordinates))
     signal = DiskEpisode(path)['signal']
     assert [time['world'] for time in signal.timestamps(('world',))] == [10, 30]
-    index = 'signal.frames.parquet' if isinstance(data, np.ndarray) else 'signal.parquet'
+    index = 'signal.frames.parquet' if isinstance(data, np.ndarray) and data.ndim == 3 else 'signal.parquet'
     table = pq.read_table(path / index)
     assert table['ts.wall'].to_pylist() == [20, 40]
     assert table.schema.metadata[SIGNAL_VERSION_KEY] == SIGNAL_VERSION
 
 
-@pytest.mark.parametrize('data', [42, np.zeros((32, 32, 3), dtype=np.uint8)], ids=['scalar', 'image'])
+@pytest.mark.parametrize('data', _VALUES, ids=_VALUE_IDS)
 @pytest.mark.parametrize('rename', [False, True], ids=['known-names', 'arbitrary-names'])
 def test_storage_and_queries_are_independent_of_timeline_names(tmp_path, data, rename):
     first, second = (uuid.uuid4().hex, uuid.uuid4().hex) if rename else (HARNESS_WORLD, RECEIVED_WALL)
@@ -881,7 +989,7 @@ def test_storage_and_queries_are_independent_of_timeline_names(tmp_path, data, r
     sample = signal.time[[query]][0]
     assert sample[1] == Time(**{first: 20, second: 200})
     np.testing.assert_array_equal(sample[0], data)
-    video = isinstance(data, np.ndarray)
+    video = isinstance(data, np.ndarray) and data.ndim == 3
     table = pq.read_table(path / ('signal.frames.parquet' if video else 'signal.parquet'))
     first_column, second_column = TIMESTAMP_COLUMN_PREFIX + first, TIMESTAMP_COLUMN_PREFIX + second
     assert set(table.column_names) == {first_column, second_column} | (set() if video else {'value'})
