@@ -81,6 +81,35 @@ Round `k` writes to the folder `output_dir/round_k`: `records`, `training_data`,
 The DAgger reader keeps the observation keys of the `Embodiment` as the observation of a step. `SwitchHold` gives
 `control.grip.<arm>` for each grip channel of `Embodiment.commands`.
 
+### `HardwareRig`
+
+`HardwareRig` in [`hardware.py`](hardware.py) is a real rig with no platform. For each Collect step, it calls its
+factories: `embodiment` makes the drivers, and `rig_operator` the inputs of the rig operator. Its `Station` has the
+`Embodiment`, the teleoperator, the `done` signal of the rig operator, and the rig operator as a control system.
+
+- **The rig operator.** The person at the rig who resets the scene. The harness asks the `scene` handler of the rig
+  operator before each episode, and starts the episode when it answers. A truthy `done` ends the episode, and a payload
+  with `eval_keys.SUCCESS` gives its success. `RigOperatorKeys` in
+  [`drivers/rig_operator.py`](../drivers/rig_operator.py) reads the keys of the terminal of the run: `r` answers the
+  scene, `s` ends the episode with success, and `f` with no success. The rig operator runs in the process of the
+  world, because a background process has no terminal.
+- **The teleoperator.** A person at the teleop service in a takeover session
+  ([DAgger takeovers](../teleop/README.md#dagger-takeovers)). `teleoperator` of [`cfg/dagger.py`](../cfg/dagger.py)
+  is `Sequential(Metadata({'license': license}), console)`, so the `meta()` of the manager states the license of the
+  person. In a takeover session a lost headset holds each arm, and only Hand back gives the arms to the policy.
+- **The clock.** `run_world` runs a real embodiment on the system clock, so `HardwareRig` refuses a simulated
+  embodiment.
+- **The step limits.** `HardwareRig` takes the `StepLimit` of each arm.
+
+`yambox_rig` in [`cfg/dagger.py`](../cfg/dagger.py) is the `HardwareRig` of the yambox rig: the two YAM arms and the
+three ZED cameras of `yam_bimanual_yambox`, `RigOperatorKeys`, and the teleop service on the same machine, behind the
+arms. Each arm has the step limit of the yambox rig of positronic-next: 0.05 rad of each joint, 0.02 m, 0.1 rad of
+rotation and 0.2 of the grip. `bottles` is its task. `test_hardware.py` runs round 0 of a `HardwareRig` with fake arms,
+the teleop service and a scripted headset.
+
+A run on the yambox rig needs a model that learns two arms. `lerobot_act` learns one arm, so no config of `run` uses
+`yambox_rig` yet.
+
 ## The identities and the licenses
 
 Each source states its identity and its license in its `meta()`, or a remote source in its server metadata. The harness
@@ -93,6 +122,7 @@ server goes under `server` of its source, such as `inference.policy.base.server`
 | `base` in round 0 | `Idle.meta()`: `type` is `idle` | The `license` of `round_0` |
 | `base` after round 0 | The metadata of the model server | `license` of `ModelCommands`, which the serve command gets |
 | `manager` | The `meta()` of the teleoperator. The expert of `mujoco_lift_cube` states `type` `mujoco_lift_cube_expert` | The `license` in the `meta()` of the teleoperator: `--rig.teleoperator.license` for the expert |
+| `manager` on a `HardwareRig` | The `meta()` of `teleoperator`: `type` is `remote`. The metadata of the teleop service goes under `inference.policy.manager.server`: `type` is `teleop` | `--rig.teleoperator.license`, the `license` of `teleoperator`. It states no identity of the person |
 
 `run` takes `training_licenses`, the licenses that allow training. The license rule ([`license.py`](license.py)) drops
 each record in which a source that drove, as `policy.control.source` names it, has a license that is not in that set, a

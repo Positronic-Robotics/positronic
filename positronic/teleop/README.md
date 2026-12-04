@@ -23,7 +23,8 @@ client stack:
 
 The service keeps the state of the trial and the clutches. A frame carries a target pose and grip for each arm under
 control. With all clutches off the frame is empty. The final frame carries only the end of the trial.
-The operator's input stays in the service.
+The operator's input stays in the service. A frame of a [DAgger takeover](#dagger-takeovers) session has a target for
+each arm while the person drives, and no target while the policy drives.
 
 The plain form of the policy works too:
 
@@ -89,7 +90,7 @@ turns the gripper about its grip point. When the phone or the controller is not 
 When control of an arm comes on, its grip holds at the last grip command of the arm in the trial. Before the first
 command, it holds at the grip of the arm. The grip follows the trigger or the slider once they come within 0.05 of it,
 or pass it. `--grip_catch=<x>` changes 0.05. So control that comes on with the trigger released does not open a closed
-gripper.
+gripper. In a takeover trial, each Take over and each Hand back clear the last grip command.
 
 ### Two arms
 
@@ -122,8 +123,9 @@ The phone is one controller, so a phone drives only a one-arm session. In a one-
 drives no arm.
 
 The phone page shows the phase above its buttons. It colours Control green while control is on and grey while it is
-off. The B button is labelled with what it does: Ready, or Complete while the trial runs. It pulses orange while the
-trial waits for Ready, and it is green while the trial runs. At each new trial and at each end the page opens the grip
+off. The B button is labelled with what it does: Ready, or Complete while the trial runs (Take over in a
+[takeover trial](#dagger-takeovers)). It pulses orange while the trial waits for Ready, and it is green while the trial
+runs. At each new trial and at each end the page opens the grip
 slider, so a closed gripper does not close again at the next Control.
 
 The Quest shows the phase, the task and the control state on its video. While a trial waits for Ready, the video shows
@@ -370,6 +372,7 @@ one service serves runs with different parameters. A parameter that the run does
 | `jpeg_quality` | the JPEG quality of the camera images | 90 |
 | `video_bitrate` | the bit rate of the camera images as H.264, in bits per second, or `None` for JPEG | `None` |
 | `video_fps` | the frame rate that the H.264 encoder spreads `video_bitrate` over | 30 |
+| `takeover` | `true` for the teleoperator of a DAgger run (see [DAgger takeovers](#dagger-takeovers)). It needs an `operator_position` | `false` |
 | `hand_cutoff_hz` | the cutoff of a first-order low-pass filter on the pose of each controller that drives an arm, in Hz, or `None` for no filter. A cutoff `f` lags the hand by `1 / (2 pi f)` s: 32 ms at 5 Hz. The filter acts only while control of the arm is on | `None` |
 
 `positronic.teleop.protocol.session_query` builds the query. In `positronic.cfg.policy`, `teleop_query` is the query
@@ -378,6 +381,43 @@ queries of `teleop_collect`, `teleop_molmo` and `teleop_yam`. All three set `ope
 `teleop_yam_query` also sets `arms` to `BIMANUAL`. Set one parameter on the command line,
 for example `--policy.address.query.headset_camera=image.wrist`. The episode records the values in
 `inference.policy.server.effective_params`.
+
+## DAgger takeovers
+
+In a session with `takeover=true`, the person is the teleoperator of a DAgger run (see
+[the DAgger README](../dagger/README.md#hardwarerig)). A policy drives the robot, and the person takes over to correct
+it. `teleoperator` of `positronic.cfg.dagger` runs the session as its console, the manager of a `Dagger`.
+
+| Phase | Phone | Quest (right controller) | PlayStation VR2 (right controller) | What it does |
+|---|---|---|---|---|
+| The trial waits for Ready | tap **Ready** | press B | press Circle (○) | Ready: the episode starts, and the policy drives |
+| The policy drives | tap **Control** | press A (X for the left arm) | press Cross (✕) (Square (□) for the left arm) | Take over: control of the arm comes on, and the person drives |
+| The policy drives | tap **Take over** | press B | press Circle (○) | Take over: each arm holds where it is until the person turns its control on |
+| The person drives | tap **Control** | press A (X for the left arm) | press Cross (✕) (Square (□) for the left arm) | control of the arm on or off, as in an eval |
+| The person drives | tap **Hand back** | press the stick | press the stick | Hand back: control of each arm goes off, and the policy drives |
+
+- While the person drives, each reply has a target for each arm, so the record of a DAgger round has a label of each
+  arm at each step of the person. At a takeover, the target of each arm is the pose of the arm and the grip that the
+  rig got last. The frame request gives both: the client stack reads the grip from `control.grip.<arm>`, which
+  `SwitchHold` of `positronic.dagger` gives. So a takeover during a grasp keeps the grasp. The target of an arm whose
+  control is off is its last target, so a release of the clutch holds the arm.
+- A takeover session works only under `SwitchHold`. A plain `Dagger`, such as `dagger` of `positronic.cfg.policy`,
+  gives no `control.grip.<arm>`, so its first frame fails.
+- While the policy drives, each reply has no target. `Dagger` gives the robot to the policy at an empty reply. So a
+  frame with no controller data within the silence limit holds each arm: at its last target while the person drives,
+  and where it is while the policy drives. Then the person drives, with control off. The person turns control on, or
+  hands back.
+- A takeover needs no tracked controller. B, or a press of the clutch while the headset does not track the hand, holds
+  each arm.
+- A press before the first frame of the trial does nothing, so the policy drives the first step.
+- No hold ends the trial. The episode ends at its time limit, or when the rig operator ends it.
+- The headset shows "The policy drives" with the control line of each arm and "B/Circle: Hold", or "You drive" with
+  the control line of each arm and "Stick: Hand back". A takeover request shows its badge and its reason, and no
+  line of how to answer it: the release of the clutch holds the arm, and only the stick hands back.
+- The page state has `takeover`, true in a takeover trial, and `teleoperator_drives`, true while the person drives. The
+  phone page shows "The policy drives" or "You drive" above its buttons, and the panel of the headset page shows the
+  same. While the trial runs, the phone page labels its B button **Take over** and its Cancel button
+  **Hand back**. The phone drives one arm only.
 
 ## Run the service on another machine
 

@@ -1,13 +1,20 @@
 import json
+import threading
+import time
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+from positronic_model_server.websocket_wire import ServedUnixSocket
+from positronic_wire.wire import SESSION_PATH, UnixSocketAddress
 
 from positronic.dagger.hold import StepLimit, SwitchHold
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointDelta, JointPosition
+from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
+from positronic.drivers.webxr import RIGHT, ControllerButtons
 from positronic.eval import InferenceCharge
 from positronic.geom import Rotation, Transform3D
 from positronic.keys import (
@@ -15,18 +22,25 @@ from positronic.keys import (
     EE_POSE_SUFFIX,
     GRIP,
     JOINTS_SUFFIX,
+    POSE_SUFFIX,
     ROBOT_COMMAND,
     ROBOT_STATE,
     TARGET_EE_POSE,
     TARGET_GRIP,
+    TASK,
 )
 from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.codecs.metadata import Metadata
 from positronic.policy.control import CONTROL_EVENT, CONTROL_GRIP, CONTROL_SOURCE, NO_SOURCE
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind
-from positronic.policy.keys import TYPE
+from positronic.policy.keys import LICENSE, SERVER, TYPE
 from positronic.policy.needs import Needs, needs_entry
+from positronic.policy.remote import RemotePolicy
+from positronic.policy.sequential import Sequential
+from positronic.teleop.protocol import session_query
+from positronic.teleop.service import Button, Phase, TeleopService
 
 CHANNELS = (ROBOT_COMMAND, TARGET_GRIP)
 LIMIT = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
@@ -441,3 +455,64 @@ def test_a_hold_of_a_base_that_pauses_while_it_does_not_drive_is_refused():
     base = Source([{}], meta=needs_entry(Needs(pause_while_not_driving=True)))
     with pytest.raises(ValueError, match=f"does not support a source that pauses while it does not drive: \\['{B}'\\]"):
         SwitchHold(Dagger(base, Source([{}])), CHANNELS, {})
+
+
+def _sample(service: TeleopService, presses: dict[Button, int]) -> None:
+    """Pass one sample of the right controller with the press count of each button since the page loaded."""
+    counts = [0] * (max(Button) + 1)
+    for button, count in presses.items():
+        counts[button] = count
+    buttons = ControllerButtons((0.0,) * len(counts), tuple(counts))
+    service.take_sample({RIGHT: Transform3D(np.array([0.1, 0.2, 1.0]), Rotation.identity)}, {RIGHT: buttons})
+
+
+def test_the_teleop_service_in_a_takeover_session_is_the_manager_and_its_clutch_takes_over_at_the_arm(
+    socket_path: Path,
+):
+    """The base drives until the clutch on the headset, and then the rig gets the target of the service at the arm
+    pose, with the grip that the base commanded."""
+    arm = Transform3D(np.array([0.4, 0.0, 0.3]), Rotation.from_quat([0.0, 1.0, 0.0, 0.0]))
+    obs = {EE_POSE: arm.as_vector(Rotation.Representation.QUAT), GRIP: 0.0, TASK: 'pick up the cube'}
+    with TeleopService(ServedUnixSocket(socket_path), ready_limit=10.0, silence_limit=60.0, hold_sec=0.2) as service:
+        console = RemotePolicy(
+            'websocket_unix', UnixSocketAddress(socket_path, SESSION_PATH, session_query(takeover=True))
+        )
+        teleoperator = Sequential(Metadata({LICENSE: 'cc-by-4.0'}), console)
+        dagger = SwitchHold(Dagger(Source([{TARGET_GRIP: 1.0}]), teleoperator), CHANNELS, {})
+
+        def ready() -> None:
+            deadline = time.monotonic() + 10
+            while service.phase is not Phase.READY_WAIT:
+                assert time.monotonic() < deadline, 'the session never waited for Ready'
+                time.sleep(0.005)
+            _sample(service, {})
+            _sample(service, {Button.B: 1})
+
+        pressing = threading.Thread(target=ready, daemon=True)
+        pressing.start()
+        runtime = Executor(time.monotonic_ns, simulated=False, charge=InferenceCharge.NONE)
+        run = runtime.start(dagger)
+        pressing.join()
+        try:
+            assert _send(run, obs).commands == {TARGET_GRIP: 1.0}
+            stated = ee_frames(runtime.metadata_snapshot())
+            assert stated and all(frame == EEFrame(site=GRIPPER_SITE) for frame in stated.values())
+            assert f'{ROBOT_COMMAND}{POSE_SUFFIX}' in stated
+            assert runtime.metadata_snapshot()[f'{MANAGER}.{SERVER}'][TYPE] == 'teleop'
+            # The clutch takes over only after the first frame of the trial
+            deadline = time.monotonic() + 10
+            while 'The policy drives' not in service.view_text().lines:
+                assert time.monotonic() < deadline, 'the trial never answered a frame'
+                assert _send(run, obs).outputs[CONTROL_SOURCE] == B
+                time.sleep(0.005)
+            _sample(service, {Button.B: 1, Button.A: 1})
+            deadline = time.monotonic() + 10
+            while (step := _send(run, obs)).outputs[CONTROL_SOURCE] != M:
+                assert time.monotonic() < deadline, 'the clutch never took over'
+                time.sleep(0.005)
+            np.testing.assert_allclose(step.commands[ROBOT_COMMAND].pose.translation, arm.translation, atol=1e-6)
+            # The teleoperator keeps the grip that the base commanded, not the grip that the rig measures
+            assert step.commands[TARGET_GRIP] == 1.0
+        finally:
+            run.close()
+            runtime.close()

@@ -7,21 +7,35 @@ commands of the model has LeRobot. A run gives the license of each of its source
     uv run --locked --extra lerobot_0_3_3 python -m positronic.dagger mujoco_lift_cube --output_dir=~/dagger/1 \
       --round_0.license=internal --rig.teleoperator.license=internal --model.license=internal \
       --training_licenses='["internal"]'
+
+``yambox_rig`` and ``bottles`` are the rig and the task of the yambox. A run on them needs a model that learns two arms.
 """
 
 from collections.abc import Iterator
 from functools import partial
-from itertools import count
+from itertools import count, repeat
 
 import configuronic as cfn
+import numpy as np
 
+import positronic.cfg.embodiment
+import positronic.cfg.policy
 from positronic import keys
+from positronic.cfg.hardware.roboarm import YAM_NOMINAL_JOINTS
 from positronic.dagger.expert import CommandTuning, PathTuning, ScriptedExpert
+from positronic.dagger.hardware import HardwareRig
+from positronic.dagger.hold import StepLimit
 from positronic.dagger.lift_cube import CUBE, CUBE_HALF, FRAMES, LIFT_CUBE_EXPERT, TABLE_TOP, lift_cube_script
 from positronic.dagger.mujoco import LiftCubeRig, MakeTeleoperator
-from positronic.dagger.rounds import ModelCommands, run
+from positronic.dagger.rounds import ModelCommands, Rig, run
+from positronic.drivers.rig_operator import RigOperatorKeys
+from positronic.drivers.roboarm.command import JointPosition
 from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
+from positronic.policy.base import Policy
+from positronic.policy.codecs.metadata import Metadata
+from positronic.policy.keys import LICENSE
+from positronic.policy.sequential import Sequential
 from positronic.simulator.mujoco.transforms import SetBodyPosition
 from positronic.utils import package_assets_path
 
@@ -118,3 +132,50 @@ def lerobot_act(license: str, num_train_steps: int) -> ModelCommands:
 
 # DAgger rounds of ``lift_cube`` on the Franka of ``MujocoSim``, with LeRobot ACT.
 mujoco_lift_cube = run.override(rig=lift_cube_rig, tasks=lift_cube, model=lerobot_act, rounds=3, episodes=20)
+
+
+@cfn.config()
+def teleoperator(console: Policy, license: str) -> Policy:
+    """The teleoperator at a rig: ``console``, the console of the person, with ``license``, the license of the commands
+    of the person, in its ``meta()``."""
+    return Sequential(Metadata({LICENSE: license}), console)
+
+
+# A person behind the arms of the bimanual YAM, through the teleop service on this machine, in a takeover session.
+yam_takeover_console = positronic.cfg.policy.teleop_yam.override(**{'address.query.takeover': True})
+
+
+# The arms wait while the rig operator sets the scene and while the person presses Ready. An idle park would move them
+# then, so the rig parks the arms only when the run ends.
+# The step limit of each arm has the values of the step limit of the yambox rig of positronic-next, which the owner
+# chose for that rig.
+@cfn.config(
+    embodiment=positronic.cfg.embodiment.yam_bimanual_yambox.override(park_after_idle_s=None),
+    rig_operator=cfn.Config(RigOperatorKeys),
+    teleoperator=teleoperator.override(console=yam_takeover_console),
+    step_limit=cfn.Config(StepLimit, joints=0.05, position=0.02, rotation=0.1, grip=0.2),
+)
+def yambox_rig(embodiment: cfn.Config, rig_operator: cfn.Config, teleoperator: Policy, step_limit: StepLimit) -> Rig:
+    """The ``HardwareRig`` of the yambox rig, with the step limit ``step_limit`` on each arm. It makes ``embodiment``
+    and ``rig_operator`` for each Collect step. The rig operator uses the keys of ``RigOperatorKeys`` in the terminal
+    of the run."""
+    limits: dict[str | None, StepLimit] = dict.fromkeys(keys.BIMANUAL_ARMS, step_limit)
+    return HardwareRig(embodiment.instantiate, rig_operator.instantiate, teleoperator, limits)
+
+
+@cfn.config(timeout_sec=60.0)
+def bottles(timeout_sec: float) -> Iterator[Task]:
+    """The bottles task of the yambox rig in each episode, with the time limit ``timeout_sec``. The rig operator sets
+    the scene, and each arm moves to the nominal pose with its gripper open."""
+    prepare_args = {
+        eval_keys.SCENE: (
+            'Put the bin between the arms. Put the bottles on the table, each at a different place than in the last '
+            'episode.'
+        ),
+        **{
+            keys.arm_channel(eval_keys.ARM, arm): JointPosition(positions=np.asarray(YAM_NOMINAL_JOINTS))
+            for arm in keys.BIMANUAL_ARMS
+        },
+        **{keys.arm_channel(eval_keys.GRIPPER, arm): 0.0 for arm in keys.BIMANUAL_ARMS},
+    }
+    return repeat(Task('put the plastic bottles in the bin', timeout_sec, prepare_args=prepare_args))

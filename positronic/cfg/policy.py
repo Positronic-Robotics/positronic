@@ -53,6 +53,9 @@ teleop = remote.override(
     infer_timeout=10.0,
 )
 
+# For a simulator only. When the person is gone, a plain teleop session sends frames with no commands, and `Dagger` then
+# gives the arm to `base`. A rig runs the DAgger rounds, as `positronic.cfg.dagger.yambox_rig` does: `SwitchHold` around
+# a `Dagger` with a takeover session, which holds each arm when the person is gone.
 dagger = cfn.Config(Dagger, base=remote, manager=teleop)
 # For a simulator only. A released clutch holds the manager's last target, and its mix with the base moves the arm.
 # TODO: Give a hold the weight 1, and check a blend against the step limit in `SwitchHold` (plan PR 18).

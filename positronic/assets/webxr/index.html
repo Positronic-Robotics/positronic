@@ -84,7 +84,7 @@
         const ROUTES = { state: '/state', input: '/input' };
         const STATE_FIELD = {
           phase: 'phase', control: 'control', cameras: 'cameras', live: 'live', shown: 'shown', chosen: 'chosen',
-          tracked: 'tracked',
+          tracked: 'tracked', takeover: 'takeover', teleoperatorDrives: 'teleoperator_drives',
         };
         // The fields of an input: the camera of the headset, a name or null for the camera of the session; whether
         // the view comes with no camera image, so that the clear panel shows only the text; and whether it comes with
@@ -100,6 +100,8 @@
           [PHASE.readyWait]: 'A trial waits for Ready',
           [PHASE.running]: 'Trial running', [PHASE.ended]: 'The trial ended',
         };
+        // The text of a running takeover trial, by whether the teleoperator drives
+        const TAKEOVER_TEXT = { false: 'Trial running: the policy drives', true: 'Trial running: you drive' };
         // Y on the left controller: a press shows the next camera, a hold cycles the panel of the headset.
         // A teleoperator changes the camera often and the panel about once a trial
         const CAMERA_BUTTON = 5;
@@ -242,7 +244,10 @@
           panel.classList.toggle('cameras--shown', Array.isArray(names));
           if (!Array.isArray(names)) return;
           const phase = document.getElementById('phase');
-          phase.textContent = PHASE_TEXT[state[STATE_FIELD.phase]] || '';
+          const takeover = state[STATE_FIELD.phase] === PHASE.running && state[STATE_FIELD.takeover] === true;
+          phase.textContent = takeover
+            ? TAKEOVER_TEXT[state[STATE_FIELD.teleoperatorDrives] === true]
+            : PHASE_TEXT[state[STATE_FIELD.phase]] || '';
           phase.dataset.phase = state[STATE_FIELD.phase] || '';
           const live = state[STATE_FIELD.live] || [];
           const shown = state[STATE_FIELD.shown];
