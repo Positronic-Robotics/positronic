@@ -53,7 +53,6 @@ COPY wire/pyproject.toml /opt/positronic-packages/wire/
 COPY model_server/pyproject.toml /opt/positronic-packages/model_server/
 COPY vocabulary/pyproject.toml /opt/positronic-packages/vocabulary/
 COPY evals/pyproject.toml /opt/positronic-packages/evals/
-COPY examples/toy_reach/pyproject.toml /opt/positronic-packages/examples/toy_reach/
 COPY docker/install-model-server-deps.sh /opt/positronic-packages/install-model-server-deps.sh
 RUN --mount=type=cache,target=/root/.cache/uv \
     bash /opt/positronic-packages/install-model-server-deps.sh /opt/gr00t-venv/bin/python

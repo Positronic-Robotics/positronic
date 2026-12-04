@@ -1,13 +1,15 @@
 # toy-reach: an embodiment outside positronic
 
-A point arm moves its tip on a table towards the last target. One marker sits on the table. A trial ends when the tip
-touches the marker. This package adds the arm to positronic and changes no file of positronic.
+A point arm moves its tip on a table towards the last target. One marker sits on the table. A trial succeeds when the tip
+touches the marker. Positronic runs the arm from this package, with no change in `positronic/`.
 
 ## Run it
 
+Run the commands from the root of positronic. `PYTHONPATH` puts the package on the path.
+
 ```bash
-uv run --package toy-reach positronic eval run --eval=@toy_reach.evals.reach --policy=@toy_reach.policies.go_to_marker \
-    --output_dir=~/datasets/toy_reach
+PYTHONPATH=examples/toy_reach uv run positronic eval run --eval=@toy_reach.evals.reach \
+    --policy=@toy_reach.policies.go_to_marker --output_dir=~/datasets/toy_reach
 ```
 
 `@` starts an absolute configuronic path, so `--eval` and `--policy` resolve in this package. The run records one
@@ -16,17 +18,15 @@ positronic dataset episode per trial. Each episode holds `eval.success`, the sce
 ## Test it
 
 ```bash
-uv run --locked --package toy-reach pytest examples/toy_reach
+uv run pytest examples/toy_reach
 ```
 
-Run the command from the root of positronic: the package is a member of the positronic workspace, and the lock of
-positronic holds its dependencies. CI runs the same command on each pull request.
+The test puts this directory on the path itself. CI runs it with the other tests of positronic.
 
 ## What each file does
 
 - `keys.py`: the signal names that the embodiment, the eval and the policy share.
-- `sim.py`: `PointArm`, the device. It emits observations, takes a command and answers the scene prepare. It reads
-  the world clock and never sets it.
+- `sim.py`: `PointArm`, the device. It emits observations, takes a command and sets up each scene.
 - `evals.py`: `point_arm` makes the `Embodiment`. `reach` makes the `Eval`: the embodiment and one task per scene.
 - `policies.py`: `GoToMarker`, a scripted policy that sends the marker position as the target.
 
@@ -39,5 +39,24 @@ positronic holds its dependencies. CI runs the same command on each pull request
 
 ## Take it to a repository of your own
 
-Copy this directory. In `pyproject.toml`, replace the `positronic` workspace source with the git source in the comment
-above it. Then run `uv lock` in the copy, and run the tests with `uv run --locked pytest`.
+Copy this directory, and add this `pyproject.toml` to it. Set `rev` to the positronic commit that you build on.
+
+```toml
+[project]
+name = "toy-reach"
+version = "0.1.0"
+requires-python = ">=3.11, <3.14"
+dependencies = ["positronic"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+positronic = { git = "https://github.com/Positronic-Robotics/positronic", rev = "<commit>" }
+
+[dependency-groups]
+dev = ["pytest", "pytest-timeout"]
+```
+
+Then run `uv lock` in the copy, and run the tests with `uv run --locked pytest`.

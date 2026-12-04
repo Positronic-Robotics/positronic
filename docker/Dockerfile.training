@@ -25,7 +25,6 @@ COPY wire/ wire/
 COPY model_server/ model_server/
 COPY vocabulary/ vocabulary/
 COPY evals/ evals/
-COPY examples/toy_reach/ examples/toy_reach/
 ARG EXTRAS=""
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-install-project $EXTRAS

@@ -104,9 +104,6 @@ jobs:
         # A test that hangs fails and names itself, before the timeout-minutes of this job cancels the run.
         run: uv run pytest --timeout=300
 
-      - name: Run the toy_reach example tests
-        run: uv run --locked --package toy-reach pytest --timeout=300 examples/toy_reach
-
       - name: Run Dream adapter tests with the SDK
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
         run: uv run --locked --extra dream pytest --timeout=300 positronic/vendors/dream/tests/test_server.py

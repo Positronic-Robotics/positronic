@@ -63,7 +63,6 @@ COPY wire/ wire/
 COPY model_server/ model_server/
 COPY vocabulary/ vocabulary/
 COPY evals/ evals/
-COPY examples/toy_reach/ examples/toy_reach/
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --extra hardware --extra franka --no-install-project
 

@@ -75,7 +75,6 @@ COPY wire/pyproject.toml wire/
 COPY model_server/pyproject.toml model_server/
 COPY vocabulary/pyproject.toml vocabulary/
 COPY evals/pyproject.toml evals/
-COPY examples/toy_reach/pyproject.toml examples/toy_reach/
 RUN uv sync --locked --python 3.12 --no-dev --no-install-workspace && uv cache clean
 
 # The workspace installs from its manifests and package stubs, which records each package's metadata.
