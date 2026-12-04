@@ -364,6 +364,61 @@ def test_one_error_names_each_unmet_need_of_each_source_before_any_source_runs(r
     assert calls == []
 
 
+class RecordingNeeds(Script):
+    """A ``Script`` whose run writes ``needs`` as its ``NEEDS`` before its first yield, as a remote run does once its
+    session opens."""
+
+    def __init__(self, name, calls, *steps, needs, meta=None):
+        super().__init__(name, calls, *steps, meta=meta)
+        self.needs = needs
+
+    def run(self, runtime):
+        runtime.set_metadata(policy_keys.NEEDS, needs_entry(self.needs)[policy_keys.NEEDS])
+        return (yield from super().run(runtime))
+
+
+def test_a_source_that_records_needs_as_it_starts_fails_on_a_first_observation_that_lacks_them(runtime):
+    calls = []
+    model = RecordingNeeds('model', calls, Step({'joint': 1}, 10), needs=Needs(observations=(keys.WRIST_IMAGE,)))
+    person = Script('person', calls, Step({}, 10))
+    selector = Selector(
+        Source('model', Role.DRIVER, model), Source('person', Role.HELPER, person), pick=person_on_commands
+    )
+    with closing(runtime.start(selector)) as run, pytest.raises(UnmetNeeds) as error:
+        run.send({keys.TASK: 'stack'})
+
+    assert str(error.value) == (
+        'This run does not give what the sources of the selector need.\n'
+        f'  model: observation {keys.WRIST_IMAGE}: the run gives no {keys.WRIST_IMAGE}\n'
+        f'The run gives the observations: {keys.TASK}\n'
+        'The selector gives the helpers: person'
+    )
+    assert calls == []
+
+
+def test_a_source_is_checked_for_the_needs_of_its_meta_and_the_needs_its_run_writes(runtime):
+    model = RecordingNeeds(
+        'model', [], needs=Needs(observations=(keys.WRIST_IMAGE,)), meta=needs_entry(Needs(observations=(keys.TASK,)))
+    )
+    selector = Selector(Source('model', Role.DRIVER, model), pick=min)
+    with closing(runtime.start(selector)) as run, pytest.raises(UnmetNeeds) as error:
+        run.send({keys.TASK: 'stack'})
+    assert f'model: observation {keys.WRIST_IMAGE}' in str(error.value)
+    assert f'model: observation {keys.TASK}' not in str(error.value)
+
+
+def test_a_source_whose_run_writes_a_pause_its_meta_does_not_state_is_refused_as_it_starts(runtime):
+    model = RecordingNeeds('model', [], needs=Needs(pause_while_not_driving=True))
+    with pytest.raises(ValueError, match='pause_while_not_driving as they start'):
+        runtime.start(Selector(Source('model', Role.DRIVER, model), pick=min))
+
+
+def test_a_source_whose_meta_states_the_pause_its_run_writes_starts(runtime):
+    pause = Needs(pause_while_not_driving=True)
+    model = RecordingNeeds('model', [], needs=pause, meta=needs_entry(pause))
+    runtime.start(Selector(Source('model', Role.DRIVER, model), pick=min)).close()
+
+
 def test_a_source_with_the_name_of_a_held_step_fails():
     with pytest.raises(ValueError, match='held step'):
         Selector(Source(control.NO_SOURCE, Role.DRIVER, Script('a', [])), pick=min)

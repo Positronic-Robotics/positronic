@@ -110,7 +110,7 @@ The client JPEG-encodes each frame unless the deployment sets `compress_images=F
 websocket wire adds no other compression: neither end accepts permessage-deflate. The model returns
 full chunks; client scheduling emits commands immediately when they become due.
 
-**The handshake is recorded as the server sent it.** Every episode stores the server's handshake metadata under `inference.policy.server.*`. The client reads the declared stack and `compress_images` from it and records the rest without a check. A `prompt` field there is the server's own field, and positronic gives it no meaning.
+**The handshake is recorded as the server sent it.** Every episode stores the server's handshake metadata under `inference.policy.server.*`. The client reads the declared stack, `compress_images`, `needs` and `ee_frames` from it. A `prompt` field there is the server's own field, and positronic gives it no meaning.
 
 The run wires one instruction source to the harness, usually the driver or the simulator. Policy observations carry
 the latest text under `task` once the source publishes it. The recording's `eval.instruction` signal records the
