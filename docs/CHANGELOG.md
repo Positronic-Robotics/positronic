@@ -11,7 +11,6 @@
 ### Inference
 - The policy gets `workspace_bounds` in each observation on a rig whose arm holds a workspace box: the box of each arm, keyed by its joint signal, as the static meta of the episode holds it. The key is not a recorded signal. A rig with no box sends no such key. `python -m positronic.offboard.replay_episode` sends the box of the static meta of the episode in the same key ([Connect your model](connect-your-model.md#observation-client--server)).
 - `python -m positronic.offboard.replay_episode` plays the observations of a recorded episode to a policy server, and prints each command beside the command that the episode recorded. [Replay an episode](../positronic/offboard/README.md#replay-an-episode) tells how to run it on a public DROID episode with three cameras. [Connect your model](connect-your-model.md#test-your-server) tells how to test a server in a simulator and on a recorded episode, and how to expose a server on a public address, with a bearer token and a TLS wire as options
-- A policy can state the frame of one pose signal both in `meta()` and on its runtime, when the two frames are equal. The harness refuses two different frames for one pose signal
 
 ### Evals
 - The RoboLab YAM env server solves a pose command and a Cartesian delta of each arm to the joints of the arm, at its `gripper` link, with the damped-least-squares IK of `simulator/env_server/dls_ik.py`. A pose with no IK solution holds its arm, with a warning. Before, an arm held on each pose command

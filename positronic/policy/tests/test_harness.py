@@ -3350,20 +3350,12 @@ def test_a_run_that_records_another_site_as_it_starts_is_refused_before_its_firs
     assert policy.observations == []
 
 
-def test_a_frame_codec_around_a_run_that_records_another_frame_of_the_same_pose_is_refused():
+def test_a_frame_codec_around_a_run_that_records_the_frame_of_the_same_pose_is_refused():
     inner = RecordingFramesPolicy({keys.EE_POSE: EEFrame(site=GRIPPER_SITE)})
-    offset = Transform3D(translation=np.array([0.0, 0.0, 0.1]))
-    policy = Sequential(ChangeEEFrame(EEFrame(site=GRIPPER_SITE, offset=offset), keys=(keys.EE_POSE,)), inner)
-    with pytest.raises(ValueError, match=f'different {roboarm_keys.EE_FRAMES}'):
+    policy = Sequential(ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
+    with pytest.raises(ValueError, match='Only one component'):
         run_robot_rollout(policy).result()
     assert inner.observations == []
-
-
-def test_a_frame_codec_around_a_run_that_records_the_same_frame_of_the_same_pose_states_it_once():
-    inner = RecordingFramesPolicy(RIG_FRAMES)
-    policy = Sequential(ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
-    assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
-    assert keys.EE_POSE in inner.observations[0]
 
 
 def test_a_frame_codec_around_a_run_that_records_the_frame_of_another_pose_states_both():
