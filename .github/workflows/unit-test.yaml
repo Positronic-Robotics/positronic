@@ -70,7 +70,6 @@ jobs:
               - positronic/drivers/roboarm/tests/yam_pair_harness.py
               - positronic/drivers/roboarm/tests/test_arm_to_arm.py
               - positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py
-              - positronic/drivers/roboarm/tests/menagerie_i2rt_yam/**
               - positronic/assets/i2rt_yam/**
 
   core:
@@ -141,6 +140,9 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --locked
+
+      - name: Download the Menagerie YAM model
+        run: uv run --locked python -m mujoco_menagerie prefetch i2rt_yam
 
       - name: Run the YAM harness
         env:

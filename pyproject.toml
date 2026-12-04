@@ -225,8 +225,6 @@ conflicts = [
 [tool.uv.exclude-newer-package]
 # certifi 2026.10.23 removes the compromised eMudhra intermediate CAs.
 certifi = "2026-10-27T00:00:00Z"
-# mujoco-menagerie 2026.11.3 came out after `exclude-newer`.
-mujoco-menagerie = "2026-11-11T00:00:00Z"
 positronic = false
 configuronic = false
 pos3 = false
@@ -239,6 +237,8 @@ mujoco = "2026-11-12T00:00:00Z"
 mujoco-core = "2026-11-12T00:00:00Z"
 mujoco-studio = "2026-11-12T00:00:00Z"
 mujoco-studio-wasm = "2026-11-12T00:00:00Z"
+# mujoco-menagerie 2026.11.3 came out after `exclude-newer`.
+mujoco-menagerie = "2026-11-11T00:00:00Z"
 
 [tool.uv.sources]
 positronic-platform-client = { workspace = true }
@@ -400,10 +400,6 @@ include = [
     "positronic*",
     "pimm*",
 ]
-
-[tool.setuptools.exclude-package-data]
-# The test judge's model needs its meshes, which the wheel does not carry, so the wheel carries none of it.
-positronic = ["drivers/roboarm/tests/menagerie_i2rt_yam/*"]
 
 [tool.setuptools.package-data]
 # Include static assets and XML files needed at runtime
