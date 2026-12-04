@@ -1,0 +1,16 @@
+# A small one-arm robot for the tests of the values that every env server makes. It has two cameras, one camera set and
+# no model.
+descriptor: fake.one_arm_with_cameras
+root_in_rig_world: [0.3, 0.0, 0.2]
+arms:
+  main: {mount: [0.0, 0.0, 0.02], site: tip,
+         control_frame: {pos: [0.0, 0.0, 0.01], rot_wxyz: [1.0, 0.0, 0.0, 0.0]}}
+commands:
+  robot_command: {kind: joints}
+  target_grip: {kind: grip}
+cameras:
+  top_cam: {wire: image.exterior, parent: stand, pos: [0.0, 0.0, 1.0], rot_wxyz: [1.0, 0.0, 0.0, 0.0],
+            size: [64, 48], intrinsics: {fx: 50.0, fy: 50.0, cx: 31.5, cy: 23.5}}
+  wrist_cam: {wire: image.wrist, parent: link2, pos: [0.0, 0.0, 0.05], rot_wxyz: [1.0, 0.0, 0.0, 0.0],
+              size: [32, 24], intrinsics: {fx: 20.0, fy: 20.0, cx: 15.5, cy: 11.5}}
+camera_sets: {top: [top_cam]}

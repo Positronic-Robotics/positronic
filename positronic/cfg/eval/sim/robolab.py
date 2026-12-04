@@ -10,6 +10,7 @@ from positronic import keys
 from positronic.cfg.eval import env_server_address, number_trials, require_finite_positive, spec
 from positronic.drivers.roboarm.models import bundled_franka_model, bundled_yam_model
 from positronic.eval import Embodiment, Eval, Task
+from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.adapter import WireCommandAdapter
 from positronic.simulator.env_server.proxy import RemoteEnvControlSystem, remote_embodiment
 from positronic.simulator.robolab import keys as robolab_keys
@@ -157,7 +158,7 @@ def _robolab_eval(
 
     privileged = {
         SUBTASK_SIGNAL: proxy.privileged[robolab_keys.SUBTASK],
-        GT_STATE_SIGNAL: proxy.privileged[robolab_keys.GT_STATE],
+        GT_STATE_SIGNAL: proxy.privileged[protocol.GT_STATE],
     }
     return Eval(embodiment, tasks, privileged=privileged, done=proxy.done)
 

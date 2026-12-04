@@ -126,16 +126,18 @@ def _check_obs_contract(env: DroidEnv) -> None:
     print('  obs contract: OK (keys, camera set, shapes, dtypes, quat norm, grip range)')
 
 
+# TODO: Check the layout with ``wire_values.gt_state_problems`` when a generic RoboLab env serves a spec. The RoboLab
+# interpreter has only ``env_server`` on its path (``launcher.py``), so it cannot import ``spec`` through
+# ``wire_values``.
 def _check_gt_state(env: RobolabEnv, obs: dict, *, reset: bool) -> None:
     """The ``gt_state`` of one frame: every object's pose and contact flag, and bool progress."""
-    state = dict(obs[keys.GT_STATE])
-    objects = f'.{keys.GT_STATE_OBJECTS}.'
-    progress = f'.{keys.GT_STATE_PROGRESS}.'
+    state = dict(obs[protocol.GT_STATE])
+    progress = f'.{protocol.GT_STATE_PROGRESS}.'
     for name in env._objects:
-        pose = state.pop(f'{objects}{name}.{keys.GT_STATE_POSE}')
+        pose = state.pop(protocol.object_key(name, protocol.GT_STATE_POSE))
         assert isinstance(pose, np.ndarray) and pose.shape == (7,) and pose.dtype == np.float32, f'{name} pose {pose!r}'
         assert abs(float(np.linalg.norm(pose[3:])) - 1.0) < 1e-3, f'{name} quat norm {pose[3:]}'
-        contact = state.pop(f'{objects}{name}.{keys.GT_STATE_GRIPPER_CONTACT}')
+        contact = state.pop(protocol.object_key(name, protocol.GT_STATE_GRIPPER_CONTACT))
         assert isinstance(contact, bool), f'{name} contact {contact!r}'
         assert not (reset and contact), f'{name} touches the gripper on a reset frame, so it holds the prior trial'
     _status, completed, total, _score = obs[keys.SUBTASK]
@@ -155,7 +157,7 @@ def _check_gt_state_is_the_clones_own(env: RobolabEnv, obs: dict, slot: int) -> 
         pos, quat = env._world.get_pose(name, is_relative=True, env_id=slot)
         own = torch.cat([pos, quat]).cpu().numpy()
         own[:3] += env._ENV_IN_WORLD
-        recorded = obs[keys.GT_STATE][f'.{keys.GT_STATE_OBJECTS}.{name}.{keys.GT_STATE_POSE}']
+        recorded = obs[protocol.GT_STATE][protocol.object_key(name, protocol.GT_STATE_POSE)]
         assert np.allclose(recorded, own, atol=1e-5), f'clone {slot} reports {recorded} for {name}, not its own {own}'
 
 
@@ -354,23 +356,23 @@ def _check_a_clone_that_ends_first(env: DroidEnv) -> None:
     banana.write_root_velocity_to_sim(torch.zeros(1, 6, device=rl_env.device), env_ids=clone_1)
 
     # The last condition of BananaInBowlTask's one chain. RoboLab replaces the chain machine in the step that holds it.
-    placed = f'.{keys.GT_STATE_PROGRESS}.0.banana.1.object_in_container'
+    placed = f'.{protocol.GT_STATE_PROGRESS}.0.banana.1.object_in_container'
     best_score = 0.0
     placed_seen = False
     frames = []
     for _ in range(_HOLD_STEPS):
         frames = env.step(holds)[protocol.SLOTS]
         best_score = max(best_score, float(frames[1][protocol.FRAME_OBS][keys.SUBTASK][3]))
-        placed_seen |= frames[1][protocol.FRAME_OBS][keys.GT_STATE].get(placed) is True
+        placed_seen |= frames[1][protocol.FRAME_OBS][protocol.GT_STATE].get(placed) is True
         assert frames[0][protocol.FRAME_DONE] and not frames[0][protocol.FRAME_SUCCESS], 'clone 0 left its time-out'
         running = [slot for slot in range(2, env.num_slots) if frames[slot][protocol.FRAME_DONE]]
         assert not running, f'clones {running} ended, but only clones 0 and 1 had a reason to'
     assert best_score > 0, 'clone 1 made no subtask progress, so the step this checks never ran'
-    banana_pose = f'.{keys.GT_STATE_OBJECTS}.banana.{keys.GT_STATE_POSE}'
-    bowl_pose = f'.{keys.GT_STATE_OBJECTS}.bowl.{keys.GT_STATE_POSE}'
+    banana_pose = protocol.object_key('banana', protocol.GT_STATE_POSE)
+    bowl_pose = protocol.object_key('bowl', protocol.GT_STATE_POSE)
     gaps = [
         float(np.linalg.norm(state[banana_pose][:2] - state[bowl_pose][:2]))
-        for state in (frame[protocol.FRAME_OBS][keys.GT_STATE] for frame in frames)
+        for state in (frame[protocol.FRAME_OBS][protocol.GT_STATE] for frame in frames)
     ]
     assert gaps[1] < 0.5 * min(gaps[:1] + gaps[2:]), f'only clone 1 has its banana in its bowl; xy gaps {gaps}'
     for slot, frame in enumerate(frames):
@@ -746,7 +748,7 @@ def _check_yam_finger_contact(env: YamEnv) -> None:
     every_finger = set(yam_spec.CONTACT_GRIPPER[yam_spec.CONTACT_GRIPPERS])
     missing = sorted(f for f in every_finger if get_batch_contact_sensor(env._env.scene, f) is None)
     assert not missing, f'the scene has no batch contact sensor for the fingers {missing}'
-    contact_key = f'.{keys.GT_STATE_OBJECTS}.{_CONTACT_OBJECT}.{keys.GT_STATE_GRIPPER_CONTACT}'
+    contact_key = protocol.object_key(_CONTACT_OBJECT, protocol.GT_STATE_GRIPPER_CONTACT)
     sensed = {}
     for side, grips in zip(yam_spec.SIDES, ((1.0, 0.0), (0.0, 1.0)), strict=True):
         _reset(env, _TOKEN)
@@ -762,8 +764,9 @@ def _check_yam_finger_contact(env: YamEnv) -> None:
             _check_gt_state(env, obs, reset=False)
             fingers = _fingers_in_contact(env, _CONTACT_OBJECT)
             assert not fingers & other, f'the {side} hand holds the banana, but the fingers {fingers & other} sense it'
-            assert obs[keys.GT_STATE][contact_key] == bool(fingers), (
-                f'gt_state reads contact {obs[keys.GT_STATE][contact_key]}, but the fingers {fingers} sense the banana'
+            contact = obs[protocol.GT_STATE][contact_key]
+            assert contact == bool(fingers), (
+                f'gt_state reads contact {contact}, but the fingers {fingers} sense the banana'
             )
             contact_steps += bool(fingers)
             fingers_seen |= fingers

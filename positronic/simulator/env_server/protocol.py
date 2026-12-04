@@ -24,6 +24,8 @@ ACTION = 'action'
 ERROR = 'error'
 # How many slots the batch has, in the reset that starts a batch.
 BATCH_SIZE = 'batch_size'
+# The field of a reset token that names the task, in the token of each env server that a robot spec drives.
+TOKEN_TASK = 'task'
 # In a reset: reset this slot alone into the batch that runs, with the batch's own token.
 REFILL = 'refill'
 # The text the policy gets for a task, in each record an env answers ``tasks`` with.
@@ -87,6 +89,23 @@ OBS_EEF_QUAT = 'eef_quat'
 OBS_GRIP = 'grip'  # Closure in [0, 1].
 # An env answers the server one entry per slot under this field; the wire to a client carries one slot's frame.
 SLOTS = 'slots'
+# The ground truth of the scene beside the arm fields, as a flat dict from a suffix to its value:
+# ``.objects.<object>.pose`` as float32 [x, y, z, qw, qx, qy, qz] in the rig's world frame,
+# ``.objects.<object>.gripper_contact`` as a bool, and ``.progress.<subtask>.<group>.<index>.<condition>`` as a bool.
+# The servers count different gripper bodies for the contact. RoboLab counts the bodies of the contact gripper label
+# of the robot. MuJoCo counts each moving body of each gripper, so on the 2F-85 a touch on a knuckle counts too.
+# The env servers cannot import ``eval_vocabulary``. So the words below restate the layout of
+# ``eval_vocabulary.episode.GT_STATE_SIGNAL``, and a test keeps them the same.
+GT_STATE = 'gt_state'
+GT_STATE_OBJECTS = 'objects'
+GT_STATE_POSE = 'pose'
+GT_STATE_GRIPPER_CONTACT = 'gripper_contact'
+GT_STATE_PROGRESS = 'progress'
+
+
+def object_key(name: str, field: str) -> str:
+    """The key of ``field`` of the object ``name`` in a ``GT_STATE`` value."""
+    return f'.{GT_STATE_OBJECTS}.{name}.{field}'
 
 
 def single_arm_action(command: dict[str, Any], grip: float) -> dict[str, Any]:

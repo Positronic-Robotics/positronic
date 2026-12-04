@@ -4,7 +4,8 @@
 The adapter is the smart half: it maps the env's own task records into trial params, turns the Harness's
 commands into the env's raw action (owning what to hold between them), maps raw observations back to
 canonical signals — policy-facing and privileged ground-truth kept separate — and reads the terminal. Each
-benchmark ships one adapter (``vendors/``-style); the native ``MujocoSim`` fixture is the reference.
+benchmark ships one adapter (``vendors/``-style); the native ``MujocoSim`` fixture is the reference. ``SpecAdapter``
+is the base of the adapter of each env server that a robot spec drives.
 """
 
 from abc import ABC, abstractmethod
@@ -16,7 +17,9 @@ import numpy as np
 import pimm
 from positronic import geom, keys
 from positronic.drivers.roboarm import command as roboarm_command
-from positronic.simulator.env_server import protocol
+from positronic.simulator.env_server import protocol, wire_values
+from positronic.simulator.env_server.arm_observations import arm_observations
+from positronic.simulator.robot_spec import DataSpec, Engine, arm_channels, engine_value, grip_arms
 
 
 class EnvAdapter(ABC):
@@ -133,6 +136,20 @@ def _wire_command(cmd: Any) -> dict[str, Any]:
     return wire
 
 
+def control_frames(spec: DataSpec, engine: Engine) -> dict[str | None, geom.Transform3D]:
+    """The control frame of each arm of ``spec``, with the values for ``engine``, by channel arm name. An arm that gives
+    no control frame is at ``GRIPPER_SITE``."""
+    frames = {}
+    for arm in arm_channels(spec):
+        frame = spec.arms[arm.name].control_frame
+        if frame is None:
+            frames[arm.channel_arm] = geom.Transform3D.identity
+        else:
+            rotation = geom.Rotation.from_quat(engine_value(frame.rot_wxyz, engine))
+            frames[arm.channel_arm] = geom.Transform3D(np.array(engine_value(frame.pos, engine)), rotation)
+    return frames
+
+
 class _Measured(NamedTuple):
     """What the env last measured of one arm, in the frame it measures and drives."""
 
@@ -243,3 +260,24 @@ class WireCommandAdapter(EnvAdapter):
                 self._held.pop(name)
         pose = None if measured is None else measured.pose
         return _wire_command(_in_env_control_frame(cmd, self._channel_frame(name), pose))
+
+
+class SpecAdapter(WireCommandAdapter):
+    """The mappings between the canonical embodiment and an env server that runs the robot of ``spec`` on ``engine``.
+
+    ``camera_set`` names the entry of ``camera_sets`` that the server renders; None names every camera. Each subclass
+    gives the task records, the reset token, the privileged signals beside ``gt_state`` and the terminal of its server.
+    """
+
+    def __init__(self, spec: DataSpec, engine: Engine, camera_set: str | None):
+        super().__init__(control_frames(spec, engine), grip_arms(spec))
+        self._images = [camera.wire for camera in wire_values.cameras(spec, camera_set).values()]
+
+    def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
+        obs = arm_observations(raw_obs, self._arms, self._grip_arms, self._measure)
+        for wire in self._images:
+            obs[wire] = pimm.shared_memory.NumpySMAdapter.lazy_init(np.ascontiguousarray(raw_obs[wire]), None)
+        return obs
+
+    def privileged(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
+        return {protocol.GT_STATE: raw_obs[protocol.GT_STATE]}
