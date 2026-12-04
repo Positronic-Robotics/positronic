@@ -27,6 +27,7 @@ jobs:
       dependencies: ${{ github.event_name != 'pull_request' || steps.filter.outputs.dependencies == 'true' }}
       evals: ${{ github.event_name != 'pull_request' || steps.filter.outputs.evals == 'true' }}
       model-server: ${{ github.event_name != 'pull_request' || steps.filter.outputs.model-server == 'true' }}
+      yam: ${{ github.event_name != 'pull_request' || steps.filter.outputs.yam == 'true' }}
     steps:
       - id: filter
         if: github.event_name == 'pull_request'
@@ -57,6 +58,15 @@ jobs:
               - model_server/**
               - positronic/vendors/gr00t/**
               - utilities/check_model_server_package.py
+            yam:
+              - *dependencies
+              - positronic/drivers/roboarm/yam/**
+              - positronic/drivers/roboarm/models.py
+              - positronic/drivers/roboarm/tests/yam_harness.py
+              - positronic/drivers/roboarm/tests/menagerie_judge.py
+              - positronic/drivers/roboarm/tests/test_yam_harness.py
+              - positronic/drivers/roboarm/tests/menagerie_i2rt_yam/**
+              - positronic/assets/i2rt_yam/**
 
   core:
     needs: changes
@@ -93,6 +103,30 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
         run: uv run --locked --extra dream pytest --timeout=300 positronic/vendors/dream/tests/test_server.py
 
+
+  # Random commands and chain faults through the YAM driver, judged by the independent Menagerie YAM model.
+  yam-harness:
+    needs: changes
+    if: needs.changes.outputs.yam == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable caching
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv venv --python 3.13
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Run the YAM harness
+        env:
+          YAM_HARNESS_CASES: 100
+        run: uv run pytest -n 4 --timeout=600 positronic/drivers/roboarm/tests/test_yam_harness.py
   gstreamer:
     needs: changes
     if: needs.changes.outputs.code == 'true'
