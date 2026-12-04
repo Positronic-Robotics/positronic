@@ -335,9 +335,34 @@ def test_a_paced_clock_runs_ahead_of_its_rate_by_its_credit_and_no_more(executor
     now[0] = 1_000_000_000
     runtime.hold_pace()
     assert wall == [100_000_000_000]
-    now[0] = 1_500_000_000
+    for clock_ns in (1_500_000_000, 2_000_000_000):
+        now[0] = clock_ns
+        runtime.hold_pace()
+        assert wall == [100_000_000_000]
+    now[0] = 2_500_000_000
     runtime.hold_pace()
     assert wall == [101_000_000_000]
+
+
+def test_a_paced_clock_that_jumps_past_its_credit_after_a_slow_stretch_waits(executors, monkeypatch):
+    wall = _fake_wall(monkeypatch)
+    runtime, now = executors(max_real_time_factor=0.5)
+    wall[0] = 100_000_000_000
+    now[0] = 1_000_000_000
+    runtime.hold_pace()
+    now[0] = 4_000_000_000
+    runtime.hold_pace()
+    assert wall == [104_000_000_000]
+
+
+def test_a_paced_clock_counts_the_wall_time_of_a_long_tick_toward_its_rate(executors, monkeypatch):
+    wall = _fake_wall(monkeypatch)
+    runtime, now = executors(max_real_time_factor=1.0)
+    for step in range(1, 4):
+        wall[0] = step * 3_000_000_000
+        now[0] = step * 2_000_000_000
+        runtime.hold_pace()
+        assert wall == [step * 3_000_000_000]
 
 
 def test_a_paced_clock_counts_the_charged_time_of_a_call(executors, monkeypatch):

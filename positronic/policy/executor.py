@@ -256,8 +256,9 @@ class _Pace:
         """The wall time to wait before the clock may pass ``clock_ns``."""
         wall_ns = time.monotonic_ns()
         if clock_ns != self._clock_ns:
+            # The wall time of the advance itself counts toward its own pace, so the credit is clipped after it.
             earliest_ns = wall_ns - round(_PACE_CREDIT_NS / self._factor)
-            self._due_wall_ns = max(self._due_wall_ns, earliest_ns) + round((clock_ns - self._clock_ns) / self._factor)
+            self._due_wall_ns = max(self._due_wall_ns + round((clock_ns - self._clock_ns) / self._factor), earliest_ns)
             self._clock_ns = clock_ns
         return max(0.0, (self._due_wall_ns - wall_ns) / 1e9)
 
