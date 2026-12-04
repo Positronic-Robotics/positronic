@@ -9,6 +9,8 @@ Run a check script on a RoboLab-capable box as the launcher runs ``serve.py`` (A
 
     PYTHONPATH=positronic/simulator/env_server \
         uv run --extra isaac50 --project <robolab clone> positronic/simulator/robolab/droid_validate.py --headless
+
+The script of a robot from another package also puts the directory of its robot module on ``PYTHONPATH``.
 """
 
 import argparse
