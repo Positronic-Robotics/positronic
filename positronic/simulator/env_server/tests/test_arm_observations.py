@@ -84,12 +84,16 @@ def test_measure_gets_the_joints_of_its_arm():
 def test_an_arm_state_of_six_joints_records_as_a_yam_state():
     pose = geom.Transform3D(np.array([0.1, 0.2, 0.3]), geom.Rotation.from_euler([0.1, 0.2, 0.3]))
     arm, yam = ArmState(6), YamState()
-    for state in (arm, yam):
-        state.encode(np.arange(6), np.full(6, 0.5), pose, RobotStatus.AVAILABLE)
+    arm.encode(np.arange(6), np.full(6, 0.5), pose, RobotStatus.AVAILABLE)
+    yam.encode(np.arange(6), np.full(6, 0.5), pose, RobotStatus.AVAILABLE, at_reach_limit=False)
 
-    np.testing.assert_array_equal(arm.array, yam.array)
-    for name, value in Serializers.robot_state(arm).items():
-        np.testing.assert_array_equal(value, Serializers.robot_state(yam)[name])
+    arm_record, yam_record = Serializers.robot_state(arm), Serializers.robot_state(yam)
+    # An env server does not tell the reach limit; the YAM driver does.
+    assert arm_record.pop(keys.AT_REACH_LIMIT_SUFFIX) is None
+    assert yam_record.pop(keys.AT_REACH_LIMIT_SUFFIX) is False
+    assert arm_record.keys() == yam_record.keys()
+    for name, value in arm_record.items():
+        np.testing.assert_array_equal(value, yam_record[name])
 
 
 def test_an_arm_state_crosses_shared_memory_with_its_joint_count():

@@ -275,7 +275,6 @@ class YamState(State, pimm.shared_memory.NumpySMAdapter):
     DQ_OFFSET = Q_OFFSET + 6
     EE_POSE_OFFSET = DQ_OFFSET + 6
     STATUS_OFFSET = EE_POSE_OFFSET + 7
-    # 1 at the reach limit, 0 inside it, NaN for a source that does not tell
     AT_REACH_LIMIT_OFFSET = STATUS_OFFSET + 1
     TOTAL = AT_REACH_LIMIT_OFFSET + 1
 
@@ -303,19 +302,18 @@ class YamState(State, pimm.shared_memory.NumpySMAdapter):
         return RobotStatus(int(self.array[YamState.STATUS_OFFSET]))
 
     @property
-    def at_reach_limit(self) -> bool | None:
-        value = self.array[YamState.AT_REACH_LIMIT_OFFSET]
-        return None if np.isnan(value) else bool(value)
+    def at_reach_limit(self) -> bool:
+        return bool(self.array[YamState.AT_REACH_LIMIT_OFFSET])
 
     def encode(
-        self, q: np.ndarray, dq: np.ndarray, ee_pose: geom.Transform3D, status: RobotStatus, at_reach_limit: bool | None
+        self, q: np.ndarray, dq: np.ndarray, ee_pose: geom.Transform3D, status: RobotStatus, at_reach_limit: bool
     ):
         self.array[YamState.Q_OFFSET : YamState.Q_OFFSET + 6] = q
         self.array[YamState.DQ_OFFSET : YamState.DQ_OFFSET + 6] = dq
         self.array[YamState.EE_POSE_OFFSET : YamState.EE_POSE_OFFSET + 3] = ee_pose.translation
         self.array[YamState.EE_POSE_OFFSET + 3 : YamState.EE_POSE_OFFSET + 7] = ee_pose.rotation.as_quat
         self.array[YamState.STATUS_OFFSET] = status.value
-        self.array[YamState.AT_REACH_LIMIT_OFFSET] = np.nan if at_reach_limit is None else float(at_reach_limit)
+        self.array[YamState.AT_REACH_LIMIT_OFFSET] = at_reach_limit
 
 
 @runtime_checkable
