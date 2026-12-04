@@ -684,11 +684,13 @@ from pathlib import Path
 
 import numpy as np
 
-from positronic.simulator.mujoco_env.tests.fakes import fake_env
+from positronic import keys
+from positronic.simulator.env_server import protocol
+from positronic.simulator.mujoco_env.tests.fakes import fake_env, reset, token
 
-served = fake_env(Path(sys.argv[1]))
-obs = served.reset({'task': 'lift_cube', 'seed': 3, 'extras': ['image.exterior.depth']})['slots'][0]['obs']
-image, depth = obs['image.exterior'], obs['image.exterior.depth']
+depth_key = keys.EXTERIOR_IMAGE + protocol.DEPTH_SUFFIX
+obs = reset(fake_env(Path(sys.argv[1])), token(extras=(depth_key,)))[protocol.FRAME_OBS]
+image, depth = obs[keys.EXTERIOR_IMAGE], obs[depth_key]
 red = (image[..., 0].astype(int) - image[..., 1] > 60).sum()
 print(json.dumps({
     'shape': image.shape,
@@ -741,11 +743,12 @@ import json
 import sys
 from pathlib import Path
 
-from positronic.simulator.mujoco_env.tests.fakes import fake_env
+from positronic import keys
+from positronic.simulator.env_server import protocol
+from positronic.simulator.mujoco_env.tests.fakes import fake_env, reset, token
 
-served = fake_env(Path(sys.argv[1]))
-obs = served.reset({'task': 'lift_cube', 'seed': 3, 'extras': ['image.exterior.depth']})['slots'][0]['obs']
-depth = obs['image.exterior.depth']
+depth_key = keys.EXTERIOR_IMAGE + protocol.DEPTH_SUFFIX
+depth = reset(fake_env(Path(sys.argv[1])), token(extras=(depth_key,)))[protocol.FRAME_OBS][depth_key]
 print(json.dumps({'sky': depth[: depth.shape[0] // 2].tolist(), 'floor': depth[-1].tolist()}))
 """
 
@@ -774,12 +777,17 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
+from positronic import keys
+from positronic.simulator.env_server import protocol
 from positronic.simulator.mujoco_env import build
-from positronic.simulator.mujoco_env.tests.fakes import fake_env
+from positronic.simulator.mujoco_env.tests.fakes import fake_env, token
+from positronic.simulator.robot_spec.spec import Intrinsics
 
 served = fake_env(Path(sys.argv[1]))
-frame = served.reset({'task': 'lift_cube', 'seed': 3, 'extras': ['image.exterior.depth']})
-depth, k = frame['slots'][0]['obs']['image.exterior.depth'], frame['robot_meta']['image.exterior.intrinsics']
+depth_key = keys.EXTERIOR_IMAGE + protocol.DEPTH_SUFFIX
+frame = served.reset(token(extras=(depth_key,)))
+depth = protocol.slot_frame(frame, 0)[protocol.FRAME_OBS][depth_key]
+k = Intrinsics.model_validate(frame[protocol.FRAME_ROBOT_META][keys.EXTERIOR_IMAGE + protocol.INTRINSICS_SUFFIX])
 model, data = served._scene.model, served._scene.data
 camera = model.camera(build.CAMERA_PREFIX + 'top_cam').id
 origin, rot = data.cam_xpos[camera], data.cam_xmat[camera].reshape(3, 3)
@@ -787,7 +795,7 @@ drawn = np.array([1, 1, 1, 0, 0, 0], np.uint8)  # the geom groups that the rende
 errors = []
 for u, v in [(3, 3), (60, 5), (5, 44), (58, 42), (20, 30), (45, 15)]:
     z = depth[v, u] / 1000.0
-    point = origin + rot @ (z * np.array([(u - k['cx']) / k['fx'], -(v - k['cy']) / k['fy'], -1.0]))
+    point = origin + rot @ (z * np.array([(u - k.cx) / k.fx, -(v - k.cy) / k.fy, -1.0]))
     reach = np.linalg.norm(point - origin)
     hit = mujoco.mj_ray(model, data, origin, (point - origin) / reach, drawn, 1, -1, np.zeros(1, np.int32))
     errors.append(abs(hit - reach))
@@ -826,23 +834,23 @@ import mujoco
 import numpy as np
 
 from positronic import geom
+from positronic.simulator.env_server import protocol
 from positronic.simulator.mujoco_env import build
-from positronic.simulator.mujoco_env.tests.fakes import fake_env
+from positronic.simulator.mujoco_env.tests.fakes import fake_env, joints_command, token
+from positronic.simulator.robot_spec.spec import Intrinsics
 
 name, key, wire, arm = sys.argv[1:5]
 served = fake_env(Path(name))
-extras = [wire + '.depth'] + ([wire + '.pose'] if arm else [])
-frame = served.reset({'task': 'lift_cube', 'seed': 3, 'extras': extras})
-obs, robot_meta = frame['slots'][0]['obs'], frame['robot_meta']
+depth_key, pose_key = wire + protocol.DEPTH_SUFFIX, wire + protocol.POSE_SUFFIX
+frame = served.reset(token(extras=(depth_key, pose_key) if arm else (depth_key,)))
+obs, robot_meta = protocol.slot_frame(frame, 0)[protocol.FRAME_OBS], frame[protocol.FRAME_ROBOT_META]
 if arm:
-    q = obs[f'joint_pos.{arm}'] + 0.3 * np.array([1.0, 0.5, 0.5, 0.3, 0.3, 0.3])
-    served.step({0: {f'robot_command.{arm}': {'type': 'joint_pos', 'q': q.astype(np.float64)}}})
+    q = obs[protocol.arm_channel(protocol.OBS_JOINT_POS, arm)] + 0.3 * np.array([1.0, 0.5, 0.5, 0.3, 0.3, 0.3])
+    served.step({0: {protocol.arm_channel(protocol.ROBOT_COMMAND, arm): joints_command(q)}})
     for _ in range(50):
-        obs = served.step({0: {}})['slots'][0]['obs']
-depth, k = obs[wire + '.depth'], robot_meta[wire + '.intrinsics']
-pose = geom.Transform3D.from_vector(
-    np.array(obs[wire + '.pose'] if arm else robot_meta[wire + '.pose']), geom.Rotation.Representation.QUAT
-)
+        obs = protocol.slot_frame(served.step({0: {}}), 0)[protocol.FRAME_OBS]
+depth, k = obs[depth_key], Intrinsics.model_validate(robot_meta[wire + protocol.INTRINSICS_SUFFIX])
+pose = geom.Transform3D.from_vector(np.array((obs if arm else robot_meta)[pose_key]), geom.Rotation.Representation.QUAT)
 model, data = served._scene.model, served._scene.data
 camera = model.camera(build.CAMERA_PREFIX + key).id
 origin, rot = data.cam_xpos[camera], data.cam_xmat[camera].reshape(3, 3)
@@ -854,8 +862,8 @@ for u in np.linspace(0.2 * width, 0.8 * width, 7).astype(int):
         if depth[v, u] == 0:
             continue
         z = depth[v, u] / 1000.0
-        point = pose(np.array([z * (u - k['cx']) / k['fx'], z * (v - k['cy']) / k['fy'], z]))
-        ray = rot @ np.array([(u - k['cx']) / k['fx'], -(v - k['cy']) / k['fy'], -1.0])
+        point = pose(np.array([z * (u - k.cx) / k.fx, z * (v - k.cy) / k.fy, z]))
+        ray = rot @ np.array([(u - k.cx) / k.fx, -(v - k.cy) / k.fy, -1.0])
         ray /= np.linalg.norm(ray)
         hit = mujoco.mj_ray(model, data, origin, ray, drawn, 1, -1, np.zeros(1, np.int32))
         errors.append(float(np.linalg.norm(point - (origin + hit * ray))))

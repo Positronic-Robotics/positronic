@@ -24,9 +24,6 @@ from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.adapter import EnvAdapter
 from positronic.simulator.env_server.client import EnvConnection
 
-# The serializer of each kind of key that a camera can send beside its image each step.
-_CAMERA_EXTRAS = {keys.DEPTH_SUFFIX: Serializers.camera_images, keys.POSE_SUFFIX: None}
-
 # Pacing before the first reset, when the env's ``control_dt`` is still unknown. Only sets the instant the
 # first reset lands at, then the env's reported ``control_dt`` takes over.
 _IDLE_DT = 0.1
@@ -164,6 +161,10 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
             self.done.emit(payload)
             self._active = False
         return result
+
+
+# The serializer of each kind of key that a camera can send beside its image each step.
+_CAMERA_EXTRAS = {keys.DEPTH_SUFFIX: Serializers.camera_images, keys.POSE_SUFFIX: None}
 
 
 def remote_embodiment(
