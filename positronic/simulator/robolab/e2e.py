@@ -1,6 +1,6 @@
 """End-to-end check that the RoboLab env server works: replay recorded demos over the socket.
 
-``validate.py`` checks the command transform's *algebra* in-process. This drives the **real boundary**:
+``droid_validate.py`` checks the command transform's *algebra* in-process. This drives the **real boundary**:
 positronic launches the env-server subprocess (RoboLab's own Isaac Lab interpreter) and replays a recorded
 demo's raw joint-position actions through the actual socket — the ``joint_pos`` path is a bit-identical
 passthrough to the 8-dim ``[q1..q7, gripper]`` action RoboLab's own replay feeds its jointpos env. The gate
