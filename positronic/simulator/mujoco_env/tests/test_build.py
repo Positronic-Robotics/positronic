@@ -28,16 +28,6 @@ MODELS = FAKE.with_name('models')
 pytestmark = pytest.mark.filterwarnings('error')
 
 
-def _write_spec(tmp_path: Path, edit: Callable[[dict[str, Any]], Any] = lambda raw: None) -> Path:
-    raw = yaml.safe_load(FAKE.read_text())
-    edit(raw)
-    if not (tmp_path / 'models').exists():
-        shutil.copytree(MODELS, tmp_path / 'models')
-    path = tmp_path / 'edited.robot.yaml'
-    path.write_text(yaml.safe_dump(raw, sort_keys=False))
-    return path
-
-
 def _build(path: Path) -> build.Robot:
     return build.build(robot_spec.load(path), str(path), path.parent)
 
@@ -114,6 +104,16 @@ def test_each_arm_base_is_at_its_mount_moved_by_the_model_base():
         prefix = mujoco_entry.arms[name].prefix
         np.testing.assert_allclose(data.body(f'{prefix}base').xpos, root + np.array(arm.mount) + base, atol=1e-9)
         np.testing.assert_allclose(data.body(f'{prefix}base').xquat, (1.0, 0.0, 0.0, 0.0), atol=1e-9, err_msg=name)
+
+
+def _write_spec(tmp_path: Path, edit: Callable[[dict[str, Any]], Any] = lambda raw: None) -> Path:
+    raw = yaml.safe_load(FAKE.read_text())
+    edit(raw)
+    if not (tmp_path / 'models').exists():
+        shutil.copytree(MODELS, tmp_path / 'models')
+    path = tmp_path / 'edited.robot.yaml'
+    path.write_text(yaml.safe_dump(raw, sort_keys=False))
+    return path
 
 
 def test_a_rotated_model_base_turns_the_arm(tmp_path):
@@ -424,18 +424,6 @@ def test_a_problem_names_the_value_of_an_enum_option_as_the_model_file_writes_it
     ]
 
 
-def _drop(*path: str) -> Callable[[dict[str, Any]], None]:
-    def edit(raw: dict[str, Any]) -> None:
-        for part in path[:-1]:
-            raw = raw[part]
-        del raw[path[-1]]
-
-    return edit
-
-
-_ENTRY = ('models', 'mujoco')
-
-
 def test_the_mujoco_entry_of_the_fake_spec_has_every_part():
     entry = mujoco_spec.entry(robot_spec.load(FAKE), str(FAKE))
 
@@ -451,6 +439,18 @@ def test_the_fields_of_each_kind_of_command_are_the_fields_of_a_mujoco_command()
         mujoco_spec.MujocoCommand.model_fields
     )
     assert set(mujoco_spec.COMMAND_FIELDS) == set(CommandKind)
+
+
+def _drop(*path: str) -> Callable[[dict[str, Any]], None]:
+    def edit(raw: dict[str, Any]) -> None:
+        for part in path[:-1]:
+            raw = raw[part]
+        del raw[path[-1]]
+
+    return edit
+
+
+_ENTRY = ('models', 'mujoco')
 
 
 @pytest.mark.parametrize(
