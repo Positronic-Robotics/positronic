@@ -87,13 +87,6 @@ class _Grip:
         return float(np.clip((held - self.open) / (self.closed - self.open), 0.0, 1.0))
 
 
-def _grip(model: mujoco.MjModel, binding: build.Binding, command: mujoco_spec.MujocoCommand) -> _Grip:
-    actuator = model.actuator(binding.actuators[0]).id
-    low, high = model.actuator_ctrlrange[actuator]
-    closed = high if command.closed is None else command.closed
-    return _Grip(actuator, low if abs(closed - low) > abs(closed - high) else high, closed)
-
-
 class _Arm:
     """The parts of one arm in the compiled scene."""
 
@@ -122,6 +115,13 @@ class _Arm:
 
 class _Scene:
     """The robot of a spec built on the scene of one task, compiled, with a renderer for each camera."""
+
+    @staticmethod
+    def _grip(model: mujoco.MjModel, binding: build.Binding, command: mujoco_spec.MujocoCommand) -> _Grip:
+        actuator = model.actuator(binding.actuators[0]).id
+        low, high = model.actuator_ctrlrange[actuator]
+        closed = high if command.closed is None else command.closed
+        return _Grip(actuator, low if abs(closed - low) > abs(closed - high) else high, closed)
 
     @staticmethod
     def _moving_gripper_bodies(model: mujoco.MjModel, site_body: int) -> set[int]:
@@ -160,7 +160,7 @@ class _Scene:
         for arm in robot_spec.arm_channels(spec):
             grip = None
             if arm.channel_arm in grips:
-                grip = _grip(self.model, robot.bindings[arm.grip], robot.entry.commands[arm.grip])
+                grip = self._grip(self.model, robot.bindings[arm.grip], robot.entry.commands[arm.grip])
             self.arms.append(_Arm(self.model, arm, robot.bindings[arm.command], grip))
         site_bodies = [self.model.site_bodyid[arm.site_id] for arm in self.arms]
         self.moving_gripper_bodies = frozenset(

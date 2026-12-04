@@ -148,9 +148,6 @@ def test_a_server_on_the_oldest_websockets_frees_the_slot_of_a_client_that_drops
     assert frame[protocol.FRAME_OBS] == 0
 
 
-# Whether the interpreter of the server can import positronic.
-_FINDS_POSITRONIC = "import importlib.util; print(importlib.util.find_spec('positronic') is not None)"
-
 # Opens a GL context with the backend that the server takes.
 _OPENS_GL = 'import mujoco; mujoco.GLContext(8, 8).free()'
 
@@ -165,6 +162,10 @@ def _server_gl_opens() -> bool:
 _RENDERS = pytest.mark.skipif(
     sys.platform == 'darwin' and not _server_gl_opens(), reason='the GL backend of the server opens no context here'
 )
+
+
+# Whether the interpreter of the server can import positronic.
+_FINDS_POSITRONIC = "import importlib.util; print(importlib.util.find_spec('positronic') is not None)"
 
 
 @_RENDERS
