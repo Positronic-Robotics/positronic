@@ -41,7 +41,7 @@
 - The WebXR server refuses a TLS file that a user other than this user and root can change, through the file itself or a directory or a link on the way to it. It also refuses a TLS key that all users can read. `--webxr.ssl_keyfile` and `--webxr.ssl_certfile` give a key and a certificate, both or neither, and the server refuses a given path with no file. With neither, the server uses `key.pem` and `cert.pem` in the working directory when both exist, else the automatic pair of its port in the temporary directory
 
 ### Runtime
-- A control system that ends on `KeyboardInterrupt` answers none of the calls that it did not reach. An interrupt can land inside a call to the manager process, and the next read on that connection gets the reply of that call. Before, the answers with `HandlerStopped` read such a reply as a call, and the run ended on an `AttributeError` in place of the interrupt
+- A run that SIGINT stops ends on `KeyboardInterrupt`. Before, a control system with a call handler could end the run on an `AttributeError` when the interrupt landed inside a call to the manager process
 
 ### Vendors
 - The LeRobot 0.3.3 export gives one frame for an episode of one step. Before, it gave no frame
