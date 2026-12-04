@@ -10,6 +10,7 @@ Run many cases and print what the judge found: ``uv run --locked python -m posit
 
 import argparse
 import dataclasses
+import functools
 import json
 import logging
 import multiprocessing
@@ -17,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -29,9 +30,13 @@ from positronic.drivers.roboarm import RobotStatus, State, command
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Nearest, Source, Verdict, judge
 from positronic.drivers.roboarm.yam import driver as yam
+from positronic.drivers.roboarm.yam.guard import yam_box
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
 from positronic.drivers.utils import MoveStatus
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
+
+if TYPE_CHECKING:
+    import shared_kinematics as sk  # pyright: ignore[reportMissingImports]
 
 # The joint ranges of the i2rt YAM arm, and the limits that its chain reports: the ranges widened by 0.15 rad.
 JOINT_RANGES = np.array([
@@ -43,12 +48,14 @@ JOINT_RANGES = np.array([
     [-2.0944, 2.0944],
 ])
 CHAIN_LIMITS = JOINT_RANGES + np.array([-0.15, 0.15])
-# The right arm of the bimanual YAM station, in the world frame of the bimanual embodiment
+# The arms of the bimanual YAM station, in the world frame of the bimanual embodiment
 RIGHT_MOUNT = geom.Transform3D(np.array([0.30, -0.305, 0.3125]))
+LEFT_MOUNT = geom.Transform3D(np.array([0.30, 0.305, 0.3125]))
 DESK_Z = 0.30  # the desk top of the bimanual YAM station
 # The sides of the work space of the right arm: the mid plane between the two arms, and the desk top
 MID_PLANE = HalfSpace('mid_plane', (0.0, -1.0, 0.0), 0.0)
-RIGHT_ARM_SIDES = (MID_PLANE, HalfSpace('desk', (0.0, 0.0, 1.0), -DESK_Z))
+DESK_TOP = HalfSpace('desk', (0.0, 0.0, 1.0), -DESK_Z)
+RIGHT_ARM_SIDES = (MID_PLANE, DESK_TOP)
 SAG_JOINT = 1  # joint 2 carries the arm against gravity
 
 
@@ -187,8 +194,8 @@ def _random_rotation(rng: np.random.Generator, tilt_rad: float) -> geom.Rotation
     return tilt * down
 
 
-def _step(kind: Kind, rng: np.random.Generator) -> command.CommandType:
-    mount, desk_z = RIGHT_MOUNT, DESK_Z
+def _step(kind: Kind, rng: np.random.Generator, mount: geom.Transform3D) -> command.CommandType:
+    desk_z = DESK_Z
     side = -1.0 if mount.translation[1] < 0 else 1.0  # the side of the mid plane that the arm sits on
     match kind:
         case Kind.JOINTS | Kind.BLOCKING:
@@ -215,19 +222,28 @@ def _step(kind: Kind, rng: np.random.Generator) -> command.CommandType:
             return command.JointPosition(q)
 
 
-def random_case(seed: int) -> Case:
-    """A case of streamed and blocking commands at 5 to 30 Hz, with grip commands and the faults of a real chain."""
+# How often each kind of step comes, in the order of ``Kind``
+KIND_WEIGHTS = (3, 2, 3, 2, 3, 2, 1, 1)
+
+
+def random_case(
+    seed: int, mount: geom.Transform3D = RIGHT_MOUNT, weights: tuple[float, ...] = KIND_WEIGHTS, duration_s: float = 0.0
+) -> Case:
+    """A case of streamed and blocking commands at 5 to 30 Hz, with grip commands and the faults of a real chain.
+
+    The case lasts ``duration_s``, or 3 to 8 s where it is 0.
+    """
     rng = np.random.default_rng(seed)
-    duration_s = float(rng.uniform(3.0, 8.0))
+    duration_s = duration_s or float(rng.uniform(3.0, 8.0))
     steps, t = [], 0.0
     kinds = list(Kind)
-    weights = np.array([3, 2, 3, 2, 3, 2, 1, 1], dtype=np.float64)
+    p = np.asarray(weights, dtype=np.float64) / np.sum(weights)
     while t < duration_s:
-        kind = kinds[rng.choice(len(kinds), p=weights / weights.sum())]
+        kind = kinds[rng.choice(len(kinds), p=p)]
         rate_hz = rng.uniform(5.0, 30.0)
         for _ in range(1 if kind == Kind.BLOCKING else int(rng.integers(1, 20))):
             grip = float(rng.random()) if rng.random() < 0.2 else None
-            steps.append(Step(t, kind, _step(kind, rng), grip))
+            steps.append(Step(t, kind, _step(kind, rng, mount), grip))
             t += 1.0 / rate_hz
     return Case(seed, tuple(steps), random_faults(rng, duration_s), duration_s)
 
@@ -235,8 +251,8 @@ def random_case(seed: int) -> Case:
 class _Run:
     """The driver on its ports, on a mock clock."""
 
-    def __init__(self, case: Case, world: pimm.World, robot_kwargs: dict[str, Any]):
-        self.clock = MockClock()
+    def __init__(self, case: Case, world: pimm.World, robot_kwargs: dict[str, Any], clock: MockClock | None = None):
+        self.clock = MockClock() if clock is None else clock
         self.rng = np.random.default_rng(case.seed + 1)
         self.chain = FaultyChain(self.clock, case.faults, np.random.default_rng(case.seed + 2))
         self.commands = ManualCommandReceiver()
@@ -258,16 +274,22 @@ class _Run:
 
         self.ended = False
 
-    def tick(self) -> None:
-        """Run the driver to its next sleep, or mark the run ``ended`` when the driver returns."""
+    def wait(self) -> float:
+        """Run the driver to its next sleep, and return how long it sleeps, late ticks counted. Mark the run ``ended``
+        when the driver returns."""
         try:
             wait = next(self.loop)
         except StopIteration:
             self.ended = True
-            return
-        if isinstance(wait, pimm.Sleep):
-            late = self.rng.random() < self.faults.late_tick_rate
-            self.clock.advance(wait.seconds + (self.faults.late_tick_s if late else 0.0))
+            return 0.0
+        if not isinstance(wait, pimm.Sleep):
+            return 0.0
+        late = self.rng.random() < self.faults.late_tick_rate
+        return wait.seconds + (self.faults.late_tick_s if late else 0.0)
+
+    def tick(self) -> None:
+        """Run the driver to its next sleep, and advance the clock past it."""
+        self.clock.advance(self.wait())
 
     def run_for(self, seconds: float, until: Callable[[], bool] = lambda: False) -> None:
         """Tick for up to ``seconds`` of the mock clock, until ``until`` holds or the run ends."""
@@ -279,9 +301,13 @@ class _Run:
     def _busy(state: State | DeviceFault) -> bool:
         return isinstance(state, State) and state.status == RobotStatus.BUSY
 
+    def settled(self) -> bool:
+        """Whether the driver reports a state that is not busy: a ready arm, or a fault."""
+        return bool(self.states.emitted) and not self._busy(self.states.emitted[-1][1])
+
     def ready(self) -> None:
-        """Tick up to 30 s until the driver reports a state that is not busy: a ready arm, or a fault."""
-        self.run_for(30.0, until=lambda: bool(self.states.emitted) and not self._busy(self.states.emitted[-1][1]))
+        """Tick up to 30 s until the driver ``settled``."""
+        self.run_for(30.0, until=self.settled)
 
     def apply(self, step: Step) -> MoveStatus | Exception | None:
         """Send ``step`` to the driver; a blocking step waits up to 10 s and gives the answer."""
@@ -334,18 +360,31 @@ class Summary:
     """What the judge found in one case."""
 
     seed: int
+    guard: bool
     samples: int
     contacts_sent: int  # the samples past a side at the joints that the driver sent
     contacts_arm: int  # the samples past a side where the arm was
     nearest: dict[str, Nearest]  # by side name
 
 
-def summary(seed: int) -> Summary:
-    """Run and judge the case of ``seed``."""
-    trace = run_case(random_case(seed), base_pose=RIGHT_MOUNT)
+def guard_box() -> 'sk.Box':
+    """The sides of the right arm as the box of the YAM guard, with the YAM clearances: the mid plane is a virtual side,
+    the desk a surface."""
+    import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    return yam_box([
+        sk.Side(name=s.name, kind='virtual' if s is MID_PLANE else 'surface', n=s.normal, d=s.offset)
+        for s in RIGHT_ARM_SIDES
+    ])
+
+
+def summary(seed: int, guard: bool) -> Summary:
+    """Run and judge the case of ``seed``, with the YAM guard when ``guard``."""
+    trace = run_case(random_case(seed), base_pose=RIGHT_MOUNT, box=guard_box() if guard else None)
     verdict = judge_trace(trace, MenagerieYam(RIGHT_MOUNT))
     return Summary(
         seed=seed,
+        guard=guard,
         samples=len(trace.times),
         contacts_sent=sum(c.source is Source.SENT for c in verdict.contacts),
         contacts_arm=sum(c.source is Source.ARM for c in verdict.contacts),
@@ -358,12 +397,13 @@ def main() -> None:
     parser.add_argument('--cases', type=int, default=100)
     parser.add_argument('--first-seed', type=int, default=0)
     parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--guard', action='store_true', help='run the YAM guard with the sides of the harness')
     parser.add_argument('--out', type=Path, help='write one JSON line per case to this file')
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)  # a case refuses commands and loses its chain by design
     seeds = range(args.first_seed, args.first_seed + args.cases)
     with multiprocessing.Pool(args.workers) as pool:
-        rows = pool.map(summary, seeds)
+        rows = pool.map(functools.partial(summary, guard=args.guard), seeds)
     if args.out:
         with open(args.out, 'w') as out:
             out.writelines(json.dumps(dataclasses.asdict(row)) + '\n' for row in rows)
