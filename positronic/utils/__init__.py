@@ -2,6 +2,7 @@ import importlib.metadata
 import logging
 import os
 import platform
+import re
 import socket
 import sys
 import threading
@@ -260,6 +261,41 @@ def _environment(add_uv_lock: bool) -> dict:
     return environment
 
 
+# Run metadata blanks the value of a command-line flag, or of a quoted literal in a diff line, when the name holds
+# one of these words: `--policy.headers.Modal-Key=...`, `--policy.api_key ...`, `API_TOKEN = "..."`.
+_SECRET_WORDS = frozenset({'headers', 'token', 'key', 'password'})
+REDACTED = '<redacted>'
+_NAMED_LITERAL = re.compile(r"""(['"]?)([\w.-]+)\1([ \t]*[:=][ \t]*)(['"])[^'"\n]*\4""")
+
+
+def _names_a_secret(name: str) -> bool:
+    return not _SECRET_WORDS.isdisjoint(re.split(r'[._-]', name.lower()))
+
+
+def _redact_command(argv: Sequence[str]) -> list[str]:
+    """``argv`` with `REDACTED` as the value of each flag that names a secret."""
+    redacted, value_is_secret = [], False
+    for arg in argv:
+        flag, sep, _ = arg.partition('=')
+        if value_is_secret and not arg.startswith('-'):
+            arg = REDACTED
+        elif sep and flag.startswith('--') and _names_a_secret(flag):
+            arg = f'{flag}={REDACTED}'
+        value_is_secret = not sep and arg.startswith('--') and _names_a_secret(arg)
+        redacted.append(arg)
+    return redacted
+
+
+def _redact_diff(diff: str) -> str:
+    """``diff`` with `REDACTED` in each quoted literal that a line gives to a secret name."""
+
+    def redact(match: re.Match[str]) -> str:
+        quote, name, sep, value_quote = match.groups()
+        return f'{quote}{name}{quote}{sep}{value_quote}{REDACTED}{value_quote}' if _names_a_secret(name) else match[0]
+
+    return _NAMED_LITERAL.sub(redact, diff)
+
+
 def run_metadata(
     patterns: list[str] | None = None, add_git_diff: bool = True, add_uv_lock: bool = True, packages: Sequence[str] = ()
 ) -> dict:
@@ -280,7 +316,7 @@ def run_metadata(
         Dictionary containing:
         - timestamp_ns: Current time in nanoseconds
         - timestamp_iso: Current time in ISO format
-        - command: Raw command-line arguments (sys.argv)
+        - command: Command-line arguments (sys.argv), with `REDACTED` as the value of each flag that names a secret
         - python: Python version
         - platform: Platform string
         - positronic_version: Positronic distribution version
@@ -288,7 +324,7 @@ def run_metadata(
           from; an editable install names its checkout)
         - {package}_version, git.{package}: the same for each of ``packages``
         - git.current: the git state of the working directory, where it differs from each package
-        - git.*.diff: Git diff for uncommitted changes matching patterns
+        - git.*.diff: Git diff for uncommitted changes matching patterns, with `REDACTED` in each secret literal
         - environment: Environment information (VIRTUAL_ENV, uv.lock presence, docker info)
     """
 
@@ -298,7 +334,7 @@ def run_metadata(
     metadata = {}
     metadata['timestamp_ns'] = time.time_ns()
     metadata['timestamp_iso'] = datetime.now(UTC).isoformat()
-    metadata['command'] = sys.argv.copy()
+    metadata['command'] = _redact_command(sys.argv)
     metadata['python'] = sys.version.split(' ')[0]
     metadata['platform'] = platform.platform()
 
@@ -314,7 +350,7 @@ def run_metadata(
         if add_git_diff and checkout is not None:
             git_diff = get_git_diff(workdir=checkout, patterns=patterns)
             if git_diff:
-                metadata[f'git.{package}.diff'] = git_diff
+                metadata[f'git.{package}.diff'] = _redact_diff(git_diff)
 
     git_state = get_git_state()
     if git_state and git_state not in package_git_states:
@@ -322,7 +358,7 @@ def run_metadata(
         if add_git_diff:
             git_diff = get_git_diff(patterns=patterns)
             if git_diff:
-                metadata['git.current.diff'] = git_diff
+                metadata['git.current.diff'] = _redact_diff(git_diff)
 
     environment = _environment(add_uv_lock)
     if environment:

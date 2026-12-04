@@ -1,6 +1,7 @@
 import importlib.metadata
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -108,3 +109,41 @@ def test_run_metadata_records_the_installed_revision_and_no_diff_for_a_wheel(cwd
     assert 'git.positronic.diff' not in metadata
     assert metadata['git.current']['commit'] == cwd_repo
     assert metadata['git.current']['dirty'] is True
+
+
+# It repeats its own start so a secret scanner reads it as a fixture.
+SECRET = 'Zx9QvT7Zx9Qv'
+
+
+def test_run_metadata_blanks_the_value_of_each_flag_that_names_a_secret(cwd_repo, monkeypatch):
+    install_as(monkeypatch, vcs_wheel())
+    argv = ['pos', f'--policy.headers={{"Modal-Key": "{SECRET}"}}', '--policy.headers.Modal-Secret=' + SECRET]
+    argv += ['--policy.api_key', SECRET, f'--password={SECRET}', '--policy.max_tokens=512', '--output_dir', 'out']
+    monkeypatch.setattr(sys, 'argv', argv)
+
+    metadata = utils.run_metadata(add_uv_lock=False)
+
+    assert metadata['command'] == [
+        'pos',
+        f'--policy.headers={utils.REDACTED}',
+        f'--policy.headers.Modal-Secret={utils.REDACTED}',
+        '--policy.api_key',
+        utils.REDACTED,
+        f'--password={utils.REDACTED}',
+        '--policy.max_tokens=512',
+        '--output_dir',
+        'out',
+    ]
+
+
+def test_run_metadata_blanks_a_literal_that_a_diff_line_gives_to_a_secret_name(cwd_repo, tmp_path, monkeypatch):
+    install_as(monkeypatch, vcs_wheel())
+    monkeypatch.setattr(sys, 'argv', ['pos'])
+    Path('f').write_text(f"API_TOKEN = \"{SECRET}\"\nheaders = {{'Modal-Key': '{SECRET}'}}\nmax_tokens = '512'\n")
+
+    written = utils.save_run_metadata(tmp_path / 'out', patterns=['f'], add_uv_lock=False).read_text()
+
+    assert SECRET not in written
+    assert f'+API_TOKEN = "{utils.REDACTED}"' in written
+    assert f"+headers = {{'Modal-Key': '{utils.REDACTED}'}}" in written
+    assert "+max_tokens = '512'" in written
