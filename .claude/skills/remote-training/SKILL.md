@@ -35,7 +35,7 @@ converter with their own codec namespace.
 ```
 s3://interim/{dataset}/{vendor}/{codec}/                          — converted LeRobot datasets
 s3://store@checkpoints/{dataset}/{vendor}/{codec_or_experiment}/  — training output
-s3://inference/{dataset}/{date_or_exp}/{vendor}/                  — inference eval results
+s3://store@inference/{dataset}/{date_or_exp}/{vendor}/            — inference eval results
 ```
 
 The bucket `checkpoints` is in Positronic's checkpoint store, which pos3 reaches through the profile `store`
@@ -124,7 +124,7 @@ Defaults point at the Positronic-internal project; override via env when needed:
 | `WANDB_SECRET` | `positronic-serverless-wandb-api-key` | MysteryBox name for WandB key. Set empty to disable wandb. |
 | `NEBIUS_AUTH_TOKEN_SECRET` | `positronic-serverless-inference-token` | MysteryBox name (payload key `AUTH_TOKEN`) for the token gating served endpoints. No open-endpoint mode. |
 | `NEBIUS_CACHE_FS` | none, required | Shared cache filesystem **ID** (mounted RW at `/cache`) |
-| `POSITRONIC_STORE_ENDPOINT` | none, required by `train.sh` and `serve.sh` | Endpoint of the checkpoint store (`s3://store@...`) |
+| `POSITRONIC_STORE_ENDPOINT` | none, required by `train.sh`, `serve.sh` and `eval.sh` | Endpoint of the checkpoint store (`s3://store@...`) |
 
 ## Pipeline
 
@@ -250,14 +250,14 @@ as the bearer token and fails fast if the variable is unset:
 ```bash
 uv run --locked positronic eval run --eval=.sim.positronic.stack_cubes \
   --policy=.authed_remote --policy.wire=websocket_tls --policy.address.host=<managed-host> --policy.address.port=443 \
-  --output_dir=s3://inference/sim_stack_validation/<run_name>/<vendor>/
+  --output_dir=s3://store@inference/sim_stack_validation/<run_name>/<vendor>/
 ```
 
 View results locally (top-level dir compares multiple runs):
 
 ```bash
 uv run --locked python -m positronic.cfg.analysis sim \
-  --dataset.base.path=s3://inference/sim_stack_validation/<run_name> --reset_cache --https
+  --dataset.base.path=s3://store@inference/sim_stack_validation/<run_name> --reset_cache --https
 # http://localhost:5001
 ```
 
