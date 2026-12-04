@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
+import mujoco
 import pytest
 from websockets.sync.client import connect
 
@@ -147,27 +148,27 @@ def test_a_server_on_the_oldest_websockets_frees_the_slot_of_a_client_that_drops
     assert frame[protocol.FRAME_OBS] == 0
 
 
-# Opens a GL context with the backend that the server takes.
-_OPENS_GL = 'import mujoco; mujoco.GLContext(8, 8).free()'
+# MuJoCo's CGL context asks for an accelerated renderer and finds no pixel format on GitHub's macOS runner. Only macOS
+# is probed: a Linux host without EGL must fail these tests, not skip them.
+def _render_gap() -> str | None:
+    if sys.platform != 'darwin':
+        return None
+    try:
+        mujoco.GLContext(1, 1).free()
+    except RuntimeError as e:
+        return str(e)
+    return None
 
 
-def _server_gl_opens() -> bool:
-    probe = subprocess.run([sys.executable, '-c', _OPENS_GL], env=mujoco_server_env([]), capture_output=True)
-    return probe.returncode == 0
-
-
-# CI installs EGL on Linux, so there a server that cannot render fails its test. CGL needs an accelerated pixel format,
-# which a Mac with no GPU, such as a GitHub macOS runner, does not give.
-_RENDERS = pytest.mark.skipif(
-    sys.platform == 'darwin' and not _server_gl_opens(), reason='the GL backend of the server opens no context here'
-)
+_RENDER_GAP = _render_gap()
+_CANNOT_RENDER = f'the MuJoCo env server cannot render: {_RENDER_GAP}'
 
 
 # Whether the interpreter of the server can import positronic.
 _FINDS_POSITRONIC = "import importlib.util; print(importlib.util.find_spec('positronic') is not None)"
 
 
-@_RENDERS
+@pytest.mark.skipif(_RENDER_GAP is not None, reason=_CANNOT_RENDER)
 def test_the_mujoco_env_server_runs_a_spec_in_an_interpreter_without_positronic(uv, tmp_path):
     with serve_mujoco(FAKE) as (host, port):
         conn = EnvConnection(host, port)
@@ -199,10 +200,11 @@ def test_the_mujoco_env_server_runs_a_spec_in_an_interpreter_without_positronic(
 _ROOT = Path(__file__).resolve().parents[4]
 
 
-@_RENDERS
 @pytest.mark.parametrize('path', sorted((_ROOT / 'specs').glob(f'*/*{DATA_SUFFIX}')), ids=lambda path: path.parent.name)
 def test_the_mujoco_env_server_serves_each_spec_file_of_the_repository(uv, path):
     spec = load(path)
+    if spec.cameras and _RENDER_GAP is not None:
+        pytest.skip(_CANNOT_RENDER)
     with serve_mujoco(path) as (host, port):
         conn = EnvConnection(host, port)
         try:
