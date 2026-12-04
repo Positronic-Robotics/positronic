@@ -7,6 +7,8 @@
 TYPE = 'type'
 CHECKPOINT_ID = 'checkpoint_id'
 CHECKPOINT_PATH = 'checkpoint_path'
+# The license of the weights or the code that a policy runs. A remote policy states it in its server metadata.
+LICENSE = 'license'
 EXPERIMENT_NAME = 'experiment_name'
 CONFIG_NAME = 'config_name'
 # The `provider:model` id that an API policy calls.

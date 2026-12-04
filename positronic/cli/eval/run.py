@@ -120,6 +120,8 @@ def run_world(
     instruction: pimm.ControlSystemEmitter[str] | None = None,
     privileged: dict[str, pimm.ControlSystemEmitter] | None = None,
     done: pimm.ControlSystemEmitter | None = None,
+    control_systems: Sequence[pimm.ControlSystem] = (),
+    connections: Sequence[tuple[pimm.ControlSystemEmitter, pimm.ControlSystemReceiver]] = (),
 ) -> None:
     """Wire one embodiment under a fresh Harness + World, and run it until a control system returns.
 
@@ -127,6 +129,9 @@ def run_world(
     caller and an instruction source. The driver supplies the instruction by default. A run can instead wire an
     instruction source from its environment. Each rollout supplies its writer, or ``None`` to write nothing.
     ``done`` ends an episode from outside the policy: the env's terminal in a sim eval, the operator in an attended run.
+    ``control_systems`` run in the process of the world, beside the driver and the harness, unlike the devices of the
+    embodiment. The world connects each emitter of ``connections`` to its receiver, such as the ground truth that a
+    scripted policy reads.
     """
     harness = Harness(embodiment)
     with (
@@ -136,13 +141,15 @@ def run_world(
         wire.wire_embodiment(world, harness, embodiment, privileged=privileged, done=done)
         world.connect(driver.instruction if instruction is None else instruction, harness.instruction)
         world.connect(driver.perform_task, harness.perform_task)
+        for emitter, receiver in connections:
+            world.connect(emitter, receiver)
 
         producers = [cs for cs in embodiment.control_systems if cs is not None]
         if embodiment.simulated:
             # Read the frame published by preparation before the next producer step.
-            world.run([driver, harness, *producers])
+            world.run([driver, harness, *producers, *control_systems])
         else:
-            world.run([driver, harness], [*producers])
+            world.run([driver, harness, *control_systems], [*producers])
 
 
 def _validate_timing(embodiments: Iterable[Embodiment], output_dir: str | Path | None) -> None:
