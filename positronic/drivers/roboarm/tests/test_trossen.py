@@ -15,7 +15,7 @@ from positronic.drivers.roboarm.models import GRIPPER_SITE, bundled_trossen_mode
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.trossen.kinematics import TrossenKinematics
-from positronic.drivers.utils import MoveAbandoned
+from positronic.drivers.utils import _GRIP_TIMEOUT_S, MoveAbandoned
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 GRIP_SPEED_M_S = 0.25  # what the controller reports the finger drive may do
@@ -732,6 +732,31 @@ def test_a_sync_grip_answers_once_the_fingers_read_back_at_it(world):
     answer.result()
 
     assert arm.gripper_goals[-1] == pytest.approx(GRIP_TRAVEL_M)
+
+
+def test_a_sync_grip_fails_at_its_deadline_while_every_new_session_fails(world):
+    """The grip deadline runs on the link-down path, so the asker hears back with no session to fail it."""
+    arm = FakeArm()
+    clock = MockClock()
+    driver, _, loop = _driven(arm, clock)
+    caller = pimm.calls.ControlSystemCaller[float, None](driver)
+    wire_call(world, caller, driver.sync_grip)
+    _homed(loop)
+
+    answer = caller(0.0)
+    next(loop)
+    assert not answer.done(), 'the fingers had not travelled yet'
+    arm.write_raises = trossen_driver.trossen_arm.RuntimeError('Broken pipe')
+    arm.configure_raises = trossen_driver.trossen_arm.RuntimeError('Network is unreachable')
+    for _ in range(4):
+        next(loop)
+    assert not answer.done()
+
+    clock.advance(_GRIP_TIMEOUT_S + 0.01)
+    next(loop)
+
+    with pytest.raises(TimeoutError):
+        answer.result()
 
 
 def test_a_move_the_world_stops_under_is_handed_back_to_its_asker(world):

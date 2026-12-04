@@ -367,10 +367,15 @@ class _Arm(DriverRun[command.CommandType]):
         return self._kin.fk(self.q)
 
     def settle(self) -> None:
-        """Judge a move in flight against what the controller reports."""
+        """Judge a move and a grip in flight against what the controller reports."""
+        now = self.clock.now()
+        if self.fingers.active:
+            grip = self._grip_of(self._output)
+            if self.fingers.settle(grip, now) is MoveStatus.GAVE_UP:
+                self._grip_wanted, self._grip_unsent = grip, True  # as `grip_setpoint` hands a grip that gave up
         if not self.moves.active:
             return
-        if self.moves.settle(self.q, self.clock.now()) is MoveStatus.GAVE_UP:
+        if self.moves.settle(self.q, now) is MoveStatus.GAVE_UP:
             # Holding the target the arm stopped short of would resume the move once whatever blocked it
             # goes away, long after its asker was told it failed.
             self._target = self._wanted = self.q
