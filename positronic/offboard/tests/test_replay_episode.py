@@ -154,7 +154,7 @@ def test_a_policy_that_states_the_frame_of_the_pose_gets_the_pose():
 
 
 BOX = {
-    roboarm_keys.BOUNDS_HASH: '0123456789abcdef',
+    roboarm_keys.BOUNDS_HASH: 'deadbeefdeadbeef',
     roboarm_keys.BOUNDS_BASE_POSE: np.eye(4).tolist(),
     roboarm_keys.BOUNDS_SIDES: [
         {

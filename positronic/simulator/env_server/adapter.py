@@ -8,6 +8,7 @@ benchmark ships one adapter (``vendors/``-style); the native ``MujocoSim`` fixtu
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple, final
 
 import numpy as np
@@ -19,7 +20,11 @@ from positronic.simulator.env_server import protocol
 
 
 class EnvAdapter(ABC):
-    """The mappings between the canonical embodiment contract and an env's raw wire payloads."""
+    """The mappings between the canonical embodiment contract and an env's raw wire payloads.
+
+    ``arms`` and ``grip_arms`` state the arms of the robot and the arms with a grip; the embodiment names its channels
+    from them.
+    """
 
     @abstractmethod
     def task_params(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -31,6 +36,16 @@ class EnvAdapter(ABC):
 
         Called at each trial start; clear any per-trial command state here.
         """
+
+    @property
+    @abstractmethod
+    def arms(self) -> Sequence[str | None]:
+        """The arms of the robot, as its channels name them. The arm of a one-arm robot is None."""
+
+    @property
+    @abstractmethod
+    def grip_arms(self) -> Sequence[str | None]:
+        """The arms in ``arms`` that have a grip channel."""
 
     def check_reset(self, params: dict[str, Any], frame: dict[str, Any]) -> None:
         """Raise when the env's reset answer ``frame`` does not serve the trial ``params``. Any answer serves here."""
@@ -137,12 +152,42 @@ class WireCommandAdapter(EnvAdapter):
     terminal mappings to themselves.
     """
 
-    def __init__(self, env_control_frame: geom.Transform3D | None = None):
-        """``env_control_frame`` places the frame the env measures and drives relative to the embodiment's
-        ``GRIPPER_SITE``; the adapter re-expresses outgoing commands into it, and observations back out of it."""
-        self.env_control_frame = env_control_frame if env_control_frame is not None else geom.Transform3D.identity
+    def __init__(
+        self,
+        control_frames: Mapping[str | None, geom.Transform3D] | None = None,
+        grip_arms: Sequence[str | None] | None = None,
+    ):
+        """``control_frames`` gives, for each arm of the robot, the frame that the env measures and drives the arm at,
+        measured from the embodiment's ``GRIPPER_SITE``. The arm of a one-arm robot is None. None gives one arm at
+        ``GRIPPER_SITE``. The adapter moves each command of an arm into its frame, and each observation out of it.
+        ``grip_arms`` names the arms that have a grip channel, and None names each arm."""
+        frames = {None: geom.Transform3D.identity} if control_frames is None else control_frames
+        self._arms = tuple(frames)
+        self._grip_arms = self._arms if grip_arms is None else tuple(grip_arms)
+        if unknown := [arm for arm in self._grip_arms if arm not in self._arms]:
+            raise ValueError(f'grip_arms names {unknown}, which are not in the arms {list(self._arms)}')
+        self._control_frames = {keys.arm_channel(keys.ROBOT_COMMAND, arm): frame for arm, frame in frames.items()}
         self._measured: dict[str, _Measured] = {}  # per command channel
         self._reset_command_state()
+
+    @property
+    def arms(self) -> Sequence[str | None]:
+        return self._arms
+
+    @property
+    def grip_arms(self) -> Sequence[str | None]:
+        return self._grip_arms
+
+    def control_frame(self, arm: str | None = None) -> geom.Transform3D:
+        """The frame that the env measures and drives ``arm`` at, measured from ``GRIPPER_SITE``."""
+        return self._channel_frame(keys.arm_channel(keys.ROBOT_COMMAND, arm))
+
+    def _channel_frame(self, channel: str) -> geom.Transform3D:
+        if channel not in self._control_frames:
+            arms = ', '.join(map(repr, self._arms))
+            one_arm = ' (the arm of a one-arm robot)' if self._arms == (None,) else ''
+            raise ValueError(f'no arm has the command channel {channel!r}; the arms are {arms}{one_arm}')
+        return self._control_frames[channel]
 
     def _measure(self, env_pose: geom.Transform3D, joints: np.ndarray, arm: str | None = None) -> geom.Transform3D:
         """The pose the env measures for ``arm``, at ``GRIPPER_SITE``. The pose and ``joints`` also anchor that
@@ -150,8 +195,9 @@ class WireCommandAdapter(EnvAdapter):
 
         ``arm`` is None on a one-arm robot, whose command channel has the bare name.
         """
-        self._measured[keys.arm_channel(keys.ROBOT_COMMAND, arm)] = _Measured(env_pose, np.array(joints))
-        return env_pose * self.env_control_frame.inv
+        channel = keys.arm_channel(keys.ROBOT_COMMAND, arm)
+        self._measured[channel] = _Measured(env_pose, np.array(joints))
+        return env_pose * self._channel_frame(channel).inv
 
     def _reset_command_state(self) -> None:
         self._held: dict[str, Any] = {}  # last command per channel — re-sent until the next one arrives
@@ -197,4 +243,4 @@ class WireCommandAdapter(EnvAdapter):
                 # A one-shot relative motion, forwarded once then dropped: after it the arm holds its measured pose.
                 self._held.pop(name)
         pose = None if measured is None else measured.pose
-        return _wire_command(_in_env_control_frame(cmd, self.env_control_frame, pose))
+        return _wire_command(_in_env_control_frame(cmd, self._channel_frame(name), pose))

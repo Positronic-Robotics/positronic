@@ -32,7 +32,40 @@ drive, and the record has no shadow of the program on those steps. "No shadow" d
 
 A model states nothing and keeps the default. The loop calls it on each step and records its shadow.
 
-TODO: Make each selector obey `pause_while_not_driving`.
+### The loop
+
+On each step the loop does these operations in this sequence:
+
+1. It calls each helper, then each driver that does not pause.
+2. It gives the steps of those sources to the pick rule.
+3. If the rule picks a source that pauses, or a `Mix` that gives such a source a share, the loop calls that source
+   with the observation of this step.
+
+So a source that pauses gets a fresh observation when it drives, and it gets no call on a step that it does not
+drive. A source drives a mixed step when it has a share of the commands. At a hand back it continues from the call
+where it stopped.
+
+While a help request holds the rig, the loop does not do operation 3 on a step that only drivers drive (see
+[`help.md`](help.md)). The rig gets no commands on that step, so a call would use up a move of the program.
+
+A pick rule does not get a step for a source that pauses. It can return the name of that source, or a `Mix` that
+gives it a share. The rule of `Dagger` reads the commands of the manager on each step, so `Dagger` refuses a manager
+that pauses. The rule of `Blend` reads the steps of the base and the manager, so `Blend` refuses a base or a manager
+that pauses.
+
+[`examples/pause.py`](../examples/pause.py) runs a program in `Dagger`, with a person who drives the second and the
+third step. With the pause, the program drives its second waypoint at the hand back. Without the pause, it drives its
+fourth waypoint, and the record has its shadow on the steps of the person:
+
+```bash
+uv run --locked python positronic/policy/examples/pause.py
+uv run --locked pytest positronic/policy/examples/tests/test_pause_example.py
+```
+
+### Limits
+
+The pause stops the calls. It does not change what the program has in progress. A program that plays a chunk must
+plan its open move again from the measured state at the hand back, so that no part of an old chunk goes to the arm.
 
 ## The check
 
@@ -77,12 +110,36 @@ uv run --locked positronic eval run --eval=.sim.libero.object --policy=<config> 
 uv run --locked pytest positronic/policy/tests/test_harness.py -k needs
 ```
 
+## The check in a selector
+
+A selector keeps the `meta()` of each source under the name of the source, so the `needs` entry of a source is not
+at the top. The selector checks each source itself, on the first observation, before it calls any source:
+
+- A source gets the observation without the poses whose frame it does not state.
+- A source gets as its helpers the names of the other sources with the helper role. A helper can need another
+  helper of the same selector. A source is never its own helper, and a driver never meets the need of a helper.
+
+In `Dagger`, the base gets the helper `manager`, so a base that needs a manager starts. The selector raises one
+`UnmetNeeds` error with each missing item of each source, before the first command. Each item names its source:
+
+```
+This run does not give what the sources of the selector need.
+  model: observation robot_state.ee_pose: the run gives no robot_state.ee_pose
+  model: observation image.wrist: the run gives no image.wrist
+  model: helper coach: the run has no coach
+  person: helper person: the run has no person
+The run gives the observations: robot_state.ee_pose, task
+The selector gives the helpers: person
+```
+
 ## The example
 
 [`examples/needs.py`](../examples/needs.py) states that a policy needs a wrist camera. The rig sends no wrist
-camera, so the script prints the error above:
+camera, so the script prints the error of [the check](#the-check). Then a base that needs a manager runs alone and
+fails, and it starts in `Dagger`:
 
 ```bash
 uv run --locked python positronic/policy/examples/needs.py
 uv run --locked pytest positronic/policy/examples/tests/test_needs_example.py
+uv run --locked pytest positronic/policy/tests/test_selector.py -k need
 ```

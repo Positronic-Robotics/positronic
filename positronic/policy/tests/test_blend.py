@@ -13,6 +13,7 @@ from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.blend import mix
 from positronic.policy.dagger import Blend
 from positronic.policy.executor import Executor
+from positronic.policy.needs import Needs, needs_entry
 
 LEFT = f'{ROBOT_COMMAND}.left'
 SOURCE = control.CONTROL_SOURCE
@@ -162,3 +163,16 @@ def test_blend_refuses_a_delta_on_the_first_step_while_the_manager_sends_no_comm
 def test_blend_refuses_a_weight_outside_zero_to_one(weight):
     with pytest.raises(ValueError, match='not in'):
         Blend(Script(), Script(), weight=weight)
+
+
+class PausedScript(Script):
+    def meta(self):
+        return needs_entry(Needs(pause_while_not_driving=True))
+
+
+@pytest.mark.parametrize(
+    ('base', 'manager'), [(PausedScript(), Script()), (Script(), PausedScript())], ids=['base', 'manager']
+)
+def test_blend_refuses_a_source_that_pauses(base, manager):
+    with pytest.raises(ValueError, match='must not pause'):
+        Blend(base, manager)

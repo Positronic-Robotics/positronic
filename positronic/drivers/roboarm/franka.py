@@ -29,6 +29,7 @@ from positronic.drivers.utils import (
 )
 
 from . import BoxSide, GuardReport, RobotStatus, State, command
+from .guard import Guard
 from .ik import frame_transform
 from .models import FLANGE_LINK, GRIPPER_SITE, attach_robotiq_2f85, bundled_franka_model
 
@@ -1022,6 +1023,7 @@ class Robot(pimm.ControlSystem):
         brake_after_idle_s: float | None = None,
         max_reference_speed: float = 1.0,
         max_gripper_point_speed: float | None = 0.7,
+        guard: Guard | None = None,
     ) -> None:
         """
         A run sends the model the arm reports each time it connects, and no model before its first connection. At each
@@ -1042,6 +1044,7 @@ class Robot(pimm.ControlSystem):
             joint to a new target.
         :param max_gripper_point_speed: Under an ``Impedance`` mode, the most speed in m/s at which the reference
             moves the gripper point. None caps nothing.
+        :param guard: The workspace box and the self-collision clip of the arm. None guards nothing.
         """
         assert 0 < relative_dynamics_factor <= 1, relative_dynamics_factor
         assert max_reference_speed > 0, max_reference_speed
@@ -1071,6 +1074,7 @@ class Robot(pimm.ControlSystem):
         self._brake_after_idle_s = brake_after_idle_s
         self._max_reference_speed = max_reference_speed
         self._max_gripper_point_speed = max_gripper_point_speed
+        self._guard = guard
 
     @staticmethod
     def _workspace_bounds_meta(bounds: 'pf.WorkspaceBounds') -> dict[str, Any]:
@@ -1148,11 +1152,49 @@ class Robot(pimm.ControlSystem):
         else:
             robot.set_load(0.0, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
 
+    @staticmethod
+    def _guard_arguments(guard: Guard) -> dict[str, Any]:
+        """The ``pf.Robot`` arguments that hold ``guard`` on the FR3 with the 2F-85."""
+        import shared_kinematics as sk  # noqa: PLC0415
+
+        base_pose = guard.base_pose.as_matrix
+        model = sk.load_arm(
+            bundled_franka_model()[roboarm_keys.URDF],
+            sk.arm_table('fr3'),
+            sk.gripper_table('robotiq_2f85'),
+            base_pose=base_pose,
+            gripper_self_pairs=True,
+        )
+        box = sk.Box(
+            sides=[sk.Side(name=name.value, kind=side.kind, n=side.n, d=side.d) for name, side in guard.sides.items()],
+            finger_bend_travel=guard.finger_bend_travel,
+            margin=guard.margin,
+        )
+        sides = [
+            pf.Side(
+                plane.name,
+                pf.SideKind[plane.kind.name],
+                plane.n,
+                plane.d,
+                pad_allowance=plane.pad_allowance,
+                rigid_allowance=plane.rigid_allowance,
+            )
+            for plane in box.planes()
+        ]
+        return {
+            'workspace_bounds': pf.WorkspaceBounds(sides, base_pose) if sides else None,
+            'clip_joint_targets_self_collision': guard.clip_self_collision,
+            'arm_model': model,
+        }
+
     @functools.cached_property
     def _robot(self) -> pf.Robot:
         """The libfranka handle, connected on first use."""
         return pf.Robot(
-            self._ip, realtime_config=pf.RealtimeConfig.Ignore, relative_dynamics_factor=self._relative_dynamics_factor
+            self._ip,
+            realtime_config=pf.RealtimeConfig.Ignore,
+            relative_dynamics_factor=self._relative_dynamics_factor,
+            **({} if self._guard is None else self._guard_arguments(self._guard)),
         )
 
     def _forget_connection(self) -> None:
