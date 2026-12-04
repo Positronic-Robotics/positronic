@@ -120,6 +120,15 @@ class _Turn:
         return self.steps[self.choice].commands if isinstance(self.choice, str) else self.choice.commands(self.steps)
 
 
+@dataclass(frozen=True)
+class _Started:
+    """The started sources: the step function of each, the poses withheld from each, and the needs of each."""
+
+    runs: Mapping[str, Callable[[Obs], Step | PolicyEnd]]
+    withheld: Mapping[str, frozenset[str]]
+    needs: Mapping[str, Needs]
+
+
 class Selector(Policy):
     """Run each source on each observation and give the rig the commands that ``pick`` names.
 
@@ -154,34 +163,30 @@ class Selector(Policy):
         return {keys.TYPE: self.TYPE, **{name: source.policy.meta() for name, source in self._sources.items()}}
 
     @contextmanager
-    def _runs(
-        self, runtime: Runtime
-    ) -> Iterator[tuple[dict[str, Callable[[Obs], Step | PolicyEnd]], dict[str, frozenset[str]], dict[str, Needs]]]:
+    def _runs(self, runtime: Runtime) -> Iterator[_Started]:
         with ExitStack() as runs, ExitStack() as workers:
-            started = {}
+            children = {}
             frames: dict[str, EEFrame] = {}
             for name, source in self._sources.items():
                 child = workers.enter_context(closing(_SourceRuntime(runtime, name, source.policy.meta())))
                 run = runs.enter_context(closing(child.start(source.policy)))
-                started[name] = (child, run)
+                children[name] = (child, run)
                 frames = merge_compatible(frames, child.frames, EE_FRAMES)
             if frames:
                 runtime.set_metadata(EE_FRAMES, ee_frames_entry(frames)[EE_FRAMES])
-            withheld = {name: frozenset(frames.keys() - child.frames.keys()) for name, (child, _) in started.items()}
-            yield (
-                {name: partial(child.advance, run, withheld[name]) for name, (child, run) in started.items()},
-                withheld,
-                {name: child.needs for name, (child, _) in started.items()},
+            withheld = {name: frozenset(frames.keys() - child.frames.keys()) for name, (child, _) in children.items()}
+            yield _Started(
+                runs={name: partial(child.advance, run, withheld[name]) for name, (child, run) in children.items()},
+                withheld=withheld,
+                needs={name: child.needs for name, (child, _) in children.items()},
             )
 
-    def _check_needs(
-        self, observations: frozenset[str], withheld: Mapping[str, frozenset[str]], needs: Mapping[str, Needs]
-    ) -> None:
+    def _check_needs(self, observations: frozenset[str], started: _Started) -> None:
         helpers = {name for name, source in self._sources.items() if source.role is Role.HELPER}
         missing = [
             f'  {name}: {item}'
-            for name, stated in needs.items()
-            for item in unmet(stated, observations - withheld[name], helpers - {name})
+            for name, stated in started.needs.items()
+            for item in unmet(stated, observations - started.withheld[name], helpers - {name})
         ]
         if missing:
             raise UnmetNeeds(
@@ -307,7 +312,7 @@ class Selector(Policy):
         return values
 
     def run(self, runtime: Runtime) -> PolicyRun:
-        with self._runs(runtime) as (runs, withheld, needs):
+        with self._runs(runtime) as started:
             owner: str | None = None
             ended: dict[str, PolicyEnd] = {}
             requests = Requests()
@@ -315,15 +320,17 @@ class Selector(Policy):
             order = sorted(self._sources, key=lambda name: self._sources[name].role is Role.DRIVER)
             paused = {n for n, s in self._sources.items() if stated_needs(s.policy.meta()).pause_while_not_driving}
             # ``Dagger`` and ``Blend`` check the pause of their sources when they are built, before any run starts.
-            if late := sorted({name for name, stated in needs.items() if stated.pause_while_not_driving} - paused):
+            if late := sorted(
+                {name for name, stated in started.needs.items() if stated.pause_while_not_driving} - paused
+            ):
                 raise ValueError(f'The sources {late} state pause_while_not_driving as they start, not in meta()')
             obs = yield
-            self._check_needs(frozenset(obs.keys()), withheld, needs)
+            self._check_needs(frozenset(obs.keys()), started)
             while True:
                 # A request holds the rig, except on a step of drivers after a helper's share: that step hands back.
                 holding = requests.waiting is not None and not helped
                 turn = self._choose(
-                    runs, order, paused, ended, OverlayMapping(obs, add=self._observed(requests)), holding
+                    started.runs, order, paused, ended, OverlayMapping(obs, add=self._observed(requests)), holding
                 )
                 if isinstance(turn, tuple):
                     return self._end(runtime, *turn)
