@@ -130,10 +130,12 @@ def test_a_recorded_command_names_the_channel_it_unfolds_from():
     assert keys.command_channel(keys.GRIP) is None
     assert keys.command_channel(f'{keys.TARGET_GRIP}_speed') is None
     assert keys.command_channel(f'{keys.ROBOT_COMMAND}.unknown') is None
+    assert keys.command_channel(f'{keys.ROBOT_SETPOINT}{keys.JOINTS_SUFFIX}') is None
 
 
-def test_an_observation_is_an_arm_state_a_grip_or_a_camera():
+def test_an_observation_is_an_arm_state_an_arm_setpoint_a_grip_or_a_camera():
     assert keys.is_observation(keys.EE_POSE)
+    assert keys.is_observation(f'{keys.arm_channel(keys.ROBOT_SETPOINT, keys.LEFT_ARM)}{keys.GRIP_SUFFIX}')
     assert keys.is_observation(keys.arm_channel(keys.GRIP, keys.RIGHT_ARM))
     assert keys.is_observation(keys.EXTERIOR_IMAGE_2)
     assert not keys.is_observation(keys.TARGET_GRIP)

@@ -28,7 +28,7 @@ from positronic.drivers.utils import (
     log_failure,
 )
 
-from . import RobotStatus, State, command
+from . import BoxSide, GuardReport, RobotStatus, State, command
 from .ik import frame_transform
 from .models import FLANGE_LINK, GRIPPER_SITE, attach_robotiq_2f85, bundled_franka_model
 
@@ -88,7 +88,16 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     EE_POSE_OFFSET = DQ_OFFSET + 7
     EE_WRENCH_OFFSET = EE_POSE_OFFSET + 7
     STATUS_OFFSET = EE_WRENCH_OFFSET + 6
-    TOTAL = STATUS_OFFSET + 1
+    # 1 while the arm holds a workspace box; the guard slots after it hold a report only then.
+    BOUNDS_ENABLED_OFFSET = STATUS_OFFSET + 1
+    # A count takes two slots, count // COUNT_BASE and count % COUNT_BASE: float32 holds each integer below 2**24.
+    COUNT_BASE = 2**24
+    BINDINGS_OFFSET = BOUNDS_ENABLED_OFFSET + 1
+    SELF_BINDINGS_OFFSET = BINDINGS_OFFSET + 2 * len(BoxSide)
+    DEEPEST_OFFSET = SELF_BINDINGS_OFFSET + 2
+    # NaN before the first move.
+    COMMITTED_TARGET_OFFSET = DEEPEST_OFFSET + len(BoxSide)
+    TOTAL = COMMITTED_TARGET_OFFSET + 7
 
     def __init__(self):
         super().__init__(shape=(FrankaState.TOTAL,), dtype=np.float32)
@@ -117,6 +126,26 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     def status(self) -> RobotStatus:
         return RobotStatus(int(self.array[FrankaState.STATUS_OFFSET]))
 
+    @property
+    def guard(self) -> GuardReport | None:
+        if not self.array[FrankaState.BOUNDS_ENABLED_OFFSET]:
+            return None
+        deepest = self.array[FrankaState.DEEPEST_OFFSET : FrankaState.DEEPEST_OFFSET + len(BoxSide)]
+        target = self.array[FrankaState.COMMITTED_TARGET_OFFSET : FrankaState.COMMITTED_TARGET_OFFSET + 7].copy()
+        return GuardReport(
+            bindings={side: self._count_at(FrankaState.BINDINGS_OFFSET + 2 * i) for i, side in enumerate(BoxSide)},
+            self_bindings=self._count_at(FrankaState.SELF_BINDINGS_OFFSET),
+            deepest={side: float(depth) for side, depth in zip(BoxSide, deepest, strict=True)},
+            committed_target=None if np.isnan(target).any() else target,
+        )
+
+    def _count_at(self, offset: int) -> int:
+        high, low = self.array[offset : offset + 2]
+        return int(high) * FrankaState.COUNT_BASE + int(low)
+
+    def _put_count(self, offset: int, count: int) -> None:
+        self.array[offset : offset + 2] = divmod(count, FrankaState.COUNT_BASE)
+
     def encode(self, state: pf.State, status: RobotStatus):
         self.array[FrankaState.Q_OFFSET : FrankaState.Q_OFFSET + 7] = state.q
         self.array[FrankaState.DQ_OFFSET : FrankaState.DQ_OFFSET + 7] = state.dq
@@ -124,6 +153,27 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
         self.array[FrankaState.EE_POSE_OFFSET : FrankaState.EE_POSE_OFFSET + 7] = gripper.as_vector(_QUAT)
         self.array[FrankaState.EE_WRENCH_OFFSET : FrankaState.EE_WRENCH_OFFSET + 6] = state.ee_wrench
         self.array[FrankaState.STATUS_OFFSET] = status.value
+        self._encode_guard(state)
+
+    # The key of the self-collision check in ``pf.State.bindings``.
+    _SELF_COLLISION_BINDINGS = 'self'
+
+    def _encode_guard(self, state: pf.State) -> None:
+        """Write the report of the guard, or zeros with no box. A side that is not a ``BoxSide`` raises ValueError."""
+        self.array[FrankaState.BOUNDS_ENABLED_OFFSET : FrankaState.TOTAL] = 0.0
+        if not state.bounds_enabled:
+            return
+        self.array[FrankaState.BOUNDS_ENABLED_OFFSET] = 1.0
+        sides = list(BoxSide)
+        for name, count in state.bindings.items():
+            if name == FrankaState._SELF_COLLISION_BINDINGS:
+                self._put_count(FrankaState.SELF_BINDINGS_OFFSET, count)
+            else:
+                self._put_count(FrankaState.BINDINGS_OFFSET + 2 * sides.index(BoxSide(name)), count)
+        for name, depth in state.deepest.items():
+            self.array[FrankaState.DEEPEST_OFFSET + sides.index(BoxSide(name))] = depth
+        target = state.committed_target
+        self.array[FrankaState.COMMITTED_TARGET_OFFSET : FrankaState.TOTAL] = np.nan if target is None else target
 
 
 def _revolute_joint_names(urdf_xml):
@@ -974,8 +1024,8 @@ class Robot(pimm.ControlSystem):
         max_gripper_point_speed: float | None = 0.7,
     ) -> None:
         """
-        A run sends the model the arm reports each time it connects, and no model before its first connection. The
-        model carries the workspace box that the arm holds at that connection, if it holds one.
+        A run sends the model the arm reports each time it connects, and no model before its first connection. At each
+        connection it also sends on ``arm_meta`` the workspace box that the arm holds, or an empty dict for no box.
 
         :param ip: IP address of the robot.
         :param relative_dynamics_factor: Relative dynamics factor in (0, 1]. Smaller values are more conservative.
@@ -1010,6 +1060,7 @@ class Robot(pimm.ControlSystem):
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         self.state = pimm.ControlSystemEmitter[FrankaState](self)
         self.robot_meta = pimm.ControlSystemEmitter(self)
+        self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         # FOOTGUN: recovers whatever ``state().error`` reads, since a latched Reflex reads 0.
         self.recover = pimm.calls.ControlSystemHandler[None, RecoveryOutcome](self)
         # The step a recover call is at. A control box reboot holds one for minutes.
@@ -1067,15 +1118,12 @@ class Robot(pimm.ControlSystem):
         # TODO: The arm driver should not own the gripper. Move the 2F-85 model to the gripper driver
         # (drivers/gripper) and compose the arm and gripper together at the embodiment level.
         gripper = attach_robotiq_2f85(root, meshes)
-        meta = {
+        return {
             roboarm_keys.URDF: ET.tostring(root, encoding='unicode'),
             roboarm_keys.JOINT_NAMES: _revolute_joint_names(urdf_xml),
             roboarm_keys.MESHES: meshes,
             roboarm_keys.GRIPPER: gripper,
         }
-        if (bounds := robot.workspace_bounds) is not None:
-            meta[roboarm_keys.WORKSPACE_BOUNDS] = Robot._workspace_bounds_meta(bounds)
-        return meta
 
     def _init_robot(self, robot):
         coeff = self._collision_coeff
@@ -1127,7 +1175,7 @@ class Robot(pimm.ControlSystem):
         )
 
     def _connect(self, arm: _Arm) -> None:
-        """Configure the libfranka handle, publish the model it reports, and drive the arm over it.
+        """Configure the libfranka handle, publish the model and the box it reports, and drive the arm over it.
 
         A handle that fails its configuration or its model read is dropped, so the next connection opens a new one.
         """
@@ -1135,6 +1183,10 @@ class Robot(pimm.ControlSystem):
         try:
             self._init_robot(robot)
             self.robot_meta.emit(self._build_robot_meta(robot))
+            bounds = robot.workspace_bounds
+            self.arm_meta.emit(
+                {} if bounds is None else {roboarm_keys.WORKSPACE_BOUNDS: self._workspace_bounds_meta(bounds)}
+            )
         except Exception:
             try:
                 robot.stop()  # the control loop that `set_control_mode` started

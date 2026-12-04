@@ -44,13 +44,13 @@ from bash_command import (
     Tool,
     expand_home,
     find_tool,
+    gh_repo_values,
     parse_invocations,
-    sets_gh_repo,
     split_commands,
     strip_heredoc_bodies,
     subcommand,
 )
-from github_repository import mcp_slug, repo_slug
+from github_repository import gh_repo_slug, mcp_slug, repo_slug
 
 DENY_TAIL = (
     ' Merging to main requires a PR and an explicit human/operator command — a named human must run the merge'
@@ -570,7 +570,7 @@ def _gh_repo(explicit: str, inv_dir: str | None, git: GitInfo, cmd: str, gh_repo
     the repository from the working directory, which is why an unresolvable directory gives up
     too: a merge is not this repository's just because nothing said otherwise.
     """
-    if gh_repo_env or sets_gh_repo(cmd):
+    if gh_repo_env or gh_repo_values(cmd):
         return ''
     if explicit:
         return explicit.casefold()
@@ -647,8 +647,6 @@ def _gh_pr_merge(words: list[str]) -> tuple[bool, int | None, str]:
     return True, int(target) if target.isdigit() else None, repo
 
 
-# The `-R` value read as another repository. gh accepts other spellings too; they stay guarded.
-GH_REPO_SELECTOR_RE = re.compile(r'(?:https?://)?(?:github\.com/)?([\w.-]+/[\w.-]+?)(?:\.git)?/?', re.IGNORECASE)
 # The flags the exact form takes after `pr merge <number>`, each with the name it is counted under:
 # one merge method, each other flag at most once, `-R` exactly once.
 EXACT_MERGE_FLAGS: dict[str, str] = {
@@ -684,8 +682,8 @@ def _repository_of_exact_merge_form(words: list[str]) -> str:
             if value is None:
                 return ''
         seen[name] = value
-    m = GH_REPO_SELECTOR_RE.fullmatch(seen.get(GH_REPO_FLAGS[-1], ''))
-    return m.group(1).casefold() if m else ''
+    # gh accepts other spellings of the `-R` value too. They give '', so the merge stays guarded.
+    return gh_repo_slug(seen.get(GH_REPO_FLAGS[-1], ''))
 
 
 def _substitutions_as_words(cmd: str) -> str:
@@ -740,7 +738,7 @@ def _is_exact_merge_in_another_repository(
     Any substitution, expansion or `GH_REPO` can still select the guarded repository, so each one says no.
     The merge runs alone, as a guarded one must, so one command makes only the two lookups of one merge.
     """
-    if gh_repo_env or sets_gh_repo(cmd) or _carries_substitution(cmd) or _carries_expansion(cmd):
+    if gh_repo_env or gh_repo_values(cmd) or _carries_substitution(cmd) or _carries_expansion(cmd):
         return False
     if not (_merge_runs_alone(cmd) and _runs_gh_directly(cmd)):
         return False

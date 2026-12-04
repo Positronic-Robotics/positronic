@@ -406,9 +406,25 @@ a step for each observation, or return its `PolicyEnd`.
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
 processors. The harness records each outermost output under `policy.<name>`, timestamped at the decision
 before commands are emitted. The `policy.` prefix is reserved for these outputs in recordings.
+An output whose value is a mapping fails the step.
 Codecs decode commands, including empty ones, while
 preserving outputs and the requested wake-up time.
 
+### Selectors
+
+A selector runs named sources on each observation, and a pick rule names the source that drives.
+`Selector(*sources, pick=...)` in [selector.py](selector.py) is the loop. Each `Source(name, role, policy)` has a role:
+
+- The loop calls each `helper` before each `driver`. The end of a helper ends the run at once.
+- The loop does not call a `driver` after its end. Its end ends the run at the first step where no helper drives.
+
+`pick` gets the step of each source that has not ended, by name. It returns the name of the source that drives,
+and the rig gets the commands of that source. Or it returns a `Mix` of two sources and a weight,
+and the rig gets the mixed commands. A rule cannot change the order or the ends.
+To make a selector, write a pick rule: [examples/confidence_gate.py](examples/confidence_gate.py).
+
+`Dagger(base, manager)` is a selector of a `base` driver and a `manager` helper.
+Its rule is "the manager drives when it sends commands".
 `--policy=.dagger` runs the configured `base` and `manager` policies on the same observations.
 The defaults are a remote model and the local teleop service. Use `--policy.base.address.host`
 to select a model host and `--policy.manager` to select a different manager.
@@ -417,15 +433,31 @@ Any manager command selects the manager for the whole robot. To keep control bet
 the manager must emit a command on each step, including early wakeups. The teleop client uses
 `HoldLatestCommands` for this. A channel omitted by the selected policy receives no new target.
 When the manager yields no commands, the base supplies its current step, which can come from a trajectory
-predicted during intervention. Only the selected step contributes auxiliary outputs to the recording.
+predicted during intervention.
 A manager's `complete` or `give_up` ends the rollout immediately, even when the base was driving
 or also finishes on that tick. A base that finishes during an intervention ends the rollout on handback.
 
-The recorded signal `policy.dagger.active_policy` contains `base` or `manager` on the first yielded step
-and each handoff, including a handoff without a robot command. To label a command, read the
-last owner at or before its emission timestamp. Use the emitted wall time to distinguish
-commands that share one simulated instant. Each child's session metadata is recorded under
-`inference.policy.base` or `inference.policy.manager`.
+The selector records these outputs on each step. `positronic.policy.control` holds their names.
+
+- `policy.control.source` names the source that the selector picked at this step, such as `base` or `manager`.
+  The command samples at this step are that source's commands. It is none when a layer gave the rig
+  other commands. A step with a source and no command sample means that the source sent nothing.
+- `policy.<source>.<name>` holds the outputs of each source, on each step where the source gives the output.
+- `policy.shadow.<source>.<channel><suffix>` holds the commands of a source that gave commands at this step
+  and did not drive. `Serializers.command` makes them plain values with the suffixes of the rig's command signals.
+
+The static item `inference.policy.control.end.<source>` holds the `PolicyEnd` of the source that ended the rollout.
+The session metadata of each source is recorded under `inference.policy.<source>`.
+To label a command, read the `policy.control.source` sample at or before its emission time.
+Use the emitted wall time to separate the steps at one simulated instant.
+For an `episode` of a dataset and a command `channel`:
+
+```python
+source = episode['policy.control.source']
+labels = [source.time[stamp[('emitted.wall',)]][0] for _, stamp in episode[channel]]
+base_shadow = list(episode[f'policy.shadow.base.{channel}'].values())
+ends = {name: end for name, end in episode.static.items() if name.startswith('inference.policy.control.end.')}
+```
 
 ### Answers
 
@@ -534,6 +566,8 @@ their caller. `Codec.wrap` does not take ownership of the inner run or callable 
   and whether temporal history or server session state needs resetting;
   [#789](https://github.com/Positronic-Robotics/positronic/issues/789).
 - TODO: Let a policy select which answers may wake it early with `wake_on`.
+- Blended DAgger, a selector beside `Dagger` that mixes the commands of its children by a weight;
+  [docs/blended-dagger.md](docs/blended-dagger.md) states the design and its open choices.
 - The shape of the robot description, and a server's ability to refuse one.
 - Inference input/output recording and custom signal recording.
 - Source times for observations — whether the framework passes the
