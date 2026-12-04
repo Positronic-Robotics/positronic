@@ -39,6 +39,7 @@ from positronic.drivers.roboarm.models import (
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.yam import driver as yam
+from positronic.drivers.roboarm.yam import heat as yam_heat
 from positronic.drivers.roboarm.yam import kinematics as yam_kinematics
 from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning
@@ -133,7 +134,8 @@ class FakeYam(yam._FakeYam):
     that the chain travels. ``stops`` places the lower stops of joints 2 and 3, and a joint closer than
     ``CONTACT_RAD`` to a stop rests on it. ``speed`` is the fraction of its usual step toward each command that
     the chain takes. ``motor_chain`` stands for the CAN motor chain of i2rt, whose control loop runs until
-    ``stop_loop``.
+    ``stop_loop``. Each reading gives the motor temperatures ``temp_mos`` and ``temp_rotor`` in C, as a hardware chain
+    does.
     """
 
     def __init__(self):
@@ -149,6 +151,11 @@ class FakeYam(yam._FakeYam):
         self.released_at = []
         self.closed = False
         self.motor_chain = FakeControlLoop()
+        self.temp_mos = np.full(7, 40.0)
+        self.temp_rotor = np.full(7, 40.0)
+
+    def get_observations(self):
+        return {**super().get_observations(), 'temp_mos': self.temp_mos.copy(), 'temp_rotor': self.temp_rotor.copy()}
 
     def stop_loop(self, error: Exception | None = SILENT_MOTOR):
         """Stop the control loop as i2rt does when a cycle raises ``error``, or when a joint passes its limit for
@@ -1956,6 +1963,118 @@ def test_a_control_loop_that_stops_while_its_motors_answer_holds_the_arm_as_lost
         assert 'The YAM arm is lost: the control loop of the chain stopped' in str(fault)
 
 
+_RESUMES = 'a ready call opens the arm once each motor reads below 60 C'
+_REACH = np.array([0.3, 1.0, 1.2, 0.0, 0.2, 0.0])
+
+
+def _heat_warnings(caplog) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.name == yam_heat.__name__]
+
+
+def test_a_motor_at_a_warn_level_logs_one_warning_until_it_reads_below_the_resume_level(rig, caplog):
+    rig.raise_arm()
+    for rotor in (80.0, 85.0, 79.0, 61.0, 80.0, 59.0, 80.0):
+        rig.vendor.temp_rotor[2] = rotor
+        rig.tick(0.1)
+    rig.vendor.temp_mos[6] = 100.0
+    rig.tick(0.1)
+
+    assert _heat_warnings(caplog) == [
+        'The YAM joint3 motor reads rotor 80 C, at or above its warn level 80 C',
+        'The YAM joint3 motor reads rotor 80 C, at or above its warn level 80 C',
+        'The YAM gripper motor reads MOS 100 C, at or above its warn level 100 C',
+    ]
+    assert not any(isinstance(state, pimm.SignalError) for _, state in rig.states.emitted)
+
+
+def test_motors_just_below_their_stop_levels_keep_the_arm_taking_commands(rig):
+    rig.raise_arm()
+    rig.vendor.temp_rotor[:] = 89.0
+    rig.vendor.temp_mos[:] = 109.0
+    rig.commands.push(command.JointPosition(_REACH))
+    rig.tick(1)
+
+    np.testing.assert_allclose(rig.vendor._pos[:6], _REACH, atol=0.005)
+    assert not rig.vendor.closed
+    assert not any(isinstance(state, pimm.SignalError) for _, state in rig.states.emitted)
+
+
+@pytest.mark.parametrize(
+    ('rotor', 'mos', 'reading'),
+    [
+        (90.0, 40.0, 'rotor 90 C, at or above its stop level 90 C'),
+        (40.0, 110.0, 'MOS 110 C, at or above its stop level 110 C'),
+    ],
+    ids=['rotor', 'mos'],
+)
+def test_a_motor_at_its_stop_level_ends_the_commands_and_parks_and_powers_off_the_arm(rig, motors, rotor, mos, reading):
+    opened, _ = motors
+    rig.raise_arm()
+    rig.vendor.temp_rotor[2], rig.vendor.temp_mos[2] = rotor, mos
+    rig.tick(10)
+
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
+    assert rig.vendor.closed
+    assert [interface.off for interface in opened] == [[1, 2, 3, 4, 5, 6, 7]]
+    for emitter in (rig.states, rig.grips):
+        error = _last(emitter)
+        assert isinstance(error, DeviceFault) and error.kind is FaultKind.ARM
+        assert str(error) == f'The YAM arm parks and powers off to cool: the joint3 motor reads {reading}; {_RESUMES}'
+    sent = len(rig.vendor.targets)
+    rig.commands.push(command.JointPosition(_REACH))
+    rig.tick(1)
+    assert len(rig.vendor.targets) == sent
+
+
+def test_a_blocking_move_whose_motor_reaches_its_stop_level_is_answered_with_the_heat_fault(world, rig):
+    rig.raise_arm()
+    answer = _sync_caller(world, rig)(command.JointPosition(_REACH))
+    rig.tick(0.5)
+    rig.vendor.temp_rotor[0] = 95.0
+    _until_answered(rig, answer)
+
+    with pytest.raises(DeviceFault, match='the joint1 motor reads rotor 95 C, at or above its stop level 90 C'):
+        answer.result()
+    rig.tick(10)
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
+
+
+def test_an_arm_does_not_open_while_a_motor_reads_the_resume_level_and_opens_once_its_motors_cool(world, rig):
+    rig.vendor.temp_rotor[2] = 60.0
+    rig.tick(10)
+
+    assert rig.vendor.closed
+    assert all(np.max(np.abs(target[:6] - PARK)) < 0.1 for target in rig.vendor.targets), 'the arm left its park'
+    refusal = f'the joint3 motor reads rotor 60 C, at or above the resume level 60 C; {_RESUMES}'
+    for emitter in (rig.states, rig.grips):
+        assert str(_last(emitter)) == f'The YAM arm parks and powers off to cool: {refusal}'
+
+    still_hot = FakeYam()
+    still_hot.temp_mos[0] = 75.0
+    rig.driver._connect = lambda channel, sim, compensation: still_hot
+    ready = _readier(world, rig)
+    refused = ready(None)
+    rig.tick(10)
+    with pytest.raises(DeviceFault, match='the joint1 motor reads MOS 75 C, at or above the resume level 60 C'):
+        refused.result()
+    assert still_hot.closed
+
+    cooled = FakeYam()
+    cooled.temp_rotor[:] = cooled.temp_mos[:] = 59.0
+    rig.driver._connect = lambda channel, sim, compensation: cooled
+    opened = ready(None)
+    rig.tick(0.1)
+    rig.ready()
+    assert opened.result() is None
+    np.testing.assert_allclose(cooled._pos[:6], RAISED, atol=0.005)
+
+
+@pytest.mark.parametrize('limits', [{'resume_c': 85.0}, {'rotor_warn_c': 95.0}, {'mos_stop_c': float('nan')}], ids=str)
+def test_heat_limits_out_of_order_are_refused(limits):
+    with pytest.raises(ValueError, match='resume_c <= each warn level <= its stop level'):
+        yam_heat.HeatLimits(**limits)
+
+
 def test_a_ready_call_whose_chain_does_not_open_answers_its_error_and_the_next_one_opens_it(world, rig):
     _lose_the_chain(rig)
     reopened = FakeYam()
@@ -2714,8 +2833,8 @@ def test_a_fade_that_the_chain_cannot_take_parks_and_releases_the_chain_before_i
 
 
 class FakeMotorChain:
-    """Seven motors for i2rt's ``MotorChainRobot``: they hold at ``pos``, report ``vel`` and ``eff``, and keep each
-    torque sent."""
+    """Seven motors for i2rt's ``MotorChainRobot``: they hold at ``pos``, report ``vel``, ``eff``, ``temp_mos`` and
+    ``temp_rotor``, and keep each torque sent."""
 
     running = True
 
@@ -2723,6 +2842,8 @@ class FakeMotorChain:
         self.pos = np.full(7, 0.5)
         self.vel = np.zeros(7)
         self.eff = np.zeros(7)
+        self.temp_mos = np.zeros(7)
+        self.temp_rotor = np.zeros(7)
         self.torques: list[np.ndarray] = []
 
     def __len__(self) -> int:
@@ -2730,8 +2851,10 @@ class FakeMotorChain:
 
     def read_states(self) -> list[types.SimpleNamespace]:
         return [
-            types.SimpleNamespace(pos=pos, vel=speed, eff=eff, temp_mos=0.0, temp_rotor=0.0, timestamp=0.0)
-            for pos, speed, eff in zip(self.pos, self.vel, self.eff, strict=True)
+            types.SimpleNamespace(pos=pos, vel=speed, eff=eff, temp_mos=mos, temp_rotor=rotor, timestamp=0.0)
+            for pos, speed, eff, mos, rotor in zip(
+                self.pos, self.vel, self.eff, self.temp_mos, self.temp_rotor, strict=True
+            )
         ]
 
     def set_commands(self, torques: np.ndarray, **_) -> list[types.SimpleNamespace]:
@@ -2745,12 +2868,9 @@ class FakeMotorChain:
         pass
 
 
-@pytest.mark.extra('yam')
-def test_the_friction_fade_runs_on_the_hardware_chain_of_i2rt(monkeypatch):
-    """The fade reads and wraps private members of i2rt's chain, so an i2rt that moves them fails here."""
+def _open_on_motors(monkeypatch, motors: FakeMotorChain, compensation: Compensation) -> Any:
+    """Open i2rt's hardware chain, ``MotorChainRobot``, on ``motors`` through the factory of the driver."""
     from i2rt.robots import motor_chain_robot  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-
-    motors = FakeMotorChain()
 
     def get_yam_robot(channel, use_coulomb_friction, **_):
         return motor_chain_robot.MotorChainRobot(
@@ -2767,7 +2887,26 @@ def test_the_friction_fade_runs_on_the_hardware_chain_of_i2rt(monkeypatch):
         )
 
     monkeypatch.setattr('i2rt.robots.get_robot.get_yam_robot', get_yam_robot)
-    chain = yam._connect('can0', False, FADED_COMPENSATION)
+    return yam._connect('can0', False, compensation)
+
+
+@pytest.mark.extra('yam')
+def test_each_reading_of_the_hardware_chain_of_i2rt_gives_the_temperatures_of_its_motors(monkeypatch):
+    """The heat guard reads a flag of i2rt's chain that ``get_yam_robot`` does not take."""
+    motors = FakeMotorChain()
+    motors.temp_mos[:], motors.temp_rotor[:] = 41.0, 43.0
+    chain = _open_on_motors(monkeypatch, motors, I2RT_COMPENSATION)
+    chain.close()
+    reading = chain.get_observations()
+    np.testing.assert_array_equal(reading['temp_mos'], np.full(7, 41.0))
+    np.testing.assert_array_equal(reading['temp_rotor'], np.full(7, 43.0))
+
+
+@pytest.mark.extra('yam')
+def test_the_friction_fade_runs_on_the_hardware_chain_of_i2rt(monkeypatch):
+    """The fade reads and wraps private members of i2rt's chain, so an i2rt that moves them fails here."""
+    motors = FakeMotorChain()
+    chain = _open_on_motors(monkeypatch, motors, FADED_COMPENSATION)
     yam._set_coulomb_friction(chain, FADED_COMPENSATION, sim=False)
     chain.close()  # stops the control thread of i2rt, so the test runs each cycle below
     for speed, share in ((0.005, 0.0), (0.1, 1.0), (-0.1, -1.0)):
@@ -2974,7 +3113,8 @@ class FakeChainInterface:
 
 class FakeChainLoop:
     """Stands for i2rt's ``DMChainCanInterface`` of two motors in its control loop: ``_set_commands`` receives the
-    reply of each motor through the interface and raises i2rt's error for a motor in ``silent``."""
+    reply of each motor through the interface. It raises i2rt's error for a motor in ``silent``, and for a motor whose
+    reply carries an error status of ``statuses``."""
 
     def __init__(self):
         self.channel = 'can_arm'
@@ -2984,6 +3124,7 @@ class FakeChainLoop:
         self.motor_direction = np.array([-1.0, 1.0])
         self.motor_interface = FakeChainInterface()
         self.silent = set()
+        self.statuses: dict[int, int] = {}  # per motor id, the status of its reply where it is not 0x1 NORMAL
         self.replies = [
             types.SimpleNamespace(
                 position=0.2 * motor_id, velocity=0.01, torque=-0.5, temperature_mos=35.0, temperature_rotor=37.0
@@ -2993,10 +3134,13 @@ class FakeChainLoop:
 
     def _set_commands(self, commands):
         for motor_id, _ in self.motor_list:
+            status = self.statuses.get(motor_id, 0x1)
             if motor_id not in self.silent:
-                self.motor_interface.frames.append(_dm_frame(motor_id, 0x1))
+                self.motor_interface.frames.append(_dm_frame(motor_id, status))
             if self.motor_interface._receive_message(motor_id, timeout=0.01) is None:
                 raise AssertionError(f'fail to communicate with the motor {motor_id}')
+            if status != 0x1:
+                raise RuntimeError(f'Motor error detected: motor id: {motor_id}, error: {status:#x}')
         return self.replies
 
 
@@ -3091,6 +3235,52 @@ def test_a_chain_logs_the_error_frames_that_it_receives(reporter, caplog):
     error_line, snapshot, *_ = _chain_log_lines(caplog)
     assert error_line == NO_ACK_LINE
     assert '1 error frames since the open' in snapshot.splitlines()[0]
+
+
+def test_a_chain_logs_the_temperatures_of_its_motors_and_their_peaks_every_10_s(reporter, caplog, monkeypatch):
+    loop = FakeChainLoop()
+    chain_log.record_faults(loop)
+    clock = [0.0]
+    with monkeypatch.context() as patched:
+        patched.setattr('time.monotonic', lambda: clock[0])
+        for at, rotor in ((100.0, 37.0), (105.0, 52.0), (109.9, 48.0), (110.0, 47.0), (115.0, 47.0), (120.0, 46.0)):
+            clock[0] = at
+            loop.replies[1].temperature_rotor = rotor
+            loop._set_commands(_motor_commands(0.1))
+    reporter.run()
+    header = 'CAN chain can_arm, motor temperatures in C at the newest tick (peak since the line before): '
+    assert _chain_log_lines(caplog) == [
+        header + 'motor 1 MOS 35 (35), rotor 37 (37); motor 2 MOS 35 (35), rotor 47 (52)',
+        header + 'motor 1 MOS 35 (35), rotor 37 (37); motor 2 MOS 35 (35), rotor 46 (47)',
+    ]
+
+
+@pytest.mark.parametrize(
+    'status',
+    [
+        chain_log.MotorStatus.MOS_OVER_TEMPERATURE,
+        chain_log.MotorStatus.ROTOR_OVER_TEMPERATURE,
+        chain_log.MotorStatus.OVERLOAD,
+    ],
+    ids=lambda status: status.name,
+)
+def test_a_motor_reply_with_a_heat_or_load_fault_logs_the_fault_by_name_with_the_temperatures(reporter, caplog, status):
+    loop = FakeChainLoop()
+    chain_log.record_faults(loop)
+    loop.replies[1].temperature_rotor = 99.0
+    loop._set_commands(_motor_commands(0.1))
+    loop.statuses[2] = status
+    with pytest.raises(RuntimeError, match='Motor error detected: motor id: 2'):
+        loop._set_commands(_motor_commands(0.1))
+    reporter.run()
+
+    fault, snapshot, _ = _chain_log_lines(caplog)
+    named = f'{status:#x} {status.name}'
+    assert fault == f'CAN chain can_arm: motor 2 DM4310 replies {named}; newest tick: MOS 35 C, rotor 99 C'
+    assert snapshot.splitlines()[0].startswith('CAN chain can_arm, snapshot at the chain fault: ')
+    assert (
+        snapshot.splitlines()[2].split(' ms ago, ')[1].startswith(f'status {named}; newest tick: MOS 35 C, rotor 99 C')
+    )
 
 
 def test_error_frames_log_one_line_per_period_and_count_the_frames_between(reporter, caplog, monkeypatch):
