@@ -2493,7 +2493,7 @@ _FAKE_XR = (
       static OPEN = 1;
       readyState = 1;
       send(text) { sent.push(JSON.parse(text)); }
-      addEventListener(type, listener) { socketListeners.push(listener); }
+      addEventListener(type, listener) { if (type === 'message') socketListeners.push(listener); }
     };
     const element = () => ({ appendChild() {}, classList: { add() {}, remove() {} } });
     globalThis.window = {
@@ -2525,6 +2525,8 @@ _FAKE_XR = (
     };
     const xr = { isSessionSupported: async () => true, requestSession: async () => session };
     Object.defineProperty(globalThis, 'navigator', { value: { xr }, configurable: true });
+    const storage = { getItem: () => null, setItem() {} };
+    Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true });
 """
 )
 
