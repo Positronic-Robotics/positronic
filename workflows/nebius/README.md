@@ -95,6 +95,23 @@ nebius mysterybox secret create \
     '[{key:"HF_TOKEN",string_value:$v}]')"
 ```
 
+The checkpoint store (`s3://store@checkpoints/...`) takes two more single-key secrets with the store's key
+pair. Export the pair as `STORE_ACCESS_KEY_ID` and `STORE_SECRET_ACCESS_KEY` first. jq reads them from the
+environment, so no value goes on a command line. Export `POSITRONIC_STORE_ENDPOINT`, the endpoint of your store:
+the scripts pass it to each job, and `train.sh`, `serve.sh`, `eval.sh` and `e2e.sh` stop before they create anything
+when it is unset.
+
+```bash
+for pair in positronic-serverless-store-access-key-id:POSITRONIC_STORE_ACCESS_KEY_ID:STORE_ACCESS_KEY_ID \
+            positronic-serverless-store-secret-access-key:POSITRONIC_STORE_SECRET_ACCESS_KEY:STORE_SECRET_ACCESS_KEY; do
+  IFS=: read -r name key var <<<"$pair"
+  jq -n --arg p "$PARENT_ID" --arg n "$name" --arg k "$key" --arg var "$var" \
+    '{metadata: {parent_id: $p, name: $n},
+      spec: {secret_version: {payload: [{key: $k, string_value: $ENV[$var]}]}}}' \
+    | nebius mysterybox secret create -f /dev/stdin
+done
+```
+
 The names matter — `convert.sh`, `train.sh`, `serve.sh`, and `eval.sh` reference the secrets by
 name. If a secret with one of these names already exists, the create call fails; skip it.
 
@@ -465,10 +482,11 @@ bash workflows/nebius/eval.sh \
   --eval.trial_count=10 \
   --policy=@positronic.cfg.policy.authed_remote \
   --policy.wire=websocket_tls --policy.address.host=<endpoint-managed-host> --policy.address.port=443 \
-  --output_dir=s3://<your-bucket>/evals/robolab_banana/
+  --output_dir=s3://store@<your-bucket>/evals/robolab_banana/
 ```
 
-`--output_dir=s3://...` uploads the recorded eval dataset via `pos3.sync`; follow progress
+`--output_dir=s3://...` uploads the recorded eval dataset via `pos3.sync`. The job writes to the store through the
+profile `store`, with the key from the store secrets above. Follow progress
 with `nebius ai job logs <aijob-id> --follow`.
 
 Unlike the other scripts, the shared cache filesystem mounts at `/root/.cache` (not `/cache`):
@@ -499,6 +517,7 @@ project — **external users must override them** with their own project + subne
 | `WANDB_SECRET` | `positronic-serverless-wandb-api-key` | MysteryBox secret name for the WandB key. Set empty (`WANDB_SECRET=`) to skip wandb entirely. |
 | `NEBIUS_AUTH_TOKEN_SECRET` | `positronic-serverless-inference-token` | `serve.sh` and `eval.sh` only. MysteryBox secret name (payload key `AUTH_TOKEN`) injected as the container's `AUTH_TOKEN`. There is no open-endpoint mode. See [Authenticated inference](#authenticated-inference). |
 | `NEBIUS_HF_TOKEN_SECRET` | `huggingface-read-token` | GR00T training and serving only. MysteryBox secret name with payload key `HF_TOKEN`. |
+| `POSITRONIC_STORE_ENDPOINT` | none, required by `train.sh`, `serve.sh`, `eval.sh` and `e2e.sh` | Endpoint of the checkpoint store that pos3 reaches as `s3://store@...`. |
 | `NEBIUS_CACHE_FS` | none, required | Shared filesystem **ID** (not name — `--volume` rejects names) mounted RW at `/cache` for the `uv`/HF/openpi caches (`UV_CACHE_DIR`, `HF_HOME`, `OPENPI_DATA_HOME`). Not used by pos3. A script that mounts it stops before it creates anything when this is unset. See [Shared cache filesystem](#shared-cache-filesystem). |
 | `NEBIUS_IMAGE_REPO` | `positro/robolab` | *(`eval.sh` only)* Image repository the RoboLab eval job pulls, without the tag. Defaults to the Docker Hub `positro/robolab`; set it to an in-region Nebius Container Registry path (`cr.<region>.nebius.cloud/<registry-id>/robolab`) to skip the cross-cloud Docker Hub pull. `<registry-id>` is the Container Registry ID **without** the `registry-` prefix (from `nebius registry list`) — NOT the project ID. Combined with `NEBIUS_IMAGE_TAG` as `${NEBIUS_IMAGE_REPO}:${NEBIUS_IMAGE_TAG}`. |
 | `NEBIUS_IMAGE_TAG` | `latest` | Docker image tag the job/endpoint pulls (`positro/<image>:<tag>`). `cd docker && make push-* IMAGE_TAG=<branch>` pushes that tag unconditionally; set `NEBIUS_IMAGE_TAG=<branch>` to run a branch build remotely without clobbering `:latest`. `make push-*` only updates `:latest` when run with `CI` set. Note `convert.sh openpi` chains a stats job on the `positro/openpi` image, so with `NEBIUS_IMAGE_TAG=<branch>` you must also have pushed `positro/openpi:<branch>` (not just `positro/positronic:<branch>`); otherwise leave `NEBIUS_IMAGE_TAG` unset so stats uses `:latest`. |

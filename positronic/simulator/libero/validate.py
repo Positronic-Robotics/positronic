@@ -33,7 +33,7 @@ against robosuite's *own* control path:
   inverse of robosuite's ``scale_action`` + ``set_goal`` — byte-identical to what a LIBERO policy drives.
 - forward kinematics: ``_fk`` of the live joints reproduces the controller's eef-site read to the bit.
 - the eef site against the panda model's ``EE_LINK``: LIBERO's own scene puts the site where
-  ``LiberoAdapter``, passing ``PANDA_HAND_FRAME`` as its ``env_control_frame``, claims it is.
+  ``LiberoAdapter``, passing ``PANDA_HAND_FRAME`` as the control frame of its one arm, claims it is.
 - inverse kinematics: ``_fk(_ik(pose))`` recovers the target pose (round-trip; LIBERO has no IK to match).
 
 Run on a LIBERO-capable box with the positronic-free ``server`` module and a LIBERO source checkout on the

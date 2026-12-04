@@ -1,48 +1,88 @@
 name: API owner review
 
-# `pull_request_target` runs this file, the script and its config as the base branch has them. The job reads the
-# pull request head as git data only, and runs no code of the pull request.
+# `workflow_run` runs this file, the script and its config as the default branch has them. The job reads the pull
+# request head as git data only, and runs no code of the pull request. It posts its verdict as a commit status on
+# the pull request head, because the checks of a `workflow_run` job show on the default branch.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main]
+  workflow_run:
+    workflows: [API owner review trigger]
+    types: [completed]
 
 permissions:
   contents: read
   pull-requests: write
+  statuses: write
 
 concurrency:
-  group: api-owner-review-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+  group: api-owner-review-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: true
 
 jobs:
   review:
     name: API owner review
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      PR: ${{ github.event.pull_request.number }}
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      AUTHOR: ${{ github.event.pull_request.user.login }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      BASE_BRANCH: ${{ github.event.repository.default_branch }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      STATUS_CONTEXT: API owner review
     steps:
+      # The event of a pull request from a fork carries no pull request number, so the job finds the pull request.
+      - name: Find the pull request of the head commit
+        id: pr
+        run: |
+          match=$(gh api --method GET "repos/$GH_REPO/pulls" -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" \
+            --jq '[.[] | select(.head.sha == env.HEAD_SHA and .base.ref == env.BASE_BRANCH)][0]
+            | select(.) | "\(.number) \(.user.login)"')
+          read -r number author <<< "$match"
+          if [ -z "$number" ]; then
+            echo "No open pull request into $BASE_BRANCH has the head $HEAD_SHA"
+            exit 0
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "author=$author" >> "$GITHUB_OUTPUT"
+          gh api "repos/$GH_REPO/statuses/$HEAD_SHA" -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description="The check runs" -f target_url="$RUN_URL" > /dev/null
+
       - uses: actions/checkout@v4
+        if: steps.pr.outputs.number
         with:
-          ref: ${{ github.event.pull_request.base.ref }}
+          ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch the pull request head as data
-        run: git fetch --no-tags origin "$HEAD_SHA"
-
       - name: Read the reviews
+        if: steps.pr.outputs.number
+        env:
+          PR: ${{ steps.pr.outputs.number }}
         run: >-
           gh api --paginate "repos/$GH_REPO/pulls/$PR/reviews"
           --jq '.[] | {login: .user.login, state, commit_id} | tojson' > "$RUNNER_TEMP/reviews.jsonl"
 
-      - name: Find the changes that need an owner approval
+      - name: Fetch the pull request head as data
+        if: steps.pr.outputs.number
+        run: git fetch --no-tags origin "$HEAD_SHA"
+
+      # An approval of an earlier commit counts when that commit has the same diff, so the check reads its diff too.
+      # An approval of a commit that the fetch cannot get holds for no head, so a failed fetch does not stop the job.
+      - name: Fetch the approved commits as data
+        if: steps.pr.outputs.number
+        run: |
+          jq -r 'select(.state == "APPROVED") | .commit_id // empty' "$RUNNER_TEMP/reviews.jsonl" | sort -u |
+            while read -r sha; do
+              git fetch --no-tags origin "$sha" || echo "::warning::Cannot fetch the approved commit $sha"
+            done
+
+      - name: Find the changes that need an API owner approval
         id: check
+        if: steps.pr.outputs.number
+        env:
+          AUTHOR: ${{ steps.pr.outputs.author }}
         run: |
           status=0
           python3 -I utilities/check_api_owner_review.py --base HEAD --head "$HEAD_SHA" --author "$AUTHOR" \
@@ -51,7 +91,9 @@ jobs:
 
       # One comment per pull request: made when the check first fails, and updated on each later run.
       - name: Post or update the pull request comment
+        if: steps.pr.outputs.number
         env:
+          PR: ${{ steps.pr.outputs.number }}
           STATUS: ${{ steps.check.outputs.status }}
         run: |
           # The script writes no comment when it stops on an error. The log shows the error.
@@ -65,8 +107,30 @@ jobs:
             gh api "repos/$GH_REPO/issues/$PR/comments" -F body=@"$RUNNER_TEMP/comment.md" > /dev/null
           fi
 
-      - name: Require an owner approval
-        if: steps.check.outputs.status != '0'
+      # A failure to post the comment does not change the verdict, so this step runs after it too.
+      - name: Post the verdict on the head commit
+        id: verdict
+        if: ${{ !cancelled() && steps.pr.outputs.number && steps.check.outputs.status != '' }}
+        env:
+          STATUS: ${{ steps.check.outputs.status }}
         run: |
-          echo "::error::This pull request needs an approval of its head commit from an API owner"
-          exit 1
+          if [ ! -f "$RUNNER_TEMP/comment.md" ]; then
+            state=error description="The check stopped on an error"
+          elif [ "$STATUS" = 0 ]; then
+            state=success description="No change needs an API owner approval, or an API owner approved"
+          else
+            state=failure description="An API owner must approve the head or a commit with the same diff"
+          fi
+          gh api "repos/$GH_REPO/statuses/$HEAD_SHA" -f state="$state" -f context="$STATUS_CONTEXT" \
+            -f description="$description" -f target_url="$RUN_URL" > /dev/null
+          echo "posted=true" >> "$GITHUB_OUTPUT"
+          if [ "$state" != success ]; then
+            echo "::error::$description"
+            exit 1
+          fi
+
+      - name: Post an error on the head commit
+        if: failure() && steps.pr.outputs.number && steps.verdict.outputs.posted != 'true'
+        run: >-
+          gh api "repos/$GH_REPO/statuses/$HEAD_SHA" -f state=error -f context="$STATUS_CONTEXT"
+          -f description="The check stopped on an error" -f target_url="$RUN_URL" > /dev/null
