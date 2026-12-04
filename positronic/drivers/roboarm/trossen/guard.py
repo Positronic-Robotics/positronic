@@ -1,0 +1,54 @@
+"""The workspace guard of the Trossen WidowX AI arm with its wxai_v0 follower gripper, from ``shared_kinematics``."""
+
+import numpy as np
+
+from positronic.drivers import vendor_import
+
+from .. import keys as roboarm_keys
+from ..guard import Guard, shared_box
+from ..models import bundled_trossen_model
+
+_HINT = 'Re-run with the trossen extra:\n  uv run --locked --extra trossen ...\n'
+
+
+class TrossenGuard:
+    """Keeps the commands of the arm inside the box of ``guard``, and its parts clear of each other where
+    ``guard.clip_self_collision`` is on. The box places the arm base in the rig frame."""
+
+    def __init__(self, guard: Guard):
+        with vendor_import('shared_kinematics', 'the Trossen guard', hint=_HINT):
+            import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+        box = guard.box
+        model = sk.load_arm(
+            bundled_trossen_model()[roboarm_keys.URDF],
+            sk.arm_table('wxai'),
+            sk.gripper_table('wxai_v0_follower'),
+            base_pose=None if box is None else box.base_pose.as_matrix,
+            gripper_self_pairs=guard.clip_self_collision,
+        )
+        if not guard.clip_self_collision:
+            no_pairs = sk.SelfCollision([], [], model.self_collision.clearance)
+            model = sk.ArmModel(model.chain, model.bodies, no_pairs, model.base_pose)
+        self._guard: sk.Guard = sk.guard(model, None if box is None else shared_box(box))
+
+    def sides_past(self, q: np.ndarray) -> list[str]:
+        """The sides whose floor a part of the arm at ``q`` is past."""
+        return sorted({row.side for row in self._guard.distances(q).planes if row.distance < row.floor})
+
+    def clip(self, q_from: np.ndarray, q_to: np.ndarray) -> np.ndarray:
+        """The joints on the straight move from ``q_from`` toward ``q_to`` where the first check stops it."""
+        return np.asarray(self._guard.clip(q_from, q_to).q, dtype=np.float64)
+
+    def step(self, sent: np.ndarray, read: np.ndarray, target: np.ndarray, dt: float) -> np.ndarray:
+        """The joints to send in a tick of ``dt`` toward ``target``, from the joints ``sent`` last.
+
+        The step slows near a side at the joints sent and at the joints read, so a joint that sags past a floor does
+        not step farther out.
+        """
+        clipped = self.clip(sent, target)
+        step = clipped - sent
+        if not np.any(step):
+            return clipped
+        scale = min(self._guard.speed_scale(sent, step, dt).s, self._guard.speed_scale(read, step, dt).s)
+        return sent + scale * step

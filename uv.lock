@@ -5739,6 +5739,7 @@ telemetry = [
     { name = "opentelemetry-sdk" },
 ]
 trossen = [
+    { name = "shared-kinematics", marker = "sys_platform == 'linux'" },
     { name = "trossen-arm" },
 ]
 yam = [
@@ -5839,6 +5840,7 @@ requires-dist = [
     { name = "scipy" },
     { name = "sentencepiece", marker = "extra == 'molmoact2'" },
     { name = "shared-kinematics", marker = "sys_platform == 'linux' and extra == 'franka'", specifier = ">=0.1.1" },
+    { name = "shared-kinematics", marker = "sys_platform == 'linux' and extra == 'trossen'", specifier = ">=0.1.1" },
     { name = "shared-kinematics", marker = "sys_platform == 'linux' and extra == 'yam'", specifier = ">=0.1.1" },
     { name = "starlette", specifier = ">=1.0.0" },
     { name = "timm", marker = "extra == 'lerobot-0-3-3'" },
