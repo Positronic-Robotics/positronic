@@ -496,7 +496,7 @@ class _Arm(DriverRun[command.CommandType]):
             read = self.observations()[_JOINT_POS]
             sent = None if self._setpoint is None else self._setpoint.q
             if sent is not None:
-                # The park presses joints 2 and 3 past the range onto their stops, once the guard passes the move inside it
+                # The park presses joints 2 and 3 past the range onto their stops once the guard passes the move inside
                 inside = np.clip(joints, *self._joint_range)
                 guarded = self._guard.step(np.clip(sent, *self._joint_range), read, inside, 1 / _CONTROL_HZ)
                 joints = joints if np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD) else guarded
