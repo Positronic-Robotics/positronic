@@ -34,7 +34,7 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.executor import Executor, WaitStatus
-from positronic.policy.needs import Needs, check, stated_needs
+from positronic.policy.needs import Needs, check, joined_needs, stated_needs
 from positronic.utils import flatten_dict, frozen_view, merge_dicts
 
 # Harness wake-up intervals on the world's clock.
@@ -414,6 +414,15 @@ def policy_frames(policy: Policy, runtime: Executor) -> dict[str, EEFrame]:
     if both := stated.keys() & recorded.keys():
         raise ValueError(f'Only one component of the policy may state the {EE_FRAMES} of {sorted(both)}')
     return stated | recorded
+
+
+def policy_needs(policy: Policy, runtime: Executor) -> Needs:
+    """The needs that ``policy`` states. Call it after ``runtime.start(policy)``, before the first observation.
+
+    The policy states its needs as ``NEEDS`` in ``meta()``, and its run can write more to ``runtime`` as it starts, as a
+    remote run does once its session opens.
+    """
+    return joined_needs(stated_needs(policy.meta()), stated_needs(runtime.metadata_snapshot()))
 
 
 def stated_pose_signals(declared: dict[str, EEFrame], rig: dict[str, EEFrame]) -> frozenset[str]:
@@ -990,7 +999,7 @@ class Harness(pimm.ControlSystem):
                 policy_run = runtime.start(rollout.policy)
                 stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
                 withheld_poses = self._pose_signals() - stated_poses
-                needs = stated_needs(rollout.policy.meta())
+                needs = policy_needs(rollout.policy, runtime)
                 deadline_ns = clock.now_ns() + round(task.timeout_sec * 1e9) if task.timeout_sec is not None else None
                 self.deadline_ns.emit(deadline_ns)
                 self._telemetry.start_rollout(clock.now())
