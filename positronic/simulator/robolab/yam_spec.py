@@ -6,7 +6,8 @@ Frames:
 
 - The robot root is the centre of the bottom face of the base plate (link ``base_plate``). x points forward from the
   arms, y to the left arm, z up. The root is at the env origin, on the plane of the task table top.
-- Each arm base frame is at the bottom of its arm base (the i2rt URDF frame), on the top face of the plate.
+- Each arm base frame is at the bottom of its arm base (the i2rt URDF frame), ``BASE_UNDER_PLATE_TOP`` under the top
+  face of the plate.
 - The link ``<side>_gripper`` is at ``GRIPPER_SITE`` of the i2rt model, the point that the rig reports poses at.
 """
 
@@ -173,9 +174,13 @@ def _apertures(focal_px: float) -> tuple[float, float]:
 
 
 # Fitted to recordings of the YAM rig: the top camera to the arm outlines, each wrist camera to its finger outlines.
+# The fit had the arm base frames on the top face of the plate, so the top camera is ``BASE_UNDER_PLATE_TOP`` lower.
 CAMERAS = {
     keys.TOP_CAMERA: CameraSpec(
-        'base_plate', (-0.1274, 0.049, 0.915), (0.658569, 0.25417, -0.22937, -0.670129), *_apertures(364.8)
+        'base_plate',
+        (-0.1274, 0.049, 0.915 - BASE_UNDER_PLATE_TOP),
+        (0.658569, 0.25417, -0.22937, -0.670129),
+        *_apertures(364.8),
     ),
     keys.LEFT_WRIST_CAMERA: CameraSpec(
         f'{LEFT}_{WRIST_LINK}', (-0.0624, 0.0035, -0.1163), (0.680659, -0.2334, -0.21422, 0.660559), *_apertures(322.5)
