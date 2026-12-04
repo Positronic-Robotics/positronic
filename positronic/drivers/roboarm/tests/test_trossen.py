@@ -756,15 +756,83 @@ def test_a_move_the_world_stops_under_is_handed_back_to_its_asker(world):
         answer.result()
 
 
-def test_a_run_that_ends_on_a_dead_link_still_gives_the_handle_back():
-    """Setting the arm idle is what the run tries last, and an arm it cannot reach must not end it badly."""
+def _resting(arm: FakeArm) -> np.ndarray:
+    return np.asarray(arm.get_robot_output().joint.arm.positions)
+
+
+def test_a_park_that_a_joint_runs_too_fast_in_is_tried_again_before_the_arm_goes_idle():
+    """Idle anywhere but rest, the arm falls, so a park that stands down for a fast joint goes on once it slows."""
     arm = FakeArm()
     stop = StopFlag()
     _, _, loop = _driven(arm, stop=stop)
     _homed(loop)
 
+    stop.stopped = True
+    for _ in range(5):  # the run is on its way to rest
+        next(loop)
+    arm.velocities = np.full(ARM, 10.0)
+    for _ in range(3):
+        next(loop)
+    arm.velocities = np.zeros(ARM)
+    _drain(loop)
+
+    np.testing.assert_allclose(_resting(arm), np.zeros(ARM), atol=0.1)
+    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
+
+
+def test_a_park_that_the_link_drops_in_is_tried_again_on_a_new_session():
+    arm = FakeArm()
+    clock = MockClock()
+    stop = StopFlag()
+    _, _, loop = _driven(arm, clock, stop=stop)
+    _homed(loop)
+
+    stop.stopped = True
+    for _ in range(5):  # the run is on its way to rest
+        next(loop)
+    arm.frozen = True
+    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    next(loop)
+    clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
+    next(loop)
+    arm.frozen = False
+    _drain(loop)
+
+    assert arm.sessions == 2
+    np.testing.assert_allclose(_resting(arm), np.zeros(ARM), atol=0.1)
+    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
+
+
+def test_a_park_that_stays_blocked_ends_with_the_arm_idle():
+    """A blocked arm cannot be parked, and holding it on past the time limit only keeps the run from ending."""
+    arm = FakeArm()
+    clock = MockClock()
+    stop = StopFlag()
+    _, _, loop = _driven(arm, clock, stop=stop)
+    _homed(loop)
+
+    arm.blocked = True
+    stop.stopped = True
+    next(loop)
+    clock.advance(trossen_driver._MOVE_TIMEOUT_S + 1)
+    _drain(loop)
+
+    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
+    assert arm.cleaned_up
+
+
+def test_a_run_that_ends_on_a_dead_link_still_gives_the_handle_back():
+    """Setting the arm idle is what the run tries last, and an arm it cannot reach must not end it badly."""
+    arm = FakeArm()
+    clock = MockClock()
+    stop = StopFlag()
+    _, _, loop = _driven(arm, clock, stop=stop)
+    _homed(loop)
+
     arm.write_raises = trossen_driver.trossen_arm.RuntimeError('Connection reset by peer')
     stop.stopped = True
+    next(loop)
+    clock.advance(trossen_driver._PARK_RETRY_S + 1)  # the park is tried again until this runs out
     _drain(loop)
 
     assert arm.cleaned_up
@@ -980,6 +1048,28 @@ def test_a_streamed_turn_is_walked_the_whole_way_by_an_arm_that_sags():
 
     turned = np.degrees(np.linalg.norm((here.rotation.inv * _ee(states).rotation).as_rotvec))
     assert turned > 25, turned
+
+
+@pytest.mark.parametrize(
+    'zero',
+    [command.JointDelta(np.zeros(ARM)), command.CartesianDelta(geom.Transform3D.identity)],
+    ids=['joint', 'cartesian'],
+)
+def test_a_zero_delta_streamed_to_an_arm_that_sags_holds_its_command(zero):
+    """The arm settles short of each command under gravity, so a delta composed onto the joints it reads would
+    lower the command by that sag each tick and walk the arm down while the operator holds still."""
+    arm = SaggingArm(position=np.append(HOME, 0.0))
+    driver, _, loop = _driven(arm)
+    commands = ManualCommandReceiver()
+    driver.commands._bind(commands)
+    _homed(loop, ticks=300)
+    held = _held(arm).copy()
+
+    for _ in range(300):
+        commands.push(zero)
+        next(loop)
+
+    np.testing.assert_allclose(_held(arm), held, atol=1e-6)
 
 
 def test_a_sync_move_to_a_pose_is_answered_like_any_other(world):

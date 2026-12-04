@@ -56,6 +56,9 @@ _STREAM_GOAL_TIME_S = 1.0 / _HZ
 _MOVE_SPEED = 0.6  # rad/s
 _MIN_MOVE_TIME_S = 1.0
 _MOVE_TIMEOUT_S = 15.0  # the whole range of a joint at that speed, and time to settle after it
+# How long the driver keeps trying to park the arm at rest on its way out, after a link that drops or a joint
+# that runs too fast cuts a travel short. Two whole travels, so one retry always has time to finish.
+_PARK_RETRY_S = 2 * _MOVE_TIMEOUT_S
 # The share of the following error the controller allows within which the arm counts as arrived. It holds
 # itself up with that error, so a tolerance tighter than the droop is one no move ever meets.
 _ARRIVED_SHARE = 0.5
@@ -458,6 +461,9 @@ class _Arm(DriverRun[command.CommandType]):
         # are position-servoed, so `PositionControl` names the law already running.
         command.require_native_mode(cmd, 'Trossen')
         match cmd:
+            # A streamed delta adds to the last command, not to the joints read back: the arm settles below
+            # its command under gravity, so a delta added to the reading lowers the command by the sag each
+            # tick and walks the arm down while the operator holds still (the exception `JointDelta` states).
             # A joint-space target moves the arm off whatever pose a Cartesian stream last asked for, so
             # the anchor the next Cartesian step measures from is where those joints put the end effector.
             case command.JointPosition(positions):
@@ -525,14 +531,21 @@ class _Arm(DriverRun[command.CommandType]):
             self._travel_to = None
             self.complain(f'The arm at {self.ip} stopped short of {goal}: {exc}', key='travel refused')
 
-    def taking_control(self) -> Iterator[pimm.Command]:
+    def taking_control(self, until: float | None = None) -> Iterator[pimm.Command]:
         """Yield until the link is up, the arm is in position mode and no joint runs too fast.
+
+        It gives up when the run stops, or at the clock time ``until`` when one is given: on the way out the
+        stop is set already.
 
         An arm still running too fast to take is left alone: a goal sent before the mode change is refused,
         and the refusal reads as a dead command channel and sends the run through link recovery. An arm
         already taken that runs too fast is held where it reads.
         """
-        while (self.link_down or not self.controlled or self.overspeed) and not self.should_stop.value:
+
+        def go_on() -> bool:
+            return not self.should_stop.value if until is None else self.clock.now() < until
+
+        while (self.link_down or not self.controlled or self.overspeed) and go_on():
             self.publish()
             yield self.limiter.wait()
             self.read()
@@ -554,6 +567,19 @@ class _Arm(DriverRun[command.CommandType]):
                     return
         finally:
             self.homing = False
+
+    def parking(self) -> Iterator[pimm.Command]:
+        """Travel to rest on the way out, and again after a link that drops or a joint that runs too fast.
+
+        The controller holds the arm only at rest, and the run sets it idle next, so an arm left anywhere else
+        falls. A travel that times out because the arm is blocked is not tried again.
+        """
+        deadline = self.clock.now() + _PARK_RETRY_S
+        while True:
+            yield from self.travel_to(_REST_JOINTS, 'rest', at_teardown=True)
+            if not (self.link_down or self.overspeed) or self.clock.now() >= deadline:
+                return
+            yield from self.taking_control(until=deadline)
 
     def travel_to(self, joints: np.ndarray, what: str, *, at_teardown: bool = False) -> Iterator[pimm.Command]:
         """Put the arm at ``joints`` and yield until it reads back there.
@@ -826,7 +852,7 @@ class Robot(pimm.ControlSystem):
 
                 # The controller holds the arm only at rest; `_opened` sets it idle, and idle anywhere else
                 # is an arm that falls.
-                yield from arm.travel_to(_REST_JOINTS, 'rest', at_teardown=True)
+                yield from arm.parking()
 
 
 class _FakeTrossen:
