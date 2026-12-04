@@ -80,6 +80,8 @@ confirms that the person holds the controller. The window on the laptop offers o
 | Control is on | the slider | the trigger | the trigger | the grip |
 | The trial runs | hold **Complete** for 1 s | hold B for 1 s | hold Circle (○) for 1 s | Complete: the episode ends |
 | The trial runs | hold **Hold: Give up** for 1 s | hold the stick for 1 s | hold the stick for 1 s | Give up: the episode ends |
+| An approve request waits | tap **Complete** | press B | press Circle (○) | Yes (see Help requests) |
+| An approve request waits | tap **Hold: Give up** | press the stick | press the stick | No (see Help requests) |
 
 When control comes on, the hand moves the robot from its current pose, so the robot does not jump. A turn of the hand
 turns the gripper about its grip point. When the phone or the controller is not tracked for 0.5 s, control goes off.
@@ -142,6 +144,38 @@ in the heads-up does nothing.
 A Linux service that runs as a user other than the user at the screen shows the dialog only with `DISPLAY=:0` and an X
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
 only the user at the screen has the sound output.
+
+### Help requests
+
+A run can make the teleop service a helper of a selector, for example the manager of `Dagger`. The base of the
+selector can then ask for help (see [the help doc](../policy/docs/help.md)). `HelpFields` in `protocol.py` is a codec of
+the client stack. It carries two fields:
+
+| Field | Direction | Value |
+|---|---|---|
+| `control.waiting_help` | frame request | The JSON of the `WaitingHelp`: the `Help` that waits and its number `n`. It is absent while no request waits. |
+| `answer` | frame element | An `AnswerPress` with `answer` (`yes` or `no`), `time` and the `n` of the request. The commands keep it as the reserved field `answer`. |
+
+The headset shows the request, and its buttons answer it. The phone page shows no request, but its buttons answer it
+as the table above says. A session in MuJoCo with
+`--policy=.dagger` and a base that asks for help has these steps:
+
+1. Press B: Ready. The trial starts.
+2. The base asks to approve. The robot holds. The headset shows "Help request" on red, the reason of the request, and
+   "Press B: Yes. Press the stick: No".
+3. When the headset loses the connection, the request still waits and the robot still holds.
+4. Press B for Yes, or press the stick for No. The press does not hold, so it does not end the trial. The base gets the
+   answer and drives again.
+5. The base asks for a takeover. The headset shows "Control on: help. Control off: hand back". Press A, and drive.
+6. Press A again to hand back. The base gets the hand back and drives again.
+
+While an approve request waits, a press of B or of the stick is an answer and nothing else. The headset then does not
+show "Hold B: Complete". While no request waits, or while a takeover request waits, each button does what the table
+above says. A press counts only when the next frame request holds the request that the headset showed, with the same
+`n`. Each frame element after a press carries that press, so a dropped element loses no answer. The selector ends only
+the request with the `n` of the press. So a frame element that comes late, after its request ended, answers no other
+request.
+`test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide` in `tests/test_service.py` runs these steps.
 
 ## Cameras
 

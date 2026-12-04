@@ -14,6 +14,7 @@ from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.dagger import Dagger
 from positronic.policy.executor import Executor
+from positronic.policy.needs import Needs, needs_entry
 from positronic.policy.processors import EndOnField
 from positronic.policy.sequential import Sequential
 
@@ -156,6 +157,11 @@ def test_handback_does_not_replay_a_suppressed_base_step(runtime):
         with pytest.raises(StopIteration) as stop:
             run.send({})
         assert stop.value.value is PolicyEnd.COMPLETE
+
+
+def test_a_manager_that_pauses_fails():
+    with pytest.raises(ValueError, match='must not pause'):
+        Dagger(Script(), Script(meta=needs_entry(Needs(pause_while_not_driving=True))))
 
 
 @pytest.mark.parametrize('site', ['gripper', 'flange'])
