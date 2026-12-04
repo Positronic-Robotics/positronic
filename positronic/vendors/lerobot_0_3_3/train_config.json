@@ -60,8 +60,7 @@
             }
         },
         "revision": null,
-        "use_imagenet_stats": true,
-        "video_backend": "torchcodec"
+        "use_imagenet_stats": true
     },
     "policy": {
         "type": "act",
