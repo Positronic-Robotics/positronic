@@ -7,7 +7,7 @@ Usage
 PRECONDITION: no other process receives on the channel. Stop the arm driver first. A control loop of the chain, such as
 i2rt's, reads the reply of a register as a feedback frame of the motor and raises, and the arm falls: a YAM arm has no
 brakes. The probe reads the SocketCAN receive lists in /proc/net/can and refuses to run while a receiver is on the
-channel. A process that opens the channel after that check is not seen.
+channel or on every CAN interface. A process that opens the channel after that check is not seen.
 
 The probe sends only the read command 0x33. It never sends a write (0x55) or a save (0xAA).
 
@@ -28,6 +28,7 @@ _PARAMETER_ID = 0x7FF  # the CAN ID of a DM register command
 _READ = 0x33  # the only command that the probe sends
 _REPLY_S = 0.1  # the time that the probe waits for each reply
 _RECEIVE_LISTS = Path('/proc/net/can')  # the SocketCAN receive lists, one file for each: rcvlist_all, rcvlist_fil, ...
+_EVERY_INTERFACE = 'any'  # the device that the lists name for a receiver on every CAN interface
 _YAM_EXTRA_HINT = 'Re-run with the yam extra:\n  uv run --locked --extra yam ...\n'
 
 
@@ -56,7 +57,7 @@ def register_value(data: bytes, motor_id: int, register: int) -> float | None:
 
 
 def receivers(channel: str, lists: Path = _RECEIVE_LISTS) -> list[str]:
-    """Each line of the SocketCAN receive lists in ``lists`` that names a receiver on ``channel``.
+    """Each line of the SocketCAN receive lists in ``lists`` that names a receiver on ``channel`` or on every interface.
 
     Raise ``BusNotIdle`` where the lists cannot be read: then no receiver can be ruled out.
     """
@@ -67,17 +68,18 @@ def receivers(channel: str, lists: Path = _RECEIVE_LISTS) -> list[str]:
     for path in files:
         for line in path.read_text().splitlines():
             fields = line.split()
-            if fields and fields[0] == channel:
+            if fields and fields[0] in (channel, _EVERY_INTERFACE):
                 found.append(f'{path.name}: {line.strip()}')
     return found
 
 
 def refuse_a_busy_bus(channel: str, lists: Path = _RECEIVE_LISTS) -> None:
-    """Raise ``BusNotIdle`` where another process receives on ``channel``."""
+    """Raise ``BusNotIdle`` where another process receives on ``channel`` or on every interface."""
     if found := receivers(channel, lists):
         raise BusNotIdle(
-            f'Another process receives on {channel}. Stop it before a register read: a control loop of the chain reads '
-            'the reply as a feedback frame and raises, and the arm falls. Receivers:\n  ' + '\n  '.join(found)
+            f'Another process receives on {channel}, or on every CAN interface. Stop it before a register read: a '
+            'control loop of the chain reads the reply as a feedback frame and raises, and the arm falls. '
+            'Receivers:\n  ' + '\n  '.join(found)
         )
 
 

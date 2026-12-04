@@ -17,6 +17,12 @@ receive list 'rx_all':
   (can0: no entry)
   (can1: no entry)
 """
+# A raw socket bound to every CAN interface, as the list prints a receiver with no device
+_RECEIVER_ON_EVERY_INTERFACE = """
+receive list 'rx_all':
+   any       000    00000000  0000000000000000  0000000000000000         7  raw
+  (can0: no entry)
+"""
 
 
 def _reply(motor_id: int, register: int, value: float) -> bytes:
@@ -54,6 +60,14 @@ def test_the_probe_refuses_a_channel_that_another_process_receives_on(tmp_path):
         motor_registers.refuse_a_busy_bus('can0', tmp_path)
     assert 'rcvlist_all: can0      000    00000000' in str(refused.value)
     motor_registers.refuse_a_busy_bus('can1', tmp_path)
+
+
+def test_the_probe_refuses_a_channel_while_another_process_receives_on_every_interface(tmp_path):
+    (tmp_path / 'rcvlist_all').write_text(_RECEIVER_ON_EVERY_INTERFACE)
+
+    with pytest.raises(motor_registers.BusNotIdle, match='Another process receives on can0') as refused:
+        motor_registers.refuse_a_busy_bus('can0', tmp_path)
+    assert 'rcvlist_all: any       000    00000000' in str(refused.value)
 
 
 def test_the_probe_refuses_to_run_where_it_cannot_read_the_receive_lists(tmp_path):
