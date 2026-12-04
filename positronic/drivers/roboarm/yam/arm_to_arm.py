@@ -120,7 +120,9 @@ def lies_inside(inner: np.ndarray, outer: np.ndarray) -> bool:
         return True
     if len(outer) == 0:
         return False
-    room = outer[None, :, 6] - inner[:, 6, None]
+    # The projection on the axis rounds off at about 1e-16 of the coordinates; with equal radii, room is zero.
+    roundoff = 1e-12 * max(np.max(np.abs(inner[:, :6])), np.max(np.abs(outer[:, :6])))
+    room = outer[None, :, 6] - inner[:, 6, None] + roundoff
     ends_in = (_point_segment_distances(inner[:, :3], outer) <= room) & (
         _point_segment_distances(inner[:, 3:6], outer) <= room
     )
