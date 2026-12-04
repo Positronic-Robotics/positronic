@@ -97,6 +97,8 @@ class SessionParams:
     ``cameras`` names the cameras that the client sends. ``headset_camera`` names the one that the headset shows;
     ``None`` is the first one. The client sends the camera images as JPEG at ``jpeg_quality``. With a
     ``video_bitrate`` in bits per second, it sends them as H.264 at that bit rate and ``video_fps`` in place of JPEG.
+    A ``takeover`` session is the teleoperator of a DAgger run (``positronic.dagger``): the policy drives until the
+    person presses Take over, and each reply carries the press fields.
     With a ``hand_cutoff_hz``, a ``HandFilter`` at that cutoff smooths the pose of each controller.
     """
 
@@ -107,6 +109,7 @@ class SessionParams:
     headset_camera: str | None = None
     video_bitrate: int | None = None
     video_fps: int = 30
+    takeover: bool = False
     hand_cutoff_hz: float | None = None
 
     def __post_init__(self) -> None:
@@ -121,6 +124,10 @@ class SessionParams:
         if self.video_bitrate is not None:
             check_positive_int(self.video_bitrate, 'video_bitrate')
         check_positive_int(self.video_fps, 'video_fps')
+        if not isinstance(self.takeover, bool):
+            raise ValueError(f'takeover must be true or false, got {self.takeover!r}')
+        if self.takeover and self.operator_position is None:
+            raise ValueError('a takeover session needs an operator_position: in UMI mode control is always on')
         if self.hand_cutoff_hz is not None:
             check_finite_positive(self.hand_cutoff_hz, 'hand_cutoff_hz')
         if fields := {TASK, *self.arms.arm_fields()} & set(self.cameras):

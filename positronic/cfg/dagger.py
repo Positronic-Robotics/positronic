@@ -32,7 +32,7 @@ import numpy as np
 import positronic.cfg.embodiment
 import positronic.cfg.policy
 from positronic import geom, keys
-from positronic.cfg.eval.sim.robolab import yam_camera_dict, yam_embodiment
+from positronic.cfg.eval.sim.robolab import yam as robolab_yam
 from positronic.cfg.hardware.roboarm import YAM_NOMINAL_JOINTS
 from positronic.dagger.banana_in_bowl import BANANA_IN_BOWL_EXPERT, BananaInBowlScript, ReachStatics, layout, yam_arms
 from positronic.dagger.env_server import EnvServerRig
@@ -50,7 +50,7 @@ from positronic.eval import InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.simulator.mujoco.transforms import SetBodyPosition
 from positronic.simulator.robolab import keys as robolab_keys
-from positronic.simulator.robolab.adapter import RobolabYamAdapter
+from positronic.simulator.robolab.adapter import RobolabRobot
 from positronic.simulator.robolab.launcher import serve_robolab
 from positronic.utils import package_assets_path
 
@@ -187,11 +187,12 @@ mujoco_lift_cube_headset = mujoco_lift_cube.override(
 def robolab_rig(cameras: str, teleoperator: MakeTeleoperator) -> Rig:
     """The two-arm YAM in the RoboLab env server, which renders the camera set ``cameras``. The teleoperator is the
     expert ``teleoperator``. The tasks give the same camera set."""
-    camera_dict = yam_camera_dict(robolab_keys.camera_set(robolab_keys.YAM, cameras))
+    robot: RobolabRobot = robolab_yam.instantiate()
+    camera_dict = robot.camera_dict(cameras)
     return EnvServerRig(
-        RobolabYamAdapter(camera_dict),
-        partial(serve_robolab, robot=robolab_keys.YAM),
-        embodiment=partial(yam_embodiment, camera_dict=camera_dict),
+        robot.adapter(camera_dict),
+        partial(serve_robolab, robot=robot),
+        embodiment=lambda proxy: robot.embodiment(proxy, camera_dict),
         ground_truth=robolab_keys.GT_STATE,
         teleoperator=teleoperator,
     )
