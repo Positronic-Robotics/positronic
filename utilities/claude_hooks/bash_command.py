@@ -14,6 +14,7 @@ import re
 import shlex
 from dataclasses import dataclass
 from enum import Enum, StrEnum, auto
+from pathlib import Path
 
 # The word that stands for a value the parse cannot know, such as a word with a backtick command substitution in it.
 SUBST = '\x00subst'
@@ -46,11 +47,11 @@ class Tool(StrEnum):
 class Invocation:
     kind: Tool
     words: list[str]  # tokens after the git/gh word
-    dir: str | None  # the directory it runs in; None when the parse cannot resolve it
+    dir: Path | None  # the directory it runs in; None when the parse cannot resolve it
 
 
-def expand_home(path: str) -> str:
-    return os.path.expanduser(path) if path.startswith('~') else path
+def expand_home(word: str) -> Path:
+    return Path(os.path.expanduser(word))
 
 
 class Context(Enum):
@@ -277,21 +278,21 @@ def _parse_lossy(cmd: str) -> list[Invocation]:
     return invs
 
 
-def _cd_target(args: list[str], cur: str | None, path_exists) -> str | None:
+def _cd_target(args: list[str], cur: Path | None, path_exists) -> Path | None:
     """Dir after a `cd …` segment. `cd -`, flags, unexpanded variables, and targets that do not
     exist all -> None: a failed `cd` leaves the shell in the original dir, not at the missing
     target, and a later command may not run at all."""
     if not args:
-        return os.path.expanduser('~')
+        return expand_home('~')
     target = args[0]
     if target.startswith('-') or '$' in target or '`' in target:
         return None
-    target = expand_home(target)
-    if not os.path.isabs(target):
+    path = expand_home(target)
+    if not path.is_absolute():
         if cur is None:
             return None
-        target = os.path.join(cur, target)
-    return target if path_exists(target) else None
+        path = cur / path
+    return path if path_exists(path) else None
 
 
 # git global options that point git at another repo than the dir and `-C` give. An invocation
@@ -299,7 +300,7 @@ def _cd_target(args: list[str], cur: str | None, path_exists) -> str | None:
 GIT_DIR_REDIRECT_OPTS = ('--git-dir', '--work-tree', '--namespace')
 
 
-def _apply_dash_c(words: list[str], base: str | None) -> str | None:
+def _apply_dash_c(words: list[str], base: Path | None) -> Path | None:
     """Apply `-C` values the way git composes them (a relative -C chains onto the previous).
 
     With `--git-dir`, `--work-tree` or `--namespace` in `words`, the dir is None: the parse
@@ -314,10 +315,10 @@ def _apply_dash_c(words: list[str], base: str | None) -> str | None:
             if i + 1 >= len(words) or '$' in words[i + 1] or words[i + 1] == SUBST:
                 return None
             val = expand_home(words[i + 1])
-            if os.path.isabs(val):
+            if val.is_absolute():
                 base = val
             elif base is not None:
-                base = os.path.join(base, val)
+                base = base / val
             i += 2
             continue
         i += 1
@@ -325,7 +326,7 @@ def _apply_dash_c(words: list[str], base: str | None) -> str | None:
 
 
 def parse_invocations(
-    cmd: str, cwd: str, path_exists=os.path.isdir, dropped_heredocs: re.Pattern[str] = QUOTED_HEREDOC
+    cmd: str, cwd: Path, path_exists=os.path.isdir, dropped_heredocs: re.Pattern[str] = QUOTED_HEREDOC
 ) -> list[Invocation]:
     """The git and gh invocations of `cmd` run from `cwd`, without the heredoc bodies that `dropped_heredocs` opens."""
     cmd = strip_heredoc_bodies(cmd, dropped_heredocs)
@@ -334,7 +335,7 @@ def parse_invocations(
     except ValueError:
         return _parse_lossy(cmd)
     invs = []
-    cur: str | None = cwd
+    cur: Path | None = cwd
     for seg in segs:
         if seg == ['<group>']:
             # A subshell / brace group breaks the linear cd model: `cd /a && (cd /b && git push)`
