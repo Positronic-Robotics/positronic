@@ -1706,6 +1706,65 @@ def test_in_a_takeover_trial_the_stick_hands_back_and_the_later_frames_have_no_c
     connection.close()
 
 
+def test_the_state_says_whether_a_trial_is_of_a_takeover_session_and_whether_the_teleoperator_drives(
+    service, socket_path, connect
+):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    drives = []
+    for buttons in ({}, {'b': 1.0}, {'stick': 1.0}):
+        _press(service, **buttons)
+        connection.frame(FRAME_REQUEST)
+        state = service.state()
+        drives.append((state.takeover, state.teleoperator_drives))
+    assert drives == [(True, False), (True, True), (True, False)]
+    connection.close()
+
+    connection = _readied_connection(service, socket_path, connect)
+    connection.frame(FRAME_REQUEST)
+    state = service.state()
+    assert (state.takeover, state.teleoperator_drives) == (False, False)
+    connection.close()
+
+
+class _Phone:
+    """The samples of the right controller that the phone page sends: eight button values, and the press count of each
+    button since the page loaded. The first sample sets the counts to count from."""
+
+    BUTTONS = 8
+
+    def __init__(self, service: TeleopService):
+        self._service, self._presses = service, [0] * self.BUTTONS
+        self._send(None)
+
+    def _send(self, down: Button | None) -> None:
+        values = tuple(float(button == down) for button in range(self.BUTTONS))
+        _take(self._service, ControllerButtons(values, tuple(self._presses)))
+
+    def tap(self, button: Button) -> None:
+        self._presses[button] += 1
+        self._send(button)
+        self._send(None)
+
+
+def test_in_a_takeover_trial_the_phone_takes_over_with_b_or_control_and_hands_back_with_cancel(
+    service, socket_path, connect
+):
+    connection = connect(socket_path, session_query(takeover=True))
+    _until_phase(service, Phase.READY_WAIT)
+    phone = _Phone(service)
+    phone.tap(Button.B)
+    connection.wait_open()
+    connection.frame(FRAME_REQUEST)
+    states = []
+    for button in (Button.B, Button.STICK, Button.A, Button.STICK):
+        phone.tap(button)
+        connection.frame(FRAME_REQUEST)
+        state = service.state()
+        states.append((state.teleoperator_drives, state.control))
+    assert states == [(True, False), (False, False), (True, True), (False, False)]
+    connection.close()
+
+
 def test_control_after_a_new_take_over_starts_at_the_grip_of_the_frame_request_and_not_at_the_last_grip_command(
     service, socket_path, connect
 ):
@@ -2889,6 +2948,8 @@ def test_the_headset_bridge_sends_the_phase_and_the_control_for_the_phone_page(s
         'shown': None,
         'chosen': None,
         'tracked': False,
+        'takeover': False,
+        'teleoperator_drives': False,
     }
     # A `Phase` here makes the process of the page import the service to unpickle the state.
     assert type(state['phase']) is str
@@ -2992,7 +3053,9 @@ NOTICE_TEXTS = {
 def _phase_notice_after(phases: list[Phase]) -> tuple[_RecordingNotice, MutableShouldStop, Generator]:
     """A phase notice that has read ``phases``, its stop flag and its loop."""
     notice, polled = _RecordingNotice(), iter(phases)
-    phase_notice = command._PhaseNotice(notice, NOTICE_TEXTS, lambda: TrialState(next(polled), '', False, (), False, 0))
+    phase_notice = command._PhaseNotice(
+        notice, NOTICE_TEXTS, lambda: TrialState(next(polled), '', False, (), False, 0, False, False)
+    )
     stop = MutableShouldStop()
     loop = cast(Generator, phase_notice.run(cast(pimm.SignalReceiver, stop), SystemClock()))
     for _ in phases:

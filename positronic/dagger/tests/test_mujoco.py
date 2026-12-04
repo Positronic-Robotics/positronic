@@ -25,7 +25,7 @@ from positronic.eval import Embodiment, InferenceCharge, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Policy, PolicyRun, Runtime, Step
 from positronic.policy.dagger import BASE, MANAGER, Dagger
-from positronic.policy.keys import LICENSE, POLICY_META, TYPE
+from positronic.policy.keys import LICENSE, POLICY_META, SERVER, TYPE
 from positronic.simulator.mujoco.transforms import SetBodyPosition
 from positronic.teleop.service import TeleopService
 from positronic.tests.testing_coutils import drive_scheduler
@@ -125,13 +125,14 @@ def test_a_world_that_a_person_drives_runs_no_faster_than_the_wall_clock(tmp_pat
 
 
 @pytest.mark.timeout(180.0)
-def test_round_0_of_the_headset_config_records_a_takeover_and_a_hand_back_of_a_person_at_the_teleop_service(
-    tmp_path, socket_path
-):
+@pytest.mark.parametrize(
+    'rounds', [dagger.mujoco_lift_cube_headset, dagger.mujoco_lift_cube_phone], ids=['headset', 'phone']
+)
+def test_round_0_records_a_takeover_and_a_hand_back_of_a_person_at_the_teleop_service(tmp_path, socket_path, rounds):
     labels = (f'{keys.ROBOT_COMMAND}{keys.POSE_SUFFIX}', keys.TARGET_GRIP)
     no_model = ModelCommands(labels=labels, convert=('true',), train=('true',), serve=('true',), license='test')
     output = tmp_path / 'rounds'
-    config = dagger.mujoco_lift_cube_headset.override(
+    config = rounds.override(
         model=no_model,
         rounds=1,
         episodes=1,
@@ -158,6 +159,7 @@ def test_round_0_of_the_headset_config_records_a_takeover_and_a_hand_back_of_a_p
     [record] = LocalDataset(output / 'round_0' / 'records')
     sources = owners(record)
     assert sources == [BASE, MANAGER, BASE]
+    assert record[f'{POLICY_META}.{MANAGER}.{SERVER}.{TYPE}'] == 'teleop'
     assert len(LocalDataset(output / 'round_0' / 'training_data')) == 1
 
 
