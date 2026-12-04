@@ -44,10 +44,10 @@ FINGER_OPEN = 0.0475
 # The bases are 0.61 m apart, in line and parallel, on a 0.003 m plate, as on the rig.
 MOUNT_Y = 0.305
 PLATE_THICKNESS = 0.003
-# The plate is a box under both bases, its front edge at x 0.037 as measured on the rig. A base footprint is x +-0.035,
-# y +-0.1 about its mount.
-PLATE_SIZE = (0.137, 0.76)
-PLATE_CENTER_X = -0.0315
+# The plate is a box under both bases, from x -0.23 to 0.04, as `yambox_plate` of `positronic.cfg.hardware.roboarm`
+# gives it. A base footprint is x +-0.035, y +-0.1 about its mount.
+PLATE_SIZE = (0.27, 0.76)
+PLATE_CENTER_X = -0.095
 # The robot root in the world frame of the rig recordings: the mounts of ``yam_bimanual_yambox`` minus the plate.
 ROOT_IN_RIG_WORLD = (0.30, 0.0, 0.2935 - PLATE_THICKNESS)
 
@@ -135,7 +135,7 @@ GRIPPER_CLOSURE = {
 }
 
 # The robot stand: a static box under the plate, from the plate down past the floor (robot frame).
-STAND_X = (-0.25, 0.037)
+STAND_X = (-0.25, 0.04)
 STAND_Y = (-0.50, 0.50)
 STAND_Z = (-0.75, 0.0)
 
