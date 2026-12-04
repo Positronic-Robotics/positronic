@@ -45,6 +45,9 @@ So a source that pauses gets a fresh observation when it drives, and it gets no 
 drive. A source drives a mixed step when it has a share of the commands. At a hand back it continues from the call
 where it stopped.
 
+While a help request holds the rig, the loop does not do operation 3 on a step that only drivers drive (see
+[`help.md`](help.md)). The rig gets no commands on that step, so a call would use up a move of the program.
+
 A pick rule does not get a step for a source that pauses. It can return the name of that source, or a `Mix` that
 gives it a share. The rule of `Dagger` reads the commands of the manager on each step, so `Dagger` refuses a manager
 that pauses. The rule of `Blend` reads the steps of the base and the manager, so `Blend` refuses a base or a manager
