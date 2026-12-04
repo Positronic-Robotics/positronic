@@ -27,22 +27,6 @@ MODELS = FAKE.with_name('models')
 # Every MuJoCo warning is an error here: an attach that drops or renames a part of a model warns.
 pytestmark = pytest.mark.filterwarnings('error')
 
-# Builds the fake spec with the build module and the spec module as flat files, as the MuJoCo env server does.
-_BUILD_WITHOUT_POSITRONIC = """
-import json
-import sys
-from pathlib import Path
-
-import build
-import spec
-
-path = Path(sys.argv[1])
-robot = build.build(spec.parse(spec.read(path), 'fake'), 'fake', path.parent)
-model = robot.scene.compile()
-positronic = sorted(name for name in sys.modules if name.partition('.')[0] == 'positronic')
-print(json.dumps({'actuators': [model.actuator(i).name for i in range(model.nu)], 'positronic': positronic}))
-"""
-
 
 def _write_spec(tmp_path: Path, edit: Callable[[dict[str, Any]], Any] = lambda raw: None) -> Path:
     raw = yaml.safe_load(FAKE.read_text())
@@ -52,15 +36,6 @@ def _write_spec(tmp_path: Path, edit: Callable[[dict[str, Any]], Any] = lambda r
     path = tmp_path / 'edited.robot.yaml'
     path.write_text(yaml.safe_dump(raw, sort_keys=False))
     return path
-
-
-def _edit_model(tmp_path: Path, name: str, old: str, new: str) -> None:
-    path = tmp_path / 'models' / name
-    if not (tmp_path / 'models').exists():
-        shutil.copytree(MODELS, tmp_path / 'models')
-    text = path.read_text()
-    assert old in text
-    path.write_text(text.replace(old, new))
 
 
 def _build(path: Path) -> build.Robot:
@@ -193,6 +168,15 @@ def test_each_camera_has_its_pose_in_its_parent():
         )
 
 
+def _set(value: Any, *path: str) -> Callable[[dict[str, Any]], None]:
+    def edit(raw: dict[str, Any]) -> None:
+        for part in path[:-1]:
+            raw = raw[part]
+        raw[path[-1]] = value
+
+    return edit
+
+
 def test_each_camera_has_the_size_and_the_intrinsics_of_its_spec_with_a_sensor_in_pixels(tmp_path):
     side_cam = {
         'wire': 'image.side',
@@ -243,6 +227,15 @@ def test_the_build_compensates_gravity_on_each_arm_and_gripper_body_and_not_on_t
     assert {name: gravcomp.pop(name) for name in ('world', 'cube', 'root')} == {'world': 0.0, 'cube': 0.0, 'root': 0.0}
     assert len(gravcomp) == 12
     assert set(gravcomp.values()) == {1.0}
+
+
+def _edit_model(tmp_path: Path, name: str, old: str, new: str) -> None:
+    path = tmp_path / 'models' / name
+    if not (tmp_path / 'models').exists():
+        shutil.copytree(MODELS, tmp_path / 'models')
+    text = path.read_text()
+    assert old in text
+    path.write_text(text.replace(old, new))
 
 
 def test_a_model_that_sets_gravcomp_on_a_body_keeps_its_values(tmp_path):
@@ -429,15 +422,6 @@ def test_a_problem_names_the_value_of_an_enum_option_as_the_model_file_writes_it
         f'models.mujoco.gripper.model: the model gives the option {field} {word}, and the model of models.mujoco.arm '
         f'gives {field} {other}; the scene has one value of each option, so the two models cannot be used together'
     ]
-
-
-def _set(value: Any, *path: str) -> Callable[[dict[str, Any]], None]:
-    def edit(raw: dict[str, Any]) -> None:
-        for part in path[:-1]:
-            raw = raw[part]
-        raw[path[-1]] = value
-
-    return edit
 
 
 def _drop(*path: str) -> Callable[[dict[str, Any]], None]:
@@ -856,6 +840,23 @@ def test_a_menagerie_model_path_is_a_file_of_the_menagerie_model(tmp_path, monke
     path = build.model_path(Path('menagerie/i2rt_yam/yam_linear_4310.xml'), MODELS)
 
     assert path == tmp_path / 'i2rt_yam' / 'yam_linear_4310.xml'
+
+
+# Builds the fake spec with the build module and the spec module as flat files, as the MuJoCo env server does.
+_BUILD_WITHOUT_POSITRONIC = """
+import json
+import sys
+from pathlib import Path
+
+import build
+import spec
+
+path = Path(sys.argv[1])
+robot = build.build(spec.parse(spec.read(path), 'fake'), 'fake', path.parent)
+model = robot.scene.compile()
+positronic = sorted(name for name in sys.modules if name.partition('.')[0] == 'positronic')
+print(json.dumps({'actuators': [model.actuator(i).name for i in range(model.nu)], 'positronic': positronic}))
+"""
 
 
 def test_the_mujoco_env_server_builds_a_spec_without_positronic():
