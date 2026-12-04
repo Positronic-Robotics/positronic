@@ -183,6 +183,32 @@ def test_a_help_request_that_the_manager_answers_with_no_take_over_is_no_switch_
     assert _events(steps) == {}
 
 
+def test_a_help_request_during_a_hold_gives_the_rig_no_command_until_its_answer():
+    asks = Help(kind=HelpKind.APPROVE, reason='Is the cup in the gripper?').to_commands()
+    yes = AnswerPress(answer=HelpAnswer.YES, time=1, n=1).to_commands()
+    teleop, base = {ROBOT_COMMAND: _joints(1.0, 1.0)}, {ROBOT_COMMAND: _joints(0.0, 0.0)}
+    at_teleop, near_base = {_Q: [1.0, 1.0]}, {_Q: [0.03, 0.0]}
+    steps = _held_steps(
+        [base] * 4 + [asks, asks, base], [{}, teleop, teleop, {}, {}, yes, {}], [at_teleop] * 4 + [near_base] * 3
+    )
+    assert _sources(steps) == [B, M, M, NO_SOURCE, NO_SOURCE, B, B]
+    # The arm comes within the limit of the target of the base while the request waits
+    assert steps[4].commands == {}
+    np.testing.assert_allclose(_rig_joints(steps), [[0, 0], [1, 1], [1, 1], [1, 1], [1, 1], [0, 0], [0, 0]])
+    assert _events(steps) == {3: [{'kind': 'hold', 'source': B, 'cause': _FAR}]}
+
+
+def test_at_the_end_of_a_hold_the_rig_gets_the_commands_that_the_owner_sent_during_it_on_a_checked_channel():
+    base = [{ROBOT_COMMAND: _joints(0.0, 0.0), TARGET_GRIP: 0.0}]
+    manager = [{}, {ROBOT_COMMAND: _joints(0.0, 0.0)}, {ROBOT_COMMAND: _joints(0.02, 0.0), TARGET_GRIP: 1.0}]
+    manager.append({TARGET_GRIP: 1.0})
+    observations = [{_Q: [0.0, 0.0], GRIP: 0.0}] * 3 + [{_Q: [0.0, 0.0], GRIP: 0.9}]
+    steps = _held_steps(base, manager, observations)
+    assert _sources(steps) == [B, M, NO_SOURCE, M]
+    np.testing.assert_allclose(_rig_joints(steps), [[0, 0], [0, 0], [0, 0], [0.02, 0]])
+    assert steps[3].commands[TARGET_GRIP] == 1.0
+
+
 @pytest.mark.parametrize('step_limits', [{None: LIMIT}, {}], ids=['step-limit', 'no-step-limit'])
 def test_a_hand_back_to_a_base_that_sends_no_command_holds_the_arms_where_the_teleoperator_left_them(step_limits):
     teleop = {ROBOT_COMMAND: _joints(1.0, 1.0), TARGET_GRIP: 0.6}
