@@ -6,6 +6,7 @@ End-effector poses describe ``gripper/grasp_site`` in the arm base frame, ``fr3_
 
 import argparse
 import copy
+import logging
 import os
 import sys
 import types
@@ -87,6 +88,8 @@ from molmo_spaces.tasks.pick_and_place_task import (  # noqa: E402  # pyright: i
 )
 from molmo_spaces.tasks.pick_task import PickTask  # noqa: E402  # pyright: ignore[reportMissingImports]
 from molmo_spaces.utils import mujoco_scene_utils  # noqa: E402  # pyright: ignore[reportMissingImports]
+
+logger = logging.getLogger(__name__)
 
 
 class _DroidEvalConfig(JsonBenchmarkEvalConfig):
@@ -404,9 +407,10 @@ class MolmoSpacesEnv(EnvProtocol):
         (action,) = actions.values()  # MolmoSpaces runs one scene per server, so this server serves one slot
         wire = protocol.single_arm(action)
         measured = self._measured_arm_q()
-        arm = arm_action.arm_targets(
-            wire[protocol.ROBOT_COMMAND], measured, ik=self._ik, read_eef=self._measured_eef_pose
-        )
+        command = wire[protocol.ROBOT_COMMAND]
+        arm = arm_action.arm_targets(command, measured, ik=self._ik, read_eef=self._measured_eef_pose)
+        if arm.refusal is not None:
+            logger.warning(f'{command[protocol.COMMAND_TYPE]} command not applied, the arm holds: {arm.refusal}')
         gripper = np.array([self._hook.grip_actuator(wire[protocol.TARGET_GRIP])], dtype=np.float32)
         obs, rewards, _term, _trunc, infos = self._task.step({
             mapping.MOLMO_ARM_GROUP: arm.q,
