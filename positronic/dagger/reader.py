@@ -3,13 +3,13 @@
 ``DaggerDataset`` skips each record that the license rule (``positronic.dagger.license``) drops, and counts it in
 ``dropped_records``.
 
-The reader finds the samples of each step of a record by the step number on ``harness.step``. The steps are the numbers
-from 0 to the highest step number of a label sample. Each run of consecutive steps whose source (``step_sources``)
-names the manager, the teleoperator, and whose instruction (``eval.instruction``) is the same becomes one training
-episode. A step of a hold has the source ``none``, so it is in no run. The ``task`` of an episode is its instruction,
-and a run with no instruction has no ``task``. Its ``record_uid`` is the uid of the record. A record can give more than
-one training episode, so a training episode has no uid. Each label of that episode has its samples at the steps of
-the run. Each observation has one sample at each step: the last value at or before the step. On ``harness.step`` and
+The reader finds the samples of each step of a record by the step number on ``harness.step``. The steps of a record are
+the steps of its sources (``step_sources``). Each run of consecutive steps whose source names the manager, the
+teleoperator, and whose instruction (``eval.instruction``) is the same becomes one training episode. A step of a hold
+has the source ``none``, so it is in no run. The ``task`` of an episode is its instruction, and a run with no
+instruction has no ``task``. Its ``record_uid`` is the uid of the record. A record can give more than one training
+episode, so a training episode has no uid. Each label of that episode has its samples at the steps of the run. Each
+observation has one sample at each step: the last value at or before the step. On ``harness.step`` and
 ``harness.world``, the samples of one step have one time: the step number, and the latest ``harness.world`` time of the
 samples that the training episode used up to that step. Each other timeline keeps the time of its sample::
 
@@ -114,13 +114,9 @@ def teleoperator_runs(record: Episode, observations: Collection[str], labels: Se
     if MANAGER not in sources:
         return []
     signals = record.signals
-    label_steps = {label: _steps(record[label]) for label in labels}
-    last = max((int(sent[-1]) for sent in label_steps.values() if len(sent)), default=None)
-    if last is None:
-        return []
-    steps = np.arange(last + 1)
+    steps = np.arange(len(sources))
     instructions = _last_values(record, eval_keys.INSTRUCTION, steps)
-    sent = {label: np.isin(steps, label_steps[label]) for label in labels}
+    sent = {label: np.isin(steps, _steps(record[label])) for label in labels}
     observed = [
         name
         for name, signal in signals.items()

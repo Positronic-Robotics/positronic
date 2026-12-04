@@ -111,11 +111,13 @@ def test_a_teleoperator_run_with_no_instruction_has_no_task_also_when_the_record
     assert TASK not in episode
 
 
-def test_a_label_with_no_sample_at_a_step_of_a_run_fails_the_read(tmp_path):
-    record = write_record(tmp_path, [TELEOPERATOR] * 3, grip_missing_at=1)
+@pytest.mark.parametrize('labels', [[ARM, GRIP], [GRIP]])
+@pytest.mark.parametrize('missing_at', [1, 2])
+def test_a_label_with_no_sample_at_a_step_of_a_run_fails_the_read(tmp_path, labels, missing_at):
+    record = write_record(tmp_path, [TELEOPERATOR] * 3, grip_missing_at=missing_at)
 
-    with pytest.raises(ValueError, match=f"label '{GRIP}' has no sample at the step {HARNESS_STEP}=1"):
-        teleoperator_runs(record, OBSERVATIONS, [ARM, GRIP])
+    with pytest.raises(ValueError, match=f"label '{GRIP}' has no sample at the step {HARNESS_STEP}={missing_at}"):
+        teleoperator_runs(record, OBSERVATIONS, labels)
 
 
 @pytest.mark.parametrize('labels', [[ARM, GRIP], [GRIP, ARM]])
