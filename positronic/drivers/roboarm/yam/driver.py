@@ -966,7 +966,8 @@ class Robot(pimm.ControlSystem):
             ``touch_effort_nm``. i2rt's own limiter still holds a stalled gripper with its force limit, which the arm
             meta names. i2rt's sim chain runs no cap.
         :param box: The sides of the work space in the world frame. The guard keeps each command inside them, and the
-            links clear of each other. None runs no guard. A box needs ``shared_kinematics``.
+            links clear of each other. None runs no guard. A box needs ``shared_kinematics``; ``guard.yam_box`` sets
+            the YAM clearances.
         :param connect: ``(channel, sim, compensation) -> i2rt Robot`` factory; the fake-mode smoke
             injects ``_FakeYam``.
         """

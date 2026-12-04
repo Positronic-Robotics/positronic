@@ -1,5 +1,6 @@
 """The workspace guard of one YAM arm: the box of the rig and the self pairs, from ``shared_kinematics``."""
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -16,6 +17,22 @@ if TYPE_CHECKING:
 _ARM_TABLE = 'yam'
 _GRIPPER_TABLE = 'linear_4310'
 _HINT = 'Re-run with the yam extra:\n  uv run --locked --extra yam ...\n'
+# The clearance of each fingertip pad from each side, and of each other part
+PAD_MARGIN_M = 0.005
+RIGID_MARGIN_M = 0.010
+
+
+def yam_box(
+    sides: Sequence['sk.Side'], pad_margin_m: float = PAD_MARGIN_M, rigid_margin_m: float = RIGID_MARGIN_M
+) -> 'sk.Box':
+    """The box of ``sides`` with the clearance of each fingertip pad and of each other part, in m.
+
+    A rig with more sag or a less exact measure of its sides sets larger clearances.
+    """
+    with vendor_import('shared_kinematics', 'the YAM guard', hint=_HINT):
+        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    return sk.Box(sides=list(sides), pad_margin=pad_margin_m, margin=rigid_margin_m)
 
 
 class YamGuard:
