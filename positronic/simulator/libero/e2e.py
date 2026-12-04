@@ -85,9 +85,9 @@ def _replay_episode(
 
 def _load_fixture(path: str) -> list[tuple[np.ndarray, np.ndarray]]:
     """The ``(actions, init_state)`` episodes ``make_fixture.py`` packed into a fixture."""
-    data = np.load(path)
-    n = sum(k.startswith('actions_') for k in data.files)
-    return [(data[f'actions_{i}'], data[f'init_state_{i}']) for i in range(n)]
+    with np.load(path) as data:
+        n = sum(k.startswith('actions_') for k in data.files)
+        return [(data[f'actions_{i}'], data[f'init_state_{i}']) for i in range(n)]
 
 
 def run_replay(

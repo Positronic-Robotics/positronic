@@ -7,6 +7,7 @@ import math
 import os
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
 from contextlib import contextmanager
 from functools import partial
 from importlib.metadata import version as _pkg_version
@@ -248,8 +249,11 @@ class PolicyServer:
                 )
                 await self._answer_observations(conn, infer, partial(model.usage, session_id), session_id)
             finally:
+                # Serialize access to model state until the model hands off its independent cleanup.
                 async with self._infer_lock:
-                    await asyncio.to_thread(model.end_session, session_id)
+                    cleanup = await asyncio.to_thread(model.end_session, session_id)
+                if isinstance(cleanup, Future):
+                    await asyncio.shield(asyncio.wrap_future(cleanup))
             await conn.send(serialise({protocol.SESSION_ID: session_id, protocol.END_SESSION: True}))
 
         except wire.PeerDisconnected:

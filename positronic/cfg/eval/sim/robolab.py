@@ -8,7 +8,7 @@ from eval_vocabulary.episode import GT_STATE_SIGNAL, SUBTASK_SIGNAL
 
 from positronic import keys
 from positronic.cfg.eval import env_server_address, number_trials, require_finite_positive, spec
-from positronic.drivers.roboarm.models import bundled_yam_model
+from positronic.drivers.roboarm.models import bundled_franka_model, bundled_yam_model
 from positronic.eval import Embodiment, Eval, Task
 from positronic.simulator.env_server.adapter import WireCommandAdapter
 from positronic.simulator.env_server.proxy import RemoteEnvControlSystem, remote_embodiment
@@ -36,18 +36,14 @@ def _yam_camera_dict(names: Sequence[str]) -> dict[str, str]:
 
 
 def _droid_embodiment(proxy: RemoteEnvControlSystem, camera_dict: dict[str, str]) -> Embodiment:
-    # The env's ``robot_meta`` carries the DROID rig's model (Franka arm + Robotiq 2F-85).
-    return remote_embodiment(proxy, camera_dict, descriptor='remote.robolab.droid')
+    # The env server holds no positronic, so the client carries the rig's model (Franka arm + Robotiq 2F-85).
+    return remote_embodiment(proxy, camera_dict, descriptor='remote.robolab.droid', static_meta=bundled_franka_model())
 
 
 def _yam_embodiment(proxy: RemoteEnvControlSystem, camera_dict: dict[str, str]) -> Embodiment:
     # The env server holds no positronic, so the client carries the arm model, as the rig records it.
     return remote_embodiment(
-        proxy,
-        camera_dict,
-        descriptor='remote.robolab.yam_bimanual',
-        arms=keys.BIMANUAL_ARMS,
-        static_meta=bundled_yam_model(),
+        proxy, camera_dict, descriptor='remote.robolab.yam_bimanual', static_meta=bundled_yam_model()
     )
 
 

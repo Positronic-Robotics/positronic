@@ -15,7 +15,7 @@ from positronic.drivers.roboarm.cron import controller as cron_controller
 from positronic.drivers.roboarm.cron import driver as cron
 from positronic.drivers.roboarm.cron.controller import JOINTS, MotionMode, PowerState, to_pose
 from positronic.drivers.roboarm.tests.fakes import StopFlag
-from positronic.drivers.utils import MoveRefused
+from positronic.drivers.utils import MoveRefused, MoveStatus
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
@@ -353,9 +353,9 @@ def _called_in_order(calls: list[str], *names: str) -> bool:
     return all(name in calls for name in names) and sorted(map(calls.index, names)) == list(map(calls.index, names))
 
 
-def _mover(world: pimm.World, driver: cron.Robot) -> pimm.calls.Caller[command.CommandType, None]:
+def _mover(world: pimm.World, driver: cron.Robot) -> pimm.calls.Caller[command.CommandType, MoveStatus]:
     """A caller on ``driver.sync_move``, for a test that pumps its generator rather than running a World."""
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](driver)
     wire_call(world, caller, driver.sync_move)
     return caller
 
@@ -379,7 +379,7 @@ def test_a_planned_move_after_a_stream_starts_from_the_joints_that_the_arm_has(w
 
     _pump_until(loop, clock, answer)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     assert not rctl.error
     np.testing.assert_allclose(rctl.q, _joints(0.0), atol=cron._ARRIVED_TOL)
 
@@ -546,7 +546,7 @@ def test_a_sync_move_answers_once_the_arm_reads_back_at_the_target(world, rctl, 
             break
         _pump(loop, clock, 1)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     np.testing.assert_allclose(rctl.q, _joints(0.3), atol=cron._ARRIVED_TOL)
 
 
@@ -556,7 +556,7 @@ def test_a_move_that_a_caller_waits_for_is_planned_by_the_controller_and_not_str
 
     _pump_until(loop, clock, answer)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     assert rctl.calls[-2:] == ['waypoint', 'move_run']
     assert rctl.commanded == []
 
@@ -615,7 +615,7 @@ def test_a_move_asked_for_while_the_controller_holds_an_error_clears_it_and_then
 
     _pump_until(loop, clock, answer)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     moves = [call for call in rctl.calls if call in ('resume', 'waypoint', 'move_run')]
     assert moves[-3:] == ['resume', 'waypoint', 'move_run']
     np.testing.assert_allclose(rctl.q, _joints(0.3), atol=cron._ARRIVED_TOL)
@@ -677,7 +677,7 @@ def test_a_long_move_that_the_planner_travels_slower_than_asked_is_not_given_up(
 
     _pump_until(loop, clock, answer, ticks=20000)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
 
 
 def test_a_move_in_flight_reads_busy(world, rctl, driven):
@@ -797,7 +797,7 @@ def test_a_nan_solution_that_the_controller_reports_with_no_error_is_not_picked(
 
     _pump_until(loop, clock, answer)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     np.testing.assert_allclose(rctl.q[:3], [0.1, 0.2, 0.3], atol=0.01)
 
 
@@ -1090,7 +1090,7 @@ def test_a_planned_delta_applies_to_where_the_arm_is_once_it_holds(world, rctl, 
     answer = move(command.CartesianDelta(geom.Transform3D()))
     _pump_until(loop, clock, answer)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     np.testing.assert_allclose(rctl.q[0], 0.2, atol=0.01)
 
 
@@ -1110,7 +1110,7 @@ def test_a_planned_delta_is_checked_from_where_the_arm_is_once_it_holds(world, r
     answer = move(command.CartesianDelta(geom.Transform3D(translation=np.array([0.2, 0.0, 0.0]))))
     _pump_until(loop, clock, answer)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     np.testing.assert_allclose(rctl.q[0], 0.7, atol=0.01)
 
 
@@ -1139,7 +1139,7 @@ def test_a_planned_move_out_of_a_collision_is_planned(world, rctl, driven):
 
     _pump_until(loop, clock, answer)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
 
 
 def test_the_spheres_of_the_tool_go_to_the_collision_model_as_capsules_of_no_length(rctl, driven):
@@ -1393,7 +1393,7 @@ def test_a_move_clears_an_error_that_comes_after_it_was_asked_for(world, rctl, d
     rctl.error = True
     _pump_until(loop, clock, answer, ticks=5000)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     assert _called_in_order(rctl.calls, 'resume', 'waypoint', 'move_run')
 
 
@@ -1409,7 +1409,7 @@ def test_a_move_asks_again_to_clear_an_error_that_stays_through_the_first_reques
     rctl.safety_latched = False
     _pump_until(loop, clock, answer, ticks=5000)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
 
 
 def test_a_planned_move_that_stops_on_an_error_goes_on_once_the_error_clears(world, rctl, driven):
@@ -1422,7 +1422,7 @@ def test_a_planned_move_that_stops_on_an_error_goes_on_once_the_error_clears(wor
     rctl.error, rctl.moving = True, False  # the controller stops the planner
     _pump_until(loop, clock, answer, ticks=int(20.0 / TICK))
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     assert _called_in_order(rctl.calls, 'move_pause', 'resume', 'waypoint', 'move_run')
     np.testing.assert_allclose(rctl.q, _joints(1.0), atol=cron._ARRIVED_TOL)
 
@@ -1549,7 +1549,7 @@ def test_a_move_whose_hold_does_not_come_waits_and_the_driver_goes_on(world, rct
     rctl.hold_lag = 0
     _pump_until(loop, clock, answer)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
 
 
 def test_a_streamed_target_is_not_taken_while_the_arm_holds_an_error(rctl, driven):
@@ -1746,7 +1746,7 @@ def test_a_power_up_that_never_reaches_run_is_asked_for_again(world, rctl, drive
     answer = move(command.JointPosition(_joints(0.3)))
     _pump_until(loop, clock, answer, ticks=int(2 * cron._RECOVER_S / TICK))
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     np.testing.assert_allclose(rctl.q, _joints(0.3), atol=cron._ARRIVED_TOL)
 
 
@@ -1760,7 +1760,7 @@ def test_a_move_powers_an_arm_in_standby_to_run_through_off(world, rctl, driven)
     answer = _mover(world, driver)(command.JointPosition(_joints(0.3)))
     _pump_until(loop, clock, answer, ticks=5000)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     assert _called_in_order(rctl.calls, 'off', 'run', 'waypoint')
 
 
@@ -1782,7 +1782,7 @@ def test_a_power_up_that_stops_in_standby_goes_back_to_off_before_it_asks_for_ru
     rctl.run_stalls = False
     _pump_until(loop, clock, answer, ticks=int(cron._RECOVER_S / TICK))
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     assert _called_in_order(rctl.calls, 'off', 'run')
 
 
@@ -1809,7 +1809,7 @@ def test_a_run_that_comes_late_after_a_stall_in_standby_still_holds_the_move_for
     assert 'waypoint' not in rctl.calls, 'the move started during the joint move after RUN'
 
     _pump_until(loop, clock, answer, ticks=5000)
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
 
 
 def test_a_cartesian_delta_does_not_drive_on_to_an_earlier_target_that_the_arm_has_not_reached(rctl, driven):
@@ -1849,7 +1849,7 @@ def test_a_move_clears_a_failure_by_a_power_off_and_starts_once_the_arm_is_up_ag
     assert 'waypoint' not in rctl.calls, 'the move started during the joint move after RUN'
     _pump_until(loop, clock, answer, ticks=5000)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     assert _called_in_order(rctl.calls, 'resume', 'off', 'exr_run gripper_bridge', 'run', 'waypoint', 'move_run')
     np.testing.assert_allclose(rctl.q, _joints(0.3), atol=cron._ARRIVED_TOL)
 

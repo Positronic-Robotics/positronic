@@ -33,7 +33,7 @@ from positronic.offboard.client import ConnectRetries, InferenceClient
 from positronic.offboard.server import AUTH_HEADER, bearer
 from positronic.offboard.spec import PolicyDeployment
 from positronic.offboard.tests.conftest import Served, StartServer
-from positronic.policy.processors import ChunkedSchedule, TemporalStack, TrajectoryPlayer
+from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 
 _TOKEN = 'test-secret-token'
@@ -192,23 +192,17 @@ def test_a_session_path_that_names_a_checkpoint_is_refused(both_wires):
     assert refused.value.refusal is wire.Refusal.FINAL
 
 
-def _tunable_pipe(offsets: tuple[float, ...] = (-0.1, 0.0)):
-    return PolicyDeployment(
-        Sequential(
-            TemporalStack(keys=('x',), offsets_sec=offsets),
-            TrajectoryPlayer(replan_on_error=True),
-            ChunkedSchedule(fps=10),
-        )
-    )
+def _tunable_pipe(fps: float = 10):
+    return PolicyDeployment(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=fps)))
 
 
 def test_the_query_carries_the_session_params(start_server, make_mock_model):
     policy = make_mock_model([{'action': ['alpha']}], {'model_name': 'alpha'})
     served = start_server(policy, cfn.Config(_tunable_pipe), grpc=True)
-    session = InferenceClient(*served.grpc(query='offsets=[-0.5, 0.0]')).new_session()
+    session = InferenceClient(*served.grpc(query='fps=5')).new_session()
     try:
         stack = session.metadata[offboard_keys.LOCAL_STACK][SEQ]
-        assert stack[0]['args']['offsets_sec'] == [-0.5, 0.0]
+        assert stack[1]['args']['fps'] == 5
     finally:
         session.close()
 

@@ -33,8 +33,7 @@ MOUNTS = 'mounts'
 INFERENCE_CHARGE = 'eval.inference_charge'
 
 
-# True when the operator replaced the trial's own instruction. The episode's ``keys.TASK`` holds the text that
-# the policy got.
+# True when the episode started with an operator override of the trial's instruction.
 INSTRUCTION_OVERRIDDEN = 'eval.instruction_overridden'
 INSTRUCTION = vocabulary.INSTRUCTION
 

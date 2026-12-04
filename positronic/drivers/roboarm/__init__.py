@@ -4,7 +4,8 @@ This package provides drivers for various robot arms including Franka, Kinova, a
 """
 
 from abc import ABC, abstractmethod
-from enum import IntEnum
+from dataclasses import dataclass
+from enum import IntEnum, StrEnum
 
 import numpy as np
 
@@ -33,6 +34,31 @@ class RobotStatus(IntEnum):
     def _missing_(cls, value: object) -> 'RobotStatus | None':
         # The wire protocol also publishes 2, an arm travelling towards a setpoint while still taking commands
         return cls.AVAILABLE if value == 2 else None
+
+
+class BoxSide(StrEnum):
+    """A side of the workspace box, by the name that the guard of an arm reports."""
+
+    DESK = 'desk'
+    FRONT = 'front'
+    LEFT = 'left'
+    RIGHT = 'right'
+    BACK = 'back'
+
+
+@dataclass(frozen=True)
+class GuardReport:
+    """What the guard of an arm reports while the arm holds a workspace box. Counts and depths run from the time
+    that the box was set."""
+
+    # Per side, the moves that the guard shortened or braked at that side.
+    bindings: dict[BoxSide, int]
+    # The moves that the guard shortened or braked to keep the arm links apart.
+    self_bindings: int
+    # Per side, how far in metres a bounded part of the arm went past its floor at that side; 0 if none did.
+    deepest: dict[BoxSide, float]
+    # The joint target of the last move after the guard; None before the first move.
+    committed_target: np.ndarray | None
 
 
 class State(ABC):
@@ -69,5 +95,19 @@ class State(ABC):
         """Wrench of the robot's end-effector in its own coordinate frame."""
         return None
 
+    # rules-allow: widened-contract — each arm with a guard reports it here; an arm without one has none, as ee_wrench
+    @property
+    def guard(self) -> GuardReport | None:
+        """The report of the guard while the arm holds a workspace box; None with no box."""
+        return None
 
-__all__ = ['RobotStatus', 'State', 'command']
+
+@dataclass(frozen=True)
+class Setpoint:
+    """The joint positions and the grip that an arm's driver sent to the arm last. ``grip`` is 0 open, 1 closed."""
+
+    q: np.ndarray
+    grip: float
+
+
+__all__ = ['BoxSide', 'GuardReport', 'RobotStatus', 'Setpoint', 'State', 'command']

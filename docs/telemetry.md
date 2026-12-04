@@ -207,12 +207,11 @@ call. The frame is the newest frame of each camera that the harness reads, and w
 them. A remote deployment puts each of these cameras on the wire, and the server drops the cameras that its model does
 not use. So a slow camera that the model does not use still sets the age. A camera that a local codec drops before
 inference also sets the age.
-The history frames of a `TemporalStack` do not count, because their age is set by the stack offsets. The harness reads the two times on one clock, the clock of the policy
-runtime. On a real rig it is the monotonic clock of the host. In a simulation it is the world clock, so the age is
-simulated time and does not include the wall time of the simulator. The age uses the capture time in
-`Runtime.observed_ns` when the call is submitted. The harness sets it for each step. A processor that sends an older
-sample sets the capture time of that sample: `Periodic` on an answer wake-up, and a `TemporalStack` of camera frames
-whose newest offset is in the past. An observation with no camera gives no value.
+The harness reads both times on the policy runtime clock. On a real rig it is the monotonic clock of the host.
+In a simulation it is the world clock, so the age is simulated time and excludes the wall time of the simulator.
+The age uses the capture time in `Runtime.observed_ns` when the call is submitted. The harness sets it for each
+step. When `Periodic` reuses a sample on an answer wake-up, it also reuses its capture time. An observation with
+no camera gives no value.
 
 ### Reading late steps and slow encodes
 
