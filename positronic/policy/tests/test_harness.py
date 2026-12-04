@@ -51,8 +51,8 @@ from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
-from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError
-from positronic.policy.dagger import Dagger
+from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError, SelectObservationFields
+from positronic.policy.dagger import MANAGER, Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
 from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
@@ -3074,6 +3074,32 @@ def test_an_empty_arm_meta_records_no_box(tmp_path):
     assert roboarm_keys.WORKSPACE_BOUNDS not in episode.static
 
 
+def test_a_codec_stack_that_names_the_workspace_box_gets_the_box_of_each_arm_under_its_joint_signal():
+    inner = StubPolicy(command=JointPosition(positions=np.zeros(7)))
+    policy = Sequential(SelectObservationFields({'box': roboarm_keys.WORKSPACE_BOUNDS}), inner)
+    arm_meta = {roboarm_keys.WORKSPACE_BOUNDS: BOX}
+    assert run_robot_rollout(policy, arm_meta=arm_meta).result()[eval_keys.TERMINATED] is True
+    assert inner.observations[0] == {'box': {keys.JOINTS: BOX}}
+
+
+@pytest.mark.parametrize('arm_meta', [None, {}], ids=['no_arm_meta', 'empty_arm_meta'])
+def test_a_rig_with_no_box_gives_the_policy_no_workspace_box(arm_meta):
+    policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
+    assert run_robot_rollout(policy, arm_meta=arm_meta).result()[eval_keys.TERMINATED] is True
+    assert roboarm_keys.WORKSPACE_BOUNDS not in policy.observations[0]
+
+
+def test_the_workspace_box_the_policy_gets_is_not_a_recorded_signal(tmp_path):
+    policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
+    arm_meta = {roboarm_keys.WORKSPACE_BOUNDS: BOX}
+    answer = run_robot_rollout(policy, arm_meta=arm_meta, writer=LocalDatasetWriter(tmp_path))
+
+    assert answer.result()[eval_keys.TERMINATED] is True
+    assert policy.observations[0][roboarm_keys.WORKSPACE_BOUNDS] == {keys.JOINTS: BOX}
+    [episode] = LocalDataset(tmp_path)
+    assert not any(name.startswith(roboarm_keys.WORKSPACE_BOUNDS) for name in episode.signals)
+
+
 def test_a_policy_that_states_no_frames_observes_no_pose():
     policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
     assert run_robot_rollout(policy, robot_meta=bundled_franka_model()).result()[eval_keys.TERMINATED] is True
@@ -3148,6 +3174,25 @@ def test_a_policy_whose_needs_the_run_gives_gets_each_observation():
     policy = NeedyPolicy(Needs(observations=(keys.JOINTS, keys.DESCRIPTOR)), JointPosition(positions=np.zeros(7)))
     assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
     assert len(policy.observations) == 1
+
+
+def test_a_dagger_in_a_run_gives_its_base_the_manager_and_fails_on_an_observation_that_the_base_lacks():
+    class Idle(Policy):
+        def run(self, runtime):
+            yield
+            while True:
+                yield Step({}, runtime.time_ns + 100_000_000)
+
+    met = NeedyPolicy(Needs(observations=(keys.JOINTS,), helpers=(MANAGER,)), JointPosition(positions=np.zeros(7)))
+    assert run_robot_rollout(Dagger(met, Idle())).result()[eval_keys.TERMINATED] is True
+    assert len(met.observations) == 1
+
+    lacking = NeedyPolicy(Needs(observations=(keys.WRIST_IMAGE,), helpers=(MANAGER,)))
+    commands = []
+    with pytest.raises(UnmetNeeds, match='\n  base: observation image.wrist: the run gives no image.wrist\n'):
+        run_robot_rollout(Dagger(lacking, Idle()), commands=commands).result()
+    assert lacking.observations == []
+    assert commands == []
 
 
 class ArmPolicy(FramedPolicy):

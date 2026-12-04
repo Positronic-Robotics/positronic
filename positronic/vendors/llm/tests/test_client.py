@@ -43,8 +43,8 @@ def test_model_name_policy_and_metadata_cross_a_spawned_process(model):
     assert metadata['settings.temperature'] == 0.5
 
 
+@pytest.mark.extra('llm-openai')
 def test_openai_compatible_endpoint_round_trip(monkeypatch):
-    pytest.importorskip('openai')
     requests, clients = [], []
 
     async def respond(request):
@@ -199,11 +199,11 @@ def serve(monkeypatch, replies: list[dict]) -> list[httpx.Request]:
     return requests
 
 
+@pytest.mark.extra('llm-openai')
 @pytest.mark.parametrize('configured', [False, True])
 def test_openai_responses_endpoint_sends_each_cache_point_as_a_breakpoint_on_the_block_before_it(
     monkeypatch, configured
 ):
-    pytest.importorskip('openai')
     requests = serve(monkeypatch, [responses_reply('done', {'reason': 'finished', 'hindsight': 'check the image'})])
     monkeypatch.setenv('OPENAI_API_KEY', 'test-secret-do-not-record')
     image = BinaryContent(b'png', media_type='image/png')
@@ -214,7 +214,9 @@ def test_openai_responses_endpoint_sends_each_cache_point_as_a_breakpoint_on_the
     ]
     model = 'openai-responses:test-model'
     if configured:
-        model = pytest.importorskip('positronic.vendors.llm.responses').BreakpointResponsesModel('test-model')
+        from positronic.vendors.llm.responses import BreakpointResponsesModel  # noqa: PLC0415
+
+        model = BreakpointResponsesModel('test-model')
     with Endpoint(model, cache_breakpoints=True).open() as client:
         client.request(messages, [])
     system, frames, last = json.loads(requests[0].content)['input']
@@ -225,16 +227,18 @@ def test_openai_responses_endpoint_sends_each_cache_point_as_a_breakpoint_on_the
     assert system == {'role': 'system', 'content': 'Control the arm.'}
 
 
+@pytest.mark.extra('llm-openai')
 def test_endpoint_refuses_a_configured_responses_model_that_drops_cache_points():
-    pytest.importorskip('openai')
-    openai_models = pytest.importorskip('pydantic_ai.models.openai')
-    provider = pytest.importorskip('pydantic_ai.providers.openai').OpenAIProvider(api_key='test-secret')
+    from pydantic_ai.models.openai import OpenAIResponsesModel  # noqa: PLC0415
+    from pydantic_ai.providers.openai import OpenAIProvider  # noqa: PLC0415
+
+    provider = OpenAIProvider(api_key='test-secret')
     with pytest.raises(ValueError, match='BreakpointResponsesModel'):
-        Endpoint(openai_models.OpenAIResponsesModel('test-model', provider=provider), cache_breakpoints=True)
+        Endpoint(OpenAIResponsesModel('test-model', provider=provider), cache_breakpoints=True)
 
 
+@pytest.mark.extra('llm-openai')
 def test_openai_responses_endpoint_sends_no_breakpoint_unless_asked(monkeypatch):
-    pytest.importorskip('openai')
     requests = serve(monkeypatch, [responses_reply('done', {'reason': 'finished', 'hindsight': 'check the image'})])
     monkeypatch.setenv('OPENAI_API_KEY', 'test-secret-do-not-record')
     messages = [ModelRequest([UserPromptPart(['Observation.', CachePoint()])])]
@@ -263,16 +267,23 @@ def responses_marks(body: dict) -> list[tuple[int, int]]:
 
 
 @pytest.mark.parametrize(
-    'provider,sdk,key,reply,marks',
+    'provider,key,reply,marks',
     [
-        ('anthropic', 'anthropic', 'ANTHROPIC_API_KEY', anthropic_reply, anthropic_marks),
-        ('openai-responses', 'openai', 'OPENAI_API_KEY', responses_reply, responses_marks),
+        pytest.param(
+            'anthropic', 'ANTHROPIC_API_KEY', anthropic_reply, anthropic_marks, marks=pytest.mark.extra('llm-anthropic')
+        ),
+        pytest.param(
+            'openai-responses',
+            'OPENAI_API_KEY',
+            responses_reply,
+            responses_marks,
+            marks=pytest.mark.extra('llm-openai'),
+        ),
     ],
 )
 def test_request_after_a_rejected_tool_call_keeps_the_cache_point_of_the_request_before_it(
-    monkeypatch, provider, sdk, key, reply, marks
+    monkeypatch, provider, key, reply, marks
 ):
-    pytest.importorskip(sdk)
     finished = {'reason': 'finished', 'hindsight': 'check the image'}
     requests = serve(monkeypatch, [reply('move_path', {'waypoints': 'invalid'}), reply('done', finished)])
     monkeypatch.setenv(key, 'test-secret-do-not-record')
@@ -285,9 +296,9 @@ def test_request_after_a_rejected_tool_call_keeps_the_cache_point_of_the_request
     assert all(item.get('content') != [] for item in retry.get('input', retry.get('messages')))
 
 
+@pytest.mark.extra('llm-anthropic')
 @pytest.mark.parametrize('cache_ttl', ['5m', '1h'])
 def test_anthropic_request_sends_each_cache_point_with_the_configured_ttl_and_records_it(monkeypatch, cache_ttl):
-    pytest.importorskip('anthropic')
     waypoint = {'x': 0.01, 'y': 0, 'z': 0, 'roll': 0, 'pitch': 0, 'yaw': 0, 'gripper': 0}
     move = anthropic_reply('move_path', {'waypoints': [waypoint], 'note': 'Approach the cube.'})
     finished = anthropic_reply('done', {'reason': 'finished', 'hindsight': 'check the image'})
@@ -309,8 +320,8 @@ def test_anthropic_request_sends_each_cache_point_with_the_configured_ttl_and_re
     assert policy.meta()['cache_ttl'] == cache_ttl
 
 
+@pytest.mark.extra('llm-anthropic')
 def test_each_anthropic_episode_sends_a_key_from_the_pool_and_records_only_its_fingerprint(monkeypatch):
-    pytest.importorskip('anthropic')
     pool = ['test-secret-first-org', 'test-secret-second-org']
     finished = {'reason': 'finished', 'hindsight': 'check the image'}
     requests = serve(monkeypatch, [anthropic_reply('done', finished), anthropic_reply('done', finished)])
@@ -341,9 +352,9 @@ def test_anthropic_endpoint_refuses_a_key_pool_with_a_blank_entry(monkeypatch, p
     assert 'test-secret' not in str(error.value)
 
 
+@pytest.mark.extra('llm-anthropic')
 @pytest.mark.parametrize('configured', [False, True])
 def test_anthropic_endpoint_without_a_pool_key_sends_its_own_key_and_records_no_fingerprint(monkeypatch, configured):
-    pytest.importorskip('anthropic')
     requests = serve(monkeypatch, [anthropic_reply('done', {'reason': 'finished', 'hindsight': 'check the image'})])
     own = 'test-secret-single'
     monkeypatch.setenv('ANTHROPIC_API_KEY', own)
@@ -351,8 +362,10 @@ def test_anthropic_endpoint_without_a_pool_key_sends_its_own_key_and_records_no_
     model = 'anthropic:test-model'
     if configured:
         monkeypatch.setenv(ANTHROPIC_API_KEYS_ENV, 'test-secret-first-org')
-        provider = pytest.importorskip('pydantic_ai.providers.anthropic').AnthropicProvider(api_key=own)
-        model = pytest.importorskip('pydantic_ai.models.anthropic').AnthropicModel('test-model', provider=provider)
+        from pydantic_ai.models.anthropic import AnthropicModel  # noqa: PLC0415
+        from pydantic_ai.providers.anthropic import AnthropicProvider  # noqa: PLC0415
+
+        model = AnthropicModel('test-model', provider=AnthropicProvider(api_key=own))
     else:
         monkeypatch.delenv(ANTHROPIC_API_KEYS_ENV, raising=False)
     with execution(llm(model=model)) as (active, rt, clock):
