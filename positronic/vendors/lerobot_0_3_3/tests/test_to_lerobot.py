@@ -4,6 +4,7 @@ from importlib import resources
 
 import numpy as np
 import pytest
+from lerobot.configs.train import TRAIN_CONFIG_NAME, TrainPipelineConfig
 
 from pimm.time import RECEIVED_WORLD
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
@@ -98,7 +99,6 @@ def test_export_raises_the_error_of_a_frame_that_does_not_decode(tmp_path):
 # LeRobot 0.3.3 installs no `torchcodec` on Linux aarch64.
 @pytest.mark.parametrize(('installed', 'backend'), [(True, 'torchcodec'), (False, 'pyav')])
 def test_the_train_config_reads_videos_with_pyav_when_torchcodec_is_absent(monkeypatch, installed, backend):
-    train = pytest.importorskip('lerobot.configs.train')
     find_spec = importlib.util.find_spec
     spec = find_spec('json')
 
@@ -108,6 +108,6 @@ def test_the_train_config_reads_videos_with_pyav_when_torchcodec_is_absent(monke
         return find_spec(name, *args)
 
     monkeypatch.setattr(importlib.util, 'find_spec', fake_find_spec)
-    path = resources.files('positronic.vendors.lerobot_0_3_3').joinpath(train.TRAIN_CONFIG_NAME)
-    config = train.TrainPipelineConfig.from_pretrained(str(path))
+    path = resources.files('positronic.vendors.lerobot_0_3_3').joinpath(TRAIN_CONFIG_NAME)
+    config = TrainPipelineConfig.from_pretrained(str(path))
     assert config.dataset.video_backend == backend
