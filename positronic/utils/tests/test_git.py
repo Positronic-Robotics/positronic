@@ -139,11 +139,19 @@ def test_run_metadata_blanks_the_value_of_each_flag_that_names_a_secret(cwd_repo
 def test_run_metadata_blanks_a_literal_that_a_diff_line_gives_to_a_secret_name(cwd_repo, tmp_path, monkeypatch):
     install_as(monkeypatch, vcs_wheel())
     monkeypatch.setattr(sys, 'argv', ['pos'])
-    Path('f').write_text(f"API_TOKEN = \"{SECRET}\"\nheaders = {{'Modal-Key': '{SECRET}'}}\nmax_tokens = '512'\n")
+    lines = {
+        f'API_TOKEN = "{SECRET}"': f'API_TOKEN = "{utils.REDACTED}"',
+        f"headers = {{'Modal-Key': '{SECRET}'}}": f"headers = {{'Modal-Key': '{utils.REDACTED}'}}",
+        f'api_key = "it\'s {SECRET}"': f'api_key = "{utils.REDACTED}"',
+        f'password = "a\\"{SECRET}"': f'password = "{utils.REDACTED}"',
+        f'auth_token = """{SECRET}"""': f'auth_token = """{utils.REDACTED}"""',
+        f'hf_token: str = "{SECRET}"': f'hf_token: str = "{utils.REDACTED}"',
+        "max_tokens = '512'": "max_tokens = '512'",
+    }
+    Path('f').write_text(''.join(f'{line}\n' for line in lines))
 
     written = utils.save_run_metadata(tmp_path / 'out', patterns=['f'], add_uv_lock=False).read_text()
 
     assert SECRET not in written
-    assert f'+API_TOKEN = "{utils.REDACTED}"' in written
-    assert f"+headers = {{'Modal-Key': '{utils.REDACTED}'}}" in written
-    assert "+max_tokens = '512'" in written
+    for redacted in lines.values():
+        assert f'+{redacted}\n' in written

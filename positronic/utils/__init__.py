@@ -265,7 +265,11 @@ def _environment(add_uv_lock: bool) -> dict:
 # one of these words: `--policy.headers.Modal-Key=...`, `--policy.api_key ...`, `API_TOKEN = "..."`.
 _SECRET_WORDS = frozenset({'headers', 'token', 'key', 'password'})
 REDACTED = '<redacted>'
-_NAMED_LITERAL = re.compile(r"""(['"]?)([\w.-]+)\1([ \t]*[:=][ \t]*)(['"])[^'"\n]*\4""")
+# The name may have a type annotation. The literal runs to its closing delimiter, which an escaped one does not
+# close, or to the end of the line.
+_NAMED_LITERAL = re.compile(
+    r"""(['"]?)([\w.-]+)\1([ \t]*(?::[^:=\n'"]*=|[:=])[ \t]*)("{3}|'{3}|["'])((?:\\.|(?!\4).)*)"""
+)
 
 
 def _names_a_secret(name: str) -> bool:
@@ -290,8 +294,8 @@ def _redact_diff(diff: str) -> str:
     """``diff`` with `REDACTED` in each quoted literal that a line gives to a secret name."""
 
     def redact(match: re.Match[str]) -> str:
-        quote, name, sep, value_quote = match.groups()
-        return f'{quote}{name}{quote}{sep}{value_quote}{REDACTED}{value_quote}' if _names_a_secret(name) else match[0]
+        quote, name, sep, delimiter, _ = match.groups()
+        return f'{quote}{name}{quote}{sep}{delimiter}{REDACTED}' if _names_a_secret(name) else match[0]
 
     return _NAMED_LITERAL.sub(redact, diff)
 
