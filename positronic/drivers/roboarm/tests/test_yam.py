@@ -1081,6 +1081,32 @@ def _stream_poses(rig, poses):
     return _asked(rig)[sent:]
 
 
+def _timed_stream(rig, poses) -> tuple[np.ndarray, np.ndarray]:
+    """Push one Cartesian target a tick, and return the time on the rig clock and the joints of each command sent."""
+    sent, send = [], rig.vendor.command_joint_pos
+
+    def record(joint_pos: np.ndarray) -> None:
+        sent.append((rig.clock.now(), np.array(joint_pos[:6])))
+        send(joint_pos)
+
+    rig.vendor.command_joint_pos = record
+    try:
+        _stream_poses(rig, poses)
+    finally:
+        rig.vendor.command_joint_pos = send
+    return np.array([t for t, _ in sent]), np.array([q for _, q in sent])
+
+
+def _speeds(times: np.ndarray, joints: np.ndarray) -> np.ndarray:
+    """The joint speed of each step between two commands."""
+    return np.diff(joints, axis=0) / np.diff(times)[:, None]
+
+
+def _accelerations(times: np.ndarray, joints: np.ndarray) -> np.ndarray:
+    """The change of the joint speed from one step to the next, per second of the later step."""
+    return np.diff(_speeds(times, joints), axis=0) / np.diff(times)[1:, None]
+
+
 def _line(start: np.ndarray, end: np.ndarray, rotation: geom.Rotation, seconds: float) -> list[geom.Transform3D]:
     ticks = int(seconds * yam._CONTROL_HZ)
     return [geom.Transform3D(start + (end - start) * (i + 1) / ticks, rotation) for i in range(ticks)]
@@ -1176,13 +1202,10 @@ def test_a_capped_acceleration_starts_and_stops_a_followed_cartesian_move_within
     accel = 25.0
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
     rig.ready()
-    sent = len(rig.vendor.targets)
     start = YamKinematics().fk(RAISED)
     there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)  # a 32 cm jump
-    asked = _stream_poses(rig, [there] * 150)
-    asked = np.vstack([_asked(rig)[sent - 1], asked])
-    speeds = np.diff(asked, axis=0) * yam._CONTROL_HZ
-    assert np.max(np.abs(np.diff(speeds, axis=0))) <= accel / yam._CONTROL_HZ * (1 + 1e-6)
+    times, asked = _timed_stream(rig, [start] * 5 + [there] * 150)
+    assert np.max(np.abs(_accelerations(times, asked))) <= accel * (1 + 1e-6)
     assert np.linalg.norm(YamKinematics().fk(asked[-1]).translation - there.translation) < 0.002
     rig.loop.close()
 
@@ -1383,13 +1406,13 @@ def test_a_turn_to_another_posture_starts_and_stops_within_the_acceleration_cap_
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel, turn_speed_rad_s=turn_speed))
     rig.ready()
     poses = _around_the_base(np.linspace(0.0, -230.0, 800)) + [_around_the_base(np.array([-230.0]))[-1]] * 500
-    asked = _stream_poses(rig, poses)
+    times, asked = _timed_stream(rig, poses)
     assert asked[-1][0] > np.radians(120), 'joint 1 did not turn around the other way'
-    speeds = np.diff(asked, axis=0) * yam._CONTROL_HZ
+    speeds = _speeds(times, asked)
     assert np.max(speeds[:, 0]) <= turn_speed * (1 + 1e-6)
     turning = np.flatnonzero(speeds[:, 0] > 0)  # joint 1 turns up only in the turn
-    changes = np.diff(speeds[turning[0] - 1 : turning[-1] + 2], axis=0)
-    assert np.max(np.abs(changes)) <= accel / yam._CONTROL_HZ * (1 + 1e-6)
+    changes = _accelerations(times, asked)[turning[0] - 1 : turning[-1] + 1]
+    assert np.max(np.abs(changes)) <= accel * (1 + 1e-6)
     rig.loop.close()
 
 
@@ -1681,10 +1704,9 @@ def test_a_capped_stream_into_the_table_keeps_the_cap_while_the_table_holds_it_b
     start = YamKinematics().fk(RAISED)
     below = np.array([0.35, 0.0, -0.10])  # 77 mm under the table top
     poses = _line(start.translation, below, start.rotation, 0.5) + [geom.Transform3D(below, start.rotation)] * 100
-    asked = _stream_poses(rig, poses)
-    speeds = np.diff(asked, axis=0) * yam._CONTROL_HZ
+    times, asked = _timed_stream(rig, poses)
     # The wrist runs to its joint limit while the table holds the tool back: it slows within the cap too
-    assert np.all(np.abs(np.diff(speeds, axis=0)) <= accel / yam._CONTROL_HZ * (1 + 1e-6))
+    assert np.all(np.abs(_accelerations(times, asked)) <= accel * (1 + 1e-6))
     tips, links = _gaps(asked)
     assert min(tips.min(), links.min() - CLEAR.link_clearance_m) >= -0.001
     rig.loop.close()
@@ -1705,9 +1727,8 @@ def test_a_capped_stream_of_fast_moves_near_the_yambox_table_keeps_the_cap_and_t
             there = np.array([rng.uniform(0.2, 0.5), rng.uniform(-0.3, 0.3), rng.uniform(-0.02, 0.05)])
             poses += _line(here, there, start.rotation, rng.uniform(0.12, 0.35))
             here = there
-        asked = _stream_poses(rig, [base * pose for pose in poses])
-        speeds = np.diff(asked, axis=0) * yam._CONTROL_HZ
-        assert np.all(np.abs(np.diff(speeds, axis=0)) <= accel / yam._CONTROL_HZ * (1 + 1e-6))
+        times, asked = _timed_stream(rig, [base * pose for pose in poses])
+        assert np.all(np.abs(_accelerations(times, asked)) <= accel * (1 + 1e-6))
         tips, links = _gaps(asked, boxes=obstacles.boxes, base=base)
         assert min(tips.min() - obstacles.fingertip_clearance_m, links.min() - obstacles.link_clearance_m) >= -0.001
     finally:
