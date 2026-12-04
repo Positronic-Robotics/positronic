@@ -77,12 +77,36 @@ uv run --locked positronic eval run --eval=.sim.libero.object --policy=<config> 
 uv run --locked pytest positronic/policy/tests/test_harness.py -k needs
 ```
 
+## The check in a selector
+
+A selector keeps the `meta()` of each source under the name of the source, so the `needs` entry of a source is not
+at the top. The selector checks each source itself, on the first observation, before it calls any source:
+
+- A source gets the observation without the poses whose frame it does not state.
+- A source gets as its helpers the names of the other sources with the helper role. A helper can need another
+  helper of the same selector. A source is never its own helper, and a driver never meets the need of a helper.
+
+In `Dagger`, the base gets the helper `manager`, so a base that needs a manager starts. The selector raises one
+`UnmetNeeds` error with each missing item of each source, before the first command. Each item names its source:
+
+```
+This run does not give what the sources of the selector need.
+  model: observation robot_state.ee_pose: the run gives no robot_state.ee_pose
+  model: observation image.wrist: the run gives no image.wrist
+  model: helper coach: the run has no coach
+  person: helper person: the run has no person
+The run gives the observations: robot_state.ee_pose, task
+The selector gives the helpers: person
+```
+
 ## The example
 
 [`examples/needs.py`](../examples/needs.py) states that a policy needs a wrist camera. The rig sends no wrist
-camera, so the script prints the error above:
+camera, so the script prints the error of [the check](#the-check). Then a base that needs a manager runs alone and
+fails, and it starts in `Dagger`:
 
 ```bash
 uv run --locked python positronic/policy/examples/needs.py
 uv run --locked pytest positronic/policy/examples/tests/test_needs_example.py
+uv run --locked pytest positronic/policy/tests/test_selector.py -k need
 ```

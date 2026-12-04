@@ -3,19 +3,27 @@ from contextlib import closing
 
 import pytest
 
+from positronic import keys
 from positronic.drivers.roboarm.keys import EE_FRAMES
+from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
 from positronic.eval import InferenceCharge
-from positronic.policy import control, keys
+from positronic.policy import control
+from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.executor import Executor
+from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
 from positronic.policy.selector import Mix, Role, Selector, Source
+from positronic.policy.sequential import Sequential
 
 SOURCE = control.CONTROL_SOURCE
 
 
 class Script(Policy):
-    def __init__(self, name, calls, *steps):
-        self.name, self.calls, self.steps = name, calls, steps
+    def __init__(self, name, calls, *steps, meta=None):
+        self.name, self.calls, self.steps, self.metadata = name, calls, steps, meta or {}
+
+    def meta(self):
+        return self.metadata
 
     def run(self, runtime):
         yield
@@ -121,7 +129,7 @@ def test_two_sources_with_one_name_fail():
         Selector(Source('model', Role.DRIVER, Script('a', [])), Source('model', Role.HELPER, Script('b', [])), pick=min)
 
 
-@pytest.mark.parametrize('name', [control.CONTROL, control.SHADOW, keys.TYPE, keys.NEEDS, EE_FRAMES])
+@pytest.mark.parametrize('name', [control.CONTROL, control.SHADOW, policy_keys.TYPE, policy_keys.NEEDS, EE_FRAMES])
 def test_a_source_under_a_name_that_the_selector_writes_fails(name):
     with pytest.raises(ValueError, match='a name that the selector writes'):
         Selector(Source(name, Role.DRIVER, Script('a', [])), Source('model', Role.HELPER, Script('b', [])), pick=min)
@@ -194,3 +202,44 @@ def test_a_mix_that_gives_an_ended_driver_no_share_gives_the_rig_the_other_sourc
         assert run.send({}) == Step(
             {'joint': 3}, 10, {SOURCE: 'person', control.CONTROL_USES: '["person"]', control.CONTROL_WEIGHT: 1.0}
         )
+
+
+def test_a_source_gets_each_other_helper_and_not_itself_as_a_helper(runtime):
+    calls = []
+    model = Script('model', calls, Step({'joint': 1}, 10), meta=needs_entry(Needs(helpers=('person', 'coach'))))
+    person = Script('person', calls, Step({}, 10), meta=needs_entry(Needs(helpers=('coach',))))
+    coach = Script('coach', calls, Step({}, 10))
+    selector = Selector(
+        Source('model', Role.DRIVER, model),
+        Source('person', Role.HELPER, person),
+        Source('coach', Role.HELPER, coach),
+        pick=person_on_commands,
+    )
+    with closing(runtime.start(selector)) as run:
+        assert run.send({}) == Step({'joint': 1}, 10, {SOURCE: 'model'})
+    assert sorted(calls[:2]) == ['coach', 'person'] and calls[2:] == ['model']
+
+
+@pytest.mark.parametrize('wrap', [lambda policy: policy, Sequential], ids=['bare', 'sequential'])
+def test_one_error_names_each_unmet_need_of_each_source_before_any_source_runs(runtime, wrap):
+    calls = []
+    model_needs = Needs(observations=(keys.EE_POSE, keys.WRIST_IMAGE, keys.TASK), helpers=('person', 'coach'))
+    model = Script('model', calls, Step({'joint': 1}, 10), meta=needs_entry(model_needs))
+    person_meta = {**needs_entry(Needs(helpers=('person',))), **ee_frames_entry({keys.EE_POSE: EEFrame(site='tcp')})}
+    person = Script('person', calls, Step({}, 10), meta=person_meta)
+    selector = Selector(
+        Source('model', Role.DRIVER, wrap(model)), Source('person', Role.HELPER, wrap(person)), pick=person_on_commands
+    )
+    with closing(runtime.start(selector)) as run, pytest.raises(UnmetNeeds) as error:
+        run.send({keys.EE_POSE: 0, keys.TASK: 'stack'})
+
+    assert str(error.value) == (
+        'This run does not give what the sources of the selector need.\n'
+        f'  model: observation {keys.EE_POSE}: the run gives no {keys.EE_POSE}\n'
+        f'  model: observation {keys.WRIST_IMAGE}: the run gives no {keys.WRIST_IMAGE}\n'
+        '  model: helper coach: the run has no coach\n'
+        '  person: helper person: the run has no person\n'
+        f'The run gives the observations: {keys.EE_POSE}, {keys.TASK}\n'
+        'The selector gives the helpers: person'
+    )
+    assert calls == []
