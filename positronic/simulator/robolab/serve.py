@@ -1,30 +1,32 @@
 """Serves one robot in RoboLab's task scenes over the env-server protocol, as ``launcher.py`` spawns it.
 
-``--robot`` names the robot: ``droid`` serves ``droid_env.DroidEnv`` and ``yam`` serves ``yam_env.YamEnv``. The server
-imports only the module of the robot it serves.
+``--robot`` names the robot's ``RobolabEnv`` subclass as ``module:Class``. The module resolves on the server's
+``PYTHONPATH`` or beside this script.
 """
 
 import importlib
-
-import keys
 
 # ``env`` launches the Isaac app, so it comes before the import of the robot module.
 from env import RobolabEnv, args, parser, simulation_app, telemetry
 from server import EnvServer
 
-# The module and class of each robot. A DROID server does not import the YAM configs.
-_ROBOT_ENVS = {keys.DROID: ('droid_env', 'DroidEnv'), keys.YAM: ('yam_env', 'YamEnv')}
 
-
-def _robot_env(robot: str) -> type[RobolabEnv]:
-    """The ``RobolabEnv`` subclass of ``robot``."""
-    module, cls = _ROBOT_ENVS[robot]
-    return getattr(importlib.import_module(module), cls)
+def _robot_env(name: str) -> type[RobolabEnv]:
+    """The ``RobolabEnv`` subclass that ``name`` names as ``module:Class``."""
+    module, _, cls = name.partition(':')
+    if not module or not cls:
+        raise ValueError(f'a robot is named as module:Class, not {name!r}')
+    env_class = getattr(importlib.import_module(module), cls)
+    if not (isinstance(env_class, type) and issubclass(env_class, RobolabEnv)):
+        raise TypeError(f'{name} is no RobolabEnv subclass')
+    return env_class
 
 
 def main() -> None:
     if args.port is None:
         parser.error('--port is required')
+    if args.robot is None:
+        parser.error('--robot is required')
     # Under --timing the parent forwards the telemetry dir + run id via the environment; the server then
     # writes its own ``env.spans.jsonl`` sidecar. Inert otherwise.
     with telemetry.bind_from_env():

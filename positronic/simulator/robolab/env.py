@@ -4,7 +4,7 @@ env server puts in the task scenes. ``serve.py`` runs the server, as ``launcher.
 It imports only robolab, isaaclab and the modules beside it, never positronic, and importing it launches the Isaac
 app. A robot module (``droid_env``, ``yam_env``) subclasses ``RobolabEnv``. It imports this module before any isaaclab
 or robolab module, and imports only env_server, robolab, isaaclab and the modules beside it. One server serves one
-robot (``--robot``: ``droid`` or ``yam``) and every camera set of that robot, and steps at most ``--max-envs`` scene
+robot (``--robot``, as ``module:Class``) and every camera set of that robot, and steps at most ``--max-envs`` scene
 clones, one per slot.
 
 The wire contract:
@@ -83,11 +83,11 @@ if __name__ == '__main__':
 
 # Isaac's rigid bring-up order: parse CLI args, launch the app, and only then import anything that touches the
 # omni/isaaclab runtime — which forces the second import block below and the module-level parse. ``validate.py``
-# imports this module without ``--port``, so ``serve.py`` checks the port instead of argparse.
+# imports this module without ``--port`` and ``--robot``, so ``serve.py`` checks them instead of argparse.
 parser = argparse.ArgumentParser(description='Serve RoboLab over the env-server protocol.')
 parser.add_argument('--host', default='localhost')
 parser.add_argument('--port', type=int)
-parser.add_argument('--robot', default=keys.DROID, choices=keys.ROBOTS)
+parser.add_argument('--robot', help='the RobolabEnv subclass of the served robot, as module:Class')
 parser.add_argument('--max-envs', type=int, default=1, help='the most scene clones this server steps at once')
 parser.add_argument(
     '--join-deadline',
