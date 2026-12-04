@@ -54,6 +54,7 @@ from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
 from positronic.dataset.local_dataset import LocalDataset
+from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers import webxr
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
@@ -1563,6 +1564,19 @@ def test_a_frame_with_no_sample_within_the_silence_limit_has_no_pose_and_turns_c
     _go_silent(service)
     assert connection.frame(FRAME_REQUEST) == {}
     assert not service.state().control
+
+
+def test_the_service_gets_each_camera_image_at_the_view_size_made_by_area_averaging(service, socket_path, runtime):
+    image = np.random.default_rng(0).integers(0, 256, (600, 960, 3), dtype=np.uint8)
+    width, height = VIEW_SIZE
+    resized = transform_frame(image, width, height, mode=ResizeMode.PAD, resample=Resample.AREA)
+    sent = deserialise(serialise(encode_jpeg(resized, protocol.SessionParams().jpeg_quality)))
+    with _Headset(service) as headset:
+        run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE])
+        obs = {**OBS, keys.EXTERIOR_IMAGE: image}
+        _drive_until(run, lambda _: service.state().cameras == (keys.EXTERIOR_IMAGE,), obs=obs)
+        np.testing.assert_array_equal(service.camera_image(keys.EXTERIOR_IMAGE), sent, strict=True)
+        run.close()
 
 
 def test_the_view_leaves_the_camera_image_of_the_display_unchanged(service, socket_path, runtime):
