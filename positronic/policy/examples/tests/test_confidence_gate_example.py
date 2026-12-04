@@ -1,5 +1,6 @@
 """`confidence_gate.py` runs, and its record says who drove each step."""
 
+import re
 import runpy
 from pathlib import Path
 
@@ -24,6 +25,7 @@ def test_the_manager_drives_only_the_step_where_the_base_is_unsure_and_the_manag
 
 
 def test_the_gate_fails_on_a_base_step_with_no_confidence():
-    pick = runpy.run_path(str(SCRIPT))['confidence_gate'](0.5)
-    with pytest.raises(KeyError, match='confidence'):
+    example = runpy.run_path(str(SCRIPT))
+    pick = example['confidence_gate'](0.5)
+    with pytest.raises(KeyError, match=re.escape(example['CONFIDENCE'])):
         pick({BASE: Step({'joint': 0.0}, 10), MANAGER: Step({'joint': 1.0}, 10)})
