@@ -381,6 +381,10 @@ include = [
     "pimm*",
 ]
 
+[tool.setuptools.exclude-package-data]
+# The test judge's model needs its meshes, which the wheel does not carry, so the wheel carries none of it.
+positronic = ["drivers/roboarm/tests/menagerie_i2rt_yam/*"]
+
 [tool.setuptools.package-data]
 # Include static assets and XML files needed at runtime
 positronic = [
