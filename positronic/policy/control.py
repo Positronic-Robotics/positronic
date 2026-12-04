@@ -11,9 +11,10 @@ each step of a record by its ``harness.step``::
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from positronic.dataset.episode import META_UID, Episode
 from positronic.dataset.serializers import Serializers, expand_suffixed
@@ -34,6 +35,8 @@ NO_SOURCE = 'none'
 CONTROL_USES = f'{CONTROL}.uses'
 # The share of the second source of the mix in the command samples, on each step that a pick rule mixes.
 CONTROL_WEIGHT = f'{CONTROL}.weight'
+# The events of a step, as a JSON list of ``Event``. A step with no event has no sample.
+CONTROL_EVENT = f'{CONTROL}.event'
 # The JSON of the ``Help`` that starts to wait at this step.
 CONTROL_HELP = f'{CONTROL}.help'
 # The JSON of the ``HelpResult`` that ends the request at this step.
@@ -44,7 +47,27 @@ CONTROL_END = f'{CONTROL}.end'
 CONTROL_WAITING_HELP = f'{CONTROL}.waiting_help'
 # The observation key that holds the JSON of the last ``HelpResult``. It is absent before the first result.
 CONTROL_LAST_HELP_ANSWER = f'{CONTROL}.last_help_answer'
+# The observation key, for each arm by ``arm_channel``, that holds the grip command that the rig got last, or the
+# measured grip before the first one. A ``SwitchHold`` adds it, so a teleoperator that takes over keeps the grip.
+CONTROL_GRIP = f'{CONTROL}.grip'
 SHADOW = 'shadow'
+
+
+class Event(BaseModel):
+    """A fact about the control of a step that its source does not show: a ``hold`` of the commands of ``source``."""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    kind: Literal['hold']
+    source: str
+    cause: str
+
+
+_EVENTS = TypeAdapter(tuple[Event, ...])
+
+
+def encode_events(events: Sequence[Event]) -> str:
+    return _EVENTS.dump_json(tuple(events)).decode()
 
 
 def source_outputs(source: str, outputs: Mapping[str, Any]) -> dict[str, Any]:
