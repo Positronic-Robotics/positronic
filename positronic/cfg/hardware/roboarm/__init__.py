@@ -11,6 +11,7 @@ from positronic.drivers.roboarm.models import DROID_EE_FRAME
 if TYPE_CHECKING:
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
+    from positronic.drivers.roboarm.yam.obstacles import Box, Obstacles
     from positronic.drivers.roboarm.yam.settle import SettleTuning
     from positronic.drivers.roboarm.yam.stream import StreamTuning
 
@@ -156,14 +157,71 @@ def yam_friction_fade(zero_below_rad_s: float, full_from_rad_s: float) -> 'Frict
 
 
 @cfn.config()
+def box(lower: list[float], upper: list[float]) -> 'Box':
+    """An axis-aligned box in the world frame, from its lower and its upper corner in meters."""
+    from positronic.drivers.roboarm.yam.obstacles import Box
+
+    (lx, ly, lz), (ux, uy, uz) = lower, upper
+    return Box((lx, ly, lz), (ux, uy, uz))
+
+
+@cfn.config()
 def yam_stream(**fields: float | None) -> 'StreamTuning':
+    """How a streamed target moves a YAM arm. See ``positronic/drivers/roboarm/yam/README.md``."""
     from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM
 
     return dataclasses.replace(DEFAULT_STREAM, **fields)
 
 
+@cfn.config(boxes=[])
+def yam_obstacles(boxes: list['Box'], **fields: float) -> 'Obstacles':
+    """The obstacles in the world frame that each move of a YAM arm keeps clear of, and how near the arm comes to them.
+    See ``positronic/drivers/roboarm/yam/README.md``."""
+    from positronic.drivers.roboarm.yam.obstacles import NO_OBSTACLES
+
+    return dataclasses.replace(NO_OBSTACLES, boxes=tuple(boxes), **fields)
+
+
+# The yambox station in the world frame of `yam_bimanual_yambox` (measured 2026-12-03). The table top is at z 0.30, as in
+# the sim scene. The feet of the arms stand at x 0.30, y +-0.305 on a plate 3 mm thick, 760 mm wide and 270 mm deep, in
+# the middle of the table, so their base frames are at z 0.2935, 9.5 mm under the top of the plate as on every YAM mount.
+# On the station the fingertips touch the table where these boxes put it (measured 2026-12-04). The table top is level
+# with the bottom of the plate and goes 1130 mm past its front and 220 mm past its right and left edges.
+yambox_plate = box.override(lower=[0.07, -0.38, 0.30], upper=[0.34, 0.38, 0.303])
+yambox_table = box.override(lower=[0.07, -0.60, 0.258], upper=[1.47, 0.60, 0.30])
+# The walls of the room reach from the floor to the ceiling and are 15 cm thick. The front wall touches the front edge
+# of the table. The right and the left walls are 22 cm from the edges of the table.
+yambox_wall_right = box.override(lower=[-0.5, -0.97, 0.0], upper=[1.62, -0.82, 2.5])
+yambox_wall_left = box.override(lower=[-0.5, 0.82, 0.0], upper=[1.62, 0.97, 2.5])
+yambox_wall_front = box.override(lower=[1.47, -0.97, 0.0], upper=[1.62, 0.97, 2.5])
+# The stand of the top camera, 50 mm wide and 30 mm deep, behind the middle of the back edge of the plate. The camera
+# is at 1.19 m, above the reach of the arms.
+yambox_camera_stand = box.override(lower=[0.04, -0.025, 0.0], upper=[0.07, 0.025, 1.2])
+# A floor at z 0, 0.30 m under the table top. The floor of the room is lower, and the arm has no work under the table.
+yambox_floor = box.override(lower=[-0.5, -0.97, -0.1], upper=[1.62, 0.97, 0.0])
+# The stand under the plate and the table. Behind the back edge of the plate the stand is not measured, so this box
+# takes the whole room behind the plate, from the floor up to the table top.
+# TODO: measure the stand behind the plate, and take it in place of this box.
+yambox_stand = box.override(lower=[-0.5, -0.97, 0.0], upper=[0.07, 0.97, 0.30])
+
 # The stream of the yambox station: a followed Cartesian target, as from teleop, starts and stops its joints smoothly
 yambox_stream = yam_stream.override(max_joint_accel_rad_s2=12.0)
+# The obstacles of the yambox station: each arm keeps clear of the plate, the table, the walls, the camera stand, the
+# floor and the stand under the plate. The fingertips come 1 mm nearer than their points: on the station they then touch
+# the table and slide on it (measured 2026-12-04).
+yambox_obstacles = yam_obstacles.override(
+    fingertip_clearance_m=-0.001,
+    boxes=[
+        yambox_plate,
+        yambox_table,
+        yambox_wall_right,
+        yambox_wall_front,
+        yambox_wall_left,
+        yambox_camera_stand,
+        yambox_floor,
+        yambox_stand,
+    ],
+)
 
 
 @cfn.config(
@@ -177,6 +235,7 @@ yambox_stream = yam_stream.override(max_joint_accel_rad_s2=12.0)
     grasp_tuning=None,
     gripper_force_cap_n=None,
     stream=yam_stream,
+    obstacles=yam_obstacles,
 )
 def yam(
     channel: str,
@@ -189,6 +248,7 @@ def yam(
     grasp_tuning: 'GraspTuning | None',
     gripper_force_cap_n: float | None,
     stream: 'StreamTuning',
+    obstacles: 'Obstacles',
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
 
@@ -203,4 +263,5 @@ def yam(
         grasp_tuning=grasp_tuning,
         gripper_force_cap_n=gripper_force_cap_n,
         stream=stream,
+        obstacles=obstacles,
     )

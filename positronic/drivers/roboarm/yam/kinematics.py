@@ -3,7 +3,8 @@
 The driver solves FK/IK here, so its joint order and control frame must match the YAM sim's.
 """
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from typing import NamedTuple
 
 import mujoco as mj
 import numpy as np
@@ -31,12 +32,54 @@ REACH_FOLLOWS = 40
 # of FOLLOW_ITERATIONS takes about as long as FOLLOW_STEPS of them, and the check of an IK answer about CHECK_STEPS.
 FOLLOW_STEPS = 7
 CHECK_STEPS = 4
+# The bodies that keep clear of the obstacles, with the cell size of their points. The mesh of a body is its vertices
+# and points on its faces no farther apart than the cell size. Each cell holds one point of the mesh, the one nearest
+# the middle of the cell, and covers the others. The fingers are open, the widest they go. A face reaches past the
+# cover of its points by 4.5 mm at most on a link and 2.5 mm on a fingertip, where an edge of an obstacle meets it
+# between its points.
+CLEAR_BODIES = {
+    'link1': 0.01,
+    'link2': 0.01,
+    'link3': 0.01,
+    'link4': 0.01,
+    'link5': 0.01,
+    'gripper': 0.01,
+    'tip_left': 0.006,
+    'tip_right': 0.006,
+}
+FINGERTIP_BODIES = ('tip_left', 'tip_right')
+FINGER_JOINT_NAMES = ('joint7', 'joint8')
+# The fingertip points stand at this many openings of the fingers, from closed to open, so that an obstacle between the
+# open fingers is not where the fingers close. Between two openings, the gap to a flat face is at least the smaller gap
+# of the two. An edge of an obstacle, or an obstacle thinner than the step between two openings, can come between.
+FINGER_OPENINGS = 3
+
+
+class ClearShape(NamedTuple):
+    """The points of a body of ``CLEAR_BODIES`` in the frame of the body, and a sphere that holds each point with its
+    cover."""
+
+    points: np.ndarray  # n x 3
+    cover_m: np.ndarray  # n
+    fingertip: bool
+    center: np.ndarray  # 3
+    radius_m: float
+
+
+class ClearBodies(NamedTuple):
+    """The frames of the bodies of ``CLEAR_BODIES`` at some joints, in the arm-base frame."""
+
+    origins: np.ndarray  # B x 3
+    rotations: np.ndarray  # B x 3 x 3
 
 
 # TODO(#517): move this MJCF FK/IK beside `drivers/roboarm/kinematics.py`, in its vocabulary, so the MuJoCo sim
 # (`simulator/mujoco/sim.py`) solves IK through it too.
 class YamKinematics:
     """FK/IK on the vendored YAM MJCF at ``GRIPPER_SITE``, in the arm-base frame."""
+
+    # The clearance shapes of the bundled model, built by the first instance and shared by the others
+    _clear_shapes: tuple[ClearShape, ...] | None = None
 
     def __init__(self):
         model_path = package_assets_path(YAM_MJCF_PATH)
@@ -49,6 +92,13 @@ class YamKinematics:
         self._dof_ids = np.array([self._model.joint(name).dofadr.item() for name in YAM_JOINT_NAMES])
         ranges = np.array([self._model.joint(name).range for name in YAM_JOINT_NAMES])
         self._lower, self._upper = ranges[:, 0], ranges[:, 1]
+        self._open_fingers = {
+            self._model.joint(n).qposadr.item(): self._model.joint(n).range[1] for n in FINGER_JOINT_NAMES
+        }
+        self._clear_body_ids = np.array([self._model.body(name).id for name in CLEAR_BODIES])
+        if YamKinematics._clear_shapes is None:  # the shapes depend only on the bundled model
+            YamKinematics._clear_shapes = self._mesh_points()
+        self.clear_shapes = YamKinematics._clear_shapes
 
     @property
     def lower(self) -> np.ndarray:
@@ -167,6 +217,105 @@ class YamKinematics:
         error, _ = self._site_error(target.translation, target.rotation.as_quat, q)
         return float(np.linalg.norm(error[:3])), float(np.linalg.norm(error[3:]))
 
+    def clear_bodies(self, q: np.ndarray) -> ClearBodies:
+        """The frames of ``CLEAR_BODIES`` at joints ``q``, with open fingers."""
+        self._put_clear_joints(q)
+        ids = self._clear_body_ids
+        return ClearBodies(self._data.xpos[ids], self._data.xmat[ids].reshape(-1, 3, 3))
+
+    def clear_jacobians(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The Jacobians in the joints of the shift of the origin and of the turn of each of ``CLEAR_BODIES``, at joints
+        ``q`` with open fingers: B x 3 x 6 each, in the arm-base frame."""
+        model, data = self._model, self._data
+        self._put_clear_joints(q)
+        mj.mj_comPos(model, data)
+        shift, turn = np.zeros((len(self._clear_body_ids), 3, 6)), np.zeros((len(self._clear_body_ids), 3, 6))
+        jacp, jacr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
+        for i, body in enumerate(self._clear_body_ids):
+            mj.mj_jacBody(model, data, jacp, jacr, body)
+            shift[i], turn[i] = jacp[:, self._dof_ids], jacr[:, self._dof_ids]
+        return shift, turn
+
+    def _put_clear_joints(self, q: np.ndarray) -> None:
+        data = self._data
+        data.qpos[:] = 0.0
+        data.qpos[self._qpos_ids] = q
+        for adr, value in self._open_fingers.items():
+            data.qpos[adr] = value
+        mj.mj_kinematics(self._model, data)
+
+    def _mesh_points(self) -> tuple[ClearShape, ...]:
+        """The points of each of ``CLEAR_BODIES`` in the frame of its body at open fingers, the fingertip points at
+        each of ``FINGER_OPENINGS``, and how far the farthest point of the mesh in the cell of each point is from it."""
+        model, data = self._model, self._data
+        data.qpos[:] = 0.0
+        mj.mj_kinematics(model, data)
+        shapes = []
+        for name, cell in CLEAR_BODIES.items():
+            body = model.body(name).id
+            vertices = []
+            for g in range(model.ngeom):
+                if model.geom_bodyid[g] != body or model.geom_type[g] != mj.mjtGeom.mjGEOM_MESH:
+                    continue
+                mesh = model.geom_dataid[g]
+                first, count = model.mesh_vertadr[mesh], model.mesh_vertnum[mesh]
+                world = model.mesh_vert[first : first + count] @ data.geom_xmat[g].reshape(3, 3).T + data.geom_xpos[g]
+                local = (world - data.xpos[body]) @ data.xmat[body].reshape(3, 3)
+                faces = model.mesh_face[model.mesh_faceadr[mesh] : model.mesh_faceadr[mesh] + model.mesh_facenum[mesh]]
+                vertices += [local, self._face_points(local[faces], cell)]
+            local = np.vstack(vertices)
+            cells = [(np.zeros(3), cell)]
+            if name in FINGERTIP_BODIES:  # a finger slides along its joint axis in its own frame
+                joint = next(model.joint(n) for n in FINGER_JOINT_NAMES if model.joint(n).bodyid.item() == body)
+                low, high = joint.range
+                closing = np.linspace(low, high, FINGER_OPENINGS)[:-1]
+                cells += [((opening - high) * joint.axis, cell) for opening in closing]
+            points, covers = [], []
+            for slide, size in cells:
+                point, cover = self._cell_points(local, size)
+                points.append(point + slide)
+                covers.append(cover)
+            at, cover = np.concatenate(points), np.concatenate(covers)
+            center = (at.min(axis=0) + at.max(axis=0)) / 2
+            radius = float(np.max(np.linalg.norm(at - center, axis=1) + cover))
+            shapes.append(ClearShape(at, cover, name in FINGERTIP_BODIES, center, radius))
+        return tuple(shapes)
+
+    @staticmethod
+    def _face_points(triangles: np.ndarray, spacing: float) -> np.ndarray:
+        """Points on each of ``triangles`` (F x 3 x 3) on a grid of its edges, no farther apart than ``spacing``."""
+        a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
+        edges = np.stack([b - a, c - a, c - b], axis=1)
+        n = np.ceil(np.linalg.norm(edges, axis=2).max(axis=1) / spacing).astype(int)
+        found = [np.empty((0, 3))]
+        for k in np.unique(n[n > 1]):
+            i, j = np.meshgrid(np.arange(k + 1), np.arange(k + 1))
+            inside = i + j <= k
+            u, v = i[inside] / k, j[inside] / k
+            on = n == k
+            grid = a[on, None] + u[None, :, None] * (b - a)[on, None] + v[None, :, None] * (c - a)[on, None]
+            found.append(grid.reshape(-1, 3))
+        return np.concatenate(found)
+
+    @staticmethod
+    def _cell_points(points: np.ndarray, size: float) -> tuple[np.ndarray, np.ndarray]:
+        """Of each cell of ``size`` that holds some of ``points``, the point nearest the middle of those in the cell,
+        and how far the farthest of them is from it."""
+        cells = np.round(points / size).astype(np.int64)
+        cells -= cells.min(axis=0)
+        span = cells.max(axis=0) + 1
+        _, of_cell = np.unique((cells[:, 0] * span[1] + cells[:, 1]) * span[2] + cells[:, 2], return_inverse=True)
+        count = np.bincount(of_cell)
+        middle = np.stack([np.bincount(of_cell, weights=points[:, k]) for k in range(3)], axis=1) / count[:, None]
+        off = np.linalg.norm(points - middle[of_cell], axis=1)
+        # The member nearest the middle of each cell: sort by cell, then by the distance to the middle
+        order = np.lexsort((off, of_cell))
+        first = order[np.searchsorted(of_cell[order], np.arange(len(count)))]
+        chosen = points[first]
+        cover = np.zeros(len(count))
+        np.maximum.at(cover, of_cell, np.linalg.norm(points - chosen[of_cell], axis=1))
+        return chosen, cover
+
     @staticmethod
     def _reach_postures(x: float, y: float) -> list[np.ndarray]:
         """IK warm starts toward arm-base point (x, y): joint 1 at the target's azimuth, the elbow folded at two
@@ -189,23 +338,36 @@ class YamKinematics:
         ]
 
     def ik(
-        self, target: geom.Transform3D, current_q: np.ndarray, lower: np.ndarray, upper: np.ndarray
+        self,
+        target: geom.Transform3D,
+        current_q: np.ndarray,
+        lower: np.ndarray,
+        upper: np.ndarray,
+        accept: Callable[[np.ndarray], bool] = lambda q: True,
     ) -> np.ndarray | None:
         """Multi-start LM IK: the live posture first, then the reach postures and the wide postures toward the target's
-        azimuth. Each start's best answer is wrapped and clamped into ``[lower, upper]``, then FK-verified before
-        acceptance."""
+        azimuth. Each start's best answer is wrapped and clamped into ``[lower, upper]``, then FK-verified, and taken
+        where ``accept`` takes it."""
         x, y = target.translation[:2]
         starts = [current_q, *self._reach_postures(x, y), *self._wide_postures(x, y)]
-        return run_to_end(self._ik_steps(target, starts, lower, upper, self._data))
+        return run_to_end(self._ik_steps(target, starts, lower, upper, accept, self._data))
 
     def ik_steps(
-        self, target: geom.Transform3D, current_q: np.ndarray, lower: np.ndarray, upper: np.ndarray
+        self,
+        target: geom.Transform3D,
+        current_q: np.ndarray,
+        lower: np.ndarray,
+        upper: np.ndarray,
+        accept: Callable[[np.ndarray], bool] = lambda q: True,
     ) -> Generator[int, None, np.ndarray | None]:
         """``ik`` from the live posture and the reach postures only, as steps, on MuJoCo data of its own, so that other
-        calls can run between its steps. It yields 1 after each LM step, and CHECK_STEPS after each answer it refuses.
-        One ``ik_steps`` search runs at a time."""
-        starts = [current_q, *self._reach_postures(*target.translation[:2])]
-        return self._ik_steps(target, starts, lower, upper, self._search_data)
+        calls can run between its steps. Once ``accept`` refuses an answer at the target, it also tries the reach
+        postures with joint 1 turned half a turn, for a reach over the shoulder. It yields 1 after each LM step, and
+        CHECK_STEPS after each answer it refuses. One ``ik_steps`` search runs at a time."""
+        x, y = target.translation[:2]
+        starts = [current_q, *self._reach_postures(x, y)]
+        behind = tuple(self._reach_postures(-x, -y))
+        return self._ik_steps(target, starts, lower, upper, accept, self._search_data, behind)
 
     @staticmethod
     def _into_range(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
@@ -216,8 +378,18 @@ class YamKinematics:
         return np.clip(q, lower, upper)
 
     def _ik_steps(
-        self, target: geom.Transform3D, starts: list[np.ndarray], lower: np.ndarray, upper: np.ndarray, data: mj.MjData
+        self,
+        target: geom.Transform3D,
+        starts: list[np.ndarray],
+        lower: np.ndarray,
+        upper: np.ndarray,
+        accept: Callable[[np.ndarray], bool],
+        data: mj.MjData,
+        fallback_starts: tuple[np.ndarray, ...] = (),
     ) -> Generator[int, None, np.ndarray | None]:
+        """The first answer from ``starts`` at the target that ``accept`` takes, then from ``fallback_starts`` once
+        ``accept`` refuses an answer at the target."""
+        starts, fallback = list(starts), list(fallback_starts)
         for start in starts:
             data.qpos[:] = 0.0
             data.qpos[self._qpos_ids] = start
@@ -236,6 +408,9 @@ class YamKinematics:
             rot_err = (reached.rotation.inv * target.rotation).angle
             rot_err = min(rot_err, 2 * np.pi - rot_err)
             if np.linalg.norm(reached.translation - target.translation) < IK_POS_TOL and rot_err < IK_ROT_TOL:
-                return q
+                if accept(q):
+                    return q
+                starts += fallback
+                fallback = []
             yield CHECK_STEPS
         return None
