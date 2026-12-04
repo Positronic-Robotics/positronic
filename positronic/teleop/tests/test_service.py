@@ -1195,7 +1195,9 @@ class _BlankRenderer:
 
 
 @pytest.mark.timeout(120)
-def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(socket_path, tmp_path, monkeypatch):
+def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(
+    service, socket_path, tmp_path, monkeypatch
+):
     monkeypatch.setattr('positronic.simulator.mujoco.sim.mj.Renderer', _BlankRenderer)
     # The spans of each processor record only at the step level.
     monkeypatch.setenv(telemetry.ENV_TELEMETRY_LEVEL, telemetry.Level.STEP.name.lower())
@@ -1219,13 +1221,18 @@ def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(soc
         _until_phase(service, Phase.RUNNING)
         time.sleep(0.3)
         headset.press(a=1.0)
+        # Control comes on at the next frame, and a loaded machine asks for frames slowly. A hold of B before that
+        # frame ends the trial in it, with no target.
+        deadline = time.monotonic() + 30
+        while not service.state().control:
+            assert time.monotonic() < deadline, 'control never came on'
+            time.sleep(0.005)
         headset.pose = geom.Transform3D(HAND.translation + np.array([0.0, 0.0, 0.03]), HAND.rotation)
         time.sleep(0.3)
         headset.buttons = _buttons(b=1.0)
 
-    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=0.1, hold_sec=HOLD_SEC)
     policy = _policy(socket_path, operator_position='BACK', cameras=[keys.EXTERIOR_IMAGE])
-    with service, _Headset(service) as headset, pos3.mirror(), _in_thread(teleoperate, service, headset):
+    with _Headset(service) as headset, pos3.mirror(), _in_thread(teleoperate, service, headset):
         main(policy=policy, evals=[ev], output_dir=str(tmp_path))
 
     [episode] = LocalDataset(tmp_path)
