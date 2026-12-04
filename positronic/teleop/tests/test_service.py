@@ -207,6 +207,14 @@ class TestButtonMap:
             Event.HAND_BACK,
         ]
 
+    def test_in_a_takeover_trial_b_and_the_stick_only_answer_while_an_approve_request_waits(self):
+        buttons = _map(HOLD_SEC)
+        assert buttons.events(_buttons(b=1.0), 0, takeover=True, answers=True) == [Event.YES]
+        assert buttons.events(_buttons(), 10, takeover=True, answers=True) == []
+        assert buttons.events(_buttons(stick=1.0), 20, takeover=True, answers=True) == [Event.NO]
+        assert buttons.events(_buttons(), 30, takeover=True, answers=True) == []
+        assert buttons.events(_buttons(a=1.0), 40, takeover=True, answers=True) == [Event.CLUTCH]
+
     def test_a_hold_of_the_stick_gives_up_once(self):
         buttons = _map(HOLD_SEC)
         assert buttons.events(_buttons(stick=1.0), 0) == []
@@ -1718,6 +1726,43 @@ def test_in_a_takeover_trial_the_view_of_a_takeover_request_names_no_release_of_
     connection.frame(asked)
     control_on = Badge('Control on (A/Cross: off)', TeleopService.CONTROL_ON_COLOUR)
     assert service.view_text(task=False).lines == ('You drive', badge, TAKEOVER.reason, control_on, 'Stick: Hand back')
+    connection.close()
+
+
+def _approve_request(n: int = 1) -> dict[str, Any]:
+    return {**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=n).model_dump_json()}
+
+
+def test_in_a_takeover_trial_b_answers_an_approve_request_and_the_policy_still_drives(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    connection.frame(_approve_request())
+    _press(service, b=1.0)
+    reply = connection.frame(_approve_request())
+    press = AnswerPress.model_validate(reply[ANSWER])
+    assert (press.answer, press.n) == (HelpAnswer.YES, 1)
+    assert ACTION not in reply
+    assert not service.state().teleoperator_drives
+    lines = service.view_text(task=False).lines
+    assert lines[:4] == (
+        'The policy drives',
+        Badge('Help request', TeleopService.HELP_COLOUR),
+        APPROVE.reason,
+        'Press B/Circle: Yes. Press the stick: No',
+    )
+    assert 'B/Circle: Hold' not in lines
+    connection.close()
+
+
+def test_in_a_takeover_trial_the_clutch_takes_over_while_an_approve_request_waits(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect, session_query(takeover=True))
+    connection.frame(_approve_request())
+    _press(service, a=1.0)
+    reply = connection.frame(_approve_request())
+    assert ACTION in reply and ANSWER not in reply
+    assert service.state().teleoperator_drives and service.state().control
+    lines = service.view_text(task=False).lines
+    assert lines[0] == 'You drive'
+    assert 'Stick: Hand back' not in lines
     connection.close()
 
 

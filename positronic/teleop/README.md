@@ -410,6 +410,9 @@ it. `teleoperator` of `positronic.cfg.dagger` runs the session as its console, t
 - A takeover needs no tracked controller. B, or a press of the clutch while the headset does not track the hand, holds
   each arm.
 - A press before the first frame of the trial does nothing, so the policy drives the first step.
+- While an approve request waits, a press of B/Circle is Yes and a press of the stick is No, and neither switches. The
+  headset then shows neither "B/Circle: Hold" nor "Stick: Hand back". The clutch still takes over. The phone page shows
+  no request, so a tap of **Take over** then answers Yes, and a tap of **Hand back** answers No.
 - No hold ends the trial. The episode ends at its time limit, or when the rig operator ends it.
 - The headset shows "The policy drives" with the control line of each arm and "B/Circle: Hold", or "You drive" with
   the control line of each arm and "Stick: Hand back". A takeover request shows its badge and its reason, and no

@@ -117,9 +117,9 @@ class ButtonMap:
 
     - A: control on or off. In a takeover trial a press of A while the policy drives is also Take over.
     - B: Ready while the service waits for it, and Yes while an approve request waits. A hold of B in the trial is
-      Complete, and a press of B in a takeover trial is Take over.
+      Complete. In a takeover trial a press of B is Take over while no approve request waits.
     - The stick: Cancel while the service waits for Ready, and No while an approve request waits. A hold of the stick
-      is Give up, and a press of the stick in a takeover trial is Hand back.
+      is Give up. In a takeover trial a press of the stick is Hand back while no approve request waits.
     - The trigger: the grip.
 
     It reads only ``buttons``: the left controller reads only X, because the headset page uses its Y. A press is a step
@@ -198,7 +198,7 @@ class ButtonMap:
         """The events of the sample ``buttons``. An odd number of presses of A since the previous sample gives one
         clutch event. An even number gives two, so control that is on turns off and on again, at the new place of the
         hand. In a ``takeover`` trial no hold ends the trial. With ``answers``, a press of B or of the stick is an
-        answer, and that press does not hold."""
+        answer, and that press does not hold and does not switch."""
         new_presses = self._new_presses(buttons, now_ns)
         presses_of_a = new_presses.get(Button.A, 0)
         events = [Event.CLUTCH] * (0 if presses_of_a == 0 else 1 if presses_of_a % 2 else 2)
@@ -207,10 +207,8 @@ class ButtonMap:
                 self._used.add(button)
                 events.append(answer)
         if takeover:
-            # TODO: sasha decides the meaning of B and the stick in a takeover trial while an approve request waits.
-            #  Here one press gives both the answer and the Take over or the Hand back.
             # Hand back goes last, so it wins over a clutch and a Take over of the same sample.
-            switches = ((Button.B, Event.TAKE_OVER), (Button.STICK, Event.HAND_BACK))
+            switches = () if answers else ((Button.B, Event.TAKE_OVER), (Button.STICK, Event.HAND_BACK))
             return events + [event for button, event in switches if button in new_presses]
         if self._is_held(Button.B, now_ns):
             self._used.add(Button.B)
@@ -861,26 +859,22 @@ class TeleopService:
             return ViewText(('Trial starting: waiting for the robot',), footer)
         controls = self._control_lines(snapshot.controls, snapshot.connection_lost)
         takeover = snapshot.state.takeover
+        approve = snapshot.help is not None and snapshot.help.request.kind is HelpKind.APPROVE
         request: tuple[str | Badge, ...] = ()
-        ends: tuple[str, ...] = ('Hold B/Circle: Complete. Hold the stick: Give up',)
         if snapshot.help is not None:
-            approve = snapshot.help.request.kind is HelpKind.APPROVE
             request = (Badge('Help request', self.HELP_COLOUR), snapshot.help.request.reason)
             if approve:
                 request += ('Press B/Circle: Yes. Press the stick: No',)
             elif not takeover:
                 # In a takeover trial a release of the clutch holds the arm, and only the stick hands back.
                 request += ('Control on: help. Control off: hand back',)
-            # A press of B or of the stick answers an approve request, so it does not hold.
-            ends = () if approve else ends
-        # TODO: sasha decides the meaning of B and the stick in a takeover trial while an approve request waits.
-        #  Here the view shows both meanings.
+        # A press of B or of the stick answers an approve request, so it does not hold and does not switch.
         if not takeover:
-            lines = (*request, *controls, *ends)
-        elif snapshot.state.teleoperator_drives:
-            lines = ('You drive', *request, *controls, 'Stick: Hand back')
+            lines = (*request, *controls, *(() if approve else ('Hold B/Circle: Complete. Hold the stick: Give up',)))
         else:
-            lines = ('The policy drives', *request, *controls, 'B/Circle: Hold')
+            drives = snapshot.state.teleoperator_drives
+            who, switch = ('You drive', 'Stick: Hand back') if drives else ('The policy drives', 'B/Circle: Hold')
+            lines = (who, *request, *controls, *(() if approve else (switch,)))
         return ViewText((snapshot.state.task, *lines) if task else lines, footer)
 
     # The RGB colour behind the control line of an arm whose control is on, and off, and behind a help request
