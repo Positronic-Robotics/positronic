@@ -713,7 +713,7 @@ class Harness(pimm.ControlSystem):
                     self._estop = error
             else:
                 emitted_ns = message.time.get(EMITTED_WORLD if self._embodiment.simulated else EMITTED_WALL)
-                is_frame = name.startswith(keys.IMAGE_PREFIX)
+                is_frame = keys.is_camera_frame(name)
                 if is_frame:
                     self._time_frame(name, message.time, emitted_ns, step_ms)
                 if message.updated or not isinstance(self._obs_by_signal.get(name), dict):

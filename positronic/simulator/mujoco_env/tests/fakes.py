@@ -22,8 +22,8 @@ def fake_env(path: Path = FAKE) -> env.MujocoSpecEnv:
     return env.MujocoSpecEnv(load(path), str(path), path.parent)
 
 
-def token(task: str = 'lift_cube', seed: int | None = 3) -> dict:
-    return {protocol.TOKEN_TASK: task, env.TOKEN_SEED: seed}
+def token(task: str = 'lift_cube', seed: int | None = 3, extras: tuple[str, ...] = ()) -> dict:
+    return {protocol.TOKEN_TASK: task, env.TOKEN_SEED: seed, protocol.TOKEN_EXTRAS: list(extras)}
 
 
 def reset(served: env.MujocoSpecEnv, reset_token: dict | None = None) -> dict:
@@ -36,16 +36,28 @@ def joints_command(q) -> dict:
 
 
 class FakeRenderer:
-    """A stand-in for ``mujoco.Renderer`` that renders black images and never opens a GL context."""
+    """A stand-in for ``mujoco.Renderer`` that renders black images, and depth of ``DEPTH_M`` everywhere, and never
+    opens a GL context."""
+
+    DEPTH_M = 1.25
 
     def __init__(self, _model, height, width):
         self.height = height
         self.width = width
+        self._depth = False
 
     def update_scene(self, _data, camera=None):
         pass
 
+    def enable_depth_rendering(self):
+        self._depth = True
+
+    def disable_depth_rendering(self):
+        self._depth = False
+
     def render(self):
+        if self._depth:
+            return np.full((self.height, self.width), self.DEPTH_M, dtype=np.float32)
         return np.zeros((self.height, self.width, 3), dtype=np.uint8)
 
     def close(self):

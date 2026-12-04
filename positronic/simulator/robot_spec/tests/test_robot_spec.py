@@ -92,6 +92,10 @@ def test_the_fake_spec_file_loads_with_every_part():
     assert spec.camera_sets == {'top_and_wrist': ('top_cam', 'left_wrist_cam')}
 
 
+def test_the_intrinsics_fields_of_the_keys_are_the_fields_of_the_spec_intrinsics():
+    assert keys.INTRINSICS_FIELDS == tuple(robot_spec.Intrinsics.model_fields)
+
+
 # Every spec file in the repository must pass. A test writes a spec that must fail to ``tmp_path``.
 @pytest.mark.parametrize('path', SPEC_FILES, ids=lambda path: str(path.relative_to(ROOT)))
 @pytest.mark.usefixtures('fake_isaac_check')
@@ -413,6 +417,15 @@ def _set(value: Any, *path: str) -> Callable[[dict[str, Any]], None]:
             _set('exterior', 'cameras', 'top_cam', 'wire'),
             "cameras.top_cam.wire: 'exterior' does not start with 'image.'",
             id='wire without image prefix',
+        ),
+        *(
+            pytest.param(
+                _set(keys.EXTERIOR_IMAGE + suffix, 'cameras', 'top_cam', 'wire'),
+                f"cameras.top_cam.wire: 'image.exterior{suffix}' ends with '{suffix}', the suffix of a key that a "
+                'camera sends beside its image',
+                id=f'wire of a camera {suffix[1:]}',
+            )
+            for suffix in keys.CAMERA_EXTRA_SUFFIXES
         ),
         pytest.param(
             _set(keys.EXTERIOR_IMAGE, 'cameras', 'left_wrist_cam', 'wire'),

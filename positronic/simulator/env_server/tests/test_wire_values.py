@@ -1,5 +1,6 @@
-"""The values that every env server makes by one rule: the channels of an action, the arm fields, the cameras and the
-mounts. Also the check of the layout of ``gt_state``."""
+"""The values that every env server makes by one rule: the channels of an action, the arm fields, the cameras, the
+fixed cameras and the extras that the cameras send each step, the camera pose, a depth in millimetres, and the robot
+meta. Also the check of the layout of ``gt_state``."""
 
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from eval_vocabulary.episode import (
     GT_STATE_SIGNAL,
 )
 
-from positronic import keys
+from positronic import geom, keys
 from positronic.dataset.serializers import expand_suffixed
 from positronic.simulator.env_server import protocol, wire_values
 from positronic.simulator.robot_spec import load
@@ -24,6 +25,10 @@ FAKE = Path(robot_spec_tests.__file__).with_name('fake.robot.yaml')  # two arms
 ONE_ARM = FAKE.with_name('fake_one_arm.robot.yaml')
 # One arm, with two cameras and one camera set.
 ONE_ARM_WITH_CAMERAS = Path(__file__).with_name('one_arm_with_cameras.robot.yaml')
+# The engine whose descriptor a message names. The specs give one descriptor for every engine.
+ENGINE = 'isaac'
+# The body of the top camera of ONE_ARM_WITH_CAMERAS. The wrist camera is on a link of the arm.
+STAND = frozenset({'stand'})
 
 
 _LEFT = np.array([0.1, 0.2, 0.3])
@@ -115,11 +120,84 @@ def test_a_camera_set_names_the_cameras_that_the_server_renders():
         wire_values.cameras(spec, 'wrists')
 
 
+def test_a_camera_on_a_fixed_link_is_fixed_and_a_camera_on_a_link_of_the_arm_is_not():
+    spec = load(ONE_ARM_WITH_CAMERAS)
+
+    assert wire_values.fixed_cameras(spec, ENGINE, None, STAND) == [keys.EXTERIOR_IMAGE]
+    assert wire_values.fixed_cameras(spec, ENGINE, None, frozenset()) == []
+    # The fake two-arm spec puts top_cam on root for each engine, and the wrist camera on a link with another name.
+    assert wire_values.fixed_cameras(load(FAKE), 'mujoco', None, {'root'}) == [keys.EXTERIOR_IMAGE]
+
+
+def test_each_camera_can_send_its_depth_each_step_and_only_a_moving_camera_its_pose():
+    spec = load(ONE_ARM_WITH_CAMERAS)
+
+    assert wire_values.camera_extras(spec, ENGINE, None, STAND) == [
+        'image.exterior.depth',
+        'image.wrist.depth',
+        'image.wrist.pose',
+    ]
+    assert wire_values.camera_extras(spec, ENGINE, 'top', STAND) == ['image.exterior.depth']
+
+
+def test_an_extra_that_the_cameras_do_not_send_each_step_names_the_set_and_the_extras_that_they_send():
+    spec = load(ONE_ARM_WITH_CAMERAS)
+
+    wire_values.check_extras(spec, ENGINE, None, STAND, ['image.exterior.depth', 'image.wrist.pose'])
+    with pytest.raises(
+        ValueError, match=r"the camera set 'top' of fake.one_arm_with_cameras sends no \['image.wrist.dep"
+    ):
+        wire_values.check_extras(spec, ENGINE, 'top', STAND, ['image.wrist.depth'])
+    with pytest.raises(ValueError, match=r"every camera of fake.one_arm_with_cameras sends no \['image.top.pose'\]"):
+        wire_values.check_extras(spec, ENGINE, None, STAND, ['image.top.pose'])
+
+
+@pytest.mark.parametrize('extra', ['image.exterior.intrinsics', 'image.exterior.pose'])
+def test_the_intrinsics_and_the_pose_of_a_fixed_camera_are_no_extras_of_a_step(extra):
+    with pytest.raises(ValueError, match=r'each step, and robot_meta holds the intrinsics of each camera and the pose'):
+        wire_values.check_extras(load(ONE_ARM_WITH_CAMERAS), ENGINE, None, STAND, [extra])
+
+
+def test_a_camera_pose_turns_the_spec_axes_to_the_wire_axes_at_its_position():
+    turn = geom.Rotation.from_rotation_matrix([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])  # 90 deg about z
+
+    pose = wire_values.camera_pose(turn.as_quat, [0.3, 0.0, 1.2])
+
+    assert pose.dtype == np.float64
+    assert pose.shape == (7,)
+    sent = geom.Transform3D.from_vector(pose, geom.Rotation.Representation.QUAT)
+    np.testing.assert_allclose(sent.translation, [0.3, 0.0, 1.2])
+    np.testing.assert_allclose(sent.rotation.as_rotation_matrix, turn.as_rotation_matrix @ np.diag([1.0, -1.0, -1.0]))
+
+
+def test_a_depth_is_in_millimetres_with_0_where_the_camera_sees_no_surface():
+    depth_m = np.array([[0.5, 1.2344, 19.0], [np.inf, np.nan, 0.0], [20.0, 25.0, 66.0]], dtype=np.float32)
+
+    depth = wire_values.depth_mm(depth_m, far_m=20.0)
+
+    assert depth.dtype == np.uint16
+    # Not finite, not above 0, at or past the far plane, or past the range of uint16: 0.
+    np.testing.assert_array_equal(depth, [[500, 1234, 19000], [0, 0, 0], [0, 0, 0]])
+    np.testing.assert_array_equal(wire_values.depth_mm([[70.0, 65.0]], far_m=100.0), [[0, 65000]])
+
+
 def test_robot_meta_gives_the_mount_of_each_arm_in_the_rigs_world_frame():
-    assert wire_values.robot_meta(load(FAKE)) == {
-        protocol.MOUNTS: {'robot_state.left.q': [0.3, 0.3, 0.2], 'robot_state.right.q': [0.3, -0.3, 0.2]}
+    assert wire_values.robot_meta(load(FAKE), None)[protocol.MOUNTS] == {
+        'robot_state.left.q': [0.3, 0.3, 0.2],
+        'robot_state.right.q': [0.3, -0.3, 0.2],
     }
-    assert wire_values.robot_meta(load(ONE_ARM_WITH_CAMERAS)) == {protocol.MOUNTS: {keys.JOINTS: [0.3, 0.0, 0.22]}}
+    assert wire_values.robot_meta(load(ONE_ARM_WITH_CAMERAS), None)[protocol.MOUNTS] == {keys.JOINTS: [0.3, 0.0, 0.22]}
+
+
+def test_robot_meta_gives_the_intrinsics_of_each_camera_of_the_camera_set_as_the_spec_gives_them():
+    spec = load(ONE_ARM_WITH_CAMERAS)
+
+    every = wire_values.robot_meta(spec, None)
+    top = wire_values.robot_meta(spec, 'top')
+
+    assert set(every) == {protocol.MOUNTS, 'image.exterior.intrinsics', 'image.wrist.intrinsics'}
+    assert every['image.wrist.intrinsics'] == {'fx': 20.0, 'fy': 20.0, 'cx': 15.5, 'cy': 11.5}
+    assert set(top) == {protocol.MOUNTS, 'image.exterior.intrinsics'}
 
 
 _POSE = protocol.object_key('banana', protocol.GT_STATE_POSE)
