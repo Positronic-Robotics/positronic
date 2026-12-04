@@ -1,5 +1,7 @@
+import queue
+import threading
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from enum import Enum
@@ -379,6 +381,40 @@ class SignalWriter(AbstractContextManager, ABC, Generic[T]):
 
     @abstractmethod
     def abort(self) -> None: ...
+
+
+class EncodeThread(Generic[T]):
+    """A thread of a signal writer that calls ``handle`` on each item, then ``finish`` once when ``stop`` comes."""
+
+    def __init__(self, name: str, handle: Callable[[T], None], finish: Callable[[], None] = lambda: None):
+        self._handle = handle
+        self._finish = finish
+        # The bound makes ``put`` wait when the thread falls behind.
+        self._items: queue.Queue[T | None] = queue.Queue(maxsize=8)
+        self.error: Exception | None = None
+        self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
+        self._thread.start()
+
+    def put(self, item: T) -> None:
+        self._items.put(item)
+
+    def stop(self) -> None:
+        """Wait until the thread handled every item and called ``finish``. The thread error is in ``error``."""
+        self._items.put(None)
+        self._thread.join()
+
+    def _loop(self) -> None:
+        item: T | None = None
+        try:
+            while (item := self._items.get()) is not None:
+                self._handle(item)
+            self._finish()
+        except Exception as e:
+            self.error = e
+            # Drain until the stop sentinel, so a blocked ``put`` unblocks. A failed ``finish`` already took it.
+            if item is not None:
+                while self._items.get() is not None:
+                    pass
 
 
 @runtime_checkable
