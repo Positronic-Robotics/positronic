@@ -224,6 +224,10 @@ A `PolicyServer` sends `Model.meta()` in its metadata. A protocol v3 `Model` tak
 - `PolicyServer` copies the frames of its client stack into its metadata. A server of another kind puts the same
   frames in its metadata too.
 
+A `needs` entry in the server metadata, such as `"needs": {"observations": ["image.wrist"]}`, makes the run stop
+with `UnmetNeeds` before the first command when it lacks an observation that the entry names
+([What a policy needs](../positronic/policy/docs/needs.md)).
+
 A server that states no frame gets no `robot_state.ee_pose`. A codec of its client stack that reads the pose fails at
 the first observation:
 

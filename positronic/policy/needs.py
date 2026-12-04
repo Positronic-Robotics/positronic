@@ -1,6 +1,7 @@
 """What a policy needs from a run, and the check that a run gives it.
 
-A policy states its needs in ``meta()``, with ``needs_entry``. ``docs/needs.md`` shows the use.
+A policy states its needs in ``meta()``, with ``needs_entry``. A run that learns its needs only as it starts writes
+the same entry to its runtime before its first yield. ``docs/needs.md`` shows the use.
 """
 
 from collections.abc import Iterable, Mapping
@@ -38,6 +39,22 @@ def needs_entry(needs: Needs) -> dict[str, Any]:
 def stated_needs(meta: Mapping[str, Any]) -> Needs:
     """The ``Needs`` that the ``NEEDS`` entry of ``meta`` states. A policy with no entry needs nothing."""
     return Needs.model_validate(meta.get(policy_keys.NEEDS, {}))
+
+
+def joined_needs(*statements: Needs) -> Needs:
+    """The needs of all ``statements``: each observation and helper once, in the order first stated, and the pause
+    when any statement states it."""
+    return Needs(
+        observations=tuple(dict.fromkeys(key for needs in statements for key in needs.observations)),
+        helpers=tuple(dict.fromkeys(role for needs in statements for role in needs.helpers)),
+        pause_while_not_driving=any(needs.pause_while_not_driving for needs in statements),
+    )
+
+
+def joined_needs_entry(*metas: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``NEEDS`` entry that joins the needs that ``metas`` state. It is empty when they state none."""
+    needs = joined_needs(*(stated_needs(meta) for meta in metas))
+    return {} if needs == Needs() else needs_entry(needs)
 
 
 def unmet(needs: Needs, observations: Iterable[str], helpers: Iterable[str]) -> list[str]:
