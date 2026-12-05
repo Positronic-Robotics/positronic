@@ -41,7 +41,7 @@ class FakeCamera:
     """A camera on ``clock``: off the bus from ``lost_at`` until ``back_at``.
 
     A device opened before the camera left stays dead. A device opened by ``frames_stop_at`` sends no frame from then
-    on. ``frame_bytes`` is the size of each frame it sends.
+    on. It sends a frame each ``frame_interval`` seconds, of ``frame_bytes`` grey bytes in ``pixel_format``.
     """
 
     def __init__(
@@ -51,10 +51,12 @@ class FakeCamera:
         back_at: float = NEVER,
         frames_stop_at: float = NEVER,
         frame_bytes: int = WIDTH * HEIGHT * 2,
+        pixel_format: PixelFormat = PixelFormat.YUYV,
+        frame_interval: float = 1 / FPS,
     ):
         self.clock = clock
         self.lost_at, self.back_at, self.frames_stop_at = lost_at, back_at, frames_stop_at
-        self.frame_bytes = frame_bytes
+        self.frame_bytes, self.pixel_format, self.frame_interval = frame_bytes, pixel_format, frame_interval
         self.devices: list[FakeDevice] = []
 
     def is_away(self) -> bool:
@@ -97,11 +99,11 @@ class FakeDevice:
         if now >= self.camera.lost_at and self.opened_at < self.camera.lost_at:
             raise OSError(errno.ENODEV, 'No such device')
         stopped = now >= self.camera.frames_stop_at and self.opened_at <= self.camera.frames_stop_at
-        if stopped or now - self._last_frame_at < 1 / FPS:
+        if stopped or now - self._last_frame_at < self.camera.frame_interval:
             return None
         self._last_frame_at = now
         data = np.full(self.camera.frame_bytes, GREY, dtype=np.uint8).tobytes()
-        return types.SimpleNamespace(data=data, width=WIDTH, height=HEIGHT, pixel_format=PixelFormat.YUYV)
+        return types.SimpleNamespace(data=data, width=WIDTH, height=HEIGHT, pixel_format=self.camera.pixel_format)
 
 
 class FakeCapture:
@@ -248,9 +250,21 @@ def test_a_ready_call_reopens_a_camera_whose_frames_stopped_with_no_error(monkey
     assert stale.closed_at is not None and len(_images(frames)) > sent
 
 
-def test_a_camera_that_opens_and_sends_no_frame_sends_a_camera_fault(monkeypatch):
+# Each way that an open camera can give no image. A frame on every read leaves no empty read between frames.
+SENDS_NO_IMAGE = pytest.mark.parametrize(
+    'camera_kwargs',
+    [
+        pytest.param({'frames_stop_at': 0.0}, id='no-frame'),
+        pytest.param({'frame_bytes': WIDTH * HEIGHT, 'frame_interval': 0.0}, id='torn-raw-frames'),
+        pytest.param({'pixel_format': PixelFormat.H264, 'frame_interval': 0.0}, id='packets-that-decode-to-no-image'),
+    ],
+)
+
+
+@SENDS_NO_IMAGE
+def test_a_camera_that_opens_and_sends_no_image_sends_a_camera_fault(monkeypatch, camera_kwargs):
     clock, frames = MockClock(), RecordingEmitter()
-    loop = _camera(monkeypatch, FakeCamera(clock, frames_stop_at=0.0), frames).run(StopFlag(), clock)
+    loop = _camera(monkeypatch, FakeCamera(clock, **camera_kwargs), frames).run(StopFlag(), clock)
     _drive(loop, clock, until=2 * linux_video.LinuxVideo.FIRST_FRAME_SEC)
 
     (error,) = _errors(frames)
@@ -258,9 +272,10 @@ def test_a_camera_that_opens_and_sends_no_frame_sends_a_camera_fault(monkeypatch
     assert 'opened and sent no frame' in str(error)
 
 
-def test_a_camera_that_opens_and_sends_no_frame_answers_ready_with_a_camera_fault(monkeypatch, world):
+@SENDS_NO_IMAGE
+def test_a_camera_that_opens_and_sends_no_image_answers_ready_with_a_camera_fault(monkeypatch, world, camera_kwargs):
     clock, frames = MockClock(), RecordingEmitter()
-    camera = _camera(monkeypatch, FakeCamera(clock, frames_stop_at=0.0), frames)
+    camera = _camera(monkeypatch, FakeCamera(clock, **camera_kwargs), frames)
     answer = _readier(world, camera)(None)
     loop = camera.run(StopFlag(), clock)
     _drive(loop, clock, until=2 * linux_video.LinuxVideo.FIRST_FRAME_SEC)
@@ -269,6 +284,22 @@ def test_a_camera_that_opens_and_sends_no_frame_answers_ready_with_a_camera_faul
         answer.result()
     assert raised.value.kind is FaultKind.CAMERA
     assert _errors(frames) == [raised.value]
+
+
+def test_a_ready_call_that_waits_for_a_first_frame_is_answered_with_a_camera_fault_when_the_world_stops(
+    monkeypatch, world
+):
+    clock, frames, stop = MockClock(), RecordingEmitter(), StopFlag()
+    camera = _camera(monkeypatch, FakeCamera(clock, frames_stop_at=0.0), frames)
+    answer = _readier(world, camera)(None)
+    loop = camera.run(stop, clock)
+    _drive(loop, clock, until=1.0)
+    stop.stopped = True
+    _drive(loop, clock, until=NEVER)
+
+    with pytest.raises(DeviceFault, match='stopped before its first frame') as raised:
+        answer.result()
+    assert raised.value.kind is FaultKind.CAMERA
 
 
 def test_a_camera_that_does_not_open_answers_ready_with_its_error_and_the_next_call_opens_it(monkeypatch, world):

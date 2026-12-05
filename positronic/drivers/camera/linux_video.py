@@ -125,7 +125,7 @@ class LinuxVideo(pimm.ControlSystem):
     def _read(self, clock: pimm.Clock) -> None:
         """Send each image of the frame that the device holds, if any.
 
-        Hold a camera fault when the read fails, or when no frame came in ``FIRST_FRAME_SEC`` after the open.
+        Hold a camera fault when the read fails, or when no image came in ``FIRST_FRAME_SEC`` after the open.
         """
         assert self._capture is not None, 'a camera that holds no error is open'
         try:
@@ -133,16 +133,14 @@ class LinuxVideo(pimm.ControlSystem):
         except OSError as e:
             self._hold(device_fault(e, FaultKind.CAMERA, f'Camera {self.device_path} is lost: {e}'))
             return
-        if frame is None:
-            if self._frame_at is None and clock.now() - self._opened_at >= self.FIRST_FRAME_SEC:
-                message = f'Camera {self.device_path} opened and sent no frame in {self.FIRST_FRAME_SEC:g} s'
-                self._hold(DeviceFault(message, FaultKind.CAMERA))
-            return
-        for image in self._images(frame):
+        for image in [] if frame is None else self._images(frame):
             self._frame_adapter = NumpySMAdapter.lazy_init(image, self._frame_adapter)
             self.frame.emit(self._frame_adapter)
             self._frame_at = clock.now()
             self.fps_counter.tick()
+        if self._frame_at is None and clock.now() - self._opened_at >= self.FIRST_FRAME_SEC:
+            message = f'Camera {self.device_path} opened and sent no frame in {self.FIRST_FRAME_SEC:g} s'
+            self._hold(DeviceFault(message, FaultKind.CAMERA))
 
     def _sends_recent_frames(self, clock: pimm.Clock) -> bool:
         return (
@@ -152,10 +150,15 @@ class LinuxVideo(pimm.ControlSystem):
     def _first_frame(
         self, clock: pimm.Clock, should_stop: pimm.SignalReceiver
     ) -> Generator[pimm.Sleep, None, DeviceFault | None]:
-        """Wait for the first frame of the open camera. None once it arrives, else the error that the camera holds."""
+        """Wait for the first frame of the open camera. None once it arrives, else the error that the camera holds.
+
+        A camera fault when the run stops first.
+        """
         while self._error is None and self._frame_at is None and not should_stop.value:
             self._read(clock)
             yield pimm.Sleep(self.POLL_SEC)
+        if self._error is None and self._frame_at is None:
+            return DeviceFault(f'Camera {self.device_path} stopped before its first frame', FaultKind.CAMERA)
         return self._error
 
     def _make_ready(
