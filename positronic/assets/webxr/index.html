@@ -182,7 +182,7 @@
         }
 
         // `presses` are the press counts by hand that `countPresses` returned in this frame
-        function onFrame({ session, frame, refSpace, everyFrame: presses }) {
+        function onFrame({ session, frame, refSpace, renderer, everyFrame: presses }) {
           // Gather controllers from input sources and update axes
           const controllers = { left: null, right: null };
           for (let inputSource of session.inputSources) {
@@ -224,9 +224,12 @@
           const stickPresses = presses.left[RECENTER_BUTTON] ?? 0;
           if (videoPlayer && stickPresses > recenterPresses) videoPlayer.recenter();
           recenterPresses = stickPresses;
-          if (videoPlayer) {
-            videoPlayer.followOrigin(refSpace);
-            videoPlayer.update(frame.getViewerPose(refSpace).transform);
+          // three.js draws in its own reference space (`local-floor`), so the panel takes the head in that space
+          const renderSpace = renderer.xr.getReferenceSpace();
+          if (videoPlayer && renderSpace) {
+            videoPlayer.followOrigin(renderSpace);
+            const head = frame.getViewerPose(renderSpace);
+            if (head) videoPlayer.update(head.transform);
           }
           return controllers;
         }
