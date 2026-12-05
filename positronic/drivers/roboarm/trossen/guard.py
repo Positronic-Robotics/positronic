@@ -5,7 +5,7 @@ import numpy as np
 from positronic.drivers import vendor_import
 
 from .. import keys as roboarm_keys
-from ..guard import Guard, shared_box
+from ..guard import Guard, shared_attachments, shared_box
 from ..models import bundled_trossen_model
 
 _HINT = 'Re-run with the trossen extra:\n  uv run --locked --extra trossen ...\n'
@@ -24,6 +24,7 @@ class TrossenGuard:
             bundled_trossen_model()[roboarm_keys.URDF],
             sk.arm_table('wxai'),
             sk.gripper_table('wxai_v0_follower'),
+            shared_attachments(guard),
             base_pose=None if box is None else box.base_pose.as_matrix,
             gripper_self_pairs=guard.clip_self_collision,
         )

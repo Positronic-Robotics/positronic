@@ -85,3 +85,10 @@ def shared_box(box: WorkspaceBox) -> 'sk.Box':
         finger_bend_travel=box.finger_bend_travel,
         margin=box.margin,
     )
+
+
+def shared_attachments(guard: Guard) -> list['sk.Attachment']:
+    """The ``attachments`` of ``guard`` as the attachments of ``shared_kinematics``."""
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    return [sk.Attachment.model_validate(a, from_attributes=True) for a in guard.attachments]
