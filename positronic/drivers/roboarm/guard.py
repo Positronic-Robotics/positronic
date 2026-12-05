@@ -1,10 +1,13 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from positronic import geom
 
 from . import BoxSide
+
+if TYPE_CHECKING:
+    import shared_kinematics as sk
 
 
 @dataclass(frozen=True)
@@ -50,3 +53,14 @@ class Guard:
 
     box: WorkspaceBox | None = None
     clip_self_collision: bool = True
+
+
+def shared_box(box: WorkspaceBox) -> 'sk.Box':
+    """``box`` as the box of ``shared_kinematics``, with the allowances of each side."""
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    return sk.Box(
+        sides=[sk.Side(name=name.value, kind=side.kind, n=side.n, d=side.d) for name, side in box.sides.items()],
+        finger_bend_travel=box.finger_bend_travel,
+        margin=box.margin,
+    )
