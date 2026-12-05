@@ -39,15 +39,10 @@ from positronic.drivers.roboarm.models import EEFrame
 from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy
-from positronic.policy.base import Answer, PolicyRun, QueueFull, Step
-from positronic.policy.executor import Executor, WaitStatus
-from positronic.policy.harness import (
-    next_wake_ns,
-    policy_end,
-    policy_frames,
-    refuse_unstated_pose_commands,
-    stated_pose_signals,
-)
+from positronic.policy.base import Answer, PolicyRun, QueueFull, Step, policy_end
+from positronic.policy.codecs.geometry import refuse_unstated_pose_commands
+from positronic.policy.executor import Executor, WaitStatus, policy_frames
+from positronic.policy.harness import next_wake_ns, stated_pose_signals
 
 TIMELINES = (HARNESS_WORLD, RECEIVED_WORLD, RECORDED_TIME)
 """The timelines to play an episode on, in order of preference. An older recording carries only the later ones."""
@@ -264,7 +259,8 @@ def play(
     answered = 0
     try:
         with _started(runtime, policy) as run:
-            rig = _Rig.of(ep, timeline, observed, policy_frames(policy, runtime))
+            runtime.frames = policy_frames(policy, runtime)
+            rig = _Rig.of(ep, timeline, observed, runtime.frames)
             out(f'Observations sent: {rig.sent}')
             answered = _play_steps(recording, runtime, run, rig, now, stop_ns)
     except QueueFull:
