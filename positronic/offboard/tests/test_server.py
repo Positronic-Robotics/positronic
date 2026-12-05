@@ -18,8 +18,8 @@ from unittest.mock import MagicMock, patch
 import configuronic as cfn
 import pytest
 from platform_client.policy_container import AUTH_TOKEN_ENV
+from positronic_model_server import gpu, protocol, server_wire, websocket_wire
 from positronic_model_server import keys as offboard_keys
-from positronic_model_server import protocol, server_wire, websocket_wire
 from positronic_model_server.spec import ARGS, SEQ
 from positronic_wire import registry, wire
 from positronic_wire import websocket as client_websocket
@@ -329,6 +329,25 @@ def test_full_inference_cycle(stub_server):
         result = session.infer(obs)
         assert result == [{'action': [1, 2, 3]}]
         policy.assert_called_with(obs, session_id=session.session_id)
+    finally:
+        session.close()
+
+
+def test_the_handshake_names_each_card_that_the_server_sees(start_server, make_mock_model, tmp_path, monkeypatch):
+    nvidia_smi = tmp_path / 'nvidia-smi'
+    nvidia_smi.write_text(
+        '#!/bin/sh\necho "0, GPU-aaaa0000, NVIDIA H100 80GB HBM3"\necho "1, GPU-bbbb1111, NVIDIA H100 80GB HBM3"\n'
+    )
+    nvidia_smi.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tmp_path}{os.pathsep}{os.environ["PATH"]}')
+    monkeypatch.delenv(gpu.CUDA_VISIBLE_DEVICES, raising=False)
+    host, port, *_ = start_server(make_mock_model([], {}), PolicyDeployment(ChunkedSchedule(fps=10)))
+    client = InferenceClient(
+        client_websocket.WebsocketClientWire(), wire.HostPortAddress(host, port, wire.SESSION_PATH, '')
+    )
+    session = client.new_session()
+    try:
+        assert session.metadata[offboard_keys.GPUS] == ['NVIDIA H100 80GB HBM3', 'NVIDIA H100 80GB HBM3']
     finally:
         session.close()
 
