@@ -29,7 +29,7 @@ from positronic.drivers.utils import (
 )
 
 from . import BoxSide, GuardReport, RobotStatus, State, command
-from .guard import Guard, WorkspaceBox
+from .guard import Guard, WorkspaceBox, shared_box
 from .ik import frame_transform
 from .models import FLANGE_LINK, GRIPPER_SITE, attach_robotiq_2f85, bundled_franka_model
 
@@ -1161,13 +1161,7 @@ class Robot(pimm.ControlSystem):
     @staticmethod
     def _workspace_bounds(box: WorkspaceBox) -> 'pf.WorkspaceBounds':
         """``box`` as the ``pf.WorkspaceBounds`` of the FR3 with the 2F-85, with the allowances of each side."""
-        import shared_kinematics as sk  # noqa: PLC0415
-
-        planes = sk.Box(
-            sides=[sk.Side(name=name.value, kind=side.kind, n=side.n, d=side.d) for name, side in box.sides.items()],
-            finger_bend_travel=box.finger_bend_travel,
-            margin=box.margin,
-        ).planes()
+        planes = shared_box(box).planes()
         sides = [
             pf.Side(
                 plane.name,
