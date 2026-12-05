@@ -115,9 +115,8 @@ class ButtonMap:
       is Give up.
     - The trigger: the grip.
 
-    It reads only ``buttons``: the left controller reads only X, because the headset page uses its Y and its stick. A
-    press is a step of the press count of the button, and a hold is a value at ``hold_threshold`` or above for
-    ``hold_sec``.
+    It reads only ``buttons``. A press is a step of the press count of the button, and a hold is a value at
+    ``hold_threshold`` or above for ``hold_sec``.
     """
 
     def __init__(
@@ -351,6 +350,7 @@ class TeleopService:
         self.silence_limit = silence_limit
         self._buttons = {
             RIGHT: ButtonMap(hold_sec, hold_threshold),
+            # The headset page uses Y and the stick of the left controller
             LEFT: ButtonMap(hold_sec, hold_threshold, (Button.X,)),
         }
         self._changed = threading.Condition()
