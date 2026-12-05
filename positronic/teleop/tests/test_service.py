@@ -755,6 +755,10 @@ def test_a_dropped_trial_with_no_frame_ends_at_once_and_the_view_waits_for_a_tri
     assert service.view_text().lines == ('Waiting for a trial',)
 
 
+def test_the_view_names_the_left_stick_that_places_the_panel_in_front_of_the_head(service):
+    assert any('Left stick: recenter' in line for line in service.view_text().footer)
+
+
 def test_control_follows_the_hand_until_the_clutch_turns_off(service, socket_path, runtime):
     with _Headset(service) as headset:
         run = _readied_run(service, headset, runtime, socket_path)
@@ -2504,6 +2508,197 @@ def test_the_headset_page_takes_the_stream_off_its_video_before_it_closes_the_co
     # The ended track of a closed connection gives the video one black frame, and the plane shows it until the next
     # connection sends a frame. With no stream, the plane keeps the last frame.
     assert _video_streams_at_each_close() == [None, None]
+
+
+def _panel_after_each(steps: list[dict]) -> list[dict]:
+    """The place and the size of the video panel of the headset page after each of ``steps``. A step is ``{'head':
+    <viewer pose>}`` for a frame, ``{'recenter': True}`` for a recenter, or ``{'video': [width, height]}`` for a video
+    of a new size. A step can also carry ``{'origin': <name>}``, the reference space of its frame, before the head, and
+    ``{'reset': <name>}``, a reset of that space before the frame.
+
+    A step ``{'xr_frame': {'session': <name>, 'three': <name>, 'presenting': <bool>, 'head': <viewer pose>}}`` is a
+    frame of the headset page: the frame of the session whose space is ``session``, with a fake three.js that holds the
+    space ``three``. The frame gives the head only in the space of its own session."""
+    script = """
+    const { WebXRVideoPlayer } = await import(process.argv[1]);
+    // The player logs its steps; the output is only the panels
+    const print = console.log;
+    console.log = () => {};
+    const vector = (x, y, z) => ({ x, y, z, set(x, y, z) { Object.assign(this, { x, y, z }); } });
+    const turn = () => ({ x: 0, y: 0, z: 0, w: 1, set(x, y, z, w) { Object.assign(this, { x, y, z, w }); } });
+    class Object3D {
+      position = vector(0, 0, 0); quaternion = turn(); scale = vector(1, 1, 1); visible = true; children = [];
+      constructor(geometry) { this.geometry = geometry; }
+      add(child) { child.parent = this; this.children.push(child); }
+      remove(child) { this.children = this.children.filter(other => other !== child); }
+    }
+    class Mesh extends Object3D {}
+    class PlaneGeometry { constructor(width, height) { Object.assign(this, { width, height }); } dispose() {} }
+    class Part { constructor(parameters) { Object.assign(this, parameters); } dispose() {} }
+    globalThis.THREE = { VideoTexture: Part, ShaderMaterial: Part, PlaneGeometry, Mesh, Group: Object3D };
+    const listeners = {};
+    const video = { videoWidth: 0, videoHeight: 0, addEventListener(type, listener) { listeners[type] = listener; } };
+    globalThis.document = { createElement: () => video };
+    globalThis.RTCRtpReceiver = {};
+    const scene = new Object3D();
+    const player = new WebXRVideoPlayer();
+    await player.init(scene, { isOpen: false, send() {} });
+
+    // The pose and the size in the scene of the one mesh that the scene holds
+    const multiply = (a, b) => ({
+      w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+      x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+      y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+      z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    });
+    const rotate = (q, v) => {
+      const { x, y, z } = multiply(multiply(q, { w: 0, ...v }), { w: q.w, x: -q.x, y: -q.y, z: -q.z });
+      return { x, y, z };
+    };
+    const inScene = (node) => {
+      if (node.parent === scene) return { p: node.position, q: node.quaternion, s: node.scale };
+      const up = inScene(node.parent);
+      const local = { x: up.s.x * node.position.x, y: up.s.y * node.position.y, z: up.s.z * node.position.z };
+      const moved = rotate(up.q, local);
+      return {
+        p: { x: up.p.x + moved.x, y: up.p.y + moved.y, z: up.p.z + moved.z },
+        q: multiply(up.q, node.quaternion),
+        s: { x: up.s.x * node.scale.x, y: up.s.y * node.scale.y, z: up.s.z * node.scale.z },
+      };
+    };
+    const meshes = (node) => [...(node instanceof Mesh ? [node] : []), ...node.children.flatMap(meshes)];
+
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const spaces = {};
+    const space = name => (spaces[name] ??= {
+      listeners: {}, addEventListener(type, listener) { this.listeners[type] = listener; },
+    });
+    const panels = JSON.parse(input).map(step => {
+      if (step.reset) space(step.reset).listeners.reset();
+      if (step.origin) player.followOrigin(space(step.origin));
+      if (step.head) player.update(step.head);
+      if (step.xr_frame) {
+        const { session, three, presenting, head } = step.xr_frame;
+        const xr = { isPresenting: presenting, getReferenceSpace: () => space(three) };
+        const frame = {
+          getViewerPose(refSpace) {
+            if (refSpace !== space(session)) throw new Error('The space is not of the session of the frame');
+            return { transform: head };
+          },
+        };
+        player.placeInFrame(xr, frame);
+      }
+      if (step.recenter) player.recenter();
+      if (step.video) {
+        [video.videoWidth, video.videoHeight] = step.video;
+        listeners.resize();
+      }
+      const [mesh] = meshes(scene);
+      const { p, q, s } = inScene(mesh);
+      return {
+        position: [p.x, p.y, p.z],
+        orientation: [q.x, q.y, q.z, q.w],
+        width: mesh.geometry.width * s.x,
+        height: mesh.geometry.height * s.y,
+      };
+    });
+    player.dispose();
+    print(JSON.stringify(panels));
+    """
+    return _run_page_module('video-player.js', script, steps)
+
+
+def _head(position: tuple[float, float, float], yaw: float = 0.0, pitch: float = 0.0, roll: float = 0.0) -> dict:
+    """A viewer pose at ``position``, turned by ``yaw`` degrees to the left, then by ``pitch`` degrees up, then by
+    ``roll`` degrees to the left about the line of view. With no turn it looks along minus z."""
+    turn = geom.Rotation.from_rotvec(np.array([0, np.radians(yaw), 0]))
+    rotation = turn * geom.Rotation.from_rotvec(np.array([np.radians(pitch), 0, 0]))
+    rotation = rotation * geom.Rotation.from_rotvec(np.array([0, 0, np.radians(roll)]))
+    x, y, z, w = rotation.as_quat_xyzw
+    return {'position': dict(zip('xyz', position, strict=True)), 'orientation': {'x': x, 'y': y, 'z': z, 'w': w}}
+
+
+def _in_front(position: tuple[float, float, float], yaw: float, pitch: float = 0.0) -> dict:
+    """The place of a panel 2 m along the view of a head at ``position`` that looks ``yaw`` degrees to the left and
+    ``pitch`` degrees up. The panel faces the head, with its top edge level."""
+    yaw, pitch = np.radians(yaw), np.radians(pitch)
+    x, y, z = position
+    cy, sy, cp, sp = np.cos(yaw / 2), np.sin(yaw / 2), np.cos(pitch / 2), np.sin(pitch / 2)
+    return {
+        'position': pytest.approx(
+            [x - 2 * np.cos(pitch) * np.sin(yaw), y + 2 * np.sin(pitch), z - 2 * np.cos(pitch) * np.cos(yaw)], abs=1e-9
+        ),
+        'orientation': pytest.approx([cy * sp, sy * cp, -sy * sp, cy * cp], abs=1e-9),
+    }
+
+
+def _place(panel: dict) -> dict:
+    return {'position': panel['position'], 'orientation': panel['orientation']}
+
+
+@needs_node
+def test_the_headset_panel_moves_in_front_of_the_head_at_a_new_reference_space_and_at_a_reset_of_the_space():
+    first, second, third = (0, 1.6, 0), (0.5, 1.5, 0.3), (-0.4, 1.7, 1.0)
+    steps = [
+        {'origin': 'a', 'head': _head(first)},
+        {'origin': 'a', 'head': _head(second, yaw=60)},
+        {'reset': 'a', 'origin': 'a', 'head': _head(second, yaw=60)},
+        {'origin': 'b', 'head': _head(third, yaw=-45)},
+    ]
+    places = [_place(panel) for panel in _panel_after_each(steps)]
+    assert places == [_in_front(first, 0), _in_front(first, 0), _in_front(second, 60), _in_front(third, -45)]
+
+
+@needs_node
+def test_the_headset_panel_waits_for_three_js_to_present_a_new_session_before_it_moves():
+    first, second = (0, 1.6, 0), (0.5, 1.5, 0.3)
+    steps = [
+        {'xr_frame': {'session': 'a', 'three': 'a', 'presenting': True, 'head': _head(first)}},
+        # three.js keeps the space of the earlier session until the space of the new session arrives
+        {'xr_frame': {'session': 'b', 'three': 'a', 'presenting': False, 'head': _head(second, yaw=60)}},
+        {'xr_frame': {'session': 'b', 'three': 'b', 'presenting': True, 'head': _head(second, yaw=60)}},
+    ]
+    places = [_place(panel) for panel in _panel_after_each(steps)]
+    assert places == [_in_front(first, 0), _in_front(first, 0), _in_front(second, 60)]
+
+
+@needs_node
+def test_the_headset_panel_centre_is_2_m_along_the_view_of_a_head_that_looks_down():
+    [panel] = _panel_after_each([{'head': _head((0, 1.6, 0), pitch=-30)}])
+    assert panel['position'] == pytest.approx([0, 0.6, -np.sqrt(3)], abs=1e-9)
+    assert panel['orientation'] == pytest.approx([np.sin(np.radians(-15)), 0, 0, np.cos(np.radians(-15))], abs=1e-9)
+
+
+@needs_node
+def test_the_headset_panel_keeps_its_place_in_the_room_while_the_head_moves():
+    steps = [{'head': _head((0, 1.6, 0), pitch=-30)}, {'head': _head((0.3, 1.5, 0.2), yaw=70, pitch=20)}]
+    assert [_place(panel) for panel in _panel_after_each(steps)] == [_in_front((0, 1.6, 0), 0, -30)] * 2
+
+
+@needs_node
+@pytest.mark.parametrize(('yaw', 'pitch'), [(90, -30), (-135, 0), (-45, 40), (30, -90), (30, 90)])
+def test_a_recenter_puts_the_headset_panel_on_the_view_of_the_head(yaw, pitch):
+    head = (1.0, 1.2, 0.5)
+    steps = [{'head': _head((0, 1.6, 0))}, {'recenter': True}, {'head': _head(head, yaw=yaw, pitch=pitch)}]
+    assert _place(_panel_after_each(steps)[-1]) == _in_front(head, yaw, pitch)
+
+
+@needs_node
+def test_the_headset_panel_keeps_its_top_edge_level_for_a_head_that_leans_to_a_side():
+    head = (0.2, 1.5, -0.1)
+    [panel] = _panel_after_each([{'head': _head(head, yaw=20, pitch=-30, roll=25)}])
+    assert _place(panel) == _in_front(head, 20, -30)
+
+
+@needs_node
+@pytest.mark.parametrize('video', [[640, 480], [960, 480]])
+def test_the_headset_panel_is_50_degrees_wide_with_the_aspect_of_the_video(video):
+    head = (0, 1.6, 0)
+    [_, panel] = _panel_after_each([{'head': _head(head)}, {'video': video}])
+    distance = np.linalg.norm(np.subtract(panel['position'], head))
+    assert np.degrees(2 * np.arctan(panel['width'] / 2 / distance)) == pytest.approx(50)
+    assert panel['width'] / panel['height'] == pytest.approx(video[0] / video[1])
 
 
 def test_the_teleop_command_refuses_a_stale_limit_of_the_headset_above_its_silence_limit():
