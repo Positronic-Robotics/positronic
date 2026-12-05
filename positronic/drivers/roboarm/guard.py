@@ -106,12 +106,12 @@ class GuardTally:
         self._deepest = dict.fromkeys(BoxSide, 0.0)
         self._committed_target: np.ndarray | None = None
 
-    def commit(self, target: np.ndarray, clip: 'sk.ClipResult') -> np.ndarray:
-        """Keep ``clip.q`` as the committed target of the move to ``target``, and return it. Where it cuts ``target``,
-        count each side and the self pairs that stopped the move."""
+    def commit(self, target: np.ndarray, clip: 'sk.ClipResult', *, count: bool = True) -> np.ndarray:
+        """Keep ``clip.q`` as the committed target of the move to ``target``, and return it. With ``count``, where it
+        cuts ``target``, count each side and the self pairs that stopped the move."""
         committed = np.asarray(clip.q, dtype=np.float64)
         self._committed_target = committed
-        if not np.array_equal(committed, target):
+        if count and not np.array_equal(committed, target):
             for side in clip.bound_sides:
                 self._bindings[BoxSide(side)] += 1
             self._self_bindings += int(clip.self_bound)

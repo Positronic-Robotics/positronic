@@ -548,15 +548,16 @@ class _Arm(DriverRun[command.CommandType]):
             raise ValueError(f'joint target {target} is not a finite position of the {len(YAM_JOINT_NAMES)} joints')
         return target
 
-    def _guarded(self, q: np.ndarray, target: np.ndarray, *, commit: bool = True) -> np.ndarray:
+    def _guarded(self, q: np.ndarray, target: np.ndarray, *, count: bool = True) -> np.ndarray:
         """``target`` inside the joint range, cut where the guard stops the straight move to it from the joints sent
-        last, or from ``q`` before the first command. With ``commit``, the report of the guard counts the cut."""
+        last, or from ``q`` before the first command. The report of the guard keeps it, and with ``count`` counts the
+        cut."""
         target = np.clip(target, *self._joint_range)
         if self._guard is None:
             return target
         start = q if self._setpoint is None else self._setpoint.q
         others = [] if self._arm_to_arm is None else self._arm_to_arm.take_other_claim()
-        return (self._guard.commit if commit else self._guard.clip)(start, target, others)
+        return self._guard.commit(start, target, others, count=count)
 
     def streamed_target(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
         """The joint target of a streamed command, guarded; reject one that is not a finite joint position."""
@@ -809,7 +810,7 @@ class _Arm(DriverRun[command.CommandType]):
             if self._setpoint is not None:
                 self.command_target(self._setpoint.q, self.read_grip(obs), goal=target)
             yield self.limiter.wait()
-            target = self._guarded(q, asked, commit=False)
+            target = self._guarded(q, asked, count=False)  # the first target of the move counted the cut
         return target
 
     def sync_move(

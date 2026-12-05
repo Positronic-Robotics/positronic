@@ -26,7 +26,7 @@ import pimm
 from pimm.tests.testing import MockClock, wire_call
 from positronic import geom
 from positronic.drivers.faults import DeviceFault
-from positronic.drivers.roboarm import GuardReport, RobotStatus, State, command
+from positronic.drivers.roboarm import BoxSide, GuardReport, RobotStatus, State, command
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Nearest, Source, Verdict, judge
 from positronic.drivers.roboarm.yam import driver as yam
@@ -53,8 +53,8 @@ RIGHT_MOUNT = geom.Transform3D(np.array([0.30, -0.305, 0.3125]))
 LEFT_MOUNT = geom.Transform3D(np.array([0.30, 0.305, 0.3125]))
 DESK_Z = 0.30  # the desk top of the bimanual YAM station
 # The sides of the work space of the right arm: the mid plane between the two arms, at its left, and the desk top
-MID_PLANE = HalfSpace('left', (0.0, -1.0, 0.0), 0.0)
-DESK_TOP = HalfSpace('desk', (0.0, 0.0, 1.0), -DESK_Z)
+MID_PLANE = HalfSpace(BoxSide.LEFT.value, (0.0, -1.0, 0.0), 0.0)
+DESK_TOP = HalfSpace(BoxSide.DESK.value, (0.0, 0.0, 1.0), -DESK_Z)
 RIGHT_ARM_SIDES = (MID_PLANE, DESK_TOP)
 SAG_JOINT = 1  # joint 2 carries the arm against gravity
 

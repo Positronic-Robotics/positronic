@@ -105,10 +105,15 @@ class YamGuard:
         """
         return np.asarray(self._guard.clip(q_from, q_to, self._bodies(others)).q, dtype=np.float64)
 
-    def commit(self, q_from: np.ndarray, q_to: np.ndarray, others: Sequence[np.ndarray] = ()) -> np.ndarray:
-        """``clip`` for the target of a move that the arm takes: the report counts the cut and keeps the target."""
+    def commit(
+        self, q_from: np.ndarray, q_to: np.ndarray, others: Sequence[np.ndarray] = (), *, count: bool = True
+    ) -> np.ndarray:
+        """``clip`` for the target of a move that the arm takes: the report keeps the target, and with ``count``
+        counts the cut."""
         clip = self._guard.clip(q_from, q_to, self._bodies(others))
-        return np.asarray(clip.q, dtype=np.float64) if self._tally is None else self._tally.commit(q_to, clip)
+        if self._tally is None:
+            return np.asarray(clip.q, dtype=np.float64)
+        return self._tally.commit(q_to, clip, count=count)
 
     def step(self, sent: np.ndarray, read: np.ndarray, target: np.ndarray, dt: float) -> np.ndarray:
         """The joints to send in a tick of ``dt`` toward ``target``, from the joints ``sent`` last.
