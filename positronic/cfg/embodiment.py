@@ -270,6 +270,24 @@ yam_bimanual_yambox = yam_bimanual.override(
     },
 )
 
+# The yambox station with a RealSense D405 in place of each ZED camera.
+yam_bimanual_yambox_d405 = yam_bimanual_yambox.override(
+    cameras={
+        keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.yam_d405_top,
+        keys.WRIST_LEFT_IMAGE: positronic.cfg.hardware.camera.yam_d405_wrist_left,
+        keys.WRIST_RIGHT_IMAGE: positronic.cfg.hardware.camera.yam_d405_wrist_right,
+    }
+)
+
+# The yambox station with a RealSense D405 on each wrist, and its ZED X on top.
+yam_bimanual_yambox_d405_wrists = yam_bimanual_yambox.override(
+    cameras={
+        **yam_bimanual_yambox.kwargs['cameras'],
+        keys.WRIST_LEFT_IMAGE: positronic.cfg.hardware.camera.yam_d405_wrist_left,
+        keys.WRIST_RIGHT_IMAGE: positronic.cfg.hardware.camera.yam_d405_wrist_right,
+    }
+)
+
 
 def mujoco_franka(sim, camera_dict):
     """Mujoco single-arm Franka + gripper over a given sim.

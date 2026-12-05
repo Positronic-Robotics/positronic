@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 
 import configuronic as cfn
 import numpy as np
+import pytest
 
 from positronic import geom, keys
 from positronic.cfg import embodiment
@@ -90,6 +91,34 @@ def test_loading_the_configs_imports_no_yam_code():
     )
     loaded = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, check=True).stdout
     assert loaded.strip() == '[]'
+
+
+@pytest.mark.parametrize(
+    'rig, d405_cameras',
+    [
+        (embodiment.yam_bimanual_yambox_d405, {keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE}),
+        (embodiment.yam_bimanual_yambox_d405_wrists, {keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE}),
+    ],
+    ids=['all', 'wrists'],
+)
+def test_a_yambox_with_d405_cameras_records_and_readies_each_camera_of_the_yambox(monkeypatch, rig, d405_cameras):
+    for serial_env in (
+        camera.YAM_TOP_D405_SERIAL_ENV,
+        camera.YAM_WRIST_LEFT_D405_SERIAL_ENV,
+        camera.YAM_WRIST_RIGHT_D405_SERIAL_ENV,
+    ):
+        monkeypatch.setenv(serial_env, '1')
+    monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
+    names = set(embodiment.yam_bimanual_yambox.kwargs['cameras'])
+
+    assert {name for name, cfg in rig.kwargs['cameras'].items() if cfg.target is camera.d405_from_env.target} == (
+        d405_cameras
+    )
+    built = rig.instantiate()
+    assert {name: obs.serializer for name, obs in built.observations.items() if name in names} == dict.fromkeys(
+        names, Serializers.camera_images
+    )
+    assert names <= set(built.ready_handlers)
 
 
 def test_serializers_command_serializes_each_command_channel_as_its_embodiment_does(monkeypatch):
