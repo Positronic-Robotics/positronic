@@ -49,7 +49,7 @@ uv run positronic eval run --eval=.sim.libero.object \
   --eval.trial_count=10 --inference_charge=none --output_dir=~/evals/libero_no_charge
 ```
 
-A real robot does not stop: on the rig the model's latency always counts.
+A real robot does not stop: on the rig the model's latency always counts. A sim run that you file on our platform also charges the inference time.
 
 `--eval` also takes the name of a public platform eval. The run then uses the config, the arguments and the trials that the platform runs under that name. It runs on the positronic you installed, and it warns when that positronic is not the commit that the platform runs ([Public evals](../client/README.md#public-evals)):
 
