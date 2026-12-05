@@ -70,7 +70,6 @@ jobs:
               - positronic/drivers/roboarm/tests/yam_pair_harness.py
               - positronic/drivers/roboarm/tests/test_arm_to_arm.py
               - positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py
-              - positronic/drivers/roboarm/tests/menagerie_i2rt_yam/**
               - positronic/assets/i2rt_yam/**
 
   core:
@@ -97,6 +96,20 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --locked
+
+      # The Menagerie models that the tests build. Only a cache miss downloads, from the Menagerie releases on GitHub.
+      # The paths are the default cache directories of `mujoco_menagerie` on Linux and on macOS.
+      - name: Restore the Menagerie models
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/mujoco_menagerie
+            ~/Library/Caches/mujoco_menagerie
+          key: menagerie-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+          restore-keys: menagerie-${{ runner.os }}-
+
+      - name: Download the Menagerie models
+        run: uv run --locked python -m mujoco_menagerie prefetch i2rt_yam franka_fr3 robotiq_2f85
 
       - name: Run tests
         env:
@@ -127,6 +140,9 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --locked
+
+      - name: Download the Menagerie YAM model
+        run: uv run --locked python -m mujoco_menagerie prefetch i2rt_yam
 
       - name: Run the YAM harness
         env:
