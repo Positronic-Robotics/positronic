@@ -8,7 +8,11 @@ import numpy as np
 import pytest
 
 import pimm
+from positronic import keys
+from positronic.cfg import embodiment as embodiment_cfg
+from positronic.cfg.hardware import roboarm as roboarm_cfg
 from positronic.drivers.roboarm import BoxSide, RobotStatus, command
+from positronic.drivers.roboarm.guard import Side
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam, Source
 from positronic.drivers.roboarm.tests.test_yam_harness import CASES
@@ -190,3 +194,32 @@ def test_a_box_with_a_side_that_is_no_box_side_raises_when_the_driver_is_built()
     shelf = yam.yam_box([sk.Side(name='shelf', kind='surface', n=(0.0, 0.0, 1.0), d=0.0)])
     with pytest.raises(ValueError, match='shelf'):
         yam.Robot('can0', box=shelf, connect=_fake_chain)
+
+
+# The sides of ``BOX`` as a config names them
+CONFIG_SIDES = {
+    harness.MID_PLANE.name: Side('virtual', harness.MID_PLANE.normal, harness.MID_PLANE.offset),
+    harness.DESK_TOP.name: Side('surface', harness.DESK_TOP.normal, harness.DESK_TOP.offset),
+}
+
+
+def test_the_yam_configs_give_each_arm_the_box_that_they_name():
+    box = roboarm_cfg.yam_box.override(sides=CONFIG_SIDES)
+    single = roboarm_cfg.yam.override(base_pose=harness.RIGHT_MOUNT, box=box).instantiate()
+    bimanual = embodiment_cfg.yam_bimanual.override(cameras={}, **{f'box.{keys.RIGHT_ARM}': box}).instantiate()
+    arms = [system for system in bimanual.control_systems if isinstance(system, yam.Robot)]
+    assert single._guard_box == BOX
+    assert [arm._guard_box for arm in arms] == [None, BOX]
+    assert box.override(rigid_margin_m=0.02).instantiate().margin == 0.02
+
+
+def test_the_yam_configs_give_no_arm_a_box_by_default():
+    arms = [roboarm_cfg.yam.instantiate()]
+    for rig in (embodiment_cfg.yam_bimanual, embodiment_cfg.yam_bimanual_yambox):
+        arms += [s for s in rig.override(cameras={}).instantiate().control_systems if isinstance(s, yam.Robot)]
+    assert [arm._guard_box for arm in arms] == [None] * 5
+
+
+def test_a_yam_box_config_with_a_side_that_is_no_box_side_raises():
+    with pytest.raises(ValueError, match='shelf'):
+        roboarm_cfg.yam_box.override(sides={'shelf': CONFIG_SIDES[harness.DESK_TOP.name]}).instantiate()
