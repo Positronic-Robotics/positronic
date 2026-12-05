@@ -3,10 +3,11 @@
 A selector picks one of its named sources at each step, or a mix of two. It records the name, or ``MIX``, as
 ``CONTROL_SOURCE``, the outputs of each source under its name, and the commands of a source that did not drive under
 ``SHADOW``. Each source observes the state of the help request of a driver. ``step_sources`` reads the source of
-each step of a record by its ``harness.step``::
+each step of a record by its ``harness.step``, and ``step_events`` reads the events of each step::
 
     sources = step_sources(episode)
-    sources[k]  # 'base' or 'manager'
+    sources[k]  # 'base', 'manager' or 'none'
+    step_events(episode)[k]  # (Event(kind='hold', source='manager', cause='...'),) or ()
 """
 
 import json
@@ -104,3 +105,13 @@ def step_sources(episode: Episode) -> tuple[str, ...]:
             f'In the record {episode.meta.get(META_UID)}, {name} has not one sample at {HARNESS_STEP}={wrong[0]}'
         )
     return tuple(signal.values())
+
+
+def step_events(episode: Episode) -> tuple[tuple[Event, ...], ...]:
+    """The events of each step of ``episode``, by its ``harness.step``. A record with no source has no steps."""
+    events: list[tuple[Event, ...]] = [()] * len(step_sources(episode))
+    if (name := f'{OUTPUT_PREFIX}{CONTROL_EVENT}') in episode:
+        recorded = episode[name]
+        for step, text in zip(recorded.timestamps(HARNESS_STEP), recorded.values(), strict=True):
+            events[step] = _EVENTS.validate_json(text)
+    return tuple(events)

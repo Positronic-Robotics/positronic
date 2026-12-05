@@ -13,7 +13,7 @@ from positronic.eval import InferenceCharge
 from positronic.policy import control
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyEnd, Step
-from positronic.policy.control import step_sources
+from positronic.policy.control import Event, encode_events, step_events, step_sources
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
 from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
@@ -649,3 +649,25 @@ def test_step_sources_of_a_record_with_no_source_has_no_steps(tmp_path):
         episode.append('motor', 1, Time(**{HARNESS_WORLD: 1, HARNESS_STEP: 0}))
 
     assert step_sources(LocalDataset(tmp_path)[-1]) == ()
+
+
+def test_step_events_gives_the_events_of_each_step_and_none_for_a_step_with_no_event(tmp_path):
+    hold = Event(kind='hold', source='manager', cause='it has no command yet')
+    with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
+        for step in range(3):
+            at = Time(**{HARNESS_WORLD: step, HARNESS_STEP: step})
+            episode.append(f'{policy_keys.OUTPUT_PREFIX}{SOURCE}', control.NO_SOURCE if step == 1 else 'base', at)
+            if step == 1:
+                episode.append(f'{policy_keys.OUTPUT_PREFIX}{control.CONTROL_EVENT}', encode_events([hold]), at)
+
+    assert step_events(LocalDataset(tmp_path)[-1]) == ((), (hold,), ())
+
+
+def test_step_events_of_a_record_with_no_event_signal_has_no_event_at_each_step(tmp_path):
+    with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
+        for step in range(2):
+            episode.append(
+                f'{policy_keys.OUTPUT_PREFIX}{SOURCE}', 'base', Time(**{HARNESS_WORLD: step, HARNESS_STEP: step})
+            )
+
+    assert step_events(LocalDataset(tmp_path)[-1]) == ((), ())
