@@ -1,5 +1,6 @@
 """Find the start of a contact of an arm from the force on its gripper, so that its controller can buzz."""
 
+from collections import deque
 from enum import Enum
 
 import numpy as np
@@ -17,29 +18,44 @@ class ContactChange(Enum):
 class ContactSense:
     """Tell when a contact of an arm under control starts.
 
-    A contact starts when the force on the gripper moves more than ``force`` newtons away from the force at the time
-    control came on. So a constant offset of the force estimate does not count. The contact ends when that change falls
-    below half of ``force``, so a force near ``force`` starts one contact, not many.
+    A contact starts when the force on the gripper changes by more than ``force`` newtons within ``window_sec``
+    seconds. So a slow drift of the force estimate does not count. The contact ends when that change falls below half
+    of ``force``. A change that brings the force nearer to the force before the last contact is a release, not a start.
     """
 
-    def __init__(self, force: float):
+    def __init__(self, force: float, window_sec: float):
         check_finite_positive(force, 'force')
+        check_finite_positive(window_sec, 'window_sec')
         self.force = force
-        # The force on the gripper at the first frame of control, or None while control is off
-        self._start_force: np.ndarray | None = None
+        self.window_sec = window_sec
+        # The instant and the force of each frame of control since the newest frame at least `window_sec` old
+        self._samples: deque[tuple[float, np.ndarray]] = deque()
+        # The force before the last contact, or at the first frame of control before the first contact
+        self._base: np.ndarray | None = None
         self._touching = False
-        # The change of the force from the start of control in the last frame, in newtons
+        # The change of the force within the window in the last frame, in newtons
         self.change = 0.0
 
-    def update(self, wrench: np.ndarray | None) -> ContactChange:
-        """Take the wrench of the arm in one frame, the force first: None while control is off."""
+    def update(self, now: float, wrench: np.ndarray | None) -> ContactChange:
+        """Take the wrench of the arm in the frame at the instant ``now`` in seconds, the force first: None while
+        control is off."""
         if wrench is None:
-            self._start_force, self._touching, self.change = None, False, 0.0
+            self._samples.clear()
+            self._base, self._touching, self.change = None, False, 0.0
             return ContactChange.NONE
         force = np.asarray(wrench, dtype=np.float64)[:3]
-        if self._start_force is None:
-            self._start_force = force
-        self.change = float(np.linalg.norm(force - self._start_force))
-        started = not self._touching and self.change > self.force
-        self._touching = self.change > self.force / 2 if self._touching else started
-        return ContactChange.STARTED if started else ContactChange.NONE
+        if self._base is None:
+            self._base = force
+        self._samples.append((now, force))
+        while len(self._samples) > 1 and self._samples[1][0] <= now - self.window_sec:
+            self._samples.popleft()
+        before = self._samples[0][1]
+        self.change = float(np.linalg.norm(force - before))
+        if self._touching:
+            self._touching = self.change > self.force / 2
+            return ContactChange.NONE
+        release = np.linalg.norm(force - self._base) < np.linalg.norm(before - self._base)
+        if self.change <= self.force or release:
+            return ContactChange.NONE
+        self._base, self._touching = before, True
+        return ContactChange.STARTED

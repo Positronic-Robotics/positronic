@@ -300,7 +300,7 @@ class TeleopService:
     the heads-up of its run, up to ``heads_up_limit`` or until a trial waits for Ready.
 
     With a ``contact_force`` in newtons, each session asks for the wrench of each arm. `buzzes` then counts the contacts
-    of each arm under control (`ContactSense`), by the controller that drives the arm.
+    of each arm under control (`ContactSense` over ``contact_window_sec``), by the controller that drives the arm.
     """
 
     # How often a wait for Ready checks that the model server cancelled the preparation.
@@ -327,13 +327,20 @@ class TeleopService:
         controller_axes: geom.Rotation | None = CONTROLLER_AXES,
         heads_up_limit: float = 30 * 60.0,
         contact_force: float | None = None,
+        contact_window_sec: float = 0.3,
     ):
-        limits = (('ready_limit', ready_limit), ('silence_limit', silence_limit), ('heads_up_limit', heads_up_limit))
+        limits = (
+            ('ready_limit', ready_limit),
+            ('silence_limit', silence_limit),
+            ('heads_up_limit', heads_up_limit),
+            ('contact_window_sec', contact_window_sec),
+        )
         for name, value in limits:
             check_finite_positive(value, name)
         if contact_force is not None:
             check_finite_positive(contact_force, 'contact_force')
         self.contact_force = contact_force
+        self.contact_window_sec = contact_window_sec
         self._binds = served_address
         self._auth_token = auth_token
         # The cameras of the station: a session that names no cameras gets these
@@ -900,11 +907,14 @@ class TeleopService:
         """Count a buzz for each arm under control whose contact starts with the wrench in ``request``. Hold the
         lock."""
         for arm, tracker in self._trackers.items():
-            sense = self._contacts.setdefault(arm, ContactSense(force))
+            sense = self._contacts.setdefault(arm, ContactSense(force, self.contact_window_sec))
             wrench = np.asarray(request[keys.arm_channel(EE_WRENCH, arm)]) if tracker.on else None
-            if sense.update(wrench) is ContactChange.STARTED:
+            if sense.update(time.monotonic(), wrench) is ContactChange.STARTED:
                 self._buzzes[ARM_CONTROLLERS[arm]] += 1
-                self._log(f'{self._arm_name(arm)} contact: the force changed by {sense.change:.1f} N')
+                self._log(
+                    f'{self._arm_name(arm)} contact: the force changed by {sense.change:.1f} N '
+                    f'in {sense.window_sec:g} s'
+                )
 
     def buzzes(self) -> dict[str, int]:
         """The count of the contacts since the service started, by the controller that drives the arm."""
