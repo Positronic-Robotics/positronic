@@ -27,6 +27,8 @@ BELOW = np.array([0.0, 2.2, 1.178, 0.0, 0.0, 0.0])
 ABOVE = np.array([0.0, 1.3, 1.178, 0.0, 0.0, 0.0])
 # Joint 2 folds the forearm onto the upper arm, and joint 4 turns the gripper into the forearm
 FOLDED = np.array([0.0, 1.571, 2.356, 0.0, 1.57, 0.0])
+# Joint 1 at rest and the wrist turned: the guard cuts the straight travel to rest before the gripper meets the arm
+CUT_PARK = np.array([0.0, 0.0, 0.5, -0.75, 0.0, 2.5])
 
 
 def _driven(arm: FakeArm, guard: Guard | None, clock: MockClock | None = None, stop: StopFlag | None = None):
@@ -130,6 +132,46 @@ def test_with_a_desk_a_run_still_ends_with_the_arm_idle_at_rest():
     _homed(loop)
     stop.stopped = True
     _drain(loop)
+    rested = np.asarray(arm.get_robot_output().joint.arm.positions)
+    np.testing.assert_allclose(rested, np.zeros(ARM), atol=0.1)
+    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
+
+
+def test_a_run_whose_travel_to_rest_the_guard_cuts_goes_by_home_and_ends_idle_at_rest(world):
+    arm = FakeArm()
+    stop = StopFlag()
+    driver, loop = _driven(arm, Guard(DESK), stop=stop)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](driver)
+    wire_call(world, caller, driver.sync_move)
+    _homed(loop)
+    answer = caller(command.JointPosition(CUT_PARK))
+    for _ in range(1500):
+        if answer.done():
+            break
+        next(loop)
+    assert answer.result() is MoveStatus.ARRIVED
+    arm.goals.clear()
+
+    stop.stopped = True
+    _drain(loop)
+
+    rested = np.asarray(arm.get_robot_output().joint.arm.positions)
+    np.testing.assert_allclose(rested, np.zeros(ARM), atol=0.1)
+    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
+    np.testing.assert_allclose(arm.goals[0][:ARM], HOME, atol=1e-6)
+
+
+def test_a_run_that_opens_where_the_guard_cuts_the_travel_to_rest_goes_on_to_rest_past_the_guard():
+    arm = FakeArm(np.append(CUT_PARK, 0.0))
+    stop = StopFlag()
+    driver = trossen_driver.Robot('192.168.1.4', CUT_PARK.tolist(), guard=Guard(DESK), connect=lambda ip: arm)
+    loop = driver.run(stop, MockClock())
+    _homed(loop)
+    np.testing.assert_allclose(_held(arm), CUT_PARK, atol=1e-6)
+
+    stop.stopped = True
+    _drain(loop)
+
     rested = np.asarray(arm.get_robot_output().joint.arm.positions)
     np.testing.assert_allclose(rested, np.zeros(ARM), atol=0.1)
     assert arm.mode is trossen_driver.trossen_arm.Mode.idle

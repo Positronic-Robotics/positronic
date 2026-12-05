@@ -216,6 +216,7 @@ class _Arm(DriverRun[command.CommandType]):
         # goal without it -- which reads as a dead command channel and sends the run through recovery.
         self.controlled = False
         self.homing = False  # on the way to the pose a run opens at, where no command is read
+        self._opened_at: np.ndarray | None = None  # the pose the run opened at, once the travel there began
         self._output = driver.get_robot_output()
         self._kin = TrossenKinematics()
         self._target = np.asarray(self._output.joint.arm.positions, dtype=np.float64)
@@ -516,6 +517,14 @@ class _Arm(DriverRun[command.CommandType]):
         """``target``, cut where the guard stops the straight move to it from the setpoint."""
         return target if self._guard is None else self._guard.clip(self._target, target)
 
+    def _within_limits(self, joints: np.ndarray) -> np.ndarray:
+        return np.clip(np.asarray(joints, dtype=np.float64), self._q_lower, self._q_upper)
+
+    def _cut(self, joints: np.ndarray) -> bool:
+        """Whether the guard cuts the straight move to ``joints`` from the setpoint."""
+        wanted = self._within_limits(joints)
+        return not np.array_equal(self._guarded(wanted), wanted)
+
     def track(self, cmd: command.CommandType, receipt: CommandReceipt | None) -> None:
         """Hold the arm at the setpoint ``cmd`` asks for, with nobody waiting on the arrival.
 
@@ -578,6 +587,7 @@ class _Arm(DriverRun[command.CommandType]):
     def going_home(self, joints: np.ndarray) -> Iterator[pimm.Command]:
         """Take control and travel to ``joints``, and again if the link drops or a joint runs too fast on the way."""
         self.homing = True
+        self._opened_at = joints
         try:
             while not self.should_stop.value:
                 yield from self.taking_control()
@@ -591,23 +601,34 @@ class _Arm(DriverRun[command.CommandType]):
         """Travel to rest on the way out, and again after a link that drops or a joint that runs too fast.
 
         The controller holds the arm only at rest, and the run sets it idle next, so an arm left anywhere else
-        falls. A travel that times out because the arm is blocked is not tried again.
+        falls. A travel that times out because the arm is blocked is not tried again. Where the guard cuts the
+        travel to rest, the arm goes by the pose the run opened at, and then on to rest past the guard.
         """
         deadline = self.clock.now() + _PARK_RETRY_S
         while True:
-            yield from self.travel_to(_REST_JOINTS, 'rest', at_teardown=True)
+            if self._opened_at is not None and self._cut(_REST_JOINTS):
+                yield from self.travel_to(self._opened_at, 'the pose it opened at', at_teardown=True)
+            if not (self.link_down or self.overspeed):
+                yield from self.travel_to(_REST_JOINTS, 'rest', at_teardown=True, past_guard=True)
             if not (self.link_down or self.overspeed) or self.clock.now() >= deadline:
                 return
             yield from self.taking_control(until=deadline)
 
-    def travel_to(self, joints: np.ndarray, what: str, *, at_teardown: bool = False) -> Iterator[pimm.Command]:
+    def travel_to(
+        self, joints: np.ndarray, what: str, *, at_teardown: bool = False, past_guard: bool = False
+    ) -> Iterator[pimm.Command]:
         """Put the arm at ``joints`` and yield until it reads back there.
 
         Nobody waits on this, so a travel that does not arrive is logged and the run goes on. ``at_teardown``
         is for the travel the driver makes on its way out: the stop is set by then, and heeding it would
-        abandon the travel before it began.
+        abandon the travel before it began. With ``past_guard``, a travel that the guard cuts goes on to
+        ``joints``, and the cut is logged.
         """
-        target = self._guarded(np.clip(np.asarray(joints, dtype=np.float64), self._q_lower, self._q_upper))
+        wanted = self._within_limits(joints)
+        target = self._guarded(wanted)
+        if past_guard and not np.array_equal(target, wanted):
+            logger.error(f'The guard stops the arm at {self.ip} at {np.round(target, 3)}, short of {what}; it goes on')
+            target = wanted
         self._target = self._wanted = target
         self._anchor = self._travel_to = None
         self._goal_time = max(_MIN_MOVE_TIME_S, float(np.max(np.abs(target - self.q))) / _MOVE_SPEED)
@@ -835,10 +856,11 @@ class Robot(pimm.ControlSystem):
         """
         :param ip: Address of the arm controller.
         :param home_joints: The joints the arm travels to when a run opens, away from its rest pose.
-        :param guard: The workspace box and the self-collision clip of the arm. Each joint target, the travel home
-            and the travel to rest stop where the guard stops them, and a blocking move that the guard shortens
-            answers BOUNDED. A box that the arm at rest breaks raises ValueError: idle anywhere but at rest, the arm
-            falls. None guards nothing. A guard needs ``shared_kinematics``.
+        :param guard: The workspace box and the self-collision clip of the arm. Each joint target and the travel
+            home stop where the guard stops them, and a blocking move that the guard shortens answers BOUNDED. A box
+            that the arm at rest breaks raises ValueError: idle anywhere but at rest, the arm falls. So a travel to
+            rest that the guard cuts goes by the pose the run opened at, and then on to rest past the guard. None
+            guards nothing. A guard needs ``shared_kinematics``.
         :param connect: ``ip -> TrossenArmDriver`` factory; the fake-mode smoke injects ``_FakeTrossen``.
         """
         self._ip = ip
