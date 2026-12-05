@@ -30,6 +30,7 @@ guarded_paths = [
 # A file that matches one of these globs never needs an approval.
 exempt_paths = [
     "positronic/vendors/*",
+    "examples/*",
     "tests/*",
     "*/tests/*",
     "test_*.py",

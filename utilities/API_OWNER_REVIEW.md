@@ -21,8 +21,8 @@ merge base with `main` as git data, and parses the Python files with `ast`. It d
   files are in this list, so a change that weakens the check needs an approval too.
 - **A Python file does not parse.** The check cannot read it, so an API owner must.
 
-A path that matches `exempt_paths` never needs an approval: tests, `tests/` directories and
-`positronic/vendors/`.
+A path that matches `exempt_paths` never needs an approval: tests, `tests/` directories, `positronic/vendors/`
+and the root `examples/`.
 
 ## The verdict
 
