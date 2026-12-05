@@ -18,9 +18,10 @@ class ContactChange(Enum):
 class ContactSense:
     """Tell when a contact of an arm under control starts.
 
-    A contact starts when the force on the gripper changes by more than ``force`` newtons within ``window_sec``
-    seconds. So a slow drift of the force estimate does not count. The contact ends when that change falls below half
-    of ``force``. A change that brings the force nearer to the force before the last contact is a release, not a start.
+    A contact starts when the force on the gripper changes by more than ``force`` newtons from the oldest frame that is
+    not older than ``window_sec`` seconds. So a slow drift of the force estimate does not count. A stream slower than
+    one frame in each window does not buzz. The contact ends when that change falls below half of ``force``. A change
+    that brings the force nearer to the force before the last contact is a release, not a start.
     """
 
     def __init__(self, force: float, window_sec: float):
@@ -28,7 +29,7 @@ class ContactSense:
         check_finite_positive(window_sec, 'window_sec')
         self.force = force
         self.window_sec = window_sec
-        # The instant and the force of each frame of control since the newest frame at least `window_sec` old
+        # The instant and the force of each frame of control that is not older than `window_sec`
         self._samples: deque[tuple[float, np.ndarray]] = deque()
         # The force before the last contact, or at the first frame of control before the first contact
         self._base: np.ndarray | None = None
@@ -47,7 +48,7 @@ class ContactSense:
         if self._base is None:
             self._base = force
         self._samples.append((now, force))
-        while len(self._samples) > 1 and self._samples[1][0] <= now - self.window_sec:
+        while self._samples[0][0] < now - self.window_sec:
             self._samples.popleft()
         before = self._samples[0][1]
         self.change = float(np.linalg.norm(force - before))

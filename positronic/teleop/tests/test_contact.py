@@ -95,6 +95,23 @@ def test_the_window_counts_by_the_instant_of_the_frames_not_by_their_number():
     assert changes.count(ContactChange.STARTED) == 1
 
 
+def _starts_after_a_pause(pushes: Sequence[float]) -> list[int]:
+    """The frames of ``pushes`` in which a contact started. The frames come one each ``STEP_SEC`` after 0.5 s of frames
+    with no push and a pause of 2 s with control on."""
+    sense = _sense()
+    _start_frames(sense, _hold(0.0, 0.5))
+    changes = [sense.update(2.5 + index * STEP_SEC, _wrench(push)) for index, push in enumerate(pushes)]
+    return [index for index, change in enumerate(changes) if change is ContactChange.STARTED]
+
+
+def test_a_drift_during_a_pause_longer_than_the_window_starts_no_contact():
+    assert _starts_after_a_pause(_hold(20.0, 0.5)) == []
+
+
+def test_a_fast_step_after_a_pause_longer_than_the_window_starts_one_contact():
+    assert _starts_after_a_pause(_hold(20.0, 0.5) + [32.0] + _hold(32.0, 0.5)) == [50]
+
+
 def test_the_torque_of_the_wrench_does_not_count():
     sense = _sense()
     assert sense.update(0.0, OFFSET) is ContactChange.NONE
