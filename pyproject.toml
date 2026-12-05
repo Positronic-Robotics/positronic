@@ -143,7 +143,7 @@ trossen = [
     # Trossen WidowX AI arm, over Ethernet. The SDK version must match the arm firmware version.
     "trossen-arm>=1.11,<1.12",
     # The arm model that the Trossen guard needs. Its wheels are for Linux only.
-    "shared-kinematics>=0.1.1; sys_platform == 'linux'",
+    "shared-kinematics>=0.1.2; sys_platform == 'linux'",
 ]
 telemetry = [
     # Recording telemetry only: the OTel SDK + exporter that write the span sidecars, and the
@@ -187,7 +187,7 @@ dev = [
     "cryptography",  # the server's certificate tests read the certificate itself
     "positronic[telemetry]",  # the telemetry tests exercise the SDK and the samplers
     "positronic[scenes]",  # the type check reads the scene builder's imports
-    "shared-kinematics>=0.1.1; sys_platform == 'linux'",  # the Franka guard tests build the arm model
+    "shared-kinematics>=0.1.2; sys_platform == 'linux'",  # the guard tests build the arm models
 ]
 
 [tool.uv.workspace]
