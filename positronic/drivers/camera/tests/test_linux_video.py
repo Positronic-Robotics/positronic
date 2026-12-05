@@ -248,6 +248,16 @@ def test_a_ready_call_reopens_a_camera_whose_frames_stopped_with_no_error(monkey
     assert stale.closed_at is not None and len(_images(frames)) > sent
 
 
+def test_a_camera_that_opens_and_sends_no_frame_sends_a_camera_fault(monkeypatch):
+    clock, frames = MockClock(), RecordingEmitter()
+    loop = _camera(monkeypatch, FakeCamera(clock, frames_stop_at=0.0), frames).run(StopFlag(), clock)
+    _drive(loop, clock, until=2 * linux_video.LinuxVideo.FIRST_FRAME_SEC)
+
+    (error,) = _errors(frames)
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.CAMERA
+    assert 'opened and sent no frame' in str(error)
+
+
 def test_a_camera_that_opens_and_sends_no_frame_answers_ready_with_a_camera_fault(monkeypatch, world):
     clock, frames = MockClock(), RecordingEmitter()
     camera = _camera(monkeypatch, FakeCamera(clock, frames_stop_at=0.0), frames)

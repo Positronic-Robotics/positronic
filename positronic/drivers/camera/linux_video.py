@@ -123,7 +123,10 @@ class LinuxVideo(pimm.ControlSystem):
         return [image]
 
     def _read(self, clock: pimm.Clock) -> None:
-        """Send each image of the frame that the device holds, if any. Hold the error when the read fails."""
+        """Send each image of the frame that the device holds, if any.
+
+        Hold a camera fault when the read fails, or when no frame came in ``FIRST_FRAME_SEC`` after the open.
+        """
         assert self._capture is not None, 'a camera that holds no error is open'
         try:
             frame = self._capture.buffer.frame_reader.read(timeout=0)
@@ -131,6 +134,9 @@ class LinuxVideo(pimm.ControlSystem):
             self._hold(device_fault(e, FaultKind.CAMERA, f'Camera {self.device_path} is lost: {e}'))
             return
         if frame is None:
+            if self._frame_at is None and clock.now() - self._opened_at >= self.FIRST_FRAME_SEC:
+                message = f'Camera {self.device_path} opened and sent no frame in {self.FIRST_FRAME_SEC:g} s'
+                self._hold(DeviceFault(message, FaultKind.CAMERA))
             return
         for image in self._images(frame):
             self._frame_adapter = NumpySMAdapter.lazy_init(image, self._frame_adapter)
@@ -148,9 +154,6 @@ class LinuxVideo(pimm.ControlSystem):
     ) -> Generator[pimm.Sleep, None, DeviceFault | None]:
         """Wait for the first frame of the open camera. None once it arrives, else the error that the camera holds."""
         while self._error is None and self._frame_at is None and not should_stop.value:
-            if clock.now() - self._opened_at >= self.FIRST_FRAME_SEC:
-                message = f'Camera {self.device_path} opened and sent no frame in {self.FIRST_FRAME_SEC:g} s'
-                return self._hold(DeviceFault(message, FaultKind.CAMERA))
             self._read(clock)
             yield pimm.Sleep(self.POLL_SEC)
         return self._error
