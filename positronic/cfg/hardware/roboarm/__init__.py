@@ -126,11 +126,11 @@ def so101(motor_bus):
     return Robot(motor_bus=motor_bus)
 
 
-@cfn.config(ip='192.168.1.4', home_joints=TROSSEN_NOMINAL_JOINTS)
-def trossen(ip: str, home_joints: list[float]):
+@cfn.config(ip='192.168.1.4', home_joints=TROSSEN_NOMINAL_JOINTS, guard=None)
+def trossen(ip: str, home_joints: list[float], guard: Guard | None = None):
     from positronic.drivers.roboarm.trossen.driver import Robot
 
-    return Robot(ip, home_joints)
+    return Robot(ip, home_joints, guard=guard)
 
 
 @cfn.config()
