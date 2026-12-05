@@ -5839,7 +5839,7 @@ requires-dist = [
     { name = "ruckig" },
     { name = "scipy" },
     { name = "sentencepiece", marker = "extra == 'molmoact2'" },
-    { name = "shared-kinematics", marker = "sys_platform == 'linux' and extra == 'franka'", specifier = ">=0.1.1" },
+    { name = "shared-kinematics", marker = "sys_platform == 'linux' and extra == 'franka'", specifier = ">=0.1.2" },
     { name = "shared-kinematics", marker = "sys_platform == 'linux' and extra == 'trossen'", specifier = ">=0.1.2" },
     { name = "shared-kinematics", marker = "sys_platform == 'linux' and extra == 'yam'", specifier = ">=0.1.1" },
     { name = "starlette", specifier = ">=1.0.0" },

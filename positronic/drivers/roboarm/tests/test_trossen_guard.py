@@ -10,10 +10,11 @@ import pimm
 from pimm.tests.testing import MockClock, wire_call
 from positronic import geom
 from positronic.drivers.roboarm import BoxSide, command
-from positronic.drivers.roboarm.guard import Guard, Side, WorkspaceBox
+from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.test_trossen import ARM, HOME, FakeArm, _drain, _held, _homed, _settle
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
+from positronic.drivers.roboarm.trossen.guard import TrossenGuard
 from positronic.drivers.roboarm.trossen.kinematics import TrossenKinematics
 from positronic.drivers.utils import MoveStatus
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
@@ -180,3 +181,11 @@ def test_a_run_that_opens_where_the_guard_cuts_the_travel_to_rest_goes_on_to_res
 def test_a_driver_with_a_guard_pickles_for_a_background_run():
     driver = trossen_driver.Robot('192.168.1.4', HOME.tolist(), guard=Guard(DESK))
     assert isinstance(pickle.loads(pickle.dumps(driver)), trossen_driver.Robot)
+
+
+def test_the_guard_checks_an_attachment_against_the_box():
+    # A peg fixed to the arm base reaches 5 cm below the desk top, while the arm itself stays above it
+    peg = Attachment('peg', 'rigid', 'base_link', a=(0.15, 0.0, 0.02), b=(0.15, 0.0, -0.05), radius=0.01)
+
+    assert TrossenGuard(Guard(DESK)).sides_past(ABOVE) == []
+    assert TrossenGuard(Guard(DESK, attachments=(peg,))).sides_past(ABOVE) == [BoxSide.DESK.value]

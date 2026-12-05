@@ -29,7 +29,7 @@ from positronic.drivers.utils import (
 )
 
 from . import BoxSide, GuardReport, RobotStatus, State, command
-from .guard import Guard, WorkspaceBox, shared_box
+from .guard import Guard, WorkspaceBox, shared_attachments, shared_box
 from .ik import frame_transform
 from .models import FLANGE_LINK, GRIPPER_SITE, attach_robotiq_2f85, bundled_franka_model
 
@@ -1185,6 +1185,7 @@ class Robot(pimm.ControlSystem):
             bundled_franka_model()[roboarm_keys.URDF],
             sk.arm_table('fr3'),
             sk.gripper_table('robotiq_2f85'),
+            shared_attachments(guard),
             gripper_self_pairs=True,
         )
         return {
