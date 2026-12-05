@@ -1,10 +1,12 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
+
+import numpy as np
 
 from positronic import geom
 
-from . import BoxSide
+from . import BoxSide, GuardReport
 
 if TYPE_CHECKING:
     import shared_kinematics as sk
@@ -92,3 +94,102 @@ def shared_attachments(guard: Guard) -> list['sk.Attachment']:
     import shared_kinematics as sk  # noqa: PLC0415
 
     return [sk.Attachment.model_validate(a, from_attributes=True) for a in guard.attachments]
+
+
+class GuardTally:
+    """The ``GuardReport`` that the guard of an arm keeps while the arm holds a workspace box, from the time that the
+    box was set. A side that is not a ``BoxSide`` raises ValueError."""
+
+    def __init__(self) -> None:
+        self._bindings = dict.fromkeys(BoxSide, 0)
+        self._self_bindings = 0
+        self._deepest = dict.fromkeys(BoxSide, 0.0)
+        self._committed_target: np.ndarray | None = None
+
+    def commit(self, target: np.ndarray, clip: 'sk.ClipResult') -> np.ndarray:
+        """Keep ``clip.q`` as the committed target of the move to ``target``, and return it. Where it cuts ``target``,
+        count each side and the self pairs that stopped the move."""
+        committed = np.asarray(clip.q, dtype=np.float64)
+        self._committed_target = committed
+        if not np.array_equal(committed, target):
+            for side in clip.bound_sides:
+                self._bindings[BoxSide(side)] += 1
+            self._self_bindings += int(clip.self_bound)
+        return committed
+
+    def record_depth(self, distances: 'sk.Distances') -> None:
+        """Keep, per side, the deepest pass of a bounded part past its floor in ``distances``."""
+        for row in distances.planes:
+            side = BoxSide(row.side)
+            self._deepest[side] = max(self._deepest[side], row.floor - row.distance)
+
+    @property
+    def report(self) -> GuardReport:
+        return GuardReport(dict(self._bindings), self._self_bindings, dict(self._deepest), self._committed_target)
+
+
+@dataclass(frozen=True)
+class GuardSlots:
+    """The slots of a ``GuardReport`` in the float32 array of an arm state, from ``offset``, for an arm of ``joints``
+    joints: 1 while the arm holds a box, then the bindings per side, the self bindings, the deepest pass per side and
+    the committed target. The slots after the first hold a report only while it is 1."""
+
+    offset: int
+    joints: int
+    # A count takes two slots, count // COUNT_BASE and count % COUNT_BASE: float32 holds each integer below 2**24.
+    COUNT_BASE: ClassVar[int] = 2**24
+
+    @property
+    def _bindings(self) -> int:
+        return self.offset + 1
+
+    @property
+    def _self_bindings(self) -> int:
+        return self._bindings + 2 * len(BoxSide)
+
+    @property
+    def _deepest(self) -> int:
+        return self._self_bindings + 2
+
+    @property
+    def _committed_target(self) -> int:
+        return self._deepest + len(BoxSide)
+
+    @property
+    def end(self) -> int:
+        return self._committed_target + self.joints
+
+    def write(self, array: np.ndarray, report: GuardReport | None) -> None:
+        """Write ``report`` to ``array``, or zeros for None. The committed target is NaN before the first move."""
+        array[self.offset : self.end] = 0.0
+        if report is None:
+            return
+        array[self.offset] = 1.0
+        for i, side in enumerate(BoxSide):
+            self._put_count(array, self._bindings + 2 * i, report.bindings[side])
+        self._put_count(array, self._self_bindings, report.self_bindings)
+        array[self._deepest : self._committed_target] = [report.deepest[side] for side in BoxSide]
+        target = report.committed_target
+        array[self._committed_target : self.end] = np.nan if target is None else target
+
+    def read(self, array: np.ndarray) -> GuardReport | None:
+        """The report in ``array``; None while the arm holds no box."""
+        if not array[self.offset]:
+            return None
+        deepest = array[self._deepest : self._committed_target]
+        target = array[self._committed_target : self.end].copy()
+        return GuardReport(
+            bindings={side: self._count_at(array, self._bindings + 2 * i) for i, side in enumerate(BoxSide)},
+            self_bindings=self._count_at(array, self._self_bindings),
+            deepest={side: float(depth) for side, depth in zip(BoxSide, deepest, strict=True)},
+            committed_target=None if np.isnan(target).any() else target,
+        )
+
+    @staticmethod
+    def _count_at(array: np.ndarray, offset: int) -> int:
+        high, low = array[offset : offset + 2]
+        return int(high) * GuardSlots.COUNT_BASE + int(low)
+
+    @staticmethod
+    def _put_count(array: np.ndarray, offset: int, count: int) -> None:
+        array[offset : offset + 2] = divmod(count, GuardSlots.COUNT_BASE)

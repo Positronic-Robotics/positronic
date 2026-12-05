@@ -26,7 +26,7 @@ import pimm
 from pimm.tests.testing import MockClock, wire_call
 from positronic import geom
 from positronic.drivers.faults import DeviceFault
-from positronic.drivers.roboarm import RobotStatus, State, command
+from positronic.drivers.roboarm import GuardReport, RobotStatus, State, command
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Nearest, Source, Verdict, judge
 from positronic.drivers.roboarm.yam import driver as yam
@@ -52,8 +52,8 @@ CHAIN_LIMITS = JOINT_RANGES + np.array([-0.15, 0.15])
 RIGHT_MOUNT = geom.Transform3D(np.array([0.30, -0.305, 0.3125]))
 LEFT_MOUNT = geom.Transform3D(np.array([0.30, 0.305, 0.3125]))
 DESK_Z = 0.30  # the desk top of the bimanual YAM station
-# The sides of the work space of the right arm: the mid plane between the two arms, and the desk top
-MID_PLANE = HalfSpace('mid_plane', (0.0, -1.0, 0.0), 0.0)
+# The sides of the work space of the right arm: the mid plane between the two arms, at its left, and the desk top
+MID_PLANE = HalfSpace('left', (0.0, -1.0, 0.0), 0.0)
 DESK_TOP = HalfSpace('desk', (0.0, 0.0, 1.0), -DESK_Z)
 RIGHT_ARM_SIDES = (MID_PLANE, DESK_TOP)
 SAG_JOINT = 1  # joint 2 carries the arm against gravity
@@ -164,13 +164,15 @@ class Case:
 
 @dataclass
 class Trace:
-    """Each command that the chain got: when, the command (6 joints and the open width), and where the arm was."""
+    """Each command that the chain got: when, the command (6 joints and the open width), and where the arm was. The
+    report of the guard in the last state that the driver published."""
 
     case: Case
     times: np.ndarray
     sent: np.ndarray
     where: np.ndarray
     answers: list[MoveStatus | Exception] = field(default_factory=list)
+    guard: GuardReport | None = None
 
 
 def random_faults(rng: np.random.Generator, duration_s: float) -> Faults:
@@ -346,7 +348,9 @@ def run_case(case: Case, **robot_kwargs: Any) -> Trace:
         run.stop.stopped = True
         run.run_for(60.0)
     chain = run.chain
-    return Trace(case, np.array(chain.times), np.array(chain.sent), np.array(chain.where), answers)
+    states = [state for _, state in run.states.emitted if isinstance(state, State)]
+    guard = states[-1].guard if states else None
+    return Trace(case, np.array(chain.times), np.array(chain.sent), np.array(chain.where), answers, guard)
 
 
 def judge_trace(trace: Trace, model: MenagerieYam, sides: tuple[HalfSpace, ...] = RIGHT_ARM_SIDES) -> Verdict:

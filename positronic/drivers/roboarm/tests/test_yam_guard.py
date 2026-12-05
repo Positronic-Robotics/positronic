@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import pimm
-from positronic.drivers.roboarm import RobotStatus, command
+from positronic.drivers.roboarm import BoxSide, RobotStatus, command
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam, Source
 from positronic.drivers.roboarm.tests.test_yam_harness import CASES
@@ -53,6 +53,35 @@ def test_a_blocking_move_that_the_guard_does_not_cut_answers_arrived():
     inside = command.JointPosition(np.array([-0.3, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns away from the other arm
     trace = harness.run_case(_one_step(inside, harness.Kind.BLOCKING), base_pose=harness.RIGHT_MOUNT, box=BOX)
     assert trace.answers == [MoveStatus.ARRIVED]
+
+
+def test_the_state_reports_a_streamed_target_that_the_guard_cut_at_its_side():
+    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.guard is not None
+    assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), BoxSide.LEFT: 1}
+    assert trace.guard.self_bindings == 0
+    assert trace.guard.committed_target is not None
+    assert 0.0 < trace.guard.committed_target[0] < ACROSS.positions[0]
+
+
+def test_the_state_reports_a_blocking_move_that_the_guard_cut_at_its_side():
+    trace = harness.run_case(_one_step(ACROSS, harness.Kind.BLOCKING), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.guard is not None
+    assert trace.guard.bindings[BoxSide.LEFT] == 1
+
+
+def test_the_state_reports_the_deepest_pass_of_the_arm_past_a_side_where_it_reads():
+    """Joint 1 reads 1.2 rad toward the other arm from where it sits, so the arm reads past the mid plane."""
+    faults = harness.Faults(encoder_offset_rad=(-1.2, 0.0, 0.0, 0.0, 0.0, 0.0))
+    trace = harness.run_case(harness.Case(0, (), faults, duration_s=1.0), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.guard is not None
+    assert trace.guard.deepest[BoxSide.LEFT] > 0.05
+    assert trace.guard.deepest[BoxSide.DESK] == 0.0
+
+
+def test_an_arm_with_no_box_reports_no_guard():
+    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT)
+    assert trace.guard is None
 
 
 @pytest.mark.parametrize('seed', range(CASES))
@@ -153,3 +182,11 @@ def test_a_box_that_the_guard_refuses_raises_when_the_driver_is_built():
     flat = yam.yam_box([sk.Side(name='desk', kind='surface', n=(0.0, 0.0, 0.0), d=0.0)])
     with pytest.raises(ValueError, match='finite direction'):
         yam.Robot('can0', box=flat, connect=_fake_chain)
+
+
+def test_a_box_with_a_side_that_is_no_box_side_raises_when_the_driver_is_built():
+    import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    shelf = yam.yam_box([sk.Side(name='shelf', kind='surface', n=(0.0, 0.0, 1.0), d=0.0)])
+    with pytest.raises(ValueError, match='shelf'):
+        yam.Robot('can0', box=shelf, connect=_fake_chain)
