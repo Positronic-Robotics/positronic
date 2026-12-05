@@ -204,7 +204,7 @@ CONFIG_SIDES = {
 
 
 def _boxes_given(monkeypatch) -> list:
-    """The ``box`` that each ``yam.Robot`` built from now on gets, in build order."""
+    """The list of the ``box`` of each ``yam.Robot`` that the test builds after this call, in build order."""
     boxes, build = [], yam.Robot
 
     def recording(*args, **kwargs):
