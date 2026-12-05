@@ -21,7 +21,7 @@ _SCENE = """
     <body name="ledge" pos="0 1 0.02"><geom type="box" size="0.03 0.03 0.02"/></body>
     <body name="ramp" pos="0 2 0.05" euler="10 0 0"><geom type="box" size="0.2 0.2 0.05"/></body>
     <body name="robot" mocap="true" pos="0 -2 0.5">
-      <geom type="box" size="0.03 0.03 0.005" margin="0.002" gap="0.002"/>
+      <geom type="box" size="0.03 0.03 0.005" gap="0.002"/>
     </body>
     <body name="cube" pos="0 0 0.02">
       <freejoint/>

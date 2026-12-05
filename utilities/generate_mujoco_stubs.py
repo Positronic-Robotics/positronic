@@ -134,7 +134,9 @@ def _parseable(text: str, name: str) -> str:
     for line in text.split('\n'):
         if line.lstrip().startswith('def '):
             lines.append(_drop_unusable_defaults(line))
-        elif not _is_keyword_attribute(line):
+        # `import mujoco._specs` in the package root binds `mujoco.mujoco` to the package, and stubgen writes that
+        # attribute with no value.
+        elif not _is_keyword_attribute(line) and line.rstrip() != f'{PACKAGE} =':
             lines.append(line)
     text = '\n'.join(lines)
     ast.parse(text, filename=name)
