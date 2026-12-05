@@ -58,7 +58,8 @@ from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_positive
 
 from .clutch import CONTROLLER_AXES, HandFilter, Tracker
-from .protocol import EE_POSE, GRIP, TASK, VIEW_SIZE, HelpFields, SessionParams, camera_names
+from .contact import ContactChange, ContactSense
+from .protocol import EE_POSE, EE_WRENCH, GRIP, TASK, VIEW_SIZE, HelpFields, SessionParams, camera_names
 
 logger = logging.getLogger(__name__)
 
@@ -309,6 +310,9 @@ class TeleopService:
     When that sample is older than ``silence_limit``, the frame has no pose ("not tracked"), and control goes off. The
     preparation of a session waits for Ready or Cancel up to ``ready_limit``. A warm-up session opens at once and starts
     the heads-up of its run, up to ``heads_up_limit`` or until a trial waits for Ready.
+
+    With a ``contact_force`` in newtons, each session asks for the wrench of each arm. `buzzes` then counts the contacts
+    of each arm under control (`ContactSense` over ``contact_window_sec``), by the controller that drives the arm.
     """
 
     # How often a wait for Ready checks that the model server cancelled the preparation.
@@ -334,10 +338,21 @@ class TeleopService:
         cameras: Sequence[str] = (),
         controller_axes: geom.Rotation | None = CONTROLLER_AXES,
         heads_up_limit: float = 30 * 60.0,
+        contact_force: float | None = None,
+        contact_window_sec: float = 0.3,
     ):
-        limits = (('ready_limit', ready_limit), ('silence_limit', silence_limit), ('heads_up_limit', heads_up_limit))
+        limits = (
+            ('ready_limit', ready_limit),
+            ('silence_limit', silence_limit),
+            ('heads_up_limit', heads_up_limit),
+            ('contact_window_sec', contact_window_sec),
+        )
         for name, value in limits:
             check_finite_positive(value, name)
+        if contact_force is not None:
+            check_finite_positive(contact_force, 'contact_force')
+        self.contact_force = contact_force
+        self.contact_window_sec = contact_window_sec
         self._binds = served_address
         self._auth_token = auth_token
         # The cameras of the station: a session that names no cameras gets these
@@ -353,8 +368,8 @@ class TeleopService:
             LEFT: ButtonMap(hold_sec, hold_threshold, (Button.X,)),
         }
         self._changed = threading.Condition()
-        # The log lines of the changes made under `_changed`, which `_locked` writes after it releases the lock
-        self._log_lines: list[str] = []
+        # The level and the line of each log of a change under `_changed`. `_locked` writes them after the release
+        self._log_lines: list[tuple[int, str]] = []
         self._sample = _Sample(0, {}, {})
         # The `time.monotonic_ns()` instant of the last sample that tracks a controller, or None before the first
         self._tracked_at_ns: int | None = None
@@ -371,6 +386,12 @@ class TeleopService:
         self._hand_filters: dict[str | None, HandFilter] = {}
         # The arms whose control went off because no sample came within the silence limit, until control comes on
         self._connection_lost: set[str | None] = set()
+        # The contact sense of each arm of the trial, with a contact force
+        self._contacts: dict[str | None, ContactSense] = {}
+        # The arms of the trial that sent a wrench with a force that is not finite
+        self._non_finite_wrench: set[str | None] = set()
+        # The count of the contacts since the service started, by the controller that drives the arm
+        self._buzzes = {LEFT: 0, RIGHT: 0}
         # The last camera images of the run, by name, in the order that the client sends them.
         self._images: dict[str, np.ndarray] = {}
         # The `time.monotonic()` instant of the last image of each camera that the run sent. It holds over trials.
@@ -520,8 +541,8 @@ class TeleopService:
         with self._changed:
             yield
             lines, self._log_lines = self._log_lines, []
-        for line in lines:
-            logger.info(line)
+        for level, line in lines:
+            logger.log(level, line)
 
     @property
     def phase(self) -> Phase:
@@ -547,9 +568,9 @@ class TeleopService:
         """The name of ``arm`` in the view and the log. The one arm of a one-arm session is 'Control'."""
         return 'Control' if arm is None else arm.capitalize()
 
-    def _log(self, line: str) -> None:
-        """Keep ``line`` for the log, until `_locked` releases the lock. Hold the lock."""
-        self._log_lines.append(line)
+    def _log(self, line: str, level: int = logging.INFO) -> None:
+        """Keep ``line`` for the log at ``level``, until `_locked` releases the lock. Hold the lock."""
+        self._log_lines.append((level, line))
 
     def _set_phase(self, phase: Phase, cause: str) -> None:
         """Go to ``phase``, and log a change with its ``cause``. Hold the lock."""
@@ -563,7 +584,8 @@ class TeleopService:
         for arm in [arm for arm, tracker in self._trackers.items() if tracker.on]:
             self._log(f'{self._arm_name(arm)} off ({cause})')
         self._set_phase(Phase.IDLE, cause)
-        self._events, self._clutched, self._connection_lost = [], set(), set()
+        self._events, self._clutched, self._connection_lost, self._contacts = [], set(), set(), {}
+        self._non_finite_wrench = set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
         self._hand_filters = {}
         self._headset_camera, self._frames, self._resumable_until = None, 0, None
@@ -937,8 +959,34 @@ class TeleopService:
             sample = self._newest_sample()
             events, self._events, self._clutched = self._events, [], set()
             element = self._apply(sample, events, robot_poses, asked)
+            if self.contact_force is not None:
+                self._sense_contacts(request, self.contact_force)
             self._frames += 1
             return element
+
+    def _sense_contacts(self, request: Mapping[str, Any], force: float) -> None:
+        """Count a buzz for each arm under control whose contact starts with the wrench in ``request``. Hold the
+        lock."""
+        for arm, tracker in self._trackers.items():
+            sense = self._contacts.setdefault(arm, ContactSense(force, self.contact_window_sec))
+            wrench = np.asarray(request[keys.arm_channel(EE_WRENCH, arm)]) if tracker.on else None
+            update = sense.update(time.monotonic(), wrench)
+            if update.non_finite_force and arm not in self._non_finite_wrench:
+                # The buzz is an optional feature, so a bad wrench skips the frame and does not end the session
+                self._non_finite_wrench.add(arm)
+                line = 'a frame with a force that is not finite gives no buzz (one log in each trial)'
+                self._log(f'{self._arm_name(arm)} contact: {line}', logging.ERROR)
+            if update.contact is ContactChange.STARTED:
+                self._buzzes[ARM_CONTROLLERS[arm]] += 1
+                self._log(
+                    f'{self._arm_name(arm)} contact: the force changed by {update.force_change:.1f} N '
+                    f'in {sense.window_sec:g} s'
+                )
+
+    def buzzes(self) -> dict[str, int]:
+        """The count of the contacts since the service started, by the controller that drives the arm."""
+        with self._locked():
+            return dict(self._buzzes)
 
     def _end_trial(self, end: PolicyEnd, cause: str) -> dict[str, Any]:
         """End the trial with ``end``, and return the element that ends it. Hold the lock."""
@@ -1073,9 +1121,10 @@ class TeleopModel(Model):
         self._open = False
 
     @classmethod
-    def client_stack(cls, settings: SessionParams) -> dict[str, Any]:
+    def client_stack(cls, settings: SessionParams, wrench: bool = False) -> dict[str, Any]:
         """The client stack of a session: one frame for each call, the state of the arms at ``GRIPPER_SITE`` and the
-        images of the robot, the targets as commands, and the end of the trial."""
+        images of the robot, the targets as commands, and the end of the trial. With ``wrench``, the state of each arm
+        has its wrench."""
         # TODO: A sim run that does not charge inference time holds its clock during each call, so a person cannot
         #  control it. Refuse such a run.
         if settings.video_bitrate is None:
@@ -1086,10 +1135,13 @@ class TeleopModel(Model):
             fps = settings.video_fps
         state, poses = {}, []
         for arm in settings.arms.value:
-            pose = f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}'
+            arm_state = keys.arm_channel(keys.ROBOT_STATE, arm)
+            pose = f'{arm_state}{keys.EE_POSE_SUFFIX}'
             command = keys.arm_channel(keys.ROBOT_COMMAND, arm)
             state[keys.arm_channel(EE_POSE, arm)] = {pose: 7}
             state[keys.arm_channel(GRIP, arm)] = {keys.arm_channel(keys.GRIP, arm): 1}
+            if wrench:
+                state[keys.arm_channel(EE_WRENCH, arm)] = {f'{arm_state}{keys.EE_WRENCH_SUFFIX}': 6}
             poses += [pose, f'{command}{keys.POSE_SUFFIX}', command]
         observation = StateObservationCodec(state, task_field=TASK) & (
             image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.AREA)
@@ -1114,7 +1166,8 @@ class TeleopModel(Model):
         except BaseException:
             self._open = False
             raise
-        return TeleopSession(self._service, settings, self.client_stack(settings), self._release)
+        stack = self.client_stack(settings, wrench=self._service.contact_force is not None)
+        return TeleopSession(self._service, settings, stack, self._release)
 
     def _release(self) -> None:
         self._open = False
