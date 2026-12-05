@@ -13,27 +13,31 @@ const PANEL_DISTANCE_M = 2;
 const PANEL_WIDTH_DEG = 50;
 
 // The width and the height in meters of the plane for a video of `aspect` (width over height)
-export function panelSize(aspect) {
+function panelSize(aspect) {
     const width = 2 * PANEL_DISTANCE_M * Math.tan(PANEL_WIDTH_DEG * Math.PI / 360);
     return { width, height: width / aspect };
 }
 
-// The place of the plane in front of `head` (an `XRRigidTransform`, or its `position` and `orientation`): upright, at
-// the height of the head, along the horizontal direction of the head, and turned to the head
-export function panelInFront(head) {
+// The place of the plane in front of `head` (an `XRRigidTransform`, or its `position` and `orientation`): on the line
+// of view of the head, turned to the head, with its top edge level
+function panelInFront(head) {
     const { x, y, z, w } = head.orientation;
     // The third and the first column of the rotation matrix. The view looks along minus the third column
-    const back = { x: 2 * (x * z + w * y), z: 1 - 2 * (x * x + y * y) };
+    const back = { x: 2 * (x * z + w * y), y: 2 * (y * z - w * x), z: 1 - 2 * (x * x + y * y) };
     const right = { x: 1 - 2 * (y * y + z * z), z: 2 * (x * z - w * y) };
+    const level = Math.hypot(back.x, back.z);
     // A head that looks straight up or down has no horizontal direction of view: its right side gives the turn
-    const yaw = Math.hypot(back.x, back.z) > 1e-6 ? Math.atan2(back.x, back.z) : Math.atan2(-right.z, right.x);
+    const yaw = level > 1e-6 ? Math.atan2(back.x, back.z) : Math.atan2(-right.z, right.x);
+    const pitch = Math.atan2(-back.y, level);
+    const [cy, sy, cp, sp] = [Math.cos(yaw / 2), Math.sin(yaw / 2), Math.cos(pitch / 2), Math.sin(pitch / 2)];
     return {
         position: {
-            x: head.position.x - PANEL_DISTANCE_M * Math.sin(yaw),
-            y: head.position.y,
-            z: head.position.z - PANEL_DISTANCE_M * Math.cos(yaw),
+            x: head.position.x - PANEL_DISTANCE_M * back.x,
+            y: head.position.y - PANEL_DISTANCE_M * back.y,
+            z: head.position.z - PANEL_DISTANCE_M * back.z,
         },
-        orientation: { x: 0, y: Math.sin(yaw / 2), z: 0, w: Math.cos(yaw / 2) },
+        // The turn by `yaw` about the vertical, after the turn by `pitch` about the horizontal
+        orientation: { x: cy * sp, y: sy * cp, z: -sy * sp, w: cy * cp },
     };
 }
 
@@ -48,6 +52,8 @@ export class WebXRVideoPlayer {
         this.scene = null;
         // Whether the plane has its place in the room. The next `update` places a plane with no place
         this.placed = false;
+        // The reference space that the plane follows
+        this.originSpace = null;
     }
 
     // `signaling` carries the WebRTC setup messages of the video (`SocketSignaling` of core.js)
@@ -125,6 +131,15 @@ export class WebXRVideoPlayer {
     // Place the plane in front of the head at the next `update`
     recenter() {
         this.placed = false;
+    }
+
+    // `refSpace` is the reference space of this frame. A new space, and a reset of the space, which a recenter of the
+    // headset makes, place the plane again
+    followOrigin(refSpace) {
+        if (refSpace === this.originSpace) return;
+        this.originSpace = refSpace;
+        refSpace.addEventListener('reset', () => this.recenter());
+        this.recenter();
     }
 
     // `head` is the pose of the viewer in this frame. The plane keeps its place in the room until a recenter

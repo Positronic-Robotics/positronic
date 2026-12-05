@@ -108,10 +108,8 @@ export class SocketSignaling {
   }
 }
 
-// `onNewOrigin` runs when the reference space gets a new origin: at the start of a session, and at a reset of the space,
-// which a recenter of the headset makes. `onBuzz(session, hands)` gets each buzz message of `/ws` while the immersive
-// session runs
-export function startXRApp({ onInit, onFrame, onEveryFrame, onNewOrigin, onBuzz, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
+// `onBuzz(session, hands)` gets each buzz message of `/ws` while the immersive session runs
+export function startXRApp({ onInit, onFrame, onEveryFrame, onBuzz, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
   let websocket = null;
   let xrSession = null;
   const signaling = new SocketSignaling();
@@ -158,8 +156,6 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onNewOrigin, onBuzz,
     try { document.body && document.body.classList.add('xr-active'); } catch {}
     session.requestReferenceSpace(referenceSpace).then((refSpace) => {
       xrRefSpace = refSpace;
-      refSpace.addEventListener('reset', () => onNewOrigin?.());
-      onNewOrigin?.();
       session.requestAnimationFrame(onXRFrame);
     });
   }
@@ -194,14 +190,10 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onNewOrigin, onBuzz,
       camera.projectionMatrix.fromArray(view.projectionMatrix);
       camera.updateMatrixWorld(true);
 
-      // The viewer pose in the space that three.js renders in (`local-floor`), or null until three.js has that space
-      const renderSpace = renderer.xr.getReferenceSpace();
-      const head = renderSpace ? frame.getViewerPose(renderSpace) : null;
-
       // Allow page to update scene and compute controllers
       let controllers = null;
       if (typeof onFrame === 'function') {
-        controllers = onFrame({ frame, session, refSpace: xrRefSpace, head, view, scene, camera, renderer, everyFrame });
+        controllers = onFrame({ frame, session, refSpace: xrRefSpace, view, scene, camera, renderer, everyFrame });
       }
 
       renderer.render(scene, camera);
