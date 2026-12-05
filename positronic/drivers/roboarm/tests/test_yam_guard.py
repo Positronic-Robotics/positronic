@@ -91,11 +91,6 @@ def test_a_park_press_past_the_range_waits_until_the_guard_passes_the_move(monke
     assert np.min(trace.sent[1:, harness.SAG_JOINT]) >= floor  # the first command, at the boot pose, has no step
 
 
-def _fake_chain(channel: str, sim: bool, compensation: Compensation) -> yam._FakeYam:
-    """A chain factory that a background process can unpickle."""
-    return yam._FakeYam()
-
-
 class _Operator(pimm.ControlSystem):
     """Waits for the arm to come up, streams ``ACROSS``, and keeps the last joints and grip the arm reports."""
 
@@ -128,6 +123,11 @@ class _Operator(pimm.ControlSystem):
         self.q = self.state.value.q.copy()
         if (grip := self.grip.read()) is not None:
             self.opening = 1.0 - grip.data
+
+
+def _fake_chain(channel: str, sim: bool, compensation: Compensation) -> yam._FakeYam:
+    """A chain factory that a background process can unpickle."""
+    return yam._FakeYam()
 
 
 def test_a_driver_with_a_box_runs_in_a_background_process_and_keeps_its_guard(judge_model):
