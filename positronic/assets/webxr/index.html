@@ -225,12 +225,7 @@
           if (videoPlayer && stickPresses > recenterPresses) videoPlayer.recenter();
           recenterPresses = stickPresses;
           // three.js draws in its own reference space (`local-floor`), so the panel takes the head in that space
-          const renderSpace = renderer.xr.getReferenceSpace();
-          if (videoPlayer && renderSpace) {
-            videoPlayer.followOrigin(renderSpace);
-            const head = frame.getViewerPose(renderSpace);
-            if (head) videoPlayer.update(head.transform);
-          }
+          if (videoPlayer) videoPlayer.placeInFrame(renderer.xr, frame);
           return controllers;
         }
 

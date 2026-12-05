@@ -151,6 +151,16 @@ export class WebXRVideoPlayer {
         this.placed = true;
     }
 
+    // Place the plane from the head in `frame`, in the reference space that three.js (`xr`, `renderer.xr`) draws in.
+    // Until three.js presents a session, its space is null or the space of an earlier session
+    placeInFrame(xr, frame) {
+        if (!xr.isPresenting) return;
+        const space = xr.getReferenceSpace();
+        this.followOrigin(space);
+        const head = frame.getViewerPose(space);
+        if (head) this.update(head.transform);
+    }
+
     applyMode() {
         if (!this.videoGroup) return;
         this.videoGroup.visible = this.mode !== PANEL_MODE.HIDDEN;
