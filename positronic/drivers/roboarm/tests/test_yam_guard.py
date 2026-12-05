@@ -12,13 +12,14 @@ from positronic import keys
 from positronic.cfg import embodiment as embodiment_cfg
 from positronic.cfg.hardware import roboarm as roboarm_cfg
 from positronic.drivers.roboarm import BoxSide, RobotStatus, command
-from positronic.drivers.roboarm.guard import Side
+from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.guard import Side, bounds_hash
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam, Source
 from positronic.drivers.roboarm.tests.test_yam_harness import CASES
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.compensation import Compensation
-from positronic.drivers.roboarm.yam.guard import YamGuard
+from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, YamGuard
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 from positronic.drivers.utils import MoveStatus
 
@@ -86,6 +87,51 @@ def test_the_state_reports_the_deepest_pass_of_the_arm_past_a_side_where_it_read
 def test_an_arm_with_no_box_reports_no_guard():
     trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT)
     assert trace.guard is None
+    assert trace.arm_meta is not None
+    assert roboarm_keys.WORKSPACE_BOUNDS not in trace.arm_meta
+
+
+def test_the_arm_meta_carries_the_box_of_the_guard_with_its_sides_in_the_order_of_their_names():
+    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.arm_meta is not None
+    box = trace.arm_meta[roboarm_keys.WORKSPACE_BOUNDS]
+    base_pose = harness.RIGHT_MOUNT.as_matrix
+    assert box == {
+        roboarm_keys.BOUNDS_HASH: bounds_hash(BOX.planes(), base_pose),
+        roboarm_keys.BOUNDS_BASE_POSE: base_pose.tolist(),
+        roboarm_keys.BOUNDS_SIDES: [
+            {
+                roboarm_keys.SIDE_NAME: 'desk',
+                roboarm_keys.SIDE_KIND: 'surface',
+                roboarm_keys.SIDE_NORMAL: [0.0, 0.0, 1.0],
+                roboarm_keys.SIDE_OFFSET: -harness.DESK_Z,
+                roboarm_keys.SIDE_PAD_ALLOWANCE: -PAD_MARGIN_M,
+                roboarm_keys.SIDE_RIGID_ALLOWANCE: -RIGID_MARGIN_M,
+            },
+            {
+                roboarm_keys.SIDE_NAME: 'left',
+                roboarm_keys.SIDE_KIND: 'virtual',
+                roboarm_keys.SIDE_NORMAL: [0.0, -1.0, 0.0],
+                roboarm_keys.SIDE_OFFSET: 0.0,
+                roboarm_keys.SIDE_PAD_ALLOWANCE: -PAD_MARGIN_M,
+                roboarm_keys.SIDE_RIGID_ALLOWANCE: -RIGID_MARGIN_M,
+            },
+        ],
+    }
+
+
+def test_a_guard_with_no_side_gives_no_box_for_the_arm_meta():
+    assert YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT).bounds_meta is None
+
+
+def test_the_box_hash_is_the_hash_of_the_franka_bounds_for_the_same_box():
+    """The sides and the hash of a known box in the tests of ``positronic-franka``."""
+    import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    desk = sk.Plane('desk', sk.SideKind.SURFACE, np.array([0.0, 0.0, 1.0]), 0.02, 0.006, -0.005)
+    front = sk.Plane('front', sk.SideKind.SURFACE, np.array([-1.0, 0.0, 0.0]), 0.8, 0.0, -0.005)
+    assert bounds_hash([desk, front], np.eye(4)) == 'b18324065e351f39'
+    assert bounds_hash([front, desk], np.eye(4)) == 'b18324065e351f39'
 
 
 @pytest.mark.parametrize('seed', range(CASES))

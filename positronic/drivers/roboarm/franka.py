@@ -29,7 +29,7 @@ from positronic.drivers.utils import (
 )
 
 from . import BoxSide, GuardReport, RobotStatus, State, command
-from .guard import Guard, GuardSlots, WorkspaceBox, shared_attachments, shared_box
+from .guard import Guard, GuardSlots, WorkspaceBox, shared_attachments, shared_box, workspace_bounds_meta
 from .ik import frame_transform
 from .models import FLANGE_LINK, GRIPPER_SITE, attach_robotiq_2f85, bundled_franka_model
 
@@ -1058,25 +1058,6 @@ class Robot(pimm.ControlSystem):
         self._box = None if guard is None else guard.box
 
     @staticmethod
-    def _workspace_bounds_meta(bounds: 'pf.WorkspaceBounds') -> dict[str, Any]:
-        """The box as plain values, in the shape that ``roboarm_keys.WORKSPACE_BOUNDS`` states."""
-        return {
-            roboarm_keys.BOUNDS_HASH: bounds.hash,
-            roboarm_keys.BOUNDS_BASE_POSE: np.asarray(bounds.base_pose, dtype=np.float64).tolist(),
-            roboarm_keys.BOUNDS_SIDES: [
-                {
-                    roboarm_keys.SIDE_NAME: side.name,
-                    roboarm_keys.SIDE_KIND: side.kind.name.lower(),
-                    roboarm_keys.SIDE_NORMAL: np.asarray(side.n, dtype=np.float64).tolist(),
-                    roboarm_keys.SIDE_OFFSET: float(side.d),
-                    roboarm_keys.SIDE_PAD_ALLOWANCE: float(side.pad_allowance),
-                    roboarm_keys.SIDE_RIGID_ALLOWANCE: float(side.rigid_allowance),
-                }
-                for side in bounds.sides
-            ],
-        }
-
-    @staticmethod
     def _build_robot_meta(robot) -> dict:
         urdf_xml = robot.get_robot_model()
         meshes = {f.name: f.read_bytes() for f in _MESH_DIR.iterdir() if f.suffix == '.stl'}
@@ -1220,9 +1201,11 @@ class Robot(pimm.ControlSystem):
         arm.connect(robot)
 
     def _emit_arm_meta(self, bounds: 'pf.WorkspaceBounds | None') -> None:
-        self.arm_meta.emit(
-            {} if bounds is None else {roboarm_keys.WORKSPACE_BOUNDS: self._workspace_bounds_meta(bounds)}
-        )
+        if bounds is None:
+            self.arm_meta.emit({})
+            return
+        box = workspace_bounds_meta(bounds.sides, bounds.base_pose, bounds.hash)
+        self.arm_meta.emit({roboarm_keys.WORKSPACE_BOUNDS: box})
 
     def _set_bounds(self, arm: _Arm, call: pimm.calls.Call[WorkspaceBox | None, str | None]) -> None:
         """Give the arm the box of ``call``, send the box on ``arm_meta``, and answer its hash, or None for no box."""
