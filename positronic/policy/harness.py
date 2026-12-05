@@ -4,7 +4,7 @@ import math
 import threading
 import time
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -24,16 +24,16 @@ from positronic.dataset.serializers import Serializer, expand_suffixed
 from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
-from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES, WORKSPACE_BOUNDS
 from positronic.drivers.roboarm.models import EEFrame
 from positronic.eval import Embodiment, InferenceCharge, Task, only_keep_written_signals
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun
+from positronic.policy.base import Answer, Obs, Policy, PolicyEnd, PolicyRun, policy_end
 from positronic.policy.codecs import PolicyCommandError
-from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.codecs.geometry import refuse_unstated_pose_commands
+from positronic.policy.executor import Executor, WaitStatus, policy_frames
 from positronic.policy.needs import Needs, check, joined_needs, stated_needs
 from positronic.utils import flatten_dict, frozen_view, merge_dicts
 
@@ -397,25 +397,6 @@ def next_wake_ns(started_at_ns: int, resume_at_ns: int) -> int:
     return started_at_ns + round(period_sec * 1e9)
 
 
-def policy_end(end: StopIteration) -> PolicyEnd:
-    """The ``PolicyEnd`` that a policy run returned as it raised ``end``. Raise ``ValueError`` for another value."""
-    if not isinstance(end.value, PolicyEnd):
-        raise ValueError(f'a policy run returned {end.value!r}, which is not a PolicyEnd') from None
-    return end.value
-
-
-def policy_frames(policy: Policy, runtime: Executor) -> dict[str, EEFrame]:
-    """The frames that ``policy`` states. Call it after ``runtime.start(policy)``, before the first observation.
-
-    The policy states its frames as ``EE_FRAMES`` in ``meta()``, or its run writes them to ``runtime`` as it
-    starts, as a remote run does once its session opens. Raise when both state the frame of one pose signal.
-    """
-    stated, recorded = ee_frames(policy.meta()), ee_frames(runtime.metadata_snapshot())
-    if both := stated.keys() & recorded.keys():
-        raise ValueError(f'Only one component of the policy may state the {EE_FRAMES} of {sorted(both)}')
-    return stated | recorded
-
-
 def policy_needs(policy: Policy, runtime: Executor) -> Needs:
     """The needs that ``policy`` states. Call it after ``runtime.start(policy)``, before the first observation.
 
@@ -447,20 +428,6 @@ def stated_pose_signals(declared: dict[str, EEFrame], rig: dict[str, EEFrame]) -
             f'{mismatched}'
         )
     return frozenset(declared.keys() & rig.keys())
-
-
-def refuse_unstated_pose_commands(commands: Commands, stated_poses: Collection[str]) -> None:
-    """Raise when ``commands`` holds a pose command on a channel whose pose signal is not in ``stated_poses``."""
-    unstated = sorted(
-        name
-        for name, command in commands.items()
-        if isinstance(command, CartesianPosition | CartesianDelta) and f'{name}{keys.POSE_SUFFIX}' not in stated_poses
-    )
-    if unstated:
-        raise PolicyCommandError(
-            f'The policy sends a pose command on {unstated}, and states no {EE_FRAMES} entry for the pose of that '
-            'channel. State the frame of each pose that the policy reads or commands.'
-        )
 
 
 class Harness(pimm.ControlSystem):
@@ -997,7 +964,8 @@ class Harness(pimm.ControlSystem):
             policy_run = None
             try:
                 policy_run = runtime.start(rollout.policy)
-                stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
+                runtime.frames = policy_frames(rollout.policy, runtime)
+                stated_poses = stated_pose_signals(runtime.frames, ee_frames(self._statics()))
                 withheld_poses = self._pose_signals() - stated_poses
                 needs = policy_needs(rollout.policy, runtime)
                 deadline_ns = clock.now_ns() + round(task.timeout_sec * 1e9) if task.timeout_sec is not None else None

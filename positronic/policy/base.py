@@ -216,3 +216,10 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
 
 Policy = Processor[Obs, Step, PolicyEnd]
 PolicyRun = ProcessorRun[Obs, Step, PolicyEnd]
+
+
+def policy_end(end: StopIteration) -> PolicyEnd:
+    """The ``PolicyEnd`` that a policy run returned as it raised ``end``. Raise ``ValueError`` for another value."""
+    if not isinstance(end.value, PolicyEnd):
+        raise ValueError(f'a policy run returned {end.value!r}, which is not a PolicyEnd') from None
+    return end.value
