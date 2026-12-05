@@ -72,7 +72,7 @@ RUN --mount=type=secret,id=$HF_TOKEN_SECRET \
  && cp -L "$HF_HOME/hub/models--$(echo "$FLUX_POLICY_REPO" | sed 's|/|--|g')/snapshots/$FLUX_POLICY_REVISION/LICENSE.md" \
       /opt/flux3_action/LICENSE.md
 
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm AS runtime
 ARG FLUX_POLICY_REPO FLUX_POLICY_REVISION FLUX_POLICY_SUBFOLDER
 
 # The compiler is for Triton and Inductor, which build their helpers at the first compiled request.
@@ -120,17 +120,6 @@ RUN uv pip install --python /opt/flux-action/.venv/bin/python --no-deps \
 WORKDIR /opt/positronic-vendors
 COPY --link positronic/vendors/flux3_action/serving /opt/positronic-vendors/flux3_serving
 
-# A custom package can replace the DIT and policy-config layers. Select it with --checkpoint,
-# --revision=None and --subfolder=None when launching the server.
-COPY --link --from=dit /opt/hf-home/hub /opt/hf-home/hub
-COPY --link --from=video-vae /opt/hf-home/hub /opt/hf-home/hub
-COPY --link --from=text-encoder-1 /opt/hf-home/hub /opt/hf-home/hub
-COPY --link --from=text-encoder-2 /opt/hf-home/hub /opt/hf-home/hub
-COPY --link --from=small-files /opt/hf-home/hub /opt/hf-home/hub
-# The licence beside the notice, where a recipient of the image finds both.
-COPY --link --from=small-files /opt/flux3_action/LICENSE.md /opt/flux3_action/
-COPY --link positronic/vendors/flux3_action/NOTICE /opt/flux3_action/
-
 # A fetch the build did not make fails at once on the denied network.
 ENV HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1 \
@@ -142,6 +131,18 @@ EXPOSE 8000
 STOPSIGNAL SIGINT
 ENTRYPOINT ["/opt/flux-action/.venv/bin/python", "-m", "flux3_serving.server"]
 CMD ["droid"]
+
+FROM runtime
+# A custom package can replace the DIT and policy-config layers. Select it with --checkpoint,
+# --revision=None and --subfolder=None when launching the server.
+COPY --link --from=dit /opt/hf-home/hub /opt/hf-home/hub
+COPY --link --from=video-vae /opt/hf-home/hub /opt/hf-home/hub
+COPY --link --from=text-encoder-1 /opt/hf-home/hub /opt/hf-home/hub
+COPY --link --from=text-encoder-2 /opt/hf-home/hub /opt/hf-home/hub
+COPY --link --from=small-files /opt/hf-home/hub /opt/hf-home/hub
+# The licence beside the notice, where a recipient of the image finds both.
+COPY --link --from=small-files /opt/flux3_action/LICENSE.md /opt/flux3_action/
+COPY --link positronic/vendors/flux3_action/NOTICE /opt/flux3_action/
 
 LABEL org.opencontainers.image.title="flux3-action" \
     org.opencontainers.image.description="FLUX 3 Action DROID (guidance-distilled BF16), its video VAE and text encoder, served over positronic's session protocol. FLUX Kommunity License v1.0, non-commercial use only: see /opt/flux3_action/NOTICE." \

@@ -1,0 +1,71 @@
+name: Run the Native Serving Tests
+
+# Each serving adapter's `tests/test_native.py` needs the native environment of its image. The job builds the image's
+# `runtime` stage, which holds that environment and the adapter but no weights, so it needs no Hugging Face token.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - docker/Dockerfile.serve-gr00t-n17-droid
+      - docker/Dockerfile.serve-flux3-action
+      - docker/install-model-server-deps.sh
+      - pyproject.toml
+      - uv.lock
+      - wire/**
+      - model_server/**
+      - positronic/vendors/gr00t/serving/**
+      - positronic/vendors/flux3_action/serving/**
+      - .github/workflows/serving-native-tests.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: gr00t-n17-droid
+            python: /opt/gr00t-venv/bin/python
+            package: gr00t_serving
+          - image: flux3-action
+            python: /opt/flux-action/.venv/bin/python
+            package: flux3_serving
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # positro/gr00t-base is 14.5 GB compressed, and FLUX 3's torch environment is about as large.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/lib/jvm /usr/local/.ghcup \
+            /usr/share/swift /usr/local/share/powershell /usr/local/share/boost /usr/local/share/chromium \
+            /usr/local/lib/node_modules /opt/az /opt/microsoft /opt/google /opt/pipx /usr/lib/google-cloud-sdk \
+            /usr/share/miniconda "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}"
+          docker system prune -af --volumes > /dev/null
+          df -h /
+
+      - name: Build the runtime stage
+        run: |
+          docker build --platform linux/amd64 --target runtime -f "docker/Dockerfile.serve-${{ matrix.image }}" \
+            -t "native-${{ matrix.image }}" .
+
+      # pytest comes from the repository lock. The runner has no GPU, so the CUDA cases are deselected, not skipped.
+      - name: Run the native tests
+        run: |
+          docker run --rm -e UV_OFFLINE=0 -e NATIVE_PYTHON="${{ matrix.python }}" -e PACKAGE="${{ matrix.package }}" \
+            --entrypoint bash "native-${{ matrix.image }}" -c '
+              set -euo pipefail
+              pytest=$(uv export --project /opt/positronic-packages --locked --only-group dev --no-hashes \
+                --no-annotate --no-header | grep "^pytest==")
+              uv pip install --python "$NATIVE_PYTHON" "$pytest"
+              "$NATIVE_PYTHON" -m pytest -p no:cacheprovider -rs -k "not cuda" "$PACKAGE/tests/test_native.py"
+            '
