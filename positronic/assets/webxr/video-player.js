@@ -12,36 +12,36 @@ const PANEL_CYCLE = [PANEL_MODE.ON_BLACK, PANEL_MODE.NO_TASK, PANEL_MODE.CLEAR_B
 const PANEL_DISTANCE_M = 2;
 const PANEL_WIDTH_DEG = 50;
 
-// The width and the height in meters of the plane for a video of `aspect` (width over height)
-function panelSize(aspect) {
-    const width = 2 * PANEL_DISTANCE_M * Math.tan(PANEL_WIDTH_DEG * Math.PI / 360);
-    return { width, height: width / aspect };
-}
-
-// The place of the plane in front of `head` (an `XRRigidTransform`, or its `position` and `orientation`): on the line
-// of view of the head, turned to the head, with its top edge level
-function panelInFront(head) {
-    const { x, y, z, w } = head.orientation;
-    // The third and the first column of the rotation matrix. The view looks along minus the third column
-    const back = { x: 2 * (x * z + w * y), y: 2 * (y * z - w * x), z: 1 - 2 * (x * x + y * y) };
-    const right = { x: 1 - 2 * (y * y + z * z), z: 2 * (x * z - w * y) };
-    const level = Math.hypot(back.x, back.z);
-    // A head that looks straight up or down has no horizontal direction of view: its right side gives the turn
-    const yaw = level > 1e-6 ? Math.atan2(back.x, back.z) : Math.atan2(-right.z, right.x);
-    const pitch = Math.atan2(-back.y, level);
-    const [cy, sy, cp, sp] = [Math.cos(yaw / 2), Math.sin(yaw / 2), Math.cos(pitch / 2), Math.sin(pitch / 2)];
-    return {
-        position: {
-            x: head.position.x - PANEL_DISTANCE_M * back.x,
-            y: head.position.y - PANEL_DISTANCE_M * back.y,
-            z: head.position.z - PANEL_DISTANCE_M * back.z,
-        },
-        // The turn by `yaw` about the vertical, after the turn by `pitch` about the horizontal
-        orientation: { x: cy * sp, y: sy * cp, z: -sy * sp, w: cy * cp },
-    };
-}
-
 export class WebXRVideoPlayer {
+    // The width and the height in meters of the plane for a video of `aspect` (width over height)
+    static #panelSize(aspect) {
+        const width = 2 * PANEL_DISTANCE_M * Math.tan(PANEL_WIDTH_DEG * Math.PI / 360);
+        return { width, height: width / aspect };
+    }
+
+    // The place of the plane in front of `head` (an `XRRigidTransform`, or its `position` and `orientation`): on the line
+    // of view of the head, turned to the head, with its top edge level
+    static #panelInFront(head) {
+        const { x, y, z, w } = head.orientation;
+        // The third and the first column of the rotation matrix. The view looks along minus the third column
+        const back = { x: 2 * (x * z + w * y), y: 2 * (y * z - w * x), z: 1 - 2 * (x * x + y * y) };
+        const right = { x: 1 - 2 * (y * y + z * z), z: 2 * (x * z - w * y) };
+        const level = Math.hypot(back.x, back.z);
+        // A head that looks straight up or down has no horizontal direction of view: its right side gives the turn
+        const yaw = level > 1e-6 ? Math.atan2(back.x, back.z) : Math.atan2(-right.z, right.x);
+        const pitch = Math.atan2(-back.y, level);
+        const [cy, sy, cp, sp] = [Math.cos(yaw / 2), Math.sin(yaw / 2), Math.cos(pitch / 2), Math.sin(pitch / 2)];
+        return {
+            position: {
+                x: head.position.x - PANEL_DISTANCE_M * back.x,
+                y: head.position.y - PANEL_DISTANCE_M * back.y,
+                z: head.position.z - PANEL_DISTANCE_M * back.z,
+            },
+            // The turn by `yaw` about the vertical, after the turn by `pitch` about the horizontal
+            orientation: { x: cy * sp, y: sy * cp, z: -sy * sp, w: cy * cp },
+        };
+    }
+
     constructor() {
         this.videoTexture = null;
         this.videoMaterial = null;
@@ -108,7 +108,7 @@ export class WebXRVideoPlayer {
 
         // A plane of a fixed width, whose height follows the aspect of the video (see fitPlane)
         this.videoPlane = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.videoMaterial);
-        const { width, height } = panelSize(4 / 3);
+        const { width, height } = WebXRVideoPlayer.#panelSize(4 / 3);
         this.videoPlane.scale.set(width, height, 1);
 
         // Create a group to hold the video plane
@@ -124,7 +124,7 @@ export class WebXRVideoPlayer {
 
     fitPlane() {
         if (this.video.videoHeight === 0) return;
-        const { width, height } = panelSize(this.video.videoWidth / this.video.videoHeight);
+        const { width, height } = WebXRVideoPlayer.#panelSize(this.video.videoWidth / this.video.videoHeight);
         this.videoPlane.scale.set(width, height, 1);
     }
 
@@ -145,10 +145,20 @@ export class WebXRVideoPlayer {
     // `head` is the pose of the viewer in this frame. The plane keeps its place in the room until a recenter
     update(head) {
         if (!this.videoGroup || this.placed) return;
-        const { position, orientation } = panelInFront(head);
+        const { position, orientation } = WebXRVideoPlayer.#panelInFront(head);
         this.videoGroup.position.set(position.x, position.y, position.z);
         this.videoGroup.quaternion.set(orientation.x, orientation.y, orientation.z, orientation.w);
         this.placed = true;
+    }
+
+    // Place the plane from the head in `frame`, in the reference space that three.js (`xr`, `renderer.xr`) draws in.
+    // Until three.js presents a session, its space is null or the space of an earlier session
+    placeInFrame(xr, frame) {
+        if (!xr.isPresenting) return;
+        const space = xr.getReferenceSpace();
+        this.followOrigin(space);
+        const head = frame.getViewerPose(space);
+        if (head) this.update(head.transform);
     }
 
     applyMode() {

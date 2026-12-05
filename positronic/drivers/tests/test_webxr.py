@@ -281,33 +281,6 @@ def test_the_controller_stream_emits_a_sample_in_which_no_controller_is_tracked(
     assert buttons.emitted[1][1] == {webxr.LEFT: None, webxr.RIGHT: None}
 
 
-def test_the_socket_sends_the_hands_whose_buzz_count_grew_after_a_message_of_the_page_and_no_buzz_from_before_it(world):
-    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
-    served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
-    served.buttons._bind(RecordingEmitter(), clock=world.clock)
-    buzz = ManualCommandReceiver[dict[str, int]]()
-    served.buzz._bind(buzz)
-    controller = json.dumps(webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: RELEASED}))
-    buzz.push({webxr.LEFT: 3, webxr.RIGHT: 1})
-    with (
-        _served_webxr(webxr=served) as base,
-        ws_client.connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED) as ws,
-    ):
-        ws.send(controller)
-        with pytest.raises(TimeoutError):
-            ws.recv(timeout=0.3)
-        buzz.push({webxr.LEFT: 4, webxr.RIGHT: 1})
-        buzz.push({webxr.LEFT: 6, webxr.RIGHT: 2})
-        ws.send(controller)
-        assert json.loads(ws.recv(timeout=5)) == {webxr.BUZZ_FIELD: [webxr.LEFT]}
-        ws.send(controller)
-        # The left count grew by 2 since the last message: one buzz of each hand for each message, at most
-        assert json.loads(ws.recv(timeout=5)) == {webxr.BUZZ_FIELD: [webxr.LEFT, webxr.RIGHT]}
-        ws.send(controller)
-        with pytest.raises(TimeoutError):
-            ws.recv(timeout=0.3)
-
-
 def _sample(x: float) -> str:
     """A page message of a right controller at ``x`` along x of the headset."""
     return json.dumps(webxr.controller_message({webxr.RIGHT: Transform3D([x, 0, 0])}, {webxr.RIGHT: RELEASED}))
@@ -852,6 +825,33 @@ def test_the_banner_prints_the_page_url_with_the_pairing_key_in_its_fragment(cap
     with _served_webxr(webxr=served):
         pass
     assert f':{served.port}/#{webxr.PAIRING_FIELD}={_KEY} <<<' in capsys.readouterr().out
+
+
+def test_the_socket_sends_the_hands_whose_buzz_count_grew_after_a_message_of_the_page_and_no_buzz_from_before_it(world):
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
+    served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
+    served.buttons._bind(RecordingEmitter(), clock=world.clock)
+    buzz = ManualCommandReceiver[dict[str, int]]()
+    served.buzz._bind(buzz)
+    controller = json.dumps(webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: RELEASED}))
+    buzz.push({webxr.LEFT: 3, webxr.RIGHT: 1})
+    with (
+        _served_webxr(webxr=served) as base,
+        ws_client.connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED) as ws,
+    ):
+        ws.send(controller)
+        with pytest.raises(TimeoutError):
+            ws.recv(timeout=0.3)
+        buzz.push({webxr.LEFT: 4, webxr.RIGHT: 1})
+        buzz.push({webxr.LEFT: 6, webxr.RIGHT: 2})
+        ws.send(controller)
+        assert json.loads(ws.recv(timeout=5)) == {webxr.BUZZ_FIELD: [webxr.LEFT]}
+        ws.send(controller)
+        # The left count grew by 2 since the last message: one buzz of each hand for each message, at most
+        assert json.loads(ws.recv(timeout=5)) == {webxr.BUZZ_FIELD: [webxr.LEFT, webxr.RIGHT]}
+        ws.send(controller)
+        with pytest.raises(TimeoutError):
+            ws.recv(timeout=0.3)
 
 
 def _presses_of_a(world, connections: list[list[tuple[int, float]]]) -> list[int]:

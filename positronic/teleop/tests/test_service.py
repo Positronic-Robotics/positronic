@@ -1317,11 +1317,16 @@ def test_a_contact_of_each_arm_between_two_messages_of_the_page_buzzes_both_cont
         next(server)
         try:
             page = f'http://127.0.0.1:{port}'
-            _until_served(page + STATE_PATH, Future())
+            while True:
+                try:
+                    httpx.get(page + STATE_PATH).raise_for_status()
+                    break
+                except httpx.TransportError:
+                    next(server)  # It raises when the server thread stops
+                    time.sleep(0.05)
             pose = webxr.controller_message({webxr.RIGHT: geom.Transform3D()}, {webxr.RIGHT: _buttons()})
-            with ws_client.connect(
-                page.replace('http', 'ws') + webxr.CONTROLLER_PATH + f'?{webxr.PAIRING_FIELD}={PAIRING_KEY}'
-            ) as ws:
+            paired = f'?{webxr.PAIRING_FIELD}={PAIRING_KEY}'
+            with ws_client.connect(page.replace('http', 'ws') + webxr.CONTROLLER_PATH + paired) as ws:
                 ws.send(json.dumps(pose))
                 with pytest.raises(TimeoutError):
                     ws.recv(timeout=0.3)
@@ -2356,6 +2361,73 @@ QUEST_3 = ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-
 needs_node = pytest.mark.skipif(shutil.which('node') is None, reason='node runs the modules of the headset page')
 
 
+# The start of a node script that imports ``core.js`` from the URL in its first argument, as ``coreUrl``. The server
+# serves two modules of ``core.js``, and the script has a stand-in for each.
+_CORE_JS_STAND_INS = """
+    import { register } from 'node:module';
+    const coreUrl = process.argv[1];
+    const served = {
+      '/session-mode.js': 'export const SESSION_MODE = "immersive-ar";',
+      '/webxr-button.js':
+        'export class WebXRButton { constructor(o) { globalThis.xrButton = o; this.domElement = {} } setSession() {} }',
+    };
+    register('data:text/javascript,' + encodeURIComponent(`
+      const served = ${JSON.stringify(served)};
+      export async function resolve(specifier, context, next) {
+        if (specifier in served) {
+          return { url: 'data:text/javascript,' + encodeURIComponent(served[specifier]), shortCircuit: true };
+        }
+        return next(specifier, context);
+      }`));
+"""
+
+
+# The start of a node script that runs ``core.js`` with stand-ins: a socket, a page, three.js and an XR ``session``. The
+# socket keeps each message of the page in ``sent``, and each listener of the server messages in ``socketListeners``.
+_XR_SESSION_STAND_INS = (
+    _CORE_JS_STAND_INS
+    + """
+    const sent = [];
+    const socketListeners = [];
+    globalThis.WebSocket = class {
+      static OPEN = 1;
+      readyState = 1;
+      send(text) { sent.push(JSON.parse(text)); }
+      addEventListener(type, listener) { if (type === 'message') socketListeners.push(listener); }
+    };
+    const element = () => ({ appendChild() {}, classList: { add() {}, remove() {} } });
+    globalThis.window = {
+      location: { protocol: 'http:', host: 'page', hash: '' }, innerWidth: 1, innerHeight: 1, addEventListener() {},
+    };
+    globalThis.document = { body: element(), createElement: element, querySelector: () => null };
+    const matrix = () => ({ fromArray() {} });
+    globalThis.THREE = {
+      Scene: class { add() {} },
+      AmbientLight: class {},
+      PerspectiveCamera: class { matrix = matrix(); projectionMatrix = matrix(); updateMatrixWorld() {} },
+      WebGLRenderer: class {
+        xr = { setSession() {} };
+        domElement = {};
+        setSize() {}
+        setPixelRatio() {}
+        render() {}
+        getContext() { return { bindFramebuffer() {}, viewport() {} }; }
+      },
+    };
+    let nextFrame = null;
+    const session = {
+      inputSources: [],
+      renderState: { baseLayer: { getViewport: () => ({ x: 0, y: 0, width: 1, height: 1 }) } },
+      addEventListener() {},
+      requestReferenceSpace: async () => ({}),
+      requestAnimationFrame: callback => { nextFrame = callback; },
+    };
+    const xr = { isSessionSupported: async () => true, requestSession: async () => session };
+    Object.defineProperty(globalThis, 'navigator', { value: { xr }, configurable: true });
+"""
+)
+
+
 def _run_page_module(module: str, script: str, data: object) -> Any:
     """The JSON that ``script`` prints under node for ``data`` on its input, with the URL of page ``module`` as its
     first argument."""
@@ -2392,9 +2464,9 @@ def _press_counts(frames: list[list[bool]]) -> list[list[int]]:
     return _run_page_module('press-count.js', script, frames)
 
 
-def _buzzes(hands: list[str]) -> list[list]:
-    """The buzz that ``buzz`` of the headset page asks of each controller of a session with a left controller that
-    has a haptic actuator, and a right controller that has only a vibration actuator."""
+def _buzzes(message: dict) -> list[list]:
+    """The buzz that ``buzz`` of the headset page asks for ``message`` of the server of each controller of a session
+    with a left controller that has a haptic actuator, and a right controller that has only a vibration actuator."""
     script = """
     const { buzz } = await import(process.argv[1]);
     let input = '';
@@ -2412,24 +2484,26 @@ def _buzzes(hands: list[str]) -> list[list]:
     buzz(session, JSON.parse(input));
     console.log(JSON.stringify(asked));
     """
-    return _run_page_module('haptics.js', script, hands)
+    return _run_page_module('haptics.js', script, message)
 
 
 @needs_node
 def test_the_headset_page_buzzes_only_the_controllers_that_a_buzz_names_with_the_actuator_that_each_has():
-    assert _buzzes([webxr.RIGHT]) == [[webxr.RIGHT, 'dual-rumble', 0.8, 80]]
-    assert _buzzes([webxr.LEFT, webxr.RIGHT]) == [[webxr.LEFT, 'pulse', 0.8, 80], [webxr.RIGHT, 'dual-rumble', 0.8, 80]]
-    assert _buzzes([]) == []
+    both = [[webxr.LEFT, 'pulse', 0.8, 80], [webxr.RIGHT, 'dual-rumble', 0.8, 80]]
+    assert _buzzes({webxr.BUZZ_FIELD: [webxr.RIGHT]}) == [[webxr.RIGHT, 'dual-rumble', 0.8, 80]]
+    assert _buzzes({webxr.BUZZ_FIELD: [webxr.LEFT, webxr.RIGHT]}) == both
+    assert _buzzes({webxr.BUZZ_FIELD: []}) == []
+    assert _buzzes({webxr.SIGNAL_FIELD: {}}) == []
 
 
-def _buzzes_of_core(messages: list[dict]) -> list:
-    """What ``onBuzz`` of ``startXRApp`` gets for each of ``messages`` of the server, before and in the session."""
+def _messages_of_core(messages: list[dict]) -> list:
+    """What ``onMessage`` of ``startXRApp`` gets for each of ``messages`` of the server, before and in the session."""
     script = (
-        _FAKE_XR
+        _XR_SESSION_STAND_INS
         + """
     const { startXRApp } = await import(coreUrl);
     const got = [];
-    startXRApp({ onBuzz: (buzzed, hands) => got.push([buzzed === session, hands]) });
+    startXRApp({ onMessage: (gotSession, message) => got.push([gotSession === session, message]) });
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
     const deliver = () => {
@@ -2448,87 +2522,15 @@ def _buzzes_of_core(messages: list[dict]) -> list:
 
 
 @needs_node
-def test_the_headset_page_passes_each_buzz_of_the_server_to_its_hook_only_in_the_session():
+def test_the_xr_app_passes_each_message_of_the_server_to_its_hook_only_in_the_session():
     messages = [{webxr.BUZZ_FIELD: [webxr.RIGHT]}, {webxr.SIGNAL_FIELD: {}}]
-    assert _buzzes_of_core(messages) == [[True, [webxr.RIGHT]]]
+    assert _messages_of_core(messages) == [[True, message] for message in messages]
 
 
 @needs_node
 def test_the_headset_page_counts_each_press_of_a_button_once():
     frames = [[False, False], [True, False], [True, False], [False, True], [True, True], [False, False]]
     assert _press_counts(frames) == [[0, 0], [1, 0], [1, 0], [1, 1], [2, 1], [2, 1]]
-
-
-# The start of a node script that imports ``core.js`` from the URL in its first argument, as ``coreUrl``. The server
-# serves two modules of ``core.js``, and the script has a stand-in for each.
-_CORE_JS_STAND_INS = """
-    import { register } from 'node:module';
-    const coreUrl = process.argv[1];
-    const served = {
-      '/session-mode.js': 'export const SESSION_MODE = "immersive-ar";',
-      '/webxr-button.js':
-        'export class WebXRButton { constructor(o) { globalThis.xrButton = o; this.domElement = {} } setSession() {} }',
-    };
-    register('data:text/javascript,' + encodeURIComponent(`
-      const served = ${JSON.stringify(served)};
-      export async function resolve(specifier, context, next) {
-        if (specifier in served) {
-          return { url: 'data:text/javascript,' + encodeURIComponent(served[specifier]), shortCircuit: true };
-        }
-        return next(specifier, context);
-      }`));
-"""
-
-
-# A fake browser for ``startXRApp`` of ``core.js``, whose URL is the first argument: a fake XR session (``session``)
-# with a fake reference space (``refSpace``), a fake WebSocket that keeps each message in ``sent``, and the button of
-# the page as ``globalThis.xrButton``
-_FAKE_XR = (
-    _CORE_JS_STAND_INS
-    + """
-    const sent = [];
-    // The listeners of the messages of the server on the socket
-    const socketListeners = [];
-    globalThis.WebSocket = class {
-      static OPEN = 1;
-      readyState = 1;
-      send(text) { sent.push(JSON.parse(text)); }
-      addEventListener(type, listener) { if (type === 'message') socketListeners.push(listener); }
-    };
-    const element = () => ({ appendChild() {}, classList: { add() {}, remove() {} } });
-    globalThis.window = {
-      location: { protocol: 'http:', host: 'page', hash: '' }, innerWidth: 1, innerHeight: 1, addEventListener() {},
-    };
-    globalThis.document = { body: element(), createElement: element, querySelector: () => null };
-    const matrix = () => ({ fromArray() {} });
-    globalThis.THREE = {
-      Scene: class { add() {} },
-      AmbientLight: class {},
-      PerspectiveCamera: class { matrix = matrix(); projectionMatrix = matrix(); updateMatrixWorld() {} },
-      WebGLRenderer: class {
-        xr = { setSession() {} };
-        domElement = {};
-        setSize() {}
-        setPixelRatio() {}
-        render() {}
-        getContext() { return { bindFramebuffer() {}, viewport() {} }; }
-      },
-    };
-    let nextFrame = null;
-    const refSpace = { listeners: {}, addEventListener(type, listener) { this.listeners[type] = listener; } };
-    const session = {
-      inputSources: [],
-      renderState: { baseLayer: { getViewport: () => ({ x: 0, y: 0, width: 1, height: 1 }) } },
-      addEventListener() {},
-      requestReferenceSpace: async () => refSpace,
-      requestAnimationFrame: callback => { nextFrame = callback; },
-    };
-    const xr = { isSessionSupported: async () => true, requestSession: async () => session };
-    Object.defineProperty(globalThis, 'navigator', { value: { xr }, configurable: true });
-    const storage = { getItem: () => null, setItem() {} };
-    Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true });
-"""
-)
 
 
 def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] | None]:
@@ -2539,8 +2541,9 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     The frame loop of ``startXRApp`` in ``core.js`` runs each frame, in a fake XR session with a fake WebSocket. The
     page hooks are those of the headset page."""
     script = (
-        _FAKE_XR
+        _XR_SESSION_STAND_INS
         + """
+
     const { controllerSample, startXRApp } = await import(coreUrl);
     const { PressCounter, controllerInFrame, countPresses } = await import(new URL('press-count.js', coreUrl));
     const counters = { left: new PressCounter(), right: new PressCounter() };
@@ -2580,31 +2583,6 @@ def _presses_in_frames(frames: list[tuple[list[bool], str]]) -> list[list[int] |
     """
     )
     return _run_page_module('core.js', script, frames)
-
-
-def _new_origins_at_start_and_reset() -> list[int]:
-    """The number of calls of the ``onNewOrigin`` hook of ``startXRApp`` when the XR session starts, and after its
-    reference space resets."""
-    script = (
-        _FAKE_XR
-        + """
-    const { startXRApp } = await import(coreUrl);
-    let origins = 0;
-    startXRApp({ onNewOrigin: () => { origins += 1; } });
-    await globalThis.xrButton.onRequestSession();
-    await new Promise(resolve => setTimeout(resolve));
-    const read = [origins];
-    refSpace.listeners.reset();
-    read.push(origins);
-    console.log(JSON.stringify(read));
-    """
-    )
-    return _run_page_module('core.js', script, [])
-
-
-@needs_node
-def test_the_headset_page_gets_a_new_origin_at_the_start_of_the_session_and_at_a_reset_of_the_reference_space():
-    assert _new_origins_at_start_and_reset() == [1, 2]
 
 
 class _PageEvent(StrEnum):
@@ -2742,7 +2720,11 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
     """The place and the size of the video panel of the headset page after each of ``steps``. A step is ``{'head':
     <viewer pose>}`` for a frame, ``{'recenter': True}`` for a recenter, or ``{'video': [width, height]}`` for a video
     of a new size. A step can also carry ``{'origin': <name>}``, the reference space of its frame, before the head, and
-    ``{'reset': <name>}``, a reset of that space before the frame."""
+    ``{'reset': <name>}``, a reset of that space before the frame.
+
+    A step ``{'xr_frame': {'session': <name>, 'three': <name>, 'presenting': <bool>, 'head': <viewer pose>}}`` is a
+    frame of the headset page: the frame of the session whose space is ``session``, with a fake three.js that holds the
+    space ``three``. The frame gives the head only in the space of its own session."""
     script = """
     const { WebXRVideoPlayer } = await import(process.argv[1]);
     // The player logs its steps; the output is only the panels
@@ -2802,6 +2784,17 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
       if (step.reset) space(step.reset).listeners.reset();
       if (step.origin) player.followOrigin(space(step.origin));
       if (step.head) player.update(step.head);
+      if (step.xr_frame) {
+        const { session, three, presenting, head } = step.xr_frame;
+        const xr = { isPresenting: presenting, getReferenceSpace: () => space(three) };
+        const frame = {
+          getViewerPose(refSpace) {
+            if (refSpace !== space(session)) throw new Error('The space is not of the session of the frame');
+            return { transform: head };
+          },
+        };
+        player.placeInFrame(xr, frame);
+      }
       if (step.recenter) player.recenter();
       if (step.video) {
         [video.videoWidth, video.videoHeight] = step.video;
@@ -2861,6 +2854,19 @@ def test_the_headset_panel_moves_in_front_of_the_head_at_a_new_reference_space_a
     ]
     places = [_place(panel) for panel in _panel_after_each(steps)]
     assert places == [_in_front(first, 0), _in_front(first, 0), _in_front(second, 60), _in_front(third, -45)]
+
+
+@needs_node
+def test_the_headset_panel_waits_for_three_js_to_present_a_new_session_before_it_moves():
+    first, second = (0, 1.6, 0), (0.5, 1.5, 0.3)
+    steps = [
+        {'xr_frame': {'session': 'a', 'three': 'a', 'presenting': True, 'head': _head(first)}},
+        # three.js keeps the space of the earlier session until the space of the new session arrives
+        {'xr_frame': {'session': 'b', 'three': 'a', 'presenting': False, 'head': _head(second, yaw=60)}},
+        {'xr_frame': {'session': 'b', 'three': 'b', 'presenting': True, 'head': _head(second, yaw=60)}},
+    ]
+    places = [_place(panel) for panel in _panel_after_each(steps)]
+    assert places == [_in_front(first, 0), _in_front(first, 0), _in_front(second, 60)]
 
 
 @needs_node

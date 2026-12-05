@@ -3,7 +3,7 @@ from collections.abc import Sequence
 import numpy as np
 import pytest
 
-from positronic.teleop.contact import ContactChange, ContactSense
+from positronic.teleop.contact import ContactChange, ContactSense, ContactUpdate
 
 # A force estimate that is not zero with no contact, as the Franka gives with a gripper on it
 OFFSET = np.array([3.0, -2.0, 5.0, 0.1, 0.2, 0.3])
@@ -22,10 +22,10 @@ def _sense() -> ContactSense:
 
 def _start_frames(sense: ContactSense, pushes: Sequence[float | None]) -> list[int]:
     """The frames of ``pushes``, one each ``STEP_SEC``, in which a contact started. None is a frame with control off."""
-    changes = [
+    updates = [
         sense.update(index * STEP_SEC, None if push is None else _wrench(push)) for index, push in enumerate(pushes)
     ]
-    return [index for index, change in enumerate(changes) if change is ContactChange.STARTED]
+    return [index for index, update in enumerate(updates) if update.contact is ContactChange.STARTED]
 
 
 def _hold(push: float, seconds: float) -> list[float]:
@@ -74,6 +74,10 @@ def test_a_contact_ends_only_below_half_the_limit_so_a_force_near_the_limit_star
     assert _start_frames(_sense(), pushes) == [50, 56]
 
 
+def test_a_change_of_exactly_half_the_limit_keeps_the_contact():
+    assert _start_frames(_sense(), _hold(0.0, 0.5) + [11.0, 5.0, 11.0]) == [50]
+
+
 def test_control_off_forgets_the_contact():
     pushes = _hold(0.0, 0.5) + _hold(12.0, 0.05) + [None] + _hold(0.0, 0.05) + _hold(12.0, 0.05)
     assert _start_frames(_sense(), pushes) == [50, 61]
@@ -87,15 +91,32 @@ def test_the_window_counts_by_the_instant_of_the_frames_not_by_their_number():
     sense = _sense()
     # A step of 12 N in 0.1 s, in 100 frames 1 ms apart: 30 frames span only 3.6 N of it
     pushes = np.linspace(0.0, 12.0, 101)
-    changes = [sense.update(index * 0.001, _wrench(push)) for index, push in enumerate(pushes)]
-    assert changes.count(ContactChange.STARTED) == 1
+    updates = [sense.update(index * 0.001, _wrench(push)) for index, push in enumerate(pushes)]
+    assert [update.contact for update in updates].count(ContactChange.STARTED) == 1
+
+
+def _starts_after_a_pause(pushes: Sequence[float]) -> list[int]:
+    """The frames of ``pushes`` in which a contact started. The frames come one each ``STEP_SEC`` after 0.5 s of frames
+    with no push and a pause of 2 s with control on."""
+    sense = _sense()
+    _start_frames(sense, _hold(0.0, 0.5))
+    updates = [sense.update(2.5 + index * STEP_SEC, _wrench(push)) for index, push in enumerate(pushes)]
+    return [index for index, update in enumerate(updates) if update.contact is ContactChange.STARTED]
+
+
+def test_a_drift_during_a_pause_longer_than_the_window_starts_no_contact():
+    assert _starts_after_a_pause(_hold(20.0, 0.5)) == []
+
+
+def test_a_fast_step_after_a_pause_longer_than_the_window_starts_one_contact():
+    assert _starts_after_a_pause(_hold(20.0, 0.5) + [32.0] + _hold(32.0, 0.5)) == [50]
 
 
 def test_the_torque_of_the_wrench_does_not_count():
     sense = _sense()
-    assert sense.update(0.0, OFFSET) is ContactChange.NONE
-    assert sense.update(0.01, OFFSET + np.array([0.0, 0.0, 0.0, 50.0, 50.0, 50.0])) is ContactChange.NONE
-    assert sense.change == 0.0
+    assert sense.update(0.0, OFFSET) == ContactUpdate(ContactChange.NONE, 0.0)
+    torque = OFFSET + np.array([0.0, 0.0, 0.0, 50.0, 50.0, 50.0])
+    assert sense.update(0.01, torque) == ContactUpdate(ContactChange.NONE, 0.0)
 
 
 @pytest.mark.parametrize('force', [0.0, -1.0, float('nan'), float('inf')])
@@ -110,12 +131,9 @@ def test_a_window_that_is_not_finite_and_positive_is_refused(window_sec):
         ContactSense(10.0, window_sec)
 
 
-def test_the_change_is_the_change_of_the_force_within_the_window_in_the_last_frame():
+def test_each_update_gives_the_change_of_the_force_within_the_window_in_its_frame():
     sense = _sense()
     sense.update(0.0, _wrench(0.0))
-    sense.update(0.1, _wrench(4.0))
-    assert sense.change == pytest.approx(4.0)
-    sense.update(0.5, _wrench(4.0))
-    assert sense.change == pytest.approx(0.0)
-    sense.update(0.6, None)
-    assert sense.change == 0.0
+    assert sense.update(0.1, _wrench(4.0)).force_change == pytest.approx(4.0)
+    assert sense.update(0.5, _wrench(4.0)).force_change == pytest.approx(0.0)
+    assert sense.update(0.6, None).force_change == 0.0

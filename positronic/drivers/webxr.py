@@ -392,10 +392,10 @@ class WebXR(pimm.ControlSystem):
     - `/ws`              -> JSON controller stream from client to server. The query has the pairing key, and the
                             server closes a client with no key or a wrong key with ``NOT_PAIRED_CODE``. A message
                             with a ``webrtc`` field carries a WebRTC setup message of the video
-                            (``positronic.drivers.webrtc``), in both directions.
-                            After a message of the page, a message with a ``buzz`` field names the controllers whose
-                            ``buzz`` count grew since the last message of the socket. It names a controller once, also
-                            when its count grew by more than one
+                            (``positronic.drivers.webrtc``), in both directions. After a message of the page, a
+                            message with a ``buzz`` field names the controllers whose ``buzz`` count grew since the
+                            last message of the socket. It names a controller once, also when its count grew by more
+                            than one
     - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
     - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`
 
@@ -474,11 +474,6 @@ class WebXR(pimm.ControlSystem):
             return None
         return msg
 
-    def _buzz_counts(self) -> dict[str, int]:
-        """The last count of the buzzes of each hand, or no hand before the first count."""
-        message = self.buzz.read()
-        return {} if message is None else dict(message.data)
-
     @staticmethod
     def _file_route(path):
         """A route handler that serves the file at ``path``."""
@@ -549,8 +544,14 @@ class WebXR(pimm.ControlSystem):
             logger.info('WebSocket connection accepted')
             presses = _ConnectionPresses(self.stale_limit)
             peer: VideoPeer | None = None
+
+            def buzz_counts() -> dict[str, int]:
+                """The last count of the buzzes of each hand, or no hand before the first count."""
+                message = self.buzz.read()
+                return {} if message is None else dict(message.data)
+
             # A buzz from before the connection does not reach the page
-            buzzed = self._buzz_counts()
+            buzzed = buzz_counts()
 
             async def send_signal(message: dict[str, Any]) -> None:
                 await websocket.send_json({SIGNAL_FIELD: message})
@@ -561,7 +562,7 @@ class WebXR(pimm.ControlSystem):
                     try:
                         # Use asyncio.wait_for with timeout to avoid blocking indefinitely
                         data = await asyncio.wait_for(websocket.receive_json(), timeout=1)
-                        counts = self._buzz_counts()
+                        counts = buzz_counts()
                         hands = [hand for hand, count in counts.items() if count > buzzed.get(hand, count)]
                         buzzed = counts
                         if hands:
