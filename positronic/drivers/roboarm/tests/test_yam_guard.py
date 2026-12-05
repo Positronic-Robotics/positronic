@@ -203,33 +203,38 @@ CONFIG_SIDES = {
 }
 
 
-def _boxes_given(monkeypatch) -> list:
-    """The list of the ``box`` of each ``yam.Robot`` that the test builds after this call, in build order."""
-    boxes, build = [], yam.Robot
+def _boxes_given(monkeypatch) -> dict:
+    """The ``box`` of each ``yam.Robot`` that the test builds after this call, by the channel of the arm."""
+    boxes, build = {}, yam.Robot
 
-    def recording(*args, **kwargs):
-        boxes.append(kwargs['box'])
-        return build(*args, **kwargs)
+    def recording(channel, **kwargs):
+        boxes[channel] = kwargs['box']
+        return build(channel, **kwargs)
 
     monkeypatch.setattr(yam, 'Robot', recording)
     return boxes
 
 
+def _bimanual(rig, name: str, **overrides):
+    """``rig`` with no camera, its arms on the channels ``{name}-left`` and ``{name}-right``."""
+    return rig.override(cameras={}, left_channel=f'{name}-left', right_channel=f'{name}-right', **overrides)
+
+
 def test_the_yam_configs_give_each_arm_the_box_that_they_name(monkeypatch):
     box = roboarm_cfg.yam_box.override(sides=CONFIG_SIDES)
     boxes = _boxes_given(monkeypatch)
-    roboarm_cfg.yam.override(base_pose=harness.RIGHT_MOUNT, box=box).instantiate()
-    embodiment_cfg.yam_bimanual.override(cameras={}, **{f'box.{keys.RIGHT_ARM}': box}).instantiate()
-    assert boxes == [BOX, None, BOX]
+    roboarm_cfg.yam.override(channel='single', base_pose=harness.RIGHT_MOUNT, box=box).instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual, 'pair', **{f'box.{keys.RIGHT_ARM}': box}).instantiate()
+    assert boxes == {'single': BOX, 'pair-left': None, 'pair-right': BOX}
     assert box.override(rigid_margin_m=0.02).instantiate().margin == 0.02
 
 
 def test_the_yam_configs_give_no_arm_a_box_by_default(monkeypatch):
     boxes = _boxes_given(monkeypatch)
-    roboarm_cfg.yam.instantiate()
-    for rig in (embodiment_cfg.yam_bimanual, embodiment_cfg.yam_bimanual_yambox):
-        rig.override(cameras={}).instantiate()
-    assert boxes == [None] * 5
+    roboarm_cfg.yam.override(channel='single').instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual, 'pair').instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual_yambox, 'yambox').instantiate()
+    assert boxes == dict.fromkeys(['single', 'pair-left', 'pair-right', 'yambox-left', 'yambox-right'])
 
 
 def test_a_yam_box_config_with_a_side_that_is_no_box_side_raises():
