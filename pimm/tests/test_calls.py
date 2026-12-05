@@ -180,6 +180,23 @@ class Deaf(ControlSystem):
         yield Sleep(0.001)
 
 
+class GripSource(ControlSystem):
+    """Calls ``add`` once, emits two grip values, then says it is done and waits for the World to stop."""
+
+    def __init__(self):
+        self.add = ControlSystemCaller[tuple[int, int], int](self)
+        self.grip = ControlSystemEmitter[float](self)
+        self.done = ControlSystemEmitter[bool](self)
+
+    def run(self, should_stop, clock):
+        self.add((1, 2))
+        for value in (0.1, 0.2):
+            self.grip.emit(value)
+        self.done.emit(True)
+        while not should_stop.value:
+            yield Sleep(0.001)
+
+
 @contextmanager
 def _sigint_inside_the_next_manager_call() -> Iterator[None]:
     """Send SIGINT once the next manager call of this thread has sent its request, before it reads the reply."""
@@ -197,23 +214,6 @@ def _sigint_inside_the_next_manager_call() -> Iterator[None]:
         yield
     finally:
         Connection.recv = recv
-
-
-class GripSource(ControlSystem):
-    """Calls ``add`` once, emits two grip values, then says it is done and waits for the World to stop."""
-
-    def __init__(self):
-        self.add = ControlSystemCaller[tuple[int, int], int](self)
-        self.grip = ControlSystemEmitter[float](self)
-        self.done = ControlSystemEmitter[bool](self)
-
-    def run(self, should_stop, clock):
-        self.add((1, 2))
-        for value in (0.1, 0.2):
-            self.grip.emit(value)
-        self.done.emit(True)
-        while not should_stop.value:
-            yield Sleep(0.001)
 
 
 class GripReader(ControlSystem):
