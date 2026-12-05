@@ -12,6 +12,7 @@ from positronic.cfg import embodiment
 from positronic.cfg.eval.real import trossen as trossen_eval
 from positronic.cfg.hardware import camera, roboarm
 from positronic.dataset.serializers import Serializers
+from positronic.drivers.camera.linux_video import LinuxVideo
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
@@ -93,6 +94,13 @@ def test_loading_the_configs_imports_no_yam_code():
     assert loaded.strip() == '[]'
 
 
+D405_SERIALS = {
+    keys.EXTERIOR_IMAGE: (camera.YAM_TOP_D405_SERIAL_ENV, '41'),
+    keys.WRIST_LEFT_IMAGE: (camera.YAM_WRIST_LEFT_D405_SERIAL_ENV, '42'),
+    keys.WRIST_RIGHT_IMAGE: (camera.YAM_WRIST_RIGHT_D405_SERIAL_ENV, '43'),
+}
+
+
 @pytest.mark.parametrize(
     'rig, d405_cameras',
     [
@@ -102,19 +110,19 @@ def test_loading_the_configs_imports_no_yam_code():
     ids=['all', 'wrists'],
 )
 def test_a_yambox_with_d405_cameras_records_and_readies_each_camera_of_the_yambox(monkeypatch, rig, d405_cameras):
-    for serial_env in (
-        camera.YAM_TOP_D405_SERIAL_ENV,
-        camera.YAM_WRIST_LEFT_D405_SERIAL_ENV,
-        camera.YAM_WRIST_RIGHT_D405_SERIAL_ENV,
-    ):
-        monkeypatch.setenv(serial_env, '1')
+    for serial_env, serial in D405_SERIALS.values():
+        monkeypatch.setenv(serial_env, serial)
     monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
     names = set(embodiment.yam_bimanual_yambox.kwargs['cameras'])
 
-    assert {name for name, cfg in rig.kwargs['cameras'].items() if cfg.target is camera.d405_from_env.target} == (
-        d405_cameras
-    )
     built = rig.instantiate()
+    sources = {name: obs.source.owner for name, obs in built.observations.items() if name in names}
+    assert {name for name, source in sources.items() if isinstance(source, LinuxVideo)} == d405_cameras
+    for name in d405_cameras:
+        _, serial = D405_SERIALS[name]
+        source = sources[name]
+        assert source.device_path == camera.D405_COLOR_DEVICE.format(serial=serial)
+        assert (source.width, source.height, source.fps, source.pixel_format) == (640, 480, 30, 'YUYV')
     assert {name: obs.serializer for name, obs in built.observations.items() if name in names} == dict.fromkeys(
         names, Serializers.camera_images
     )
