@@ -203,21 +203,33 @@ CONFIG_SIDES = {
 }
 
 
-def test_the_yam_configs_give_each_arm_the_box_that_they_name():
+def _boxes_given(monkeypatch) -> list:
+    """The ``box`` that each ``yam.Robot`` built from now on gets, in build order."""
+    boxes, build = [], yam.Robot
+
+    def recording(*args, **kwargs):
+        boxes.append(kwargs['box'])
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(yam, 'Robot', recording)
+    return boxes
+
+
+def test_the_yam_configs_give_each_arm_the_box_that_they_name(monkeypatch):
     box = roboarm_cfg.yam_box.override(sides=CONFIG_SIDES)
-    single = roboarm_cfg.yam.override(base_pose=harness.RIGHT_MOUNT, box=box).instantiate()
-    bimanual = embodiment_cfg.yam_bimanual.override(cameras={}, **{f'box.{keys.RIGHT_ARM}': box}).instantiate()
-    arms = [system for system in bimanual.control_systems if isinstance(system, yam.Robot)]
-    assert single._guard_box == BOX
-    assert [arm._guard_box for arm in arms] == [None, BOX]
+    boxes = _boxes_given(monkeypatch)
+    roboarm_cfg.yam.override(base_pose=harness.RIGHT_MOUNT, box=box).instantiate()
+    embodiment_cfg.yam_bimanual.override(cameras={}, **{f'box.{keys.RIGHT_ARM}': box}).instantiate()
+    assert boxes == [BOX, None, BOX]
     assert box.override(rigid_margin_m=0.02).instantiate().margin == 0.02
 
 
-def test_the_yam_configs_give_no_arm_a_box_by_default():
-    arms = [roboarm_cfg.yam.instantiate()]
+def test_the_yam_configs_give_no_arm_a_box_by_default(monkeypatch):
+    boxes = _boxes_given(monkeypatch)
+    roboarm_cfg.yam.instantiate()
     for rig in (embodiment_cfg.yam_bimanual, embodiment_cfg.yam_bimanual_yambox):
-        arms += [s for s in rig.override(cameras={}).instantiate().control_systems if isinstance(s, yam.Robot)]
-    assert [arm._guard_box for arm in arms] == [None] * 5
+        rig.override(cameras={}).instantiate()
+    assert boxes == [None] * 5
 
 
 def test_a_yam_box_config_with_a_side_that_is_no_box_side_raises():
