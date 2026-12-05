@@ -31,9 +31,9 @@ class ContactSense:
 
     A contact starts when the force on the gripper changes by more than ``force`` newtons from the oldest frame that is
     not older than ``window_sec`` seconds. So a slow drift of the force estimate does not count. A stream slower than
-    one frame in each window does not buzz. A frame with a force that is not finite does not count. The contact ends
-    when that change falls below half of ``force``. A change that brings the force nearer to the force before the last
-    contact is a release, not a start.
+    one frame in each window does not buzz. A frame with an all-zero wrench or a force that is not finite does not
+    count. The contact ends when that change falls below half of ``force``. A change that brings the force nearer to the
+    force before the last contact is a release, not a start.
     """
 
     def __init__(self, force: float, window_sec: float):
@@ -53,6 +53,9 @@ class ContactSense:
         if wrench is None:
             self._samples.clear()
             self._base, self._touching = None, False
+            return ContactUpdate(ContactChange.NONE, 0.0, non_finite_force=False)
+        # A Franka sends an all-zero wrench for no estimate (`robot_state.ee_wrench` in docs/connect-your-model.md)
+        if not np.any(wrench):
             return ContactUpdate(ContactChange.NONE, 0.0, non_finite_force=False)
         force = np.asarray(wrench, dtype=np.float64)[:3]
         if not np.isfinite(force).all():

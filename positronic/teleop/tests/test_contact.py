@@ -123,6 +123,16 @@ def test_a_force_that_is_not_finite_is_skipped_and_a_later_fast_step_starts_one_
     assert all(np.isfinite(update.force_change) and not update.non_finite_force for update in updates)
 
 
+def test_an_all_zero_wrench_is_no_sample_so_entering_and_leaving_it_under_a_load_starts_no_contact():
+    """A Franka sends six zeros when it has no estimate. The arm holds a load of 12 N before and after."""
+    load = [_wrench(12.0)] * 50
+    wrenches = load + [np.zeros(6)] * 20 + load + [_wrench(24.0)] * 50
+    sense = _sense()
+    updates = [sense.update(index * STEP_SEC, wrench) for index, wrench in enumerate(wrenches)]
+    assert [index for index, update in enumerate(updates) if update.contact is ContactChange.STARTED] == [120]
+    assert all(update == ContactUpdate(ContactChange.NONE, 0.0, non_finite_force=False) for update in updates[50:70])
+
+
 def test_the_torque_of_the_wrench_does_not_count():
     sense = _sense()
     assert sense.update(0.0, OFFSET) == ContactUpdate(ContactChange.NONE, 0.0, non_finite_force=False)
