@@ -71,8 +71,8 @@ def test_the_state_reports_a_blocking_move_that_the_guard_cut_at_its_side():
 
 
 def test_the_state_reports_the_deepest_pass_of_the_arm_past_a_side_where_it_reads():
-    """Joint 1 reads 1.2 rad toward the other arm from where it sits, so the arm reads past the mid plane."""
-    faults = harness.Faults(encoder_offset_rad=(-1.2, 0.0, 0.0, 0.0, 0.0, 0.0))
+    """The arm sits at zero and reads at the joints of ``ACROSS``, past the mid plane."""
+    faults = harness.Faults(encoder_offset_rad=tuple(ACROSS.positions.tolist()))
     trace = harness.run_case(harness.Case(0, (), faults, duration_s=1.0), base_pose=harness.RIGHT_MOUNT, box=BOX)
     assert trace.guard is not None
     assert trace.guard.deepest[BoxSide.LEFT] > 0.05
