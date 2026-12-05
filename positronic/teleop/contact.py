@@ -1,6 +1,7 @@
 """Find the start of a contact of an arm from the force on its gripper, so that its controller can buzz."""
 
 from collections import deque
+from dataclasses import dataclass
 from enum import Enum
 
 import numpy as np
@@ -13,6 +14,14 @@ class ContactChange(Enum):
 
     NONE = 'none'
     STARTED = 'started'
+
+
+@dataclass(frozen=True)
+class ContactUpdate:
+    """What one frame does to the contact of an arm, and the change of the force within the window in newtons."""
+
+    contact: ContactChange
+    force_change: float
 
 
 class ContactSense:
@@ -34,16 +43,14 @@ class ContactSense:
         # The force before the last contact, or at the first frame of control before the first contact
         self._base: np.ndarray | None = None
         self._touching = False
-        # The change of the force within the window in the last frame, in newtons
-        self.change = 0.0
 
-    def update(self, now: float, wrench: np.ndarray | None) -> ContactChange:
+    def update(self, now: float, wrench: np.ndarray | None) -> ContactUpdate:
         """Take the wrench of the arm in the frame at the instant ``now`` in seconds, the force first: None while
         control is off."""
         if wrench is None:
             self._samples.clear()
-            self._base, self._touching, self.change = None, False, 0.0
-            return ContactChange.NONE
+            self._base, self._touching = None, False
+            return ContactUpdate(ContactChange.NONE, 0.0)
         force = np.asarray(wrench, dtype=np.float64)[:3]
         if self._base is None:
             self._base = force
@@ -51,12 +58,12 @@ class ContactSense:
         while self._samples[0][0] < now - self.window_sec:
             self._samples.popleft()
         before = self._samples[0][1]
-        self.change = float(np.linalg.norm(force - before))
+        change = float(np.linalg.norm(force - before))
         if self._touching:
-            self._touching = self.change >= self.force / 2
-            return ContactChange.NONE
+            self._touching = change >= self.force / 2
+            return ContactUpdate(ContactChange.NONE, change)
         release = np.linalg.norm(force - self._base) < np.linalg.norm(before - self._base)
-        if self.change <= self.force or release:
-            return ContactChange.NONE
+        if change <= self.force or release:
+            return ContactUpdate(ContactChange.NONE, change)
         self._base, self._touching = before, True
-        return ContactChange.STARTED
+        return ContactUpdate(ContactChange.STARTED, change)
