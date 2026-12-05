@@ -112,11 +112,22 @@ def test_a_fast_step_after_a_pause_longer_than_the_window_starts_one_contact():
     assert _starts_after_a_pause(_hold(20.0, 0.5) + [32.0] + _hold(32.0, 0.5)) == [50]
 
 
+@pytest.mark.parametrize('bad', [float('nan'), float('inf'), -float('inf')])
+def test_a_force_that_is_not_finite_is_skipped_and_a_later_fast_step_starts_one_contact(bad):
+    sense = _sense()
+    _start_frames(sense, _hold(0.0, 0.5))
+    assert sense.update(0.5, _wrench(bad)) == ContactUpdate(ContactChange.NONE, 0.0, non_finite_force=True)
+    pushes = _hold(0.0, 0.5) + [12.0] + _hold(12.0, 0.5)
+    updates = [sense.update(0.51 + index * STEP_SEC, _wrench(push)) for index, push in enumerate(pushes)]
+    assert [index for index, update in enumerate(updates) if update.contact is ContactChange.STARTED] == [50]
+    assert all(np.isfinite(update.force_change) and not update.non_finite_force for update in updates)
+
+
 def test_the_torque_of_the_wrench_does_not_count():
     sense = _sense()
-    assert sense.update(0.0, OFFSET) == ContactUpdate(ContactChange.NONE, 0.0)
+    assert sense.update(0.0, OFFSET) == ContactUpdate(ContactChange.NONE, 0.0, non_finite_force=False)
     torque = OFFSET + np.array([0.0, 0.0, 0.0, 50.0, 50.0, 50.0])
-    assert sense.update(0.01, torque) == ContactUpdate(ContactChange.NONE, 0.0)
+    assert sense.update(0.01, torque) == ContactUpdate(ContactChange.NONE, 0.0, non_finite_force=False)
 
 
 @pytest.mark.parametrize('force', [0.0, -1.0, float('nan'), float('inf')])

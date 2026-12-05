@@ -18,10 +18,12 @@ class ContactChange(Enum):
 
 @dataclass(frozen=True)
 class ContactUpdate:
-    """What one frame does to the contact of an arm, and the change of the force within the window in newtons."""
+    """What one frame does to the contact of an arm, and the change of the force within the window in newtons.
+    ``non_finite_force`` tells that the frame had a force that is not finite, so the sense skipped it."""
 
     contact: ContactChange
     force_change: float
+    non_finite_force: bool
 
 
 class ContactSense:
@@ -29,8 +31,9 @@ class ContactSense:
 
     A contact starts when the force on the gripper changes by more than ``force`` newtons from the oldest frame that is
     not older than ``window_sec`` seconds. So a slow drift of the force estimate does not count. A stream slower than
-    one frame in each window does not buzz. The contact ends when that change falls below half of ``force``. A change
-    that brings the force nearer to the force before the last contact is a release, not a start.
+    one frame in each window does not buzz. A frame with a force that is not finite does not count. The contact ends
+    when that change falls below half of ``force``. A change that brings the force nearer to the force before the last
+    contact is a release, not a start.
     """
 
     def __init__(self, force: float, window_sec: float):
@@ -50,8 +53,10 @@ class ContactSense:
         if wrench is None:
             self._samples.clear()
             self._base, self._touching = None, False
-            return ContactUpdate(ContactChange.NONE, 0.0)
+            return ContactUpdate(ContactChange.NONE, 0.0, non_finite_force=False)
         force = np.asarray(wrench, dtype=np.float64)[:3]
+        if not np.isfinite(force).all():
+            return ContactUpdate(ContactChange.NONE, 0.0, non_finite_force=True)
         if self._base is None:
             self._base = force
         self._samples.append((now, force))
@@ -61,9 +66,9 @@ class ContactSense:
         change = float(np.linalg.norm(force - before))
         if self._touching:
             self._touching = change >= self.force / 2
-            return ContactUpdate(ContactChange.NONE, change)
+            return ContactUpdate(ContactChange.NONE, change, non_finite_force=False)
         release = np.linalg.norm(force - self._base) < np.linalg.norm(before - self._base)
         if change <= self.force or release:
-            return ContactUpdate(ContactChange.NONE, change)
+            return ContactUpdate(ContactChange.NONE, change, non_finite_force=False)
         self._base, self._touching = before, True
-        return ContactUpdate(ContactChange.STARTED, change)
+        return ContactUpdate(ContactChange.STARTED, change, non_finite_force=False)

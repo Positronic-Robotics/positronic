@@ -369,8 +369,8 @@ class TeleopService:
             LEFT: ButtonMap(hold_sec, hold_threshold, (Button.X,)),
         }
         self._changed = threading.Condition()
-        # The log lines of the changes made under `_changed`, which `_locked` writes after it releases the lock
-        self._log_lines: list[str] = []
+        # The level and the line of each log of a change under `_changed`. `_locked` writes them after the release
+        self._log_lines: list[tuple[int, str]] = []
         self._sample = _Sample(0, {}, {})
         # The `time.monotonic_ns()` instant of the last sample that tracks a controller, or None before the first
         self._tracked_at_ns: int | None = None
@@ -389,6 +389,8 @@ class TeleopService:
         self._connection_lost: set[str | None] = set()
         # The contact sense of each arm of the trial, with a contact force
         self._contacts: dict[str | None, ContactSense] = {}
+        # The arms of the trial that sent a wrench with a force that is not finite
+        self._non_finite_wrench: set[str | None] = set()
         # The count of the contacts since the service started, by the controller that drives the arm
         self._buzzes = {LEFT: 0, RIGHT: 0}
         # The last camera images of the run, by name, in the order that the client sends them.
@@ -540,8 +542,8 @@ class TeleopService:
         with self._changed:
             yield
             lines, self._log_lines = self._log_lines, []
-        for line in lines:
-            logger.info(line)
+        for level, line in lines:
+            logger.log(level, line)
 
     @property
     def phase(self) -> Phase:
@@ -567,9 +569,9 @@ class TeleopService:
         """The name of ``arm`` in the view and the log. The one arm of a one-arm session is 'Control'."""
         return 'Control' if arm is None else arm.capitalize()
 
-    def _log(self, line: str) -> None:
-        """Keep ``line`` for the log, until `_locked` releases the lock. Hold the lock."""
-        self._log_lines.append(line)
+    def _log(self, line: str, level: int = logging.INFO) -> None:
+        """Keep ``line`` for the log at ``level``, until `_locked` releases the lock. Hold the lock."""
+        self._log_lines.append((level, line))
 
     def _set_phase(self, phase: Phase, cause: str) -> None:
         """Go to ``phase``, and log a change with its ``cause``. Hold the lock."""
@@ -584,6 +586,7 @@ class TeleopService:
             self._log(f'{self._arm_name(arm)} off ({cause})')
         self._set_phase(Phase.IDLE, cause)
         self._events, self._clutched, self._connection_lost, self._contacts = [], set(), set(), {}
+        self._non_finite_wrench = set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
         self._hand_filters = {}
         self._headset_camera, self._frames, self._resumable_until = None, 0, None
@@ -969,6 +972,11 @@ class TeleopService:
             sense = self._contacts.setdefault(arm, ContactSense(force, self.contact_window_sec))
             wrench = np.asarray(request[keys.arm_channel(EE_WRENCH, arm)]) if tracker.on else None
             update = sense.update(time.monotonic(), wrench)
+            if update.non_finite_force and arm not in self._non_finite_wrench:
+                # The buzz is an optional feature, so a bad wrench skips the frame and does not end the session
+                self._non_finite_wrench.add(arm)
+                line = 'a frame with a force that is not finite gives no buzz (one log in each trial)'
+                self._log(f'{self._arm_name(arm)} contact: {line}', logging.ERROR)
             if update.contact is ContactChange.STARTED:
                 self._buzzes[ARM_CONTROLLERS[arm]] += 1
                 self._log(

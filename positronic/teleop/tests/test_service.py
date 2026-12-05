@@ -1238,6 +1238,28 @@ def test_a_contact_of_the_arm_under_control_buzzes_its_controller_once(contact_s
         run.close()
 
 
+def test_a_wrench_that_is_not_finite_gives_no_buzz_and_one_error_log_and_a_later_contact_buzzes_once(
+    contact_service, socket_path, runtime, caplog
+):
+    caplog.set_level(logging.INFO, logger=service_module.__name__)
+    free, pushed = {**OBS, keys.EE_WRENCH: FREE_WRENCH}, {**OBS, keys.EE_WRENCH: PUSHED_WRENCH}
+    bad = {**OBS, keys.EE_WRENCH: FREE_WRENCH + np.array([np.nan, 0.0, 0.0, 0.0, 0.0, 0.0])}
+    with _Headset(contact_service) as headset:
+        run = _readied_run(contact_service, headset, runtime, socket_path)
+        headset.press(a=1.0)
+        _drive_until(run, _is_move, obs=free)
+        _drive(run, 0.2, bad)
+        _drive(run, 0.5, free)
+        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
+        _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=pushed)
+        _drive(run, 0.2, bad)
+        _drive(run, 0.2, pushed)
+        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
+        run.close()
+    errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+    assert errors == ['Control contact: a frame with a force that is not finite gives no buzz (one log in each trial)']
+
+
 def test_in_a_bimanual_session_a_contact_of_the_left_arm_buzzes_the_left_controller(
     contact_service, socket_path, runtime
 ):
