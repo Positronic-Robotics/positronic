@@ -1,5 +1,9 @@
+import json
+import os
 import re
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +22,7 @@ from positronic.simulator.mujoco_env.tests.fakes import (
     HOLD,
     ONE_ARM,
     ROTMAT,
+    FakeRenderer,
     fake_env,
     joints_command,
     reset,
@@ -27,6 +32,7 @@ from positronic.simulator.robot_spec import SpecError, load
 
 pytestmark = pytest.mark.usefixtures('fake_renderer')
 
+ROOT = Path(__file__).resolve().parents[4]
 _LEFT, _RIGHT = 'left', 'right'
 
 
@@ -103,7 +109,7 @@ def test_a_reset_to_a_task_that_the_env_does_not_have_fails():
 
 
 def test_a_reset_token_with_no_task_is_refused_with_the_fields_of_a_token():
-    fields = r"has the field 'task' and, if you set it, 'seed'; this token has no 'task': \['seed'\]"
+    fields = r"has the field 'task' and, if you set them, 'seed' and 'extras'; this token has no 'task': \['seed'\]"
     with pytest.raises(ValueError, match=fields):
         fake_env().reset({env.TOKEN_SEED: 3})
 
@@ -134,11 +140,32 @@ def test_the_robot_meta_gives_the_mount_of_each_arm_in_the_rig_world_frame():
     frame = reset(fake_env())
 
     root = np.array(spec.root_in_rig_world)
-    assert frame[protocol.FRAME_ROBOT_META] == {
-        protocol.MOUNTS: {
-            f'robot_state.{arm}.q': (root + np.array(spec.arms[arm].mount)).tolist() for arm in (_LEFT, _RIGHT)
-        }
+    assert frame[protocol.FRAME_ROBOT_META][protocol.MOUNTS] == {
+        f'robot_state.{arm}.q': (root + np.array(spec.arms[arm].mount)).tolist() for arm in (_LEFT, _RIGHT)
     }
+
+
+def test_the_robot_meta_gives_the_intrinsics_of_each_camera_and_the_pose_of_each_fixed_camera_as_json():
+    spec = load(FAKE)
+    exterior, wrist = (spec.cameras[key].wire for key in ('top_cam', 'left_wrist_cam'))
+
+    robot_meta = reset(fake_env())[protocol.FRAME_ROBOT_META]
+
+    assert set(robot_meta) == {
+        protocol.MOUNTS,
+        exterior + protocol.INTRINSICS_SUFFIX,
+        wrist + protocol.INTRINSICS_SUFFIX,
+        exterior + protocol.POSE_SUFFIX,
+    }
+    for camera in spec.cameras.values():
+        assert robot_meta[camera.wire + protocol.INTRINSICS_SUFFIX] == camera.intrinsics.model_dump()
+    # top_cam is 1 m above root, and turns 180 degrees about x, so it looks along +z of the world. With the turn of
+    # the axes from MuJoCo to the wire, its camera axes are the world axes.
+    fixed = geom.Transform3D.from_vector(
+        np.array(robot_meta[exterior + protocol.POSE_SUFFIX]), geom.Rotation.Representation.QUAT
+    )
+    assert fixed == geom.Transform3D(np.array([0.3, 0.0, 1.2]), geom.Rotation.identity)
+    assert json.loads(json.dumps(robot_meta)) == robot_meta
 
 
 def test_the_observed_pose_of_an_arm_is_its_site_in_the_rig_world_frame():
@@ -503,6 +530,71 @@ def test_the_progress_of_a_task_goes_true_with_its_success():
     assert (_gt_state(lifted)[_progress(condition)], lifted[protocol.FRAME_SUCCESS]) == (True, True)
 
 
+def test_each_camera_sends_its_depth_in_millimeters_when_the_reset_token_names_it():
+    wires = [camera.wire for camera in load(FAKE).cameras.values()]
+    obs = reset(fake_env(), token(extras=tuple(wire + protocol.DEPTH_SUFFIX for wire in wires)))[protocol.FRAME_OBS]
+
+    for camera in load(FAKE).cameras.values():
+        width, height = camera.size
+        depth = obs[camera.wire + protocol.DEPTH_SUFFIX]
+        assert depth.dtype == np.uint16
+        np.testing.assert_array_equal(depth, np.full((height, width), round(FakeRenderer.DEPTH_M * 1000)))
+
+
+def test_the_pose_of_a_wrist_camera_follows_its_arm_and_the_pose_of_a_fixed_camera_stays():
+    served = fake_env()
+    pose = load(FAKE).cameras['left_wrist_cam'].wire + protocol.POSE_SUFFIX
+    fixed = load(FAKE).cameras['top_cam'].wire + protocol.POSE_SUFFIX
+    first = reset(served, token(extras=(pose,)))
+    before = first[protocol.FRAME_OBS][pose]
+
+    after = _run(served, _action(left=joints_command([0.5, 0.3, -0.4])), 50)[protocol.FRAME_OBS][pose]
+
+    assert before.dtype == np.float64
+    assert before.shape == (7,)
+    view_before, view_after = (geom.Rotation.from_quat(pose[3:]).as_rotation_matrix[:, 2] for pose in (before, after))
+    assert np.arccos(np.clip(view_before @ view_after, -1.0, 1.0)) > 0.3  # rad: the camera turned with the arm
+    again = reset(served, token(extras=(pose,)))
+    assert again[protocol.FRAME_ROBOT_META][fixed] == first[protocol.FRAME_ROBOT_META][fixed]
+
+
+def test_a_camera_renders_and_sends_only_the_extras_that_the_reset_token_names(monkeypatch):
+    depth_renders = []
+    enable = FakeRenderer.enable_depth_rendering
+    monkeypatch.setattr(
+        FakeRenderer, 'enable_depth_rendering', lambda renderer: (depth_renders.append(renderer), enable(renderer))
+    )
+    served = fake_env()
+    exterior, wrist = (load(FAKE).cameras[key].wire for key in ('top_cam', 'left_wrist_cam'))
+
+    obs = reset(served)[protocol.FRAME_OBS]
+    assert {key for key in obs if key.startswith(protocol.IMAGE_PREFIX)} == {exterior, wrist}
+    assert depth_renders == []
+
+    reset(served, token(extras=(exterior + protocol.DEPTH_SUFFIX,)))
+    obs = protocol.slot_frame(served.step({0: {}}), 0)[protocol.FRAME_OBS]
+    assert {key for key in obs if key.startswith(protocol.IMAGE_PREFIX)} == {
+        exterior,
+        exterior + protocol.DEPTH_SUFFIX,
+        wrist,
+    }
+    assert len(depth_renders) == 2  # the reset and the step, for one camera
+
+
+@pytest.mark.parametrize(
+    'extra',
+    [
+        keys.EXTERIOR_IMAGE + protocol.INTRINSICS_SUFFIX,
+        keys.EXTERIOR_IMAGE + protocol.POSE_SUFFIX,
+        keys.WRIST_RIGHT_IMAGE + protocol.DEPTH_SUFFIX,
+    ],
+    ids=['intrinsics', 'pose of a fixed camera', 'no such camera'],
+)
+def test_a_reset_token_that_names_a_key_that_no_camera_sends_each_step_is_refused(extra):
+    with pytest.raises(ValueError, match=rf"every camera of fake.two_arm sends no \['{re.escape(extra)}'\] each step"):
+        fake_env().reset(token(extras=(extra,)))
+
+
 def test_the_adapter_takes_the_control_frame_of_each_arm_for_its_engine():
     spec = load(FAKE)
 
@@ -560,3 +652,252 @@ def test_the_adapter_gives_the_image_of_each_camera_of_its_spec():
     for camera in spec.cameras.values():
         np.testing.assert_array_equal(obs[camera.wire].array, raw[camera.wire])
         assert obs[camera.wire].array.shape == (camera.size[1], camera.size[0], 3)
+    assert [key for key in obs if keys.camera_extra(key) is not None] == []
+
+
+def test_the_adapter_names_the_extras_of_the_run_in_each_reset_token():
+    extras = (keys.EXTERIOR_IMAGE + protocol.DEPTH_SUFFIX, keys.WRIST_LEFT_IMAGE + protocol.POSE_SUFFIX)
+    adapter = MujocoAdapter(load(FAKE), camera_extras=extras)
+
+    assert adapter.camera_extras == extras
+    assert adapter.reset_token({eval_keys.TASK: 'lift_cube', eval_keys.SEED: 4}) == token('lift_cube', 4, extras)
+
+
+@pytest.mark.parametrize(
+    'extra',
+    [
+        keys.WRIST_LEFT_IMAGE + protocol.INTRINSICS_SUFFIX,
+        keys.EXTERIOR_IMAGE + protocol.POSE_SUFFIX,
+        keys.WRIST_RIGHT_IMAGE + protocol.DEPTH_SUFFIX,
+    ],
+)
+def test_the_adapter_refuses_an_extra_that_no_camera_of_its_spec_sends_each_step(extra):
+    with pytest.raises(ValueError, match=rf"every camera of fake.two_arm sends no \['{re.escape(extra)}'\] each step"):
+        MujocoAdapter(load(FAKE), camera_extras=(keys.EXTERIOR_IMAGE + protocol.DEPTH_SUFFIX, extra))
+
+
+def test_the_adapter_gives_the_depth_and_the_pose_that_the_run_asks_for():
+    extras = (
+        keys.EXTERIOR_IMAGE + protocol.DEPTH_SUFFIX,
+        keys.WRIST_LEFT_IMAGE + protocol.DEPTH_SUFFIX,
+        keys.WRIST_LEFT_IMAGE + protocol.POSE_SUFFIX,
+    )
+    adapter = MujocoAdapter(load(FAKE), camera_extras=extras)
+    raw = reset(fake_env(), token(extras=extras))[protocol.FRAME_OBS]
+
+    obs = adapter.observations(raw)
+
+    for depth in extras[:2]:
+        np.testing.assert_array_equal(obs[depth].array, raw[depth])
+    assert obs[extras[2]].dtype == np.float64
+    np.testing.assert_array_equal(obs[extras[2]], raw[extras[2]])
+
+
+# EGL is a Linux library, and CI installs it on Linux only.
+_EGL = pytest.mark.skipif(sys.platform == 'darwin', reason='macOS has no EGL')
+
+
+def _run_with_egl(script: str, *args: str) -> Any:
+    """What ``script`` prints as JSON, run with ``args`` in a process that renders with EGL."""
+    result = subprocess.run(
+        [sys.executable, '-c', script, *args],
+        env={**os.environ, 'MUJOCO_GL': 'egl'},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
+# Renders the image of a camera over the table with EGL, in a process of its own: MuJoCo picks its GL backend when the
+# process imports it.
+_RENDER = """
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from positronic import keys
+from positronic.simulator.env_server import protocol
+from positronic.simulator.mujoco_env.tests.fakes import fake_env, reset, token
+
+depth_key = keys.EXTERIOR_IMAGE + protocol.DEPTH_SUFFIX
+obs = reset(fake_env(Path(sys.argv[1])), token(extras=(depth_key,)))[protocol.FRAME_OBS]
+image, depth = obs[keys.EXTERIOR_IMAGE], obs[depth_key]
+red = (image[..., 0].astype(int) - image[..., 1] > 60).sum()
+print(json.dumps({
+    'shape': image.shape,
+    'dtype': str(image.dtype),
+    'red': int(red),
+    'mean': float(image.mean()),
+    'depth_shape': depth.shape,
+    'depth_dtype': str(depth.dtype),
+    'depth_median': float(np.median(depth)),
+}))
+"""
+
+
+@_EGL
+def test_a_camera_renders_the_table_and_the_cube_and_their_depth_with_egl(tmp_path):
+    def camera_over_the_table(raw):
+        raw['cameras']['top_cam'].update(pos=[0.3, 0.0, 1.0], rot_wxyz=[1.0, 0.0, 0.0, 0.0])
+
+    rendered = _run_with_egl(_RENDER, str(_edited_spec(tmp_path, camera_over_the_table)))
+
+    assert rendered['shape'] == [48, 64, 3]
+    assert rendered['dtype'] == 'uint8'
+    assert rendered['mean'] > 20  # the lit table fills the image
+    assert rendered['red'] > 0  # the red cube is in view
+    assert rendered['depth_shape'] == [48, 64]
+    assert rendered['depth_dtype'] == 'uint16'
+    # The camera looks down on the table top from 1 m above it, and the table fills most of the image.
+    assert abs(rendered['depth_median'] - 1000.0) <= 2.0
+
+
+# Renders the depth of a camera that looks along the table from 1 m above it, with EGL. The rows above the middle of
+# the image see the sky, and the bottom row sees the floor.
+_RENDER_SKY = """
+import json
+import sys
+from pathlib import Path
+
+from positronic import keys
+from positronic.simulator.env_server import protocol
+from positronic.simulator.mujoco_env.tests.fakes import fake_env, reset, token
+
+depth_key = keys.EXTERIOR_IMAGE + protocol.DEPTH_SUFFIX
+depth = reset(fake_env(Path(sys.argv[1])), token(extras=(depth_key,)))[protocol.FRAME_OBS][depth_key]
+print(json.dumps({'sky': depth[: depth.shape[0] // 2].tolist(), 'floor': depth[-1].tolist()}))
+"""
+
+
+@_EGL
+def test_a_depth_pixel_with_no_surface_reads_0_and_a_pixel_on_a_surface_reads_its_depth_with_egl(tmp_path):
+    def camera_along_the_table(raw):
+        raw['cameras']['top_cam'].update(pos=[0.3, 0.0, 1.0], rot_wxyz=[0.5, 0.5, -0.5, -0.5])
+
+    rendered = _run_with_egl(_RENDER_SKY, str(_edited_spec(tmp_path, camera_along_the_table)))
+
+    assert np.all(np.array(rendered['sky']) == 0)
+    # The bottom row looks down 25 degrees, to the floor 1.75 m below the camera and about 3.7 m ahead.
+    floor = np.array(rendered['floor'])
+    assert np.all((floor > 3000) & (floor < 5000))
+
+
+# Back-projects off-center pixels of a camera with the intrinsics of the robot meta and the sent depth, with EGL. For
+# each point, it gives how far the point is from the first geom that the renderer draws on the ray from the camera
+# through the point.
+_BACK_PROJECT = """
+import json
+import sys
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+from positronic import keys
+from positronic.simulator.env_server import protocol
+from positronic.simulator.mujoco_env import build
+from positronic.simulator.mujoco_env.tests.fakes import fake_env, token
+from positronic.simulator.robot_spec.spec import Intrinsics
+
+served = fake_env(Path(sys.argv[1]))
+depth_key = keys.EXTERIOR_IMAGE + protocol.DEPTH_SUFFIX
+frame = served.reset(token(extras=(depth_key,)))
+depth = protocol.slot_frame(frame, 0)[protocol.FRAME_OBS][depth_key]
+k = Intrinsics.model_validate(frame[protocol.FRAME_ROBOT_META][keys.EXTERIOR_IMAGE + protocol.INTRINSICS_SUFFIX])
+model, data = served._scene.model, served._scene.data
+camera = model.camera(build.CAMERA_PREFIX + 'top_cam').id
+origin, rot = data.cam_xpos[camera], data.cam_xmat[camera].reshape(3, 3)
+drawn = np.array([1, 1, 1, 0, 0, 0], np.uint8)  # the geom groups that the renderer draws
+errors = []
+for u, v in [(3, 3), (60, 5), (5, 44), (58, 42), (20, 30), (45, 15)]:
+    z = depth[v, u] / 1000.0
+    point = origin + rot @ (z * np.array([(u - k.cx) / k.fx, -(v - k.cy) / k.fy, -1.0]))
+    reach = np.linalg.norm(point - origin)
+    hit = mujoco.mj_ray(model, data, origin, (point - origin) / reach, drawn, 1, -1, np.zeros(1, np.int32))
+    errors.append(abs(hit - reach))
+print(json.dumps(errors))
+"""
+
+
+@_EGL
+def test_a_pixel_back_projected_with_the_intrinsics_and_the_depth_is_on_the_surface_that_the_camera_sees_with_egl(
+    tmp_path,
+):
+    # The camera looks down 40 degrees and rolls 20 degrees, so the depth changes along both axes of the image. Its
+    # principal point is off the centre of the image, and fx is not fy. A half-pixel error in cx or cy, or a 2% error in
+    # the focal length, moves a point more than 2 mm off the surface.
+    def tilted_camera(raw):
+        raw['cameras']['top_cam'].update(
+            pos=[-0.3, 0.2, 0.6],
+            rot_wxyz=[0.742404, 0.242404, -0.346189, -0.519837],
+            intrinsics={'fx': 55.0, 'fy': 52.0, 'cx': 29.0, 'cy': 25.5},
+        )
+
+    assert max(_run_with_egl(_BACK_PROJECT, str(_edited_spec(tmp_path, tilted_camera)))) <= 0.002  # m
+
+
+# Back-projects pixels of a camera of the YAM spec with the intrinsics, the depth and the pose, with EGL. The pose of a
+# fixed camera comes from the robot meta, and the pose of a moving camera from the observation. A joints command moves
+# the arm that the last argument names, if any, before the camera looks. For each pixel with a surface, it gives how far
+# the point is from where `mj_ray` hits the scene on the ray from the camera through the pixel. The ray takes the axes
+# of the MuJoCo camera, not the sent pose.
+_POSE_AXES = """
+import json
+import sys
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+from positronic import geom
+from positronic.simulator.env_server import protocol
+from positronic.simulator.mujoco_env import build
+from positronic.simulator.mujoco_env.tests.fakes import fake_env, joints_command, token
+from positronic.simulator.robot_spec.spec import Intrinsics
+
+name, key, wire, arm = sys.argv[1:5]
+served = fake_env(Path(name))
+depth_key, pose_key = wire + protocol.DEPTH_SUFFIX, wire + protocol.POSE_SUFFIX
+frame = served.reset(token(extras=(depth_key, pose_key) if arm else (depth_key,)))
+obs, robot_meta = protocol.slot_frame(frame, 0)[protocol.FRAME_OBS], frame[protocol.FRAME_ROBOT_META]
+if arm:
+    q = obs[protocol.arm_channel(protocol.OBS_JOINT_POS, arm)] + 0.3 * np.array([1.0, 0.5, 0.5, 0.3, 0.3, 0.3])
+    served.step({0: {protocol.arm_channel(protocol.ROBOT_COMMAND, arm): joints_command(q)}})
+    for _ in range(50):
+        obs = protocol.slot_frame(served.step({0: {}}), 0)[protocol.FRAME_OBS]
+depth, k = obs[depth_key], Intrinsics.model_validate(robot_meta[wire + protocol.INTRINSICS_SUFFIX])
+pose = geom.Transform3D.from_vector(np.array((obs if arm else robot_meta)[pose_key]), geom.Rotation.Representation.QUAT)
+model, data = served._scene.model, served._scene.data
+camera = model.camera(build.CAMERA_PREFIX + key).id
+origin, rot = data.cam_xpos[camera], data.cam_xmat[camera].reshape(3, 3)
+drawn = np.array([1, 1, 1, 0, 0, 0], np.uint8)  # the geom groups that the renderer draws
+height, width = depth.shape
+errors = []
+for u in np.linspace(0.2 * width, 0.8 * width, 7).astype(int):
+    for v in np.linspace(0.2 * height, 0.8 * height, 7).astype(int):
+        if depth[v, u] == 0:
+            continue
+        z = depth[v, u] / 1000.0
+        point = pose(np.array([z * (u - k.cx) / k.fx, z * (v - k.cy) / k.fy, z]))
+        ray = rot @ np.array([(u - k.cx) / k.fx, -(v - k.cy) / k.fy, -1.0])
+        ray /= np.linalg.norm(ray)
+        hit = mujoco.mj_ray(model, data, origin, ray, drawn, 1, -1, np.zeros(1, np.int32))
+        errors.append(float(np.linalg.norm(point - (origin + hit * ray))))
+print(json.dumps(errors))
+"""
+
+
+@_EGL
+@pytest.mark.parametrize(
+    ('key', 'wire', 'arm'),
+    [('top_cam', keys.EXTERIOR_IMAGE, ''), ('left_wrist_cam', keys.WRIST_LEFT_IMAGE, _LEFT)],
+    ids=['fixed camera', 'moving camera'],
+)
+def test_a_pixel_back_projected_with_the_pose_is_where_the_ray_through_it_hits_the_scene_with_egl(key, wire, arm):
+    errors = _run_with_egl(_POSE_AXES, str(ROOT / 'specs/yam/yam_bimanual.robot.yaml'), key, wire, arm)
+
+    assert len(errors) >= 25  # most of the 49 pixels see a surface
+    assert max(errors) <= 0.001  # m

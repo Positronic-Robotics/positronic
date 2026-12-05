@@ -163,6 +163,10 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
         return result
 
 
+# The serializer of each kind of key that a camera can send beside its image each step.
+_CAMERA_EXTRAS = {keys.DEPTH_SUFFIX: Serializers.camera_images, keys.POSE_SUFFIX: None}
+
+
 def remote_embodiment(
     proxy: RemoteEnvControlSystem,
     camera_dict: Mapping[str, object],
@@ -173,8 +177,9 @@ def remote_embodiment(
     """The canonical embodiment over a remote env proxy, with one set of channels per arm of the proxy's adapter.
 
     An unnamed arm keeps the bare channel names; a named arm suffixes them with its name. Only an arm in the adapter's
-    ``grip_arms`` has a grip observation and a grip command. ``static_meta`` adds the robot-model payload when the env
-    server cannot import positronic to emit it via ``robot_meta``.
+    ``grip_arms`` has a grip observation and a grip command. The embodiment observes the ``camera_extras`` of the
+    adapter. ``static_meta`` adds the robot-model payload when the env server cannot import positronic to emit it via
+    ``robot_meta``.
     """
     arms, grip_arms = proxy.adapter.arms, proxy.adapter.grip_arms
     states = [keys.arm_channel(keys.ROBOT_STATE, arm) for arm in arms]
@@ -186,6 +191,10 @@ def remote_embodiment(
         **{name: Observation(proxy.observations[name], None) for name in grips},
         **{logical: Observation(proxy.observations[logical], Serializers.camera_images) for logical in camera_dict},
     }
+    for name in proxy.adapter.camera_extras:
+        if (extra := keys.camera_extra(name)) is None or extra[1] not in _CAMERA_EXTRAS:
+            raise ValueError(f'{name!r} is not a key that a camera sends beside its image each step')
+        observations[name] = Observation(proxy.observations[name], _CAMERA_EXTRAS[extra[1]])
     commands = {
         **{name: Command(proxy.commands[name], Serializers.robot_command) for name in commanded},
         **{name: Command(proxy.commands[name], None) for name in target_grips},
