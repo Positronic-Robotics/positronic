@@ -6,8 +6,6 @@ on:
   push:
     branches:
       - main
-      # HACK: runs this branch before the pull request; removed before merge.
-      - 2217-native-serving-tests
     paths:
       - docker/Dockerfile.serve-gr00t-n17-droid
       - docker/Dockerfile.serve-flux3-action
