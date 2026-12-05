@@ -74,6 +74,10 @@ def test_a_contact_ends_only_below_half_the_limit_so_a_force_near_the_limit_star
     assert _start_frames(_sense(), pushes) == [50, 56]
 
 
+def test_a_change_of_exactly_half_the_limit_keeps_the_contact():
+    assert _start_frames(_sense(), _hold(0.0, 0.5) + [11.0, 5.0, 11.0]) == [50]
+
+
 def test_control_off_forgets_the_contact():
     pushes = _hold(0.0, 0.5) + _hold(12.0, 0.05) + [None] + _hold(0.0, 0.05) + _hold(12.0, 0.05)
     assert _start_frames(_sense(), pushes) == [50, 61]

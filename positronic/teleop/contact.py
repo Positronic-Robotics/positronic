@@ -52,7 +52,7 @@ class ContactSense:
         before = self._samples[0][1]
         self.change = float(np.linalg.norm(force - before))
         if self._touching:
-            self._touching = self.change > self.force / 2
+            self._touching = self.change >= self.force / 2
             return ContactChange.NONE
         release = np.linalg.norm(force - self._base) < np.linalg.norm(before - self._base)
         if self.change <= self.force or release:
