@@ -183,7 +183,7 @@
         }
 
         // `presses` are the press counts by hand that `countPresses` returned in this frame
-        function onFrame({ session, frame, refSpace, pose, everyFrame: presses }) {
+        function onFrame({ session, frame, refSpace, head, everyFrame: presses }) {
           // Gather controllers from input sources and update axes
           const controllers = { left: null, right: null };
           for (let inputSource of session.inputSources) {
@@ -225,7 +225,7 @@
           const stickPresses = presses.left[RECENTER_BUTTON] ?? 0;
           if (videoPlayer && stickPresses > recenterPresses) videoPlayer.recenter();
           recenterPresses = stickPresses;
-          if (videoPlayer) videoPlayer.update(pose.transform);
+          if (videoPlayer && head) videoPlayer.update(head.transform);
           return controllers;
         }
 

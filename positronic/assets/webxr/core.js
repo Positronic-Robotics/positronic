@@ -194,10 +194,14 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onNewOrigin, onBuzz,
       camera.projectionMatrix.fromArray(view.projectionMatrix);
       camera.updateMatrixWorld(true);
 
+      // The viewer pose in the space that three.js renders in (`local-floor`), or null until three.js has that space
+      const renderSpace = renderer.xr.getReferenceSpace();
+      const head = renderSpace ? frame.getViewerPose(renderSpace) : null;
+
       // Allow page to update scene and compute controllers
       let controllers = null;
       if (typeof onFrame === 'function') {
-        controllers = onFrame({ frame, session, refSpace: xrRefSpace, pose, view, scene, camera, renderer, everyFrame });
+        controllers = onFrame({ frame, session, refSpace: xrRefSpace, head, view, scene, camera, renderer, everyFrame });
       }
 
       renderer.render(scene, camera);
