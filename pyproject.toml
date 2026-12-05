@@ -101,7 +101,7 @@ hardware = [
 franka = [
     "positronic-franka>=0.12.6; sys_platform == 'linux'",
     # The arm model that a guard of the arm needs. Its wheels are for Linux only.
-    "shared-kinematics>=0.1.1; sys_platform == 'linux'",
+    "shared-kinematics>=0.1.2; sys_platform == 'linux'",
 ]
 # The MuJoCo scene builder (`simulator/mujoco/scene_builder.py`). It is not in the core: on Linux, `robosuite`
 # needs `pynput`, which needs `evdev`, and `evdev` ships no wheel, so its build needs a C compiler.
