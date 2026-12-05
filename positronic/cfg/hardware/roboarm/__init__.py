@@ -5,11 +5,13 @@ import configuronic as cfn
 
 import positronic.cfg.hardware.motors
 from positronic.drivers.fakes.franka import FakeFranka
-from positronic.drivers.roboarm import command
-from positronic.drivers.roboarm.guard import Attachment, Guard
+from positronic.drivers.roboarm import BoxSide, command
+from positronic.drivers.roboarm.guard import Attachment, Guard, Side, shared_sides
 from positronic.drivers.roboarm.models import DROID_EE_FRAME
 
 if TYPE_CHECKING:
+    import shared_kinematics as sk
+
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.settle import SettleTuning
@@ -181,6 +183,15 @@ def yam_friction_fade(zero_below_rad_s: float, full_from_rad_s: float) -> 'Frict
     return FrictionFade(zero_below_rad_s=zero_below_rad_s, full_from_rad_s=full_from_rad_s)
 
 
+@cfn.config()
+def yam_box(sides: dict[str, Side], **margins: float) -> 'sk.Box':
+    """The workspace box of a YAM arm: ``sides`` by ``BoxSide`` name, in the world frame of the arm. ``margins`` sets
+    the clearances of ``yam.guard.yam_box``."""
+    from positronic.drivers.roboarm.yam import guard  # noqa: PLC0415
+
+    return guard.yam_box(shared_sides({BoxSide(name): side for name, side in sides.items()}), **margins)
+
+
 @cfn.config(
     channel='can0',
     sim=False,
@@ -191,6 +202,7 @@ def yam_friction_fade(zero_below_rad_s: float, full_from_rad_s: float) -> 'Frict
     move_tuning=yam_move_tuning,
     grasp_tuning=None,
     gripper_force_cap_n=None,
+    box=None,
 )
 def yam(
     channel: str,
@@ -202,6 +214,7 @@ def yam(
     move_tuning: 'SettleTuning',
     grasp_tuning: 'GraspTuning | None',
     gripper_force_cap_n: float | None,
+    box: 'sk.Box | None',
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
 
@@ -215,4 +228,5 @@ def yam(
         move_tuning=move_tuning,
         grasp_tuning=grasp_tuning,
         gripper_force_cap_n=gripper_force_cap_n,
+        box=box,
     )

@@ -78,15 +78,18 @@ class Guard:
     attachments: tuple[Attachment, ...] = ()
 
 
+def shared_sides(sides: Mapping[BoxSide, Side]) -> list['sk.Side']:
+    """``sides`` as the sides of ``shared_kinematics``."""
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    return [sk.Side(name=name.value, kind=side.kind, n=side.n, d=side.d) for name, side in sides.items()]
+
+
 def shared_box(box: WorkspaceBox) -> 'sk.Box':
     """``box`` as the box of ``shared_kinematics``, with the allowances of each side."""
     import shared_kinematics as sk  # noqa: PLC0415
 
-    return sk.Box(
-        sides=[sk.Side(name=name.value, kind=side.kind, n=side.n, d=side.d) for name, side in box.sides.items()],
-        finger_bend_travel=box.finger_bend_travel,
-        margin=box.margin,
-    )
+    return sk.Box(sides=shared_sides(box.sides), finger_bend_travel=box.finger_bend_travel, margin=box.margin)
 
 
 def shared_attachments(guard: Guard) -> list['sk.Attachment']:

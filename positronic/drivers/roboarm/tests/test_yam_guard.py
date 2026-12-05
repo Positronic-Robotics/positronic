@@ -8,7 +8,11 @@ import numpy as np
 import pytest
 
 import pimm
+from positronic import keys
+from positronic.cfg import embodiment as embodiment_cfg
+from positronic.cfg.hardware import roboarm as roboarm_cfg
 from positronic.drivers.roboarm import BoxSide, RobotStatus, command
+from positronic.drivers.roboarm.guard import Side
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam, Source
 from positronic.drivers.roboarm.tests.test_yam_harness import CASES
@@ -190,3 +194,49 @@ def test_a_box_with_a_side_that_is_no_box_side_raises_when_the_driver_is_built()
     shelf = yam.yam_box([sk.Side(name='shelf', kind='surface', n=(0.0, 0.0, 1.0), d=0.0)])
     with pytest.raises(ValueError, match='shelf'):
         yam.Robot('can0', box=shelf, connect=_fake_chain)
+
+
+# The sides of ``BOX`` as a config names them
+CONFIG_SIDES = {
+    harness.MID_PLANE.name: Side('virtual', harness.MID_PLANE.normal, harness.MID_PLANE.offset),
+    harness.DESK_TOP.name: Side('surface', harness.DESK_TOP.normal, harness.DESK_TOP.offset),
+}
+
+
+def _boxes_given(monkeypatch) -> dict:
+    """The ``box`` of each ``yam.Robot`` that the test builds after this call, by the channel of the arm."""
+    boxes, build = {}, yam.Robot
+
+    def recording(channel, **kwargs):
+        boxes[channel] = kwargs['box']
+        return build(channel, **kwargs)
+
+    monkeypatch.setattr(yam, 'Robot', recording)
+    return boxes
+
+
+def _bimanual(rig, name: str, **overrides):
+    """``rig`` with no camera, its arms on the channels ``{name}-left`` and ``{name}-right``."""
+    return rig.override(cameras={}, left_channel=f'{name}-left', right_channel=f'{name}-right', **overrides)
+
+
+def test_the_yam_configs_give_each_arm_the_box_that_they_name(monkeypatch):
+    box = roboarm_cfg.yam_box.override(sides=CONFIG_SIDES)
+    boxes = _boxes_given(monkeypatch)
+    roboarm_cfg.yam.override(channel='single', base_pose=harness.RIGHT_MOUNT, box=box).instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual, 'pair', **{f'box.{keys.RIGHT_ARM}': box}).instantiate()
+    assert boxes == {'single': BOX, 'pair-left': None, 'pair-right': BOX}
+    assert box.override(rigid_margin_m=0.02).instantiate().margin == 0.02
+
+
+def test_the_yam_configs_give_no_arm_a_box_by_default(monkeypatch):
+    boxes = _boxes_given(monkeypatch)
+    roboarm_cfg.yam.override(channel='single').instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual, 'pair').instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual_yambox, 'yambox').instantiate()
+    assert boxes == dict.fromkeys(['single', 'pair-left', 'pair-right', 'yambox-left', 'yambox-right'])
+
+
+def test_a_yam_box_config_with_a_side_that_is_no_box_side_raises():
+    with pytest.raises(ValueError, match='shelf'):
+        roboarm_cfg.yam_box.override(sides={'shelf': CONFIG_SIDES[harness.DESK_TOP.name]}).instantiate()
