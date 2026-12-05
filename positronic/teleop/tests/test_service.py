@@ -1525,7 +1525,7 @@ def test_a_model_server_that_fails_after_its_start_stops_the_process(socket_path
         assert interrupted.wait(timeout=5)
 
 
-@pytest.mark.parametrize('name', ['ready_limit', 'silence_limit', 'heads_up_limit'])
+@pytest.mark.parametrize('name', ['ready_limit', 'silence_limit', 'heads_up_limit', 'contact_window_sec'])
 @pytest.mark.parametrize('value', [0.0, -1.0, float('nan'), float('inf')])
 def test_a_time_limit_that_is_not_finite_and_positive_is_refused(socket_path, name, value):
     limits = {'ready_limit': 1.0, 'silence_limit': 0.05, name: value}

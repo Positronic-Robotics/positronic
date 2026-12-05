@@ -267,6 +267,7 @@ def serve(
     controller_axes: geom.Rotation | None = CONTROLLER_AXES,
     heads_up_limit: float = 30 * 60.0,
     contact_force: float | None = None,
+    contact_window_sec: float = 0.3,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -281,9 +282,9 @@ def serve(
     ``controller_axes`` turns the axes of the moves of the teleoperator by the heading of the controller, so the way the
     teleoperator faces does not count; it puts the axes of the controller in the frame of the headset.
     ``--controller_axes=None`` counts the moves in the axes of the headset.
-    ``contact_force`` in newtons buzzes the controller of an arm under control at the start of a contact
-    (`ContactSense`). It needs a robot whose driver estimates the wrench, such as the Franka. With None, no controller
-    buzzes.
+    ``contact_force`` in newtons buzzes the controller of an arm under control at the start of a contact: a change of
+    the force on the gripper by more than ``contact_force`` within ``contact_window_sec`` seconds (`ContactSense`). It
+    needs a robot whose driver estimates the wrench, such as the Franka. With None, no controller buzzes.
     ``webxr.stale_limit`` must not exceed ``silence_limit``: a message that comes later than the silence limit finds
     control off, so its presses must do nothing.
     """
@@ -316,6 +317,7 @@ def serve(
         controller_axes=controller_axes,
         heads_up_limit=heads_up_limit,
         contact_force=contact_force,
+        contact_window_sec=contact_window_sec,
     )
     headset = _Headset(service, webxr.video_fps)
     ready_text = (
