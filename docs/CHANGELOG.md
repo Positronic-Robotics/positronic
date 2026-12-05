@@ -29,6 +29,9 @@
 - The WebXR server takes controller data on `/ws` and input on `/input` only from a client that sends the pairing key. The banner prints the page URL with the key in its fragment, `#key=<key>`: open that URL on the headset or the phone. `--webxr.pairing_key` sets the key; with none, the server keeps one key for each port in a file in the temporary directory. `positronic.teleop.scripted_headset --page` takes the URL with the key
 - The WebXR server refuses a TLS file that a user other than this user and root can change, through the file itself or a directory or a link on the way to it. It also refuses a TLS key that all users can read. `--webxr.ssl_keyfile` and `--webxr.ssl_certfile` give a key and a certificate, both or neither, and the server refuses a given path with no file. With neither, the server uses `key.pem` and `cert.pem` in the working directory when both exist, else the automatic pair of its port in the temporary directory
 
+### Runtime
+- A run that SIGINT stops ends on `KeyboardInterrupt`. Before, a control system with a call handler could end the run on an `AttributeError` when the interrupt landed inside a call to the manager process
+
 ### Vendors
 - The LeRobot exports and the Lance export keep the last step of each episode. They sample at the times of `positronic.dataset.time.covering_grid`: `start + i * round(1e9 / fps)`, the period that `Harness` records at, up to the first time at or after the end of the episode. Before, the last step made no frame, and the LeRobot 0.4 export gave no frame for an episode of one step. The Lance export made a frame for the last step only when it was on a frame, and its `trajectory_length` could differ from the number of frames by one
 
