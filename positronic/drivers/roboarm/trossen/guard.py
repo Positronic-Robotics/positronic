@@ -4,8 +4,9 @@ import numpy as np
 
 from positronic.drivers import vendor_import
 
+from .. import GuardReport
 from .. import keys as roboarm_keys
-from ..guard import Guard, shared_attachments, shared_box
+from ..guard import Guard, GuardTally, shared_attachments, shared_box
 from ..models import bundled_trossen_model
 
 _HINT = 'Re-run with the trossen extra:\n  uv run --locked --extra trossen ...\n'
@@ -13,7 +14,8 @@ _HINT = 'Re-run with the trossen extra:\n  uv run --locked --extra trossen ...\n
 
 class TrossenGuard:
     """Keeps the commands of the arm inside the box of ``guard``, and its parts clear of each other where
-    ``guard.clip_self_collision`` is on. The box places the arm base in the rig frame."""
+    ``guard.clip_self_collision`` is on. The box places the arm base in the rig frame. With a box, it keeps the
+    ``GuardReport`` of the run."""
 
     def __init__(self, guard: Guard):
         with vendor_import('shared_kinematics', 'the Trossen guard', hint=_HINT):
@@ -32,6 +34,17 @@ class TrossenGuard:
             no_pairs = sk.SelfCollision([], [], model.self_collision.clearance)
             model = sk.ArmModel(model.chain, model.bodies, no_pairs, model.base_pose)
         self._guard: sk.Guard = sk.guard(model, None if box is None else shared_box(box))
+        self._tally = None if box is None else GuardTally()
+
+    @property
+    def report(self) -> GuardReport | None:
+        """The report since the guard was built; None with no box."""
+        return None if self._tally is None else self._tally.report
+
+    def record_depth(self, q: np.ndarray) -> None:
+        """Keep, per side, the deepest pass of a bounded part past its floor at the joints ``q``."""
+        if self._tally is not None:
+            self._tally.record_depth(self._guard.distances(q))
 
     def sides_past(self, q: np.ndarray) -> list[str]:
         """The sides whose floor a part of the arm at ``q`` is past."""
@@ -40,6 +53,11 @@ class TrossenGuard:
     def clip(self, q_from: np.ndarray, q_to: np.ndarray) -> np.ndarray:
         """The joints on the straight move from ``q_from`` toward ``q_to`` where the first check stops it."""
         return np.asarray(self._guard.clip(q_from, q_to).q, dtype=np.float64)
+
+    def commit(self, q_from: np.ndarray, q_to: np.ndarray) -> np.ndarray:
+        """``clip`` for the target of a move that the arm takes: the report counts the cut and keeps the target."""
+        clip = self._guard.clip(q_from, q_to)
+        return np.asarray(clip.q, dtype=np.float64) if self._tally is None else self._tally.commit(q_to, clip)
 
     def step(self, sent: np.ndarray, read: np.ndarray, target: np.ndarray, dt: float) -> np.ndarray:
         """The joints to send in a tick of ``dt`` toward ``target``, from the joints ``sent`` last.
