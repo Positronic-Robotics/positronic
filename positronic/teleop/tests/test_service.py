@@ -2460,9 +2460,9 @@ def _press_counts(frames: list[list[bool]]) -> list[list[int]]:
     return _run_page_module('press-count.js', script, frames)
 
 
-def _buzzes(hands: list[str]) -> list[list]:
-    """The buzz that ``buzz`` of the headset page asks of each controller of a session with a left controller that
-    has a haptic actuator, and a right controller that has only a vibration actuator."""
+def _buzzes(message: dict) -> list[list]:
+    """The buzz that ``buzz`` of the headset page asks for ``message`` of the server of each controller of a session
+    with a left controller that has a haptic actuator, and a right controller that has only a vibration actuator."""
     script = """
     const { buzz } = await import(process.argv[1]);
     let input = '';
@@ -2480,24 +2480,26 @@ def _buzzes(hands: list[str]) -> list[list]:
     buzz(session, JSON.parse(input));
     console.log(JSON.stringify(asked));
     """
-    return _run_page_module('haptics.js', script, hands)
+    return _run_page_module('haptics.js', script, message)
 
 
 @needs_node
 def test_the_headset_page_buzzes_only_the_controllers_that_a_buzz_names_with_the_actuator_that_each_has():
-    assert _buzzes([webxr.RIGHT]) == [[webxr.RIGHT, 'dual-rumble', 0.8, 80]]
-    assert _buzzes([webxr.LEFT, webxr.RIGHT]) == [[webxr.LEFT, 'pulse', 0.8, 80], [webxr.RIGHT, 'dual-rumble', 0.8, 80]]
-    assert _buzzes([]) == []
+    both = [[webxr.LEFT, 'pulse', 0.8, 80], [webxr.RIGHT, 'dual-rumble', 0.8, 80]]
+    assert _buzzes({webxr.BUZZ_FIELD: [webxr.RIGHT]}) == [[webxr.RIGHT, 'dual-rumble', 0.8, 80]]
+    assert _buzzes({webxr.BUZZ_FIELD: [webxr.LEFT, webxr.RIGHT]}) == both
+    assert _buzzes({webxr.BUZZ_FIELD: []}) == []
+    assert _buzzes({webxr.SIGNAL_FIELD: {}}) == []
 
 
-def _buzzes_of_core(messages: list[dict]) -> list:
-    """What ``onBuzz`` of ``startXRApp`` gets for each of ``messages`` of the server, before and in the session."""
+def _messages_of_core(messages: list[dict]) -> list:
+    """What ``onMessage`` of ``startXRApp`` gets for each of ``messages`` of the server, before and in the session."""
     script = (
         _XR_SESSION_STAND_INS
         + """
     const { startXRApp } = await import(coreUrl);
     const got = [];
-    startXRApp({ onBuzz: (buzzed, hands) => got.push([buzzed === session, hands]) });
+    startXRApp({ onMessage: (gotSession, message) => got.push([gotSession === session, message]) });
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
     const deliver = () => {
@@ -2516,9 +2518,9 @@ def _buzzes_of_core(messages: list[dict]) -> list:
 
 
 @needs_node
-def test_the_headset_page_passes_each_buzz_of_the_server_to_its_hook_only_in_the_session():
+def test_the_xr_app_passes_each_message_of_the_server_to_its_hook_only_in_the_session():
     messages = [{webxr.BUZZ_FIELD: [webxr.RIGHT]}, {webxr.SIGNAL_FIELD: {}}]
-    assert _buzzes_of_core(messages) == [[True, [webxr.RIGHT]]]
+    assert _messages_of_core(messages) == [[True, message] for message in messages]
 
 
 @needs_node

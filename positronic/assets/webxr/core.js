@@ -77,8 +77,6 @@ export function controllerSample(position, orientation, buttons, presses) {
 // The field of a message on `/ws` that carries a WebRTC setup message of the video, from the page or to it
 // (`positronic.drivers.webxr`)
 const SIGNAL = 'webrtc';
-// The field of a message on `/ws` to the page that names the hands whose controllers buzz
-const BUZZ = 'buzz';
 
 // The WebRTC setup messages on the controller socket. Another channel of setup messages gives the same surface:
 // `isOpen`, `send(message)`, and the handlers `onopen` and `onmessage`
@@ -108,8 +106,8 @@ export class SocketSignaling {
   }
 }
 
-// `onBuzz(session, hands)` gets each buzz message of `/ws` while the immersive session runs
-export function startXRApp({ onInit, onFrame, onEveryFrame, onBuzz, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
+// `onMessage(session, message)` gets each message of `/ws` while the immersive session runs
+export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
   let websocket = null;
   let xrSession = null;
   const signaling = new SocketSignaling();
@@ -214,8 +212,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onBuzz, referenceSpa
     signaling.attach(websocket);
     websocket.addEventListener('open', () => showNotPaired(false));
     websocket.addEventListener('message', (event) => {
-      const data = JSON.parse(event.data);
-      if (BUZZ in data && xrSession && typeof onBuzz === 'function') onBuzz(xrSession, data[BUZZ]);
+      if (xrSession && typeof onMessage === 'function') onMessage(xrSession, JSON.parse(event.data));
     });
     websocket.onclose = (event) => {
       if (event.code !== NOT_PAIRED_CODE) {
