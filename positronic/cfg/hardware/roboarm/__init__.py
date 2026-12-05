@@ -6,7 +6,7 @@ import configuronic as cfn
 import positronic.cfg.hardware.motors
 from positronic.drivers.fakes.franka import FakeFranka
 from positronic.drivers.roboarm import command
-from positronic.drivers.roboarm.guard import Guard
+from positronic.drivers.roboarm.guard import Attachment, Guard
 from positronic.drivers.roboarm.models import DROID_EE_FRAME
 
 if TYPE_CHECKING:
@@ -31,6 +31,17 @@ DROID_IMPEDANCE = command.Impedance(
     kx=(400.0, 400.0, 400.0, 15.0, 15.0, 15.0),
     kxd=(37.0, 37.0, 37.0, 2.0, 2.0, 2.0),
     frame=DROID_EE_FRAME,
+)
+# The ZED Mini of the DROID wrist mount, as a capsule on the FR3 link7 over a 0.035 x 0.130 x 0.030 m box. The pose is
+# the wrist camera of the MolmoSpaces DROID robot model. The box size and the 20 mm clearance are estimates.
+DROID_WRIST_CAMERA = Attachment(
+    name='wrist_camera',
+    mount_type='zed_mini',
+    link='link7',
+    a=(0.05, -0.065, 0.107),
+    b=(0.05, 0.065, 0.107),
+    radius=0.023,
+    self_clearance=0.02,
 )
 
 
@@ -71,6 +82,8 @@ def franka(
     )
 
 
+# The guard of a DROID Franka: no box at the start, the self-collision clip, and the wrist camera
+droid_guard = cfn.Config(Guard, attachments=(DROID_WRIST_CAMERA,))
 franka_droid = franka.override(load=(0.9, [0.0, 0.0, 0.057], [0.002768, 0, 0, 0, 0.003149, 0, 0, 0, 0.000564]))
 franka_fake = cfn.Config(FakeFranka)
 
@@ -126,11 +139,11 @@ def so101(motor_bus):
     return Robot(motor_bus=motor_bus)
 
 
-@cfn.config(ip='192.168.1.4', home_joints=TROSSEN_NOMINAL_JOINTS)
-def trossen(ip: str, home_joints: list[float]):
+@cfn.config(ip='192.168.1.4', home_joints=TROSSEN_NOMINAL_JOINTS, guard=None)
+def trossen(ip: str, home_joints: list[float], guard: Guard | None = None):
     from positronic.drivers.roboarm.trossen.driver import Robot
 
-    return Robot(ip, home_joints)
+    return Robot(ip, home_joints, guard=guard)
 
 
 @cfn.config()
