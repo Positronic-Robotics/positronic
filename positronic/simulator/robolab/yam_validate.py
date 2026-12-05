@@ -196,7 +196,7 @@ def _check_yam_finger_contact(env: YamEnv) -> None:
     every_finger = set(yam_spec.CONTACT_GRIPPER[yam_spec.CONTACT_GRIPPERS])
     missing = sorted(f for f in every_finger if get_batch_contact_sensor(env._env.scene, f) is None)
     assert not missing, f'the scene has no batch contact sensor for the fingers {missing}'
-    contact_key = f'.{keys.GT_STATE_OBJECTS}.{_CONTACT_OBJECT}.{keys.GT_STATE_GRIPPER_CONTACT}'
+    contact_key = protocol.object_key(_CONTACT_OBJECT, protocol.GT_STATE_GRIPPER_CONTACT)
     sensed = {}
     for side, grips in zip(yam_spec.SIDES, ((1.0, 0.0), (0.0, 1.0)), strict=True):
         validate.reset(env, _TOKEN)
@@ -212,8 +212,9 @@ def _check_yam_finger_contact(env: YamEnv) -> None:
             validate.check_gt_state(env, obs, reset=False)
             fingers = _fingers_in_contact(env, _CONTACT_OBJECT)
             assert not fingers & other, f'the {side} hand holds the banana, but the fingers {fingers & other} sense it'
-            assert obs[keys.GT_STATE][contact_key] == bool(fingers), (
-                f'gt_state reads contact {obs[keys.GT_STATE][contact_key]}, but the fingers {fingers} sense the banana'
+            contact = obs[protocol.GT_STATE][contact_key]
+            assert contact == bool(fingers), (
+                f'gt_state reads contact {contact}, but the fingers {fingers} sense the banana'
             )
             contact_steps += bool(fingers)
             fingers_seen |= fingers
