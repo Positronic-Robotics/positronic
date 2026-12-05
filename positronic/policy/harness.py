@@ -57,6 +57,18 @@ class Rollout:
     writer: DatasetWriter | None
 
 
+# The device faults that end an episode at their first read and keep its record, with the terminal payload of each:
+# a person pressed the e-stop, or the station parks an arm whose motors are too hot.
+_ENDING_FAULTS: dict[FaultKind, dict[str, Any]] = {
+    FaultKind.E_STOP: {eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.TERMINATED: True},
+    FaultKind.OVERHEAT: {
+        eval_keys.ENDED_BY: eval_keys.EndedBy.STATION,
+        eval_keys.TERMINATED: True,
+        eval_keys.FAULT: FaultKind.OVERHEAT.value,
+    },
+}
+
+
 # The schedule's entries of the policy's metadata that the episode span carries, by span attribute.
 _SCHEDULE_ATTRS = {
     telemetry_keys.ATTR_WAYPOINTS_HOLD_SUM_MS: f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}',
@@ -477,19 +489,20 @@ class Harness(pimm.ControlSystem):
     finalization before answering the rollout. A rollout without a writer records nothing. A ``done`` payload that
     names an item outside ``eval_keys.NAMESPACE`` fails the episode.
 
-    Each ``perform_task`` call runs one ``Rollout`` until its deadline, a truthy ``done`` signal, an e-stop, or the
-    return of the policy run. A ``done`` or a return after the deadline counts as a timeout. When a ``done`` and a
+    Each ``perform_task`` call runs one ``Rollout`` until its deadline, a truthy ``done`` signal, an ending fault, or
+    the return of the policy run. A ``done`` or a return after the deadline counts as a timeout. When a ``done`` and a
     return come in one iteration, the ``done`` ends the episode. A ``done`` that came before the prepare handlers of an
     episode answered does not end it. The answer of the call carries the terminal payload, or the error that failed the
     episode. The caller decides whether that error ends the run. Between episodes, manual commands pass through. Before
     each episode the harness asks every device to be ready, then prepares what the task names. A device that answers
     ready with an error fails the episode before it starts. A ``pimm.SignalError`` on an observation fails the episode
-    before the policy reads that value, except a ``DeviceFault`` of the kind ``FaultKind.E_STOP``. The harness keeps the
-    first one that a step or a sample of the record reads, and ends the episode at that read, before a ``done``, the
-    deadline and the error of another device. After that read it does not call the policy, and it sends no command. The
-    answer has ``EndedBy.OPERATOR``, the record stays, and the harness does not move the rig back. Between episodes the
-    harness repairs a device in error (``_ready_devices_in_error``). ``between_episodes`` is False from the ready call
-    of an episode until the harness answers the call, and True after.
+    before the policy reads that value, except a ``DeviceFault`` of a kind in ``_ENDING_FAULTS``: ``FaultKind.E_STOP``
+    or ``FaultKind.OVERHEAT``. The harness keeps the first one that a step or a sample of the record reads, and ends the
+    episode at that read, before a ``done``, the deadline and the error of another device. After that read it does not
+    call the policy, and it sends no command. The answer is the payload of that kind in ``_ENDING_FAULTS``, the record
+    stays, and the harness does not move the rig back. Between episodes the harness repairs a device in error
+    (``_ready_devices_in_error``). ``between_episodes`` is False from the ready call of an episode until the harness
+    answers the call, and True after.
     """
 
     def __init__(
@@ -507,8 +520,8 @@ class Harness(pimm.ControlSystem):
         self._recorded_signals: set[str] = set()
         self._recorded_privileged: set[str] = set()
         self._obs_by_signal: dict[str, dict[str, Any] | pimm.SignalError | None] = {}
-        # The first ``FaultKind.E_STOP`` fault that a signal carried in this episode.
-        self._estop: DeviceFault | None = None
+        # The first fault of a kind in ``_ENDING_FAULTS`` that a signal carried in this episode.
+        self._ending_fault: DeviceFault | None = None
         # The emission time of each camera's frame in ``_obs_by_signal``, on the timeline of the policy runtime's clock.
         self._frame_ns_by_signal: dict[str, int] = {}
         # The last instruction this episode recorded, so a sample goes in only when the instruction changes.
@@ -718,8 +731,8 @@ class Harness(pimm.ControlSystem):
                 error = message.data if message is not None else None
                 self._obs_by_signal[name] = error
                 self._frame_ns_by_signal.pop(name, None)
-                if self._estop is None and isinstance(error, DeviceFault) and error.kind is FaultKind.E_STOP:
-                    self._estop = error
+                if self._ending_fault is None and isinstance(error, DeviceFault) and error.kind in _ENDING_FAULTS:
+                    self._ending_fault = error
             else:
                 emitted_ns = message.time.get(EMITTED_WORLD if self._embodiment.simulated else EMITTED_WALL)
                 is_frame = name.startswith(keys.IMAGE_PREFIX)
@@ -743,7 +756,7 @@ class Harness(pimm.ControlSystem):
         in ``withheld_poses``.
 
         Copy updated arrays because devices may reuse their buffers while inference still reads them.
-        Return ``None`` if a required signal has no message, or after the episode read a ``FaultKind.E_STOP`` fault.
+        Return ``None`` if a required signal has no message, or after the episode read a fault of ``_ENDING_FAULTS``.
         Raise the ``pimm.SignalError`` a signal carries.
         Conversion errors propagate.
         Put each signal's read and conversion durations into ``step_ms``.
@@ -753,7 +766,7 @@ class Harness(pimm.ControlSystem):
         if (instruction := pimm.value_updated(self.instruction)) is not None:
             self._instruction = instruction
         self._sample(step_ms)
-        if self._estop is not None:
+        if self._ending_fault is not None:
             return None
         inputs: dict[str, Any] = {}
         complete = True
@@ -905,7 +918,7 @@ class Harness(pimm.ControlSystem):
             self._recorded_signals.clear()
             self._recorded_privileged.clear()
             self._obs_by_signal.clear()
-            self._estop = None
+            self._ending_fault = None
             self._frame_ns_by_signal.clear()
             self._recorded_instruction = None
             self._step_number = 0
@@ -942,7 +955,7 @@ class Harness(pimm.ControlSystem):
                     timing=self._record_wait.timing if telemetry.enabled(telemetry.Level.STEP) else self._record_io_span
                 )
                 sample_at_ns = sampled_ns + self._recording_period_ns
-            if self._estop is not None:
+            if self._ending_fault is not None:
                 break
             # No complete observation yet: read the sensors again after one poll period.
             wake_at_ns = runtime.time_ns + round(POLL_PERIOD_SEC * 1e9) if resume_at_ns is None else resume_at_ns
@@ -964,9 +977,9 @@ class Harness(pimm.ControlSystem):
                 EMITTED_WORLD if self._embodiment.simulated else EMITTED_WALL,
             )
         self._sample()
-        if self._estop is not None:
-            logging.warning(f'The e-stop ends the episode: {self._estop}')
-            payload = {eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.TERMINATED: True}
+        if (fault := self._ending_fault) is not None:
+            logging.warning(f'A {fault.kind.value} fault ends the episode: {fault}')
+            payload = dict(_ENDING_FAULTS[fault.kind])
         return payload
 
     def _pose_signals(self) -> frozenset[str]:
@@ -977,8 +990,8 @@ class Harness(pimm.ControlSystem):
     def _run_episode(
         self, clock: pimm.Clock, should_stop: pimm.SignalReceiver, rollout: Rollout
     ) -> pimm.Run[dict[str, Any] | None]:
-        """Prepare, run and record the episode, and return the rig, except after an e-stop. Return None when stopped
-        without a terminal payload."""
+        """Prepare, run and record the episode, and return the rig, except after an ending fault. Return None when
+        stopped without a terminal payload."""
         task = rollout.task
         self._telemetry.begin(task.meta)
         # Name the policy before the reset, so that an episode that ends in its reset still names it.
@@ -1009,7 +1022,7 @@ class Harness(pimm.ControlSystem):
                         payload = yield from self._rollout(
                             should_stop, withheld_poses, stated_poses, needs, runtime, policy_run, deadline_ns, gc_steps
                         )
-                        estopped = self._estop is not None
+                        ended_by_fault = self._ending_fault is not None
                         if self._writer is not None:
                             static = only_keep_written_signals(
                                 self._build_episode_meta(rollout, runtime) | (payload or {}), self._recorded_signals
@@ -1035,8 +1048,9 @@ class Harness(pimm.ControlSystem):
                     logging.info('Policy closed')
 
         self._telemetry.end(clock.now())
-        # After an e-stop, a person can be in reach of the arm, and the move back would move it with no request.
-        if payload is not None and not estopped:
+        # After an e-stop, a person can be in reach of the arm, and the move back would move it with no request. After
+        # an overheat, the move back would drive a motor that is too hot.
+        if payload is not None and not ended_by_fault:
             back_args = {k: v for k, v in task.prepare_args.items() if k != eval_keys.SCENE}
             # rules-allow: swallowed-error — the move back is cleanup, and the recording is already complete.
             try:

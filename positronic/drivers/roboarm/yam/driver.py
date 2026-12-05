@@ -38,7 +38,7 @@ from positronic.drivers.utils import (
 )
 from positronic.utils import check_finite_nonnegative, check_finite_positive
 
-from .. import RobotStatus, Setpoint, command
+from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from . import chain_log
@@ -46,6 +46,7 @@ from .arm_to_arm import Claim
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from .grasp import Grasp, GraspTuning, capped_target
 from .guard import ArmToArmGuard, SharedSpace, YamGuard, yam_box
+from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import YamKinematics
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
 from .state import YamState
@@ -63,6 +64,7 @@ _OPEN_GRIP = 0.0  # positronic grip convention: 0 is open
 _CONTROL_HZ = 100
 # The vendor's observation contract
 _JOINT_POS, _JOINT_VEL, _GRIPPER_POS = 'joint_pos', 'joint_vel', 'gripper_pos'
+_TEMP_MOS, _TEMP_ROTOR = 'temp_mos', 'temp_rotor'  # in C per motor, from a hardware chain with its temp_record_flag
 _JOINT_LIMITS = 'joint_limits'  # the arm's (lower, upper) per joint in the vendor's get_robot_info()
 _GRAVITY_COMP_FACTOR = 'gravity_comp_factor'  # the factor per motor that the chain runs, in get_robot_info()
 # The Coulomb friction per motor that the chain adds, and whether it adds it, in get_robot_info()
@@ -77,18 +79,26 @@ _RELEASED_UNPARKED = f'Releasing the arm with no park and no hold: {_LOOP_STOPPE
 
 
 class ChainFault(RuntimeError):
-    """A call into the i2rt chain that raised, or a reading from a chain whose control loop stopped."""
+    """A call into the i2rt chain that raised, or a reading that ends the run of the chain: its control loop stopped,
+    or a motor is too hot."""
 
 
 class ChainStopped(ChainFault):
     """A reading from a chain whose control loop stopped because its motors stopped answering."""
 
 
+class MotorsHot(ChainFault):
+    """A reading with a motor at a stop level of the ``HeatLimits``, or at the resume level at an open of the chain or
+    at a ready or a recover call."""
+
+
 def _chain_fault(exc: Exception) -> DeviceFault:
-    """The ``DeviceFault`` for ``exc``: E_STOP for a ``ChainStopped``, else ARM."""
+    """The ``DeviceFault`` for ``exc``: E_STOP for a ``ChainStopped``, OVERHEAT for a ``MotorsHot``, else ARM."""
     if isinstance(exc, ChainStopped):
         message = f'The YAM arm stopped: {exc}. Release the e-stop, then start the run again'
         return device_fault(exc, FaultKind.E_STOP, message)
+    if isinstance(exc, MotorsHot):
+        return device_fault(exc, FaultKind.OVERHEAT, f'The YAM arm parks and powers off to cool: {exc}')
     return device_fault(exc, FaultKind.ARM, f'The YAM arm is lost: {exc}' if isinstance(exc, ChainFault) else '')
 
 
@@ -255,8 +265,8 @@ def _limit_gripper(
 
 def _connect(channel: str, sim: bool, compensation: Compensation):
     """Open the i2rt chain in position-PD mode; ``sim=True`` runs i2rt's own MuJoCo sim instead of hardware. A hardware
-    chain logs the status of each motor at the open, a snapshot at its fault and its CAN error frames (see
-    ``chain_log``)."""
+    chain logs the status of each motor at the open, a snapshot at its fault, its CAN error frames and the temperatures
+    of its motors (see ``chain_log``). Each of its readings gives the temperatures of its motors."""
     # i2rt lives in the `yam` extra. Importing it here keeps the module, and `YamState` with it, loadable without it.
     with vendor_import('i2rt', 'YAM support', hint=_YAM_EXTRA_HINT):
         from i2rt.motor_drivers.dm_driver import (  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
@@ -278,6 +288,7 @@ def _connect(channel: str, sim: bool, compensation: Compensation):
     motor_chain = getattr(chain, 'motor_chain', None)  # i2rt's sim chain has none
     if motor_chain is not None:
         chain_log.record_faults(motor_chain)
+        chain.temp_record_flag = True  # HACK: get_yam_robot takes no temp_record_flag
     return chain
 
 
@@ -355,6 +366,7 @@ class _Arm(DriverRun[command.CommandType]):
         grasp_tuning: GraspTuning | None,
         guard: YamGuard | None,
         arm_to_arm: ArmToArmGuard | None,
+        heat_limits: HeatLimits,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_CONTROL_HZ)
         self.vendor = vendor
@@ -382,6 +394,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._reported_force_cap_n: float | None = None  # the gripper force cap in the last arm meta
         self._guard = guard
         self._arm_to_arm = arm_to_arm
+        self._heat_limits = heat_limits
 
     @functools.cached_property
     @_chain_call()
@@ -418,6 +431,13 @@ class _Arm(DriverRun[command.CommandType]):
             meta[roboarm_keys.COULOMB_FRICTION_FADE] = None if fade is None else asdict(fade)
         self.meta_out.emit(meta)
 
+    def _guard_heat(self, obs: dict[str, np.ndarray]) -> None:
+        """Raise ``MotorsHot`` at a stop level, except in the shutdown: its park lets the motors cool. A chain that
+        reads no temperatures, such as i2rt's sim chain, has no guard."""
+        if _TEMP_MOS in obs and not self._shutting_down:
+            if (reason := self._heat_limits.stop_reason(obs[_TEMP_MOS], obs[_TEMP_ROTOR])) is not None:
+                raise MotorsHot(reason)
+
     def observations(self) -> dict[str, np.ndarray]:
         with _chain_call():
             obs = self.vendor.get_observations()
@@ -425,7 +445,14 @@ class _Arm(DriverRun[command.CommandType]):
             if self._silent_motors.is_set():
                 raise ChainStopped(_MOTORS_SILENT)
             raise ChainFault(_LOOP_STOPPED)
+        self._guard_heat(obs)
         return obs
+
+    def refuse_while_hot(self) -> None:
+        """Raise ``MotorsHot`` where a motor reads at or above the resume level."""
+        obs = self.observations()
+        if _TEMP_MOS in obs and (reason := self._heat_limits.open_refusal(obs[_TEMP_MOS], obs[_TEMP_ROTOR])):
+            raise MotorsHot(reason)
 
     def _loop_stopped(self) -> bool:
         return isinstance(self.vendor, _HardwareChain) and not self.vendor.motor_chain.running
@@ -447,7 +474,8 @@ class _Arm(DriverRun[command.CommandType]):
         if self._guard is not None:
             self._guard.record_depth(q)
         report = None if self._guard is None else self._guard.report
-        self.state.encode(q, obs[_JOINT_VEL], self._base_pose * self._kin.fk(q), status, report)
+        temperatures = MotorTemperatures(obs[_TEMP_MOS], obs[_TEMP_ROTOR]) if _TEMP_MOS in obs else None
+        self.state.encode(q, obs[_JOINT_VEL], self._base_pose * self._kin.fk(q), status, report, temperatures)
         # rules-allow: swallowed-error — in shutdown a failed report must not stop the park
         try:
             self.out.emit(self.state)
@@ -959,6 +987,7 @@ class Robot(pimm.ControlSystem):
         gripper_force_cap_n: float | None = None,
         box: 'sk.Box | None' = None,
         shared_space: SharedSpace | None = None,
+        heat_limits: HeatLimits = DEFAULT_HEAT_LIMITS,
         connect: Callable = _connect,
     ) -> None:
         """
@@ -986,6 +1015,9 @@ class Robot(pimm.ControlSystem):
             the YAM clearances.
         :param shared_space: How the arm shares its work space with one other arm, which ``claim`` and
             ``other_claim`` connect to. None runs no arm-to-arm guard. It needs ``shared_kinematics``, as a box does.
+        :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it
+            again. The state gives the temperatures of each motor. A chain that reads no temperatures, such as i2rt's
+            sim chain, runs no heat guard and gives none.
         :param connect: ``(channel, sim, compensation) -> i2rt Robot`` factory; the fake-mode smoke
             injects ``_FakeYam``.
         """
@@ -1010,6 +1042,7 @@ class Robot(pimm.ControlSystem):
         self._compensation = compensation
         self._connect = connect
         self._shared_space = shared_space
+        self._heat_limits = heat_limits
         guarded = box is not None or shared_space is not None
         # The run builds the guard: `World.start` pickles a background control system, and a guard does not pickle
         self._guard_box = (box or yam_box([])) if guarded else None
@@ -1090,7 +1123,9 @@ class Robot(pimm.ControlSystem):
             error = yield from self._drive_chain(kinematics, state, guard, meta, asked, should_stop, clock)
             if error is None:
                 return
-            asked = yield from self._hold(error, should_stop, clock)
+            hot = error.kind is FaultKind.OVERHEAT
+            cool_until = clock.now() + self._heat_limits.recheck_s if hot else None
+            asked = yield from self._hold(error, should_stop, clock, cool_until=cool_until)
 
     def _arm_to_arm(self, guard: YamGuard | None, clock: pimm.Clock) -> ArmToArmGuard | None:
         """The arm-to-arm guard of a run of the chain; each run counts from a later time."""
@@ -1108,8 +1143,8 @@ class Robot(pimm.ControlSystem):
         should_stop: pimm.SignalReceiver,
         clock: pimm.Clock,
     ) -> Generator[pimm.Command, None, DeviceFault | None]:
-        """Open the chain, set its friction, move the arm to the start pose, answer ``asked``, and serve the arm until
-        ``should_stop``. Park and release it after.
+        """Open the chain, set its friction, refuse it while a motor is hot, move the arm to the start pose, answer
+        ``asked``, and serve the arm until ``should_stop``. Park and release it after.
 
         A ``ChainFault`` goes on the state and the grip once, before a park that publishes no readings. It answers
         ``asked`` if the start move has not ended, and comes back as the return value once the arm is parked, or
@@ -1146,6 +1181,7 @@ class Robot(pimm.ControlSystem):
                 self._grasp_tuning,
                 guard,
                 self._arm_to_arm(guard, clock),
+                self._heat_limits,
             )
             # rules-allow: swallowed-error — a chain fault comes back, and any other is raised again, after the shutdown
             try:
@@ -1153,13 +1189,15 @@ class Robot(pimm.ControlSystem):
                 _limit_gripper(vendor, self._grasp_tuning, lambda: self._gripper_force_cap_n)
                 self.robot_meta.emit(meta)
                 arm.emit_meta()
+                arm.refuse_while_hot()
                 joints, grip, missed = yield from arm.go_to_start()
                 self._answer_start_calls(asked, missed)
                 asked = []
                 serving = _Serving(joints, grip, missed, idle_since=clock.now())
                 yield from self._serve(arm, serving, should_stop, clock)
             except ChainFault as exc:
-                logger.exception('The chain failed during the run; parking the arm before it lets go')
+                if not isinstance(exc, MotorsHot):  # its reason names the hot motor and its reading
+                    logger.exception('The chain failed during the run; parking the arm before it lets go')
                 lost = self._report_lost(exc)
                 for call in asked:
                     call.set_exception(lost)
@@ -1214,25 +1252,35 @@ class Robot(pimm.ControlSystem):
         return [self._Recovery(call) for call in self.recover.incoming()]
 
     def _hold(
-        self, error: DeviceFault, should_stop: pimm.SignalReceiver, clock: pimm.Clock
+        self, error: DeviceFault, should_stop: pimm.SignalReceiver, clock: pimm.Clock, *, cool_until: float | None
     ) -> Generator[pimm.Command, None, list[pimm.calls.Call[None, None]]]:
         """Answer every move with ``error``, which is on the state and the grip already, until a ready or a recover
-        call.
+        call. Keep such a call until ``cool_until``, with the chain closed, so that hot motors stay off while they cool.
 
-        Return those calls, or none when the world stops first.
+        Return those calls. Where the world stops first, answer them with ``error`` and return none.
         """
         limiter = pimm.RateLimiter(clock, hz=_CONTROL_HZ)
         refused = (
             Moves[command.CommandType](self.sync_move, self.commands),
             Moves[float](self.sync_grip, self.target_grip),
         )
+        asked: list[pimm.calls.Call[None, None]] = []
         while not should_stop.value:
             for moves in refused:
                 while isinstance(move := moves.next_request(), pimm.calls.Call):
                     move.set_exception(error)
-            if asked := [*self.ready.incoming(), *self._recoveries()]:
+            if taken := [*self.ready.incoming(), *self._recoveries()]:
+                asked += taken
+                if cool_until is not None and clock.now() < cool_until:
+                    logger.warning(
+                        f'A ready call waits {cool_until - clock.now():.0f} s with the motors off, then the driver '
+                        'reads their temperatures'
+                    )
+            if asked and (cool_until is None or clock.now() >= cool_until):
                 return asked
             yield limiter.wait()
+        for call in asked:
+            call.set_exception(error)
         return []
 
     def _serve(
@@ -1273,18 +1321,23 @@ class Robot(pimm.ControlSystem):
     def _serve_start_calls(
         self, arm: _Arm, serving: _Serving, asked: list[pimm.calls.Call[None, None]], clock: pimm.Clock, *, move: bool
     ) -> Generator[pimm.Command, None, None]:
-        """Answer ``asked``. Where ``move`` says so, move the arm to the start pose first, and answer with its miss."""
+        """Answer ``asked``. Where ``move`` says so, move the arm to the start pose first, and answer with its miss.
+
+        While a motor reads at or above the resume level, raise ``MotorsHot`` as the open of the chain does, and answer
+        ``asked`` with its fault.
+        """
         missed = None
-        if move:
-            if serving.parking is not None:
-                serving.parking.close()
-                serving.parking = None
-            with contextlib.ExitStack() as answers:
-                for call in asked:
-                    answers.enter_context(self._answer_failed_setup(call))
+        with contextlib.ExitStack() as answers:
+            for call in asked:
+                answers.enter_context(self._answer_failed_setup(call))
+            arm.refuse_while_hot()
+            if move:
+                if serving.parking is not None:
+                    serving.parking.close()
+                    serving.parking = None
                 serving.q_target, serving.grip_target, serving.failed_move = yield from arm.go_to_start()
-            serving.idle_since = clock.now()
-            missed = serving.failed_move
+                serving.idle_since = clock.now()
+                missed = serving.failed_move
         self._answer_start_calls(asked, missed)
 
     def _take_request(
