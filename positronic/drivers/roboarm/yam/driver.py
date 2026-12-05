@@ -1044,7 +1044,10 @@ class Robot(pimm.ControlSystem):
         self._connect = connect
         self._shared_space = shared_space
         guarded = box is not None or shared_space is not None
-        self._guard = YamGuard(box or yam_box([]), self._base_pose) if guarded else None
+        # The run builds the guard: `World.start` pickles a background control system, and a guard does not pickle
+        self._guard_box = (box or yam_box([])) if guarded else None
+        if self._guard_box is not None:
+            YamGuard(self._guard_box, self._base_pose)  # refuses a bad box here, not in the background process
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
         self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
@@ -1113,24 +1116,26 @@ class Robot(pimm.ControlSystem):
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Generator[pimm.Command, None, None]:
         # Built before the chain opens, so nothing can raise between enabling the motors and the protected region.
         kinematics, state = YamKinematics(), YamState()
+        guard = None if self._guard_box is None else YamGuard(self._guard_box, self._base_pose)
         meta = bundled_yam_model()
         asked: list[pimm.calls.Call[None, None]] = []
         while not should_stop.value:
-            error = yield from self._drive_chain(kinematics, state, meta, asked, should_stop, clock)
+            error = yield from self._drive_chain(kinematics, state, guard, meta, asked, should_stop, clock)
             if error is None:
                 return
             asked = yield from self._hold(error, should_stop, clock)
 
-    def _arm_to_arm(self, clock: pimm.Clock) -> ArmToArmGuard | None:
+    def _arm_to_arm(self, guard: YamGuard | None, clock: pimm.Clock) -> ArmToArmGuard | None:
         """The arm-to-arm guard of a run of the chain; each run counts from a later time."""
-        if self._shared_space is None or self._guard is None:
+        if self._shared_space is None or guard is None:
             return None
-        return ArmToArmGuard(self._guard, self._shared_space, clock.now_ns(), self.claim, self.other_claim, clock)
+        return ArmToArmGuard(guard, self._shared_space, clock.now_ns(), self.claim, self.other_claim, clock)
 
     def _drive_chain(
         self,
         kinematics: YamKinematics,
         state: YamState,
+        guard: YamGuard | None,
         meta: dict[str, Any],
         asked: list[pimm.calls.Call[None, None]],
         should_stop: pimm.SignalReceiver,
@@ -1172,8 +1177,8 @@ class Robot(pimm.ControlSystem):
                 self._gripper_force_cap_n,
                 self._take_gripper_force_cap,
                 self._grasp_tuning,
-                self._guard,
-                self._arm_to_arm(clock),
+                guard,
+                self._arm_to_arm(guard, clock),
             )
             # rules-allow: swallowed-error — a chain fault comes back, and any other is raised again, after the shutdown
             try:
