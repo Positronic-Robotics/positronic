@@ -2514,7 +2514,11 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
     """The place and the size of the video panel of the headset page after each of ``steps``. A step is ``{'head':
     <viewer pose>}`` for a frame, ``{'recenter': True}`` for a recenter, or ``{'video': [width, height]}`` for a video
     of a new size. A step can also carry ``{'origin': <name>}``, the reference space of its frame, before the head, and
-    ``{'reset': <name>}``, a reset of that space before the frame."""
+    ``{'reset': <name>}``, a reset of that space before the frame.
+
+    A step ``{'xr_frame': {'session': <name>, 'three': <name>, 'presenting': <bool>, 'head': <viewer pose>}}`` is a
+    frame of the headset page: the frame of the session whose space is ``session``, with a fake three.js that holds the
+    space ``three``. The frame gives the head only in the space of its own session."""
     script = """
     const { WebXRVideoPlayer } = await import(process.argv[1]);
     // The player logs its steps; the output is only the panels
@@ -2574,6 +2578,17 @@ def _panel_after_each(steps: list[dict]) -> list[dict]:
       if (step.reset) space(step.reset).listeners.reset();
       if (step.origin) player.followOrigin(space(step.origin));
       if (step.head) player.update(step.head);
+      if (step.xr_frame) {
+        const { session, three, presenting, head } = step.xr_frame;
+        const xr = { isPresenting: presenting, getReferenceSpace: () => space(three) };
+        const frame = {
+          getViewerPose(refSpace) {
+            if (refSpace !== space(session)) throw new Error('The space is not of the session of the frame');
+            return { transform: head };
+          },
+        };
+        player.placeInFrame(xr, frame);
+      }
       if (step.recenter) player.recenter();
       if (step.video) {
         [video.videoWidth, video.videoHeight] = step.video;
@@ -2633,6 +2648,19 @@ def test_the_headset_panel_moves_in_front_of_the_head_at_a_new_reference_space_a
     ]
     places = [_place(panel) for panel in _panel_after_each(steps)]
     assert places == [_in_front(first, 0), _in_front(first, 0), _in_front(second, 60), _in_front(third, -45)]
+
+
+@needs_node
+def test_the_headset_panel_waits_for_three_js_to_present_a_new_session_before_it_moves():
+    first, second = (0, 1.6, 0), (0.5, 1.5, 0.3)
+    steps = [
+        {'xr_frame': {'session': 'a', 'three': 'a', 'presenting': True, 'head': _head(first)}},
+        # three.js keeps the space of the earlier session until the space of the new session arrives
+        {'xr_frame': {'session': 'b', 'three': 'a', 'presenting': False, 'head': _head(second, yaw=60)}},
+        {'xr_frame': {'session': 'b', 'three': 'b', 'presenting': True, 'head': _head(second, yaw=60)}},
+    ]
+    places = [_place(panel) for panel in _panel_after_each(steps)]
+    assert places == [_in_front(first, 0), _in_front(first, 0), _in_front(second, 60)]
 
 
 @needs_node
