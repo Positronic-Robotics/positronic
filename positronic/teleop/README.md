@@ -199,8 +199,9 @@ Conversion for training picks its own keys from the recording.
 - The panel in the headset has the aspect of the video: 4:3 for one camera, 2:1 with the column. It is 2 m from the
   head and 50° wide.
 - The panel stays in its place in the room, so a turn of the head shows other parts of it. At the start of the AR
-  session, the page puts the panel in front of the head: upright, at the height of the head. A press of the stick on
-  the left controller puts it in front of the head again. A recenter of the headset does the same.
+  session, the page puts the centre of the panel on the line of view of the head, also up or down. The panel faces
+  the head, and its top edge is level. A press of the stick on the left controller puts it in the centre of the view
+  again. A recenter of the headset does the same.
 - The headset page (before Enter AR) shows the state of the cameras: each camera, a green dot on each camera whose
   images came in the last 30 s (also between trials), and the camera that the headset shows.
 - In the headset, Y on the left controller works the video panel. On the PlayStation VR2 it is Triangle (△). A press
