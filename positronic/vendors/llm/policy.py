@@ -215,6 +215,7 @@ class Conversation:
     def _initial(self) -> ModelRequest:
         arms = self._policy.arms
         named = arms != keys.ONE_ARM
+        close_time = self._policy.gripper_close_time
         prompt = ''.join([
             f'Control the robot arms {", ".join(map(str, arms))} through exactly one tool call per response. '
             if named
@@ -232,11 +233,32 @@ class Conversation:
             'actual arrival must be checked from the measured state. '
             'Oversized segments are clamped from the previous clamped waypoint, and the first from the latest '
             'measured pose: translation keeps its direction and rotation follows the shortest turn, each limited '
-            'independently. A waypoint sets its gripper at the start of its segment. When a waypoint changes the '
-            'gripper, the hand holds still at it for grip_hold seconds. ',
+            'independently. A waypoint sets its gripper at the start of its segment',
+            ', so a closing waypoint must be at the grasp pose and the hand must already be there'
+            if close_time is not None
+            else '',
+            '. When a waypoint changes the gripper, the hand holds still at it for grip_hold seconds. ',
             'Every hand holds still during it. ' if named else '',
+            f'The jaws keep moving after grip_hold ends: the gripper of this robot needs about {close_time} s to close '
+            'on an object. End a grasp path at the closing waypoint. Lift in the next path, after the measured '
+            'gripper shows that the jaws stopped on the object. A measured gripper near 1 means the jaws closed on '
+            'nothing. For cloth, press the fingertips onto the cloth at table height before you close. '
+            if close_time is not None
+            else '',
             'The tool result reports the clamped waypoints; check them before planning the next path. '
-            'Put several waypoints in one path when the next motions do not depend on what you will see. '
+            'Put several waypoints in one path when the next motions do not depend on what you will see. ',
+            'Place an object; do not drop it. Lower it until it rests on its support: the table, the object below it, '
+            'or the floor of the container. Turn it to its final pose (upright, level, opening up or down as the task '
+            'needs) before you open the gripper. Open, then lift the hand straight up. '
+            if self._policy.place_before_release
+            else '',
+            'Before you release onto a small target, such as a block or a cup, check from a second camera that the '
+            'object is over the target. '
+            if self._policy.place_before_release and len(self._policy.camera_keys) > 1
+            else '',
+            'To pour, bring the mouth of the cup low over the middle of the target and turn slowly. '
+            if self._policy.place_before_release
+            else '',
             'Camera frames remain fixed during a decision. ',
             f'{Tool.REVEAL_FRAMES.value} only reveals a frame; it does not move a camera. '
             if self._policy.images is Images.ON_DEMAND
@@ -516,7 +538,10 @@ class LLMPolicy(Policy):
     """An API-backed Cartesian policy for one arm or for named arms, with independent episode conversations.
 
     ``arms`` is ``keys.ONE_ARM`` or the names of the arms. ``min_hand_distance`` and ``max_tracking_error`` are in
-    metres. ``camera_mounts`` states the cameras attached to a hand in the prompt.
+    metres. ``camera_mounts`` states the cameras attached to a hand in the prompt. ``place_before_release`` asks in
+    the prompt to put an object down on its support before the gripper opens, and to pour low and slowly.
+    ``gripper_close_time`` is the time in seconds that the gripper needs to close on an object; when it is set, the
+    prompt asks to close and lift in separate paths.
     """
 
     def __init__(
@@ -535,6 +560,8 @@ class LLMPolicy(Policy):
         max_calls: int = 100,
         max_invalid: int = 3,
         cache_ttl: CacheTTL = '5m',
+        place_before_release: bool = False,
+        gripper_close_time: float | None = None,
     ):
         valid_names = all(isinstance(arm, str) and arm and '.' not in arm for arm in arms)
         if arms != keys.ONE_ARM and (not arms or len(set(arms)) != len(arms) or not valid_names):
@@ -556,6 +583,11 @@ class LLMPolicy(Policy):
                 raise ValueError(f'The camera mount of {mount.camera} must name {expected}')
         if cache_ttl not in get_args(CacheTTL):
             raise ValueError(f'cache_ttl must be one of {get_args(CacheTTL)}')
+        if gripper_close_time is not None:
+            check_finite_positive(gripper_close_time, 'gripper_close_time')
+            # The prompt states that the jaws keep moving after grip_hold ends.
+            if gripper_close_time <= motion.grip_hold_steps / motion.fps:
+                raise ValueError('gripper_close_time must be greater than the grip hold of motion, in whole frames')
         # A provider cache setting adds cache points with their own TTL, and Anthropic refuses a shorter TTL before
         # a longer one.
         caching = [
@@ -566,6 +598,7 @@ class LLMPolicy(Policy):
         self.endpoint, self.motion, self.images = endpoint, motion, images
         self.camera_keys, self.image_size, self.image_horizon = camera_keys, image_size, image_horizon
         self.camera_mounts = camera_mounts
+        self.place_before_release, self.gripper_close_time = place_before_release, gripper_close_time
         self.max_calls, self.max_invalid, self.cache_ttl = max_calls, max_invalid, cache_ttl
         self.arms, self.min_hand_distance, self.max_tracking_error = arms, min_hand_distance, max_tracking_error
         self.schemas: dict[Tool, type[BaseModel]] = {
@@ -605,6 +638,8 @@ class LLMPolicy(Policy):
             'camera_mounts': [mount.model_dump(mode='json') for mount in self.camera_mounts],
             'image_size': self.image_size,
             'image_horizon': self.image_horizon,
+            'place_before_release': self.place_before_release,
+            'gripper_close_time': self.gripper_close_time,
         })
 
     def run(self, runtime: Runtime) -> PolicyRun:
@@ -665,6 +700,8 @@ class LLMPolicy(Policy):
     max_invalid=3,
     cache_breakpoints=False,
     cache_ttl='5m',
+    place_before_release=False,
+    gripper_close_time=None,
 )
 def llm(
     model: str | Model,
@@ -683,6 +720,8 @@ def llm(
     max_invalid: int,
     cache_breakpoints: bool,
     cache_ttl: CacheTTL,
+    place_before_release: bool,
+    gripper_close_time: float | None,
 ) -> LLMPolicy:
     """The LLM policy over a direct model API. Each of ``camera_mounts`` holds the fields of a ``CameraMount``."""
     return LLMPolicy(
@@ -699,6 +738,8 @@ def llm(
         max_calls=max_calls,
         max_invalid=max_invalid,
         cache_ttl=cache_ttl,
+        place_before_release=place_before_release,
+        gripper_close_time=gripper_close_time,
     )
 
 
