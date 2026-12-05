@@ -11,21 +11,10 @@ from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 
 with vendor_import('linuxpy', 'Linux video capture', platforms=('linux',)):
-    from linuxpy.video.device import Device, PixelFormat, VideoCapture
+    # `linuxpy` is in the `hardware` extra, which the type check venv does not install.
+    from linuxpy.video.device import Device, PixelFormat, VideoCapture  # pyright: ignore[reportMissingImports]
 
 logger = logging.getLogger(__name__)
-
-
-def _codec_names() -> dict:
-    """The compressed pixel formats that a camera can send, and the decoder of each."""
-    return {
-        PixelFormat.H264: 'h264',
-        PixelFormat.HEVC: 'hevc',
-        PixelFormat.VP8: 'vp8',
-        PixelFormat.VP9: 'vp9',
-        PixelFormat.MPEG4: 'mpeg4',
-        PixelFormat.MJPEG: 'mjpeg',
-    }
 
 
 class LinuxVideo(pimm.ControlSystem):
@@ -70,7 +59,8 @@ class LinuxVideo(pimm.ControlSystem):
                 try:
                     part.close()
                 except OSError as e:
-                    logger.warning('Camera %s did not close cleanly: %s', self.device_path, e)
+                    # The release ends the use of the device, so a failed close leaves nothing to retry.
+                    logger.error('Camera %s did not close cleanly: %s', self.device_path, e)
 
     def _open(self, clock: pimm.Clock) -> None:
         """Open the device and start its stream, or hold the error that the open raises."""
@@ -97,19 +87,29 @@ class LinuxVideo(pimm.ControlSystem):
         return [
             decoded.to_ndarray(format='rgb24')
             for packet in decoder.parse(data.tobytes())
+            # The `av` stubs type `CodecContext.create` as the base class, which declares no `decode`.
             for decoded in decoder.decode(packet)  # pyright: ignore[reportAttributeAccessIssue]
         ]
 
     def _images(self, frame) -> list[np.ndarray]:
         """The RGB images in ``frame``. No image for a raw frame whose size is not one image."""
         data = np.frombuffer(frame.data, dtype=np.uint8)
-        codec_name = _codec_names().get(frame.pixel_format)
+        codec_names = {
+            PixelFormat.H264: 'h264',
+            PixelFormat.HEVC: 'hevc',
+            PixelFormat.VP8: 'vp8',
+            PixelFormat.VP9: 'vp9',
+            PixelFormat.MPEG4: 'mpeg4',
+            PixelFormat.MJPEG: 'mjpeg',
+        }
+        codec_name = codec_names.get(frame.pixel_format)
         if codec_name is not None:
             return self._decoded(codec_name, data)
         packed_yuv = {PixelFormat.YUYV: cv2.COLOR_YUV2RGB_YUYV, PixelFormat.UYVY: cv2.COLOR_YUV2RGB_UYVY}
         bytes_per_pixel = 2 if frame.pixel_format in packed_yuv else 3
         if data.size != frame.height * frame.width * bytes_per_pixel:
-            logger.warning(
+            # A torn frame. A camera that sends no whole frame goes stale, and a ready call reopens it.
+            logger.error(
                 'Camera %s sent %d bytes for a %dx%d frame; dropping it',
                 self.device_path,
                 data.size,

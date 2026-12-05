@@ -1192,16 +1192,6 @@
                 }
             }
         ],
-        "./positronic/drivers/camera/linux_video.py": [
-            {
-                "code": "reportMissingImports",
-                "range": {
-                    "startColumn": 9,
-                    "endColumn": 29,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./positronic/drivers/camera/luxonis.py": [
             {
                 "code": "reportMissingImports",
