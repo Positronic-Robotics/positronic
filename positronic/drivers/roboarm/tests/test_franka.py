@@ -15,6 +15,8 @@ import pytest
 import pimm
 from pimm.tests.testing import MockClock, wire_call
 from positronic import geom, telemetry
+from positronic.cfg.hardware import roboarm as roboarm_cfg
+from positronic.cfg.hardware.roboarm import DROID_WRIST_CAMERA
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm import BoxSide, GuardReport, RobotStatus, command, franka
 from positronic.drivers.roboarm import keys as roboarm_keys
@@ -3582,6 +3584,34 @@ def test_the_guard_model_keeps_the_gripper_clear_of_each_arm_link_two_joints_fro
 
     gripper_pairs = [pair.name for pair in model.self_collision.pairs if pair.gripper]
     assert gripper_pairs == [f'link{link}-gripper' for link in range(6)]
+
+
+@needs_arm_model
+def test_the_droid_guard_checks_the_wrist_camera_against_the_box_and_at_its_own_clearance_against_the_arm(monkeypatch):
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    model = _built_arm(monkeypatch, guard=roboarm_cfg.droid_guard.instantiate()).kwargs['arm_model']
+
+    [camera] = [body for body in model.bodies if body.capsule.name == DROID_WRIST_CAMERA.name]
+    assert camera.in_planes and camera.role == sk.Role.RIGID
+    assert camera.capsule.link == model.chain.find(DROID_WRIST_CAMERA.link)
+    guard = sk.guard(model)
+    pairs = model.self_collision.pairs
+    camera_limits = [guard.self_pair_limit(i) for i, p in enumerate(pairs) if DROID_WRIST_CAMERA.name in p.name]
+    arm_limits = [
+        guard.self_pair_limit(i) for i, p in enumerate(pairs) if not p.gripper and DROID_WRIST_CAMERA.name not in p.name
+    ]
+    assert camera_limits and set(camera_limits) == {DROID_WRIST_CAMERA.self_clearance}
+    assert set(arm_limits) == {model.self_collision.clearance}
+
+
+@needs_arm_model
+def test_a_guard_with_no_attachment_gives_the_arm_model_no_attachment(monkeypatch):
+
+    model = _built_arm(monkeypatch, guard=Guard()).kwargs['arm_model']
+
+    assert DROID_WRIST_CAMERA.name not in {body.capsule.name for body in model.bodies}
+    assert not [pair.name for pair in model.self_collision.pairs if DROID_WRIST_CAMERA.name in pair.name]
 
 
 def _distance_to_segment(point: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
