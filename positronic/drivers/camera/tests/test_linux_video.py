@@ -1,0 +1,295 @@
+"""The V4L2 driver with a fake device: the frames it sends, the fault it keeps for a lost camera, its ready call."""
+
+import enum
+import errno
+import inspect
+import types
+
+import numpy as np
+import pytest
+
+import pimm
+from pimm.shared_memory import NumpySMAdapter
+from pimm.tests.testing import MockClock, wire_call
+from positronic.dataset.serializers import Serializers
+from positronic.drivers.camera import linux_video
+from positronic.drivers.faults import DeviceFault, FaultKind
+from positronic.drivers.roboarm.tests.fakes import StopFlag
+from positronic.tests.testing_coutils import RecordingEmitter
+
+PATH = '/dev/v4l/by-id/usb-camera-video-index0'
+WIDTH, HEIGHT, FPS = 8, 6, 30
+LOST_AT = 1.0
+BACK_AT = 3.0
+NEVER = float('inf')
+GREY = 128
+
+
+class PixelFormat(enum.Enum):
+    YUYV = 'YUYV'
+    UYVY = 'UYVY'
+    RGB24 = 'RGB3'
+    H264 = 'H264'
+    HEVC = 'HEVC'
+    VP8 = 'VP80'
+    VP9 = 'VP90'
+    MPEG4 = 'MPG4'
+    MJPEG = 'MJPG'
+
+
+class FakeCamera:
+    """A camera on ``clock``: off the bus from ``lost_at`` until ``back_at``.
+
+    A device opened before the camera left stays dead. A device opened by ``frames_stop_at`` sends no frame from then
+    on. ``frame_bytes`` is the size of each frame it sends.
+    """
+
+    def __init__(
+        self,
+        clock: MockClock,
+        lost_at: float = NEVER,
+        back_at: float = NEVER,
+        frames_stop_at: float = NEVER,
+        frame_bytes: int = WIDTH * HEIGHT * 2,
+    ):
+        self.clock = clock
+        self.lost_at, self.back_at, self.frames_stop_at = lost_at, back_at, frames_stop_at
+        self.frame_bytes = frame_bytes
+        self.devices: list[FakeDevice] = []
+
+    def is_away(self) -> bool:
+        return self.lost_at <= self.clock.now() < self.back_at
+
+    def device(self, path: str) -> 'FakeDevice':
+        device = FakeDevice(self, path)
+        self.devices.append(device)
+        return device
+
+
+class FakeDevice:
+    def __init__(self, camera: FakeCamera, path: str):
+        self.camera, self.path = camera, path
+        self.info = types.SimpleNamespace(buffers=['capture'])
+        self.opened_at: float | None = None
+        self.closed_at: float | None = None
+        self.format: tuple | None = None
+        self.fps: int | None = None
+        self._last_frame_at = -NEVER
+
+    def open(self) -> None:
+        if self.camera.is_away():
+            raise OSError(errno.ENOENT, 'No such file or directory', self.path)
+        self.opened_at = self.camera.clock.now()
+
+    def close(self) -> None:
+        self.closed_at = self.camera.clock.now()
+
+    def set_format(self, buffer_type, width: int, height: int, pixel_format: str) -> None:
+        self.format = (buffer_type, width, height, pixel_format)
+
+    def set_fps(self, buffer_type, fps: int) -> None:
+        self.fps = fps
+
+    def read(self, timeout: float | None) -> types.SimpleNamespace | None:
+        assert timeout == 0, 'the driver never waits in a read'
+        assert self.opened_at is not None, 'the driver reads an open device only'
+        now = self.camera.clock.now()
+        if now >= self.camera.lost_at and self.opened_at < self.camera.lost_at:
+            raise OSError(errno.ENODEV, 'No such device')
+        stopped = now >= self.camera.frames_stop_at and self.opened_at <= self.camera.frames_stop_at
+        if stopped or now - self._last_frame_at < 1 / FPS:
+            return None
+        self._last_frame_at = now
+        data = np.full(self.camera.frame_bytes, GREY, dtype=np.uint8).tobytes()
+        return types.SimpleNamespace(data=data, width=WIDTH, height=HEIGHT, pixel_format=PixelFormat.YUYV)
+
+
+class FakeCapture:
+    def __init__(self, device: FakeDevice):
+        self.device = device
+        self.buffer = types.SimpleNamespace(frame_reader=types.SimpleNamespace(read=device.read))
+
+    def open(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.fixture
+def world():
+    with pimm.World() as w:
+        yield w
+
+
+def _camera(monkeypatch, fake: FakeCamera, frames: RecordingEmitter) -> linux_video.LinuxVideo:
+    monkeypatch.setattr(linux_video, 'Device', fake.device)
+    monkeypatch.setattr(linux_video, 'VideoCapture', FakeCapture)
+    monkeypatch.setattr(linux_video, 'PixelFormat', PixelFormat)
+    camera = linux_video.LinuxVideo(PATH, WIDTH, HEIGHT, FPS, 'YUYV')
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=fake.clock)
+    return camera
+
+
+def _readier(world: pimm.World, camera: linux_video.LinuxVideo) -> pimm.calls.Caller[None, None]:
+    caller = pimm.calls.ControlSystemCaller[None, None](camera)
+    wire_call(world, caller, camera.ready)
+    return caller
+
+
+def _drive(loop: pimm.Run[None], clock: MockClock, until: float) -> None:
+    """Drive ``loop`` on ``clock`` until the clock reaches ``until`` or the loop returns."""
+    for command in loop:
+        assert isinstance(command, pimm.Sleep)
+        clock.advance(command.seconds)
+        if clock.now() >= until:
+            return
+
+
+def _images(frames: RecordingEmitter) -> list[NumpySMAdapter]:
+    return [data for _, data in frames.emitted if not isinstance(data, pimm.SignalError)]
+
+
+def _errors(frames: RecordingEmitter) -> list[pimm.SignalError]:
+    return [data for _, data in frames.emitted if isinstance(data, pimm.SignalError)]
+
+
+def test_each_yuyv_frame_is_sent_as_an_rgb_image_that_the_recorder_reads(monkeypatch):
+    clock, frames = MockClock(), RecordingEmitter()
+    fake = FakeCamera(clock)
+    loop = _camera(monkeypatch, fake, frames).run(StopFlag(), clock)
+    _drive(loop, clock, until=1.0)
+
+    images = _images(frames)
+    assert 25 <= len(images) <= FPS + 1
+    stored = Serializers.camera_images(images[-1])
+    assert stored.shape == (HEIGHT, WIDTH, 3) and stored.dtype == np.uint8
+    # Y = U = V = 128 is a neutral grey; the limited-range conversion takes its level from 128 to 130.
+    assert np.ptp(stored) == 0 and abs(int(stored[0, 0, 0]) - GREY) <= 2
+    (device,) = fake.devices
+    assert device.format == ('capture', WIDTH, HEIGHT, 'YUYV') and device.fps == FPS
+
+
+def test_a_frame_whose_size_is_not_one_image_is_dropped(monkeypatch):
+    clock, frames = MockClock(), RecordingEmitter()
+    loop = _camera(monkeypatch, FakeCamera(clock, frame_bytes=WIDTH * HEIGHT), frames).run(StopFlag(), clock)
+    _drive(loop, clock, until=1.0)
+    assert frames.emitted == []
+
+
+def test_a_lost_camera_sends_a_camera_fault_and_keeps_it_until_it_is_asked_to_be_ready(monkeypatch):
+    clock, frames = MockClock(), RecordingEmitter()
+    fake = FakeCamera(clock, lost_at=LOST_AT, back_at=BACK_AT)
+    loop = _camera(monkeypatch, fake, frames).run(StopFlag(), clock)
+    _drive(loop, clock, until=10.0)
+
+    (error,) = _errors(frames)
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.CAMERA
+    assert 'is lost' in str(error)
+    assert isinstance(frames.emitted[-1][1], pimm.SignalError)
+    assert len(fake.devices) == 1
+
+
+def test_a_ready_call_on_a_camera_with_a_recent_frame_is_answered_at_once(monkeypatch, world):
+    clock, frames = MockClock(), RecordingEmitter()
+    fake = FakeCamera(clock)
+    camera = _camera(monkeypatch, fake, frames)
+    loop = camera.run(StopFlag(), clock)
+    _drive(loop, clock, until=2.0)
+    answer = _readier(world, camera)(None)
+    _drive(loop, clock, until=clock.now() + 0.01)
+    assert answer.result() is None
+    assert len(fake.devices) == 1
+
+
+def test_a_ready_call_asked_while_the_camera_opens_is_answered_by_its_first_frame(monkeypatch, world):
+    clock, frames = MockClock(), RecordingEmitter()
+    fake = FakeCamera(clock)
+    camera = _camera(monkeypatch, fake, frames)
+    answer = _readier(world, camera)(None)
+    loop = camera.run(StopFlag(), clock)
+    _drive(loop, clock, until=0.05)
+    assert answer.result() is None
+    assert len(fake.devices) == 1
+
+
+def test_a_ready_call_reopens_a_lost_camera_and_answers_once_a_frame_arrives(monkeypatch, world):
+    clock, frames = MockClock(), RecordingEmitter()
+    fake = FakeCamera(clock, lost_at=LOST_AT, back_at=BACK_AT)
+    camera = _camera(monkeypatch, fake, frames)
+    loop = camera.run(StopFlag(), clock)
+    _drive(loop, clock, until=10.0)
+    sent = len(_images(frames))
+    answer = _readier(world, camera)(None)
+    _drive(loop, clock, until=clock.now() + 0.01)
+
+    assert answer.result() is None
+    lost, reopened = fake.devices
+    assert lost.closed_at is not None and reopened.opened_at is not None and reopened.opened_at >= 10.0
+    assert len(_images(frames)) > sent
+    assert not isinstance(frames.emitted[-1][1], pimm.SignalError)
+
+
+def test_a_ready_call_reopens_a_camera_whose_frames_stopped_with_no_error(monkeypatch, world):
+    clock, frames = MockClock(), RecordingEmitter()
+    fake = FakeCamera(clock, frames_stop_at=LOST_AT)
+    camera = _camera(monkeypatch, fake, frames)
+    loop = camera.run(StopFlag(), clock)
+    _drive(loop, clock, until=5.0)
+    assert not _errors(frames)
+    sent = len(_images(frames))
+
+    answer = _readier(world, camera)(None)
+    _drive(loop, clock, until=clock.now() + 0.01)
+
+    assert answer.result() is None
+    stale, _ = fake.devices
+    assert stale.closed_at is not None and len(_images(frames)) > sent
+
+
+def test_a_camera_that_opens_and_sends_no_frame_answers_ready_with_a_camera_fault(monkeypatch, world):
+    clock, frames = MockClock(), RecordingEmitter()
+    camera = _camera(monkeypatch, FakeCamera(clock, frames_stop_at=0.0), frames)
+    answer = _readier(world, camera)(None)
+    loop = camera.run(StopFlag(), clock)
+    _drive(loop, clock, until=2 * linux_video.LinuxVideo.FIRST_FRAME_SEC)
+
+    with pytest.raises(DeviceFault, match='opened and sent no frame') as raised:
+        answer.result()
+    assert raised.value.kind is FaultKind.CAMERA
+    assert _errors(frames) == [raised.value]
+
+
+def test_a_camera_that_does_not_open_answers_ready_with_its_error_and_the_next_call_opens_it(monkeypatch, world):
+    clock, frames = MockClock(), RecordingEmitter()
+    fake = FakeCamera(clock, lost_at=0.0, back_at=NEVER)
+    camera = _camera(monkeypatch, fake, frames)
+    ready = _readier(world, camera)
+    loop = camera.run(StopFlag(), clock)
+    _drive(loop, clock, until=1.0)
+    refused = ready(None)
+    _drive(loop, clock, until=clock.now() + 0.01)
+    with pytest.raises(DeviceFault, match='did not open') as raised:
+        refused.result()
+    assert raised.value.kind is FaultKind.CAMERA
+    assert _images(frames) == []
+
+    fake.back_at = clock.now()
+    answer = ready(None)
+    _drive(loop, clock, until=clock.now() + 0.01)
+    assert answer.result() is None
+    assert _images(frames)
+
+
+def test_the_device_closes_when_the_world_stops(monkeypatch):
+    clock, frames, stop = MockClock(), RecordingEmitter(), StopFlag()
+    fake = FakeCamera(clock)
+    loop = _camera(monkeypatch, fake, frames).run(stop, clock)
+    _drive(loop, clock, until=0.5)
+    stop.stopped = True
+    _drive(loop, clock, until=NEVER)
+
+    assert inspect.getgeneratorstate(loop) == inspect.GEN_CLOSED
+    (device,) = fake.devices
+    assert device.closed_at is not None
