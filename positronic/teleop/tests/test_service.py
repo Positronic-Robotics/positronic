@@ -1295,7 +1295,7 @@ def test_a_contact_of_each_arm_between_two_messages_of_the_page_buzzes_both_cont
     monkeypatch.setattr(service, 'view', lambda camera=True, task=True: np.zeros((2, 2, 3), np.uint8))
     bridge = command._Headset(service)
     port = free_port()
-    served = WebXR(port, use_https=False)
+    served = WebXR(port, use_https=False, pairing_key=PAIRING_KEY)
     with pimm.World() as world:
         emitter, receiver = world.local_pipe()
         bridge.buzz._bind(emitter, clock=SystemClock())
@@ -1313,9 +1313,16 @@ def test_a_contact_of_each_arm_between_two_messages_of_the_page_buzzes_both_cont
         next(server)
         try:
             page = f'http://127.0.0.1:{port}'
-            _until_served(page + STATE_PATH)
+            while True:
+                try:
+                    httpx.get(page + STATE_PATH).raise_for_status()
+                    break
+                except httpx.TransportError:
+                    next(server)  # It raises when the server thread stops
+                    time.sleep(0.05)
             pose = webxr.controller_message({webxr.RIGHT: geom.Transform3D()}, {webxr.RIGHT: _buttons()})
-            with ws_client.connect(page.replace('http', 'ws') + webxr.CONTROLLER_PATH) as ws:
+            paired = f'?{webxr.PAIRING_FIELD}={PAIRING_KEY}'
+            with ws_client.connect(page.replace('http', 'ws') + webxr.CONTROLLER_PATH + paired) as ws:
                 ws.send(json.dumps(pose))
                 with pytest.raises(TimeoutError):
                     ws.recv(timeout=0.3)
