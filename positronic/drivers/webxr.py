@@ -474,11 +474,6 @@ class WebXR(pimm.ControlSystem):
             return None
         return msg
 
-    def _buzz_counts(self) -> dict[str, int]:
-        """The last count of the buzzes of each hand, or no hand before the first count."""
-        message = self.buzz.read()
-        return {} if message is None else dict(message.data)
-
     @staticmethod
     def _file_route(path):
         """A route handler that serves the file at ``path``."""
@@ -549,8 +544,14 @@ class WebXR(pimm.ControlSystem):
             logger.info('WebSocket connection accepted')
             presses = _ConnectionPresses(self.stale_limit)
             peer: VideoPeer | None = None
+
+            def buzz_counts() -> dict[str, int]:
+                """The last count of the buzzes of each hand, or no hand before the first count."""
+                message = self.buzz.read()
+                return {} if message is None else dict(message.data)
+
             # A buzz from before the connection does not reach the page
-            buzzed = self._buzz_counts()
+            buzzed = buzz_counts()
 
             async def send_signal(message: dict[str, Any]) -> None:
                 await websocket.send_json({SIGNAL_FIELD: message})
@@ -561,7 +562,7 @@ class WebXR(pimm.ControlSystem):
                     try:
                         # Use asyncio.wait_for with timeout to avoid blocking indefinitely
                         data = await asyncio.wait_for(websocket.receive_json(), timeout=1)
-                        counts = self._buzz_counts()
+                        counts = buzz_counts()
                         hands = [hand for hand, count in counts.items() if count > buzzed.get(hand, count)]
                         buzzed = counts
                         if hands:
