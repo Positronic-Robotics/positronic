@@ -108,6 +108,7 @@ D405_COLOR_DEVICE = (
 )
 
 
+# The stream of the most common D405 setup of the ABC-130k dataset: 640x480 at 30 fps on all three cameras.
 @cfn.config(device_path_template=D405_COLOR_DEVICE, width=640, height=480, fps=30, pixel_format='YUYV')
 def d405_from_env(serial_env: str, device_path_template: str, width: int, height: int, fps: int, pixel_format: str):
     """The colour stream of a RealSense D405 whose USB serial is the value of the environment variable `serial_env`.

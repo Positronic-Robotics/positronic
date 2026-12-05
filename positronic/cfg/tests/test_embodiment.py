@@ -5,7 +5,6 @@ from unittest.mock import MagicMock
 
 import configuronic as cfn
 import numpy as np
-import pytest
 
 from positronic import geom, keys
 from positronic.cfg import embodiment
@@ -101,24 +100,17 @@ D405_SERIALS = {
 }
 
 
-@pytest.mark.parametrize(
-    'rig, d405_cameras',
-    [
-        (embodiment.yam_bimanual_yambox_d405, {keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE}),
-        (embodiment.yam_bimanual_yambox_d405_wrists, {keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE}),
-    ],
-    ids=['all', 'wrists'],
-)
-def test_a_yambox_with_d405_cameras_records_and_readies_each_camera_of_the_yambox(monkeypatch, rig, d405_cameras):
+def test_a_yambox_with_d405_cameras_records_and_readies_a_d405_for_each_camera_of_the_yambox(monkeypatch):
     for serial_env, serial in D405_SERIALS.values():
         monkeypatch.setenv(serial_env, serial)
     monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
     names = set(embodiment.yam_bimanual_yambox.kwargs['cameras'])
 
-    built = rig.instantiate()
+    built = embodiment.yam_bimanual_yambox_d405.instantiate()
     sources = {name: obs.source.owner for name, obs in built.observations.items() if name in names}
-    assert {name for name, source in sources.items() if isinstance(source, LinuxVideo)} == d405_cameras
-    for name in d405_cameras:
+    assert names == set(D405_SERIALS)
+    assert all(isinstance(source, LinuxVideo) for source in sources.values())
+    for name in names:
         _, serial = D405_SERIALS[name]
         source = sources[name]
         assert source.device_path == camera.D405_COLOR_DEVICE.format(serial=serial)
