@@ -1,6 +1,7 @@
 import gc
 import logging
 import math
+import multiprocessing
 import threading
 import time
 from bisect import bisect_left, bisect_right
@@ -257,6 +258,27 @@ class _EpisodeTelemetry:
             counts.append(total)
         return counts[::-1]
 
+    @staticmethod
+    def _process_usage_attrs() -> dict[str, int | float]:
+        """The usage of this process and of each of its multiprocessing children, by process name."""
+        attrs: dict[str, int | float] = {}
+        for process in [multiprocessing.current_process(), *multiprocessing.active_children()]:
+            if process.pid is None:
+                continue
+            try:
+                usage = telemetry.process_usage(process.pid)
+            except (OSError, ValueError, IndexError) as error:
+                # A failed read loses the attributes of one process; the episode and its other attributes stay.
+                logging.error(
+                    f'Episode telemetry: cannot read the usage of {process.name} (pid {process.pid}): {error!r}'
+                )
+                continue
+            if usage is None:
+                continue
+            prefix = f'{telemetry_keys.ATTR_EPISODE_PROCESS_PREFIX}{process.name}.'
+            attrs.update({f'{prefix}{field}': value for field, value in usage._asdict().items()})
+        return attrs
+
     def end(self, virtual_now: float, *, partial: bool = False) -> None:
         """Export the episode, including incomplete episodes interrupted by an error or shutdown."""
         if self._span is None:
@@ -278,6 +300,8 @@ class _EpisodeTelemetry:
             **self._frame_waits.attrs(),
             **self._frame_drivers.attrs(),
         }
+        if self._span.is_recording():
+            attrs.update(self._process_usage_attrs())
         if partial:
             attrs[telemetry_keys.ATTR_EPISODE_PARTIAL] = True
         telemetry.set_attrs(self._span, **attrs)
