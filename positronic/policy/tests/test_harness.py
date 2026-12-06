@@ -1669,6 +1669,20 @@ def test_the_episode_span_carries_the_usage_of_the_harness_process_and_of_each_m
 
 
 @pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads process state from /proc')
+def test_the_usage_of_many_processes_keeps_the_other_episode_attributes(episode_harness, tmp_path, monkeypatch):
+    names = [f'child-{i}' for i in range(60)]
+    children = [SimpleNamespace(name=name, pid=os.getpid()) for name in names]
+    monkeypatch.setattr(multiprocessing, 'active_children', lambda: children)
+
+    episode = _one_episode_span(episode_harness, tmp_path)
+
+    assert telemetry_keys.ATTR_EPISODE_INDEX in episode.attrs
+    assert telemetry_keys.ATTR_EPISODE_STEPS in episode.attrs
+    for name in names:
+        assert set(_process_attrs(episode, name)) == set(telemetry.ProcessUsage._fields)
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads process state from /proc')
 def test_a_failed_usage_read_drops_only_that_process_and_the_episode_ends(
     episode_harness, tmp_path, monkeypatch, caplog
 ):

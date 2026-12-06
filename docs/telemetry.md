@@ -245,6 +245,8 @@ resident memory in bytes, `cpu_s` is the processor time (user and system) in sec
 `threads` is the thread count. Each value is a reading at the episode end, so the change from one episode to the next
 shows what grows in a long-lived process. The harness reads `/proc` once per episode, outside the step loop. A box
 without `/proc`, a process that ended before the read, and a read that fails give no attribute for that process.
+A recorded span keeps up to `telemetry.SPAN_ATTRIBUTE_LIMIT` (1024) attributes. Past that count it drops its oldest
+attribute for each new one, so the default OTel limit of 128 does not apply.
 
 ### Reading the network time of a call
 
