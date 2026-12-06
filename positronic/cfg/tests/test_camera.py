@@ -82,3 +82,38 @@ def test_an_at_reference_overrides_cameras_and_leaves_a_sibling_override_standin
     assert _serial_settings(bound.kwargs['cameras']) == _serial_settings(camera.droid_right)
     assert bound.kwargs['robot_arm'].kwargs == {'brake_after_idle_s': 600.0}
     assert _serial_settings(camera.droid) != _serial_settings(camera.droid_right)  # the module dict is not mutated
+
+
+def test_each_yam_d405_opens_the_colour_stream_of_the_usb_serial_its_setting_names_at_640x480(monkeypatch):
+    monkeypatch.setenv(camera.YAM_TOP_D405_SERIAL_ENV, '111111111111')
+    monkeypatch.setenv(camera.YAM_WRIST_LEFT_D405_SERIAL_ENV, '222222222222')
+    monkeypatch.setenv(camera.YAM_WRIST_RIGHT_D405_SERIAL_ENV, '333333333333')
+    expected = {
+        camera.yam_d405_top: '111111111111',
+        camera.yam_d405_wrist_left: '222222222222',
+        camera.yam_d405_wrist_right: '333333333333',
+    }
+
+    for cfg, serial in expected.items():
+        built = cfg.instantiate()
+        assert built.device_path == camera.D405_COLOR_DEVICE.format(serial=serial)
+        assert (built.width, built.height, built.fps, built.pixel_format) == (640, 480, 30, 'YUYV')
+
+
+def test_a_d405_opens_the_device_of_a_link_template_that_a_rig_sets(monkeypatch):
+    monkeypatch.setenv(camera.YAM_TOP_D405_SERIAL_ENV, '111111111111')
+    template = '/dev/v4l/by-id/usb-Intel_RealSense_D405_{serial}-video-index0'
+    built = camera.yam_d405_top.override(device_path_template=template).instantiate()
+    assert built.device_path == '/dev/v4l/by-id/usb-Intel_RealSense_D405_111111111111-video-index0'
+
+
+def test_a_d405_serial_keeps_its_leading_zero_in_the_device_path(monkeypatch):
+    monkeypatch.setenv(camera.YAM_TOP_D405_SERIAL_ENV, '012345678901')
+    assert camera.yam_d405_top.instantiate().device_path == camera.D405_COLOR_DEVICE.format(serial='012345678901')
+
+
+def test_a_d405_whose_serial_setting_is_unset_refuses_and_names_the_setting(monkeypatch):
+    monkeypatch.delenv(camera.YAM_WRIST_LEFT_D405_SERIAL_ENV, raising=False)
+
+    with pytest.raises(RuntimeError, match=f'Set {camera.YAM_WRIST_LEFT_D405_SERIAL_ENV} in the environment'):
+        camera.yam_d405_wrist_left.instantiate()

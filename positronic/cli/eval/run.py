@@ -90,20 +90,28 @@ class TaskDriver(pimm.ControlSystem):
     stopping the world — once the last has ended.
 
     It makes the plan on its first turn and submits one task at a time. The harness owns each episode's
-    policy run and cleanup; every episode records through ``writer``. Each task runs once, and a failed episode
-    ends the run.
+    policy run and cleanup; every episode records through ``writer`` and runs under ``max_real_time_factor``. Each
+    task runs once, and a failed episode ends the run.
     """
 
-    def __init__(self, tasks: Callable[[], Iterable[Task]], policy: Policy, writer: DatasetWriter | None):
+    def __init__(
+        self,
+        tasks: Callable[[], Iterable[Task]],
+        policy: Policy,
+        writer: DatasetWriter | None,
+        *,
+        max_real_time_factor: float | None = None,
+    ):
         self._tasks = tasks
         self._policy = policy
         self._writer = writer
+        self._max_real_time_factor = max_real_time_factor
         self.instruction = pimm.ControlSystemEmitter[str](self)
         self.perform_task = pimm.calls.ControlSystemCaller[Rollout, dict[str, Any]](self)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         for task in self._tasks():
-            rollout = Rollout(task, self._policy, self._writer)
+            rollout = Rollout(task, self._policy, self._writer, self._max_real_time_factor)
             self.instruction.emit(task.instruction)
             answer = self.perform_task(rollout)
             while not answer.done():
@@ -227,6 +235,7 @@ def main(
     timing: bool = False,
     dataset_factory: DatasetFactory = LocalDatasetWriter,
     packages: Sequence[str] = (),
+    max_real_time_factor: float | None = None,
 ) -> list[Path]:
     """Run an unattended sweep: a driver walks each eval's tasks, rebuilding the World per eval.
 
@@ -238,6 +247,7 @@ def main(
     the report, so a real embodiment in a timed sweep is rejected rather than allowed to pollute it.
 
     ``packages`` names the distributions whose revision the run metadata records beside positronic's.
+    ``max_real_time_factor`` caps the rate of the clock in every rollout of the sweep.
     """
     # Validate timing up front, before the policy warmup, so a rejected sweep fails before it spends anything.
     if timing:
@@ -254,7 +264,8 @@ def main(
         earlier = set() if output_path is None else _episode_paths(output_path)
         with timed_pass(output_path, timing, policy):
             for ev in evals:
-                driver = TaskDriver(ev.tasks, policy, dataset_factory(output_path) if output_path is not None else None)
+                writer = dataset_factory(output_path) if output_path is not None else None
+                driver = TaskDriver(ev.tasks, policy, writer, max_real_time_factor=max_real_time_factor)
                 run_world(
                     ev.embodiment,
                     driver,
@@ -370,6 +381,7 @@ def run(
     policy,
     output_dir=None,
     inference_charge: str = InferenceCharge.WALL.value,
+    max_real_time_factor: float | None = None,
     timing=False,
     dataset_factory: DatasetFactory = LocalDatasetWriter,
     policy_image: str | None = None,
@@ -413,7 +425,8 @@ def run(
     ``timing`` records wall-clock telemetry sidecars under ``output_dir`` (spans + machine-load stats) for a
     simulated eval; reduce them with ``positronic eval timing-report``. ``inference_charge`` is what each model call
     costs a simulated trial on its clock: ``wall`` (the call's wall time), ``server`` (the compute time its server
-    reports) or ``none`` (the world holds still).
+    reports) or ``none`` (the world holds still). ``max_real_time_factor`` caps the simulated seconds that a trial
+    advances per wall second, in every rollout of the run; with no value a sim runs as fast as the machine allows.
 
     A run sent to the platform returns the platform's answer, so a caller holding this function has
     the id without parsing what was printed. A local run's result is the dataset it wrote.
@@ -429,6 +442,7 @@ def run(
     local_only = {
         '--output-dir': output_dir,
         '--inference-charge': None if charge is InferenceCharge.WALL else inference_charge,
+        '--max-real-time-factor': max_real_time_factor,
         '--timing': timing or None,
         '--dataset-factory': None if dataset_factory is LocalDatasetWriter else dataset_factory,
     }
@@ -481,6 +495,7 @@ def run(
             timing=timing,
             dataset_factory=dataset_factory,
             packages=packages,
+            max_real_time_factor=max_real_time_factor,
         )
         if definition is not None:
             if output_dir is None:
