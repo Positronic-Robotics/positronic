@@ -21,9 +21,15 @@ from positronic.policy.executor import ExecutionRuntime, Executor, WaitResult, W
 def executors():
     created = []
 
-    def make(*, simulated=True, charge=InferenceCharge.NONE, max_in_flight=16):
+    def make(*, simulated=True, charge=InferenceCharge.NONE, max_real_time_factor=None, max_in_flight=16):
         now = [0]
-        runtime = Executor(lambda: now[0], simulated=simulated, charge=charge, max_in_flight=max_in_flight)
+        runtime = Executor(
+            lambda: now[0],
+            simulated=simulated,
+            charge=charge,
+            max_real_time_factor=max_real_time_factor,
+            max_in_flight=max_in_flight,
+        )
         created.append(runtime)
         return runtime, now
 
@@ -289,6 +295,105 @@ def test_charged_wait_is_bounded_by_the_time_still_owed(executors, monkeypatch):
         assert now == [10_000_000]
     finally:
         release.set()
+
+
+def _fake_wall(monkeypatch) -> list[int]:
+    """A wall clock that only a sleep of the executor module moves."""
+    wall = [0]
+
+    def sleep(seconds: float) -> None:
+        wall[0] += round(seconds * 1e9)
+
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic_ns=lambda: wall[0], sleep=sleep))
+    return wall
+
+
+def test_a_paced_clock_waits_until_the_wall_clock_allows_its_time(executors, monkeypatch):
+    wall = _fake_wall(monkeypatch)
+    runtime, now = executors(max_real_time_factor=0.5)
+    now[0] = 3_000_000_000
+    runtime.hold_pace()
+    assert wall == [6_000_000_000]
+    runtime.hold_pace()
+    assert wall == [6_000_000_000]
+
+
+def test_a_paced_clock_under_its_rate_never_waits(executors, monkeypatch):
+    wall = _fake_wall(monkeypatch)
+    runtime, now = executors(max_real_time_factor=0.5)
+    for step in range(1, 5):
+        wall[0] = step * 1_000_000_000
+        now[0] = step * 400_000_000
+        runtime.hold_pace()
+        assert wall == [step * 1_000_000_000]
+
+
+def test_a_paced_clock_runs_ahead_of_its_rate_by_its_credit_and_no_more(executors, monkeypatch):
+    wall = _fake_wall(monkeypatch)
+    runtime, now = executors(max_real_time_factor=0.5)
+    wall[0] = 100_000_000_000
+    now[0] = 1_000_000_000
+    runtime.hold_pace()
+    assert wall == [100_000_000_000]
+    for clock_ns in (1_500_000_000, 2_000_000_000):
+        now[0] = clock_ns
+        runtime.hold_pace()
+        assert wall == [100_000_000_000]
+    now[0] = 2_500_000_000
+    runtime.hold_pace()
+    assert wall == [101_000_000_000]
+
+
+def test_a_paced_clock_that_jumps_past_its_credit_after_a_slow_stretch_waits(executors, monkeypatch):
+    wall = _fake_wall(monkeypatch)
+    runtime, now = executors(max_real_time_factor=0.5)
+    wall[0] = 100_000_000_000
+    now[0] = 1_000_000_000
+    runtime.hold_pace()
+    now[0] = 4_000_000_000
+    runtime.hold_pace()
+    assert wall == [104_000_000_000]
+
+
+def test_a_paced_clock_counts_the_wall_time_of_a_long_tick_toward_its_rate(executors, monkeypatch):
+    wall = _fake_wall(monkeypatch)
+    runtime, now = executors(max_real_time_factor=1.0)
+    for step in range(1, 4):
+        wall[0] = step * 3_000_000_000
+        now[0] = step * 2_000_000_000
+        runtime.hold_pace()
+        assert wall == [step * 3_000_000_000]
+
+
+def test_a_paced_clock_counts_the_charged_time_of_a_call(executors, monkeypatch):
+    wall = _fake_wall(monkeypatch)
+    runtime, now = executors(charge=InferenceCharge.WALL, max_real_time_factor=0.5)
+
+    def work():
+        wall[0] = 20_000_000
+        return 42
+
+    answer = runtime.submit(work)
+    assert answer.call.result(timeout=1) == 42
+    now[0] = 20_000_000
+    runtime.hold_pace()
+    assert wall == [40_000_000]
+    assert runtime.wait(timeout_sec=1) == WaitResult(WaitStatus.ANSWERS_READY, (answer,))
+
+
+@pytest.mark.parametrize('simulated, factor', [(False, 0.5), (True, None)])
+def test_a_clock_with_no_cap_on_its_rate_never_waits(executors, monkeypatch, simulated, factor):
+    wall = _fake_wall(monkeypatch)
+    runtime, now = executors(simulated=simulated, max_real_time_factor=factor)
+    now[0] = 3_000_000_000
+    runtime.hold_pace()
+    assert wall == [0]
+
+
+@pytest.mark.parametrize('factor', [0.0, -1.0, float('nan'), float('inf')])
+def test_a_cap_on_the_clock_rate_is_positive_and_finite(factor):
+    with pytest.raises(ValueError, match='max_real_time_factor'):
+        Executor(lambda: 0, simulated=True, charge=InferenceCharge.WALL, max_real_time_factor=factor)
 
 
 def _run_server_charged(executors, monkeypatch, *, wall_ns, reports, charge=InferenceCharge.SERVER):

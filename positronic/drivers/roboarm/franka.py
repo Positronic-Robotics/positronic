@@ -29,7 +29,7 @@ from positronic.drivers.utils import (
 )
 
 from . import BoxSide, GuardReport, RobotStatus, State, command
-from .guard import Guard, WorkspaceBox, shared_box
+from .guard import Guard, GuardSlots, WorkspaceBox, shared_attachments, shared_box, workspace_bounds_meta
 from .ik import frame_transform
 from .models import FLANGE_LINK, GRIPPER_SITE, attach_robotiq_2f85, bundled_franka_model
 
@@ -89,16 +89,8 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     EE_POSE_OFFSET = DQ_OFFSET + 7
     EE_WRENCH_OFFSET = EE_POSE_OFFSET + 7
     STATUS_OFFSET = EE_WRENCH_OFFSET + 6
-    # 1 while the arm holds a workspace box; the guard slots after it hold a report only then.
-    BOUNDS_ENABLED_OFFSET = STATUS_OFFSET + 1
-    # A count takes two slots, count // COUNT_BASE and count % COUNT_BASE: float32 holds each integer below 2**24.
-    COUNT_BASE = 2**24
-    BINDINGS_OFFSET = BOUNDS_ENABLED_OFFSET + 1
-    SELF_BINDINGS_OFFSET = BINDINGS_OFFSET + 2 * len(BoxSide)
-    DEEPEST_OFFSET = SELF_BINDINGS_OFFSET + 2
-    # NaN before the first move.
-    COMMITTED_TARGET_OFFSET = DEEPEST_OFFSET + len(BoxSide)
-    TOTAL = COMMITTED_TARGET_OFFSET + 7
+    GUARD = GuardSlots(STATUS_OFFSET + 1, 7)
+    TOTAL = GUARD.end
 
     def __init__(self):
         super().__init__(shape=(FrankaState.TOTAL,), dtype=np.float32)
@@ -129,23 +121,7 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
 
     @property
     def guard(self) -> GuardReport | None:
-        if not self.array[FrankaState.BOUNDS_ENABLED_OFFSET]:
-            return None
-        deepest = self.array[FrankaState.DEEPEST_OFFSET : FrankaState.DEEPEST_OFFSET + len(BoxSide)]
-        target = self.array[FrankaState.COMMITTED_TARGET_OFFSET : FrankaState.COMMITTED_TARGET_OFFSET + 7].copy()
-        return GuardReport(
-            bindings={side: self._count_at(FrankaState.BINDINGS_OFFSET + 2 * i) for i, side in enumerate(BoxSide)},
-            self_bindings=self._count_at(FrankaState.SELF_BINDINGS_OFFSET),
-            deepest={side: float(depth) for side, depth in zip(BoxSide, deepest, strict=True)},
-            committed_target=None if np.isnan(target).any() else target,
-        )
-
-    def _count_at(self, offset: int) -> int:
-        high, low = self.array[offset : offset + 2]
-        return int(high) * FrankaState.COUNT_BASE + int(low)
-
-    def _put_count(self, offset: int, count: int) -> None:
-        self.array[offset : offset + 2] = divmod(count, FrankaState.COUNT_BASE)
+        return FrankaState.GUARD.read(self.array)
 
     def encode(self, state: pf.State, status: RobotStatus):
         self.array[FrankaState.Q_OFFSET : FrankaState.Q_OFFSET + 7] = state.q
@@ -161,20 +137,19 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
 
     def _encode_guard(self, state: pf.State) -> None:
         """Write the report of the guard, or zeros with no box. A side that is not a ``BoxSide`` raises ValueError."""
-        self.array[FrankaState.BOUNDS_ENABLED_OFFSET : FrankaState.TOTAL] = 0.0
         if not state.bounds_enabled:
+            FrankaState.GUARD.write(self.array, None)
             return
-        self.array[FrankaState.BOUNDS_ENABLED_OFFSET] = 1.0
-        sides = list(BoxSide)
-        for name, count in state.bindings.items():
-            if name == FrankaState._SELF_COLLISION_BINDINGS:
-                self._put_count(FrankaState.SELF_BINDINGS_OFFSET, count)
-            else:
-                self._put_count(FrankaState.BINDINGS_OFFSET + 2 * sides.index(BoxSide(name)), count)
-        for name, depth in state.deepest.items():
-            self.array[FrankaState.DEEPEST_OFFSET + sides.index(BoxSide(name))] = depth
+        bindings = dict(state.bindings)
+        self_bindings = bindings.pop(FrankaState._SELF_COLLISION_BINDINGS, 0)
         target = state.committed_target
-        self.array[FrankaState.COMMITTED_TARGET_OFFSET : FrankaState.TOTAL] = np.nan if target is None else target
+        report = GuardReport(
+            bindings={**dict.fromkeys(BoxSide, 0), **{BoxSide(name): count for name, count in bindings.items()}},
+            self_bindings=self_bindings,
+            deepest={**dict.fromkeys(BoxSide, 0.0), **{BoxSide(name): depth for name, depth in state.deepest.items()}},
+            committed_target=None if target is None else np.asarray(target),
+        )
+        FrankaState.GUARD.write(self.array, report)
 
 
 def _revolute_joint_names(urdf_xml):
@@ -1083,25 +1058,6 @@ class Robot(pimm.ControlSystem):
         self._box = None if guard is None else guard.box
 
     @staticmethod
-    def _workspace_bounds_meta(bounds: 'pf.WorkspaceBounds') -> dict[str, Any]:
-        """The box as plain values, in the shape that ``roboarm_keys.WORKSPACE_BOUNDS`` states."""
-        return {
-            roboarm_keys.BOUNDS_HASH: bounds.hash,
-            roboarm_keys.BOUNDS_BASE_POSE: np.asarray(bounds.base_pose, dtype=np.float64).tolist(),
-            roboarm_keys.BOUNDS_SIDES: [
-                {
-                    roboarm_keys.SIDE_NAME: side.name,
-                    roboarm_keys.SIDE_KIND: side.kind.name.lower(),
-                    roboarm_keys.SIDE_NORMAL: np.asarray(side.n, dtype=np.float64).tolist(),
-                    roboarm_keys.SIDE_OFFSET: float(side.d),
-                    roboarm_keys.SIDE_PAD_ALLOWANCE: float(side.pad_allowance),
-                    roboarm_keys.SIDE_RIGID_ALLOWANCE: float(side.rigid_allowance),
-                }
-                for side in bounds.sides
-            ],
-        }
-
-    @staticmethod
     def _build_robot_meta(robot) -> dict:
         urdf_xml = robot.get_robot_model()
         meshes = {f.name: f.read_bytes() for f in _MESH_DIR.iterdir() if f.suffix == '.stl'}
@@ -1185,6 +1141,7 @@ class Robot(pimm.ControlSystem):
             bundled_franka_model()[roboarm_keys.URDF],
             sk.arm_table('fr3'),
             sk.gripper_table('robotiq_2f85'),
+            shared_attachments(guard),
             gripper_self_pairs=True,
         )
         return {
@@ -1244,9 +1201,11 @@ class Robot(pimm.ControlSystem):
         arm.connect(robot)
 
     def _emit_arm_meta(self, bounds: 'pf.WorkspaceBounds | None') -> None:
-        self.arm_meta.emit(
-            {} if bounds is None else {roboarm_keys.WORKSPACE_BOUNDS: self._workspace_bounds_meta(bounds)}
-        )
+        if bounds is None:
+            self.arm_meta.emit({})
+            return
+        box = workspace_bounds_meta(bounds.sides, bounds.base_pose, bounds.hash)
+        self.arm_meta.emit({roboarm_keys.WORKSPACE_BOUNDS: box})
 
     def _set_bounds(self, arm: _Arm, call: pimm.calls.Call[WorkspaceBox | None, str | None]) -> None:
         """Give the arm the box of ``call``, send the box on ``arm_meta``, and answer its hash, or None for no box."""
