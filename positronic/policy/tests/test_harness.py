@@ -1662,12 +1662,10 @@ def test_the_episode_span_carries_the_usage_of_the_harness_process_and_of_each_m
     with _multiprocessing_child('usage-child'):
         episode = _one_episode_span(episode_harness, tmp_path)
 
-    fields = set(telemetry.ProcessUsage._fields)
-    own = _process_attrs(episode, multiprocessing.current_process().name)
-    child = _process_attrs(episode, 'usage-child')
-    assert set(own) == fields and set(child) == fields
-    assert own['threads'] >= 1 and own['rss_b'] > 0 and own['cpu_s'] > 0
-    assert child['threads'] >= 1 and child['rss_b'] > 0
+    own = telemetry.ProcessUsage(**_process_attrs(episode, multiprocessing.current_process().name))
+    child = telemetry.ProcessUsage(**_process_attrs(episode, 'usage-child'))
+    assert own.threads >= 1 and own.rss_b > 0 and own.cpu_s > 0
+    assert child.threads >= 1 and child.rss_b > 0
 
 
 @pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads process state from /proc')
