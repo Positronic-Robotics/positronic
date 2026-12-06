@@ -51,7 +51,7 @@ from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
-from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError, SelectObservationFields
+from positronic.policy.codecs import ChangeEEFrame, Metadata, PolicyCommandError, SelectObservationFields
 from positronic.policy.dagger import MANAGER, Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
@@ -437,7 +437,7 @@ def test_episode_completion_then_shutdown_with_fresh_observations(episode_harnes
     h.manual.emit({MOTOR: 99})
     overlapping = h.caller(Rollout(Task('overlapping', None), Observe(), h.dataset))
     h.world.clock.advance_to_ns(5_000_000)
-    h.done.emit({'success': True})
+    h.done.emit({eval_keys.SUCCESS: True})
     h.world.clock.advance_to_ns(12_000_000)
     next(h.loop)
     assert first.done()
@@ -447,7 +447,7 @@ def test_episode_completion_then_shutdown_with_fresh_observations(episode_harnes
     with pytest.raises(RuntimeError, match='already running'):
         overlapping.result()
     next(h.loop)
-    assert first.result() == {'success': True, eval_keys.TERMINATED: True}
+    assert first.result() == {eval_keys.SUCCESS: True, eval_keys.TERMINATED: True}
     assert h.dataset.episodes[-1].static[keys.TASK] == 'first'
 
     frame[0] = 2  # No new signal: the next episode must rebuild its observation cache.
@@ -482,7 +482,7 @@ def test_episode_deadline_uses_the_done_signal_timestamp(episode_harness, done_a
     answer = h.caller(Rollout(Task('test', 0.01), Wait(), None))
     next(h.loop)
     h.world.clock.advance_to_ns(done_at_ns)
-    h.done.emit({'success': True})
+    h.done.emit({eval_keys.SUCCESS: True})
     h.world.clock.advance_to_ns(12_000_000)
     next(h.loop)
     next(h.loop)
@@ -2910,6 +2910,26 @@ def test_a_step_records_each_output_once_before_its_commands_with_the_number_of_
             assert ts[HARNESS_WORLD] == ts[EMITTED_WORLD]
 
 
+@pytest.mark.parametrize('name', ['probe.fault', eval_keys.NAMESPACE], ids=['other_namespace', 'the_namespace'])
+def test_a_done_payload_that_names_an_item_outside_the_trial_namespace_fails_the_episode(episode_harness, name):
+    h = episode_harness
+
+    class Wait(Policy):
+        def run(self, runtime):
+            yield
+            while True:
+                yield Step({}, runtime.time_ns + 100_000_000)
+
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('test', None), Wait(), h.dataset))
+    next(h.loop)
+    h.done.emit({eval_keys.SUCCESS: True, name: 'stuck'})
+    h.world.clock.advance_to_ns(1_000_000)
+    next(h.loop)
+    with pytest.raises(ValueError, match=re.escape(f"['{name}']")):
+        answer.result()
+
+
 def test_recorded_arrays_do_not_change_when_the_policy_mutates_inputs(episode_harness, tmp_path):
     h = episode_harness
     observations = []
@@ -3258,6 +3278,51 @@ def test_a_dagger_in_a_run_gives_its_base_the_manager_and_fails_on_an_observatio
         run_robot_rollout(Dagger(lacking, Idle()), commands=commands).result()
     assert lacking.observations == []
     assert commands == []
+
+
+class RecordingNeedsPolicy(StubPolicy):
+    """A ``StubPolicy`` whose run writes ``needs`` as its ``NEEDS`` before its first yield, as a remote run does once
+    its session opens."""
+
+    def __init__(self, needs, command=None):
+        super().__init__(command)
+        self.needs = needs
+
+    def run(self, runtime) -> PolicyRun:
+        runtime.set_metadata(policy_keys.NEEDS, needs_entry(self.needs)[policy_keys.NEEDS])
+        return (yield from super().run(runtime))
+
+
+@pytest.mark.parametrize('in_sequence', [False, True])
+def test_a_run_that_records_needs_as_it_starts_fails_on_a_first_observation_that_lacks_them(in_sequence):
+    policy = RecordingNeedsPolicy(Needs(observations=(keys.WRIST_IMAGE, keys.JOINTS)))
+    commands = []
+    with pytest.raises(UnmetNeeds) as error:
+        run_robot_rollout(Sequential(policy) if in_sequence else policy, commands=commands).result()
+    assert str(error.value) == (
+        'This run does not give what the policy needs.\n'
+        '  observation image.wrist: the run gives no image.wrist\n'
+        'The run gives the observations: descriptor, robot_state.dq, robot_state.q, robot_state.status\n'
+        'The run gives the helpers: none'
+    )
+    assert policy.observations == []
+    assert commands == []
+
+
+def test_a_run_that_records_needs_the_run_gives_gets_each_observation():
+    policy = RecordingNeedsPolicy(Needs(observations=(keys.JOINTS,)), JointPosition(positions=np.zeros(7)))
+    assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
+    assert len(policy.observations) == 1
+
+
+def test_the_harness_checks_the_needs_of_a_codec_and_of_the_run_it_wraps():
+    inner = RecordingNeedsPolicy(Needs(observations=(keys.WRIST_IMAGE,)), JointPosition(positions=np.zeros(7)))
+    policy = Sequential(Metadata(needs_entry(Needs(observations=(keys.TASK,)))), inner)
+    with pytest.raises(UnmetNeeds) as error:
+        run_robot_rollout(policy).result()
+    assert f'observation {keys.TASK}: the run gives no {keys.TASK}' in str(error.value)
+    assert f'observation {keys.WRIST_IMAGE}: the run gives no {keys.WRIST_IMAGE}' in str(error.value)
+    assert inner.observations == []
 
 
 class ArmPolicy(FramedPolicy):

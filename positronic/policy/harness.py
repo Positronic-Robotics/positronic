@@ -34,7 +34,7 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.executor import Executor, WaitStatus
-from positronic.policy.needs import Needs, check, stated_needs
+from positronic.policy.needs import Needs, check, joined_needs, stated_needs
 from positronic.utils import flatten_dict, frozen_view, merge_dicts
 
 # Harness wake-up intervals on the world's clock.
@@ -418,6 +418,15 @@ def policy_frames(policy: Policy, runtime: Executor) -> dict[str, EEFrame]:
     return stated | recorded
 
 
+def policy_needs(policy: Policy, runtime: Executor) -> Needs:
+    """The needs that ``policy`` states. Call it after ``runtime.start(policy)``, before the first observation.
+
+    The policy states its needs as ``NEEDS`` in ``meta()``, and its run can write more to ``runtime`` as it starts, as a
+    remote run does once its session opens.
+    """
+    return joined_needs(stated_needs(policy.meta()), stated_needs(runtime.metadata_snapshot()))
+
+
 def stated_pose_signals(declared: dict[str, EEFrame], rig: dict[str, EEFrame]) -> frozenset[str]:
     """The pose signals of ``rig`` whose frame ``declared`` states. A policy observes and commands only these poses.
 
@@ -467,7 +476,8 @@ class Harness(pimm.ControlSystem):
 
     Recording samples observations and privileged inputs before policy calls and at ``recording_hz`` between
     them. Each pass resets the sampling deadline. Harness appends commands after emission and waits for writer
-    finalization before answering the rollout. A rollout without a writer records nothing.
+    finalization before answering the rollout. A rollout without a writer records nothing. A ``done`` payload that
+    names an item outside ``eval_keys.NAMESPACE`` fails the episode.
 
     Each ``perform_task`` call runs one ``Rollout`` until its deadline, a truthy ``done`` signal, an e-stop, or the
     return of the policy run. A ``done`` or a return after the deadline counts as a timeout. When a ``done`` and a
@@ -845,6 +855,10 @@ class Harness(pimm.ControlSystem):
 
         The env's ``done`` is its ground truth, so it ends the episode in place of a policy end of the same iteration.
         """
+        if done is not None and (
+            outside := sorted(name for name in done.data if not name.startswith(f'{eval_keys.NAMESPACE}.'))
+        ):
+            raise ValueError(f'The done payload names {outside}, which are not under {eval_keys.NAMESPACE!r}')
         if done is not None and done.data and (deadline_ns is None or done.time[timeline] <= deadline_ns):
             return {**done.data, eval_keys.TERMINATED: True}
         if ended is not None and (deadline_ns is None or ended.time_ns <= deadline_ns):
@@ -995,7 +1009,7 @@ class Harness(pimm.ControlSystem):
                 policy_run = runtime.start(rollout.policy)
                 stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
                 withheld_poses = self._pose_signals() - stated_poses
-                needs = stated_needs(rollout.policy.meta())
+                needs = policy_needs(rollout.policy, runtime)
                 deadline_ns = clock.now_ns() + round(task.timeout_sec * 1e9) if task.timeout_sec is not None else None
                 self.deadline_ns.emit(deadline_ns)
                 self._telemetry.start_rollout(clock.now())

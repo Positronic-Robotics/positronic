@@ -1,6 +1,5 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
 from pathlib import Path
 
 import configuronic as cfn
@@ -10,11 +9,10 @@ from positronic import keys
 from positronic.cfg.eval import env_server_address, number_trials, require_finite_positive, spec
 from positronic.drivers.roboarm.models import bundled_franka_model, bundled_yam_model
 from positronic.eval import Embodiment, Eval, Task
-from positronic.simulator.env_server.adapter import WireCommandAdapter
 from positronic.simulator.env_server.proxy import RemoteEnvControlSystem, remote_embodiment
 from positronic.simulator.robolab import keys as robolab_keys
-from positronic.simulator.robolab.adapter import RobolabDroidAdapter, RobolabYamAdapter
-from positronic.simulator.robolab.launcher import serve_robolab
+from positronic.simulator.robolab.adapter import RobolabDroidAdapter, RobolabRobot, RobolabYamAdapter
+from positronic.simulator.robolab.launcher import ROBOT_DIR, ROBOT_ENVS, serve_robolab
 
 # The observation name of each YAM camera, as the YAM rig names its cameras.
 _YAM_CAMERAS = {
@@ -24,15 +22,16 @@ _YAM_CAMERAS = {
 }
 
 
-def _droid_camera_dict(names: Sequence[str]) -> dict[str, str]:
+def _droid_camera_dict(cameras: str) -> dict[str, str]:
     """A set with one exterior binds it to ``EXTERIOR_IMAGE``, so a two-camera policy reads the same key whichever
     exterior the run renders."""
     exteriors = [keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2]
+    names = robolab_keys.camera_set(robolab_keys.DROID, cameras)
     return {keys.WRIST_IMAGE if name == robolab_keys.WRIST_CAMERA else exteriors.pop(0): name for name in names}
 
 
-def _yam_camera_dict(names: Sequence[str]) -> dict[str, str]:
-    return {_YAM_CAMERAS[name]: name for name in names}
+def _yam_camera_dict(cameras: str) -> dict[str, str]:
+    return {_YAM_CAMERAS[name]: name for name in robolab_keys.camera_set(robolab_keys.YAM, cameras)}
 
 
 def _droid_embodiment(proxy: RemoteEnvControlSystem, camera_dict: dict[str, str]) -> Embodiment:
@@ -47,22 +46,30 @@ def _yam_embodiment(proxy: RemoteEnvControlSystem, camera_dict: dict[str, str]) 
     )
 
 
-@dataclass(frozen=True)
-class _RobotEval:
-    """How an eval meets one robot of the RoboLab env server.
+# The DROID rig: one Franka arm with a Robotiq 2F-85, driven by a joint or a pose command.
+droid = cfn.Config(
+    RobolabRobot,
+    env=ROBOT_ENVS[robolab_keys.DROID],
+    env_dir=ROBOT_DIR,
+    default_cameras=robolab_keys.DEFAULT_CAMERA_SETS[robolab_keys.DROID],
+    camera_dict=_droid_camera_dict,
+    adapter=RobolabDroidAdapter,
+    embodiment=_droid_embodiment,
+)
 
-    ``camera_dict`` maps the camera names of a set to the wire name each camera takes, keyed as ``camera_dict``.
-    """
+# The two-arm YAM: its env solves the pose command of an arm to its joints, and reports every pose in the YAM rig frame.
+yam = cfn.Config(
+    RobolabRobot,
+    env=ROBOT_ENVS[robolab_keys.YAM],
+    env_dir=ROBOT_DIR,
+    default_cameras=robolab_keys.DEFAULT_CAMERA_SETS[robolab_keys.YAM],
+    camera_dict=_yam_camera_dict,
+    adapter=RobolabYamAdapter,
+    embodiment=_yam_embodiment,
+)
 
-    camera_dict: Callable[[Sequence[str]], dict[str, str]]
-    adapter: Callable[[dict[str, str]], WireCommandAdapter]
-    embodiment: Callable[[RemoteEnvControlSystem, dict[str, str]], Embodiment]
-
-
-_ROBOT_EVALS = {
-    robolab_keys.DROID: _RobotEval(_droid_camera_dict, RobolabDroidAdapter, _droid_embodiment),
-    robolab_keys.YAM: _RobotEval(_yam_camera_dict, RobolabYamAdapter, _yam_embodiment),
-}
+# The robot of each name of ``keys.ROBOTS``.
+_ROBOTS = {robolab_keys.DROID: droid, robolab_keys.YAM: yam}
 
 
 def _task_lib_paths(task_libs: str | Path | Sequence[str | Path]) -> tuple[Path, ...]:
@@ -96,13 +103,15 @@ def _robolab_eval(
     single task name, a category, or ``None`` for every task. A list of names also works. The env resolves it
     when the run starts, and lists each task's instruction in the ``instruction_type`` phrasing.
 
-    ``robot`` names the robot in the task scenes, one of ``keys.ROBOTS``: the DROID rig, or the two-arm YAM. The YAM
-    holds an arm on a pose command, and its env reports every pose in the world frame of the YAM rig.
+    ``robot`` is the robot in the task scenes: a name of ``keys.ROBOTS``, which stands for the config ``droid`` or
+    ``yam``, or a ``RobolabRobot`` config, such as one from another package (``--eval.robot=@package.module.config``).
+    The default is a name, so a relative ``--eval.robot=.yam`` does not resolve: write
+    ``--eval.robot=@positronic.cfg.eval.sim.robolab.yam``.
 
-    ``cameras`` names the set the run renders, one of ``keys.ROBOT_CAMERA_SETS[robot]``. For the DROID rig: both
-    exteriors and the wrist, or one exterior and the wrist. For the YAM: the top camera and both wrists. Without it,
-    the run renders ``keys.DEFAULT_CAMERA_SETS[robot]``. The set rides each trial's reset token, so evals of two sets
-    can share one env server. One batch holds one task and one set: the server refuses a batch whose resets differ.
+    ``cameras`` names the set the run renders, one of the robot's sets. For the DROID rig: both exteriors and the
+    wrist, or one exterior and the wrist. For the YAM: the top camera and both wrists. Without it, the run renders the
+    robot's ``default_cameras``. The set rides each trial's reset token, so evals of two sets can share one env
+    server. One batch holds one task and one set: the server refuses a batch whose resets differ.
 
     ``horizon_sec`` replaces the episode length of every task of the run, and the default deadline follows it. A
     run with it is not comparable with RoboLab's own scores.
@@ -129,17 +138,20 @@ def _robolab_eval(
     """
     require_finite_positive('timeout', timeout)
     require_finite_positive('horizon_sec', horizon_sec)
-    cameras = cameras or robolab_keys.DEFAULT_CAMERA_SETS[robot]
-    robot_eval = _ROBOT_EVALS[robot]
-    camera_dict = robot_eval.camera_dict(robolab_keys.camera_set(robot, cameras))
+    if isinstance(robot, str):
+        if robot not in _ROBOTS:
+            raise ValueError(f'a robot name is one of {robolab_keys.ROBOTS}, not {robot!r}')
+        robot = _ROBOTS[robot].instantiate()
+    cameras = cameras or robot.default_cameras
+    camera_dict = robot.camera_dict(cameras)
     if env_server is None:
         serve = serve_robolab(robot=robot, task_libs=_task_lib_paths(task_libs))
     else:
         serve = nullcontext(env_server_address(env_server))
     if refill and env_server is None:
         raise ValueError('refill resets a clone into the batch of a shared env_server, and this eval names none')
-    proxy = RemoteEnvControlSystem(robot_eval.adapter(camera_dict), serve, batch_size, refill=refill)
-    embodiment = robot_eval.embodiment(proxy, camera_dict)
+    proxy = RemoteEnvControlSystem(robot.adapter(camera_dict), serve, batch_size, refill=refill)
+    embodiment = robot.embodiment(proxy, camera_dict)
 
     def tasks() -> list[Task]:
         trials = []

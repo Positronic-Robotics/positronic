@@ -101,7 +101,7 @@ hardware = [
 franka = [
     "positronic-franka>=0.12.6; sys_platform == 'linux'",
     # The arm model that a guard of the arm needs. Its wheels are for Linux only.
-    "shared-kinematics>=0.1.0; sys_platform == 'linux'",
+    "shared-kinematics>=0.1.2; sys_platform == 'linux'",
 ]
 # The MuJoCo scene builder (`simulator/mujoco/scene_builder.py`). It is not in the core: on Linux, `robosuite`
 # needs `pynput`, which needs `evdev`, and `evdev` ships no wheel, so its build needs a C compiler.
@@ -136,6 +136,14 @@ lance = [
 ]
 yam = [
     "i2rt",  # i2rt YAM arm: joint-space position-PD + gravity-comp over CAN; not on PyPI, see [tool.uv.sources]
+    # The arm model that the YAM guard needs. Its wheels are for Linux only.
+    "shared-kinematics>=0.1.1; sys_platform == 'linux'",
+]
+trossen = [
+    # Trossen WidowX AI arm, over Ethernet. The SDK version must match the arm firmware version.
+    "trossen-arm>=1.11,<1.12",
+    # The arm model that the Trossen guard needs. Its wheels are for Linux only.
+    "shared-kinematics>=0.1.2; sys_platform == 'linux'",
 ]
 telemetry = [
     # Recording telemetry only: the OTel SDK + exporter that write the span sidecars, and the
@@ -179,7 +187,7 @@ dev = [
     "cryptography",  # the server's certificate tests read the certificate itself
     "positronic[telemetry]",  # the telemetry tests exercise the SDK and the samplers
     "positronic[scenes]",  # the type check reads the scene builder's imports
-    "shared-kinematics>=0.1.0; sys_platform == 'linux'",  # the Franka guard tests build the arm model
+    "shared-kinematics>=0.1.2; sys_platform == 'linux'",  # the guard tests build the arm models
 ]
 
 [tool.uv.workspace]
