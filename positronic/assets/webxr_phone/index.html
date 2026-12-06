@@ -139,22 +139,29 @@
       // The state of the trial, as the teleop service gives it at `STATE_ROUTE`.
       const STATE_ROUTE = '/state';
       // The fields of the state object, as the server names them.
-      const STATE_FIELD = { phase: 'phase', control: 'control' };
+      const STATE_FIELD = {
+        phase: 'phase', control: 'control', takeover: 'takeover', teleoperatorDrives: 'teleoperator_drives',
+      };
       const PHASE = { idle: 'idle', readyWait: 'ready_wait', running: 'running', ended: 'ended' };
 
       function phaseText(state) {
         switch (state[STATE_FIELD.phase]) {
           case PHASE.readyWait: return 'Human trial: tap Ready';
-          case PHASE.running: return 'Task running: hold Complete for 1 s';
+          case PHASE.running:
+            if (state[STATE_FIELD.takeover] !== true) return 'Task running: hold Complete for 1 s';
+            if (state[STATE_FIELD.teleoperatorDrives] === true) return 'You drive: tap Hand back';
+            return 'The policy drives: tap Take over';
           case PHASE.ended: return 'Trial ended';
           default: return 'Waiting for a trial';
         }
       }
 
-      // The label of the B button: what its next press does.
-      function trialLabel(phase) {
-        if (phase === PHASE.running) return 'Complete';
-        return 'Ready';
+      // The labels of the B button and of the Cancel button: what their next press does. In a running takeover trial
+      // B is Take over and Cancel is Hand back, and no hold ends the trial.
+      function buttonLabels(phase, takeover) {
+        if (phase !== PHASE.running) return { trial: 'Ready', trialStatus: '', cancel: 'Cancel' };
+        if (!takeover) return { trial: 'Complete', trialStatus: 'hold 1 s', cancel: 'Hold: Give up' };
+        return { trial: 'Take over', trialStatus: '', cancel: 'Hand back' };
       }
 
       // A new trial and the end of a trial open the gripper, so a closed slider does not close it at the next Control.
@@ -173,13 +180,13 @@
             const control = state[STATE_FIELD.control] === true;
             configs.control.el.classList.toggle('btn--control-on', control);
             configs.control.el.classList.toggle('btn--control-off', !control);
-            configs.cancel.label = phase === PHASE.running ? 'Hold: Give up' : 'Cancel';
+            const labels = buttonLabels(phase, state[STATE_FIELD.takeover] === true);
+            configs.cancel.label = labels.cancel;
             applyVisual('cancel');
-            const running = phase === PHASE.running;
             configs.trial.el.classList.toggle('btn--next-press', phase === PHASE.readyWait);
-            configs.trial.el.classList.toggle('btn--task-running', running);
-            configs.trial.label = trialLabel(phase);
-            configs.trial.status = running ? 'hold 1 s' : '';
+            configs.trial.el.classList.toggle('btn--task-running', phase === PHASE.running);
+            configs.trial.label = labels.trial;
+            configs.trial.status = labels.trialStatus;
             applyVisual('trial');
           } catch (e) {
             phaseEl.textContent = 'The teleop service does not answer';

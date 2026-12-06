@@ -4,7 +4,8 @@ The round driver, `run` in [`rounds.py`](rounds.py), runs DAgger (dataset aggreg
 with its teleoperator, a series of tasks and a model. In simulation, `mujoco_lift_cube` (on CPU) and
 `robolab_banana_in_bowl` (on a GPU host) in [`cfg/dagger.py`](../cfg/dagger.py) give them. This document names each part
 that a real rig gives in place of the simulation parts, and where each part plugs in.
-[A rehearsal in simulation](#a-rehearsal-in-simulation) runs `mujoco_lift_cube` with a person as the teleoperator.
+[A rehearsal in simulation](#a-rehearsal-in-simulation) runs `mujoco_lift_cube` with a person as the teleoperator, and
+[a round with the phone](#run-a-round-in-mujoco-with-the-phone) runs it with a person on the phone.
 
 ## What stays the same
 
@@ -340,11 +341,58 @@ it before a run on a rig.
 - **The view.** The headset shows the exterior camera, `image.exterior`. The person stands behind the arm
   (`OperatorPosition.BACK`).
 - **The end.** The episode ends when the cube is up, or at `--tasks.timeout_sec` of world time.
-- **The pace.** The world runs no faster than the wall clock. It runs slower when the host cannot render the two
-  cameras of `lift_cube_rig` at that pace. On a host with 48 CPU cores, no GPU and a load of about 130, 3 s of world
-  time took 29 s of wall time. EGL rendered on the CPU there (`MUJOCO_GL=egl`). With no camera, 2 s of world time took
-  2.7 s.
+- **The pace.** The tasks charge each call its wall time (`InferenceCharge.WALL`), so the world keeps the pace of the
+  wall clock. The world runs no faster than the wall clock. It runs slower when the host cannot render the two cameras
+  of `lift_cube_rig` at that pace. On a host with 48 CPU cores, no GPU and a load of about 130, 3 s of world time took
+  29 s of wall time. EGL rendered on the CPU there (`MUJOCO_GL=egl`). With no camera, 2 s of world time took 2.7 s.
+  These two runs charged no time for a call (`InferenceCharge.NONE`).
 - **Round 0.** `RoundZeroPolicy` sends no command, so at Hand back the arm stays where the person left it.
 - **After the episode.** The records are in `round_0/records` of the output folder. The run then goes on to the
   Extract and the Train steps of round 0, and the Train step runs LeRobot ACT. Stop the run after the episode when you
   need no checkpoint.
+
+## Run a round in MuJoCo with the phone
+
+`mujoco_lift_cube_phone` runs the DAgger rounds of `mujoco_lift_cube` with a person on the phone as the teleoperator,
+on CPU. So a person can test the takeover loop before the YAM rig. The policy drives, the person takes over, and the
+takeovers of the round train the model of the next round. The run has 2 rounds of 3 episodes of 30 s.
+
+1. On the laptop, start the teleop service. Use `iphone` for an iPhone (http) and `android` for an Android phone
+   (https):
+
+   ```bash
+   uv run --locked positronic teleop --webxr=@positronic.cfg.webxr.iphone
+   ```
+
+2. On the phone, open the page URL that the banner of the service prints, with its key,
+   `http://<laptop>:5005/#key=<key>` (`https` on Android). Press **ENTER VR** on the page, so that the page sends the
+   pose and the buttons of the phone.
+3. On the laptop, open the window of the service, `http://127.0.0.1:5006/`. It shows the exterior and the wrist
+   cameras of the sim.
+4. In a second terminal, start the rounds:
+
+   ```bash
+   uv run --locked --extra lerobot_0_3_3 python -m positronic.dagger mujoco_lift_cube_phone --output_dir=~/dagger/phone \
+     --round_0_license=internal --rig.teleoperator.license=internal --model.license=internal \
+     --training_licenses='["internal"]' --model.num_train_steps=2000
+   ```
+
+5. In each episode, do these steps on the phone:
+   1. Tap **Ready**. The episode starts, and the page shows "The policy drives".
+   2. Tap **Take over**. The page shows "You drive", and the arm holds where it is.
+   3. Tap **Control**, then move the phone to move the arm. Use the slider for the grip. A tap of **Control** while
+      the policy drives also takes over, and control comes on at once.
+   4. Tap **Hand back**. The policy drives again.
+
+The episode ends when the cube is up, or at its time limit. In round 0 the policy holds the arm at its start pose, so
+take over in each episode. After round 0 the round driver trains ACT on the takeovers, and ACT drives round 1. The
+records of each round are in `round_<k>/records` of the output folder, and the training episodes in
+`round_<k>/training_data`.
+
+- **The pace.** As in the rehearsal, the tasks charge each call its wall time (`InferenceCharge.WALL`), so the sim
+  keeps the pace of the wall clock. The charge does not cover the render of the cameras. So the pace needs hardware
+  rendering: with software rendering (`llvmpipe`) the sim runs many times slower than the wall clock.
+- **A lost phone.** Keep the page in VR. When no data of the phone comes within the silence limit of the service, the
+  arm holds and the person drives, with control off.
+- **The training steps.** `--model.num_train_steps` sets the training steps of each round. The default, 50 000, takes
+  hours on CPU.
