@@ -168,7 +168,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
         """
         deadline = time.monotonic() + open_timeout
         with self._calling(address, headers) as endpoint:
-            with self._changed:
+            with self._changed:  # take one parked session or the spare, so no other dial takes it; a few dict steps
                 token = next((t for t, parked in reversed(endpoint.parked.items()) if parked.address == address), None)
                 if token is not None:
                     endpoint.parked.pop(token).timer.cancel()
@@ -209,7 +209,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
                     _logger.info(
                         'The Modal session this keepalive named has ended (%s); waiting for a new one', str(refused)
                     )
-                with self._changed:
+                with self._changed:  # clear the spare only while it is the ended session; one compare
                     if endpoint.spare == token:
                         self._drop_spare(endpoint)
             token = self._wait_for_spare(endpoint, deadline, take=False)
@@ -220,7 +220,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
     ) -> int | None:
         """``inner``'s keepalive with ``token``. A keepalive on the spare gives it another ``idle_timeout``."""
         seconds = self._inner.keepalive(address, self._call_headers(token), max(0.0, deadline - time.monotonic()))
-        with self._changed:
+        with self._changed:  # renew the spare's timer only while it is still the spare; one compare and one record
             timer = self._record_spare(endpoint, token) if endpoint.spare == token else None
         if timer is not None:
             timer.start()
@@ -234,7 +234,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
 
     def end_all(self) -> None:
         """End every Modal session this wire holds, and wait for the ends that already run."""
-        with self._changed:
+        with self._changed:  # take every session at once, so no call parks one after; bounded by the open sessions
             ending = []
             for endpoint in list(self._endpoints.values()):
                 for parked in endpoint.parked.values():
@@ -272,7 +272,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
             name: value for name, value in (headers or {}).items() if name.lower() != wire.SESSION_PURPOSE_HEADER
         }
         key = (root, frozenset(credentials.items()))
-        with self._changed:
+        with self._changed:  # find or add the endpoint and count the call, so no drop runs between; one keyed lookup
             endpoint = self._endpoints.get(key)
             if endpoint is None:
                 endpoint = _Endpoint(root, credentials or None, key)
@@ -281,7 +281,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
         try:
             yield endpoint
         finally:
-            with self._changed:
+            with self._changed:  # end the call and drop an idle endpoint, so no call takes it between; one keyed delete
                 endpoint.calls -= 1
                 self._forget_if_idle(endpoint)
 
@@ -326,7 +326,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
 
     def _park(self, endpoint: _Endpoint, address: wire.HostPortAddress, token: str) -> None:
         """Keep ``token`` for the next dial on ``address``, until ``idle_timeout`` passes."""
-        with self._changed:
+        with self._changed:  # one dict write and one timer record; the timer starts after the release
             timer = self._record_parked(endpoint, address, token)
         timer.start()
 
@@ -339,7 +339,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
         return timer
 
     def _end_parked(self, endpoint: _Endpoint, token: str) -> None:
-        with self._changed:
+        with self._changed:  # end the session only while it is parked, and drop an idle endpoint; one keyed pop
             if endpoint.parked.pop(token, None) is None:
                 return
             self._forget_if_idle(endpoint)
@@ -362,7 +362,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
         return timer
 
     def _end_spare(self, endpoint: _Endpoint, timer: threading.Timer) -> None:
-        with self._changed:
+        with self._changed:  # end the spare only while this timer is current, and drop an idle endpoint; one compare
             token = endpoint.spare
             if endpoint.spare_timer is not timer or token is None:
                 return
@@ -372,7 +372,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
 
     def _keep_as_spare(self, endpoint: _Endpoint, token: str) -> None:
         """Keep ``token`` as the spare, or end it where there is one already."""
-        with self._changed:
+        with self._changed:  # keep the session only where no spare is, and wake the waiters; one compare and one record
             timer = self._record_spare(endpoint, token) if endpoint.spare is None else None
             self._changed.notify_all()
         if timer is not None:
@@ -428,7 +428,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
             failure.__cause__ = e
         extra: str | None = None
         timer: threading.Timer | None = None
-        with self._changed:
+        with self._changed:  # record the start's result and wake the waiters in one step; a few field writes
             endpoint.starting = False
             endpoint.start_failure = failure
             if token is not None and endpoint.spare is None:
