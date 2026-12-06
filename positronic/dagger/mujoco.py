@@ -1,0 +1,116 @@
+"""The simulated rig of the DAgger rounds on CPU: ``MujocoSim`` in the process of the world, with the ``lift_cube``
+scene and its scripted expert."""
+
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol
+
+import numpy as np
+from eval_vocabulary.episode import GT_STATE_GRIPPER_CONTACT, GT_STATE_POSE, GT_STATE_SIGNAL
+
+import pimm
+from positronic.cfg.embodiment import mujoco_franka
+from positronic.dagger.expert import object_key
+from positronic.dagger.lift_cube import CUBE, CUBE_NAME, LiftCubeDone
+from positronic.dagger.rounds import Rig, Station
+from positronic.policy.base import Policy
+from positronic.simulator.mujoco.sim import MujocoSim
+from positronic.simulator.mujoco.transforms import MujocoSceneTransform
+
+# The rate of the ground truth: once for each step of the expert.
+GT_STATE_FPS = 50.0
+
+
+class GroundTruthSim(MujocoSim):
+    """``MujocoSim`` that also emits ``gt_state``, the privileged ground truth of the objects that ``objects`` names
+    by body: ``.objects.<name>.pose`` as [x, y, z, qw, qx, qy, qz], and ``.objects.<name>.gripper_contact``, whether a
+    finger touches the object. It emits at ``gt_state_fps`` and with each frame that it publishes."""
+
+    def __init__(
+        self,
+        mujoco_model_path: str,
+        loaders: Sequence[MujocoSceneTransform],
+        *,
+        objects: Mapping[str, str],
+        gt_state_fps: float,
+        suffix: str = '_ph',
+    ):
+        self._objects = dict(objects)
+        self._finger_bodies = (f'left_finger{suffix}', f'right_finger{suffix}')
+        self._gt_state_period = 1.0 / gt_state_fps
+        self._gt_state_due = 0.0
+        super().__init__(mujoco_model_path, loaders, suffix=suffix)
+        self.gt_state = pimm.ControlSystemEmitter[Mapping[str, Any]](self)
+
+    def _bind_model(self):
+        super()._bind_model()
+        self._finger_ids = [self.model.body(name).id for name in self._finger_bodies]
+
+    def _publish_frame(self):
+        super()._publish_frame()
+        self._emit_gt_state()
+
+    def _step_and_emit(self, now: float) -> None:
+        super()._step_and_emit(now)
+        if now >= self._gt_state_due:
+            self._gt_state_due = now + self._gt_state_period
+            self._emit_gt_state()
+
+    def _emit_gt_state(self):
+        if not self.gt_state.num_bound:
+            return
+        contact = self.data.contact
+        touching = self.model.geom_bodyid[np.stack([contact.geom1, contact.geom2])]
+        truth: dict[str, Any] = {}
+        for name, body_name in self._objects.items():
+            body = self.data.body(body_name)
+            pair = touching == body.id
+            touched = bool(
+                np.any(
+                    (pair[0] & np.isin(touching[1], self._finger_ids))
+                    | (pair[1] & np.isin(touching[0], self._finger_ids))
+                )
+            )
+            truth[object_key(name, GT_STATE_POSE)] = np.concatenate([body.xpos, body.xquat])
+            truth[object_key(name, GT_STATE_GRIPPER_CONTACT)] = touched
+        self.gt_state.emit(truth)
+
+
+class MakeTeleoperator(Protocol):
+    """Makes the teleoperator of a simulated rig, which reads the ground truth of the sim through ``truth``."""
+
+    def __call__(self, truth: pimm.SignalReceiver[Mapping[str, Any]]) -> Policy: ...
+
+
+class LiftCubeRig(Rig):
+    """The ``lift_cube`` task on ``GroundTruthSim`` of the model ``mujoco_model_path`` with the scene of ``loaders``,
+    for each Collect step. The embodiment has the cameras ``cameras``: the name of each observation, and the camera of
+    the model that gives it. An episode ends with success when the cube is up. ``teleoperator`` makes the teleoperator
+    of each Collect step, such as ``lift_cube_expert`` of ``positronic.cfg.dagger``, which reads the ground truth."""
+
+    def __init__(
+        self,
+        mujoco_model_path: str,
+        loaders: Sequence[MujocoSceneTransform],
+        *,
+        teleoperator: MakeTeleoperator,
+        cameras: Mapping[str, str],
+    ):
+        self._model_path = mujoco_model_path
+        self._loaders = tuple(loaders)
+        self._teleoperator = teleoperator
+        self._cameras = dict(cameras)
+
+    def station(self) -> Station:
+        sim = GroundTruthSim(
+            self._model_path, self._loaders, objects={CUBE_NAME: CUBE.body_name}, gt_state_fps=GT_STATE_FPS
+        )
+        done = LiftCubeDone()
+        truth = pimm.ControlSystemReceiver[Mapping[str, Any]](sim)
+        return Station(
+            mujoco_franka(sim, self._cameras),
+            self._teleoperator(truth),
+            done.done,
+            privileged={GT_STATE_SIGNAL: sim.gt_state},
+            control_systems=(done,),
+            connections=((sim.gt_state, done.gt_state), (sim.gt_state, truth)),
+        )
