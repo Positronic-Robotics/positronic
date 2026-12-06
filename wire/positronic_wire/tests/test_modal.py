@@ -399,6 +399,35 @@ class FakeTimer:
 _FAKE_TIMER_THREADING = SimpleNamespace(Timer=FakeTimer, Thread=threading.Thread, Condition=threading.Condition)
 
 
+class _KeptThreads:
+    """The ``threading`` of ``modal``, which schedules each timer as a ``FakeTimer`` and keeps each thread it starts."""
+
+    Timer = FakeTimer
+    Condition = threading.Condition
+
+    def __init__(self) -> None:
+        self.started: list[threading.Thread] = []
+
+    def Thread(self, *args, **kwargs) -> threading.Thread:
+        thread = threading.Thread(*args, **kwargs)
+        self.started.append(thread)
+        return thread
+
+    def join(self) -> None:
+        """Wait for each thread to exit: a running thread holds its endpoint, and the endpoint its credentials."""
+        for thread in self.started:
+            thread.join(5.0)
+            assert not thread.is_alive()
+
+
+@pytest.fixture
+def kept_threads(monkeypatch) -> _KeptThreads:
+    monkeypatch.setattr(FakeTimer, 'made', [])
+    threads = _KeptThreads()
+    monkeypatch.setattr(modal, 'threading', threads)
+    return threads
+
+
 def test_a_dropped_session_no_dial_takes_ends_after_the_idle_timeout(modal_wire, edge, inner, monkeypatch):
     monkeypatch.setattr(FakeTimer, 'made', [])
     monkeypatch.setattr(modal, 'threading', _FAKE_TIMER_THREADING)
@@ -694,14 +723,15 @@ def _start_refused(modal_wire: modal.ModalClientWire, edge: FakeEdge, credential
 
 
 @pytest.mark.parametrize('last_session_ends', [_close, _drop_and_time_out, _spare_times_out, _end_all, _start_refused])
-def test_an_endpoint_keeps_no_credentials_after_its_last_session_ends(modal_wire, edge, monkeypatch, last_session_ends):
-    monkeypatch.setattr(FakeTimer, 'made', [])
-    monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
+def test_an_endpoint_keeps_no_credentials_after_its_last_session_ends(
+    modal_wire, edge, kept_threads, last_session_ends
+):
     credentials, secret = _credentials()
 
     last_session_ends(modal_wire, edge, credentials)
 
     modal_wire._wait_for_ends()
+    kept_threads.join()
     del credentials
     FakeTimer.made.clear()
     gc.collect()
@@ -710,7 +740,7 @@ def test_an_endpoint_keeps_no_credentials_after_its_last_session_ends(modal_wire
 
 def test_a_spare_no_call_uses_ends_after_the_idle_timeout(modal_wire, edge, inner, monkeypatch):
     monkeypatch.setattr(FakeTimer, 'made', [])
-    monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
+    monkeypatch.setattr(modal, 'threading', _FAKE_TIMER_THREADING)
     modal_wire.keepalive(_ADDRESS, _CREDENTIALS, 5.0)
     timer = FakeTimer.made[-1]
 
@@ -758,7 +788,7 @@ def test_an_endpoint_with_a_live_session_or_a_running_start_keeps_its_credential
     modal_wire, edge, monkeypatch, session
 ):
     monkeypatch.setattr(FakeTimer, 'made', [])
-    monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
+    monkeypatch.setattr(modal, 'threading', _FAKE_TIMER_THREADING)
 
     credentials, secret = _credentials()
 
@@ -771,9 +801,7 @@ def test_an_endpoint_with_a_live_session_or_a_running_start_keeps_its_credential
     assert 'token-1' not in edge.ended
 
 
-def test_a_session_a_call_in_flight_starts_after_the_last_session_ends_is_ended(modal_wire, edge, inner, monkeypatch):
-    monkeypatch.setattr(FakeTimer, 'made', [])
-    monkeypatch.setattr('positronic_wire.modal.threading.Timer', FakeTimer)
+def test_a_session_a_call_in_flight_starts_after_the_last_session_ends_is_ended(modal_wire, edge, inner, kept_threads):
     credentials, secret = _credentials()
     conn = modal_wire.dial(_ADDRESS, credentials, 5.0)
     running, answer = _keepalive_waits(inner)
@@ -788,6 +816,7 @@ def test_a_session_a_call_in_flight_starts_after_the_last_session_ends_is_ended(
     answer.set()
     keepalive.join(5.0)
     modal_wire.end_all()
+    kept_threads.join()
     FakeTimer.made.clear()
     gc.collect()
 
