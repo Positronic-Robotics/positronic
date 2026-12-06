@@ -82,8 +82,8 @@ class LiftCubeRig(Rig):
     and the camera of the model that gives it. An episode ends with success when the cube is up.
 
     ``teleoperator`` is a person, as ``HardwareRig`` takes one, or it makes the scripted expert of each Collect step,
-    such as ``lift_cube_expert`` of ``positronic.cfg.dagger``, which reads the ground truth of the cube. A world that a
-    person drives runs no faster than the wall clock. The person takes over in round 0 as on a rig, after the episode
+    such as ``lift_cube_expert`` of ``positronic.cfg.dagger``, which reads the ground truth of the cube. An episode that
+    a person drives runs no faster than the wall clock. The person takes over in round 0 as on a rig, after the episode
     starts.
     """
 
@@ -107,7 +107,7 @@ class LiftCubeRig(Rig):
         )
         done = LiftCubeDone()
         teleoperator = self._teleoperator
-        with pimm.World(virtual_time=True, wall_paced=isinstance(teleoperator, Teleoperator)) as world:
+        with pimm.World(virtual_time=True) as world:
             world.connect(sim.gt_state, done.gt_state)
             if not isinstance(teleoperator, Teleoperator):
                 teleoperator = teleoperator(world.pair(sim.gt_state))
@@ -118,4 +118,5 @@ class LiftCubeRig(Rig):
                 done.done,
                 privileged={GT_STATE_SIGNAL: sim.gt_state},
                 control_systems=(done,),
+                max_real_time_factor=1.0 if isinstance(self._teleoperator, Teleoperator) else None,
             )

@@ -230,14 +230,14 @@ Conversion for training picks its own keys from the recording.
    ```bash
    uv run positronic eval run \
      --eval=@positronic.cfg.eval.sim.positronic.stack_cubes_collect --eval.seed=1 \
-     --policy=@positronic.cfg.policy.teleop_collect \
+     --policy=@positronic.cfg.policy.teleop_collect --max_real_time_factor=1 \
      --output_dir=~/datasets/stack_cubes_demos
    ```
 
    - `stack_cubes_collect` is `stack_cubes` for a person: 20 trials, with 120 s for each trial. The time before
      Ready does not count. Change them with `--eval.trial_count` and `--eval.timeout`.
-   - The sim runs no faster than the wall clock, because each `teleop` config of `positronic.cfg.policy` is
-     `real_time`.
+   - `--max_real_time_factor=1` runs the sim no faster than the wall clock. Without it, the sim runs as fast as the
+     machine allows.
    - It records four cameras: `image.exterior` and `image.wrist` for training, and `image.wrist_upright` and
      `image.handcam_right`. `teleop_collect` shows `image.exterior`, `image.wrist_upright`, `image.handcam_right` and
      `image.wrist`, in that order.
@@ -269,7 +269,7 @@ Use it for demonstrations only, not for a scored eval.
 uv run positronic eval run \
   --eval=@positronic.cfg.eval.sim.molmo.pick_mini_collect \
   --eval.episodes='[367,468,472,486,508,521,650,663,703,787]' \
-  --policy=@positronic.cfg.policy.teleop_molmo \
+  --policy=@positronic.cfg.policy.teleop_molmo --max_real_time_factor=1 \
   --output_dir=~/datasets/molmo_pick_demos
 ```
 
@@ -295,7 +295,7 @@ Start `positronic teleop` first, as in MuJoCo.
    ```bash
    uv run positronic eval run \
      --eval=@positronic.cfg.eval.sim.amazon_abc.put_bottles --eval.timeout=120 \
-     --policy=@positronic.cfg.policy.teleop_yam \
+     --policy=@positronic.cfg.policy.teleop_yam --max_real_time_factor=1 \
      --output_dir=~/datasets/abc_bottles_demos
    ```
 
@@ -430,7 +430,7 @@ tunnel. The machine of the run must reach the laptop on port 5007, for example o
    uv run positronic eval run \
      --eval=@positronic.cfg.eval.sim.positronic.stack_cubes_collect \
      --policy=@positronic.cfg.policy.teleop_network --policy.address.host=<laptop> \
-     --policy.address.query=@positronic.cfg.policy.teleop_collect_query \
+     --policy.address.query=@positronic.cfg.policy.teleop_collect_query --max_real_time_factor=1 \
      --output_dir=~/datasets/stack_cubes_demos
    ```
 

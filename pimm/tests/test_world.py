@@ -450,38 +450,6 @@ class TestVirtualClock:
         with World() as world:
             assert isinstance(world.clock, SystemClock)
 
-    def test_a_wall_paced_world_runs_no_faster_than_the_wall_clock(self):
-        def steps(should_stop, clock):
-            for _ in range(10):
-                yield Sleep(0.05)
-
-        start = time.monotonic()
-        with World(virtual_time=True, wall_paced=True) as world:
-            for _ in world.interleave(steps):
-                pass
-            assert world.clock.now() == pytest.approx(0.5)
-        assert time.monotonic() - start >= 0.5
-
-    def test_a_wall_paced_world_does_not_run_faster_than_the_wall_clock_to_make_up_a_lag(self):
-        walls: list[float] = []
-
-        def steps(should_stop, clock):
-            time.sleep(0.3)  # A step that takes the wall time of six sleeps.
-            for _ in range(5):
-                walls.append(time.monotonic())
-                yield Sleep(0.05)
-
-        with World(virtual_time=True, wall_paced=True) as world:
-            for _ in world.interleave(steps):
-                pass
-        # A clock that made up the lag would run the four steps after it at once. One step of margin covers the
-        # oversleep of a loaded host.
-        assert walls[-1] - walls[0] >= 0.15
-
-    def test_a_wall_paced_world_refuses_the_system_clock(self):
-        with pytest.raises(ValueError, match='runs on virtual time'):
-            World(wall_paced=True)
-
 
 # Module scope: `start_in_subprocess` pickles the loop to reach a spawned child, and a definition inside
 # the test would not pickle.

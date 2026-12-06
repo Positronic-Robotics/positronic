@@ -80,7 +80,8 @@ class RoundZeroPolicy(Policy):
 class Station:
     """The rig in the world of one Collect step: the embodiment, the teleoperator, the signal that ends an episode, the
     privileged signals that the record keeps, and the control systems beside the embodiment, which run in the process
-    of the world."""
+    of the world. ``max_real_time_factor`` caps the clock rate of each episode on a simulated embodiment, as in
+    ``Rollout``."""
 
     world: pimm.World
     embodiment: Embodiment
@@ -88,6 +89,7 @@ class Station:
     done: pimm.ControlSystemEmitter
     privileged: Mapping[str, pimm.ControlSystemEmitter] = field(default_factory=dict)
     control_systems: Sequence[pimm.ControlSystem] = ()
+    max_real_time_factor: float | None = None
 
 
 class Rig(ABC):
@@ -131,7 +133,7 @@ def collect(station: Station, tasks: Sequence[Task], policy: Policy, writer: Dat
         yield from tasks
         ended = True
 
-    task_driver = TaskDriver(plan, policy, writer)
+    task_driver = TaskDriver(plan, policy, writer, max_real_time_factor=station.max_real_time_factor)
     harness = Harness(station.embodiment)
     world = station.world
     wire.wire_embodiment(world, harness, station.embodiment, privileged=dict(station.privileged), done=station.done)

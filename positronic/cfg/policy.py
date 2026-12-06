@@ -51,7 +51,6 @@ teleop = remote.override(
     wire='websocket_unix',
     address=socket_address.override(uds=str(default_socket_path()), query=teleop_query),
     infer_timeout=10.0,
-    real_time=True,
 )
 
 # For a simulator only. When the person is gone, a plain teleop session sends frames with no commands, and `Dagger` then

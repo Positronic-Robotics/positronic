@@ -163,8 +163,7 @@ class RemotePolicy(Policy):
 
     ``wire`` names the transport and ``address`` is the address it dials. ``open_timeout``, ``connect_deadline`` and
     ``unresolved_host_deadline`` bound the connect, as in ``InferenceClient``. ``jpeg_quality`` sets the JPEG quality
-    of images sent to a server that asks for compressed images. ``real_time`` states that the server answers on the
-    wall clock, as the teleop service answers for its person.
+    of images sent to a server that asks for compressed images.
     Each run owns a server session and its connection. Submitted calls finish before the harness
     closes the generator; closing the session waits for the server to release its state, then closes the
     connection, and the run waits for that close only up to a bound. The declared stack determines when client
@@ -188,7 +187,6 @@ class RemotePolicy(Policy):
         unresolved_host_deadline: float = DEFAULT_UNRESOLVED_HOST_DEADLINE,
         infer_timeout: float = DEFAULT_INFER_TIMEOUT,
         jpeg_quality: int = DEFAULT_JPEG_QUALITY,
-        real_time: bool = False,
     ):
         self._client = InferenceClient(
             registry.client_wire(wire),
@@ -200,14 +198,9 @@ class RemotePolicy(Policy):
             infer_timeout=infer_timeout,
         )
         self._jpeg_quality = jpeg_quality
-        self._real_time = real_time
 
     def meta(self) -> dict[str, Any]:
         return {policy_keys.TYPE: 'remote'}
-
-    @property
-    def real_time(self) -> bool:
-        return self._real_time
 
     def wait_for_server(self) -> None:
         """Return once the server has loaded its model. Opens no session."""

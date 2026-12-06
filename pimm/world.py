@@ -48,7 +48,7 @@ from .core import (
 )
 from .logging import component_log_levels, configure_process_logging
 from .shared_memory import SMCompliant
-from .time import SystemClock, Time, VirtualClock, WallPacedClock
+from .time import SystemClock, Time, VirtualClock
 from .utils import identity
 
 logger = logging.getLogger(__name__)
@@ -612,14 +612,9 @@ class BackgroundProcessError(RuntimeError):
 class World:
     """Utility class to bind and run control loops."""
 
-    def __init__(
-        self, *, virtual_time: bool = False, wall_paced: bool = False, process_scope: ProcessScope | None = None
-    ):
+    def __init__(self, *, virtual_time: bool = False, process_scope: ProcessScope | None = None):
         """``process_scope`` opens in each background process around its loop, under the process's name. No two
-        background processes of one World share a name. A ``wall_paced`` world on virtual time runs no faster than
-        the wall clock, as a simulation that a person drives needs (``WallPacedClock``)."""
-        if wall_paced and not virtual_time:
-            raise ValueError('A wall_paced world runs on virtual time. The system clock keeps to the wall clock')
+        background processes of one World share a name."""
         # Enforce "spawn" multiprocessing context. This makes process boundaries explicit:
         # background control systems must be picklable, and fork-only implicit state sharing
         # is disallowed (catching many cross-process foot-guns early).
@@ -627,7 +622,7 @@ class World:
 
         # virtual_time runs a VirtualClock the world advances itself (simulation); otherwise a SystemClock
         # follows wall time (real hardware). This single flag is the only sim-vs-real switch.
-        self._clock: Clock = (WallPacedClock() if wall_paced else VirtualClock()) if virtual_time else SystemClock()
+        self._clock: Clock = VirtualClock() if virtual_time else SystemClock()
 
         self._stop_flag = _StopFlag(self._mp_ctx)
         self.background_processes = []

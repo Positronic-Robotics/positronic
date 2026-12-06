@@ -125,9 +125,9 @@ of the simulator on a receiver of its own. On a rig, a person is the teleoperato
 - **Sessions.** Each run of the console opens a session, so each episode opens one. The session waits for Ready on
   the headset before the episode starts, as in an eval. The service serves one session at a time.
 - **In simulation.** `LiftCubeRig` takes a `Teleoperator` in place of a scripted expert, as `HardwareRig` takes it.
-  Its world then runs on virtual time no faster than the wall clock: the `wall_paced` world of pimm
-  ([`pimm/time.py`](../../pimm/time.py), `WallPacedClock`). In round 0 the person takes over after the episode starts,
-  as on a rig.
+  Each episode then runs no faster than the wall clock: the station sets `max_real_time_factor` to 1, as
+  `positronic eval run --max_real_time_factor=1` does. In round 0 the person takes over after the episode starts, as
+  on a rig.
 
 ### The rig operator
 

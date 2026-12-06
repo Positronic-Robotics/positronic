@@ -183,10 +183,6 @@ class SwitchHold(Policy):
     def meta(self) -> dict[str, Any]:
         return self._policy.meta()
 
-    @property
-    def real_time(self) -> bool:
-        return self._policy.real_time
-
     def run(self, runtime: Runtime) -> PolicyRun:
         hold = _Hold(self._channels, self._step_limits)
         run = runtime.start(self._policy)
