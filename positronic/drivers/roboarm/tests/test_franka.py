@@ -755,6 +755,28 @@ def test_the_brakes_close_once_no_command_comes_for_the_idle_time(desk):
     assert braking == [Call.STOP, Call.CLOSE_BRAKES], 'the brakes closed on an arm the control loop still drives'
 
 
+def test_an_idle_brake_lock_that_desk_refuses_streams_the_fault_and_the_run_goes_on(desk, world, monkeypatch):
+    driver = _driver(FakeArm(PARK), brake_after_idle_s=30.0)
+    clock = MockClock()
+    states = RecordingEmitter()
+    driver.state._bind(states, clock=clock)
+    loop = driver.run(StopFlag(), clock)
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    desk.raises[Call.CLOSE_BRAKES] = RuntimeError('500 Server Error for url: /desk/api/joints/lock')
+
+    clock.advance(30.0)
+    next(loop)
+
+    error = states.emitted[-1][1]
+    assert str(error).startswith(franka.NO_CONNECTION) and '500 Server Error' in str(error), error
+    del desk.raises[Call.CLOSE_BRAKES]
+    _reconnect_to(monkeypatch, FakeArm(PARK))
+    answer = _recoverer(world, driver)(None)
+    next(loop)
+    assert answer.result() is RecoveryOutcome.CLEARED
+
+
 def test_a_command_opens_the_brakes_the_idle_time_closed(desk):
     arm = FakeArm(PARK)
     driver = _driver(arm, brake_after_idle_s=30.0)
