@@ -84,20 +84,19 @@ def test_an_at_reference_overrides_cameras_and_leaves_a_sibling_override_standin
     assert _serial_settings(camera.droid) != _serial_settings(camera.droid_right)  # the module dict is not mutated
 
 
-YAM_D405_SERIALS = {
-    camera.YAM_TOP_D405_SERIAL_ENV: 111111111111,
-    camera.YAM_WRIST_LEFT_D405_SERIAL_ENV: 222222222222,
-    camera.YAM_WRIST_RIGHT_D405_SERIAL_ENV: 333333333333,
-}
-
-
 def test_each_yam_d405_opens_the_colour_stream_of_the_usb_serial_its_setting_names_at_640x480(monkeypatch):
-    for env, serial in YAM_D405_SERIALS.items():
-        monkeypatch.setenv(env, str(serial))
+    monkeypatch.setenv(camera.YAM_TOP_D405_SERIAL_ENV, '111111111111')
+    monkeypatch.setenv(camera.YAM_WRIST_LEFT_D405_SERIAL_ENV, '222222222222')
+    monkeypatch.setenv(camera.YAM_WRIST_RIGHT_D405_SERIAL_ENV, '333333333333')
+    expected = {
+        camera.yam_d405_top: '111111111111',
+        camera.yam_d405_wrist_left: '222222222222',
+        camera.yam_d405_wrist_right: '333333333333',
+    }
 
-    for cfg in (camera.yam_d405_top, camera.yam_d405_wrist_left, camera.yam_d405_wrist_right):
+    for cfg, serial in expected.items():
         built = cfg.instantiate()
-        assert built.device_path == camera.D405_COLOR_DEVICE.format(serial=YAM_D405_SERIALS[cfg.kwargs['serial_env']])
+        assert built.device_path == camera.D405_COLOR_DEVICE.format(serial=serial)
         assert (built.width, built.height, built.fps, built.pixel_format) == (640, 480, 30, 'YUYV')
 
 

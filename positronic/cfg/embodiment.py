@@ -271,6 +271,8 @@ yam_bimanual_yambox = yam_bimanual.override(
 )
 
 # The yambox station with a RealSense D405 in place of each ZED camera.
+# TODO: fit `compensation` again with the D405s on the wrists. It holds the fit of the ZED X One wrists, and the
+# wrist camera and its mount are part of the end-effector mass.
 yam_bimanual_yambox_d405 = yam_bimanual_yambox.override(
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.yam_d405_top,
