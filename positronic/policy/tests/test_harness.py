@@ -3505,6 +3505,37 @@ def test_a_frame_codec_around_a_run_that_records_the_frame_of_another_pose_state
     assert keys.EE_POSE in inner.observations[0]
 
 
+def test_two_sources_of_a_selector_that_state_one_frame_see_the_pose():
+    base, manager = RecordingFramesPolicy(RIG_FRAMES), FramedPolicy(RIG_FRAMES)
+    assert run_robot_rollout(Dagger(base, manager)).result()[eval_keys.TERMINATED] is True
+    assert keys.EE_POSE in base.observations[0]
+    assert keys.EE_POSE in manager.observations[0]
+
+
+@pytest.mark.parametrize('around', ['source', 'selector'])
+def test_a_frame_codec_around_a_run_that_records_the_same_frame_in_a_selector_is_refused(around):
+    base, manager = RecordingFramesPolicy(RIG_FRAMES), FramedPolicy(RIG_FRAMES)
+    codec = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,))
+    if around == 'source':
+        policy = Dagger(Sequential(codec, base), manager)
+    else:
+        policy = Sequential(codec, Dagger(base, manager))
+    with pytest.raises(ValueError, match='Only one component'):
+        run_robot_rollout(policy).result()
+    assert base.observations == []
+    assert manager.observations == []
+
+
+def test_two_sources_of_a_selector_that_state_different_frames_of_one_pose_are_refused():
+    offset = Transform3D(translation=np.array([0.0, 0.0, 0.1]))
+    base = RecordingFramesPolicy({**RIG_FRAMES, keys.EE_POSE: EEFrame(site=GRIPPER_SITE, offset=offset)})
+    manager = FramedPolicy(RIG_FRAMES)
+    with pytest.raises(ValueError, match=re.escape(f"{roboarm_keys.EE_FRAMES}['{keys.EE_POSE}']")):
+        run_robot_rollout(Dagger(base, manager)).result()
+    assert base.observations == []
+    assert manager.observations == []
+
+
 def test_a_policy_that_states_another_site_is_refused():
     policy = FramedPolicy({keys.EE_POSE: EEFrame(site=EE_LINK)})
     with pytest.raises(ValueError, match=EE_LINK):
