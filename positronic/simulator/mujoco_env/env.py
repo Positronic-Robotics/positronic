@@ -5,9 +5,11 @@ This module must work in an isolated interpreter without positronic installed. `
     python env.py --robot my_robot.robot.yaml --port 8765
 
 Every pose on the wire is in the rig's world frame, which is the world frame of the scene. Each camera sends its
-image. ``protocol.GT_STATE`` holds the pose of each cube, whether a moving body of a gripper touches it, and the
-progress of each condition of the task, which has one subtask. The moving bodies of a gripper are the bodies below the
-body of an arm's site that a joint moves, with the joint on the body or on a body between it and the body of the site.
+image, and the depth and the pose that the reset token names. The ``robot_meta`` of a reset holds the intrinsics of
+each camera and the pose of each camera on the robot's root, which does not move. ``protocol.GT_STATE`` holds the pose
+of each cube, whether a moving body of a gripper touches it, and the progress of each condition of the task, which has
+one subtask. The moving bodies of a gripper are the bodies below the body of an arm's site that a joint moves, with the
+joint on the body or on a body between it and the body of the site.
 """
 
 import argparse
@@ -49,6 +51,8 @@ OBS_SIM_STATE = 'sim_state'  # MuJoCo's mjSTATE_INTEGRATION vector
 GT_STATE_SUBTASK = 0  # the index of the one subtask of each task, in the progress keys of ``gt_state``
 
 CONTROL_DT = 0.02  # s, the time that one step advances, rounded to whole physics steps
+# The bodies that do not move in a scene. The root body has no joint, so a camera on it has a constant pose.
+FIXED_LINKS = frozenset({build.ROOT})
 
 
 def _hold_ctrl(model: mujoco.MjModel, actuators: np.ndarray, length: np.ndarray) -> np.ndarray:
@@ -99,8 +103,14 @@ class _Arm:
 
 @dataclass(frozen=True)
 class _Camera:
+    id: int  # the id of the camera in the model
     name: str  # the name of the camera in the model
     renderer: mujoco.Renderer
+
+    def pose(self, data: mujoco.MjData) -> np.ndarray:
+        quat = np.empty(4)
+        mujoco.mju_mat2Quat(quat, data.cam_xmat[self.id])
+        return wire_values.camera_pose(quat, data.cam_xpos[self.id])
 
 
 class _Scene:
@@ -160,11 +170,13 @@ class _Scene:
         self.home_qpos = [(self.model.joint(name).qposadr[0], values) for name, values in robot.home_qpos.items()]
         self.home_actuators = np.array([self.model.actuator(name).id for name in robot.home_ctrl], dtype=int)
         self.home_ctrl = np.array(list(robot.home_ctrl.values()))
+        # MuJoCo renders the far plane where a camera sees no surface. The margin covers the float32 depth buffer.
+        self.far_m = self.model.vis.map.zfar * self.model.stat.extent * (1 - 1e-4)
         self.cameras = {}
         for key, camera in spec.cameras.items():
             name, (width, height) = build.CAMERA_PREFIX + key, camera.size
             renderer = mujoco.Renderer(self.model, height, width)
-            self.cameras[camera.wire] = _Camera(name, renderer)
+            self.cameras[camera.wire] = _Camera(self.model.camera(name).id, name, renderer)
 
     def reset(self, seed: int | None) -> None:
         model, data = self.model, self.data
@@ -208,7 +220,9 @@ class MujocoSpecEnv(EnvProtocol):
         self._spec = spec
         self._scenes = {task: _Scene(spec, name, directory, scene.TASKS[task], (x, y, z)) for task in scene.TASKS}
         self._reset_scene: _Scene | None = None  # the scene of the last reset
-        self._robot_meta = wire_values.robot_meta(spec)
+        self._extras: frozenset[str] = frozenset()  # the ``protocol.TOKEN_EXTRAS`` of the last reset token
+        self._robot_meta = wire_values.robot_meta(spec, None)
+        self._fixed_cameras = wire_values.fixed_cameras(spec, mujoco_spec.ENGINE, None, FIXED_LINKS)
 
     def tasks(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
         selection = spec.get(SELECT_TASKS)
@@ -221,17 +235,21 @@ class MujocoSpecEnv(EnvProtocol):
     def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
         if protocol.TOKEN_TASK not in token:
             raise ValueError(
-                f'a reset token has the field {protocol.TOKEN_TASK!r} and, if you set it, {TOKEN_SEED!r}; this token '
-                f'has no {protocol.TOKEN_TASK!r}: {sorted(token)}'
+                f'a reset token has the field {protocol.TOKEN_TASK!r} and, if you set them, {TOKEN_SEED!r} and '
+                f'{protocol.TOKEN_EXTRAS!r}; this token has no {protocol.TOKEN_TASK!r}: {sorted(token)}'
             )
         (record,) = self.tasks({SELECT_TASKS: token[protocol.TOKEN_TASK]})
         name = record[TASK_NAME]
-        self._reset_scene = self._scenes[name]
+        extras = frozenset(token.get(protocol.TOKEN_EXTRAS, ()))
+        wire_values.check_extras(self._spec, mujoco_spec.ENGINE, None, FIXED_LINKS, extras)
+        self._reset_scene, self._extras = self._scenes[name], extras
         self._reset_scene.reset(token.get(TOKEN_SEED))
+        cameras, data = self._reset_scene.cameras, self._reset_scene.data
+        fixed_poses = {wire + protocol.POSE_SUFFIX: cameras[wire].pose(data).tolist() for wire in self._fixed_cameras}
         return {
             protocol.SLOTS: [{protocol.FRAME_OBS: self._observe()}],
             protocol.FRAME_META: {META_TASK: name},
-            protocol.FRAME_ROBOT_META: self._robot_meta,
+            protocol.FRAME_ROBOT_META: {**self._robot_meta, **fixed_poses},
             protocol.FRAME_CONTROL_DT: self._control_dt(),
         }
 
@@ -339,6 +357,13 @@ class MujocoSpecEnv(EnvProtocol):
             renderer = camera.renderer
             renderer.update_scene(data, camera=camera.name)
             obs[wire] = renderer.render()
+            if wire + protocol.DEPTH_SUFFIX in self._extras:
+                renderer.enable_depth_rendering()
+                depth_m = renderer.render()
+                renderer.disable_depth_rendering()
+                obs[wire + protocol.DEPTH_SUFFIX] = wire_values.depth_mm(depth_m, self._scene.far_m)
+            if wire + protocol.POSE_SUFFIX in self._extras:
+                obs[wire + protocol.POSE_SUFFIX] = camera.pose(data)
         return obs
 
     def _gt_state(self) -> dict[str, Any]:
