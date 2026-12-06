@@ -165,6 +165,11 @@ _PARK_JOINTS = np.array([0.0, -0.31, 0.0, -1.65, 0.0, 1.522, 0.0])
 SAFE_INPUT_STATE = 'safeInputState'
 # The field Desk answers the recoverable safety errors in, each by name.
 RECOVERABLE_ERRORS = 'recoverableErrors'
+# The field Desk answers the safety controller's state in, and the state that only a control box reboot clears.
+SAFETY_CONTROLLER_STATUS = 'safetyControllerStatus'
+SAFETY_ERROR = 'SafetyError'
+# The field Desk answers the reasons for that state in, each by name, with one flag or one flag for each joint.
+SAFETY_CONTROLLER_STATUS_REASON = 'safetyControllerStatusReason'
 # The safe input the emergency stop is wired to.
 EMERGENCY_STOP_INPUT = 'x31'
 # The error the arm's state carries, and a ready call answers, while the emergency stop is pressed.
@@ -209,6 +214,8 @@ class _Reading(NamedTuple):
     triggered: frozenset[str]
     levels: Mapping[str, _SafeInputLevel | None] = {}
     recoverable_errors: frozenset[str] = frozenset()
+    # The reasons Desk names while the safety controller is in SafetyError; None in every other state.
+    safety_error: tuple[str, ...] | None = None
 
 
 class _SafeInputs:
@@ -275,6 +282,12 @@ class _SafeInputs:
         reading = self._reading
         return sorted(reading.recoverable_errors) if reading.sampled else []
 
+    @property
+    def safety_error(self) -> tuple[str, ...] | None:
+        """The reasons of the SafetyError the last reading found; None where it found none, or no reading is in hand."""
+        reading = self._reading
+        return reading.safety_error if reading.sampled else None
+
     @staticmethod
     def _level(reading: object) -> _SafeInputLevel | None:
         """The level Desk sent, or None where Desk sent a value that names no level."""
@@ -337,7 +350,11 @@ class _SafeInputs:
             else:
                 logger.info('The control box permits motion: every safe input is clear')
         recoverable = frozenset(name for name, active in status[RECOVERABLE_ERRORS].items() if active)
-        self._reading = _Reading(True, triggered, levels, recoverable)
+        safety_error = None
+        if status[SAFETY_CONTROLLER_STATUS] == SAFETY_ERROR:
+            reasons: Mapping[str, bool | list[bool]] = status[SAFETY_CONTROLLER_STATUS_REASON]
+            safety_error = tuple(name for name, flags in reasons.items() if np.any(flags))
+        self._reading = _Reading(True, triggered, levels, recoverable, safety_error)
 
     def __enter__(self) -> '_SafeInputs':
         """Take the first reading, then keep it fresh on a thread until the block ends."""
@@ -1294,6 +1311,19 @@ class Robot(pimm.ControlSystem):
         return arm.safe_inputs.confirmed_clear
 
     @staticmethod
+    def _safety_error_behind_the_safe_inputs(arm: _Arm) -> tuple[str, ...] | None:
+        """The reasons of a SafetyError where the safe inputs read triggered and the emergency stop reads released;
+        None otherwise.
+
+        In SafetyError, Desk reports every safe input Active, so the enabling device reads as pressed. Only a reboot
+        clears the state, and a reboot opens no brake.
+        """
+        inputs = arm.safe_inputs
+        if inputs.confirmed_clear or inputs.level(EMERGENCY_STOP_INPUT) is not _SafeInputLevel.ACTIVE:
+            return None
+        return inputs.safety_error
+
+    @staticmethod
     def _held_by_the_safe_inputs(arm: _Arm) -> RecoveryOutcome:
         """NOT_CLEARED. An arm with no connection streams the safe inputs as the reason, not an earlier failure."""
         if not arm.connected:
@@ -1328,9 +1358,16 @@ class Robot(pimm.ControlSystem):
             return False
 
     def _clear_with_desk_prepare(self, session: _DeskSession, arm: _Arm, brakes: _Brakes) -> RecoveryOutcome:
-        """Run ``_prepare_and_connect`` where the driver runs the Desk session and every safe input reads clear."""
+        """Run ``_prepare_and_connect`` where the driver runs the Desk session and every safe input reads clear. Raise
+        ``SafetyControllerError`` where ``_safety_error_behind_the_safe_inputs`` finds one."""
         if not session.managed:
             return RecoveryOutcome.NOT_CLEARED
+        if (reasons := self._safety_error_behind_the_safe_inputs(arm)) is not None:
+            logger.warning(
+                f'The safety controller is in SafetyError and the emergency stop reads released; '
+                f'safe inputs {arm.safe_inputs.triggered} do not hold back the reboot'
+            )
+            raise SafetyControllerError(list(reasons))
         if not self._safe_to_prepare(arm):
             return self._held_by_the_safe_inputs(arm)
         logger.warning('The recovery did not clear the fault; preparing the arm through Desk as a run starts')
