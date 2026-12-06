@@ -10,16 +10,31 @@ import pytest
 from positronic.simulator.amazon_abc import launcher
 from positronic.simulator.env_server import launcher as env_launcher
 
+# The shape of ABC's own declaration, at versions that no release of ABC declares.
+_ABC_PYPROJECT = """
+[project]
+name = "abc-minimal"
+dependencies = [
+    "numpy",
+    "torch==2.11.0+cu128 ; sys_platform == 'linux'",
+    "mujoco~=9.1.0",
+    "mujoco-warp==9.1.0.3",
+    "gymnasium>=9.2",
+    "tyro",
+]
+"""
+
 
 @pytest.fixture
-def spawned(monkeypatch):
+def spawned(monkeypatch, tmp_path):
     """The subprocess environment and the asset commands ``_spawn`` runs, for a platform and a task selection."""
+    (tmp_path / 'pyproject.toml').write_text(_ABC_PYPROJECT)
 
     def build(platform: str, tasks=('put_plastic_bottles_in_bin',)):
         runs: list[list[str]] = []
         captured: dict[str, str] = {}
         monkeypatch.setattr(sys, 'platform', platform)
-        monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: Path('/abc/src'))
+        monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: tmp_path)
         stub = SimpleNamespace(
             run=lambda command, **kwargs: runs.append([str(c) for c in command]),
             Popen=lambda command, env: captured.update(env),
@@ -72,6 +87,19 @@ def test_named_tasks_leave_the_robocasa_choice_to_their_own_asset_map(spawned):
     assert '--sim-robocasa' not in runs[-1]
 
 
+def _install(runs: list[list[str]]) -> list[str]:
+    (install,) = [run for run in runs if run[:3] == ['uv', 'pip', 'install']]
+    return install
+
+
+def test_the_abc_environment_installs_the_requirements_that_abc_declares_and_not_its_gpu_packages(spawned):
+    _, runs = spawned('linux')
+    install = _install(runs)
+
+    assert {'mujoco~=9.1.0', 'gymnasium>=9.2', 'numpy', 'tyro'} <= set(install)
+    assert not [arg for arg in install if arg.startswith(('torch', 'mujoco-warp'))]
+
+
 def _pins(constraints: Path) -> dict[str, str]:
     lines = [line.strip() for line in constraints.read_text().splitlines()]
     return dict(line.split('==') for line in lines if line and not line.startswith('#'))
@@ -79,11 +107,11 @@ def _pins(constraints: Path) -> dict[str, str]:
 
 def test_every_package_of_the_abc_environment_installs_at_one_pinned_version(spawned):
     _, runs = spawned('linux')
-    (install,) = [run for run in runs if run[:3] == ['uv', 'pip', 'install']]
+    install = _install(runs)
 
     assert '-c' in install, 'the ABC environment installs with no constraints'
     pins = _pins(Path(install[install.index('-c') + 1]))
-    # ABC ships no lockfile, and its contact-rich tasks score differently on another MuJoCo.
+    # ABC ships no lockfile, and the same actions give other contact rollouts on another MuJoCo.
     named = [arg for arg in install[3:] if arg != '-c' and not arg.endswith('.txt')]
     for requirement in named:
         name = re.split('[<>=~!]', requirement)[0]

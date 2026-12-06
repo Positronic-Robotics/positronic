@@ -253,6 +253,8 @@ class MenagerieYamPair:
 
     def __init__(self, mounts: tuple[geom.Transform3D, geom.Transform3D]):
         spec = mujoco.MjSpec()
+        # An attach warns on each global option that differs between the two models.
+        spec.option.integrator = mujoco.MjSpec.from_file(str(MODEL_PATH)).option.integrator
         self.prefixes = ('first/', 'second/')
         for prefix, mount in zip(self.prefixes, mounts, strict=True):
             world = mount * MENAGERIE_BASE_IN_BASE

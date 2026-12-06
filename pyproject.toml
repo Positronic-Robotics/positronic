@@ -31,7 +31,7 @@ dependencies = [
     "httpx",
     "msgpack",
     "msgpack-numpy==0.4.8",
-    "mujoco",
+    "mujoco==4.0.1",
     "numpy",
     "opencv-python-headless",
     "opentelemetry-api>=1.42",  # no-op span surface; the SDK ships in the `telemetry` extra
@@ -236,6 +236,11 @@ positronic-franka = false
 shared-kinematics = false
 # One week before the release of the pinned `dreamlabs-client`; no release of it is older than `exclude-newer`.
 dreamlabs-client = "2026-10-27T00:00:00Z"
+# MuJoCo 4.0.1 came out after `exclude-newer`. `mujoco` pins the other three packages exactly.
+mujoco = "2026-11-12T00:00:00Z"
+mujoco-core = "2026-11-12T00:00:00Z"
+mujoco-studio = "2026-11-12T00:00:00Z"
+mujoco-studio-wasm = "2026-11-12T00:00:00Z"
 
 [tool.uv.sources]
 positronic-platform-client = { workspace = true }
@@ -278,6 +283,7 @@ addopts = [
     "--ignore=positronic/simulator/libero/tests/test_e2e.py",
     # Each path below imports a package of an extra. The job of that extra in `unit-test.yaml` runs it by this same
     # path, which `--ignore` allows. That job fails if the package is missing.
+    "--ignore=positronic/simulator/mujoco/tests/test_scene_builder.py",
     "--ignore=positronic/vendors/dream/tests/test_server.py",
     "--ignore=positronic/vendors/lerobot/tests",
     "--ignore=positronic/vendors/lerobot_0_3_3/tests",
