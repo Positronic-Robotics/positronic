@@ -306,23 +306,23 @@ def _check_a_clone_that_ends_first(env: DroidEnv) -> None:
     banana.write_root_velocity_to_sim(torch.zeros(1, 6, device=rl_env.device), env_ids=clone_1)
 
     # The last condition of BananaInBowlTask's one chain. RoboLab replaces the chain machine in the step that holds it.
-    placed = f'.{keys.GT_STATE_PROGRESS}.0.banana.1.object_in_container'
+    placed = f'.{protocol.GT_STATE_PROGRESS}.0.banana.1.object_in_container'
     best_score = 0.0
     placed_seen = False
     frames = []
     for _ in range(validate.HOLD_STEPS):
         frames = env.step(holds)[protocol.SLOTS]
         best_score = max(best_score, float(frames[1][protocol.FRAME_OBS][keys.SUBTASK][3]))
-        placed_seen |= frames[1][protocol.FRAME_OBS][keys.GT_STATE].get(placed) is True
+        placed_seen |= frames[1][protocol.FRAME_OBS][protocol.GT_STATE].get(placed) is True
         assert frames[0][protocol.FRAME_DONE] and not frames[0][protocol.FRAME_SUCCESS], 'clone 0 left its time-out'
         running = [slot for slot in range(2, env.num_slots) if frames[slot][protocol.FRAME_DONE]]
         assert not running, f'clones {running} ended, but only clones 0 and 1 had a reason to'
     assert best_score > 0, 'clone 1 made no subtask progress, so the step this checks never ran'
-    banana_pose = f'.{keys.GT_STATE_OBJECTS}.banana.{keys.GT_STATE_POSE}'
-    bowl_pose = f'.{keys.GT_STATE_OBJECTS}.bowl.{keys.GT_STATE_POSE}'
+    banana_pose = protocol.object_key('banana', protocol.GT_STATE_POSE)
+    bowl_pose = protocol.object_key('bowl', protocol.GT_STATE_POSE)
     gaps = [
         float(np.linalg.norm(state[banana_pose][:2] - state[bowl_pose][:2]))
-        for state in (frame[protocol.FRAME_OBS][keys.GT_STATE] for frame in frames)
+        for state in (frame[protocol.FRAME_OBS][protocol.GT_STATE] for frame in frames)
     ]
     assert gaps[1] < 0.5 * min(gaps[:1] + gaps[2:]), f'only clone 1 has its banana in its bowl; xy gaps {gaps}'
     for slot, frame in enumerate(frames):

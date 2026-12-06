@@ -389,6 +389,10 @@ root = "positronic/simulator/molmo_spaces"
 extraPaths = [".", "positronic/simulator/env_server"]
 
 [[tool.basedpyright.executionEnvironments]]
+root = "positronic/simulator/env_server"
+extraPaths = [".", "positronic/simulator/robot_spec"]
+
+[[tool.basedpyright.executionEnvironments]]
 root = "positronic/simulator/robot_spec"
 extraPaths = [".", "positronic/simulator/env_server"]
 

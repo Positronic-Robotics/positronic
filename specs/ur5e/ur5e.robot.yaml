@@ -1,0 +1,13 @@
+# The UR5e on the MuJoCo env server: Menagerie's UR5e with the Robotiq 2F-85 at its flange.
+descriptor: remote.mujoco.ur5e
+models:
+  mujoco:
+    arm: menagerie/universal_robots_ur5e/ur5e.xml
+    gripper: {model: menagerie/robotiq_2f85/2f85.xml, attach_to: attachment_site}
+    commands: {target_grip: {actuator: fingers_actuator, closed: 255}}
+arms:
+  # pinch is GRIPPER_SITE. The 2F-85 has no turn at the flange, and its pads close along y of pinch.
+  main: {mount: [0.0, 0.0, 0.0], site: pinch}
+commands:
+  robot_command: {kind: pose}
+  target_grip: {kind: grip}
