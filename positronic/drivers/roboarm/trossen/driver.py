@@ -32,8 +32,8 @@ from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.utils import CommandReceipt, DriverRun, Moves, MoveStatus, grip_setpoint
 
-from .. import RobotStatus, State, command
-from ..guard import Guard
+from .. import GuardReport, RobotStatus, State, command
+from ..guard import Guard, GuardSlots
 from ..models import TROSSEN_JOINT_NAMES, bundled_trossen_model
 from .guard import TrossenGuard
 from .kinematics import TrossenKinematics
@@ -99,7 +99,8 @@ class TrossenState(State, pimm.shared_memory.NumpySMAdapter):
     DQ_OFFSET = Q_OFFSET + _ARM_JOINTS
     EE_POSE_OFFSET = DQ_OFFSET + _ARM_JOINTS
     STATUS_OFFSET = EE_POSE_OFFSET + 7
-    TOTAL = STATUS_OFFSET + 1
+    GUARD = GuardSlots(STATUS_OFFSET + 1, _ARM_JOINTS)
+    TOTAL = GUARD.end
 
     def __init__(self):
         super().__init__(shape=(TrossenState.TOTAL,), dtype=np.dtype(np.float32))
@@ -124,12 +125,19 @@ class TrossenState(State, pimm.shared_memory.NumpySMAdapter):
     def status(self) -> RobotStatus:
         return RobotStatus(int(self.array[TrossenState.STATUS_OFFSET]))
 
-    def encode(self, q: np.ndarray, dq: np.ndarray, ee_pose: geom.Transform3D, status: RobotStatus) -> None:
+    @property
+    def guard(self) -> GuardReport | None:
+        return TrossenState.GUARD.read(self.array)
+
+    def encode(
+        self, q: np.ndarray, dq: np.ndarray, ee_pose: geom.Transform3D, status: RobotStatus, guard: GuardReport | None
+    ) -> None:
         self.array[TrossenState.Q_OFFSET : TrossenState.Q_OFFSET + _ARM_JOINTS] = q
         self.array[TrossenState.DQ_OFFSET : TrossenState.DQ_OFFSET + _ARM_JOINTS] = dq
         self.array[TrossenState.EE_POSE_OFFSET : TrossenState.EE_POSE_OFFSET + 3] = ee_pose.translation
         self.array[TrossenState.EE_POSE_OFFSET + 3 : TrossenState.EE_POSE_OFFSET + 7] = ee_pose.rotation.as_quat
         self.array[TrossenState.STATUS_OFFSET] = status.value
+        TrossenState.GUARD.write(self.array, guard)
 
 
 def _configure(driver: Any, ip: str, timeout_s: float) -> None:
@@ -513,9 +521,13 @@ class _Arm(DriverRun[command.CommandType]):
             )
         return clipped
 
-    def _guarded(self, target: np.ndarray) -> np.ndarray:
+    def _clipped(self, target: np.ndarray) -> np.ndarray:
         """``target``, cut where the guard stops the straight move to it from the setpoint."""
         return target if self._guard is None else self._guard.clip(self._target, target)
+
+    def _guarded(self, target: np.ndarray) -> np.ndarray:
+        """``_clipped`` for the target of a move that the arm takes, which the report of the guard counts."""
+        return target if self._guard is None else self._guard.commit(self._target, target)
 
     def _within_limits(self, joints: np.ndarray) -> np.ndarray:
         return np.clip(np.asarray(joints, dtype=np.float64), self._q_lower, self._q_upper)
@@ -523,7 +535,7 @@ class _Arm(DriverRun[command.CommandType]):
     def _cut(self, joints: np.ndarray) -> bool:
         """Whether the guard cuts the straight move to ``joints`` from the setpoint."""
         wanted = self._within_limits(joints)
-        return not np.array_equal(self._guarded(wanted), wanted)
+        return not np.array_equal(self._clipped(wanted), wanted)
 
     def track(self, cmd: command.CommandType, receipt: CommandReceipt | None) -> None:
         """Hold the arm at the setpoint ``cmd`` asks for, with nobody waiting on the arrival.
@@ -625,7 +637,7 @@ class _Arm(DriverRun[command.CommandType]):
         ``joints``, and the cut is logged.
         """
         wanted = self._within_limits(joints)
-        target = self._guarded(wanted)
+        target = self._clipped(wanted) if past_guard else self._guarded(wanted)
         if past_guard and not np.array_equal(target, wanted):
             logger.error(f'The guard stops the arm at {self.ip} at {np.round(target, 3)}, short of {what}; it goes on')
             target = wanted
@@ -805,7 +817,10 @@ class _Arm(DriverRun[command.CommandType]):
         else:
             status = RobotStatus.AVAILABLE
         velocities = np.asarray(self._output.joint.arm.velocities, dtype=np.float64)
-        self.state.encode(self.q, velocities, self.ee_pose, status)
+        if self._guard is not None:
+            self._guard.record_depth(self.q)
+        report = None if self._guard is None else self._guard.report
+        self.state.encode(self.q, velocities, self.ee_pose, status, report)
         self.out.emit(self.state)
         self.grip_out.emit(self._grip_of(self._output))
 
