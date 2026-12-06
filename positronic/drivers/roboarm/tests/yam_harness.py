@@ -165,12 +165,14 @@ class Case:
 @dataclass
 class Trace:
     """Each command that the chain got: when, the command (6 joints and the open width), and where the arm was. The
-    report of the guard in the last state that the driver published, and the last arm meta."""
+    clock time at which the case starts, the report of the guard in the last state that the driver published, and the
+    last arm meta."""
 
     case: Case
     times: np.ndarray
     sent: np.ndarray
     where: np.ndarray
+    start_s: float
     answers: list[MoveStatus | Exception] = field(default_factory=list)
     guard: GuardReport | None = None
     arm_meta: dict[str, Any] | None = None
@@ -249,6 +251,28 @@ def random_case(
             steps.append(Step(t, kind, _step(kind, rng, mount), grip))
             t += 1.0 / rate_hz
     return Case(seed, tuple(steps), random_faults(rng, duration_s), duration_s)
+
+
+# The return into reach: the right arm holds ``HOLD_XYZ``, gets targets at ``FAR_XYZ``, which it cannot reach, then
+# ``RETURN_XYZ``, about 0.8 rad of joint 1 from the held joints. Each point is in the base frame, with the grip down.
+HOLD_XYZ = (0.35, -0.15, 0.12)
+FAR_XYZ = (0.95, 0.0, 0.15)
+RETURN_XYZ = (0.35, 0.15, 0.12)
+
+
+def reach_return_case(
+    hold_s: float = 2.0, refused_s: float = 3.0, return_s: float = 2.0, rate_hz: float = 30.0
+) -> Case:
+    """Pose targets at ``rate_hz``: ``HOLD_XYZ`` for ``hold_s``, ``FAR_XYZ`` for ``refused_s``, then ``RETURN_XYZ``
+    for ``return_s``."""
+    down = geom.Rotation.from_euler([np.pi, 0.0, 0.0])
+    steps, t = [], 0.0
+    for xyz, end in ((HOLD_XYZ, hold_s), (FAR_XYZ, hold_s + refused_s), (RETURN_XYZ, hold_s + refused_s + return_s)):
+        pose = command.CartesianPosition(RIGHT_MOUNT * geom.Transform3D(np.array(xyz), down))
+        while t < end:
+            steps.append(Step(t, Kind.POSE, pose))
+            t += 1.0 / rate_hz
+    return Case(0, tuple(steps), Faults(), hold_s + refused_s + return_s)
 
 
 class _Run:
@@ -354,7 +378,28 @@ def run_case(case: Case, **robot_kwargs: Any) -> Trace:
     states = [state for _, state in run.states.emitted if isinstance(state, State)]
     guard = states[-1].guard if states else None
     arm_meta = run.arm_metas.emitted[-1][1] if run.arm_metas.emitted else None
-    return Trace(case, np.array(chain.times), np.array(chain.sent), np.array(chain.where), answers, guard, arm_meta)
+    times, sent, where = np.array(chain.times), np.array(chain.sent), np.array(chain.where)
+    return Trace(case, times, sent, where, start, answers, guard, arm_meta)
+
+
+@dataclass(frozen=True)
+class JointMotion:
+    """The commanded joints between ticks: the time from the case start, and the largest speed and acceleration over
+    the joints."""
+
+    times: np.ndarray
+    speed_rad_s: np.ndarray
+    accel_rad_s2: np.ndarray
+
+
+def commanded_motion(trace: Trace, from_s: float) -> JointMotion:
+    """The motion of the joints that the driver sent from ``from_s`` after the case start to the case end."""
+    t = trace.times - trace.start_s
+    inside = (t >= from_s) & (t <= trace.case.duration_s)
+    t, q = t[inside], trace.sent[inside, :6]
+    velocity = np.diff(q, axis=0) / np.diff(t)[:, None]
+    accel = np.diff(velocity, axis=0) / np.diff(t)[1:, None]
+    return JointMotion(t[2:], np.max(np.abs(velocity[1:]), axis=1), np.max(np.abs(accel), axis=1))
 
 
 def judge_trace(trace: Trace, model: MenagerieYam, sides: tuple[HalfSpace, ...] = RIGHT_ARM_SIDES) -> Verdict:
