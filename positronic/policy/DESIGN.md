@@ -292,7 +292,9 @@ explicit which data reaches each component and which transformations it applies.
   parallel, merging their outputs. They do not attach action timestamps.
 
 Sequential and codecs are offered, not imposed: a policy may always implement
-its run directly.
+its run directly. In such a run, the routines of `routines.py` run other
+policies as calls, wait for submitted functions and ask questions
+([Routines](docs/routines.md)).
 
 A processor reports metadata about its definition, and writes episode values with
 `runtime.set_metadata(name, value)`. Each write copies its input and replaces the named value.

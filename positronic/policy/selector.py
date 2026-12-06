@@ -1,5 +1,6 @@
 """A selector runs named sources on each observation, and a pick rule names the source that drives, or a mix."""
 
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
@@ -13,11 +14,11 @@ from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry, parse_ee_frames
 from positronic.policy import control, keys
-from positronic.policy.base import Commands, Obs, Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic.policy.base import Commands, Obs, Policy, PolicyEnd, PolicyRun, Runtime, Step, policy_end
 from positronic.policy.blend import mix
+from positronic.policy.codecs.geometry import refuse_unstated_pose_commands
 from positronic.policy.executor import ExecutionRuntime
-from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
-from positronic.policy.help import AnswerPress, Help, Requests
+from positronic.policy.help import AnswerPress, Help, Requests, Withdraw
 from positronic.policy.needs import Needs, UnmetNeeds, joined_needs, stated_needs, unmet
 from positronic.utils import merge_compatible
 from positronic.utils.lazy import OverlayMapping
@@ -73,14 +74,17 @@ class Mix:
 PickRule = Callable[[Mapping[str, Step]], str | Mix]
 
 
-class _SourceRuntime(ExecutionRuntime):
-    """Keep one source's metadata under its name and expose its declared pose frames and needs."""
+class ChildRuntime(ExecutionRuntime):
+    """The runtime of a policy that another policy runs, such as a source or a call of ``run_policy``: its own
+    workers, its metadata under its name, the pose frames and the needs that it states in ``meta()`` and as it starts,
+    and the number of calls of each name that ``run_policy`` made on it."""
 
     def __init__(self, runtime: Runtime, name: str, meta: dict[str, Any]):
         super().__init__(runtime)
         self._name = name
         self.frames = ee_frames(meta)
         self.needs = stated_needs(meta)
+        self.calls: Counter[str] = Counter()
 
     def set_metadata(self, name: str, value: Any) -> None:
         if name == EE_FRAMES:
@@ -89,6 +93,10 @@ class _SourceRuntime(ExecutionRuntime):
         elif name == keys.NEEDS:
             self.needs = joined_needs(self.needs, Needs.model_validate(value))
         super().set_metadata(f'{self._name}.{name}', value)
+
+
+class _SourceRuntime(ChildRuntime):
+    """The runtime of one source, which also steps its run."""
 
     def advance(self, run: PolicyRun, withheld: frozenset[str], obs: Obs) -> Step | PolicyEnd:
         try:
@@ -108,6 +116,7 @@ class _Turn:
 
     steps: Mapping[str, Step]
     asked: Mapping[str, Help | None]
+    withdrawn: Mapping[str, Withdraw | None]
     pressed: Mapping[str, AnswerPress | None]
     choice: str | Mix
     uses: tuple[str, ...]
@@ -135,8 +144,10 @@ class Selector(Policy):
     Each step records the source that drives, or ``MIX`` with the mix, the outputs of each source under its name, and
     the commands of each other source as its shadow (see ``control``). A source gets the names of the other helpers as
     its helpers. The loop calls a source that states ``pause_while_not_driving`` only on a step where it has a share of
-    the rig's commands (see ``docs/needs.md``). A driver asks a helper for help with a ``Help`` in its commands. While
-    the request waits and only drivers drive, the rig gets no commands, and the loop does not call a driver that pauses.
+    the rig's commands (see ``docs/needs.md``). Each source observes whether there is a helper as
+    ``CONTROL_HAS_HELPER``. A driver asks a helper for help with a ``Help`` in its commands, and withdraws the request
+    with a ``Withdraw``. While the request waits and only drivers drive, the rig gets no commands, and the loop does not
+    call a driver that pauses.
     """
 
     TYPE = 'selector'
@@ -158,6 +169,7 @@ class Selector(Policy):
         if control.NO_SOURCE in self._sources:
             raise ValueError(f'A source has the name {control.NO_SOURCE!r}, which the record gives to a held step')
         self._pick = pick
+        self._helpers = frozenset(name for name, source in self._sources.items() if source.role is Role.HELPER)
 
     def meta(self) -> dict[str, Any]:
         return {keys.TYPE: self.TYPE, **{name: source.policy.meta() for name, source in self._sources.items()}}
@@ -182,11 +194,10 @@ class Selector(Policy):
             )
 
     def _check_needs(self, observations: frozenset[str], started: _Started) -> None:
-        helpers = {name for name, source in self._sources.items() if source.role is Role.HELPER}
         missing = [
             f'  {name}: {item}'
             for name, stated in started.needs.items()
-            for item in unmet(stated, observations - started.withheld[name], helpers - {name})
+            for item in unmet(stated, observations - started.withheld[name], self._helpers - {name})
         ]
         if missing:
             raise UnmetNeeds(
@@ -194,7 +205,7 @@ class Selector(Policy):
                     'This run does not give what the sources of the selector need.',
                     *missing,
                     f'The run gives the observations: {", ".join(sorted(observations)) or "none"}',
-                    f'The selector gives the helpers: {", ".join(sorted(helpers)) or "none"}',
+                    f'The selector gives the helpers: {", ".join(sorted(self._helpers)) or "none"}',
                 ])
             )
 
@@ -230,9 +241,9 @@ class Selector(Policy):
             return first, (first,)
         return choice, uses
 
-    @staticmethod
-    def _observed(requests: Requests) -> dict[str, str]:
-        observed = {}
+    def _observed(self, requests: Requests) -> dict[str, Any]:
+        """The control keys that each source observes: whether there is a helper, and the state of the help request."""
+        observed: dict[str, Any] = {control.CONTROL_HAS_HELPER: bool(self._helpers)}
         if requests.waiting is not None:
             observed[control.CONTROL_WAITING_HELP] = requests.waiting.model_dump_json()
         if requests.result is not None:
@@ -251,6 +262,9 @@ class Selector(Policy):
         results = [requests.take_answer(name, turn.pressed[name]) for name in helpers]
         results.append(requests.hand_back() if driving and helped else None)
         called = [name for name in driving if name in turn.asked]
+        # A withdraw counts only on a step that drivers drive alone, so it does not end a takeover that runs.
+        withdraws = [turn.withdrawn[name] for name in called]
+        results.extend(requests.withdraw(withdraw.n) for withdraw in withdraws if withdraw is not None)
         starts = [requests.take_request(name, turn.asked[name]) for name in called]
         started = next((start for start in starts if start is not None), None)
         # One request waits at a time, so not more than one result ends it.
@@ -262,12 +276,16 @@ class Selector(Policy):
 
     @staticmethod
     def _take_help_fields(
-        steps: dict[str, Step], asked: dict[str, Help | None], pressed: dict[str, AnswerPress | None]
+        steps: dict[str, Step],
+        asked: dict[str, Help | None],
+        withdrawn: dict[str, Withdraw | None],
+        pressed: dict[str, AnswerPress | None],
     ) -> None:
         """Move the help fields out of the commands of each step that ``asked`` does not hold yet, into ``asked`` (the
-        request) and ``pressed`` (the answer press)."""
+        request), ``withdrawn`` (the withdraw) and ``pressed`` (the answer press)."""
         for name in [name for name in steps if name not in asked]:
             asked[name], commands = Help.from_commands(steps[name].commands)
+            withdrawn[name], commands = Withdraw.from_commands(commands)
             pressed[name], commands = AnswerPress.from_commands(commands)
             steps[name] = evolve(steps[name], commands=commands)
 
@@ -285,21 +303,22 @@ class Selector(Policy):
         of a helper that ends."""
         steps: dict[str, Step] = {}
         asked: dict[str, Help | None] = {}
+        withdrawn: dict[str, Withdraw | None] = {}
         pressed: dict[str, AnswerPress | None] = {}
         calls = [name for name in order if name not in ended and name not in paused]
         if helper_end := self._call(runs, calls, obs, steps, ended):
             return helper_end
-        self._take_help_fields(steps, asked, pressed)
+        self._take_help_fields(steps, asked, withdrawn, pressed)
         picked = self._pick(steps) if len(ended) < len(order) else next(iter(ended))
         choice, uses = self._after_ends(picked, ended)
         if holding and all(self._sources[name].role is Role.DRIVER for name in uses):
-            return _Turn(steps, asked, pressed, choice, uses)
+            return _Turn(steps, asked, withdrawn, pressed, choice, uses)
         if waking := [name for name in order if name in uses and name in paused and name not in ended]:
             if helper_end := self._call(runs, waking, obs, steps, ended):
                 return helper_end
-            self._take_help_fields(steps, asked, pressed)
+            self._take_help_fields(steps, asked, withdrawn, pressed)
             choice, uses = self._after_ends(choice, ended)
-        return _Turn(steps, asked, pressed, choice, uses)
+        return _Turn(steps, asked, withdrawn, pressed, choice, uses)
 
     @staticmethod
     def _recorded(turn: _Turn, source: str, held: bool) -> dict[str, Any]:
