@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from positronic_wire import wire
 
-from . import keys, protocol, serialization, server_wire, spec
+from . import gpu, keys, protocol, serialization, server_wire, spec
 
 logger = logging.getLogger(__name__)
 T = TypeVar('T')
@@ -123,6 +123,7 @@ class ModelServer:
         self._auth_token = auth_token
         self._idle_seconds = None if idle_timeout_min is None else idle_timeout_min * 60
         self._model: Model | None = None
+        self._gpus: list[str] | None = None
         self._worker: ThreadPoolExecutor | None = None
         self._stop: Future[None] = Future()
         self._sessions: set[asyncio.Task] = set()
@@ -279,6 +280,7 @@ class ModelServer:
                 keys.SESSION_PARAMS: requested,
                 keys.EFFECTIVE_PARAMS: params,
                 keys.MODEL_SERVER_VERSION: version('positronic-model-server'),
+                keys.GPUS: self._gpus,
             }
             await conn.send(
                 serialization.serialise({
@@ -324,6 +326,7 @@ class ModelServer:
     def _load(self) -> None:
         self._model = self._load_model()
         spec.resolve_params(self._model.parameters, {})
+        self._gpus = gpu.visible_gpus()
 
     async def _run(self, wires: Sequence[server_wire.Wire], on_ready: Callable[[], None] | None) -> None:
         started: list[server_wire.Wire] = []

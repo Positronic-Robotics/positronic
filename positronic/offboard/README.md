@@ -189,7 +189,8 @@ Upon connection, the server sends a ready packet with metadata:
       ]
     },
     "compress_images": true,
-    "positronic_version": "0.2.1"
+    "positronic_version": "0.2.1",
+    "gpus": ["NVIDIA H100 80GB HBM3"]
   }
 }
 ```
@@ -221,6 +222,8 @@ This metadata tells the client:
   The client sets the quality with `RemotePolicy(jpeg_quality=...)`, 90 by default, and
   each run records it in the episode metadata.
 - `positronic_version` — the server's positronic version, for diagnosing declaration mismatches
+- `gpus` — the name of each GPU that the server process can use (`nvidia-smi`, limited by
+  `CUDA_VISIBLE_DEVICES`), one entry for each device that CUDA exposes. A MIG slice gives the name of the card that holds it, so two slices of one card give that name twice. It is `null` when `nvidia-smi` gives no list. The episode records it as `inference.policy.server.gpus`.
 
 #### Compatibility and deprecation
 
