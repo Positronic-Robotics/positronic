@@ -2447,6 +2447,101 @@ def test_rollout_records_commands_and_the_state_they_produce(tmp_path, record_pr
     assert episode.static[f'{schedule}.{eval_keys.DROPPED}'] == 0
 
 
+@pytest.mark.parametrize('factor', [None, 1.0])
+def test_a_sim_episode_runs_no_faster_than_its_cap_on_the_clock_rate_and_records_the_cap(tmp_path, factor):
+    class Hold(Policy):
+        def run(self, runtime):
+            yield
+            while True:
+                yield Step({}, runtime.time_ns + 50_000_000)
+
+    with pimm.World(virtual_time=True) as world:
+        motion = Motion()
+        embodiment = Embodiment(
+            descriptor='pace-test',
+            observations={POSITION: Observation(motion.position, None)},
+            commands={MOTOR: Command(motion.command, None)},
+            prepare_handlers={},
+            static_meta={},
+            meta_source=None,
+            simulated=True,
+        )
+        harness = Harness(embodiment)
+        wire.wire_embodiment(world, harness, embodiment)
+        caller = world.pair(harness.perform_task)
+        loop = world.start([harness, motion])
+        started = time.monotonic()
+        answer = caller(Rollout(Task('hold', 0.3), Hold(), LocalDatasetWriter(tmp_path), factor))
+        try:
+            while not answer.done():
+                next(loop)
+            elapsed = time.monotonic() - started
+            assert answer.result() == {eval_keys.TERMINATED: False}
+        finally:
+            world.request_stop()
+            list(loop)
+    static = LocalDataset(tmp_path)[0].static
+    if factor is None:
+        assert eval_keys.MAX_REAL_TIME_FACTOR not in static
+    else:
+        assert static[eval_keys.MAX_REAL_TIME_FACTOR] == factor
+        assert elapsed >= 0.3
+
+
+class Ticker(pimm.ControlSystem):
+    """Emit a count once per one-second tick."""
+
+    def __init__(self):
+        self.count = pimm.ControlSystemEmitter[int](self)
+
+    def run(self, should_stop, clock):
+        count = 0
+        while not should_stop.value:
+            self.count.emit(count)
+            count += 1
+            yield pimm.Sleep(1.0)
+
+
+def test_a_capped_sim_paces_each_tick_before_the_policy_steps_at_it(tmp_path):
+    steps: list[tuple[int, float]] = []
+
+    class Record(Policy):
+        def run(self, runtime):
+            yield
+            while True:
+                steps.append((runtime.time_ns, time.monotonic()))
+                yield Step({}, runtime.time_ns + 1_000_000_000)
+
+    with pimm.World(virtual_time=True) as world:
+        ticker = Ticker()
+        embodiment = Embodiment(
+            descriptor='tick-test',
+            observations={POSITION: Observation(ticker.count, None)},
+            commands={},
+            prepare_handlers={},
+            static_meta={},
+            meta_source=None,
+            simulated=True,
+        )
+        harness = Harness(embodiment)
+        wire.wire_embodiment(world, harness, embodiment)
+        caller = world.pair(harness.perform_task)
+        loop = world.start([harness, ticker])
+        start = time.monotonic()
+        answer = caller(Rollout(Task('tick', 3.5), Record(), None, 4.0))
+        try:
+            while not answer.done():
+                next(loop)
+            answer.result()
+        finally:
+            world.request_stop()
+            list(loop)
+    assert len(steps) >= 3
+    # The cap holds each step to a schedule from the episode start. After a late step, the next gap is shorter.
+    for clock_ns, wall in steps:
+        assert wall - start >= clock_ns / 1e9 / 4.0
+
+
 @pytest.mark.parametrize('name', [POSITION, MOTOR])
 def test_wiring_rejects_privileged_names_shared_with_policy_signals(episode_harness, name):
     h = episode_harness

@@ -45,16 +45,18 @@ MAX_POLL_PERIOD_SEC = 1.0
 
 @dataclass
 class Rollout:
-    """One trial, its policy definition, and its unopened recording writer.
+    """One trial, its policy definition, its unopened recording writer, and the cap on the rate of its clock.
 
     The harness creates and owns the runtime and the generator returned by
     ``runtime.start(policy)``. The policy supplies its own dependencies.
-    A ``writer`` of ``None`` records nothing.
+    A ``writer`` of ``None`` records nothing. ``max_real_time_factor`` is the most seconds the trial's clock advances
+    per wall second; ``None`` lets a sim run as fast as the machine allows, and a real rig ignores it.
     """
 
     task: Task
     policy: Policy
     writer: DatasetWriter | None
+    max_real_time_factor: float | None = None
 
 
 # The schedule's entries of the policy's metadata that the episode span carries, by span attribute.
@@ -613,6 +615,8 @@ class Harness(pimm.ControlSystem):
         meta[eval_keys.EMBODIMENT] = self._embodiment.descriptor
         charge = task.inference_charge if self._embodiment.simulated else InferenceCharge.WALL
         meta[eval_keys.INFERENCE_CHARGE] = charge.value
+        if self._embodiment.simulated and rollout.max_real_time_factor is not None:
+            meta[eval_keys.MAX_REAL_TIME_FACTOR] = rollout.max_real_time_factor
         if task.timeout_sec is not None:  # the recorder takes no nulls, and an unbounded episode has none
             meta[eval_keys.TIMEOUT] = task.timeout_sec
         meta.update(self._recorded_policy_meta(rollout.policy.meta(), runtime.metadata_snapshot()))
@@ -894,6 +898,7 @@ class Harness(pimm.ControlSystem):
         if runtime.has_pending:
             delay_ns = min(delay_ns, round(MIN_POLL_PERIOD_SEC * 1e9))
         yield self._yield(delay_ns / 1e9)
+        runtime.hold_pace()
         return runtime.take_completed()
 
     @contextmanager
@@ -998,7 +1003,12 @@ class Harness(pimm.ControlSystem):
         # end it. A goal that came while the scene was set stays, so the policy gets it from the first observation.
         pimm.read_updated(self.done)
 
-        runtime = Executor(clock.now_ns, simulated=self._embodiment.simulated, charge=task.inference_charge)
+        runtime = Executor(
+            clock.now_ns,
+            simulated=self._embodiment.simulated,
+            charge=task.inference_charge,
+            max_real_time_factor=rollout.max_real_time_factor,
+        )
         # Start the policy in the scope, so that the calls it submits before its first step count too.
         with self._telemetry.counting_encodes():
             policy_run = None
