@@ -4,10 +4,12 @@ import json
 import threading
 from collections import deque
 from collections.abc import Callable
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 import numpy as np
+
+from positronic.tests.testing_http import LoopbackHTTPServer
 
 GET_ACTION = '/v1/get_action'
 ROWS = 48
@@ -57,7 +59,7 @@ class FakeGateway:
             def log_message(self, *args):
                 pass
 
-        self._server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self._server = LoopbackHTTPServer(Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
 
