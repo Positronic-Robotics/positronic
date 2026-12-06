@@ -601,7 +601,10 @@ client calls it with `list_artifacts`, and `positronic eval download` downloads 
   15 minutes, like the three above.
 - `attempts/<n>/episodes/` is a positronic dataset root. Download the whole tree, and positronic
   reads it as a dataset, the same as one a local `positronic eval run` writes
-  ([Evaluation](evaluation.md)). The eval's privileged ground-truth is stripped from it.
+  ([Evaluation](evaluation.md)). It also holds the eval's ground truth, which the policy does not
+  read during the run, at every step. A RoboLab episode holds the pose of each object under
+  `gt_state.objects.<object>.pose` and the progress of the task's checks under `subtask`, as
+  `[status, completed, total, score]`. A MolmoSpaces episode holds the simulator state under `sim_state`.
 - A finished rig plan lists here too, for the account that filed it. Its episodes are under the
   prefix that its `artifacts.result` names ([Eval plans](../client/README.md#eval-plans)).
 
