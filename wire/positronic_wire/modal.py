@@ -261,12 +261,6 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
         for thread in ending:
             thread.join()
 
-    @staticmethod
-    def _key(
-        root: wire.HostPortAddress, headers: Mapping[str, str] | None
-    ) -> tuple[wire.HostPortAddress, frozenset[tuple[str, str]]]:
-        return root, frozenset((headers or {}).items())
-
     @contextlib.contextmanager
     def _calling(self, address: wire.HostPortAddress, headers: Mapping[str, str] | None) -> Iterator[_Endpoint]:
         """The sessions on ``address``'s server under the credentials ``headers``, less the session purpose, kept
@@ -276,7 +270,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
         credentials = {
             name: value for name, value in (headers or {}).items() if name.lower() != wire.SESSION_PURPOSE_HEADER
         }
-        key = self._key(root, credentials)
+        key = (root, frozenset(credentials.items()))
         with self._changed:
             endpoint = self._endpoints.get(key)
             if endpoint is None:

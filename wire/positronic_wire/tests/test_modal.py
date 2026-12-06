@@ -673,20 +673,6 @@ def test_a_start_answer_without_a_token_a_header_holds_is_final(modal_wire, answ
     assert refused.value.refusal is wire.Refusal.FINAL
 
 
-def _keepalive_waits(inner: FakeWire) -> tuple[threading.Event, threading.Event]:
-    """Make the next keepalive on ``inner`` wait: the first event says it runs, and the second lets it answer."""
-    running, answer = threading.Event(), threading.Event()
-    keepalive = inner.keepalive
-
-    def waiting(address: wire.HostPortAddress, headers: Mapping[str, str] | None, timeout: float) -> int:
-        running.set()
-        answer.wait(5.0)
-        return keepalive(address, headers, timeout)
-
-    inner.keepalive = waiting  # type: ignore[method-assign]
-    return running, answer
-
-
 class _Secret(str):
     """A credential value a weak reference can follow, to show when the wire lets it go."""
 
@@ -799,6 +785,20 @@ def test_an_endpoint_with_a_live_session_or_a_running_start_keeps_its_credential
     gc.collect()
     assert secret() is not None
     assert 'token-1' not in edge.ended
+
+
+def _keepalive_waits(inner: FakeWire) -> tuple[threading.Event, threading.Event]:
+    """Make the next keepalive on ``inner`` wait: the first event says it runs, and the second lets it answer."""
+    running, answer = threading.Event(), threading.Event()
+    keepalive = inner.keepalive
+
+    def waiting(address: wire.HostPortAddress, headers: Mapping[str, str] | None, timeout: float) -> int:
+        running.set()
+        answer.wait(5.0)
+        return keepalive(address, headers, timeout)
+
+    inner.keepalive = waiting  # type: ignore[method-assign]
+    return running, answer
 
 
 def test_a_session_a_call_in_flight_starts_after_the_last_session_ends_is_ended(modal_wire, edge, inner, kept_threads):
