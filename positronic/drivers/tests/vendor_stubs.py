@@ -169,7 +169,13 @@ def _pyzed() -> list[types.ModuleType]:
 
 def _linuxpy() -> list[types.ModuleType]:
     """The names the Linux video driver imports. It reaches them only inside ``run``."""
-    device = _module(f'{LINUXPY}.video.device', Device=object, PixelFormat=object, VideoCapture=object)
+    device = _module(
+        f'{LINUXPY}.video.device',
+        Device=object,
+        PixelFormat=object,
+        V4L2Error=type('V4L2Error', (Exception,), {}),
+        VideoCapture=object,
+    )
     video = _module(f'{LINUXPY}.video', device=device)
     return [_module(LINUXPY, video=video), video, device]
 

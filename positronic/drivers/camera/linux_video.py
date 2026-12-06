@@ -13,7 +13,12 @@ from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 
 with vendor_import('linuxpy', 'Linux video capture', platforms=('linux',)):
     # `linuxpy` is in the `hardware` extra, which the type check venv does not install.
-    from linuxpy.video.device import Device, PixelFormat, VideoCapture  # pyright: ignore[reportMissingImports]
+    from linuxpy.video.device import (  # pyright: ignore[reportMissingImports]
+        Device,
+        PixelFormat,
+        V4L2Error,
+        VideoCapture,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +103,7 @@ class LinuxVideo(pimm.ControlSystem):
             device.set_fps(buffer_type, self.fps)
             capture = VideoCapture(device)
             capture.open()
-        except OSError as e:
+        except (OSError, V4L2Error) as e:
             self._close(capture, device)
             self._hold(device_fault(e, FaultKind.CAMERA, f'Camera {self.device_path} did not open: {e}'))
             return

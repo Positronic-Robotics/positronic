@@ -39,12 +39,17 @@ class PixelFormat(enum.Enum):
     MJPEG = 'MJPG'
 
 
+class V4L2Error(Exception):
+    """The error ``linuxpy`` raises for a request that the device does not support."""
+
+
 class FakeCamera:
     """A camera on ``clock``: off the bus from ``lost_at`` until ``back_at``.
 
     An open takes ``open_sec``. A device opened before the camera left stays dead. A device opened by
     ``frames_stop_at`` sends no frame from then on. A device sends a frame each ``frame_interval`` seconds from its
     open: the next packet of its own entry in ``streams``, or else ``frame_bytes`` grey bytes in ``pixel_format``.
+    A camera with ``can_capture`` false is a node with no capture capability, whose capture refuses to open.
     """
 
     def __init__(
@@ -58,11 +63,12 @@ class FakeCamera:
         frame_interval: float = 1 / FPS,
         open_sec: float = 0.0,
         streams: tuple[list[bytes], ...] = (),
+        can_capture: bool = True,
     ):
         self.clock = clock
         self.lost_at, self.back_at, self.frames_stop_at = lost_at, back_at, frames_stop_at
         self.frame_bytes, self.pixel_format, self.frame_interval = frame_bytes, pixel_format, frame_interval
-        self.open_sec, self.streams = open_sec, streams
+        self.open_sec, self.streams, self.can_capture = open_sec, streams, can_capture
         self.devices: list[FakeDevice] = []
 
     def is_away(self) -> bool:
@@ -126,7 +132,8 @@ class FakeCapture:
         self.buffer = types.SimpleNamespace(frame_reader=types.SimpleNamespace(read=device.read))
 
     def open(self) -> None:
-        pass
+        if not self.device.camera.can_capture:
+            raise V4L2Error("Device doesn't have VIDEO_CAPTURE capability")
 
     def close(self) -> None:
         pass
@@ -142,6 +149,7 @@ def _camera(monkeypatch, fake: FakeCamera, frames: RecordingEmitter) -> linux_vi
     monkeypatch.setattr(linux_video, 'Device', fake.device)
     monkeypatch.setattr(linux_video, 'VideoCapture', FakeCapture)
     monkeypatch.setattr(linux_video, 'PixelFormat', PixelFormat)
+    monkeypatch.setattr(linux_video, 'V4L2Error', V4L2Error)
     camera = linux_video.LinuxVideo(PATH, WIDTH, HEIGHT, FPS, 'YUYV')
     assert isinstance(camera.frame, pimm.ControlSystemEmitter)
     camera.frame._bind(frames, clock=fake.clock)
@@ -385,6 +393,22 @@ def test_a_camera_that_does_not_open_answers_ready_with_its_error_and_the_next_c
     _drive(loop, clock, until=clock.now() + 0.1)
     assert answer.result() is None
     assert _images(frames)
+
+
+def test_a_device_with_no_capture_capability_answers_ready_with_a_camera_fault_and_closes(monkeypatch, world):
+    clock, frames = MockClock(), RecordingEmitter()
+    fake = FakeCamera(clock, can_capture=False)
+    camera = _camera(monkeypatch, fake, frames)
+    ready = _readier(world, camera)
+    loop = camera.run(StopFlag(), clock)
+    _drive(loop, clock, until=1.0)
+    refused = ready(None)
+    _drive(loop, clock, until=clock.now() + 0.1)
+    with pytest.raises(DeviceFault, match='did not open') as raised:
+        refused.result()
+    assert raised.value.kind is FaultKind.CAMERA
+    assert fake.devices and all(device.closed_at is not None for device in fake.devices)
+    assert _images(frames) == []
 
 
 def test_the_device_closes_when_the_world_stops(monkeypatch):
