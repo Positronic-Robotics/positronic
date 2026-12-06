@@ -9,11 +9,12 @@ import pytest
 import pimm
 from pimm.tests.testing import MockClock, wire_call
 from positronic import geom
-from positronic.drivers.roboarm import BoxSide, command
-from positronic.drivers.roboarm.guard import Guard, Side, WorkspaceBox
+from positronic.drivers.roboarm import BoxSide, GuardReport, command
+from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.test_trossen import ARM, HOME, FakeArm, _drain, _held, _homed, _settle
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
+from positronic.drivers.roboarm.trossen.guard import TrossenGuard
 from positronic.drivers.roboarm.trossen.kinematics import TrossenKinematics
 from positronic.drivers.utils import MoveStatus
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
@@ -31,9 +32,15 @@ FOLDED = np.array([0.0, 1.571, 2.356, 0.0, 1.57, 0.0])
 CUT_PARK = np.array([0.0, 0.0, 0.5, -0.75, 0.0, 2.5])
 
 
-def _driven(arm: FakeArm, guard: Guard | None, clock: MockClock | None = None, stop: StopFlag | None = None):
+def _driven(
+    arm: FakeArm,
+    guard: Guard | None,
+    clock: MockClock | None = None,
+    stop: StopFlag | None = None,
+    states: RecordingEmitter | None = None,
+):
     driver = trossen_driver.Robot('192.168.1.4', HOME.tolist(), guard=guard, connect=lambda ip: arm)
-    states, clock = RecordingEmitter(), clock or MockClock()
+    states, clock = states or RecordingEmitter(), clock or MockClock()
     driver.state._bind(states, clock=clock)
     return driver, driver.run(stop or StopFlag(), clock)
 
@@ -42,10 +49,12 @@ def _gripper_height(joints: np.ndarray) -> float:
     return float(TrossenKinematics().fk(joints).translation[2])
 
 
-def _streamed(guard: Guard | None, target: np.ndarray) -> tuple[FakeArm, np.ndarray]:
+def _streamed(
+    guard: Guard | None, target: np.ndarray, states: RecordingEmitter | None = None
+) -> tuple[FakeArm, np.ndarray]:
     """The setpoints that a streamed joint target puts on the link, after the travel home."""
     arm = FakeArm()
-    driver, loop = _driven(arm, guard)
+    driver, loop = _driven(arm, guard, states=states)
     commands = ManualCommandReceiver()
     driver.commands._bind(commands)
     _homed(loop)
@@ -77,6 +86,53 @@ def test_the_self_collision_clip_stops_a_turn_of_the_gripper_into_the_forearm():
     on, _ = _streamed(Guard(box=None), FOLDED)
     np.testing.assert_allclose(_held(off), FOLDED, atol=1e-6)
     assert np.max(np.abs(_held(on) - FOLDED)) > 0.1
+
+
+def _reported(guard: Guard | None, target: np.ndarray) -> GuardReport | None:
+    """The report of the guard in the last state, after a streamed joint target."""
+    states = RecordingEmitter()
+    _streamed(guard, target, states)
+    return states.emitted[-1][1].guard
+
+
+def test_the_state_reports_a_streamed_target_that_the_guard_cut_at_the_desk():
+    report = _reported(Guard(DESK), BELOW)
+    assert report is not None
+    assert report.bindings == {**dict.fromkeys(BoxSide, 0), BoxSide.DESK: 1}
+    assert report.self_bindings == 0
+    assert report.deepest == dict.fromkeys(BoxSide, 0.0)  # the arm follows its setpoints, which stay above the desk
+    assert report.committed_target is not None
+    assert _gripper_height(report.committed_target) > 0.0
+
+
+def test_the_state_reports_a_streamed_target_that_the_guard_passed_whole():
+    report = _reported(Guard(DESK), ABOVE)
+    assert report is not None
+    assert report.bindings == dict.fromkeys(BoxSide, 0)
+    assert report.committed_target is not None
+    np.testing.assert_allclose(report.committed_target, ABOVE)
+
+
+def test_the_state_reports_a_turn_that_the_self_collision_clip_cut():
+    report = _reported(Guard(DESK), FOLDED)
+    assert report is not None
+    assert report.self_bindings == 1
+
+
+def test_an_arm_with_no_box_reports_no_guard():
+    assert _reported(Guard(box=None), FOLDED) is None
+    assert _reported(None, BELOW) is None
+
+
+def test_the_state_reports_the_deepest_pass_of_the_arm_past_a_side():
+    """The arm opens 7 cm below the desk top, and the report keeps that pass after the arm comes back above it."""
+    arm, states = FakeArm(np.append(BELOW, 0.0)), RecordingEmitter()
+    _, loop = _driven(arm, Guard(DESK), states=states)
+    _homed(loop)
+    report = states.emitted[-1][1].guard
+    assert report is not None
+    assert report.deepest[BoxSide.DESK] > 0.05
+    assert _gripper_height(_held(arm)) > 0.0
 
 
 def test_the_base_pose_places_the_arm_base_in_the_rig_frame_of_the_box():
@@ -117,6 +173,21 @@ def test_a_blocking_move_that_the_guard_does_not_cut_answers_arrived(world):
     status, held = _moved(world, Guard(DESK), ABOVE)
     assert status is MoveStatus.ARRIVED
     np.testing.assert_allclose(held, ABOVE, atol=1e-6)
+
+
+def test_the_state_reports_a_blocking_move_that_the_guard_cut_at_the_desk(world):
+    arm, states = FakeArm(), RecordingEmitter()
+    driver, loop = _driven(arm, Guard(DESK), states=states)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](driver)
+    wire_call(world, caller, driver.sync_move)
+    _homed(loop)
+    answer = caller(command.JointPosition(BELOW))
+    for _ in range(1500):
+        if answer.done():
+            break
+        next(loop)
+    assert answer.result() is MoveStatus.BOUNDED
+    assert states.emitted[-1][1].guard.bindings[BoxSide.DESK] == 1
 
 
 def test_with_no_guard_a_blocking_move_below_the_desk_answers_arrived(world):
@@ -180,3 +251,11 @@ def test_a_run_that_opens_where_the_guard_cuts_the_travel_to_rest_goes_on_to_res
 def test_a_driver_with_a_guard_pickles_for_a_background_run():
     driver = trossen_driver.Robot('192.168.1.4', HOME.tolist(), guard=Guard(DESK))
     assert isinstance(pickle.loads(pickle.dumps(driver)), trossen_driver.Robot)
+
+
+def test_the_guard_checks_an_attachment_against_the_box():
+    # A peg fixed to the arm base reaches 5 cm below the desk top, while the arm itself stays above it
+    peg = Attachment('peg', 'rigid', 'base_link', a=(0.15, 0.0, 0.02), b=(0.15, 0.0, -0.05), radius=0.01)
+
+    assert TrossenGuard(Guard(DESK)).sides_past(ABOVE) == []
+    assert TrossenGuard(Guard(DESK, attachments=(peg,))).sides_past(ABOVE) == [BoxSide.DESK.value]

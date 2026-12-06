@@ -185,7 +185,8 @@ class _Pair:
             else:
                 run.commands.push(step.cmd)
 
-    def run(self) -> None:
+    def run(self) -> float:
+        """Run the case, and return the clock time at which it starts."""
         deadline = self.clock.now() + 30.0
         while self._live() and self.clock.now() < deadline and not all(r.settled() for r in self.runs):
             self._tick()
@@ -211,6 +212,7 @@ class _Pair:
                 self._collect(k)
         for k in range(2):
             self._collect(k)
+        return start
 
 
 def _box() -> Any:
@@ -235,9 +237,9 @@ def run_pair(case: PairCase, guard: bool) -> PairTrace:
             runs[k].driver.claim._bind(link, clock=clock)
             runs[1 - k].driver.other_claim._bind(link)
         pair = _Pair(runs, links, case, clock)
-        pair.run()
+        start = pair.run()
     left, right = (
-        harness.Trace(c, np.array(r.chain.times), np.array(r.chain.sent), np.array(r.chain.where), answers)
+        harness.Trace(c, np.array(r.chain.times), np.array(r.chain.sent), np.array(r.chain.where), start, answers)
         for c, r, answers in zip(case.arms, runs, pair.answers, strict=True)
     )
     return PairTrace(case, (left, right), (links[0].sent, links[1].sent))
