@@ -1,12 +1,14 @@
-from collections.abc import Mapping
+import struct
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 
 from positronic import geom
 
 from . import BoxSide, GuardReport
+from . import keys as roboarm_keys
 
 if TYPE_CHECKING:
     import shared_kinematics as sk
@@ -78,15 +80,18 @@ class Guard:
     attachments: tuple[Attachment, ...] = ()
 
 
+def shared_sides(sides: Mapping[BoxSide, Side]) -> list['sk.Side']:
+    """``sides`` as the sides of ``shared_kinematics``."""
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    return [sk.Side(name=name.value, kind=side.kind, n=side.n, d=side.d) for name, side in sides.items()]
+
+
 def shared_box(box: WorkspaceBox) -> 'sk.Box':
     """``box`` as the box of ``shared_kinematics``, with the allowances of each side."""
     import shared_kinematics as sk  # noqa: PLC0415
 
-    return sk.Box(
-        sides=[sk.Side(name=name.value, kind=side.kind, n=side.n, d=side.d) for name, side in box.sides.items()],
-        finger_bend_travel=box.finger_bend_travel,
-        margin=box.margin,
-    )
+    return sk.Box(sides=shared_sides(box.sides), finger_bend_travel=box.finger_bend_travel, margin=box.margin)
 
 
 def shared_attachments(guard: Guard) -> list['sk.Attachment']:
@@ -94,6 +99,49 @@ def shared_attachments(guard: Guard) -> list['sk.Attachment']:
     import shared_kinematics as sk  # noqa: PLC0415
 
     return [sk.Attachment.model_validate(a, from_attributes=True) for a in guard.attachments]
+
+
+def _in_name_order(planes: Iterable['sk.Plane']) -> list['sk.Plane']:
+    return sorted(planes, key=lambda plane: plane.name.encode())
+
+
+def bounds_hash(planes: Iterable['sk.Plane'], base_pose: np.ndarray) -> str:
+    """The hash that ``pf.WorkspaceBounds`` gives the box of ``planes`` with the arm base at ``base_pose`` (4x4).
+
+    It is 16 hex digits of the 64-bit FNV-1a hash of the bytes of each side in the order of the names: the name length
+    and the name, the kind, the normal, the offset and the allowances. The base pose follows, column by column.
+    """
+    h = 0xCBF29CE484222325
+    data = bytearray()
+    for plane in _in_name_order(planes):
+        name = plane.name.encode()
+        data += struct.pack('<Q', len(name)) + name + bytes([0 if plane.kind.name == 'SURFACE' else 1])
+        numbers = [*plane.n, plane.d, plane.pad_allowance, plane.rigid_allowance]
+        data += struct.pack('<6d', *(float(v) + 0.0 for v in numbers))  # -0.0 hashes as 0.0
+    data += struct.pack('<16d', *(float(v) + 0.0 for v in np.asarray(base_pose, dtype=np.float64).ravel(order='F')))
+    for byte in data:
+        h = ((h ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f'{h:016x}'
+
+
+def workspace_bounds_meta(planes: Iterable['sk.Plane'], base_pose: np.ndarray, box_hash: str) -> dict[str, Any]:
+    """The box of ``planes`` with the arm base at ``base_pose`` (4x4) and the hash ``box_hash``, as plain values in the
+    shape that ``roboarm_keys.WORKSPACE_BOUNDS`` states. A ``pf.Side`` of the Franka arm is also a plane."""
+    return {
+        roboarm_keys.BOUNDS_HASH: box_hash,
+        roboarm_keys.BOUNDS_BASE_POSE: np.asarray(base_pose, dtype=np.float64).tolist(),
+        roboarm_keys.BOUNDS_SIDES: [
+            {
+                roboarm_keys.SIDE_NAME: plane.name,
+                roboarm_keys.SIDE_KIND: plane.kind.name.lower(),
+                roboarm_keys.SIDE_NORMAL: np.asarray(plane.n, dtype=np.float64).tolist(),
+                roboarm_keys.SIDE_OFFSET: float(plane.d),
+                roboarm_keys.SIDE_PAD_ALLOWANCE: float(plane.pad_allowance),
+                roboarm_keys.SIDE_RIGID_ALLOWANCE: float(plane.rigid_allowance),
+            }
+            for plane in _in_name_order(planes)
+        ],
+    }
 
 
 class GuardTally:

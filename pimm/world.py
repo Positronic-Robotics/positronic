@@ -478,11 +478,17 @@ class _CallAnsweringLoop:
         self.__name__ = f'{type(cs).__name__}.run'
 
     def __call__(self, should_stop: SignalReceiver, clock: Clock) -> Iterator[Command]:
+        interrupted = False
         try:
             yield from self.cs.run(should_stop, clock)
+        except KeyboardInterrupt:
+            # An interrupt can tear a manager connection: its next read gets the reply of another call.
+            interrupted = True
+            raise
         finally:
-            for handler in handlers_of(self.cs):
-                handler.fail_queued()
+            if not interrupted:
+                for handler in handlers_of(self.cs):
+                    handler.fail_queued()
 
 
 _ORPHAN_POLL_S = 0.5
