@@ -165,7 +165,7 @@ class Case:
 @dataclass
 class Trace:
     """Each command that the chain got: when, the command (6 joints and the open width), and where the arm was. The
-    report of the guard in the last state that the driver published."""
+    report of the guard in the last state that the driver published, and the last arm meta."""
 
     case: Case
     times: np.ndarray
@@ -173,6 +173,7 @@ class Trace:
     where: np.ndarray
     answers: list[MoveStatus | Exception] = field(default_factory=list)
     guard: GuardReport | None = None
+    arm_meta: dict[str, Any] | None = None
 
 
 def random_faults(rng: np.random.Generator, duration_s: float) -> Faults:
@@ -260,13 +261,15 @@ class _Run:
         self.commands = ManualCommandReceiver()
         self.grip = ManualCommandReceiver()
         self.states = RecordingEmitter()
+        self.arm_metas = RecordingEmitter()
         self.driver = yam.Robot(connect=lambda channel, sim, compensation: self.chain, **robot_kwargs)
         self.driver.commands._bind(self.commands)
         self.driver.target_grip._bind(self.grip)
         self.driver.idle_park_on._bind(ManualCommandReceiver())
         self.driver.gripper_force_cap_n._bind(ManualCommandReceiver())
         self.driver.state._bind(self.states, clock=self.clock)
-        for port in (self.driver.grip, self.driver.robot_meta, self.driver.arm_meta):
+        self.driver.arm_meta._bind(self.arm_metas, clock=self.clock)
+        for port in (self.driver.grip, self.driver.robot_meta):
             port._bind(RecordingEmitter(), clock=self.clock)
         self.caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](self.driver)
         wire_call(world, self.caller, self.driver.sync_move)
@@ -350,7 +353,8 @@ def run_case(case: Case, **robot_kwargs: Any) -> Trace:
     chain = run.chain
     states = [state for _, state in run.states.emitted if isinstance(state, State)]
     guard = states[-1].guard if states else None
-    return Trace(case, np.array(chain.times), np.array(chain.sent), np.array(chain.where), answers, guard)
+    arm_meta = run.arm_metas.emitted[-1][1] if run.arm_metas.emitted else None
+    return Trace(case, np.array(chain.times), np.array(chain.sent), np.array(chain.where), answers, guard, arm_meta)
 
 
 def judge_trace(trace: Trace, model: MenagerieYam, sides: tuple[HalfSpace, ...] = RIGHT_ARM_SIDES) -> Verdict:

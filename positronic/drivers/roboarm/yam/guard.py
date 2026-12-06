@@ -3,7 +3,7 @@ arm-to-arm guard of a pair of arms."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -13,7 +13,7 @@ from positronic.drivers import vendor_import
 from positronic.drivers.roboarm import BoxSide, GuardReport
 from positronic.drivers.roboarm import keys as roboarm_keys
 
-from ..guard import GuardTally
+from ..guard import GuardTally, bounds_hash, workspace_bounds_meta
 from ..models import bundled_yam_model
 from .arm_to_arm import ArmToArm, Claim, ProposalOutcome
 
@@ -79,11 +79,18 @@ class YamGuard:
         if unknown := [side.name for side in box.sides if side.name not in {name.value for name in BoxSide}]:
             raise ValueError(f'the sides {unknown} are not box sides; name each by a BoxSide: {[*map(str, BoxSide)]}')
         self._tally = GuardTally() if box.sides else None
+        planes = box.planes()
+        self._bounds_meta = workspace_bounds_meta(planes, pose, bounds_hash(planes, pose)) if planes else None
 
     @property
     def report(self) -> GuardReport | None:
         """The report since the guard was built; None with no side."""
         return None if self._tally is None else self._tally.report
+
+    @property
+    def bounds_meta(self) -> dict[str, Any] | None:
+        """The box as the arm meta key ``roboarm_keys.WORKSPACE_BOUNDS`` holds it; None with no side."""
+        return self._bounds_meta
 
     def record_depth(self, q: np.ndarray) -> None:
         """Keep, per side, the deepest pass of a bounded part past its floor at the joints ``q``."""
