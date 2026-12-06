@@ -26,6 +26,7 @@ from positronic.cfg.eval.real import yam as yam_eval
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm import RobotStatus, command
+from positronic.drivers.roboarm import ik as roboarm_ik
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm import yam as yam_package
 from positronic.drivers.roboarm.ik import ee_frames
@@ -42,7 +43,7 @@ from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam import kinematics as yam_kinematics
 from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
 from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning
-from positronic.drivers.roboarm.yam.kinematics import IK_POS_TOL, YamKinematics
+from positronic.drivers.roboarm.yam.kinematics import IK_POS_TOL, IK_ROT_TOL, YamKinematics
 from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
@@ -1212,6 +1213,53 @@ def test_ik_refuses_a_target_farther_past_full_stretch_than_the_tolerance():
     assert kinematics.ik(target, STRETCHED, kinematics.lower, kinematics.upper) is None
 
 
+# rules-allow: implementation-bound-tests — the step count of a refusal is the bound under test; a step is one call
+def _count_solver_steps(monkeypatch) -> list[None]:
+    """A list that gets one entry for each step of the LM search."""
+    steps: list[None] = []
+    step = roboarm_ik._nullspace_method
+
+    def counted(*args):
+        steps.append(None)
+        return step(*args)
+
+    monkeypatch.setattr(roboarm_ik, '_nullspace_method', counted)
+    return steps
+
+
+@pytest.mark.parametrize(
+    ('target', 'start'),
+    [
+        (lambda kinematics: past_full_stretch(kinematics, 5 * IK_POS_TOL), STRETCHED),
+        (lambda kinematics: geom.Transform3D(translation=np.array([10.0, 0.0, 0.0])), RAISED),
+    ],
+    ids=['past-full-stretch', 'far-away'],
+)
+def test_ik_refuses_a_target_out_of_reach_in_at_most_30_steps_from_each_of_its_3_starts(monkeypatch, target, start):
+    kinematics = YamKinematics()
+    steps = _count_solver_steps(monkeypatch)
+    assert kinematics.ik(target(kinematics), start, kinematics.lower, kinematics.upper) is None
+    assert len(steps) <= 3 * 30
+
+
+# Joints, and a start for each that the search needs 24 and 27 steps from; with fewer, each of the 3 starts misses
+SLOW_REACHES = [
+    (np.array([-2.2, 3.61, 0.87, 0.09, 1.27, -0.44]), np.array([-2.18, 3.63, 1.15, 0.43, 0.99, -0.19])),
+    (np.array([-0.47, 1.31, 2.48, 0.27, -1.45, 0.43]), np.array([-0.94, 1.82, 2.38, 0.05, -1.51, 0.36])),
+]
+
+
+@pytest.mark.parametrize(('goal', 'start'), [(RAISED, RAISED + 0.01), *SLOW_REACHES], ids=['near', 'slow', 'slower'])
+def test_ik_solves_a_target_that_takes_the_search_up_to_27_steps_to_joints_that_reach_it(goal, start):
+    kinematics = YamKinematics()
+    target = kinematics.fk(goal)
+    solved = kinematics.ik(target, start, kinematics.lower, kinematics.upper)
+    assert solved is not None
+    reached = kinematics.fk(solved)
+    assert np.linalg.norm(reached.translation - target.translation) < IK_POS_TOL
+    assert (reached.rotation.inv * target.rotation).angle < IK_ROT_TOL
+
+
 def test_ik_clamps_a_joint_just_below_its_range_to_its_lower_limit(monkeypatch):
     kinematics = YamKinematics()
     asked = RAISED.copy()
@@ -1242,6 +1290,19 @@ def test_a_streamed_target_that_is_not_six_finite_joints_is_refused(rig, caplog,
     rig.tick(0.1)
     assert all(np.array_equal(asked, RAISED) for asked in _asked(rig)[sent:])
     assert 'not applied' in caplog.text
+
+
+def test_a_streamed_target_out_of_reach_is_refused_with_a_warning_that_names_the_channel_of_the_arm(caplog):
+    rig = Rig(driver=yam.Robot('can_right'))
+    rig.driver._connect = lambda channel, sim, compensation: rig.vendor
+    rig.raise_arm()
+    sent = len(rig.vendor.targets)
+    rig.commands.push(command.CartesianPosition(geom.Transform3D(translation=np.array([10.0, 0.0, 0.0]))))
+    rig.tick(0.1)
+    assert all(np.array_equal(asked, RAISED) for asked in _asked(rig)[sent:])
+    assert 'not applied to the YAM arm on can_right: ' in caplog.text
+    assert 'is out of reach' in caplog.text
+    rig.loop.close()
 
 
 @pytest.mark.parametrize(('stop_rad', 'releases'), [(0.006, True), (0.02, False)])
