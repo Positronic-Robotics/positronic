@@ -183,7 +183,8 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
                 except wire.ConnectRefused as refused:
                     if refused.refusal is not wire.Refusal.FINAL:
                         raise
-                    _logger.info('The Modal session this dial took has ended (%s); waiting for a new one', refused)
+                    # The text alone: a kept log record would keep the traceback, and its frames the credentials.
+                    _logger.info('The Modal session this dial took has ended (%s); waiting for a new one', str(refused))
             token = self._wait_for_spare(endpoint, deadline, take=True)
             return self._dial_on(endpoint, address, token, deadline, partial(self._keep_as_spare, endpoint))
 
@@ -206,7 +207,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
                     if refused.refusal is not wire.Refusal.FINAL:
                         raise
                     _logger.info(
-                        'The Modal session this keepalive named has ended (%s); waiting for a new one', refused
+                        'The Modal session this keepalive named has ended (%s); waiting for a new one', str(refused)
                     )
                 with self._changed:
                     if endpoint.spare == token:
@@ -482,7 +483,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
                     raise wire.ConnectRefused(
                         wire.Refusal.FINAL, f'The Modal session start on {endpoint.root.host} failed: {failed}'
                     ) from failed
-                _logger.info('A Modal session start got no answer (%s); asking again under the same key', failed)
+                _logger.info('A Modal session start got no answer (%s); asking again under the same key', str(failed))
                 last = str(failed)
             else:
                 if HTTPStatus.OK <= status < HTTPStatus.MULTIPLE_CHOICES:
@@ -506,7 +507,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
         try:
             status, _ = self._post(endpoint.root, TERMINATE_PATH, headers, TERMINATE_TIMEOUT)
         except (OSError, HTTPException) as lost:
-            _logger.error('Modal session terminate got no answer (%s); the session ends at its idle timeout', lost)
+            _logger.error('Modal session terminate got no answer (%s); the session ends at its idle timeout', str(lost))
             return
         if not HTTPStatus.OK <= status < HTTPStatus.MULTIPLE_CHOICES and status != HTTPStatus.NOT_FOUND:
             _logger.error('Modal session terminate answered %s; the session ends at its idle timeout', status)

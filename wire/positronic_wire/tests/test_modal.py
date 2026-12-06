@@ -4,6 +4,7 @@ import atexit
 import gc
 import http.client
 import json
+import logging
 import pickle
 import socket
 import ssl
@@ -44,11 +45,16 @@ class FakeEdge:
         # A terminate blocks until this is set, as an edge that is slow to answer holds it.
         self.terminate_free = threading.Event()
         self.terminate_free.set()
+        # Each path here drops its next call with no answer.
+        self.unanswered: list[str] = []
         self._issued = 0
 
     def post(
         self, root: wire.HostPortAddress, path: str, headers: Mapping[str, str], timeout: float
     ) -> tuple[int, bytes]:
+        if path in self.unanswered:
+            self.unanswered.remove(path)
+            raise http.client.RemoteDisconnected('Remote end closed connection without response')
         if path == modal.TERMINATE_PATH:
             self.terminate_free.wait()
             self.ended.append(headers[modal.SESSION_TOKEN_HEADER])
@@ -702,16 +708,50 @@ def _end_all(modal_wire: modal.ModalClientWire, edge: FakeEdge, credentials: Map
     modal_wire.end_all()
 
 
+def _redial_an_ended_session(modal_wire: modal.ModalClientWire, edge: FakeEdge, credentials: Mapping[str, str]) -> None:
+    _drop(modal_wire.dial(_ADDRESS, credentials, 5.0))
+    inner = modal_wire._inner
+    assert isinstance(inner, FakeWire)
+    inner.ended.add('token-1')
+    modal_wire.dial(_ADDRESS, credentials, 5.0).close()
+
+
+def _start_unanswered(modal_wire: modal.ModalClientWire, edge: FakeEdge, credentials: Mapping[str, str]) -> None:
+    edge.unanswered = [modal.START_PATH]
+    no_pause = types.SimpleNamespace(monotonic=time.monotonic, time=time.time, sleep=lambda seconds: None)
+    with patch.object(modal, 'time', no_pause):
+        modal_wire.dial(_ADDRESS, credentials, 5.0).close()
+
+
+def _terminate_unanswered(modal_wire: modal.ModalClientWire, edge: FakeEdge, credentials: Mapping[str, str]) -> None:
+    edge.unanswered = [modal.TERMINATE_PATH]
+    modal_wire.dial(_ADDRESS, credentials, 5.0).close()
+
+
 def _start_refused(modal_wire: modal.ModalClientWire, edge: FakeEdge, credentials: Mapping[str, str]) -> None:
     edge.refuse = [HTTPStatus.UNAUTHORIZED]
     with pytest.raises(wire.ConnectRefused):
         modal_wire.dial(_ADDRESS, credentials, 5.0)
 
 
-@pytest.mark.parametrize('last_session_ends', [_close, _drop_and_time_out, _spare_times_out, _end_all, _start_refused])
+@pytest.mark.parametrize(
+    'last_session_ends',
+    [
+        _close,
+        _drop_and_time_out,
+        _spare_times_out,
+        _end_all,
+        _redial_an_ended_session,
+        _start_unanswered,
+        _terminate_unanswered,
+        _start_refused,
+    ],
+)
 def test_an_endpoint_keeps_no_credentials_after_its_last_session_ends(
-    modal_wire, edge, kept_threads, last_session_ends
+    modal_wire, edge, kept_threads, caplog, last_session_ends
 ):
+    # A handler that keeps each log record must not keep the credentials.
+    caplog.set_level(logging.INFO, logger=modal.__name__)
     credentials, secret = _credentials()
 
     last_session_ends(modal_wire, edge, credentials)
@@ -801,7 +841,11 @@ def _keepalive_waits(inner: FakeWire) -> tuple[threading.Event, threading.Event]
     return running, answer
 
 
-def test_a_session_a_call_in_flight_starts_after_the_last_session_ends_is_ended(modal_wire, edge, inner, kept_threads):
+def test_a_session_a_call_in_flight_starts_after_the_last_session_ends_is_ended(
+    modal_wire, edge, inner, kept_threads, caplog
+):
+    # A handler that keeps each log record must not keep the credentials.
+    caplog.set_level(logging.INFO, logger=modal.__name__)
     credentials, secret = _credentials()
     conn = modal_wire.dial(_ADDRESS, credentials, 5.0)
     running, answer = _keepalive_waits(inner)
