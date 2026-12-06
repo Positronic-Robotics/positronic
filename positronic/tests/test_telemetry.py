@@ -203,6 +203,16 @@ def test_a_thread_records_under_the_anchor_it_was_dispatched_under(tmp_path):
     assert spans['probe'].parent_id == spans['asked'].span_id
 
 
+def test_a_span_keeps_its_first_attribute_up_to_the_attribute_limit(tmp_path):
+    with telemetry.bind(tmp_path, HARNESS_PROCESS, 'test-limit'):
+        span = telemetry.start_span('wide', first=0)
+        telemetry.set_attrs(span, **{f'a{i}': i for i in range(telemetry.SPAN_ATTRIBUTE_LIMIT - 1)})
+        span.end()
+    [wide] = telemetry.read_spans(telemetry.spans_path(tmp_path, HARNESS_PROCESS))
+    assert wide.attrs['first'] == 0
+    assert len(wide.attrs) == telemetry.SPAN_ATTRIBUTE_LIMIT
+
+
 def test_unbound_span_is_inert(tmp_path):
     """Off ``--timing`` nothing binds: the span helpers no-op, write no file, and raise nothing."""
     with _anchored('outer'):
