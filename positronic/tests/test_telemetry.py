@@ -584,6 +584,56 @@ def _sleeping_child():
         child.wait()
 
 
+_needs_procfs = pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads process state from /proc')
+
+
+@_needs_procfs
+def test_process_usage_reads_the_threads_memory_and_processor_time_of_a_process():
+    before = telemetry.process_usage(os.getpid())
+    stop = threading.Event()
+    thread = threading.Thread(target=stop.wait)
+    thread.start()
+    try:
+        busy_until = time.process_time() + 0.1
+        while time.process_time() < busy_until:
+            pass
+        after = telemetry.process_usage(os.getpid())
+        expected_rss = psutil.Process().memory_info().rss
+    finally:
+        stop.set()
+        thread.join()
+
+    assert before is not None and after is not None
+    assert after.threads == before.threads + 1
+    assert after.cpu_s >= before.cpu_s + 0.08
+    assert after.rss_b == pytest.approx(expected_rss, rel=0.05)
+
+
+@_needs_procfs
+def test_process_usage_reads_a_process_whose_name_holds_a_space_and_parentheses():
+    rename = "open('/proc/self/comm', 'w').write('a) b (c'); print(flush=True); import time; time.sleep(60)"
+    child = subprocess.Popen([sys.executable, '-c', rename], stdout=subprocess.PIPE)
+    try:
+        assert child.stdout is not None
+        child.stdout.readline()
+        usage = telemetry.process_usage(child.pid)
+        expected = psutil.Process(child.pid)
+        assert expected.name() == 'a) b (c'
+        assert usage is not None
+        assert usage.threads == expected.num_threads()
+        assert usage.rss_b == pytest.approx(expected.memory_info().rss, rel=0.05)
+    finally:
+        child.kill()
+        child.wait()
+
+
+@_needs_procfs
+def test_process_usage_of_an_ended_process_is_none():
+    child = subprocess.Popen([sys.executable, '-c', 'pass'])
+    child.wait()
+    assert telemetry.process_usage(child.pid) is None
+
+
 def _first_written_sample(path, process_names=None):
     """Run a sampler until it writes one sample to ``path``, and return that sample as the reader parses it."""
     deadline = time.monotonic() + 5.0

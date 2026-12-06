@@ -693,6 +693,30 @@ class _TegraGpu:
         ]
 
 
+class ProcessUsage(NamedTuple):
+    """The resident memory, the processor time (user and system) and the thread count of one process."""
+
+    rss_b: int
+    cpu_s: float
+    threads: int
+
+
+def process_usage(pid: int) -> ProcessUsage | None:
+    """The usage of process ``pid`` from ``/proc/<pid>/stat``, or None when the process is gone or the box has no
+    procfs. A stat line that does not parse raises ``ValueError`` or ``IndexError``."""
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    # The command name sits in parentheses and can hold both a space and a ')', so the fields start after the last ')'.
+    # Field 3 of proc_pid_stat(5) is at index 0.
+    fields = stat[stat.rindex(')') + 1 :].split()
+    utime, stime, threads, rss_pages = int(fields[11]), int(fields[12]), int(fields[17]), int(fields[21])
+    return ProcessUsage(
+        rss_b=rss_pages * os.sysconf('SC_PAGE_SIZE'), cpu_s=(utime + stime) / os.sysconf('SC_CLK_TCK'), threads=threads
+    )
+
+
 class StatsSampler:
     """A daemon thread sampling host CPU/memory, this process tree's CPU/memory, and per-GPU load at ``hz``,
     writing one JSON line per sample to ``out_path`` (flushed per line, so a crash keeps every prior sample).
