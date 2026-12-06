@@ -1,0 +1,164 @@
+"""The DAgger reader: the training episodes of the steps that the teleoperator drove in the records of a DAgger round.
+
+``DaggerDataset`` skips each record that the license rule (``positronic.dagger.license``) drops, and counts it in
+``dropped_records``.
+
+The reader finds the samples of each step of a record by the step number on ``harness.step``. The steps of a record are
+the steps of its sources (``step_sources``). Each run of consecutive steps whose source names the manager, the
+teleoperator, and whose instruction (``eval.instruction``) is the same becomes one training episode. A step of a hold
+has the source ``none``, so it is in no run. The ``task`` of an episode is its instruction, and a run with no
+instruction has no ``task``. Its ``record_uid`` is the uid of the record. A record can give more than one training
+episode, so a training episode has no uid. Each label of that episode has its samples at the steps of the run. Each
+observation has one sample at each step: the last value at or before the step. On ``harness.step`` and
+``harness.world``, the samples of one step have one time: the step number, and the latest ``harness.world`` time of the
+samples that the training episode used up to that step. Each other timeline keeps the time of its sample::
+
+    data = DaggerDataset(
+        LocalDataset(round_dir), embodiment.observations, ('robot_command.pose',), LicenseRule({'apache-2.0'})
+    )
+    TransformedDataset(data, codec.training_encoder)
+"""
+
+import logging
+from collections.abc import Collection, Mapping, Sequence
+from functools import cached_property
+from itertools import groupby
+from typing import Any
+
+import numpy as np
+
+from pimm import Time
+from positronic import keys
+from positronic.dagger.license import LicenseRule
+from positronic.dataset.dataset import Dataset, FilterDataset
+from positronic.dataset.episode import META_UID, Episode, EpisodeContainer
+from positronic.dataset.signal import Signal
+from positronic.drivers.recording import HARNESS_STEP, HARNESS_WORLD
+from positronic.eval import keys as eval_keys
+from positronic.policy.control import step_sources
+from positronic.policy.dagger import MANAGER
+
+# The uid of the record that a training episode comes from, a static item of the episode.
+RECORD_UID = 'record_uid'
+
+
+def _steps(signal: Signal) -> np.ndarray:
+    return np.asarray(signal.timestamps(HARNESS_STEP))
+
+
+def _last_at(signal: Signal, steps: np.ndarray) -> np.ndarray:
+    """The index of the last sample of ``signal`` at or before each of ``steps``, or -1 when it has none."""
+    return np.searchsorted(_steps(signal), steps, side='right') - 1
+
+
+def _step_times(used: Collection[Signal], steps: np.ndarray) -> list[Time]:
+    """The time of each of ``steps`` in a training episode: the step number, and the latest ``harness.world`` time of
+    the samples of ``used`` up to that step. Each signal of ``used`` has a sample at or before the first step."""
+    latest = np.full(len(steps), np.iinfo(np.int64).min)
+    for signal in used:
+        latest = np.maximum(latest, np.asarray(signal.timestamps(HARNESS_WORLD))[_last_at(signal, steps)])
+    return [
+        Time(**{HARNESS_STEP: int(step), HARNESS_WORLD: int(ns)})
+        for step, ns in zip(steps, np.maximum.accumulate(latest), strict=True)
+    ]
+
+
+def _run(
+    record: Episode,
+    steps: np.ndarray,
+    run: np.ndarray,
+    instruction: str | None,
+    sent: Mapping[str, np.ndarray],
+    observed: Collection[str],
+) -> Episode:
+    """The training episode of the steps ``steps[run]`` of ``record``, whose instruction is ``instruction``. ``sent``
+    gives the mask of the steps that have a sample of each label, and ``observed`` names the observations."""
+    uid = record.meta[META_UID]
+    for label, has in sent.items():
+        if not has[run].all():
+            missing = steps[run][~has[run]][0]
+            raise ValueError(
+                f'In the record {uid}, the label {label!r} has no sample at the step {HARNESS_STEP}={missing}'
+            )
+    signals = record.signals
+    used = [*(name for name in observed if _steps(signals[name])[0] <= steps[run[0]]), *sent]
+    times = _step_times([signals[name] for name in used], steps[run])
+    data = {name: value for name, value in record.static.items() if name != keys.TASK}
+    data[RECORD_UID] = uid
+    if instruction is not None:
+        data[keys.TASK] = instruction
+    data.update({name: signals[name].time[times] for name in used})
+    return EpisodeContainer(data)
+
+
+def _is_observation(name: str, observations: Collection[str]) -> bool:
+    return any(name == base or name.startswith(f'{base}.') for base in observations)
+
+
+def _last_values(record: Episode, name: str, steps: np.ndarray) -> list[Any]:
+    """The last sample of the signal ``name`` of ``record`` at or before each of ``steps``, or ``None`` when the step
+    has none."""
+    if name not in record:
+        return [None] * len(steps)
+    signal = record[name]
+    values = signal.values()
+    return [values[i] if i >= 0 else None for i in _last_at(signal, steps)]
+
+
+def teleoperator_runs(record: Episode, observations: Collection[str], labels: Sequence[str]) -> list[Episode]:
+    """The training episode of each teleoperator run in ``record``, in order. A signal is an observation when its
+    name is one of ``observations``, or one of them with a suffix that starts with ``.``."""
+    if not labels:
+        raise ValueError('The reader takes at least one label')
+    sources = step_sources(record)
+    if MANAGER not in sources:
+        return []
+    signals = record.signals
+    steps = np.arange(len(sources))
+    instructions = _last_values(record, eval_keys.INSTRUCTION, steps)
+    sent = {label: np.isin(steps, _steps(record[label])) for label in labels}
+    observed = [
+        name
+        for name, signal in signals.items()
+        if name not in sent and _is_observation(name, observations) and len(signal)
+    ]
+    return [
+        _run(record, steps, np.fromiter(group, dtype=int), instruction, sent, observed)
+        for (source, instruction), group in groupby(range(len(steps)), key=lambda i: (sources[i], instructions[i]))
+        if source == MANAGER
+    ]
+
+
+class DaggerDataset(Dataset):
+    """The training episodes of the teleoperator runs in ``records``, in order, as ``teleoperator_runs`` makes them,
+    from each record that ``license_rule`` keeps."""
+
+    def __init__(
+        self, records: Dataset, observations: Collection[str], labels: Sequence[str], license_rule: LicenseRule
+    ):
+        self._records = records
+        self._observations = frozenset(observations)
+        self._labels = tuple(labels)
+        self._license_rule = license_rule
+        self._kept = FilterDataset(records, self._licensed)
+
+    def _licensed(self, record: Episode) -> bool:
+        """Whether the license rule keeps ``record``. Log the refused licenses of a record that it drops."""
+        if refused := self._license_rule.refused(record):
+            logging.warning('The license rule drops the record %s: %s', record.meta.get(META_UID), refused)
+        return not refused
+
+    @cached_property
+    def runs(self) -> list[Episode]:
+        return [run for record in self._kept for run in teleoperator_runs(record, self._observations, self._labels)]
+
+    @property
+    def dropped_records(self) -> int:
+        """The number of records that the license rule drops."""
+        return len(self._records) - len(self._kept)
+
+    def __len__(self) -> int:
+        return len(self.runs)
+
+    def _get_episode(self, index: int) -> Episode:
+        return self.runs[index]
