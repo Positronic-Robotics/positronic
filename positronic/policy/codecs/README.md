@@ -78,9 +78,8 @@ construct a fresh instance. Each `RemotePolicy` run builds its own declared stac
 the corresponding receive state. For example, `EncodeVideo` starts each camera stream with a key frame that a
 fresh H.264 decoder can read.
 
-If decoding a request depends on earlier requests, the codec declares `ordered = True`. The remote policy allows
-one inference call in flight for the whole stack. Place the codec inside the inference schedule so its state
-advances only for observations the schedule sends. The server consumes them in order.
+If decoding a request depends on earlier requests, keep the server session's `max_in_flight` at its default of one.
+Place the codec inside the inference schedule so its state advances only for observations the schedule sends.
 
 If the connection drops before the first answer, the client can replay the first encoded observation on a fresh
 session with matching settings. That observation must be sufficient to initialize the receiver. After an answer,
@@ -190,7 +189,7 @@ that path back into model values, such as an RTC prefix.
 |-------|--------------|----------------|
 | [`TransformImages`](image.py) | Resizes RGB images and frame stacks with explicit dimensions and mode. | Limit upload size or match the model’s image preparation. |
 | [`EncodeImages`](image.py) | Inference: JPEG-encodes images recursively, selecting uint8 RGB arrays automatically. Supports explicit paths and JPEG quality. | Reduce network payload size with lossy image compression after preparing the model inputs. |
-| [`EncodeVideo`](image.py) | Inference: encodes the image at each explicit path as one H.264 access unit, one video stream for each path. The receiver decodes each stream in order with `AnnexBDecoder`, so the codec is `ordered`, and a client keeps one call in flight for a stack that holds it. | Send the camera images of a run to a server that keeps a decoder for each stream, such as the teleop service. |
+| [`EncodeVideo`](image.py) | Encodes the image at each path as one H.264 access unit. The receiver decodes each stream in encoding order with `AnnexBDecoder`. | Send the camera images of a run to a server that keeps a decoder for each stream, such as the teleop service. |
 
 Choose `ResizeMode.BOUND` to shrink within bounds, `PAD` to fit and pad to the exact size, or
 `STRETCH` to resize exactly, allowing distortion. Bilinear is the default interpolation;
