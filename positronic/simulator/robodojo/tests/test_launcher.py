@@ -47,7 +47,7 @@ def spawned(monkeypatch, tmp_path):
 
 def test_every_install_runs_in_the_checkout_under_the_pinned_versions(spawned):
     for args, options in spawned.installs:
-        assert args[:2] == ['-c', str(launcher._ROBODOJO_CONSTRAINTS)]
+        assert args[:4] == ['-c', str(launcher._ROBODOJO_CONSTRAINTS), '--override', str(launcher._ROBODOJO_OVERRIDES)]
         assert options['cwd'] == spawned.src
 
 
@@ -101,7 +101,16 @@ def _pins(constraints: Path) -> list[str]:
     return [line for line in lines if line and not line.startswith('#')]
 
 
+def _names(pins: Path) -> list[str]:
+    return [pin.split('=')[0].split('<')[0].split('>')[0] for pin in _pins(pins)]
+
+
 def test_each_package_has_one_constraint():
-    names = [pin.split('=')[0].split('<')[0].split('>')[0] for pin in _pins(launcher._ROBODOJO_CONSTRAINTS)]
+    names = _names(launcher._ROBODOJO_CONSTRAINTS)
 
     assert len(names) == len(set(names))
+
+
+def test_isaac_sims_starlette_overrides_the_pin_of_isaac_lab():
+    # Isaac Lab pins starlette==0.49.1, and Isaac Sim's fastapi takes starlette<0.46: uv resolves neither alone.
+    assert 'starlette==0.45.3' in _pins(launcher._ROBODOJO_OVERRIDES)

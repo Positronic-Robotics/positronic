@@ -34,6 +34,8 @@ _CUROBO_DIR = Path('third_party') / 'curobo'
 # RoboDojo installs on Python 3.11.
 _ROBODOJO_PYTHON = '3.11'
 _ROBODOJO_CONSTRAINTS = Path(__file__).parent / 'robodojo_constraints.txt'
+# The versions that win over a package's own requirement, where RoboDojo's pip install forces a conflict.
+_ROBODOJO_OVERRIDES = Path(__file__).parent / 'robodojo_overrides.txt'
 _TORCH = ('torch', 'torchvision', 'torchaudio')
 _TORCH_INDEX = 'https://download.pytorch.org/whl/cu128'
 _ISAACSIM = 'isaacsim[all,extscache]'
@@ -76,7 +78,7 @@ def _install(src: Path) -> Path:
     venv = src / '.venv'
     python = ensure_venv(venv, _ROBODOJO_PYTHON)
     # uv reads the settings of the project in its working directory, so every install runs in the checkout.
-    pins = ['-c', str(_ROBODOJO_CONSTRAINTS)]
+    pins = ['-c', str(_ROBODOJO_CONSTRAINTS), '--override', str(_ROBODOJO_OVERRIDES)]
     install = partial(uv_pip_install, venv, cwd=src)
     install([*pins, *_TORCH, '--index-url', _TORCH_INDEX])
     install([*pins, _ISAACSIM, '--extra-index-url', _NVIDIA_INDEX])

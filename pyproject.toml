@@ -412,4 +412,5 @@ positronic = [
   "simulator/molmo_spaces/molmo_overrides.txt",
   "simulator/amazon_abc/abc_constraints.txt",
   "simulator/robodojo/robodojo_constraints.txt",
+  "simulator/robodojo/robodojo_overrides.txt",
 ]
