@@ -395,13 +395,13 @@ class _Arm(DriverRun[command.CommandType]):
         max_reference_speed: float,
         max_gripper_point_speed: float | None,
         holds: pimm.SignalEmitter[MoveHold],
-        self_pairs: 'Callable[[], sk.Guard] | None',
+        kinematics_guard: 'Callable[[], sk.Guard] | None',
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=2000)
         self.holds = holds
         # Builds the guard of the arm model, which gives the distance of each self pair; None with no guard. Called at
         # the first self-collision hold only, because `shared-kinematics` ships wheels for Linux only.
-        self._self_pairs = self_pairs
+        self._kinematics_guard = kinematics_guard
         self._robot: pf.Robot | None = None
         # Why the driver has no connection to the arm; None while ``robot`` drives the arm.
         self.disconnect_cause: Exception | None = RuntimeError('the driver has not connected yet')
@@ -787,11 +787,13 @@ class _Arm(DriverRun[command.CommandType]):
 
     def _nearest_self_pair(self, q: np.ndarray) -> SelfPairDistance:
         """The self pair nearest to its least distance at ``q``."""
-        if self._self_pairs is None:
+        if self._kinematics_guard is None:
             raise RuntimeError('the arm counted a self-collision hold with no guard')
-        pairs = self._self_pairs()
-        floors = {pair.name: pairs.self_pair_limit(i) for i, pair in enumerate(pairs.model.self_collision.pairs)}
-        nearest = min(pairs.distances(q).pairs, key=lambda row: row.clearance - floors[row.pair])
+        kinematics = self._kinematics_guard()
+        floors = {
+            pair.name: kinematics.self_pair_limit(i) for i, pair in enumerate(kinematics.model.self_collision.pairs)
+        }
+        nearest = min(kinematics.distances(q).pairs, key=lambda row: row.clearance - floors[row.pair])
         # shared_kinematics names a self pair ``<part>-<part>``, and no part name holds a ``-``
         first, second = nearest.pair.split('-', 1)
         return SelfPairDistance((first, second), float(nearest.clearance))
@@ -1222,11 +1224,11 @@ class Robot(pimm.ControlSystem):
             self._max_reference_speed,
             self._max_gripper_point_speed,
             self.move_holds,
-            None if self._guard is None else functools.cache(functools.partial(self._self_pairs, self._guard)),
+            None if self._guard is None else functools.cache(functools.partial(self._kinematics_guard, self._guard)),
         )
 
     @staticmethod
-    def _self_pairs(guard: Guard) -> 'sk.Guard':
+    def _kinematics_guard(guard: Guard) -> 'sk.Guard':
         """The shared kinematics guard of the arm model of ``guard``, which gives the distance of each self pair."""
         import shared_kinematics as sk  # noqa: PLC0415
 
