@@ -6,7 +6,8 @@ This module must work in RoboDojo's own interpreter without Positronic installed
 The env drives the ``EvalEnv`` as RoboDojo's own eval client does. A reset runs ``EvalEnv.reset`` on the token's
 layout, and then the hooks that RoboDojo's ``run_eval`` runs before the first action. A step is one
 ``take_action_batch``: RoboDojo moves each arm to its joint target over one control period and checks the task. The
-episode ends at RoboDojo's own verdict: the task succeeds, or the episode reaches the task's step limit.
+episode ends at RoboDojo's own verdict: the task succeeds, the episode reaches the task's step limit, or RoboDojo marks
+the episode unstable.
 """
 
 import logging
@@ -55,7 +56,8 @@ class RobodojoEnv(EnvProtocol):
 
     ``eval_env`` builds RoboDojo's ``EvalEnv`` for a task and a layout set. The env builds one when a reset names
     another task or layout set than the env it holds. ``unstable_layout`` is the exception of RoboDojo's stability
-    check. A layout that fails the check ends its episode at the first step with ``keys.FAULT_UNSTABLE_LAYOUT``.
+    check. A layout that fails the check ends its episode at the first step with ``keys.FAULT_UNSTABLE_LAYOUT``. An
+    episode that RoboDojo marks unstable after a step ends with the same fault.
     """
 
     def __init__(self, root: Path, eval_env: Callable[[str, int], Any], unstable_layout: type[Exception]):
@@ -104,7 +106,8 @@ class RobodojoEnv(EnvProtocol):
         native = self._native
         if self._fault is None:
             native.take_action_batch([self._native_action(action)], env_idx_list=[_ENV])
-            self._fault = self._arm_fault()
+            # RoboDojo's ``run_eval`` leaves an env that it marks unstable out of its count, as it does at reset.
+            self._fault = keys.FAULT_UNSTABLE_LAYOUT if _ENV in native.unstable_envs else self._arm_fault()
         ended = bool(native.end_flag[_ENV]) or self._fault is not None
         slot = {
             protocol.FRAME_OBS: self._observe(native.get_obs_batch(env_idx_list=[_ENV])[0]),

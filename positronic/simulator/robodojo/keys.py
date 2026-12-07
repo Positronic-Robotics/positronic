@@ -30,8 +30,8 @@ TOKEN_TASK = 'task'
 TOKEN_LAYOUT_SET = 'layout_set'
 TOKEN_LAYOUT = 'layout'
 
-# The fault of an episode whose layout fails RoboDojo's stability check. RoboDojo's own eval leaves such a layout out
-# of its count.
+# The fault of an episode that RoboDojo finds unstable: at reset, the layout fails RoboDojo's stability check; after a
+# step, the task marks the episode unstable. RoboDojo's own eval leaves such a layout out of its count.
 FAULT_UNSTABLE_LAYOUT = 'unstable_layout'
 
 # The arms of the robot, as the wire names them: the prefix of RoboDojo's arm names (``left_arm``, ``right_arm``).

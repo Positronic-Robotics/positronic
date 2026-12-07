@@ -74,9 +74,9 @@ class _RobotManager:
 class _EvalEnv:
     """Stands in for RoboDojo's ``EvalEnv``: each action lands its joint and gripper targets at once."""
 
-    def __init__(self, task: str, layout_set: int, *, unstable: set[int], succeed_at: int | None, robots):
+    def __init__(self, task: str, layout_set: int, *, unstable: set[int], succeed_at, unstable_at, robots):
         self.task, self.layout_set = task, layout_set
-        self.unstable, self.succeed_at = unstable, succeed_at
+        self.unstable, self.succeed_at, self.unstable_at = unstable, succeed_at, unstable_at
         self.robot_manager = _RobotManager(robots)
         self.obs_manager = SimpleNamespace(collect_interval=10.0)
         self.dt = 0.004
@@ -94,6 +94,7 @@ class _EvalEnv:
         self.calls.append('reset')
         self.sim = object()
         self.end_flag, self.success, self.count = [False], [True], 0
+        self.unstable_envs: set[int] = set()
         if seed[0] in self.unstable:
             self.end_flag, self.success = [True], [False]
             raise _Unstable
@@ -122,7 +123,11 @@ class _EvalEnv:
             if robot.gripper_move['sign'] != 1:
                 opening = 1.0 - opening
             joints[0, _JOINTS] = opening * (_GRIPPER_HIGH - _GRIPPER_LOW) + _GRIPPER_LOW
-        if self.count == self.succeed_at:
+        if self.count == self.unstable_at:
+            # RoboDojo's ``mark_env_unstable``.
+            self.end_flag, self.success = [True], [False]
+            self.unstable_envs.add(0)
+        elif self.count == self.succeed_at:
             self.end_flag = [True]
         elif self.count >= self.step_lim:
             self.end_flag, self.success = [True], [False]
@@ -139,13 +144,16 @@ class _Interact(_EvalEnv):
 def make_env():
     """A ``RobodojoEnv`` over stand-in ``EvalEnv`` objects, and the list of the ``EvalEnv`` objects that it built."""
 
-    def make(*, unstable=(), succeed_at=None, env_class=_EvalEnv, robots=None):
+    def make(*, unstable=(), succeed_at=None, unstable_at=None, env_class=_EvalEnv, robots=None):
         built: list[_EvalEnv] = []
 
         def build(task: str, layout_set: int) -> _EvalEnv:
             arms = robots if robots is not None else [_robot('left'), _robot('right')]
-            built.append(env_class(task, layout_set, unstable=set(unstable), succeed_at=succeed_at, robots=arms))
-            return built[-1]
+            native = env_class(
+                task, layout_set, unstable=set(unstable), succeed_at=succeed_at, unstable_at=unstable_at, robots=arms
+            )
+            built.append(native)
+            return native
 
         return RobodojoEnv(Path('/robodojo'), build, _Unstable), built
 
@@ -315,6 +323,17 @@ def test_an_unstable_layout_ends_its_episode_at_the_first_step_with_a_fault(make
     assert result[protocol.FRAME_FAULT] == keys.FAULT_UNSTABLE_LAYOUT
     assert built[0].actions == []
     assert 'run_reward' not in built[0].calls
+
+
+def test_an_episode_that_robodojo_marks_unstable_after_a_step_ends_with_a_fault(make_env):
+    env, _ = make_env(unstable_at=2)
+    env.reset(_token())
+
+    results = [_slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)})) for _ in range(2)]
+
+    assert not results[0][protocol.FRAME_DONE]
+    assert results[1][protocol.FRAME_DONE] and not results[1][protocol.FRAME_SUCCESS]
+    assert results[1][protocol.FRAME_FAULT] == keys.FAULT_UNSTABLE_LAYOUT
 
 
 def test_the_next_layout_after_an_unstable_one_runs_its_episode(make_env):
