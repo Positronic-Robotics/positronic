@@ -13,6 +13,7 @@ from positronic.drivers.roboarm import command as roboarm_command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.ik import _prepare_spec
 from positronic.drivers.roboarm.models import GRIPPER_SITE, bundled_panda_model
+from positronic.drivers.utils import MoveStatus
 from positronic.geom import Transform3D
 from positronic.simulator.mujoco.sim import SCENE_XML, MujocoSim
 from positronic.simulator.mujoco.transforms import MujocoSceneTransform
@@ -52,7 +53,7 @@ def test_a_sync_move_travels_the_arm_to_the_joints_it_asks_for():
 
         answer = move(roboarm_command.JointPosition(target))
 
-        assert _answered(scheduler, answer, _turns(sim, 5.0)).result() is None
+        assert _answered(scheduler, answer, _turns(sim, 5.0)).result() is MoveStatus.ARRIVED
         np.testing.assert_allclose(state.value.q, target, atol=sim._MOVE_TOL)
 
 

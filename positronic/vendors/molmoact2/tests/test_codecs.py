@@ -66,7 +66,10 @@ def test_observation_packs_left_arm_first_with_vendor_grip_widths():
 def test_action_splits_into_per_arm_joint_commands_and_positronic_grips():
     vector = np.concatenate([np.arange(6), [1.0], np.arange(6, 12), [0.25]]).astype(np.float32)
 
-    decoded = yam_bimanual.instantiate().decode({ACTION: vector})
+    decoded = yam_bimanual.instantiate().decode({
+        keys.arm_channel(ACTION, keys.LEFT_ARM): vector[:7],
+        keys.arm_channel(ACTION, keys.RIGHT_ARM): vector[7:],
+    })
 
     left, right = decoded['robot_command.left'], decoded['robot_command.right']
     assert isinstance(left, command.JointPosition) and isinstance(right, command.JointPosition)

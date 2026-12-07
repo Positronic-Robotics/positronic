@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from platform_client import config
 from platform_client.client import API_KEY_ENV, API_URL_ENV
 from platform_client.config import (
     CONFIG_DIR_ENV,
@@ -53,7 +55,7 @@ def test_a_torn_write_leaves_the_previous_record_whole(tmp_path: Path, record: C
     def fails(*args, **kwargs):
         raise OSError('disk full')
 
-    monkeypatch.setattr(os, 'replace', fails)
+    monkeypatch.setattr(config, 'os', SimpleNamespace(**(vars(os) | {'replace': fails})))
     with pytest.raises(OSError, match='disk full'):
         write_config(tmp_path, Config(platform_url='https://other.test', api_key=ApiKey('second')))
 

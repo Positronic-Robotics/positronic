@@ -23,3 +23,7 @@ the safe path out of it.
 
 Do not raise a violation when the offending line or its enclosing block carries a
 `# rules-allow: <rule-id> — <reason>` comment for that rule.
+
+When the diff changes an API that `utilities/api_owner_review.toml` guards, also check it against the
+section "Before you change a guarded API" of `utilities/API_OWNER_REVIEW.md`. Report each shape that
+section refuses as a review comment, and name the existing API that can do the work.

@@ -30,14 +30,27 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 import hook_payload
+from bash_command import (
+    GH_HELP_FLAGS,
+    GH_REPO_ENV,
+    GH_REPO_FLAGS,
+    SUBST,
+    Tool,
+    expand_home,
+    find_tool,
+    gh_repo_values,
+    parse_invocations,
+    split_commands,
+    strip_heredoc_bodies,
+    subcommand,
+)
+from github_repository import gh_repo_slug, mcp_slug, repo_slug
 
 DENY_TAIL = (
     ' Merging to main requires a PR and an explicit human/operator command — a named human must run the merge'
@@ -96,18 +109,8 @@ STACK_LOOKUP_MSG = (
     ' Get the stack from GitHub before you try the merge again.'
 )
 
-# git global options that consume the following argument in their space-separated form
-GIT_ARG_OPTS = {'-C', '-c', '--namespace', '--git-dir', '--work-tree', '--super-prefix', '--exec-path'}
 # git-push options that consume the following argument in their space-separated form
 PUSH_ARG_OPTS = {'--receive-pack', '--exec', '--push-option', '-o'}
-BOUNDARY_TOKENS = {';', '&', '|', '&&', '||'}
-GROUP_TOKENS = {'(', ')', '{', '}'}
-# git global options that redirect it onto ANOTHER repo than cwd/-C imply; resolving them is more
-# trouble than it's worth, so their presence poisons the invocation's dir (fail closed).
-GIT_DIR_REDIRECT_OPTS = ('--git-dir', '--work-tree', '--namespace')
-# Sentinel for a command-substitution word (`` `…` ``): its runtime value is unknown, so it
-# poisons whatever it appears in — a cd's target, a push's refspec.
-SUBST = '\x00subst'
 
 GUARDED_BRANCH = 'main'
 
@@ -115,164 +118,28 @@ GUARDED_BRANCH = 'main'
 # `HEAD:main`, `origin/main`, `main:other` — but not `mainline` or `feature/main2`.
 MAIN_REF_RE = re.compile(rf'(^|[:/+]){re.escape(GUARDED_BRANCH)}(?![\w/\-])')
 
-# gh's own name for the variable that selects a repository, read from the command and from the
-# environment — two places that have to agree with gh and with each other.
-GH_REPO_ENV = 'GH_REPO'
-
-# A heredoc opener whose delimiter is QUOTED — `<<'EOF'`, `<<"EOF"`, `<<-'EOF'`. The quoting is
-# what makes the body inert: it suppresses every expansion, so the text cannot execute.
-HEREDOC_QUOTED_RE = re.compile(r"""<<(-?)\s*(['"])(\w+)\2""")
-
-
-def repo_slug(url: str) -> str:
-    """owner/repo from a remote URL, ssh or https form; empty when there is none.
-
-    GitHub owner/repo are case-insensitive, so the slug is casefolded — two clones of the same
-    repo whose remotes differ only in casing must compare equal.
-    """
-    url = re.sub(r'\.git/?$', '', url or '')
-    m = re.search(r'[:/]([^/:]+/[^/:]+)$', url)
-    return m.group(1).casefold() if m else ''
-
 
 class GitInfo:
     """Read-only git state queries, faked in tests."""
 
-    def _run(self, dirpath: str, *args: str) -> str:
+    def _run(self, dirpath: Path, *args: str) -> str:
         try:
             r = subprocess.run(['git', '-C', dirpath, *args], capture_output=True, text=True, timeout=5)
         except (OSError, subprocess.SubprocessError):
             return ''
         return r.stdout.strip() if r.returncode == 0 else ''
 
-    def branch(self, dirpath: str) -> str:
+    def branch(self, dirpath: Path) -> str:
         return self._run(dirpath, 'branch', '--show-current')
 
-    def remote_url(self, dirpath: str, name: str) -> str:
+    def remote_url(self, dirpath: Path, name: str) -> str:
         return self._run(dirpath, 'remote', 'get-url', name)
 
-    def origin_url(self, dirpath: str) -> str:
+    def origin_url(self, dirpath: Path) -> str:
         return self.remote_url(dirpath, 'origin')
 
-    def config(self, dirpath: str, key: str) -> str:
+    def config(self, dirpath: Path, key: str) -> str:
         return self._run(dirpath, 'config', '--get', key)
-
-
-@dataclass
-class Invocation:
-    kind: str  # 'git' | 'gh'
-    words: list[str]  # tokens after the git/gh word
-    dir: str | None  # effective working dir; None = unresolvable -> guarded
-
-
-def _expand(path: str) -> str:
-    return os.path.expanduser(path) if path.startswith('~') else path
-
-
-def _cd_target(args: list[str], cur: str | None, path_exists) -> str | None:
-    """Dir after a `cd …` segment. `cd -`, flags, unexpanded variables, and targets that do not
-    exist all -> None (guarded): a failed `cd` leaves the shell in the ORIGINAL dir, so a later
-    command runs there, not at the missing target."""
-    if not args:
-        return os.path.expanduser('~')
-    target = args[0]
-    if target.startswith('-') or '$' in target or '`' in target:
-        return None
-    target = _expand(target)
-    if not os.path.isabs(target):
-        if cur is None:
-            return None
-        target = os.path.join(cur, target)
-    return target if path_exists(target) else None
-
-
-def _apply_dash_c(words: list[str], base: str | None) -> str | None:
-    """Apply `-C` values the way git composes them (a relative -C chains onto the previous).
-
-    `--git-dir` / `--work-tree` / `--namespace` redirect git onto a different repo than cwd
-    implies; rather than resolve them, their presence poisons the dir so the invocation is
-    guarded regardless of where it was launched.
-    """
-    i = 0
-    while i < len(words):
-        w = words[i]
-        if w in GIT_DIR_REDIRECT_OPTS or w.startswith(tuple(o + '=' for o in GIT_DIR_REDIRECT_OPTS)):
-            return None
-        if w == '-C':
-            if i + 1 >= len(words) or '$' in words[i + 1] or words[i + 1] == SUBST:
-                return None
-            val = _expand(words[i + 1])
-            if os.path.isabs(val):
-                base = val
-            elif base is not None:
-                base = os.path.join(base, val)
-            i += 2
-            continue
-        i += 1
-    return base
-
-
-def _strip_heredoc_bodies(cmd: str) -> str:
-    """`cmd` with the bodies of quoted-delimiter heredocs removed.
-
-    A heredoc body is stdin DATA, never command words — but the tokenizer reads it as words
-    anyway, so a single apostrophe in a commit message ("don't") leaves the whole command
-    unparseable and every invocation in it falls back to guarded. That refused pushes to
-    entirely different repos.
-
-    Dropping the body loses nothing analyzable, because a QUOTED delimiter suppresses every
-    expansion: the text reaches the command literally and cannot execute, so a backtick in such
-    a body is prose rather than a substitution. Unquoted `<<EOF` is deliberately left in place —
-    its body DOES expand `$(…)`, so it keeps failing closed.
-    """
-    lines = cmd.split('\n')
-    kept: list[str] = []
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        kept.append(line)
-        i += 1
-        for dash, _quote, delim in HEREDOC_QUOTED_RE.findall(line):
-            while i < len(lines):
-                # `<<-` lets the terminator be indented with tabs.
-                terminator = lines[i].lstrip('\t') if dash else lines[i]
-                i += 1
-                if terminator == delim:
-                    break
-    return '\n'.join(kept)
-
-
-def _segments(cmd: str) -> list[list[str]]:
-    """Quote-aware token lists for each simple-command segment, with `<group>` marker segments.
-
-    Splits on ; & | && || and on newlines between tokens. Grouping tokens ( ) { } become
-    `['<group>']` markers — a `cd` inside a subshell may not apply to later segments, so the
-    walker poisons its dir tracking there. A word carrying a backtick command substitution is
-    replaced in place by the SUBST sentinel (its runtime value is unknown). Raises ValueError
-    on unbalanced quoting.
-    """
-    lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
-    lex.whitespace_split = True
-    segments: list[list[str]] = [[]]
-    prev_lineno = lex.lineno
-    while True:
-        tok = lex.get_token()
-        if tok is None:
-            break
-        if lex.lineno != prev_lineno:
-            # A lineno bump larger than the newlines inside the token itself means a newline
-            # separated this token from the previous one — a segment boundary.
-            if lex.lineno - prev_lineno > tok.count('\n'):
-                segments.append([])
-            prev_lineno = lex.lineno
-        if tok in BOUNDARY_TOKENS:
-            segments.append([])
-        elif tok in GROUP_TOKENS:
-            segments.append(['<group>'])
-            segments.append([])
-        else:
-            segments[-1].append(SUBST if '`' in tok else tok)
-    return [s for s in segments if s]
 
 
 def _substitution_bodies(cmd: str) -> list[str]:  # noqa: C901
@@ -317,79 +184,6 @@ def _substitution_bodies(cmd: str) -> list[str]:  # noqa: C901
                 continue
         i += 1
     return bodies
-
-
-def _find_tool(seg: list[str]) -> tuple[int, str | None]:
-    """First token in `seg` that invokes git/gh, matched by BASENAME so a path-qualified form
-    (`/usr/bin/git`, `sudo … git`) is recognized. Returns (index, 'git'|'gh') or (-1, None)."""
-    for i, tok in enumerate(seg):
-        if tok in ('<group>', SUBST):
-            continue
-        if os.path.basename(tok) in ('git', 'gh'):
-            return i, os.path.basename(tok)
-    return -1, None
-
-
-def _parse_lossy(cmd: str) -> list[Invocation]:
-    """Fallback for unparseable quoting (e.g. a heredoc body with a stray apostrophe).
-
-    Coarse operator-split scan; every invocation gets a None dir, so it stays guarded.
-    """
-    invs = []
-    for chunk in re.split(r'[;&|\n]+', cmd):
-        m = re.search(r'(?:^|[^\w-])(?:\S*/)?(git|gh)\s+(\S.*)', chunk)
-        if m:
-            invs.append(Invocation(m.group(1), m.group(2).split(), None))
-    return invs
-
-
-def parse_invocations(cmd: str, cwd: str, path_exists=os.path.isdir) -> list[Invocation]:
-    cmd = _strip_heredoc_bodies(cmd)
-    try:
-        segments = _segments(cmd)
-    except ValueError:
-        return _parse_lossy(cmd)
-    invs = []
-    cur: str | None = cwd
-    for seg in segments:
-        if seg == ['<group>']:
-            # A subshell / brace group breaks the linear cd model: `cd /a && (cd /b && git push)`
-            # runs the push from /b, not /a. Poison the tracked dir; an absolute -C or a later
-            # plain absolute cd re-establishes certainty.
-            cur = None
-            continue
-        has_subst = SUBST in seg
-        if os.path.basename(seg[0]) == 'cd':
-            # A cd whose target is a command substitution goes to an unknown dir.
-            cur = None if has_subst else _cd_target(seg[1:], cur, path_exists)
-            continue
-        idx, kind = _find_tool(seg)
-        if kind:
-            words = seg[idx + 1 :]
-            invs.append(Invocation(kind, words, _apply_dash_c(words, cur) if kind == 'git' else cur))
-        if has_subst:
-            # A command substitution anywhere in this segment may have changed the dir for the
-            # segments that follow.
-            cur = None
-    return invs
-
-
-def _subcmd(words: list[str]) -> tuple[str, list[str]]:
-    """The invocation's real subcommand (skipping git's global options) and the words after it."""
-    i = 0
-    while i < len(words):
-        w = words[i]
-        if w in GIT_ARG_OPTS:
-            i += 2
-            continue
-        if w.startswith('-'):
-            i += 1
-            continue
-        w = re.sub(r'[)}].*$', '', w)  # lossy parses can leave a closing delimiter glued on
-        if w:
-            return w, words[i + 1 :]
-        i += 1
-    return '', []
 
 
 MERGE_ALLOW_DIR = Path('/var/lib/relay/merge_allows')
@@ -580,17 +374,9 @@ REPOSITORY_LOOKUP_MSG = (
 GITHUB_MCP_PREFIX = 'mcp__github__'
 MERGE_VERB = 'merge'
 BRANCH_VERB = 'branch'
-MCP_OWNER = 'owner'
-MCP_REPO = 'repo'
 MCP_BRANCH = 'branch'
 MCP_MESSAGE = 'message'
 MCP_PULL_NUMBER = 'pullNumber'
-
-
-def _mcp_slug(arguments: dict) -> str:
-    """`owner/repo` the call names, casefolded; '' when it names neither."""
-    owner, repo = str(arguments.get(MCP_OWNER) or ''), str(arguments.get(MCP_REPO) or '')
-    return f'{owner}/{repo}'.casefold() if owner and repo else ''
 
 
 def _mcp_pull_number(arguments: dict) -> int | None:
@@ -621,7 +407,7 @@ def analyze_mcp(
     if not tool.startswith(GITHUB_MCP_PREFIX):
         return None
     verb = tool.removeprefix(GITHUB_MCP_PREFIX)
-    guarded_slug, slug = guarded_slug.casefold(), _mcp_slug(arguments)
+    guarded_slug, slug = guarded_slug.casefold(), mcp_slug(arguments)
     if MERGE_VERB in verb:
         if slug and guarded_slug and slug != guarded_slug and not _names_guarded(slug, guarded_slug, canonical):
             return None
@@ -653,7 +439,7 @@ def _carries_substitution(cmd: str) -> bool:
     in the same segment as the one it feeds, where only the first tool word is ever read.
     """
     try:
-        segments = _segments(_strip_heredoc_bodies(cmd))
+        segments = split_commands(strip_heredoc_bodies(cmd))
     except ValueError:
         return True
     return any(word == SUBST or '<(' in word or '>(' in word for segment in segments for word in segment)
@@ -756,7 +542,7 @@ def _builds_arguments(words: list[str]) -> bool:
 def _raw_segments(cmd: str) -> list[list[str]]:
     """`cmd`'s commands as raw words, quoting kept. Raises ValueError on unbalanced quoting."""
     segments: list[list[str]] = [[]]
-    for w in _raw_words(_strip_heredoc_bodies(cmd)):
+    for w in _raw_words(strip_heredoc_bodies(cmd)):
         segments.append([]) if w in COMMAND_SEPARATORS else segments[-1].append(w)
     return segments
 
@@ -776,21 +562,7 @@ def _carries_expansion(cmd: str) -> bool:
     return any(_builds_arguments(s) for s in segments if any(os.path.basename(w) == 'gh' for w in s))
 
 
-def _sets_gh_repo(cmd: str) -> bool:
-    """Whether `cmd` sets `GH_REPO` for anything it runs.
-
-    The shell removes quotes before it reads an assignment, so `G''H_REPO=x` sets the variable
-    while the raw text never spells its name. Quoting the tokenizer cannot read is itself an
-    answer of yes, since what it hides could be the assignment.
-    """
-    try:
-        segments = _segments(_strip_heredoc_bodies(cmd))
-    except ValueError:
-        return True
-    return any(word.startswith(GH_REPO_ENV + '=') for segment in segments for word in segment)
-
-
-def _gh_repo(explicit: str, inv_dir: str | None, git: GitInfo, cmd: str, gh_repo_env: str) -> str:
+def _gh_repo(explicit: str, inv_dir: Path | None, git: GitInfo, cmd: str, gh_repo_env: str) -> str:
     """The repository a `gh` invocation acts on, or '' when that cannot be established.
 
     `-R` names it outright, and `GH_REPO` does the same from the environment — which is not
@@ -798,17 +570,13 @@ def _gh_repo(explicit: str, inv_dir: str | None, git: GitInfo, cmd: str, gh_repo
     the repository from the working directory, which is why an unresolvable directory gives up
     too: a merge is not this repository's just because nothing said otherwise.
     """
-    if gh_repo_env or _sets_gh_repo(cmd):
+    if gh_repo_env or gh_repo_values(cmd):
         return ''
     if explicit:
         return explicit.casefold()
     return repo_slug(git.origin_url(inv_dir)) if inv_dir is not None else ''
 
 
-# gh's own spellings of the flag that selects a repository.
-GH_REPO_FLAGS = ('-R', '--repo')
-# Asking for help makes gh print it and merge nothing.
-GH_HELP_FLAGS = ('--help', '-h')
 # `gh pr merge` flags that consume the following argument, so its value is never the pull
 # request being merged: `gh pr merge --subject 566 999` merges 999.
 GH_MERGE_VALUE_FLAGS = frozenset({
@@ -879,8 +647,6 @@ def _gh_pr_merge(words: list[str]) -> tuple[bool, int | None, str]:
     return True, int(target) if target.isdigit() else None, repo
 
 
-# The `-R` value read as another repository. gh accepts other spellings too; they stay guarded.
-GH_REPO_SELECTOR_RE = re.compile(r'(?:https?://)?(?:github\.com/)?([\w.-]+/[\w.-]+?)(?:\.git)?/?', re.IGNORECASE)
 # The flags the exact form takes after `pr merge <number>`, each with the name it is counted under:
 # one merge method, each other flag at most once, `-R` exactly once.
 EXACT_MERGE_FLAGS: dict[str, str] = {
@@ -916,13 +682,13 @@ def _repository_of_exact_merge_form(words: list[str]) -> str:
             if value is None:
                 return ''
         seen[name] = value
-    m = GH_REPO_SELECTOR_RE.fullmatch(seen.get(GH_REPO_FLAGS[-1], ''))
-    return m.group(1).casefold() if m else ''
+    # gh accepts other spellings of the `-R` value too. They give '', so the merge stays guarded.
+    return gh_repo_slug(seen.get(GH_REPO_FLAGS[-1], ''))
 
 
 def _substitutions_as_words(cmd: str) -> str:
     """`cmd` with each command substitution replaced by one SUBST word, so a tokenizer keeps it inside its word."""
-    cmd = _strip_heredoc_bodies(cmd)
+    cmd = strip_heredoc_bodies(cmd)
     for body in _substitution_bodies(cmd):
         cmd = cmd.replace(f'$({body})', SUBST).replace(f'`{body}`', SUBST)
     return cmd
@@ -934,13 +700,13 @@ def _merge_runs_alone(cmd: str) -> bool:
     A substitution may only `cat` files, which is how a token reaches `GH_TOKEN=$(cat …)`.
     """
     try:
-        bodies = _substitution_bodies(_strip_heredoc_bodies(cmd))
-        if any([os.path.basename(s[0]) for s in _segments(body)] != ['cat'] for body in bodies):
+        bodies = _substitution_bodies(strip_heredoc_bodies(cmd))
+        if any([os.path.basename(s[0]) for s in split_commands(body)] != ['cat'] for body in bodies):
             return False
-        segments = _segments(_substitutions_as_words(cmd))
+        segments = split_commands(_substitutions_as_words(cmd))
     except ValueError:
         return False
-    gh_segments = [s for s in segments if _find_tool(s)[1] == 'gh']
+    gh_segments = [s for s in segments if find_tool(s)[1] is Tool.GH]
     return len(gh_segments) == 1 and all(s in gh_segments or os.path.basename(s[0]) == 'cd' for s in segments)
 
 
@@ -972,7 +738,7 @@ def _is_exact_merge_in_another_repository(
     Any substitution, expansion or `GH_REPO` can still select the guarded repository, so each one says no.
     The merge runs alone, as a guarded one must, so one command makes only the two lookups of one merge.
     """
-    if gh_repo_env or _sets_gh_repo(cmd) or _carries_substitution(cmd) or _carries_expansion(cmd):
+    if gh_repo_env or gh_repo_values(cmd) or _carries_substitution(cmd) or _carries_expansion(cmd):
         return False
     if not (_merge_runs_alone(cmd) and _runs_gh_directly(cmd)):
         return False
@@ -982,7 +748,7 @@ def _is_exact_merge_in_another_repository(
     return not _names_guarded(repo, guarded_slug, canonical)
 
 
-def _push_dest_slug(inv_dir: str | None, rest: list[str], git: GitInfo) -> str:  # noqa: C901
+def _push_dest_slug(inv_dir: Path | None, rest: list[str], git: GitInfo) -> str:  # noqa: C901
     """Destination slug of one push invocation, resolved from the repo it runs in.
 
     The `<repository>` positional (or `--repo=`) may be a URL (slugged directly), a local path
@@ -1026,7 +792,8 @@ def _push_dest_slug(inv_dir: str | None, rest: list[str], git: GitInfo) -> str: 
     if remote.startswith('file://'):
         remote = remote[len('file://') :]
     if remote.startswith(('/', './', '../', '~')):
-        return repo_slug(git.origin_url(_expand(remote)))
+        # git reads a relative path from the directory the push runs in.
+        return repo_slug(git.origin_url(inv_dir / expand_home(remote))) if inv_dir is not None else ''
     if '://' in remote or re.match(r'^[^/\s]+@[^/\s]+:', remote):
         return repo_slug(remote)
     if inv_dir is None:
@@ -1036,7 +803,7 @@ def _push_dest_slug(inv_dir: str | None, rest: list[str], git: GitInfo) -> str: 
 
 def analyze(  # noqa: C901
     cmd: str,
-    cwd: str,
+    cwd: Path,
     guarded_slug: str,
     git: GitInfo,
     path_exists=os.path.isdir,
@@ -1054,7 +821,7 @@ def analyze(  # noqa: C901
     # invocation hidden inside `` `…` `` / `$(…)` must be analyzed too. Bounded recursion depth
     # guards against pathological nesting.
     if _depth < 8:
-        for body in _substitution_bodies(_strip_heredoc_bodies(cmd)):
+        for body in _substitution_bodies(strip_heredoc_bodies(cmd)):
             deny = analyze(
                 body,
                 cwd,
@@ -1072,15 +839,15 @@ def analyze(  # noqa: C901
             if deny:
                 return deny
     invs = parse_invocations(cmd, cwd, path_exists)
-    git_invs = [(inv, *_subcmd(inv.words)) for inv in invs if inv.kind == 'git']
+    git_invs = [(inv, *subcommand(inv.words)) for inv in invs if inv.kind is Tool.GIT]
 
-    def exempt(inv_dir: str | None) -> bool:
+    def exempt(inv_dir: Path | None) -> bool:
         if not guarded_slug or inv_dir is None:
             return False
         slug = repo_slug(git.origin_url(inv_dir))
         return bool(slug) and slug != guarded_slug
 
-    def on_main(inv_dir: str | None) -> bool:
+    def on_main(inv_dir: Path | None) -> bool:
         return True if inv_dir is None else git.branch(inv_dir) == GUARDED_BRANCH
 
     def switches_to_main() -> bool:
@@ -1091,12 +858,12 @@ def analyze(  # noqa: C901
             for inv, sub, rest in git_invs
         )
 
-    def targets_main(inv_dir: str | None) -> bool:
+    def targets_main(inv_dir: Path | None) -> bool:
         return on_main(inv_dir) or switches_to_main()
 
     pending_merge = None
     for inv in invs:
-        if inv.kind != 'gh' or _is_exact_merge_in_another_repository(
+        if inv.kind is not Tool.GH or _is_exact_merge_in_another_repository(
             inv.words, guarded_slug, cmd, gh_repo_env, canonical
         ):
             continue
@@ -1231,7 +998,7 @@ def main() -> int:
         # The raw text is searched for the MCP prefix, since the tool name is unreadable too.
         return _refuse(MCP_UNREADABLE_MSG) if GITHUB_MCP_PREFIX in raw else 0
     git = GitInfo()
-    guarded_slug = repo_slug(git.origin_url(os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd()))
+    guarded_slug = repo_slug(git.origin_url(Path(os.environ.get('CLAUDE_PROJECT_DIR') or Path.cwd())))
     tool = hook_payload.tool_name(payload)
     if tool.startswith(GITHUB_MCP_PREFIX):
         try:
@@ -1244,9 +1011,8 @@ def main() -> int:
     cmd = hook_payload.command(payload)
     if not cmd:
         return 0
-    cwd = payload.get(hook_payload.CWD) or os.getcwd()
     try:
-        deny = analyze(cmd, cwd, guarded_slug, git, gh_repo_env=os.environ.get(GH_REPO_ENV, ''))
+        deny = analyze(cmd, hook_payload.cwd(payload), guarded_slug, git, gh_repo_env=os.environ.get(GH_REPO_ENV, ''))
     except RepositoryLookupError as e:
         deny = REPOSITORY_LOOKUP_MSG.format(reason=e)
     return _refuse(deny) if deny else 0

@@ -26,15 +26,16 @@ from positronic.offboard.client import (
     UPLINK_MS,
     InferenceClient,
     InferenceSession,
+    server_compute_ms,
 )
 from positronic.policy import keys as policy_keys
 
-from .arrival import transform_frames_on_arrival
 from .base import Policy, PolicyRun, Processor, Runtime, Step
 from .codecs import PolicyCommandError
 from .codecs.action import JointPositionAction
 from .compatibility import from_v1_spec
-from .executor import ExecutionRuntime
+from .executor import ExecutionRuntime, report_server_time
+from .needs import joined_needs_entry
 from .spec import from_spec
 
 
@@ -73,17 +74,21 @@ def round_trip(
 ) -> list[dict[str, Any]] | dict[str, Any]:
     """One inference over the wire, timed as the ``policy.infer`` span.
 
-    Image preparation has its own span; the inference span covers only the server round trip.
+    Image preparation has its own span; the inference span covers only the server round trip. The server's own
+    compute time, where it reports one, goes to ``report_server_time``.
     """
     with telemetry.span(telemetry_keys.SPAN_POLICY_PREPARE):
         prepared = prepare_obs(obs, compress_images, jpeg_quality)
     with telemetry.span(telemetry_keys.SPAN_POLICY_INFER) as span:
         try:
-            return session.infer(prepared)
+            answer = session.infer(prepared)
         finally:
             served = {f'{telemetry_keys.ATTR_SERVED_PREFIX}{k}': v for k, v in session.served_timing.items()}
             alone = {} if session.sent_alone is None else {telemetry_keys.ATTR_WIRE_SENT_ALONE: session.sent_alone}
             telemetry.set_attrs(span, **served, **_network_attrs(session.wire_timing), **alone)
+    if (compute_ms := server_compute_ms(session.served_timing)) is not None:
+        report_server_time(compute_ms / 1e3)
+    return answer
 
 
 def declared_stack(meta: cabc.Mapping[str, Any], protocol_version: ProtocolVersion) -> Processor:
@@ -103,7 +108,7 @@ def declared_stack(meta: cabc.Mapping[str, Any], protocol_version: ProtocolVersi
         raise PolicyCommandError(f'This client cannot build the client stack that the server declares: {e!r}') from e
     if not isinstance(stack, Processor):
         raise PolicyCommandError('The declared client stack must be a processor')
-    return transform_frames_on_arrival(stack)
+    return stack
 
 
 logger = logging.getLogger(__name__)
@@ -164,7 +169,8 @@ class RemotePolicy(Policy):
     connection, and the run waits for that close only up to a bound. The declared stack determines when client
     codecs run. ``meta`` holds only the client's own values. Each run records the server's values in the episode
     metadata before its first yield, with the frames that the server and its declared stack state as ``EE_FRAMES``,
-    and the ID of the session that serves the episode as ``SESSION_ID``.
+    the needs that they state as ``NEEDS``, and the ID of the session that serves the episode as ``SESSION_ID``. A
+    server that states usage gives the totals of its latest answer as ``USAGE``.
     ``wait_for_server`` waits for the server without a session. A caller that starts a run itself may pass it
     ``cancelled`` (``runtime.start(policy, cancelled=...)``), which ends the session opening as
     ``InferenceClient.new_session`` reads it: the run then raises ``SessionOpeningCancelled``.
@@ -230,8 +236,11 @@ class RemotePolicy(Policy):
                 stack = declared_stack(server_meta, session.protocol_version)
                 execution = ExecutionRuntime(runtime, max_in_flight=1 if stack.ordered else session.max_in_flight)
                 stack_meta = dict(stack.meta())
-                # The declared stack runs on this client under every protocol, so its frames count for each server.
+                # The declared stack runs on this client under every protocol, so its frames and its needs count for
+                # each server.
                 stack_frames = stack_meta.pop(roboarm_keys.EE_FRAMES, {})
+                needs = joined_needs_entry(server_meta, stack_meta)
+                stack_meta.pop(policy_keys.NEEDS, None)
                 client_meta = stack_meta if session.protocol_version is ProtocolVersion.V3 else {}
                 # Either side of the server's deployment may state the frames, so the run records both as one entry
                 # keyed by pose signal.
@@ -243,7 +252,7 @@ class RemotePolicy(Policy):
                 raise
             except Exception as e:
                 raise PolicyCommandError(f'This client cannot use the metadata that the server states: {e!r}') from e
-            episode_meta: dict[str, Any] = {**client_meta, policy_keys.SERVER: server_meta}
+            episode_meta: dict[str, Any] = {**client_meta, policy_keys.SERVER: server_meta, **needs}
             if frames:
                 episode_meta[roboarm_keys.EE_FRAMES] = frames
             if server_compresses_images:
@@ -256,6 +265,7 @@ class RemotePolicy(Policy):
             compress_images = session.protocol_version is not ProtocolVersion.V3 and server_compresses_images
 
             answered_session_id = recorded_session_id
+            recorded_usage = None
 
             def infer(obs: cabc.Mapping[str, Any]) -> list[dict[str, Any]] | dict[str, Any]:
                 nonlocal answered_session_id
@@ -285,6 +295,10 @@ class RemotePolicy(Policy):
                     if answered_session_id != recorded_session_id:
                         recorded_session_id = answered_session_id
                         runtime.set_metadata(policy_keys.SESSION_ID, recorded_session_id)
+                    # Each answer carries the totals so far, so the latest one holds what the episode spent.
+                    if (usage := session.usage) != recorded_usage:
+                        recorded_usage = usage
+                        runtime.set_metadata(policy_keys.USAGE, recorded_usage)
                 obs = yield step
         finally:
             self._close_stack(execution, run)

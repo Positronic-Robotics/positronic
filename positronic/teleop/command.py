@@ -8,8 +8,9 @@ import sys
 import webbrowser
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from enum import Enum
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import configuronic as cfn
 from platform_client.policy_container import AUTH_TOKEN_ENV
@@ -43,6 +44,10 @@ class PageState:
     chosen: str | None = None
     # A sample that tracks a controller came within the silence limit of the service
     tracked: bool = False
+
+    def to_json(self) -> dict[str, Any]:
+        """The page state as JSON values."""
+        return {name: value.value if isinstance(value, Enum) else value for name, value in asdict(self).items()}
 
 
 # The field of a page input that chooses the camera of the headset: a camera name, or null for the camera of the
@@ -81,7 +86,7 @@ class _Headset(pimm.ControlSystem):
         self._text_only = False
         self._task_hidden = False
         self.view = pimm.ControlSystemEmitter(self)
-        # The state of the trial, as a `PageState` mapping.
+        # The state of the trial, as the JSON values of a `PageState`.
         self.page_state = pimm.ControlSystemEmitter(self)
 
     def _log_feeds(self) -> None:
@@ -133,7 +138,7 @@ class _Headset(pimm.ControlSystem):
         page_state = PageState(
             state.phase, state.control, cameras.names, cameras.live, cameras.shown, cameras.chosen, state.tracked
         )
-        self.page_state.emit(asdict(page_state))
+        self.page_state.emit(page_state.to_json())
 
 
 @dataclass(frozen=True)

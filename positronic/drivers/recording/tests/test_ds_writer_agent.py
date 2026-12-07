@@ -14,7 +14,7 @@ from positronic.dataset.dataset import DatasetFactory
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.recording.ds_writer_agent import DsWriterAgent, DsWriterCommand
-from positronic.drivers.roboarm import RobotStatus
+from positronic.drivers.roboarm import BoxSide, GuardReport, RobotStatus
 from positronic.drivers.roboarm import command as rcmd
 from positronic.drivers.roboarm.tests.fakes import FakeRobotState
 from positronic.tests.testing_coutils import run_scripted_agent
@@ -499,6 +499,38 @@ def test_robot_state_serializer_records_no_wrench_for_an_arm_that_measures_none(
     by_name = _record_robot_states(world, FakeRobotState(np.zeros(7), np.zeros(7), pose, RobotStatus.AVAILABLE))
 
     assert set(by_name) == {keys.ROBOT_STATUS, keys.JOINTS, keys.JOINT_VEL, keys.EE_POSE}
+
+
+def test_robot_state_serializer_records_the_report_of_the_guard_in_the_order_of_the_box_sides(world):
+    pose = geom.Transform3D(translation=np.zeros(3), rotation=geom.Rotation.identity)
+    target = np.arange(7, dtype=np.float32) * 0.1
+    guard = GuardReport(
+        bindings={**dict.fromkeys(BoxSide, 0), BoxSide.DESK: 3, BoxSide.BACK: 1},
+        self_bindings=2,
+        deepest={**dict.fromkeys(BoxSide, 0.0), BoxSide.LEFT: 0.004},
+        committed_target=target,
+    )
+    state = FakeRobotState(np.zeros(7), np.zeros(7), pose, RobotStatus.AVAILABLE, guard=guard)
+
+    by_name = _record_robot_states(world, state)
+
+    np.testing.assert_array_equal(by_name[f'{keys.ROBOT_STATE}{keys.GUARD_BINDINGS_SUFFIX}'][0], [3, 0, 0, 0, 1])
+    assert by_name[f'{keys.ROBOT_STATE}{keys.GUARD_SELF_BINDINGS_SUFFIX}'] == [2]
+    np.testing.assert_allclose(by_name[f'{keys.ROBOT_STATE}{keys.GUARD_DEEPEST_SUFFIX}'][0], [0, 0, 0.004, 0, 0])
+    np.testing.assert_allclose(by_name[f'{keys.ROBOT_STATE}{keys.GUARD_COMMITTED_TARGET_SUFFIX}'][0], target)
+
+
+def test_robot_state_serializer_records_no_committed_target_before_the_first_move(world):
+    pose = geom.Transform3D(translation=np.zeros(3), rotation=geom.Rotation.identity)
+    guard = GuardReport(
+        bindings=dict.fromkeys(BoxSide, 0), self_bindings=0, deepest=dict.fromkeys(BoxSide, 0.0), committed_target=None
+    )
+    state = FakeRobotState(np.zeros(7), np.zeros(7), pose, RobotStatus.AVAILABLE, guard=guard)
+
+    by_name = _record_robot_states(world, state)
+
+    assert f'{keys.ROBOT_STATE}{keys.GUARD_BINDINGS_SUFFIX}' in by_name
+    assert f'{keys.ROBOT_STATE}{keys.GUARD_COMMITTED_TARGET_SUFFIX}' not in by_name
 
 
 def test_robot_command_serializer_variants(world):
