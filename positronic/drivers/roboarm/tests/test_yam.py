@@ -1856,6 +1856,41 @@ def test_a_turn_holds_once_the_stream_stops(caplog):
         rig.loop.close()
 
 
+def test_a_turn_that_a_search_finds_after_the_stream_stops_holds(caplog, monkeypatch):
+    # rules-allow: implementation-bound-tests — the search of the driver runs no slower than one step a tick
+    ik_steps = YamKinematics.ik_steps
+
+    def slow_ik_steps(self, *args, **kwargs):  # each step of the search takes two ticks: it ends after the dwell
+        steps = ik_steps(self, *args, **kwargs)
+        while True:
+            try:
+                spent = next(steps)
+            except StopIteration as done:
+                return done.value
+            yield spent
+            yield spent
+
+    monkeypatch.setattr(YamKinematics, 'ik_steps', slow_ik_steps)
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(search_steps_per_tick=FOLLOW_STEPS))  # no idle park
+    try:
+        rig.ready()
+        for pose in _around_the_base(np.linspace(0.0, -230.0, 800)):
+            rig.commands.push(command.CartesianPosition(pose))
+            rig.tick()
+        assert 'turning the joints' not in caplog.text, 'the turn started while the stream ran'
+        for _ in range(3000):
+            rig.tick()
+            if 'turning the joints' in caplog.text:
+                break
+        else:
+            raise AssertionError('no turn started')
+        started = len(rig.vendor.targets) - 1  # the joints sent in the tick that started the turn
+        rig.tick(1.0)
+        assert np.ptp(_asked(rig)[started - 1 :], axis=0).max() < 1e-9, 'the turn moved with no command'
+    finally:
+        rig.loop.close()
+
+
 def test_a_target_that_comes_back_from_past_the_end_of_joint_1_brings_the_arm_back_to_it(rig):
     rig.ready()
     out_and_back = np.concatenate([np.linspace(0.0, -200.0, 400), np.full(50, -200.0), np.linspace(-200.0, 0.0, 400)])
