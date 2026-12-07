@@ -32,8 +32,10 @@ from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.utils import CommandReceipt, DriverRun, Moves, MoveStatus, grip_setpoint
 
-from .. import RobotStatus, State, command
+from .. import GuardReport, RobotStatus, State, command
+from ..guard import Guard, GuardSlots
 from ..models import TROSSEN_JOINT_NAMES, bundled_trossen_model
+from .guard import TrossenGuard
 from .kinematics import TrossenKinematics
 
 # trossen_arm lives in the `trossen` extra, which the type-check environment does not install.
@@ -97,7 +99,8 @@ class TrossenState(State, pimm.shared_memory.NumpySMAdapter):
     DQ_OFFSET = Q_OFFSET + _ARM_JOINTS
     EE_POSE_OFFSET = DQ_OFFSET + _ARM_JOINTS
     STATUS_OFFSET = EE_POSE_OFFSET + 7
-    TOTAL = STATUS_OFFSET + 1
+    GUARD = GuardSlots(STATUS_OFFSET + 1, _ARM_JOINTS)
+    TOTAL = GUARD.end
 
     def __init__(self):
         super().__init__(shape=(TrossenState.TOTAL,), dtype=np.dtype(np.float32))
@@ -122,12 +125,19 @@ class TrossenState(State, pimm.shared_memory.NumpySMAdapter):
     def status(self) -> RobotStatus:
         return RobotStatus(int(self.array[TrossenState.STATUS_OFFSET]))
 
-    def encode(self, q: np.ndarray, dq: np.ndarray, ee_pose: geom.Transform3D, status: RobotStatus) -> None:
+    @property
+    def guard(self) -> GuardReport | None:
+        return TrossenState.GUARD.read(self.array)
+
+    def encode(
+        self, q: np.ndarray, dq: np.ndarray, ee_pose: geom.Transform3D, status: RobotStatus, guard: GuardReport | None
+    ) -> None:
         self.array[TrossenState.Q_OFFSET : TrossenState.Q_OFFSET + _ARM_JOINTS] = q
         self.array[TrossenState.DQ_OFFSET : TrossenState.DQ_OFFSET + _ARM_JOINTS] = dq
         self.array[TrossenState.EE_POSE_OFFSET : TrossenState.EE_POSE_OFFSET + 3] = ee_pose.translation
         self.array[TrossenState.EE_POSE_OFFSET + 3 : TrossenState.EE_POSE_OFFSET + 7] = ee_pose.rotation.as_quat
         self.array[TrossenState.STATUS_OFFSET] = status.value
+        TrossenState.GUARD.write(self.array, guard)
 
 
 def _configure(driver: Any, ip: str, timeout_s: float) -> None:
@@ -174,9 +184,11 @@ class _Arm(DriverRun[command.CommandType]):
         grip_out: pimm.SignalEmitter[float],
         should_stop: pimm.SignalReceiver,
         clock: pimm.Clock,
+        guard: TrossenGuard | None = None,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_HZ)
         self.fingers = fingers
+        self._guard = guard
         self.driver = driver
         self.ip = ip
         self.out = out
@@ -212,6 +224,7 @@ class _Arm(DriverRun[command.CommandType]):
         # goal without it -- which reads as a dead command channel and sends the run through recovery.
         self.controlled = False
         self.homing = False  # on the way to the pose a run opens at, where no command is read
+        self._opened_at: np.ndarray | None = None  # the pose the run opened at, once the travel there began
         self._output = driver.get_robot_output()
         self._kin = TrossenKinematics()
         self._target = np.asarray(self._output.joint.arm.positions, dtype=np.float64)
@@ -393,8 +406,14 @@ class _Arm(DriverRun[command.CommandType]):
         if self._goal_time != _STREAM_GOAL_TIME_S:
             return
         step = np.clip(self._wanted - self._target, -self._step_max, self._step_max)
-        if np.any(step):
-            self._target, self._arm_unsent = self._target + step, True
+        if not np.any(step):
+            return
+        target = self._target + step
+        if self._guard is not None:  # the guard stops or slows the step, and keeps its direction
+            target = self._guard.step(self._target, self.q, target, 1.0 / _HZ)
+            if np.array_equal(target, self._target):
+                return
+        self._target, self._arm_unsent = target, True
 
     @property
     def asked_pose(self) -> geom.Transform3D:
@@ -502,6 +521,22 @@ class _Arm(DriverRun[command.CommandType]):
             )
         return clipped
 
+    def _clipped(self, target: np.ndarray) -> np.ndarray:
+        """``target``, cut where the guard stops the straight move to it from the setpoint."""
+        return target if self._guard is None else self._guard.clip(self._target, target)
+
+    def _guarded(self, target: np.ndarray) -> np.ndarray:
+        """``_clipped`` for the target of a move that the arm takes, which the report of the guard counts."""
+        return target if self._guard is None else self._guard.commit(self._target, target)
+
+    def _within_limits(self, joints: np.ndarray) -> np.ndarray:
+        return np.clip(np.asarray(joints, dtype=np.float64), self._q_lower, self._q_upper)
+
+    def _cut(self, joints: np.ndarray) -> bool:
+        """Whether the guard cuts the straight move to ``joints`` from the setpoint."""
+        wanted = self._within_limits(joints)
+        return not np.array_equal(self._clipped(wanted), wanted)
+
     def track(self, cmd: command.CommandType, receipt: CommandReceipt | None) -> None:
         """Hold the arm at the setpoint ``cmd`` asks for, with nobody waiting on the arrival.
 
@@ -511,7 +546,7 @@ class _Arm(DriverRun[command.CommandType]):
         # Composed before `_target_of`, which steps the anchor a delta is measured from, and kept only
         # once that has taken the command: one it refuses asks the arm for no travel.
         goal = cmd.apply(self.asked_pose) if isinstance(cmd, command.CartesianDelta) else None
-        self._wanted = self._target_of(cmd)
+        self._wanted = self._guarded(self._target_of(cmd))
         self._travel_to = goal
         self._goal_time = _STREAM_GOAL_TIME_S
         self._receipt = receipt
@@ -530,7 +565,7 @@ class _Arm(DriverRun[command.CommandType]):
         if last:
             self._travel_to = None
         try:
-            self._wanted = self._target_of(command.CartesianPosition(goal))
+            self._wanted = self._guarded(self._target_of(command.CartesianPosition(goal)))
         # rules-allow: swallowed-error — a travel the arm cannot finish ends here, and the run outlives it
         except ValueError as exc:
             self._travel_to = None
@@ -564,6 +599,7 @@ class _Arm(DriverRun[command.CommandType]):
     def going_home(self, joints: np.ndarray) -> Iterator[pimm.Command]:
         """Take control and travel to ``joints``, and again if the link drops or a joint runs too fast on the way."""
         self.homing = True
+        self._opened_at = joints
         try:
             while not self.should_stop.value:
                 yield from self.taking_control()
@@ -577,23 +613,34 @@ class _Arm(DriverRun[command.CommandType]):
         """Travel to rest on the way out, and again after a link that drops or a joint that runs too fast.
 
         The controller holds the arm only at rest, and the run sets it idle next, so an arm left anywhere else
-        falls. A travel that times out because the arm is blocked is not tried again.
+        falls. A travel that times out because the arm is blocked is not tried again. Where the guard cuts the
+        travel to rest, the arm goes by the pose the run opened at, and then on to rest past the guard.
         """
         deadline = self.clock.now() + _PARK_RETRY_S
         while True:
-            yield from self.travel_to(_REST_JOINTS, 'rest', at_teardown=True)
+            if self._opened_at is not None and self._cut(_REST_JOINTS):
+                yield from self.travel_to(self._opened_at, 'the pose it opened at', at_teardown=True)
+            if not (self.link_down or self.overspeed):
+                yield from self.travel_to(_REST_JOINTS, 'rest', at_teardown=True, past_guard=True)
             if not (self.link_down or self.overspeed) or self.clock.now() >= deadline:
                 return
             yield from self.taking_control(until=deadline)
 
-    def travel_to(self, joints: np.ndarray, what: str, *, at_teardown: bool = False) -> Iterator[pimm.Command]:
+    def travel_to(
+        self, joints: np.ndarray, what: str, *, at_teardown: bool = False, past_guard: bool = False
+    ) -> Iterator[pimm.Command]:
         """Put the arm at ``joints`` and yield until it reads back there.
 
         Nobody waits on this, so a travel that does not arrive is logged and the run goes on. ``at_teardown``
         is for the travel the driver makes on its way out: the stop is set by then, and heeding it would
-        abandon the travel before it began.
+        abandon the travel before it began. With ``past_guard``, a travel that the guard cuts goes on to
+        ``joints``, and the cut is logged.
         """
-        target = np.clip(np.asarray(joints, dtype=np.float64), self._q_lower, self._q_upper)
+        wanted = self._within_limits(joints)
+        target = self._clipped(wanted) if past_guard else self._guarded(wanted)
+        if past_guard and not np.array_equal(target, wanted):
+            logger.error(f'The guard stops the arm at {self.ip} at {np.round(target, 3)}, short of {what}; it goes on')
+            target = wanted
         self._target = self._wanted = target
         self._anchor = self._travel_to = None
         self._goal_time = max(_MIN_MOVE_TIME_S, float(np.max(np.abs(target - self.q))) / _MOVE_SPEED)
@@ -630,7 +677,8 @@ class _Arm(DriverRun[command.CommandType]):
         does itself is as smooth, and a move somebody waits on is exactly where that shows.
         """
         with pimm.calls.raise_to(call):
-            target = self._target_of(call.request, streamed=False)
+            asked = self._target_of(call.request, streamed=False)
+            target = self._guarded(asked)
             travel = float(np.max(np.abs(target - self.q)))
             self._target = self._wanted = target
             # The arm ends this move where the plan puts it, so that is what the next Cartesian step
@@ -638,7 +686,8 @@ class _Arm(DriverRun[command.CommandType]):
             self._anchor = self._travel_to = None
             self._goal_time = max(_MIN_MOVE_TIME_S, travel / _MOVE_SPEED)
             self._arm_unsent, self._receipt = True, receipt
-            self.moves.accept(call, target, self._arrived_tol, self.clock.now(), _MOVE_TIMEOUT_S)
+            arrived = MoveStatus.ARRIVED if np.array_equal(target, asked) else MoveStatus.BOUNDED
+            self.moves.accept(call, target, self._arrived_tol, self.clock.now(), _MOVE_TIMEOUT_S, arrived)
 
     def _grip_metres(self, grip: float) -> float:
         """The gripper joint position that holds the fingers at ``grip``."""
@@ -768,7 +817,10 @@ class _Arm(DriverRun[command.CommandType]):
         else:
             status = RobotStatus.AVAILABLE
         velocities = np.asarray(self._output.joint.arm.velocities, dtype=np.float64)
-        self.state.encode(self.q, velocities, self.ee_pose, status)
+        if self._guard is not None:
+            self._guard.record_depth(self.q)
+        report = None if self._guard is None else self._guard.report
+        self.state.encode(self.q, velocities, self.ee_pose, status, report)
         self.out.emit(self.state)
         self.grip_out.emit(self._grip_of(self._output))
 
@@ -808,16 +860,32 @@ class Robot(pimm.ControlSystem):
     ports (SO-101 precedent).
     """
 
-    def __init__(self, ip: str, home_joints: Sequence[float], *, connect: Callable[[str], Any] = _connect) -> None:
+    def __init__(
+        self,
+        ip: str,
+        home_joints: Sequence[float],
+        *,
+        guard: Guard | None = None,
+        connect: Callable[[str], Any] = _connect,
+    ) -> None:
         """
         :param ip: Address of the arm controller.
         :param home_joints: The joints the arm travels to when a run opens, away from its rest pose.
+        :param guard: The workspace box and the self-collision clip of the arm. Each joint target and the travel
+            home stop where the guard stops them, and a blocking move that the guard shortens answers BOUNDED. A box
+            that the arm at rest breaks raises ValueError: idle anywhere but at rest, the arm falls. So a travel to
+            rest that the guard cuts goes by the pose the run opened at, and then on to rest past the guard. None
+            guards nothing. A guard needs ``shared_kinematics``.
         :param connect: ``ip -> TrossenArmDriver`` factory; the fake-mode smoke injects ``_FakeTrossen``.
         """
         self._ip = ip
         self._home_joints = np.asarray(home_joints, dtype=np.float64)
         if self._home_joints.shape != (_ARM_JOINTS,) or not np.all(np.isfinite(self._home_joints)):
             raise ValueError(f'home_joints {home_joints} are not six finite joints')
+        # The run builds its own guard: `World.start` pickles a background control system, and a guard does not pickle
+        self._guard = guard
+        if guard is not None and (sides := TrossenGuard(guard).sides_past(_REST_JOINTS)):
+            raise ValueError(f'the arm at rest is past the {", ".join(sides)} side of the workspace box')
         self._connect = connect
 
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
@@ -832,7 +900,16 @@ class Robot(pimm.ControlSystem):
         with _opened(self._connect, self._ip) as driver:
             fingers = Moves[float](self.sync_grip, self.target_grip)
             arm = _Arm(
-                driver, self._ip, self.sync_move, self.commands, fingers, self.state, self.grip, should_stop, clock
+                driver,
+                self._ip,
+                self.sync_move,
+                self.commands,
+                fingers,
+                self.state,
+                self.grip,
+                should_stop,
+                clock,
+                None if self._guard is None else TrossenGuard(self._guard),
             )
             with arm:
                 self.robot_meta.emit(bundled_trossen_model())
