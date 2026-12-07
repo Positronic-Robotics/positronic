@@ -249,7 +249,8 @@ def yam_bimanual(
 yam_bimanual_yambox = yam_bimanual.override(
     left_channel='can_follower_l',
     right_channel='can_follower_r',
-    # Measured on this station: the bases sit 0.61 m apart, in line and parallel, on a 0.003 plate on the 0.30 table top.
+    # Measured on this station: the bases sit 0.61 m apart, in line and parallel, on a 0.003 plate on the table top at
+    # 0.30.
     # The sim scene's plate is 0.011, so only z differs from the default: it is 0.008 lower.
     mounts={keys.LEFT_ARM: [0.30, 0.305, 0.2935], keys.RIGHT_ARM: [0.30, -0.305, 0.2935]},
     # A fit to live data over all poses of this station gives the mass of the end effector and the gravity factors,

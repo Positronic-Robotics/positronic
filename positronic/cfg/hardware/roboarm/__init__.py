@@ -220,11 +220,11 @@ def yam_obstacles(boxes: list['Box'], **fields: float) -> 'Obstacles':
     return dataclasses.replace(NO_OBSTACLES, boxes=tuple(boxes), **fields)
 
 
-# The yambox station in the world frame of `yam_bimanual_yambox` (measured 2026-12-03). The table top is at z 0.30, as in
-# the sim scene. The feet of the arms stand at x 0.30, y +-0.305 on a plate 3 mm thick, 760 mm wide and 270 mm deep, in
-# the middle of the table, so their base frames are at z 0.2935, 9.5 mm under the top of the plate as on every YAM mount.
-# On the station the fingertips touch the table where these boxes put it (measured 2026-12-04). The table top is level
-# with the bottom of the plate and goes 1130 mm past its front and 220 mm past its right and left edges.
+# The yambox station in the world frame of `yam_bimanual_yambox` (measured 2026-12-03). The table top is at z 0.30, as
+# in the sim scene. The feet of the arms stand at x 0.30, y +-0.305 on a plate 3 mm thick, 760 mm wide and 270 mm deep,
+# in the middle of the table, so their base frames are at z 0.2935, 9.5 mm under the top of the plate as on every YAM
+# mount. On the station the fingertips touch the table where these boxes put it (measured 2026-12-04). The table top
+# is level with the bottom of the plate and goes 1130 mm past its front and 220 mm past its right and left edges.
 yambox_plate = box.override(lower=[0.07, -0.38, 0.30], upper=[0.34, 0.38, 0.303])
 yambox_table = box.override(lower=[0.07, -0.60, 0.258], upper=[1.47, 0.60, 0.30])
 # The walls of the room reach from the floor to the ceiling and are 15 cm thick. The front wall touches the front edge
