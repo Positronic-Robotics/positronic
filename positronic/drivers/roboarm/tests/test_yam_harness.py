@@ -75,6 +75,13 @@ def test_with_no_guard_a_target_across_the_mid_plane_takes_the_arm_past_it(judge
     assert nearest.source is Source.ARM or any(c.source is Source.ARM for c in verdict.contacts)
 
 
+def test_a_case_frees_its_driver_when_it_returns(added_yam_drivers):
+    target = command.JointPosition(np.array([-0.3, 1.2, 1.0, 0.0, 0.0, 0.0]))
+    case = harness.Case(0, (harness.Step(0.0, harness.Kind.JOINTS, target),), harness.Faults(), duration_s=1.0)
+    harness.run_case(case, base_pose=harness.RIGHT_MOUNT)
+    assert added_yam_drivers() == 0
+
+
 @pytest.mark.parametrize('seed', range(CASES))
 def test_a_random_case_sends_only_finite_joints_inside_the_joint_ranges(seed, judge_model):
     """A park presses joints 2 and 3 onto their stops, past the range by up to its largest correction."""

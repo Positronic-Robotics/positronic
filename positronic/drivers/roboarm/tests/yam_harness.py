@@ -11,6 +11,7 @@ Run many cases and print what the judge found: ``uv run --locked python -m posit
 import argparse
 import dataclasses
 import functools
+import gc
 import json
 import logging
 import multiprocessing
@@ -18,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 import numpy as np
 
@@ -356,6 +357,24 @@ class _Run:
             return exc
 
 
+P = ParamSpec('P')
+T = TypeVar('T')
+
+
+def collect_after(run: Callable[P, T]) -> Callable[P, T]:
+    """Free the driver of each run at once. The driver and its ports form reference cycles that hold MuJoCo models,
+    and the garbage collector frees a cycle in a large process too late: the models fill the memory first."""
+
+    @functools.wraps(run)
+    def collected(*args: P.args, **kwargs: P.kwargs) -> T:
+        result = run(*args, **kwargs)
+        gc.collect()
+        return result
+
+    return collected
+
+
+@collect_after
 def run_case(case: Case, **robot_kwargs: Any) -> Trace:
     """Run ``case`` through a ``yam.Robot`` built with ``robot_kwargs``, then stop the driver, which parks the arm."""
     answers: list[MoveStatus | Exception] = []
