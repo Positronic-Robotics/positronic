@@ -59,18 +59,6 @@ class Rollout:
     max_real_time_factor: float | None = None
 
 
-# The device faults that end an episode at their first read and keep its record, with the terminal payload of each:
-# a person pressed the e-stop, or the station parks an arm whose motors are too hot.
-_ENDING_FAULTS: dict[FaultKind, dict[str, Any]] = {
-    FaultKind.E_STOP: {eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.TERMINATED: True},
-    FaultKind.OVERHEAT: {
-        eval_keys.ENDED_BY: eval_keys.EndedBy.STATION,
-        eval_keys.TERMINATED: True,
-        eval_keys.FAULT: FaultKind.OVERHEAT.value,
-    },
-}
-
-
 # The schedule's entries of the policy's metadata that the episode span carries, by span attribute.
 _SCHEDULE_ATTRS = {
     telemetry_keys.ATTR_WAYPOINTS_HOLD_SUM_MS: f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}',
@@ -475,6 +463,18 @@ def refuse_unstated_pose_commands(commands: Commands, stated_poses: Collection[s
             f'The policy sends a pose command on {unstated}, and states no {EE_FRAMES} entry for the pose of that '
             'channel. State the frame of each pose that the policy reads or commands.'
         )
+
+
+# The device faults that end an episode at their first read and keep its record, with the terminal payload of each:
+# a person pressed the e-stop, or the station parks an arm whose motors are too hot.
+_ENDING_FAULTS: dict[FaultKind, dict[str, Any]] = {
+    FaultKind.E_STOP: {eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.TERMINATED: True},
+    FaultKind.OVERHEAT: {
+        eval_keys.ENDED_BY: eval_keys.EndedBy.STATION,
+        eval_keys.TERMINATED: True,
+        eval_keys.FAULT: FaultKind.OVERHEAT.value,
+    },
+}
 
 
 class Harness(pimm.ControlSystem):
