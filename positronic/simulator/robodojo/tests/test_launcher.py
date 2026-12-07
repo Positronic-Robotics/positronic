@@ -14,6 +14,7 @@ _SRC = Path('/robodojo/src')
 def spawned(monkeypatch, tmp_path):
     """The commands, the installs and the server process of one ``_spawn``."""
     runs: list[list[str]] = []
+    run_env: list[dict] = []
     installs: list[tuple[list[str], dict]] = []
     server: dict = {}
     isaaclab = tmp_path / 'third_party' / 'IsaacLab' / 'source'
@@ -37,12 +38,15 @@ def spawned(monkeypatch, tmp_path):
         launcher,
         'subprocess',
         SimpleNamespace(
-            run=lambda command, **kwargs: runs.append([str(part) for part in command]),
+            run=lambda command, **kwargs: (
+                runs.append([str(part) for part in command]),
+                run_env.append(kwargs.get('env') or {}),
+            ),
             Popen=lambda command, **kwargs: server.update(command=command, **kwargs),
         ),
     )
     launcher._spawn('localhost', 4242)
-    return SimpleNamespace(runs=runs, installs=installs, server=server, src=tmp_path)
+    return SimpleNamespace(runs=runs, run_env=run_env, installs=installs, server=server, src=tmp_path)
 
 
 def test_every_install_runs_in_the_checkout_under_the_pinned_versions(spawned):
@@ -80,7 +84,15 @@ def test_the_submodules_follow_the_pinned_checkout(spawned):
 def test_the_assets_come_from_the_pinned_revision_into_the_checkout(spawned):
     fetch = spawned.runs[-1]
 
-    assert fetch[-4:] == [launcher._ASSETS_REPO, launcher._ASSETS_REVISION, 'Assets/**', str(spawned.src)]
+    assert fetch[1] == str(Path(launcher.__file__).parent / 'fetch_assets.py')
+    assert fetch[-4:] == [launcher._ASSETS_REPO, launcher._ASSETS_REVISION, 'Assets', str(spawned.src)]
+
+
+# rules-allow: hardcoded-keys — the assertion spells the variable that huggingface_hub reads.
+def test_the_assets_download_over_plain_http(spawned):
+    # Over Xet, each file asks the hub's API for a token, and the API limits an anonymous client to a few hundred
+    # requests in 5 minutes.
+    assert spawned.run_env[-1]['HF_HUB_DISABLE_XET'] == '1'
 
 
 # rules-allow: hardcoded-keys — these assertions spell the names that the subprocess reads.

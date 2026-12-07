@@ -52,12 +52,11 @@ _CUDA_ARCHS = '7.0;7.5;8.0;8.6;8.9;9.0;12.0+PTX'
 _ASSETS_REPO = 'RoboDojo-Benchmark/RoboDojo'
 _ASSETS_REVISION = '7289160159f99f9a65d3dc56921b053e14676326'
 # The scenes, objects, robots and layouts; the dataset's demonstrations and checkpoints stay out.
-_ASSETS = 'Assets/**'
-_FETCH_ASSETS = (
-    'import sys; from huggingface_hub import snapshot_download; '
-    "snapshot_download(sys.argv[1], repo_type='dataset', revision=sys.argv[2], allow_patterns=[sys.argv[3]], "
-    'local_dir=sys.argv[4])'
-)
+_ASSETS = 'Assets'
+_FETCH_SCRIPT = Path(__file__).parent / 'fetch_assets.py'
+# Over Xet, each file asks the hub's API for a token, and the API limits an anonymous client to a few hundred requests
+# in 5 minutes. A plain HTTP download counts against a higher limit.
+_HUB_NO_XET = {'HF_HUB_DISABLE_XET': '1'}
 
 # Isaac Sim prompts for its EULA on stdin at first launch; the server is headless.
 _EULA_ENV = 'OMNI_KIT_ACCEPT_EULA'
@@ -92,7 +91,10 @@ def _install(src: Path) -> Path:
     )
     # RoboDojo's requirements hold ``huggingface_hub``, so its interpreter fetches the assets.
     subprocess.run(
-        [str(python), '-c', _FETCH_ASSETS, _ASSETS_REPO, _ASSETS_REVISION, _ASSETS, str(src)], cwd=str(src), check=True
+        [str(python), str(_FETCH_SCRIPT), _ASSETS_REPO, _ASSETS_REVISION, _ASSETS, str(src)],
+        cwd=str(src),
+        env={**os.environ, **_HUB_NO_XET},
+        check=True,
     )
     return python
 
