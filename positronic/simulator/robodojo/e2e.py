@@ -34,14 +34,6 @@ _SETTLE_STEPS = 10
 _GRIP_TRAVEL = 0.5
 
 
-def _token(task: str, layout_set: int, layout: int) -> dict[str, Any]:
-    return {
-        robodojo_keys.TOKEN_TASK: task,
-        robodojo_keys.TOKEN_LAYOUT_SET: layout_set,
-        robodojo_keys.TOKEN_LAYOUT: layout,
-    }
-
-
 def _action(commands: dict[str, dict[str, Any]], grip: float) -> dict[str, Any]:
     """The wire action of both arms: each arm's command, and one grip target for both."""
     action: dict[str, Any] = {}
@@ -49,10 +41,6 @@ def _action(commands: dict[str, dict[str, Any]], grip: float) -> dict[str, Any]:
         action[protocol.arm_channel(protocol.ROBOT_COMMAND, arm)] = commands[arm]
         action[protocol.arm_channel(protocol.TARGET_GRIP, arm)] = grip
     return action
-
-
-def _hold() -> dict[str, dict[str, Any]]:
-    return {arm: {protocol.COMMAND_TYPE: protocol.HOLD} for arm in robodojo_keys.ARMS}
 
 
 def _joints(obs: dict[str, Any], arm: str) -> np.ndarray:
@@ -90,6 +78,10 @@ def _check_reset(conn: EnvConnection, token: dict[str, Any]) -> dict[str, Any]:
         assert keys.arm_channel(keys.ROBOT_STATE, arm) in decoded, f'the adapter decodes no state of the {arm} arm'
     print(f'  reset: goal {goal!r}, control_dt {frame[protocol.FRAME_CONTROL_DT]} s')
     return obs
+
+
+def _hold() -> dict[str, dict[str, Any]]:
+    return {arm: {protocol.COMMAND_TYPE: protocol.HOLD} for arm in robodojo_keys.ARMS}
 
 
 def _check_episode_end(conn: EnvConnection, token: dict[str, Any], step_limit: int) -> None:
@@ -137,6 +129,14 @@ def _check_commands(conn: EnvConnection, token: dict[str, Any]) -> None:
         travel = _grip(closed, arm) - _grip(opened, arm)
         print(f'  {arm} grip: {_grip(closed, arm):.2f} closed, {_grip(opened, arm):.2f} open')
         assert travel > _GRIP_TRAVEL, f'the {arm} gripper closes by {travel:.2f} of its range, not by {_GRIP_TRAVEL}'
+
+
+def _token(task: str, layout_set: int, layout: int) -> dict[str, Any]:
+    return {
+        robodojo_keys.TOKEN_TASK: task,
+        robodojo_keys.TOKEN_LAYOUT_SET: layout_set,
+        robodojo_keys.TOKEN_LAYOUT: layout,
+    }
 
 
 def run(task: str, layout_set: int, layout: int) -> None:
