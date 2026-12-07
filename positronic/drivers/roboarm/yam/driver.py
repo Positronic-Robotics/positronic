@@ -595,15 +595,17 @@ class _Arm(DriverRun[command.CommandType]):
         if turn is not None and np.array_equal(sent, turn.to):
             follow.turn = follow.search = turn = None
         if turn is None:
-            joints = self._followed_joints(follow, goal, target, sent)
+            joints = self._followed_joints(follow, goal, target, sent)  # can start a turn
+            turn = follow.turn
         else:
             turn.to = joints = self._turn_goal(follow, turn, goal)
-            # The turn holds while its goal is for a target that the stream left, until a search finds the goal for
-            # the target of this tick. A stream that stops holds the turn too: its last target is no reason to swing
-            # the arm around unseen.
-            left = not self._same_target(turn.target, target)
-            if left or self.clock.now() - follow.commanded_at > self._MISS_DWELL_S:
-                joints = sent
+        # The turn holds while its goal is for a target that the stream left, until a search finds the goal for the
+        # target of this tick. A stream that stops holds the turn too, also one that a search started after the last
+        # command: its last target is no reason to swing the arm around unseen.
+        if turn is not None and (
+            not self._same_target(turn.target, target) or self.clock.now() - follow.commanded_at > self._MISS_DWELL_S
+        ):
+            joints = sent
         follow.target = target
         # The guard cuts the followed joints as it cuts a joint target. The follow can reach the cut ticks after the
         # command, so the first cut since each command counts
