@@ -392,10 +392,31 @@ def only_moves_pins(number: int, guarded_slug: str, head: str, gh_json=_gh_json)
     except (KeyError, TypeError, AttributeError) as e:
         raise GitHubReadError(f'GitHub answered #{number} in an unexpected shape: {e!r}') from None
 
-    def read_at(ref: str, path: str) -> str:
-        found = gh_json(f'repos/{guarded_slug}/contents/{quote(path)}?ref={ref}', deadline)
+    @functools.cache
+    def modes_at(ref: str, directory: str) -> dict[str, str]:
+        tree = gh_json(
+            f'repos/{guarded_slug}/git/trees/{ref}:{quote(directory)}'
+            if directory
+            else f'repos/{guarded_slug}/git/trees/{ref}',
+            deadline,
+        )
         try:
-            return base64.b64decode(found['content']).decode()
+            return {entry['path']: entry['mode'] for entry in tree['tree']}
+        except (KeyError, TypeError) as e:
+            raise GitHubReadError(
+                f'GitHub answered the tree of `{directory}` at {ref} in an unexpected shape: {e!r}'
+            ) from None
+
+    def read_at(ref: str, path: str) -> pin_move.File:
+        found = gh_json(f'repos/{guarded_slug}/contents/{quote(path)}?ref={ref}', deadline)
+        directory, _, name = path.rpartition('/')
+        try:
+            if found['encoding'] != 'base64':  # GitHub omits the body of a file over 1 MB; its blob holds it.
+                found = gh_json(f'repos/{guarded_slug}/git/blobs/{found["sha"]}', deadline)
+            body = base64.b64decode(found['content']) if found['encoding'] == 'base64' else b''
+            if found['encoding'] != 'base64' or len(body) != found['size']:
+                raise GitHubReadError(f'GitHub returned no whole body for `{path}` at {ref}')
+            return pin_move.File(body.decode(), modes_at(ref, directory)[name])
         except (KeyError, TypeError, ValueError) as e:
             raise GitHubReadError(f'GitHub answered `{path}` at {ref} in an unexpected shape: {e!r}') from None
 

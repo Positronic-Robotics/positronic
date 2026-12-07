@@ -715,18 +715,42 @@ MERGE_BASE = 'f' * 40
 REVISION_FILE = {'evals/evals.py': ("REVISION = '{}'\n".format('a' * 40), "REVISION = '{}'\n".format('b' * 40))}
 
 
-def pin_move_github(changed=None, compare_status='ahead', head=HEAD, allow_auto_merge=False, merge_queue=None):
-    """A `gh api` stand-in serving one repository, one pull request at `head`, its compare and file reads.
+def contents_answer(text):
+    body = text.encode()
+    return {'type': 'file', 'encoding': 'base64', 'size': len(body), 'content': base64.b64encode(body).decode()}
 
-    `changed` maps each changed file to its (text at the merge base, text at the head commit).
+
+def pin_move_github(
+    changed=None,
+    compare_status='ahead',
+    head=HEAD,
+    allow_auto_merge=False,
+    merge_queue=None,
+    answers=None,
+    modes=None,
+    blobs=None,
+):
+    """A `gh api` stand-in serving one repository, one pull request at `head`, its compare, file and tree reads.
+
+    `changed` maps each changed file to its (text at the merge base, text at the head commit). `answers` replaces
+    the contents answer of a (file, commit), `modes` the tree mode of a (file, commit), which is `100644`, and
+    `blobs` maps a blob sha to its answer.
     """
     changed = {**REVISION_FILE, **(changed or {})}
     files = [{pin_move.FILE_NAME: name, pin_move.FILE_STATUS: pin_move.MODIFIED} for name in changed]
     contents = {
-        f'repos/{GUARDED}/contents/{name}?ref={ref}': {'content': base64.b64encode(text.encode()).decode()}
+        f'repos/{GUARDED}/contents/{name}?ref={ref}': (answers or {}).get((name, ref), contents_answer(text))
         for name, (base_text, head_text) in changed.items()
         for ref, text in ((MERGE_BASE, base_text), (HEAD, head_text))
     }
+    trees = {}
+    for name in changed:
+        directory, _, file_name = name.rpartition('/')
+        for ref in (MERGE_BASE, HEAD):
+            tree = trees.setdefault(
+                f'repos/{GUARDED}/git/trees/{ref}:{directory}' if directory else f'repos/{GUARDED}/git/trees/{ref}', []
+            )
+            tree.append({'path': file_name, 'mode': (modes or {}).get((name, ref), '100644')})
 
     def gh_json(path, deadline, fields=()):
         path = path.replace(GUARDED.casefold(), GUARDED)  # the guard reads the repository by its casefolded name
@@ -744,6 +768,10 @@ def pin_move_github(changed=None, compare_status='ahead', head=HEAD, allow_auto_
             return {'files': files, 'merge_base_commit': {'sha': MERGE_BASE}}
         if path in contents:
             return contents[path]
+        if path.startswith(f'repos/{GUARDED}/git/blobs/'):
+            return (blobs or {})[path.rpartition('/')[2]]
+        if path in trees:
+            return {'tree': trees[path], 'truncated': False}
         if path.endswith(f'...{gmm.GUARDED_BRANCH}'):
             if compare_status is None:
                 raise gmm.GitHubReadError('`gh api` failed: Not Found')
@@ -765,6 +793,30 @@ def test_only_moves_pins_reads_each_changed_file_at_the_merge_base_and_at_the_he
     for text, passes in ((in_project, True), (in_tool, False)):
         bump = pin_move_github({'evals/pyproject.toml': (text.format('0.2.1'), text.format('0.2.2'))})
         assert gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=bump) is passes
+
+
+def test_a_file_whose_body_the_contents_read_omits_is_read_from_its_blob():
+    """GitHub omits the body of a large file, with the encoding `none`: the blob read returns it."""
+    head_text = REVISION_FILE['evals/evals.py'][1]
+    omitted = {'type': 'file', 'encoding': 'none', 'size': len(head_text), 'content': '', 'sha': 'blob1'}
+    github = pin_move_github(answers={('evals/evals.py', HEAD): omitted}, blobs={'blob1': contents_answer(head_text)})
+    assert gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=github)
+
+
+def test_a_file_read_without_its_whole_body_refuses():
+    """An empty or short body is not the file, so it is never parsed as one."""
+    omitted = {'type': 'file', 'encoding': 'none', 'size': 2_000_000, 'content': '', 'sha': 'blob1'}
+    short_blob = {**contents_answer('x = 1\n'), 'size': 2_000_000}
+    short = {**contents_answer('x = 1\n'), 'size': 999}
+    for answer, blobs in ((omitted, {'blob1': short_blob}), (short, {})):
+        github = pin_move_github(answers={('evals/evals.py', HEAD): answer}, blobs=blobs)
+        with pytest.raises(gmm.GitHubReadError):
+            gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=github)
+
+
+def test_only_moves_pins_is_false_when_a_file_mode_changes():
+    executable = pin_move_github(modes={('evals/evals.py', HEAD): '100755'})
+    assert not gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=executable)
 
 
 def test_only_moves_pins_is_false_when_the_pull_request_has_moved_past_the_named_head():

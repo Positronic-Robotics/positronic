@@ -8,11 +8,15 @@ OLD_SHA = 'a' * 40
 NEW_SHA = 'b' * 40
 
 
-class Change:
-    """One changed file of a pull request: its files-API entry, and its text at the merge base and at the head."""
+REGULAR, EXECUTABLE = '100644', '100755'
 
-    def __init__(self, path, base, head, status=pin_move.MODIFIED):
-        self.path, self.base, self.head = path, base, head
+
+class Change:
+    """One changed file of a pull request: its files-API entry, and its text and mode at the merge base and the head."""
+
+    def __init__(self, path, base, head, status=pin_move.MODIFIED, base_mode=REGULAR, head_mode=REGULAR):
+        self.path = path
+        self.base, self.head = pin_move.File(base, base_mode), pin_move.File(head, head_mode)
         self.entry = {pin_move.FILE_NAME: path, pin_move.FILE_STATUS: status}
 
 
@@ -205,7 +209,7 @@ def test_version_fields_alone_move_no_pin():
 
 
 def test_a_lock_version_the_pull_request_does_not_set_is_refused():
-    torch = Change('uv.lock', LOCK.base + lock(('torch', '2.5.0')), LOCK.head + lock(('torch', '2.6.0')))
+    torch = Change('uv.lock', LOCK.base.text + lock(('torch', '2.5.0')), LOCK.head.text + lock(('torch', '2.6.0')))
     assert not is_pin_move([CLIENT, REVISION, EVALS, ROOT, torch], NEW_SHA)
 
 
@@ -224,3 +228,19 @@ def test_an_added_line_or_an_added_file_is_refused():
     assert not is_pin_move([*A_PIN_MOVE, added_line], NEW_SHA)
     added = Change('evals/new.py', '', 'import os\n', status='added')
     assert not is_pin_move([*A_PIN_MOVE, added], NEW_SHA)
+
+
+def test_a_changed_file_mode_is_refused():
+    """A mode is part of the tree: an executable bit decides whether a hook can run."""
+    same_text = python('x = 1')
+    mode_only = Change('utilities/hook.py', same_text, same_text, base_mode=EXECUTABLE, head_mode=REGULAR)
+    assert not is_pin_move([*A_PIN_MOVE, mode_only], NEW_SHA)
+    old, new = python(f"EVALS_REVISION = '{OLD_SHA}'"), python(f"EVALS_REVISION = '{NEW_SHA}'")
+    with_revision = Change(REVISION.path, old, new, head_mode=EXECUTABLE)
+    assert not is_pin_move([*WITHOUT_REVISION, with_revision], NEW_SHA)
+
+
+def test_an_unchanged_executable_mode_passes():
+    old, new = python(f"EVALS_REVISION = '{OLD_SHA}'"), python(f"EVALS_REVISION = '{NEW_SHA}'")
+    executable = Change(REVISION.path, old, new, base_mode=EXECUTABLE, head_mode=EXECUTABLE)
+    assert is_pin_move([*WITHOUT_REVISION, executable], NEW_SHA)

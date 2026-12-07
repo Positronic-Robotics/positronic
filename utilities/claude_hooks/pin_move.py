@@ -10,10 +10,10 @@ Each changed file is read at the merge base and at the head, and parsed. A pin m
   `dependency-groups` of a `pyproject.toml`, or the `version` of a `package` in `uv.lock`. Each must
   move to the version that the same pull request gives that package.
 
-With those values masked, the parsed base and head must be equal. Each changed line must also
-become its head line when one moved value is replaced, so no comment or layout changes either. A
-file of another kind, an added, deleted or renamed file, and a pull request that moves no pin are
-not a pin move. Stdlib-only, as every hook in this directory.
+A changed file keeps its git mode. With those values masked, the parsed base and head must be equal.
+Each changed line must also become its head line when one moved value is replaced, so no comment or
+layout changes either. A file of another kind, an added, deleted or renamed file, and a pull request
+that moves no pin are not a pin move. Stdlib-only, as every hook in this directory.
 """
 
 from __future__ import annotations
@@ -54,6 +54,13 @@ _MASK = '<moved>'
 def package_key(name: str) -> str:
     """The normalized form of a distribution name, so that `Foo_Bar` and `foo-bar` match."""
     return re.sub(r'[-_.]+', '-', name).lower()
+
+
+class File(NamedTuple):
+    """A changed file at one commit: its text, and its git mode such as `100644` or `100755`."""
+
+    text: str
+    mode: str
 
 
 class Moves(NamedTuple):
@@ -199,11 +206,12 @@ def _record(place: _Place, value: str, moves: Moves) -> None:
         moves.lock_versions.add((place.package, value))
 
 
-def moves_of(files: list[dict], read_file: Callable[[str], str], read_base_file: Callable[[str], str]) -> Moves | None:
+def moves_of(
+    files: list[dict], read_file: Callable[[str], File], read_base_file: Callable[[str], File]
+) -> Moves | None:
     """The values that the files move, or None when a change is more than a moved value.
 
-    `read_file` returns the text of a changed file at the head commit, and `read_base_file` its
-    text at the merge base.
+    `read_file` returns a changed file at the head commit, and `read_base_file` at the merge base.
     """
     moves = Moves(set(), set(), set(), set())
     for entry in files:
@@ -211,7 +219,8 @@ def moves_of(files: list[dict], read_file: Callable[[str], str], read_base_file:
         parse = _parser(path)
         if entry.get(FILE_STATUS) != MODIFIED or parse is None:
             return None
-        moved = _file_moves(read_base_file(path), read_file(path), parse)
+        base, head = read_base_file(path), read_file(path)
+        moved = _file_moves(base.text, head.text, parse) if base.mode == head.mode else None
         if moved is None:
             return None
         for place, value in moved.items():
@@ -222,13 +231,13 @@ def moves_of(files: list[dict], read_file: Callable[[str], str], read_base_file:
 def is_pin_move(
     files: list[dict],
     on_guarded_branch: Callable[[str], bool],
-    read_file: Callable[[str], str],
-    read_base_file: Callable[[str], str],
+    read_file: Callable[[str], File],
+    read_base_file: Callable[[str], File],
 ) -> bool:
     """Whether `files`, the changed files of one pull request, only move pins.
 
     `on_guarded_branch` answers whether a revision names a commit on the guarded branch. `read_file`
-    returns the text of a changed file at the head commit, and `read_base_file` at the merge base.
+    returns a changed file at the head commit, and `read_base_file` at the merge base.
     """
     moves = moves_of(files, read_file, read_base_file)
     if moves is None or not (moves.pins or moves.revisions):
