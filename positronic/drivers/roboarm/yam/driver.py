@@ -1175,6 +1175,9 @@ class _Arm(DriverRun[command.CommandType]):
         target: np.ndarray | None = None  # stays None for a malformed command, which the arm never sees
         try:
             asked = self.finite_target(call.request, q)
+            # The stream comes to rest first: the guard checks the move from the joints the ramp starts at, and a hold
+            # for the claim does not stop the stream at once
+            yield from self._brake_to_rest(_OPEN_GRIP, receipt)
             target = self._guarded(q, asked)
             target = yield from self._reserved(q, asked, target)
             reference = yield from self._settle_onto(
