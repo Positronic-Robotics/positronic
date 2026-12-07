@@ -1,5 +1,5 @@
 import dataclasses
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import configuronic as cfn
 
@@ -204,8 +204,9 @@ def box(lower: list[float], upper: list[float]) -> 'Box':
 
 
 @cfn.config()
-def yam_stream(**fields: float | None) -> 'StreamTuning':
-    """How a streamed target moves a YAM arm. See ``positronic/drivers/roboarm/yam/README.md``."""
+def yam_stream(**fields: Any) -> 'StreamTuning':
+    """How a streamed target moves a YAM arm: the default stream with ``fields`` of ``StreamTuning`` replaced, and
+    ``StreamTuning`` checks each value. See ``positronic/drivers/roboarm/yam/README.md``."""
     from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM
 
     return dataclasses.replace(DEFAULT_STREAM, **fields)

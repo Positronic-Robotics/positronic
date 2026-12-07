@@ -1615,7 +1615,7 @@ def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
         {'follow_iterations': 2.0},
     ],
 )
-def test_a_stream_tuning_that_is_not_finite_and_positive_is_refused(fields):
+def test_a_stream_tuning_out_of_the_range_of_its_field_is_refused(fields):
     with pytest.raises(ValueError):
         StreamTuning(**fields)
 
@@ -2470,6 +2470,41 @@ def test_a_turn_holds_once_the_stream_stops(caplog):
         rig.tick(3.0)
         held = _asked(rig)[sent:]
         assert np.ptp(held[50:], axis=0).max() < 1e-9, 'the turn went on with no command'
+    finally:
+        rig.loop.close()
+
+
+def test_a_turn_that_a_search_finds_after_the_stream_stops_holds(caplog, monkeypatch):
+    # rules-allow: implementation-bound-tests — the search of the driver runs no slower than one step a tick
+    ik_steps = YamKinematics.ik_steps
+
+    def slow_ik_steps(self, *args, **kwargs):  # each step of the search takes two ticks: it ends after the dwell
+        steps = ik_steps(self, *args, **kwargs)
+        while True:
+            try:
+                spent = next(steps)
+            except StopIteration as done:
+                return done.value
+            yield spent
+            yield spent
+
+    monkeypatch.setattr(YamKinematics, 'ik_steps', slow_ik_steps)
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(search_steps_per_tick=FOLLOW_STEPS))  # no idle park
+    try:
+        rig.ready()
+        for pose in _around_the_base(np.linspace(0.0, -230.0, 800)):
+            rig.commands.push(command.CartesianPosition(pose))
+            rig.tick()
+        assert 'turning the joints' not in caplog.text, 'the turn started while the stream ran'
+        for _ in range(3000):
+            rig.tick()
+            if 'turning the joints' in caplog.text:
+                break
+        else:
+            raise AssertionError('no turn started')
+        started = len(rig.vendor.targets) - 1  # the joints sent in the tick that started the turn
+        rig.tick(1.0)
+        assert np.ptp(_asked(rig)[started - 1 :], axis=0).max() < 1e-9, 'the turn moved with no command'
     finally:
         rig.loop.close()
 

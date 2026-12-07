@@ -1042,6 +1042,8 @@ class _Arm(DriverRun[command.CommandType]):
                 turn.to = to
         if turn is None:
             joints = self._followed_joints(follow, goal, target, sent)  # can start a turn
+            if follow.turn is not None and self.clock.now() - follow.commanded_at > self._stream.turn_after_s:
+                joints = sent  # a turn that a search started after the last command holds too
         elif held:
             joints = sent
         else:
