@@ -159,6 +159,10 @@ def test_a_trial_lists_the_first_text_of_its_task(listing):
     assert [trial.instruction for trial in trials] == ['Stack the three bowls together.'] * 3 + [''] * 2
 
 
+_SERVED_STEP_LIMIT = 2
+_LAYOUT_TEXT = 'Stack the red block on the blue block.'
+
+
 class _ServedEnv(EnvProtocol):
     """An env server with one task: its reset draws the text of the layout, and its episode ends at the step limit."""
 
@@ -198,10 +202,6 @@ class _ServedEnv(EnvProtocol):
 
     def close(self) -> None:
         pass
-
-
-_SERVED_STEP_LIMIT = 2
-_LAYOUT_TEXT = 'Stack the red block on the blue block.'
 
 
 @pytest.fixture
