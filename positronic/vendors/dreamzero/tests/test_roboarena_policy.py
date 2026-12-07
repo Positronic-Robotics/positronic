@@ -2,6 +2,7 @@
 
 import threading
 import time
+from collections.abc import Generator
 from socket import create_server
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -11,6 +12,7 @@ import pytest
 from positronic_model_server.serialization import serialize
 from positronic_wire.roboarena import RoboarenaAddress
 from positronic_wire.wire import ConnectRefused
+from websockets.sync.server import ServerConnection, serve
 
 from positronic import keys as rig
 from positronic.drivers.roboarm import RobotStatus
@@ -45,6 +47,7 @@ ADDRESS = RoboarenaAddress('a-server-host', 8000)
 
 # A connect deadline far inside the client's own handshake wait, and what a wall-clock test grants past it.
 CONNECT_DEADLINE_S = 0.5
+INFER_TIMEOUT_S = 0.5
 DEADLINE_SLACK_S = 2.0
 
 # The episode clock's reading when a test starts: a machine up for about fourteen days, in `time.monotonic()`
@@ -182,7 +185,7 @@ def play(chunk_rows: int) -> list[tuple[int, dict]]:
 
 def websocket_answering(*replies):
     """A websocket that gives each of `replies` in turn."""
-    return MagicMock(**{'recv.side_effect': list(replies)})
+    return MagicMock(close_timeout=10.0, **{'recv.side_effect': list(replies)})
 
 
 class TestWhatTheServerAsksFor:
@@ -300,6 +303,24 @@ class TestOneInference:
         assert [entry[ACTION].tolist() for entry in answered] == [one.tolist()]
 
 
+@pytest.fixture
+def silent_after_announcing() -> Generator[int]:
+    """A port whose roboarena server announces `ANNOUNCED` on each connection and then sends nothing."""
+    stop = threading.Event()
+
+    def announce_and_go_silent(connection: ServerConnection) -> None:
+        connection.send(serialize(ANNOUNCED))
+        stop.wait()
+
+    with serve(announce_and_go_silent, 'localhost', 0) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        yield server.socket.getsockname()[1]
+        stop.set()
+        server.shutdown()
+    thread.join(timeout=10.0)
+
+
 class TestTheWire:
     # rules-allow: hardcoded-keys — the wire's own spelling, held independent of the code under test
     @pytest.mark.parametrize('field', ['actions', 'action'])
@@ -385,6 +406,24 @@ class TestTheWire:
                 Executor(Clock(), simulated=True, charge=InferenceCharge.NONE).start(policy)
 
         assert time.monotonic() - started < CONNECT_DEADLINE_S + DEADLINE_SLACK_S
+
+    def test_a_server_that_stops_answering_fails_the_call_by_the_policy_s_infer_timeout(self, silent_after_announcing):
+        """The server announces its config and then answers nothing, as a server whose machine went away does."""
+        address = RoboarenaAddress('localhost', silent_after_announcing)
+        policy = roboarena_policy.RoboarenaPolicy(address, infer_timeout=INFER_TIMEOUT_S)
+        runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
+        run = runtime.start(policy)
+        started = time.monotonic()
+        try:
+            run.send(rig_observation())
+            runtime.wait(timeout_sec=INFER_TIMEOUT_S + DEADLINE_SLACK_S)
+            with pytest.raises(TimeoutError):
+                run.send(rig_observation())
+        finally:
+            runtime.close()
+            run.close()
+
+        assert time.monotonic() - started < INFER_TIMEOUT_S + DEADLINE_SLACK_S
 
     def test_each_episode_builds_its_stack_from_the_config_its_own_connection_announced(self, monkeypatch):
         """A server restarted between two episodes may announce another resolution."""
