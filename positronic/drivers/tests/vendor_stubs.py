@@ -128,7 +128,15 @@ def _i2rt() -> list[types.ModuleType]:
     get_robot = _module(f'{I2RT}.robots.get_robot', get_yam_robot=get_yam_robot)
     utils = _module(f'{I2RT}.robots.utils', GripperType=Enum('GripperType', ['LINEAR_4310']))
     robots = _module(f'{I2RT}.robots', get_robot=get_robot, utils=utils)
-    dm_driver = _module(f'{I2RT}.motor_drivers.dm_driver', DMSingleMotorCanInterface=motor_interface)
+
+    class DMChainCanInterface:
+        """i2rt's CAN motor chain. The driver hooks its class at each open; a test replaces the chain itself."""
+
+    dm_driver = _module(
+        f'{I2RT}.motor_drivers.dm_driver',
+        DMSingleMotorCanInterface=motor_interface,
+        DMChainCanInterface=DMChainCanInterface,
+    )
     motor_drivers = _module(f'{I2RT}.motor_drivers', dm_driver=dm_driver)
     package = _module(I2RT, robots=robots, motor_drivers=motor_drivers)
     return [package, robots, get_robot, utils, motor_drivers, dm_driver]
@@ -161,7 +169,13 @@ def _pyzed() -> list[types.ModuleType]:
 
 def _linuxpy() -> list[types.ModuleType]:
     """The names the Linux video driver imports. It reaches them only inside ``run``."""
-    device = _module(f'{LINUXPY}.video.device', Device=object, PixelFormat=object)
+    device = _module(
+        f'{LINUXPY}.video.device',
+        Device=object,
+        PixelFormat=object,
+        V4L2Error=type('V4L2Error', (Exception,), {}),
+        VideoCapture=object,
+    )
     video = _module(f'{LINUXPY}.video', device=device)
     return [_module(LINUXPY, video=video), video, device]
 
