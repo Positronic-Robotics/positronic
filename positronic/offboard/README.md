@@ -271,7 +271,21 @@ The server loads its checkpoint before any wire binds, so every session opens on
 load can take minutes (OpenPI and GR00T take 120-300 s), and its progress goes to the server log.
 
 The protocol keeps the `loading` and `waiting` statuses. The client gives the handshake 30 s per
-message, and logs each status it receives before `ready`:
+message, and logs each status it receives before `ready`.
+
+A preparation that waits for a person, as the teleop service waits for Ready, states how long it can still
+wait in `hold_left_s` of each `waiting` message. The client then waits to 30 s past the end of the hold, even
+past its connect deadline. A hold keeps one handshake open for 900 s at most. Each status still has to come
+within 30 s:
+
+```json
+{
+  "status": "waiting",
+  "hold_left_s": 287.5
+}
+```
+
+A `loading` status from a server that reports its load:
 
 ```json
 {
@@ -610,7 +624,8 @@ action = session.infer(observation)
 
 `new_session` retries a cold backend until `connect_deadline`, and raises `TimeoutError` when it stays cold.
 The deadline bounds the whole opening: each dial gets `open_timeout` or the time left, whichever is shorter,
-and no status wait lasts past the deadline. `RemotePolicy` takes these settings. A refusal that no retry clears raises `wire.ConnectRefused`, whose `refusal` says
+and no status wait lasts past the deadline, except to the end of a hold that the server states (see Status Updates).
+`RemotePolicy` takes these settings. A refusal that no retry clears raises `wire.ConnectRefused`, whose `refusal` says
 what the server answered: `FORBIDDEN` for a refused credential, `FINAL` for a permanent refusal,
 `UNRESOLVED` for a host name the resolver had no answer for during `unresolved_host_deadline` (300 s). `new_session`
 raises no exception of the WebSocket or gRPC library.

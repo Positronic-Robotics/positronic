@@ -403,6 +403,27 @@ def test_waiting_keeps_preparation_alive_and_keepalive_answers(start):
     peer.close()
 
 
+def test_a_stated_hold_reaches_its_opener_at_once_and_no_other_opener(start):
+    class HoldingProbe(Probe):
+        def prepare_session(self, params):
+            self.state_hold(60.0)
+            return super().prepare_session(params)
+
+    probe = HoldingProbe()
+    probe.prepare_release.clear()
+    running = start(probe)
+    running.server.WAITING_INTERVAL_SEC = 30
+    holding = running.connect()
+    while True:
+        message = serialization.deserialise(holding.recv(timeout=2))
+        assert message[protocol.STATUS] == protocol.ServerStatus.WAITING
+        if protocol.HOLD_LEFT_S in message:
+            break
+    assert 59.0 < message[protocol.HOLD_LEFT_S] <= 60.0
+    queued = serialization.deserialise(running.connect().recv(timeout=2))
+    assert queued == {protocol.STATUS: protocol.ServerStatus.WAITING}
+
+
 def test_shutdown_waits_for_inference_before_session_and_model_cleanup(start):
     probe = Probe()
     running = start(probe)

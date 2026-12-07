@@ -98,6 +98,11 @@ gives `preparation_cancelled`: for one preparation only, and `None` outside a pr
 use for it ignores it, and a server that does not read the header opens a normal session. The header is not a
 session parameter, so the parameter rule does not apply to it.
 
+A preparation that waits for an event outside the server calls `Model.state_hold(seconds)` with the longest time it can
+still wait. The server then adds `hold_left_s`, the seconds left of that hold, to each `waiting` message of the
+session, and sends one at once. The client of `positronic` waits for the end of the hold, even past its connect
+deadline. A server that states no hold sends no `hold_left_s`.
+
 The server sends `waiting` messages during preparation, including while another session holds the
 model. It then sends `ready` with a session ID, protocol v3, the pipeline description and metadata:
 

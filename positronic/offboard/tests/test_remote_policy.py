@@ -49,6 +49,7 @@ from positronic.offboard.client import (
     DEFAULT_OPEN_TIMEOUT,
     DEFAULT_UNRESOLVED_HOST_DEADLINE,
     DOWNLINK_MS,
+    MAX_STATED_HOLD_S,
     STATUS_UPDATE_TIMEOUT_S,
     UPLINK_MS,
     ConnectRetries,
@@ -360,6 +361,53 @@ class TestNewSessionRetriesRefusedConnects:
             InferenceClient(fake, _ADDRESS, open_timeout=900.0, connect_deadline=60.0).new_session()
 
         assert fake_clock.now <= 60.0
+
+
+def _waiting(hold_left_s: float | None = None) -> bytes:
+    hold = {} if hold_left_s is None else {protocol.HOLD_LEFT_S: hold_left_s}
+    return legacy_protocol.serialise({protocol.STATUS: protocol.ServerStatus.WAITING, **hold})
+
+
+class TestAHoldThatTheServerStates:
+    """A server that waits for an event outside it, such as a person, states the seconds that it can still wait."""
+
+    def test_a_stated_hold_keeps_the_opening_past_the_connect_deadline(self, fake_clock):
+        """The server holds for 300 s, sends a status each 20 s, and is ready after 200 s."""
+        statuses = [(20.0, _waiting(300.0 - 20.0 * n)) for n in range(1, 10)]
+        conn = fake_clock.connection((0.0, _waiting(300.0)), *statuses, (20.0, _ready('held')))
+
+        session = InferenceClient(_FakeWire(conn), _ADDRESS, connect_deadline=15.0).new_session()
+        assert session.session_id == 'held'
+        assert fake_clock.now == 200.0
+
+    def test_the_answer_at_the_end_of_a_hold_reaches_the_opening(self, fake_clock):
+        """The server holds for 20 s, and its error comes 1 s after the end of the hold."""
+        error = legacy_protocol.serialise({protocol.STATUS: protocol.ServerStatus.ERROR, protocol.ERROR: 'too late'})
+        conn = fake_clock.connection((0.0, _waiting(20.0)), (21.0, error))
+
+        with pytest.raises(RuntimeError, match='too late'):
+            InferenceClient(_FakeWire(conn), _ADDRESS, connect_deadline=15.0).new_session()
+
+    def test_a_short_hold_does_not_shorten_the_connect_deadline(self, fake_clock):
+        statuses = [(20.0, _waiting())] * 4
+        conn = fake_clock.connection((0.0, _waiting(1.0)), *statuses, (20.0, _ready('late')))
+
+        assert InferenceClient(_FakeWire(conn), _ADDRESS, connect_deadline=200.0).new_session().session_id == 'late'
+        assert fake_clock.now == 100.0
+
+    def test_an_opening_ends_at_the_longest_hold_however_long_the_server_states(self, fake_clock):
+        conn = fake_clock.connection((0.0, _waiting(10_000.0)), *[(20.0, _waiting(10_000.0))] * 100)
+
+        with pytest.raises(TimeoutError):
+            InferenceClient(_FakeWire(conn), _ADDRESS, connect_deadline=15.0).new_session()
+        assert fake_clock.now == MAX_STATED_HOLD_S
+
+    def test_a_stated_hold_keeps_the_wait_for_each_status_update(self, fake_clock):
+        conn = fake_clock.connection((0.0, _waiting(300.0)), (_NEVER, _ready('silent')))
+
+        with pytest.raises(TimeoutError, match='status update'):
+            InferenceClient(_FakeWire(conn), _ADDRESS, connect_deadline=15.0).new_session()
+        assert fake_clock.now == STATUS_UPDATE_TIMEOUT_S
 
 
 class TestAHostNameThatDoesNotResolve:

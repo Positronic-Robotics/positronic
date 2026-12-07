@@ -1111,6 +1111,7 @@ class TeleopModel(Model):
             if self.session_purpose == wire.WARM_UP_PURPOSE:
                 self._service.start_heads_up()
             elif self._service.resume_dropped_trial(settings) is ResumeOutcome.NO_DROPPED_TRIAL:
+                self.state_hold(self._service.ready_limit)
                 self._service.wait_for_ready(settings, self.preparation_cancelled)
         except BaseException:
             self._open = False

@@ -443,6 +443,8 @@ and vary how you come to the object.
   stops while each call runs, so a person cannot control the run. The service does not refuse such a run.
 - The service waits for Ready while it prepares the session, before the episode starts. So the wait is outside the
   recording and the time limit. The wait blocks the control loop of the World. The service ends the wait after 120 s.
+  The service tells the client how long it can still wait, so the client waits for Ready even past its connect
+  deadline.
   A Ctrl-C during the wait closes the session, and the service stops the wait.
 - The service serves one session at a time, and refuses a second one. Each trial opens a new session.
 - The scripted headset sends only the right controller, so it does the trials of one-arm sessions only.

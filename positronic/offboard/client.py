@@ -39,6 +39,8 @@ CANCEL_POLL_S = 0.1
 DEFAULT_RECONNECT_DEADLINE = 45.0
 # How long a session opening waits for each status update from a server that loads its model.
 STATUS_UPDATE_TIMEOUT_S = 30.0
+# The longest that a hold the server states keeps one status handshake open, from the start of the handshake.
+MAX_STATED_HOLD_S = 900.0
 
 
 def time_left(deadline: float) -> float:
@@ -88,8 +90,8 @@ class InferenceSession:
 
     ``reopen`` returns a new session on the same server. A connection that drops before the server's first
     answer reconnects through it, once, and sends the observation again. ``ready_by`` is the
-    ``time.monotonic()`` instant past which the status handshake waits for no further update. ``dial`` is the
-    dial that opened ``conn``, which the first send records.
+    ``time.monotonic()`` instant past which the status handshake waits for no further update, unless the server
+    states a longer hold. ``dial`` is the dial that opened ``conn``, which the first send records.
     """
 
     def __init__(
@@ -158,8 +160,11 @@ class InferenceSession:
         """Receive status updates until server is ready.
 
         The server must send an update at least every ``timeout_per_message`` seconds. No wait for an update
-        lasts past ``ready_by``, so a server that reports loading for ever, or says nothing, is left there.
+        lasts past ``ready_by``, so a server that reports loading for ever, or says nothing, is left there. A
+        status that states a hold moves ``ready_by`` to one update wait past the end of the hold, up to
+        ``MAX_STATED_HOLD_S`` from the start of the handshake.
         """
+        longest_hold_by = time.monotonic() + MAX_STATED_HOLD_S
         while True:
             wait = min(timeout_per_message, time_left(ready_by))
             try:
@@ -186,6 +191,9 @@ class InferenceSession:
 
             message = response.get(legacy_protocol.MESSAGE, status)
             logger.info(f'Server status: [{status}] {message}')
+            if (hold_left := response.get(protocol.HOLD_LEFT_S)) is not None:
+                hold_by = time.monotonic() + hold_left + timeout_per_message
+                ready_by = max(ready_by, min(hold_by, longest_hold_by))
             if time_left(ready_by) <= 0:
                 raise TimeoutError('Server was not ready in the time left to connect')
 

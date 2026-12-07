@@ -25,6 +25,8 @@ PROTOCOL_VERSION = 'protocol_version'
 MAX_IN_FLIGHT = 'max_in_flight'
 ARGS = 'args'
 KWARGS = 'kwargs'
+# The seconds that a preparation can still wait, in a ``WAITING`` status of a preparation that states a hold.
+HOLD_LEFT_S = 'hold_left_s'
 
 
 class ProtocolVersion(IntEnum):

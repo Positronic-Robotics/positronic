@@ -57,15 +57,37 @@ class PreparationCancelled(Exception):
     """A preparation stopped because the server set ``Model.preparation_cancelled``."""
 
 
+class _Hold:
+    """The hold that one preparation states, and the wake of the loop that sends it to the opener."""
+
+    def __init__(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        # The `time.monotonic()` instant at which the hold ends, or None before the preparation states one.
+        self._until: float | None = None
+        self.stated = asyncio.Event()
+
+    def state(self, seconds: float) -> None:
+        """Start a hold of ``seconds`` from now. Any thread can call it."""
+        self._until = time.monotonic() + seconds
+        self._loop.call_soon_threadsafe(self.stated.set)
+
+    def waiting(self) -> dict[str, Any]:
+        """The waiting status, with the seconds left of a stated hold."""
+        if self._until is None:
+            return {protocol.STATUS: protocol.ServerStatus.WAITING}
+        left = max(0.0, self._until - time.monotonic())
+        return {protocol.STATUS: protocol.ServerStatus.WAITING, protocol.HOLD_LEFT_S: left}
+
+
 class Model(ABC):
     """Loaded, warm model resources and the operation that prepares each session.
 
     ``parameters`` declares accepted session names and their defaults. ``prepare_session`` receives
     resolved values, validates their model-specific meaning and returns only once that session is warm.
-    A preparation that waits for an event outside the server, such as a person, watches
-    ``preparation_cancelled`` and raises ``PreparationCancelled`` when it is set. A preparation that
-    raises must release any resources it acquired before returning a session. ``session_purpose`` holds
-    only during ``prepare_session``, and a model that has no use for it ignores it.
+    A preparation that waits for an event outside the server, such as a person, states the wait with
+    ``state_hold``, watches ``preparation_cancelled`` and raises ``PreparationCancelled`` when it is set. A
+    preparation that raises must release any resources it acquired before returning a session.
+    ``session_purpose`` holds only during ``prepare_session``, and a model that has no use for it ignores it.
     """
 
     def __init__(self, *, parameters: dict[str, Any] | None = None, metadata: dict[str, Any] | None = None):
@@ -73,6 +95,7 @@ class Model(ABC):
         self.metadata = {} if metadata is None else metadata
         self._preparation_cancelled = threading.Event()
         self._session_purpose: str | None = None
+        self._hold: _Hold | None = None
 
     @property
     def preparation_cancelled(self) -> threading.Event:
@@ -85,6 +108,12 @@ class Model(ABC):
         """The session purpose of the session that ``prepare_session`` prepares. ``None`` when the client named none,
         and outside a preparation."""
         return self._session_purpose
+
+    def state_hold(self, seconds: float) -> None:
+        """State that the preparation in progress can wait ``seconds`` more. The server sends the time left to the
+        opener, which waits for it. Outside a preparation it does nothing."""
+        if self._hold is not None:
+            self._hold.state(seconds)
 
     @abstractmethod
     def prepare_session(self, params: dict[str, Any], /, *args: Any, **kwargs: Any) -> Session:
@@ -208,21 +237,29 @@ class ModelServer:
         conn: server_wire.ServerConnection,
         prepare: Callable[[], None],
         cancelled: threading.Event,
+        hold: _Hold,
         received: asyncio.Task[bytes],
     ) -> None:
-        """Run ``prepare`` and send a waiting status each interval, until it ends or ``received`` finds the opener gone.
+        """Run ``prepare`` and send a waiting status each interval and at each statement of ``hold``, until it ends or
+        ``received`` finds the opener gone.
 
         A disconnect during preparation wakes ``received``. An early observation stays in it as the first request.
         """
         pending = asyncio.create_task(self._call(prepare))
-        watched: set[asyncio.Future] = {pending, received}
+        stated = asyncio.create_task(hold.stated.wait())
+        watched: set[asyncio.Future] = {pending, received, stated}
         try:
             while not pending.done():
-                await conn.send(serialization.serialise({protocol.STATUS: protocol.ServerStatus.WAITING}))
+                await conn.send(serialization.serialise(hold.waiting()))
                 await asyncio.wait(watched, timeout=self.WAITING_INTERVAL_SEC, return_when=asyncio.FIRST_COMPLETED)
                 if received in watched and received.done():
                     received.result()  # Raises `wire.PeerDisconnected` when the opener left.
                     watched.discard(received)
+                if stated.done():
+                    hold.stated.clear()
+                    watched.discard(stated)
+                    stated = asyncio.create_task(hold.stated.wait())
+                    watched.add(stated)
         except BaseException as stopped:
             logger.info('Cancelled the preparation of a session: %s (%r)', conn.peer, stopped)
             # The opener still owns the session being prepared until its cleanup completes.
@@ -234,6 +271,8 @@ class ModelServer:
                 case failure:
                     logger.error('A preparation failed after its opener left', exc_info=failure)
             raise
+        finally:
+            stated.cancel()
         await pending
 
     async def _receive_arguments(self, conn: server_wire.ServerConnection) -> bytes | None:
@@ -257,6 +296,7 @@ class ModelServer:
         params = spec.resolve_params(model.parameters, requested)
         session: Session | None = None
         cancelled = threading.Event()
+        hold = _Hold()
 
         def prepare() -> None:
             nonlocal session
@@ -270,18 +310,18 @@ class ModelServer:
                         pass
                     case _:
                         raise ValueError('Expected session arguments as an args array and a kwargs map')
-            # Preparations run one at a time on the worker, so the event and the purpose are this preparation's for its
-            # whole call.
-            model._preparation_cancelled, model._session_purpose = cancelled, conn.session_purpose
+            # Preparations run one at a time on the worker, so the event, the purpose and the hold are this
+            # preparation's for its whole call.
+            model._preparation_cancelled, model._session_purpose, model._hold = cancelled, conn.session_purpose, hold
             try:
                 session = model.prepare_session(json.loads(json.dumps(params, allow_nan=False)), *args, **kwargs)
             finally:
-                model._session_purpose = None
+                model._session_purpose = model._hold = None
             spec.validate(session.client_stack)
 
         received = asyncio.create_task(conn.receive())
         try:
-            await self._prepare(conn, prepare, cancelled, received)
+            await self._prepare(conn, prepare, cancelled, hold, received)
             assert session is not None
             opening = None
             yield session, received, {keys.SESSION_PARAMS: requested, keys.EFFECTIVE_PARAMS: params}

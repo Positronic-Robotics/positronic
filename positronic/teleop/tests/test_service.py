@@ -954,6 +954,33 @@ def test_no_ready_within_the_ready_limit_fails_the_run(socket_path, runtime):
         _until_cleared(service)
 
 
+def _short_deadline_client(socket_path: Path) -> InferenceClient:
+    """A client whose connect deadline ends before a person can press Ready."""
+    address = UnixSocketAddress(socket_path, SESSION_PATH, '')
+    return InferenceClient(registry.client_wire('websocket_unix'), address, connect_deadline=0.5)
+
+
+def test_a_ready_after_the_connect_deadline_of_the_client_opens_the_session(service, socket_path):
+    with _Headset(service) as headset:
+
+        def press_late() -> None:
+            _until_phase(service, Phase.READY_WAIT)
+            time.sleep(1.5)
+            headset.press(b=1.0)
+
+        with _in_thread(press_late):
+            session = _short_deadline_client(socket_path).new_session()
+        assert service.phase is Phase.RUNNING
+        session.close()
+
+
+def test_the_end_of_the_ready_limit_reaches_a_client_with_a_shorter_connect_deadline(socket_path):
+    with TeleopService(ServedUnixSocket(socket_path), ready_limit=1.5, silence_limit=0.1, hold_sec=HOLD_SEC) as service:
+        with pytest.raises(RuntimeError, match='ready limit'):
+            _short_deadline_client(socket_path).new_session()
+        _until_cleared(service)
+
+
 def test_the_end_of_the_ready_limit_says_when_no_controller_data_came_in_the_wait(socket_path):
     service = TeleopService(ServedUnixSocket(socket_path), ready_limit=0.2, silence_limit=0.1, hold_sec=HOLD_SEC)
     with pytest.raises(service_module.TrialNotStarted, match='ready limit.*no controller data came in the wait'):
