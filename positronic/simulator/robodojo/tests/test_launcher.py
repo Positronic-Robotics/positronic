@@ -8,6 +8,9 @@ import pytest
 from positronic.simulator.robodojo import launcher
 
 _SRC = Path('/robodojo/src')
+# rules-allow: hardcoded-keys — these are the spellings that uv takes for its options.
+_CONSTRAINTS = ('-c', '--constraint', '--constraints')
+_OVERRIDES = ('--override', '--overrides')
 
 
 @pytest.fixture
@@ -42,9 +45,17 @@ def spawned(monkeypatch, tmp_path):
     return SimpleNamespace(runs=runs, installs=installs, server=server, src=tmp_path)
 
 
+def _files(args: list[str], option: tuple[str, ...]) -> set[str]:
+    """The files that ``args`` give to a uv option, as the next argument or after ``=``."""
+    files = {value for flag, value in zip(args, args[1:], strict=False) if flag in option}
+    return files | {arg.split('=', 1)[1] for arg in args if arg.split('=', 1)[0] in option and '=' in arg}
+
+
 def test_every_install_runs_in_the_checkout_under_the_pinned_versions(spawned):
+    assert spawned.installs
     for args, options in spawned.installs:
-        assert args[:4] == ['-c', str(launcher._ROBODOJO_CONSTRAINTS), '--override', str(launcher._ROBODOJO_OVERRIDES)]
+        assert str(launcher._ROBODOJO_CONSTRAINTS) in _files(args, _CONSTRAINTS)
+        assert str(launcher._ROBODOJO_OVERRIDES) in _files(args, _OVERRIDES)
         assert options['cwd'] == spawned.src
 
 
