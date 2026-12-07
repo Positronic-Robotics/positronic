@@ -69,6 +69,14 @@ def test_the_state_reports_a_streamed_target_that_the_guard_cut_at_its_side():
     assert 0.0 < trace.guard.committed_target[0] < ACROSS.positions[0]
 
 
+def test_the_state_reports_a_streamed_pose_that_the_guard_cut_at_its_side():
+    pose = harness.RIGHT_MOUNT * yam.YamKinematics().fk(ACROSS.positions)
+    case = _one_step(command.CartesianPosition(pose), harness.Kind.POSE)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.guard is not None
+    assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), BoxSide.LEFT: 1}
+    assert trace.guard.committed_target is not None
+
 def test_the_state_reports_a_blocking_move_that_the_guard_cut_at_its_side():
     trace = harness.run_case(_one_step(ACROSS, harness.Kind.BLOCKING), base_pose=harness.RIGHT_MOUNT, box=BOX)
     assert trace.guard is not None

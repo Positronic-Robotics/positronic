@@ -358,6 +358,7 @@ class _Follow:
     # The search of the postures that runs, and the arm-base target it searches for: the followed target, or the goal of
     # the turn
     search: _Search | None = None
+    cut_counted: bool = False  # whether the guard counted a cut of the followed joints since the last command
 
 
 def _stop_speed(distance: np.ndarray, accel: float, elapsed: float) -> np.ndarray:
@@ -654,6 +655,7 @@ class _Arm(DriverRun[command.CommandType]):
         follow = self._follow or _Follow()
         if receipt is not None:
             follow.commanded_at = self.clock.now()
+            follow.cut_counted = False
         target = self._base_pose.inv * goal
         turn = follow.turn
         if turn is not None and np.max(np.abs(sent - turn.to)) <= self._TURNED_RAD:
@@ -669,6 +671,11 @@ class _Arm(DriverRun[command.CommandType]):
             if left or self.clock.now() - follow.commanded_at > self._stream.turn_after_s:
                 joints = sent
         follow.target = target
+        # The guard cuts the followed joints as it cuts a joint target. The follow can reach the cut ticks after the
+        # command, so the first cut since each command counts
+        asked = np.clip(joints, *self._joint_range)
+        joints = self._guarded(sent, asked, count=not follow.cut_counted)
+        follow.cut_counted |= not np.array_equal(joints, asked)
         top = None if follow.turn is None else min(self._stream.turn_speed_rad_s, self._MAX_STREAMED_JOINT_SPEED_RAD_S)
         self.command_step_toward(joints, grip, receipt, accel=self._stream.max_joint_accel_rad_s2, top=top)
         self._follow = follow
