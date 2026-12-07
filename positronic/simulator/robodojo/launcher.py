@@ -60,6 +60,8 @@ _ROBOT_CONFIGS = Path('utils') / 'update_embodiment_config_path.py'
 
 # Isaac Sim prompts for its EULA on stdin at first launch; the server is headless.
 _EULA_ENV = 'OMNI_KIT_ACCEPT_EULA'
+# Without it the Isaac app renders no frames, and the first camera read hangs with no error.
+_HOME_ENV = 'HOME'
 
 
 def ensure_robodojo() -> Path:
@@ -98,6 +100,8 @@ def _install(src: Path) -> Path:
 
 
 def _spawn(host: str, port: int) -> subprocess.Popen:
+    if _HOME_ENV not in os.environ:
+        raise RuntimeError(f'the Isaac app needs {_HOME_ENV} in its environment to render; set {_HOME_ENV} and re-run')
     python = ensure_robodojo()
     command = [str(python), str(_ENV_SCRIPT), '--host', host, '--port', str(port), '--headless']
     # RoboDojo imports its packages from its root and writes its run files under its working directory.

@@ -76,6 +76,17 @@ def test_curobo_installs_editable_for_cuda_12_without_build_isolation(spawned):
     assert curobo[curobo.index('-e') + 1] == f'{spawned.src / "third_party" / "curobo"}[cu12]'
 
 
+# rules-allow: hardcoded-keys — the test removes the variable that the Isaac app reads.
+def test_a_spawn_without_home_fails_before_the_install(monkeypatch):
+    installs: list[None] = []
+    monkeypatch.setattr(launcher, 'ensure_robodojo', lambda: installs.append(None))
+    monkeypatch.delenv('HOME', raising=False)
+
+    with pytest.raises(RuntimeError, match='HOME'):
+        launcher._spawn('localhost', 4242)
+    assert installs == []
+
+
 def test_the_submodules_follow_the_pinned_checkout(spawned):
     (update,) = [run.command for run in spawned.runs if 'submodule' in run.command]
 
