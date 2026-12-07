@@ -68,6 +68,18 @@ def test_the_send_and_the_answer_of_an_exchange_share_its_timeout(exchange, limi
     assert fake_clock.now == limit
 
 
+def test_an_infer_timeout_given_to_the_client_bounds_the_send_and_the_answer_together(fake_clock):
+    limit = 15.0
+    connection = fake_clock.connection((limit * 0.6, serialize({})), send_s=limit * 0.6)
+    client = roboarena.RoboarenaClient('a-partner-host', 8000, infer_timeout=limit)
+    client._connection = connection
+
+    with pytest.raises(TimeoutError):
+        client.infer({})
+
+    assert fake_clock.now == limit
+
+
 @pytest.mark.parametrize(
     'failure', [TimeoutError('timed out'), wire.PeerDisconnected('gone'), roboarena_wire.TextAnswer('x')]
 )
@@ -111,6 +123,18 @@ def test_a_server_that_answers_no_close_ends_the_connect_by_its_deadline(unanswe
     started = time.monotonic()
     with pytest.raises(TimeoutError):
         client.connect()
+
+    assert time.monotonic() - started < 0.5 + _DEADLINE_SLACK_S
+
+
+def test_a_server_gone_after_announcing_fails_the_inference_by_the_infer_timeout(unanswering_after_announcing_port):
+    """The peer answers neither the inference nor the close that ends the failed exchange, so the close must not wait
+    past the infer timeout either."""
+    client = roboarena.RoboarenaClient('localhost', unanswering_after_announcing_port, infer_timeout=0.5)
+    client.connect()
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        client.infer({})
 
     assert time.monotonic() - started < 0.5 + _DEADLINE_SLACK_S
 
@@ -226,7 +250,7 @@ def test_an_error_text_that_ends_with_the_acknowledgement_reaches_the_caller():
 
 def test_a_reset_the_peer_never_answered_reaches_the_caller():
     closed = ConnectionClosedError(None, None)
-    websocket = MagicMock(**{'recv.side_effect': closed})
+    websocket = MagicMock(close_timeout=10.0, **{'recv.side_effect': closed})
 
     with pytest.raises(wire.PeerDisconnected) as ended:
         _client(roboarena_wire.RoboarenaClientConnection(websocket)).reset()
