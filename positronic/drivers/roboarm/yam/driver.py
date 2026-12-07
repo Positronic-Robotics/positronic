@@ -373,6 +373,7 @@ class _Follow:
     # The search of the postures that runs, and the arm-base target it searches for: the followed target, or the goal of
     # the turn
     search: _Search | None = None
+    cut_counted: bool = False  # whether the guard counted a cut of the followed joints since the last command
 
 
 class _Pairs(NamedTuple):
@@ -1017,6 +1018,7 @@ class _Arm(DriverRun[command.CommandType]):
         follow = self._follow or _Follow()
         if receipt is not None:
             follow.commanded_at = self.clock.now()
+            follow.cut_counted = False
         target = self._base_pose.inv * goal
         turn = follow.turn
         held = False
@@ -1045,6 +1047,11 @@ class _Arm(DriverRun[command.CommandType]):
         else:
             joints = turn.via[0] if turn.via else turn.to
         follow.target = target
+        # The guard cuts the followed joints as it cuts a joint target. The follow can reach the cut ticks after the
+        # command, so the first cut since each command counts
+        asked = np.clip(joints, *self._joint_range)
+        joints = self._guarded(sent, asked, count=not follow.cut_counted)
+        follow.cut_counted |= not np.array_equal(joints, asked)
         top = None if follow.turn is None else min(self._stream.turn_speed_rad_s, self._MAX_STREAMED_JOINT_SPEED_RAD_S)
         self.command_step_toward(joints, grip, receipt, accel=self._stream.max_joint_accel_rad_s2, top=top)
         self._follow = follow
@@ -1651,6 +1658,9 @@ class _Arm(DriverRun[command.CommandType]):
             asked = self.finite_target(call.request, q)
             if self._blocked(np.clip(asked, *self._joint_range)):
                 raise ValueError(f'joint target {asked} is refused: it puts the arm in an obstacle')
+            # The stream comes to rest first: the guard checks the move from the joints the ramp starts at, and a hold
+            # for the claim does not stop the stream at once
+            yield from self._brake_to_rest(_OPEN_GRIP, receipt)
             target = self._guarded(q, asked)
             target = yield from self._reserved(q, asked, target)
             reference = yield from self._settle_onto(
