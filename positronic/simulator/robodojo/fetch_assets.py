@@ -20,15 +20,20 @@ _RATE_LIMIT_ATTEMPTS = 30
 _WORKERS = 8
 
 
-def _retry_after(error: Exception) -> float | None:
-    """The wait that a rate-limit error of the hub asks for, or None for any other error."""
-    response = getattr(error, 'response', None)
-    if response is None or response.status_code != _TOO_MANY_REQUESTS:
-        return None
-    try:
-        return float(response.headers.get('Retry-After', _RATE_LIMIT_WAIT))
-    except ValueError:
-        return _RATE_LIMIT_WAIT
+def _retry_after(error: BaseException | None) -> float | None:
+    """The wait that a rate-limit error of the hub asks for, or None for any other error.
+
+    The hub raises a failed HEAD request of a download as another error, which the HTTP error causes.
+    """
+    while error is not None:
+        response = getattr(error, 'response', None)
+        if response is not None and response.status_code == _TOO_MANY_REQUESTS:
+            try:
+                return float(response.headers.get('Retry-After', _RATE_LIMIT_WAIT))
+            except ValueError:
+                return _RATE_LIMIT_WAIT
+        error = error.__cause__
+    return None
 
 
 def with_rate_limit(call: Callable[[], Any], sleep: Callable[[float], None] = time.sleep) -> Any:

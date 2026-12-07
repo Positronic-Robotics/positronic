@@ -40,6 +40,20 @@ def test_a_limit_with_no_named_wait_waits_the_default():
     assert waits == [fetch_assets._RATE_LIMIT_WAIT]
 
 
+def test_a_limit_under_another_error_waits_too():
+    # The hub raises a failed HEAD request of a download as a missing local file, caused by the HTTP error.
+    waits, calls = [], []
+
+    def call():
+        calls.append(None)
+        if len(calls) == 1:
+            raise LookupError('not in the local cache') from _HubError(429, {'Retry-After': '3'})
+        return 'done'
+
+    assert fetch_assets.with_rate_limit(call, waits.append) == 'done'
+    assert waits == [3.0]
+
+
 @pytest.mark.parametrize('error', [_HubError(404), ValueError('no response')])
 def test_any_other_error_fails_at_once(error):
     waits = []
