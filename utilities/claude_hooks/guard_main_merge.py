@@ -368,7 +368,8 @@ def only_moves_pins(number: int, guarded_slug: str, head: str, gh_json=_gh_json)
     push cannot ride on the verdict. A repository that allows auto-merge gets no verdict, and a
     guarded branch with a merge queue gets none: the queue turns a merge with pending checks into an
     auto-merge, whatever the repository allows. An auto-merge can land a later push. Raises
-    `GitHubReadError` when GitHub does not answer a read, an unknown revision included.
+    `GitHubReadError` when GitHub does not answer a read, an unknown revision included, and
+    `pin_move.UnparsableFileError` when a changed file does not parse.
     """
     if not re.fullmatch(r'[0-9a-f]{40}', head):
         return False
@@ -1058,7 +1059,7 @@ def _authorize_merge(
         try:
             if not head or not pins_only(number, guarded_slug, head):
                 return refused
-        except GitHubReadError as e:
+        except (GitHubReadError, pin_move.UnparsableFileError) as e:
             return PIN_LOOKUP_MSG.format(number=number, reason=e)
     try:
         below = stack_below(number, guarded_slug)

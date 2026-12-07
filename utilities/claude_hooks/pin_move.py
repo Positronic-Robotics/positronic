@@ -56,6 +56,10 @@ def package_key(name: str) -> str:
     return re.sub(r'[-_.]+', '-', name).lower()
 
 
+class UnparsableFileError(ValueError):
+    """A changed file that the pin check cannot parse, so it cannot tell whether the file only moves pins."""
+
+
 class File(NamedTuple):
     """A changed file at one commit: its text, and its git mode such as `100644` or `100755`."""
 
@@ -182,12 +186,16 @@ def _lines_differ_only_by(base: str, head: str, moved: set[tuple[str, str]]) -> 
     )
 
 
-def _file_moves(base: str, head: str, parse: Callable[[str], _Parsed]) -> dict[_Place, str] | None:
-    """The new value at each place that one file moves, or None when it changes more than values."""
+def _file_moves(path: str, base: str, head: str, parse: Callable[[str], _Parsed]) -> dict[_Place, str] | None:
+    """The new value at each place that one file moves, or None when it changes more than values.
+
+    Raises `UnparsableFileError` when either text does not parse, nests past the recursion limit, or lacks a
+    field that the parse needs.
+    """
     try:
         before, after = parse(base), parse(head)
-    except (SyntaxError, ValueError, TypeError, KeyError, AttributeError):  # TOMLDecodeError is a ValueError
-        return None
+    except (SyntaxError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as e:
+        raise UnparsableFileError(f'the pin check cannot read `{path}`: {e!r}'[:300]) from None
     if before.masked != after.masked or before.values.keys() != after.values.keys():
         return None
     moved = {place: value for place, value in after.values.items() if before.values[place] != value}
@@ -220,7 +228,7 @@ def moves_of(
         if entry.get(FILE_STATUS) != MODIFIED or parse is None:
             return None
         base, head = read_base_file(path), read_file(path)
-        moved = _file_moves(base.text, head.text, parse) if base.mode == head.mode else None
+        moved = _file_moves(path, base.text, head.text, parse) if base.mode == head.mode else None
         if moved is None:
             return None
         for place, value in moved.items():
@@ -237,7 +245,8 @@ def is_pin_move(
     """Whether `files`, the changed files of one pull request, only move pins.
 
     `on_guarded_branch` answers whether a revision names a commit on the guarded branch. `read_file`
-    returns a changed file at the head commit, and `read_base_file` at the merge base.
+    returns a changed file at the head commit, and `read_base_file` at the merge base. Raises
+    `UnparsableFileError` for a changed file that it cannot parse.
     """
     moves = moves_of(files, read_file, read_base_file)
     if moves is None or not (moves.pins or moves.revisions):

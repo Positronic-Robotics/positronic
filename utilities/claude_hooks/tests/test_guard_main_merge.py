@@ -836,6 +836,14 @@ def test_only_moves_pins_is_false_where_the_guarded_branch_has_a_merge_queue():
     assert not gmm.only_moves_pins(103, GUARDED, HEAD, gh_json=queued)
 
 
+def test_a_changed_file_the_pin_check_cannot_parse_refuses_naming_the_reason(git):
+    def unparsable(number, slug, head):
+        raise pin_move.UnparsableFileError('the pin check cannot read `evals/evals.py`: SyntaxError')
+
+    denial = verdict(git, PIN_MERGE, authorized=lambda n, slug: False, pins_only=unparsable)
+    assert denial is not None and 'only moves a pin: the pin check cannot read `evals/evals.py`' in denial
+
+
 def test_a_pin_lookup_github_does_not_answer_refuses_naming_the_reason(git):
     def unknown_revision(number, slug, head):
         return gmm.only_moves_pins(number, slug, head, gh_json=pin_move_github(compare_status=None))

@@ -1,6 +1,8 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pin_move  # noqa: E402
 
@@ -124,9 +126,27 @@ def test_a_revision_line_in_a_file_that_is_not_python_is_refused():
     assert not is_pin_move([*WITHOUT_REVISION, config], NEW_SHA)
 
 
-def test_a_python_file_that_does_not_parse_is_refused():
+def test_a_python_file_that_does_not_parse_refuses_naming_the_file():
     broken = Change(REVISION.path, f"REVISION = '{OLD_SHA}'\ndef (\n", f"REVISION = '{NEW_SHA}'\ndef (\n")
-    assert not is_pin_move([*WITHOUT_REVISION, broken], NEW_SHA)
+    with pytest.raises(pin_move.UnparsableFileError, match=REVISION.path):
+        is_pin_move([*WITHOUT_REVISION, broken], NEW_SHA)
+
+
+def test_a_file_too_deep_to_parse_refuses_and_does_not_crash():
+    """A changed file can nest deeper than the recursion limit, and the check must still answer."""
+    deep_sum = ' + '.join(['1'] * 20_000)
+    deep_python = Change(
+        REVISION.path,
+        python(f"EVALS_REVISION = '{OLD_SHA}'", f'x = {deep_sum}'),
+        python(f"EVALS_REVISION = '{NEW_SHA}'", f'x = {deep_sum}'),
+    )
+    deep_list = '[' * 5_000 + ']' * 5_000
+    deep_toml = Change(
+        EVALS.path, project('evals', '0.2.1', f'x = {deep_list}'), project('evals', '0.2.2', f'x = {deep_list}')
+    )
+    for deep, others in ((deep_python, WITHOUT_REVISION), (deep_toml, [CLIENT, REVISION, ROOT, LOCK])):
+        with pytest.raises(pin_move.UnparsableFileError, match=deep.path):
+            is_pin_move([*others, deep], NEW_SHA)
 
 
 # --- Versions and pins: the parsed fields of a `pyproject.toml`. ---
@@ -196,9 +216,10 @@ def test_an_exact_pin_outside_a_project_file_is_refused():
     assert not is_pin_move([*A_PIN_MOVE, code("PIN = 'evals==0.2.1'", "PIN = 'evals==0.2.2'")], NEW_SHA)
 
 
-def test_a_project_file_that_names_no_package_is_refused():
+def test_a_project_file_that_names_no_package_refuses_naming_the_file():
     nameless = Change(EVALS.path, '[project]\nversion = "0.2.1"\n', '[project]\nversion = "0.2.2"\n')
-    assert not is_pin_move([nameless, ROOT, CLIENT])
+    with pytest.raises(pin_move.UnparsableFileError, match=EVALS.path):
+        is_pin_move([nameless, ROOT, CLIENT])
 
 
 def test_version_fields_alone_move_no_pin():
