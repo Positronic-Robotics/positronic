@@ -111,7 +111,7 @@ class Model(ABC):
 
     def state_hold(self, seconds: float) -> None:
         """State that the preparation in progress can wait ``seconds`` more. The server sends the time left to the
-        opener, which waits for it. Outside a preparation it does nothing."""
+        opener. Outside a preparation it does nothing."""
         if self._hold is not None:
             self._hold.state(seconds)
 
