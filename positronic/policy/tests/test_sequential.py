@@ -110,15 +110,17 @@ def test_sequential_combines_component_metadata():
     assert Sequential(NamedPlayer(), NamedSchedule(fps=10)).meta() == {'config.fault_handling': True, 'config.fps': 10}
 
 
-def test_sequential_keeps_the_needs_of_one_component_whole_and_rejects_two():
+def test_sequential_joins_the_needs_of_its_components():
     class NeedySchedule(ChunkedSchedule):
         def meta(self):
             return needs_entry(Needs(observations=(keys.TASK,), pause_while_not_driving=True))
 
     stack = Sequential(TrajectoryPlayer(replan_on_error=True), NeedySchedule(fps=10))
     assert stated_needs(stack.meta()) == Needs(observations=(keys.TASK,), pause_while_not_driving=True)
-    with pytest.raises(ValueError, match='Only one component'):
-        Sequential(stack, NeedySchedule(fps=10)).meta()
+    wrist = Metadata(needs_entry(Needs(observations=(keys.WRIST_IMAGE, keys.TASK))))
+    assert stated_needs(Sequential(wrist, stack).meta()) == Needs(
+        observations=(keys.WRIST_IMAGE, keys.TASK), pause_while_not_driving=True
+    )
 
 
 @pytest.mark.parametrize('with_codec', [False, True])

@@ -67,6 +67,11 @@ uv run --locked pytest positronic/policy/examples/tests/test_pause_example.py
 The pause stops the calls. It does not change what the program has in progress. A program that plays a chunk must
 plan its open move again from the measured state at the hand back, so that no part of an old chunk goes to the arm.
 
+A selector reads the pause only from `meta()` ([The check in a run](#the-check-in-a-run)). It
+raises `ValueError` as it starts when the run of a source writes the pause and the `meta()` of the source does not
+state it. A local wrapper around a remote source, such as `Metadata(needs_entry(Needs(pause_while_not_driving=True)))`
+in a `Sequential`, states the pause.
+
 ## The check
 
 `check(needs, observations, helpers)` compares the needs with what a run gives. It raises one `UnmetNeeds` error
@@ -81,10 +86,16 @@ The run gives the helpers: none
 
 ## The check in a run
 
-The harness reads the `needs` entry of `policy.meta()` after the policy starts, where it reads the pose frames. It
-checks the keys of the first observation before it gives that observation to the policy. The harness has no
-helpers, so a policy that needs a helper fails when it runs alone. The run stops before the first command, and the
-call to perform the task raises `UnmetNeeds`:
+A policy that learns its needs only as it starts writes its `needs` entry with `runtime.set_metadata` once,
+before its first yield. Only one run on a runtime may write `needs`: a second write replaces the first.
+`RemotePolicy` writes the needs that its server and the declared client stack state, as one entry, when its session
+opens. A client fails with `PolicyCommandError` on a server `needs` entry that it cannot read.
+Every other join raises pydantic's `ValidationError` on a `needs` value that `Needs` does not accept.
+
+The harness joins the needs of `policy.meta()` and the needs that the policy writes, after the policy starts, where
+it reads the pose frames. It checks the keys of the first observation before it gives that observation to the
+policy. The harness has no helpers, so a policy that needs a helper fails when it runs alone. The run stops before
+the first command, and the call to perform the task raises `UnmetNeeds`:
 
 ```
 This run does not give what the policy needs.
@@ -95,12 +106,12 @@ The run gives the observations: descriptor, robot_state.dq, robot_state.q, robot
 The run gives the helpers: none
 ```
 
-In a `Sequential`, at most one component states needs. The sequence keeps that entry whole, and it refuses a second
-one.
+A `Sequential` joins the needs of its components: each observation and helper once, and the pause when any
+component states it. The harness, a selector and a server join two statements in the same way. Codecs composed with
+`|` or `&` refuse two different `needs` entries.
 
 The harness leaves out each pose whose frame the policy does not state, so a policy that needs `robot_state.ee_pose`
-must also state its frame. A remote run writes the metadata of its server under `server`, so the harness does not
-check the needs of a server.
+must also state its frame.
 
 Each run of a policy does the check, for example one simulator trial. Replace `<config>` with the config of your
 policy:
@@ -113,7 +124,8 @@ uv run --locked pytest positronic/policy/tests/test_harness.py -k needs
 ## The check in a selector
 
 A selector keeps the `meta()` of each source under the name of the source, so the `needs` entry of a source is not
-at the top. The selector checks each source itself, on the first observation, before it calls any source:
+at the top. The needs of a source include the needs that its run writes as it starts. The selector checks each source
+itself, on the first observation, before it calls any source:
 
 - A source gets the observation without the poses whose frame it does not state.
 - A source gets as its helpers the names of the other sources with the helper role. A helper can need another
