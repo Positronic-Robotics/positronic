@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Data
+- A scalar or vector signal casts a later value to the type of its first value when both are floats, or both are integers of the same signedness. A policy whose joint targets change between float32 and float64, or whose grip changes between a numpy float and a Python float, records one type and does not stop the episode. A value of another kind, or an integer outside the first type, still raises `ValueError`
+
 ### Inference
 - A remote run stops before the first command with `UnmetNeeds` when the rollout lacks an observation that the server needs. The run writes the needs that its server and the declared client stack state to the episode metadata as `needs`. The harness and a selector check them on the first observation, as they check the needs of `meta()`. A `Sequential`, a server and a run join statements of needs: each observation and helper once, and the pause when any states it. A `Sequential` no longer refuses a second `needs` entry. Codecs composed with `|` or `&` still refuse it. A server `needs` entry that the client cannot read fails the run with `PolicyCommandError`. A selector raises `ValueError` when a run writes the pause and the `meta()` of its source does not state it ([What a policy needs](../positronic/policy/docs/needs.md#the-check-in-a-run))
 - The policy gets `workspace_bounds` in each observation on a rig whose arm holds a workspace box: the box of each arm, keyed by its joint signal, as the static meta of the episode holds it. The key is not a recorded signal. A rig with no box sends no such key. `python -m positronic.offboard.replay_episode` sends the box of the static meta of the episode in the same key ([Connect your model](connect-your-model.md#observation-client--server)).

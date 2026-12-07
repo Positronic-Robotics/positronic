@@ -174,6 +174,10 @@ class Signal[T]:
 `SignalWriter.append(value, timestamps: Time)` and
 `EpisodeWriter.append(signal_name, value, timestamps: Time)` enforce the
 [timestamp ordering rules](#writing-datasets).
+The first value of a scalar or vector signal fixes its type: the shape and the dtype of an array, or the type of a scalar.
+`SimpleSignalWriter` casts a later value to that type when both are floats, or both are integers of the same signedness.
+So a source can send float32 and float64 in turn, and the signal records one dtype.
+A value of another kind, or an integer outside the first type, raises `ValueError`.
 Writers are context managers; exiting finalizes output, and `abort()` removes partial output.
 `DatasetWriter.new_episode()` allocates an episode writer.
 
