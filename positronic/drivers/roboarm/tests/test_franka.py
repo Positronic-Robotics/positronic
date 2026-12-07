@@ -973,17 +973,17 @@ def _bounded_hold(world, arm: FakeArm, *keys: str, **kwargs) -> MoveHold:
 needs_arm_model = pytest.mark.skipif(sys.platform != 'linux', reason='the guard model needs shared-kinematics')
 
 
-def _built_pairs(guard: Guard):
+def _built_guard(guard: Guard):
     """The shared kinematics guard of the arm model that the driver builds for ``guard``."""
     import shared_kinematics as sk  # noqa: PLC0415
 
     return sk.guard(franka.Robot._guard_arguments(guard, None)['arm_model'])
 
 
-def _floor(pairs, name: str) -> float:
+def _floor(kinematics, name: str) -> float:
     """The least distance that the guard keeps between the two parts of the self pair ``name``, m."""
-    index = [pair.name for pair in pairs.model.self_collision.pairs].index(name)
-    return pairs.self_pair_limit(index)
+    index = [pair.name for pair in kinematics.model.self_collision.pairs].index(name)
+    return kinematics.self_pair_limit(index)
 
 
 def test_a_bounded_move_names_each_side_of_the_box_that_held_it(world, caplog):
@@ -1015,8 +1015,8 @@ def test_a_bounded_move_that_the_self_clip_held_names_the_nearest_self_pair_with
     caplog.set_level(logging.INFO, logger=franka.__name__)
     hold = _bounded_hold(world, arm, 'self', guard=roboarm_cfg.droid_guard.instantiate())
 
-    pairs = _built_pairs(roboarm_cfg.droid_guard.instantiate())
-    nearest = min(pairs.distances(PARK).pairs, key=lambda row: row.clearance - _floor(pairs, row.pair))
+    kinematics = _built_guard(roboarm_cfg.droid_guard.instantiate())
+    nearest = min(kinematics.distances(PARK).pairs, key=lambda row: row.clearance - _floor(kinematics, row.pair))
     assert hold.sides == () and hold.self_pair is not None and hold.self_pair.parts == tuple(nearest.pair.split('-'))
     assert hold.self_pair.distance == pytest.approx(nearest.clearance)
     first, second = hold.self_pair.parts
