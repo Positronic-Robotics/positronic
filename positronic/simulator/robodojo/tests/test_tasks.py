@@ -159,15 +159,16 @@ def test_a_trial_lists_the_first_text_of_its_task(listing):
     assert [trial.instruction for trial in trials] == ['Stack the three bowls together.'] * 3 + [''] * 2
 
 
-_SERVED_STEP_LIMIT = 2
 _LAYOUT_TEXT = 'Stack the red block on the blue block.'
 
 
 class _ServedEnv(EnvProtocol):
     """An env server with one task: its reset draws the text of the layout, and its episode ends at the step limit."""
 
+    _STEP_LIMIT = 2
+
     def tasks(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
-        return [_record('stack_blocks_by_language', '', step_limit=_SERVED_STEP_LIMIT, eval_nums=1)]
+        return [_record('stack_blocks_by_language', '', step_limit=self._STEP_LIMIT, eval_nums=1)]
 
     @staticmethod
     def _raw_obs() -> dict[str, Any]:
@@ -196,7 +197,7 @@ class _ServedEnv(EnvProtocol):
 
     def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
         self._steps += 1
-        done = self._steps >= _SERVED_STEP_LIMIT
+        done = self._steps >= self._STEP_LIMIT
         slot = {protocol.FRAME_OBS: self._raw_obs(), protocol.FRAME_DONE: done, protocol.FRAME_SUCCESS: False}
         return {protocol.SLOTS: [slot], protocol.FRAME_CONTROL_DT: 0.04}
 

@@ -9,9 +9,6 @@ from positronic.simulator.robodojo import keys as robodojo_keys
 from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
 from positronic.simulator.robodojo.launcher import serve_robodojo
 
-# The seconds between the step limit of a task and the default deadline of its trial.
-_TIMEOUT_MARGIN_SEC = 10.0
-
 
 @cfn.config(task=None, dimension=None, layout_set=0, trial_count=None, timeout=None)
 def _robodojo_eval(task, dimension, layout_set, trial_count, timeout):
@@ -43,12 +40,14 @@ def _robodojo_eval(task, dimension, layout_set, trial_count, timeout):
     )
 
     def tasks() -> list[Task]:
+        # The seconds between the step limit of a task and the default deadline of its trial.
+        timeout_margin_sec = 10.0
         trials = []
         selection = spec(**{robodojo_keys.SELECT_TASK: task, robodojo_keys.SELECT_DIMENSION: dimension})
         for listed in proxy.tasks(selection):
             params = listed.params
             length = params[robodojo_keys.STEP_LIMIT] * params[robodojo_keys.CONTROL_DT]
-            deadline = timeout if timeout is not None else length + _TIMEOUT_MARGIN_SEC
+            deadline = timeout if timeout is not None else length + timeout_margin_sec
             trial = Task(instruction=listed.instruction, timeout_sec=deadline)
             # TODO: run the next layout in place of an unstable one, as RoboDojo's own eval does.
             layouts = trial_count if trial_count is not None else params[robodojo_keys.EVAL_NUMS]
