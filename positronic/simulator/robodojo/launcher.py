@@ -57,6 +57,8 @@ _FETCH_SCRIPT = Path(__file__).parent / 'fetch_assets.py'
 # Over Xet, each file asks the hub's API for a token, and the API limits an anonymous client to a few hundred requests
 # in 5 minutes. A plain HTTP download counts against a higher limit.
 _HUB_NO_XET = {'HF_HUB_DISABLE_XET': '1'}
+# RoboDojo's setup step that writes each robot's cuRobo config from its template, with the checkout's absolute path.
+_ROBOT_CONFIGS = Path('utils') / 'update_embodiment_config_path.py'
 
 # Isaac Sim prompts for its EULA on stdin at first launch; the server is headless.
 _EULA_ENV = 'OMNI_KIT_ACCEPT_EULA'
@@ -96,6 +98,7 @@ def _install(src: Path) -> Path:
         env={**os.environ, **_HUB_NO_XET},
         check=True,
     )
+    subprocess.run([str(python), str(_ROBOT_CONFIGS)], cwd=str(src), check=True)
     return python
 
 

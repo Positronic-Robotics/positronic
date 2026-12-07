@@ -13,8 +13,7 @@ _SRC = Path('/robodojo/src')
 @pytest.fixture
 def spawned(monkeypatch, tmp_path):
     """The commands, the installs and the server process of one ``_spawn``."""
-    runs: list[list[str]] = []
-    run_env: list[dict] = []
+    runs: list[SimpleNamespace] = []
     installs: list[tuple[list[str], dict]] = []
     server: dict = {}
     isaaclab = tmp_path / 'third_party' / 'IsaacLab' / 'source'
@@ -38,15 +37,14 @@ def spawned(monkeypatch, tmp_path):
         launcher,
         'subprocess',
         SimpleNamespace(
-            run=lambda command, **kwargs: (
-                runs.append([str(part) for part in command]),
-                run_env.append(kwargs.get('env') or {}),
+            run=lambda command, **kwargs: runs.append(
+                SimpleNamespace(command=[str(part) for part in command], cwd=kwargs.get('cwd'), env=kwargs.get('env'))
             ),
             Popen=lambda command, **kwargs: server.update(command=command, **kwargs),
         ),
     )
     launcher._spawn('localhost', 4242)
-    return SimpleNamespace(runs=runs, run_env=run_env, installs=installs, server=server, src=tmp_path)
+    return SimpleNamespace(runs=runs, installs=installs, server=server, src=tmp_path)
 
 
 def test_every_install_runs_in_the_checkout_under_the_pinned_versions(spawned):
@@ -76,15 +74,19 @@ def test_curobo_builds_for_the_gpu_without_build_isolation(spawned):
 
 
 def test_the_submodules_follow_the_pinned_checkout(spawned):
-    (update,) = [run for run in spawned.runs if 'submodule' in run]
+    (update,) = [run.command for run in spawned.runs if 'submodule' in run.command]
 
     assert update[-2:] == [str(Path('third_party') / 'IsaacLab'), str(Path('third_party') / 'curobo')]
 
 
-def test_the_assets_come_from_the_pinned_revision_into_the_checkout(spawned):
-    fetch = spawned.runs[-1]
+def _fetch(spawned) -> SimpleNamespace:
+    (fetch,) = [run for run in spawned.runs if str(launcher._FETCH_SCRIPT) in run.command]
+    return fetch
 
-    assert fetch[1] == str(Path(launcher.__file__).parent / 'fetch_assets.py')
+
+def test_the_assets_come_from_the_pinned_revision_into_the_checkout(spawned):
+    fetch = _fetch(spawned).command
+
     assert fetch[-4:] == [launcher._ASSETS_REPO, launcher._ASSETS_REVISION, 'Assets', str(spawned.src)]
 
 
@@ -92,7 +94,17 @@ def test_the_assets_come_from_the_pinned_revision_into_the_checkout(spawned):
 def test_the_assets_download_over_plain_http(spawned):
     # Over Xet, each file asks the hub's API for a token, and the API limits an anonymous client to a few hundred
     # requests in 5 minutes.
-    assert spawned.run_env[-1]['HF_HUB_DISABLE_XET'] == '1'
+    assert _fetch(spawned).env['HF_HUB_DISABLE_XET'] == '1'
+
+
+# rules-allow: hardcoded-keys — the assertion spells the script of RoboDojo's own setup.
+def test_the_robot_configs_take_the_asset_path_after_the_fetch(spawned):
+    # cuRobo reads ``Assets/Robots/*/curobo.yml``, which RoboDojo's script writes from each ``curobo_tmp.yml``.
+    (configure,) = [run for run in spawned.runs if 'update_embodiment_config_path.py' in ' '.join(run.command)]
+
+    assert spawned.runs.index(configure) > spawned.runs.index(_fetch(spawned))
+    assert configure.command[0] == str(spawned.src / '.venv' / 'bin' / 'python')
+    assert configure.cwd == str(spawned.src)
 
 
 # rules-allow: hardcoded-keys — these assertions spell the names that the subprocess reads.
