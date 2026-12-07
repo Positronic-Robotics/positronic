@@ -52,7 +52,13 @@ class RobodojoAdapter(WireCommandAdapter):
         return obs
 
     def privileged(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
-        return {}
+        names = (
+            robodojo_keys.OBJECT_POSE,
+            robodojo_keys.CHECKS,
+            robodojo_keys.PROCESS_SCORE,
+            robodojo_keys.COMMANDED_GRIP,
+        )
+        return {name: raw_obs[name] for name in names}
 
     def terminal(self, result: dict[str, Any]) -> dict[str, Any] | None:
         # ``success`` is RoboDojo's verdict. A fault adds its value beside the verdict.

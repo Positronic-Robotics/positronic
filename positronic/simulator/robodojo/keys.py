@@ -1,5 +1,5 @@
-"""The keys of a RoboDojo task record, of the trial params the eval config owns, of a reset token, the env's
-camera names, and the eval config of the robot.
+"""The keys of a RoboDojo task record, of the trial params the eval config owns, of a reset token, of the privileged
+fields of an observation, the env's camera names, and the eval config of the robot.
 
 The env server runs in RoboDojo's own interpreter and cannot import positronic, so it reads this module as a
 top-level ``keys`` from its own directory. The eval config reads it as ``positronic.simulator.robodojo.keys``.
@@ -36,6 +36,30 @@ TOKEN_LAYOUT = 'layout'
 # The fault of an episode that RoboDojo finds unstable: at reset, the layout fails RoboDojo's stability check; after a
 # step, the task marks the episode unstable. RoboDojo's own eval leaves such a layout out of its count.
 FAULT_UNSTABLE_LAYOUT = 'unstable_layout'
+
+# The privileged fields of an observation. The eval records each one, and the policy never gets them.
+# The pose of each object as RoboDojo's checks read it: ``.<object>`` -> [x, y, z, qw, qx, qy, qz] in the env frame.
+# ``<object>`` is the label of the object in the layout, or RoboDojo's instance name for an object with no label.
+OBJECT_POSE = 'object_pose'
+# RoboDojo's counters of the task's checks after the last step: ``.<counter>`` -> its value. The env evaluates no check.
+# RoboDojo's reward is 1 when no check is left and each query count equals its target.
+CHECKS = 'checks'
+# The stages of the check list that RoboDojo did not pass yet. RoboDojo checks them in order.
+CHECKS_LEFT = 'left'
+CHECKS_TRIGGER_LEFT = 'trigger_left'
+CHECKS_FINAL_LEFT = 'final_left'
+# Per query, the count of steps on which its checks held, and the count that the task asks for. A count above its
+# target fails the episode.
+CHECKS_QUERY_COUNTS = 'query_counts'
+CHECKS_QUERY_TARGETS = 'query_targets'
+CHECKS_TRIGGER_QUERY_COUNTS = 'trigger_query_counts'
+CHECKS_TRIGGER_QUERY_TARGETS = 'trigger_query_targets'
+# RoboDojo's process score after the last step, from 0 to 100. At the end of an episode that RoboDojo ends, it is the
+# score of RoboDojo's own eval, which scores a failed episode as this score / 100.
+PROCESS_SCORE = 'process_score'
+# The last gripper command of each arm as RoboDojo reports it, 1 for open: ``.<arm>`` -> the value. The wire grip is
+# the measured closure.
+COMMANDED_GRIP = 'commanded_grip'
 
 # RoboDojo's eval config of the dual ARX X5 robot, in its ``env_cfg`` directory.
 EVAL_CONFIG = 'arx_x5'

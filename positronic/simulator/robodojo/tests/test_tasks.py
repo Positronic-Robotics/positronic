@@ -160,6 +160,13 @@ def test_a_trial_lists_the_first_text_of_its_task(listing):
 
 
 _LAYOUT_TEXT = 'Stack the red block on the blue block.'
+# The privileged fields of each observation of the served env.
+_PRIVILEGED = {
+    robodojo_keys.OBJECT_POSE: {'.block_0': np.array([0.1, 0.2, 0.8, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)},
+    robodojo_keys.CHECKS: {f'.{robodojo_keys.CHECKS_LEFT}': np.int64(2)},
+    robodojo_keys.PROCESS_SCORE: np.float32(15.0),
+    robodojo_keys.COMMANDED_GRIP: {'.left': np.float32(1.0), '.right': np.float32(0.25)},
+}
 
 
 class _ServedEnv(EnvProtocol):
@@ -183,7 +190,7 @@ class _ServedEnv(EnvProtocol):
             })
         for camera in CAMERAS.values():
             obs[camera] = np.zeros((4, 6, 3), dtype=np.uint8)
-        return obs
+        return {**obs, **_PRIVILEGED}
 
     def reset(self, token: Any, slots: int | None = None) -> dict[str, Any]:
         self._steps = 0
@@ -230,6 +237,33 @@ def test_the_reset_gives_the_text_of_its_layout_and_the_env_ends_the_trial_with_
         drive_scheduler(scheduler, steps=10)
 
         assert done.value == {eval_keys.SUCCESS: False}
+
+
+def test_the_eval_records_the_privileged_signals_that_the_env_sends():
+    ev = robodojo_cfg.benchmark.instantiate()
+    (proxy,) = ev.embodiment.control_systems
+
+    assert ev.privileged.keys() == _PRIVILEGED.keys()
+    assert all(ev.privileged[name] is proxy.privileged[name] for name in _PRIVILEGED)
+
+
+@pytest.mark.timeout(60.0)
+def test_the_privileged_signals_reach_the_eval_from_the_served_env(served):
+    ev = robodojo_cfg.stack_bowls.instantiate()
+    (trial,) = ev.tasks()
+    with pimm.World(virtual_time=True) as world:
+        privileged = {name: world.pair(emitter) for name, emitter in ev.privileged.items()}
+        world.start(list(ev.embodiment.control_systems))
+        (proxy,) = ev.embodiment.control_systems
+
+        proxy.reset(trial.prepare_args[eval_keys.SCENE])
+
+        np.testing.assert_allclose(
+            privileged[robodojo_keys.OBJECT_POSE].value['.block_0'], _PRIVILEGED[robodojo_keys.OBJECT_POSE]['.block_0']
+        )
+        assert privileged[robodojo_keys.CHECKS].value == {f'.{robodojo_keys.CHECKS_LEFT}': 2}
+        assert privileged[robodojo_keys.PROCESS_SCORE].value == 15.0
+        assert privileged[robodojo_keys.COMMANDED_GRIP].value == {'.left': 1.0, '.right': 0.25}
 
 
 def test_the_embodiment_drives_both_arms_with_a_grip_each_and_reads_the_three_cameras():

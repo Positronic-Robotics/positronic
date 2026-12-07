@@ -28,6 +28,11 @@ def _robodojo_eval(task, dimension, layout_set, trial_count, timeout):
     The default deadline is 10 s after the step limit of the task, so the verdict of the env ends a trial. The reset
     of each trial gives the text of its layout as the instruction. The embodiment publishes no arm model, so it runs
     only policies that send joint commands.
+
+    The eval records four privileged signals at each step, and never gives them to the policy. ``object_pose`` holds
+    the pose of each object of the layout. ``checks`` holds RoboDojo's counters of the task's checks, from which
+    RoboDojo derives its reward. ``process_score`` is RoboDojo's process score, from 0 to 100. ``commanded_grip``
+    holds the last gripper command of each arm, with 1 for open.
     """
     require_finite_positive('trial_count', trial_count)
     require_finite_positive('timeout', timeout)
@@ -57,7 +62,13 @@ def _robodojo_eval(task, dimension, layout_set, trial_count, timeout):
             ]
         return number_trials(trials)
 
-    return Eval(embodiment, tasks, done=proxy.done, instruction=proxy.instruction)
+    privileged = {
+        robodojo_keys.OBJECT_POSE: proxy.privileged[robodojo_keys.OBJECT_POSE],
+        robodojo_keys.CHECKS: proxy.privileged[robodojo_keys.CHECKS],
+        robodojo_keys.PROCESS_SCORE: proxy.privileged[robodojo_keys.PROCESS_SCORE],
+        robodojo_keys.COMMANDED_GRIP: proxy.privileged[robodojo_keys.COMMANDED_GRIP],
+    }
+    return Eval(embodiment, tasks, privileged=privileged, done=proxy.done, instruction=proxy.instruction)
 
 
 # Every task of the benchmark on layout set 0, with the episodes of RoboDojo's own eval.
