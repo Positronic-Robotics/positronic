@@ -4,18 +4,25 @@ The env server's task listing is a stand-in, since a real listing needs RoboDojo
 real benchmark.
 """
 
+from collections.abc import Iterator
+from contextlib import nullcontext
 from typing import Any
 
+import numpy as np
 import pytest
 
+import pimm
 from positronic import keys
 from positronic.cfg.eval.sim import robodojo as robodojo_cfg
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.proxy import RemoteEnvControlSystem
+from positronic.simulator.env_server.server import EnvProtocol
+from positronic.simulator.env_server.tests.conftest import serve_env
 from positronic.simulator.robodojo import keys as robodojo_keys
 from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
+from positronic.tests.testing_coutils import drive_scheduler
 
 
 class _Listing:
@@ -146,21 +153,82 @@ def test_a_timeout_and_a_trial_count_must_be_finite_and_positive(arg, value):
         robodojo_cfg.benchmark.override(**{arg: value}).instantiate()
 
 
-def test_a_trial_lists_the_first_text_of_its_task_and_the_reset_gives_the_text_of_its_layout(listing):
-    ev = robodojo_cfg.benchmark.instantiate()
-    (proxy,) = ev.embodiment.control_systems
-
-    trials = list(ev.tasks())
+def test_a_trial_lists_the_first_text_of_its_task(listing):
+    trials = list(robodojo_cfg.benchmark.instantiate().tasks())
 
     assert [trial.instruction for trial in trials] == ['Stack the three bowls together.'] * 3 + [''] * 2
-    assert ev.instruction is proxy.instruction
 
 
-def test_the_eval_ends_a_trial_at_the_verdict_of_the_env():
-    ev = robodojo_cfg.benchmark.instantiate()
-    (proxy,) = ev.embodiment.control_systems
+class _ServedEnv(EnvProtocol):
+    """An env server with one task: its reset draws the text of the layout, and its episode ends at the step limit."""
 
-    assert ev.done is proxy.done
+    def tasks(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
+        return [_record('stack_blocks_by_language', '', step_limit=_SERVED_STEP_LIMIT, eval_nums=1)]
+
+    def reset(self, token: Any, slots: int | None = None) -> dict[str, Any]:
+        self._steps = 0
+        slot = {protocol.FRAME_OBS: _raw_obs(), protocol.FRAME_GOAL: _LAYOUT_TEXT}
+        return {
+            protocol.SLOTS: [slot],
+            protocol.FRAME_META: {},
+            protocol.FRAME_ROBOT_META: {},
+            protocol.FRAME_CONTROL_DT: 0.04,
+        }
+
+    def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
+        self._steps += 1
+        done = self._steps >= _SERVED_STEP_LIMIT
+        slot = {protocol.FRAME_OBS: _raw_obs(), protocol.FRAME_DONE: done, protocol.FRAME_SUCCESS: False}
+        return {protocol.SLOTS: [slot], protocol.FRAME_CONTROL_DT: 0.04}
+
+    def close(self) -> None:
+        pass
+
+
+_SERVED_STEP_LIMIT = 2
+_LAYOUT_TEXT = 'Stack the red block on the blue block.'
+
+
+def _raw_obs() -> dict[str, Any]:
+    obs: dict[str, Any] = {}
+    for arm in robodojo_keys.ARMS:
+        obs.update({
+            protocol.arm_channel(protocol.OBS_JOINT_POS, arm): np.zeros(6, dtype=np.float32),
+            protocol.arm_channel(protocol.OBS_JOINT_VEL, arm): np.zeros(6, dtype=np.float32),
+            protocol.arm_channel(protocol.OBS_EEF_POS, arm): np.zeros(3, dtype=np.float32),
+            protocol.arm_channel(protocol.OBS_EEF_QUAT, arm): np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            protocol.arm_channel(protocol.OBS_GRIP, arm): np.float32(0.0),
+        })
+    for camera in CAMERAS.values():
+        obs[camera] = np.zeros((4, 6, 3), dtype=np.uint8)
+    return obs
+
+
+@pytest.fixture
+def served(monkeypatch) -> Iterator[None]:
+    """The eval's env server: a ``_ServedEnv`` on a local port in place of a RoboDojo process."""
+    with serve_env(_ServedEnv()) as address:
+        monkeypatch.setattr(robodojo_cfg, 'serve_robodojo', lambda: nullcontext(address))
+        yield
+
+
+@pytest.mark.timeout(60.0)
+def test_the_reset_gives_the_text_of_its_layout_and_the_env_ends_the_trial_with_its_verdict(served):
+    ev = robodojo_cfg.stack_bowls.instantiate()
+    (trial,) = ev.tasks()
+    assert trial.instruction == ''
+    assert ev.instruction is not None and ev.done is not None
+    with pimm.World(virtual_time=True) as world:
+        instruction = world.pair(ev.instruction)
+        done = world.pair(ev.done)
+        scheduler = world.start(list(ev.embodiment.control_systems))
+        (proxy,) = ev.embodiment.control_systems
+
+        proxy.reset(trial.prepare_args[eval_keys.SCENE])
+        assert instruction.value == _LAYOUT_TEXT
+        drive_scheduler(scheduler, steps=10)
+
+        assert done.value == {eval_keys.SUCCESS: False}
 
 
 def test_the_embodiment_drives_both_arms_with_a_grip_each_and_reads_the_three_cameras():
