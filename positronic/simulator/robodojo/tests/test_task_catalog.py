@@ -8,61 +8,60 @@ import pytest
 from positronic.simulator.env_server import protocol
 from positronic.simulator.robodojo import keys, task_catalog
 
-_TASK_INDEX = """
-common:
-  robot_config: "dual_x5"
-  eval_nums: 50
-tasks:
-  stack_bowls:
-    eval_nums: 25
-  stack_bowls_random:
-    eval_nums: 25
-"""
-
-_INVENTORY = """
-DIMENSION_TASKS: dict[str, tuple[str, ...]] = {
-    "generalization": ("stack_bowls",),
-    "open": ("stack_blocks_by_language",),
-}
-"""
-
-_LITERAL_TASK = """
-class {name}:
-    def __init__(self):
-        self.step_lim = {step_limit}
-
-    def gen_instruction(self, env_idx):
-        templates = ["{text}", "Another phrasing."]
-        return templates
-"""
-
-_LAYOUT_TASK = """
-class stack_blocks_by_language:
-    def __init__(self):
-        self.step_lim = 400
-
-    def gen_instruction(self, env_idx):
-        colors = ["blue", "green"]
-        templates = [f"stack {colors[0]} on {colors[1]}"]
-        return templates
-"""
-
 
 @pytest.fixture
 def root(tmp_path: Path) -> Path:
     tasks = tmp_path / 'task' / 'RoboDojo' / 'tasks'
     tasks.mkdir(parents=True)
     (tmp_path / 'task' / 'RoboDojo' / 'config').mkdir()
-    (tmp_path / 'task' / 'RoboDojo' / 'config' / '_task.yml').write_text(_TASK_INDEX)
+    (tmp_path / 'task' / 'RoboDojo' / 'config' / '_task.yml').write_text(
+        textwrap.dedent("""
+            common:
+              robot_config: "dual_x5"
+              eval_nums: 50
+            tasks:
+              stack_bowls:
+                eval_nums: 25
+              stack_bowls_random:
+                eval_nums: 25
+        """)
+    )
     (tmp_path / 'scripts' / 'internal').mkdir(parents=True)
-    (tmp_path / 'scripts' / 'internal' / 'task_inventory.py').write_text(_INVENTORY)
+    (tmp_path / 'scripts' / 'internal' / 'task_inventory.py').write_text(
+        textwrap.dedent("""
+            DIMENSION_TASKS: dict[str, tuple[str, ...]] = {
+                "generalization": ("stack_bowls",),
+                "open": ("stack_blocks_by_language",),
+            }
+        """)
+    )
+    literal_task = textwrap.dedent("""
+        class {name}:
+            def __init__(self):
+                self.step_lim = {step_limit}
+
+            def gen_instruction(self, env_idx):
+                templates = ["{text}", "Another phrasing."]
+                return templates
+    """)
     for name, step_limit, text in [
         ('stack_bowls', 800, 'Stack the three bowls together.'),
         ('stack_bowls_random', 800, 'Stack the three bowls together.'),
         ('make_coffee', 300, 'Make coffee.'),
     ]:
-        (tasks / f'{name}.py').write_text(_LITERAL_TASK.format(name=name, step_limit=step_limit, text=text))
-    (tasks / 'stack_blocks_by_language.py').write_text(_LAYOUT_TASK)
+        (tasks / f'{name}.py').write_text(literal_task.format(name=name, step_limit=step_limit, text=text))
+    (tasks / 'stack_blocks_by_language.py').write_text(
+        textwrap.dedent("""
+            class stack_blocks_by_language:
+                def __init__(self):
+                    self.step_lim = 400
+
+                def gen_instruction(self, env_idx):
+                    colors = ["blue", "green"]
+                    templates = [f"stack {colors[0]} on {colors[1]}"]
+                    return templates
+        """)
+    )
     (tasks / '__init__.py').write_text('')
     return tmp_path
 

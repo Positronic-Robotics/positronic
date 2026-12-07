@@ -13,7 +13,7 @@ SELECT_DIMENSION = 'dimension'
 RECORD_NAME = 'name'
 # The most actions of an episode. The env ends the episode at this step, as RoboDojo's own eval does.
 RECORD_STEP_LIMIT = 'step_limit'
-# The episodes of RoboDojo's own eval of the task, one layout each.
+# The episodes of RoboDojo's own eval of the task, one layout each, under the field name of RoboDojo's ``_task.yml``.
 RECORD_EVAL_NUMS = 'eval_nums'
 # The dimension of the benchmark that the task tests, such as ``generalization``. None for a task outside them.
 RECORD_DIMENSION = 'dimension'

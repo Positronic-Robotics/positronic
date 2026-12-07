@@ -18,20 +18,13 @@ from isaaclab.app import AppLauncher  # pyright: ignore[reportMissingImports]
 from robodojo_env import RobodojoEnv
 from server import EnvServer
 
-# The Kit extensions that RoboDojo's eval script enables.
-_KIT_EXTENSIONS = ('isaacsim.replicator.behavior', 'isaacsim.sensors.camera')
-# RoboDojo's eval config of the dual ARX X5 robot, in its ``env_cfg`` directory.
-_EVAL_CONFIG = 'arx_x5'
-# The policy name in RoboDojo's eval config, which names its result directory. The env server writes no results.
-_POLICY_NAME = 'positronic'
-# The module of XPolicyLab's policy client, which RoboDojo's ``eval_env`` imports.
-_POLICY_CLIENT_MODULE = 'client_server.ws.model_client'
-
 parser = argparse.ArgumentParser(description='Serve RoboDojo over the env-server protocol.')
 parser.add_argument('--host', default='localhost')
 parser.add_argument('--port', type=int, required=True)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
+# The Kit extensions that RoboDojo's eval script enables.
+_KIT_EXTENSIONS = ('isaacsim.replicator.behavior', 'isaacsim.sensors.camera')
 args.kit_args = ' '.join([*(f'--enable {extension}' for extension in _KIT_EXTENSIONS), args.kit_args or ''])
 args.enable_cameras = True
 # RoboDojo's eval turns this on for a headless app.
@@ -39,6 +32,12 @@ args.video = args.headless
 # Camera frames must not lag physics, as in RoboDojo's own eval.
 add_zero_delay_kit_args(args)
 simulation_app = AppLauncher(args).app
+
+
+# HACK: RoboDojo's ``eval_env`` imports XPolicyLab's policy client, and its ``EvalEnv`` connects to a policy server at
+# construction. The server needs neither, so a stand-in module takes the client's place before the import.
+# The module of XPolicyLab's policy client, which RoboDojo's ``eval_env`` imports.
+_POLICY_CLIENT_MODULE = 'client_server.ws.model_client'
 
 
 class _NoPolicyClient:
@@ -54,8 +53,6 @@ class _NoPolicyClient:
         return None
 
 
-# HACK: RoboDojo's ``eval_env`` imports XPolicyLab's policy client, and its ``EvalEnv`` connects to a policy server at
-# construction. The server needs neither, so a stand-in module takes the client's place before the import.
 _policy_client = types.ModuleType(_POLICY_CLIENT_MODULE)
 _policy_client.WsModelClient = _NoPolicyClient  # pyright: ignore[reportAttributeAccessIssue]
 sys.modules[_POLICY_CLIENT_MODULE] = _policy_client
@@ -84,12 +81,16 @@ def _config_file(*parts: str) -> Any:
 def _eval_env(task: str, layout_set: int) -> Any:
     """RoboDojo's ``EvalEnv`` for one episode at a time of ``task`` on ``layout_set``, with the config that RoboDojo's
     eval assembles."""
-    eval_cfg = _config_file(f'{_EVAL_CONFIG}.yml')
+    # RoboDojo's eval config of the dual ARX X5 robot, in its ``env_cfg`` directory.
+    eval_config = 'arx_x5'
+    # The policy name in RoboDojo's eval config, which names its result directory. The env server writes no results.
+    policy_name = 'positronic'
+    eval_cfg = _config_file(f'{eval_config}.yml')
     eval_cfg.update({
         'task_name': task,
         'num_envs': 1,
         'eval_batch': False,
-        'policy_name': _POLICY_NAME,
+        'policy_name': policy_name,
         'additional_info': '',
         'seed': layout_set,
         'physx_monitor_enabled': False,
@@ -103,7 +104,7 @@ def _eval_env(task: str, layout_set: int) -> Any:
         'task_env': load_yaml(task_registry.task_config_path(Path(ROOT_DIR, 'task', BENCHMARK, 'config'), task)),
         'eval_cfg': eval_cfg,
         # ``EvalEnv`` asks for a policy server's port, and the stand-in client ignores it.
-        'deploy_cfg': {'policy_name': _POLICY_NAME, 'port': 0, 'host': 'localhost'},
+        'deploy_cfg': {'policy_name': policy_name, 'port': 0, 'host': 'localhost'},
     })
     OmegaConf.update(config, 'sim.scene.num_envs', 1, force_add=True)
     config = process_randomization(config)

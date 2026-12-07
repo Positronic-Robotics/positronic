@@ -21,18 +21,6 @@ from positronic.simulator.robodojo import keys as robodojo_keys
 from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
 from positronic.simulator.robodojo.launcher import serve_robodojo
 
-# The tasks of the pinned RoboDojo: 42 base tasks and 12 ``_random`` variants.
-_TASKS = 54
-_FRAME_SHAPE = (480, 640, 3)
-_ARM_JOINTS = 6
-# The offset of the first joint of each arm in the joint pass, and how close the joint must come to its target.
-_JOINT_OFFSET = 0.1  # rad
-_JOINT_TOL = 0.02  # rad
-# The actions that a joint or grip target gets to settle. RoboDojo reaches a target within one action.
-_SETTLE_STEPS = 10
-# How much more closed the gripper of each arm must measure after a close command than after an open command.
-_GRIP_TRAVEL = 0.5
-
 
 def _action(commands: dict[str, dict[str, Any]], grip: float) -> dict[str, Any]:
     """The wire action of both arms: each arm's command, and one grip target for both."""
@@ -53,8 +41,10 @@ def _grip(obs: dict[str, Any], arm: str) -> float:
 
 def _check_task_list(conn: EnvConnection, task: str) -> int:
     """Assert the server lists the benchmark and the task as the adapter reads them. Return the task's step limit."""
+    # The tasks of the pinned RoboDojo: 42 base tasks and 12 ``_random`` variants.
+    pinned_tasks = 54
     records = conn.tasks({})
-    assert len(records) == _TASKS, f'RoboDojo lists {len(records)} tasks, and the pin has {_TASKS}'
+    assert len(records) == pinned_tasks, f'RoboDojo lists {len(records)} tasks, and the pin has {pinned_tasks}'
     (params,) = RobodojoAdapter(CAMERAS).task_params(conn.tasks({robodojo_keys.SELECT_TASK: task}))
     assert params[eval_keys.TASK] == task, f'{task} asked for, {params} answered'
     assert params[robodojo_keys.STEP_LIMIT] > 0, f'{task} has no step limit, so an episode has no end'
@@ -63,13 +53,14 @@ def _check_task_list(conn: EnvConnection, task: str) -> int:
 
 def _check_reset(conn: EnvConnection, token: dict[str, Any]) -> dict[str, Any]:
     """Reset to ``token`` and assert the frame: three camera frames, six joints and a grip per arm, and the goal."""
+    frame_shape, arm_joints = (480, 640, 3), 6
     frame = conn.reset(token)
     obs = frame[protocol.FRAME_OBS]
     for camera in CAMERAS.values():
         shape = np.asarray(obs[camera]).shape
-        assert shape == _FRAME_SHAPE, f'{camera} renders {shape}, not {_FRAME_SHAPE}'
+        assert shape == frame_shape, f'{camera} renders {shape}, not {frame_shape}'
     for arm in robodojo_keys.ARMS:
-        assert _joints(obs, arm).shape == (_ARM_JOINTS,), f'the {arm} arm reports {_joints(obs, arm).shape} joints'
+        assert _joints(obs, arm).shape == (arm_joints,), f'the {arm} arm reports {_joints(obs, arm).shape} joints'
         assert 0.0 <= _grip(obs, arm) <= 1.0, f'the {arm} grip is {_grip(obs, arm)}, outside [0, 1]'
     goal = frame.get(protocol.FRAME_GOAL)
     assert isinstance(goal, str) and goal, f'the reset gives the goal {goal!r}'
@@ -101,8 +92,10 @@ def _check_episode_end(conn: EnvConnection, token: dict[str, Any], step_limit: i
 
 
 def _settle(conn: EnvConnection, commands: dict[str, dict[str, Any]], grip: float) -> dict[str, Any]:
+    # The actions that a joint or grip target gets to settle. RoboDojo reaches a target within one action.
+    settle_steps = 10
     result: dict[str, Any] = {}
-    for _ in range(_SETTLE_STEPS):
+    for _ in range(settle_steps):
         result = conn.step(_action(commands, grip))
         assert not result[protocol.FRAME_DONE], f'the episode ended in the command pass: {result}'
     return result[protocol.FRAME_OBS]
@@ -110,11 +103,16 @@ def _settle(conn: EnvConnection, commands: dict[str, dict[str, Any]], grip: floa
 
 def _check_commands(conn: EnvConnection, token: dict[str, Any]) -> None:
     """Move the first joint of each arm, and close and open both grippers: the measured state follows each command."""
+    # The offset of the first joint of each arm in the joint pass, and how close the joint must come to its target.
+    joint_offset = 0.1  # rad
+    joint_tol = 0.02  # rad
+    # How much more closed the gripper of each arm must measure after a close command than after an open command.
+    grip_travel = 0.5
     start = _check_reset(conn, token)
     targets = {}
     for arm in robodojo_keys.ARMS:
         targets[arm] = _joints(start, arm).copy()
-        targets[arm][0] += _JOINT_OFFSET
+        targets[arm][0] += joint_offset
     joints = {
         arm: {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: q} for arm, q in targets.items()
     }
@@ -122,13 +120,13 @@ def _check_commands(conn: EnvConnection, token: dict[str, Any]) -> None:
     for arm in robodojo_keys.ARMS:
         error = float(np.abs(_joints(moved, arm) - targets[arm]).max())
         print(f'  {arm} arm: {error:.4f} rad from its joint target')
-        assert error < _JOINT_TOL, f'the {arm} arm stops {error:.4f} rad from its joint target'
+        assert error < joint_tol, f'the {arm} arm stops {error:.4f} rad from its joint target'
     closed = _settle(conn, joints, 1.0)
     opened = _settle(conn, joints, 0.0)
     for arm in robodojo_keys.ARMS:
         travel = _grip(closed, arm) - _grip(opened, arm)
         print(f'  {arm} grip: {_grip(closed, arm):.2f} closed, {_grip(opened, arm):.2f} open')
-        assert travel > _GRIP_TRAVEL, f'the {arm} gripper closes by {travel:.2f} of its range, not by {_GRIP_TRAVEL}'
+        assert travel > grip_travel, f'the {arm} gripper closes by {travel:.2f} of its range, not by {grip_travel}'
 
 
 def _token(task: str, layout_set: int, layout: int) -> dict[str, Any]:

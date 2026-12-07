@@ -18,17 +18,6 @@ _CAMERA = 'cam_head'
 _STEP_LIMIT = 3
 
 
-class _Tensor(np.ndarray):
-    """Stands in for an Isaac Lab tensor on the GPU."""
-
-    def cpu(self) -> np.ndarray:
-        return np.asarray(self)
-
-
-def _tensor(values: Any) -> _Tensor:
-    return np.asarray(values, dtype=np.float32).view(_Tensor)
-
-
 class _Unstable(Exception):
     pass
 
@@ -45,19 +34,30 @@ def _robot(arm: str, *, robot_type: str = 'target', sign: int = 1) -> SimpleName
     )
 
 
-def _articulation() -> SimpleNamespace:
-    limits = np.tile([-3.0, 3.0], (1, _JOINTS + 2, 1))
-    return SimpleNamespace(
-        joint_pos=_tensor(np.zeros((1, _JOINTS + 2))),
-        joint_vel=_tensor(np.zeros((1, _JOINTS + 2))),
-        joint_pos_limits=_tensor(limits),
-    )
+class _Tensor(np.ndarray):
+    """Stands in for an Isaac Lab tensor on the GPU."""
+
+    def cpu(self) -> np.ndarray:
+        return np.asarray(self)
 
 
 class _RobotManager:
+    @staticmethod
+    def _tensor(values: Any) -> _Tensor:
+        return np.asarray(values, dtype=np.float32).view(_Tensor)
+
+    @classmethod
+    def _articulation(cls) -> SimpleNamespace:
+        limits = np.tile([-3.0, 3.0], (1, _JOINTS + 2, 1))
+        return SimpleNamespace(
+            joint_pos=cls._tensor(np.zeros((1, _JOINTS + 2))),
+            joint_vel=cls._tensor(np.zeros((1, _JOINTS + 2))),
+            joint_pos_limits=cls._tensor(limits),
+        )
+
     def __init__(self, robots: list[SimpleNamespace]):
         self.robot_list = robots
-        self.robot_key = [SimpleNamespace(data=_articulation()) for _ in robots]
+        self.robot_key = [SimpleNamespace(data=self._articulation()) for _ in robots]
 
     @staticmethod
     def process_name(name: str) -> str:
@@ -133,13 +133,6 @@ class _EvalEnv:
             self.end_flag, self.success = [True], [False]
 
 
-class _Interact(_EvalEnv):
-    interact = True
-
-    def query_support_arm_traj(self, env_idx: int) -> None:
-        self.calls.append(f'query_support_arm_traj {env_idx}')
-
-
 @pytest.fixture
 def make_env():
     """A ``RobodojoEnv`` over stand-in ``EvalEnv`` objects, and the list of the ``EvalEnv`` objects that it built."""
@@ -208,6 +201,13 @@ def test_a_reset_reads_the_layout_of_the_token_and_starts_the_task_as_robodojo_d
     env.reset(_token(layout=7))
 
     assert built[0].calls == ['reset', 'run_reward', 'get_score']
+
+
+class _Interact(_EvalEnv):
+    interact = True
+
+    def query_support_arm_traj(self, env_idx: int) -> None:
+        self.calls.append(f'query_support_arm_traj {env_idx}')
 
 
 def test_a_task_with_a_support_arm_plans_it_before_the_first_action(make_env):
