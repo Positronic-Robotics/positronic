@@ -59,7 +59,7 @@ def _records(root: Path) -> list[dict[str, Any]]:
     overrides = index.get('tasks') or {}
     dimension_of = _dimensions(root / _INVENTORY)
     eval_config = yaml.safe_load((root / _EVAL_CONFIG_DIR / f'{keys.EVAL_CONFIG}.yml').read_text())
-    control_dt = 1.0 / eval_config['observation']['collect_freq']
+    control_dt = 1.0 / eval_config[keys.EVAL_CONFIG_OBSERVATION][keys.EVAL_CONFIG_COLLECT_FREQ]
     records = []
     for file in sorted((root / _TASK_DIR).glob('*.py')):
         if file.name == '__init__.py':

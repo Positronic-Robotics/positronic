@@ -39,6 +39,9 @@ FAULT_UNSTABLE_LAYOUT = 'unstable_layout'
 
 # RoboDojo's eval config of the dual ARX X5 robot, in its ``env_cfg`` directory.
 EVAL_CONFIG = 'arx_x5'
+# The section of the eval config that holds the collect rate, in Hz: the env takes one action at each tick.
+EVAL_CONFIG_OBSERVATION = 'observation'
+EVAL_CONFIG_COLLECT_FREQ = 'collect_freq'
 
 # The arms of the robot, as the wire names them: the prefix of RoboDojo's arm names (``left_arm``, ``right_arm``).
 ARMS = ('left', 'right')
