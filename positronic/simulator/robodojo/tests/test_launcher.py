@@ -7,11 +7,6 @@ import pytest
 
 from positronic.simulator.robodojo import launcher
 
-_SRC = Path('/robodojo/src')
-# rules-allow: hardcoded-keys — these are the spellings that uv takes for its options.
-_CONSTRAINTS = ('-c', '--constraint', '--constraints')
-_OVERRIDES = ('--override', '--overrides')
-
 
 @pytest.fixture
 def spawned(monkeypatch, tmp_path):
@@ -52,10 +47,14 @@ def _files(args: list[str], option: tuple[str, ...]) -> set[str]:
 
 
 def test_every_install_runs_in_the_checkout_under_the_pinned_versions(spawned):
+    # rules-allow: hardcoded-keys — these are the spellings that uv takes for its options.
+    constraints = ('-c', '--constraint', '--constraints')
+    overrides = ('--override', '--overrides')
+
     assert spawned.installs
     for args, options in spawned.installs:
-        assert str(launcher._ROBODOJO_CONSTRAINTS) in _files(args, _CONSTRAINTS)
-        assert str(launcher._ROBODOJO_OVERRIDES) in _files(args, _OVERRIDES)
+        assert str(launcher._ROBODOJO_CONSTRAINTS) in _files(args, constraints)
+        assert str(launcher._ROBODOJO_OVERRIDES) in _files(args, overrides)
         assert options['cwd'] == spawned.src
 
 

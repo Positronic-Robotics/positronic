@@ -8,33 +8,18 @@ from positronic.simulator.env_server import protocol
 from positronic.simulator.robodojo import keys as robodojo_keys
 from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
 
-_RECORD = {
-    robodojo_keys.RECORD_NAME: 'stack_bowls',
-    protocol.TASK_INSTRUCTION: 'Stack the three bowls together.',
-    robodojo_keys.RECORD_STEP_LIMIT: 800,
-    robodojo_keys.RECORD_EVAL_NUMS: 25,
-    robodojo_keys.RECORD_DIMENSION: 'generalization',
-    robodojo_keys.RECORD_CONTROL_DT: 0.04,
-}
-
-
-def _raw_obs() -> dict:
-    obs = {}
-    for index, arm in enumerate(robodojo_keys.ARMS):
-        obs.update({
-            protocol.arm_channel(protocol.OBS_JOINT_POS, arm): np.full(6, 0.1 * index, dtype=np.float32),
-            protocol.arm_channel(protocol.OBS_JOINT_VEL, arm): np.zeros(6, dtype=np.float32),
-            protocol.arm_channel(protocol.OBS_EEF_POS, arm): np.array([0.3, 0.1 * index, 0.2], dtype=np.float32),
-            protocol.arm_channel(protocol.OBS_EEF_QUAT, arm): np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
-            protocol.arm_channel(protocol.OBS_GRIP, arm): np.float32(0.5 * index),
-        })
-    for camera in CAMERAS.values():
-        obs[camera] = np.full((480, 640, 3), 7, dtype=np.uint8)
-    return obs
-
 
 def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_and_its_action_period():
-    (params,) = RobodojoAdapter(CAMERAS).task_params([_RECORD])
+    record = {
+        robodojo_keys.RECORD_NAME: 'stack_bowls',
+        protocol.TASK_INSTRUCTION: 'Stack the three bowls together.',
+        robodojo_keys.RECORD_STEP_LIMIT: 800,
+        robodojo_keys.RECORD_EVAL_NUMS: 25,
+        robodojo_keys.RECORD_DIMENSION: 'generalization',
+        robodojo_keys.RECORD_CONTROL_DT: 0.04,
+    }
+
+    (params,) = RobodojoAdapter(CAMERAS).task_params([record])
 
     assert params == {
         eval_keys.TASK: 'stack_bowls',
@@ -57,6 +42,21 @@ def test_the_reset_token_names_the_task_the_layout_set_and_the_layout():
         robodojo_keys.TOKEN_LAYOUT_SET: 1,
         robodojo_keys.TOKEN_LAYOUT: 12,
     }
+
+
+def _raw_obs() -> dict:
+    obs = {}
+    for index, arm in enumerate(robodojo_keys.ARMS):
+        obs.update({
+            protocol.arm_channel(protocol.OBS_JOINT_POS, arm): np.full(6, 0.1 * index, dtype=np.float32),
+            protocol.arm_channel(protocol.OBS_JOINT_VEL, arm): np.zeros(6, dtype=np.float32),
+            protocol.arm_channel(protocol.OBS_EEF_POS, arm): np.array([0.3, 0.1 * index, 0.2], dtype=np.float32),
+            protocol.arm_channel(protocol.OBS_EEF_QUAT, arm): np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            protocol.arm_channel(protocol.OBS_GRIP, arm): np.float32(0.5 * index),
+        })
+    for camera in CAMERAS.values():
+        obs[camera] = np.full((480, 640, 3), 7, dtype=np.uint8)
+    return obs
 
 
 def test_the_observations_hold_each_arm_its_grip_and_each_camera():

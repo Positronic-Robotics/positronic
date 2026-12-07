@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 
 if __package__:
-    from positronic.simulator.env_server import arm_action, arm_fault, protocol
+    from positronic.simulator.env_server import arm_action, arm_fault, protocol, telemetry
     from positronic.simulator.env_server.server import EnvProtocol
     from positronic.simulator.robodojo import keys, task_catalog
 else:
@@ -27,28 +27,10 @@ else:
     import keys
     import protocol
     import task_catalog
+    import telemetry
     from server import EnvProtocol
 
 logger = logging.getLogger(__name__)
-
-# The slot of the one episode that the env runs, as RoboDojo indexes its envs.
-_ENV = 0
-# RoboDojo's type of a robot that the policy drives. A support arm, which the task drives, has another type.
-_TARGET_ROBOT = 'target'
-# The action channels of each arm.
-_ACTION_CHANNELS = (protocol.ROBOT_COMMAND, protocol.TARGET_GRIP)
-# The key of the camera frames in a RoboDojo observation, and of the colour image of each camera.
-_VISION = 'vision'
-_COLOR = 'color'
-_INSTRUCTION = 'instruction'
-# RoboDojo maps a gripper command of 1 to its open end, and the sign of the gripper says which end of the joint that is.
-_GRIPPER_SIGN = 'sign'
-_OPENS_UP = 1
-
-
-def _numpy(tensor: Any) -> np.ndarray:
-    """An Isaac Lab tensor on the host, as RoboDojo reads its articulation data."""
-    return np.asarray(tensor.cpu(), dtype=np.float32)
 
 
 class RobodojoEnv(EnvProtocol):
@@ -59,6 +41,9 @@ class RobodojoEnv(EnvProtocol):
     check. A layout that fails the check ends its episode at the first step with ``keys.FAULT_UNSTABLE_LAYOUT``. An
     episode that RoboDojo marks unstable after a step ends with the same fault.
     """
+
+    # The slot of the one episode that the env runs, as RoboDojo indexes its envs.
+    _ENV = 0
 
     def __init__(self, root: Path, eval_env: Callable[[str, int], Any], unstable_layout: type[Exception]):
         self._root = root
@@ -72,16 +57,83 @@ class RobodojoEnv(EnvProtocol):
         return task_catalog.tasks(self._root, spec)
 
     @staticmethod
-    def _start_episode(native: Any) -> None:
+    def _numpy(tensor: Any) -> np.ndarray:
+        """An Isaac Lab tensor on the host, as RoboDojo reads its articulation data."""
+        return np.asarray(tensor.cpu(), dtype=np.float32)
+
+    def _arms(self) -> list[tuple[str, Any]]:
+        """The wire name and the RoboDojo robot of each arm that the policy drives."""
+        # RoboDojo's type of a robot that the policy drives. A support arm, which the task drives, has another type.
+        target_robot = 'target'
+        robots = self._native.robot_manager.robot_list
+        return [(robot.arm_name.split('_')[0], robot) for robot in robots if robot.type == target_robot]
+
+    def _articulation(self, robot: Any) -> Any:
+        manager = self._native.robot_manager
+        return manager.robot_key[manager.robot_list.index(robot)].data
+
+    def _joints(self, robot: Any) -> tuple[np.ndarray, np.ndarray]:
+        data, joints = self._articulation(robot), robot.arm_joint_indices
+        return self._numpy(data.joint_pos[self._ENV])[joints], self._numpy(data.joint_vel[self._ENV])[joints]
+
+    def _native_env(self, task: str, layout_set: int) -> Any:
+        if self._key != (task, layout_set):
+            self.close()
+            self._native = self._eval_env(task, layout_set)
+            self._key = (task, layout_set)
+        return self._native
+
+    def _start_episode(self, native: Any) -> None:
         """The hooks that RoboDojo's ``run_eval`` runs before the first action, on a task that has them."""
         native.run_reward()
         if hasattr(native, 'get_score'):
             native.get_score()
         # A task with a support arm plans that arm's motion before the first action.
         if getattr(native, 'interact', False) and hasattr(native, 'query_support_arm_traj'):
-            native.query_support_arm_traj(env_idx=_ENV)
+            native.query_support_arm_traj(env_idx=self._ENV)
 
+    @staticmethod
+    def _closure(robot: Any, gripper_q: float) -> float:
+        """The measured closure of the gripper in [0, 1]: the inverse of how RoboDojo maps a gripper command."""
+        # RoboDojo maps a gripper command of 1 to its open end, and the sign of the gripper says which end of the joint
+        # that is.
+        gripper_sign, opens_up = 'sign', 1
+        low, high = robot.gripper_scale
+        opening = (gripper_q - low) / (high - low)
+        if robot.gripper_move[gripper_sign] != opens_up:
+            opening = 1.0 - opening
+        return float(np.clip(1.0 - opening, 0.0, 1.0))
+
+    def _observe(self, obs: dict[str, Any]) -> dict[str, Any]:
+        """The wire observation: each arm's state and measured grip, and the colour frame of each camera."""
+        # The key of the camera frames in a RoboDojo observation, and of the colour image of each camera.
+        vision, color = 'vision', 'color'
+        manager = self._native.robot_manager
+        payload: dict[str, Any] = {}
+        for arm, robot in self._arms():
+            q, dq = self._joints(robot)
+            # Link 6 in the env frame, as [x, y, z, qw, qx, qy, qz].
+            pose = np.asarray(manager.get_real_endpose(robot, env_idx_list=[self._ENV], is_relative=True)[self._ENV])
+            gripper_q = self._numpy(self._articulation(robot).joint_pos[self._ENV])[robot.gripper_joint_indices[0]]
+            payload.update({
+                protocol.arm_channel(protocol.OBS_JOINT_POS, arm): q,
+                protocol.arm_channel(protocol.OBS_JOINT_VEL, arm): dq,
+                protocol.arm_channel(protocol.OBS_EEF_POS, arm): pose[:3].astype(np.float32),
+                protocol.arm_channel(protocol.OBS_EEF_QUAT, arm): pose[3:7].astype(np.float32),
+                protocol.arm_channel(protocol.OBS_GRIP, arm): np.float32(self._closure(robot, float(gripper_q))),
+            })
+        for camera, frames in obs[vision].items():
+            payload[camera] = np.ascontiguousarray(frames[color])
+        return payload
+
+    def _control_dt(self) -> float:
+        # Each action spans ``collect_interval`` physics steps (``EvalEnv.process_control_info``).
+        return float(self._native.obs_manager.collect_interval * self._native.dt)
+
+    @telemetry.traced(telemetry.SPAN_ENV_RESET)
     def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
+        # The key of the text that the layout draws, in a RoboDojo observation.
+        instruction = 'instruction'
         native = self._native_env(token[keys.TOKEN_TASK], int(token[keys.TOKEN_LAYOUT_SET]))
         # RoboDojo's eval closes the env after each episode, and the next reset launches the scene again.
         if native.sim is not None:
@@ -93,61 +145,13 @@ class RobodojoEnv(EnvProtocol):
             self._fault = keys.FAULT_UNSTABLE_LAYOUT
         else:
             self._start_episode(native)
-        obs = native.get_obs_batch(env_idx_list=[_ENV])[0]
+        obs = native.get_obs_batch(env_idx_list=[self._ENV])[0]
         return {
-            protocol.SLOTS: [{protocol.FRAME_OBS: self._observe(obs), protocol.FRAME_GOAL: obs[_INSTRUCTION]}],
+            protocol.SLOTS: [{protocol.FRAME_OBS: self._observe(obs), protocol.FRAME_GOAL: obs[instruction]}],
             protocol.FRAME_META: {},
             protocol.FRAME_ROBOT_META: {},
             protocol.FRAME_CONTROL_DT: self._control_dt(),
         }
-
-    def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
-        (action,) = actions.values()  # the env runs one episode, so the server serves one slot
-        native = self._native
-        if self._fault is None:
-            native.take_action_batch([self._native_action(action)], env_idx_list=[_ENV])
-            # RoboDojo's ``run_eval`` leaves an env that it marks unstable out of its count, as it does at reset.
-            self._fault = keys.FAULT_UNSTABLE_LAYOUT if _ENV in native.unstable_envs else self._arm_fault()
-        ended = bool(native.end_flag[_ENV]) or self._fault is not None
-        slot = {
-            protocol.FRAME_OBS: self._observe(native.get_obs_batch(env_idx_list=[_ENV])[0]),
-            protocol.FRAME_DONE: ended,
-            protocol.FRAME_SUCCESS: ended and self._fault is None and bool(native.success[_ENV]),
-        }
-        if self._fault is not None:
-            slot[protocol.FRAME_FAULT] = self._fault
-        return {protocol.SLOTS: [slot], protocol.FRAME_CONTROL_DT: self._control_dt()}
-
-    def close(self) -> None:
-        # An env that never launched its scene has nothing to release, and RoboDojo's close expects a scene.
-        if self._native is not None and self._native.sim is not None:
-            self._native.close()
-        self._native = None
-        self._key = None
-
-    def _native_env(self, task: str, layout_set: int) -> Any:
-        if self._key != (task, layout_set):
-            self.close()
-            self._native = self._eval_env(task, layout_set)
-            self._key = (task, layout_set)
-        return self._native
-
-    def _control_dt(self) -> float:
-        # Each action spans ``collect_interval`` physics steps (``EvalEnv.process_control_info``).
-        return float(self._native.obs_manager.collect_interval * self._native.dt)
-
-    def _arms(self) -> list[tuple[str, Any]]:
-        """The wire name and the RoboDojo robot of each arm that the policy drives."""
-        robots = self._native.robot_manager.robot_list
-        return [(robot.arm_name.split('_')[0], robot) for robot in robots if robot.type == _TARGET_ROBOT]
-
-    def _articulation(self, robot: Any) -> Any:
-        manager = self._native.robot_manager
-        return manager.robot_key[manager.robot_list.index(robot)].data
-
-    def _joints(self, robot: Any) -> tuple[np.ndarray, np.ndarray]:
-        data, joints = self._articulation(robot), robot.arm_joint_indices
-        return _numpy(data.joint_pos[_ENV])[joints], _numpy(data.joint_vel[_ENV])[joints]
 
     @staticmethod
     def _joint_only(*_args: Any) -> Any:
@@ -156,7 +160,11 @@ class RobodojoEnv(EnvProtocol):
     def _native_action(self, action: dict[str, Any]) -> dict[str, np.ndarray]:
         """RoboDojo's joint action: the joint targets of each arm, and its gripper command with 1 for open."""
         arms = self._arms()
-        channels = {protocol.arm_channel(channel, arm) for arm, _ in arms for channel in _ACTION_CHANNELS}
+        channels = {
+            protocol.arm_channel(channel, arm)
+            for arm, _ in arms
+            for channel in (protocol.ROBOT_COMMAND, protocol.TARGET_GRIP)
+        }
         if extra := sorted(set(action) - channels):
             raise ValueError(f'the RoboDojo env has no action channels {extra}')
         manager = self._native.robot_manager
@@ -181,7 +189,7 @@ class RobodojoEnv(EnvProtocol):
             q, dq = self._joints(robot)
             joint_pos.append(q)
             joint_vel.append(dq)
-            limits.append(_numpy(self._articulation(robot).joint_pos_limits[_ENV])[robot.arm_joint_indices])
+            limits.append(self._numpy(self._articulation(robot).joint_pos_limits[self._ENV])[robot.arm_joint_indices])
         (fault,) = arm_fault.arm_faults(
             np.concatenate(joint_pos)[None],
             np.concatenate(joint_vel)[None],
@@ -190,31 +198,27 @@ class RobodojoEnv(EnvProtocol):
         )
         return fault
 
-    @staticmethod
-    def _closure(robot: Any, gripper_q: float) -> float:
-        """The measured closure of the gripper in [0, 1]: the inverse of how RoboDojo maps a gripper command."""
-        low, high = robot.gripper_scale
-        opening = (gripper_q - low) / (high - low)
-        if robot.gripper_move[_GRIPPER_SIGN] != _OPENS_UP:
-            opening = 1.0 - opening
-        return float(np.clip(1.0 - opening, 0.0, 1.0))
+    @telemetry.traced(telemetry.SPAN_ENV_STEP)
+    def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
+        (action,) = actions.values()  # the env runs one episode, so the server serves one slot
+        native = self._native
+        if self._fault is None:
+            native.take_action_batch([self._native_action(action)], env_idx_list=[self._ENV])
+            # RoboDojo's ``run_eval`` leaves an env that it marks unstable out of its count, as it does at reset.
+            self._fault = keys.FAULT_UNSTABLE_LAYOUT if self._ENV in native.unstable_envs else self._arm_fault()
+        ended = bool(native.end_flag[self._ENV]) or self._fault is not None
+        slot = {
+            protocol.FRAME_OBS: self._observe(native.get_obs_batch(env_idx_list=[self._ENV])[0]),
+            protocol.FRAME_DONE: ended,
+            protocol.FRAME_SUCCESS: ended and self._fault is None and bool(native.success[self._ENV]),
+        }
+        if self._fault is not None:
+            slot[protocol.FRAME_FAULT] = self._fault
+        return {protocol.SLOTS: [slot], protocol.FRAME_CONTROL_DT: self._control_dt()}
 
-    def _observe(self, obs: dict[str, Any]) -> dict[str, Any]:
-        """The wire observation: each arm's state and measured grip, and the colour frame of each camera."""
-        manager = self._native.robot_manager
-        payload: dict[str, Any] = {}
-        for arm, robot in self._arms():
-            q, dq = self._joints(robot)
-            # Link 6 in the env frame, as [x, y, z, qw, qx, qy, qz].
-            pose = np.asarray(manager.get_real_endpose(robot, env_idx_list=[_ENV], is_relative=True)[_ENV])
-            gripper_q = _numpy(self._articulation(robot).joint_pos[_ENV])[robot.gripper_joint_indices[0]]
-            payload.update({
-                protocol.arm_channel(protocol.OBS_JOINT_POS, arm): q,
-                protocol.arm_channel(protocol.OBS_JOINT_VEL, arm): dq,
-                protocol.arm_channel(protocol.OBS_EEF_POS, arm): pose[:3].astype(np.float32),
-                protocol.arm_channel(protocol.OBS_EEF_QUAT, arm): pose[3:7].astype(np.float32),
-                protocol.arm_channel(protocol.OBS_GRIP, arm): np.float32(self._closure(robot, float(gripper_q))),
-            })
-        for camera, frames in obs[_VISION].items():
-            payload[camera] = np.ascontiguousarray(frames[_COLOR])
-        return payload
+    def close(self) -> None:
+        # An env that never launched its scene has nothing to release, and RoboDojo's close expects a scene.
+        if self._native is not None and self._native.sim is not None:
+            self._native.close()
+        self._native = None
+        self._key = None

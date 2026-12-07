@@ -11,13 +11,8 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-# The hub's status for a request over its rate limit.
-_TOO_MANY_REQUESTS = 429
 # The wait before a limited request runs again, when the hub names no wait. The hub counts requests per 5 minutes.
 _RATE_LIMIT_WAIT = 60.0  # s
-_RATE_LIMIT_ATTEMPTS = 30
-# The downloads at a time, as ``snapshot_download`` runs them.
-_WORKERS = 8
 
 
 def _retry_after(error: BaseException | None) -> float | None:
@@ -25,15 +20,20 @@ def _retry_after(error: BaseException | None) -> float | None:
 
     The hub raises a failed HEAD request of a download as another error, which the HTTP error causes.
     """
+    # The hub's status for a request over its rate limit.
+    too_many_requests = 429
     while error is not None:
         response = getattr(error, 'response', None)
-        if response is not None and response.status_code == _TOO_MANY_REQUESTS:
+        if response is not None and response.status_code == too_many_requests:
             try:
                 return float(response.headers.get('Retry-After', _RATE_LIMIT_WAIT))
             except ValueError:
                 return _RATE_LIMIT_WAIT
         error = error.__cause__
     return None
+
+
+_RATE_LIMIT_ATTEMPTS = 30
 
 
 def with_rate_limit(call: Callable[[], Any], sleep: Callable[[float], None] = time.sleep) -> Any:
@@ -51,8 +51,10 @@ def with_rate_limit(call: Callable[[], Any], sleep: Callable[[float], None] = ti
 
 def fetch(files: Iterable[str], download: Callable[[str], Any], sleep: Callable[[float], None] = time.sleep) -> int:
     """Download each of ``files`` and return how many there are."""
+    # The downloads at a time, as ``snapshot_download`` runs them.
+    workers = 8
     names = list(files)
-    with ThreadPoolExecutor(_WORKERS) as pool:
+    with ThreadPoolExecutor(workers) as pool:
         for _ in pool.map(lambda name: with_rate_limit(lambda: download(name), sleep), names):
             pass
     return len(names)
