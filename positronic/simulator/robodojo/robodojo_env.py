@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 
 if __package__:
-    from positronic.simulator.env_server import arm_action, arm_fault, protocol
+    from positronic.simulator.env_server import arm_action, arm_fault, protocol, telemetry
     from positronic.simulator.env_server.server import EnvProtocol
     from positronic.simulator.robodojo import keys, task_catalog
 else:
@@ -27,6 +27,7 @@ else:
     import keys
     import protocol
     import task_catalog
+    import telemetry
     from server import EnvProtocol
 
 logger = logging.getLogger(__name__)
@@ -129,6 +130,7 @@ class RobodojoEnv(EnvProtocol):
         # Each action spans ``collect_interval`` physics steps (``EvalEnv.process_control_info``).
         return float(self._native.obs_manager.collect_interval * self._native.dt)
 
+    @telemetry.traced(telemetry.SPAN_ENV_RESET)
     def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
         # The key of the text that the layout draws, in a RoboDojo observation.
         instruction = 'instruction'
@@ -196,6 +198,7 @@ class RobodojoEnv(EnvProtocol):
         )
         return fault
 
+    @telemetry.traced(telemetry.SPAN_ENV_STEP)
     def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
         (action,) = actions.values()  # the env runs one episode, so the server serves one slot
         native = self._native

@@ -7,7 +7,8 @@ from typing import Any
 import numpy as np
 import pytest
 
-from positronic.simulator.env_server import protocol
+from positronic import telemetry as positronic_telemetry
+from positronic.simulator.env_server import protocol, telemetry
 from positronic.simulator.robodojo import keys
 from positronic.simulator.robodojo.robodojo_env import RobodojoEnv
 
@@ -389,3 +390,14 @@ def test_close_releases_a_launched_scene_and_no_other(make_env):
     env.close()
 
     assert built[0].calls[-1] == 'close'
+
+
+def test_a_reset_and_a_step_each_write_their_span_under_timing(make_env, tmp_path):
+    env, _ = make_env()
+
+    with telemetry.bind(tmp_path, 'run'):
+        env.reset(_token())
+        env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)})
+
+    spans = positronic_telemetry.read_spans(tmp_path / f'{telemetry.ENV_PROCESS}{telemetry.SPANS_SUFFIX}')
+    assert [span.name for span in spans] == [telemetry.SPAN_ENV_RESET, telemetry.SPAN_ENV_STEP]
