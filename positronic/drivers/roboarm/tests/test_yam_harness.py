@@ -13,6 +13,7 @@ from positronic import geom
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Source
+from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 
@@ -74,6 +75,13 @@ def test_with_no_guard_a_target_across_the_mid_plane_takes_the_arm_past_it(judge
     assert nearest.source is Source.ARM or any(c.source is Source.ARM for c in verdict.contacts)
 
 
+def test_a_case_frees_its_driver_when_it_returns(added_yam_drivers):
+    target = command.JointPosition(np.array([-0.3, 1.2, 1.0, 0.0, 0.0, 0.0]))
+    case = harness.Case(0, (harness.Step(0.0, harness.Kind.JOINTS, target),), harness.Faults(), duration_s=1.0)
+    harness.run_case(case, base_pose=harness.RIGHT_MOUNT)
+    assert added_yam_drivers() == 0
+
+
 @pytest.mark.parametrize('seed', range(CASES))
 def test_a_random_case_sends_only_finite_joints_inside_the_joint_ranges(seed, judge_model):
     """A park presses joints 2 and 3 onto their stops, past the range by up to its largest correction."""
@@ -85,3 +93,35 @@ def test_a_random_case_sends_only_finite_joints_inside_the_joint_ranges(seed, ju
     assert np.all(trace.sent[:, :6] >= lower) and np.all(trace.sent[:, :6] <= upper)
     verdict = harness.judge_trace(trace, judge_model)
     assert set(verdict.nearest) == {side.name for side in harness.RIGHT_ARM_SIDES}
+
+
+# The speed cap of a streamed target
+JOINT_SPEED_CAP_RAD_S = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S
+# A joint takes at least 0.25 s from rest to the speed cap
+JOINT_ACCEL_BOUND_RAD_S2 = JOINT_SPEED_CAP_RAD_S / 0.25
+REFUSED_FROM_S = 2.0
+
+
+@pytest.fixture(scope='module', params=[False, True], ids=['no_box', 'box'])
+def reach_return_motion(request) -> harness.JointMotion:
+    """The commanded motion after the first target out of reach, with no box and with the box of the YAM guard."""
+    box = None
+    if request.param:
+        pytest.importorskip('shared_kinematics')
+        box = harness.guard_box()
+    trace = harness.run_case(harness.reach_return_case(hold_s=REFUSED_FROM_S), base_pose=harness.RIGHT_MOUNT, box=box)
+    return harness.commanded_motion(trace, REFUSED_FROM_S)
+
+
+def test_the_return_into_reach_after_refused_targets_keeps_the_joint_speed_cap(reach_return_motion):
+    assert np.max(reach_return_motion.speed_rad_s) > 0.5 * JOINT_SPEED_CAP_RAD_S  # the arm moves to the return target
+    assert np.max(reach_return_motion.speed_rad_s) <= JOINT_SPEED_CAP_RAD_S * (1 + 1e-6)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason='The YAM stream caps the joint speed but not the acceleration: a joint starts at the cap at once',
+)
+def test_the_return_into_reach_after_refused_targets_ramps_the_joint_speed(reach_return_motion):
+    assert np.max(reach_return_motion.accel_rad_s2) <= JOINT_ACCEL_BOUND_RAD_S2

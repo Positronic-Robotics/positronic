@@ -34,7 +34,7 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.executor import Executor, WaitStatus
-from positronic.policy.needs import Needs, check, stated_needs
+from positronic.policy.needs import Needs, check, joined_needs, stated_needs
 from positronic.utils import flatten_dict, frozen_view, merge_dicts
 
 # Harness wake-up intervals on the world's clock.
@@ -45,16 +45,18 @@ MAX_POLL_PERIOD_SEC = 1.0
 
 @dataclass
 class Rollout:
-    """One trial, its policy definition, and its unopened recording writer.
+    """One trial, its policy definition, its unopened recording writer, and the cap on the rate of its clock.
 
     The harness creates and owns the runtime and the generator returned by
     ``runtime.start(policy)``. The policy supplies its own dependencies.
-    A ``writer`` of ``None`` records nothing.
+    A ``writer`` of ``None`` records nothing. ``max_real_time_factor`` is the most seconds the trial's clock advances
+    per wall second; ``None`` lets a sim run as fast as the machine allows, and a real rig ignores it.
     """
 
     task: Task
     policy: Policy
     writer: DatasetWriter | None
+    max_real_time_factor: float | None = None
 
 
 # The schedule's entries of the policy's metadata that the episode span carries, by span attribute.
@@ -416,6 +418,15 @@ def policy_frames(policy: Policy, runtime: Executor) -> dict[str, EEFrame]:
     return stated | recorded
 
 
+def policy_needs(policy: Policy, runtime: Executor) -> Needs:
+    """The needs that ``policy`` states. Call it after ``runtime.start(policy)``, before the first observation.
+
+    The policy states its needs as ``NEEDS`` in ``meta()``, and its run can write more to ``runtime`` as it starts, as a
+    remote run does once its session opens.
+    """
+    return joined_needs(stated_needs(policy.meta()), stated_needs(runtime.metadata_snapshot()))
+
+
 def stated_pose_signals(declared: dict[str, EEFrame], rig: dict[str, EEFrame]) -> frozenset[str]:
     """The pose signals of ``rig`` whose frame ``declared`` states. A policy observes and commands only these poses.
 
@@ -597,6 +608,8 @@ class Harness(pimm.ControlSystem):
         meta[eval_keys.EMBODIMENT] = self._embodiment.descriptor
         charge = task.inference_charge if self._embodiment.simulated else InferenceCharge.WALL
         meta[eval_keys.INFERENCE_CHARGE] = charge.value
+        if self._embodiment.simulated and rollout.max_real_time_factor is not None:
+            meta[eval_keys.MAX_REAL_TIME_FACTOR] = rollout.max_real_time_factor
         if task.timeout_sec is not None:  # the recorder takes no nulls, and an unbounded episode has none
             meta[eval_keys.TIMEOUT] = task.timeout_sec
         meta.update(self._recorded_policy_meta(rollout.policy.meta(), runtime.metadata_snapshot()))
@@ -878,6 +891,7 @@ class Harness(pimm.ControlSystem):
         if runtime.has_pending:
             delay_ns = min(delay_ns, round(MIN_POLL_PERIOD_SEC * 1e9))
         yield self._yield(delay_ns / 1e9)
+        runtime.hold_pace()
         return runtime.take_completed()
 
     @contextmanager
@@ -982,7 +996,12 @@ class Harness(pimm.ControlSystem):
         # end it. A goal that came while the scene was set stays, so the policy gets it from the first observation.
         pimm.read_updated(self.done)
 
-        runtime = Executor(clock.now_ns, simulated=self._embodiment.simulated, charge=task.inference_charge)
+        runtime = Executor(
+            clock.now_ns,
+            simulated=self._embodiment.simulated,
+            charge=task.inference_charge,
+            max_real_time_factor=rollout.max_real_time_factor,
+        )
         # Start the policy in the scope, so that the calls it submits before its first step count too.
         with self._telemetry.counting_encodes():
             policy_run = None
@@ -990,7 +1009,7 @@ class Harness(pimm.ControlSystem):
                 policy_run = runtime.start(rollout.policy)
                 stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
                 withheld_poses = self._pose_signals() - stated_poses
-                needs = stated_needs(rollout.policy.meta())
+                needs = policy_needs(rollout.policy, runtime)
                 deadline_ns = clock.now_ns() + round(task.timeout_sec * 1e9) if task.timeout_sec is not None else None
                 self.deadline_ns.emit(deadline_ns)
                 self._telemetry.start_rollout(clock.now())
