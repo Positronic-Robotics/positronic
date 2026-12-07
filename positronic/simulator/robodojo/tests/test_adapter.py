@@ -14,6 +14,7 @@ _RECORD = {
     robodojo_keys.RECORD_STEP_LIMIT: 800,
     robodojo_keys.RECORD_EVAL_NUMS: 25,
     robodojo_keys.RECORD_DIMENSION: 'generalization',
+    robodojo_keys.RECORD_CONTROL_DT: 0.04,
 }
 
 
@@ -32,10 +33,15 @@ def _raw_obs() -> dict:
     return obs
 
 
-def test_a_task_record_gives_the_task_its_step_limit_and_its_episode_count():
+def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_and_its_action_period():
     (params,) = RobodojoAdapter(CAMERAS).task_params([_RECORD])
 
-    assert params == {eval_keys.TASK: 'stack_bowls', robodojo_keys.STEP_LIMIT: 800, robodojo_keys.EVAL_NUMS: 25}
+    assert params == {
+        eval_keys.TASK: 'stack_bowls',
+        robodojo_keys.STEP_LIMIT: 800,
+        robodojo_keys.EVAL_NUMS: 25,
+        robodojo_keys.CONTROL_DT: 0.04,
+    }
 
 
 def test_the_reset_token_names_the_task_the_layout_set_and_the_layout():

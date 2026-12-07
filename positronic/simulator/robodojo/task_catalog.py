@@ -26,6 +26,8 @@ _DIMENSION_TABLE = 'DIMENSION_TASKS'
 _RANDOM_SUFFIX = '_random'
 # The episodes of a task that ``_task.yml`` gives no count, as RoboDojo's ``process_config`` reads it.
 _DEFAULT_EVAL_NUMS = 50
+# RoboDojo's eval configs. The env takes one action at each tick of the collect rate.
+_EVAL_CONFIG_DIR = Path('env_cfg')
 
 
 def tasks(root: Path, spec: dict[str, Any]) -> list[dict[str, Any]]:
@@ -56,6 +58,8 @@ def _records(root: Path) -> list[dict[str, Any]]:
     common = index.get('common') or {}
     overrides = index.get('tasks') or {}
     dimension_of = _dimensions(root / _INVENTORY)
+    eval_config = yaml.safe_load((root / _EVAL_CONFIG_DIR / f'{keys.EVAL_CONFIG}.yml').read_text())
+    control_dt = 1.0 / eval_config['observation']['collect_freq']
     records = []
     for file in sorted((root / _TASK_DIR).glob('*.py')):
         if file.name == '__init__.py':
@@ -69,6 +73,7 @@ def _records(root: Path) -> list[dict[str, Any]]:
             keys.RECORD_STEP_LIMIT: _step_limit(tree, file),
             keys.RECORD_EVAL_NUMS: int(eval_nums),
             keys.RECORD_DIMENSION: dimension_of.get(name.removesuffix(_RANDOM_SUFFIX)),
+            keys.RECORD_CONTROL_DT: control_dt,
         })
     return records
 

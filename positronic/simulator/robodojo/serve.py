@@ -12,6 +12,7 @@ import types
 from pathlib import Path
 from typing import Any
 
+import keys
 import telemetry
 from env.camera_manager.capture.render_sync import add_zero_delay_kit_args  # pyright: ignore[reportMissingImports]
 from isaaclab.app import AppLauncher  # pyright: ignore[reportMissingImports]
@@ -20,8 +21,6 @@ from server import EnvServer
 
 # The Kit extensions that RoboDojo's eval script enables.
 _KIT_EXTENSIONS = ('isaacsim.replicator.behavior', 'isaacsim.sensors.camera')
-# RoboDojo's eval config of the dual ARX X5 robot, in its ``env_cfg`` directory.
-_EVAL_CONFIG = 'arx_x5'
 # The policy name in RoboDojo's eval config, which names its result directory. The env server writes no results.
 _POLICY_NAME = 'positronic'
 # The module of XPolicyLab's policy client, which RoboDojo's ``eval_env`` imports.
@@ -84,7 +83,7 @@ def _config_file(*parts: str) -> Any:
 def _eval_env(task: str, layout_set: int) -> Any:
     """RoboDojo's ``EvalEnv`` for one episode at a time of ``task`` on ``layout_set``, with the config that RoboDojo's
     eval assembles."""
-    eval_cfg = _config_file(f'{_EVAL_CONFIG}.yml')
+    eval_cfg = _config_file(f'{keys.EVAL_CONFIG}.yml')
     eval_cfg.update({
         'task_name': task,
         'num_envs': 1,

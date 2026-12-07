@@ -1,5 +1,5 @@
-"""The keys of a RoboDojo task record, of the trial params the eval config owns, of a reset token, and the env's
-camera names.
+"""The keys of a RoboDojo task record, of the trial params the eval config owns, of a reset token, the env's
+camera names, and the eval config of the robot.
 
 The env server runs in RoboDojo's own interpreter and cannot import positronic, so it reads this module as a
 top-level ``keys`` from its own directory. The eval config reads it as ``positronic.simulator.robodojo.keys``.
@@ -17,10 +17,13 @@ RECORD_STEP_LIMIT = 'step_limit'
 RECORD_EVAL_NUMS = 'eval_nums'
 # The dimension of the benchmark that the task tests, such as ``generalization``. None for a task outside them.
 RECORD_DIMENSION = 'dimension'
+# The seconds of one action, from the collect rate of the robot's eval config.
+RECORD_CONTROL_DT = 'control_dt'
 
 # The trial params that the task record gives, and the eval config reads.
 STEP_LIMIT = 'robodojo.step_limit'
 EVAL_NUMS = 'robodojo.eval_nums'
+CONTROL_DT = 'robodojo.control_dt'
 # The trial params that the eval config owns: the layout set (0, 1 or 2) and the layout in that set.
 LAYOUT_SET = 'robodojo.layout_set'
 LAYOUT = 'robodojo.layout'
@@ -33,6 +36,9 @@ TOKEN_LAYOUT = 'layout'
 # The fault of an episode that RoboDojo finds unstable: at reset, the layout fails RoboDojo's stability check; after a
 # step, the task marks the episode unstable. RoboDojo's own eval leaves such a layout out of its count.
 FAULT_UNSTABLE_LAYOUT = 'unstable_layout'
+
+# RoboDojo's eval config of the dual ARX X5 robot, in its ``env_cfg`` directory.
+EVAL_CONFIG = 'arx_x5'
 
 # The arms of the robot, as the wire names them: the prefix of RoboDojo's arm names (``left_arm``, ``right_arm``).
 ARMS = ('left', 'right')
