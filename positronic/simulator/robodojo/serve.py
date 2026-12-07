@@ -2,7 +2,7 @@
 
 It runs in RoboDojo's own interpreter, in the RoboDojo checkout, with the checkout on ``PYTHONPATH``. It starts the
 Isaac app as RoboDojo's own eval does, and builds RoboDojo's ``EvalEnv`` with no policy client, no video and no
-result files: the env server is the policy's side, and the client records the episode.
+result files.
 """
 
 import argparse
@@ -42,7 +42,7 @@ simulation_app = AppLauncher(args).app
 
 
 class _NoPolicyClient:
-    """Stands in for XPolicyLab's ``WsModelClient``: the env server's client sends the actions."""
+    """Stands in for XPolicyLab's ``WsModelClient``, and calls no policy."""
 
     def __init__(self, **_kwargs: Any):
         pass
@@ -112,7 +112,7 @@ def _eval_env(task: str, layout_set: int) -> Any:
     OmegaConf.update(config, 'camera.default_frequency', collect_freq, force_add=True)
     config.sim.seed = [0]
     env = create_eval_env(config, simulation_app)
-    # The client records the episode, so the env streams no video and keeps no resume file.
+    # The env streams no video and writes no resume file.
     env._stream_vision = lambda env_idx, frame: None
     env.persist_resume_manifest = lambda *args, **kwargs: None
     return env

@@ -31,7 +31,7 @@ TOKEN_LAYOUT_SET = 'layout_set'
 TOKEN_LAYOUT = 'layout'
 
 # The fault of an episode whose layout fails RoboDojo's stability check. RoboDojo's own eval leaves such a layout out
-# of its count, so analysis leaves the trial out.
+# of its count.
 FAULT_UNSTABLE_LAYOUT = 'unstable_layout'
 
 # The arms of the robot, as the wire names them: the prefix of RoboDojo's arm names (``left_arm``, ``right_arm``).

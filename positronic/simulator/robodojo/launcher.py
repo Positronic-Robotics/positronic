@@ -64,32 +64,34 @@ _EULA_ENV = 'OMNI_KIT_ACCEPT_EULA'
 def ensure_robodojo() -> Path:
     """The Python executable of the RoboDojo environment, with the pinned source, its submodules and its assets."""
     with setup_lock(_ROBODOJO_CACHE):
-        src = ensure_pinned_checkout(_ROBODOJO_REPO, _ROBODOJO_COMMIT, _ROBODOJO_SRC)
-        subprocess.run(
-            ['git', '-C', str(src), 'submodule', 'update', '--init', '--force', str(_ISAACLAB_DIR), str(_CUROBO_DIR)],
-            check=True,
-        )
-        venv = src / '.venv'
-        python = ensure_venv(venv, _ROBODOJO_PYTHON)
-        # uv reads the settings of the project in its working directory, so every install runs in the checkout.
-        pins = ['-c', str(_ROBODOJO_CONSTRAINTS)]
-        install = partial(uv_pip_install, venv, cwd=src)
-        install([*pins, *_TORCH, '--index-url', _TORCH_INDEX])
-        install([*pins, _ISAACSIM, '--extra-index-url', _NVIDIA_INDEX])
-        install([*pins, '-r', str(_REQUIREMENTS), *_BASE_DEPS, *_BUILD_DEPS])
-        # Isaac Lab's own installer installs each package of its ``source`` directory, editable.
-        isaaclab = sorted(setup.parent for setup in (src / _ISAACLAB_DIR / 'source').glob('*/setup.py'))
-        install([*pins, *(arg for package in isaaclab for arg in ('-e', str(package)))])
-        install(
-            [*pins, '-e', f'{src / _CUROBO_DIR}[{_CUROBO_EXTRA}]', '--no-build-isolation'],
-            build_env={'TORCH_CUDA_ARCH_LIST': _CUDA_ARCHS, 'FORCE_CUDA': '1'},
-        )
-        # RoboDojo's requirements hold ``huggingface_hub``, so its interpreter fetches the assets.
-        subprocess.run(
-            [str(python), '-c', _FETCH_ASSETS, _ASSETS_REPO, _ASSETS_REVISION, _ASSETS, str(src)],
-            cwd=str(src),
-            check=True,
-        )
+        return _install(ensure_pinned_checkout(_ROBODOJO_REPO, _ROBODOJO_COMMIT, _ROBODOJO_SRC))
+
+
+def _install(src: Path) -> Path:
+    """Install the RoboDojo environment in the checkout ``src``, and return its Python executable."""
+    subprocess.run(
+        ['git', '-C', str(src), 'submodule', 'update', '--init', '--force', str(_ISAACLAB_DIR), str(_CUROBO_DIR)],
+        check=True,
+    )
+    venv = src / '.venv'
+    python = ensure_venv(venv, _ROBODOJO_PYTHON)
+    # uv reads the settings of the project in its working directory, so every install runs in the checkout.
+    pins = ['-c', str(_ROBODOJO_CONSTRAINTS)]
+    install = partial(uv_pip_install, venv, cwd=src)
+    install([*pins, *_TORCH, '--index-url', _TORCH_INDEX])
+    install([*pins, _ISAACSIM, '--extra-index-url', _NVIDIA_INDEX])
+    install([*pins, '-r', str(_REQUIREMENTS), *_BASE_DEPS, *_BUILD_DEPS])
+    # Isaac Lab's own installer installs each package of its ``source`` directory, editable.
+    isaaclab = sorted(setup.parent for setup in (src / _ISAACLAB_DIR / 'source').glob('*/setup.py'))
+    install([*pins, *(arg for package in isaaclab for arg in ('-e', str(package)))])
+    install(
+        [*pins, '-e', f'{src / _CUROBO_DIR}[{_CUROBO_EXTRA}]', '--no-build-isolation'],
+        build_env={'TORCH_CUDA_ARCH_LIST': _CUDA_ARCHS, 'FORCE_CUDA': '1'},
+    )
+    # RoboDojo's requirements hold ``huggingface_hub``, so its interpreter fetches the assets.
+    subprocess.run(
+        [str(python), '-c', _FETCH_ASSETS, _ASSETS_REPO, _ASSETS_REVISION, _ASSETS, str(src)], cwd=str(src), check=True
+    )
     return python
 
 

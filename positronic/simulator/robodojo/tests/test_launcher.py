@@ -53,9 +53,11 @@ def test_every_install_runs_in_the_checkout_under_the_pinned_versions(spawned):
 
 def test_each_isaac_lab_package_installs_editable(spawned):
     source = spawned.src / 'third_party' / 'IsaacLab' / 'source'
-    editable = [args for args, _ in spawned.installs if str(source / 'isaaclab') in args]
+    args = [arg for install, _ in spawned.installs for arg in install]
+    editable = {args[index + 1] for index, arg in enumerate(args) if arg == '-e'}
 
-    assert editable == [[*editable[0][:2], '-e', str(source / 'isaaclab'), '-e', str(source / 'isaaclab_tasks')]]
+    assert {str(source / 'isaaclab'), str(source / 'isaaclab_tasks')} <= editable
+    assert str(source / 'docs') not in editable
 
 
 # rules-allow: hardcoded-keys — these assertions spell the names that the build and the subprocess read, so a test built

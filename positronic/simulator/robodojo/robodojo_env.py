@@ -45,6 +45,11 @@ _GRIPPER_SIGN = 'sign'
 _OPENS_UP = 1
 
 
+def _numpy(tensor: Any) -> np.ndarray:
+    """An Isaac Lab tensor on the host, as RoboDojo reads its articulation data."""
+    return np.asarray(tensor.cpu(), dtype=np.float32)
+
+
 class RobodojoEnv(EnvProtocol):
     """RoboDojo's tasks, one episode at a time.
 
@@ -64,6 +69,16 @@ class RobodojoEnv(EnvProtocol):
     def tasks(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
         return task_catalog.tasks(self._root, spec)
 
+    @staticmethod
+    def _start_episode(native: Any) -> None:
+        """The hooks that RoboDojo's ``run_eval`` runs before the first action, on a task that has them."""
+        native.run_reward()
+        if hasattr(native, 'get_score'):
+            native.get_score()
+        # A task with a support arm plans that arm's motion before the first action.
+        if getattr(native, 'interact', False) and hasattr(native, 'query_support_arm_traj'):
+            native.query_support_arm_traj(env_idx=_ENV)
+
     def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
         native = self._native_env(token[keys.TOKEN_TASK], int(token[keys.TOKEN_LAYOUT_SET]))
         # RoboDojo's eval closes the env after each episode, and the next reset launches the scene again.
@@ -75,7 +90,7 @@ class RobodojoEnv(EnvProtocol):
         except self._unstable_layout:
             self._fault = keys.FAULT_UNSTABLE_LAYOUT
         else:
-            _start_episode(native)
+            self._start_episode(native)
         obs = native.get_obs_batch(env_idx_list=[_ENV])[0]
         return {
             protocol.SLOTS: [{protocol.FRAME_OBS: self._observe(obs), protocol.FRAME_GOAL: obs[_INSTRUCTION]}],
@@ -131,6 +146,10 @@ class RobodojoEnv(EnvProtocol):
         data, joints = self._articulation(robot), robot.arm_joint_indices
         return _numpy(data.joint_pos[_ENV])[joints], _numpy(data.joint_vel[_ENV])[joints]
 
+    @staticmethod
+    def _joint_only(*_args: Any) -> Any:
+        raise ValueError('the RoboDojo env takes joint and hold commands only')
+
     def _native_action(self, action: dict[str, Any]) -> dict[str, np.ndarray]:
         """RoboDojo's joint action: the joint targets of each arm, and its gripper command with 1 for open."""
         arms = self._arms()
@@ -141,7 +160,9 @@ class RobodojoEnv(EnvProtocol):
         native = {}
         for arm, robot in arms:
             command = action[protocol.arm_channel(protocol.ROBOT_COMMAND, arm)]
-            targets = arm_action.arm_targets(command, self._joints(robot)[0], ik=_joint_only, read_eef=_joint_only)
+            targets = arm_action.arm_targets(
+                command, self._joints(robot)[0], ik=self._joint_only, read_eef=self._joint_only
+            )
             if targets.refusal is not None:
                 kind = command[protocol.COMMAND_TYPE]
                 logger.warning(f'{kind} command not applied, the {arm} arm holds: {targets.refusal}')
@@ -166,6 +187,15 @@ class RobodojoEnv(EnvProtocol):
         )
         return fault
 
+    @staticmethod
+    def _closure(robot: Any, gripper_q: float) -> float:
+        """The measured closure of the gripper in [0, 1]: the inverse of how RoboDojo maps a gripper command."""
+        low, high = robot.gripper_scale
+        opening = (gripper_q - low) / (high - low)
+        if robot.gripper_move[_GRIPPER_SIGN] != _OPENS_UP:
+            opening = 1.0 - opening
+        return float(np.clip(1.0 - opening, 0.0, 1.0))
+
     def _observe(self, obs: dict[str, Any]) -> dict[str, Any]:
         """The wire observation: each arm's state and measured grip, and the colour frame of each camera."""
         manager = self._native.robot_manager
@@ -180,36 +210,8 @@ class RobodojoEnv(EnvProtocol):
                 protocol.arm_channel(protocol.OBS_JOINT_VEL, arm): dq,
                 protocol.arm_channel(protocol.OBS_EEF_POS, arm): pose[:3].astype(np.float32),
                 protocol.arm_channel(protocol.OBS_EEF_QUAT, arm): pose[3:7].astype(np.float32),
-                protocol.arm_channel(protocol.OBS_GRIP, arm): np.float32(_closure(robot, float(gripper_q))),
+                protocol.arm_channel(protocol.OBS_GRIP, arm): np.float32(self._closure(robot, float(gripper_q))),
             })
         for camera, frames in obs[_VISION].items():
             payload[camera] = np.ascontiguousarray(frames[_COLOR])
         return payload
-
-
-def _start_episode(native: Any) -> None:
-    """The hooks that RoboDojo's ``run_eval`` runs before the first action, on a task that has them."""
-    native.run_reward()
-    if hasattr(native, 'get_score'):
-        native.get_score()
-    # A task with a support arm plans that arm's motion before the first action.
-    if getattr(native, 'interact', False) and hasattr(native, 'query_support_arm_traj'):
-        native.query_support_arm_traj(env_idx=_ENV)
-
-
-def _closure(robot: Any, gripper_q: float) -> float:
-    """The measured closure of the gripper in [0, 1]: the inverse of how RoboDojo maps a gripper command."""
-    low, high = robot.gripper_scale
-    opening = (gripper_q - low) / (high - low)
-    if robot.gripper_move[_GRIPPER_SIGN] != _OPENS_UP:
-        opening = 1.0 - opening
-    return float(np.clip(1.0 - opening, 0.0, 1.0))
-
-
-def _numpy(tensor: Any) -> np.ndarray:
-    """An Isaac Lab tensor on the host, as RoboDojo reads its articulation data."""
-    return np.asarray(tensor.cpu(), dtype=np.float32)
-
-
-def _joint_only(*_args: Any) -> Any:
-    raise ValueError('the RoboDojo env takes joint and hold commands only')
