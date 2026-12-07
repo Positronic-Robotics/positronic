@@ -109,15 +109,15 @@ def test_two_arms_that_reach_into_the_middle_at_once_stay_apart_and_the_first_ar
     for source in Source:
         verdict = gaps[source]
         assert verdict.touches == 0 and verdict.nearest.distance >= LEAST_GAP_M, verdict
-    # The arm that proposes the move first arrives, and the left arm wins a tie. A late link can let one arm hear the
-    # proposal of the other before it proposes in the same tick: that is no tie
-    proposed = [
-        min(t for t, claim in claims if t >= arm.start_s and claim.proposal is not None)
-        for arm, claims in zip(trace.traces, trace.claims, strict=True)
-    ]
-    first = 0 if proposed[0] <= proposed[1] else 1
+    # Where both proposals are open at once, the left arm keeps its own. The right arm arrives only where the left arm
+    # granted a new proposal of the right arm before it proposed: a late link can bring it first
+    left, claims = trace.traces[0], trace.claims[0]
+    before = [claim.granted for t, claim in claims if t < left.start_s]
+    proposed = min(t for t, claim in claims if t >= left.start_s and claim.proposal is not None)
+    granted = {claim.granted for t, claim in claims if left.start_s <= t <= proposed} - {None, *before[-1:]}
+    first = 1 if granted else 0
     reached = np.abs(trace.traces[first].sent[:, 0] - (-TURN_RAD, TURN_RAD)[first]) < 1e-6
-    assert np.any(reached), proposed
+    assert np.any(reached), (first, granted)
 
 
 @pytest.mark.parametrize(
