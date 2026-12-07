@@ -1,0 +1,105 @@
+"""What the launcher installs, fetches and hands its env-server subprocess."""
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from positronic.simulator.robodojo import launcher
+
+_SRC = Path('/robodojo/src')
+
+
+@pytest.fixture
+def spawned(monkeypatch, tmp_path):
+    """The commands, the installs and the server process of one ``_spawn``."""
+    runs: list[list[str]] = []
+    installs: list[tuple[list[str], dict]] = []
+    server: dict = {}
+    isaaclab = tmp_path / 'third_party' / 'IsaacLab' / 'source'
+    for package in ('isaaclab_tasks', 'isaaclab'):
+        (isaaclab / package).mkdir(parents=True)
+        (isaaclab / package / 'setup.py').write_text('')
+    (isaaclab / 'docs').mkdir()
+    monkeypatch.setattr(launcher, '_ROBODOJO_SRC', tmp_path)
+    monkeypatch.setattr(launcher, '_ROBODOJO_CACHE', tmp_path / 'cache')
+    monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: tmp_path)
+    monkeypatch.setattr(launcher, 'ensure_venv', lambda venv, python: venv / 'bin' / 'python')
+    monkeypatch.setattr(
+        launcher,
+        'uv_pip_install',
+        lambda venv, args, cwd=None, build_env=None: installs.append((
+            list(args),
+            {'cwd': cwd, 'build_env': build_env or {}},
+        )),
+    )
+    monkeypatch.setattr(
+        launcher,
+        'subprocess',
+        SimpleNamespace(
+            run=lambda command, **kwargs: runs.append([str(part) for part in command]),
+            Popen=lambda command, **kwargs: server.update(command=command, **kwargs),
+        ),
+    )
+    launcher._spawn('localhost', 4242)
+    return SimpleNamespace(runs=runs, installs=installs, server=server, src=tmp_path)
+
+
+def test_every_install_runs_in_the_checkout_under_the_pinned_versions(spawned):
+    for args, options in spawned.installs:
+        assert args[:2] == ['-c', str(launcher._ROBODOJO_CONSTRAINTS)]
+        assert options['cwd'] == spawned.src
+
+
+def test_each_isaac_lab_package_installs_editable(spawned):
+    source = spawned.src / 'third_party' / 'IsaacLab' / 'source'
+    editable = [args for args, _ in spawned.installs if str(source / 'isaaclab') in args]
+
+    assert editable == [[*editable[0][:2], '-e', str(source / 'isaaclab'), '-e', str(source / 'isaaclab_tasks')]]
+
+
+# rules-allow: hardcoded-keys — these assertions spell the names that the build and the subprocess read, so a test built
+# from the launcher's own constants would check the derivation against itself.
+def test_curobo_builds_for_the_gpu_without_build_isolation(spawned):
+    (curobo,) = [(args, options) for args, options in spawned.installs if '--no-build-isolation' in args]
+
+    args, options = curobo
+    assert f'{spawned.src / "third_party" / "curobo"}[cu12]' in args
+    assert '12.0' in options['build_env']['TORCH_CUDA_ARCH_LIST']
+    assert options['build_env']['FORCE_CUDA'] == '1'
+
+
+def test_the_submodules_follow_the_pinned_checkout(spawned):
+    (update,) = [run for run in spawned.runs if 'submodule' in run]
+
+    assert update[-2:] == [str(Path('third_party') / 'IsaacLab'), str(Path('third_party') / 'curobo')]
+
+
+def test_the_assets_come_from_the_pinned_revision_into_the_checkout(spawned):
+    fetch = spawned.runs[-1]
+
+    assert fetch[-4:] == [launcher._ASSETS_REPO, launcher._ASSETS_REVISION, 'Assets/**', str(spawned.src)]
+
+
+# rules-allow: hardcoded-keys — these assertions spell the names that the subprocess reads.
+def test_the_server_runs_in_the_checkout_and_reaches_the_wire_modules_and_robodojo(spawned):
+    server = spawned.server
+
+    assert server['command'][:2] == [str(spawned.src / '.venv' / 'bin' / 'python'), str(launcher._ENV_SCRIPT)]
+    assert server['cwd'] == str(spawned.src)
+    assert server['env']['PYTHONPATH'].split(':') == [
+        str(Path(launcher.__file__).parents[1] / 'env_server'),
+        str(spawned.src),
+    ]
+    assert server['env']['OMNI_KIT_ACCEPT_EULA'] == 'YES'
+
+
+def _pins(constraints: Path) -> list[str]:
+    lines = [line.strip() for line in constraints.read_text().splitlines()]
+    return [line for line in lines if line and not line.startswith('#')]
+
+
+def test_each_package_has_one_constraint():
+    names = [pin.split('=')[0].split('<')[0].split('>')[0] for pin in _pins(launcher._ROBODOJO_CONSTRAINTS)]
+
+    assert len(names) == len(set(names))
