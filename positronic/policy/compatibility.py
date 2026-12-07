@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable, Generator, Mapping
 from typing import Any, overload
 
+import numpy as np
 from positronic_model_server.spec import ARGS, NAME, SEQ, VERSION, component, sequence
 
 from positronic import keys as obs_keys
@@ -17,15 +18,19 @@ from positronic.dataset.transforms.image import Resample, ResizeMode
 from positronic.drivers.roboarm import RobotStatus
 from positronic.policy import keys as policy_keys
 from positronic.policy import training
-from positronic.policy.base import FieldUse, Obs, Policy, PolicyRun, Processor, ProcessorRun, Runtime, Step
+from positronic.policy.base import Obs, Policy, PolicyRun, Processor, ProcessorRun, Runtime, Step
 from positronic.policy.codecs import (
+    ACTION,
     TASK_FIELD,
+    AbsoluteJointsAction,
+    AbsolutePositionAction,
     Codec,
     PackFields,
     SplitActionChunk,
     StateObservationCodec,
     TransformImages,
 )
+from positronic.policy.codecs.base import CommandsPathCodec
 from positronic.policy.codecs.image import image_observation
 from positronic.policy.keys import ACTION_FPS
 from positronic.policy.processors import (
@@ -33,11 +38,56 @@ from positronic.policy.processors import (
     ConstantDuration,
     DurationEstimate,
     RTCSchedule,
-    TemporalStack,
     TrajectoryPlayer,
 )
 from positronic.policy.sequential import Sequential
+from positronic.utils import check_positive_int
 from positronic.utils.lazy import OverlayMapping
+
+BIMANUAL_JOINTS_ACTION = 'bimanual_joints_action'
+BIMANUAL_CARTESIAN_ACTION = 'bimanual_cartesian_action'
+
+
+class _PackedArmActionsV1(CommandsPathCodec):
+    """Adapt the v1 left-then-right vector to the two arm codecs, in both directions."""
+
+    def __init__(self, name, action, width, commands_path, **args):
+        path = tuple(commands_path) if isinstance(commands_path, list) else commands_path
+        super().__init__(path)
+        self._spec_name = name
+        self._args = args
+        self._width = check_positive_int(width, 'action width')
+        self._fields = [obs_keys.arm_channel(ACTION, arm) for arm in obs_keys.BIMANUAL_ARMS]
+        left, right = (action(channel_suffix=arm, commands_path=path, **args) for arm in obs_keys.BIMANUAL_ARMS)
+        self._arms = left & right
+
+    def _decode_single(self, data: dict) -> dict:
+        if not data:
+            return {}
+        vector = np.asarray(data[ACTION], dtype=np.float64)
+        size = len(self._fields) * self._width
+        if vector.shape != (size,):
+            raise ValueError(f'Expected a {size}-D action, got shape {vector.shape}')
+        return self._arms.decode(dict(zip(self._fields, vector.reshape(-1, self._width), strict=True)))
+
+    def encode(self, data: dict) -> dict:
+        return super().encode(self._arms.encode(data))
+
+    def _encode_command(self, values: Mapping[str, Any]) -> dict[str, np.ndarray]:
+        return {ACTION: np.concatenate([values[name] for name in self._fields])}
+
+    def to_spec(self):
+        return component(self._spec_name, version=1, **self._args, **self._commands_path_args())
+
+
+def bimanual_joints_action_v1(num_joints: int = 6, commands_path=None):
+    return _PackedArmActionsV1(
+        BIMANUAL_JOINTS_ACTION, AbsoluteJointsAction, num_joints + 1, commands_path, num_joints=num_joints
+    )
+
+
+def bimanual_cartesian_action_v1(commands_path=None):
+    return _PackedArmActionsV1(BIMANUAL_CARTESIAN_ACTION, AbsolutePositionAction, 8, commands_path)
 
 
 class PauseOnUnavailable(Policy):
@@ -55,9 +105,6 @@ class PauseOnUnavailable(Policy):
         return all(
             RobotStatus(value) is RobotStatus.AVAILABLE for name, value in obs.items() if obs_keys.is_robot_status(name)
         )
-
-    def field_use(self, field: str) -> FieldUse:
-        return FieldUse.OTHER if obs_keys.is_robot_status(field) else FieldUse.FORWARDED
 
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
         obs = yield
@@ -82,7 +129,6 @@ ACTION_TIMESTAMP = 'action_timestamp'
 ACTION_HORIZON = 'action_horizon'
 V1_FPS_ARG = 'fps'
 V1_HORIZON_SEC_ARG = 'horizon_sec'
-V1_LAYERS_UPGRADED_IN_PLACE = (PauseOnUnavailable.WIRE_NAME, TemporalStack.WIRE_NAME)
 V1_SERVER_DEFAULT_ACTION_FPS = 15.0
 
 logger = logging.getLogger(__name__)
@@ -266,11 +312,6 @@ class RTCScheduleV1(Policy):
     def meta(self) -> dict[str, Any]:
         return self._schedule.meta()
 
-    def field_use(self, field: str) -> FieldUse:
-        if field in (policy_keys.CALL_TIMINGS, self.MEASURED_LATENCY_SEC, self.ESTIMATED_LATENCY_SEC):
-            return FieldUse.OTHER
-        return self._schedule.field_use(field)
-
     def to_spec(self) -> dict[str, Any]:
         return component(
             self.WIRE_NAME,
@@ -355,7 +396,7 @@ def from_v1_spec(
             timing[ChunkedSchedule.FPS_ARG] = part[ARGS][V1_FPS_ARG]
         elif _is_v1(part, ACTION_HORIZON):
             timing[ChunkedSchedule.HORIZON_SEC_ARG] = part[ARGS][V1_HORIZON_SEC_ARG]
-        elif part.get(VERSION, 1) == 1 and part.get(NAME) in V1_LAYERS_UPGRADED_IN_PLACE:
+        elif _is_v1(part, PauseOnUnavailable.WIRE_NAME):
             parts.append({**part, VERSION: 2})
         else:
             parts.append(part)
@@ -375,6 +416,6 @@ def from_v1_spec(
     if positions:
         parts[positions[0]] = schedule
     else:
-        layers = [i for i, part in enumerate(parts) if part.get(NAME) in V1_LAYERS_UPGRADED_IN_PLACE]
+        layers = [i for i, part in enumerate(parts) if part.get(NAME) == PauseOnUnavailable.WIRE_NAME]
         parts.insert(layers[-1] + 1 if layers else 0, schedule)
     return Sequential(StampObservationTimes(), build_stack({SEQ: parts}), ChunkFromV1Answer())

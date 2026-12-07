@@ -21,9 +21,9 @@ from .protocol import deserialise, serialise, typed_commands
 
 logger = logging.getLogger(__name__)
 
-# A first ``infer`` can include the backend's own startup cost, such as a JAX compilation. Bound each ``recv``
-# generously enough to outlast that (still surfacing a stalled/half-open connection), and let callers override
-# per use.
+# A first ``infer`` can include the backend's own startup cost, such as a JAX compilation. Bound the send and the
+# answer of each ``infer`` together, generously enough to outlast that (still surfacing a stalled/half-open
+# connection), and let callers override per use.
 DEFAULT_INFER_TIMEOUT = 180.0
 # One transport handshake, whichever the wire makes, and the retries until a cold backend answers.
 DEFAULT_OPEN_TIMEOUT = 10.0
@@ -58,6 +58,21 @@ RECV_MS = 'recv_ms'
 # request after it answers the one before. Each one holds the offset between the two clocks; their sum does not.
 UPLINK_MS = 'uplink_ms'
 DOWNLINK_MS = 'downlink_ms'
+
+
+def server_compute_ms(served: Mapping[str, float]) -> float | None:
+    """The time a server worked on one call, from its timing: its span less the wait for its inference slot, plus
+    the encode that follows the span. ``None`` for a server that reports no span.
+
+    A server may count the wait inside another phase, as ``infer_ms``, so only the span and the wait decide.
+    """
+    if protocol.TIMING_SERVED not in served:
+        return None
+    return (
+        served[protocol.TIMING_SERVED]
+        - served.get(protocol.TIMING_QUEUED, 0.0)
+        + served.get(protocol.TIMING_ENCODE, 0.0)
+    )
 
 
 class Dial(NamedTuple):
@@ -99,6 +114,7 @@ class InferenceSession:
         self._metadata = ready[protocol.META]
         self._max_in_flight = check_positive_int(ready.get(protocol.MAX_IN_FLIGHT, 1), protocol.MAX_IN_FLIGHT)
         self._session_id = None if self._protocol is protocol.ProtocolVersion.V1 else ready[protocol.SESSION_ID]
+        self._usage: dict[str, Any] | None = None
         self._closed = False
         self._closing = False
         self._answered = False
@@ -183,6 +199,11 @@ class InferenceSession:
     @property
     def metadata(self) -> dict[str, Any]:
         return self._metadata
+
+    @property
+    def usage(self) -> dict[str, Any] | None:
+        """The server's running totals from the latest answer that carries them; ``None`` before one does."""
+        return self._usage
 
     @property
     def max_in_flight(self) -> int:
@@ -288,13 +309,13 @@ class InferenceSession:
             try:
                 with self._responses:
                     ready = self._responses.wait_for(
-                        lambda: self._closed or self._pending[0] is token, timeout=max(0.0, deadline - time.monotonic())
+                        lambda: self._closed or self._pending[0] is token, timeout=time_left(deadline)
                     )
                     if self._closed:
                         raise wire.PeerDisconnected('The inference session is closed')
                     if not ready:
                         raise TimeoutError()
-                received = self._conn.recv(timeout=max(0.0, deadline - time.monotonic()))
+                received = self._conn.recv(timeout=time_left(deadline))
             finally:
                 answered = time.time_ns()
                 telemetry.record_span(telemetry_keys.SPAN_WIRE_RECV, sent, answered)
@@ -352,6 +373,8 @@ class InferenceSession:
                 self._conn.close()
             raise RuntimeError(f'Server error: {response[protocol.ERROR]}')
 
+        if (usage := response.get(legacy_protocol.USAGE)) is not None:
+            self._usage = usage
         result = response[protocol.RESULT]
         return result if self._protocol is protocol.ProtocolVersion.V3 else typed_commands(result)
 
@@ -372,10 +395,11 @@ class InferenceSession:
             if self._protocol is protocol.ProtocolVersion.V1:
                 return
             message = {protocol.SESSION_ID: self._session_id, protocol.END_SESSION: True}
+            deadline = time.monotonic() + self._infer_timeout
             # The server can acknowledge and close before the transport confirms the final write.
             with suppress(wire.PeerDisconnected):
-                self._conn.send(serialization.serialise(message), timeout=self._infer_timeout)
-            raw = self._conn.recv(timeout=self._infer_timeout)
+                self._conn.send(serialization.serialise(message), timeout=time_left(deadline))
+            raw = self._conn.recv(timeout=time_left(deadline))
             response = (
                 serialization.deserialise(raw) if self._protocol is protocol.ProtocolVersion.V3 else deserialise(raw)
             )

@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,25 +16,19 @@ POSITRONIC_URL = 'git@github.com:Positronic-Robotics/positronic.git'
 INFRA_URL = 'git@gh-infra:someone/agent_infra.git'
 GUARDED = 'Positronic-Robotics/positronic'
 
-CLONE = '/w/positronic'  # positronic clone, on main
-WORKTREE = '/w/positronic-wt'  # positronic worktree, feature branch
-INFRA = '/w/agent_infra'  # different repo, on main
-INFRA_CASED = '/w/agent_infra-cased'  # the guarded repo, origin differs only in casing, on main
+CLONE = Path('/w/positronic')  # positronic clone, on main
+WORKTREE = Path('/w/positronic-wt')  # positronic worktree, feature branch
+INFRA = Path('/w/agent_infra')  # different repo, on main
+INFRA_CASED = Path('/w/agent_infra-cased')  # the guarded repo, origin differs only in casing, on main
 POSITRONIC_URL_LC = 'git@github.com:positronic-robotics/positronic.git'
 
 
-EXISTING_DIRS = {CLONE, WORKTREE, INFRA, INFRA_CASED, '/w', '/tmp', '/somewhere'}
+EXISTING_DIRS = {CLONE, WORKTREE, INFRA, INFRA_CASED, Path('/w'), Path('/tmp'), Path('/somewhere')}
 
 
 def fake_path_exists(p):
-    d = os.path.normpath(p)
-    while True:
-        if d in EXISTING_DIRS:
-            return True
-        parent = os.path.dirname(d)
-        if parent == d:
-            return False
-        d = parent
+    d = Path(os.path.normpath(p))
+    return any(parent in EXISTING_DIRS for parent in (d, *d.parents))
 
 
 class FakeGit(gmm.GitInfo):
@@ -43,14 +38,8 @@ class FakeGit(gmm.GitInfo):
         self.repos = repos
 
     def _repo(self, dirpath):
-        d = os.path.normpath(dirpath)
-        while True:
-            if d in self.repos:
-                return self.repos[d]
-            parent = os.path.dirname(d)
-            if parent == d:
-                return None
-            d = parent
+        d = Path(os.path.normpath(dirpath))
+        return next((self.repos[parent] for parent in (d, *d.parents) if parent in self.repos), None)
 
     def branch(self, dirpath):
         r = self._repo(dirpath)
@@ -159,6 +148,7 @@ BLOCKED = [
     f'git -C {INFRA} push --repo={POSITRONIC_URL} HEAD:main',
     f'git -C {INFRA} push https://github.com/Positronic-Robotics/positronic HEAD:main',
     f'git -C {INFRA} push {CLONE} HEAD:main',  # local-path destination, resolved via its origin
+    f'git -C {INFRA} push ../positronic HEAD:main',  # a relative path is read from the directory of the push
     f'git -C {INFRA} push just-added-remote HEAD:main',  # unresolvable remote name
     # a failed cd leaves the shell in the guarded repo, so the later push runs there
     'cd /missing; git push',
@@ -207,6 +197,7 @@ ALLOWED = [
     # a different-origin repo runs its own push contract
     f'git -C {INFRA} push',
     f'git -C {INFRA} push origin main',
+    f'git -C {INFRA} push ../agent_infra HEAD:main',  # a relative path is read from the directory of the push
     f'git -C {INFRA} commit --amend --no-edit',
     f'cd {INFRA} && git add x && git commit -m "msg" && git push',
     f'git -C {INFRA} push origin HEAD:main',
@@ -253,8 +244,8 @@ def test_worktree_cwd_targeting_clone_blocked(git):
 
 def test_cwd_outside_any_repo(git):
     # nothing to push from a repo-less cwd; git itself errors at runtime
-    assert verdict(git, 'git push', cwd='/tmp') is None
-    assert verdict(git, f'git -C {CLONE} push', cwd='/tmp') is not None
+    assert verdict(git, 'git push', cwd=Path('/tmp')) is None
+    assert verdict(git, f'git -C {CLONE} push', cwd=Path('/tmp')) is not None
 
 
 def test_bare_push_default_remote_can_target_guarded_repo(git):
@@ -266,6 +257,10 @@ def test_bare_push_default_remote_can_target_guarded_repo(git):
 def test_multiline_command(git):
     assert verdict(git, 'git checkout main\ngit merge feature') is not None
     assert verdict(git, 'git status\ngit log') is None
+
+
+def test_a_push_on_the_line_after_a_cd_runs_in_the_directory_of_the_cd(git):
+    assert verdict(git, f'cd {CLONE}\ngit push origin HEAD', cwd=INFRA) is not None
 
 
 def test_quoted_multiline_arg_does_not_split_invocation(git):
@@ -305,6 +300,14 @@ def test_quoted_heredoc_body_is_text_not_commands(git):
 def test_dash_quoted_heredoc_body_is_also_text(git):
     cmd = "cd /w/agent_infra && git commit -F- -- x.py <<-'EOF' && git push origin HEAD\n\tdon't\n\tEOF"
     assert verdict(git, cmd) is None
+
+
+def test_a_here_string_does_not_hide_the_lines_after_it(git):
+    assert verdict(git, "cat <<< 'EOF'\ngit push origin main\nEOF") is not None
+
+
+def test_a_heredoc_opener_in_quotes_does_not_hide_the_lines_after_it(git):
+    assert verdict(git, 'echo "Use <<\'EOF\' for input"\ngit push origin main') is not None
 
 
 def test_commands_after_a_heredoc_are_still_analyzed(git):
@@ -678,7 +681,10 @@ def test_a_stack_whose_open_layers_form_no_chain_is_unreadable():
 
 
 def test_a_stack_lookup_out_of_time_is_unreadable_without_running_gh(monkeypatch):
-    monkeypatch.setattr(subprocess, 'run', lambda *a, **k: pytest.fail('gh ran past the deadline'))
+    stub = SimpleNamespace(
+        run=lambda *a, **k: pytest.fail('gh ran past the deadline'), TimeoutExpired=subprocess.TimeoutExpired
+    )
+    monkeypatch.setattr(gmm, 'subprocess', stub)
     with pytest.raises(gmm.StackLookupError):
         gmm._gh_json('repos/o/r/pulls/1', deadline=0)
 

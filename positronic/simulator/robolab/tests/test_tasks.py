@@ -22,6 +22,8 @@ from positronic import geom, keys
 from positronic.cfg.eval.sim import robolab as robolab_cfg
 from positronic.dataset.serializers import expand_suffixed
 from positronic.drivers.roboarm import command as roboarm_command
+from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.models import bundled_franka_model
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.proxy import RemoteEnvControlSystem
@@ -267,13 +269,19 @@ def test_a_horizon_and_a_timeout_must_be_finite_and_positive(arg, value):
         ({protocol.FRAME_DONE: True, protocol.FRAME_SUCCESS: False}, {eval_keys.SUCCESS: False}),
         (
             {protocol.FRAME_DONE: True, protocol.FRAME_SUCCESS: False, robolab_keys.FRAME_FAULT: 'not finite'},
-            {eval_keys.SUCCESS: False, robolab_keys.FAULT: 'not finite'},
+            {eval_keys.SUCCESS: False, eval_keys.FAULT: 'not finite'},
         ),
     ],
     ids=['running', 'success', 'failure', 'fault'],
 )
 def test_the_terminal_payload_carries_the_verdict_and_a_fault(frame, recorded):
     assert RobolabDroidAdapter({}).terminal(frame) == recorded
+
+
+def test_a_droid_eval_carries_the_rig_model_that_the_env_server_cannot_build():
+    static_meta = robolab_cfg.banana_in_bowl.instantiate().embodiment.static_meta
+
+    assert static_meta[roboarm_keys.URDF] == bundled_franka_model()[roboarm_keys.URDF]
 
 
 def test_a_yam_eval_drives_both_arms_and_reads_the_three_yam_cameras(listing):
@@ -347,7 +355,7 @@ def test_the_yam_adapter_sends_each_arm_its_own_command_and_grip():
 
 
 def test_the_exterior_pair_set_binds_both_exteriors_and_the_wrist():
-    wire = robolab_cfg._droid_camera_dict(robolab_keys.camera_set(robolab_keys.DROID, robolab_keys.EXTERIOR_PAIR_WRIST))
+    wire = robolab_cfg.droid.instantiate().camera_dict(robolab_keys.EXTERIOR_PAIR_WRIST)
 
     assert wire == {
         keys.EXTERIOR_IMAGE: robolab_keys.EXTERIOR_CAMERA,

@@ -17,9 +17,11 @@ import numpy as np
 from positronic_model_server.serialization import check_int_range
 from positronic_wire import roboarena as roboarena_wire
 
-from positronic.offboard.roboarena import DEFAULT_CONNECT_DEADLINE_S, RoboarenaClient
+from positronic.offboard import roboarena as offboard_roboarena
+from positronic.offboard.roboarena import DEFAULT_CONNECT_DEADLINE_S, INFER_TIMEOUT_S, RoboarenaClient
 from positronic.policy import Policy, PolicyRun, Runtime, Sequential
 from positronic.policy.codecs import ACTION
+from positronic.policy.executor import report_server_time
 from positronic.policy.keys import ACTION_FPS
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.vendors.dreamzero import codecs, roboarena
@@ -111,7 +113,10 @@ JOINT_POSITION_WIDTH = 8
 
 
 class RoboarenaEndpoint:
-    """The inference function one episode submits: an observation in, the chunk the server answers."""
+    """The inference function one episode submits: an observation in, the chunk the server answers.
+
+    It gives the server's own ``infer_ms`` to ``report_server_time``.
+    """
 
     def __init__(self, client: RoboarenaClient, config: Mapping[str, Any]):
         self._client = client
@@ -137,6 +142,8 @@ class RoboarenaEndpoint:
             raise RuntimeError(
                 f'the roboarena server at {self._client.url} answered an error instead of an action chunk: {e.text}'
             ) from e
+        if (timing := reply.get(offboard_roboarena.SERVER_TIMING)) is not None:
+            report_server_time(timing[offboard_roboarena.INFER_MS] / 1e3)
         field = next((field for field in ACTIONS_FIELDS if field in reply), None)
         if field is None:
             raise ValueError(
@@ -166,9 +173,9 @@ class RoboarenaEndpoint:
 class RoboarenaPolicy(Policy):
     """A policy served by the roboarena server at `address`, with the DROID codec in front of it.
 
-    Each episode opens its own connection, with `headers` on its handshake, and `connect_deadline` bounds that
-    opening as in `RoboarenaClient`. The codec's geometry and the cameras it sends come from the config the server
-    announces on that connection, so the stack is built when the episode starts.
+    Each episode opens its own connection, with `headers` on its handshake. `connect_deadline` bounds that opening
+    and `infer_timeout` each inference call, as in `RoboarenaClient`. The codec's geometry and the cameras it sends
+    come from the config the server announces on that connection, so the stack is built when the episode starts.
     """
 
     def __init__(
@@ -176,13 +183,21 @@ class RoboarenaPolicy(Policy):
         address: roboarena_wire.RoboarenaAddress,
         headers: Mapping[str, str] | None = None,
         connect_deadline: float = DEFAULT_CONNECT_DEADLINE_S,
+        infer_timeout: float = INFER_TIMEOUT_S,
     ):
         self._address = address
         self._headers = headers
         self._connect_deadline = connect_deadline
+        self._infer_timeout = infer_timeout
 
     def run(self, runtime: Runtime) -> PolicyRun:
-        client = RoboarenaClient(self._address.host, self._address.port, self._headers, self._connect_deadline)
+        client = RoboarenaClient(
+            self._address.host,
+            self._address.port,
+            self._headers,
+            self._connect_deadline,
+            infer_timeout=self._infer_timeout,
+        )
         # Held by each inference, so a failure that closes the episode waits for the one in flight.
         connection_lock = Lock()
         config = client.connect()

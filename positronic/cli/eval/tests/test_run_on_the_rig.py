@@ -149,8 +149,8 @@ def test_a_file_that_reads_as_neither_yaml_nor_json_says_so(platform, run_comman
 
 
 # No run of this appears in a temp path or in the words a refusal is built from, so a match is the
-# password and nothing else.
-REGISTRY_PASSWORD = 'Zx9QvT7Lm2Rk'
+# password and nothing else. It repeats its own start so a secret scanner reads it as a fixture.
+REGISTRY_PASSWORD = 'Zx9QvT7Zx9Qv'
 
 
 # Each puts the password somewhere PyYAML quotes what it read: on the error's mark, or inside the
@@ -304,8 +304,9 @@ def test_a_password_file_that_is_not_there_is_refused_at_its_credential(platform
     assert platform.seen is None
 
 
-# No run of this appears in a temp path or in the words a refusal is built from.
-ENDPOINT_TOKEN = 'Qw8NpZ3Jv6Hc'
+# No run of this appears in a temp path or in the words a refusal is built from. It repeats its own start so a
+# secret scanner reads it as a fixture.
+ENDPOINT_TOKEN = 'Qw8NpZ3Qw8Np'
 
 
 def a_plan_file_stating(directory: Path, token_line: str) -> Path:
@@ -375,7 +376,7 @@ def test_a_plan_file_that_is_not_there_names_it(platform, run_command, tmp_path:
     [
         {'timing': True},
         {'output_dir': '/tmp/x'},
-        {'charge_inference_time': False},
+        {'inference_charge': 'server'},
         {'sample_count': 5},
         {'policy_query': 'horizon_sec=0.5'},
         {'min_vram_gb': 48},
@@ -387,7 +388,7 @@ def test_a_rig_run_refuses_what_only_another_place_can_mean(platform, run_comman
     assert platform.seen is None
 
 
-@pytest.mark.parametrize('switch', [{'timing': False}, {'charge_inference_time': True}])
+@pytest.mark.parametrize('switch', [{'timing': False}, {'inference_charge': 'wall'}])
 def test_a_rig_run_takes_a_switch_stated_at_what_it_already_does(platform, run_command, tmp_path: Path, switch: dict):
     # A switch stated at what a rig run already does reads as one left at its default, so the rig
     # takes it.

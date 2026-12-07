@@ -1,9 +1,11 @@
+import contextlib
 import dataclasses
 import functools
 import logging
 import math
 import subprocess
 import sys
+import threading
 import time
 import types
 from collections.abc import Callable, Generator, Iterator
@@ -19,6 +21,7 @@ import pimm
 import positronic.cfg.embodiment as embodiment_cfg
 import positronic.cfg.hardware.roboarm as roboarm_cfg
 from pimm.tests.testing import MockClock, wire_call
+from pimm.time import EMITTED_WORLD
 from positronic import geom, keys, telemetry, wire
 from positronic.cfg.eval.real import yam as yam_eval
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
@@ -51,7 +54,7 @@ from positronic.drivers.roboarm.yam.kinematics import (
 )
 from positronic.drivers.roboarm.yam.obstacles import NO_OBSTACLES, Box, Obstacles, bounded_step, distances
 from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM, StreamTuning
-from positronic.drivers.utils import RecoveryOutcome
+from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
 from positronic.policy.base import Policy, PolicyRun, Step
@@ -110,6 +113,29 @@ I2RT_ARM_META = {
 
 
 CONTACT_RAD = 1e-6
+# What i2rt's control loop raises when a motor does not answer, as after an e-stop press (can_interface.py:71)
+SILENT_MOTOR = AssertionError('fail to communicate with the motor 1 on can_arm at can channel can0')
+
+
+class FakeControlLoop:
+    """Stands for the CAN motor chain of i2rt, whose control loop runs until a cycle of ``_set_commands`` raises."""
+
+    def __init__(self):
+        self.running = True
+        self.error: Exception | None = None
+
+    def _set_commands(self, commands: list[Any]) -> list[Any]:
+        if self.error is not None:
+            raise self.error
+        return []
+
+    def fail(self, error: Exception) -> None:
+        """Run one cycle that raises ``error``, and stop the loop as i2rt does."""
+        self.error = error
+        try:
+            self._set_commands([])
+        except Exception:
+            self.running = False
 
 
 class FakeYam(yam._FakeYam):
@@ -134,12 +160,15 @@ class FakeYam(yam._FakeYam):
         self.targets = []
         self.released_at = []
         self.closed = False
-        self.motor_chain = types.SimpleNamespace(running=True)
+        self.motor_chain = FakeControlLoop()
 
-    def stop_loop(self):
-        """Stop the control loop as i2rt does when a motor stops answering: the readings freeze and the commands
-        go nowhere."""
-        self.motor_chain.running = False
+    def stop_loop(self, error: Exception | None = SILENT_MOTOR):
+        """Stop the control loop as i2rt does when a cycle raises ``error``, or when a joint passes its limit for
+        ``None``: the readings freeze and the commands go nowhere."""
+        if error is None:
+            self.motor_chain.running = False
+        else:
+            self.motor_chain.fail(error)
         self.stuck = True
 
     def command_joint_pos(self, joint_pos):
@@ -173,6 +202,7 @@ class Site(Enum):
     ARM_META_EMIT = ('arm_meta', '_emit')
     STATE_EMIT = ('state', '_emit')
     GRIP_EMIT = ('grip', '_emit')
+    SETPOINT_EMIT = ('setpoint', '_emit')
     COMMANDS_READ = ('commands', 'read')
     TARGET_GRIP_READ = ('target_grip', 'read')
     IDLE_PARK_READ = ('idle_park_on', 'read')
@@ -248,7 +278,13 @@ class Rig:
         }
         self.grips = RecordingEmitter()
         self.arm_metas = RecordingEmitter()
-        ports |= {'grip': self.grips, 'robot_meta': RecordingEmitter(), 'arm_meta': self.arm_metas}
+        self.setpoints = RecordingEmitter()
+        ports |= {
+            'grip': self.grips,
+            'robot_meta': RecordingEmitter(),
+            'arm_meta': self.arm_metas,
+            'setpoint': self.setpoints,
+        }
         if watch is not None:
             ports = {port: Watched(target, port, watch) for port, target in ports.items()}
         self.driver = driver or yam.Robot(
@@ -272,6 +308,7 @@ class Rig:
         self.driver.grip._bind(ports['grip'], clock=self.clock)
         self.driver.robot_meta._bind(ports['robot_meta'], clock=self.clock)
         self.driver.arm_meta._bind(ports['arm_meta'], clock=self.clock)
+        self.driver.setpoint._bind(ports['setpoint'], clock=self.clock)
         self.stop = StopFlag()
         self.loop = self.driver.run(self.stop, self.clock)
 
@@ -365,7 +402,7 @@ def test_repeated_identical_grip_commands_delay_parking_until_they_stop(rig):
 
 def test_sync_move_starts_idle_time_at_completion(world, rig):
     rig.rest()
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](rig.driver)
     wire_call(world, caller, rig.driver.sync_move)
     answer = caller(command.JointPosition(RAISED))
     while not answer.done():
@@ -855,7 +892,7 @@ def test_a_shutdown_releases_a_chain_whose_control_loop_stopped_with_no_park_and
 
 def test_stop_during_a_move_answers_the_caller_and_parks(world, rig):
     rig.rest()
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](rig.driver)
     wire_call(world, caller, rig.driver.sync_move)
     answer = caller(command.JointPosition(RAISED))
     rig.tick(0.5)
@@ -883,7 +920,7 @@ def test_parking_from_zero_still_measures_the_gap_after_commanding_the_target(ri
 def test_ordinary_move_can_arrive_with_an_error_that_parking_closes(world, rig):
     rig.rest()
     rig.vendor.bias = np.array([0.0, 0.01, 0.0, 0.0, 0.0, 0.0])
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](rig.driver)
     wire_call(world, caller, rig.driver.sync_move)
     answer = caller(command.JointPosition(RAISED))
     rig.tick(3.5)
@@ -896,7 +933,7 @@ def test_ordinary_move_can_arrive_with_an_error_that_parking_closes(world, rig):
 
 
 def _sync_caller(world, rig):
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](rig.driver)
     wire_call(world, caller, rig.driver.sync_move)
     return caller
 
@@ -981,6 +1018,27 @@ def test_a_streamed_target_one_tick_of_travel_away_reaches_the_chain_unchanged_a
     sent = len(rig.vendor.targets)
     rig.tick(0.5)  # inside the rig's one-second idle limit, so no park takes over
     assert all(np.array_equal(asked, target) for asked in _asked(rig)[sent:])
+
+
+def test_the_setpoint_is_the_joints_and_the_grip_that_the_chain_received_last(rig):
+    rig.raise_arm()
+    rig.commands.push(command.CartesianPosition(YamKinematics().fk(np.array([0.2, 1.2, 0.9, 0.1, 0.3, 0.0]))))
+    rig.grip.push(0.6)
+    for _ in range(50):
+        rig.tick()
+        sent, setpoint = rig.vendor.targets[-1], _last(rig.setpoints)
+        np.testing.assert_array_equal(setpoint.q, sent[:6])
+        assert setpoint.grip == pytest.approx(1.0 - sent[6])  # the chain's 1 is open
+    assert not np.allclose(_last(rig.setpoints).q, RAISED, atol=0.05)
+    assert _last(rig.setpoints).grip == pytest.approx(0.6)
+
+
+def test_the_driver_sends_a_setpoint_with_each_state_it_publishes(rig):
+    rig.raise_arm()
+    rig.commands.push(command.JointPosition(RAISED + 0.3))
+    rig.tick(3)  # the move, and the idle park after it
+    assert len(rig.setpoints.emitted) == len(rig.states.emitted)
+    assert [t[EMITTED_WORLD] for t, _ in rig.setpoints.emitted] == [t[EMITTED_WORLD] for t, _ in rig.states.emitted]
 
 
 def test_a_far_streamed_target_is_approached_in_a_line_at_the_speed_cap(rig):
@@ -2519,20 +2577,49 @@ def test_a_blocking_move_past_the_chain_limit_never_sends_a_target_past_it(world
     sent = len(rig.vendor.targets)
     answer = _sync_caller(world, rig)(command.JointPosition(folded))
     _until_answered(rig, answer)
-    with pytest.raises(DeviceFault):
-        answer.result()
+    assert answer.result() is MoveStatus.BOUNDED
     assert np.max(_asked(rig)[sent:, JOINT3]) <= I2RT_YAM_LIMITS[JOINT3, 1] - yam._Arm._CHAIN_LIMIT_MARGIN_RAD + 1e-12
 
 
-def test_a_blocking_move_past_the_joint_range_is_not_taken_for_an_object(world, rig):
+def test_a_blocking_move_past_the_joint_range_answers_once_the_arm_rests_at_the_limit(world, rig):
     rig.raise_arm()
     folded = RAISED.copy()
     folded[JOINT3] = 3.6
+    limit = I2RT_YAM_RANGES[JOINT3, 1]
+    answer = _sync_caller(world, rig)(command.JointPosition(folded))
+    at_limit = None  # when the joint first rests within tolerance of the limit
+    deadline = rig.clock.now() + 60.0
+    while not answer.done():
+        assert rig.clock.now() < deadline, 'the move was never answered'
+        rig.tick()
+        if at_limit is None and abs(rig.vendor._pos[JOINT3] - limit) < yam.MOVE_SETTLE.tolerance_rad:
+            at_limit = rig.clock.now()
+    assert answer.result() is MoveStatus.BOUNDED
+    assert at_limit is not None and rig.clock.now() - at_limit <= yam.MOVE_SETTLE.settle_timeout_s
+    assert _asked(rig)[-1][JOINT3] == pytest.approx(limit)
+    assert rig.states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
+@pytest.mark.parametrize('bad', [np.inf, -np.inf, np.nan])
+def test_a_blocking_move_to_a_joint_target_that_is_not_finite_is_refused_and_moves_nothing(world, rig, bad):
+    rig.raise_arm()
+    target = RAISED.copy()
+    target[JOINT3] = bad
+    sent = len(rig.vendor.targets)
+    answer = _sync_caller(world, rig)(command.JointPosition(target))
+    _until_answered(rig, answer)
+    with pytest.raises(ValueError, match='not a finite position'):
+        answer.result()
+    np.testing.assert_allclose(_asked(rig)[sent:], np.tile(RAISED, (len(rig.vendor.targets) - sent, 1)), atol=0.005)
+
+
+def test_a_blocking_move_inside_the_joint_range_answers_arrived(world, rig):
+    rig.raise_arm()
+    folded = RAISED.copy()
+    folded[JOINT3] = 3.0
     answer = _sync_caller(world, rig)(command.JointPosition(folded))
     _until_answered(rig, answer)
-    with pytest.raises(DeviceFault, match='rests') as answered:
-        answer.result()
-    assert 'something blocks it' not in str(answered.value)
+    assert answer.result() is MoveStatus.ARRIVED
 
 
 def test_the_park_holds_its_correction_past_the_joint_range(rig):
@@ -2881,15 +2968,20 @@ class FakeMotorInterface:
         self.closed = True
 
 
+class FakeCanLoop(FakeControlLoop):
+    """A ``FakeControlLoop`` that names seven DM4310 motors on the CAN channel ``can_arm``."""
+
+    def __init__(self):
+        super().__init__()
+        self.channel = 'can_arm'
+        self.motor_list = [(motor_id, 'DM4310') for motor_id in range(1, 8)]
+        self.motor_interface = types.SimpleNamespace(control_mode='mit')
+
+
 @pytest.fixture
 def motors(rig, monkeypatch):
     """Give the rig's chain seven CAN motors, and collect every interface the driver opens to disable them."""
-    rig.vendor.motor_chain = types.SimpleNamespace(
-        running=True,
-        channel='can_arm',
-        motor_list=[(motor_id, 'DM4310') for motor_id in range(1, 8)],
-        motor_interface=types.SimpleNamespace(control_mode='mit'),
-    )
+    rig.vendor.motor_chain = FakeCanLoop()
     opened = []
     refuses = set()
 
@@ -2982,7 +3074,7 @@ def test_gripper_command_interrupts_idle_parking_and_holds_arm(parking_rig):
 
 
 def test_sync_command_interrupts_idle_parking(world, parking_rig):
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](parking_rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](parking_rig.driver)
     wire_call(world, caller, parking_rig.driver.sync_move)
     target = np.array([0.0, 0.8, 0.8, 0.0, 0.0, 0.0])
     answer = caller(command.JointPosition(target))
@@ -2995,7 +3087,7 @@ def test_sync_command_interrupts_idle_parking(world, parking_rig):
 
 def test_commands_do_not_interrupt_shutdown_parking(world, rig):
     rig.raise_arm()
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](rig.driver)
     wire_call(world, caller, rig.driver.sync_move)
     rig.stop.stopped = True
     rig.tick(0.2)
@@ -3022,7 +3114,7 @@ def test_unstarted_foreground_yam_does_not_connect_on_world_exit():
 
 @pytest.mark.parametrize('failed_read', [1, 2])
 def test_sync_call_is_answered_when_idle_parking_setup_read_fails(world, parking_rig, monkeypatch, failed_read):
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](parking_rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](parking_rig.driver)
     wire_call(world, caller, parking_rig.driver.sync_move)
     answer = caller(command.JointPosition(RAISED))
     read = parking_rig.vendor.get_observations
@@ -3050,7 +3142,7 @@ def test_sync_call_is_answered_when_idle_parking_setup_read_fails(world, parking
 
 
 def test_sync_call_is_answered_when_interrupting_idle_parking_cannot_hold(world, parking_rig, monkeypatch):
-    caller = pimm.calls.ControlSystemCaller[command.CommandType, None](parking_rig.driver)
+    caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](parking_rig.driver)
     wire_call(world, caller, parking_rig.driver.sync_move)
     answer = caller(command.JointPosition(RAISED))
     error = OSError('CAN write failed')
@@ -3268,15 +3360,24 @@ def test_a_ready_call_on_a_lost_arm_opens_the_chain_again_and_moves_it_to_the_st
     np.testing.assert_allclose(reopened._pos[:6], PARK, atol=0.005)
 
 
-def test_a_chain_whose_control_loop_stopped_holds_the_arm_as_lost_until_a_ready_call_opens_it_again(world, rig):
+def _assert_estop_on_the_state_and_the_grip(rig: Rig) -> None:
+    for emitter in (rig.states, rig.grips):
+        error = _last(emitter)
+        assert isinstance(error, DeviceFault) and error.kind is FaultKind.E_STOP
+        assert 'Release the e-stop' in str(error)
+
+
+def test_an_estop_press_stays_on_the_state_and_the_grip_until_a_ready_call_opens_the_chain_again(world, rig):
     rig.raise_arm()
     rig.vendor.stop_loop()
     rig.tick(1)
+    _assert_estop_on_the_state_and_the_grip(rig)
+    emitted = len(rig.states.emitted), len(rig.grips.emitted)
 
-    for emitter in (rig.states, rig.grips):
-        error = _last(emitter)
-        assert isinstance(error, DeviceFault) and error.kind is FaultKind.ARM
-        assert 'The YAM arm is lost: the control loop of the chain stopped' in str(error)
+    rig.tick(30)
+
+    assert (len(rig.states.emitted), len(rig.grips.emitted)) == emitted
+    _assert_estop_on_the_state_and_the_grip(rig)
     reopened = FakeYam()
     rig.driver._connect = lambda channel, sim, compensation: reopened
     answer = _readier(world, rig)(None)
@@ -3284,6 +3385,41 @@ def test_a_chain_whose_control_loop_stopped_holds_the_arm_as_lost_until_a_ready_
     rig.ready()
     assert answer.result() is None
     np.testing.assert_allclose(reopened._pos[:6], RAISED, atol=0.005)
+    for emitter in (rig.states, rig.grips):
+        assert not isinstance(_last(emitter), pimm.SignalError)
+
+
+def test_a_move_during_an_estop_press_is_answered_with_an_estop_fault(world, rig):
+    rig.raise_arm()
+    move = _sync_caller(world, rig)
+    answer = move(command.JointPosition(PARK))
+    rig.tick()
+    rig.vendor.stop_loop()
+    _until_answered(rig, answer)
+
+    with pytest.raises(DeviceFault) as answered:
+        answer.result()
+    assert answered.value.kind is FaultKind.E_STOP
+    later = move(command.JointPosition(RAISED))
+    rig.tick()
+    with pytest.raises(DeviceFault) as refused:
+        later.result()
+    assert refused.value.kind is FaultKind.E_STOP
+
+
+# What i2rt's control loop raises when a motor reports an error of its own
+MOTOR_ERROR = RuntimeError('Motor error detected: motor id: 3, error: over current')
+
+
+@pytest.mark.parametrize('error', [MOTOR_ERROR, None], ids=['motor_error', 'joint_limit_halt'])
+def test_a_control_loop_that_stops_while_its_motors_answer_holds_the_arm_as_lost_and_not_as_an_estop(rig, error):
+    rig.raise_arm()
+    rig.vendor.stop_loop(error)
+    rig.tick(1)
+    for emitter in (rig.states, rig.grips):
+        fault = _last(emitter)
+        assert isinstance(fault, DeviceFault) and fault.kind is FaultKind.ARM
+        assert 'The YAM arm is lost: the control loop of the chain stopped' in str(fault)
 
 
 def test_a_ready_call_whose_chain_does_not_open_answers_its_error_and_the_next_one_opens_it(world, rig):
@@ -3567,8 +3703,8 @@ def test_a_fault_that_prevents_a_verified_park_keeps_the_arm_powered(caplog, sit
     rig.loop.close()
 
 
-def _gripper(world, rig: Rig) -> pimm.calls.Caller[float, None]:
-    caller = pimm.calls.ControlSystemCaller[float, None](rig.driver)
+def _gripper(world, rig: Rig) -> pimm.calls.Caller[float, MoveStatus]:
+    caller = pimm.calls.ControlSystemCaller[float, MoveStatus](rig.driver)
     wire_call(world, caller, rig.driver.sync_grip)
     return caller
 
@@ -3600,7 +3736,7 @@ def test_a_grip_move_with_no_fault_answers_once_the_fingers_arrive(world, rig):
     answer = _gripper(world, rig)(0.8)
     _until_answered(rig, answer)
 
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
     assert rig.vendor._pos[6] == pytest.approx(0.2, abs=0.05)
 
 
@@ -3837,6 +3973,47 @@ def test_an_episode_records_the_compensation_that_each_chain_runs(chains, tmp_pa
     assert {key: static[key] for key in arm_meta} == {key: dict.fromkeys(signals, v) for key, v in arm_meta.items()}
 
 
+@pytest.mark.parametrize(
+    'rig, sides',
+    [(embodiment_cfg.yam_bimanual_yambox.override(cameras={}), keys.BIMANUAL_ARMS), (embodiment_cfg.yam, keys.ONE_ARM)],
+    ids=['yambox', 'one-arm'],
+)
+def test_an_episode_records_the_setpoint_of_each_arm_at_the_rate_of_its_state(chains, tmp_path, rig, sides):
+    _record_an_episode(rig.instantiate(), tmp_path)
+    episode = LocalDataset(tmp_path)[0]
+    for side in sides:
+        joints = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.JOINTS_SUFFIX]
+        grip = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.GRIP_SUFFIX]
+        measured = episode[keys.arm_channel(keys.ROBOT_STATE, side) + keys.JOINTS_SUFFIX]
+        assert len(joints) == len(grip) == len(measured) > 1
+        np.testing.assert_allclose(joints[-1][0], RAISED)  # an idle episode holds the start pose
+        assert grip[-1][0] == OPEN
+
+
+def _all_at(chains: dict[str, yam._FakeYam], joints: np.ndarray) -> bool:
+    return all(np.allclose(chain._pos[:6], joints, atol=0.005) for chain in chains.values())
+
+
+def test_no_arm_idle_parks_from_the_ready_call_of_an_episode_until_the_harness_answers_it(chains):
+    rig = embodiment_cfg.yam_bimanual.override(cameras={}, park_after_idle_s=1.0).instantiate()
+    harness, policy = Harness(rig), _Idle()
+    with pimm.World(virtual_time=True) as world:
+        wire.wire_embodiment(world, harness, rig)
+        perform = world.pair(harness.perform_task)
+        done = world.pair(harness.done)
+        loop = world.start([harness, *rig.control_systems])
+        answer = perform(Rollout(Task('idle', None), policy, None))
+        _run_until(loop, lambda: policy.observed)
+        assert len(chains) == 2 and _all_at(chains, RAISED)
+        idle_until = world.clock.now() + 3.0
+        _run_until(loop, lambda: not _all_at(chains, RAISED) or world.clock.now() >= idle_until)
+        assert _all_at(chains, RAISED), 'an arm moved to its park pose while it waited for a command of the policy'
+        done.emit({eval_keys.SUCCESS: True})
+        _run_until(loop, answer.done)
+        assert answer.result()[eval_keys.TERMINATED]
+        _run_until(loop, lambda: _all_at(chains, PARK))
+
+
 def _opened_with(**kwargs) -> dict:
     """Start a ``Robot`` built with ``kwargs`` and return what it asked its vendor factory for."""
     seen = {}
@@ -4027,13 +4204,18 @@ class FakeMotorChain:
         self.torques.append(np.array(torques))
         return self.read_states()
 
+    def _set_commands(self, commands: list[Any]) -> list[Any]:
+        return []
+
     def close(self) -> None:
         pass
 
 
+@pytest.mark.extra('yam')
 def test_the_friction_fade_runs_on_the_hardware_chain_of_i2rt(monkeypatch):
     """The fade reads and wraps private members of i2rt's chain, so an i2rt that moves them fails here."""
-    motor_chain_robot = pytest.importorskip('i2rt.robots.motor_chain_robot')
+    from i2rt.robots import motor_chain_robot  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
     motors = FakeMotorChain()
 
     def get_yam_robot(channel, use_coulomb_friction, **_):
@@ -4061,12 +4243,611 @@ def test_the_friction_fade_runs_on_the_hardware_chain_of_i2rt(monkeypatch):
         np.testing.assert_allclose(motors.torques[-1], share * STATION_FRICTION_TORQUE, atol=1e-12)
 
 
+def _i2rt_chain_of_one_motor(answer):
+    """i2rt's CAN motor chain over one DM4310 on i2rt's own CAN interface, whose bus reads ``answer()``."""
+    from i2rt.motor_drivers import dm_driver, utils  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    interface = object.__new__(dm_driver.DMSingleMotorCanInterface)
+    interface.__dict__.update(
+        control_mode=dm_driver.ControlMode.MIT,
+        cmd_idoffset=dm_driver.ControlMode.get_id_offset(dm_driver.ControlMode.MIT),
+        receive_mode=utils.ReceiveMode.p16,
+        name='can_arm',
+        bus=types.SimpleNamespace(send=lambda message: None, channel_info='can0'),
+        _receive_message=lambda motor_id, timeout: answer(),
+        try_receive_message=lambda motor_id: None,
+    )
+    chain = object.__new__(dm_driver.DMChainCanInterface)
+    chain.__dict__.update(
+        motor_list=[(1, 'DM4310')],
+        channel='can0',
+        motor_direction=[1],
+        motor_offset=[0.0],
+        motor_interface=interface,
+        commands=[dm_driver.MotorCmd()],
+        command_lock=threading.Lock(),
+        state_lock=threading.Lock(),
+        running=True,
+        enable_auto_recovery=False,
+        same_bus_device_driver=None,
+        _report_interval=10.0,
+        _rate_recorder=contextlib.nullcontext(),
+    )
+    return chain, utils.ReceiveMode.p16.get_receive_id(1)
+
+
+@pytest.mark.extra('yam')
+def test_the_estop_report_sees_a_motor_of_i2rt_that_stops_answering(monkeypatch):
+    """The e-stop report wraps a private member of i2rt's chain and matches an error text, so an i2rt that changes
+    either fails here."""
+    monkeypatch.setattr('time.sleep', lambda seconds: None)
+    chain, _ = _i2rt_chain_of_one_motor(lambda: None)
+    silent = yam._watch_for_silent_motors(chain)
+    with pytest.raises(AssertionError):
+        chain._set_torques_and_update_state()
+    assert not chain.running
+    assert silent.is_set()
+
+
+@pytest.mark.extra('yam')
+def test_the_estop_report_does_not_take_a_motor_error_of_i2rt_for_a_silent_motor():
+    import can  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    error_code = 0x8  # a DM error code other than 0x1, which reads as no error
+    chain, answer_id = _i2rt_chain_of_one_motor(
+        lambda: can.Message(arbitration_id=answer_id, data=[error_code << 4, 0, 0, 0, 0, 0, 0, 0])
+    )
+    silent = yam._watch_for_silent_motors(chain)
+    with pytest.raises(RuntimeError, match='Motor error detected'):
+        chain._set_torques_and_update_state()
+    assert not chain.running
+    assert not silent.is_set()
+
+
+chain_log = yam_package.chain_log
+DM_ENABLE = [0xFF] * 7 + [0xFC]
+DM_CLEAR_ERROR = [0xFF] * 7 + [0xFB]
+NO_ACK_FRAME = (0x004 | 0x020 | 0x200, [0x00, 0x20, 0, 0, 0, 0, 128, 0])  # error class, data: a TX passive controller
+NO_ACK_LINE = (
+    'CAN error frame on can_arm: CONTROLLER|NO_ACK|ERROR_COUNTERS; controller TX_PASSIVE; TX errors 128, RX errors 0; '
+    'data 00 20 00 00 00 00 80 00'
+)
+
+
+def _dm_frame(motor_id: int, status: int):
+    """The reply of DM motor ``motor_id`` with ``status``, as i2rt's CAN interface receives it."""
+    return types.SimpleNamespace(
+        arbitration_id=motor_id + 16, is_error_frame=False, data=bytes([status << 4 | motor_id, 0, 0, 0, 0, 0, 35, 37])
+    )
+
+
+def _error_frame(classes: int, data: list[int]):
+    return types.SimpleNamespace(arbitration_id=classes, is_error_frame=True, data=bytes(data))
+
+
+def _chain_log_lines(caplog) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.name == chain_log.__name__]
+
+
+class FakeReporter:
+    """Stands for the log thread of ``chain_log``: it keeps each call, and ``run`` makes them in the order of their
+    times, with no wait."""
+
+    def __init__(self):
+        self.calls = []
+
+    def submit(self, call, at=None):
+        self.calls.append((time.monotonic() if at is None else at, len(self.calls), call))
+
+    def run(self):
+        for _, _, call in sorted(self.calls, key=lambda timed: timed[:2]):
+            call()
+        self.calls.clear()
+
+    def drain(self, timeout):
+        self.run()
+        return chain_log.DrainOutcome.WRITTEN
+
+
+@pytest.fixture
+def reporter(monkeypatch, tmp_path, caplog):
+    """Collect the lines of ``chain_log``, and read the TX packet counts from ``tmp_path``."""
+    caplog.set_level(logging.INFO)
+    lines = FakeReporter()
+    monkeypatch.setattr(chain_log, '_reporter', lambda: lines)
+    monkeypatch.setattr(chain_log, '_NET_DEVICES', tmp_path)
+    monkeypatch.setattr(chain_log, '_TX_RECHECK_S', 0.0)
+    return lines
+
+
+def test_a_parked_shutdown_writes_the_chain_log_lines_that_wait_for_their_time(rig, motors, reporter, caplog):
+    """The process can exit after the power-off, and the log thread is a daemon, so a line due later is lost."""
+    reporter.submit(functools.partial(chain_log.logger.warning, 'a line due in 1 s'), at=time.monotonic() + 1.0)
+    rig.raise_arm()
+    rig.finish()
+    assert 'a line due in 1 s' in _chain_log_lines(caplog)
+
+
+class FakeEnablingChain:
+    """Stands for i2rt's ``DMChainCanInterface`` at its open: ``_motor_on`` sets the root logger to ERROR and enables
+    each motor until it answers NORMAL, as i2rt's ``motor_on`` does. ``answers`` gives per motor id the status of
+    each answer, None for a motor that does not answer."""
+
+    def __init__(self, answers: dict[int, list[int | None]]):
+        self.channel = 'can_arm'
+        self.motor_list = [(motor_id, 'DM4310') for motor_id in answers]
+        self.answers = answers
+        self.motor_interface = types.SimpleNamespace(_send_message_get_response=self._answer)
+
+    def _answer(self, frame_id, motor_id, data):
+        status = self.answers[motor_id].pop(0)
+        if status is None:
+            raise AssertionError(f'fail to communicate with the motor {motor_id}')
+        return _dm_frame(motor_id, status)
+
+    def _motor_on(self):
+        root = logging.getLogger()
+        for motor_id, _ in self.motor_list:
+            level = root.getEffectiveLevel()
+            root.setLevel(logging.ERROR)
+            while self.motor_interface._send_message_get_response(motor_id, motor_id, DM_ENABLE).data[0] >> 4 != 0x1:
+                pass
+            root.setLevel(level)
+
+
+def _fake_enabling_chain_type() -> type[FakeEnablingChain]:
+    """A class of its own for each test, because the open log wraps the ``_motor_on`` of the class."""
+    return type('FakeEnablingChain', (FakeEnablingChain,), {})
+
+
+def test_an_open_logs_the_enable_answers_of_each_motor_while_i2rt_mutes_the_root_logger(caplog):
+    caplog.set_level(logging.INFO)
+    chain_type = _fake_enabling_chain_type()
+    chain_log.log_status_at_open(chain_type)
+    chain_log.log_status_at_open(chain_type)  # each connect installs it
+    chain_type({1: [0x1], 2: [0xD, 0xD, 0x1]})._motor_on()
+    assert _chain_log_lines(caplog) == [
+        'Motor 2 of CAN chain can_arm answers its enable with 0xd LOST_COMMUNICATION; i2rt clears the error and '
+        'enables it again until it answers 0x1 NORMAL',
+        'CAN chain can_arm opened. Each motor answered its enable with: 1 0x1 NORMAL; '
+        '2 0xd LOST_COMMUNICATION x2, 0x1 NORMAL',
+    ]
+    assert logging.getLogger().level == logging.INFO
+
+
+def test_an_open_that_fails_names_the_motor_that_did_not_answer_and_unmutes_the_root_logger(caplog):
+    caplog.set_level(logging.INFO)
+    chain_type = _fake_enabling_chain_type()
+    chain_log.log_status_at_open(chain_type)
+    with pytest.raises(AssertionError, match='motor 2'):
+        chain_type({1: [0x1], 2: [None]})._motor_on()
+    assert logging.getLogger().level == logging.INFO
+    assert _chain_log_lines(caplog) == [
+        'CAN chain can_arm did not open. Each motor answered its enable with: 1 0x1 NORMAL; 2 no answer'
+    ]
+
+
+class FakeChainInterface:
+    """Stands for i2rt's CAN interface of a chain: ``_receive_message`` gives the ``frames`` in order, then None."""
+
+    def __init__(self):
+        self.receive_mode = types.SimpleNamespace(get_receive_id=lambda motor_id: motor_id + 16)
+        self.frames = []
+
+    def _receive_message(self, motor_id, timeout, supress_warning=False):
+        return self.frames.pop(0) if self.frames else None
+
+
+class FakeChainLoop:
+    """Stands for i2rt's ``DMChainCanInterface`` of two motors in its control loop: ``_set_commands`` receives the
+    reply of each motor through the interface and raises i2rt's error for a motor in ``silent``."""
+
+    def __init__(self):
+        self.channel = 'can_arm'
+        self.running = True
+        self.motor_list = [(1, 'DM4340'), (2, 'DM4310')]
+        self.motor_offset = np.array([0.5, 0.0])
+        self.motor_direction = np.array([-1.0, 1.0])
+        self.motor_interface = FakeChainInterface()
+        self.silent = set()
+        self.replies = [
+            types.SimpleNamespace(
+                position=0.2 * motor_id, velocity=0.01, torque=-0.5, temperature_mos=35.0, temperature_rotor=37.0
+            )
+            for motor_id, _ in self.motor_list
+        ]
+
+    def _set_commands(self, commands):
+        for motor_id, _ in self.motor_list:
+            if motor_id not in self.silent:
+                self.motor_interface.frames.append(_dm_frame(motor_id, 0x1))
+            if self.motor_interface._receive_message(motor_id, timeout=0.01) is None:
+                raise AssertionError(f'fail to communicate with the motor {motor_id}')
+        return self.replies
+
+
+def _motor_commands(pos: float) -> list[types.SimpleNamespace]:
+    return [types.SimpleNamespace(pos=pos, vel=0.0, torque=0.2, kp=20.0, kd=1.0) for _ in range(2)]
+
+
+def test_a_chain_logs_a_snapshot_at_its_first_motor_timeout_and_at_its_fault(reporter, caplog, tmp_path, monkeypatch):
+    """A snapshot gives the last ticks in the joint frame. The TX packet count at the event and after it tells an
+    adapter that stopped sending from motors that stopped answering."""
+    tx_packets = tmp_path / 'can_arm' / 'statistics' / 'tx_packets'
+    tx_packets.parent.mkdir(parents=True)
+    tx_packets.write_text('1000\n')
+    loop = FakeChainLoop()
+    chain_log.record_faults(loop)
+    with monkeypatch.context() as patched:
+        patched.setattr('time.monotonic', lambda: 100.0)
+        for _ in range(30):
+            assert loop._set_commands(_motor_commands(0.1)) is loop.replies
+        loop.silent.add(2)
+        with pytest.raises(AssertionError, match='motor 2'):
+            loop._set_commands(_motor_commands(0.1))
+        tx_packets.write_text('1012\n')
+        reporter.run()
+
+    timeout, timeout_tx, fault, fault_tx = _chain_log_lines(caplog)
+    header, motor_1, motor_2, columns, *rows = timeout.splitlines()
+    assert header == (
+        'CAN chain can_arm, snapshot at the first motor timeout (motor 2): tx_packets 1000, 0 error frames since the '
+        'open, 21 logged ticks of the last 2 s'
+    )
+    assert motor_1.startswith('  motor 1 DM4340: last reply ')
+    assert motor_1.split(' ms ago, ')[1] == (
+        'status 0x1 NORMAL; newest tick: MOS 35 C, rotor 37 C, kp 20, kd 1, dq_cmd +0.000'
+    )
+    assert motor_2.startswith('  motor 2 DM4310: last reply ')
+    assert columns == '  t_ms | per motor: q q_cmd dq tau tau_cmd, in rad, rad/s and Nm, in the joint frame'
+    assert len(rows) == 21
+    assert rows[-1].split(' | ', 1)[1] == '+0.300 +0.100 -0.010 +0.500 +0.200 | +0.400 +0.100 +0.010 -0.500 +0.200'
+    assert (
+        timeout_tx == 'CAN chain can_arm: tx_packets 1000 at the first motor timeout (motor 2), 1012 0 ms later (+12)'
+    )
+    assert fault.splitlines()[0].startswith('CAN chain can_arm, snapshot at the chain fault: tx_packets 1000, ')
+    assert fault.splitlines()[-1] == '  no tick since the snapshot before'
+    assert fault_tx == 'CAN chain can_arm: tx_packets 1000 at the chain fault, 1012 0 ms later (+12)'
+
+
+def test_a_late_second_tx_read_gives_the_time_after_the_event_at_which_it_ran(reporter, caplog, tmp_path, monkeypatch):
+    """A long snapshot line before it can delay the read, and the change of the count then covers that longer time."""
+    tx_packets = tmp_path / 'can_arm' / 'statistics' / 'tx_packets'
+    tx_packets.parent.mkdir(parents=True)
+    tx_packets.write_text('1000\n')
+    loop = FakeChainLoop()
+    chain_log.record_faults(loop)
+    clock = [100.0]
+    with monkeypatch.context() as patched:
+        patched.setattr('time.monotonic', lambda: clock[0])
+        loop._set_commands(_motor_commands(0.1))
+        loop.silent.add(2)
+        with pytest.raises(AssertionError, match='motor 2'):
+            loop._set_commands(_motor_commands(0.1))
+        tx_packets.write_text('1012\n')
+        clock[0] = 100.4
+        reporter.run()
+    _, timeout_tx, *_ = _chain_log_lines(caplog)
+    assert timeout_tx == (
+        'CAN chain can_arm: tx_packets 1000 at the first motor timeout (motor 2), 1012 400 ms later (+12)'
+    )
+
+
+def test_a_close_of_the_chain_takes_no_snapshot(reporter):
+    loop = FakeChainLoop()
+    chain_log.record_faults(loop)
+    loop._set_commands(_motor_commands(0.1))
+    loop.running = False
+    loop.silent.add(1)
+    with pytest.raises(AssertionError, match='motor 1'):
+        loop._set_commands(_motor_commands(0.1))
+    assert reporter.calls == []
+
+
+def test_a_chain_logs_the_error_frames_that_it_receives(reporter, caplog):
+    loop = FakeChainLoop()
+    chain_log.record_faults(loop)
+    frame = _error_frame(*NO_ACK_FRAME)
+    loop.motor_interface.frames.append(frame)
+    assert loop.motor_interface._receive_message(None, 0.009, True) is frame
+    loop.silent.add(1)
+    with pytest.raises(AssertionError, match='motor 1'):
+        loop._set_commands(_motor_commands(0.1))
+    reporter.run()
+    error_line, snapshot, *_ = _chain_log_lines(caplog)
+    assert error_line == NO_ACK_LINE
+    assert '1 error frames since the open' in snapshot.splitlines()[0]
+
+
+def test_error_frames_log_one_line_per_period_and_count_the_frames_between(reporter, caplog, monkeypatch):
+    interface = FakeChainInterface()
+    chain_log.log_error_frames(interface, 'can_arm')
+    no_ack, bus_off = _error_frame(*NO_ACK_FRAME), _error_frame(0x040, [0] * 8)
+    clock = [0.0]
+    with monkeypatch.context() as patched:
+        patched.setattr('time.monotonic', lambda: clock[0])
+        for at, frame in ((0.0, no_ack), (0.4, no_ack), (0.8, bus_off), (1.2, no_ack)):
+            clock[0] = at
+            interface.frames.append(frame)
+            assert interface._receive_message(None, 0.009, True) is frame
+    reporter.run()
+    assert _chain_log_lines(caplog) == [
+        NO_ACK_LINE,
+        'CAN error frames on can_arm: 2 more since the line before: CONTROLLER|NO_ACK|BUS_OFF|ERROR_COUNTERS',
+        NO_ACK_LINE,
+    ]
+
+
+def test_an_error_frame_in_the_quiet_period_is_logged_when_no_frame_comes_after_it(reporter, caplog, monkeypatch):
+    """A bus that stops after its last error frame sends no frame that could carry the count of the held ones."""
+    interface = FakeChainInterface()
+    chain_log.log_error_frames(interface, 'can_arm')
+    clock = [0.0]
+    with monkeypatch.context() as patched:
+        patched.setattr('time.monotonic', lambda: clock[0])
+        for at, frame in ((0.0, _error_frame(*NO_ACK_FRAME)), (0.3, _error_frame(0x040, [0] * 8))):
+            clock[0] = at
+            interface.frames.append(frame)
+            interface._receive_message(None, 0.009, True)
+    reporter.run()
+    assert _chain_log_lines(caplog) == [
+        NO_ACK_LINE,
+        'CAN error frames on can_arm: 1 more since the line before: BUS_OFF',
+    ]
+
+
+def test_the_power_off_interface_logs_the_error_frames_that_it_receives(reporter, caplog):
+    interface = FakeChainInterface()
+    chain_log.log_error_frames(interface, 'can_arm')
+    error, reply = _error_frame(*NO_ACK_FRAME), _dm_frame(1, 0x0)
+    interface.frames += [error, reply]
+    assert interface._receive_message(1, 0.01) is error
+    assert interface._receive_message(1, 0.01) is reply
+    reporter.run()
+    assert _chain_log_lines(caplog) == [NO_ACK_LINE]
+
+
+def test_a_log_that_fails_leaves_the_control_loop_of_the_chain_as_it_is(reporter, caplog):
+    loop = FakeChainLoop()
+    chain_log.record_faults(loop)
+    commands = [types.SimpleNamespace(pos=0.1)] * 2  # lacks the gains that the ring keeps
+    assert loop._set_commands(commands) is loop.replies
+    assert loop._set_commands(commands) is loop.replies
+    loop.silent.add(2)
+    with pytest.raises(AssertionError, match='motor 2'):
+        loop._set_commands(commands)
+    assert _chain_log_lines(caplog) == ['The log of CAN chain can_arm failed, and it records nothing more']
+    assert reporter.calls == []
+
+
+def test_a_chain_of_another_shape_logs_a_warning_and_keeps_its_methods(reporter, caplog):
+    loop = types.SimpleNamespace(channel='can_arm', running=True, _set_commands=lambda commands: [])
+    set_commands = loop._set_commands
+    chain_log.log_status_at_open(object)
+    chain_log.record_faults(loop)
+    chain_log.log_error_frames(object(), 'can_arm')
+    assert loop._set_commands is set_commands
+    assert _chain_log_lines(caplog) == [
+        'object has no _motor_on, so an open of its chain logs no motor status',
+        'SimpleNamespace lacks a member of _CanLoop, so its faults log no snapshot',
+        'object lacks a member of _CanInterface, so can_arm logs no error frame',
+    ]
+
+
+def test_the_log_thread_runs_a_call_at_its_time_with_no_call_after_it():
+    reporter = chain_log._Reporter()
+    ran_at = []
+    ran = threading.Event()
+
+    def call():
+        ran_at.append(time.monotonic())
+        ran.set()
+
+    at = time.monotonic() + 0.05
+    reporter.submit(call, at=at)
+    assert ran.wait(5.0)
+    assert ran_at[0] >= at
+
+
+def test_a_drain_waits_until_a_call_that_waits_for_its_time_has_run():
+    reporter = chain_log._Reporter()
+    ran = threading.Event()
+    reporter.submit(ran.set, at=time.monotonic() + 0.2)
+    assert reporter.drain(5.0) is chain_log.DrainOutcome.WRITTEN
+    assert ran.is_set()
+
+
+def test_a_drain_that_ends_before_a_waiting_call_has_run_says_it_timed_out():
+    reporter = chain_log._Reporter()
+    reporter.submit(lambda: None, at=time.monotonic() + 5.0)
+    assert reporter.drain(0.1) is chain_log.DrainOutcome.TIMED_OUT
+
+
+def test_a_drain_with_no_waiting_call_returns_at_once():
+    reporter = chain_log._Reporter()
+    reporter.submit(lambda: None, at=time.monotonic() - 1.0)
+    start = time.monotonic()
+    assert reporter.drain(5.0) is chain_log.DrainOutcome.WRITTEN
+    assert time.monotonic() - start < 0.5
+
+
+def test_a_call_submitted_while_a_slow_line_runs_runs_before_a_later_call_that_waited():
+    """A long snapshot line can hold the log thread past the times of the calls after it. They still run in the order
+    of their times."""
+    reporter = chain_log._Reporter()
+    ran = []
+    blocked, release = threading.Event(), threading.Event()
+    start = time.monotonic()
+    reporter.submit(lambda: ran.append('later'), at=start + 0.2)
+
+    def slow_line():
+        blocked.set()
+        release.wait(5.0)
+
+    reporter.submit(slow_line)
+    assert blocked.wait(5.0)
+    reporter.submit(lambda: ran.append('earlier'), at=start + 0.1)
+    threading.Event().wait(0.3)  # both calls are due when the slow line ends
+    release.set()
+    assert reporter.drain(5.0) is chain_log.DrainOutcome.WRITTEN
+    assert ran == ['earlier', 'later']
+
+
+def test_the_log_thread_writes_the_lines_after_a_line_that_fails(caplog):
+    reporter = chain_log._Reporter()
+    written = threading.Event()
+    reporter.submit(lambda: 1 / 0)
+    reporter.submit(written.set)
+    assert written.wait(5.0)
+    assert _chain_log_lines(caplog) == ['A line of the YAM CAN chain log failed']
+
+
+class FakeDmBus:
+    """A CAN bus under i2rt's own CAN interface. Each DM motor answers a frame to it with ``status`` and fixed readings,
+    a clear of its error sets its status to DISABLED, and an enable turns DISABLED to NORMAL. A motor in ``silent``
+    answers nothing. ``error_frames`` follow the next answer."""
+
+    def __init__(self, can, statuses: dict[int, int]):
+        self.can = can
+        self.statuses = statuses
+        self.silent = set()
+        self.error_frames = []
+        self.frames = []
+        self.channel_info = 'can_arm'
+        self.control_frames = 0
+
+    def send(self, message, timeout=None):
+        motor_id = message.arbitration_id
+        if motor_id in self.silent:
+            return
+        if list(message.data) == DM_CLEAR_ERROR:
+            self.statuses[motor_id] = 0x0
+            return
+        if list(message.data) == DM_ENABLE:
+            self.statuses[motor_id] = self.statuses[motor_id] or 0x1
+        else:
+            self.control_frames += 1
+        # position, speed and torque at the middle of their ranges, which reads about 0 for each
+        data = [self.statuses[motor_id] << 4 | motor_id, 0x80, 0x00, 0x80, 0x08, 0x00, 35, 37]
+        self.frames.append(self.can.Message(arbitration_id=motor_id + 16, data=data, is_extended_id=False))
+        for classes, error in self.error_frames:
+            self.frames.append(self.can.Message(arbitration_id=classes, data=error, is_error_frame=True))
+        self.error_frames.clear()
+
+    def recv(self, timeout=None):
+        return self.frames.pop(0) if self.frames else None
+
+
+class FakeRateRecorder(contextlib.nullcontext):
+    """Stands for i2rt's rate recorder of the control loop."""
+
+    def track(self):
+        pass
+
+
+def _i2rt_chain_on_bus(bus):
+    """i2rt's CAN motor chain over a DM4340 and a DM4310, with i2rt's own CAN interface over ``bus``."""
+    from i2rt.motor_drivers import dm_driver, utils  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    interface = object.__new__(dm_driver.DMSingleMotorCanInterface)
+    interface.__dict__.update(
+        control_mode=dm_driver.ControlMode.MIT,
+        cmd_idoffset=dm_driver.ControlMode.get_id_offset(dm_driver.ControlMode.MIT),
+        receive_mode=utils.ReceiveMode.p16,
+        name='can_arm',
+        bus=bus,
+        use_buffered_reader=False,
+    )
+    chain = object.__new__(dm_driver.DMChainCanInterface)
+    chain.__dict__.update(
+        motor_list=[[1, 'DM4340'], [2, 'DM4310']],
+        channel='can_arm',
+        motor_direction=np.array([-1.0, 1.0]),
+        motor_offset=np.array([0.5, 0.0]),
+        motor_interface=interface,
+        commands=[dm_driver.MotorCmd(pos=0.1, kp=20.0, kd=1.0, torque=0.2) for _ in range(2)],
+        command_lock=threading.Lock(),
+        state_lock=threading.Lock(),
+        enable_auto_recovery=False,
+        same_bus_device_driver=None,
+        absolute_positions=None,
+        _report_interval=10.0,
+        _rate_recorder=FakeRateRecorder(),
+    )
+    return chain
+
+
+@pytest.mark.extra('yam')
+def test_the_open_log_reads_the_enable_answers_of_i2rt(monkeypatch, caplog):
+    """The open log wraps private members of i2rt's chain and reads the replies of i2rt's ``motor_on``, so an i2rt
+    that changes either fails here."""
+    import can  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+    from i2rt.motor_drivers import dm_driver  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    monkeypatch.setattr(dm_driver.DMChainCanInterface, '_motor_on', dm_driver.DMChainCanInterface._motor_on)
+    monkeypatch.setattr('time.sleep', lambda seconds: None)
+    caplog.set_level(logging.INFO)
+    chain_log.log_status_at_open(dm_driver.DMChainCanInterface)
+    _i2rt_chain_on_bus(FakeDmBus(can, {1: 0x1, 2: 0xD}))._motor_on()
+    assert _chain_log_lines(caplog) == [
+        'Motor 2 of CAN chain can_arm answers its enable with 0xd LOST_COMMUNICATION; i2rt clears the error and '
+        'enables it again until it answers 0x1 NORMAL',
+        'CAN chain can_arm opened. Each motor answered its enable with: 1 0x1 NORMAL; '
+        '2 0xd LOST_COMMUNICATION, 0x1 NORMAL',
+    ]
+    assert logging.getLogger().level == logging.INFO
+
+
+@pytest.mark.extra('yam')
+def test_the_snapshots_read_the_control_loop_of_i2rt(monkeypatch, reporter, caplog):
+    """The snapshots wrap private members of i2rt's chain and its CAN interface, so an i2rt that changes either fails
+    here. The e-stop report still sees the motor that stops answering."""
+    import can  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    monkeypatch.setattr('time.sleep', lambda seconds: None)
+    bus = FakeDmBus(can, {1: 0x1, 2: 0x1})
+    chain = _i2rt_chain_on_bus(bus)
+    chain.running = True
+    chain_log.record_faults(chain)
+    silent = yam._watch_for_silent_motors(chain)
+    send = bus.send
+
+    def send_then_go_silent(message, timeout=None):
+        send(message, timeout)
+        if bus.control_frames == 20:
+            bus.error_frames.append(NO_ACK_FRAME)
+        if bus.control_frames == 60:
+            bus.silent.add(2)
+
+    bus.send = send_then_go_silent
+    with pytest.raises(AssertionError, match='motor 2'):
+        chain._set_torques_and_update_state()
+    assert silent.is_set()
+    reporter.run()
+
+    error_line, timeout, _, fault, _ = _chain_log_lines(caplog)
+    assert error_line == NO_ACK_LINE
+    header, motor_1, motor_2, _, *rows = timeout.splitlines()
+    assert header.startswith(
+        'CAN chain can_arm, snapshot at the first motor timeout (motor 2): tx_packets None, 1 error frames since the '
+        'open, '
+    )
+    for motor, line in (('1 DM4340', motor_1), ('2 DM4310', motor_2)):
+        assert line.startswith(f'  motor {motor}: last reply ')
+        assert line.split(' ms ago, ')[1].startswith('status 0x1 NORMAL; newest tick: MOS 35 C, rotor 37 C, kp 20, ')
+    newest = [float(value) for motor in rows[-1].split(' | ')[1:] for value in motor.split()]
+    # q q_cmd dq tau tau_cmd of each motor in the joint frame, to the resolution of the DM reply
+    np.testing.assert_allclose(newest, [0.5, 0.1, 0.0, 0.0, 0.2, 0.0, 0.1, 0.0, 0.0, 0.2], atol=0.02)
+    assert fault.splitlines()[0].startswith('CAN chain can_arm, snapshot at the chain fault: ')
+
+
 GRIPPER_OPEN_RAD = 6.57  # the motor turn over the stroke of i2rt's linear 4310 gripper, which closes at 0 rad
 OBJECT_AT_RAD = 2.0  # where the fingers meet an object
 STALL_EFFORT_NM = 0.5  # i2rt's limiter finds a stall when the mean gripper effort over its window passes this
 STALL_WINDOW_S = 0.1  # the window of i2rt's limiter
 SQUEEZE_CAP_N = 20.0  # its torque is past STALL_EFFORT_NM
 GRIPPER_KP = 20.0  # i2rt's kp for the gripper motor
+GRIPPER_KD = 0.5  # i2rt's kd for the gripper motor
 ARM_TARGET = np.array([0.1, -0.2, 0.3, -0.4, 0.5, -0.6])
 CHAIN_CLOSED, CHAIN_OPEN = 0.0, 1.0  # the grip as the chain takes it
 
@@ -4077,13 +4858,19 @@ def _gripper_torque_nm(force_n: float) -> float:
 
 
 class GripperMotors(FakeMotorChain):
-    """A ``FakeMotorChain`` whose gripper motor runs the P-D law of a DM motor, one ``STEP_S`` per command.
+    """A ``FakeMotorChain`` whose gripper motor runs the P-D law of a DM motor at its own state every ``LOOP_S``, for
+    one ``STEP_S`` per command.
 
-    It keeps each command and the torque that the P-D loop of the gripper asks for. The motor gives at most
-    ``MAX_TORQUE_NM``, less near ``MAX_SPEED_RAD_S``, against ``FRICTION_NM``. The fingers stop at ``stop_at``.
+    The reply gives the position and speed at command arrival. Its effort is the torque at that state after the limit.
+    A DM motor reply frame carries all three readings. The fake keeps each command and the torque that the P-D loop
+    asks for at its arrival. The motor gives at most ``MAX_TORQUE_NM``, less near ``MAX_SPEED_RAD_S``, against
+    ``FRICTION_NM``. The fingers stop at ``stop_at``.
     """
 
     STEP_S = 0.001
+    # i2rt does not give the rate of the P-D loop in the DM firmware, so this rate is an unverified assumption. With a
+    # loop of one STEP_S, kd * STEP_S / INERTIA is 1.25, and the capped close oscillates.
+    LOOP_S = 0.0001
     INERTIA = 4e-4  # kg m^2
     FRICTION_NM = 0.3
     MAX_TORQUE_NM = 7.0
@@ -4093,48 +4880,63 @@ class GripperMotors(FakeMotorChain):
         super().__init__()
         self.stop_at = stop_at
         self.pos[6] = start_at
-        self.restart()
+        self.now = 0.0
+        self.forget()
 
-    def restart(self) -> None:
-        """Forget the commands, and start the clock far past the zero stamps of the effort history of the limiter."""
-        self.now = 1e4
+    def forget(self) -> None:
+        """Forget the commands and the samples."""
         self.commands: list[np.ndarray] = []
         self.asked: list[float] = []
         self.efforts: list[float] = []
         self.at_object: list[bool] = []
         self.positions: list[float] = []
+        self.velocities: list[float] = []
 
     def set_commands(self, torques: np.ndarray, **commands) -> list[types.SimpleNamespace]:
         pos, vel, kp, kd = commands['pos'], commands['vel'], commands['kp'], commands['kd']  # what i2rt passes
         self.commands.append(np.stack([torques, pos, vel, kp, kd]))
+        gripper = (torques[6], pos[6], vel[6], kp[6], kd[6])
+        self.asked.append(self._apply(*gripper))
+        reply = self.read_states()
+        self.efforts.append(float(self.eff[6]))
+        self.at_object.append(self.pos[6] == self.stop_at)
+        self.positions.append(self.pos[6])
+        self.velocities.append(self.vel[6])
+        for _ in range(round(self.STEP_S / self.LOOP_S)):
+            self._apply(*gripper)
+            self._move()
+        self.now += self.STEP_S
+        return reply
+
+    def _apply(self, torque: float, pos: float, vel: float, kp: float, kd: float) -> float:
+        """Set the gripper effort to the limited P-D torque at the state, and return the torque before the limit."""
         q, v = self.pos[6], self.vel[6]
-        asked = torques[6] + kp[6] * (pos[6] - q) + kd[6] * (vel[6] - v)
-        self.asked.append(asked)
+        asked = torque + kp * (pos - q) + kd * (vel - v)
         limit = self.MAX_TORQUE_NM * (1 - min(abs(v) / self.MAX_SPEED_RAD_S, 1.0) if asked * v > 0 else 1.0)
-        torque = float(np.clip(asked, -limit, limit))
+        self.eff[6] = float(np.clip(asked, -limit, limit))
+        return asked
+
+    def _move(self) -> None:
+        """Move the gripper by its effort for one ``LOOP_S``."""
+        q, v, torque = self.pos[6], self.vel[6], self.eff[6]
         if v == 0 and abs(torque) <= self.FRICTION_NM:
             new_v = 0.0
         else:
-            new_v = v + (torque - self.FRICTION_NM * np.sign(v or torque)) / self.INERTIA * self.STEP_S
+            new_v = v + (torque - self.FRICTION_NM * np.sign(v or torque)) / self.INERTIA * self.LOOP_S
             new_v = 0.0 if v * new_v < 0 else new_v  # friction stops the motor and does not turn it back
-        self.pos[6] = max(q + new_v * self.STEP_S, self.stop_at)
+        self.pos[6] = max(q + new_v * self.LOOP_S, self.stop_at)
         self.vel[6] = 0.0 if self.pos[6] == self.stop_at else new_v
-        self.eff[6] = torque
-        self.efforts.append(torque)
-        self.at_object.append(self.pos[6] == self.stop_at)
-        self.positions.append(self.pos[6])
-        self.now += self.STEP_S
-        return self.read_states()
 
     def closing_torques(self) -> np.ndarray:
         return -np.asarray(self.asked)
 
     def closing_speeds(self) -> np.ndarray:
-        return -np.diff(self.positions) / self.STEP_S
+        return -np.asarray(self.velocities)
 
     def first_stall_step(self) -> int | None:
-        """The first step by which i2rt's limiter has found a stall: the fingers stood at the object for a window of the
-        limiter, with a mean effort past ``STALL_EFFORT_NM``. None if no step came after such a window."""
+        """The first step after the fingers stood at the object for a window of the limiter, with a mean effort past
+        ``STALL_EFFORT_NM``. i2rt's limiter has found a stall by this step, and it can find one earlier. None if no step
+        came after such a window."""
         window = round(STALL_WINDOW_S / self.STEP_S)
         for end in range(window, len(self.efforts)):
             if (
@@ -4145,13 +4947,33 @@ class GripperMotors(FakeMotorChain):
         return None
 
 
+def test_the_fake_gripper_reports_the_stop_in_one_reply():
+    start_at = OBJECT_AT_RAD + 0.0005
+    motors = GripperMotors(stop_at=OBJECT_AT_RAD, start_at=start_at)
+    motors.vel[6] = -1.0
+    zeros = np.zeros(7)
+    command = {
+        'pos': np.full(7, OBJECT_AT_RAD - 0.05),
+        'vel': zeros,
+        'kp': np.full(7, GRIPPER_KP),
+        'kd': np.full(7, GRIPPER_KD),
+    }
+
+    moving = motors.set_commands(zeros, **command)[6]
+    stopped = motors.set_commands(zeros, **command)[6]
+
+    assert (moving.pos, moving.vel, moving.eff) == pytest.approx((start_at, -1.0, -0.51))
+    assert (stopped.pos, stopped.vel, stopped.eff) == pytest.approx((OBJECT_AT_RAD, 0.0, -1.0))
+
+
 I2RT_GRIPPER_FORCE_LIMIT_N = 50.0  # the gripper force limit that i2rt's get_yam_robot opens a chain with
 
 
 def _gripper_chain(monkeypatch, stop_at: float = OBJECT_AT_RAD, start_at: float = GRIPPER_OPEN_RAD):
     """i2rt's hardware chain over ``GripperMotors``, with the gripper force limit of i2rt's ``get_yam_robot``. Its
     control thread is stopped, so each ``update`` runs one cycle."""
-    motor_chain_robot = pytest.importorskip('i2rt.robots.motor_chain_robot')
+    from i2rt.robots import motor_chain_robot  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
     motors = GripperMotors(stop_at, start_at)
     monkeypatch.setattr('i2rt.robots.utils.time', types.SimpleNamespace(time=lambda: motors.now))
     monkeypatch.setattr(yam, '_limit_gripper', functools.partial(yam._limit_gripper, now=lambda: motors.now))
@@ -4162,12 +4984,18 @@ def _gripper_chain(monkeypatch, stop_at: float = OBJECT_AT_RAD, start_at: float 
         gripper_limits=np.array([0.0, GRIPPER_OPEN_RAD]),
         joint_limits=np.array([[-3.0, 3.0]] * 6),
         kp=np.array([10.0] * 6 + [GRIPPER_KP]),  # i2rt's kp and kd for the gripper motor
-        kd=np.array([1.0] * 6 + [0.5]),
+        kd=np.array([1.0] * 6 + [GRIPPER_KD]),
         limit_gripper_force=I2RT_GRIPPER_FORCE_LIMIT_N,
         zero_gravity_mode=False,
     )
     chain.close()
-    motors.restart()
+    # The control thread ran a number of updates that changes from run to run. A clock past their stamps keeps each
+    # run the same. On a rig the chain runs at rest before the gripper closes, so one window of updates at rest fills
+    # the effort window of the limiter.
+    motors.now = 1e4
+    for _ in range(round(STALL_WINDOW_S / motors.STEP_S)):
+        chain.update()
+    motors.forget()
     return chain, motors
 
 
@@ -4203,16 +5031,45 @@ def _i2rt_alone(monkeypatch, grip: float, **gripper) -> GripperMotors:
     return motors
 
 
-def test_the_gripper_force_cap_holds_before_and_after_i2rt_finds_a_stall(monkeypatch):
-    """i2rt's limiter replaces the gripper target once it finds a stall, so a cap on the target sent to i2rt is lost."""
+@pytest.mark.extra('yam')
+def test_i2rt_finds_no_stall_in_an_uncapped_close_before_the_fingers_meet_the_object(monkeypatch):
+    """i2rt's limiter replaces the gripper target once it finds a stall."""
+    motors = _i2rt_alone(monkeypatch, CHAIN_CLOSED)
+    contact = motors.at_object.index(True)
+    targets = np.stack(motors.commands)[:, 1, 6]
+    assert np.all(targets[:contact] == 0.0)
+    assert np.any(targets[contact:] != 0.0)
+
+
+@pytest.mark.extra('yam')
+def test_the_gripper_force_cap_holds_away_from_contact_before_and_after_i2rt_finds_a_stall(monkeypatch):
     _, motors = _squeeze(monkeypatch, SQUEEZE_CAP_N)
+    contact = motors.at_object.index(True)
+    held = contact + 1  # The driver sees the contact reply when it computes this command.
     stall = motors.first_stall_step()
     assert stall is not None, 'the squeeze did not reach the stall of i2rt'
+    assert held < stall
     closing = motors.closing_torques()
-    assert np.max(closing[:stall]) <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9
-    assert np.max(closing[stall:]) <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9
+    assert np.max(closing[:contact]) <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9
+    assert np.max(closing[held:]) <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9
 
 
+@pytest.mark.extra('yam')
+def test_with_no_grasp_tuning_the_contact_command_passes_the_force_cap_by_at_most_the_damping_of_the_last_moving_reply(
+    monkeypatch,
+):
+    """The driver caps the closing torque at the state of the last reply, where the damping opposes the moving motor.
+    The motor stops at contact, and the contact command loses that damping. So its torque can pass the cap by that
+    damping."""
+    _, motors = _squeeze(monkeypatch, SQUEEZE_CAP_N)
+    contact = motors.at_object.index(True)
+    cap_nm = _gripper_torque_nm(SQUEEZE_CAP_N)
+    closing = motors.closing_torques()
+    assert closing[contact] <= cap_nm + GRIPPER_KD * -motors.velocities[contact - 1] + 1e-9
+    assert closing[contact + 1] == pytest.approx(cap_nm)
+
+
+@pytest.mark.extra('yam')
 def test_the_gripper_force_cap_leaves_the_commands_of_the_arm_motors_alone(monkeypatch):
     _, capped = _squeeze(monkeypatch, SQUEEZE_CAP_N)
     _, plain = _squeeze(monkeypatch, None)
@@ -4220,6 +5077,7 @@ def test_the_gripper_force_cap_leaves_the_commands_of_the_arm_motors_alone(monke
     np.testing.assert_array_equal(np.stack(capped.commands)[:, :, :6], np.stack(plain.commands)[:, :, :6])
 
 
+@pytest.mark.extra('yam')
 def test_a_gripper_force_cap_of_zero_sends_the_commands_of_i2rt(monkeypatch):
     _, zero = _squeeze(monkeypatch, 0.0)
     plain, motors = _gripper_chain(monkeypatch)
@@ -4227,6 +5085,7 @@ def test_a_gripper_force_cap_of_zero_sends_the_commands_of_i2rt(monkeypatch):
     np.testing.assert_array_equal(np.stack(zero.commands), np.stack(motors.commands))
 
 
+@pytest.mark.extra('yam')
 def test_the_gripper_force_cap_leaves_an_opening_gripper_alone(monkeypatch):
     commands = []
     for cap in (SQUEEZE_CAP_N, None):
@@ -4254,16 +5113,20 @@ def _close_s(chain, motors: GripperMotors) -> float:
     raise AssertionError('the gripper did not close')
 
 
-def test_a_capped_gripper_closes_on_nothing_about_as_fast_as_an_uncapped_one(monkeypatch):
-    """The cap limits the sum of the position torque and the damping torque. A cap on the position torque alone lets
-    the damping of a fast close take most of the drive."""
-    assert _free_close_s(monkeypatch, SQUEEZE_CAP_N) <= 1.1 * _free_close_s(monkeypatch, None)
+@pytest.mark.extra('yam')
+def test_with_no_grasp_tuning_a_lower_gripper_force_cap_closes_on_nothing_slower_and_no_cap_closes_fastest(monkeypatch):
+    """The driver caps the closing torque at the state of the last reply, and the motor runs ahead of that state. So
+    the position torque falls as the close speeds up, and a lower cap stops the close at a lower speed."""
+    close_s = [_free_close_s(monkeypatch, cap_n) for cap_n in (5.0, 10.0, SQUEEZE_CAP_N, None)]
+    assert np.all(np.diff(close_s) < 0), close_s
 
 
+@pytest.mark.extra('yam')
 def test_after_a_touch_the_hold_force_caps_the_closing_torque_before_and_after_i2rt_finds_a_stall(monkeypatch):
     """i2rt's limiter replaces the gripper target once it finds a stall, so a cap on the target sent to i2rt is lost."""
     _, motors = _squeeze(monkeypatch, SQUEEZE_CAP_N, DEFAULT_GRASP)
-    held = motors.at_object.index(True) + round(0.002 / motors.STEP_S)
+    contact = motors.at_object.index(True)
+    held = contact + 1  # The driver sees the contact reply when it computes this command.
     stall = motors.first_stall_step()
     assert stall is not None, 'the squeeze did not reach the stall of i2rt'
     assert held < stall
@@ -4272,43 +5135,89 @@ def test_after_a_touch_the_hold_force_caps_the_closing_torque_before_and_after_i
     assert np.max(closing[stall:]) <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9
 
 
+@pytest.mark.extra('yam')
+@pytest.mark.parametrize('past_rad', [0.03, 0.1, 0.25])
+def test_after_a_touch_the_hold_force_caps_a_close_to_a_request_a_little_past_the_object(monkeypatch, past_rad):
+    """The target reaches the request before the fingers meet the object. At 0.03 rad past the object, the fingers meet
+    it with less than the touch effort."""
+    chain, motors = _gripper_chain(monkeypatch)
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    _run(chain, motors, (OBJECT_AT_RAD - past_rad) / GRIPPER_OPEN_RAD, seconds=1.0)
+    contact = motors.at_object.index(True)
+    assert np.max(motors.closing_torques()[contact + 1 :]) <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9
+
+
+@pytest.mark.extra('yam')
+@pytest.mark.parametrize('stroke_s', [8.0, 32.0])
+def test_after_a_touch_the_hold_force_caps_a_slow_close(monkeypatch, stroke_s):
+    """The fingers meet the object with less than the touch effort, and the motor stands. Then i2rt's limiter finds a
+    stall, and its target falls behind the target that the grasp sent and moves on."""
+    start_at = OBJECT_AT_RAD + 0.1
+    chain, motors = _gripper_chain(monkeypatch, start_at=start_at)
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    grip = start_at / GRIPPER_OPEN_RAD
+    for _ in range(round(1.5 / motors.STEP_S)):
+        grip = max(CHAIN_CLOSED, grip - motors.STEP_S / stroke_s)
+        chain.command_joint_pos(np.append(ARM_TARGET, grip))
+        chain.update()
+    contact, stall = motors.at_object.index(True), motors.first_stall_step()
+    assert stall is not None, 'the close did not reach the stall of i2rt'
+    assert np.max(motors.closing_torques()[contact + 1 :]) <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9
+
+
+@pytest.mark.extra('yam')
+def test_the_default_grasp_rate_bounds_the_torque_that_a_close_asks_for_at_contact(monkeypatch):
+    """At the close rate the position torque balances the damping and the friction of the moving motor. The motor
+    stops at contact, and that position torque stays."""
+    _, motors = _squeeze(monkeypatch, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    contact = motors.at_object.index(True)
+    closing = motors.closing_torques()
+    close_rad_s = DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD
+    assert closing[contact] <= 1.1 * (GRIPPER_KD * close_rad_s + GripperMotors.FRICTION_NM)
+    # i2rt's limiter finds a stall in the contact reply, and its target asks for less than the hold cap.
+    assert closing[contact + 1] <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9
+
+
 LAUNCH_STEPS = round(DEFAULT_GRASP.launch_s / GripperMotors.STEP_S)
-# The most closing torque that a close may ask for after its launch at an object: one step of the close rate past the
-# hold torque, until the effort shows the touch.
-START_AT_OBJECT_NM = _gripper_torque_nm(SQUEEZE_CAP_N) + (
-    GRIPPER_KP * DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD * GripperMotors.STEP_S
-)
+LOW_HOLD_CAP_N = 10.0
+FREE_CLOSE_REL_TOL = 0.15
 
 
-def test_a_close_again_after_a_hold_squeezes_the_object_not_much_harder_than_the_hold(monkeypatch):
+def _assert_launch_and_hold_torques(motors: GripperMotors, start: int = 0) -> None:
+    contact = motors.at_object.index(True, start) - start
+    assert 0 < contact < LAUNCH_STEPS
+    closing = motors.closing_torques()[start:]
+    hold_nm = _gripper_torque_nm(SQUEEZE_CAP_N)
+    assert np.max(np.delete(closing, contact)) <= hold_nm + 1e-9
+    assert closing[-1] == pytest.approx(hold_nm)
+
+
+@pytest.mark.extra('yam')
+def test_a_close_again_after_a_hold_limits_the_launch_and_hold_torques(monkeypatch):
     chain, motors = _squeeze(monkeypatch, SQUEEZE_CAP_N, DEFAULT_GRASP)
     _run(chain, motors, (OBJECT_AT_RAD + 0.1) / GRIPPER_OPEN_RAD, seconds=0.1)
     again = len(motors.asked)
     _run(chain, motors, CHAIN_CLOSED, seconds=1.0)
-    closing = motors.closing_torques()[again:]
-    assert np.max(closing[:LAUNCH_STEPS]) <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9
-    assert np.max(closing) <= START_AT_OBJECT_NM + 1e-9
-    assert closing[-1] == pytest.approx(_gripper_torque_nm(SQUEEZE_CAP_N))
+    _assert_launch_and_hold_torques(motors, again)
 
 
-@pytest.mark.parametrize('away_rad', [0.02, 0.3])
-def test_a_first_close_near_an_object_squeezes_it_not_much_harder_than_the_hold(monkeypatch, away_rad):
+@pytest.mark.extra('yam')
+@pytest.mark.parametrize('away_rad', [0.005, 0.02, 0.2])
+def test_a_first_close_near_an_object_limits_the_launch_and_hold_torques(monkeypatch, away_rad):
     chain, motors = _gripper_chain(monkeypatch, start_at=OBJECT_AT_RAD + away_rad)
     _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
     _run(chain, motors, CHAIN_CLOSED, seconds=1.0)
-    assert motors.at_object.index(True) < LAUNCH_STEPS
-    closing = motors.closing_torques()
-    assert np.max(closing[:LAUNCH_STEPS]) <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9
-    assert np.max(closing) <= START_AT_OBJECT_NM + 1e-9
-    assert closing[-1] == pytest.approx(_gripper_torque_nm(SQUEEZE_CAP_N))
+    _assert_launch_and_hold_torques(motors)
 
 
+@pytest.mark.extra('yam')
 def test_the_grasp_leaves_the_commands_of_the_arm_motors_alone(monkeypatch):
     _, held = _squeeze(monkeypatch, SQUEEZE_CAP_N, DEFAULT_GRASP)
     plain = _i2rt_alone(monkeypatch, CHAIN_CLOSED)
     np.testing.assert_array_equal(np.stack(held.commands)[:, :, :6], np.stack(plain.commands)[:, :, :6])
 
 
+@pytest.mark.extra('yam')
 @pytest.mark.parametrize('cap_n', [None, 0.0])
 def test_with_no_gripper_force_cap_i2rt_holds_an_object_with_its_own_force_limit(monkeypatch, cap_n):
     _, motors = _squeeze(monkeypatch, cap_n, DEFAULT_GRASP)
@@ -4317,6 +5226,7 @@ def test_with_no_gripper_force_cap_i2rt_holds_an_object_with_its_own_force_limit
     assert motors.closing_torques()[-1] == pytest.approx(hold_nm, rel=0.02)
 
 
+@pytest.mark.extra('yam')
 def test_the_grasp_leaves_an_opening_gripper_alone(monkeypatch):
     chain, opened = _gripper_chain(monkeypatch, stop_at=0.0, start_at=0.0)
     _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
@@ -4333,12 +5243,15 @@ def _free_close(monkeypatch, gripper_force_cap_n: float | None, grasp_tuning: Gr
     return motors
 
 
+@pytest.mark.extra('yam')
 @pytest.mark.parametrize('rate', [1.0, 2.0])
 def test_a_gripper_closes_on_nothing_in_about_a_stroke_over_its_close_rate(monkeypatch, rate):
-    closed_s = _free_close_s(monkeypatch, SQUEEZE_CAP_N, GraspTuning(close_rate_per_s=rate))
-    assert closed_s == pytest.approx(1 / rate, rel=0.15)
+    tuning = GraspTuning(close_rate_per_s=rate)
+    closed_s = _free_close_s(monkeypatch, SQUEEZE_CAP_N, tuning)
+    assert (1 - FREE_CLOSE_REL_TOL) / rate <= closed_s <= (1 + FREE_CLOSE_REL_TOL) / rate + tuning.launch_s
 
 
+@pytest.mark.extra('yam')
 @pytest.mark.parametrize('cap_n', [SQUEEZE_CAP_N, None])
 def test_a_closing_gripper_motor_runs_not_much_faster_than_the_close_rate(monkeypatch, cap_n):
     tuning = GraspTuning(close_rate_per_s=2.0)
@@ -4347,6 +5260,7 @@ def test_a_closing_gripper_motor_runs_not_much_faster_than_the_close_rate(monkey
     assert np.max(_i2rt_alone(monkeypatch, CHAIN_CLOSED, stop_at=0.0).closing_speeds()) > 1.3 * rate_rad_s
 
 
+@pytest.mark.extra('yam')
 def test_a_stalled_control_thread_moves_the_gripper_target_10_ms_of_the_close_rate_at_most_when_it_wakes(monkeypatch):
     chain, motors = _gripper_chain(monkeypatch, stop_at=0.0)
     _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
@@ -4357,29 +5271,48 @@ def test_a_stalled_control_thread_moves_the_gripper_target_10_ms_of_the_close_ra
     assert before - after <= DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD * 0.01 + 1e-9
 
 
-LAUNCH_TOUCH = GraspTuning(touch_effort_nm=0.4)
-LAUNCH_HOLD_N = 10.0
+def _assert_free_close_with_the_default_grasp(chain, motors: GripperMotors) -> None:
+    start = len(motors.efforts)
+    limit_s = (1 + FREE_CLOSE_REL_TOL) / DEFAULT_GRASP.close_rate_per_s + DEFAULT_GRASP.launch_s
+    assert _close_s(chain, motors) <= limit_s
+    closing_efforts = -np.asarray(motors.efforts[start + LAUNCH_STEPS :])
+    assert np.max(closing_efforts) < DEFAULT_GRASP.touch_effort_nm
 
 
-def test_the_effort_of_a_launch_from_rest_does_not_read_as_a_touch(monkeypatch):
-    uncapped = _free_close(monkeypatch, None, LAUNCH_TOUCH)
-    assert np.max(-np.asarray(uncapped.efforts[LAUNCH_STEPS:])) <= LAUNCH_TOUCH.touch_effort_nm
-    capped = _free_close(monkeypatch, LAUNCH_HOLD_N, LAUNCH_TOUCH)
-    np.testing.assert_array_equal(np.stack(capped.commands), np.stack(uncapped.commands))
-    no_launch = dataclasses.replace(LAUNCH_TOUCH, launch_s=0.0)
-    uncapped_commands, capped_commands = (
-        np.stack(_free_close(monkeypatch, cap_n, no_launch).commands) for cap_n in (None, LAUNCH_HOLD_N)
-    )
-    assert not np.array_equal(uncapped_commands, capped_commands)
+@pytest.mark.extra('yam')
+@pytest.mark.parametrize('friction_nm, cap_n', [(0.3, LOW_HOLD_CAP_N), (0.3, 1.0), (0.4, 5.0), (0.4, LOW_HOLD_CAP_N)])
+def test_a_low_hold_force_leaves_a_free_close_near_the_default_close_rate(monkeypatch, friction_nm, cap_n):
+    """At 1 N, and at 5 N against 0.4 Nm of friction, the hold is near or below the friction. The launch then leaves
+    the motor slow or at rest."""
+    monkeypatch.setattr(GripperMotors, 'FRICTION_NM', friction_nm)
+    chain, motors = _gripper_chain(monkeypatch, stop_at=0.0)
+    _opened_by_a_driver(chain, cap_n, DEFAULT_GRASP)
+    _assert_free_close_with_the_default_grasp(chain, motors)
+
+
+@pytest.mark.extra('yam')
+def test_under_a_hold_below_the_friction_a_close_that_pauses_reads_a_touch_and_stops(monkeypatch):
+    """The rest cap stops the free motor short of the request where it pauses. That stop reads as a stop at an
+    object, and the touch holds the motor until the request opens."""
+    monkeypatch.setattr(GripperMotors, 'FRICTION_NM', 0.4)
+    chain, motors = _gripper_chain(monkeypatch, stop_at=0.0)
+    _opened_by_a_driver(chain, 5.0, DEFAULT_GRASP)
+    _run(chain, motors, 0.5, seconds=1.0)
+    paused_at = motors.pos[6]
+    _run(chain, motors, CHAIN_CLOSED, seconds=1.0)
+    assert motors.pos[6] == pytest.approx(paused_at)
 
 
 HOLD_NM = DEFAULT_GRASP.touch_effort_nm / 2
 TOUCHING_EFFORT_NM = -2 * DEFAULT_GRASP.touch_effort_nm  # past the touch effort; a closing effort is negative
+BELOW_TOUCH_EFFORT_NM = -0.9 * DEFAULT_GRASP.touch_effort_nm
+# a close at the close rate; a closing speed is negative
+CLOSING_DQ = -DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD
 
 
-def _asked_nm(grasp: Grasp, now: float, effort: float = 0.0, request: float = 0.0) -> float:
+def _asked_nm(grasp: Grasp, now: float, effort: float = 0.0, request: float = 0.0, dq: float = 0.0) -> float:
     """The closing torque that the P-D loop asks for at the target of ``grasp``, with the motor at the object."""
-    target = grasp.target(now, OBJECT_AT_RAD, request, effort, GRIPPER_KP, 0.0, HOLD_NM)
+    target = grasp.target(now, OBJECT_AT_RAD, dq, request, effort, GRIPPER_KP, 0.0, HOLD_NM)
     return -GRIPPER_KP * (target - OBJECT_AT_RAD)
 
 
@@ -4393,11 +5326,11 @@ def _held_grasp() -> tuple[Grasp, float]:
 
 
 def _close_after(grasp: Grasp, now: float, request: float) -> list[float]:
-    """Send ``request`` to ``grasp`` at ``now``. Then close for longer than a launch, with an effort below the touch
-    effort, and return the closing torques of that close."""
+    """Send ``request`` to ``grasp`` at ``now``. Then close for longer than a launch at the close rate, with an effort
+    below the touch effort, and return the closing torques of that close."""
     _asked_nm(grasp, now, request=request)
     steps = range(1, LAUNCH_STEPS + 5)
-    return [_asked_nm(grasp, now + step * GripperMotors.STEP_S, effort=-HOLD_NM) for step in steps]
+    return [_asked_nm(grasp, now + step * GripperMotors.STEP_S, -HOLD_NM, dq=CLOSING_DQ) for step in steps]
 
 
 def test_a_grasp_keeps_its_hold_when_the_request_falls_a_little_behind_the_motor():
@@ -4417,7 +5350,7 @@ def test_a_closing_effort_in_the_launch_does_not_read_as_a_touch():
     _asked_nm(grasp, 0.0)
     _asked_nm(grasp, DEFAULT_GRASP.launch_s / 2, TOUCHING_EFFORT_NM)
     after_launch = (LAUNCH_STEPS + 1) * GripperMotors.STEP_S
-    assert _asked_nm(grasp, after_launch) > HOLD_NM + 1e-9
+    assert _asked_nm(grasp, after_launch, dq=CLOSING_DQ) > HOLD_NM + 1e-9
     assert _asked_nm(grasp, after_launch + GripperMotors.STEP_S, TOUCHING_EFFORT_NM) == pytest.approx(HOLD_NM)
 
 
@@ -4425,36 +5358,81 @@ def test_a_close_that_pauses_and_goes_on_reads_its_new_launch_as_no_touch():
     grasp, step = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD), GripperMotors.STEP_S
     q, now, paused_at = GRIPPER_OPEN_RAD, 0.0, GRIPPER_OPEN_RAD - 1.0
     while q > paused_at:
-        q = grasp.target(now, q, paused_at, 0.0, GRIPPER_KP, 0.0, HOLD_NM)  # the fingers follow the target
+        q = grasp.target(now, q, CLOSING_DQ, paused_at, 0.0, GRIPPER_KP, 0.0, HOLD_NM)  # the fingers follow the target
         now += step
     for _ in range(round(1.0 / step)):
-        grasp.target(now, q, paused_at, 0.0, GRIPPER_KP, 0.0, HOLD_NM)
+        grasp.target(now, q, 0.0, paused_at, 0.0, GRIPPER_KP, 0.0, HOLD_NM)
         now += step
     target = q
     for i in range(LAUNCH_STEPS + 5):
-        effort = TOUCHING_EFFORT_NM if i < LAUNCH_STEPS // 2 else 0.0  # the launch from rest, then a free close
-        target = grasp.target(now, q, 0.0, effort, GRIPPER_KP, 0.0, HOLD_NM)
+        # the launch from rest, then a free close
+        effort, dq = (TOUCHING_EFFORT_NM, 0.0) if i < LAUNCH_STEPS // 2 else (0.0, CLOSING_DQ)
+        target = grasp.target(now, q, dq, 0.0, effort, GRIPPER_KP, 0.0, HOLD_NM)
         now += step
     assert -GRIPPER_KP * (target - q) > HOLD_NM + 1e-9
 
 
-def _close_again_on_nothing(monkeypatch, gripper_force_cap_n: float | None) -> np.ndarray:
-    chain, motors = _gripper_chain(monkeypatch)
-    _opened_by_a_driver(chain, gripper_force_cap_n, LAUNCH_TOUCH)
-    _run(chain, motors, CHAIN_CLOSED, seconds=1.0)
+def test_the_grasp_reads_a_touch_while_the_target_rests():
+    """The target can reach a request a little past the object before the fingers meet the object. i2rt's limiter can
+    then find a stall in the contact reply, and its target steps behind the target that the grasp sent."""
+    grasp, step = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD), GripperMotors.STEP_S
+    past_object = OBJECT_AT_RAD - 0.01
+    for i in range(LAUNCH_STEPS + 5):
+        _asked_nm(grasp, i * step, request=past_object)
+    touched = (LAUNCH_STEPS + 5) * step
+    assert _asked_nm(grasp, touched, TOUCHING_EFFORT_NM, request=OBJECT_AT_RAD + 0.001) <= HOLD_NM + 1e-9
+    closing = _close_after(grasp, touched + step, request=0.0)
+    assert max(closing) <= HOLD_NM + 1e-9
+
+
+def test_a_target_that_rests_before_a_touch_asks_for_the_hold_or_less_at_any_motor_speed():
+    """The speed in a reply can show the motor still moving after it stopped."""
+    grasp, now = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD), 0.0
+    past_object = OBJECT_AT_RAD - 2 * HOLD_NM / GRIPPER_KP  # the P-D loop asks for twice the hold at this target
+    while grasp.target(now, OBJECT_AT_RAD, CLOSING_DQ, past_object, 0.0, GRIPPER_KP, 0.0, HOLD_NM) != past_object:
+        now += GripperMotors.STEP_S
+        assert now < 1.0, 'the target did not reach the request'
+    steps = range(1, 3 * LAUNCH_STEPS)
+    closing = [_asked_nm(grasp, now + i * GripperMotors.STEP_S, request=past_object, dq=CLOSING_DQ) for i in steps]
+    assert max(closing) <= HOLD_NM + 1e-9
+
+
+def _closing_after_a_stop(launch_dq: float, tuning: GraspTuning = DEFAULT_GRASP) -> list[float]:
+    """The closing torques of a close to closed that runs three launches long, with the motor at the object and an
+    effort below the touch effort. The motor speed is ``launch_dq`` in the launch, and 0 after it."""
+    grasp = Grasp(tuning, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    speeds = [launch_dq if i <= LAUNCH_STEPS else 0.0 for i in range(3 * LAUNCH_STEPS)]
+    return [_asked_nm(grasp, i * GripperMotors.STEP_S, BELOW_TOUCH_EFFORT_NM, dq=dq) for i, dq in enumerate(speeds)]
+
+
+def test_a_motor_that_stands_after_it_moved_reads_a_touch_when_it_would_pass_the_hold():
+    """A slow motor meets an object with less than the touch effort."""
+    assert max(_closing_after_a_stop(CLOSING_DQ)) <= HOLD_NM + 1e-9
+
+
+def test_a_motor_that_never_moved_in_its_close_reads_no_touch_after_the_launch():
+    """Its friction can hold it, and it then needs more than the hold to move."""
+    assert _closing_after_a_stop(0.0)[-1] > HOLD_NM + 1e-9
+
+
+def test_a_stand_speed_of_zero_reads_no_touch_when_the_motor_stands():
+    tuning = dataclasses.replace(DEFAULT_GRASP, stand_speed_rad_s=0.0)
+    assert _closing_after_a_stop(CLOSING_DQ, tuning)[-1] > HOLD_NM + 1e-9
+
+
+@pytest.mark.extra('yam')
+def test_an_opened_gripper_closes_again_on_nothing_near_the_default_close_rate(monkeypatch):
+    chain, motors = _squeeze(monkeypatch, LOW_HOLD_CAP_N, DEFAULT_GRASP)
+    assert motors.closing_torques()[-1] == pytest.approx(_gripper_torque_nm(LOW_HOLD_CAP_N))
     _run(chain, motors, CHAIN_OPEN, seconds=1.0)
-    motors.stop_at, start = 0.0, len(motors.commands)
-    _run(chain, motors, CHAIN_CLOSED, seconds=1.5)
-    return np.stack(motors.commands[start:])
+    assert motors.pos[6] == pytest.approx(GRIPPER_OPEN_RAD, abs=0.05)
+    motors.stop_at = 0.0
+    _assert_free_close_with_the_default_grasp(chain, motors)
 
 
-def test_an_opened_gripper_closes_again_with_no_hold_cap_until_a_new_touch(monkeypatch):
-    np.testing.assert_array_equal(
-        _close_again_on_nothing(monkeypatch, LAUNCH_HOLD_N), _close_again_on_nothing(monkeypatch, None)
-    )
-
-
-@pytest.mark.parametrize('field', ['close_rate_per_s', 'touch_effort_nm', 'launch_s', 'open_margin_rad'])
+@pytest.mark.parametrize(
+    'field', ['close_rate_per_s', 'touch_effort_nm', 'launch_s', 'open_margin_rad', 'stand_speed_rad_s']
+)
 @pytest.mark.parametrize('value', [-1.0, math.nan, math.inf])
 def test_a_grasp_tuning_value_that_is_negative_or_not_finite_is_refused(field, value):
     with pytest.raises(ValueError, match=field):
@@ -4467,13 +5445,14 @@ def test_a_grasp_tuning_close_rate_or_touch_effort_of_zero_is_refused(field):
         GraspTuning(**{field: 0.0})
 
 
+@pytest.mark.extra('yam')
 def test_a_gripper_force_cap_from_its_input_is_in_force_before_the_next_command(monkeypatch):
     """The control thread of i2rt can take a command before the driver goes on, so the cap goes in force first."""
-    chain, motors = _gripper_chain(monkeypatch)
+    chain, motors = _gripper_chain(monkeypatch, start_at=OBJECT_AT_RAD)
     rig = Rig(gripper_force_cap_n=None)
     rig.driver._connect = lambda channel, sim, compensation: chain
     next(rig.loop)
-    _run(chain, motors, CHAIN_CLOSED, seconds=0.3)
+    _run(chain, motors, CHAIN_CLOSED, seconds=STALL_WINDOW_S + 2 * motors.STEP_S)
     assert motors.closing_torques()[-1] > _gripper_torque_nm(SQUEEZE_CAP_N)
     send = chain.command_joint_pos
 
@@ -4488,6 +5467,7 @@ def test_a_gripper_force_cap_from_its_input_is_in_force_before_the_next_command(
     rig.loop.close()
 
 
+@pytest.mark.extra('yam')
 def test_the_arm_meta_carries_the_gripper_force_cap_that_the_chain_runs(monkeypatch):
     chain, _ = _gripper_chain(monkeypatch)
     rig = Rig(gripper_force_cap_n=SQUEEZE_CAP_N)
@@ -4501,6 +5481,7 @@ def test_the_arm_meta_carries_the_gripper_force_cap_that_the_chain_runs(monkeypa
     rig.loop.close()
 
 
+@pytest.mark.extra('yam')
 def test_the_arm_meta_names_the_stall_force_of_i2rts_gripper_limiter_with_no_cap(monkeypatch):
     """i2rt's limiter holds a stalled gripper with its own force whatever the cap, so a meta with no cap names it."""
     chain, _ = _gripper_chain(monkeypatch)
@@ -4513,6 +5494,7 @@ def test_the_arm_meta_names_the_stall_force_of_i2rts_gripper_limiter_with_no_cap
     rig.loop.close()
 
 
+@pytest.mark.extra('yam')
 def test_the_arm_meta_names_a_gripper_force_cap_sent_during_a_blocking_move(world, monkeypatch):
     chain, _ = _gripper_chain(monkeypatch)
     rig = Rig(gripper_force_cap_n=SQUEEZE_CAP_N)
@@ -4545,6 +5527,7 @@ def test_a_gripper_force_cap_input_that_is_not_a_finite_force_parks_releases_and
     assert rig.vendor.closed
 
 
+@pytest.mark.extra('yam')
 def test_the_yam_configs_give_each_gripper_its_force_cap(monkeypatch):
     single = roboarm_cfg.yam.override(gripper_force_cap_n=15.0).instantiate()
     bimanual = embodiment_cfg.yam_bimanual.override(cameras={}, gripper_force_cap_n=15.0).instantiate()
@@ -4559,6 +5542,7 @@ def test_the_yam_configs_give_each_gripper_its_force_cap(monkeypatch):
         rig.loop.close()
 
 
+@pytest.mark.extra('yam')
 def test_only_the_yambox_config_gives_each_gripper_a_rate_limited_close_and_a_force_cap(monkeypatch):
     bimanual = embodiment_cfg.yam_bimanual.override(cameras={}).instantiate()
     yambox = embodiment_cfg.yam_bimanual_yambox.override(cameras={}, **{'grasp_tuning.right.close_rate_per_s': 1.0})
@@ -4584,7 +5568,9 @@ def test_only_the_yambox_config_gives_each_gripper_a_rate_limited_close_and_a_fo
     slow_right = dataclasses.replace(DEFAULT_GRASP, close_rate_per_s=1.0)
     assert tunings == [None] * 4 + [dataclasses.asdict(DEFAULT_GRASP), dataclasses.asdict(slow_right)]
     assert close_s[:4] == [i2rt_s] * 4
-    assert close_s[4:] == [pytest.approx(1 / DEFAULT_GRASP.close_rate_per_s, rel=0.15), pytest.approx(1.0, rel=0.15)]
+    for closed_s, tuning in zip(close_s[4:], (DEFAULT_GRASP, slow_right), strict=True):
+        rate = tuning.close_rate_per_s
+        assert (1 - FREE_CLOSE_REL_TOL) / rate <= closed_s <= (1 + FREE_CLOSE_REL_TOL) / rate + tuning.launch_s
 
 
 @pytest.mark.parametrize(

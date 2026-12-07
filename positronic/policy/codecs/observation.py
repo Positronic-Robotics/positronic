@@ -1,15 +1,17 @@
+import operator
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
-from typing import Any
+from typing import Any, Self
 
 import numpy as np
 from eval_vocabulary.timeline import recording_timeline
+from positronic_model_server import changes_only
 from positronic_model_server.spec import ARGS, NAME, VERSION
 
 from positronic import keys
 from positronic.dataset import Signal, transforms
 from positronic.dataset.episode import Episode
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform, Get, Identity
-from positronic.policy.base import FieldUse
 
 from .base import Codec
 from .metadata import LEROBOT_FEATURES, lerobot_vector
@@ -39,14 +41,74 @@ class SelectObservationFields(Codec):
     def encode(self, data: dict[str, Any]) -> dict[str, Any]:
         return {name: data[source] for name, source in self._mapping.items()}
 
-    def field_use(self, field: str) -> FieldUse:
-        names = [name for name, source in self._mapping.items() if source == field]
-        if not names:
-            return FieldUse.DROPPED
-        return FieldUse.FORWARDED if names == [field] else FieldUse.OTHER
-
     def to_spec(self):
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'mapping': dict(self._mapping)}}
+
+
+FieldComparator = Callable[[Any, Any], bool]
+_FIELD_COMPARATORS: dict[str, FieldComparator] = {'eq': operator.eq, 'array_equal': np.array_equal}
+
+
+class ChangesOnly(Codec):
+    """Encode the initial values of selected top-level fields, then their changes.
+
+    Every input supplies every selected field. Producers leave published values unchanged. Each field compares
+    its last included value with the current one using its comparator (equality by default).
+    Other fields and actions pass through.
+    """
+
+    WIRE_NAME = changes_only.WIRE_NAME
+
+    def __init__(self, fields: Sequence[str], *, comparators: Mapping[str, FieldComparator] | None = None):
+        names = changes_only.retained_field_names(fields)
+        overrides = comparators or {}
+        changes_only.check_comparator_fields(names, overrides)
+        self._comparators = {name: overrides.get(name, operator.eq) for name in names}
+        self._previous: dict[str, Any] = {}
+
+    @classmethod
+    def from_spec_args(cls, **args: Any) -> Self:
+        if 'comparators' in args:
+            names = args['comparators']
+            if not isinstance(names, dict):
+                raise ValueError('ChangesOnly comparators must map field names to comparator names')
+            resolved = {}
+            for field, name in names.items():
+                if not isinstance(name, str) or name not in _FIELD_COMPARATORS:
+                    raise ValueError(f'Unknown ChangesOnly comparator for {field!r}: {name!r}')
+                resolved[field] = _FIELD_COMPARATORS[name]
+            args['comparators'] = resolved
+        return cls(**args)
+
+    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+        encoded = dict(data)
+        changes = {}
+        for name, compare in self._comparators.items():
+            value = data[name]
+            if name in self._previous and compare(self._previous[name], value):
+                del encoded[name]
+            else:
+                changes[name] = value
+        self._previous.update(changes)
+        return encoded
+
+    def decode(self, data: Any) -> Any:
+        return data
+
+    @property
+    def ordered(self) -> bool:
+        return True
+
+    def to_spec(self):
+        overrides = {}
+        for field, compare in self._comparators.items():
+            if compare is operator.eq:
+                continue
+            name = next((name for name, known in _FIELD_COMPARATORS.items() if known is compare), None)
+            if name is None:
+                raise ValueError(f'Comparator for {field!r} has no ChangesOnly wire spec')
+            overrides[field] = name
+        return changes_only.changes_only_spec(list(self._comparators), overrides)
 
 
 class PackFields(Codec):

@@ -1,6 +1,6 @@
 """End-to-end check that the RoboLab env server works: replay recorded demos over the socket.
 
-``validate.py`` checks the command transform's *algebra* in-process. This drives the **real boundary**:
+``droid_validate.py`` checks the command transform's *algebra* in-process. This drives the **real boundary**:
 positronic launches the env-server subprocess (RoboLab's own Isaac Lab interpreter) and replays a recorded
 demo's raw joint-position actions through the actual socket — the ``joint_pos`` path is a bit-identical
 passthrough to the 8-dim ``[q1..q7, gripper]`` action RoboLab's own replay feeds its jointpos env. The gate
@@ -44,12 +44,13 @@ _INSTRUCTION_TYPE = 'default'
 
 def _load_fixture(path: str) -> list[tuple[np.ndarray, dict]]:
     """The ``(actions, initial_state)`` episodes ``make_fixture.py`` packed into a fixture."""
-    data = np.load(path)
+    with np.load(path) as npz:
+        data = dict(npz)
     episodes = []
-    for i in range(sum(k.startswith('actions_') for k in data.files)):
+    for i in range(sum(k.startswith('actions_') for k in data)):
         prefix = f'initial_state_{i}/'
         state: dict = {}
-        for key in data.files:
+        for key in data:
             if key.startswith(prefix):
                 node = state
                 *parents, leaf = key[len(prefix) :].split('/')

@@ -9,7 +9,7 @@ from typing import cast
 import pimm
 from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
-from positronic.drivers.utils import DriverRun, Moves, RecoveryOutcome, grip_setpoint
+from positronic.drivers.utils import DriverRun, Moves, MoveStatus, RecoveryOutcome, grip_setpoint
 
 # pymodbus lives in the `hardware` extra, which the type-check environment does not install.
 with vendor_import('pymodbus', 'Gripper support'):
@@ -130,7 +130,7 @@ class _Gripper(DriverRun[float]):
         self,
         client,
         port: str,
-        sync_move: pimm.calls.ControlSystemHandler[float, None],
+        sync_move: pimm.calls.ControlSystemHandler[float, MoveStatus],
         async_move: pimm.SignalReceiver[float],
         out: pimm.SignalEmitter[float],
         tuning: RobotiqTuning,
@@ -229,7 +229,7 @@ class Robotiq2F(pimm.ControlSystem):
         self._tuning = tuning
         self.grip = pimm.ControlSystemEmitter(self)
         self.target_grip = pimm.ControlSystemReceiver[float](self)
-        self.sync_move = pimm.calls.ControlSystemHandler[float, None](self)
+        self.sync_move = pimm.calls.ControlSystemHandler[float, MoveStatus](self)
         # Answers at once while the bus answers. On a gripper in error it activates the gripper again first.
         self.ready = pimm.calls.ControlSystemHandler[None, None](self)
         # Re-activates the gripper: the fingers stroke fully open and closed, and drop what they hold.
