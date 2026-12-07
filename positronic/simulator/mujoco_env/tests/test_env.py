@@ -366,6 +366,19 @@ def test_the_home_keyframes_of_the_arm_and_gripper_models_set_where_their_joints
     np.testing.assert_allclose(fingers, [0.02, 0.02], atol=1e-9)
 
 
+def test_a_filtered_position_actuator_holds_the_home_joints_from_the_first_step(tmp_path):
+    def filtered_with_home(text: str) -> str:
+        home = '</actuator>\n  <keyframe><key name="home" qpos="0.6 0.5 0.4"/></keyframe>'
+        return text.replace('kv="5"', 'kv="5" timeconst="0.2"').replace('</actuator>', home)
+
+    served = fake_env(_edited_spec(tmp_path, arm_model=filtered_with_home))
+    reset(served)
+    held = _run(served, _action(), 10)[protocol.FRAME_OBS]
+
+    for arm in (_LEFT, _RIGHT):
+        np.testing.assert_allclose(held[protocol.arm_channel(protocol.OBS_JOINT_POS, arm)], [0.6, 0.5, 0.4], atol=0.03)
+
+
 def test_an_action_on_a_channel_that_the_robot_does_not_have_is_refused():
     served = fake_env()
     reset(served)
