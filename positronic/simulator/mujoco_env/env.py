@@ -193,6 +193,11 @@ class _Scene:
             if arm.grip is not None:
                 held = _hold_ctrl(model, np.array([arm.grip.actuator]), data.actuator_length[[arm.grip.actuator]])
                 data.ctrl[arm.grip.actuator] = held[0]
+        # A filtered actuator applies its activation, which `mj_resetData` sets to 0, and not its control value.
+        filtered = np.isin(
+            model.actuator_dyntype, (mujoco.mjtDyn.mjDYN_FILTER.value, mujoco.mjtDyn.mjDYN_FILTEREXACT.value)
+        )
+        data.act[model.actuator_actadr[filtered]] = data.ctrl[filtered]
         mujoco.mj_forward(model, data)
 
     def touched_cubes(self) -> set[str]:
