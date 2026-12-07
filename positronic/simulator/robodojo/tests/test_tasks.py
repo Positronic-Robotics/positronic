@@ -25,6 +25,17 @@ from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
 from positronic.tests.testing_coutils import drive_scheduler
 
 
+def _record(name: str, instruction: str, *, step_limit: int, eval_nums: int) -> dict[str, Any]:
+    return {
+        robodojo_keys.RECORD_NAME: name,
+        protocol.TASK_INSTRUCTION: instruction,
+        robodojo_keys.RECORD_STEP_LIMIT: step_limit,
+        robodojo_keys.RECORD_EVAL_NUMS: eval_nums,
+        robodojo_keys.RECORD_DIMENSION: 'generalization',
+        robodojo_keys.RECORD_CONTROL_DT: 0.04,
+    }
+
+
 class _Listing:
     """The env server's task listing: two tasks of different step limits and episode counts for every spec."""
 
@@ -37,17 +48,6 @@ class _Listing:
             _record('stack_bowls', 'Stack the three bowls together.', step_limit=800, eval_nums=3),
             _record('stack_blocks_by_language', '', step_limit=400, eval_nums=2),
         ]
-
-
-def _record(name: str, instruction: str, *, step_limit: int, eval_nums: int) -> dict[str, Any]:
-    return {
-        robodojo_keys.RECORD_NAME: name,
-        protocol.TASK_INSTRUCTION: instruction,
-        robodojo_keys.RECORD_STEP_LIMIT: step_limit,
-        robodojo_keys.RECORD_EVAL_NUMS: eval_nums,
-        robodojo_keys.RECORD_DIMENSION: 'generalization',
-        robodojo_keys.RECORD_CONTROL_DT: 0.04,
-    }
 
 
 @pytest.fixture
@@ -165,9 +165,24 @@ class _ServedEnv(EnvProtocol):
     def tasks(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
         return [_record('stack_blocks_by_language', '', step_limit=_SERVED_STEP_LIMIT, eval_nums=1)]
 
+    @staticmethod
+    def _raw_obs() -> dict[str, Any]:
+        obs: dict[str, Any] = {}
+        for arm in robodojo_keys.ARMS:
+            obs.update({
+                protocol.arm_channel(protocol.OBS_JOINT_POS, arm): np.zeros(6, dtype=np.float32),
+                protocol.arm_channel(protocol.OBS_JOINT_VEL, arm): np.zeros(6, dtype=np.float32),
+                protocol.arm_channel(protocol.OBS_EEF_POS, arm): np.zeros(3, dtype=np.float32),
+                protocol.arm_channel(protocol.OBS_EEF_QUAT, arm): np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+                protocol.arm_channel(protocol.OBS_GRIP, arm): np.float32(0.0),
+            })
+        for camera in CAMERAS.values():
+            obs[camera] = np.zeros((4, 6, 3), dtype=np.uint8)
+        return obs
+
     def reset(self, token: Any, slots: int | None = None) -> dict[str, Any]:
         self._steps = 0
-        slot = {protocol.FRAME_OBS: _raw_obs(), protocol.FRAME_GOAL: _LAYOUT_TEXT}
+        slot = {protocol.FRAME_OBS: self._raw_obs(), protocol.FRAME_GOAL: _LAYOUT_TEXT}
         return {
             protocol.SLOTS: [slot],
             protocol.FRAME_META: {},
@@ -178,7 +193,7 @@ class _ServedEnv(EnvProtocol):
     def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
         self._steps += 1
         done = self._steps >= _SERVED_STEP_LIMIT
-        slot = {protocol.FRAME_OBS: _raw_obs(), protocol.FRAME_DONE: done, protocol.FRAME_SUCCESS: False}
+        slot = {protocol.FRAME_OBS: self._raw_obs(), protocol.FRAME_DONE: done, protocol.FRAME_SUCCESS: False}
         return {protocol.SLOTS: [slot], protocol.FRAME_CONTROL_DT: 0.04}
 
     def close(self) -> None:
@@ -187,21 +202,6 @@ class _ServedEnv(EnvProtocol):
 
 _SERVED_STEP_LIMIT = 2
 _LAYOUT_TEXT = 'Stack the red block on the blue block.'
-
-
-def _raw_obs() -> dict[str, Any]:
-    obs: dict[str, Any] = {}
-    for arm in robodojo_keys.ARMS:
-        obs.update({
-            protocol.arm_channel(protocol.OBS_JOINT_POS, arm): np.zeros(6, dtype=np.float32),
-            protocol.arm_channel(protocol.OBS_JOINT_VEL, arm): np.zeros(6, dtype=np.float32),
-            protocol.arm_channel(protocol.OBS_EEF_POS, arm): np.zeros(3, dtype=np.float32),
-            protocol.arm_channel(protocol.OBS_EEF_QUAT, arm): np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
-            protocol.arm_channel(protocol.OBS_GRIP, arm): np.float32(0.0),
-        })
-    for camera in CAMERAS.values():
-        obs[camera] = np.zeros((4, 6, 3), dtype=np.uint8)
-    return obs
 
 
 @pytest.fixture
