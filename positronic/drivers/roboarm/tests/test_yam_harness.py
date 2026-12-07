@@ -75,12 +75,12 @@ def test_with_no_guard_a_target_across_the_mid_plane_takes_the_arm_past_it(judge
     assert nearest.source is Source.ARM or any(c.source is Source.ARM for c in verdict.contacts)
 
 
-def test_a_case_frees_its_driver_when_it_returns(driver_refs):
+def test_a_case_frees_its_driver_when_it_returns(added_yam_drivers):
     """The driver holds MuJoCo models in reference cycles. A worker that runs thousands of cases must not keep them."""
     target = command.JointPosition(np.array([-0.3, 1.2, 1.0, 0.0, 0.0, 0.0]))
     case = harness.Case(0, (harness.Step(0.0, harness.Kind.JOINTS, target),), harness.Faults(), duration_s=1.0)
     harness.run_case(case, base_pose=harness.RIGHT_MOUNT)
-    assert [ref() for ref in driver_refs] == [None]
+    assert added_yam_drivers() == 0
 
 
 @pytest.mark.parametrize('seed', range(CASES))

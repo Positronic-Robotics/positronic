@@ -1,14 +1,9 @@
 import gc
-import weakref
-from collections.abc import Iterator
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Iterator
 
 import pytest
 
 import pimm
-
-if TYPE_CHECKING:
-    from positronic.drivers.roboarm.yam import driver as yam
 
 
 @pytest.fixture
@@ -18,19 +13,15 @@ def world():
 
 
 @pytest.fixture
-def driver_refs(monkeypatch) -> Iterator[list[weakref.ref['yam.Robot']]]:
-    """A weak reference to the driver of each run of ``yam_harness`` that starts, with the automatic garbage collector
-    off."""
-    from positronic.drivers.roboarm.tests import yam_harness as harness  # noqa: PLC0415
+def added_yam_drivers() -> Iterator[Callable[[], int]]:
+    """Counts the YAM drivers alive now, less those alive at the start, with the automatic garbage collector off."""
+    from positronic.drivers.roboarm.yam import driver as yam  # noqa: PLC0415
 
-    refs: list[weakref.ref[yam.Robot]] = []
+    def alive() -> int:
+        return sum(isinstance(obj, yam.Robot) for obj in gc.get_objects())
 
-    class RecordedRun(harness._Run):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            refs.append(weakref.ref(self.driver))
-
-    monkeypatch.setattr(harness, '_Run', RecordedRun)
+    gc.collect()
+    at_start = alive()
     gc.disable()
-    yield refs
+    yield lambda: alive() - at_start
     gc.enable()

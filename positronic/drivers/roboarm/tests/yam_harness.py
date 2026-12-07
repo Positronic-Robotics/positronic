@@ -59,9 +59,6 @@ DESK_TOP = HalfSpace(BoxSide.DESK.value, (0.0, 0.0, 1.0), -DESK_Z)
 RIGHT_ARM_SIDES = (MID_PLANE, DESK_TOP)
 SAG_JOINT = 1  # joint 2 carries the arm against gravity
 
-P = ParamSpec('P')
-T = TypeVar('T')
-
 
 @dataclass(frozen=True)
 class Faults:
@@ -358,6 +355,10 @@ class _Run:
             return answer.result()
         except Exception as exc:
             return exc
+
+
+P = ParamSpec('P')
+T = TypeVar('T')
 
 
 def collect_after(run: Callable[P, T]) -> Callable[P, T]:
