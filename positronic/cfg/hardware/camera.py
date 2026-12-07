@@ -40,16 +40,23 @@ FRANKA_LEFT_ZED_SERIAL_ENV = 'FRANKA_LEFT_ZED_SERIAL'
 FRANKA_RIGHT_ZED_SERIAL_ENV = 'FRANKA_RIGHT_ZED_SERIAL'
 
 
-@cfn.config()
-def zed_from_env(serial_env: str, **kwargs):
-    """A ZED camera whose serial number is the value of the environment variable `serial_env`."""
+def _serial_from_env(serial_env: str, serial_name: str) -> str:
+    """The digits of the serial number in the environment variable `serial_env`, leading zeros kept. `serial_name` says
+    which serial it must hold."""
     serial = os.environ.get(serial_env)
     if serial is None or not serial.isdigit():
         found = 'is not set' if serial is None else f'is {serial!r}, which is not a serial number'
         raise RuntimeError(
-            f'{serial_env} {found}. Set {serial_env} in the environment to the serial number of the ZED camera, '
+            f'{serial_env} {found}. Set {serial_env} in the environment to the {serial_name}, '
             f'for example {serial_env}=12345678.'
         )
+    return serial
+
+
+@cfn.config()
+def zed_from_env(serial_env: str, **kwargs):
+    """A ZED camera whose serial number is the value of the environment variable `serial_env`."""
+    serial = _serial_from_env(serial_env, 'serial number of the ZED camera')
     from positronic.drivers.camera.zed import SLCamera
 
     return SLCamera(serial_number=int(serial), **kwargs)
@@ -91,6 +98,36 @@ zed_x_one_right = zed.override(serial_number=303714482, mono=True)
 yambox_zed_x_top = zed.override(serial_number=47582904)
 yambox_zed_x_one_left = zed.override(serial_number=309151692, mono=True)
 yambox_zed_x_one_right = zed.override(serial_number=301008060, mono=True)
+
+
+# A RealSense D405 shows its colour stream as a UVC device, at this link. The serial in the link is the USB serial of
+# the camera, which is not the serial that the RealSense SDK reports. The node index depends on the host's kernel.
+D405_COLOR_DEVICE = (
+    '/dev/v4l/by-id/usb-Intel_R__RealSense_TM__Depth_Camera_405_Intel_R__RealSense_TM__Depth_Camera_405_'
+    '{serial}-video-index4'
+)
+
+
+# The stream of the most common D405 setup of the ABC-130k dataset: 640x480 at 30 fps on all three cameras.
+@cfn.config(device_path_template=D405_COLOR_DEVICE, width=640, height=480, fps=30, pixel_format='YUYV')
+def d405_from_env(serial_env: str, device_path_template: str, width: int, height: int, fps: int, pixel_format: str):
+    """The colour stream of a RealSense D405 whose USB serial is the value of the environment variable `serial_env`.
+
+    The device is ``device_path_template`` with ``{serial}`` replaced by that serial.
+    """
+    serial = _serial_from_env(serial_env, 'USB serial number of the RealSense D405')
+    from positronic.drivers.camera.linux_video import LinuxVideo
+
+    return LinuxVideo(device_path_template.format(serial=serial), width, height, fps, pixel_format)
+
+
+# A YAM station with RealSense D405 cameras: the station's environment names their USB serials.
+YAM_TOP_D405_SERIAL_ENV = 'YAM_TOP_D405_SERIAL'
+YAM_WRIST_LEFT_D405_SERIAL_ENV = 'YAM_WRIST_LEFT_D405_SERIAL'
+YAM_WRIST_RIGHT_D405_SERIAL_ENV = 'YAM_WRIST_RIGHT_D405_SERIAL'
+yam_d405_top = d405_from_env.override(serial_env=YAM_TOP_D405_SERIAL_ENV)
+yam_d405_wrist_left = d405_from_env.override(serial_env=YAM_WRIST_LEFT_D405_SERIAL_ENV)
+yam_d405_wrist_right = d405_from_env.override(serial_env=YAM_WRIST_RIGHT_D405_SERIAL_ENV)
 
 
 @cfn.config()

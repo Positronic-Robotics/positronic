@@ -9,6 +9,7 @@ from positronic_wire.wire import SESSION_PATH, HostPortAddress, UnixSocketAddres
 
 from positronic import keys
 from positronic.policy import RemotePolicy
+from positronic.policy.dagger import Blend, Dagger
 from positronic.teleop.clutch import OperatorPosition
 from positronic.teleop.protocol import DEFAULT_PORT, Arms, default_socket_path, session_query
 from positronic.utils import nebius
@@ -52,6 +53,11 @@ teleop = remote.override(
     infer_timeout=10.0,
 )
 
+dagger = cfn.Config(Dagger, base=remote, manager=teleop)
+# For a simulator only. A released clutch holds the manager's last target, and its mix with the base moves the arm.
+# TODO: Give a hold the weight 1, and check a blend against the step limit in `SwitchHold` (plan PR 18).
+blend = cfn.Config(Blend, base=remote, manager=teleop)
+
 # The views of `cfg.eval.sim.positronic.stack_cubes_collect` that a person teleoperates with, the most useful first.
 TELEOP_COLLECT_CAMERAS = (keys.EXTERIOR_IMAGE, keys.WRIST_UPRIGHT_IMAGE, keys.HANDCAM_RIGHT_IMAGE, keys.WRIST_IMAGE)
 teleop_collect_query = teleop_query.override(
@@ -74,6 +80,11 @@ teleop_yam_query = teleop_query.override(
     operator_position=OperatorPosition.BACK.name, arms=Arms.BIMANUAL.name, cameras=list(TELEOP_YAM_CAMERAS)
 )
 teleop_yam = teleop.override(**{'address.query': teleop_yam_query})
+
+# A person on the Trossen WidowX AI, behind the arm: it reaches away from them over the table. The filter at 5 Hz takes
+# out the shake of the hand, which the arm follows at its control rate.
+teleop_trossen_query = teleop_query.override(operator_position=OperatorPosition.BACK.name, hand_cutoff_hz=5.0)
+teleop_trossen = teleop.override(**{'address.query': teleop_trossen_query})
 
 
 @cfn.config()

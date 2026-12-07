@@ -248,7 +248,7 @@ finetune_server = server_main.override(
 )
 
 # Manual rollout rounds:
-#   uv run --locked python -m positronic.cfg.dataset_viewer rollouts --dataset.base.path=s3://inference/droid_three_way/020926/
+#   uv run --locked python -m positronic.cfg.dataset_viewer rollouts --dataset.base.path=s3://store@inference/droid_three_way/020926/
 rollouts_server = server_main.override(
     dataset=rollouts_ds, ep_table_cfg=rollouts_episodes_table, group_tables={'models': rollouts_by_model}
 )

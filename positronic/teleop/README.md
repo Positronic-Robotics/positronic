@@ -13,16 +13,17 @@ The service runs on the same machine as the run, or on another machine (see
 The service prepares each session until the person presses Ready. Each session declares stock components in its
 client stack:
 - `end_on_field` ends the run when a reply carries the Complete or the Give up of the person;
-- `inference_schedule` asks for one frame at a time; `trajectory_player` plays each reply at once;
+- `hold_latest_commands` emits the latest operator commands on every tick until the next reply replaces them;
 - `change_ee_frame` states the grip point `gripper` as the frame of the pose and of the target of each arm;
 - `observation_codec` sends the task, the pose and the grip of each arm, and the camera images of the robot;
-- `absolute_position_action` turns each reply into a command, or `bimanual_cartesian_action` into one command for each
-  arm of a bimanual session (see [Two arms](#two-arms)), and `end_command` gives the `end` of a reply to `end_on_field`.
+- `absolute_position_action` decodes a pose and grip for one arm. A two-arm session uses two instances in parallel,
+  one for `action.left` and one for `action.right`. `end_command` gives the end of a trial to `end_on_field`.
 - `encode_images` sends each camera image as JPEG. With the session parameter `video_bitrate`, `encode_video` sends
   each camera as an H.264 stream, and the service decodes it.
 
-The service keeps the state of the trial and the clutches. Its replies carry only the target pose and the grip of each
-arm, or the end. So the input of the person stays in the service. No model server gets it.
+The service keeps the state of the trial and the clutches. A frame carries a target pose and grip for each arm under
+control. With all clutches off the frame is empty. The final frame carries only the end of the trial.
+The operator's input stays in the service.
 
 The plain form of the policy works too:
 
@@ -37,10 +38,10 @@ The plain form of the policy works too:
 
 | Device | Browser | Service config | Page |
 |---|---|---|---|
-| iPhone | XR Browser | `--webxr=@positronic.cfg.webxr.iphone` (http) | `http://<laptop>:5005/` |
-| Android phone | Chrome | `--webxr=@positronic.cfg.webxr.android` (https) | `https://<laptop>:5005/` |
-| Meta Quest | Oculus Browser | `--webxr=@positronic.cfg.webxr.oculus` (https, the default) | `https://<laptop>:5005/` |
-| PlayStation VR2 | Chrome on the PC | `--webxr=@positronic.cfg.webxr.psvr2` (https) | `https://localhost:5005/` |
+| iPhone | XR Browser | `--webxr=@positronic.cfg.webxr.iphone` (http) | `http://<laptop>:5005/#key=<key>` |
+| Android phone | Chrome | `--webxr=@positronic.cfg.webxr.android` (https) | `https://<laptop>:5005/#key=<key>` |
+| Meta Quest | Oculus Browser | `--webxr=@positronic.cfg.webxr.oculus` (https, the default) | `https://<laptop>:5005/#key=<key>` |
+| PlayStation VR2 | Chrome on the PC | `--webxr=@positronic.cfg.webxr.psvr2` (https) | `https://localhost:5005/#key=<key>` |
 
 The PlayStation VR2 has no browser of its own. It connects to a PC through the PC adapter and SteamVR, and Chrome on
 that PC opens the page. The address above is for a service that runs on the same PC; on another machine, use its
@@ -48,8 +49,20 @@ address.
 
 The banner of `positronic teleop` prints the URL of the page, and the IPv4 address of each network interface with its
 name. Use the address of the network that the phone or the headset is on. Open port 5005 in the firewall of the
-laptop. With https, the browser warns about the self-signed certificate. [Data Collection](../../docs/data-collection.md) shows
+laptop. The headset video comes over WebRTC on UDP ports that the laptop chooses, so the firewall must also let UDP
+from the headset in.
+
+The URL of the page has the pairing key in its fragment, `#key=<key>`. The page sends controller data and input only
+with the key. A page with no key or a wrong key shows "This page is not paired". The page moves the key from its URL to
+the browser storage, so a reload and later visits to `/` use the stored key. The service keeps the key in a file in the
+temporary directory, one file for each port. So the key stays the same until the temporary directory is cleared, for
+example at a reboot. `--webxr.pairing_key=<key>` sets the key. Over http, the key goes in clear text, so each device on
+the network that sees the traffic can read it.
+ With https, the browser warns about the self-signed certificate. [Data Collection](../../docs/data-collection.md) shows
 how to accept the warning on the Quest.
+The service makes that certificate and its key in the temporary directory, one pair for each port.
+`--webxr.ssl_keyfile=<key> --webxr.ssl_certfile=<cert>` gives a pair of your own. The service refuses a TLS file that
+another user can change, and a key that all users can read.
 
 The robot moves `sensitivity` times the distance of the controller or the phone, and turns as it turns. The phone
 configs set 2, and `oculus` and `psvr2` set 1. `--webxr.sensitivity=<x>` changes it.
@@ -67,6 +80,8 @@ confirms that the person holds the controller. The window on the laptop offers o
 | Control is on | the slider | the trigger | the trigger | the grip |
 | The trial runs | hold **Complete** for 1 s | hold B for 1 s | hold Circle (○) for 1 s | Complete: the episode ends |
 | The trial runs | hold **Hold: Give up** for 1 s | hold the stick for 1 s | hold the stick for 1 s | Give up: the episode ends |
+| An approve request waits | tap **Complete** | press B | press Circle (○) | Yes (see Help requests) |
+| An approve request waits | tap **Hold: Give up** | press the stick | press the stick | No (see Help requests) |
 
 When control comes on, the hand moves the robot from its current pose, so the robot does not jump. A turn of the hand
 turns the gripper about its grip point. When the phone or the controller is not tracked for 0.5 s, control goes off.
@@ -120,8 +135,8 @@ comes also when the window is not open, and the service closes it when the wait 
 plays the sound with `paplay`. The window manager puts the dialog, for example in the top left corner.
 `--notice.sound=<file>` changes the sound, and `--notice=None` turns the notice off.
 
-A run can open a warm-up session before its episodes, with the session parameter `warm_up=true`. A warm-up session
-starts no trial and does not wait for Ready. It opens at once. Only the dialog shows the heads-up: "A run with a teleop
+A run can open a warm-up session before its episodes, with the session header `positronic-session-purpose: warm-up`.
+A warm-up session starts no trial and does not wait for Ready. It opens at once. Only the dialog shows the heads-up: "A run with a teleop
 episode is starting. The episode comes later." The window, the headset and the phone page show "Waiting for a trial".
 The heads-up stays until a trial waits for Ready, or for 30 min at most (`--heads_up_limit`, in seconds). A press of B
 in the heads-up does nothing.
@@ -129,6 +144,38 @@ in the heads-up does nothing.
 A Linux service that runs as a user other than the user at the screen shows the dialog only with `DISPLAY=:0` and an X
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
 only the user at the screen has the sound output.
+
+### Help requests
+
+A run can make the teleop service a helper of a selector, for example the manager of `Dagger`. The base of the
+selector can then ask for help (see [the help doc](../policy/docs/help.md)). `HelpFields` in `protocol.py` is a codec of
+the client stack. It carries two fields:
+
+| Field | Direction | Value |
+|---|---|---|
+| `control.waiting_help` | frame request | The JSON of the `WaitingHelp`: the `Help` that waits and its number `n`. It is absent while no request waits. |
+| `answer` | frame element | An `AnswerPress` with `answer` (`yes` or `no`), `time` and the `n` of the request. The commands keep it as the reserved field `answer`. |
+
+The headset shows the request, and its buttons answer it. The phone page shows no request, but its buttons answer it
+as the table above says. A session in MuJoCo with
+`--policy=.dagger` and a base that asks for help has these steps:
+
+1. Press B: Ready. The trial starts.
+2. The base asks to approve. The robot holds. The headset shows "Help request" on red, the reason of the request, and
+   "Press B: Yes. Press the stick: No".
+3. When the headset loses the connection, the request still waits and the robot still holds.
+4. Press B for Yes, or press the stick for No. The press does not hold, so it does not end the trial. The base gets the
+   answer and drives again.
+5. The base asks for a takeover. The headset shows "Control on: help. Control off: hand back". Press A, and drive.
+6. Press A again to hand back. The base gets the hand back and drives again.
+
+While an approve request waits, a press of B or of the stick is an answer and nothing else. The headset then does not
+show "Hold B: Complete". While no request waits, or while a takeover request waits, each button does what the table
+above says. A press counts only when the next frame request holds the request that the headset showed, with the same
+`n`. Each frame element after a press carries that press, so a dropped element loses no answer. The selector ends only
+the request with the `n` of the press. So a frame element that comes late, after its request ended, answers no other
+request.
+`test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide` in `tests/test_service.py` runs these steps.
 
 ## Cameras
 
@@ -162,9 +209,11 @@ Conversion for training picks its own keys from the recording.
 - A session that sets `video_bitrate` sends each camera as an H.264 stream in place of JPEG. H.264 sends only the
   changes between frames, so each frame request is smaller. Set `video_fps` to the frame rate of the cameras. Such a
   session asks for frames at most `video_fps` times a second, so the target of the robot updates at most that often.
-- `positronic teleop` sends the headset video as H.264 at 30 frames per second and 4 Mbit/s.
-  `--webxr.video_fps=<frames per second>` and `--webxr.video_bitrate=<bits per second>` change them. Lower the bit rate
-  if the video stutters on a slow Wi-Fi. The headset browser decodes the video with WebCodecs.
+- `positronic teleop` sends the headset video at up to 30 frames per second, as one WebRTC video track.
+  `--webxr.video_fps=<frames per second>` changes the frame rate. The bit rate follows the estimate of the headset
+  browser, so a slow Wi-Fi lowers the quality.
+- Each 5 s the service logs the video that the headset page shows: the frames, the age of a frame from the encoder
+  to the page, and the stalls (`Video over WebRTC: ...`).
 
 ## Collect demonstrations in MuJoCo
 
@@ -192,7 +241,7 @@ Conversion for training picks its own keys from the recording.
      on by the trial count (1, 21, 41, ...), or leave out `--eval.seed` to get a random scene for each trial. Use a new
      `--output_dir` for each session too.
 
-3. On the phone, open the page, tap **ENTER VR**, and allow the camera and the motion sensors. Hold the phone upright.
+3. On the phone, open the page URL that the service prints, with its key, tap **ENTER VR**, and allow the camera and the motion sensors. Hold the phone upright.
 4. For each trial:
    1. When the phase line says "Human trial: tap Ready", hold the phone in a working pose and tap
       **Ready**.
@@ -252,6 +301,27 @@ Start `positronic teleop` first, as in MuJoCo.
 
 A rig run uses the same policy, with the eval of the rig in place of `amazon_abc`.
 
+## Collect demonstrations on the Trossen WidowX AI
+
+`teleop_trossen` drives one Trossen WidowX AI arm from the right controller. It sets `operator_position` to `BACK`:
+stand behind the arm and look the way it reaches. It sets `hand_cutoff_hz` to 5, which takes the shake of the hand out
+of the target and lags the hand by 32 ms. The station has no camera, so the person sees no video.
+
+1. Start `positronic teleop` with the Quest config, as in MuJoCo.
+2. Start a run on the station, with the address of the arm controller:
+
+   ```bash
+   uv run --locked --extra trossen positronic eval run \
+     --eval=@positronic.cfg.eval.real.trossen.single --eval.trial_count=10 \
+     --eval.embodiment.robot_arm.ip=192.168.1.4 \
+     --policy=@positronic.cfg.policy.teleop_trossen \
+     --output_dir=~/datasets/trossen_demos
+   ```
+
+   Each trial moves the arm to `TROSSEN_NOMINAL_JOINTS` and opens the gripper before Ready. At the end of the run
+   the arm goes back to its rest pose, because the controller holds the arm only there.
+3. In the headset, press B for Ready, and A for control. Use the trigger for the grip. Hold B for 1 s for Complete.
+
 ## Time a run with no person
 
 `positronic.teleop.scripted_headset` does the trials in place of the person and the headset. It connects to the page
@@ -263,8 +333,10 @@ Ready, turns control on, and moves the hand on a circle of 5 cm for 20 s. Then i
 3. Start the scripted headset with the same number of trials:
 
    ```bash
-   uv run python -m positronic.teleop.scripted_headset --page=https://127.0.0.1:5005 --trials=2
+   uv run python -m positronic.teleop.scripted_headset --page='https://127.0.0.1:5005/#key=<key>' --trials=2
    ```
+
+   `--page` is the page URL that the banner of the service prints, with its pairing key. Use `127.0.0.1` as the host.
 
 4. After the run, read the report: `positronic eval timing-report --run_dir=<the output_dir of the run>`.
 
@@ -289,6 +361,7 @@ one service serves runs with different parameters. A parameter that the run does
 | `jpeg_quality` | the JPEG quality of the camera images | 90 |
 | `video_bitrate` | the bit rate of the camera images as H.264, in bits per second, or `None` for JPEG | `None` |
 | `video_fps` | the frame rate that the H.264 encoder spreads `video_bitrate` over | 30 |
+| `hand_cutoff_hz` | the cutoff of a first-order low-pass filter on the pose of each controller that drives an arm, in Hz, or `None` for no filter. A cutoff `f` lags the hand by `1 / (2 pi f)` s: 32 ms at 5 Hz. The filter acts only while control of the arm is on | `None` |
 
 `positronic.teleop.protocol.session_query` builds the query. In `positronic.cfg.policy`, `teleop_query` is the query
 of `teleop` and `teleop_network`, and `teleop_collect_query`, `teleop_molmo_query` and `teleop_yam_query` are the
@@ -339,7 +412,7 @@ tunnel. The machine of the run must reach the laptop on port 5007, for example o
 | `inference.policy.type` | `remote` |
 | `inference.policy.server.type` | `teleop` |
 | `inference.policy.server.effective_params.*` | the session parameters, for example `operator_position` |
-| `inference.policy.action_fps` | 100: the most frequent polls of the schedule, not the rate of the commands of the person |
+| `inference.policy.action_fps` | Maximum requests per second, 100 for JPEG or `video_fps` for H.264 |
 | `eval.ended_by` | `policy`, when Complete or Give up ended the trial |
 | `eval.policy_end` | `complete` or `give_up` |
 | `eval.terminated` | `False`, when the time limit ended the trial |
@@ -347,8 +420,8 @@ tunnel. The machine of the run must reach the laptop on port 5007, for example o
 
 For training, use the episodes with `eval.policy_end = complete`.
 
-Each frame reply has a target. While control is off, the target is the last one, or at first the pose and the grip
-that the robot has. So every command signal starts at the episode start, and the robot stays still.
+Each arm's command signals start when teleop first drives that arm. While its clutch is off, teleop sends no
+target for that arm.
 
 ## View the recordings
 
@@ -366,7 +439,7 @@ and vary how you come to the object.
   the wait, the error of the ready limit says so.
 - The phone page shows no video. Watch the window on the laptop.
 - MolmoSpaces runs slowly and with jerks on a Mac, and the person feels it.
-- A sim run must charge inference time, as `eval run` does by default. With `--charge_inference_time=False` the sim
+- A sim run must charge inference time, as `eval run` does by default. With `--inference_charge=none` the sim
   stops while each call runs, so a person cannot control the run. The service does not refuse such a run.
 - The service waits for Ready while it prepares the session, before the episode starts. So the wait is outside the
   recording and the time limit. The wait blocks the control loop of the World. The service ends the wait after 120 s.
@@ -384,15 +457,13 @@ and vary how you come to the object.
 
 ## Check on a rig
 
-The first frame replies ask the arm for the pose that it has. Do this check once on each rig, before the first human
-trial on it. No test can run it.
+Do this check once on each rig before its first human trial.
 
 1. Start `positronic teleop` and a run with `--policy=@positronic.cfg.policy.teleop` on the rig.
 2. Press Ready, and do not turn control on.
 3. Watch the arm and the gripper for 10 s. Neither may move.
-4. Look at the `robot_command` and `target_grip` signals of the episode. Each starts at the episode start, with the
-   pose and the grip that the robot had.
-5. Turn control on, and move your hand slowly. The arm must follow from where it is, with no jump.
+4. Turn control on, and move your hand slowly. The arm must follow from where it is, with no jump.
+5. Check the recording. The first `robot_command` and `target_grip` samples should come when control turned on.
 
 If the arm moves in step 3, stop the run, and report it before any human trial on that rig.
 

@@ -1,4 +1,5 @@
 import itertools
+from types import SimpleNamespace
 
 import pytest
 
@@ -60,7 +61,7 @@ def test_a_changed_override_has_no_episode_until_one_sends_it():
     assert station.view(now=5.0).override_since == 2
 
 
-def test_the_instruction_is_locked_while_an_episode_runs():
+def test_the_persistent_override_is_locked_while_an_episode_runs():
     station = Station(_trials())
     station.start(now=1.0)
     with pytest.raises(Refused, match='locked'):
@@ -154,6 +155,11 @@ def test_an_episode_that_the_policy_ended_reads_as_ended_by_the_policy(end):
     assert outcome_of(ended) is Outcome.POLICY_ENDED
 
 
+def test_an_episode_that_a_person_ended_with_no_verdict_reads_as_no_verdict():
+    stopped = {eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.TERMINATED: True}
+    assert outcome_of(stopped) is Outcome.NO_VERDICT
+
+
 def test_the_verdicts_record_who_ended_the_episode():
     assert terminal_payload(Outcome.PASS) == {eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.SUCCESS: True}
     assert terminal_payload(Outcome.FAIL) == {eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.SUCCESS: False}
@@ -180,9 +186,9 @@ def test_each_change_advances_the_generation_and_a_view_does_not():
 
 
 def test_a_restarted_console_starts_above_the_generation_of_the_one_before_it(monkeypatch):
-    monkeypatch.setattr(station_module.time, 'time_ns', lambda: 1_000_000_000_000)
+    monkeypatch.setattr(station_module, 'time', SimpleNamespace(time_ns=lambda: 1_000_000_000_000))
     before = Station(_trials())
     for _ in range(1000):
         before.set_override(OVERRIDE)
-    monkeypatch.setattr(station_module.time, 'time_ns', lambda: 1_001_000_000_000)
+    monkeypatch.setattr(station_module, 'time', SimpleNamespace(time_ns=lambda: 1_001_000_000_000))
     assert Station(_trials()).view(now=0.0).generation > before.view(now=0.0).generation

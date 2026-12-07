@@ -6,14 +6,14 @@ Example:
     cd docker && docker compose run --rm lerobot-0_3_3-train \\
       --input_path=s3://interim/sim_stack/lerobot/eepose_absolute/ \\
       --exp_name=my_experiment \\
-      --output_dir=s3://checkpoints/lerobot/
+      --output_dir=s3://store@checkpoints/lerobot/
 
     # Override codec
     cd docker && docker compose run --rm lerobot-0_3_3-train \\
       --input_path=s3://interim/sim_stack/lerobot/joints_absolute/ \\
       --exp_name=my_experiment \\
       --codec=@positronic.vendors.lerobot_0_3_3.codecs.joints \\
-      --output_dir=s3://checkpoints/lerobot/
+      --output_dir=s3://store@checkpoints/lerobot/
 """
 
 import logging

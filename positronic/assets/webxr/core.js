@@ -4,14 +4,111 @@
 import { SESSION_MODE } from '/session-mode.js';
 import { WebXRButton } from '/webxr-button.js';
 
+// The field of the pairing key in the fragment of the page URL and in the query of `/ws` and `/input`
+// (`PAIRING_FIELD` of `positronic/drivers/webxr.py`)
+const PAIRING_FIELD = 'key';
+const PAIRING_STORAGE_KEY = 'webxr_pairing_key';
+// The close code of `/ws` for a client with no pairing key or a wrong one (`NOT_PAIRED_CODE` of
+// `positronic/drivers/webxr.py`)
+const NOT_PAIRED_CODE = 1008;
+
+// Move the pairing key in the fragment of the page URL to the local storage, and return it, or ''. A reload of a URL
+// that keeps an old key would store the old key over a newer one. A key that the page cannot store stays in the URL.
+function takeFragmentKey() {
+  const fragment = new URLSearchParams(window.location.hash.slice(1));
+  const key = fragment.get(PAIRING_FIELD) || '';
+  if (!key) return '';
+  try {
+    localStorage.setItem(PAIRING_STORAGE_KEY, key);
+  } catch (error) {
+    console.error('Cannot store the pairing key:', error);
+    return key;
+  }
+  fragment.delete(PAIRING_FIELD);
+  const hash = fragment.toString();
+  history.replaceState(history.state, '', `${window.location.pathname}${window.location.search}${hash && `#${hash}`}`);
+  return key;
+}
+
+function storedKey() {
+  try {
+    return localStorage.getItem(PAIRING_STORAGE_KEY) || '';
+  } catch (error) {
+    console.error('Cannot read the stored pairing key:', error);
+    return '';
+  }
+}
+
+// The key that the page sends: the key in the fragment of the page URL, else the stored key. `startXRApp` replaces it
+// while the page is not paired.
+let pairingKey = null;
+
+// The newest key that the page has: the key in the fragment of the page URL, else the stored key, or ''
+function newestKey() {
+  return takeFragmentKey() || storedKey();
+}
+
+// `route` with the pairing key in its query
+export function withPairingKey(route) {
+  pairingKey ??= newestKey();
+  return `${route}?${PAIRING_FIELD}=${encodeURIComponent(pairingKey)}`;
+}
+
+// Show or remove the line that says that the page is not paired
+function showNotPaired(shown) {
+  const line = document.getElementById('not-paired');
+  if (!shown) {
+    line?.remove();
+    return;
+  }
+  if (line) return;
+  const added = document.createElement('p');
+  added.id = 'not-paired';
+  added.textContent = 'This page is not paired. Open the address that the WebXR server prints, with its key.';
+  document.querySelector('header')?.appendChild(added);
+}
+
 // One controller in a message on `/ws`: its position, its wxyz orientation, the value of each button and the number
 // of presses of each button since the page loaded
 export function controllerSample(position, orientation, buttons, presses) {
   return { position, orientation, buttons, presses };
 }
 
+// The field of a message on `/ws` that carries a WebRTC setup message of the video, from the page or to it
+// (`positronic.drivers.webxr`)
+const SIGNAL = 'webrtc';
+
+// The WebRTC setup messages on the controller socket. Another channel of setup messages gives the same surface:
+// `isOpen`, `send(message)`, and the handlers `onopen` and `onmessage`
+export class SocketSignaling {
+  constructor() {
+    this.socket = null;
+    this.onopen = null;
+    this.onmessage = null;
+  }
+
+  // Carry the setup messages on `socket`, in place of the socket before it
+  attach(socket) {
+    this.socket = socket;
+    socket.onopen = () => this.onopen?.();
+    socket.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+      if (SIGNAL in data) this.onmessage?.(data[SIGNAL]);
+    };
+  }
+
+  get isOpen() {
+    return this.socket !== null && this.socket.readyState === WebSocket.OPEN;
+  }
+
+  send(message) {
+    if (this.isOpen) this.socket.send(JSON.stringify({ [SIGNAL]: message }));
+  }
+}
+
 export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
   let websocket = null;
+  const signaling = new SocketSignaling();
   let xrButton = null;
   let xrRefSpace = null;
   let scene = null, camera = null, renderer = null, gl = null;
@@ -30,7 +127,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
     const ambientLight = new THREE.AmbientLight(0xffffff, 1.0);
     scene.add(ambientLight);
     if (typeof onInit === 'function') {
-      onInit({ scene, camera, renderer });
+      onInit({ scene, camera, renderer, signaling });
     }
   }
 
@@ -101,15 +198,39 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
     session.requestAnimationFrame(onXRFrame);
   }
 
+  // A page that is not paired connects again only with a new key: the key of a new fragment, or a key that another
+  // page stored. A retry with the same key fails again, and the server logs each refusal. A paired page keeps its key.
+  let notPaired = false;
+
   function connectWebSocket() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    websocket = new WebSocket(`${protocol}//${window.location.host}/ws`);
-    websocket.onclose = () => {
-      console.log('Controller WebSocket closed, attempting to reconnect...');
-      setTimeout(connectWebSocket, 1000);
+    websocket = new WebSocket(`${protocol}//${window.location.host}${withPairingKey('/ws')}`);
+    signaling.attach(websocket);
+    websocket.addEventListener('open', () => showNotPaired(false));
+    websocket.onclose = (event) => {
+      if (event.code !== NOT_PAIRED_CODE) {
+        console.log('Controller WebSocket closed, attempting to reconnect...');
+        setTimeout(connectWebSocket, 1000);
+        return;
+      }
+      notPaired = true;
+      showNotPaired(true);
+      // Until the refusal, `connectWithNewKey` ignores a new key. So use a key that came while the WebSocket connected.
+      connectWithNewKey(newestKey());
     };
   }
 
+  function connectWithNewKey(key) {
+    if (!notPaired || !key || key === pairingKey) return;
+    pairingKey = key;
+    notPaired = false;
+    connectWebSocket();
+  }
+
+  window.addEventListener('hashchange', () => connectWithNewKey(takeFragmentKey()));
+  window.addEventListener('storage', (event) => {
+    if (event.key === PAIRING_STORAGE_KEY) connectWithNewKey(event.newValue);
+  });
   connectWebSocket();
 
   // Attach button and enable

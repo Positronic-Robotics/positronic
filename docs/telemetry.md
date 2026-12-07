@@ -117,7 +117,7 @@ The span names are the contract:
 | `record.io` | `episode` | — | the recorder's serialize + append, at a step and at the open and close of the recording. A sample between two steps records no span: the next `harness.step` carries its time as `step.record_wait_ms` |
 | `harness.step` | `episode` | `step.late_ms`, `step.observe_ms`, `step.policy_ms`, `step.emit_ms`, `step.read_ms.<signal>`, `step.convert_ms.<signal>`, `step.frame_wait_ms.<signal>`, `step.frame_driver_ms.<signal>`, `step.gc_wait_ms`, `step.gc_ms`, `step.gc_generation`, `step.record_wait_ms` | one harness step: it reads the observations, calls the policy and emits the commands |
 | `<processor>` (the class name in snake case) | `harness.step`, or the processor that calls it | — | one call of one processor in the policy stack |
-| `policy.submit` | the processor span that submits the call | `obs.age_ms` | one call on a worker thread |
+| `policy.submit` | the processor span that submits the call | `obs.age_ms`; `charged_ms` in a sim that charges server time | one call on a worker thread |
 | `policy.infer` | a processor span | `served.<name>` from the answer's `timing`; `wire.uplink_ms`, `wire.downlink_ms`, `wire.network_ms`; `wire.sent_alone` | one real inference round-trip, client-side image compression excluded (a scheduler replay gets none) |
 | `wire.send` | `policy.infer` | `wire.bytes`; `wire.new_connection`; on the first send of a connection, `wire.endpoint` (the URL that the client dialed) and `wire.connect_ms` (the time of that dial) | the send of one request |
 | `wire.recv` | `policy.infer` | — | the wait for one answer, from the end of its send |
@@ -197,17 +197,21 @@ command of the next chunk. During a hold the arm keeps its last target. The wait
 count, and a hold that the episode end cuts does not count. The hold share of a rollout is
 `hold_sum_ms / 1000 / episode.virtual_s`.
 
+The `charged_ms` of a `policy.submit` span is the episode time that the call costs when the trial's
+`inference_charge` is `server`: the time that the server reports it computed for the call, or the wall time from
+submission to completion for a server that reports none. The span's duration also holds the wait at the server, and
+`charged_ms` does not.
+
 The `obs.age_ms` of a `policy.submit` span is the time from the emission of a camera frame to the start of the
 call. The frame is the newest frame of each camera that the harness reads, and with several cameras the oldest of
 them. A remote deployment puts each of these cameras on the wire, and the server drops the cameras that its model does
 not use. So a slow camera that the model does not use still sets the age. A camera that a local codec drops before
 inference also sets the age.
-The history frames of a `TemporalStack` do not count, because their age is set by the stack offsets. The harness reads the two times on one clock, the clock of the policy
-runtime. On a real rig it is the monotonic clock of the host. In a simulation it is the world clock, so the age is
-simulated time and does not include the wall time of the simulator. The age uses the capture time in
-`Runtime.observed_ns` when the call is submitted. The harness sets it for each step. A processor that sends an older
-sample sets the capture time of that sample: `Periodic` on an answer wake-up, and a `TemporalStack` of camera frames
-whose newest offset is in the past. An observation with no camera gives no value.
+The harness reads both times on the policy runtime clock. On a real rig it is the monotonic clock of the host.
+In a simulation it is the world clock, so the age is simulated time and excludes the wall time of the simulator.
+The age uses the capture time in `Runtime.observed_ns` when the call is submitted. The harness sets it for each
+step. When `Periodic` reuses a sample on an answer wake-up, it also reuses its capture time. An observation with
+no camera gives no value.
 
 ### Reading late steps and slow encodes
 

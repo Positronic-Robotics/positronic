@@ -1,12 +1,14 @@
 """The model an inference server loads, and the policy deployment it serves the model through."""
 
 from abc import ABC, abstractmethod
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any
 
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.policy.base import Obs, Policy
 from positronic.policy.codecs import Codec
+from positronic.policy.needs import joined_needs_entry
 
 
 class Model(ABC):
@@ -15,8 +17,12 @@ class Model(ABC):
     @abstractmethod
     def __call__(self, obs: Obs, *, session_id: str) -> Any: ...
 
-    def end_session(self, session_id: str) -> None:
-        """Release one session's state after its calls finish; keep the loaded model available."""
+    def end_session(self, session_id: str) -> Future[None] | None:
+        """Release the session's state. Return its completion future if cleanup can overlap other sessions' calls."""
+        return None
+
+    def usage(self, session_id: str) -> dict[str, Any] | None:
+        """What the session spent so far, for each answer to carry, or ``None`` for a model that counts nothing."""
         return None
 
     def meta(self) -> dict[str, Any]:
@@ -48,11 +54,12 @@ class PolicyDeployment:
             )
 
     def meta(self) -> dict[str, Any]:
-        """The server codec's meta and the client stack's, with the frames each side states merged per signal."""
+        """The server codec's meta and the client stack's, with the frames each side states merged per signal and their
+        needs joined."""
         codec_meta = self.codec.meta if self.codec is not None else {}
         local_meta = self.local.meta()
         frames = {**codec_meta.get(roboarm_keys.EE_FRAMES, {}), **local_meta.get(roboarm_keys.EE_FRAMES, {})}
-        meta = {**codec_meta, **local_meta}
+        meta = {**codec_meta, **local_meta, **joined_needs_entry(codec_meta, local_meta)}
         if frames:
             meta[roboarm_keys.EE_FRAMES] = frames
         return meta

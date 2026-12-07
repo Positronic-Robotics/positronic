@@ -128,7 +128,7 @@ class _Arm(DriverRun[command.CommandType]):
         """A planned move, from its call until the call is answered."""
 
         target: np.ndarray
-        call: pimm.calls.Call[command.CommandType, None]
+        call: pimm.calls.Call[command.CommandType, MoveStatus]
         # The move fails when it waits past this
         deadline: float
         # The joints when the wait started: recovery can move the arm
@@ -157,7 +157,7 @@ class _Arm(DriverRun[command.CommandType]):
     def __init__(
         self,
         controller: CronController,
-        sync_move: pimm.calls.ControlSystemHandler[command.CommandType, None],
+        sync_move: pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus],
         async_move: pimm.SignalReceiver[command.CommandType],
         out: pimm.SignalEmitter[CronState],
         dynamics_factor: float,
@@ -378,7 +378,7 @@ class _Arm(DriverRun[command.CommandType]):
         self.target, self._pose, self._joint_goal = np.array(seed, dtype=np.float64), pose, goal
         self._stream_receipt = receipt
 
-    def sync_move(self, call: pimm.calls.Call[command.CommandType, None], receipt: CommandReceipt | None) -> None:
+    def sync_move(self, call: pimm.calls.Call[command.CommandType, MoveStatus], receipt: CommandReceipt | None) -> None:
         """Put the loop on the target ``call`` asks for; ``settle`` answers it once the arm reads back there.
 
         The move waits while the stream brakes to a stop, and while the controller clears an error. The planner taking
@@ -403,7 +403,7 @@ class _Arm(DriverRun[command.CommandType]):
     def _defer(
         self,
         target: np.ndarray,
-        call: pimm.calls.Call[command.CommandType, None],
+        call: pimm.calls.Call[command.CommandType, MoveStatus],
         restarts: int,
         reading: Reading,
         delta: command.CartesianDelta | None = None,
@@ -601,7 +601,7 @@ class Robot(pimm.ControlSystem):
         self.projects = tuple(projects)
         self.tool_spheres = tuple(tool_spheres)
         self.commands = pimm.ControlSystemReceiver[command.CommandType](self)
-        self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, None](self)
+        self.sync_move = pimm.calls.ControlSystemHandler[command.CommandType, MoveStatus](self)
         self.state = pimm.ControlSystemEmitter[CronState](self)
         self.robot_meta = pimm.ControlSystemEmitter(self)
 

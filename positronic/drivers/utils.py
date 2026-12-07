@@ -22,11 +22,12 @@ T = TypeVar('T')
 
 
 class MoveStatus(Enum):
-    """Where a move stands."""
+    """Where a move stands. A blocking move answers ARRIVED or BOUNDED."""
 
     MOVING = auto()
     ARRIVED = auto()
     GAVE_UP = auto()
+    BOUNDED = auto()  # the arm settled where a workspace guard shortened the target
 
 
 class RecoveryOutcome(Enum):
@@ -102,15 +103,16 @@ class Moves(Generic[T]):
     the whole travel answers a call within the tick it takes it, and so never has one in flight.
     """
 
-    def __init__(self, sync_move: pimm.calls.ControlSystemHandler[T, None], async_move: pimm.SignalReceiver[T]):
+    def __init__(self, sync_move: pimm.calls.ControlSystemHandler[T, MoveStatus], async_move: pimm.SignalReceiver[T]):
         self._sync_move = sync_move
         self._async_move = async_move
-        self._call: pimm.calls.Call[T, None] | None = None
+        self._call: pimm.calls.Call[T, MoveStatus] | None = None
         self._target: np.ndarray | float = 0.0
         self._tol = 0.0
         self._deadline = 0.0
-        # A move settled but not yet answered, with what to answer it with: None for an arrival
-        self._settled: tuple[pimm.calls.Call[T, None], TimeoutError | None] | None = None
+        self._arrived = MoveStatus.ARRIVED  # what the move in flight answers once the device reads back at its target
+        # A move settled but not yet answered, with what to answer it with
+        self._settled: tuple[pimm.calls.Call[T, MoveStatus], MoveStatus | TimeoutError] | None = None
         # Set by a move that does not arrive, cleared by the next that does: the device is not where it was put
         self.errored = False
         self._receipt: CommandReceipt | None = None  # the request read last, until the driver takes its receipt
@@ -141,7 +143,7 @@ class Moves(Generic[T]):
         assert self._call is not None, 'no move is in flight'
         return self._target
 
-    def next_request(self) -> pimm.calls.Call[T, None] | T | None:
+    def next_request(self) -> pimm.calls.Call[T, MoveStatus] | T | None:
         """What the device is asked for now: a call whose asker waits to hear it arrive, a streamed setpoint
         nobody waits on, or nothing.
 
@@ -159,7 +161,7 @@ class Moves(Generic[T]):
         receipt, self._receipt = self._receipt, None
         return receipt
 
-    def _read_request(self) -> tuple[pimm.calls.Call[T, None] | T | None, float | None]:
+    def _read_request(self) -> tuple[pimm.calls.Call[T, MoveStatus] | T | None, float | None]:
         """The waiting call, else the new setpoint with its age in milliseconds since its emit."""
         if (call := next(self._sync_move.incoming(), None)) is not None:
             return call, None
@@ -173,10 +175,19 @@ class Moves(Generic[T]):
         pimm.value_updated(self._async_move)
 
     def accept(
-        self, call: pimm.calls.Call[T, None], target: np.ndarray | float, tol: float, now: float, timeout_s: float
+        self,
+        call: pimm.calls.Call[T, MoveStatus],
+        target: np.ndarray | float,
+        tol: float,
+        now: float,
+        timeout_s: float,
+        arrived: MoveStatus = MoveStatus.ARRIVED,
     ) -> None:
-        """Take `call` as the move in flight, aiming at `target` within `tol`, with `timeout_s` to get there."""
-        self._call, self._target, self._tol = call, target, tol
+        """Take `call` as the move in flight, aiming at `target` within `tol`, with `timeout_s` to get there.
+
+        `arrived` is the answer once the device reads back at `target`: BOUNDED where a guard shortened the target.
+        """
+        self._call, self._target, self._tol, self._arrived = call, target, tol, arrived
         self._deadline = now + timeout_s
 
     def fail(self, exc: BaseException) -> None:
@@ -198,7 +209,7 @@ class Moves(Generic[T]):
         """
         assert self._call is not None, 'no move is in flight'
         if bool(np.all(np.abs(np.asarray(position) - np.asarray(self._target)) < self._tol)):
-            self._settled, self._call, self.errored = (self._call, None), None, False
+            self._settled, self._call, self.errored = (self._call, self._arrived), None, False
             return MoveStatus.ARRIVED
         if now >= self._deadline:
             short = TimeoutError(f'stopped at {np.round(position, 3)}, short of {np.round(self._target, 3)}')
@@ -210,12 +221,12 @@ class Moves(Generic[T]):
         """Hand a settled move its outcome, once the state that goes with it is published."""
         if self._settled is None:
             return
-        call, short = self._settled
+        call, outcome = self._settled
         self._settled = None
-        if short is None:
-            call.set_result(None)
+        if isinstance(outcome, MoveStatus):
+            call.set_result(outcome)
         else:
-            call.set_exception(short)
+            call.set_exception(outcome)
 
 
 class DriverRun(Generic[T]):
@@ -227,7 +238,7 @@ class DriverRun(Generic[T]):
 
     def __init__(
         self,
-        sync_move: pimm.calls.ControlSystemHandler[T, None],
+        sync_move: pimm.calls.ControlSystemHandler[T, MoveStatus],
         async_move: pimm.SignalReceiver[T],
         should_stop: pimm.SignalReceiver,
         clock: pimm.Clock,

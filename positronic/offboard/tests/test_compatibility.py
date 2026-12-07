@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import sys
 import threading
 from concurrent.futures import Future
 from datetime import date
@@ -15,6 +16,7 @@ from positronic_wire import wire
 
 from positronic import keys
 from positronic.drivers.roboarm import RobotStatus
+from positronic.eval import InferenceCharge
 from positronic.offboard import protocol as legacy_protocol
 from positronic.offboard.client import InferenceClient, InferenceSession
 from positronic.offboard.server import PolicyServer
@@ -85,7 +87,7 @@ def test_image_sizes_from_old_server_stacks_remain_descriptive_metadata(sizes):
 def controlled_runtime(monkeypatch):
     now = [1_000_000_000]
     calls = []
-    runtime = Executor(lambda: now[0], simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
 
     def submit(function, obs):
         future = Future()
@@ -186,18 +188,10 @@ def test_v1_stack_rejects_an_rtc_schedule():
         from_v1_spec({'seq': [{'name': 'stop_on_fault'}, rtc]}, {ACTION_FPS: 15.0}, spec.from_spec)
 
 
-def test_v1_fault_pauses_and_keeps_the_pending_answer_and_history(controlled_runtime):
+def test_v1_fault_pauses_and_keeps_the_pending_answer(controlled_runtime):
     runtime, now, calls = controlled_runtime
     stack = from_v1_spec(
-        {
-            'seq': [
-                {'name': 'stop_on_fault'},
-                {'name': 'temporal_stack', 'args': {'keys': ['image'], 'offsets_sec': [-0.3, 0], 'pad_start': False}},
-                {'name': 'chunked_schedule'},
-            ]
-        },
-        {'action_fps': 10},
-        spec.from_spec,
+        {'seq': [{'name': 'stop_on_fault'}, {'name': 'chunked_schedule'}]}, {'action_fps': 10}, spec.from_spec
     )
     run = runtime.start(stack, MagicMock(return_value=[{'value': 'kept', 'timestamp': 0}, {'timestamp': 0.1}]))
     try:
@@ -213,7 +207,7 @@ def test_v1_fault_pauses_and_keeps_the_pending_answer_and_history(controlled_run
         now[0] += 100_000_000
         run.send({'image': np.array([4])})
         assert len(calls) == 2
-        np.testing.assert_array_equal(calls[1][1]['image'], [[1], [4]])
+        np.testing.assert_array_equal(calls[1][1]['image'], [4])
     finally:
         run.close()
 
@@ -350,7 +344,7 @@ def test_new_client_runs_an_unversioned_server(start_server, make_mock_model, mo
     )
     address = served.ws()[1] if transport == 'websocket' else served.grpc()[1]
     now = [1_000_000_000]
-    runtime = Executor(lambda: now[0], simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
     run = runtime.start(RemotePolicy(transport, address))
     try:
         first = run.send({'image': np.array([1, 2])})
@@ -421,6 +415,84 @@ def test_deprecated_component_warns_once_per_stack_and_removed_one_fails(monkeyp
     monkeypatch.setitem(spec.COMPONENTS, 'flip_grip', {1: Version(None, notice, removed_on=date(2020, 7, 1))})
     with pytest.raises(ValueError, match='has been removed.*flip_grip v2'):
         spec.from_spec({'name': 'flip_grip'})
+
+
+PLUGIN_MODULE = 'positronic_test_plugin'
+PLUGIN_SOURCE = """
+from positronic_model_server.spec import component
+
+from positronic.policy.codecs import Codec
+
+
+class Shift(Codec):
+    WIRE_NAME = 'test_shift'
+
+    def __init__(self, offset):
+        self.offset = offset
+
+    def to_spec(self):
+        return component(self.WIRE_NAME, version=self.WIRE_VERSION, offset=self.offset)
+
+
+class Misnamed(Codec):
+    WIRE_NAME = 'another_name'
+
+
+def not_a_component():
+    return Shift(1)
+"""
+
+
+@pytest.fixture
+def install_plugin(tmp_path, monkeypatch):
+    """Install a package that declares the given ``positronic.policy.components`` entry points."""
+
+    def install(entries: dict[str, str]) -> None:
+        (tmp_path / f'{PLUGIN_MODULE}.py').write_text(PLUGIN_SOURCE)
+        dist_info = tmp_path / f'{PLUGIN_MODULE}-0.1.dist-info'
+        dist_info.mkdir()
+        (dist_info / 'METADATA').write_text(f'Metadata-Version: 2.1\nName: {PLUGIN_MODULE}\nVersion: 0.1\n')
+        lines = [f'{name} = {PLUGIN_MODULE}:{target}' for name, target in entries.items()]
+        (dist_info / 'entry_points.txt').write_text(f'[{spec.COMPONENT_ENTRY_POINTS}]\n' + '\n'.join(lines) + '\n')
+        monkeypatch.syspath_prepend(str(tmp_path))
+
+    yield install
+    sys.modules.pop(PLUGIN_MODULE, None)
+
+
+def test_a_component_that_an_installed_package_declares_resolves(install_plugin):
+    install_plugin({'test_shift': 'Shift'})
+    codec = spec.from_spec(sequence(component('test_shift', offset=2), component('flip_grip')))
+    assert isinstance(codec, Codec)
+    declared = component('test_shift', version=1, offset=3)
+    assert spec.from_spec(declared).to_spec() == declared
+
+
+def test_an_unknown_component_lists_installed_names_and_imports_no_package(install_plugin):
+    install_plugin({'test_shift': 'Shift'})
+    with pytest.raises(ValueError, match=r"Unknown local-stack entry 'missing'.*'flip_grip'.*'test_shift'"):
+        spec.from_spec(component('missing'))
+    assert PLUGIN_MODULE not in sys.modules
+
+
+def test_an_invalid_declaration_of_a_name_the_stack_does_not_use_is_ignored(install_plugin):
+    install_plugin({'flip_grip': 'Shift', 'test_misnamed': 'Misnamed', 'test_shift': 'Shift'})
+    declared = component('test_shift', version=1, offset=3)
+    assert spec.from_spec(declared).to_spec() == declared
+
+
+@pytest.mark.parametrize(
+    ('entries', 'name', 'error'),
+    [
+        ({'flip_grip': 'Shift'}, 'flip_grip', "Component 'flip_grip' has 2 declarations"),
+        ({'test_shift': 'not_a_component'}, 'test_shift', 'not a Processor or Codec class'),
+        ({'test_shift': 'Misnamed'}, 'test_shift', "whose WIRE_NAME is 'another_name'"),
+    ],
+)
+def test_an_invalid_installed_component_fails(install_plugin, entries, name, error):
+    install_plugin(entries)
+    with pytest.raises((ValueError, TypeError), match=error):
+        spec.from_spec(component(name))
 
 
 def test_deprecated_protocol_warns_and_keeps_raw_observations(monkeypatch):

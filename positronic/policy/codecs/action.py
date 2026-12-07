@@ -13,7 +13,7 @@ from positronic.dataset.signal import Signal
 from positronic.dataset.transforms.episode import Derive, Group, Identity
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.ik import ik_joints_from_episode
-from positronic.policy.base import FieldUse
+from positronic.policy.keys import RESERVED_FIELDS
 
 from .base import Codec, CommandsPathCodec
 from .metadata import ACTION, LEROBOT_FEATURES, lerobot_action
@@ -34,9 +34,6 @@ class SplitActionChunk(Codec):
 
     def encode(self, data: dict) -> dict:
         return data
-
-    def field_use(self, field: str) -> FieldUse:
-        return FieldUse.FORWARDED
 
     def decode(self, data: Any) -> list[dict[str, Any]]:
         if not isinstance(data, Mapping) or not data:
@@ -69,11 +66,20 @@ def _joint_targets(values: Mapping[str, Any], channel: str, num_joints: int) -> 
     return np.asarray(target.positions, dtype=np.float32).reshape(num_joints)
 
 
-def _with_grip(vector: np.ndarray, values: Mapping[str, Any]) -> np.ndarray:
-    return np.concatenate([
-        np.asarray(vector, dtype=np.float32),
-        np.asarray([values[keys.TARGET_GRIP]], dtype=np.float32),
-    ])
+def _command_channels(suffix: str | None) -> tuple[str, str]:
+    return keys.arm_channel(keys.ROBOT_COMMAND, suffix), keys.arm_channel(keys.TARGET_GRIP, suffix)
+
+
+def _channel_absent(values: Mapping[str, Any], suffix: str | None, *fields: str) -> bool:
+    return suffix is not None and all(field not in values for field in fields)
+
+
+def _suffix_args(suffix: str | None) -> dict[str, str]:
+    return {} if suffix is None else {'channel_suffix': suffix}
+
+
+def _with_grip(vector: np.ndarray, values: Mapping[str, Any], grip_key: str) -> np.ndarray:
+    return np.concatenate([np.asarray(vector, dtype=np.float32), np.asarray([values[grip_key]], dtype=np.float32)])
 
 
 class JointPositionAction(CommandsPathCodec):
@@ -82,27 +88,37 @@ class JointPositionAction(CommandsPathCodec):
     WIRE_NAME = 'joint_position_action'
 
     def __init__(
-        self, joints_key: str, grip_key: str, num_joints: int = 7, *, commands_path: tuple[str | int, ...] | None = None
+        self,
+        joints_key: str,
+        grip_key: str,
+        num_joints: int = 7,
+        *,
+        channel_suffix: str | None = None,
+        commands_path: tuple[str | int, ...] | None = None,
     ):
         super().__init__(commands_path)
+        self._channel_suffix = channel_suffix
+        self._command, self._grip = _command_channels(channel_suffix)
         self._joints_key = joints_key
         self._grip_key = grip_key
         self._num_joints = num_joints
 
     def _encode_command(self, values: Mapping[str, Any]) -> dict[str, np.ndarray]:
+        if _channel_absent(values, self._channel_suffix, self._command, self._grip):
+            return {}
         return {
-            self._joints_key: _joint_targets(values, keys.ROBOT_COMMAND, self._num_joints),
-            self._grip_key: np.asarray([values[keys.TARGET_GRIP]], dtype=np.float32),
+            self._joints_key: _joint_targets(values, self._command, self._num_joints),
+            self._grip_key: np.asarray([values[self._grip]], dtype=np.float32),
         }
 
     def _decode_single(self, data: dict) -> dict:
-        if not data:
+        if not data or _channel_absent(data, self._channel_suffix, self._joints_key, self._grip_key):
             return {}
         return {
-            keys.ROBOT_COMMAND: command.JointPosition(
+            self._command: command.JointPosition(
                 positions=np.asarray(data[self._joints_key]).reshape(self._num_joints)
             ),
-            keys.TARGET_GRIP: np.asarray(data[self._grip_key]).item(),
+            self._grip: np.asarray(data[self._grip_key]).item(),
         }
 
     def to_spec(self):
@@ -110,6 +126,7 @@ class JointPositionAction(CommandsPathCodec):
             'joints_key': self._joints_key,
             'grip_key': self._grip_key,
             'num_joints': self._num_joints,
+            **_suffix_args(self._channel_suffix),
             **self._commands_path_args(),
         }
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args}
@@ -128,27 +145,32 @@ class CartesianDeltaAction(CommandsPathCodec):
     def __init__(
         self,
         *,
-        action_key: str = ACTION,
+        action_key: str | None = None,
+        channel_suffix: str | None = None,
         rotation_rep: str = RotRep.ROTVEC.value,
         commands_path: tuple[str | int, ...] | None = None,
     ):
         super().__init__(commands_path)
-        self._action_key = action_key
+        self._channel_suffix = channel_suffix
+        self._command, self._grip = _command_channels(channel_suffix)
+        self._action_key = keys.arm_channel(ACTION, channel_suffix) if action_key is None else action_key
         self._rotation_rep = RotRep(rotation_rep)
 
     def _encode_command(self, values: Mapping[str, Any]) -> dict[str, np.ndarray]:
-        target = _command(values, keys.ROBOT_COMMAND, command.CartesianDelta, 'Cartesian deltas')
-        return {self._action_key: _with_grip(target.delta.as_vector(self._rotation_rep), values)}
+        if _channel_absent(values, self._channel_suffix, self._command, self._grip):
+            return {}
+        target = _command(values, self._command, command.CartesianDelta, 'Cartesian deltas')
+        return {self._action_key: _with_grip(target.delta.as_vector(self._rotation_rep), values, self._grip)}
 
     def _decode_single(self, data: dict) -> dict:
-        if not data:
+        if not data or _channel_absent(data, self._channel_suffix, self._action_key):
             return {}
         action = np.asarray(data[self._action_key])
         expected = 4 + self._rotation_rep.size
         if action.shape != (expected,):
             raise ValueError(f'Cartesian delta action must have shape ({expected},), got {action.shape}')
         delta = geom.Transform3D.from_vector(action[:-1], self._rotation_rep)
-        return {keys.ROBOT_COMMAND: command.CartesianDelta(delta=delta), keys.TARGET_GRIP: float(action[-1])}
+        return {self._command: command.CartesianDelta(delta=delta), self._grip: float(action[-1])}
 
     def to_spec(self):
         return {
@@ -157,6 +179,7 @@ class CartesianDeltaAction(CommandsPathCodec):
             ARGS: {
                 'action_key': self._action_key,
                 'rotation_rep': self._rotation_rep.value,
+                **_suffix_args(self._channel_suffix),
                 **self._commands_path_args(),
             },
         }
@@ -167,31 +190,39 @@ class AbsolutePositionAction(CommandsPathCodec):
 
     def __init__(
         self,
-        tgt_ee_pose_key: str,
-        tgt_grip_key: str,
+        tgt_ee_pose_key: str | None = None,
+        tgt_grip_key: str | None = None,
         rotation_rep: RotRep | str = RotRep.QUAT,
         *,
+        channel_suffix: str | None = None,
         commands_path: tuple[str | int, ...] | None = None,
     ):
         super().__init__(commands_path)
+        self._channel_suffix = channel_suffix
+        self._action = keys.arm_channel(ACTION, channel_suffix)
+        self._command, self._grip = _command_channels(channel_suffix)
         self.rot_rep = RotRep(rotation_rep)
-        self.tgt_ee_pose_key = tgt_ee_pose_key
-        self.tgt_grip_key = tgt_grip_key
+        self.tgt_ee_pose_key = tgt_ee_pose_key if tgt_ee_pose_key is not None else self._command + keys.POSE_SUFFIX
+        self.tgt_grip_key = tgt_grip_key if tgt_grip_key is not None else self._grip
 
         ee_dim = self.rot_rep.size + 3
-        self._training_meta = {LEROBOT_FEATURES: {ACTION: lerobot_action(ee_dim + 1)}}
+        self._training_meta = {LEROBOT_FEATURES: {self._action: lerobot_action(ee_dim + 1)}}
 
     def _encode_command(self, values: Mapping[str, Any]) -> dict[str, np.ndarray]:
-        target = _command(values, keys.ROBOT_COMMAND, command.CartesianPosition, 'absolute Cartesian targets')
-        return {ACTION: _with_grip(target.pose.as_vector(self.rot_rep), values)}
+        if _channel_absent(values, self._channel_suffix, self._command, self._grip):
+            return {}
+        target = _command(values, self._command, command.CartesianPosition, 'absolute Cartesian targets')
+        return {self._action: _with_grip(target.pose.as_vector(self.rot_rep), values, self._grip)}
 
     def _decode_single(self, data: dict) -> dict:
-        if not data:
+        if data.keys() <= RESERVED_FIELDS or _channel_absent(data, self._channel_suffix, self._action):
             return {}
-        action_vector = data[ACTION]
+        action_vector = np.asarray(data[self._action])
+        if action_vector.shape != (self.rot_rep.size + 4,):
+            raise ValueError(f'Expected a {self.rot_rep.size + 4}-D action, got shape {action_vector.shape}')
         target_pose = geom.Transform3D.from_vector(action_vector[:-1], self.rot_rep)
         target_grip = action_vector[-1].item()
-        return {keys.ROBOT_COMMAND: command.CartesianPosition(pose=target_pose), keys.TARGET_GRIP: target_grip}
+        return {self._command: command.CartesianPosition(pose=target_pose), self._grip: target_grip}
 
     def _encode_episode(self, episode: Episode) -> Signal[np.ndarray]:
         pose = episode[self.tgt_ee_pose_key]
@@ -202,7 +233,7 @@ class AbsolutePositionAction(CommandsPathCodec):
 
     @property
     def training_encoder(self):
-        return Derive(meta=self._training_meta, **{ACTION: self._encode_episode})
+        return Derive(meta=self._training_meta, **{self._action: self._encode_episode})
 
     def to_spec(self):
         return {
@@ -212,6 +243,7 @@ class AbsolutePositionAction(CommandsPathCodec):
                 'tgt_ee_pose_key': self.tgt_ee_pose_key,
                 'tgt_grip_key': self.tgt_grip_key,
                 'rotation_rep': self.rot_rep.value,
+                **_suffix_args(self._channel_suffix),
                 **self._commands_path_args(),
             },
         }
@@ -222,32 +254,40 @@ class AbsoluteJointsAction(CommandsPathCodec):
 
     def __init__(
         self,
-        tgt_joints_key: str,
-        tgt_grip_key: str,
+        tgt_joints_key: str | None = None,
+        tgt_grip_key: str | None = None,
         num_joints: int = 7,
         *,
+        channel_suffix: str | None = None,
         commands_path: tuple[str | int, ...] | None = None,
     ):
         super().__init__(commands_path)
-        self.tgt_joints_key = tgt_joints_key
-        self.tgt_grip_key = tgt_grip_key
+        self._channel_suffix = channel_suffix
+        self._action = keys.arm_channel(ACTION, channel_suffix)
+        self._command, self._grip = _command_channels(channel_suffix)
+        self.tgt_joints_key = (
+            tgt_joints_key if tgt_joints_key is not None else self._command + keys.JOINT_TARGETS_SUFFIX
+        )
+        self.tgt_grip_key = tgt_grip_key if tgt_grip_key is not None else self._grip
         self.num_joints = num_joints
 
-        self._training_meta = {LEROBOT_FEATURES: {ACTION: lerobot_action(num_joints + 1)}}
+        self._training_meta = {LEROBOT_FEATURES: {self._action: lerobot_action(num_joints + 1)}}
 
     def _encode_command(self, values: Mapping[str, Any]) -> dict[str, np.ndarray]:
-        return {ACTION: _with_grip(_joint_targets(values, keys.ROBOT_COMMAND, self.num_joints), values)}
+        if _channel_absent(values, self._channel_suffix, self._command, self._grip):
+            return {}
+        return {self._action: _with_grip(_joint_targets(values, self._command, self.num_joints), values, self._grip)}
 
     def _decode_single(self, data: dict) -> dict:
-        if not data:
+        if not data or _channel_absent(data, self._channel_suffix, self._action):
             return {}
-        action_vector = data[ACTION]
-        if action_vector.shape[-1] != self.num_joints + 1:
-            raise ValueError(f'Expected action vector of size {self.num_joints + 1}, got {action_vector.shape[-1]}')
+        action_vector = np.asarray(data[self._action])
+        if action_vector.shape != (self.num_joints + 1,):
+            raise ValueError(f'Expected action vector of size {self.num_joints + 1}, got shape {action_vector.shape}')
 
         joint_positions = action_vector[: self.num_joints]
         target_grip = action_vector[-1].item()
-        return {keys.ROBOT_COMMAND: command.JointPosition(positions=joint_positions), keys.TARGET_GRIP: target_grip}
+        return {self._command: command.JointPosition(positions=joint_positions), self._grip: target_grip}
 
     def _encode_episode(self, episode: Episode) -> Signal[np.ndarray]:
         joints, grip = episode[self.tgt_joints_key], episode[self.tgt_grip_key]
@@ -256,7 +296,7 @@ class AbsoluteJointsAction(CommandsPathCodec):
 
     @property
     def training_encoder(self):
-        return Derive(meta=self._training_meta, **{ACTION: self._encode_episode})
+        return Derive(meta=self._training_meta, **{self._action: self._encode_episode})
 
     def to_spec(self):
         return {
@@ -266,89 +306,10 @@ class AbsoluteJointsAction(CommandsPathCodec):
                 'tgt_joints_key': self.tgt_joints_key,
                 'tgt_grip_key': self.tgt_grip_key,
                 'num_joints': self.num_joints,
+                **_suffix_args(self._channel_suffix),
                 **self._commands_path_args(),
             },
         }
-
-
-class BimanualJointsAction(CommandsPathCodec):
-    """Converts a two-arm action to and from one ``JointPosition`` and one grip target per arm.
-
-    Per arm, the action holds ``num_joints`` joints and then the grip, left arm first. The grip passes through, so a
-    model that predicts a gripper width composes ``FlipGrip(arms=...)``.
-    """
-
-    WIRE_NAME = 'bimanual_joints_action'
-
-    def __init__(self, num_joints: int = 6, *, commands_path: tuple[str | int, ...] | None = None):
-        super().__init__(commands_path)
-        self.num_joints = num_joints
-
-    def _encode_command(self, values: Mapping[str, Any]) -> dict[str, np.ndarray]:
-        parts = []
-        for arm in keys.BIMANUAL_ARMS:
-            parts.append(_joint_targets(values, keys.arm_channel(keys.ROBOT_COMMAND, arm), self.num_joints))
-            parts.append(np.asarray([values[keys.arm_channel(keys.TARGET_GRIP, arm)]], dtype=np.float32))
-        return {ACTION: np.concatenate(parts)}
-
-    def _decode_single(self, data: dict) -> dict:
-        if not data:
-            return {}
-        vector = np.asarray(data[ACTION], dtype=np.float64)
-        width = self.num_joints + 1
-        if vector.shape[-1] != width * len(keys.BIMANUAL_ARMS):
-            raise ValueError(f'Expected a {width * len(keys.BIMANUAL_ARMS)}-D action, got {vector.shape[-1]}')
-        out: dict[str, Any] = {}
-        for i, arm in enumerate(keys.BIMANUAL_ARMS):
-            arm_vector = vector[i * width : (i + 1) * width]
-            out[keys.arm_channel(keys.ROBOT_COMMAND, arm)] = command.JointPosition(positions=arm_vector[:-1])
-            out[keys.arm_channel(keys.TARGET_GRIP, arm)] = float(arm_vector[-1])
-        return out
-
-    def to_spec(self):
-        args = {'num_joints': self.num_joints, **self._commands_path_args()}
-        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args}
-
-
-class BimanualCartesianAction(CommandsPathCodec):
-    """Converts a two-arm action to and from one ``CartesianPosition`` and one grip target per arm.
-
-    Per arm, the action holds the pose as xyz and a wxyz quaternion, and then the grip, left arm first.
-    """
-
-    WIRE_NAME = 'bimanual_cartesian_action'
-    # The values of each arm: the translation, the quaternion and the grip.
-    ARM_WIDTH = 3 + RotRep.QUAT.size + 1
-
-    def __init__(self, *, commands_path: tuple[str | int, ...] | None = None):
-        super().__init__(commands_path)
-
-    def _encode_command(self, values: Mapping[str, Any]) -> dict[str, np.ndarray]:
-        parts = []
-        for arm in keys.BIMANUAL_ARMS:
-            channel = keys.arm_channel(keys.ROBOT_COMMAND, arm)
-            target = _command(values, channel, command.CartesianPosition, 'absolute Cartesian targets')
-            parts.append(np.asarray(target.pose.as_vector(RotRep.QUAT), dtype=np.float32))
-            parts.append(np.asarray([values[keys.arm_channel(keys.TARGET_GRIP, arm)]], dtype=np.float32))
-        return {ACTION: np.concatenate(parts)}
-
-    def _decode_single(self, data: dict) -> dict:
-        if not data:
-            return {}
-        vector = np.asarray(data[ACTION], dtype=np.float64)
-        width = self.ARM_WIDTH
-        if vector.shape != (width * len(keys.BIMANUAL_ARMS),):
-            raise ValueError(f'Expected a {width * len(keys.BIMANUAL_ARMS)}-D action, got shape {vector.shape}')
-        out: dict[str, Any] = {}
-        for i, arm in enumerate(keys.BIMANUAL_ARMS):
-            arm_vector = vector[i * width : (i + 1) * width]
-            pose = geom.Transform3D.from_vector(arm_vector[:-1], RotRep.QUAT)
-            out[keys.arm_channel(keys.ROBOT_COMMAND, arm)] = command.CartesianPosition(pose=pose)
-            out[keys.arm_channel(keys.TARGET_GRIP, arm)] = float(arm_vector[-1])
-        return out
-
-    def to_spec(self):
-        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: self._commands_path_args()}
 
 
 class IKJointsAction(Codec):
@@ -410,29 +371,40 @@ class JointDeltaAction(CommandsPathCodec):
     # multiply by the scalar below.
     MAX_JOINT_DELTA = 0.2
 
-    def __init__(self, num_joints: int = 7, *, commands_path: tuple[str | int, ...] | None = None):
+    def __init__(
+        self,
+        num_joints: int = 7,
+        *,
+        channel_suffix: str | None = None,
+        commands_path: tuple[str | int, ...] | None = None,
+    ):
         super().__init__(commands_path)
+        self._channel_suffix = channel_suffix
+        self._action = keys.arm_channel(ACTION, channel_suffix)
+        self._command, self._grip = _command_channels(channel_suffix)
         self.num_joints = num_joints
 
     def _encode_command(self, values: Mapping[str, Any]) -> dict[str, np.ndarray]:
-        target = _command(values, keys.ROBOT_COMMAND, command.JointDelta, 'joint deltas')
+        if _channel_absent(values, self._channel_suffix, self._command, self._grip):
+            return {}
+        target = _command(values, self._command, command.JointDelta, 'joint deltas')
         velocities = np.asarray(target.velocities, dtype=np.float32).reshape(self.num_joints)
-        return {ACTION: _with_grip(velocities / self.MAX_JOINT_DELTA, values)}
+        return {self._action: _with_grip(velocities / self.MAX_JOINT_DELTA, values, self._grip)}
 
     def _decode_single(self, data: dict) -> dict:
-        if not data:
+        if not data or _channel_absent(data, self._channel_suffix, self._action):
             return {}
-        action_vector = data[ACTION]
+        action_vector = data[self._action]
         if action_vector.shape[-1] != self.num_joints + 1:
             raise ValueError(f'Expected action vector of size {self.num_joints + 1}, got {action_vector.shape[-1]}')
 
         action_vector = action_vector.clip(-1.0, 1.0)
         velocities = action_vector[: self.num_joints] * self.MAX_JOINT_DELTA
         grip = 1.0 if action_vector[self.num_joints].item() > 0.5 else 0.0
-        return {keys.ROBOT_COMMAND: command.JointDelta(velocities=velocities), keys.TARGET_GRIP: grip}
+        return {self._command: command.JointDelta(velocities=velocities), self._grip: grip}
 
     def to_spec(self):
-        args = {'num_joints': self.num_joints, **self._commands_path_args()}
+        args = {'num_joints': self.num_joints, **_suffix_args(self._channel_suffix), **self._commands_path_args()}
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args}
 
 
@@ -452,9 +424,6 @@ class SetControlMode(Codec):
 
     def encode(self, data):
         return data
-
-    def field_use(self, field: str) -> FieldUse:
-        return FieldUse.FORWARDED
 
     def _decode_single(self, data: dict) -> dict:
         # The command family also holds the pose/joint vectors a recording unfolds into, so what carries a
