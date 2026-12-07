@@ -18,7 +18,7 @@ from positronic import geom, telemetry
 from positronic.cfg.hardware import roboarm as roboarm_cfg
 from positronic.cfg.hardware.roboarm import DROID_WRIST_CAMERA
 from positronic.drivers.faults import DeviceFault, FaultKind
-from positronic.drivers.roboarm import BoxSide, GuardReport, RobotStatus, command, franka
+from positronic.drivers.roboarm import BoxSide, GuardReport, MoveHold, RobotStatus, command, franka
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.guard import Guard, Side, WorkspaceBox
 from positronic.drivers.roboarm.models import DROID_EE_FRAME, FLANGE_LINK, GRIPPER_SITE
@@ -932,6 +932,109 @@ def test_a_sync_move_that_the_guard_shortened_answers_bounded(world):
     assert answer.result() is MoveStatus.BOUNDED
     # A settled goal is not a miss: the arm is not held where it stands
     np.testing.assert_allclose(arm.targets[-1], JOGGED)
+
+
+def _held_at(arm: FakeArm, *keys: str) -> None:
+    """Make the guard of ``arm`` count a hold at each of ``keys`` for each joint target it takes, and settle each
+    move BOUNDED where it stands."""
+    take = arm.set_target_joints
+
+    def held(target) -> None:
+        take(target)
+        for key in keys:
+            arm.bindings[key] = arm.bindings.get(key, 0) + 1
+
+    arm.set_target_joints = held
+    arm.goal_status = franka.pf.GoalStatus.BOUNDED
+
+
+def _bounded_hold(world, arm: FakeArm, *keys: str, **kwargs) -> MoveHold:
+    """The hold that the driver of ``arm`` sends for one sync move to ``JOGGED`` that the guard holds at ``keys``."""
+    driver = _driver(arm, manage_desk=False, **kwargs)
+    holds = RecordingEmitter()
+    clock = MockClock()
+    driver.move_holds._bind(holds, clock=clock)
+    move = _mover(world, driver)
+    loop = driver.run(StopFlag(), clock)
+    for _ in range(2):  # through the opening move
+        next(loop)
+    _held_at(arm, *keys)
+    answer = move(command.JointPosition(JOGGED))
+    for _ in range(20):
+        if answer.done():
+            break
+        next(loop)
+    assert answer.result() is MoveStatus.BOUNDED
+    assert len(holds.emitted) == 1
+    return holds.emitted[0][1]
+
+
+def _built_pairs(guard: Guard):
+    """The shared kinematics guard of the arm model that the driver builds for ``guard``."""
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    return sk.guard(franka.Robot._guard_arguments(guard, None)['arm_model'])
+
+
+def _floor(pairs, name: str) -> float:
+    """The least distance that the guard keeps between the two parts of the self pair ``name``, m."""
+    index = [pair.name for pair in pairs.model.self_collision.pairs].index(name)
+    return pairs.self_pair_limit(index)
+
+
+def test_a_bounded_move_names_each_side_of_the_box_that_held_it(world, caplog):
+    arm = FakeArm(PARK, polls_to_reach=1)
+    caplog.set_level(logging.INFO, logger=franka.__name__)
+    hold = _bounded_hold(world, arm, BoxSide.DESK.value, BoxSide.FRONT.value, guard=GUARD)
+
+    assert hold.sides == (BoxSide.DESK, BoxSide.FRONT) and hold.self_pair is None and not hold.joint_limit
+    np.testing.assert_allclose(hold.target, JOGGED)
+    np.testing.assert_allclose(hold.reached, PARK)
+    line = 'The arm stopped short of its target, held by the desk and front sides of the box: target [0.500'
+    assert line in caplog.text
+    assert 'reached [0.000, -0.310, 0.000, -1.650, 0.000, 1.522, 0.000] rad' in caplog.text
+
+
+def test_a_bounded_move_that_the_self_clip_held_names_the_nearest_self_pair_with_no_box(world, caplog):
+    """With no box the arm sends no guard report, and the self clip still holds moves."""
+    arm = FakeArm(PARK, polls_to_reach=1)
+    caplog.set_level(logging.INFO, logger=franka.__name__)
+    hold = _bounded_hold(world, arm, 'self', guard=roboarm_cfg.droid_guard.instantiate())
+
+    pairs = _built_pairs(roboarm_cfg.droid_guard.instantiate())
+    nearest = min(pairs.distances(PARK).pairs, key=lambda row: row.clearance - _floor(pairs, row.pair))
+    assert hold.sides == () and hold.self_pair is not None and hold.self_pair.parts == tuple(nearest.pair.split('-'))
+    assert hold.self_pair.distance == pytest.approx(nearest.clearance)
+    first, second = hold.self_pair.parts
+    assert f'held by the parts {first} and {second} at {nearest.clearance * 1000:.1f} mm: target' in caplog.text
+
+
+def test_a_bounded_move_that_no_side_and_no_self_pair_held_names_a_joint_limit(world, caplog):
+    arm = FakeArm(PARK, polls_to_reach=1)
+    caplog.set_level(logging.INFO, logger=franka.__name__)
+    hold = _bounded_hold(world, arm, guard=Guard())
+
+    assert hold.joint_limit and hold.held_by == 'a joint limit'
+    assert 'The arm stopped short of its target, held by a joint limit: target' in caplog.text
+
+
+def test_a_move_that_arrives_sends_no_hold(world):
+    arm = FakeArm(PARK)
+    driver = _driver(arm, manage_desk=False, guard=Guard())
+    holds = RecordingEmitter()
+    clock = MockClock()
+    driver.move_holds._bind(holds, clock=clock)
+    move = _mover(world, driver)
+    loop = driver.run(StopFlag(), clock)
+    for _ in range(2):
+        next(loop)
+    answer = move(command.JointPosition(JOGGED))
+    for _ in range(20):
+        if answer.done():
+            break
+        next(loop)
+
+    assert answer.result() is MoveStatus.ARRIVED and holds.emitted == []
 
 
 def test_a_move_the_world_stops_under_is_handed_back_to_its_asker(world):

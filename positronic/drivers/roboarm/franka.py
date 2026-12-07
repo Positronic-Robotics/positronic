@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Generator, Iterator, Mapping
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import numpy as np
 
@@ -28,10 +28,13 @@ from positronic.drivers.utils import (
     log_failure,
 )
 
-from . import BoxSide, GuardReport, RobotStatus, State, command
+from . import BoxSide, GuardReport, MoveHold, RobotStatus, SelfPairDistance, State, command
 from .guard import Guard, GuardSlots, WorkspaceBox, shared_attachments, shared_box, workspace_bounds_meta
 from .ik import frame_transform
 from .models import FLANGE_LINK, GRIPPER_SITE, attach_robotiq_2f85, bundled_franka_model
+
+if TYPE_CHECKING:
+    import shared_kinematics as sk
 
 with vendor_import(
     'positronic_franka',
@@ -51,6 +54,8 @@ with vendor_import(
 logger = logging.getLogger(__name__)
 
 _QUAT = geom.Rotation.Representation.QUAT
+# The key of the self-collision check in ``pf.State.bindings``.
+_SELF_COLLISION_BINDINGS = 'self'
 
 
 @functools.cache
@@ -132,16 +137,13 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
         self.array[FrankaState.STATUS_OFFSET] = status.value
         self._encode_guard(state)
 
-    # The key of the self-collision check in ``pf.State.bindings``.
-    _SELF_COLLISION_BINDINGS = 'self'
-
     def _encode_guard(self, state: pf.State) -> None:
         """Write the report of the guard, or zeros with no box. A side that is not a ``BoxSide`` raises ValueError."""
         if not state.bounds_enabled:
             FrankaState.GUARD.write(self.array, None)
             return
         bindings = dict(state.bindings)
-        self_bindings = bindings.pop(FrankaState._SELF_COLLISION_BINDINGS, 0)
+        self_bindings = bindings.pop(_SELF_COLLISION_BINDINGS, 0)
         target = state.committed_target
         report = GuardReport(
             bindings={**dict.fromkeys(BoxSide, 0), **{BoxSide(name): count for name, count in bindings.items()}},
@@ -392,8 +394,13 @@ class _Arm(DriverRun[command.CommandType]):
         safe_inputs: _SafeInputs,
         max_reference_speed: float,
         max_gripper_point_speed: float | None,
+        holds: pimm.SignalEmitter[MoveHold],
+        self_pairs: 'sk.Guard | None',
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=2000)
+        self.holds = holds
+        # The guard of the arm model that the arm holds, which gives the distance of each self pair; None with no guard
+        self._self_pairs = self_pairs
         self._robot: pf.Robot | None = None
         # Why the driver has no connection to the arm; None while ``robot`` drives the arm.
         self.disconnect_cause: Exception | None = RuntimeError('the driver has not connected yet')
@@ -756,7 +763,37 @@ class _Arm(DriverRun[command.CommandType]):
         with self.lose_control_on_failure():
             arrived = self.robot.state()
         self.publish(arrived)
+        if settled is MoveStatus.BOUNDED:
+            hold = self._hold(target, first, arrived)
+            logger.info(
+                f'The arm stopped short of its target, held by {hold.held_by}: '
+                f'target {self._joints(hold.target)} rad, reached {self._joints(hold.reached)} rad'
+            )
+            self.holds.emit(hold)
         return settled
+
+    @staticmethod
+    def _joints(q: np.ndarray) -> str:
+        return '[' + ', '.join(f'{v:.3f}' for v in q) + ']'
+
+    def _hold(self, target: np.ndarray, before: 'pf.State', after: 'pf.State') -> MoveHold:
+        """What held the move to ``target``: each key that the guard counted from ``before`` to ``after``."""
+        held = {key for key, count in after.bindings.items() if count > before.bindings.get(key, 0)}
+        sides = tuple(side for side in BoxSide if side.value in held)
+        reached = np.asarray(after.q, dtype=np.float64)
+        self_pair = self._nearest_self_pair(reached) if _SELF_COLLISION_BINDINGS in held else None
+        return MoveHold(np.asarray(target, dtype=np.float64), reached, sides, self_pair)
+
+    def _nearest_self_pair(self, q: np.ndarray) -> SelfPairDistance:
+        """The self pair nearest to its least distance at ``q``."""
+        if self._self_pairs is None:
+            raise RuntimeError('the arm counted a self-collision hold with no guard')
+        pairs = self._self_pairs
+        floors = {pair.name: pairs.self_pair_limit(i) for i, pair in enumerate(pairs.model.self_collision.pairs)}
+        nearest = min(pairs.distances(q).pairs, key=lambda row: row.clearance - floors[row.pair])
+        # shared_kinematics names a self pair ``<part>-<part>``, and no part name holds a ``-``
+        first, second = nearest.pair.split('-', 1)
+        return SelfPairDistance((first, second), float(nearest.clearance))
 
     def _hold_a_missed_goal(self, target: np.ndarray) -> MoveStatus:
         """How the goal ``target`` settled; hold the arm where it stands and raise ``TimeoutError`` if it did not."""
@@ -1047,6 +1084,8 @@ class Robot(pimm.ControlSystem):
         self.recover = pimm.calls.ControlSystemHandler[None, RecoveryOutcome](self)
         # The step a recover call is at. A control box reboot holds one for minutes.
         self.recovery_step = pimm.ControlSystemEmitter[RecoveryStep](self)
+        # What held each sync move that the guard cut short, sent before the move answers BOUNDED.
+        self.move_holds = pimm.ControlSystemEmitter[MoveHold](self)
         self._load = load
         self._collision_coeff = collision_coeff
         self._desk_credentials = _read_desk_credentials() if manage_desk else None
@@ -1132,22 +1171,26 @@ class Robot(pimm.ControlSystem):
         return pf.WorkspaceBounds(sides, box.base_pose.as_matrix)
 
     @staticmethod
-    def _guard_arguments(guard: Guard, box: WorkspaceBox | None) -> dict[str, Any]:
-        """The ``pf.Robot`` arguments that hold ``guard`` with ``box`` on the FR3 with the 2F-85."""
+    def _arm_model(guard: Guard) -> 'sk.ArmModel':
+        """The FR3 with the 2F-85 and the attachments of ``guard``, as the guard checks it."""
         import shared_kinematics as sk  # noqa: PLC0415
 
         # pf.Robot places the model at the base pose of the bounds, so the model holds no base pose of its own
-        model = sk.load_arm(
+        return sk.load_arm(
             bundled_franka_model()[roboarm_keys.URDF],
             sk.arm_table('fr3'),
             sk.gripper_table('robotiq_2f85'),
             shared_attachments(guard),
             gripper_self_pairs=True,
         )
+
+    @staticmethod
+    def _guard_arguments(guard: Guard, box: WorkspaceBox | None) -> dict[str, Any]:
+        """The ``pf.Robot`` arguments that hold ``guard`` with ``box`` on the FR3 with the 2F-85."""
         return {
             'workspace_bounds': None if box is None else Robot._workspace_bounds(box),
             'clip_joint_targets_self_collision': guard.clip_self_collision,
-            'arm_model': model,
+            'arm_model': Robot._arm_model(guard),
         }
 
     @functools.cached_property
@@ -1177,7 +1220,16 @@ class Robot(pimm.ControlSystem):
             safe_inputs,
             self._max_reference_speed,
             self._max_gripper_point_speed,
+            self.move_holds,
+            None if self._guard is None else self._self_pairs(self._guard),
         )
+
+    @staticmethod
+    def _self_pairs(guard: Guard) -> 'sk.Guard':
+        """The shared kinematics guard of the arm model of ``guard``, which gives the distance of each self pair."""
+        import shared_kinematics as sk  # noqa: PLC0415
+
+        return sk.guard(Robot._arm_model(guard))
 
     def _connect(self, arm: _Arm) -> None:
         """Configure the libfranka handle, publish the model and the box it reports, and drive the arm over it.
