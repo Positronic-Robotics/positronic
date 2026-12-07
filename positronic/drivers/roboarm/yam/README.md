@@ -39,6 +39,10 @@ fingertip. The default `link_clearance_m` of 10 mm holds that. The other way, th
 flat face by more than the clearance: a fingertip stops 3.5 mm on average and up to 6 mm farther from the table top.
 A negative `fingertip_clearance_m` brings the fingertips nearer.
 
+The points are only on the meshes of the arm model: its links, its gripper and its fingertips. A wrist camera and its
+bracket are not in the model, so nothing keeps them clear of the obstacles. Where a wrist camera leads the gripper
+toward the table or a wall, it can touch first.
+
 The obstacles apply to each command to the chain: Cartesian and joint targets, policies and teleop, the park, the
 start move and blocking moves. A streamed target inside an obstacle stops the arm at the obstacle. A blocking move
 takes only a target clear of the obstacles: a joint target in an obstacle, or a Cartesian target whose every IK answer

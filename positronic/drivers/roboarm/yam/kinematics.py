@@ -37,6 +37,8 @@ CHECK_STEPS = 4
 # the middle of the cell, and covers the others. The fingers are open, the widest they go. A face reaches past the
 # cover of its points by 4.5 mm at most on a link and 2.5 mm on a fingertip, where an edge of an obstacle meets it
 # between its points.
+# shortcut: a wrist camera and its bracket are not in the model, so nothing keeps them clear. Add their shape here once
+# their mount on the rig is measured.
 CLEAR_BODIES = {
     'link1': 0.01,
     'link2': 0.01,
