@@ -969,6 +969,10 @@ def _bounded_hold(world, arm: FakeArm, *keys: str, **kwargs) -> MoveHold:
     return holds.emitted[0][1]
 
 
+# `shared-kinematics` ships wheels for Linux only
+needs_arm_model = pytest.mark.skipif(sys.platform != 'linux', reason='the guard model needs shared-kinematics')
+
+
 def _built_pairs(guard: Guard):
     """The shared kinematics guard of the arm model that the driver builds for ``guard``."""
     import shared_kinematics as sk  # noqa: PLC0415
@@ -995,6 +999,16 @@ def test_a_bounded_move_names_each_side_of_the_box_that_held_it(world, caplog):
     assert 'reached [0.000, -0.310, 0.000, -1.650, 0.000, 1.522, 0.000] rad' in caplog.text
 
 
+def test_a_bounded_move_held_by_the_box_needs_no_shared_kinematics(world, monkeypatch):
+    """`shared-kinematics` ships wheels for Linux only, so a driver on another platform holds moves without it."""
+    monkeypatch.setitem(sys.modules, 'shared_kinematics', None)
+
+    hold = _bounded_hold(world, FakeArm(PARK, polls_to_reach=1), BoxSide.DESK.value, guard=GUARD)
+
+    assert hold.sides == (BoxSide.DESK,)
+
+
+@needs_arm_model
 def test_a_bounded_move_that_the_self_clip_held_names_the_nearest_self_pair_with_no_box(world, caplog):
     """With no box the arm sends no guard report, and the self clip still holds moves."""
     arm = FakeArm(PARK, polls_to_reach=1)
@@ -3613,10 +3627,6 @@ class _BuiltArm:
     def __init__(self, *args, **kwargs):
         self.args = args
         self.kwargs = kwargs
-
-
-# `shared-kinematics` ships wheels for Linux only
-needs_arm_model = pytest.mark.skipif(sys.platform != 'linux', reason='the guard model needs shared-kinematics')
 
 
 def _built_arm(monkeypatch, **kwargs) -> _BuiltArm:

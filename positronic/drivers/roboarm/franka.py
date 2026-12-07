@@ -395,11 +395,12 @@ class _Arm(DriverRun[command.CommandType]):
         max_reference_speed: float,
         max_gripper_point_speed: float | None,
         holds: pimm.SignalEmitter[MoveHold],
-        self_pairs: 'sk.Guard | None',
+        self_pairs: 'Callable[[], sk.Guard] | None',
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=2000)
         self.holds = holds
-        # The guard of the arm model that the arm holds, which gives the distance of each self pair; None with no guard
+        # Builds the guard of the arm model, which gives the distance of each self pair; None with no guard. Called at
+        # the first self-collision hold only, because `shared-kinematics` ships wheels for Linux only.
         self._self_pairs = self_pairs
         self._robot: pf.Robot | None = None
         # Why the driver has no connection to the arm; None while ``robot`` drives the arm.
@@ -788,7 +789,7 @@ class _Arm(DriverRun[command.CommandType]):
         """The self pair nearest to its least distance at ``q``."""
         if self._self_pairs is None:
             raise RuntimeError('the arm counted a self-collision hold with no guard')
-        pairs = self._self_pairs
+        pairs = self._self_pairs()
         floors = {pair.name: pairs.self_pair_limit(i) for i, pair in enumerate(pairs.model.self_collision.pairs)}
         nearest = min(pairs.distances(q).pairs, key=lambda row: row.clearance - floors[row.pair])
         # shared_kinematics names a self pair ``<part>-<part>``, and no part name holds a ``-``
@@ -1221,7 +1222,7 @@ class Robot(pimm.ControlSystem):
             self._max_reference_speed,
             self._max_gripper_point_speed,
             self.move_holds,
-            None if self._guard is None else self._self_pairs(self._guard),
+            None if self._guard is None else functools.cache(functools.partial(self._self_pairs, self._guard)),
         )
 
     @staticmethod
