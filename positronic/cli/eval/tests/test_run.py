@@ -1,19 +1,25 @@
 import importlib
+import importlib.metadata
 import inspect
+import json
 import logging
 import os
 import re
+import subprocess
 import sys
 from contextlib import contextmanager
 from functools import partial
 from itertools import islice
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
 
+import configuronic as cfn
 import numpy as np
 import pos3
 import pytest
+import yaml
 from eval_vocabulary.episode import ABC_REWARD_SIGNAL, SIGNAL_FILE_SUFFIX, SUBTASK_SIGNAL
 from eval_vocabulary.timeline import HARNESS_WORLD
 from positronic_evals.evals import (
@@ -219,6 +225,7 @@ class _ScriptedEpisodes(pimm.ControlSystem):
 
     def __init__(self, outcomes: list[dict | Exception]):
         self.asked: list[Task] = []
+        self.caps: list[float | None] = []
         self._outcomes = list(outcomes)
         self.perform_task = pimm.calls.ControlSystemHandler[Rollout, dict](self)
 
@@ -226,6 +233,7 @@ class _ScriptedEpisodes(pimm.ControlSystem):
         while not should_stop.value:
             for call in self.perform_task.incoming():
                 self.asked.append(call.request.task)
+                self.caps.append(call.request.max_real_time_factor)
                 outcome = self._outcomes.pop(0)
                 if isinstance(outcome, Exception):
                     call.set_exception(outcome)
@@ -234,8 +242,8 @@ class _ScriptedEpisodes(pimm.ControlSystem):
             yield pimm.Sleep(0.01)
 
 
-def _drive(tasks: list[Task], episodes: _ScriptedEpisodes) -> None:
-    driver = TaskDriver(partial(iter, tasks), _IdlePolicy(), None)
+def _drive(tasks: list[Task], episodes: _ScriptedEpisodes, max_real_time_factor: float | None = None) -> None:
+    driver = TaskDriver(partial(iter, tasks), _IdlePolicy(), None, max_real_time_factor=max_real_time_factor)
     with pimm.World(virtual_time=True) as world:
         world.connect(driver.perform_task, episodes.perform_task)
         for _ in islice(world.start([driver, episodes]), 200):
@@ -259,6 +267,15 @@ def test_a_failed_episode_ends_the_run_and_no_task_runs_twice(failure):
     assert episodes.asked == [tasks[0]]
 
 
+@pytest.mark.timeout(3.0)
+@pytest.mark.parametrize('factor', [None, 0.5])
+def test_the_driver_runs_every_rollout_under_its_cap_on_the_clock_rate(factor):
+    episodes = _ScriptedEpisodes([{}, {}])
+    _drive(_tasks(2), episodes, max_real_time_factor=factor)
+
+    assert episodes.caps == [factor, factor]
+
+
 # `positronic.cli.eval` exports a command named `run`, which takes the attribute path to this module.
 run_module = importlib.import_module('positronic.cli.eval.run')
 
@@ -277,21 +294,93 @@ def test_a_local_run_stamps_its_charge_on_every_task(run_command, monkeypatch, s
     made = [Task(instruction='t', timeout_sec=1.0) for _ in range(2)]
     seen: list[Task] = []
 
-    def capture(policy, evals, output_dir, timing, dataset_factory):
+    def capture(policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor):
         seen.extend(evals[0].tasks())
 
     monkeypatch.setattr(run_module, 'main', capture)
-    eval_cfg = Eval(embodiment=cast(Embodiment, SimpleNamespace(simulated=True)), tasks=partial(iter, made))
+    eval_cfg = cfn.Config(Eval, embodiment=SimpleNamespace(simulated=True), tasks=partial(iter, made))
 
     run_command(run_module.run, eval=eval_cfg, policy='a policy', **states)
 
     assert [task.inference_charge for task in seen] == [charged, charged]
 
 
+@pytest.mark.parametrize('states, factor', [({}, None), ({'max_real_time_factor': 0.5}, 0.5)])
+def test_a_local_run_passes_its_cap_on_the_clock_rate_to_the_sweep(run_command, monkeypatch, states, factor):
+    seen: list[float | None] = []
+
+    def capture(policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor):
+        seen.append(max_real_time_factor)
+
+    monkeypatch.setattr(run_module, 'main', capture)
+    eval_cfg = cfn.Config(Eval, embodiment=SimpleNamespace(simulated=True), tasks=partial(iter, []))
+
+    run_command(run_module.run, eval=eval_cfg, policy='a policy', **states)
+
+    assert seen == [factor]
+
+
 def test_a_local_run_refuses_an_unknown_charge(run_command):
-    eval_cfg = Eval(embodiment=cast(Embodiment, SimpleNamespace(simulated=True)), tasks=partial(iter, []))
+    eval_cfg = cfn.Config(Eval, embodiment=SimpleNamespace(simulated=True), tasks=partial(iter, []))
     with pytest.raises(SystemExit, match='model'):
         run_command(run_module.run, eval=eval_cfg, policy='a policy', inference_charge='model')
+
+
+TOY_REACH_EVALS = """
+from functools import partial
+
+import configuronic as cfn
+
+from positronic.eval import Embodiment, Eval
+
+stub = cfn.Config(
+    Embodiment,
+    descriptor='toy_reach',
+    observations={},
+    commands={},
+    prepare_handlers={},
+    static_meta={},
+    meta_source=None,
+    simulated=True,
+)
+reach = cfn.Config(Eval, embodiment=stub, tasks=partial(iter, ()))
+"""
+
+
+def _install_toy_reach(tmp_path: Path, monkeypatch) -> str:
+    """Install `toy-reach` 0.1.0 as an editable distribution from a git checkout, and return its commit."""
+    checkout = tmp_path / 'toy_reach_checkout'
+    (checkout / 'toy_reach').mkdir(parents=True)
+    (checkout / 'toy_reach' / '__init__.py').write_text('')
+    (checkout / 'toy_reach' / 'evals.py').write_text(TOY_REACH_EVALS)
+    env = {'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t'}
+    for args in (['init', '-q'], ['add', '.'], ['commit', '-q', '-m', 'init'], ['rev-parse', 'HEAD']):
+        done = subprocess.run(['git', '-C', str(checkout), *args], check=True, capture_output=True, text=True, env=env)
+
+    dist_info = tmp_path / 'site' / 'toy_reach-0.1.0.dist-info'
+    dist_info.mkdir(parents=True)
+    (dist_info / 'METADATA').write_text('Metadata-Version: 2.1\nName: toy-reach\nVersion: 0.1.0\n')
+    (dist_info / 'top_level.txt').write_text('toy_reach\n')
+    (dist_info / 'direct_url.json').write_text(json.dumps({'url': checkout.as_uri(), 'dir_info': {'editable': True}}))
+    monkeypatch.syspath_prepend(str(tmp_path / 'site'))
+    monkeypatch.syspath_prepend(str(checkout))
+    for module in ('toy_reach', 'toy_reach.evals'):
+        monkeypatch.delitem(sys.modules, module, raising=False)
+    return done.stdout.strip()
+
+
+def test_a_run_of_an_eval_from_another_package_records_that_packages_revision(run_command, tmp_path, monkeypatch):
+    commit = _install_toy_reach(tmp_path, monkeypatch)
+    output = tmp_path / 'recording'
+
+    with pos3.mirror(cache_root=str(tmp_path / 'mirror'), show_progress=False):
+        run_command(run_module.run, eval='@toy_reach.evals.reach', policy=_IdlePolicy(), output_dir=output)
+
+    (metadata_file,) = output.glob('run_metadata_*.yaml')
+    metadata = yaml.safe_load(metadata_file.read_text())
+    assert metadata['toy-reach_version'] == '0.1.0'
+    assert metadata['git.toy-reach']['commit'] == commit
+    assert metadata['positronic_version'] == importlib.metadata.version('positronic')
 
 
 SMOKE = 'molmo.franka_pick_mini_smoke'
@@ -309,7 +398,9 @@ def test_local_eval_accepts_a_writer_preset_from_the_cli(run_command, monkeypatc
 def test_a_local_run_of_a_public_eval_runs_the_config_its_definition_names(run_command, monkeypatch):
     seen: list[Eval] = []
     monkeypatch.setattr(
-        run_module, 'main', lambda policy, evals, output_dir, timing, dataset_factory: seen.extend(evals)
+        run_module,
+        'main',
+        lambda policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor: seen.extend(evals),
     )
 
     run_command(run_module.run, eval=SMOKE, policy='a policy')
@@ -324,7 +415,9 @@ def test_a_local_run_of_a_public_eval_prints_the_score_of_the_episodes_it_record
     monkeypatch.setattr(
         run_module,
         'main',
-        lambda policy, evals, output_dir, timing, dataset_factory: _record(output_dir, [True, False, True, True]),
+        lambda policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor: _record(
+            output_dir, [True, False, True, True]
+        ),
     )
 
     run_command(run_module.run, eval=SMOKE, policy='a policy', output_dir=tmp_path)
@@ -334,7 +427,11 @@ def test_a_local_run_of_a_public_eval_prints_the_score_of_the_episodes_it_record
 
 
 def test_a_local_run_of_a_public_eval_without_an_output_dir_prints_no_score(run_command, monkeypatch, capsys, caplog):
-    monkeypatch.setattr(run_module, 'main', lambda policy, evals, output_dir, timing, dataset_factory: [])
+    monkeypatch.setattr(
+        run_module,
+        'main',
+        lambda policy, evals, output_dir, timing, dataset_factory, packages, max_real_time_factor: [],
+    )
 
     with caplog.at_level(logging.WARNING, logger=run_module.logger.name):
         run_command(run_module.run, eval=SMOKE, policy='a policy')
@@ -467,7 +564,7 @@ PINNED = public_eval(EvalRef(SMOKE)).positronic_revision
 def test_a_public_eval_warns_unless_the_installed_positronic_is_the_platforms(
     monkeypatch, caplog, installed: dict | None, warns: bool
 ):
-    monkeypatch.setattr(run_module, 'get_package_git_state', lambda: installed)
+    monkeypatch.setattr(run_module, 'get_package_git_state', lambda distribution: installed)
 
     with caplog.at_level(logging.WARNING, logger=run_module.logger.name):
         run_module._public_eval_definition(SMOKE)

@@ -19,6 +19,9 @@ import json
 import logging
 import ssl
 import time
+from collections import deque
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -32,30 +35,30 @@ from shared.faceblur import FaceBlurrer
 
 from pimm.logging import init_logging
 from positronic import keys
+from positronic.gui.video_stream import AnnexBDecoder
 from positronic.offboard.server import serve
 from positronic.offboard.server_utils import warmup
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Sequential
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs
-from positronic.policy.codecs import ACTION, ResizeMode, TransformImages
-from positronic.policy.processors import ChunkedSchedule, DelayEstimate, TemporalStack, TrajectoryPlayer
+from positronic.policy.codecs import ACTION
+from positronic.policy.processors import Periodic, TrajectoryPlayer
 from positronic.vendors import dream
 from positronic.vendors.dream import codecs
 from positronic.vendors.dream.limits import ChunkLimits, LimitReport, YamChunkLimiter
+from positronic.vendors.dream.stream import DreamStream
 
 logger = logging.getLogger(__name__)
 
 # Dream-1 reads each frame as a JPEG of this quality.
 JPEG_QUALITY = 85
-# The client bounds each view to this size, and the codec on this server cuts it to `codecs.FRAME_SIZE`. A view from
-# 4:3 to 16:9 keeps all of `codecs.FRAME_SIZE` after the cut, so the server does not enlarge it.
-UPLOAD_SIZE = (codecs.FRAME_SIZE[0], codecs.FRAME_SIZE[0])
+VIDEO_BITRATE = 1_000_000
 
 
 def _canary_request() -> dict[str, Any]:
     """A fixed observation: a gradient with a red block that moves right over the window, and both arms raised."""
-    width, height = codecs.FRAME_SIZE
+    width, height = dream.FRAME_SIZE
     frames = []
     for index in range(codecs.WINDOW_FRAMES):
         frame = np.zeros((height, width, 3), np.uint8)
@@ -72,6 +75,7 @@ def _canary_request() -> dict[str, Any]:
     return {
         dream.OBSERVATION: observation,
         dream.FRAMES: {dream.FRAME_WINDOW.format(camera=camera): window for camera in dream.CAMERAS},
+        policy_keys.SAMPLE_INDEX: len(window) - 1,
     }
 
 
@@ -101,8 +105,7 @@ class _Session:
         self.client = dream_client.DreamClient()
         self.client.policy(config)
         self.traces = _watch_traces(self.client)
-        # The time of the last frame sent, on a clock of this session only: DreamAPI reads 0.2 s between frames.
-        self.frame_s = 0.0
+        self.last_sample_index: int | None = None
         # The time played since the ramp started, at the first row of the next chunk.
         self.elapsed_s = 0.0
         # When the last call answered, on the monotonic clock.
@@ -182,17 +185,22 @@ class DreamModel(Model):
     def _send(self, session: _Session, request: dict[str, Any]) -> dict[str, np.ndarray]:
         """The chunk of each arm that DreamAPI answers to `request`, as `(rows, 7)`."""
         observation = request[dream.OBSERVATION]
-        windows = {key: [self._jpeg(frame) for frame in stack] for key, stack in request[dream.FRAMES].items()}
+        windows = request[dream.FRAMES]
         counts = {len(window) for window in windows.values()}
         if len(counts) != 1:
             raise ValueError(f'Every camera must send the same number of frames, got {sorted(counts)}')
         if session.answered_s is not None and time.monotonic() - session.answered_s > self._session_idle_s:
             session.client.reset_episode()
+            session.last_sample_index = None
             session.record['renewed'] += 1
-        for index in range(counts.pop()):
-            session.frame_s += codecs.FRAME_PERIOD_S
-            frames = {key: window[index] for key, window in windows.items()}
-            session.client.set_observation(frames, observation, timestamp=session.frame_s)
+        last = request[policy_keys.SAMPLE_INDEX]
+        first = last - counts.pop() + 1
+        # The SDK retains the overlapping samples. A tick at the same timestamp refreshes only the robot state.
+        start = first if session.last_sample_index is None else max(first, min(session.last_sample_index + 1, last))
+        for index in range(start, last + 1):
+            frames = {key: self._jpeg(window[index - first]) for key, window in windows.items()}
+            session.client.set_observation(frames, observation, timestamp=index * codecs.FRAME_PERIOD_S)
+            session.last_sample_index = index
         reply = self._get_action(session)
         session.answered_s = time.monotonic()
         return {arm: np.asarray(reply[dream.CHUNKS[arm]], dtype=np.float64) for arm in keys.BIMANUAL_ARMS}
@@ -301,7 +309,7 @@ class DreamModel(Model):
             limited[arm], reports[arm] = self._limiter.limit(chunks[arm][dropped:end], start[arm], session.elapsed_s)
         session.last_sent = {arm: rows[-1] for arm, rows in limited.items()}
         rows = end - dropped
-        session.elapsed_s += rows / codecs.FPS
+        session.elapsed_s += rows / dream.FPS
         call = self._call_record(session, rows, dropped, mode, reports)
         session.record['calls'].append(call)
         logger.info('Dream call: trace %s, %s ms round trip', call['trace_id'], call['rtt_ms'])
@@ -310,7 +318,7 @@ class DreamModel(Model):
         recorded = np.full((answered, actions.shape[1]), np.nan)
         recorded[dropped:end] = actions
         session.limited.append(recorded)
-        return [{ACTION: action} for action in actions]
+        return [{keys.arm_channel(ACTION, arm): limited[arm][i] for arm in keys.BIMANUAL_ARMS} for i in range(rows)]
 
     def end_session(self, session_id: str) -> None:
         session = self._sessions.pop(session_id, None)
@@ -339,7 +347,7 @@ class DreamModel(Model):
 
 def _wait_until_warm(config: dict[str, Any], deadline_s: float) -> None:
     """Send black frames until the model answers. A cold model takes up to an hour to start."""
-    width, height = codecs.FRAME_SIZE
+    width, height = dream.FRAME_SIZE
     black = base64.b64encode(cv2.imencode('.jpg', np.zeros((height, width, 3), np.uint8))[1].tobytes()).decode()
     observation = _canary_request()[dream.OBSERVATION]
     frames = {dream.FRAME_WINDOW.format(camera=camera): black for camera in dream.CAMERAS}
@@ -378,6 +386,102 @@ def _wait_until_warm(config: dict[str, Any], deadline_s: float) -> None:
                 stale_sent = False
 
 
+class _VideoSession:
+    """Decode one ordered camera upload at a time while a prediction uses a snapshot of the window."""
+
+    def __init__(self):
+        self.decoders = {dream.FRAME_WINDOW.format(camera=camera): AnnexBDecoder() for camera in dream.CAMERAS}
+        self.history: deque[dict[str, np.ndarray]] = deque(maxlen=codecs.WINDOW_FRAMES)
+        self.last_index: int | None = None
+        self.pending: Future[list[dict[str, Any]]] | None = None
+
+    def read_prediction(self) -> list[dict[str, Any]] | None:
+        if self.pending is None:
+            raise ValueError('No Dream prediction is outstanding for this session')
+        if not self.pending.done():
+            return None
+        completed, self.pending = self.pending, None
+        return completed.result()
+
+    def upload(self, obs: Obs, submit: Callable[[Obs], Future[list[dict[str, Any]]]]) -> None:
+        if obs[dream.START_PREDICTION] and self.pending is not None:
+            raise ValueError('A Dream prediction is already outstanding for this session')
+        index = obs[policy_keys.SAMPLE_INDEX]
+        if self.last_index is not None and index < self.last_index:
+            raise ValueError('Dream video sample indices must be nondecreasing')
+        frames = {
+            key: codecs.prepare_frame(decoder.decode(obs[dream.FRAMES][key]), obs[codecs.CROP_META])
+            for key, decoder in self.decoders.items()
+        }
+        if self.last_index is not None:
+            if index == self.last_index:
+                self.history.pop()
+            else:
+                gap = min(index - self.last_index - 1, codecs.WINDOW_FRAMES - 1)
+                self.history.extend([self.history[-1]] * gap)
+        self.history.append(frames)
+        self.last_index = index
+        if obs[dream.START_PREDICTION]:
+            windows = {key: [sample[key] for sample in self.history] for key in frames}
+            self.pending = submit({**obs, dream.FRAMES: windows})
+
+
+class DreamVideoModel(Model):
+    """Receive periodic video samples and run DreamAPI predictions on the shared blurrer and limiter's worker."""
+
+    def __init__(self, predictor: Model):
+        self._predictor = predictor
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='dream-predict')
+        self._sessions: dict[str, _VideoSession] = {}
+
+    def __call__(self, obs: Obs, *, session_id: str) -> list[dict[str, Any]] | None:
+        if session_id not in self._sessions:
+            self._sessions[session_id] = _VideoSession()
+        session = self._sessions[session_id]
+        if obs.get(dream.READ_PREDICTION):
+            return session.read_prediction()
+        session.upload(obs, lambda window: self._worker.submit(self._predict, window, session_id))
+        return None
+
+    def _predict(self, window: Obs, session_id: str) -> list[dict[str, Any]]:
+        started = time.monotonic()
+        chunk = self._predictor(window, session_id=session_id)
+        if chunk:
+            chunk[0] = {**chunk[0], dream.PREDICTION_SECONDS: time.monotonic() - started}
+        return chunk
+
+    def end_session(self, session_id: str) -> Future[None] | None:
+        session = self._sessions.pop(session_id, None)
+        if session is None:
+            return None
+        pending = session.pending
+        if pending is not None and pending.cancel():
+            pending = None
+        return self._worker.submit(self._finish_session, session_id, pending)
+
+    def _finish_session(self, session_id: str, pending: Future[list[dict[str, Any]]] | None) -> None:
+        try:
+            if pending is not None:
+                pending.result()
+        finally:
+            cleanup = self._predictor.end_session(session_id)
+            if cleanup is not None:
+                cleanup.result()
+
+    def meta(self) -> dict[str, Any]:
+        return self._predictor.meta()
+
+    def close(self) -> None:
+        try:
+            for session_id in list(self._sessions):
+                cleanup = self.end_session(session_id)
+                if cleanup is not None:
+                    cleanup.result()
+        finally:
+            self._worker.shutdown(wait=True)
+            self._predictor.close()
+
+
 @cfn.config(
     checkpoint='dreamlabs/dream-1-beta',
     limits=cfn.Config(ChunkLimits),
@@ -407,7 +511,7 @@ def dream_model(
         'timeout_ms': timeout_ms,
         'strict': False,
         '_record': False,
-        'action_hz': codecs.FPS,
+        'action_hz': dream.FPS,
     }
     directory = Path(sessions_dir).expanduser().resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -418,33 +522,21 @@ def dream_model(
         'dream.client_version': dream_client.__version__,
         'dream.limits': dataclasses.asdict(limits),
     }
-    limiter = YamChunkLimiter(limits, codecs.FPS)
+    limiter = YamChunkLimiter(limits, dream.FPS)
     model = DreamModel(config, limiter, FaceBlurrer(), directory, retry_deadline_s, session_idle_s, meta)
     _wait_until_warm(config, warm_deadline_s)
     warmup(model, _canary_request())
-    return model
+    return DreamVideoModel(model)
 
 
-@cfn.config(crop_to_aspect=True, max_lead_s=1.6)
-def pipeline(crop_to_aspect: bool, max_lead_s: float) -> PolicyDeployment:
-    """The client keeps 9 frames of each camera, 0.2 s apart, and plays each chunk that the server sends whole at 20 Hz.
-
-    The client asks for the next chunk before the current one ends, by the longest of the last 5 round trips, at most
-    `max_lead_s`, and sends the rest of its plan, so the server can drop the rows that it plays first. The server cuts
-    each chunk to the rows that DreamAPI's client paces, and the ramp of the limiter counts every row sent as played,
-    so the schedule takes no horizon.
-    """
-    offsets = tuple(codecs.FRAME_PERIOD_S * (index + 1 - codecs.WINDOW_FRAMES) for index in range(codecs.WINDOW_FRAMES))
-    stack = TemporalStack(
-        keys=(keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE), offsets_sec=offsets, pad_start=False
-    )
+@cfn.config(crop_to_aspect=True, max_lead_s=1.6, video_bitrate=VIDEO_BITRATE)
+def pipeline(crop_to_aspect: bool, max_lead_s: float, video_bitrate: int) -> PolicyDeployment:
+    """Send one H.264 frame per camera every 0.2 s and play the returned chunks at 20 Hz."""
     local = Sequential(
-        stack,
-        TrajectoryPlayer(plan_key=policy_keys.PLAN, replan_on_error=True),
-        ChunkedSchedule(codecs.FPS, inference_lead=DelayEstimate.max(last=5, max_sec=max_lead_s)),
-        TransformImages(*UPLOAD_SIZE, mode=ResizeMode.BOUND),
+        TrajectoryPlayer(replan_on_error=True), Periodic(dream.VIDEO_FPS), DreamStream(video_bitrate, max_lead_s)
     )
-    return PolicyDeployment(local, codecs.yam_bimanual.override(crop_to_aspect=crop_to_aspect).instantiate())
+    codec = codecs.yam_bimanual.override(crop_to_aspect=crop_to_aspect).instantiate()
+    return PolicyDeployment(local, codec, compress_images=False)
 
 
 COMMANDS = {'yam_bimanual': serve.override(model=dream_model, pipeline=pipeline)}

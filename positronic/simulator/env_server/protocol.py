@@ -72,8 +72,7 @@ FRAME_ROBOT_META = 'robot_meta'
 FRAME_CONTROL_DT = 'control_dt'
 FRAME_DONE = 'done'
 FRAME_SUCCESS = 'success'
-# A slot's goal text, in a frame where the env moved its goal away from the listed instruction of the slot's task, or
-# from the goal it reported last in the episode.
+# A simulator that supplies the instruction sets this on reset and on each subsequent change.
 FRAME_GOAL = 'goal'
 # Whether the environment reports an arm error in this observation.
 OBS_ARM_ERROR = 'arm_error'

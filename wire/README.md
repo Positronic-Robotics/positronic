@@ -9,11 +9,13 @@ install `grpcio` and `websockets` independently.
 > covered by a backwards-compatibility guarantee. Pin the exact version you tested against.
 
 ```bash
-uv add "positronic-wire[websocket,grpc]==0.12.2"
+uv add "positronic-wire[websocket,grpc]==<version>"
 uv add "positronic-wire[websocket,grpc] @ git+https://github.com/Positronic-Robotics/positronic@<tag or commit>#subdirectory=wire"
 ```
 
-For an unpublished revision, use the Git installation pinned to a tag or commit.
+Replace `<version>` with the release you tested against. To match a `positronic` release, use the
+version that its `pyproject.toml` names. For an unpublished revision, use the Git installation pinned
+to a tag or commit.
 
 `positronic_wire` never imports `positronic` or `positronic_model_server`. Both packages depend on
 it: the server transports in `positronic_model_server` import the shared wire definitions, and

@@ -69,7 +69,7 @@ class _Arm(DriverRun[roboarm_command.CommandType]):
     def __init__(
         self,
         bus: MotorBus,
-        sync_move: pimm.calls.ControlSystemHandler[roboarm_command.CommandType, None],
+        sync_move: pimm.calls.ControlSystemHandler[roboarm_command.CommandType, MoveStatus],
         async_move: pimm.SignalReceiver[roboarm_command.CommandType],
         out: pimm.SignalEmitter[SO101State],
         grip_out: pimm.SignalEmitter[float],
@@ -156,7 +156,7 @@ class _Arm(DriverRun[roboarm_command.CommandType]):
         self._qpos, self._qpos_receipt, self._unsent = self._target_qpos(cmd), receipt, True
 
     def sync_move(
-        self, call: pimm.calls.Call[roboarm_command.CommandType, None], receipt: CommandReceipt | None
+        self, call: pimm.calls.Call[roboarm_command.CommandType, MoveStatus], receipt: CommandReceipt | None
     ) -> None:
         """Hold the arm where ``call`` asks; ``settle`` answers it once the bus reads back there. ``receipt`` is of
         ``call``."""
@@ -209,7 +209,7 @@ class Robot(pimm.ControlSystem):
         self.motor_bus = motor_bus
         self.mujoco_model_path = 'positronic/drivers/roboarm/so101/so101.xml'
         self.commands = pimm.ControlSystemReceiver[roboarm_command.CommandType](self)
-        self.sync_move = pimm.calls.ControlSystemHandler[roboarm_command.CommandType, None](self)
+        self.sync_move = pimm.calls.ControlSystemHandler[roboarm_command.CommandType, MoveStatus](self)
         self.target_grip = pimm.ControlSystemReceiver[float](self)
 
         self.grip = pimm.ControlSystemEmitter[float](self)

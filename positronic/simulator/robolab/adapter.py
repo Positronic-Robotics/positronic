@@ -1,10 +1,14 @@
-"""The client-side RoboLab adapters, between the canonical embodiment contract and the RoboLab wire.
+"""The client side of a RoboLab robot: its adapters, between the canonical embodiment contract and the RoboLab wire,
+and ``RobolabRobot``, which names the robot's server module beside them.
 
 The env server owns the action encoding: joint targets and IK. ``RobolabDroidAdapter`` serves the DROID rig and
 ``RobolabYamAdapter`` the two-arm YAM.
 """
 
 from abc import abstractmethod
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -12,9 +16,12 @@ import numpy as np
 import pimm
 from positronic import geom, keys
 from positronic.drivers.roboarm.models import ROBOLAB_EE_FRAME
+from positronic.eval import Embodiment
 from positronic.eval import keys as eval_keys
-from positronic.simulator.env_server import protocol, yam_observations
+from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.adapter import WireCommandAdapter
+from positronic.simulator.env_server.arm_observations import arm_observations
+from positronic.simulator.env_server.proxy import RemoteEnvControlSystem
 from positronic.simulator.mujoco.sim import MujocoFrankaState
 from positronic.simulator.robolab import keys as robolab_keys
 
@@ -22,8 +29,8 @@ from positronic.simulator.robolab import keys as robolab_keys
 class RobolabAdapter(WireCommandAdapter):
     """The task, camera, privileged and terminal mappings that every robot of the RoboLab env server shares."""
 
-    def __init__(self, camera_dict: dict[str, str], env_control_frame: geom.Transform3D | None = None):
-        super().__init__(env_control_frame)
+    def __init__(self, camera_dict: dict[str, str], control_frames: Mapping[str | None, geom.Transform3D]):
+        super().__init__(control_frames)
         self._camera_dict = camera_dict  # logical observation name -> the RoboLab obs image key
 
     def task_params(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -78,7 +85,7 @@ class RobolabAdapter(WireCommandAdapter):
             return None
         payload = {eval_keys.SUCCESS: bool(result[protocol.FRAME_SUCCESS])}
         if robolab_keys.FRAME_FAULT in result:
-            payload[robolab_keys.FAULT] = result[robolab_keys.FRAME_FAULT]
+            payload[eval_keys.FAULT] = result[robolab_keys.FRAME_FAULT]
         return payload
 
 
@@ -87,7 +94,7 @@ class RobolabDroidAdapter(RobolabAdapter):
 
     def __init__(self, camera_dict: dict[str, str]):
         # Converting here lets one checkpoint run unchanged on RoboLab and on the rig it stands in for.
-        super().__init__(camera_dict, ROBOLAB_EE_FRAME)
+        super().__init__(camera_dict, {None: ROBOLAB_EE_FRAME})
 
     def _arm_observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
         # The env reports the eef pose in the control frame IK drives; ``eef_quat`` is scalar-first (wxyz),
@@ -104,5 +111,26 @@ class RobolabDroidAdapter(RobolabAdapter):
 class RobolabYamAdapter(RobolabAdapter):
     """The two-arm YAM: per arm, the env measures at ``GRIPPER_SITE``, so the control frame is the identity."""
 
+    def __init__(self, camera_dict: dict[str, str]):
+        super().__init__(camera_dict, dict.fromkeys(keys.BIMANUAL_ARMS, geom.Transform3D.identity))
+
     def _arm_observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
-        return yam_observations.arm_observations(raw_obs, keys.BIMANUAL_ARMS, self._measure)
+        return arm_observations(raw_obs, self.arms, self.grip_arms, self._measure)
+
+
+@dataclass(frozen=True)
+class RobolabRobot:
+    """One robot of the RoboLab env server, as an eval meets it.
+
+    ``env`` names the robot's ``RobolabEnv`` subclass in the server's interpreter as ``module:Class``, and ``env_dir``
+    is the directory of that module (``launcher.serve_robolab``). ``camera_dict`` maps a camera set of the robot to
+    the ``camera_dict`` of its adapter and its embodiment, and refuses a set that the robot does not have.
+    A module named as a file of ``robolab/`` or ``env_server/`` (``keys``, ``env``, ``server``) is shadowed by it.
+    """
+
+    env: str
+    env_dir: Path
+    default_cameras: str
+    camera_dict: Callable[[str], dict[str, str]]
+    adapter: Callable[[dict[str, str]], RobolabAdapter]
+    embodiment: Callable[[RemoteEnvControlSystem, dict[str, str]], Embodiment]

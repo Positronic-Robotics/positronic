@@ -9,6 +9,7 @@ from functools import partial
 import numpy as np
 import pytest
 from positronic_model_server import grpc_wire, keys, protocol, serialization, server_wire, spec, websocket_wire
+from positronic_model_server.changes_only import RetainedFields
 from positronic_model_server.server import Model, ModelServer, Session
 from positronic_wire import grpc, websocket, wire
 
@@ -28,7 +29,6 @@ from positronic.policy.processors import (
     Periodic,
     RequestTiming,
     RTCSchedule,
-    TemporalStack,
     TrajectoryMerge,
     TrajectoryPlayer,
 )
@@ -95,6 +95,59 @@ def test_v3_client_preserves_native_markers_in_metadata_and_results(serving):
             session.close()
 
 
+def test_each_session_restores_complete_observations_from_field_changes(serving):
+    received, restored = [], []
+    schedule = InferenceSchedule(
+        10,
+        request_timing=RequestTiming.every(0.1),
+        merge=TrajectoryMerge.at_observation(),
+        latency_estimate=ConstantDuration(),
+    )
+
+    class RecordingSession(Session):
+        def __init__(self):
+            self.fields = RetainedFields(['prompt', 'clip'])
+            super().__init__(spec.sequence(schedule.to_spec(), self.fields.client_spec()))
+
+        def infer(self, observation):
+            received.append({k: v for k, v in observation.items() if k in ('prompt', 'clip', 'frame')})
+            restored.append(self.fields.restore(observation))
+
+    class RecordingModel(Model):
+        def prepare_session(self, params):
+            return RecordingSession()
+
+    clip = b'demo video'
+    steps = [('A', clip), ('A', clip), ('B', clip), ('B', None), ('B', None)]
+    with serving(RecordingModel) as (client, address):
+        policy = RemotePolicy(client.NAME, address)
+        for episode in [steps, [steps[-1]]]:
+            runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+            run = runtime.start(policy)
+            try:
+                for frame, (prompt, video) in enumerate(episode):
+                    run.send({
+                        policy_keys.OBS_TIME_NS: frame * 100_000_000,
+                        'frame': frame,
+                        'prompt': prompt,
+                        'clip': video,
+                    })
+                    assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+            finally:
+                runtime.close()
+                run.close()
+
+    assert received == [
+        {'frame': 0, 'prompt': 'A', 'clip': clip},
+        {'frame': 1},
+        {'frame': 2, 'prompt': 'B'},
+        {'frame': 3, 'clip': None},
+        {'frame': 4},
+        {'frame': 0, 'prompt': 'B', 'clip': None},
+    ]
+    assert [(obs['prompt'], obs['clip']) for obs in restored] == [*steps, steps[-1]]
+
+
 @pytest.fixture
 def watch_sends(monkeypatch):
     def watch(session):
@@ -152,36 +205,48 @@ def test_calls_pipeline_while_model_execution_and_replies_stay_ordered(serving, 
         session.close()
 
 
-def test_pipeline_timeout_fails_unanswered_calls_and_closes_session(serving, watch_sends):
-    release = threading.Event()
+def test_pipeline_timeout_fails_unanswered_calls_and_closes_session(serving, watch_sends, monkeypatch):
+    release, both_sent = threading.Event(), threading.Event()
 
     class StalledSession(Session):
         def infer(self, observation):
             if observation['index']:
-                assert release.wait(5)
+                assert release.wait(10)
             return observation['index']
 
     class StalledModel(Model):
         def prepare_session(self, params):
             return StalledSession(spec.component('chunked_schedule', version=2, fps=10))
 
-    with serving(StalledModel) as endpoint:
-        session = InferenceClient(*endpoint, infer_timeout=0.5).new_session()
+    with serving(StalledModel) as endpoint, ThreadPoolExecutor(max_workers=2) as pool:
+        session = InferenceClient(*endpoint, infer_timeout=10).new_session()
         assert session.infer({'index': 0}) == 0
         sent = watch_sends(session)
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        recv = session._conn.recv
+
+        def recv_after_both_sends(timeout=None):
+            # The session must have two unanswered calls when the receive times out.
+            assert both_sent.wait(10)
             try:
-                answers = []
-                for index in (1, 2):
-                    answers.append(pool.submit(session.infer, {'index': index}))
-                    assert sent.acquire(timeout=2)
-                for answer in answers:
-                    with pytest.raises((TimeoutError, wire.PeerDisconnected)):
-                        answer.result(timeout=3)
-                with pytest.raises(wire.PeerDisconnected):
-                    session.infer({'index': 3})
+                return recv(timeout=0)
             finally:
+                # The server must finish the calls before the connection can close.
                 release.set()
+
+        monkeypatch.setattr(session._conn, 'recv', recv_after_both_sends)
+        try:
+            first = pool.submit(session.infer, {'index': 1})
+            assert sent.acquire(timeout=5)
+            second = pool.submit(session.infer, {'index': 2})
+            assert sent.acquire(timeout=5)
+            both_sent.set()
+            assert isinstance(first.exception(timeout=10), TimeoutError)
+            assert isinstance(second.exception(timeout=10), (TimeoutError, wire.PeerDisconnected))
+            with pytest.raises(wire.PeerDisconnected):
+                session.infer({'index': 3})
+        finally:
+            release.set()
+            both_sent.set()
         session.close()
 
 
@@ -307,7 +372,8 @@ def test_stack_failure_drains_sent_inference_before_closing_session(serving):
     started, release = threading.Event(), threading.Event()
     order = []
     stack = spec.sequence(
-        TemporalStack(('image',), (0.0,)).to_spec(), spec.component('chunked_schedule', version=2, fps=10)
+        spec.component('transform_images', width=8, height=8, mode='bound', paths=[['image']]),
+        spec.component('chunked_schedule', version=2, fps=10),
     )
 
     class BlockingSession(Session):
@@ -430,7 +496,7 @@ def test_a_v3_joint_list_that_the_declared_stack_decodes_reaches_the_caller_as_a
     description = spec.sequence(
         spec.component('chunked_schedule', version=version, fps=20),
         spec.parallel(
-            spec.component('rename_observation_fields', mapping={}),
+            spec.component('select_observation_fields', mapping={}),
             spec.component('joint_position_action', joints_key=obs_keys.ROBOT_COMMAND, grip_key=obs_keys.TARGET_GRIP),
         ),
     )
@@ -438,6 +504,20 @@ def test_a_v3_joint_list_that_the_declared_stack_decodes_reaches_the_caller_as_a
         step = first_step(*endpoint)
     assert step is not None
     assert isinstance(step.commands[obs_keys.ROBOT_COMMAND], command.JointPosition)
+
+
+def test_parallel_raw_and_decoded_joint_targets_conflict(serving):
+    answer = [{obs_keys.ROBOT_COMMAND: JOINT_TARGET, obs_keys.TARGET_GRIP: 0.0}]
+    description = spec.sequence(
+        spec.component('chunked_schedule', version=2, fps=20),
+        spec.parallel(
+            spec.component('rename_observation_fields', mapping={}),
+            spec.component('joint_position_action', joints_key=obs_keys.ROBOT_COMMAND, grip_key=obs_keys.TARGET_GRIP),
+        ),
+    )
+    with serving(answering(answer, description)) as endpoint:
+        with pytest.raises(PolicyCommandError, match=obs_keys.ROBOT_COMMAND):
+            first_step(*endpoint)
 
 
 @pytest.mark.parametrize('version', [None, 1, spec.LATEST, 'current'])
