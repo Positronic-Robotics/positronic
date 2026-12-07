@@ -221,6 +221,7 @@ def _box() -> Any:
     return yam_box([sk.Side(name=s.name, kind='surface', n=s.normal, d=s.offset) for s in SIDES])
 
 
+@harness.collect_after
 def run_pair(case: PairCase, guard: bool) -> PairTrace:
     """Run both arms of ``case`` on one mock clock, with the box and the arm-to-arm guard when ``guard``, then stop
     the drivers, which park the arms."""
