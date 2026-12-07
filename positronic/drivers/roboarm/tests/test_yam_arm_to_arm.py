@@ -155,7 +155,6 @@ def test_an_arm_stays_out_of_the_claim_of_an_arm_whose_process_stopped(judge_mod
 
 
 def test_a_case_of_two_arms_frees_both_drivers_when_it_returns(added_yam_drivers):
-    """Each driver holds MuJoCo models in reference cycles. A worker that runs many cases must not keep them."""
     pair_harness.run_pair(_into_the_middle(duration_s=1.0), guard=True)
     assert added_yam_drivers() == 0
 
