@@ -66,6 +66,7 @@ _HOME_ENV = 'HOME'
 
 def ensure_robodojo() -> Path:
     """The Python executable of the RoboDojo environment, with the pinned source, its submodules and its assets."""
+    # The hold is one install, which each waiter needs; the venv holds absolute paths, so a staged copy cannot move in.
     with setup_lock(_ROBODOJO_CACHE):
         return _install(ensure_pinned_checkout(_ROBODOJO_REPO, _ROBODOJO_COMMIT, _ROBODOJO_SRC))
 
