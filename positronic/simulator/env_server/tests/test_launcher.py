@@ -62,14 +62,3 @@ def test_an_install_goes_into_the_named_venv(tmp_path, monkeypatch):
     assert command == ['uv', 'pip', 'install', '-c', 'pins.txt', 'numpy']
     assert kwargs['env']['VIRTUAL_ENV'] == str(tmp_path)
     assert kwargs['cwd'] == str(tmp_path / 'src')
-
-
-def test_an_install_builds_with_the_variables_it_is_given(tmp_path, monkeypatch):
-    calls: list[dict] = []
-    monkeypatch.setattr(launcher, 'subprocess', SimpleNamespace(run=lambda command, **kwargs: calls.append(kwargs)))
-
-    launcher.uv_pip_install(tmp_path, ['-e', 'pkg'], build_env={'FORCE_CUDA': '1'})
-
-    (kwargs,) = calls
-    assert kwargs['env']['FORCE_CUDA'] == '1'
-    assert kwargs['env']['VIRTUAL_ENV'] == str(tmp_path)

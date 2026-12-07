@@ -1,8 +1,8 @@
 """End-to-end check of the RoboDojo env server at the socket: the task list, a reset, an episode to the step limit, and
 the arms and grippers that follow joint and grip commands.
 
-It needs a host with an NVIDIA GPU, the driver and the CUDA 12 toolkit. The first run builds RoboDojo's environment
-and fetches its assets (about 40 GB)::
+It needs a host with an NVIDIA GPU and its driver. The first run builds RoboDojo's environment and fetches its assets
+(about 40 GB)::
 
     uv run --locked python -m positronic.simulator.robodojo.e2e --task stack_bowls --layout-set 0 --layout 0
 """

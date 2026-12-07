@@ -26,12 +26,7 @@ def spawned(monkeypatch, tmp_path):
     monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: tmp_path)
     monkeypatch.setattr(launcher, 'ensure_venv', lambda venv, python: venv / 'bin' / 'python')
     monkeypatch.setattr(
-        launcher,
-        'uv_pip_install',
-        lambda venv, args, cwd=None, build_env=None: installs.append((
-            list(args),
-            {'cwd': cwd, 'build_env': build_env or {}},
-        )),
+        launcher, 'uv_pip_install', lambda venv, args, cwd=None: installs.append((list(args), {'cwd': cwd}))
     )
     monkeypatch.setattr(
         launcher,
@@ -62,15 +57,12 @@ def test_each_isaac_lab_package_installs_editable(spawned):
     assert str(source / 'docs') not in editable
 
 
-# rules-allow: hardcoded-keys — these assertions spell the names that the build and the subprocess read, so a test built
-# from the launcher's own constants would check the derivation against itself.
-def test_curobo_builds_for_the_gpu_without_build_isolation(spawned):
-    (curobo,) = [(args, options) for args, options in spawned.installs if '--no-build-isolation' in args]
+# rules-allow: hardcoded-keys — the assertion spells the extra that cuRobo declares, so a test built from the launcher's
+# own constant would check the derivation against itself.
+def test_curobo_installs_editable_for_cuda_12_without_build_isolation(spawned):
+    (curobo,) = [args for args, _ in spawned.installs if '--no-build-isolation' in args]
 
-    args, options = curobo
-    assert f'{spawned.src / "third_party" / "curobo"}[cu12]' in args
-    assert '12.0' in options['build_env']['TORCH_CUDA_ARCH_LIST']
-    assert options['build_env']['FORCE_CUDA'] == '1'
+    assert curobo[curobo.index('-e') + 1] == f'{spawned.src / "third_party" / "curobo"}[cu12]'
 
 
 def test_the_submodules_follow_the_pinned_checkout(spawned):

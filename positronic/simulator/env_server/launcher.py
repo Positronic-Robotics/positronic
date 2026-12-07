@@ -11,7 +11,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -77,15 +77,11 @@ def ensure_venv(venv: Path, python: str) -> Path:
     return venv / 'bin' / 'python'
 
 
-def uv_pip_install(
-    venv: Path, args: Sequence[str], cwd: Path | None = None, build_env: Mapping[str, str] | None = None
-) -> None:
-    """Install ``args`` into ``venv``; ``build_env`` adds variables to the environment of the install, as a build of a
-    package from source reads them."""
+def uv_pip_install(venv: Path, args: Sequence[str], cwd: Path | None = None) -> None:
     subprocess.run(
         ['uv', 'pip', 'install', *args],
         cwd=None if cwd is None else str(cwd),
-        env={**os.environ, **(build_env or {}), 'VIRTUAL_ENV': str(venv)},
+        env={**os.environ, 'VIRTUAL_ENV': str(venv)},
         check=True,
     )
 

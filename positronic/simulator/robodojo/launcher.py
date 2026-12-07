@@ -1,8 +1,8 @@
 """Launches the RoboDojo env server as a subprocess and owns its lifetime.
 
 The server runs ``serve.py`` in an interpreter of its own, which the launcher builds from the pinned RoboDojo checkout.
-The build compiles cuRobo, so the host needs the CUDA 12 toolkit (``nvcc``) beside the driver. The positronic-free
-``env_server`` modules are on the server's ``PYTHONPATH``; positronic is not importable there.
+The cuRobo install builds no CUDA extension, so the host needs only the driver, not the CUDA toolkit. The
+positronic-free ``env_server`` modules are on the server's ``PYTHONPATH``; positronic is not importable there.
 """
 
 import os
@@ -43,11 +43,9 @@ _NVIDIA_INDEX = 'https://pypi.nvidia.com'
 # RoboDojo's own requirements, the packages its install script adds, and what ``server`` and ``protocol`` import.
 _REQUIREMENTS = Path('scripts') / 'requirements.txt'
 _BASE_DEPS = ('opencv-python-headless', 'pillow', 'matplotlib', 'scipy', 'scikit-learn', 'msgpack', 'websockets')
-# The cuRobo build runs without build isolation, so its build tools must be in the venv.
+# The cuRobo install runs without build isolation, so its build tools must be in the venv.
 _BUILD_DEPS = ('setuptools', 'setuptools_scm', 'wheel')
 _CUROBO_EXTRA = 'cu12'
-# The GPU architectures that the cuRobo build compiles for: RoboDojo's own list, and Blackwell (12.0).
-_CUDA_ARCHS = '7.0;7.5;8.0;8.6;8.9;9.0;12.0+PTX'
 
 _ASSETS_REPO = 'RoboDojo-Benchmark/RoboDojo'
 _ASSETS_REVISION = '7289160159f99f9a65d3dc56921b053e14676326'
@@ -87,10 +85,7 @@ def _install(src: Path) -> Path:
     # Isaac Lab's own installer installs each package of its ``source`` directory, editable.
     isaaclab = sorted(setup.parent for setup in (src / _ISAACLAB_DIR / 'source').glob('*/setup.py'))
     install([*pins, *(arg for package in isaaclab for arg in ('-e', str(package)))])
-    install(
-        [*pins, '-e', f'{src / _CUROBO_DIR}[{_CUROBO_EXTRA}]', '--no-build-isolation'],
-        build_env={'TORCH_CUDA_ARCH_LIST': _CUDA_ARCHS, 'FORCE_CUDA': '1'},
-    )
+    install([*pins, '-e', f'{src / _CUROBO_DIR}[{_CUROBO_EXTRA}]', '--no-build-isolation'])
     # RoboDojo's requirements hold ``huggingface_hub``, so its interpreter fetches the assets.
     subprocess.run(
         [str(python), str(_FETCH_SCRIPT), _ASSETS_REPO, _ASSETS_REVISION, _ASSETS, str(src)],
