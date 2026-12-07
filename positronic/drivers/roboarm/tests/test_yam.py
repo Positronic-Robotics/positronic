@@ -1570,7 +1570,7 @@ def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
         {'follow_iterations': 2.0},
     ],
 )
-def test_a_stream_tuning_that_is_not_finite_and_positive_is_refused(fields):
+def test_a_stream_tuning_out_of_the_range_of_its_field_is_refused(fields):
     with pytest.raises(ValueError):
         StreamTuning(**fields)
 
