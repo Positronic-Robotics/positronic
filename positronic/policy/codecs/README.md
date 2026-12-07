@@ -78,7 +78,11 @@ construct a fresh instance. Each `RemotePolicy` run builds its own declared stac
 the corresponding receive state. For example, `EncodeVideo` starts each camera stream with a key frame that a
 fresh H.264 decoder can read.
 
-If decoding a request depends on earlier requests, keep the server session's `max_in_flight` at its default of one.
+The server declares the client stack and owns the order in which it applies incoming requests to session state.
+For `EncodeVideo` and `ChangesOnly`, keep `Session(max_in_flight=1)` (the default) so encoding, sending, and
+decoding all follow submission order. A server that pipelines requests must preserve the order its codec requires.
+A scheduler's `call_id` identifies submission order and can be used to reorder independently encoded observations.
+For H.264, the decoder needs frames in the order the encoder produced them.
 Place the codec inside the inference schedule so its state advances only for observations the schedule sends.
 
 If the connection drops before the first answer, the client can replay the first encoded observation on a fresh
