@@ -383,6 +383,9 @@ class _Arm(DriverRun[command.CommandType]):
     # How long an error the recovery does not clear holds a waiting sync move before it is refused.
     _RECOVERY_GRACE_S = 2.0
     _TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD = 0.05
+    # The joint speed under which the arm stands still at its target: pf settles a goal below 0.05 rad/s, and the
+    # fastest joint of an arm at rest reads under 0.004 rad/s.
+    _AT_REST_JOINT_SPEED_RAD_S = 0.01
     # The goal statuses that end a move, and the answer each gives
     _SETTLED = {pf.GoalStatus.REACHED: MoveStatus.ARRIVED, pf.GoalStatus.BOUNDED: MoveStatus.BOUNDED}
     # The FR3 model the joint names and the soft limits come from, with or without a connection to the arm.
@@ -855,8 +858,10 @@ class _Arm(DriverRun[command.CommandType]):
         return self.robot.inverse_kinematics_with_limits(flange.as_vector(_QUAT))
 
     def _committed_target(self) -> np.ndarray | None:
-        """The target that pf committed last, once the arm settled at it; None while the arm moves or holds none."""
+        """The target that pf committed last, once the arm stands still at it; None while it moves or holds none."""
         if not (self._holds_committed_target and self._goal_settled) or self._read_committed_target is None:
+            return None
+        if np.max(np.abs(self.state.dq)) >= self._AT_REST_JOINT_SPEED_RAD_S:
             return None
         return self._read_committed_target.astype(np.float64)
 
@@ -870,7 +875,8 @@ class _Arm(DriverRun[command.CommandType]):
         committed = self._committed_target()
         if committed is None:
             return self.state.ee_pose
-        return _gripper_pose(self.robot.forward_kinematics(committed))
+        with self.lose_control_on_failure():  # pf reads the robot for it while no control loop runs
+            return _gripper_pose(self.robot.forward_kinematics(committed))
 
     def to_joints(self, cmd: command.CommandType) -> np.ndarray:
         """The joints ``cmd`` asks for, a margin inside the soft limits, not applied yet.
@@ -909,8 +915,8 @@ class _Arm(DriverRun[command.CommandType]):
         cmd = call.request
         try:
             target = self.to_joints(cmd)
-        except Exception as exc:  # a malformed command, which the arm never sees
-            call.set_exception(exc)
+        except Exception as exc:  # a malformed command, which the arm never sees, or a read that lost the arm
+            call.set_exception(exc if self.connected else device_fault(exc, FaultKind.ARM))
             return
         try:
             if (settled := (yield from self.move_to(target, cmd.mode, receipt=receipt))) is MoveStatus.GAVE_UP:

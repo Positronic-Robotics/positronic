@@ -198,6 +198,9 @@ class FakeArm:
         self.deepest: dict[str, float] = {}
         self.committed_target: np.ndarray | None = None
         self.ik_targets: list[np.ndarray] = []
+        # The joint speeds every state reports, and what only the forward kinematics raises.
+        self.dq = np.zeros(7)
+        self.fk_raises: Exception | None = None
 
     def _record(self, call: Call) -> None:
         self.calls.append(call)
@@ -211,7 +214,7 @@ class FakeArm:
         self._record(Call.STATE)
         return _ArmState(
             self.q.copy(),
-            np.zeros(7),
+            self.dq.copy(),
             self.flange_pose.copy(),
             np.zeros(6),
             self.error,
@@ -265,6 +268,8 @@ class FakeArm:
 
     def forward_kinematics(self, q) -> np.ndarray:
         self._record(Call.FORWARD_KINEMATICS)
+        if self.fk_raises is not None:
+            raise self.fk_raises
         return _flange_at(q).as_vector(QUAT)
 
     def set_control_mode(self, mode) -> None:
@@ -2012,6 +2017,48 @@ def test_a_joint_delta_before_the_arm_settles_at_its_target_moves_the_measured_j
         next(loop)
 
     np.testing.assert_allclose(arm.targets[-1], PARK + REST_STANDOFF_RAD + SMALL_JOINT_STEP, atol=1e-6)
+
+
+# The fastest joint at rest in a recorded Franka episode stays under 0.004 rad/s; pf calls a goal REACHED up to 0.05.
+@pytest.mark.parametrize(
+    'speed, start', [(0.004, PARK), (0.03, PARK + REST_STANDOFF_RAD)], ids=['at-rest', 'reached-and-moving']
+)
+def test_a_joint_delta_starts_from_the_committed_joints_only_while_the_arm_stands_still(desk, speed, start):
+    """pf reports a goal REACHED while the arm still moves, and a streamed delta from its target would run ahead."""
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm)
+    arm.goal_status = franka.pf.GoalStatus.REACHED
+    arm.dq = np.where(np.arange(7) == 1, speed, 0.0)
+    next(loop)
+
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+
+    np.testing.assert_allclose(arm.targets[-1], start + SMALL_JOINT_STEP, atol=1e-6)
+
+
+def test_a_cartesian_delta_whose_kinematics_lose_the_arm_answers_with_an_arm_fault(desk, world):
+    """The forward kinematics read the robot when no control loop runs, and that read can lose the connection."""
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    move = _mover(world, driver)
+    loop = driver.run(StopFlag(), MockClock())
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    arm.committed_target = PARK
+    arm.fk_raises = RuntimeError('libfranka: UDP receive: Timeout')
+
+    answer = move(ONE_MM_DOWN)
+    for _ in range(3):
+        if answer.done():
+            break
+        next(loop)
+
+    with pytest.raises(DeviceFault) as answered:
+        answer.result()
+    assert answered.value.kind is FaultKind.ARM
+    assert Call.STOP in arm.calls, 'the driver kept driving an arm it lost'
 
 
 def test_a_command_pinning_no_mode_returns_the_arm_to_its_native_law(desk):

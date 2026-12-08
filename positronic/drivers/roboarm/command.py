@@ -117,7 +117,7 @@ class JointDelta:
     The driver adds ``velocities`` to the joints it measures. An arm that stands off its command adds a delta to
     its last command instead, because a delta added to the measured joints adds the standoff too. An arm that
     sags under gravity does this for a streamed delta. The Franka arm, which rests off its command under
-    impedance, does this once it has settled at its last target.
+    impedance, does this once it stands still at its last target.
     """
 
     TYPE = 'joint_delta'
