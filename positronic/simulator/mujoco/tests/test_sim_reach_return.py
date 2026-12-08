@@ -25,7 +25,8 @@ FAR_XYZ = (1.2, 0.0, 0.3)
 PAST_RANGE_RAD = 0.3
 SAME_JOINT_RAD = 1e-6
 SAME_POINT_M = 0.005
-M7 = 'M7: the sim streams through a tracker with a speed and an acceleration cap'
+NO_SPEED_CAP = 'The panda sim moves a joint past v_max·dt in a tick'
+NO_ACCELERATION_CAP = 'The panda sim has no acceleration cap'
 
 
 def _speed_limits_rad_s() -> np.ndarray:
@@ -115,13 +116,13 @@ def test_a_joint_target_return_ends_at_the_joints_back_in_reach(joint_return):
     np.testing.assert_allclose(q[-1], back, atol=SAME_JOINT_RAD)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=M7)
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=NO_SPEED_CAP)
 def test_a_joint_target_return_moves_no_joint_past_the_speed_limit_in_a_tick(joint_return):
     speeds = reach_return.joint_speeds(*joint_return[0])
     assert np.all(np.abs(speeds) <= _speed_limits_rad_s() * (1 + reach_return.CAP_ROUNDING))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=M7)
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=NO_ACCELERATION_CAP)
 def test_a_joint_target_return_ramps_the_joint_speed(joint_return):
     accelerations = reach_return.joint_accelerations(*joint_return[0])
     bound = _speed_limits_rad_s() / reach_return.RAMP_S
@@ -133,13 +134,13 @@ def test_the_return_into_reach_ends_at_the_pose_back_in_reach(pose_return):
     np.testing.assert_allclose(grips[-1].translation, back.translation, atol=SAME_POINT_M)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=M7)
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=NO_SPEED_CAP)
 def test_the_return_into_reach_moves_no_joint_past_the_speed_limit_in_a_tick(pose_return):
     speeds = reach_return.joint_speeds(*pose_return[0])
     assert np.all(np.abs(speeds) <= _speed_limits_rad_s() * (1 + reach_return.CAP_ROUNDING))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=M7)
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=NO_ACCELERATION_CAP)
 def test_the_return_into_reach_ramps_the_joint_speed(pose_return):
     accelerations = reach_return.joint_accelerations(*pose_return[0])
     bound = _speed_limits_rad_s() / reach_return.RAMP_S

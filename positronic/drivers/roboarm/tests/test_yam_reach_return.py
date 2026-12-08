@@ -15,8 +15,8 @@ JOINT_ACCEL_BOUND_RAD_S2 = JOINT_SPEED_CAP_RAD_S / reach_return.RAMP_S
 TIMING = reach_return.Timing()
 SAME_JOINT_RAD = 0.01
 SAME_POINT_M = 0.005
-M2 = 'M2: the YAM stream caps the joint acceleration of each streamed step'
-M5 = 'M5: the YAM stream follows a target to the edge of reach and keeps the posture of the arm'
+NO_ACCELERATION_CAP = 'The YAM driver has no acceleration cap on a streamed step'
+LONG_TURN = 'The YAM IK turns the grip the long way round to reach a target'
 
 
 @pytest.fixture(scope='module', params=[False, True], ids=['no_box', 'box'])
@@ -66,7 +66,7 @@ def test_a_joint_target_return_moves_no_joint_past_the_speed_cap_in_a_tick(joint
     assert np.max(np.abs(speeds)) <= JOINT_SPEED_CAP_RAD_S * (1 + reach_return.CAP_ROUNDING)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=M2)
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=NO_ACCELERATION_CAP)
 def test_a_joint_target_return_ramps_the_joint_speed(joint_return):
     accelerations = reach_return.joint_accelerations(*joint_return)
     assert np.max(np.abs(accelerations)) <= JOINT_ACCEL_BOUND_RAD_S2 * (1 + reach_return.CAP_ROUNDING)
@@ -83,6 +83,6 @@ def test_a_turn_back_into_reach_moves_no_joint_past_the_speed_cap_in_a_tick(turn
     assert np.max(np.abs(speeds)) <= JOINT_SPEED_CAP_RAD_S * (1 + reach_return.CAP_ROUNDING)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=M5)
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LONG_TURN)
 def test_a_turn_back_into_reach_turns_the_grip_less_than_30_degrees(turn_return):
     assert _grip_turn_rad(turn_return[1]) < reach_return.MAX_GRIP_TURN_RAD

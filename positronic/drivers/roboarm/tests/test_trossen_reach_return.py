@@ -22,7 +22,7 @@ FAR_XYZ = (1.0, 0.0, 0.2)
 PAST_RANGE_RAD = 0.3
 SAME_JOINT_RAD = 0.01
 SAME_POINT_M = 0.005
-M6 = 'M6: the Trossen stream caps the joint acceleration and follows a target to the edge of reach'
+NO_ACCELERATION_CAP = 'The Trossen driver has no acceleration cap on a streamed step'
 
 
 def _speed_cap_rad_s() -> np.ndarray:
@@ -89,7 +89,7 @@ def test_a_joint_target_return_moves_no_joint_past_the_speed_cap_in_a_tick(joint
     assert np.all(np.abs(speeds) <= _speed_cap_rad_s() * (1 + reach_return.CAP_ROUNDING))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=M6)
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=NO_ACCELERATION_CAP)
 def test_a_joint_target_return_ramps_the_joint_speed(joint_return):
     accelerations = reach_return.joint_accelerations(*joint_return)
     bound = _speed_cap_rad_s() / reach_return.RAMP_S
@@ -106,7 +106,7 @@ def test_the_return_into_reach_moves_no_joint_past_the_speed_cap_in_a_tick(pose_
     assert np.all(np.abs(speeds) <= _speed_cap_rad_s() * (1 + reach_return.CAP_ROUNDING))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=M6)
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=NO_ACCELERATION_CAP)
 def test_the_return_into_reach_ramps_the_joint_speed(pose_return):
     accelerations = reach_return.joint_accelerations(*pose_return)
     bound = _speed_cap_rad_s() / reach_return.RAMP_S
