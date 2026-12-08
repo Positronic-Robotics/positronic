@@ -59,6 +59,8 @@ class Rollout:
     policy: Policy
     writer: DatasetWriter | None
     max_real_time_factor: float | None = None
+    # TODO: Let the harness cancel a pending policy start while RemotePolicy opens its session.
+    # Once the runtime exposes startup separately from the ready run, remove this callback from Rollout.
     cancelled: Callable[[], bool] | None = None
 
 
