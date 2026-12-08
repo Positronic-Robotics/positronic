@@ -5,9 +5,8 @@ from eval_vocabulary.episode import BENCHMARK_TASK
 
 # How a trial ended, in its episode's statics: the harness's ``TERMINATED``, False when the budget ran out, the env's
 # ``SUCCESS``, which a failure can leave absent, ``ENDED_BY``, who ended it when the env did not, and ``POLICY_END``,
-# what the policy said when it ended it. ``FAULT`` is the fault of a trial that ended because the robot could not go
-# on: as the env names it, or the ``FaultKind`` value of the device fault that the harness ended it on, such as
-# ``overheat``. It is absent for any other trial.
+# what the policy said when it ended it. On a device fault, the harness writes the ``FaultKind`` value as ``FAULT``,
+# such as ``overheat``.
 from eval_vocabulary.episode import ENDED_BY as ENDED_BY
 from eval_vocabulary.episode import FAULT as FAULT
 from eval_vocabulary.episode import POLICY_END as POLICY_END
