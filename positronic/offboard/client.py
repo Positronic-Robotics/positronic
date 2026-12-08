@@ -390,13 +390,18 @@ class InferenceSession:
                 self._responses.notify_all()
                 self._conn.close()
                 raise TimeoutError('Pending inference calls did not finish before session close')
-        if self._closed:
-            return
+        if not self._closed:
+            self._end_session()
+
+    def _end_session(self, close_by: float | None = None) -> None:
+        """End a session with no pending calls. Bound both the acknowledgement and transport close by ``close_by``."""
         try:
             if self._protocol is protocol.ProtocolVersion.V1:
                 return
             message = {protocol.SESSION_ID: self._session_id, protocol.END_SESSION: True}
             deadline = time.monotonic() + self._infer_timeout
+            if close_by is not None:
+                deadline = min(deadline, close_by)
             # The server can acknowledge and close before the transport confirms the final write.
             with suppress(wire.PeerDisconnected):
                 self._conn.send(serialization.serialise(message), timeout=time_left(deadline))
@@ -410,7 +415,8 @@ class InferenceSession:
                 raise RuntimeError(f'Unexpected end-session response: {response}')
         finally:
             self._closed = True
-            logger.info('InferenceSession.close: %s', self._conn.close())
+            timeout = None if close_by is None else time_left(close_by)
+            logger.info('InferenceSession.close: %s', self._conn.close(timeout=timeout))
 
 
 class ConnectOutcome(Enum):
@@ -502,7 +508,7 @@ class InferenceClient:
 
     def _open_session(
         self, ready_by: float, reopen: Callable[[], InferenceSession] | None, open_timeout: float
-    ) -> tuple[wire.ClientConnection, InferenceSession]:
+    ) -> InferenceSession:
         """One attempt at a session, whose dial waits ``open_timeout`` at most and whose handshake waits for no
         status update past the ``time.monotonic()`` instant ``ready_by``. The connection closes when the handshake
         does not finish.
@@ -514,10 +520,7 @@ class InferenceClient:
         conn = self._wire.dial(self._address, self.headers, open_timeout)
         dial = Dial(self.session_url, (time.monotonic() - dial_started) * 1000.0)
         try:
-            session = InferenceSession(
-                conn, infer_timeout=self.infer_timeout, ready_by=ready_by, reopen=reopen, dial=dial
-            )
-            return conn, session
+            return InferenceSession(conn, infer_timeout=self.infer_timeout, ready_by=ready_by, reopen=reopen, dial=dial)
         except BaseException:
             try:
                 conn.close(timeout=time_left(ready_by))
@@ -532,6 +535,7 @@ class InferenceClient:
         another thread or process end the opening. The client checks it and any enclosing opening scope before each
         attempt, every ``CANCEL_POLL_S`` of each pause, and before returning an open session. A discard raises
         ``SessionOpeningCancelled``. An attempt in flight finishes first, and its dial waits ``open_timeout`` at most.
+        A ready session gets at most one cancellation poll interval, within the opening deadline, to acknowledge close.
         """
         with cancel_opening_if(cancelled) as cancellation_requested:
             return self._connect(
@@ -567,7 +571,7 @@ class InferenceClient:
     ) -> InferenceSession:
         """A session on the server, retrying a cold backend, by ``deadline_sec`` of wall clock from now."""
         deadline = time.monotonic() + deadline_sec
-        (conn, session), last_refusal = self._retry(
+        session, last_refusal = self._retry(
             deadline, lambda timeout: self._open_session(deadline, reopen, timeout), cancelled
         )
         try:
@@ -575,22 +579,25 @@ class InferenceClient:
                 raise self._opening_cancelled(last_refusal) from last_refusal
         except BaseException:
             try:
-                conn.close(timeout=time_left(deadline))
-            except Exception:
+                session._end_session(min(deadline, time.monotonic() + CANCEL_POLL_S))
+            except (OSError, wire.PeerDisconnected):
                 # Preserve the discard or the error reading its signal.
                 logger.exception('Could not close the discarded connection to %s', self.session_url)
             raise
         return session
 
     @staticmethod
-    def _pause(seconds: float, cancelled: Callable[[], bool] | None) -> None:
-        """Sleep ``seconds``, or less once ``cancelled`` answers True. It is asked every ``CANCEL_POLL_S``."""
+    def _cancelled_during_pause(seconds: float, cancelled: Callable[[], bool] | None) -> bool:
+        """Wait up to ``seconds``, returning True as soon as the caller discards the opening."""
         if cancelled is None:
             time.sleep(seconds)
-            return
+            return False
         until = time.monotonic() + seconds
-        while (left := time_left(until)) > 0 and not cancelled():
+        while (left := time_left(until)) > 0:
+            if cancelled():
+                return True
             time.sleep(min(CANCEL_POLL_S, left))
+        return False
 
     def _retry(
         self, deadline: float, attempt: Callable[[float], T], cancelled: Callable[[], bool] | None = None
@@ -618,7 +625,8 @@ class InferenceClient:
                 raise not_ready
             pause = next(pauses)
             logger.info('Server not ready (cold start?): %s; retrying in %.0fs', not_ready, pause)
-            self._pause(min(pause, retries.longest_pause(), time_left(deadline)), cancelled)
+            if self._cancelled_during_pause(min(pause, retries.longest_pause(), time_left(deadline)), cancelled):
+                break
         raise self._opening_cancelled(not_ready) from not_ready
 
     def _opening_cancelled(self, last_refusal: Exception | None) -> SessionOpeningCancelled:

@@ -4,23 +4,29 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from types import MethodType
 
 
 @dataclass(eq=False)
 class _OpeningScope:
-    outer: '_OpeningScope | None'
+    enclosing: tuple['_OpeningScope', ...]
     signal: Callable[[], bool] | None
 
     def __call__(self) -> bool:
-        if self.outer is not None and self.outer():
-            return True
-        signal = self.signal
-        if signal is None:
-            return False
-        # A predicate consulting opening_cancelled() sees the enclosing scope's result for this poll.
+        # By the time a signal runs, all enclosing signals have answered False.
         token = _cancelled.set(None)
         try:
-            return signal()
+            polled: set[int | tuple[int, int]] = set()
+            for scope in (*self.enclosing, self):
+                signal = scope.signal
+                if signal is None:
+                    continue
+                key = (id(signal.__self__), id(signal.__func__)) if isinstance(signal, MethodType) else id(signal)
+                if key not in polled:
+                    polled.add(key)
+                    if signal():
+                        return True
+            return False
         finally:
             _cancelled.reset(token)
 
@@ -38,17 +44,12 @@ def opening_cancelled() -> bool:
 def cancel_opening_if(cancelled: Callable[[], bool] | None) -> Iterator[Callable[[], bool] | None]:
     """Yield a live check for this block and its enclosing scopes, or None if no caller supplied one."""
     outer = _cancelled.get()
-    if cancelled is None or cancelled is opening_cancelled:
+    enclosing = (*outer.enclosing, outer) if outer is not None else ()
+    if cancelled is None or cancelled is opening_cancelled or any(cancelled is scope for scope in enclosing):
         yield outer
         return
-    ancestor = outer
-    while ancestor is not None:
-        if cancelled is ancestor or cancelled is ancestor.signal:
-            yield outer
-            return
-        ancestor = ancestor.outer
 
-    scope = _OpeningScope(outer, cancelled)
+    scope = _OpeningScope(enclosing, cancelled)
     token = _cancelled.set(scope)
     try:
         yield scope

@@ -11,6 +11,7 @@ import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
+from contextvars import copy_context
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -429,7 +430,10 @@ class TestACancelledSessionOpening:
 
         assert fake.dials == []
 
-    def test_discard_during_a_successful_retry_closes_the_connection_by_the_opening_deadline(self, fake_clock):
+    @pytest.mark.parametrize('deadline', [2.05, 3.0])
+    def test_discard_during_a_successful_retry_closes_the_connection_by_the_opening_deadline(
+        self, fake_clock, deadline
+    ):
         refused = _refused(wire.Refusal.COLD)
         conn = fake_clock.connection((1.0, _ready('retry')), (_NEVER, b''))
         fake = _FakeWire(refused, conn)
@@ -440,23 +444,28 @@ class TestACancelledSessionOpening:
 
         with patch.object(conn, 'close', side_effect=slow_close) as close:
             with pytest.raises(SessionOpeningCancelled) as discarded, cancel_opening_if(lambda: fake_clock.now >= 1.5):
-                InferenceClient(fake, _ADDRESS, connect_deadline=3.0).new_session()
+                InferenceClient(fake, _ADDRESS, connect_deadline=deadline).new_session()
         assert discarded.value.__cause__ is refused
         assert str(refused) in str(discarded.value)
         close.assert_called_once()
-        assert fake_clock.now <= 3.0
+        assert fake_clock.now <= min(deadline, 2.0 + CANCEL_POLL_S)
 
     def test_a_transport_close_error_does_not_replace_the_discard(self, fake_clock, caplog):
-        conn = fake_clock.connection((1.0, _ready('discarded')))
+        conn = fake_clock.connection((1.0, _ready('discarded', version=protocol.ProtocolVersion.V1)))
         with patch.object(conn, 'close', side_effect=OSError('wire close failed')):
             with pytest.raises(SessionOpeningCancelled), cancel_opening_if(lambda: fake_clock.now > 0):
                 InferenceClient(_FakeWire(conn), _ADDRESS).new_session()
         assert 'wire close failed' in caplog.text
 
     def test_a_failed_discard_check_after_ready_is_not_retried(self, fake_clock):
-        conn = fake_clock.connection((1.0, _ready('first')))
+        conn = fake_clock.connection((1.0, _ready('first', version=protocol.ProtocolVersion.V1)))
         fake = _FakeWire(conn, fake_clock.connection((0.0, _ready('second'))))
-        cancelled = MagicMock(side_effect=[False, TimeoutError('discard signal timed out'), False, False])
+
+        def cancelled():
+            if fake_clock.now >= 1.0:
+                raise TimeoutError('discard signal timed out')
+            return False
+
         with (
             patch.object(conn, 'close', wraps=conn.close) as close,
             pytest.raises(TimeoutError, match='discard signal'),
@@ -464,6 +473,24 @@ class TestACancelledSessionOpening:
             InferenceClient(fake, _ADDRESS).new_session(cancelled)
         close.assert_called_once()
         assert len(fake.dials) == 1
+
+    @pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+    def test_a_ready_server_acknowledges_the_discard_before_the_caller_returns(self, fake_clock, version):
+        end = {protocol.SESSION_ID: 'ready', protocol.END_SESSION: True}
+        ack_s = CANCEL_POLL_S / 2
+        conn = fake_clock.connection((1.0, _ready('ready', version=version)), (ack_s, legacy_protocol.serialise(end)))
+        with patch.object(conn, 'send', wraps=conn.send) as send, pytest.raises(SessionOpeningCancelled):
+            InferenceClient(_FakeWire(conn), _ADDRESS).new_session(lambda: fake_clock.now >= 1.0)
+        assert legacy_protocol.deserialise(send.call_args.args[0]) == end
+        assert fake_clock.now == 1.0 + ack_s
+
+    def test_unexpected_discard_cleanup_failure_reaches_the_caller(self, fake_clock):
+        conn = fake_clock.connection((1.0, _ready('ready', version=protocol.ProtocolVersion.V1)))
+        with (
+            patch.object(conn, 'close', side_effect=TypeError('bad close')),
+            pytest.raises(TypeError, match='bad close'),
+        ):
+            InferenceClient(_FakeWire(conn), _ADDRESS).new_session(lambda: fake_clock.now >= 1.0)
 
     def test_failed_cleanup_after_handshake_failure_stops_retries(self, fake_clock):
         conn = fake_clock.connection((0.0, TimeoutError('handshake timed out')))
@@ -494,6 +521,19 @@ class TestACancelledSessionOpening:
 
         assert 'nothing answered' in str(cancelled.value)
         assert str(cancelled.value).count('fake://localhost:8000') == 1
+
+    def test_a_discard_observed_once_during_backoff_stops_the_retry(self, fake_clock):
+        refused = _refused(wire.Refusal.COLD)
+        fake = _FakeWire(refused, fake_clock.connection((0.0, _ready('replacement'))))
+        discard_reads = iter([True])
+
+        def discarded_after_first_dial():
+            return bool(fake.dials) and next(discard_reads, False)
+
+        with pytest.raises(SessionOpeningCancelled) as discarded:
+            InferenceClient(fake, _ADDRESS).new_session(discarded_after_first_dial)
+        assert discarded.value.__cause__ is refused
+        assert len(fake.dials) == 1
 
     @pytest.mark.usefixtures('fake_clock')
     def test_an_opening_whose_cancel_never_comes_opens_its_session(self):
@@ -530,6 +570,37 @@ class TestACancelledSessionOpening:
                     discarded.return_value = True
                     assert opening_cancelled()
                     assert discarded.call_count == 2
+
+    def test_explicit_worker_registration_survives_the_parent_scope(self):
+        discarded = threading.Event()
+        signal = discarded.is_set
+
+        def worker_opening():
+            with cancel_opening_if(signal):
+                yield opening_cancelled()
+                yield opening_cancelled()
+
+        run = worker_opening()
+        with cancel_opening_if(signal):
+            worker = copy_context()
+            assert not worker.run(next, run)
+        try:
+            discarded.set()
+            assert worker.run(next, run)
+        finally:
+            worker.run(run.close)
+
+    def test_separate_lookups_of_a_bound_signal_poll_once(self):
+        read = MagicMock(return_value=False)
+
+        class Signal:
+            def is_set(self):
+                return read()
+
+        signal = Signal()
+        with cancel_opening_if(signal.is_set), cancel_opening_if(signal.is_set):
+            assert not opening_cancelled()
+        read.assert_called_once_with()
 
     def test_a_cancel_ends_a_remote_run_whose_session_is_still_opening(self, never_accepting_port):
         """The first dial runs out its open timeout; the cancel then ends the 1 s pause after it."""
