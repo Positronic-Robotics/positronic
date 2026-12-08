@@ -6,7 +6,7 @@ continuous arm moves no joint past its speed cap in a tick, ramps each joint spe
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import Generic, NamedTuple, TypeVar
 
 import numpy as np
 
@@ -22,6 +22,13 @@ MAX_GRIP_TURN_RAD = float(np.radians(30.0))
 CAP_ROUNDING = 1e-6
 
 
+class Timed(NamedTuple, Generic[T]):
+    """A target, and when it goes out from the case start."""
+
+    at_s: float
+    target: T
+
+
 @dataclass(frozen=True)
 class Timing:
     """How long a case streams the held target, the far one and the one back in reach, and how often."""
@@ -35,24 +42,31 @@ class Timing:
     def duration_s(self) -> float:
         return self.hold_s + self.far_s + self.back_s
 
-    def stream(self, held: T, far: T, back: T) -> list[tuple[float, T]]:
-        """Each target at ``rate_hz`` for its time: the time from the case start, and the target."""
-        stream, t = [], 0.0
+    def stream(self, held: T, far: T, back: T) -> list[Timed[T]]:
+        """Each target at ``rate_hz`` for its time."""
+        stream: list[Timed[T]] = []
+        t = 0.0
         for target, end in ((held, self.hold_s), (far, self.hold_s + self.far_s), (back, self.duration_s)):
             while t < end:
-                stream.append((t, target))
+                stream.append(Timed(t, target))
                 t += 1.0 / self.rate_hz
         return stream
 
 
-def joint_speeds(times: np.ndarray, q: np.ndarray) -> np.ndarray:
-    """The speed of each joint in each tick of the joints ``q`` that went out at ``times``."""
-    return np.diff(q, axis=0) / np.diff(times)[:, None]
+@dataclass(frozen=True)
+class Ticks:
+    """The joints that went out in each tick of a case, and the time of each tick from the case start."""
 
+    times: np.ndarray
+    sent: np.ndarray
 
-def joint_accelerations(times: np.ndarray, q: np.ndarray) -> np.ndarray:
-    """The change of each joint speed from a tick to the next, per second."""
-    return np.diff(joint_speeds(times, q), axis=0) / np.diff(times)[1:, None]
+    def speeds(self) -> np.ndarray:
+        """The speed of each joint in each tick."""
+        return np.diff(self.sent, axis=0) / np.diff(self.times)[:, None]
+
+    def accelerations(self) -> np.ndarray:
+        """The change of each joint speed from a tick to the next, per second."""
+        return np.diff(self.speeds(), axis=0) / np.diff(self.times)[1:, None]
 
 
 def largest_turn_rad(rotations: Sequence[geom.Rotation]) -> float:

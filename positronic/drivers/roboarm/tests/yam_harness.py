@@ -316,12 +316,15 @@ def return_joints() -> tuple[np.ndarray, np.ndarray]:
     return held, back
 
 
-def joint_return_case(timing: reach_return.Timing) -> Case:
+def joint_return_case(
+    timing: reach_return.Timing, far_joint_1_rad: float = JOINT_RANGES[0, 0] - PAST_RANGE_RAD
+) -> Case:
     """Joint targets, as a policy with joint output sends them: the joints at ``HOLD_XYZ``, the same joints with joint
-    1 ``PAST_RANGE_RAD`` under its range, away from the other arm, then the joints at ``RETURN_XYZ``."""
+    1 at ``far_joint_1_rad``, then the joints at ``RETURN_XYZ``. The default takes joint 1 ``PAST_RANGE_RAD`` under its
+    range, away from the other arm."""
     held, back = return_joints()
     far = held.copy()
-    far[0] = JOINT_RANGES[0, 0] - PAST_RANGE_RAD
+    far[0] = far_joint_1_rad
     return _streamed_case(timing, *(command.JointPosition(q) for q in (held, far, back)))
 
 

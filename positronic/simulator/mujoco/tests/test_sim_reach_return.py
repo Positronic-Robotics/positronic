@@ -2,6 +2,7 @@
 speed limit in a tick, ramps the joint speed, and keeps its posture. A target can come as joints or as a pose."""
 
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 
 import mujoco as mj
 import numpy as np
@@ -60,19 +61,18 @@ class _Run:
     def _sent(self) -> np.ndarray:
         return np.array([self.sim.data.actuator(name).ctrl.item() for name in self.sim._actuator_names])
 
-    def stream(self, held, far, back) -> tuple[np.ndarray, np.ndarray]:
-        """The times from the case start and the joints of each physics tick, from the first far target to the case
-        end."""
+    def stream(self, held, far, back) -> reach_return.Ticks:
+        """The joints of each physics tick, from the first far target to the case end."""
         stream, start, times, sent = TIMING.stream(held, far, back), self.sim.data.time, [], []
         while self.sim.data.time - start < TIMING.duration_s:
-            while stream and stream[0][0] <= self.sim.data.time - start:
-                self.commands.emit(stream.pop(0)[1])
+            while stream and stream[0].at_s <= self.sim.data.time - start:
+                self.commands.emit(stream.pop(0).target)
             next(self.scheduler)
             times.append(self.sim.data.time - start)
             sent.append(self._sent())
         times, sent = np.array(times), np.array(sent)
         inside = times >= TIMING.hold_s
-        return times[inside], sent[inside]
+        return reach_return.Ticks(times[inside], sent[inside])
 
     def grip_poses(self, q: np.ndarray) -> list[geom.Transform3D]:
         """The pose of the grip at each joints of ``q``."""
@@ -87,66 +87,75 @@ class _Run:
         return poses
 
 
+@dataclass(frozen=True)
+class JointReturn:
+    ticks: reach_return.Ticks
+    back: np.ndarray  # the joint target back in reach
+
+
+@dataclass(frozen=True)
+class PoseReturn:
+    ticks: reach_return.Ticks
+    grips: list[geom.Transform3D]  # the grip pose at each tick
+    back: geom.Transform3D  # the pose target back in reach
+
+
 @pytest.fixture(scope='module')
-def joint_return():
-    """The ticks of the case, and the joint target back in reach."""
+def joint_return() -> JointReturn:
     with pimm.World(virtual_time=True) as world:
         run = _Run(world)
         held, back = run.sim._ik(_turned(run.rest, HOLD_TURN_RAD)), run.sim._ik(_turned(run.rest, RETURN_TURN_RAD))
         far = held.copy()
         far[0] = run.sim.model.joint(run.sim._joint_names[0]).range[1] + PAST_RANGE_RAD
         ticks = run.stream(*(command.JointPosition(q) for q in (held, far, back)))
-    return ticks, back
+    return JointReturn(ticks, back)
 
 
 @pytest.fixture(scope='module')
-def pose_return():
-    """The ticks of the case, the grip pose at each tick, and the pose back in reach."""
+def pose_return() -> PoseReturn:
     with pimm.World(virtual_time=True) as world:
         run = _Run(world)
         held, back = _turned(run.rest, HOLD_TURN_RAD), _turned(run.rest, RETURN_TURN_RAD)
         far = geom.Transform3D(np.array(FAR_XYZ), run.rest.rotation)
         ticks = run.stream(*(command.CartesianPosition(pose) for pose in (held, far, back)))
-        grips = run.grip_poses(ticks[1])
-    return ticks, grips, back
+        grips = run.grip_poses(ticks.sent)
+    return PoseReturn(ticks, grips, back)
 
 
 def test_a_joint_target_return_ends_at_the_joints_back_in_reach(joint_return):
-    (_, q), back = joint_return
-    np.testing.assert_allclose(q[-1], back, atol=SAME_JOINT_RAD)
+    np.testing.assert_allclose(joint_return.ticks.sent[-1], joint_return.back, atol=SAME_JOINT_RAD)
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NO_SPEED_CAP)
 def test_a_joint_target_return_moves_no_joint_past_the_speed_limit_in_a_tick(joint_return):
-    speeds = reach_return.joint_speeds(*joint_return[0])
+    speeds = joint_return.ticks.speeds()
     assert np.all(np.abs(speeds) <= _speed_limits_rad_s() * (1 + reach_return.CAP_ROUNDING))
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NO_ACCELERATION_CAP)
 def test_a_joint_target_return_ramps_the_joint_speed(joint_return):
-    accelerations = reach_return.joint_accelerations(*joint_return[0])
+    accelerations = joint_return.ticks.accelerations()
     bound = _speed_limits_rad_s() / reach_return.RAMP_S
     assert np.all(np.abs(accelerations) <= bound * (1 + reach_return.CAP_ROUNDING))
 
 
 def test_the_return_into_reach_ends_at_the_pose_back_in_reach(pose_return):
-    _, grips, back = pose_return
-    np.testing.assert_allclose(grips[-1].translation, back.translation, atol=SAME_POINT_M)
+    np.testing.assert_allclose(pose_return.grips[-1].translation, pose_return.back.translation, atol=SAME_POINT_M)
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NO_SPEED_CAP)
 def test_the_return_into_reach_moves_no_joint_past_the_speed_limit_in_a_tick(pose_return):
-    speeds = reach_return.joint_speeds(*pose_return[0])
+    speeds = pose_return.ticks.speeds()
     assert np.all(np.abs(speeds) <= _speed_limits_rad_s() * (1 + reach_return.CAP_ROUNDING))
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NO_ACCELERATION_CAP)
 def test_the_return_into_reach_ramps_the_joint_speed(pose_return):
-    accelerations = reach_return.joint_accelerations(*pose_return[0])
+    accelerations = pose_return.ticks.accelerations()
     bound = _speed_limits_rad_s() / reach_return.RAMP_S
     assert np.all(np.abs(accelerations) <= bound * (1 + reach_return.CAP_ROUNDING))
 
 
 def test_the_return_into_reach_turns_the_grip_less_than_30_degrees(pose_return):
-    turn = reach_return.largest_turn_rad([grip.rotation for grip in pose_return[1]])
+    turn = reach_return.largest_turn_rad([grip.rotation for grip in pose_return.grips])
     assert turn < reach_return.MAX_GRIP_TURN_RAD
