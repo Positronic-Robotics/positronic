@@ -429,12 +429,24 @@ class TestACancelledSessionOpening:
 
         assert fake.dials == []
 
-    def test_discard_during_a_successful_dial_closes_the_session(self, fake_clock):
-        fake = _SlowWire(fake_clock, (1.0, MagicMock()))
-        with patch('positronic.offboard.client.InferenceSession') as session:
-            with pytest.raises(SessionOpeningCancelled), cancel_opening_if(lambda: fake_clock.now >= 0.5):
-                InferenceClient(fake, _ADDRESS).new_session()
-            session.return_value.close.assert_called_once_with()
+    def test_discard_during_a_successful_retry_closes_the_connection_by_the_opening_deadline(self, fake_clock):
+        refused = _refused(wire.Refusal.COLD)
+        conn = fake_clock.connection((1.0, _ready('retry')), (_NEVER, b''))
+        fake = _FakeWire(refused, conn)
+        with patch.object(conn, 'close', wraps=conn.close) as close:
+            with pytest.raises(SessionOpeningCancelled) as discarded, cancel_opening_if(lambda: fake_clock.now >= 1.5):
+                InferenceClient(fake, _ADDRESS, connect_deadline=3.0).new_session()
+        assert discarded.value.__cause__ is refused
+        assert str(refused) in str(discarded.value)
+        close.assert_called_once()
+        assert fake_clock.now + close.call_args.kwargs['timeout'] <= 3.0
+
+    def test_a_transport_close_error_does_not_replace_the_discard(self, fake_clock, caplog):
+        conn = fake_clock.connection((1.0, _ready('discarded')))
+        with patch.object(conn, 'close', side_effect=OSError('wire close failed')):
+            with pytest.raises(SessionOpeningCancelled), cancel_opening_if(lambda: fake_clock.now > 0):
+                InferenceClient(_FakeWire(conn), _ADDRESS).new_session()
+        assert 'wire close failed' in caplog.text
 
     def test_a_cancel_ends_the_pause_it_comes_in_and_no_attempt_follows(self, fake_clock):
         """Attempts at 0, 1 and 3 s are refused; the cancel comes in the 4 s pause after the third."""
@@ -478,9 +490,13 @@ class TestACancelledSessionOpening:
             InferenceClient(fake, _ADDRESS).new_session(cancelled=cancelled)
         assert len(fake.dials) == 1
 
-    def test_nested_callbacks_read_the_outer_signal_once_per_poll(self):
+    @pytest.mark.parametrize('forward_check', [False, True])
+    def test_nested_callbacks_read_the_outer_signal_once_per_poll(self, forward_check):
         discarded = MagicMock(return_value=False)
-        with cancel_opening_if(discarded), cancel_opening_if(lambda: opening_cancelled()):
+        with (
+            cancel_opening_if(discarded) as check,
+            cancel_opening_if(check if forward_check else lambda: opening_cancelled()),
+        ):
             assert not opening_cancelled()
             discarded.assert_called_once_with()
             discarded.return_value = True

@@ -17,7 +17,7 @@ def opening_cancelled() -> bool:
 def cancel_opening_if(cancelled: Callable[[], bool] | None) -> Iterator[Callable[[], bool] | None]:
     """Yield a live check for this block and its enclosing scopes, or None if no caller supplied one."""
     outer = _cancelled.get()
-    if cancelled is None or cancelled is opening_cancelled:
+    if cancelled is None or cancelled is outer or cancelled is opening_cancelled:
         yield outer
         return
 
