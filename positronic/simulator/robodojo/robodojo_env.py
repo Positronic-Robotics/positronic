@@ -169,10 +169,6 @@ class RobodojoEnv(EnvProtocol):
         manager = self._native.robot_manager
         return np.asarray(manager.get_real_endpose(robot, env_idx_list=[self._ENV], is_relative=True)[self._ENV])
 
-    def _read_flange(self, robot: Any) -> tuple[np.ndarray, np.ndarray]:
-        pose = self._flange_pose(robot)
-        return pose[:3], Rotation.from_quat(pose[3:7], scalar_first=True).as_matrix()
-
     def _commanded_grips(self, obs: dict[str, Any]) -> dict[str, np.float32]:
         """The ``keys.COMMANDED_GRIP`` field, from the last command of each joint group in a RoboDojo observation."""
         commands = obs['action']
@@ -241,6 +237,10 @@ class RobodojoEnv(EnvProtocol):
     def _native_pose(pos: np.ndarray, rot: np.ndarray) -> np.ndarray:
         """A pose as RoboDojo takes it: [x, y, z, qw, qx, qy, qz]."""
         return np.concatenate([pos, Rotation.from_matrix(rot).as_quat(scalar_first=True)])
+
+    def _read_flange(self, robot: Any) -> tuple[np.ndarray, np.ndarray]:
+        pose = self._flange_pose(robot)
+        return pose[:3], Rotation.from_quat(pose[3:7], scalar_first=True).as_matrix()
 
     def _pose_action(self, commands: dict[str, dict[str, Any]]) -> dict[str, np.ndarray] | None:
         """RoboDojo's pose action: the target of link 6 of each arm in the env frame. None when an arm has a command
