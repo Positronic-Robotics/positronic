@@ -7,9 +7,8 @@ The env drives the ``EvalEnv`` as RoboDojo's own eval client does. A reset runs 
 layout, and then the hooks that RoboDojo's ``run_eval`` runs before the first action. A step is one
 ``take_action_batch``: RoboDojo moves each arm to its joint target over one control period and checks the task. The
 episode ends at RoboDojo's own verdict: the task succeeds, the episode reaches the task's step limit, or RoboDojo marks
-the episode unstable. Each observation also carries privileged fields: the object poses, the counters of the checks,
-the process score and the commanded grips. The env reads them from RoboDojo's state and evaluates no check again,
-because a check can change RoboDojo's state.
+the episode unstable. The privileged fields of an observation come from RoboDojo's state with no check evaluated again,
+because a check can change that state.
 """
 
 import logging
@@ -124,7 +123,7 @@ class RobodojoEnv(EnvProtocol):
         return poses
 
     def _checks(self) -> dict[str, Any]:
-        """The ``keys.CHECKS`` field: the counters of RoboDojo's reward manager, read with no check evaluated."""
+        """The ``keys.CHECKS`` field: the counters of RoboDojo's reward manager."""
         rewards, env = self._native.reward_manager, self._ENV
         # RoboDojo holds a query as [checks, target, count].
         # It holds a triggered query as (condition, checks, mode, status, target, count).

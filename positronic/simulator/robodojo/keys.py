@@ -41,7 +41,7 @@ FAULT_UNSTABLE_LAYOUT = 'unstable_layout'
 # The pose of each object as RoboDojo's checks read it: ``.<object>`` -> [x, y, z, qw, qx, qy, qz] in the env frame.
 # ``<object>`` is the label of the object in the layout, or RoboDojo's instance name for an object with no label.
 OBJECT_POSE = 'object_pose'
-# RoboDojo's counters of the task's checks after the last step: ``.<counter>`` -> its value. The env evaluates no check.
+# RoboDojo's counters of the task's checks after the last step: ``.<counter>`` -> its value.
 # RoboDojo's reward is 1 when no check is left and each query count equals its target.
 CHECKS = 'checks'
 # The stages of the check list that RoboDojo did not pass yet. RoboDojo checks them in order.
