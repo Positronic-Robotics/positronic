@@ -97,7 +97,8 @@ class AbcObservationCodec(Codec):
     Each view is cropped to its box in ``crops``, keyed by the observation's image key, and then goes as a
     channels-first ``uint8`` RGB image under its camera role. A view with no box goes whole. The state is 14-D: per
     arm, 6 joints then the grip, left arm first. ``prompts`` maps a task instruction to the prompt that the
-    checkpoint trained under, and an instruction it does not hold is refused.
+    checkpoint trained under, and an instruction it does not hold is refused. With ``call_timings``, each request also
+    holds the durations of the client's completed calls that the observation reports.
     """
 
     CAMERAS = {
@@ -106,8 +107,9 @@ class AbcObservationCodec(Codec):
         pi05_abc.RIGHT_CAMERA: keys.WRIST_RIGHT_IMAGE,
     }
 
-    def __init__(self, prompts: dict[str, str], crops: dict[str, CropBox] | None = None):
+    def __init__(self, prompts: dict[str, str], crops: dict[str, CropBox] | None = None, call_timings: bool = False):
         self._prompts = dict(prompts)
+        self._call_timings = call_timings
         self._crops = dict(crops or {})
         if unknown := set(self._crops) - set(self.CAMERAS.values()):
             raise ValueError(f'Crop boxes name no camera of this codec: {sorted(unknown)}')
@@ -124,7 +126,7 @@ class AbcObservationCodec(Codec):
         task = inputs.get(keys.TASK, '')
         if task not in self._prompts:
             raise ValueError(f'The checkpoint has no prompt for the task {task!r}; it knows {sorted(self._prompts)}')
-        return {
+        request = {
             pi05_abc.STATE: bimanual_joints_state(inputs),
             pi05_abc.IMAGES: {
                 role: self._channels_first_view(inputs[key], key, self._crops.get(key, FULL_FRAME))
@@ -132,6 +134,10 @@ class AbcObservationCodec(Codec):
             },
             pi05_abc.PROMPT: self._prompts[task],
         }
+        if self._call_timings:
+            timings = inputs.get(policy_keys.CALL_TIMINGS, ())
+            request[pi05_abc.CALL_ELAPSED_SEC] = [float(timing[policy_keys.ELAPSED_SEC]) for timing in timings]
+        return request
 
     @property
     def meta(self) -> dict[str, Any]:
@@ -175,9 +181,13 @@ class LastCommandState(Codec):
     Each joint of a command from the plan is clamped to the YAM joint range. The arm does not go past that range, and
     the checkpoint takes each action relative to the last command, so a held command past the range moves every later
     chunk farther from the arm. The state goes as it is.
+
+    With ``prefix``, the request also holds the commands of the plan after the held one, clamped in the same way, as
+    the candidates of a committed prefix: the training label of a chunk starts with the command after the last command.
     """
 
-    def __init__(self):
+    def __init__(self, prefix: bool = False):
+        self._prefix = prefix
         lower, upper = models.yam_joint_range()
         grip = np.array([np.inf])
         arms = len(keys.BIMANUAL_ARMS)
@@ -190,6 +200,9 @@ class LastCommandState(Codec):
         plan = prefix[policy_keys.RTC.PREFIX_ACTIONS] if prefix else []
         held = np.clip(plan[0][ACTION], self._lower, self._upper) if plan else data[pi05_abc.STATE]
         request[pi05_abc.LAST_COMMAND] = np.asarray(held, np.float32)
+        if self._prefix:
+            after = [np.clip(command[ACTION], self._lower, self._upper) for command in plan[1:]]
+            request[pi05_abc.PLANNED_AFTER_HELD] = np.asarray(after, np.float32).reshape(len(after), BIMANUAL_SIZE)
         return request
 
     def decode(self, data: Any) -> Any:
@@ -200,15 +213,19 @@ class LastCommandState(Codec):
         return Identity()
 
 
-@cfn.config(prompts=BOTTLES_PROMPTS, crops=None, last_command=False)
-def abc(prompts: dict[str, str], crops: dict[str, CropBox] | None, last_command: bool):
+@cfn.config(prompts=BOTTLES_PROMPTS, crops=None, last_command=False, committed_prefix=False)
+def abc(prompts: dict[str, str], crops: dict[str, CropBox] | None, last_command: bool, committed_prefix: bool):
     """The codec of a checkpoint, with each arm's grip in the gripper width (1 = open) that it speaks.
 
     With `last_command`, each request also holds the last command that the arms got, for a checkpoint with the last
-    command as its state input. The client must then send its plan in the observation."""
+    command as its state input. The client must then send its plan in the observation. With `committed_prefix`, which
+    needs `last_command`, each request also holds the planned commands after the held one and the durations of the
+    client's completed calls, for a checkpoint trained with a committed prefix."""
+    if committed_prefix and not last_command:
+        raise ValueError('A committed prefix needs the last command: both come from the plan')
     plan = PLAN_COMMANDS if last_command else None
-    obs = AbcObservationCodec(prompts=prompts, crops=crops)
+    obs = AbcObservationCodec(prompts=prompts, crops=crops, call_timings=committed_prefix)
     action = BimanualJointsAction(num_joints=YAM_JOINTS, commands_path=plan)
     pair = codecs.compose(obs=obs, action=action, training_fps=FPS)
     codec = FlipGrip(arms=keys.BIMANUAL_ARMS, commands_path=plan) | pair
-    return codec | LastCommandState() if last_command else codec
+    return codec | LastCommandState(prefix=committed_prefix) if last_command else codec
