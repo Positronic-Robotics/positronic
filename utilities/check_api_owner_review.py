@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tomllib
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 from fnmatch import fnmatch
@@ -49,6 +49,7 @@ class Config:
     guarded_classes: tuple[ClassRef, ...]
     new_subclasses_of: tuple[ClassRef, ...]
     guarded_paths: tuple[str, ...]
+    guarded_new_paths: tuple[str, ...]
     exempt_paths: tuple[str, ...]
 
     @classmethod
@@ -59,14 +60,16 @@ class Config:
             guarded_classes=tuple(map(ClassRef.parse, data['guarded_classes'])),
             new_subclasses_of=tuple(map(ClassRef.parse, data['new_subclasses_of'])),
             guarded_paths=tuple(data['guarded_paths']),
+            guarded_new_paths=tuple(data.get('guarded_new_paths', ())),
             exempt_paths=tuple(data['exempt_paths']),
         )
 
     def is_exempt(self, path: str) -> bool:
         return any(fnmatch(path, pattern) for pattern in self.exempt_paths)
 
-    def is_guarded(self, path: str) -> bool:
-        return not self.is_exempt(path) and any(fnmatch(path, pattern) for pattern in self.guarded_paths)
+    def is_guarded(self, path: str, *, added: bool = False) -> bool:
+        patterns = self.guarded_paths + self.guarded_new_paths if added else self.guarded_paths
+        return not self.is_exempt(path) and any(fnmatch(path, pattern) for pattern in patterns)
 
 
 class ReviewState(StrEnum):
@@ -367,14 +370,29 @@ def guarded_class_changes(base: Index, head: Index, config: Config) -> Iterator[
             yield from class_changes(base, head, ClassRef(entry.module, guarded))
 
 
+class GitChange(StrEnum):
+    """File statuses between two commits with rename detection disabled."""
+
+    ADDED = 'A'
+    DELETED = 'D'
+    MODIFIED = 'M'
+    TYPE_CHANGED = 'T'
+
+
 def find_changes(
-    base_sources: dict[str, bytes], head_sources: dict[str, bytes], changed_paths: list[str], config: Config
+    base_sources: dict[str, bytes],
+    head_sources: dict[str, bytes],
+    file_changes: Iterable[tuple[GitChange, str]],
+    config: Config,
 ) -> list[str]:
     base, head = Index(base_sources), Index(head_sources)
     findings = [
         f'`{path}` does not parse, so an API owner must read it' for path in head.unparsed if not config.is_exempt(path)
     ]
-    findings += [f'Changed guarded file: `{path}`' for path in changed_paths if config.is_guarded(path)]
+    for status, path in file_changes:
+        added = status is GitChange.ADDED
+        if config.is_guarded(path, added=added):
+            findings.append(f'{"Added" if added else "Changed"} guarded file: `{path}`')
     findings += new_subclasses(base, head, config)
     findings += guarded_class_changes(base, head, config)
     return findings
@@ -474,9 +492,13 @@ def main(argv: list[str] | None = None) -> int:
     config = Config.load(args.config)
     head_sha = git(args.repo, 'rev-parse', args.head).decode().strip()
     merge_base = git(args.repo, 'merge-base', args.base, head_sha).decode().strip()
-    changed = git(args.repo, 'diff', '--name-only', '--no-renames', '-z', merge_base, head_sha).decode().split('\0')
+    diff = git(args.repo, 'diff', '--name-status', '--no-renames', '-z', merge_base, head_sha)
+    fields = diff.decode().split('\0')[:-1]  # Alternating status and path, each terminated by NUL.
     findings = find_changes(
-        read_sources(args.repo, merge_base), read_sources(args.repo, head_sha), list(filter(None, changed)), config
+        read_sources(args.repo, merge_base),
+        read_sources(args.repo, head_sha),
+        zip(map(GitChange, fields[::2]), fields[1::2], strict=True),
+        config,
     )
     reviews = [Review.from_json(line) for line in args.reviews.read_text().splitlines()] if args.reviews else []
     approval = None
