@@ -90,6 +90,7 @@ from positronic.policy.spec import from_spec
 from positronic.policy.tests.test_harness import run_robot_rollout
 from positronic.tests.testing_inference import post, read_status, run_attended, wait
 from positronic.utils import flatten_dict
+from positronic.utils.opening import cancel_opening_if, opening_cancellation
 
 CHUNKED_STACK = {'local_stack': {'name': 'chunked_schedule', 'version': 2, 'args': {'fps': 10}}}
 
@@ -428,6 +429,79 @@ class TestACancelledSessionOpening:
 
         assert fake.dials == []
 
+    @pytest.mark.parametrize('deadline', [2.05, 3.0])
+    def test_discard_during_a_successful_retry_closes_the_connection_by_the_opening_deadline(
+        self, fake_clock, deadline
+    ):
+        refused = _refused(wire.Refusal.COLD)
+        conn = fake_clock.connection((1.0, _ready('retry')), (_NEVER, b''))
+        fake = _FakeWire(refused, conn)
+
+        def slow_close(timeout=None):
+            fake_clock.answer(10.0, timeout)
+            return 'closed'
+
+        with patch.object(conn, 'close', side_effect=slow_close) as close:
+            with pytest.raises(SessionOpeningCancelled) as discarded, cancel_opening_if(lambda: fake_clock.now >= 1.5):
+                InferenceClient(fake, _ADDRESS, connect_deadline=deadline).new_session()
+        assert discarded.value.__cause__ is refused
+        assert str(refused) in str(discarded.value)
+        close.assert_called_once()
+        assert fake_clock.now <= min(deadline, 2.0 + CANCEL_POLL_S)
+
+    def test_a_transport_close_error_does_not_replace_the_discard(self, fake_clock, caplog):
+        conn = fake_clock.connection((1.0, _ready('discarded', version=protocol.ProtocolVersion.V1)))
+        with patch.object(conn, 'close', side_effect=OSError('wire close failed')):
+            with pytest.raises(SessionOpeningCancelled), cancel_opening_if(lambda: fake_clock.now > 0):
+                InferenceClient(_FakeWire(conn), _ADDRESS).new_session()
+        assert 'wire close failed' in caplog.text
+
+    def test_a_failed_discard_check_after_ready_is_not_retried(self, fake_clock):
+        conn = fake_clock.connection((1.0, _ready('first', version=protocol.ProtocolVersion.V1)))
+        fake = _FakeWire(conn, fake_clock.connection((0.0, _ready('second'))))
+
+        def cancelled():
+            if fake_clock.now >= 1.0:
+                raise TimeoutError('discard signal timed out')
+            return False
+
+        with (
+            patch.object(conn, 'close', wraps=conn.close) as close,
+            pytest.raises(TimeoutError, match='discard signal'),
+        ):
+            InferenceClient(fake, _ADDRESS).new_session(cancelled)
+        close.assert_called_once()
+        assert len(fake.dials) == 1
+
+    @pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+    def test_a_ready_server_acknowledges_the_discard_before_the_caller_returns(self, fake_clock, version):
+        end = {protocol.SESSION_ID: 'ready', protocol.END_SESSION: True}
+        ack_s = CANCEL_POLL_S / 2
+        conn = fake_clock.connection((1.0, _ready('ready', version=version)), (ack_s, legacy_protocol.serialise(end)))
+        with patch.object(conn, 'send', wraps=conn.send) as send, pytest.raises(SessionOpeningCancelled):
+            InferenceClient(_FakeWire(conn), _ADDRESS).new_session(lambda: fake_clock.now >= 1.0)
+        assert legacy_protocol.deserialise(send.call_args.args[0]) == end
+        assert fake_clock.now == 1.0 + ack_s
+
+    def test_unexpected_discard_cleanup_failure_reaches_the_caller(self, fake_clock):
+        conn = fake_clock.connection((1.0, _ready('ready', version=protocol.ProtocolVersion.V1)))
+        with (
+            patch.object(conn, 'close', side_effect=TypeError('bad close')),
+            pytest.raises(TypeError, match='bad close'),
+        ):
+            InferenceClient(_FakeWire(conn), _ADDRESS).new_session(lambda: fake_clock.now >= 1.0)
+
+    def test_failed_cleanup_after_handshake_failure_stops_retries(self, fake_clock):
+        conn = fake_clock.connection((0.0, TimeoutError('handshake timed out')))
+        fake = _FakeWire(conn, fake_clock.connection((0.0, _ready('second'))))
+        with (
+            patch.object(conn, 'close', side_effect=TimeoutError('close timed out')),
+            pytest.raises(RuntimeError, match='close') as failure,
+        ):
+            InferenceClient(fake, _ADDRESS).new_session()
+        assert isinstance(failure.value.__cause__, TimeoutError)
+        assert len(fake.dials) == 1
+
     def test_a_cancel_ends_the_pause_it_comes_in_and_no_attempt_follows(self, fake_clock):
         """Attempts at 0, 1 and 3 s are refused; the cancel comes in the 4 s pause after the third."""
         fake = _SlowWire(fake_clock, *[(0.0, _refused(wire.Refusal.SILENT))] * 10)
@@ -447,6 +521,19 @@ class TestACancelledSessionOpening:
         assert 'nothing answered' in str(cancelled.value)
         assert str(cancelled.value).count('fake://localhost:8000') == 1
 
+    def test_a_discard_observed_once_during_backoff_stops_the_retry(self, fake_clock):
+        refused = _refused(wire.Refusal.COLD)
+        fake = _FakeWire(refused, fake_clock.connection((0.0, _ready('replacement'))))
+        discard_reads = iter([True])
+
+        def discarded_after_first_dial():
+            return bool(fake.dials) and next(discard_reads, False)
+
+        with pytest.raises(SessionOpeningCancelled) as discarded:
+            InferenceClient(fake, _ADDRESS).new_session(discarded_after_first_dial)
+        assert discarded.value.__cause__ is refused
+        assert len(fake.dials) == 1
+
     @pytest.mark.usefixtures('fake_clock')
     def test_an_opening_whose_cancel_never_comes_opens_its_session(self):
         fake = _FakeWire(_refused(wire.Refusal.SILENT), MagicMock())
@@ -455,10 +542,16 @@ class TestACancelledSessionOpening:
 
         assert session is mock_session_cls.return_value
 
+    def test_a_rollout_uses_its_recording_discard_signal(self):
+        fake = _FakeWire()
+        with cancel_opening_if(lambda: True):
+            with pytest.raises(SessionOpeningCancelled):
+                InferenceClient(fake, _ADDRESS).new_session(cancelled=lambda: False)
+        assert fake.dials == []
+
     def test_a_cancel_ends_a_remote_run_whose_session_is_still_opening(self, never_accepting_port):
         """The first dial runs out its open timeout; the cancel then ends the 1 s pause after it."""
         policy = RemotePolicy('websocket', _address('localhost', never_accepting_port), open_timeout=0.2)
-        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
         asked = []
 
         def cancelled() -> bool:
@@ -466,10 +559,12 @@ class TestACancelledSessionOpening:
             return len(asked) > 1
 
         started = time.monotonic()
-        with pytest.raises(SessionOpeningCancelled):
-            runtime.start(policy, cancelled=cancelled)
+        with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+            with pytest.raises(SessionOpeningCancelled), cancel_opening_if(cancelled):
+                runtime.start(policy)
 
         assert time.monotonic() - started < 1.0
+        assert opening_cancellation() is None
 
 
 def _ready(
