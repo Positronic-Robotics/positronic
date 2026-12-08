@@ -370,10 +370,19 @@ def guarded_class_changes(base: Index, head: Index, config: Config) -> Iterator[
             yield from class_changes(base, head, ClassRef(entry.module, guarded))
 
 
+class GitChange(StrEnum):
+    """File statuses between two commits with rename detection disabled."""
+
+    ADDED = 'A'
+    DELETED = 'D'
+    MODIFIED = 'M'
+    TYPE_CHANGED = 'T'
+
+
 def find_changes(
     base_sources: dict[str, bytes],
     head_sources: dict[str, bytes],
-    file_changes: Iterable[tuple[str, str]],
+    file_changes: Iterable[tuple[GitChange, str]],
     config: Config,
 ) -> list[str]:
     base, head = Index(base_sources), Index(head_sources)
@@ -381,8 +390,9 @@ def find_changes(
         f'`{path}` does not parse, so an API owner must read it' for path in head.unparsed if not config.is_exempt(path)
     ]
     for status, path in file_changes:
-        if config.is_guarded(path, added=status == 'A'):
-            findings.append(f'{"Added" if status == "A" else "Changed"} guarded file: `{path}`')
+        added = status is GitChange.ADDED
+        if config.is_guarded(path, added=added):
+            findings.append(f'{"Added" if added else "Changed"} guarded file: `{path}`')
     findings += new_subclasses(base, head, config)
     findings += guarded_class_changes(base, head, config)
     return findings
@@ -487,7 +497,7 @@ def main(argv: list[str] | None = None) -> int:
     findings = find_changes(
         read_sources(args.repo, merge_base),
         read_sources(args.repo, head_sha),
-        zip(fields[::2], fields[1::2], strict=True),
+        zip(map(GitChange, fields[::2]), fields[1::2], strict=True),
         config,
     )
     reviews = [Review.from_json(line) for line in args.reviews.read_text().splitlines()] if args.reviews else []
