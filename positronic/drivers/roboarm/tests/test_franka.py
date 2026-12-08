@@ -973,19 +973,6 @@ def _bounded_hold(world, arm: FakeArm, *keys: str, **kwargs) -> MoveHold:
 needs_arm_model = pytest.mark.skipif(sys.platform != 'linux', reason='the guard model needs shared-kinematics')
 
 
-def _built_guard(guard: Guard):
-    """The shared kinematics guard of the arm model that the driver builds for ``guard``."""
-    import shared_kinematics as sk  # noqa: PLC0415
-
-    return sk.guard(franka.Robot._guard_arguments(guard, None)['arm_model'])
-
-
-def _floor(kinematics, name: str) -> float:
-    """The least distance that the guard keeps between the two parts of the self pair ``name``, m."""
-    index = [pair.name for pair in kinematics.model.self_collision.pairs].index(name)
-    return kinematics.self_pair_limit(index)
-
-
 def test_a_bounded_move_names_each_side_of_the_box_that_held_it(world, caplog):
     arm = FakeArm(PARK, polls_to_reach=1)
     caplog.set_level(logging.INFO, logger=franka.__name__)
@@ -1006,6 +993,19 @@ def test_a_bounded_move_held_by_the_box_needs_no_shared_kinematics(world, monkey
     hold = _bounded_hold(world, FakeArm(PARK, polls_to_reach=1), BoxSide.DESK.value, guard=GUARD)
 
     assert hold.sides == (BoxSide.DESK,)
+
+
+def _built_guard(guard: Guard):
+    """The shared kinematics guard of the arm model that the driver builds for ``guard``."""
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    return sk.guard(franka.Robot._guard_arguments(guard, None)['arm_model'])
+
+
+def _floor(kinematics, name: str) -> float:
+    """The least distance that the guard keeps between the two parts of the self pair ``name``, m."""
+    index = [pair.name for pair in kinematics.model.self_collision.pairs].index(name)
+    return kinematics.self_pair_limit(index)
 
 
 @needs_arm_model
