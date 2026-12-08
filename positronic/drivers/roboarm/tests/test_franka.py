@@ -1940,9 +1940,9 @@ ONE_MM_DOWN = command.CartesianDelta(geom.Transform3D(np.array([0.0, 0.0, -0.001
 SMALL_JOINT_STEP = np.array([0.0, -0.001, 0.0, 0.001, 0.0, 0.0, 0.0])
 
 
-def _parked_off_its_target(arm: FakeArm) -> tuple[ManualCommandReceiver, Iterator[pimm.Command]]:
+def _parked_off_its_target(arm: FakeArm, **kwargs) -> tuple[ManualCommandReceiver, Iterator[pimm.Command]]:
     """A run of ``arm`` past its opening move, with the arm at rest off the park target it committed."""
-    driver = _driver(arm)
+    driver = _driver(arm, **kwargs)
     feed = ManualCommandReceiver()
     driver.commands._bind(feed)
     loop = driver.run(StopFlag(), MockClock())
@@ -2036,6 +2036,21 @@ def test_a_joint_delta_starts_from_the_committed_joints_only_while_the_arm_stand
         next(loop)
 
     np.testing.assert_allclose(arm.targets[-1], start + SMALL_JOINT_STEP, atol=1e-6)
+
+
+def test_a_joint_delta_starts_from_the_committed_joints_under_the_at_rest_speed_of_the_driver(desk):
+    """An arm whose joints read a higher speed at rest stands still under the speed that its driver sets."""
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm, at_rest_joint_speed=0.04)
+    arm.goal_status = franka.pf.GoalStatus.REACHED
+    arm.dq = np.where(np.arange(7) == 1, 0.03, 0.0)
+    next(loop)
+
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+
+    np.testing.assert_allclose(arm.targets[-1], PARK + SMALL_JOINT_STEP, atol=1e-6)
 
 
 def test_a_cartesian_delta_whose_kinematics_lose_the_arm_answers_with_an_arm_fault(desk, world):

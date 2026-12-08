@@ -383,9 +383,6 @@ class _Arm(DriverRun[command.CommandType]):
     # How long an error the recovery does not clear holds a waiting sync move before it is refused.
     _RECOVERY_GRACE_S = 2.0
     _TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD = 0.05
-    # The joint speed under which the arm stands still at its target: pf settles a goal below 0.05 rad/s, and the
-    # fastest joint of an arm at rest reads under 0.004 rad/s.
-    _AT_REST_JOINT_SPEED_RAD_S = 0.01
     # The goal statuses that end a move, and the answer each gives
     _SETTLED = {pf.GoalStatus.REACHED: MoveStatus.ARRIVED, pf.GoalStatus.BOUNDED: MoveStatus.BOUNDED}
     # The FR3 model the joint names and the soft limits come from, with or without a connection to the arm.
@@ -404,9 +401,11 @@ class _Arm(DriverRun[command.CommandType]):
         max_gripper_point_speed: float | None,
         holds: pimm.SignalEmitter[MoveHold],
         kinematics_guard: 'Callable[[], sk.Guard] | None',
+        at_rest_joint_speed: float,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=2000)
         self.holds = holds
+        self._at_rest_joint_speed = at_rest_joint_speed
         # Builds the guard of the arm model, which gives the distance of each self pair; None with no guard. Called at
         # the first self-collision hold only, because `shared-kinematics` ships wheels for Linux only.
         self._kinematics_guard = kinematics_guard
@@ -861,7 +860,7 @@ class _Arm(DriverRun[command.CommandType]):
         """The target that pf committed last, once the arm stands still at it; None while it moves or holds none."""
         if not (self._holds_committed_target and self._goal_settled) or self._read_committed_target is None:
             return None
-        if np.max(np.abs(self.state.dq)) >= self._AT_REST_JOINT_SPEED_RAD_S:
+        if np.max(np.abs(self.state.dq)) >= self._at_rest_joint_speed:
             return None
         return self._read_committed_target.astype(np.float64)
 
@@ -1083,6 +1082,7 @@ class Robot(pimm.ControlSystem):
         max_reference_speed: float = 1.0,
         max_gripper_point_speed: float | None = 0.7,
         guard: Guard | None = None,
+        at_rest_joint_speed: float = 0.01,
     ) -> None:
         """
         A run sends the model the arm reports each time it connects, and no model before its first connection. At each
@@ -1106,9 +1106,13 @@ class Robot(pimm.ControlSystem):
             moves the gripper point. None caps nothing.
         :param guard: The workspace box at the start and the self-collision clip of the arm. None guards nothing, and
             a ``set_bounds`` call with a box answers with an error.
+        :param at_rest_joint_speed: The joint speed in rad/s under which the arm stands still at its target, so that a
+            delta starts from that target and not from the measured state. Keep it under 0.05 rad/s, where pf settles a
+            goal, and over the speed that the joints of the arm read at rest (under 0.004 rad/s on an FR3).
         """
         assert 0 < relative_dynamics_factor <= 1, relative_dynamics_factor
         assert max_reference_speed > 0, max_reference_speed
+        assert at_rest_joint_speed > 0, at_rest_joint_speed
         assert max_gripper_point_speed is None or max_gripper_point_speed > 0, max_gripper_point_speed
         assert brake_after_idle_s is None or brake_after_idle_s > 0, brake_after_idle_s
         if brake_after_idle_s is not None and not manage_desk:
@@ -1140,6 +1144,7 @@ class Robot(pimm.ControlSystem):
         self._max_reference_speed = max_reference_speed
         self._max_gripper_point_speed = max_gripper_point_speed
         self._guard = guard
+        self._at_rest_joint_speed = at_rest_joint_speed
         # The box that the next connection gives the arm: the box of the guard, then the box of each set_bounds call.
         self._box = None if guard is None else guard.box
 
@@ -1269,6 +1274,7 @@ class Robot(pimm.ControlSystem):
             self._max_gripper_point_speed,
             self.move_holds,
             None if self._guard is None else functools.cache(functools.partial(self._kinematics_guard, self._guard)),
+            self._at_rest_joint_speed,
         )
 
     @staticmethod
