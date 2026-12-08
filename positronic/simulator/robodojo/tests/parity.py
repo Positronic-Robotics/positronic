@@ -13,7 +13,8 @@ It needs a host with an NVIDIA GPU and its driver, and the system ``ffmpeg``, to
 videos. The first run builds RoboDojo's environment and fetches its assets (about 40 GB), and builds a venv of
 XPolicyLab for the policy server. The native eval writes its results under ``eval_result`` in the RoboDojo checkout::
 
-    uv run --locked python -m positronic.simulator.robodojo.tests.parity --task align_blocks --episodes 5
+    uv run --locked python -m positronic.simulator.robodojo.tests.parity --task align_blocks --episodes 5 \
+        --work parity-work
 """
 
 import argparse
@@ -156,7 +157,7 @@ def run_native(task: str, layout_set: int, episodes: int, work: Path) -> list[Ep
     # The eval names its result directory after the policy, the config, the layout set and this text.
     additional_info = 'positronic_parity'
     run_id = f'{task}_{layout_set}_{time.strftime("%Y%m%d_%H%M%S")}'
-    record = work / 'native.jsonl'
+    record = work.absolute() / 'native.jsonl'
     # The Kit extensions that RoboDojo's eval script enables.
     kit_args = '--enable isaacsim.replicator.behavior --enable isaacsim.sensors.camera'
     # RoboDojo's eval script reads its count of episodes, and its run id, from these.
@@ -229,7 +230,8 @@ def run_positronic(task: str, layout_set: int, layouts: int, output_dir: Path) -
     ``DemoPolicy``."""
     command = [str(Path(sys.executable).parent / 'positronic'), 'eval', 'run', '--eval=.sim.robodojo.benchmark']
     command += [f'--eval.task={task}', f'--eval.layout_set={layout_set}', f'--eval.trial_count={layouts}']
-    command += [f'--policy=@{__name__}.demo_policy', f'--output_dir={output_dir}']
+    # ``python -m`` runs this module as ``__main__``; the spec keeps its import name.
+    command += [f'--policy=@{__spec__.name}.demo_policy', f'--output_dir={output_dir}']
     subprocess.run(command, check=True)
     with pos3.mirror():
         return read_positronic(output_dir)

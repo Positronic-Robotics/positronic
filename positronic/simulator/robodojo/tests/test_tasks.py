@@ -5,9 +5,13 @@ The env server's task listing is a stand-in, since a real listing needs RoboDojo
 real benchmark.
 """
 
+import importlib
 import json
+import runpy
+import subprocess
 from collections.abc import Iterator
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -28,8 +32,9 @@ from positronic.simulator.env_server.proxy import RemoteEnvControlSystem
 from positronic.simulator.env_server.server import EnvProtocol
 from positronic.simulator.env_server.tests.conftest import serve_env
 from positronic.simulator.robodojo import keys as robodojo_keys
+from positronic.simulator.robodojo import launcher
 from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
-from positronic.simulator.robodojo.tests import parity_record
+from positronic.simulator.robodojo.tests import parity, parity_record
 from positronic.simulator.robodojo.tests.parity import (
     DemoPolicy,
     EpisodeResult,
@@ -406,3 +411,50 @@ def test_the_parity_check_reports_each_difference_of_an_episode(ours, difference
     assert list(compare(native, native, 1, 0.01, 0.05)) == []
     (line, *_) = compare(native, [EpisodeResult(0, unstable=True), ours], 1, 0.01, 0.05)
     assert difference in line
+
+
+class _Spawned(Exception):
+    """The command that a parity side gives to ``subprocess.run``, which the test stops there."""
+
+    def __init__(self, command: list[str], kwargs: dict[str, Any]):
+        super().__init__(command)
+        self.command, self.kwargs = command, kwargs
+
+
+def _stop_at(monkeypatch, call: int) -> None:
+    """Make the ``call``-th ``subprocess.run`` raise ``_Spawned`` with its command, and the ones before it pass."""
+    calls = iter(range(call))
+
+    def run(command, **kwargs):
+        if next(calls) == call - 1:
+            raise _Spawned(command, kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', run)
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')
+def test_the_positronic_side_names_an_importable_policy_when_the_check_runs_as_a_script(monkeypatch, tmp_path):
+    _stop_at(monkeypatch, 1)
+    # ``python -m`` runs the module under another name than its import name.
+    run_positronic = runpy.run_module(parity.__name__, run_name='__as_a_script__')['run_positronic']
+
+    with pytest.raises(_Spawned) as spawned:
+        run_positronic('stack_bowls', 0, 1, tmp_path)
+
+    (policy,) = [arg.removeprefix('--policy=@') for arg in spawned.value.command if arg.startswith('--policy=@')]
+    module, name = policy.rsplit('.', 1)
+    assert getattr(importlib.import_module(module), name) is parity.demo_policy
+
+
+def test_the_native_side_gives_the_eval_an_absolute_record_path_for_a_relative_work_dir(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(launcher, 'ensure_robodojo', lambda: Path('python'))
+    monkeypatch.setattr(launcher, 'ROBODOJO_SRC', tmp_path / 'robodojo')
+    monkeypatch.setattr(parity, '_policy_server', lambda *_: nullcontext(('localhost', 1)))
+    # The first call fetches XPolicyLab; the second runs the eval in the RoboDojo checkout.
+    _stop_at(monkeypatch, 2)
+
+    with pytest.raises(_Spawned) as spawned:
+        parity.run_native('stack_bowls', 0, 1, Path('work'))
+
+    assert spawned.value.kwargs['env'][parity_record.RECORD_ENV] == str(tmp_path / 'work' / 'native.jsonl')
