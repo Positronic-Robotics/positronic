@@ -433,13 +433,18 @@ class TestACancelledSessionOpening:
         refused = _refused(wire.Refusal.COLD)
         conn = fake_clock.connection((1.0, _ready('retry')), (_NEVER, b''))
         fake = _FakeWire(refused, conn)
-        with patch.object(conn, 'close', wraps=conn.close) as close:
+
+        def slow_close(timeout=None):
+            fake_clock.answer(10.0, timeout)
+            return 'closed'
+
+        with patch.object(conn, 'close', side_effect=slow_close) as close:
             with pytest.raises(SessionOpeningCancelled) as discarded, cancel_opening_if(lambda: fake_clock.now >= 1.5):
                 InferenceClient(fake, _ADDRESS, connect_deadline=3.0).new_session()
         assert discarded.value.__cause__ is refused
         assert str(refused) in str(discarded.value)
         close.assert_called_once()
-        assert fake_clock.now + close.call_args.kwargs['timeout'] <= 3.0
+        assert fake_clock.now <= 3.0
 
     def test_a_transport_close_error_does_not_replace_the_discard(self, fake_clock, caplog):
         conn = fake_clock.connection((1.0, _ready('discarded')))
@@ -447,6 +452,29 @@ class TestACancelledSessionOpening:
             with pytest.raises(SessionOpeningCancelled), cancel_opening_if(lambda: fake_clock.now > 0):
                 InferenceClient(_FakeWire(conn), _ADDRESS).new_session()
         assert 'wire close failed' in caplog.text
+
+    def test_a_failed_discard_check_after_ready_is_not_retried(self, fake_clock):
+        conn = fake_clock.connection((1.0, _ready('first')))
+        fake = _FakeWire(conn, fake_clock.connection((0.0, _ready('second'))))
+        cancelled = MagicMock(side_effect=[False, TimeoutError('discard signal timed out'), False, False])
+        with (
+            patch.object(conn, 'close', wraps=conn.close) as close,
+            pytest.raises(TimeoutError, match='discard signal'),
+        ):
+            InferenceClient(fake, _ADDRESS).new_session(cancelled)
+        close.assert_called_once()
+        assert len(fake.dials) == 1
+
+    def test_failed_cleanup_after_handshake_failure_stops_retries(self, fake_clock):
+        conn = fake_clock.connection((0.0, TimeoutError('handshake timed out')))
+        fake = _FakeWire(conn, fake_clock.connection((0.0, _ready('second'))))
+        with (
+            patch.object(conn, 'close', side_effect=TimeoutError('close timed out')),
+            pytest.raises(RuntimeError, match='close') as failure,
+        ):
+            InferenceClient(fake, _ADDRESS).new_session()
+        assert isinstance(failure.value.__cause__, TimeoutError)
+        assert len(fake.dials) == 1
 
     def test_a_cancel_ends_the_pause_it_comes_in_and_no_attempt_follows(self, fake_clock):
         """Attempts at 0, 1 and 3 s are refused; the cancel comes in the 4 s pause after the third."""
@@ -490,18 +518,18 @@ class TestACancelledSessionOpening:
             InferenceClient(fake, _ADDRESS).new_session(cancelled=cancelled)
         assert len(fake.dials) == 1
 
-    @pytest.mark.parametrize('forward_check', [False, True])
-    def test_nested_callbacks_read_the_outer_signal_once_per_poll(self, forward_check):
+    def test_nested_callbacks_read_the_outer_signal_once_per_poll(self):
         discarded = MagicMock(return_value=False)
-        with (
-            cancel_opening_if(discarded) as check,
-            cancel_opening_if(check if forward_check else lambda: opening_cancelled()),
-        ):
-            assert not opening_cancelled()
-            discarded.assert_called_once_with()
-            discarded.return_value = True
-            assert opening_cancelled()
-            assert discarded.call_count == 2
+        with cancel_opening_if(discarded) as check, cancel_opening_if(lambda: False):
+            for callback in (discarded, check, lambda: opening_cancelled()):
+                discarded.reset_mock()
+                discarded.return_value = False
+                with cancel_opening_if(callback):
+                    assert not opening_cancelled()
+                    discarded.assert_called_once_with()
+                    discarded.return_value = True
+                    assert opening_cancelled()
+                    assert discarded.call_count == 2
 
     def test_a_cancel_ends_a_remote_run_whose_session_is_still_opening(self, never_accepting_port):
         """The first dial runs out its open timeout; the cancel then ends the 1 s pause after it."""

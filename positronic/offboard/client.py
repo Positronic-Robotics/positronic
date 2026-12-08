@@ -501,12 +501,8 @@ class InferenceClient:
         self.reconnect_deadline = reconnect_deadline
 
     def _open_session(
-        self,
-        ready_by: float,
-        reopen: Callable[[], InferenceSession] | None,
-        open_timeout: float,
-        cancelled: Callable[[], bool] | None,
-    ) -> InferenceSession:
+        self, ready_by: float, reopen: Callable[[], InferenceSession] | None, open_timeout: float
+    ) -> tuple[wire.ClientConnection, InferenceSession]:
         """One attempt at a session, whose dial waits ``open_timeout`` at most and whose handshake waits for no
         status update past the ``time.monotonic()`` instant ``ready_by``. The connection closes when the handshake
         does not finish.
@@ -521,15 +517,12 @@ class InferenceClient:
             session = InferenceSession(
                 conn, infer_timeout=self.infer_timeout, ready_by=ready_by, reopen=reopen, dial=dial
             )
-            if cancelled is not None and cancelled():
-                raise SessionOpeningCancelled
-            return session
+            return conn, session
         except BaseException:
             try:
                 conn.close(timeout=time_left(ready_by))
-            except Exception:
-                # The caller needs the opening failure even if its transport also fails to close.
-                logger.exception('Could not close the connection to %s after session startup failed', self.session_url)
+            except Exception as error:
+                raise RuntimeError(f'Could not close the failed connection to {self.session_url}') from error
             raise
 
     def new_session(self, cancelled: Callable[[], bool] | None = None) -> InferenceSession:
@@ -574,9 +567,20 @@ class InferenceClient:
     ) -> InferenceSession:
         """A session on the server, retrying a cold backend, by ``deadline_sec`` of wall clock from now."""
         deadline = time.monotonic() + deadline_sec
-        return self._retry(
-            deadline, lambda timeout: self._open_session(deadline, reopen, timeout, cancelled), cancelled
+        (conn, session), last_refusal = self._retry(
+            deadline, lambda timeout: self._open_session(deadline, reopen, timeout), cancelled
         )
+        try:
+            if cancelled is not None and cancelled():
+                raise self._opening_cancelled(last_refusal) from last_refusal
+        except BaseException:
+            try:
+                conn.close(timeout=time_left(deadline))
+            except Exception:
+                # Preserve the discard or the error reading its signal.
+                logger.exception('Could not close the discarded connection to %s', self.session_url)
+            raise
+        return session
 
     @staticmethod
     def _pause(seconds: float, cancelled: Callable[[], bool] | None) -> None:
@@ -588,8 +592,10 @@ class InferenceClient:
         while (left := time_left(until)) > 0 and not cancelled():
             time.sleep(min(CANCEL_POLL_S, left))
 
-    def _retry(self, deadline: float, attempt: Callable[[float], T], cancelled: Callable[[], bool] | None = None) -> T:
-        """``attempt``, retried while the server is cold, until the ``time.monotonic()`` instant ``deadline``.
+    def _retry(
+        self, deadline: float, attempt: Callable[[float], T], cancelled: Callable[[], bool] | None = None
+    ) -> tuple[T, Exception | None]:
+        """Return the successful result and last refusal. Stop retrying at the monotonic ``deadline``.
 
         ``attempt`` takes the seconds its dial may wait: ``open_timeout`` or the time left, whichever is shorter.
         ``cancelled`` ends the retries as ``new_session`` says.
@@ -602,9 +608,7 @@ class InferenceClient:
                 raise TimeoutError(self._naming_the_url(not_ready)) from not_ready
             open_timeout = min(self.open_timeout, time_left(deadline))
             try:
-                return attempt(open_timeout)
-            except SessionOpeningCancelled:
-                break
+                return attempt(open_timeout), not_ready
             except wire.ConnectRefused as e:
                 refusal, not_ready = e.refusal, e
             # A status handshake the server did not finish: a backend that is not ready.
@@ -615,9 +619,12 @@ class InferenceClient:
             pause = next(pauses)
             logger.info('Server not ready (cold start?): %s; retrying in %.0fs', not_ready, pause)
             self._pause(min(pause, retries.longest_pause(), time_left(deadline)), cancelled)
-        raise SessionOpeningCancelled(
-            f'The caller cancelled the session opening: {self._naming_the_url(not_ready)}'
-        ) from not_ready
+        raise self._opening_cancelled(not_ready) from not_ready
+
+    def _opening_cancelled(self, last_refusal: Exception | None) -> SessionOpeningCancelled:
+        return SessionOpeningCancelled(
+            f'The caller cancelled the session opening: {self._naming_the_url(last_refusal)}'
+        )
 
     def _naming_the_url(self, failure: Exception | None) -> str:
         """What ``failure`` says, with the session URL where it does not name the URL itself."""
