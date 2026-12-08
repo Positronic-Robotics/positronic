@@ -61,6 +61,17 @@ class GuardReport:
     committed_target: np.ndarray | None
 
 
+@dataclass(frozen=True)
+class MotorTemperatures:
+    """The temperatures in C of the motors of an arm, in the order of its joints, then its gripper motor where the
+    gripper shares the chain of the arm."""
+
+    # Of the MOSFETs that drive each motor
+    mos: np.ndarray
+    # Of the coil of each motor
+    rotor: np.ndarray
+
+
 class State(ABC):
     """
     Abstract state of the robot. Each robot must have its own implementation of this class.
@@ -101,6 +112,13 @@ class State(ABC):
         """The report of the guard while the arm holds a workspace box; None with no box."""
         return None
 
+    # rules-allow: widened-contract — each arm whose motors report a temperature reports it here; an arm with no such
+    # report has none, as ee_wrench
+    @property
+    def motor_temperatures(self) -> MotorTemperatures | None:
+        """The temperatures of the motors of the arm; None where its motors report none."""
+        return None
+
 
 @dataclass(frozen=True)
 class Setpoint:
@@ -110,4 +128,4 @@ class Setpoint:
     grip: float
 
 
-__all__ = ['BoxSide', 'GuardReport', 'RobotStatus', 'Setpoint', 'State', 'command']
+__all__ = ['BoxSide', 'GuardReport', 'MotorTemperatures', 'RobotStatus', 'Setpoint', 'State', 'command']
