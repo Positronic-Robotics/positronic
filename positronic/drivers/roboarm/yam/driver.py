@@ -518,7 +518,7 @@ class _Arm(DriverRun[command.CommandType]):
             self.vendor.command_joint_pos(np.append(joints, open_width))
         self._setpoint = Setpoint(np.array(joints, dtype=np.float64), aperture.flip_grip(open_width))
         self._sent_at = self.clock.now()
-        # A move, a hold and a park end at rest; a streamed step sets its own speeds after this
+        # A move, a hold and a park end at rest
         self._stream_speeds = np.zeros(len(YAM_JOINT_NAMES))
 
     def command_target(
@@ -548,14 +548,14 @@ class _Arm(DriverRun[command.CommandType]):
         # The speeds of the joints that the chain took, which the guard can hold back
         self._stream_speeds = speeds if dt <= 0 else (cast(Setpoint, self._setpoint).q - sent) / dt
 
-    @staticmethod
-    def _stop_speed(distance: np.ndarray | float, accel: float, dt: float) -> np.ndarray:
+    def _stop_speed(self, distance: np.ndarray | float, dt: float) -> np.ndarray:
         """The highest speed of a step of ``dt`` s after which a joint can still stop within the rest of
-        ``distance`` at ``accel``. A step covers a distance of ``accel * dt**2`` or less whole. Zero for a distance
-        that is not positive.
+        ``distance`` at the acceleration cap ``accel``. A step covers a distance of ``accel * dt**2`` or less whole.
+        Zero for a distance that is not positive.
 
         The speed ``v`` solves ``v**2 + 2 accel dt v = 2 accel distance``: the step leaves ``v**2 / (2 accel)`` to
         stop in, and the speed of the next step is then ``accel * dt`` lower at most."""
+        accel = self._MAX_STREAMED_JOINT_ACCEL_RAD_S2
         distance = np.maximum(distance, 0.0)
         brake = accel * dt
         braking = np.sqrt(brake**2 + 2.0 * accel * distance) - brake
@@ -569,7 +569,7 @@ class _Arm(DriverRun[command.CommandType]):
         farthest = float(np.max(np.abs(step)))
         wanted = np.zeros_like(step)
         if farthest > 0:
-            top = min(self._MAX_STREAMED_JOINT_SPEED_RAD_S, float(self._stop_speed(farthest, accel, dt)))
+            top = min(self._MAX_STREAMED_JOINT_SPEED_RAD_S, float(self._stop_speed(farthest, dt)))
             wanted = step * (top / farthest)
         # One scale for the change of every joint keeps the direction of the change
         change = wanted - speeds
@@ -577,9 +577,7 @@ class _Arm(DriverRun[command.CommandType]):
         if largest > accel * dt:
             change *= accel * dt / largest
         lower, upper = self._joint_range
-        return np.clip(
-            speeds + change, -self._stop_speed(sent - lower, accel, dt), self._stop_speed(upper - sent, accel, dt)
-        )
+        return np.clip(speeds + change, -self._stop_speed(sent - lower, dt), self._stop_speed(upper - sent, dt))
 
     def hold_where_it_stopped(self) -> tuple[np.ndarray, float]:
         """Hold the measured position, publish it, and return it as the target."""
