@@ -39,29 +39,46 @@ class ArmTargets(NamedTuple):
     refusal: str | None
 
 
-class _Refused(Exception):
+class Refused(Exception):
     """A command that the env does not apply; the message is the reason."""
 
 
 def _joint_values(values: Any, joints: int) -> np.ndarray:
     q = np.asarray(values, dtype=np.float32).reshape(-1)
     if q.size != joints:
-        raise _Refused(f'width {q.size} for {joints} joints')
+        raise Refused(f'width {q.size} for {joints} joints')
     if not np.isfinite(q).all():
-        raise _Refused('a value is not finite')
+        raise Refused('a value is not finite')
     return q
 
 
 def _wire_pose(vector: Any) -> tuple[np.ndarray, np.ndarray]:
     pos, rot = unpack_wire_pose(vector)
     if not (np.isfinite(pos).all() and np.isfinite(rot).all()):
-        raise _Refused('a value is not finite')
+        raise Refused('a value is not finite')
     return pos, rot
+
+
+def pose_target(command: dict[str, Any], read_eef: Callable[[], tuple[Any, Any]]) -> tuple[np.ndarray, np.ndarray]:
+    """The absolute target pose of one arm's Cartesian or Cartesian-delta wire command, as a position and a rotation
+    matrix in the frame the env measures.
+
+    Raises ``Refused`` for a value that is not finite, and ``ValueError`` for a pose that is not 12 values. Only a
+    Cartesian delta calls ``read_eef``.
+    """
+    match command[protocol.COMMAND_TYPE]:
+        case protocol.CARTESIAN:
+            return _wire_pose(command[protocol.COMMAND_POSE])
+        case protocol.CARTESIAN_DELTA:
+            delta_pos, delta_rot = _wire_pose(command[protocol.COMMAND_DELTA])
+            return compose_reference_delta(*read_eef(), delta_pos, delta_rot)
+        case other:
+            raise ValueError(f'{other!r} is not a Cartesian command type')
 
 
 def _solved(q: Any, joints: int) -> np.ndarray:
     if q is None:
-        raise _Refused('no IK solution')
+        raise Refused('no IK solution')
     return _joint_values(q, joints)
 
 
@@ -89,16 +106,13 @@ def arm_targets(
                 q = measured + _joint_values(command[protocol.COMMAND_JOINT_DELTA], measured.size)
             case protocol.HOLD:
                 q = measured
-            case protocol.CARTESIAN:
-                q = _solved(ik(*_wire_pose(command[protocol.COMMAND_POSE])), measured.size)
-            case protocol.CARTESIAN_DELTA:
-                delta_pos, delta_rot = _wire_pose(command[protocol.COMMAND_DELTA])
-                q = _solved(ik(*compose_reference_delta(*read_eef(), delta_pos, delta_rot)), measured.size)
+            case protocol.CARTESIAN | protocol.CARTESIAN_DELTA:
+                q = _solved(ik(*pose_target(command, read_eef)), measured.size)
             case other:
                 raise ValueError(
                     f'{other!r} is not a canonical command type; the contract is '
                     f'{list(protocol.CANONICAL_COMMAND_TYPES)}'
                 )
-    except _Refused as refusal:
+    except Refused as refusal:
         return ArmTargets(measured, str(refusal))
     return ArmTargets(q, None)
