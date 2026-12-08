@@ -72,6 +72,7 @@ class Faults:
     stop_at_s: float | None = None  # the control loop stops this long after the start move, as after an e-stop press
     late_tick_rate: float = 0.0  # the part of the ticks of the driver that come late
     late_tick_s: float = 0.05  # how late a late tick comes
+    late_tick_max_s: float | None = None  # a late tick comes ``late_tick_s`` to this late; None: ``late_tick_s``
 
 
 class _ControlLoop:
@@ -314,8 +315,11 @@ class _Run:
             return 0.0
         if not isinstance(wait, pimm.Sleep):
             return 0.0
-        late = self.rng.random() < self.faults.late_tick_rate
-        return wait.seconds + (self.faults.late_tick_s if late else 0.0)
+        if self.rng.random() >= self.faults.late_tick_rate:
+            return wait.seconds
+        if self.faults.late_tick_max_s is None:
+            return wait.seconds + self.faults.late_tick_s
+        return wait.seconds + float(self.rng.uniform(self.faults.late_tick_s, self.faults.late_tick_max_s))
 
     def tick(self) -> None:
         """Run the driver to its next sleep, and advance the clock past it."""

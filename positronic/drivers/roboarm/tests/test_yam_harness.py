@@ -3,6 +3,7 @@
 ``YAM_HARNESS_CASES`` sets the count of random cases (default 8); the CI job of the YAM driver runs more.
 """
 
+import dataclasses
 import os
 
 import mujoco
@@ -14,6 +15,7 @@ from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Source
 from positronic.drivers.roboarm.yam import driver as yam
+from positronic.drivers.roboarm.yam.guard import YamGuard
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 
@@ -119,3 +121,90 @@ def test_the_return_into_reach_after_refused_targets_keeps_the_joint_speed_cap(r
 
 def test_the_return_into_reach_after_refused_targets_ramps_the_joint_speed(reach_return_motion):
     assert np.max(reach_return_motion.accel_rad_s2) <= JOINT_ACCEL_CAP_RAD_S2 * (1 + 1e-6)
+
+
+# A tick later than this counts as a hold: the chain kept the joints, so a ramp starts again from rest
+CATCH_UP_S = yam._Arm._RAMP_CATCH_UP_TICKS / yam._CONTROL_HZ
+# Ticks of every length: a tick in three comes up to 0.25 s late, and the one after it comes early
+RANDOM_TICKS = {'late_tick_rate': 0.3, 'late_tick_s': 0.0, 'late_tick_max_s': 0.25}
+# Joint targets, past the joint ranges at times, and blocking moves: no target that the driver refuses or cuts
+CLEAN_WEIGHTS = (3, 2, 0, 0, 0, 0, 0, 1)
+
+
+@dataclasses.dataclass(frozen=True)
+class _StreamStep:
+    """A streamed step: when the joints before it went out, when it went out, both joints, whether the stream ramped,
+    and whether the guard changed the step."""
+
+    from_s: float
+    at_s: float
+    sent: np.ndarray
+    taken: np.ndarray
+    ramped: bool
+    guard_changed: bool
+
+
+def _record_stream_steps(monkeypatch) -> list[_StreamStep]:
+    steps, changed = [], []
+    step_toward, guard_step = yam._Arm.command_step_toward, YamGuard.step
+
+    def recorded(arm, target, grip, receipt=None):
+        sent, from_s, ramped = arm._setpoint.q.copy(), arm._sent_at, arm._ramping
+        changed.clear()
+        step_toward(arm, target, grip, receipt)
+        steps.append(_StreamStep(from_s, arm._sent_at, sent, arm._setpoint.q.copy(), ramped, any(changed)))
+
+    def watched(guard, sent, read, target, dt):
+        out = guard_step(guard, sent, read, target, dt)
+        changed.append(not np.allclose(out, target, rtol=0.0, atol=1e-9))
+        return out
+
+    monkeypatch.setattr(yam._Arm, 'command_step_toward', recorded)
+    monkeypatch.setattr(YamGuard, 'step', watched)
+    return steps
+
+
+def _ramp_speed_changes(steps: list[_StreamStep]) -> list[float]:
+    """For each ramped step that the guard left whole, how far its speed change goes past the acceleration cap. The
+    speed of a step is its travel over its tick, counted up to ``CATCH_UP_S``; a longer tick holds the joints. The
+    first step of a ramp may brake harder, down to the speed that stops on its target."""
+    excess, before, before_at, before_ramped = [], np.zeros(6), None, False
+    for step in steps:
+        tick = step.at_s - step.from_s
+        if tick <= 0:
+            if before_at != step.from_s:
+                before, before_ramped = np.zeros(6), False
+            before_at = step.at_s
+            continue
+        counted = min(tick, CATCH_UP_S)
+        speed = (step.taken - step.sent) / counted
+        rest = tick > CATCH_UP_S or before_at != step.from_s
+        start = np.zeros(6) if rest else before
+        if step.ramped and not step.guard_changed:
+            limit = JOINT_ACCEL_CAP_RAD_S2 * counted
+            if before_ramped and not rest:
+                excess.append(float(np.max(np.abs(speed - start))) - limit)
+            else:
+                excess.append(float(np.max(np.abs(speed)) - np.max(np.abs(start))) - limit)
+        before, before_at, before_ramped = speed, step.at_s, step.ramped
+    return excess
+
+
+def _random_ticks(case: harness.Case) -> harness.Case:
+    return dataclasses.replace(case, faults=dataclasses.replace(case.faults, **RANDOM_TICKS))
+
+
+@pytest.mark.parametrize('seed', range(CASES))
+def test_a_ramp_keeps_the_acceleration_cap_on_every_tick_of_a_random_case(seed, monkeypatch):
+    """Random targets, refusals, guard cuts and joint limits, at ticks of every length, with the box of the guard."""
+    pytest.importorskip('shared_kinematics')
+    steps = _record_stream_steps(monkeypatch)
+    harness.run_case(_random_ticks(harness.random_case(seed)), base_pose=harness.RIGHT_MOUNT, box=harness.guard_box())
+    assert max(_ramp_speed_changes(steps), default=0.0) <= 1e-6
+
+
+@pytest.mark.parametrize('seed', range(CASES))
+def test_a_random_stream_with_no_refused_or_cut_target_never_ramps(seed, monkeypatch):
+    steps = _record_stream_steps(monkeypatch)
+    harness.run_case(_random_ticks(harness.random_case(seed, weights=CLEAN_WEIGHTS)), base_pose=harness.RIGHT_MOUNT)
+    assert steps and not any(step.ramped for step in steps)

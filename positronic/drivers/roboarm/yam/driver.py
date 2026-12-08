@@ -345,7 +345,7 @@ class _Arm(DriverRun[command.CommandType]):
     _CHAIN_LIMIT_MARGIN_RAD = 0.15
     # The float error of a joint step that the guard passes whole
     _GUARD_ROUNDING_RAD = 1e-9
-    # A late tick of a ramped stream catches up this many ticks of travel at most, so the joint speed stays continuous
+    # A late tick of a ramped stream catches up this many ticks of travel at most; a later one counts as a hold
     _RAMP_CATCH_UP_TICKS = 2
     # The float error of a streamed step that lands on its target
     _LANDING_ROUNDING_RAD = 1e-9
@@ -544,13 +544,17 @@ class _Arm(DriverRun[command.CommandType]):
         sent, counting at most one tick: a late tick does not catch up. After a refused or cut target or a held step,
         the acceleration cap holds as well until a step lands on its target at a speed that can stop in the next tick,
         and a late tick catches up ``_RAMP_CATCH_UP_TICKS`` at most. A ramp starts at the speed of the last step, as
-        low as it must be to stop on ``target``. ``receipt`` is of the command that asked for ``target``."""
+        low as it must be to stop on ``target``. A tick later than the catch-up counts as a hold: the chain kept the
+        joints, so the ramp starts again from rest. ``receipt`` is of the command that asked for ``target``."""
         if self._setpoint is None:
             raise RuntimeError('the chain has received no joints to step from')
         sent, ramping, speeds = self._setpoint.q, self._ramping, self._stream_speeds
         elapsed = self.clock.now() - self._sent_at
+        # The time that the step counts, which a stall makes shorter than the time it took
+        dt = min(elapsed, self._RAMP_CATCH_UP_TICKS / _CONTROL_HZ)
         if ramping:
-            dt = min(elapsed, self._RAMP_CATCH_UP_TICKS / _CONTROL_HZ)
+            if elapsed > dt:
+                speeds = np.zeros_like(speeds)
             fastest = float(np.max(np.abs(speeds)))
             if not self._ramped and dt > 0 and fastest > 0:
                 stop = float(self._stop_speed(np.max(np.abs(target - sent)), dt))
@@ -565,12 +569,11 @@ class _Arm(DriverRun[command.CommandType]):
             joints = target if farthest <= max_step else sent + step * (max_step / farthest)
         self.command_target(joints, grip, receipt, goal=target)
         taken = cast(Setpoint, self._setpoint).q
-        # The speeds over the time that the step took, which a stall makes longer than the travel it counts
-        self._stream_speeds = speeds if elapsed <= 0 else (taken - sent) / elapsed
+        self._stream_speeds = speeds if dt <= 0 else (taken - sent) / dt
         settled = (
             np.array_equal(taken, target)
             and not np.array_equal(sent, target)
-            and np.max(np.abs(self._stream_speeds)) <= self._MAX_STREAMED_JOINT_ACCEL_RAD_S2 * elapsed
+            and np.max(np.abs(self._stream_speeds)) <= self._MAX_STREAMED_JOINT_ACCEL_RAD_S2 * dt
         )
         held = np.array_equal(taken, sent) and not np.array_equal(joints, sent)
         self._ramping, self._ramped = held or (ramping and not settled), ramping
