@@ -439,7 +439,9 @@ jobs:
       - name: Run YAM driver tests against i2rt
         env:
           PYTHONPATH: ${{ env.PYTHONPATH }}:$PWD
-        run: uv run pytest -m '' positronic/drivers/roboarm/tests/test_yam.py
+        run: >-
+          uv run pytest -m '' positronic/drivers/roboarm/tests/test_yam.py
+          positronic/drivers/roboarm/tests/test_yam_motor_registers.py
 
   scenes:
     # The MuJoCo scene builder imports robosuite, which only the `scenes` extra installs
