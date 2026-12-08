@@ -155,6 +155,7 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
         """
         deadline = time.monotonic() + open_timeout
         endpoint = self._endpoint(address, headers)
+        session_headers = {k: v for k, v in (headers or {}).items() if k.lower() == wire.SESSION_ARGUMENTS_HEADER}
         with self._changed:
             token = next((t for t, parked in reversed(endpoint.parked.items()) if parked.address == address), None)
             if token is not None:
@@ -165,13 +166,15 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
                 keep = partial(self._keep_as_spare, endpoint)
         if token is not None:
             try:
-                return self._dial_on(endpoint, address, token, deadline, keep)
+                return self._dial_on(endpoint, address, token, deadline, keep, session_headers)
             except wire.ConnectRefused as refused:
                 if refused.refusal is not wire.Refusal.FINAL:
                     raise
                 _logger.info('The Modal session this dial took has ended (%s); waiting for a new one', refused)
         token = self._wait_for_spare(endpoint, deadline, take=True)
-        return self._dial_on(endpoint, address, token, deadline, partial(self._keep_as_spare, endpoint))
+        return self._dial_on(
+            endpoint, address, token, deadline, partial(self._keep_as_spare, endpoint), session_headers
+        )
 
     def keepalive(self, address: wire.HostPortAddress, headers: Mapping[str, str] | None, timeout: float) -> int | None:
         """The keepalive of ``inner`` on a Modal session's container.
@@ -237,7 +240,9 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
         root = address.at_root()
         # A warm-up takes the session that the episodes after it take.
         credentials = {
-            name: value for name, value in (headers or {}).items() if name.lower() != wire.SESSION_PURPOSE_HEADER
+            name: value
+            for name, value in (headers or {}).items()
+            if name.lower() not in (wire.SESSION_PURPOSE_HEADER, wire.SESSION_ARGUMENTS_HEADER)
         }
         key = (root, frozenset(credentials.items()))
         with self._changed:
@@ -254,11 +259,14 @@ class ModalClientWire(wire.ClientWire[wire.HostPortAddress]):
         token: str,
         deadline: float,
         keep: Callable[[str], None],
+        session_headers: Mapping[str, str],
     ) -> ModalClientConnection:
         """``inner``'s dial with ``token``. A ``FINAL`` refusal ends the session; ``keep`` takes it back after any
         other failure."""
         try:
-            conn = self._inner.dial(address, {SESSION_HEADER: f'Bearer {token}'}, max(0.0, deadline - time.monotonic()))
+            conn = self._inner.dial(
+                address, {**session_headers, SESSION_HEADER: f'Bearer {token}'}, max(0.0, deadline - time.monotonic())
+            )
         except BaseException as failed:
             if isinstance(failed, wire.ConnectRefused) and failed.refusal is wire.Refusal.FINAL:
                 self._end_later(endpoint, token)

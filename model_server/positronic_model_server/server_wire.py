@@ -8,6 +8,8 @@ import dataclasses
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
+from positronic_wire import wire
+
 from . import keys
 
 
@@ -54,10 +56,12 @@ class ServerConnection(abc.ABC):
     def query_params(self) -> list[tuple[str, str]]:
         """The session params the client asked for."""
 
+    headers: Mapping[str, str]  # Session headers with lowercase names.
+
     @property
-    @abc.abstractmethod
     def session_purpose(self) -> str | None:
         """The ``positronic_wire.wire.SESSION_PURPOSE_HEADER`` value of this session, or ``None`` when it has none."""
+        return self.headers.get(wire.SESSION_PURPOSE_HEADER)
 
     @abc.abstractmethod
     async def send(self, message: bytes) -> None:

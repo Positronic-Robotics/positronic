@@ -98,6 +98,7 @@ class InferenceSession:
         infer_timeout: float = DEFAULT_INFER_TIMEOUT,
         *,
         ready_by: float = math.inf,
+        opening_arguments: bytes | None = None,
         reopen: Callable[[], 'InferenceSession'] | None = None,
         dial: Dial | None = None,
     ):
@@ -106,7 +107,7 @@ class InferenceSession:
         self._sent_on_conn = False
         self._infer_timeout = infer_timeout
         self._reopen = reopen
-        ready = self._handshake(ready_by)
+        ready = self._handshake(ready_by, opening_arguments)
         self._protocol = resolve_version(
             {**legacy_protocol.VERSIONS, protocol.ProtocolVersion.V3.value: Version(protocol.ProtocolVersion.V3)},
             ready.get(protocol.PROTOCOL_VERSION, 1),
@@ -154,7 +155,9 @@ class InferenceSession:
     def wire_timing(self, value: Mapping[str, float]) -> None:
         self._timings.wire = value
 
-    def _handshake(self, ready_by: float, timeout_per_message: float = STATUS_UPDATE_TIMEOUT_S) -> dict[str, Any]:
+    def _handshake(
+        self, ready_by: float, opening_arguments: bytes | None, timeout_per_message: float = STATUS_UPDATE_TIMEOUT_S
+    ) -> dict[str, Any]:
         """Receive status updates until server is ready.
 
         The server must send an update at least every ``timeout_per_message`` seconds. No wait for an update
@@ -179,7 +182,15 @@ class InferenceSession:
             except ValueError:
                 raise RuntimeError(f'Unexpected server response: {response}') from None
 
+            if status is protocol.ServerStatus.SEND_ARGUMENTS:
+                if opening_arguments is None:
+                    raise RuntimeError('Unexpected request for session arguments')
+                self._conn.send(opening_arguments, timeout=time_left(ready_by))
+                opening_arguments = None
+                continue
             if status is protocol.ServerStatus.READY:
+                if opening_arguments is not None:
+                    raise RuntimeError('This server does not support session arguments')
                 return deserialise(raw) if response.get(protocol.PROTOCOL_VERSION, 1) in (1, 2) else response
             if status is protocol.ServerStatus.ERROR:
                 raise RuntimeError('Server error: Unknown error')
@@ -507,7 +518,11 @@ class InferenceClient:
         self.reconnect_deadline = reconnect_deadline
 
     def _open_session(
-        self, ready_by: float, reopen: Callable[[], InferenceSession] | None, open_timeout: float
+        self,
+        ready_by: float,
+        reopen: Callable[[], InferenceSession] | None,
+        open_timeout: float,
+        opening_arguments: bytes | None,
     ) -> InferenceSession:
         """One attempt at a session, whose dial waits ``open_timeout`` at most and whose handshake waits for no
         status update past the ``time.monotonic()`` instant ``ready_by``. The connection closes when the handshake
@@ -517,10 +532,20 @@ class InferenceClient:
         transport handler, and a connection may hold a reader thread until it is closed.
         """
         dial_started = time.monotonic()
-        conn = self._wire.dial(self._address, self.headers, open_timeout)
+        headers = self.headers
+        if opening_arguments is not None:
+            headers = {**(headers or {}), wire.SESSION_ARGUMENTS_HEADER: '1'}
+        conn = self._wire.dial(self._address, headers, open_timeout)
         dial = Dial(self.session_url, (time.monotonic() - dial_started) * 1000.0)
         try:
-            return InferenceSession(conn, infer_timeout=self.infer_timeout, ready_by=ready_by, reopen=reopen, dial=dial)
+            return InferenceSession(
+                conn,
+                infer_timeout=self.infer_timeout,
+                ready_by=ready_by,
+                opening_arguments=opening_arguments,
+                reopen=reopen,
+                dial=dial,
+            )
         except BaseException:
             try:
                 conn.close(timeout=time_left(ready_by))
@@ -528,7 +553,13 @@ class InferenceClient:
                 raise RuntimeError(f'Could not close the failed connection to {self.session_url}') from error
             raise
 
-    def new_session(self, cancelled: Callable[[], bool] | None = None) -> InferenceSession:
+    def new_session(
+        self,
+        cancelled: Callable[[], bool] | None = None,
+        *,
+        args: tuple[Any, ...] = (),
+        kwargs: Mapping[str, Any] | None = None,
+    ) -> InferenceSession:
         """Creates a new inference session on the server's model.
 
         Raises ``wire.ConnectRefused`` when the wire refuses the session and no retry clears it. A rollout supplies
@@ -537,9 +568,15 @@ class InferenceClient:
         ``SessionOpeningCancelled``. An attempt in flight finishes first, and its dial waits ``open_timeout`` at most.
         A ready session gets at most one cancellation poll interval, within the opening deadline, to acknowledge close.
         """
+        opening_arguments = (
+            serialization.serialise({protocol.ARGS: args, protocol.KWARGS: dict(kwargs or {})})
+            if args or kwargs
+            else None
+        )
         return self._connect(
             self.connect_deadline,
-            reopen=lambda: self._connect(self.reconnect_deadline, reopen=None),
+            opening_arguments,
+            reopen=lambda: self._connect(self.reconnect_deadline, opening_arguments, reopen=None),
             cancelled=opening_cancellation(cancelled),
         )
 
@@ -565,13 +602,14 @@ class InferenceClient:
     def _connect(
         self,
         deadline_sec: float,
+        opening_arguments: bytes | None,
         reopen: Callable[[], InferenceSession] | None,
         cancelled: Callable[[], bool] | None = None,
     ) -> InferenceSession:
         """A session on the server, retrying a cold backend, by ``deadline_sec`` of wall clock from now."""
         deadline = time.monotonic() + deadline_sec
         session, last_refusal = self._retry(
-            deadline, lambda timeout: self._open_session(deadline, reopen, timeout), cancelled
+            deadline, lambda timeout: self._open_session(deadline, reopen, timeout, opening_arguments), cancelled
         )
         try:
             if cancelled is not None and cancelled():

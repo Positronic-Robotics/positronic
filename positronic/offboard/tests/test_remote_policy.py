@@ -611,6 +611,29 @@ def test_session_reads_capacity_separately_from_metadata(version, limit):
     assert protocol.MAX_IN_FLIGHT not in session.metadata
 
 
+def test_an_older_server_receives_no_arguments_as_an_observation():
+    conn = _connection(_ready('older'))
+    with pytest.raises(RuntimeError, match='does not support session arguments'):
+        InferenceClient(_FakeWire(conn), _ADDRESS).new_session(args=('pick',))
+    conn.send.assert_not_called()
+    conn.close.assert_called_once()
+
+
+def test_replacement_session_receives_the_original_arguments():
+    prompt = legacy_protocol.serialise({protocol.STATUS: protocol.ServerStatus.SEND_ARGUMENTS})
+    dropped = _connection(prompt, _ready('first', version=protocol.ProtocolVersion.V3), wire.PeerDisconnected('gone'))
+    reopened = _connection(prompt, _ready('second', version=protocol.ProtocolVersion.V3), _answer('ok'))
+    target = [1]
+    session = InferenceClient(_FakeWire(dropped, reopened), _ADDRESS).new_session(args=(target,))
+    target.append(2)
+    assert session.infer({}) == 'ok'
+    for conn in (dropped, reopened):
+        assert legacy_protocol.deserialise(conn.send.call_args_list[0].args[0]) == {
+            protocol.ARGS: [[1]],
+            protocol.KWARGS: {},
+        }
+
+
 class TestTheInferTimeoutCoversTheSend:
     """A peer that stops reading stalls a write. The infer timeout counts from before the write."""
 

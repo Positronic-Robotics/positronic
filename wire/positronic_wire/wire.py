@@ -21,6 +21,7 @@ KEEPALIVE_PATH = f'{API_PATH}/keepalive'
 ALIVE_SECONDS = 'alive_seconds'
 # The session header that names why a client opens a session.
 SESSION_PURPOSE_HEADER = 'positronic-session-purpose'
+SESSION_ARGUMENTS_HEADER = 'positronic-session-arguments'
 # The session purpose of a warm-up session.
 WARM_UP_PURPOSE = 'warm-up'
 

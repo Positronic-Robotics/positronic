@@ -23,6 +23,8 @@ OBSERVATION = 'observation'
 END_SESSION = 'end_session'
 PROTOCOL_VERSION = 'protocol_version'
 MAX_IN_FLIGHT = 'max_in_flight'
+ARGS = 'args'
+KWARGS = 'kwargs'
 
 
 class ProtocolVersion(IntEnum):
@@ -63,6 +65,7 @@ TIMING_MODEL = timing_key(MODEL_CALL)
 
 
 class ServerStatus(StrEnum):
+    SEND_ARGUMENTS = 'send_arguments'
     READY = 'ready'
     WAITING = 'waiting'
     LOADING = 'loading'

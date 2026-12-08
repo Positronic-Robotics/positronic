@@ -87,7 +87,8 @@ class Model(ABC):
         return self._session_purpose
 
     @abstractmethod
-    def prepare_session(self, params: dict[str, Any]) -> Session: ...
+    def prepare_session(self, params: dict[str, Any], /, *args: Any, **kwargs: Any) -> Session:
+        """Prepare this run with its resolved URL parameters and the arguments supplied by its caller."""
 
     def close(self) -> None:
         """Release the model's resources after its sessions finish."""
@@ -203,8 +204,7 @@ class ModelServer:
     ) -> None:
         """Run ``prepare`` and send a waiting status each interval, until it ends or ``received`` finds the opener gone.
 
-        The client sends nothing before ready, so ``received`` ends early only when the opener leaves. A message
-        that a client sends early stays in ``received`` as the first request.
+        A disconnect during preparation wakes ``received``. An early observation stays in it as the first request.
         """
         pending = asyncio.create_task(self._call(prepare))
         watched: set[asyncio.Future] = {pending, received}
@@ -230,7 +230,7 @@ class ModelServer:
 
     @asynccontextmanager
     async def _prepared_session(
-        self, conn: server_wire.ServerConnection, params: dict[str, Any]
+        self, conn: server_wire.ServerConnection, params: dict[str, Any], args: list[Any], kwargs: dict[str, Any]
     ) -> AsyncIterator[tuple[Session, asyncio.Task[bytes]]]:
         """The prepared session, and the receive of its first request."""
         model = self._model
@@ -247,7 +247,7 @@ class ModelServer:
             # whole call.
             model._preparation_cancelled, model._session_purpose = cancelled, conn.session_purpose
             try:
-                session = model.prepare_session(json.loads(json.dumps(params, allow_nan=False)))
+                session = model.prepare_session(json.loads(json.dumps(params, allow_nan=False)), *args, **kwargs)
             finally:
                 model._session_purpose = None
             spec.validate(session.client_stack)
@@ -270,7 +270,20 @@ class ModelServer:
         requested = spec.parse_params(conn.query_params)
         params = spec.resolve_params(model.parameters, requested)
         session_id = uuid4().hex
-        async with self._prepared_session(conn, params) as (session, received):
+        args, kwargs = [], {}
+        if wire.SESSION_ARGUMENTS_HEADER in conn.headers:
+            await conn.send(serialization.serialise({protocol.STATUS: protocol.ServerStatus.SEND_ARGUMENTS}))
+            try:
+                async with asyncio.timeout(30):
+                    opening = await conn.receive()
+            except TimeoutError as error:
+                raise TimeoutError('Timed out waiting for session arguments') from error
+            match serialization.deserialise(opening):
+                case {protocol.ARGS: list() as args, protocol.KWARGS: dict() as kwargs}:
+                    pass
+                case _:
+                    raise ValueError('Expected session arguments as an args array and a kwargs map')
+        async with self._prepared_session(conn, params, args, kwargs) as (session, received):
             metadata = {
                 **conn.served_address.meta,
                 **model.metadata,

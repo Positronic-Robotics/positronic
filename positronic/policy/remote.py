@@ -224,8 +224,8 @@ class RemotePolicy(Policy):
         if run is not None:
             run.close()
 
-    def run(self, runtime: Runtime) -> PolicyRun:
-        session = self._client.new_session()
+    def run(self, runtime: Runtime, /, *args: Any, **kwargs: Any) -> PolicyRun:
+        session = self._client.new_session(args=args, kwargs=kwargs)
         execution = None
         run = None
         try:

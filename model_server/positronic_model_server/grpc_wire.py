@@ -37,7 +37,7 @@ class GrpcServerConnection(server_wire.ServerConnection):
     ):
         self._requests = requests
         self._context = context
-        self._headers = headers
+        self.headers = headers
         self._served_address = served_address
 
     @property
@@ -50,15 +50,11 @@ class GrpcServerConnection(server_wire.ServerConnection):
 
     @property
     def session_path(self) -> str:
-        return self._headers.get(SESSION_PATH_HEADER, wire.SESSION_PATH)
+        return self.headers.get(SESSION_PATH_HEADER, wire.SESSION_PATH)
 
     @property
     def query_params(self) -> list[tuple[str, str]]:
-        return parse_qsl(self._headers.get(SESSION_QUERY_HEADER, ''), keep_blank_values=True)
-
-    @property
-    def session_purpose(self) -> str | None:
-        return self._headers.get(wire.SESSION_PURPOSE_HEADER)
+        return parse_qsl(self.headers.get(SESSION_QUERY_HEADER, ''), keep_blank_values=True)
 
     async def send(self, message: bytes) -> None:
         try:
