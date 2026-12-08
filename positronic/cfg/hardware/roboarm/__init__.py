@@ -5,11 +5,13 @@ import configuronic as cfn
 
 import positronic.cfg.hardware.motors
 from positronic.drivers.fakes.franka import FakeFranka
-from positronic.drivers.roboarm import command
-from positronic.drivers.roboarm.guard import Guard
+from positronic.drivers.roboarm import BoxSide, command
+from positronic.drivers.roboarm.guard import Attachment, Guard, Side, shared_sides
 from positronic.drivers.roboarm.models import DROID_EE_FRAME
 
 if TYPE_CHECKING:
+    import shared_kinematics as sk
+
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.settle import SettleTuning
@@ -18,6 +20,9 @@ if TYPE_CHECKING:
 FRANKA_NOMINAL_JOINTS = [0.0, -0.31, 0.0, -1.65, 0.0, 1.522, 0.0]
 YAM_NOMINAL_JOINTS = [0.0, 1.047, 1.047, 0.0, 0.0, 0.0]
 SO101_NOMINAL_JOINTS = [0.0, 0.0, 0.0, 0.0, 0.0]
+# Mid-range on every joint, with the gripper at [0.50, 0, 0.23] in the arm base frame. The Trossen rests on the lower
+# limit of joints 1 and 2, where half the directions have no IK solution.
+TROSSEN_NOMINAL_JOINTS = [0.0, 1.571, 1.178, 0.0, 0.0, 0.0]
 # How far, per joint, a start pose drawn around the Franka's nominal may sit from it.
 FRANKA_JOINTS_SPREAD = [0.03, 0.05, 0.08, 0.08, 0.10, 0.10, 0.10]
 # The law that DROID-pretrained checkpoints run under: the joint gains and the Cartesian damping of DROID's Franka,
@@ -28,6 +33,17 @@ DROID_IMPEDANCE = command.Impedance(
     kx=(400.0, 400.0, 400.0, 15.0, 15.0, 15.0),
     kxd=(37.0, 37.0, 37.0, 2.0, 2.0, 2.0),
     frame=DROID_EE_FRAME,
+)
+# The ZED Mini of the DROID wrist mount, as a capsule on the FR3 link7 over a 0.035 x 0.130 x 0.030 m box. The pose is
+# the wrist camera of the MolmoSpaces DROID robot model. The box size is an estimate.
+DROID_WRIST_CAMERA = Attachment(
+    name='wrist_camera',
+    mount_type='zed_mini',
+    link='link7',
+    a=(0.05, -0.065, 0.107),
+    b=(0.05, 0.065, 0.107),
+    radius=0.023,
+    self_clearance=0.005,
 )
 
 
@@ -68,6 +84,8 @@ def franka(
     )
 
 
+# The guard of a DROID Franka: no box at the start, the self-collision clip, and the wrist camera
+droid_guard = cfn.Config(Guard, attachments=(DROID_WRIST_CAMERA,))
 franka_droid = franka.override(load=(0.9, [0.0, 0.0, 0.057], [0.002768, 0, 0, 0, 0.003149, 0, 0, 0, 0.000564]))
 franka_fake = cfn.Config(FakeFranka)
 
@@ -123,6 +141,13 @@ def so101(motor_bus):
     return Robot(motor_bus=motor_bus)
 
 
+@cfn.config(ip='192.168.1.4', home_joints=TROSSEN_NOMINAL_JOINTS, guard=None)
+def trossen(ip: str, home_joints: list[float], guard: Guard | None = None):
+    from positronic.drivers.roboarm.trossen.driver import Robot
+
+    return Robot(ip, home_joints, guard=guard)
+
+
 @cfn.config()
 def yam_park_tuning(**fields: float) -> 'SettleTuning':
     from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
@@ -158,6 +183,15 @@ def yam_friction_fade(zero_below_rad_s: float, full_from_rad_s: float) -> 'Frict
     return FrictionFade(zero_below_rad_s=zero_below_rad_s, full_from_rad_s=full_from_rad_s)
 
 
+@cfn.config()
+def yam_box(sides: dict[str, Side], **margins: float) -> 'sk.Box':
+    """The workspace box of a YAM arm: ``sides`` by ``BoxSide`` name, in the world frame of the arm. ``margins`` sets
+    the clearances of ``yam.guard.yam_box``."""
+    from positronic.drivers.roboarm.yam import guard  # noqa: PLC0415
+
+    return guard.yam_box(shared_sides({BoxSide(name): side for name, side in sides.items()}), **margins)
+
+
 @cfn.config(
     channel='can0',
     sim=False,
@@ -168,6 +202,7 @@ def yam_friction_fade(zero_below_rad_s: float, full_from_rad_s: float) -> 'Frict
     move_tuning=yam_move_tuning,
     grasp_tuning=None,
     gripper_force_cap_n=None,
+    box=None,
 )
 def yam(
     channel: str,
@@ -179,6 +214,7 @@ def yam(
     move_tuning: 'SettleTuning',
     grasp_tuning: 'GraspTuning | None',
     gripper_force_cap_n: float | None,
+    box: 'sk.Box | None',
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
 
@@ -192,4 +228,5 @@ def yam(
         move_tuning=move_tuning,
         grasp_tuning=grasp_tuning,
         gripper_force_cap_n=gripper_force_cap_n,
+        box=box,
     )

@@ -10,6 +10,9 @@ on:
       cases:
         description: The count of random cases
         default: '2000'
+      pair_cases:
+        description: The count of random cases of two arms
+        default: '200'
 
 permissions:
   contents: read
@@ -17,7 +20,7 @@ permissions:
 jobs:
   yam-harness:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - name: Enable caching
@@ -34,14 +37,25 @@ jobs:
       - name: Run the YAM harness
         env:
           YAM_HARNESS_CASES: ${{ inputs.cases || '2000' }}
-        run: uv run pytest -n 4 --timeout=600 positronic/drivers/roboarm/tests/test_yam_harness.py
+          YAM_PAIR_CASES: ${{ inputs.pair_cases || '200' }}
+        run: >-
+          uv run pytest -n 4 --timeout=600 positronic/drivers/roboarm/tests/test_yam_harness.py
+          positronic/drivers/roboarm/tests/test_yam_guard.py
+          positronic/drivers/roboarm/tests/test_yam_clearance.py
+          positronic/drivers/roboarm/tests/test_yam_arm_to_arm.py
 
-      - name: Write what the judge found in 500 cases
+      - name: Write what the judge found in 500 cases of one arm and 200 of two, with no guard and with the guard
         if: always()
-        run: uv run python -m positronic.drivers.roboarm.tests.yam_harness --cases 500 --workers 4 --out yam-harness.jsonl
+        run: |
+          uv run python -m positronic.drivers.roboarm.tests.yam_harness --cases 500 --workers 4 --out yam-harness.jsonl
+          uv run python -m positronic.drivers.roboarm.tests.yam_harness --cases 500 --workers 4 --guard --out yam-harness-guard.jsonl
+          uv run python -m positronic.drivers.roboarm.tests.yam_pair_harness --cases 200 --workers 4 --out yam-pair.jsonl
+          uv run python -m positronic.drivers.roboarm.tests.yam_pair_harness --cases 200 --workers 4 --guard --out yam-pair-guard.jsonl
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: yam-harness
-          path: yam-harness.jsonl
+          path: |
+            yam-harness*.jsonl
+            yam-pair*.jsonl

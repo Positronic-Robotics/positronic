@@ -26,8 +26,6 @@ CAMERAS = 'robolab.cameras'
 
 # A step frame's field when the env ended a clone's episode because the clone cannot go on. Its value is the fault.
 FRAME_FAULT = 'fault'
-# The fault of an episode that the env ended because the clone could not go on. Absent for any other episode.
-FAULT = 'robolab.fault'
 # The fault of a clone whose arm joints or joint velocities hold a value that is not finite.
 FAULT_NONFINITE_ARM = 'nonfinite_arm_state'
 # The fault of a clone whose finite arm state is far outside what the arm can have (``arm_fault.arm_faults``).

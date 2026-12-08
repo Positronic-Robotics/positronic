@@ -112,7 +112,12 @@ def sampled_joints(
 
 @dataclass
 class JointDelta:
-    """Move the robot joints with the given velocities."""
+    """Move the robot joints with the given velocities.
+
+    The driver adds ``velocities`` to the joints it measures. An arm that settles below its command under
+    gravity adds a streamed delta to its last command instead: added to the measured joints, the sag adds up
+    each tick and walks the arm down while the deltas are zero.
+    """
 
     TYPE = 'joint_delta'
     velocities: np.ndarray
@@ -136,6 +141,9 @@ class CartesianDelta:
     A one-shot relative motion: the driver composes ``delta`` onto the pose it measures the moment the
     command is consumed, never re-applying it. Unlike ``JointDelta`` this is end-effector space, not joint
     space.
+
+    An arm that settles below its command under gravity composes a streamed delta onto the pose of its last
+    command instead, for the reason ``JointDelta`` gives.
 
     A delta has no anchor pose of its own, so it carries the frame it is expressed in instead: ``frame``
     places that frame relative to the receiver's control frame, and ``apply`` measures there before composing.

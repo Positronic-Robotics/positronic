@@ -54,6 +54,7 @@ from positronic import geom, keys, telemetry, telemetry_keys
 from positronic.cfg.eval.sim.positronic import stack_cubes
 from positronic.cli.eval.run import main
 from positronic.dataset.local_dataset import LocalDataset
+from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers import webxr
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
@@ -372,6 +373,13 @@ class _Headset:
         self.buttons = _buttons()
         self._samples(3)
 
+    def press_a_twice_in_one_sample(self) -> None:
+        """Count two more presses of A on the right controller in one sample, as a quick double press does."""
+        counts = list(self._buttons.presses)
+        counts[Button.A] += 2
+        self._buttons = ControllerButtons(self._buttons.values, tuple(counts))
+        self._samples(3)
+
     def press_left(self, trigger=0.0, stick=0.0, a=0.0, b=0.0) -> None:
         """Press the buttons of the left controller for a few samples, and release them. X is at the index of A."""
         self.left_buttons = _buttons(trigger, stick, a, b)
@@ -524,34 +532,41 @@ def test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide(soc
         run.close()
 
 
+def _go_silent(service: TeleopService) -> None:
+    """Make the silence limit of ``service`` short, and send no sample for longer than it."""
+    service.silence_limit = 0.1
+    time.sleep(service.silence_limit + 0.05)
+    assert not service.state().tracked, 'the service sees the silence'
+
+
 def test_control_that_went_off_in_a_silence_stays_off_until_a_and_the_view_and_the_log_name_the_cause(
-    socket_path, connect, caplog
+    service, socket_path, connect, caplog
 ):
     caplog.set_level(logging.INFO, logger=service_module.__name__)
-    with TeleopService(ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=0.3, hold_sec=HOLD_SEC) as served:
-        connection = _readied_connection(served, socket_path, connect)
-        _take(served, _buttons(a=1.0))
-        _take(served, _buttons())
-        connection.frame(FRAME_REQUEST)
-        assert served.state().control
-        time.sleep(served.silence_limit + 0.05)
-        connection.frame(FRAME_REQUEST)
-        _take(served, _buttons())
-        connection.frame(FRAME_REQUEST)
-        assert not served.state().control, 'samples that come again do not turn control on'
-        assert (
-            Badge('Control off: connection lost (A: on)', TeleopService.CONTROL_OFF_COLOUR) in served.view_text().lines
-        )
-        silences = [record for record in caplog.records if 'silence limit' in record.getMessage()]
-        assert len(silences) == 1
-        assert silences[0].levelno == logging.INFO
-        assert 'Control off' in silences[0].getMessage()
-        _take(served, _buttons(a=1.0))
-        _take(served, _buttons())
-        connection.frame(FRAME_REQUEST)
-        assert served.state().control
-        assert Badge('Control on (A: off)', TeleopService.CONTROL_ON_COLOUR) in served.view_text().lines
-        connection.close()
+    connection = _readied_connection(service, socket_path, connect)
+    _take(service, _buttons(a=1.0))
+    _take(service, _buttons())
+    connection.frame(FRAME_REQUEST)
+    assert service.state().control
+    silence_limit = service.silence_limit
+    _go_silent(service)
+    connection.frame(FRAME_REQUEST)
+    # The long limit again, because a loaded host can answer a frame more than the short limit after its sample.
+    service.silence_limit = silence_limit
+    _take(service, _buttons())
+    connection.frame(FRAME_REQUEST)
+    assert not service.state().control, 'samples that come again do not turn control on'
+    assert Badge('Control off: connection lost (A: on)', TeleopService.CONTROL_OFF_COLOUR) in service.view_text().lines
+    silences = [record for record in caplog.records if 'silence limit' in record.getMessage()]
+    assert len(silences) == 1
+    assert silences[0].levelno == logging.INFO
+    assert 'Control off' in silences[0].getMessage()
+    _take(service, _buttons(a=1.0))
+    _take(service, _buttons())
+    connection.frame(FRAME_REQUEST)
+    assert service.state().control
+    assert Badge('Control on (A: off)', TeleopService.CONTROL_ON_COLOUR) in service.view_text().lines
+    connection.close()
 
 
 class _LockProbe(logging.Handler):
@@ -623,13 +638,6 @@ def _control_off_with_a(service: TeleopService, connection) -> None:
     _press_a(service, connection)
     _press_a(service, connection)
     connection.close()
-
-
-def _go_silent(service: TeleopService) -> None:
-    """Make the silence limit of ``service`` short, and send no sample for longer than it."""
-    service.silence_limit = 0.1
-    time.sleep(service.silence_limit + 0.05)
-    assert not service.state().tracked, 'the service sees the silence'
 
 
 def _control_off_in_a_silence(service: TeleopService, connection) -> None:
@@ -787,6 +795,55 @@ def test_with_no_operator_position_the_hand_pose_is_the_robot_pose_and_control_i
         run = _readied_run(service, headset, runtime, socket_path, operator_position=None)
         moved = _drive_until(run, _is_move)
         np.testing.assert_allclose(_target(moved).translation, HAND.translation, atol=1e-6)
+        run.close()
+
+
+def test_a_session_with_a_hand_cutoff_moves_the_target_behind_a_step_of_the_hand(service, socket_path, runtime):
+    with _Headset(service) as headset:
+        # A cutoff of 1 Hz lags the hand by 0.16 s, many frames of the run
+        run = _readied_run(service, headset, runtime, socket_path, operator_position=None, hand_cutoff_hz=1.0)
+        _drive_until(run, _is_move)
+        headset.pose = _raised(HAND)
+
+        def shift(step: Step) -> float:
+            return float(_target(step).translation[2] - HAND.translation[2]) if _is_move(step) else 0.0
+
+        first = shift(_drive_until(run, lambda step: shift(step) > 1e-4))
+        last = shift(_drive_until(run, lambda step: shift(step) > 0.05 - 1e-4))
+        assert first < 0.04
+        assert last == pytest.approx(0.05, abs=1e-4)
+        run.close()
+
+
+def test_with_a_hand_cutoff_control_comes_on_where_the_hand_is_and_holds_while_the_hand_holds(
+    service, socket_path, runtime
+):
+    with _Headset(service) as headset:
+        run = _readied_run(service, headset, runtime, socket_path, hand_cutoff_hz=1.0)
+        _assert_no_commands(run)
+        # The hand moves with the clutch off, and control comes on before a 1 Hz filter could catch up
+        headset.pose = _raised(HAND)
+        headset.press(a=1.0)
+        _drive_until(run, _is_move)
+        steps, _ = _drive(run, 0.5)
+
+        for step in [step for step in steps if _is_move(step)]:
+            np.testing.assert_allclose(_target(step).translation, ROBOT_POSE.translation, atol=1e-6)
+        run.close()
+
+
+def test_with_a_hand_cutoff_a_double_press_puts_control_where_the_hand_is(service, socket_path, runtime):
+    with _Headset(service) as headset:
+        run = _readied_run(service, headset, runtime, socket_path, hand_cutoff_hz=1.0)
+        headset.press(a=1.0)
+        _drive_until(run, _is_move)
+        # The hand moves, and A goes down twice in one sample, before a 1 Hz filter could catch up
+        headset.pose = _raised(HAND)
+        headset.press_a_twice_in_one_sample()
+        steps, _ = _drive(run, 0.5)
+
+        moves = [step for step in steps if _is_move(step)]
+        np.testing.assert_allclose(_target(moves[-1]).translation, ROBOT_POSE.translation, atol=1e-6)
         run.close()
 
 
@@ -1100,6 +1157,8 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(video_bitrate=0)
     with pytest.raises(ValueError, match='video_fps must be a positive integer'):
         session_query(video_fps=2.5)
+    with pytest.raises(ValueError, match='hand_cutoff_hz must be finite and positive'):
+        session_query(hand_cutoff_hz=0)
     with pytest.raises(TypeError, match='warm_up'):
         session_query(warm_up=True)
     assert session_query(operator_position=None, cameras=[keys.WRIST_IMAGE]) == (
@@ -1219,11 +1278,16 @@ def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(soc
         _until_phase(service, Phase.RUNNING)
         time.sleep(0.3)
         headset.press(a=1.0)
+        # A frame that reads both the press of A and the hold of B ends the trial with no target, so wait for control.
+        deadline = time.monotonic() + 30
+        while not service.state().control:
+            assert time.monotonic() < deadline, 'control never came on'
+            time.sleep(0.005)
         headset.pose = geom.Transform3D(HAND.translation + np.array([0.0, 0.0, 0.03]), HAND.rotation)
         time.sleep(0.3)
         headset.buttons = _buttons(b=1.0)
 
-    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=0.1, hold_sec=HOLD_SEC)
+    service = TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC)
     policy = _policy(socket_path, operator_position='BACK', cameras=[keys.EXTERIOR_IMAGE])
     with service, _Headset(service) as headset, pos3.mirror(), _in_thread(teleoperate, service, headset):
         main(policy=policy, evals=[ev], output_dir=str(tmp_path))
@@ -1505,6 +1569,19 @@ def test_a_frame_with_no_sample_within_the_silence_limit_has_no_pose_and_turns_c
     _go_silent(service)
     assert connection.frame(FRAME_REQUEST) == {}
     assert not service.state().control
+
+
+def test_the_service_gets_each_camera_image_at_the_view_size_made_by_area_averaging(service, socket_path, runtime):
+    image = np.random.default_rng(0).integers(0, 256, (600, 960, 3), dtype=np.uint8)
+    width, height = VIEW_SIZE
+    resized = transform_frame(image, width, height, mode=ResizeMode.PAD, resample=Resample.AREA)
+    sent = deserialise(serialise(encode_jpeg(resized, protocol.SessionParams().jpeg_quality)))
+    with _Headset(service) as headset:
+        run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE])
+        obs = {**OBS, keys.EXTERIOR_IMAGE: image}
+        _drive_until(run, lambda _: service.state().cameras == (keys.EXTERIOR_IMAGE,), obs=obs)
+        np.testing.assert_array_equal(service.camera_image(keys.EXTERIOR_IMAGE), sent, strict=True)
+        run.close()
 
 
 def test_the_view_leaves_the_camera_image_of_the_display_unchanged(service, socket_path, runtime):

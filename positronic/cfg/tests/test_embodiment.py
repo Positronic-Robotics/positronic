@@ -8,8 +8,10 @@ import numpy as np
 
 from positronic import geom, keys
 from positronic.cfg import embodiment
+from positronic.cfg.eval.real import trossen as trossen_eval
 from positronic.cfg.hardware import camera, roboarm
 from positronic.dataset.serializers import Serializers
+from positronic.drivers.camera.linux_video import LinuxVideo
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
@@ -20,6 +22,7 @@ from positronic.drivers.roboarm.command import (
 )
 from positronic.drivers.roboarm.yam import driver as yam_driver
 from positronic.drivers.tests import vendor_stubs
+from positronic.eval import ROBOT_STATIC_META, Embodiment
 from positronic.eval import keys as eval_keys
 
 
@@ -65,6 +68,22 @@ def test_the_fake_droid_declares_what_the_real_droid_declares(monkeypatch):
     assert set(fake.arm_meta_sources) == set(real.arm_meta_sources)
 
 
+def test_the_trossen_states_its_poses_at_gripper_and_moves_the_arm_and_the_fingers_for_a_trial():
+    robot_arm = MagicMock()
+    built = embodiment.trossen.target(robot_arm, cameras={})
+
+    assert isinstance(built, Embodiment)
+    assert built.static_meta == ROBOT_STATIC_META
+    assert built.prepare_handlers == {eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip}
+    assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP}
+
+
+def test_each_trossen_trial_starts_with_the_gripper_open():
+    tasks = trossen_eval._trials('pick up the roll of tape', 60.0, 3)
+
+    assert [task.prepare_args[eval_keys.GRIPPER] for task in tasks] == [0.0, 0.0, 0.0]
+
+
 def test_loading_the_configs_imports_no_yam_code():
     probe = (
         'import sys, positronic.cfg.embodiment, positronic.cfg.hardware.roboarm; '
@@ -72,6 +91,34 @@ def test_loading_the_configs_imports_no_yam_code():
     )
     loaded = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, check=True).stdout
     assert loaded.strip() == '[]'
+
+
+D405_SERIALS = {
+    keys.EXTERIOR_IMAGE: (camera.YAM_TOP_D405_SERIAL_ENV, '41'),
+    keys.WRIST_LEFT_IMAGE: (camera.YAM_WRIST_LEFT_D405_SERIAL_ENV, '42'),
+    keys.WRIST_RIGHT_IMAGE: (camera.YAM_WRIST_RIGHT_D405_SERIAL_ENV, '43'),
+}
+
+
+def test_a_yambox_with_d405_cameras_records_and_readies_a_d405_for_each_camera_of_the_yambox(monkeypatch):
+    for serial_env, serial in D405_SERIALS.values():
+        monkeypatch.setenv(serial_env, serial)
+    monkeypatch.setattr(yam_driver, 'Robot', MagicMock())
+    names = set(embodiment.yam_bimanual_yambox.kwargs['cameras'])
+
+    built = embodiment.yam_bimanual_yambox_d405.instantiate()
+    sources = {name: obs.source.owner for name, obs in built.observations.items() if name in names}
+    assert names == set(D405_SERIALS)
+    assert all(isinstance(source, LinuxVideo) for source in sources.values())
+    for name in names:
+        _, serial = D405_SERIALS[name]
+        source = sources[name]
+        assert source.device_path == camera.D405_COLOR_DEVICE.format(serial=serial)
+        assert (source.width, source.height, source.fps, source.pixel_format) == (640, 480, 30, 'YUYV')
+    assert {name: obs.serializer for name, obs in built.observations.items() if name in names} == dict.fromkeys(
+        names, Serializers.camera_images
+    )
+    assert names <= set(built.ready_handlers)
 
 
 def test_serializers_command_serializes_each_command_channel_as_its_embodiment_does(monkeypatch):
@@ -91,7 +138,9 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             park_tuning=MagicMock(),
             move_tuning=MagicMock(),
             grasp_tuning=MagicMock(),
+            box=dict.fromkeys(keys.BIMANUAL_ARMS),
         ),
+        embodiment.trossen.target: embodiment.trossen.target(MagicMock(), cameras={}),
         embodiment.mujoco_franka: embodiment.mujoco_franka(MagicMock(), {}),
     }
     factories = {value.target for value in vars(embodiment).values() if isinstance(value, cfn.Config)}

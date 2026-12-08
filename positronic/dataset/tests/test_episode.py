@@ -10,6 +10,7 @@ from av.error import FFmpegError
 from eval_vocabulary.episode import LEGACY_FRAMES_TIME_COLUMN, LEGACY_TIME_COLUMN, TIMESTAMP_COLUMN_PREFIX
 
 from pimm.time import RECEIVED_WALL
+from positronic import keys
 from positronic.dataset import Episode, image16
 from positronic.dataset.episode import META_WRITER_VIDEO_ENCODER
 from positronic.dataset.image16 import PNG16, VALUE_ENCODING_KEY, Image16Signal, Image16SignalWriter
@@ -112,6 +113,20 @@ def test_episode_getitem_returns_signal(tmp_path):
     # vector contents preserved
     assert list(v0) == [1, 2]
     assert list(v1) == [3, 4]
+
+
+def test_joint_targets_and_grips_of_two_float_types_record_in_the_type_of_the_first(tmp_path):
+    ep_dir = tmp_path / 'ep_mixed_floats'
+    with DiskEpisodeWriter(ep_dir) as w:
+        for i, (dtype, grip) in enumerate([(np.float32, np.float32(0.5)), (np.float64, 0.5)] * 2):
+            w.append(keys.TARGET_JOINTS, np.full(7, 0.25, dtype=dtype), Time(**{RECORDED_TIME: 1000 * (i + 1)}))
+            w.append(keys.TARGET_GRIP, grip, Time(**{RECORDED_TIME: 1000 * (i + 1)}))
+
+    ep = DiskEpisode(ep_dir)
+    joints = [value for value, _ in ep[keys.TARGET_JOINTS]]
+    assert [value.dtype for value in joints] == [np.float32] * 4
+    np.testing.assert_array_equal(np.stack(joints), np.full((4, 7), 0.25, dtype=np.float32))
+    assert [value for value, _ in ep[keys.TARGET_GRIP]] == [0.5] * 4
 
 
 def test_episode_static_items_json(tmp_path):
