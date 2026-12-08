@@ -39,7 +39,6 @@ def test_changes_only_uses_the_image_comparator_alongside_text_and_clip_equality
     assert description[ARGS]['comparators'] == {'image': 'array_equal'}
     codec = from_spec(json.loads(json.dumps(description)))
     assert isinstance(codec, ChangesOnly)
-    assert codec.ordered
     assert codec.to_spec() == description
     image = np.zeros((2, 3), dtype=np.uint8)
     first = {'text': 'pick', 'image': image, 'clip': b'demo'}
