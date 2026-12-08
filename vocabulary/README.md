@@ -26,3 +26,26 @@ scored = is_scored(outcome)
 A reader is tolerant and a writer is strict. A program that writes a verdict constructs `Outcome`,
 so a word outside this vocabulary raises where it is written. A program that reads one takes the
 string as it finds it, because a recording may predate a word this copy knows.
+
+## The verdict that counts
+
+An episode can hold three verdicts in its statics. `eval.outcome` and `eval.successful_items` hold the operator's
+score. `eval.provisional_verdict` holds an automatic verdict that review can replace. `eval.final_label` holds the
+verdict after review. An edit can add the last two after the recording.
+
+`verdict_of` returns the verdict that counts: the outcome, the item count and the time of the decision. It reads
+the final label, else the provisional verdict, else the operator's score. An episode with none of them gives
+`UNSCORED`.
+
+```python
+from eval_vocabulary.verdict import verdict_of
+
+verdict = verdict_of(episode)
+```
+
+In `positronic`, the `dataset` config of `positronic.cfg.verdict` adds the keys `verdict.<field>` to each episode,
+one for each field of `Verdict`. Run the module to print one JSON line for each episode:
+
+```bash
+python -m positronic.cfg.verdict --dataset.base.path=s3://<profile>@<bucket>/<prefix>/
+```

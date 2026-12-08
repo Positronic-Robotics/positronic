@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Data
+- `eval_vocabulary.verdict.verdict_of` returns the verdict that counts for an episode: its outcome, its item count and the time of the decision. It reads the final label `eval.final_label`, else the provisional verdict `eval.provisional_verdict`, else the operator's `eval.outcome`. `python -m positronic.cfg.verdict` prints the verdict of each episode of a dataset, and its `dataset` config adds the verdict to each episode ([The verdict that counts](../vocabulary/README.md#the-verdict-that-counts)). `positronic-eval-vocabulary` goes to 0.7.8
 - A scalar or vector signal casts a later value to the type of its first value when both are floats, or both are integers of the same signedness. A policy whose joint targets change between float32 and float64, or whose grip changes between a numpy float and a Python float, records one type and does not stop the episode. A value of another kind, or an integer outside the first type, still raises `ValueError`
 
 ### Inference
