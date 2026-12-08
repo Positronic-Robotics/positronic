@@ -36,6 +36,7 @@ from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.needs import Needs, check, joined_needs, stated_needs
 from positronic.utils import flatten_dict, frozen_view, merge_dicts
+from positronic.utils.opening import cancel_opening_if
 
 # Harness wake-up intervals on the world's clock.
 POLL_PERIOD_SEC = 0.1
@@ -51,7 +52,7 @@ class Rollout:
     ``runtime.start(policy)``. The policy supplies its own dependencies.
     A ``writer`` of ``None`` records nothing. ``max_real_time_factor`` is the most seconds the trial's clock advances
     per wall second; ``None`` lets a sim run as fast as the machine allows, and a real rig ignores it.
-    ``cancelled`` lets a caller withdraw this attempt while its remote session is opening.
+    Opening waits can poll ``cancelled`` until the policy first yields.
     """
 
     task: Task
@@ -1016,13 +1017,13 @@ class Harness(pimm.ControlSystem):
             simulated=self._embodiment.simulated,
             charge=task.inference_charge,
             max_real_time_factor=rollout.max_real_time_factor,
-            cancelled=rollout.cancelled,
         )
         # Start the policy in the scope, so that the calls it submits before its first step count too.
         with self._telemetry.counting_encodes():
             policy_run = None
             try:
-                policy_run = runtime.start(rollout.policy)
+                with cancel_opening_if(rollout.cancelled):
+                    policy_run = runtime.start(rollout.policy)
                 stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
                 withheld_poses = self._pose_signals() - stated_poses
                 needs = policy_needs(rollout.policy, runtime)

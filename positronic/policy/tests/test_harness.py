@@ -6,6 +6,7 @@ import threading
 import time
 import traceback
 from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import replace
 from enum import Enum
 from functools import partial
@@ -59,6 +60,7 @@ from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.remote import round_trip
 from positronic.policy.sequential import Sequential
+from positronic.utils.opening import opening_cancelled
 
 MOTOR = 'motor'
 POSITION = 'position'
@@ -570,21 +572,23 @@ def test_a_return_that_is_not_a_policy_end_fails_the_episode(episode_harness, re
         _until_answered(h, answer)
 
 
-def test_nested_policy_reads_the_current_rollouts_cancellation_at_startup(episode_harness):
+def test_nested_policy_sees_rollout_cancellation_only_until_first_yield(episode_harness):
     h = episode_harness
     observed = []
 
     class ReadCancellation(Policy):
         def run(self, runtime):
-            observed.append(runtime.cancelled is not None and runtime.cancelled())
+            at_start = opening_cancelled()
+            startup_context = copy_context()
             yield
+            observed.append((at_start, opening_cancelled(), startup_context.run(opening_cancelled)))
             return PolicyEnd.COMPLETE
 
     policy = Dagger(ReadCancellation(), Hold())
     h.observation.emit(1)
     for cancelled in (lambda: True, None):
         _until_answered(h, h.caller(Rollout(Task('test', None), policy, None, cancelled=cancelled)))
-    assert observed == [True, False]
+    assert observed == [(True, False, False), (False, False, False)]
 
 
 @pytest.mark.parametrize('failure', ['startup', 'policy', 'conversion'])

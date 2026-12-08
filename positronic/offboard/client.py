@@ -15,6 +15,7 @@ from positronic_wire.wire import ClientWire
 from positronic import telemetry, telemetry_keys
 from positronic.offboard import protocol as legacy_protocol
 from positronic.utils import check_positive_int
+from positronic.utils.opening import cancel_opening_if
 from positronic.utils.versions import Version, resolve_version
 
 from .protocol import deserialise, serialise, typed_commands
@@ -522,15 +523,16 @@ class InferenceClient:
         """Creates a new inference session on the server's model.
 
         Raises ``wire.ConnectRefused`` when the wire refuses the session and no retry clears it. ``cancelled`` lets
-        another thread or process end the opening: it is asked before each attempt and every ``CANCEL_POLL_S`` of
-        each pause, and once it answers True no attempt begins and ``SessionOpeningCancelled`` is raised. An attempt
+        another thread or process end the opening. The client checks it and any enclosing opening scope before each
+        attempt and every ``CANCEL_POLL_S`` of each pause. A discard raises ``SessionOpeningCancelled``. An attempt
         in flight finishes first, and its dial waits ``open_timeout`` at most.
         """
-        return self._connect(
-            self.connect_deadline,
-            reopen=lambda: self._connect(self.reconnect_deadline, reopen=None),
-            cancelled=cancelled,
-        )
+        with cancel_opening_if(cancelled) as check:
+            return self._connect(
+                self.connect_deadline,
+                reopen=lambda: self._connect(self.reconnect_deadline, reopen=None),
+                cancelled=check,
+            )
 
     def wait_for_server(self) -> None:
         """Return once a server answers on the address, without opening a session.

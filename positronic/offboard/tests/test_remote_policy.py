@@ -90,6 +90,7 @@ from positronic.policy.spec import from_spec
 from positronic.policy.tests.test_harness import run_robot_rollout
 from positronic.tests.testing_inference import post, read_status, run_attended, wait
 from positronic.utils import flatten_dict
+from positronic.utils.opening import cancel_opening_if, opening_cancelled
 
 CHUNKED_STACK = {'local_stack': {'name': 'chunked_schedule', 'version': 2, 'args': {'fps': 10}}}
 
@@ -455,6 +456,14 @@ class TestACancelledSessionOpening:
 
         assert session is mock_session_cls.return_value
 
+    def test_a_client_callback_cannot_mask_the_callers_discard(self):
+        fake = _FakeWire()
+        with cancel_opening_if(lambda: True):
+            with pytest.raises(SessionOpeningCancelled):
+                InferenceClient(fake, _ADDRESS).new_session(cancelled=lambda: False)
+            assert opening_cancelled()
+        assert fake.dials == []
+
     def test_a_cancel_ends_a_remote_run_whose_session_is_still_opening(self, never_accepting_port):
         """The first dial runs out its open timeout; the cancel then ends the 1 s pause after it."""
         policy = RemotePolicy('websocket', _address('localhost', never_accepting_port), open_timeout=0.2)
@@ -465,11 +474,12 @@ class TestACancelledSessionOpening:
             return len(asked) > 1
 
         started = time.monotonic()
-        with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE, cancelled=cancelled)) as runtime:
-            with pytest.raises(SessionOpeningCancelled):
+        with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+            with pytest.raises(SessionOpeningCancelled), cancel_opening_if(cancelled):
                 runtime.start(policy)
 
         assert time.monotonic() - started < 1.0
+        assert not opening_cancelled()
 
 
 def _ready(

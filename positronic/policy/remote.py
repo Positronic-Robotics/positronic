@@ -171,8 +171,7 @@ class RemotePolicy(Policy):
     metadata before its first yield, with the frames that the server and its declared stack state as ``EE_FRAMES``,
     the needs that they state as ``NEEDS``, and the ID of the session that serves the episode as ``SESSION_ID``. A
     server that states usage gives the totals of its latest answer as ``USAGE``.
-    ``wait_for_server`` waits for the server without a session. While opening a session, the client checks
-    ``runtime.cancelled`` between connection attempts and raises ``SessionOpeningCancelled`` on cancellation.
+    ``wait_for_server`` waits for the server without a session.
     """
 
     def __init__(
@@ -226,7 +225,7 @@ class RemotePolicy(Policy):
             run.close()
 
     def run(self, runtime: Runtime) -> PolicyRun:
-        session = self._client.new_session(cancelled=runtime.cancelled)
+        session = self._client.new_session()
         execution = None
         run = None
         try:
