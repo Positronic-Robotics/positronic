@@ -398,11 +398,6 @@ NO_SPEED_CAP = 'The panda sim moves a joint past v_max·dt in a tick'
 NO_ACCELERATION_CAP = 'The panda sim has no acceleration cap'
 
 
-def _turned(rest: geom.Transform3D, turn_rad: float) -> geom.Transform3D:
-    turned = geom.Rotation.from_euler([0.0, 0.0, turn_rad]).as_rotation_matrix @ rest.translation
-    return geom.Transform3D(turned, rest.rotation)
-
-
 class _Run:
     """The sim in ``world``, with the arm at rest."""
 
@@ -454,6 +449,11 @@ class PoseReturn:
     ticks: reach_return.Ticks
     grips: list[geom.Transform3D]  # the grip pose at each tick
     back: geom.Transform3D  # the pose target back in reach
+
+
+def _turned(rest: geom.Transform3D, turn_rad: float) -> geom.Transform3D:
+    turned = geom.Rotation.from_euler([0.0, 0.0, turn_rad]).as_rotation_matrix @ rest.translation
+    return geom.Transform3D(turned, rest.rotation)
 
 
 @pytest.fixture(scope='module')
