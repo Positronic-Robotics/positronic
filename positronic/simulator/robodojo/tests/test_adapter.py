@@ -12,7 +12,7 @@ from positronic.simulator.robodojo import keys as robodojo_keys
 from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
 
 
-def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_and_its_action_period():
+def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_its_action_period_and_its_layouts():
     record = {
         robodojo_keys.RECORD_NAME: 'stack_bowls',
         protocol.TASK_INSTRUCTION: 'Stack the three bowls together.',
@@ -20,6 +20,7 @@ def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_and_its_a
         robodojo_keys.RECORD_EVAL_NUMS: 25,
         robodojo_keys.RECORD_DIMENSION: 'generalization',
         robodojo_keys.RECORD_CONTROL_DT: 0.04,
+        robodojo_keys.RECORD_LAYOUTS: [30, 30, 29],
     }
 
     (params,) = RobodojoAdapter(CAMERAS).task_params([record])
@@ -29,6 +30,7 @@ def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_and_its_a
         robodojo_keys.STEP_LIMIT: 800,
         robodojo_keys.EVAL_NUMS: 25,
         robodojo_keys.CONTROL_DT: 0.04,
+        robodojo_keys.LAYOUTS: [30, 30, 29],
     }
 
 

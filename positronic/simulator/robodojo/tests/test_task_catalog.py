@@ -71,6 +71,12 @@ def root(tmp_path: Path) -> Path:
         """)
     )
     (tasks / '__init__.py').write_text('')
+    layouts = tmp_path / 'Assets' / 'Eval_Layout' / 'RoboDojo' / 'arx_x5'
+    for layout_set, count in enumerate([3, 2]):
+        (layouts / str(layout_set)).mkdir(parents=True)
+        for layout in range(count):
+            (layouts / str(layout_set) / f'stack_bowls_{layout}.json').write_text('{}')
+        (layouts / str(layout_set) / 'stack_bowls_random_0.json').write_text('{}')
     return tmp_path
 
 
@@ -87,7 +93,7 @@ def test_the_catalog_lists_each_task_file(root):
     ]
 
 
-def test_a_record_holds_the_step_limit_the_episodes_the_action_period_and_the_first_text_of_its_task(root):
+def test_a_record_holds_the_step_limit_the_episodes_the_action_period_the_layouts_and_the_first_text_of_its_task(root):
     (record,) = task_catalog.tasks(root, {keys.SELECT_TASK: 'stack_bowls'})
 
     assert record == {
@@ -97,6 +103,7 @@ def test_a_record_holds_the_step_limit_the_episodes_the_action_period_and_the_fi
         keys.RECORD_EVAL_NUMS: 25,
         keys.RECORD_DIMENSION: 'generalization',
         keys.RECORD_CONTROL_DT: 0.04,
+        keys.RECORD_LAYOUTS: [3, 2],
     }
 
 
@@ -105,6 +112,19 @@ def test_a_task_with_no_episode_count_of_its_own_takes_the_common_count(root):
 
     assert record[keys.RECORD_EVAL_NUMS] == 50
     assert record[keys.RECORD_DIMENSION] is None
+
+
+def test_the_layouts_of_a_task_are_the_files_of_its_name_in_each_layout_set(root):
+    records = task_catalog.tasks(root, {keys.SELECT_TASK: ['stack_bowls', 'stack_bowls_random', 'make_coffee']})
+
+    assert [record[keys.RECORD_LAYOUTS] for record in records] == [[3, 2], [1, 1], [0, 0]]
+
+
+def test_layout_sets_with_a_gap_in_their_numbers_are_refused(root):
+    (root / 'Assets' / 'Eval_Layout' / 'RoboDojo' / 'arx_x5' / '3').mkdir()
+
+    with pytest.raises(ValueError, match='layout sets'):
+        task_catalog.tasks(root, {})
 
 
 def test_a_random_task_is_in_the_dimension_of_its_base_task(root):

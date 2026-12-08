@@ -21,10 +21,12 @@ def _robodojo_eval(task, dimension, layout_set, trial_count, timeout):
     An unbound selection selects every task. The env resolves the selection when the run starts.
 
     Each trial is one layout of ``layout_set`` (0, 1 or 2): RoboDojo makes each layout in advance, and seeds the
-    episode with the index of the layout. ``trial_count`` runs that many layouts of each task, from the first.
-    Without it, each task runs the episodes of RoboDojo's own eval (``eval_nums``). A layout that RoboDojo finds
-    unstable ends its trial with the fault ``unstable_layout``. RoboDojo's own eval leaves such a layout out of its
-    count, and runs the next layout in its place. This sweep runs no layout in its place.
+    episode with the index of the layout. A layout that RoboDojo finds unstable ends its trial with the fault
+    ``unstable_layout``. RoboDojo's own eval leaves such a layout out of its count, and runs the next layout of the set
+    in its place. Without ``trial_count``, each task runs every layout of the set: the episodes of RoboDojo's own eval
+    (``eval_nums``), and the spare layouts after them. RoboDojo's score of a task is over its first ``eval_nums``
+    layouts that end with no ``unstable_layout`` fault. ``trial_count`` runs that many layouts of each task, from the
+    first.
 
     The default deadline is 10 s after the step limit of the task, so the verdict of the env ends a trial. The reset
     of each trial gives the text of its layout as the instruction. The embodiment publishes the X5 model, and reports
@@ -54,8 +56,7 @@ def _robodojo_eval(task, dimension, layout_set, trial_count, timeout):
             length = params[robodojo_keys.STEP_LIMIT] * params[robodojo_keys.CONTROL_DT]
             deadline = timeout if timeout is not None else length + timeout_margin_sec
             trial = Task(instruction=listed.instruction, timeout_sec=deadline)
-            # TODO: run the next layout in place of an unstable one, as RoboDojo's own eval does.
-            layouts = trial_count if trial_count is not None else params[robodojo_keys.EVAL_NUMS]
+            layouts = trial_count if trial_count is not None else params[robodojo_keys.LAYOUTS][layout_set]
             trials += [
                 (trial, {**params, robodojo_keys.LAYOUT_SET: layout_set, robodojo_keys.LAYOUT: layout})
                 for layout in range(layouts)
@@ -71,7 +72,8 @@ def _robodojo_eval(task, dimension, layout_set, trial_count, timeout):
     return Eval(embodiment, tasks, privileged=privileged, done=proxy.done, instruction=proxy.instruction)
 
 
-# Every task of the benchmark on layout set 0, with the episodes of RoboDojo's own eval.
+# Every task of the benchmark on layout set 0: every layout of the set, the episodes of RoboDojo's own eval and the
+# spares.
 benchmark = _robodojo_eval.override(task=None)
 
 # One dimension each: the five axes that RoboDojo reports scores on.

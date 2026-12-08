@@ -19,7 +19,7 @@ def spawned(monkeypatch, tmp_path):
         (isaaclab / package).mkdir(parents=True)
         (isaaclab / package / 'setup.py').write_text('')
     (isaaclab / 'docs').mkdir()
-    monkeypatch.setattr(launcher, '_ROBODOJO_SRC', tmp_path)
+    monkeypatch.setattr(launcher, 'ROBODOJO_SRC', tmp_path)
     monkeypatch.setattr(launcher, '_ROBODOJO_CACHE', tmp_path / 'cache')
     monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: tmp_path)
     monkeypatch.setattr(launcher, 'ensure_venv', lambda venv, python: venv / 'bin' / 'python')

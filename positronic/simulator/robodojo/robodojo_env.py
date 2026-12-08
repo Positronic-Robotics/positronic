@@ -39,6 +39,25 @@ else:
 logger = logging.getLogger(__name__)
 
 
+def object_poses(native: Any, env: int) -> dict[str, np.ndarray]:
+    """The ``keys.OBJECT_POSE`` field of the episode in slot ``env`` of RoboDojo's ``native`` env: the pose of each
+    object of the layout, read as RoboDojo's checks read it."""
+    # The fields of an object's record in RoboDojo's layout. Clutter has no label.
+    label, instance = 'label', 'inst_name'
+    layout = native.scene_manager.layout_manager
+    poses: dict[str, np.ndarray] = {}
+    for records in layout.object_records_by_type.values():
+        for record in records.layout_records_by_env[env]:
+            name = f'.{record.get(label, record[instance])}'
+            if name in poses:
+                raise ValueError(f'two objects of the layout have the name {name[1:]!r}')
+            pos, quat = layout.get_instance_pose(env, inst_name=record[instance])
+            # RoboDojo gives no pose for a fluid or a dynamic object.
+            if pos is not None:
+                poses[name] = np.concatenate([pos, quat]).astype(np.float32)
+    return poses
+
+
 class RobodojoEnv(EnvProtocol):
     """RoboDojo's tasks, one episode at a time.
 
@@ -128,23 +147,6 @@ class RobodojoEnv(EnvProtocol):
             opening = 1.0 - opening
         return float(np.clip(1.0 - opening, 0.0, 1.0))
 
-    def _object_poses(self) -> dict[str, np.ndarray]:
-        """The ``keys.OBJECT_POSE`` field: the pose of each object of the layout, read as RoboDojo's checks read it."""
-        # The fields of an object's record in RoboDojo's layout. Clutter has no label.
-        label, instance = 'label', 'inst_name'
-        layout = self._native.scene_manager.layout_manager
-        poses: dict[str, np.ndarray] = {}
-        for records in layout.object_records_by_type.values():
-            for record in records.layout_records_by_env[self._ENV]:
-                name = f'.{record.get(label, record[instance])}'
-                if name in poses:
-                    raise ValueError(f'two objects of the layout have the name {name[1:]!r}')
-                pos, quat = layout.get_instance_pose(self._ENV, inst_name=record[instance])
-                # RoboDojo gives no pose for a fluid or a dynamic object.
-                if pos is not None:
-                    poses[name] = np.concatenate([pos, quat]).astype(np.float32)
-        return poses
-
     def _checks(self) -> dict[str, Any]:
         """The ``keys.CHECKS`` field: the counters of RoboDojo's reward manager."""
         rewards, env = self._native.reward_manager, self._ENV
@@ -184,7 +186,7 @@ class RobodojoEnv(EnvProtocol):
         # The key of the camera frames in a RoboDojo observation, and of the colour image of each camera.
         vision, color = 'vision', 'color'
         payload: dict[str, Any] = {
-            keys.OBJECT_POSE: self._object_poses(),
+            keys.OBJECT_POSE: object_poses(self._native, self._ENV),
             keys.CHECKS: self._checks(),
             keys.PROCESS_SCORE: np.float32(self._native.reward_manager.get_score()[self._ENV]),
             keys.COMMANDED_GRIP: self._commanded_grips(obs),
