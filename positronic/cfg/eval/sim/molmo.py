@@ -31,15 +31,6 @@ def _parse_episode_path(path: str) -> tuple[mapping.BenchmarkPath, int]:
 
 _EPISODE_CAMERA_KEYS = (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
 _SHOULDER_ALIASES = frozenset(camera for cameras in SHOULDER_CAMERAS.values() for camera in cameras)
-# The arguments of ``benchmarks`` that an entry of ``episode_sets`` can give for the episodes of its set.
-_SET_ARGUMENTS = frozenset({
-    'episode_paths',
-    'env_hook',
-    'episode_cameras',
-    'with_right_shoulder',
-    'with_object_image_points',
-    'success_profile',
-})
 
 
 def _env_server(env_server: str | None, hook_files: list[mapping.HookFile]) -> AbstractContextManager[tuple[str, int]]:
@@ -109,6 +100,17 @@ def _pins(episode_paths: list[str], argument: str) -> list[tuple[mapping.Benchma
     if not episode_paths:
         raise ValueError(f'--eval.{argument} must name at least one episode')
     return [_parse_episode_path(path) for path in episode_paths]
+
+
+# The arguments of ``benchmarks`` that an entry of ``episode_sets`` can give for the episodes of its set.
+_SET_ARGUMENTS = frozenset({
+    'episode_paths',
+    'env_hook',
+    'episode_cameras',
+    'with_right_shoulder',
+    'with_object_image_points',
+    'success_profile',
+})
 
 
 def _episode_sets(
