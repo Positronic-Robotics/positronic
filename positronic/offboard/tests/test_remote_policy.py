@@ -402,6 +402,15 @@ class TestAHoldThatTheServerStates:
             InferenceClient(_FakeWire(conn), _ADDRESS, connect_deadline=15.0).new_session()
         assert fake_clock.now == MAX_STATED_HOLD_S
 
+    def test_a_status_after_the_end_of_a_hold_does_not_extend_the_opening(self, fake_clock):
+        """The server holds for 20 s, then sends a status with no time left each 10 s, and is ready at 100 s."""
+        held = [(10.0, _waiting(10.0)), (10.0, _waiting(0.0))]
+        conn = fake_clock.connection((0.0, _waiting(20.0)), *held, *[(10.0, _waiting(0.0))] * 7, (10.0, _ready('late')))
+
+        with pytest.raises(TimeoutError):
+            InferenceClient(_FakeWire(conn), _ADDRESS, connect_deadline=15.0).new_session()
+        assert fake_clock.now == 20.0 + STATUS_UPDATE_TIMEOUT_S
+
     def test_a_stated_hold_keeps_the_wait_for_each_status_update(self, fake_clock):
         conn = fake_clock.connection((0.0, _waiting(300.0)), (_NEVER, _ready('silent')))
 

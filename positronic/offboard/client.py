@@ -192,7 +192,8 @@ class InferenceSession:
 
             message = response.get(legacy_protocol.MESSAGE, status)
             logger.info(f'Server status: [{status}] {message}')
-            if (hold_left := response.get(protocol.HOLD_LEFT_S)) is not None:
+            # A hold that ended sends 0 left. Only a status before its end moves the deadline.
+            if (hold_left := response.get(protocol.HOLD_LEFT_S)) is not None and hold_left > 0:
                 hold_by = time.monotonic() + hold_left + timeout_per_message
                 self.ready_by = max(self.ready_by, min(hold_by, longest_hold_by))
             if time_left(self.ready_by) <= 0:
