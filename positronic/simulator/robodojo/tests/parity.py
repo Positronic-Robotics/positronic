@@ -259,9 +259,10 @@ def compare(
             continue
         if n.unstable:
             continue
-        for name in ('success', 'actions'):
-            if getattr(n, name) != getattr(p, name):
-                yield f'layout {n.layout}: {name} is {getattr(n, name)} natively and {getattr(p, name)} in positronic'
+        if n.success != p.success:
+            yield f'layout {n.layout}: success is {n.success} natively and {p.success} in positronic'
+        if n.actions != p.actions:
+            yield f'layout {n.layout}: actions is {n.actions} natively and {p.actions} in positronic'
         if n.score is None or p.score is None or not math.isclose(n.score, p.score, abs_tol=1e-6):
             yield f'layout {n.layout}: the score is {n.score} natively and {p.score} in positronic'
         if n.object_pose.keys() != p.object_pose.keys():
