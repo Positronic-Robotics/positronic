@@ -539,6 +539,34 @@ class _Arm(DriverRun[command.CommandType]):
         if receipt is not None:
             receipt.applied()
 
+    def _stop_speed(self, distance: np.ndarray | float, dt: float) -> np.ndarray:
+        """The highest speed of a step of ``dt`` s after which a joint can still stop within the rest of
+        ``distance`` at the acceleration cap. Zero for a distance that is not positive.
+
+        The speed ``v`` solves ``v**2 + 2 accel dt v = 2 accel distance``: the step leaves ``v**2 / (2 accel)`` to
+        stop in, and the speed of the next step is then ``accel * dt`` lower at most, for any ``dt``."""
+        accel = self._MAX_STREAMED_JOINT_ACCEL_RAD_S2
+        brake = accel * dt
+        return np.sqrt(brake**2 + 2.0 * accel * np.maximum(distance, 0.0)) - brake
+
+    def _capped_speeds(self, sent: np.ndarray, speeds: np.ndarray, target: np.ndarray, dt: float) -> np.ndarray:
+        """The joint speeds of a step of ``dt`` s from ``sent`` at ``speeds`` toward ``target``. The joints keep the
+        line to ``target`` from rest, and brake to stop on it and inside the joint range."""
+        accel = self._MAX_STREAMED_JOINT_ACCEL_RAD_S2
+        step = target - sent
+        farthest = float(np.max(np.abs(step)))
+        wanted = np.zeros_like(step)
+        if farthest > 0:
+            top = min(self._MAX_STREAMED_JOINT_SPEED_RAD_S, float(self._stop_speed(farthest, dt)))
+            wanted = step * (top / farthest)
+        # One scale for the change of every joint keeps the direction of the change
+        change = wanted - speeds
+        largest = float(np.max(np.abs(change)))
+        if largest > accel * dt:
+            change *= accel * dt / largest
+        lower, upper = self._joint_range
+        return np.clip(speeds + change, -self._stop_speed(sent - lower, dt), self._stop_speed(upper - sent, dt))
+
     def command_step_toward(self, target: np.ndarray, grip: float, receipt: CommandReceipt | None = None) -> None:
         """Command the grip, and the joints toward ``target`` as far as the speed cap allows since the last joints
         sent, counting at most one tick: a late tick does not catch up. After a refused or cut target or a held step,
@@ -577,34 +605,6 @@ class _Arm(DriverRun[command.CommandType]):
         )
         held = np.array_equal(taken, sent) and not np.array_equal(joints, sent)
         self._ramping, self._ramped = held or (ramping and not settled), ramping
-
-    def _stop_speed(self, distance: np.ndarray | float, dt: float) -> np.ndarray:
-        """The highest speed of a step of ``dt`` s after which a joint can still stop within the rest of
-        ``distance`` at the acceleration cap. Zero for a distance that is not positive.
-
-        The speed ``v`` solves ``v**2 + 2 accel dt v = 2 accel distance``: the step leaves ``v**2 / (2 accel)`` to
-        stop in, and the speed of the next step is then ``accel * dt`` lower at most, for any ``dt``."""
-        accel = self._MAX_STREAMED_JOINT_ACCEL_RAD_S2
-        brake = accel * dt
-        return np.sqrt(brake**2 + 2.0 * accel * np.maximum(distance, 0.0)) - brake
-
-    def _capped_speeds(self, sent: np.ndarray, speeds: np.ndarray, target: np.ndarray, dt: float) -> np.ndarray:
-        """The joint speeds of a step of ``dt`` s from ``sent`` at ``speeds`` toward ``target``. The joints keep the
-        line to ``target`` from rest, and brake to stop on it and inside the joint range."""
-        accel = self._MAX_STREAMED_JOINT_ACCEL_RAD_S2
-        step = target - sent
-        farthest = float(np.max(np.abs(step)))
-        wanted = np.zeros_like(step)
-        if farthest > 0:
-            top = min(self._MAX_STREAMED_JOINT_SPEED_RAD_S, float(self._stop_speed(farthest, dt)))
-            wanted = step * (top / farthest)
-        # One scale for the change of every joint keeps the direction of the change
-        change = wanted - speeds
-        largest = float(np.max(np.abs(change)))
-        if largest > accel * dt:
-            change *= accel * dt / largest
-        lower, upper = self._joint_range
-        return np.clip(speeds + change, -self._stop_speed(sent - lower, dt), self._stop_speed(upper - sent, dt))
 
     def hold_where_it_stopped(self) -> tuple[np.ndarray, float]:
         """Hold the measured position, publish it, and return it as the target."""
