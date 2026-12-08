@@ -14,6 +14,9 @@ ACTIONS = 'actions'
 # with a committed prefix reads them.
 ACTION_PREFIX = 'action_prefix'
 PREFIX_LENGTH = 'prefix_length'
+# The planned commands after the held one, in the layout of `state`: the candidates of a committed prefix. The codec
+# sends them, and the model commits the first of them as `action_prefix`.
+PLANNED_AFTER_HELD = 'planned_after_held'
 # The durations of the client's completed calls, in seconds. The codec passes them to the model, which sets the prefix
 # length from them; the author's server does not get them.
 CALL_ELAPSED_SEC = 'call_elapsed_sec'

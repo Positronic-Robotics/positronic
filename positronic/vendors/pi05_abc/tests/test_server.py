@@ -4,6 +4,7 @@ import bisect
 import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 from dataclasses import dataclass
@@ -489,6 +490,7 @@ def test_an_rtc_session_commits_the_planned_commands_of_the_longest_recent_call(
     expected = [[*(0.1 * i + np.arange(6) / 10), 1.0] * 2 for i in (1, 2, 3)]
     np.testing.assert_allclose(sent['action_prefix'], expected, atol=1e-6)
     assert 'call_elapsed_sec' not in sent
+    assert 'planned_after_held' not in sent
     assert warm[author_server_stand_in.REQUEST]['prefix_length'] == 0
     assert warm[author_server_stand_in.REQUEST]['action_prefix'] == []
     flags = started[author_server_stand_in.ARGV][1:]
@@ -556,3 +558,20 @@ def test_a_committed_prefix_keeps_the_arm_on_the_old_plan_until_the_new_actions(
         if call == 0:
             continue
         assert abs(time - (model.observed_ns[call] + index * PERIOD_NS)) < PERIOD_NS
+
+
+def _bare_model(rtc_max_delay: int | None) -> server.Pi05AbcModel:
+    """A model whose backend has exited: a request that passes the field checks would fail to connect."""
+    backend = subprocess.Popen([sys.executable, '-c', ''])
+    backend.wait()
+    return server.Pi05AbcModel(backend, _free_port(), {}, rtc_max_delay)
+
+
+@pytest.mark.parametrize(
+    ('rtc_max_delay', 'request_fields'),
+    [(20, {}), (None, {pi05_abc.PLANNED_AFTER_HELD: np.zeros((0, codecs.BIMANUAL_SIZE))})],
+    ids=['model without a plan', 'plan without the model'],
+)
+def test_a_committed_prefix_needs_the_pipeline_and_the_model_together(rtc_max_delay, request_fields):
+    with pytest.raises(ValueError, match='needs both a pipeline'):
+        _bare_model(rtc_max_delay)({pi05_abc.STATE: np.zeros(codecs.BIMANUAL_SIZE), **request_fields}, session_id='s')

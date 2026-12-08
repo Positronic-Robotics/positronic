@@ -202,7 +202,7 @@ class LastCommandState(Codec):
         request[pi05_abc.LAST_COMMAND] = np.asarray(held, np.float32)
         if self._prefix:
             after = [np.clip(command[ACTION], self._lower, self._upper) for command in plan[1:]]
-            request[pi05_abc.ACTION_PREFIX] = np.asarray(after, np.float32).reshape(len(after), BIMANUAL_SIZE)
+            request[pi05_abc.PLANNED_AFTER_HELD] = np.asarray(after, np.float32).reshape(len(after), BIMANUAL_SIZE)
         return request
 
     def decode(self, data: Any) -> Any:

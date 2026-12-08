@@ -110,9 +110,16 @@ class Pi05AbcModel(Model):
 
     def __call__(self, obs: Obs, *, session_id: str) -> list[dict[str, Any]]:
         request = dict(obs)
+        sends_plan = pi05_abc.PLANNED_AFTER_HELD in request
+        if sends_plan != (self._rtc_max_delay is not None):
+            raise ValueError(
+                'A committed prefix needs both a pipeline with `committed_prefix` and a model with `rtc_max_delay`; '
+                f'the request {"holds" if sends_plan else "has no"} plan, and rtc_max_delay is {self._rtc_max_delay}'
+            )
         if self._rtc_max_delay is not None:
             elapsed = request.pop(pi05_abc.CALL_ELAPSED_SEC, ())
-            plan = np.asarray(request[pi05_abc.ACTION_PREFIX], np.float32).reshape(-1, codecs.BIMANUAL_SIZE)
+            planned = request.pop(pi05_abc.PLANNED_AFTER_HELD)
+            plan = np.asarray(planned, np.float32).reshape(-1, codecs.BIMANUAL_SIZE)
             committed = self._committed.setdefault(session_id, CommittedLength(codecs.FPS, self._rtc_max_delay))
             length = committed.update(elapsed, len(plan))
             request[pi05_abc.ACTION_PREFIX] = plan[:length]
@@ -147,7 +154,7 @@ def _warm_observation(last_command: bool, committed_prefix: bool = False) -> dic
         pi05_abc.IMAGES: dict.fromkeys(cameras, view),
         pi05_abc.PROMPT: codecs.TASK,
         **({pi05_abc.LAST_COMMAND: state} if last_command else {}),
-        **({pi05_abc.ACTION_PREFIX: np.zeros((0, codecs.BIMANUAL_SIZE), np.float32)} if committed_prefix else {}),
+        **({pi05_abc.PLANNED_AFTER_HELD: np.zeros((0, codecs.BIMANUAL_SIZE), np.float32)} if committed_prefix else {}),
     }
 
 

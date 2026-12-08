@@ -127,7 +127,7 @@ def test_a_committed_prefix_codec_sends_the_plan_after_the_held_command_and_the_
     request = codecs.abc(last_command=True, committed_prefix=True).encode(obs)
 
     np.testing.assert_allclose(request[pi05_abc.LAST_COMMAND], _layout(0.1, 0.2))
-    np.testing.assert_allclose(request[pi05_abc.ACTION_PREFIX], [_layout(0.3, 0.4), _layout(0.5, 0.6)])
+    np.testing.assert_allclose(request[pi05_abc.PLANNED_AFTER_HELD], [_layout(0.3, 0.4), _layout(0.5, 0.6)])
     assert request[pi05_abc.CALL_ELAPSED_SEC] == [0.21]
 
 
@@ -137,7 +137,7 @@ def test_a_committed_prefix_is_clamped_to_the_yam_joint_range_as_the_held_comman
     plan = [_planned(0.1, 0.2), _planned_joints(left, np.full(6, 0.5))]
     request = codecs.abc(last_command=True, committed_prefix=True).encode(_with_plan(_obs(_views()), plan))
 
-    np.testing.assert_allclose(request[pi05_abc.ACTION_PREFIX][0][:2], [-2.61799, 0.5], atol=1e-6)
+    np.testing.assert_allclose(request[pi05_abc.PLANNED_AFTER_HELD][0][:2], [-2.61799, 0.5], atol=1e-6)
 
 
 @pytest.mark.parametrize('plan', [None, [], [_planned(0.1, 0.2)]], ids=['no plan', 'an ended plan', 'only held'])
@@ -145,7 +145,7 @@ def test_with_no_command_after_the_held_one_the_committed_prefix_is_empty(plan):
     obs = _obs(_views()) if plan is None else _with_plan(_obs(_views()), plan)
     request = codecs.abc(last_command=True, committed_prefix=True).encode(obs)
 
-    assert request[pi05_abc.ACTION_PREFIX].shape == (0, codecs.BIMANUAL_SIZE)
+    assert request[pi05_abc.PLANNED_AFTER_HELD].shape == (0, codecs.BIMANUAL_SIZE)
     assert request[pi05_abc.CALL_ELAPSED_SEC] == []
 
 
