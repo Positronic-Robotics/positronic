@@ -95,10 +95,6 @@ class ChangesOnly(Codec):
     def decode(self, data: Any) -> Any:
         return data
 
-    @property
-    def ordered(self) -> bool:
-        return True
-
     def to_spec(self):
         overrides = {}
         for field, compare in self._comparators.items():
