@@ -114,9 +114,11 @@ def sampled_joints(
 class JointDelta:
     """Move the robot joints with the given velocities.
 
-    The driver adds ``velocities`` to the joints it measures. An arm that settles below its command under
-    gravity adds a streamed delta to its last command instead: added to the measured joints, the sag adds up
-    each tick and walks the arm down while the deltas are zero.
+    The driver adds ``velocities`` to the joints it measures. An arm that stands off its command adds a delta to
+    its last command instead: added to the measured joints, the standoff adds up with each delta. An arm that
+    settles below its command under gravity does this for a streamed delta, so that zero deltas do not walk it
+    down. The Franka arm rests off its command under impedance and does this for every delta, so that a 1 mm step
+    moves it 1 mm; before its first move and after a fault, it adds to the measured joints.
     """
 
     TYPE = 'joint_delta'
@@ -136,14 +138,14 @@ def _compose_delta(base: geom.Transform3D, delta: geom.Transform3D) -> geom.Tran
 
 @dataclass
 class CartesianDelta:
-    """Move the end-effector by a world-frame pose delta from its current measured pose.
+    """Move the end-effector by a world-frame pose delta from its current pose.
 
     A one-shot relative motion: the driver composes ``delta`` onto the pose it measures the moment the
     command is consumed, never re-applying it. Unlike ``JointDelta`` this is end-effector space, not joint
     space.
 
-    An arm that settles below its command under gravity composes a streamed delta onto the pose of its last
-    command instead, for the reason ``JointDelta`` gives.
+    An arm that stands off its command composes a delta onto the pose of its last command instead, for the
+    reason ``JointDelta`` gives.
 
     A delta has no anchor pose of its own, so it carries the frame it is expressed in instead: ``frame``
     places that frame relative to the receiver's control frame, and ``apply`` measures there before composing.
@@ -157,7 +159,7 @@ class CartesianDelta:
     mode: ControlModeType | None = None
 
     def apply(self, current: geom.Transform3D) -> geom.Transform3D:
-        """The absolute target to drive to, given the pose measured at the receiver's control frame.
+        """The absolute target to drive to, given the pose the delta starts from at the receiver's control frame.
 
         ``frame`` carries the delta into the frame it was expressed in and the result back out, so a policy
         speaking a different end-effector frame moves the arm as it intended.

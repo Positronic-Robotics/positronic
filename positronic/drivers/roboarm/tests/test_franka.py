@@ -58,6 +58,7 @@ class Call(StrEnum):
     SET_COLLISION_BEHAVIOR = 'set_collision_behavior'
     SET_CONTROL_MODE = 'set_control_mode'
     INVERSE_KINEMATICS = 'inverse_kinematics'
+    FORWARD_KINEMATICS = 'forward_kinematics'
     SET_LOAD = 'set_load'
     SET_WORKSPACE_BOUNDS = 'set_workspace_bounds'
     OPEN_BRAKES = 'open_brakes'
@@ -158,6 +159,11 @@ def _held_bounds(bounds) -> _Bounds:
     return _Bounds(sides, base_pose, digest.hexdigest()[:16])
 
 
+def _flange_at(q: np.ndarray) -> geom.Transform3D:
+    """The flange pose that ``FakeArm`` solves for the joints ``q``: a made-up map, distinct per joint vector."""
+    return geom.Transform3D(np.array([0.4, 0.0, 0.3]) + 0.1 * np.asarray(q, dtype=np.float64)[:3], TURN)
+
+
 class FakeArm:
     """In-memory ``pf.Robot``: a commanded joint target is reached after ``polls_to_reach`` reads of ``goal``.
 
@@ -256,6 +262,10 @@ class FakeArm:
         if self.ik_raises is not None:
             raise self.ik_raises
         return self.q.copy()
+
+    def forward_kinematics(self, q) -> np.ndarray:
+        self._record(Call.FORWARD_KINEMATICS)
+        return _flange_at(q).as_vector(QUAT)
 
     def set_control_mode(self, mode) -> None:
         self._record(Call.SET_CONTROL_MODE)
@@ -1916,6 +1926,93 @@ def test_a_cartesian_command_is_solved_for_the_flange_under_the_gripper_site(des
 
     solved = geom.Transform3D.from_vector(arm.ik_targets[-1], QUAT)
     np.testing.assert_allclose(solved.as_matrix, (target * FLANGE_TO_GRIPPER.inv).as_matrix, atol=1e-12)
+
+
+# How far an arm at rest under impedance stands off the target it committed: above it, and off it in joint space.
+REST_STANDOFF_M = np.array([0.0, 0.0, 0.0015])
+REST_STANDOFF_RAD = np.array([0.0, 0.002, 0.0, -0.002, 0.0, 0.001, 0.0])
+ONE_MM_DOWN = command.CartesianDelta(geom.Transform3D(np.array([0.0, 0.0, -0.001])))
+SMALL_JOINT_STEP = np.array([0.0, -0.001, 0.0, 0.001, 0.0, 0.0, 0.0])
+
+
+def _parked_off_its_target(arm: FakeArm) -> tuple[ManualCommandReceiver, Iterator[pimm.Command]]:
+    """A run of ``arm`` past its opening move, with the arm at rest off the park target it committed."""
+    driver = _driver(arm)
+    feed = ManualCommandReceiver()
+    driver.commands._bind(feed)
+    loop = driver.run(StopFlag(), MockClock())
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    np.testing.assert_array_equal(arm.targets[-1], PARK)
+    arm.committed_target = PARK  # pf commits a target that no box shortens as it is
+    arm.q = PARK + REST_STANDOFF_RAD
+    committed = _flange_at(PARK)
+    arm.flange_pose = geom.Transform3D(committed.translation + REST_STANDOFF_M, committed.rotation).as_vector(QUAT)
+    return feed, loop
+
+
+def _solved_flange(arm: FakeArm) -> geom.Transform3D:
+    return geom.Transform3D.from_vector(arm.ik_targets[-1], QUAT)
+
+
+def test_a_cartesian_delta_moves_the_committed_pose_of_an_arm_that_rests_above_it(desk):
+    """A 1 mm jog down from the measured pose of an arm that rests 1.5 mm above its target would move it up."""
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm)
+
+    feed.push(ONE_MM_DOWN)
+    for _ in range(2):
+        next(loop)
+
+    committed = _flange_at(PARK)
+    one_mm_below = geom.Transform3D(committed.translation - [0.0, 0.0, 0.001], committed.rotation)
+    np.testing.assert_allclose(_solved_flange(arm).as_matrix, one_mm_below.as_matrix, atol=1e-9)
+
+
+def test_a_joint_delta_moves_the_committed_joints_of_an_arm_that_rests_off_them(desk):
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm)
+
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+
+    np.testing.assert_allclose(arm.targets[-1], PARK + SMALL_JOINT_STEP, atol=1e-12)
+
+
+def test_a_cartesian_delta_after_a_recovery_moves_the_measured_pose(desk):
+    """A recovery stops the arm where it stands, off the target committed before it, so a jog starts from the arm."""
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm)
+    recoveries = arm.calls.count(Call.RECOVER_FROM_ERRORS)
+    arm.error, arm.error_message, arm.recover_clears = 1, 'cartesian_reflex', True
+    next(loop)
+    assert arm.calls.count(Call.RECOVER_FROM_ERRORS) == recoveries + 1
+
+    feed.push(ONE_MM_DOWN)
+    for _ in range(2):
+        next(loop)
+
+    measured = geom.Transform3D.from_vector(arm.flange_pose, QUAT)
+    np.testing.assert_allclose(_solved_flange(arm).translation, measured.translation - [0.0, 0.0, 0.001], atol=1e-6)
+
+
+def test_a_joint_delta_after_a_refused_one_moves_the_measured_joints(desk):
+    """The arm never took the refused target that pf committed, so the next delta starts from the arm."""
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm)
+    arm.goal_status = franka.pf.GoalStatus.ABORTED
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+    arm.committed_target = arm.targets[-1]
+    arm.goal_status = None
+
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+
+    np.testing.assert_allclose(arm.targets[-1], PARK + REST_STANDOFF_RAD + SMALL_JOINT_STEP, atol=1e-6)
 
 
 def test_a_command_pinning_no_mode_returns_the_arm_to_its_native_law(desk):

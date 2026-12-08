@@ -64,6 +64,11 @@ def _flange_to_gripper() -> geom.Transform3D:
     return frame_transform(bundled_franka_model()[roboarm_keys.URDF], FLANGE_LINK, GRIPPER_SITE)
 
 
+def _gripper_pose(flange: np.ndarray) -> geom.Transform3D:
+    """The pose of ``GRIPPER_SITE`` on ``flange``, a flange pose as pf gives one: (tx, ty, tz, qw, qx, qy, qz)."""
+    return geom.Transform3D.from_vector(np.asarray(flange), _QUAT) * _flange_to_gripper()
+
+
 def _check_error(is_error, was_error):
     return is_error, is_error and not was_error
 
@@ -131,7 +136,7 @@ class FrankaState(State, pimm.shared_memory.NumpySMAdapter):
     def encode(self, state: pf.State, status: RobotStatus):
         self.array[FrankaState.Q_OFFSET : FrankaState.Q_OFFSET + 7] = state.q
         self.array[FrankaState.DQ_OFFSET : FrankaState.DQ_OFFSET + 7] = state.dq
-        gripper = geom.Transform3D.from_vector(np.asarray(state.flange_pose), _QUAT) * _flange_to_gripper()
+        gripper = _gripper_pose(state.flange_pose)
         self.array[FrankaState.EE_POSE_OFFSET : FrankaState.EE_POSE_OFFSET + 7] = gripper.as_vector(_QUAT)
         self.array[FrankaState.EE_WRENCH_OFFSET : FrankaState.EE_WRENCH_OFFSET + 6] = state.ee_wrench
         self.array[FrankaState.STATUS_OFFSET] = status.value
@@ -407,6 +412,8 @@ class _Arm(DriverRun[command.CommandType]):
         self.disconnect_cause: Exception | None = RuntimeError('the driver has not connected yet')
         # Whether FCI is on. A libfranka failure leaves it on, and a Desk step that fails after FCI off leaves it off.
         self.fci_active = False
+        # Whether the arm holds the target that pf committed last, so that a delta starts from it.
+        self._holds_committed_target = False
         self.out = out
         self.state = FrankaState()
         self._dynamics_factor = dynamics_factor
@@ -457,6 +464,7 @@ class _Arm(DriverRun[command.CommandType]):
     def connect(self, robot: pf.Robot) -> None:
         """Drive the arm over ``robot``, a handle already configured."""
         self._robot, self.disconnect_cause = robot, None
+        self._holds_committed_target = False
 
     def disconnect(self, cause: Exception) -> None:
         """Drive the arm no more, for ``cause``, and stream the error that says so."""
@@ -625,6 +633,7 @@ class _Arm(DriverRun[command.CommandType]):
         with self.lose_control_on_failure():
             self.robot.set_control_mode(self._to_pf_mode(mode))  # the robot no-ops a mode already running
             self.robot.set_target_joints(target)
+        self._holds_committed_target = True
         if receipt is not None:
             receipt.applied()
         self._refused = False  # the goal just dispatched is not the one the last reading found refused
@@ -666,6 +675,8 @@ class _Arm(DriverRun[command.CommandType]):
         libfranka prints the same rejection from the control thread, unstamped and outside Python.
         """
         refused = goal.status == pf.GoalStatus.ABORTED
+        if refused:  # the arm did not take the target that pf committed
+            self._holds_committed_target = False
         if refused and not self._refused:
             self._refusals += 1
             self._quiet_at = self.clock.now() + self._REFUSAL_QUIET_S
@@ -685,7 +696,12 @@ class _Arm(DriverRun[command.CommandType]):
         """Run the vendor's error recovery. NOT_CLEARED with no connection: only the Desk step reaches the arm then."""
         if not self.connected:
             return RecoveryOutcome.NOT_CLEARED
-        return RecoveryOutcome.CLEARED if self.robot.recover_from_errors() else RecoveryOutcome.NOT_CLEARED
+        return RecoveryOutcome.CLEARED if self.recover_from_errors() else RecoveryOutcome.NOT_CLEARED
+
+    def recover_from_errors(self) -> bool:
+        """Run libfranka's error recovery, which leaves the arm where it stopped, off the target committed before."""
+        self._holds_committed_target = False
+        return self.robot.recover_from_errors()
 
     def forget_missed_target(self) -> None:
         """Read AVAILABLE again after a move that missed: a cleared fault leaves the arm holding where it is."""
@@ -703,7 +719,7 @@ class _Arm(DriverRun[command.CommandType]):
         if not self._refused or not self.safe_inputs.confirmed_clear:
             return
         logger.info('The arm is rejecting moves; clearing the fault it holds before it takes another')
-        if not self.robot.recover_from_errors():
+        if not self.recover_from_errors():
             raise RuntimeError(
                 'the arm holds a fault that rejects every move, and the recovery did not clear it: '
                 'clear the error in Desk, then start the run again'
@@ -743,7 +759,7 @@ class _Arm(DriverRun[command.CommandType]):
                 st = self.robot.state()
             self.publish(st, RobotStatus.BUSY)
             if st.error != 0 and not at_teardown:
-                self.robot.recover_from_errors()
+                self.recover_from_errors()
             return self.limiter.wait()
 
         try:
@@ -755,6 +771,7 @@ class _Arm(DriverRun[command.CommandType]):
                 settled = self._hold_a_missed_goal(target)
         except Exception:
             self.moves.errored = True
+            self._holds_committed_target = False
             raise
 
         if abandoned():
@@ -834,6 +851,27 @@ class _Arm(DriverRun[command.CommandType]):
         flange = pose * _flange_to_gripper().inv
         return self.robot.inverse_kinematics_with_limits(flange.as_vector(_QUAT))
 
+    def _committed_target(self) -> np.ndarray | None:
+        """The target that pf committed last, while the arm holds it; None before the first move and after a fault."""
+        if not self._holds_committed_target:
+            return None
+        with self.lose_control_on_failure():
+            committed = self.robot.state().committed_target
+        return None if committed is None else np.asarray(committed, dtype=np.float64)
+
+    def _delta_start_joints(self) -> np.ndarray:
+        """The joints a ``JointDelta`` starts from: the committed target, or the measured joints where none holds."""
+        committed = self._committed_target()
+        return self.state.q if committed is None else committed
+
+    def _delta_start_pose(self) -> geom.Transform3D:
+        """The pose a ``CartesianDelta`` starts from: the committed target's, or the measured pose where none holds."""
+        committed = self._committed_target()
+        if committed is None:
+            return self.state.ee_pose
+        with self.lose_control_on_failure():
+            return _gripper_pose(self.robot.forward_kinematics(committed))
+
     def to_joints(self, cmd: command.CommandType) -> np.ndarray:
         """The joints ``cmd`` asks for, a margin inside the soft limits, not applied yet.
 
@@ -845,11 +883,11 @@ class _Arm(DriverRun[command.CommandType]):
             case command.CartesianPosition(pose):
                 target = self._ik(pose)
             case command.CartesianDelta() as delta_cmd:
-                target = self._ik(delta_cmd.apply(self.state.ee_pose))
+                target = self._ik(delta_cmd.apply(self._delta_start_pose()))
             case command.JointPosition(positions):
                 target = np.asarray(positions, dtype=np.float64)
             case command.JointDelta(velocities=joint_delta):
-                target = self.state.q + joint_delta
+                target = self._delta_start_joints() + joint_delta
             case other:
                 raise NotImplementedError(f'Unsupported command {other}')
         # The robot raises on a bad target too late to name the command; one velocity limit per joint sets the width.
@@ -892,7 +930,7 @@ class _Arm(DriverRun[command.CommandType]):
         """Move the arm to ``_PARK_JOINTS``, logging a failure rather than raising it."""
         try:
             logger.info('Moving the arm to the park pose')
-            self.robot.recover_from_errors()
+            self.recover_from_errors()
             # The park pose is a long way off, and only the native law shapes the reference on the way there.
             yield from self.move_to(_PARK_JOINTS, None, at_teardown=at_teardown)
         # rules-allow: swallowed-error — a failed park reads ERROR on the arm and ends neither run nor shutdown
@@ -1337,7 +1375,7 @@ class Robot(pimm.ControlSystem):
             arm.disconnect(exc)
             self._lock_open_brakes(session, brakes)
             raise
-        cleared = arm.robot.recover_from_errors()
+        cleared = arm.recover_from_errors()
         logger.info(f'After Desk prepared the arm, recover_from_errors returned {cleared}')
         return RecoveryOutcome.CLEARED if cleared else RecoveryOutcome.NOT_CLEARED
 
