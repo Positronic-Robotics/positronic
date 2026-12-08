@@ -611,6 +611,14 @@ def test_session_reads_capacity_separately_from_metadata(version, limit):
     assert protocol.MAX_IN_FLIGHT not in session.metadata
 
 
+def test_oversized_arguments_fail_before_dial(monkeypatch):
+    monkeypatch.setattr(wire, 'MAX_MESSAGE_BYTES', 32)
+    transport = _FakeWire()
+    with pytest.raises(ValueError, match='32-byte message limit'):
+        InferenceClient(transport, _ADDRESS).new_session(args=(bytes(32),))
+    assert not transport.dials
+
+
 def test_custom_headers_cannot_request_an_argument_frame():
     client = InferenceClient(_FakeWire(), _ADDRESS, headers={wire.SESSION_ARGUMENTS_HEADER.title(): '1'})
     with pytest.raises(ValueError, match='reserved for session arguments'):

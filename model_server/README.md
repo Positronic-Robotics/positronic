@@ -79,7 +79,8 @@ if the model also accepts a keyword named `params`. On WebSocket and gRPC, the c
 `positronic-session-arguments: 1` when it has arguments. The server confirms with the same header
 in the WebSocket upgrade response or gRPC initial metadata. The client then sends one MessagePack
 message containing an `args` array and a `kwargs` map. The server reads it
-before starting preparation. A replacement session receives the same arguments.
+before starting preparation. Its size limit is 16 MiB including MessagePack framing. Set `argument_timeout_sec`
+on `ModelServer` to change the 30-second upload deadline. A replacement session receives the same arguments.
 
 `Model.preparation_cancelled` is a `threading.Event`. The server gives each preparation its own event, and
 sets it when the session can no longer open: its opener left, or the server stops. A preparation that waits

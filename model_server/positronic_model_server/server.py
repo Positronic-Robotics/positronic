@@ -114,13 +114,21 @@ class ModelServer:
     WAITING_INTERVAL_SEC = 5.0
 
     def __init__(
-        self, load_model: Callable[[], Model], *, idle_timeout_min: float | None = None, auth_token: str | None = None
+        self,
+        load_model: Callable[[], Model],
+        *,
+        idle_timeout_min: float | None = None,
+        auth_token: str | None = None,
+        argument_timeout_sec: float = 30,
     ):
         if auth_token is not None and not (auth_token and all('!' <= c <= '~' for c in auth_token)):
             raise ValueError('auth_token must be non-empty printable ASCII without spaces; pass None to serve open')
         if idle_timeout_min is not None and not 0 < idle_timeout_min < math.inf:
             raise ValueError('idle_timeout_min must be positive and finite, or None')
         self._load_model = load_model
+        if not 0 < argument_timeout_sec < math.inf:
+            raise ValueError('argument_timeout_sec must be positive and finite')
+        self._argument_timeout_sec = argument_timeout_sec
         self._auth_token = auth_token
         self._idle_seconds = None if idle_timeout_min is None else idle_timeout_min * 60
         self._model: Model | None = None
@@ -228,13 +236,30 @@ class ModelServer:
             raise
         await pending
 
+    async def _opening_arguments(self, conn: server_wire.ServerConnection) -> tuple[list[Any], dict[str, Any]]:
+        if conn.headers.get(wire.SESSION_ARGUMENTS_HEADER) != wire.SESSION_ARGUMENTS_VALUE:
+            return [], {}
+        try:
+            async with asyncio.timeout(self._argument_timeout_sec):
+                opening = await conn.receive()
+        except TimeoutError as error:
+            raise TimeoutError('Timed out waiting for session arguments') from error
+        match serialization.deserialise(opening):
+            case {protocol.ARGS: list() as args, protocol.KWARGS: dict() as kwargs}:
+                return args, kwargs
+            case _:
+                raise ValueError('Expected session arguments as an args array and a kwargs map')
+
     @asynccontextmanager
     async def _prepared_session(
-        self, conn: server_wire.ServerConnection, params: dict[str, Any], args: list[Any], kwargs: dict[str, Any]
-    ) -> AsyncIterator[tuple[Session, asyncio.Task[bytes]]]:
-        """The prepared session, and the receive of its first request."""
+        self, conn: server_wire.ServerConnection
+    ) -> AsyncIterator[tuple[Session, asyncio.Task[bytes], dict[str, Any]]]:
+        """The warm session, the receive of its first request, and the parameters used for preparation."""
         model = self._model
         assert model is not None
+        args, kwargs = await self._opening_arguments(conn)
+        requested = spec.parse_params(conn.query_params)
+        params = spec.resolve_params(model.parameters, requested)
         session: Session | None = None
         cancelled = threading.Event()
 
@@ -256,7 +281,9 @@ class ModelServer:
         try:
             await self._prepare(conn, prepare, cancelled, received)
             assert session is not None
-            yield session, received
+            args.clear()
+            kwargs.clear()
+            yield session, received, {keys.SESSION_PARAMS: requested, keys.EFFECTIVE_PARAMS: params}
         finally:
             # A receive that failed with no one to await it is retrieved here, so asyncio does not log it as lost.
             if not received.cancel() and not received.cancelled():
@@ -267,29 +294,14 @@ class ModelServer:
     async def _exchange_session(self, conn: server_wire.ServerConnection) -> None:
         model = self._model
         assert model is not None
-        requested = spec.parse_params(conn.query_params)
-        params = spec.resolve_params(model.parameters, requested)
         session_id = uuid4().hex
-        args, kwargs = [], {}
-        if conn.headers.get(wire.SESSION_ARGUMENTS_HEADER) == wire.SESSION_ARGUMENTS_VALUE:
-            try:
-                async with asyncio.timeout(30):
-                    opening = await conn.receive()
-            except TimeoutError as error:
-                raise TimeoutError('Timed out waiting for session arguments') from error
-            match serialization.deserialise(opening):
-                case {protocol.ARGS: list() as args, protocol.KWARGS: dict() as kwargs}:
-                    pass
-                case _:
-                    raise ValueError('Expected session arguments as an args array and a kwargs map')
-        async with self._prepared_session(conn, params, args, kwargs) as (session, received):
+        async with self._prepared_session(conn) as (session, received, parameters):
             metadata = {
                 **conn.served_address.meta,
                 **model.metadata,
                 **session.metadata,
                 keys.LOCAL_STACK: session.client_stack,
-                keys.SESSION_PARAMS: requested,
-                keys.EFFECTIVE_PARAMS: params,
+                **parameters,
                 keys.MODEL_SERVER_VERSION: version('positronic-model-server'),
             }
             await conn.send(

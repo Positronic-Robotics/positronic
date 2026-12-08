@@ -222,6 +222,18 @@ def test_arguments_are_confirmed_in_the_opening_headers_before_model_preparation
         assert message[protocol.STATUS] == protocol.ServerStatus.WAITING
 
 
+def test_invalid_query_is_reported_after_the_confirmed_argument_frame(start):
+    conn = start().connect(query='unknown=1', headers={wire.SESSION_ARGUMENTS_HEADER: '1'})
+    assert conn.response_headers(timeout=5)[wire.SESSION_ARGUMENTS_HEADER] == '1'
+    conn.send(serialization.serialise({protocol.ARGS: ['target'], protocol.KWARGS: {}}))
+    assert 'Unknown session parameters' in serialization.deserialise(conn.recv(timeout=5))[protocol.ERROR]
+
+
+def test_server_bounds_the_wait_for_an_argument_frame(start):
+    conn = start(argument_timeout_sec=0.1).connect(headers={wire.SESSION_ARGUMENTS_HEADER: '1'})
+    assert 'Timed out waiting for session arguments' in serialization.deserialise(conn.recv(timeout=5))[protocol.ERROR]
+
+
 def test_sessions_keep_parameters_history_and_native_results(start):
     running = start()
     first = running.session('scale=3')

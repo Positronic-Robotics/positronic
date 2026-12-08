@@ -562,6 +562,8 @@ class InferenceClient:
             if args or kwargs
             else None
         )
+        if opening_arguments is not None and len(opening_arguments) > wire.MAX_MESSAGE_BYTES:
+            raise ValueError(f'Serialized session arguments exceed the {wire.MAX_MESSAGE_BYTES}-byte message limit')
         return self._connect(
             self.connect_deadline,
             opening_arguments,

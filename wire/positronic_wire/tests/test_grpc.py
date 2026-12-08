@@ -4,6 +4,7 @@ import dataclasses
 import queue
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import cast
 from unittest.mock import MagicMock
 
@@ -256,6 +257,33 @@ def _manual_connection() -> tuple[_ManualChannel, client_grpc.GrpcClientConnecti
     """A connection whose channel the test drives by hand; the fake serves the members the connection uses."""
     channel = _ManualChannel()
     return channel, client_grpc.GrpcClientConnection(cast(grpc.Channel, channel), 'manual', ())
+
+
+def test_proxy_headers_preserve_a_cold_refusal_when_arguments_were_requested():
+    def refuse(requests, context):
+        context.send_initial_metadata((('x-request-id', 'test'),))
+        context.abort(grpc.StatusCode.UNAVAILABLE, 'backend is starting')
+
+    with ThreadPoolExecutor() as workers:
+        server = grpc.server(workers)
+        server.add_generic_rpc_handlers((
+            grpc.method_handlers_generic_handler(
+                client_grpc.SERVICE, {client_grpc.METHOD: grpc.stream_stream_rpc_method_handler(refuse)}
+            ),
+        ))
+        port = server.add_insecure_port('127.0.0.1:0')
+        server.start()
+        try:
+            address = wire.HostPortAddress('127.0.0.1', port, wire.SESSION_PATH, '')
+            conn = client_grpc.GrpcClientWire().dial(address, {wire.SESSION_ARGUMENTS_HEADER: '1'}, 5)
+            try:
+                with pytest.raises(wire.ConnectRefused) as refused:
+                    conn.response_headers(timeout=5)
+                assert refused.value.refusal is wire.Refusal.COLD
+            finally:
+                conn.close()
+        finally:
+            server.stop(0).wait()
 
 
 def test_waiting_for_opening_headers_has_its_own_deadline(monkeypatch):

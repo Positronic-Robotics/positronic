@@ -92,6 +92,7 @@ class GrpcClientConnection(wire.ClientConnection):
 
     def __init__(self, channel: grpc.Channel, target: str, metadata: tuple[tuple[str, str], ...]):
         self._target = target
+        self._expects_arguments = (wire.SESSION_ARGUMENTS_HEADER, wire.SESSION_ARGUMENTS_VALUE) in metadata
         self._channel = channel
         self._outbox: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
         self._inbox: queue.SimpleQueue[bytes | BaseException] = queue.SimpleQueue()
@@ -119,8 +120,11 @@ class GrpcClientConnection(wire.ClientConnection):
         try:
             headers = {k: v for k, v in self._responses.initial_metadata() or () if isinstance(v, str)}
             messages = iter(self._responses)
-            # A trailers-only refusal also reports empty headers. Advance the stream to surface its status.
-            if not headers and (first := next(messages, None)) is not None:
+            # A proxy can attach headers to a refusal. Only the server's acknowledgement permits an argument frame.
+            unconfirmed = (
+                self._expects_arguments and headers.get(wire.SESSION_ARGUMENTS_HEADER) != wire.SESSION_ARGUMENTS_VALUE
+            )
+            if (not headers or unconfirmed) and (first := next(messages, None)) is not None:
                 self._inbox.put(first)
             self._headers.set_result(headers)
             for message in messages:
