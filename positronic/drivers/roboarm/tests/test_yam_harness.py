@@ -13,7 +13,7 @@ import pytest
 from positronic import geom
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.tests import yam_harness as harness
-from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Source
+from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Source, _nearest_on_simplex
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.guard import YamGuard
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
@@ -66,6 +66,21 @@ def test_the_judge_measures_each_moving_body_and_no_camera_that_the_rigs_lack(ju
     bodies = {part.body for part in judge_model.parts}
     assert bodies == {f'link_{k}' for k in range(1, 7)} | {'left_finger', 'right_finger'}
     assert all(judge_model.model.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH for p in judge_model.parts for g in p.geoms)
+
+
+def test_a_flat_simplex_off_the_origin_gives_the_point_of_its_plane_nearest_to_the_origin():
+    """Rounding can make the 4-point simplex of GJK flat; the origin is then not inside it."""
+    square = [np.array([x, y, 1.0]) for x, y in ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0))]
+    nearest, held_by = _nearest_on_simplex(square)
+    np.testing.assert_allclose(nearest, [0.0, 0.0, 1.0])
+    assert len(held_by) == 1
+
+
+def test_a_simplex_around_the_origin_gives_the_origin():
+    corners = [np.array(p) for p in ((1.0, 0.0, -1.0), (-1.0, 1.0, -1.0), (-1.0, -1.0, -1.0), (0.0, 0.0, 1.0))]
+    nearest, held_by = _nearest_on_simplex(corners)
+    np.testing.assert_array_equal(nearest, np.zeros(3))
+    assert len(held_by) == 4
 
 
 def test_with_no_guard_a_target_across_the_mid_plane_takes_the_arm_past_it(judge_model):
@@ -133,13 +148,14 @@ CLEAN_WEIGHTS = (3, 2, 0, 0, 0, 0, 0, 1)
 
 @dataclasses.dataclass(frozen=True)
 class _StreamStep:
-    """A streamed step: when the joints before it went out, when it went out, both joints, whether the stream ramped,
-    and whether the guard changed the step."""
+    """A streamed step: when the joints before it went out, when it went out, both joints, the target it stepped
+    toward, whether the stream ramped, and whether the guard changed the step."""
 
     from_s: float
     at_s: float
     sent: np.ndarray
     taken: np.ndarray
+    target: np.ndarray
     ramped: bool
     guard_changed: bool
 
@@ -152,7 +168,8 @@ def _record_stream_steps(monkeypatch) -> list[_StreamStep]:
         sent, from_s, ramped = arm._setpoint.q.copy(), arm._sent_at, arm._ramping
         changed.clear()
         step_toward(arm, target, grip, receipt)
-        steps.append(_StreamStep(from_s, arm._sent_at, sent, arm._setpoint.q.copy(), ramped, any(changed)))
+        taken = arm._setpoint.q.copy()
+        steps.append(_StreamStep(from_s, arm._sent_at, sent, taken, np.array(target), ramped, any(changed)))
 
     def watched(guard, sent, read, target, dt):
         out = guard_step(guard, sent, read, target, dt)
@@ -165,9 +182,10 @@ def _record_stream_steps(monkeypatch) -> list[_StreamStep]:
 
 
 def _ramp_speed_changes(steps: list[_StreamStep]) -> list[float]:
-    """For each ramped step that the guard left whole, how far its speed change goes past the acceleration cap. The
-    speed of a step is its travel over its tick, counted up to ``CATCH_UP_S``; a longer tick holds the joints. The
-    first step of a ramp may brake harder, down to the speed that stops on its target."""
+    """For each ramped step, and each step after a ramp ends, that the guard left whole: how far its speed change goes
+    past the acceleration cap. The speed of a step is its travel over its tick, counted up to ``CATCH_UP_S``; a longer
+    tick holds the joints. The first step of a ramp may brake harder, down to the speed that stops on its target. The
+    step after a ramp ends counts one control tick at least, as the chain takes a setpoint once a control tick."""
     excess, before, before_at, before_ramped = [], np.zeros(6), None, False
     for step in steps:
         tick = step.at_s - step.from_s
@@ -186,6 +204,9 @@ def _ramp_speed_changes(steps: list[_StreamStep]) -> list[float]:
                 excess.append(float(np.max(np.abs(speed - start))) - limit)
             else:
                 excess.append(float(np.max(np.abs(speed)) - np.max(np.abs(start))) - limit)
+        elif before_ramped and not rest and not step.guard_changed:
+            limit = JOINT_ACCEL_CAP_RAD_S2 * max(counted, 1 / yam._CONTROL_HZ)
+            excess.append(float(np.max(np.abs(speed - start))) - limit)
         before, before_at, before_ramped = speed, step.at_s, step.ramped
     return excess
 
@@ -203,8 +224,18 @@ def test_a_ramp_keeps_the_acceleration_cap_on_every_tick_of_a_random_case(seed, 
     assert max(_ramp_speed_changes(steps), default=0.0) <= 1e-6
 
 
+def _step_of_main(step: _StreamStep) -> np.ndarray:
+    """The joints that a stream with no ramp sends: toward the target at the speed cap, counting one tick at most."""
+    toward = step.target - step.sent
+    farthest = float(np.max(np.abs(toward)))
+    max_step = JOINT_SPEED_CAP_RAD_S * min(step.at_s - step.from_s, 1 / yam._CONTROL_HZ)
+    return step.target if farthest <= max_step else step.sent + toward * (max_step / farthest)
+
+
 @pytest.mark.parametrize('seed', range(CASES))
-def test_a_random_stream_with_no_refused_or_cut_target_never_ramps(seed, monkeypatch):
+def test_a_random_stream_with_no_refused_or_cut_target_steps_as_a_stream_with_no_ramp(seed, monkeypatch):
     steps = _record_stream_steps(monkeypatch)
     harness.run_case(_random_ticks(harness.random_case(seed, weights=CLEAN_WEIGHTS)), base_pose=harness.RIGHT_MOUNT)
-    assert steps and not any(step.ramped for step in steps)
+    assert steps
+    for step in steps:
+        np.testing.assert_array_equal(step.taken, _step_of_main(step))

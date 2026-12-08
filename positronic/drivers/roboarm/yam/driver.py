@@ -542,10 +542,10 @@ class _Arm(DriverRun[command.CommandType]):
     def command_step_toward(self, target: np.ndarray, grip: float, receipt: CommandReceipt | None = None) -> None:
         """Command the grip, and the joints toward ``target`` as far as the speed cap allows since the last joints
         sent, counting at most one tick: a late tick does not catch up. After a refused or cut target or a held step,
-        the acceleration cap holds as well until a step lands on its target at a speed that can stop in the next tick,
-        and a late tick catches up ``_RAMP_CATCH_UP_TICKS`` at most. A ramp starts at the speed of the last step, as
-        low as it must be to stop on ``target``. A tick later than the catch-up counts as a hold: the chain kept the
-        joints, so the ramp starts again from rest. ``receipt`` is of the command that asked for ``target``."""
+        the acceleration cap holds as well until a step lands on its target at a speed that can stop in one control
+        tick, and a late tick catches up ``_RAMP_CATCH_UP_TICKS`` at most. A ramp starts at the speed of the last
+        step, as low as it must be to stop on ``target``. A tick later than the catch-up counts as a hold: the chain
+        kept the joints, so the ramp starts again from rest. ``receipt`` is of the command that asked for ``target``."""
         if self._setpoint is None:
             raise RuntimeError('the chain has received no joints to step from')
         sent, ramping, speeds = self._setpoint.q, self._ramping, self._stream_speeds
@@ -573,7 +573,7 @@ class _Arm(DriverRun[command.CommandType]):
         settled = (
             np.array_equal(taken, target)
             and not np.array_equal(sent, target)
-            and np.max(np.abs(self._stream_speeds)) <= self._MAX_STREAMED_JOINT_ACCEL_RAD_S2 * dt
+            and np.max(np.abs(self._stream_speeds)) <= self._MAX_STREAMED_JOINT_ACCEL_RAD_S2 / _CONTROL_HZ
         )
         held = np.array_equal(taken, sent) and not np.array_equal(joints, sent)
         self._ramping, self._ramped = held or (ramping and not settled), ramping

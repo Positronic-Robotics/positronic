@@ -1129,6 +1129,40 @@ def test_a_ramp_that_reaches_a_near_target_at_speed_brakes_within_the_accelerati
     np.testing.assert_allclose(asked[-1], near, atol=1e-12)
 
 
+def test_a_ramp_that_lands_at_speed_after_a_late_tick_stops_within_the_acceleration_cap_on_the_next_quick_tick():
+    rig = Rig(park_after_idle_s=10.0)
+    rig.raise_arm()
+    sent_at = []
+    command_joint_pos = rig.vendor.command_joint_pos
+
+    def timed(joint_pos):
+        sent_at.append(rig.clock.now())
+        command_joint_pos(joint_pos)
+
+    rig.vendor.command_joint_pos = timed
+    _refuse_a_command(rig)
+    rig.commands.push(command.JointPosition(RAISED + np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])))
+    rig.tick(0.02)  # the ramp is at speed
+    last, before = _asked(rig)[-1], _asked(rig)[-2]
+    speed = (last - before) * yam._CONTROL_HZ
+    late = 0.0195
+    # A 19.5 ms step lands on this target at 0.126 rad/s, more than one control tick of the cap stops from
+    landing = speed - np.sign(speed) * yam._Arm._MAX_STREAMED_JOINT_ACCEL_RAD_S2 * late
+    near = last + landing * late
+    rig.commands.push(command.JointPosition(near))
+    for _ in range(100):
+        rig.clock.advance(0.0095)  # the loop wakes 9.5 ms late, and its next tick comes 0.5 ms later
+        rig.tick()
+    asked, gaps = _asked(rig)[-len(sent_at) :], np.diff(sent_at)
+    speeds = np.diff(asked, axis=0) / gaps[:, None]
+    assert np.max(np.abs(speeds)) == pytest.approx(0.36)
+    # The chain takes a setpoint once a control tick, so a speed change counts one control tick at least
+    accel = np.max(np.abs(np.diff(speeds, axis=0)), axis=1) / np.maximum(gaps[1:], 1 / yam._CONTROL_HZ)
+    assert np.max(accel) <= yam._Arm._MAX_STREAMED_JOINT_ACCEL_RAD_S2 * (1 + 1e-6)
+    np.testing.assert_allclose(asked[-1], near, atol=1e-12)
+    rig.loop.close()
+
+
 def test_a_stream_after_a_refused_command_changes_the_joint_speed_within_the_acceleration_cap_after_late_ticks(
     monkeypatch,
 ):
