@@ -108,7 +108,8 @@ class InferenceSession:
         self._sent_on_conn = False
         self._infer_timeout = infer_timeout
         self._reopen = reopen
-        ready = self._handshake(ready_by)
+        self.ready_by = ready_by
+        ready = self._handshake()
         self._protocol = resolve_version(
             {**legacy_protocol.VERSIONS, protocol.ProtocolVersion.V3.value: Version(protocol.ProtocolVersion.V3)},
             ready.get(protocol.PROTOCOL_VERSION, 1),
@@ -156,17 +157,17 @@ class InferenceSession:
     def wire_timing(self, value: Mapping[str, float]) -> None:
         self._timings.wire = value
 
-    def _handshake(self, ready_by: float, timeout_per_message: float = STATUS_UPDATE_TIMEOUT_S) -> dict[str, Any]:
+    def _handshake(self, timeout_per_message: float = STATUS_UPDATE_TIMEOUT_S) -> dict[str, Any]:
         """Receive status updates until server is ready.
 
         The server must send an update at least every ``timeout_per_message`` seconds. No wait for an update
-        lasts past ``ready_by``, so a server that reports loading for ever, or says nothing, is left there. A
-        status that states a hold moves ``ready_by`` to one update wait past the end of the hold, up to
+        lasts past ``self.ready_by``, so a server that reports loading for ever, or says nothing, is left there. A
+        status that states a hold moves ``self.ready_by`` to one update wait past the end of the hold, up to
         ``MAX_STATED_HOLD_S`` from the start of the handshake.
         """
         longest_hold_by = time.monotonic() + MAX_STATED_HOLD_S
         while True:
-            wait = min(timeout_per_message, time_left(ready_by))
+            wait = min(timeout_per_message, time_left(self.ready_by))
             try:
                 raw = self._conn.recv(timeout=wait)
                 response = serialization.deserialise(raw)
@@ -193,8 +194,8 @@ class InferenceSession:
             logger.info(f'Server status: [{status}] {message}')
             if (hold_left := response.get(protocol.HOLD_LEFT_S)) is not None:
                 hold_by = time.monotonic() + hold_left + timeout_per_message
-                ready_by = max(ready_by, min(hold_by, longest_hold_by))
-            if time_left(ready_by) <= 0:
+                self.ready_by = max(self.ready_by, min(hold_by, longest_hold_by))
+            if time_left(self.ready_by) <= 0:
                 raise TimeoutError('Server was not ready in the time left to connect')
 
     @property
@@ -566,7 +567,7 @@ class InferenceClient:
         its discard signal during startup. Standalone callers can supply ``cancelled``. The client checks before each
         attempt, every ``CANCEL_POLL_S`` of each pause, and before returning an open session. A discard raises
         ``SessionOpeningCancelled``. An attempt in flight finishes first, and its dial waits ``open_timeout`` at most.
-        A ready session gets at most one cancellation poll interval, within the opening deadline, to acknowledge close.
+        A ready session gets at most one cancellation poll interval, within its ``ready_by``, to acknowledge close.
         """
         opening_arguments = (
             serialization.serialise({protocol.ARGS: args, protocol.KWARGS: dict(kwargs or {})})
@@ -618,7 +619,7 @@ class InferenceClient:
                 raise self._opening_cancelled(last_refusal) from last_refusal
         except BaseException:
             try:
-                session._end_session(min(deadline, time.monotonic() + CANCEL_POLL_S))
+                session._end_session(min(session.ready_by, time.monotonic() + CANCEL_POLL_S))
             except (OSError, wire.PeerDisconnected):
                 # Preserve the discard or the error reading its signal.
                 logger.exception('Could not close the discarded connection to %s', self.session_url)

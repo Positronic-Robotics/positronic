@@ -409,6 +409,23 @@ class TestAHoldThatTheServerStates:
             InferenceClient(_FakeWire(conn), _ADDRESS, connect_deadline=15.0).new_session()
         assert fake_clock.now == STATUS_UPDATE_TIMEOUT_S
 
+    def test_a_discard_after_a_held_opening_waits_for_the_acknowledgement(self, fake_clock):
+        """The server holds for 60 s and is ready at 40 s, past the connect deadline. The caller then discards it."""
+        end = {protocol.SESSION_ID: 'held', protocol.END_SESSION: True}
+        ack_s = CANCEL_POLL_S / 2
+        conn = fake_clock.connection(
+            (0.0, _waiting(60.0)),
+            (20.0, _waiting(40.0)),
+            (20.0, _ready('held')),
+            (ack_s, legacy_protocol.serialise(end)),
+        )
+        with patch.object(conn, 'recv', wraps=conn.recv) as recv, pytest.raises(SessionOpeningCancelled):
+            InferenceClient(_FakeWire(conn), _ADDRESS, connect_deadline=15.0).new_session(
+                lambda: fake_clock.now >= 40.0
+            )
+        assert recv.call_count == 4
+        assert fake_clock.now == 40.0 + ack_s
+
 
 class TestAHostNameThatDoesNotResolve:
     """A resolver with no answer for the host name gets a limit of its own on the retries, not the deadline."""
