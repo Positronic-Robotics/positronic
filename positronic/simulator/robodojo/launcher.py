@@ -32,7 +32,23 @@ _ROBODOJO_CONSTRAINTS = Path(__file__).parent / 'robodojo_constraints.txt'
 _ROBODOJO_OVERRIDES = Path(__file__).parent / 'robodojo_overrides.txt'
 _ASSETS_REPO = 'RoboDojo-Benchmark/RoboDojo'
 _ASSETS_REVISION = '7289160159f99f9a65d3dc56921b053e14676326'
+# The scenes, objects, robots and layouts; the dataset's demonstrations and checkpoints stay out.
+_ASSETS_FOLDER = 'Assets'
+# The files of the asset folder at the revision, as the fetch counts them.
+_ASSETS_FILES = 15018
 _FETCH_SCRIPT = Path(__file__).parent / 'fetch_assets.py'
+
+
+def _fetched_assets(src: Path) -> int:
+    """The number of files of the asset folder at the revision that a finished download put in ``src``."""
+    # huggingface_hub writes the record of a file, with the revision on its first line, after the file is in place.
+    records = src / '.cache' / 'huggingface' / 'download' / _ASSETS_FOLDER
+    return sum(
+        1
+        for record in records.rglob('*.metadata')
+        if record.read_text().split('\n', 1)[0] == _ASSETS_REVISION
+        and (src / _ASSETS_FOLDER / record.relative_to(records).with_suffix('')).is_file()
+    )
 
 
 def _install(src: Path) -> Path:
@@ -53,8 +69,6 @@ def _install(src: Path) -> Path:
     # The cuRobo install runs without build isolation, so its build tools must be in the venv.
     build_deps = ('setuptools', 'setuptools_scm', 'wheel')
     curobo_extra = 'cu12'
-    # The scenes, objects, robots and layouts; the dataset's demonstrations and checkpoints stay out.
-    assets = 'Assets'
     # Over Xet, each file asks the hub's API for a token, and the API limits an anonymous client to a few hundred
     # requests in 5 minutes. A plain HTTP download counts against a higher limit.
     hub_no_xet = {'HF_HUB_DISABLE_XET': '1'}
@@ -77,13 +91,21 @@ def _install(src: Path) -> Path:
     isaaclab = sorted(setup.parent for setup in (src / isaaclab_dir / 'source').glob('*/setup.py'))
     install([*pins, *(arg for package in isaaclab for arg in ('-e', str(package)))])
     install([*pins, '-e', f'{src / curobo_dir}[{curobo_extra}]', '--no-build-isolation'])
-    # RoboDojo's requirements hold ``huggingface_hub``, so its interpreter fetches the assets.
-    subprocess.run(
-        [str(python), str(_FETCH_SCRIPT), _ASSETS_REPO, _ASSETS_REVISION, assets, str(src)],
-        cwd=str(src),
-        env={**os.environ, **hub_no_xet},
-        check=True,
-    )
+    # The fetch lists the asset folder on the hub, so a start with each asset in place needs no network.
+    if _fetched_assets(src) != _ASSETS_FILES:
+        # RoboDojo's requirements hold ``huggingface_hub``, so its interpreter fetches the assets.
+        subprocess.run(
+            [str(python), str(_FETCH_SCRIPT), _ASSETS_REPO, _ASSETS_REVISION, _ASSETS_FOLDER, str(src)],
+            cwd=str(src),
+            env={**os.environ, **hub_no_xet},
+            check=True,
+        )
+        fetched = _fetched_assets(src)
+        if fetched != _ASSETS_FILES:
+            raise RuntimeError(
+                f'the fetch put {fetched} files of {_ASSETS_REPO}/{_ASSETS_FOLDER} at {_ASSETS_REVISION} in {src}, '
+                f'and the launcher expects {_ASSETS_FILES}'
+            )
     subprocess.run([str(python), str(robot_configs)], cwd=str(src), check=True)
     return python
 

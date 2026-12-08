@@ -1,5 +1,6 @@
 """What the launcher installs, fetches and hands its env-server subprocess."""
 
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -7,10 +8,24 @@ import pytest
 
 from positronic.simulator.robodojo import launcher
 
+_ASSETS = ('Scenes/kitchen/table.usd', 'Robots/x5/curobo_tmp.yml')
+
+
+# rules-allow: hardcoded-keys — the test writes the records that huggingface_hub writes to a local dir.
+def _write_assets(src: Path, names: tuple[str, ...] = _ASSETS, revision: str = launcher._ASSETS_REVISION) -> None:
+    """Write ``names`` under ``src/Assets`` with the records of a finished download of each at ``revision``."""
+    for name in names:
+        asset = src / 'Assets' / name
+        record = src / '.cache' / 'huggingface' / 'download' / 'Assets' / f'{name}.metadata'
+        for path in (asset, record):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        asset.write_text('')
+        record.write_text(f'{revision}\netag\n0\n')
+
 
 @pytest.fixture
-def spawned(monkeypatch, tmp_path):
-    """The commands, the installs and the server process of one ``_spawn``."""
+def spawn(monkeypatch, tmp_path):
+    """Run one ``_spawn``, where the fetch does ``fetch`` to the checkout; return its commands, installs and server."""
     runs: list[SimpleNamespace] = []
     installs: list[tuple[list[str], dict]] = []
     server: dict = {}
@@ -21,23 +36,36 @@ def spawned(monkeypatch, tmp_path):
     (isaaclab / 'docs').mkdir()
     monkeypatch.setattr(launcher, 'ROBODOJO_SRC', tmp_path)
     monkeypatch.setattr(launcher, '_ROBODOJO_CACHE', tmp_path / 'cache')
+    monkeypatch.setattr(launcher, '_ASSETS_FILES', len(_ASSETS))
     monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: tmp_path)
     monkeypatch.setattr(launcher, 'ensure_venv', lambda venv, python: venv / 'bin' / 'python')
     monkeypatch.setattr(
         launcher, 'uv_pip_install', lambda venv, args, cwd=None: installs.append((list(args), {'cwd': cwd}))
     )
-    monkeypatch.setattr(
-        launcher,
-        'subprocess',
-        SimpleNamespace(
-            run=lambda command, **kwargs: runs.append(
+
+    def spawn_once(fetch: Callable[[Path], None] = _write_assets) -> SimpleNamespace:
+        def run(command, **kwargs):
+            runs.append(
                 SimpleNamespace(command=[str(part) for part in command], cwd=kwargs.get('cwd'), env=kwargs.get('env'))
-            ),
-            Popen=lambda command, **kwargs: server.update(command=command, **kwargs),
-        ),
-    )
-    launcher._spawn('localhost', 4242)
-    return SimpleNamespace(runs=runs, installs=installs, server=server, src=tmp_path)
+            )
+            if str(launcher._FETCH_SCRIPT) in runs[-1].command:
+                fetch(tmp_path)
+
+        monkeypatch.setattr(
+            launcher,
+            'subprocess',
+            SimpleNamespace(run=run, Popen=lambda command, **kwargs: server.update(command=command, **kwargs)),
+        )
+        launcher._spawn('localhost', 4242)
+        return SimpleNamespace(runs=runs, installs=installs, server=server, src=tmp_path)
+
+    return spawn_once
+
+
+@pytest.fixture
+def spawned(spawn):
+    """The commands, the installs and the server process of one ``_spawn`` on a checkout with no assets."""
+    return spawn()
 
 
 def _files(args: list[str], option: tuple[str, ...]) -> set[str]:
@@ -92,8 +120,12 @@ def test_the_submodules_follow_the_pinned_checkout(spawned):
     assert update[-2:] == [str(Path('third_party') / 'IsaacLab'), str(Path('third_party') / 'curobo')]
 
 
+def _fetches(spawned) -> list[SimpleNamespace]:
+    return [run for run in spawned.runs if str(launcher._FETCH_SCRIPT) in run.command]
+
+
 def _fetch(spawned) -> SimpleNamespace:
-    (fetch,) = [run for run in spawned.runs if str(launcher._FETCH_SCRIPT) in run.command]
+    (fetch,) = _fetches(spawned)
     return fetch
 
 
@@ -101,6 +133,41 @@ def test_the_assets_come_from_the_pinned_revision_into_the_checkout(spawned):
     fetch = _fetch(spawned).command
 
     assert fetch[-4:] == [launcher._ASSETS_REPO, launcher._ASSETS_REVISION, 'Assets', str(spawned.src)]
+
+
+def test_a_start_with_the_pinned_assets_on_disk_fetches_nothing(spawn, tmp_path):
+    _write_assets(tmp_path)
+
+    spawned = spawn()
+
+    assert _fetches(spawned) == []
+    assert spawned.server
+
+
+def _a_missing_file(src: Path) -> None:
+    _write_assets(src, _ASSETS[:1])
+
+
+def _a_file_of_another_revision(src: Path) -> None:
+    _write_assets(src, _ASSETS[:1])
+    _write_assets(src, _ASSETS[1:], revision='0' * 40)
+
+
+def _a_record_with_no_file(src: Path) -> None:
+    _write_assets(src)
+    (src / 'Assets' / _ASSETS[0]).unlink()
+
+
+@pytest.mark.parametrize('write_partial', [_a_missing_file, _a_file_of_another_revision, _a_record_with_no_file])
+def test_a_start_with_part_of_the_assets_fetches_them(spawn, tmp_path, write_partial):
+    write_partial(tmp_path)
+
+    assert len(_fetches(spawn())) == 1
+
+
+def test_a_fetch_that_leaves_part_of_the_assets_fails(spawn):
+    with pytest.raises(RuntimeError, match=launcher._ASSETS_REVISION):
+        spawn(fetch=lambda src: _write_assets(src, _ASSETS[:1]))
 
 
 # rules-allow: hardcoded-keys — the assertion spells the variable that huggingface_hub reads.
