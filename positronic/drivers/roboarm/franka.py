@@ -703,12 +703,8 @@ class _Arm(DriverRun[command.CommandType]):
         """Run the vendor's error recovery. NOT_CLEARED with no connection: only the Desk step reaches the arm then."""
         if not self.connected:
             return RecoveryOutcome.NOT_CLEARED
-        return RecoveryOutcome.CLEARED if self.recover_from_errors() else RecoveryOutcome.NOT_CLEARED
-
-    def recover_from_errors(self) -> bool:
-        """Run libfranka's error recovery, which leaves the arm where it stopped, off the target committed before."""
-        self._holds_committed_target = False
-        return self.robot.recover_from_errors()
+        self._holds_committed_target = False  # the recovery leaves the arm where it stopped
+        return RecoveryOutcome.CLEARED if self.robot.recover_from_errors() else RecoveryOutcome.NOT_CLEARED
 
     def forget_missed_target(self) -> None:
         """Read AVAILABLE again after a move that missed: a cleared fault leaves the arm holding where it is."""
@@ -726,7 +722,7 @@ class _Arm(DriverRun[command.CommandType]):
         if not self._refused or not self.safe_inputs.confirmed_clear:
             return
         logger.info('The arm is rejecting moves; clearing the fault it holds before it takes another')
-        if not self.recover_from_errors():
+        if self.recover() is RecoveryOutcome.NOT_CLEARED:
             raise RuntimeError(
                 'the arm holds a fault that rejects every move, and the recovery did not clear it: '
                 'clear the error in Desk, then start the run again'
@@ -766,7 +762,7 @@ class _Arm(DriverRun[command.CommandType]):
                 st = self.robot.state()
             self.publish(st, RobotStatus.BUSY)
             if st.error != 0 and not at_teardown:
-                self.recover_from_errors()
+                self.recover()
             return self.limiter.wait()
 
         try:
@@ -934,7 +930,7 @@ class _Arm(DriverRun[command.CommandType]):
         """Move the arm to ``_PARK_JOINTS``, logging a failure rather than raising it."""
         try:
             logger.info('Moving the arm to the park pose')
-            self.recover_from_errors()
+            self.recover()
             # The park pose is a long way off, and only the native law shapes the reference on the way there.
             yield from self.move_to(_PARK_JOINTS, None, at_teardown=at_teardown)
         # rules-allow: swallowed-error — a failed park reads ERROR on the arm and ends neither run nor shutdown
@@ -1379,9 +1375,9 @@ class Robot(pimm.ControlSystem):
             arm.disconnect(exc)
             self._lock_open_brakes(session, brakes)
             raise
-        cleared = arm.recover_from_errors()
-        logger.info(f'After Desk prepared the arm, recover_from_errors returned {cleared}')
-        return RecoveryOutcome.CLEARED if cleared else RecoveryOutcome.NOT_CLEARED
+        outcome = arm.recover()
+        logger.info(f'After Desk prepared the arm, the recovery returned {outcome.name}')
+        return outcome
 
     @staticmethod
     def _safe_to_prepare(arm: _Arm) -> bool:
