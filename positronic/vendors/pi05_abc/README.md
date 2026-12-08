@@ -114,10 +114,9 @@ each training sample also commits the first d actions of its chunk, d from 0 to 
 inputs and carry no loss (training-time real-time chunking, [arXiv 2512.05964](https://arxiv.org/abs/2512.05964)).
 
 `abc11_last_command_rtc` serves such a checkpoint. The codec sends the commands of the plan after the held one, clamped
-as the last command, and the durations of the client's completed calls. For each session the server keeps the last 10
-durations. It commits the first d planned commands, where d is the longest of those durations in actions, rounded up,
-and at most 20 and the plan length. The author's server takes them as `action_prefix` and `prefix_length` with its
-flag `--action-prefix`. The model keeps those actions fixed and predicts the rest of the chunk after them. When the
+as the last command, and the durations of the client's completed calls. The server commits as many of them as the arm
+plays during the recent calls of the session (`CommittedLength` in `server.py`). The author's server takes them as
+`action_prefix` and `prefix_length` with its flag `--action-prefix`. The model keeps those actions fixed and predicts the rest of the chunk after them. When the
 answer arrives within d actions, the arm switches to the new chunk inside the committed actions, so the join has no
 jump. The first request of a session has no plan and commits nothing.
 
