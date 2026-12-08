@@ -51,12 +51,14 @@ class Rollout:
     ``runtime.start(policy)``. The policy supplies its own dependencies.
     A ``writer`` of ``None`` records nothing. ``max_real_time_factor`` is the most seconds the trial's clock advances
     per wall second; ``None`` lets a sim run as fast as the machine allows, and a real rig ignores it.
+    ``cancelled`` lets a caller withdraw this attempt while its remote session is opening.
     """
 
     task: Task
     policy: Policy
     writer: DatasetWriter | None
     max_real_time_factor: float | None = None
+    cancelled: Callable[[], bool] | None = None
 
 
 # The schedule's entries of the policy's metadata that the episode span carries, by span attribute.
@@ -1014,6 +1016,7 @@ class Harness(pimm.ControlSystem):
             simulated=self._embodiment.simulated,
             charge=task.inference_charge,
             max_real_time_factor=rollout.max_real_time_factor,
+            cancelled=rollout.cancelled,
         )
         # Start the policy in the scope, so that the calls it submits before its first step count too.
         with self._telemetry.counting_encodes():

@@ -491,6 +491,9 @@ class Answer(ABC, Generic[T]):
 ```python
 # One runtime shared by the runs in an episode.
 class Runtime(ABC):
+    # Optional live signal supplied by the caller, shared with nested runs.
+    cancelled: Callable[[], bool] | None = None
+
     def set_metadata(self, name: str, value: Any) -> None: ...
 
     @property

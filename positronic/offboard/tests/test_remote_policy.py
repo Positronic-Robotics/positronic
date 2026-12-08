@@ -458,7 +458,6 @@ class TestACancelledSessionOpening:
     def test_a_cancel_ends_a_remote_run_whose_session_is_still_opening(self, never_accepting_port):
         """The first dial runs out its open timeout; the cancel then ends the 1 s pause after it."""
         policy = RemotePolicy('websocket', _address('localhost', never_accepting_port), open_timeout=0.2)
-        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
         asked = []
 
         def cancelled() -> bool:
@@ -466,8 +465,9 @@ class TestACancelledSessionOpening:
             return len(asked) > 1
 
         started = time.monotonic()
-        with pytest.raises(SessionOpeningCancelled):
-            runtime.start(policy, cancelled=cancelled)
+        with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE, cancelled=cancelled)) as runtime:
+            with pytest.raises(SessionOpeningCancelled):
+                runtime.start(policy)
 
         assert time.monotonic() - started < 1.0
 

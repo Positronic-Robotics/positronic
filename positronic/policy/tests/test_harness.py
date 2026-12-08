@@ -570,6 +570,23 @@ def test_a_return_that_is_not_a_policy_end_fails_the_episode(episode_harness, re
         _until_answered(h, answer)
 
 
+def test_nested_policy_reads_the_current_rollouts_cancellation_at_startup(episode_harness):
+    h = episode_harness
+    observed = []
+
+    class ReadCancellation(Policy):
+        def run(self, runtime):
+            observed.append(runtime.cancelled is not None and runtime.cancelled())
+            yield
+            return PolicyEnd.COMPLETE
+
+    policy = Dagger(ReadCancellation(), Hold())
+    h.observation.emit(1)
+    for cancelled in (lambda: True, None):
+        _until_answered(h, h.caller(Rollout(Task('test', None), policy, None, cancelled=cancelled)))
+    assert observed == [True, False]
+
+
 @pytest.mark.parametrize('failure', ['startup', 'policy', 'conversion'])
 def test_a_failed_episode_closes_the_generator_answers_its_call_and_the_next_call_runs(episode_harness, failure):
     h = episode_harness

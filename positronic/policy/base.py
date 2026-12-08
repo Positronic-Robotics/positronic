@@ -87,6 +87,9 @@ class Runtime(ABC):
     At episode shutdown, drain submitted work before closing live generators whose resources it may use.
     """
 
+    # The caller's live cancellation signal for this episode. None when the caller provides none.
+    cancelled: Callable[[], bool] | None = None
+
     @abstractmethod
     def set_metadata(self, name: str, value: Any) -> None:
         """Write a deep copy of an episode value on the control thread, replacing any value at this name."""

@@ -193,6 +193,7 @@ class ExecutionRuntime(Runtime):
     def __init__(self, runtime: Runtime, *, max_in_flight: int = DEFAULT_MAX_IN_FLIGHT):
         check_positive_int(max_in_flight, 'max_in_flight')
         self._runtime = runtime
+        self.cancelled = runtime.cancelled
         self._limit = max_in_flight
         self._workers = ThreadPoolExecutor(max_workers=max_in_flight, thread_name_prefix='policy-fn')
         self._closed = False
@@ -286,7 +287,9 @@ class Executor(Runtime):
         charge: InferenceCharge,
         max_real_time_factor: float | None = None,
         max_in_flight: int = DEFAULT_MAX_IN_FLIGHT,
+        cancelled: Callable[[], bool] | None = None,
     ) -> None:
+        self.cancelled = cancelled
         self._clock = clock
         self._simulated = simulated
         self._charge = charge
