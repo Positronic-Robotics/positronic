@@ -398,18 +398,6 @@ NO_SPEED_CAP = 'The panda sim moves a joint past v_max·dt in a tick'
 NO_ACCELERATION_CAP = 'The panda sim has no acceleration cap'
 
 
-def _speed_limits_rad_s() -> np.ndarray:
-    """The joint speed limits of the panda model."""
-    model = bundled_panda_model()
-    urdf = ET.fromstring(model[roboarm_keys.URDF])
-    speeds = {
-        joint.attrib['name']: float(limit.attrib['velocity'])
-        for joint in urdf.iter('joint')
-        if (limit := joint.find('limit')) is not None
-    }
-    return np.array([speeds[name] for name in model[roboarm_keys.JOINT_NAMES]])
-
-
 def _turned(rest: geom.Transform3D, turn_rad: float) -> geom.Transform3D:
     turned = geom.Rotation.from_euler([0.0, 0.0, turn_rad]).as_rotation_matrix @ rest.translation
     return geom.Transform3D(turned, rest.rotation)
@@ -492,6 +480,18 @@ def pose_return() -> PoseReturn:
 
 def test_a_joint_target_return_ends_at_the_joints_back_in_reach(joint_return):
     np.testing.assert_allclose(joint_return.ticks.sent[-1], joint_return.back, atol=SAME_JOINT_RAD)
+
+
+def _speed_limits_rad_s() -> np.ndarray:
+    """The joint speed limits of the panda model."""
+    model = bundled_panda_model()
+    urdf = ET.fromstring(model[roboarm_keys.URDF])
+    speeds = {
+        joint.attrib['name']: float(limit.attrib['velocity'])
+        for joint in urdf.iter('joint')
+        if (limit := joint.find('limit')) is not None
+    }
+    return np.array([speeds[name] for name in model[roboarm_keys.JOINT_NAMES]])
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=NO_SPEED_CAP)

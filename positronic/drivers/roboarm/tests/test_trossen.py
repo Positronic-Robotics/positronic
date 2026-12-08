@@ -1189,25 +1189,11 @@ SAME_POINT_M = 0.005
 NO_ACCELERATION_CAP = 'The Trossen driver has no acceleration cap on a streamed step'
 
 
-def _speed_cap_rad_s() -> np.ndarray:
-    limits = FakeArm().get_joint_limits()[:ARM]
-    return np.array([limit.velocity_max for limit in limits]) * trossen_driver._COMMANDED_SHARE
-
-
 def _pose(turn_rad: float = 0.0, xyz: tuple[float, float, float] | None = None) -> geom.Transform3D:
     """The pose of the grip at home, turned about the base axis by ``turn_rad``, or moved to ``xyz``."""
     home = TrossenKinematics().fk(HOME)
     turned = geom.Rotation.from_euler([0.0, 0.0, turn_rad]).as_rotation_matrix @ home.translation
     return geom.Transform3D(turned if xyz is None else np.array(xyz), home.rotation)
-
-
-def _return_joints() -> tuple[np.ndarray, np.ndarray]:
-    kin = TrossenKinematics()
-    held = kin.ik(_pose(HOLD_TURN_RAD), HOME)
-    back = None if held is None else kin.ik(_pose(RETURN_TURN_RAD), held)
-    if held is None or back is None:
-        raise ValueError('the arm reaches no joints at the held or the return pose')
-    return held, back
 
 
 def _tick(loop, clock: MockClock) -> None:
@@ -1236,6 +1222,15 @@ def _sent(held: command.CommandType, far: command.CommandType, back: command.Com
     return reach_return.Ticks(times[inside], sent[inside])
 
 
+def _return_joints() -> tuple[np.ndarray, np.ndarray]:
+    kin = TrossenKinematics()
+    held = kin.ik(_pose(HOLD_TURN_RAD), HOME)
+    back = None if held is None else kin.ik(_pose(RETURN_TURN_RAD), held)
+    if held is None or back is None:
+        raise ValueError('the arm reaches no joints at the held or the return pose')
+    return held, back
+
+
 @pytest.fixture(scope='module')
 def joint_return() -> reach_return.Ticks:
     held, back = _return_joints()
@@ -1253,6 +1248,11 @@ def pose_return() -> reach_return.Ticks:
 def test_a_joint_target_return_ends_at_the_joints_back_in_reach(joint_return):
     _, back = _return_joints()
     np.testing.assert_allclose(joint_return.sent[-1], back, atol=SAME_JOINT_RAD)
+
+
+def _speed_cap_rad_s() -> np.ndarray:
+    limits = FakeArm().get_joint_limits()[:ARM]
+    return np.array([limit.velocity_max for limit in limits]) * trossen_driver._COMMANDED_SHARE
 
 
 def test_a_joint_target_return_moves_no_joint_past_the_speed_cap_in_a_tick(joint_return):

@@ -287,11 +287,6 @@ def turn_return(box) -> reach_return.Ticks:
     return _sent(harness.turn_return_case(TIMING), box)
 
 
-def _grip_turn_rad(ticks: reach_return.Ticks) -> float:
-    kin = YamKinematics()
-    return reach_return.largest_turn_rad([kin.fk(joints).rotation for joints in ticks.sent])
-
-
 def test_a_joint_target_return_ends_at_the_joints_back_in_reach(joint_return):
     _, back = harness.return_joints()
     np.testing.assert_allclose(joint_return.sent[-1], back, atol=SAME_JOINT_RAD)
@@ -313,6 +308,11 @@ def test_a_joint_target_return_from_the_side_toward_the_other_arm_ends_at_the_jo
     ticks = _sent(harness.joint_return_case(TIMING, TOWARD_THE_OTHER_ARM_RAD), harness.guard_box())
     _, back = harness.return_joints()
     np.testing.assert_allclose(ticks.sent[-1], back, atol=SAME_JOINT_RAD)
+
+
+def _grip_turn_rad(ticks: reach_return.Ticks) -> float:
+    kin = YamKinematics()
+    return reach_return.largest_turn_rad([kin.fk(joints).rotation for joints in ticks.sent])
 
 
 def test_the_return_into_reach_turns_the_grip_less_than_30_degrees(pose_return):
