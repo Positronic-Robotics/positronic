@@ -1,10 +1,11 @@
 """The log of the CAN chain of a YAM arm: the status of each motor at each open of the chain, a snapshot of the chain at
-its first motor timeout and at its fault, and the CAN error frames that it receives.
+its first motor timeout and at its fault, the CAN error frames that it receives, the temperatures of its motors at a
+low rate, and each motor reply with a heat or load fault.
 
 HACK: i2rt logs none of these, so the hooks wrap private members of i2rt's CAN chain, ``DMChainCanInterface``, and of
 its CAN interface, ``DMSingleMotorCanInterface``. A hook reads and logs. It sends no frame, changes no command, no reply
-and no error of the chain, and raises nothing into the control loop. The control loop only copies values into a ring
-that is allocated once. One thread of this module formats and writes each line.
+and no error of the chain, and raises nothing into the control loop. The control loop only copies values: into a ring
+that is allocated once, and into the calls that it submits. One thread of this module formats and writes each line.
 """
 
 import enum
@@ -364,7 +365,8 @@ def log_error_frames(interface: object, channel: str) -> None:
 
 # A ring row holds per motor the command of the tick in the joint frame, then the reply in the motor frame
 _COMMAND_COLUMNS = ('q_cmd', 'dq_cmd', 'tau_cmd', 'kp', 'kd')
-_REPLY_COLUMNS = ('q', 'dq', 'tau', 'temp_mos', 'temp_rotor')
+_TEMP_MOS, _TEMP_ROTOR = 'temp_mos', 'temp_rotor'
+_REPLY_COLUMNS = ('q', 'dq', 'tau', _TEMP_MOS, _TEMP_ROTOR)
 _COLUMNS = len(_COMMAND_COLUMNS) + len(_REPLY_COLUMNS)
 
 
@@ -381,17 +383,20 @@ class _Snapshot:
     statuses: list[int | None]  # per motor, the status of its last reply
 
 
+def _motor_values(row: list[float], motor: int) -> dict[str, float]:
+    """The columns of ``motor`` in the ring row ``row``, by name."""
+    return dict(zip(_COMMAND_COLUMNS + _REPLY_COLUMNS, row[motor * _COLUMNS : (motor + 1) * _COLUMNS], strict=True))
+
+
 def _motor_text(snapshot: _Snapshot, motor: int, newest: list[float] | None) -> str:
     age = snapshot.ages[motor]
     status = snapshot.statuses[motor]
     text = 'no reply' if math.isinf(age) else f'last reply {age * 1000:.1f} ms ago'
     text += ', status ' + ('none' if status is None else _status_text(status))
     if newest is not None:
-        values = dict(
-            zip(_COMMAND_COLUMNS + _REPLY_COLUMNS, newest[motor * _COLUMNS : (motor + 1) * _COLUMNS], strict=True)
-        )
+        values = _motor_values(newest, motor)
         text += (
-            f'; newest tick: MOS {values["temp_mos"]:.0f} C, rotor {values["temp_rotor"]:.0f} C, kp {values["kp"]:g}, '
+            f'; newest tick: MOS {values[_TEMP_MOS]:.0f} C, rotor {values[_TEMP_ROTOR]:.0f} C, kp {values["kp"]:g}, '
             f'kd {values["kd"]:g}, dq_cmd {values["dq_cmd"]:+.3f}'
         )
     return text
@@ -450,12 +455,49 @@ def _log_tx_packets_after(loop: _CanLoop, snapshot: _Snapshot) -> None:
     )
 
 
+def _log_temperatures(loop: _CanLoop, newest: list[float], peak_mos: list[float], peak_rotor: list[float]) -> None:
+    motors = []
+    for i, (motor_id, _) in enumerate(loop.motor_list):
+        values = _motor_values(newest, i)
+        motors.append(
+            f'motor {motor_id} MOS {values[_TEMP_MOS]:.0f} ({peak_mos[i]:.0f}), '
+            f'rotor {values[_TEMP_ROTOR]:.0f} ({peak_rotor[i]:.0f})'
+        )
+    logger.info(
+        f'CAN chain {loop.channel}, motor temperatures in C at the newest tick (peak since the line before): '
+        + '; '.join(motors)
+    )
+
+
+def _log_motor_fault(loop: _CanLoop, motor: int, status: int, newest: list[float] | None) -> None:
+    """Log the fault ``status`` of ``motor`` with its temperatures at the tick ``newest``: i2rt raises at the reply with
+    the fault before it reads the temperatures of that reply."""
+    motor_id, motor_type = loop.motor_list[motor]
+    text = f'CAN chain {loop.channel}: motor {motor_id} {motor_type} replies {_status_text(status)}'
+    if newest is None:
+        text += '; no reading before the fault'
+    else:
+        values = _motor_values(newest, motor)
+        text += f'; last reading before the fault: MOS {values[_TEMP_MOS]:.0f} C, rotor {values[_TEMP_ROTOR]:.0f} C'
+    logger.error(text)
+
+
 class _Snapshots:
     """The last ``_RING_TICKS`` ticks of one chain, logged once at its first motor timeout and once at its fault.
 
     ``send`` and ``receive`` take the place of the ``_set_commands`` of the chain and the ``_receive_message`` of its
-    interface. A snapshot logs the ticks of the last ``_RING_S`` that no snapshot logged before it.
+    interface. A snapshot logs the ticks of the last ``_RING_S`` that no snapshot logged before it. Each
+    ``_TEMPERATURE_LINE_S`` from the first tick, one line gives the temperatures of each motor at the newest tick and
+    their peaks since the line before. Each motor reply with a heat or load fault gets a line of its own, with the
+    temperatures of the tick before it: i2rt raises at that reply and returns no tick for it.
     """
+
+    _TEMPERATURE_LINE_S = 10.0  # one line of the motor temperatures of a chain in this time
+    _HEAT_AND_LOAD_FAULTS = frozenset({
+        MotorStatus.MOS_OVER_TEMPERATURE,
+        MotorStatus.ROTOR_OVER_TEMPERATURE,
+        MotorStatus.OVERLOAD,
+    })
 
     def __init__(self, loop: _CanLoop, reporter: _Reporter):
         self._loop = loop
@@ -467,6 +509,9 @@ class _Snapshots:
         self._logged_ticks = 0  # the ticks that a snapshot logged
         self._answered_at = [-math.inf] * motors  # the monotonic time of the last reply of each motor
         self._statuses: list[int | None] = [None] * motors  # the status of the last reply of each motor
+        self._peak_mos = [-math.inf] * motors  # the peak temperatures of each motor since the temperature line before
+        self._peak_rotor = [-math.inf] * motors
+        self._temperature_line_at: float | None = None  # the time of the next temperature line; None before a tick
         receive_mode = loop.motor_interface.receive_mode
         self._slots = {receive_mode.get_receive_id(motor_id): i for i, (motor_id, _) in enumerate(loop.motor_list)}
         self._tx_path = _tx_packets_path(loop.channel)
@@ -502,6 +547,18 @@ class _Snapshots:
         except Exception:
             self._fail()
 
+    def _take_temperature_line(self, row: list[float], now: float) -> None:
+        """Submit the temperature line of the tick ``row`` where its time came, and start the peaks again."""
+        if self._temperature_line_at is None:
+            self._temperature_line_at = now + self._TEMPERATURE_LINE_S
+        if now < self._temperature_line_at:
+            return
+        peaks = self._peak_mos, self._peak_rotor
+        motors = len(self._peak_mos)
+        self._peak_mos, self._peak_rotor = [-math.inf] * motors, [-math.inf] * motors
+        self._temperature_line_at = now + self._TEMPERATURE_LINE_S
+        self._reporter.submit(functools.partial(_log_temperatures, self._loop, row[:], *peaks), at=now)
+
     def send(self, commands: list[_Command]) -> list[_Reply]:
         try:
             replies = self._set_commands(commands)
@@ -516,10 +573,10 @@ class _Snapshots:
         # rules-allow: swallowed-error — the log must not stop the control loop of the arm
         try:
             slot = self._ticks % _RING_TICKS
-            self._times[slot] = time.monotonic()
+            now = self._times[slot] = time.monotonic()
             row = self._rows[slot]
-            k = 0
-            for command, reply in zip(commands, replies, strict=False):
+            for i, (command, reply) in enumerate(zip(commands, replies, strict=False)):
+                k = i * _COLUMNS
                 row[k] = command.pos
                 row[k + 1] = command.vel
                 row[k + 2] = command.torque
@@ -530,8 +587,10 @@ class _Snapshots:
                 row[k + 7] = reply.torque
                 row[k + 8] = reply.temperature_mos
                 row[k + 9] = reply.temperature_rotor
-                k += _COLUMNS
+                self._peak_mos[i] = max(self._peak_mos[i], reply.temperature_mos)
+                self._peak_rotor[i] = max(self._peak_rotor[i], reply.temperature_rotor)
             self._ticks += 1
+            self._take_temperature_line(row, now)
         except Exception:
             self._fail()
         return replies
@@ -550,7 +609,11 @@ class _Snapshots:
                 self._error_frames.take(frame, time.monotonic())
             elif (slot := self._slots.get(frame.arbitration_id)) is not None:
                 self._answered_at[slot] = time.monotonic()
-                self._statuses[slot] = frame.data[0] >> 4
+                status = frame.data[0] >> 4
+                if status in self._HEAT_AND_LOAD_FAULTS and status != self._statuses[slot]:
+                    newest = self._rows[(self._ticks - 1) % _RING_TICKS][:] if self._ticks else None
+                    self._reporter.submit(functools.partial(_log_motor_fault, self._loop, slot, status, newest))
+                self._statuses[slot] = status
         except Exception:
             self._fail()
         return frame
@@ -558,7 +621,8 @@ class _Snapshots:
 
 def record_faults(loop: object) -> None:
     """Keep a ring of the last ticks of i2rt's CAN chain ``loop``, log a snapshot of it at its first motor timeout and
-    at its fault, and log the error frames that it receives.
+    at its fault, and log the error frames that it receives, the temperatures of its motors at a low rate and each
+    motor reply with a heat or load fault.
 
     A chain that lacks a member of ``_CanLoop`` logs a warning and runs with no hook: the log must not stop an arm.
     """
