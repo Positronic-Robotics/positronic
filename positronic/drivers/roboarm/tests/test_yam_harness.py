@@ -95,10 +95,9 @@ def test_a_random_case_sends_only_finite_joints_inside_the_joint_ranges(seed, ju
     assert set(verdict.nearest) == {side.name for side in harness.RIGHT_ARM_SIDES}
 
 
-# The speed cap of a streamed target
+# The speed and acceleration caps of a streamed target
 JOINT_SPEED_CAP_RAD_S = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S
-# A joint takes at least 0.25 s from rest to the speed cap
-JOINT_ACCEL_BOUND_RAD_S2 = JOINT_SPEED_CAP_RAD_S / 0.25
+JOINT_ACCEL_CAP_RAD_S2 = yam._Arm._MAX_STREAMED_JOINT_ACCEL_RAD_S2
 REFUSED_FROM_S = 2.0
 
 
@@ -118,10 +117,5 @@ def test_the_return_into_reach_after_refused_targets_keeps_the_joint_speed_cap(r
     assert np.max(reach_return_motion.speed_rad_s) <= JOINT_SPEED_CAP_RAD_S * (1 + 1e-6)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason='The YAM stream caps the joint speed but not the acceleration: a joint starts at the cap at once',
-)
 def test_the_return_into_reach_after_refused_targets_ramps_the_joint_speed(reach_return_motion):
-    assert np.max(reach_return_motion.accel_rad_s2) <= JOINT_ACCEL_BOUND_RAD_S2
+    assert np.max(reach_return_motion.accel_rad_s2) <= JOINT_ACCEL_CAP_RAD_S2 * (1 + 1e-6)

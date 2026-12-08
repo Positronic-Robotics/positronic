@@ -58,6 +58,9 @@ PARK = np.zeros(6)
 RAISED = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
 DEFAULT_TUNING = yam.PARK_SETTLE
 MAX_STREAMED_STEP = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S / yam._CONTROL_HZ
+# The largest change of the joint speed of a streamed step in one tick, and the travel of one tick from rest
+MAX_STREAMED_SPEED_CHANGE = yam._Arm._MAX_STREAMED_JOINT_ACCEL_RAD_S2 / yam._CONTROL_HZ
+FIRST_STREAMED_STEP = MAX_STREAMED_SPEED_CHANGE / yam._CONTROL_HZ
 OPEN, CLOSED = 0.0, 1.0
 _GRIP_TOL = 0.05
 # The compensation of the yambox station
@@ -332,7 +335,7 @@ class Rig:
     def raise_arm(self):
         self.ready()
         self.commands.push(command.JointPosition(RAISED))
-        self.tick(0.5)
+        self.tick(0.9)  # inside the one-second idle limit of the rig
         np.testing.assert_allclose(self.vendor._pos[:6], RAISED, atol=0.005)
 
 
@@ -343,10 +346,18 @@ def rig():
     result.loop.close()
 
 
+@pytest.fixture
+def patient_rig():
+    """A rig that waits 10 s before an idle park, for a streamed move longer than one second."""
+    result = Rig(park_after_idle_s=10.0)
+    yield result
+    result.loop.close()
+
+
 def test_idle_parks_once_and_a_new_command_moves_the_arm(rig, caplog):
     caplog.set_level(logging.INFO, logger=yam.__name__)
     rig.raise_arm()
-    rig.tick(0.5)
+    rig.tick(0.05)  # inside the one-second idle limit of the rig
     np.testing.assert_allclose(rig.vendor._pos[:6], RAISED, atol=0.005)
     rig.tick(5)
     np.testing.assert_allclose(rig.vendor._pos[:6], PARK, atol=0.005)
@@ -522,7 +533,7 @@ def test_an_arm_that_cannot_reach_the_start_pose_reads_error_and_takes_commands(
     assert rig.states.emitted[-1][1].status == RobotStatus.ERROR
     rig.vendor.stuck = False
     rig.commands.push(command.JointPosition(RAISED))
-    rig.tick(0.5)
+    rig.tick(0.9)
     np.testing.assert_allclose(rig.vendor._pos[:6], RAISED, atol=0.005)
 
 
@@ -966,7 +977,7 @@ def test_a_blocking_move_never_corrects_past_a_joint_limit(world, rig):
 def test_a_streamed_target_one_tick_of_travel_away_reaches_the_chain_unchanged_and_uncorrected(rig):
     rig.rest()
     rig.vendor.bias = np.array([0.0, 0.0, -0.0285, 0.0, 0.0, 0.0])
-    target = np.array([0.0, MAX_STREAMED_STEP, MAX_STREAMED_STEP / 2, 0.0, -MAX_STREAMED_STEP, 0.0])
+    target = np.array([0.0, FIRST_STREAMED_STEP, FIRST_STREAMED_STEP / 2, 0.0, -FIRST_STREAMED_STEP, 0.0])
     rig.commands.push(command.JointPosition(target))
     rig.tick()
     # The cap can trim ~1e-16 rad: the mock clock's elapsed time carries float rounding.
@@ -997,18 +1008,65 @@ def test_the_driver_sends_a_setpoint_with_each_state_it_publishes(rig):
     assert [t[EMITTED_WORLD] for t, _ in rig.setpoints.emitted] == [t[EMITTED_WORLD] for t, _ in rig.states.emitted]
 
 
-def test_a_far_streamed_target_is_approached_in_a_line_at_the_speed_cap(rig):
+def _streamed_speeds(asked: np.ndarray) -> np.ndarray:
+    """The joint speeds of the steps between ``asked``, from rest and back to rest."""
+    still = np.zeros((1, asked.shape[1]))
+    return np.vstack([still, np.diff(asked, axis=0) * yam._CONTROL_HZ, still])
+
+
+def test_a_far_streamed_target_is_approached_in_a_line_within_the_speed_and_acceleration_caps(rig):
     rig.rest()
     sent = len(rig.vendor.targets)
     rig.commands.push(command.JointPosition(RAISED))
-    rig.tick(0.5)
+    rig.tick(0.9)  # inside the rig's one-second idle limit, so no park takes over
     asked = _asked(rig)[sent - 1 :]
-    steps = np.max(np.abs(np.diff(asked, axis=0)), axis=1)
-    assert steps[0] == pytest.approx(MAX_STREAMED_STEP)
-    assert np.all(steps <= MAX_STREAMED_STEP * (1 + 1e-9))
+    asked = asked[: np.flatnonzero(np.all(asked == RAISED, axis=1))[0] + 1]
+    speeds = _streamed_speeds(asked)
+    assert np.max(np.abs(speeds)) == pytest.approx(yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S)
+    assert np.all(np.abs(np.diff(speeds, axis=0)) <= MAX_STREAMED_SPEED_CHANGE * (1 + 1e-9))
     np.testing.assert_array_equal(asked[:, 1], asked[:, 2])
     assert not asked[:, [0, 3, 4, 5]].any()
-    np.testing.assert_array_equal(asked[-1], RAISED)
+
+
+def test_a_streamed_joint_jump_brakes_to_stop_on_its_target_with_no_overshoot(rig):
+    rig.raise_arm()
+    target = RAISED + np.array([0.0, 0.0, 0.0, 0.4, 0.0, -0.8])
+    sent = len(rig.vendor.targets)
+    rig.commands.push(command.JointPosition(target))
+    rig.tick(0.9)
+    asked = _asked(rig)[sent - 1 :]
+    assert np.all(np.diff(asked[:, 3]) >= 0) and np.all(np.diff(asked[:, 5]) <= 0)
+    np.testing.assert_allclose((asked[:, 3] - RAISED[3]) * -2, asked[:, 5] - RAISED[5], atol=1e-12)
+    assert np.all(np.abs(np.diff(_streamed_speeds(asked), axis=0)) <= MAX_STREAMED_SPEED_CHANGE * (1 + 1e-9))
+    np.testing.assert_array_equal(asked[-1], target)
+
+
+def test_a_streamed_target_that_turns_back_changes_the_joint_speed_within_the_acceleration_cap(patient_rig):
+    rig = patient_rig
+    rig.raise_arm()
+    sent = len(rig.vendor.targets)
+    rig.commands.push(command.JointPosition(RAISED + np.array([1.0, 0.0, 0.0, 0.0, 0.5, 0.0])))
+    rig.tick(0.3)
+    back = RAISED - np.array([0.0, 0.0, 0.0, 0.5, 0.0, 0.0])
+    rig.commands.push(command.JointPosition(back))
+    rig.tick(2.0)
+    asked = _asked(rig)[sent - 1 :]
+    np.testing.assert_array_equal(asked[-1], back)
+    assert np.all(np.abs(np.diff(_streamed_speeds(asked), axis=0)) <= MAX_STREAMED_SPEED_CHANGE * (1 + 1e-9))
+
+
+def test_a_stream_after_a_blocking_move_starts_from_rest(world, rig):
+    rig.raise_arm()
+    rig.commands.push(command.JointPosition(RAISED + 1.0))
+    rig.tick(0.3)  # the stream is at speed
+    answer = _sync_caller(world, rig)(command.JointPosition(RAISED))
+    _until_answered(rig, answer)
+    assert answer.result() is MoveStatus.ARRIVED
+    sent = len(rig.vendor.targets)
+    rig.commands.push(command.JointPosition(RAISED + 1.0))
+    rig.tick()
+    first_step = np.abs(_asked(rig)[sent] - _asked(rig)[sent - 1])
+    assert np.max(first_step) == pytest.approx(FIRST_STREAMED_STEP)
 
 
 def test_a_late_tick_moves_the_streamed_target_no_faster_than_the_cap(rig, monkeypatch):
@@ -1040,15 +1098,16 @@ def test_a_stalled_loop_moves_the_streamed_target_one_tick_at_most_when_it_wakes
     assert np.max(np.abs(np.diff(asked, axis=0))) <= MAX_STREAMED_STEP * (1 + 1e-9)
 
 
-# A joint step between two commands of a 15 Hz policy, which the cap must pass before the next command
-POLICY_STEP_RAD, POLICY_HZ = 0.12, 15.0
+# A joint step between two commands of a 15 Hz policy
+POLICY_STEP_RAD = 0.12
 
 
-def test_the_speed_cap_lands_a_policy_step_before_the_next_command(rig):
+def test_the_caps_land_a_policy_step_from_rest_in_the_time_of_a_full_ramp_up_and_down(rig):
     rig.raise_arm()
     target = RAISED + np.array([0.0, 0.0, 0.0, POLICY_STEP_RAD, 0.0, 0.0])
     rig.commands.push(command.JointPosition(target))
-    rig.tick(1 / POLICY_HZ)
+    # Half the step at the acceleration cap, half at the same braking, and a tick for each end
+    rig.tick(2 * np.sqrt(POLICY_STEP_RAD / yam._Arm._MAX_STREAMED_JOINT_ACCEL_RAD_S2) + 2 / yam._CONTROL_HZ)
     np.testing.assert_array_equal(rig.vendor.targets[-1][:6], target)
 
 
@@ -1059,25 +1118,25 @@ def test_the_speed_cap_lands_a_policy_step_before_the_next_command(rig):
         command.JointDelta(np.array([0.0, 0.0, 0.0, 3.0, 0.0, -3.0])),
     ],
 )
-def test_a_streamed_target_past_the_joint_range_stops_at_the_limit(rig, past_the_range):
+def test_a_streamed_target_past_the_joint_range_stops_at_the_limit(patient_rig, past_the_range):
+    rig = patient_rig
     rig.raise_arm()
     sent = len(rig.vendor.targets)
     rig.commands.push(past_the_range)
-    rig.tick(0.9)
+    rig.tick(2.0)
     asked = _asked(rig)[sent:]
     assert np.all((asked >= I2RT_YAM_RANGES[:, 0] - 1e-12) & (asked <= I2RT_YAM_RANGES[:, 1] + 1e-12))
     assert asked[-1][3] == pytest.approx(I2RT_YAM_RANGES[3, 1])
     assert asked[-1][5] == pytest.approx(I2RT_YAM_RANGES[5, 0])
 
 
-def test_the_joint_range_is_the_range_of_the_i2rt_arm_model():
-    rig = Rig(park_after_idle_s=10.0)
+def test_the_joint_range_is_the_range_of_the_i2rt_arm_model(patient_rig):
+    rig = patient_rig
     rig.raise_arm()
     for side, past in ((0, I2RT_YAM_RANGES[:, 0] - 0.5), (1, I2RT_YAM_RANGES[:, 1] + 0.5)):
         rig.commands.push(command.JointPosition(past))
-        rig.tick(2.0)
+        rig.tick(3.0)
         np.testing.assert_allclose(_asked(rig)[-1], I2RT_YAM_RANGES[:, side], atol=1e-12)
-    rig.loop.close()
 
 
 def test_a_cartesian_target_that_needs_joint_4_below_minus_half_pi_reaches_the_chain(rig):
@@ -1094,13 +1153,14 @@ I2RT_HALT_PAST_LIMIT_RAD = 0.1
 JOINT3 = 2
 
 
-def test_a_streamed_target_past_the_chain_limit_stops_short_of_where_the_chain_halts(rig):
+def test_a_streamed_target_past_the_chain_limit_stops_short_of_where_the_chain_halts(patient_rig):
+    rig = patient_rig
     rig.raise_arm()
     folded = RAISED.copy()
     folded[JOINT3] = 3.6  # past the chain's range
     sent = len(rig.vendor.targets)
     rig.commands.push(command.JointPosition(folded))
-    rig.tick(0.9)
+    rig.tick(2.0)
     asked = _asked(rig)[sent:]
     halts_above = I2RT_YAM_LIMITS[JOINT3, 1] + I2RT_HALT_PAST_LIMIT_RAD
     assert np.max(asked[:, JOINT3]) < halts_above - yam._Arm._CHAIN_LIMIT_MARGIN_RAD
@@ -2402,7 +2462,7 @@ def test_a_ready_call_after_a_reached_start_does_not_move_the_arm_to_the_start_p
     caplog.set_level(logging.INFO)
     rig.ready()
     rig.commands.push(command.JointPosition(PARK))
-    rig.tick(0.5)
+    rig.tick(0.9)
 
     answer = _readier(world, rig)(None)
     rig.tick()
