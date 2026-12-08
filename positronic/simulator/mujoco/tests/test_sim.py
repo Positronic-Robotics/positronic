@@ -398,6 +398,19 @@ NO_SPEED_CAP = 'The panda sim moves a joint past v_max·dt in a tick'
 NO_ACCELERATION_CAP = 'The panda sim has no acceleration cap'
 
 
+@dataclass(frozen=True)
+class JointReturn:
+    ticks: reach_return.Ticks
+    back: np.ndarray  # the joint target back in reach
+
+
+@dataclass(frozen=True)
+class PoseReturn:
+    ticks: reach_return.Ticks
+    grips: list[geom.Transform3D]  # the grip pose at each tick
+    back: geom.Transform3D  # the pose target back in reach
+
+
 class _Run:
     """The sim in ``world``, with the arm at rest."""
 
@@ -436,19 +449,6 @@ class _Run:
             rotation = geom.Rotation.from_rotation_matrix(site.xmat.reshape(3, 3).copy())
             poses.append(geom.Transform3D(site.xpos.copy(), rotation))
         return poses
-
-
-@dataclass(frozen=True)
-class JointReturn:
-    ticks: reach_return.Ticks
-    back: np.ndarray  # the joint target back in reach
-
-
-@dataclass(frozen=True)
-class PoseReturn:
-    ticks: reach_return.Ticks
-    grips: list[geom.Transform3D]  # the grip pose at each tick
-    back: geom.Transform3D  # the pose target back in reach
 
 
 def _turned(rest: geom.Transform3D, turn_rad: float) -> geom.Transform3D:

@@ -1189,13 +1189,6 @@ SAME_POINT_M = 0.005
 NO_ACCELERATION_CAP = 'The Trossen driver has no acceleration cap on a streamed step'
 
 
-def _pose(turn_rad: float = 0.0, xyz: tuple[float, float, float] | None = None) -> geom.Transform3D:
-    """The pose of the grip at home, turned about the base axis by ``turn_rad``, or moved to ``xyz``."""
-    home = TrossenKinematics().fk(HOME)
-    turned = geom.Rotation.from_euler([0.0, 0.0, turn_rad]).as_rotation_matrix @ home.translation
-    return geom.Transform3D(turned if xyz is None else np.array(xyz), home.rotation)
-
-
 def _tick(loop, clock: MockClock) -> None:
     """Run the driver to its next sleep, and advance the clock past it."""
     wait = next(loop)
@@ -1220,6 +1213,13 @@ def _sent(held: command.CommandType, far: command.CommandType, back: command.Com
     times, sent = np.array(times), np.array(sent)
     inside = times >= TIMING.hold_s
     return reach_return.Ticks(times[inside], sent[inside])
+
+
+def _pose(turn_rad: float = 0.0, xyz: tuple[float, float, float] | None = None) -> geom.Transform3D:
+    """The pose of the grip at home, turned about the base axis by ``turn_rad``, or moved to ``xyz``."""
+    home = TrossenKinematics().fk(HOME)
+    turned = geom.Rotation.from_euler([0.0, 0.0, turn_rad]).as_rotation_matrix @ home.translation
+    return geom.Transform3D(turned if xyz is None else np.array(xyz), home.rotation)
 
 
 def _return_joints() -> tuple[np.ndarray, np.ndarray]:
