@@ -14,8 +14,8 @@ from eval_vocabulary.episode import EndedBy as EndedBy
 
 # The namespace of the names that a trial owns in its record. Each name of a ``done`` payload is under it.
 NAMESPACE = 'eval'
-# The fault of a trial that the env ended because the robot could not go on, as the env names it. Absent for any
-# other trial.
+# The fault of a trial that ended because the robot could not go on: as the env names it, or the ``FaultKind`` value
+# of the device fault that the harness ended it on, such as ``overheat``. Absent for any other trial.
 FAULT = 'eval.fault'
 
 DURATION = 'eval.duration'
@@ -37,6 +37,8 @@ MOUNTS = 'mounts'
 # What the trial charged each model call on the episode clock, an ``InferenceCharge`` value. ``wall`` on a real rig
 # whatever the task asked, since it cannot hold the world still while the model thinks.
 INFERENCE_CHARGE = 'eval.inference_charge'
+# The most seconds per wall second that a simulated trial's clock advanced, where the trial capped it.
+MAX_REAL_TIME_FACTOR = 'eval.max_real_time_factor'
 
 
 # True when the episode started with an operator override of the trial's instruction.

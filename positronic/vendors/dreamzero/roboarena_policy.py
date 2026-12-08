@@ -18,7 +18,7 @@ from positronic_model_server.serialization import check_int_range
 from positronic_wire import roboarena as roboarena_wire
 
 from positronic.offboard import roboarena as offboard_roboarena
-from positronic.offboard.roboarena import DEFAULT_CONNECT_DEADLINE_S, RoboarenaClient
+from positronic.offboard.roboarena import DEFAULT_CONNECT_DEADLINE_S, INFER_TIMEOUT_S, RoboarenaClient
 from positronic.policy import Policy, PolicyRun, Runtime, Sequential
 from positronic.policy.codecs import ACTION
 from positronic.policy.executor import report_server_time
@@ -173,9 +173,9 @@ class RoboarenaEndpoint:
 class RoboarenaPolicy(Policy):
     """A policy served by the roboarena server at `address`, with the DROID codec in front of it.
 
-    Each episode opens its own connection, with `headers` on its handshake, and `connect_deadline` bounds that
-    opening as in `RoboarenaClient`. The codec's geometry and the cameras it sends come from the config the server
-    announces on that connection, so the stack is built when the episode starts.
+    Each episode opens its own connection, with `headers` on its handshake. `connect_deadline` bounds that opening
+    and `infer_timeout` each inference call, as in `RoboarenaClient`. The codec's geometry and the cameras it sends
+    come from the config the server announces on that connection, so the stack is built when the episode starts.
     """
 
     def __init__(
@@ -183,13 +183,21 @@ class RoboarenaPolicy(Policy):
         address: roboarena_wire.RoboarenaAddress,
         headers: Mapping[str, str] | None = None,
         connect_deadline: float = DEFAULT_CONNECT_DEADLINE_S,
+        infer_timeout: float = INFER_TIMEOUT_S,
     ):
         self._address = address
         self._headers = headers
         self._connect_deadline = connect_deadline
+        self._infer_timeout = infer_timeout
 
     def run(self, runtime: Runtime) -> PolicyRun:
-        client = RoboarenaClient(self._address.host, self._address.port, self._headers, self._connect_deadline)
+        client = RoboarenaClient(
+            self._address.host,
+            self._address.port,
+            self._headers,
+            self._connect_deadline,
+            infer_timeout=self._infer_timeout,
+        )
         # Held by each inference, so a failure that closes the episode waits for the one in flight.
         connection_lock = Lock()
         config = client.connect()

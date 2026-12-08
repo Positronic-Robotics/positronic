@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 from utilities import check_api_owner_review as gate
-from utilities.check_api_owner_review import ReviewState
+from utilities.check_api_owner_review import GitChange, ReviewState
 
 HEAD_SHA = 'b' * 40
 OLD_SHA = 'a' * 40
@@ -74,7 +74,12 @@ def config():
 
 def changes(config, edits: dict[str, bytes], changed_paths=None):
     head = {**BASE_SOURCES, **edits}
-    return gate.find_changes(BASE_SOURCES, head, list(edits) if changed_paths is None else changed_paths, config)
+    paths = (
+        [(GitChange.MODIFIED, path) for path in changed_paths]
+        if changed_paths is not None
+        else [(GitChange.MODIFIED if path in BASE_SOURCES else GitChange.ADDED, path) for path in edits]
+    )
+    return gate.find_changes(BASE_SOURCES, head, paths, config)
 
 
 def test_the_unchanged_tree_needs_no_approval(config):
@@ -109,7 +114,7 @@ def test_a_new_nested_subclass_of_a_nested_codec_is_found(config):
     group = b'from pkg.codecs import Codec\n\nclass Group:\n    class Parent(Codec): ...\n'
     base = {**BASE_SOURCES, 'pkg/group.py': group}
     head = {**BASE_SOURCES, 'pkg/group.py': group + b'\n    class Child(Parent): ...\n'}
-    assert gate.find_changes(base, head, ['pkg/group.py'], config) == [
+    assert gate.find_changes(base, head, [(GitChange.MODIFIED, 'pkg/group.py')], config) == [
         'New subclass of `Codec`: `Group.Child` in `pkg/group.py`'
     ]
 
@@ -118,7 +123,7 @@ def test_a_new_codec_in_a_script_that_shares_its_base_name_is_found(config):
     base = {**BASE_SOURCES, 'examples/first/policy.py': b'class Plain: ...\n'}
     source = b'from pkg.codecs import Codec\n\nclass Custom(Codec): ...\n'
     head = {**base, 'examples/second/policy.py': source}
-    assert gate.find_changes(base, head, ['examples/second/policy.py'], config) == [
+    assert gate.find_changes(base, head, [(GitChange.ADDED, 'examples/second/policy.py')], config) == [
         'New subclass of `Codec`: `Custom` in `examples/second/policy.py`'
     ]
 
@@ -167,7 +172,8 @@ def test_a_codec_that_moves_out_of_an_exempt_path_is_found(config):
     source = b'from pkg.codecs import Codec\n\nclass VendorCodec(Codec): ...\n'
     base = {**BASE_SOURCES, 'positronic/vendors/acme/codecs.py': source}
     head = {**BASE_SOURCES, 'positronic/vendors/acme/codecs.py': b'', 'pkg/codecs/vendor.py': source}
-    assert gate.find_changes(base, head, ['positronic/vendors/acme/codecs.py', 'pkg/codecs/vendor.py'], config) == [
+    moved = [(GitChange.DELETED, 'positronic/vendors/acme/codecs.py'), (GitChange.ADDED, 'pkg/codecs/vendor.py')]
+    assert gate.find_changes(base, head, moved, config) == [
         'New subclass of `Codec`: `VendorCodec` in `pkg/codecs/vendor.py`'
     ]
 
@@ -175,7 +181,7 @@ def test_a_codec_that_moves_out_of_an_exempt_path_is_found(config):
 def test_a_class_that_becomes_a_codec_is_found(config):
     base = {**BASE_SOURCES, 'pkg/plain.py': b'class Plain: ...\n'}
     head = {**BASE_SOURCES, 'pkg/plain.py': b'from pkg.codecs import Codec\n\nclass Plain(Codec): ...\n'}
-    assert gate.find_changes(base, head, ['pkg/plain.py'], config) == [
+    assert gate.find_changes(base, head, [(GitChange.MODIFIED, 'pkg/plain.py')], config) == [
         'New subclass of `Codec`: `Plain` in `pkg/plain.py`'
     ]
 
@@ -465,6 +471,33 @@ def test_main_reads_both_revisions_from_git_and_writes_the_comment(repo, run_che
     status, text = run_check(head, approved=head)
     assert status == 0
     assert f'vertix approved {head[:7]}.' in text
+
+
+def test_new_non_test_files_in_policy_and_pimm_need_approval(repo, run_check):
+    existing = 'positronic/policy/docs/existing.md'
+    base = commit(repo, {existing: 'before', 'outside.md': 'move me'}, 'existing files')
+    git(repo, 'checkout', '-q', '-b', 'new-files')
+    git(repo, 'mv', 'outside.md', 'positronic/policy/docs/moved.md')
+    head = commit(
+        repo,
+        {
+            existing: 'after',
+            'positronic/policy/help.py': 'class Help: pass',
+            'pimm/nested/notes.md': 'notes',
+            'positronic/policy/nested/tests/data.json': '{}',
+            'positronic/policy/test_help.py': '',
+            'pimm/nested/conftest.py': '',
+            'other/file.md': '',
+        },
+        'add files',
+    )
+    status, text = run_check(head, approved=base)
+    assert status == 1
+    assert {line for line in text.splitlines() if line.startswith('- ')} == {
+        '- Added guarded file: `pimm/nested/notes.md`',
+        '- Added guarded file: `positronic/policy/docs/moved.md`',
+        '- Added guarded file: `positronic/policy/help.py`',
+    }
 
 
 @pytest.mark.parametrize('approved', [None, 'c' * 40])
