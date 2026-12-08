@@ -115,10 +115,9 @@ class JointDelta:
     """Move the robot joints with the given velocities.
 
     The driver adds ``velocities`` to the joints it measures. An arm that stands off its command adds a delta to
-    its last command instead: added to the measured joints, the standoff adds up with each delta. An arm that
-    settles below its command under gravity does this for a streamed delta, so that zero deltas do not walk it
-    down. The Franka arm rests off its command under impedance and does this for every delta, so that a 1 mm step
-    moves it 1 mm; before its first move and after a fault, it adds to the measured joints.
+    its last command instead, because a delta added to the measured joints adds the standoff too. An arm that
+    sags under gravity does this for a streamed delta. The Franka arm, which rests off its command under
+    impedance, does this once it has settled at its last target.
     """
 
     TYPE = 'joint_delta'

@@ -1997,16 +1997,15 @@ def test_a_cartesian_delta_after_a_recovery_moves_the_measured_pose(desk):
     np.testing.assert_allclose(_solved_flange(arm).translation, measured.translation - [0.0, 0.0, 0.001], atol=1e-6)
 
 
-def test_a_joint_delta_after_a_refused_one_moves_the_measured_joints(desk):
-    """The arm never took the refused target that pf committed, so the next delta starts from the arm."""
+@pytest.mark.parametrize(
+    'goal', [franka.pf.GoalStatus.IN_FLIGHT, franka.pf.GoalStatus.ABORTED], ids=['in-flight', 'refused']
+)
+def test_a_joint_delta_before_the_arm_settles_at_its_target_moves_the_measured_joints(desk, goal):
+    """A streamed policy adds each delta to the arm as it is, so the targets cannot run ahead of an arm that lags."""
     arm = FakeArm(PARK)
     feed, loop = _parked_off_its_target(arm)
-    arm.goal_status = franka.pf.GoalStatus.ABORTED
-    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
-    for _ in range(2):
-        next(loop)
-    arm.committed_target = arm.targets[-1]
-    arm.goal_status = None
+    arm.goal_status = goal
+    next(loop)
 
     feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
     for _ in range(2):

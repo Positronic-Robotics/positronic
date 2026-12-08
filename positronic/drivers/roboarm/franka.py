@@ -414,6 +414,9 @@ class _Arm(DriverRun[command.CommandType]):
         self.fci_active = False
         # Whether the arm holds the target that pf committed last, so that a delta starts from it.
         self._holds_committed_target = False
+        # The committed target of the last published reading, and whether the last goal read had settled.
+        self._read_committed_target: np.ndarray | None = None
+        self._goal_settled = False
         self.out = out
         self.state = FrankaState()
         self._dynamics_factor = dynamics_factor
@@ -482,6 +485,7 @@ class _Arm(DriverRun[command.CommandType]):
             faulted = self.moves.errored or st.error != 0
             status = RobotStatus.ERROR if faulted else RobotStatus.AVAILABLE
         self.state.encode(st, status)
+        self._read_committed_target = None if st.committed_target is None else np.asarray(st.committed_target)
         self.emit_state()
 
     @property
@@ -669,14 +673,17 @@ class _Arm(DriverRun[command.CommandType]):
             travel = max(travel, reference)
         return self._MOVE_GRACE_S + travel
 
+    def note_goal(self, goal: pf.Goal) -> None:
+        """Note the goal of the arm as the control loop reads it: whether it settled, and whether the arm refused it."""
+        self._goal_settled = goal.status in self._SETTLED
+        self.note_refusals(goal)
+
     def note_refusals(self, goal: pf.Goal) -> None:
         """Log the moves the arm refuses: the first one as it happens, the rest as a count once they stop.
 
         libfranka prints the same rejection from the control thread, unstamped and outside Python.
         """
         refused = goal.status == pf.GoalStatus.ABORTED
-        if refused:  # the arm did not take the target that pf committed
-            self._holds_committed_target = False
         if refused and not self._refused:
             self._refusals += 1
             self._quiet_at = self.clock.now() + self._REFUSAL_QUIET_S
@@ -852,12 +859,10 @@ class _Arm(DriverRun[command.CommandType]):
         return self.robot.inverse_kinematics_with_limits(flange.as_vector(_QUAT))
 
     def _committed_target(self) -> np.ndarray | None:
-        """The target that pf committed last, while the arm holds it; None before the first move and after a fault."""
-        if not self._holds_committed_target:
+        """The target that pf committed last, once the arm settled at it; None while the arm moves or holds none."""
+        if not (self._holds_committed_target and self._goal_settled) or self._read_committed_target is None:
             return None
-        with self.lose_control_on_failure():
-            committed = self.robot.state().committed_target
-        return None if committed is None else np.asarray(committed, dtype=np.float64)
+        return self._read_committed_target.astype(np.float64)
 
     def _delta_start_joints(self) -> np.ndarray:
         """The joints a ``JointDelta`` starts from: the committed target, or the measured joints where none holds."""
@@ -869,8 +874,7 @@ class _Arm(DriverRun[command.CommandType]):
         committed = self._committed_target()
         if committed is None:
             return self.state.ee_pose
-        with self.lose_control_on_failure():
-            return _gripper_pose(self.robot.forward_kinematics(committed))
+        return _gripper_pose(self.robot.forward_kinematics(committed))
 
     def to_joints(self, cmd: command.CommandType) -> np.ndarray:
         """The joints ``cmd`` asks for, a margin inside the soft limits, not applied yet.
@@ -1576,7 +1580,7 @@ class Robot(pimm.ControlSystem):
                     arm.lose_control(exc)
                     continue
                 arm.publish(st)
-                arm.note_refusals(goal)
+                arm.note_goal(goal)
 
                 in_error, entered_error = _check_error(st.error != 0, in_error)
                 if entered_error:
