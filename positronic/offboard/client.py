@@ -15,7 +15,7 @@ from positronic_wire.wire import ClientWire
 from positronic import telemetry, telemetry_keys
 from positronic.offboard import protocol as legacy_protocol
 from positronic.utils import check_positive_int
-from positronic.utils.opening import cancel_opening_if
+from positronic.utils.opening import opening_cancellation
 from positronic.utils.versions import Version, resolve_version
 
 from .protocol import deserialise, serialise, typed_commands
@@ -531,18 +531,17 @@ class InferenceClient:
     def new_session(self, cancelled: Callable[[], bool] | None = None) -> InferenceSession:
         """Creates a new inference session on the server's model.
 
-        Raises ``wire.ConnectRefused`` when the wire refuses the session and no retry clears it. ``cancelled`` lets
-        another thread or process end the opening. The client checks it and any enclosing opening scope before each
+        Raises ``wire.ConnectRefused`` when the wire refuses the session and no retry clears it. A rollout supplies
+        its discard signal during startup. Standalone callers can supply ``cancelled``. The client checks before each
         attempt, every ``CANCEL_POLL_S`` of each pause, and before returning an open session. A discard raises
         ``SessionOpeningCancelled``. An attempt in flight finishes first, and its dial waits ``open_timeout`` at most.
         A ready session gets at most one cancellation poll interval, within the opening deadline, to acknowledge close.
         """
-        with cancel_opening_if(cancelled) as cancellation_requested:
-            return self._connect(
-                self.connect_deadline,
-                reopen=lambda: self._connect(self.reconnect_deadline, reopen=None),
-                cancelled=cancellation_requested,
-            )
+        return self._connect(
+            self.connect_deadline,
+            reopen=lambda: self._connect(self.reconnect_deadline, reopen=None),
+            cancelled=opening_cancellation(cancelled),
+        )
 
     def wait_for_server(self) -> None:
         """Return once a server answers on the address, without opening a session.

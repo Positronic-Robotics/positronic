@@ -11,7 +11,6 @@ import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
-from contextvars import copy_context
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -91,7 +90,7 @@ from positronic.policy.spec import from_spec
 from positronic.policy.tests.test_harness import run_robot_rollout
 from positronic.tests.testing_inference import post, read_status, run_attended, wait
 from positronic.utils import flatten_dict
-from positronic.utils.opening import cancel_opening_if, opening_cancelled
+from positronic.utils.opening import cancel_opening_if, opening_cancellation
 
 CHUNKED_STACK = {'local_stack': {'name': 'chunked_schedule', 'version': 2, 'args': {'fps': 10}}}
 
@@ -543,64 +542,12 @@ class TestACancelledSessionOpening:
 
         assert session is mock_session_cls.return_value
 
-    def test_a_client_callback_cannot_mask_the_callers_discard(self):
+    def test_a_rollout_uses_its_recording_discard_signal(self):
         fake = _FakeWire()
         with cancel_opening_if(lambda: True):
             with pytest.raises(SessionOpeningCancelled):
                 InferenceClient(fake, _ADDRESS).new_session(cancelled=lambda: False)
-            assert opening_cancelled()
         assert fake.dials == []
-
-    @pytest.mark.parametrize('cancelled', [opening_cancelled, lambda: opening_cancelled()])
-    def test_client_callback_can_consult_the_enclosing_scope(self, fake_clock, cancelled):
-        fake = _SlowWire(fake_clock, (0.0, _refused(wire.Refusal.COLD)))
-        with cancel_opening_if(lambda: fake_clock.now > 0), pytest.raises(SessionOpeningCancelled):
-            InferenceClient(fake, _ADDRESS).new_session(cancelled=cancelled)
-        assert len(fake.dials) == 1
-
-    def test_nested_callbacks_read_the_outer_signal_once_per_poll(self):
-        discarded = MagicMock(return_value=False)
-        with cancel_opening_if(discarded) as check, cancel_opening_if(lambda: False):
-            for callback in (discarded, check, lambda: opening_cancelled()):
-                discarded.reset_mock()
-                discarded.return_value = False
-                with cancel_opening_if(callback):
-                    assert not opening_cancelled()
-                    discarded.assert_called_once_with()
-                    discarded.return_value = True
-                    assert opening_cancelled()
-                    assert discarded.call_count == 2
-
-    def test_explicit_worker_registration_survives_the_parent_scope(self):
-        discarded = threading.Event()
-        signal = discarded.is_set
-
-        def worker_opening():
-            with cancel_opening_if(signal):
-                yield opening_cancelled()
-                yield opening_cancelled()
-
-        run = worker_opening()
-        with cancel_opening_if(signal):
-            worker = copy_context()
-            assert not worker.run(next, run)
-        try:
-            discarded.set()
-            assert worker.run(next, run)
-        finally:
-            worker.run(run.close)
-
-    def test_separate_lookups_of_a_bound_signal_poll_once(self):
-        read = MagicMock(return_value=False)
-
-        class Signal:
-            def is_set(self):
-                return read()
-
-        signal = Signal()
-        with cancel_opening_if(signal.is_set), cancel_opening_if(signal.is_set):
-            assert not opening_cancelled()
-        read.assert_called_once_with()
 
     def test_a_cancel_ends_a_remote_run_whose_session_is_still_opening(self, never_accepting_port):
         """The first dial runs out its open timeout; the cancel then ends the 1 s pause after it."""
@@ -617,7 +564,7 @@ class TestACancelledSessionOpening:
                 runtime.start(policy)
 
         assert time.monotonic() - started < 1.0
-        assert not opening_cancelled()
+        assert opening_cancellation() is None
 
 
 def _ready(

@@ -1,59 +1,36 @@
-"""Cancellation of waits while a caller opens a session or starts a policy."""
+"""The discard signal for the rollout whose policy is starting."""
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from types import MethodType
 
 
-@dataclass(eq=False)
-class _OpeningScope:
-    enclosing: tuple['_OpeningScope', ...]
-    signal: Callable[[], bool] | None
+@dataclass
+class _Opening:
+    discarded: Callable[[], bool] | None
 
     def __call__(self) -> bool:
-        # By the time a signal runs, all enclosing signals have answered False.
-        token = _cancelled.set(None)
-        try:
-            polled: set[int | tuple[int, int]] = set()
-            for scope in (*self.enclosing, self):
-                signal = scope.signal
-                if signal is None:
-                    continue
-                key = (id(signal.__self__), id(signal.__func__)) if isinstance(signal, MethodType) else id(signal)
-                if key not in polled:
-                    polled.add(key)
-                    if signal():
-                        return True
-            return False
-        finally:
-            _cancelled.reset(token)
+        signal = self.discarded
+        return signal is not None and signal()
 
 
-_cancelled: ContextVar[_OpeningScope | None] = ContextVar('opening_cancelled', default=None)
+_opening: ContextVar[_Opening | None] = ContextVar('opening', default=None)
 
 
-def opening_cancelled() -> bool:
-    """Whether a caller in the current opening scope has requested cancellation."""
-    cancellation_requested = _cancelled.get()
-    return cancellation_requested is not None and cancellation_requested()
+def opening_cancellation(default: Callable[[], bool] | None = None) -> Callable[[], bool] | None:
+    """Return the rollout's discard check during startup, or the standalone caller's check."""
+    opening = _opening.get()
+    return opening if opening is not None and opening.discarded is not None else default
 
 
 @contextmanager
-def cancel_opening_if(cancelled: Callable[[], bool] | None) -> Iterator[Callable[[], bool] | None]:
-    """Yield a live check for this block and its enclosing scopes, or None if no caller supplied one."""
-    outer = _cancelled.get()
-    enclosing = (*outer.enclosing, outer) if outer is not None else ()
-    if cancelled is None or cancelled is opening_cancelled or any(cancelled is scope for scope in enclosing):
-        yield outer
-        return
-
-    scope = _OpeningScope(enclosing, cancelled)
-    token = _cancelled.set(scope)
+def cancel_opening_if(cancelled: Callable[[], bool] | None) -> Iterator[None]:
+    opening = _Opening(cancelled)
+    token = _opening.set(opening)
     try:
-        yield scope
+        yield
     finally:
-        # A worker may hold a copy of this context after the opening has finished.
-        scope.signal = None
-        _cancelled.reset(token)
+        # A worker can retain a copy of the startup context after the first yield.
+        opening.discarded = None
+        _opening.reset(token)
