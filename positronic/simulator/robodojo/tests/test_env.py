@@ -72,17 +72,6 @@ class _RobotManager:
         return self.robot_key[self.robot_list.index(robot)].data
 
 
-# RoboDojo's layout records of each object type: two labelled bowls, a piece of clutter with no label, and a fluid.
-_OBJECTS = {
-    'Rigid': [
-        {'label': 'bowl0', 'inst_name': 'bowl_10_1'},
-        {'label': 'bowl1', 'inst_name': 'bowl_10_2'},
-        {'inst_name': 'pen_3_3'},
-    ],
-    'Fluid': [{'label': 'water', 'inst_name': 'water_0_4'}],
-}
-
-
 class _LayoutManager:
     """Stands in for RoboDojo's ``LayoutManager``: an object at x = its index, and no pose for a fluid."""
 
@@ -199,6 +188,17 @@ class _EvalEnv:
             self.end_flag = [True]
         elif self.count >= self.step_lim:
             self.end_flag, self.success = [True], [False]
+
+
+# RoboDojo's layout records of each object type: two labelled bowls, a piece of clutter with no label, and a fluid.
+_OBJECTS = {
+    'Rigid': [
+        {'label': 'bowl0', 'inst_name': 'bowl_10_1'},
+        {'label': 'bowl1', 'inst_name': 'bowl_10_2'},
+        {'inst_name': 'pen_3_3'},
+    ],
+    'Fluid': [{'label': 'water', 'inst_name': 'water_0_4'}],
+}
 
 
 @pytest.fixture
