@@ -40,6 +40,15 @@ def _robot(arm: str, *, robot_type: str = 'target', sign: int = 1) -> SimpleName
     )
 
 
+# Where the scene puts the env, and the root of each arm in the env frame.
+_ENV_ORIGIN = np.array([4.0, -2.0, 0.0])
+_ROOTS = {
+    'left_arm': np.array([0.0, 0.3, 0.75]),
+    'right_arm': np.array([0.0, -0.3, 0.75]),
+    'support_arm': np.array([0.5, 0.0, 0.75]),
+}
+
+
 class _Tensor(np.ndarray):
     """Stands in for an Isaac Lab tensor on the GPU."""
 
@@ -53,17 +62,19 @@ class _RobotManager:
         return np.asarray(values, dtype=np.float32).view(_Tensor)
 
     @classmethod
-    def _articulation(cls) -> SimpleNamespace:
+    def _articulation(cls, root: np.ndarray) -> SimpleNamespace:
         limits = np.tile([-3.0, 3.0], (1, _JOINTS + 2, 1))
         return SimpleNamespace(
             joint_pos=cls._tensor(np.zeros((1, _JOINTS + 2))),
             joint_vel=cls._tensor(np.zeros((1, _JOINTS + 2))),
             joint_pos_limits=cls._tensor(limits),
+            root_link_pose_w=cls._tensor([[*(root + _ENV_ORIGIN), 0.7071, 0.0, 0.0, 0.7071]]),
         )
 
     def __init__(self, robots: list[SimpleNamespace]):
         self.robot_list = robots
-        self.robot_key = [SimpleNamespace(data=self._articulation()) for _ in robots]
+        self.robot_key = [SimpleNamespace(data=self._articulation(_ROOTS[robot.arm_name])) for robot in robots]
+        self.scene = SimpleNamespace(env_origins=self._tensor([_ENV_ORIGIN]))
         self.ik_targets: list[np.ndarray] = []
 
     @staticmethod
@@ -286,6 +297,16 @@ def test_an_observation_holds_each_arms_state_and_each_camera_frame(make_env):
         np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_EEF_POS, arm)], [0.1, 0.2, 0.3])
         np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_EEF_QUAT, arm)], [1.0, 0.0, 0.0, 0.0])
     assert obs[_CAMERA].shape == (480, 640, 3)
+
+
+def test_a_reset_records_the_root_of_each_arm_in_the_env_frame_as_its_mount(make_env):
+    env, _ = make_env(robots=[_robot('left'), _robot('right'), _robot('support', robot_type='support')])
+
+    mounts = env.reset(_token())[protocol.FRAME_ROBOT_META][protocol.MOUNTS]
+
+    assert mounts.keys() == {'robot_state.left.q', 'robot_state.right.q'}
+    np.testing.assert_allclose(mounts['robot_state.left.q'], [0.0, 0.3, 0.75], atol=1e-6)
+    np.testing.assert_allclose(mounts['robot_state.right.q'], [0.0, -0.3, 0.75], atol=1e-6)
 
 
 def test_a_reset_reads_the_layout_of_the_token_and_starts_the_task_as_robodojo_does(make_env):

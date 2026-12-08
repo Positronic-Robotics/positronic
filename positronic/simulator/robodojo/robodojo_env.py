@@ -10,8 +10,9 @@ episode ends at RoboDojo's own verdict: the task succeeds, the episode reaches t
 the episode unstable. The privileged fields of an observation come from RoboDojo's state with no check evaluated again,
 because a check can change that state.
 
-The env measures and drives each arm at link 6, in the env frame. A step is RoboDojo's pose action when that action
-takes the command of each arm, and RoboDojo's joint action otherwise. RoboDojo's IK solves each pose in both actions.
+The env measures and drives each arm at link 6, in the env frame. A reset gives the root of each arm in that frame as
+its mount. A step is RoboDojo's pose action when that action takes the command of each arm, and RoboDojo's joint action
+otherwise. RoboDojo's IK solves each pose in both actions.
 """
 
 import logging
@@ -207,6 +208,15 @@ class RobodojoEnv(EnvProtocol):
         # Each action spans ``collect_interval`` physics steps (``EvalEnv.process_control_info``).
         return float(self._native.obs_manager.collect_interval * self._native.dt)
 
+    def _robot_meta(self) -> dict[str, Any]:
+        """The root of each arm in the env frame, as its mount. ``protocol.MOUNTS`` holds no turn of the root."""
+        origin = self._numpy(self._native.robot_manager.scene.env_origins[self._ENV])
+        mounts = {}
+        for arm, robot in self._arms():
+            root = self._numpy(self._articulation(robot).root_link_pose_w[self._ENV])[:3]
+            mounts[protocol.arm_channel(protocol.ROBOT_STATE, arm) + protocol.JOINTS_SUFFIX] = (root - origin).tolist()
+        return {protocol.MOUNTS: mounts}
+
     @telemetry.traced(telemetry.SPAN_ENV_RESET)
     def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
         # The key of the text that the layout draws, in a RoboDojo observation.
@@ -226,7 +236,7 @@ class RobodojoEnv(EnvProtocol):
         return {
             protocol.SLOTS: [{protocol.FRAME_OBS: self._observe(obs), protocol.FRAME_GOAL: obs[instruction]}],
             protocol.FRAME_META: {},
-            protocol.FRAME_ROBOT_META: {},
+            protocol.FRAME_ROBOT_META: self._robot_meta(),
             protocol.FRAME_CONTROL_DT: self._control_dt(),
         }
 

@@ -1,4 +1,5 @@
-"""On-box checks of the ARX X5 arms of ``RobodojoEnv``: the measured frame, the bundled model and the pose commands.
+"""On-box checks of the ARX X5 arms of ``RobodojoEnv``: the measured frame, the bundled model, the arm mounts and the
+pose commands.
 
 It builds the real env in RoboDojo's own interpreter and drives it with no socket. positronic's suite cannot import
 Isaac Lab. It prints one line per check, and ``ALL CHECKS PASSED`` only when every check passes.
@@ -22,10 +23,11 @@ import protocol
 from robodojo_env import RobodojoEnv
 from scipy.spatial.transform import Rotation
 
+_TOKEN = {keys.TOKEN_TASK: 'stack_bowls', keys.TOKEN_LAYOUT_SET: 0, keys.TOKEN_LAYOUT: 0}
+
 
 def _reset(env: RobodojoEnv) -> dict[str, Any]:
-    token = {keys.TOKEN_TASK: 'stack_bowls', keys.TOKEN_LAYOUT_SET: 0, keys.TOKEN_LAYOUT: 0}
-    (slot,) = env.reset(token)[protocol.SLOTS]
+    (slot,) = env.reset(_TOKEN)[protocol.SLOTS]
     return slot[protocol.FRAME_OBS]
 
 
@@ -121,10 +123,14 @@ def _vector(element: ET.Element, name: str) -> np.ndarray:
     return np.array(_attribute(element, name).split(), dtype=np.float64)
 
 
+def _root_link(model: ET.Element) -> str:
+    return _attribute(_child(model, 'link'), 'name')
+
+
 def _model_poses(bodies: dict[str, np.ndarray], joints: dict[str, float]) -> dict[str, np.ndarray]:
     """Each link of the bundled X5 URDF at ``joints``, with its root link where the env has that body."""
     model = ET.parse(_MODEL).getroot()
-    root = _attribute(_child(model, 'link'), 'name')
+    root = _root_link(model)
     poses = {root: bodies[root]}
     pending = list(model.iter('joint'))
     while pending:
@@ -167,6 +173,26 @@ def _check_model(env: RobodojoEnv) -> None:
                 )
                 worst = (max(worst[0], position), max(worst[1], rotation))
     print(f'  model: OK (each body of the bundled URDF within {worst[0]:.1e} m and {worst[1]:.1e} rad of the env)')
+
+
+def _check_mounts(env: RobodojoEnv) -> None:
+    """The mount of each arm in the robot meta of a reset is the root link of the bundled X5 URDF in the env. With
+    ``_check_model``, this places each body of the model from the recording, but for the turn of the root."""
+    position_tol = 1e-5  # m
+    mounts = env.reset(_TOKEN)[protocol.FRAME_ROBOT_META][protocol.MOUNTS]
+    signals = {protocol.arm_channel(protocol.ROBOT_STATE, arm) + protocol.JOINTS_SUFFIX: arm for arm in keys.ARMS}
+    assert mounts.keys() == signals.keys(), f'the reset gives the mounts {sorted(mounts)}'
+    root = _root_link(ET.parse(_MODEL).getroot())
+    for signal, arm in signals.items():
+        base = _bodies(env, arm)[0][root]
+        error = float(np.linalg.norm(np.asarray(mounts[signal]) - base[:3, 3]))
+        assert error < position_tol, f'the {arm} mount {mounts[signal]} is {error} m from its {root} {base[:3, 3]}'
+        turn = Rotation.from_matrix(base[:3, :3])
+        print(
+            f'  {arm} mount: OK ({np.round(mounts[signal], 4).tolist()} m, {error:.1e} m from its {root}; '
+            f'{root} turn {np.round(turn.as_euler("xyz", degrees=True), 2).tolist()} deg xyz, '
+            f'{np.degrees(turn.magnitude()):.2f} deg in all)'
+        )
 
 
 class _NativeActions:
@@ -281,6 +307,7 @@ def main() -> None:
     kept = _NativeActions(env)
     _check_flange_pose(env)
     _check_model(env)
+    _check_mounts(env)
     _check_pose_command(env, kept)
     _check_pose_delta(env, kept)
     _check_pose_beside_joints(env, kept)
