@@ -429,6 +429,13 @@ class TestACancelledSessionOpening:
 
         assert fake.dials == []
 
+    def test_discard_during_a_successful_dial_closes_the_session(self, fake_clock):
+        fake = _SlowWire(fake_clock, (1.0, MagicMock()))
+        with patch('positronic.offboard.client.InferenceSession') as session:
+            with pytest.raises(SessionOpeningCancelled), cancel_opening_if(lambda: fake_clock.now >= 0.5):
+                InferenceClient(fake, _ADDRESS).new_session()
+            session.return_value.close.assert_called_once_with()
+
     def test_a_cancel_ends_the_pause_it_comes_in_and_no_attempt_follows(self, fake_clock):
         """Attempts at 0, 1 and 3 s are refused; the cancel comes in the 4 s pause after the third."""
         fake = _SlowWire(fake_clock, *[(0.0, _refused(wire.Refusal.SILENT))] * 10)
@@ -470,6 +477,15 @@ class TestACancelledSessionOpening:
         with cancel_opening_if(lambda: fake_clock.now > 0), pytest.raises(SessionOpeningCancelled):
             InferenceClient(fake, _ADDRESS).new_session(cancelled=cancelled)
         assert len(fake.dials) == 1
+
+    def test_nested_callbacks_read_the_outer_signal_once_per_poll(self):
+        discarded = MagicMock(return_value=False)
+        with cancel_opening_if(discarded), cancel_opening_if(lambda: opening_cancelled()):
+            assert not opening_cancelled()
+            discarded.assert_called_once_with()
+            discarded.return_value = True
+            assert opening_cancelled()
+            assert discarded.call_count == 2
 
     def test_a_cancel_ends_a_remote_run_whose_session_is_still_opening(self, never_accepting_port):
         """The first dial runs out its open timeout; the cancel then ends the 1 s pause after it."""

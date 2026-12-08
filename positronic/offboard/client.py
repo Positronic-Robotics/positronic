@@ -524,15 +524,22 @@ class InferenceClient:
 
         Raises ``wire.ConnectRefused`` when the wire refuses the session and no retry clears it. ``cancelled`` lets
         another thread or process end the opening. The client checks it and any enclosing opening scope before each
-        attempt and every ``CANCEL_POLL_S`` of each pause. A discard raises ``SessionOpeningCancelled``. An attempt
-        in flight finishes first, and its dial waits ``open_timeout`` at most.
+        attempt, every ``CANCEL_POLL_S`` of each pause, and before returning an open session. A discard raises
+        ``SessionOpeningCancelled``. An attempt in flight finishes first, and its dial waits ``open_timeout`` at most.
         """
         with cancel_opening_if(cancelled) as cancellation_requested:
-            return self._connect(
+            session = self._connect(
                 self.connect_deadline,
                 reopen=lambda: self._connect(self.reconnect_deadline, reopen=None),
                 cancelled=cancellation_requested,
             )
+            try:
+                if cancellation_requested is not None and cancellation_requested():
+                    raise SessionOpeningCancelled(f'The caller cancelled the session opening: {self.session_url}')
+            except BaseException:
+                session.close()
+                raise
+            return session
 
     def wait_for_server(self) -> None:
         """Return once a server answers on the address, without opening a session.

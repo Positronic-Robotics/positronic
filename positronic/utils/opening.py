@@ -22,11 +22,15 @@ def cancel_opening_if(cancelled: Callable[[], bool] | None) -> Iterator[Callable
         return
 
     def cancellation_requested() -> bool:
+        if outer is not None and outer():
+            return True
         signal = cancelled
-        # A caller's predicate can itself consult the enclosing opening scope.
-        token = _cancelled.set(outer)
+        if signal is None:
+            return False
+        # A predicate consulting opening_cancelled() sees the enclosing scope's result for this poll.
+        token = _cancelled.set(None)
         try:
-            return (signal is not None and signal()) or (outer is not None and outer())
+            return signal()
         finally:
             _cancelled.reset(token)
 
