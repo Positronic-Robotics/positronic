@@ -311,7 +311,8 @@ def test_a_plan_names_each_rig_shape_it_takes(shape: RigShape):
 
 @pytest.mark.parametrize('shape', ['ur5', 'sim'])
 def test_a_rig_shape_outside_the_closed_set_is_refused_with_the_shapes_it_takes(shape: str):
-    with pytest.raises(ValidationError, match="rig_shape\n.*'franka', 'yam', 'molmospaces', 'robolab' or 'abc'"):
+    shapes = "'franka', 'yam', 'molmospaces', 'robolab', 'abc' or 'robodojo'"
+    with pytest.raises(ValidationError, match=f'rig_shape\n.*{shapes}'):
         a_plan(rig_shape=shape)
 
 
