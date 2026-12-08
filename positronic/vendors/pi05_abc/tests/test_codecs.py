@@ -111,3 +111,44 @@ def test_the_last_command_does_not_change_how_a_chunk_decodes():
         assert a.keys() == b.keys()
         for key in a:
             np.testing.assert_array_equal(getattr(a[key], 'positions', a[key]), getattr(b[key], 'positions', b[key]))
+
+
+def _layout(left: float, right: float) -> list[float]:
+    """`_planned(left, right)` in the layout of the state: per arm the joints, then the gripper width."""
+    return [*(left + np.arange(6) / 10), 0.75, *(right + np.arange(6) / 10), 1.0]
+
+
+def test_a_committed_prefix_codec_sends_the_plan_after_the_held_command_and_the_call_durations():
+    plan = [_planned(0.1, 0.2), _planned(0.3, 0.4), _planned(0.5, 0.6)]
+    obs = {
+        **_with_plan(_obs(_views()), plan),
+        policy_keys.CALL_TIMINGS: [{policy_keys.CALL_ID: 3, policy_keys.ELAPSED_SEC: 0.21}],
+    }
+    request = codecs.abc(last_command=True, committed_prefix=True).encode(obs)
+
+    np.testing.assert_allclose(request[pi05_abc.LAST_COMMAND], _layout(0.1, 0.2))
+    np.testing.assert_allclose(request[pi05_abc.ACTION_PREFIX], [_layout(0.3, 0.4), _layout(0.5, 0.6)])
+    assert request[pi05_abc.CALL_ELAPSED_SEC] == [0.21]
+
+
+def test_a_committed_prefix_is_clamped_to_the_yam_joint_range_as_the_held_command():
+    left = np.full(6, 0.5)
+    left[0] = -4.0
+    plan = [_planned(0.1, 0.2), _planned_joints(left, np.full(6, 0.5))]
+    request = codecs.abc(last_command=True, committed_prefix=True).encode(_with_plan(_obs(_views()), plan))
+
+    np.testing.assert_allclose(request[pi05_abc.ACTION_PREFIX][0][:2], [-2.61799, 0.5], atol=1e-6)
+
+
+@pytest.mark.parametrize('plan', [None, [], [_planned(0.1, 0.2)]], ids=['no plan', 'an ended plan', 'only held'])
+def test_with_no_command_after_the_held_one_the_committed_prefix_is_empty(plan):
+    obs = _obs(_views()) if plan is None else _with_plan(_obs(_views()), plan)
+    request = codecs.abc(last_command=True, committed_prefix=True).encode(obs)
+
+    assert request[pi05_abc.ACTION_PREFIX].shape == (0, codecs.BIMANUAL_SIZE)
+    assert request[pi05_abc.CALL_ELAPSED_SEC] == []
+
+
+def test_a_committed_prefix_needs_the_last_command():
+    with pytest.raises(ValueError, match='needs the last command'):
+        codecs.abc(committed_prefix=True)

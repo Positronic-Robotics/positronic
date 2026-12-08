@@ -12,6 +12,7 @@ code is the fork [yam-abc-reproduce](https://github.com/ninghaolu/yam-abc-reprod
 | `abc11_30k` | A full fine-tune of `pi05_abc130k` from the pi0.5 base on the real data of eleven tasks, step 29999 (a local directory) | the four tasks of `abc4_30k`, unload the plates from the dish rack, load the cups into the dish rack, put the screwdriver in the bin, place and organize the fake fruits in the fruit bowl, build the wood block tower, place the snacks into the paper bag, take the snacks out of the paper bag | `assets/abc11_yam/norm_stats.json` |
 | `abc15_30k` | A full fine-tune of `pi05_abc130k` from the pi0.5 base on the real data of fifteen tasks, step 29999 (a local directory) | the eleven tasks of `abc11_30k`, unload the cups from the dish rack, set the dinner table for one person, turn the large container upside down, unscrew the bottle caps | `assets/abc15_yam/norm_stats.json` |
 | `abc11_last_command` | A fine-tune of `pi05_abc130k_last_command_and_measured` on the real data of ABC, with the norm stats of `abc11_30k` (a local directory) | the tasks of `abc11_30k` | `assets/abc11_yam_last_command_and_measured/norm_stats.json` |
+| `abc11_last_command_rtc` | A fine-tune of `pi05_abc130k_last_command_and_measured_rtc` (a committed prefix of 0 to 20 actions) on the real data of ABC (a local directory) | the tasks of `abc11_30k` | `assets/abc11_yam_last_command_and_measured/norm_stats.json` |
 
 ## Licences
 
@@ -87,7 +88,7 @@ uv run --locked python -m positronic.vendors.pi05_abc.server bottles_16k \
     --model.checkpoint=<dir>/pi05-abc-130k-task-finetune-16000 --model.fork=<yam-abc-reproduce>
 ```
 
-`abc4_30k`, `abc11_30k`, `abc15_30k` and `abc11_last_command` need these files of their checkpoint directory:
+`abc4_30k`, `abc11_30k`, `abc15_30k`, `abc11_last_command` and `abc11_last_command_rtc` need these files of their checkpoint directory:
 `params/`, the norm stats of the table above and `_CHECKPOINT_METADATA`. The training state is not necessary.
 
 ## The last command as the state
@@ -105,6 +106,20 @@ joint range of the YAM model, and sends the state as it is. The arm stops at tha
 action relative to the last command, so a held command past the range moves each later chunk farther from the arm. The
 author's server passes `last_command` to the model with its flag `--last-command-key`, which the fork's server at
 commit `e0aedd27` does not have. Serve the command from a fork commit whose server has the flag.
+
+## A committed prefix
+
+The fork's config `pi05_abc130k_last_command_and_measured_rtc` trains as `pi05_abc130k_last_command_and_measured`, and
+each training sample also commits the first d actions of its chunk, d from 0 to 20. The committed actions are clean
+inputs and carry no loss (training-time real-time chunking, [arXiv 2512.05964](https://arxiv.org/abs/2512.05964)).
+
+`abc11_last_command_rtc` serves such a checkpoint. The codec sends the commands of the plan after the held one, clamped
+as the last command, and the durations of the client's completed calls. For each session the server keeps the last 10
+durations. It commits the first d planned commands, where d is the longest of those durations in actions, rounded up,
+and at most 20 and the plan length. The author's server takes them as `action_prefix` and `prefix_length` with its
+flag `--action-prefix`. The model keeps those actions fixed and predicts the rest of the chunk after them. When the
+answer arrives within d actions, the arm switches to the new chunk inside the committed actions, so the join has no
+jump. The first request of a session has no plan and commits nothing.
 
 ## Docker image
 

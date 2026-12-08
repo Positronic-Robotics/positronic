@@ -17,6 +17,7 @@ from positronic_model_server.protocol import AUTH_HEADER, bearer
 from positronic_wire import websocket, wire
 
 from positronic import keys
+from positronic.drivers.roboarm import command
 from positronic.offboard import roboarena
 from positronic.offboard import server as offboard_server
 from positronic.offboard.client import InferenceClient
@@ -430,3 +431,128 @@ def test_without_the_last_command_the_client_sends_no_plan():
     _, model = _play(ROUND_TRIP_NS)
 
     assert model.plans == [None] * len(model.plans)
+
+
+def test_the_committed_length_covers_the_longest_recent_call_in_actions():
+    committed = server.CommittedLength(fps=30.0, max_actions=20, window=3)
+
+    assert committed.update([], available=40) == 0
+    assert committed.update([0.2], available=40) == 6
+    assert committed.update([0.1], available=40) == 6
+    # Exactly 10 periods is 10 actions, not 11.
+    assert committed.update([1 / 3], available=40) == 10
+    assert committed.update([0.1, 0.1], available=40) == 10
+    # The 1/3 s call has left the window of 3.
+    assert committed.update([0.1], available=40) == 3
+
+
+def test_the_committed_length_is_at_most_the_trained_delay_and_the_plan():
+    committed = server.CommittedLength(fps=30.0, max_actions=20)
+
+    assert committed.update([2.0], available=40) == 20
+    assert committed.update([], available=4) == 4
+
+
+def _planned_command(value: float) -> dict[str, Any]:
+    joints = value + np.arange(6, dtype=np.float32) / 10
+    return {
+        **{
+            keys.arm_channel(keys.ROBOT_COMMAND, arm): command.JointPosition(positions=joints)
+            for arm in keys.BIMANUAL_ARMS
+        },
+        **{keys.arm_channel(keys.TARGET_GRIP, arm): 0.0 for arm in keys.BIMANUAL_ARMS},
+    }
+
+
+def test_an_rtc_session_commits_the_planned_commands_of_the_longest_recent_call(tmp_path):
+    command = server.COMMANDS['abc11_last_command_rtc'].kwargs
+    port = _free_port()
+    model = command['model'].override(checkpoint=str(tmp_path / 'c'), fork=str(_fork(tmp_path)), port=port)
+    plan = [_planned_command(0.1 * i) for i in range(8)]
+    obs = {
+        **_obs(),
+        policy_keys.RTC.ACTION_PREFIX: {
+            policy_keys.RTC.PREFIX_ACTIONS: plan,
+            policy_keys.RTC.CHUNK_OFFSET_SEC: 0.5,
+            policy_keys.RTC.OBSERVATION_OFFSET_SEC: 0.0,
+        },
+        policy_keys.CALL_TIMINGS: [{policy_keys.CALL_ID: 0, policy_keys.ELAPSED_SEC: 0.1}],
+    }
+
+    _infer_in_a_session(PolicyServer(model, command['pipeline'], auth_token=TOKEN), obs, 'crop=none')
+
+    started, warm, request = _log(tmp_path)
+    # rules-allow: hardcoded-keys — the fields and the flags of the author's server as its code spells them.
+    sent = request[author_server_stand_in.REQUEST]
+    assert sent['prefix_length'] == 3
+    # The plan after the held command, per arm the joints and then the gripper width (1 - 0 for an open grip).
+    expected = [[*(0.1 * i + np.arange(6) / 10), 1.0] * 2 for i in (1, 2, 3)]
+    np.testing.assert_allclose(sent['action_prefix'], expected, atol=1e-6)
+    assert 'call_elapsed_sec' not in sent
+    assert warm[author_server_stand_in.REQUEST]['prefix_length'] == 0
+    assert warm[author_server_stand_in.REQUEST]['action_prefix'] == []
+    flags = started[author_server_stand_in.ARGV][1:]
+    assert '--action-prefix' in flags
+    assert flags[flags.index('--config') + 1] == server.RTC_CONFIG
+
+
+class _CommittedModel(_Model):
+    """Answers as a checkpoint with a committed prefix does: the first `d` actions of each chunk are the planned
+    commands after the held one, unchanged, and `d` comes from the call durations as the server sets it."""
+
+    def __init__(self, runtime: Executor, latency_ns: int):
+        super().__init__(runtime, latency_ns)
+        self._committed = server.CommittedLength(codecs.FPS, server.RTC_MAX_DELAY)
+        self.lengths: list[int] = []
+
+    def submit(self, function, obs):
+        call = len(self.observed_ns)
+        self.observed_ns.append(self._runtime.time_ns)
+        prefix = obs.get(policy_keys.RTC.ACTION_PREFIX)
+        self.plans.append(prefix)
+        after_held = prefix[policy_keys.RTC.PREFIX_ACTIONS][1:] if prefix else []
+        elapsed = [timing[policy_keys.ELAPSED_SEC] for timing in obs.get(policy_keys.CALL_TIMINGS, ())]
+        length = self._committed.update(elapsed, len(after_held))
+        self.lengths.append(length)
+        chunk = [dict(command) for command in after_held[:length]]
+        chunk += [{MOTOR: (call, i)} for i in range(length, len(author_server_stand_in.CHUNK))]
+        self._answers.append(_Answer(self._runtime, chunk, self._runtime.time_ns + self._latency_ns))
+        return self._answers[-1]
+
+
+def test_a_committed_prefix_keeps_the_arm_on_the_old_plan_until_the_new_actions():
+    now = [0]
+    runtime = Executor(lambda: now[0], simulated=True, charge_inference_time=False)
+    model = _CommittedModel(runtime, ROUND_TRIP_NS)
+    runtime.submit = model.submit
+    runtime.has_ready_answers = model.has_ready_answers
+    local = server.pipeline(crop='none', last_command=True, committed_prefix=True).local
+    run = runtime.start(spec.from_spec(local.to_spec()), lambda obs: [])
+    emitted: list[tuple[int, Any]] = []
+    try:
+        for now[0] in range(0, 3_000_000_000, 1_000_000):
+            step = run.send({})
+            while model.has_ready_answers():
+                step = Step({**step.commands, **run.send({}).commands}, step.resume_at_ns)
+            if MOTOR in step.commands and (not emitted or emitted[-1][1] != step.commands[MOTOR]):
+                emitted.append((now[0], step.commands[MOTOR]))
+    finally:
+        run.close()
+        runtime.close()
+
+    # 197 ms is 5.9 periods: from the second call on, each chunk commits 6 planned commands.
+    assert model.lengths[0] == 0
+    assert set(model.lengths[1:]) == {6}
+    played = [value for _, value in emitted]
+    for before, after in zip(played, played[1:], strict=False):
+        (call, index), (next_call, next_index) = before, after
+        # Each command follows the one before it in its own chunk, or a new chunk takes over after its prefix: the
+        # arm plays every committed command and no new action that a committed one replaced.
+        assert (next_call, next_index) == (call, index + 1) or (next_call > call and next_index == 6)
+    # Each command of a later chunk plays within one period of the time its own chunk planned it. The first chunk
+    # starts when it arrives.
+    assert any(call > 0 for _, (call, _) in emitted)
+    for time, (call, index) in emitted:
+        if call == 0:
+            continue
+        assert abs(time - (model.observed_ns[call] + index * PERIOD_NS)) < PERIOD_NS

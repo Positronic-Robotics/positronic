@@ -10,6 +10,13 @@ PROMPT = 'prompt'
 # input reads it.
 LAST_COMMAND = 'last_command'
 ACTIONS = 'actions'
+# The committed actions that open the next chunk, in the layout of `state`, and their count. Only a checkpoint trained
+# with a committed prefix reads them.
+ACTION_PREFIX = 'action_prefix'
+PREFIX_LENGTH = 'prefix_length'
+# The durations of the client's completed calls, in seconds. The codec passes them to the model, which sets the prefix
+# length from them; the author's server does not get them.
+CALL_ELAPSED_SEC = 'call_elapsed_sec'
 # The camera roles that the `images` field carries.
 TOP_CAMERA = 'top'
 LEFT_CAMERA = 'left'
