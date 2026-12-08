@@ -47,8 +47,8 @@ PANDA_HAND_FRAME = geom.Transform3D(np.array([0.0, 0.0, -0.04525]), geom.Rotatio
 YAM_GRASP_SITE_FRAME = geom.Transform3D(
     np.array([0.0, 0.0408, -0.0033]), geom.Rotation.from_euler([0.0, 0.0, -1.5707963268])
 )
-# The flange of the ARX X5, ``link6``, measured from ``GRIPPER_SITE``. ``GRIPPER_SITE`` is 149.3mm along x of ``link6``,
-# the approach axis, between the closed fingers. RoboDojo measures and drives its X5 arms at ``link6``.
+# ``link6`` of the ARX X5 measured from ``GRIPPER_SITE``: the flange where RoboDojo measures and drives its X5 arms.
+# ``GRIPPER_SITE`` is between the closed fingers, 149.3mm along the approach axis, x of ``link6``.
 ARX_X5_FLANGE_FRAME = geom.Transform3D(
     np.array([0.149335, -0.000002, -0.000854]), geom.Rotation.from_euler([0.0, 1.5707963268, 0.0])
 ).inv

@@ -1,8 +1,8 @@
 """Serves RoboDojo's tasks over the env-server protocol, as ``launcher.py`` spawns it.
 
-It runs in RoboDojo's own interpreter, in the RoboDojo checkout, with the checkout on ``PYTHONPATH``. It starts the
-Isaac app as RoboDojo's own eval does, and builds RoboDojo's ``EvalEnv`` with no policy client, no video and no
-result files. Importing it starts the app.
+It runs in RoboDojo's own interpreter, in the RoboDojo checkout, with the checkout on ``PYTHONPATH``. An import of it
+starts the Isaac app as RoboDojo's own eval does. It builds RoboDojo's ``EvalEnv`` with no policy client, no video and
+no result files.
 """
 
 import argparse

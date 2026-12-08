@@ -10,11 +10,8 @@ episode ends at RoboDojo's own verdict: the task succeeds, the episode reaches t
 the episode unstable. The privileged fields of an observation come from RoboDojo's state with no check evaluated again,
 because a check can change that state.
 
-The env measures and drives each arm at link 6, in the env frame. When each arm has a pose command, the step is
-RoboDojo's pose action, and RoboDojo's own IK solves each pose, as in a RoboDojo eval of a pose policy. An arm whose
-pose has no solution keeps its last target. RoboDojo's pose action takes no joint target, so any other step is
-RoboDojo's joint action: the env solves each pose with the same IK, and an arm whose pose has no solution holds its
-joints.
+The env measures and drives each arm at link 6, in the env frame. A step is RoboDojo's pose action when that action
+takes the command of each arm, and RoboDojo's joint action otherwise. RoboDojo's IK solves each pose in both actions.
 """
 
 import logging

@@ -1,11 +1,9 @@
-"""On-box checks of the ARX X5 arms of ``RobodojoEnv``: the frame that the env measures, the model that positronic
-bundles, and the pose commands.
+"""On-box checks of the ARX X5 arms of ``RobodojoEnv``: the measured frame, the bundled model and the pose commands.
 
-positronic's suite cannot import Isaac Lab, so this script builds the real env in RoboDojo's own interpreter and drives
-it with no socket. It prints one line per check, and ``ALL CHECKS PASSED`` only when every check passes.
+It builds the real env in RoboDojo's own interpreter and drives it with no socket. positronic's suite cannot import
+Isaac Lab. It prints one line per check, and ``ALL CHECKS PASSED`` only when every check passes.
 
-Run it on a GPU host after ``launcher.ensure_robodojo`` built RoboDojo's environment, as the launcher runs ``serve.py``
-(AppLauncher flags apply)::
+Run it on a GPU host after ``launcher.ensure_robodojo`` builds RoboDojo's environment. AppLauncher flags apply::
 
     cd ~/.cache/positronic/robodojo/src
     PYTHONPATH=<positronic>/positronic/simulator/env_server:. OMNI_KIT_ACCEPT_EULA=YES \\
