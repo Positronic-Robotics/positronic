@@ -24,12 +24,15 @@ import protocol
 from robodojo_env import RobodojoEnv
 from scipy.spatial.transform import Rotation
 
-_MODEL = Path(__file__).resolve().parents[2] / 'assets' / 'arx_x5' / 'X5A.urdf'
+
+def _reset(env: RobodojoEnv) -> dict[str, Any]:
+    token = {keys.TOKEN_TASK: 'stack_bowls', keys.TOKEN_LAYOUT_SET: 0, keys.TOKEN_LAYOUT: 0}
+    (slot,) = env.reset(token)[protocol.SLOTS]
+    return slot[protocol.FRAME_OBS]
+
+
 # The actions that a target gets to settle. RoboDojo reaches a target within one action.
 _SETTLE_STEPS = 10
-# How close link 6 must come to a pose target.
-_POSITION_TOL = 5e-3  # m
-_ROTATION_TOL = 0.05  # rad
 
 
 def _action(commands: dict[str, dict[str, Any]], grip: float = 0.0) -> dict[str, Any]:
@@ -44,40 +47,6 @@ def _hold() -> dict[str, dict[str, Any]]:
     return {arm: {protocol.COMMAND_TYPE: protocol.HOLD} for arm in keys.ARMS}
 
 
-def _pose(position: np.ndarray, rotation: np.ndarray) -> np.ndarray:
-    """A 4x4 pose."""
-    pose = np.eye(4)
-    pose[:3, :3], pose[:3, 3] = rotation, position
-    return pose
-
-
-def _wire_pose(pose: np.ndarray) -> np.ndarray:
-    return np.concatenate([pose[:3, 3], pose[:3, :3].reshape(-1)])
-
-
-def _flange(obs: dict[str, Any], arm: str) -> np.ndarray:
-    """Link 6 of ``arm`` as the env reports it."""
-    position = obs[protocol.arm_channel(protocol.OBS_EEF_POS, arm)]
-    quat = obs[protocol.arm_channel(protocol.OBS_EEF_QUAT, arm)]
-    return _pose(np.asarray(position, dtype=np.float64), Rotation.from_quat(quat, scalar_first=True).as_matrix())
-
-
-def _joints(obs: dict[str, Any], arm: str) -> np.ndarray:
-    return np.asarray(obs[protocol.arm_channel(protocol.OBS_JOINT_POS, arm)], dtype=np.float64)
-
-
-def _pose_error(pose: np.ndarray, target: np.ndarray) -> tuple[float, float]:
-    """The distance from ``pose`` to ``target``, in metres and in radians."""
-    rotation = Rotation.from_matrix(target[:3, :3].T @ pose[:3, :3]).magnitude()
-    return float(np.linalg.norm(pose[:3, 3] - target[:3, 3])), float(rotation)
-
-
-def _reset(env: RobodojoEnv) -> dict[str, Any]:
-    token = {keys.TOKEN_TASK: 'stack_bowls', keys.TOKEN_LAYOUT_SET: 0, keys.TOKEN_LAYOUT: 0}
-    (slot,) = env.reset(token)[protocol.SLOTS]
-    return slot[protocol.FRAME_OBS]
-
-
 def _step(env: RobodojoEnv, action: dict[str, Any], steps: int = 1) -> dict[str, Any]:
     slot: dict[str, Any] = {}
     for _ in range(steps):
@@ -86,22 +55,18 @@ def _step(env: RobodojoEnv, action: dict[str, Any], steps: int = 1) -> dict[str,
     return slot[protocol.FRAME_OBS]
 
 
-class _NativeActions:
-    """Keeps each action that the env gives RoboDojo since the last ``clear``."""
+def _pose(position: np.ndarray, rotation: np.ndarray) -> np.ndarray:
+    """A 4x4 pose."""
+    pose = np.eye(4)
+    pose[:3, :3], pose[:3, 3] = rotation, position
+    return pose
 
-    def __init__(self, env: RobodojoEnv):
-        self.actions: list[dict[str, Any]] = []
-        native_action = env._native_action
 
-        def kept(action: dict[str, Any]) -> dict[str, np.ndarray]:
-            native = native_action(action)
-            self.actions.append(native)
-            return native
-
-        env._native_action = kept
-
-    def clear(self) -> None:
-        self.actions.clear()
+def _flange(obs: dict[str, Any], arm: str) -> np.ndarray:
+    """Link 6 of ``arm`` as the env reports it."""
+    position = obs[protocol.arm_channel(protocol.OBS_EEF_POS, arm)]
+    quat = obs[protocol.arm_channel(protocol.OBS_EEF_QUAT, arm)]
+    return _pose(np.asarray(position, dtype=np.float64), Rotation.from_quat(quat, scalar_first=True).as_matrix())
 
 
 def _bodies(env: RobodojoEnv, arm: str) -> tuple[dict[str, np.ndarray], dict[str, float]]:
@@ -116,6 +81,30 @@ def _bodies(env: RobodojoEnv, arm: str) -> tuple[dict[str, np.ndarray], dict[str
         bodies[name] = _pose(vector[:3] - origin, Rotation.from_quat(vector[3:7], scalar_first=True).as_matrix())
     joints = dict(zip(articulation.joint_names, np.asarray(data.joint_pos[0].cpu(), dtype=np.float64), strict=True))
     return bodies, joints
+
+
+def _pose_error(pose: np.ndarray, target: np.ndarray) -> tuple[float, float]:
+    """The distance from ``pose`` to ``target``, in metres and in radians."""
+    rotation = Rotation.from_matrix(target[:3, :3].T @ pose[:3, :3]).magnitude()
+    return float(np.linalg.norm(pose[:3, 3] - target[:3, 3])), float(rotation)
+
+
+def _check_flange_pose(env: RobodojoEnv) -> None:
+    """Each arm reports the pose of its body ``link6``, in the env frame."""
+    _reset(env)
+    obs = _step(env, _action(_hold()), _SETTLE_STEPS)
+    for arm in keys.ARMS:
+        bodies, _ = _bodies(env, arm)
+        position, rotation = _pose_error(_flange(obs, arm), bodies['link6'])
+        assert position < 1e-5 and rotation < 1e-4, f'the {arm} arm reports link 6 {position} m, {rotation} rad off'
+    print('  flange pose: OK (each arm reports its link6 body in the env frame)')
+
+
+def _joints(obs: dict[str, Any], arm: str) -> np.ndarray:
+    return np.asarray(obs[protocol.arm_channel(protocol.OBS_JOINT_POS, arm)], dtype=np.float64)
+
+
+_MODEL = Path(__file__).resolve().parents[2] / 'assets' / 'arx_x5' / 'X5A.urdf'
 
 
 def _child(element: ET.Element, tag: str) -> ET.Element:
@@ -156,17 +145,6 @@ def _model_poses(bodies: dict[str, np.ndarray], joints: dict[str, float]) -> dic
     return poses
 
 
-def _check_flange_pose(env: RobodojoEnv) -> None:
-    """Each arm reports the pose of its body ``link6``, in the env frame."""
-    _reset(env)
-    obs = _step(env, _action(_hold()), _SETTLE_STEPS)
-    for arm in keys.ARMS:
-        bodies, _ = _bodies(env, arm)
-        position, rotation = _pose_error(_flange(obs, arm), bodies['link6'])
-        assert position < 1e-5 and rotation < 1e-4, f'the {arm} arm reports link 6 {position} m, {rotation} rad off'
-    print('  flange pose: OK (each arm reports its link6 body in the env frame)')
-
-
 def _check_model(env: RobodojoEnv) -> None:
     """The bundled X5 URDF puts each body of each arm where the env does, at the start pose and after a joint move."""
     # How far each body of the bundled model may be from the same body in the env.
@@ -193,9 +171,36 @@ def _check_model(env: RobodojoEnv) -> None:
     print(f'  model: OK (each body of the bundled URDF within {worst[0]:.1e} m and {worst[1]:.1e} rad of the env)')
 
 
+class _NativeActions:
+    """Keeps each action that the env gives RoboDojo since the last ``clear``."""
+
+    def __init__(self, env: RobodojoEnv):
+        self.actions: list[dict[str, Any]] = []
+        native_action = env._native_action
+
+        def kept(action: dict[str, Any]) -> dict[str, np.ndarray]:
+            native = native_action(action)
+            self.actions.append(native)
+            return native
+
+        env._native_action = kept
+
+    def clear(self) -> None:
+        self.actions.clear()
+
+
 def _moved(flange: np.ndarray, lift: float, turn: float) -> np.ndarray:
     """``flange`` moved ``lift`` up the env z, and turned ``turn`` about its own x."""
     return _pose(flange[:3, 3] + [0.0, 0.0, lift], flange[:3, :3] @ Rotation.from_euler('x', turn).as_matrix())
+
+
+def _wire_pose(pose: np.ndarray) -> np.ndarray:
+    return np.concatenate([pose[:3, 3], pose[:3, :3].reshape(-1)])
+
+
+# How close link 6 must come to a pose target.
+_POSITION_TOL = 5e-3  # m
+_ROTATION_TOL = 0.05  # rad
 
 
 def _check_pose_command(env: RobodojoEnv, kept: _NativeActions) -> None:
