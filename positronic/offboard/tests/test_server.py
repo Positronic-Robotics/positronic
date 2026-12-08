@@ -73,7 +73,7 @@ class _FailingWire(server_wire.Wire):
         keepalive: server_wire.KeepaliveHandler,
         authorized: server_wire.Authorized,
         *,
-        accept_arguments: bool = False,
+        accept_arguments: bool = True,
     ) -> None:
         pass
 
@@ -98,7 +98,7 @@ class _UnbindableWire(server_wire.Wire):
         keepalive: server_wire.KeepaliveHandler,
         authorized: server_wire.Authorized,
         *,
-        accept_arguments: bool = False,
+        accept_arguments: bool = True,
     ) -> None:
         raise OSError('that port is taken')
 

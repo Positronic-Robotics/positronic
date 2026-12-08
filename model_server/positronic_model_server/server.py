@@ -348,7 +348,7 @@ class ModelServer:
                 return
             for transport in wires:
                 started.append(transport)
-                await transport.start(self._serve_session, self._keepalive, self._authorized, accept_arguments=True)
+                await transport.start(self._serve_session, self._keepalive, self._authorized)
             self._last_activity = time.monotonic()
             serving = [asyncio.create_task(transport.serve()) for transport in started]
             ending = [asyncio.wrap_future(self._stop)]

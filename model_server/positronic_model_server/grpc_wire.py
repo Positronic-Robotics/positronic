@@ -115,7 +115,7 @@ class GrpcWire(server_wire.Wire):
         keepalive: server_wire.KeepaliveHandler,
         authorized: server_wire.Authorized,
         *,
-        accept_arguments: bool = False,
+        accept_arguments: bool = True,
     ) -> None:
         """Bind the gRPC port, which carries sessions and the keepalive call."""
 

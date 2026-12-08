@@ -300,7 +300,7 @@ class WebsocketWire(server_wire.Wire):
         keepalive: server_wire.KeepaliveHandler,
         authorized: server_wire.Authorized,
         *,
-        accept_arguments: bool = False,
+        accept_arguments: bool = True,
     ) -> None:
         self._served = False
         binds = self._binds

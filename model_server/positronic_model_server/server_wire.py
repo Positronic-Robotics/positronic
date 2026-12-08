@@ -105,7 +105,7 @@ class Wire(abc.ABC):
         keepalive: KeepaliveHandler,
         authorized: Authorized,
         *,
-        accept_arguments: bool = False,
+        accept_arguments: bool = True,
     ) -> None:
         """Bind, give every accepted session to ``session``, and answer every keepalive call from ``keepalive``.
 
