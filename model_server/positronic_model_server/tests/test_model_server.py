@@ -349,8 +349,8 @@ def test_partial_listener_startup_releases_all_ports_and_model(transport_types, 
     listeners = [transport_type(server_wire.ServedHostPort('127.0.0.1', 0)) for _ in range(2)]
     start = listeners[1].start
 
-    async def failing_start(*args, **kwargs):
-        await start(*args, **kwargs)
+    async def failing_start(*args):
+        await start(*args)
         raise RuntimeError('listener startup failed')
 
     monkeypatch.setattr(listeners[1], 'start', failing_start)

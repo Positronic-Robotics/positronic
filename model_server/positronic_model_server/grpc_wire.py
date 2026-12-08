@@ -128,8 +128,10 @@ class GrpcWire(server_wire.Wire):
                 refusal = f'No session on {conn.session_path!r}; sessions open on {wire.SESSION_PATH}'
                 await context.abort(grpc.StatusCode.NOT_FOUND, refusal)
             try:
-                if accept_arguments and headers.get(wire.SESSION_ARGUMENTS_HEADER) == '1':
-                    await context.send_initial_metadata(((wire.SESSION_ARGUMENTS_HEADER, '1'),))
+                if accept_arguments and headers.get(wire.SESSION_ARGUMENTS_HEADER) == wire.SESSION_ARGUMENTS_VALUE:
+                    await context.send_initial_metadata((
+                        (wire.SESSION_ARGUMENTS_HEADER, wire.SESSION_ARGUMENTS_VALUE),
+                    ))
                 await session(conn)
             except Exception as e:
                 # The session reports its own errors over the stream. One that reaches here reaches the client

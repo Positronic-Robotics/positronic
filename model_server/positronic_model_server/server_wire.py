@@ -6,6 +6,7 @@ The client side, and the facts both ends share, are ``positronic_wire``.
 import abc
 import dataclasses
 from collections.abc import Awaitable, Callable, Mapping
+from types import MappingProxyType
 from typing import Any
 
 from positronic_wire import wire
@@ -56,7 +57,7 @@ class ServerConnection(abc.ABC):
     def query_params(self) -> list[tuple[str, str]]:
         """The session params the client asked for."""
 
-    headers: Mapping[str, str]  # Session headers with lowercase names.
+    headers: Mapping[str, str] = MappingProxyType({})  # Session headers with lowercase names.
 
     @property
     def session_purpose(self) -> str | None:

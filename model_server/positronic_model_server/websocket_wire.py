@@ -266,8 +266,11 @@ class WebsocketWire(server_wire.Wire):
             await send({'type': 'websocket.close', 'code': 1008})
             return
         response_headers = []
-        if accept_arguments and headers.get(wire.SESSION_ARGUMENTS_HEADER) == '1':
-            response_headers.append((wire.SESSION_ARGUMENTS_HEADER.encode('ascii'), b'1'))
+        if accept_arguments and headers.get(wire.SESSION_ARGUMENTS_HEADER) == wire.SESSION_ARGUMENTS_VALUE:
+            response_headers.append((
+                wire.SESSION_ARGUMENTS_HEADER.encode('ascii'),
+                wire.SESSION_ARGUMENTS_VALUE.encode('ascii'),
+            ))
         await send({'type': 'websocket.accept', 'headers': response_headers})
         conn = WebsocketServerConnection(scope, headers, receive, send, self.served_address, self.CLOSE_TIMEOUT_SEC)
         await session(conn)

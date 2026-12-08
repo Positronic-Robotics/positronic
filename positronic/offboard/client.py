@@ -522,14 +522,16 @@ class InferenceClient:
         """
         dial_started = time.monotonic()
         headers = self.headers
+        if headers and any(name.lower() == wire.SESSION_ARGUMENTS_HEADER for name in headers):
+            raise ValueError(f'{wire.SESSION_ARGUMENTS_HEADER} is reserved for session arguments')
         if opening_arguments is not None:
-            headers = {**(headers or {}), wire.SESSION_ARGUMENTS_HEADER: '1'}
+            headers = {**(headers or {}), wire.SESSION_ARGUMENTS_HEADER: wire.SESSION_ARGUMENTS_VALUE}
         conn = self._wire.dial(self._address, headers, open_timeout)
         dial = Dial(self.session_url, (time.monotonic() - dial_started) * 1000.0)
         try:
             if opening_arguments is not None:
                 headers = conn.response_headers(min(STATUS_UPDATE_TIMEOUT_S, time_left(ready_by)))
-                if headers.get(wire.SESSION_ARGUMENTS_HEADER) != '1':
+                if headers.get(wire.SESSION_ARGUMENTS_HEADER) != wire.SESSION_ARGUMENTS_VALUE:
                     raise RuntimeError('This server does not support session arguments')
                 conn.send(opening_arguments, timeout=time_left(ready_by))
             return InferenceSession(conn, infer_timeout=self.infer_timeout, ready_by=ready_by, reopen=reopen, dial=dial)

@@ -611,6 +611,12 @@ def test_session_reads_capacity_separately_from_metadata(version, limit):
     assert protocol.MAX_IN_FLIGHT not in session.metadata
 
 
+def test_custom_headers_cannot_request_an_argument_frame():
+    client = InferenceClient(_FakeWire(), _ADDRESS, headers={wire.SESSION_ARGUMENTS_HEADER.title(): '1'})
+    with pytest.raises(ValueError, match='reserved for session arguments'):
+        client.new_session()
+
+
 def test_an_older_server_receives_no_arguments_as_an_observation():
     conn = _connection(_ready('older'))
     conn.response_headers.return_value = {}

@@ -271,7 +271,7 @@ class ModelServer:
         params = spec.resolve_params(model.parameters, requested)
         session_id = uuid4().hex
         args, kwargs = [], {}
-        if conn.headers.get(wire.SESSION_ARGUMENTS_HEADER) == '1':
+        if conn.headers.get(wire.SESSION_ARGUMENTS_HEADER) == wire.SESSION_ARGUMENTS_VALUE:
             try:
                 async with asyncio.timeout(30):
                     opening = await conn.receive()

@@ -22,6 +22,7 @@ ALIVE_SECONDS = 'alive_seconds'
 # The session header that names why a client opens a session.
 SESSION_PURPOSE_HEADER = 'positronic-session-purpose'
 SESSION_ARGUMENTS_HEADER = 'positronic-session-arguments'
+SESSION_ARGUMENTS_VALUE = '1'
 # The session purpose of a warm-up session.
 WARM_UP_PURPOSE = 'warm-up'
 
@@ -185,7 +186,8 @@ class ClientConnection(abc.ABC):
     def response_headers(self, timeout: float) -> Mapping[str, str]:
         """Opening response headers with lowercase names, or an empty mapping on a wire without headers.
 
-        Raises ``TimeoutError`` if the headers do not arrive within ``timeout`` seconds.
+        gRPC distinguishes empty metadata from a refused stream when the first message or final status arrives.
+        Raises ``TimeoutError`` if the response cannot be determined within ``timeout`` seconds.
         """
         return {}
 
