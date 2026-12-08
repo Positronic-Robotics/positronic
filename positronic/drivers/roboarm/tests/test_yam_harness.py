@@ -224,7 +224,7 @@ def test_a_ramp_keeps_the_acceleration_cap_on_every_tick_of_a_random_case(seed, 
     assert max(_ramp_speed_changes(steps), default=0.0) <= 1e-6
 
 
-def _step_of_main(step: _StreamStep) -> np.ndarray:
+def _unramped_step(step: _StreamStep) -> np.ndarray:
     """The joints that a stream with no ramp sends: toward the target at the speed cap, counting one tick at most."""
     toward = step.target - step.sent
     farthest = float(np.max(np.abs(toward)))
@@ -238,4 +238,4 @@ def test_a_random_stream_with_no_refused_or_cut_target_steps_as_a_stream_with_no
     harness.run_case(_random_ticks(harness.random_case(seed, weights=CLEAN_WEIGHTS)), base_pose=harness.RIGHT_MOUNT)
     assert steps
     for step in steps:
-        np.testing.assert_array_equal(step.taken, _step_of_main(step))
+        np.testing.assert_array_equal(step.taken, _unramped_step(step))
