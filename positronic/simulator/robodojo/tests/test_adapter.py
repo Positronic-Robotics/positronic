@@ -2,7 +2,10 @@
 
 import numpy as np
 
-from positronic import keys
+import pimm
+from positronic import geom, keys
+from positronic.drivers.roboarm import command as roboarm_command
+from positronic.drivers.roboarm.models import ARX_X5_FLANGE_FRAME
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import protocol
 from positronic.simulator.robodojo import keys as robodojo_keys
@@ -64,11 +67,34 @@ def test_the_observations_hold_each_arm_its_grip_and_each_camera():
 
     left, right = robodojo_keys.ARMS
     np.testing.assert_allclose(obs[keys.arm_channel(keys.ROBOT_STATE, right)].q, np.full(6, 0.1), rtol=1e-6)
-    np.testing.assert_allclose(obs[keys.arm_channel(keys.ROBOT_STATE, right)].ee_pose.translation, [0.3, 0.1, 0.2])
     assert obs[keys.arm_channel(keys.GRIP, left)] == 0.0
     assert obs[keys.arm_channel(keys.GRIP, right)] == 0.5
     for logical in CAMERAS:
         assert obs[logical].array.shape == (480, 640, 3)
+
+
+def test_each_arm_reports_its_pose_at_the_gripper_from_link_6_that_the_env_measures():
+    obs = RobodojoAdapter(CAMERAS).observations(_raw_obs())
+
+    # The stand-in env measures link 6 of the right arm at [0.3, 0.1, 0.2], with no rotation.
+    link6 = geom.Transform3D(np.array([0.3, 0.1, 0.2]))
+    ee_pose = obs[keys.arm_channel(keys.ROBOT_STATE, robodojo_keys.ARMS[1])].ee_pose
+    np.testing.assert_allclose(ee_pose.as_matrix, (link6 * ARX_X5_FLANGE_FRAME.inv).as_matrix, atol=1e-6)
+    # The gripper is 149.3 mm along x of link 6.
+    np.testing.assert_allclose(ee_pose.translation, [0.449335, 0.099998, 0.199146], atol=1e-6)
+
+
+def test_a_pose_command_at_the_gripper_goes_to_the_env_at_link_6():
+    adapter = RobodojoAdapter(CAMERAS)
+    pose = geom.Transform3D(np.array([0.4, 0.1, 0.3]), geom.Rotation.from_euler([0.1, 0.2, 0.3]))
+    channel = keys.arm_channel(keys.ROBOT_COMMAND, robodojo_keys.ARMS[0])
+
+    wired = adapter.action({channel: pimm.Message(roboarm_command.CartesianPosition(pose))})[channel]
+
+    rotation_matrix = geom.Rotation.Representation.ROTATION_MATRIX
+    assert wired[protocol.COMMAND_TYPE] == protocol.CARTESIAN
+    expected = (pose * ARX_X5_FLANGE_FRAME).as_vector(rotation_matrix)
+    np.testing.assert_allclose(wired[protocol.COMMAND_POSE], expected, atol=1e-12)
 
 
 def test_the_privileged_signals_are_the_object_poses_the_checks_the_process_score_and_the_commanded_grips():

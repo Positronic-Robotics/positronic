@@ -14,7 +14,9 @@ import pytest
 import pimm
 from positronic import keys
 from positronic.cfg.eval.sim import robodojo as robodojo_cfg
+from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.ik import ee_frames
+from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, bundled_arx_x5_model
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.proxy import RemoteEnvControlSystem
@@ -277,8 +279,14 @@ def test_the_embodiment_drives_both_arms_with_a_grip_each_and_reads_the_three_ca
     assert embodiment.simulated
 
 
-def test_the_embodiment_states_no_pose_frame_so_it_runs_only_joint_policies():
+def test_the_embodiment_carries_the_x5_model_and_states_each_pose_signal_at_the_gripper():
     static_meta = robodojo_cfg.benchmark.instantiate().embodiment.static_meta
 
-    assert static_meta[eval_keys.POSE_SIGNALS] == []
-    assert ee_frames(static_meta) == {}
+    assert static_meta[roboarm_keys.URDF] == bundled_arx_x5_model()[roboarm_keys.URDF]
+    frames = ee_frames(static_meta)
+    pose_signals = {
+        *(f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_POSE_SUFFIX}' for arm in robodojo_keys.ARMS),
+        *(f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.POSE_SUFFIX}' for arm in robodojo_keys.ARMS),
+    }
+    assert set(static_meta[eval_keys.POSE_SIGNALS]) == pose_signals
+    assert frames == dict.fromkeys(pose_signals, EEFrame(site=GRIPPER_SITE))
