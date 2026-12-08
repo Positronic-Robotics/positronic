@@ -432,6 +432,8 @@ the manifest names the config blob, and the registry refuses a reference to it. 
 the 50 GB budget. When the tag names an index, as a push from the containerd image store does, the
 digest is the index's and the size is its linux/amd64 image's, as the platform counts it. The platform sees the same `401` or `404`: the image is not public, or the name
 is wrong.
+Docker Hub answers `429` when it limits anonymous reads from your address. The script then waits and
+reads again, for about 15 minutes in total.
 
 The script reads a public image only. For a private image, log in with the credential you give
 the platform, and read the same two values with it:
