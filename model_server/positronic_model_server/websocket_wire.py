@@ -257,6 +257,7 @@ class WebsocketWire(server_wire.Wire):
         send: ASGISendCallable,
         session: server_wire.SessionHandler,
         authorized: bool,
+        accept_arguments: bool,
     ) -> None:
         opening = await receive()
         if opening['type'] != 'websocket.connect':
@@ -264,7 +265,10 @@ class WebsocketWire(server_wire.Wire):
         if scope['path'] != SESSION_PATH or not authorized:
             await send({'type': 'websocket.close', 'code': 1008})
             return
-        await send({'type': 'websocket.accept'})
+        response_headers = []
+        if accept_arguments and headers.get(wire.SESSION_ARGUMENTS_HEADER) == '1':
+            response_headers.append((wire.SESSION_ARGUMENTS_HEADER.encode('ascii'), b'1'))
+        await send({'type': 'websocket.accept', 'headers': response_headers})
         conn = WebsocketServerConnection(scope, headers, receive, send, self.served_address, self.CLOSE_TIMEOUT_SEC)
         await session(conn)
         await conn.finish()
@@ -295,6 +299,8 @@ class WebsocketWire(server_wire.Wire):
         session: server_wire.SessionHandler,
         keepalive: server_wire.KeepaliveHandler,
         authorized: server_wire.Authorized,
+        *,
+        accept_arguments: bool = False,
     ) -> None:
         self._served = False
         binds = self._binds
@@ -318,7 +324,7 @@ class WebsocketWire(server_wire.Wire):
                 for name, value in reversed(list(scope['headers']))
             }
             if scope['type'] == 'websocket':
-                await self._serve_session(scope, headers, receive, send, session, authorized(headers))
+                await self._serve_session(scope, headers, receive, send, session, authorized(headers), accept_arguments)
             else:
                 await self._answer_keepalive(scope, send, keepalive, authorized(headers))
 

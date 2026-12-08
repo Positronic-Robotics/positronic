@@ -65,7 +65,6 @@ TIMING_MODEL = timing_key(MODEL_CALL)
 
 
 class ServerStatus(StrEnum):
-    SEND_ARGUMENTS = 'send_arguments'
     READY = 'ready'
     WAITING = 'waiting'
     LOADING = 'loading'

@@ -99,9 +99,17 @@ class Wire(abc.ABC):
         """Where this wire serves, known once ``start`` returns: a bound port, or the socket path."""
 
     @abc.abstractmethod
-    async def start(self, session: SessionHandler, keepalive: KeepaliveHandler, authorized: Authorized) -> None:
+    async def start(
+        self,
+        session: SessionHandler,
+        keepalive: KeepaliveHandler,
+        authorized: Authorized,
+        *,
+        accept_arguments: bool = False,
+    ) -> None:
         """Bind, give every accepted session to ``session``, and answer every keepalive call from ``keepalive``.
 
+        A handler that accepts arguments confirms the client's request in the opening response headers.
         Raises when the address is taken: a port another process holds, or a socket path a live
         server is already serving on.
         """

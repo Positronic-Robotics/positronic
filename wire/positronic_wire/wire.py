@@ -182,6 +182,13 @@ class ClientWire(abc.ABC, Generic[AddressT]):
 class ClientConnection(abc.ABC):
     """A client's end of one open session."""
 
+    def response_headers(self, timeout: float) -> Mapping[str, str]:
+        """Opening response headers with lowercase names, or an empty mapping on a wire without headers.
+
+        Raises ``TimeoutError`` if the headers do not arrive within ``timeout`` seconds.
+        """
+        return {}
+
     @abc.abstractmethod
     def send(self, message: bytes, timeout: float | None = None) -> None:
         """Send one message, and return once the wire has written it.

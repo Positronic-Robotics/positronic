@@ -88,6 +88,10 @@ leaves out on the members that carry one.
   otherwise, in the terms `probe` uses: a 200 that does not carry the keepalive answer is `FINAL`.
   `roboarena` always raises `KeepaliveUnsupported`, and dials nothing.
 
+A connection's `response_headers(timeout)` exposes the WebSocket upgrade headers or the gRPC stream's
+initial metadata. A client opening a run with arguments waits for `positronic-session-arguments: 1`
+there before sending the arguments as its first message.
+
 A client marks a warm-up session with `{SESSION_PURPOSE_HEADER: WARM_UP_PURPOSE}`
 (`positronic-session-purpose: warm-up`) in the `headers` of `dial`. The websocket and gRPC members send it as
 they send every header. A server that does not read it opens a normal session.

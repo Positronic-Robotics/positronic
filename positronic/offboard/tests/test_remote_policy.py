@@ -613,6 +613,7 @@ def test_session_reads_capacity_separately_from_metadata(version, limit):
 
 def test_an_older_server_receives_no_arguments_as_an_observation():
     conn = _connection(_ready('older'))
+    conn.response_headers.return_value = {}
     with pytest.raises(RuntimeError, match='does not support session arguments'):
         InferenceClient(_FakeWire(conn), _ADDRESS).new_session(args=('pick',))
     conn.send.assert_not_called()
@@ -620,9 +621,10 @@ def test_an_older_server_receives_no_arguments_as_an_observation():
 
 
 def test_replacement_session_receives_the_original_arguments():
-    prompt = legacy_protocol.serialise({protocol.STATUS: protocol.ServerStatus.SEND_ARGUMENTS})
-    dropped = _connection(prompt, _ready('first', version=protocol.ProtocolVersion.V3), wire.PeerDisconnected('gone'))
-    reopened = _connection(prompt, _ready('second', version=protocol.ProtocolVersion.V3), _answer('ok'))
+    dropped = _connection(_ready('first', version=protocol.ProtocolVersion.V3), wire.PeerDisconnected('gone'))
+    reopened = _connection(_ready('second', version=protocol.ProtocolVersion.V3), _answer('ok'))
+    for conn in (dropped, reopened):
+        conn.response_headers.return_value = {wire.SESSION_ARGUMENTS_HEADER: '1'}
     target = [1]
     session = InferenceClient(_FakeWire(dropped, reopened), _ADDRESS).new_session(args=(target,))
     target.append(2)

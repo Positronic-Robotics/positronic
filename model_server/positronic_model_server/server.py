@@ -271,8 +271,7 @@ class ModelServer:
         params = spec.resolve_params(model.parameters, requested)
         session_id = uuid4().hex
         args, kwargs = [], {}
-        if wire.SESSION_ARGUMENTS_HEADER in conn.headers:
-            await conn.send(serialization.serialise({protocol.STATUS: protocol.ServerStatus.SEND_ARGUMENTS}))
+        if conn.headers.get(wire.SESSION_ARGUMENTS_HEADER) == '1':
             try:
                 async with asyncio.timeout(30):
                     opening = await conn.receive()
@@ -349,7 +348,7 @@ class ModelServer:
                 return
             for transport in wires:
                 started.append(transport)
-                await transport.start(self._serve_session, self._keepalive, self._authorized)
+                await transport.start(self._serve_session, self._keepalive, self._authorized, accept_arguments=True)
             self._last_activity = time.monotonic()
             serving = [asyncio.create_task(transport.serve()) for transport in started]
             ending = [asyncio.wrap_future(self._stop)]

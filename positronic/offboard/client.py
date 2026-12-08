@@ -98,7 +98,6 @@ class InferenceSession:
         infer_timeout: float = DEFAULT_INFER_TIMEOUT,
         *,
         ready_by: float = math.inf,
-        opening_arguments: bytes | None = None,
         reopen: Callable[[], 'InferenceSession'] | None = None,
         dial: Dial | None = None,
     ):
@@ -107,7 +106,7 @@ class InferenceSession:
         self._sent_on_conn = False
         self._infer_timeout = infer_timeout
         self._reopen = reopen
-        ready = self._handshake(ready_by, opening_arguments)
+        ready = self._handshake(ready_by)
         self._protocol = resolve_version(
             {**legacy_protocol.VERSIONS, protocol.ProtocolVersion.V3.value: Version(protocol.ProtocolVersion.V3)},
             ready.get(protocol.PROTOCOL_VERSION, 1),
@@ -155,9 +154,7 @@ class InferenceSession:
     def wire_timing(self, value: Mapping[str, float]) -> None:
         self._timings.wire = value
 
-    def _handshake(
-        self, ready_by: float, opening_arguments: bytes | None, timeout_per_message: float = STATUS_UPDATE_TIMEOUT_S
-    ) -> dict[str, Any]:
+    def _handshake(self, ready_by: float, timeout_per_message: float = STATUS_UPDATE_TIMEOUT_S) -> dict[str, Any]:
         """Receive status updates until server is ready.
 
         The server must send an update at least every ``timeout_per_message`` seconds. No wait for an update
@@ -182,15 +179,7 @@ class InferenceSession:
             except ValueError:
                 raise RuntimeError(f'Unexpected server response: {response}') from None
 
-            if status is protocol.ServerStatus.SEND_ARGUMENTS:
-                if opening_arguments is None:
-                    raise RuntimeError('Unexpected request for session arguments')
-                self._conn.send(opening_arguments, timeout=time_left(ready_by))
-                opening_arguments = None
-                continue
             if status is protocol.ServerStatus.READY:
-                if opening_arguments is not None:
-                    raise RuntimeError('This server does not support session arguments')
                 return deserialise(raw) if response.get(protocol.PROTOCOL_VERSION, 1) in (1, 2) else response
             if status is protocol.ServerStatus.ERROR:
                 raise RuntimeError('Server error: Unknown error')
@@ -538,14 +527,12 @@ class InferenceClient:
         conn = self._wire.dial(self._address, headers, open_timeout)
         dial = Dial(self.session_url, (time.monotonic() - dial_started) * 1000.0)
         try:
-            return InferenceSession(
-                conn,
-                infer_timeout=self.infer_timeout,
-                ready_by=ready_by,
-                opening_arguments=opening_arguments,
-                reopen=reopen,
-                dial=dial,
-            )
+            if opening_arguments is not None:
+                headers = conn.response_headers(min(STATUS_UPDATE_TIMEOUT_S, time_left(ready_by)))
+                if headers.get(wire.SESSION_ARGUMENTS_HEADER) != '1':
+                    raise RuntimeError('This server does not support session arguments')
+                conn.send(opening_arguments, timeout=time_left(ready_by))
+            return InferenceSession(conn, infer_timeout=self.infer_timeout, ready_by=ready_by, reopen=reopen, dial=dial)
         except BaseException:
             try:
                 conn.close(timeout=time_left(ready_by))

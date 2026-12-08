@@ -114,6 +114,8 @@ class GrpcWire(server_wire.Wire):
         session: server_wire.SessionHandler,
         keepalive: server_wire.KeepaliveHandler,
         authorized: server_wire.Authorized,
+        *,
+        accept_arguments: bool = False,
     ) -> None:
         """Bind the gRPC port, which carries sessions and the keepalive call."""
 
@@ -126,6 +128,8 @@ class GrpcWire(server_wire.Wire):
                 refusal = f'No session on {conn.session_path!r}; sessions open on {wire.SESSION_PATH}'
                 await context.abort(grpc.StatusCode.NOT_FOUND, refusal)
             try:
+                if accept_arguments and headers.get(wire.SESSION_ARGUMENTS_HEADER) == '1':
+                    await context.send_initial_metadata(((wire.SESSION_ARGUMENTS_HEADER, '1'),))
                 await session(conn)
             except Exception as e:
                 # The session reports its own errors over the stream. One that reaches here reaches the client

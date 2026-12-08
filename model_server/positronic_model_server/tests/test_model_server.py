@@ -211,6 +211,17 @@ def test_capacity_is_a_separate_handshake_field(start, limit):
     peer.close()
 
 
+def test_arguments_are_confirmed_in_the_opening_headers_before_model_preparation(start):
+    conn = start(Probe()).connect(headers={wire.SESSION_ARGUMENTS_HEADER: '1'})
+    assert conn.response_headers(timeout=5)[wire.SESSION_ARGUMENTS_HEADER] == '1'
+    conn.send(serialization.serialise({protocol.ARGS: [], protocol.KWARGS: {}}))
+    while True:
+        message = serialization.deserialise(conn.recv(timeout=5))
+        if message[protocol.STATUS] == protocol.ServerStatus.READY:
+            break
+        assert message[protocol.STATUS] == protocol.ServerStatus.WAITING
+
+
 def test_sessions_keep_parameters_history_and_native_results(start):
     running = start()
     first = running.session('scale=3')
@@ -338,8 +349,8 @@ def test_partial_listener_startup_releases_all_ports_and_model(transport_types, 
     listeners = [transport_type(server_wire.ServedHostPort('127.0.0.1', 0)) for _ in range(2)]
     start = listeners[1].start
 
-    async def failing_start(*args):
-        await start(*args)
+    async def failing_start(*args, **kwargs):
+        await start(*args, **kwargs)
         raise RuntimeError('listener startup failed')
 
     monkeypatch.setattr(listeners[1], 'start', failing_start)

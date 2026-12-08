@@ -334,7 +334,10 @@ def test_a_warm_up_dial_takes_the_session_of_its_credentials(modal_wire, edge, i
 def test_opening_arguments_go_to_the_model_on_the_existing_modal_session(modal_wire, edge, inner):
     modal_wire.keepalive(_ADDRESS, _CREDENTIALS, 5.0)
     with patch.object(inner, 'dial', wraps=inner.dial) as dial:
-        modal_wire.dial(_ADDRESS, {**_CREDENTIALS, wire.SESSION_ARGUMENTS_HEADER: '1'}, 5.0).close()
+        conn = modal_wire.dial(_ADDRESS, {**_CREDENTIALS, wire.SESSION_ARGUMENTS_HEADER: '1'}, 5.0)
+    with patch.object(inner.connections[-1], 'response_headers', return_value={wire.SESSION_ARGUMENTS_HEADER: '1'}):
+        assert conn.response_headers(timeout=5) == {wire.SESSION_ARGUMENTS_HEADER: '1'}
+    conn.close()
     assert dial.call_args.args[1] == {modal.SESSION_HEADER: 'Bearer token-1', wire.SESSION_ARGUMENTS_HEADER: '1'}
     assert len(edge.starts) == 1
     assert wire.SESSION_ARGUMENTS_HEADER not in edge.starts[0]

@@ -76,6 +76,9 @@ class ModalClientConnection(wire.ClientConnection):
         self._release: Callable[[bool], None] | None = release
         self._dropped = False
 
+    def response_headers(self, timeout: float) -> Mapping[str, str]:
+        return self._inner.response_headers(timeout)
+
     def send(self, message: bytes, timeout: float | None = None) -> None:
         try:
             self._inner.send(message, timeout)

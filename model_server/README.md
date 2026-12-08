@@ -76,8 +76,9 @@ session state. A preparation that raises owns cleanup of anything it acquired.
 A policy can supply arguments for one run. For example, `runtime.start(remote, target, speed=0.2)`
 calls `prepare_session(params, target, speed=0.2)` on the model. Declare `params` positional-only
 if the model also accepts a keyword named `params`. On WebSocket and gRPC, the client sets
-`positronic-session-arguments: 1` when it has arguments. The server replies with the status
-`send_arguments` and reads one MessagePack message containing an `args` array and a `kwargs` map
+`positronic-session-arguments: 1` when it has arguments. The server confirms with the same header
+in the WebSocket upgrade response or gRPC initial metadata. The client then sends one MessagePack
+message containing an `args` array and a `kwargs` map. The server reads it
 before starting preparation. A replacement session receives the same arguments.
 
 `Model.preparation_cancelled` is a `threading.Event`. The server gives each preparation its own event, and
