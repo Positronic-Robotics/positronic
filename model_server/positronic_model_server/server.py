@@ -236,19 +236,14 @@ class ModelServer:
             raise
         await pending
 
-    async def _opening_arguments(self, conn: server_wire.ServerConnection) -> tuple[list[Any], dict[str, Any]]:
+    async def _receive_arguments(self, conn: server_wire.ServerConnection) -> bytes | None:
         if conn.headers.get(wire.SESSION_ARGUMENTS_HEADER) != wire.SESSION_ARGUMENTS_VALUE:
-            return [], {}
+            return None
         try:
             async with asyncio.timeout(self._argument_timeout_sec):
-                opening = await conn.receive()
+                return await conn.receive()
         except TimeoutError as error:
             raise TimeoutError('Timed out waiting for session arguments') from error
-        match serialization.deserialise(opening):
-            case {protocol.ARGS: list() as args, protocol.KWARGS: dict() as kwargs}:
-                return args, kwargs
-            case _:
-                raise ValueError('Expected session arguments as an args array and a kwargs map')
 
     @asynccontextmanager
     async def _prepared_session(
@@ -257,7 +252,7 @@ class ModelServer:
         """The warm session, the receive of its first request, and the parameters used for preparation."""
         model = self._model
         assert model is not None
-        args, kwargs = await self._opening_arguments(conn)
+        opening = await self._receive_arguments(conn)
         requested = spec.parse_params(conn.query_params)
         params = spec.resolve_params(model.parameters, requested)
         session: Session | None = None
@@ -268,6 +263,13 @@ class ModelServer:
             # The opener can leave while its preparation waits for the worker.
             if cancelled.is_set():
                 return
+            args, kwargs = [], {}
+            if opening is not None:
+                match serialization.deserialise(opening):
+                    case {protocol.ARGS: list() as args, protocol.KWARGS: dict() as kwargs}:
+                        pass
+                    case _:
+                        raise ValueError('Expected session arguments as an args array and a kwargs map')
             # Preparations run one at a time on the worker, so the event and the purpose are this preparation's for its
             # whole call.
             model._preparation_cancelled, model._session_purpose = cancelled, conn.session_purpose
@@ -281,8 +283,7 @@ class ModelServer:
         try:
             await self._prepare(conn, prepare, cancelled, received)
             assert session is not None
-            args.clear()
-            kwargs.clear()
+            opening = None
             yield session, received, {keys.SESSION_PARAMS: requested, keys.EFFECTIVE_PARAMS: params}
         finally:
             # A receive that failed with no one to await it is retrieved here, so asyncio does not log it as lost.

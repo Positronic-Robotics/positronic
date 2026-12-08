@@ -280,10 +280,30 @@ def test_proxy_headers_preserve_a_cold_refusal_when_arguments_were_requested():
                 with pytest.raises(wire.ConnectRefused) as refused:
                     conn.response_headers(timeout=5)
                 assert refused.value.refusal is wire.Refusal.COLD
+                assert isinstance(refused.value.__cause__, grpc.RpcError)
             finally:
                 conn.close()
         finally:
             server.stop(0).wait()
+
+
+def test_missing_confirmation_is_reported_when_the_server_waits_for_a_frame(monkeypatch):
+    channel = _ManualChannel()
+    received = threading.Event()
+
+    def initial_metadata():
+        received.set()
+        return (('x-request-id', 'test'),)
+
+    monkeypatch.setattr(channel, 'initial_metadata', initial_metadata)
+    conn = client_grpc.GrpcClientConnection(
+        cast(grpc.Channel, channel), 'manual', ((wire.SESSION_ARGUMENTS_HEADER, '1'),)
+    )
+    try:
+        assert received.wait(5)
+        assert conn.response_headers(timeout=1) == {'x-request-id': 'test'}
+    finally:
+        conn.close()
 
 
 def test_waiting_for_opening_headers_has_its_own_deadline(monkeypatch):

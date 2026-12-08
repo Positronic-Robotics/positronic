@@ -236,10 +236,11 @@ class InferenceSession:
             return self._round_trip(obs)
         except wire.PeerDisconnected as dropped:
             # After an answer the server's session holds state for this episode, which a new session lacks.
-            if self._reopen is None or self._answered:
+            reopen = self._reopen
+            if reopen is None:
                 raise
             logger.warning('Inference connection dropped before its first answer (%s); reconnecting', dropped)
-            self._adopt(self._reopen())
+            self._adopt(reopen())
             # A second drop is a server that cannot serve this observation, and reaches the caller.
             return self._round_trip(obs)
 
@@ -360,6 +361,7 @@ class InferenceSession:
 
     def _decode_answer(self, received: bytes) -> Any:
         self._answered = True
+        self._reopen = None
         response = (
             serialization.deserialise(received)
             if self._protocol is protocol.ProtocolVersion.V3
@@ -383,6 +385,7 @@ class InferenceSession:
         """End the server session and wait for its cleanup before closing the connection."""
         with self._send_lock:
             self._closing = True
+            self._reopen = None
         with self._responses:
             drained = self._responses.wait_for(lambda: not self._pending or self._closed, timeout=self._infer_timeout)
             if not drained:

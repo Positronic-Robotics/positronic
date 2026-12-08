@@ -186,7 +186,7 @@ class ClientConnection(abc.ABC):
     def response_headers(self, timeout: float) -> Mapping[str, str]:
         """Opening response headers with lowercase names, or an empty mapping on a wire without headers.
 
-        gRPC distinguishes empty metadata from a refused stream when the first message or final status arrives.
+        For unconfirmed arguments, gRPC waits up to the remaining timeout for a refusal before returning the headers.
         Raises ``TimeoutError`` if the response cannot be determined within ``timeout`` seconds.
         """
         return {}

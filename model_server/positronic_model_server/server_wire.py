@@ -110,7 +110,8 @@ class Wire(abc.ABC):
     ) -> None:
         """Bind, give every accepted session to ``session``, and answer every keepalive call from ``keepalive``.
 
-        A handler that accepts arguments confirms the client's request in the opening response headers.
+        By default the wire confirms requested arguments and the handler reads the argument frame before setup.
+        Pass ``accept_arguments=False`` for a handler whose first client message is an observation.
         Raises when the address is taken: a port another process holds, or a socket path a live
         server is already serving on.
         """
