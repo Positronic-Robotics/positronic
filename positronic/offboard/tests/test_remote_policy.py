@@ -464,6 +464,13 @@ class TestACancelledSessionOpening:
             assert opening_cancelled()
         assert fake.dials == []
 
+    @pytest.mark.parametrize('cancelled', [opening_cancelled, lambda: opening_cancelled()])
+    def test_client_callback_can_consult_the_enclosing_scope(self, fake_clock, cancelled):
+        fake = _SlowWire(fake_clock, (0.0, _refused(wire.Refusal.COLD)))
+        with cancel_opening_if(lambda: fake_clock.now > 0), pytest.raises(SessionOpeningCancelled):
+            InferenceClient(fake, _ADDRESS).new_session(cancelled=cancelled)
+        assert len(fake.dials) == 1
+
     def test_a_cancel_ends_a_remote_run_whose_session_is_still_opening(self, never_accepting_port):
         """The first dial runs out its open timeout; the cancel then ends the 1 s pause after it."""
         policy = RemotePolicy('websocket', _address('localhost', never_accepting_port), open_timeout=0.2)

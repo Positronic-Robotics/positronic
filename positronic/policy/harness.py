@@ -52,7 +52,8 @@ class Rollout:
     ``runtime.start(policy)``. The policy supplies its own dependencies.
     A ``writer`` of ``None`` records nothing. ``max_real_time_factor`` is the most seconds the trial's clock advances
     per wall second; ``None`` lets a sim run as fast as the machine allows, and a real rig ignores it.
-    Opening waits can poll ``cancelled`` until the policy first yields.
+    Opening waits can poll ``cancelled`` until the policy first yields. If the rollout crosses a process boundary,
+    the callback must be picklable and read shared state, such as a multiprocessing manager event.
     """
 
     task: Task

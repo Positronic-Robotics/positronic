@@ -527,11 +527,11 @@ class InferenceClient:
         attempt and every ``CANCEL_POLL_S`` of each pause. A discard raises ``SessionOpeningCancelled``. An attempt
         in flight finishes first, and its dial waits ``open_timeout`` at most.
         """
-        with cancel_opening_if(cancelled) as check:
+        with cancel_opening_if(cancelled) as cancellation_requested:
             return self._connect(
                 self.connect_deadline,
                 reopen=lambda: self._connect(self.reconnect_deadline, reopen=None),
-                cancelled=check,
+                cancelled=cancellation_requested,
             )
 
     def wait_for_server(self) -> None:
