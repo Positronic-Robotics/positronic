@@ -120,11 +120,11 @@ def test_a_new_nested_subclass_of_a_nested_codec_is_found(config):
 
 
 def test_a_new_codec_in_a_script_that_shares_its_base_name_is_found(config):
-    base = {**BASE_SOURCES, 'examples/first/policy.py': b'class Plain: ...\n'}
+    base = {**BASE_SOURCES, 'scripts/first/policy.py': b'class Plain: ...\n'}
     source = b'from pkg.codecs import Codec\n\nclass Custom(Codec): ...\n'
-    head = {**base, 'examples/second/policy.py': source}
-    assert gate.find_changes(base, head, [(GitChange.ADDED, 'examples/second/policy.py')], config) == [
-        'New subclass of `Codec`: `Custom` in `examples/second/policy.py`'
+    head = {**base, 'scripts/second/policy.py': source}
+    assert gate.find_changes(base, head, [(GitChange.ADDED, 'scripts/second/policy.py')], config) == [
+        'New subclass of `Codec`: `Custom` in `scripts/second/policy.py`'
     ]
 
 
