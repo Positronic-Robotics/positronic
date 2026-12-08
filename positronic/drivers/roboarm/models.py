@@ -47,6 +47,11 @@ PANDA_HAND_FRAME = geom.Transform3D(np.array([0.0, 0.0, -0.04525]), geom.Rotatio
 YAM_GRASP_SITE_FRAME = geom.Transform3D(
     np.array([0.0, 0.0408, -0.0033]), geom.Rotation.from_euler([0.0, 0.0, -1.5707963268])
 )
+# The flange of the ARX X5, ``link6``, measured from ``GRIPPER_SITE``. ``GRIPPER_SITE`` is 149.3mm along x of ``link6``,
+# the approach axis, between the closed fingers. RoboDojo measures and drives its X5 arms at ``link6``.
+ARX_X5_FLANGE_FRAME = geom.Transform3D(
+    np.array([0.149335, -0.000002, -0.000854]), geom.Rotation.from_euler([0.0, 1.5707963268, 0.0])
+).inv
 _QUAT = geom.Rotation.Representation.QUAT
 
 
@@ -332,6 +337,25 @@ def bundled_trossen_model() -> dict:
         roboarm_keys.URDF: ET.tostring(root, encoding='unicode'),
         roboarm_keys.MESHES: {name: (mesh_dir / name).read_bytes() for name in sorted(mesh_files)},
         roboarm_keys.JOINT_NAMES: list(TROSSEN_JOINT_NAMES),
+    }
+
+
+ARX_X5_JOINT_NAMES = ('joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6')
+ARX_X5_FLANGE_LINK = 'link6'
+
+
+@lru_cache(maxsize=1)
+def bundled_arx_x5_model() -> dict:
+    """ARX X5 model metadata: its URDF and meshes, and its joint names."""
+    urdf_path = Path(__file__).resolve().parents[2] / 'assets' / 'arx_x5' / 'X5A.urdf'
+    root = ET.fromstring(urdf_path.read_text())
+    mesh_files = {mesh.attrib['filename'] for mesh in root.iter('mesh')}
+    attach_frame(root, GRIPPER_SITE, ARX_X5_FLANGE_LINK, *_urdf_origin(ARX_X5_FLANGE_FRAME.inv))
+    return {
+        roboarm_keys.ROBOT: 'arx_x5',
+        roboarm_keys.URDF: ET.tostring(root, encoding='unicode'),
+        roboarm_keys.MESHES: {name: (urdf_path.parent / name).read_bytes() for name in sorted(mesh_files)},
+        roboarm_keys.JOINT_NAMES: list(ARX_X5_JOINT_NAMES),
     }
 
 
