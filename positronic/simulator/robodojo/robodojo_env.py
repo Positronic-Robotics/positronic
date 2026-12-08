@@ -245,8 +245,6 @@ class RobodojoEnv(EnvProtocol):
     def _pose_action(self, commands: dict[str, dict[str, Any]]) -> dict[str, np.ndarray] | None:
         """RoboDojo's pose action: the target of link 6 of each arm in the env frame. None when an arm has a command
         of another type, or a pose that the env refuses."""
-        # RoboDojo's key of the pose target of an arm.
-        pose_key = '{arm}_ee_pose'
         native = {}
         for arm, robot in self._arms():
             command = commands[arm]
@@ -256,7 +254,7 @@ class RobodojoEnv(EnvProtocol):
                 pos, rot = arm_action.pose_target(command, lambda robot=robot: self._read_flange(robot))
             except arm_action.Refused:
                 return None
-            native[pose_key.format(arm=arm)] = self._native_pose(pos, rot)
+            native[keys.POSE_TARGET.format(arm=arm)] = self._native_pose(pos, rot)
         return native
 
     def _solve(self, robot: Any, pos: np.ndarray, rot: np.ndarray) -> np.ndarray | None:

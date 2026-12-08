@@ -25,7 +25,7 @@ class _Unstable(Exception):
 
 def _pose_key(arm: str) -> str:
     """RoboDojo's key of the pose target of an arm in its pose action."""
-    return f'{arm}_ee_pose'
+    return keys.POSE_TARGET.format(arm=arm)
 
 
 def _robot(arm: str, *, robot_type: str = 'target', sign: int = 1) -> SimpleNamespace:

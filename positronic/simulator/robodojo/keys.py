@@ -67,6 +67,9 @@ EVAL_CONFIG = 'arx_x5'
 EVAL_CONFIG_OBSERVATION = 'observation'
 EVAL_CONFIG_COLLECT_FREQ = 'collect_freq'
 
+# RoboDojo's action key of the pose target of an arm, link 6 in the env frame as [x, y, z, qw, qx, qy, qz].
+POSE_TARGET = '{arm}_ee_pose'
+
 # The arms of the robot, as the wire names them: the prefix of RoboDojo's arm names (``left_arm``, ``right_arm``).
 ARMS = ('left', 'right')
 

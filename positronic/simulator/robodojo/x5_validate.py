@@ -24,17 +24,12 @@ import protocol
 from robodojo_env import RobodojoEnv
 from scipy.spatial.transform import Rotation
 
-_TOKEN = {keys.TOKEN_TASK: 'stack_bowls', keys.TOKEN_LAYOUT_SET: 0, keys.TOKEN_LAYOUT: 0}
 _MODEL = Path(__file__).resolve().parents[2] / 'assets' / 'arx_x5' / 'X5A.urdf'
-_FLANGE = 'link6'
 # The actions that a target gets to settle. RoboDojo reaches a target within one action.
 _SETTLE_STEPS = 10
 # How close link 6 must come to a pose target.
 _POSITION_TOL = 5e-3  # m
 _ROTATION_TOL = 0.05  # rad
-# How far each body of the bundled model may be from the same body in the env.
-_MODEL_POSITION_TOL = 1e-3  # m
-_MODEL_ROTATION_TOL = 1e-2  # rad
 
 
 def _action(commands: dict[str, dict[str, Any]], grip: float = 0.0) -> dict[str, Any]:
@@ -78,7 +73,8 @@ def _pose_error(pose: np.ndarray, target: np.ndarray) -> tuple[float, float]:
 
 
 def _reset(env: RobodojoEnv) -> dict[str, Any]:
-    (slot,) = env.reset(_TOKEN)[protocol.SLOTS]
+    token = {keys.TOKEN_TASK: 'stack_bowls', keys.TOKEN_LAYOUT_SET: 0, keys.TOKEN_LAYOUT: 0}
+    (slot,) = env.reset(token)[protocol.SLOTS]
     return slot[protocol.FRAME_OBS]
 
 
@@ -166,13 +162,16 @@ def _check_flange_pose(env: RobodojoEnv) -> None:
     obs = _step(env, _action(_hold()), _SETTLE_STEPS)
     for arm in keys.ARMS:
         bodies, _ = _bodies(env, arm)
-        position, rotation = _pose_error(_flange(obs, arm), bodies[_FLANGE])
+        position, rotation = _pose_error(_flange(obs, arm), bodies['link6'])
         assert position < 1e-5 and rotation < 1e-4, f'the {arm} arm reports link 6 {position} m, {rotation} rad off'
     print('  flange pose: OK (each arm reports its link6 body in the env frame)')
 
 
 def _check_model(env: RobodojoEnv) -> None:
     """The bundled X5 URDF puts each body of each arm where the env does, at the start pose and after a joint move."""
+    # How far each body of the bundled model may be from the same body in the env.
+    position_tol = 1e-3  # m
+    rotation_tol = 1e-2  # rad
     obs = _reset(env)
     worst = (0.0, 0.0)
     for offset in (0.0, 0.3):
@@ -187,7 +186,7 @@ def _check_model(env: RobodojoEnv) -> None:
             model = _model_poses(bodies, joints)
             for link in sorted(model.keys() & bodies.keys()):
                 position, rotation = _pose_error(model[link], bodies[link])
-                assert position < _MODEL_POSITION_TOL and rotation < _MODEL_ROTATION_TOL, (
+                assert position < position_tol and rotation < rotation_tol, (
                     f'the {arm} {link} of the bundled model is {position} m, {rotation} rad from the env'
                 )
                 worst = (max(worst[0], position), max(worst[1], rotation))
@@ -209,7 +208,7 @@ def _check_pose_command(env: RobodojoEnv, kept: _NativeActions) -> None:
         for arm, target in targets.items()
     }
     obs = _step(env, _action(commands, grip=1.0), _SETTLE_STEPS)
-    pose_keys = {f'{arm}_ee_pose' for arm in keys.ARMS}
+    pose_keys = {keys.POSE_TARGET.format(arm=arm) for arm in keys.ARMS}
     assert all(pose_keys <= action.keys() for action in kept.actions), f'RoboDojo got {sorted(kept.actions[0])}'
     errors = {arm: _pose_error(_flange(obs, arm), targets[arm]) for arm in keys.ARMS}
     for arm, (position, rotation) in errors.items():
@@ -230,7 +229,7 @@ def _check_pose_delta(env: RobodojoEnv, kept: _NativeActions) -> None:
     obs = _step(env, _action(dict.fromkeys(keys.ARMS, command)))
     (action,) = kept.actions
     for arm, start in starts.items():
-        sent = np.asarray(action[f'{arm}_ee_pose'])
+        sent = np.asarray(action[keys.POSE_TARGET.format(arm=arm)])
         np.testing.assert_allclose(sent[:3], start[:3, 3] + [0.0, 0.0, 0.02], atol=1e-6)
         moved = _flange(obs, arm)[2, 3] - start[2, 3]
         assert moved > 0.01, f'the {arm} arm moved {moved} m up after a 0.02 m pose delta'
@@ -249,7 +248,8 @@ def _check_pose_beside_joints(env: RobodojoEnv, kept: _NativeActions) -> None:
         right: {protocol.COMMAND_TYPE: protocol.CARTESIAN, protocol.COMMAND_POSE: _wire_pose(pose_target)},
     }
     obs = _step(env, _action(commands), _SETTLE_STEPS)
-    assert not any(key.endswith('_ee_pose') for key in kept.actions[0]), f'RoboDojo got {sorted(kept.actions[0])}'
+    pose_keys = {keys.POSE_TARGET.format(arm=arm) for arm in keys.ARMS}
+    assert not pose_keys & kept.actions[0].keys(), f'RoboDojo got {sorted(kept.actions[0])}'
     joint_error = float(np.abs(_joints(obs, left) - joint_target).max())
     position, rotation = _pose_error(_flange(obs, right), pose_target)
     assert joint_error < 0.02, f'the {left} arm stops {joint_error} rad from its joint target'

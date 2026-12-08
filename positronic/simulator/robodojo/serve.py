@@ -2,7 +2,7 @@
 
 It runs in RoboDojo's own interpreter, in the RoboDojo checkout, with the checkout on ``PYTHONPATH``. It starts the
 Isaac app as RoboDojo's own eval does, and builds RoboDojo's ``EvalEnv`` with no policy client, no video and no
-result files. Importing it starts the app, so a check script (``x5_validate.py``) imports it for ``robodojo_env``.
+result files. Importing it starts the app.
 """
 
 import argparse
