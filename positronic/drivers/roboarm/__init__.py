@@ -72,6 +72,47 @@ class MotorTemperatures:
     rotor: np.ndarray
 
 
+@dataclass(frozen=True)
+class SelfPairDistance:
+    """Two parts of an arm, as ``('link2', 'wrist_camera')``, and the distance between them in metres."""
+
+    parts: tuple[str, str]
+    distance: float
+
+
+@dataclass(frozen=True)
+class MoveHold:
+    """What held a move that the guard of an arm cut short: the sides of the box, the parts of the arm that came too
+    close, or else a joint limit."""
+
+    # The joint target of the move, and the joints where the arm settled
+    target: np.ndarray
+    reached: np.ndarray
+    # Each side of the box that held the move
+    sides: tuple[BoxSide, ...]
+    # Where the guard held the move to keep the parts of the arm apart: the pair of parts nearest to its least
+    # distance at ``reached``
+    self_pair: SelfPairDistance | None
+
+    @property
+    def joint_limit(self) -> bool:
+        return not self.sides and self.self_pair is None
+
+    @property
+    def held_by(self) -> str:
+        """What held the move, in words: ``the desk side of the box``, ``the parts link2 and link5 at 4.8 mm``."""
+        if self.joint_limit:
+            return 'a joint limit'
+        parts = []
+        if self.sides:
+            names = ' and '.join(side.value for side in self.sides)
+            parts.append(f'the {names} side{"s" if len(self.sides) > 1 else ""} of the box')
+        if self.self_pair is not None:
+            first, second = self.self_pair.parts
+            parts.append(f'the parts {first} and {second} at {self.self_pair.distance * 1000:.1f} mm')
+        return ' and '.join(parts)
+
+
 class State(ABC):
     """
     Abstract state of the robot. Each robot must have its own implementation of this class.
@@ -128,4 +169,14 @@ class Setpoint:
     grip: float
 
 
-__all__ = ['BoxSide', 'GuardReport', 'MotorTemperatures', 'RobotStatus', 'Setpoint', 'State', 'command']
+__all__ = [
+    'BoxSide',
+    'GuardReport',
+    'MotorTemperatures',
+    'MoveHold',
+    'RobotStatus',
+    'SelfPairDistance',
+    'Setpoint',
+    'State',
+    'command',
+]
