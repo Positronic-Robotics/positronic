@@ -1,11 +1,14 @@
-"""A base in `Dagger` asks a person for help two times, and prints the record of each step.
+"""A base in `Dagger` asks a person for help three times, and prints the record of each step.
 
     uv run --locked python positronic/policy/examples/ask_for_help.py
 
-The base asks with a `Help` in its commands, and repeats the request until it observes the result. While the request
-waits, the rig gets no commands and the record names the source `none`. The person presses yes on the first request.
-On the second request, the person takes over for two steps and hands back. The person reads the request from a frame
-request and sends the press in a frame element through `HelpFields`, the codec of the teleop service.
+The base calls `Move`, asks a question, calls `Move` again, asks the person to take control, and calls `Move` a last
+time, with the routines of `positronic.policy.routines`. `ask` and `OperatorControl` send a `Help` in the commands
+until the base observes the result. While the request waits, the rig gets no commands and the record names the source
+`none`. The person presses yes on the question. On the request to take control, the person takes over for two steps
+and hands back. Then `OperatorControl` asks whether the task is done, and the person presses yes. The person reads the
+request from a frame request and sends the press in a frame element through `HelpFields`, the codec of the teleop
+service.
 
 Each press names the number `n` of the request that it answers. A late second press for the first request comes on the
 first step of the second request, as a frame reply that was on its way. It ends nothing, and the rig holds.
@@ -14,40 +17,42 @@ first step of the second request, as a frame reply that was on its way. It ends 
 from contextlib import closing
 
 from positronic.eval import InferenceCharge
-from positronic.policy.base import Policy, PolicyEnd, Step
-from positronic.policy.control import (
-    CONTROL_HELP,
-    CONTROL_HELP_ANSWER,
-    CONTROL_LAST_HELP_ANSWER,
-    CONTROL_SOURCE,
-    CONTROL_WAITING_HELP,
-)
-from positronic.policy.dagger import Dagger
+from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic.policy.control import CONTROL_HELP, CONTROL_HELP_ANSWER, CONTROL_SOURCE, CONTROL_WAITING_HELP
+from positronic.policy.dagger import BASE, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpResult, WaitingHelp
+from positronic.policy.keys import CALL
+from positronic.policy.routines import OperatorControl, ask, run_policy
 from positronic.teleop.protocol import HelpFields
 
-APPROVE = Help(kind=HelpKind.APPROVE, reason='Is the cup in the gripper?')
-TAKEOVER = Help(kind=HelpKind.TAKEOVER, reason='The cup slipped')
+QUESTION = 'Is the cup in the gripper?'
+INSTRUCTION = 'Put the cup in the gripper'
 FRAME = HelpFields()
 
 
-def results(obs) -> int:
-    """The number of help results that the base observes."""
-    seen = obs.get(CONTROL_LAST_HELP_ANSWER)
-    return 0 if seen is None else HelpResult.model_validate_json(seen).n
+class Move(Policy):
+    """Send the joint target once, and end."""
+
+    def __init__(self, joint: float) -> None:
+        self.joint = joint
+
+    def run(self, runtime: Runtime) -> PolicyRun:
+        yield
+        yield Step({'joint': self.joint}, 10)
+        return PolicyEnd.COMPLETE
 
 
 class Base(Policy):
-    """Move, ask ``APPROVE``, move, ask ``TAKEOVER``, move. Repeat each request until its result arrives."""
+    """Move, ask ``QUESTION``, move, ask the person to take control and do ``INSTRUCTION``, move."""
 
-    def run(self, runtime):
+    def run(self, runtime: Runtime) -> PolicyRun:
         obs = yield
-        obs = yield Step({'joint': 0.0}, 10)
-        for n, (request, joint) in enumerate(((APPROVE, 0.5), (TAKEOVER, 0.9)), start=1):
-            while results(obs) < n:
-                obs = yield Step(request.to_commands(), 10)
-            obs = yield Step({'joint': joint}, 10)
+        _, obs = yield from run_policy(runtime, Move(0.0), obs)
+        _, obs = yield from ask(runtime, QUESTION, obs)
+        _, obs = yield from run_policy(runtime, Move(0.5), obs)
+        _, obs = yield from run_policy(runtime, OperatorControl(), obs, instruction=INSTRUCTION)
+        _, obs = yield from run_policy(runtime, Move(0.9), obs)
         return PolicyEnd.COMPLETE
 
 
@@ -76,12 +81,12 @@ class Person(Policy):
 def main() -> list[Step | None]:
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         with closing(runtime.start(Dagger(Base(), Person()))) as run:
-            steps = [run.send({}) for _ in range(10)]
+            steps = [run.send({}) for _ in range(15)]
     for i, step in enumerate(steps, start=1):
         assert step is not None
-        record = ''
+        record = f' | {step.outputs[f"{BASE}.{CALL}"]}'
         if CONTROL_HELP in step.outputs:
-            record = f' | asks {Help.model_validate_json(step.outputs[CONTROL_HELP]).kind}'
+            record += f' | asks {Help.model_validate_json(step.outputs[CONTROL_HELP]).kind}'
         if CONTROL_HELP_ANSWER in step.outputs:
             record += f' | ends {HelpResult.model_validate_json(step.outputs[CONTROL_HELP_ANSWER]).outcome}'
         print(f'step {i}: {step.outputs[CONTROL_SOURCE]} {dict(step.commands)}{record}')

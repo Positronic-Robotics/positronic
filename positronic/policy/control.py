@@ -2,8 +2,8 @@
 
 A selector picks one of its named sources at each step, or a mix of two. It records the name, or ``MIX``, as
 ``CONTROL_SOURCE``, the outputs of each source under its name, and the commands of a source that did not drive under
-``SHADOW``. Each source observes the state of the help request of a driver. ``step_sources`` reads the source of
-each step of a record by its ``harness.step``::
+``SHADOW``. Each source observes whether the selector has a helper, and the state of the help request of a driver.
+``step_sources`` reads the source of each step of a record by its ``harness.step``::
 
     sources = step_sources(episode)
     sources[k]  # 'base' or 'manager'
@@ -44,6 +44,9 @@ CONTROL_END = f'{CONTROL}.end'
 CONTROL_WAITING_HELP = f'{CONTROL}.waiting_help'
 # The observation key that holds the JSON of the last ``HelpResult``. It is absent before the first result.
 CONTROL_LAST_HELP_ANSWER = f'{CONTROL}.last_help_answer'
+# The observation key that tells a source that its selector has a helper, which can end a help request. A selector
+# sets it on each observation, False with no helper. A run with no selector has no such key.
+CONTROL_HAS_HELPER = f'{CONTROL}.has_helper'
 SHADOW = 'shadow'
 
 
