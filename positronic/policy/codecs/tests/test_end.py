@@ -5,8 +5,14 @@ from positronic import keys
 from positronic.cfg import codecs as cfg_codecs
 from positronic.drivers.roboarm.command import PositionControl
 from positronic.policy.codecs import ACTION, EndCommand, SetControlMode, StateObservationCodec
-from positronic.policy.codecs.action import AbsolutePositionAction
-from positronic.policy.keys import END, RESERVED_FIELDS
+from positronic.policy.codecs.action import (
+    AbsoluteJointsAction,
+    AbsolutePositionAction,
+    CartesianDeltaAction,
+    JointDeltaAction,
+    JointPositionAction,
+)
+from positronic.policy.keys import CALL, END, RESERVED_FIELDS
 
 POSE = np.array([0.1, -0.2, 0.3, 1.0, 0.0, 0.0, 0.0, 0.5])
 
@@ -48,6 +54,21 @@ def test_an_element_with_only_end_finishes_without_a_motion_command():
 @pytest.mark.parametrize('field', sorted(RESERVED_FIELDS))
 def test_an_element_with_only_a_reserved_field_decodes_to_no_motion_command(field):
     assert _action().decode([{field: 'value'}]) == [{}]
+
+
+@pytest.mark.parametrize(
+    'codec',
+    [
+        JointPositionAction('joints', 'grip'),
+        CartesianDeltaAction(),
+        _action(),
+        AbsoluteJointsAction(),
+        JointDeltaAction(),
+    ],
+    ids=['joint_position', 'cartesian_delta', 'absolute_position', 'absolute_joints', 'joint_delta'],
+)
+def test_an_element_with_only_a_call_tag_decodes_to_no_motion_command(codec):
+    assert codec.decode([{CALL: 'x#1'}]) == [{}]
 
 
 def test_end_command_composes_with_the_configured_server_codec():
