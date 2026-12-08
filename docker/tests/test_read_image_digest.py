@@ -20,9 +20,9 @@ done
 case "$url" in
   *auth.docker.io*) echo '{"token": "t"}'; exit 0 ;;
 esac
-status=$(head -n 1 "$FAKE_DIR/statuses")
-sed -i 1d "$FAKE_DIR/statuses"
 echo "$url" >> "$FAKE_DIR/manifest_calls"
+calls=$(($(wc -l < "$FAKE_DIR/manifest_calls")))  # macOS wc pads the count with spaces
+status=$(sed -n "${calls}p" "$FAKE_DIR/statuses")
 printf 'HTTP/1.1 %s\r\ndocker-content-digest: sha256:abc\r\n' "$status" > "$headers"
 echo '{"config": {"size": 10}, "layers": [{"size": 1000}, {"size": 2000}]}' > "$out"
 printf %s "$status"
