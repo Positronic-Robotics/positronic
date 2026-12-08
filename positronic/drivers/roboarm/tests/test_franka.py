@@ -2002,6 +2002,31 @@ def test_a_cartesian_delta_after_a_recovery_moves_the_measured_pose(desk):
     np.testing.assert_allclose(_solved_flange(arm).translation, measured.translation - [0.0, 0.0, 0.001], atol=1e-6)
 
 
+def test_a_joint_delta_after_the_brakes_closed_for_idle_time_moves_the_measured_joints(desk):
+    """A stop moves the reference of the arm to the measured joints, so the arm no longer holds its committed target."""
+    arm = FakeArm(PARK)
+    driver = _driver(arm, brake_after_idle_s=30.0)
+    feed = ManualCommandReceiver()
+    driver.commands._bind(feed)
+    clock = MockClock()
+    loop = driver.run(StopFlag(), clock)
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    arm.committed_target = PARK
+    arm.goal_status = franka.pf.GoalStatus.REACHED  # the fake arm then rests where it stands
+    arm.q = PARK + REST_STANDOFF_RAD
+    next(loop)  # the driver reads the arm at rest off its target
+    clock.advance(30.0)
+    next(loop)
+    assert Call.CLOSE_BRAKES in desk.calls
+
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+
+    np.testing.assert_allclose(arm.targets[-1], PARK + REST_STANDOFF_RAD + SMALL_JOINT_STEP, atol=1e-6)
+
+
 @pytest.mark.parametrize(
     'goal', [franka.pf.GoalStatus.IN_FLIGHT, franka.pf.GoalStatus.ABORTED], ids=['in-flight', 'refused']
 )

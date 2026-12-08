@@ -478,6 +478,7 @@ class _Arm(DriverRun[command.CommandType]):
 
     def halt(self) -> None:
         """Stop the control loop, where there is a connection that runs one."""
+        self._holds_committed_target = False  # a stop moves the reference of the arm to the measured joints
         if self._robot is not None:
             self._robot.stop()
 
