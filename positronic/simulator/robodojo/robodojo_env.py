@@ -9,6 +9,12 @@ layout, and then the hooks that RoboDojo's ``run_eval`` runs before the first ac
 episode ends at RoboDojo's own verdict: the task succeeds, the episode reaches the task's step limit, or RoboDojo marks
 the episode unstable. The privileged fields of an observation come from RoboDojo's state with no check evaluated again,
 because a check can change that state.
+
+The env measures and drives each arm at link 6, in the env frame. When each arm has a pose command, the step is
+RoboDojo's pose action, and RoboDojo's own IK solves each pose, as in a RoboDojo eval of a pose policy. An arm whose
+pose has no solution keeps its last target. RoboDojo's pose action takes no joint target, so any other step is
+RoboDojo's joint action: the env solves each pose with the same IK, and an arm whose pose has no solution holds its
+joints.
 """
 
 import logging
@@ -17,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 if __package__:
     from positronic.simulator.env_server import arm_action, arm_fault, protocol, telemetry
@@ -45,6 +52,8 @@ class RobodojoEnv(EnvProtocol):
 
     # The slot of the one episode that the env runs, as RoboDojo indexes its envs.
     _ENV = 0
+    # The fields of the result of RoboDojo's IK, and its status for a solution.
+    _IK_STATUS, _IK_SOLVED, _IK_JOINTS = 'status', 'Success', 'joint_value'
 
     def __init__(self, root: Path, eval_env: Callable[[str, int], Any], unstable_layout: type[Exception]):
         self._root = root
@@ -81,8 +90,24 @@ class RobodojoEnv(EnvProtocol):
         if self._key != (task, layout_set):
             self.close()
             self._native = self._eval_env(task, layout_set)
+            self._log_ik_failures(self._native.robot_manager)
             self._key = (task, layout_set)
         return self._native
+
+    @classmethod
+    def _log_ik_failures(cls, manager: Any) -> None:
+        """Make RoboDojo's IK log each pose that it cannot solve. RoboDojo's pose action then keeps the last target of
+        the arm, and logs nothing."""
+        solve_ik = manager.solve_ik
+
+        def logged(target_pose: Any, env_idx: int, robot: Any, **kwargs: Any) -> dict[str, Any]:
+            result = solve_ik(target_pose=target_pose, env_idx=env_idx, robot=robot, **kwargs)
+            if result[cls._IK_STATUS] != cls._IK_SOLVED:
+                pose = np.round(np.asarray(target_pose, dtype=np.float64), 4).tolist()
+                logger.warning(f'RoboDojo IK has no solution for the {robot.arm_name} at {pose}, the arm holds')
+            return result
+
+        manager.solve_ik = logged
 
     def _start_episode(self, native: Any) -> None:
         """The hooks that RoboDojo's ``run_eval`` runs before the first action, on a task that has them."""
@@ -138,6 +163,16 @@ class RobodojoEnv(EnvProtocol):
             keys.CHECKS_TRIGGER_QUERY_TARGETS: [query[4] for query in trigger_queries],
         })
 
+    def _flange_pose(self, robot: Any) -> np.ndarray:
+        """Link 6 of ``robot`` in the env frame, as [x, y, z, qw, qx, qy, qz]. RoboDojo measures and drives an arm
+        there."""
+        manager = self._native.robot_manager
+        return np.asarray(manager.get_real_endpose(robot, env_idx_list=[self._ENV], is_relative=True)[self._ENV])
+
+    def _read_flange(self, robot: Any) -> tuple[np.ndarray, np.ndarray]:
+        pose = self._flange_pose(robot)
+        return pose[:3], Rotation.from_quat(pose[3:7], scalar_first=True).as_matrix()
+
     def _commanded_grips(self, obs: dict[str, Any]) -> dict[str, np.float32]:
         """The ``keys.COMMANDED_GRIP`` field, from the last command of each joint group in a RoboDojo observation."""
         commands = obs['action']
@@ -154,7 +189,6 @@ class RobodojoEnv(EnvProtocol):
         privileged fields."""
         # The key of the camera frames in a RoboDojo observation, and of the colour image of each camera.
         vision, color = 'vision', 'color'
-        manager = self._native.robot_manager
         payload: dict[str, Any] = {
             keys.OBJECT_POSE: self._object_poses(),
             keys.CHECKS: self._checks(),
@@ -163,8 +197,7 @@ class RobodojoEnv(EnvProtocol):
         }
         for arm, robot in self._arms():
             q, dq = self._joints(robot)
-            # Link 6 in the env frame, as [x, y, z, qw, qx, qy, qz].
-            pose = np.asarray(manager.get_real_endpose(robot, env_idx_list=[self._ENV], is_relative=True)[self._ENV])
+            pose = self._flange_pose(robot)
             gripper_q = self._numpy(self._articulation(robot).joint_pos[self._ENV])[robot.gripper_joint_indices[0]]
             payload.update({
                 protocol.arm_channel(protocol.OBS_JOINT_POS, arm): q,
@@ -205,11 +238,54 @@ class RobodojoEnv(EnvProtocol):
         }
 
     @staticmethod
-    def _joint_only(*_args: Any) -> Any:
-        raise ValueError('the RoboDojo env takes joint and hold commands only')
+    def _native_pose(pos: np.ndarray, rot: np.ndarray) -> np.ndarray:
+        """A pose as RoboDojo takes it: [x, y, z, qw, qx, qy, qz]."""
+        return np.concatenate([pos, Rotation.from_matrix(rot).as_quat(scalar_first=True)])
+
+    def _pose_action(self, commands: dict[str, dict[str, Any]]) -> dict[str, np.ndarray] | None:
+        """RoboDojo's pose action: the target of link 6 of each arm in the env frame. None when an arm has a command
+        of another type, or a pose that the env refuses."""
+        # RoboDojo's key of the pose target of an arm.
+        pose_key = '{arm}_ee_pose'
+        native = {}
+        for arm, robot in self._arms():
+            command = commands[arm]
+            if command[protocol.COMMAND_TYPE] not in (protocol.CARTESIAN, protocol.CARTESIAN_DELTA):
+                return None
+            try:
+                pos, rot = arm_action.pose_target(command, lambda robot=robot: self._read_flange(robot))
+            except arm_action.Refused:
+                return None
+            native[pose_key.format(arm=arm)] = self._native_pose(pos, rot)
+        return native
+
+    def _solve(self, robot: Any, pos: np.ndarray, rot: np.ndarray) -> np.ndarray | None:
+        """The joints at which RoboDojo's IK puts link 6 of ``robot`` at the pose, or None with no solution."""
+        manager = self._native.robot_manager
+        result = manager.solve_ik(target_pose=self._native_pose(pos, rot), env_idx=self._ENV, robot=robot)
+        return np.asarray(result[self._IK_JOINTS]) if result[self._IK_STATUS] == self._IK_SOLVED else None
+
+    def _joint_action(self, commands: dict[str, dict[str, Any]]) -> dict[str, np.ndarray]:
+        """RoboDojo's joint action: the joint targets of each arm. RoboDojo's IK solves a pose."""
+        manager = self._native.robot_manager
+        native = {}
+        for arm, robot in self._arms():
+            command = commands[arm]
+            targets = arm_action.arm_targets(
+                command,
+                self._joints(robot)[0],
+                ik=lambda pos, rot, robot=robot: self._solve(robot, pos, rot),
+                read_eef=lambda robot=robot: self._read_flange(robot),
+            )
+            if targets.refusal is not None:
+                kind = command[protocol.COMMAND_TYPE]
+                logger.warning(f'{kind} command not applied, the {arm} arm holds: {targets.refusal}')
+            native[manager.process_name(robot.arm_name)] = targets.q.astype(np.float64)
+        return native
 
     def _native_action(self, action: dict[str, Any]) -> dict[str, np.ndarray]:
-        """RoboDojo's joint action: the joint targets of each arm, and its gripper command with 1 for open."""
+        """RoboDojo's action: the pose action when it takes the command of each arm, else the joint action, and the
+        gripper command of each arm with 1 for open."""
         arms = self._arms()
         channels = {
             protocol.arm_channel(channel, arm)
@@ -218,17 +294,12 @@ class RobodojoEnv(EnvProtocol):
         }
         if extra := sorted(set(action) - channels):
             raise ValueError(f'the RoboDojo env has no action channels {extra}')
+        commands = {arm: action[protocol.arm_channel(protocol.ROBOT_COMMAND, arm)] for arm, _ in arms}
+        native = self._pose_action(commands)
+        if native is None:
+            native = self._joint_action(commands)
         manager = self._native.robot_manager
-        native = {}
         for arm, robot in arms:
-            command = action[protocol.arm_channel(protocol.ROBOT_COMMAND, arm)]
-            targets = arm_action.arm_targets(
-                command, self._joints(robot)[0], ik=self._joint_only, read_eef=self._joint_only
-            )
-            if targets.refusal is not None:
-                kind = command[protocol.COMMAND_TYPE]
-                logger.warning(f'{kind} command not applied, the {arm} arm holds: {targets.refusal}')
-            native[manager.process_name(robot.arm_name)] = targets.q.astype(np.float64)
             grip = float(action[protocol.arm_channel(protocol.TARGET_GRIP, arm)])
             native[manager.process_name(robot.gripper_name)] = np.array([np.clip(1.0 - grip, 0.0, 1.0)])
         return native
