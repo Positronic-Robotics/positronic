@@ -16,8 +16,8 @@ from positronic.dataset.episode import META_UID
 from positronic.dataset.local_dataset import LocalDatasetWriter, load_dataset
 
 FINAL = {'outcome': 'Ran out of time', 'items': 2, 'source': 'labeler', 'v': 1, 'decided_at': '2026-01-02T03:04:05Z'}
-FINAL_LINE = {'outcome': 'Ran out of time', 'items': 2, 'decided_at': '2026-01-02T03:04:05Z'}
-PROVISIONAL_LINE = {'outcome': 'Fail', 'items': 1, 'decided_at': None}
+FINAL_LINE = {'outcome': 'Ran out of time', 'items': 2}
+PROVISIONAL_LINE = {'outcome': 'Fail', 'items': 1}
 
 
 def _write_episode(root: Path, *edits: dict) -> str:

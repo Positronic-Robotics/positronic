@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, NamedTuple, NotRequired, TypedDict, cast
+from typing import Any, NamedTuple, TypedDict, cast
 
 from eval_vocabulary.outcome import ABSENT, OUTCOME, SUCCESSFUL_ITEMS
 
@@ -19,8 +19,6 @@ class VerdictRecord(TypedDict):
     # An `Outcome` word.
     outcome: str
     items: int | None
-    # An ISO 8601 time.
-    decided_at: NotRequired[str]
 
 
 class Verdict(NamedTuple):
@@ -29,11 +27,9 @@ class Verdict(NamedTuple):
     # An `Outcome` word, as the episode holds it. `ABSENT` where the episode holds no verdict.
     outcome: str
     items: int | None
-    # An ISO 8601 time. None where the verdict holds no time.
-    decided_at: str | None
 
 
-NO_VERDICT = Verdict(outcome=ABSENT, items=None, decided_at=None)
+NO_VERDICT = Verdict(outcome=ABSENT, items=None)
 
 
 def verdict_of(statics: Mapping[str, Any]) -> Verdict:
@@ -42,8 +38,8 @@ def verdict_of(statics: Mapping[str, Any]) -> Verdict:
         value = statics.get(key)
         if value is not None:
             record = cast(VerdictRecord, value)
-            return Verdict(outcome=record['outcome'], items=record.get('items'), decided_at=record.get('decided_at'))
+            return Verdict(outcome=record['outcome'], items=record.get('items'))
     outcome = statics.get(OUTCOME)
     if outcome is None:
         return NO_VERDICT
-    return Verdict(outcome=outcome, items=statics.get(SUCCESSFUL_ITEMS), decided_at=None)
+    return Verdict(outcome=outcome, items=statics.get(SUCCESSFUL_ITEMS))

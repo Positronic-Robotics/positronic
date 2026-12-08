@@ -33,7 +33,7 @@ An episode can hold three verdicts in its statics. `eval.outcome` and `eval.succ
 score. `eval.provisional_verdict` holds an automatic verdict that review can replace. `eval.final_label` holds the
 verdict after review. An edit can add the last two after the recording.
 
-`verdict_of` returns the verdict that counts: the outcome, the item count and the time of the decision. It reads
+`verdict_of` returns the verdict that counts: the outcome and the item count. It reads
 the final label, else the provisional verdict, else the operator's score. An episode with none of them gives
 `UNSCORED`.
 
