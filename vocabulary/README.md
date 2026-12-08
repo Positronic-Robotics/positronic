@@ -42,10 +42,3 @@ from eval_vocabulary.verdict import verdict_of
 
 verdict = verdict_of(episode)
 ```
-
-In `positronic`, the `dataset` config of `positronic.cfg.verdict` adds the keys `verdict.<field>` to each episode,
-one for each field of `Verdict`. Run the module to print one JSON line for each episode:
-
-```bash
-python -m positronic.cfg.verdict --dataset.base.path=s3://<profile>@<bucket>/<prefix>/
-```
