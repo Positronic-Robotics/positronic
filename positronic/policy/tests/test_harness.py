@@ -787,6 +787,43 @@ def test_an_e_stop_ends_the_episode_with_its_record_and_the_rig_gets_no_command_
     assert episode.static[eval_keys.TERMINATED] is True
 
 
+OVERHEAT = DeviceFault('the arm parks and powers off to cool', FaultKind.OVERHEAT)
+
+
+def test_an_overheat_ends_the_episode_with_its_record_and_the_rig_gets_no_command_and_no_move_back_after_it(
+    episode_harness, tmp_path
+):
+    h = episode_harness
+    h.observation.emit(np.array([1]))
+    task = Task('move', None, prepare_args={RESET: 'home'})
+    answer = h.caller(Rollout(task, Counts(), LocalDatasetWriter(tmp_path)))
+    next(h.loop)
+    next(h.prepare[RESET].incoming()).set_result(None)
+    for tick in range(1, 3):
+        next(h.loop)
+        h.world.clock.advance_to_ns(tick * 100_000_000)
+    next(h.loop)
+    h.observation.emit(OVERHEAT)
+    hot_ns = h.world.clock.now_ns()
+    for tick in range(1, 5):
+        h.world.clock.advance_to_ns(hot_ns + tick * 1_000_000)
+        next(h.loop)
+    ended_by_overheat = {
+        eval_keys.ENDED_BY: eval_keys.EndedBy.STATION,
+        eval_keys.TERMINATED: True,
+        eval_keys.FAULT: FaultKind.OVERHEAT.value,
+    }
+    assert answer.result() == ended_by_overheat
+    assert [command for _, command in h.commands.values] == [1, 2, 3]
+    assert all(time_ns <= hot_ns for time_ns, _ in h.commands.values)
+    for _ in range(3):
+        next(h.loop)
+    assert list(h.prepare[RESET].incoming()) == []
+    [episode] = LocalDataset(tmp_path)
+    assert list(episode[MOTOR].values()) == [1, 2, 3]
+    assert {name: episode.static[name] for name in ended_by_overheat} == ended_by_overheat
+
+
 def test_an_e_stop_wins_over_the_error_of_another_device_in_the_same_read(repair_harness, tmp_path):
     h = repair_harness
     h.observation.emit(np.array([1]))

@@ -20,6 +20,9 @@ GUARD_BINDINGS_SUFFIX = '.guard.bindings'
 GUARD_SELF_BINDINGS_SUFFIX = '.guard.self_bindings'
 GUARD_DEEPEST_SUFFIX = '.guard.deepest'
 GUARD_COMMITTED_TARGET_SUFFIX = '.guard.committed_target'
+# The MOS and the rotor temperature in C of each motor of an arm, as ``MotorTemperatures`` gives them.
+MOTOR_TEMP_MOS_SUFFIX = '.motor_temp.mos'
+MOTOR_TEMP_ROTOR_SUFFIX = '.motor_temp.rotor'
 POSE_SUFFIX = '.pose'
 STATUS_SUFFIX = '.status'
 
