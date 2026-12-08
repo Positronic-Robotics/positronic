@@ -10,10 +10,10 @@ Each changed file is read at the merge base and at the head, and parsed. A pin m
   `dependency-groups` of a `pyproject.toml`, or the `version` of a `package` in `uv.lock`. Each must
   move to the version that the same pull request gives that package.
 
-A changed file keeps its git mode. With those values masked, the parsed base and head must be equal.
-Each changed line must also become its head line when one moved value is replaced, so no comment or
-layout changes either. A file of another kind, an added, deleted or renamed file, and a pull request
-that moves no pin are not a pin move. Stdlib-only, as every hook in this directory.
+A changed file is a regular file and keeps its git mode. With those values masked, the parsed base
+and head must be equal. Each changed line must also become its head line when one moved value is
+replaced, so no comment or layout changes either. A file of another kind, an added, deleted or
+renamed file, and a pull request that moves no pin are not a pin move. Stdlib-only, as every hook in this directory.
 """
 
 from __future__ import annotations
@@ -49,6 +49,8 @@ _REVISION_VALUE = re.compile(r'[0-9a-f]{40}')
 _DEPENDENCY_PIN = re.compile(r'([\w.-]+)(\[[\w,.-]*\])?==(\d[\w.+!-]*)')
 # Stands in for a moved value, so that the rest of a parsed file can be compared.
 _MASK = '<moved>'
+# The git modes of a regular file. A symlink (`120000`) or a submodule (`160000`) is never a pin file.
+REGULAR_MODES = frozenset({'100644', '100755'})
 
 
 def package_key(name: str) -> str:
@@ -228,7 +230,8 @@ def moves_of(
         if entry.get(FILE_STATUS) != MODIFIED or parse is None:
             return None
         base, head = read_base_file(path), read_file(path)
-        moved = _file_moves(path, base.text, head.text, parse) if base.mode == head.mode else None
+        same_mode = base.mode == head.mode and head.mode in REGULAR_MODES
+        moved = _file_moves(path, base.text, head.text, parse) if same_mode else None
         if moved is None:
             return None
         for place, value in moved.items():

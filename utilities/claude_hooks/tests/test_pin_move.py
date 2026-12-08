@@ -10,7 +10,7 @@ OLD_SHA = 'a' * 40
 NEW_SHA = 'b' * 40
 
 
-REGULAR, EXECUTABLE = '100644', '100755'
+REGULAR, EXECUTABLE, SYMLINK = '100644', '100755', '120000'
 
 
 class Change:
@@ -265,3 +265,13 @@ def test_an_unchanged_executable_mode_passes():
     old, new = python(f"EVALS_REVISION = '{OLD_SHA}'"), python(f"EVALS_REVISION = '{NEW_SHA}'")
     executable = Change(REVISION.path, old, new, base_mode=EXECUTABLE, head_mode=EXECUTABLE)
     assert is_pin_move([*WITHOUT_REVISION, executable], NEW_SHA)
+
+
+def test_a_changed_symlink_is_refused_when_its_target_reads_the_same():
+    """A symlink keeps its mode when it moves to another target, and a contents read follows the link."""
+    old, new = python(f"EVALS_REVISION = '{OLD_SHA}'"), python(f"EVALS_REVISION = '{NEW_SHA}'")
+    link = Change(REVISION.path, old, new, base_mode=SYMLINK, head_mode=SYMLINK)
+    assert not is_pin_move([*WITHOUT_REVISION, link], NEW_SHA)
+    same_text = python('x = 1')
+    retarget = Change('evals/evals/link.py', same_text, same_text, base_mode=SYMLINK, head_mode=SYMLINK)
+    assert not is_pin_move([*A_PIN_MOVE, retarget], NEW_SHA)
