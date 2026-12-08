@@ -7,6 +7,7 @@ positronic-free ``env_server`` modules are on the server's ``PYTHONPATH``; posit
 
 import os
 import subprocess
+from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from functools import partial
 from pathlib import Path
@@ -21,7 +22,8 @@ from positronic.simulator.env_server.launcher import (
 )
 
 _ROBODOJO_CACHE = Path.home() / '.cache' / 'positronic' / 'robodojo'
-_ROBODOJO_SRC = _ROBODOJO_CACHE / 'src'
+# The RoboDojo checkout. RoboDojo imports its packages from it, and its eval writes its run files under it.
+ROBODOJO_SRC = _ROBODOJO_CACHE / 'src'
 
 
 # The pins that every install of the RoboDojo environment runs under.
@@ -92,27 +94,33 @@ def ensure_robodojo() -> Path:
     commit = 'a2bf7a7e640eea2d9df9e8d8b967c809d079ad13'
     # The hold is one install, which each waiter needs; the venv holds absolute paths, so a staged copy cannot move in.
     with setup_lock(_ROBODOJO_CACHE):
-        return _install(ensure_pinned_checkout(repo, commit, _ROBODOJO_SRC))
+        return _install(ensure_pinned_checkout(repo, commit, ROBODOJO_SRC))
+
+
+def robodojo_process_env(pythonpath: Sequence[Path] = ()) -> dict[str, str]:
+    """This process's environment for an Isaac app in RoboDojo's interpreter, which runs in the RoboDojo checkout.
+
+    ``PYTHONPATH`` holds ``pythonpath``, the positronic-free ``env_server`` modules and the RoboDojo checkout.
+    """
+    # Without it the Isaac app renders no frames, and the first camera read hangs with no error.
+    home_env = 'HOME'
+    # Isaac Sim prompts for its EULA on stdin at first launch, and the app is headless.
+    eula_env = 'OMNI_KIT_ACCEPT_EULA'
+    env_server_dir = Path(__file__).parents[1] / 'env_server'
+    if home_env not in os.environ:
+        raise RuntimeError(f'the Isaac app needs {home_env} in its environment to render; set {home_env} and re-run')
+    python_path = os.pathsep.join(str(path) for path in (*pythonpath, env_server_dir, ROBODOJO_SRC))
+    return {**os.environ, PYTHONPATH_ENV: python_path, eula_env: 'YES'}
 
 
 _ENV_SCRIPT = Path(__file__).parent / 'serve.py'
 
 
 def _spawn(host: str, port: int) -> subprocess.Popen:
-    # Without it the Isaac app renders no frames, and the first camera read hangs with no error.
-    home_env = 'HOME'
-    # Isaac Sim prompts for its EULA on stdin at first launch; the server is headless.
-    eula_env = 'OMNI_KIT_ACCEPT_EULA'
-    env_server_dir = Path(__file__).parents[1] / 'env_server'
-    if home_env not in os.environ:
-        raise RuntimeError(f'the Isaac app needs {home_env} in its environment to render; set {home_env} and re-run')
+    env = robodojo_process_env()
     python = ensure_robodojo()
     command = [str(python), str(_ENV_SCRIPT), '--host', host, '--port', str(port), '--headless']
-    # RoboDojo imports its packages from its root and writes its run files under its working directory.
-    python_path = os.pathsep.join((str(env_server_dir), str(_ROBODOJO_SRC)))
-    return subprocess.Popen(
-        command, cwd=str(_ROBODOJO_SRC), env={**os.environ, PYTHONPATH_ENV: python_path, eula_env: 'YES'}
-    )
+    return subprocess.Popen(command, cwd=str(ROBODOJO_SRC), env=env)
 
 
 def serve_robodojo(host: str = 'localhost') -> AbstractContextManager[tuple[str, int]]:
