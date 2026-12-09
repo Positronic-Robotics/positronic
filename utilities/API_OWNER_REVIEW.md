@@ -19,6 +19,8 @@ merge base with `main` as git data, and parses the Python files with `ast`. It d
   such as a call, is not followed.
 - **A guarded file changes.** The path matches a glob in `guarded_paths`, such as `pimm/*`. The check's own
   files are in this list, so a change that weakens the check needs an approval too.
+- **A file is added under `positronic/policy/` or `pimm/`.** This includes nested directories, examples, docs
+  and files moved to a new path. Test exemptions apply to both directories.
 - **A Python file does not parse.** The check cannot read it, so an API owner must.
 
 A path that matches `exempt_paths` never needs an approval: tests, `tests/` directories and
@@ -80,7 +82,7 @@ Edit `api_owner_review.toml`:
   `positronic.eval:*dataclasses`. A new dataclass in that module, or a class that stops being a dataclass, is
   a finding;
 - add a file or a directory to `guarded_paths` as a glob, for example `positronic/policy/base.py` or
-  `positronic/dataset/*`. A `*` also matches a `/`;
+  `positronic/dataset/*`. Use `guarded_new_paths` to guard additions only. A `*` also matches a `/`;
 - add a GitHub login to `owners`.
 
 A change to this file needs an API owner approval. `test_each_class_in_the_config_exists_in_this_repository`

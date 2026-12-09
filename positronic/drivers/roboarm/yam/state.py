@@ -7,17 +7,22 @@ import numpy as np
 import pimm
 from positronic import geom
 
-from .. import GuardReport, RobotStatus, State
+from .. import GuardReport, MotorTemperatures, RobotStatus, State
 from ..guard import GuardSlots
 
 
 class YamState(State, pimm.shared_memory.NumpySMAdapter):
+    """The state of one YAM arm. The motor temperatures are NaN, and ``motor_temperatures`` None, from a chain that
+    reads none, such as i2rt's sim chain."""
+
     Q_OFFSET = 0
     DQ_OFFSET = Q_OFFSET + 6
     EE_POSE_OFFSET = DQ_OFFSET + 6
     STATUS_OFFSET = EE_POSE_OFFSET + 7
     GUARD = GuardSlots(STATUS_OFFSET + 1, 6)
-    TOTAL = GUARD.end
+    TEMP_MOS_OFFSET = GUARD.end  # 6 joint motors, then the gripper motor
+    TEMP_ROTOR_OFFSET = TEMP_MOS_OFFSET + 7
+    TOTAL = TEMP_ROTOR_OFFSET + 7
 
     def __init__(self):
         super().__init__(shape=(YamState.TOTAL,), dtype=np.dtype(np.float32))
@@ -46,8 +51,20 @@ class YamState(State, pimm.shared_memory.NumpySMAdapter):
     def guard(self) -> GuardReport | None:
         return YamState.GUARD.read(self.array)
 
+    @property
+    def motor_temperatures(self) -> MotorTemperatures | None:
+        mos = self.array[YamState.TEMP_MOS_OFFSET : YamState.TEMP_MOS_OFFSET + 7].copy()
+        rotor = self.array[YamState.TEMP_ROTOR_OFFSET : YamState.TEMP_ROTOR_OFFSET + 7].copy()
+        return None if np.isnan(mos).any() else MotorTemperatures(mos=mos, rotor=rotor)
+
     def encode(
-        self, q: np.ndarray, dq: np.ndarray, ee_pose: geom.Transform3D, status: RobotStatus, guard: GuardReport | None
+        self,
+        q: np.ndarray,
+        dq: np.ndarray,
+        ee_pose: geom.Transform3D,
+        status: RobotStatus,
+        guard: GuardReport | None,
+        temperatures: MotorTemperatures | None = None,
     ):
         self.array[YamState.Q_OFFSET : YamState.Q_OFFSET + 6] = q
         self.array[YamState.DQ_OFFSET : YamState.DQ_OFFSET + 6] = dq
@@ -55,3 +72,6 @@ class YamState(State, pimm.shared_memory.NumpySMAdapter):
         self.array[YamState.EE_POSE_OFFSET + 3 : YamState.EE_POSE_OFFSET + 7] = ee_pose.rotation.as_quat
         self.array[YamState.STATUS_OFFSET] = status.value
         YamState.GUARD.write(self.array, guard)
+        mos, rotor = (np.nan, np.nan) if temperatures is None else (temperatures.mos, temperatures.rotor)
+        self.array[YamState.TEMP_MOS_OFFSET : YamState.TEMP_MOS_OFFSET + 7] = mos
+        self.array[YamState.TEMP_ROTOR_OFFSET : YamState.TEMP_ROTOR_OFFSET + 7] = rotor
