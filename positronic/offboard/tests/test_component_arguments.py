@@ -1,11 +1,7 @@
-"""The arguments that each published component version accepts from a wire spec.
+"""The spec arguments of each published component version: the names a spec can give, and the names it must give.
 
-``positronic/offboard/README.md`` § Compatibility and deprecation: to evolve a component, add a ``Version(factory)``
-under a new integer and keep the old factory and its input/output behavior. A server declares a version, and every
-client that lists that version must build the declaration. So the names that a version accepts, and which of them a
-spec must give, do not change after the version is published. A new argument, or a new default, goes in a new version.
-
-``FROZEN`` holds those names for each supported version in ``spec.COMPONENTS``. A new version adds its entry here.
+The rule is ``positronic/offboard/README.md`` § Compatibility and deprecation: a change to these names goes in a new
+version. ``FROZEN`` holds them for each supported version in ``spec.COMPONENTS``, and a new version adds its entry.
 """
 
 import inspect
