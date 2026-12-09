@@ -13,7 +13,6 @@ import abc_sim  # pyright: ignore[reportMissingImports] -- installed only in ABC
 import aperture
 import arm_action
 import camera_fit
-import dls_ik
 import mapping
 import mujoco
 import mujoco_ik
@@ -38,11 +37,8 @@ class _Arm:
             mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, mapping.JOINT.format(arm=name, index=i + 1))
             for i in range(mapping.ARM_JOINTS)
         ]
-        self.qpos_ids = np.array([model.jnt_qposadr[j] for j in joints])
-        self.dof_ids = np.array([model.jnt_dofadr[j] for j in joints])
-        ranges = np.array([model.jnt_range[j] for j in joints])
-        self.lower, self.upper = ranges[:, 0], ranges[:, 1]
-        self.site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, mapping.CONTROL_SITE.format(arm=name))
+        site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, mapping.CONTROL_SITE.format(arm=name))
+        self.chain = mujoco_ik.SiteChain(model, joints, site_id)
         self.base_body_id = model.body_parentid[model.jnt_bodyid[joints[0]]]
 
 
@@ -191,8 +187,8 @@ class AbcEnv(EnvProtocol):
             targets = arm_action.arm_targets(
                 command,
                 measured,
-                ik=functools.partial(self._ik, arm),
-                read_eef=functools.partial(self._measured_eef, arm),
+                ik=functools.partial(arm.chain.solve, self._env.model, self._env.data),
+                read_eef=functools.partial(arm.chain.site_pose, self._env.data),
             )
             if targets.refusal is not None:
                 kind = command[protocol.COMMAND_TYPE]
@@ -219,38 +215,7 @@ class AbcEnv(EnvProtocol):
         mujoco.mj_kinematics(self._env.model, self._env.data)
 
     def _measured_q(self, arm: _Arm) -> np.ndarray:
-        return np.asarray(self._env.data.qpos[arm.qpos_ids], dtype=np.float32)
-
-    def _measured_eef(self, arm: _Arm) -> tuple[np.ndarray, np.ndarray]:
-        data = self._env.data
-        return data.site_xpos[arm.site_id].copy(), data.site_xmat[arm.site_id].reshape(3, 3).copy()
-
-    def _ik(self, arm: _Arm, target_pos: np.ndarray, target_rot: np.ndarray) -> np.ndarray | None:
-        """The arm's joints at the target, or a near solution (``dls_ik.solve``), solved without moving the live scene;
-        None where the solve misses."""
-        kinematics = mujoco_ik.kinematics(
-            self._env.model,
-            live_qpos=self._env.data.qpos,
-            site_id=arm.site_id,
-            qpos_ids=arm.qpos_ids,
-            dof_ids=arm.dof_ids,
-        )
-        solution = dls_ik.solve(
-            kinematics,
-            measured_q=self._measured_q(arm),
-            lower=arm.lower,
-            upper=arm.upper,
-            target_pos=target_pos,
-            target_rot=target_rot,
-        )
-        if solution.fit is not dls_ik.Fit.MISS:
-            return solution.q
-        logger.debug(
-            f'IK for the {arm.name} arm missed from either start: '
-            f'{np.linalg.norm(solution.residual[:3]):.2e} m and {np.linalg.norm(solution.residual[3:]):.2e} rad '
-            f'short of {target_pos.tolist()} from the measured joints'
-        )
-        return None
+        return np.asarray(self._env.data.qpos[arm.chain.qpos_ids], dtype=np.float32)
 
     def _observe(self, obs: dict[str, Any], task_eval: dict[str, Any]) -> dict[str, Any]:
         self._sync_sites()
@@ -261,13 +226,13 @@ class AbcEnv(EnvProtocol):
             mapping.OBS_TASK_EVAL: protocol.numeric_signals(task_eval),
         }
         for index, arm in enumerate(self._arms):
-            pos, rot = self._measured_eef(arm)
+            pos, rot = arm.chain.site_pose(self._env.data)
             quat = np.empty(4)
             mujoco.mju_mat2Quat(quat, np.ascontiguousarray(rot).reshape(9))
             payload.update({
                 protocol.arm_channel(protocol.OBS_JOINT_POS, arm.name): self._measured_q(arm),
                 protocol.arm_channel(protocol.OBS_JOINT_VEL, arm.name): np.asarray(
-                    self._env.data.qvel[arm.dof_ids], dtype=np.float32
+                    self._env.data.qvel[arm.chain.dof_ids], dtype=np.float32
                 ),
                 protocol.arm_channel(protocol.OBS_EEF_POS, arm.name): pos.astype(np.float32),
                 protocol.arm_channel(protocol.OBS_EEF_QUAT, arm.name): quat.astype(np.float32),

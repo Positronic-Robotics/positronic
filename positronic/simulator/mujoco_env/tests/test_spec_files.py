@@ -63,7 +63,7 @@ def test_each_spec_starts_at_the_home_keyframe_of_its_arm_model_and_holds_there(
     for arm, name in zip(served._scene.arms, spec.arms, strict=True):
         joints = (
             model.joint(joint).name.removeprefix(mujoco_spec.prefix(mujoco_entry, name))
-            for joint in model.dof_jntid[arm.dof_ids]
+            for joint in model.dof_jntid[arm.chain.dof_ids]
         )
         expected = [home[arm_model.joint(joint).qposadr[0]] for joint in joints]
         np.testing.assert_allclose(start[arm.channel(protocol.OBS_JOINT_POS)], expected, atol=1e-6)
@@ -91,7 +91,7 @@ def _spec_of_kind(path: Path, kind: CommandKind, tmp_path: Path) -> env.MujocoSp
 
 def _moved(arm: env._Arm, home: np.ndarray) -> np.ndarray:
     """Joint targets 0.15 rad from ``home``, in the joint limits."""
-    return np.clip(home + 0.15, arm.lower + 0.05, arm.upper - 0.05)
+    return np.clip(home + 0.15, arm.chain.lower + 0.05, arm.chain.upper - 0.05)
 
 
 @pytest.mark.parametrize('path', _SPECS, ids=_SPEC_IDS)
@@ -123,10 +123,10 @@ def _site_pose(served: env.MujocoSpecEnv, arm: env._Arm, q: np.ndarray) -> geom.
     """The pose of the site of ``arm`` in the rig's world frame when its joints are at ``q``."""
     model = served._scene.model
     data = mujoco.MjData(model)
-    data.qpos[arm.qpos_ids] = q
+    data.qpos[arm.chain.qpos_ids] = q
     mujoco.mj_kinematics(model, data)
-    rotation = geom.Rotation.from_rotation_matrix(data.site_xmat[arm.site_id].reshape(3, 3))
-    return geom.Transform3D(data.site_xpos[arm.site_id].copy(), rotation)
+    rotation = geom.Rotation.from_rotation_matrix(data.site_xmat[arm.chain.site_id].reshape(3, 3))
+    return geom.Transform3D(data.site_xpos[arm.chain.site_id].copy(), rotation)
 
 
 def _angle(first: geom.Rotation, second: geom.Rotation) -> float:
@@ -190,22 +190,26 @@ def test_a_yam_wrist_near_its_limit_turns_back_to_a_pose_from_the_middle_of_the_
     reset(served)
     arm, data = served._scene.arms[0], served._scene.data
     start, goal = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 2.0]), np.array([0.0, 1.047, 1.047, 0.0, 0.0, -1.5])
-    data.qpos[arm.qpos_ids] = start
+    data.qpos[arm.chain.qpos_ids] = start
     mujoco.mj_forward(served._scene.model, data)
     target = _site_pose(served, arm, goal)
     kinematics = mujoco_ik.kinematics(
-        served._scene.model, live_qpos=data.qpos, site_id=arm.site_id, qpos_ids=arm.qpos_ids, dof_ids=arm.dof_ids
+        served._scene.model,
+        live_qpos=data.qpos,
+        site_id=arm.chain.site_id,
+        qpos_ids=arm.chain.qpos_ids,
+        dof_ids=arm.chain.dof_ids,
     )
 
     stopped = dls_ik.damped_least_squares_ik(
         kinematics,
         start_q=start,
-        lower=arm.lower,
-        upper=arm.upper,
+        lower=arm.chain.lower,
+        upper=arm.chain.upper,
         target_pos=target.translation,
         target_rot=target.rotation.as_rotation_matrix,
     )
-    solved = served._ik(arm, target.translation, target.rotation.as_rotation_matrix)
+    solved = arm.chain.solve(served._scene.model, data, target.translation, target.rotation.as_rotation_matrix)
 
     assert stopped.fit is dls_ik.Fit.MISS
     assert solved is not None
@@ -213,7 +217,7 @@ def test_a_yam_wrist_near_its_limit_turns_back_to_a_pose_from_the_middle_of_the_
 
 
 def _solve(served: env.MujocoSpecEnv, arm: env._Arm, pose: geom.Transform3D) -> np.ndarray | None:
-    return served._ik(arm, pose.translation, pose.rotation.as_rotation_matrix)
+    return arm.chain.solve(served._scene.model, served._scene.data, pose.translation, pose.rotation.as_rotation_matrix)
 
 
 def test_a_yam_arm_with_its_elbow_folded_gets_a_near_solution_of_a_pose_3_mm_out_of_reach():
@@ -222,7 +226,7 @@ def test_a_yam_arm_with_its_elbow_folded_gets_a_near_solution_of_a_pose_3_mm_out
     reset(served)
     arm = next(arm for arm in served._scene.arms if arm.channels.channel_arm == 'right')
     measured = np.array([0.69, 2.85, 2.82, -0.6, -0.04, -1.2])
-    served._scene.data.qpos[arm.qpos_ids] = measured
+    served._scene.data.qpos[arm.chain.qpos_ids] = measured
     mujoco.mj_forward(served._scene.model, served._scene.data)
     here = _site_pose(served, arm, measured)
     target = geom.Transform3D(here.translation + [0.003, 0.0, 0.0], here.rotation)
@@ -230,7 +234,7 @@ def test_a_yam_arm_with_its_elbow_folded_gets_a_near_solution_of_a_pose_3_mm_out
     stepped = _solve(served, arm, target)
 
     assert stepped is not None
-    assert np.all(stepped >= arm.lower) and np.all(stepped <= arm.upper)
+    assert np.all(stepped >= arm.chain.lower) and np.all(stepped <= arm.chain.upper)
     reached = _site_pose(served, arm, stepped).translation
     assert dls_ik.IK_POSITION_TOLERANCE < np.linalg.norm(reached - target.translation) < 0.002
 
@@ -307,7 +311,7 @@ def test_each_spec_lifts_the_cube_of_lift_cube_with_a_scripted_grasp_and_holds_i
         """Move the site to ``end``: from ``start`` in poses for a ``pose`` arm, from its joints in joints for a
         ``joints`` arm."""
         action = _hold_all(served, grip)
-        start_q = data.qpos[arm.qpos_ids].copy()
+        start_q = data.qpos[arm.chain.qpos_ids].copy()
         end_q = None if arm.kind == CommandKind.POSE else _solve(served, arm, end)
         assert arm.kind == CommandKind.POSE or end_q is not None, f'no IK solution for {end}'
         for k in range(1, steps + 1):
@@ -366,7 +370,7 @@ def test_each_spec_puts_gripper_site_where_its_positronic_model_puts_it(path):
     for arm, name in zip(served._scene.arms, spec.arms, strict=True):
         base = geom.Transform3D(root + spec.arms[name].mount)
         for _ in range(20):
-            q = rng.uniform(arm.lower, arm.upper)
+            q = rng.uniform(arm.chain.lower, arm.chain.upper)
             urdf_data.qpos[urdf_qpos] = q
             mujoco.mj_kinematics(urdf, urdf_data)
             site = urdf_data.site(GRIPPER_SITE)
@@ -421,12 +425,12 @@ def test_each_spec_closes_its_pads_along_the_axis_of_its_positronic_model(path):
     adapter = MujocoAdapter(spec)
     model, data = served._scene.model, served._scene.data
     for arm in served._scene.arms:
-        bodies = _subtree(model, int(model.site_bodyid[arm.site_id]))
+        bodies = _subtree(model, int(model.site_bodyid[arm.chain.site_id]))
         to_gripper_site = adapter.control_frame(arm.channels.channel_arm).inv.rotation.as_rotation_matrix
         ends = []
         for grip in (0.0, 1.0):
             _steps(served, _hold_all(served, grip), 50)
-            rotation = data.site_xmat[arm.site_id].reshape(3, 3) @ to_gripper_site
-            ends.append((data.xpos[bodies] - data.site_xpos[arm.site_id]) @ rotation)
+            rotation = data.site_xmat[arm.chain.site_id].reshape(3, 3) @ to_gripper_site
+            ends.append((data.xpos[bodies] - data.site_xpos[arm.chain.site_id]) @ rotation)
 
         assert abs(_closing_axis(*ends) @ expected) > np.cos(0.05), arm.channels.channel_arm
