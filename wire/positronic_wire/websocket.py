@@ -30,6 +30,11 @@ class WebsocketClientConnection(wire.ClientConnection):
     def __init__(self, websocket: Connection):
         self._websocket = websocket
 
+    def response_headers(self, timeout: float) -> Mapping[str, str]:
+        response = self._websocket.response
+        assert response is not None, 'The WebSocket handshake has not completed'
+        return {key.lower(): value for key, value in response.headers.raw_items()}
+
     def send(self, message: bytes, timeout: float | None = None) -> None:
         # The socket blocks, so a write to a peer that reads nothing waits until the kernel gives up on the
         # connection, many minutes later.
