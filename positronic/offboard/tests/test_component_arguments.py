@@ -122,7 +122,9 @@ def test_a_published_component_version_keeps_its_arguments(name, number):
     implementation = spec.COMPONENTS[name][number].implementation
     assert implementation is not None
     assert _spec_arguments(implementation) == FROZEN[name, number], (
-        f'{name} v{number} changed the arguments it accepts. Keep them, and put the change in a new version.'
+        f'{name} v{number} changed the arguments it accepts. Keep them, and put the change in a new version. '
+        'Where only the constructor changed and `from_spec_args` still reads the same spec names, map them in '
+        '_SPEC_FORMS.'
     )
 
 
