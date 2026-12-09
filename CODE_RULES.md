@@ -519,13 +519,12 @@ from calibration on that hardware. Put the behaviour in shared code, and give it
 as a small adapter or a parameter.
 
 A behaviour in the module of one embodiment is missing from each other embodiment that needs it. Each
-copy that is added later drifts from the first. A stopgap in each driver for one failure is the same
-mistake, repeated.
+copy that is added later drifts from the first.
 
 The test: does the behaviour come from this hardware, or from a property that other embodiments share?
 A jog that stops when the arm cannot follow its line belongs to every arm whose IK returns the closest
 reachable pose, not to the calibration adapter of one arm. One tracker for an unreachable target
-serves all arms.
+serves all arms, where a stopgap in each driver adds one copy per driver.
 
 A threshold or a constant in an embodiment module says in one line why it is specific to that
 embodiment. If it cannot, it belongs in the shared code. `installation-constant` decides whether the
