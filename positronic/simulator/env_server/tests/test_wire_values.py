@@ -26,10 +26,6 @@ ONE_ARM = FAKE.with_name('fake_one_arm.robot.yaml')
 ONE_ARM_WITH_CAMERAS = Path(__file__).with_name('one_arm_with_cameras.robot.yaml')
 
 
-_LEFT = np.array([0.1, 0.2, 0.3])
-_RIGHT = np.array([0.4, 0.5, 0.6])
-
-
 _HOLD = {protocol.COMMAND_TYPE: protocol.HOLD}
 
 
@@ -72,10 +68,11 @@ def test_an_arm_command_of_a_type_that_the_kind_of_its_channel_does_not_take_is_
 
 
 def test_each_arm_sends_its_five_fields_on_its_channels_as_float32_with_a_float_grip():
+    left_q, right_q = np.array([0.1, 0.2, 0.3]), np.array([0.4, 0.5, 0.6])
     quat = np.array([0.0, 1.0, 0.0, 0.0])
     readings = {
-        'left': wire_values.ArmReading(_LEFT, -_LEFT, [0.4, 0.2, 0.5], quat, 0.5),
-        'right': wire_values.ArmReading(_RIGHT, -_RIGHT, [0.1, 0.0, 0.3], quat, 0.25),
+        'left': wire_values.ArmReading(left_q, -left_q, [0.4, 0.2, 0.5], quat, 0.5),
+        'right': wire_values.ArmReading(right_q, -right_q, [0.1, 0.0, 0.3], quat, 0.25),
     }
 
     fields = wire_values.arm_fields(load(FAKE), readings)
@@ -92,7 +89,7 @@ def test_each_arm_sends_its_five_fields_on_its_channels_as_float32_with_a_float_
         )
     }
     np.testing.assert_allclose(fields[protocol.arm_channel(protocol.OBS_EEF_POS, 'left')], [0.4, 0.2, 0.5])
-    np.testing.assert_allclose(fields[protocol.arm_channel(protocol.OBS_JOINT_VEL, 'right')], -_RIGHT)
+    np.testing.assert_allclose(fields[protocol.arm_channel(protocol.OBS_JOINT_VEL, 'right')], -right_q)
     assert (
         fields[protocol.arm_channel(protocol.OBS_EEF_POS, 'left')].dtype
         == fields[protocol.arm_channel(protocol.OBS_JOINT_POS, 'right')].dtype
