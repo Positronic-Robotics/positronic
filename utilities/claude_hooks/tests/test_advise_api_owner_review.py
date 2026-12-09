@@ -93,6 +93,11 @@ def test_a_relative_path_resolves_against_the_session_directory():
     assert advise.advice(payload) is not None
 
 
+def test_creating_a_policy_file_gets_the_advice(other_checkout):
+    target = other_checkout / 'positronic/policy/new_module.py'
+    assert advise.advice(edit(str(target), tool='Write')) is not None
+
+
 @pytest.mark.parametrize(
     'path',
     ['positronic/policy/harness.py', 'pimm/tests/test_world.py', 'positronic/vendors/lerobot/codecs.py', 'README.md'],

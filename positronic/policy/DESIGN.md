@@ -492,6 +492,11 @@ class Answer(ABC, Generic[T]):
 
 ### The runtime
 
+The harness scopes the rollout's discard signal to the call that starts the policy. Direct callers can
+wrap `runtime.start(policy)` in `with cancel_opening_if(discarded):` from `positronic.utils.opening`.
+During startup, nested policies share that recording's signal. A startup wait can obtain it with
+`opening_cancellation()`. The signal expires when the policy first yields or startup raises.
+
 ```python
 # One runtime shared by the runs in an episode.
 class Runtime(ABC):
