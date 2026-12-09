@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Data
+- `eval_vocabulary.verdict.verdict_of` returns the verdict that counts for an episode: its outcome and its item count. It reads the final label `eval.final_label`, else the provisional verdict `eval.provisional_verdict`, else the operator's `eval.outcome`. `python -m positronic.cfg.verdict` prints the verdict of each episode of a dataset, and its `dataset` config adds the verdict to each episode ([The verdict that counts](../vocabulary/README.md#the-verdict-that-counts)). `positronic-eval-vocabulary` goes to 0.7.8
 - A scalar or vector signal casts a later value to the type of its first value when both are floats, or both are integers of the same signedness. A policy whose joint targets change between float32 and float64, or whose grip changes between a numpy float and a Python float, records one type and does not stop the episode. A value of another kind, or an integer outside the first type, still raises `ValueError`
 
 ### Inference
@@ -11,6 +12,7 @@
 - `RoboarenaClient` and `RoboarenaPolicy` take `infer_timeout`, the seconds that the send and the answer of one inference call wait together. The default stays `INFER_TIMEOUT_S` (120 s). A caller can now bound a call to a roboarena server as it bounds a call of `RemotePolicy`, so a server that stops answering fails the call by that bound.
 
 ### Evals
+- The MolmoSpaces `benchmarks` eval takes `episode_sets`: sets of pinned episodes, run in list order on one env server. Each set gives `episode_paths` and can give its own `env_hook`, `episode_cameras`, `with_right_shoulder`, `with_object_image_points` and `success_profile`, in place of the arguments of the eval. All sets must serve the same image keys. Each reset token takes these settings from the params of its trial, so one eval runs episodes of several hooks and success profiles. Every trial records `molmo.with_right_shoulder` and `molmo.with_object_image_points`. `MolmoAdapter` takes the hook files of the eval in place of the cameras and the settings. An eval whose hook files are in more than one directory needs `env_server`
 - The RoboLab env server keeps each robot in a module of its own, `droid_env.py` and `yam_env.py`, and `serve.py` runs the server. The on-box checks run as `droid_validate.py` and `yam_validate.py`, in place of `validate.py` and `validate.py --robot yam`
 - A RoboLab eval takes a robot from another package: `--eval.robot=@package.module.config` names its `RobolabRobot` config. The config names the robot's `RobolabEnv` subclass as `module:Class` and the directory of that module, which the launcher puts on the env server's `PYTHONPATH`. The robot needs no edit in positronic. `robot='droid'` and `robot='yam'` work as before, and so do `serve_robolab(robot=...)` and the launcher's `--robot droid|yam`. A shared server of a robot from another package takes `--robot-env module:Class --robot-dir <dir>`
 - A RoboLab episode that the env ended for a fault records the fault as `eval.fault` in place of `robolab.fault`. Each name of a `done` payload is under `eval` (`eval_keys.NAMESPACE`). The harness fails an episode whose `done` payload names an item outside it
