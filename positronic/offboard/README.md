@@ -260,7 +260,7 @@ currently deprecated.
 To evolve a component, add a `Version(factory)` under a new integer in `COMPONENTS` and set the
 emitting class's `WIRE_VERSION`. Keep the old factory and its input/output behavior. Its input includes
 the argument names that a spec can give and the names that a spec must give, so a new argument or a new
-default needs a new version. `tests/test_component_arguments.py` holds these names for each version.
+default needs a new version.
 Breaking changes to message shapes or composition grammar instead need a new protocol version. Mark a version
 deprecated by attaching `Deprecation(announced_on, remove_after, replacement)` to its registry entry;
 removal replaces the factory with `None` and records `removed_on`. Both registries use the same
