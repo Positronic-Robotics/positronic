@@ -120,8 +120,7 @@ def test_a_dial_negotiates_no_deflate_with_a_server_that_offers_it():
     assert negotiated == [[]]
 
 
-# The ping interval of a session in the test below, and the pong timeout that the websockets library applies where a
-# dial gives none, both made short so that the test runs in a fraction of a second.
+# A short ping interval, and a short stand-in for the library's default pong timeout.
 _FAST_PING_S = 0.02
 _LIBRARY_PONG_TIMEOUT_S = 0.05
 # How many pings the server reads, and answers none of, before it answers the call: more than the library's timeout.

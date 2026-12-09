@@ -183,10 +183,8 @@ class _WebsocketWire(wire.ClientWire[wire.AddressT], Generic[wire.AddressT]):
         """A client's end of one session on ``address``. Raises ``wire.ConnectRefused`` when it does not open."""
         url = self.session_url(address)
         try:
-            # A proxy closes a connection it has read nothing from, often after 60 s, and one inference sends
-            # nothing until it answers. The pings keep it open. A server can answer a ping only when it reads its
-            # next message, and a client can send no call for longer than a ping interval, so a missed pong does
-            # not close the session.
+            # The pings keep a proxy from closing a quiet session. A missed pong does not close it: a server can
+            # answer a ping only when it reads its next message, and a slow client sends none for a while.
             websocket = self._connect(
                 address,
                 open_timeout=open_timeout,
