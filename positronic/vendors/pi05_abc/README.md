@@ -36,12 +36,18 @@ real data. It holds its own copy, because no vendor imports another:
 | Views | `image.exterior`, `image.wrist_left`, `image.wrist_right` → the snapshot's `top`, `left`, `right`, resized with pad to 224x168, channels first. openpi pads each view to 224x224 |
 | State | Per arm, 6 joints then the gripper, left arm first: 14 values |
 | Gripper state | Positronic `0=open, 1=closed` → the checkpoint's `1=open, 0=closed`, using `1 - grip` |
-| Prompt | The prompt of the task instruction. The codec refuses any other task instruction |
+| Prompt | The prompt of the task instruction. The codec refuses any other task instruction, or with `any_task` sends its text as the prompt |
 | Action | 50 absolute actions of 14 values → one `JointPosition` and one grip target per arm, with `1 - width` for the grip |
 
 The codec takes the task instruction that ABC's sim reports, and sends the prompt that the checkpoint trained under:
 the task folder name of the ABC-130k release, with underscores as spaces. The session metadata names the prompt of
 each instruction under `pi05_abc.prompts`.
+
+With `--pipeline.any_task=True`, a task instruction that is not in the table goes to the model as its own prompt, with
+the outer whitespace removed. The server logs one line for that instruction in each session, and the session metadata
+sets `pi05_abc.any_task` to `true`. `abc11_30k`, `abc11_last_command` and `abc11_last_command_rtc` set it. A rig
+text that is the task string a checkpoint trained under then needs no table entry. An empty instruction is refused in
+both modes.
 
 The client plays each chunk at 30 Hz from the time of its observation. It asks for the next chunk 15 actions after that
 time, as often as the author's evaluation does, and the arm plays the old chunk while the next one is on the way. The
