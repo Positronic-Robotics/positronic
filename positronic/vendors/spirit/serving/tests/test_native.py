@@ -5,10 +5,12 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-from frankarobot.processing import FrankaProcessor
 from scipy.spatial.transform import Rotation
 
 from .. import keys
+
+# Only Spirit's own environment, inside its serving image, has Spirit's Franka processor.
+FrankaProcessor = pytest.importorskip('frankarobot.processing').FrankaProcessor
 
 # A flange pose near DROID's reset pose: the gripper points down.
 FLANGE = np.array([0.45, 0.05, 0.40, *Rotation.from_euler('xyz', [3.0, 0.1, -0.2]).as_quat()[[3, 0, 1, 2]]])

@@ -1,5 +1,7 @@
 """Adapt DROID observations at the flange to Spirit's Franka processor and executor."""
 
+from pathlib import Path
+
 import numpy as np
 from frankarobot.processing import FrankaProcessor
 from inference import SpiritExecutor
@@ -32,9 +34,9 @@ class Policy:
     angles, and the grip closure. Each action is a flange pose in the same form and a binary grip target.
     """
 
-    def __init__(self, checkpoint: str, *, device: str, used_chunk_size: int, gripper_threshold: float):
-        self._processor = FrankaProcessor.from_checkpoint(checkpoint, gripper_threshold=gripper_threshold)
-        self._executor = SpiritExecutor(checkpoint, device)
+    def __init__(self, checkpoint: Path, *, device: str, used_chunk_size: int, gripper_threshold: float):
+        self._processor = FrankaProcessor.from_checkpoint(str(checkpoint), gripper_threshold=gripper_threshold)
+        self._executor = SpiritExecutor(str(checkpoint), device)
         horizon = self._executor.policy.config.horizon
         if not 1 <= used_chunk_size <= horizon:
             raise ValueError(f'used_chunk_size must be from 1 to the checkpoint horizon {horizon}')

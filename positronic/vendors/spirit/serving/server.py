@@ -4,6 +4,7 @@ import logging
 import math
 import os
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import configuronic as cfn
@@ -75,7 +76,7 @@ class SpiritModel(Model):
 
 
 def load_model(
-    checkpoint: str,
+    checkpoint: Path,
     *,
     image_mappings: dict[str, str],
     device: str = 'cuda',
@@ -87,7 +88,9 @@ def load_model(
     policy = Policy(checkpoint, device=device, used_chunk_size=used_chunk_size, gripper_threshold=gripper_threshold)
     try:
         model = SpiritModel(
-            policy, image_mappings=image_mappings, metadata={keys.TYPE: 'spirit_v18', keys.CHECKPOINT_ID: checkpoint}
+            policy,
+            image_mappings=image_mappings,
+            metadata={keys.TYPE: 'spirit_v18', keys.CHECKPOINT_ID: str(checkpoint)},
         )
         model.warmup()
         return model
@@ -97,7 +100,7 @@ def load_model(
 
 
 @cfn.config(
-    checkpoint='/opt/spirit/checkpoints/Spirit-v1.8-Franka',
+    checkpoint=Path('/opt/spirit/checkpoints/Spirit-v1.8-Franka'),
     image_mappings=recipe.droid_cameras(),
     device='cuda',
     used_chunk_size=16,
@@ -106,7 +109,7 @@ def load_model(
     port=8000,
 )
 def serve(
-    checkpoint: str,
+    checkpoint: Path,
     image_mappings: dict[str, str],
     device: str,
     used_chunk_size: int,
@@ -117,7 +120,7 @@ def serve(
     server = ModelServer(
         partial(
             load_model,
-            checkpoint,
+            Path(checkpoint),
             image_mappings=image_mappings,
             device=device,
             used_chunk_size=used_chunk_size,
