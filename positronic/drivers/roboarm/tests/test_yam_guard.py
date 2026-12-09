@@ -170,6 +170,35 @@ def test_a_park_press_past_the_range_waits_until_the_guard_passes_the_move(monke
     assert np.min(trace.sent[1:, harness.SAG_JOINT]) >= floor  # the first command, at the boot pose, has no step
 
 
+def test_a_streamed_target_that_the_guard_cut_brakes_within_the_acceleration_cap():
+    case = harness.Case(0, (harness.Step(0.1, harness.Kind.JOINTS, ACROSS),), harness.Faults(), duration_s=3.0)
+    motion = harness.commanded_motion(harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX), 0.0)
+    assert np.max(motion.speed_rad_s) > 1.0
+    assert np.max(motion.accel_rad_s2) <= yam._Arm._MAX_STREAMED_JOINT_ACCEL_RAD_S2 * (1 + 1e-6)
+
+
+def test_a_stream_that_the_guard_held_speeds_up_again_from_the_joints_sent_within_the_acceleration_cap(monkeypatch):
+    held_from, held_steps = -0.2, 10  # the guard holds the arm for 10 ticks once joint 1 passes held_from
+    step, held = YamGuard.step, []
+
+    def held_for_a_while(guard, sent, read, target, dt):
+        if sent[0] < held_from and len(held) < held_steps:
+            held.append(sent)
+            return sent.copy()
+        return step(guard, sent, read, target, dt)
+
+    monkeypatch.setattr(YamGuard, 'step', held_for_a_while)
+    away = command.JointPosition(np.array([-1.0, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns away from the other arm
+    motion = harness.commanded_motion(
+        harness.run_case(_one_step(away, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT, box=BOX), 0.0
+    )
+    assert len(held) == held_steps
+    stopped = np.flatnonzero(motion.speed_rad_s == 0.0)
+    hold = stopped[stopped > np.argmax(motion.speed_rad_s > 0)][0]  # the guard stops the arm at once
+    assert np.max(motion.accel_rad_s2[hold + 1 :]) <= yam._Arm._MAX_STREAMED_JOINT_ACCEL_RAD_S2 * (1 + 1e-6)
+    assert np.max(motion.speed_rad_s[hold:]) > 1.0
+
+
 class _Operator(pimm.ControlSystem):
     """Waits for the arm to come up, streams ``ACROSS``, and keeps the last joints and grip the arm reports."""
 
