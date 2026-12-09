@@ -250,7 +250,10 @@ TIMING = reach_return.Timing()
 TOWARD_THE_OTHER_ARM_RAD = harness.JOINT_RANGES[0, 1] + harness.PAST_RANGE_RAD
 # How near the grip point ends to a pose target back in reach
 REACHED_M = 0.005
-NO_ACCELERATION_CAP = 'The YAM driver has no acceleration cap on a streamed step'
+CLIPPED_TARGET_STARTS_NO_RAMP = (
+    'The YAM stream clips a joint target past the joint range before the cut check, so the target starts no ramp. '
+    'The fix is the shared joint tracker of all arms'
+)
 LONG_TURN = 'The YAM IK turns the grip the long way round to reach a target'
 STALL_AT_A_SIDE = 'The guard does not let an arm that touches a box side return along a path that dips into that side'
 
@@ -296,7 +299,7 @@ def test_a_joint_target_return_moves_no_joint_past_the_speed_cap_in_a_tick(joint
     assert np.max(np.abs(joint_return.speeds())) <= JOINT_SPEED_CAP_RAD_S * (1 + reach_return.CAP_ROUNDING)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=NO_ACCELERATION_CAP)
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=CLIPPED_TARGET_STARTS_NO_RAMP)
 def test_a_joint_target_return_ramps_the_joint_speed(joint_return):
     accelerations = joint_return.accelerations()
     assert np.max(np.abs(accelerations)) <= JOINT_ACCEL_BOUND_RAD_S2 * (1 + reach_return.CAP_ROUNDING)
