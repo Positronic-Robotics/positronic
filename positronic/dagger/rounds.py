@@ -268,7 +268,7 @@ def _round(
     return data
 
 
-@cfn.config(trainer=cfn.Config(LocalTrainer))
+@cfn.config(round_0=cfn.Config(Idle), trainer=cfn.Config(LocalTrainer))
 def run(
     rig: Rig,
     tasks: Iterable[Task],
