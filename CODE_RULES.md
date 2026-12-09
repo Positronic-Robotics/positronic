@@ -512,36 +512,15 @@ AbsolutePositionAction(channel_suffix='left') & AbsolutePositionAction(channel_s
 
 ### embodiment-bound-logic
 
-Don't put a behaviour in the code for one embodiment — one arm, gripper, rig or simulator — when more
-than one embodiment needs it. Code for one embodiment holds only what truly differs between
-embodiments: the hardware interface, the kinematic tables, the real limits, and the constants that come
-from calibration on that hardware. Put the behaviour in shared code, and give it the part that differs
-as a small adapter or a parameter.
+Don't put a behaviour in the code of one embodiment — an arm, a gripper, a rig or a simulator — when more
+than one embodiment needs it. Put it in shared code, with the part that differs as a small adapter or a
+parameter. A jog that stops when the arm cannot follow its line goes in shared code: every arm whose IK
+returns the closest reachable pose needs it.
 
-A behaviour in the module of one embodiment is missing from each other embodiment that needs it. Each
-copy that is added later drifts from the first.
-
-The test: does the behaviour come from this hardware, or from a property that other embodiments share?
-A jog that stops when the arm cannot follow its line belongs to every arm whose IK returns the closest
-reachable pose, not to the calibration adapter of one arm. One tracker for an unreachable target
-serves all arms, where a stopgap in each driver adds one copy per driver.
-
-A threshold or a constant in an embodiment module says in one line why it is specific to that
-embodiment. If it cannot, it belongs in the shared code. `installation-constant` decides whether the
+The code of one embodiment holds only its hardware interface, kinematic tables, real limits and the
+constants calibrated on that hardware. A threshold or a constant in that code says why it is specific to
+that embodiment. If it cannot, it belongs in shared code. `installation-constant` decides whether the
 value is a constant at all.
 
 When a change or a review finds logic that two embodiments could share, propose to move it into shared
-code. Move it in the change when the move is small, else open a ticket for it. Keep the shared contract
-narrow when the logic moves into it (`widened-contract`).
-
-```python
-# Bad: the calibration adapter of one arm stops a jog that the arm cannot follow
-class ArmCalibration:
-    def jog_step(self, line):
-        q = self._ik(line.next_pose())
-        if pose_error(self._fk(q), line.next_pose()) > 0.002:
-            return self._stop()
-
-# Good: the shared jog stops, and each arm gives only its kinematics
-def jog_step(kinematics: Kinematics, line: Line, tolerance: PoseTolerance): ...
-```
+code. Move it in the change when the move is small, else open a ticket.
