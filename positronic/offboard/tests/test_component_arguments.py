@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from positronic.drivers.roboarm.models import GRIPPER_SITE
 from positronic.policy import spec
 from positronic.policy.codecs import ChangeEEFrame
 
@@ -127,3 +128,10 @@ def test_a_published_component_version_keeps_its_arguments(name, number):
     assert _spec_arguments(implementation) == FROZEN[name, number], (
         f'{name} v{number} changed the arguments it accepts. Keep them, and put the change in a new version.'
     )
+
+
+def test_change_ee_frame_takes_the_spec_forms_of_its_frame():
+    factory = spec.COMPONENTS[ChangeEEFrame.WIRE_NAME][ChangeEEFrame.WIRE_VERSION].implementation
+    assert factory is not None
+    identity = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    assert isinstance(factory(site=GRIPPER_SITE, transform=identity), ChangeEEFrame)
