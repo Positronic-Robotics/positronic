@@ -1213,7 +1213,7 @@ class Robot(pimm.ControlSystem):
         sides = [
             pf.Side(
                 plane.name,
-                pf.SideKind[plane.kind.name],
+                pf.SideKind.__members__[plane.kind.name],
                 plane.n,
                 plane.d,
                 pad_allowance=plane.pad_allowance,

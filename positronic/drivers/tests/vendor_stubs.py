@@ -64,9 +64,21 @@ def _franka() -> list[types.ModuleType]:
             self.max_tool_point_speed = max_tool_point_speed
             self.tool_point = list(tool_point)
 
-    class SideKind(Enum):
-        SURFACE = 0
-        VIRTUAL = 1
+    class SideKind:
+        """As the pybind11 enum of the binding: not an ``Enum``, and ``SideKind[name]`` raises TypeError."""
+
+        SURFACE: 'SideKind'
+        VIRTUAL: 'SideKind'
+        __members__: dict[str, 'SideKind']
+
+        def __init__(self, name: str, value: int):
+            self.name, self.value = name, value
+
+        def __repr__(self) -> str:
+            return f'<SideKind.{self.name}: {self.value}>'
+
+    SideKind.__members__ = {name: SideKind(name, value) for value, name in enumerate(('SURFACE', 'VIRTUAL'))}
+    SideKind.SURFACE, SideKind.VIRTUAL = SideKind.__members__.values()
 
     @dataclass(frozen=True)
     class Side:
