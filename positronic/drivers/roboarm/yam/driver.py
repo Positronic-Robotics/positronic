@@ -339,10 +339,16 @@ class _Arm(DriverRun[command.CommandType]):
 
     # A streamed target moves the joint that travels farthest no faster than this
     _MAX_STREAMED_JOINT_SPEED_RAD_S = np.pi
+    # A ramped stream changes the speed of the joint that changes most no faster than this
+    _MAX_STREAMED_JOINT_ACCEL_RAD_S2 = 12.0
     # i2rt halts the chain once a joint reads 0.1 rad past its limits (i2rt/robots/motor_chain_robot.py:254).
     _CHAIN_LIMIT_MARGIN_RAD = 0.15
     # The float error of a joint step that the guard passes whole
     _GUARD_ROUNDING_RAD = 1e-9
+    # A late tick of a ramped stream catches up this many ticks of travel at most; a later one counts as a hold
+    _RAMP_CATCH_UP_TICKS = 2
+    # The float error of a streamed step that lands on its target
+    _LANDING_ROUNDING_RAD = 1e-9
 
     def __init__(
         self,
@@ -386,6 +392,12 @@ class _Arm(DriverRun[command.CommandType]):
         self._publish_failure_logged = False
         self._setpoint: Setpoint | None = None  # None until the chain receives its first command
         self._sent_at = 0.0
+        # Whether the stream keeps the acceleration cap, from a refused or cut target or a held step until it settles
+        self._ramping = False
+        # Whether the last step sent was a ramped one
+        self._ramped = False
+        # The joint speeds of the last streamed step, which the next ramped one changes within the acceleration cap
+        self._stream_speeds = np.zeros(len(YAM_JOINT_NAMES))
         self.meta_out = meta_out
         self._ee_mass = ee_mass
         self._force_cap_n = gripper_force_cap_n  # the gripper force cap in force
@@ -512,6 +524,8 @@ class _Arm(DriverRun[command.CommandType]):
             self.vendor.command_joint_pos(np.append(joints, open_width))
         self._setpoint = Setpoint(np.array(joints, dtype=np.float64), aperture.flip_grip(open_width))
         self._sent_at = self.clock.now()
+        # A move, a hold and a park end at rest
+        self._ramping, self._ramped, self._stream_speeds = False, False, np.zeros(len(YAM_JOINT_NAMES))
 
     def command_target(
         self, joints: np.ndarray, grip: float, receipt: CommandReceipt | None = None, goal: np.ndarray | None = None
@@ -525,20 +539,72 @@ class _Arm(DriverRun[command.CommandType]):
         if receipt is not None:
             receipt.applied()
 
-    def command_step_toward(self, target: np.ndarray, grip: float, receipt: CommandReceipt | None = None) -> None:
-        """Command the grip, and the joints toward ``target`` as far as the speed cap allows since the last joints
-        sent, counting at most one tick: a late tick does not catch up. ``receipt`` is of the command that asked for
-        ``target``."""
-        if self._setpoint is None:
-            raise RuntimeError('the chain has received no joints to step from')
-        sent = self._setpoint.q
+    def _stop_speed(self, distance: np.ndarray | float, dt: float) -> np.ndarray:
+        """The highest speed of a step of ``dt`` s after which a joint can still stop within the rest of
+        ``distance`` at the acceleration cap. Zero for a distance that is not positive.
+
+        The speed ``v`` solves ``v**2 + 2 accel dt v = 2 accel distance``: the step leaves ``v**2 / (2 accel)`` to
+        stop in, and the speed of the next step is then ``accel * dt`` lower at most, for any ``dt``."""
+        accel = self._MAX_STREAMED_JOINT_ACCEL_RAD_S2
+        brake = accel * dt
+        return np.sqrt(brake**2 + 2.0 * accel * np.maximum(distance, 0.0)) - brake
+
+    def _capped_speeds(self, sent: np.ndarray, speeds: np.ndarray, target: np.ndarray, dt: float) -> np.ndarray:
+        """The joint speeds of a step of ``dt`` s from ``sent`` at ``speeds`` toward ``target``. The joints keep the
+        line to ``target`` from rest, and brake to stop on it and inside the joint range."""
+        accel = self._MAX_STREAMED_JOINT_ACCEL_RAD_S2
         step = target - sent
         farthest = float(np.max(np.abs(step)))
-        max_step = self._MAX_STREAMED_JOINT_SPEED_RAD_S * min(self.clock.now() - self._sent_at, 1 / _CONTROL_HZ)
-        if farthest <= max_step:
-            self.command_target(target, grip, receipt)
+        wanted = np.zeros_like(step)
+        if farthest > 0:
+            top = min(self._MAX_STREAMED_JOINT_SPEED_RAD_S, float(self._stop_speed(farthest, dt)))
+            wanted = step * (top / farthest)
+        # One scale for the change of every joint keeps the direction of the change
+        change = wanted - speeds
+        largest = float(np.max(np.abs(change)))
+        if largest > accel * dt:
+            change *= accel * dt / largest
+        lower, upper = self._joint_range
+        return np.clip(speeds + change, -self._stop_speed(sent - lower, dt), self._stop_speed(upper - sent, dt))
+
+    def command_step_toward(self, target: np.ndarray, grip: float, receipt: CommandReceipt | None = None) -> None:
+        """Command the grip, and the joints toward ``target`` as far as the speed cap allows since the last joints
+        sent, counting at most one tick: a late tick does not catch up. After a refused or cut target or a held step,
+        the acceleration cap holds as well until a step lands on its target at a speed that can stop in one control
+        tick, and a late tick catches up ``_RAMP_CATCH_UP_TICKS`` at most. A ramp starts at the speed of the last
+        step, as low as it must be to stop on ``target``. A tick later than the catch-up counts as a hold: the chain
+        kept the joints, so the ramp starts again from rest. ``receipt`` is of the command that asked for ``target``."""
+        if self._setpoint is None:
+            raise RuntimeError('the chain has received no joints to step from')
+        sent, ramping, speeds = self._setpoint.q, self._ramping, self._stream_speeds
+        elapsed = self.clock.now() - self._sent_at
+        # The time that the step counts, which a stall makes shorter than the time it took
+        dt = min(elapsed, self._RAMP_CATCH_UP_TICKS / _CONTROL_HZ)
+        if ramping:
+            if elapsed > dt:
+                speeds = np.zeros_like(speeds)
+            fastest = float(np.max(np.abs(speeds)))
+            if not self._ramped and dt > 0 and fastest > 0:
+                stop = float(self._stop_speed(np.max(np.abs(target - sent)), dt))
+                speeds = speeds * min(1.0, stop / fastest)
+            joints = sent if dt <= 0 else sent + self._capped_speeds(sent, speeds, target, dt) * dt
+            if np.allclose(joints, target, rtol=0.0, atol=self._LANDING_ROUNDING_RAD):
+                joints = target
         else:
-            self.command_target(sent + step * (max_step / farthest), grip, receipt, goal=target)
+            step = target - sent
+            farthest = float(np.max(np.abs(step)))
+            max_step = self._MAX_STREAMED_JOINT_SPEED_RAD_S * min(elapsed, 1 / _CONTROL_HZ)
+            joints = target if farthest <= max_step else sent + step * (max_step / farthest)
+        self.command_target(joints, grip, receipt, goal=target)
+        taken = cast(Setpoint, self._setpoint).q
+        self._stream_speeds = speeds if dt <= 0 else (taken - sent) / dt
+        settled = (
+            np.array_equal(taken, target)
+            and not np.array_equal(sent, target)
+            and np.max(np.abs(self._stream_speeds)) <= self._MAX_STREAMED_JOINT_ACCEL_RAD_S2 / _CONTROL_HZ
+        )
+        held = np.array_equal(taken, sent) and not np.array_equal(joints, sent)
+        self._ramping, self._ramped = held or (ramping and not settled), ramping
 
     def hold_where_it_stopped(self) -> tuple[np.ndarray, float]:
         """Hold the measured position, publish it, and return it as the target."""
@@ -590,8 +656,16 @@ class _Arm(DriverRun[command.CommandType]):
         return self._guard.commit(start, target, others, count=count)
 
     def streamed_target(self, cmd: command.CommandType, q: np.ndarray) -> np.ndarray:
-        """The joint target of a streamed command, guarded; reject one that is not a finite joint position."""
-        return self._guarded(q, self.finite_target(cmd, q))
+        """The joint target of a streamed command, guarded; reject one that is not a finite joint position. The stream
+        ramps after a target that it rejects or that the guard cuts, as the next target can lie far away."""
+        try:
+            asked = np.clip(self.finite_target(cmd, q), *self._joint_range)
+        except Exception:
+            self._ramping = True
+            raise
+        target = self._guarded(q, asked)
+        self._ramping |= not np.array_equal(target, asked)
+        return target
 
     def _arrived(self, obs: dict[str, np.ndarray], target: np.ndarray, grip: float, tuning: SettleTuning) -> bool:
         if not np.all(np.abs(obs[_JOINT_POS] - target) < tuning.tolerance_rad):
