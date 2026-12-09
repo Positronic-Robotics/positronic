@@ -2,6 +2,7 @@
 
 import bisect
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -152,8 +153,14 @@ def test_a_session_reaches_the_authors_server_in_its_fields_and_gets_the_whole_c
     assert not _alive(started[author_server_stand_in.PID]), 'the server left the backend running after it stopped'
 
 
-def test_a_task_other_than_the_bottles_is_refused():
-    codec = server.pipeline().codec
+def test_a_task_other_than_the_bottles_goes_as_its_own_prompt():
+    task = 'sweep away paper scraps from the table'
+    assert server.pipeline().codec.encode(_obs(task))[pi05_abc.PROMPT] == task
+
+
+def test_without_any_task_a_task_other_than_the_bottles_is_refused():
+    codec = server.pipeline(any_task=False).codec
+    assert codec.meta[codecs.ANY_TASK_META] is False
     with pytest.raises(ValueError, match='has no prompt for the task'):
         codec.encode(_obs('sweep away paper scraps from the table'))
 
@@ -223,13 +230,76 @@ def test_a_multi_task_command_sends_the_real_data_prompt_of_each_task(name, inst
     assert codec.encode(_obs(instruction))[pi05_abc.PROMPT] == prompt
 
 
+# The commands whose prompt table is the eleven-task table.
+ABC11_COMMANDS = ('abc11_30k', 'abc11_last_command', 'abc11_last_command_rtc')
+# rules-allow: hardcoded-keys — rig task texts as the console sends them, in no prompt table.
+UNTABLED_TASK = 'juggle three oranges'
+OTHER_UNTABLED_TASK = 'hang mug on mug rack'
+
+
+def _codec(name: str):
+    return server.COMMANDS[name].kwargs['pipeline']().codec
+
+
 @pytest.mark.parametrize('name', list(MULTI_TASK_COMMANDS))
-def test_a_multi_task_command_refuses_a_task_it_did_not_train_on(name):
+def test_without_any_task_a_multi_task_command_refuses_a_task_it_did_not_train_on(name):
     command = MULTI_TASK_COMMANDS[name]
-    codec = command.pipeline().codec
+    codec = command.pipeline(any_task=False).codec
     assert codec.meta[codecs.PROMPTS_META] == dict(command.prompts)
+    assert codec.meta[codecs.ANY_TASK_META] is False
     with pytest.raises(ValueError, match='has no prompt for the task'):
-        codec.encode(_obs('hang mug on mug rack'))
+        codec.encode(_obs(OTHER_UNTABLED_TASK))
+
+
+@pytest.mark.parametrize('name', list(server.COMMANDS))
+def test_each_command_sends_an_untabled_task_text_stripped_as_the_prompt(name):
+    codec = _codec(name)
+    assert codec.meta[codecs.ANY_TASK_META] is True
+    assert codec.encode(_obs(f'  {UNTABLED_TASK}\n'))[pi05_abc.PROMPT] == UNTABLED_TASK
+
+
+@pytest.mark.parametrize('name', ABC11_COMMANDS)
+def test_an_abc11_command_keeps_the_prompt_of_each_tabled_task(name):
+    codec = _codec(name)
+    prompts = [codec.encode(_obs(instruction))[pi05_abc.PROMPT] for instruction, _ in ABC11_INSTRUCTION_PROMPTS]
+    assert prompts == [prompt for _, prompt in ABC11_INSTRUCTION_PROMPTS]
+
+
+@pytest.mark.parametrize('name', list(server.COMMANDS))
+@pytest.mark.parametrize('task', ['', '  '])
+def test_each_command_refuses_an_empty_task(name, task):
+    with pytest.raises(ValueError, match='has no prompt for the task'):
+        _codec(name).encode(_obs(task))
+
+
+def test_an_explicit_any_task_flag_parses_as_the_default():
+    config = server.COMMANDS['abc4_30k'].override(**{'pipeline.any_task': True}).kwargs['pipeline']
+    assert config().codec.meta[codecs.ANY_TASK_META] is True
+
+
+def test_an_any_task_codec_logs_each_untabled_task_once(caplog):
+    codec = _codec('abc11_30k')
+    with caplog.at_level(logging.INFO, logger=codecs.__name__):
+        for task in (UNTABLED_TASK, f'{UNTABLED_TASK} ', OTHER_UNTABLED_TASK):
+            codec.encode(_obs(task))
+    logged = [record.getMessage() for record in caplog.records if record.name == codecs.__name__]
+    assert len(logged) == 2
+    assert repr(UNTABLED_TASK) in logged[0] and repr(OTHER_UNTABLED_TASK) in logged[1]
+
+
+def test_an_untabled_task_text_reaches_the_authors_server_as_the_prompt(tmp_path):
+    command = server.COMMANDS['abc11_30k'].kwargs
+    checkpoint, port = tmp_path / 'checkpoint', _free_port()
+    model = command['model'].override(checkpoint=str(checkpoint), fork=str(_fork(tmp_path)), port=port)
+
+    actions = _infer_in_a_session(
+        PolicyServer(model, command['pipeline'], auth_token=TOKEN), _obs(UNTABLED_TASK), 'crop=none'
+    )
+
+    assert len(actions) == len(author_server_stand_in.CHUNK)
+    _, _, request = _log(tmp_path)
+    # rules-allow: hardcoded-keys — the prompt field of the author's server as its code spells it.
+    assert request[author_server_stand_in.REQUEST]['prompt'] == UNTABLED_TASK
 
 
 @pytest.mark.parametrize('name', list(MULTI_TASK_COMMANDS))

@@ -240,14 +240,21 @@ def pi05_abc_model(
 
 
 @cfn.config(
-    crop=codecs.Crop.YAMBOX_WIDE_TOP.value, prompts=codecs.BOTTLES_PROMPTS, last_command=False, committed_prefix=False
+    crop=codecs.Crop.YAMBOX_WIDE_TOP.value,
+    prompts=codecs.BOTTLES_PROMPTS,
+    last_command=False,
+    committed_prefix=False,
+    any_task=True,
 )
-def pipeline(crop: str, prompts: dict[str, str], last_command: bool, committed_prefix: bool) -> PolicyDeployment:
+def pipeline(
+    crop: str, prompts: dict[str, str], last_command: bool, committed_prefix: bool, any_task: bool
+) -> PolicyDeployment:
     """The views cropped by the set `crop` of `codecs.CROPS`, which a session sets in its URL query, and the prompt of
-    each task instruction in `prompts`. The client shrinks each view to fit the view size, or twice that size for a
-    cropped view. With `last_command`, the client sends its plan in each observation, and each request holds the last
-    command that the arms got. With `committed_prefix`, each request also holds the plan after the held command and
-    the durations of the completed calls.
+    each task instruction in `prompts`. A task instruction with no prompt goes as its own prompt, or with `any_task`
+    off is refused. The client shrinks each view to fit the view size, or twice that size for a cropped view. With
+    `last_command`, the client sends its plan in each observation, and each request holds the last command that the
+    arms got. With `committed_prefix`, each request also holds the plan after the held command and the durations of
+    the completed calls.
 
     The client asks for a chunk once per `ACTIONS_PER_REQUEST` actions. The README tells how a new chunk joins the old
     one."""
@@ -265,7 +272,11 @@ def pipeline(crop: str, prompts: dict[str, str], last_command: bool, committed_p
     return PolicyDeployment(
         Sequential(schedule, TransformImages(*upload_size, mode=ResizeMode.BOUND)),
         codecs.abc.override(
-            prompts=prompts, crops=crops, last_command=last_command, committed_prefix=committed_prefix
+            prompts=prompts,
+            crops=crops,
+            last_command=last_command,
+            committed_prefix=committed_prefix,
+            any_task=any_task,
         ).instantiate(),
     )
 
