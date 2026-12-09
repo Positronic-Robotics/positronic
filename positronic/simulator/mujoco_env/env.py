@@ -21,14 +21,13 @@ import mujoco
 import numpy as np
 
 if __package__:
-    from positronic.simulator.env_server import arm_action, dls_ik, mujoco_ik, mujoco_state, protocol, wire_values
+    from positronic.simulator.env_server import arm_action, mujoco_ik, mujoco_state, protocol, wire_values
     from positronic.simulator.env_server.server import EnvProtocol, EnvServer
     from positronic.simulator.mujoco_env import build, mujoco_spec, scene
     from positronic.simulator.robot_spec import spec as robot_spec
 else:
     import arm_action
     import build
-    import dls_ik
     import mujoco_ik
     import mujoco_spec
     import mujoco_state
@@ -77,19 +76,13 @@ class _Arm:
     def __init__(self, model: mujoco.MjModel, arm: robot_spec.ArmChannels, binding: build.Binding, grip: _Grip | None):
         self.channels = arm
         self.kind = binding.kind
-        joints = []
+        joint_ids = []
         for actuator, joint in zip(binding.actuators, binding.joints, strict=True):
             if joint is None:
                 raise ValueError(f'the actuator {actuator!r} of {arm.command} moves no joint')
-            joints.append(model.joint(joint))
-        self.qpos_ids = np.array([joint.qposadr[0] for joint in joints])
-        self.dof_ids = np.array([joint.dofadr[0] for joint in joints])
-        limited = np.array([bool(model.jnt_limited[joint.id]) for joint in joints])
-        ranges = np.array([joint.range for joint in joints])
-        self.lower = np.where(limited, ranges[:, 0], -np.inf)
-        self.upper = np.where(limited, ranges[:, 1], np.inf)
+            joint_ids.append(model.joint(joint).id)
+        self.chain = mujoco_ik.SiteChain(model, joint_ids, model.site(binding.site).id)
         self.actuators = np.array([model.actuator(actuator).id for actuator in binding.actuators])
-        self.site_id = model.site(binding.site).id
         self.grip = grip
         self.refusal: str | None = None  # why the env refused the last command; the server warns when it changes
 
@@ -152,7 +145,7 @@ class _Scene:
             if arm.channel_arm in grips:
                 grip = self._grip(self.model, robot.bindings[arm.grip], robot.entry.commands[arm.grip])
             self.arms.append(_Arm(self.model, arm, robot.bindings[arm.command], grip))
-        site_bodies = [self.model.site_bodyid[arm.site_id] for arm in self.arms]
+        site_bodies = [self.model.site_bodyid[arm.chain.site_id] for arm in self.arms]
         self.moving_gripper_bodies = frozenset(
             body for site_body in site_bodies for body in self._moving_gripper_bodies(self.model, site_body)
         )
@@ -282,9 +275,9 @@ class MujocoSpecEnv(EnvProtocol):
                 continue  # the actuators keep their targets; targets at the measured joints let the arm sag
             targets = arm_action.arm_targets(
                 command,
-                data.qpos[arm.qpos_ids],
-                ik=functools.partial(self._ik, arm),
-                read_eef=functools.partial(self._eef, arm),
+                data.qpos[arm.chain.qpos_ids],
+                ik=functools.partial(arm.chain.solve, model, data),
+                read_eef=functools.partial(arm.chain.site_pose, data),
             )
             if targets.refusal is not None and targets.refusal != arm.refusal:
                 logger.warning(
@@ -296,34 +289,6 @@ class MujocoSpecEnv(EnvProtocol):
             if targets.refusal is None:
                 data.ctrl[arm.actuators] = self._joint_ctrl(model, arm.actuators, targets.q.astype(np.float64))
 
-    def _eef(self, arm: _Arm) -> tuple[np.ndarray, np.ndarray]:
-        data = self._scene.data
-        return data.site_xpos[arm.site_id].copy(), data.site_xmat[arm.site_id].reshape(3, 3).copy()
-
-    def _ik(self, arm: _Arm, target_pos: np.ndarray, target_rot: np.ndarray) -> np.ndarray | None:
-        """The arm's joints at the target, or a near solution (``dls_ik.solve``), solved without moving the live scene;
-        None where the solve misses."""
-        live_qpos = self._scene.data.qpos
-        kinematics = mujoco_ik.kinematics(
-            self._scene.model, live_qpos=live_qpos, site_id=arm.site_id, qpos_ids=arm.qpos_ids, dof_ids=arm.dof_ids
-        )
-        solution = dls_ik.solve(
-            kinematics,
-            measured_q=live_qpos[arm.qpos_ids],
-            lower=arm.lower,
-            upper=arm.upper,
-            target_pos=target_pos,
-            target_rot=target_rot,
-        )
-        if solution.fit is not dls_ik.Fit.MISS:
-            return solution.q
-        logger.debug(
-            f'IK for the {arm.channels.channel_arm or "one"} arm missed from either start: '
-            f'{np.linalg.norm(solution.residual[:3]):.2e} m and {np.linalg.norm(solution.residual[3:]):.2e} rad '
-            f'short of {target_pos.tolist()} from the measured joints'
-        )
-        return None
-
     def _observe(self) -> dict[str, Any]:
         model, data = self._scene.model, self._scene.data
         obs: dict[str, Any] = {
@@ -332,12 +297,12 @@ class MujocoSpecEnv(EnvProtocol):
         }
         readings = {}
         for arm in self._scene.arms:
-            pos, rot = self._eef(arm)
+            pos, rot = arm.chain.site_pose(data)
             quat = np.empty(4)
             mujoco.mju_mat2Quat(quat, np.ascontiguousarray(rot).reshape(9))
             grip = None if arm.grip is None else arm.grip.observed(model, data)
             readings[arm.channels.name] = wire_values.ArmReading(
-                data.qpos[arm.qpos_ids], data.qvel[arm.dof_ids], pos, quat, grip
+                data.qpos[arm.chain.qpos_ids], data.qvel[arm.chain.dof_ids], pos, quat, grip
             )
         obs.update(wire_values.arm_fields(self._spec, readings))
         for wire, camera in self._scene.cameras.items():
