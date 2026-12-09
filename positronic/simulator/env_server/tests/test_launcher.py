@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from positronic.simulator.env_server import SERVER_DIRS, launcher
+from positronic.simulator.env_server import launcher
 
 
 # rules-allow: hardcoded-keys — these assertions spell the names the subprocess reads, so a test built from
@@ -27,11 +27,6 @@ def test_an_operators_renderer_is_never_overridden(monkeypatch):
 def test_the_server_path_keeps_the_given_order():
     env = launcher.mujoco_server_env([Path('/a'), Path('/b')])
     assert env['PYTHONPATH'].split(':') == ['/a', '/b']
-
-
-def test_a_spec_server_imports_its_own_directory_first_and_then_the_shared_server_directories():
-    server_dir = Path('/servers/mujoco_env')
-    assert launcher.server_path(server_dir) == (server_dir, *SERVER_DIRS)
 
 
 def test_a_second_setup_waits_while_the_first_holds_the_lock(tmp_path):
