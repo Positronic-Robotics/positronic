@@ -73,7 +73,8 @@ leaves out on the members that carry one.
   (nothing answered) retry, `UNRESOLVED` (no answer yet for the host name) retries for a limited time,
   `FORBIDDEN` retries a few times, `FINAL` surfaces at once.
   A websocket member pings its session every 20 s, so a proxy keeps a quiet connection open. A pong
-  that does not come does not close the session: the timeout of each call bounds the wait for an answer.
+  that does not come does not close the session. So a server that goes silent while no call waits is
+  found only by the next call, and only a `recv` given a `timeout` ends that wait.
 - `probe(address, headers, open_timeout)` — whether a server answers at the address, without opening
   a session. It carries the same `headers` as `dial`, so an edge that authenticates on them lets the
   probe through to the server behind it: the probe wakes what a session would reach. `None` when a

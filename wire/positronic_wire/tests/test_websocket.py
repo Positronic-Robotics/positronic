@@ -127,6 +127,9 @@ _LIBRARY_PONG_TIMEOUT_S = 0.05
 _UNANSWERED_PINGS = 6
 _PING_OPCODE = 0x9
 _CLOSE_OPCODE = 0x8
+_BINARY_OPCODE = 0x2
+_FINAL_FRAME = 0x80
+_ANSWER = b'answer'
 
 
 def _read_frame(conn: socket.socket) -> int | None:
@@ -151,12 +154,10 @@ def _answer_after_unanswered_pings(conn: socket.socket) -> None:
         if opcode is None or opcode == _CLOSE_OPCODE:
             return
         pings += opcode == _PING_OPCODE
-    conn.sendall(bytes([0x82, 6]) + b'answer')
+    conn.sendall(bytes([_FINAL_FRAME | _BINARY_OPCODE, len(_ANSWER)]) + _ANSWER)
 
 
 def test_a_session_whose_server_answers_no_ping_stays_open(monkeypatch):
-    """The pings keep a proxy from closing a quiet session, and a missed pong does not close it."""
-
     def connect_pinging_fast(url: str, **settings: Any) -> Connection:
         settings.setdefault('ping_timeout', _LIBRARY_PONG_TIMEOUT_S)
         settings['ping_interval'] = _FAST_PING_S
@@ -166,7 +167,7 @@ def test_a_session_whose_server_answers_no_ping_stays_open(monkeypatch):
     host, port = _served(_answer_after_unanswered_pings)
     connection = _WEBSOCKET.dial(_at(host, port), None, 5.0)
     try:
-        assert connection.recv(timeout=5.0) == b'answer'
+        assert connection.recv(timeout=5.0) == _ANSWER
     finally:
         connection.close(timeout=0.1)
 
