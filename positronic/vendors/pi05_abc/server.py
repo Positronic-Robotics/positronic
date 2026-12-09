@@ -244,17 +244,17 @@ def pi05_abc_model(
     prompts=codecs.BOTTLES_PROMPTS,
     last_command=False,
     committed_prefix=False,
-    any_task=False,
+    any_task=True,
 )
 def pipeline(
     crop: str, prompts: dict[str, str], last_command: bool, committed_prefix: bool, any_task: bool
 ) -> PolicyDeployment:
     """The views cropped by the set `crop` of `codecs.CROPS`, which a session sets in its URL query, and the prompt of
-    each task instruction in `prompts`. With `any_task`, a task instruction with no prompt goes as its own prompt. The
-    client shrinks each view to fit the view size, or twice that size for a
-    cropped view. With `last_command`, the client sends its plan in each observation, and each request holds the last
-    command that the arms got. With `committed_prefix`, each request also holds the plan after the held command and
-    the durations of the completed calls.
+    each task instruction in `prompts`. A task instruction with no prompt goes as its own prompt, or with `any_task`
+    off is refused. The client shrinks each view to fit the view size, or twice that size for a cropped view. With
+    `last_command`, the client sends its plan in each observation, and each request holds the last command that the
+    arms got. With `committed_prefix`, each request also holds the plan after the held command and the durations of
+    the completed calls.
 
     The client asks for a chunk once per `ACTIONS_PER_REQUEST` actions. The README tells how a new chunk joins the old
     one."""
@@ -289,7 +289,7 @@ COMMANDS = {
     ),
     'abc11_30k': serve.override(
         model=pi05_abc_model.override(norm_stats=ABC11_NORM_STATS),
-        pipeline=pipeline.override(prompts=codecs.ABC11_PROMPTS, any_task=True),
+        pipeline=pipeline.override(prompts=codecs.ABC11_PROMPTS),
     ),
     'abc15_30k': serve.override(
         model=pi05_abc_model.override(norm_stats=ABC15_NORM_STATS),
@@ -299,7 +299,7 @@ COMMANDS = {
         model=pi05_abc_model.override(
             config_name=LAST_COMMAND_CONFIG, norm_stats=ABC11_LAST_COMMAND_NORM_STATS, last_command=True
         ),
-        pipeline=pipeline.override(prompts=codecs.ABC11_PROMPTS, last_command=True, any_task=True),
+        pipeline=pipeline.override(prompts=codecs.ABC11_PROMPTS, last_command=True),
     ),
     'abc11_last_command_rtc': serve.override(
         model=pi05_abc_model.override(
@@ -308,9 +308,7 @@ COMMANDS = {
             last_command=True,
             rtc_max_delay=RTC_MAX_DELAY,
         ),
-        pipeline=pipeline.override(
-            prompts=codecs.ABC11_PROMPTS, last_command=True, committed_prefix=True, any_task=True
-        ),
+        pipeline=pipeline.override(prompts=codecs.ABC11_PROMPTS, last_command=True, committed_prefix=True),
     ),
 }
 

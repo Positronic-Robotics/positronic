@@ -101,8 +101,8 @@ class AbcObservationCodec(Codec):
     Each view is cropped to its box in ``crops``, keyed by the observation's image key, and then goes as a
     channels-first ``uint8`` RGB image under its camera role. A view with no box goes whole. The state is 14-D: per
     arm, 6 joints then the grip, left arm first. ``prompts`` maps a task instruction to the prompt that the
-    checkpoint trained under. An instruction it does not hold is refused, or with ``any_task`` goes as its own prompt
-    with the outer whitespace removed, and the codec logs it once. An empty instruction is refused in both modes. With
+    checkpoint trained under. An instruction it does not hold goes as its own prompt with the outer whitespace
+    removed, and the codec logs it once; with ``any_task`` off, it is refused. An empty instruction is refused. With
     ``call_timings``, each request also holds the durations of the client's completed calls that the observation
     reports.
     """
@@ -118,7 +118,7 @@ class AbcObservationCodec(Codec):
         prompts: dict[str, str],
         crops: dict[str, CropBox] | None = None,
         call_timings: bool = False,
-        any_task: bool = False,
+        any_task: bool = True,
     ):
         self._prompts = dict(prompts)
         self._any_task = any_task
@@ -237,7 +237,7 @@ class LastCommandState(Codec):
         return Identity()
 
 
-@cfn.config(prompts=BOTTLES_PROMPTS, crops=None, last_command=False, committed_prefix=False, any_task=False)
+@cfn.config(prompts=BOTTLES_PROMPTS, crops=None, last_command=False, committed_prefix=False, any_task=True)
 def abc(
     prompts: dict[str, str],
     crops: dict[str, CropBox] | None,
@@ -245,8 +245,8 @@ def abc(
     committed_prefix: bool,
     any_task: bool,
 ):
-    """The codec of a checkpoint, with each arm's grip in the gripper width (1 = open) that it speaks. With `any_task`,
-    a task instruction with no prompt goes as its own prompt.
+    """The codec of a checkpoint, with each arm's grip in the gripper width (1 = open) that it speaks. A task
+    instruction with no prompt goes as its own prompt, or with `any_task` off is refused.
 
     With `last_command`, each request also holds the last command that the arms got, for a checkpoint with the last
     command as its state input. The client must then send its plan in the observation. With `committed_prefix`, which
