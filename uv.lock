@@ -5971,7 +5971,7 @@ requires-dist = [
 
 [[package]]
 name = "positronic-wire"
-version = "0.12.11"
+version = "0.12.12"
 source = { editable = "wire" }
 
 [package.optional-dependencies]

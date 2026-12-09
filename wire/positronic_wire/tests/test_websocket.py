@@ -16,6 +16,7 @@ from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -117,6 +118,58 @@ def test_a_dial_negotiates_no_deflate_with_a_server_that_offers_it():
             connection.close()
         server.shutdown()
     assert negotiated == [[]]
+
+
+# The ping interval of a session in the test below, and the pong timeout that the websockets library applies where a
+# dial gives none, both made short so that the test runs in a fraction of a second.
+_FAST_PING_S = 0.02
+_LIBRARY_PONG_TIMEOUT_S = 0.05
+# How many pings the server reads, and answers none of, before it answers the call: more than the library's timeout.
+_UNANSWERED_PINGS = 6
+_PING_OPCODE = 0x9
+_CLOSE_OPCODE = 0x8
+
+
+def _read_frame(conn: socket.socket) -> int | None:
+    """Read one masked client frame and return its opcode, or None when the client closed the connection."""
+    head = conn.recv(2, socket.MSG_WAITALL)
+    if len(head) < 2:
+        return None
+    length = head[1] & 0x7F
+    if length >= 126:
+        length = int.from_bytes(conn.recv(2 if length == 126 else 8, socket.MSG_WAITALL), 'big')
+    conn.recv(4 + length, socket.MSG_WAITALL)  # the mask and the payload
+    return head[0] & 0x0F
+
+
+def _answer_after_unanswered_pings(conn: socket.socket) -> None:
+    """Open the session, read pings and answer none of them, then send one message: a server that answers a ping
+    only when it reads its next message."""
+    _answer_the_upgrade(conn)
+    pings = 0
+    while pings < _UNANSWERED_PINGS:
+        opcode = _read_frame(conn)
+        if opcode is None or opcode == _CLOSE_OPCODE:
+            return
+        pings += opcode == _PING_OPCODE
+    conn.sendall(bytes([0x82, 6]) + b'answer')
+
+
+def test_a_session_whose_server_answers_no_ping_stays_open(monkeypatch):
+    """The pings keep a proxy from closing a quiet session, and a missed pong does not close it."""
+
+    def connect_pinging_fast(url: str, **settings: Any) -> Connection:
+        settings.setdefault('ping_timeout', _LIBRARY_PONG_TIMEOUT_S)
+        settings['ping_interval'] = _FAST_PING_S
+        return connect(url, **settings)
+
+    monkeypatch.setattr(websocket, 'connect', connect_pinging_fast)
+    host, port = _served(_answer_after_unanswered_pings)
+    connection = _WEBSOCKET.dial(_at(host, port), None, 5.0)
+    try:
+        assert connection.recv(timeout=5.0) == b'answer'
+    finally:
+        connection.close(timeout=0.1)
 
 
 @pytest.fixture

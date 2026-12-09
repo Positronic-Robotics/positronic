@@ -72,6 +72,8 @@ leaves out on the members that carry one.
   exception says what the caller does next: `COLD` (a backend still starting) and `SILENT`
   (nothing answered) retry, `UNRESOLVED` (no answer yet for the host name) retries for a limited time,
   `FORBIDDEN` retries a few times, `FINAL` surfaces at once.
+  A websocket member pings its session every 20 s, so a proxy keeps a quiet connection open. A pong
+  that does not come does not close the session: the timeout of each call bounds the wait for an answer.
 - `probe(address, headers, open_timeout)` — whether a server answers at the address, without opening
   a session. It carries the same `headers` as `dial`, so an edge that authenticates on them lets the
   probe through to the server behind it: the probe wakes what a session would reach. `None` when a

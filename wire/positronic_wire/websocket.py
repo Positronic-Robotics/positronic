@@ -184,12 +184,15 @@ class _WebsocketWire(wire.ClientWire[wire.AddressT], Generic[wire.AddressT]):
         url = self.session_url(address)
         try:
             # A proxy closes a connection it has read nothing from, often after 60 s, and one inference sends
-            # nothing until it answers. The pings keep it open.
+            # nothing until it answers. The pings keep it open. A server can answer a ping only when it reads its
+            # next message, and a client can send no call for longer than a ping interval, so a missed pong does
+            # not close the session. The timeout of each call bounds the wait for an answer.
             websocket = self._connect(
                 address,
                 open_timeout=open_timeout,
                 additional_headers=headers,
                 ping_interval=20.0,
+                ping_timeout=None,
                 max_size=wire.MAX_MESSAGE_BYTES,
                 # Deflate costs ~100 ms of sender CPU on three raw 640x400 frames; compress_images makes them small.
                 compression=None,
