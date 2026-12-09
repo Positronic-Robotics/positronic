@@ -7,12 +7,13 @@ from functools import partial
 from importlib import metadata
 from pathlib import Path
 
-from positronic.simulator.env_server.launcher import SERVER_DEPS, mujoco_server_env, serve_subprocess, server_path
+from positronic.simulator.env_server import SERVER_DIRS
+from positronic.simulator.env_server.launcher import SERVER_DEPS, mujoco_server_env, serve_subprocess
 from positronic.simulator.mujoco_env import mujoco_spec
 from positronic.simulator.robot_spec import load
 
 _ENV_SCRIPT = Path(__file__).with_name('env.py')
-SERVER_PATH = server_path(Path(__file__).parent)
+SERVER_PATH = (Path(__file__).parent, *SERVER_DIRS)
 # The server runs these packages at the versions of positronic's lock.
 _LOCKED = ('mujoco', 'mujoco-menagerie', 'numpy', 'pydantic', 'PyYAML')
 

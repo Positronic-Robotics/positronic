@@ -15,8 +15,6 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
-from positronic.simulator.env_server import SERVER_DIRS
-
 # What ``server`` and ``protocol`` import beyond the benchmark's own dependencies.
 SERVER_DEPS = ('websockets>=15.0.1', 'msgpack')
 
@@ -95,11 +93,6 @@ def mujoco_server_env(pythonpath: Sequence[Path]) -> dict[str, str]:
         PYTHONPATH_ENV: os.pathsep.join(str(path) for path in pythonpath),
         GL_BACKEND_ENV: os.environ.get(GL_BACKEND_ENV, 'cgl' if sys.platform == 'darwin' else 'egl'),
     }
-
-
-def server_path(server_dir: Path) -> tuple[Path, ...]:
-    """The directories of the modules that the env server in ``server_dir`` imports as flat files."""
-    return server_dir, *SERVER_DIRS
 
 
 def terminate(proc: subprocess.Popen) -> None:
