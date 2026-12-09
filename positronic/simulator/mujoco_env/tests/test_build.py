@@ -184,7 +184,7 @@ def test_each_camera_has_the_size_and_the_intrinsics_of_its_spec_with_a_sensor_i
         'pos': [1.0, 0.0, 0.5],
         'rot_wxyz': [1.0, 0.0, 0.0, 0.0],
         'size': [80, 60],
-        'intrinsics': {'fx': 70.0, 'fy': 65.0, 'cx': 30.0, 'cy': 35.0},
+        'intrinsics': robot_spec.Intrinsics(fx=70.0, fy=65.0, cx=30.0, cy=35.0).model_dump(),
     }
     model, _ = _compiled(_build(_write_spec(tmp_path, _set(side_cam, 'cameras', 'side_cam'))))
 
