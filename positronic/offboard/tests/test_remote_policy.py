@@ -611,6 +611,45 @@ def test_session_reads_capacity_separately_from_metadata(version, limit):
     assert protocol.MAX_IN_FLIGHT not in session.metadata
 
 
+def test_oversized_arguments_fail_before_dial(monkeypatch):
+    monkeypatch.setattr(wire, 'MAX_MESSAGE_BYTES', 32)
+    transport = _FakeWire()
+    with pytest.raises(ValueError, match='32-byte message limit'):
+        InferenceClient(transport, _ADDRESS).new_session(args=(bytes(32),))
+    assert not transport.dials
+
+
+def test_custom_headers_cannot_request_an_argument_frame():
+    client = InferenceClient(_FakeWire(), _ADDRESS, headers={wire.SESSION_ARGUMENTS_HEADER.title(): '1'})
+    with pytest.raises(ValueError, match='reserved for session arguments'):
+        client.new_session()
+
+
+def test_an_older_server_receives_no_arguments_as_an_observation():
+    conn = _connection(_ready('older'))
+    conn.response_headers.return_value = {}
+    with pytest.raises(RuntimeError, match='does not support session arguments'):
+        InferenceClient(_FakeWire(conn), _ADDRESS).new_session(args=('pick',))
+    conn.send.assert_not_called()
+    conn.close.assert_called_once()
+
+
+def test_replacement_session_receives_the_original_arguments():
+    dropped = _connection(_ready('first', version=protocol.ProtocolVersion.V3), wire.PeerDisconnected('gone'))
+    reopened = _connection(_ready('second', version=protocol.ProtocolVersion.V3), _answer('ok'))
+    for conn in (dropped, reopened):
+        conn.response_headers.return_value = {wire.SESSION_ARGUMENTS_HEADER: '1'}
+    target = [1]
+    session = InferenceClient(_FakeWire(dropped, reopened), _ADDRESS).new_session(args=(target,))
+    target.append(2)
+    assert session.infer({}) == 'ok'
+    for conn in (dropped, reopened):
+        assert legacy_protocol.deserialise(conn.send.call_args_list[0].args[0]) == {
+            protocol.ARGS: [[1]],
+            protocol.KWARGS: {},
+        }
+
+
 class TestTheInferTimeoutCoversTheSend:
     """A peer that stops reading stalls a write. The infer timeout counts from before the write."""
 
