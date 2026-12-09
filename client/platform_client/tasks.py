@@ -1,9 +1,7 @@
-"""The catalogue task a rollout request names: `TaskRef('eight-spoons-into-grey-tote')`.
+"""The catalogue task a rollout request names: `TaskRef('eight-spoons-into-grey-tote')`, `TaskRef('ToyInBinTask')`.
 
-A rig task id is lowercase words joined by hyphens. A sim task id is the name the simulator gives the
-task, such as `ToyInBinTask` or a MolmoSpaces episode path. The platform owns the catalogue, so an id
-unknown to this client still reaches the server. This module refuses only a value that cannot be a
-catalogue key.
+The platform owns the catalogue, so an id unknown to this client still reaches the server. This
+module refuses only a value that cannot be a catalogue key.
 """
 
 from __future__ import annotations
