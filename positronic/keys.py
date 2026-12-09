@@ -143,21 +143,21 @@ WRIST_UPRIGHT_IMAGE = f'{IMAGE_PREFIX}wrist_upright'
 HANDCAM_RIGHT_IMAGE = f'{IMAGE_PREFIX}handcam_right'
 
 
-def camera_extra(key: str) -> tuple[str, str] | None:
-    """The camera key and the suffix of ``key`` when a camera sends ``key`` beside its image, else None."""
+def camera_extra_suffix(key: str) -> str | None:
+    """The suffix of ``key`` when a camera sends ``key`` beside its image, else None."""
     if key.startswith(IMAGE_PREFIX):
         for suffix in CAMERA_EXTRA_SUFFIXES:
             camera = key.removesuffix(suffix)
             if camera != key and camera != IMAGE_PREFIX.removesuffix('.'):
-                return camera, suffix
+                return suffix
     return None
 
 
 def is_camera(key: str) -> bool:
     """Whether ``key`` is the image key ``image.<name>`` of a camera, not a key that a camera sends beside its image."""
-    return key.startswith(IMAGE_PREFIX) and camera_extra(key) is None
+    return key.startswith(IMAGE_PREFIX) and camera_extra_suffix(key) is None
 
 
 def is_camera_frame(key: str) -> bool:
     """Whether ``key`` is what a camera takes at one time: its image or its depth, not its intrinsics or its pose."""
-    return is_camera(key) or (extra := camera_extra(key)) is not None and extra[1] == DEPTH_SUFFIX
+    return is_camera(key) or camera_extra_suffix(key) == DEPTH_SUFFIX

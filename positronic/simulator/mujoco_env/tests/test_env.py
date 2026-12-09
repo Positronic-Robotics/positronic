@@ -28,7 +28,7 @@ from positronic.simulator.mujoco_env.tests.fakes import (
     reset,
     token,
 )
-from positronic.simulator.robot_spec import SpecError, load
+from positronic.simulator.robot_spec import Intrinsics, SpecError, load
 
 pytestmark = pytest.mark.usefixtures('fake_renderer')
 
@@ -665,7 +665,7 @@ def test_the_adapter_gives_the_image_of_each_camera_of_its_spec():
     for camera in spec.cameras.values():
         np.testing.assert_array_equal(obs[camera.wire].array, raw[camera.wire])
         assert obs[camera.wire].array.shape == (camera.size[1], camera.size[0], 3)
-    assert [key for key in obs if keys.camera_extra(key) is not None] == []
+    assert [key for key in obs if keys.camera_extra_suffix(key) is not None] == []
 
 
 def test_the_adapter_names_the_extras_of_the_run_in_each_reset_token():
@@ -846,7 +846,7 @@ def test_a_pixel_back_projected_with_the_intrinsics_and_the_depth_is_on_the_surf
         raw['cameras']['top_cam'].update(
             pos=[-0.3, 0.2, 0.6],
             rot_wxyz=[0.742404, 0.242404, -0.346189, -0.519837],
-            intrinsics={'fx': 55.0, 'fy': 52.0, 'cx': 29.0, 'cy': 25.5},
+            intrinsics=Intrinsics(fx=55.0, fy=52.0, cx=29.0, cy=25.5).model_dump(),
         )
 
     assert max(_run_with_egl(_BACK_PROJECT, str(_edited_spec(tmp_path, tilted_camera)))) <= 0.002  # m

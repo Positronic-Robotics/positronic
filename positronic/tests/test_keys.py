@@ -143,15 +143,15 @@ def test_an_observation_is_an_arm_state_an_arm_setpoint_a_grip_or_a_camera():
     assert not keys.is_observation(keys.TASK)
 
 
-def test_a_camera_extra_names_its_camera_and_its_suffix():
+def test_a_camera_extra_gives_its_suffix():
     depth, pose = keys.EXTERIOR_IMAGE + keys.DEPTH_SUFFIX, keys.WRIST_LEFT_IMAGE + keys.POSE_SUFFIX
 
-    assert keys.camera_extra(depth) == (keys.EXTERIOR_IMAGE, keys.DEPTH_SUFFIX)
-    assert keys.camera_extra(pose) == (keys.WRIST_LEFT_IMAGE, keys.POSE_SUFFIX)
-    assert keys.camera_extra(keys.EXTERIOR_IMAGE) is None
+    assert keys.camera_extra_suffix(depth) == keys.DEPTH_SUFFIX
+    assert keys.camera_extra_suffix(pose) == keys.POSE_SUFFIX
+    assert keys.camera_extra_suffix(keys.EXTERIOR_IMAGE) is None
     # A camera named for a suffix is a camera, and a pose outside the cameras is no extra.
-    assert keys.camera_extra(keys.IMAGE_PREFIX + keys.DEPTH_SUFFIX.removeprefix('.')) is None
-    assert keys.camera_extra(keys.TARGET_EE_POSE) is None
+    assert keys.camera_extra_suffix(keys.IMAGE_PREFIX + keys.DEPTH_SUFFIX.removeprefix('.')) is None
+    assert keys.camera_extra_suffix(keys.TARGET_EE_POSE) is None
 
 
 def test_the_depth_of_a_camera_is_a_frame_and_its_intrinsics_and_its_pose_are_not():

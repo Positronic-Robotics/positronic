@@ -192,9 +192,9 @@ def remote_embodiment(
         **{logical: Observation(proxy.observations[logical], Serializers.camera_images) for logical in camera_dict},
     }
     for name in proxy.adapter.camera_extras:
-        if (extra := keys.camera_extra(name)) is None or extra[1] not in _CAMERA_EXTRAS:
+        if (suffix := keys.camera_extra_suffix(name)) is None or suffix not in _CAMERA_EXTRAS:
             raise ValueError(f'{name!r} is not a key that a camera sends beside its image each step')
-        observations[name] = Observation(proxy.observations[name], _CAMERA_EXTRAS[extra[1]])
+        observations[name] = Observation(proxy.observations[name], _CAMERA_EXTRAS[suffix])
     commands = {
         **{name: Command(proxy.commands[name], Serializers.robot_command) for name in commanded},
         **{name: Command(proxy.commands[name], None) for name in target_grips},

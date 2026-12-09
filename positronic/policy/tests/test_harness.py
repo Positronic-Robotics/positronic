@@ -3243,7 +3243,7 @@ def test_the_box_of_the_arm_meta_is_in_the_static_meta_of_the_recorded_episode_u
 
 def test_the_camera_intrinsics_and_the_fixed_camera_pose_in_the_robot_meta_are_static_items_of_the_episode(tmp_path):
     policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
-    intrinsics = {'fx': 50.0, 'fy': 50.0, 'cx': 31.5, 'cy': 23.5}
+    intrinsics = dict(zip(keys.INTRINSICS_FIELDS, (50.0, 50.0, 31.5, 23.5), strict=True))
     pose = [0.3, 0.0, 1.2, 0.0, 1.0, 0.0, 0.0]
     camera_meta = {
         keys.EXTERIOR_IMAGE + keys.INTRINSICS_SUFFIX: intrinsics,
