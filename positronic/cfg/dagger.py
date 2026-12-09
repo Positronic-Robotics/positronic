@@ -39,6 +39,8 @@ def lift_cube_loaders():
 @cfn.config(
     rise_margin=0.03,
     lift_margin=0.06,
+    # The Franka hand of ``MujocoSim`` stops on the 4 cm cube at an observed grip of about 0.3. Under 0.15 the hand is
+    # near open, so a touch is not a hold. Over 0.9 the fingers closed past the cube, as an empty hand does.
     held_grip=(0.15, 0.9),
     command=cfn.Config(CommandTuning),
     path=cfn.Config(PathTuning),
