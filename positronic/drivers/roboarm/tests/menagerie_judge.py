@@ -203,6 +203,10 @@ def _nearest_on_triangle(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> tuple[n
     return a + ab * (vb / total) + ac * (vc / total), [a, b, c]
 
 
+# A 4-point simplex whose fourth corner is this close to the plane of a face is flat
+_FLAT_SIMPLEX_M = 1e-9
+
+
 def _nearest_on_simplex(points: list[np.ndarray]) -> tuple[np.ndarray, list[np.ndarray]]:
     """The point of the convex hull of ``points`` (1 to 4) nearest to the origin, and the fewest of ``points`` whose
     hull holds it. Inside a tetrahedron the point is the origin."""
@@ -219,8 +223,9 @@ def _nearest_on_simplex(points: list[np.ndarray]) -> tuple[np.ndarray, list[np.n
     for k in range(4):
         face = [p for i, p in enumerate(points) if i != k]
         normal = np.cross(face[1] - face[0], face[2] - face[0])
-        # The origin is past this face when it and the fourth corner lie on opposite sides of it
-        if (normal @ -face[0]) * (normal @ (points[k] - face[0])) < 0:
+        corner_side = normal @ (points[k] - face[0])
+        # The origin is past this face when it and the fourth corner lie on opposite sides of it, or the simplex is flat
+        if (normal @ -face[0]) * corner_side < 0 or abs(corner_side) < _FLAT_SIMPLEX_M * np.linalg.norm(normal):
             found = _nearest_on_triangle(*face)
             if best is None or found[0] @ found[0] < best[0] @ best[0]:
                 best = found

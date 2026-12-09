@@ -58,6 +58,8 @@ PARK = np.zeros(6)
 RAISED = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
 DEFAULT_TUNING = yam.PARK_SETTLE
 MAX_STREAMED_STEP = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S / yam._CONTROL_HZ
+# The largest change of the joint speed of a streamed step in one tick after a refused command
+MAX_STREAMED_SPEED_CHANGE = yam._Arm._MAX_STREAMED_JOINT_ACCEL_RAD_S2 / yam._CONTROL_HZ
 OPEN, CLOSED = 0.0, 1.0
 _GRIP_TOL = 0.05
 # The compensation of the yambox station
@@ -1038,6 +1040,156 @@ def test_a_stalled_loop_moves_the_streamed_target_one_tick_at_most_when_it_wakes
     rig.tick()
     asked = _asked(rig)[sent - 1 :]
     assert np.max(np.abs(np.diff(asked, axis=0))) <= MAX_STREAMED_STEP * (1 + 1e-9)
+
+
+# A streamed command that the driver refuses
+NOT_FINITE = command.JointPosition(np.full(6, np.nan))
+
+
+def _refuse_a_command(rig) -> int:
+    """Refuse a streamed command, and return the count of the joints sent so far."""
+    rig.commands.push(NOT_FINITE)
+    rig.tick()
+    return len(rig.vendor.targets)
+
+
+def _streamed_speeds(asked: np.ndarray) -> np.ndarray:
+    """The joint speeds of the steps between ``asked``, from rest and back to rest."""
+    still = np.zeros((1, asked.shape[1]))
+    return np.vstack([still, np.diff(asked, axis=0) * yam._CONTROL_HZ, still])
+
+
+def test_a_joint_jump_after_a_refused_command_brakes_to_stop_on_its_target_within_the_acceleration_cap(rig):
+    rig.raise_arm()
+    sent = _refuse_a_command(rig)
+    target = RAISED + np.array([0.0, 0.0, 0.0, 0.4, 0.0, -0.8])
+    rig.commands.push(command.JointPosition(target))
+    rig.tick(0.9)
+    asked = _asked(rig)[sent - 1 :]
+    assert np.all(np.diff(asked[:, 3]) >= 0) and np.all(np.diff(asked[:, 5]) <= 0)
+    np.testing.assert_allclose((asked[:, 3] - RAISED[3]) * -2, asked[:, 5] - RAISED[5], atol=1e-12)
+    assert np.all(np.abs(np.diff(_streamed_speeds(asked), axis=0)) <= MAX_STREAMED_SPEED_CHANGE * (1 + 1e-9))
+    np.testing.assert_array_equal(asked[-1], target)
+
+
+def test_a_stream_that_landed_after_a_refused_command_steps_at_the_speed_cap_again(rig):
+    rig.raise_arm()
+    _refuse_a_command(rig)
+    rig.commands.push(command.JointPosition(RAISED + np.array([0.0, 0.0, 0.0, 0.4, 0.0, 0.0])))
+    rig.tick(0.9)
+    sent = len(rig.vendor.targets)
+    rig.commands.push(command.JointPosition(RAISED))
+    rig.tick()
+    assert np.max(np.abs(_asked(rig)[sent] - _asked(rig)[sent - 1])) == pytest.approx(MAX_STREAMED_STEP)
+
+
+def test_a_target_after_a_refused_command_that_turns_back_changes_the_joint_speed_within_the_acceleration_cap():
+    rig = Rig(park_after_idle_s=10.0)
+    rig.raise_arm()
+    sent = _refuse_a_command(rig)
+    rig.commands.push(command.JointPosition(RAISED + np.array([1.0, 0.0, 0.0, 0.0, 0.5, 0.0])))
+    rig.tick(0.3)
+    back = RAISED - np.array([0.0, 0.0, 0.0, 0.5, 0.0, 0.0])
+    rig.commands.push(command.JointPosition(back))
+    rig.tick(2.0)
+    asked = _asked(rig)[sent - 1 :]
+    np.testing.assert_array_equal(asked[-1], back)
+    assert np.all(np.abs(np.diff(_streamed_speeds(asked), axis=0)) <= MAX_STREAMED_SPEED_CHANGE * (1 + 1e-9))
+    rig.loop.close()
+
+
+def test_a_refused_command_during_a_fast_step_keeps_the_joint_speed_within_the_acceleration_cap(rig):
+    rig.raise_arm()
+    far = RAISED + np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    rig.commands.push(command.JointPosition(far))
+    rig.tick(0.05)  # the stream steps at the speed cap
+    sent = len(rig.vendor.targets)
+    _refuse_a_command(rig)
+    rig.tick(0.9)
+    asked = _asked(rig)[sent - 2 :]
+    speeds = np.diff(asked, axis=0) * yam._CONTROL_HZ
+    assert np.max(np.abs(speeds[0])) == pytest.approx(yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S)
+    assert np.all(np.abs(np.diff(speeds, axis=0)) <= MAX_STREAMED_SPEED_CHANGE * (1 + 1e-9))
+    np.testing.assert_array_equal(asked[-1], far)
+
+
+def test_a_ramp_that_reaches_a_near_target_at_speed_brakes_within_the_acceleration_cap(rig):
+    rig.raise_arm()
+    sent = _refuse_a_command(rig)
+    rig.commands.push(command.JointPosition(RAISED + np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])))
+    rig.tick(0.1)  # the ramp is at speed
+    last, before = _asked(rig)[-1], _asked(rig)[-2]
+    speed = (last - before) * yam._CONTROL_HZ
+    # The next step of the ramp lands on this target at a speed it cannot stop from in one tick
+    near = last + (speed - MAX_STREAMED_SPEED_CHANGE * np.sign(speed)) / yam._CONTROL_HZ
+    rig.commands.push(command.JointPosition(near))
+    rig.tick(0.9)
+    asked = _asked(rig)[sent - 1 :]
+    assert np.all(np.abs(np.diff(_streamed_speeds(asked), axis=0)) <= MAX_STREAMED_SPEED_CHANGE * (1 + 1e-9))
+    np.testing.assert_allclose(asked[-1], near, atol=1e-12)
+
+
+def test_a_ramp_that_lands_at_speed_after_a_late_tick_stops_within_the_acceleration_cap_on_the_next_quick_tick():
+    rig = Rig(park_after_idle_s=10.0)
+    rig.raise_arm()
+    sent_at = []
+    command_joint_pos = rig.vendor.command_joint_pos
+
+    def timed(joint_pos):
+        sent_at.append(rig.clock.now())
+        command_joint_pos(joint_pos)
+
+    rig.vendor.command_joint_pos = timed
+    _refuse_a_command(rig)
+    rig.commands.push(command.JointPosition(RAISED + np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])))
+    rig.tick(0.02)  # the ramp is at speed
+    last, before = _asked(rig)[-1], _asked(rig)[-2]
+    speed = (last - before) * yam._CONTROL_HZ
+    late = 0.0195
+    # A 19.5 ms step lands on this target at 0.126 rad/s, more than one control tick of the cap stops from
+    landing = speed - np.sign(speed) * yam._Arm._MAX_STREAMED_JOINT_ACCEL_RAD_S2 * late
+    near = last + landing * late
+    rig.commands.push(command.JointPosition(near))
+    for _ in range(100):
+        rig.clock.advance(0.0095)  # the loop wakes 9.5 ms late, and its next tick comes 0.5 ms later
+        rig.tick()
+    asked, gaps = _asked(rig)[-len(sent_at) :], np.diff(sent_at)
+    speeds = np.diff(asked, axis=0) / gaps[:, None]
+    assert np.max(np.abs(speeds)) == pytest.approx(0.36)
+    # The chain takes a setpoint once a control tick, so a speed change counts one control tick at least
+    accel = np.max(np.abs(np.diff(speeds, axis=0)), axis=1) / np.maximum(gaps[1:], 1 / yam._CONTROL_HZ)
+    assert np.max(accel) <= yam._Arm._MAX_STREAMED_JOINT_ACCEL_RAD_S2 * (1 + 1e-6)
+    np.testing.assert_allclose(asked[-1], near, atol=1e-12)
+    rig.loop.close()
+
+
+def test_a_stream_after_a_refused_command_changes_the_joint_speed_within_the_acceleration_cap_after_late_ticks(
+    monkeypatch,
+):
+    rig = Rig(park_after_idle_s=10.0)
+    rig.raise_arm()
+    sent = _refuse_a_command(rig)
+    sent_at = []
+    command_joint_pos = rig.vendor.command_joint_pos
+
+    def timed(joint_pos):
+        sent_at.append(rig.clock.now())
+        command_joint_pos(joint_pos)
+
+    monkeypatch.setattr(rig.vendor, 'command_joint_pos', timed)
+    at_the_limit = RAISED.copy()
+    at_the_limit[3] = I2RT_YAM_RANGES[3, 1]
+    rig.commands.push(command.JointPosition(at_the_limit))
+    for _ in range(150):
+        rig.clock.advance(0.0095)  # the loop wakes 9.5 ms late, and its next tick comes 0.5 ms later
+        rig.tick()
+    asked, times = _asked(rig)[sent:], np.array(sent_at)
+    np.testing.assert_array_equal(asked[-1], at_the_limit)
+    gaps = np.diff(times)
+    speeds = np.diff(asked, axis=0) / gaps[:, None]
+    accel = np.max(np.abs(np.diff(speeds, axis=0)), axis=1) / gaps[1:]
+    assert np.max(accel) <= yam._Arm._MAX_STREAMED_JOINT_ACCEL_RAD_S2 * (1 + 1e-6)
+    rig.loop.close()
 
 
 # A joint step between two commands of a 15 Hz policy, which the cap must pass before the next command
