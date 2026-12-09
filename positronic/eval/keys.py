@@ -14,8 +14,8 @@ from eval_vocabulary.episode import EndedBy as EndedBy
 
 # The namespace of the names that a trial owns in its record. Each name of a ``done`` payload is under it.
 NAMESPACE = 'eval'
-# The fault of a trial that the env ended because the robot could not go on, as the env names it. Absent for any
-# other trial.
+# The fault of a trial that ended because the robot could not go on: as the env names it, or the ``FaultKind`` value
+# of the device fault that the harness ended it on, such as ``overheat``. Absent for any other trial.
 FAULT = 'eval.fault'
 
 DURATION = 'eval.duration'
