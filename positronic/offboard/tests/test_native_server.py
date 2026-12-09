@@ -95,6 +95,26 @@ def test_v3_client_preserves_native_markers_in_metadata_and_results(serving):
             session.close()
 
 
+def test_runtime_start_passes_arguments_to_remote_model_preparation(serving):
+    received = []
+
+    class TargetModel(Model):
+        def prepare_session(self, config, /, target, *, params, runtime):
+            received.append((config, target, params, runtime))
+            return EchoSession(spec.component('chunked_schedule', version=2, fps=config['fps']))
+
+    target = np.arange(3)
+    with serving(partial(TargetModel, parameters={'fps': 20})) as (client, address):
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+        try:
+            runtime.start(RemotePolicy(client.NAME, address), target, params='goal', runtime='sim').close()
+        finally:
+            runtime.close()
+    ((config, actual, params, source),) = received
+    assert (config, params, source) == ({'fps': 20}, 'goal', 'sim')
+    np.testing.assert_array_equal(actual, target)
+
+
 def test_each_session_restores_complete_observations_from_field_changes(serving):
     received, restored = [], []
     schedule = InferenceSchedule(
