@@ -288,9 +288,10 @@ addopts = [
     "--ignore=positronic/vendors/molmoact2/tests/test_policy.py",
     "--ignore=positronic/vendors/molmoact2/tests/test_server.py",
     "--ignore=positronic/vendors/openpi/tests/test_server.py",
-    # TODO: no CI job runs these two. Each needs the native environment of its serving image.
+    # TODO: no CI job runs these three. Each needs the native environment of its serving image.
     "--ignore=positronic/vendors/flux3_action/serving/tests/test_native.py",
     "--ignore=positronic/vendors/gr00t/serving/tests/test_native.py",
+    "--ignore=positronic/vendors/spirit/serving/tests/test_native.py",
     # A test in a file that the default run keeps can need an extra too. The job of that extra selects it with `-m ''`.
     "-m", "not extra",
 ]
