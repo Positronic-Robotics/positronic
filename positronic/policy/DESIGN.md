@@ -457,6 +457,7 @@ The static item `inference.policy.control.end.<source>` holds the `PolicyEnd` of
 The session metadata of each source is recorded under `inference.policy.<source>`.
 To label a command, read the source of its step: `step_sources` gives the source of each step by its
 `harness.step`. It raises on a record with no step numbers, or with not one source sample at each step.
+`step_events` gives the events of each step in the same way.
 [examples/step_sources.py](examples/step_sources.py) runs a `Dagger` for four steps and prints the source of each step.
 For an `episode` of a dataset and a command `channel`:
 
