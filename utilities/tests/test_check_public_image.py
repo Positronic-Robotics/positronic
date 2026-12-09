@@ -66,7 +66,8 @@ def test_the_distro_config_may_name_an_internal_word_and_hold_ca_certificates():
 
 
 def test_a_private_key_or_host_name_in_the_distro_config_is_a_finding():
-    found = _findings({'etc/ssh/key': '-----BEGIN OPENSSH PRIVATE KEY-----', 'etc/hosts': '10.0.0.1 box.tail1.ts.net'})
+    key = '-----BEGIN OPENSSH PRIVATE KEY-----'  # gitleaks:allow
+    found = _findings({'etc/ssh/key': key, 'etc/hosts': '10.0.0.1 box.tail1.ts.net'})
     assert found == ["/etc/ssh/key: holds '-----BEGIN OPENSSH PRIVATE KEY-----'", "/etc/hosts: holds 'tail1.ts.net'"]
 
 
@@ -75,7 +76,7 @@ def test_a_key_file_outside_the_public_sources_is_a_finding():
 
 
 def test_a_private_key_in_a_file_outside_the_public_sources_is_a_finding():
-    found = _findings({'root/notes.txt': '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n'})
+    found = _findings({'root/notes.txt': '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n'})  # gitleaks:allow
     assert found == ["/root/notes.txt: holds '-----BEGIN OPENSSH PRIVATE KEY-----'"]
 
 

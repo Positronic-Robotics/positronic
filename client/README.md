@@ -13,11 +13,12 @@ the eval names and definitions (`evals/`). So a service that only speaks to the 
 its own, at the exact version it was written against:
 
 ```bash
-uv add "positronic-platform-client==0.41.2"
+uv add "positronic-platform-client==<version>"
 uv add "positronic-platform-client @ git+https://github.com/Positronic-Robotics/positronic@<tag or commit>#subdirectory=client"
 ```
 
-The package is on PyPI, and the first line installs a released version. The second line installs from
+The package is on PyPI, and the first line installs a released version: replace `<version>` with the
+release you tested against. The second line installs from
 git, pinned to a tag or a commit. The client pins `positronic-evals` exactly, and the index supplies it.
 So a git install of an unreleased client needs that `positronic-evals` version released first. The
 platform serves the same contract as an OpenAPI schema at `<platform>/openapi.json`, and `/docs`
@@ -107,11 +108,13 @@ uv run positronic account redeem --code=<code>
 
 ## Credit accounts
 
+[Credits and billing](../docs/credits-and-billing.md) gives the cost of a run, the hold and the charge.
+
 `PlatformClient.billing_account(org)` reads the member's billing role, credit balance, tariff, and configured purchase packages.
 One credit is `60_000_000_000` integer units.
 The account response carries the operator-configured tariff for recorded episodes and duration.
 The gateway freezes the accepted request's quote and reserves its full maximum before execution.
-The gateway configures `duration_rounding_sec`, with a default of 30 seconds, and rounds each episode duration up to that interval.
+The tariff's `duration_rounding_sec` sets the interval that the gateway rounds each episode duration up to.
 `Tariff.for_rates` requires an explicit interval. Use zero for exact nanosecond pricing.
 The quote reserves the charge for the rounded cap. Zero duration adds no duration charge.
 Tariffs without that field use exact nanosecond pricing and the v1 version hash.
@@ -172,6 +175,13 @@ An endpoint's cap and preset take the same order as its count: the entry on the 
 endpoint that a bare label names, then the task, then the plan. So one task can run several policies,
 each with its own episode window, in one random episode order. A task or the plan still states a cap and
 a preset.
+
+On a real robot, `cap_per_episode_sec` is wall-clock time from the start of the episode, and it includes the
+time of each policy call. The episode ends at the cap, also while a call waits for its answer.
+
+On a Franka DROID task, if you set `external_cameras: {side: left}`, `image.exterior` is the left camera and
+`image.exterior_2` the right one. With `right`, it is the other way round. With no side, or with `random`, the
+platform picks the side for each task.
 
 `request_type` is required and states the rules a plan runs under. `private_eval` runs for the org
 it names, and the caller must be a member of that org. The org's approvals decide the evals, the
@@ -315,8 +325,13 @@ Each run of a rig plan carries `episodes`: what the run took on, and what it rec
 as the rig records each episode. A finished rig plan also carries `replay`, a page that plays back its
 episodes, `report`, a page that shows their results, and `outcome`, the kept, judged and successful
 episodes per endpoint. `replay` and `report` are absent until the platform has built each page.
+An endpoint of `outcome` also carries `items_succeeded` and `items_total`: the items that its kept episodes
+succeeded on, and all the items that their tasks give. The two are absent where no kept episode has an item count, and in
+an answer from a platform that does not send them. `positronic eval status` prints the outcome of each endpoint,
+the report and the replay as plain lines.
 `artifacts.result` names the prefix of the episodes. To download them, call `submissions.artifacts`
-as the account that filed the plan: it gives a signed URL for each file. An episode is every file
+as the account that filed the plan, or as a member of the organization it was filed for: it gives a
+signed URL for each file. An episode is every file
 under its prefix. An organization with a customer grant also finds the episodes in its client's bucket.
 
 The answer to `submissions.create` carries `resolved`, the plan as the rig runs it:
@@ -452,9 +467,11 @@ uv run positronic eval status --id=<hex id>
 uv run positronic eval list
 uv run positronic eval cancel --id=<hex id>
 uv run positronic eval catalog
+uv run positronic eval download --id=<hex id> --output_dir=<dir>
 ```
 
 `positronic/cli/examples/` runs the whole flow end to end.
+`eval download` downloads each file of a finished run ([usage](../positronic/cli/eval/download.md)).
 
 A command that fails exits with a status that tells whose fault the failure is:
 
@@ -617,8 +634,8 @@ failed run that published episodes before it failed also carries `scores` over t
 `episodes` counts them against the episodes that the run asked for. `policy_log` is the policy
 container's own output, and a finished or failed run carries it. Each link is a signed URL, because
 the submitter holds no credential for the bucket. `artifacts` is absent on a run that wrote nothing,
-`diagnostics` on a run whose record was not written, and `policy_log` on a run whose container
-printed nothing.
+`diagnostics` on a run whose record was not written, and `policy_log` on a run whose log is empty
+([What `policy_log` holds](../docs/submit-a-policy-image.md#what-policy_log-holds)).
 
 A running run reads `running_since`. A finished, failed or cancelled run reads the same time as
 `started_at`, and that field is absent where the platform recorded no start. A short run can start

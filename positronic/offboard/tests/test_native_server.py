@@ -29,7 +29,6 @@ from positronic.policy.processors import (
     Periodic,
     RequestTiming,
     RTCSchedule,
-    TemporalStack,
     TrajectoryMerge,
     TrajectoryPlayer,
 )
@@ -94,6 +93,26 @@ def test_v3_client_preserves_native_markers_in_metadata_and_results(serving):
             np.testing.assert_array_equal(result['array'], native['array'])
         finally:
             session.close()
+
+
+def test_runtime_start_passes_arguments_to_remote_model_preparation(serving):
+    received = []
+
+    class TargetModel(Model):
+        def prepare_session(self, config, /, target, *, params, runtime):
+            received.append((config, target, params, runtime))
+            return EchoSession(spec.component('chunked_schedule', version=2, fps=config['fps']))
+
+    target = np.arange(3)
+    with serving(partial(TargetModel, parameters={'fps': 20})) as (client, address):
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+        try:
+            runtime.start(RemotePolicy(client.NAME, address), target, params='goal', runtime='sim').close()
+        finally:
+            runtime.close()
+    ((config, actual, params, source),) = received
+    assert (config, params, source) == ({'fps': 20}, 'goal', 'sim')
+    np.testing.assert_array_equal(actual, target)
 
 
 def test_each_session_restores_complete_observations_from_field_changes(serving):
@@ -206,36 +225,48 @@ def test_calls_pipeline_while_model_execution_and_replies_stay_ordered(serving, 
         session.close()
 
 
-def test_pipeline_timeout_fails_unanswered_calls_and_closes_session(serving, watch_sends):
-    release = threading.Event()
+def test_pipeline_timeout_fails_unanswered_calls_and_closes_session(serving, watch_sends, monkeypatch):
+    release, both_sent = threading.Event(), threading.Event()
 
     class StalledSession(Session):
         def infer(self, observation):
             if observation['index']:
-                assert release.wait(5)
+                assert release.wait(10)
             return observation['index']
 
     class StalledModel(Model):
         def prepare_session(self, params):
             return StalledSession(spec.component('chunked_schedule', version=2, fps=10))
 
-    with serving(StalledModel) as endpoint:
-        session = InferenceClient(*endpoint, infer_timeout=0.5).new_session()
+    with serving(StalledModel) as endpoint, ThreadPoolExecutor(max_workers=2) as pool:
+        session = InferenceClient(*endpoint, infer_timeout=10).new_session()
         assert session.infer({'index': 0}) == 0
         sent = watch_sends(session)
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        recv = session._conn.recv
+
+        def recv_after_both_sends(timeout=None):
+            # The session must have two unanswered calls when the receive times out.
+            assert both_sent.wait(10)
             try:
-                answers = []
-                for index in (1, 2):
-                    answers.append(pool.submit(session.infer, {'index': index}))
-                    assert sent.acquire(timeout=2)
-                for answer in answers:
-                    with pytest.raises((TimeoutError, wire.PeerDisconnected)):
-                        answer.result(timeout=3)
-                with pytest.raises(wire.PeerDisconnected):
-                    session.infer({'index': 3})
+                return recv(timeout=0)
             finally:
+                # The server must finish the calls before the connection can close.
                 release.set()
+
+        monkeypatch.setattr(session._conn, 'recv', recv_after_both_sends)
+        try:
+            first = pool.submit(session.infer, {'index': 1})
+            assert sent.acquire(timeout=5)
+            second = pool.submit(session.infer, {'index': 2})
+            assert sent.acquire(timeout=5)
+            both_sent.set()
+            assert isinstance(first.exception(timeout=10), TimeoutError)
+            assert isinstance(second.exception(timeout=10), (TimeoutError, wire.PeerDisconnected))
+            with pytest.raises(wire.PeerDisconnected):
+                session.infer({'index': 3})
+        finally:
+            release.set()
+            both_sent.set()
         session.close()
 
 
@@ -361,7 +392,8 @@ def test_stack_failure_drains_sent_inference_before_closing_session(serving):
     started, release = threading.Event(), threading.Event()
     order = []
     stack = spec.sequence(
-        TemporalStack(('image',), (0.0,)).to_spec(), spec.component('chunked_schedule', version=2, fps=10)
+        spec.component('transform_images', width=8, height=8, mode='bound', paths=[['image']]),
+        spec.component('chunked_schedule', version=2, fps=10),
     )
 
     class BlockingSession(Session):

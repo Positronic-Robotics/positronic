@@ -5,10 +5,13 @@ The wrapper owns transport, sessions, serialization and cleanup. Vendor scripts 
 model directly in the same process and describe the client pipeline as plain data.
 
 ```bash
-uv pip install "positronic-model-server==0.3.5"
-uv pip install "positronic-model-server[websocket]==0.3.5"
-uv pip install "positronic-model-server[grpc]==0.3.5"
+uv pip install positronic-model-server
+uv pip install "positronic-model-server[websocket]"
+uv pip install "positronic-model-server[grpc]"
 ```
+
+To match a `positronic` release, pin the version that its `pyproject.toml` names:
+`positronic-model-server==<version>`.
 
 The core depends on NumPy, Pillow, msgpack and `positronic-wire`'s dependency-free transport
 definitions. The extras select transport libraries independently; combine them as
@@ -70,12 +73,21 @@ meaning and completes configuration-specific warm-up. It returns a `Session` onl
 real inference needs no deferred loading or compilation. Warm-up must preserve the intended initial
 session state. A preparation that raises owns cleanup of anything it acquired.
 
+A policy can supply arguments for one run. For example, `runtime.start(remote, target, speed=0.2)`
+calls `prepare_session(params, target, speed=0.2)` on the model. Declare `params` positional-only
+if the model also accepts a keyword named `params`. On WebSocket and gRPC, the client sets
+`positronic-session-arguments: 1` when it has arguments. The server confirms with the same header
+in the WebSocket upgrade response or gRPC initial metadata. The client then sends one MessagePack
+message containing an `args` array and a `kwargs` map. The server reads it
+before starting preparation. Its size limit is 16 MiB including MessagePack framing. Set `argument_timeout_sec`
+on `ModelServer` to change the 30-second upload deadline. A replacement session receives the same arguments.
+
 `Model.preparation_cancelled` is a `threading.Event`. The server gives each preparation its own event, and
 sets it when the session can no longer open: its opener left, or the server stops. A preparation that waits
 for an event outside the server, such as a person, watches it and raises `PreparationCancelled`. A model
 that does not wait for such an event ignores it. The server logs any other failure of a preparation with no
 opener as an error. A preparation whose opener left before it began does not run. A session whose
-preparation ends after its opener left is closed. The client sends nothing before `ready`, so the server
+preparation ends after its opener left is closed. The client sends observations after `ready`, so the server
 reads the connection during preparation, and sees at once that the opener closed it.
 
 A client names why it opens a session in the session header `positronic-session-purpose`

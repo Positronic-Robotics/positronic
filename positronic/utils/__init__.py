@@ -2,11 +2,12 @@ import importlib.metadata
 import logging
 import os
 import platform
+import re
 import socket
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime
 from math import isfinite
@@ -17,6 +18,7 @@ import numpy as np
 import pos3
 import psutil
 import yaml
+from positronic_model_server.store_profile import write_store_profile
 
 from positronic import __file__ as pkg_init_file
 from positronic import geom
@@ -35,28 +37,40 @@ pos3.register_profile(
     'PUBLIC', PUBLIC.endpoint, public=PUBLIC.public, region=PUBLIC.region, local_name=PUBLIC.local_name
 )
 
+# The profile `store` of Positronic's checkpoint store, as in `s3://store@checkpoints/...`, for a job that gets it in
+# the environment.
+write_store_profile(os.environ)
 
-def resolve_host_ip() -> str:
-    """Best-effort attempt at finding a non-loopback host IP for banner output."""
-    candidates: list[str] = []
 
+def _host_ip_candidates() -> Iterator[str]:
+    """The IP of the outbound interface, then the IP of the host name and of ``localhost``, each when it resolves."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             # Connecting to a non-routable address reveals the outbound interface IP.
             s.connect(('10.255.255.255', 1))
-            candidates.append(s.getsockname()[0])
+            outbound = s.getsockname()[0]
     except OSError:
         pass
+    else:
+        yield outbound
 
     for name in (socket.gethostname(), 'localhost'):
         try:
-            candidates.append(socket.gethostbyname(name))
+            ip = socket.gethostbyname(name)
         except OSError:
             continue
+        yield ip
 
-    for ip in candidates:
+
+def resolve_host_ip() -> str:
+    """Best-effort attempt at finding a non-loopback host IP for banner output."""
+    # The lookup of a `.local` host name takes 35 s on a macOS CI runner, so it runs only when the outbound
+    # interface gives no IP.
+    candidates: list[str] = []
+    for ip in _host_ip_candidates():
         if ip and not ip.startswith('127.') and ip != '0.0.0.0':
             return ip
+        candidates.append(ip)
 
     return candidates[0] if candidates else '127.0.0.1'
 
@@ -252,6 +266,47 @@ def _environment(add_uv_lock: bool) -> dict:
     return environment
 
 
+# Run metadata blanks the value of a command-line flag, or of a quoted literal in a diff line, when the name holds
+# one of these words: `--policy.headers.Modal-Key=...`, `--policy.api_key ...`, `API_TOKEN = "..."`.
+_SECRET_WORDS = frozenset({'headers', 'token', 'key', 'password'})
+REDACTED = '<redacted>'
+
+
+def _names_a_secret(name: str) -> bool:
+    return not _SECRET_WORDS.isdisjoint(re.split(r'[._-]', name.lower()))
+
+
+def _redact_command(argv: Sequence[str]) -> list[str]:
+    """``argv`` with `REDACTED` as the value of each flag that names a secret."""
+    redacted, value_is_secret = [], False
+    for arg in argv:
+        flag, sep, _ = arg.partition('=')
+        if value_is_secret and not arg.startswith('-'):
+            arg = REDACTED
+        elif sep and flag.startswith('--') and _names_a_secret(flag):
+            arg = f'{flag}={REDACTED}'
+        value_is_secret = not sep and arg.startswith('--') and _names_a_secret(arg)
+        redacted.append(arg)
+    return redacted
+
+
+# The name may have a type annotation. The literal runs to its closing delimiter, which an escaped one does not
+# close, or to the end of the line.
+_NAMED_LITERAL = re.compile(
+    r"""(['"]?)([\w.-]+)\1([ \t]*(?::[^:=\n'"]*=|[:=])[ \t]*)("{3}|'{3}|["'])((?:\\.|(?!\4).)*)"""
+)
+
+
+def _redact_diff(diff: str) -> str:
+    """``diff`` with `REDACTED` in each quoted literal that a line gives to a secret name."""
+
+    def redact(match: re.Match[str]) -> str:
+        quote, name, sep, delimiter, _ = match.groups()
+        return f'{quote}{name}{quote}{sep}{delimiter}{REDACTED}' if _names_a_secret(name) else match[0]
+
+    return _NAMED_LITERAL.sub(redact, diff)
+
+
 def run_metadata(
     patterns: list[str] | None = None, add_git_diff: bool = True, add_uv_lock: bool = True, packages: Sequence[str] = ()
 ) -> dict:
@@ -272,7 +327,7 @@ def run_metadata(
         Dictionary containing:
         - timestamp_ns: Current time in nanoseconds
         - timestamp_iso: Current time in ISO format
-        - command: Raw command-line arguments (sys.argv)
+        - command: Command-line arguments (sys.argv), with `REDACTED` as the value of each flag that names a secret
         - python: Python version
         - platform: Platform string
         - positronic_version: Positronic distribution version
@@ -280,7 +335,7 @@ def run_metadata(
           from; an editable install names its checkout)
         - {package}_version, git.{package}: the same for each of ``packages``
         - git.current: the git state of the working directory, where it differs from each package
-        - git.*.diff: Git diff for uncommitted changes matching patterns
+        - git.*.diff: Git diff for uncommitted changes matching patterns, with `REDACTED` in each secret literal
         - environment: Environment information (VIRTUAL_ENV, uv.lock presence, docker info)
     """
 
@@ -290,7 +345,7 @@ def run_metadata(
     metadata = {}
     metadata['timestamp_ns'] = time.time_ns()
     metadata['timestamp_iso'] = datetime.now(UTC).isoformat()
-    metadata['command'] = sys.argv.copy()
+    metadata['command'] = _redact_command(sys.argv)
     metadata['python'] = sys.version.split(' ')[0]
     metadata['platform'] = platform.platform()
 
@@ -306,7 +361,7 @@ def run_metadata(
         if add_git_diff and checkout is not None:
             git_diff = get_git_diff(workdir=checkout, patterns=patterns)
             if git_diff:
-                metadata[f'git.{package}.diff'] = git_diff
+                metadata[f'git.{package}.diff'] = _redact_diff(git_diff)
 
     git_state = get_git_state()
     if git_state and git_state not in package_git_states:
@@ -314,7 +369,7 @@ def run_metadata(
         if add_git_diff:
             git_diff = get_git_diff(patterns=patterns)
             if git_diff:
-                metadata['git.current.diff'] = git_diff
+                metadata['git.current.diff'] = _redact_diff(git_diff)
 
     environment = _environment(add_uv_lock)
     if environment:

@@ -7,6 +7,7 @@ import math
 import os
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
 from contextlib import contextmanager
 from functools import partial
 from importlib.metadata import version as _pkg_version
@@ -26,6 +27,7 @@ from positronic.offboard import protocol as legacy_protocol
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs
+from positronic.policy.needs import joined_needs_entry
 
 from .protocol import deserialise, serialise
 
@@ -225,10 +227,12 @@ class PolicyServer:
             assert model is not None, 'A session arrived before the model loaded'
             pipeline = self._session_pipeline(spec.parse_params(conn.query_params))
             session_id = uuid4().hex
+            model_meta, pipeline_meta = model.meta(), pipeline.meta()
             meta = {
                 **conn.served_address.meta,
-                **model.meta(),
-                **pipeline.meta(),
+                **model_meta,
+                **pipeline_meta,
+                **joined_needs_entry(model_meta, pipeline_meta),
                 offboard_keys.LOCAL_STACK: pipeline.local.to_spec(),
                 policy_keys.COMPRESS_IMAGES: pipeline.compress_images,
                 policy_keys.POSITRONIC_VERSION: _pkg_version('positronic'),
@@ -248,8 +252,11 @@ class PolicyServer:
                 )
                 await self._answer_observations(conn, infer, partial(model.usage, session_id), session_id)
             finally:
+                # Serialize access to model state until the model hands off its independent cleanup.
                 async with self._infer_lock:
-                    await asyncio.to_thread(model.end_session, session_id)
+                    cleanup = await asyncio.to_thread(model.end_session, session_id)
+                if isinstance(cleanup, Future):
+                    await asyncio.shield(asyncio.wrap_future(cleanup))
             await conn.send(serialise({protocol.SESSION_ID: session_id, protocol.END_SESSION: True}))
 
         except wire.PeerDisconnected:
@@ -315,7 +322,7 @@ class PolicyServer:
             ending: list[asyncio.Task] = []
             try:
                 for w in wires:
-                    await w.start(self._serve_session, self._keepalive, self._authorized)
+                    await w.start(self._serve_session, self._keepalive, self._authorized, accept_arguments=False)
                     started.append(w)
                 self._last_activity = time.monotonic()
                 if on_ready is not None:

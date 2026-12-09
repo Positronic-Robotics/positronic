@@ -22,10 +22,13 @@ new_subclasses_of = [
 guarded_paths = [
     "pimm/*",
     ".github/workflows/api-owner-review.yaml",
-    ".github/workflows/api-owner-review-rerun.yaml",
+    ".github/workflows/api-owner-review-trigger.yaml",
     "utilities/check_api_owner_review.py",
     "utilities/api_owner_review.toml",
 ]
+
+# Paths guarded only when added. The broader guarded_paths rule already covers all pimm files.
+guarded_new_paths = ["positronic/policy/*"]
 
 # A file that matches one of these globs never needs an approval.
 exempt_paths = [

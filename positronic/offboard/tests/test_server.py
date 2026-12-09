@@ -9,8 +9,10 @@ import stat
 import threading
 import time
 import urllib.parse
+from collections import deque
 from collections.abc import Generator
 from types import SimpleNamespace
+from typing import Self
 from unittest.mock import MagicMock, patch
 
 import configuronic as cfn
@@ -22,10 +24,14 @@ from positronic_model_server.spec import ARGS, SEQ
 from positronic_wire import registry, wire
 from positronic_wire import websocket as client_websocket
 from positronic_wire.websocket import WebsocketClientConnection
+from websockets.client import ClientProtocol
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK, InvalidStatus
+from websockets.frames import Frame, Opcode
 from websockets.http11 import Response
+from websockets.protocol import State
 from websockets.sync.client import connect, unix_connect
+from websockets.uri import parse_uri
 
 from positronic.offboard.client import DOWNLINK_MS, UPLINK_MS, ConnectRetries, InferenceClient, InferenceSession
 from positronic.offboard.protocol import deserialise, serialise
@@ -35,7 +41,8 @@ from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.offboard.tests.conftest import Served
 from positronic.policy import Codec
 from positronic.policy import keys as policy_keys
-from positronic.policy.processors import ChunkedSchedule, TemporalStack, TrajectoryPlayer
+from positronic.policy.codecs import EncodeImages
+from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 
 # Short enough for a quick test, long enough that a loaded box reaches the first poll.
@@ -65,6 +72,8 @@ class _FailingWire(server_wire.Wire):
         session: server_wire.SessionHandler,
         keepalive: server_wire.KeepaliveHandler,
         authorized: server_wire.Authorized,
+        *,
+        accept_arguments: bool = True,
     ) -> None:
         pass
 
@@ -88,6 +97,8 @@ class _UnbindableWire(server_wire.Wire):
         session: server_wire.SessionHandler,
         keepalive: server_wire.KeepaliveHandler,
         authorized: server_wire.Authorized,
+        *,
+        accept_arguments: bool = True,
     ) -> None:
         raise OSError('that port is taken')
 
@@ -564,10 +575,7 @@ def test_a_pipeline_served_over_a_unix_socket(unix_stub_server, socket_path):
         session.close()
 
 
-@pytest.mark.parametrize('client_closes', [True, False])
-def test_session_end_leaves_time_to_read_the_ack(unix_stub_server, socket_path, monkeypatch, client_closes):
-    if not client_closes:
-        monkeypatch.setattr(websocket_wire.WebsocketWire, 'CLOSE_TIMEOUT_SEC', 0.05)
+def test_session_end_leaves_time_to_read_the_ack(unix_stub_server, socket_path):
     _served, model = unix_stub_server
     with unix_connect(socket_path, uri=f'ws://localhost{wire.SESSION_PATH}') as conn:
         ready = deserialise(conn.recv(timeout=5))
@@ -575,25 +583,78 @@ def test_session_end_leaves_time_to_read_the_ack(unix_stub_server, socket_path, 
         conn.send(serialise(message))
         assert deserialise(conn.recv(timeout=5)) == message
         model.end_session.assert_called_once_with(ready[protocol.SESSION_ID])
-        if client_closes:
-            assert conn.ping().wait(5), 'The server closed before the client could read the acknowledgement'
-        else:
-            with pytest.raises(ConnectionClosedOK):
-                conn.recv(timeout=5)
+        assert conn.ping().wait(5), 'The server closed before the client could read the acknowledgement'
 
 
-@pytest.mark.parametrize('client_closes', [True, False])
-def test_a_refused_session_leaves_time_to_read_the_error(unix_stub_server, socket_path, monkeypatch, client_closes):
-    if not client_closes:
-        monkeypatch.setattr(websocket_wire.WebsocketWire, 'CLOSE_TIMEOUT_SEC', 0.05)
+# ``unix_connect`` reads in a thread and answers a close at once. When the server closed the socket first, that answer
+# fails, and the client drops the frames that it read with the close.
+class _SansIOClient:
+    """The sans-I/O ``websockets`` client on a Unix socket. It reads only in ``recv``, and it sends no close reply."""
+
+    def __init__(self, socket_path: pathlib.Path, query: str = ''):
+        self._protocol = ClientProtocol(parse_uri(f'ws://localhost{wire.SESSION_PATH}{query}'))
+        self._messages: deque[bytes] = deque()
+        self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._socket.settimeout(5)
+        self._socket.connect(str(socket_path))
+        self._protocol.send_request(self._protocol.connect())
+        self._flush()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._socket.close()
+
+    def _flush(self) -> None:
+        self._socket.sendall(b''.join(self._protocol.data_to_send()))
+
+    def send(self, message: bytes) -> None:
+        self._protocol.send_binary(message)
+        self._flush()
+
+    def recv(self) -> bytes:
+        while not self._messages:
+            if self._protocol.state is State.CLOSED:
+                raise self._protocol.close_exc
+            if data := self._socket.recv(4096):
+                self._protocol.receive_data(data)
+            else:
+                self._protocol.receive_eof()
+            self._messages.extend(
+                bytes(event.data)
+                for event in self._protocol.events_received()
+                if isinstance(event, Frame) and event.opcode is Opcode.BINARY
+            )
+        return self._messages.popleft()
+
+
+def test_the_server_closes_an_ended_session_after_the_ack(unix_stub_server, socket_path, monkeypatch):
+    monkeypatch.setattr(websocket_wire.WebsocketWire, 'CLOSE_TIMEOUT_SEC', 0.05)
+    _served, model = unix_stub_server
+    with _SansIOClient(pathlib.Path(socket_path)) as client:
+        ready = deserialise(client.recv())
+        message = {protocol.SESSION_ID: ready[protocol.SESSION_ID], protocol.END_SESSION: True}
+        client.send(serialise(message))
+        assert deserialise(client.recv()) == message
+        model.end_session.assert_called_once_with(ready[protocol.SESSION_ID])
+        with pytest.raises(ConnectionClosedOK):
+            client.recv()
+
+
+def test_a_refused_session_leaves_time_to_read_the_error(unix_stub_server, socket_path):
     with unix_connect(socket_path, uri=f'ws://localhost{wire.SESSION_PATH}?scale=1') as conn:
         assert deserialise(conn.recv(timeout=5))[protocol.STATUS] == protocol.ServerStatus.ERROR
-        if client_closes:
-            assert conn.ping().wait(5), 'The server closed before the client could read the error'
-        else:
-            with pytest.raises(ConnectionClosedError) as closed:
-                conn.recv(timeout=5)
-            assert closed.value.rcvd is not None and closed.value.rcvd.code == 1008
+        assert conn.ping().wait(5), 'The server closed before the client could read the error'
+
+
+def test_the_server_closes_a_refused_session_after_the_error(unix_stub_server, socket_path, monkeypatch):
+    monkeypatch.setattr(websocket_wire.WebsocketWire, 'CLOSE_TIMEOUT_SEC', 0.05)
+    with _SansIOClient(pathlib.Path(socket_path), '?scale=1') as client:
+        assert deserialise(client.recv())[protocol.STATUS] == protocol.ServerStatus.ERROR
+        with pytest.raises(ConnectionClosedError) as closed:
+            client.recv()
+        assert closed.value.rcvd is not None and closed.value.rcvd.code == 1008
 
 
 def test_a_probe_over_a_socket_answers_for_the_server_that_bound_it(unix_stub_server):
@@ -807,12 +868,12 @@ class _ScriptedModel(Model):
         return [{'a': 1.0}, {'a': 2.0}, {'a': 3.0}]
 
 
-def _tunable_pipe(offsets: tuple[float, ...] = (-0.1, 0.0), pad_start: bool = True):
+def _tunable_pipe(paths: tuple[str, ...] = (), record_stats: bool = True, plan_key: str = policy_keys.PLAN):
     return PolicyDeployment(
         Sequential(
-            TemporalStack(keys=('x',), offsets_sec=offsets, pad_start=pad_start),
-            TrajectoryPlayer(replan_on_error=True),
+            TrajectoryPlayer(plan_key=plan_key, record_stats=record_stats),
             ChunkedSchedule(fps=10),
+            EncodeImages(paths=[[key] for key in paths]),
         )
     )
 
@@ -831,20 +892,20 @@ def param_server(start_server, make_mock_model) -> Generator[tuple[str, int], No
 
 def test_session_params_override_declared_local_stack(param_server):
     host, port = param_server
-    session = _param_session(host, port, [('offsets', '[-0.5, 0.0]')])
+    session = _param_session(host, port, [('paths', '["camera"]')])
     try:
-        stack = session.metadata['local_stack']['seq'][0]
-        assert stack['name'] == 'temporal_stack'
-        assert stack['args']['offsets_sec'] == [-0.5, 0.0]
+        stack = session.metadata['local_stack']['seq'][-1]
+        assert stack['name'] == 'encode_images'
+        assert stack['args']['paths'] == [['camera']]
     finally:
         session.close()
 
 
 def test_session_params_coerce_json_values(param_server):
     host, port = param_server
-    session = _param_session(host, port, [('pad_start', 'false')])
+    session = _param_session(host, port, [('record_stats', 'false')])
     try:
-        assert session.metadata['local_stack']['seq'][0]['args']['pad_start'] is False
+        assert session.metadata['local_stack']['seq'][0]['args']['record_stats'] is False
     finally:
         session.close()
 
@@ -903,10 +964,10 @@ def _codec_valued_pipe(codec: Codec):
 def test_import_string_session_params_rejected(param_server, start_server, make_mock_model):
     host, port = param_server
     with pytest.raises(RuntimeError, match='import syntax'):
-        _param_session(host, port, [('pad_start', '"@os.system"')])
+        _param_session(host, port, [('record_stats', '"@os.system"')])
     # Nested values are refused too, and the error names the position inside the value.
-    with pytest.raises(RuntimeError, match=r'offsets\[0\]'):
-        _param_session(host, port, [('offsets', '["@os.getcwd"]')])
+    with pytest.raises(RuntimeError, match=r'paths\[0\]'):
+        _param_session(host, port, [('paths', '["@os.getcwd"]')])
     # The relative form is no safer: leading dots walk up the module tree from the key's current
     # value, and `codec` holds a config, so they resolve.
     pipe = cfn.Config(_codec_valued_pipe, codec=cfn.Config(_IdentityCodec))
@@ -919,9 +980,9 @@ def test_dotted_param_is_data_where_it_could_not_import(param_server):
     """A leading-dot value stays a plain string on a key that gives imports no base to resolve
     against — so ordinary path-ish values are usable as data."""
     host, port = param_server
-    session = _param_session(host, port, [('pad_start', '"./data"')])
+    session = _param_session(host, port, [('plan_key', '"./data"')])
     try:
-        assert session.metadata['local_stack']['seq'][0]['args']['pad_start'] == './data'
+        assert session.metadata['local_stack']['seq'][0]['args']['plan_key'] == './data'
     finally:
         session.close()
 
@@ -937,13 +998,13 @@ def test_plain_pipe_server_rejects_session_params(start_server, make_mock_model)
     stub = make_mock_model([{'action': [1, 2, 3]}], {'model_name': 'stub', 'type': 'stub'})
     host, port, *_ = start_server(stub, _tunable_pipe())
     with pytest.raises(RuntimeError, match='config-launched'):
-        _param_session(host, port, [('pad_start', 'false')])
+        _param_session(host, port, [('record_stats', 'false')])
 
 
 def test_duplicate_session_param_keys_rejected(param_server):
     host, port = param_server
     with pytest.raises(RuntimeError, match='[Dd]uplicate'):
-        _param_session(host, port, [('pad_start', 'false'), ('pad_start', 'true')])
+        _param_session(host, port, [('record_stats', 'false'), ('record_stats', 'true')])
 
 
 _TOKEN = 'test-secret-token'

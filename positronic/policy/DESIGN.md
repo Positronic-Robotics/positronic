@@ -315,9 +315,6 @@ whole definition and sends it to the rig as a description.
   [wire compatibility rules](../offboard/README.md#compatibility-and-deprecation)
   define the details.
 
-The client may reorder a declared stack only where the policy gets the same
-input (`positronic/policy/arrival.py`).
-
 Each remote run opens a server session and runs the declared client stack
 around an ordinary inference function. The session identifies that run's calls
 and owns any server-side episode state. It ends when the run closes or the
@@ -353,9 +350,12 @@ It records new inputs before each policy call and commands after emission. Betwe
 samples every millisecond; each sampling pass resets that deadline. Reused inputs keep their
 original timestamps and are not written twice. Privileged inputs stay outside policy observations.
 Inputs include receipt timestamps; commands use the emission timestamps returned by `emit()`.
-Harness adds `harness.world` and `harness.wall` to every record, marking when it reads an input
-or emits a command. These coordinates align training, replay, and viewing while preserving
-the original message timestamps. These two names are reserved for the harness.
+Harness adds `harness.world` and `harness.wall` to every sample, marking when it reads an input
+or emits a command. It also adds `harness.step`, the step number. A command has the number of its step. Each other
+sample, such as an input, has the count of the steps before it. So an input that a step reads has the number of that
+step. An input that the harness reads after the last step has a number that no step has. These coordinates align
+training, replay, and viewing while preserving the original message timestamps. These three names are reserved for
+the harness.
 Writing is synchronous and may slow execution. An episode's answer waits for recording to close.
 The harness stores episode metadata with the policy definition metadata before policy cleanup.
 TODO: Add per-call records for the policy stack, remote inference payloads, and custom values.
@@ -407,8 +407,63 @@ a step for each observation, or return its `PolicyEnd`.
 
 `Step.commands` carries commands for the outer processor to interpret; the outermost
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
-processors. Codecs decode commands, including empty ones, while
+processors. The harness records each outermost output under `policy.<name>`, timestamped at the decision
+before commands are emitted. The `policy.` prefix is reserved for these outputs in recordings.
+An output whose value is a mapping fails the step.
+Codecs decode commands, including empty ones, while
 preserving outputs and the requested wake-up time.
+
+### Selectors
+
+A selector runs named sources on each observation, and a pick rule names the source that drives.
+`Selector(*sources, pick=...)` in [selector.py](selector.py) is the loop. Each `Source(name, role, policy)` has a role:
+
+- The loop calls each `helper` before each `driver`. The end of a helper ends the run at once.
+- The loop does not call a `driver` after its end. Its end ends the run at the first step where no helper drives.
+
+`pick` gets the step of each source that has not ended, by name. It returns the name of the source that drives,
+and the rig gets the commands of that source. Or it returns a `Mix` of two sources and a weight,
+and the rig gets the mixed commands. A rule cannot change the order or the ends.
+To make a selector, write a pick rule: [examples/confidence_gate.py](examples/confidence_gate.py).
+
+`Dagger(base, manager)` is a selector of a `base` driver and a `manager` helper.
+Its rule is "the manager drives when it sends commands".
+`--policy=.dagger` runs the configured `base` and `manager` policies on the same observations.
+The defaults are a remote model and the local teleop service. Use `--policy.base.address.host`
+to select a model host and `--policy.manager` to select a different manager.
+The selector asks for the earlier child deadline and advances both policies on each observation.
+Any manager command selects the manager for the whole robot. To keep control between replies,
+the manager must emit a command on each step, including early wakeups. The teleop client uses
+`HoldLatestCommands` for this. A channel omitted by the selected policy receives no new target.
+When the manager yields no commands, the base supplies its current step, which can come from a trajectory
+predicted during intervention.
+A manager's `complete` or `give_up` ends the rollout immediately, even when the base was driving
+or also finishes on that tick. A base that finishes during an intervention ends the rollout on handback.
+
+The selector records these outputs on each step. `positronic.policy.control` holds their names.
+
+- `policy.control.source` names the source that the selector picked at this step, such as `base` or `manager`.
+  The command samples at this step are that source's commands. It is none when a layer gave the rig
+  other commands. A step with a source and no command sample means that the source sent nothing.
+- `policy.<source>.<name>` holds the outputs of each source, on each step where the source gives the output.
+- `policy.shadow.<source>.<channel><suffix>` holds the commands of a source that gave commands at this step
+  and did not drive. `Serializers.command` makes them plain values with the suffixes of the rig's command signals.
+
+The static item `inference.policy.control.end.<source>` holds the `PolicyEnd` of the source that ended the rollout.
+The session metadata of each source is recorded under `inference.policy.<source>`.
+To label a command, read the source of its step: `step_sources` gives the source of each step by its
+`harness.step`. It raises on a record with no step numbers, or with not one source sample at each step.
+[examples/step_sources.py](examples/step_sources.py) runs a `Dagger` for four steps and prints the source of each step.
+For an `episode` of a dataset and a command `channel`:
+
+```python
+from positronic.policy.control import step_sources
+
+sources = step_sources(episode)
+labels = [sources[k] for k in episode[channel].timestamps('harness.step')]
+base_shadow = list(episode[f'policy.shadow.base.{channel}'].values())
+ends = {name: end for name, end in episode.static.items() if name.startswith('inference.policy.control.end.')}
+```
 
 ### Answers
 
@@ -432,6 +487,11 @@ class Answer(ABC, Generic[T]):
 ```
 
 ### The runtime
+
+The harness scopes the rollout's discard signal to the call that starts the policy. Direct callers can
+wrap `runtime.start(policy)` in `with cancel_opening_if(discarded):` from `positronic.utils.opening`.
+During startup, nested policies share that recording's signal. A startup wait can obtain it with
+`opening_cancellation()`. The signal expires when the policy first yields or startup raises.
 
 ```python
 # One runtime shared by the runs in an episode.
@@ -517,6 +577,8 @@ their caller. `Codec.wrap` does not take ownership of the inner run or callable 
   and whether temporal history or server session state needs resetting;
   [#789](https://github.com/Positronic-Robotics/positronic/issues/789).
 - TODO: Let a policy select which answers may wake it early with `wake_on`.
+- Blended DAgger, a selector beside `Dagger` that mixes the commands of its children by a weight;
+  [docs/blended-dagger.md](docs/blended-dagger.md) states the design and its open choices.
 - The shape of the robot description, and a server's ability to refuse one.
 - Inference input/output recording and custom signal recording.
 - Source times for observations — whether the framework passes the

@@ -14,6 +14,15 @@ JOINTS_SUFFIX = '.q'
 JOINT_VEL_SUFFIX = '.dq'
 EE_POSE_SUFFIX = '.ee_pose'
 EE_WRENCH_SUFFIX = '.ee_wrench'
+# The report of an arm's guard: the bindings and the deepest pass per side, in the order of ``BoxSide``, the
+# bindings of the self-collision check, and the committed joint target.
+GUARD_BINDINGS_SUFFIX = '.guard.bindings'
+GUARD_SELF_BINDINGS_SUFFIX = '.guard.self_bindings'
+GUARD_DEEPEST_SUFFIX = '.guard.deepest'
+GUARD_COMMITTED_TARGET_SUFFIX = '.guard.committed_target'
+# The MOS and the rotor temperature in C of each motor of an arm, as ``MotorTemperatures`` gives them.
+MOTOR_TEMP_MOS_SUFFIX = '.motor_temp.mos'
+MOTOR_TEMP_ROTOR_SUFFIX = '.motor_temp.rotor'
 POSE_SUFFIX = '.pose'
 STATUS_SUFFIX = '.status'
 
@@ -39,6 +48,11 @@ COMMAND_SUFFIXES = (JOINT_TARGETS_SUFFIX, JOINT_DELTAS_SUFFIX, POSE_SUFFIX, POSE
 
 # The gripper's command channel: a scalar target beside the arm's ``ROBOT_COMMAND``.
 TARGET_GRIP = 'target_grip'
+
+# The arm's setpoint channel: the joints and the grip that its driver sent to the arm last, after it converted a
+# command. The suffixes are ``Serializers.setpoint``'s: ``JOINTS_SUFFIX`` and ``GRIP_SUFFIX``.
+ROBOT_SETPOINT = 'robot_setpoint'
+GRIP_SUFFIX = '.grip'
 
 
 def is_robot_command(name: str) -> bool:
@@ -79,8 +93,8 @@ def command_channel(signal: str) -> str | None:
 
 
 def is_observation(name: str) -> bool:
-    """Whether ``name`` is a sensor signal an embodiment sends a policy: an arm state, a grip or a camera."""
-    return name.startswith((f'{ROBOT_STATE}.', IMAGE_PREFIX)) or name.partition('.')[0] == GRIP
+    """Whether ``name`` is a signal an embodiment sends a policy: an arm state, an arm setpoint, a grip or a camera."""
+    return name.startswith((f'{ROBOT_STATE}.', f'{ROBOT_SETPOINT}.', IMAGE_PREFIX)) or name.partition('.')[0] == GRIP
 
 
 def arm_channel(channel: str, arm: str | None) -> str:

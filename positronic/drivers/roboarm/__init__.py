@@ -4,7 +4,8 @@ This package provides drivers for various robot arms including Franka, Kinova, a
 """
 
 from abc import ABC, abstractmethod
-from enum import IntEnum
+from dataclasses import dataclass
+from enum import IntEnum, StrEnum
 
 import numpy as np
 
@@ -33,6 +34,83 @@ class RobotStatus(IntEnum):
     def _missing_(cls, value: object) -> 'RobotStatus | None':
         # The wire protocol also publishes 2, an arm travelling towards a setpoint while still taking commands
         return cls.AVAILABLE if value == 2 else None
+
+
+class BoxSide(StrEnum):
+    """A side of the workspace box, by the name that the guard of an arm reports."""
+
+    DESK = 'desk'
+    FRONT = 'front'
+    LEFT = 'left'
+    RIGHT = 'right'
+    BACK = 'back'
+
+
+@dataclass(frozen=True)
+class GuardReport:
+    """What the guard of an arm reports while the arm holds a workspace box. Counts and depths run from the time
+    that the box was set."""
+
+    # Per side, the moves that the guard shortened or braked at that side.
+    bindings: dict[BoxSide, int]
+    # The moves that the guard shortened or braked to keep the arm links apart.
+    self_bindings: int
+    # Per side, how far in metres a bounded part of the arm went past its floor at that side; 0 if none did.
+    deepest: dict[BoxSide, float]
+    # The joint target of the last move after the guard; None before the first move.
+    committed_target: np.ndarray | None
+
+
+@dataclass(frozen=True)
+class MotorTemperatures:
+    """The temperatures in C of the motors of an arm, in the order of its joints, then its gripper motor where the
+    gripper shares the chain of the arm."""
+
+    # Of the MOSFETs that drive each motor
+    mos: np.ndarray
+    # Of the coil of each motor
+    rotor: np.ndarray
+
+
+@dataclass(frozen=True)
+class SelfPairDistance:
+    """Two parts of an arm, as ``('link2', 'wrist_camera')``, and the distance between them in metres."""
+
+    parts: tuple[str, str]
+    distance: float
+
+
+@dataclass(frozen=True)
+class MoveHold:
+    """What held a move that the guard of an arm cut short: the sides of the box, the parts of the arm that came too
+    close, or else a joint limit."""
+
+    # The joint target of the move, and the joints where the arm settled
+    target: np.ndarray
+    reached: np.ndarray
+    # Each side of the box that held the move
+    sides: tuple[BoxSide, ...]
+    # Where the guard held the move to keep the parts of the arm apart: the pair of parts nearest to its least
+    # distance at ``reached``
+    self_pair: SelfPairDistance | None
+
+    @property
+    def joint_limit(self) -> bool:
+        return not self.sides and self.self_pair is None
+
+    @property
+    def held_by(self) -> str:
+        """What held the move, in words: ``the desk side of the box``, ``the parts link2 and link5 at 4.8 mm``."""
+        if self.joint_limit:
+            return 'a joint limit'
+        parts = []
+        if self.sides:
+            names = ' and '.join(side.value for side in self.sides)
+            parts.append(f'the {names} side{"s" if len(self.sides) > 1 else ""} of the box')
+        if self.self_pair is not None:
+            first, second = self.self_pair.parts
+            parts.append(f'the parts {first} and {second} at {self.self_pair.distance * 1000:.1f} mm')
+        return ' and '.join(parts)
 
 
 class State(ABC):
@@ -69,5 +147,36 @@ class State(ABC):
         """Wrench of the robot's end-effector in its own coordinate frame."""
         return None
 
+    # rules-allow: widened-contract — each arm with a guard reports it here; an arm without one has none, as ee_wrench
+    @property
+    def guard(self) -> GuardReport | None:
+        """The report of the guard while the arm holds a workspace box; None with no box."""
+        return None
 
-__all__ = ['RobotStatus', 'State', 'command']
+    # rules-allow: widened-contract — each arm whose motors report a temperature reports it here; an arm with no such
+    # report has none, as ee_wrench
+    @property
+    def motor_temperatures(self) -> MotorTemperatures | None:
+        """The temperatures of the motors of the arm; None where its motors report none."""
+        return None
+
+
+@dataclass(frozen=True)
+class Setpoint:
+    """The joint positions and the grip that an arm's driver sent to the arm last. ``grip`` is 0 open, 1 closed."""
+
+    q: np.ndarray
+    grip: float
+
+
+__all__ = [
+    'BoxSide',
+    'GuardReport',
+    'MotorTemperatures',
+    'MoveHold',
+    'RobotStatus',
+    'SelfPairDistance',
+    'Setpoint',
+    'State',
+    'command',
+]

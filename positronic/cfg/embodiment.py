@@ -7,11 +7,14 @@ import positronic.cfg.hardware.gripper
 import positronic.cfg.hardware.roboarm
 from positronic import keys
 from positronic.dataset.serializers import Serializers
+from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, YAM_BASE_IN_EARLIER_BASE, EEFrame, ee_frames_entry
 from positronic.eval import ROBOT_STATIC_META, Command, Embodiment, Observation
 from positronic.eval import keys as eval_keys
 
 if TYPE_CHECKING:
+    import shared_kinematics as sk
+
     from positronic.drivers.roboarm.yam.compensation import Compensation
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.settle import SettleTuning
@@ -38,8 +41,9 @@ def droid(robot_arm, gripper, cameras):
         observations=observations,
         commands=commands,
         prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: gripper.sync_move},
-        static_meta=dict(ROBOT_STATIC_META),
+        static_meta={**ROBOT_STATIC_META, roboarm_keys.ROBOT: 'droid'},
         meta_source=robot_arm.robot_meta,
+        arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
         ready_handlers={
             eval_keys.ARM: robot_arm.ready,
             eval_keys.GRIPPER: gripper.ready,
@@ -68,6 +72,7 @@ def yam(robot_arm, cameras):
     observations = {
         keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state),
         keys.GRIP: Observation(robot_arm.grip, None),
+        keys.ROBOT_SETPOINT: Observation(robot_arm.setpoint, Serializers.setpoint),
         **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
     }
     commands = {
@@ -89,6 +94,31 @@ def yam(robot_arm, cameras):
     )
 
 
+@cfn.config(robot_arm=positronic.cfg.hardware.roboarm.trossen, cameras={})
+def trossen(robot_arm, cameras):
+    """Real single-arm Trossen WidowX AI: the arm driver carries the gripper (one controller drives both)."""
+    observations = {
+        keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state),
+        keys.GRIP: Observation(robot_arm.grip, None),
+        **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
+    }
+    commands = {
+        keys.ROBOT_COMMAND: Command(robot_arm.commands, Serializers.robot_command),
+        keys.TARGET_GRIP: Command(robot_arm.target_grip, None),
+    }
+    return Embodiment(
+        descriptor='trossen',
+        observations=observations,
+        commands=commands,
+        prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip},
+        static_meta=ROBOT_STATIC_META,
+        meta_source=robot_arm.robot_meta,
+        ready_handlers={name: cam.ready for name, cam in cameras.items()},
+        control_systems=(*cameras.values(), robot_arm),
+        simulated=False,
+    )
+
+
 @cfn.config(
     left_channel='can0',
     right_channel='can1',
@@ -102,6 +132,7 @@ def yam(robot_arm, cameras):
         keys.RIGHT_ARM: positronic.cfg.hardware.roboarm.yam_move_tuning,
     },
     grasp_tuning={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
+    box={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
     # World-frame arm-base mount positions of the sim scene the training data uses: the arms at (0.30, ±0.305),
     # facing +x, on the 0.011 base plate of the 0.30 tabletop. z is 9.5mm below the top of the plate: the base frame
     # of the i2rt model is 9.5mm below the base frame of the sim arm.
@@ -128,16 +159,19 @@ def yam_bimanual(
     park_tuning: dict[str, 'SettleTuning'],
     move_tuning: dict[str, 'SettleTuning'],
     grasp_tuning: dict[str, 'GraspTuning | None'],
+    box: dict[str, 'sk.Box | None'],
 ):
     """Real bimanual i2rt YAM on two CAN chains.
 
     Per-arm channels are the flat names the whole stack shares: ``robot_state.{side}`` expands into
     ``robot_state.{side}.q/.dq/.ee_pose`` on record and commands are ``robot_command.{side}`` +
-    ``target_grip.{side}``. Each arm is mounted at ``mounts[side]``, so real ``ee_pose`` lands in the world
+    ``target_grip.{side}``. ``robot_setpoint.{side}.q/.grip`` records the joints and the grip that the driver sent
+    to that arm, after IK. Each arm is mounted at ``mounts[side]``, so real ``ee_pose`` lands in the world
     frame the training data uses; static_meta records the mount of every arm built, keyed by the joint
     signal that drives it. ``compensation[side]`` is the gravity model and the friction that i2rt adds to the PD of
     that arm. ``gripper_force_cap_n`` is the force cap of both grippers, and ``grasp_tuning[side]`` is how the gripper
-    of that arm closes on an object (see ``yam.Robot``). Each arm's meta carries the settings that its chain reports.
+    of that arm closes on an object (see ``yam.Robot``). ``box[side]`` is the workspace box of that arm in the world
+    frame, and None runs no guard. Each arm's meta carries the settings that its chain reports.
     """
     from positronic import geom
     from positronic.drivers.roboarm.yam import driver as yam_driver
@@ -152,12 +186,17 @@ def yam_bimanual(
             move_tuning=move_tuning[side],
             grasp_tuning=grasp_tuning[side],
             gripper_force_cap_n=gripper_force_cap_n,
+            box=box[side],
         )
         for side, channel in zip(keys.BIMANUAL_ARMS, (left_channel, right_channel), strict=True)
     }
     observations = {
         **{f'{keys.ROBOT_STATE}.{s}': Observation(arm.state, Serializers.robot_state) for s, arm in arms.items()},
         **{f'{keys.GRIP}.{s}': Observation(arm.grip, None) for s, arm in arms.items()},
+        **{
+            keys.arm_channel(keys.ROBOT_SETPOINT, s): Observation(arm.setpoint, Serializers.setpoint)
+            for s, arm in arms.items()
+        },
         **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
     }
     commands = {
@@ -229,6 +268,17 @@ yam_bimanual_yambox = yam_bimanual.override(
             resolution='svga', fps=30
         ),
     },
+)
+
+# The yambox station with a RealSense D405 in place of each ZED camera.
+# TODO: fit `compensation` again with the D405s on the wrists. It holds the fit of the ZED X One wrists, and the
+# wrist camera and its mount are part of the end-effector mass.
+yam_bimanual_yambox_d405 = yam_bimanual_yambox.override(
+    cameras={
+        keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.yam_d405_top,
+        keys.WRIST_LEFT_IMAGE: positronic.cfg.hardware.camera.yam_d405_wrist_left,
+        keys.WRIST_RIGHT_IMAGE: positronic.cfg.hardware.camera.yam_d405_wrist_right,
+    }
 )
 
 
