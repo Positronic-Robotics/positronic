@@ -433,29 +433,6 @@ def _drive(loop, clock: MockClock | None = None) -> None:
             clock.advance(wait.seconds)
 
 
-def _paced(loop: Iterator[pimm.Command], clock: MockClock) -> Iterator[pimm.Command]:
-    """``loop`` with ``clock`` moved on by the control call period before each tick, so each tick reads the calls."""
-    for wait in loop:
-        yield wait
-        clock.advance(franka.Robot._CONTROL_CALL_PERIOD_S)
-
-
-def _step(loop: Iterator[pimm.Command], clock: MockClock) -> None:
-    """Step ``loop`` one tick, and advance ``clock`` by the wait it asks for, as a world would."""
-    wait = next(loop)
-    if isinstance(wait, pimm.Sleep):
-        clock.advance(wait.seconds)
-
-
-def _run_for(loop: Iterator[pimm.Command], clock: MockClock, seconds: float) -> int:
-    """Step ``loop`` until ``clock`` passes ``seconds``, and count the ticks."""
-    ticks = 0
-    while clock.now() < seconds:
-        _step(loop, clock)
-        ticks += 1
-    return ticks
-
-
 def _safe_inputs(driver: franka.Robot) -> franka._SafeInputs:
     """The watch the driver builds for itself, from the Desk credentials its configuration reaches."""
     return franka._SafeInputs(driver._ip, driver._desk_credentials)
@@ -1200,6 +1177,13 @@ def _stop_short(world, driver: franka.Robot, arm: FakeArm, loop) -> None:
             break
         next(loop)
     arm.goal_status = None
+
+
+def _paced(loop: Iterator[pimm.Command], clock: MockClock) -> Iterator[pimm.Command]:
+    """``loop`` with ``clock`` moved on by the control call period before each tick, so each tick reads the calls."""
+    for wait in loop:
+        yield wait
+        clock.advance(franka.Robot._CONTROL_CALL_PERIOD_S)
 
 
 def test_a_console_recover_call_that_clears_makes_an_arm_that_stopped_short_read_available(world):
@@ -2158,6 +2142,22 @@ class _CountedReads(pimm.SignalReceiver):
     def read(self) -> None:
         self.reads += 1
         return None
+
+
+def _step(loop: Iterator[pimm.Command], clock: MockClock) -> None:
+    """Step ``loop`` one tick, and advance ``clock`` by the wait it asks for, as a world would."""
+    wait = next(loop)
+    if isinstance(wait, pimm.Sleep):
+        clock.advance(wait.seconds)
+
+
+def _run_for(loop: Iterator[pimm.Command], clock: MockClock, seconds: float) -> int:
+    """Step ``loop`` until ``clock`` passes ``seconds``, and count the ticks."""
+    ticks = 0
+    while clock.now() < seconds:
+        _step(loop, clock)
+        ticks += 1
+    return ticks
 
 
 def test_the_loop_reads_the_control_calls_at_100_hz_and_the_moves_at_each_tick():
