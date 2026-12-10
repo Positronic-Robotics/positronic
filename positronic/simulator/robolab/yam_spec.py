@@ -179,11 +179,11 @@ def _apertures(focal_px: float) -> tuple[float, float]:
 
 
 # Fitted to recordings of the YAM rig: the top camera to the arm outlines, each wrist camera to its finger outlines.
-# The fit had the arm base frames on the top face of the plate, so the top camera is ``BASE_UNDER_PLATE_TOP`` lower.
+# The fit put the top camera 0.893 m above the arm base frames.
 CAMERAS = {
     keys.TOP_CAMERA: CameraSpec(
         'base_plate',
-        (-0.1274, 0.049, 0.915 - BASE_UNDER_PLATE_TOP),
+        (-0.1274, 0.049, mount_xyz(LEFT)[2] + 0.893),
         (0.658569, 0.25417, -0.22937, -0.670129),
         *_apertures(364.8),
     ),
