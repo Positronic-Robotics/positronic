@@ -255,9 +255,18 @@ class MolmoSpacesEnv(EnvProtocol):
             episode = self._with_right_shoulder_camera(episode, mapping.episode_rng(bench, episode_index))
         return episode
 
-    def _eval_config(self, bench: mapping.BenchmarkPath, episode: Any, hook: env_hook.EnvHook) -> _DroidEvalConfig:
+    def _new_eval_config(self) -> JsonBenchmarkEvalConfig:
+        """The eval config of the robot that the server puts in the episodes, before the episode changes it."""
+        return _DroidEvalConfig()
+
+    def _new_sampler(self, cfg: JsonBenchmarkEvalConfig, episode: Any) -> JsonEvalTaskSampler:
+        return JsonEvalTaskSampler(cfg, episode)
+
+    def _eval_config(
+        self, bench: mapping.BenchmarkPath, episode: Any, hook: env_hook.EnvHook
+    ) -> JsonBenchmarkEvalConfig:
         """The eval config of ``episode``, with the changes of ``hook``."""
-        cfg = _DroidEvalConfig()
+        cfg = self._new_eval_config()
         if episode.scene_dataset == mapping.MOLMO_USER_SCENE_DATASET:
             sampling = cfg.task_sampler_config
             scenes = mapping.user_scene_xml_paths(self._assets_dir, bench.scene_dataset, episode.data_split)
@@ -287,7 +296,7 @@ class MolmoSpacesEnv(EnvProtocol):
         cfg.task_horizon = determine_task_horizon(
             episodes, mapping.horizon_steps(horizon_sec, cfg.policy_dt_ms), cfg.policy_dt_ms
         )
-        self._sampler = JsonEvalTaskSampler(cfg, episode)
+        self._sampler = self._new_sampler(cfg, episode)
         # Task sampling places the objects; task.reset() alone does not restore the scene.
         self._task = self._sampler.sample_task(house_index=episode.house_index)
         hook.task_sampled(self._task)
@@ -399,12 +408,16 @@ class MolmoSpacesEnv(EnvProtocol):
                 mapping.META_SUCCESS_PROFILE: profile.value,
                 mapping.META_ENV_HOOK: hook_record,
             },
-            protocol.FRAME_ROBOT_META: {},  # The client supplies the robot model through static_meta.
+            protocol.FRAME_ROBOT_META: self._robot_meta(),
             protocol.FRAME_CONTROL_DT: self._control_dt,
         }
 
-    def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
-        (action,) = actions.values()  # MolmoSpaces runs one scene per server, so this server serves one slot
+    def _robot_meta(self) -> dict[str, Any]:
+        """The ``robot_meta`` of a reset."""
+        return {}  # The client supplies the robot model through static_meta.
+
+    def _molmo_action(self, action: dict[str, Any]) -> tuple[dict[str, np.ndarray], bool]:
+        """The MolmoSpaces action of the wire ``action``, by move group, and whether the env refused an arm command."""
         wire = protocol.single_arm(action)
         measured = self._measured_arm_q()
         command = wire[protocol.ROBOT_COMMAND]
@@ -412,10 +425,12 @@ class MolmoSpacesEnv(EnvProtocol):
         if arm.refusal is not None:
             logger.warning(f'{command[protocol.COMMAND_TYPE]} command not applied, the arm holds: {arm.refusal}')
         gripper = np.array([self._hook.grip_actuator(wire[protocol.TARGET_GRIP])], dtype=np.float32)
-        obs, rewards, _term, _trunc, infos = self._task.step({
-            mapping.MOLMO_ARM_GROUP: arm.q,
-            mapping.MOLMO_GRIPPER_GROUP: gripper,
-        })
+        return {mapping.MOLMO_ARM_GROUP: arm.q, mapping.MOLMO_GRIPPER_GROUP: gripper}, arm.refusal is not None
+
+    def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
+        (action,) = actions.values()  # MolmoSpaces runs one scene per server, so this server serves one slot
+        molmo_action, arm_error = self._molmo_action(action)
+        obs, rewards, _term, _trunc, infos = self._task.step(molmo_action)
         if self._judge is None:
             raise RuntimeError('a MolmoSpaces env steps only after a reset')
         judged = self._judge.step(infos[0])
@@ -423,7 +438,7 @@ class MolmoSpacesEnv(EnvProtocol):
         return {
             protocol.SLOTS: [
                 {
-                    protocol.FRAME_OBS: self._observe(obs[0], metrics, arm_error=arm.refusal is not None),
+                    protocol.FRAME_OBS: self._observe(obs[0], metrics, arm_error=arm_error),
                     protocol.FRAME_DONE: judged.done,
                     protocol.FRAME_SUCCESS: judged.success,
                 }
@@ -460,14 +475,13 @@ class MolmoSpacesEnv(EnvProtocol):
         """The first environment's reward and info entries, and the metrics of the success profile, as signals."""
         return protocol.numeric_signals({**infos[0], mapping.TASK_METRIC_REWARD: rewards[0], **judged})
 
-    def _observe(self, env_obs: dict[str, Any], metrics: dict[str, Any], *, arm_error: bool) -> dict[str, Any]:
-        """Raw observations, including the grasp-site pose in the arm base frame."""
+    def _arm_payload(self, env_obs: dict[str, Any]) -> dict[str, Any]:
+        """The arm fields of an observation, with the grasp-site pose in the arm base frame."""
         arm = self._robot_view.get_move_group(mapping.MOLMO_ARM_GROUP)
-        scene = self._robot_view.mj_data
         eef_pos, eef_rot = self._measured_eef_pose()
         eef_quat = np.zeros(4)
         mujoco.mju_mat2Quat(eef_quat, np.ascontiguousarray(eef_rot.reshape(9)))
-        payload = {
+        return {
             protocol.OBS_JOINT_POS: np.asarray(arm.joint_pos, dtype=np.float32),
             protocol.OBS_JOINT_VEL: np.asarray(arm.joint_vel, dtype=np.float32),
             protocol.OBS_EEF_POS: eef_pos.astype(np.float32),
@@ -475,6 +489,13 @@ class MolmoSpacesEnv(EnvProtocol):
             protocol.OBS_GRIP: np.float32(
                 self._hook.grip(env_obs[mapping.MOLMO_OBS_QPOS][mapping.MOLMO_GRIPPER_GROUP])
             ),
+        }
+
+    def _observe(self, env_obs: dict[str, Any], metrics: dict[str, Any], *, arm_error: bool) -> dict[str, Any]:
+        """Raw observations: the arm fields, the scene state, the task metrics and the camera frames."""
+        scene = self._robot_view.mj_data
+        payload = {
+            **self._arm_payload(env_obs),
             mapping.OBS_SIM_STATE: mujoco_state.integration_state(scene.model, scene),
             mapping.OBS_TASK_METRICS: metrics,
             protocol.OBS_ARM_ERROR: arm_error,
@@ -490,7 +511,8 @@ class MolmoSpacesEnv(EnvProtocol):
             self._task = None
 
 
-def main() -> None:
+def main(env_cls: type[MolmoSpacesEnv] = MolmoSpacesEnv) -> None:
+    """Serve ``env_cls`` with the flags of this module."""
     parser = argparse.ArgumentParser(description=_DESCRIPTION, parents=[_parser], allow_abbrev=False)
     args = parser.parse_args()
     if args.port is None or args.right_view_blocked is None:
@@ -498,7 +520,7 @@ def main() -> None:
     assets = os.environ.get(mapping.ASSETS_DIR_ENV)
     if not assets:
         _parser.error(f'{mapping.ASSETS_DIR_ENV} must point at the MolmoSpaces asset packs')
-    env = MolmoSpacesEnv(Path(assets), mapping.load_right_view_blocked(args.right_view_blocked), args.hook_root)
+    env = env_cls(Path(assets), mapping.load_right_view_blocked(args.right_view_blocked), args.hook_root)
     EnvServer(env, args.host, args.port).serve_forever()
 
 

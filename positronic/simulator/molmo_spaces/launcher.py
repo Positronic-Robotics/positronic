@@ -23,8 +23,13 @@ from positronic.simulator.env_server.launcher import (
     uv_pip_install,
 )
 from positronic.simulator.molmo_spaces import mapping
+from positronic.simulator.robolab import keys as robolab_keys
 
-_ENV_SCRIPT = Path(__file__).parent / 'env.py'
+# The server script of each robot that the server can put in the episodes, by the robot names of RoboLab.
+ENV_SCRIPTS = {
+    robolab_keys.DROID: Path(__file__).parent / 'env.py',
+    robolab_keys.YAM: Path(__file__).parent / 'yam_env.py',
+}
 _ENV_SERVER_DIR = Path(__file__).parents[1] / 'env_server'
 _MAPPING_DIR = Path(__file__).parent
 
@@ -60,11 +65,13 @@ def molmo_subprocess_env() -> dict[str, str]:
     return mujoco_server_env([_ENV_SERVER_DIR, _MAPPING_DIR])
 
 
-def _spawn(hook_root: Path | None, host: str, port: int) -> subprocess.Popen:
+def _spawn(robot: str, hook_root: Path | None, host: str, port: int) -> subprocess.Popen:
+    if robot not in ENV_SCRIPTS:
+        raise ValueError(f'a robot is one of {sorted(ENV_SCRIPTS)}, not {robot!r}')
     if not os.environ.get(mapping.ASSETS_DIR_ENV):
         raise ValueError(f'{mapping.ASSETS_DIR_ENV} must point at the MolmoSpaces asset packs')
     python = ensure_molmo_venv()
-    command = [str(python), str(_ENV_SCRIPT), '--host', host, '--port', str(port)]
+    command = [str(python), str(ENV_SCRIPTS[robot]), '--host', host, '--port', str(port)]
     command += ['--right-view-blocked', str(RIGHT_VIEW_BLOCKED_PATH)]
     if hook_root is not None:
         command += ['--hook-root', str(hook_root)]
@@ -72,13 +79,14 @@ def _spawn(hook_root: Path | None, host: str, port: int) -> subprocess.Popen:
 
 
 def serve_molmo_spaces(
-    host: str = 'localhost', hook_root: Path | None = None
+    host: str = 'localhost', hook_root: Path | None = None, robot: str = robolab_keys.DROID
 ) -> AbstractContextManager[tuple[str, int]]:
     """Run a MolmoSpaces server for the context's lifetime and yield its address.
 
-    The server loads only the hook files under ``hook_root``, and none without it.
+    The server puts ``robot``, a name of ``ENV_SCRIPTS``, in the episodes. It loads only the hook files under
+    ``hook_root``, and none without it.
     """
-    return serve_subprocess(functools.partial(_spawn, hook_root), host)
+    return serve_subprocess(functools.partial(_spawn, robot, hook_root), host)
 
 
 def main() -> None:
@@ -87,8 +95,9 @@ def main() -> None:
     parser.add_argument('--host', default='localhost')
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--hook-root', type=Path, help='the directory of the hook files that an eval can name')
+    parser.add_argument('--robot', default=robolab_keys.DROID, choices=sorted(ENV_SCRIPTS))
     args = parser.parse_args()
-    raise SystemExit(_spawn(args.hook_root, args.host, args.port).wait())
+    raise SystemExit(_spawn(args.robot, args.hook_root, args.host, args.port).wait())
 
 
 if __name__ == '__main__':

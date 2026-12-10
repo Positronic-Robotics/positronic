@@ -8,13 +8,20 @@ Frames:
 - The robot body ``<prefix>base`` is on the floor, under the centre of the bottom face of the plate. x points forward
   from the arms, y to the left arm, z up.
 - The stand is a box from the floor to the bottom face of the plate.
-- Upstream's arm model is not the i2rt model of RoboLab: its joint1 is 4.9 mm lower above the arm frame. So each arm
-  is put at the height that sets its joint1 axis ``joint1_above_plate_top`` above the plate top, as on the rig.
+- Upstream's arm model and the i2rt model of RoboLab have the same joints, with the same zeros and directions. At equal
+  joints, upstream's ``<side>_link_6`` is where the i2rt ``link6`` is when upstream's arm frame is
+  ``ARM_FRAME_ABOVE_I2RT_BASE`` above the i2rt base frame. Its axes are those of the i2rt ``link6`` turned by
+  ``I2RT_LINK6_IN_LINK_6``. ``tests/test_yam_rig.py`` checks both at random joints.
+- A camera names its parent as ``yam_spec.CameraSpec`` does: ``base_plate``, the robot root at the centre of the bottom
+  face of the plate, or ``<side>_link6``, the i2rt wrist link. ``RigYamRobot`` adds it as a MuJoCo camera.
 """
 
+import math
 from typing import Any
 
 import mujoco as mj
+import numpy as np
+from pydantic import BaseModel
 
 from molmo_spaces.configs.robot_configs import (  # pyright: ignore[reportMissingImports]
     BimanualYamRobotConfig,
@@ -24,9 +31,33 @@ from molmo_spaces.robots.bimanual_yam import BimanualYamRobot  # pyright: ignore
 LEFT, RIGHT = 'left', 'right'
 # The names in upstream's bimanual_yam.xml.
 _ARM_FRAME = '{side}_arm_frame'
-_JOINT1_BODY = '{side}_link_1'
+_LINK6_BODY = '{side}_link_6'
 _PLATE_RGBA = (0.75, 0.75, 0.78, 1.0)
 _STAND_RGBA = (0.3, 0.2, 0.1, 1.0)
+
+# Measured by comparing the forward kinematics of upstream's yam.xml with the i2rt URDF at random joints.
+ARM_FRAME_ABOVE_I2RT_BASE = 0.0095
+# The rotation from the i2rt ``link6`` axes to upstream's ``link_6`` axes: a column holds an i2rt axis in link_6.
+I2RT_LINK6_IN_LINK_6 = np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])
+# The parent names of a camera, as ``yam_spec.CameraSpec`` gives them.
+PLATE_PARENT = 'base_plate'
+LINK6_PARENT = '{side}_link6'
+
+
+def quat_wxyz(rotation: np.ndarray) -> np.ndarray:
+    quat = np.zeros(4)
+    mj.mju_mat2Quat(quat, np.ascontiguousarray(rotation, dtype=np.float64).reshape(9))
+    return quat
+
+
+def _rotation(quat_wxyz: Any) -> np.ndarray:
+    rotation = np.zeros(9)
+    mj.mju_quat2Mat(rotation, np.asarray(quat_wxyz, dtype=np.float64))
+    return rotation.reshape(3, 3)
+
+
+def _vertical_fov_degrees(focal_length: float, vertical_aperture: float) -> float:
+    return math.degrees(2.0 * math.atan(vertical_aperture / (2.0 * focal_length)))
 
 
 class RigYamRobot(BimanualYamRobot):
@@ -66,15 +97,47 @@ class RigYamRobot(BimanualYamRobot):
         plate_top = stand_height + thickness
 
         robot_spec = cls._load_robot_spec(robot_config, strip_meshes=strip_meshes)
+        arm_z = plate_top - robot_config.base_under_plate_top + ARM_FRAME_ABOVE_I2RT_BASE
         for side, y in ((LEFT, robot_config.mount_y), (RIGHT, -robot_config.mount_y)):
-            joint1_height = robot_spec.body(_JOINT1_BODY.format(side=side)).pos[2]
-            robot_spec.frame(_ARM_FRAME.format(side=side)).pos = [
-                0.0,
-                y,
-                plate_top + robot_config.joint1_above_plate_top - joint1_height,
-            ]
+            robot_spec.frame(_ARM_FRAME.format(side=side)).pos = [0.0, y, arm_z]
+        for name, camera in robot_config.cameras.items():
+            parent, pos, quat = cls._camera_mount(camera, stand_height)
+            fovy = _vertical_fov_degrees(camera.focal_length, camera.vertical_aperture)
+            if parent is None:  # The attach below prefixes only the names of the robot model.
+                robot_body.add_camera(name=f'{prefix}{name}', pos=pos, quat=quat, fovy=fovy)
+            else:
+                robot_spec.body(parent).add_camera(name=name, pos=pos, quat=quat, fovy=fovy)
         robot_root = robot_spec.body(cls.robot_model_root_name())
         robot_body.add_frame().attach_body(robot_root, prefix, '')
+
+    @staticmethod
+    def _camera_mount(camera: 'RigCamera', stand_height: float) -> tuple[str | None, list[float], list[float]]:
+        """The body of upstream's model that carries ``camera``, None for the robot body, and its pose in that body."""
+        pos, quat = np.asarray(camera.pos, dtype=np.float64), np.asarray(camera.rot_wxyz, dtype=np.float64)
+        if camera.parent == PLATE_PARENT:
+            return None, (pos + [0.0, 0.0, stand_height]).tolist(), quat.tolist()
+        for side in (LEFT, RIGHT):
+            if camera.parent == LINK6_PARENT.format(side=side):
+                rotation = I2RT_LINK6_IN_LINK_6 @ _rotation(quat)
+                return (
+                    _LINK6_BODY.format(side=side),
+                    (I2RT_LINK6_IN_LINK_6 @ pos).tolist(),
+                    quat_wxyz(rotation).tolist(),
+                )
+        sides = [LINK6_PARENT.format(side=side) for side in (LEFT, RIGHT)]
+        raise ValueError(f'a camera parent is one of {[PLATE_PARENT, *sides]}, not {camera.parent!r}')
+
+
+class RigCamera(BaseModel):
+    """A pinhole camera of ``yam_spec.CAMERAS``: its parent, its pose there, and its lens. Axes: x right, y up, look
+    along -z, as in MuJoCo."""
+
+    parent: str
+    pos: tuple[float, float, float]
+    rot_wxyz: tuple[float, float, float, float]
+    focal_length: float
+    vertical_aperture: float
+    """In the unit of ``focal_length``."""
 
 
 class RigYamRobotConfig(BimanualYamRobotConfig):
@@ -91,9 +154,10 @@ class RigYamRobotConfig(BimanualYamRobotConfig):
     """The plate depth along x and width along y."""
     plate_thickness: float
     plate_center_x: float
-    joint1_above_plate_top: float
-    """The height of the joint1 axis above the plate top."""
+    base_under_plate_top: float
+    """The depth of the i2rt arm base frame under the plate top."""
     stand_x: tuple[float, float]
     stand_y: tuple[float, float]
     stand_height: float
     """The height of the plate bottom above the floor."""
+    cameras: dict[str, RigCamera]

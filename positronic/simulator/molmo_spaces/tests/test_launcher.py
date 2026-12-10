@@ -77,3 +77,19 @@ def test_the_launcher_command_runs_a_server_on_its_port_and_hook_root_until_the_
     (command,) = commands
     assert command[command.index('--port') + 1] == '8765'
     assert command[command.index('--hook-root') + 1] == str(tmp_path)
+
+
+def test_the_launcher_command_runs_the_server_script_of_the_robot_it_names(tmp_path, monkeypatch):
+    commands: list[list[str]] = []
+    monkeypatch.setenv(launcher.mapping.ASSETS_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(launcher, 'ensure_molmo_venv', lambda: Path(sys.executable))
+    monkeypatch.setattr(
+        launcher, 'subprocess', SimpleNamespace(Popen=lambda command, env: commands.append(command) or _Exited())
+    )
+    monkeypatch.setattr(sys, 'argv', ['launcher', '--port', '8765', '--robot', 'yam'])
+
+    with pytest.raises(SystemExit):
+        launcher.main()
+
+    (command,) = commands
+    assert command[1] == str(launcher.ENV_SCRIPTS['yam'])
