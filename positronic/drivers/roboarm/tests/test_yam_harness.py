@@ -336,7 +336,7 @@ def test_the_return_into_reach_ends_at_the_pose_back_in_reach(pose_return):
 
 REACH_TOWARD = (
     'The YAM stream follows a pose target out of reach to the nearest pose, and gives up the grip turn for the reach: '
-    'at full stretch toward FAR_XYZ the grip turns 68 degrees'
+    'at full stretch toward FAR_XYZ the grip turns about 79 degrees'
 )
 
 
