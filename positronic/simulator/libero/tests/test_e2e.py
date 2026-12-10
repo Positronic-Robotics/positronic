@@ -70,16 +70,6 @@ def test_the_env_lists_the_tasks_a_spec_selects():
             conn.close()
 
 
-# The PEP 723 reference regex for a ``script`` metadata block.
-_SCRIPT_BLOCK = re.compile(r'(?m)^# /// script$\s((?:^#(?:| .*)$\s)+)^# ///$')
-
-
-def _script_requirements(script: Path) -> dict[str, Requirement]:
-    (block,) = _SCRIPT_BLOCK.findall(script.read_text())
-    toml = ''.join(line[2:] if line.startswith('# ') else line[1:] for line in block.splitlines(keepends=True))
-    return {r.name: r for r in map(Requirement, tomllib.loads(toml)['dependencies'])}
-
-
 _DOCKER_MAKEFILE = Path(__file__).resolve().parents[4] / 'docker' / 'Makefile'
 
 
@@ -97,13 +87,20 @@ def _openpi_libero_requirements() -> dict[str, Requirement]:
     return {r.name: r for r in map(Requirement, (line for line in lines if line and line[0] not in ' #'))}
 
 
-_LIBERO_DIR = Path(__file__).resolve().parents[1]
+# The PEP 723 reference regex for a ``script`` metadata block.
+_SCRIPT_BLOCK = re.compile(r'(?m)^# /// script$\s((?:^#(?:| .*)$\s)+)^# ///$')
+
+
+def _script_requirements(script: Path) -> dict[str, Requirement]:
+    (block,) = _SCRIPT_BLOCK.findall(script.read_text())
+    toml = ''.join(line[2:] if line.startswith('# ') else line[1:] for line in block.splitlines(keepends=True))
+    return {r.name: r for r in map(Requirement, tomllib.loads(toml)['dependencies'])}
 
 
 @pytest.mark.parametrize('script', ['env.py', 'validate.py'])
 def test_the_script_runs_the_engine_that_openpis_libero_eval_runs(script):
     """positronic compares its LIBERO success rate with openpi's, so both must run the same robosuite and MuJoCo."""
-    pins = _script_requirements(_LIBERO_DIR / script)
+    pins = _script_requirements(Path(__file__).resolve().parents[1] / script)
     openpi = _openpi_libero_requirements()
     for name in ('robosuite', 'mujoco'):
         assert pins[name].specifier == openpi[name].specifier, (
