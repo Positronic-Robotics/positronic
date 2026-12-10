@@ -271,7 +271,6 @@ yam_bimanual_yambox = yam_bimanual.override(
     ),
     grasp_tuning=dict.fromkeys(keys.BIMANUAL_ARMS, positronic.cfg.hardware.roboarm.yam_grasp_tuning),
     gripper_force_cap_n=20.0,
-    stream=positronic.cfg.hardware.roboarm.yambox_stream,
     obstacles=positronic.cfg.hardware.roboarm.yambox_obstacles,
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.yambox_zed_x_top.override(resolution='svga', fps=30),

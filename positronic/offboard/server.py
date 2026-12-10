@@ -322,7 +322,7 @@ class PolicyServer:
             ending: list[asyncio.Task] = []
             try:
                 for w in wires:
-                    await w.start(self._serve_session, self._keepalive, self._authorized)
+                    await w.start(self._serve_session, self._keepalive, self._authorized, accept_arguments=False)
                     started.append(w)
                 self._last_activity = time.monotonic()
                 if on_ready is not None:

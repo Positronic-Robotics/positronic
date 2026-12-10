@@ -18,7 +18,7 @@ from positronic import geom, telemetry
 from positronic.cfg.hardware import roboarm as roboarm_cfg
 from positronic.cfg.hardware.roboarm import DROID_WRIST_CAMERA
 from positronic.drivers.faults import DeviceFault, FaultKind
-from positronic.drivers.roboarm import BoxSide, GuardReport, RobotStatus, command, franka
+from positronic.drivers.roboarm import BoxSide, GuardReport, MoveHold, RobotStatus, command, franka
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.guard import Guard, Side, WorkspaceBox
 from positronic.drivers.roboarm.models import DROID_EE_FRAME, FLANGE_LINK, GRIPPER_SITE
@@ -58,6 +58,7 @@ class Call(StrEnum):
     SET_COLLISION_BEHAVIOR = 'set_collision_behavior'
     SET_CONTROL_MODE = 'set_control_mode'
     INVERSE_KINEMATICS = 'inverse_kinematics'
+    FORWARD_KINEMATICS = 'forward_kinematics'
     SET_LOAD = 'set_load'
     SET_WORKSPACE_BOUNDS = 'set_workspace_bounds'
     OPEN_BRAKES = 'open_brakes'
@@ -158,6 +159,11 @@ def _held_bounds(bounds) -> _Bounds:
     return _Bounds(sides, base_pose, digest.hexdigest()[:16])
 
 
+def _flange_at(q: np.ndarray) -> geom.Transform3D:
+    """The flange pose that ``FakeArm`` solves for the joints ``q``: a made-up map, distinct per joint vector."""
+    return geom.Transform3D(np.array([0.4, 0.0, 0.3]) + 0.1 * np.asarray(q, dtype=np.float64)[:3], TURN)
+
+
 class FakeArm:
     """In-memory ``pf.Robot``: a commanded joint target is reached after ``polls_to_reach`` reads of ``goal``.
 
@@ -192,6 +198,9 @@ class FakeArm:
         self.deepest: dict[str, float] = {}
         self.committed_target: np.ndarray | None = None
         self.ik_targets: list[np.ndarray] = []
+        # The joint speeds every state reports, and what only the forward kinematics raises.
+        self.dq = np.zeros(7)
+        self.fk_raises: Exception | None = None
 
     def _record(self, call: Call) -> None:
         self.calls.append(call)
@@ -205,7 +214,7 @@ class FakeArm:
         self._record(Call.STATE)
         return _ArmState(
             self.q.copy(),
-            np.zeros(7),
+            self.dq.copy(),
             self.flange_pose.copy(),
             np.zeros(6),
             self.error,
@@ -256,6 +265,12 @@ class FakeArm:
         if self.ik_raises is not None:
             raise self.ik_raises
         return self.q.copy()
+
+    def forward_kinematics(self, q) -> np.ndarray:
+        self._record(Call.FORWARD_KINEMATICS)
+        if self.fk_raises is not None:
+            raise self.fk_raises
+        return _flange_at(q).as_vector(QUAT)
 
     def set_control_mode(self, mode) -> None:
         self._record(Call.SET_CONTROL_MODE)
@@ -932,6 +947,123 @@ def test_a_sync_move_that_the_guard_shortened_answers_bounded(world):
     assert answer.result() is MoveStatus.BOUNDED
     # A settled goal is not a miss: the arm is not held where it stands
     np.testing.assert_allclose(arm.targets[-1], JOGGED)
+
+
+def _held_at(arm: FakeArm, *keys: str) -> None:
+    """Make the guard of ``arm`` count a hold at each of ``keys`` for each joint target it takes, and settle each
+    move BOUNDED where it stands."""
+    take = arm.set_target_joints
+
+    def held(target) -> None:
+        take(target)
+        for key in keys:
+            arm.bindings[key] = arm.bindings.get(key, 0) + 1
+
+    arm.set_target_joints = held
+    arm.goal_status = franka.pf.GoalStatus.BOUNDED
+
+
+def _bounded_hold(world, arm: FakeArm, *keys: str, **kwargs) -> MoveHold:
+    """The hold that the driver of ``arm`` sends for one sync move to ``JOGGED`` that the guard holds at ``keys``."""
+    driver = _driver(arm, manage_desk=False, **kwargs)
+    holds = RecordingEmitter()
+    clock = MockClock()
+    driver.move_holds._bind(holds, clock=clock)
+    move = _mover(world, driver)
+    loop = driver.run(StopFlag(), clock)
+    for _ in range(2):  # through the opening move
+        next(loop)
+    _held_at(arm, *keys)
+    answer = move(command.JointPosition(JOGGED))
+    for _ in range(20):
+        if answer.done():
+            break
+        next(loop)
+    assert answer.result() is MoveStatus.BOUNDED
+    assert len(holds.emitted) == 1
+    return holds.emitted[0][1]
+
+
+# `shared-kinematics` ships wheels for Linux only
+needs_arm_model = pytest.mark.skipif(sys.platform != 'linux', reason='the guard model needs shared-kinematics')
+
+
+def test_a_bounded_move_names_each_side_of_the_box_that_held_it(world, caplog):
+    arm = FakeArm(PARK, polls_to_reach=1)
+    caplog.set_level(logging.INFO, logger=franka.__name__)
+    hold = _bounded_hold(world, arm, BoxSide.DESK.value, BoxSide.FRONT.value, guard=GUARD)
+
+    assert hold.sides == (BoxSide.DESK, BoxSide.FRONT) and hold.self_pair is None and not hold.joint_limit
+    np.testing.assert_allclose(hold.target, JOGGED)
+    np.testing.assert_allclose(hold.reached, PARK)
+    line = 'The arm stopped short of its target, held by the desk and front sides of the box: target [0.500'
+    assert line in caplog.text
+    assert 'reached [0.000, -0.310, 0.000, -1.650, 0.000, 1.522, 0.000] rad' in caplog.text
+
+
+def test_a_bounded_move_held_by_the_box_needs_no_shared_kinematics(world, monkeypatch):
+    """`shared-kinematics` ships wheels for Linux only, so a driver on another platform holds moves without it."""
+    monkeypatch.setitem(sys.modules, 'shared_kinematics', None)
+
+    hold = _bounded_hold(world, FakeArm(PARK, polls_to_reach=1), BoxSide.DESK.value, guard=GUARD)
+
+    assert hold.sides == (BoxSide.DESK,)
+
+
+def _built_guard(guard: Guard):
+    """The shared kinematics guard of the arm model that the driver builds for ``guard``."""
+    import shared_kinematics as sk  # noqa: PLC0415
+
+    return sk.guard(franka.Robot._guard_arguments(guard, None)['arm_model'])
+
+
+def _floor(kinematics, name: str) -> float:
+    """The least distance that the guard keeps between the two parts of the self pair ``name``, m."""
+    index = [pair.name for pair in kinematics.model.self_collision.pairs].index(name)
+    return kinematics.self_pair_limit(index)
+
+
+@needs_arm_model
+def test_a_bounded_move_that_the_self_clip_held_names_the_nearest_self_pair_with_no_box(world, caplog):
+    """With no box the arm sends no guard report, and the self clip still holds moves."""
+    arm = FakeArm(PARK, polls_to_reach=1)
+    caplog.set_level(logging.INFO, logger=franka.__name__)
+    hold = _bounded_hold(world, arm, 'self', guard=roboarm_cfg.droid_guard.instantiate())
+
+    kinematics = _built_guard(roboarm_cfg.droid_guard.instantiate())
+    nearest = min(kinematics.distances(PARK).pairs, key=lambda row: row.clearance - _floor(kinematics, row.pair))
+    assert hold.sides == () and hold.self_pair is not None and hold.self_pair.parts == tuple(nearest.pair.split('-'))
+    assert hold.self_pair.distance == pytest.approx(nearest.clearance)
+    first, second = hold.self_pair.parts
+    assert f'held by the parts {first} and {second} at {nearest.clearance * 1000:.1f} mm: target' in caplog.text
+
+
+def test_a_bounded_move_that_no_side_and_no_self_pair_held_names_a_joint_limit(world, caplog):
+    arm = FakeArm(PARK, polls_to_reach=1)
+    caplog.set_level(logging.INFO, logger=franka.__name__)
+    hold = _bounded_hold(world, arm, guard=Guard())
+
+    assert hold.joint_limit and hold.held_by == 'a joint limit'
+    assert 'The arm stopped short of its target, held by a joint limit: target' in caplog.text
+
+
+def test_a_move_that_arrives_sends_no_hold(world):
+    arm = FakeArm(PARK)
+    driver = _driver(arm, manage_desk=False, guard=Guard())
+    holds = RecordingEmitter()
+    clock = MockClock()
+    driver.move_holds._bind(holds, clock=clock)
+    move = _mover(world, driver)
+    loop = driver.run(StopFlag(), clock)
+    for _ in range(2):
+        next(loop)
+    answer = move(command.JointPosition(JOGGED))
+    for _ in range(20):
+        if answer.done():
+            break
+        next(loop)
+
+    assert answer.result() is MoveStatus.ARRIVED and holds.emitted == []
 
 
 def test_a_move_the_world_stops_under_is_handed_back_to_its_asker(world):
@@ -1799,6 +1931,174 @@ def test_a_cartesian_command_is_solved_for_the_flange_under_the_gripper_site(des
 
     solved = geom.Transform3D.from_vector(arm.ik_targets[-1], QUAT)
     np.testing.assert_allclose(solved.as_matrix, (target * FLANGE_TO_GRIPPER.inv).as_matrix, atol=1e-12)
+
+
+# How far an arm at rest under impedance stands off the target it committed: above it, and off it in joint space.
+REST_STANDOFF_M = np.array([0.0, 0.0, 0.0015])
+REST_STANDOFF_RAD = np.array([0.0, 0.002, 0.0, -0.002, 0.0, 0.001, 0.0])
+ONE_MM_DOWN = command.CartesianDelta(geom.Transform3D(np.array([0.0, 0.0, -0.001])))
+SMALL_JOINT_STEP = np.array([0.0, -0.001, 0.0, 0.001, 0.0, 0.0, 0.0])
+
+
+def _parked_off_its_target(arm: FakeArm, **kwargs) -> tuple[ManualCommandReceiver, Iterator[pimm.Command]]:
+    """A run of ``arm`` past its opening move, with the arm at rest off the park target it committed."""
+    driver = _driver(arm, **kwargs)
+    feed = ManualCommandReceiver()
+    driver.commands._bind(feed)
+    loop = driver.run(StopFlag(), MockClock())
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    np.testing.assert_array_equal(arm.targets[-1], PARK)
+    arm.committed_target = PARK  # pf commits a target that no box shortens as it is
+    arm.q = PARK + REST_STANDOFF_RAD
+    committed = _flange_at(PARK)
+    arm.flange_pose = geom.Transform3D(committed.translation + REST_STANDOFF_M, committed.rotation).as_vector(QUAT)
+    return feed, loop
+
+
+def _solved_flange(arm: FakeArm) -> geom.Transform3D:
+    return geom.Transform3D.from_vector(arm.ik_targets[-1], QUAT)
+
+
+def test_a_cartesian_delta_moves_the_committed_pose_of_an_arm_that_rests_above_it(desk):
+    """A 1 mm jog down from the measured pose of an arm that rests 1.5 mm above its target would move it up."""
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm)
+
+    feed.push(ONE_MM_DOWN)
+    for _ in range(2):
+        next(loop)
+
+    committed = _flange_at(PARK)
+    one_mm_below = geom.Transform3D(committed.translation - [0.0, 0.0, 0.001], committed.rotation)
+    np.testing.assert_allclose(_solved_flange(arm).as_matrix, one_mm_below.as_matrix, atol=1e-9)
+
+
+def test_a_joint_delta_moves_the_committed_joints_of_an_arm_that_rests_off_them(desk):
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm)
+
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+
+    np.testing.assert_allclose(arm.targets[-1], PARK + SMALL_JOINT_STEP, atol=1e-12)
+
+
+def test_a_cartesian_delta_after_a_recovery_moves_the_measured_pose(desk):
+    """A recovery stops the arm where it stands, off the target committed before it, so a jog starts from the arm."""
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm)
+    recoveries = arm.calls.count(Call.RECOVER_FROM_ERRORS)
+    arm.error, arm.error_message, arm.recover_clears = 1, 'cartesian_reflex', True
+    next(loop)
+    assert arm.calls.count(Call.RECOVER_FROM_ERRORS) == recoveries + 1
+
+    feed.push(ONE_MM_DOWN)
+    for _ in range(2):
+        next(loop)
+
+    measured = geom.Transform3D.from_vector(arm.flange_pose, QUAT)
+    np.testing.assert_allclose(_solved_flange(arm).translation, measured.translation - [0.0, 0.0, 0.001], atol=1e-6)
+
+
+def test_a_joint_delta_after_the_brakes_closed_for_idle_time_moves_the_measured_joints(desk):
+    """A stop moves the reference of the arm to the measured joints, so the arm no longer holds its committed target."""
+    arm = FakeArm(PARK)
+    driver = _driver(arm, brake_after_idle_s=30.0)
+    feed = ManualCommandReceiver()
+    driver.commands._bind(feed)
+    clock = MockClock()
+    loop = driver.run(StopFlag(), clock)
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    arm.committed_target = PARK
+    arm.goal_status = franka.pf.GoalStatus.REACHED  # the fake arm then rests where it stands
+    arm.q = PARK + REST_STANDOFF_RAD
+    next(loop)  # the driver reads the arm at rest off its target
+    clock.advance(30.0)
+    next(loop)
+    assert Call.CLOSE_BRAKES in desk.calls
+
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+
+    np.testing.assert_allclose(arm.targets[-1], PARK + REST_STANDOFF_RAD + SMALL_JOINT_STEP, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    'goal', [franka.pf.GoalStatus.IN_FLIGHT, franka.pf.GoalStatus.ABORTED], ids=['in-flight', 'refused']
+)
+def test_a_joint_delta_before_the_arm_settles_at_its_target_moves_the_measured_joints(desk, goal):
+    """A streamed policy adds each delta to the arm as it is, so the targets cannot run ahead of an arm that lags."""
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm)
+    arm.goal_status = goal
+    next(loop)
+
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+
+    np.testing.assert_allclose(arm.targets[-1], PARK + REST_STANDOFF_RAD + SMALL_JOINT_STEP, atol=1e-6)
+
+
+# The fastest joint at rest in a recorded Franka episode stays under 0.004 rad/s; pf calls a goal REACHED up to 0.05.
+@pytest.mark.parametrize(
+    'speed, start', [(0.004, PARK), (0.03, PARK + REST_STANDOFF_RAD)], ids=['at-rest', 'reached-and-moving']
+)
+def test_a_joint_delta_starts_from_the_committed_joints_only_while_the_arm_stands_still(desk, speed, start):
+    """pf reports a goal REACHED while the arm still moves, and a streamed delta from its target would run ahead."""
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm)
+    arm.goal_status = franka.pf.GoalStatus.REACHED
+    arm.dq = np.where(np.arange(7) == 1, speed, 0.0)
+    next(loop)
+
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+
+    np.testing.assert_allclose(arm.targets[-1], start + SMALL_JOINT_STEP, atol=1e-6)
+
+
+def test_a_joint_delta_starts_from_the_committed_joints_under_the_at_rest_speed_of_the_driver(desk):
+    """An arm whose joints read a higher speed at rest stands still under the speed that its driver sets."""
+    arm = FakeArm(PARK)
+    feed, loop = _parked_off_its_target(arm, at_rest_joint_speed=0.04)
+    arm.goal_status = franka.pf.GoalStatus.REACHED
+    arm.dq = np.where(np.arange(7) == 1, 0.03, 0.0)
+    next(loop)
+
+    feed.push(command.JointDelta(velocities=SMALL_JOINT_STEP))
+    for _ in range(2):
+        next(loop)
+
+    np.testing.assert_allclose(arm.targets[-1], PARK + SMALL_JOINT_STEP, atol=1e-6)
+
+
+def test_a_cartesian_delta_whose_kinematics_lose_the_arm_answers_with_an_arm_fault(desk, world):
+    """The forward kinematics read the robot when no control loop runs, and that read can lose the connection."""
+    arm = FakeArm(PARK)
+    driver = _driver(arm)
+    move = _mover(world, driver)
+    loop = driver.run(StopFlag(), MockClock())
+    for _ in range(3):  # init + the opening move
+        next(loop)
+    arm.committed_target = PARK
+    arm.fk_raises = RuntimeError('libfranka: UDP receive: Timeout')
+
+    answer = move(ONE_MM_DOWN)
+    for _ in range(3):
+        if answer.done():
+            break
+        next(loop)
+
+    with pytest.raises(DeviceFault) as answered:
+        answer.result()
+    assert answered.value.kind is FaultKind.ARM
+    assert Call.STOP in arm.calls, 'the driver kept driving an arm it lost'
 
 
 def test_a_command_pinning_no_mode_returns_the_arm_to_its_native_law(desk):
@@ -3510,10 +3810,6 @@ class _BuiltArm:
     def __init__(self, *args, **kwargs):
         self.args = args
         self.kwargs = kwargs
-
-
-# `shared-kinematics` ships wheels for Linux only
-needs_arm_model = pytest.mark.skipif(sys.platform != 'linux', reason='the guard model needs shared-kinematics')
 
 
 def _built_arm(monkeypatch, **kwargs) -> _BuiltArm:

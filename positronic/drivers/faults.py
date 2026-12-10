@@ -12,6 +12,8 @@ class FaultKind(Enum):
     CAMERA = 'camera'
     ARM = 'arm'
     GRIPPER = 'gripper'
+    # An arm whose motors are too hot to run: it parks and powers off to cool.
+    OVERHEAT = 'overheat'
 
 
 class DeviceFault(pimm.SignalError):

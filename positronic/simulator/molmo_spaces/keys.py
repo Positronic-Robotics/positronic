@@ -13,3 +13,7 @@ EPISODE_CAMERAS = 'molmo.episode_cameras'
 ENV_HOOK = 'molmo.env_hook'
 # The ``success_profile.SuccessProfile`` value that the env server judges the trial by.
 SUCCESS_PROFILE = 'molmo.success_profile'
+# Whether the env server adds the right shoulder camera, which the exterior sides then draw from.
+WITH_RIGHT_SHOULDER = 'molmo.with_right_shoulder'
+# Whether the env server keeps the object image points sensor of MolmoSpaces.
+WITH_OBJECT_IMAGE_POINTS = 'molmo.with_object_image_points'

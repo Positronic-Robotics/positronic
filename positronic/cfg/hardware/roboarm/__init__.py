@@ -243,8 +243,6 @@ yambox_floor = box.override(lower=[-0.5, -0.97, -0.1], upper=[1.62, 0.97, 0.0])
 # TODO: measure the stand behind the plate, and take it in place of this box.
 yambox_stand = box.override(lower=[-0.5, -0.97, 0.0], upper=[0.07, 0.97, 0.30])
 
-# The stream of the yambox station: a followed Cartesian target, as from teleop, starts and stops its joints smoothly
-yambox_stream = yam_stream.override(max_joint_accel_rad_s2=12.0)
 # The obstacles of the yambox station: each arm keeps clear of the plate, the table, the walls, the camera stand, the
 # floor and the stand under the plate. The fingertips come 1 mm nearer than their points: on the station they then touch
 # the table and slide on it (measured 2026-12-04).

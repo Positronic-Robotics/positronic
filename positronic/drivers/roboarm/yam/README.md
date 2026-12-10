@@ -4,16 +4,16 @@
 obstacles that each move of the arm keeps clear of. The driver takes each as a parameter of its own: `stream` and
 `obstacles`. The configs are in `positronic/cfg/hardware/roboarm/__init__.py`:
 
-- `yam_stream` has the stream defaults, and `yam_obstacles` has no obstacles. Each YAM embodiment except the yambox
-  station uses them.
-- `yambox_stream` sets the acceleration cap of `yam_bimanual_yambox`, and `yambox_obstacles` sets the obstacles of the
-  station: the plate, the table, the walls, the camera stand, the floor and the stand under the plate.
+- `yam_stream` has the stream defaults. Each YAM embodiment uses it.
+- `yam_obstacles` has no obstacles. Each YAM embodiment except the yambox station uses it. `yambox_obstacles` sets the
+  obstacles of `yam_bimanual_yambox`: the plate, the table, the walls, the camera stand, the floor and the stand under
+  the plate.
 
 ## Stream settings
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `max_joint_accel_rad_s2` | None (12 on yambox) | Caps the joint acceleration of a followed Cartesian target and of a posture turn. A joint target keeps the speed cap of π rad/s alone. |
+| `max_joint_accel_rad_s2` | 12 | Caps the joint acceleration of a followed Cartesian target and of a posture turn. A joint target keeps the speed cap of π rad/s alone, until a target that the driver refuses or the guard cuts, or a step that the guard holds. From there the cap holds until the arm stops on a target. |
 | `turn_speed_rad_s` | 1.5 | The joint speed of a turn to another posture. |
 | `turn_after_s` | 0.3 | How long a followed target must miss before the arm checks for another posture. |
 | `travel_cost_m_per_rad` | 0.02 | The cost of joint travel when the arm chooses a posture. A 300° turn costs as much as a miss of 10 cm. A higher value turns less often. |
@@ -46,8 +46,8 @@ toward the table or a wall, it can touch first.
 The obstacles apply to each command to the chain: Cartesian and joint targets, policies and teleop, the park, the
 start move and blocking moves. A streamed target inside an obstacle stops the arm at the obstacle. A blocking move
 takes only a target clear of the obstacles: a joint target in an obstacle, or a Cartesian target whose every IK answer
-is in an obstacle, is refused at once with a `ValueError`. Under an acceleration cap, the step
-that an obstacle holds back keeps the cap, unless only a sharper stop keeps the arm clear.
+is in an obstacle, is refused at once with a `ValueError`. Under the acceleration cap, the step that an obstacle holds
+back keeps the cap, unless only a sharper stop keeps the arm clear.
 
 ## Add or change a wall
 
