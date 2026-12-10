@@ -1415,7 +1415,7 @@ def test_a_slow_target_out_of_reach_takes_the_arm_along_with_few_stops_and_no_bu
     steps = np.diff(_stream_poses(rig, moving, every), axis=0)
     largest = np.max(np.abs(steps), axis=1)
     starts = int(np.sum((largest[1:] > 1e-9) & (largest[:-1] <= 1e-9)))
-    # The refused steps that undo the last step stop the arm, so it moves on in bursts. A buzz starts it on most ticks
+    # Refused steps that undo the last step stop the arm, so it moves in bursts. A buzz starts it on every other tick
     assert starts <= len(moving) // 20, f'the arm started from rest {starts} times'
     # At full stretch a step can undo the last one, so joint 3 turns back and forth at the speed cap
     assert np.sum(np.abs(steps[:, 2])) < np.radians(90), 'joint 3 went back and forth'
