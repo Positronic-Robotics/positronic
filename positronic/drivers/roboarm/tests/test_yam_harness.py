@@ -139,9 +139,8 @@ def test_the_return_into_reach_after_refused_targets_keeps_the_joint_speed_cap(r
 
 
 GUARD_BENDS_THE_RAMP = (
-    'In the box the arm comes back along a side, and the guard bends each ramped step by up to 1 mrad: the guard '
-    'does not keep the acceleration cap. The follow reaches toward FAR_XYZ, which main refuses, so on main the arm '
-    'stays off the side'
+    'The follow reaches toward FAR_XYZ, so in the box the arm comes back along a side, and the guard bends each '
+    'ramped step by up to 1 mrad: the guard does not keep the acceleration cap'
 )
 
 
