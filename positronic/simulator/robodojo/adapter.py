@@ -33,6 +33,7 @@ class RobodojoAdapter(WireCommandAdapter):
                 eval_keys.TASK: record[robodojo_keys.RECORD_NAME],
                 robodojo_keys.STEP_LIMIT: record[robodojo_keys.RECORD_STEP_LIMIT],
                 robodojo_keys.EVAL_NUMS: record[robodojo_keys.RECORD_EVAL_NUMS],
+                robodojo_keys.CONTROL_DT: record[robodojo_keys.RECORD_CONTROL_DT],
             }
             for record in records
         ]
