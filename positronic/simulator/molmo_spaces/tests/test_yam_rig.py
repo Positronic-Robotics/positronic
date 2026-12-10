@@ -10,31 +10,19 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
-from positronic.simulator.molmo_spaces import launcher, mapping
+from positronic.simulator.molmo_spaces import launcher, mapping, yambox
 from positronic.simulator.robolab import yam_spec
 
 _PROBE = Path(__file__).with_name('yam_rig_probe.py')
 _STAND_HEIGHT = 0.7
-
-
-def _joint1_above_base_frame() -> float:
-    joint = ET.parse(yam_spec.I2RT_URDF).getroot().find("joint[@name='joint1']")
-    assert joint is not None
-    return float(joint.find('origin').get('xyz').split()[2])  # pyright: ignore[reportOptionalMemberAccess]
-
-
-_RIG = {
-    'mount_y': yam_spec.MOUNT_Y,
-    'plate_size': yam_spec.PLATE_SIZE,
-    'plate_thickness': yam_spec.PLATE_THICKNESS,
-    'plate_center_x': yam_spec.PLATE_CENTER_X,
-    'joint1_above_plate_top': _joint1_above_base_frame() - yam_spec.BASE_UNDER_PLATE_TOP,
-    'stand_x': yam_spec.STAND_X,
-    'stand_y': yam_spec.STAND_Y,
-    'stand_height': _STAND_HEIGHT,
-}
+_RIG = yambox.rig_fields(_STAND_HEIGHT)
+# Arm joints across the workspace, in the joint limits of both models.
+_ARM_JOINTS = [[0.0, 1.047, 1.047, 0.0, 0.0, 0.0], [0.3, 0.8, 1.2, 0.2, -0.3, 0.5], [-0.5, 1.5, 0.9, -0.4, 0.6, -1.0]]
+# The upstream link6 frame turns by this fixed rotation from the i2rt link6 frame.
+_WRIST_TURN = np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])
 
 
 @pytest.fixture(scope='module')
@@ -42,7 +30,7 @@ def scene() -> dict[str, Any]:
     if not os.environ.get(mapping.ASSETS_DIR_ENV):
         pytest.skip(f'{mapping.ASSETS_DIR_ENV} is unset — importing MolmoSpaces needs the asset packs')
     result = subprocess.run(
-        [str(launcher.ensure_molmo_venv()), str(_PROBE), json.dumps(_RIG)],
+        [str(launcher.ensure_molmo_venv()), str(_PROBE), json.dumps(_RIG), json.dumps(_ARM_JOINTS)],
         env=launcher.molmo_subprocess_env(),
         capture_output=True,
         text=True,
@@ -59,13 +47,33 @@ def test_the_plate_has_the_rig_size_on_top_of_the_stand(scene):
     assert scene['stand_size'][2] == pytest.approx(_STAND_HEIGHT)
 
 
-def test_each_joint1_is_where_the_robolab_yam_has_it(scene):
-    # The upstream arm model and the i2rt model differ in the joint1 height above the arm frame.
-    # The joint1 axes must agree, as the two sims must agree with the rig.
-    for side, y in ((yam_spec.LEFT, yam_spec.MOUNT_Y), (yam_spec.RIGHT, -yam_spec.MOUNT_Y)):
+def test_each_joint1_axis_is_over_its_rig_mount(scene):
+    for side in (yam_spec.LEFT, yam_spec.RIGHT):
         mount = yam_spec.mount_xyz(side)
-        expected_z = _STAND_HEIGHT + mount[2] + _joint1_above_base_frame()
-        assert scene['joint1'][side] == pytest.approx([mount[0], y, expected_z], abs=1e-6)
+        assert scene['joint1'][side][:2] == pytest.approx(mount[:2], abs=1e-6)
+
+
+def test_each_wrist_is_where_the_robolab_yam_has_it(scene):
+    # The upstream arm model and the i2rt model differ in the joint2 height above the arm frame. A replay of the rig
+    # joints must put the wrists where the rig has them.
+    urdf = ET.fromstring(yam_spec.bimanual_urdf())
+    root = np.array([0.0, 0.0, _STAND_HEIGHT])
+    for arm_joints, wrists in zip(_ARM_JOINTS, scene['wrists'], strict=True):
+        for side in (yam_spec.LEFT, yam_spec.RIGHT):
+            pos, rot, _ = yam_spec.UrdfChain(urdf, f'{side}_link6').kinematics(arm_joints)
+            assert wrists[side]['pos'] == pytest.approx(root + pos, abs=5e-4)
+            assert rot.T @ np.array(wrists[side]['rot']) == pytest.approx(_WRIST_TURN, abs=1e-3)
+
+
+def test_the_finger_boxes_are_where_the_robolab_yam_has_them(scene):
+    for wrists in scene['wrists']:
+        for side in (yam_spec.LEFT, yam_spec.RIGHT):
+            boxes = wrists[side]['finger_boxes']
+            for pad, mirror in (('lf_down', 1.0), ('rf_down', -1.0)):
+                for part, box in yam_spec.FINGER_BOXES.items():
+                    x, y, z = box['center']
+                    expected = _WRIST_TURN @ np.array([x, mirror * y, z])
+                    assert boxes[f'{pad}_{part}'] == pytest.approx(expected, abs=1e-6)
 
 
 def test_the_arms_at_their_initial_joints_do_not_touch_the_plate_or_the_stand(scene):

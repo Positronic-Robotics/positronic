@@ -1,0 +1,186 @@
+{
+ "schema": "yambox_scene_layout/1",
+ "task": "bottles-in-bin",
+ "episode": "271026_vladimir-3_a1_e1",
+ "source": "s3://inference/internal/271026/vladimir-3/attempts/1/episodes/000000000000/000000000001",
+ "prompt": "put the plastic bottles in the bin",
+ "frame": "yam_spec robot root (base_plate bottom centre): x forward, y to the left arm, z up; metres",
+ "quat_order": "wxyz",
+ "table": {
+  "top_z": 0.0,
+  "x_range": [
+   0.039,
+   1.13
+  ],
+  "y_range": [
+   -0.605,
+   0.61
+  ],
+  "thickness": 0.03
+ },
+ "floor_z": -0.75,
+ "walls": [
+  {
+   "name": "wall_back",
+   "center": [
+    1.15,
+    0.0,
+    0.5
+   ],
+   "size": [
+    0.02,
+    2.6,
+    2.6
+   ]
+  },
+  {
+   "name": "wall_right",
+   "center": [
+    0.45,
+    -0.625,
+    0.5
+   ],
+   "size": [
+    1.4,
+    0.02,
+    2.6
+   ]
+  }
+ ],
+ "objects": [
+  {
+   "name": "bottle_1",
+   "model": "water_bottle",
+   "pos": [
+    0.1508,
+    0.163,
+    0.0458
+   ],
+   "quat": [
+    0.706894,
+    -0.01736,
+    0.706894,
+    0.01736
+   ],
+   "pick": {
+    "axis": [
+     [
+      445,
+      447.5
+     ],
+     [
+      446,
+      337.5
+     ]
+    ]
+   },
+   "fit": {
+    "picked_length_m": 0.3091,
+    "model_length_m": 0.32
+   }
+  },
+  {
+   "name": "bottle_2",
+   "model": "water_bottle",
+   "pos": [
+    0.1484,
+    0.0007,
+    0.0458
+   ],
+   "quat": [
+    0.706877,
+    0.018037,
+    0.706877,
+    -0.018037
+   ],
+   "pick": {
+    "axis": [
+     [
+      515,
+      447.5
+     ],
+     [
+      513.5,
+      336.5
+     ]
+    ]
+   },
+   "fit": {
+    "picked_length_m": 0.3095,
+    "model_length_m": 0.32
+   }
+  },
+  {
+   "name": "bottle_3",
+   "model": "water_bottle",
+   "pos": [
+    0.1469,
+    -0.0922,
+    0.0458
+   ],
+   "quat": [
+    0.706094,
+    0.03783,
+    0.706094,
+    -0.03783
+   ],
+   "pick": {
+    "axis": [
+     [
+      552.5,
+      447.5
+     ],
+     [
+      550,
+      336.5
+     ]
+    ]
+   },
+   "fit": {
+    "picked_length_m": 0.3092,
+    "model_length_m": 0.32,
+    "moved_apart_m": 0.007
+   }
+  },
+  {
+   "name": "tote",
+   "model": "grey_tote",
+   "pos": [
+    0.679,
+    0.0466,
+    0.0
+   ],
+   "quat": [
+    0.719571,
+    0.0,
+    0.0,
+    0.694419
+   ],
+   "pick": {
+    "corners": [
+     [
+      405,
+      187.5
+     ],
+     [
+      575,
+      187.5
+     ],
+     [
+      387.5,
+      277.5
+     ],
+     [
+      592.5,
+      272.5
+     ]
+    ]
+   },
+   "fit": {
+    "rim_far_m": 0.5275,
+    "rim_near_m": 0.5,
+    "rim_depth_m": 0.3757
+   }
+  }
+ ]
+}
