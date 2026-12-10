@@ -44,7 +44,7 @@ from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from . import chain_log
 from .arm_to_arm import Claim
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
-from .grasp import DEFAULT_GRASP, Grasp, GraspTuning, GripperCloseMode
+from .grasp import DEFAULT_GRASP, Grasp, GraspTuning, GripperCloseMode, ModeGrasp, capped_target
 from .guard import ArmToArmGuard, SharedSpace, YamGuard, yam_box
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import YamKinematics
@@ -218,17 +218,23 @@ class _GripperSettings:
 
 
 def _limit_gripper(
-    chain: Any, channel: str, grasp_tuning: GraspTuning, settings: Callable[[], _GripperSettings]
+    chain: Any,
+    channel: str,
+    grasp_tuning: GraspTuning | None,
+    settings: Callable[[], _GripperSettings],
+    now: Callable[[], float] = time.monotonic,
 ) -> None:
     """Limit the closing torque that the P-D loop of the gripper motor asks for, in each ``update`` of i2rt's hardware
     ``chain``, after its gripper force limiter. The force cap is the torque at which that limiter holds a stalled
-    gripper with the ``force_cap_n`` of ``settings()``; None sets no cap. A ``Grasp`` caps the torque in the close mode
-    of ``settings()``, as ``Grasp.target`` states. The arm motors and an opening gripper keep the commands of i2rt. A
-    ``chain_log.CloseLog`` logs each close.
+    gripper with the ``force_cap_n`` of ``settings()``; None sets no cap. A ``ModeGrasp`` closes in the close mode of
+    ``settings()``, as ``ModeGrasp.target`` states, and reads a touch with ``grasp_tuning``, or with ``DEFAULT_GRASP``
+    where it is None. In ``GripperCloseMode.CAPPED`` with no ``grasp_tuning``, the cap acts at all times. With one, a
+    ``Grasp`` on the clock ``now`` also limits the close rate, and caps the torque as ``Grasp.target`` states. The arm
+    motors and an opening gripper keep the commands of i2rt. A ``chain_log.CloseLog`` logs each close.
 
-    The control thread of i2rt calls ``settings`` once per update. A chain that reports no gripper force limit, such as
-    i2rt's sim chain, has no limiter and keeps the commands of i2rt. A chain that lacks a member of ``_GripperLoop``
-    raises before anything changes.
+    The control thread of i2rt calls ``settings`` and ``now`` once per update. A chain that reports no gripper force
+    limit, such as i2rt's sim chain, has no limiter and keeps the commands of i2rt. A chain that lacks a member of
+    ``_GripperLoop`` raises before anything changes.
     """
     with _chain_call():
         info = chain.get_robot_info()
@@ -240,8 +246,10 @@ def _limit_gripper(
         )
     gripper, (closed, opened) = info[_GRIPPER_INDEX], info[_GRIPPER_LIMITS]
     closing = np.sign(closed - opened)  # the sign of a closing move in motor radians
-    grasp = Grasp(grasp_tuning, closing)
-    close_log = chain_log.CloseLog(channel, closing, grasp_tuning)
+    grasp = None if grasp_tuning is None else Grasp(grasp_tuning, closing, abs(opened - closed))
+    touch_tuning = DEFAULT_GRASP if grasp_tuning is None else grasp_tuning
+    mode_grasp = ModeGrasp(touch_tuning, closing)
+    close_log = chain_log.CloseLog(channel, closing, touch_tuning)
     *_, force_to_torque = info[_GRIPPER_TYPE].get_gripper_limiter_params(info[_ARM_TYPE])
     send = chain._update_joint_state
 
@@ -255,9 +263,15 @@ def _limit_gripper(
         if newtons is not None:
             cap_nm = force_to_torque(gripper_force=newtons, current_angle=q) + _GRIPPER_FRICTION_NM
         feedforward = motor_torques[gripper] + kd * joint_commands.vel[gripper]
+        feedforward_and_damping = motor_torques[gripper] + kd * (joint_commands.vel[gripper] - dq)
         effort = float(readings.eff[gripper])
-        target = grasp.target(gripper_settings.close_mode, q, dq, request, effort, kp, kd, feedforward, cap_nm)
-        close_log.take(grasp, newtons, q, dq, effort, request)
+        if grasp is None:
+            capped = capped_target(closing, q, request, kp, feedforward_and_damping, cap_nm)
+        else:
+            capped = grasp.target(now(), q, dq, request, effort, kp, feedforward_and_damping, cap_nm)
+        mode = gripper_settings.close_mode
+        target = mode_grasp.target(mode, q, dq, request, effort, kp, kd, feedforward, cap_nm, capped)
+        close_log.take(mode_grasp, newtons, q, dq, effort, request)
         if target != request:
             joint_commands.pos[gripper] = target
             chain._last_gripper_command_qpos = joint_commands.pos[gripper]  # the limiter reads the target sent
@@ -372,7 +386,7 @@ class _Arm(DriverRun[command.CommandType]):
         ee_mass: float | None,
         gripper_settings: _GripperSettings,
         take_gripper_settings: Callable[[], _GripperSettings],
-        grasp_tuning: GraspTuning,
+        grasp_tuning: GraspTuning | None,
         guard: YamGuard | None,
         arm_to_arm: ArmToArmGuard | None,
         heat_limits: HeatLimits,
@@ -438,7 +452,8 @@ class _Arm(DriverRun[command.CommandType]):
             meta[roboarm_keys.GRIPPER_FORCE_CAP] = gripper.force_cap_n
             meta[roboarm_keys.GRIPPER_CLOSE_MODE] = gripper.close_mode.value
             meta[roboarm_keys.GRIPPER_STALL_FORCE_LIMIT] = float(info[_LIMIT_GRIPPER_EFFORT])
-            meta[roboarm_keys.GRIPPER_GRASP_TUNING] = asdict(self._grasp_tuning)
+            tuning = self._grasp_tuning
+            meta[roboarm_keys.GRIPPER_GRASP_TUNING] = None if tuning is None else asdict(tuning)
         if _USE_COULOMB_FRICTION in info:
             meta[roboarm_keys.USE_COULOMB_FRICTION] = bool(info[_USE_COULOMB_FRICTION])
             meta[roboarm_keys.COULOMB_FRICTION] = np.asarray(info[_COULOMB_FRICTION], np.float64).tolist()
@@ -1062,7 +1077,7 @@ class Robot(pimm.ControlSystem):
         park_after_idle_s: float | None = 60.0,
         park_tuning: SettleTuning = PARK_SETTLE,
         move_tuning: SettleTuning = MOVE_SETTLE,
-        grasp_tuning: GraspTuning = DEFAULT_GRASP,
+        grasp_tuning: GraspTuning | None = None,
         gripper_force_cap_n: float | None = None,
         gripper_close_mode: GripperCloseMode = GripperCloseMode.CAPPED,
         box: 'sk.Box | None' = None,
@@ -1080,14 +1095,18 @@ class Robot(pimm.ControlSystem):
             None disables idle parking; the driver still parks on shutdown.
         :param park_tuning: How the park settles on this arm.
         :param move_tuning: How a blocking ``sync_move`` settles on this arm. Streamed commands are not settled.
-        :param grasp_tuning: How the gripper reads a touch of an object on this arm. The arm meta names it. i2rt's sim
-            chain does not run a grasp tuning.
+        :param grasp_tuning: How the gripper closes on an object on this arm. With None, a ``GripperCloseMode.CAPPED``
+            close finds no touch, and the other modes read a touch with ``DEFAULT_GRASP``. With None and no force cap, a
+            ``CAPPED`` close runs at the rate of i2rt. i2rt's sim chain does not run a grasp tuning.
         :param gripper_force_cap_n: The cap in newtons on the force that the gripper closes with, until the
-            ``gripper_force_cap_n`` input carries another cap. The close mode sets when it acts. The cap acts at the
-            state of the last reply, and the motor runs ahead of that state. So in ``GripperCloseMode.CAPPED``, a capped
-            close is slower than an uncapped close, and a lower cap above 0 closes slower. None or 0 sets no force cap.
-            i2rt's own limiter still holds a stalled gripper with its force limit, which the arm meta names. i2rt's sim
-            chain runs no cap.
+            ``gripper_force_cap_n`` input carries another cap. In ``GripperCloseMode.CAPPED`` without a
+            ``grasp_tuning``, it acts at all times. With one, it acts in the launch of a close, after a touch, and while
+            the target rests before a touch. The arm meta names that tuning. The cap acts at the state of the last
+            reply, and the motor runs ahead of that state. So without a ``grasp_tuning``, a capped close is slower than
+            an uncapped close, and a lower cap above 0 closes slower. None or 0 sets no force cap, but a
+            ``grasp_tuning`` still caps the launch of a ``CAPPED`` close at its ``touch_effort_nm``. The other modes
+            cap the force after a touch. i2rt's own limiter still holds a stalled gripper with its force limit, which
+            the arm meta names. i2rt's sim chain runs no cap.
         :param gripper_close_mode: How the gripper closes, until the ``gripper_close_mode`` input carries another
             mode. A close keeps the mode that is in force when it starts. The arm meta names the mode in force.
         :param box: The sides of the work space in the world frame. The guard keeps each command inside them, and the

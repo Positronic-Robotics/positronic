@@ -131,7 +131,7 @@ def trossen(robot_arm, cameras):
         keys.LEFT_ARM: positronic.cfg.hardware.roboarm.yam_move_tuning,
         keys.RIGHT_ARM: positronic.cfg.hardware.roboarm.yam_move_tuning,
     },
-    grasp_tuning=dict.fromkeys(keys.BIMANUAL_ARMS, positronic.cfg.hardware.roboarm.yam_grasp_tuning),
+    grasp_tuning={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
     box={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
     # World-frame arm-base mount positions of the sim scene the training data uses: the arms at (0.30, ±0.305),
     # facing +x, on the 0.011 base plate of the 0.30 tabletop. z is 9.5mm below the top of the plate: the base frame
@@ -158,7 +158,7 @@ def yam_bimanual(
     park_after_idle_s: float | None,
     park_tuning: dict[str, 'SettleTuning'],
     move_tuning: dict[str, 'SettleTuning'],
-    grasp_tuning: dict[str, 'GraspTuning'],
+    grasp_tuning: dict[str, 'GraspTuning | None'],
     box: dict[str, 'sk.Box | None'],
 ):
     """Real bimanual i2rt YAM on two CAN chains.
@@ -170,8 +170,8 @@ def yam_bimanual(
     frame the training data uses; static_meta records the mount of every arm built, keyed by the joint
     signal that drives it. ``compensation[side]`` is the gravity model and the friction that i2rt adds to the PD of
     that arm. ``gripper_force_cap_n`` is the force cap of both grippers, and ``grasp_tuning[side]`` is how the gripper
-    of that arm reads a touch of an object (see ``yam.Robot``). ``box[side]`` is the workspace box of that arm in the
-    world frame, and None runs no guard. Each arm's meta carries the settings that its chain reports.
+    of that arm closes on an object (see ``yam.Robot``). ``box[side]`` is the workspace box of that arm in the world
+    frame, and None runs no guard. Each arm's meta carries the settings that its chain reports.
     """
     from positronic import geom
     from positronic.drivers.roboarm.yam import driver as yam_driver
@@ -259,6 +259,7 @@ yam_bimanual_yambox = yam_bimanual.override(
             ),
         ),
     ),
+    grasp_tuning=dict.fromkeys(keys.BIMANUAL_ARMS, positronic.cfg.hardware.roboarm.yam_grasp_tuning),
     gripper_force_cap_n=20.0,
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.yambox_zed_x_top.override(resolution='svga', fps=30),

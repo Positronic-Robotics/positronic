@@ -25,7 +25,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
-from .grasp import Grasp, GraspTuning
+from .grasp import GraspTuning, ModeGrasp
 
 logger = logging.getLogger(__name__)
 
@@ -679,7 +679,7 @@ def _log_close(channel: str, close: _Close) -> None:
     )
 
 
-_CLOSE_WINDOW_S = 3.0  # the time from its start that the line of a close covers at most; a capped close takes 2.2 s
+_CLOSE_WINDOW_S = 3.0  # the time from its start that the line of a close covers at most
 _CLOSE_LEAD_RAD = 0.1  # a close starts where the request leads the motor by this, about 1.5 mm of jaw
 
 
@@ -688,9 +688,10 @@ class CloseLog:
 
     A close starts where the request leads the motor by ``_CLOSE_LEAD_RAD``, and its line covers it until its grasp
     stops closing or ``_CLOSE_WINDOW_S`` passes. The line gives the mode and the force cap of the close, the time to the
-    touch that the grasp reads, and the time to the first stand after the motor moved. It gives the peak speed, and the
-    peak effort from the peak speed on: a motor that speeds up spends its effort on its own inertia. It gives the peak
-    of ``Grasp.speed_drop`` before the touch. It also gives the RMS of the speed at rest since the close before: the
+    touch that the grasp reads, and the time to the first stand after the motor moved. The grasp reads a touch by the
+    rules of its mode, and a ``CAPPED`` close by the rules of ``FAST_TO_TOUCH``. It gives the peak speed, and the peak
+    effort from the peak speed on: a motor that speeds up spends its effort on its own inertia. It gives the peak of
+    ``ModeGrasp.speed_drop`` before the touch. It also gives the RMS of the speed at rest since the close before: the
     readings where the grasp does not close, the request stays put, and the motor is within ``open_margin_rad`` of it.
 
     ``take`` only does arithmetic, and the reporter writes the line. A ``take`` that fails stops the log and raises
@@ -709,7 +710,7 @@ class CloseLog:
         self._rest_readings = 0
         self._failed = False
 
-    def take(self, grasp: Grasp, cap_n: float | None, q: float, dq: float, effort: float, request: float) -> None:
+    def take(self, grasp: ModeGrasp, cap_n: float | None, q: float, dq: float, effort: float, request: float) -> None:
         """Take the update with the motor at ``q``, speed ``dq`` and ``effort``, and ``request`` sent to ``grasp``."""
         if self._failed:
             return
@@ -720,7 +721,7 @@ class CloseLog:
             self._failed = True
             logger.exception(f'The close log of CAN chain {self._channel} failed, and it records nothing more')
 
-    def _take(self, grasp: Grasp, cap_n: float | None, q: float, dq: float, effort: float, request: float) -> None:
+    def _take(self, grasp: ModeGrasp, cap_n: float | None, q: float, dq: float, effort: float, request: float) -> None:
         now = time.monotonic()
         closing_sign = self._closing_sign
         close = self._close
@@ -740,13 +741,13 @@ class CloseLog:
             self._take_close(close, now - close.started_at, grasp, closing_sign * dq, closing_sign * effort)
         self._last_request = request
 
-    def _begin(self, now: float, grasp: Grasp, cap_n: float | None) -> _Close:
+    def _begin(self, now: float, grasp: ModeGrasp, cap_n: float | None) -> _Close:
         rest_rms = math.sqrt(self._rest_sum_sq / self._rest_readings) if self._rest_readings else None
         close = _Close(now, time.time(), grasp.mode.value, cap_n, rest_rms, self._rest_readings)
         self._rest_sum_sq, self._rest_readings = 0.0, 0
         return close
 
-    def _take_close(self, close: _Close, seconds: float, grasp: Grasp, speed: float, effort: float) -> None:
+    def _take_close(self, close: _Close, seconds: float, grasp: ModeGrasp, speed: float, effort: float) -> None:
         """Take a reading of ``close`` at ``seconds`` from its start, with the closing ``speed`` and ``effort``."""
         close.readings += 1
         close.seconds = seconds

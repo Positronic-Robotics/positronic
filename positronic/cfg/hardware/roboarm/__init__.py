@@ -200,7 +200,7 @@ def yam_box(sides: dict[str, Side], **margins: float) -> 'sk.Box':
     park_after_idle_s=60.0,
     park_tuning=yam_park_tuning,
     move_tuning=yam_move_tuning,
-    grasp_tuning=yam_grasp_tuning,
+    grasp_tuning=None,
     gripper_force_cap_n=None,
     box=None,
 )
@@ -212,7 +212,7 @@ def yam(
     park_after_idle_s: float | None,
     park_tuning: 'SettleTuning',
     move_tuning: 'SettleTuning',
-    grasp_tuning: 'GraspTuning',
+    grasp_tuning: 'GraspTuning | None',
     gripper_force_cap_n: float | None,
     box: 'sk.Box | None',
 ):
