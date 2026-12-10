@@ -145,8 +145,7 @@ def _read_frame(conn: socket.socket) -> int | None:
 
 
 def _answer_after_unanswered_pings(conn: socket.socket) -> None:
-    """Open the session, read pings and answer none of them, then send one message: a server that answers a ping
-    only when it reads its next message."""
+    """Open the session, read pings and answer none of them, then send one message."""
     _answer_the_upgrade(conn)
     pings = 0
     while pings < _UNANSWERED_PINGS:
