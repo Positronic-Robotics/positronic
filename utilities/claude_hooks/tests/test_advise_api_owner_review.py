@@ -78,7 +78,12 @@ def check_run(monkeypatch):
 @pytest.mark.parametrize('tool', ['Edit', 'MultiEdit', 'Write'])
 @pytest.mark.parametrize(
     'path',
-    ['pimm/world.py', 'positronic/policy/base.py', 'positronic/policy/codecs/base.py', 'positronic/eval/__init__.py'],
+    [
+        'pimm/world.py',
+        'policy/positronic_policy/base.py',
+        'policy/positronic_policy/codecs/base.py',
+        'positronic/eval/__init__.py',
+    ],
 )
 def test_an_edit_of_a_guarded_file_gets_the_advice(tool, path):
     text = advise.advice(edit(str(advise.REPO_ROOT / path), tool=tool))

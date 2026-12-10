@@ -17,6 +17,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from positronic_policy import executor as executor_module
 from pydantic import ValidationError
 
 import pimm
@@ -49,7 +50,6 @@ from positronic.eval import keys as eval_keys
 from positronic.geom import Rotation, Transform3D
 from positronic.policy import control
 from positronic.policy import dagger as dagger_module
-from positronic.policy import executor as executor_module
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
 from positronic.policy.codecs import ChangeEEFrame, Metadata, PolicyCommandError, SelectObservationFields

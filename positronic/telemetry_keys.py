@@ -11,8 +11,16 @@ and never matches on them; ``positronic.telemetry`` owns the names of what it wr
 machine-load sample's fields, the sidecar file suffixes, the telemetry subdirectory. That is what keeps
 the mechanism domain-blind: it could not hold ``SPAN_EPISODE`` without knowing what an episode is.
 
-The module imports only the stdlib-only env-server writer, so any producer can reach it.
+The module imports only the stdlib-only env-server writer and ``positronic_policy.telemetry_keys``, which holds the
+names that the policy layer writes, so any producer can reach it.
 """
+
+# The names that the policy layer writes, re-exported here.
+from positronic_policy.telemetry_keys import ATTR_CHARGED_MS as ATTR_CHARGED_MS
+from positronic_policy.telemetry_keys import ATTR_CODEC as ATTR_CODEC
+from positronic_policy.telemetry_keys import ATTR_OBS_AGE_MS as ATTR_OBS_AGE_MS
+from positronic_policy.telemetry_keys import SPAN_POLICY_ENCODE as SPAN_POLICY_ENCODE
+from positronic_policy.telemetry_keys import SPAN_POLICY_SUBMIT as SPAN_POLICY_SUBMIT
 
 # ``env.step``/``env.reset`` are owned by the stdlib-only env-server writer — the isolated env interpreter
 # cannot import positronic — and re-exported here for the main process's producers and reduce.
@@ -26,9 +34,6 @@ SPAN_MATERIALIZE = 'materialize'
 SPAN_POLICY_INFER = 'policy.infer'
 SPAN_RECORD_IO = 'record.io'
 
-# Work submitted to a worker; its parent is the processor call that submitted it.
-SPAN_POLICY_SUBMIT = 'policy.submit'
-SPAN_POLICY_ENCODE = 'policy.encode'
 SPAN_POLICY_PREPARE = 'policy.prepare'
 SPAN_WIRE_SEND = 'wire.send'
 SPAN_WIRE_RECV = 'wire.recv'
@@ -76,15 +81,7 @@ ATTR_PASS_FAILED = 'pass.failed'
 # durations and the instants `served.received_ns` and `served.sent_ns`, straight from the answer's own `timing` block.
 ATTR_SERVED_PREFIX = 'served.'
 
-# On `policy.submit`: the age in milliseconds of the newest frame of each camera that the harness reads, the oldest
-# of them, when the call starts. The history frames of a temporal stack do not count.
-ATTR_OBS_AGE_MS = 'obs.age_ms'
-# On `policy.submit`, in a sim that charges server time: the milliseconds of episode time that the call costs. It is the
-# server's own compute time, or the wall time from submission to completion for a call that reports none.
-ATTR_CHARGED_MS = 'charged_ms'
-
-# Which codec a `policy.encode` span timed, and how many bytes the observation took on the wire.
-ATTR_CODEC = 'codec'
+# On a `policy.encode` span: how many bytes the observation took on the wire.
 ATTR_WIRE_BYTES = 'wire.bytes'
 # On `policy.infer`, in milliseconds: from the send to the server's receipt, from the server's send to the receipt, and
 # their sum. The first two hold the offset between the clocks of the client and the server; the sum does not.

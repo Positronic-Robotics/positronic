@@ -1,0 +1,31 @@
+[project]
+name = "positronic-policy"
+# Bumped by the change that edits this distribution. The root pins it exactly at the same version.
+version = "0.1.0"
+description = "The server side of a served Positronic policy: policies, routines, codecs and the executor"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+# No robotics stack, no simulator and no Positronic: a served policy, such as ASPIRE, installs this alone.
+dependencies = [
+    "attrs>=23",
+    "numpy>=1.26",
+    # No-op spans. The SDK that records them is the caller's to install.
+    "opentelemetry-api>=1.42",
+    # The client's floor. No older pydantic is tested.
+    "pydantic>=2.11",
+    # `TypeVar` defaults and `TypeAliasType`.
+    "typing_extensions>=4.12",
+    # The words a policy end and a task use. The root pins it exactly at the same version.
+    "positronic-eval-vocabulary==0.7.7",
+    # The serving session and the spec names. The root pins it exactly at the same version.
+    "positronic-model-server==0.3.17",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+# Hatchling ships the named directory verbatim: `py.typed` and the tests with the modules.
+packages = ["positronic_policy"]

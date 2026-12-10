@@ -24,6 +24,7 @@ COPY client/ client/
 COPY wire/ wire/
 COPY model_server/ model_server/
 COPY vocabulary/ vocabulary/
+COPY policy/ policy/
 COPY evals/ evals/
 ARG EXTRAS=""
 RUN --mount=type=cache,target=/root/.cache/uv \

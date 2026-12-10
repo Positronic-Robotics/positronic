@@ -1,6 +1,5 @@
 """A selector runs named sources on each observation, and a pick rule names the source that drives, or a mix."""
 
-from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
@@ -9,17 +8,16 @@ from functools import partial
 from typing import Any
 
 from attr import evolve
+from positronic_policy.executor import ChildRuntime
 
-from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
-from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry, parse_ee_frames
+from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
 from positronic.policy import control, keys
 from positronic.policy.base import Commands, Obs, Policy, PolicyEnd, PolicyRun, Runtime, Step, policy_end
 from positronic.policy.blend import mix
 from positronic.policy.codecs.geometry import refuse_unstated_pose_commands
-from positronic.policy.executor import ExecutionRuntime
 from positronic.policy.help import AnswerPress, Help, Requests, Withdraw
-from positronic.policy.needs import Needs, UnmetNeeds, joined_needs, stated_needs, unmet
+from positronic.policy.needs import Needs, UnmetNeeds, stated_needs, unmet
 from positronic.utils import merge_compatible
 from positronic.utils.lazy import OverlayMapping
 
@@ -72,27 +70,6 @@ class Mix:
 # drives, or a Mix. Either can name a source that pauses. The mapping is empty when each source that has not ended
 # pauses.
 PickRule = Callable[[Mapping[str, Step]], str | Mix]
-
-
-class ChildRuntime(ExecutionRuntime):
-    """The runtime of a policy that another policy runs, such as a source or a call of ``run_policy``: its own
-    workers, its metadata under its name, the pose frames and the needs that it states in ``meta()`` and as it starts,
-    and the number of calls of each name that ``run_policy`` made on it."""
-
-    def __init__(self, runtime: Runtime, name: str, meta: dict[str, Any]):
-        super().__init__(runtime)
-        self._name = name
-        self.frames = ee_frames(meta)
-        self.needs = stated_needs(meta)
-        self.calls: Counter[str] = Counter()
-
-    def set_metadata(self, name: str, value: Any) -> None:
-        if name == EE_FRAMES:
-            # TODO: Revisit this metadata merge if each pose carries its own frame.
-            self.frames = merge_compatible(self.frames, parse_ee_frames(value))
-        elif name == keys.NEEDS:
-            self.needs = joined_needs(self.needs, Needs.model_validate(value))
-        super().set_metadata(f'{self._name}.{name}', value)
 
 
 class _SourceRuntime(ChildRuntime):

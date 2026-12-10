@@ -7,13 +7,14 @@ Three solvers for reconstructing joint-space targets from recorded EE targets:
 """
 
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import lru_cache, partial
 from typing import Any
 
 import mujoco as mj
 import numpy as np
 from eval_vocabulary.timeline import recording_timeline
+from positronic_policy.frames import stated_frames
 
 from positronic import geom, keys
 from positronic.dataset import transforms
@@ -21,8 +22,7 @@ from positronic.dataset.episode import Episode
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform, FromValue, Group, Identity
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry, parse_ee_frames
-from positronic.eval import keys as eval_keys
+from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
 
 _QUAT = geom.Rotation.Representation.QUAT
 
@@ -128,15 +128,14 @@ def ee_frames(statics) -> dict[str, EEFrame]:
 
     Raise when a ``POSE_SIGNALS`` entry has no frame, or when the carried model has no site that a frame names.
     """
-    frames = parse_ee_frames(statics[roboarm_keys.EE_FRAMES]) if roboarm_keys.EE_FRAMES in statics else {}
-    pose_signals = statics[eval_keys.POSE_SIGNALS] if eval_keys.POSE_SIGNALS in statics else []
-    unstated = [name for name in pose_signals if name not in frames]
-    if unstated:
-        raise ValueError(f'Pose signals {unstated} state no {roboarm_keys.EE_FRAMES} entry')
-    if roboarm_keys.URDF in statics:
-        for frame in frames.values():
-            frame_transform(statics[roboarm_keys.URDF], frame.site, frame.site)
-    return frames
+    return stated_frames(statics, check_frame_sites)
+
+
+def check_frame_sites(urdf: str, frames: Mapping[str, EEFrame]) -> None:
+    """Raise when the model ``urdf`` has no site that a frame of ``frames`` names. ``positronic_policy`` runs it as its
+    ``model_frame_check`` extension."""
+    for frame in frames.values():
+        frame_transform(urdf, frame.site, frame.site)
 
 
 def _moved_signal(episode: Episode, key: str, move: Callable[[Any], Any]) -> Any:

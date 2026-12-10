@@ -6,7 +6,7 @@ import pytest
 
 from utilities import check_workspace_version_bump as gate
 
-CLIENT, EVALS, WIRE, MODEL_SERVER, VOCABULARY = gate.MEMBERS
+CLIENT, EVALS, WIRE, MODEL_SERVER, VOCABULARY, POLICY = gate.MEMBERS
 
 
 def test_a_later_version_is_later():
@@ -157,3 +157,10 @@ def test_model_server_changes_require_its_own_version_and_pin():
     assert gate.shipped_changes([source], MODEL_SERVER) == [source]
     assert gate.shipped_changes([source], WIRE) == []
     assert gate.pinned_version(manifest('positronic-model-server==0.1.0'), MODEL_SERVER.distribution) == '0.1.0'
+
+
+def test_policy_changes_require_its_own_version_and_pin():
+    source = PurePosixPath('policy/positronic_policy/executor.py')
+    assert gate.shipped_changes([source], POLICY) == [source]
+    assert gate.shipped_changes([source], MODEL_SERVER) == []
+    assert gate.pinned_version(manifest('positronic-policy==0.1.0'), POLICY.distribution) == '0.1.0'

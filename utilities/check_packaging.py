@@ -18,6 +18,7 @@ for module_name, source_dir in (
     ('positronic_model_server', root / 'model_server' / 'positronic_model_server'),
     ('eval_vocabulary', root / 'vocabulary' / 'eval_vocabulary'),
     ('positronic_evals', root / 'evals' / 'positronic_evals'),
+    ('positronic_policy', root / 'policy' / 'positronic_policy'),
 ):
     module = importlib.import_module(module_name)
     for module_path in module.__path__:
@@ -33,6 +34,7 @@ CORE_PACKAGES = [
     'positronic.policy',
     'positronic.utils',
     'positronic.geom',
+    'positronic_policy',
 ]
 
 SKIP_PARTS = {'tests', 'vendors'}

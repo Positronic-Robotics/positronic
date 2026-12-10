@@ -7,6 +7,7 @@ import numpy as np
 from eval_vocabulary.timeline import recording_timeline
 from positronic_model_server import changes_only
 from positronic_model_server.spec import ARGS, NAME, VERSION
+from positronic_policy.codecs.observation import SelectObservationFields as SelectObservationFields
 
 from positronic import keys
 from positronic.dataset import Signal, transforms
@@ -28,21 +29,6 @@ def bimanual_joints_state(data: dict[str, Any]) -> np.ndarray:
         state.append(np.asarray(data[f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.JOINTS_SUFFIX}']).reshape(-1))
         state.append(np.asarray(data[keys.arm_channel(keys.GRIP, arm)], dtype=np.float32).reshape(-1))
     return np.concatenate(state).astype(np.float32)
-
-
-class SelectObservationFields(Codec):
-    """Select and rename literal input fields; contribute no decoded commands."""
-
-    WIRE_NAME = 'select_observation_fields'
-
-    def __init__(self, mapping: dict[str, str]):
-        self._mapping = dict(mapping)
-
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
-        return {name: data[source] for name, source in self._mapping.items()}
-
-    def to_spec(self):
-        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'mapping': dict(self._mapping)}}
 
 
 FieldComparator = Callable[[Any, Any], bool]

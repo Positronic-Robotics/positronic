@@ -21,6 +21,7 @@ on:
       - wire/**
       - model_server/**
       - vocabulary/**
+      - policy/**
       - evals/**
       - .github/workflows/docker-serve-flux3-action.yaml
       - .github/workflows/docker-serve-image.yaml

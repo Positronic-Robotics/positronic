@@ -2,10 +2,10 @@
 # The ASPIRE example as a policy image the platform can run. docs/submit-a-policy-image.md says what the platform
 # requires of an image and how to test it; aspire/README.md gives the commands.
 #
-# It builds from the checkout, so the image has the `positronic` of this checkout.
+# It builds from the checkout, so the image has the `positronic-policy` of this checkout. It does not install
+# `positronic`: ASPIRE needs only the policy layer, the model server and the platform client.
 #
-# The base is a Python 3.13 image with uv. It needs no libgl1: the core of positronic installs
-# opencv-python-headless, and with no extra, no opencv-python, whose cv2 loads libGL.
+# The base is a Python 3.13 image with uv. It needs no libgl1: nothing in the image installs OpenCV.
 FROM ghcr.io/astral-sh/uv:python3.13-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
@@ -14,9 +14,15 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /positronic
 COPY . .
-# ASPIRE is outside the workspace, so it installs after the locked sync. The sync installed `positronic` from this
-# checkout already, so the install keeps it and adds only the other dependencies of `aspire/pyproject.toml`.
-RUN uv sync --locked --python 3.13 --no-dev && uv pip install ./aspire && uv cache clean
+# The locked sync installs `positronic-policy` and its dependencies from this checkout, and nothing else of the
+# workspace. ASPIRE is outside the workspace, so it installs after the sync, with the versions of the lock as
+# constraints. Its `pyproject.toml` names the members by path, so the install keeps what the sync installed and adds
+# the platform client, configuronic and uvicorn.
+RUN uv sync --locked --python 3.13 --no-dev --package positronic-policy \
+ && uv export --locked --no-dev --no-emit-workspace --no-hashes --no-annotate --no-header \
+      --output-file /tmp/locked-requirements.txt > /dev/null \
+ && uv pip install --constraint /tmp/locked-requirements.txt ./aspire \
+ && rm /tmp/locked-requirements.txt && uv cache clean
 
 EXPOSE 8000
 

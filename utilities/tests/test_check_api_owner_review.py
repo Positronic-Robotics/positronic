@@ -319,11 +319,14 @@ def test_each_class_in_the_config_exists_in_this_repository():
     sources = {}
     for module in modules:
         parts = module.split('.')
+        # A workspace member, such as `policy/`, holds its package one level down.
+        top = next(path for path in (gate.REPO_ROOT / parts[0], *gate.REPO_ROOT.glob(f'*/{parts[0]}')) if path.is_dir())
+        prefix = top.parent.relative_to(gate.REPO_ROOT)
         for depth in range(1, len(parts)):
-            init = Path(*parts[:depth], '__init__.py')
+            init = prefix / Path(*parts[:depth], '__init__.py')
             sources[init.as_posix()] = (gate.REPO_ROOT / init).read_bytes()
-        path = Path(*parts).with_suffix('.py')
-        path = path if (gate.REPO_ROOT / path).exists() else Path(*parts, '__init__.py')
+        path = prefix / Path(*parts).with_suffix('.py')
+        path = path if (gate.REPO_ROOT / path).exists() else prefix / Path(*parts, '__init__.py')
         sources[path.as_posix()] = (gate.REPO_ROOT / path).read_bytes()
     index = gate.Index(sources)
     every_dataclass = [ref for ref in config.guarded_classes if ref.qualname == gate.EVERY_DATACLASS]

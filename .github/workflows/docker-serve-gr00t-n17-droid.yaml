@@ -22,6 +22,7 @@ on:
       - wire/**
       - model_server/**
       - vocabulary/**
+      - policy/**
       - evals/**
       - .github/workflows/docker-serve-gr00t-n17-droid.yaml
       - .github/workflows/docker-serve-image.yaml

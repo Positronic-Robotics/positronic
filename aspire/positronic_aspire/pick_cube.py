@@ -3,11 +3,11 @@
 from collections.abc import Callable
 from typing import Any
 
-from positronic import geom
-from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Runtime, Step
-from positronic.policy.needs import Needs
-from positronic.policy.routines import OperatorAnswer, OperatorControl, ask, joined_meta, run_policy, wait_for
-from positronic.utils import check_finite_positive
+from positronic_policy import geom
+from positronic_policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Runtime, Step
+from positronic_policy.needs import Needs
+from positronic_policy.routines import OperatorAnswer, OperatorControl, ask, joined_meta, run_policy, wait_for
+from positronic_policy.utils import check_finite_positive
 
 GRASP = 'Grasp the cube'
 HELD = 'Is the cube in the gripper?'

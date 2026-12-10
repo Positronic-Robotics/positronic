@@ -1,7 +1,8 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from enum import StrEnum
 from typing import Any
+
+from positronic_policy.executor import InferenceCharge as InferenceCharge
 
 import pimm
 from positronic.dataset.serializers import Serializer
@@ -94,18 +95,6 @@ class Embodiment:
     # The input of each device that moves to a park pose after a time with no command while the input is True.
     # Each input is False from the ready call of an episode until the harness answers the call, and True after.
     idle_park_inputs: tuple[pimm.ControlSystemReceiver[bool], ...] = ()
-
-
-class InferenceCharge(StrEnum):
-    """What a model call costs a simulated episode on its clock."""
-
-    # The world holds still until the call answers, so the call costs no episode time.
-    NONE = 'none'
-    # The wall time the call took, with every wait on its way: the network and a queue at a shared server.
-    WALL = 'wall'
-    # The time the server reports it computed for the call, without its wait for a slot that other sessions hold.
-    # A call that reports no server time costs its wall time.
-    SERVER = 'server'
 
 
 @dataclass
