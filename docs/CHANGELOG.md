@@ -2,10 +2,27 @@
 
 ## [Unreleased]
 
+## [0.4.14] - 2026-12-10
+
+This release publishes `positronic-platform-client` 0.47.54, and `positronic` requires that version. A `TaskRef` accepts the task id of a simulator catalogue. `eval_vocabulary.verdict.verdict_of` returns the verdict that counts for an episode. A remote run stops before the first command when the rollout lacks an observation that its server needs, and the policy gets the workspace box of each arm in each observation. A websocket session stays open when its server does not answer a ping. A MolmoSpaces eval runs sets of episodes with settings of their own, and a RoboLab eval takes a robot from another package. A guard keeps the Franka, Trossen and YAM arms in a workspace box, and the Trossen WidowX AI arm has a driver. The yambox station can run with RealSense D405 cameras. The WebXR server takes data only from a paired client. The LeRobot and Lance exports keep the last step of each episode.
+
+| Distribution | Version |
+|---|---|
+| `positronic-platform-client` | 0.47.54 |
+| `positronic-evals` | 0.2.28 |
+| `positronic-eval-vocabulary` | 0.7.8 |
+| `positronic-model-server` | 0.3.19 |
+| `positronic-wire` | 0.12.12 |
+
+### Platform client
+- A `TaskRef` accepts the task id of a simulator catalogue in the form that the simulator gives it, for example `ToyInBinTask` or `ball_tray_balancing`. An id is one or more segments, joined by single slashes. A segment starts with an ASCII letter or digit, and holds only ASCII letters, digits, `.`, `-` and `_`. The client refuses a space, an empty, `.` or `..` segment, a character such as `?`, `#`, `:` or `\`, and a non-ASCII character. A rig task id stays valid. `positronic-platform-client` goes to 0.47.54 ([#1678](https://github.com/Positronic-Robotics/positronic/pull/1678))
+
 ### Data
+- `eval_vocabulary.verdict.verdict_of` returns the verdict that counts for an episode: its outcome and its item count. It reads the final label `eval.final_label`, else the provisional verdict `eval.provisional_verdict`, else the operator's `eval.outcome`. `python -m positronic.cfg.verdict` prints the verdict of each episode of a dataset, and its `dataset` config adds the verdict to each episode ([The verdict that counts](../vocabulary/README.md#the-verdict-that-counts)). `positronic-eval-vocabulary` goes to 0.7.8
 - A scalar or vector signal casts a later value to the type of its first value when both are floats, or both are integers of the same signedness. A policy whose joint targets change between float32 and float64, or whose grip changes between a numpy float and a Python float, records one type and does not stop the episode. A value of another kind, or an integer outside the first type, still raises `ValueError`
 
 ### Inference
+- A session of the `websocket`, `websocket_tls` and `websocket_unix` wires stays open when its server does not answer a ping. The client still pings every 20 s, from a thread of the connection, so a late pong does not change the interval. Before, the library closed a session with `1011 keepalive ping timeout` when a pong came 20 s late. So a server that answers a ping only on its next message lost a session in which the client sent no call for 20 s. Now the next call finds a server that went silent while no call waited. A `recv` given a `timeout` raises `TimeoutError` at that bound, and a `recv` with no `timeout` waits until the connection closes. `InferenceSession` reconnects before its first answer only on `PeerDisconnected`. So a server that went silent before the first call fails that call at the infer timeout. `modal_websocket_tls` parks a session only after `PeerDisconnected`, so a silent drop now ends the Modal session. `positronic-wire` goes to 0.12.12, and `positronic-model-server` goes to 0.3.19
 - A remote run stops before the first command with `UnmetNeeds` when the rollout lacks an observation that the server needs. The run writes the needs that its server and the declared client stack state to the episode metadata as `needs`. The harness and a selector check them on the first observation, as they check the needs of `meta()`. A `Sequential`, a server and a run join statements of needs: each observation and helper once, and the pause when any states it. A `Sequential` no longer refuses a second `needs` entry. Codecs composed with `|` or `&` still refuse it. A server `needs` entry that the client cannot read fails the run with `PolicyCommandError`. A selector raises `ValueError` when a run writes the pause and the `meta()` of its source does not state it ([What a policy needs](../positronic/policy/docs/needs.md#the-check-in-a-run))
 - The policy gets `workspace_bounds` in each observation on a rig whose arm holds a workspace box: the box of each arm, keyed by its joint signal, as the static meta of the episode holds it. The key is not a recorded signal. A rig with no box sends no such key. `python -m positronic.offboard.replay_episode` sends the box of the static meta of the episode in the same key ([Connect your model](connect-your-model.md#observation-client--server)).
 - `RoboarenaClient` and `RoboarenaPolicy` take `infer_timeout`, the seconds that the send and the answer of one inference call wait together. The default stays `INFER_TIMEOUT_S` (120 s). A caller can now bound a call to a roboarena server as it bounds a call of `RemotePolicy`, so a server that stops answering fails the call by that bound.
