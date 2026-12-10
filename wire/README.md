@@ -74,7 +74,7 @@ leaves out on the members that carry one.
   `FORBIDDEN` retries a few times, `FINAL` surfaces at once.
   `websocket`, `websocket_tls` and `websocket_unix` ping a session every 20 s, so a proxy keeps a quiet
   connection open. A missed pong does not close the session. So the next call finds a server that went
-  silent while no call waited, and only a `recv` given a `timeout` ends that wait. `modal_websocket_tls`
+  silent while no call waited. A `recv` given a `timeout` ends that wait at its bound. `modal_websocket_tls`
   dials `websocket_tls`, and it parks a session only after `PeerDisconnected`. So a silent drop ends its
   Modal session at the timeout of the call.
 - `probe(address, headers, open_timeout)` — whether a server answers at the address, without opening
