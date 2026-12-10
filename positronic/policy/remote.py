@@ -35,6 +35,7 @@ from .codecs import PolicyCommandError
 from .codecs.action import JointPositionAction
 from .compatibility import from_v1_spec
 from .executor import ExecutionRuntime, report_server_time
+from .needs import joined_needs_entry
 from .spec import from_spec
 
 
@@ -168,11 +169,9 @@ class RemotePolicy(Policy):
     connection, and the run waits for that close only up to a bound. The declared stack determines when client
     codecs run. ``meta`` holds only the client's own values. Each run records the server's values in the episode
     metadata before its first yield, with the frames that the server and its declared stack state as ``EE_FRAMES``,
-    and the ID of the session that serves the episode as ``SESSION_ID``. A server that states usage gives the totals
-    of its latest answer as ``USAGE``.
-    ``wait_for_server`` waits for the server without a session. A caller that starts a run itself may pass it
-    ``cancelled`` (``runtime.start(policy, cancelled=...)``), which ends the session opening as
-    ``InferenceClient.new_session`` reads it: the run then raises ``SessionOpeningCancelled``.
+    the needs that they state as ``NEEDS``, and the ID of the session that serves the episode as ``SESSION_ID``. A
+    server that states usage gives the totals of its latest answer as ``USAGE``.
+    ``wait_for_server`` waits for the server without a session.
     """
 
     def __init__(
@@ -225,18 +224,22 @@ class RemotePolicy(Policy):
         if run is not None:
             run.close()
 
-    def run(self, runtime: Runtime, cancelled: cabc.Callable[[], bool] | None = None) -> PolicyRun:
-        session = self._client.new_session(cancelled=cancelled)
+    def run(self, runtime: Runtime, /, *args: Any, **kwargs: Any) -> PolicyRun:
+        session = self._client.new_session(args=args, kwargs=kwargs)
+        del args, kwargs
         execution = None
         run = None
         try:
             try:
                 server_meta = dict(session.metadata)
                 stack = declared_stack(server_meta, session.protocol_version)
-                execution = ExecutionRuntime(runtime, max_in_flight=1 if stack.ordered else session.max_in_flight)
+                execution = ExecutionRuntime(runtime, max_in_flight=session.max_in_flight)
                 stack_meta = dict(stack.meta())
-                # The declared stack runs on this client under every protocol, so its frames count for each server.
+                # The declared stack runs on this client under every protocol, so its frames and its needs count for
+                # each server.
                 stack_frames = stack_meta.pop(roboarm_keys.EE_FRAMES, {})
+                needs = joined_needs_entry(server_meta, stack_meta)
+                stack_meta.pop(policy_keys.NEEDS, None)
                 client_meta = stack_meta if session.protocol_version is ProtocolVersion.V3 else {}
                 # Either side of the server's deployment may state the frames, so the run records both as one entry
                 # keyed by pose signal.
@@ -248,7 +251,7 @@ class RemotePolicy(Policy):
                 raise
             except Exception as e:
                 raise PolicyCommandError(f'This client cannot use the metadata that the server states: {e!r}') from e
-            episode_meta: dict[str, Any] = {**client_meta, policy_keys.SERVER: server_meta}
+            episode_meta: dict[str, Any] = {**client_meta, policy_keys.SERVER: server_meta, **needs}
             if frames:
                 episode_meta[roboarm_keys.EE_FRAMES] = frames
             if server_compresses_images:

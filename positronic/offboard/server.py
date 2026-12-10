@@ -27,6 +27,7 @@ from positronic.offboard import protocol as legacy_protocol
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs
+from positronic.policy.needs import joined_needs_entry
 
 from .protocol import deserialise, serialise
 
@@ -226,10 +227,12 @@ class PolicyServer:
             assert model is not None, 'A session arrived before the model loaded'
             pipeline = self._session_pipeline(spec.parse_params(conn.query_params))
             session_id = uuid4().hex
+            model_meta, pipeline_meta = model.meta(), pipeline.meta()
             meta = {
                 **conn.served_address.meta,
-                **model.meta(),
-                **pipeline.meta(),
+                **model_meta,
+                **pipeline_meta,
+                **joined_needs_entry(model_meta, pipeline_meta),
                 offboard_keys.LOCAL_STACK: pipeline.local.to_spec(),
                 policy_keys.COMPRESS_IMAGES: pipeline.compress_images,
                 policy_keys.POSITRONIC_VERSION: _pkg_version('positronic'),
@@ -319,7 +322,7 @@ class PolicyServer:
             ending: list[asyncio.Task] = []
             try:
                 for w in wires:
-                    await w.start(self._serve_session, self._keepalive, self._authorized)
+                    await w.start(self._serve_session, self._keepalive, self._authorized, accept_arguments=False)
                     started.append(w)
                 self._last_activity = time.monotonic()
                 if on_ready is not None:

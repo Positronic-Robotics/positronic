@@ -9,6 +9,7 @@ from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import InputT, OutputT, Processor, ProcessorRun, ReturnT, Runtime
 from positronic.policy.codecs import Codec
+from positronic.policy.needs import joined_needs_entry
 from positronic.utils import flatten_dict
 
 
@@ -58,29 +59,25 @@ class Sequential(Processor[InputT, OutputT, ReturnT]):
                 inner.close()
 
     def meta(self) -> dict[str, Any]:
-        """Combine metadata, allowing one frame conversion per pose signal and one statement of needs; later
-        components override other shared keys. ``EE_FRAMES`` stays one entry keyed by pose signal, and ``NEEDS`` stays
-        whole."""
+        """Combine metadata, allowing one frame conversion per pose signal; later components override other shared
+        keys. ``EE_FRAMES`` stays one entry keyed by pose signal, and ``NEEDS`` joins the needs of the components."""
+        metas = [
+            dict(component.meta() if isinstance(component, Processor) else component.meta)
+            for component in self._components
+        ]
+        needs = joined_needs_entry(*metas)
         meta: dict[str, Any] = {}
         frames: dict[str, Any] = {}
-        for component in self._components:
-            values = dict(component.meta() if isinstance(component, Processor) else component.meta)
+        for values in metas:
             declared = values.pop(roboarm_keys.EE_FRAMES, {})
             if both := frames.keys() & declared.keys():
                 raise ValueError(f'Only one component in a sequence may convert the frame of {sorted(both)}')
             frames.update(declared)
-            if policy_keys.NEEDS in values:
-                if policy_keys.NEEDS in meta:
-                    raise ValueError(f'Only one component in a sequence may state {policy_keys.NEEDS}')
-                meta[policy_keys.NEEDS] = values.pop(policy_keys.NEEDS)
+            values.pop(policy_keys.NEEDS, None)
             meta.update(flatten_dict(values))
         if frames:
             meta[roboarm_keys.EE_FRAMES] = frames
-        return meta
-
-    @property
-    def ordered(self) -> bool:
-        return any(component.ordered for component in self._components)
+        return meta | needs
 
     def to_spec(self) -> dict[str, Any]:
         return {SEQ: [component.to_spec() for component in self._components]}

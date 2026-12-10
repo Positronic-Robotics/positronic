@@ -162,7 +162,7 @@ The `robot_command` field says what the arm is asked to do. Build one of the com
 | `CartesianPosition` | `pose`: `geom.Transform3D` | Target end-effector pose |
 | `JointPosition` | `positions`: float32 (7,) | Target joint angles (radians) |
 | `JointDelta` | `velocities`: float32 (7,) | Joint velocity command |
-| `CartesianDelta` | `delta`, `frame`: `geom.Transform3D` | Relative motion, composed onto the pose the arm is at when it lands; `frame` is the frame `delta` is expressed in |
+| `CartesianDelta` | `delta`, `frame`: `geom.Transform3D` | Relative motion, composed onto the pose the arm is at when it lands, or onto its last commanded pose on an arm that stands off its command; `frame` is the frame `delta` is expressed in |
 
 Every command also takes an optional `mode`, the control law it asks to execute under:
 `PositionControl(stiffness=...)` for a position servo, or `Impedance(kq, kqd, kx, kxd, frame)` for the hybrid
@@ -223,6 +223,10 @@ A `PolicyServer` sends `Model.meta()` in its metadata. A protocol v3 `Model` tak
   `component("change_ee_frame", site="gripper", transform=[x, y, z, qw, qx, qy, qz])`.
 - `PolicyServer` copies the frames of its client stack into its metadata. A server of another kind puts the same
   frames in its metadata too.
+
+A `needs` entry in the server metadata, such as `"needs": {"observations": ["image.wrist"]}`, makes the run stop
+with `UnmetNeeds` before the first command when it lacks an observation that the entry names
+([What a policy needs](../positronic/policy/docs/needs.md)).
 
 A server that states no frame gets no `robot_state.ee_pose`. A codec of its client stack that reads the pose fails at
 the first observation:

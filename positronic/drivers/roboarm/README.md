@@ -58,6 +58,7 @@ pins the YAM constant to poses of the earlier model.
 | LIBERO (`simulator/libero/`) | `gripper` | `LiberoAdapter` takes the env's grip site to be the panda's `end_effector` (`PANDA_HAND_FRAME`); it is not ([#557](https://github.com/Positronic-Robotics/positronic/issues/557)). |
 | YAM (`yam/driver.py`) | `gripper` | The site in `yam.xml` and the link in the bundled URDF, 40.8 mm off the wrist axis, where the fingertips of the crank gripper meet. The linear gripper of the model closes on the axis. Each mount puts the arm-base frame 9.5 mm below the one of ABC's arm, so the same joints report the same `ee_pose` in both. The single arm is mounted there too, and records its mount. |
 | SO-101 (`so101/driver.py`) | `gripper` | Coincident with `gripper_frame_link`. |
+| Trossen WidowX AI (`trossen/driver.py`) | `gripper` | The site in `wxai_follower.xml` and the link in the bundled URDF, where the closed fingertip pads meet. That is 7.4 mm short of the tool frame that the controller reports (`ee_gripper_link`). The driver solves FK and IK itself, and no arm has checked this point. |
 
 ## Adding an embodiment
 
@@ -67,7 +68,8 @@ pins the YAM constant to poses of the earlier model.
    `eval.ROBOT_STATIC_META` does this for one arm.
 4. Report `robot_state.ee_pose` at that site and drive `CartesianPosition` to it.
 5. For `CartesianDelta`, compose through `CartesianDelta.apply`, which applies the command's own `frame`
-   before anchoring on the measured pose.
+   before anchoring on the pose the delta starts from: the measured pose, or the last commanded pose on an arm
+   that stands off its command (`JointDelta` says why).
 
 An arm whose controller runs settings of its own emits the values that the controller reports. The embodiment names
 that emitter in `arm_meta_sources`, keyed by the arm's joint signal, and the harness records each key as

@@ -3,15 +3,17 @@ arm-to-arm guard of a pair of arms."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 import pimm
 from positronic import geom
 from positronic.drivers import vendor_import
+from positronic.drivers.roboarm import BoxSide, GuardReport
 from positronic.drivers.roboarm import keys as roboarm_keys
 
+from ..guard import GuardTally, bounds_hash, workspace_bounds_meta
 from ..models import bundled_yam_model
 from .arm_to_arm import ArmToArm, Claim, ProposalOutcome
 
@@ -43,9 +45,11 @@ Segment = tuple[np.ndarray, np.ndarray]
 
 
 class YamGuard:
-    """Keeps the commands of one YAM arm inside ``box`` and its links clear of each other.
+    """Keeps the commands of one YAM arm inside ``box`` and its links clear of each other. With a side in ``box``, it
+    keeps the ``GuardReport`` of the run.
 
-    ``base_pose`` places the arm base in the frame of the box, as it places it in the world frame of the driver.
+    ``base_pose`` places the arm base in the frame of the box, as it places it in the world frame of the driver. A side
+    whose name is not a ``BoxSide`` raises ValueError.
     """
 
     # The claims sweep with fewer capsules than the checks of one arm
@@ -72,6 +76,26 @@ class YamGuard:
         )
         self._world_capsules = sk.WorldCapsule
         self._others: tuple[list[np.ndarray], list[list[sk.WorldCapsule]]] = ([], [])
+        if unknown := [side.name for side in box.sides if side.name not in {name.value for name in BoxSide}]:
+            raise ValueError(f'the sides {unknown} are not box sides; name each by a BoxSide: {[*map(str, BoxSide)]}')
+        self._tally = GuardTally() if box.sides else None
+        planes = box.planes()
+        self._bounds_meta = workspace_bounds_meta(planes, pose, bounds_hash(planes, pose)) if planes else None
+
+    @property
+    def report(self) -> GuardReport | None:
+        """The report since the guard was built; None with no side."""
+        return None if self._tally is None else self._tally.report
+
+    @property
+    def bounds_meta(self) -> dict[str, Any] | None:
+        """The box as the arm meta key ``roboarm_keys.WORKSPACE_BOUNDS`` holds it; None with no side."""
+        return self._bounds_meta
+
+    def record_depth(self, q: np.ndarray) -> None:
+        """Keep, per side, the deepest pass of a bounded part past its floor at the joints ``q``."""
+        if self._tally is not None:
+            self._tally.record_depth(self._guard.distances(q))
 
     def _bodies(self, others: Sequence[np.ndarray]) -> list[list['sk.WorldCapsule']]:
         """``others`` as the other bodies of ``shared_kinematics``; the last ones are kept, as they seldom change."""
@@ -87,6 +111,16 @@ class YamGuard:
         ``others`` are capsule sets of other bodies, as ``arm_to_arm`` gives them.
         """
         return np.asarray(self._guard.clip(q_from, q_to, self._bodies(others)).q, dtype=np.float64)
+
+    def commit(
+        self, q_from: np.ndarray, q_to: np.ndarray, others: Sequence[np.ndarray] = (), *, count: bool = True
+    ) -> np.ndarray:
+        """``clip`` for the target of a move that the arm takes: the report keeps the target, and with ``count``
+        counts the cut."""
+        clip = self._guard.clip(q_from, q_to, self._bodies(others))
+        if self._tally is None:
+            return np.asarray(clip.q, dtype=np.float64)
+        return self._tally.commit(q_to, clip, count=count)
 
     def step(self, sent: np.ndarray, read: np.ndarray, target: np.ndarray, dt: float) -> np.ndarray:
         """The joints to send in a tick of ``dt`` toward ``target``, from the joints ``sent`` last.
