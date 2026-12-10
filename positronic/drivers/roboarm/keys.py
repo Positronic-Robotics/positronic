@@ -50,3 +50,5 @@ GRIPPER_FORCE_CAP = 'gripper_force_cap'
 GRIPPER_GRASP_TUNING = 'gripper_grasp_tuning'
 # The force that an arm's controller holds a stalled gripper with, in newtons, as the controller reports it.
 GRIPPER_STALL_FORCE_LIMIT = 'gripper_stall_force_limit'
+# Whether an arm's driver follows each streamed target with the tracker of ``shared_kinematics``.
+STREAM_TRACKER = 'stream_tracker'

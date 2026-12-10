@@ -159,9 +159,10 @@ def test_a_case_of_two_arms_frees_both_drivers_when_it_returns(added_yam_drivers
     assert added_yam_drivers() == 0
 
 
+@pytest.mark.parametrize('stream_tracker', [False, True], ids=['driver_stream', 'tracker'])
 @pytest.mark.parametrize('seed', range(CASES))
-def test_with_the_guard_no_random_case_of_two_arms_touches(seed, judge_model):
-    trace = pair_harness.run_pair(pair_harness.random_pair_case(seed), guard=True)
+def test_with_the_guard_no_random_case_of_two_arms_touches(seed, judge_model, stream_tracker):
+    trace = pair_harness.run_pair(pair_harness.random_pair_case(seed), guard=True, stream_tracker=stream_tracker)
     assert not pair_harness.overlapping_claims(trace)
     gaps = pair_harness.judge_pair(trace, judge_model)
     for source in Source:

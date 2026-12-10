@@ -222,14 +222,14 @@ def _box() -> Any:
 
 
 @harness.collect_after
-def run_pair(case: PairCase, guard: bool) -> PairTrace:
+def run_pair(case: PairCase, guard: bool, stream_tracker: bool = False) -> PairTrace:
     """Run both arms of ``case`` on one mock clock, with the box and the arm-to-arm guard when ``guard``, then stop
-    the drivers, which park the arms."""
+    the drivers, which park the arms. ``stream_tracker`` runs the streams of both arms on the shared tracker."""
     clock = MockClock()
     with pimm.World() as world:
         runs = []
         for arm, (mount, arm_case) in enumerate(zip(MOUNTS, case.arms, strict=True)):
-            kwargs: dict[str, Any] = {'base_pose': mount}
+            kwargs: dict[str, Any] = {'base_pose': mount, 'stream_tracker': stream_tracker}
             if guard:
                 kwargs |= {'box': _box(), 'shared_space': SharedSpace(wins_ties=arm == 0)}
             runs.append(harness._Run(arm_case, world, kwargs, clock=clock))

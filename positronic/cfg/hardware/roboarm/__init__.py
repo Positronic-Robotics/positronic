@@ -203,6 +203,7 @@ def yam_box(sides: dict[str, Side], **margins: float) -> 'sk.Box':
     grasp_tuning=None,
     gripper_force_cap_n=None,
     box=None,
+    stream_tracker=False,
 )
 def yam(
     channel: str,
@@ -215,6 +216,7 @@ def yam(
     grasp_tuning: 'GraspTuning | None',
     gripper_force_cap_n: float | None,
     box: 'sk.Box | None',
+    stream_tracker: bool,
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
 
@@ -229,4 +231,5 @@ def yam(
         grasp_tuning=grasp_tuning,
         gripper_force_cap_n=gripper_force_cap_n,
         box=box,
+        stream_tracker=stream_tracker,
     )

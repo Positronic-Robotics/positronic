@@ -153,6 +153,9 @@ class GuardTally:
         self._self_bindings = 0
         self._deepest = dict.fromkeys(BoxSide, 0.0)
         self._committed_target: np.ndarray | None = None
+        # What a tracker has counted for its target: the sides, and whether the self pairs
+        self._tracked_sides: set[BoxSide] = set()
+        self._tracked_self = False
 
     def commit(self, target: np.ndarray, clip: 'sk.ClipResult', *, count: bool = True) -> np.ndarray:
         """Keep ``clip.q`` as the committed target of the move to ``target``, and return it. With ``count``, where it
@@ -164,6 +167,21 @@ class GuardTally:
                 self._bindings[BoxSide(side)] += 1
             self._self_bindings += int(clip.self_bound)
         return committed
+
+    def track(self, step: 'sk.TrackStep', *, fresh: bool) -> None:
+        """Keep the goal of a tick of a tracker as the committed target. Count once for each target each side and the
+        self pairs that bend, stop or slow the arm toward it; ``fresh`` starts a new target."""
+        import shared_kinematics as sk  # noqa: PLC0415
+
+        self._committed_target = np.asarray(step.goal, dtype=np.float64)
+        if fresh:
+            self._tracked_sides, self._tracked_self = set(), False
+        for side in {BoxSide(name) for name in step.sides} - self._tracked_sides:
+            self._bindings[side] += 1
+            self._tracked_sides.add(side)
+        if not self._tracked_self and sk.Hold.SELF in step.held:
+            self._self_bindings += 1
+            self._tracked_self = True
 
     def record_depth(self, distances: 'sk.Distances') -> None:
         """Keep, per side, the deepest pass of a bounded part past its floor in ``distances``."""

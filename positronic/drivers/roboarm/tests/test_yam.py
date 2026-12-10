@@ -94,6 +94,7 @@ STATION_ARM_META = {
     roboarm_keys.USE_COULOMB_FRICTION: True,
     roboarm_keys.COULOMB_FRICTION: [*STATION_COULOMB_FRICTION, 0.0],
     roboarm_keys.COULOMB_FRICTION_FADE: None,
+    roboarm_keys.STREAM_TRACKER: False,
 }
 I2RT_ARM_META = {
     roboarm_keys.GRAVITY_COMP_FACTOR: [*I2RT_GRAVITY_COMP, 1.0],
@@ -101,6 +102,7 @@ I2RT_ARM_META = {
     roboarm_keys.USE_COULOMB_FRICTION: False,
     roboarm_keys.COULOMB_FRICTION: [*I2RT_COULOMB_FRICTION, 0.0],
     roboarm_keys.COULOMB_FRICTION_FADE: None,
+    roboarm_keys.STREAM_TRACKER: False,
 }
 
 
@@ -4602,7 +4604,11 @@ def test_the_arm_meta_of_the_sim_chain_carries_no_friction(rig, monkeypatch):
     del reported[yam._USE_COULOMB_FRICTION], reported[yam._COULOMB_FRICTION]
     monkeypatch.setattr(rig.vendor, 'get_robot_info', lambda: reported)
     rig.ready()
-    assert _last(rig.arm_metas) == {roboarm_keys.GRAVITY_COMP_FACTOR: [1.0] * 7, roboarm_keys.EE_MASS: None}
+    assert _last(rig.arm_metas) == {
+        roboarm_keys.GRAVITY_COMP_FACTOR: [1.0] * 7,
+        roboarm_keys.EE_MASS: None,
+        roboarm_keys.STREAM_TRACKER: False,
+    }
 
 
 def _asked_by_channel(monkeypatch, rig) -> dict[str, dict[str, Any]]:

@@ -1,7 +1,7 @@
 """The workspace guard of one YAM arm: the box of the rig and the self pairs, from ``shared_kinematics``, and the
 arm-to-arm guard of a pair of arms."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -70,6 +70,7 @@ class YamGuard:
             base_pose=pose,
             gripper_self_pairs=True,
         )
+        self._model = model
         self._guard = sk.guard(model, box)
         self._sweeps = sk.guard(
             model, None, sk.GuardParams(swept_spacing=self._CLAIM_SPACING_M, max_swept_samples=self._CLAIM_SAMPLES)
@@ -135,6 +136,28 @@ class YamGuard:
         scale = min(self._guard.speed_scale(sent, step, dt).s, self._guard.speed_scale(read, step, dt).s)
         return sent + scale * step
 
+    def tracker(
+        self,
+        fk: Callable[[np.ndarray], geom.Transform3D],
+        max_speed_rad_s: float,
+        max_accel_rad_s2: float,
+        max_dt: float,
+    ) -> 'YamTracker':
+        """A tracker of streamed targets on this guard, at the caps of each joint. Its tool is the frame of ``fk``, in
+        the arm-base frame; a late tick counts ``max_dt`` s at most."""
+        with vendor_import('shared_kinematics', 'the YAM tracker', hint=_HINT):
+            import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+        flange = self._model.chain.find(sk.arm_table(_ARM_TABLE).flange)
+        # The frame of ``fk`` is fixed to the flange: any joints give the same offset
+        joints = np.zeros(len(sk.arm_table(_ARM_TABLE).joints))
+        tool = np.linalg.inv(sk.ReachSolver(self._guard, flange).tool_pose(joints)) @ fk(joints).as_matrix
+        count = len(joints)
+        params = sk.TrackParams(
+            max_speed=np.full(count, max_speed_rad_s), max_accel=np.full(count, max_accel_rad_s2), max_dt=max_dt
+        )
+        return YamTracker(sk.Tracker(self._guard, flange, tool, params), self._bodies, self._tally)
+
     def swept(self, segments: Sequence[Segment], grow_m: float) -> np.ndarray:
         """Capsules that hold each part of the arm over each straight joint move of ``segments``, grown by ``grow_m``,
         in the ``arm_to_arm`` rows."""
@@ -144,6 +167,45 @@ class YamGuard:
             for c in self._sweeps.swept_capsules(q_from, q_to)
         ]
         return np.array(rows, dtype=np.float64).reshape(-1, 7)
+
+
+StreamTarget = np.ndarray | geom.Transform3D  # joints, or a pose of the tool in the arm-base frame
+
+
+class YamTracker:
+    """Follows the streamed targets of one YAM arm with the tracker of ``shared_kinematics``. It never refuses a
+    target, and keeps the posture of the arm. Where a target is out of reach, the arm holds still. With a side in the
+    box, the report of the guard counts what the tracker meets."""
+
+    def __init__(
+        self,
+        tracker: 'sk.Tracker',
+        bodies: Callable[[Sequence[np.ndarray]], list[list['sk.WorldCapsule']]],
+        tally: GuardTally | None,
+    ):
+        with vendor_import('shared_kinematics', 'the YAM tracker', hint=_HINT):
+            import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+        self._tracker, self._bodies, self._tally = tracker, bodies, tally
+        self._joint_target, self._pose_target = sk.JointTarget, sk.PoseTarget
+
+    def reset(self, q: np.ndarray) -> None:
+        """Start the next step from the joints ``q`` at rest."""
+        self._tracker.reset(q)
+
+    def step(
+        self, target: StreamTarget, read: np.ndarray, dt: float, others: Sequence[np.ndarray] = (), *, fresh: bool
+    ) -> 'sk.TrackStep':
+        """The joints to send in a tick of ``dt`` toward ``target``, from the joints sent last and the joints ``read``.
+        ``others`` are capsule sets of other bodies, as ``arm_to_arm`` gives them; ``fresh`` marks a new target."""
+        if isinstance(target, np.ndarray):
+            goal = self._joint_target(target)
+        else:
+            goal = self._pose_target(target.as_matrix)
+        step = self._tracker.step(goal, read, dt, self._bodies(others))
+        if self._tally is not None:
+            self._tally.track(step, fresh=fresh)
+        return step
 
 
 @dataclass(frozen=True)

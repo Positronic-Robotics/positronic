@@ -101,9 +101,10 @@ def test_a_case_frees_its_driver_when_it_returns(added_yam_drivers):
 
 
 @pytest.mark.parametrize('seed', range(CASES))
-def test_a_random_case_sends_only_finite_joints_inside_the_joint_ranges(seed, judge_model):
+def test_a_random_case_sends_only_finite_joints_inside_the_joint_ranges(seed, judge_model, stream_tracker):
     """A park presses joints 2 and 3 onto their stops, past the range by up to its largest correction."""
-    trace = harness.run_case(harness.random_case(seed), base_pose=harness.RIGHT_MOUNT)
+    case = harness.random_case(seed)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, stream_tracker=stream_tracker)
     assert len(trace.times) > 0
     assert np.all(np.isfinite(trace.sent))
     past = PARK_SETTLE.max_correction_rad + SAME_JOINT_RAD
@@ -121,14 +122,23 @@ JOINT_ACCEL_BOUND_RAD_S2 = JOINT_SPEED_CAP_RAD_S / 0.25
 REFUSED_FROM_S = 2.0
 
 
+@pytest.fixture(scope='module', params=[False, True], ids=['driver_stream', 'tracker'])
+def stream_tracker(request) -> bool:
+    """The stream of the driver, or the shared tracker."""
+    if request.param:
+        pytest.importorskip('shared_kinematics')
+    return request.param
+
+
 @pytest.fixture(scope='module', params=[False, True], ids=['no_box', 'box'])
-def reach_return_motion(request) -> harness.JointMotion:
+def reach_return_motion(request, stream_tracker) -> harness.JointMotion:
     """The commanded motion after the first target out of reach, with no box and with the box of the YAM guard."""
     box = None
     if request.param:
         pytest.importorskip('shared_kinematics')
         box = harness.guard_box()
-    trace = harness.run_case(harness.reach_return_case(hold_s=REFUSED_FROM_S), base_pose=harness.RIGHT_MOUNT, box=box)
+    case = harness.reach_return_case(hold_s=REFUSED_FROM_S)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=box, stream_tracker=stream_tracker)
     return harness.commanded_motion(trace, REFUSED_FROM_S)
 
 
@@ -250,6 +260,8 @@ TIMING = reach_return.Timing()
 TOWARD_THE_OTHER_ARM_RAD = harness.JOINT_RANGES[0, 1] + harness.PAST_RANGE_RAD
 # How near the grip point ends to a pose target back in reach
 REACHED_M = 0.005
+# How far the joints and the grip point of an arm that holds still move
+STILL_RAD, STILL_M = 1e-9, 0.001
 CLIPPED_TARGET_STARTS_NO_RAMP = (
     'The YAM stream clips a joint target past the joint range before the cut check, so the target starts no ramp. '
     'The fix is the shared joint tracker of all arms'
@@ -267,27 +279,34 @@ def box(request):
     return harness.guard_box()
 
 
-def _sent(case: harness.Case, box) -> reach_return.Ticks:
+def _sent(case: harness.Case, box, stream_tracker: bool) -> reach_return.Ticks:
     """The joints that the driver sent, from the first far target to the case end."""
-    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=box)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=box, stream_tracker=stream_tracker)
     t = trace.times - trace.start_s
     inside = (t >= TIMING.hold_s) & (t <= trace.case.duration_s)
     return reach_return.Ticks(t[inside], trace.sent[inside, :6])
 
 
-@pytest.fixture(scope='module')
-def joint_return(box) -> reach_return.Ticks:
-    return _sent(harness.joint_return_case(TIMING), box)
+def _fails_on_the_driver_stream(request, stream_tracker: bool, reason: str) -> None:
+    """Mark the test a strict expected failure on the stream of the driver; the tracker passes it."""
+    if not stream_tracker:
+        request.applymarker(pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason))
 
 
 @pytest.fixture(scope='module')
-def pose_return(box) -> reach_return.Ticks:
-    return _sent(harness.reach_return_case(TIMING.hold_s, TIMING.far_s, TIMING.back_s, TIMING.rate_hz), box)
+def joint_return(box, stream_tracker) -> reach_return.Ticks:
+    return _sent(harness.joint_return_case(TIMING), box, stream_tracker)
 
 
 @pytest.fixture(scope='module')
-def turn_return(box) -> reach_return.Ticks:
-    return _sent(harness.turn_return_case(TIMING), box)
+def pose_return(box, stream_tracker) -> reach_return.Ticks:
+    case = harness.reach_return_case(TIMING.hold_s, TIMING.far_s, TIMING.back_s, TIMING.rate_hz)
+    return _sent(case, box, stream_tracker)
+
+
+@pytest.fixture(scope='module')
+def turn_return(box, stream_tracker) -> reach_return.Ticks:
+    return _sent(harness.turn_return_case(TIMING), box, stream_tracker)
 
 
 def test_a_joint_target_return_ends_at_the_joints_back_in_reach(joint_return):
@@ -299,16 +318,19 @@ def test_a_joint_target_return_moves_no_joint_past_the_speed_cap_in_a_tick(joint
     assert np.max(np.abs(joint_return.speeds())) <= JOINT_SPEED_CAP_RAD_S * (1 + reach_return.CAP_ROUNDING)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=CLIPPED_TARGET_STARTS_NO_RAMP)
-def test_a_joint_target_return_ramps_the_joint_speed(joint_return):
+def test_a_joint_target_return_ramps_the_joint_speed(joint_return, stream_tracker, request):
+    _fails_on_the_driver_stream(request, stream_tracker, CLIPPED_TARGET_STARTS_NO_RAMP)
     accelerations = joint_return.accelerations()
     assert np.max(np.abs(accelerations)) <= JOINT_ACCEL_BOUND_RAD_S2 * (1 + reach_return.CAP_ROUNDING)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=STALL_AT_A_SIDE)
-def test_a_joint_target_return_from_the_side_toward_the_other_arm_ends_at_the_joints_back_in_reach():
+def test_a_joint_target_return_from_the_side_toward_the_other_arm_ends_at_the_joints_back_in_reach(
+    stream_tracker, request
+):
     pytest.importorskip('shared_kinematics')
-    ticks = _sent(harness.joint_return_case(TIMING, TOWARD_THE_OTHER_ARM_RAD), harness.guard_box())
+    _fails_on_the_driver_stream(request, stream_tracker, STALL_AT_A_SIDE)
+    case = harness.joint_return_case(TIMING, TOWARD_THE_OTHER_ARM_RAD)
+    ticks = _sent(case, harness.guard_box(), stream_tracker)
     _, back = harness.return_joints()
     np.testing.assert_allclose(ticks.sent[-1], back, atol=SAME_JOINT_RAD)
 
@@ -318,19 +340,34 @@ def _grip_turn_rad(ticks: reach_return.Ticks) -> float:
     return reach_return.largest_turn_rad([kin.fk(joints).rotation for joints in ticks.sent])
 
 
+def _far(ticks: reach_return.Ticks) -> np.ndarray:
+    """The joints sent while the targets are far."""
+    return ticks.sent[ticks.times < TIMING.hold_s + TIMING.far_s]
+
+
 def test_the_return_into_reach_turns_the_grip_less_than_30_degrees(pose_return):
     back = YamKinematics().fk(pose_return.sent[-1]).translation
     np.testing.assert_allclose(back, harness.RETURN_XYZ, atol=REACHED_M)
     assert _grip_turn_rad(pose_return) < reach_return.MAX_GRIP_TURN_RAD
 
 
+def test_a_pose_target_out_of_reach_holds_the_arm_still(pose_return):
+    np.testing.assert_allclose(np.ptp(_far(pose_return), axis=0), 0.0, atol=STILL_RAD)
+
+
 def test_a_turn_back_into_reach_moves_no_joint_past_the_speed_cap_in_a_tick(turn_return):
     assert np.max(np.abs(turn_return.speeds())) <= JOINT_SPEED_CAP_RAD_S * (1 + reach_return.CAP_ROUNDING)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LONG_TURN)
-def test_a_turn_back_into_reach_turns_the_grip_less_than_30_degrees(turn_return):
+def test_a_turn_back_into_reach_turns_the_grip_less_than_30_degrees(turn_return, stream_tracker, request):
     """The return turn is 129 degrees from the held one the short way, through turns that no posture reaches. An arm
     that keeps its posture stays near the end of the range of joint 6, and only the long way round reaches the
     target."""
+    _fails_on_the_driver_stream(request, stream_tracker, LONG_TURN)
     assert _grip_turn_rad(turn_return) < reach_return.MAX_GRIP_TURN_RAD
+
+
+def test_a_wrist_turned_past_its_range_keeps_the_grip_point_where_it_holds(turn_return):
+    kin = YamKinematics()
+    points = np.array([kin.fk(joints).translation for joints in _far(turn_return)])
+    assert np.max(np.linalg.norm(points - points[0], axis=1)) < STILL_M

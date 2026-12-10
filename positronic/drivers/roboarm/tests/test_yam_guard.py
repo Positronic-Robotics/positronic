@@ -20,6 +20,7 @@ from positronic.drivers.roboarm.tests.test_yam_harness import CASES
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.compensation import Compensation
 from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, YamGuard
+from positronic.drivers.roboarm.yam.kinematics import YamKinematics
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 from positronic.drivers.utils import MoveStatus
 
@@ -34,14 +35,19 @@ def judge_model():
     return MenagerieYam(harness.RIGHT_MOUNT)
 
 
+STREAMS = pytest.mark.parametrize('stream_tracker', [False, True], ids=['driver_stream', 'tracker'])
+
+
 def _one_step(cmd: command.CommandType, kind: harness.Kind) -> harness.Case:
     return harness.Case(0, (harness.Step(0.0, kind, cmd),), harness.Faults(), duration_s=3.0)
 
 
-def test_a_streamed_target_across_the_mid_plane_stops_the_arm_short_of_it(judge_model):
+@STREAMS
+def test_a_streamed_target_across_the_mid_plane_stops_the_arm_short_of_it(judge_model, stream_tracker):
     case = _one_step(ACROSS, harness.Kind.JOINTS)
     off = harness.judge_trace(harness.run_case(case, base_pose=harness.RIGHT_MOUNT), judge_model)
-    on = harness.judge_trace(harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX), judge_model)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX, stream_tracker=stream_tracker)
+    on = harness.judge_trace(trace, judge_model)
     assert off.nearest[harness.MID_PLANE.name].distance < -0.1
     assert on.nearest[harness.MID_PLANE.name].distance >= 0.0
     assert not on.contacts
@@ -60,8 +66,10 @@ def test_a_blocking_move_that_the_guard_does_not_cut_answers_arrived():
     assert trace.answers == [MoveStatus.ARRIVED]
 
 
-def test_the_state_reports_a_streamed_target_that_the_guard_cut_at_its_side():
-    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT, box=BOX)
+@STREAMS
+def test_the_state_reports_a_streamed_target_that_the_guard_cut_at_its_side(stream_tracker):
+    case = _one_step(ACROSS, harness.Kind.JOINTS)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX, stream_tracker=stream_tracker)
     assert trace.guard is not None
     assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), BoxSide.LEFT: 1}
     assert trace.guard.self_bindings == 0
@@ -84,8 +92,10 @@ def test_the_state_reports_the_deepest_pass_of_the_arm_past_a_side_where_it_read
     assert trace.guard.deepest[BoxSide.DESK] == 0.0
 
 
-def test_an_arm_with_no_box_reports_no_guard():
-    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT)
+@STREAMS
+def test_an_arm_with_no_box_reports_no_guard(stream_tracker):
+    case = _one_step(ACROSS, harness.Kind.JOINTS)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, stream_tracker=stream_tracker)
     assert trace.guard is None
     assert trace.arm_meta is not None
     assert roboarm_keys.WORKSPACE_BOUNDS not in trace.arm_meta
@@ -134,10 +144,12 @@ def test_the_box_hash_is_the_hash_of_the_franka_bounds_for_the_same_box():
     assert bounds_hash([front, desk], np.eye(4)) == 'b18324065e351f39'
 
 
+@STREAMS
 @pytest.mark.parametrize('seed', range(CASES))
-def test_with_the_guard_no_random_case_sends_the_arm_past_a_side(seed, judge_model):
+def test_with_the_guard_no_random_case_sends_the_arm_past_a_side(seed, judge_model, stream_tracker):
     """The judge checks the joints that the driver sent."""
-    trace = harness.run_case(harness.random_case(seed), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    case = harness.random_case(seed)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX, stream_tracker=stream_tracker)
     verdict = harness.judge_trace(trace, judge_model)
     sent = [c for c in verdict.contacts if c.source is Source.SENT]
     assert not sent, sent[0]
@@ -197,6 +209,43 @@ def test_a_stream_that_the_guard_held_speeds_up_again_from_the_joints_sent_withi
     hold = stopped[stopped > np.argmax(motion.speed_rad_s > 0)][0]  # the guard stops the arm at once
     assert np.max(motion.accel_rad_s2[hold + 1 :]) <= yam._Arm._MAX_STREAMED_JOINT_ACCEL_RAD_S2 * (1 + 1e-6)
     assert np.max(motion.speed_rad_s[hold:]) > 1.0
+
+
+@pytest.mark.parametrize('box', [None, BOX], ids=['no_box', 'box'])
+def test_a_tracked_stream_after_a_blocking_move_starts_from_rest_within_the_acceleration_cap(box):
+    """With no ramp, the first streamed step after a blocking move goes from rest to the speed cap in one tick."""
+    held, back = harness.return_joints()
+    streamed_from_s = 6.0  # the blocking move has ended
+    steps = (
+        harness.Step(0.0, harness.Kind.BLOCKING, command.JointPosition(held)),
+        harness.Step(streamed_from_s, harness.Kind.JOINTS, command.JointPosition(back)),
+    )
+    case = harness.Case(0, steps, harness.Faults(), duration_s=streamed_from_s + 3.0)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=box, stream_tracker=True)
+    assert trace.answers == [MoveStatus.ARRIVED]
+    motion = harness.commanded_motion(trace, streamed_from_s - 0.1)
+    assert np.max(motion.speed_rad_s) > 1.0
+    assert np.max(motion.accel_rad_s2) <= yam._Arm._MAX_STREAMED_JOINT_ACCEL_RAD_S2 * (1 + 1e-6)
+
+
+def test_a_tracked_pose_target_in_reach_puts_the_grip_on_it():
+    target = harness.RIGHT_MOUNT * harness.grip_down(harness.RETURN_XYZ)
+    case = harness.Case(
+        0, (harness.Step(0.0, harness.Kind.POSE, command.CartesianPosition(target)),), harness.Faults(), 3.0
+    )
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, stream_tracker=True)
+    moved = trace.times - trace.start_s < case.duration_s
+    reached = harness.RIGHT_MOUNT * YamKinematics().fk(trace.sent[moved][-1, :6])
+    np.testing.assert_allclose(reached.translation, target.translation, atol=1e-4)
+    assert (reached.rotation.inv * target.rotation).angle < 1e-3
+
+
+@STREAMS
+def test_the_arm_meta_names_the_stream_that_drives_the_arm(stream_tracker):
+    case = harness.Case(0, (), harness.Faults(), duration_s=0.1)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, stream_tracker=stream_tracker)
+    assert trace.arm_meta is not None
+    assert trace.arm_meta[roboarm_keys.STREAM_TRACKER] is stream_tracker
 
 
 class _Operator(pimm.ControlSystem):
@@ -278,12 +327,12 @@ CONFIG_SIDES = {
 }
 
 
-def _boxes_given(monkeypatch) -> dict:
-    """The ``box`` of each ``yam.Robot`` that the test builds after this call, by the channel of the arm."""
+def _given(monkeypatch, name: str = 'box') -> dict:
+    """The argument ``name`` of each ``yam.Robot`` that the test builds after this call, by the channel of the arm."""
     boxes, build = {}, yam.Robot
 
     def recording(channel, **kwargs):
-        boxes[channel] = kwargs['box']
+        boxes[channel] = kwargs[name]
         return build(channel, **kwargs)
 
     monkeypatch.setattr(yam, 'Robot', recording)
@@ -297,7 +346,7 @@ def _bimanual(rig, name: str, **overrides):
 
 def test_the_yam_configs_give_each_arm_the_box_that_they_name(monkeypatch):
     box = roboarm_cfg.yam_box.override(sides=CONFIG_SIDES)
-    boxes = _boxes_given(monkeypatch)
+    boxes = _given(monkeypatch)
     roboarm_cfg.yam.override(channel='single', base_pose=harness.RIGHT_MOUNT, box=box).instantiate()
     _bimanual(embodiment_cfg.yam_bimanual, 'pair', **{f'box.{keys.RIGHT_ARM}': box}).instantiate()
     assert boxes == {'single': BOX, 'pair-left': None, 'pair-right': BOX}
@@ -305,11 +354,27 @@ def test_the_yam_configs_give_each_arm_the_box_that_they_name(monkeypatch):
 
 
 def test_the_yam_configs_give_no_arm_a_box_by_default(monkeypatch):
-    boxes = _boxes_given(monkeypatch)
+    boxes = _given(monkeypatch)
     roboarm_cfg.yam.override(channel='single').instantiate()
     _bimanual(embodiment_cfg.yam_bimanual, 'pair').instantiate()
     _bimanual(embodiment_cfg.yam_bimanual_yambox, 'yambox').instantiate()
     assert boxes == dict.fromkeys(['single', 'pair-left', 'pair-right', 'yambox-left', 'yambox-right'])
+
+
+def test_the_yam_configs_run_the_stream_of_the_driver_by_default_and_the_tracker_when_they_name_it(monkeypatch):
+    trackers = _given(monkeypatch, 'stream_tracker')
+    roboarm_cfg.yam.override(channel='single').instantiate()
+    roboarm_cfg.yam.override(channel='tracked', stream_tracker=True).instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual, 'pair').instantiate()
+    _bimanual(embodiment_cfg.yam_bimanual_yambox, 'yambox', stream_tracker=True).instantiate()
+    assert trackers == {
+        'single': False,
+        'tracked': True,
+        'pair-left': False,
+        'pair-right': False,
+        'yambox-left': True,
+        'yambox-right': True,
+    }
 
 
 def test_a_yam_box_config_with_a_side_that_is_no_box_side_raises():

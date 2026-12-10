@@ -133,6 +133,7 @@ def trossen(robot_arm, cameras):
     },
     grasp_tuning={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
     box={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
+    stream_tracker=False,
     # World-frame arm-base mount positions of the sim scene the training data uses: the arms at (0.30, ±0.305),
     # facing +x, on the 0.011 base plate of the 0.30 tabletop. z is 9.5mm below the top of the plate: the base frame
     # of the i2rt model is 9.5mm below the base frame of the sim arm.
@@ -160,6 +161,7 @@ def yam_bimanual(
     move_tuning: dict[str, 'SettleTuning'],
     grasp_tuning: dict[str, 'GraspTuning | None'],
     box: dict[str, 'sk.Box | None'],
+    stream_tracker: bool,
 ):
     """Real bimanual i2rt YAM on two CAN chains.
 
@@ -171,7 +173,8 @@ def yam_bimanual(
     signal that drives it. ``compensation[side]`` is the gravity model and the friction that i2rt adds to the PD of
     that arm. ``gripper_force_cap_n`` is the force cap of both grippers, and ``grasp_tuning[side]`` is how the gripper
     of that arm closes on an object (see ``yam.Robot``). ``box[side]`` is the workspace box of that arm in the world
-    frame, and None runs no guard. Each arm's meta carries the settings that its chain reports.
+    frame, and None runs no guard. ``stream_tracker`` runs the streams of both arms on the tracker of
+    ``shared_kinematics`` (see ``yam.Robot``). Each arm's meta carries the settings that its chain reports.
     """
     from positronic import geom
     from positronic.drivers.roboarm.yam import driver as yam_driver
@@ -187,6 +190,7 @@ def yam_bimanual(
             grasp_tuning=grasp_tuning[side],
             gripper_force_cap_n=gripper_force_cap_n,
             box=box[side],
+            stream_tracker=stream_tracker,
         )
         for side, channel in zip(keys.BIMANUAL_ARMS, (left_channel, right_channel), strict=True)
     }
