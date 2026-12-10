@@ -38,23 +38,30 @@ def camera_dict(exterior_sides: Sequence[ShoulderSide]) -> dict[str, tuple[str, 
     return {keys.WRIST_IMAGE: WRIST_CAMERAS, **{slot: SHOULDER_CAMERAS[side] for slot, side in slots}}
 
 
+def trial_cameras(params: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
+    """The camera aliases of each image key of a trial: the shoulder of each exterior side, then its episode cameras."""
+    if params[molmo_keys.WITH_RIGHT_SHOULDER]:
+        sides = [ShoulderSide(side) for side in params[molmo_keys.EXTERIOR_SIDES]]
+    else:
+        sides = [ShoulderSide.LEFT]
+    episode_cameras = {key: (camera,) for key, camera in params[molmo_keys.EPISODE_CAMERAS].items()}
+    return {**camera_dict(sides), **episode_cameras}
+
+
 class MolmoAdapter(WireCommandAdapter):
+    """The adapter of a MolmoSpaces eval, whose trial params give the cameras and the settings of each reset.
+
+    ``hook_files`` are the hook files that the trials of the eval name, each by its ``HookFile.record``.
+    """
+
     _DIMENSION_KEYS = dict(zip(mapping.BenchmarkPath._fields, molmo_keys.BENCHMARK_DIMENSIONS, strict=True))
 
-    def __init__(
-        self,
-        cameras: Mapping[str, tuple[str, ...]],
-        with_right_shoulder: bool,
-        with_object_image_points: bool = True,
-        hook_file: mapping.HookFile | None = None,
-    ):
+    def __init__(self, hook_files: Sequence[mapping.HookFile] = ()):
         # The env measures and drives at the 2F-85 grip point of this model, ``GRIPPER_SITE``, as the rig does.
         self.robot_model = bundled_franka_model()
         super().__init__()
-        self._cameras = cameras
-        self._with_right_shoulder = with_right_shoulder
-        self._with_object_image_points = with_object_image_points
-        self._hook_file = hook_file
+        self._hook_files = {hook_file.record: hook_file for hook_file in hook_files}
+        self._cameras: dict[str, tuple[str, ...]] | None = None  # The camera aliases of the trial that runs.
 
     def task_params(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [
@@ -63,7 +70,6 @@ class MolmoAdapter(WireCommandAdapter):
                 eval_keys.TASK: record[mapping.TASK_NAME],
                 molmo_keys.EPISODE_INDEX: record[mapping.TOKEN_EPISODE_INDEX],
                 molmo_keys.TASK_HORIZON: record[mapping.TASK_HORIZON_SEC],
-                molmo_keys.ENV_HOOK: record[mapping.TASK_ENV_HOOK],
                 **(
                     {molmo_keys.TASK_HORIZON_OVERRIDE: record[mapping.TASK_HORIZON_OVERRIDE_SEC]}
                     if record.get(mapping.TASK_HORIZON_OVERRIDE_SEC) is not None
@@ -74,6 +80,8 @@ class MolmoAdapter(WireCommandAdapter):
         ]
 
     def _reset_token(self, params: dict[str, Any]) -> Any:
+        self._cameras = trial_cameras(params)
+        hook = params[molmo_keys.ENV_HOOK]
         return {
             **{dimension: params[key] for dimension, key in self._DIMENSION_KEYS.items()},
             mapping.TOKEN_EPISODE_INDEX: params[molmo_keys.EPISODE_INDEX],
@@ -83,10 +91,10 @@ class MolmoAdapter(WireCommandAdapter):
                 if molmo_keys.TASK_HORIZON_OVERRIDE in params
                 else {}
             ),
-            mapping.WITH_RIGHT_SHOULDER: self._with_right_shoulder,
-            mapping.WITH_OBJECT_IMAGE_POINTS: self._with_object_image_points,
+            mapping.WITH_RIGHT_SHOULDER: params[molmo_keys.WITH_RIGHT_SHOULDER],
+            mapping.WITH_OBJECT_IMAGE_POINTS: params[molmo_keys.WITH_OBJECT_IMAGE_POINTS],
             mapping.TOKEN_SUCCESS_PROFILE: params[molmo_keys.SUCCESS_PROFILE],
-            **(self._hook_file.request() if self._hook_file is not None else {}),
+            **(self._hook_files[hook].request() if hook is not None else {}),
         }
 
     def check_reset(self, params: dict[str, Any], frame: dict[str, Any]) -> None:
@@ -98,7 +106,7 @@ class MolmoAdapter(WireCommandAdapter):
                 f'The trial asks for success profile {asked!r}, but the env server judges by {stated!r}. '
                 'A server that predates success profiles states none.'
             )
-        asked_hook = self._hook_file.record if self._hook_file is not None else None
+        asked_hook = params[molmo_keys.ENV_HOOK]
         ran_hook = meta.get(mapping.META_ENV_HOOK)
         if ran_hook != asked_hook:
             raise RuntimeError(
@@ -116,6 +124,8 @@ class MolmoAdapter(WireCommandAdapter):
         if raw_obs[protocol.OBS_ARM_ERROR]:
             state.set_status(RobotStatus.ERROR)
         obs: dict[str, Any] = {keys.ROBOT_STATE: state, keys.GRIP: float(raw_obs[protocol.OBS_GRIP])}
+        if self._cameras is None:
+            raise RuntimeError('a MolmoSpaces adapter maps observations only after a reset token')
         for logical, candidates in self._cameras.items():
             key = next((c for c in candidates if c in raw_obs), candidates[-1])
             obs[logical] = pimm.shared_memory.NumpySMAdapter.lazy_init(raw_obs[key], None)
