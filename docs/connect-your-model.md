@@ -389,15 +389,16 @@ The client refuses a mapping at `robot_command` with a `PolicyCommandError`.
 
 ### Serve a policy
 
-`positronic.policy.serve.PolicyModel` serves a `Policy` object, such as a policy made of calls
-([Routines](../positronic/policy/docs/routines.md)), so that a rig runs it as a remote policy:
+`positronic_policy.serve.PolicyModel` serves a `Policy` object, such as a policy made of calls
+([Routines](../positronic/policy/docs/routines.md)), so that a rig runs it as a remote policy. It is in the policy
+layer, [`positronic-policy`](../policy/README.md), which a server installs without the rest of Positronic.
+`positronic.policy.serve.PolicyModel` is the same class.
 
 ```python
 from positronic_model_server.server import ModelServer
 from positronic_model_server.server_wire import ServedHostPort
 from positronic_model_server.websocket_wire import WebsocketWire
-
-from positronic.policy.serve import PolicyModel
+from positronic_policy.serve import PolicyModel
 
 server = ModelServer(lambda: PolicyModel(policy, codec, fps=15.0))
 server.serve([WebsocketWire(ServedHostPort('0.0.0.0', 8000))])

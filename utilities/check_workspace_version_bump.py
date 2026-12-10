@@ -48,6 +48,7 @@ MEMBERS = (
     Member(PurePosixPath('wire'), 'positronic-wire', 'positronic_wire'),
     Member(PurePosixPath('model_server'), 'positronic-model-server', 'positronic_model_server'),
     Member(PurePosixPath('vocabulary'), 'positronic-eval-vocabulary', 'eval_vocabulary'),
+    Member(PurePosixPath('policy'), 'positronic-policy', 'positronic_policy'),
 )
 
 # Changes that cannot reach the installed wheel. A test is NOT here: it ships inside the package

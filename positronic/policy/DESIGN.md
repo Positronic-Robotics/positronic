@@ -339,6 +339,25 @@ any data conversion performed on the server. Loading and serving models belong
 to the server; the policy run sees an ordinary function call. See the
 [offboard interfaces](../offboard/spec.py) for the server configuration types.
 
+### The policy layer
+
+A served policy runs on the server, not on the rig. It needs the policy base, the routines, the executor, the
+serve entry `PolicyModel` and the components that `PolicyModel.client_stack` names. It does not need the robot
+drivers, the simulators or the dataset tools. These parts are in their own distribution, `positronic-policy`, at
+[`policy/positronic_policy`](../../policy/README.md). It imports nothing from `positronic` or `pimm`, and
+its test `test_import_closure.py` keeps it so. A served policy such as [ASPIRE](../../aspire/README.md) depends on it
+alone.
+
+`positronic` depends on the layer and re-exports each name at its old path, such as
+`positronic.policy.base.Policy`. The old path and the new path hold the same object. The parts that need the rest of
+Positronic stay in `positronic.policy`: the harness, the remote client, the selectors, the blends, the schedules and
+the codecs that read datasets.
+
+Two parts that the layer calls need the rest of Positronic: the default training encoder of a codec, `Derive`, and
+the check of the frames against the robot model, which loads it with MuJoCo. `positronic` declares both as entry
+points in the group `positronic.policy.extensions`, and the layer loads them by name. Without `positronic`,
+`Codec.training_encoder` raises, and the frames are not checked against the model.
+
 ### Recording and logging
 
 A system split between a rig and a server is hard to debug. Data flows

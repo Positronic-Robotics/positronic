@@ -3,17 +3,15 @@ from contextlib import closing
 import pytest
 from positronic_aspire.example import stand_in
 from positronic_aspire.pick_cube import HELD, PickCube
-
-from positronic import geom
-from positronic.eval import InferenceCharge
-from positronic.policy.base import Policy, PolicyEnd, Processor, Step
-from positronic.policy.control import CONTROL_HAS_HELPER
-from positronic.policy.executor import Executor
-from positronic.policy.help import Help, HelpKind
-from positronic.policy.needs import Needs, stated_needs
-from positronic.policy.routines import OperatorAnswer, WithTimeout
-from positronic.policy.sequential import Sequential
-from positronic.policy.tests.fakes import DueAnswer
+from positronic_policy import geom
+from positronic_policy.base import Policy, PolicyEnd, Processor, Step
+from positronic_policy.control import CONTROL_HAS_HELPER
+from positronic_policy.executor import Executor, InferenceCharge
+from positronic_policy.help import Help, HelpKind
+from positronic_policy.needs import Needs, stated_needs
+from positronic_policy.routines import OperatorAnswer, WithTimeout
+from positronic_policy.sequential import Sequential
+from positronic_policy.tests.fakes import DueAnswer
 
 STEP_NS = 100_000_000
 CUBE = geom.Transform3D(translation=[0.5, 0.0, 0.0])

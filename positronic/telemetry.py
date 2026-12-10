@@ -19,6 +19,9 @@ Storage is one set of files per process under ``<out_dir>/telemetry/``: ``<proce
 (OTLP/JSON-lines spans, whose resource block carries the process identity) and ``<process>.stats.jsonl`` (one
 machine-load sample per line). The env server writes its own set; nothing rides over the wire.
 
+The span helpers, the anchor stack and the bound provider live in ``positronic_policy.telemetry``, which needs only
+the OTel API, and this module re-exports them. This module binds a process to its sidecar files and reads them back.
+
 Instrumented code sees one seam: ``from positronic import telemetry`` then ``with telemetry.span('reset'):``.
 Spans need no caller-side check: without an exporter or a ``timings_to`` sink they emit nothing.
 
@@ -31,27 +34,32 @@ An instrumented call site needs only the OTel API, a default dependency, for the
 recording run warns.
 """
 
-import enum
-import functools
 import io
 import json
 import logging
 import os
-import re
 import socket
 import threading
 import time
 import uuid
 from collections.abc import Callable, Generator, Iterator, Mapping
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
-from contextvars import ContextVar
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, NamedTuple
+from typing import IO, TYPE_CHECKING, Any, NamedTuple, cast
 
 import pyarrow as pa
-from opentelemetry import trace
-from opentelemetry.context import Context
-from opentelemetry.trace import Span
+from positronic_policy import telemetry as policy_telemetry
+from positronic_policy.telemetry import Level as Level
+from positronic_policy.telemetry import component_name as component_name
+from positronic_policy.telemetry import enabled as enabled
+from positronic_policy.telemetry import pop_anchor as pop_anchor
+from positronic_policy.telemetry import push_anchor as push_anchor
+from positronic_policy.telemetry import record_span as record_span
+from positronic_policy.telemetry import set_attrs as set_attrs
+from positronic_policy.telemetry import span as span
+from positronic_policy.telemetry import start_span as start_span
+from positronic_policy.telemetry import timings_to as timings_to
+from positronic_policy.telemetry import traced as traced
 
 # The resource-block attribute keys are defined by the stdlib-only env-server writer — the isolated env
 # interpreter cannot import positronic, so the constrained side owns the names and this one follows them.
@@ -71,8 +79,6 @@ if TYPE_CHECKING:
     from opentelemetry.sdk.trace import TracerProvider
 
 logger = logging.getLogger(__name__)
-
-_SCOPE = 'positronic'
 
 _MISSING_EXTRA = (
     'span recording needs the telemetry extra: `uv sync --extra telemetry` (or `pip install positronic[telemetry]`)'
@@ -115,19 +121,6 @@ GPU_PROC_MEM_B = 'proc_mem_b'
 GPU_PROC_UTIL_PCT = 'proc_util_pct'
 
 
-class Level(enum.IntEnum):
-    """How often a span opens. A bound process records each span whose level is at or below its active level.
-
-    ``CALL`` records the spans of a pass, an episode, a reset and a policy call: a few spans for each call.
-    ``STEP`` adds the spans of each control step, of each processor in it and of each device command: hundreds of
-    spans each second on a real robot. The environment variable ``POSITRONIC_TELEMETRY_LEVEL`` holds the name in
-    lower case, ``call`` or ``step``.
-    """
-
-    CALL = 1
-    STEP = 2
-
-
 def level_from_env(default: Level) -> Level:
     """The level that ``POSITRONIC_TELEMETRY_LEVEL`` names, or ``default`` when it is unset or empty."""
     name = os.environ.get(ENV_TELEMETRY_LEVEL, '')
@@ -140,25 +133,6 @@ def level_from_env(default: Level) -> Level:
         raise ValueError(f'{ENV_TELEMETRY_LEVEL}={name!r} names no telemetry level; use one of: {names}') from None
 
 
-# The bound provider is process-global; the anchor stack is per-context. An anchor is a long-running span its
-# owner holds open (a pass, a rollout).
-#
-# - A span opened while no span of the bound trace is active parents to the innermost anchor.
-# - A span opened inside another parents to that one.
-# - With nothing anchored, a span roots.
-# - A copied context carries the anchors it was copied with; a push or pop after the copy does not reach it.
-# - The stack stands in for OTel's ambient context, which does not survive the scheduler's generator hops.
-_provider: 'TracerProvider | None' = None
-# The level of the bound provider. Unbound, a timing sink gets every span.
-_level = Level.STEP
-_anchors: ContextVar[tuple[Span, ...]] = ContextVar('positronic_telemetry_anchors', default=())
-_active_span: ContextVar[Span | None] = ContextVar('positronic_active_span', default=None)
-
-
-# The unbound fallback is a PRIVATE no-op, never ``trace.get_tracer``: a host application embedding this code
-# may have configured OTel's global provider, and an untimed run must not export spans through it.
-_NOOP_TRACER = trace.NoOpTracer()
-
 # The load of a Tegra integrated GPU (a Jetson), in tenths of a percent, at its path on an Orin. Other Jetson models
 # put the file elsewhere, so `StatsSampler` takes the path as an argument.
 TEGRA_GPU_LOAD_PATH = Path('/sys/devices/platform/gpu.0/load')
@@ -166,11 +140,6 @@ TEGRA_GPU_LOAD_PATH = Path('/sys/devices/platform/gpu.0/load')
 # NVML's uint64 "value not available" sentinel. On a driver that cannot attribute a process's GPU memory, the
 # query succeeds and pynvml surfaces this raw value in ``usedGpuMemory`` rather than ``None``.
 _NVML_VALUE_NOT_AVAILABLE = 2**64 - 1
-
-
-def _tracer() -> trace.Tracer:
-    """The bound provider's tracer while a run is timed, else a private no-op tracer."""
-    return _provider.get_tracer(_SCOPE) if _provider is not None else _NOOP_TRACER
 
 
 def spans_path(out_dir: Path | str, process: str) -> Path:
@@ -183,31 +152,11 @@ def stats_path(out_dir: Path | str, process: str) -> Path:
     return Path(out_dir) / TELEMETRY_SUBDIR / f'{process}{STATS_SUFFIX}'
 
 
-def _attr_value(value: Any) -> Any:
-    """One span-attribute value coerced to what OTel accepts: a flat scalar or a homogeneous scalar list.
-    Anything nested is JSON-encoded, so a call site can pass a trial param value without a shape check."""
-    if isinstance(value, (bool, int, float, str)):
-        return value
-    if isinstance(value, (list, tuple)):
-        items = list(value)
-        # OTel drops an array whose elements disagree in type, so a mixed sequence goes the JSON route: the
-        # value survives as text rather than the attribute vanishing from the span.
-        scalars = all(isinstance(item, (bool, int, float, str)) for item in items)
-        if scalars and len({type(item) for item in items}) <= 1:
-            return items
-    return json.dumps(value)
-
-
-def _encode_attrs(attrs: dict[str, Any]) -> dict[str, Any]:
-    return {key: _attr_value(value) for key, value in attrs.items()}
-
-
 @contextmanager
 def _bind_to(path: Path, process: str, run_id: str, level: Level) -> Generator['TracerProvider', None, None]:
     """Provider lifecycle for one process's telemetry: stream the spans up to ``level`` to ``path`` under a
     resource block carrying this process's identity, and register the provider so ``span`` records. The batch
     processor is flushed and shut down on exit — an abrupt exit would otherwise lose its queued tail."""
-    global _provider, _level
     try:  # the OTel SDK and its file exporter ship in the optional `telemetry` extra
         from opentelemetry.exporter.otlp.json.file import FileSpanExporter  # noqa: PLC0415
         from opentelemetry.sdk.resources import Resource  # noqa: PLC0415
@@ -234,13 +183,13 @@ def _bind_to(path: Path, process: str, run_id: str, level: Level) -> Generator['
     _seal_truncated_line(path)
     provider.add_span_processor(BatchSpanProcessor(FileSpanExporter(path)))
     logger.info('telemetry: recording the spans up to the %s level to %s', level.name.lower(), path)
-    _provider, _level = provider, level
+    policy_telemetry.set_provider(provider, level)
     try:
         yield provider
     finally:
         provider.force_flush()
         provider.shutdown()
-        _provider, _level = None, Level.STEP
+        policy_telemetry.set_provider(None, Level.STEP)
 
 
 @contextmanager
@@ -273,7 +222,7 @@ def bind_from_env(process: str) -> Iterator[None]:
     and still raises.
     """
     directory = os.environ.get(ENV_TELEMETRY_DIR)
-    if directory is None or _provider is not None:
+    if directory is None or policy_telemetry.provider() is not None:
         yield
         return
     level = level_from_env(Level.CALL)
@@ -309,140 +258,9 @@ def force_flush() -> None:
     """Flush the batch processor's queue so a crash after this point loses no already-ended span; the owner of
     a long-running span flushes as it closes, so a later crash loses at most that span's tail. Inert while
     unbound."""
-    if _provider is not None:
-        _provider.force_flush()
-
-
-def push_anchor(anchor: Span) -> None:
-    """Make ``anchor`` the innermost anchor: spans opened outside it from now on parent to it."""
-    _anchors.set((*_anchors.get(), anchor))
-
-
-def pop_anchor(anchor: Span) -> None:
-    """Drop ``anchor`` from the stack, wherever in it it sits — a failure path can close anchors out of order,
-    and a stale one would go on parenting later spans into a finished span's trace."""
-    _anchors.set(tuple(held for held in _anchors.get() if held is not anchor))
-
-
-def _anchor_context() -> Any:
-    """The context parenting a span to the innermost anchor, or a root context when nothing is anchored.
-
-    Rooting is explicit rather than ``None``: a host application's current span would adopt the span into a
-    foreign trace, and under parent-based sampling an unsampled one silences the whole sidecar.
-    """
-    anchors = _anchors.get()
-    return trace.set_span_in_context(anchors[-1]) if anchors else Context()
-
-
-def _anchor_parent() -> Any:
-    """Use the ambient parent only within an owned trace; otherwise use the explicit anchor."""
-    anchors = _anchors.get()
-    parent = anchors[-1] if anchors else _active_span.get()
-    if parent is not None:
-        current = trace.get_current_span().get_span_context()
-        if current.is_valid and current.trace_id == parent.get_span_context().trace_id:
-            return None
-    return _anchor_context()
-
-
-def start_span(name: str, level: Level = Level.CALL, /, **attrs: Any) -> Span:
-    """Start a span its caller holds and ends itself, without entering it as the OTel-current span. A no-op
-    while unbound, or above the active level, returns an invalid span the caller ends harmlessly."""
-    if level > _level:
-        return trace.INVALID_SPAN
-    return _tracer().start_span(name, context=_anchor_context(), attributes=_encode_attrs(attrs))
-
-
-def set_attrs(span: Span, **attrs: Any) -> None:
-    """Stamp attributes on a span the caller holds, coerced to what OTel accepts. Inert on a span that records
-    nothing."""
-    if span.is_recording():
-        span.set_attributes(_encode_attrs(attrs))
-
-
-_timing_sink: ContextVar[Callable[[str, int, int], None] | None] = ContextVar('timing_sink', default=None)
-
-
-def enabled(level: Level = Level.CALL) -> bool:
-    """Whether a span at ``level`` records: an exporter or a timing sink is active, and ``level`` is not above the
-    active level."""
-    return level <= _level and (_provider is not None or _timing_sink.get() is not None)
-
-
-@contextmanager
-def timings_to(sink: Callable[[str, int, int], None]) -> Iterator[None]:
-    """Send scoped spans' names and wall-clock bounds to ``sink``, even without a file exporter."""
-    token = _timing_sink.set(sink)
-    try:
-        yield
-    finally:
-        _timing_sink.reset(token)
-
-
-# What ``span`` returns for a span that records nothing. One shared object, so an inert span allocates nothing.
-_INERT_SPAN: AbstractContextManager[Span] = nullcontext(trace.INVALID_SPAN)
-
-
-def span(name: str, level: Level = Level.CALL, /, **attrs: Any) -> AbstractContextManager[Span]:
-    """Time a block and make it the parent of nested spans. Inert without an exporter or timing sink, and above
-    the active level."""
-    if not enabled(level):
-        return _INERT_SPAN
-    return _recorded_span(name, attrs)
-
-
-@contextmanager
-def _recorded_span(name: str, attrs: dict[str, Any]) -> Iterator[Span]:
-    sink = _timing_sink.get()
-    started = time.time_ns() if sink is not None else 0
-    try:
-        with _tracer().start_as_current_span(
-            name, context=_anchor_parent(), attributes=_encode_attrs(attrs)
-        ) as current:
-            token = _active_span.set(current)
-            try:
-                yield current
-            finally:
-                _active_span.reset(token)
-    finally:
-        if sink is not None:
-            sink(name, started, time.time_ns())
-
-
-def component_name(component: object) -> str:
-    """The component's class name in snake_case, without a leading underscore."""
-    name = re.sub(r'(.)([A-Z][a-z]+)', r'\1_\2', type(component).__name__.lstrip('_'))
-    return re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', name).lower()
-
-
-def traced(name: str, level: Level = Level.CALL, /, **attrs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Decorator form of ``span``, timing the whole function call."""
-
-    def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
-        @functools.wraps(func)
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
-            if not enabled(level):
-                return func(*args, **kwargs)
-            with _recorded_span(name, attrs):
-                return func(*args, **kwargs)
-
-        return wrapper
-
-    return decorator
-
-
-def record_span(name: str, start_ns: int, end_ns: int, level: Level = Level.CALL, /, **attrs: Any) -> None:
-    """Record a completed span with explicit wall-clock bounds. Parents like ``span``, and reaches a timing sink.
-    Inert without an exporter or timing sink, and above the active level."""
-    if not enabled(level):
-        return
-    sink = _timing_sink.get()
-    if sink is not None:
-        sink(name, start_ns, end_ns)
-    recorded = _tracer().start_span(
-        name, context=_anchor_parent(), start_time=start_ns, attributes=_encode_attrs(attrs)
-    )
-    recorded.end(end_time=end_ns)
+    bound = policy_telemetry.provider()
+    if bound is not None:
+        cast('TracerProvider', bound).force_flush()
 
 
 def _seal_truncated_line(path: Path) -> None:

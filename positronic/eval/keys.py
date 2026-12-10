@@ -11,6 +11,7 @@ from eval_vocabulary.episode import POLICY_END as POLICY_END
 from eval_vocabulary.episode import SUCCESS as SUCCESS
 from eval_vocabulary.episode import TERMINATED as TERMINATED
 from eval_vocabulary.episode import EndedBy as EndedBy
+from positronic_policy.signal_keys import POSE_SIGNALS as POSE_SIGNALS
 
 # The namespace of the names that a trial owns in its record. Each name of a ``done`` payload is under it.
 NAMESPACE = 'eval'
@@ -31,7 +32,6 @@ SCENE = 'scene'
 # The 3D viewer's pointers into an episode: which signals carry joint angles, which carry poses. One arm per
 # ``JOINT_SIGNALS`` entry, each running ``URDF`` and standing where ``MOUNTS`` places it, keyed by that signal.
 JOINT_SIGNALS = 'joint_signals'
-POSE_SIGNALS = 'pose_signals'
 MOUNTS = 'mounts'
 
 # What the trial charged each model call on the episode clock, an ``InferenceCharge`` value. ``wall`` on a real rig

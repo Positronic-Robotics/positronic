@@ -6,16 +6,16 @@ owners = ["vertix"]
 # An added, removed or changed public method or field of one of these classes. Write `module:Class`.
 # `module:*dataclasses` guards each top-level dataclass of the module, and a new dataclass there is a finding.
 guarded_classes = [
-    "positronic.policy.codecs.base:Codec",
-    "positronic.policy.base:Processor",
+    "positronic_policy.codecs.base:Codec",
+    "positronic_policy.base:Processor",
     "positronic.eval:*dataclasses",
 ]
 
 # A new class that subclasses one of these, directly or through other classes. Write `module:Class`.
 # `Policy` is an alias of `Processor[...]`, so a new policy is a new `Processor` subclass.
 new_subclasses_of = [
-    "positronic.policy.codecs.base:Codec",
-    "positronic.policy.base:Processor",
+    "positronic_policy.codecs.base:Codec",
+    "positronic_policy.base:Processor",
 ]
 
 # A change to a file that matches one of these globs. A `*` also matches a `/`.
@@ -28,7 +28,7 @@ guarded_paths = [
 ]
 
 # Paths guarded only when added. The broader guarded_paths rule already covers all pimm files.
-guarded_new_paths = ["positronic/policy/*"]
+guarded_new_paths = ["positronic/policy/*", "policy/positronic_policy/*"]
 
 # A file that matches one of these globs never needs an approval.
 exempt_paths = [

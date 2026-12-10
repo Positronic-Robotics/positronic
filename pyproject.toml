@@ -50,6 +50,10 @@ dependencies = [
     # exactly for the same reason the client is (wire/README.md).
     "positronic-wire[websocket,grpc]==0.12.10",
     "positronic-model-server[websocket,grpc]==0.3.17",
+    # The server side of a served policy, which positronic.policy re-exports. A workspace member in a clone;
+    # a released `positronic` resolves it from the index, so it is published first, and it is pinned exactly
+    # for the same reason the client is.
+    "positronic-policy==0.1.0",
     # The words an attended rollout records, which the rollouts viewer colours and counts.
     "positronic-eval-vocabulary==0.7.7",
     # The public evals that `positronic eval run` runs here, and the episode lists the MolmoSpaces sim server
@@ -79,6 +83,11 @@ competition-enter="positronic.cli.examples.nebius_competition.enter:main"
 [project.entry-points."positronic.policy.components"]
 dream_stream = "positronic.vendors.dream.stream:DreamStream"
 teleop_help_fields = "positronic.teleop.protocol:HelpFields"
+
+# What positronic adds to positronic-policy, which never imports it (policy/positronic_policy/extensions.py).
+[project.entry-points."positronic.policy.extensions"]
+training_encoder = "positronic.dataset.transforms.episode:Derive"
+model_frame_check = "positronic.drivers.roboarm.ik:check_frame_sites"
 
 [project.optional-dependencies]
 openpi = [
@@ -192,7 +201,7 @@ dev = [
 
 [tool.uv.workspace]
 # Each member builds an independently installable distribution.
-members = ["client", "evals", "wire", "model_server", "vocabulary"]
+members = ["client", "evals", "wire", "model_server", "vocabulary", "policy"]
 
 [tool.uv]
 # lerobot_0_3_3 extra pulls in lerobot==0.3.3 which declares rerun-sdk<0.23,
@@ -243,6 +252,7 @@ positronic-wire = { workspace = true }
 positronic-model-server = { workspace = true }
 positronic-eval-vocabulary = { workspace = true }
 positronic-evals = { workspace = true }
+positronic-policy = { workspace = true }
 # ZED SDK ships one ABI-specific wheel per CPython version; pick by interpreter.
 # `pyzed` links against the ZED SDK installed on the machine, so the wheel version must equal that SDK version.
 # The Jetson stations run JetPack 7 (L4T 39), which SDK 5.0 has no build for, so aarch64 takes SDK 5.4.
@@ -268,7 +278,7 @@ explicit = true
 
 [tool.pytest.ini_options]
 # Search roots, not a list of suites, so a new `tests/` directory is collected without being registered
-testpaths = ["aspire", "client", "evals", "model_server", "pimm", "positronic", "utilities", "vocabulary", "wire"]
+testpaths = ["aspire", "client", "evals", "model_server", "pimm", "policy", "positronic", "utilities", "vocabulary", "wire"]
 python_files = ["test_*.py", "*_test.py"]
 # ASPIRE (aspire/) is outside the workspace, so its tests import it from its directory.
 pythonpath = ["aspire"]
@@ -314,6 +324,7 @@ source = [
     "positronic_evals",
     "positronic_wire",
     "positronic_model_server",
+    "positronic_policy",
 ]
 
 [tool.coverage.report]
@@ -361,7 +372,7 @@ skip-magic-trailing-comma = true
 # .basedpyright/baseline.json; only NEW errors fail. Modules are strictened incrementally.
 typeCheckingMode = "standard"
 pythonVersion = "3.11"
-include = ["aspire", "client", "evals", "model_server", "pimm", "positronic", "wire"]
+include = ["aspire", "client", "evals", "model_server", "pimm", "policy", "positronic", "wire"]
 extraPaths = ["aspire"]
 # mujoco ships no `.pyi` and re-exports from binary extension modules, so its whole API reads as
 # attribute errors without these. Regenerate with utilities/generate_mujoco_stubs.py.

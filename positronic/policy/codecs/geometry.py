@@ -1,37 +1,20 @@
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Self
 
 import numpy as np
 from positronic_model_server.spec import ARGS, NAME, VERSION
+from positronic_policy.codecs.geometry import refuse_unstated_pose_commands as refuse_unstated_pose_commands
 
 from positronic import geom
 from positronic import keys as obs_keys
 from positronic.dataset.transforms.episode import EpisodeTransform, map_signals
-from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition
 from positronic.drivers.roboarm.ik import change_frame
-from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
 from positronic.policy import training
-from positronic.policy.base import Commands
 
-from .base import Codec, CommandsPathCodec, PolicyCommandError
+from .base import Codec, CommandsPathCodec
 
 _QUAT = geom.Rotation.Representation.QUAT
-
-
-def refuse_unstated_pose_commands(commands: Commands, stated_poses: Collection[str]) -> None:
-    """Raise when ``commands`` holds a pose command on a channel whose pose signal is not in ``stated_poses``."""
-    unstated = sorted(
-        name
-        for name, command in commands.items()
-        if isinstance(command, CartesianPosition | CartesianDelta)
-        and f'{name}{obs_keys.POSE_SUFFIX}' not in stated_poses
-    )
-    if unstated:
-        raise PolicyCommandError(
-            f'The policy sends a pose command on {unstated}, and states no {EE_FRAMES} entry for the pose of that '
-            'channel. State the frame of each pose that the policy reads or commands.'
-        )
 
 
 class ChangeEEFrame(CommandsPathCodec):

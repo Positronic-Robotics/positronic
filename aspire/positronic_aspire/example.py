@@ -8,12 +8,11 @@ import os
 
 import configuronic as cfn
 from platform_client.policy_container import AUTH_TOKEN_ENV
-
-from positronic import geom
-from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Runtime, Step
-from positronic.policy.codecs import SelectObservationFields
-from positronic.policy.routines import WithTimeout
-from positronic.policy.sequential import Sequential
+from positronic_policy import geom
+from positronic_policy.base import Obs, Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic_policy.codecs import SelectObservationFields
+from positronic_policy.routines import WithTimeout
+from positronic_policy.sequential import Sequential
 
 from .serve import pick_cube, serve
 

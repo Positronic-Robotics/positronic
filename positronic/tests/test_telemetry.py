@@ -13,8 +13,10 @@ from types import SimpleNamespace
 import psutil
 import pynvml
 import pytest
+from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider as SdkTracerProvider
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
+from positronic_policy import telemetry as policy_telemetry
 
 import pimm
 from positronic import telemetry
@@ -122,7 +124,7 @@ def test_scoped_spans_nest_without_an_episode_anchor(tmp_path):
 
 def test_timing_sink_without_exporter_reports_failures_and_restores_scope(monkeypatch):
     now = 0
-    monkeypatch.setattr(telemetry, 'time', SimpleNamespace(time_ns=lambda: now))
+    monkeypatch.setattr(policy_telemetry, 'time', SimpleNamespace(time_ns=lambda: now))
     timings = []
     with telemetry.timings_to(lambda *args: timings.append(args)):
         with pytest.raises(ValueError, match='failed'):
@@ -297,7 +299,7 @@ def test_unbound_span_never_touches_global_tracer(monkeypatch):
     def _boom(*args, **kwargs):
         raise AssertionError('unbound telemetry must not consult the global tracer provider')
 
-    monkeypatch.setattr(telemetry.trace, 'get_tracer', _boom)
+    monkeypatch.setattr(trace, 'get_tracer', _boom)
     with telemetry.span('probe', index=0):
         pass
 

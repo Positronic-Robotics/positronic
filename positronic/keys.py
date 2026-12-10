@@ -5,14 +5,16 @@ here once, in a leaf module with no positronic imports, so a rename is a single-
 checker propagates instead of a string literal duplicated across codecs, configs, adapters and datasets.
 A key one package owns lives in that package's own ``keys`` module instead: a trial's in ``eval.keys``,
 the robot model's in ``drivers.roboarm.keys``, and so on. A key that a labeler also reads lives in the
-dependency-free ``eval_vocabulary``, and a keys module imports from that package only.
+dependency-free ``eval_vocabulary``, and a key that the policy layer reads lives in ``positronic_policy.signal_keys``.
+A keys module imports from those two only.
 """
 
 from eval_vocabulary.episode import TASK as TASK
+from positronic_policy.signal_keys import EE_POSE_SUFFIX as EE_POSE_SUFFIX
+from positronic_policy.signal_keys import POSE_SUFFIX as POSE_SUFFIX
 
 JOINTS_SUFFIX = '.q'
 JOINT_VEL_SUFFIX = '.dq'
-EE_POSE_SUFFIX = '.ee_pose'
 EE_WRENCH_SUFFIX = '.ee_wrench'
 # The report of an arm's guard: the bindings and the deepest pass per side, in the order of ``BoxSide``, the
 # bindings of the self-collision check, and the committed joint target.
@@ -23,7 +25,6 @@ GUARD_COMMITTED_TARGET_SUFFIX = '.guard.committed_target'
 # The MOS and the rotor temperature in C of each motor of an arm, as ``MotorTemperatures`` gives them.
 MOTOR_TEMP_MOS_SUFFIX = '.motor_temp.mos'
 MOTOR_TEMP_ROTOR_SUFFIX = '.motor_temp.rotor'
-POSE_SUFFIX = '.pose'
 STATUS_SUFFIX = '.status'
 
 # The arm's command channel, and the signals a recorded command unfolds into. The suffixes are the

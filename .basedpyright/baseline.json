@@ -722,6 +722,24 @@
                 }
             }
         ],
+        "./policy/positronic_policy/geom/__init__.py": [
+            {
+                "code": "reportAttributeAccessIssue",
+                "range": {
+                    "startColumn": 43,
+                    "endColumn": 53,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportAttributeAccessIssue",
+                "range": {
+                    "startColumn": 19,
+                    "endColumn": 28,
+                    "lineCount": 1
+                }
+            }
+        ],
         "./positronic/cfg/analysis.py": [
             {
                 "code": "reportArgumentType",
@@ -1762,24 +1780,6 @@
                 "range": {
                     "startColumn": 18,
                     "endColumn": 30,
-                    "lineCount": 1
-                }
-            }
-        ],
-        "./positronic/geom/__init__.py": [
-            {
-                "code": "reportAttributeAccessIssue",
-                "range": {
-                    "startColumn": 43,
-                    "endColumn": 53,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportAttributeAccessIssue",
-                "range": {
-                    "startColumn": 19,
-                    "endColumn": 28,
                     "lineCount": 1
                 }
             }

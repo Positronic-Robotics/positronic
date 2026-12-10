@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 from positronic_model_server import keys as offboard_keys
 from positronic_model_server import protocol, spec, websocket_wire
+from positronic_policy import telemetry as policy_telemetry
 from positronic_wire import grpc, registry, websocket, wire
 
 from positronic import keys, telemetry, telemetry_keys
@@ -1497,7 +1498,7 @@ def test_model_timing_excludes_codec_work_and_belongs_to_each_request(served, mo
     now_ns = 0
     clock = SimpleNamespace(monotonic=time.monotonic, time_ns=lambda: now_ns)
     monkeypatch.setattr('positronic.offboard.server.time', clock)
-    monkeypatch.setattr(telemetry, 'time', clock)
+    monkeypatch.setattr(policy_telemetry, 'time', clock)
 
     class TimedModel(FixedModel):
         def __call__(self, obs: Obs, *, session_id: str):

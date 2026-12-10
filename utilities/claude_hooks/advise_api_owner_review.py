@@ -75,10 +75,15 @@ CHECK_FAILED_ADVICE = (
 )
 
 
-def guarded_class_files(config: check.Config) -> set[str]:
-    """The module files of the guarded classes."""
+def guarded_class_files(root: Path, config: check.Config) -> set[str]:
+    """The module files of the guarded classes.
+
+    A workspace member, such as `policy/`, holds its package one level down.
+    """
     modules = {entry.module.replace('.', '/') for entry in config.guarded_classes}
-    return {*(f'{module}.py' for module in modules), *(f'{module}/__init__.py' for module in modules)}
+    files = {*(f'{module}.py' for module in modules), *(f'{module}/__init__.py' for module in modules)}
+    members = [manifest.parent.name for manifest in root.glob('*/pyproject.toml')]
+    return files | {f'{member}/{file}' for member in members for file in files}
 
 
 def checkout_of(path: Path) -> Path | None:
@@ -243,7 +248,7 @@ def edit_advice(payload: dict, target: Path) -> str | None:
         return None
     config = check.Config.load(root / CONFIG_FILE)
     path = target.relative_to(root).as_posix()
-    if not config.is_guarded(path, added=not target.exists()) and path not in guarded_class_files(config):
+    if not config.is_guarded(path, added=not target.exists()) and path not in guarded_class_files(root, config):
         return None
     if (marker := advice_marker(payload, path)) is not None:
         try:

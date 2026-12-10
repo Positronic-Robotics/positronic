@@ -1,10 +1,11 @@
 """The keys of the robot model an episode carries, of the frame each of its pose signals is stated in, and of the
 settings each arm runs with."""
 
+from positronic_policy.signal_keys import EE_FRAMES as EE_FRAMES
+from positronic_policy.signal_keys import URDF as URDF
+
 # The robot type an episode records as a static: ``i2rt_yam``, ``droid``.
 ROBOT = 'robot'
-# The robot model, carried in episode statics for the transforms that solve against it (``IKJointsAction``).
-URDF = 'urdf'
 JOINT_NAMES = 'joint_names'
 # The mesh files that ``URDF`` names, by file name, as bytes.
 MESHES = 'meshes'
@@ -29,9 +30,6 @@ SIDE_OFFSET = 'offset'
 SIDE_PAD_ALLOWANCE = 'pad_allowance'
 SIDE_RIGID_ALLOWANCE = 'rigid_allowance'
 
-# Where each pose signal sits, keyed by the signal, as dumped ``models.EEFrame`` entries. A rig, a recording and a
-# policy that reads poses state it.
-EE_FRAMES = 'ee_frames'
 
 # The gravity torque factor per joint that an arm's controller reports.
 GRAVITY_COMP_FACTOR = 'gravity_comp_factor'

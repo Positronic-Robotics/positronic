@@ -5,7 +5,14 @@ description = "An example ASPIRE policy made of calls, which runs locally, on a 
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-dependencies = ["positronic", "positronic-platform-client"]
+# The policy layer, not all of `positronic`: no robot drivers, simulators or dataset tools.
+dependencies = [
+    "configuronic>=0.7.0",
+    "positronic-platform-client",
+    "positronic-policy",
+    # The websocket extra brings uvicorn, which `WebsocketWire` serves on.
+    "positronic-model-server[websocket]",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -14,5 +21,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["positronic_aspire"]
 
+# ASPIRE is outside the workspace, so it names the workspace members it needs by path. They are editable, so an
+# install after a sync of the workspace keeps the copies that the sync installed.
 [tool.uv.sources]
-positronic = { path = "..", editable = true }
+positronic-platform-client = { path = "../client", editable = true }
+positronic-policy = { path = "../policy", editable = true }
+positronic-model-server = { path = "../model_server", editable = true }

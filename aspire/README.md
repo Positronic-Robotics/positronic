@@ -4,6 +4,11 @@ An example policy made of calls, `PickCube`, and the entry that serves it. `Pick
 grasps it, checks that the gripper holds it, and lifts it, with the [routines](../positronic/policy/docs/routines.md).
 Positronic does not depend on this package.
 
+The package imports only the policy layer, [`positronic-policy`](../policy/README.md), and not `positronic`. The
+server needs no robot drivers, simulators or dataset tools. To install the server alone, run
+`uv sync --locked --package positronic-policy` and then `uv pip install ./aspire`, as the Dockerfile does. The rig
+side of a run, `positronic eval run`, needs all of `positronic`.
+
 ## Your code
 
 `positronic_aspire/example.py` gives `locate`, `move_to`, `grasp` and `codec`; `check` asks the operator. Its calls move

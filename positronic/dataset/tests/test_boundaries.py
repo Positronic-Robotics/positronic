@@ -10,7 +10,14 @@ from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WOR
 _DATASET_ROOT = Path(positronic.dataset.__file__).parent
 
 
-_TELEMETRY_ROOTS = ('telemetry', 'opentelemetry', 'positronic.telemetry', 'positronic.telemetry_keys')
+_TELEMETRY_ROOTS = (
+    'telemetry',
+    'opentelemetry',
+    'positronic.telemetry',
+    'positronic.telemetry_keys',
+    'positronic_policy.telemetry',
+    'positronic_policy.telemetry_keys',
+)
 
 
 def _is_telemetry_path(path: str) -> bool:

@@ -3,13 +3,14 @@ viewer, the sim ``robot_meta``, and offline IK, plus the Robotiq 2F-85 graft sha
 real arm and the live franka driver."""
 
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any, NamedTuple
+from typing import NamedTuple
 
 import numpy as np
-from pydantic import BaseModel, BeforeValidator, ConfigDict, PlainSerializer, TypeAdapter
+from positronic_policy.frames import EEFrame as EEFrame
+from positronic_policy.frames import ee_frames_entry as ee_frames_entry
+from positronic_policy.frames import parse_ee_frames as parse_ee_frames
 
 from positronic import geom, keys
 from positronic.drivers.roboarm import keys as roboarm_keys
@@ -47,44 +48,6 @@ PANDA_HAND_FRAME = geom.Transform3D(np.array([0.0, 0.0, -0.04525]), geom.Rotatio
 YAM_GRASP_SITE_FRAME = geom.Transform3D(
     np.array([0.0, 0.0408, -0.0033]), geom.Rotation.from_euler([0.0, 0.0, -1.5707963268])
 )
-_QUAT = geom.Rotation.Representation.QUAT
-
-
-def _transform_from_vector(value: Any) -> Any:
-    if isinstance(value, geom.Transform3D):
-        return value
-    return geom.Transform3D.from_vector(np.asarray(value, dtype=np.float64), _QUAT)
-
-
-# A ``[tx,ty,tz,qw,qx,qy,qz]`` vector in a dump.
-Offset = Annotated[
-    geom.Transform3D,
-    BeforeValidator(_transform_from_vector),
-    PlainSerializer(lambda transform: transform.as_vector(_QUAT).tolist(), return_type=list[float]),
-]
-
-
-class EEFrame(BaseModel):
-    """Where a pose signal sits: ``offset`` from ``site``, a site of the robot model."""
-
-    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True, extra='forbid')
-
-    site: str
-    offset: Offset = geom.Transform3D.identity
-
-
-_EE_FRAMES_SCHEMA = TypeAdapter(dict[str, EEFrame])
-
-
-def ee_frames_entry(frames: Mapping[str, EEFrame]) -> dict[str, Any]:
-    """The ``EE_FRAMES`` entry of a meta or statics dict that states ``frames``."""
-    return {roboarm_keys.EE_FRAMES: _EE_FRAMES_SCHEMA.dump_python(dict(frames), mode='json')}
-
-
-def parse_ee_frames(entry: Any) -> dict[str, EEFrame]:
-    """The ``EEFrame`` per pose signal that an ``EE_FRAMES`` entry states."""
-    return _EE_FRAMES_SCHEMA.validate_python(entry)
-
 
 # Seat the gripper on the flange as the real 2F-85 coupler sits: +90deg about the approach axis, so the pads close
 # along flange y, which is y of ``GRIPPER_SITE``.

@@ -7,10 +7,9 @@ import configuronic as cfn
 from positronic_model_server.server import ModelServer
 from positronic_model_server.server_wire import ServedHostPort
 from positronic_model_server.websocket_wire import WebsocketWire
-
-from positronic.policy.base import Policy
-from positronic.policy.codecs import Codec
-from positronic.policy.serve import PolicyModel
+from positronic_policy.base import Policy
+from positronic_policy.codecs import Codec
+from positronic_policy.serve import PolicyModel
 
 from .pick_cube import PickCube
 

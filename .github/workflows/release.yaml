@@ -188,10 +188,47 @@ jobs:
           packages-dir: evals/dist
           skip-existing: true
 
+  # The policy layer pins the model server and the vocabulary, so both are on the index first.
+  publish-policy-pypi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [publish-model-server-pypi, publish-vocabulary-pypi]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Enable uv (with cache)
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Build sdist and wheel
+        working-directory: policy
+        run: |
+          rm -rf dist/
+          uvx --from build pyproject-build --sdist --wheel
+
+      - name: Twine check
+        run: uvx twine check policy/dist/*
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          packages-dir: policy/dist
+          skip-existing: true
+
   publish-pypi:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [verify-release, publish-client-pypi, publish-evals-pypi, publish-wire-pypi, publish-model-server-pypi, publish-vocabulary-pypi]
+    needs:
+      - verify-release
+      - publish-client-pypi
+      - publish-evals-pypi
+      - publish-wire-pypi
+      - publish-model-server-pypi
+      - publish-vocabulary-pypi
+      - publish-policy-pypi
     steps:
       - name: Checkout
         uses: actions/checkout@v4
