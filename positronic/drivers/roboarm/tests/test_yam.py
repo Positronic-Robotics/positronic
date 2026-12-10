@@ -1283,6 +1283,19 @@ def test_the_joint_range_is_the_range_of_the_i2rt_arm_model():
     rig.loop.close()
 
 
+def test_a_followed_pose_on_a_chain_that_reports_no_joint_limits_sends_finite_joints():
+    rig = Rig(park_after_idle_s=60.0)
+    rig.vendor.joint_limits = np.array([[-np.inf, np.inf]] * 6)  # as the echo chain of a sim run reports
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = start.translation + np.array([0.0, 0.1, 0.0])
+        asked = _stream_poses(rig, _line(start.translation, there, start.rotation, 0.5))
+        assert np.all(np.isfinite(asked)), 'the ramp sent joints that are not finite'
+    finally:
+        rig.loop.close()
+
+
 def test_a_cartesian_target_that_needs_joint_4_below_minus_half_pi_reaches_the_chain():
     rig = Rig(park_after_idle_s=60.0)  # no idle park before the ramped move ends
     try:
