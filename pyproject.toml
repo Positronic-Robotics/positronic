@@ -99,7 +99,7 @@ hardware = [
 # The Franka arm, apart from `hardware`, because `positronic-franka` ships no wheel: it builds against a
 # libfranka that the machine must already carry. A station with no Franka installs `hardware` without it.
 franka = [
-    "positronic-franka>=0.12.7; sys_platform == 'linux'",
+    "positronic-franka>=0.12.8; sys_platform == 'linux'",
     # The arm model that a guard of the arm needs. Its wheels are for Linux only.
     "shared-kinematics>=0.1.3; sys_platform == 'linux'",
 ]
