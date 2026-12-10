@@ -146,6 +146,15 @@ A Linux service that runs as a user other than the user at the screen shows the 
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
 only the user at the screen has the sound output.
 
+### Contact buzz
+
+With `--contact_force=<newtons>`, the Quest controller of an arm under control buzzes when a contact of the arm starts:
+the force on the gripper changes by more than `contact_force` within `--contact_window_sec` (0.3 s by default). The
+force estimate of the Franka drifts slowly with the pose and the speed of the arm, so only a fast change counts. A push
+that holds gives one buzz. A release gives no buzz: it is a change that brings the force nearer to the force before the
+last contact. The driver of each arm must estimate the wrench. The Franka driver does, and the YAM driver does not. The
+service logs each contact with the change of the force. Set the values on the rig.
+
 ### Help requests
 
 A run can make the teleop service a helper of a selector, for example the manager of `Dagger`. The base of the
