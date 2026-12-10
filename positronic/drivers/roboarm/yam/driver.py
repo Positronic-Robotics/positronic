@@ -583,6 +583,7 @@ class _Arm(DriverRun[command.CommandType]):
         """Command the grip, and the joints of one tick toward the streamed ``target``: through the tracker where the
         arm has one, else by ``command_step_toward``, which takes joints only. ``receipt`` is of the command that asked
         for ``target``."""
+        # rules-allow: second-source — a rig opts in to the tracker by config; this stream goes once the rigs run it
         if self._tracker is not None:
             self._command_tracked(self._tracker, target, grip, receipt)
         elif isinstance(target, np.ndarray):
