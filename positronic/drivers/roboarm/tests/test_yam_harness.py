@@ -257,10 +257,6 @@ CLIPPED_TARGET_STARTS_NO_RAMP = (
 )
 LONG_TURN = 'The YAM IK turns the grip the long way round to reach a target'
 STALL_AT_A_SIDE = 'The guard does not let an arm that touches a box side return along a path that dips into that side'
-REACH_TOWARD = (
-    'The YAM stream follows a pose target out of reach to the nearest pose, and gives up the grip turn for the reach: '
-    'at full stretch toward FAR_XYZ the grip turns 68 degrees'
-)
 
 
 @pytest.fixture(scope='module', params=[False, True], ids=['no_box', 'box'])
@@ -323,10 +319,19 @@ def _grip_turn_rad(ticks: reach_return.Ticks) -> float:
     return reach_return.largest_turn_rad([kin.fk(joints).rotation for joints in ticks.sent])
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=REACH_TOWARD)
-def test_the_return_into_reach_turns_the_grip_less_than_30_degrees(pose_return):
+def test_the_return_into_reach_ends_at_the_pose_back_in_reach(pose_return):
     back = YamKinematics().fk(pose_return.sent[-1]).translation
     np.testing.assert_allclose(back, harness.RETURN_XYZ, atol=REACHED_M)
+
+
+REACH_TOWARD = (
+    'The YAM stream follows a pose target out of reach to the nearest pose, and gives up the grip turn for the reach: '
+    'at full stretch toward FAR_XYZ the grip turns 68 degrees'
+)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=REACH_TOWARD)
+def test_the_return_into_reach_turns_the_grip_less_than_30_degrees(pose_return):
     assert _grip_turn_rad(pose_return) < reach_return.MAX_GRIP_TURN_RAD
 
 
