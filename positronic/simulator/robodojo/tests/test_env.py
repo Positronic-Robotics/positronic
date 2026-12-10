@@ -72,13 +72,47 @@ class _RobotManager:
         return self.robot_key[self.robot_list.index(robot)].data
 
 
-class _EvalEnv:
-    """Stands in for RoboDojo's ``EvalEnv``: each action lands its joint and gripper targets at once."""
+class _LayoutManager:
+    """Stands in for RoboDojo's ``LayoutManager``: an object at x = its index, and no pose for a fluid."""
 
-    def __init__(self, task: str, layout_set: int, *, unstable: set[int], succeed_at, unstable_at, robots):
+    def __init__(self, objects: dict[str, list[dict[str, str]]]):
+        self.object_records_by_type = {kind: SimpleNamespace(layout_records_by_env=[r]) for kind, r in objects.items()}
+        self._fluids = {record['inst_name'] for record in objects.get('Fluid', [])}
+        self._index = {record['inst_name']: i for i, record in enumerate(sum(objects.values(), []))}
+
+    def get_instance_pose(self, env_idx: int, inst_name: str) -> tuple[Any, Any]:
+        assert env_idx == 0
+        if inst_name in self._fluids:
+            return None, None
+        return np.array([self._index[inst_name], 0.5, 0.8], dtype=np.float32), np.array([1.0, 0.0, 0.0, 0.0])
+
+
+class _RewardManager:
+    """Stands in for RoboDojo's ``RewardManager`` after its reset: no check, no query and a process score of 0."""
+
+    def __init__(self):
+        self.check_list, self.trigger_check_list, self.final_check_list = [[]], [[]], [[]]
+        self.query_list, self.trigger_query_list = [[]], [[]]
+        self.score = 0.0
+
+    def get_score(self) -> list[float]:
+        return [self.score]
+
+
+class _EvalEnv:
+    """Stands in for RoboDojo's ``EvalEnv``: each action lands its joint and gripper targets at once.
+
+    The task has two check stages and one query. Each action passes a stage, adds 15 to the process score, and counts
+    the query once.
+    """
+
+    def __init__(self, task: str, layout_set: int, *, unstable: set[int], succeed_at, unstable_at, robots, objects):
         self.task, self.layout_set = task, layout_set
         self.unstable, self.succeed_at, self.unstable_at = unstable, succeed_at, unstable_at
         self.robot_manager = _RobotManager(robots)
+        self.scene_manager = SimpleNamespace(layout_manager=_LayoutManager(objects))
+        self.reward_manager = _RewardManager()
+        self.commands: dict[str, list[float]] = {}
         self.obs_manager = SimpleNamespace(collect_interval=10.0)
         self.dt = 0.004
         self.step_lim = _STEP_LIMIT
@@ -96,19 +130,32 @@ class _EvalEnv:
         self.sim = object()
         self.end_flag, self.success, self.count = [False], [True], 0
         self.unstable_envs: set[int] = set()
+        self.reward_manager, self.commands = _RewardManager(), {}
         if seed[0] in self.unstable:
             self.end_flag, self.success = [True], [False]
             raise _Unstable
+        # The robot's initial state: each gripper open.
+        manager = self.robot_manager
+        self.commands = {manager.process_name(robot.gripper_name): [1.0] for robot in manager.robot_list}
 
     def run_reward(self) -> None:
         self.calls.append('run_reward')
+        self.reward_manager.check_list = [[['stage 0 checks'], ['stage 1 checks']]]
+        self.reward_manager.query_list = [[[['query checks'], 1, 0]]]
 
     def get_score(self) -> None:
         self.calls.append('get_score')
 
     def get_obs_batch(self, env_idx_list: list[int]) -> list[dict]:
         frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        return [{'vision': {_CAMERA: {'color': frame}}, 'instruction': _INSTRUCTION, 'env_idx': 0}]
+        return [
+            {
+                'vision': {_CAMERA: {'color': frame}},
+                'action': dict(self.commands),
+                'instruction': _INSTRUCTION,
+                'env_idx': 0,
+            }
+        ]
 
     def take_action_batch(self, actions: list[dict], env_idx_list: list[int]) -> None:
         (action,) = actions
@@ -124,6 +171,15 @@ class _EvalEnv:
             if robot.gripper_move['sign'] != 1:
                 opening = 1.0 - opening
             joints[0, _JOINTS] = opening * (_GRIPPER_HIGH - _GRIPPER_LOW) + _GRIPPER_LOW
+            self.commands[manager.process_name(robot.gripper_name)] = list(
+                action[manager.process_name(robot.gripper_name)]
+            )
+        rewards = self.reward_manager
+        if rewards.check_list[0]:
+            rewards.check_list[0].pop(0)
+            rewards.score += 15.0
+        for query in rewards.query_list[0]:
+            query[2] += 1
         if self.count == self.unstable_at:
             # RoboDojo's ``mark_env_unstable``.
             self.end_flag, self.success = [True], [False]
@@ -134,17 +190,34 @@ class _EvalEnv:
             self.end_flag, self.success = [True], [False]
 
 
+# RoboDojo's layout records of each object type: two labelled bowls, a piece of clutter with no label, and a fluid.
+_OBJECTS = {
+    'Rigid': [
+        {'label': 'bowl0', 'inst_name': 'bowl_10_1'},
+        {'label': 'bowl1', 'inst_name': 'bowl_10_2'},
+        {'inst_name': 'pen_3_3'},
+    ],
+    'Fluid': [{'label': 'water', 'inst_name': 'water_0_4'}],
+}
+
+
 @pytest.fixture
 def make_env():
     """A ``RobodojoEnv`` over stand-in ``EvalEnv`` objects, and the list of the ``EvalEnv`` objects that it built."""
 
-    def make(*, unstable=(), succeed_at=None, unstable_at=None, env_class=_EvalEnv, robots=None):
+    def make(*, unstable=(), succeed_at=None, unstable_at=None, env_class=_EvalEnv, robots=None, objects=_OBJECTS):
         built: list[_EvalEnv] = []
 
         def build(task: str, layout_set: int) -> _EvalEnv:
             arms = robots if robots is not None else [_robot('left'), _robot('right')]
             native = env_class(
-                task, layout_set, unstable=set(unstable), succeed_at=succeed_at, unstable_at=unstable_at, robots=arms
+                task,
+                layout_set,
+                unstable=set(unstable),
+                succeed_at=succeed_at,
+                unstable_at=unstable_at,
+                robots=arms,
+                objects=objects,
             )
             built.append(native)
             return native
@@ -380,6 +453,94 @@ def test_an_action_on_a_channel_the_robot_has_not_is_refused(make_env):
 
     with pytest.raises(ValueError, match='no action channels'):
         env.step({0: action})
+
+
+def test_each_frame_records_the_pose_of_each_object_under_its_label_in_the_layout(make_env):
+    env, _ = make_env()
+    env.reset(_token())
+
+    poses = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)}))[protocol.FRAME_OBS][keys.OBJECT_POSE]
+
+    np.testing.assert_allclose(poses['.bowl0'], [0.0, 0.5, 0.8, 1.0, 0.0, 0.0, 0.0])
+    np.testing.assert_allclose(poses['.bowl1'], [1.0, 0.5, 0.8, 1.0, 0.0, 0.0, 0.0])
+    assert poses['.bowl0'].dtype == np.float32
+
+
+def test_an_object_with_no_label_records_under_robodojos_instance_name_and_a_fluid_records_no_pose(make_env):
+    env, _ = make_env()
+
+    poses = _slot(env.reset(_token()))[protocol.FRAME_OBS][keys.OBJECT_POSE]
+
+    assert poses.keys() == {'.bowl0', '.bowl1', '.pen_3_3'}
+
+
+def test_two_objects_of_one_name_are_refused(make_env):
+    twins = {'Rigid': [{'label': 'bowl', 'inst_name': 'bowl_10_1'}, {'label': 'bowl', 'inst_name': 'bowl_10_2'}]}
+    env, _ = make_env(objects=twins)
+
+    with pytest.raises(ValueError, match="two objects of the layout have the name 'bowl'"):
+        env.reset(_token())
+
+
+def _checks(obs: dict[str, Any]) -> dict[str, Any]:
+    return {name: np.asarray(value).tolist() for name, value in obs[keys.CHECKS].items()}
+
+
+def test_each_frame_records_robodojos_counters_of_the_checks_of_the_task(make_env):
+    env, _ = make_env()
+
+    reset = _slot(env.reset(_token()))[protocol.FRAME_OBS]
+    step = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)}))[protocol.FRAME_OBS]
+
+    counters = {
+        f'.{keys.CHECKS_TRIGGER_LEFT}': 0,
+        f'.{keys.CHECKS_FINAL_LEFT}': 0,
+        f'.{keys.CHECKS_QUERY_TARGETS}': [1],
+    }
+    assert _checks(reset) == {**counters, f'.{keys.CHECKS_LEFT}': 2, f'.{keys.CHECKS_QUERY_COUNTS}': [0]}
+    assert _checks(step) == {**counters, f'.{keys.CHECKS_LEFT}': 1, f'.{keys.CHECKS_QUERY_COUNTS}': [1]}
+
+
+def test_a_triggered_query_records_its_count_and_its_target(make_env):
+    class _Triggered(_EvalEnv):
+        def run_reward(self) -> None:
+            super().run_reward()
+            self.reward_manager.trigger_query_list = [[(['condition'], ['query checks'], 'level', False, 2, 0)]]
+
+    env, _ = make_env(env_class=_Triggered)
+
+    checks = _checks(_slot(env.reset(_token()))[protocol.FRAME_OBS])
+
+    assert checks[f'.{keys.CHECKS_TRIGGER_QUERY_COUNTS}'] == [0]
+    assert checks[f'.{keys.CHECKS_TRIGGER_QUERY_TARGETS}'] == [2]
+
+
+def test_each_frame_records_robodojos_process_score(make_env):
+    env, _ = make_env()
+
+    reset = _slot(env.reset(_token()))[protocol.FRAME_OBS]
+    step = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)}))[protocol.FRAME_OBS]
+
+    assert (reset[keys.PROCESS_SCORE], step[keys.PROCESS_SCORE]) == (0.0, 15.0)
+
+
+def test_each_frame_records_the_last_gripper_command_of_each_arm_with_1_for_open(make_env):
+    env, _ = make_env()
+
+    reset = _slot(env.reset(_token()))[protocol.FRAME_OBS]
+    step = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.25)}))[protocol.FRAME_OBS]
+
+    assert reset[keys.COMMANDED_GRIP] == {'.left': 1.0, '.right': 1.0}
+    assert step[keys.COMMANDED_GRIP] == {'.left': 0.75, '.right': 0.75}
+
+
+def test_a_layout_that_fails_the_stability_check_records_no_gripper_command(make_env):
+    env, _ = make_env(unstable={3})
+
+    obs = _slot(env.reset(_token(layout=3)))[protocol.FRAME_OBS]
+
+    assert obs[keys.COMMANDED_GRIP] == {}
+    assert obs[keys.PROCESS_SCORE] == 0.0
 
 
 def test_close_releases_a_launched_scene_and_no_other(make_env):

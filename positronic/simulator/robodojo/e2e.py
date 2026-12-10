@@ -1,5 +1,5 @@
-"""End-to-end check of the RoboDojo env server at the socket: the task list, a reset, an episode to the step limit, and
-the arms and grippers that follow joint and grip commands.
+"""End-to-end check of the RoboDojo env server at the socket: the task list, a reset with its privileged fields, an
+episode to the step limit, and the arms and grippers that follow joint and grip commands.
 
 It needs a host with an NVIDIA GPU and its driver. The first run builds RoboDojo's environment and fetches its assets
 (about 40 GB)::
@@ -51,8 +51,32 @@ def _check_task_list(conn: EnvConnection, task: str) -> int:
     return params[robodojo_keys.STEP_LIMIT]
 
 
+def _commanded_grip(obs: dict[str, Any], arm: str) -> float:
+    return float(obs[robodojo_keys.COMMANDED_GRIP][f'.{arm}'])
+
+
+def _check_privileged(obs: dict[str, Any]) -> None:
+    """Assert the privileged fields of a reset frame: a pose per object, the check counters, and open grippers."""
+    poses = obs[robodojo_keys.OBJECT_POSE]
+    assert poses, 'the reset gives no object pose'
+    for name, pose in poses.items():
+        assert np.asarray(pose).shape == (7,) and np.isfinite(pose).all(), f'the object {name} has the pose {pose}'
+    counters = {
+        f'.{name}'
+        for name in (robodojo_keys.CHECKS_LEFT, robodojo_keys.CHECKS_TRIGGER_LEFT, robodojo_keys.CHECKS_FINAL_LEFT)
+    }
+    checks = obs[robodojo_keys.CHECKS]
+    assert counters <= checks.keys(), f'the reset gives the check counters {sorted(checks)}'
+    score = float(obs[robodojo_keys.PROCESS_SCORE])
+    assert 0.0 <= score <= 100.0, f'the process score is {score}, outside [0, 100]'
+    for arm in robodojo_keys.ARMS:
+        assert np.isclose(_commanded_grip(obs, arm), 1.0), f'the {arm} gripper starts with a command to close'
+    print(f'  privileged: {len(poses)} object poses, checks {dict(checks)}, process score {score}')
+
+
 def _check_reset(conn: EnvConnection, token: dict[str, Any]) -> dict[str, Any]:
-    """Reset to ``token`` and assert the frame: three camera frames, six joints and a grip per arm, and the goal."""
+    """Reset to ``token`` and assert the frame: three camera frames, six joints and a grip per arm, the goal, and the
+    privileged fields."""
     frame_shape, arm_joints = (480, 640, 3), 6
     frame = conn.reset(token)
     obs = frame[protocol.FRAME_OBS]
@@ -67,6 +91,7 @@ def _check_reset(conn: EnvConnection, token: dict[str, Any]) -> dict[str, Any]:
     decoded = RobodojoAdapter(CAMERAS).observations(obs)
     for arm in robodojo_keys.ARMS:
         assert keys.arm_channel(keys.ROBOT_STATE, arm) in decoded, f'the adapter decodes no state of the {arm} arm'
+    _check_privileged(obs)
     print(f'  reset: goal {goal!r}, control_dt {frame[protocol.FRAME_CONTROL_DT]} s')
     return obs
 
@@ -127,6 +152,9 @@ def _check_commands(conn: EnvConnection, token: dict[str, Any]) -> None:
         travel = _grip(closed, arm) - _grip(opened, arm)
         print(f'  {arm} grip: {_grip(closed, arm):.2f} closed, {_grip(opened, arm):.2f} open')
         assert travel > grip_travel, f'the {arm} gripper closes by {travel:.2f} of its range, not by {grip_travel}'
+        # RoboDojo reports its gripper command with 1 for open, so a grip of 1 is a command of 0.
+        commands = (_commanded_grip(closed, arm), _commanded_grip(opened, arm))
+        assert np.allclose(commands, (0.0, 1.0)), f'the {arm} gripper commands are {commands}, not (0, 1)'
 
 
 def _token(task: str, layout_set: int, layout: int) -> dict[str, Any]:

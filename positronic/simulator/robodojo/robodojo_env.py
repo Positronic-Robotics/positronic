@@ -7,7 +7,8 @@ The env drives the ``EvalEnv`` as RoboDojo's own eval client does. A reset runs 
 layout, and then the hooks that RoboDojo's ``run_eval`` runs before the first action. A step is one
 ``take_action_batch``: RoboDojo moves each arm to its joint target over one control period and checks the task. The
 episode ends at RoboDojo's own verdict: the task succeeds, the episode reaches the task's step limit, or RoboDojo marks
-the episode unstable.
+the episode unstable. The privileged fields of an observation come from RoboDojo's state with no check evaluated again,
+because a check can change that state.
 """
 
 import logging
@@ -104,12 +105,62 @@ class RobodojoEnv(EnvProtocol):
             opening = 1.0 - opening
         return float(np.clip(1.0 - opening, 0.0, 1.0))
 
+    def _object_poses(self) -> dict[str, np.ndarray]:
+        """The ``keys.OBJECT_POSE`` field: the pose of each object of the layout, read as RoboDojo's checks read it."""
+        # The fields of an object's record in RoboDojo's layout. Clutter has no label.
+        label, instance = 'label', 'inst_name'
+        layout = self._native.scene_manager.layout_manager
+        poses: dict[str, np.ndarray] = {}
+        for records in layout.object_records_by_type.values():
+            for record in records.layout_records_by_env[self._ENV]:
+                name = f'.{record.get(label, record[instance])}'
+                if name in poses:
+                    raise ValueError(f'two objects of the layout have the name {name[1:]!r}')
+                pos, quat = layout.get_instance_pose(self._ENV, inst_name=record[instance])
+                # RoboDojo gives no pose for a fluid or a dynamic object.
+                if pos is not None:
+                    poses[name] = np.concatenate([pos, quat]).astype(np.float32)
+        return poses
+
+    def _checks(self) -> dict[str, Any]:
+        """The ``keys.CHECKS`` field: the counters of RoboDojo's reward manager."""
+        rewards, env = self._native.reward_manager, self._ENV
+        # RoboDojo holds a query as [checks, target, count].
+        # It holds a triggered query as (condition, checks, mode, status, target, count).
+        queries, trigger_queries = rewards.query_list[env], rewards.trigger_query_list[env]
+        return protocol.numeric_signals({
+            keys.CHECKS_LEFT: len(rewards.check_list[env]),
+            keys.CHECKS_TRIGGER_LEFT: len(rewards.trigger_check_list[env]),
+            keys.CHECKS_FINAL_LEFT: len(rewards.final_check_list[env]),
+            keys.CHECKS_QUERY_COUNTS: [query[2] for query in queries],
+            keys.CHECKS_QUERY_TARGETS: [query[1] for query in queries],
+            keys.CHECKS_TRIGGER_QUERY_COUNTS: [query[5] for query in trigger_queries],
+            keys.CHECKS_TRIGGER_QUERY_TARGETS: [query[4] for query in trigger_queries],
+        })
+
+    def _commanded_grips(self, obs: dict[str, Any]) -> dict[str, np.float32]:
+        """The ``keys.COMMANDED_GRIP`` field, from the last command of each joint group in a RoboDojo observation."""
+        commands = obs['action']
+        manager = self._native.robot_manager
+        grips = {}
+        for arm, robot in self._arms():
+            # RoboDojo has no command before the robot's initial state, which a layout that fails the check never gets.
+            if (command := commands.get(manager.process_name(robot.gripper_name))) is not None:
+                grips[f'.{arm}'] = np.float32(command[0])
+        return grips
+
     def _observe(self, obs: dict[str, Any]) -> dict[str, Any]:
-        """The wire observation: each arm's state and measured grip, and the colour frame of each camera."""
+        """The wire observation: each arm's state and measured grip, the colour frame of each camera, and the
+        privileged fields."""
         # The key of the camera frames in a RoboDojo observation, and of the colour image of each camera.
         vision, color = 'vision', 'color'
         manager = self._native.robot_manager
-        payload: dict[str, Any] = {}
+        payload: dict[str, Any] = {
+            keys.OBJECT_POSE: self._object_poses(),
+            keys.CHECKS: self._checks(),
+            keys.PROCESS_SCORE: np.float32(self._native.reward_manager.get_score()[self._ENV]),
+            keys.COMMANDED_GRIP: self._commanded_grips(obs),
+        }
         for arm, robot in self._arms():
             q, dq = self._joints(robot)
             # Link 6 in the env frame, as [x, y, z, qw, qx, qy, qz].
