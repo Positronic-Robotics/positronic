@@ -13,13 +13,7 @@ from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import protocol
 from positronic.simulator.molmo_spaces import keys as molmo_keys
 from positronic.simulator.molmo_spaces import mapping
-from positronic.simulator.molmo_spaces.adapter import (
-    SHOULDER_CAMERAS,
-    WRIST_CAMERAS,
-    MolmoAdapter,
-    ShoulderSide,
-    camera_dict,
-)
+from positronic.simulator.molmo_spaces.adapter import SHOULDER_CAMERAS, WRIST_CAMERAS, MolmoAdapter, ShoulderSide
 from positronic.simulator.molmo_spaces.success_profile import SuccessProfile
 
 FIXTURE = Path(__file__).parent / 'droid_obs.npz'
@@ -31,8 +25,29 @@ def _payload() -> dict:
         return dict(npz)
 
 
+_BENCH = mapping.BenchmarkPath('molmospaces-bench-v1', 'procthor-10k', 'FrankaPickDroidMiniBench', 'pick_20251231')
+_BENCH_PARAMS = dict(zip(molmo_keys.BENCHMARK_DIMENSIONS, _BENCH, strict=True))
+
+
+def _trial(exterior_sides=_LEFT_FIRST, **settings) -> dict:
+    """The params of a trial of episode 3 as the eval config gives them, with ``settings`` in place of its own."""
+    return {
+        **_BENCH_PARAMS,
+        molmo_keys.EPISODE_INDEX: 3,
+        molmo_keys.EXTERIOR_SIDES: [side.value for side in exterior_sides],
+        molmo_keys.EPISODE_CAMERAS: {},
+        molmo_keys.WITH_RIGHT_SHOULDER: ShoulderSide.RIGHT in exterior_sides,
+        molmo_keys.WITH_OBJECT_IMAGE_POINTS: True,
+        molmo_keys.SUCCESS_PROFILE: SuccessProfile.MOLMO_NATIVE.value,
+        molmo_keys.ENV_HOOK: None,
+        **settings,
+    }
+
+
 def _adapter(exterior_sides=_LEFT_FIRST) -> MolmoAdapter:
-    return MolmoAdapter(camera_dict(exterior_sides), with_right_shoulder=ShoulderSide.RIGHT in exterior_sides)
+    adapter = MolmoAdapter()
+    adapter.reset_token(_trial(exterior_sides))
+    return adapter
 
 
 def test_observations_assemble_robot_state():
@@ -130,6 +145,11 @@ def test_observations_prefer_the_first_camera_name_the_benchmark_carries():
     assert np.array_equal(obs[keys.WRIST_IMAGE].array, payload[_WRIST_NEW])
 
 
+def test_observations_before_a_reset_token_are_refused():
+    with pytest.raises(RuntimeError, match='after a reset token'):
+        MolmoAdapter().observations(_payload())
+
+
 def test_observations_fail_on_the_last_camera_name_when_none_is_present():
     payload = _payload()
     del payload[_WRIST_OLD]
@@ -147,18 +167,12 @@ def test_terminal_reports_success_only_when_done():
     assert adapter.terminal(running) is None
 
 
-_BENCH = mapping.BenchmarkPath('molmospaces-bench-v1', 'procthor-10k', 'FrankaPickDroidMiniBench', 'pick_20251231')
-_BENCH_PARAMS = dict(zip(molmo_keys.BENCHMARK_DIMENSIONS, _BENCH, strict=True))
-# The trial param that the eval config adds to the env's task params.
-_NATIVE = {molmo_keys.SUCCESS_PROFILE: SuccessProfile.MOLMO_NATIVE.value}
-
-
 def test_task_params_name_an_episode_the_way_the_reset_token_reads_it():
     adapter = _adapter()
     record = {
         **_BENCH._asdict(),
         mapping.TASK_NAME: 'put the banana in the bowl',
-        mapping.TOKEN_EPISODE_INDEX: 3,
+        mapping.TOKEN_EPISODE_INDEX: 4,
         mapping.TASK_HORIZON_SEC: 30.0,
         mapping.TASK_ENV_HOOK: 'site_hook.py@sha256:ab12',
     }
@@ -166,12 +180,11 @@ def test_task_params_name_an_episode_the_way_the_reset_token_reads_it():
         {
             **_BENCH_PARAMS,
             eval_keys.TASK: 'put the banana in the bowl',
-            molmo_keys.EPISODE_INDEX: 3,
+            molmo_keys.EPISODE_INDEX: 4,
             molmo_keys.TASK_HORIZON: 30.0,
-            molmo_keys.ENV_HOOK: 'site_hook.py@sha256:ab12',
         }
     ]
-    assert adapter.reset_token({**adapter.task_params([record])[0], **_NATIVE})[mapping.TOKEN_EPISODE_INDEX] == 3
+    assert adapter.reset_token({**_trial(), **adapter.task_params([record])[0]})[mapping.TOKEN_EPISODE_INDEX] == 4
 
 
 def test_a_horizon_override_rides_from_the_record_to_the_reset_token():
@@ -186,7 +199,7 @@ def test_a_horizon_override_rides_from_the_record_to_the_reset_token():
     }
     [params] = adapter.task_params([record])
     assert params[molmo_keys.TASK_HORIZON] == params[molmo_keys.TASK_HORIZON_OVERRIDE] == 120.0
-    assert adapter.reset_token({**params, **_NATIVE})[mapping.TOKEN_HORIZON_SEC] == 120.0
+    assert adapter.reset_token({**_trial(), **params})[mapping.TOKEN_HORIZON_SEC] == 120.0
 
 
 def test_no_horizon_override_keeps_the_record_and_the_token_free_of_one():
@@ -201,7 +214,7 @@ def test_no_horizon_override_keeps_the_record_and_the_token_free_of_one():
     }
     [params] = adapter.task_params([record])
     assert molmo_keys.TASK_HORIZON_OVERRIDE not in params
-    assert mapping.TOKEN_HORIZON_SEC not in adapter.reset_token({**params, **_NATIVE})
+    assert mapping.TOKEN_HORIZON_SEC not in adapter.reset_token({**_trial(), **params})
 
 
 def test_reset_token_carries_benchmark_episode_and_seed():
@@ -214,8 +227,8 @@ def test_reset_token_carries_benchmark_episode_and_seed():
         mapping.WITH_OBJECT_IMAGE_POINTS: True,
         mapping.TOKEN_SUCCESS_PROFILE: SuccessProfile.MOLMO_NATIVE.value,
     }
-    assert adapter.reset_token({**_BENCH_PARAMS, **_NATIVE, molmo_keys.EPISODE_INDEX: 3, eval_keys.SEED: 7}) == expected
-    assert adapter.reset_token({**_BENCH_PARAMS, **_NATIVE, molmo_keys.EPISODE_INDEX: 2}) == {
+    assert adapter.reset_token({**_trial(), eval_keys.SEED: 7}) == expected
+    assert adapter.reset_token({**_trial(), molmo_keys.EPISODE_INDEX: 2}) == {
         **_BENCH._asdict(),
         mapping.TOKEN_EPISODE_INDEX: 2,
         mapping.TOKEN_SEED: None,
@@ -226,7 +239,7 @@ def test_reset_token_carries_benchmark_episode_and_seed():
 
 
 def test_reset_token_carries_the_success_profile_of_the_trial():
-    params = {**_BENCH_PARAMS, molmo_keys.EPISODE_INDEX: 3, molmo_keys.SUCCESS_PROFILE: SuccessProfile.STRICT_V1.value}
+    params = _trial(**{molmo_keys.SUCCESS_PROFILE: SuccessProfile.STRICT_V1.value})
     assert _adapter().reset_token(params)[mapping.TOKEN_SUCCESS_PROFILE] == SuccessProfile.STRICT_V1.value
 
 
@@ -252,59 +265,86 @@ def test_a_reset_that_states_another_profile_or_none_is_refused(asked, stated):
 @pytest.mark.parametrize('profile', list(SuccessProfile))
 def test_a_reset_that_states_the_profile_of_the_trial_is_accepted_beside_fields_it_does_not_know(profile):
     frame = _reset_frame({mapping.META_SUCCESS_PROFILE: profile.value, 'a_later_field': 1})
-    _adapter().check_reset({molmo_keys.SUCCESS_PROFILE: profile.value}, frame)
+    _adapter().check_reset({molmo_keys.SUCCESS_PROFILE: profile.value, molmo_keys.ENV_HOOK: None}, frame)
 
 
 _HOOK_FILE = mapping.HookFile(Path('/hooks/site_hook.py'), 'ab12')
+_HOOKED = {molmo_keys.ENV_HOOK: _HOOK_FILE.record}
 
 
-def _hooked_adapter() -> MolmoAdapter:
-    return MolmoAdapter(camera_dict(_LEFT_FIRST), with_right_shoulder=True, hook_file=_HOOK_FILE)
-
-
-def test_reset_token_names_the_hook_file_and_its_digest_only_when_the_eval_has_a_hook():
-    params = {**_BENCH_PARAMS, **_NATIVE, molmo_keys.EPISODE_INDEX: 3}
-    token = _hooked_adapter().reset_token(params)
-    assert mapping.HookFile.of(token) == _HOOK_FILE
-    assert mapping.HookFile.of(_adapter().reset_token(params)) is None
+def test_reset_token_names_the_hook_file_and_its_digest_only_when_the_trial_has_a_hook():
+    adapter = MolmoAdapter([_HOOK_FILE])
+    assert mapping.HookFile.of(adapter.reset_token(_trial(**_HOOKED))) == _HOOK_FILE
+    assert mapping.HookFile.of(adapter.reset_token(_trial())) is None
 
 
 @pytest.mark.parametrize(
-    ('adapter', 'ran'),
+    ('asked', 'ran'),
     [
-        (_hooked_adapter, None),  # A server that takes no hook from the token states none.
-        (_hooked_adapter, 'site_hook.py@sha256:cd34'),
-        (_adapter, _HOOK_FILE.record),
+        (_HOOKED, None),  # A server that takes no hook from the token states none.
+        (_HOOKED, 'site_hook.py@sha256:cd34'),
+        ({}, _HOOK_FILE.record),
     ],
 )
-def test_a_reset_under_another_hook_than_the_eval_asks_is_refused(adapter, ran):
+def test_a_reset_under_another_hook_than_the_trial_asks_is_refused(asked, ran):
     frame = _reset_frame({mapping.META_SUCCESS_PROFILE: SuccessProfile.MOLMO_NATIVE.value, mapping.META_ENV_HOOK: ran})
     with pytest.raises(RuntimeError, match='env hook'):
-        adapter().check_reset(_NATIVE, frame)
+        MolmoAdapter([_HOOK_FILE]).check_reset(_trial(**asked), frame)
 
 
-def test_a_reset_under_the_hook_that_the_eval_asks_is_accepted():
+def test_a_reset_under_the_hook_that_the_trial_asks_is_accepted():
     frame = _reset_frame({
         mapping.META_SUCCESS_PROFILE: SuccessProfile.MOLMO_NATIVE.value,
         mapping.META_ENV_HOOK: 'site_hook.py@sha256:ab12',
     })
-    _hooked_adapter().check_reset(_NATIVE, frame)
+    MolmoAdapter([_HOOK_FILE]).check_reset(_trial(**_HOOKED), frame)
 
 
-@pytest.mark.parametrize('exterior_sides', [[ShoulderSide.LEFT], list(ShoulderSide)])
 @pytest.mark.parametrize('with_right_shoulder', [False, True])
-def test_reset_token_asks_for_the_right_shoulder_as_the_adapter_is_told_whatever_its_cameras(
-    exterior_sides, with_right_shoulder
-):
-    params = {**_BENCH_PARAMS, **_NATIVE, molmo_keys.EPISODE_INDEX: 3}
-    adapter = MolmoAdapter(camera_dict(exterior_sides), with_right_shoulder=with_right_shoulder)
-    assert adapter.reset_token(params)[mapping.WITH_RIGHT_SHOULDER] is with_right_shoulder
+def test_reset_token_asks_for_the_right_shoulder_as_the_trial_states(with_right_shoulder):
+    params = _trial(**{molmo_keys.WITH_RIGHT_SHOULDER: with_right_shoulder})
+    assert MolmoAdapter().reset_token(params)[mapping.WITH_RIGHT_SHOULDER] is with_right_shoulder
 
 
-def test_reset_token_drops_the_object_image_points_only_when_the_adapter_asks():
-    params = {**_BENCH_PARAMS, **_NATIVE, molmo_keys.EPISODE_INDEX: 3}
-    dropped = MolmoAdapter(camera_dict(_LEFT_FIRST), with_right_shoulder=True, with_object_image_points=False)
-    assert dropped.reset_token(params)[mapping.WITH_OBJECT_IMAGE_POINTS] is False
+def test_reset_token_drops_the_object_image_points_only_when_the_trial_asks():
+    params = _trial(**{molmo_keys.WITH_OBJECT_IMAGE_POINTS: False})
+    assert MolmoAdapter().reset_token(params)[mapping.WITH_OBJECT_IMAGE_POINTS] is False
+    assert MolmoAdapter().reset_token(_trial())[mapping.WITH_OBJECT_IMAGE_POINTS] is True
+
+
+# An episode camera that the policy sees in place of the default camera of its image key.
+_EPISODE_CAMERA = 'exo_camera_2'
+
+
+def test_one_adapter_serves_each_trial_under_the_settings_of_that_trial():
+    payload = _payload()
+    payload[_EPISODE_CAMERA] = np.full_like(payload[mapping.RIGHT_SHOULDER_CAMERA], 7)
+    adapter = MolmoAdapter([_HOOK_FILE])
+    hooked = _trial(
+        [ShoulderSide.LEFT],
+        **{
+            molmo_keys.EPISODE_CAMERAS: {keys.EXTERIOR_IMAGE_2: _EPISODE_CAMERA},
+            molmo_keys.WITH_OBJECT_IMAGE_POINTS: False,
+            molmo_keys.SUCCESS_PROFILE: SuccessProfile.MOLMO_NATIVE_TAIL_V1.value,
+            **_HOOKED,
+        },
+    )
+    strict = _trial(_LEFT_FIRST[::-1], **{molmo_keys.SUCCESS_PROFILE: SuccessProfile.STRICT_V1.value})
+
+    hooked_token = adapter.reset_token(hooked)
+    hooked_obs = adapter.observations(payload)
+    strict_token = adapter.reset_token(strict)
+    strict_obs = adapter.observations(payload)
+
+    assert mapping.HookFile.of(hooked_token) == _HOOK_FILE
+    assert mapping.HookFile.of(strict_token) is None
+    settings = (mapping.WITH_RIGHT_SHOULDER, mapping.WITH_OBJECT_IMAGE_POINTS, mapping.TOKEN_SUCCESS_PROFILE)
+    assert [hooked_token[key] for key in settings] == [False, False, SuccessProfile.MOLMO_NATIVE_TAIL_V1.value]
+    assert [strict_token[key] for key in settings] == [True, True, SuccessProfile.STRICT_V1.value]
+    np.testing.assert_array_equal(hooked_obs[keys.EXTERIOR_IMAGE].array, payload[_EXTERIOR_OLD])
+    np.testing.assert_array_equal(hooked_obs[keys.EXTERIOR_IMAGE_2].array, payload[_EPISODE_CAMERA])
+    np.testing.assert_array_equal(strict_obs[keys.EXTERIOR_IMAGE].array, payload[mapping.RIGHT_SHOULDER_CAMERA])
+    np.testing.assert_array_equal(strict_obs[keys.EXTERIOR_IMAGE_2].array, payload[_EXTERIOR_OLD])
 
 
 def test_the_privileged_channel_carries_the_physics_state_and_the_task_metrics():

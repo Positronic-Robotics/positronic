@@ -60,6 +60,8 @@ class Serializers:
                 keys.GUARD_DEEPEST_SUFFIX: np.array([guard.deepest[side] for side in BoxSide]),
                 keys.GUARD_COMMITTED_TARGET_SUFFIX: guard.committed_target,
             }
+        if (temperatures := state.motor_temperatures) is not None:
+            entries |= {keys.MOTOR_TEMP_MOS_SUFFIX: temperatures.mos, keys.MOTOR_TEMP_ROTOR_SUFFIX: temperatures.rotor}
         return entries
 
     @staticmethod
