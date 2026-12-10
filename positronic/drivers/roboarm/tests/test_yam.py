@@ -754,7 +754,7 @@ def test_the_bimanual_embodiment_states_a_frame_for_each_pose_signal_of_both_arm
 
 
 # The height of the arm-base frame of each bimanual embodiment under the earlier model.
-EARLIER_MOUNT_Z = [(embodiment_cfg.yam_bimanual, 0.311), (embodiment_cfg.yam_bimanual_yambox, 0.322)]
+EARLIER_MOUNT_Z = [(embodiment_cfg.yam_bimanual, 0.311), (embodiment_cfg.yam_bimanual_yambox, 0.303)]
 # The 7 µm between the two models moves an IK answer by less than this.
 SAME_JOINTS_RAD = 3e-4
 
