@@ -362,8 +362,10 @@ class _Follow:
     still_since: float = 0.0  # since when the stream stays near ``still_near``
     commanded_at: float = -np.inf  # when the stream last sent a command
     stepped: np.ndarray = field(default_factory=lambda: np.zeros(6))  # the last joint step that the follow took
-    # The move of the target in the tick of ``stepped``: its shift and its turn
-    stepped_with: np.ndarray = field(default_factory=lambda: np.zeros(6))
+    # The move of the target in the last command: its shift and its turn from the target before. It holds over ticks
+    # with no command, so that a stream slower than the control loop still moves on
+    moving: np.ndarray = field(default_factory=lambda: np.zeros(6))
+    stepped_with: np.ndarray = field(default_factory=lambda: np.zeros(6))  # ``moving`` in the tick of ``stepped``
     turn: _Turn | None = None
     # The search of the postures that runs, and the arm-base target it searches for: the followed target, or the goal of
     # the turn
@@ -681,10 +683,15 @@ class _Arm(DriverRun[command.CommandType]):
             self.command_step_toward(goal, grip, receipt)
             return
         follow = self._follow or _Follow()
+        target = self._base_pose.inv * goal
         if receipt is not None:
             follow.commanded_at = self.clock.now()
             follow.cut_counted = False
-        target = self._base_pose.inv * goal
+            last = follow.target or target
+            follow.moving = np.concatenate([
+                target.translation - last.translation,
+                (last.rotation.inv * target.rotation).as_rotvec,
+            ])
         turn = follow.turn
         if turn is not None and np.array_equal(sent, turn.to):
             follow.turn = follow.search = turn = None
@@ -723,9 +730,7 @@ class _Arm(DriverRun[command.CommandType]):
         if follow.still_near is None or not self._near(follow.still_near, target, self._STILL_M, self._STILL_RAD):
             follow.still_near, follow.still_since = target, now
         step = joints - sent
-        last = follow.target or target
-        moved = np.concatenate([target.translation - last.translation, (last.rotation.inv * target.rotation).as_rotvec])
-        undoes = float(step @ follow.stepped) < 0.0 and float(moved @ follow.stepped_with) > 0.0
+        undoes = float(step @ follow.stepped) < 0.0 and float(follow.moving @ follow.stepped_with) > 0.0
         if (
             follow.out_of_reach
             and self._kin.progress_per_rad(target, sent, joints) < self._MIN_PROGRESS_M_PER_RAD
@@ -733,7 +738,7 @@ class _Arm(DriverRun[command.CommandType]):
         ):
             joints = sent
         elif np.any(step != 0.0):
-            follow.stepped, follow.stepped_with = step, moved
+            follow.stepped, follow.stepped_with = step, follow.moving
         return self._checked_reach(follow, goal, target, sent, joints)
 
     def _checked_reach(

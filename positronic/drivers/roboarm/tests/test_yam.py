@@ -1245,11 +1245,13 @@ def test_a_cartesian_target_that_needs_joint_4_below_minus_half_pi_reaches_the_c
         rig.loop.close()
 
 
-def _stream_poses(rig, poses):
-    """Push one Cartesian target a tick, and return the joints the chain was asked for meanwhile."""
+def _stream_poses(rig, poses, every: int = 1):
+    """Tick once for each Cartesian target, push the target of every ``every``-th tick, and return the joints the chain
+    was asked for meanwhile."""
     sent = len(rig.vendor.targets)
-    for pose in poses:
-        rig.commands.push(command.CartesianPosition(pose))
+    for i, pose in enumerate(poses):
+        if i % every == 0:
+            rig.commands.push(command.CartesianPosition(pose))
         rig.tick()
     return _asked(rig)[sent:]
 
@@ -1397,7 +1399,12 @@ def test_an_arm_at_a_noisy_target_out_of_reach_comes_to_rest(rig, noise_m):
     assert np.max(np.abs(held - held[0])) < np.radians(0.1), 'the noise of the target moved the arm'
 
 
-def test_a_slow_target_out_of_reach_takes_the_arm_along_with_few_stops_and_no_buzz(rig):
+# A stream sends a new pose every this many control ticks
+STREAM_EVERY_TICKS = [1, 2, 3, 5]
+
+
+@pytest.mark.parametrize('every', STREAM_EVERY_TICKS)
+def test_a_slow_target_out_of_reach_takes_the_arm_along_with_few_stops_and_no_buzz(rig, every):
     rig.ready()
     start = YamKinematics().fk(RAISED)
     far = np.array([1.0, -0.15, 0.30])  # out of reach, moved along y at 100 mm/s
@@ -1405,7 +1412,7 @@ def test_a_slow_target_out_of_reach_takes_the_arm_along_with_few_stops_and_no_bu
         rig, _line(start.translation, far, start.rotation, 1.0) + [geom.Transform3D(far, start.rotation)] * 200
     )
     moving = [geom.Transform3D(far + np.array([0.0, 0.001 * k, 0.0]), start.rotation) for k in range(1, 301)]
-    steps = np.diff(_stream_poses(rig, moving), axis=0)
+    steps = np.diff(_stream_poses(rig, moving, every), axis=0)
     largest = np.max(np.abs(steps), axis=1)
     starts = int(np.sum((largest[1:] > 1e-9) & (largest[:-1] <= 1e-9)))
     assert starts <= 10, f'the arm started from rest {starts} times'
@@ -1413,7 +1420,8 @@ def test_a_slow_target_out_of_reach_takes_the_arm_along_with_few_stops_and_no_bu
     assert np.sum(np.abs(steps[:, 2])) < np.radians(90), 'joint 3 went back and forth'
 
 
-def test_a_target_out_of_reach_that_turns_in_place_does_not_make_the_arm_buzz(rig):
+@pytest.mark.parametrize('every', STREAM_EVERY_TICKS)
+def test_a_target_out_of_reach_that_turns_in_place_does_not_make_the_arm_buzz(rig, every):
     rig.ready()
     start = YamKinematics().fk(RAISED)
     far = np.array([1.0, -0.15, 0.30])  # out of reach
@@ -1424,7 +1432,7 @@ def test_a_target_out_of_reach_that_turns_in_place_does_not_make_the_arm_buzz(ri
         geom.Transform3D(far, start.rotation * geom.Rotation.from_rotvec(np.array([0.0, 0.0, np.radians(0.2 * k)])))
         for k in range(1, 301)
     ]
-    steps = np.diff(_stream_poses(rig, turning), axis=0)
+    steps = np.diff(_stream_poses(rig, turning, every), axis=0)
     assert np.sum(np.abs(steps[:, 2])) < np.radians(90), 'joint 3 went back and forth'
 
 
