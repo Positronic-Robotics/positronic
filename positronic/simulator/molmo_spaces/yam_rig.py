@@ -8,13 +8,18 @@ Frames:
 - The robot body ``<prefix>base`` is on the floor, under the centre of the bottom face of the plate. x points forward
   from the arms, y to the left arm, z up.
 - The stand is a box from the floor to the bottom face of the plate.
-- Upstream's arm model is not the i2rt model of RoboLab: its joint1 is 4.9 mm lower above the arm frame. So each arm
-  is put at the height that sets its joint1 axis ``joint1_above_plate_top`` above the plate top, as on the rig.
+- Upstream's arm model is not the i2rt model of RoboLab: its joint2 axis is 9.5 mm lower above the arm frame. So each
+  arm is put at the height that sets its joint2 axis ``joint2_above_plate_top`` above the plate top, as on the rig.
+  The joint1 axis is vertical, so its height does not move a link.
+- Upstream's finger colliders cover one edge of each finger, 14 to 50 mm off the wrist axis. So the fingers collide
+  with the pad and carriage boxes of the i2rt model, ``finger_boxes``, in their place. The upstream link_6 frame
+  turns by ``_WRIST_TURN`` from the i2rt link6 frame.
 """
 
 from typing import Any
 
 import mujoco as mj
+import numpy as np
 
 from molmo_spaces.configs.robot_configs import (  # pyright: ignore[reportMissingImports]
     BimanualYamRobotConfig,
@@ -25,6 +30,13 @@ LEFT, RIGHT = 'left', 'right'
 # The names in upstream's bimanual_yam.xml.
 _ARM_FRAME = '{side}_arm_frame'
 _JOINT1_BODY = '{side}_link_1'
+_JOINT2_BODY = '{side}_link_2'
+_WRIST_BODY = '{side}_link_6'
+# The finger bodies of each hand, and the body that carries the pad of each i2rt finger, with the sign of its mirror.
+_FINGER_BODIES = ('link_left_finger', 'lf_rot', 'lf_down', 'link_right_finger', 'rf_rot', 'rf_down')
+_PAD_BODIES = (('lf_down', 1.0), ('rf_down', -1.0))
+# A vector in the upstream link_6 frame is this matrix times the vector in the i2rt link6 frame, and the reverse.
+_WRIST_TURN = np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])
 _PLATE_RGBA = (0.75, 0.75, 0.78, 1.0)
 _STAND_RGBA = (0.3, 0.2, 0.1, 1.0)
 
@@ -67,14 +79,49 @@ class RigYamRobot(BimanualYamRobot):
 
         robot_spec = cls._load_robot_spec(robot_config, strip_meshes=strip_meshes)
         for side, y in ((LEFT, robot_config.mount_y), (RIGHT, -robot_config.mount_y)):
-            joint1_height = robot_spec.body(_JOINT1_BODY.format(side=side)).pos[2]
+            # link_1 turns only about z in the arm frame, so the joint2 height is the sum of the two body heights.
+            joint2_height = (
+                robot_spec.body(_JOINT1_BODY.format(side=side)).pos[2]
+                + robot_spec.body(_JOINT2_BODY.format(side=side)).pos[2]
+            )
             robot_spec.frame(_ARM_FRAME.format(side=side)).pos = [
                 0.0,
                 y,
-                plate_top + robot_config.joint1_above_plate_top - joint1_height,
+                plate_top + robot_config.joint2_above_plate_top - joint2_height,
             ]
+        _put_i2rt_fingers(robot_spec, robot_config.finger_boxes)
         robot_root = robot_spec.body(cls.robot_model_root_name())
         robot_body.add_frame().attach_body(robot_root, prefix, '')
+
+
+def _put_i2rt_fingers(robot_spec: mj.MjSpec, finger_boxes: dict[str, dict[str, Any]]) -> None:
+    """Replace the finger colliders of ``robot_spec`` with ``finger_boxes``, at the closed fingers."""
+    model = robot_spec.copy().compile()
+    data = mj.MjData(model)
+    mj.mj_kinematics(model, data)
+    for side in (LEFT, RIGHT):
+        for name in _FINGER_BODIES:
+            for geom in robot_spec.body(f'{side}_{name}').geoms:
+                geom.contype = geom.conaffinity = 0
+        wrist = data.body(_WRIST_BODY.format(side=side))
+        wrist_rot = wrist.xmat.reshape(3, 3) @ _WRIST_TURN
+        for name, mirror in _PAD_BODIES:
+            body = data.body(f'{side}_{name}')
+            body_rot = body.xmat.reshape(3, 3)
+            quat = np.zeros(4)
+            mj.mju_mat2Quat(quat, (body_rot.T @ wrist_rot).ravel())
+            for part, box in finger_boxes.items():
+                cx, cy, cz = box['center']
+                center = wrist.xpos + wrist_rot @ np.array([cx, mirror * cy, cz])
+                robot_spec.body(f'{side}_{name}').add_geom(
+                    name=f'{side}_{name}_{part}',
+                    type=mj.mjtGeom.mjGEOM_BOX,
+                    size=[v / 2 for v in box['size']],
+                    pos=(body_rot.T @ (center - body.xpos)).tolist(),
+                    quat=quat.tolist(),
+                    group=4,
+                    density=0.0,
+                )
 
 
 class RigYamRobotConfig(BimanualYamRobotConfig):
@@ -91,9 +138,12 @@ class RigYamRobotConfig(BimanualYamRobotConfig):
     """The plate depth along x and width along y."""
     plate_thickness: float
     plate_center_x: float
-    joint1_above_plate_top: float
-    """The height of the joint1 axis above the plate top."""
+    joint2_above_plate_top: float
+    """The height of the joint2 axis above the plate top."""
     stand_x: tuple[float, float]
     stand_y: tuple[float, float]
     stand_height: float
     """The height of the plate bottom above the floor."""
+    finger_boxes: dict[str, dict[str, Any]]
+    """The collision boxes of the i2rt tip_left finger in the i2rt link6 frame at the closed fingers: each a
+    ``center`` and a ``size``. The other finger is the mirror in y."""
