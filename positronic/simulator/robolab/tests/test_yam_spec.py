@@ -1,7 +1,10 @@
 """The two-arm YAM robot of the RoboLab env server, checked without Isaac Lab: the URDF it builds, its kinematics
 against the i2rt model, its labels, and the action that the wire commands map to."""
 
+import importlib.util
+import sys
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import mujoco
 import numpy as np
@@ -9,6 +12,7 @@ import pytest
 
 from positronic import keys
 from positronic.cfg import embodiment
+from positronic.simulator.amazon_abc import mapping as abc_mapping
 from positronic.simulator.env_server import protocol
 from positronic.simulator.robolab import keys as robolab_keys
 from positronic.simulator.robolab import yam_spec as spec
@@ -312,3 +316,100 @@ def test_each_camera_has_square_pixels_and_the_fitted_field_of_view(camera, fov_
     assert cam.horizontal_aperture / cam.vertical_aperture == pytest.approx(spec.CAMERA_WIDTH / spec.CAMERA_HEIGHT)
     fov_y = np.degrees(2 * np.arctan(cam.vertical_aperture / 2 / spec.CAMERA_FOCAL_LENGTH))
     assert fov_y == pytest.approx(fov_y_deg, abs=0.1)
+
+
+_ABC_DIR = Path(abc_mapping.__file__).parent
+# ABC's arm base bodies in ABC's world, ABC 6c467ce.
+_ABC_ARM_BASES = {spec.LEFT: (0.2525, 0.31, 0.76), spec.RIGHT: (0.2525, -0.31, 0.76)}
+
+
+@pytest.fixture
+def camera_fit(monkeypatch):
+    """ABC's ``camera_fit`` module, loaded as ABC's interpreter loads it, beside its ``mapping``."""
+    for name in ('mapping', 'camera_fit'):
+        module_spec = importlib.util.spec_from_file_location(name, _ABC_DIR / f'{name}.py')
+        assert module_spec is not None and module_spec.loader is not None
+        module = importlib.util.module_from_spec(module_spec)
+        monkeypatch.setitem(sys.modules, name, module)
+        module_spec.loader.exec_module(module)
+    return sys.modules['camera_fit']
+
+
+def test_the_abc_arm_bases_are_those_of_abc_scenes():
+    for side in spec.SIDES:
+        base = np.add(spec.mount_xyz(side, spec.ABC), spec.ABC.root_in_world)
+        assert base == pytest.approx(np.add(_ABC_ARM_BASES[side], abc_mapping.BUNDLED_YAM_BASE))
+
+
+def test_the_yambox_station_holds_the_rig_constants():
+    assert (
+        spec.mount_xyz(spec.LEFT)
+        == spec.mount_xyz(spec.LEFT, spec.YAMBOX)
+        == (0.0, spec.MOUNT_Y, spec.PLATE_THICKNESS - spec.BASE_UNDER_PLATE_TOP)
+    )
+    assert spec.YAMBOX.cameras is spec.CAMERAS
+    assert spec.STATIONS == {'yambox': spec.YAMBOX, 'abc': spec.ABC}
+
+
+@pytest.mark.parametrize(
+    ('camera', 'fov_y_deg'),
+    [(robolab_keys.TOP_CAMERA, 78.8), (robolab_keys.LEFT_WRIST_CAMERA, 79.7), (robolab_keys.RIGHT_WRIST_CAMERA, 79.7)],
+)
+def test_each_abc_camera_has_square_pixels_and_the_zed_x_field_of_view(camera, fov_y_deg):
+    cam = spec.ABC.cameras[camera]
+    width, height = spec.ABC.camera_size
+    assert cam.horizontal_aperture / cam.vertical_aperture == pytest.approx(width / height)
+    fov_y = np.degrees(2 * np.arctan(cam.vertical_aperture / 2 / spec.CAMERA_FOCAL_LENGTH))
+    assert fov_y == pytest.approx(fov_y_deg, abs=1e-9)
+
+
+def test_the_abc_top_camera_is_the_zed_x_fit_over_the_arm_bases(camera_fit):
+    top = camera_fit.ZED_X_FIT.top
+    cam = spec.ABC.cameras[robolab_keys.TOP_CAMERA]
+    assert cam.parent == 'base_plate'
+    # The fit is over the midpoint of ABC's arm base bodies.
+    mounts = np.mean(list(_ABC_ARM_BASES.values()), axis=0) - spec.ABC.root_in_world
+    np.testing.assert_allclose(cam.pos, mounts + np.asarray(top.offset), atol=1e-9)
+    rot = np.empty(9)
+    mujoco.mju_quat2Mat(rot, np.asarray(cam.rot_wxyz, dtype=float) / np.linalg.norm(cam.rot_wxyz))
+    np.testing.assert_allclose(rot.reshape(3, 3), camera_fit.top_camera_axes(top), atol=1e-5)
+    assert top.fovy_deg == 78.8
+
+
+def test_the_abc_stand_is_under_the_plate_reaches_the_table_top_and_is_invisible():
+    (x0, x1), (y0, y1), (_z0, z1) = spec.ABC.stand
+    assert x0 <= spec.PLATE_CENTER_X - spec.PLATE_SIZE[0] / 2
+    assert spec.PLATE_CENTER_X + spec.PLATE_SIZE[0] / 2 <= x1
+    assert y0 <= -spec.PLATE_SIZE[1] / 2 and spec.PLATE_SIZE[1] / 2 <= y1
+    assert z1 == 0.0
+    assert 'token visibility = "invisible"' in spec.stand_usda(spec.ABC)
+    assert 'visibility' not in spec.stand_usda()
+
+
+def test_the_abc_home_joints_are_inside_the_limits():
+    for side in spec.SIDES:
+        for q, (lo, hi) in zip(spec.ABC.home_joints[side], spec.ARM_LIMITS, strict=True):
+            assert lo < q < hi
+
+
+def test_the_abc_urdf_moves_each_arm_by_the_mount_difference():
+    q = _START
+    for side in spec.SIDES:
+        abc_pos, abc_rot, _ = spec.arm_chains(spec.ABC)[side].kinematics(q)
+        box_pos, box_rot, _ = spec.arm_chains()[side].kinematics(q)
+        shift = np.subtract(spec.mount_xyz(side, spec.ABC), spec.mount_xyz(side))
+        np.testing.assert_allclose(abc_pos - box_pos, shift, atol=1e-9)
+        np.testing.assert_allclose(abc_rot, box_rot, atol=1e-9)
+
+
+def test_a_pose_command_at_abc_solves_in_the_world_of_abc():
+    chain = spec.arm_chains(spec.ABC)[spec.LEFT]
+    pos, rot, _ = chain.kinematics(_TARGET)
+    target_pos = pos + spec.ABC.root_in_world
+    measured = np.stack([_START, _START]).astype(np.float32)
+
+    values = spec.action(_wire(_pose_command(target_pos, rot), _HOLD), measured, np.zeros(2), station=spec.ABC).values
+
+    reached_pos, reached_rot, _ = chain.kinematics(values[:6].astype(float))
+    np.testing.assert_allclose(reached_pos + spec.ABC.root_in_world, target_pos, atol=1e-3)
+    np.testing.assert_allclose(reached_rot, rot, atol=1e-2)

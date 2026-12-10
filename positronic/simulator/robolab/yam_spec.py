@@ -16,6 +16,7 @@ import functools
 import logging
 import math
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -151,11 +152,6 @@ STAND_Z = (-0.75, 0.0)
 I2RT_URDF = Path(__file__).resolve().parents[2] / 'assets' / 'i2rt_yam' / 'yam.urdf'
 
 
-def mount_xyz(side: str) -> tuple[float, float, float]:
-    """The arm base frame of ``side`` in the robot root frame."""
-    return (0.0, MOUNT_Y if side == LEFT else -MOUNT_Y, PLATE_THICKNESS - BASE_UNDER_PLATE_TOP)
-
-
 @dataclass(frozen=True)
 class CameraSpec:
     """A pinhole camera at ``pos``, ``rot_wxyz`` in the frame of ``parent`` (a robot link). Axes: x right, y up, look
@@ -183,7 +179,7 @@ def _apertures(focal_px: float) -> tuple[float, float]:
 CAMERAS = {
     keys.TOP_CAMERA: CameraSpec(
         'base_plate',
-        (-0.1274, 0.049, mount_xyz(LEFT)[2] + 0.893),
+        (-0.1274, 0.049, PLATE_THICKNESS - BASE_UNDER_PLATE_TOP + 0.893),
         (0.658569, 0.25417, -0.22937, -0.670129),
         *_apertures(364.8),
     ),
@@ -197,6 +193,102 @@ CAMERAS = {
         *_apertures(323.5),
     ),
 }
+
+
+@dataclass(frozen=True, eq=False)
+class Station:
+    """Where the two arms stand and how the env sees and steps them: one station of the robot.
+
+    ``YAMBOX`` is the YAM rig, ``ABC`` the station of Amazon ABC's sim scenes. The plate footprint and the arms are the
+    same at each; the mounts, the plate thickness, the stand, the start pose, the cameras and the control period differ.
+    """
+
+    name: str
+    mount_y: float  # each arm base at y +-mount_y
+    plate_thickness: float  # the plate top is this far above the table plane
+    root_in_world: tuple[float, float, float]  # the robot root in the world frame that poses go in and out in
+    stand: tuple[tuple[float, float], tuple[float, float], tuple[float, float]]  # x, y, z ranges, robot frame
+    stand_visible: bool
+    home_joints: Mapping[str, tuple[float, ...]]  # the start joints of each arm, by side
+    cameras: Mapping[str, CameraSpec]
+    camera_size: tuple[int, int]  # width, height in pixels
+    physics_dt: float  # s
+    decimation: int  # physics steps per action
+
+
+YAMBOX = Station(
+    name='yambox',
+    mount_y=MOUNT_Y,
+    plate_thickness=PLATE_THICKNESS,
+    root_in_world=ROOT_IN_RIG_WORLD,
+    stand=(STAND_X, STAND_Y, STAND_Z),
+    stand_visible=True,
+    home_joints=dict.fromkeys(SIDES, HOME_JOINTS),
+    cameras=CAMERAS,
+    camera_size=(CAMERA_WIDTH, CAMERA_HEIGHT),
+    physics_dt=1 / 120,
+    decimation=8,
+)
+
+# positronic's ABC eval renders ABC's cameras at 416 x 260, with square pixels.
+_ABC_CAMERA_SIZE = (416, 260)
+
+
+def _fovy_apertures(fovy_deg: float, size: tuple[int, int]) -> tuple[float, float]:
+    """The horizontal and vertical apertures of a vertical field of view, for square pixels of ``size``."""
+    vertical = 2 * CAMERA_FOCAL_LENGTH * math.tan(math.radians(fovy_deg) / 2)
+    return vertical * size[0] / size[1], vertical
+
+
+# The station of ABC's scenes (ABC 6c467ce, as positronic's ABC launcher pins it). The robot root is the midpoint of
+# ABC's two arm base bodies, on ABC's table plane: (0.2525, 0, 0.75) in ABC's world, and the frames do not turn. ABC's
+# arm base bodies stand on a 0.01 m plate, and the i2rt base frame is 9.5 mm below an ABC arm base body
+# (``amazon_abc.mapping.BUNDLED_YAM_BASE``), as ``BASE_UNDER_PLATE_TOP`` puts it. The stand is ABC's box under the arms,
+# invisible as in ABC, which draws its gate there. The start pose is ABC's ``init_q``, the same for every seed. The
+# cameras are positronic's ZED-X fit of ABC's scene (``amazon_abc.camera_fit.ZED_X_FIT``): the top camera in the root
+# frame, each wrist camera in its link6, which is ABC's ``link_6`` turned and moved 0.3 mm (the same to 1.5e-5 m at
+# random joints). ABC steps its control every 0.034 s.
+ABC = Station(
+    name='abc',
+    mount_y=0.31,
+    plate_thickness=0.01,
+    root_in_world=(0.2525, 0.0, 0.75),
+    stand=((-0.55, 0.045), (-0.65, 0.65), (-0.75, 0.0)),
+    stand_visible=False,
+    home_joints={
+        LEFT: (-0.20656902, 0.47283894, 0.99431604, -0.7043946, -0.30842298, -0.32864118),
+        RIGHT: (0.20160982, 0.39005876, 1.1182956, -0.8726253, 0.13332571, 0.42629892),
+    },
+    cameras={
+        keys.TOP_CAMERA: CameraSpec(
+            'base_plate',
+            (-0.12, 0.053, 0.888),
+            (0.653638, 0.256589, -0.244304, -0.668756),
+            *_fovy_apertures(78.8, _ABC_CAMERA_SIZE),
+        ),
+        keys.LEFT_WRIST_CAMERA: CameraSpec(
+            f'{LEFT}_{WRIST_LINK}',
+            (-0.06043, 0.0017, -0.11543),
+            (0.648408, -0.298832, -0.284008, 0.640004),
+            *_fovy_apertures(79.7, _ABC_CAMERA_SIZE),
+        ),
+        keys.RIGHT_WRIST_CAMERA: CameraSpec(
+            f'{RIGHT}_{WRIST_LINK}',
+            (-0.0612, -0.0033, -0.11479),
+            (0.632321, -0.277308, -0.316502, 0.650458),
+            *_fovy_apertures(79.7, _ABC_CAMERA_SIZE),
+        ),
+    },
+    camera_size=_ABC_CAMERA_SIZE,
+    physics_dt=0.0085,
+    decimation=4,
+)
+STATIONS = {station.name: station for station in (YAMBOX, ABC)}
+
+
+def mount_xyz(side: str, station: Station = YAMBOX) -> tuple[float, float, float]:
+    """The arm base frame of ``side`` in the robot root frame of ``station``."""
+    return (0.0, station.mount_y if side == LEFT else -station.mount_y, station.plate_thickness - BASE_UNDER_PLATE_TOP)
 
 
 # ---- the URDF and the stand ----
@@ -329,21 +421,21 @@ def _prefixed_arm(source: ET.Element, mesh_dir: Path, side: str) -> list[ET.Elem
     return [*out, site, site_joint]
 
 
-def bimanual_urdf(source: Path = I2RT_URDF) -> str:
-    """The URDF of the robot: one articulation, whose root link ``base_plate`` carries two copies of the single-arm
-    URDF ``source`` on fixed joints at ``mount_xyz``. The meshes stay where ``source`` names them."""
+def bimanual_urdf(source: Path = I2RT_URDF, station: Station = YAMBOX) -> str:
+    """The URDF of the robot at ``station``: one articulation, whose root link ``base_plate`` carries two copies of the
+    single-arm URDF ``source`` on fixed joints at ``mount_xyz``. The meshes stay where ``source`` names them."""
     arm = ET.parse(source).getroot()
     robot = ET.Element('robot', name='yam_bimanual')
     plate = ET.SubElement(robot, 'link', name='base_plate')
-    center = (PLATE_CENTER_X, 0.0, PLATE_THICKNESS / 2)
-    size = (*PLATE_SIZE, PLATE_THICKNESS)
+    center = (PLATE_CENTER_X, 0.0, station.plate_thickness / 2)
+    size = (*PLATE_SIZE, station.plate_thickness)
     _inertial(plate, 2.0, 0.05, xyz=center)
     visual = _box(plate, 'visual', center, (0.0, 0.0, 0.0), size)
     ET.SubElement(ET.SubElement(visual, 'material', name='plate_grey'), 'color', rgba='0.3 0.3 0.32 1')
     _box(plate, 'collision', center, (0.0, 0.0, 0.0), size, name='plate')
     for side in SIDES:
         mount = ET.SubElement(robot, 'joint', name=f'{side}_mount', type='fixed')
-        _origin(mount, mount_xyz(side), (0.0, 0.0, 0.0))
+        _origin(mount, mount_xyz(side, station), (0.0, 0.0, 0.0))
         ET.SubElement(mount, 'parent', link='base_plate')
         ET.SubElement(mount, 'child', link=f'{side}_base')
         robot.extend(_prefixed_arm(arm, source.parent, side))
@@ -351,9 +443,10 @@ def bimanual_urdf(source: Path = I2RT_URDF) -> str:
     return '<?xml version="1.0"?>\n' + ET.tostring(robot, encoding='unicode') + '\n'
 
 
-def stand_usda() -> str:
-    """The robot stand as a USD layer: a static box with a collider, in the robot frame."""
-    (x0, x1), (y0, y1), (z0, z1) = STAND_X, STAND_Y, STAND_Z
+def stand_usda(station: Station = YAMBOX) -> str:
+    """The robot stand of ``station`` as a USD layer: a static box with a collider, in the robot frame."""
+    (x0, x1), (y0, y1), (z0, z1) = station.stand
+    visibility = '' if station.stand_visible else '\n        token visibility = "invisible"'
     center = ', '.join(_fmt([(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2]).split())
     scale = ', '.join(_fmt([x1 - x0, y1 - y0, z1 - z0]).split())
     return f"""#usda 1.0
@@ -369,7 +462,7 @@ def Xform "yam_stand"
         prepend apiSchemas = ["PhysicsCollisionAPI"]
     )
     {{
-        double size = 1
+        double size = 1{visibility}
         color3f[] primvars:displayColor = [(0.35, 0.35, 0.38)]
         double3 xformOp:translate = ({center})
         float3 xformOp:scale = ({scale})
@@ -488,39 +581,40 @@ class UrdfChain:
 
 
 @functools.cache
-def arm_chains() -> dict[str, UrdfChain]:
-    """The chain of each arm of ``bimanual_urdf``, from the root link ``base_plate`` to ``<side>_gripper``."""
-    urdf = ET.fromstring(bimanual_urdf())
+def arm_chains(station: Station = YAMBOX) -> dict[str, UrdfChain]:
+    """The chain of each arm of ``bimanual_urdf`` at ``station``, from the root link ``base_plate`` to
+    ``<side>_gripper``."""
+    urdf = ET.fromstring(bimanual_urdf(station=station))
     return {side: UrdfChain(urdf, f'{side}_{GRIPPER_SITE}') for side in SIDES}
 
 
 # ---- the action ----
 
 
-# The root in the rig world frame. The root does not turn in it, so a rotation is the same in the two frames.
-_ROOT = np.asarray(ROOT_IN_RIG_WORLD, dtype=np.float64)
+# The root does not turn in a station's world frame, so a rotation is the same in the two frames.
 
 
 def _solve_pose(
-    chain: UrdfChain, measured_q: np.ndarray, target_pos: np.ndarray, target_rot: np.ndarray
+    chain: UrdfChain, root: np.ndarray, measured_q: np.ndarray, target_pos: np.ndarray, target_rot: np.ndarray
 ) -> np.ndarray | None:
-    """The joints of ``chain`` at a pose of its site in the rig world frame, or a near solution (``dls_ik.solve``);
-    None when the solve misses."""
+    """The joints of ``chain`` at a pose of its site in the world frame, where the robot root is at ``root``, or a near
+    solution (``dls_ik.solve``); None when the solve misses."""
     solution = dls_ik.solve(
         chain.kinematics,
         measured_q=measured_q,
         lower=chain.lower,
         upper=chain.upper,
-        target_pos=np.asarray(target_pos, dtype=np.float64) - _ROOT,
+        target_pos=np.asarray(target_pos, dtype=np.float64) - root,
         target_rot=target_rot,
     )
     return None if solution.fit is dls_ik.Fit.MISS else solution.q
 
 
-def _site_pose(chain: UrdfChain, measured_q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """The pose of the site of ``chain`` in the rig world frame, at the measured joints."""
+def _site_pose(chain: UrdfChain, root: np.ndarray, measured_q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The pose of the site of ``chain`` in the world frame, where the robot root is at ``root``, at the measured
+    joints."""
     pos, rot, _ = chain.kinematics(measured_q)
-    return pos + _ROOT, rot
+    return pos + root, rot
 
 
 class Action(NamedTuple):
@@ -530,12 +624,13 @@ class Action(NamedTuple):
     grips: np.ndarray
 
 
-def action(wire: dict[str, Any], measured: np.ndarray, grips: np.ndarray) -> Action:
+def action(wire: dict[str, Any], measured: np.ndarray, grips: np.ndarray, station: Station = YAMBOX) -> Action:
     """One clone's action, from the clone's wire action.
 
     ``measured`` holds the measured joints of each arm in ``SIDES`` order, ``(2, 6)``. ``grips`` holds the last grip
     of each arm, which an arm keeps when its wire grip is not finite. A wire grip is in [0, 1], 1 closed, and goes in as
-    it is. A pose solves to the joints of its arm at ``<side>_gripper`` (``dls_ik.solve``), in the rig world frame.
+    it is. A pose solves to the joints of its arm at ``<side>_gripper`` (``dls_ik.solve``), in the world frame of
+    ``station`` (``Station.root_in_world``).
     """
     channels = {
         protocol.arm_channel(name, side) for side in SIDES for name in (protocol.ROBOT_COMMAND, protocol.TARGET_GRIP)
@@ -543,7 +638,8 @@ def action(wire: dict[str, Any], measured: np.ndarray, grips: np.ndarray) -> Act
     extra = set(wire) - channels
     if extra:
         raise ValueError(f'the RoboLab YAM robot cannot act on channels {sorted(extra)}')
-    chains = arm_chains()
+    chains = arm_chains(station)
+    root = np.asarray(station.root_in_world, dtype=np.float64)
     values, new_grips = [], []
     for i, side in enumerate(SIDES):
         grip = float(wire[protocol.arm_channel(protocol.TARGET_GRIP, side)])
@@ -553,8 +649,8 @@ def action(wire: dict[str, Any], measured: np.ndarray, grips: np.ndarray) -> Act
         targets = arm_action.arm_targets(
             command,
             joints,
-            ik=functools.partial(_solve_pose, chain, joints),
-            read_eef=functools.partial(_site_pose, chain, joints),
+            ik=functools.partial(_solve_pose, chain, root, joints),
+            read_eef=functools.partial(_site_pose, chain, root, joints),
         )
         if targets.refusal is not None:
             logger.warning(

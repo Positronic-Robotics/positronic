@@ -68,8 +68,14 @@ yam = cfn.Config(
     embodiment=_yam_embodiment,
 )
 
+# The two-arm YAM at the station of Amazon ABC's scenes: ABC's mounts, start pose, ZED-X cameras and control period,
+# with every pose in ABC's world frame. The ABC task library (lab-in-sim ``robolab/abc_tasks``) holds its scenes.
+yam_abc = yam.override(
+    env=ROBOT_ENVS[robolab_keys.YAM_ABC], default_cameras=robolab_keys.DEFAULT_CAMERA_SETS[robolab_keys.YAM_ABC]
+)
+
 # The robot of each name of ``keys.ROBOTS``.
-_ROBOTS = {robolab_keys.DROID: droid, robolab_keys.YAM: yam}
+_ROBOTS = {robolab_keys.DROID: droid, robolab_keys.YAM: yam, robolab_keys.YAM_ABC: yam_abc}
 
 
 def _task_lib_paths(task_libs: str | Path | Sequence[str | Path]) -> tuple[Path, ...]:
@@ -189,3 +195,9 @@ rubiks_cube_and_banana = _robolab_eval.override(task='RubiksCubeAndBananaTask')
 # The two-arm YAM in the RoboLab task scenes: every task, and the simplest pick-and-place.
 yam_benchmark = _robolab_eval.override(task=None, robot=robolab_keys.YAM)
 yam_banana_in_bowl = yam_benchmark.override(task='BananaInBowlTask')
+
+# ABC's put_plastic_bottles_in_bin at ABC's station, one task per seed of ABC's eval: ``--eval.task_libs`` names the ABC
+# task library on the env server's host.
+yam_abc_bottles_in_bin = _robolab_eval.override(
+    task=[f'AbcPutPlasticBottlesInBinSeed{seed:02d}Task' for seed in range(10)], robot=robolab_keys.YAM_ABC
+)

@@ -54,15 +54,15 @@ def _make_mimic_rigid(stage: Any) -> None:
     stage.GetRootLayer().Save()
 
 
-def convert(out_dir: Path) -> tuple[Path, Path]:
-    """The robot USD and the stand USD, written into ``out_dir``.
+def convert(out_dir: Path, station: spec.Station = spec.YAMBOX) -> tuple[Path, Path]:
+    """The robot USD and the stand USD of ``station``, written into ``out_dir``.
 
     The fixed joints stay, so the ``gripper`` links keep prims of their own. The mesh colliders become convex hulls.
     """
     urdf = out_dir / 'yam_bimanual.urdf'
-    urdf.write_text(spec.bimanual_urdf())
+    urdf.write_text(spec.bimanual_urdf(station=station))
     stand = out_dir / 'yam_stand.usda'
-    stand.write_text(spec.stand_usda())
+    stand.write_text(spec.stand_usda(station))
     converter = UrdfConverter(
         UrdfConverterCfg(
             asset_path=str(urdf),
@@ -89,12 +89,13 @@ def _per_joint(values: Any) -> dict[str, float]:
     return {f'.*_{joint}': float(v) for joint, v in zip(spec.ARM_JOINTS, values, strict=True)}
 
 
-def _camera(name: str) -> TiledCameraCfg:
-    cam = spec.CAMERAS[name]
+def _camera(name: str, station: spec.Station) -> TiledCameraCfg:
+    cam = station.cameras[name]
+    width, height = station.camera_size
     return TiledCameraCfg(
         prim_path=f'{{ENV_REGEX_NS}}/robot/{cam.parent}/{name}',
-        height=spec.CAMERA_HEIGHT,
-        width=spec.CAMERA_WIDTH,
+        height=height,
+        width=width,
         data_types=['rgb'],
         spawn=sim_utils.PinholeCameraCfg(
             focal_length=spec.CAMERA_FOCAL_LENGTH,
@@ -107,11 +108,13 @@ def _camera(name: str) -> TiledCameraCfg:
     )
 
 
-_CAMERAS = {name: _camera(name) for name in spec.CAMERAS}
+def _cameras(station: spec.Station) -> dict[str, TiledCameraCfg]:
+    return {name: _camera(name, station) for name in station.cameras}
 
 
-def _robot_cfg(robot_usd: Path, stand_usd: Path) -> type:
-    """The robot cfg class: the two arms on one base plate as one fixed-base articulation, and the three cameras.
+def _robot_cfg(robot_usd: Path, stand_usd: Path, station: spec.Station) -> type:
+    """The robot cfg class at ``station``: the two arms on one base plate as one fixed-base articulation, and the three
+    cameras.
 
     Gravity is off on the robot, as the real arms compensate it.
     """
@@ -134,7 +137,11 @@ def _robot_cfg(robot_usd: Path, stand_usd: Path) -> type:
                 pos=(0.0, 0.0, 0.0),
                 rot=(1.0, 0.0, 0.0, 0.0),
                 joint_pos={
-                    **{f'.*_{joint}': q for joint, q in zip(spec.ARM_JOINTS, spec.HOME_JOINTS, strict=True)},
+                    **{
+                        f'{side}_{joint}': q
+                        for side in spec.SIDES
+                        for joint, q in zip(spec.ARM_JOINTS, station.home_joints[side], strict=True)
+                    },
                     f'.*_{spec.FINGER_JOINT}': spec.FINGER_OPEN,
                     f'.*_{spec.FINGER_MIMIC_JOINT}': spec.FINGER_OPEN,
                 },
@@ -166,7 +173,7 @@ def _robot_cfg(robot_usd: Path, stand_usd: Path) -> type:
 
     # The cameras go on before configclass, as fields named for their image obs keys. The labels go on after it, so
     # that configclass does not make them fields.
-    for name, camera in _CAMERAS.items():
+    for name, camera in _cameras(station).items():
         setattr(YamCfg, name, camera)
     YamCfg = configclass(YamCfg)
     YamCfg.table_fixture = TableFixtureCfg(usd_path=str(stand_usd), frame='robot')  # pyright: ignore[reportAttributeAccessIssue]
@@ -174,8 +181,9 @@ def _robot_cfg(robot_usd: Path, stand_usd: Path) -> type:
     return YamCfg
 
 
-# Names the three robot cameras for ``generate_image_obs_from_cameras``. The robot cfg spawns them.
-_YamCameraCfg = configclass(type('_YamCameraCfg', (), dict(_CAMERAS)))
+def _camera_names_cfg(station: spec.Station) -> type:
+    """Names the three robot cameras for ``generate_image_obs_from_cameras``. The robot cfg spawns them."""
+    return configclass(type('_YamCameraCfg', (), _cameras(station)))
 
 
 def _joint_ids(robot: Any, names: list[str]) -> list[int]:
@@ -262,13 +270,15 @@ YamJointPositionActionCfg = configclass(
 )
 
 
-def register_envs(task: list[str], robot_usd: Path, stand_usd: Path) -> Any:
-    """Register the RoboLab task envs of ``task`` with the YAM robot, its three cameras and joint position actions.
+def register_envs(task: list[str], robot_usd: Path, stand_usd: Path, station: spec.Station = spec.YAMBOX) -> Any:
+    """Register the RoboLab task envs of ``task`` with the YAM robot at ``station``, its three cameras and joint
+    position actions.
 
-    The envs step physics at 120 Hz and the policy at 15 Hz.
+    The envs step physics every ``station.physics_dt`` and the policy every ``station.decimation`` physics steps: at
+    the rig, 120 Hz and 15 Hz.
     """
     viewport_cam_cfg = generate_image_obs_from_cameras([EgocentricMirroredWideAngleHighCameraCfg])
-    image_obs_cfg = generate_image_obs_from_cameras([_YamCameraCfg])
+    image_obs_cfg = generate_image_obs_from_cameras([_camera_names_cfg(station)])
     observation_cfg = generate_obs_cfg({
         'image_obs': image_obs_cfg(),
         'proprio_obs': YamProprioceptionObservationCfg(),
@@ -282,15 +292,15 @@ def register_envs(task: list[str], robot_usd: Path, stand_usd: Path) -> Any:
         env_postfix='YamJointPosition',
         observations_cfg=observation_cfg(),
         actions_cfg=YamJointPositionActionCfg(),
-        robot_cfg=_robot_cfg(robot_usd, stand_usd),
-        # The robot cfg spawns the three cameras. Listing ``_YamCameraCfg`` here spawns them before the robot.
+        robot_cfg=_robot_cfg(robot_usd, stand_usd, station),
+        # The robot cfg spawns the three cameras. Listing them here spawns them before the robot.
         camera_cfg=[EgocentricMirroredWideAngleHighCameraCfg],
         lighting_cfg=SphereLightCfg,
         background_cfg=HomeOfficeBackgroundCfg,
         contact_gripper=copy.deepcopy(spec.CONTACT_GRIPPER),
         gripper_closure_cfg=copy.deepcopy(spec.GRIPPER_CLOSURE),
-        dt=1 / 120,
-        render_interval=8,
-        decimation=8,
+        dt=station.physics_dt,
+        render_interval=station.decimation,
+        decimation=station.decimation,
         seed=1,
     )
