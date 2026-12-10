@@ -1077,8 +1077,8 @@ class _BrakeState(StrEnum):
 
 
 class Robot(pimm.ControlSystem):
-    # The loop reads the ready, set_bounds and recover calls once in this period, not at each tick: across processes,
-    # each read is a round trip to the pipe manager.
+    # The loop ticks at 2 kHz for the arm, and reads the ready, set_bounds and recover calls once in this period: across
+    # processes, each read is a round trip to the pipe manager.
     _CONTROL_CALL_PERIOD_S = 0.01
 
     def __init__(
@@ -1580,11 +1580,11 @@ class Robot(pimm.ControlSystem):
             self._set_bounds(arm, call)
 
     def _serve_without_connection(
-        self, session: _DeskSession, arm: _Arm, brakes: _Brakes, reads_control_calls: bool
+        self, session: _DeskSession, arm: _Arm, brakes: _Brakes, control_calls_due: bool
     ) -> None:
         arm.emit_state()  # the emergency stop's error comes and goes over the missing connection's
         arm.refuse_moves()
-        if reads_control_calls and (asked_to_recover := list(self.recover.incoming())):
+        if control_calls_due and (asked_to_recover := list(self.recover.incoming())):
             self._recover(session, arm, brakes, asked_to_recover)
 
     @staticmethod
@@ -1601,7 +1601,7 @@ class Robot(pimm.ControlSystem):
             brakes.close_if_idle(goal)
 
     def _serve_connected_arm(
-        self, session: _DeskSession, arm: _Arm, brakes: _Brakes, reads_control_calls: bool, st: pf.State, goal: pf.Goal
+        self, session: _DeskSession, arm: _Arm, brakes: _Brakes, control_calls_due: bool, st: pf.State, goal: pf.Goal
     ) -> Iterator[pimm.Command]:
         arm.publish(st)
         arm.note_goal(goal)
@@ -1612,7 +1612,7 @@ class Robot(pimm.ControlSystem):
         if entered_error:
             logger.warning(f'Robot error: {st.error_message}')
 
-        asked_to_recover = list(self.recover.incoming()) if reads_control_calls else []
+        asked_to_recover = list(self.recover.incoming()) if control_calls_due else []
         if asked_to_recover or in_error:
             # This tick commands nothing; the next one reads the arm the recovery left behind.
             outcome = self._recover(session, arm, brakes, asked_to_recover)
@@ -1622,16 +1622,16 @@ class Robot(pimm.ControlSystem):
             yield from self._serve_next_request(arm, brakes, goal)
 
     def _tick(
-        self, session: _DeskSession, arm: _Arm, brakes: _Brakes, reads_control_calls: bool
+        self, session: _DeskSession, arm: _Arm, brakes: _Brakes, control_calls_due: bool
     ) -> Iterator[pimm.Command]:
-        if reads_control_calls:
+        if control_calls_due:
             self._answer_ready_and_bounds(session, arm, brakes)
         if not arm.connected:
-            self._serve_without_connection(session, arm, brakes, reads_control_calls)
+            self._serve_without_connection(session, arm, brakes, control_calls_due)
         elif (reading := arm.read()) is None:
             return
         else:
-            yield from self._serve_connected_arm(session, arm, brakes, reads_control_calls, *reading)
+            yield from self._serve_connected_arm(session, arm, brakes, control_calls_due, *reading)
         yield arm.limiter.wait()
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
@@ -1642,12 +1642,12 @@ class Robot(pimm.ControlSystem):
             brakes = _Brakes(session, arm, clock, self._brake_after_idle_s)
             self._start(session, arm, brakes)
             yield from self._park_if_connected(arm, brakes)
-            control_calls_due = clock.now()
+            control_calls_due_at = clock.now()
             while not should_stop.value:
-                reads_control_calls = clock.now() >= control_calls_due
-                if reads_control_calls:
-                    control_calls_due = clock.now() + self._CONTROL_CALL_PERIOD_S
-                yield from self._tick(session, arm, brakes, reads_control_calls)
+                control_calls_due = clock.now() >= control_calls_due_at
+                if control_calls_due:
+                    control_calls_due_at = clock.now() + self._CONTROL_CALL_PERIOD_S
+                yield from self._tick(session, arm, brakes, control_calls_due)
             yield from self._park_if_connected(arm, brakes, at_teardown=True)
 
 
