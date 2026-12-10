@@ -123,8 +123,13 @@ def test_a_dial_negotiates_no_deflate_with_a_server_that_offers_it():
 # A short ping interval, and a short stand-in for the library's default pong timeout.
 _FAST_PING_S = 0.02
 _LIBRARY_PONG_TIMEOUT_S = 0.05
+# The ping interval of the websockets library where a dial gives none.
+_LIBRARY_PING_INTERVAL_S = 20.0
 # How many pings the server reads, and answers none of, before it answers the call: more than the library's timeout.
 _UNANSWERED_PINGS = 6
+# How long the server counts pings after a late pong: ten ping intervals.
+_COUNT_WINDOW_S = 10 * _FAST_PING_S
+_PONG_OPCODE = 0xA
 _PING_OPCODE = 0x9
 _CLOSE_OPCODE = 0x8
 _BINARY_OPCODE = 0x2
@@ -132,43 +137,91 @@ _FINAL_FRAME = 0x80
 _ANSWER = b'answer'
 
 
-def _read_frame(conn: socket.socket) -> int | None:
-    """Read one masked client frame and return its opcode, or None when the client closed the connection."""
+def _read_frame(conn: socket.socket) -> tuple[int, bytes] | None:
+    """Read one masked client frame and return its opcode and payload, or None when the client closed the connection."""
     head = conn.recv(2, socket.MSG_WAITALL)
     if len(head) < 2:
         return None
     length = head[1] & 0x7F
     if length >= 126:
         length = int.from_bytes(conn.recv(2 if length == 126 else 8, socket.MSG_WAITALL), 'big')
-    conn.recv(4 + length, socket.MSG_WAITALL)  # the mask and the payload
-    return head[0] & 0x0F
+    mask = conn.recv(4, socket.MSG_WAITALL)
+    masked = conn.recv(length, socket.MSG_WAITALL) if length else b''
+    return head[0] & 0x0F, bytes(byte ^ mask[i % 4] for i, byte in enumerate(masked))
+
+
+def _next_ping(conn: socket.socket) -> bytes | None:
+    """The payload of the next ping, or None when the client closed the session."""
+    while (frame := _read_frame(conn)) is not None and frame[0] != _CLOSE_OPCODE:
+        if frame[0] == _PING_OPCODE:
+            return frame[1]
+    return None
+
+
+def _send_answer(conn: socket.socket) -> None:
+    conn.sendall(bytes([_FINAL_FRAME | _BINARY_OPCODE, len(_ANSWER)]) + _ANSWER)
 
 
 def _answer_after_unanswered_pings(conn: socket.socket) -> None:
     """Open the session, read pings and answer none of them, then send one message."""
     _answer_the_upgrade(conn)
-    pings = 0
-    while pings < _UNANSWERED_PINGS:
-        opcode = _read_frame(conn)
-        if opcode is None or opcode == _CLOSE_OPCODE:
+    for _ in range(_UNANSWERED_PINGS):
+        if _next_ping(conn) is None:
             return
-        pings += opcode == _PING_OPCODE
-    conn.sendall(bytes([_FINAL_FRAME | _BINARY_OPCODE, len(_ANSWER)]) + _ANSWER)
+    _send_answer(conn)
 
 
-def test_a_session_whose_server_answers_no_ping_stays_open(monkeypatch):
+def _pong_late_then_count_pings(counted: list[int]) -> Callable[[socket.socket], None]:
+    """A server that answers the first ping only after two more, then counts the pings of the next window."""
+
+    def handler(conn: socket.socket) -> None:
+        _answer_the_upgrade(conn)
+        late = _next_ping(conn)
+        if late is None or _next_ping(conn) is None or _next_ping(conn) is None:
+            return
+        conn.sendall(bytes([_FINAL_FRAME | _PONG_OPCODE, len(late)]) + late)
+        pings, window_ends = 0, time.monotonic() + _COUNT_WINDOW_S
+        while time.monotonic() < window_ends and _next_ping(conn) is not None:
+            pings += 1
+        counted.append(pings)
+        _send_answer(conn)
+
+    return handler
+
+
+@pytest.fixture
+def pinging_fast(monkeypatch) -> None:
+    """Sessions that the wire dials ping every ``_FAST_PING_S``, and the library's pong timeout is short."""
+
     def connect_pinging_fast(url: str, **settings: Any) -> Connection:
         settings.setdefault('ping_timeout', _LIBRARY_PONG_TIMEOUT_S)
-        settings['ping_interval'] = _FAST_PING_S
+        if settings.get('ping_interval', _LIBRARY_PING_INTERVAL_S) is not None:
+            settings['ping_interval'] = _FAST_PING_S
         return connect(url, **settings)
 
     monkeypatch.setattr(websocket, 'connect', connect_pinging_fast)
-    host, port = _served(_answer_after_unanswered_pings)
+    monkeypatch.setattr(websocket.WebsocketClientWire, 'PING_INTERVAL_S', _FAST_PING_S)
+
+
+def _dial_and_receive(handler: Callable[[socket.socket], None]) -> bytes:
+    host, port = _served(handler)
     connection = _WEBSOCKET.dial(_at(host, port), None, 5.0)
     try:
-        assert connection.recv(timeout=5.0) == _ANSWER
+        return connection.recv(timeout=5.0)
     finally:
         connection.close(timeout=0.1)
+
+
+@pytest.mark.usefixtures('pinging_fast')
+def test_a_session_whose_server_answers_no_ping_stays_open():
+    assert _dial_and_receive(_answer_after_unanswered_pings) == _ANSWER
+
+
+@pytest.mark.usefixtures('pinging_fast')
+def test_a_pong_later_than_the_ping_interval_keeps_the_pings_at_their_interval():
+    counted: list[int] = []
+    assert _dial_and_receive(_pong_late_then_count_pings(counted)) == _ANSWER
+    assert counted and counted[0] <= 2 * _COUNT_WINDOW_S / _FAST_PING_S
 
 
 @pytest.fixture
