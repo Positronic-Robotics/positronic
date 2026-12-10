@@ -171,9 +171,7 @@ class RemotePolicy(Policy):
     metadata before its first yield, with the frames that the server and its declared stack state as ``EE_FRAMES``,
     the needs that they state as ``NEEDS``, and the ID of the session that serves the episode as ``SESSION_ID``. A
     server that states usage gives the totals of its latest answer as ``USAGE``.
-    ``wait_for_server`` waits for the server without a session. A caller that starts a run itself may pass it
-    ``cancelled`` (``runtime.start(policy, cancelled=...)``), which ends the session opening as
-    ``InferenceClient.new_session`` reads it: the run then raises ``SessionOpeningCancelled``.
+    ``wait_for_server`` waits for the server without a session.
     """
 
     def __init__(
@@ -226,15 +224,16 @@ class RemotePolicy(Policy):
         if run is not None:
             run.close()
 
-    def run(self, runtime: Runtime, cancelled: cabc.Callable[[], bool] | None = None) -> PolicyRun:
-        session = self._client.new_session(cancelled=cancelled)
+    def run(self, runtime: Runtime, /, *args: Any, **kwargs: Any) -> PolicyRun:
+        session = self._client.new_session(args=args, kwargs=kwargs)
+        del args, kwargs
         execution = None
         run = None
         try:
             try:
                 server_meta = dict(session.metadata)
                 stack = declared_stack(server_meta, session.protocol_version)
-                execution = ExecutionRuntime(runtime, max_in_flight=1 if stack.ordered else session.max_in_flight)
+                execution = ExecutionRuntime(runtime, max_in_flight=session.max_in_flight)
                 stack_meta = dict(stack.meta())
                 # The declared stack runs on this client under every protocol, so its frames and its needs count for
                 # each server.
