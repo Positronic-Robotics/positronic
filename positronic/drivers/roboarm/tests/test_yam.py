@@ -43,7 +43,7 @@ from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam import heat as yam_heat
 from positronic.drivers.roboarm.yam import kinematics as yam_kinematics
 from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
-from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning, braking_target
+from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning, GripperCloseMode, braking_target
 from positronic.drivers.roboarm.yam.kinematics import IK_POS_TOL, YamKinematics
 from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 from positronic.eval import Embodiment, Task
@@ -206,6 +206,7 @@ class Site(Enum):
     TARGET_GRIP_READ = ('target_grip', 'read')
     IDLE_PARK_READ = ('idle_park_on', 'read')
     GRIPPER_FORCE_CAP_READ = ('gripper_force_cap_n', 'read')
+    GRIPPER_CLOSE_MODE_READ = ('gripper_close_mode', 'read')
 
 
 # Calls made after torque is released, outside the protected region.
@@ -255,7 +256,8 @@ class Rig:
         park_after_idle_s=1.0,
         compensation=I2RT_COMPENSATION,
         gripper_force_cap_n=None,
-        grasp_tuning=None,
+        gripper_close_mode=GripperCloseMode.CAPPED,
+        grasp_tuning=DEFAULT_GRASP,
         driver: yam.Robot | None = None,
     ):
         self.vendor = FakeYam()
@@ -263,6 +265,7 @@ class Rig:
         self.grip = ManualCommandReceiver()
         self.idle_park_on = ManualCommandReceiver()
         self.gripper_force_cap = ManualCommandReceiver()
+        self.gripper_close_mode = ManualCommandReceiver()
         self.states = RecordingEmitter()
         ports: dict[str, Any] = {
             'vendor': self.vendor,
@@ -270,6 +273,7 @@ class Rig:
             'target_grip': self.grip,
             'idle_park_on': self.idle_park_on,
             'gripper_force_cap_n': self.gripper_force_cap,
+            'gripper_close_mode': self.gripper_close_mode,
             'state': self.states,
         }
         self.grips = RecordingEmitter()
@@ -291,12 +295,14 @@ class Rig:
             move_tuning=move_tuning,
             grasp_tuning=grasp_tuning,
             gripper_force_cap_n=gripper_force_cap_n,
+            gripper_close_mode=gripper_close_mode,
         )
         self.clock = MockClock()
         self.driver.commands._bind(ports['commands'])
         self.driver.target_grip._bind(ports['target_grip'])
         self.driver.idle_park_on._bind(ports['idle_park_on'])
         self.driver.gripper_force_cap_n._bind(ports['gripper_force_cap_n'])
+        self.driver.gripper_close_mode._bind(ports['gripper_close_mode'])
         self.driver.state._bind(ports['state'], clock=self.clock)
         self.driver.grip._bind(ports['grip'], clock=self.clock)
         self.driver.robot_meta._bind(ports['robot_meta'], clock=self.clock)
@@ -3986,10 +3992,12 @@ def _gripper_chain(
     return chain, motors
 
 
-def _opened_by_a_driver(chain, gripper_force_cap_n: float | None, grasp_tuning: GraspTuning | None = None) -> yam.Robot:
-    """A driver with ``gripper_force_cap_n`` that opened ``chain`` and stopped before a park, which the arm of the
-    stopped chain never ends. The driver caps the chain before it yields for the first time."""
-    rig = Rig(gripper_force_cap_n=gripper_force_cap_n, grasp_tuning=grasp_tuning)
+def _opened_by_a_driver(
+    chain, gripper_force_cap_n: float | None, mode: GripperCloseMode = GripperCloseMode.CAPPED
+) -> yam.Robot:
+    """A driver with ``gripper_force_cap_n`` and ``mode`` that opened ``chain`` and stopped before a park, which the arm
+    of the stopped chain never ends. The driver caps the chain before it yields for the first time."""
+    rig = Rig(gripper_force_cap_n=gripper_force_cap_n, gripper_close_mode=mode)
     rig.driver._connect = lambda channel, sim, compensation: chain
     next(rig.loop)
     rig.loop.close()
@@ -4004,10 +4012,10 @@ def _run(chain, motors: GripperMotors, grip: float, seconds: float) -> None:
 
 
 def _squeeze(
-    monkeypatch, gripper_force_cap_n: float | None, grasp_tuning: GraspTuning | None = None
+    monkeypatch, gripper_force_cap_n: float | None, mode: GripperCloseMode = GripperCloseMode.CAPPED
 ) -> tuple[Any, GripperMotors]:
     chain, motors = _gripper_chain(monkeypatch)
-    _opened_by_a_driver(chain, gripper_force_cap_n, grasp_tuning)
+    _opened_by_a_driver(chain, gripper_force_cap_n, mode)
     _run(chain, motors, CHAIN_CLOSED, seconds=1.0)
     return chain, motors
 
@@ -4042,9 +4050,7 @@ def test_the_gripper_force_cap_holds_away_from_contact_before_and_after_i2rt_fin
 
 
 @pytest.mark.extra('yam')
-def test_with_no_grasp_tuning_the_contact_command_passes_the_force_cap_by_at_most_the_damping_of_the_last_moving_reply(
-    monkeypatch,
-):
+def test_a_capped_contact_command_passes_the_force_cap_by_at_most_the_damping_of_the_last_moving_reply(monkeypatch):
     """The driver caps the closing torque at the state of the last reply, where the damping opposes the moving motor.
     The motor stops at contact, and the contact command loses that damping. So its torque can pass the cap by that
     damping."""
@@ -4101,17 +4107,22 @@ def _close_s(chain, motors: GripperMotors) -> float:
 
 
 @pytest.mark.extra('yam')
-def test_with_no_grasp_tuning_a_lower_gripper_force_cap_closes_on_nothing_slower_and_no_cap_closes_fastest(monkeypatch):
+def test_a_capped_close_on_nothing_is_slower_with_a_lower_gripper_force_cap_and_fastest_with_none(monkeypatch):
     """The driver caps the closing torque at the state of the last reply, and the motor runs ahead of that state. So
     the position torque falls as the close speeds up, and a lower cap stops the close at a lower speed."""
     close_s = [_free_close_s(monkeypatch, cap_n) for cap_n in (5.0, 10.0, SQUEEZE_CAP_N, None)]
     assert np.all(np.diff(close_s) < 0), close_s
 
 
+FAST = GripperCloseMode.FAST_TO_TOUCH
+FAST_MODES = [GripperCloseMode.FAST_TO_TOUCH, GripperCloseMode.FAST_TO_SPEED_DROP]
+
+
 @pytest.mark.extra('yam')
-def test_after_a_touch_the_hold_force_caps_the_closing_torque_before_and_after_i2rt_finds_a_stall(monkeypatch):
+@pytest.mark.parametrize('mode', FAST_MODES)
+def test_after_a_touch_the_hold_force_caps_the_closing_torque_before_and_after_i2rt_finds_a_stall(monkeypatch, mode):
     """i2rt's limiter replaces the gripper target once it finds a stall, so a cap on the target sent to i2rt is lost."""
-    _, motors = _squeeze(monkeypatch, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    _, motors = _squeeze(monkeypatch, SQUEEZE_CAP_N, mode)
     contact = motors.at_object.index(True)
     held = contact + 1  # The driver sees the contact reply when it computes this command.
     stall = motors.first_stall_step()
@@ -4128,7 +4139,7 @@ def test_after_a_touch_the_hold_force_caps_a_close_to_a_request_a_little_past_th
     """The target reaches the request before the fingers meet the object. At 0.03 rad past the object, the fingers meet
     it with less than the touch effort."""
     chain, motors = _gripper_chain(monkeypatch)
-    _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, FAST)
     _run(chain, motors, (OBJECT_AT_RAD - past_rad) / GRIPPER_OPEN_RAD, seconds=1.0)
     contact = motors.at_object.index(True)
     assert np.max(motors.closing_torques()[contact + 1 :]) <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9
@@ -4141,7 +4152,7 @@ def test_after_a_touch_the_hold_force_caps_a_slow_close(monkeypatch, stroke_s):
     stall, and its target falls behind the target that the grasp sent and moves on."""
     start_at = OBJECT_AT_RAD + 0.1
     chain, motors = _gripper_chain(monkeypatch, start_at=start_at)
-    _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, FAST)
     grip = start_at / GRIPPER_OPEN_RAD
     for _ in range(round(1.5 / motors.STEP_S)):
         grip = max(CHAIN_CLOSED, grip - motors.STEP_S / stroke_s)
@@ -4163,7 +4174,7 @@ def _assert_held_from_the_touch(motors: GripperMotors, start: int = 0) -> None:
 
 @pytest.mark.extra('yam')
 def test_a_close_again_after_a_hold_holds_the_object_from_the_touch(monkeypatch):
-    chain, motors = _squeeze(monkeypatch, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    chain, motors = _squeeze(monkeypatch, SQUEEZE_CAP_N, FAST)
     _run(chain, motors, (OBJECT_AT_RAD + 0.1) / GRIPPER_OPEN_RAD, seconds=0.1)
     again = len(motors.asked)
     _run(chain, motors, CHAIN_CLOSED, seconds=1.0)
@@ -4174,7 +4185,7 @@ def test_a_close_again_after_a_hold_holds_the_object_from_the_touch(monkeypatch)
 @pytest.mark.parametrize('away_rad', [0.02, 0.2])
 def test_a_first_close_near_an_object_holds_it_from_the_touch(monkeypatch, away_rad):
     chain, motors = _gripper_chain(monkeypatch, start_at=OBJECT_AT_RAD + away_rad)
-    _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, FAST)
     _run(chain, motors, CHAIN_CLOSED, seconds=1.0)
     _assert_held_from_the_touch(motors)
 
@@ -4183,7 +4194,7 @@ def test_a_first_close_near_an_object_holds_it_from_the_touch(monkeypatch, away_
 def test_a_close_that_starts_against_a_rigid_object_holds_it_although_each_reply_reads_the_same(monkeypatch):
     """The motor stands at the stop, so each reply gives the same position, speed and effort."""
     chain, motors = _gripper_chain(monkeypatch, start_at=OBJECT_AT_RAD)
-    _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, FAST)
     _run(chain, motors, CHAIN_CLOSED, seconds=0.5)
     closing = motors.closing_torques()
     touch = int(np.argmax(closing <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9))
@@ -4199,7 +4210,7 @@ def test_a_close_that_starts_against_a_stiff_object_reads_the_touch_once_the_obj
     """The motor pushes into the object with its peak torque until the touch. The object then pushes the fingers back
     until its force falls to the hold."""
     chain, motors = _gripper_chain(monkeypatch, start_at=OBJECT_AT_RAD, stiffness=STIFF_NM_PER_RAD)
-    _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, FAST)
     _run(chain, motors, CHAIN_CLOSED, seconds=0.5)
     targets, speeds = np.stack(motors.commands)[:, 1, 6], motors.closing_speeds()
     touch = int(np.argmax(targets != 0.0))
@@ -4211,7 +4222,7 @@ def test_a_close_that_starts_against_a_stiff_object_reads_the_touch_once_the_obj
 
 @pytest.mark.extra('yam')
 def test_the_grasp_leaves_the_commands_of_the_arm_motors_alone(monkeypatch):
-    _, held = _squeeze(monkeypatch, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    _, held = _squeeze(monkeypatch, SQUEEZE_CAP_N, FAST)
     plain = _i2rt_alone(monkeypatch, CHAIN_CLOSED)
     np.testing.assert_array_equal(np.stack(held.commands)[:, :, :6], np.stack(plain.commands)[:, :, :6])
 
@@ -4219,7 +4230,7 @@ def test_the_grasp_leaves_the_commands_of_the_arm_motors_alone(monkeypatch):
 @pytest.mark.extra('yam')
 @pytest.mark.parametrize('cap_n', [None, 0.0])
 def test_with_no_gripper_force_cap_i2rt_holds_an_object_with_its_own_force_limit(monkeypatch, cap_n):
-    _, motors = _squeeze(monkeypatch, cap_n, DEFAULT_GRASP)
+    _, motors = _squeeze(monkeypatch, cap_n, FAST)
     assert motors.first_stall_step() is not None, 'the squeeze did not reach the stall of i2rt'
     hold_nm = _gripper_torque_nm(I2RT_GRIPPER_FORCE_LIMIT_N)
     assert motors.closing_torques()[-1] == pytest.approx(hold_nm, rel=0.02)
@@ -4228,7 +4239,7 @@ def test_with_no_gripper_force_cap_i2rt_holds_an_object_with_its_own_force_limit
 @pytest.mark.extra('yam')
 def test_the_grasp_leaves_an_opening_gripper_alone(monkeypatch):
     chain, opened = _gripper_chain(monkeypatch, stop_at=0.0, start_at=0.0)
-    _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, FAST)
     _run(chain, opened, CHAIN_OPEN, seconds=1.0)
     assert np.max(-opened.closing_torques()) > _gripper_torque_nm(SQUEEZE_CAP_N)
     plain = _i2rt_alone(monkeypatch, CHAIN_OPEN, stop_at=0.0, start_at=0.0)
@@ -4252,14 +4263,15 @@ def _policy_close_s(chain, motors: GripperMotors) -> float:
 
 
 @pytest.mark.extra('yam')
+@pytest.mark.parametrize('mode', FAST_MODES)
 @pytest.mark.parametrize('cap_n', [SQUEEZE_CAP_N, 1.0, None])
 @pytest.mark.parametrize('close', [_close_s, _policy_close_s], ids=['step', 'policy'])
-def test_with_nothing_between_the_fingers_a_grasp_sends_the_commands_of_i2rt_until_the_fingers_meet(
-    monkeypatch, cap_n, close
+def test_with_nothing_between_the_fingers_a_fast_close_sends_the_commands_of_i2rt_until_the_fingers_meet(
+    monkeypatch, mode, cap_n, close
 ):
     """A hold of 1 N is below the friction of the gripper. Before a touch, no hold acts."""
     chain, motors = _gripper_chain(monkeypatch, stop_at=0.0)
-    _opened_by_a_driver(chain, cap_n, DEFAULT_GRASP)
+    _opened_by_a_driver(chain, cap_n, mode)
     grasp_s = close(chain, motors)
     chain, plain = _gripper_chain(monkeypatch, stop_at=0.0)
     assert grasp_s == close(chain, plain)
@@ -4271,7 +4283,7 @@ def test_a_close_that_pauses_and_goes_on_closes_as_i2rt_does(monkeypatch):
     """The motor rests a little short of the paused request, with less than the hold, which shows no touch. A motor
     friction past the hold would stop it short with more than the hold, which shows a stall."""
     chain, motors = _gripper_chain(monkeypatch, stop_at=0.0)
-    _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, FAST)
     _run(chain, motors, 0.5, seconds=1.0)
     start = len(motors.commands)
     closed_s = _close_s(chain, motors)
@@ -4285,7 +4297,7 @@ LOW_HOLD_CAP_N = 10.0
 
 @pytest.mark.extra('yam')
 def test_an_opened_gripper_closes_again_on_nothing_with_the_commands_of_i2rt(monkeypatch):
-    chain, motors = _squeeze(monkeypatch, LOW_HOLD_CAP_N, DEFAULT_GRASP)
+    chain, motors = _squeeze(monkeypatch, LOW_HOLD_CAP_N, FAST)
     assert motors.closing_torques()[-1] == pytest.approx(_gripper_torque_nm(LOW_HOLD_CAP_N))
     _run(chain, motors, CHAIN_OPEN, seconds=1.0)
     assert motors.pos[6] == pytest.approx(GRIPPER_OPEN_RAD, abs=0.05)
@@ -4304,12 +4316,14 @@ def _nm_per_rad(n_per_m: float) -> float:
     return n_per_m * (GRIPPER_STROKE_M / GRIPPER_OPEN_RAD) ** 2
 
 
-def _rig_close_on_a_soft_object(monkeypatch, n_per_m: float, grasp_tuning: GraspTuning | None) -> GripperMotors:
-    """A full-speed close onto a soft object, with the update period and the motor inertia of a rig."""
+def _rig_close_on_a_soft_object(
+    monkeypatch, n_per_m: float, mode: GripperCloseMode, cap_n: float | None = SQUEEZE_CAP_N
+) -> GripperMotors:
+    """A step close onto a soft object, with the update period and the motor inertia of a rig."""
     monkeypatch.setattr(GripperMotors, 'STEP_S', RIG_STEP_S)
     monkeypatch.setattr(GripperMotors, 'INERTIA', RIG_INERTIA)
     chain, motors = _gripper_chain(monkeypatch, stiffness=_nm_per_rad(n_per_m))
-    _opened_by_a_driver(chain, SQUEEZE_CAP_N if grasp_tuning is not None else None, grasp_tuning)
+    _opened_by_a_driver(chain, cap_n, mode)
     _run(chain, motors, CHAIN_CLOSED, seconds=1.0)
     return motors
 
@@ -4324,7 +4338,7 @@ BRAKE_ADDS_N = 6.0  # the fake adds 1.6 N and 4.5 N
 def test_after_a_touch_on_a_soft_object_the_motor_brakes_and_holds(monkeypatch, n_per_m):
     """At full speed, the closing effort passes the touch effort only after the object slows the motor. The touch
     reads at a force above the hold, and the braking then adds little to it."""
-    motors = _rig_close_on_a_soft_object(monkeypatch, n_per_m, DEFAULT_GRASP)
+    motors = _rig_close_on_a_soft_object(monkeypatch, n_per_m, FAST)
     targets = np.stack(motors.commands)[:, 1, 6]
     contact, touch = motors.at_object.index(True), int(np.argmax(targets != 0.0))
     assert contact < touch <= contact + round(TOUCH_READ_S / RIG_STEP_S)
@@ -4338,9 +4352,19 @@ def test_after_a_touch_on_a_soft_object_the_motor_brakes_and_holds(monkeypatch, 
 @pytest.mark.parametrize('n_per_m', SOFT_N_PER_M)
 def test_a_full_speed_close_squeezes_a_soft_object_less_than_i2rt_alone(monkeypatch, n_per_m):
     """The fake gives 51 N and 86 N against 83 N and 259 N."""
-    grasp = _rig_close_on_a_soft_object(monkeypatch, n_per_m, DEFAULT_GRASP).peak_force_n()
-    plain = _rig_close_on_a_soft_object(monkeypatch, n_per_m, None).peak_force_n()
+    grasp = _rig_close_on_a_soft_object(monkeypatch, n_per_m, FAST).peak_force_n()
+    plain = _rig_close_on_a_soft_object(monkeypatch, n_per_m, GripperCloseMode.CAPPED, cap_n=None).peak_force_n()
     assert plain >= 1.5 * grasp
+
+
+@pytest.mark.extra('yam')
+@pytest.mark.parametrize('n_per_m', SOFT_N_PER_M)
+def test_a_speed_drop_close_squeezes_a_soft_object_less_than_a_touch_close(monkeypatch, n_per_m):
+    """The object slows the motor before its effort passes the touch effort. The fake gives 20 N and 37 N against 51 N
+    and 86 N."""
+    drop = _rig_close_on_a_soft_object(monkeypatch, n_per_m, GripperCloseMode.FAST_TO_SPEED_DROP).peak_force_n()
+    touch = _rig_close_on_a_soft_object(monkeypatch, n_per_m, FAST).peak_force_n()
+    assert drop <= 0.6 * touch
 
 
 HOLD_NM = DEFAULT_GRASP.touch_effort_nm / 2
@@ -4350,13 +4374,13 @@ TOUCHING_EFFORT_NM = -2 * DEFAULT_GRASP.touch_effort_nm  # past the touch effort
 def _asked_nm(grasp: Grasp, effort: float = 0.0, request: float = 0.0, dq: float = 0.0) -> float:
     """The closing torque that the P-D loop asks for at the target of ``grasp``, with the motor at rest at the object.
     The grasp reads the motor at speed ``dq``."""
-    target = grasp.target(OBJECT_AT_RAD, dq, request, effort, GRIPPER_KP, GRIPPER_KD, 0.0, HOLD_NM)
+    target = grasp.target(grasp.mode, OBJECT_AT_RAD, dq, request, effort, GRIPPER_KP, GRIPPER_KD, 0.0, HOLD_NM)
     return -GRIPPER_KP * (target - OBJECT_AT_RAD)
 
 
-def _new_grasp(tuning: GraspTuning = DEFAULT_GRASP) -> Grasp:
+def _new_grasp(tuning: GraspTuning = DEFAULT_GRASP, mode: GripperCloseMode = FAST) -> Grasp:
     """A grasp that has read the motor at rest before a close."""
-    grasp = Grasp(tuning, closing_sign=-1.0)
+    grasp = Grasp(tuning, closing_sign=-1.0, mode=mode)
     assert _asked_nm(grasp) > HOLD_NM + 1e-9
     return grasp
 
@@ -4417,7 +4441,9 @@ def test_a_request_well_behind_the_motor_ends_the_hold():
 def test_after_a_touch_the_motor_brakes_and_the_closing_torque_stays_at_the_hold_while_it_slows_to_rest():
     """The damping of a closing motor does not raise the target, so the P-D loop brakes the motor."""
     grasp = _held_grasp()
-    target = grasp.target(OBJECT_AT_RAD, CLOSING_DQ, 0.0, TOUCHING_EFFORT_NM, GRIPPER_KP, GRIPPER_KD, 0.0, HOLD_NM)
+    target = grasp.target(
+        FAST, OBJECT_AT_RAD, CLOSING_DQ, 0.0, TOUCHING_EFFORT_NM, GRIPPER_KP, GRIPPER_KD, 0.0, HOLD_NM
+    )
     position_nm = -GRIPPER_KP * (target - OBJECT_AT_RAD)
     closing = [position_nm - GRIPPER_KD * -dq for dq in np.linspace(CLOSING_DQ, 0.0, 11)]
     assert closing[0] < 0  # the P-D loop brakes the motor
@@ -4465,16 +4491,68 @@ def test_a_stand_speed_of_zero_reads_no_touch_when_the_motor_stands():
     assert _closing_after_a_stop(CLOSING_DQ, tuning)[-1] > HOLD_NM + 1e-9
 
 
-@pytest.mark.parametrize('field', ['touch_effort_nm', 'open_margin_rad', 'stand_speed_rad_s'])
+LIGHT_EFFORT_NM = -0.5 * DEFAULT_GRASP.touch_effort_nm  # an effort below the touch effort, which no effort rule reads
+
+
+def _closing_after_a_speed_drop(mode: GripperCloseMode, request: float = 0.0) -> list[float]:
+    """The closing torques of a close to ``request``, with the motor at the object and a light effort. The closing
+    speed rises to 12 rad/s and then falls by 0.4 rad/s."""
+    grasp = _new_grasp(mode=mode)
+    return [_asked_nm(grasp, LIGHT_EFFORT_NM, request, dq) for dq in (-10.0, -12.0, -11.6)]
+
+
+@pytest.mark.parametrize(('mode', 'touches'), [(GripperCloseMode.FAST_TO_SPEED_DROP, True), (FAST, False)])
+def test_a_speed_that_falls_below_its_peak_at_the_torque_limit_reads_a_touch_only_in_the_speed_drop_mode(mode, touches):
+    """The P-D loop asks the motor at the object for 40 Nm toward closed, far past its effort."""
+    closing = _closing_after_a_speed_drop(mode)
+    assert min(closing[:2]) > HOLD_NM + 1e-9
+    assert (closing[2] == pytest.approx(HOLD_NM)) is touches
+
+
+def test_a_speed_that_falls_below_its_peak_away_from_the_torque_limit_reads_no_touch():
+    """Near its request, the P-D loop asks the motor for less than its effort. The motor then slows by itself."""
+    near = OBJECT_AT_RAD - 0.01
+    closing = _closing_after_a_speed_drop(GripperCloseMode.FAST_TO_SPEED_DROP, near)
+    assert closing[2] == pytest.approx(-GRIPPER_KP * (near - OBJECT_AT_RAD))
+
+
+def _closing_nm(grasp: Grasp, mode: GripperCloseMode, request: float = 0.0) -> float:
+    """The closing torque that the P-D loop asks for at the target of ``grasp`` in ``mode``, with the motor at rest
+    at the object."""
+    target = grasp.target(mode, OBJECT_AT_RAD, 0.0, request, 0.0, GRIPPER_KP, GRIPPER_KD, 0.0, HOLD_NM)
+    return -GRIPPER_KP * (target - OBJECT_AT_RAD)
+
+
+def test_a_close_keeps_the_mode_in_force_at_its_start_and_a_new_mode_acts_from_the_next_close():
+    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, mode=FAST)
+    assert _closing_nm(grasp, GripperCloseMode.CAPPED) == pytest.approx(HOLD_NM)
+    assert _closing_nm(grasp, FAST) == pytest.approx(HOLD_NM)
+    assert grasp.mode is GripperCloseMode.CAPPED
+    assert _closing_nm(grasp, FAST, request=OBJECT_AT_RAD + 0.1) < 0
+    assert grasp.mode is FAST
+    assert _closing_nm(grasp, FAST) == pytest.approx(GRIPPER_KP * OBJECT_AT_RAD)
+
+
+def test_in_the_capped_mode_the_hold_caps_the_closing_torque_at_each_update():
+    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, mode=GripperCloseMode.CAPPED)
+    closing = [_asked_nm(grasp, effort, dq=dq) for effort, dq in [(0.0, -1.0), (LIGHT_EFFORT_NM, CLOSING_DQ)]]
+    damping = [-GRIPPER_KD * 1.0, -GRIPPER_KD * -CLOSING_DQ]
+    assert [asked + damped for asked, damped in zip(closing, damping, strict=True)] == pytest.approx([HOLD_NM] * 2)
+
+
+@pytest.mark.parametrize(
+    'field', ['touch_effort_nm', 'open_margin_rad', 'stand_speed_rad_s', 'speed_drop_rad_s', 'limit_margin_nm']
+)
 @pytest.mark.parametrize('value', [-1.0, math.nan, math.inf])
 def test_a_grasp_tuning_value_that_is_negative_or_not_finite_is_refused(field, value):
     with pytest.raises(ValueError, match=field):
         GraspTuning(**{field: value})
 
 
-def test_a_grasp_tuning_touch_effort_of_zero_is_refused():
-    with pytest.raises(ValueError, match='touch_effort_nm'):
-        GraspTuning(touch_effort_nm=0.0)
+@pytest.mark.parametrize('field', ['touch_effort_nm', 'speed_drop_rad_s'])
+def test_a_grasp_tuning_touch_effort_or_speed_drop_of_zero_is_refused(field):
+    with pytest.raises(ValueError, match=field):
+        GraspTuning(**{field: 0.0})
 
 
 @pytest.mark.extra('yam')
@@ -4541,10 +4619,107 @@ def test_the_arm_meta_names_a_gripper_force_cap_sent_during_a_blocking_move(worl
     rig.loop.close()
 
 
+@pytest.mark.extra('yam')
+def test_a_gripper_close_mode_from_its_input_acts_from_the_next_close_and_the_arm_meta_names_it(monkeypatch):
+    chain, motors = _gripper_chain(monkeypatch, stop_at=0.0)
+    rig = Rig(gripper_force_cap_n=SQUEEZE_CAP_N)
+    rig.driver._connect = lambda channel, sim, compensation: chain
+    rig.tick()
+    assert _last(rig.arm_metas)[roboarm_keys.GRIPPER_CLOSE_MODE] == GripperCloseMode.CAPPED.value
+    rig.ready()  # the arm of the stopped chain misses its start pose, and the driver serves it
+    capped_s = _close_s(chain, motors)
+    rig.gripper_close_mode.push(FAST)
+    rig.tick()
+    assert _last(rig.arm_metas)[roboarm_keys.GRIPPER_CLOSE_MODE] == FAST.value
+    _run(chain, motors, CHAIN_OPEN, seconds=1.0)
+    fast_s = _close_s(chain, motors)
+    rig.loop.close()
+    plain_chain, plain = _gripper_chain(monkeypatch, stop_at=0.0)
+    assert capped_s > fast_s == _close_s(plain_chain, plain)
+
+
+def _close_lines(caplog) -> list[dict[str, str]]:
+    """The fields of each close line of ``chain_log``."""
+    lines = [line for line in _chain_log_lines(caplog) if line.startswith('Gripper close')]
+    return [dict(field.split('=', 1) for field in line.split(': ', 1)[1].split()) for line in lines]
+
+
+@pytest.fixture
+def close_log(monkeypatch, reporter, caplog):
+    """A gripper chain whose close log reads the clock of its motors. ``chain_log`` reads the time of each update
+    there."""
+    chain, motors = _gripper_chain(monkeypatch)
+    monkeypatch.setattr(chain_log, 'time', types.SimpleNamespace(monotonic=lambda: motors.now, time=lambda: motors.now))
+    return chain, motors
+
+
+@pytest.mark.extra('yam')
+@pytest.mark.parametrize('mode', FAST_MODES)
+def test_a_fast_close_on_an_object_logs_one_line_with_its_mode_its_touch_and_its_peak_effort(
+    close_log, reporter, caplog, mode
+):
+    chain, motors = close_log
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, mode)
+    _run(chain, motors, CHAIN_OPEN, seconds=0.1)
+    _run(chain, motors, CHAIN_CLOSED, seconds=1.0)
+    _run(chain, motors, CHAIN_OPEN, seconds=0.1)
+    reporter.run()
+    [line] = _close_lines(caplog)
+    # The update of each close command reads the reply to the command before it
+    speeds, efforts = -np.asarray(motors.velocities[99:1099]), -np.asarray(motors.efforts[99:1099])
+    fastest = int(np.argmax(speeds))
+    contact = motors.at_object.index(True, 100) - 100
+    assert (line['mode'], line['cap_n'], line['readings']) == (mode.value, '20.0', '1000')
+    assert float(line['touch_s']) == pytest.approx((contact + 1) * motors.STEP_S)
+    assert float(line['peak_speed_rad_s']) == pytest.approx(speeds[fastest], abs=1e-3)
+    assert float(line['peak_effort_nm']) == pytest.approx(efforts[fastest:].max(), abs=1e-3)
+    # The first reading at rest has no request before it
+    assert (line['rest_rms_rad_s'], line['rest_readings']) == ('0.0000', '99')
+
+
+@pytest.mark.extra('yam')
+def test_a_capped_close_that_holds_logs_one_line_when_its_window_passes(close_log, reporter, caplog):
+    chain, motors = close_log
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N)
+    _run(chain, motors, CHAIN_CLOSED, seconds=2 * chain_log._CLOSE_WINDOW_S + 1.0)
+    reporter.run()
+    [line] = _close_lines(caplog)
+    assert (line['mode'], line['rest_rms_rad_s'], line['rest_readings']) == ('capped', 'none', '0')
+    assert float(line['seconds']) == pytest.approx(chain_log._CLOSE_WINDOW_S - motors.STEP_S)
+    assert float(line['stood_s']) < chain_log._CLOSE_WINDOW_S
+
+
+@pytest.mark.extra('yam')
+def test_a_request_that_leads_the_motor_by_less_than_the_close_lead_logs_no_close(close_log, reporter, caplog):
+    chain, motors = close_log
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, FAST)
+    lead = chain_log._CLOSE_LEAD_RAD / 2
+    _run(chain, motors, (GRIPPER_OPEN_RAD - lead) / GRIPPER_OPEN_RAD, seconds=1.0)
+    _run(chain, motors, CHAIN_OPEN, seconds=0.1)
+    reporter.run()
+    assert _close_lines(caplog) == []
+
+
 @pytest.mark.parametrize('cap_n', [-1.0, math.nan, math.inf])
 def test_a_gripper_force_cap_that_is_not_a_finite_force_is_refused(cap_n):
     with pytest.raises(ValueError, match='gripper_force_cap_n'):
         yam.Robot(gripper_force_cap_n=cap_n)
+
+
+def test_a_gripper_close_mode_that_is_no_mode_is_refused():
+    with pytest.raises(ValueError, match='GripperCloseMode'):
+        yam.Robot(gripper_close_mode='fast')  # pyright: ignore[reportArgumentType]
+
+
+def test_a_gripper_close_mode_input_that_is_no_mode_parks_releases_and_is_raised():
+    rig = Rig()
+    rig.raise_arm()
+    rig.gripper_close_mode.push('fast')
+    rig.tick()  # the refusal lands in the run, before anything asks the driver to stop
+    with pytest.raises(ValueError, match='GripperCloseMode'):
+        rig.finish(within_s=30)
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
+    assert rig.vendor.closed
 
 
 @pytest.mark.parametrize('cap_n', [-1.0, math.nan, math.inf])
@@ -4575,7 +4750,7 @@ def test_the_yam_configs_give_each_gripper_its_force_cap(monkeypatch):
 
 
 @pytest.mark.extra('yam')
-def test_only_the_yambox_config_gives_each_gripper_a_grasp_and_a_force_cap(monkeypatch):
+def test_only_the_yambox_config_gives_each_gripper_a_force_cap_and_each_config_closes_in_the_capped_mode(monkeypatch):
     bimanual = embodiment_cfg.yam_bimanual.override(cameras={}).instantiate()
     yambox = embodiment_cfg.yam_bimanual_yambox.override(cameras={}, **{'grasp_tuning.right.touch_effort_nm': 1.0})
     arms = [
@@ -4584,7 +4759,7 @@ def test_only_the_yambox_config_gives_each_gripper_a_grasp_and_a_force_cap(monke
         *(system for system in bimanual.control_systems if isinstance(system, yam.Robot)),
         *(system for system in yambox.instantiate().control_systems if isinstance(system, yam.Robot)),
     ]
-    caps, tunings, close_s = [], [], []
+    caps, modes, tunings, close_s = [], [], [], []
     for arm in arms:
         chain, motors = _gripper_chain(monkeypatch, stop_at=0.0)
         rig = Rig(driver=arm)
@@ -4592,14 +4767,17 @@ def test_only_the_yambox_config_gives_each_gripper_a_grasp_and_a_force_cap(monke
         rig.tick()
         meta = _last(rig.arm_metas)
         caps.append(meta[roboarm_keys.GRIPPER_FORCE_CAP])
+        modes.append(meta[roboarm_keys.GRIPPER_CLOSE_MODE])
         tunings.append(meta[roboarm_keys.GRIPPER_GRASP_TUNING])
         rig.loop.close()
         close_s.append(_close_s(chain, motors))
     i2rt_s = _close_s(*_gripper_chain(monkeypatch, stop_at=0.0))
     assert caps == [None] * 4 + [20.0] * 2
+    assert modes == [GripperCloseMode.CAPPED.value] * 6
     firm_right = dataclasses.replace(DEFAULT_GRASP, touch_effort_nm=1.0)
-    assert tunings == [None] * 4 + [dataclasses.asdict(DEFAULT_GRASP), dataclasses.asdict(firm_right)]
-    assert close_s == [i2rt_s] * 6
+    assert tunings == [dataclasses.asdict(DEFAULT_GRASP)] * 5 + [dataclasses.asdict(firm_right)]
+    assert close_s[:4] == [i2rt_s] * 4
+    assert min(close_s[4:]) > 1.5 * i2rt_s  # the fake closes in 0.38 s, and in 0.76 s under the cap
 
 
 @pytest.mark.parametrize(
