@@ -1320,32 +1320,6 @@ def _stream_poses(rig, poses, every: int = 1):
     return _asked(rig)[sent:]
 
 
-def _timed_stream(rig, poses) -> tuple[np.ndarray, np.ndarray]:
-    """Push one Cartesian target a tick, and return the time on the rig clock and the joints of each command sent."""
-    sent, send = [], rig.vendor.command_joint_pos
-
-    def record(joint_pos: np.ndarray) -> None:
-        sent.append((rig.clock.now(), np.array(joint_pos[:6])))
-        send(joint_pos)
-
-    rig.vendor.command_joint_pos = record
-    try:
-        _stream_poses(rig, poses)
-    finally:
-        rig.vendor.command_joint_pos = send
-    return np.array([t for t, _ in sent]), np.array([q for _, q in sent])
-
-
-def _speeds(times: np.ndarray, joints: np.ndarray) -> np.ndarray:
-    """The joint speed of each step between two commands."""
-    return np.diff(joints, axis=0) / np.diff(times)[:, None]
-
-
-def _accelerations(times: np.ndarray, joints: np.ndarray) -> np.ndarray:
-    """The change of the joint speed from one step to the next, per second of the later step."""
-    return np.diff(_speeds(times, joints), axis=0) / np.diff(times)[1:, None]
-
-
 def _line(start: np.ndarray, end: np.ndarray, rotation: geom.Rotation, seconds: float) -> list[geom.Transform3D]:
     ticks = int(seconds * yam._CONTROL_HZ)
     return [geom.Transform3D(start + (end - start) * (i + 1) / ticks, rotation) for i in range(ticks)]
@@ -1435,6 +1409,32 @@ def test_a_cartesian_stream_above_the_arm_follows_the_target_with_no_jump_to_ano
         np.linalg.norm(kinematics.fk(q).translation - pose.translation) for q, pose in zip(asked, sweep, strict=True)
     ]
     assert max(gaps) < 0.02
+
+
+def _timed_stream(rig, poses) -> tuple[np.ndarray, np.ndarray]:
+    """Push one Cartesian target a tick, and return the time on the rig clock and the joints of each command sent."""
+    sent, send = [], rig.vendor.command_joint_pos
+
+    def record(joint_pos: np.ndarray) -> None:
+        sent.append((rig.clock.now(), np.array(joint_pos[:6])))
+        send(joint_pos)
+
+    rig.vendor.command_joint_pos = record
+    try:
+        _stream_poses(rig, poses)
+    finally:
+        rig.vendor.command_joint_pos = send
+    return np.array([t for t, _ in sent]), np.array([q for _, q in sent])
+
+
+def _speeds(times: np.ndarray, joints: np.ndarray) -> np.ndarray:
+    """The joint speed of each step between two commands."""
+    return np.diff(joints, axis=0) / np.diff(times)[:, None]
+
+
+def _accelerations(times: np.ndarray, joints: np.ndarray) -> np.ndarray:
+    """The change of the joint speed from one step to the next, per second of the later step."""
+    return np.diff(_speeds(times, joints), axis=0) / np.diff(times)[1:, None]
 
 
 def test_a_capped_acceleration_starts_and_stops_a_followed_cartesian_move_within_the_cap():
