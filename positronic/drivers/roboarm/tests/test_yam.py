@@ -4133,8 +4133,6 @@ def test_with_no_grasp_tuning_a_lower_gripper_force_cap_closes_on_nothing_slower
 
 
 ALL_MODES = list(GripperCloseMode)
-FAST = GripperCloseMode.FAST_TO_TOUCH
-FAST_MODES = [GripperCloseMode.FAST_TO_TOUCH, GripperCloseMode.FAST_TO_SPEED_DROP]
 
 
 @pytest.mark.extra('yam')
@@ -4236,6 +4234,9 @@ def _assert_held_from_the_touch(motors: GripperMotors, start: int = 0) -> None:
     hold_nm = _gripper_torque_nm(SQUEEZE_CAP_N)
     assert np.max(closing[contact + 1 :]) <= hold_nm + 1e-9
     assert closing[-1] == pytest.approx(hold_nm)
+
+
+FAST = GripperCloseMode.FAST_TO_TOUCH
 
 
 @pytest.mark.extra('yam')
@@ -4398,6 +4399,9 @@ def _policy_close_s(chain, motors: GripperMotors) -> float:
         chain.command_joint_pos(np.append(ARM_TARGET, CHAIN_OPEN * max(1.0 - stepped_s / POLICY_CLOSE_S, 0.0)))
         chain.update()
     raise AssertionError('the gripper did not close')
+
+
+FAST_MODES = [GripperCloseMode.FAST_TO_TOUCH, GripperCloseMode.FAST_TO_SPEED_DROP]
 
 
 @pytest.mark.extra('yam')

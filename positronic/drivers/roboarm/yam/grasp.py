@@ -5,14 +5,6 @@ from enum import StrEnum
 from positronic.utils import check_finite_nonnegative, check_finite_positive
 
 
-class GripperCloseMode(StrEnum):
-    """How the gripper closes. A close keeps the mode that is in force when it starts."""
-
-    CAPPED = 'capped'  # with a grasp tuning the close of ``Grasp``, with none the force cap at each update
-    FAST_TO_TOUCH = 'fast_to_touch'  # the commands of i2rt until a touch, then the force cap
-    FAST_TO_SPEED_DROP = 'fast_to_speed_drop'  # as FAST_TO_TOUCH, and a drop of the speed also shows a touch
-
-
 @dataclass(frozen=True)
 class GraspTuning:
     """How the gripper of one arm closes on an object.
@@ -63,25 +55,6 @@ def capped_target(
     if cap_nm is not None and kp > 0 and closing_sign * (feedforward_and_damping + kp * (target - q)) > cap_nm:
         return q + (closing_sign * cap_nm - feedforward_and_damping) / kp
     return target
-
-
-def braking_target(
-    closing_sign: float,
-    q: float,
-    dq: float,
-    target: float,
-    kp: float,
-    kd: float,
-    feedforward: float,
-    cap_nm: float | None,
-) -> float:
-    """``target``, moved back so that the P-D loop of the motor at ``q`` asks for ``cap_nm`` or less of closing torque
-    while the motor slows from ``dq`` to rest, and at any closing speed. None sets no cap.
-
-    The damping of a closing motor does not raise the target, so the P-D loop brakes that motor with ``kd * dq``.
-    """
-    opening_dq = dq if closing_sign * dq < 0 else 0.0
-    return capped_target(closing_sign, q, target, kp, feedforward - kd * opening_dq, cap_nm)
 
 
 class _Phase(enum.Enum):
@@ -161,6 +134,33 @@ class Grasp:
             target = capped_target(closing_sign, q, target, kp, feedforward_and_damping, cap_nm)
         self._sent, self._sent_at = target, now
         return target
+
+
+class GripperCloseMode(StrEnum):
+    """How the gripper closes. A close keeps the mode that is in force when it starts."""
+
+    CAPPED = 'capped'  # with a grasp tuning the close of ``Grasp``, with none the force cap at each update
+    FAST_TO_TOUCH = 'fast_to_touch'  # the commands of i2rt until a touch, then the force cap
+    FAST_TO_SPEED_DROP = 'fast_to_speed_drop'  # as FAST_TO_TOUCH, and a drop of the speed also shows a touch
+
+
+def braking_target(
+    closing_sign: float,
+    q: float,
+    dq: float,
+    target: float,
+    kp: float,
+    kd: float,
+    feedforward: float,
+    cap_nm: float | None,
+) -> float:
+    """``target``, moved back so that the P-D loop of the motor at ``q`` asks for ``cap_nm`` or less of closing torque
+    while the motor slows from ``dq`` to rest, and at any closing speed. None sets no cap.
+
+    The damping of a closing motor does not raise the target, so the P-D loop brakes that motor with ``kd * dq``.
+    """
+    opening_dq = dq if closing_sign * dq < 0 else 0.0
+    return capped_target(closing_sign, q, target, kp, feedforward - kd * opening_dq, cap_nm)
 
 
 @dataclass(frozen=True)
