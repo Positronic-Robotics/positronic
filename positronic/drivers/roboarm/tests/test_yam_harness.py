@@ -168,10 +168,10 @@ def _record_stream_steps(monkeypatch) -> list[_StreamStep]:
     steps, changed = [], []
     step_toward, guard_step = yam._Arm.command_step_toward, YamGuard.step
 
-    def recorded(arm, target, grip, receipt=None):
+    def recorded(arm, target, grip, receipt=None, top=None):
         sent, from_s, ramped = arm._setpoint.q.copy(), arm._sent_at, arm._ramping
         changed.clear()
-        step_toward(arm, target, grip, receipt)
+        step_toward(arm, target, grip, receipt, top)
         taken = arm._setpoint.q.copy()
         steps.append(_StreamStep(from_s, arm._sent_at, sent, taken, np.array(target), ramped, any(changed)))
 
