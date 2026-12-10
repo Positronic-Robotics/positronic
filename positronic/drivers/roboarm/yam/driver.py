@@ -402,11 +402,6 @@ class _Pairs(NamedTuple):
     pose: np.ndarray  # the index of the pose of the gap, the normal and the lever: 0 for the joints sent, 1 for read
 
 
-def _cross(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """``np.cross`` of two arrays of 3D vectors (... x 3), in less time."""
-    return a[..., [1, 2, 0]] * b[..., [2, 0, 1]] - a[..., [2, 0, 1]] * b[..., [1, 2, 0]]
-
-
 class _Gaps:
     """The gaps of the points of the arm to ``obstacles`` at joints ``q``, in the world frame. With
     ``measured`` joints, each gap is the smaller of the gaps at ``q`` and at ``measured``, with the normal of that pose.
@@ -479,13 +474,18 @@ class _Gaps:
         both = [self._kin.clear_jacobians(q) for q in self._qs]
         return np.array([self._rotation @ s for s, _ in both]), np.array([self._rotation @ t for _, t in both])
 
+    @staticmethod
+    def _cross(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        """``np.cross`` of two arrays of 3D vectors (... x 3), in less time."""
+        return a[..., [1, 2, 0]] * b[..., [2, 0, 1]] - a[..., [2, 0, 1]] * b[..., [1, 2, 0]]
+
     def least_approach(self, x: np.ndarray) -> np.ndarray:
         """A lower limit of how far the joint step ``x`` from ``q`` moves a point of each body along its normal to each
         obstacle (bodies x obstacles), over the points of each pose."""
         shift, turn = self._jacobians
         _, arms, low, high = self._spheres
         turn = turn @ x
-        middle = shift @ x + _cross(turn, arms)
+        middle = shift @ x + self._cross(turn, arms)
         # Each coordinate of the move of a point is in the move of the middle, plus or less the radius times the
         # turn about the other two axes
         spread = self._radii[:, None] * np.sqrt(np.maximum(np.sum(turn**2, axis=-1, keepdims=True) - turn**2, 0.0))
@@ -531,7 +531,7 @@ class _Gaps:
             boxes,
             distance - cover - self._clearance[bodies],
             normal,
-            _cross(arm, normal),
+            self._cross(arm, normal),
             pose,
         )
         cuts = np.cumsum(sizes)[:-1]
