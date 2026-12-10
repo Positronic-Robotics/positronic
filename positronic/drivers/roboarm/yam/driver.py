@@ -929,8 +929,8 @@ class _Arm(DriverRun[command.CommandType]):
         """The goal of a streamed command: joints, guarded, or a world pose that ``step_toward`` follows. Reject one
         that is not a finite joint position or a finite pose. The stream ramps after a goal that it rejects or a joint
         target that the guard cuts, as the next goal can lie far away."""
-        command.require_native_mode(cmd, 'YAM')
         try:
+            command.require_native_mode(cmd, 'YAM')
             match cmd:
                 case command.CartesianPosition(pose):
                     self._checked_target(pose)
