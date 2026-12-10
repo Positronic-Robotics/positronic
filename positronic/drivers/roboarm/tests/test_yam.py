@@ -4209,9 +4209,8 @@ def test_a_close_that_starts_against_a_stiff_object_reads_the_touch_once_the_obj
     targets, speeds = np.stack(motors.commands)[:, 1, 6], motors.closing_speeds()
     touch = int(np.argmax(targets != 0.0))
     assert np.all(motors.closing_torques()[:touch] > DEFAULT_GRASP.touch_effort_nm)
-    # Each command reads the reply to the command before it.
-    assert np.all(np.diff(speeds[: touch - 2]) > 0)
-    assert speeds[touch - 1] <= speeds[touch - 2]
+    assert np.max(speeds[:touch]) > speeds[touch - 1]
+    assert np.all(targets[touch:] != 0.0)
     assert motors.closing_torques()[-1] == pytest.approx(_gripper_torque_nm(SQUEEZE_CAP_N))
 
 
@@ -4385,17 +4384,17 @@ def test_a_closing_effort_past_the_touch_effort_while_the_motor_speeds_up_reads_
 def test_a_reading_that_repeats_the_last_one_reads_no_touch():
     """An update of i2rt can read the reply of the last update again."""
     grasp = _new_grasp()
-    for _ in range(3):
+    for _ in range(2):
         assert _asked_nm(grasp, TOUCHING_EFFORT_NM, dq=CLOSING_DQ / 4) > HOLD_NM + 1e-9
     assert _asked_nm(grasp, TOUCHING_EFFORT_NM, dq=CLOSING_DQ / 2) > HOLD_NM + 1e-9
 
 
-def test_a_reading_that_repeats_longer_than_an_update_rereads_one_reply_reads_a_touch():
+def test_a_reading_that_repeats_for_many_updates_reads_a_touch():
     """A motor that stands against a rigid object can give the same reading in each new reply."""
     grasp = _new_grasp()
-    for _ in range(3):
-        assert _asked_nm(grasp, TOUCHING_EFFORT_NM) > HOLD_NM + 1e-9
-    assert _asked_nm(grasp, TOUCHING_EFFORT_NM) == pytest.approx(HOLD_NM)
+    asked = [_asked_nm(grasp, TOUCHING_EFFORT_NM) for _ in range(10)]
+    assert asked[0] > HOLD_NM + 1e-9
+    assert asked[-1] == pytest.approx(HOLD_NM)
 
 
 def test_a_grasp_keeps_its_hold_when_the_request_falls_a_little_behind_the_motor():

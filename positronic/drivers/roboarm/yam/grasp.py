@@ -27,8 +27,6 @@ class GraspTuning:
 
 
 DEFAULT_GRASP = GraspTuning()
-# The rereads of one reply in a row: i2rt's CAN loop replies at 250 Hz, faster than its update loop at about 180 Hz.
-_MAX_REREADS = 2
 
 
 def capped_target(
@@ -71,6 +69,10 @@ class _Reading:
     q: float
     dq: float
     effort: float
+
+
+# The rereads of one reply in a row: i2rt's CAN loop replies at 250 Hz, faster than its update loop at about 180 Hz.
+_MAX_REREADS = 2
 
 
 class Grasp:
@@ -122,20 +124,26 @@ class Grasp:
             reread = reading == self._last and self._rereads < _MAX_REREADS
             self._rereads = self._rereads + 1 if reread else 0
             if not reread:
-                if self._touched(reading, held != request, request == self._last_request):
+                if self._touched(reading, held != request):
                     self._phase = _Phase.HELD
+                self._moved = self._moved_since_rest(reading, request == self._last_request)
                 self._last, self._last_request = reading, request
         return held if self._phase is _Phase.HELD else request
 
-    def _touched(self, reading: _Reading, past_hold: bool, request_kept: bool) -> bool:
-        """Whether ``reading`` shows a touch. ``past_hold`` says that the P-D loop asks for more than the hold.
-        ``request_kept`` says that the request is the one of the last new reading."""
+    def _touched(self, reading: _Reading, past_hold: bool) -> bool:
+        """Whether ``reading`` shows a touch. ``past_hold`` says that the P-D loop asks for more than the hold."""
         closing_sign, tuning, last = self._closing_sign, self._tuning, self._last
-        speed, standing = closing_sign * reading.dq, abs(reading.dq) < tuning.stand_speed_rad_s
-        stalled = self._moved and standing and past_hold
-        # A new request after a rest starts a move. Its first readings show the motor before the new command acts.
-        self._moved = speed >= tuning.stand_speed_rad_s or (self._moved and not (standing and request_kept))
+        speed = closing_sign * reading.dq
+        stalled = self._moved and abs(reading.dq) < tuning.stand_speed_rad_s and past_hold
         # A motor that does not speed up passes its effort, less its friction, to an object.
         efforts = closing_sign * last.effort, closing_sign * reading.effort
         pushed = min(efforts) > tuning.touch_effort_nm and speed <= closing_sign * last.dq
         return stalled or pushed
+
+    def _moved_since_rest(self, reading: _Reading, request_kept: bool) -> bool:
+        """Whether the motor has closed at the stand speed or faster since it last rested, with ``reading`` taken.
+        ``request_kept`` says that the request is the one of the last new reading."""
+        stand = self._tuning.stand_speed_rad_s
+        rests = abs(reading.dq) < stand and request_kept
+        # A new request after a rest starts a move. Its first readings show the motor before the new command acts.
+        return self._closing_sign * reading.dq >= stand or (self._moved and not rests)
