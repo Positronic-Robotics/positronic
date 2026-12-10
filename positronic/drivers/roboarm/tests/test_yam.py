@@ -4152,11 +4152,6 @@ def test_after_a_touch_the_hold_force_caps_a_slow_close(monkeypatch, stroke_s):
     assert np.max(motors.closing_torques()[contact + 1 :]) <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9
 
 
-def _nm_per_rad(n_per_m: float) -> float:
-    """``n_per_m`` of jaw as Nm per rad of the gripper motor."""
-    return n_per_m * (GRIPPER_STROKE_M / GRIPPER_OPEN_RAD) ** 2
-
-
 def _assert_held_from_the_touch(motors: GripperMotors, start: int = 0) -> None:
     """The touch comes in the command after the contact reply, and the closing torque stays at the hold from then on."""
     contact = motors.at_object.index(True, start)
@@ -4304,6 +4299,11 @@ RIG_STEP_S = 0.005  # about the period of the update loop of i2rt's hardware cha
 RIG_INERTIA = 4.5 * GripperMotors.INERTIA  # the DM4310 armature of the Menagerie YAM model; no rig measured it
 
 
+def _nm_per_rad(n_per_m: float) -> float:
+    """``n_per_m`` of jaw as Nm per rad of the gripper motor."""
+    return n_per_m * (GRIPPER_STROKE_M / GRIPPER_OPEN_RAD) ** 2
+
+
 def _rig_close_on_a_soft_object(monkeypatch, n_per_m: float, grasp_tuning: GraspTuning | None) -> GripperMotors:
     """A full-speed close onto a soft object, with the update period and the motor inertia of a rig."""
     monkeypatch.setattr(GripperMotors, 'STEP_S', RIG_STEP_S)
@@ -4345,8 +4345,6 @@ def test_a_full_speed_close_squeezes_a_soft_object_less_than_i2rt_alone(monkeypa
 
 HOLD_NM = DEFAULT_GRASP.touch_effort_nm / 2
 TOUCHING_EFFORT_NM = -2 * DEFAULT_GRASP.touch_effort_nm  # past the touch effort; a closing effort is negative
-BELOW_TOUCH_EFFORT_NM = -0.9 * DEFAULT_GRASP.touch_effort_nm
-CLOSING_DQ = -20.0  # about the speed of a full-speed close; a closing speed is negative
 
 
 def _asked_nm(grasp: Grasp, effort: float = 0.0, request: float = 0.0, dq: float = 0.0) -> float:
@@ -4375,6 +4373,9 @@ def test_a_closing_effort_past_the_touch_effort_in_two_readings_with_no_rise_of_
     _held_grasp()
 
 
+CLOSING_DQ = -20.0  # about the speed of a full-speed close; a closing speed is negative
+
+
 def test_a_closing_effort_past_the_touch_effort_while_the_motor_speeds_up_reads_no_touch():
     grasp = _new_grasp()
     for dq in (0.0, CLOSING_DQ / 4, CLOSING_DQ / 2, CLOSING_DQ):
@@ -4395,6 +4396,9 @@ def test_a_reading_that_repeats_for_many_updates_reads_a_touch():
     asked = [_asked_nm(grasp, TOUCHING_EFFORT_NM) for _ in range(10)]
     assert asked[0] > HOLD_NM + 1e-9
     assert asked[-1] == pytest.approx(HOLD_NM)
+
+
+BELOW_TOUCH_EFFORT_NM = -0.9 * DEFAULT_GRASP.touch_effort_nm
 
 
 def test_a_grasp_keeps_its_hold_when_the_request_falls_a_little_behind_the_motor():
