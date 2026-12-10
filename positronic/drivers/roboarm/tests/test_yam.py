@@ -4371,17 +4371,19 @@ HOLD_NM = DEFAULT_GRASP.touch_effort_nm / 2
 TOUCHING_EFFORT_NM = -2 * DEFAULT_GRASP.touch_effort_nm  # past the touch effort; a closing effort is negative
 
 
-def _asked_nm(grasp: Grasp, effort: float = 0.0, request: float = 0.0, dq: float = 0.0) -> float:
-    """The closing torque that the P-D loop asks for at the target of ``grasp``, with the motor at rest at the object.
-    The grasp reads the motor at speed ``dq``."""
-    target = grasp.target(grasp.mode, OBJECT_AT_RAD, dq, request, effort, GRIPPER_KP, GRIPPER_KD, 0.0, HOLD_NM)
+def _asked_nm(
+    grasp: Grasp, effort: float = 0.0, request: float = 0.0, dq: float = 0.0, mode: GripperCloseMode = FAST
+) -> float:
+    """The closing torque that the P-D loop asks for at the target of ``grasp`` in ``mode``, with the motor at rest at
+    the object. The grasp reads the motor at speed ``dq``."""
+    target = grasp.target(mode, OBJECT_AT_RAD, dq, request, effort, GRIPPER_KP, GRIPPER_KD, 0.0, HOLD_NM)
     return -GRIPPER_KP * (target - OBJECT_AT_RAD)
 
 
 def _new_grasp(tuning: GraspTuning = DEFAULT_GRASP, mode: GripperCloseMode = FAST) -> Grasp:
     """A grasp that has read the motor at rest before a close."""
-    grasp = Grasp(tuning, closing_sign=-1.0, mode=mode)
-    assert _asked_nm(grasp) > HOLD_NM + 1e-9
+    grasp = Grasp(tuning, closing_sign=-1.0)
+    assert _asked_nm(grasp, mode=mode) > HOLD_NM + 1e-9
     return grasp
 
 
@@ -4498,7 +4500,7 @@ def _closing_after_a_speed_drop(mode: GripperCloseMode, request: float = 0.0) ->
     """The closing torques of a close to ``request``, with the motor at the object and a light effort. The closing
     speed rises to 12 rad/s and then falls by 0.4 rad/s."""
     grasp = _new_grasp(mode=mode)
-    return [_asked_nm(grasp, LIGHT_EFFORT_NM, request, dq) for dq in (-10.0, -12.0, -11.6)]
+    return [_asked_nm(grasp, LIGHT_EFFORT_NM, request, dq, mode) for dq in (-10.0, -12.0, -11.6)]
 
 
 @pytest.mark.parametrize(('mode', 'touches'), [(GripperCloseMode.FAST_TO_SPEED_DROP, True), (FAST, False)])
@@ -4516,26 +4518,22 @@ def test_a_speed_that_falls_below_its_peak_away_from_the_torque_limit_reads_no_t
     assert closing[2] == pytest.approx(-GRIPPER_KP * (near - OBJECT_AT_RAD))
 
 
-def _closing_nm(grasp: Grasp, mode: GripperCloseMode, request: float = 0.0) -> float:
-    """The closing torque that the P-D loop asks for at the target of ``grasp`` in ``mode``, with the motor at rest
-    at the object."""
-    target = grasp.target(mode, OBJECT_AT_RAD, 0.0, request, 0.0, GRIPPER_KP, GRIPPER_KD, 0.0, HOLD_NM)
-    return -GRIPPER_KP * (target - OBJECT_AT_RAD)
-
-
 def test_a_close_keeps_the_mode_in_force_at_its_start_and_a_new_mode_acts_from_the_next_close():
-    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, mode=FAST)
-    assert _closing_nm(grasp, GripperCloseMode.CAPPED) == pytest.approx(HOLD_NM)
-    assert _closing_nm(grasp, FAST) == pytest.approx(HOLD_NM)
-    assert grasp.mode is GripperCloseMode.CAPPED
-    assert _closing_nm(grasp, FAST, request=OBJECT_AT_RAD + 0.1) < 0
+    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0)
+    capped, uncapped = GripperCloseMode.CAPPED, GRIPPER_KP * OBJECT_AT_RAD
+    assert _asked_nm(grasp, mode=FAST) == pytest.approx(uncapped)
+    assert _asked_nm(grasp, mode=capped) == pytest.approx(uncapped)
     assert grasp.mode is FAST
-    assert _closing_nm(grasp, FAST) == pytest.approx(GRIPPER_KP * OBJECT_AT_RAD)
+    assert _asked_nm(grasp, request=OBJECT_AT_RAD + 0.1, mode=capped) < 0
+    assert grasp.mode is capped
+    assert _asked_nm(grasp, mode=capped) == pytest.approx(HOLD_NM)
+    assert _asked_nm(grasp, mode=FAST) == pytest.approx(HOLD_NM)
 
 
 def test_in_the_capped_mode_the_hold_caps_the_closing_torque_at_each_update():
-    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, mode=GripperCloseMode.CAPPED)
-    closing = [_asked_nm(grasp, effort, dq=dq) for effort, dq in [(0.0, -1.0), (LIGHT_EFFORT_NM, CLOSING_DQ)]]
+    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0)
+    readings = [(0.0, -1.0), (LIGHT_EFFORT_NM, CLOSING_DQ)]
+    closing = [_asked_nm(grasp, effort, dq=dq, mode=GripperCloseMode.CAPPED) for effort, dq in readings]
     damping = [-GRIPPER_KD * 1.0, -GRIPPER_KD * -CLOSING_DQ]
     assert [asked + damped for asked, damped in zip(closing, damping, strict=True)] == pytest.approx([HOLD_NM] * 2)
 

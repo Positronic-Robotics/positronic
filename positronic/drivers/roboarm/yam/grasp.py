@@ -99,10 +99,10 @@ class Grasp:
     under the hold cap. A new mode acts from the next close.
     """
 
-    def __init__(self, tuning: GraspTuning, closing_sign: float, mode: GripperCloseMode):
+    def __init__(self, tuning: GraspTuning, closing_sign: float):
         self._closing_sign = closing_sign
         self._tuning = tuning
-        self._mode = mode
+        self._mode = GripperCloseMode.CAPPED  # ``target`` sets the mode of each close
         self._phase = _Phase.NOT_CLOSING
         self._last = _Reading(0.0, 0.0, 0.0)
         self._last_request = 0.0
@@ -114,7 +114,7 @@ class Grasp:
 
     @property
     def mode(self) -> GripperCloseMode:
-        """The mode of this close, or of the next one."""
+        """The mode of this close. Out of a close, the mode of the last update."""
         return self._mode
 
     @property

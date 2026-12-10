@@ -240,7 +240,7 @@ def _limit_gripper(
         )
     gripper, (closed, opened) = info[_GRIPPER_INDEX], info[_GRIPPER_LIMITS]
     closing = np.sign(closed - opened)  # the sign of a closing move in motor radians
-    grasp = Grasp(grasp_tuning, closing, settings().close_mode)
+    grasp = Grasp(grasp_tuning, closing)
     close_log = chain_log.CloseLog(channel, closing, grasp_tuning)
     *_, force_to_torque = info[_GRIPPER_TYPE].get_gripper_limiter_params(info[_ARM_TYPE])
     send = chain._update_joint_state

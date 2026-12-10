@@ -693,8 +693,8 @@ class CloseLog:
     of ``Grasp.speed_drop`` before the touch. It also gives the RMS of the speed at rest since the close before: the
     readings where the grasp does not close, the request stays put, and the motor is within ``open_margin_rad`` of it.
 
-    The control loop of the chain calls ``take`` at each update. It only does arithmetic, and the reporter writes the
-    line. A ``take`` that raises stops the log, not the control loop.
+    ``take`` only does arithmetic, and the reporter writes the line. A ``take`` that fails stops the log and raises
+    nothing.
     """
 
     def __init__(self, channel: str, closing_sign: float, tuning: GraspTuning):
