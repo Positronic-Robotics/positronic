@@ -201,10 +201,6 @@ def yam_stream(**fields: Any) -> 'StreamTuning':
     return dataclasses.replace(DEFAULT_STREAM, **fields)
 
 
-# The stream of the yambox station: a followed Cartesian target, as from teleop, starts and stops its joints smoothly
-yambox_stream = yam_stream.override(max_joint_accel_rad_s2=12.0)
-
-
 @cfn.config(
     channel='can0',
     sim=False,
