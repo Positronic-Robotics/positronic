@@ -3905,7 +3905,7 @@ def test_the_droid_guard_checks_the_wrist_camera_against_the_box_and_at_its_own_
 def test_the_droid_wrist_camera_clears_link5_at_a_folded_wrist_and_each_arm_link_at_the_nominal_pose():
     kinematics = _built_guard(roboarm_cfg.droid_guard.instantiate())
     # A folded wrist at which link7 +x faces the forearm
-    folded = np.array([2.236, -0.995, 0.771, -1.935, 0.935, 0.879, -2.219])
+    folded = np.array([2.2, -1.0, 0.8, -1.9, 0.9, 0.9, -2.2])
     nominal = np.array(roboarm_cfg.FRANKA_NOMINAL_JOINTS)
 
     def camera_clearances(q: np.ndarray) -> dict[str, float]:
