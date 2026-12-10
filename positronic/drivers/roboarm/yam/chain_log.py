@@ -642,10 +642,6 @@ def record_faults(loop: object) -> None:
     loop.motor_interface._receive_message = snapshots.receive
 
 
-_CLOSE_WINDOW_S = 3.0  # the time from its start that the line of a close covers at most; a capped close takes 2.2 s
-_CLOSE_LEAD_RAD = 0.1  # a close starts where the request leads the motor by this, about 1.5 mm of jaw
-
-
 @dataclass
 class _Close:
     """What the control loop of a gripper keeps of one close, for the reporter to log. Times are from its start."""
@@ -681,6 +677,10 @@ def _log_close(channel: str, close: _Close) -> None:
         f'peak_drop_rad_s={close.peak_drop_rad_s:.3f} rest_rms_rad_s={_value_text(close.rest_rms_rad_s, 4)} '
         f'rest_readings={close.rest_readings}'
     )
+
+
+_CLOSE_WINDOW_S = 3.0  # the time from its start that the line of a close covers at most; a capped close takes 2.2 s
+_CLOSE_LEAD_RAD = 0.1  # a close starts where the request leads the motor by this, about 1.5 mm of jaw
 
 
 class CloseLog:
