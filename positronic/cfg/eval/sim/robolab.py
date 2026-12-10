@@ -109,8 +109,9 @@ def _robolab_eval(
     single task name, a category, or ``None`` for every task. A list of names also works. The env resolves it
     when the run starts, and lists each task's instruction in the ``instruction_type`` phrasing.
 
-    ``robot`` is the robot in the task scenes: a name of ``keys.ROBOTS``, which stands for the config ``droid`` or
-    ``yam``, or a ``RobolabRobot`` config, such as one from another package (``--eval.robot=@package.module.config``).
+    ``robot`` is the robot in the task scenes: a name of ``keys.ROBOTS``, which stands for the config ``droid``,
+    ``yam`` or ``yam_abc``, or a ``RobolabRobot`` config, such as one from another package
+    (``--eval.robot=@package.module.config``).
     The default is a name, so a relative ``--eval.robot=.yam`` does not resolve: write
     ``--eval.robot=@positronic.cfg.eval.sim.robolab.yam``.
 

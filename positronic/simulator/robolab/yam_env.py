@@ -35,7 +35,7 @@ class YamEnv(RobolabEnv):
 
     def __init__(self, max_envs: int = 1):
         super().__init__(max_envs)
-        self._env_in_world = np.asarray(self.STATION.root_in_world, dtype=np.float32)
+        self._ENV_IN_WORLD = np.asarray(self.STATION.root_in_world, dtype=np.float32)
         # The robot USD is converted once per server, into a directory of its own.
         robot_usd, stand_usd = convert(Path(tempfile.mkdtemp(prefix='robolab-yam-')), self.STATION)
         self._register_envs = functools.partial(
@@ -58,7 +58,7 @@ class YamEnv(RobolabEnv):
         return {
             protocol.MOUNTS: {
                 protocol.arm_channel(protocol.ROBOT_STATE, side) + protocol.JOINTS_SUFFIX: [
-                    float(v) for v in np.add(yam_spec.mount_xyz(side, self.STATION), self._env_in_world)
+                    float(v) for v in np.add(yam_spec.mount_xyz(side, self.STATION), self._ENV_IN_WORLD)
                 ]
                 for side in yam_spec.SIDES
             }
@@ -88,7 +88,7 @@ class YamEnv(RobolabEnv):
                 yam_spec.PROPRIO_EE_QUAT,
             )
             joint_pos, grip, ee_pos, ee_quat = (proprio[yam_spec.proprio_term(side, t)].cpu().numpy() for t in terms)
-            ee_pos = ee_pos + self._env_in_world
+            ee_pos = ee_pos + self._ENV_IN_WORLD
             for slot, observation in enumerate(observations):
                 observation.update({
                     protocol.arm_channel(protocol.OBS_JOINT_POS, side): joint_pos[slot],
