@@ -42,6 +42,7 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
+from ..obstacles import NO_OBSTACLES, Obstacles, bounded_step, box_distances, distances
 from . import chain_log
 from .arm_to_arm import Claim
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
@@ -49,7 +50,6 @@ from .grasp import Grasp, GraspTuning, capped_target
 from .guard import ArmToArmGuard, SharedSpace, YamGuard, yam_box
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS, YamKinematics
-from .obstacles import NO_OBSTACLES, Obstacles, bounded_step, box_distances, distances
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
 from .state import YamState
 from .stream import DEFAULT_STREAM, StreamTuning

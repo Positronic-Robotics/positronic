@@ -12,9 +12,9 @@ from positronic.drivers.roboarm.models import DROID_EE_FRAME
 if TYPE_CHECKING:
     import shared_kinematics as sk
 
+    from positronic.drivers.roboarm.obstacles import Box, Obstacles
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
-    from positronic.drivers.roboarm.yam.obstacles import Box, Obstacles
     from positronic.drivers.roboarm.yam.settle import SettleTuning
     from positronic.drivers.roboarm.yam.stream import StreamTuning
 
@@ -197,7 +197,7 @@ def yam_box(sides: dict[str, Side], **margins: float) -> 'sk.Box':
 @cfn.config()
 def box(lower: list[float], upper: list[float]) -> 'Box':
     """An axis-aligned box in the world frame, from its lower and its upper corner in meters."""
-    from positronic.drivers.roboarm.yam.obstacles import Box
+    from positronic.drivers.roboarm.obstacles import Box
 
     (lx, ly, lz), (ux, uy, uz) = lower, upper
     return Box((lx, ly, lz), (ux, uy, uz))
@@ -216,7 +216,7 @@ def yam_stream(**fields: Any) -> 'StreamTuning':
 def yam_obstacles(boxes: list['Box'], **fields: float) -> 'Obstacles':
     """The obstacles in the world frame that each move of a YAM arm keeps clear of, and how near the arm comes to them.
     See ``positronic/drivers/roboarm/yam/README.md``."""
-    from positronic.drivers.roboarm.yam.obstacles import NO_OBSTACLES
+    from positronic.drivers.roboarm.obstacles import NO_OBSTACLES
 
     return dataclasses.replace(NO_OBSTACLES, boxes=tuple(boxes), **fields)
 

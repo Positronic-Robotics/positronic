@@ -1,8 +1,8 @@
 # YAM: the stream and the obstacles
 
-`StreamTuning` (`stream.py`) sets how a streamed target moves a YAM arm. `Obstacles` (`obstacles.py`) sets the fixed
-obstacles that each move of the arm keeps clear of. The driver takes each as a parameter of its own: `stream` and
-`obstacles`. The configs are in `positronic/cfg/hardware/roboarm/__init__.py`:
+`StreamTuning` (`stream.py`) sets how a streamed target moves a YAM arm. `Obstacles` (`roboarm/obstacles.py`) sets
+the fixed obstacles that each move of the arm keeps clear of. The driver takes each as a parameter of its own:
+`stream` and `obstacles`. The configs are in `positronic/cfg/hardware/roboarm/__init__.py`:
 
 - `yam_stream` has the stream defaults. Each YAM embodiment uses it.
 - `yam_obstacles` has no obstacles. Each YAM embodiment except the yambox station uses it. `yambox_obstacles` sets the

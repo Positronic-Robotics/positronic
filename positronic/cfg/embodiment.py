@@ -15,9 +15,9 @@ from positronic.eval import keys as eval_keys
 if TYPE_CHECKING:
     import shared_kinematics as sk
 
+    from positronic.drivers.roboarm.obstacles import Obstacles
     from positronic.drivers.roboarm.yam.compensation import Compensation
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
-    from positronic.drivers.roboarm.yam.obstacles import Obstacles
     from positronic.drivers.roboarm.yam.settle import SettleTuning
     from positronic.drivers.roboarm.yam.stream import StreamTuning
 

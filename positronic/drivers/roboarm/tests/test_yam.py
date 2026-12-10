@@ -39,6 +39,7 @@ from positronic.drivers.roboarm.models import (
     YAM_MJCF_PATH,
     bundled_yam_model,
 )
+from positronic.drivers.roboarm.obstacles import NO_OBSTACLES, Box, Obstacles, bounded_step, distances
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.yam import driver as yam
@@ -54,7 +55,6 @@ from positronic.drivers.roboarm.yam.kinematics import (
     IK_POS_TOL,
     YamKinematics,
 )
-from positronic.drivers.roboarm.yam.obstacles import NO_OBSTACLES, Box, Obstacles, bounded_step, distances
 from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM, StreamTuning
 from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 from positronic.eval import Embodiment, Task

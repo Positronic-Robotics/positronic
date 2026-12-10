@@ -1,4 +1,4 @@
-"""The fixed obstacles that a YAM arm keeps clear of, in each command to its chain."""
+"""The fixed obstacles that an arm keeps clear of, and the joint step that keeps clear of them."""
 
 from dataclasses import dataclass
 
@@ -20,8 +20,7 @@ class Box:
 
 @dataclass(frozen=True)
 class Obstacles:
-    """The fixed obstacles of an arm. Each command to the chain, of any move, keeps the arm clear of ``boxes``: the
-    park, the start move, blocking moves and streamed targets.
+    """The fixed obstacles of an arm. Each command of a driver that takes them keeps the arm clear of ``boxes``.
 
     A point of the arm moves toward an obstacle no faster than ``approach_rate_per_s`` times its gap, to first order in
     the step, and stops at the gap of zero, checked at the joints the step reaches. Along the obstacle it moves freely.
