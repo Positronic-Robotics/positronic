@@ -25,6 +25,9 @@ from positronic.drivers.roboarm.ik import (
     qpos_from_site_pose,
 )
 from positronic.drivers.roboarm.models import (
+    ARX_X5_FLANGE_FRAME,
+    ARX_X5_FLANGE_LINK,
+    ARX_X5_JOINT_NAMES,
     DROID_EE_FRAME,
     EE_LINK,
     FLANGE_LINK,
@@ -41,6 +44,7 @@ from positronic.drivers.roboarm.models import (
     YAM_JOINT_NAMES,
     YAM_WRIST_LINK,
     EEFrame,
+    bundled_arx_x5_model,
     bundled_franka_model,
     bundled_panda_model,
     bundled_trossen_model,
@@ -253,8 +257,14 @@ def test_frame_transform_reproduces_robolab_eef_across_configs():
 
 @pytest.mark.parametrize(
     'model',
-    [bundled_franka_model(), bundled_panda_model(), bundled_yam_model(), bundled_trossen_model()],
-    ids=['franka', 'panda', 'yam', 'trossen'],
+    [
+        bundled_franka_model(),
+        bundled_panda_model(),
+        bundled_yam_model(),
+        bundled_trossen_model(),
+        bundled_arx_x5_model(),
+    ],
+    ids=['franka', 'panda', 'yam', 'trossen', 'arx_x5'],
 )
 def test_bundled_model_has_the_site_its_embodiment_reports_at(model):
     frame_transform(model[roboarm_keys.URDF], GRIPPER_SITE, GRIPPER_SITE)
@@ -268,8 +278,9 @@ def test_bundled_model_has_the_site_its_embodiment_reports_at(model):
         (bundled_franka_model(), FRANKA_HAND_FRAME, EE_LINK),
         (bundled_panda_model(), PANDA_HAND_FRAME, EE_LINK),
         (bundled_yam_model(), YAM_GRASP_SITE_FRAME, EE_LINK),
+        (bundled_arx_x5_model(), ARX_X5_FLANGE_FRAME, ARX_X5_FLANGE_LINK),
     ],
-    ids=['droid', 'robolab', 'fr3', 'panda', 'yam'],
+    ids=['droid', 'robolab', 'fr3', 'panda', 'yam', 'arx_x5'],
 )
 def test_declared_frame_matches_the_model_geometry(model, declared, frame):
     """A checkpoint or an env states its frame as a constant; this pins it to where the model puts that frame."""
@@ -476,6 +487,54 @@ def test_the_bundled_trossen_model_carries_every_file_its_urdf_names():
     model = bundled_trossen_model()
 
     named = {el.get('filename') for el in ET.fromstring(model[roboarm_keys.URDF]).iter() if 'filename' in el.attrib}
+
+    assert named == set(model[roboarm_keys.MESHES]) and all(model[roboarm_keys.MESHES].values())
+
+
+# Joint configs of the ARX X5: rest, and three that bend every joint.
+ARX_X5_CONFIGS = [
+    np.zeros(6),
+    np.array([0.5, 1.2, 1.0, -0.6, 0.4, 1.5]),
+    np.array([-1.8, 2.5, 2.9, 1.2, -1.1, -0.7]),
+    np.array([2.6, 0.3, 3.0, 0.0, 1.4, 2.0]),
+]
+# rules-allow: hardcoded-keys — the finger joints and links of the X5 URDF are this test's input, not shared names
+ARX_X5_FINGER_JOINTS, ARX_X5_FINGERS = ('joint7', 'joint8'), ('link7', 'link8')
+
+
+def _inner_face_centroid(stl: bytes, side: int) -> np.ndarray:
+    """The area centroid of the flat face of a binary STL finger at its least (``side`` -1) or most (1) y."""
+    count = int.from_bytes(stl[80:84], 'little')
+    triangle = np.dtype([('normal', '<f4', 3), ('vertices', '<f4', (3, 3)), ('attribute', '<u2')])
+    vertices = np.frombuffer(stl[84:], dtype=triangle, count=count)['vertices'].astype(np.float64)
+    y = vertices[:, :, 1]
+    face = vertices[np.all(np.abs(y - (y.max() if side > 0 else y.min())) < 1e-6, axis=1)]
+    areas = np.linalg.norm(np.cross(face[:, 1] - face[:, 0], face[:, 2] - face[:, 0]), axis=1)
+    return (face.mean(axis=1) * areas[:, None]).sum(axis=0) / areas.sum()
+
+
+@pytest.mark.parametrize('q', ARX_X5_CONFIGS)
+def test_the_arx_x5_gripper_is_between_the_inner_faces_of_the_closed_fingers_with_z_along_the_approach(q):
+    model = bundled_arx_x5_model()
+    compiled = _prepare_spec(model[roboarm_keys.URDF], GRIPPER_SITE).compile()
+    data = _posed(compiled, (*ARX_X5_JOINT_NAMES, *ARX_X5_FINGER_JOINTS), [*q, 0.0, 0.0])
+    # The first finger moves along +y of the flange, so its inner face is at its least y.
+    faces = [
+        data.body(finger).xpos
+        + data.body(finger).xmat.reshape(3, 3) @ _inner_face_centroid(model[roboarm_keys.MESHES][f'{finger}.stl'], side)
+        for finger, side in zip(ARX_X5_FINGERS, (-1, 1), strict=True)
+    ]
+    gripper, flange = data.site(GRIPPER_SITE).xmat.reshape(3, 3), data.body(ARX_X5_FLANGE_LINK).xmat.reshape(3, 3)
+
+    np.testing.assert_allclose(data.site(GRIPPER_SITE).xpos, (faces[0] + faces[1]) / 2, atol=1e-6)
+    np.testing.assert_allclose(gripper[:, 2], flange[:, 0], atol=1e-9)
+    np.testing.assert_allclose(gripper[:, 1], flange[:, 1], atol=1e-9)
+
+
+def test_the_bundled_arx_x5_model_carries_every_mesh_its_urdf_names():
+    model = bundled_arx_x5_model()
+
+    named = {mesh.get('filename') for mesh in ET.fromstring(model[roboarm_keys.URDF]).iter('mesh')}
 
     assert named == set(model[roboarm_keys.MESHES]) and all(model[roboarm_keys.MESHES].values())
 

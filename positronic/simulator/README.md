@@ -49,6 +49,7 @@ claim, and holds whether or not the constant is right.
 | RoboLab, DROID | `models.ROBOLAB_EE_FRAME` | `robolab/droid_validate.py:_check_flange_to_eef`, against RoboLab's own scene |
 | RoboLab, YAM | identity on both arms — the env measures at the `<side>_gripper` link, at the i2rt `gripper` site | `robolab/tests/test_yam_spec.py`, against the i2rt MJCF; `robolab/yam_validate.py:_check_yam_eef_pose`, against the running env |
 | ABC, YAM | `models.YAM_GRASP_SITE_FRAME` on both arms — the env measures at `<arm>_grasp_site` of the earlier bundled YAM MJCF | `drivers/roboarm/tests/test_yam.py:test_the_yam_legacy_frame_is_the_grasp_site_of_the_earlier_model`, against poses of that MJCF |
+| RoboDojo, ARX X5 | `models.ARX_X5_FLANGE_FRAME` on both arms — the env measures and drives at `link6` | `drivers/roboarm/tests/test_ik.py`, against the finger meshes; `robodojo/x5_validate.py`, against the running env |
 | MolmoSpaces | identity — the env drives the 2F-85 grip point | |
 | LIBERO | `models.PANDA_HAND_FRAME` — the grip site is taken to be the panda's `end_effector` | `libero/validate.py:_check_flange_to_eef`, and it diverges: 38.1 mm and 90° ([#557](https://github.com/Positronic-Robotics/positronic/issues/557)) |
 

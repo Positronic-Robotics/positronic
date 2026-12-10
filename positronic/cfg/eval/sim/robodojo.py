@@ -3,7 +3,8 @@ import logging
 import configuronic as cfn
 
 from positronic.cfg.eval import number_trials, require_finite_positive, spec
-from positronic.eval import NO_MODEL_ROBOT_META, Eval, Task
+from positronic.drivers.roboarm.models import bundled_arx_x5_model
+from positronic.eval import Eval, Task
 from positronic.simulator.env_server.proxy import RemoteEnvControlSystem, remote_embodiment
 from positronic.simulator.robodojo import keys as robodojo_keys
 from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
@@ -26,8 +27,8 @@ def _robodojo_eval(task, dimension, layout_set, trial_count, timeout):
     count, and runs the next layout in its place. This sweep runs no layout in its place.
 
     The default deadline is 10 s after the step limit of the task, so the verdict of the env ends a trial. The reset
-    of each trial gives the text of its layout as the instruction. The embodiment publishes no arm model, so it runs
-    only policies that send joint commands.
+    of each trial gives the text of its layout as the instruction. The embodiment publishes the X5 model, and reports
+    and takes the pose of each arm at its ``gripper`` site. RoboDojo's own IK solves a pose command.
 
     The eval records four privileged signals at each step, and never gives them to the policy. ``object_pose`` holds
     the pose of each object of the layout. ``checks`` holds RoboDojo's counters of the task's checks, from which
@@ -39,9 +40,8 @@ def _robodojo_eval(task, dimension, layout_set, trial_count, timeout):
     if timeout is not None:
         logging.warning('--eval.timeout %ss replaces the deadline after the step limit of each task', timeout)
     proxy = RemoteEnvControlSystem(RobodojoAdapter(CAMERAS), serve_robodojo())
-    # positronic bundles no model of the X5, so no pose signal has a frame.
     embodiment = remote_embodiment(
-        proxy, CAMERAS, descriptor='remote.robodojo.arx_x5_bimanual', static_meta=NO_MODEL_ROBOT_META
+        proxy, CAMERAS, descriptor='remote.robodojo.arx_x5_bimanual', static_meta=bundled_arx_x5_model()
     )
 
     def tasks() -> list[Task]:

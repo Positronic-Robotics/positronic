@@ -172,3 +172,35 @@ def test_a_command_the_env_accepts_passes_through_with_no_refusal():
 
     np.testing.assert_array_equal(target.q, q)
     assert target.refusal is None
+
+
+def test_pose_target_gives_the_pose_of_a_cartesian_command_and_the_composed_pose_of_a_delta():
+    turn = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])  # +90 deg about z
+    wire = np.concatenate([[0.0, 0.1, 0.0], turn.reshape(-1)])
+    measured = (np.array([0.5, 0.0, 0.2]), np.eye(3))
+
+    pose = arm_action.pose_target(
+        {protocol.COMMAND_TYPE: protocol.CARTESIAN, protocol.COMMAND_POSE: wire}, _measured_eef
+    )
+    delta = arm_action.pose_target(
+        {protocol.COMMAND_TYPE: protocol.CARTESIAN_DELTA, protocol.COMMAND_DELTA: wire}, lambda: measured
+    )
+
+    np.testing.assert_allclose(pose[0], [0.0, 0.1, 0.0])
+    np.testing.assert_allclose(pose[1], turn)
+    np.testing.assert_allclose(delta[0], [0.5, 0.1, 0.2])
+    np.testing.assert_allclose(delta[1], turn)
+
+
+def test_pose_target_refuses_a_pose_that_is_not_finite():
+    command = {protocol.COMMAND_TYPE: protocol.CARTESIAN, protocol.COMMAND_POSE: np.full(12, np.nan)}
+
+    with pytest.raises(arm_action.Refused, match='not finite'):
+        arm_action.pose_target(command, _measured_eef)
+
+
+def test_pose_target_rejects_a_joint_command():
+    command = {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: np.zeros(_JOINTS)}
+
+    with pytest.raises(ValueError, match='not a Cartesian command type'):
+        arm_action.pose_target(command, _measured_eef)

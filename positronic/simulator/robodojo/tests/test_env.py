@@ -23,6 +23,11 @@ class _Unstable(Exception):
     pass
 
 
+def _pose_key(arm: str) -> str:
+    """RoboDojo's key of the pose target of an arm in its pose action."""
+    return keys.POSE_TARGET.format(arm=arm)
+
+
 def _robot(arm: str, *, robot_type: str = 'target', sign: int = 1) -> SimpleNamespace:
     return SimpleNamespace(
         type=robot_type,
@@ -33,6 +38,15 @@ def _robot(arm: str, *, robot_type: str = 'target', sign: int = 1) -> SimpleName
         gripper_scale=[_GRIPPER_LOW, _GRIPPER_HIGH],
         gripper_move={'sign': sign, 'mimic': ['joint8', 1, 0]},
     )
+
+
+# Where the scene puts the env, and the root of each arm in the env frame.
+_ENV_ORIGIN = np.array([4.0, -2.0, 0.0])
+_ROOTS = {
+    'left_arm': np.array([0.0, 0.3, 0.75]),
+    'right_arm': np.array([0.0, -0.3, 0.75]),
+    'support_arm': np.array([0.5, 0.0, 0.75]),
+}
 
 
 class _Tensor(np.ndarray):
@@ -48,17 +62,20 @@ class _RobotManager:
         return np.asarray(values, dtype=np.float32).view(_Tensor)
 
     @classmethod
-    def _articulation(cls) -> SimpleNamespace:
+    def _articulation(cls, root: np.ndarray) -> SimpleNamespace:
         limits = np.tile([-3.0, 3.0], (1, _JOINTS + 2, 1))
         return SimpleNamespace(
             joint_pos=cls._tensor(np.zeros((1, _JOINTS + 2))),
             joint_vel=cls._tensor(np.zeros((1, _JOINTS + 2))),
             joint_pos_limits=cls._tensor(limits),
+            root_link_pose_w=cls._tensor([[*(root + _ENV_ORIGIN), 0.7071, 0.0, 0.0, 0.7071]]),
         )
 
     def __init__(self, robots: list[SimpleNamespace]):
         self.robot_list = robots
-        self.robot_key = [SimpleNamespace(data=self._articulation()) for _ in robots]
+        self.robot_key = [SimpleNamespace(data=self._articulation(_ROOTS[robot.arm_name])) for robot in robots]
+        self.scene = SimpleNamespace(env_origins=self._tensor([_ENV_ORIGIN]))
+        self.ik_targets: list[np.ndarray] = []
 
     @staticmethod
     def process_name(name: str) -> str:
@@ -70,6 +87,14 @@ class _RobotManager:
 
     def data(self, robot: SimpleNamespace) -> SimpleNamespace:
         return self.robot_key[self.robot_list.index(robot)].data
+
+    def solve_ik(self, target_pose: Any, env_idx: int, robot: SimpleNamespace) -> dict[str, Any]:
+        """A stand-in for RoboDojo's IK: the first three joints at the target position, and no solution past 1 m."""
+        assert env_idx == 0
+        self.ik_targets.append(np.asarray(target_pose))
+        if np.linalg.norm(target_pose[:3]) > 1.0:
+            return {'status': 'Fail'}
+        return {'status': 'Success', 'joint_value': np.array([*target_pose[:3], 0.0, 0.0, 0.0])}
 
 
 class _LayoutManager:
@@ -100,7 +125,8 @@ class _RewardManager:
 
 
 class _EvalEnv:
-    """Stands in for RoboDojo's ``EvalEnv``: each action lands its joint and gripper targets at once.
+    """Stands in for RoboDojo's ``EvalEnv``: each action lands its joint and gripper targets at once. A pose action
+    lands the joints that RoboDojo's IK solves, and an arm whose pose has no solution keeps its joints.
 
     The task has two check stages and one query. Each action passes a stage, adds 15 to the process score, and counts
     the query once.
@@ -166,7 +192,11 @@ class _EvalEnv:
         manager = self.robot_manager
         for robot in manager.robot_list:
             joints = manager.data(robot).joint_pos
-            joints[0, :_JOINTS] = action[manager.process_name(robot.arm_name)]
+            pose = action.get(_pose_key(robot.arm_name.split('_')[0]))
+            if pose is None:
+                joints[0, :_JOINTS] = action[manager.process_name(robot.arm_name)]
+            elif (result := manager.solve_ik(target_pose=pose, env_idx=0, robot=robot))['status'] == 'Success':
+                joints[0, :_JOINTS] = result['joint_value']
             (opening,) = action[manager.process_name(robot.gripper_name)]
             if robot.gripper_move['sign'] != 1:
                 opening = 1.0 - opening
@@ -267,6 +297,16 @@ def test_an_observation_holds_each_arms_state_and_each_camera_frame(make_env):
         np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_EEF_POS, arm)], [0.1, 0.2, 0.3])
         np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_EEF_QUAT, arm)], [1.0, 0.0, 0.0, 0.0])
     assert obs[_CAMERA].shape == (480, 640, 3)
+
+
+def test_a_reset_records_the_root_of_each_arm_in_the_env_frame_as_its_mount(make_env):
+    env, _ = make_env(robots=[_robot('left'), _robot('right'), _robot('support', robot_type='support')])
+
+    mounts = env.reset(_token())[protocol.FRAME_ROBOT_META][protocol.MOUNTS]
+
+    assert mounts.keys() == {'robot_state.left.q', 'robot_state.right.q'}
+    np.testing.assert_allclose(mounts['robot_state.left.q'], [0.0, 0.3, 0.75], atol=1e-6)
+    np.testing.assert_allclose(mounts['robot_state.right.q'], [0.0, -0.3, 0.75], atol=1e-6)
 
 
 def test_a_reset_reads_the_layout_of_the_token_and_starts_the_task_as_robodojo_does(make_env):
@@ -430,20 +470,97 @@ def test_an_arm_state_that_is_not_finite_ends_the_episode_with_a_fault(make_env)
     assert result[protocol.FRAME_FAULT] == protocol.FAULT_ARM_OUT_OF_RANGE
 
 
-@pytest.mark.parametrize('kind', [protocol.CARTESIAN, protocol.CARTESIAN_DELTA])
-def test_a_cartesian_command_is_refused(make_env, kind):
-    env, _ = make_env()
-    env.reset(_token())
-    action = _joint_action(np.zeros(_JOINTS), 0.0)
-    pose = np.concatenate([np.zeros(3), np.eye(3).reshape(-1)])
-    action[protocol.arm_channel(protocol.ROBOT_COMMAND, 'left')] = {
-        protocol.COMMAND_TYPE: kind,
-        protocol.COMMAND_POSE: pose,
-        protocol.COMMAND_DELTA: pose,
-    }
+# +90 deg about z, as a rotation matrix and as RoboDojo's quaternion [qw, qx, qy, qz].
+_TURN = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+_TURN_QUAT = [np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)]
 
-    with pytest.raises(ValueError, match='joint and hold commands only'):
-        env.step({0: action})
+
+def _pose_command(position: Any, rotation: np.ndarray = _TURN, kind: str = protocol.CARTESIAN) -> dict[str, Any]:
+    field = protocol.COMMAND_POSE if kind == protocol.CARTESIAN else protocol.COMMAND_DELTA
+    return {protocol.COMMAND_TYPE: kind, field: np.concatenate([position, rotation.reshape(-1)])}
+
+
+def _with_command(action: dict[str, Any], arm: str, command: dict[str, Any]) -> dict[str, Any]:
+    return {**action, protocol.arm_channel(protocol.ROBOT_COMMAND, arm): command}
+
+
+def test_a_pose_command_on_each_arm_becomes_robodojos_pose_action(make_env):
+    env, built = make_env()
+    env.reset(_token())
+    action = _with_command(_joint_action(np.zeros(_JOINTS), 1.0), 'left', _pose_command([0.4, 0.1, 0.2]))
+    action = _with_command(action, 'right', _pose_command([0.5, -0.1, 0.3]))
+
+    env.step({0: action})
+
+    (native,) = built[0].actions
+    assert native.keys() == {_pose_key('left'), _pose_key('right'), 'left_ee_joint_state', 'right_ee_joint_state'}
+    np.testing.assert_allclose(native[_pose_key('left')], [0.4, 0.1, 0.2, *_TURN_QUAT], atol=1e-9)
+    np.testing.assert_allclose(native[_pose_key('right')], [0.5, -0.1, 0.3, *_TURN_QUAT], atol=1e-9)
+    np.testing.assert_allclose(native['left_ee_joint_state'], [0.0])
+
+
+def test_a_pose_delta_moves_link_6_from_its_measured_pose(make_env):
+    env, built = make_env()
+    env.reset(_token())
+    delta = _pose_command([0.0, 0.0, 0.05], kind=protocol.CARTESIAN_DELTA)
+    action = _with_command(_with_command(_joint_action(np.zeros(_JOINTS), 0.0), 'left', delta), 'right', delta)
+
+    env.step({0: action})
+
+    # The stand-in measures link 6 of each arm at [0.1, 0.2, 0.3] with no rotation.
+    np.testing.assert_allclose(built[0].actions[0][_pose_key('left')], [0.1, 0.2, 0.35, *_TURN_QUAT], atol=1e-9)
+
+
+def test_a_pose_beside_a_joint_command_becomes_the_joints_that_robodojos_ik_solves(make_env):
+    env, built = make_env()
+    env.reset(_token())
+    q = np.linspace(0.1, 0.6, _JOINTS)
+
+    env.step({0: _with_command(_joint_action(q, 0.0), 'left', _pose_command([0.4, 0.1, 0.2]))})
+
+    (native,) = built[0].actions
+    assert _pose_key('left') not in native
+    np.testing.assert_allclose(native['left_arm_joint_state'], [0.4, 0.1, 0.2, 0.0, 0.0, 0.0])
+    np.testing.assert_allclose(native['right_arm_joint_state'], q, rtol=1e-6)
+    np.testing.assert_allclose(built[0].robot_manager.ik_targets[0], [0.4, 0.1, 0.2, *_TURN_QUAT], atol=1e-9)
+
+
+def test_a_pose_beside_a_joint_command_with_no_ik_solution_holds_the_measured_joints_and_logs(make_env, caplog):
+    env, built = make_env()
+    env.reset(_token())
+    q = np.linspace(0.1, 0.6, _JOINTS)
+
+    env.step({0: _with_command(_joint_action(q, 0.0), 'left', _pose_command([2.0, 0.0, 0.0]))})
+
+    np.testing.assert_allclose(built[0].actions[0]['left_arm_joint_state'], np.zeros(_JOINTS))
+    assert 'no IK solution' in caplog.text
+
+
+def test_a_pose_with_no_ik_solution_in_the_pose_action_keeps_the_arm_and_logs(make_env, caplog):
+    env, built = make_env()
+    env.reset(_token())
+    action = _with_command(_joint_action(np.zeros(_JOINTS), 0.0), 'left', _pose_command([2.0, 0.0, 0.0]))
+    action = _with_command(action, 'right', _pose_command([0.4, 0.1, 0.2]))
+
+    obs = _slot(env.step({0: action}))[protocol.FRAME_OBS]
+
+    assert _pose_key('left') in built[0].actions[0]
+    np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_JOINT_POS, 'left')], np.zeros(_JOINTS))
+    np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_JOINT_POS, 'right')], [0.4, 0.1, 0.2, 0, 0, 0])
+    assert 'RoboDojo IK has no solution for the left_arm' in caplog.text
+
+
+def test_a_pose_that_is_not_finite_holds_its_arm_in_a_joint_action(make_env):
+    env, built = make_env()
+    env.reset(_token())
+    action = _with_command(_joint_action(np.zeros(_JOINTS), 0.0), 'left', _pose_command([np.nan, 0.0, 0.0]))
+    action = _with_command(action, 'right', _pose_command([0.4, 0.1, 0.2]))
+
+    env.step({0: action})
+
+    (native,) = built[0].actions
+    np.testing.assert_allclose(native['left_arm_joint_state'], np.zeros(_JOINTS))
+    np.testing.assert_allclose(native['right_arm_joint_state'], [0.4, 0.1, 0.2, 0.0, 0.0, 0.0])
 
 
 def test_an_action_on_a_channel_the_robot_has_not_is_refused(make_env):

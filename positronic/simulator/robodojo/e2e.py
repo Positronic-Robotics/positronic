@@ -1,5 +1,6 @@
 """End-to-end check of the RoboDojo env server at the socket: the task list, a reset with its privileged fields, an
-episode to the step limit, and the arms and grippers that follow joint and grip commands.
+episode to the step limit, the arms and grippers that follow joint and grip commands, and the grippers that follow
+pose commands through the adapter.
 
 It needs a host with an NVIDIA GPU and its driver. The first run builds RoboDojo's environment and fetches its assets
 (about 40 GB)::
@@ -13,7 +14,9 @@ from typing import Any
 
 import numpy as np
 
-from positronic import keys
+import pimm
+from positronic import geom, keys
+from positronic.drivers.roboarm import command as roboarm_command
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.client import EnvConnection
@@ -75,8 +78,8 @@ def _check_privileged(obs: dict[str, Any]) -> None:
 
 
 def _check_reset(conn: EnvConnection, token: dict[str, Any]) -> dict[str, Any]:
-    """Reset to ``token`` and assert the frame: three camera frames, six joints and a grip per arm, the goal, and the
-    privileged fields."""
+    """Reset to ``token`` and assert the frame: three camera frames, six joints and a grip per arm, the goal, a mount
+    per arm, and the privileged fields."""
     frame_shape, arm_joints = (480, 640, 3), 6
     frame = conn.reset(token)
     obs = frame[protocol.FRAME_OBS]
@@ -91,8 +94,13 @@ def _check_reset(conn: EnvConnection, token: dict[str, Any]) -> dict[str, Any]:
     decoded = RobodojoAdapter(CAMERAS).observations(obs)
     for arm in robodojo_keys.ARMS:
         assert keys.arm_channel(keys.ROBOT_STATE, arm) in decoded, f'the adapter decodes no state of the {arm} arm'
+    mounts = frame[protocol.FRAME_ROBOT_META][eval_keys.MOUNTS]
+    signals = {keys.arm_channel(keys.ROBOT_STATE, arm) + keys.JOINTS_SUFFIX for arm in robodojo_keys.ARMS}
+    assert mounts.keys() == signals, f'the reset gives the mounts {sorted(mounts)}'
+    for signal, mount in mounts.items():
+        assert np.asarray(mount).shape == (3,) and np.isfinite(mount).all(), f'{signal} has the mount {mount}'
     _check_privileged(obs)
-    print(f'  reset: goal {goal!r}, control_dt {frame[protocol.FRAME_CONTROL_DT]} s')
+    print(f'  reset: goal {goal!r}, control_dt {frame[protocol.FRAME_CONTROL_DT]} s, mounts {mounts}')
     return obs
 
 
@@ -157,6 +165,34 @@ def _check_commands(conn: EnvConnection, token: dict[str, Any]) -> None:
         assert np.allclose(commands, (0.0, 1.0)), f'the {arm} gripper commands are {commands}, not (0, 1)'
 
 
+def _check_pose_commands(conn: EnvConnection, token: dict[str, Any]) -> None:
+    """Move the gripper of each arm up through the adapter: the pose that the adapter measures at the gripper follows
+    each pose command."""
+    # How far each gripper moves up, and how close it must come to its target.
+    lift = 0.03  # m
+    position_tol = 0.005  # m
+    rotation_tol = 0.05  # rad
+    adapter = RobodojoAdapter(CAMERAS)
+    start = adapter.observations(_check_reset(conn, token))
+    targets, messages = {}, {}
+    for arm in robodojo_keys.ARMS:
+        ee_pose = start[keys.arm_channel(keys.ROBOT_STATE, arm)].ee_pose
+        targets[arm] = geom.Transform3D(ee_pose.translation + [0.0, 0.0, lift], ee_pose.rotation)
+        messages[keys.arm_channel(keys.ROBOT_COMMAND, arm)] = pimm.Message(
+            roboarm_command.CartesianPosition(targets[arm])
+        )
+    wire = adapter.action(messages)
+    commands = {arm: wire[keys.arm_channel(keys.ROBOT_COMMAND, arm)] for arm in robodojo_keys.ARMS}
+    moved = adapter.observations(_settle(conn, commands, 0.0))
+    for arm in robodojo_keys.ARMS:
+        reached = moved[keys.arm_channel(keys.ROBOT_STATE, arm)].ee_pose
+        position = float(np.linalg.norm(reached.translation - targets[arm].translation))
+        rotation = float(np.linalg.norm((reached.rotation.inv * targets[arm].rotation).as_rotvec))
+        print(f'  {arm} gripper: {position:.4f} m and {rotation:.4f} rad from its pose target')
+        assert position < position_tol, f'the {arm} gripper stops {position:.4f} m from its pose target'
+        assert rotation < rotation_tol, f'the {arm} gripper stops {rotation:.4f} rad from its pose target'
+
+
 def _token(task: str, layout_set: int, layout: int) -> dict[str, Any]:
     return {
         robodojo_keys.TOKEN_TASK: task,
@@ -173,6 +209,7 @@ def run(task: str, layout_set: int, layout: int) -> None:
             step_limit = _check_task_list(conn, task)
             _check_episode_end(conn, token, step_limit)
             _check_commands(conn, token)
+            _check_pose_commands(conn, token)
         finally:
             conn.close()
 
