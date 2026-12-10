@@ -570,23 +570,10 @@ class _Gaps:
         return pairs.normal[i] @ shift[at, b] + pairs.lever[i] @ turn[at, b]
 
 
-def _stop_speed(distance: np.ndarray, accel: float, elapsed: float) -> np.ndarray:
-    """The highest speed of a step of ``elapsed`` s after which a joint can still stop within the rest of ``distance``,
-    by steps of any lengths that each change its speed by ``accel`` times their length at most. Zero for a distance
-    that is not positive.
-
-    A joint at a speed ``v`` with ``v**2 / (2 accel)`` or more left can always slow by a full step and keep that true,
-    whatever the length of the step. So the speed is the root of ``v**2 + 2 accel elapsed v = 2 accel distance``."""
-    brake = accel * elapsed
-    # A joint with no limit has an infinite distance, and so an infinite speed
-    return np.sqrt(brake**2 + 2.0 * accel * np.maximum(distance, 0.0)) - brake
-
-
 class _Cap(NamedTuple):
-    """A capped step: the joint speed sent before it, the acceleration cap and the time the step covers."""
+    """A capped step: the joint speed sent before it and the time the step covers."""
 
     speed: np.ndarray
-    accel: float
     elapsed: float
 
 
@@ -850,6 +837,16 @@ class _Arm(DriverRun[command.CommandType]):
         if receipt is not None:
             receipt.applied()
 
+    def _stop_speed(self, distance: np.ndarray | float, dt: float) -> np.ndarray:
+        """The highest speed of a step of ``dt`` s after which a joint can still stop within the rest of
+        ``distance`` at the acceleration cap. Zero for a distance that is not positive.
+
+        The speed ``v`` solves ``v**2 + 2 accel dt v = 2 accel distance``: the step leaves ``v**2 / (2 accel)`` to
+        stop in, and the speed of the next step is then ``accel * dt`` lower at most, for any ``dt``."""
+        accel = self._stream.max_joint_accel_rad_s2
+        brake = accel * dt
+        return np.sqrt(brake**2 + 2.0 * accel * np.maximum(distance, 0.0)) - brake
+
     def _kept_clear(self, sent: np.ndarray, step: np.ndarray, cap: _Cap | None = None) -> np.ndarray:
         """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
         moves toward an obstacle no faster than ``approach_rate_per_s`` times its gap. It turns no joint farther than
@@ -879,10 +876,10 @@ class _Arm(DriverRun[command.CommandType]):
         if cap is not None:
             # Each joint changes its speed within the cap, can stop at its limits within it, and turns no farther than
             # the farthest joint of ``step``, as ``step`` does
-            accel, elapsed = cap.accel, cap.elapsed
-            coast, change = cap.speed * elapsed, accel * elapsed**2
-            least = np.maximum(coast - change, -_stop_speed(sent - lower, accel, elapsed) * elapsed)
-            most = np.minimum(coast + change, _stop_speed(upper - sent, accel, elapsed) * elapsed)
+            elapsed = cap.elapsed
+            coast, change = cap.speed * elapsed, self._stream.max_joint_accel_rad_s2 * elapsed**2
+            least = np.maximum(coast - change, -self._stop_speed(sent - lower, elapsed) * elapsed)
+            most = np.minimum(coast + change, self._stop_speed(upper - sent, elapsed) * elapsed)
             least, most = np.maximum(least, -farthest), np.minimum(most, farthest)
             low, high = np.maximum(low, np.minimum(least, step)), np.minimum(high, np.maximum(most, step))
         chosen: dict[tuple[int, int], tuple[np.ndarray, float]] = {}  # the row and the bound of a point and an obstacle
@@ -972,14 +969,14 @@ class _Arm(DriverRun[command.CommandType]):
         farthest = float(np.max(np.abs(step)))
         wanted = np.zeros_like(step)
         if farthest > 0:
-            wanted = step * (min(top, float(_stop_speed(farthest, accel, dt))) / farthest)
+            wanted = step * (min(top, float(self._stop_speed(farthest, dt))) / farthest)
         # One scale for the change of every joint keeps the direction of the change
         change = wanted - speeds
         largest = float(np.max(np.abs(change)))
         if largest > accel * dt:
             change *= accel * dt / largest
         lower, upper = self._joint_range
-        return np.clip(speeds + change, -_stop_speed(sent - lower, accel, dt), _stop_speed(upper - sent, accel, dt))
+        return np.clip(speeds + change, -self._stop_speed(sent - lower, dt), self._stop_speed(upper - sent, dt))
 
     def _blocked(self, q: np.ndarray) -> bool:
         """Whether the arm at joints ``q`` is inside the clearance of an obstacle."""
@@ -1015,7 +1012,7 @@ class _Arm(DriverRun[command.CommandType]):
                 speeds = np.zeros_like(speeds)
             fastest = float(np.max(np.abs(speeds)))
             if not self._ramped and dt > 0 and fastest > 0:
-                stop = float(_stop_speed(np.max(np.abs(target - sent)), self._stream.max_joint_accel_rad_s2, dt))
+                stop = float(self._stop_speed(np.max(np.abs(target - sent)), dt))
                 speeds = speeds * min(1.0, stop / fastest)
             top = self._MAX_STREAMED_JOINT_SPEED_RAD_S if top is None else top
             joints = sent if dt <= 0 else sent + self._capped_speeds(sent, speeds, target, dt, top) * dt
@@ -1026,7 +1023,7 @@ class _Arm(DriverRun[command.CommandType]):
             farthest = float(np.max(np.abs(step)))
             max_step = self._MAX_STREAMED_JOINT_SPEED_RAD_S * min(elapsed, 1 / _CONTROL_HZ)
             joints = target if farthest <= max_step else sent + step * (max_step / farthest)
-        cap = _Cap(speeds, self._stream.max_joint_accel_rad_s2, dt) if ramping and dt > 0 else None
+        cap = _Cap(speeds, dt) if ramping and dt > 0 else None
         self.command_target(joints, grip, receipt, cap, goal=target)
         self._sent_at = now  # the next step covers the time from this one, also when this one took long to compute
         taken = cast(Setpoint, self._setpoint).q
