@@ -209,21 +209,16 @@ _GRIPPER_TYPE, _ARM_TYPE = 'gripper_type', 'arm_type'
 _GRIPPER_FRICTION_NM = 0.3
 
 
-def _limit_gripper(
-    chain: Any,
-    grasp_tuning: GraspTuning | None,
-    cap_n: Callable[[], float | None],
-    now: Callable[[], float] = time.monotonic,
-) -> None:
+def _limit_gripper(chain: Any, grasp_tuning: GraspTuning | None, cap_n: Callable[[], float | None]) -> None:
     """Limit the closing torque that the P-D loop of the gripper motor asks for, in each ``update`` of i2rt's hardware
     ``chain``, after its gripper force limiter. The force cap is the torque at which that limiter holds a stalled
     gripper with ``cap_n()`` newtons; None sets no cap. With no ``grasp_tuning``, the cap acts at all times. With one,
-    a ``Grasp`` on the clock ``now`` also limits the close rate, and caps the torque as ``Grasp.target`` states. The
-    arm motors and an opening gripper keep the commands of i2rt.
+    a ``Grasp`` keeps the commands of i2rt until a touch, and then caps the torque as ``Grasp.target`` states. The arm
+    motors and an opening gripper keep the commands of i2rt.
 
-    The control thread of i2rt calls ``cap_n`` and ``now`` once per update. A chain that reports no gripper force
-    limit, such as i2rt's sim chain, has no limiter and keeps the commands of i2rt. A chain that lacks a member of
-    ``_GripperLoop`` raises before anything changes.
+    The control thread of i2rt calls ``cap_n`` once per update. A chain that reports no gripper force limit, such as
+    i2rt's sim chain, has no limiter and keeps the commands of i2rt. A chain that lacks a member of ``_GripperLoop``
+    raises before anything changes.
     """
     with _chain_call():
         info = chain.get_robot_info()
@@ -235,26 +230,25 @@ def _limit_gripper(
         )
     gripper, (closed, opened) = info[_GRIPPER_INDEX], info[_GRIPPER_LIMITS]
     closing = np.sign(closed - opened)  # the sign of a closing move in motor radians
-    grasp = None if grasp_tuning is None else Grasp(grasp_tuning, closing, abs(opened - closed))
+    grasp = None if grasp_tuning is None else Grasp(grasp_tuning, closing)
     *_, force_to_torque = info[_GRIPPER_TYPE].get_gripper_limiter_params(info[_ARM_TYPE])
     send = chain._update_joint_state
 
     def capped_send(motor_torques: np.ndarray, joint_commands: Any, *args: Any) -> None:
-        readings, request, kp = chain._joint_state, joint_commands.pos[gripper], joint_commands.kp[gripper]
+        readings, request = chain._joint_state, joint_commands.pos[gripper]
+        kp, kd = joint_commands.kp[gripper], joint_commands.kd[gripper]
         q = float(chain.remapper.to_robot_joint_pos_space(readings.pos)[gripper])
         dq = float(chain.remapper.to_robot_joint_vel_space(readings.vel)[gripper])
         newtons = cap_n()
         cap_nm = None
         if newtons is not None:
             cap_nm = force_to_torque(gripper_force=newtons, current_angle=q) + _GRIPPER_FRICTION_NM
-        feedforward_and_damping = motor_torques[gripper] + joint_commands.kd[gripper] * (
-            joint_commands.vel[gripper] - dq
-        )
+        feedforward = motor_torques[gripper] + kd * joint_commands.vel[gripper]
         if grasp is None:
-            target = capped_target(closing, q, request, kp, feedforward_and_damping, cap_nm)
+            target = capped_target(closing, q, request, kp, feedforward - kd * dq, cap_nm)
         else:
             effort = float(readings.eff[gripper])
-            target = grasp.target(now(), q, dq, request, effort, kp, feedforward_and_damping, cap_nm)
+            target = grasp.target(q, dq, request, effort, kp, kd, feedforward, cap_nm)
         if target != request:
             joint_commands.pos[gripper] = target
             chain._last_gripper_command_qpos = joint_commands.pos[gripper]  # the limiter reads the target sent
@@ -1076,16 +1070,15 @@ class Robot(pimm.ControlSystem):
             None disables idle parking; the driver still parks on shutdown.
         :param park_tuning: How the park settles on this arm.
         :param move_tuning: How a blocking ``sync_move`` settles on this arm. Streamed commands are not settled.
-        :param grasp_tuning: How the gripper closes on an object on this arm. None finds no touch. With None and no
-            force cap, the gripper closes at the rate of i2rt. i2rt's sim chain does not run a grasp tuning.
+        :param grasp_tuning: How the gripper closes on an object on this arm. None finds no touch. With a tuning, the
+            gripper closes at the rate of i2rt until a touch. i2rt's sim chain does not run a grasp tuning.
         :param gripper_force_cap_n: The cap in newtons on the force that the gripper closes with, until the
             ``gripper_force_cap_n`` input carries another cap. Without a ``grasp_tuning`` it acts at all times. With
-            one, it acts in the launch of a close, after a touch, and while the target rests before a touch. The arm
-            meta names that tuning. The cap acts at the state of the last reply, and the motor runs ahead of that
-            state. So without a ``grasp_tuning``, a capped close is slower than an uncapped close, and a lower cap
-            above 0 closes slower. None or 0 sets no force cap, but a ``grasp_tuning`` still caps the launch at its
-            ``touch_effort_nm``. i2rt's own limiter still holds a stalled gripper with its force limit, which the arm
-            meta names. i2rt's sim chain runs no cap.
+            one, it acts after a touch. The arm meta names that tuning. The cap acts at the state of the last reply,
+            and the motor runs ahead of that state. So without a ``grasp_tuning``, a capped close is slower than an
+            uncapped close, and a lower cap above 0 closes slower. None or 0 sets no force cap. i2rt's own limiter
+            still holds a stalled gripper with its force limit, which the arm meta names. i2rt's sim chain runs no
+            cap.
         :param box: The sides of the work space in the world frame. The guard keeps each command inside them, and the
             links clear of each other. The arm meta carries the box. None runs no guard. A box needs
             ``shared_kinematics``; ``guard.yam_box`` sets the YAM clearances.

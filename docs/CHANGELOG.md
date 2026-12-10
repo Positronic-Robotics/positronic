@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Hardware
+- A YAM gripper with a `grasp_tuning` closes at the speed of i2rt until a touch, and then holds with the gripper force cap. Before, it closed at `close_rate_per_s` and under the cap, so a close took 1 to 2 s. A closing effort past `touch_effort_nm` in two new readings, with no rise of the speed, shows a touch. A motor that moved and then stands also shows a touch when its closing torque would pass the cap, unless it rests at a request that stays put. After a touch, the target caps the closing torque while the motor slows to rest, so the P-D loop brakes it. `GraspTuning` no longer has `close_rate_per_s` and `launch_s`, so a config that sets them fails. No rig has measured the peak force on a soft object at this speed
+
 ## [0.4.14] - 2026-12-10
 
 This release publishes `positronic-platform-client` 0.47.54, and `positronic` requires that version. A `TaskRef` accepts the task id of a simulator catalogue. `eval_vocabulary.verdict.verdict_of` returns the verdict that counts for an episode. A remote run stops before the first command when the rollout lacks an observation that its server needs, and the policy gets the workspace box of each arm in each observation. A websocket session stays open when its server does not answer a ping. A MolmoSpaces eval runs sets of episodes with settings of their own, and a RoboLab eval takes a robot from another package. A guard keeps the Franka, Trossen and YAM arms in a workspace box, and the Trossen WidowX AI arm has a driver. The yambox station can run with RealSense D405 cameras. The WebXR server takes data only from a paired client. The LeRobot and Lance exports keep the last step of each episode.
