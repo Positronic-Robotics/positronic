@@ -126,6 +126,30 @@ plays during the recent calls of the session (`CommittedLength` in `server.py`).
 answer arrives within d actions, the arm switches to the new chunk inside the committed actions, so the join has no
 jump. The first request of a session has no plan and commits nothing.
 
+## A gripper wait
+
+The rig gripper with its 20 N force cap closes slower than the gripper in ABC's data. A close reaches its command in
+about 1 s on the rig and in 0.07 s in ABC's data (medians), but the checkpoint moves the arm on as if the close is done.
+The pipeline flag `gripper_wait` makes the server hold the joints of an arm while its gripper closes
+([`gripper_wait.py`](gripper_wait.py)). It is off by default and needs `last_command`. A session sets it in its URL
+query, for example `?crop=none&gripper_wait=true`, so one server serves sessions with and without it. The session
+metadata sets `pi05_abc.gripper_wait`.
+
+For each arm at each request:
+
+- If the measured width is more open than the held command by more than 0.1, the arm keeps the joints of the held
+  command for the whole chunk.
+- Else, if the chunk closes the gripper more than 0.1 past the held command, the arm keeps the joints of the first
+  closing action for the rest of the chunk.
+- The hold ends when the measured width comes within 0.1 of the command, when the gripper moves less than 0.05 in
+  0.4 s (a grip on an object), or after 3 s. After a hold that ends short of the command, no new hold starts until the
+  gripper reaches its command, for example at an open.
+
+The gripper commands of a chunk stay as the model returns them. An open does not hold the arm: it is as fast on the rig
+as in ABC's data. A hold is part of the plan that the client plays, so the next request carries it: the last command
+holds the held joints, and a committed prefix commits the held actions. The client asks for a chunk once per 0.5 s, so
+a hold ends at the first answer after the gripper is done.
+
 ## Docker image
 
 [`docker/Dockerfile.serve-pi05-abc`](../../../docker/Dockerfile.serve-pi05-abc) builds a policy image that the

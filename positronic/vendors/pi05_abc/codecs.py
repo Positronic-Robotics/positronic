@@ -70,6 +70,7 @@ PLAN_COMMANDS = (policy_keys.RTC.ACTION_PREFIX, policy_keys.RTC.PREFIX_ACTIONS)
 CROPS_META = 'pi05_abc.crops'
 PROMPTS_META = 'pi05_abc.prompts'
 ANY_TASK_META = 'pi05_abc.any_task'
+GRIPPER_WAIT_META = 'pi05_abc.gripper_wait'
 
 
 @dataclass(frozen=True)
@@ -208,10 +209,12 @@ class LastCommandState(Codec):
 
     With ``prefix``, the request also holds the commands of the plan after the held one, clamped in the same way, as
     the candidates of a committed prefix: the training label of a chunk starts with the command after the last command.
+    With ``gripper_wait``, the request asks the model to hold an arm while its gripper closes.
     """
 
-    def __init__(self, prefix: bool = False):
+    def __init__(self, prefix: bool = False, gripper_wait: bool = False):
         self._prefix = prefix
+        self._gripper_wait = gripper_wait
         lower, upper = models.yam_joint_range()
         grip = np.array([np.inf])
         arms = len(keys.BIMANUAL_ARMS)
@@ -227,6 +230,8 @@ class LastCommandState(Codec):
         if self._prefix:
             after = [np.clip(command[ACTION], self._lower, self._upper) for command in plan[1:]]
             request[pi05_abc.PLANNED_AFTER_HELD] = np.asarray(after, np.float32).reshape(len(after), BIMANUAL_SIZE)
+        if self._gripper_wait:
+            request[pi05_abc.GRIPPER_WAIT] = True
         return request
 
     def decode(self, data: Any) -> Any:
@@ -236,14 +241,21 @@ class LastCommandState(Codec):
     def training_encoder(self) -> EpisodeTransform:
         return Identity()
 
+    @property
+    def meta(self) -> dict[str, Any]:
+        return {GRIPPER_WAIT_META: self._gripper_wait}
 
-@cfn.config(prompts=BOTTLES_PROMPTS, crops=None, last_command=False, committed_prefix=False, any_task=True)
+
+@cfn.config(
+    prompts=BOTTLES_PROMPTS, crops=None, last_command=False, committed_prefix=False, any_task=True, gripper_wait=False
+)
 def abc(
     prompts: dict[str, str],
     crops: dict[str, CropBox] | None,
     last_command: bool,
     committed_prefix: bool,
     any_task: bool,
+    gripper_wait: bool,
 ):
     """The codec of a checkpoint, with each arm's grip in the gripper width (1 = open) that it speaks. A task
     instruction with no prompt goes as its own prompt, or with `any_task` off is refused.
@@ -251,12 +263,13 @@ def abc(
     With `last_command`, each request also holds the last command that the arms got, for a checkpoint with the last
     command as its state input. The client must then send its plan in the observation. With `committed_prefix`, which
     needs `last_command`, each request also holds the planned commands after the held one and the durations of the
-    client's completed calls, for a checkpoint trained with a committed prefix."""
-    if committed_prefix and not last_command:
-        raise ValueError('A committed prefix needs the last command: both come from the plan')
+    client's completed calls, for a checkpoint trained with a committed prefix. With `gripper_wait`, which needs
+    `last_command`, the model holds the joints of an arm while its gripper closes (`gripper_wait.py`)."""
+    if not last_command and (committed_prefix or gripper_wait):
+        raise ValueError('A committed prefix or a gripper wait needs the last command: each reads the plan')
     plan = PLAN_COMMANDS if last_command else None
     obs = AbcObservationCodec(prompts=prompts, crops=crops, call_timings=committed_prefix, any_task=any_task)
     action = BimanualJointsAction(num_joints=YAM_JOINTS, commands_path=plan)
     pair = codecs.compose(obs=obs, action=action, training_fps=FPS)
     codec = FlipGrip(arms=keys.BIMANUAL_ARMS, commands_path=plan) | pair
-    return codec | LastCommandState(prefix=committed_prefix) if last_command else codec
+    return codec | LastCommandState(prefix=committed_prefix, gripper_wait=gripper_wait) if last_command else codec

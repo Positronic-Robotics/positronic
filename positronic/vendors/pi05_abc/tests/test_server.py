@@ -487,6 +487,42 @@ def test_a_command_without_the_last_command_does_not_send_it(tmp_path):
     assert '--last-command-key' not in started[author_server_stand_in.ARGV]
 
 
+def _last_command_session(tmp_path: Path, query: str) -> list[dict[str, Any]]:
+    command = server.COMMANDS['abc11_last_command'].kwargs
+    model = command['model'].override(checkpoint=str(tmp_path / 'c'), fork=str(_fork(tmp_path)), port=_free_port())
+    return _infer_in_a_session(PolicyServer(model, command['pipeline'], auth_token=TOKEN), _obs(), query)
+
+
+def _joints(actions: list[dict[str, Any]], arm: str) -> np.ndarray:
+    return np.array([action[keys.arm_channel(keys.ROBOT_COMMAND, arm)].positions for action in actions])
+
+
+def test_a_gripper_wait_session_holds_the_arm_whose_chunk_closes_its_gripper(tmp_path):
+    # The open left gripper holds the command 1 - 0 = 1, and each width of the stand-in chunk is below 0.9: the left
+    # arm stays at the first action. The closed right gripper holds 0, and the chunk does not close it more.
+    actions = _last_command_session(tmp_path, 'crop=none&gripper_wait=true')
+
+    np.testing.assert_allclose(_joints(actions, keys.LEFT_ARM), np.tile(author_server_stand_in.CHUNK[0, :6], (50, 1)))
+    np.testing.assert_allclose(_joints(actions, keys.RIGHT_ARM), author_server_stand_in.CHUNK[:, 7:13])
+    grips = [action[keys.arm_channel(keys.TARGET_GRIP, keys.LEFT_ARM)] for action in actions]
+    np.testing.assert_allclose(grips, 1.0 - author_server_stand_in.CHUNK[:, 6], rtol=1e-6)
+    _, warm, request = _log(tmp_path)
+    assert pi05_abc.GRIPPER_WAIT not in request[author_server_stand_in.REQUEST]
+
+
+def test_a_session_without_the_gripper_wait_gets_the_chunk_unchanged(tmp_path):
+    actions = _last_command_session(tmp_path, 'crop=none')
+
+    np.testing.assert_allclose(_joints(actions, keys.LEFT_ARM), author_server_stand_in.CHUNK[:, :6])
+    np.testing.assert_allclose(_joints(actions, keys.RIGHT_ARM), author_server_stand_in.CHUNK[:, 7:13])
+    assert server.COMMANDS['abc11_last_command'].kwargs['pipeline']().codec.meta[codecs.GRIPPER_WAIT_META] is False
+
+
+def test_a_gripper_wait_needs_the_last_command():
+    with pytest.raises(ValueError, match='needs the last command'):
+        server.pipeline(gripper_wait=True)
+
+
 def test_the_plan_of_each_later_request_starts_with_the_command_that_the_arm_holds_at_its_observation():
     emitted, model = _play(ROUND_TRIP_NS, last_command=True)
 

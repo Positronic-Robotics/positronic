@@ -24,6 +24,7 @@ import math
 import os
 import socket
 import subprocess
+import time
 from collections import deque
 from collections.abc import Sequence
 from functools import partial
@@ -46,6 +47,7 @@ from positronic.policy.codecs import ACTION, ResizeMode, TransformImages
 from positronic.policy.processors import ConstantDuration, RTCSchedule, TrajectoryPlayer
 from positronic.vendors import pi05_abc
 from positronic.vendors.pi05_abc import codecs
+from positronic.vendors.pi05_abc.gripper_wait import GripperWait
 
 # The norm stats of each checkpoint, in its checkpoint directory.
 BOTTLES_NORM_STATS = Path('assets/put_the_plastic_bottles_in_the_bin/norm_stats.json')
@@ -107,9 +109,11 @@ class Pi05AbcModel(Model):
         self._meta = meta
         self._rtc_max_delay = rtc_max_delay
         self._committed: dict[str, CommittedLength] = {}
+        self._gripper_waits: dict[str, GripperWait] = {}
 
     def __call__(self, obs: Obs, *, session_id: str) -> list[dict[str, Any]]:
         request = dict(obs)
+        gripper_wait = request.pop(pi05_abc.GRIPPER_WAIT, False)
         sends_plan = pi05_abc.PLANNED_AFTER_HELD in request
         if sends_plan != (self._rtc_max_delay is not None):
             raise ValueError(
@@ -124,10 +128,15 @@ class Pi05AbcModel(Model):
             length = committed.update(elapsed, len(plan))
             request[pi05_abc.ACTION_PREFIX] = plan[:length]
             request[pi05_abc.PREFIX_LENGTH] = length
-        return [{ACTION: action} for action in np.asarray(self._client.infer(request)[pi05_abc.ACTIONS])]
+        actions = np.asarray(self._client.infer(request)[pi05_abc.ACTIONS])
+        if gripper_wait:
+            wait = self._gripper_waits.setdefault(session_id, GripperWait())
+            actions = wait.edit(actions, request[pi05_abc.LAST_COMMAND], request[pi05_abc.STATE], time.monotonic())
+        return [{ACTION: action} for action in actions]
 
     def end_session(self, session_id: str) -> None:
         self._committed.pop(session_id, None)
+        self._gripper_waits.pop(session_id, None)
 
     def meta(self) -> dict[str, Any]:
         return self._meta
@@ -245,16 +254,18 @@ def pi05_abc_model(
     last_command=False,
     committed_prefix=False,
     any_task=True,
+    gripper_wait=False,
 )
 def pipeline(
-    crop: str, prompts: dict[str, str], last_command: bool, committed_prefix: bool, any_task: bool
+    crop: str, prompts: dict[str, str], last_command: bool, committed_prefix: bool, any_task: bool, gripper_wait: bool
 ) -> PolicyDeployment:
     """The views cropped by the set `crop` of `codecs.CROPS`, which a session sets in its URL query, and the prompt of
     each task instruction in `prompts`. A task instruction with no prompt goes as its own prompt, or with `any_task`
     off is refused. The client shrinks each view to fit the view size, or twice that size for a cropped view. With
     `last_command`, the client sends its plan in each observation, and each request holds the last command that the
     arms got. With `committed_prefix`, each request also holds the plan after the held command and the durations of
-    the completed calls.
+    the completed calls. With `gripper_wait`, which needs `last_command`, the server holds the joints of an arm while
+    its gripper closes; a session sets it in its URL query, for example `?gripper_wait=true`.
 
     The client asks for a chunk once per `ACTIONS_PER_REQUEST` actions. The README tells how a new chunk joins the old
     one."""
@@ -277,6 +288,7 @@ def pipeline(
             last_command=last_command,
             committed_prefix=committed_prefix,
             any_task=any_task,
+            gripper_wait=gripper_wait,
         ).instantiate(),
     )
 
