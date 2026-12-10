@@ -1044,11 +1044,13 @@ def test_a_stalled_loop_moves_the_streamed_target_one_tick_at_most_when_it_wakes
 
 # A streamed command that the driver refuses
 NOT_FINITE = command.JointPosition(np.full(6, np.nan))
+# A streamed command that pins a control mode, which the YAM driver refuses
+PINNED_MODE = command.JointPosition(RAISED, mode=command.PositionControl())
 
 
-def _refuse_a_command(rig) -> int:
+def _refuse_a_command(rig, refused: command.CommandType = NOT_FINITE) -> int:
     """Refuse a streamed command, and return the count of the joints sent so far."""
-    rig.commands.push(NOT_FINITE)
+    rig.commands.push(refused)
     rig.tick()
     return len(rig.vendor.targets)
 
@@ -1059,9 +1061,10 @@ def _streamed_speeds(asked: np.ndarray) -> np.ndarray:
     return np.vstack([still, np.diff(asked, axis=0) * yam._CONTROL_HZ, still])
 
 
-def test_a_joint_jump_after_a_refused_command_brakes_to_stop_on_its_target_within_the_acceleration_cap(rig):
+@pytest.mark.parametrize('refused', [NOT_FINITE, PINNED_MODE], ids=['not_finite', 'pinned_mode'])
+def test_a_joint_jump_after_a_refused_command_brakes_to_stop_on_its_target_within_the_acceleration_cap(rig, refused):
     rig.raise_arm()
-    sent = _refuse_a_command(rig)
+    sent = _refuse_a_command(rig, refused)
     target = RAISED + np.array([0.0, 0.0, 0.0, 0.4, 0.0, -0.8])
     rig.commands.push(command.JointPosition(target))
     rig.tick(0.9)
