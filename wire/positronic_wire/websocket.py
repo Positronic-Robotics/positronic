@@ -198,9 +198,8 @@ class _WebsocketWire(wire.ClientWire[wire.AddressT], Generic[wire.AddressT]):
         """A client's end of one session on ``address``. Raises ``wire.ConnectRefused`` when it does not open."""
         url = self.session_url(address)
         try:
-            # The connection pings on its own timer. The library's keepalive closes a session on a late pong, and
-            # with no pong timeout it pings with no pause after a late pong. Some servers answer a ping only when
-            # they read their next message.
+            # The connection pings on its own timer: the library's keepalive closes a session on a late pong, or
+            # pings with no pause after one. Some servers answer a ping only when they read their next message.
             websocket = self._connect(
                 address,
                 open_timeout=open_timeout,
