@@ -577,10 +577,9 @@ def _stop_speed(distance: np.ndarray, accel: float, elapsed: float) -> np.ndarra
 
     A joint at a speed ``v`` with ``v**2 / (2 accel)`` or more left can always slow by a full step and keep that true,
     whatever the length of the step. So the speed is the root of ``v**2 + 2 accel elapsed v = 2 accel distance``."""
-    reach = 2.0 * accel * np.maximum(distance, 0.0)
     brake = accel * elapsed
-    # The root in this form keeps a tiny distance exact
-    return reach / (np.sqrt(brake**2 + reach) + brake)
+    # A joint with no limit has an infinite distance, and so an infinite speed
+    return np.sqrt(brake**2 + 2.0 * accel * np.maximum(distance, 0.0)) - brake
 
 
 class _Cap(NamedTuple):
