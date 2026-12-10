@@ -524,10 +524,12 @@ def _site_pose(chain: UrdfChain, measured_q: np.ndarray) -> tuple[np.ndarray, np
 
 
 class Action(NamedTuple):
-    """One clone's action: the 14 values in ``ACTION_TERMS`` order, and the grip of each arm."""
+    """One clone's action: the 14 values in ``ACTION_TERMS`` order, the grip of each arm, and whether each arm
+    refused its command and holds."""
 
     values: np.ndarray
     grips: np.ndarray
+    refused: tuple[bool, ...]
 
 
 def action(wire: dict[str, Any], measured: np.ndarray, grips: np.ndarray) -> Action:
@@ -544,7 +546,7 @@ def action(wire: dict[str, Any], measured: np.ndarray, grips: np.ndarray) -> Act
     if extra:
         raise ValueError(f'the RoboLab YAM robot cannot act on channels {sorted(extra)}')
     chains = arm_chains()
-    values, new_grips = [], []
+    values, new_grips, refused = [], [], []
     for i, side in enumerate(SIDES):
         grip = float(wire[protocol.arm_channel(protocol.TARGET_GRIP, side)])
         grip = grip if math.isfinite(grip) else float(grips[i])
@@ -562,4 +564,5 @@ def action(wire: dict[str, Any], measured: np.ndarray, grips: np.ndarray) -> Act
             )
         values += [targets.q, [grip]]
         new_grips.append(grip)
-    return Action(np.concatenate(values).astype(np.float32), np.asarray(new_grips, dtype=np.float32))
+        refused.append(targets.refusal is not None)
+    return Action(np.concatenate(values).astype(np.float32), np.asarray(new_grips, dtype=np.float32), tuple(refused))
