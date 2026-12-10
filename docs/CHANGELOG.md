@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.4.14] - 2026-12-10
+
+This release publishes `positronic-platform-client` 0.47.54, and `positronic` requires that version. A `TaskRef` accepts the task id of a simulator catalogue. `eval_vocabulary.verdict.verdict_of` returns the verdict that counts for an episode. A remote run stops before the first command when the rollout lacks an observation that its server needs, and the policy gets the workspace box of each arm in each observation. A websocket session stays open when its server does not answer a ping. A MolmoSpaces eval runs sets of episodes with settings of their own, and a RoboLab eval takes a robot from another package. A guard keeps the Franka, Trossen and YAM arms in a workspace box, and the Trossen WidowX AI arm has a driver. The yambox station can run with RealSense D405 cameras. The WebXR server takes data only from a paired client. The LeRobot and Lance exports keep the last step of each episode.
+
+| Distribution | Version |
+|---|---|
+| `positronic-platform-client` | 0.47.54 |
+| `positronic-evals` | 0.2.28 |
+| `positronic-eval-vocabulary` | 0.7.8 |
+| `positronic-model-server` | 0.3.19 |
+| `positronic-wire` | 0.12.12 |
+
+### Platform client
+- A `TaskRef` accepts the task id of a simulator catalogue in the form that the simulator gives it, for example `ToyInBinTask` or `ball_tray_balancing`. An id is one or more segments, joined by single slashes. A segment starts with an ASCII letter or digit, and holds only ASCII letters, digits, `.`, `-` and `_`. The client refuses a space, an empty, `.` or `..` segment, a character such as `?`, `#`, `:` or `\`, and a non-ASCII character. A rig task id stays valid. `positronic-platform-client` goes to 0.47.54 ([#1678](https://github.com/Positronic-Robotics/positronic/pull/1678))
+
 ### Data
 - `eval_vocabulary.verdict.verdict_of` returns the verdict that counts for an episode: its outcome and its item count. It reads the final label `eval.final_label`, else the provisional verdict `eval.provisional_verdict`, else the operator's `eval.outcome`. `python -m positronic.cfg.verdict` prints the verdict of each episode of a dataset, and its `dataset` config adds the verdict to each episode ([The verdict that counts](../vocabulary/README.md#the-verdict-that-counts)). `positronic-eval-vocabulary` goes to 0.7.8
 - A scalar or vector signal casts a later value to the type of its first value when both are floats, or both are integers of the same signedness. A policy whose joint targets change between float32 and float64, or whose grip changes between a numpy float and a Python float, records one type and does not stop the episode. A value of another kind, or an integer outside the first type, still raises `ValueError`
