@@ -4973,6 +4973,37 @@ def test_a_request_that_leads_the_motor_by_less_than_the_close_lead_logs_no_clos
     assert _close_lines(caplog) == []
 
 
+def _logged_close(monkeypatch, reporter, caplog, mode: GripperCloseMode, speeds: list[float]) -> dict[str, str]:
+    """The close line of a close to closed with the motor at the object, a light effort, and a new closing speed of
+    ``speeds`` each 10 ms. The close starts at the first speed, and a request that opens ends it."""
+    clock = iter(np.arange(len(speeds) + 1) * 0.01)
+    monkeypatch.setattr(
+        chain_log, 'time', types.SimpleNamespace(monotonic=lambda: float(next(clock)), time=lambda: 0.0)
+    )
+    grasp, log = ModeGrasp(DEFAULT_GRASP, closing_sign=-1.0), chain_log.CloseLog('can0', -1.0, DEFAULT_GRASP)
+    readings = [(LIGHT_EFFORT_NM, 0.0, dq) for dq in speeds] + [(0.0, OBJECT_AT_RAD + 0.1, 0.0)]
+    for effort, request, dq in readings:
+        _mode_asked_nm(grasp, effort, request, dq, mode)
+        log.take(grasp, SQUEEZE_CAP_N, OBJECT_AT_RAD, dq, effort, request)
+    reporter.run()
+    [line] = _close_lines(caplog)
+    return line
+
+
+def test_the_close_log_gives_the_speed_drop_of_the_reading_that_reads_the_touch(monkeypatch, reporter, caplog):
+    """The closing speed rises to 12 rad/s and then falls by 0.4 rad/s, at the torque limit."""
+    mode = GripperCloseMode.FAST_TO_SPEED_DROP
+    line = _logged_close(monkeypatch, reporter, caplog, mode, [0.0, -10.0, -12.0, -11.6])
+    assert (line['readings'], line['touch_s']) == ('4', '0.030')
+    assert float(line['peak_drop_rad_s']) == pytest.approx(0.4)
+
+
+def test_the_close_log_times_the_first_stand_and_the_peaks_at_their_readings(monkeypatch, reporter, caplog):
+    line = _logged_close(monkeypatch, reporter, caplog, FAST, [0.0, -10.0, -5.0, -0.05, 0.0])
+    assert (line['stood_s'], line['peak_effort_s']) == ('0.030', '0.010')
+    assert float(line['peak_speed_rad_s']) == pytest.approx(10.0)
+
+
 @pytest.mark.parametrize('cap_n', [-1.0, math.nan, math.inf])
 def test_a_gripper_force_cap_that_is_not_a_finite_force_is_refused(cap_n):
     with pytest.raises(ValueError, match='gripper_force_cap_n'):

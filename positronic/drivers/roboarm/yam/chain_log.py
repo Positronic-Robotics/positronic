@@ -691,7 +691,7 @@ class CloseLog:
     touch that the grasp reads, and the time to the first stand after the motor moved. The grasp reads a touch by the
     rules of its mode, and a ``CAPPED`` close by the rules of ``FAST_TO_TOUCH``. It gives the peak speed, and the peak
     effort from the peak speed on: a motor that speeds up spends its effort on its own inertia. It gives the peak of
-    ``ModeGrasp.speed_drop`` before the touch. It also gives the RMS of the speed at rest since the close before: the
+    ``ModeGrasp.speed_drop`` up to the touch. It also gives the RMS of the speed at rest since the close before: the
     readings where the grasp does not close, the request stays put, and the motor is within ``open_margin_rad`` of it.
 
     ``take`` only does arithmetic, and the reporter writes the line. A ``take`` that fails stops the log and raises
@@ -751,10 +751,10 @@ class CloseLog:
         """Take a reading of ``close`` at ``seconds`` from its start, with the closing ``speed`` and ``effort``."""
         close.readings += 1
         close.seconds = seconds
-        if not grasp.touched:
+        if close.touch_s is None:
             close.peak_drop_rad_s = max(close.peak_drop_rad_s, grasp.speed_drop)
-        elif close.touch_s is None:
-            close.touch_s = seconds
+            if grasp.touched:
+                close.touch_s = seconds
         stand = self._stand_speed
         if close.moved and close.stood_s is None and abs(speed) < stand:
             close.stood_s = seconds
