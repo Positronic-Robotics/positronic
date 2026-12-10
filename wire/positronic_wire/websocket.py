@@ -25,10 +25,21 @@ from websockets.sync.connection import Connection
 
 
 class WebsocketClientConnection(wire.ClientConnection):
-    """A client's end of one websocket session."""
+    """A client's end of one websocket session. With ``ping_every``, it pings the server at that interval, waits for
+    no pong, and stops at its close."""
 
-    def __init__(self, websocket: Connection):
+    def __init__(self, websocket: Connection, ping_every: float | None = None):
         self._websocket = websocket
+        self._closed = threading.Event()
+        if ping_every is not None:
+            threading.Thread(target=self._ping, args=(ping_every,), name='websocket-ping', daemon=True).start()
+
+    def _ping(self, every: float) -> None:
+        while not self._closed.wait(every):
+            try:
+                self._websocket.ping()
+            except ConnectionClosed:
+                return
 
     def send(self, message: bytes, timeout: float | None = None) -> None:
         # The socket blocks, so a write to a peer that reads nothing waits until the kernel gives up on the
@@ -52,6 +63,7 @@ class WebsocketClientConnection(wire.ClientConnection):
         return message
 
     def close(self, timeout: float | None = None) -> str:
+        self._closed.set()
         state_before_close = self._websocket.state.name
         bound = self._websocket.close_timeout
         if timeout is not None and (bound is None or timeout < bound):
@@ -105,6 +117,9 @@ class _WebsocketWire(wire.ClientWire[wire.AddressT], Generic[wire.AddressT]):
 
     # The URL scheme this wire writes for a session.
     SCHEME: ClassVar[str]
+    # A proxy closes a connection it has read nothing from, often after 60 s, and one inference sends nothing until it
+    # answers. Pings at this interval keep a session open.
+    PING_INTERVAL_S: ClassVar[float] = 20.0
 
     def _refusal(self, raised: OSError | InvalidHandshake | ConnectionClosed, address: wire.AddressT) -> wire.Refusal:
         """What a handshake that did not open says about the server, in this wire's terms."""
@@ -178,20 +193,20 @@ class _WebsocketWire(wire.ClientWire[wire.AddressT], Generic[wire.AddressT]):
         """A client's end of one session on ``address``. Raises ``wire.ConnectRefused`` when it does not open."""
         url = self.session_url(address)
         try:
-            # A proxy closes a connection it has read nothing from, often after 60 s, and one inference sends
-            # nothing until it answers. The pings keep it open.
+            # The connection pings on its own timer: the library's keepalive closes a session on a late pong, or
+            # pings with no pause after one. Some servers answer a ping only when they read their next message.
             websocket = self._connect(
                 address,
                 open_timeout=open_timeout,
                 additional_headers=headers,
-                ping_interval=20.0,
+                ping_interval=None,
                 max_size=wire.MAX_MESSAGE_BYTES,
                 # Deflate costs ~100 ms of sender CPU on three raw 640x400 frames; compress_images makes them small.
                 compression=None,
             )
         except (OSError, InvalidHandshake, ConnectionClosed) as e:
             raise wire.ConnectRefused(self._refusal(e, address), f'{e} (connecting to {url})') from e
-        return WebsocketClientConnection(websocket)
+        return WebsocketClientConnection(websocket, ping_every=self.PING_INTERVAL_S)
 
     def probe(
         self, address: wire.AddressT, headers: Mapping[str, str] | None, open_timeout: float
