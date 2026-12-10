@@ -27,6 +27,8 @@ class GraspTuning:
 
 
 DEFAULT_GRASP = GraspTuning()
+# The rereads of one reply in a row: i2rt's CAN loop replies at 250 Hz, faster than its update loop at about 180 Hz.
+_MAX_REREADS = 2
 
 
 def capped_target(
@@ -84,6 +86,7 @@ class Grasp:
         self._phase = _Phase.NOT_CLOSING
         self._last = _Reading(0.0, 0.0, 0.0)
         self._last_request = 0.0
+        self._rereads = 0
         self._moved = False
 
     def target(
@@ -112,12 +115,16 @@ class Grasp:
         if self._phase is _Phase.NOT_CLOSING:
             # This reading is from before the close.
             self._phase, self._last, self._last_request, self._moved = _Phase.APPROACH, reading, request, False
+            self._rereads = 0
         held = braking_target(closing_sign, q, dq, request, kp, kd, feedforward, hold_nm)
-        # An update can read the reply of the last update again. That reading is not new.
-        if self._phase is _Phase.APPROACH and reading != self._last:
-            if self._touched(reading, held != request, request == self._last_request):
-                self._phase = _Phase.HELD
-            self._last, self._last_request = reading, request
+        if self._phase is _Phase.APPROACH:
+            # An update can read the reply of the last update again. A longer run of one reading is new replies.
+            reread = reading == self._last and self._rereads < _MAX_REREADS
+            self._rereads = self._rereads + 1 if reread else 0
+            if not reread:
+                if self._touched(reading, held != request, request == self._last_request):
+                    self._phase = _Phase.HELD
+                self._last, self._last_request = reading, request
         return held if self._phase is _Phase.HELD else request
 
     def _touched(self, reading: _Reading, past_hold: bool, request_kept: bool) -> bool:

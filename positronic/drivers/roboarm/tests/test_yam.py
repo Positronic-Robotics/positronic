@@ -4184,6 +4184,18 @@ def test_a_first_close_near_an_object_holds_it_from_the_touch(monkeypatch, away_
     _assert_held_from_the_touch(motors)
 
 
+@pytest.mark.extra('yam')
+def test_a_close_that_starts_against_a_rigid_object_holds_it_although_each_reply_reads_the_same(monkeypatch):
+    """The motor stands at the stop, so each reply gives the same position, speed and effort."""
+    chain, motors = _gripper_chain(monkeypatch, start_at=OBJECT_AT_RAD)
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    _run(chain, motors, CHAIN_CLOSED, seconds=0.5)
+    closing = motors.closing_torques()
+    touch = int(np.argmax(closing <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9))
+    assert 0 < touch <= 5
+    assert np.max(closing[touch:]) <= _gripper_torque_nm(SQUEEZE_CAP_N) + 1e-9
+
+
 STIFF_NM_PER_RAD = 50.0  # about 230 kN per m of jaw
 
 
@@ -4376,6 +4388,14 @@ def test_a_reading_that_repeats_the_last_one_reads_no_touch():
     for _ in range(3):
         assert _asked_nm(grasp, TOUCHING_EFFORT_NM, dq=CLOSING_DQ / 4) > HOLD_NM + 1e-9
     assert _asked_nm(grasp, TOUCHING_EFFORT_NM, dq=CLOSING_DQ / 2) > HOLD_NM + 1e-9
+
+
+def test_a_reading_that_repeats_longer_than_an_update_rereads_one_reply_reads_a_touch():
+    """A motor that stands against a rigid object can give the same reading in each new reply."""
+    grasp = _new_grasp()
+    for _ in range(3):
+        assert _asked_nm(grasp, TOUCHING_EFFORT_NM) > HOLD_NM + 1e-9
+    assert _asked_nm(grasp, TOUCHING_EFFORT_NM) == pytest.approx(HOLD_NM)
 
 
 def test_a_grasp_keeps_its_hold_when_the_request_falls_a_little_behind_the_motor():
