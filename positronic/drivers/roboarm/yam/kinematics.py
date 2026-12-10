@@ -11,6 +11,7 @@ import numpy as np
 from positronic import geom
 from positronic.utils import package_assets_path
 
+from ..dls import damped_step
 from ..ik import run_to_end, site_pose_steps
 from ..models import GRIPPER_SITE, YAM_JOINT_NAMES, YAM_MJCF_PATH
 
@@ -84,10 +85,6 @@ class YamKinematics:
         mj.mj_jacSite(model, data, jacobian[:3], jacobian[3:], site)
         return error, jacobian[:, self._dof_ids]
 
-    @staticmethod
-    def _damped_step(jacobian: np.ndarray, error: np.ndarray, damping: float) -> np.ndarray:
-        return jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + damping * np.eye(len(error)), error)
-
     def follow(
         self,
         target: geom.Transform3D,
@@ -110,14 +107,14 @@ class YamKinematics:
         for _ in range(iterations):
             error, jacobian = self._site_error(position, quat, q)
             error, jacobian = weight * error, weight[:, None] * jacobian
-            smallest = float(np.linalg.svd(jacobian, compute_uv=False)[-1])
-            damping = FOLLOW_DAMPING**2 * max(0.0, 1.0 - (smallest / FOLLOW_SINGULAR) ** 2)
-            step = self._damped_step(jacobian, error, damping)
-            locked = ((q <= low) & (step < 0)) | ((q >= high) & (step > 0))
-            if locked.any():
-                step = self._damped_step(jacobian * ~locked, error, max(damping, 1e-6))
-                step[locked] = 0.0
-            q = np.clip(q + step * min(1.0, FOLLOW_MAX_STEP_RAD / max(float(np.max(np.abs(step))), 1e-12)), low, high)
+
+            def pushed_past_a_limit(step: np.ndarray, q: np.ndarray = q) -> np.ndarray:
+                return ((q <= low) & (step < 0)) | ((q >= high) & (step > 0))
+
+            step = damped_step(
+                jacobian, error, FOLLOW_DAMPING, FOLLOW_SINGULAR, FOLLOW_MAX_STEP_RAD, pushed_past_a_limit
+            )
+            q = np.clip(q + step, low, high)
         return q
 
     def progress_per_rad(self, target: geom.Transform3D, before: np.ndarray, after: np.ndarray) -> float:

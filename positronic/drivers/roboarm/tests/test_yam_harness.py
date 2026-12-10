@@ -138,18 +138,6 @@ def test_the_return_into_reach_after_refused_targets_keeps_the_joint_speed_cap(r
     assert np.max(reach_return_motion.speed_rad_s) <= JOINT_SPEED_CAP_RAD_S * (1 + 1e-6)
 
 
-GUARD_BENDS_THE_RAMP = (
-    'The follow reaches toward FAR_XYZ, so in the box the arm comes back along a side, and the guard bends each '
-    'ramped step by up to 1 mrad: the guard does not keep the acceleration cap'
-)
-
-
-def test_the_return_into_reach_after_refused_targets_ramps_the_joint_speed(reach_return_motion, request):
-    if request.node.callspec.params['reach_return_motion']:
-        request.applymarker(pytest.mark.xfail(strict=True, raises=AssertionError, reason=GUARD_BENDS_THE_RAMP))
-    assert np.max(reach_return_motion.accel_rad_s2) <= JOINT_ACCEL_CAP_RAD_S2 * (1 + 1e-6)
-
-
 # A tick later than this counts as a hold: the chain kept the joints, so a ramp starts again from rest
 CATCH_UP_S = yam._Arm._RAMP_CATCH_UP_TICKS / yam._CONTROL_HZ
 # Ticks of every length: a tick in three comes up to 0.25 s late, and the one after it comes early
@@ -234,6 +222,21 @@ def test_a_ramp_keeps_the_acceleration_cap_on_every_tick_of_a_random_case(seed, 
     steps = _record_stream_steps(monkeypatch)
     harness.run_case(_random_ticks(harness.random_case(seed)), base_pose=harness.RIGHT_MOUNT, box=harness.guard_box())
     assert max(_ramp_speed_changes(steps), default=0.0) <= 1e-6
+
+
+@pytest.mark.parametrize('boxed', [False, True], ids=['no_box', 'box'])
+def test_the_return_into_reach_after_refused_targets_ramps_the_joint_speed(boxed, monkeypatch):
+    """In the box the return comes back along a side, where the guard bends ramped steps. As in the random cases, the
+    cap holds on each step that the guard leaves whole."""
+    box = None
+    if boxed:
+        pytest.importorskip('shared_kinematics')
+        box = harness.guard_box()
+    steps = _record_stream_steps(monkeypatch)
+    harness.run_case(harness.reach_return_case(hold_s=REFUSED_FROM_S), base_pose=harness.RIGHT_MOUNT, box=box)
+    changes = _ramp_speed_changes(steps)
+    assert changes, 'the return took no ramped step'
+    assert max(changes) <= 1e-6
 
 
 def _unramped_step(step: _StreamStep) -> np.ndarray:
