@@ -2260,10 +2260,11 @@ def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_m
     """The private `_Gaps` bounds are the safety contract of the broad phase: a bound over a point lets a step hit."""
     kinematics, rng = YamKinematics(), np.random.default_rng(0)
     boxes = (TABLE, Box((0.1, -1.0, -1.0), (0.2, 1.0, 1.0)), Box((-0.3, 0.05, -1.0), (-0.25, 0.1, 1.0)))
+    scene = yam._Scene(kinematics, Obstacles(boxes), geom.Transform3D.identity)
     for trial in range(100):
         q = rng.uniform(kinematics.lower, kinematics.upper)
         measured = q + rng.normal(0, 0.1, 6) if trial % 2 else None
-        gaps = yam._Gaps(kinematics, Obstacles(boxes), geom.Transform3D.identity, q, measured)
+        gaps = yam._Gaps(scene, q, measured)
         bodies, obstacles = gaps.least.shape
         pairs = gaps.pairs(np.array([(b, k) for b in range(bodies) for k in range(obstacles)]))
         assert np.all(gaps.least[pairs.body, pairs.box] <= pairs.gap + 1e-9)
@@ -2271,11 +2272,46 @@ def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_m
             assert np.all(gaps.least_approach(x)[pairs.body, pairs.box] <= gaps.approach(pairs, x) + 1e-9)
         # The approach of each pair is the change of its gap in a small step, at the pose that gave the gap
         x = rng.normal(0, 1e-6, 6)
-        moved = yam._Gaps(
-            kinematics, Obstacles(boxes), geom.Transform3D.identity, q + x, None if measured is None else measured + x
-        )
+        moved = yam._Gaps(scene, q + x, None if measured is None else measured + x)
         error = np.abs(moved.gaps_of(pairs) - pairs.gap - gaps.approach(pairs, x)) / np.linalg.norm(x)
         assert np.quantile(error, 0.99) < 1e-4, 'the approach of a pair is not the change of its gap'
+
+
+def test_no_point_of_the_sphere_of_a_body_is_farther_than_the_reach_from_a_joint_axis():
+    """The keep-clear check bounds how far a step moves a point by ``_REACH_M`` times the turn of the joints."""
+    kinematics, rng = YamKinematics(), np.random.default_rng(0)
+    model = mj.MjModel.from_xml_path(package_assets_path(YAM_MJCF_PATH))
+    data = mj.MjData(model)
+    joints = [model.joint(name).id for name in YAM_JOINT_NAMES]
+    farthest = 0.0
+    for q in rng.uniform(kinematics.lower, kinematics.upper, (500, 6)):
+        frames = kinematics.clear_bodies(q)
+        data.qpos[[model.jnt_qposadr[j] for j in joints]] = q
+        mj.mj_kinematics(model, data)
+        for shape, rotation, origin in zip(kinematics.clear_shapes, frames.rotations, frames.origins, strict=True):
+            off = rotation @ shape.center + origin - data.xanchor[joints]
+            across = off - np.sum(off * data.xaxis[joints], axis=1)[:, None] * data.xaxis[joints]
+            farthest = max(farthest, float(np.max(np.linalg.norm(across, axis=1))) + shape.radius_m)
+    assert farthest <= yam._Arm._REACH_M
+
+
+def test_a_step_that_the_spheres_keep_clear_has_no_pair_for_the_point_check():
+    kinematics, rng = YamKinematics(), np.random.default_rng(1)
+    boxes = (Box((-1.0, -1.0, -0.3), (1.0, 1.0, -0.1)), Box((0.8, -1.0, -1.0), (0.9, 1.0, 1.0)))
+    scene = yam._Scene(kinematics, Obstacles(boxes), geom.Transform3D.identity)
+    rate, reach, kept = 0.02, yam._Arm._REACH_M, 0
+    for _ in range(600):
+        q = rng.uniform(kinematics.lower, kinematics.upper)
+        measured, step = q + rng.normal(0, 0.02, 6), rng.normal(0, 10 ** rng.uniform(-6, -2), 6)
+        gaps = yam._Gaps(scene, q, measured)
+        least_approach = gaps.least_approach(step)
+        assert np.all(least_approach >= -reach * np.sum(np.abs(step)))
+        if yam._Arm._spheres_keep_clear(gaps.least, rate, step):
+            kept += 1
+            # No body comes near enough for the bound of a pair, or to curve into a clearance
+            assert np.all(least_approach >= yam._Gaps.ROUNDING_M - rate * np.maximum(gaps.least, 0.0))
+            assert np.all(gaps.least + least_approach >= 0.5 * reach * np.sum(np.abs(step)) ** 2)
+    assert kept > 100
 
 
 def test_the_pairs_bound_a_step_at_the_joints_read_where_the_joints_sent_are_nearer_beside_another_face():
@@ -2291,11 +2327,12 @@ def test_the_pairs_bound_a_step_at_the_joints_read_where_the_joints_sent_are_nea
     )
     # A slab between the two poses of the point: 0.2 mm above the pose read, 0.1 mm below the pose sent
     slab = Box((-1.0, -1.0, read_at[2] + cover + 0.0002), (1.0, 1.0, sent_at[2] - cover - 0.0001))
-    gaps = yam._Gaps(kinematics, Obstacles((slab,)), geom.Transform3D.identity, RAISED, measured)
+    scene = yam._Scene(kinematics, Obstacles((slab,)), geom.Transform3D.identity)
+    gaps = yam._Gaps(scene, RAISED, measured)
     pairs = gaps.pairs(np.array([(body, 0)]))
     of_point = pairs.point == pairs.point[0]
     step = np.array([0.0, -0.001, 0.0, 0.0, 0.0, 0.0])  # lifts the point 0.3 mm
-    after = yam._Gaps(kinematics, Obstacles((slab,)), geom.Transform3D.identity, RAISED + step, measured + step)
+    after = yam._Gaps(scene, RAISED + step, measured + step)
     assert after.gaps_of(pairs)[of_point].min() < 0, 'the step must lift the point read into the slab'
     assert np.min(pairs.gap[of_point] + gaps.approach(pairs, step)[of_point]) < 0, 'no pair bounds the pose read'
 
