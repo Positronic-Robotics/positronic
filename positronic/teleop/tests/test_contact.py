@@ -151,6 +151,14 @@ def test_a_fast_step_after_a_pause_longer_than_the_window_starts_one_contact():
     assert _starts_after_a_pause(pushes + _hold(32.0, 0.5)) == [len(pushes) + HOLD_FRAMES]
 
 
+def test_a_change_that_crossed_the_limit_before_a_pause_longer_than_the_window_starts_no_contact():
+    sense = _sense()
+    _start_frames(sense, FREE)
+    crossed = _updates(sense, _pushes([0.0, 12.0]), start=2.0)
+    resumed = _updates(sense, _pushes([20.0]), start=2.0 + 2 * STEP_SEC + 1.0)
+    assert [update.contact for update in crossed + resumed] == [ContactChange.NONE] * 3
+
+
 @pytest.mark.parametrize('bad', [float('nan'), float('inf'), -float('inf')])
 def test_a_force_that_is_not_finite_is_skipped_and_a_later_fast_step_starts_one_contact(bad):
     sense = _sense()

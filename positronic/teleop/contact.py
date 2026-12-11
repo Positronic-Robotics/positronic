@@ -114,6 +114,10 @@ class ContactSense:
     def _sense(self, now: float, force: np.ndarray) -> ContactUpdate:
         if self._base is None:
             self._base = force
+        # A pause longer than the window leaves no frame to tell that a change held, so it starts the window again
+        if self._samples and now - self._samples[-1][0] > self.window_sec:
+            self._samples.clear()
+            self._crossing = None
         self._samples.append((now, force))
         while self._samples[0][0] < now - self.window_sec:
             self._samples.popleft()
