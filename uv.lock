@@ -5916,7 +5916,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/da/c6/662f95a544e73eea3
 
 [[package]]
 name = "positronic-model-server"
-version = "0.3.19"
+version = "0.3.20"
 source = { editable = "model_server" }
 dependencies = [
     { name = "msgpack" },

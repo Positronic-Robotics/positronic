@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Inference
+- `RemotePolicy` runs a client stack that holds `EncodeVideo` or `ChangesOnly` one call at a time, whatever `max_in_flight` the server declares. Each encode of these codecs depends on the encode before it. Before, a server that declared more than one call let the client run several encodes at once on one codec state: an H.264 encoder could hang, and the requests could reach the server out of encode order. A codec states this need with `_encode_depends_on_previous`, and `|`, `&` and `Sequential` pass it on. `positronic-model-server` goes to 0.3.20
+
 ## [0.4.14] - 2026-12-10
 
 This release publishes `positronic-platform-client` 0.47.54, and `positronic` requires that version. A `TaskRef` accepts the task id of a simulator catalogue. `eval_vocabulary.verdict.verdict_of` returns the verdict that counts for an episode. A remote run stops before the first command when the rollout lacks an observation that its server needs, and the policy gets the workspace box of each arm in each observation. A websocket session stays open when its server does not answer a ping. A MolmoSpaces eval runs sets of episodes with settings of their own, and a RoboLab eval takes a robot from another package. A guard keeps the Franka, Trossen and YAM arms in a workspace box, and the Trossen WidowX AI arm has a driver. The yambox station can run with RealSense D405 cameras. The WebXR server takes data only from a paired client. The LeRobot and Lance exports keep the last step of each episode.
