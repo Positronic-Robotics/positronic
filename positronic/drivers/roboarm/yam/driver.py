@@ -46,7 +46,7 @@ from ..obstacles import NO_OBSTACLES, Obstacles, bounded_step, box_distances, di
 from . import chain_log
 from .arm_to_arm import Claim
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
-from .grasp import Grasp, GraspTuning, capped_target
+from .grasp import DEFAULT_GRASP, Grasp, GraspTuning, GripperCloseMode, ModeGrasp, capped_target
 from .guard import ArmToArmGuard, SharedSpace, YamGuard, yam_box
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS, YamKinematics
@@ -212,19 +212,30 @@ _GRIPPER_TYPE, _ARM_TYPE = 'gripper_type', 'arm_type'
 _GRIPPER_FRICTION_NM = 0.3
 
 
+@dataclass(frozen=True)
+class _GripperSettings:
+    """How the chain closes the gripper: the force cap in newtons, None for no cap, and the close mode."""
+
+    force_cap_n: float | None
+    close_mode: GripperCloseMode
+
+
 def _limit_gripper(
     chain: Any,
+    channel: str,
     grasp_tuning: GraspTuning | None,
-    cap_n: Callable[[], float | None],
+    settings: Callable[[], _GripperSettings],
     now: Callable[[], float] = time.monotonic,
 ) -> None:
     """Limit the closing torque that the P-D loop of the gripper motor asks for, in each ``update`` of i2rt's hardware
     ``chain``, after its gripper force limiter. The force cap is the torque at which that limiter holds a stalled
-    gripper with ``cap_n()`` newtons; None sets no cap. With no ``grasp_tuning``, the cap acts at all times. With one,
-    a ``Grasp`` on the clock ``now`` also limits the close rate, and caps the torque as ``Grasp.target`` states. The
-    arm motors and an opening gripper keep the commands of i2rt.
+    gripper with the ``force_cap_n`` of ``settings()``; None sets no cap. A ``ModeGrasp`` closes in the close mode of
+    ``settings()``, as ``ModeGrasp.target`` states, and reads a touch with ``grasp_tuning``, or with ``DEFAULT_GRASP``
+    where it is None. In ``GripperCloseMode.CAPPED`` with no ``grasp_tuning``, the cap acts at all times. With one, a
+    ``Grasp`` on the clock ``now`` also limits the close rate, and caps the torque as ``Grasp.target`` states. The arm
+    motors and an opening gripper keep the commands of i2rt. A ``chain_log.CloseLog`` logs each close.
 
-    The control thread of i2rt calls ``cap_n`` and ``now`` once per update. A chain that reports no gripper force
+    The control thread of i2rt calls ``settings`` and ``now`` once per update. A chain that reports no gripper force
     limit, such as i2rt's sim chain, has no limiter and keeps the commands of i2rt. A chain that lacks a member of
     ``_GripperLoop`` raises before anything changes.
     """
@@ -239,25 +250,31 @@ def _limit_gripper(
     gripper, (closed, opened) = info[_GRIPPER_INDEX], info[_GRIPPER_LIMITS]
     closing = np.sign(closed - opened)  # the sign of a closing move in motor radians
     grasp = None if grasp_tuning is None else Grasp(grasp_tuning, closing, abs(opened - closed))
+    touch_tuning = DEFAULT_GRASP if grasp_tuning is None else grasp_tuning
+    mode_grasp = ModeGrasp(touch_tuning, closing)
+    close_log = chain_log.CloseLog(channel, closing, touch_tuning)
     *_, force_to_torque = info[_GRIPPER_TYPE].get_gripper_limiter_params(info[_ARM_TYPE])
     send = chain._update_joint_state
 
     def capped_send(motor_torques: np.ndarray, joint_commands: Any, *args: Any) -> None:
-        readings, request, kp = chain._joint_state, joint_commands.pos[gripper], joint_commands.kp[gripper]
+        readings, request = chain._joint_state, joint_commands.pos[gripper]
+        kp, kd = joint_commands.kp[gripper], joint_commands.kd[gripper]
         q = float(chain.remapper.to_robot_joint_pos_space(readings.pos)[gripper])
         dq = float(chain.remapper.to_robot_joint_vel_space(readings.vel)[gripper])
-        newtons = cap_n()
-        cap_nm = None
+        gripper_settings = settings()
+        newtons, cap_nm = gripper_settings.force_cap_n, None
         if newtons is not None:
             cap_nm = force_to_torque(gripper_force=newtons, current_angle=q) + _GRIPPER_FRICTION_NM
-        feedforward_and_damping = motor_torques[gripper] + joint_commands.kd[gripper] * (
-            joint_commands.vel[gripper] - dq
-        )
+        feedforward = motor_torques[gripper] + kd * joint_commands.vel[gripper]
+        feedforward_and_damping = motor_torques[gripper] + kd * (joint_commands.vel[gripper] - dq)
+        effort = float(readings.eff[gripper])
         if grasp is None:
-            target = capped_target(closing, q, request, kp, feedforward_and_damping, cap_nm)
+            capped = capped_target(closing, q, request, kp, feedforward_and_damping, cap_nm)
         else:
-            effort = float(readings.eff[gripper])
-            target = grasp.target(now(), q, dq, request, effort, kp, feedforward_and_damping, cap_nm)
+            capped = grasp.target(now(), q, dq, request, effort, kp, feedforward_and_damping, cap_nm)
+        mode = gripper_settings.close_mode
+        target = mode_grasp.target(mode, q, dq, request, effort, kp, kd, feedforward, cap_nm, capped)
+        close_log.take(mode_grasp, newtons, q, dq, effort, request)
         if target != request:
             joint_commands.pos[gripper] = target
             chain._last_gripper_command_qpos = joint_commands.pos[gripper]  # the limiter reads the target sent
@@ -629,8 +646,8 @@ class _Arm(DriverRun[command.CommandType]):
         state: YamState,
         meta_out: pimm.SignalEmitter[dict[str, Any]],
         ee_mass: float | None,
-        gripper_force_cap_n: float | None,
-        take_gripper_force_cap: Callable[[], float | None],
+        gripper_settings: _GripperSettings,
+        take_gripper_settings: Callable[[], _GripperSettings],
         grasp_tuning: GraspTuning | None,
         stream: StreamTuning,
         obstacles: Obstacles,
@@ -669,10 +686,10 @@ class _Arm(DriverRun[command.CommandType]):
         self._stream_speeds = np.zeros(len(YAM_JOINT_NAMES))
         self.meta_out = meta_out
         self._ee_mass = ee_mass
-        self._force_cap_n = gripper_force_cap_n  # the gripper force cap in force
-        self._take_gripper_force_cap = take_gripper_force_cap
+        self._gripper_settings = gripper_settings  # the gripper settings in force
+        self._take_gripper_settings = take_gripper_settings
         self._grasp_tuning = grasp_tuning
-        self._reported_force_cap_n: float | None = None  # the gripper force cap in the last arm meta
+        self._reported_gripper_settings: _GripperSettings | None = None  # the gripper settings in the last arm meta
         self._guard = guard
         self._arm_to_arm = arm_to_arm
         self._heat_limits = heat_limits
@@ -691,17 +708,18 @@ class _Arm(DriverRun[command.CommandType]):
 
     def emit_meta(self) -> None:
         """Emit the settings that the chain reports it runs this arm with, and the ``ee_mass`` it was opened with, which
-        it does not report. A chain with a gripper force limit runs the gripper force cap of this moment and the grasp
-        tuning, and its limiter holds a stalled gripper with the force of that limit. i2rt's sim chain runs no friction
-        and no gripper force limit, and reports neither. A guard with a box adds the box."""
-        self._reported_force_cap_n = self._force_cap_n
+        it does not report. A chain with a gripper force limit runs the gripper force cap and the close mode of this
+        moment and the grasp tuning, and its limiter holds a stalled gripper with the force of that limit. i2rt's sim
+        chain runs no friction and no gripper force limit, and reports neither. A guard with a box adds the box."""
+        self._reported_gripper_settings = gripper = self._gripper_settings
         info = self._robot_info
         meta = {
             roboarm_keys.GRAVITY_COMP_FACTOR: np.asarray(info[_GRAVITY_COMP_FACTOR], np.float64).tolist(),
             roboarm_keys.EE_MASS: self._ee_mass,
         }
         if _LIMIT_GRIPPER_EFFORT in info:
-            meta[roboarm_keys.GRIPPER_FORCE_CAP] = self._reported_force_cap_n
+            meta[roboarm_keys.GRIPPER_FORCE_CAP] = gripper.force_cap_n
+            meta[roboarm_keys.GRIPPER_CLOSE_MODE] = gripper.close_mode.value
             meta[roboarm_keys.GRIPPER_STALL_FORCE_LIMIT] = float(info[_LIMIT_GRIPPER_EFFORT])
             tuning = self._grasp_tuning
             meta[roboarm_keys.GRIPPER_GRASP_TUNING] = None if tuning is None else asdict(tuning)
@@ -748,7 +766,7 @@ class _Arm(DriverRun[command.CommandType]):
 
     def publish(self, obs: dict[str, np.ndarray], status: RobotStatus | None = None) -> None:
         """Publish the measured state: ERROR after a failed move, else AVAILABLE, the setpoint once the chain received
-        a command, and the arm meta when the gripper force cap changed. Each control step of each move publishes. In
+        a command, and the arm meta when the gripper settings changed. Each control step of each move publishes. In
         shutdown a failed publish is logged, not raised. A shutdown that withholds readings publishes nothing."""
         if self._readings_withheld:
             return
@@ -766,7 +784,7 @@ class _Arm(DriverRun[command.CommandType]):
             self.grip_out.emit(self.read_grip(obs))
             if self._setpoint is not None:
                 self.setpoint_out.emit(self._setpoint)
-            if self._force_cap_n != self._reported_force_cap_n:
+            if self._gripper_settings != self._reported_gripper_settings:
                 self.emit_meta()
         except Exception:
             if not self._shutting_down:
@@ -776,10 +794,10 @@ class _Arm(DriverRun[command.CommandType]):
                 logger.exception('Publishing the arm state failed during shutdown; the park goes on without it')
 
     def _send(self, joints: np.ndarray, open_width: float, goal: np.ndarray) -> None:
-        # The control thread of the chain can take a command at once, so the newest cap goes in force first. The park on
-        # shutdown keeps the cap in force.
+        # The control thread of the chain can take a command at once, so the newest settings go in force first. The park
+        # on shutdown keeps the settings in force.
         if not self._shutting_down:
-            self._force_cap_n = self._take_gripper_force_cap()
+            self._gripper_settings = self._take_gripper_settings()
         if self._guard is not None:
             read = self.observations()[_JOINT_POS]
             sent = None if self._setpoint is None else self._setpoint.q
@@ -1839,6 +1857,7 @@ class Robot(pimm.ControlSystem):
         move_tuning: SettleTuning = MOVE_SETTLE,
         grasp_tuning: GraspTuning | None = None,
         gripper_force_cap_n: float | None = None,
+        gripper_close_mode: GripperCloseMode = GripperCloseMode.CAPPED,
         stream: StreamTuning = DEFAULT_STREAM,
         obstacles: Obstacles = NO_OBSTACLES,
         box: 'sk.Box | None' = None,
@@ -1856,16 +1875,20 @@ class Robot(pimm.ControlSystem):
             None disables idle parking; the driver still parks on shutdown.
         :param park_tuning: How the park settles on this arm.
         :param move_tuning: How a blocking ``sync_move`` settles on this arm. Streamed commands are not settled.
-        :param grasp_tuning: How the gripper closes on an object on this arm. None finds no touch. With None and no
-            force cap, the gripper closes at the rate of i2rt. i2rt's sim chain does not run a grasp tuning.
+        :param grasp_tuning: How the gripper closes on an object on this arm. With None, a ``GripperCloseMode.CAPPED``
+            close finds no touch, and the other modes read a touch with ``DEFAULT_GRASP``. With None and no force cap, a
+            ``CAPPED`` close runs at the rate of i2rt. i2rt's sim chain does not run a grasp tuning.
         :param gripper_force_cap_n: The cap in newtons on the force that the gripper closes with, until the
-            ``gripper_force_cap_n`` input carries another cap. Without a ``grasp_tuning`` it acts at all times. With
-            one, it acts in the launch of a close, after a touch, and while the target rests before a touch. The arm
-            meta names that tuning. The cap acts at the state of the last reply, and the motor runs ahead of that
-            state. So without a ``grasp_tuning``, a capped close is slower than an uncapped close, and a lower cap
-            above 0 closes slower. None or 0 sets no force cap, but a ``grasp_tuning`` still caps the launch at its
-            ``touch_effort_nm``. i2rt's own limiter still holds a stalled gripper with its force limit, which the arm
-            meta names. i2rt's sim chain runs no cap.
+            ``gripper_force_cap_n`` input carries another cap. In ``GripperCloseMode.CAPPED`` without a
+            ``grasp_tuning``, it acts at all times. With one, it acts in the launch of a close, after a touch, and while
+            the target rests before a touch. The arm meta names that tuning. The cap acts at the state of the last
+            reply, and the motor runs ahead of that state. So without a ``grasp_tuning``, a capped close is slower than
+            an uncapped close, and a lower cap above 0 closes slower. None or 0 sets no force cap, but a
+            ``grasp_tuning`` still caps the launch of a ``CAPPED`` close at its ``touch_effort_nm``. The other modes
+            cap the force after a touch. i2rt's own limiter still holds a stalled gripper with its force limit, which
+            the arm meta names. i2rt's sim chain runs no cap.
+        :param gripper_close_mode: How the gripper closes, until the ``gripper_close_mode`` input carries another
+            mode. A close keeps the mode that is in force when it starts. The arm meta names the mode in force.
         :param stream: How a streamed target moves this arm.
         :param obstacles: The fixed obstacles that each command to the chain keeps the arm clear of, in any move.
         :param box: The sides of the work space in the world frame. The guard keeps each command inside them, and the
@@ -1881,8 +1904,9 @@ class Robot(pimm.ControlSystem):
         """
         if park_after_idle_s is not None:
             check_finite_positive(park_after_idle_s, 'park_after_idle_s')
-        # The cap that the control thread of the chain reads. The driver loop writes it from ``gripper_force_cap_n``.
-        self._gripper_force_cap_n = self._checked_gripper_force_cap(gripper_force_cap_n)
+        # What the control thread of the chain reads. The driver loop writes it from the inputs.
+        cap_n = self._checked_gripper_force_cap(gripper_force_cap_n)
+        self._gripper_settings = _GripperSettings(cap_n, GripperCloseMode(gripper_close_mode))
         # The setter writes the friction on an open chain, past the length and sign checks of i2rt. So the conversion
         # it does, those checks and a check that each value is finite run here first.
         friction = compensation.coulomb_friction
@@ -1932,7 +1956,13 @@ class Robot(pimm.ControlSystem):
         self.idle_park_on = pimm.DefaultingReceiver[bool](self, default=True)
         # The driver puts a new cap in force before its next command to the chain, also in a move. None or 0 sets no
         # cap. The park on shutdown does not read it.
-        self.gripper_force_cap_n = pimm.DefaultingReceiver[float | None](self, default=self._gripper_force_cap_n)
+        self.gripper_force_cap_n = pimm.DefaultingReceiver[float | None](
+            self, default=self._gripper_settings.force_cap_n
+        )
+        # The driver puts a new mode in force as it does a new cap. The park on shutdown does not read it.
+        self.gripper_close_mode = pimm.DefaultingReceiver[GripperCloseMode](
+            self, default=self._gripper_settings.close_mode
+        )
 
     @property
     def base_pose(self) -> geom.Transform3D:
@@ -1946,11 +1976,14 @@ class Robot(pimm.ControlSystem):
             check_finite_nonnegative(cap_n, 'gripper_force_cap_n')
         return float(cap_n) if cap_n else None
 
-    def _take_gripper_force_cap(self) -> float | None:
-        """Read ``gripper_force_cap_n``, put its cap in force for the chain, and return the cap."""
-        # One reference write: the control thread of the chain reads the old cap or the new one
-        self._gripper_force_cap_n = self._checked_gripper_force_cap(self.gripper_force_cap_n.value)
-        return self._gripper_force_cap_n
+    def _take_gripper_settings(self) -> _GripperSettings:
+        """Read ``gripper_force_cap_n`` and ``gripper_close_mode``, put them in force for the chain, and return them.
+        Raises ValueError where the cap is no finite force or the mode is no ``GripperCloseMode``."""
+        cap_n = self._checked_gripper_force_cap(self.gripper_force_cap_n.value)
+        mode = GripperCloseMode(self.gripper_close_mode.value)
+        # One reference write: the control thread of the chain reads the old settings or the new ones
+        self._gripper_settings = _GripperSettings(cap_n, mode)
+        return self._gripper_settings
 
     def _should_park(self, idle_since: float | None, now: float) -> bool:
         return (
@@ -2036,8 +2069,8 @@ class Robot(pimm.ControlSystem):
                 state,
                 self.arm_meta,
                 self._compensation.ee_mass,
-                self._gripper_force_cap_n,
-                self._take_gripper_force_cap,
+                self._gripper_settings,
+                self._take_gripper_settings,
                 self._grasp_tuning,
                 self._stream,
                 self._obstacles,
@@ -2048,7 +2081,7 @@ class Robot(pimm.ControlSystem):
             # rules-allow: swallowed-error — a chain fault comes back, and any other is raised again, after the shutdown
             try:
                 _set_coulomb_friction(vendor, self._compensation, self._sim)
-                _limit_gripper(vendor, self._grasp_tuning, lambda: self._gripper_force_cap_n)
+                _limit_gripper(vendor, self._channel, self._grasp_tuning, lambda: self._gripper_settings)
                 self.robot_meta.emit(meta)
                 arm.emit_meta()
                 arm.refuse_while_hot()

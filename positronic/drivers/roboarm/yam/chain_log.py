@@ -1,6 +1,6 @@
 """The log of the CAN chain of a YAM arm: the status of each motor at each open of the chain, a snapshot of the chain at
 its first motor timeout and at its fault, the CAN error frames that it receives, the temperatures of its motors at a
-low rate, and each motor reply with a heat or load fault.
+low rate, each motor reply with a heat or load fault, and one line for each close of the gripper (``CloseLog``).
 
 HACK: i2rt logs none of these, so the hooks wrap private members of i2rt's CAN chain, ``DMChainCanInterface``, and of
 its CAN interface, ``DMSingleMotorCanInterface``. A hook reads and logs. It sends no frame, changes no command, no reply
@@ -19,10 +19,13 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
+
+from .grasp import GraspTuning, ModeGrasp
 
 logger = logging.getLogger(__name__)
 
@@ -637,3 +640,127 @@ def record_faults(loop: object) -> None:
         return
     loop._set_commands = snapshots.send
     loop.motor_interface._receive_message = snapshots.receive
+
+
+@dataclass
+class _Close:
+    """What the control loop of a gripper keeps of one close, for the reporter to log. Times are from its start."""
+
+    started_at: float  # the monotonic time of the start
+    wall_time: float  # the time of the start in seconds since the epoch
+    mode: str
+    cap_n: float | None
+    rest_rms_rad_s: float | None  # the RMS of the speed at rest since the close before; None for no reading
+    rest_readings: int
+    readings: int = 0
+    seconds: float = 0.0  # the time of the last reading
+    touch_s: float | None = None
+    stood_s: float | None = None
+    moved: bool = False
+    peak_effort_nm: float = -math.inf
+    peak_effort_s: float = 0.0
+    peak_speed_rad_s: float = -math.inf
+    peak_drop_rad_s: float = 0.0
+
+
+def _value_text(value: float | None, digits: int) -> str:
+    return 'none' if value is None else f'{value:.{digits}f}'
+
+
+def _log_close(channel: str, close: _Close) -> None:
+    start = datetime.fromtimestamp(close.wall_time, UTC).isoformat(timespec='milliseconds')
+    logger.info(
+        f'Gripper close of CAN chain {channel}: mode={close.mode} cap_n={_value_text(close.cap_n, 1)} start={start} '
+        f'readings={close.readings} seconds={close.seconds:.3f} touch_s={_value_text(close.touch_s, 3)} '
+        f'stood_s={_value_text(close.stood_s, 3)} peak_effort_nm={close.peak_effort_nm:.3f} '
+        f'peak_effort_s={close.peak_effort_s:.3f} peak_speed_rad_s={close.peak_speed_rad_s:.3f} '
+        f'peak_drop_rad_s={close.peak_drop_rad_s:.3f} rest_rms_rad_s={_value_text(close.rest_rms_rad_s, 4)} '
+        f'rest_readings={close.rest_readings}'
+    )
+
+
+_CLOSE_WINDOW_S = 3.0  # the time from its start that the line of a close covers at most
+_CLOSE_LEAD_RAD = 0.1  # a close starts where the request leads the motor by this, about 1.5 mm of jaw
+
+
+class CloseLog:
+    """One line for each close of a gripper motor, in motor radians, closing effort and closing speed positive.
+
+    A close starts where the request leads the motor by ``_CLOSE_LEAD_RAD``, and its line covers it until its grasp
+    stops closing or ``_CLOSE_WINDOW_S`` passes. The line gives the mode and the force cap of the close, the time to the
+    touch that the grasp reads, and the time to the first stand after the motor moved. The grasp reads a touch by the
+    rules of its mode, and a ``CAPPED`` close by the rules of ``FAST_TO_TOUCH``. It gives the peak speed, and the peak
+    effort from the peak speed on: a motor that speeds up spends its effort on its own inertia. It gives the peak of
+    ``ModeGrasp.speed_drop`` up to the touch. It also gives the RMS of the speed at rest since the close before: the
+    readings where the grasp does not close, the request stays put, and the motor is within ``open_margin_rad`` of it.
+
+    ``take`` only does arithmetic, and the reporter writes the line. A ``take`` that fails stops the log and raises
+    nothing.
+    """
+
+    def __init__(self, channel: str, closing_sign: float, tuning: GraspTuning):
+        self._channel = channel
+        self._closing_sign = closing_sign
+        self._stand_speed = tuning.stand_speed_rad_s
+        self._rest_margin = tuning.open_margin_rad
+        self._close: _Close | None = None
+        self._spent = False  # the window of a close passed, and its grasp still closes
+        self._last_request: float | None = None
+        self._rest_sum_sq = 0.0
+        self._rest_readings = 0
+        self._failed = False
+
+    def take(self, grasp: ModeGrasp, cap_n: float | None, q: float, dq: float, effort: float, request: float) -> None:
+        """Take the update with the motor at ``q``, speed ``dq`` and ``effort``, and ``request`` sent to ``grasp``."""
+        if self._failed:
+            return
+        # rules-allow: swallowed-error — the log must not stop the control loop of the arm
+        try:
+            self._take(grasp, cap_n, q, dq, effort, request)
+        except Exception:
+            self._failed = True
+            logger.exception(f'The close log of CAN chain {self._channel} failed, and it records nothing more')
+
+    def _take(self, grasp: ModeGrasp, cap_n: float | None, q: float, dq: float, effort: float, request: float) -> None:
+        now = time.monotonic()
+        closing_sign = self._closing_sign
+        close = self._close
+        if close is not None and (not grasp.closing or now - close.started_at >= _CLOSE_WINDOW_S):
+            _reporter().submit(functools.partial(_log_close, self._channel, close))
+            self._close = close = None
+            self._spent = grasp.closing
+        elif not grasp.closing:
+            self._spent = False
+        if close is None and not self._spent:
+            if grasp.closing and closing_sign * (request - q) >= _CLOSE_LEAD_RAD:
+                close = self._close = self._begin(now, grasp, cap_n)
+            elif not grasp.closing and request == self._last_request and abs(request - q) <= self._rest_margin:
+                self._rest_sum_sq += dq * dq
+                self._rest_readings += 1
+        if close is not None:
+            self._take_close(close, now - close.started_at, grasp, closing_sign * dq, closing_sign * effort)
+        self._last_request = request
+
+    def _begin(self, now: float, grasp: ModeGrasp, cap_n: float | None) -> _Close:
+        rest_rms = math.sqrt(self._rest_sum_sq / self._rest_readings) if self._rest_readings else None
+        close = _Close(now, time.time(), grasp.mode.value, cap_n, rest_rms, self._rest_readings)
+        self._rest_sum_sq, self._rest_readings = 0.0, 0
+        return close
+
+    def _take_close(self, close: _Close, seconds: float, grasp: ModeGrasp, speed: float, effort: float) -> None:
+        """Take a reading of ``close`` at ``seconds`` from its start, with the closing ``speed`` and ``effort``."""
+        close.readings += 1
+        close.seconds = seconds
+        if close.touch_s is None:
+            close.peak_drop_rad_s = max(close.peak_drop_rad_s, grasp.speed_drop)
+            if grasp.touched:
+                close.touch_s = seconds
+        stand = self._stand_speed
+        if close.moved and close.stood_s is None and abs(speed) < stand:
+            close.stood_s = seconds
+        close.moved = close.moved or speed >= stand
+        if speed > close.peak_speed_rad_s:
+            close.peak_speed_rad_s = speed
+            close.peak_effort_nm, close.peak_effort_s = effort, seconds
+        elif effort > close.peak_effort_nm:
+            close.peak_effort_nm, close.peak_effort_s = effort, seconds
