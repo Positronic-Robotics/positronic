@@ -1384,16 +1384,41 @@ def test_a_stream_that_outruns_a_search_of_the_postures_turns_the_arm_only_once_
         rig.loop.close()
 
 
-def test_a_turn_whose_target_moves_on_fast_finds_its_goal_again_and_reaches_the_target_when_it_stops(rig, caplog):
+def test_a_turn_whose_target_moves_on_fast_takes_each_goal_found_and_reaches_the_target_when_it_stops(rig, caplog):
     rig.ready()
     carry = _around_the_base(np.linspace(0.0, -230.0, 800))
     _stream_poses(rig, carry)
     while 'turning the joints' not in caplog.text:
         _stream_poses(rig, [carry[-1]])
     back = _around_the_base(np.linspace(-230.0, -60.0, 200))[-200:]  # 85°/s, faster than each search of the goal
-    _stream_poses(rig, back + [back[-1]] * 200)  # the turn holds while the target moves, then solves its goal
+    _stream_poses(rig, back + [back[-1]] * 200)  # the turn moves to the goal of each search that ends
     reached = YamKinematics().fk(_asked(rig)[-1])
     assert np.linalg.norm(reached.translation - back[-1].translation) < 0.002, 'the turn kept a goal the target left'
+
+
+def test_a_turn_whose_target_moves_on_with_no_stop_takes_each_goal_found(rig, caplog):
+    rig.ready()
+    _start_a_turn(rig, caplog)
+    on = _around_the_base(np.linspace(-230.0, -300.0, 140))[-140:]  # 50°/s, away from the posture that the turn left
+    asked = _stream_poses(rig, on)
+    still = np.max(np.abs(np.diff(asked, axis=0)), axis=1) < 1e-9
+    waits = np.lib.stride_tricks.sliding_window_view(still, int(DEFAULT_STREAM.turn_after_s * yam._CONTROL_HZ))
+    assert not waits.all(axis=1).any(), 'the turn stood still while its target moved'
+    assert asked[-1][0] - asked[0][0] > np.radians(90), 'joint 1 did not turn on toward the other posture'
+
+
+def test_a_turn_whose_target_does_not_stop_moves_the_arm_along_with_it(rig, caplog):
+    rig.ready()
+    _start_a_turn(rig, caplog)
+    back = _around_the_base(np.linspace(-230.0, -60.0, 200))[-200:]  # 85°/s, faster than each search of the goal
+    asked = _stream_poses(rig, back)
+    still = np.max(np.abs(np.diff(asked, axis=0)), axis=1) < 1e-9
+    waits = np.lib.stride_tricks.sliding_window_view(still, int(DEFAULT_STREAM.turn_after_s * yam._CONTROL_HZ))
+    assert not waits.all(axis=1).any(), 'the arm stood still while its target moved'
+    kinematics = YamKinematics()
+    reached = np.array([kinematics.fk(q).translation for q in asked])
+    gaps = np.linalg.norm(reached - np.array([pose.translation for pose in back]), axis=1)
+    assert np.max(gaps) < 0.2, 'the arm fell far behind its target'
 
 
 def test_a_cartesian_stream_above_the_arm_follows_the_target_with_no_jump_to_another_posture(rig):
@@ -2717,7 +2742,7 @@ def test_a_target_that_goes_back_over_a_second_during_a_turn_does_not_carry_the_
     rig.ready()
     _stream_poses(rig, [_start_a_turn(rig, caplog)] * 10)
     at = _asked(rig)[-1][0]
-    back = _around_the_base(np.linspace(-230.0, -140.0, 100))  # into the posture that the turn leaves, over 1 s
+    back = _around_the_base(np.linspace(-230.0, -140.0, 100))[-100:]  # into the posture that the turn leaves, over 1 s
     asked = _stream_poses(rig, back + [back[-1]] * 300)
     travel = np.sum(np.abs(np.diff(np.concatenate([[at], asked[:, 0]]))))
     assert travel < np.radians(150), f'joint 1 travelled {np.degrees(travel):.0f}°'

@@ -1116,18 +1116,8 @@ class _Arm(DriverRun[command.CommandType]):
         # A stream that stops holds a turn and a reach toward a target out of reach: its last target is no reason to
         # swing the arm around unseen, or to move it toward a pose that it never gets to
         stopped = now - follow.commanded_at > self._stream.turn_after_s
-        held = False
         if turn is not None:
-            # The turn holds while its goal is for a target that the stream left, until a search finds the goal for
-            # the target of this tick. The way back goes to where the turn started, whatever the target.
-            if turn.leg is not _Leg.BACK and not self._same_target(turn.target, target):
-                solved = self._turn_goal(follow, turn, goal)
-                if np.max(np.abs(solved - turn.to)) > self._SAME_GOAL_RAD:
-                    turn.via = []
-                turn.to = solved
-                held = not self._same_target(turn.target, target)
-            held = held or stopped
-            if held:
+            if stopped:
                 turn.moved = (now, sent, turn.via[0] if turn.via else turn.to)  # a held turn does not stall
             elif (to := self._turn_on(follow, turn, goal, sent)) is None:
                 follow.turn = follow.search = turn = None
@@ -1137,7 +1127,7 @@ class _Arm(DriverRun[command.CommandType]):
             joints = self._followed_joints(follow, goal, target, sent)  # can start a turn
             if stopped and (follow.out_of_reach or follow.turn is not None):
                 joints = sent
-        elif held:
+        elif stopped:
             joints = sent
         else:
             joints = turn.via[0] if turn.via else turn.to
@@ -1325,20 +1315,18 @@ class _Arm(DriverRun[command.CommandType]):
         ]
 
     def _turn_goal(self, follow: _Follow, turn: _Turn, goal: geom.Transform3D) -> np.ndarray:
-        """The joints that ``turn``, of ``follow``, moves to. A search finds them again for ``goal`` every
-        ``turn_after_s``. A search that its target leaves runs to its end, so that a target faster than one search
-        still gets answers, but the turn takes an answer only for the target of this tick: for a target that the stream
-        left, it keeps its goal and solves again at once."""
+        """The joints that ``turn``, of ``follow``, moves to: the answer of the last search that ended, also where the
+        target moved on while the search ran. A search starts for ``goal`` every ``turn_after_s``, and at once where
+        ``goal`` left the target of that answer. Thus the turn does not wait for a moving target to stop."""
         now = self.clock.now()
         target = self._base_pose.inv * goal
-        if follow.search is None and now - turn.checked_at >= self._stream.turn_after_s:
+        if follow.search is None and (
+            now - turn.checked_at >= self._stream.turn_after_s or not self._same_target(turn.target, target)
+        ):
             turn.checked_at = now
             follow.search = _Search(self._goal_search(turn, target), target)
         search = follow.search
         if search is None or (solved := self._searched(follow)) is None:
-            return turn.to
-        if not self._same_target(search.target, target):
-            turn.checked_at = -np.inf
             return turn.to
         turn.target = search.target
         return solved
