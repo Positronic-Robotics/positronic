@@ -1669,6 +1669,13 @@ def test_a_turn_to_another_posture_starts_and_stops_within_the_acceleration_cap_
     rig.loop.close()
 
 
+# The table of the yambox station in the arm-base frame of its right arm, 23.5 mm below the feet, and a wall 28 cm to
+# the right of the feet
+TABLE = Box((-0.23, -0.28, -0.0635), (1.17, 0.92, -0.0235))
+RIGHT_WALL = Box((-0.23, -0.33, -0.0635), (1.22, -0.28, 1.49))
+CLEAR = Obstacles((TABLE, RIGHT_WALL))
+
+
 @pytest.mark.parametrize('kept_clear', [False, True])
 def test_a_blocking_move_that_interrupts_a_capped_stream_brakes_it_within_the_cap_and_ramps_from_the_joints_sent(
     world, monkeypatch, kept_clear
@@ -1857,13 +1864,6 @@ def test_a_bounded_step_that_cannot_keep_a_positive_bound_is_zero():
         rows, bounds = rng.normal(size=(8, 6)), rng.uniform(-0.05, 0.05, 8)
         step = bounded_step(rng.normal(size=6) * 0.05, rows, bounds)
         assert np.all(step == 0.0) or np.all(rows @ step >= bounds - 1e-9)
-
-
-# The table of the yambox station in the arm-base frame of its right arm, 23.5 mm below the feet, and a wall 28 cm to
-# the right of the feet
-TABLE = Box((-0.23, -0.28, -0.0635), (1.17, 0.92, -0.0235))
-RIGHT_WALL = Box((-0.23, -0.33, -0.0635), (1.22, -0.28, 1.49))
-CLEAR = Obstacles((TABLE, RIGHT_WALL))
 
 
 def _gaps(joints: np.ndarray, boxes=(TABLE, RIGHT_WALL), base=geom.Transform3D.identity) -> tuple[np.ndarray, ...]:
