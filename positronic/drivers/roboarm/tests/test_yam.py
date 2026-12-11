@@ -1472,7 +1472,7 @@ def _stream_on_ticks(rig, pose: geom.Transform3D, gaps: np.ndarray) -> tuple[np.
 
 
 # A tick longer than this counts as a hold: the chain kept the joints, so a ramp starts again from rest
-CATCH_UP_S = yam._Arm._RAMP_CATCH_UP_TICKS / yam._CONTROL_HZ
+CATCH_UP_S = yam._Arm._MAX_CATCH_UP_S
 
 
 def _capped_speed_changes(times: np.ndarray, joints: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1508,6 +1508,26 @@ def test_a_late_tick_does_not_let_a_capped_followed_move_change_its_speed_faster
         changes, counted = _capped_speed_changes(times, joints)
         assert np.all(changes <= accel * counted[:, None] * (1 + 1e-6))
         assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there.translation) < 0.002
+    finally:
+        rig.loop.close()
+
+
+@pytest.mark.parametrize('late_s', [0.025, 0.035])
+def test_a_capped_followed_move_keeps_its_speed_over_a_late_tick_within_its_catch_up(late_s):
+    accel = 12.0
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
+        ticks = np.where(np.arange(60) == 40, late_s, 0.01)  # one late tick at speed
+        times, joints = _stream_on_ticks(rig, there, ticks)
+        intervals = np.diff(times)
+        speeds = np.diff(joints, axis=0) / intervals[:, None]
+        late = int(np.argmax(intervals))
+        assert np.max(np.abs(speeds[late - 1])) > 1.0, 'the move was not at speed at the late tick'
+        change = np.max(np.abs(speeds[late] - speeds[late - 1]))
+        assert change <= accel * intervals[late] * (1 + 1e-6), 'the step after the late tick lost its speed'
     finally:
         rig.loop.close()
 

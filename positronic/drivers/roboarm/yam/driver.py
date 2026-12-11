@@ -643,8 +643,9 @@ class _Arm(DriverRun[command.CommandType]):
     _CHAIN_LIMIT_MARGIN_RAD = 0.15
     # The float error of a joint step that the guard passes whole
     _GUARD_ROUNDING_RAD = 1e-9
-    # A late tick of a ramped stream catches up this many ticks of travel at most; a later one counts as a hold
-    _RAMP_CATCH_UP_TICKS = 2
+    # A ramped step, a step of a blocking move, and a step with no acceleration cap that the obstacles check cover the
+    # real time since the last joints sent, up to this, so that a late tick keeps the speed of the move
+    _MAX_CATCH_UP_S = 0.04
     # The float error of a streamed step that lands on its target
     _LANDING_ROUNDING_RAD = 1e-9
 
@@ -838,10 +839,6 @@ class _Arm(DriverRun[command.CommandType]):
         self._follow = None
         # A move, a hold and a park end at rest
         self._ramping, self._ramped, self._stream_speeds = False, False, np.zeros(len(YAM_JOINT_NAMES))
-
-    # A step of a blocking move, and a step with no acceleration cap that the obstacles check, covers the real time
-    # since the last joints sent, up to this, so that a late tick keeps the speed of the move
-    _MAX_CATCH_UP_S = 0.04
 
     def _since_sent(self) -> float:
         """The time since the joints sent, within one tick and ``_MAX_CATCH_UP_S``: the time the next step covers."""
@@ -1051,7 +1048,7 @@ class _Arm(DriverRun[command.CommandType]):
         """Command the grip, and the joints toward ``target`` as far as the speed cap ``top`` (the stream cap when
         None) allows since the last joints sent, counting at most one tick: a late tick does not catch up. In a ramp,
         the acceleration cap of the stream holds as well until a step lands on its target at a speed that can stop in
-        one control tick, and a late tick catches up ``_RAMP_CATCH_UP_TICKS`` at most. A refused or cut target, a held
+        one control tick, and a late tick catches up ``_MAX_CATCH_UP_S`` at most. A refused or cut target, a held
         step and a followed pose start a ramp. A ramp starts at the speed of the last step, as low as it must be to
         stop on ``target``. A tick later than the catch-up counts as a hold: the chain kept the joints, so the ramp
         starts again from rest. ``receipt`` is of the command that asked for ``target``."""
@@ -1061,7 +1058,7 @@ class _Arm(DriverRun[command.CommandType]):
         sent, ramping, speeds = self._setpoint.q, self._ramping, self._stream_speeds
         elapsed = now - self._sent_at
         # The time that the step counts, which a stall makes shorter than the time it took
-        dt = min(elapsed, self._RAMP_CATCH_UP_TICKS / _CONTROL_HZ)
+        dt = min(elapsed, self._MAX_CATCH_UP_S)
         if ramping:
             if elapsed > dt:
                 speeds = np.zeros_like(speeds)
