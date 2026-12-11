@@ -15,7 +15,7 @@ the fixed obstacles that each move of the arm keeps clear of. The driver takes e
 | --- | --- | --- |
 | `max_joint_accel_rad_s2` | 12 | Caps the joint acceleration of a followed Cartesian target and of a posture turn. A joint target keeps the speed cap of π rad/s alone, until a target that the driver refuses or the guard cuts, or a step that the guard holds. From there the cap holds until the arm stops on a target. |
 | `turn_speed_rad_s` | 1.5 | The joint speed of a turn to another posture. |
-| `turn_after_s` | 0.3 | How long a followed target must miss before the arm checks for another posture. |
+| `turn_after_s` | 0.3 | How long a followed target must miss before the arm checks for another posture. This long after the last command, a turn holds, and so does a followed target that the check found out of reach. |
 | `travel_cost_m_per_rad` | 0.02 | The cost of joint travel when the arm chooses a posture. A 300° turn costs as much as a miss of 10 cm. A higher value turns less often. |
 
 ## Obstacle settings

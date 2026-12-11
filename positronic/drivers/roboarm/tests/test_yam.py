@@ -1384,16 +1384,53 @@ def test_a_stream_that_outruns_a_search_of_the_postures_turns_the_arm_only_once_
         rig.loop.close()
 
 
-def test_a_turn_whose_target_moves_on_fast_finds_its_goal_again_and_reaches_the_target_when_it_stops(rig, caplog):
+def test_a_turn_whose_target_moves_on_fast_takes_each_goal_found_and_reaches_the_target_when_it_stops(rig, caplog):
     rig.ready()
     carry = _around_the_base(np.linspace(0.0, -230.0, 800))
     _stream_poses(rig, carry)
     while 'turning the joints' not in caplog.text:
         _stream_poses(rig, [carry[-1]])
     back = _around_the_base(np.linspace(-230.0, -60.0, 200))[-200:]  # 85°/s, faster than each search of the goal
-    _stream_poses(rig, back + [back[-1]] * 200)  # the turn holds while the target moves, then solves its goal
+    _stream_poses(rig, back + [back[-1]] * 200)  # the turn moves to the goal of each search that ends
     reached = YamKinematics().fk(_asked(rig)[-1])
     assert np.linalg.norm(reached.translation - back[-1].translation) < 0.002, 'the turn kept a goal the target left'
+
+
+def _start_a_turn(rig, caplog, degrees: float = -230.0) -> geom.Transform3D:
+    """Carry the target ``degrees`` around the base, past the end of joint 1, until a turn starts, and return the
+    target the turn is for."""
+    poses = _around_the_base(np.linspace(0.0, degrees, 800)) + [_around_the_base(np.array([degrees]))[-1]] * 300
+    for pose in poses:
+        rig.commands.push(command.CartesianPosition(pose))
+        rig.tick()
+        if 'turning the joints' in caplog.text:
+            return poses[-1]
+    raise AssertionError('no turn started')
+
+
+def test_a_turn_whose_target_moves_on_with_no_stop_takes_each_goal_found(rig, caplog):
+    rig.ready()
+    _start_a_turn(rig, caplog)
+    on = _around_the_base(np.linspace(-230.0, -300.0, 140))[-140:]  # 50°/s, away from the posture that the turn left
+    asked = _stream_poses(rig, on)
+    still = np.max(np.abs(np.diff(asked, axis=0)), axis=1) < 1e-9
+    waits = np.lib.stride_tricks.sliding_window_view(still, int(DEFAULT_STREAM.turn_after_s * yam._CONTROL_HZ))
+    assert not waits.all(axis=1).any(), 'the turn stood still while its target moved'
+    assert asked[-1][0] - asked[0][0] > np.radians(90), 'joint 1 did not turn on toward the other posture'
+
+
+def test_a_turn_whose_target_does_not_stop_moves_the_arm_along_with_it(rig, caplog):
+    rig.ready()
+    _start_a_turn(rig, caplog)
+    back = _around_the_base(np.linspace(-230.0, -60.0, 200))[-200:]  # 85°/s, faster than each search of the goal
+    asked = _stream_poses(rig, back)
+    still = np.max(np.abs(np.diff(asked, axis=0)), axis=1) < 1e-9
+    waits = np.lib.stride_tricks.sliding_window_view(still, int(DEFAULT_STREAM.turn_after_s * yam._CONTROL_HZ))
+    assert not waits.all(axis=1).any(), 'the arm stood still while its target moved'
+    kinematics = YamKinematics()
+    reached = np.array([kinematics.fk(q).translation for q in asked])
+    gaps = np.linalg.norm(reached - np.array([pose.translation for pose in back]), axis=1)
+    assert np.max(gaps) < 0.2, 'the arm fell far behind its target'
 
 
 def test_a_cartesian_stream_above_the_arm_follows_the_target_with_no_jump_to_another_posture(rig):
@@ -1472,7 +1509,7 @@ def _stream_on_ticks(rig, pose: geom.Transform3D, gaps: np.ndarray) -> tuple[np.
 
 
 # A tick longer than this counts as a hold: the chain kept the joints, so a ramp starts again from rest
-CATCH_UP_S = yam._Arm._RAMP_CATCH_UP_TICKS / yam._CONTROL_HZ
+CATCH_UP_S = yam._Arm._MAX_CATCH_UP_S
 
 
 def _capped_speed_changes(times: np.ndarray, joints: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1508,6 +1545,26 @@ def test_a_late_tick_does_not_let_a_capped_followed_move_change_its_speed_faster
         changes, counted = _capped_speed_changes(times, joints)
         assert np.all(changes <= accel * counted[:, None] * (1 + 1e-6))
         assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there.translation) < 0.002
+    finally:
+        rig.loop.close()
+
+
+@pytest.mark.parametrize('late_s', [0.025, 0.035])
+def test_a_capped_followed_move_keeps_its_speed_over_a_late_tick_within_its_catch_up(late_s):
+    accel = 12.0
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
+        ticks = np.where(np.arange(60) == 40, late_s, 0.01)  # one late tick at speed
+        times, joints = _stream_on_ticks(rig, there, ticks)
+        intervals = np.diff(times)
+        speeds = np.diff(joints, axis=0) / intervals[:, None]
+        late = int(np.argmax(intervals))
+        assert np.max(np.abs(speeds[late - 1])) > 1.0, 'the move was not at speed at the late tick'
+        change = np.max(np.abs(speeds[late] - speeds[late - 1]))
+        assert change <= accel * intervals[late] * (1 + 1e-6), 'the step after the late tick lost its speed'
     finally:
         rig.loop.close()
 
@@ -2681,23 +2738,11 @@ def test_a_target_that_jumps_back_during_a_turn_stops_the_turn_at_once(rig, capl
     assert np.linalg.norm(YamKinematics().fk(asked[-1]).translation - back.translation) < 0.002
 
 
-def _start_a_turn(rig, caplog, degrees: float = -230.0) -> geom.Transform3D:
-    """Carry the target ``degrees`` around the base, past the end of joint 1, until a turn starts, and return the
-    target the turn is for."""
-    poses = _around_the_base(np.linspace(0.0, degrees, 800)) + [_around_the_base(np.array([degrees]))[-1]] * 300
-    for pose in poses:
-        rig.commands.push(command.CartesianPosition(pose))
-        rig.tick()
-        if 'turning the joints' in caplog.text:
-            return poses[-1]
-    raise AssertionError('no turn started')
-
-
 def test_a_target_that_goes_back_over_a_second_during_a_turn_does_not_carry_the_turn_on(rig, caplog):
     rig.ready()
     _stream_poses(rig, [_start_a_turn(rig, caplog)] * 10)
     at = _asked(rig)[-1][0]
-    back = _around_the_base(np.linspace(-230.0, -140.0, 100))  # into the posture that the turn leaves, over 1 s
+    back = _around_the_base(np.linspace(-230.0, -140.0, 100))[-100:]  # into the posture that the turn leaves, over 1 s
     asked = _stream_poses(rig, back + [back[-1]] * 300)
     travel = np.sum(np.abs(np.diff(np.concatenate([[at], asked[:, 0]]))))
     assert travel < np.radians(150), f'joint 1 travelled {np.degrees(travel):.0f}°'
@@ -2740,6 +2785,27 @@ def test_a_turn_holds_once_the_stream_stops(caplog):
         brake_s = DEFAULT_STREAM.turn_speed_rad_s / DEFAULT_STREAM.max_joint_accel_rad_s2
         still = int(np.ceil((DEFAULT_STREAM.turn_after_s + brake_s) * yam._CONTROL_HZ)) + 1
         assert np.ptp(held[still:], axis=0).max() < 1e-9, 'the turn went on with no command'
+    finally:
+        rig.loop.close()
+
+
+# Out of reach: behind the base, and ahead
+@pytest.mark.parametrize('there', [np.array([-0.12, -0.10, 0.55]), np.array([1.0, 0.0, 0.30])], ids=['behind', 'ahead'])
+def test_a_followed_pose_holds_once_the_stream_stops(there):
+    rig = Rig(park_after_idle_s=60.0)  # no idle park in the 3 s
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        # The target jumps out of reach, and the stream stops far ahead of the arm
+        _stream_poses(rig, _line(start.translation, there, start.rotation, 0.05))
+        sent = len(rig.vendor.targets)
+        rig.tick(3.0)
+        held = _asked(rig)[sent:]
+        # The arm misses the target from the first command, so a search finds it out of reach about `turn_after_s` after
+        # the last command. The follow then holds, and brakes from the speed cap within the acceleration cap
+        brake_s = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S / DEFAULT_STREAM.max_joint_accel_rad_s2
+        still = int(np.ceil((DEFAULT_STREAM.turn_after_s + brake_s) * yam._CONTROL_HZ)) + 1
+        assert np.ptp(held[still:], axis=0).max() < 1e-9, 'the arm moved on toward the last target with no command'
     finally:
         rig.loop.close()
 
@@ -5824,12 +5890,55 @@ def _free_close(monkeypatch, gripper_force_cap_n: float | None, grasp_tuning: Gr
     return motors
 
 
+# i2rt's control loop runs at 125 to 180 Hz on a rig. At these periods a step of the target ramp makes the motor
+# report more than the touch effort.
+RIG_STEP_S = [0.0057, 0.008]
+PEN_AT_RAD = 0.4  # where the fingers meet a pen
+
+
 @pytest.mark.extra('yam')
+@pytest.mark.parametrize('step_s', [GripperMotors.STEP_S, *RIG_STEP_S])
 @pytest.mark.parametrize('rate', [1.0, 2.0])
-def test_a_gripper_closes_on_nothing_in_about_a_stroke_over_its_close_rate(monkeypatch, rate):
+def test_a_gripper_closes_on_nothing_in_about_a_stroke_over_its_close_rate(monkeypatch, rate, step_s):
+    monkeypatch.setattr(GripperMotors, 'STEP_S', step_s)
     tuning = GraspTuning(close_rate_per_s=rate)
     closed_s = _free_close_s(monkeypatch, SQUEEZE_CAP_N, tuning)
     assert (1 - FREE_CLOSE_REL_TOL) / rate <= closed_s <= (1 + FREE_CLOSE_REL_TOL) / rate + tuning.launch_s
+
+
+@pytest.mark.extra('yam')
+@pytest.mark.parametrize('step_s', RIG_STEP_S)
+@pytest.mark.parametrize('object_at', [PEN_AT_RAD, OBJECT_AT_RAD])
+def test_at_the_update_period_of_a_rig_a_gripper_closes_on_an_object_and_holds_it_with_the_hold_force(
+    monkeypatch, object_at, step_s
+):
+    monkeypatch.setattr(GripperMotors, 'STEP_S', step_s)
+    chain, motors = _gripper_chain(monkeypatch, stop_at=object_at)
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    _run(chain, motors, CHAIN_CLOSED, seconds=2.0)
+    assert any(motors.at_object), 'the fingers did not meet the object'
+    contact = motors.at_object.index(True)
+    stroke_s = (GRIPPER_OPEN_RAD - object_at) / (DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD)
+    assert contact * step_s <= (1 + FREE_CLOSE_REL_TOL) * stroke_s + DEFAULT_GRASP.launch_s
+    closing = motors.closing_torques()
+    assert np.min(closing) >= 0.0, 'the gripper motor was asked to open'
+    np.testing.assert_allclose(closing[contact + 1 :], _gripper_torque_nm(SQUEEZE_CAP_N))
+
+
+@pytest.mark.extra('yam')
+@pytest.mark.parametrize('step_s', [GripperMotors.STEP_S, *RIG_STEP_S])
+def test_a_target_of_the_i2rt_limiter_behind_the_fingers_does_not_end_a_hold(monkeypatch, step_s):
+    """i2rt's limiter takes the size of the motor effort as a closing effort. After a reading of an opening effort, its
+    target can fall behind the fingers while the commanded grip stays closed."""
+    monkeypatch.setattr(GripperMotors, 'STEP_S', step_s)
+    chain, motors = _gripper_chain(monkeypatch, start_at=OBJECT_AT_RAD + 0.05)
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    _run(chain, motors, CHAIN_CLOSED, seconds=0.5)
+    behind_rad = 4 * DEFAULT_GRASP.open_margin_rad
+    monkeypatch.setattr(chain._gripper_force_limiter, 'update', lambda state: state['current_qpos'] + behind_rad)
+    motors.forget()
+    _run(chain, motors, CHAIN_CLOSED, seconds=0.5)
+    np.testing.assert_allclose(motors.closing_torques(), _gripper_torque_nm(SQUEEZE_CAP_N))
 
 
 @pytest.mark.extra('yam')
@@ -5885,16 +5994,32 @@ def test_under_a_hold_below_the_friction_a_close_that_pauses_reads_a_touch_and_s
 
 
 HOLD_NM = DEFAULT_GRASP.touch_effort_nm / 2
-TOUCHING_EFFORT_NM = -2 * DEFAULT_GRASP.touch_effort_nm  # past the touch effort; a closing effort is negative
+# The torque that the longest step of the target ramp adds to the next reading
+LONGEST_STEP_NM = GRIPPER_KP * DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD * Grasp._MAX_STEP_S
+# past the touch effort and the torque of a target step; a closing effort is negative
+TOUCHING_EFFORT_NM = -2 * DEFAULT_GRASP.touch_effort_nm - LONGEST_STEP_NM
 BELOW_TOUCH_EFFORT_NM = -0.9 * DEFAULT_GRASP.touch_effort_nm
 # a close at the close rate; a closing speed is negative
 CLOSING_DQ = -DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD
 
 
+def _target(grasp: Grasp, now: float, q: float, dq: float, request: float, effort: float) -> float:
+    """The target of ``grasp`` for a request that closes the gripper."""
+    target = grasp.target(now, q, dq, request, effort, GRIPPER_KP, 0.0, HOLD_NM)
+    assert target is not None, 'the request does not close the gripper'
+    return target
+
+
 def _asked_nm(grasp: Grasp, now: float, effort: float = 0.0, request: float = 0.0, dq: float = 0.0) -> float:
     """The closing torque that the P-D loop asks for at the target of ``grasp``, with the motor at the object."""
-    target = grasp.target(now, OBJECT_AT_RAD, dq, request, effort, GRIPPER_KP, 0.0, HOLD_NM)
-    return -GRIPPER_KP * (target - OBJECT_AT_RAD)
+    return -GRIPPER_KP * (_target(grasp, now, OBJECT_AT_RAD, dq, request, effort) - OBJECT_AT_RAD)
+
+
+def _touch(grasp: Grasp, now: float, request: float = 0.0) -> float:
+    """Give ``grasp`` two new readings of a touch, at ``now`` and one ``STEP_S`` later. Return the closing torque that
+    it asks for after the second."""
+    _asked_nm(grasp, now, TOUCHING_EFFORT_NM, request)
+    return _asked_nm(grasp, now + GripperMotors.STEP_S, 1.1 * TOUCHING_EFFORT_NM, request)
 
 
 def _held_grasp() -> tuple[Grasp, float]:
@@ -5902,14 +6027,14 @@ def _held_grasp() -> tuple[Grasp, float]:
     grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
     _asked_nm(grasp, 0.0)
     touched = (LAUNCH_STEPS + 1) * GripperMotors.STEP_S
-    assert _asked_nm(grasp, touched, TOUCHING_EFFORT_NM) == pytest.approx(HOLD_NM)
-    return grasp, touched
+    assert _touch(grasp, touched) == pytest.approx(HOLD_NM)
+    return grasp, touched + GripperMotors.STEP_S
 
 
 def _close_after(grasp: Grasp, now: float, request: float) -> list[float]:
     """Send ``request`` to ``grasp`` at ``now``. Then close for longer than a launch at the close rate, with an effort
     below the touch effort, and return the closing torques of that close."""
-    _asked_nm(grasp, now, request=request)
+    grasp.target(now, OBJECT_AT_RAD, 0.0, request, 0.0, GRIPPER_KP, 0.0, HOLD_NM)
     steps = range(1, LAUNCH_STEPS + 5)
     return [_asked_nm(grasp, now + step * GripperMotors.STEP_S, -HOLD_NM, dq=CLOSING_DQ) for step in steps]
 
@@ -5931,15 +6056,64 @@ def test_a_closing_effort_in_the_launch_does_not_read_as_a_touch():
     _asked_nm(grasp, 0.0)
     _asked_nm(grasp, DEFAULT_GRASP.launch_s / 2, TOUCHING_EFFORT_NM)
     after_launch = (LAUNCH_STEPS + 1) * GripperMotors.STEP_S
-    assert _asked_nm(grasp, after_launch, dq=CLOSING_DQ) > HOLD_NM + 1e-9
-    assert _asked_nm(grasp, after_launch + GripperMotors.STEP_S, TOUCHING_EFFORT_NM) == pytest.approx(HOLD_NM)
+    assert _asked_nm(grasp, after_launch, 1.1 * TOUCHING_EFFORT_NM) > HOLD_NM + 1e-9
+    assert _touch(grasp, after_launch + GripperMotors.STEP_S) == pytest.approx(HOLD_NM)
+
+
+def _after_a_launch() -> tuple[Grasp, float]:
+    """A grasp that closed for one launch with the motor at rest at the object, and the time of its first update after
+    the launch."""
+    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    for i in range(LAUNCH_STEPS + 1):
+        _asked_nm(grasp, i * GripperMotors.STEP_S)
+    return grasp, (LAUNCH_STEPS + 1) * GripperMotors.STEP_S
+
+
+def test_one_reading_of_a_touch_reads_no_touch():
+    """One reading can catch the motor in the jolt of a target step."""
+    grasp, now = _after_a_launch()
+    step = GripperMotors.STEP_S
+    assert _asked_nm(grasp, now, TOUCHING_EFFORT_NM) > HOLD_NM + 1e-9
+    assert _asked_nm(grasp, now + step, BELOW_TOUCH_EFFORT_NM) > HOLD_NM + 1e-9
+    assert _asked_nm(grasp, now + 2 * step, 1.1 * TOUCHING_EFFORT_NM) > HOLD_NM + 1e-9
+    assert _asked_nm(grasp, now + 3 * step, TOUCHING_EFFORT_NM) == pytest.approx(HOLD_NM)
+
+
+def test_a_reply_read_again_is_one_reading():
+    """i2rt's control loop can update faster than its CAN loop replies, and then reads the last reply again."""
+    grasp, now = _after_a_launch()
+    step = GripperMotors.STEP_S
+    assert _asked_nm(grasp, now, TOUCHING_EFFORT_NM) > HOLD_NM + 1e-9
+    assert _asked_nm(grasp, now + step, TOUCHING_EFFORT_NM) > HOLD_NM + 1e-9
+    assert _asked_nm(grasp, now + 2 * step, 1.1 * TOUCHING_EFFORT_NM) == pytest.approx(HOLD_NM)
+
+
+def test_a_reading_that_repeats_for_more_updates_than_a_reread_reads_a_touch():
+    """A motor that stands against a rigid object can give the same reading in each new reply."""
+    grasp, now = _after_a_launch()
+    closing = [_asked_nm(grasp, now + i * GripperMotors.STEP_S, TOUCHING_EFFORT_NM) for i in range(4)]
+    assert closing[-1] == pytest.approx(HOLD_NM)
+
+
+@pytest.mark.parametrize('step_s', RIG_STEP_S)
+def test_the_effort_that_a_step_of_the_target_adds_reads_no_touch(step_s):
+    """A free motor reports its friction and the torque of the last target step, which passes the touch effort at the
+    update period of a rig."""
+    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    asked, efforts = 0.0, [0.0]
+    # The target stays short of the request, so it does not rest
+    for i in range(round((DEFAULT_GRASP.launch_s + 0.1) / step_s)):
+        last, asked = asked, _asked_nm(grasp, i * step_s, efforts[-1], dq=CLOSING_DQ)
+        efforts.append(-(GripperMotors.FRICTION_NM + asked - last))
+    assert asked > HOLD_NM + 1e-9
+    assert -efforts[-1] > DEFAULT_GRASP.touch_effort_nm
 
 
 def test_a_close_that_pauses_and_goes_on_reads_its_new_launch_as_no_touch():
     grasp, step = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD), GripperMotors.STEP_S
     q, now, paused_at = GRIPPER_OPEN_RAD, 0.0, GRIPPER_OPEN_RAD - 1.0
     while q > paused_at:
-        q = grasp.target(now, q, CLOSING_DQ, paused_at, 0.0, GRIPPER_KP, 0.0, HOLD_NM)  # the fingers follow the target
+        q = _target(grasp, now, q, CLOSING_DQ, paused_at, 0.0)  # the fingers follow the target
         now += step
     for _ in range(round(1.0 / step)):
         grasp.target(now, q, 0.0, paused_at, 0.0, GRIPPER_KP, 0.0, HOLD_NM)
@@ -5948,21 +6122,21 @@ def test_a_close_that_pauses_and_goes_on_reads_its_new_launch_as_no_touch():
     for i in range(LAUNCH_STEPS + 5):
         # the launch from rest, then a free close
         effort, dq = (TOUCHING_EFFORT_NM, 0.0) if i < LAUNCH_STEPS // 2 else (0.0, CLOSING_DQ)
-        target = grasp.target(now, q, dq, 0.0, effort, GRIPPER_KP, 0.0, HOLD_NM)
+        target = _target(grasp, now, q, dq, 0.0, effort)
         now += step
     assert -GRIPPER_KP * (target - q) > HOLD_NM + 1e-9
 
 
 def test_the_grasp_reads_a_touch_while_the_target_rests():
-    """The target can reach a request a little past the object before the fingers meet the object. i2rt's limiter can
-    then find a stall in the contact reply, and its target steps behind the target that the grasp sent."""
+    """The target can reach a request a little past the object before the fingers meet the object. The request can
+    then fall a little behind the fingers."""
     grasp, step = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD), GripperMotors.STEP_S
     past_object = OBJECT_AT_RAD - 0.01
     for i in range(LAUNCH_STEPS + 5):
         _asked_nm(grasp, i * step, request=past_object)
     touched = (LAUNCH_STEPS + 5) * step
-    assert _asked_nm(grasp, touched, TOUCHING_EFFORT_NM, request=OBJECT_AT_RAD + 0.001) <= HOLD_NM + 1e-9
-    closing = _close_after(grasp, touched + step, request=0.0)
+    assert _touch(grasp, touched, request=OBJECT_AT_RAD + 0.001) <= HOLD_NM + 1e-9
+    closing = _close_after(grasp, touched + 2 * step, request=0.0)
     assert max(closing) <= HOLD_NM + 1e-9
 
 

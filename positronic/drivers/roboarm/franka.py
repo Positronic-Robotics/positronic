@@ -378,6 +378,8 @@ class _Arm(DriverRun[command.CommandType]):
     _REFUSAL_QUIET_S = 2.0
     # How long an error the recovery does not clear holds a waiting sync move before it is refused.
     _RECOVERY_GRACE_S = 2.0
+    # The control thread of the arm gives a new state each 1 ms, so a faster loop reads each state twice.
+    _LOOP_HZ = 1000
     _TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD = 0.05
     # The goal statuses that end a move, and the answer each gives
     _SETTLED = {pf.GoalStatus.REACHED: MoveStatus.ARRIVED, pf.GoalStatus.BOUNDED: MoveStatus.BOUNDED}
@@ -399,7 +401,7 @@ class _Arm(DriverRun[command.CommandType]):
         kinematics_guard: 'Callable[[], sk.Guard] | None',
         at_rest_joint_speed: float,
     ):
-        super().__init__(sync_move, async_move, should_stop, clock, hz=2000)
+        super().__init__(sync_move, async_move, should_stop, clock, hz=self._LOOP_HZ)
         self.holds = holds
         self._at_rest_joint_speed = at_rest_joint_speed
         # Builds the guard of the arm model, which gives the distance of each self pair; None with no guard. Called at
@@ -1077,6 +1079,10 @@ class _BrakeState(StrEnum):
 
 
 class Robot(pimm.ControlSystem):
+    # The loop ticks at `_Arm._LOOP_HZ` for the arm, and reads the ready, set_bounds and recover calls once in this
+    # period: across processes, each read is a round trip to the pipe manager.
+    _CONTROL_CALL_PERIOD_S = 0.01
+
     def __init__(
         self,
         ip: str,
@@ -1575,10 +1581,12 @@ class Robot(pimm.ControlSystem):
         for call in self.set_bounds.incoming():
             self._set_bounds(arm, call)
 
-    def _serve_without_connection(self, session: _DeskSession, arm: _Arm, brakes: _Brakes) -> None:
+    def _serve_without_connection(
+        self, session: _DeskSession, arm: _Arm, brakes: _Brakes, control_calls_due: bool
+    ) -> None:
         arm.emit_state()  # the emergency stop's error comes and goes over the missing connection's
         arm.refuse_moves()
-        if asked_to_recover := list(self.recover.incoming()):
+        if control_calls_due and (asked_to_recover := list(self.recover.incoming())):
             self._recover(session, arm, brakes, asked_to_recover)
 
     @staticmethod
@@ -1595,7 +1603,7 @@ class Robot(pimm.ControlSystem):
             brakes.close_if_idle(goal)
 
     def _serve_connected_arm(
-        self, session: _DeskSession, arm: _Arm, brakes: _Brakes, st: pf.State, goal: pf.Goal
+        self, session: _DeskSession, arm: _Arm, brakes: _Brakes, control_calls_due: bool, st: pf.State, goal: pf.Goal
     ) -> Iterator[pimm.Command]:
         arm.publish(st)
         arm.note_goal(goal)
@@ -1606,7 +1614,7 @@ class Robot(pimm.ControlSystem):
         if entered_error:
             logger.warning(f'Robot error: {st.error_message}')
 
-        asked_to_recover = list(self.recover.incoming())
+        asked_to_recover = list(self.recover.incoming()) if control_calls_due else []
         if asked_to_recover or in_error:
             # This tick commands nothing; the next one reads the arm the recovery left behind.
             outcome = self._recover(session, arm, brakes, asked_to_recover)
@@ -1615,14 +1623,17 @@ class Robot(pimm.ControlSystem):
         else:
             yield from self._serve_next_request(arm, brakes, goal)
 
-    def _tick(self, session: _DeskSession, arm: _Arm, brakes: _Brakes) -> Iterator[pimm.Command]:
-        self._answer_ready_and_bounds(session, arm, brakes)
+    def _tick(
+        self, session: _DeskSession, arm: _Arm, brakes: _Brakes, control_calls_due: bool
+    ) -> Iterator[pimm.Command]:
+        if control_calls_due:
+            self._answer_ready_and_bounds(session, arm, brakes)
         if not arm.connected:
-            self._serve_without_connection(session, arm, brakes)
+            self._serve_without_connection(session, arm, brakes, control_calls_due)
         elif (reading := arm.read()) is None:
             return
         else:
-            yield from self._serve_connected_arm(session, arm, brakes, *reading)
+            yield from self._serve_connected_arm(session, arm, brakes, control_calls_due, *reading)
         yield arm.limiter.wait()
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
@@ -1633,8 +1644,12 @@ class Robot(pimm.ControlSystem):
             brakes = _Brakes(session, arm, clock, self._brake_after_idle_s)
             self._start(session, arm, brakes)
             yield from self._park_if_connected(arm, brakes)
+            control_calls_due_at = clock.now()
             while not should_stop.value:
-                yield from self._tick(session, arm, brakes)
+                control_calls_due = clock.now() >= control_calls_due_at
+                if control_calls_due:
+                    control_calls_due_at = clock.now() + self._CONTROL_CALL_PERIOD_S
+                yield from self._tick(session, arm, brakes, control_calls_due)
             yield from self._park_if_connected(arm, brakes, at_teardown=True)
 
 
