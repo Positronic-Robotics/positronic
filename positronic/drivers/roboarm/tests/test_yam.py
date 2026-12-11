@@ -2277,12 +2277,16 @@ def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_m
 
 
 def test_the_pairs_bound_a_step_at_the_joints_read_where_the_joints_sent_are_nearer_beside_another_face():
+    # rules-allow: implementation-bound-tests — the stream caps keep a tick shorter than the gap, so no Rig run shows it
     kinematics = YamKinematics()
     measured = RAISED + np.array([0.0, 0.03, 0.0, 0.0, 0.0, 0.0])  # the arm sags, so a fingertip is lower
     body = len(kinematics.clear_shapes) - 1
-    cover = kinematics.clear_shapes[body].cover_m[0]
-    probe = yam._Gaps(kinematics, Obstacles(()), geom.Transform3D.identity, RAISED, measured)
-    sent_at, read_at = (points[0] for points in probe._points(body))
+    shape = kinematics.clear_shapes[body]
+    cover = shape.cover_m[0]
+    sent_at, read_at = (
+        shape.points[0] @ frames.rotations[body].T + frames.origins[body]
+        for frames in (kinematics.clear_bodies(RAISED), kinematics.clear_bodies(measured))
+    )
     # A slab between the two poses of the point: 0.2 mm above the pose read, 0.1 mm below the pose sent
     slab = Box((-1.0, -1.0, read_at[2] + cover + 0.0002), (1.0, 1.0, sent_at[2] - cover - 0.0001))
     gaps = yam._Gaps(kinematics, Obstacles((slab,)), geom.Transform3D.identity, RAISED, measured)
