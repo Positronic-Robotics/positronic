@@ -39,9 +39,11 @@ from positronic.drivers.roboarm.models import (
     YAM_MJCF_PATH,
     bundled_yam_model,
 )
-from positronic.drivers.roboarm.obstacles import NO_OBSTACLES, Box, Obstacles, bounded_step, distances
+from positronic.drivers.roboarm.obstacles import NO_OBSTACLES, Box, Obstacles
+from positronic.drivers.roboarm.tests import yam_obstacle_reference as ref
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
 from positronic.drivers.roboarm.tests.fakes import StopFlag
+from positronic.drivers.roboarm.tests.yam_obstacle_reference import bounded_step, distances
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam import heat as yam_heat
 from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
@@ -273,6 +275,8 @@ class Rig:
         base_pose=None,
         driver: yam.Robot | None = None,
     ):
+        if obstacles.boxes:
+            pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
         self.vendor = FakeYam()
         self.commands = ManualCommandReceiver()
         self.grip = ManualCommandReceiver()
@@ -1931,7 +1935,7 @@ def _gaps(joints: np.ndarray, boxes=(TABLE, RIGHT_WALL), base=geom.Transform3D.i
     kinematics, tips, links = YamKinematics(), [], []
     matrix, shapes = base.as_matrix, kinematics.clear_shapes
     for q in joints:
-        frames = kinematics.clear_bodies(q)
+        frames = ref.clear_bodies(kinematics, q)
         least = [
             (distances((s.points @ r.T + o) @ matrix[:3, :3].T + matrix[:3, 3], boxes)[0].min(axis=1) - s.cover_m).min()
             for s, r, o in zip(shapes, frames.rotations, frames.origins, strict=True)
@@ -2032,27 +2036,67 @@ def test_a_capped_stream_into_the_table_keeps_the_cap_while_the_table_holds_it_b
     rig.loop.close()
 
 
-def test_a_capped_stream_of_fast_moves_near_the_yambox_table_keeps_the_cap_and_the_clearance():
+# The base of the right yambox arm in the world frame
+YAMBOX_BASE = geom.Transform3D(np.array([0.30, -0.305, 0.2935]))
+
+
+def _fast_moves_near_the_yambox_table() -> tuple[np.ndarray, np.ndarray]:
+    """The time and the joints of each command of a capped stream of fast moves of the right yambox arm near its table:
+    moves of 0.12 s to 0.35 s between points from 20 mm under the base frame to 50 mm over it."""
     stream, obstacles = roboarm_cfg.yam_stream.instantiate(), roboarm_cfg.yambox_obstacles.instantiate()
-    accel = stream.max_joint_accel_rad_s2
-    assert accel is not None
-    base = geom.Transform3D(np.array([0.30, -0.305, 0.2935]))
-    rig = Rig(park_after_idle_s=600.0, stream=stream, obstacles=obstacles, base_pose=base)
+    rig = Rig(park_after_idle_s=600.0, stream=stream, obstacles=obstacles, base_pose=YAMBOX_BASE)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
-        # Moves of 0.12 s to 0.35 s between points from 20 mm under the base frame to 50 mm over it
         rng, here, poses = np.random.default_rng(17), start.translation, []
         for _ in range(12):
             there = np.array([rng.uniform(0.2, 0.5), rng.uniform(-0.3, 0.3), rng.uniform(-0.02, 0.05)])
             poses += _line(here, there, start.rotation, rng.uniform(0.12, 0.35))
             here = there
-        times, asked = _timed_stream(rig, [base * pose for pose in poses])
-        assert np.all(np.abs(_accelerations(times, asked)) <= accel * (1 + 1e-6))
-        tips, links = _gaps(asked, boxes=obstacles.boxes, base=base)
-        assert min(tips.min() - obstacles.fingertip_clearance_m, links.min() - obstacles.link_clearance_m) >= -0.001
+        return _timed_stream(rig, [YAMBOX_BASE * pose for pose in poses])
     finally:
         rig.loop.close()
+
+
+def test_a_capped_stream_of_fast_moves_near_the_yambox_table_keeps_the_cap_and_the_clearance():
+    stream, obstacles = roboarm_cfg.yam_stream.instantiate(), roboarm_cfg.yambox_obstacles.instantiate()
+    accel = stream.max_joint_accel_rad_s2
+    assert accel is not None
+    times, asked = _fast_moves_near_the_yambox_table()
+    assert np.all(np.abs(_accelerations(times, asked)) <= accel * (1 + 1e-6))
+    tips, links = _gaps(asked, boxes=obstacles.boxes, base=YAMBOX_BASE)
+    assert min(tips.min() - obstacles.fingertip_clearance_m, links.min() - obstacles.link_clearance_m) >= -0.001
+
+
+# The compiled check and the numpy reference sum in another order, so a step differs by rounding alone
+SAME_STEP_RAD = 1e-9
+
+
+def test_the_compiled_obstacle_check_gives_the_steps_and_the_commands_of_the_numpy_reference(monkeypatch):
+    compiled, gaps, cut = yam._Arm._kept_clear, [], []
+
+    def both(arm, sent, step, cap=None):
+        out = compiled(arm, sent, step, cap)
+        gaps.append(float(np.max(np.abs(out - ref.kept_clear(arm, sent, step, cap)))))
+        cut.append(bool(np.any(out != step)))
+        return out
+
+    monkeypatch.setattr(yam._Arm, '_kept_clear', both)
+    _, asked = _fast_moves_near_the_yambox_table()
+    assert max(gaps) <= SAME_STEP_RAD
+    assert sum(cut) >= 20 and len(cut) - sum(cut) >= 20  # the check cuts some steps and keeps others
+    monkeypatch.setattr(yam._Arm, '_kept_clear', ref.kept_clear)
+    _, by_reference = _fast_moves_near_the_yambox_table()
+    assert by_reference.shape == asked.shape
+    assert np.max(np.abs(by_reference - asked)) <= SAME_STEP_RAD
+
+
+def test_the_least_gap_of_the_compiled_obstacle_check_is_the_least_gap_of_each_point():
+    kinematics, rng = YamKinematics(), np.random.default_rng(3)
+    obstacles = roboarm_cfg.yambox_obstacles.instantiate()
+    check, scene = kinematics.obstacle_check(obstacles, YAMBOX_BASE), ref.Scene(kinematics, obstacles, YAMBOX_BASE)
+    for q in rng.uniform(kinematics.lower, kinematics.upper, (50, 6)):
+        assert check.least_gap(q) == pytest.approx(ref.least_gap(scene, q), abs=1e-12)
 
 
 def test_a_blocking_move_to_a_target_in_an_obstacle_is_refused_at_once_for_the_obstacle(world):
@@ -2123,7 +2167,7 @@ def test_a_fast_move_toward_the_table_slows_with_its_gap(monkeypatch, late_s):
 def test_a_turn_of_the_base_that_carries_the_fingertips_along_an_obstacle_does_not_curve_them_into_it():
     reach = np.array([0.0, 1.6, 1.3, -0.3, 0.0, np.pi / 2])
     kinematics = YamKinematics()
-    frames = kinematics.clear_bodies(reach)
+    frames = ref.clear_bodies(kinematics, reach)
     shapes = kinematics.clear_shapes
     points = np.concatenate([
         s.points @ r.T + o for s, r, o in zip(shapes, frames.rotations, frames.origins, strict=True)
@@ -2280,7 +2324,7 @@ def _on_triangle(a: np.ndarray, b: np.ndarray, c: np.ndarray, spacing: float) ->
 def test_the_clearance_points_cover_every_mesh_face_of_the_arm_at_each_sampled_opening_of_the_fingers(opening):
     kinematics = YamKinematics()
     q = np.array([0.3, 1.2, 0.9, 0.4, -0.5, 0.7])
-    frames = kinematics.clear_bodies(q)
+    frames = ref.clear_bodies(kinematics, q)
     model = mj.MjModel.from_xml_path(package_assets_path(YAM_MJCF_PATH))
     data = mj.MjData(model)
     for name in YAM_JOINT_NAMES:
@@ -2314,14 +2358,14 @@ def test_the_clearance_points_cover_every_mesh_face_of_the_arm_at_each_sampled_o
 
 
 def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_moving_toward_it_faster():
-    """The private `_Gaps` bounds are the safety contract of the broad phase: a bound over a point lets a step hit."""
+    """The `Gaps` bounds of the numpy reference never pass a point: a bound over a point lets a step hit."""
     kinematics, rng = YamKinematics(), np.random.default_rng(0)
     boxes = (TABLE, Box((0.1, -1.0, -1.0), (0.2, 1.0, 1.0)), Box((-0.3, 0.05, -1.0), (-0.25, 0.1, 1.0)))
-    scene = yam._Scene(kinematics, Obstacles(boxes), geom.Transform3D.identity)
+    scene = ref.Scene(kinematics, Obstacles(boxes), geom.Transform3D.identity)
     for trial in range(100):
         q = rng.uniform(kinematics.lower, kinematics.upper)
         measured = q + rng.normal(0, 0.1, 6) if trial % 2 else None
-        gaps = yam._Gaps(scene, q, measured)
+        gaps = ref.Gaps(scene, q, measured)
         bodies, obstacles = gaps.least.shape
         pairs = gaps.pairs(np.array([(b, k) for b in range(bodies) for k in range(obstacles)]))
         assert np.all(gaps.least[pairs.body, pairs.box] <= pairs.gap + 1e-9)
@@ -2329,44 +2373,47 @@ def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_m
             assert np.all(gaps.least_approach(x)[pairs.body, pairs.box] <= gaps.approach(pairs, x) + 1e-9)
         # The approach of each pair is the change of its gap in a small step, at the pose that gave the gap
         x = rng.normal(0, 1e-6, 6)
-        moved = yam._Gaps(scene, q + x, None if measured is None else measured + x)
+        moved = ref.Gaps(scene, q + x, None if measured is None else measured + x)
         error = np.abs(moved.gaps_of(pairs) - pairs.gap - gaps.approach(pairs, x)) / np.linalg.norm(x)
         assert np.quantile(error, 0.99) < 1e-4, 'the approach of a pair is not the change of its gap'
 
 
 def test_no_point_of_the_sphere_of_a_body_is_farther_than_the_reach_from_a_joint_axis():
-    """The keep-clear check bounds how far a step moves a point by ``_REACH_M`` times the turn of the joints."""
+    """The keep-clear check bounds how far a step moves a point by ``REACH_M`` times the turn of the joints."""
     kinematics, rng = YamKinematics(), np.random.default_rng(0)
+    scene = ref.Scene(kinematics, Obstacles(), geom.Transform3D.identity)
     model = mj.MjModel.from_xml_path(package_assets_path(YAM_MJCF_PATH))
     data = mj.MjData(model)
     joints = [model.joint(name).id for name in YAM_JOINT_NAMES]
     farthest = 0.0
     for q in rng.uniform(kinematics.lower, kinematics.upper, (500, 6)):
-        frames = kinematics.clear_bodies(q)
+        frames = ref.clear_bodies(kinematics, q)
         data.qpos[[model.jnt_qposadr[j] for j in joints]] = q
         mj.mj_kinematics(model, data)
-        for shape, rotation, origin in zip(kinematics.clear_shapes, frames.rotations, frames.origins, strict=True):
-            off = rotation @ shape.center + origin - data.xanchor[joints]
+        for center, radius, rotation, origin in zip(
+            scene.centers, scene.radii, frames.rotations, frames.origins, strict=True
+        ):
+            off = rotation @ center + origin - data.xanchor[joints]
             across = off - np.sum(off * data.xaxis[joints], axis=1)[:, None] * data.xaxis[joints]
-            farthest = max(farthest, float(np.max(np.linalg.norm(across, axis=1))) + shape.radius_m)
-    assert farthest <= yam._Arm._REACH_M
+            farthest = max(farthest, float(np.max(np.linalg.norm(across, axis=1))) + radius)
+    assert farthest <= ref.REACH_M
 
 
 def test_a_step_that_the_spheres_keep_clear_has_no_pair_for_the_point_check():
     kinematics, rng = YamKinematics(), np.random.default_rng(1)
     boxes = (Box((-1.0, -1.0, -0.3), (1.0, 1.0, -0.1)), Box((0.8, -1.0, -1.0), (0.9, 1.0, 1.0)))
-    scene = yam._Scene(kinematics, Obstacles(boxes), geom.Transform3D.identity)
-    rate, reach, kept = 0.02, yam._Arm._REACH_M, 0
+    scene = ref.Scene(kinematics, Obstacles(boxes), geom.Transform3D.identity)
+    rate, reach, kept = 0.02, ref.REACH_M, 0
     for _ in range(600):
         q = rng.uniform(kinematics.lower, kinematics.upper)
         measured, step = q + rng.normal(0, 0.02, 6), rng.normal(0, 10 ** rng.uniform(-6, -2), 6)
-        gaps = yam._Gaps(scene, q, measured)
+        gaps = ref.Gaps(scene, q, measured)
         least_approach = gaps.least_approach(step)
         assert np.all(least_approach >= -reach * np.sum(np.abs(step)))
-        if yam._Arm._spheres_keep_clear(gaps.least, rate, step):
+        if ref.spheres_keep_clear(gaps.least, rate, step):
             kept += 1
             # No body comes near enough for the bound of a pair, or to curve into a clearance
-            assert np.all(least_approach >= yam._Gaps.ROUNDING_M - rate * np.maximum(gaps.least, 0.0))
+            assert np.all(least_approach >= ref.Gaps.ROUNDING_M - rate * np.maximum(gaps.least, 0.0))
             assert np.all(gaps.least + least_approach >= 0.5 * reach * np.sum(np.abs(step)) ** 2)
     assert kept > 100
 
@@ -2380,16 +2427,16 @@ def test_the_pairs_bound_a_step_at_the_joints_read_where_the_joints_sent_are_nea
     cover = shape.cover_m[0]
     sent_at, read_at = (
         shape.points[0] @ frames.rotations[body].T + frames.origins[body]
-        for frames in (kinematics.clear_bodies(RAISED), kinematics.clear_bodies(measured))
+        for frames in (ref.clear_bodies(kinematics, RAISED), ref.clear_bodies(kinematics, measured))
     )
     # A slab between the two poses of the point: 0.2 mm above the pose read, 0.1 mm below the pose sent
     slab = Box((-1.0, -1.0, read_at[2] + cover + 0.0002), (1.0, 1.0, sent_at[2] - cover - 0.0001))
-    scene = yam._Scene(kinematics, Obstacles((slab,)), geom.Transform3D.identity)
-    gaps = yam._Gaps(scene, RAISED, measured)
+    scene = ref.Scene(kinematics, Obstacles((slab,)), geom.Transform3D.identity)
+    gaps = ref.Gaps(scene, RAISED, measured)
     pairs = gaps.pairs(np.array([(body, 0)]))
     of_point = pairs.point == pairs.point[0]
     step = np.array([0.0, -0.001, 0.0, 0.0, 0.0, 0.0])  # lifts the point 0.3 mm
-    after = yam._Gaps(scene, RAISED + step, measured + step)
+    after = ref.Gaps(scene, RAISED + step, measured + step)
     assert after.gaps_of(pairs)[of_point].min() < 0, 'the step must lift the point read into the slab'
     assert np.min(pairs.gap[of_point] + gaps.approach(pairs, step)[of_point]) < 0, 'no pair bounds the pose read'
 
