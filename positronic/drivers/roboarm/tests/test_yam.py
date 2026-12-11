@@ -2764,6 +2764,27 @@ def test_a_turn_holds_once_the_stream_stops(caplog):
         rig.loop.close()
 
 
+# Out of reach: behind the base, and ahead
+@pytest.mark.parametrize('there', [np.array([-0.12, -0.10, 0.55]), np.array([1.0, 0.0, 0.30])], ids=['behind', 'ahead'])
+def test_a_followed_pose_holds_once_the_stream_stops(there):
+    rig = Rig(park_after_idle_s=60.0)  # no idle park in the 3 s
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        # The target jumps out of reach, and the stream stops far ahead of the arm
+        _stream_poses(rig, _line(start.translation, there, start.rotation, 0.05))
+        sent = len(rig.vendor.targets)
+        rig.tick(3.0)
+        held = _asked(rig)[sent:]
+        # The arm misses the target from the first command, so a search finds it out of reach about `turn_after_s` after
+        # the last command. The follow then holds, and brakes from the speed cap within the acceleration cap
+        brake_s = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S / DEFAULT_STREAM.max_joint_accel_rad_s2
+        still = int(np.ceil((DEFAULT_STREAM.turn_after_s + brake_s) * yam._CONTROL_HZ)) + 1
+        assert np.ptp(held[still:], axis=0).max() < 1e-9, 'the arm moved on toward the last target with no command'
+    finally:
+        rig.loop.close()
+
+
 def test_a_turn_that_a_search_finds_after_the_stream_stops_holds(caplog, monkeypatch):
     # rules-allow: implementation-bound-tests — the search of the driver runs no slower than one step a tick
     ik_steps = YamKinematics.ik_steps
