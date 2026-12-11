@@ -22,7 +22,8 @@ class YamState(State, pimm.shared_memory.NumpySMAdapter):
     GUARD = GuardSlots(STATUS_OFFSET + 1, 6)
     TEMP_MOS_OFFSET = GUARD.end  # 6 joint motors, then the gripper motor
     TEMP_ROTOR_OFFSET = TEMP_MOS_OFFSET + 7
-    TOTAL = TEMP_ROTOR_OFFSET + 7
+    JOINT_LIMIT_MARGIN_OFFSET = TEMP_ROTOR_OFFSET + 7
+    TOTAL = JOINT_LIMIT_MARGIN_OFFSET + 1
 
     def __init__(self):
         super().__init__(shape=(YamState.TOTAL,), dtype=np.dtype(np.float32))
@@ -57,6 +58,11 @@ class YamState(State, pimm.shared_memory.NumpySMAdapter):
         rotor = self.array[YamState.TEMP_ROTOR_OFFSET : YamState.TEMP_ROTOR_OFFSET + 7].copy()
         return None if np.isnan(mos).any() else MotorTemperatures(mos=mos, rotor=rotor)
 
+    @property
+    def joint_limit_margin(self) -> float | None:
+        margin = float(self.array[YamState.JOINT_LIMIT_MARGIN_OFFSET])
+        return None if np.isnan(margin) else margin
+
     def encode(
         self,
         q: np.ndarray,
@@ -65,6 +71,7 @@ class YamState(State, pimm.shared_memory.NumpySMAdapter):
         status: RobotStatus,
         guard: GuardReport | None,
         temperatures: MotorTemperatures | None = None,
+        joint_limit_margin: float | None = None,
     ):
         self.array[YamState.Q_OFFSET : YamState.Q_OFFSET + 6] = q
         self.array[YamState.DQ_OFFSET : YamState.DQ_OFFSET + 6] = dq
@@ -75,3 +82,4 @@ class YamState(State, pimm.shared_memory.NumpySMAdapter):
         mos, rotor = (np.nan, np.nan) if temperatures is None else (temperatures.mos, temperatures.rotor)
         self.array[YamState.TEMP_MOS_OFFSET : YamState.TEMP_MOS_OFFSET + 7] = mos
         self.array[YamState.TEMP_ROTOR_OFFSET : YamState.TEMP_ROTOR_OFFSET + 7] = rotor
+        self.array[YamState.JOINT_LIMIT_MARGIN_OFFSET] = np.nan if joint_limit_margin is None else joint_limit_margin

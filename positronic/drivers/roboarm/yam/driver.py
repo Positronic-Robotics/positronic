@@ -800,7 +800,9 @@ class _Arm(DriverRun[command.CommandType]):
             self._guard.record_depth(q)
         report = None if self._guard is None else self._guard.report
         temperatures = MotorTemperatures(obs[_TEMP_MOS], obs[_TEMP_ROTOR]) if _TEMP_MOS in obs else None
-        self.state.encode(q, obs[_JOINT_VEL], self._base_pose * self._kin.fk(q), status, report, temperatures)
+        lower, upper = self._joint_range
+        margin = float(np.min(np.minimum(q - lower, upper - q)))
+        self.state.encode(q, obs[_JOINT_VEL], self._base_pose * self._kin.fk(q), status, report, temperatures, margin)
         # rules-allow: swallowed-error — in shutdown a failed report must not stop the park
         try:
             self.out.emit(self.state)

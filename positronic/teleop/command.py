@@ -44,6 +44,8 @@ class PageState:
     chosen: str | None = None
     # A sample that tracks a controller came within the silence limit of the service
     tracked: bool = False
+    # The controllers whose arm the limit cue of the session marks: the headset page buzzes each one
+    cued: tuple[str, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
         """The page state as JSON values."""
@@ -136,7 +138,14 @@ class _Headset(pimm.ControlSystem):
         self.view.emit(self._service.view(camera=not self._text_only, task=not self._task_hidden))
         state, cameras = self._service.state(), self._service.cameras()
         page_state = PageState(
-            state.phase, state.control, cameras.names, cameras.live, cameras.shown, cameras.chosen, state.tracked
+            state.phase,
+            state.control,
+            cameras.names,
+            cameras.live,
+            cameras.shown,
+            cameras.chosen,
+            state.tracked,
+            state.cued,
         )
         self.page_state.emit(page_state.to_json())
 

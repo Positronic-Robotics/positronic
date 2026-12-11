@@ -392,7 +392,7 @@ class WebXR(pimm.ControlSystem):
                             with a ``webrtc`` field carries a WebRTC setup message of the video
                             (``positronic.drivers.webrtc``), in both directions
     - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
-    - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`
+    - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`, `/limit-buzz.js`
 
     Parameters
     - port: TCP port to bind. With 0, ``run`` binds a free port and sets ``port`` to it.
@@ -511,7 +511,7 @@ class WebXR(pimm.ControlSystem):
 
         scripts = ['three.min.js', 'webxr-button.js', 'core.js']
         if self.frontend is Frontend.HEADSET:
-            scripts += ['video-player.js', 'webrtc-video.js', 'quest-trigger.js', 'press-count.js']
+            scripts += ['video-player.js', 'webrtc-video.js', 'quest-trigger.js', 'press-count.js', 'limit-buzz.js']
         for script in scripts:
             app.get(f'/{script}')(self._file_route(utils.package_assets_path(f'assets/webxr/{script}')))
 

@@ -133,6 +133,7 @@ def test_a_server_on_a_taken_port_fails_as_it_starts():
         '/webrtc-video.js',
         '/quest-trigger.js',
         '/press-count.js',
+        '/limit-buzz.js',
     ],
 )
 def test_the_headset_page_is_served_from_any_working_directory(tmp_path, monkeypatch, route):
