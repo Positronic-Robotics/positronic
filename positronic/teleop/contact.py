@@ -224,6 +224,9 @@ class ContactSense:
         if target is None:
             self._forget_lag()
             return False, 0.0
+        # A pause longer than the window leaves no frame to tell that a block held, so the hold starts again
+        if self._positions and now - self._positions[-1][0] > self.window_sec:
+            self._forget_lag()
         position = np.asarray(position, dtype=np.float64)
         self._positions.append((now, position))
         while self._positions[0][0] < now - self.APPROACH_SEC:

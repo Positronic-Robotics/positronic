@@ -384,6 +384,14 @@ def test_a_frame_with_no_target_or_with_control_off_forgets_the_block_and_the_la
     assert _start_frames_of(second) == [LAG_HOLD_FRAMES]
 
 
+def test_a_block_before_a_pause_longer_than_the_window_starts_no_lag_contact_and_one_after_it_needs_a_new_hold():
+    sense = _sense()
+    before = _lag_updates(sense, _lags(PRESS, 0.2))
+    after = _lag_updates(sense, _lags(PRESS, 1.0), start=2.0)
+    assert _start_frames_of(before) == []
+    assert _start_frames_of(after) == [LAG_HOLD_FRAMES]
+
+
 def test_a_lag_contact_within_the_gap_after_a_force_buzz_gives_no_buzz_and_one_after_the_gap_buzzes():
     sense = _sense()
     pushes = FREE + _hold(12.0, 0.3)
