@@ -11,6 +11,7 @@ Run many cases and print what the judge found: ``uv run --locked python -m posit
 import argparse
 import dataclasses
 import functools
+import gc
 import json
 import logging
 import multiprocessing
@@ -18,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 import numpy as np
 
@@ -26,7 +27,8 @@ import pimm
 from pimm.tests.testing import MockClock, wire_call
 from positronic import geom
 from positronic.drivers.faults import DeviceFault
-from positronic.drivers.roboarm import RobotStatus, State, command
+from positronic.drivers.roboarm import BoxSide, GuardReport, RobotStatus, State, command
+from positronic.drivers.roboarm.tests import reach_return
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Nearest, Source, Verdict, judge
 from positronic.drivers.roboarm.yam import driver as yam
@@ -52,9 +54,9 @@ CHAIN_LIMITS = JOINT_RANGES + np.array([-0.15, 0.15])
 RIGHT_MOUNT = geom.Transform3D(np.array([0.30, -0.305, 0.3125]))
 LEFT_MOUNT = geom.Transform3D(np.array([0.30, 0.305, 0.3125]))
 DESK_Z = 0.30  # the desk top of the bimanual YAM station
-# The sides of the work space of the right arm: the mid plane between the two arms, and the desk top
-MID_PLANE = HalfSpace('mid_plane', (0.0, -1.0, 0.0), 0.0)
-DESK_TOP = HalfSpace('desk', (0.0, 0.0, 1.0), -DESK_Z)
+# The sides of the work space of the right arm: the mid plane between the two arms, at its left, and the desk top
+MID_PLANE = HalfSpace(BoxSide.LEFT.value, (0.0, -1.0, 0.0), 0.0)
+DESK_TOP = HalfSpace(BoxSide.DESK.value, (0.0, 0.0, 1.0), -DESK_Z)
 RIGHT_ARM_SIDES = (MID_PLANE, DESK_TOP)
 SAG_JOINT = 1  # joint 2 carries the arm against gravity
 
@@ -71,6 +73,7 @@ class Faults:
     stop_at_s: float | None = None  # the control loop stops this long after the start move, as after an e-stop press
     late_tick_rate: float = 0.0  # the part of the ticks of the driver that come late
     late_tick_s: float = 0.05  # how late a late tick comes
+    late_tick_max_s: float | None = None  # a late tick comes ``late_tick_s`` to this late; None: ``late_tick_s``
 
 
 class _ControlLoop:
@@ -164,13 +167,18 @@ class Case:
 
 @dataclass
 class Trace:
-    """Each command that the chain got: when, the command (6 joints and the open width), and where the arm was."""
+    """Each command that the chain got: when, the command (6 joints and the open width), and where the arm was. The
+    clock time at which the case starts, the report of the guard in the last state that the driver published, and the
+    last arm meta."""
 
     case: Case
     times: np.ndarray
     sent: np.ndarray
     where: np.ndarray
+    start_s: float
     answers: list[MoveStatus | Exception] = field(default_factory=list)
+    guard: GuardReport | None = None
+    arm_meta: dict[str, Any] | None = None
 
 
 def random_faults(rng: np.random.Generator, duration_s: float) -> Faults:
@@ -248,6 +256,78 @@ def random_case(
     return Case(seed, tuple(steps), random_faults(rng, duration_s), duration_s)
 
 
+# The return into reach: the right arm holds ``HOLD_XYZ``, gets targets at ``FAR_XYZ``, which it cannot reach, then
+# ``RETURN_XYZ``, about 0.8 rad of joint 1 from the held joints. Each point is in the base frame, with the grip down.
+HOLD_XYZ = (0.35, -0.15, 0.12)
+FAR_XYZ = (0.95, 0.0, 0.15)
+RETURN_XYZ = (0.35, 0.15, 0.12)
+# The return into reach by a turn: targets at ``HOLD_XYZ`` with the grip down, turned about the vertical by each angle.
+# Joint 6 holds the first turn near the end of its range. No posture reaches the second. Joint 6 reaches the third
+# only the long way round.
+HOLD_TURN_RAD, FAR_TURN_RAD, RETURN_TURN_RAD = -0.75, -2.0, -3.0
+# How far past its range a joint target of a policy takes joint 1
+PAST_RANGE_RAD = 0.3
+
+
+def grip_down(xyz: tuple[float, float, float], turn_rad: float = 0.0) -> geom.Transform3D:
+    """The pose at ``xyz`` in the base frame of the right arm, with the grip down and turned by ``turn_rad`` about the
+    vertical."""
+    down = geom.Rotation.from_euler([0.0, 0.0, turn_rad]) * geom.Rotation.from_euler([np.pi, 0.0, 0.0])
+    return geom.Transform3D(np.array(xyz), down)
+
+
+def _streamed_case(
+    timing: reach_return.Timing, held: command.CommandType, far: command.CommandType, back: command.CommandType
+) -> Case:
+    steps = tuple(
+        Step(t, Kind.JOINTS if isinstance(cmd, command.JointPosition) else Kind.POSE, cmd)
+        for t, cmd in timing.stream(held, far, back)
+    )
+    return Case(0, steps, Faults(), timing.duration_s)
+
+
+def reach_return_case(
+    hold_s: float = 2.0, refused_s: float = 3.0, return_s: float = 2.0, rate_hz: float = 30.0
+) -> Case:
+    """Pose targets at ``rate_hz``: ``HOLD_XYZ`` for ``hold_s``, ``FAR_XYZ`` for ``refused_s``, then ``RETURN_XYZ``
+    for ``return_s``."""
+    held, far, back = (
+        command.CartesianPosition(RIGHT_MOUNT * grip_down(xyz)) for xyz in (HOLD_XYZ, FAR_XYZ, RETURN_XYZ)
+    )
+    return _streamed_case(reach_return.Timing(hold_s, refused_s, return_s, rate_hz), held, far, back)
+
+
+def turn_return_case(timing: reach_return.Timing) -> Case:
+    """Pose targets at ``HOLD_XYZ``: turned by ``HOLD_TURN_RAD``, by ``FAR_TURN_RAD``, then by ``RETURN_TURN_RAD``."""
+    held, far, back = (
+        command.CartesianPosition(RIGHT_MOUNT * grip_down(HOLD_XYZ, turn))
+        for turn in (HOLD_TURN_RAD, FAR_TURN_RAD, RETURN_TURN_RAD)
+    )
+    return _streamed_case(timing, held, far, back)
+
+
+def return_joints() -> tuple[np.ndarray, np.ndarray]:
+    """The joints that put the grip at ``HOLD_XYZ`` and the joints in the same posture at ``RETURN_XYZ``."""
+    kin = YamKinematics()
+    held = kin.ik(grip_down(HOLD_XYZ), np.array([0.0, 1.0, 1.0, 0.0, 0.0, 0.0]), *JOINT_RANGES.T)
+    back = None if held is None else kin.ik(grip_down(RETURN_XYZ), held, *JOINT_RANGES.T)
+    if held is None or back is None:
+        raise ValueError(f'the right arm reaches no joints at {HOLD_XYZ} or {RETURN_XYZ}')
+    return held, back
+
+
+def joint_return_case(
+    timing: reach_return.Timing, far_joint_1_rad: float = JOINT_RANGES[0, 0] - PAST_RANGE_RAD
+) -> Case:
+    """Joint targets, as a policy with joint output sends them: the joints at ``HOLD_XYZ``, the same joints with joint
+    1 at ``far_joint_1_rad``, then the joints at ``RETURN_XYZ``. The default takes joint 1 ``PAST_RANGE_RAD`` under its
+    range, away from the other arm."""
+    held, back = return_joints()
+    far = held.copy()
+    far[0] = far_joint_1_rad
+    return _streamed_case(timing, *(command.JointPosition(q) for q in (held, far, back)))
+
+
 class _Run:
     """The driver on its ports, on a mock clock."""
 
@@ -258,13 +338,15 @@ class _Run:
         self.commands = ManualCommandReceiver()
         self.grip = ManualCommandReceiver()
         self.states = RecordingEmitter()
+        self.arm_metas = RecordingEmitter()
         self.driver = yam.Robot(connect=lambda channel, sim, compensation: self.chain, **robot_kwargs)
         self.driver.commands._bind(self.commands)
         self.driver.target_grip._bind(self.grip)
         self.driver.idle_park_on._bind(ManualCommandReceiver())
         self.driver.gripper_force_cap_n._bind(ManualCommandReceiver())
         self.driver.state._bind(self.states, clock=self.clock)
-        for port in (self.driver.grip, self.driver.robot_meta, self.driver.arm_meta):
+        self.driver.arm_meta._bind(self.arm_metas, clock=self.clock)
+        for port in (self.driver.grip, self.driver.robot_meta):
             port._bind(RecordingEmitter(), clock=self.clock)
         self.caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](self.driver)
         wire_call(world, self.caller, self.driver.sync_move)
@@ -284,8 +366,11 @@ class _Run:
             return 0.0
         if not isinstance(wait, pimm.Sleep):
             return 0.0
-        late = self.rng.random() < self.faults.late_tick_rate
-        return wait.seconds + (self.faults.late_tick_s if late else 0.0)
+        if self.rng.random() >= self.faults.late_tick_rate:
+            return wait.seconds
+        if self.faults.late_tick_max_s is None:
+            return wait.seconds + self.faults.late_tick_s
+        return wait.seconds + float(self.rng.uniform(self.faults.late_tick_s, self.faults.late_tick_max_s))
 
     def tick(self) -> None:
         """Run the driver to its next sleep, and advance the clock past it."""
@@ -327,6 +412,24 @@ class _Run:
             return exc
 
 
+P = ParamSpec('P')
+T = TypeVar('T')
+
+
+def collect_after(run: Callable[P, T]) -> Callable[P, T]:
+    """Free the driver of each run at once. The driver and its ports form reference cycles that hold MuJoCo models,
+    and the garbage collector frees a cycle in a large process too late: the models fill the memory first."""
+
+    @functools.wraps(run)
+    def collected(*args: P.args, **kwargs: P.kwargs) -> T:
+        result = run(*args, **kwargs)
+        gc.collect()
+        return result
+
+    return collected
+
+
+@collect_after
 def run_case(case: Case, **robot_kwargs: Any) -> Trace:
     """Run ``case`` through a ``yam.Robot`` built with ``robot_kwargs``, then stop the driver, which parks the arm."""
     answers: list[MoveStatus | Exception] = []
@@ -346,7 +449,31 @@ def run_case(case: Case, **robot_kwargs: Any) -> Trace:
         run.stop.stopped = True
         run.run_for(60.0)
     chain = run.chain
-    return Trace(case, np.array(chain.times), np.array(chain.sent), np.array(chain.where), answers)
+    states = [state for _, state in run.states.emitted if isinstance(state, State)]
+    guard = states[-1].guard if states else None
+    arm_meta = run.arm_metas.emitted[-1][1] if run.arm_metas.emitted else None
+    times, sent, where = np.array(chain.times), np.array(chain.sent), np.array(chain.where)
+    return Trace(case, times, sent, where, start, answers, guard, arm_meta)
+
+
+@dataclass(frozen=True)
+class JointMotion:
+    """The commanded joints between ticks: the time from the case start, and the largest speed and acceleration over
+    the joints."""
+
+    times: np.ndarray
+    speed_rad_s: np.ndarray
+    accel_rad_s2: np.ndarray
+
+
+def commanded_motion(trace: Trace, from_s: float) -> JointMotion:
+    """The motion of the joints that the driver sent from ``from_s`` after the case start to the case end."""
+    t = trace.times - trace.start_s
+    inside = (t >= from_s) & (t <= trace.case.duration_s)
+    t, q = t[inside], trace.sent[inside, :6]
+    velocity = np.diff(q, axis=0) / np.diff(t)[:, None]
+    accel = np.diff(velocity, axis=0) / np.diff(t)[1:, None]
+    return JointMotion(t[2:], np.max(np.abs(velocity[1:]), axis=1), np.max(np.abs(accel), axis=1))
 
 
 def judge_trace(trace: Trace, model: MenagerieYam, sides: tuple[HalfSpace, ...] = RIGHT_ARM_SIDES) -> Verdict:

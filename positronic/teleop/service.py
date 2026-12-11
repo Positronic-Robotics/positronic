@@ -117,8 +117,8 @@ class ButtonMap:
       is Give up.
     - The trigger: the grip.
 
-    It reads only ``buttons``: the left controller reads only X, because the headset page uses its Y. A press is a step
-    of the press count of the button, and a hold is a value at ``hold_threshold`` or above for ``hold_sec``.
+    It reads only ``buttons``. A press is a step of the press count of the button, and a hold is a value at
+    ``hold_threshold`` or above for ``hold_sec``.
     """
 
     def __init__(
@@ -244,8 +244,8 @@ class TrialState:
     heads_ups: int
 
 
-# The use of Y on the left controller, at the bottom of the view
-CAMERA_HINT = 'Y: next camera. Hold Y: panel'
+# The use of Y and the stick on the left controller, at the bottom of the view
+CAMERA_HINT = 'Y: next camera. Hold Y: panel. Left stick: recenter'
 # The width of the column of the view that shows the other cameras of the session, half the width of the main camera
 OTHERS_WIDTH = VIEW_SIZE[0] // 2
 
@@ -379,6 +379,7 @@ class TeleopService:
         self.silence_limit = silence_limit
         self._buttons = {
             RIGHT: ButtonMap(hold_sec, hold_threshold),
+            # The headset page uses Y and the stick of the left controller
             LEFT: ButtonMap(hold_sec, hold_threshold, (Button.X,)),
         }
         self._changed = threading.Condition()
@@ -1095,7 +1096,8 @@ class TeleopSession(Session):
         client_stack: dict[str, Any],
         on_close: Callable[[], None],
     ):
-        super().__init__(client_stack)
+        # Each H.264 frame must reach the decoder in the order the client encoded it.
+        super().__init__(client_stack, max_in_flight=1)
         self._service = service
         self._cameras = settings.cameras
         self._on_close = on_close
