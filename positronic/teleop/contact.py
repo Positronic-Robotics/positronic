@@ -34,9 +34,10 @@ class ContactSense:
 
     A change of the force on the gripper by more than ``force`` newtons from the oldest frame that is not older than
     ``window_sec`` seconds starts a contact, if the change from that frame is still at least ``force`` ``hold_sec``
-    seconds later. So a slow drift and a short spike of the force estimate do not count. A stream slower than one frame
-    in each window does not buzz. A frame with an all-zero wrench or a force that is not finite does not count. The
-    contact ends when the change within the window falls below half of ``force``. A change that brings the force nearer
+    seconds later, and the change does not fall below half of ``force`` in the time between. So a slow drift and a
+    short spike of the force estimate do not count. A stream slower than one frame in each window does not buzz. A
+    frame with an all-zero wrench or a force that is not finite does not count. The contact ends when the change within
+    the window falls below half of ``force``. A change that brings the force nearer
     to the force before the last contact is a release, not a start.
 
     A contact gives a buzz only ``gap_sec`` or more after the last buzz, and ``after_error_sec`` or more after the last
@@ -136,7 +137,11 @@ class ContactSense:
     def _hold(
         self, now: float, force: np.ndarray, change: float, crossed_at: float, before: np.ndarray
     ) -> ContactUpdate:
-        """Start a contact if the change from ``before`` is still at least ``force`` ``hold_sec`` after the crossing."""
+        """Start a contact if the change from ``before`` is still at least ``force`` ``hold_sec`` after the crossing,
+        and did not fall below half of ``force`` in the time between."""
+        if np.linalg.norm(force - before) < self.force / 2:
+            self._crossing = None
+            return ContactUpdate(ContactChange.NONE, change, non_finite_force=False)
         if now - crossed_at < self.hold_sec:
             return ContactUpdate(ContactChange.NONE, change, non_finite_force=False)
         self._crossing = None

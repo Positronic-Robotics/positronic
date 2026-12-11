@@ -98,6 +98,16 @@ def test_a_spike_shorter_than_the_hold_time_starts_no_contact_and_a_push_that_ho
     assert _start_frames(_sense(), pushes) == [push + HOLD_FRAMES]
 
 
+def test_two_spikes_one_hold_time_apart_start_no_contact():
+    pushes = FREE + [12.0] + [0.0] * (HOLD_FRAMES - 1) + [12.0] + _hold(0.0, 1.0)
+    assert _start_frames(_sense(), pushes) == []
+
+
+def test_a_dip_of_a_push_that_stays_above_half_the_limit_still_starts_a_contact():
+    pushes = FREE + [12.0] + [6.0] * 3 + _hold(12.0, 0.5)
+    assert _start_frames(_sense(), pushes) == [len(FREE) + HOLD_FRAMES]
+
+
 @pytest.mark.parametrize(('held', 'starts'), [(10.0, [len(FREE) + HOLD_FRAMES]), (9.9, [])])
 def test_a_contact_starts_only_when_the_change_is_still_at_least_the_limit_after_the_hold_time(held, starts):
     assert _start_frames(_sense(), FREE + [12.0] + _hold(held, 0.5)) == starts

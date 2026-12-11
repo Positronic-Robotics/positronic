@@ -150,7 +150,8 @@ only the user at the screen has the sound output.
 
 With `--contact_force=<newtons>`, the Quest controller of an arm under control buzzes when a contact of the arm starts:
 the force on the gripper changes by more than `contact_force` within `--contact_window_sec` (0.3 s by default), and the
-change is still at least `contact_force` `--contact_hold_sec` later (0.15 s by default). The force estimate of the
+change is still at least `contact_force` `--contact_hold_sec` later (0.15 s by default), and does not fall below half of
+`contact_force` in the time between. The force estimate of the
 Franka drifts slowly with the pose and the speed of the arm, so only a fast change counts. When the arm accelerates, the
 estimate changes by about 10 N for a short time, so a change that does not hold gives no buzz. A push that holds gives
 one buzz. A release gives no buzz: it is a change that brings the force nearer to the force before the last contact.
