@@ -1563,33 +1563,11 @@ class Robot(pimm.ControlSystem):
                 raise RuntimeError(f'the arm rejects every move, and its fault stays: {arm.safe_inputs.why_not_clear}')
             call.set_result(None)
 
-    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
-        safe_inputs = _SafeInputs(self._ip, self._desk_credentials)
-        session = _DeskSession(self._ip, self._desk_credentials)
-        with session, safe_inputs, self._arm(should_stop, clock, safe_inputs) as arm:
-            self.recovery_step.emit(RecoveryStep.IDLE)
-            brakes = _Brakes(session, arm, clock, self._brake_after_idle_s)
-            self._start(session, arm, brakes)
-            yield from self._park_if_connected(arm, brakes)
-            while not should_stop.value:
-                yield from self._tick(session, arm, brakes)
-            yield from self._park_if_connected(arm, brakes, at_teardown=True)
-
     @staticmethod
     def _park_if_connected(arm: _Arm, brakes: _Brakes, *, at_teardown: bool = False) -> Iterator[pimm.Command]:
         if arm.connected:
             with brakes.opened():
                 yield from arm.park(at_teardown=at_teardown)
-
-    def _tick(self, session: _DeskSession, arm: _Arm, brakes: _Brakes) -> Iterator[pimm.Command]:
-        self._answer_ready_and_bounds(session, arm, brakes)
-        if not arm.connected:
-            self._serve_without_connection(session, arm, brakes)
-        elif (reading := arm.read()) is None:
-            return
-        else:
-            yield from self._serve_connected_arm(session, arm, brakes, *reading)
-        yield arm.limiter.wait()
 
     def _answer_ready_and_bounds(self, session: _DeskSession, arm: _Arm, brakes: _Brakes) -> None:
         for call in self.ready.incoming():
@@ -1602,6 +1580,19 @@ class Robot(pimm.ControlSystem):
         arm.refuse_moves()
         if asked_to_recover := list(self.recover.incoming()):
             self._recover(session, arm, brakes, asked_to_recover)
+
+    @staticmethod
+    def _serve_next_request(arm: _Arm, brakes: _Brakes, goal: pf.Goal) -> Iterator[pimm.Command]:
+        """Make the move that the next request asks for. With no request, close the brakes once the arm is idle."""
+        asked, receipt = arm.next_request()
+        if isinstance(asked, pimm.calls.Call):
+            with brakes.opened():
+                yield from arm.sync_move(asked, receipt)
+        elif asked is not None:
+            with brakes.opened(), log_failure(asked):
+                arm.command_target(arm.to_joints(asked), asked.mode, receipt=receipt)
+        else:
+            brakes.close_if_idle(goal)
 
     def _serve_connected_arm(
         self, session: _DeskSession, arm: _Arm, brakes: _Brakes, st: pf.State, goal: pf.Goal
@@ -1624,18 +1615,27 @@ class Robot(pimm.ControlSystem):
         else:
             yield from self._serve_next_request(arm, brakes, goal)
 
-    @staticmethod
-    def _serve_next_request(arm: _Arm, brakes: _Brakes, goal: pf.Goal) -> Iterator[pimm.Command]:
-        """Make the move that the next request asks for. With no request, close the brakes once the arm is idle."""
-        asked, receipt = arm.next_request()
-        if isinstance(asked, pimm.calls.Call):
-            with brakes.opened():
-                yield from arm.sync_move(asked, receipt)
-        elif asked is not None:
-            with brakes.opened(), log_failure(asked):
-                arm.command_target(arm.to_joints(asked), asked.mode, receipt=receipt)
+    def _tick(self, session: _DeskSession, arm: _Arm, brakes: _Brakes) -> Iterator[pimm.Command]:
+        self._answer_ready_and_bounds(session, arm, brakes)
+        if not arm.connected:
+            self._serve_without_connection(session, arm, brakes)
+        elif (reading := arm.read()) is None:
+            return
         else:
-            brakes.close_if_idle(goal)
+            yield from self._serve_connected_arm(session, arm, brakes, *reading)
+        yield arm.limiter.wait()
+
+    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
+        safe_inputs = _SafeInputs(self._ip, self._desk_credentials)
+        session = _DeskSession(self._ip, self._desk_credentials)
+        with session, safe_inputs, self._arm(should_stop, clock, safe_inputs) as arm:
+            self.recovery_step.emit(RecoveryStep.IDLE)
+            brakes = _Brakes(session, arm, clock, self._brake_after_idle_s)
+            self._start(session, arm, brakes)
+            yield from self._park_if_connected(arm, brakes)
+            while not should_stop.value:
+                yield from self._tick(session, arm, brakes)
+            yield from self._park_if_connected(arm, brakes, at_teardown=True)
 
 
 if __name__ == '__main__':
