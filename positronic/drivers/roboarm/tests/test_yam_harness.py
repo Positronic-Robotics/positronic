@@ -19,6 +19,7 @@ from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.guard import YamGuard
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
+from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM
 
 CASES = int(os.environ.get('YAM_HARNESS_CASES', '8'))
 # The grip point of the bundled YAM model (``GRIPPER_SITE``) in the ``link_6`` frame of the Menagerie model
@@ -115,7 +116,7 @@ def test_a_random_case_sends_only_finite_joints_inside_the_joint_ranges(seed, ju
 
 # The speed and acceleration caps of a streamed target
 JOINT_SPEED_CAP_RAD_S = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S
-JOINT_ACCEL_CAP_RAD_S2 = yam._Arm._MAX_STREAMED_JOINT_ACCEL_RAD_S2
+JOINT_ACCEL_CAP_RAD_S2 = DEFAULT_STREAM.max_joint_accel_rad_s2
 # A joint takes at least 0.25 s from rest to the speed cap
 JOINT_ACCEL_BOUND_RAD_S2 = JOINT_SPEED_CAP_RAD_S / 0.25
 REFUSED_FROM_S = 2.0
@@ -163,10 +164,10 @@ def _record_stream_steps(monkeypatch) -> list[_StreamStep]:
     steps, changed = [], []
     step_toward, guard_step = yam._Arm.command_step_toward, YamGuard.step
 
-    def recorded(arm, target, grip, receipt=None):
+    def recorded(arm, target, grip, receipt=None, top=None):
         sent, from_s, ramped = arm._setpoint.q.copy(), arm._sent_at, arm._ramping
         changed.clear()
-        step_toward(arm, target, grip, receipt)
+        step_toward(arm, target, grip, receipt, top)
         taken = arm._setpoint.q.copy()
         steps.append(_StreamStep(from_s, arm._sent_at, sent, taken, np.array(target), ramped, any(changed)))
 

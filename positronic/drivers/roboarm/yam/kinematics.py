@@ -29,7 +29,7 @@ FOLLOW_MAX_STEP_RAD = 0.05
 REACH_STEP_RAD = 1e-4
 REACH_FOLLOWS = 40
 # `YamKinematics.reach_steps` and `YamKinematics.ik_steps` yield their work in LM steps of `site_pose_steps`. A follow
-# takes about as long as FOLLOW_STEPS of them, and the check of an IK answer about CHECK_STEPS.
+# of FOLLOW_ITERATIONS takes about as long as FOLLOW_STEPS of them, and the check of an IK answer about CHECK_STEPS.
 FOLLOW_STEPS = 7
 CHECK_STEPS = 4
 
@@ -85,8 +85,16 @@ class YamKinematics:
         mj.mj_jacSite(model, data, jacobian[:3], jacobian[3:], site)
         return error, jacobian[:, self._dof_ids]
 
-    def follow(self, target: geom.Transform3D, seed: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
-        """The joints a few damped least squares steps from ``seed`` toward ``target``, inside ``[lower, upper]``.
+    def follow(
+        self,
+        target: geom.Transform3D,
+        seed: np.ndarray,
+        lower: np.ndarray,
+        upper: np.ndarray,
+        iterations: int = FOLLOW_ITERATIONS,
+    ) -> np.ndarray:
+        """The joints ``iterations`` damped least squares steps from ``seed`` toward ``target``, inside
+        ``[lower, upper]``.
 
         A joint at a limit that a step pushes further is locked for that step, and the other joints take its share.
         An unreachable target gives the nearest pose these steps find. The steps never leave the posture of ``seed``
@@ -96,7 +104,7 @@ class YamKinematics:
         weight = np.array([1.0, 1.0, 1.0, FOLLOW_ROT_WEIGHT, FOLLOW_ROT_WEIGHT, FOLLOW_ROT_WEIGHT])
         position, quat = target.translation, target.rotation.as_quat
         q = np.array(seed, dtype=np.float64)
-        for _ in range(FOLLOW_ITERATIONS):
+        for _ in range(iterations):
             error, jacobian = self._site_error(position, quat, q)
             error, jacobian = weight * error, weight[:, None] * jacobian
 
