@@ -11,7 +11,7 @@ from positronic.teleop.contact import ContactChange, ContactSense, ContactUpdate
 OFFSET = np.array([3.0, -2.0, 5.0, 0.1, 0.2, 0.3])
 # The time between two frames, near the 100 Hz of the frames of a session. A power of two keeps the instants exact.
 STEP_SEC = 2.0**-7
-TUNING = {'window_sec': 0.3, 'hold_sec': 0.15, 'gap_sec': 3.0, 'after_error_sec': 1.5}
+TUNING = {'window_sec': 0.3, 'hold_sec': 0.15, 'gap_sec': 3.0, 'after_error_sec': 1.5, 'frozen_sec': 0.1}
 # The frames from the frame that crosses the limit to the frame that starts the contact
 HOLD_FRAMES = math.ceil(TUNING['hold_sec'] / STEP_SEC)
 
@@ -202,7 +202,7 @@ def test_an_error_status_gives_no_buzz_for_the_time_after_an_error():
 
 def test_a_wrench_that_reads_the_same_for_the_frozen_time_is_an_arm_error():
     # The frames that span the frozen time. A push of 0.2 N differs from the frames before and after them.
-    frozen = [_wrench(0.2)] * (math.ceil(ContactSense.FROZEN_SEC / STEP_SEC) + 1)
+    frozen = [_wrench(0.2)] * (math.ceil(TUNING['frozen_sec'] / STEP_SEC) + 1)
     after = _pushes(_hold(0.0, 0.1) + _hold(12.0, 0.5))
     assert _starts(_sense(), _pushes(FREE) + frozen + after) == []
     short = frozen[1:]

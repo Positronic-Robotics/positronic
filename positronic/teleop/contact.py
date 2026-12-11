@@ -40,20 +40,26 @@ class ContactSense:
     to the force before the last contact is a release, not a start.
 
     A contact gives a buzz only ``gap_sec`` or more after the last buzz, and ``after_error_sec`` or more after the last
-    arm error. An arm error is an ERROR status, or a wrench that reads the same for ``FROZEN_SEC``. An arm error forgets
+    arm error. An arm error is an ERROR status, or a wrench that reads the same for ``frozen_sec``. An arm error forgets
     the force before it, as control off does.
     """
 
-    # A Franka estimate differs in each reading. A collision stop of the arm freezes its state for 0.4 s to 0.6 s
-    FROZEN_SEC = 0.1
-
-    def __init__(self, force: float, window_sec: float, hold_sec: float, gap_sec: float, after_error_sec: float):
+    def __init__(
+        self,
+        force: float,
+        window_sec: float,
+        hold_sec: float,
+        gap_sec: float,
+        after_error_sec: float,
+        frozen_sec: float,
+    ):
         limits = (
             ('force', force),
             ('window_sec', window_sec),
             ('hold_sec', hold_sec),
             ('gap_sec', gap_sec),
             ('after_error_sec', after_error_sec),
+            ('frozen_sec', frozen_sec),
         )
         for name, value in limits:
             check_finite_positive(value, name)
@@ -62,6 +68,7 @@ class ContactSense:
         self.hold_sec = hold_sec
         self.gap_sec = gap_sec
         self.after_error_sec = after_error_sec
+        self.frozen_sec = frozen_sec
         # The instant and the force of each frame of control that is not older than `window_sec`
         self._samples: deque[tuple[float, np.ndarray]] = deque()
         # The force before the last contact, or at the first frame of control before the first contact
@@ -91,7 +98,7 @@ class ContactSense:
             return ContactUpdate(ContactChange.NONE, 0.0, non_finite_force=True)
         if self._reading is None or not np.array_equal(wrench, self._reading[1]):
             self._reading = (now, wrench)
-        elif now - self._reading[0] >= self.FROZEN_SEC:
+        elif now - self._reading[0] >= self.frozen_sec:
             return self._arm_error(now)
         return self._sense(now, wrench[:3])
 

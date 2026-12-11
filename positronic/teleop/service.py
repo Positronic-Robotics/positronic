@@ -345,6 +345,7 @@ class TeleopService:
         contact_hold_sec: float = 0.15,
         contact_gap_sec: float = 3.0,
         contact_after_error_sec: float = 1.5,
+        contact_frozen_sec: float = 0.1,
     ):
         limits = (
             ('ready_limit', ready_limit),
@@ -354,6 +355,7 @@ class TeleopService:
             ('contact_hold_sec', contact_hold_sec),
             ('contact_gap_sec', contact_gap_sec),
             ('contact_after_error_sec', contact_after_error_sec),
+            ('contact_frozen_sec', contact_frozen_sec),
         )
         for name, value in limits:
             check_finite_positive(value, name)
@@ -366,6 +368,7 @@ class TeleopService:
             hold_sec=contact_hold_sec,
             gap_sec=contact_gap_sec,
             after_error_sec=contact_after_error_sec,
+            frozen_sec=contact_frozen_sec,
         )
         self._binds = served_address
         self._auth_token = auth_token

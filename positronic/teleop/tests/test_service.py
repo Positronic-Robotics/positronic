@@ -1231,7 +1231,7 @@ CONTACT_OBS = {**OBS, STATUSES[None]: RobotStatus.AVAILABLE}
 
 def _estimates(obs: dict, *wrench_keys: str) -> Iterator[dict]:
     """``obs`` without end. The torque of each wrench differs in each one, as in an estimate: a wrench that reads the
-    same is an arm error (`ContactSense.FROZEN_SEC`). A frame takes only some of them, so no two are the same."""
+    same is an arm error (`contact_frozen_sec`). A frame takes only some of them, so no two are the same."""
     for index in itertools.count():
         noise = np.array([0.0, 0.0, 0.0, 1e-4 * index, 0.0, 0.0])
         yield {**obs, **{key: obs[key] + noise for key in wrench_keys}}
@@ -1613,6 +1613,7 @@ def test_a_model_server_that_fails_after_its_start_stops_the_process(socket_path
         'contact_hold_sec',
         'contact_gap_sec',
         'contact_after_error_sec',
+        'contact_frozen_sec',
     ],
 )
 @pytest.mark.parametrize('value', [0.0, -1.0, float('nan'), float('inf')])

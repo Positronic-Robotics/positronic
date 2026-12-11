@@ -157,7 +157,7 @@ one buzz. A release gives no buzz: it is a change that brings the force nearer t
 
 An arm buzzes again only `--contact_gap_sec` after its last buzz (3 s by default). No buzz comes for
 `--contact_after_error_sec` after an arm error (1.5 s by default). An arm error is an ERROR status of the arm, or a
-wrench that reads the same for 0.1 s. A collision stop of the Franka freezes its state for about 0.5 s, and the force
+wrench that reads the same for `--contact_frozen_sec` (0.1 s by default). A Franka estimate differs in each reading. A collision stop of the Franka freezes its state for about 0.5 s, and the force
 then starts again near zero. An arm error also clears the force before it, so the drop after a stop gives no buzz.
 
 Each session asks for the wrench and the status of each arm. The driver of each arm must estimate the wrench. The
