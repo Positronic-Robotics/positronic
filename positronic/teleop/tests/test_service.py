@@ -1250,7 +1250,12 @@ def contact_service(socket_path):
         yield served
 
 
-def test_a_contact_of_the_arm_under_control_buzzes_its_controller_once(contact_service, socket_path, runtime):
+def _contact_logs(caplog) -> list[str]:
+    return [record.getMessage() for record in caplog.records if 'contact' in record.getMessage()]
+
+
+def test_a_contact_of_the_arm_under_control_buzzes_its_controller_once(contact_service, socket_path, runtime, caplog):
+    caplog.set_level(logging.INFO, logger=service_module.__name__)
     free = _estimates({**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
     pushed = _estimates({**CONTACT_OBS, keys.EE_WRENCH: PUSHED_WRENCH}, keys.EE_WRENCH)
     with _Headset(contact_service) as headset:
@@ -1263,6 +1268,30 @@ def test_a_contact_of_the_arm_under_control_buzzes_its_controller_once(contact_s
         _drive(run, 0.2, pushed)
         assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
         run.close()
+    assert _contact_logs(caplog) == ['Control contact (force): the force changed by 15.0 N and held for 0.1 s']
+
+
+def test_a_target_that_stays_below_the_arm_under_control_buzzes_its_controller_once(
+    contact_service, socket_path, runtime, caplog
+):
+    caplog.set_level(logging.INFO, logger=service_module.__name__)
+    free = _estimates({**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
+    with _Headset(contact_service) as headset:
+        run = _readied_run(contact_service, headset, runtime, socket_path)
+        headset.press(a=1.0)
+        _drive_until(run, _is_move, obs=free)
+        headset.pose = geom.Transform3D(HAND.translation + np.array([0.0, -0.03, 0.0]), HAND.rotation)
+        pressed = _drive_until(
+            run,
+            lambda step: _is_move(step) and bool(_target(step).translation[2] < ROBOT_POSE.translation[2] - 0.02),
+            obs=free,
+        )
+        np.testing.assert_allclose(_target(pressed).translation, ROBOT_POSE.translation - [0.0, 0.0, 0.03], atol=1e-6)
+        _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=free)
+        _drive(run, 0.5, free)
+        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
+        run.close()
+    assert _contact_logs(caplog) == ['Control contact (lag): the target stayed 30 mm below the arm for 0.3 s']
 
 
 def test_an_error_status_of_the_arm_gives_no_buzz_for_the_time_after_an_error(contact_service, socket_path, runtime):

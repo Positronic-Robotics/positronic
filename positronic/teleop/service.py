@@ -313,7 +313,7 @@ class TeleopService:
     the heads-up of its run, up to ``heads_up_limit`` or until a trial waits for Ready.
 
     With a ``contact_force`` in newtons, each session asks for the wrench and the status of each arm. `buzzes` then
-    counts the contacts of each arm under control (`ContactSense` with the ``contact_*`` times), by the controller that
+    counts the contacts of each arm under control (`ContactSense` with the ``contact_*`` values), by the controller that
     drives the arm.
     """
 
@@ -342,10 +342,14 @@ class TeleopService:
         heads_up_limit: float = 30 * 60.0,
         contact_force: float | None = None,
         contact_window_sec: float = 0.3,
-        contact_hold_sec: float = 0.15,
-        contact_gap_sec: float = 3.0,
+        contact_hold_sec: float = 0.1,
+        contact_gap_sec: float = 1.5,
         contact_after_error_sec: float = 1.5,
         contact_frozen_sec: float = 0.1,
+        contact_lag: float = 0.02,
+        contact_lag_down: float = 0.9,
+        contact_approach: float = 0.025,
+        contact_lag_hold_sec: float = 0.3,
     ):
         limits = (
             ('ready_limit', ready_limit),
@@ -356,9 +360,15 @@ class TeleopService:
             ('contact_gap_sec', contact_gap_sec),
             ('contact_after_error_sec', contact_after_error_sec),
             ('contact_frozen_sec', contact_frozen_sec),
+            ('contact_lag', contact_lag),
+            ('contact_lag_down', contact_lag_down),
+            ('contact_approach', contact_approach),
+            ('contact_lag_hold_sec', contact_lag_hold_sec),
         )
         for name, value in limits:
             check_finite_positive(value, name)
+        if contact_lag_down > 1:
+            raise ValueError(f'contact_lag_down is a cosine, so it must not exceed 1, got {contact_lag_down:g}')
         if contact_force is not None:
             check_finite_positive(contact_force, 'contact_force')
         self.contact_force = contact_force
@@ -369,6 +379,10 @@ class TeleopService:
             gap_sec=contact_gap_sec,
             after_error_sec=contact_after_error_sec,
             frozen_sec=contact_frozen_sec,
+            lag=contact_lag,
+            lag_down=contact_lag_down,
+            approach=contact_approach,
+            lag_hold_sec=contact_lag_hold_sec,
         )
         self._binds = served_address
         self._auth_token = auth_token
@@ -976,31 +990,44 @@ class TeleopService:
             }
             sample = self._newest_sample()
             events, self._events, self._clutched = self._events, [], set()
-            element = self._apply(sample, events, robot_poses, asked)
+            element, targets = self._apply(sample, events, robot_poses, asked)
             if self.contact_force is not None:
-                self._sense_contacts(request, self.contact_force)
+                self._sense_contacts(request, self.contact_force, robot_poses, targets)
             self._frames += 1
             return element
 
-    def _sense_contacts(self, request: Mapping[str, Any], force: float) -> None:
-        """Count a buzz for each arm under control whose contact starts with the wrench and the status in ``request``.
-        Hold the lock."""
+    def _sense_contacts(
+        self,
+        request: Mapping[str, Any],
+        force: float,
+        robot_poses: Mapping[str | None, geom.Transform3D],
+        targets: Mapping[str | None, geom.Transform3D],
+    ) -> None:
+        """Count a buzz for each arm under control whose contact starts with the wrench and the status in ``request``,
+        its pose in ``robot_poses`` and its target in ``targets``. Hold the lock."""
         for arm, tracker in self._trackers.items():
             sense = self._contacts.setdefault(arm, self._new_contact_sense(force))
             wrench = np.asarray(request[keys.arm_channel(EE_WRENCH, arm)]) if tracker.on else None
             status = RobotStatus(int(np.asarray(request[keys.arm_channel(STATUS, arm)]).item()))
-            update = sense.update(time.monotonic(), wrench, status)
+            target = targets.get(arm)
+            position = robot_poses[arm].translation
+            update = sense.update(
+                time.monotonic(), wrench, status, position, None if target is None else target.translation
+            )
             if update.non_finite_force and arm not in self._non_finite_wrench:
                 # The buzz is an optional feature, so a bad wrench skips the frame and does not end the session
                 self._non_finite_wrench.add(arm)
                 line = 'a frame with a force that is not finite gives no buzz (one log in each trial)'
                 self._log(f'{self._arm_name(arm)} contact: {line}', logging.ERROR)
-            if update.contact is ContactChange.STARTED:
-                self._buzzes[ARM_CONTROLLERS[arm]] += 1
-                self._log(
-                    f'{self._arm_name(arm)} contact: the force changed by {update.force_change:.1f} N '
-                    f'and held for {sense.hold_sec:g} s'
-                )
+            match update.contact:
+                case ContactChange.FORCE:
+                    line = f'the force changed by {update.force_change:.1f} N and held for {sense.hold_sec:g} s'
+                case ContactChange.LAG:
+                    line = f'the target stayed {update.lag * 1000:.0f} mm below the arm for {sense.lag_hold_sec:g} s'
+                case ContactChange.NONE:
+                    continue
+            self._buzzes[ARM_CONTROLLERS[arm]] += 1
+            self._log(f'{self._arm_name(arm)} contact ({update.contact.value}): {line}')
 
     def buzzes(self) -> dict[str, int]:
         """The count of the contacts since the service started, by the controller that drives the arm."""
@@ -1015,8 +1042,9 @@ class TeleopService:
 
     def _drive_arm(
         self, arm: str | None, sample: _Sample | None, events: Sequence[tuple[str, Event]], robot_pose: geom.Transform3D
-    ) -> np.ndarray | None:
-        """Apply clutch presses and return a target only while the controller drives the arm. Hold the lock."""
+    ) -> tuple[geom.Transform3D, float] | None:
+        """Apply clutch presses and return a target and a grip only while the controller drives the arm. Hold the
+        lock."""
         tracker, controller = self._trackers[arm], ARM_CONTROLLERS[arm]
         name, clutch = self._arm_name(arm), self.CLUTCH_BUTTONS[controller]
         pose = None if sample is None else sample.poses.get(controller)
@@ -1042,7 +1070,7 @@ class TeleopService:
             else:
                 self._log(f'{name} off: the headset does not track the controller')
         if tracker.on and target is not None:
-            return np.append(target.as_vector(QUAT), 0.0 if buttons is None else ButtonMap.grip(buttons.values))
+            return target, 0.0 if buttons is None else ButtonMap.grip(buttons.values)
         return None
 
     def _apply(
@@ -1051,26 +1079,28 @@ class TeleopService:
         events: Sequence[tuple[str, Event]],
         robot_poses: Mapping[str | None, geom.Transform3D],
         asked: WaitingHelp | None,
-    ) -> dict[str, Any]:
-        """The frame element of ``sample`` and ``events``. Control of each arm starts from its pose in
-        ``robot_poses``, so the robot does not jump. An answer in ``events`` counts only while ``asked`` still waits.
-        Hold the lock."""
+    ) -> tuple[dict[str, Any], dict[str | None, geom.Transform3D]]:
+        """The frame element of ``sample`` and ``events``, and the target of each arm that its controller drives.
+        Control of each arm starts from its pose in ``robot_poses``, so the robot does not jump. An answer in
+        ``events`` counts only while ``asked`` still waits. Hold the lock."""
         for _, event in events:
             match event:
                 case Event.COMPLETE:
-                    return self._end_trial(PolicyEnd.COMPLETE, 'hold B: Complete')
+                    return self._end_trial(PolicyEnd.COMPLETE, 'hold B: Complete'), {}
                 case Event.GIVE_UP:
-                    return self._end_trial(PolicyEnd.GIVE_UP, 'hold the stick: Give up')
+                    return self._end_trial(PolicyEnd.GIVE_UP, 'hold the stick: Give up'), {}
                 case Event.YES | Event.NO if asked is not None and asked == self._help:
                     answer = HelpAnswer.YES if event is Event.YES else HelpAnswer.NO
                     self._press = AnswerPress(answer=answer, time=time.monotonic_ns(), n=asked.n)
                     self._log(f'Answer {answer} to the help request {asked.n}: {asked.request.reason}')
         element = {} if self._press is None else self._press.to_commands()
+        targets = {}
         for arm, pose in robot_poses.items():
-            target = self._drive_arm(arm, sample, events, pose)
-            if target is not None:
-                element[keys.arm_channel(ACTION, arm)] = target
-        return element
+            driven = self._drive_arm(arm, sample, events, pose)
+            if driven is not None:
+                targets[arm], grip = driven
+                element[keys.arm_channel(ACTION, arm)] = np.append(targets[arm].as_vector(QUAT), grip)
+        return element, targets
 
     def end_session(self) -> None:
         """End the session of the trial. A trial that answered one frame stays for a client that opens its session
