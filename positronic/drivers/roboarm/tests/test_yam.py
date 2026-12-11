@@ -2092,6 +2092,7 @@ def test_the_compiled_obstacle_check_gives_the_steps_and_the_commands_of_the_num
 
 
 def test_the_least_gap_of_the_compiled_obstacle_check_is_the_least_gap_of_each_point():
+    pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
     kinematics, rng = YamKinematics(), np.random.default_rng(3)
     obstacles = roboarm_cfg.yambox_obstacles.instantiate()
     check, scene = kinematics.obstacle_check(obstacles, YAMBOX_BASE), ref.Scene(kinematics, obstacles, YAMBOX_BASE)
