@@ -1733,52 +1733,61 @@ def test_each_policy_run_starts_a_decodable_video_stream_even_after_a_startup_re
     assert _observations_sent(dropped)[0]['cam'] == _observations_sent(reopened)[0]['cam']
 
 
+def _video():
+    return EncodeVideo([['cam']], bitrate=500_000, fps=10)
+
+
 @pytest.mark.parametrize(
-    'make_codec',
-    [lambda: EncodeVideo([['cam']], bitrate=500_000, fps=10), lambda: ChangesOnly(['cam'])],
-    ids=['video', 'changes_only'],
+    ('make_codec', 'in_flight'),
+    [
+        (_video, 1),
+        (lambda: ChangesOnly(['cam']), 1),
+        (lambda: TransformImages(16, 16, mode=ResizeMode.BOUND) | _video(), 1),
+        (lambda: _video() & EndCommand(), 1),
+        (lambda: TransformImages(16, 16, mode=ResizeMode.BOUND), 4),
+    ],
+    ids=['video', 'changes_only', 'sequential', 'parallel', 'stateless'],
 )
-def test_a_stack_with_a_stateful_codec_runs_one_encode_at_a_time_when_the_server_allows_more(
-    runtime, monkeypatch, make_codec
+def test_a_stack_whose_encodes_depend_on_each_other_runs_one_call_at_a_time(
+    runtime, monkeypatch, make_codec, in_flight
 ):
-    codec = make_codec()
+    # Concurrent encodes on one codec state can hang, so the real encodes stay out of this run.
+    for stateful in (EncodeVideo, ChangesOnly):
+        monkeypatch.setattr(stateful, 'encode', lambda self, data: {k: v for k, v in data.items() if k != 'cam'})
     schedule = InferenceSchedule(
         10,
         request_timing=RequestTiming.every(0.1),
         merge=TrajectoryMerge.at_observation(),
         latency_estimate=ConstantDuration(),
     )
-    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: Sequential(schedule, codec).to_spec()})
+    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: Sequential(schedule, make_codec()).to_spec()})
     session.protocol_version = protocol.ProtocolVersion.V3
     session.max_in_flight = 4
-    session.infer.return_value = None
     lock = threading.Lock()
     running = peak = 0
     started = [threading.Event() for _ in range(session.max_in_flight)]
     release = threading.Event()
 
-    def encode(self, data):
+    def infer(obs):
         nonlocal running, peak
         with lock:
             running += 1
             peak = max(peak, running)
-        started[data[policy_keys.CALL_ID]].set()
+        started[obs[policy_keys.CALL_ID]].set()
         try:
             assert release.wait(timeout=5)
-            return data
         finally:
             with lock:
                 running -= 1
 
-    monkeypatch.setattr(type(codec), 'encode', encode)
-    image = np.zeros((16, 16, 3), dtype=np.uint8)
+    session.infer.side_effect = infer
     run = runtime.start(policy)
     try:
         for index in range(session.max_in_flight):
+            image = np.full((16, 16, 3), index, dtype=np.uint8)
             run.send({policy_keys.OBS_TIME_NS: index * 100_000_000, 'cam': image})
-        admitted = session.max_in_flight - runtime.metadata_snapshot().get(policy_keys.SKIPPED_SAMPLES, 0)
-        assert all(event.wait(timeout=2) for event in started[:admitted])
-        assert peak == 1
+        assert all(event.wait(timeout=2) for event in started[:in_flight])
+        assert peak == in_flight
     finally:
         release.set()
         runtime.close()

@@ -13,7 +13,6 @@ from positronic import keys
 from positronic.cfg.codecs import image_observation
 from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
-from positronic.dataset.transforms.episode import Derive
 from positronic.dataset.transforms.image import transform_frame
 from positronic.gui.video_stream import AnnexBDecoder
 from positronic.policy import spec, training
@@ -27,10 +26,7 @@ from positronic.policy.codecs import (
     TransformImages,
 )
 from positronic.policy.codecs.image import image_observation as image_inference
-from positronic.policy.compatibility import WithTraining
 from positronic.policy.keys import RTC
-from positronic.policy.processors import EndOnField
-from positronic.policy.sequential import Sequential
 
 
 @pytest.mark.parametrize(
@@ -503,23 +499,6 @@ class TestEncodeVideo:
     def test_a_path_that_selects_no_rgb_image_is_refused(self, value):
         with pytest.raises(ValueError, match='RGB image'):
             EncodeVideo([['cam']], bitrate=500_000, fps=15).encode({'cam': value})
-
-    @pytest.mark.parametrize(
-        'compose',
-        [
-            lambda video: EncodeImages() & video,
-            lambda video: EncodeImages() | video,
-            lambda video: WithTraining(video, Derive()),
-            lambda video: Sequential(EndOnField(), EncodeImages() | video),
-        ],
-        ids=['parallel', 'sequential', 'training', 'stack'],
-    )
-    def test_a_composite_with_a_video_codec_runs_its_encodes_in_order(self, compose):
-        assert compose(EncodeVideo([['cam']], bitrate=500_000, fps=15))._encode_depends_on_previous
-
-    def test_a_stack_with_no_stateful_codec_runs_its_encodes_in_any_order(self):
-        stack = Sequential(EndOnField(), EncodeImages() | TransformImages(8, 8, mode=ResizeMode.BOUND))
-        assert not stack._encode_depends_on_previous
 
     @pytest.mark.parametrize('name', ['bitrate', 'fps'])
     @pytest.mark.parametrize('value', [0, -1, 1.5, True])
