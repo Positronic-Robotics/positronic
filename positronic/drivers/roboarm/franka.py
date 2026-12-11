@@ -378,6 +378,8 @@ class _Arm(DriverRun[command.CommandType]):
     _REFUSAL_QUIET_S = 2.0
     # How long an error the recovery does not clear holds a waiting sync move before it is refused.
     _RECOVERY_GRACE_S = 2.0
+    # The control thread of the arm gives a new state each 1 ms, so a faster loop reads each state twice.
+    _LOOP_HZ = 1000
     _TARGET_MARGIN_INSIDE_SOFT_LIMITS_RAD = 0.05
     # The goal statuses that end a move, and the answer each gives
     _SETTLED = {pf.GoalStatus.REACHED: MoveStatus.ARRIVED, pf.GoalStatus.BOUNDED: MoveStatus.BOUNDED}
@@ -399,7 +401,7 @@ class _Arm(DriverRun[command.CommandType]):
         kinematics_guard: 'Callable[[], sk.Guard] | None',
         at_rest_joint_speed: float,
     ):
-        super().__init__(sync_move, async_move, should_stop, clock, hz=2000)
+        super().__init__(sync_move, async_move, should_stop, clock, hz=self._LOOP_HZ)
         self.holds = holds
         self._at_rest_joint_speed = at_rest_joint_speed
         # Builds the guard of the arm model, which gives the distance of each self pair; None with no guard. Called at
@@ -1077,8 +1079,8 @@ class _BrakeState(StrEnum):
 
 
 class Robot(pimm.ControlSystem):
-    # The loop ticks at 2 kHz for the arm, and reads the ready, set_bounds and recover calls once in this period: across
-    # processes, each read is a round trip to the pipe manager.
+    # The loop ticks at `_Arm._LOOP_HZ` for the arm, and reads the ready, set_bounds and recover calls once in this
+    # period: across processes, each read is a round trip to the pipe manager.
     _CONTROL_CALL_PERIOD_S = 0.01
 
     def __init__(

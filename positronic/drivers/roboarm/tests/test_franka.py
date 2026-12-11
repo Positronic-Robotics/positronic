@@ -2172,7 +2172,7 @@ def test_the_loop_reads_the_control_calls_at_100_hz_and_the_moves_at_each_tick()
 
     ticks = _run_for(driver.run(StopFlag(), clock), clock, 1.0)
 
-    assert ticks > 1900
+    assert ticks > 0.95 * franka._Arm._LOOP_HZ
     control_reads = {name: reads[name].reads for name in ('ready', 'set_bounds', 'recover')}
     assert max(control_reads.values()) <= 100, control_reads
     assert min(reads['sync_move'].reads, reads['commands'].reads) > ticks - 10
@@ -2198,7 +2198,8 @@ def test_a_control_call_that_comes_just_after_a_read_is_served_within_10_ms_and_
         _step(loop, clock)
 
     answer.result()
-    assert 0.0095 < served_at - asked_at <= 0.0105
+    period, tick = franka.Robot._CONTROL_CALL_PERIOD_S, 1 / franka._Arm._LOOP_HZ
+    assert period - tick < served_at - asked_at <= period + tick / 2
 
 
 def test_a_ready_call_on_an_arm_with_no_fault_is_answered_at_once(desk, world):
