@@ -350,6 +350,17 @@ def test_an_arm_that_moves_toward_its_target_at_the_approach_limit_or_faster_sta
     assert _start_frames_of(_lag_updates(_sense(), _lags(PRESS, 1.0), velocity=velocity)) == starts
 
 
+def test_an_arm_that_moves_toward_its_target_in_frames_further_apart_than_the_approach_time_starts_no_contact():
+    sense, step, velocity = _sense(), 0.2, np.array([0.0, 0.0, -0.05])
+    updates = []
+    for frame in range(10):
+        position = ARM + velocity * (frame * step)
+        updates.append(
+            sense.update(frame * step, _wrench(0.0, frame), RobotStatus.AVAILABLE, position, position + PRESS)
+        )
+    assert _start_frames_of(updates) == []
+
+
 def test_a_target_below_the_arm_with_an_all_zero_wrench_starts_no_contact():
     assert _start_frames_of(_lag_updates(_sense(), _lags(PRESS, 1.0), wrench=np.zeros(6))) == []
 

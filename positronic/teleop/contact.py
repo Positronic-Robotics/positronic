@@ -50,10 +50,10 @@ class ContactSense:
 
     A frame blocks the arm when its target is ``lag`` metres or more from the arm, the cosine of the angle from straight
     down to the direction from the arm to the target is ``lag_down`` or more, the mean speed of the arm toward the
-    target in the last ``APPROACH_SEC`` is less than ``approach`` m/s, and the wrench is not zero and finite. A block
-    that holds for ``lag_hold_sec`` starts a contact, and the contact ends after ``lag_hold_sec`` with no block. A frame
-    with no target does not block, and the sense forgets the block before it. So the lag tells a press on a surface
-    that makes no change of the force.
+    target since the newest frame at least ``APPROACH_SEC`` old is less than ``approach`` m/s, and the wrench is not
+    zero and finite. A block that holds for ``lag_hold_sec`` starts a contact, and the contact ends after
+    ``lag_hold_sec`` with no block. A frame with no target does not block, and the sense forgets the block before it.
+    So the lag tells a press on a surface that makes no change of the force.
 
     A contact gives a buzz only ``gap_sec`` or more after the last buzz, and ``after_error_sec`` or more after the last
     arm error. An arm error is an ERROR status, or a wrench that reads the same for ``frozen_sec``. An arm error forgets
@@ -113,7 +113,8 @@ class ContactSense:
         self._crossing: tuple[float, np.ndarray] | None = None
         # The instant of the first frame of control that read the last wrench, and that wrench
         self._reading: tuple[float, np.ndarray] | None = None
-        # The instant and the position of the arm of each frame with a target that is not older than `APPROACH_SEC`
+        # The instant and the position of the arm of each frame with a target from the newest frame that is at least
+        # `APPROACH_SEC` old, so frames further apart than `APPROACH_SEC` still give a speed
         self._positions: deque[tuple[float, np.ndarray]] = deque()
         # The instant of the first frame of the block, and of its last frame
         self._blocked_since: float | None = None
@@ -229,7 +230,7 @@ class ContactSense:
             self._forget_lag()
         position = np.asarray(position, dtype=np.float64)
         self._positions.append((now, position))
-        while self._positions[0][0] < now - self.APPROACH_SEC:
+        while len(self._positions) > 1 and self._positions[1][0] <= now - self.APPROACH_SEC:
             self._positions.popleft()
         lag = np.asarray(target, dtype=np.float64) - position
         size = float(np.linalg.norm(lag))
@@ -255,6 +256,7 @@ class ContactSense:
         return True, size
 
     def _mean_velocity(self, now: float, position: np.ndarray) -> np.ndarray:
-        """The mean velocity of the arm from the oldest frame that is not older than ``APPROACH_SEC`` to ``now``."""
+        """The mean velocity of the arm from the newest frame that is at least ``APPROACH_SEC`` old, or else the oldest
+        frame, to ``now``."""
         then, start = self._positions[0]
         return np.zeros(3) if now == then else (position - start) / (now - then)
