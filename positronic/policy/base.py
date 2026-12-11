@@ -199,11 +199,6 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
         """
         return {}
 
-    @property
-    def _encode_depends_on_previous(self) -> bool:
-        """A codec of this processor reads the state that its previous encode left, so calls run one at a time."""
-        return False
-
     def to_spec(self) -> dict[str, Any]:
         """A versioned component declaration with plain-data arguments."""
         raise NotImplementedError(f'{type(self).__name__} has no wire spec')

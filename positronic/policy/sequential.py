@@ -81,7 +81,7 @@ class Sequential(Processor[InputT, OutputT, ReturnT]):
 
     @property
     def _encode_depends_on_previous(self) -> bool:
-        return any(component._encode_depends_on_previous for component in self._components)
+        return any(isinstance(c, Codec) and c._encode_depends_on_previous for c in self._components)
 
     def to_spec(self) -> dict[str, Any]:
         return {SEQ: [component.to_spec() for component in self._components]}
