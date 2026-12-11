@@ -2277,7 +2277,7 @@ def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_m
 
 
 def test_the_pairs_bound_a_step_at_the_joints_read_where_the_joints_sent_are_nearer_beside_another_face():
-    # rules-allow: implementation-bound-tests — the stream caps keep a tick shorter than the gap, so no Rig run shows it
+    # rules-allow: implementation-bound-tests — in each Rig run tried, the bound of one pose kept the arm clear too
     kinematics = YamKinematics()
     measured = RAISED + np.array([0.0, 0.03, 0.0, 0.0, 0.0, 0.0])  # the arm sags, so a fingertip is lower
     body = len(kinematics.clear_shapes) - 1
