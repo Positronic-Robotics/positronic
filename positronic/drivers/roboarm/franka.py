@@ -69,10 +69,6 @@ def _gripper_pose(flange: np.ndarray) -> geom.Transform3D:
     return geom.Transform3D.from_vector(np.asarray(flange), _QUAT) * _flange_to_gripper()
 
 
-def _check_error(is_error, was_error):
-    return is_error, is_error and not was_error
-
-
 DESK_USER_ENV = 'FRANKA_DESK_USER'
 DESK_PASSWORD_ENV = 'FRANKA_DESK_PASSWORD'
 
@@ -433,6 +429,8 @@ class _Arm(DriverRun[command.CommandType]):
         # A sync move that arrived while the arm errors, with its receipt, held until the error clears or the grace
         # runs out.
         self._held: tuple[pimm.calls.Call[command.CommandType, MoveStatus], CommandReceipt | None] | None = None
+        # Whether the last reading of the driver loop had an error. The readings of a move leave it alone.
+        self.last_reading_errored = False
         self._error_started = 0.0
         self._q_at_error = np.zeros(len(_PARK_JOINTS))
         self._moved_in_error = 0.0
@@ -578,6 +576,14 @@ class _Arm(DriverRun[command.CommandType]):
             held, self._held = self._held, None
             return held
         return self.moves.next_request(), self.moves.take()
+
+    def read(self) -> tuple[pf.State, pf.Goal] | None:
+        """The state and the goal of the arm. None where the read fails, which ends the connection."""
+        try:
+            return self.robot.state(), self.robot.goal()
+        except RuntimeError as exc:  # pybind11 raises every libfranka failure as a RuntimeError
+            self.lose_control(exc)
+            return None
 
     def lose_control(self, cause: Exception) -> None:
         """Stop the control loop, and drive the arm no more, for ``cause``, until a recover call connects again."""
@@ -1564,61 +1570,72 @@ class Robot(pimm.ControlSystem):
             self.recovery_step.emit(RecoveryStep.IDLE)
             brakes = _Brakes(session, arm, clock, self._brake_after_idle_s)
             self._start(session, arm, brakes)
-
-            if arm.connected:
-                with brakes.opened():
-                    yield from arm.park()
-
-            in_error = False
-
+            yield from self._park_if_connected(arm, brakes)
             while not should_stop.value:
-                for call in self.ready.incoming():
-                    self._ready(session, arm, brakes, call)
-                for call in self.set_bounds.incoming():
-                    self._set_bounds(arm, call)
-                if not arm.connected:
-                    arm.emit_state()  # the emergency stop's error comes and goes over the missing connection's
-                    arm.refuse_moves()
-                    if asked_to_recover := list(self.recover.incoming()):
-                        self._recover(session, arm, brakes, asked_to_recover)
-                    yield arm.limiter.wait()
-                    continue
-                try:
-                    st, goal = arm.robot.state(), arm.robot.goal()
-                except RuntimeError as exc:  # pybind11 raises every libfranka failure as a RuntimeError
-                    arm.lose_control(exc)
-                    continue
-                arm.publish(st)
-                arm.note_goal(goal)
+                yield from self._tick(session, arm, brakes)
+            yield from self._park_if_connected(arm, brakes, at_teardown=True)
 
-                in_error, entered_error = _check_error(st.error != 0, in_error)
-                if entered_error:
-                    logger.warning(f'Robot error: {st.error_message}')
+    @staticmethod
+    def _park_if_connected(arm: _Arm, brakes: _Brakes, *, at_teardown: bool = False) -> Iterator[pimm.Command]:
+        if arm.connected:
+            with brakes.opened():
+                yield from arm.park(at_teardown=at_teardown)
 
-                asked_to_recover = list(self.recover.incoming())
-                if asked_to_recover or in_error:
-                    outcome = self._recover(session, arm, brakes, asked_to_recover)
-                    if in_error:
-                        arm.hold_through_error(st, entered_error, outcome)
-                    # This tick commands nothing; the next one reads the arm the recovery left behind.
-                    yield arm.limiter.wait()
-                    continue
+    def _tick(self, session: _DeskSession, arm: _Arm, brakes: _Brakes) -> Iterator[pimm.Command]:
+        self._answer_ready_and_bounds(session, arm, brakes)
+        if not arm.connected:
+            self._serve_without_connection(session, arm, brakes)
+        elif (reading := arm.read()) is None:
+            return  # no wait: the next tick serves the lost connection at once
+        else:
+            yield from self._serve_connected_arm(session, arm, brakes, *reading)
+        yield arm.limiter.wait()
 
-                asked, receipt = arm.next_request()
-                if isinstance(asked, pimm.calls.Call):
-                    with brakes.opened():
-                        yield from arm.sync_move(asked, receipt)
-                elif asked is not None:
-                    with brakes.opened(), log_failure(asked):
-                        arm.command_target(arm.to_joints(asked), asked.mode, receipt=receipt)
-                else:
-                    brakes.close_if_idle(goal)
+    def _answer_ready_and_bounds(self, session: _DeskSession, arm: _Arm, brakes: _Brakes) -> None:
+        for call in self.ready.incoming():
+            self._ready(session, arm, brakes, call)
+        for call in self.set_bounds.incoming():
+            self._set_bounds(arm, call)
 
-                yield arm.limiter.wait()
+    def _serve_without_connection(self, session: _DeskSession, arm: _Arm, brakes: _Brakes) -> None:
+        arm.emit_state()  # the emergency stop's error comes and goes over the missing connection's
+        arm.refuse_moves()
+        if asked_to_recover := list(self.recover.incoming()):
+            self._recover(session, arm, brakes, asked_to_recover)
 
-            if arm.connected:
-                with brakes.opened():
-                    yield from arm.park(at_teardown=True)
+    def _serve_connected_arm(
+        self, session: _DeskSession, arm: _Arm, brakes: _Brakes, st: pf.State, goal: pf.Goal
+    ) -> Iterator[pimm.Command]:
+        arm.publish(st)
+        arm.note_goal(goal)
+
+        in_error = st.error != 0
+        entered_error = in_error and not arm.last_reading_errored
+        arm.last_reading_errored = in_error
+        if entered_error:
+            logger.warning(f'Robot error: {st.error_message}')
+
+        asked_to_recover = list(self.recover.incoming())
+        if asked_to_recover or in_error:
+            # This tick commands nothing; the next one reads the arm the recovery left behind.
+            outcome = self._recover(session, arm, brakes, asked_to_recover)
+            if in_error:
+                arm.hold_through_error(st, entered_error, outcome)
+        else:
+            yield from self._serve_next_request(arm, brakes, goal)
+
+    @staticmethod
+    def _serve_next_request(arm: _Arm, brakes: _Brakes, goal: pf.Goal) -> Iterator[pimm.Command]:
+        """Make the move that the next request asks for. With no request, close the brakes once the arm is idle."""
+        asked, receipt = arm.next_request()
+        if isinstance(asked, pimm.calls.Call):
+            with brakes.opened():
+                yield from arm.sync_move(asked, receipt)
+        elif asked is not None:
+            with brakes.opened(), log_failure(asked):
+                arm.command_target(arm.to_joints(asked), asked.mode, receipt=receipt)
+        else:
+            brakes.close_if_idle(goal)
 
 
 if __name__ == '__main__':
