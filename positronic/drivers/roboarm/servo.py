@@ -11,6 +11,7 @@ guards of the driver let through.
 """
 
 import enum
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -20,6 +21,8 @@ import numpy as np
 import ruckig
 
 from positronic import geom
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -113,14 +116,6 @@ class ServoOutput:
     limits: Limit
 
 
-# A joint state part below this is zero: Ruckig finds no plan for some states of residues near 1e-14
-_TINY = 1e-9
-
-
-def _snapped(x: np.ndarray) -> np.ndarray:
-    return np.where(np.abs(x) < _TINY, 0.0, x)
-
-
 @dataclass(frozen=True)
 class _Sent:
     """The output state that the arm was sent last, and when."""
@@ -135,6 +130,8 @@ class Servo:
     """Moves one arm toward a stream of arm-base poses, one tick at a time."""
 
     _SOLVER = 'daqp'
+    # A joint state part below this is zero: Ruckig finds no plan for some states of residues near 1e-14
+    _TINY = 1e-9
 
     def __init__(self, arm: ServoModel, tuning: ServoTuning):
         self.arm, self.tuning = arm, tuning
@@ -165,7 +162,6 @@ class Servo:
         self._ik = np.zeros(self._dofs)
         self._target: geom.Transform3D | None = None  # None until the stream sends a target
         self._aimed_at = -np.inf  # when the stream last sent a target, new or repeated
-        self.replans = 0  # the plans that Ruckig found only at zero acceleration
 
     def _turn_weights(self, scale: float) -> np.ndarray:
         """The IK weight of a turn about each axis of the site frame: x and y tilt the tool axis, z turns about it."""
@@ -266,8 +262,8 @@ class Servo:
 
     def _plan(self, sent: _Sent, goal: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Sample at ``dt`` a Ruckig plan from ``sent`` to rest at ``goal``, braked inside the joint range."""
-        dq, ddq = _snapped(sent.dq), _snapped(sent.ddq)
-        goal = np.where(np.abs(goal - sent.q) < _TINY, sent.q, goal)
+        dq, ddq = (np.where(np.abs(x) < self._TINY, 0.0, x) for x in (sent.dq, sent.ddq))
+        goal = np.where(np.abs(goal - sent.q) < self._TINY, sent.q, goal)
         if not (np.any(goal != sent.q) or np.any(dq) or np.any(ddq)):
             return sent.q, dq, ddq
         inp = self._input
@@ -278,7 +274,7 @@ class Servo:
             result = self._otg.calculate(inp, self._trajectory)
         except ruckig.RuckigError:
             # Ruckig finds no plan from some states near the goal; the same state at zero acceleration plans
-            self.replans += 1
+            logger.warning('Ruckig found no plan from the joints %s; it plans again at zero acceleration', sent.q)
             inp.current_acceleration = [0.0] * self._dofs
             result = self._otg.calculate(inp, self._trajectory)
         if result not in (ruckig.Result.Working, ruckig.Result.Finished):

@@ -270,7 +270,7 @@ def test_a_state_at_rest_within_float_residues_of_the_goal_plans_no_move():
     assert not np.any(out.dq)
 
 
-def test_a_state_that_ruckig_plans_no_move_from_replans_at_zero_acceleration():
+def test_a_state_that_ruckig_finds_no_plan_from_steps_on_without_a_jump():
     # A state that a sim run logged, on which Ruckig raised an error in its step 1
     sent = np.array([
         1.17678017149596,
@@ -307,5 +307,4 @@ def test_a_state_that_ruckig_plans_no_move_from_replans_at_zero_acceleration():
     servo = _servo()
     _sent_from(servo, sent, speed, accel, goal)
     out = servo.step(TICK_S)
-    assert servo.replans == 1
     assert np.max(np.abs(out.q - sent)) < 1e-3
