@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from positronic import geom
-from positronic.teleop.clutch import CONTROLLER_AXES, HandFilter, OperatorPosition, Tracker
+from positronic.teleop.clutch import CONTROLLER_AXES, HandFilter, LeadCap, OperatorPosition, Tracker
 
 
 def test_an_operator_position_pickles_by_its_name():
@@ -92,6 +92,48 @@ def test_a_station_sets_its_own_axes_of_the_controller():
     hand = geom.Transform3D(np.array([0.2, 1.0, -0.3]))
     moved = _moved(tracker, hand, geom.Transform3D(np.array([0.1, 0.05, -0.2])))
     np.testing.assert_allclose(moved.translation, OperatorPosition.FRONT.value.rotation([0.1, 0.05, -0.2]), atol=1e-9)
+
+
+LEAD_CAP = LeadCap(shift_m=0.04, turn_rad=np.radians(15.0))
+ROBOT = geom.Transform3D(np.array([0.4, 0.1, 0.3]), geom.Rotation.from_euler([0.1, 0.2, 0.3]))
+
+
+def test_a_lead_cap_leaves_a_target_within_the_cap_as_it_is():
+    near = geom.Transform3D(
+        ROBOT.translation + [0.0, 0.03, 0.0], geom.Rotation.from_rotvec(np.array([0.0, 0.0, 0.2])) * ROBOT.rotation
+    )
+    held = LEAD_CAP.hold(near, ROBOT)
+    np.testing.assert_array_equal(held.as_matrix, near.as_matrix)
+
+
+def test_a_lead_cap_holds_a_far_target_at_the_cap_on_the_way_from_the_robot_pose():
+    turn = np.array([0.0, 0.6, 0.8])  # 1 rad about an axis in the world frame
+    far = geom.Transform3D(ROBOT.translation + [0.0, 0.3, -0.4], geom.Rotation.from_rotvec(turn) * ROBOT.rotation)
+
+    held = LEAD_CAP.hold(far, ROBOT)
+
+    np.testing.assert_allclose(held.translation - ROBOT.translation, [0.0, 0.024, -0.032], atol=1e-12)
+    lead = held.rotation * ROBOT.rotation.inv
+    np.testing.assert_allclose(lead.as_rotvec, turn * np.radians(15.0), atol=1e-9)
+
+
+def test_a_lead_cap_holds_only_the_part_of_the_lead_that_is_past_the_cap():
+    shifted = geom.Transform3D(
+        ROBOT.translation + [0.5, 0.0, 0.0], geom.Rotation.from_rotvec(np.array([0.1, 0.0, 0.0])) * ROBOT.rotation
+    )
+
+    held = LEAD_CAP.hold(shifted, ROBOT)
+
+    np.testing.assert_allclose(held.translation - ROBOT.translation, [0.04, 0.0, 0.0], atol=1e-12)
+    np.testing.assert_array_equal(held.rotation.as_quat, shifted.rotation.as_quat)
+
+
+@pytest.mark.parametrize(
+    'cap', [{'shift_m': 0.0}, {'turn_rad': -1.0}, {'shift_m': float('inf')}, {'turn_rad': float('nan')}]
+)
+def test_a_lead_cap_refuses_a_cap_that_is_not_finite_and_positive(cap):
+    with pytest.raises(ValueError, match='must be finite and positive'):
+        LeadCap(**{'shift_m': 0.04, 'turn_rad': 0.2, **cap})
 
 
 MS = 1_000_000  # nanoseconds
