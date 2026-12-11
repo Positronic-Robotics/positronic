@@ -7,12 +7,13 @@ of the twin is that frame, so the table top and the plate bottom are at z 0.
 
 The objects copy the RoboLab models of ``robolab/yambox_tasks/objects.py``:
 
-- The bottle collider is the squeezed bottle: an octagon in section, 46 mm wide across the flats that the fingers
-  hold, with a thin foot under the lying bottle. The bottle frame has its axis along z from the base, and x down when
-  the bottle lies.
-- Three settings, all off by default, let a replay test how the fingers hold a bottle. ``SQUEEZE_SPRING`` makes each
-  finger to bottle contact a spring, ``FLAT_SPAN`` sets how far the flats reach up the section, and ``FINGER_RATE``
-  caps the speed of the finger target, as the close rate of the rig gripper driver does.
+- The bottle collider is the bottle: an octagon in section, 60 mm wide across the flats that the fingers hold, with
+  a thin foot under the lying bottle. The bottle frame has its axis along z from the base, and x down when the bottle
+  lies.
+- Each finger to bottle contact is a spring, ``SQUEEZE_SPRING``, so the fingers squeeze the collider as they squeeze
+  the real bottle. The sim then keeps a bottle when the finger target opens a little, as the rig grip does.
+  ``FLAT_SPAN`` sets how far the flats reach up the section, and ``FINGER_RATE`` caps the speed of the finger target,
+  as the close rate of the rig gripper driver does.
 - The tote is the tapered grey tote of ``robolab/lab_tasks/layout.json``, with flat walls in place of the rounded
   corners. Its frame is at the bottom centre, x along the long side.
 """
@@ -53,11 +54,13 @@ BOTTLE_CAP_RADIUS = 0.0155
 BOTTLE_CAP_Z = (0.275, 0.320)
 BOTTLE_LENGTH = 0.32
 BOTTLE_MASS = 0.032
-# The fingers squeeze the real bottle to about 47 mm, so the collider is 46 mm wide across the flats.
-SQUEEZE_HALF_WIDTH = 0.023
-# Soft squeeze: None keeps the rigid finger contact. A (stiffness N/m, damping N s/m) pair makes each finger to bottle
-# contact a spring, through explicit contact pairs.
-SQUEEZE_SPRING = None
+# The collider is 60 mm wide across the flats. The fingers squeeze the real bottle to about 47 mm; the springs below
+# give that squeeze. A rigid 46 mm collider let a bottle go once the finger target opened past it.
+SQUEEZE_HALF_WIDTH = 0.030
+# A (stiffness N/m, damping N s/m) pair makes each finger to bottle contact a spring, through explicit contact pairs.
+# None keeps the rigid finger contact. Over 32 replays per episode, (6000, 40) placed 0.688 and 1.156 bottles on B1
+# and B2, where the rigid contact placed 0.219 and 1.062.
+SQUEEZE_SPRING = (6000, 40)
 FLAT_SPAN = 0.7
 # A solref for the finger to bottle pairs, used when SQUEEZE_SPRING is None.
 SQUEEZE_SOLREF = None
