@@ -370,8 +370,8 @@ class TeleopService:
         self._trackers: dict[str | None, Tracker] = {}
         # The filter of the pose of the hand of each arm, from Ready on, when the session asks for one
         self._hand_filters: dict[str | None, HandFilter] = {}
-        # The cap on the lead of each target, from Ready on, when the session asks for one
-        self._lead_cap: LeadCap | None = None
+        # The cap on the lead of each target, from Ready on
+        self._lead_cap = LeadCap()
         # The arms whose control went off because no sample came within the silence limit, until control comes on
         self._connection_lost: set[str | None] = set()
         # The last camera images of the run, by name, in the order that the client sends them.
@@ -568,7 +568,7 @@ class TeleopService:
         self._set_phase(Phase.IDLE, cause)
         self._events, self._clutched, self._connection_lost = [], set(), set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
-        self._hand_filters, self._lead_cap = {}, None
+        self._hand_filters, self._lead_cap = {}, LeadCap()
         self._headset_camera, self._frames, self._resumable_until = None, 0, None
         self._end, self._heads_up_until, self._help, self._press = None, None, None, None
 
@@ -953,7 +953,7 @@ class TeleopService:
     def _drive_arm(
         self, arm: str | None, sample: _Sample | None, events: Sequence[tuple[str, Event]], robot_pose: geom.Transform3D
     ) -> np.ndarray | None:
-        """Apply clutch presses and return a target only while the controller drives the arm. A lead cap holds the
+        """Apply clutch presses and return a target only while the controller drives the arm. The lead cap holds the
         target near ``robot_pose``. Hold the lock."""
         tracker, controller = self._trackers[arm], ARM_CONTROLLERS[arm]
         name, clutch = self._arm_name(arm), self.CLUTCH_BUTTONS[controller]
@@ -980,8 +980,7 @@ class TeleopService:
             else:
                 self._log(f'{name} off: the headset does not track the controller')
         if tracker.on and target is not None:
-            if self._lead_cap is not None:
-                target = self._lead_cap.hold(target, robot_pose)
+            target = self._lead_cap.hold(target, robot_pose)
             return np.append(target.as_vector(QUAT), 0.0 if buttons is None else ButtonMap.grip(buttons.values))
         return None
 

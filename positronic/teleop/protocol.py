@@ -99,8 +99,7 @@ class SessionParams:
     ``None`` is the first one. The client sends the camera images as JPEG at ``jpeg_quality``. With a
     ``video_bitrate`` in bits per second, it sends them as H.264 at that bit rate and ``video_fps`` in place of JPEG.
     With a ``hand_cutoff_hz``, a ``HandFilter`` at that cutoff smooths the pose of each controller.
-    With ``lead_cap_m`` and ``lead_cap_deg``, a ``LeadCap`` holds the target of each arm at most that shift and that
-    turn from the pose of the arm. The two come together.
+    A ``LeadCap`` holds the target of each arm at most ``lead_cap_m`` and ``lead_cap_deg`` from the pose of the arm.
     """
 
     operator_position: OperatorPosition | None = OperatorPosition.FRONT
@@ -128,10 +127,6 @@ class SessionParams:
         check_positive_int(self.video_fps, 'video_fps')
         if self.hand_cutoff_hz is not None:
             check_finite_positive(self.hand_cutoff_hz, 'hand_cutoff_hz')
-        if (self.lead_cap_m is None) != (self.lead_cap_deg is None):
-            raise ValueError(
-                f'lead_cap_m and lead_cap_deg come together, got {self.lead_cap_m!r} and {self.lead_cap_deg!r}'
-            )
         for name, cap in (('lead_cap_m', self.lead_cap_m), ('lead_cap_deg', self.lead_cap_deg)):
             if cap is not None:
                 check_finite_positive(cap, name)
@@ -161,11 +156,10 @@ class SessionParams:
         """The transform of the operator position, or ``None`` in UMI mode."""
         return None if self.operator_position is None else self.operator_position.value
 
-    def lead_cap(self) -> LeadCap | None:
-        """The cap on the lead of each target, or ``None`` for no cap."""
-        if self.lead_cap_m is None or self.lead_cap_deg is None:
-            return None
-        return LeadCap(self.lead_cap_m, math.radians(self.lead_cap_deg))
+    def lead_cap(self) -> LeadCap:
+        """The cap on the lead of each target."""
+        turn = None if self.lead_cap_deg is None else math.radians(self.lead_cap_deg)
+        return LeadCap(self.lead_cap_m, turn)
 
 
 def session_query(**params: Any) -> str:

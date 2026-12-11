@@ -128,6 +128,21 @@ def test_a_lead_cap_holds_only_the_part_of_the_lead_that_is_past_the_cap():
     np.testing.assert_array_equal(held.rotation.as_quat, shifted.rotation.as_quat)
 
 
+def test_a_lead_cap_with_no_cap_on_a_part_leaves_that_part_as_it_is():
+    far = geom.Transform3D(
+        ROBOT.translation + [0.5, 0.0, 0.0], geom.Rotation.from_rotvec(np.array([1.0, 0.0, 0.0])) * ROBOT.rotation
+    )
+
+    shift_held = LeadCap(shift_m=0.04).hold(far, ROBOT)
+    turn_held = LeadCap(turn_rad=np.radians(15.0)).hold(far, ROBOT)
+
+    np.testing.assert_allclose(shift_held.translation - ROBOT.translation, [0.04, 0.0, 0.0], atol=1e-12)
+    np.testing.assert_array_equal(shift_held.rotation.as_quat, far.rotation.as_quat)
+    np.testing.assert_array_equal(turn_held.translation, far.translation)
+    np.testing.assert_allclose((turn_held.rotation * ROBOT.rotation.inv).as_rotvec, [np.radians(15.0), 0, 0], atol=1e-9)
+    np.testing.assert_array_equal(LeadCap().hold(far, ROBOT).as_matrix, far.as_matrix)
+
+
 @pytest.mark.parametrize(
     'cap', [{'shift_m': 0.0}, {'turn_rad': -1.0}, {'shift_m': float('inf')}, {'turn_rad': float('nan')}]
 )

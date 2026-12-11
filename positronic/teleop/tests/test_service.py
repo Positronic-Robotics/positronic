@@ -1163,8 +1163,6 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(video_fps=2.5)
     with pytest.raises(ValueError, match='hand_cutoff_hz must be finite and positive'):
         session_query(hand_cutoff_hz=0)
-    with pytest.raises(ValueError, match='lead_cap_m and lead_cap_deg come together'):
-        session_query(lead_cap_m=0.04)
     with pytest.raises(ValueError, match='lead_cap_deg must be finite and positive'):
         session_query(lead_cap_m=0.04, lead_cap_deg=0)
     with pytest.raises(TypeError, match='warm_up'):
