@@ -148,11 +148,20 @@ only the user at the screen has the sound output.
 ### Contact buzz
 
 With `--contact_force=<newtons>`, the Quest controller of an arm under control buzzes when a contact of the arm starts:
-the force on the gripper changes by more than `contact_force` within `--contact_window_sec` (0.3 s by default). The
-force estimate of the Franka drifts slowly with the pose and the speed of the arm, so only a fast change counts. A push
-that holds gives one buzz. A release gives no buzz: it is a change that brings the force nearer to the force before the
-last contact. The driver of each arm must estimate the wrench. The Franka driver does, and the YAM driver does not. The
-service logs each contact with the change of the force. Set the values on the rig.
+the force on the gripper changes by more than `contact_force` within `--contact_window_sec` (0.3 s by default), and the
+change is still at least `contact_force` `--contact_hold_sec` later (0.15 s by default). The force estimate of the
+Franka drifts slowly with the pose and the speed of the arm, so only a fast change counts. When the arm accelerates, the
+estimate changes by about 10 N for a short time, so a change that does not hold gives no buzz. A push that holds gives
+one buzz. A release gives no buzz: it is a change that brings the force nearer to the force before the last contact.
+
+An arm buzzes again only `--contact_gap_sec` after its last buzz (3 s by default). No buzz comes for
+`--contact_after_error_sec` after an arm error (1.5 s by default). An arm error is an ERROR status of the arm, or a
+wrench that reads the same for 0.1 s. A collision stop of the Franka freezes its state for about 0.5 s, and the force
+then starts again near zero. An arm error also clears the force before it, so the drop after a stop gives no buzz.
+
+Each session asks for the wrench and the status of each arm. The driver of each arm must estimate the wrench. The
+Franka driver does, and the YAM driver does not. The service logs each contact with the change of the force. Set the
+values on the rig.
 
 ### Help requests
 

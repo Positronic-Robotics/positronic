@@ -20,7 +20,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum, IntEnum, StrEnum
-from functools import reduce
+from functools import partial, reduce
 from operator import and_
 from pathlib import Path
 from typing import Any
@@ -34,6 +34,7 @@ from positronic_wire import wire
 
 from positronic import geom, keys
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
+from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webxr import LEFT, RIGHT, ControllerButtons
 from positronic.gui.video_stream import AnnexBDecoder
@@ -59,7 +60,7 @@ from positronic.utils import check_finite_positive
 
 from .clutch import CONTROLLER_AXES, HandFilter, Tracker
 from .contact import ContactChange, ContactSense
-from .protocol import EE_POSE, EE_WRENCH, GRIP, TASK, VIEW_SIZE, HelpFields, SessionParams, camera_names
+from .protocol import EE_POSE, EE_WRENCH, GRIP, STATUS, TASK, VIEW_SIZE, HelpFields, SessionParams, camera_names
 
 logger = logging.getLogger(__name__)
 
@@ -311,8 +312,9 @@ class TeleopService:
     preparation of a session waits for Ready or Cancel up to ``ready_limit``. A warm-up session opens at once and starts
     the heads-up of its run, up to ``heads_up_limit`` or until a trial waits for Ready.
 
-    With a ``contact_force`` in newtons, each session asks for the wrench of each arm. `buzzes` then counts the contacts
-    of each arm under control (`ContactSense` over ``contact_window_sec``), by the controller that drives the arm.
+    With a ``contact_force`` in newtons, each session asks for the wrench and the status of each arm. `buzzes` then
+    counts the contacts of each arm under control (`ContactSense` with the ``contact_*`` times), by the controller that
+    drives the arm.
     """
 
     # How often a wait for Ready checks that the model server cancelled the preparation.
@@ -340,19 +342,31 @@ class TeleopService:
         heads_up_limit: float = 30 * 60.0,
         contact_force: float | None = None,
         contact_window_sec: float = 0.3,
+        contact_hold_sec: float = 0.15,
+        contact_gap_sec: float = 3.0,
+        contact_after_error_sec: float = 1.5,
     ):
         limits = (
             ('ready_limit', ready_limit),
             ('silence_limit', silence_limit),
             ('heads_up_limit', heads_up_limit),
             ('contact_window_sec', contact_window_sec),
+            ('contact_hold_sec', contact_hold_sec),
+            ('contact_gap_sec', contact_gap_sec),
+            ('contact_after_error_sec', contact_after_error_sec),
         )
         for name, value in limits:
             check_finite_positive(value, name)
         if contact_force is not None:
             check_finite_positive(contact_force, 'contact_force')
         self.contact_force = contact_force
-        self.contact_window_sec = contact_window_sec
+        self._new_contact_sense = partial(
+            ContactSense,
+            window_sec=contact_window_sec,
+            hold_sec=contact_hold_sec,
+            gap_sec=contact_gap_sec,
+            after_error_sec=contact_after_error_sec,
+        )
         self._binds = served_address
         self._auth_token = auth_token
         # The cameras of the station: a session that names no cameras gets these
@@ -965,12 +979,13 @@ class TeleopService:
             return element
 
     def _sense_contacts(self, request: Mapping[str, Any], force: float) -> None:
-        """Count a buzz for each arm under control whose contact starts with the wrench in ``request``. Hold the
-        lock."""
+        """Count a buzz for each arm under control whose contact starts with the wrench and the status in ``request``.
+        Hold the lock."""
         for arm, tracker in self._trackers.items():
-            sense = self._contacts.setdefault(arm, ContactSense(force, self.contact_window_sec))
+            sense = self._contacts.setdefault(arm, self._new_contact_sense(force))
             wrench = np.asarray(request[keys.arm_channel(EE_WRENCH, arm)]) if tracker.on else None
-            update = sense.update(time.monotonic(), wrench)
+            status = RobotStatus(int(np.asarray(request[keys.arm_channel(STATUS, arm)]).item()))
+            update = sense.update(time.monotonic(), wrench, status)
             if update.non_finite_force and arm not in self._non_finite_wrench:
                 # The buzz is an optional feature, so a bad wrench skips the frame and does not end the session
                 self._non_finite_wrench.add(arm)
@@ -980,7 +995,7 @@ class TeleopService:
                 self._buzzes[ARM_CONTROLLERS[arm]] += 1
                 self._log(
                     f'{self._arm_name(arm)} contact: the force changed by {update.force_change:.1f} N '
-                    f'in {sense.window_sec:g} s'
+                    f'and held for {sense.hold_sec:g} s'
                 )
 
     def buzzes(self) -> dict[str, int]:
@@ -1121,10 +1136,10 @@ class TeleopModel(Model):
         self._open = False
 
     @classmethod
-    def client_stack(cls, settings: SessionParams, wrench: bool = False) -> dict[str, Any]:
+    def client_stack(cls, settings: SessionParams, contact: bool = False) -> dict[str, Any]:
         """The client stack of a session: one frame for each call, the state of the arms at ``GRIPPER_SITE`` and the
-        images of the robot, the targets as commands, and the end of the trial. With ``wrench``, the state of each arm
-        has its wrench."""
+        images of the robot, the targets as commands, and the end of the trial. With ``contact``, the state of each arm
+        has its wrench and its status."""
         # TODO: A sim run that does not charge inference time holds its clock during each call, so a person cannot
         #  control it. Refuse such a run.
         if settings.video_bitrate is None:
@@ -1140,8 +1155,9 @@ class TeleopModel(Model):
             command = keys.arm_channel(keys.ROBOT_COMMAND, arm)
             state[keys.arm_channel(EE_POSE, arm)] = {pose: 7}
             state[keys.arm_channel(GRIP, arm)] = {keys.arm_channel(keys.GRIP, arm): 1}
-            if wrench:
+            if contact:
                 state[keys.arm_channel(EE_WRENCH, arm)] = {f'{arm_state}{keys.EE_WRENCH_SUFFIX}': 6}
+                state[keys.arm_channel(STATUS, arm)] = {f'{arm_state}{keys.STATUS_SUFFIX}': 1}
             poses += [pose, f'{command}{keys.POSE_SUFFIX}', command]
         observation = StateObservationCodec(state, task_field=TASK) & (
             image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.AREA)
@@ -1166,7 +1182,7 @@ class TeleopModel(Model):
         except BaseException:
             self._open = False
             raise
-        stack = self.client_stack(settings, wrench=self._service.contact_force is not None)
+        stack = self.client_stack(settings, contact=self._service.contact_force is not None)
         return TeleopSession(self._service, settings, stack, self._release)
 
     def _release(self) -> None:

@@ -1,3 +1,4 @@
+import itertools
 import json
 import logging
 import os
@@ -57,6 +58,7 @@ from positronic.cli.eval.run import main
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers import webxr
+from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.drivers.webxr import INPUT_PATH, STATE_PATH, ControllerButtons, WebXR
@@ -417,13 +419,14 @@ def _press_in_ready_wait(service: TeleopService, headset: _Headset, **buttons: f
         yield
 
 
-def _drive(run, seconds: float, obs: dict = OBS) -> tuple[list[Step], PolicyEnd | None]:
-    """Send ``obs`` to the run for ``seconds``. Return its steps, and its end if it ended."""
+def _drive(run, seconds: float, obs: dict | Iterator[dict] = OBS) -> tuple[list[Step], PolicyEnd | None]:
+    """Send ``obs``, or each next one of ``obs``, to the run for ``seconds``. Return its steps, and its end if it
+    ended."""
     steps = []
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
-            step = run.send(obs)
+            step = run.send(obs if isinstance(obs, dict) else next(obs))
         except StopIteration as end:
             return steps, end.value
         assert step is not None
@@ -440,11 +443,14 @@ def _is_move(step: Step) -> bool:
     return keys.ROBOT_COMMAND in step.commands
 
 
-def _drive_until(run, condition: Callable[[Step], bool], seconds: float = 5.0, obs: dict = OBS) -> Step:
-    """Send ``obs`` to the run until it makes a step for which ``condition`` holds, and return that step."""
+def _drive_until(
+    run, condition: Callable[[Step], bool], seconds: float = 5.0, obs: dict | Iterator[dict] = OBS
+) -> Step:
+    """Send ``obs``, or each next one of ``obs``, to the run until it makes a step for which ``condition`` holds, and
+    return that step."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        step = run.send(obs)
+        step = run.send(obs if isinstance(obs, dict) else next(obs))
         assert step is not None
         if condition(step):
             return step
@@ -1154,6 +1160,8 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(arms='BIMANUAL', cameras=[keys.arm_channel(protocol.GRIP, keys.LEFT_ARM)])
     with pytest.raises(ValueError, match='must not be a field of a frame request'):
         session_query(cameras=[protocol.EE_WRENCH])
+    with pytest.raises(ValueError, match='must not be a field of a frame request'):
+        session_query(cameras=[protocol.STATUS])
     with pytest.raises(ValueError, match='jpeg_quality must be an integer between 0 and 100'):
         session_query(jpeg_quality=90.5)
     with pytest.raises(ValueError, match='video_bitrate must be a positive integer'):
@@ -1210,18 +1218,37 @@ def test_the_client_stack_states_the_grip_point_as_the_frame_of_the_pose_and_the
 # A wrench estimate with no contact that is not zero, as the Franka gives with a gripper on it, and with a push of 15 N
 FREE_WRENCH = np.array([3.0, -2.0, 5.0, 0.0, 0.0, 0.0])
 PUSHED_WRENCH = FREE_WRENCH + np.array([0.0, 0.0, 15.0, 0.0, 0.0, 0.0])
+STATUSES = {
+    arm: f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.STATUS_SUFFIX}'
+    for arm in (*keys.ONE_ARM, *keys.BIMANUAL_ARMS)
+}
+CONTACT_OBS = {**OBS, STATUSES[None]: RobotStatus.AVAILABLE}
+
+
+def _estimates(obs: dict, *wrench_keys: str) -> Iterator[dict]:
+    """``obs`` without end. The torque of each wrench differs in each one, as in an estimate: a wrench that reads the
+    same is an arm error (`ContactSense.FROZEN_SEC`). A frame takes only some of them, so no two are the same."""
+    for index in itertools.count():
+        noise = np.array([0.0, 0.0, 0.0, 1e-4 * index, 0.0, 0.0])
+        yield {**obs, **{key: obs[key] + noise for key in wrench_keys}}
 
 
 @pytest.fixture
 def contact_service(socket_path):
     with TeleopService(
-        ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC, contact_force=10.0
+        ServedUnixSocket(socket_path),
+        ready_limit=60.0,
+        silence_limit=60.0,
+        hold_sec=HOLD_SEC,
+        contact_force=10.0,
+        contact_after_error_sec=1.0,
     ) as served:
         yield served
 
 
 def test_a_contact_of_the_arm_under_control_buzzes_its_controller_once(contact_service, socket_path, runtime):
-    free, pushed = {**OBS, keys.EE_WRENCH: FREE_WRENCH}, {**OBS, keys.EE_WRENCH: PUSHED_WRENCH}
+    free = _estimates({**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
+    pushed = _estimates({**CONTACT_OBS, keys.EE_WRENCH: PUSHED_WRENCH}, keys.EE_WRENCH)
     with _Headset(contact_service) as headset:
         run = _readied_run(contact_service, headset, runtime, socket_path)
         _drive(run, 0.2, pushed)
@@ -1234,12 +1261,33 @@ def test_a_contact_of_the_arm_under_control_buzzes_its_controller_once(contact_s
         run.close()
 
 
+def test_an_error_status_of_the_arm_gives_no_buzz_for_the_time_after_an_error(contact_service, socket_path, runtime):
+    free = _estimates({**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
+    pushed = _estimates({**CONTACT_OBS, keys.EE_WRENCH: PUSHED_WRENCH}, keys.EE_WRENCH)
+    error = {**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH, STATUSES[None]: RobotStatus.ERROR}
+    with _Headset(contact_service) as headset:
+        run = _readied_run(contact_service, headset, runtime, socket_path)
+        headset.press(a=1.0)
+        _drive_until(run, _is_move, obs=free)
+        _drive(run, 0.05, error)
+        errored_at = time.monotonic()
+        _drive(run, 0.1, free)
+        _drive(run, 0.3, pushed)
+        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
+        assert time.monotonic() - errored_at < 1.0
+        _drive(run, 0.7, free)
+        _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=pushed)
+        run.close()
+
+
 def test_a_wrench_that_is_not_finite_gives_no_buzz_and_one_error_log_and_a_later_contact_buzzes_once(
     contact_service, socket_path, runtime, caplog
 ):
     caplog.set_level(logging.INFO, logger=service_module.__name__)
-    free, pushed = {**OBS, keys.EE_WRENCH: FREE_WRENCH}, {**OBS, keys.EE_WRENCH: PUSHED_WRENCH}
-    bad = {**OBS, keys.EE_WRENCH: FREE_WRENCH + np.array([np.nan, 0.0, 0.0, 0.0, 0.0, 0.0])}
+    free = _estimates({**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
+    pushed = _estimates({**CONTACT_OBS, keys.EE_WRENCH: PUSHED_WRENCH}, keys.EE_WRENCH)
+    bad_wrench = FREE_WRENCH + np.array([np.nan, 0.0, 0.0, 0.0, 0.0, 0.0])
+    bad = _estimates({**CONTACT_OBS, keys.EE_WRENCH: bad_wrench}, keys.EE_WRENCH)
     with _Headset(contact_service) as headset:
         run = _readied_run(contact_service, headset, runtime, socket_path)
         headset.press(a=1.0)
@@ -1260,8 +1308,10 @@ def test_in_a_bimanual_session_a_contact_of_the_left_arm_buzzes_the_left_control
     contact_service, socket_path, runtime
 ):
     wrenches = {arm: f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_WRENCH_SUFFIX}' for arm in keys.BIMANUAL_ARMS}
-    free = {**BIMANUAL_OBS, **dict.fromkeys(wrenches.values(), FREE_WRENCH)}
-    pushed = {**free, wrenches[keys.LEFT_ARM]: PUSHED_WRENCH}
+    statuses = {STATUSES[arm]: RobotStatus.AVAILABLE for arm in keys.BIMANUAL_ARMS}
+    free_obs = {**BIMANUAL_OBS, **statuses, **dict.fromkeys(wrenches.values(), FREE_WRENCH)}
+    free = _estimates(free_obs, *wrenches.values())
+    pushed = _estimates({**free_obs, wrenches[keys.LEFT_ARM]: PUSHED_WRENCH}, *wrenches.values())
     with _Headset(contact_service) as headset:
         run = _readied_run(contact_service, headset, runtime, socket_path, arms='BIMANUAL')
         headset.press_left(a=1.0)
@@ -1273,11 +1323,12 @@ def test_in_a_bimanual_session_a_contact_of_the_left_arm_buzzes_the_left_control
         run.close()
 
 
-def test_the_client_stack_sends_the_wrench_of_each_arm_only_with_a_contact_force():
+def test_the_client_stack_sends_the_wrench_and_the_status_of_each_arm_only_with_a_contact_force():
     settings = protocol.SessionParams(cameras=(keys.WRIST_IMAGE,), arms=protocol.Arms.BIMANUAL)
     wrenches = [f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_WRENCH_SUFFIX}' for arm in keys.BIMANUAL_ARMS]
-    assert all(wrench not in json.dumps(TeleopModel.client_stack(settings)) for wrench in wrenches)
-    assert all(wrench in json.dumps(TeleopModel.client_stack(settings, wrench=True)) for wrench in wrenches)
+    fields = [*wrenches, *(STATUSES[arm] for arm in keys.BIMANUAL_ARMS)]
+    assert all(field not in json.dumps(TeleopModel.client_stack(settings)) for field in fields)
+    assert all(field in json.dumps(TeleopModel.client_stack(settings, contact=True)) for field in fields)
 
 
 def test_the_headset_bridge_emits_the_buzz_counts_of_the_service_at_the_start_and_at_each_change(
@@ -1548,7 +1599,18 @@ def test_a_model_server_that_fails_after_its_start_stops_the_process(socket_path
         assert interrupted.wait(timeout=5)
 
 
-@pytest.mark.parametrize('name', ['ready_limit', 'silence_limit', 'heads_up_limit', 'contact_window_sec'])
+@pytest.mark.parametrize(
+    'name',
+    [
+        'ready_limit',
+        'silence_limit',
+        'heads_up_limit',
+        'contact_window_sec',
+        'contact_hold_sec',
+        'contact_gap_sec',
+        'contact_after_error_sec',
+    ],
+)
 @pytest.mark.parametrize('value', [0.0, -1.0, float('nan'), float('inf')])
 def test_a_time_limit_that_is_not_finite_and_positive_is_refused(socket_path, name, value):
     limits = {'ready_limit': 1.0, 'silence_limit': 0.05, name: value}

@@ -268,6 +268,9 @@ def serve(
     heads_up_limit: float = 30 * 60.0,
     contact_force: float | None = None,
     contact_window_sec: float = 0.3,
+    contact_hold_sec: float = 0.15,
+    contact_gap_sec: float = 3.0,
+    contact_after_error_sec: float = 1.5,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -283,8 +286,10 @@ def serve(
     teleoperator faces does not count; it puts the axes of the controller in the frame of the headset.
     ``--controller_axes=None`` counts the moves in the axes of the headset.
     ``contact_force`` in newtons buzzes the controller of an arm under control at the start of a contact: a change of
-    the force on the gripper by more than ``contact_force`` within ``contact_window_sec`` seconds (`ContactSense`). It
-    needs a robot whose driver estimates the wrench, such as the Franka. With None, no controller buzzes.
+    the force on the gripper by more than ``contact_force`` within ``contact_window_sec`` seconds, which is still at
+    least ``contact_force`` ``contact_hold_sec`` later (`ContactSense`). An arm buzzes again only after
+    ``contact_gap_sec``, and not for ``contact_after_error_sec`` after an arm error. It needs a robot whose driver
+    estimates the wrench, such as the Franka. With None, no controller buzzes.
     ``webxr.stale_limit`` must not exceed ``silence_limit``: a message that comes later than the silence limit finds
     control off, so its presses must do nothing.
     """
@@ -318,6 +323,9 @@ def serve(
         heads_up_limit=heads_up_limit,
         contact_force=contact_force,
         contact_window_sec=contact_window_sec,
+        contact_hold_sec=contact_hold_sec,
+        contact_gap_sec=contact_gap_sec,
+        contact_after_error_sec=contact_after_error_sec,
     )
     headset = _Headset(service, webxr.video_fps)
     ready_text = (
