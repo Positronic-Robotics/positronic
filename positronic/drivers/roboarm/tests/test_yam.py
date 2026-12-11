@@ -2209,6 +2209,14 @@ def test_a_blocking_move_that_a_wall_holds_back_arrives_after_it_catches_up(worl
         rig.loop.close()
 
 
+def _on_triangle(a: np.ndarray, b: np.ndarray, c: np.ndarray, spacing: float) -> np.ndarray:
+    """Points on the triangle ``a``, ``b``, ``c``, no farther apart than ``spacing``."""
+    n = max(1, int(np.ceil(max(np.linalg.norm(b - a), np.linalg.norm(c - a), np.linalg.norm(c - b)) / spacing)))
+    i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1))
+    inside = i + j <= n
+    return a + np.outer(i[inside] / n, b - a) + np.outer(j[inside] / n, c - a)
+
+
 @pytest.mark.parametrize('opening', np.linspace(0.0, 1.0, FINGER_OPENINGS))
 def test_the_clearance_points_cover_every_mesh_face_of_the_arm_at_each_sampled_opening_of_the_fingers(opening):
     kinematics = YamKinematics()
@@ -2244,14 +2252,6 @@ def test_the_clearance_points_cover_every_mesh_face_of_the_arm_at_each_sampled_o
         for part in np.array_split(np.vstack(surface), 64):
             reach = np.linalg.norm(part[:, None] - points[None], axis=2) - shape.cover_m
             assert np.all(reach.min(axis=1) <= allowed), f'a mesh face of {name} is out of the cover of its points'
-
-
-def _on_triangle(a: np.ndarray, b: np.ndarray, c: np.ndarray, spacing: float) -> np.ndarray:
-    """Points on the triangle ``a``, ``b``, ``c``, no farther apart than ``spacing``."""
-    n = max(1, int(np.ceil(max(np.linalg.norm(b - a), np.linalg.norm(c - a), np.linalg.norm(c - b)) / spacing)))
-    i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1))
-    inside = i + j <= n
-    return a + np.outer(i[inside] / n, b - a) + np.outer(j[inside] / n, c - a)
 
 
 def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_moving_toward_it_faster():
