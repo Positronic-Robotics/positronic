@@ -27,7 +27,8 @@ class Session(ABC):
     """A prepared, warm session that owns its state while sharing loaded weights.
 
     ``close`` releases that state. ``output_images`` selects result values for JPEG serialization.
-    ``max_in_flight`` bounds the client's outstanding calls and worker count.
+    ``max_in_flight`` bounds the client's outstanding calls and worker count for a client stack that keeps no state
+    between encodes. The client runs a stack that keeps such state one call at a time.
     """
 
     def __init__(

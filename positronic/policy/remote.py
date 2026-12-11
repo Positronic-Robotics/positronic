@@ -233,7 +233,9 @@ class RemotePolicy(Policy):
             try:
                 server_meta = dict(session.metadata)
                 stack = declared_stack(server_meta, session.protocol_version)
-                execution = ExecutionRuntime(runtime, max_in_flight=session.max_in_flight)
+                execution = ExecutionRuntime(
+                    runtime, max_in_flight=1 if stack._encode_depends_on_previous else session.max_in_flight
+                )
                 stack_meta = dict(stack.meta())
                 # The declared stack runs on this client under every protocol, so its frames and its needs count for
                 # each server.

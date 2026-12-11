@@ -1733,6 +1733,58 @@ def test_each_policy_run_starts_a_decodable_video_stream_even_after_a_startup_re
     assert _observations_sent(dropped)[0]['cam'] == _observations_sent(reopened)[0]['cam']
 
 
+@pytest.mark.parametrize(
+    'make_codec',
+    [lambda: EncodeVideo([['cam']], bitrate=500_000, fps=10), lambda: ChangesOnly(['cam'])],
+    ids=['video', 'changes_only'],
+)
+def test_a_stack_with_a_stateful_codec_runs_one_encode_at_a_time_when_the_server_allows_more(
+    runtime, monkeypatch, make_codec
+):
+    codec = make_codec()
+    schedule = InferenceSchedule(
+        10,
+        request_timing=RequestTiming.every(0.1),
+        merge=TrajectoryMerge.at_observation(),
+        latency_estimate=ConstantDuration(),
+    )
+    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: Sequential(schedule, codec).to_spec()})
+    session.protocol_version = protocol.ProtocolVersion.V3
+    session.max_in_flight = 4
+    session.infer.return_value = None
+    lock = threading.Lock()
+    running = peak = 0
+    started = [threading.Event() for _ in range(session.max_in_flight)]
+    release = threading.Event()
+
+    def encode(self, data):
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        started[data[policy_keys.CALL_ID]].set()
+        try:
+            assert release.wait(timeout=5)
+            return data
+        finally:
+            with lock:
+                running -= 1
+
+    monkeypatch.setattr(type(codec), 'encode', encode)
+    image = np.zeros((16, 16, 3), dtype=np.uint8)
+    run = runtime.start(policy)
+    try:
+        for index in range(session.max_in_flight):
+            run.send({policy_keys.OBS_TIME_NS: index * 100_000_000, 'cam': image})
+        admitted = session.max_in_flight - runtime.metadata_snapshot().get(policy_keys.SKIPPED_SAMPLES, 0)
+        assert all(event.wait(timeout=2) for event in started[:admitted])
+        assert peak == 1
+    finally:
+        release.set()
+        runtime.close()
+        run.close()
+
+
 @pytest.mark.parametrize('capacity', [1, 3, 20])
 def test_session_controls_its_own_capacity_and_workers(runtime, capacity):
     schedule = InferenceSchedule(
