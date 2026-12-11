@@ -697,7 +697,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._measured_joints: np.ndarray | None = None  # the joints of the last reading, None until the first
         self._sent_at = 0.0
         self._stream = stream
-        self.posture_turns_on = True  # the value of ``Robot.posture_turns_on``, which the driver loop writes
+        self.posture_turns_on = True  # whether a stream may turn the arm to another posture
         self._obstacles = obstacles
         self._scene = _Scene(kinematics, obstacles, base_pose)
         self._follow: _Follow | None = None  # None while no stream of world poses runs
@@ -1227,10 +1227,10 @@ class _Arm(DriverRun[command.CommandType]):
         follow.out_of_reach = pos > self._MISS_M or rot > self._MISS_RAD
         if not follow.out_of_reach:  # the followed joints lag the target, and catch up
             return None
-        turns_on = self.posture_turns_on
         answer = None
-        if turns_on:
+        if self.posture_turns_on:
             answer = yield from self._kin.ik_steps(target, sent, *joint_range, accept=self._unblocked)
+        turns_on = self.posture_turns_on  # the switch can go off while the search runs
         failed = follow.failed
         if (
             answer is not None
@@ -1242,7 +1242,7 @@ class _Arm(DriverRun[command.CommandType]):
             answer = None  # the same turn stalled for about the same target
         now = self.clock.now()
         sent = cast(Setpoint, self._setpoint).q  # the arm followed on while the search ran
-        if answer is not None and self._cost(target, answer, sent) < self._cost(target, nearest, sent):
+        if turns_on and answer is not None and self._cost(target, answer, sent) < self._cost(target, nearest, sent):
             logger.warning(
                 f'{goal} is {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° from the nearest pose of this posture; '
                 f'turning the joints to {np.round(answer, 3)}, at most '

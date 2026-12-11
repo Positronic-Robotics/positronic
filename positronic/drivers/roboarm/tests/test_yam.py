@@ -1384,6 +1384,37 @@ def test_a_cartesian_stream_past_the_end_of_joint_1_with_posture_turns_off_stops
     np.testing.assert_array_equal(asked[-100:], np.tile(asked[-1], (100, 1)))
 
 
+def test_a_search_of_the_postures_that_the_switch_turns_off_part_way_starts_no_turn(caplog, monkeypatch):
+    # rules-allow: implementation-bound-tests — the switch goes off while the IK search of the other postures runs
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(search_steps_per_tick=FOLLOW_STEPS))
+    ik_steps = YamKinematics.ik_steps
+    settled = False
+
+    def ik_steps_with_the_switch_off(self, *args, **kwargs):  # each step takes two ticks, so the search spans ticks
+        if settled:
+            rig.posture_turns_on.push(False)
+        steps = ik_steps(self, *args, **kwargs)
+        while True:
+            try:
+                spent = next(steps)
+            except StopIteration as done:
+                return done.value
+            yield spent
+            yield spent
+
+    monkeypatch.setattr(YamKinematics, 'ik_steps', ik_steps_with_the_switch_off)
+    try:
+        rig.ready()
+        _stream_poses(rig, _around_the_base(np.linspace(0.0, -230.0, 800)))
+        assert 'turning the joints' not in caplog.text, 'the turn started while the target moved'
+        settled = True
+        _stream_poses(rig, [_around_the_base(np.array([-230.0]))[-1]] * 1000)
+        assert 'turning the joints' not in caplog.text
+        assert 'posture turns are off' in caplog.text
+    finally:
+        rig.loop.close()
+
+
 def test_a_blocking_move_with_posture_turns_off_still_turns_the_arm_to_another_posture(world, rig):
     rig.posture_turns_on.push(False)
     rig.ready()
