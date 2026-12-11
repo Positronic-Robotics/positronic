@@ -429,7 +429,7 @@ class _Arm(DriverRun[command.CommandType]):
         # A sync move that arrived while the arm errors, with its receipt, held until the error clears or the grace
         # runs out.
         self._held: tuple[pimm.calls.Call[command.CommandType, MoveStatus], CommandReceipt | None] | None = None
-        # Whether the last reading of the driver loop had an error. The readings of a move leave it alone.
+        # Whether the last reading of the driver loop had an error.
         self.last_reading_errored = False
         self._error_started = 0.0
         self._q_at_error = np.zeros(len(_PARK_JOINTS))
@@ -1586,7 +1586,7 @@ class Robot(pimm.ControlSystem):
         if not arm.connected:
             self._serve_without_connection(session, arm, brakes)
         elif (reading := arm.read()) is None:
-            return  # no wait: the next tick serves the lost connection at once
+            return
         else:
             yield from self._serve_connected_arm(session, arm, brakes, *reading)
         yield arm.limiter.wait()
