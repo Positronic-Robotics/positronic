@@ -404,7 +404,7 @@ class _Pairs(NamedTuple):
 
 class _Gaps:
     """The gaps of the points of the arm to ``obstacles`` at joints ``q``, in the world frame. With
-    ``measured`` joints, each gap is the smaller of the gaps at ``q`` and at ``measured``, with the normal of that pose.
+    ``measured`` joints, each point has a pair at ``q`` and a pair at ``measured``, and ``least`` is the smaller limit.
     A point stands for the mesh near it, so its gap is its distance less its cover and its clearance.
 
     A sphere around the points of each body gives a lower limit of the gaps of the body to each obstacle, ``least``,
@@ -512,30 +512,28 @@ class _Gaps:
         bodies, boxes = body[of_point], box[of_point]
         low, high = self._lower[boxes], self._upper[boxes]
         at = [np.concatenate(points) for points in zip(*(self._points(b) for b in body), strict=True)]
-        distance, normal = box_distances(at[0], low, high)
-        arm = at[0] - self._poses[0][1][bodies]
-        pose = np.zeros(len(bodies), dtype=int)
-        # The arm sags below the joints sent and lags them. The step turns each pose by the same joints.
-        for index, (points, (_, origins)) in enumerate(zip(at[1:], self._poses[1:], strict=True), start=1):
-            other, other_normal = box_distances(points, low, high)
-            nearer = other < distance
-            distance = np.minimum(distance, other)
-            normal = np.where(nearer[:, None], other_normal, normal)
-            arm = np.where(nearer[:, None], points - origins[bodies], arm)
-            pose = np.where(nearer, index, pose)
+        point = np.concatenate([self._first[b] + np.arange(n) for b, n in zip(body, sizes, strict=True)])
         cover = np.concatenate([shapes[b].cover_m for b in body])
-        found = _Pairs(
-            bodies * len(self._boxes) + boxes,
-            bodies,
-            np.concatenate([self._first[b] + np.arange(n) for b, n in zip(body, sizes, strict=True)]),
-            boxes,
-            distance - cover - self._clearance[bodies],
-            normal,
-            self._cross(arm, normal),
-            pose,
-        )
         cuts = np.cumsum(sizes)[:-1]
-        return [_Pairs(*fields) for fields in zip(*(np.split(f, cuts) for f in found), strict=True)]
+        # Each pose keeps clear: the step turns each by the same joints, and a step away at one can enter at the other
+        of_pose = []
+        for index, (points, (_, origins)) in enumerate(zip(at, self._poses, strict=True)):
+            distance, normal = box_distances(points, low, high)
+            found = _Pairs(
+                bodies * len(self._boxes) + boxes,
+                bodies,
+                point,
+                boxes,
+                distance - cover - self._clearance[bodies],
+                normal,
+                self._cross(points - origins[bodies], normal),
+                np.full(len(bodies), index),
+            )
+            of_pose.append([np.split(f, cuts) for f in found])
+        return [
+            _Pairs(*(np.concatenate([fields[f][k] for fields in of_pose]) for f in range(len(_Pairs._fields))))
+            for k in range(len(keys))
+        ]
 
     def _points(self, b: int) -> list[np.ndarray]:
         """The points of body ``b`` at each of the joints."""
@@ -544,17 +542,12 @@ class _Gaps:
         return self._at[b]
 
     def gaps_of(self, pairs: _Pairs) -> np.ndarray:
-        """The gap of each point and obstacle of ``pairs`` at the joints of these gaps."""
+        """The gap of each point and obstacle of ``pairs`` at the joints of these gaps, at the pose of the pair."""
         local = np.concatenate([s.points for s in self._shapes])[pairs.point]
         cover = np.concatenate([s.cover_m for s in self._shapes])[pairs.point]
         low, high = self._lower[pairs.box], self._upper[pairs.box]
-        distance = np.min(
-            [
-                box_distances(np.einsum('nij,nj->ni', r[pairs.body], local) + o[pairs.body], low, high)[0]
-                for r, o in self._poses
-            ],
-            axis=0,
-        )
+        rotations, origins = (np.array(part)[pairs.pose, pairs.body] for part in zip(*self._poses, strict=True))
+        distance = box_distances(np.einsum('nij,nj->ni', rotations, local) + origins, low, high)[0]
         return distance - cover - self._clearance[pairs.body]
 
     def approach(self, pairs: _Pairs, x: np.ndarray) -> np.ndarray:
@@ -882,7 +875,7 @@ class _Arm(DriverRun[command.CommandType]):
             most = np.minimum(coast + change, self._stop_speed(upper - sent, elapsed) * elapsed)
             least, most = np.maximum(least, -farthest), np.minimum(most, farthest)
             low, high = np.maximum(low, np.minimum(least, step)), np.minimum(high, np.maximum(most, step))
-        chosen: dict[tuple[int, int], tuple[np.ndarray, float]] = {}  # the row and the bound of a point and an obstacle
+        chosen: dict[tuple[int, int, int], tuple[np.ndarray, float]] = {}  # the row and the bound of a pair
         for _ in range(self._CLEAR_ROUNDS):
             pairs, bounds = near(step)
             slack = gaps.approach(pairs, step) - bounds
@@ -893,7 +886,7 @@ class _Arm(DriverRun[command.CommandType]):
                 # The linear bound of a pair that curves into its clearance grows by how far the point curves
                 for i, extra in zip(entered, curve, strict=True):
                     bound = -rate * max(float(pairs.gap[i]), 0.0) + extra
-                    chosen[int(pairs.point[i]), int(pairs.box[i])] = (gaps.row(pairs, i), bound)
+                    chosen[int(pairs.point[i]), int(pairs.box[i]), int(pairs.pose[i])] = (gaps.row(pairs, i), bound)
             else:
                 # Of each body and obstacle that the step brings too near, the nearest point and the point it breaks
                 # most
@@ -902,7 +895,10 @@ class _Arm(DriverRun[command.CommandType]):
                 for start, end in zip(starts, ends, strict=True):
                     for score in (bounds[start:end], -slack[start:end]):
                         i = start + int(np.argmax(score))
-                        chosen[int(pairs.point[i]), int(pairs.box[i])] = (gaps.row(pairs, i), float(bounds[i]))
+                        chosen[int(pairs.point[i]), int(pairs.box[i]), int(pairs.pose[i])] = (
+                            gaps.row(pairs, i),
+                            float(bounds[i]),
+                        )
             rows, row_bounds = zip(*(chosen[key] for key in sorted(chosen)), strict=True)
             step = np.clip(bounded_step(step, np.array(rows), np.array(row_bounds)), low, high)
             if cap is None:  # a shorter step keeps each bound of zero or less, and curves less
