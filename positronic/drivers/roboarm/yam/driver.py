@@ -1093,7 +1093,8 @@ class _Arm(DriverRun[command.CommandType]):
     ) -> None:
         """Command the grip, and the joints toward ``goal``: joints, or a world pose followed from the joints sent.
         ``receipt`` is of the command that asked for ``goal``, or None in a tick with no new command. A turn to another
-        posture moves only while commands come: it holds after ``StreamTuning.turn_after_s`` with no command."""
+        posture, and a followed pose whose target the search of the postures found out of reach, move only while
+        commands come: they hold after ``StreamTuning.turn_after_s`` with no command."""
         sent = None if self._setpoint is None else self._setpoint.q
         if sent is None:
             raise RuntimeError('the chain has received no joints to step from')
@@ -1111,19 +1112,21 @@ class _Arm(DriverRun[command.CommandType]):
                 (last.rotation.inv * target.rotation).as_rotvec,
             ])
         turn = follow.turn
+        now = self.clock.now()
+        # A stream that stops holds a turn and a reach toward a target out of reach: its last target is no reason to
+        # swing the arm around unseen, or to move it toward a pose that it never gets to
+        stopped = now - follow.commanded_at > self._stream.turn_after_s
         held = False
         if turn is not None:
-            now = self.clock.now()
             # The turn holds while its goal is for a target that the stream left, until a search finds the goal for
-            # the target of this tick. A stream that stops holds the turn too: its last target is no reason to swing
-            # the arm around unseen. The way back goes to where the turn started, whatever the target.
+            # the target of this tick. The way back goes to where the turn started, whatever the target.
             if turn.leg is not _Leg.BACK and not self._same_target(turn.target, target):
                 solved = self._turn_goal(follow, turn, goal)
                 if np.max(np.abs(solved - turn.to)) > self._SAME_GOAL_RAD:
                     turn.via = []
                 turn.to = solved
                 held = not self._same_target(turn.target, target)
-            held = held or now - follow.commanded_at > self._stream.turn_after_s
+            held = held or stopped
             if held:
                 turn.moved = (now, sent, turn.via[0] if turn.via else turn.to)  # a held turn does not stall
             elif (to := self._turn_on(follow, turn, goal, sent)) is None:
@@ -1132,8 +1135,8 @@ class _Arm(DriverRun[command.CommandType]):
                 turn.to = to
         if turn is None:
             joints = self._followed_joints(follow, goal, target, sent)  # can start a turn
-            if follow.turn is not None and self.clock.now() - follow.commanded_at > self._stream.turn_after_s:
-                joints = sent  # a turn that a search started after the last command holds too
+            if stopped and (follow.out_of_reach or follow.turn is not None):
+                joints = sent
         elif held:
             joints = sent
         else:
