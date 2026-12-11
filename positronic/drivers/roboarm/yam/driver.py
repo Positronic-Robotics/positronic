@@ -42,7 +42,7 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
-from ..obstacles import NO_OBSTACLES, Obstacles, bounded_step, box_distances, distances
+from ..obstacles import NO_OBSTACLES, Obstacles, bounded_step, box_distances
 from . import chain_log
 from .arm_to_arm import Claim
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
@@ -180,6 +180,10 @@ class _JointReadings(_JointSpeeds, Protocol):
     eff: np.ndarray  # Nm per motor
 
 
+class _JointTargets(Protocol):
+    pos: np.ndarray  # per motor, in motor radians
+
+
 class _MotorSpace(Protocol):
     """i2rt's ``JointMapper``: it turns the readings of the gripper into motor radians."""
 
@@ -193,13 +197,15 @@ class _GripperLoop(Protocol):
     """What the gripper force cap and the grasp read and wrap on i2rt's hardware chain, ``MotorChainRobot``: each
     ``update`` ends in ``_update_joint_state(motor_torques, joint_commands)``, which sends each motor its torque and its
     P-D command. The gripper force limiter of i2rt sets the gripper target and ``_last_gripper_command_qpos`` before
-    that call.
+    that call. ``_commands`` holds the targets of the last command, under ``_command_lock``.
 
     HACK: these members are private to i2rt, which takes a gripper force limit only when it opens the chain.
     """
 
     _joint_state: _JointReadings
     _last_gripper_command_qpos: float
+    _commands: _JointTargets
+    _command_lock: threading.Lock
     remapper: _MotorSpace
     _update_joint_state: Callable[..., None]
 
@@ -221,8 +227,10 @@ def _limit_gripper(
     """Limit the closing torque that the P-D loop of the gripper motor asks for, in each ``update`` of i2rt's hardware
     ``chain``, after its gripper force limiter. The force cap is the torque at which that limiter holds a stalled
     gripper with ``cap_n()`` newtons; None sets no cap. With no ``grasp_tuning``, the cap acts at all times. With one,
-    a ``Grasp`` on the clock ``now`` also limits the close rate, and caps the torque as ``Grasp.target`` states. The
-    arm motors and an opening gripper keep the commands of i2rt.
+    a ``Grasp`` on the clock ``now`` sets the gripper target while the commanded grip closes the gripper: it limits the
+    close rate, and caps the torque as ``Grasp.target`` states. It holds with the force cap, or with the force limit of
+    i2rt's limiter where that is lower or there is no cap. The arm motors and an opening gripper keep the commands of
+    i2rt.
 
     The control thread of i2rt calls ``cap_n`` and ``now`` once per update. A chain that reports no gripper force
     limit, such as i2rt's sim chain, has no limiter and keeps the commands of i2rt. A chain that lacks a member of
@@ -240,24 +248,35 @@ def _limit_gripper(
     closing = np.sign(closed - opened)  # the sign of a closing move in motor radians
     grasp = None if grasp_tuning is None else Grasp(grasp_tuning, closing, abs(opened - closed))
     *_, force_to_torque = info[_GRIPPER_TYPE].get_gripper_limiter_params(info[_ARM_TYPE])
+    stall_limit_n = info[_LIMIT_GRIPPER_EFFORT] if info[_LIMIT_GRIPPER_EFFORT] > 0 else None  # None: the limiter is off
     send = chain._update_joint_state
+
+    def stall_torque_nm(newtons: float | None, q: float) -> float | None:
+        """The torque at which i2rt's limiter holds a stalled gripper at ``q`` with ``newtons``; None for None."""
+        if newtons is None:
+            return None
+        return force_to_torque(gripper_force=newtons, current_angle=q) + _GRIPPER_FRICTION_NM
 
     def capped_send(motor_torques: np.ndarray, joint_commands: Any, *args: Any) -> None:
         readings, request, kp = chain._joint_state, joint_commands.pos[gripper], joint_commands.kp[gripper]
         q = float(chain.remapper.to_robot_joint_pos_space(readings.pos)[gripper])
         dq = float(chain.remapper.to_robot_joint_vel_space(readings.vel)[gripper])
         newtons = cap_n()
-        cap_nm = None
-        if newtons is not None:
-            cap_nm = force_to_torque(gripper_force=newtons, current_angle=q) + _GRIPPER_FRICTION_NM
         feedforward_and_damping = motor_torques[gripper] + joint_commands.kd[gripper] * (
             joint_commands.vel[gripper] - dq
         )
         if grasp is None:
-            target = capped_target(closing, q, request, kp, feedforward_and_damping, cap_nm)
+            target = capped_target(closing, q, request, kp, feedforward_and_damping, stall_torque_nm(newtons, q))
         else:
+            # The stall limiter of i2rt can send a target behind the fingers, so the grasp reads the commanded grip.
+            # Atomic: i2rt writes the pos of a command whole under this lock. Held for one read of one float.
+            with chain._command_lock:
+                commanded = float(chain._commands.pos[gripper])
+            forces = [n for n in (newtons, stall_limit_n) if n is not None]
+            hold_nm = stall_torque_nm(min(forces), q) if forces else None
             effort = float(readings.eff[gripper])
-            target = grasp.target(now(), q, dq, request, effort, kp, feedforward_and_damping, cap_nm)
+            target = grasp.target(now(), q, dq, commanded, effort, kp, feedforward_and_damping, hold_nm)
+            target = request if target is None else target
         if target != request:
             joint_commands.pos[gripper] = target
             chain._last_gripper_command_qpos = joint_commands.pos[gripper]  # the limiter reads the target sent
@@ -402,8 +421,28 @@ class _Pairs(NamedTuple):
     pose: np.ndarray  # the index of the pose of the gap, the normal and the lever: 0 for the joints sent, 1 for read
 
 
+class _Scene:
+    """The bodies of the arm of ``kin`` at ``base``, and ``obstacles``, as the arrays that ``_Gaps`` reads at any
+    joints."""
+
+    def __init__(self, kin: YamKinematics, obstacles: Obstacles, base: geom.Transform3D):
+        matrix = base.as_matrix
+        self.kin, self.shapes, self.boxes = kin, kin.clear_shapes, obstacles.boxes
+        self.rotation, self.shift = matrix[:3, :3], matrix[:3, 3]
+        self.radii = np.array([s.radius_m for s in self.shapes])
+        self.centers = np.array([s.center for s in self.shapes])
+        self.clearance = np.array([
+            obstacles.fingertip_clearance_m if s.fingertip else obstacles.link_clearance_m for s in self.shapes
+        ])
+        self.lower = np.array([box.lower for box in self.boxes])
+        self.upper = np.array([box.upper for box in self.boxes])
+        self.first = np.cumsum([0] + [len(s.points) for s in self.shapes])  # the index of the first point of a body
+        self.points = np.concatenate([s.points for s in self.shapes])
+        self.cover = np.concatenate([s.cover_m for s in self.shapes])
+
+
 class _Gaps:
-    """The gaps of the points of the arm to ``obstacles`` at joints ``q``, in the world frame. With
+    """The gaps of the points of the arm of ``scene`` to its obstacles at joints ``q``, in the world frame. With
     ``measured`` joints, each point has a pair at ``q`` and a pair at ``measured``, and ``least`` is the smaller limit.
     A point stands for the mesh near it, so its gap is its distance less its cover and its clearance.
 
@@ -415,42 +454,38 @@ class _Gaps:
     # A sphere test takes each lower limit this much lower, so that a rounding error does not let it pass a point
     ROUNDING_M = 1e-9
 
-    def __init__(
-        self,
-        kin: YamKinematics,
-        obstacles: Obstacles,
-        base: geom.Transform3D,
-        q: np.ndarray,
-        measured: np.ndarray | None = None,
-    ):
-        matrix = base.as_matrix
-        rotation, shift = matrix[:3, :3], matrix[:3, 3]
-        self._kin, self._rotation = kin, rotation
+    def __init__(self, scene: _Scene, q: np.ndarray, measured: np.ndarray | None = None):
+        kin, rotation = scene.kin, scene.rotation
+        self._scene, self._kin, self._rotation = scene, kin, rotation
         self._qs = [q] if measured is None else [q, measured]
-        self._shapes, self._boxes = kin.clear_shapes, obstacles.boxes
+        self._shapes, self._boxes = scene.shapes, scene.boxes
         frames = [kin.clear_bodies(q)] if measured is None else [kin.clear_bodies(q), kin.clear_bodies(measured)]
-        self._poses = [(rotation @ f.rotations, f.origins @ rotation.T + shift) for f in frames]
-        self._radii = np.array([s.radius_m for s in self._shapes])
-        self._clearance = np.array([
-            obstacles.fingertip_clearance_m if s.fingertip else obstacles.link_clearance_m for s in self._shapes
-        ])
-        self._lower = np.array([box.lower for box in self._boxes])
-        self._upper = np.array([box.upper for box in self._boxes])
-        self._first = np.cumsum([0] + [len(s.points) for s in self._shapes])  # the index of the first point of a body
+        self._poses = [(rotation @ f.rotations, f.origins @ rotation.T + scene.shift) for f in frames]
+        self._radii, self._clearance, self._first = scene.radii, scene.clearance, scene.first
+        self._lower, self._upper = scene.lower, scene.upper
         self._pairs: dict[tuple[int, int], _Pairs] = {}
         self._at: dict[int, list[np.ndarray]] = {}
+        self._least_approach: dict[bytes, np.ndarray] = {}  # of each joint step asked for, by its bytes
         none = np.empty(0, dtype=int)
         self._none = _Pairs(none, none, none, none, np.empty(0), np.empty((0, 3)), np.empty((0, 3)), none)
 
     @functools.cached_property
-    def _spheres(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """``least``, the arm from the origin of each body to the middle of its sphere at each pose, and the least and
-        the most coordinates of the normal of each sphere and obstacle."""
-        centers = np.array([s.center for s in self._shapes])
-        at = np.array([np.einsum('bij,bj->bi', r, centers) + o for r, o in self._poses])  # poses x bodies x 3
+    def _middles(self) -> np.ndarray:
+        """The middle of the sphere of each body at each pose (poses x bodies x 3)."""
+        return np.array([np.einsum('bij,bj->bi', r, self._scene.centers) + o for r, o in self._poses])
+
+    @functools.cached_property
+    def least(self) -> np.ndarray:
+        """A lower limit of the gap of each body to each obstacle (bodies x obstacles), over the points of each pose."""
+        distance = np.min([box_distances(c[:, None, :], self._lower, self._upper)[0] for c in self._middles], axis=0)
+        return distance - (self._radii + self._clearance)[:, None]
+
+    @functools.cached_property
+    def _spheres(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The arm from the origin of each body to the middle of its sphere at each pose, and the least and the most
+        coordinates of the normal of each sphere and obstacle."""
+        at = self._middles
         arms = at - np.array([o for _, o in self._poses])
-        distance = np.min([distances(c, self._boxes)[0] for c in at], axis=0)
-        least = distance - (self._radii + self._clearance)[:, None]  # bodies x obstacles
         # Each coordinate of the offset from an obstacle to a point of a sphere is in [low, high]. A point outside the
         # obstacle has the offset over its length as its normal; a point inside has the normal of a face.
         lower, upper = self._lower, self._upper
@@ -461,11 +496,7 @@ class _Gaps:
         safe = np.where(outside, shortest, 1.0)
         normal_low = np.where(outside, np.clip(np.minimum(low, 0.0) / safe, -1.0, 0.0), -1.0)
         normal_high = np.where(outside, np.clip(np.maximum(high, 0.0) / safe, 0.0, 1.0), 1.0)
-        return least, arms, normal_low, normal_high
-
-    @property
-    def least(self) -> np.ndarray:
-        return self._spheres[0]
+        return arms, normal_low, normal_high
 
     @functools.cached_property
     def _jacobians(self) -> tuple[np.ndarray, np.ndarray]:
@@ -482,8 +513,14 @@ class _Gaps:
     def least_approach(self, x: np.ndarray) -> np.ndarray:
         """A lower limit of how far the joint step ``x`` from ``q`` moves a point of each body along its normal to each
         obstacle (bodies x obstacles), over the points of each pose."""
+        key = x.tobytes()
+        if key not in self._least_approach:
+            self._least_approach[key] = self._sphere_approach(x)
+        return self._least_approach[key]
+
+    def _sphere_approach(self, x: np.ndarray) -> np.ndarray:
         shift, turn = self._jacobians
-        _, arms, low, high = self._spheres
+        arms, low, high = self._spheres
         turn = turn @ x
         middle = shift @ x + self._cross(turn, arms)
         # Each coordinate of the move of a point is in the move of the middle, plus or less the radius times the
@@ -543,8 +580,7 @@ class _Gaps:
 
     def gaps_of(self, pairs: _Pairs) -> np.ndarray:
         """The gap of each point and obstacle of ``pairs`` at the joints of these gaps, at the pose of the pair."""
-        local = np.concatenate([s.points for s in self._shapes])[pairs.point]
-        cover = np.concatenate([s.cover_m for s in self._shapes])[pairs.point]
+        local, cover = self._scene.points[pairs.point], self._scene.cover[pairs.point]
         low, high = self._lower[pairs.box], self._upper[pairs.box]
         rotations, origins = (np.array(part)[pairs.pose, pairs.body] for part in zip(*self._poses, strict=True))
         distance = box_distances(np.einsum('nij,nj->ni', rotations, local) + origins, low, high)[0]
@@ -607,8 +643,9 @@ class _Arm(DriverRun[command.CommandType]):
     _CHAIN_LIMIT_MARGIN_RAD = 0.15
     # The float error of a joint step that the guard passes whole
     _GUARD_ROUNDING_RAD = 1e-9
-    # A late tick of a ramped stream catches up this many ticks of travel at most; a later one counts as a hold
-    _RAMP_CATCH_UP_TICKS = 2
+    # A ramped step, a step of a blocking move, and a step with no acceleration cap that the obstacles check cover the
+    # real time since the last joints sent, up to this, so that a late tick keeps the speed of the move
+    _MAX_CATCH_UP_S = 0.04
     # The float error of a streamed step that lands on its target
     _LANDING_ROUNDING_RAD = 1e-9
 
@@ -640,8 +677,10 @@ class _Arm(DriverRun[command.CommandType]):
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_CONTROL_HZ)
         self.vendor = vendor
+        # The runtime Protocol check reads the members by name, so it runs once here and not on each tick
+        self._hardware: _HardwareChain | None = vendor if isinstance(vendor, _HardwareChain) else None
         self._silent_motors = (
-            _watch_for_silent_motors(vendor.motor_chain) if isinstance(vendor, _HardwareChain) else threading.Event()
+            threading.Event() if self._hardware is None else _watch_for_silent_motors(self._hardware.motor_chain)
         )
         self.park_tuning = park_tuning
         self.move_tuning = move_tuning
@@ -659,6 +698,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._sent_at = 0.0
         self._stream = stream
         self._obstacles = obstacles
+        self._scene = _Scene(kinematics, obstacles, base_pose)
         self._follow: _Follow | None = None  # None while no stream of world poses runs
         self._warned_at = -np.inf  # when a target out of reach was last logged
         # Whether the stream keeps the acceleration cap, from a refused or cut target or a held step until it settles
@@ -739,7 +779,7 @@ class _Arm(DriverRun[command.CommandType]):
             raise MotorsHot(reason)
 
     def _loop_stopped(self) -> bool:
-        return isinstance(self.vendor, _HardwareChain) and not self.vendor.motor_chain.running
+        return self._hardware is not None and not self._hardware.motor_chain.running
 
     @staticmethod
     def read_grip(obs: dict[str, np.ndarray]) -> float:
@@ -800,10 +840,6 @@ class _Arm(DriverRun[command.CommandType]):
         # A move, a hold and a park end at rest
         self._ramping, self._ramped, self._stream_speeds = False, False, np.zeros(len(YAM_JOINT_NAMES))
 
-    # A step of a blocking move, and a step with no acceleration cap that the obstacles check, covers the real time
-    # since the last joints sent, up to this, so that a late tick keeps the speed of the move
-    _MAX_CATCH_UP_S = 0.04
-
     def _since_sent(self) -> float:
         """The time since the joints sent, within one tick and ``_MAX_CATCH_UP_S``: the time the next step covers."""
         return min(max(self.clock.now() - self._sent_at, 1 / _CONTROL_HZ), self._MAX_CATCH_UP_S)
@@ -850,7 +886,9 @@ class _Arm(DriverRun[command.CommandType]):
         if self._measured_joints is None:
             raise RuntimeError('the arm keeps clear of the obstacles at the joints it reads; read them first')
         rate = self._obstacles.approach_rate_per_s * (self._since_sent() if cap is None else cap.elapsed)
-        gaps = _Gaps(self._kin, self._obstacles, self._base_pose, sent, self._measured_joints)
+        gaps = _Gaps(self._scene, sent, self._measured_joints)
+        if self._spheres_keep_clear(gaps.least, rate, step):
+            return step
         # A step whose least approach of a body to an obstacle is no less than this keeps each pair of the two
         keeps = _Gaps.ROUNDING_M - rate * np.maximum(gaps.least, 0.0)
 
@@ -860,21 +898,8 @@ class _Arm(DriverRun[command.CommandType]):
             found = gaps.pairs(np.argwhere(gaps.least_approach(x) < keeps))
             return found, -rate * np.maximum(found.gap, 0.0)
 
-        lower, upper = self._joint_range
-        low, high = (
-            np.minimum(lower, sent + np.minimum(step, 0.0)) - sent,
-            np.maximum(upper, sent + np.maximum(step, 0.0)) - sent,
-        )
+        low, high = self._step_range(sent, step, cap)
         farthest = float(np.max(np.abs(step)))
-        if cap is not None:
-            # Each joint changes its speed within the cap, can stop at its limits within it, and turns no farther than
-            # the farthest joint of ``step``, as ``step`` does
-            elapsed = cap.elapsed
-            coast, change = cap.speed * elapsed, self._stream.max_joint_accel_rad_s2 * elapsed**2
-            least = np.maximum(coast - change, -self._stop_speed(sent - lower, elapsed) * elapsed)
-            most = np.minimum(coast + change, self._stop_speed(upper - sent, elapsed) * elapsed)
-            least, most = np.maximum(least, -farthest), np.minimum(most, farthest)
-            low, high = np.maximum(low, np.minimum(least, step)), np.minimum(high, np.maximum(most, step))
         chosen: dict[tuple[int, int, int], tuple[np.ndarray, float]] = {}  # the row and the bound of a pair
         for _ in range(self._CLEAR_ROUNDS):
             pairs, bounds = near(step)
@@ -922,6 +947,37 @@ class _Arm(DriverRun[command.CommandType]):
                 step = toward + (step - toward) / 2.0
         return rest
 
+    def _step_range(self, sent: np.ndarray, step: np.ndarray, cap: _Cap | None) -> tuple[np.ndarray, np.ndarray]:
+        """The least and the most turn of each joint in the step from ``sent`` that ``_kept_clear`` gives: within the
+        joint range, or no farther out of it than ``step``, and within the acceleration ``cap``."""
+        lower, upper = self._joint_range
+        low, high = (
+            np.minimum(lower, sent + np.minimum(step, 0.0)) - sent,
+            np.maximum(upper, sent + np.maximum(step, 0.0)) - sent,
+        )
+        if cap is not None:
+            # Each joint changes its speed within the cap, can stop at its limits within it, and turns no farther than
+            # the farthest joint of ``step``, as ``step`` does
+            farthest, elapsed = float(np.max(np.abs(step))), cap.elapsed
+            coast, change = cap.speed * elapsed, self._stream.max_joint_accel_rad_s2 * elapsed**2
+            least = np.maximum(coast - change, -self._stop_speed(sent - lower, elapsed) * elapsed)
+            most = np.minimum(coast + change, self._stop_speed(upper - sent, elapsed) * elapsed)
+            least, most = np.maximum(least, -farthest), np.minimum(most, farthest)
+            low, high = np.maximum(low, np.minimum(least, step)), np.minimum(high, np.maximum(most, step))
+        return low, high
+
+    @classmethod
+    def _spheres_keep_clear(cls, least: np.ndarray, rate: float, step: np.ndarray) -> bool:
+        """Whether the lower limits ``least`` of the gaps of each body show that ``step`` keeps clear: no point moves
+        far enough to come nearer to an obstacle than ``rate`` times its gap, or to curve into its clearance."""
+        # No point of the sphere of a body is farther than _REACH_M from a joint axis, so it moves no farther than this
+        travel = cls._REACH_M * float(np.sum(np.abs(step)))
+        curve = 0.5 * cls._REACH_M * float(np.sum(np.abs(step))) ** 2
+        return bool(
+            np.all(rate * np.maximum(least, 0.0) - travel >= 2 * _Gaps.ROUNDING_M)
+            and np.all(least - travel >= curve + _Gaps.ROUNDING_M)
+        )
+
     @staticmethod
     def _kept_part(gaps: _Gaps, rate: float, step: np.ndarray, toward: np.ndarray) -> float | None:
         """The largest part, up to 1, of the way from ``toward`` to ``step`` whose joint step moves each point toward
@@ -950,7 +1006,7 @@ class _Arm(DriverRun[command.CommandType]):
         if not len(near):
             return pairs, near, np.empty(0)
         measured = cast(np.ndarray, self._measured_joints)
-        after = _Gaps(self._kin, self._obstacles, self._base_pose, sent + step, measured + step)
+        after = _Gaps(self._scene, sent + step, measured + step)
         gap = after.gaps_of(_Pairs(*(field[near] for field in pairs)))
         deeper = gap < np.minimum(pairs.gap[near], 0.0) - _Gaps.ROUNDING_M
         return pairs, near[deeper], linear[near[deeper]] - gap[deeper]
@@ -978,7 +1034,7 @@ class _Arm(DriverRun[command.CommandType]):
         """Whether the arm at joints ``q`` is inside the clearance of an obstacle."""
         if not self._obstacles.boxes:
             return False
-        gaps = _Gaps(self._kin, self._obstacles, self._base_pose, q)
+        gaps = _Gaps(self._scene, q)
         near = np.argwhere(gaps.least < -self._BLOCKED_M + _Gaps.ROUNDING_M)
         # The pair of the least lower limit first: it is the most likely to hold a point inside the clearance
         for key in near[np.argsort(gaps.least[near[:, 0], near[:, 1]])]:
@@ -992,7 +1048,7 @@ class _Arm(DriverRun[command.CommandType]):
         """Command the grip, and the joints toward ``target`` as far as the speed cap ``top`` (the stream cap when
         None) allows since the last joints sent, counting at most one tick: a late tick does not catch up. In a ramp,
         the acceleration cap of the stream holds as well until a step lands on its target at a speed that can stop in
-        one control tick, and a late tick catches up ``_RAMP_CATCH_UP_TICKS`` at most. A refused or cut target, a held
+        one control tick, and a late tick catches up ``_MAX_CATCH_UP_S`` at most. A refused or cut target, a held
         step and a followed pose start a ramp. A ramp starts at the speed of the last step, as low as it must be to
         stop on ``target``. A tick later than the catch-up counts as a hold: the chain kept the joints, so the ramp
         starts again from rest. ``receipt`` is of the command that asked for ``target``."""
@@ -1002,7 +1058,7 @@ class _Arm(DriverRun[command.CommandType]):
         sent, ramping, speeds = self._setpoint.q, self._ramping, self._stream_speeds
         elapsed = now - self._sent_at
         # The time that the step counts, which a stall makes shorter than the time it took
-        dt = min(elapsed, self._RAMP_CATCH_UP_TICKS / _CONTROL_HZ)
+        dt = min(elapsed, self._MAX_CATCH_UP_S)
         if ramping:
             if elapsed > dt:
                 speeds = np.zeros_like(speeds)
@@ -1037,7 +1093,8 @@ class _Arm(DriverRun[command.CommandType]):
     ) -> None:
         """Command the grip, and the joints toward ``goal``: joints, or a world pose followed from the joints sent.
         ``receipt`` is of the command that asked for ``goal``, or None in a tick with no new command. A turn to another
-        posture moves only while commands come: it holds after ``StreamTuning.turn_after_s`` with no command."""
+        posture, and a followed pose whose target the search of the postures found out of reach, move only while
+        commands come: they hold after ``StreamTuning.turn_after_s`` with no command."""
         sent = None if self._setpoint is None else self._setpoint.q
         if sent is None:
             raise RuntimeError('the chain has received no joints to step from')
@@ -1055,20 +1112,12 @@ class _Arm(DriverRun[command.CommandType]):
                 (last.rotation.inv * target.rotation).as_rotvec,
             ])
         turn = follow.turn
-        held = False
+        now = self.clock.now()
+        # A stream that stops holds a turn and a reach toward a target out of reach: its last target is no reason to
+        # swing the arm around unseen, or to move it toward a pose that it never gets to
+        stopped = now - follow.commanded_at > self._stream.turn_after_s
         if turn is not None:
-            now = self.clock.now()
-            # The turn holds while its goal is for a target that the stream left, until a search finds the goal for
-            # the target of this tick. A stream that stops holds the turn too: its last target is no reason to swing
-            # the arm around unseen. The way back goes to where the turn started, whatever the target.
-            if turn.leg is not _Leg.BACK and not self._same_target(turn.target, target):
-                solved = self._turn_goal(follow, turn, goal)
-                if np.max(np.abs(solved - turn.to)) > self._SAME_GOAL_RAD:
-                    turn.via = []
-                turn.to = solved
-                held = not self._same_target(turn.target, target)
-            held = held or now - follow.commanded_at > self._stream.turn_after_s
-            if held:
+            if stopped:
                 turn.moved = (now, sent, turn.via[0] if turn.via else turn.to)  # a held turn does not stall
             elif (to := self._turn_on(follow, turn, goal, sent)) is None:
                 follow.turn = follow.search = turn = None
@@ -1076,9 +1125,9 @@ class _Arm(DriverRun[command.CommandType]):
                 turn.to = to
         if turn is None:
             joints = self._followed_joints(follow, goal, target, sent)  # can start a turn
-            if follow.turn is not None and self.clock.now() - follow.commanded_at > self._stream.turn_after_s:
-                joints = sent  # a turn that a search started after the last command holds too
-        elif held:
+            if stopped and (follow.out_of_reach or follow.turn is not None):
+                joints = sent
+        elif stopped:
             joints = sent
         else:
             joints = turn.via[0] if turn.via else turn.to
@@ -1266,20 +1315,18 @@ class _Arm(DriverRun[command.CommandType]):
         ]
 
     def _turn_goal(self, follow: _Follow, turn: _Turn, goal: geom.Transform3D) -> np.ndarray:
-        """The joints that ``turn``, of ``follow``, moves to. A search finds them again for ``goal`` every
-        ``turn_after_s``. A search that its target leaves runs to its end, so that a target faster than one search
-        still gets answers, but the turn takes an answer only for the target of this tick: for a target that the stream
-        left, it keeps its goal and solves again at once."""
+        """The joints that ``turn``, of ``follow``, moves to: the answer of the last search that ended, also where the
+        target moved on while the search ran. A search starts for ``goal`` every ``turn_after_s``, and at once where
+        ``goal`` left the target of that answer. Thus the turn does not wait for a moving target to stop."""
         now = self.clock.now()
         target = self._base_pose.inv * goal
-        if follow.search is None and now - turn.checked_at >= self._stream.turn_after_s:
+        if follow.search is None and (
+            now - turn.checked_at >= self._stream.turn_after_s or not self._same_target(turn.target, target)
+        ):
             turn.checked_at = now
             follow.search = _Search(self._goal_search(turn, target), target)
         search = follow.search
         if search is None or (solved := self._searched(follow)) is None:
-            return turn.to
-        if not self._same_target(search.target, target):
-            turn.checked_at = -np.inf
             return turn.to
         turn.target = search.target
         return solved
@@ -1865,7 +1912,8 @@ class Robot(pimm.ControlSystem):
             state. So without a ``grasp_tuning``, a capped close is slower than an uncapped close, and a lower cap
             above 0 closes slower. None or 0 sets no force cap, but a ``grasp_tuning`` still caps the launch at its
             ``touch_effort_nm``. i2rt's own limiter still holds a stalled gripper with its force limit, which the arm
-            meta names. i2rt's sim chain runs no cap.
+            meta names. With a ``grasp_tuning``, the grasp holds with that force limit where it is lower than the cap
+            or there is no cap. i2rt's sim chain runs no cap.
         :param stream: How a streamed target moves this arm.
         :param obstacles: The fixed obstacles that each command to the chain keeps the arm clear of, in any move.
         :param box: The sides of the work space in the world frame. The guard keeps each command inside them, and the
