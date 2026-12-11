@@ -109,9 +109,15 @@ def test_two_arms_that_reach_into_the_middle_at_once_stay_apart_and_the_first_ar
     for source in Source:
         verdict = gaps[source]
         assert verdict.touches == 0 and verdict.nearest.distance >= LEAST_GAP_M, verdict
-    left = trace.traces[0]
-    reached = np.abs(left.sent[:, 0] + TURN_RAD) < 1e-6
-    assert np.any(reached)  # the left arm wins ties
+    # Where both proposals are open at once, the left arm keeps its own. The right arm arrives only where the left arm
+    # granted a new proposal of the right arm before it proposed: a late link can bring it first
+    left, claims = trace.traces[0], trace.claims[0]
+    before = [claim.granted for t, claim in claims if t < left.start_s]
+    proposed = min(t for t, claim in claims if t >= left.start_s and claim.proposal is not None)
+    granted = {claim.granted for t, claim in claims if left.start_s <= t <= proposed} - {None, *before[-1:]}
+    first = 1 if granted else 0
+    reached = np.abs(trace.traces[first].sent[:, 0] - (-TURN_RAD, TURN_RAD)[first]) < 1e-6
+    assert np.any(reached), (first, granted)
 
 
 @pytest.mark.parametrize(
@@ -152,6 +158,11 @@ def test_an_arm_stays_out_of_the_claim_of_an_arm_whose_process_stopped(judge_mod
     trace, gaps = _gaps(_into_the_middle(link=link, at_s=(1.0, 0.0)), judge_model, guarded=True)
     assert gaps[Source.ARM].touches == 0 and gaps[Source.ARM].nearest.distance >= LEAST_GAP_M
     assert trace.traces[1].sent[-1, 0] > 0.05  # the right arm stopped on its way
+
+
+def test_a_case_of_two_arms_frees_both_drivers_when_it_returns(added_yam_drivers):
+    pair_harness.run_pair(_into_the_middle(duration_s=1.0), guard=True)
+    assert added_yam_drivers() == 0
 
 
 @pytest.mark.parametrize('seed', range(CASES))

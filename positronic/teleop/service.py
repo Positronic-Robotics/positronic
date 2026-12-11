@@ -1033,7 +1033,8 @@ class TeleopSession(Session):
         client_stack: dict[str, Any],
         on_close: Callable[[], None],
     ):
-        super().__init__(client_stack)
+        # Each H.264 frame must reach the decoder in the order the client encoded it.
+        super().__init__(client_stack, max_in_flight=1)
         self._service = service
         self._cameras = settings.cameras
         self._on_close = on_close

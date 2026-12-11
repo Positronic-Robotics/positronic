@@ -21,6 +21,8 @@ KEEPALIVE_PATH = f'{API_PATH}/keepalive'
 ALIVE_SECONDS = 'alive_seconds'
 # The session header that names why a client opens a session.
 SESSION_PURPOSE_HEADER = 'positronic-session-purpose'
+SESSION_ARGUMENTS_HEADER = 'positronic-session-arguments'
+SESSION_ARGUMENTS_VALUE = '1'
 # The session purpose of a warm-up session.
 WARM_UP_PURPOSE = 'warm-up'
 
@@ -180,6 +182,14 @@ class ClientWire(abc.ABC, Generic[AddressT]):
 
 class ClientConnection(abc.ABC):
     """A client's end of one open session."""
+
+    def response_headers(self, timeout: float) -> Mapping[str, str]:
+        """Opening response headers with lowercase names, or an empty mapping on a wire without headers.
+
+        For unconfirmed arguments, gRPC waits up to the remaining timeout for a refusal before returning the headers.
+        Raises ``TimeoutError`` if the response cannot be determined within ``timeout`` seconds.
+        """
+        return {}
 
     @abc.abstractmethod
     def send(self, message: bytes, timeout: float | None = None) -> None:

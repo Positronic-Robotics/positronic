@@ -1,18 +1,22 @@
 import dataclasses
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import configuronic as cfn
 
 import positronic.cfg.hardware.motors
 from positronic.drivers.fakes.franka import FakeFranka
-from positronic.drivers.roboarm import command
-from positronic.drivers.roboarm.guard import Guard
+from positronic.drivers.roboarm import BoxSide, command
+from positronic.drivers.roboarm.guard import Attachment, Guard, Side, shared_sides
 from positronic.drivers.roboarm.models import DROID_EE_FRAME
 
 if TYPE_CHECKING:
+    import shared_kinematics as sk
+
+    from positronic.drivers.roboarm.obstacles import Box, Obstacles
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.settle import SettleTuning
+    from positronic.drivers.roboarm.yam.stream import StreamTuning
 
 # The pose each arm is drawn around at the start of a trial. Where a driver parks is its own and lives with it.
 FRANKA_NOMINAL_JOINTS = [0.0, -0.31, 0.0, -1.65, 0.0, 1.522, 0.0]
@@ -31,6 +35,17 @@ DROID_IMPEDANCE = command.Impedance(
     kx=(400.0, 400.0, 400.0, 15.0, 15.0, 15.0),
     kxd=(37.0, 37.0, 37.0, 2.0, 2.0, 2.0),
     frame=DROID_EE_FRAME,
+)
+# The ZED Mini of the DROID wrist mount, as a capsule on the FR3 link7 over a 0.035 x 0.130 x 0.030 m box. The pose is
+# the wrist camera of the MolmoSpaces DROID robot model. The box size is an estimate.
+DROID_WRIST_CAMERA = Attachment(
+    name='wrist_camera',
+    mount_type='zed_mini',
+    link='link7',
+    a=(0.05, -0.065, 0.107),
+    b=(0.05, 0.065, 0.107),
+    radius=0.023,
+    self_clearance=0.005,
 )
 
 
@@ -71,6 +86,8 @@ def franka(
     )
 
 
+# The guard of a DROID Franka: no box at the start, the self-collision clip, and the wrist camera
+droid_guard = cfn.Config(Guard, attachments=(DROID_WRIST_CAMERA,))
 franka_droid = franka.override(load=(0.9, [0.0, 0.0, 0.057], [0.002768, 0, 0, 0, 0.003149, 0, 0, 0, 0.000564]))
 franka_fake = cfn.Config(FakeFranka)
 
@@ -126,11 +143,11 @@ def so101(motor_bus):
     return Robot(motor_bus=motor_bus)
 
 
-@cfn.config(ip='192.168.1.4', home_joints=TROSSEN_NOMINAL_JOINTS)
-def trossen(ip: str, home_joints: list[float]):
+@cfn.config(ip='192.168.1.4', home_joints=TROSSEN_NOMINAL_JOINTS, guard=None)
+def trossen(ip: str, home_joints: list[float], guard: Guard | None = None):
     from positronic.drivers.roboarm.trossen.driver import Robot
 
-    return Robot(ip, home_joints)
+    return Robot(ip, home_joints, guard=guard)
 
 
 @cfn.config()
@@ -168,6 +185,82 @@ def yam_friction_fade(zero_below_rad_s: float, full_from_rad_s: float) -> 'Frict
     return FrictionFade(zero_below_rad_s=zero_below_rad_s, full_from_rad_s=full_from_rad_s)
 
 
+@cfn.config()
+def yam_box(sides: dict[str, Side], **margins: float) -> 'sk.Box':
+    """The workspace box of a YAM arm: ``sides`` by ``BoxSide`` name, in the world frame of the arm. ``margins`` sets
+    the clearances of ``yam.guard.yam_box``."""
+    from positronic.drivers.roboarm.yam import guard  # noqa: PLC0415
+
+    return guard.yam_box(shared_sides({BoxSide(name): side for name, side in sides.items()}), **margins)
+
+
+@cfn.config()
+def box(lower: list[float], upper: list[float]) -> 'Box':
+    """An axis-aligned box in the world frame, from its lower and its upper corner in meters."""
+    from positronic.drivers.roboarm.obstacles import Box
+
+    (lx, ly, lz), (ux, uy, uz) = lower, upper
+    return Box((lx, ly, lz), (ux, uy, uz))
+
+
+@cfn.config()
+def yam_stream(**fields: Any) -> 'StreamTuning':
+    """How a streamed target moves a YAM arm: the default stream with ``fields`` of ``StreamTuning`` replaced, and
+    ``StreamTuning`` checks each value. See ``positronic/drivers/roboarm/yam/README.md``."""
+    from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM
+
+    return dataclasses.replace(DEFAULT_STREAM, **fields)
+
+
+@cfn.config(boxes=[])
+def yam_obstacles(boxes: list['Box'], **fields: float) -> 'Obstacles':
+    """The obstacles in the world frame that each move of a YAM arm keeps clear of, and how near the arm comes to them.
+    See ``positronic/drivers/roboarm/yam/README.md``."""
+    from positronic.drivers.roboarm.obstacles import NO_OBSTACLES
+
+    return dataclasses.replace(NO_OBSTACLES, boxes=tuple(boxes), **fields)
+
+
+# The yambox station in the world frame of `yam_bimanual_yambox` (measured 2026-12-03). The table top is at z 0.30, as
+# in the sim scene. The feet of the arms stand at x 0.30, y +-0.305 on a plate 3 mm thick, 760 mm wide and 270 mm deep,
+# in the middle of the table, so their base frames are at z 0.2935, 9.5 mm under the top of the plate as on every YAM
+# mount. On the station the fingertips touch the table where these boxes put it (measured 2026-12-04). The table top
+# is level with the bottom of the plate and goes 1130 mm past its front and 220 mm past its right and left edges.
+yambox_plate = box.override(lower=[0.07, -0.38, 0.30], upper=[0.34, 0.38, 0.303])
+yambox_table = box.override(lower=[0.07, -0.60, 0.258], upper=[1.47, 0.60, 0.30])
+# The walls of the room reach from the floor to the ceiling and are 15 cm thick. The front wall touches the front edge
+# of the table. The right and the left walls are 22 cm from the edges of the table.
+yambox_wall_right = box.override(lower=[-0.5, -0.97, 0.0], upper=[1.62, -0.82, 2.5])
+yambox_wall_left = box.override(lower=[-0.5, 0.82, 0.0], upper=[1.62, 0.97, 2.5])
+yambox_wall_front = box.override(lower=[1.47, -0.97, 0.0], upper=[1.62, 0.97, 2.5])
+# The stand of the top camera, 50 mm wide and 30 mm deep, behind the middle of the back edge of the plate. The camera
+# is at 1.19 m, above the reach of the arms.
+yambox_camera_stand = box.override(lower=[0.04, -0.025, 0.0], upper=[0.07, 0.025, 1.2])
+# A floor at z 0, 0.30 m under the table top. The floor of the room is lower, and the arm has no work under the table.
+yambox_floor = box.override(lower=[-0.5, -0.97, -0.1], upper=[1.62, 0.97, 0.0])
+# The stand under the plate and the table. Behind the back edge of the plate the stand is not measured, so this box
+# takes the whole room behind the plate, from the floor up to the table top.
+# TODO: measure the stand behind the plate, and take it in place of this box.
+yambox_stand = box.override(lower=[-0.5, -0.97, 0.0], upper=[0.07, 0.97, 0.30])
+
+# The obstacles of the yambox station: each arm keeps clear of the plate, the table, the walls, the camera stand, the
+# floor and the stand under the plate. The fingertips come 1 mm nearer than their points: on the station they then touch
+# the table and slide on it (measured 2026-12-04).
+yambox_obstacles = yam_obstacles.override(
+    fingertip_clearance_m=-0.001,
+    boxes=[
+        yambox_plate,
+        yambox_table,
+        yambox_wall_right,
+        yambox_wall_front,
+        yambox_wall_left,
+        yambox_camera_stand,
+        yambox_floor,
+        yambox_stand,
+    ],
+)
+
+
 @cfn.config(
     channel='can0',
     sim=False,
@@ -178,6 +271,9 @@ def yam_friction_fade(zero_below_rad_s: float, full_from_rad_s: float) -> 'Frict
     move_tuning=yam_move_tuning,
     grasp_tuning=None,
     gripper_force_cap_n=None,
+    stream=yam_stream,
+    obstacles=yam_obstacles,
+    box=None,
 )
 def yam(
     channel: str,
@@ -189,6 +285,9 @@ def yam(
     move_tuning: 'SettleTuning',
     grasp_tuning: 'GraspTuning | None',
     gripper_force_cap_n: float | None,
+    stream: 'StreamTuning',
+    obstacles: 'Obstacles',
+    box: 'sk.Box | None',
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
 
@@ -202,4 +301,7 @@ def yam(
         move_tuning=move_tuning,
         grasp_tuning=grasp_tuning,
         gripper_force_cap_n=gripper_force_cap_n,
+        stream=stream,
+        obstacles=obstacles,
+        box=box,
     )

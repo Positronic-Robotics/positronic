@@ -11,7 +11,7 @@ You ship a new checkpoint and want a clean answer to one question: is it actuall
 - **One checkpoint, every target.** Sim: LIBERO, RoboLab (NVIDIA Isaac Lab), MolmoSpaces. Real hardware: the DROID setup (Franka FR3 + Robotiq 2F-85), bimanual next. Serve a DROID policy once and it runs across all of them, and on the rig, with nothing to port. Sim for cheap, broad iteration; real hardware as ground truth.
 - **Blinded A/B.** Your checkpoint against your own previous checkpoints, or against our maintained baselines (π0.5, GR00T, SmolVLA, ACT) — randomized and blinded, so lighting and setup drift don't bias the result.
 - **Every run returned.** Multi-view video, full telemetry, and the complete run dataset — not just a success rate. Yours to analyze.
-- **Latency-honest execution.** On real hardware, inference and network delay are real — a slow model is scored as slow. Sim charges the model's measured inference time too, so sim scores reflect the delay the robot would actually feel — something sim-only harnesses can't model. Pass `--inference_charge=none` to pause the world during inference instead, which scores a slow model as if it answered at once. Pass `--inference_charge=server` to charge only the time that the server reports it computed for each call. The network and a wait at a server that other sessions share then cost the episode nothing. A server that reports no time costs its wall time.
+- **Latency-honest execution.** On real hardware, inference and network delay are real — a slow model is scored as slow. Sim charges the model's measured inference time too, so sim scores reflect the delay the robot would actually feel — something sim-only harnesses can't model. Pass `--inference_charge=none` to pause the world during inference instead, which scores a slow model as if it answered at once. Pass `--inference_charge=server` to charge only the time that the server reports it computed for each call. The network and a wait at a server that other sessions share then cost the episode nothing. A server that reports no time costs its wall time. Pass `--max_real_time_factor=0.5` to hold each trial's clock to at most 0.5 simulated seconds per wall second, so that the trials that share one server call it at a known rate.
 
 ## How it works
 
@@ -49,7 +49,7 @@ uv run positronic eval run --eval=.sim.libero.object \
   --eval.trial_count=10 --inference_charge=none --output_dir=~/evals/libero_no_charge
 ```
 
-A real robot does not stop: on the rig the model's latency always counts.
+A real robot does not stop: on the rig the model's latency always counts. A sim run that you file on our platform also charges the inference time.
 
 `--eval` also takes the name of a public platform eval. The run then uses the config, the arguments and the trials that the platform runs under that name. It runs on the positronic you installed, and it warns when that positronic is not the commit that the platform runs ([Public evals](../client/README.md#public-evals)):
 
