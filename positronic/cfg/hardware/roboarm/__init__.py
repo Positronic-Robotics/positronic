@@ -1,5 +1,5 @@
 import dataclasses
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import configuronic as cfn
 
@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
     from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.settle import SettleTuning
+    from positronic.drivers.roboarm.yam.stream import StreamTuning
 
 # The pose each arm is drawn around at the start of a trial. Where a driver parks is its own and lives with it.
 FRANKA_NOMINAL_JOINTS = [0.0, -0.31, 0.0, -1.65, 0.0, 1.522, 0.0]
@@ -192,6 +193,14 @@ def yam_box(sides: dict[str, Side], **margins: float) -> 'sk.Box':
     return guard.yam_box(shared_sides({BoxSide(name): side for name, side in sides.items()}), **margins)
 
 
+@cfn.config()
+def yam_stream(**fields: Any) -> 'StreamTuning':
+    """The default stream with ``fields`` of ``StreamTuning`` replaced; ``StreamTuning`` checks each value."""
+    from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM
+
+    return dataclasses.replace(DEFAULT_STREAM, **fields)
+
+
 @cfn.config(
     channel='can0',
     sim=False,
@@ -202,6 +211,7 @@ def yam_box(sides: dict[str, Side], **margins: float) -> 'sk.Box':
     move_tuning=yam_move_tuning,
     grasp_tuning=None,
     gripper_force_cap_n=None,
+    stream=yam_stream,
     box=None,
 )
 def yam(
@@ -214,6 +224,7 @@ def yam(
     move_tuning: 'SettleTuning',
     grasp_tuning: 'GraspTuning | None',
     gripper_force_cap_n: float | None,
+    stream: 'StreamTuning',
     box: 'sk.Box | None',
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
@@ -228,5 +239,6 @@ def yam(
         move_tuning=move_tuning,
         grasp_tuning=grasp_tuning,
         gripper_force_cap_n=gripper_force_cap_n,
+        stream=stream,
         box=box,
     )
