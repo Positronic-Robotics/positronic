@@ -159,17 +159,10 @@ estimate changes by about 10 N for a short time, so a change that does not hold 
 one buzz. A release gives no buzz: it is a change that brings the force nearer to the force before the last contact.
 
 By the lag: a press on a table or a book makes almost no change of the force on a Franka, but the arm stays behind its
-target. A frame blocks the arm when all of these are true:
-
-- The target is `--contact_lag` or more from the arm (0.02 m by default).
-- The target is below the arm: the cosine of the angle from straight down to the direction of the target is
-  `--contact_lag_down` or more (0.9 by default, about 25°).
-- The arm moves toward the target slower than `--contact_approach` (0.025 m/s by default), as a mean over 0.1 s.
-- The wrench is not zero.
-
-A block for `--contact_lag_hold_sec` (0.3 s by default) starts a contact. Up to two frames in a row with no block do
-not restart the time of the block. The contact ends after `--contact_lag_hold_sec` with no block. While the controller
-does not drive the arm, no frame blocks it.
+target. So a contact also starts when the target stays `--contact_lag` or more below the arm (0.02 m by default) for
+`--contact_lag_hold_sec` (0.3 s by default), while the arm moves toward the target slower than `--contact_approach`
+(0.025 m/s by default). `--contact_lag_down` is the cosine of the largest angle from straight down to the direction of
+the target (0.9 by default, about 25°). The contact ends after `--contact_lag_hold_sec` with no lag of this kind.
 
 An arm buzzes again only `--contact_gap_sec` after its last buzz by either part (1.5 s by default). No buzz comes for
 `--contact_after_error_sec` after an arm error (1.5 s by default). An arm error is an ERROR status of the arm, or a
