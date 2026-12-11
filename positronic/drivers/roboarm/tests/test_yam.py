@@ -1396,6 +1396,18 @@ def test_a_turn_whose_target_moves_on_fast_takes_each_goal_found_and_reaches_the
     assert np.linalg.norm(reached.translation - back[-1].translation) < 0.002, 'the turn kept a goal the target left'
 
 
+def _start_a_turn(rig, caplog, degrees: float = -230.0) -> geom.Transform3D:
+    """Carry the target ``degrees`` around the base, past the end of joint 1, until a turn starts, and return the
+    target the turn is for."""
+    poses = _around_the_base(np.linspace(0.0, degrees, 800)) + [_around_the_base(np.array([degrees]))[-1]] * 300
+    for pose in poses:
+        rig.commands.push(command.CartesianPosition(pose))
+        rig.tick()
+        if 'turning the joints' in caplog.text:
+            return poses[-1]
+    raise AssertionError('no turn started')
+
+
 def test_a_turn_whose_target_moves_on_with_no_stop_takes_each_goal_found(rig, caplog):
     rig.ready()
     _start_a_turn(rig, caplog)
@@ -2724,18 +2736,6 @@ def test_a_target_that_jumps_back_during_a_turn_stops_the_turn_at_once(rig, capl
     asked = _stream_poses(rig, [back] * 200)
     assert np.sum(np.abs(np.diff(asked[:, 0]))) < np.radians(30), 'joint 1 went on with the turn'
     assert np.linalg.norm(YamKinematics().fk(asked[-1]).translation - back.translation) < 0.002
-
-
-def _start_a_turn(rig, caplog, degrees: float = -230.0) -> geom.Transform3D:
-    """Carry the target ``degrees`` around the base, past the end of joint 1, until a turn starts, and return the
-    target the turn is for."""
-    poses = _around_the_base(np.linspace(0.0, degrees, 800)) + [_around_the_base(np.array([degrees]))[-1]] * 300
-    for pose in poses:
-        rig.commands.push(command.CartesianPosition(pose))
-        rig.tick()
-        if 'turning the joints' in caplog.text:
-            return poses[-1]
-    raise AssertionError('no turn started')
 
 
 def test_a_target_that_goes_back_over_a_second_during_a_turn_does_not_carry_the_turn_on(rig, caplog):
