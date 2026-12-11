@@ -7,9 +7,13 @@ of the twin is that frame, so the table top and the plate bottom are at z 0.
 
 The objects copy the RoboLab models of ``robolab/yambox_tasks/objects.py``:
 
-- The bottle collider is the squeezed bottle: an octagon in section, 46 mm wide across the flats that the fingers
-  hold, with a thin foot under the lying bottle. The bottle frame has its axis along z from the base, and x down when
-  the bottle lies.
+- The bottle collider is the bottle: an octagon in section, 60 mm wide across the flats that the fingers hold, with
+  a thin foot under the lying bottle. The bottle frame has its axis along z from the base, and x down when the bottle
+  lies.
+- Each finger to bottle contact is a spring, ``SQUEEZE_SPRING``, so the fingers squeeze the collider as they squeeze
+  the real bottle. The sim then keeps a bottle when the finger target opens a little, as the rig grip does.
+  ``FLAT_SPAN`` sets how far the flats reach up the section, and ``FINGER_RATE`` caps the speed of the finger target,
+  as the close rate of the rig gripper driver does.
 - The tote is the tapered grey tote of ``robolab/lab_tasks/layout.json``, with flat walls in place of the rounded
   corners. Its frame is at the bottom centre, x along the long side.
 """
@@ -21,6 +25,7 @@ from typing import Any
 import mujoco as mj
 import numpy as np
 import yam_rig
+from molmo_spaces.configs.robot_configs import ActionNoiseConfig
 
 PREFIX = 'robot_0/'
 SIDES = (yam_rig.LEFT, yam_rig.RIGHT)
@@ -49,8 +54,20 @@ BOTTLE_CAP_RADIUS = 0.0155
 BOTTLE_CAP_Z = (0.275, 0.320)
 BOTTLE_LENGTH = 0.32
 BOTTLE_MASS = 0.032
-# The fingers squeeze the real bottle to about 47 mm, so the collider is 46 mm wide across the flats.
-SQUEEZE_HALF_WIDTH = 0.023
+# The collider is 60 mm wide across the flats. The fingers squeeze the real bottle to about 47 mm; the springs below
+# give that squeeze. A rigid 46 mm collider let a bottle go once the finger target opened past it.
+SQUEEZE_HALF_WIDTH = 0.030
+# A (stiffness N/m, damping N s/m) pair makes each finger to bottle contact a spring, through explicit contact pairs.
+# None keeps the rigid finger contact. Over 32 replays per episode, (6000, 40) placed 0.688 and 1.156 bottles on B1
+# and B2, where the rigid contact placed 0.219 and 1.062.
+SQUEEZE_SPRING = (6000, 40)
+FLAT_SPAN = 0.7
+# A solref for the finger to bottle pairs, used when SQUEEZE_SPRING is None.
+SQUEEZE_SOLREF = None
+SQUEEZE_SOLIMP = (0.95, 0.95, 0.001, 0.5, 2.0)
+SQUEEZE_FRICTION = None
+# The finger target moves at most this fast, in m/s per finger; None moves it in one step.
+FINGER_RATE = None
 # The foot under the lying bottle (local +x is down) holds it upright to 37 deg of roll.
 FOOT_HALF_WIDTH = 0.035
 FOOT_HEIGHT = 0.010
@@ -99,7 +116,7 @@ class Drives:
 def _squeezed_ring(radius: float, z: float) -> np.ndarray:
     """The octagon of the bottle collider at ``z``: ``radius`` along x, at most ``SQUEEZE_HALF_WIDTH`` along y."""
     h, w = radius, min(radius, SQUEEZE_HALF_WIDTH)
-    return np.array([(sx * a, sy * b, z) for a, b in ((h, 0.6 * w), (0.7 * h, w)) for sx in (-1, 1) for sy in (-1, 1)])
+    return np.array([(sx * a, sy * b, z) for a, b in ((h, 0.6 * w), (FLAT_SPAN * h, w)) for sx in (-1, 1) for sy in (-1, 1)])
 
 
 def _bottle_hulls() -> list[np.ndarray]:
@@ -236,6 +253,28 @@ def _add_table(spec: mj.MjSpec, table: dict[str, Any]) -> None:
     )
 
 
+def _soften_squeeze(spec: mj.MjSpec, bottles: list[str]) -> None:
+    """Make each contact of a finger box with a bottle a spring of ``SQUEEZE_SPRING``."""
+    fingers = [g for g in spec.geoms if g.name.startswith(PREFIX) and g.name.endswith(('_pad', '_carriage'))]
+    finger_bodies = {g.parent.name for g in fingers}
+    solref = [-v for v in SQUEEZE_SPRING] if SQUEEZE_SPRING is not None else list(SQUEEZE_SOLREF)
+    friction = SQUEEZE_FRICTION or OBJECT_FRICTION
+    for bottle in bottles:
+        body = spec.body(bottle)
+        for finger_body in finger_bodies:
+            spec.add_exclude(bodyname1=finger_body, bodyname2=bottle)
+        for geom in body.geoms:
+            for finger in fingers:
+                spec.add_pair(
+                    geomname1=finger.name,
+                    geomname2=geom.name,
+                    condim=3,
+                    friction=[friction, friction, 0.005, 0.0001, 0.0001],
+                    solref=solref,
+                    solimp=list(SQUEEZE_SOLIMP),
+                )
+
+
 def _drive(model: mj.MjModel, actuator: str, kp: float, kd: float, effort: float | None) -> None:
     i = model.actuator(actuator).id
     model.actuator_gainprm[i, 0] = kp
@@ -288,6 +327,8 @@ class YamboxTwin:
                 raise ValueError(f'{TASK} has no object model {obj["model"]}')
         if not self.bottles or not self.tote:
             raise ValueError(f'a {TASK} layout needs bottles and the tote')
+        if SQUEEZE_SPRING is not None or SQUEEZE_SOLREF is not None:
+            _soften_squeeze(spec, self.bottles)
         self.model = spec.compile()
         self.data = mj.MjData(self.model)
         if drives is not None:
@@ -307,6 +348,8 @@ class YamboxTwin:
                     drives.finger_damping,
                     drives.finger_effort,
                 )
+        # MolmoSpaces adds random noise to each arm command by default. A replay plays the rig joints as they were.
+        robot_config = robot_config.model_copy(update={'action_noise_config': ActionNoiseConfig(enabled=False)})
         self.robot = yam_rig.RigYamRobot(self.data, robot_config)
         # The finger links of upstream's arm model: link_<left|right>_finger and the pad bodies under them.
         self._finger_bodies = {
@@ -315,6 +358,9 @@ class YamboxTwin:
             if self.model.body(i).name.startswith(PREFIX)
             and any(part in self.model.body(i).name for part in ('_finger', '_lf_', '_rf_'))
         }
+        self._finger_actuator = {side: self.model.actuator(f'{PREFIX}{side}_gripper').id for side in SIDES}
+        self._finger_target: dict[str, float] = {}
+        self._finger_sent: dict[str, float] = {}
         self._finger_ctrl_max = {
             side: float(self.model.actuator_ctrlrange[self.model.actuator(f'{PREFIX}{side}_gripper').id, 1])
             for side in SIDES
@@ -329,6 +375,7 @@ class YamboxTwin:
             self.data.joint(f'{PREFIX}{side}_left_finger').qpos = finger_travel[side]
             self.data.joint(f'{PREFIX}{side}_right_finger').qpos = -finger_travel[side]
         self.act(dict.fromkeys(SIDES, arm_joints), finger_travel)
+        self._finger_sent = dict(self._finger_target)
         mj.mj_forward(self.model, self.data)
 
     def act(self, arm_targets: dict[str, Any], finger_travel: dict[str, float]) -> None:
@@ -339,11 +386,24 @@ class YamboxTwin:
             # The upstream gripper actuator drives left_finger, and an equality makes right_finger its mirror.
             travel = min(max(finger_travel[side], 0.0), self._finger_ctrl_max[side])
             command[f'{side}_gripper'] = np.array([travel])
+            self._finger_target[side] = travel
         self.robot.update_control(command)
         self.robot.compute_control()
+        if FINGER_RATE is None:
+            self._finger_sent = dict(self._finger_target)
 
     def step(self, n: int) -> None:
-        mj.mj_step(self.model, self.data, nstep=n)
+        if FINGER_RATE is None:
+            mj.mj_step(self.model, self.data, nstep=n)
+            return
+        dmax = FINGER_RATE * self.model.opt.timestep
+        for _ in range(n):
+            for side in SIDES:
+                sent, target = self._finger_sent[side], self._finger_target[side]
+                sent += min(max(target - sent, -dmax), dmax)
+                self._finger_sent[side] = sent
+                self.data.ctrl[self._finger_actuator[side]] = sent
+            mj.mj_step(self.model, self.data)
 
     def finger_travel(self, side: str) -> float:
         return float(self.data.joint(f'{PREFIX}{side}_left_finger').qpos[0])
