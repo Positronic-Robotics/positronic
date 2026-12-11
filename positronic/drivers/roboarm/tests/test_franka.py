@@ -3902,6 +3902,20 @@ def test_the_droid_guard_checks_the_wrist_camera_against_the_box_and_at_its_own_
 
 
 @needs_arm_model
+def test_the_droid_wrist_camera_clears_link5_at_a_folded_wrist_and_each_arm_link_at_the_nominal_pose():
+    kinematics = _built_guard(roboarm_cfg.droid_guard.instantiate())
+    # A folded wrist at which link7 +x faces the forearm
+    folded = np.array([2.2, -1.0, 0.8, -1.9, 0.9, 0.9, -2.2])
+    nominal = np.array(roboarm_cfg.FRANKA_NOMINAL_JOINTS)
+
+    def camera_clearances(q: np.ndarray) -> dict[str, float]:
+        return {row.pair: row.clearance for row in kinematics.distances(q).pairs if DROID_WRIST_CAMERA.name in row.pair}
+
+    assert camera_clearances(folded)[f'link5-{DROID_WRIST_CAMERA.name}'] > 0.05
+    assert all(clearance > _floor(kinematics, pair) + 0.01 for pair, clearance in camera_clearances(nominal).items())
+
+
+@needs_arm_model
 def test_a_guard_with_no_attachment_gives_the_arm_model_no_attachment(monkeypatch):
 
     model = _built_arm(monkeypatch, guard=Guard()).kwargs['arm_model']

@@ -36,14 +36,14 @@ DROID_IMPEDANCE = command.Impedance(
     kxd=(37.0, 37.0, 37.0, 2.0, 2.0, 2.0),
     frame=DROID_EE_FRAME,
 )
-# The ZED Mini of the DROID wrist mount, as a capsule on the FR3 link7 over a 0.035 x 0.130 x 0.030 m box. The pose is
-# the wrist camera of the MolmoSpaces DROID robot model. The box size is an estimate.
+# The ZED Mini of the DROID wrist mount, as a capsule on the FR3 link7 over a 0.035 x 0.130 x 0.030 m box, 0.05 m on the
+# -x side of the flange axis. The box size is an estimate.
 DROID_WRIST_CAMERA = Attachment(
     name='wrist_camera',
     mount_type='zed_mini',
     link='link7',
-    a=(0.05, -0.065, 0.107),
-    b=(0.05, 0.065, 0.107),
+    a=(-0.05, -0.065, 0.107),
+    b=(-0.05, 0.065, 0.107),
     radius=0.023,
     self_clearance=0.005,
 )

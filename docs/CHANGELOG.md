@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Hardware
+- `DROID_WRIST_CAMERA` puts the wrist camera 0.05 m on the -x side of the FR3 link7, where the camera of a DROID wrist mount is. Before, the guard put it on the +x side, as the MolmoSpaces DROID robot model does. So a folded wrist that turns link7 +x toward the forearm brought the model camera within 5 mm of link5, and the guard held each joint move from that pose, the home move too. At that pose the camera is now 90 mm from link5. At the nominal pose it is 25 mm from the nearest arm link.
+
 ## [0.4.14] - 2026-12-10
 
 This release publishes `positronic-platform-client` 0.47.54, and `positronic` requires that version. A `TaskRef` accepts the task id of a simulator catalogue. `eval_vocabulary.verdict.verdict_of` returns the verdict that counts for an episode. A remote run stops before the first command when the rollout lacks an observation that its server needs, and the policy gets the workspace box of each arm in each observation. A websocket session stays open when its server does not answer a ping. A MolmoSpaces eval runs sets of episodes with settings of their own, and a RoboLab eval takes a robot from another package. A guard keeps the Franka, Trossen and YAM arms in a workspace box, and the Trossen WidowX AI arm has a driver. The yambox station can run with RealSense D405 cameras. The WebXR server takes data only from a paired client. The LeRobot and Lance exports keep the last step of each episode.
