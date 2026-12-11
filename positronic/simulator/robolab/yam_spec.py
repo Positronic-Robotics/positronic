@@ -52,8 +52,8 @@ FINGER_OPEN = 0.0475
 MOUNT_Y = 0.305
 PLATE_THICKNESS = 0.003
 BASE_UNDER_PLATE_TOP = 0.0095
-# The plate is a box under both bases, 270 mm deep and 760 mm wide, from x -0.23 to 0.04, as measured on the rig on
-# 2026-12-03. A base footprint is x +-0.035, y +-0.1 about its mount.
+# The plate is a box under both bases, from x -0.23 to 0.04, as `yambox_plate` of `positronic.cfg.hardware.roboarm`
+# gives it. A base footprint is x +-0.035, y +-0.1 about its mount.
 PLATE_SIZE = (0.27, 0.76)
 PLATE_CENTER_X = -0.095
 # The robot root in the world frame of the rig recordings: the bottom of the plate, on the table top.
