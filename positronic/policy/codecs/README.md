@@ -79,11 +79,9 @@ the corresponding receive state. For example, `EncodeVideo` starts each camera s
 fresh H.264 decoder can read.
 
 The server declares the client stack and owns the order in which it applies incoming requests to session state.
-A codec whose encode reads the state that the previous encode left, such as `EncodeVideo` or `ChangesOnly`, returns
-`True` from `_encode_depends_on_previous`. `|`, `&` and `Sequential` pass it on. `RemotePolicy` runs a stack that
-says so one call at a time, whatever `max_in_flight` the server declares, so encoding, sending, and decoding all
-follow submission order. A server that pipelines requests
-must preserve the order its codec requires.
+`RemotePolicy` runs a stack that holds a codec whose encode reads the state of the previous encode, such as
+`EncodeVideo` or `ChangesOnly`, one call at a time, whatever `max_in_flight` the server declares. Encoding, sending,
+and decoding then follow submission order. A server that pipelines requests must preserve the order its codec requires.
 A scheduler's `call_id` identifies submission order and can be used to reorder independently encoded observations.
 For H.264, the decoder needs frames in the order the encoder produced them.
 Place the codec inside the inference schedule so its state advances only for observations the schedule sends.
