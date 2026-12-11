@@ -432,7 +432,9 @@ def _check_a_clone_that_faults(env: DroidEnv) -> None:
     frame = frames[faulted]
     assert not torch.isfinite(env._measured_q()[faulted]).all(), 'the physics step left the clone finite'
     assert frame[protocol.FRAME_DONE] and not frame[protocol.FRAME_SUCCESS], f'clone {faulted} did not end'
-    assert frame.get(keys.FRAME_FAULT) == keys.FAULT_NONFINITE_ARM, f'clone {faulted} ended with {sorted(frame)}'
+    assert frame.get(protocol.FRAME_FAULT) == protocol.FAULT_NONFINITE_ARM, (
+        f'clone {faulted} ended with {sorted(frame)}'
+    )
     pos, quat = (values.cpu() for values in env._eef_pose())
     poses = {
         slot: protocol.single_arm_action(
@@ -442,15 +444,15 @@ def _check_a_clone_that_faults(env: DroidEnv) -> None:
     }
     for _ in range(validate.HOLD_STEPS):
         frames = env.step(poses)[protocol.SLOTS]
-        assert keys.FRAME_FAULT in frames[faulted], f'clone {faulted} lost its fault'
-        ended = [slot for slot in others if frames[slot][protocol.FRAME_DONE] or keys.FRAME_FAULT in frames[slot]]
+        assert protocol.FRAME_FAULT in frames[faulted], f'clone {faulted} lost its fault'
+        ended = [slot for slot in others if frames[slot][protocol.FRAME_DONE] or protocol.FRAME_FAULT in frames[slot]]
         assert not ended, f'clones {ended} ended, but only clone {faulted} faulted'
         assert torch.isfinite(env._measured_q()[others]).all(), 'a clone that did not fault lost its finite joints'
     env.reset(_TOKEN)
     frames = env.step(holds)[protocol.SLOTS]
     assert torch.isfinite(env._measured_q()[faulted]).all(), f'clone {faulted} kept joints that are not finite'
     assert not frames[faulted][protocol.FRAME_DONE], f'clone {faulted} ended in the first step after a reset'
-    assert keys.FRAME_FAULT not in frames[faulted], f'clone {faulted} kept its fault after a reset'
+    assert protocol.FRAME_FAULT not in frames[faulted], f'clone {faulted} kept its fault after a reset'
     print(f'  fault: OK (clone {faulted} of {env.num_slots} faulted and ended alone as a failure; a reset clears it)')
 
 
@@ -517,7 +519,7 @@ def _check_a_command_that_is_not_finite_holds(env: DroidEnv) -> None:
         applied = env._env.action_manager.action[0]
         assert torch.equal(applied[:7], measured), f'a NaN {name} was applied as {applied[:7].tolist()}'
         assert float(applied[7]) == grip, f'a NaN grip was applied as {float(applied[7])}, not the last grip {grip}'
-        assert not frame[protocol.FRAME_DONE] and keys.FRAME_FAULT not in frame, f'a NaN {name} ended the episode'
+        assert not frame[protocol.FRAME_DONE] and protocol.FRAME_FAULT not in frame, f'a NaN {name} ended the episode'
         assert torch.isfinite(env._measured_q()[0]).all(), f'a NaN {name} left the joints not finite'
     print(f'  NaN command: OK ({" and ".join(commands)} held the measured joints, a NaN grip kept the last grip)')
 

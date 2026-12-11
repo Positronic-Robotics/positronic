@@ -87,6 +87,12 @@ OBS_JOINT_VEL = 'joint_vel'
 OBS_EEF_POS = 'eef_pos'  # Metres.
 OBS_EEF_QUAT = 'eef_quat'
 OBS_GRIP = 'grip'  # Closure in [0, 1].
+# A step frame's field when the env ended a slot's episode because the slot cannot go on. Its value is the fault.
+FRAME_FAULT = 'fault'
+# The fault of a slot whose arm joints or joint velocities hold a value that is not finite.
+FAULT_NONFINITE_ARM = 'nonfinite_arm_state'
+# The fault of a slot whose finite arm state is far outside what the arm can have (``arm_fault.arm_faults``).
+FAULT_ARM_OUT_OF_RANGE = 'arm_state_out_of_range'
 # An env answers the server one entry per slot under this field; the wire to a client carries one slot's frame.
 SLOTS = 'slots'
 # The ground truth of the scene beside the arm fields, as a flat dict from a suffix to its value:
