@@ -269,6 +269,7 @@ def _limit_gripper(
             target = capped_target(closing, q, request, kp, feedforward_and_damping, stall_torque_nm(newtons, q))
         else:
             # The stall limiter of i2rt can send a target behind the fingers, so the grasp reads the commanded grip.
+            # Atomic: i2rt writes the pos of a command whole under this lock. Held for one read of one float.
             with chain._command_lock:
                 commanded = float(chain._commands.pos[gripper])
             forces = [n for n in (newtons, stall_limit_n) if n is not None]
