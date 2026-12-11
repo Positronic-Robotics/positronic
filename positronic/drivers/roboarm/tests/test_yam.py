@@ -1,6 +1,7 @@
 import contextlib
 import dataclasses
 import functools
+import importlib.util
 import logging
 import math
 import subprocess
@@ -76,6 +77,11 @@ MAX_STREAMED_STEP = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S / yam._CONTROL_HZ
 MAX_STREAMED_SPEED_CHANGE = DEFAULT_STREAM.max_joint_accel_rad_s2 / yam._CONTROL_HZ
 OPEN, CLOSED = 0.0, 1.0
 _GRIP_TOL = 0.05
+# The yambox station keeps its arms clear of its obstacles with shared_kinematics, which installs on Linux only.
+NEEDS_SHARED_KINEMATICS = pytest.mark.skipif(
+    importlib.util.find_spec('shared_kinematics') is None, reason='the yambox obstacle check needs shared_kinematics'
+)
+
 # The compensation of the yambox station
 STATION_GRAVITY_COMP = [1.0, 0.96, 1.041, 0.994, 0.944, 1.0]
 STATION_EE_MASS = 0.925
@@ -4582,10 +4588,11 @@ def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:
 @pytest.mark.parametrize(
     'rig, signals, arm_meta',
     [
-        (
+        pytest.param(
             embodiment_cfg.yam_bimanual_yambox.override(cameras={}),
             [f'{keys.ROBOT_STATE}.{side}{keys.JOINTS_SUFFIX}' for side in keys.BIMANUAL_ARMS],
             {**STATION_ARM_META, roboarm_keys.COULOMB_FRICTION_FADE: STATION_FADE_META},
+            marks=NEEDS_SHARED_KINEMATICS,
         ),
         (embodiment_cfg.yam, [keys.JOINTS], I2RT_ARM_META),
     ],
@@ -4598,7 +4605,12 @@ def test_an_episode_records_the_compensation_that_each_chain_runs(chains, tmp_pa
 
 @pytest.mark.parametrize(
     'rig, sides',
-    [(embodiment_cfg.yam_bimanual_yambox.override(cameras={}), keys.BIMANUAL_ARMS), (embodiment_cfg.yam, keys.ONE_ARM)],
+    [
+        pytest.param(
+            embodiment_cfg.yam_bimanual_yambox.override(cameras={}), keys.BIMANUAL_ARMS, marks=NEEDS_SHARED_KINEMATICS
+        ),
+        (embodiment_cfg.yam, keys.ONE_ARM),
+    ],
     ids=['yambox', 'one-arm'],
 )
 def test_an_episode_records_the_setpoint_of_each_arm_at_the_rate_of_its_state(chains, tmp_path, rig, sides):
@@ -6452,11 +6464,13 @@ def _asked_by_channel(monkeypatch, rig) -> dict[str, dict[str, Any]]:
     return asked
 
 
+@NEEDS_SHARED_KINEMATICS
 def test_the_yambox_station_hands_its_gravity_compensation_to_both_chains(monkeypatch):
     for asked in _asked_by_channel(monkeypatch, embodiment_cfg.yam_bimanual_yambox).values():
         np.testing.assert_array_equal(asked['gravity_comp_factor'], STATION_GRAVITY_COMP)
 
 
+@NEEDS_SHARED_KINEMATICS
 def test_each_bimanual_chain_gets_the_compensation_of_its_own_arm(monkeypatch):
     left_channel, right_channel = 'can-left', 'can-right'
     left, right = [1.0, 1.1, 1.4, 1.4, 1.0, 1.0], [1.0, 1.2, 1.3, 1.5, 1.0, 1.0]
