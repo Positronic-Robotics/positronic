@@ -180,6 +180,10 @@ class _JointReadings(_JointSpeeds, Protocol):
     eff: np.ndarray  # Nm per motor
 
 
+class _JointTargets(Protocol):
+    pos: np.ndarray  # per motor, in motor radians
+
+
 class _MotorSpace(Protocol):
     """i2rt's ``JointMapper``: it turns the readings of the gripper into motor radians."""
 
@@ -193,13 +197,15 @@ class _GripperLoop(Protocol):
     """What the gripper force cap and the grasp read and wrap on i2rt's hardware chain, ``MotorChainRobot``: each
     ``update`` ends in ``_update_joint_state(motor_torques, joint_commands)``, which sends each motor its torque and its
     P-D command. The gripper force limiter of i2rt sets the gripper target and ``_last_gripper_command_qpos`` before
-    that call.
+    that call. ``_commands`` holds the targets of the last command, under ``_command_lock``.
 
     HACK: these members are private to i2rt, which takes a gripper force limit only when it opens the chain.
     """
 
     _joint_state: _JointReadings
     _last_gripper_command_qpos: float
+    _commands: _JointTargets
+    _command_lock: threading.Lock
     remapper: _MotorSpace
     _update_joint_state: Callable[..., None]
 
@@ -221,8 +227,10 @@ def _limit_gripper(
     """Limit the closing torque that the P-D loop of the gripper motor asks for, in each ``update`` of i2rt's hardware
     ``chain``, after its gripper force limiter. The force cap is the torque at which that limiter holds a stalled
     gripper with ``cap_n()`` newtons; None sets no cap. With no ``grasp_tuning``, the cap acts at all times. With one,
-    a ``Grasp`` on the clock ``now`` also limits the close rate, and caps the torque as ``Grasp.target`` states. The
-    arm motors and an opening gripper keep the commands of i2rt.
+    a ``Grasp`` on the clock ``now`` sets the gripper target while the commanded grip closes the gripper: it limits the
+    close rate, and caps the torque as ``Grasp.target`` states. It holds with the force cap, or with the force limit of
+    i2rt's limiter where that is lower or there is no cap. The arm motors and an opening gripper keep the commands of
+    i2rt.
 
     The control thread of i2rt calls ``cap_n`` and ``now`` once per update. A chain that reports no gripper force
     limit, such as i2rt's sim chain, has no limiter and keeps the commands of i2rt. A chain that lacks a member of
@@ -240,24 +248,35 @@ def _limit_gripper(
     closing = np.sign(closed - opened)  # the sign of a closing move in motor radians
     grasp = None if grasp_tuning is None else Grasp(grasp_tuning, closing, abs(opened - closed))
     *_, force_to_torque = info[_GRIPPER_TYPE].get_gripper_limiter_params(info[_ARM_TYPE])
+    stall_limit_n = info[_LIMIT_GRIPPER_EFFORT] if info[_LIMIT_GRIPPER_EFFORT] > 0 else None  # None: the limiter is off
     send = chain._update_joint_state
+
+    def stall_torque_nm(newtons: float | None, q: float) -> float | None:
+        """The torque at which i2rt's limiter holds a stalled gripper at ``q`` with ``newtons``; None for None."""
+        if newtons is None:
+            return None
+        return force_to_torque(gripper_force=newtons, current_angle=q) + _GRIPPER_FRICTION_NM
 
     def capped_send(motor_torques: np.ndarray, joint_commands: Any, *args: Any) -> None:
         readings, request, kp = chain._joint_state, joint_commands.pos[gripper], joint_commands.kp[gripper]
         q = float(chain.remapper.to_robot_joint_pos_space(readings.pos)[gripper])
         dq = float(chain.remapper.to_robot_joint_vel_space(readings.vel)[gripper])
         newtons = cap_n()
-        cap_nm = None
-        if newtons is not None:
-            cap_nm = force_to_torque(gripper_force=newtons, current_angle=q) + _GRIPPER_FRICTION_NM
         feedforward_and_damping = motor_torques[gripper] + joint_commands.kd[gripper] * (
             joint_commands.vel[gripper] - dq
         )
         if grasp is None:
-            target = capped_target(closing, q, request, kp, feedforward_and_damping, cap_nm)
+            target = capped_target(closing, q, request, kp, feedforward_and_damping, stall_torque_nm(newtons, q))
         else:
+            # The stall limiter of i2rt can send a target behind the fingers, so the grasp reads the commanded grip.
+            # Atomic: i2rt writes the pos of a command whole under this lock. Held for one read of one float.
+            with chain._command_lock:
+                commanded = float(chain._commands.pos[gripper])
+            forces = [n for n in (newtons, stall_limit_n) if n is not None]
+            hold_nm = stall_torque_nm(min(forces), q) if forces else None
             effort = float(readings.eff[gripper])
-            target = grasp.target(now(), q, dq, request, effort, kp, feedforward_and_damping, cap_nm)
+            target = grasp.target(now(), q, dq, commanded, effort, kp, feedforward_and_damping, hold_nm)
+            target = request if target is None else target
         if target != request:
             joint_commands.pos[gripper] = target
             chain._last_gripper_command_qpos = joint_commands.pos[gripper]  # the limiter reads the target sent
@@ -1905,7 +1924,8 @@ class Robot(pimm.ControlSystem):
             state. So without a ``grasp_tuning``, a capped close is slower than an uncapped close, and a lower cap
             above 0 closes slower. None or 0 sets no force cap, but a ``grasp_tuning`` still caps the launch at its
             ``touch_effort_nm``. i2rt's own limiter still holds a stalled gripper with its force limit, which the arm
-            meta names. i2rt's sim chain runs no cap.
+            meta names. With a ``grasp_tuning``, the grasp holds with that force limit where it is lower than the cap
+            or there is no cap. i2rt's sim chain runs no cap.
         :param stream: How a streamed target moves this arm.
         :param obstacles: The fixed obstacles that each command to the chain keeps the arm clear of, in any move.
         :param box: The sides of the work space in the world frame. The guard keeps each command inside them, and the
