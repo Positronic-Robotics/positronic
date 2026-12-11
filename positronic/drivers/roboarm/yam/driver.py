@@ -697,9 +697,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._measured_joints: np.ndarray | None = None  # the joints of the last reading, None until the first
         self._sent_at = 0.0
         self._stream = stream
-        # Whether a followed target out of reach of the posture can turn the arm to another one. The driver loop
-        # writes it from ``Robot.posture_turns_on``.
-        self.posture_turns_on = True
+        self.posture_turns_on = True  # the value of ``Robot.posture_turns_on``, which the driver loop writes
         self._obstacles = obstacles
         self._scene = _Scene(kinematics, obstacles, base_pose)
         self._follow: _Follow | None = None  # None while no stream of world poses runs
@@ -1990,9 +1988,7 @@ class Robot(pimm.ControlSystem):
         self.recover = pimm.calls.ControlSystemHandler[None, RecoveryOutcome](self)
         # On until a message says otherwise; the park on shutdown does not read it.
         self.idle_park_on = pimm.DefaultingReceiver[bool](self, default=True)
-        # On until a message says otherwise. Off, a streamed target out of reach of the posture of the arm does not turn
-        # the arm to another posture: the arm reaches toward it in its posture, as far as the joint limits. A blocking
-        # move turns the posture either way.
+        # On until a message says otherwise; off, a stream keeps the arm in its posture (``yam/README.md``).
         self.posture_turns_on = pimm.DefaultingReceiver[bool](self, default=True)
         # The driver puts a new cap in force before its next command to the chain, also in a move. None or 0 sets no
         # cap. The park on shutdown does not read it.
