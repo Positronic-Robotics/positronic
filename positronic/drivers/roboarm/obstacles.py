@@ -50,14 +50,6 @@ class Obstacles:
 NO_OBSTACLES = Obstacles()
 
 
-def distances(points: np.ndarray, boxes: tuple[Box, ...]) -> tuple[np.ndarray, np.ndarray]:
-    """The signed distance of each of ``points`` (N x 3) to each of ``boxes`` (N x B), negative inside, and the
-    direction (N x B x 3) in which that distance grows."""
-    lower = np.array([box.lower for box in boxes])
-    upper = np.array([box.upper for box in boxes])
-    return box_distances(points[:, None, :], lower, upper)
-
-
 def box_distances(points: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """The signed distance of ``points`` (... x 3) to the boxes from ``lower`` to ``upper`` (... x 3), which broadcast
     with ``points``, negative inside, and the direction (... x 3) in which that distance grows."""
@@ -72,6 +64,14 @@ def box_distances(points: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> t
         distance[inside] = -to_faces[np.arange(len(face)), face]
         normal[inside] = np.eye(3)[face % 3] * np.where(face < 3, -1.0, 1.0)[:, None]
     return distance, normal
+
+
+def distances(points: np.ndarray, boxes: tuple[Box, ...]) -> tuple[np.ndarray, np.ndarray]:
+    """The signed distance of each of ``points`` (N x 3) to each of ``boxes`` (N x B), negative inside, and the
+    direction (N x B x 3) in which that distance grows."""
+    lower = np.array([box.lower for box in boxes])
+    upper = np.array([box.upper for box in boxes])
+    return box_distances(points[:, None, :], lower, upper)
 
 
 # A projection of a step onto its obstacle bounds adds the bounds it breaks this many times at most

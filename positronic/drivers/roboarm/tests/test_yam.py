@@ -1939,6 +1939,14 @@ def test_an_arm_that_sags_off_the_top_of_a_block_stops_its_measured_fingertips_a
     rig.loop.close()
 
 
+def _stream_joints(rig, targets):
+    sent = len(rig.vendor.targets)
+    for target in targets:
+        rig.commands.push(command.JointPosition(target))
+        rig.tick()
+    return _asked(rig)[sent:]
+
+
 def test_a_joint_target_into_the_table_stops_the_arm_at_it():
     rig = Rig(park_after_idle_s=60.0, obstacles=CLEAR)
     rig.ready()
@@ -2001,14 +2009,6 @@ def test_a_blocking_move_to_a_target_in_an_obstacle_is_refused_at_once_for_the_o
     tips, links = _gaps(_asked(rig))
     assert min(tips.min(), links.min() - CLEAR.link_clearance_m) >= -0.001
     rig.loop.close()
-
-
-def _stream_joints(rig, targets):
-    sent = len(rig.vendor.targets)
-    for target in targets:
-        rig.commands.push(command.JointPosition(target))
-        rig.tick()
-    return _asked(rig)[sent:]
 
 
 def test_a_gripper_led_into_a_wall_stops_at_it_and_slides_along_it():
