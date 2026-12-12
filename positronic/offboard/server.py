@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import configuronic as cfn
 from platform_client.policy_container import AUTH_TOKEN_ENV
-from positronic_model_server import grpc_wire, protocol, server_wire, spec, websocket_wire
+from positronic_model_server import gpu, grpc_wire, protocol, server_wire, spec, websocket_wire
 from positronic_model_server import keys as offboard_keys
 from positronic_model_server.protocol import AUTH_HEADER, bearer
 from positronic_wire import wire
@@ -112,6 +112,7 @@ class PolicyServer:
         self._build_model = build_model
         # Set by ``serve`` before any wire binds, and closed when it returns.
         self._model: Model | None = None
+        self._gpus: list[str] | None = None
 
         self.idle_timeout_min = idle_timeout_min
         self._active_sessions = 0
@@ -236,6 +237,7 @@ class PolicyServer:
                 offboard_keys.LOCAL_STACK: pipeline.local.to_spec(),
                 policy_keys.COMPRESS_IMAGES: pipeline.compress_images,
                 policy_keys.POSITRONIC_VERSION: _pkg_version('positronic'),
+                offboard_keys.GPUS: self._gpus,
             }
             infer = partial(model, session_id=session_id)
             infer = telemetry.traced(protocol.MODEL_CALL)(infer)
@@ -303,6 +305,7 @@ class PolicyServer:
 
     def _load(self) -> None:
         self._model = self._build_model()
+        self._gpus = gpu.visible_gpus()
 
     def serve(self, wires: Sequence[server_wire.Wire], on_ready: Callable[[], None] | None = None):
         """Serve sessions on every wire in ``wires``, until one of them ends or the server goes idle.
