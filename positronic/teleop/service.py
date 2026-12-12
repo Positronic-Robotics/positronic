@@ -376,8 +376,6 @@ class TeleopService:
         self._lead_cap = LeadCap()
         # The joint limit margin in radians below which the limit cue marks an arm, from Ready on; None for no cue
         self._limit_cue: float | None = None
-        # The arms whose lead cap held the target of this frame
-        self._capped: set[str | None] = set()
         # The arms that the limit cue marks at the last frame
         self._cued: frozenset[str | None] = frozenset()
         # The arms whose control went off because no sample came within the silence limit, until control comes on
@@ -578,7 +576,7 @@ class TeleopService:
         self._events, self._clutched, self._connection_lost = [], set(), set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
         self._hand_filters, self._lead_cap = {}, LeadCap()
-        self._limit_cue, self._capped, self._cued = None, set(), frozenset()
+        self._limit_cue, self._cued = None, frozenset()
         self._headset_camera, self._frames, self._resumable_until = None, 0, None
         self._end, self._heads_up_until, self._help, self._press = None, None, None, None
 
@@ -961,23 +959,22 @@ class TeleopService:
                 for arm in self._trackers
             }
             sample = self._newest_sample()
-            events, self._events, self._clutched, self._capped = self._events, [], set(), set()
-            element = self._apply(sample, events, robot_poses, asked)
-            self._cued = self._limit_cued(request)
+            events, self._events, self._clutched = self._events, [], set()
+            element, capped = self._apply(sample, events, robot_poses, asked)
+            self._cued = self._limit_cued(request, capped)
             self._frames += 1
             return element
 
-    def _limit_cued(self, request: Mapping[str, Any]) -> frozenset[str | None]:
-        """The arms under control whose lead cap held the target of this frame, or with a joint within the limit cue
-        of its limit in ``request``; no arm in a session with no limit cue. Hold the lock."""
+    def _limit_cued(self, request: Mapping[str, Any], capped: frozenset[str | None]) -> frozenset[str | None]:
+        """The arms under control that are in ``capped``, or that have a joint within the limit cue of its limit in
+        ``request``; no arm in a session with no limit cue. Hold the lock."""
         if self._limit_cue is None:
             return frozenset()
         cue = self._limit_cue
         return frozenset(
             arm
             for arm, tracker in self._trackers.items()
-            if tracker.on
-            and (arm in self._capped or np.asarray(request[keys.arm_channel(LIMIT_MARGIN, arm)]).item() < cue)
+            if tracker.on and (arm in capped or np.asarray(request[keys.arm_channel(LIMIT_MARGIN, arm)]).item() < cue)
         )
 
     def _end_trial(self, end: PolicyEnd, cause: str) -> dict[str, Any]:
@@ -988,9 +985,9 @@ class TeleopService:
 
     def _drive_arm(
         self, arm: str | None, sample: _Sample | None, events: Sequence[tuple[str, Event]], robot_pose: geom.Transform3D
-    ) -> np.ndarray | None:
-        """Apply clutch presses and return a target only while the controller drives the arm. The lead cap holds the
-        target near ``robot_pose``. Hold the lock."""
+    ) -> tuple[np.ndarray | None, bool]:
+        """Apply clutch presses and return a target only while the controller drives the arm, and whether the lead cap
+        held it near ``robot_pose``. Hold the lock."""
         tracker, controller = self._trackers[arm], ARM_CONTROLLERS[arm]
         name, clutch = self._arm_name(arm), self.CLUTCH_BUTTONS[controller]
         pose = None if sample is None else sample.poses.get(controller)
@@ -1017,10 +1014,9 @@ class TeleopService:
                 self._log(f'{name} off: the headset does not track the controller')
         if tracker.on and target is not None:
             held = self._lead_cap.hold(target, robot_pose)
-            if held is not target:
-                self._capped.add(arm)
-            return np.append(held.as_vector(QUAT), 0.0 if buttons is None else ButtonMap.grip(buttons.values))
-        return None
+            grip = 0.0 if buttons is None else ButtonMap.grip(buttons.values)
+            return np.append(held.as_vector(QUAT), grip), held is not target
+        return None, False
 
     def _apply(
         self,
@@ -1028,26 +1024,29 @@ class TeleopService:
         events: Sequence[tuple[str, Event]],
         robot_poses: Mapping[str | None, geom.Transform3D],
         asked: WaitingHelp | None,
-    ) -> dict[str, Any]:
-        """The frame element of ``sample`` and ``events``. Control of each arm starts from its pose in
-        ``robot_poses``, so the robot does not jump. An answer in ``events`` counts only while ``asked`` still waits.
-        Hold the lock."""
+    ) -> tuple[dict[str, Any], frozenset[str | None]]:
+        """The frame element of ``sample`` and ``events``, and the arms whose lead cap held their target. Control of
+        each arm starts from its pose in ``robot_poses``, so the robot does not jump. An answer in ``events`` counts
+        only while ``asked`` still waits. Hold the lock."""
         for _, event in events:
             match event:
                 case Event.COMPLETE:
-                    return self._end_trial(PolicyEnd.COMPLETE, 'hold B: Complete')
+                    return self._end_trial(PolicyEnd.COMPLETE, 'hold B: Complete'), frozenset()
                 case Event.GIVE_UP:
-                    return self._end_trial(PolicyEnd.GIVE_UP, 'hold the stick: Give up')
+                    return self._end_trial(PolicyEnd.GIVE_UP, 'hold the stick: Give up'), frozenset()
                 case Event.YES | Event.NO if asked is not None and asked == self._help:
                     answer = HelpAnswer.YES if event is Event.YES else HelpAnswer.NO
                     self._press = AnswerPress(answer=answer, time=time.monotonic_ns(), n=asked.n)
                     self._log(f'Answer {answer} to the help request {asked.n}: {asked.request.reason}')
         element = {} if self._press is None else self._press.to_commands()
+        capped = set()
         for arm, pose in robot_poses.items():
-            target = self._drive_arm(arm, sample, events, pose)
+            target, held = self._drive_arm(arm, sample, events, pose)
             if target is not None:
                 element[keys.arm_channel(ACTION, arm)] = target
-        return element
+            if held:
+                capped.add(arm)
+        return element, frozenset(capped)
 
     def end_session(self) -> None:
         """End the session of the trial. A trial that answered one frame stays for a client that opens its session

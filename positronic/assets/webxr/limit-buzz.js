@@ -1,4 +1,4 @@
-// A light pulse of a controller whose arm is near a limit, at each read of the page state while the arm stays there
+// A light pulse of a controller whose arm is near a limit
 const PULSE_INTENSITY = 0.4;
 const PULSE_MS = 50;
 

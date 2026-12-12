@@ -44,7 +44,7 @@ class PageState:
     chosen: str | None = None
     # A sample that tracks a controller came within the silence limit of the service
     tracked: bool = False
-    # The controllers whose arm the limit cue of the session marks: the headset page buzzes each one
+    # The controllers whose arm the limit cue of the session marks
     cued: tuple[str, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
