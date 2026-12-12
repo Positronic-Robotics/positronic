@@ -485,7 +485,8 @@ class _Arm(DriverRun[command.CommandType]):
     def publish(self, st: pf.State, status: RobotStatus | None = None) -> None:
         """Publish a reading with an explicit status, or derive AVAILABLE/ERROR from robot and move faults."""
         if status is None:
-            faulted = self.moves.errored or st.error != 0
+            # A reflex can hold the arm in Reflex with error 0, and the arm refuses every move until a recovery.
+            faulted = self.moves.errored or st.error != 0 or st.robot_mode == pf.RobotMode.Reflex
             status = RobotStatus.ERROR if faulted else RobotStatus.AVAILABLE
         self.state.encode(st, status)
         self._read_committed_target = None if st.committed_target is None else np.asarray(st.committed_target)
@@ -725,7 +726,7 @@ class _Arm(DriverRun[command.CommandType]):
         """Clear a fault the arm holds, so the move about to go out is not rejected before it starts.
 
         A reflex latches libfranka into ``Reflex`` mode, where the arm rejects every move, and the latch
-        outlives the error flags ``state().error`` reads — a refused goal is the only sign of it here.
+        outlives the error flags ``state().error`` reads. This clear reads the latch from a refused goal.
         Recovery clears the latch and commands no motion; it runs only on a reading that found every safe
         input clear, because a person may hold the arm and only they release it. An unread control box is
         left alone too: a stale or missing reading names no input, which is not the same as a clear one.
