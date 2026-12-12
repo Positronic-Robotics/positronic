@@ -1563,9 +1563,10 @@ def test_a_late_tick_does_not_let_a_capped_followed_move_change_its_speed_faster
 
 
 @pytest.mark.parametrize('late_s', [0.025, 0.035])
-def test_a_capped_followed_move_keeps_its_speed_over_a_late_tick_within_its_catch_up(late_s):
+@STREAMS
+def test_a_capped_cartesian_move_keeps_its_speed_over_a_late_tick_within_its_catch_up(late_s, servo):
     accel = 12.0
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel, servo=servo))
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
@@ -1582,9 +1583,11 @@ def test_a_capped_followed_move_keeps_its_speed_over_a_late_tick_within_its_catc
         rig.loop.close()
 
 
-def test_a_capped_followed_move_starts_again_from_rest_after_a_stall_longer_than_its_catch_up():
+@pytest.mark.parametrize('stall_s', [0.05, 0.1])
+@STREAMS
+def test_a_capped_cartesian_move_starts_again_from_rest_after_a_stall_longer_than_its_catch_up(servo, stall_s):
     accel = 12.0
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel, servo=servo))
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
@@ -1601,7 +1604,7 @@ def test_a_capped_followed_move_starts_again_from_rest_after_a_stall_longer_than
             rig.commands.push(command.CartesianPosition(there))
             wait = next(rig.loop)
             if isinstance(wait, pimm.Sleep):
-                rig.clock.advance(wait.seconds + (0.1 if i == 40 else 0.0))  # the loop stalls 100 ms at speed
+                rig.clock.advance(wait.seconds + (stall_s if i == 40 else 0.0))  # the loop stalls at speed
         times = np.array([t for t, _ in sent])
         joints = np.array([q for _, q in sent])
         moves = np.diff(times) > 0  # a loop that wakes late can run a tick again at once, with no time to move in

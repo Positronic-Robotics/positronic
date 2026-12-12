@@ -852,7 +852,8 @@ class _Arm(DriverRun[command.CommandType]):
         if tuning is None:
             raise RuntimeError('the stream tuning has no servo')
         accel, jerk = self._stream.max_joint_accel_rad_s2, self._stream.max_joint_jerk_rad_s3
-        model = yam_servo_model(*self._joint_range, self._MAX_STREAMED_JOINT_SPEED_RAD_S, accel, jerk)
+        speed, catch_up = self._MAX_STREAMED_JOINT_SPEED_RAD_S, self._MAX_CATCH_UP_S
+        model = yam_servo_model(*self._joint_range, speed, accel, jerk, catch_up)
         return Servo(model, tuning)
 
     def _servo_step(self, goal: geom.Transform3D, grip: float, receipt: CommandReceipt | None) -> None:
@@ -861,7 +862,7 @@ class _Arm(DriverRun[command.CommandType]):
         servo, now = self._servo, self.clock.now()
         sent = cast(Setpoint, self._setpoint).q
         if not self._servo_streaming:
-            servo.start(sent, now, self._stream_speeds)
+            servo.start(sent, self._sent_at, self._stream_speeds)
         if receipt is not None:
             servo.aim(self._base_pose.inv * goal, now)
             self._servo_cut_counted = False
@@ -873,11 +874,13 @@ class _Arm(DriverRun[command.CommandType]):
             return guarded
 
         out = servo.step(now, guard)
-        cap = _Cap(self._stream_speeds, self._since_sent())
+        # A step that covers less than the time since the joints sent follows a stall, and starts from rest
+        stalled = now - self._sent_at > out.elapsed
+        cap = _Cap(np.zeros_like(self._stream_speeds) if stalled else self._stream_speeds, out.elapsed)
         self.command_target(out.q, grip, receipt, cap, goal=out.goal)
         taken = cast(Setpoint, self._setpoint).q
         servo.record_sent(taken, out, now)
-        self._stream_speeds = (taken - sent) / cap.elapsed
+        self._stream_speeds = (taken - sent) / out.elapsed
         self._servo_streaming, self._ramping, self._ramped, self._sent_at = True, True, True, now
 
     def _followed_joints(

@@ -47,12 +47,14 @@ class Motion:
 @dataclass(frozen=True)
 class ServoModel:
     """What an arm adapter gives the servo. ``model`` has the arm joints only, in the order of the driver, each with the
-    range that the driver sends."""
+    range that the driver sends. A step covers the time since the joints sent, up to ``max_catch_up_s``. A later tick
+    is a stall: the arm held the joints sent, so the plan starts again from rest there."""
 
     model: mj.MjModel
     site: str
     motion: Motion
     reach: Reach
+    max_catch_up_s: float
 
     @property
     def lower(self) -> np.ndarray:
@@ -72,8 +74,7 @@ class ServoTuning:
     ``turn_cost_m_per_rad`` m, and a tilt of the tool axis by 1 rad weighs as ``tilt_cost_m_per_rad`` m. So the IK
     gives up the turn about the tool axis first, then the tilt, then the point. While the target lies past the reach,
     both weigh ``past_reach_rotation_scale`` times as much, so the arm keeps the grip and gives up the point. The IK
-    state moves a joint no faster than ``ik_speed_rad_s`` and keeps each joint ``limit_margin_rad`` inside its range. A
-    late tick moves the output on by ``max_catch_up_s`` at most.
+    state moves a joint no faster than ``ik_speed_rad_s`` and keeps each joint ``limit_margin_rad`` inside its range.
     """
 
     lead_m: float = 0.02
@@ -86,7 +87,6 @@ class ServoTuning:
     limit_margin_rad: float = 0.05
     ik_speed_rad_s: float = 30.0
     damping: float = 1e-3
-    max_catch_up_s: float = 0.1
     # The IK state is near a singular pose where the smallest singular value of its Jacobian, weighted as in the IK,
     # is below this
     singular_m: float = 0.015
@@ -105,13 +105,15 @@ class Limit(enum.Flag):
 
 @dataclass(frozen=True)
 class ServoOutput:
-    """The joints to send, their speed and acceleration, the joint goal, and the limits of this tick."""
+    """The joints to send, their speed and acceleration, the joint goal, the limits of this tick, and the time in s
+    since the joints sent that the step covers."""
 
     q: np.ndarray
     dq: np.ndarray
     ddq: np.ndarray
     goal: np.ndarray
     limits: Limit
+    elapsed: float
 
 
 @dataclass(frozen=True)
@@ -244,7 +246,10 @@ class Servo:
         sent = self._sent
         if sent is None:
             raise RuntimeError('the servo has not started')
-        dt = min(max(now - sent.at, 1e-4), self.tuning.max_catch_up_s)
+        if now - sent.at > (catch_up := self.arm.max_catch_up_s):
+            rest = np.zeros(self._dofs)
+            sent = self._sent = _Sent(sent.q, rest, rest, now - catch_up)
+        dt = max(now - sent.at, 1e-4)
         if self._target is None or now - self._aimed_at > self.tuning.hold_after_s:
             limits = Limit.HELD
         else:
@@ -252,7 +257,7 @@ class Servo:
             limits |= self._ik_step(target, dt, past_reach=bool(limits & Limit.OUT_OF_REACH))
         goal = self._ik if guard is None else guard(sent.q, self._ik)
         q, dq, ddq = self._plan(sent, goal, dt)
-        return ServoOutput(q, dq, ddq, goal, limits)
+        return ServoOutput(q, dq, ddq, goal, limits, dt)
 
     def _plan(self, sent: _Sent, goal: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Sample at ``dt`` a Ruckig plan from ``sent`` to rest at ``goal``, braked inside the joint range."""
