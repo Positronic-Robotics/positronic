@@ -1681,9 +1681,8 @@ class Robot(pimm.ControlSystem):
         self.setpoint = pimm.ControlSystemEmitter[Setpoint](self)
         self.robot_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
-        # Gives the guard a box in the world frame, or no side for None, at rest only, and answers the hash of the box
-        # that the arm meta carries. None turns the guard off where the arm shares no space. Not subscripted: a
-        # background process cannot pickle the forward reference to `sk` that a subscript keeps.
+        # Gives the guard a box in the world frame at rest, and answers the hash that the arm meta carries.
+        # Not subscripted: a background process cannot pickle the forward reference to `sk` in a subscript.
         self.set_bounds: pimm.calls.ControlSystemHandler[sk.Box | None, str | None] = pimm.calls.ControlSystemHandler(
             self
         )
