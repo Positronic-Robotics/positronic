@@ -46,7 +46,7 @@ Segment = tuple[np.ndarray, np.ndarray]
 
 class YamGuard:
     """Keeps the commands of one YAM arm inside ``box`` and its links clear of each other. With a side in ``box``, it
-    keeps the ``GuardReport`` of the run.
+    keeps the ``GuardReport`` since it took the box.
 
     ``base_pose`` places the arm base in the frame of the box, as it places it in the world frame of the driver. A side
     whose name is not a ``BoxSide`` raises ValueError.
@@ -70,21 +70,30 @@ class YamGuard:
             base_pose=pose,
             gripper_self_pairs=True,
         )
-        self._guard = sk.guard(model, box)
+        self._model, self._pose = model, pose
         self._sweeps = sk.guard(
             model, None, sk.GuardParams(swept_spacing=self._CLAIM_SPACING_M, max_swept_samples=self._CLAIM_SAMPLES)
         )
         self._world_capsules = sk.WorldCapsule
         self._others: tuple[list[np.ndarray], list[list[sk.WorldCapsule]]] = ([], [])
+        self.set_box(box)
+
+    def set_box(self, box: 'sk.Box') -> None:
+        """Keep the commands inside ``box`` from now on, and start a new report. A box that the guard refuses raises
+        ValueError and changes nothing."""
+        with vendor_import('shared_kinematics', 'the YAM guard', hint=_HINT):
+            import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
         if unknown := [side.name for side in box.sides if side.name not in {name.value for name in BoxSide}]:
             raise ValueError(f'the sides {unknown} are not box sides; name each by a BoxSide: {[*map(str, BoxSide)]}')
+        guard, planes, pose = sk.guard(self._model, box), box.planes(), self._pose
+        self._guard = guard
         self._tally = GuardTally() if box.sides else None
-        planes = box.planes()
         self._bounds_meta = workspace_bounds_meta(planes, pose, bounds_hash(planes, pose)) if planes else None
 
     @property
     def report(self) -> GuardReport | None:
-        """The report since the guard was built; None with no side."""
+        """The report since the guard took its box; None with no side."""
         return None if self._tally is None else self._tally.report
 
     @property
