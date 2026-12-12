@@ -41,6 +41,7 @@ from positronic.drivers.roboarm.models import (
     bundled_yam_model,
 )
 from positronic.drivers.roboarm.obstacles import NO_OBSTACLES, Box, Obstacles
+from positronic.drivers.roboarm.servo import ServoTuning
 from positronic.drivers.roboarm.tests import yam_obstacle_reference as ref
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
 from positronic.drivers.roboarm.tests.fakes import StopFlag
@@ -75,6 +76,8 @@ DEFAULT_TUNING = yam.PARK_SETTLE
 MAX_STREAMED_STEP = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S / yam._CONTROL_HZ
 # The largest change of the joint speed of a streamed step in one tick after a refused command
 MAX_STREAMED_SPEED_CHANGE = DEFAULT_STREAM.max_joint_accel_rad_s2 / yam._CONTROL_HZ
+# A world pose streams on the follow, or on the servo
+STREAMS = pytest.mark.parametrize('servo', [None, ServoTuning()], ids=['follow', 'servo'])
 OPEN, CLOSED = 0.0, 1.0
 _GRIP_TOL = 0.05
 # The yambox station keeps its arms clear of its obstacles with shared_kinematics, which installs on Linux only.
@@ -1743,15 +1746,17 @@ RIGHT_WALL = Box((-0.23, -0.33, -0.0635), (1.22, -0.28, 1.49))
 
 
 @pytest.mark.parametrize('kept_clear', [False, True])
+@STREAMS
 def test_a_blocking_move_that_interrupts_a_capped_stream_brakes_it_within_the_cap_and_ramps_from_the_joints_sent(
-    world, monkeypatch, kept_clear
+    world, monkeypatch, kept_clear, servo
 ):
     """A stream at speed brakes to rest within the acceleration cap before the move, and the ramp starts at the joints
     sent, also under the obstacle bounds. A ramp from the joints read would send the arm back to where it reads, far
     faster than any cap allows."""
     accel = 12.0
     obstacles = (TABLE, RIGHT_WALL) if kept_clear else ()
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel), obstacles=Obstacles(obstacles))
+    stream = StreamTuning(max_joint_accel_rad_s2=accel, servo=servo)
+    rig = Rig(park_after_idle_s=60.0, stream=stream, obstacles=Obstacles(obstacles))
     try:
         rig.ready()
         rig.vendor.speed = 0.3  # the chain lags its commands, as a real one does
@@ -1781,12 +1786,14 @@ def test_a_blocking_move_that_interrupts_a_capped_stream_brakes_it_within_the_ca
         rest = streamed - 2 + int(np.argmax(np.all(speeds[streamed - 2 :] == 0.0, axis=1)))
         changes = np.abs(np.diff(speeds[streamed - 2 : rest + 1], axis=0))
         assert np.all(changes <= accel * np.diff(times)[streamed - 1 : rest + 1, None] * (1 + 1e-6)), 'no brake'
-        # The tool stops within 25 mm of the line it moved along when the move came
+        # The tool stops off the line it moved along when the move came by less than a quarter of its travel: the
+        # brake keeps the joints on one line, and the tool path bends more the farther it brakes
         tool = np.array([YamKinematics().fk(q).translation for q in joints[streamed - 2 : rest + 2]])
         line = (tool[1] - tool[0]) / np.linalg.norm(tool[1] - tool[0])
         off = tool - tool[0]
         bend = float(np.max(np.linalg.norm(off - np.outer(off @ line, line), axis=1)))
-        assert bend < 0.025, f'the brake bent the tool path by {1000 * bend:.1f} mm'
+        travel = float(np.linalg.norm(off[-1]))
+        assert bend < 0.25 * travel, f'the brake bent the tool path by {1000 * bend:.1f} mm in {1000 * travel:.0f} mm'
     finally:
         rig.loop.close()
 
@@ -1864,6 +1871,7 @@ def test_a_capped_turn_that_comes_to_rest_stays_at_rest():
         {'max_joint_accel_rad_s2': 0.0},
         {'max_joint_accel_rad_s2': np.inf},
         {'max_joint_accel_rad_s2': True},
+        {'max_joint_jerk_rad_s3': 0.0},
         {'turn_speed_rad_s': True},
         {'turn_speed_rad_s': 0.0},
         {'turn_speed_rad_s': np.nan},
@@ -1955,8 +1963,9 @@ def _pointing_down() -> geom.Rotation:
     return geom.Rotation.from_rotvec(np.array([0.0, np.pi / 2, 0.0])) * YamKinematics().fk(RAISED).rotation
 
 
-def test_a_cartesian_target_below_the_table_stops_the_fingertips_at_it():
-    rig = Rig(park_after_idle_s=60.0, obstacles=CLEAR)
+@STREAMS
+def test_a_cartesian_target_below_the_table_stops_the_fingertips_at_it(servo):
+    rig = Rig(park_after_idle_s=60.0, obstacles=CLEAR, stream=StreamTuning(servo=servo))
     rig.ready()
     start, below = YamKinematics().fk(RAISED).translation, np.array([0.35, -0.10, TABLE.upper[2] - 0.04])
     asked = _stream_poses(
@@ -2027,9 +2036,11 @@ def test_a_joint_target_into_the_table_stops_the_arm_at_it():
     rig.loop.close()
 
 
-def test_a_capped_stream_into_the_table_keeps_the_cap_while_the_table_holds_it_back():
+@STREAMS
+def test_a_capped_stream_into_the_table_keeps_the_cap_while_the_table_holds_it_back(servo):
     accel = 12.0
-    rig = Rig(park_after_idle_s=600.0, stream=StreamTuning(max_joint_accel_rad_s2=accel), obstacles=CLEAR)
+    stream = StreamTuning(max_joint_accel_rad_s2=accel, servo=servo)
+    rig = Rig(park_after_idle_s=600.0, stream=stream, obstacles=CLEAR)
     rig.ready()
     start = YamKinematics().fk(RAISED)
     below = np.array([0.35, 0.0, -0.10])  # 77 mm under the table top
@@ -2822,6 +2833,31 @@ def test_a_search_of_the_goal_that_runs_over_ticks_of_a_turn_does_not_turn_the_a
         asked = _stream_poses(rig, [moved] * 300)
         assert np.min(np.diff(asked[:, 0])) >= -1e-9, 'joint 1 turned back toward the posture that the turn left'
         assert asked[-1][0] > np.radians(120), 'joint 1 did not turn around the other way'
+    finally:
+        rig.loop.close()
+
+
+def test_a_servo_stream_that_stops_brings_the_arm_to_rest_on_its_last_target_within_the_caps(monkeypatch):
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(servo=ServoTuning()))
+    try:
+        rig.ready()
+        sent, send = [], rig.vendor.command_joint_pos
+
+        def record(joint_pos: np.ndarray) -> None:
+            sent.append((rig.clock.now(), np.array(joint_pos[:6])))
+            send(joint_pos)
+
+        monkeypatch.setattr(rig.vendor, 'command_joint_pos', record)
+        start = YamKinematics().fk(RAISED)
+        there = start.translation + np.array([0.0, 0.25, -0.10])
+        _stream_poses(rig, _line(start.translation, there, start.rotation, 0.3))
+        rig.tick(2.0)
+        times, joints = np.array([t for t, _ in sent]), np.array([q for _, q in sent])
+        assert np.max(np.abs(_speeds(times, joints))) <= yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S * (1 + 1e-6)
+        assert np.max(np.abs(_accelerations(times, joints))) <= DEFAULT_STREAM.max_joint_accel_rad_s2 * (1 + 1e-6)
+        still = joints[times >= times[-1] - 0.5]
+        assert np.ptp(still, axis=0).max() < 1e-9, 'the arm moved on with no command'
+        assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there) < 0.002
     finally:
         rig.loop.close()
 
