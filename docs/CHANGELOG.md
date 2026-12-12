@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Inference
+- `keepalive` and `probe` of the `websocket` and `websocket_tls` wires, and the `roboarena` probe, go through a proxy that the environment names, as `dial` does. The proxy resolves the server's name, so a client that only its proxy connects to a server reaches it on every call. Before, both calls looked the name up locally, and a name that only the proxy resolves read as `FINAL`. A tunnel that the proxy refuses reads as `SILENT`. `positronic-wire` goes to 0.12.13 and needs `websockets>=16.0`, and `positronic-model-server` goes to 0.3.20.
+
 ## [0.4.14] - 2026-12-10
 
 This release publishes `positronic-platform-client` 0.47.54, and `positronic` requires that version. A `TaskRef` accepts the task id of a simulator catalogue. `eval_vocabulary.verdict.verdict_of` returns the verdict that counts for an episode. A remote run stops before the first command when the rollout lacks an observation that its server needs, and the policy gets the workspace box of each arm in each observation. A websocket session stays open when its server does not answer a ping. A MolmoSpaces eval runs sets of episodes with settings of their own, and a RoboLab eval takes a robot from another package. A guard keeps the Franka, Trossen and YAM arms in a workspace box, and the Trossen WidowX AI arm has a driver. The yambox station can run with RealSense D405 cameras. The WebXR server takes data only from a paired client. The LeRobot and Lance exports keep the last step of each episode.
