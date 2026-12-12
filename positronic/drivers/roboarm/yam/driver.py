@@ -1822,6 +1822,7 @@ class Robot(pimm.ControlSystem):
                 self._answer_start_calls(asked, missed)
                 asked = []
                 serving = _Serving(joints, grip, missed, idle_since=clock.now())
+                self._refuse_bounds_calls()
                 yield from self._serve(arm, serving, should_stop, clock)
             except ChainFault as exc:
                 if not isinstance(exc, MotorsHot):  # its reason names the hot motor and its reading
@@ -1943,8 +1944,8 @@ class Robot(pimm.ControlSystem):
 
     def _set_bounds(self, arm: _Arm, serving: _Serving, call: pimm.calls.Call['sk.Box | None', str | None]) -> None:
         """Give the guard the box of ``call``, emit it on ``arm_meta``, and answer its hash, or None for no side. A call
-        before the joints sent rest ``BOUNDS_AT_REST_S``, or that the guard refuses, answers with an error and changes
-        nothing."""
+        before the joints sent rest ``BOUNDS_AT_REST_S``, in an idle park, or that the guard refuses, answers with an
+        error and changes nothing. A call that comes during a blocking move gets an error when the move ends."""
         with pimm.calls.raise_to(call):
             if serving.parking is not None or arm.rest_s() < self.BOUNDS_AT_REST_S:
                 raise RuntimeError(f'the arm takes a box only after {self.BOUNDS_AT_REST_S} s at rest, and it moves')
@@ -1952,6 +1953,11 @@ class Robot(pimm.ControlSystem):
             arm.take_guard(self._guard)
             meta = None if self._guard is None else self._guard.bounds_meta
             call.set_result(None if meta is None else meta[roboarm_keys.BOUNDS_HASH])
+
+    def _refuse_bounds_calls(self) -> None:
+        """Answer each waiting set_bounds call with an error: it came while a blocking move ran."""
+        for call in self.set_bounds.incoming():
+            call.set_exception(RuntimeError('the arm takes a box only at rest, and a blocking move ran'))
 
     def _take_box(self, box: 'sk.Box | None') -> None:
         """Guard the run with ``box``. None runs no guard, or a guard with no side where the arm shares its space."""
@@ -1991,6 +1997,7 @@ class Robot(pimm.ControlSystem):
                     serving.parking.close()
                     serving.parking = None
                 serving.goal, serving.grip_target, serving.failed_move = yield from arm.go_to_start()
+                self._refuse_bounds_calls()
                 serving.idle_since = clock.now()
                 missed = serving.failed_move
         self._answer_start_calls(asked, missed)
@@ -2034,6 +2041,7 @@ class Robot(pimm.ControlSystem):
         taken = None
         if isinstance(asked, pimm.calls.Call):
             serving.goal, serving.grip_target = yield from arm.sync_move(asked, q, receipt)
+            self._refuse_bounds_calls()
             serving.idle_since = clock.now()
         elif asked is not None:
             with log_failure(asked):
