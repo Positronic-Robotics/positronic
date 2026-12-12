@@ -18,6 +18,11 @@ the fixed obstacles that each move of the arm keeps clear of. The driver takes e
 | `turn_after_s` | 0.3 | How long a followed target must miss before the arm checks for another posture. This long after the last command, a turn holds, and so does a followed target that the check found out of reach. |
 | `travel_cost_m_per_rad` | 0.02 | The cost of joint travel when the arm chooses a posture. A 300° turn costs as much as a miss of 10 cm. A higher value turns less often. |
 
+The `servo_on` input of the driver chooses how a stream of world poses moves the arm. It is off until a message says
+otherwise. A stream that starts while it is on runs on the servo that `StreamTuning.servo` tunes, in place of the
+follow, the ramp and the posture turn. The stream keeps this choice until the driver sends a joint target, a blocking
+move, a hold or a park. So a run can switch the input between episodes, and each stream runs on one path.
+
 ## Obstacle settings
 
 | Setting | Default | What it does |
