@@ -697,6 +697,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._measured_joints: np.ndarray | None = None  # the joints of the last reading, None until the first
         self._sent_at = 0.0
         self._stream = stream
+        self.posture_turns_on = True  # whether a stream may turn the arm to another posture
         self._obstacles = obstacles
         self._scene = _Scene(kinematics, obstacles, base_pose)
         self._follow: _Follow | None = None  # None while no stream of world poses runs
@@ -1214,8 +1215,9 @@ class _Arm(DriverRun[command.CommandType]):
     def _posture_search(
         self, follow: _Follow, goal: geom.Transform3D, target: geom.Transform3D, sent: np.ndarray, joints: np.ndarray
     ) -> Generator[int, None, np.ndarray | None]:
-        """Find the nearest pose to ``target`` in the posture of the followed ``joints``, and where that misses, the IK
-        answer in another posture. Start a turn to that answer where it costs less, and return it."""
+        """Find the nearest pose to ``target`` in the posture of the followed ``joints``, and where that misses and
+        posture turns are on, the IK answer in another posture. Start a turn to that answer where it costs less, and
+        return it."""
         joint_range = self._joint_range
         nearest = yield from self._kin.reach_steps(target, joints, *joint_range, self._STREAM_REACH_FOLLOWS)
         if self._blocked(nearest):  # an obstacle stops the arm on its way there
@@ -1225,7 +1227,10 @@ class _Arm(DriverRun[command.CommandType]):
         follow.out_of_reach = pos > self._MISS_M or rot > self._MISS_RAD
         if not follow.out_of_reach:  # the followed joints lag the target, and catch up
             return None
-        answer = yield from self._kin.ik_steps(target, sent, *joint_range, accept=self._unblocked)
+        answer = None
+        if self.posture_turns_on:
+            answer = yield from self._kin.ik_steps(target, sent, *joint_range, accept=self._unblocked)
+        turns_on = self.posture_turns_on  # the switch can go off while the search runs
         failed = follow.failed
         if (
             answer is not None
@@ -1237,7 +1242,7 @@ class _Arm(DriverRun[command.CommandType]):
             answer = None  # the same turn stalled for about the same target
         now = self.clock.now()
         sent = cast(Setpoint, self._setpoint).q  # the arm followed on while the search ran
-        if answer is not None and self._cost(target, answer, sent) < self._cost(target, nearest, sent):
+        if turns_on and answer is not None and self._cost(target, answer, sent) < self._cost(target, nearest, sent):
             logger.warning(
                 f'{goal} is {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° from the nearest pose of this posture; '
                 f'turning the joints to {np.round(answer, 3)}, at most '
@@ -1247,7 +1252,12 @@ class _Arm(DriverRun[command.CommandType]):
             follow.missing_since, follow.out_of_reach = None, False
             return answer
         if now - self._warned_at >= self._WARN_EVERY_S:
-            where = 'out of reach' if answer is None else 'reached only in a posture that costs more to turn to'
+            if not turns_on:
+                where = 'out of reach of this posture, and posture turns are off'
+            elif answer is None:
+                where = 'out of reach'
+            else:
+                where = 'reached only in a posture that costs more to turn to'
             logger.warning(
                 f'{goal} is {where}; the arm reaches toward it, {pos * 1000:.0f} mm and {np.degrees(rot):.0f}° off'
             )
@@ -1978,6 +1988,8 @@ class Robot(pimm.ControlSystem):
         self.recover = pimm.calls.ControlSystemHandler[None, RecoveryOutcome](self)
         # On until a message says otherwise; the park on shutdown does not read it.
         self.idle_park_on = pimm.DefaultingReceiver[bool](self, default=True)
+        # On until a message says otherwise; off, a stream keeps the arm in its posture (``yam/README.md``).
+        self.posture_turns_on = pimm.DefaultingReceiver[bool](self, default=True)
         # The driver puts a new cap in force before its next command to the chain, also in a move. None or 0 sets no
         # cap. The park on shutdown does not read it.
         self.gripper_force_cap_n = pimm.DefaultingReceiver[float | None](self, default=self._gripper_force_cap_n)
@@ -2253,13 +2265,14 @@ class Robot(pimm.ControlSystem):
     def _take_request(
         self, arm: _Arm, fingers: Moves[float], serving: _Serving, clock: pimm.Clock
     ) -> tuple[pimm.calls.Call | command.CommandType | None, CommandReceipt | None, np.ndarray]:
-        """Read the grip, the next request and ``idle_park_on``, and return the request with its receipt and the
-        joints. A grip, a request or ``idle_park_on`` off stops an idle park."""
+        """Read the grip, the next request, ``idle_park_on`` and ``posture_turns_on``, and return the request with its
+        receipt and the joints. A grip, a request or ``idle_park_on`` off stops an idle park."""
         asked = arm.moves.next_request()
         receipt = arm.moves.take()
         with self._answer_failed_setup(asked):
             grip = grip_setpoint(fingers, arm.read_grip(arm.observations()), clock.now())
             idle_park_off = not self.idle_park_on.value
+            arm.posture_turns_on = self.posture_turns_on.value
             if serving.parking is not None and (grip is not None or asked is not None or idle_park_off):
                 serving.parking.close()
                 serving.parking = None
