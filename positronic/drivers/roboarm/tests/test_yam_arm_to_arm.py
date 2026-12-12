@@ -67,6 +67,11 @@ def judge_model() -> MenagerieYamPair:
     return MenagerieYamPair(pair_harness.MOUNTS)
 
 
+@pytest.mark.filterwarnings('error')
+def test_the_pair_judge_builds_with_no_warning():
+    MenagerieYamPair(pair_harness.MOUNTS)
+
+
 def _into_the_middle(
     kind: harness.Kind = harness.Kind.JOINTS,
     link: pair_harness.LinkFaults = CLEAN_LINK,
