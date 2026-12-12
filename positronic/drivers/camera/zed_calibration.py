@@ -31,11 +31,17 @@ class Resolution(StrEnum):
     @property
     def size(self) -> tuple[int, int]:
         """The width and the height of one sensor's image."""
-        return {'hd2k': (2208, 1242), 'hd1080': (1920, 1080), 'hd720': (1280, 720), 'vga': (672, 376)}[self.value]
+        sizes = {
+            Resolution.HD2K: (2208, 1242),
+            Resolution.HD1080: (1920, 1080),
+            Resolution.HD720: (1280, 720),
+            Resolution.VGA: (672, 376),
+        }
+        return sizes[self]
 
     @property
     def section_suffix(self) -> str:
-        return {'hd2k': '2K', 'hd1080': 'FHD', 'hd720': 'HD', 'vga': 'VGA'}[self.value]
+        return {Resolution.HD2K: '2K', Resolution.HD1080: 'FHD', Resolution.HD720: 'HD', Resolution.VGA: 'VGA'}[self]
 
 
 class DistortionModel(StrEnum):
