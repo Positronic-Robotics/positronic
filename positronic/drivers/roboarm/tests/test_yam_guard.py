@@ -209,6 +209,20 @@ def test_a_set_bounds_call_while_the_arm_moves_is_refused_and_changes_nothing():
     np.testing.assert_allclose(_last_state(run).q, ACROSS.positions, atol=0.01)  # past the mid plane
 
 
+def test_a_set_bounds_call_during_a_blocking_move_is_refused_and_changes_nothing():
+    inside = command.JointPosition(np.array([-0.3, 1.2, 1.0, 0.0, 0.0, 0.0]))
+    with pimm.World() as world:
+        run = _at_rest(world)
+        move = run.caller(inside)
+        run.run_for(0.5)
+        refused = run.bounds_caller(BOX)
+        run.run_for(10.0, until=lambda: move.done() and refused.done())
+    assert move.result() is MoveStatus.ARRIVED
+    with pytest.raises(RuntimeError, match='blocking move'):
+        refused.result()
+    assert roboarm_keys.WORKSPACE_BOUNDS not in _last_arm_meta(run)
+
+
 def test_a_set_bounds_call_with_no_box_turns_the_guard_off_and_answers_none():
     with pimm.World() as world:
         run = _at_rest(world, box=BOX)
