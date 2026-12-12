@@ -17,9 +17,11 @@ _REACH_M = 0.61
 _WRIST_OFFSET = np.array([0.0, -0.0408, 0.1377])
 
 
-def yam_servo_model(lower: np.ndarray, upper: np.ndarray, speed: float, accel: float, jerk: float) -> ServoModel:
-    """The servo model of a YAM arm with the joint range ``lower`` to ``upper``, and the same limit of the speed in
-    rad/s, the acceleration in rad/s^2 and the jerk in rad/s^3 on each joint."""
+def yam_servo_model(
+    lower: np.ndarray, upper: np.ndarray, speed: float, accel: float, jerk: float, max_catch_up_s: float
+) -> ServoModel:
+    """The servo model of a YAM arm with the joint range ``lower`` to ``upper``, the same limit of the speed in rad/s,
+    the acceleration in rad/s^2 and the jerk in rad/s^3 on each joint, and the catch-up of a late tick in s."""
     spec = mj.MjSpec.from_file(package_assets_path(YAM_MJCF_PATH))
     for name in FINGER_JOINT_NAMES:  # the grip site is on link 6, so the fingers do not move it
         spec.delete(spec.joint(name))
@@ -29,4 +31,4 @@ def yam_servo_model(lower: np.ndarray, upper: np.ndarray, speed: float, accel: f
     model.jnt_range[:] = np.column_stack([lower, upper])
     each = np.ones(model.nv)
     motion = Motion(speed * each, accel * each, jerk * each)
-    return ServoModel(model, GRIPPER_SITE, motion, Reach(_SHOULDER, _REACH_M, _WRIST_OFFSET))
+    return ServoModel(model, GRIPPER_SITE, motion, Reach(_SHOULDER, _REACH_M, _WRIST_OFFSET), max_catch_up_s)
