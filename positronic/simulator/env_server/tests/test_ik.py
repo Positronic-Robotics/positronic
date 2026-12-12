@@ -92,6 +92,51 @@ def test_an_unreachable_pose_reports_no_convergence_within_the_joint_range():
     np.testing.assert_array_equal(data.qpos, live_before)
 
 
+def test_a_site_chain_solves_a_reachable_pose_gives_none_out_of_reach_and_leaves_the_live_scene_unmoved():
+    model = _model()
+    data = _live_scene(model)
+    chain = mujoco_ik.SiteChain(model, _arm_joints(model), model.site('arm_grasp_site').id)
+    goal = data.qpos.copy()
+    goal[chain.qpos_ids] = [0.4, -0.3, 0.5, 0.2, -0.4, 0.3]
+    target_pos, target_rot = _site_pose(model, goal)
+    live_before = data.qpos.copy()
+
+    solved = chain.solve(model, data, target_pos, target_rot)
+    missed = chain.solve(model, data, np.array([5.0, 0.0, 0.0]), np.eye(3))
+
+    assert solved is not None
+    reached = data.qpos.copy()
+    reached[chain.qpos_ids] = solved
+    np.testing.assert_allclose(_site_pose(model, reached)[0], target_pos, atol=dls_ik.IK_POSITION_TOLERANCE)
+    assert missed is None
+    np.testing.assert_array_equal(data.qpos, live_before)
+
+
+def test_a_site_chain_gives_the_pose_of_its_site_in_the_live_scene():
+    model = _model()
+    data = _live_scene(model)
+    chain = mujoco_ik.SiteChain(model, _arm_joints(model), model.site('arm_grasp_site').id)
+
+    pos, rot = chain.site_pose(data)
+
+    expected_pos, expected_rot = _site_pose(model, data.qpos)
+    np.testing.assert_allclose(pos, expected_pos)
+    np.testing.assert_allclose(rot, expected_rot)
+
+
+def test_a_joint_with_no_limit_has_infinite_limits_in_a_site_chain():
+    model = mujoco.MjModel.from_xml_string(
+        '<mujoco><compiler angle="radian"/><worldbody><body><joint name="free_turn" axis="0 0 1"/>'
+        '<joint name="stop" axis="1 0 0" range="-1 2"/><geom size="0.05"/><site name="tip"/></body>'
+        '</worldbody></mujoco>'
+    )
+
+    chain = mujoco_ik.SiteChain(model, [model.joint('free_turn').id, model.joint('stop').id], model.site('tip').id)
+
+    np.testing.assert_array_equal(chain.lower, [-np.inf, -1.0])
+    np.testing.assert_array_equal(chain.upper, [np.inf, 2.0])
+
+
 def _wrist(q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """One hinge about z at the origin, whose site turns with it and does not move."""
     turn = np.array([[np.cos(q[0]), -np.sin(q[0]), 0.0], [np.sin(q[0]), np.cos(q[0]), 0.0], [0.0, 0.0, 1.0]])

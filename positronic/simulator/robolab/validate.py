@@ -55,16 +55,18 @@ def step(env: RobolabEnv, action: dict) -> dict:
     return protocol.slot_frame(env.step({0: action}), 0)
 
 
+# TODO: Check the layout with ``wire_values.gt_state_problems`` when a generic RoboLab env serves a spec. The RoboLab
+# interpreter has ``env_server`` and the robot's directory on its path (``launcher.py``), not ``robot_spec``, so it
+# cannot import ``spec`` through ``wire_values``.
 def check_gt_state(env: RobolabEnv, obs: dict, *, reset: bool) -> None:
     """The ``gt_state`` of one frame: every object's pose and contact flag, and bool progress."""
-    state = dict(obs[keys.GT_STATE])
-    objects = f'.{keys.GT_STATE_OBJECTS}.'
-    progress = f'.{keys.GT_STATE_PROGRESS}.'
+    state = dict(obs[protocol.GT_STATE])
+    progress = f'.{protocol.GT_STATE_PROGRESS}.'
     for name in env._objects:
-        pose = state.pop(f'{objects}{name}.{keys.GT_STATE_POSE}')
+        pose = state.pop(protocol.object_key(name, protocol.GT_STATE_POSE))
         assert isinstance(pose, np.ndarray) and pose.shape == (7,) and pose.dtype == np.float32, f'{name} pose {pose!r}'
         assert abs(float(np.linalg.norm(pose[3:])) - 1.0) < 1e-3, f'{name} quat norm {pose[3:]}'
-        contact = state.pop(f'{objects}{name}.{keys.GT_STATE_GRIPPER_CONTACT}')
+        contact = state.pop(protocol.object_key(name, protocol.GT_STATE_GRIPPER_CONTACT))
         assert isinstance(contact, bool), f'{name} contact {contact!r}'
         assert not (reset and contact), f'{name} touches the gripper on a reset frame, so it holds the prior trial'
     _status, completed, total, _score = obs[keys.SUBTASK]
@@ -84,7 +86,7 @@ def check_gt_state_is_the_clones_own(env: RobolabEnv, obs: dict, slot: int) -> N
         pos, quat = env._world.get_pose(name, is_relative=True, env_id=slot)
         own = torch.cat([pos, quat]).cpu().numpy()
         own[:3] += env._ENV_IN_WORLD
-        recorded = obs[keys.GT_STATE][f'.{keys.GT_STATE_OBJECTS}.{name}.{keys.GT_STATE_POSE}']
+        recorded = obs[protocol.GT_STATE][protocol.object_key(name, protocol.GT_STATE_POSE)]
         assert np.allclose(recorded, own, atol=1e-5), f'clone {slot} reports {recorded} for {name}, not its own {own}'
 
 

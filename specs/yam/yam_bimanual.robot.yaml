@@ -1,0 +1,34 @@
+# The bimanual YAM on the MuJoCo env server: Menagerie's YAM with the linear 4310 gripper.
+descriptor: remote.mujoco.yam_bimanual
+models:
+  mujoco:
+    arm: menagerie/i2rt_yam/yam_linear_4310.xml
+    base: {pos: [0.0, 0.0, 0.0095]}
+    arms: {left: {prefix: left_}, right: {prefix: right_}}
+    commands:
+      robot_command.left: {actuators: [joint1, joint2, joint3, joint4, joint5, joint6]}
+      target_grip.left: {actuator: gripper, closed: 0}
+      robot_command.right: {actuators: [joint1, joint2, joint3, joint4, joint5, joint6]}
+      target_grip.right: {actuator: gripper, closed: 0}
+root_in_rig_world: [0.30, 0.0, 0.2905]
+arms:
+  # grasp_site is on the wrist axis, 3 mm nearer the wrist than GRIPPER_SITE, and turned -90 degrees about z.
+  left: {mount: [0.0, 0.305, 0.022], site: grasp_site,
+         control_frame: &grasp_site_frame {pos: [0.0, 0.0408, -0.003], rot_wxyz: [0.707107, 0.0, 0.0, -0.707107]}}
+  right: {mount: [0.0, -0.305, 0.022], site: grasp_site, control_frame: *grasp_site_frame}
+commands:
+  robot_command.left: {kind: joints}
+  target_grip.left: {kind: grip}
+  robot_command.right: {kind: joints}
+  target_grip.right: {kind: grip}
+cameras:
+  top_cam: {wire: image.exterior, parent: root, pos: [-0.1274, 0.049, 0.915],
+            rot_wxyz: [0.658569, 0.25417, -0.22937, -0.670129], size: [960, 600],
+            intrinsics: {fx: 364.8, fy: 364.8, cx: 479.5, cy: 299.5}}
+  left_wrist_cam: {wire: image.wrist_left, parent: left_link_6, pos: [-0.0035, 0.0624, 0.1163],
+                   rot_wxyz: [0.013562, 0.014213, -0.948384, -0.316515], size: [960, 600],
+                   intrinsics: {fx: 322.5, fy: 322.5, cx: 479.5, cy: 299.5}}
+  right_wrist_cam: {wire: image.wrist_right, parent: right_link_6, pos: [0.0044, 0.0636, 0.1153],
+                    rot_wxyz: [0.026071, 0.012, 0.949412, 0.312718], size: [960, 600],
+                    intrinsics: {fx: 323.5, fy: 323.5, cx: 479.5, cy: 299.5}}
+camera_sets: {top_and_wrists: [top_cam, left_wrist_cam, right_wrist_cam]}

@@ -3,16 +3,33 @@
 import os
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
+import mujoco
 import pytest
 from websockets.sync.client import connect
 
+from positronic import keys
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.client import EnvConnection
-from positronic.simulator.env_server.launcher import PYTHONPATH_ENV, _await_bind, free_port, terminate
+from positronic.simulator.env_server.launcher import (
+    PYTHONPATH_ENV,
+    _await_bind,
+    free_port,
+    mujoco_server_env,
+    terminate,
+)
+from positronic.simulator.mujoco_env import env as mujoco_env
+from positronic.simulator.mujoco_env import launcher as mujoco_launcher
+from positronic.simulator.mujoco_env import scene
+from positronic.simulator.mujoco_env.launcher import SERVER_PATH, serve_mujoco, server_command
+from positronic.simulator.mujoco_env.tests.fakes import FAKE
+from positronic.simulator.robot_spec import arm_channels, load
+from positronic.simulator.robot_spec.spec import DATA_SUFFIX, SpecError
 
 _ENV_SERVER_DIR = Path(__file__).parents[1]
 
@@ -129,3 +146,103 @@ def test_a_server_on_the_oldest_websockets_frees_the_slot_of_a_client_that_drops
         time.sleep(0.1)
 
     assert frame[protocol.FRAME_OBS] == 0
+
+
+# MuJoCo's CGL context asks for an accelerated renderer and finds no pixel format on GitHub's macOS runner. Only macOS
+# is probed: a Linux host without EGL must fail these tests, not skip them.
+def _render_gap() -> str | None:
+    if sys.platform != 'darwin':
+        return None
+    try:
+        mujoco.GLContext(1, 1).free()
+    except RuntimeError as e:
+        return str(e)
+    return None
+
+
+_RENDER_GAP = _render_gap()
+_CANNOT_RENDER = f'the MuJoCo env server cannot render: {_RENDER_GAP}'
+
+
+# Whether the interpreter of the server can import positronic.
+_FINDS_POSITRONIC = "import importlib.util; print(importlib.util.find_spec('positronic') is not None)"
+
+
+@pytest.mark.skipif(_RENDER_GAP is not None, reason=_CANNOT_RENDER)
+def test_the_mujoco_env_server_runs_a_spec_in_an_interpreter_without_positronic(uv, tmp_path):
+    with serve_mujoco(FAKE) as (host, port):
+        conn = EnvConnection(host, port)
+        try:
+            tasks = conn.tasks({})
+            reset = conn.reset({protocol.TOKEN_TASK: 'lift_cube', mujoco_env.TOKEN_SEED: 3})
+            step = conn.step({protocol.arm_channel(protocol.TARGET_GRIP, 'left'): 1.0})
+        finally:
+            conn.close()
+
+    assert [task[mujoco_env.TASK_NAME] for task in tasks] == list(scene.TASKS)
+    expected = {
+        protocol.arm_channel(protocol.OBS_JOINT_POS, 'left'),
+        protocol.arm_channel(protocol.OBS_JOINT_POS, 'right'),
+        keys.EXTERIOR_IMAGE,
+        keys.WRIST_LEFT_IMAGE,
+    }
+    assert expected <= set(reset[protocol.FRAME_OBS])
+    assert reset[protocol.FRAME_OBS][keys.EXTERIOR_IMAGE].shape == (48, 64, 3)
+    assert step[protocol.FRAME_DONE] is False
+    command = server_command(FAKE, 'localhost', 0)
+    script = command.index(str(Path(mujoco_env.__file__)))
+    isolated = subprocess.run(
+        [*command[:script], '-c', _FINDS_POSITRONIC],
+        env=mujoco_server_env(SERVER_PATH),
+        cwd=tmp_path,  # `-c` puts the current directory on the path, and the server script does not
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert isolated.stdout.strip() == 'False'
+
+
+_ROOT = Path(__file__).resolve().parents[4]
+
+
+@pytest.mark.parametrize('path', sorted((_ROOT / 'specs').glob(f'*/*{DATA_SUFFIX}')), ids=lambda path: path.parent.name)
+def test_the_mujoco_env_server_serves_each_spec_file_of_the_repository(uv, path):
+    spec = load(path)
+    if spec.cameras and _RENDER_GAP is not None:
+        pytest.skip(_CANNOT_RENDER)
+    with serve_mujoco(path) as (host, port):
+        conn = EnvConnection(host, port)
+        try:
+            reset = conn.reset({protocol.TOKEN_TASK: 'lift_cube', mujoco_env.TOKEN_SEED: 3})
+            step = conn.step({arm.grip: 1.0 for arm in arm_channels(spec)})
+        finally:
+            conn.close()
+
+    for frame in (reset, step):
+        obs = frame[protocol.FRAME_OBS]
+        images = {key for key in obs if key.startswith(protocol.IMAGE_PREFIX)}
+        # An image of each camera and no other. The DROID spec has no camera, so it serves no image: no source in
+        # positronic gives the values of the DROID cameras.
+        assert images == {camera.wire for camera in spec.cameras.values()}
+        for camera in spec.cameras.values():
+            assert obs[camera.wire].shape == (camera.size[1], camera.size[0], 3)
+    joints = {protocol.arm_channel(protocol.OBS_JOINT_POS, arm.channel_arm) for arm in arm_channels(spec)}
+    assert joints <= set(step[protocol.FRAME_OBS])
+    assert step[protocol.FRAME_DONE] is False
+
+
+def test_the_mujoco_launch_refuses_a_spec_with_a_broken_mujoco_entry_before_it_spawns(tmp_path, monkeypatch):
+    spawns = []
+    monkeypatch.setattr(
+        mujoco_launcher, 'subprocess', SimpleNamespace(Popen=lambda *args, **kwargs: spawns.append(args))
+    )
+    path = tmp_path / 'broken.robot.yaml'
+    path.write_text(FAKE.read_text().replace('      target_grip.right: {actuator: fingers}\n', ''))
+
+    with pytest.raises(SpecError) as error:
+        serve_mujoco(path)
+
+    assert error.value.problems == [
+        "models.mujoco.commands['target_grip.right']: mujoco needs actuator for a grip command"
+    ]
+    assert spawns == []
