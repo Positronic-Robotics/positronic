@@ -15,8 +15,6 @@ _SHOULDER = np.array([0.0, 0.0, 0.1135])
 _REACH_M = 0.61
 # The grip site from the origin of link 6, in the site frame
 _WRIST_OFFSET = np.array([0.0, -0.0408, 0.1377])
-# The base and link 1 stand within this of the vertical axis of the base
-_AXIS_RADIUS_M = 0.08
 
 
 def yam_servo_model(lower: np.ndarray, upper: np.ndarray, speed: float, accel: float, jerk: float) -> ServoModel:
@@ -31,4 +29,4 @@ def yam_servo_model(lower: np.ndarray, upper: np.ndarray, speed: float, accel: f
     model.jnt_range[:] = np.column_stack([lower, upper])
     each = np.ones(model.nv)
     motion = Motion(speed * each, accel * each, jerk * each)
-    return ServoModel(model, GRIPPER_SITE, motion, Reach(_SHOULDER, _REACH_M, _AXIS_RADIUS_M, _WRIST_OFFSET))
+    return ServoModel(model, GRIPPER_SITE, motion, Reach(_SHOULDER, _REACH_M, _WRIST_OFFSET))
