@@ -39,7 +39,7 @@ def test_each_franka_camera_opens_the_serial_its_setting_names(monkeypatch):
 
 
 def _uvc_driver(monkeypatch) -> None:
-    """Set the rigs's ZED driver to plain USB video, and make its driver a record of the arguments it gets."""
+    """Set the rig's ZED driver to plain USB video, and make its driver a record of the arguments it gets."""
     monkeypatch.setenv(camera.FRANKA_ZED_DRIVER_ENV, 'uvc')
     module = types.SimpleNamespace(ZedUvcCamera=lambda serial, **kwargs: {'uvc_serial': serial, **kwargs})
     monkeypatch.setitem(sys.modules, 'positronic.drivers.camera.zed_uvc', module)
