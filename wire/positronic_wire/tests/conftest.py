@@ -4,6 +4,17 @@ from collections.abc import Callable, Mapping
 
 import pytest
 
+# Each variable that names a proxy or exempts a host from one. `websockets` reads them through `urllib.request`.
+_PROXY_VARIABLES = ('ws_proxy', 'wss_proxy', 'socks_proxy', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')
+
+
+@pytest.fixture
+def no_proxy_named(monkeypatch) -> None:
+    """An environment that names no proxy and exempts no host."""
+    for variable in _PROXY_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
+        monkeypatch.delenv(variable.upper(), raising=False)
+
 
 def _relay(source: socket.socket, sink: socket.socket) -> None:
     """Copies ``source`` to ``sink`` until ``source`` ends, then ends ``sink``. A failure raises in the relay's thread,
@@ -49,18 +60,6 @@ def _served_proxy(names: Mapping[str, str], asked: list[str]) -> str:
     threading.Thread(target=accept_each, daemon=True).start()
     host, port = listener.getsockname()
     return f'http://{host}:{port}'
-
-
-# Each variable that names a proxy or exempts a host from one. `websockets` reads them through `urllib.request`.
-_PROXY_VARIABLES = ('ws_proxy', 'wss_proxy', 'socks_proxy', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')
-
-
-@pytest.fixture
-def no_proxy_named(monkeypatch) -> None:
-    """An environment that names no proxy and exempts no host."""
-    for variable in _PROXY_VARIABLES:
-        monkeypatch.delenv(variable, raising=False)
-        monkeypatch.delenv(variable.upper(), raising=False)
 
 
 @pytest.fixture
