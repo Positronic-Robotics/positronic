@@ -50,17 +50,6 @@ class ZedDriver(StrEnum):
     UVC = 'uvc'
 
 
-def _zed_driver_from_env() -> ZedDriver:
-    value = os.environ.get(FRANKA_ZED_DRIVER_ENV, ZedDriver.SDK.value)
-    try:
-        return ZedDriver(value)
-    except ValueError:
-        names = ', '.join(driver.value for driver in ZedDriver)
-        raise RuntimeError(
-            f'{FRANKA_ZED_DRIVER_ENV} is {value!r}. Set it to one of {names}, or leave it unset for the ZED SDK.'
-        ) from None
-
-
 def _serial_from_env(serial_env: str, serial_name: str) -> str:
     """The digits of the serial number in the environment variable `serial_env`, leading zeros kept. `serial_name` says
     which serial it must hold."""
@@ -94,7 +83,15 @@ def zed_from_env(serial_env: str, **kwargs):
     """A ZED camera whose serial number is the value of the environment variable `serial_env`, run by the driver
     that `FRANKA_ZED_DRIVER_ENV` names."""
     serial = int(_serial_from_env(serial_env, 'serial number of the ZED camera'))
-    if _zed_driver_from_env() is ZedDriver.UVC:
+    value = os.environ.get(FRANKA_ZED_DRIVER_ENV, ZedDriver.SDK.value)
+    try:
+        driver = ZedDriver(value)
+    except ValueError:
+        names = ', '.join(member.value for member in ZedDriver)
+        raise RuntimeError(
+            f'{FRANKA_ZED_DRIVER_ENV} is {value!r}. Set it to one of {names}, or leave it unset for the ZED SDK.'
+        ) from None
+    if driver is ZedDriver.UVC:
         return _zed_uvc(serial, **kwargs)
     from positronic.drivers.camera.zed import SLCamera
 
