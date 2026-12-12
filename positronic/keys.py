@@ -25,6 +25,16 @@ MOTOR_TEMP_MOS_SUFFIX = '.motor_temp.mos'
 MOTOR_TEMP_ROTOR_SUFFIX = '.motor_temp.rotor'
 POSE_SUFFIX = '.pose'
 STATUS_SUFFIX = '.status'
+# The keys that a camera ``image.<name>`` sends beside its image: the depth, an H x W uint16 image in millimeters, the
+# intrinsics, a dict of ``INTRINSICS_FIELDS`` in pixels with pixel centres at whole numbers, and the pose, a float64
+# [tx, ty, tz, qw, qx, qy, qz] as ``Serializers.transform_3d`` gives, from the camera frame to the rig's world frame,
+# in meters. The camera frame has x to the right of the image, y down and z forward. A depth pixel with no measured
+# surface is 0. The camera pose takes ``POSE_SUFFIX``. The depth and the pose of a moving camera are observations. The
+# intrinsics and the pose of a fixed camera are static items of the episode.
+DEPTH_SUFFIX = '.depth'
+INTRINSICS_SUFFIX = '.intrinsics'
+INTRINSICS_FIELDS = ('fx', 'fy', 'cx', 'cy')
+CAMERA_EXTRA_SUFFIXES = (DEPTH_SUFFIX, INTRINSICS_SUFFIX, POSE_SUFFIX)
 
 # The arm's command channel, and the signals a recorded command unfolds into. The suffixes are the
 # serializer's (see ``Serializers.robot_command`` and ``expand_suffixed``), so the names derive from the
@@ -131,3 +141,23 @@ EXTERIOR_IMAGE_2 = f'{IMAGE_PREFIX}exterior_2'
 # An upright view from the wrist, and a view from the right side of the hand.
 WRIST_UPRIGHT_IMAGE = f'{IMAGE_PREFIX}wrist_upright'
 HANDCAM_RIGHT_IMAGE = f'{IMAGE_PREFIX}handcam_right'
+
+
+def camera_extra_suffix(key: str) -> str | None:
+    """The suffix of ``key`` when a camera sends ``key`` beside its image, else None."""
+    if key.startswith(IMAGE_PREFIX):
+        for suffix in CAMERA_EXTRA_SUFFIXES:
+            camera = key.removesuffix(suffix)
+            if camera != key and camera != IMAGE_PREFIX.removesuffix('.'):
+                return suffix
+    return None
+
+
+def is_camera(key: str) -> bool:
+    """Whether ``key`` is the image key ``image.<name>`` of a camera, not a key that a camera sends beside its image."""
+    return key.startswith(IMAGE_PREFIX) and camera_extra_suffix(key) is None
+
+
+def is_camera_frame(key: str) -> bool:
+    """Whether ``key`` is what a camera takes at one time: its image or its depth, not its intrinsics or its pose."""
+    return is_camera(key) or camera_extra_suffix(key) == DEPTH_SUFFIX

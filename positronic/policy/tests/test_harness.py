@@ -2236,6 +2236,39 @@ def test_a_step_span_carries_the_age_of_each_camera_frame_in_two_parts(tmp_path)
     assert driver + keys.WRIST_IMAGE not in first.attrs
 
 
+def test_the_depth_of_a_camera_is_a_frame_and_its_pose_is_not(tmp_path):
+    class SubmitOnce(Policy):
+        def run(self, runtime):
+            yield
+            runtime.submit(lambda: None)
+            while True:
+                yield Step({}, runtime.time_ns + 10_000_000)
+
+    depth, pose = keys.EXTERIOR_IMAGE + keys.DEPTH_SUFFIX, keys.WRIST_IMAGE + keys.POSE_SUFFIX
+    with (
+        _episode_ports(observed=(keys.EXTERIOR_IMAGE, depth, pose)) as h,
+        telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-camera-extras-frames'),
+    ):
+        h.device_observations[pose].emit(np.array([0.0, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0]))
+        h.world.clock.advance_to_ns(20_000_000)
+        h.device_observations[keys.EXTERIOR_IMAGE].emit(np.zeros(1))
+        h.device_observations[depth].emit(np.zeros((3, 4), np.uint16))
+        h.world.clock.advance_to_ns(30_000_000)
+        h.observation.emit(1)
+        h.caller(Rollout(Task('move', None), SubmitOnce(), None))
+        next(h.loop)
+        h.world.request_stop()
+        list(h.loop)
+    spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS)))
+    (step,) = [s for s in spans if s.name == telemetry_keys.SPAN_HARNESS_STEP]
+    wait = telemetry_keys.ATTR_STEP_FRAME_WAIT_MS_PREFIX
+    assert step.attrs[wait + keys.EXTERIOR_IMAGE] == step.attrs[wait + depth] == pytest.approx(10.0)
+    assert wait + pose not in step.attrs
+    # The pose came first, but the age of the observation is that of the oldest frame.
+    [submit] = [s for s in spans if s.name == telemetry_keys.SPAN_POLICY_SUBMIT]
+    assert submit.attrs[telemetry_keys.ATTR_OBS_AGE_MS] == pytest.approx(10.0)
+
+
 def _frame_counts(episode) -> dict[str, Any]:
     return {k: v for k, v in episode.attrs.items() if k.startswith(('episode.frame_reads', 'episode.frames_driver'))}
 
@@ -3206,6 +3239,23 @@ def test_the_box_of_the_arm_meta_is_in_the_static_meta_of_the_recorded_episode_u
     assert answer.result()[eval_keys.TERMINATED] is True
     [episode] = LocalDataset(tmp_path)
     assert episode.static[roboarm_keys.WORKSPACE_BOUNDS] == {keys.JOINTS: BOX}
+
+
+def test_the_camera_intrinsics_and_the_fixed_camera_pose_in_the_robot_meta_are_static_items_of_the_episode(tmp_path):
+    policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
+    intrinsics = dict(zip(keys.INTRINSICS_FIELDS, (50.0, 50.0, 31.5, 23.5), strict=True))
+    pose = [0.3, 0.0, 1.2, 0.0, 1.0, 0.0, 0.0]
+    camera_meta = {
+        keys.EXTERIOR_IMAGE + keys.INTRINSICS_SUFFIX: intrinsics,
+        keys.EXTERIOR_IMAGE + keys.POSE_SUFFIX: pose,
+    }
+    robot_meta = {**bundled_franka_model(), **camera_meta}
+    answer = run_robot_rollout(policy, robot_meta=robot_meta, writer=LocalDatasetWriter(tmp_path))
+
+    assert answer.result()[eval_keys.TERMINATED] is True
+    [episode] = LocalDataset(tmp_path)
+    assert {name: episode.static[name] for name in camera_meta} == camera_meta
+    assert not set(camera_meta) & set(episode.signals)
 
 
 def test_an_empty_arm_meta_records_no_box(tmp_path):

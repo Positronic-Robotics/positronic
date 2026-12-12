@@ -26,6 +26,9 @@ ERROR = 'error'
 BATCH_SIZE = 'batch_size'
 # The field of a reset token that names the task, in the token of each env server that a robot spec drives.
 TOKEN_TASK = 'task'
+# The field of a reset token that names the depth and pose keys that the cameras send each step until the next reset.
+# No keys when absent.
+TOKEN_EXTRAS = 'extras'
 # In a reset: reset this slot alone into the batch that runs, with the batch's own token.
 REFILL = 'refill'
 # The text the policy gets for a task, in each record an env answers ``tasks`` with.
@@ -55,6 +58,13 @@ IMAGE_PREFIX = 'image.'  # the start of each image observation key
 ROBOT_STATE = 'robot_state'
 JOINTS_SUFFIX = '.q'
 MOUNTS = 'mounts'
+# The keys that a camera sends beside its image, after the key of the image: depth in millimeters as an H x W uint16,
+# with 0 for a pixel with no measured surface, the intrinsics as the dict of the spec's ``Intrinsics``, and the pose as
+# float64 [tx, ty, tz, qw, qx, qy, qz] from the camera frame (x right, y down, z forward) to the rig's world frame.
+DEPTH_SUFFIX = '.depth'
+INTRINSICS_SUFFIX = '.intrinsics'
+POSE_SUFFIX = '.pose'
+CAMERA_EXTRA_SUFFIXES = (DEPTH_SUFFIX, INTRINSICS_SUFFIX, POSE_SUFFIX)
 
 
 def arm_channel(channel: str, arm: str | None) -> str:

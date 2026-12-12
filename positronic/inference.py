@@ -133,7 +133,7 @@ def web(
         world.connect(console.instruction, harness.instruction)
         world.connect(console.perform_task, harness.perform_task)
         for name, observation in embodiment.observations.items():
-            if name.startswith(keys.IMAGE_PREFIX):
+            if keys.is_camera(name):
                 world.connect(observation.source, console.cameras[name])
         producers = [cs for cs in embodiment.control_systems if cs is not None]
         world.run([harness], [*producers, console])

@@ -1,12 +1,13 @@
 """The values that every env server makes by one rule from a robot spec: the channels of an action, the arm fields of
-an observation, the cameras, and the arm mounts of ``robot_meta``. It also holds the check of the layout of
+an observation, the cameras, the fixed cameras and the extras that the cameras send each step, the camera pose, a depth
+in millimetres, and the arm mounts and camera intrinsics of ``robot_meta``. It also holds the check of the layout of
 ``gt_state``.
 
 This module must work in an isolated interpreter without positronic, so it imports only numpy and the flat modules
 ``protocol`` and ``spec`` of the env server.
 """
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -73,14 +74,86 @@ def cameras(spec: robot_spec.DataSpec, camera_set: str | None) -> dict[str, robo
     return {key: spec.cameras[key] for key in spec.camera_sets[camera_set]}
 
 
-def robot_meta(spec: robot_spec.DataSpec) -> dict[str, Any]:
-    """The ``robot_meta`` of a reset: the mount of each arm in the rig's world frame."""
+def camera_set_name(camera_set: str | None) -> str:
+    """How a message names ``camera_set``. None is every camera."""
+    return 'every camera' if camera_set is None else f'the camera set {camera_set!r}'
+
+
+def fixed_cameras(
+    spec: robot_spec.DataSpec, engine: robot_spec.Engine, camera_set: str | None, fixed_links: Collection[str]
+) -> list[str]:
+    """The image keys of the cameras of ``camera_set`` whose ``parent`` for ``engine`` is in ``fixed_links``, the bodies
+    that do not move in the scene. The pose of such a camera is constant in the rig's world frame."""
+    served = cameras(spec, camera_set).values()
+    return [camera.wire for camera in served if robot_spec.engine_value(camera.parent, engine) in fixed_links]
+
+
+def camera_extras(
+    spec: robot_spec.DataSpec, engine: robot_spec.Engine, camera_set: str | None, fixed_links: Collection[str]
+) -> list[str]:
+    """The keys that the cameras of ``camera_set`` can send each step: the depth of each camera, and the pose of each
+    camera that is not fixed."""
+    fixed = fixed_cameras(spec, engine, camera_set, fixed_links)
+    wires = [camera.wire for camera in cameras(spec, camera_set).values()]
+    depths = [wire + protocol.DEPTH_SUFFIX for wire in wires]
+    return sorted([*depths, *(wire + protocol.POSE_SUFFIX for wire in wires if wire not in fixed)])
+
+
+def check_extras(
+    spec: robot_spec.DataSpec,
+    engine: robot_spec.Engine,
+    camera_set: str | None,
+    fixed_links: Collection[str],
+    extras: Iterable[str],
+) -> None:
+    """Raise when a key of ``extras`` is not in ``camera_extras``. The message names the descriptor of ``engine``."""
+    sent = camera_extras(spec, engine, camera_set, fixed_links)
+    if unknown := sorted(set(extras) - set(sent)):
+        descriptor = robot_spec.engine_value(spec.descriptor, engine)
+        raise ValueError(
+            f'{camera_set_name(camera_set)} of {descriptor} sends no {unknown} each step; its cameras send {sent} each '
+            'step, and robot_meta holds the intrinsics of each camera and the pose of each fixed camera'
+        )
+
+
+def camera_pose(quat_wxyz: ArrayLike, position: ArrayLike) -> np.ndarray:
+    """The pose of a camera on the wire, from the rotation of its spec axes and its position in the rig's world frame:
+    float64 [tx, ty, tz, qw, qx, qy, qz] from the camera frame (x right, y down, z forward) to the rig's world frame."""
+    # A camera in the spec, in MuJoCo and in Isaac's ``opengl`` convention looks along -z with y up. So the wire axes
+    # are the spec axes turned 180 degrees about their own x axis: (w, x, y, z) * (0, 1, 0, 0) = (-x, w, z, -y).
+    w, x, y, z = np.asarray(quat_wxyz, dtype=np.float64)
+    return np.concatenate([np.asarray(position, dtype=np.float64), [-x, w, z, -y]])
+
+
+_MAX_DEPTH_MM = np.iinfo(np.uint16).max
+
+
+def depth_mm(depth_m: Any, far_m: float) -> np.ndarray:
+    """A depth image in metres as millimetres in uint16, ``(height, width)``.
+
+    A pixel with no surface is 0, as on a real depth camera: its depth is not finite, not above 0, or at or past the far
+    plane ``far_m``. A pixel past the range of uint16 is 0 too.
+    """
+    depth = np.asarray(depth_m, dtype=np.float64)
+    with np.errstate(invalid='ignore'):
+        mm = np.round(depth * 1000.0)
+        mm[~np.isfinite(mm) | (mm <= 0) | (depth >= far_m) | (mm > _MAX_DEPTH_MM)] = 0
+    return mm.astype(np.uint16)
+
+
+def robot_meta(spec: robot_spec.DataSpec, camera_set: str | None) -> dict[str, Any]:
+    """The ``robot_meta`` of a reset that a spec gives: the mount of each arm in the rig's world frame, and the
+    intrinsics of each camera of ``camera_set``. The server adds the pose of each fixed camera."""
     mounts = {}
     for arm in robot_spec.arm_channels(spec):
         signal = protocol.arm_channel(protocol.ROBOT_STATE, arm.channel_arm)
         mount = np.add(spec.root_in_rig_world, spec.arms[arm.name].mount)
         mounts[signal + protocol.JOINTS_SUFFIX] = [float(value) for value in mount]
-    return {protocol.MOUNTS: mounts}
+    served = cameras(spec, camera_set).values()
+    return {
+        protocol.MOUNTS: mounts,
+        **{camera.wire + protocol.INTRINSICS_SUFFIX: camera.intrinsics.model_dump() for camera in served},
+    }
 
 
 def gt_state_problems(state: dict[str, Any], objects: Iterable[str], *, reset: bool) -> list[str]:
