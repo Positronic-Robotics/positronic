@@ -86,29 +86,29 @@ def sysfs(tmp_path, monkeypatch) -> FakeSysfs:
 
 
 def test_a_zed_2i_behind_a_usb_3_hub_has_the_capture_node_of_the_video_half_beside_its_hid_half(sysfs):
-    # The ZED 2i on franka2: the HID half is behind a hub inside the camera, on the high-speed half of an outer hub.
+    # A ZED 2i whose HID half is behind a hub inside the camera, on the high-speed half of an outer hub.
     high_speed, super_speed = sysfs.root_hub(3), sysfs.root_hub(4)
     outer_hub_hs, outer_hub_ss = sysfs.device(high_speed, 3, vendor='05e3'), sysfs.device(super_speed, 1, vendor='05e3')
     sysfs.pair(outer_hub_hs, outer_hub_ss)
     camera_hub = sysfs.device(outer_hub_hs, 4, vendor='2b03')
-    sysfs.device(camera_hub, 2, serial='37834419')
+    sysfs.device(camera_hub, 2, serial='20000002')
     video = sysfs.device(outer_hub_ss, 4, serial='OV0001')
     sysfs.pair(camera_hub, video)
     sysfs.video(video, 0)
 
-    assert zed_uvc.video_node(37834419) == Path('/dev/video0')
+    assert zed_uvc.video_node(20000002) == Path('/dev/video0')
 
 
 def _two_zed_2i_and_a_zed_mini(sysfs: FakeSysfs) -> None:
     """Two ZED 2i and a ZED Mini on the ports of a host. Each video half carries the serial OV0001."""
     high_speed, super_speed = sysfs.root_hub(1), sysfs.root_hub(2)
-    for hs_port, ss_port, serial, first_node in ((2, 3, '39058547', 0), (6, 4, '39567055', 2)):
+    for hs_port, ss_port, serial, first_node in ((2, 3, '20000003', 0), (6, 4, '20000004', 2)):
         camera_hub = sysfs.device(high_speed, hs_port)
         sysfs.device(camera_hub, 2, serial=serial)
         video = sysfs.device(super_speed, ss_port, serial='OV0001')
         sysfs.pair(camera_hub, video)
         sysfs.video(video, first_node)
-    mini_hid = sysfs.device(high_speed, 5, serial='17521925')
+    mini_hid = sysfs.device(high_speed, 5, serial='10000002')
     mini_video = sysfs.device(super_speed, 2)
     sysfs.pair(mini_hid, mini_video)
     sysfs.video(mini_video, 4)
@@ -117,9 +117,9 @@ def _two_zed_2i_and_a_zed_mini(sysfs: FakeSysfs) -> None:
 def test_each_of_two_zed_2i_and_a_zed_mini_has_its_own_capture_node(sysfs):
     _two_zed_2i_and_a_zed_mini(sysfs)
 
-    assert zed_uvc.video_node(39058547) == Path('/dev/video0')
-    assert zed_uvc.video_node(39567055) == Path('/dev/video2')
-    assert zed_uvc.video_node(17521925) == Path('/dev/video4')
+    assert zed_uvc.video_node(20000003) == Path('/dev/video0')
+    assert zed_uvc.video_node(20000004) == Path('/dev/video2')
+    assert zed_uvc.video_node(10000002) == Path('/dev/video4')
 
 
 def test_a_serial_that_no_device_carries_has_no_capture_node(sysfs):
@@ -131,22 +131,22 @@ def test_a_serial_that_no_device_carries_has_no_capture_node(sysfs):
 def test_a_zed_whose_video_half_is_not_on_the_bus_has_no_capture_node(sysfs):
     # A cable that carries only the high-speed half: the HID half enumerates, and the video half does not.
     high_speed, super_speed = sysfs.root_hub(1), sysfs.root_hub(2)
-    hid = sysfs.device(high_speed, 5, serial='17521925')
+    hid = sysfs.device(high_speed, 5, serial='10000002')
     empty_port = super_speed / '2-0:1.0' / 'usb2-port2'
     empty_port.mkdir(parents=True)
     (hid / 'port' / 'peer').symlink_to(empty_port)
 
-    assert zed_uvc.video_node(17521925) is None
+    assert zed_uvc.video_node(10000002) is None
 
 
 def test_a_capture_device_of_another_vendor_on_the_peer_port_is_not_the_zed(sysfs):
     high_speed, super_speed = sysfs.root_hub(1), sysfs.root_hub(2)
-    hid = sysfs.device(high_speed, 5, serial='17521925')
+    hid = sysfs.device(high_speed, 5, serial='10000002')
     other = sysfs.device(super_speed, 2, vendor='046d')
     sysfs.pair(hid, other)
     sysfs.video(other, 0)
 
-    assert zed_uvc.video_node(17521925) is None
+    assert zed_uvc.video_node(10000002) is None
 
 
 class PixelFormat(enum.Enum):
