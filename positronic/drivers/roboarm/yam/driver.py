@@ -1919,6 +1919,29 @@ class Robot(pimm.ControlSystem):
             call.set_exception(error)
         return []
 
+    def _take_box(self, box: 'sk.Box | None') -> None:
+        """Guard the run with ``box``. None runs no guard, or a guard with no side where the arm shares its space."""
+        if box is None and self._shared_space is None:
+            self._guard = None
+            return
+        box = yam_box([]) if box is None else box
+        if self._guard is None:
+            self._guard = YamGuard(box, self._base_pose)
+        else:
+            self._guard.set_box(box)
+
+    def _set_bounds(self, arm: _Arm, serving: _Serving, call: pimm.calls.Call['sk.Box | None', str | None]) -> None:
+        """Give the guard the box of ``call``, emit it on ``arm_meta``, and answer its hash, or None for no side. A call
+        before the joints sent rest ``BOUNDS_AT_REST_S``, in an idle park, or that the guard refuses, answers with an
+        error and changes nothing. A call that comes during a blocking move gets an error when the move ends."""
+        with pimm.calls.raise_to(call):
+            if serving.parking is not None or arm.rest_s() < self.BOUNDS_AT_REST_S:
+                raise RuntimeError(f'the arm takes a box only after {self.BOUNDS_AT_REST_S} s at rest, and it moves')
+            self._take_box(call.request)
+            arm.take_guard(self._guard)
+            meta = None if self._guard is None else self._guard.bounds_meta
+            call.set_result(None if meta is None else meta[roboarm_keys.BOUNDS_HASH])
+
     def _serve(
         self, arm: _Arm, serving: _Serving, should_stop: pimm.SignalReceiver, clock: pimm.Clock
     ) -> Generator[pimm.Command, None, None]:
@@ -1946,29 +1969,6 @@ class Robot(pimm.ControlSystem):
         finally:
             if serving.parking is not None:
                 serving.parking.close()
-
-    def _set_bounds(self, arm: _Arm, serving: _Serving, call: pimm.calls.Call['sk.Box | None', str | None]) -> None:
-        """Give the guard the box of ``call``, emit it on ``arm_meta``, and answer its hash, or None for no side. A call
-        before the joints sent rest ``BOUNDS_AT_REST_S``, in an idle park, or that the guard refuses, answers with an
-        error and changes nothing. A call that comes during a blocking move gets an error when the move ends."""
-        with pimm.calls.raise_to(call):
-            if serving.parking is not None or arm.rest_s() < self.BOUNDS_AT_REST_S:
-                raise RuntimeError(f'the arm takes a box only after {self.BOUNDS_AT_REST_S} s at rest, and it moves')
-            self._take_box(call.request)
-            arm.take_guard(self._guard)
-            meta = None if self._guard is None else self._guard.bounds_meta
-            call.set_result(None if meta is None else meta[roboarm_keys.BOUNDS_HASH])
-
-    def _take_box(self, box: 'sk.Box | None') -> None:
-        """Guard the run with ``box``. None runs no guard, or a guard with no side where the arm shares its space."""
-        if box is None and self._shared_space is None:
-            self._guard = None
-            return
-        box = yam_box([]) if box is None else box
-        if self._guard is None:
-            self._guard = YamGuard(box, self._base_pose)
-        else:
-            self._guard.set_box(box)
 
     @staticmethod
     @contextlib.contextmanager
