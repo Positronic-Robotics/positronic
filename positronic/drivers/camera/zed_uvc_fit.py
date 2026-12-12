@@ -4,8 +4,10 @@ Usage
   uv run --locked python -m positronic.drivers.camera.zed_uvc_fit --calibration SN<serial>.conf \\
       --raw <frame>.yuyv [--raw <frame>.yuyv ...] --sdk <video>.mp4 --sdk-frame 0 [--sdk-frame 30 ...] [--out <dir>]
 
-A raw frame is the side-by-side YUYV stream of the camera in plain USB video mode, as V4L2 sends it: 2 bytes a pixel,
-both sensors side by side. The SDK images are frames of a video that the SDK driver recorded from the same camera
+A raw frame is the side-by-side YUYV stream of the camera in plain USB video mode, as V4L2 sends it: 2 bytes a
+pixel, both sensors side by side. A raw frame can also be a PNG of the SDK's unrectified left view
+(`LEFT_UNRECTIFIED`), with the rectified view (`LEFT`) of the same grab as the SDK image: then the colour fit
+compares the SDK with itself. The SDK images are frames of a video that the SDK driver recorded from the same camera
 pose, or PNG files. The tool takes the median of the raw frames and the median of the SDK frames, so hold the scene
 still, or point it at the parts that stay still.
 
@@ -109,6 +111,17 @@ def raw_left_yuv(raw_frames: list[np.ndarray]) -> np.ndarray:
 def read_raw_frame(path: Path, resolution: Resolution) -> np.ndarray:
     width, height = resolution.size
     return np.fromfile(path, dtype=np.uint8).reshape(height, 2 * width, 2)
+
+
+def unrectified_left_yuv(path: Path) -> np.ndarray:
+    """The YUV image, 3 bytes a pixel, of a PNG of the SDK's unrectified left view, by the inverse of BT601_LIMITED."""
+    image = cv2.imread(str(path))
+    if image is None:
+        raise FileNotFoundError(f'No PNG image at {path}')
+    affine = BT601_LIMITED.affine()
+    rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB).reshape(-1, 3).astype(np.float64)
+    yuv = (rgb - affine[:, 3]) @ np.linalg.inv(affine[:, :3]).T
+    return np.clip(np.rint(yuv), 0, 255).astype(np.uint8).reshape(image.shape)
 
 
 def read_sdk_images(path: Path, frames: list[int]) -> list[np.ndarray]:
@@ -287,7 +300,10 @@ def main() -> None:
     parser.add_argument('--out', type=Path, help='write the warped raw image and the SDK image here, as PNG')
     args = parser.parse_args()
 
-    raw_yuv = raw_left_yuv([read_raw_frame(path, args.resolution) for path in args.raw])
+    if all(path.suffix.lower() == '.png' for path in args.raw):
+        raw_yuv = np.median(np.stack([unrectified_left_yuv(path) for path in args.raw]), axis=0).astype(np.uint8)
+    else:
+        raw_yuv = raw_left_yuv([read_raw_frame(path, args.resolution) for path in args.raw])
     sdk_rgb = np.median(np.stack(read_sdk_images(args.sdk, args.sdk_frame or [0])), axis=0).astype(np.uint8)
     raw, sdk = feature_matches(raw_yuv[..., 0], cv2.cvtColor(sdk_rgb, cv2.COLOR_RGB2GRAY))
     if len(raw) < 20:

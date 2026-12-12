@@ -46,9 +46,11 @@ def _raw_frame(scene: np.ndarray, model: DistortionModel, stereo: StereoReading)
     calibration = read_calibration(ZED_2I, HD720, model=model)
     rotation, camera = rectified_left(calibration, Rectification(model=model, stereo=stereo))
     columns, rows = np.meshgrid(np.arange(WIDTH, dtype=np.float64), np.arange(HEIGHT, dtype=np.float64))
-    raw_points = np.stack([columns.ravel(), rows.ravel()], axis=1)
-    rays = zed_uvc_fit._rays(calibration.left, rotation, raw_points)
-    shown = zed_uvc_fit._project(rays, TURN, camera[0, 0], camera[:2, 2]).astype(np.float32)
+    raw_points = np.stack([columns.ravel(), rows.ravel()], axis=1).reshape(-1, 1, 2)
+    lens = calibration.left
+    turned = cv2.Rodrigues(TURN)[0] @ rotation
+    shown = cv2.undistortPoints(raw_points, lens.camera_matrix, lens.distortion, R=turned, P=camera)[:, 0]
+    shown = shown.astype(np.float32)
     rgb = cv2.remap(scene, shown[:, 0].reshape(HEIGHT, WIDTH), shown[:, 1].reshape(HEIGHT, WIDTH), cv2.INTER_LINEAR)
     affine = BT601_LIMITED.affine()
     to_yuv = np.linalg.inv(affine[:, :3])
@@ -137,3 +139,14 @@ def test_the_raw_image_warped_by_the_best_fit_has_the_colour_of_the_sdk_image(fi
     assert max(colour.named_median_abs['bt601_limited']) <= 2.0
     assert min(colour.named_median_abs['bt601_full']) >= 4.0
     assert max(colour.fitted_median_abs) <= 2.0
+
+
+def test_a_png_of_the_sdk_unrectified_view_reads_back_as_the_yuv_of_the_raw_frame(fitted, tmp_path):
+    _, raw_yuv, _ = fitted
+    rgb = cv2.transform(raw_yuv, BT601_LIMITED.affine())
+    cv2.imwrite(str(tmp_path / 'LEFT_UNRECTIFIED.png'), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+
+    read = zed_uvc_fit.unrectified_left_yuv(tmp_path / 'LEFT_UNRECTIFIED.png')
+
+    difference = np.abs(read.astype(int) - raw_yuv.astype(int))
+    assert np.median(difference) == 0 and np.percentile(difference, 99) <= 2
