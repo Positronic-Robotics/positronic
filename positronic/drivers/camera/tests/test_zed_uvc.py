@@ -3,6 +3,7 @@
 import enum
 import errno
 import shutil
+import time
 import types
 from pathlib import Path
 
@@ -13,7 +14,8 @@ import pytest
 import pimm
 from pimm.tests.testing import MockClock
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import linux_video, usb, zed_uvc
+from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME, linux_video, usb, zed_isp, zed_uvc
+from positronic.drivers.camera.tests.fakes import FakeExtensionUnit
 from positronic.drivers.camera.zed_calibration import (
     DEFAULT_RECTIFICATION,
     Rectification,
@@ -158,17 +160,33 @@ class PixelFormat(enum.Enum):
     MJPEG = 'MJPG'
 
 
+class BufferFlag(enum.IntFlag):
+    ERROR = 0x40
+
+
 CONTROL_NAMES = ('brightness', 'contrast', 'saturation', 'hue', 'sharpness', 'gamma', 'white_balance_automatic')
+# The start of the exposure of the first frame, on the monotonic clock, in microseconds
+EXPOSED_AT_US = 5_000_000
+FRAME_US = 33_333
 
 
 class FakeDevice:
-    """A V4L2 device that sends ``frame`` at each read, ``size`` wide and high."""
+    """A V4L2 device that sends ``frame`` at each read, ``size`` wide and high.
 
-    def __init__(self, path: str, frame: np.ndarray, size: tuple[int, int]):
+    The n-th read carries the n-th of ``flags``, and 0 after them. Its exposure starts n frames after the first.
+    """
+
+    def __init__(self, path: str, frame: np.ndarray, size: tuple[int, int], flags: tuple[int, ...]):
         self.path, self.frame, self.size = path, frame, size
+        self.flags = list(flags)
+        self.reads = 0
+        self.buffers: int | None = None
         self.info = types.SimpleNamespace(buffers=['capture'])
         self.format: tuple | None = None
         self.controls = {name: types.SimpleNamespace(value=None) for name in CONTROL_NAMES}
+
+    def fileno(self) -> int:
+        return 3
 
     def open(self) -> None:
         pass
@@ -184,13 +202,23 @@ class FakeDevice:
 
     def read(self, timeout: float | None) -> types.SimpleNamespace:
         width, height = self.size
+        exposed_us = EXPOSED_AT_US + self.reads * FRAME_US
+        self.reads += 1
         return types.SimpleNamespace(
-            data=self.frame.tobytes(), width=width, height=height, pixel_format=PixelFormat.YUYV
+            data=self.frame.tobytes(),
+            width=width,
+            height=height,
+            pixel_format=PixelFormat.YUYV,
+            flags=BufferFlag(self.flags.pop(0) if self.flags else 0),
+            buff=types.SimpleNamespace(
+                timestamp=types.SimpleNamespace(secs=exposed_us // 1_000_000, usecs=exposed_us % 1_000_000)
+            ),
         )
 
 
 class FakeCapture:
-    def __init__(self, device: FakeDevice):
+    def __init__(self, device: FakeDevice, size: int = 2):
+        device.buffers = size
         self.buffer = types.SimpleNamespace(frame_reader=types.SimpleNamespace(read=device.read))
 
     def open(self) -> None:
@@ -208,36 +236,74 @@ def _yuyv(height: int, width: int, y: int, u: int, v: int) -> np.ndarray:
     return frame
 
 
+@pytest.fixture(autouse=True)
+def extension_unit(monkeypatch) -> FakeExtensionUnit:
+    """The vendor extension unit of each fake ZED."""
+    unit = FakeExtensionUnit()
+    monkeypatch.setattr(zed_isp, 'fcntl', types.SimpleNamespace(ioctl=unit.ioctl))
+    monkeypatch.setattr(zed_isp, '_ANSWER_SEC', 0.0)
+    return unit
+
+
+@pytest.fixture(autouse=True)
+def _opencv_threads():
+    """Give OpenCV back the thread count that a camera run sets."""
+    threads = cv2.getNumThreads()
+    yield
+    cv2.setNumThreads(threads)
+
+
 def _camera(
-    monkeypatch, frame: np.ndarray, rectification: Rectification = DEFAULT_RECTIFICATION, size=(2 * WIDTH, HEIGHT)
+    monkeypatch,
+    frame: np.ndarray,
+    rectification: Rectification = DEFAULT_RECTIFICATION,
+    size=(2 * WIDTH, HEIGHT),
+    flags: tuple[int, ...] = (),
+    **options,
 ):
     """The driver for the ZED 2i fixture, whose capture node sends ``frame``, and the devices it opened."""
     opened: list[FakeDevice] = []
 
     def device(path: str) -> FakeDevice:
-        opened.append(FakeDevice(path, frame, size))
+        opened.append(FakeDevice(path, frame, size, flags))
         return opened[-1]
 
     monkeypatch.setattr(linux_video, 'Device', device)
     monkeypatch.setattr(linux_video, 'VideoCapture', FakeCapture)
     monkeypatch.setattr(linux_video, 'PixelFormat', PixelFormat)
+    monkeypatch.setattr(zed_uvc, 'BufferFlag', BufferFlag)
     monkeypatch.setattr(zed_uvc, 'video_node', lambda serial: Path('/dev/video7') if serial == ZED_2I_SERIAL else None)
-    camera = zed_uvc.ZedUvcCamera(ZED_2I_SERIAL, calibration_dir=FIXTURES, rectification=rectification)
+    camera = zed_uvc.ZedUvcCamera(ZED_2I_SERIAL, calibration_dir=FIXTURES, rectification=rectification, **options)
     return camera, opened
 
 
-def _first_image(camera: zed_uvc.ZedUvcCamera) -> np.ndarray:
+def _first_message(camera: zed_uvc.ZedUvcCamera) -> tuple[pimm.Time, np.ndarray]:
     clock, frames = MockClock(), RecordingEmitter()
     assert isinstance(camera.frame, pimm.ControlSystemEmitter)
     camera.frame._bind(frames, clock=clock)
     for command in camera.run(StopFlag(), clock):
-        images = [data for _, data in frames.emitted if not isinstance(data, pimm.SignalError)]
+        images = [(stamp, data) for stamp, data in frames.emitted if not isinstance(data, pimm.SignalError)]
         if images:
-            return Serializers.camera_images(images[0])
+            stamp, data = images[0]
+            return stamp, Serializers.camera_images(data)
         assert isinstance(command, pimm.Sleep)
         clock.advance(command.seconds)
         assert clock.now() < 1.0, 'no image in 1 s'
     raise AssertionError('the loop ended before it sent an image')
+
+
+def _first_image(camera: zed_uvc.ZedUvcCamera) -> np.ndarray:
+    return _first_message(camera)[1]
+
+
+def _first_error(camera: zed_uvc.ZedUvcCamera) -> DeviceFault:
+    clock, frames = MockClock(), RecordingEmitter()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    next(camera.run(StopFlag(), clock))
+    (error,) = [data for _, data in frames.emitted]
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.CAMERA
+    return error
 
 
 def test_the_camera_opens_the_capture_node_of_its_serial_at_the_side_by_side_size(monkeypatch):
@@ -249,7 +315,7 @@ def test_the_camera_opens_the_capture_node_of_its_serial_at_the_side_by_side_siz
     assert device.format == ('capture', 2 * WIDTH, HEIGHT, 'YUYV')
 
 
-def test_each_open_sets_the_image_settings_that_the_sdk_documents_as_its_defaults(monkeypatch):
+def test_each_open_sets_the_image_settings_that_the_sdk_documents_as_its_defaults(monkeypatch, extension_unit):
     camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
     _first_image(camera)
 
@@ -263,19 +329,80 @@ def test_each_open_sets_the_image_settings_that_the_sdk_documents_as_its_default
         'gamma': 8,
         'white_balance_automatic': 1,
     }
+    preset_8 = zed_isp.GAMMA_PRESETS[7]
+    assert [extension_unit.registers[0x80181500 + offset] for offset in range(15)] == list(preset_8[:15])
+    assert [extension_unit.registers[0x80181D00 + offset] for offset in range(15)] == list(preset_8[:15])
+    assert extension_unit.registers[0x80181510] == extension_unit.registers[0x80181D10] == 1
+
+
+def test_a_camera_with_no_gamma_preset_keeps_its_tone_curve_and_its_gamma_control(monkeypatch, extension_unit):
+    camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), gamma_preset=None)
+    _first_image(camera)
+
+    (device,) = opened
+    assert device.controls['gamma'].value is None
+    assert extension_unit.registers == {}
+
+
+def test_a_camera_whose_tone_curve_does_not_take_holds_a_camera_fault_that_names_the_register(
+    monkeypatch, extension_unit
+):
+    extension_unit.stuck = {0x80181510: 0}
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+
+    error = _first_error(camera)
+
+    assert 'ZED register 0x80181510 reads 0 after a write of 1' in str(error)
+
+
+def test_a_gamma_preset_outside_1_to_9_refuses_to_build(monkeypatch):
+    with pytest.raises(ValueError, match='not 10'):
+        _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), gamma_preset=10)
 
 
 def test_a_camera_without_a_control_that_it_must_set_holds_a_camera_fault_that_names_the_control(monkeypatch):
-    camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
     camera.controls = (*camera.controls, ('zoom_absolute', 2))
-    clock, frames = MockClock(), RecordingEmitter()
-    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
-    camera.frame._bind(frames, clock=clock)
-    next(camera.run(StopFlag(), clock))
 
-    (error,) = [data for _, data in frames.emitted]
-    assert isinstance(error, DeviceFault) and error.kind is FaultKind.CAMERA
+    error = _first_error(camera)
+
     assert 'Control zoom_absolute does not take 2' in str(error)
+
+
+def test_the_camera_queues_8_frame_buffers(monkeypatch):
+    camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    _first_image(camera)
+
+    (device,) = opened
+    assert device.buffers == 8
+
+
+def test_a_frame_with_the_error_flag_is_dropped_and_the_next_frame_is_sent(monkeypatch):
+    camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), flags=(BufferFlag.ERROR,))
+
+    stamp, _ = _first_message(camera)
+
+    assert stamp[CAPTURE_TIME] == (EXPOSED_AT_US + FRAME_US) * 1_000
+    assert opened[0].reads == 2
+
+
+def test_each_image_carries_the_start_of_its_exposure_and_a_later_hand_off_on_the_monotonic_clock(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    before = time.monotonic_ns()
+
+    stamp, _ = _first_message(camera)
+
+    assert stamp[CAPTURE_TIME] == EXPOSED_AT_US * 1_000
+    assert before <= stamp[HANDOFF_TIME] <= time.monotonic_ns()
+
+
+def test_the_camera_runs_opencv_on_one_thread(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    cv2.setNumThreads(4)
+
+    _first_image(camera)
+
+    assert cv2.getNumThreads() == 1
 
 
 def test_the_image_is_the_left_half_of_the_frame_at_the_size_of_one_sensor(monkeypatch):
@@ -328,13 +455,9 @@ def test_a_camera_whose_serial_is_not_on_the_bus_holds_a_camera_fault_that_names
     shutil.copy(FIXTURES / f'SN{ZED_2I_SERIAL}.conf', tmp_path / 'SN30000001.conf')
     _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
     camera = zed_uvc.ZedUvcCamera(30000001, calibration_dir=tmp_path)
-    clock, frames = MockClock(), RecordingEmitter()
-    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
-    camera.frame._bind(frames, clock=clock)
-    next(camera.run(StopFlag(), clock))
 
-    (error,) = [data for _, data in frames.emitted]
-    assert isinstance(error, DeviceFault) and error.kind is FaultKind.CAMERA
+    error = _first_error(camera)
+
     assert 'No ZED with serial 30000001' in str(error)
     assert isinstance(error.__cause__, OSError) and error.__cause__.errno == errno.ENODEV
 

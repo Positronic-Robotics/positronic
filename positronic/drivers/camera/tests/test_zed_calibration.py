@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 
 from positronic.drivers.camera.zed_calibration import (
+    BT601_FULL,
     DistortionModel,
+    OutputCamera,
     Rectification,
     Resolution,
     StereoReading,
@@ -128,6 +130,16 @@ def test_a_set_focal_length_replaces_the_focal_length_and_keeps_the_principal_po
     np.testing.assert_array_equal(focal[:2, 2], default[:2, 2])
 
 
+@pytest.mark.parametrize('path', [ZED_2I, ZED_MINI])
+def test_the_sensor_output_camera_is_the_left_camera_matrix_of_the_file_and_keeps_the_stereo_rotation(path):
+    calibration = read_calibration(path, HD720)
+    rotation, camera = rectified_left(calibration, Rectification(camera=OutputCamera.SENSOR))
+    rectified_rotation, _ = rectified_left(calibration, Rectification())
+
+    np.testing.assert_array_equal(camera, calibration.left.camera_matrix)
+    np.testing.assert_array_equal(rotation, rectified_rotation)
+
+
 def test_the_stereo_rotation_rotates_the_rectified_view_by_the_same_angle_however_it_is_read():
     calibration = read_calibration(ZED_2I, HD720)
     angles = {
@@ -159,6 +171,14 @@ def test_limited_range_black_and_white_are_rgb_black_and_white():
 
     assert cv2.transform(_yuv(16, 128, 128), affine)[0, 0].tolist() == [0, 0, 0]
     assert cv2.transform(_yuv(235, 128, 128), affine)[0, 0].tolist() == [255, 255, 255]
+
+
+def test_full_range_bt601_keeps_grey_and_white_and_gives_the_yuv_of_zeros_the_colour_of_the_limited_range():
+    affine = BT601_FULL.affine()
+
+    assert cv2.transform(_yuv(128, 128, 128), affine)[0, 0].tolist() == [128, 128, 128]
+    assert cv2.transform(_yuv(255, 128, 128), affine)[0, 0].tolist() == [255, 255, 255]
+    assert cv2.transform(_yuv(0, 0, 0), affine)[0, 0].tolist() == [0, 135, 0]
 
 
 def test_the_default_conversion_is_opencvs_within_one_level_where_y_is_not_below_16():

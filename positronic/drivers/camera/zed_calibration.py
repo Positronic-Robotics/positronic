@@ -128,6 +128,15 @@ def read_calibration(path: Path, resolution: Resolution, model: DistortionModel 
     )
 
 
+class OutputCamera(StrEnum):
+    """The camera matrix of the rectified left image."""
+
+    # The matrix that the rectification at its `alpha` gives
+    RECTIFIED = 'rectified'
+    # The matrix of the left sensor in the calibration file
+    SENSOR = 'sensor'
+
+
 @dataclass(frozen=True)
 class Rectification:
     """How the CPU makes the rectified left image from the calibration."""
@@ -135,9 +144,10 @@ class Rectification:
     # None reads the model that the calibration file states
     model: DistortionModel | None = None
     stereo: StereoReading = StereoReading.AS_READ
-    # OpenCV's free scaling: 0 keeps only valid pixels, 1 keeps every pixel of the sensor
+    # OpenCV's free scaling: 0 keeps only valid pixels, 1 keeps every pixel of the sensor, -1 is OpenCV's default
     alpha: float = 0.0
-    # The focal length of the output image in pixels. None keeps the focal length that `alpha` gives.
+    camera: OutputCamera = OutputCamera.RECTIFIED
+    # The focal length of the output image in pixels. None keeps the focal length of `camera`.
     focal_px: float | None = None
 
 
@@ -196,6 +206,8 @@ def rectified_left(calibration: StereoCalibration, rectification: Rectification)
                 alpha=rectification.alpha,
             )
         camera = projection[:, :3]
+    if rectification.camera is OutputCamera.SENSOR:
+        camera = left.camera_matrix
     camera = np.array(camera, dtype=np.float64)
     if rectification.focal_px is not None:
         camera[0, 0] = camera[1, 1] = rectification.focal_px
@@ -237,6 +249,7 @@ class YuvToRgb:
 
 
 BT601_LIMITED = YuvToRgb()
+BT601_FULL = YuvToRgb(matrix=((1.0, 0.0, 1.402), (1.0, -0.344, -0.714), (1.0, 1.772, 0.0)), y_offset=0.0)
 
 # The YUV colour of black: `remap` gives it to an output pixel that no sensor pixel reaches.
 YUV_BLACK = (16, 128, 128)
