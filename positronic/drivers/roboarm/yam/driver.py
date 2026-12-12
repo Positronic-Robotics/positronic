@@ -39,7 +39,7 @@ from positronic.drivers.utils import (
 )
 from positronic.utils import check_finite_nonnegative, check_finite_positive
 
-from .. import MotorTemperatures, RobotStatus, Setpoint, command
+from .. import MotorTemperatures, RobotStatus, Setpoint, command, joint_limit_margin
 from .. import keys as roboarm_keys
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from ..obstacles import NO_OBSTACLES, Obstacles, bounded_step, box_distances
@@ -800,8 +800,7 @@ class _Arm(DriverRun[command.CommandType]):
             self._guard.record_depth(q)
         report = None if self._guard is None else self._guard.report
         temperatures = MotorTemperatures(obs[_TEMP_MOS], obs[_TEMP_ROTOR]) if _TEMP_MOS in obs else None
-        lower, upper = self._joint_range
-        margin = float(np.min(np.minimum(q - lower, upper - q)))
+        margin = joint_limit_margin(q, *self._joint_range)
         self.state.encode(q, obs[_JOINT_VEL], self._base_pose * self._kin.fk(q), status, report, temperatures, margin)
         # rules-allow: swallowed-error — in shutdown a failed report must not stop the park
         try:

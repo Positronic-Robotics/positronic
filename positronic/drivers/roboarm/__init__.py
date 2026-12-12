@@ -169,6 +169,11 @@ class State(ABC):
         return None
 
 
+def joint_limit_margin(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> float:
+    """The ``State.joint_limit_margin`` of the joints ``q`` in the limits ``lower`` and ``upper``."""
+    return float(np.min(np.minimum(q - lower, upper - q)))
+
+
 @dataclass(frozen=True)
 class Setpoint:
     """The joint positions and the grip that an arm's driver sent to the arm last. ``grip`` is 0 open, 1 closed."""
