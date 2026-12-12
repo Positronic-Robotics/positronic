@@ -68,7 +68,8 @@ pins the YAM constant to poses of the earlier model.
    `eval.ROBOT_STATIC_META` does this for one arm.
 4. Report `robot_state.ee_pose` at that site and drive `CartesianPosition` to it.
 5. For `CartesianDelta`, compose through `CartesianDelta.apply`, which applies the command's own `frame`
-   before anchoring on the measured pose.
+   before anchoring on the pose the delta starts from: the measured pose, or the last commanded pose on an arm
+   that stands off its command (`JointDelta` says why).
 
 An arm whose controller runs settings of its own emits the values that the controller reports. The embodiment names
 that emitter in `arm_meta_sources`, keyed by the arm's joint signal, and the harness records each key as

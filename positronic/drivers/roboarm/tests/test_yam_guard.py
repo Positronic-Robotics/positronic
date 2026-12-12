@@ -21,6 +21,7 @@ from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.compensation import Compensation
 from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, YamGuard
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
+from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM
 from positronic.drivers.utils import MoveStatus
 
 pytest.importorskip('shared_kinematics')
@@ -67,6 +68,15 @@ def test_the_state_reports_a_streamed_target_that_the_guard_cut_at_its_side():
     assert trace.guard.self_bindings == 0
     assert trace.guard.committed_target is not None
     assert 0.0 < trace.guard.committed_target[0] < ACROSS.positions[0]
+
+
+def test_the_state_reports_a_streamed_pose_that_the_guard_cut_at_its_side():
+    pose = harness.RIGHT_MOUNT * yam.YamKinematics().fk(ACROSS.positions)
+    case = _one_step(command.CartesianPosition(pose), harness.Kind.POSE)
+    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX)
+    assert trace.guard is not None
+    assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), BoxSide.LEFT: 1}
+    assert trace.guard.committed_target is not None
 
 
 def test_the_state_reports_a_blocking_move_that_the_guard_cut_at_its_side():
@@ -168,6 +178,35 @@ def test_a_park_press_past_the_range_waits_until_the_guard_passes_the_move(monke
     case = harness.Case(0, (), harness.Faults(sag_rad=PARK_GAP_RAD), duration_s=1.0)
     trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX)
     assert np.min(trace.sent[1:, harness.SAG_JOINT]) >= floor  # the first command, at the boot pose, has no step
+
+
+def test_a_streamed_target_that_the_guard_cut_brakes_within_the_acceleration_cap():
+    case = harness.Case(0, (harness.Step(0.1, harness.Kind.JOINTS, ACROSS),), harness.Faults(), duration_s=3.0)
+    motion = harness.commanded_motion(harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX), 0.0)
+    assert np.max(motion.speed_rad_s) > 1.0
+    assert np.max(motion.accel_rad_s2) <= DEFAULT_STREAM.max_joint_accel_rad_s2 * (1 + 1e-6)
+
+
+def test_a_stream_that_the_guard_held_speeds_up_again_from_the_joints_sent_within_the_acceleration_cap(monkeypatch):
+    held_from, held_steps = -0.2, 10  # the guard holds the arm for 10 ticks once joint 1 passes held_from
+    step, held = YamGuard.step, []
+
+    def held_for_a_while(guard, sent, read, target, dt):
+        if sent[0] < held_from and len(held) < held_steps:
+            held.append(sent)
+            return sent.copy()
+        return step(guard, sent, read, target, dt)
+
+    monkeypatch.setattr(YamGuard, 'step', held_for_a_while)
+    away = command.JointPosition(np.array([-1.0, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns away from the other arm
+    motion = harness.commanded_motion(
+        harness.run_case(_one_step(away, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT, box=BOX), 0.0
+    )
+    assert len(held) == held_steps
+    stopped = np.flatnonzero(motion.speed_rad_s == 0.0)
+    hold = stopped[stopped > np.argmax(motion.speed_rad_s > 0)][0]  # the guard stops the arm at once
+    assert np.max(motion.accel_rad_s2[hold + 1 :]) <= DEFAULT_STREAM.max_joint_accel_rad_s2 * (1 + 1e-6)
+    assert np.max(motion.speed_rad_s[hold:]) > 1.0
 
 
 class _Operator(pimm.ControlSystem):
