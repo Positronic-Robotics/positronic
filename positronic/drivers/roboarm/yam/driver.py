@@ -43,6 +43,7 @@ from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..models import YAM_JOINT_NAMES, bundled_yam_model
 from ..obstacles import NO_OBSTACLES, Obstacles
+from ..servo import Servo
 from . import chain_log
 from .arm_to_arm import Claim
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade
@@ -50,6 +51,7 @@ from .grasp import Grasp, GraspTuning, capped_target
 from .guard import ArmToArmGuard, SharedSpace, YamGuard, yam_box
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import CHECK_STEPS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS, YamKinematics
+from .servo_model import yam_servo_model
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
 from .state import YamState
 from .stream import DEFAULT_STREAM, StreamTuning
@@ -503,6 +505,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._obstacles = obstacles
         self._obstacle_check = kinematics.obstacle_check(obstacles, base_pose) if obstacles.boxes else None
         self._follow: _Follow | None = None  # None while no stream of world poses runs
+        self._servo_streaming = False  # whether the servo sent the last joints
+        self._servo_cut_counted = False  # whether the guard cut of the servo since the last command is counted
         self._warned_at = -np.inf  # when a target out of reach was last logged
         # Whether the stream keeps the acceleration cap, from a refused or cut target or a held step until it settles
         self._ramping = False
@@ -640,6 +644,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._setpoint = Setpoint(np.array(joints, dtype=np.float64), aperture.flip_grip(open_width))
         self._sent_at = sent_at
         self._follow = None
+        self._servo_streaming = False
         # A move, a hold and a park end at rest
         self._ramping, self._ramped, self._stream_speeds = False, False, np.zeros(len(YAM_JOINT_NAMES))
 
@@ -785,15 +790,19 @@ class _Arm(DriverRun[command.CommandType]):
     def step_toward(
         self, goal: np.ndarray | geom.Transform3D, grip: float, receipt: CommandReceipt | None = None
     ) -> None:
-        """Command the grip, and the joints toward ``goal``: joints, or a world pose followed from the joints sent.
-        ``receipt`` is of the command that asked for ``goal``, or None in a tick with no new command. A turn to another
-        posture, and a followed pose whose target the search of the postures found out of reach, move only while
-        commands come: they hold after ``StreamTuning.turn_after_s`` with no command."""
+        """Command the grip, and the joints toward ``goal``: joints, or a world pose followed from the joints sent, or
+        moved toward by the servo with ``StreamTuning.servo``. ``receipt`` is of the command that asked for ``goal``, or
+        None in a tick with no new command. A turn to another posture, and a followed pose whose target the search of
+        the postures found out of reach, move only while commands come: they hold after ``StreamTuning.turn_after_s``
+        with no command."""
         sent = None if self._setpoint is None else self._setpoint.q
         if sent is None:
             raise RuntimeError('the chain has received no joints to step from')
         if not isinstance(goal, geom.Transform3D):
             self.command_step_toward(goal, grip, receipt)
+            return
+        if self._stream.servo is not None:
+            self._servo_step(goal, grip, receipt)
             return
         follow = self._follow or _Follow()
         target = self._base_pose.inv * goal
@@ -836,6 +845,43 @@ class _Arm(DriverRun[command.CommandType]):
         top = None if follow.turn is None else min(self._stream.turn_speed_rad_s, self._MAX_STREAMED_JOINT_SPEED_RAD_S)
         self.command_step_toward(joints, grip, receipt, top)
         self._follow = follow
+
+    @functools.cached_property
+    def _servo(self) -> Servo:
+        tuning = self._stream.servo
+        if tuning is None:
+            raise RuntimeError('the stream tuning has no servo')
+        accel, jerk = self._stream.max_joint_accel_rad_s2, self._stream.max_joint_jerk_rad_s3
+        speed, catch_up = self._MAX_STREAMED_JOINT_SPEED_RAD_S, self._MAX_CATCH_UP_S
+        model = yam_servo_model(*self._joint_range, speed, accel, jerk, catch_up)
+        return Servo(model, tuning)
+
+    def _servo_step(self, goal: geom.Transform3D, grip: float, receipt: CommandReceipt | None) -> None:
+        """One tick of the servo toward the world pose ``goal``. The guard cuts the joint goal of the servo, and the
+        obstacle check cuts the joints sent within the acceleration cap; the servo plans on from the joints sent."""
+        servo, now = self._servo, self.clock.now()
+        sent = cast(Setpoint, self._setpoint).q
+        if not self._servo_streaming:
+            servo.start(sent, self._sent_at, self._stream_speeds)
+        if receipt is not None:
+            servo.aim(self._base_pose.inv * goal, now)
+            self._servo_cut_counted = False
+
+        def guard(start: np.ndarray, joints: np.ndarray) -> np.ndarray:
+            asked = np.clip(joints, *self._joint_range)
+            guarded = self._guarded(start, asked, count=not self._servo_cut_counted)
+            self._servo_cut_counted |= not np.array_equal(guarded, asked)
+            return guarded
+
+        out = servo.step(now, guard)
+        # A step that covers less than the time since the joints sent follows a stall, and starts from rest
+        stalled = now - self._sent_at > out.elapsed
+        cap = _Cap(np.zeros_like(self._stream_speeds) if stalled else self._stream_speeds, out.elapsed)
+        self.command_target(out.q, grip, receipt, cap, goal=out.goal)
+        taken = cast(Setpoint, self._setpoint).q
+        servo.record_sent(taken, out, now)
+        self._stream_speeds = (taken - sent) / out.elapsed
+        self._servo_streaming, self._ramping, self._ramped, self._sent_at = True, True, True, now
 
     def _followed_joints(
         self, follow: _Follow, goal: geom.Transform3D, target: geom.Transform3D, sent: np.ndarray

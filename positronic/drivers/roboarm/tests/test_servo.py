@@ -41,6 +41,7 @@ ARM = """
 """
 REACH = Reach(center=np.array([0.0, 0.0, 0.1]), radius_m=0.5, wrist_offset=np.array([0, 0, 0.1]))
 TICK_S = 0.01
+CATCH_UP_S = 0.04  # a step covers the time since the joints sent up to this; a later tick is a stall
 START = np.array([0.0, 0.3, 0.5, 0.8, 0.0, 0.0])  # the tool points down
 SPEED, ACCEL, JERK = np.pi, 12.0, 1000.0
 
@@ -51,7 +52,7 @@ def _servo(reach: Reach = REACH, joint_range: tuple[int, float, float] | None = 
     if joint_range is not None:
         model.jnt_range[joint_range[0]] = joint_range[1:]
     motion = Motion(np.full(6, SPEED), np.full(6, ACCEL), np.full(6, JERK))
-    return Servo(ServoModel(model, 'tool', motion, reach), ServoTuning(**tuning))
+    return Servo(ServoModel(model, 'tool', motion, reach, CATCH_UP_S), ServoTuning(**tuning))
 
 
 def _stream(
@@ -85,7 +86,7 @@ def _moved(servo: Servo, shift: tuple[float, float, float]) -> geom.Transform3D:
 def _sent_from(servo: Servo, sent: np.ndarray, speed: np.ndarray, accel: np.ndarray, goal: np.ndarray) -> None:
     """Start ``servo`` with the IK state at ``goal`` and the sent state at ``sent``, ``speed`` and ``accel``."""
     servo.start(goal, 0.0)
-    servo.record_sent(sent, ServoOutput(sent, speed, accel, goal, Limit.HELD), 0.0)
+    servo.record_sent(sent, ServoOutput(sent, speed, accel, goal, Limit.HELD, TICK_S), 0.0)
 
 
 def test_reaches_a_target_in_reach_within_the_motion_limits():
@@ -178,6 +179,18 @@ def test_the_target_of_an_ik_step_leads_the_ik_state_by_the_cap_at_most():
     assert out.limits & Limit.LEAD_CAPPED
     lead = np.linalg.norm(servo.fk(out.goal).translation - servo.fk(START).translation)
     assert 0.03 < lead <= 0.05 + 1e-6
+
+
+def test_a_tick_later_than_the_catch_up_plans_again_from_rest_at_the_joints_sent():
+    servo = _servo()
+    target = _moved(servo, (0.0, 0.3, 0.0))
+    moving = _stream(servo, target, 0.3)[-1]
+    assert np.max(np.abs(moving.dq)) > 0.5, 'the arm was not at speed'
+    late = 0.5  # the loop stalls for 200 ms
+    servo.aim(target, late)
+    out = servo.step(late)
+    assert abs(out.elapsed - CATCH_UP_S) < 1e-12
+    assert np.max(np.abs(out.q - moving.q)) <= 0.5 * ACCEL * CATCH_UP_S**2 + 1e-12
 
 
 def test_a_stream_that_stops_brings_the_arm_to_rest_on_the_last_target_without_passing_it():
