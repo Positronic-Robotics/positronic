@@ -15,6 +15,7 @@ from positronic.policy.codecs import (
     ChangeEEFrame,
     Codec,
     EncodeImages,
+    EncodeInBackground,
     EncodeVideo,
     EndCommand,
     FlipGrip,
@@ -64,6 +65,7 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
     component.WIRE_NAME: {component.WIRE_VERSION: Version(component.from_spec_args)}
     for component in (
         EncodeImages,
+        EncodeInBackground,
         EncodeVideo,
         EndCommand,
         EndOnField,

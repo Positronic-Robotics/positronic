@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Teleoperation
+- The session parameter `image_fps` encodes the JPEG image of each camera of a teleop session on a thread of its own, at most `image_fps` times a second. A frame request then does not wait for the resize and the JPEG encode of the images. It carries the newest image of each camera that no other frame request carried, or no image, and the service keeps the last images. So on a slow computer the target of the robot can update at each harness step, and not only once for each image encode. An image can wait up to one harness step for the next frame request. The default, `None`, encodes the images in each frame request. A session with a `video_bitrate` refuses `image_fps`. The new codec `EncodeInBackground` runs the encode of an inner codec on a thread of its own ([Teleop](../positronic/teleop/README.md#session-parameters))
+
 ## [0.4.14] - 2026-12-10
 
 This release publishes `positronic-platform-client` 0.47.54, and `positronic` requires that version. A `TaskRef` accepts the task id of a simulator catalogue. `eval_vocabulary.verdict.verdict_of` returns the verdict that counts for an episode. A remote run stops before the first command when the rollout lacks an observation that its server needs, and the policy gets the workspace box of each arm in each observation. A websocket session stays open when its server does not answer a ping. A MolmoSpaces eval runs sets of episodes with settings of their own, and a RoboLab eval takes a robot from another package. A guard keeps the Franka, Trossen and YAM arms in a workspace box, and the Trossen WidowX AI arm has a driver. The yambox station can run with RealSense D405 cameras. The WebXR server takes data only from a paired client. The LeRobot and Lance exports keep the last step of each episode.

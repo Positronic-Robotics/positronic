@@ -97,6 +97,9 @@ class SessionParams:
     ``cameras`` names the cameras that the client sends. ``headset_camera`` names the one that the headset shows;
     ``None`` is the first one. The client sends the camera images as JPEG at ``jpeg_quality``. With a
     ``video_bitrate`` in bits per second, it sends them as H.264 at that bit rate and ``video_fps`` in place of JPEG.
+    With an ``image_fps``, the client encodes the JPEG image of each camera on a thread of its own, at most
+    ``image_fps`` times a second, so a frame request does not wait for the encodes. A frame request then carries the
+    newest image of each camera that no other frame request carried, or no image.
     With a ``hand_cutoff_hz``, a ``HandFilter`` at that cutoff smooths the pose of each controller.
     """
 
@@ -107,6 +110,7 @@ class SessionParams:
     headset_camera: str | None = None
     video_bitrate: int | None = None
     video_fps: int = 30
+    image_fps: int | None = None
     hand_cutoff_hz: float | None = None
 
     def __post_init__(self) -> None:
@@ -121,6 +125,10 @@ class SessionParams:
         if self.video_bitrate is not None:
             check_positive_int(self.video_bitrate, 'video_bitrate')
         check_positive_int(self.video_fps, 'video_fps')
+        if self.image_fps is not None:
+            check_positive_int(self.image_fps, 'image_fps')
+            if self.video_bitrate is not None:
+                raise ValueError('image_fps sends JPEG images, and a session with a video_bitrate sends H.264')
         if self.hand_cutoff_hz is not None:
             check_finite_positive(self.hand_cutoff_hz, 'hand_cutoff_hz')
         if fields := {TASK, *self.arms.arm_fields()} & set(self.cameras):

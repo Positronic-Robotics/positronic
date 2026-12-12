@@ -64,7 +64,7 @@ from positronic.eval import keys as eval_keys
 from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Policy, PolicyEnd, Step
-from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
+from positronic.policy.codecs import EncodeImages, EncodeInBackground, EncodeVideo, EndCommand, TransformImages
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.control import CONTROL_LAST_HELP_ANSWER, CONTROL_SOURCE, CONTROL_WAITING_HELP, NO_SOURCE
 from positronic.policy.dagger import Dagger
@@ -916,7 +916,9 @@ def test_in_a_one_arm_session_the_left_controller_drives_nothing(service, socket
         run.close()
 
 
-@pytest.mark.parametrize('params', [{}, {'video_bitrate': 2_000_000}], ids=['jpeg', 'h264'])
+@pytest.mark.parametrize(
+    'params', [{}, {'image_fps': 30}, {'video_bitrate': 2_000_000}], ids=['jpeg', 'jpeg-in-the-background', 'h264']
+)
 def test_the_service_shows_the_camera_image_of_the_run(service, socket_path, runtime, params):
     width, height = VIEW_SIZE
     with _Headset(service) as headset:
@@ -1163,6 +1165,10 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(video_fps=2.5)
     with pytest.raises(ValueError, match='hand_cutoff_hz must be finite and positive'):
         session_query(hand_cutoff_hz=0)
+    with pytest.raises(ValueError, match='image_fps must be a positive integer'):
+        session_query(image_fps=0)
+    with pytest.raises(ValueError, match='image_fps sends JPEG images, and a session with a video_bitrate sends H.264'):
+        session_query(image_fps=30, video_bitrate=1_000_000)
     with pytest.raises(TypeError, match='warm_up'):
         session_query(warm_up=True)
     assert session_query(operator_position=None, cameras=[keys.WRIST_IMAGE]) == (
@@ -1237,6 +1243,54 @@ def test_the_client_stack_sends_the_camera_images_as_jpeg_or_with_a_video_bit_ra
     assert {'name': last['name'], 'args': last['args']} == encoder
 
 
+def _components(node: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Each component of the spec ``node``, with the components in the arguments of a component."""
+    for part in node.get('seq', node.get('par', [])):
+        yield from _components(part)
+    if 'name' in node:
+        yield node
+        for value in node.get('args', {}).values():
+            if isinstance(value, dict):
+                yield from _components(value)
+
+
+def test_with_an_image_fps_the_client_stack_encodes_the_camera_images_in_the_background_at_that_rate():
+    cameras = (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
+    stack = TeleopModel.client_stack(protocol.SessionParams(cameras=cameras, jpeg_quality=70, image_fps=20))
+    assert stack['seq'][1] == HoldLatestCommands(TeleopModel.FRAME_FPS).to_spec()
+    backgrounds = [part for part in _components(stack) if part['name'] == EncodeInBackground.WIRE_NAME]
+    assert [background['args']['fps'] for background in backgrounds] == [20, 20], 'a thread for each camera'
+    encoders = [part['args'] for part in _components(stack) if part['name'] == EncodeImages.WIRE_NAME]
+    in_background = [
+        part['args']
+        for background in backgrounds
+        for part in _components(background)
+        if part['name'] == EncodeImages.WIRE_NAME
+    ]
+    assert encoders == in_background == [{'quality': 70}] * 2, 'only the threads encode the images'
+    declared = declared_stack({server_keys.LOCAL_STACK: stack}, ProtocolVersion.V3)
+    requests: list[dict] = []
+
+    def infer(request: dict) -> list[dict]:
+        requests.append(request)
+        return [{}]
+
+    obs = {**OBS, keys.WRIST_IMAGE: np.zeros((24, 32, 3), np.uint8)}
+    executor = Executor(time.monotonic_ns, simulated=False, charge=InferenceCharge.NONE)
+    run = executor.start(declared, infer)
+    deadline = time.monotonic() + 5
+    while not any(keys.WRIST_IMAGE in request for request in requests):
+        assert time.monotonic() < deadline, 'no frame request carried the camera images'
+        run.send(obs)
+        time.sleep(0.005)
+    run.close()
+    executor.close()
+    assert not set(cameras) & requests[0].keys(), 'the first frame request does not wait for the images'
+    [with_image, *_] = [request for request in requests if keys.WRIST_IMAGE in request]
+    assert deserialise(serialise(with_image))[keys.WRIST_IMAGE].shape == (VIEW_SIZE[1], VIEW_SIZE[0], 3)
+    assert all(request[protocol.TASK] == OBS[keys.TASK] for request in requests)
+
+
 class _BlankRenderer:
     """A MuJoCo renderer that draws black images, so the test needs no GL."""
 
@@ -1258,7 +1312,10 @@ class _BlankRenderer:
 
 
 @pytest.mark.timeout(120)
-def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(socket_path, tmp_path, monkeypatch):
+@pytest.mark.parametrize('params', [{}, {'image_fps': 30}], ids=['jpeg', 'jpeg-in-the-background'])
+def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(
+    socket_path, tmp_path, monkeypatch, params
+):
     monkeypatch.setattr('positronic.simulator.mujoco.sim.mj.Renderer', _BlankRenderer)
     # The spans of each processor record only at the step level.
     monkeypatch.setenv(telemetry.ENV_TELEMETRY_LEVEL, telemetry.Level.STEP.name.lower())
@@ -1292,7 +1349,7 @@ def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(soc
         headset.buttons = _buttons(b=1.0)
 
     service = TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC)
-    policy = _policy(socket_path, operator_position='BACK', cameras=[keys.EXTERIOR_IMAGE])
+    policy = _policy(socket_path, operator_position='BACK', cameras=[keys.EXTERIOR_IMAGE], **params)
     with service, _Headset(service) as headset, pos3.mirror(), _in_thread(teleoperate, service, headset):
         main(policy=policy, evals=[ev], output_dir=str(tmp_path))
 
@@ -1575,13 +1632,16 @@ def test_a_frame_with_no_sample_within_the_silence_limit_has_no_pose_and_turns_c
     assert not service.state().control
 
 
-def test_the_service_gets_each_camera_image_at_the_view_size_made_by_area_averaging(service, socket_path, runtime):
+@pytest.mark.parametrize('params', [{}, {'image_fps': 30}], ids=['jpeg', 'jpeg-in-the-background'])
+def test_the_service_gets_each_camera_image_at_the_view_size_made_by_area_averaging(
+    service, socket_path, runtime, params
+):
     image = np.random.default_rng(0).integers(0, 256, (600, 960, 3), dtype=np.uint8)
     width, height = VIEW_SIZE
     resized = transform_frame(image, width, height, mode=ResizeMode.PAD, resample=Resample.AREA)
     sent = deserialise(serialise(encode_jpeg(resized, protocol.SessionParams().jpeg_quality)))
     with _Headset(service) as headset:
-        run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE])
+        run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE], **params)
         obs = {**OBS, keys.EXTERIOR_IMAGE: image}
         _drive_until(run, lambda _: service.state().cameras == (keys.EXTERIOR_IMAGE,), obs=obs)
         np.testing.assert_array_equal(service.camera_image(keys.EXTERIOR_IMAGE), sent, strict=True)
@@ -1596,6 +1656,49 @@ def test_the_view_leaves_the_camera_image_of_the_display_unchanged(service, sock
         before = stored.copy()
         service.view()
         np.testing.assert_array_equal(stored, before)
+        run.close()
+
+
+def test_a_frame_request_with_no_camera_images_keeps_the_last_images_of_the_trial(service, socket_path, connect):
+    connection = _readied_connection(service, socket_path, connect, session_query(cameras=[keys.EXTERIOR_IMAGE]))
+    connection.frame({**FRAME_REQUEST, keys.EXTERIOR_IMAGE: encode_jpeg(np.full((24, 32, 3), 50, np.uint8))})
+    connection.frame(FRAME_REQUEST)
+    np.testing.assert_allclose(service.camera_image(keys.EXTERIOR_IMAGE), 50, atol=2)
+    [feed] = service.camera_feeds().values()
+    assert feed.rate_hz == 1 / TeleopService.FEED_SEC
+    connection.close()
+
+
+def test_with_an_image_fps_the_target_follows_the_hand_while_the_camera_images_encode(
+    service, socket_path, runtime, monkeypatch
+):
+    gate = threading.Event()
+    transform_frames = TransformImages.transform_frames
+
+    def transform_after_the_gate(self: TransformImages, frames: list[np.ndarray]) -> list[np.ndarray]:
+        if not gate.wait(30):
+            raise TimeoutError('the test did not open the gate')
+        return transform_frames(self, frames)
+
+    monkeypatch.setattr(TransformImages, 'transform_frames', transform_after_the_gate)
+    with _Headset(service) as headset:
+        try:
+            run = _readied_run(service, headset, runtime, socket_path, cameras=[keys.EXTERIOR_IMAGE], image_fps=30)
+            headset.press(a=1.0)
+            _drive_until(run, lambda _: service.state().control)
+            headset.pose = _raised(HAND)
+            moved = _drive_until(
+                run,
+                lambda step: (
+                    _is_move(step) and bool(np.linalg.norm(_target(step).translation - ROBOT_POSE.translation) > 0.04)
+                ),
+            )
+            shift = _target(moved).translation - ROBOT_POSE.translation
+            np.testing.assert_allclose(np.linalg.norm(shift), 0.05, atol=1e-6)
+            assert service.state().cameras == (), 'the images wait for the gate'
+        finally:
+            gate.set()
+        _drive_until(run, lambda _: service.state().cameras == (keys.EXTERIOR_IMAGE,))
         run.close()
 
 

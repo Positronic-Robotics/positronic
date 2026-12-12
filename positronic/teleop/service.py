@@ -44,6 +44,7 @@ from positronic.policy.codecs import (
     AbsolutePositionAction,
     ChangeEEFrame,
     EncodeImages,
+    EncodeInBackground,
     EncodeVideo,
     EndCommand,
     StateObservationCodec,
@@ -1024,7 +1025,8 @@ class TeleopService:
 
 
 class TeleopSession(Session):
-    """One trial of the teleop service: each inference call is one frame."""
+    """One trial of the teleop service: each inference call is one frame. A frame with no camera images keeps the last
+    images."""
 
     def __init__(
         self,
@@ -1045,7 +1047,7 @@ class TeleopSession(Session):
         if self._decoders:
             images = {name: decoder.decode(observation[name]) for name, decoder in self._decoders.items()}
         else:
-            images = {name: observation[name] for name in self._cameras}
+            images = {name: observation[name] for name in self._cameras if name in observation}
         self._service.take_images(images)
         return [self._service.next_frame(observation)]
 
@@ -1077,7 +1079,8 @@ class TeleopModel(Model):
     @classmethod
     def client_stack(cls, settings: SessionParams) -> dict[str, Any]:
         """The client stack of a session: one frame for each call, the state of the arms at ``GRIPPER_SITE`` and the
-        images of the robot, the targets as commands, and the end of the trial."""
+        images of the robot, the targets as commands, and the end of the trial. With an ``image_fps``, the image of each
+        camera is encoded on a thread of its own."""
         # TODO: A sim run that does not charge inference time holds its clock during each call, so a person cannot
         #  control it. Refuse such a run.
         if settings.video_bitrate is None:
@@ -1093,12 +1096,21 @@ class TeleopModel(Model):
             state[keys.arm_channel(EE_POSE, arm)] = {pose: 7}
             state[keys.arm_channel(GRIP, arm)] = {keys.arm_channel(keys.GRIP, arm): 1}
             poses += [pose, f'{command}{keys.POSE_SUFFIX}', command]
-        observation = StateObservationCodec(state, task_field=TASK) & (
-            image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.AREA)
-        )
+        fields = StateObservationCodec(state, task_field=TASK)
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
-        codec = frame | (observation & action & EndCommand() & HelpFields()) | images
+        if settings.image_fps is None:
+            cameras = image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.AREA)
+            codec = frame | (fields & cameras & action & EndCommand() & HelpFields()) | images
+        else:
+            # A thread for each camera, so the encodes of the cameras run at the same time
+            backgrounds = (
+                EncodeInBackground(
+                    image_observation({name: (name, VIEW_SIZE)}, resample=Resample.AREA) | images, settings.image_fps
+                )
+                for name in settings.cameras
+            )
+            codec = frame | (reduce(and_, backgrounds, fields) & action & EndCommand() & HelpFields())
         return Sequential(EndOnField(), HoldLatestCommands(fps), codec).to_spec()
 
     def prepare_session(self, params: dict[str, Any]) -> TeleopSession:

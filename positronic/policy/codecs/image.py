@@ -1,6 +1,9 @@
+import math
 import os
+import threading
+import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from typing import Any, Self
 
@@ -16,9 +19,10 @@ from positronic_model_server.spec import ARGS, NAME, VERSION
 from positronic_model_server.tree import map_leaves, update_at
 
 from positronic.dataset.transforms import image
+from positronic.dataset.transforms.episode import EpisodeTransform
 from positronic.dataset.transforms.image import Resample, ResizeMode
 from positronic.gui.video_stream import AnnexBEncoder
-from positronic.utils import check_positive_int
+from positronic.utils import check_finite_positive, check_positive_int
 
 from .base import Codec
 from .observation import SelectObservationFields
@@ -96,6 +100,65 @@ class EncodeVideo(Codec):
     def to_spec(self) -> dict[str, Any]:
         args = {'paths': [list(path) for path in self._encoders], 'bitrate': self._bitrate, 'fps': self._fps}
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args}
+
+
+class EncodeInBackground(Codec):
+    """Inference: run the encode of ``codec`` on a thread of its own, at most ``fps`` times a second.
+
+    An encode does not wait for the encode of ``codec``. When the thread is free and the rate lets it, the encode starts
+    the encode of its input on the thread. It returns the newest result of the thread that no other encode returned,
+    or nothing. Decode, the metadata and the training transform are those of ``codec``.
+    """
+
+    WIRE_NAME = 'encode_in_background'
+
+    def __init__(self, codec: Codec, fps: float):
+        check_finite_positive(fps, 'fps')
+        self._codec = codec
+        self._fps = fps
+        self._thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix='encode-in-background')
+        self._lock = threading.Lock()
+        self._running: Future[dict] | None = None
+        self._next_start = -math.inf
+
+    def encode(self, data: dict) -> dict:
+        now = time.monotonic()
+        # Two field reads and writes, and one submit to a free thread.
+        with self._lock:
+            finished = self._running if self._running is not None and self._running.done() else None
+            if finished is not None:
+                self._running = None
+            if self._running is None and now >= self._next_start:
+                self._running = self._thread.submit(self._codec.encode, dict(data))
+                self._next_start = now + 1 / self._fps
+        return {} if finished is None else finished.result()
+
+    def decode(self, data: Any) -> Any:
+        return self._codec.decode(data)
+
+    @property
+    def meta(self) -> dict:
+        return self._codec.meta
+
+    @property
+    def training_encoder(self) -> EpisodeTransform:
+        return self._codec.training_encoder
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            NAME: self.WIRE_NAME,
+            VERSION: self.WIRE_VERSION,
+            ARGS: {'codec': self._codec.to_spec(), 'fps': self._fps},
+        }
+
+    @classmethod
+    def from_spec_args(cls, **args: Any) -> Self:
+        from positronic.policy.spec import from_spec  # noqa: PLC0415 - the spec module imports the codecs
+
+        codec = from_spec(args.pop('codec'))
+        if not isinstance(codec, Codec):
+            raise ValueError(f'{cls.WIRE_NAME} runs the encode of a codec, not of {type(codec).__name__}')
+        return cls(codec, **args)
 
 
 class TransformImages(Codec):

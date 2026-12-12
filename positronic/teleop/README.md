@@ -19,7 +19,9 @@ client stack:
 - `absolute_position_action` decodes a pose and grip for one arm. A two-arm session uses two instances in parallel,
   one for `action.left` and one for `action.right`. `end_command` gives the end of a trial to `end_on_field`.
 - `encode_images` sends each camera image as JPEG. With the session parameter `video_bitrate`, `encode_video` sends
-  each camera as an H.264 stream, and the service decodes it.
+  each camera as an H.264 stream, and the service decodes it. With the session parameter `image_fps`, an
+  `encode_in_background` for each camera encodes its JPEG image on a thread of its own (see Frame requests with no
+  images).
 
 The service keeps the state of the trial and the clutches. A frame carries a target pose and grip for each arm under
 control. With all clutches off the frame is empty. The final frame carries only the end of the trial.
@@ -215,6 +217,16 @@ Conversion for training picks its own keys from the recording.
 - A session that sets `video_bitrate` sends each camera as an H.264 stream in place of JPEG. H.264 sends only the
   changes between frames, so each frame request is smaller. Set `video_fps` to the frame rate of the cameras. Such a
   session asks for frames at most `video_fps` times a second, so the target of the robot updates at most that often.
+- Frame requests with no images: the client asks for one frame at a time. Each frame request carries the camera
+  images, so the client resizes and encodes them before it sends the request. On a slow computer that encode takes
+  longer than the rest of the request, and the target of the robot updates only once for each encode. A session that
+  sets `image_fps` encodes the image of each camera on a thread of its own, at most `image_fps` times a second. A
+  frame request then does not wait for the encodes. It carries the newest image of each camera that no other request
+  carried, or no image, and the headset keeps the last images. An image comes to the service with the frame request
+  after its encode, so it can wait up to one step of the run. The encodes of the cameras run at the same time, so
+  on a computer with free cores an image waits less for its encode. Set `image_fps` to the frame rate of the headset
+  video (30), or lower to use less of the processor. It applies to JPEG only, because each H.264 frame must reach the
+  service.
 - `positronic teleop` sends the headset video at up to 30 frames per second, as one WebRTC video track.
   `--webxr.video_fps=<frames per second>` changes the frame rate. The bit rate follows the estimate of the headset
   browser, so a slow Wi-Fi lowers the quality.
@@ -367,6 +379,7 @@ one service serves runs with different parameters. A parameter that the run does
 | `jpeg_quality` | the JPEG quality of the camera images | 90 |
 | `video_bitrate` | the bit rate of the camera images as H.264, in bits per second, or `None` for JPEG | `None` |
 | `video_fps` | the frame rate that the H.264 encoder spreads `video_bitrate` over | 30 |
+| `image_fps` | the most times a second that the client encodes the JPEG image of each camera, on a thread of its own, or `None` to encode the images in each frame request (see Frame requests with no images) | `None` |
 | `hand_cutoff_hz` | the cutoff of a first-order low-pass filter on the pose of each controller that drives an arm, in Hz, or `None` for no filter. A cutoff `f` lags the hand by `1 / (2 pi f)` s: 32 ms at 5 Hz. The filter acts only while control of the arm is on | `None` |
 
 `positronic.teleop.protocol.session_query` builds the query. In `positronic.cfg.policy`, `teleop_query` is the query
