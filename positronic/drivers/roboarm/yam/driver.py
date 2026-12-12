@@ -499,7 +499,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._readings_withheld = False
         self._publish_failure_logged = False
         self._setpoint: Setpoint | None = None  # None until the chain receives its first command
-        self._rest: tuple[np.ndarray, float] | None = None  # the joints sent when their rest began, and when
+        self._rest_joints: np.ndarray | None = None  # the joints sent when their rest began; None before the first
+        self._rest_since = 0.0  # when the rest of the joints sent began
         self._measured_joints: np.ndarray | None = None  # the joints of the last reading, None until the first
         self._sent_at = 0.0
         self._stream = stream
@@ -641,8 +642,9 @@ class _Arm(DriverRun[command.CommandType]):
         with _chain_call():
             self.vendor.command_joint_pos(np.append(joints, open_width))
         self._setpoint = Setpoint(np.array(joints, dtype=np.float64), aperture.flip_grip(open_width))
-        if self._rest is None or not np.allclose(self._setpoint.q, self._rest[0], rtol=0.0, atol=self._REST_RAD):
-            self._rest = (self._setpoint.q, sent_at)
+        rest = self._rest_joints
+        if rest is None or not np.allclose(self._setpoint.q, rest, rtol=0.0, atol=self._REST_RAD):
+            self._rest_joints, self._rest_since = self._setpoint.q, sent_at
         self._sent_at = sent_at
         self._follow = None
         # A move, a hold and a park end at rest
@@ -650,7 +652,7 @@ class _Arm(DriverRun[command.CommandType]):
 
     def rest_s(self) -> float:
         """How long the joints sent rest; 0 before the first send."""
-        return 0.0 if self._rest is None else self.clock.now() - self._rest[1]
+        return 0.0 if self._rest_joints is None else self.clock.now() - self._rest_since
 
     def take_guard(self, guard: YamGuard | None) -> None:
         """Guard each command with ``guard`` from now on, and emit the arm meta with its box."""
