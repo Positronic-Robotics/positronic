@@ -350,6 +350,10 @@ class _Run:
             port._bind(RecordingEmitter(), clock=self.clock)
         self.caller = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](self.driver)
         wire_call(world, self.caller, self.driver.sync_move)
+        self.bounds_caller: pimm.calls.ControlSystemCaller[sk.Box | None, str | None] = pimm.calls.ControlSystemCaller(
+            self.driver
+        )
+        wire_call(world, self.bounds_caller, self.driver.set_bounds)
         self.stop = StopFlag()
         self.loop = self.driver.run(self.stop, self.clock)
         self.faults = case.faults
@@ -394,6 +398,12 @@ class _Run:
         """Tick up to 30 s until the driver ``settled``."""
         self.run_for(30.0, until=self.settled)
 
+    def set_bounds(self, box: 'sk.Box | None') -> pimm.calls.Answer[str | None]:
+        """Send ``box`` through ``set_bounds``, and tick up to 1 s for the answer."""
+        answer = self.bounds_caller(box)
+        self.run_for(1.0, until=answer.done)
+        return answer
+
     def apply(self, step: Step) -> MoveStatus | Exception | None:
         """Send ``step`` to the driver; a blocking step waits up to 10 s and gives the answer."""
         if step.grip is not None:
@@ -430,12 +440,18 @@ def collect_after(run: Callable[P, T]) -> Callable[P, T]:
 
 
 @collect_after
-def run_case(case: Case, **robot_kwargs: Any) -> Trace:
-    """Run ``case`` through a ``yam.Robot`` built with ``robot_kwargs``, then stop the driver, which parks the arm."""
+def run_case(case: Case, bounds: 'sk.Box | None' = None, **robot_kwargs: Any) -> Trace:
+    """Run ``case`` through a ``yam.Robot`` built with ``robot_kwargs``, then stop the driver, which parks the arm.
+
+    A ``set_bounds`` call gives the arm ``bounds``, where it is not None, at rest after the start move.
+    """
     answers: list[MoveStatus | Exception] = []
     with pimm.World() as world:
         run = _Run(case, world, robot_kwargs)
         run.ready()
+        if bounds is not None:
+            run.run_for(yam.Robot.BOUNDS_AT_REST_S)
+            run.set_bounds(bounds).result()
         start = run.clock.now()
         if case.faults.stop_at_s is not None:
             run.chain.stop_at = start + case.faults.stop_at_s

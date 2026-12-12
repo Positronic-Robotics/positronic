@@ -8,9 +8,11 @@ import numpy as np
 import pytest
 
 import pimm
+from pimm.tests.testing import wire_call
 from positronic import keys
 from positronic.cfg import embodiment as embodiment_cfg
 from positronic.cfg.hardware import roboarm as roboarm_cfg
+from positronic.drivers.faults import DeviceFault
 from positronic.drivers.roboarm import BoxSide, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.guard import Side, bounds_hash
@@ -151,6 +153,120 @@ def test_with_the_guard_no_random_case_sends_the_arm_past_a_side(seed, judge_mod
     verdict = harness.judge_trace(trace, judge_model)
     sent = [c for c in verdict.contacts if c.source is Source.SENT]
     assert not sent, sent[0]
+
+
+@pytest.mark.parametrize('seed', range(CASES))
+def test_with_a_box_from_a_set_bounds_call_no_random_case_sends_the_arm_past_a_side(seed, judge_model):
+    trace = harness.run_case(harness.random_case(seed), bounds=BOX, base_pose=harness.RIGHT_MOUNT)
+    verdict = harness.judge_trace(trace, judge_model)
+    sent = [c for c in verdict.contacts if c.source is Source.SENT]
+    assert not sent, sent[0]
+
+
+def _at_rest(world: pimm.World, **robot_kwargs) -> harness._Run:
+    """The right arm at rest at its start pose for ``BOUNDS_AT_REST_S``."""
+    case = harness.Case(0, (), harness.Faults(), duration_s=0.0)
+    run = harness._Run(case, world, {'base_pose': harness.RIGHT_MOUNT, **robot_kwargs})
+    run.ready()
+    run.run_for(yam.Robot.BOUNDS_AT_REST_S)
+    return run
+
+
+def _last_state(run: harness._Run) -> yam.YamState:
+    return run.states.emitted[-1][1]
+
+
+def _last_arm_meta(run: harness._Run) -> dict:
+    return run.arm_metas.emitted[-1][1]
+
+
+def test_a_set_bounds_call_at_rest_gives_the_arm_the_box_and_answers_the_hash_of_its_arm_meta():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        answer = run.set_bounds(BOX).result()
+    assert answer == bounds_hash(BOX.planes(), harness.RIGHT_MOUNT.as_matrix)
+    assert _last_arm_meta(run)[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == answer
+
+
+def test_the_command_after_a_set_bounds_call_stops_the_arm_short_of_the_side(judge_model):
+    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), bounds=BOX, base_pose=harness.RIGHT_MOUNT)
+    assert harness.judge_trace(trace, judge_model).nearest[harness.MID_PLANE.name].distance >= 0.0
+    assert trace.guard is not None
+    assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), BoxSide.LEFT: 1}
+
+
+def test_a_set_bounds_call_while_the_arm_moves_is_refused_and_changes_nothing():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        run.commands.push(ACROSS)
+        run.run_for(0.1)
+        refused = run.set_bounds(BOX)
+        run.run_for(3.0)
+    with pytest.raises(RuntimeError, match='at rest'):
+        refused.result()
+    assert roboarm_keys.WORKSPACE_BOUNDS not in _last_arm_meta(run)
+    assert _last_state(run).guard is None
+    np.testing.assert_allclose(_last_state(run).q, ACROSS.positions, atol=0.01)  # past the mid plane
+
+
+def test_a_set_bounds_call_with_no_box_turns_the_guard_off_and_answers_none():
+    with pimm.World() as world:
+        run = _at_rest(world, box=BOX)
+        answer = run.set_bounds(None).result()
+        run.commands.push(ACROSS)
+        run.run_for(3.0)
+    assert answer is None
+    assert roboarm_keys.WORKSPACE_BOUNDS not in _last_arm_meta(run)
+    assert _last_state(run).guard is None
+    np.testing.assert_allclose(_last_state(run).q, ACROSS.positions, atol=0.01)  # past the mid plane
+
+
+def _stream(run: harness._Run, cmd: command.CommandType, seconds: float, rate_hz: float = 30.0) -> None:
+    for _ in range(round(seconds * rate_hz)):
+        run.commands.push(cmd)
+        run.run_for(1 / rate_hz)
+
+
+def test_a_set_bounds_call_while_a_stream_holds_one_pose_gives_the_arm_the_box():
+    """The arm sags and reads with noise, and the stream follows the pose from the joints sent."""
+    hold = command.CartesianPosition(harness.RIGHT_MOUNT * harness.grip_down(harness.HOLD_XYZ))
+    faults = harness.Faults(sag_rad=0.01, noise_rad=0.001)
+    with pimm.World() as world:
+        run = harness._Run(harness.Case(0, (), faults, duration_s=0.0), world, {'base_pose': harness.RIGHT_MOUNT})
+        run.ready()
+        _stream(run, hold, 2.0)  # the arm reaches the pose
+        answer = run.bounds_caller(BOX)
+        _stream(run, hold, 1.0)
+    assert answer.result() == bounds_hash(BOX.planes(), harness.RIGHT_MOUNT.as_matrix)
+
+
+def test_a_set_bounds_call_while_the_chain_is_lost_answers_with_its_fault():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        run.chain.stop_at = run.clock.now()
+        run.run_for(1.0)
+        answer = run.set_bounds(BOX)
+    with pytest.raises(DeviceFault):
+        answer.result()
+
+
+def test_an_open_of_the_chain_after_a_fault_keeps_the_box_of_the_last_set_bounds_call():
+    with pimm.World() as world:
+        run = _at_rest(world)
+        ready = pimm.calls.ControlSystemCaller[None, None](run.driver)
+        wire_call(world, ready, run.driver.ready)
+        applied = run.set_bounds(BOX).result()
+        run.chain.stop_at = run.clock.now()
+        run.run_for(1.0)
+        run.chain.stop_at, run.chain.motor_chain.running = None, True
+        opened = ready(None)
+        run.run_for(30.0, until=opened.done)
+        opened.result()
+        run.commands.push(ACROSS)
+        run.run_for(3.0)
+    assert _last_arm_meta(run)[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == applied
+    assert _last_state(run).guard is not None
+    assert _last_state(run).guard.bindings[BoxSide.LEFT] == 1
 
 
 # A real YAM park rests 22-27 mrad short of the parking pose on joints 2-4, so it corrects past the stops

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Hardware
+- The YAM driver has a `set_bounds` call port. A call gives the guard an `sk.Box` in the world frame, or no box for None, and answers the hash of the box that `arm_meta` carries, or None. The arm takes a change only after the joints sent rest for 0.2 s, and not in an idle park. A call while the arm moves answers with an error, and the guard keeps its box. Each applied call starts a new guard report and sends the box on `arm_meta`. A later open of the chain keeps that box. None turns the guard off, but an arm that shares its space with another arm keeps its self pairs and its arm-to-arm guard
+
 ## [0.4.14] - 2026-12-10
 
 This release publishes `positronic-platform-client` 0.47.54, and `positronic` requires that version. A `TaskRef` accepts the task id of a simulator catalogue. `eval_vocabulary.verdict.verdict_of` returns the verdict that counts for an episode. A remote run stops before the first command when the rollout lacks an observation that its server needs, and the policy gets the workspace box of each arm in each observation. A websocket session stays open when its server does not answer a ping. A MolmoSpaces eval runs sets of episodes with settings of their own, and a RoboLab eval takes a robot from another package. A guard keeps the Franka, Trossen and YAM arms in a workspace box, and the Trossen WidowX AI arm has a driver. The yambox station can run with RealSense D405 cameras. The WebXR server takes data only from a paired client. The LeRobot and Lance exports keep the last step of each episode.
