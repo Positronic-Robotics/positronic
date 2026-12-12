@@ -29,6 +29,8 @@ dependencies = [
     # The server side of the gRPC wire, one of the two transports `positronic.offboard` serves.
     "grpcio",
     "httpx",
+    # The differential IK of the servo of a streamed arm target (`positronic.drivers.roboarm.servo`).
+    "mink>=1.1.0",
     "msgpack",
     "msgpack-numpy==0.4.8",
     "mujoco",
