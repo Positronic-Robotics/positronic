@@ -136,8 +136,8 @@ def test_the_raw_image_warped_by_the_best_fit_has_the_colour_of_the_sdk_image(fi
     colour = zed_uvc_fit.fit_colour(zed_uvc_fit.warp_to_sdk(calibration, fits[0], raw_yuv), scene)
 
     assert colour.pixels > 0.8 * WIDTH * HEIGHT
-    assert max(colour.named_median_abs['bt601_limited']) <= 2.0
-    assert min(colour.named_median_abs['bt601_full']) >= 4.0
+    assert max(colour.named_median_abs[zed_uvc_fit.ColourConversion.BT601_LIMITED]) <= 2.0
+    assert min(colour.named_median_abs[zed_uvc_fit.ColourConversion.BT601_FULL]) >= 4.0
     assert max(colour.fitted_median_abs) <= 2.0
 
 

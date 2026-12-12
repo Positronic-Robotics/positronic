@@ -56,7 +56,17 @@ OUTPUT_CAMERAS: tuple[tuple[float, OutputCamera], ...] = (
     (-1.0, OutputCamera.RECTIFIED),
     (0.0, OutputCamera.SENSOR),
 )
-COLOUR_CONVERSIONS: dict[str, YuvToRgb] = {'bt601_limited': BT601_LIMITED, 'bt601_full': BT601_FULL}
+
+
+class ColourConversion(StrEnum):
+    """A named conversion of the camera's YUV to RGB that the colour fit tries."""
+
+    BT601_LIMITED = 'bt601_limited'
+    BT601_FULL = 'bt601_full'
+
+    @property
+    def conversion(self) -> YuvToRgb:
+        return {ColourConversion.BT601_LIMITED: BT601_LIMITED, ColourConversion.BT601_FULL: BT601_FULL}[self]
 
 
 class FreeParameters(StrEnum):
@@ -70,7 +80,7 @@ class FreeParameters(StrEnum):
 
     @property
     def parameter_count(self) -> int:
-        return {'none': 0, 'rotation': 3, 'rotation+camera': 6}[self.value]
+        return {FreeParameters.NONE: 0, FreeParameters.ROTATION: 3, FreeParameters.ROTATION_AND_CAMERA: 6}[self]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -95,8 +105,8 @@ class ColourFit:
     """The colour difference between the warped raw image and the SDK image, in levels of 0..255."""
 
     pixels: int
-    # The median difference of R, G and B with each conversion of `COLOUR_CONVERSIONS`
-    named_median_abs: dict[str, tuple[float, ...]]
+    # The median difference of R, G and B with each `ColourConversion`
+    named_median_abs: dict[ColourConversion, tuple[float, ...]]
     fitted_median_abs: tuple[float, ...]
     # Rows of R, G and B: the weights of Y, U and V, then the offset
     fitted_matrix: tuple[tuple[float, ...], ...]
@@ -282,8 +292,8 @@ def fit_colour(warped_yuv: np.ndarray, sdk_rgb: np.ndarray) -> ColourFit:
     return ColourFit(
         pixels=int(keep.sum()),
         named_median_abs={
-            name: median_abs(cv2.transform(warped_yuv[valid][None], conversion.affine())[0].astype(np.float64))
-            for name, conversion in COLOUR_CONVERSIONS.items()
+            name: median_abs(cv2.transform(warped_yuv[valid][None], name.conversion.affine())[0].astype(np.float64))
+            for name in ColourConversion
         },
         fitted_median_abs=median_abs(fitted),
         fitted_matrix=tuple(tuple(row) for row in matrix.T.tolist()),
