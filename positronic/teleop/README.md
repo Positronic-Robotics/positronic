@@ -101,6 +101,8 @@ controller, as for one arm.
 | Control of the arm is on | the trigger | the trigger | the grip of the arm |
 | The trial runs | | hold B for 1 s | Complete: the episode ends |
 | The trial runs | | hold the stick for 1 s | Give up: the episode ends |
+| An approve request waits | | press B | Yes (see Help requests) |
+| An approve request waits | | press the stick | No (see Help requests) |
 | Each phase | press or hold Y | | the camera and the panel (see Cameras) |
 | Each phase | press the stick | | the place of the panel (see Cameras) |
 
