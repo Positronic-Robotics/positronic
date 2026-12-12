@@ -505,6 +505,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._obstacles = obstacles
         self._obstacle_check = kinematics.obstacle_check(obstacles, base_pose) if obstacles.boxes else None
         self._follow: _Follow | None = None  # None while no stream of world poses runs
+        self.servo_on = False  # whether a stream of world poses that starts runs on the servo
         self._servo_streaming = False  # whether the servo sent the last joints
         self._servo_cut_counted = False  # whether the guard cut of the servo since the last command is counted
         self._warned_at = -np.inf  # when a target out of reach was last logged
@@ -791,17 +792,17 @@ class _Arm(DriverRun[command.CommandType]):
         self, goal: np.ndarray | geom.Transform3D, grip: float, receipt: CommandReceipt | None = None
     ) -> None:
         """Command the grip, and the joints toward ``goal``: joints, or a world pose followed from the joints sent, or
-        moved toward by the servo with ``StreamTuning.servo``. ``receipt`` is of the command that asked for ``goal``, or
-        None in a tick with no new command. A turn to another posture, and a followed pose whose target the search of
-        the postures found out of reach, move only while commands come: they hold after ``StreamTuning.turn_after_s``
-        with no command."""
+        moved toward by the servo where ``servo_on`` was on as the stream of world poses started. ``receipt`` is of the
+        command that asked for ``goal``, or None in a tick with no new command. A turn to another posture, and a
+        followed pose whose target the search of the postures found out of reach, move only while commands come: they
+        hold after ``StreamTuning.turn_after_s`` with no command."""
         sent = None if self._setpoint is None else self._setpoint.q
         if sent is None:
             raise RuntimeError('the chain has received no joints to step from')
         if not isinstance(goal, geom.Transform3D):
             self.command_step_toward(goal, grip, receipt)
             return
-        if self._stream.servo is not None:
+        if self._servo_streaming or (self._follow is None and self.servo_on):
             self._servo_step(goal, grip, receipt)
             return
         follow = self._follow or _Follow()
@@ -848,13 +849,10 @@ class _Arm(DriverRun[command.CommandType]):
 
     @functools.cached_property
     def _servo(self) -> Servo:
-        tuning = self._stream.servo
-        if tuning is None:
-            raise RuntimeError('the stream tuning has no servo')
         accel, jerk = self._stream.max_joint_accel_rad_s2, self._stream.max_joint_jerk_rad_s3
         speed, catch_up = self._MAX_STREAMED_JOINT_SPEED_RAD_S, self._MAX_CATCH_UP_S
         model = yam_servo_model(*self._joint_range, speed, accel, jerk, catch_up)
-        return Servo(model, tuning)
+        return Servo(model, self._stream.servo)
 
     def _servo_step(self, goal: geom.Transform3D, grip: float, receipt: CommandReceipt | None) -> None:
         """One tick of the servo toward the world pose ``goal``. The guard cuts the joint goal of the servo, and the
@@ -1718,6 +1716,9 @@ class Robot(pimm.ControlSystem):
         self.recover = pimm.calls.ControlSystemHandler[None, RecoveryOutcome](self)
         # On until a message says otherwise; the park on shutdown does not read it.
         self.idle_park_on = pimm.DefaultingReceiver[bool](self, default=True)
+        # Off until a message says otherwise; a stream of world poses runs on the servo where it was on as the stream
+        # started (``yam/README.md``).
+        self.servo_on = pimm.DefaultingReceiver[bool](self, default=False)
         # The driver puts a new cap in force before its next command to the chain, also in a move. None or 0 sets no
         # cap. The park on shutdown does not read it.
         self.gripper_force_cap_n = pimm.DefaultingReceiver[float | None](self, default=self._gripper_force_cap_n)
@@ -1993,13 +1994,14 @@ class Robot(pimm.ControlSystem):
     def _take_request(
         self, arm: _Arm, fingers: Moves[float], serving: _Serving, clock: pimm.Clock
     ) -> tuple[pimm.calls.Call | command.CommandType | None, CommandReceipt | None, np.ndarray]:
-        """Read the grip, the next request and ``idle_park_on``, and return the request with its receipt and the
-        joints. A grip, a request or ``idle_park_on`` off stops an idle park."""
+        """Read the grip, the next request, ``idle_park_on`` and ``servo_on``, and return the request with its receipt
+        and the joints. A grip, a request or ``idle_park_on`` off stops an idle park."""
         asked = arm.moves.next_request()
         receipt = arm.moves.take()
         with self._answer_failed_setup(asked):
             grip = grip_setpoint(fingers, arm.read_grip(arm.observations()), clock.now())
             idle_park_off = not self.idle_park_on.value
+            arm.servo_on = self.servo_on.value
             if serving.parking is not None and (grip is not None or asked is not None or idle_park_off):
                 serving.parking.close()
                 serving.parking = None

@@ -41,7 +41,6 @@ from positronic.drivers.roboarm.models import (
     bundled_yam_model,
 )
 from positronic.drivers.roboarm.obstacles import NO_OBSTACLES, Box, Obstacles
-from positronic.drivers.roboarm.servo import ServoTuning
 from positronic.drivers.roboarm.tests import yam_obstacle_reference as ref
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
 from positronic.drivers.roboarm.tests.fakes import StopFlag
@@ -77,7 +76,7 @@ MAX_STREAMED_STEP = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S / yam._CONTROL_HZ
 # The largest change of the joint speed of a streamed step in one tick after a refused command
 MAX_STREAMED_SPEED_CHANGE = DEFAULT_STREAM.max_joint_accel_rad_s2 / yam._CONTROL_HZ
 # A world pose streams on the follow, or on the servo
-STREAMS = pytest.mark.parametrize('servo', [None, ServoTuning()], ids=['follow', 'servo'])
+STREAMS = pytest.mark.parametrize('servo_on', [False, True], ids=['follow', 'servo'])
 OPEN, CLOSED = 0.0, 1.0
 _GRIP_TOL = 0.05
 # The yambox station keeps its arms clear of its obstacles with shared_kinematics, which installs on Linux only.
@@ -228,6 +227,7 @@ class Site(Enum):
     COMMANDS_READ = ('commands', 'read')
     TARGET_GRIP_READ = ('target_grip', 'read')
     IDLE_PARK_READ = ('idle_park_on', 'read')
+    SERVO_ON_READ = ('servo_on', 'read')
     GRIPPER_FORCE_CAP_READ = ('gripper_force_cap_n', 'read')
 
 
@@ -290,6 +290,7 @@ class Rig:
         self.commands = ManualCommandReceiver()
         self.grip = ManualCommandReceiver()
         self.idle_park_on = ManualCommandReceiver()
+        self.servo_on = ManualCommandReceiver()
         self.gripper_force_cap = ManualCommandReceiver()
         self.states = RecordingEmitter()
         ports: dict[str, Any] = {
@@ -297,6 +298,7 @@ class Rig:
             'commands': self.commands,
             'target_grip': self.grip,
             'idle_park_on': self.idle_park_on,
+            'servo_on': self.servo_on,
             'gripper_force_cap_n': self.gripper_force_cap,
             'state': self.states,
         }
@@ -327,6 +329,7 @@ class Rig:
         self.driver.commands._bind(ports['commands'])
         self.driver.target_grip._bind(ports['target_grip'])
         self.driver.idle_park_on._bind(ports['idle_park_on'])
+        self.driver.servo_on._bind(ports['servo_on'])
         self.driver.gripper_force_cap_n._bind(ports['gripper_force_cap_n'])
         self.driver.state._bind(ports['state'], clock=self.clock)
         self.driver.grip._bind(ports['grip'], clock=self.clock)
@@ -1564,9 +1567,10 @@ def test_a_late_tick_does_not_let_a_capped_followed_move_change_its_speed_faster
 
 @pytest.mark.parametrize('late_s', [0.025, 0.035])
 @STREAMS
-def test_a_capped_cartesian_move_keeps_its_speed_over_a_late_tick_within_its_catch_up(late_s, servo):
+def test_a_capped_cartesian_move_keeps_its_speed_over_a_late_tick_within_its_catch_up(late_s, servo_on):
     accel = 12.0
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel, servo=servo))
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    rig.servo_on.push(servo_on)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
@@ -1585,9 +1589,10 @@ def test_a_capped_cartesian_move_keeps_its_speed_over_a_late_tick_within_its_cat
 
 @pytest.mark.parametrize('stall_s', [0.05, 0.1])
 @STREAMS
-def test_a_capped_cartesian_move_starts_again_from_rest_after_a_stall_longer_than_its_catch_up(servo, stall_s):
+def test_a_capped_cartesian_move_starts_again_from_rest_after_a_stall_longer_than_its_catch_up(servo_on, stall_s):
     accel = 12.0
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel, servo=servo))
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    rig.servo_on.push(servo_on)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
@@ -1751,15 +1756,16 @@ RIGHT_WALL = Box((-0.23, -0.33, -0.0635), (1.22, -0.28, 1.49))
 @pytest.mark.parametrize('kept_clear', [False, True])
 @STREAMS
 def test_a_blocking_move_that_interrupts_a_capped_stream_brakes_it_within_the_cap_and_ramps_from_the_joints_sent(
-    world, monkeypatch, kept_clear, servo
+    world, monkeypatch, kept_clear, servo_on
 ):
     """A stream at speed brakes to rest within the acceleration cap before the move, and the ramp starts at the joints
     sent, also under the obstacle bounds. A ramp from the joints read would send the arm back to where it reads, far
     faster than any cap allows."""
     accel = 12.0
     obstacles = (TABLE, RIGHT_WALL) if kept_clear else ()
-    stream = StreamTuning(max_joint_accel_rad_s2=accel, servo=servo)
+    stream = StreamTuning(max_joint_accel_rad_s2=accel)
     rig = Rig(park_after_idle_s=60.0, stream=stream, obstacles=Obstacles(obstacles))
+    rig.servo_on.push(servo_on)
     try:
         rig.ready()
         rig.vendor.speed = 0.3  # the chain lags its commands, as a real one does
@@ -1967,8 +1973,9 @@ def _pointing_down() -> geom.Rotation:
 
 
 @STREAMS
-def test_a_cartesian_target_below_the_table_stops_the_fingertips_at_it(servo):
-    rig = Rig(park_after_idle_s=60.0, obstacles=CLEAR, stream=StreamTuning(servo=servo))
+def test_a_cartesian_target_below_the_table_stops_the_fingertips_at_it(servo_on):
+    rig = Rig(park_after_idle_s=60.0, obstacles=CLEAR)
+    rig.servo_on.push(servo_on)
     rig.ready()
     start, below = YamKinematics().fk(RAISED).translation, np.array([0.35, -0.10, TABLE.upper[2] - 0.04])
     asked = _stream_poses(
@@ -2040,10 +2047,11 @@ def test_a_joint_target_into_the_table_stops_the_arm_at_it():
 
 
 @STREAMS
-def test_a_capped_stream_into_the_table_keeps_the_cap_while_the_table_holds_it_back(servo):
+def test_a_capped_stream_into_the_table_keeps_the_cap_while_the_table_holds_it_back(servo_on):
     accel = 12.0
-    stream = StreamTuning(max_joint_accel_rad_s2=accel, servo=servo)
+    stream = StreamTuning(max_joint_accel_rad_s2=accel)
     rig = Rig(park_after_idle_s=600.0, stream=stream, obstacles=CLEAR)
+    rig.servo_on.push(servo_on)
     rig.ready()
     start = YamKinematics().fk(RAISED)
     below = np.array([0.35, 0.0, -0.10])  # 77 mm under the table top
@@ -2841,7 +2849,8 @@ def test_a_search_of_the_goal_that_runs_over_ticks_of_a_turn_does_not_turn_the_a
 
 
 def test_a_servo_stream_that_stops_brings_the_arm_to_rest_on_its_last_target_within_the_caps(monkeypatch):
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(servo=ServoTuning()))
+    rig = Rig(park_after_idle_s=60.0)
+    rig.servo_on.push(True)
     try:
         rig.ready()
         sent, send = [], rig.vendor.command_joint_pos
@@ -2861,6 +2870,35 @@ def test_a_servo_stream_that_stops_brings_the_arm_to_rest_on_its_last_target_wit
         still = joints[times >= times[-1] - 0.5]
         assert np.ptp(still, axis=0).max() < 1e-9, 'the arm moved on with no command'
         assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there) < 0.002
+    finally:
+        rig.loop.close()
+
+
+def _jerks(times: np.ndarray, joints: np.ndarray) -> np.ndarray:
+    """The change of the joint acceleration from one step to the next, per second of the later step."""
+    return np.diff(_accelerations(times, joints), axis=0) / np.diff(times)[2:, None]
+
+
+def test_servo_on_acts_from_the_next_stream_of_world_poses_and_a_stream_keeps_the_path_it_started_on():
+    """The servo keeps the jerk cap and the follow does not, so the peak jerk of a stream tells its path."""
+    jerk = 100.0
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_jerk_rad_s3=jerk))
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = geom.Transform3D(start.translation + np.array([0.0, 0.25, -0.10]), start.rotation)
+        _timed_stream(rig, [there] * 20)
+        rig.servo_on.push(True)
+        times, joints = _timed_stream(rig, [there] * 180)
+        assert np.max(np.abs(_jerks(times, joints))) > 2 * jerk, 'the stream that ran moved to the servo'
+        rig.commands.push(command.JointPosition(RAISED))
+        rig.tick(1.0)
+        started = _timed_stream(rig, [there] * 20)
+        rig.servo_on.push(False)
+        ended = _timed_stream(rig, [there] * 180)
+        times, joints = np.concatenate([started[0], ended[0]]), np.concatenate([started[1], ended[1]])
+        assert np.max(np.abs(_jerks(times, joints))) <= jerk * (1 + 1e-6), 'the next stream ran on the follow'
+        assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there.translation) < 0.002
     finally:
         rig.loop.close()
 

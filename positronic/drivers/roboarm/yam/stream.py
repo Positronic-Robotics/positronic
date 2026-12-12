@@ -26,9 +26,9 @@ class StreamTuning:
     ``follow_iterations`` sets the damped least squares steps that follow the target in each tick; the follows of a
     search keep ``kinematics.FOLLOW_ITERATIONS``.
 
-    With ``servo``, a Cartesian stream runs on the shared servo (``positronic.drivers.roboarm.servo``) in place of the
-    follow, the ramp and the turn. Its output keeps the speed cap, ``max_joint_accel_rad_s2`` and
-    ``max_joint_jerk_rad_s3``.
+    ``servo`` tunes the shared servo (``positronic.drivers.roboarm.servo``). A Cartesian stream that starts while the
+    ``servo_on`` input of the driver is on runs on the servo in place of the follow, the ramp and the turn. Its output
+    keeps the speed cap, ``max_joint_accel_rad_s2`` and ``max_joint_jerk_rad_s3``.
     """
 
     max_joint_accel_rad_s2: float = 12.0
@@ -37,8 +37,8 @@ class StreamTuning:
     travel_cost_m_per_rad: float = 0.02
     search_steps_per_tick: int = 10
     follow_iterations: int = FOLLOW_ITERATIONS
-    # TODO(Positronic-Robotics/internal#4326): make a tuning the default after a rig A/B, and remove the follow
-    servo: ServoTuning | None = None
+    # TODO(Positronic-Robotics/internal#4326): turn the servo on by default after a rig A/B, and remove the follow
+    servo: ServoTuning = ServoTuning()
     max_joint_jerk_rad_s3: float = 1000.0
 
     def __post_init__(self):

@@ -12,7 +12,6 @@ import pytest
 
 from positronic import geom
 from positronic.drivers.roboarm import command
-from positronic.drivers.roboarm.servo import ServoTuning
 from positronic.drivers.roboarm.tests import reach_return
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Source, _nearest_on_simplex
@@ -20,7 +19,7 @@ from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.guard import YamGuard
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
-from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM, StreamTuning
+from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM
 
 CASES = int(os.environ.get('YAM_HARNESS_CASES', '8'))
 # The grip point of the bundled YAM model (``GRIPPER_SITE``) in the ``link_6`` frame of the Menagerie model
@@ -280,9 +279,9 @@ def box(request):
     return harness.guard_box()
 
 
-def _sent(case: harness.Case, box, stream: StreamTuning = DEFAULT_STREAM) -> reach_return.Ticks:
+def _sent(case: harness.Case, box, servo_on: bool = False) -> reach_return.Ticks:
     """The joints that the driver sent, from the first far target to the case end."""
-    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=box, stream=stream)
+    trace = harness.run_case(case, servo_on, base_pose=harness.RIGHT_MOUNT, box=box)
     t = trace.times - trace.start_s
     inside = (t >= TIMING.hold_s) & (t <= trace.case.duration_s)
     return reach_return.Ticks(t[inside], trace.sent[inside, :6])
@@ -303,18 +302,15 @@ def turn_return(box) -> reach_return.Ticks:
     return _sent(harness.turn_return_case(TIMING), box)
 
 
-SERVO_STREAM = StreamTuning(servo=ServoTuning())
-
-
 @pytest.fixture(scope='module')
 def servo_pose_return(box) -> reach_return.Ticks:
     case = harness.reach_return_case(TIMING.hold_s, TIMING.far_s, TIMING.back_s, TIMING.rate_hz)
-    return _sent(case, box, SERVO_STREAM)
+    return _sent(case, box, servo_on=True)
 
 
 @pytest.fixture(scope='module')
 def servo_turn_return(box) -> reach_return.Ticks:
-    return _sent(harness.turn_return_case(TIMING), box, SERVO_STREAM)
+    return _sent(harness.turn_return_case(TIMING), box, servo_on=True)
 
 
 def test_a_joint_target_return_ends_at_the_joints_back_in_reach(joint_return):
