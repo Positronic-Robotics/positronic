@@ -325,12 +325,6 @@ class _HTTPConnectionOn(HTTPConnection):
         self.sock = self._open_socket(_seconds_until(self._deadline))
 
 
-def tls_socket(host: str, port: int, timeout: float) -> socket.socket:
-    """A TLS socket to the edge on ``host:port``. ``timeout`` covers the name lookup, the connect and the TLS
-    handshake."""
-    return _tls_on(partial(connected_socket, host, port), host, timeout)
-
-
 def _tls_on(open_socket: Callable[[float], socket.socket], host: str, timeout: float) -> socket.socket:
     """A TLS socket to the edge named ``host``, on the socket that ``open_socket`` opens in the seconds it gets.
     ``timeout`` covers the open and the TLS handshake."""
@@ -343,6 +337,12 @@ def _tls_on(open_socket: Callable[[float], socket.socket], host: str, timeout: f
     except BaseException:
         sock.close()
         raise
+
+
+def tls_socket(host: str, port: int, timeout: float) -> socket.socket:
+    """A TLS socket to the edge on ``host:port``. ``timeout`` covers the name lookup, the connect and the TLS
+    handshake."""
+    return _tls_on(partial(connected_socket, host, port), host, timeout)
 
 
 def https_connection(address: wire.HostPortAddress, default_port: int, deadline: float) -> HTTPConnection:
