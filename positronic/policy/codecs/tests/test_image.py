@@ -527,53 +527,74 @@ class _GatedEncode(Codec):
 
 
 def _first_result(codec: Codec, data: dict) -> dict:
-    """Encode ``data`` with ``codec`` until an encode returns a result, and return that result."""
-    deadline = time.monotonic() + 5
-    while not (encoded := codec.encode(data)):
-        assert time.monotonic() < deadline, 'no encode returned a result'
+    """Encode ``data`` with ``codec`` until an encode returns a result, for about 5 s, and return that result."""
+    for _ in range(5000):
+        if encoded := codec.encode(data):
+            return encoded
         time.sleep(0.001)
-    return encoded
+    raise AssertionError('no encode returned a result')
+
+
+class _Clock:
+    """A monotonic clock that stands at ``now`` until the test moves it."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch) -> _Clock:
+    clock = _Clock()
+    monkeypatch.setattr(time, 'monotonic', clock)
+    return clock
 
 
 class TestEncodeInBackground:
-    def test_an_encode_does_not_wait_for_the_inner_encode_and_a_later_encode_returns_its_result_once(self):
+    def test_an_encode_does_not_wait_for_the_inner_encode_and_a_later_encode_returns_its_result_once(self, clock):
         gate = threading.Event()
         inner = _GatedEncode(gate)
         codec = EncodeInBackground(inner, fps=1000)
         assert codec.encode({'n': 1}) == {}
-        assert codec.encode({'n': 2}) == {}
+        clock.now = 1.0
+        assert codec.encode({'n': 2}) == {}, 'the encode of 1 runs'
         gate.set()
         assert _first_result(codec, {'n': 3}) == {'seen': 1}
+        clock.now = 2.0
         assert _first_result(codec, {'n': 4}) == {'seen': 3}
         assert inner.started[:2] == [1, 3], 'an inner encode starts only when no other one runs'
 
-    def test_the_inner_encode_starts_at_most_fps_times_a_second(self):
+    def test_the_inner_encode_starts_at_most_fps_times_a_second(self, clock):
         gate = threading.Event()
         gate.set()
         inner = _GatedEncode(gate)
         codec = EncodeInBackground(inner, fps=2)
-        deadline = time.monotonic() + 0.3
-        n = 0
-        while time.monotonic() < deadline:
-            codec.encode({'n': n})
-            n += 1
-            time.sleep(0.001)
-        assert n > 1 and inner.started == [0]
+        assert _first_result(codec, {'n': 0}) == {'seen': 0}
+        clock.now = 0.49
+        assert codec.encode({'n': 1}) == {}
+        clock.now = 0.5
+        assert _first_result(codec, {'n': 2}) == {'seen': 2}
+        assert inner.started == [0, 2]
 
-    def test_with_encodes_on_a_coarser_grid_than_the_rate_the_inner_encode_still_starts_fps_times_a_second(
-        self, monkeypatch
-    ):
-        clock = [0.0]
-        monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    def test_a_late_start_keeps_the_start_times_on_their_grid_and_a_long_pause_gives_no_burst(self, clock):
         gate = threading.Event()
         gate.set()
         inner = _GatedEncode(gate)
-        codec = EncodeInBackground(inner, fps=40)
-        for n in range(60):
-            clock[0] = n / 60
-            codec.encode({'n': n})
-            time.sleep(0.02)
-        assert 39 <= len(inner.started) <= 41
+        codec = EncodeInBackground(inner, fps=4)
+        assert _first_result(codec, {'n': 0}) == {'seen': 0}
+        clock.now = 0.375
+        assert _first_result(codec, {'n': 1}) == {'seen': 1}
+        clock.now = 0.5
+        assert _first_result(codec, {'n': 2}) == {'seen': 2}, 'the late start at 0.375 keeps the start at 0.5'
+        clock.now = 2.0
+        assert _first_result(codec, {'n': 3}) == {'seen': 3}
+        clock.now = 2.125
+        assert codec.encode({'n': 4}) == {}
+        clock.now = 2.25
+        assert _first_result(codec, {'n': 5}) == {'seen': 5}
+        assert inner.started == [0, 1, 2, 3, 5]
 
     def test_an_inner_encode_that_fails_raises_in_the_encode_that_takes_its_result(self):
         class _Fails(Codec):
