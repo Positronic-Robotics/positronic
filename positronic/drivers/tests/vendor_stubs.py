@@ -41,6 +41,15 @@ def _franka() -> list[types.ModuleType]:
         ABORTED = 'aborted'
         BOUNDED = 'bounded'
 
+    class RobotMode(Enum):
+        Other = 0
+        Idle = 1
+        Move = 2
+        Guiding = 3
+        Reflex = 4
+        UserStopped = 5
+        AutomaticErrorRecovery = 6
+
     class InternalImpedance:
         def __init__(self, k_theta=(3000.0, 3000.0, 3000.0, 2500.0, 2500.0, 2000.0, 2000.0)):
             self.k_theta = list(k_theta)
@@ -107,6 +116,7 @@ def _franka() -> list[types.ModuleType]:
     vendor = _module(
         f'{FRANKA}._franka',
         GoalStatus=GoalStatus,
+        RobotMode=RobotMode,
         SideKind=SideKind,
         Side=Side,
         WorkspaceBounds=WorkspaceBounds,
