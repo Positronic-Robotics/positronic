@@ -1759,6 +1759,11 @@ class Robot(pimm.ControlSystem):
             return None
         return ArmToArmGuard(guard, self._shared_space, clock.now_ns(), self.claim, self.other_claim, clock)
 
+    def _refuse_bounds_calls(self) -> None:
+        """Answer each waiting set_bounds call with an error: it came while a blocking move ran."""
+        for call in self.set_bounds.incoming():
+            call.set_exception(RuntimeError('the arm takes a box only at rest, and a blocking move ran'))
+
     def _drive_chain(
         self,
         kinematics: YamKinematics,
@@ -1953,11 +1958,6 @@ class Robot(pimm.ControlSystem):
             arm.take_guard(self._guard)
             meta = None if self._guard is None else self._guard.bounds_meta
             call.set_result(None if meta is None else meta[roboarm_keys.BOUNDS_HASH])
-
-    def _refuse_bounds_calls(self) -> None:
-        """Answer each waiting set_bounds call with an error: it came while a blocking move ran."""
-        for call in self.set_bounds.incoming():
-            call.set_exception(RuntimeError('the arm takes a box only at rest, and a blocking move ran'))
 
     def _take_box(self, box: 'sk.Box | None') -> None:
         """Guard the run with ``box``. None runs no guard, or a guard with no side where the arm shares its space."""
