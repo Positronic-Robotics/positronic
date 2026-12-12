@@ -89,7 +89,15 @@ class StereoCalibration:
     resolution: Resolution
 
 
-def _floats(section: configparser.SectionProxy, keys: tuple[str, ...]) -> np.ndarray:
+def _values(section: configparser.SectionProxy, keys: tuple[str, ...]) -> np.ndarray:
+    missing = [key for key in keys if key not in section]
+    if missing:
+        raise ValueError(f'The ZED calibration section [{section.name}] has no {", ".join(missing)}')
+    return np.array([float(section[key]) for key in keys])
+
+
+def _coefficients(section: configparser.SectionProxy, keys: tuple[str, ...]) -> np.ndarray:
+    """The distortion coefficients ``keys``. A coefficient that the section does not hold is zero."""
     return np.array([float(section.get(key, '0')) for key in keys])
 
 
@@ -104,15 +112,15 @@ def _file_model(parser: configparser.ConfigParser, section: configparser.Section
 
 def _lens(parser: configparser.ConfigParser, side: str, resolution: Resolution, model: DistortionModel | None) -> Lens:
     section = parser[f'{side}_CAM_{resolution.section_suffix}']
-    fx, fy, cx, cy = _floats(section, ('fx', 'fy', 'cx', 'cy'))
+    fx, fy, cx, cy = _values(section, ('fx', 'fy', 'cx', 'cy'))
     camera_matrix = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]])
     model = _file_model(parser, section) if model is None else model
     if model is DistortionModel.RATIONAL:
-        distortion = _floats(parser[f'{side}_DISTO'], ('k1', 'k2', 'p1', 'p2', 'k3', 'k4', 'k5', 'k6'))
+        distortion = _coefficients(parser[f'{side}_DISTO'], ('k1', 'k2', 'p1', 'p2', 'k3', 'k4', 'k5', 'k6'))
     elif model is DistortionModel.PINHOLE:
-        distortion = _floats(section, ('k1', 'k2', 'p1', 'p2', 'k3'))
+        distortion = _coefficients(section, ('k1', 'k2', 'p1', 'p2', 'k3'))
     else:
-        distortion = _floats(section, ('k1', 'k2', 'k3', 'k4'))
+        distortion = _coefficients(section, ('k1', 'k2', 'k3', 'k4'))
     return Lens(camera_matrix, distortion, model)
 
 
@@ -128,8 +136,8 @@ def read_calibration(path: Path, resolution: Resolution, model: DistortionModel 
     return StereoCalibration(
         left=_lens(parser, 'LEFT', resolution, model),
         right=_lens(parser, 'RIGHT', resolution, model),
-        rotation_vector=_floats(stereo, (f'rx_{suffix}', f'cv_{suffix}', f'rz_{suffix}')),
-        translation=_floats(stereo, ('baseline', 'ty', 'tz')),
+        rotation_vector=_values(stereo, (f'rx_{suffix}', f'cv_{suffix}', f'rz_{suffix}')),
+        translation=_values(stereo, ('baseline', 'ty', 'tz')),
         resolution=resolution,
     )
 

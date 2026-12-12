@@ -71,6 +71,24 @@ def test_a_missing_calibration_file_raises_and_names_its_path(tmp_path):
         read_calibration(calibration_file(1, tmp_path), HD720)
 
 
+def test_a_file_whose_section_lacks_a_principal_point_raises_and_names_the_section_and_the_value(tmp_path):
+    lines, section = [], ''
+    for line in ZED_2I.read_text().splitlines():
+        section = line if line.startswith('[') else section
+        if not (section == '[LEFT_CAM_HD]' and line.startswith('cx')):
+            lines.append(line)
+    (tmp_path / 'SN20000001.conf').write_text('\n'.join(lines))
+
+    with pytest.raises(ValueError, match=r'\[LEFT_CAM_HD\] has no cx'):
+        read_calibration(calibration_file(20000001, tmp_path), HD720)
+
+
+def test_a_zed_mini_file_read_with_the_pinhole_model_takes_its_missing_p1_and_p2_as_zero():
+    calibration = read_calibration(ZED_MINI, HD720, model=DistortionModel.PINHOLE)
+
+    assert calibration.left.distortion[2:4].tolist() == [0.0, 0.0]
+
+
 CASES = [
     pytest.param(ZED_2I, Rectification(), id='zed2i-rational'),
     # At alpha 0 the 5 coefficients alone zoom the image about 5.5 times, so this case sets the focal length.
