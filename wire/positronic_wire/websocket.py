@@ -295,21 +295,6 @@ def connected_socket(host: str, port: int, timeout: float) -> socket.socket:
     raise failure
 
 
-def connected_socket_to(url: str, timeout: float) -> socket.socket:
-    """A TCP socket to the server of the websocket ``url``, as ``connect`` opens one: through the proxy that the
-    environment names for ``url``, which resolves the server's name, else ``connected_socket``.
-
-    ``timeout`` covers every step through an HTTP proxy. A SOCKS proxy gets the bound that ``connect`` gives it.
-    """
-    uri = parse_uri(url)
-    if (named := get_proxy(uri)) is None:
-        return connected_socket(uri.host, uri.port, timeout)
-    proxy = parse_proxy(named)
-    if proxy.scheme.startswith('socks'):
-        return connect_socks_proxy(proxy, uri, Deadline(timeout))
-    return _http_tunnel(proxy, uri, timeout)
-
-
 def _http_tunnel(proxy: Proxy, uri: WebSocketURI, timeout: float) -> socket.socket:
     """A CONNECT tunnel to the server of ``uri`` through the HTTP ``proxy``, open within ``timeout`` seconds.
 
@@ -328,6 +313,21 @@ def _http_tunnel(proxy: Proxy, uri: WebSocketURI, timeout: float) -> socket.sock
         sock.close()
         raise
     return sock
+
+
+def connected_socket_to(url: str, timeout: float) -> socket.socket:
+    """A TCP socket to the server of the websocket ``url``, as ``connect`` opens one: through the proxy that the
+    environment names for ``url``, which resolves the server's name, else ``connected_socket``.
+
+    ``timeout`` covers every step through an HTTP proxy. A SOCKS proxy gets the bound that ``connect`` gives it.
+    """
+    uri = parse_uri(url)
+    if (named := get_proxy(uri)) is None:
+        return connected_socket(uri.host, uri.port, timeout)
+    proxy = parse_proxy(named)
+    if proxy.scheme.startswith('socks'):
+        return connect_socks_proxy(proxy, uri, Deadline(timeout))
+    return _http_tunnel(proxy, uri, timeout)
 
 
 class _HTTPConnectionOn(HTTPConnection):
