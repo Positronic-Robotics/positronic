@@ -5809,7 +5809,7 @@ requires-dist = [
     { name = "positronic", extras = ["llm"], marker = "extra == 'llm-openai'" },
     { name = "positronic-eval-vocabulary", editable = "vocabulary" },
     { name = "positronic-evals", editable = "evals" },
-    { name = "positronic-franka", marker = "sys_platform == 'linux' and extra == 'franka'", specifier = ">=0.12.9" },
+    { name = "positronic-franka", marker = "sys_platform == 'linux' and extra == 'franka'", specifier = ">=0.12.10" },
     { name = "positronic-model-server", extras = ["websocket", "grpc"], editable = "model_server" },
     { name = "positronic-platform-client", editable = "client" },
     { name = "positronic-wire", extras = ["websocket", "grpc"], editable = "wire" },
@@ -5905,14 +5905,14 @@ requires-dist = [
 
 [[package]]
 name = "positronic-franka"
-version = "0.12.9"
+version = "0.12.10"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-yam' or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-lerobot-0-3-3') or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-molmoact2') or (extra == 'extra-10-positronic-lerobot-0-3-3' and extra == 'extra-10-positronic-molmoact2')" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-lerobot' or extra == 'extra-10-positronic-lerobot-0-3-3' or extra == 'extra-10-positronic-molmoact2' or extra != 'extra-10-positronic-yam'" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5f/f7/4c50c29a01f4438cd3fae683e74296b638bb737cac0086e803a87fbf7882/positronic_franka-0.12.9.tar.gz", hash = "sha256:e89f6d55f1b6df7fe31642da8ccca7acd51ffec079ff109ac49d970a8bb1203d", size = 1920245, upload-time = "2026-12-11T18:24:13.188Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/89/fc/4c2b734ac9a5653ef5bdd178be6516c36c2fc647142ae0efa7d3dee19d71/positronic_franka-0.12.10.tar.gz", hash = "sha256:e5f4f45a9d6b0aa0adf128af274c58aacf881011045f77282d5e41231bd7d5f3", size = 1922965, upload-time = "2026-12-12T00:34:12.736Z" }
 
 [[package]]
 name = "positronic-model-server"
