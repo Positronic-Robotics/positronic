@@ -197,9 +197,11 @@ class Servo:
         out = p - offset - reach.center
         if (far := float(np.linalg.norm(out))) > reach.radius_m:
             p, limits = reach.center + out * (reach.radius_m / far) + offset, limits | Limit.OUT_OF_REACH
-        if (axis := float(np.linalg.norm(p[:2]))) < reach.axis_radius_m:
-            side = p[:2] if axis > 1e-6 else ik_pose.translation[:2]
-            p[:2] = side * (reach.axis_radius_m / max(float(np.linalg.norm(side)), 1e-9))
+        if float(np.linalg.norm(p[:2])) < reach.axis_radius_m:
+            # Out from the axis on the side of the target, else of the IK pose, else along x
+            sides = (p[:2], ik_pose.translation[:2], np.array([1.0, 0.0]))
+            side = next(side for side in sides if np.linalg.norm(side) > 1e-6)
+            p[:2] = side * (reach.axis_radius_m / float(np.linalg.norm(side)))
             limits |= Limit.OUT_OF_REACH
         clamped = geom.Transform3D(p, target.rotation)
         ahead = float(np.linalg.norm(p - ik_pose.translation))
@@ -305,16 +307,19 @@ class Servo:
         return np.where(over, braked_q, q), np.where(over, braked_dq, dq), np.where(over, braked_ddq, ddq)
 
     def record_sent(self, q: np.ndarray, out: ServoOutput, now: float) -> None:
-        """Keep the joints ``q`` that the arm was sent for ``out``. Where a guard of the driver changed them, the plan
-        of the next tick starts from them at the speed of the step that the guard let through."""
+        """Keep the joints ``q`` that the arm was sent for ``out``. The speed of a joint that a guard of the driver
+        changed changes by the mean speed that the guard took off the step, and the acceleration stays; the joint
+        rests where that speed turns back against the step. The next step then changes the mean speed of the step
+        taken by no more than the acceleration limit allows."""
         q = np.asarray(q, dtype=np.float64)
         sent = self._sent
         if sent is None:
             raise RuntimeError('the servo has not started')
-        if np.array_equal(q, out.q):
-            self._sent = _Sent(out.q, out.dq, out.ddq, now)
-            return
-        elapsed = now - sent.at
-        speed = (q - sent.q) / elapsed if elapsed > 0 else np.zeros(self._dofs)
-        speed = np.clip(speed, -self.arm.motion.speed, self.arm.motion.speed)
-        self._sent = _Sent(q.copy(), speed, np.zeros(self._dofs), now)
+        elapsed, cut = now - sent.at, q != out.q
+        if elapsed > 0:
+            top = self.arm.motion.speed
+            speed = np.clip(out.dq + (q - out.q) / elapsed, -top, top)
+            rest = cut & (speed * (q - sent.q) <= 0)
+        else:
+            speed, rest = out.dq, cut
+        self._sent = _Sent(q.copy(), np.where(rest, 0.0, speed), np.where(rest, 0.0, out.ddq), now)
