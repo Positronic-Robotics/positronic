@@ -26,7 +26,14 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from positronic_wire import roboarena, websocket, wire
 from websockets.datastructures import Headers
-from websockets.exceptions import ConnectionClosedError, InvalidHandshake, InvalidMessage, InvalidStatus
+from websockets.exceptions import (
+    ConnectionClosedError,
+    InvalidHandshake,
+    InvalidMessage,
+    InvalidProxyMessage,
+    InvalidProxyStatus,
+    InvalidStatus,
+)
 from websockets.http11 import Response
 from websockets.sync.client import connect, unix_connect
 from websockets.sync.connection import Connection
@@ -79,6 +86,8 @@ def test_a_non_101_answer_to_the_upgrade_says_what_the_server_is(status, refusal
         (ssl.SSLCertVerificationError('unknown issuer'), wire.Refusal.FINAL),
         (socket.gaierror(socket.EAI_NONAME, 'Name or service not known'), wire.Refusal.FINAL),
         (socket.gaierror(socket.EAI_NODATA, 'No address associated with hostname'), wire.Refusal.FINAL),
+        (InvalidProxyStatus(Response(502, 'Bad Gateway', Headers())), wire.Refusal.SILENT),
+        (InvalidProxyMessage('did not receive a valid HTTP response from proxy'), wire.Refusal.SILENT),
     ],
 )
 def test_a_handshake_that_does_not_open_is_a_refusal_naming_the_url(raised, refusal):
@@ -693,13 +702,52 @@ def test_a_probe_asks_the_root_for_an_upgrade_with_the_callers_headers():
     assert f'{_HEADER[0]}: {_HEADER[1]}\r\n'.encode() in asked[0]
 
 
-def test_a_probe_ignores_a_proxy_the_environment_names(monkeypatch):
-    via_proxy: list[bytes] = []
-    proxy_host, proxy_port = _served(_answering(b'HTTP/1.1 502 Bad Gateway', via_proxy))
+# ─── through a proxy the environment names ───────────────────────────────────
+
+# A name that no resolver of the test process answers, so only the proxy can reach its server.
+_BEHIND_THE_PROXY = 'policy-box.invalid'
+
+
+def test_a_keepalive_reaches_a_server_whose_name_only_the_proxy_resolves(proxy_named_in):
+    asked: list[bytes] = []
+    host, port = _served(_answering(b'HTTP/1.1 200 OK', asked, _ALIVE))
+    tunnels = proxy_named_in('http_proxy', {_BEHIND_THE_PROXY: host})
+    assert _WEBSOCKET.keepalive(_at(_BEHIND_THE_PROXY, port), None, 5.0) == 60
+    assert tunnels == [f'{_BEHIND_THE_PROXY}:{port}']
+    assert f'Host: {_BEHIND_THE_PROXY}:{port}\r\n'.encode() in asked[0]
+
+
+def test_a_probe_reaches_a_server_whose_name_only_the_proxy_resolves(proxy_named_in):
     host, port = _served(_answering(b'HTTP/1.1 403 Forbidden', []))
-    monkeypatch.setenv('ws_proxy', f'http://{proxy_host}:{proxy_port}')
+    tunnels = proxy_named_in('http_proxy', {_BEHIND_THE_PROXY: host})
+    assert _WEBSOCKET.probe(_at(_BEHIND_THE_PROXY, port), None, 5.0) is None
+    assert tunnels == [f'{_BEHIND_THE_PROXY}:{port}']
+
+
+def test_a_tunnel_that_the_proxy_refuses_is_no_answer(proxy_named_in):
+    tunnels = proxy_named_in('http_proxy', {})
+    assert _refusal_of_keepalive(_at(_BEHIND_THE_PROXY, 8000), 5.0) is wire.Refusal.SILENT
+    assert _WEBSOCKET.probe(_at(_BEHIND_THE_PROXY, 8000), None, 5.0) is wire.Refusal.SILENT
+    assert tunnels == [f'{_BEHIND_THE_PROXY}:8000'] * 2
+
+
+def test_the_tls_member_asks_the_proxy_for_its_edge(proxy_named_in):
+    tls = websocket.WebsocketTlsClientWire()
+    tunnels = proxy_named_in('https_proxy', {})
+    with pytest.raises(wire.ConnectRefused) as refused:
+        tls.keepalive(_at(_BEHIND_THE_PROXY, 443), None, 5.0)
+    assert refused.value.refusal is wire.Refusal.SILENT
+    assert tls.probe(_at(_BEHIND_THE_PROXY, 443), None, 5.0) is wire.Refusal.SILENT
+    assert tunnels == [f'{_BEHIND_THE_PROXY}:443'] * 2
+
+
+def test_a_host_that_the_environment_exempts_from_the_proxy_is_dialed_straight(proxy_named_in, monkeypatch):
+    host, port = _served(_answering(b'HTTP/1.1 200 OK', [], _ALIVE), _answering(b'HTTP/1.1 403 Forbidden', []))
+    tunnels = proxy_named_in('http_proxy', {})
+    monkeypatch.setenv('no_proxy', host)
+    assert _WEBSOCKET.keepalive(_at(host, port), None, 5.0) == 60
     assert _WEBSOCKET.probe(_at(host, port), None, 5.0) is None
-    assert via_proxy == []
+    assert tunnels == []
 
 
 def _answer_the_upgrade(conn: socket.socket) -> None:

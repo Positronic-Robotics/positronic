@@ -1,6 +1,6 @@
 [project]
 name = "positronic-wire"
-version = "0.12.12"
+version = "0.12.13"
 description = "The client side of the transports a Positronic inference session runs over"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -8,7 +8,7 @@ license = "Apache-2.0"
 dependencies = []
 
 [project.optional-dependencies]
-websocket = ["websockets>=15.0.1"]
+websocket = ["websockets>=16.0"]
 grpc = ["grpcio"]
 
 [build-system]
