@@ -146,6 +146,33 @@ A Linux service that runs as a user other than the user at the screen shows the 
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
 only the user at the screen has the sound output.
 
+### Contact buzz
+
+With `--contact_force=<newtons>`, the Quest controller of an arm under control buzzes when a contact of the arm starts.
+A contact starts by the force or by the lag.
+
+By the force: the force on the gripper changes by more than `contact_force` within `--contact_window_sec` (0.3 s by
+default), and the change is still at least `contact_force` `--contact_hold_sec` later (0.1 s by default), and does not
+fall below half of `contact_force` in the time between. The force estimate of the
+Franka drifts slowly with the pose and the speed of the arm, so only a fast change counts. When the arm accelerates, the
+estimate changes by about 10 N for a short time, so a change that does not hold gives no buzz. A push that holds gives
+one buzz. A release gives no buzz: it is a change that brings the force nearer to the force before the last contact.
+
+By the lag: a press on a table or a book makes almost no change of the force on a Franka, but the arm stays behind its
+target. So a contact also starts when the target stays `--contact_lag` or more below the arm (0.02 m by default) for
+`--contact_lag_hold_sec` (0.3 s by default), while the arm moves toward the target slower than `--contact_approach`
+(0.025 m/s by default). `--contact_lag_down` is the cosine of the largest angle from straight down to the direction of
+the target (0.9 by default, about 25°). The contact ends after `--contact_lag_hold_sec` with no lag of this kind.
+
+An arm buzzes again only `--contact_gap_sec` after its last buzz by either part (1.5 s by default). No buzz comes for
+`--contact_after_error_sec` after an arm error (1.5 s by default). An arm error is an ERROR status of the arm, or a
+wrench that reads the same for `--contact_frozen_sec` (0.1 s by default). A Franka estimate differs in each reading. A collision stop of the Franka freezes its state for about 0.5 s, and the force
+then starts again near zero. An arm error also clears the force before it, so the drop after a stop gives no buzz.
+
+Each session asks for the wrench and the status of each arm. The driver of each arm must estimate the wrench. The
+Franka driver does, and the YAM driver does not. The service logs each contact with the part that started it, and with
+the change of the force or the lag. Set the values on the rig.
+
 ### Help requests
 
 A run can make the teleop service a helper of a selector, for example the manager of `Dagger`. The base of the
