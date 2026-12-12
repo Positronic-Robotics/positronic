@@ -1,0 +1,63 @@
+"""``RobodojoAdapter``: the client side, between the canonical embodiment contract and RoboDojo's raw per-arm payloads.
+
+The env measures each arm at link 6 of the ARX X5. No model of the X5 gives the frame between link 6 and the gripper
+yet, so the control frame of each arm is the identity, and the embodiment drives the arms with joint commands only.
+"""
+
+from typing import Any
+
+import pimm
+from positronic import geom, keys
+from positronic.eval import keys as eval_keys
+from positronic.simulator.env_server import protocol
+from positronic.simulator.env_server.adapter import WireCommandAdapter
+from positronic.simulator.env_server.arm_observations import arm_observations
+from positronic.simulator.robodojo import keys as robodojo_keys
+
+# The camera of each logical observation: the head camera on its stand, and the camera on each wrist.
+CAMERAS = {
+    keys.EXTERIOR_IMAGE: robodojo_keys.HEAD_CAMERA,
+    keys.WRIST_LEFT_IMAGE: robodojo_keys.LEFT_WRIST_CAMERA,
+    keys.WRIST_RIGHT_IMAGE: robodojo_keys.RIGHT_WRIST_CAMERA,
+}
+
+
+class RobodojoAdapter(WireCommandAdapter):
+    def __init__(self, camera_dict: dict[str, str]):
+        super().__init__(dict.fromkeys(robodojo_keys.ARMS, geom.Transform3D.identity))
+        self._camera_dict = camera_dict  # logical observation name -> the RoboDojo camera name
+
+    def task_params(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {
+                eval_keys.TASK: record[robodojo_keys.RECORD_NAME],
+                robodojo_keys.STEP_LIMIT: record[robodojo_keys.RECORD_STEP_LIMIT],
+                robodojo_keys.EVAL_NUMS: record[robodojo_keys.RECORD_EVAL_NUMS],
+            }
+            for record in records
+        ]
+
+    def _reset_token(self, params: dict[str, Any]) -> Any:
+        return {
+            robodojo_keys.TOKEN_TASK: params[eval_keys.TASK],
+            robodojo_keys.TOKEN_LAYOUT_SET: params[robodojo_keys.LAYOUT_SET],
+            robodojo_keys.TOKEN_LAYOUT: params[robodojo_keys.LAYOUT],
+        }
+
+    def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
+        obs = arm_observations(raw_obs, self.arms, self.grip_arms, self._measure)
+        for logical, camera in self._camera_dict.items():
+            obs[logical] = pimm.shared_memory.NumpySMAdapter.lazy_init(raw_obs[camera], None)
+        return obs
+
+    def privileged(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    def terminal(self, result: dict[str, Any]) -> dict[str, Any] | None:
+        # ``success`` is RoboDojo's verdict. A fault adds its value beside the verdict.
+        if not result[protocol.FRAME_DONE]:
+            return None
+        payload = {eval_keys.SUCCESS: bool(result[protocol.FRAME_SUCCESS])}
+        if protocol.FRAME_FAULT in result:
+            payload[eval_keys.FAULT] = result[protocol.FRAME_FAULT]
+        return payload

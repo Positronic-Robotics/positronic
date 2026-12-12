@@ -1,0 +1,6 @@
+# Requirements that override a package's own, for the RoboDojo env server's environment, passed to `uv pip install
+# --override`.
+#
+# The Isaac Lab fork pins starlette==0.49.1, and Isaac Sim's fastapi==0.115.7 takes starlette<0.46. uv refuses the
+# conflict. RoboDojo's install script installs starlette==0.45.3 with pip after Isaac Lab, so Isaac Sim's bound holds.
+starlette==0.45.3

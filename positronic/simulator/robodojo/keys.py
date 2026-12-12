@@ -1,0 +1,43 @@
+"""The keys of a RoboDojo task record, of the trial params the eval config owns, of a reset token, and the env's
+camera names.
+
+The env server runs in RoboDojo's own interpreter and cannot import positronic, so it reads this module as a
+top-level ``keys`` from its own directory. The eval config reads it as ``positronic.simulator.robodojo.keys``.
+"""
+
+# In a selection: a task name or a list of them, and a dimension of the benchmark (``RECORD_DIMENSION``).
+SELECT_TASK = 'task'
+SELECT_DIMENSION = 'dimension'
+
+# The fields of a task record that the env answers ``tasks`` with.
+RECORD_NAME = 'name'
+# The most actions of an episode. The env ends the episode at this step, as RoboDojo's own eval does.
+RECORD_STEP_LIMIT = 'step_limit'
+# The episodes of RoboDojo's own eval of the task, one layout each, under the field name of RoboDojo's ``_task.yml``.
+RECORD_EVAL_NUMS = 'eval_nums'
+# The dimension of the benchmark that the task tests, such as ``generalization``. None for a task outside them.
+RECORD_DIMENSION = 'dimension'
+
+# The trial params that the task record gives, and the eval config reads.
+STEP_LIMIT = 'robodojo.step_limit'
+EVAL_NUMS = 'robodojo.eval_nums'
+# The trial params that the eval config owns: the layout set (0, 1 or 2) and the layout in that set.
+LAYOUT_SET = 'robodojo.layout_set'
+LAYOUT = 'robodojo.layout'
+
+# The fields of a reset token.
+TOKEN_TASK = 'task'
+TOKEN_LAYOUT_SET = 'layout_set'
+TOKEN_LAYOUT = 'layout'
+
+# The fault of an episode that RoboDojo finds unstable: at reset, the layout fails RoboDojo's stability check; after a
+# step, the task marks the episode unstable. RoboDojo's own eval leaves such a layout out of its count.
+FAULT_UNSTABLE_LAYOUT = 'unstable_layout'
+
+# The arms of the robot, as the wire names them: the prefix of RoboDojo's arm names (``left_arm``, ``right_arm``).
+ARMS = ('left', 'right')
+
+# The cameras RoboDojo renders, as the env's observation names them.
+HEAD_CAMERA = 'cam_head'
+LEFT_WRIST_CAMERA = 'cam_left_wrist'
+RIGHT_WRIST_CAMERA = 'cam_right_wrist'
