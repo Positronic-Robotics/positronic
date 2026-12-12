@@ -443,8 +443,12 @@ or also finishes on that tick. A base that finishes during an intervention ends 
 The selector records these outputs on each step. `positronic.policy.control` holds their names.
 
 - `policy.control.source` names the source that the selector picked at this step, such as `base` or `manager`.
-  The command samples at this step are that source's commands. It is none when a layer gave the rig
-  other commands. A step with a source and no command sample means that the source sent nothing.
+  The command samples at this step are that source's commands. It is `none` when a layer, such as `SwitchHold`
+  ([`dagger/hold.py`](../dagger/hold.py)), gave the rig other commands or no command. A step with a source and no
+  command sample means that the source sent nothing.
+- `policy.control.event` holds a JSON list of `Event`, on a step with an event. A layer writes an event for a fact that
+  the source does not show. A `hold` event names the source whose commands `SwitchHold` keeps from the rig, and the
+  cause.
 - `policy.<source>.<name>` holds the outputs of each source, on each step where the source gives the output.
 - `policy.shadow.<source>.<channel><suffix>` holds the commands of a source that gave commands at this step
   and did not drive. `Serializers.command` makes them plain values with the suffixes of the rig's command signals.
