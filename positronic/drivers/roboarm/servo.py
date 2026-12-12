@@ -107,13 +107,16 @@ class Limit(enum.Flag):
 
 @dataclass(frozen=True)
 class ServoOutput:
-    """The joints to send, their speed and acceleration, the joint goal, and the limits of this tick."""
+    """The joints to send, their speed and acceleration, the joint goal, and the limits of this tick. ``target`` is the
+    pose that the IK stepped toward, in the arm-base frame: the streamed target within the reach and the lead cap, or
+    None in a hold."""
 
     q: np.ndarray
     dq: np.ndarray
     ddq: np.ndarray
     goal: np.ndarray
     limits: Limit
+    target: geom.Transform3D | None = None
 
 
 @dataclass(frozen=True)
@@ -240,13 +243,18 @@ class Servo:
                 clamped = geom.Transform3D(lead, clamped.rotation)
         return clamped, limits
 
-    def _around_axis(self, start: np.ndarray, target: np.ndarray, lead: np.ndarray) -> np.ndarray:
-        """The point ``lead`` on the way from ``start`` to ``target``, moved round the axis in place of across it: as
-        far from ``start`` along an arc about the axis toward the side of ``target``, at the axis radius or farther."""
-        radius = max(self.arm.reach.axis_radius_m, float(np.linalg.norm(start[:2])))
+    @staticmethod
+    def _around_axis(start: np.ndarray, target: np.ndarray, lead: np.ndarray) -> np.ndarray:
+        """The point ``lead`` on the way from ``start`` to ``target``, moved round the axis in place of across it: on
+        the circle of ``start`` about the axis, toward the side of ``target``, an arc as long as the level part of the
+        lead, at the height of ``lead``. A chord is no longer than its arc, so it is no farther from ``start`` than
+        ``lead``, and no nearer to the axis than ``start``."""
+        radius = float(np.linalg.norm(start[:2]))
+        if radius < 1e-9:
+            return lead
         here = float(np.arctan2(start[1], start[0]))
         turn = (float(np.arctan2(target[1], target[0])) - here + np.pi) % (2 * np.pi) - np.pi
-        angle = here + np.sign(turn) * min(abs(turn), float(np.linalg.norm(lead - start)) / radius)
+        angle = here + np.sign(turn) * min(abs(turn), float(np.linalg.norm(lead[:2] - start[:2])) / radius)
         return np.array([radius * np.cos(angle), radius * np.sin(angle), lead[2]])
 
     def _off_axis(self, start: np.ndarray, end: np.ndarray) -> np.ndarray:
@@ -312,7 +320,7 @@ class Servo:
             raise RuntimeError('the servo has not started')
         dt = min(max(now - sent.at, 1e-4), self.tuning.max_catch_up_s)
         if self._target is None or now - self._aimed_at > self.tuning.hold_after_s:
-            limits = Limit.HELD
+            target, limits = None, Limit.HELD
         else:
             target, limits = self._clamped(self._target, self.fk(self._ik))
             limits |= self._ik_step(target, dt, past_reach=bool(limits & Limit.OUT_OF_REACH))
@@ -323,7 +331,7 @@ class Servo:
         if np.any(kept != q):
             dq, ddq = self._state_at(sent, q, dq, ddq, kept, dt)
             q, limits = kept, limits | Limit.OUT_OF_REACH
-        return ServoOutput(q, dq, ddq, goal, limits)
+        return ServoOutput(q, dq, ddq, goal, limits, target)
 
     def _plan(self, sent: _Sent, goal: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Sample at ``dt`` a Ruckig plan from ``sent`` to rest at ``goal``, braked inside the joint range."""

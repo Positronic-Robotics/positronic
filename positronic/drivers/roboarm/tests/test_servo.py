@@ -136,6 +136,17 @@ def test_a_target_on_the_base_axis_from_a_pose_on_it_moves_the_tool_out_to_the_a
     assert np.linalg.norm(servo.fk(outputs[-1].q).translation[:2]) > REACH.axis_radius_m - 1e-3
 
 
+def _axis_streams(start: geom.Transform3D) -> list[list[np.ndarray]]:
+    """Target points held on the axis and near it, and moved from ``start`` across the axis, or over the base, to
+    either side of it, one point a tick."""
+    x, z = start.translation[0], start.translation[2]
+    streams = [[np.array([0.0, 0.0, z])] * 300, [np.array([0.01, 0.02, z])] * 300]
+    for side, rise in ((0.0, 0.0), (0.01, 0.0), (-0.03, 0.0), (0.0, 0.2), (0.02, 0.2)):
+        end = np.array([-x, side, z + rise])
+        streams.append(list(np.linspace([x, 0.0, z], end, 150)) + [end] * 250)
+    return streams
+
+
 @pytest.mark.parametrize('guarded', [False, True], ids=['unguarded', 'shoulder_held'])
 def test_after_each_step_the_site_keeps_the_axis_radius_for_targets_on_and_near_the_axis_and_goes_round_it(guarded):
     def shoulder_held(sent: np.ndarray, goal: np.ndarray) -> np.ndarray:
@@ -143,13 +154,7 @@ def test_after_each_step_the_site_keeps_the_axis_radius_for_targets_on_and_near_
 
     radius = REACH.axis_radius_m
     start = _servo().fk(START)
-    x, z = start.translation[0], start.translation[2]
-    # Held on the axis and near it, and moved across the axis, or over the base, to either side of it
-    streams = [[np.array([0.0, 0.0, z])] * 300, [np.array([0.01, 0.02, z])] * 300]
-    for side, rise in ((0.0, 0.0), (0.01, 0.0), (-0.03, 0.0), (0.0, 0.2), (0.02, 0.2)):
-        end = np.array([-x, side, z + rise])
-        streams.append(list(np.linspace([x, 0.0, z], end, 150)) + [end] * 250)
-    for points in streams:
+    for points in _axis_streams(start):
         servo = _servo()
         servo.start(START, 0.0)
         sites = []
@@ -162,6 +167,25 @@ def test_after_each_step_the_site_keeps_the_axis_radius_for_targets_on_and_near_
             assert np.linalg.norm(servo.fk(out.goal).translation[:2]) >= radius - 1e-9
         if points[-1][0] < 0 and not guarded:
             assert sites[-1][0] < -0.2  # round the axis to the far side
+
+
+def test_a_target_on_or_across_the_axis_leads_the_ik_state_by_the_cap_at_most_and_comes_no_nearer_to_the_axis():
+    tuning, radius = ServoTuning(), REACH.axis_radius_m
+    start = _servo().fk(START)
+    for points in _axis_streams(start):
+        servo = _servo()
+        servo.start(START, 0.0)
+        ik_pose = start
+        for i, point in enumerate(points, start=1):
+            servo.aim(geom.Transform3D(point, start.rotation), i * TICK_S)
+            out = servo.step(i * TICK_S)
+            servo.record_sent(out.q, out, i * TICK_S)
+            assert out.target is not None
+            assert np.linalg.norm(out.target.translation - ik_pose.translation) <= tuning.lead_m + 1e-9
+            assert (ik_pose.rotation.inv * out.target.rotation).angle <= tuning.lead_rad + 1e-9
+            least = min(radius, float(np.linalg.norm(ik_pose.translation[:2])))
+            assert np.linalg.norm(out.target.translation[:2]) >= least - 1e-9
+            ik_pose = servo.fk(out.goal)
 
 
 def test_past_a_reach_wider_than_the_arm_the_arm_keeps_the_grip_and_gives_up_the_point():
