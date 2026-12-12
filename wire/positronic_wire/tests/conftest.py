@@ -4,9 +4,6 @@ from collections.abc import Callable, Mapping
 
 import pytest
 
-# Each variable that names a proxy or exempts a host from one. `websockets` reads them through `urllib.request`.
-_PROXY_VARIABLES = ('ws_proxy', 'wss_proxy', 'socks_proxy', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')
-
 
 def _relay(source: socket.socket, sink: socket.socket) -> None:
     try:
@@ -57,6 +54,10 @@ def _served_proxy(names: Mapping[str, str], asked: list[str]) -> str:
     threading.Thread(target=accept_each, daemon=True).start()
     host, port = listener.getsockname()
     return f'http://{host}:{port}'
+
+
+# Each variable that names a proxy or exempts a host from one. `websockets` reads them through `urllib.request`.
+_PROXY_VARIABLES = ('ws_proxy', 'wss_proxy', 'socks_proxy', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')
 
 
 @pytest.fixture
