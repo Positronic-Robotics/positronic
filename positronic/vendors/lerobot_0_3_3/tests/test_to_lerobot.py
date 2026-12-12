@@ -1,7 +1,10 @@
+import importlib.util
 import pickle
+from importlib import resources
 
 import numpy as np
 import pytest
+from lerobot.configs.train import TRAIN_CONFIG_NAME, TrainPipelineConfig
 
 from pimm.time import RECEIVED_WORLD
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
@@ -91,3 +94,20 @@ def test_export_raises_the_error_of_a_frame_that_does_not_decode(tmp_path):
     broken = Derive(value=lambda episode: Elementwise(episode['value'], lazy_sequence(decode)))
     with pytest.raises(IndexError, match='Could not decode frame 1'):
         EpisodeDictDataset(TransformedDataset(LocalDataset(tmp_path), broken), fps=20)[0]
+
+
+# LeRobot 0.3.3 installs no `torchcodec` on Linux aarch64.
+@pytest.mark.parametrize(('installed', 'backend'), [(True, 'torchcodec'), (False, 'pyav')])
+def test_the_train_config_reads_videos_with_pyav_when_torchcodec_is_absent(monkeypatch, installed, backend):
+    find_spec = importlib.util.find_spec
+    spec = find_spec('json')
+
+    def fake_find_spec(name, *args):
+        if name == 'torchcodec':
+            return spec if installed else None
+        return find_spec(name, *args)
+
+    monkeypatch.setattr(importlib.util, 'find_spec', fake_find_spec)
+    path = resources.files('positronic.vendors.lerobot_0_3_3').joinpath(TRAIN_CONFIG_NAME)
+    config = TrainPipelineConfig.from_pretrained(str(path))
+    assert config.dataset.video_backend == backend
