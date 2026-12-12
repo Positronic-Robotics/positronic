@@ -877,7 +877,6 @@ class _Arm(DriverRun[command.CommandType]):
         self.command_target(out.q, grip, receipt, cap, goal=out.goal)
         taken = cast(Setpoint, self._setpoint).q
         servo.record_sent(taken, out, now)
-        # A joint stream and a blocking move go on from the speed of this step
         self._stream_speeds = (taken - sent) / cap.elapsed
         self._servo_streaming, self._ramping, self._ramped, self._sent_at = True, True, True, now
 
