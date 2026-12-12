@@ -126,12 +126,36 @@ class _Sent:
     at: float
 
 
+class _AxisLimit(mink.Limit):
+    """A QP step moves the site toward the vertical axis of the base by at most ``gain`` of its gap to ``radius``, to
+    first order. A site nearer than ``radius`` comes no nearer."""
+
+    def __init__(self, model: mj.MjModel, site: int, radius: float, gain: float):
+        self._model, self._site, self._radius, self._gain = model, site, radius, gain
+        self._jacobian = np.empty((3, model.nv))
+
+    def compute_qp_inequalities(self, configuration: mink.Configuration, dt: float) -> mink.Constraint:
+        del dt  # the bound is on the step
+        point = configuration.data.site_xpos[self._site]
+        distance = float(np.linalg.norm(point[:2]))
+        if distance < 1e-9:
+            return mink.Constraint()
+        mj.mj_jacSite(self._model, configuration.data, self._jacobian, None, self._site)
+        outward = np.array([point[0], point[1], 0.0]) / distance
+        gap = max(distance - self._radius, 0.0)
+        return mink.Constraint(-(outward @ self._jacobian)[None, :], np.array([self._gain * gap]))
+
+
 class Servo:
     """Moves one arm toward a stream of arm-base poses, one tick at a time."""
 
     _SOLVER = 'daqp'
     # A joint state part below this is zero: Ruckig finds no plan for some states of residues near 1e-14
     _TINY = 1e-9
+    # The halvings of a step that keep the site off the axis: the step keeps all but 2**-12 of the part that keeps it
+    _AXIS_HALVINGS = 12
+    # An IK step closes at most this part of the gap of the site to the axis radius
+    _AXIS_GAIN = 0.5
 
     def __init__(self, arm: ServoModel, tuning: ServoTuning):
         self.arm, self.tuning = arm, tuning
@@ -148,6 +172,7 @@ class Servo:
             mink.VelocityLimit(model, dict.fromkeys(names, tuning.ik_speed_rad_s)),
         ]
         self._site = model.site(arm.site).id
+        self._limits.append(_AxisLimit(model, self._site, arm.reach.axis_radius_m, self._AXIS_GAIN))
         self._jacobian = np.empty((6, model.nv))
         self._weights = np.concatenate([np.ones(3), self._turn_weights(1.0)])[:, None]
         self._otg = ruckig.Ruckig(self._dofs)
@@ -210,7 +235,38 @@ class Servo:
         fraction = min(1.0, self.tuning.lead_m / max(ahead, 1e-12), self.tuning.lead_rad / max(turn, 1e-12))
         if fraction < 1.0:
             clamped, limits = ik_pose.interpolate(clamped, fraction), limits | Limit.LEAD_CAPPED
+            if float(np.linalg.norm(clamped.translation[:2])) < reach.axis_radius_m:
+                lead = self._around_axis(ik_pose.translation, p, clamped.translation)
+                clamped = geom.Transform3D(lead, clamped.rotation)
         return clamped, limits
+
+    def _around_axis(self, start: np.ndarray, target: np.ndarray, lead: np.ndarray) -> np.ndarray:
+        """The point ``lead`` on the way from ``start`` to ``target``, moved round the axis in place of across it: as
+        far from ``start`` along an arc about the axis toward the side of ``target``, at the axis radius or farther."""
+        radius = max(self.arm.reach.axis_radius_m, float(np.linalg.norm(start[:2])))
+        here = float(np.arctan2(start[1], start[0]))
+        turn = (float(np.arctan2(target[1], target[0])) - here + np.pi) % (2 * np.pi) - np.pi
+        angle = here + np.sign(turn) * min(abs(turn), float(np.linalg.norm(lead - start)) / radius)
+        return np.array([radius * np.cos(angle), radius * np.sin(angle), lead[2]])
+
+    def _off_axis(self, start: np.ndarray, end: np.ndarray) -> np.ndarray:
+        """The joints nearest to ``end`` on the line from ``start`` whose site keeps the axis radius of the reach, or
+        comes no nearer to the axis than at ``start``."""
+        least = min(self.arm.reach.axis_radius_m, self._axis_distance(start))
+        if self._axis_distance(end) >= least:
+            return end
+        low, high = 0.0, 1.0
+        for _ in range(self._AXIS_HALVINGS):
+            middle = (low + high) / 2
+            if self._axis_distance(start + middle * (end - start)) >= least:
+                low = middle
+            else:
+                high = middle
+        return start + low * (end - start)
+
+    def _axis_distance(self, q: np.ndarray) -> float:
+        """The distance of the site at the joints ``q`` from the vertical axis of the base."""
+        return float(np.linalg.norm(self.fk(q).translation[:2]))
 
     def _ik_step(self, target: geom.Transform3D, dt: float, past_reach: bool) -> Limit:
         """Take one QP step of the IK state toward ``target``, and return the limits of the new IK state."""
@@ -227,7 +283,7 @@ class Servo:
         velocity = mink.solve_ik(
             config, [self._frame, self._posture], dt, self._SOLVER, damping=self.tuning.damping, limits=self._limits
         )
-        self._ik = np.clip(self._ik + velocity * dt, self.arm.lower, self.arm.upper)
+        self._ik = self._off_axis(self._ik, np.clip(self._ik + velocity * dt, self.arm.lower, self.arm.upper))
         limits = Limit.NONE
         margin = self.tuning.limit_margin_rad + 1e-3
         if np.any((self._ik <= self.arm.lower + margin) | (self._ik >= self.arm.upper - margin)):
@@ -248,7 +304,9 @@ class Servo:
 
     def step(self, now: float, guard: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None) -> ServoOutput:
         """One tick: the joints to send now. ``guard`` takes the joints sent last and the joint goal, and gives the
-        goal that the guards of the driver let through."""
+        goal that the guards of the driver let through. The site keeps the axis radius of the reach, or comes no
+        nearer to the axis than before, after each part of the step: the clamp, the lead cap, the IK step, the guard,
+        and the Ruckig sample with its range brake. A hold runs the last two."""
         sent = self._sent
         if sent is None:
             raise RuntimeError('the servo has not started')
@@ -258,8 +316,13 @@ class Servo:
         else:
             target, limits = self._clamped(self._target, self.fk(self._ik))
             limits |= self._ik_step(target, dt, past_reach=bool(limits & Limit.OUT_OF_REACH))
-        goal = self._ik if guard is None else guard(sent.q, self._ik)
+        goal = self._ik if guard is None else self._off_axis(sent.q, guard(sent.q, self._ik))
         q, dq, ddq = self._plan(sent, goal, dt)
+        # A plan between two joint states off the axis can pass near it
+        kept = self._off_axis(sent.q, q)
+        if np.any(kept != q):
+            dq, ddq = self._state_at(sent, q, dq, ddq, kept, dt)
+            q, limits = kept, limits | Limit.OUT_OF_REACH
         return ServoOutput(q, dq, ddq, goal, limits)
 
     def _plan(self, sent: _Sent, goal: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -306,20 +369,29 @@ class Servo:
         braked_ddq = np.where(at_rest, 0.0, braking)
         return np.where(over, braked_q, q), np.where(over, braked_dq, dq), np.where(over, braked_ddq, ddq)
 
+    def _state_at(
+        self, sent: _Sent, q: np.ndarray, dq: np.ndarray, ddq: np.ndarray, taken: np.ndarray, elapsed: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The speed and acceleration at the joints ``taken`` in place of ``q``, of the speed ``dq`` and the
+        acceleration ``ddq``, ``elapsed`` s after ``sent``. The speed of a changed joint changes by the mean speed that
+        the change took off the step, and the acceleration stays; the joint rests where that speed turns back against
+        the step. The next step then changes the mean speed of the step taken by no more than the acceleration limit
+        allows."""
+        cut = taken != q
+        if elapsed > 0:
+            top = self.arm.motion.speed
+            speed = np.clip(dq + (taken - q) / elapsed, -top, top)
+            rest = cut & (speed * (taken - sent.q) <= 0)
+        else:
+            speed, rest = dq, cut
+        return np.where(rest, 0.0, speed), np.where(rest, 0.0, ddq)
+
     def record_sent(self, q: np.ndarray, out: ServoOutput, now: float) -> None:
-        """Keep the joints ``q`` that the arm was sent for ``out``. The speed of a joint that a guard of the driver
-        changed changes by the mean speed that the guard took off the step, and the acceleration stays; the joint
-        rests where that speed turns back against the step. The next step then changes the mean speed of the step
-        taken by no more than the acceleration limit allows."""
+        """Keep the joints ``q`` that the arm was sent for ``out``; a joint that a guard of the driver changed goes on
+        at the state that ``_state_at`` gives."""
         q = np.asarray(q, dtype=np.float64)
         sent = self._sent
         if sent is None:
             raise RuntimeError('the servo has not started')
-        elapsed, cut = now - sent.at, q != out.q
-        if elapsed > 0:
-            top = self.arm.motion.speed
-            speed = np.clip(out.dq + (q - out.q) / elapsed, -top, top)
-            rest = cut & (speed * (q - sent.q) <= 0)
-        else:
-            speed, rest = out.dq, cut
-        self._sent = _Sent(q.copy(), np.where(rest, 0.0, speed), np.where(rest, 0.0, out.ddq), now)
+        dq, ddq = self._state_at(sent, out.q, out.dq, out.ddq, q, now - sent.at)
+        self._sent = _Sent(q.copy(), dq, ddq, now)

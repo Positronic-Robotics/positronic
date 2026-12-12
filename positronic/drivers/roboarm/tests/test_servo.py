@@ -2,6 +2,7 @@ import dataclasses
 
 import mujoco as mj
 import numpy as np
+import pytest
 
 from positronic import geom
 from positronic.drivers.roboarm.servo import Limit, Motion, Reach, Servo, ServoModel, ServoOutput, ServoTuning
@@ -133,6 +134,34 @@ def test_a_target_on_the_base_axis_from_a_pose_on_it_moves_the_tool_out_to_the_a
     outputs = _stream(servo, target, 2.0, start=np.zeros(6))
     assert outputs[-1].limits & Limit.OUT_OF_REACH
     assert np.linalg.norm(servo.fk(outputs[-1].q).translation[:2]) > REACH.axis_radius_m - 1e-3
+
+
+@pytest.mark.parametrize('guarded', [False, True], ids=['unguarded', 'shoulder_held'])
+def test_after_each_step_the_site_keeps_the_axis_radius_for_targets_on_and_near_the_axis_and_goes_round_it(guarded):
+    def shoulder_held(sent: np.ndarray, goal: np.ndarray) -> np.ndarray:
+        return np.where(np.arange(6) == 1, sent, goal)
+
+    radius = REACH.axis_radius_m
+    start = _servo().fk(START)
+    x, z = start.translation[0], start.translation[2]
+    # Held on the axis and near it, and moved across the axis, or over the base, to either side of it
+    streams = [[np.array([0.0, 0.0, z])] * 300, [np.array([0.01, 0.02, z])] * 300]
+    for side, rise in ((0.0, 0.0), (0.01, 0.0), (-0.03, 0.0), (0.0, 0.2), (0.02, 0.2)):
+        end = np.array([-x, side, z + rise])
+        streams.append(list(np.linspace([x, 0.0, z], end, 150)) + [end] * 250)
+    for points in streams:
+        servo = _servo()
+        servo.start(START, 0.0)
+        sites = []
+        for i, point in enumerate(points, start=1):
+            servo.aim(geom.Transform3D(point, start.rotation), i * TICK_S)
+            out = servo.step(i * TICK_S, shoulder_held if guarded else None)
+            servo.record_sent(out.q, out, i * TICK_S)
+            sites.append(servo.fk(out.q).translation)
+            assert np.linalg.norm(sites[-1][:2]) >= radius - 1e-9
+            assert np.linalg.norm(servo.fk(out.goal).translation[:2]) >= radius - 1e-9
+        if points[-1][0] < 0 and not guarded:
+            assert sites[-1][0] < -0.2  # round the axis to the far side
 
 
 def test_past_a_reach_wider_than_the_arm_the_arm_keeps_the_grip_and_gives_up_the_point():
