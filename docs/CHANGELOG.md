@@ -48,6 +48,9 @@ This release publishes `positronic-model-server` 0.3.20, and `positronic` requir
 ### Core
 - `Rotation.__call__` of `positronic.geom` rotates a 3-vector with float arithmetic in place of two `np.cross` calls. The result is the same to the bit, and a call takes about 1 µs in place of about 28 µs. So `Transform3D` calls get faster too ([#1702](https://github.com/Positronic-Robotics/positronic/pull/1702))
 
+### Datasets
+- `positronic.cfg.dataset_writer.libx264_veryfast` writes each video stream with libx264 at the `veryfast` preset on one thread (`positronic.cfg.video_encoder.libx264_veryfast`), for a host with no hardware encoder. On 720p camera streams it takes about a third of the CPU time of the libx264 defaults
+
 ## [0.4.14] - 2026-12-10
 
 This release publishes `positronic-platform-client` 0.47.54, and `positronic` requires that version. A `TaskRef` accepts the task id of a simulator catalogue. `eval_vocabulary.verdict.verdict_of` returns the verdict that counts for an episode. A remote run stops before the first command when the rollout lacks an observation that its server needs, and the policy gets the workspace box of each arm in each observation. A websocket session stays open when its server does not answer a ping. A MolmoSpaces eval runs sets of episodes with settings of their own, and a RoboLab eval takes a robot from another package. A guard keeps the Franka, Trossen and YAM arms in a workspace box, and the Trossen WidowX AI arm has a driver. The yambox station can run with RealSense D405 cameras. The WebXR server takes data only from a paired client. The LeRobot and Lance exports keep the last step of each episode.
