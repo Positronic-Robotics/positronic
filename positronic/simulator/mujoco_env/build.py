@@ -33,9 +33,6 @@ ROOT = 'root'  # the body of the robot's frame
 GRIPPER_PREFIX = 'gripper/'
 CAMERA_PREFIX = 'camera/'
 HOME = 'home'  # the keyframe of an arm or gripper model that gives where its joints start
-# The naming rules of the spec, which the name problems give.
-_MODEL_NAME = 'the spec gives a name in the model file, before the prefix'
-_SCENE_NAME = 'the spec gives the full name in the built scene, with the prefix'
 
 
 @dataclass(frozen=True)
@@ -205,6 +202,9 @@ def _grip_problems(models: _Models, grip: str, where: str) -> Iterator[str]:
         yield f'{where}: the actuator {grip!r} has no control range, and a grip scales onto that range'
 
 
+_MODEL_NAME = 'the spec gives a name in the model file, before the prefix'
+
+
 def _model_problems(spec: robot_spec.DataSpec, entry: mujoco_spec.MujocoModel, models: _Models) -> Iterator[str]:
     engine = mujoco_spec.ENGINE
     if entry.gripper is not None and _Part.ARM not in models.holders(mujoco.mjtObj.mjOBJ_SITE, entry.gripper.attach_to):
@@ -278,6 +278,9 @@ def _full_names(spec: robot_spec.DataSpec, entry: mujoco_spec.MujocoModel, scene
     prefixes = (p for prefix in arms for p in (prefix, prefix + GRIPPER_PREFIX))
     found = [repr(full) for full in dict.fromkeys(p + name for p in prefixes) if scene.body(full) is not None]
     return f', such as {" or ".join(found)}' if found else ''
+
+
+_SCENE_NAME = 'the spec gives the full name in the built scene, with the prefix'
 
 
 def _add_cameras(spec: robot_spec.DataSpec, entry: mujoco_spec.MujocoModel, name: str, scene: mujoco.MjSpec) -> None:
