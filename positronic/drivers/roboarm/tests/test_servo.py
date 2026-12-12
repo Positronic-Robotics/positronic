@@ -2,7 +2,6 @@ import dataclasses
 
 import mujoco as mj
 import numpy as np
-import pytest
 
 from positronic import geom
 from positronic.drivers.roboarm.servo import Limit, Motion, Reach, Servo, ServoModel, ServoOutput, ServoTuning
@@ -40,25 +39,15 @@ ARM = """
   </worldbody>
 </mujoco>
 """
-# ARM with every link along the vertical axis of the base at zero joints
-UPRIGHT_ARM = (
-    ARM
-    .replace('fromto="0 0 0 0.25 0 0"', 'fromto="0 0 0 0 0 0.25"')
-    .replace('pos="0.25 0 0"', 'pos="0 0 0.25"')
-    .replace('fromto="0 0 0 0.1 0 0"', 'fromto="0 0 0 0 0 0.1"')
-    .replace('pos="0.1 0 0" zaxis="1 0 0"', 'pos="0 0 0.1"')
-)
-REACH = Reach(center=np.array([0.0, 0.0, 0.1]), radius_m=0.5, axis_radius_m=0.05, wrist_offset=np.array([0, 0, 0.1]))
+REACH = Reach(center=np.array([0.0, 0.0, 0.1]), radius_m=0.5, wrist_offset=np.array([0, 0, 0.1]))
 TICK_S = 0.01
 START = np.array([0.0, 0.3, 0.5, 0.8, 0.0, 0.0])  # the tool points down
 SPEED, ACCEL, JERK = np.pi, 12.0, 1000.0
 
 
-def _servo(
-    reach: Reach = REACH, joint_range: tuple[int, float, float] | None = None, arm: str = ARM, **tuning
-) -> Servo:
-    """A servo of ``arm``, with ``joint_range`` as (joint index, lower, upper) in place of the range of one joint."""
-    model = mj.MjModel.from_xml_string(arm)
+def _servo(reach: Reach = REACH, joint_range: tuple[int, float, float] | None = None, **tuning) -> Servo:
+    """A servo of ARM, with ``joint_range`` as (joint index, lower, upper) in place of the range of one joint."""
+    model = mj.MjModel.from_xml_string(ARM)
     if joint_range is not None:
         model.jnt_range[joint_range[0]] = joint_range[1:]
     motion = Motion(np.full(6, SPEED), np.full(6, ACCEL), np.full(6, JERK))
@@ -126,16 +115,6 @@ def test_a_target_out_of_reach_stops_the_arm_at_the_nearest_pose_with_the_grip_k
     assert abs(q[-1, 0] - START[0]) < 0.05  # the pan joint does not turn the arm to another posture
 
 
-def test_a_target_on_the_base_axis_from_a_pose_on_it_moves_the_tool_out_to_the_axis_radius():
-    servo = _servo(arm=UPRIGHT_ARM)
-    pose = servo.fk(np.zeros(6))
-    assert not np.any(pose.translation[:2])
-    target = geom.Transform3D(pose.translation - np.array([0.0, 0.0, 0.2]), pose.rotation)
-    outputs = _stream(servo, target, 2.0, start=np.zeros(6))
-    assert outputs[-1].limits & Limit.OUT_OF_REACH
-    assert np.linalg.norm(servo.fk(outputs[-1].q).translation[:2]) > REACH.axis_radius_m - 1e-3
-
-
 def _axis_streams(start: geom.Transform3D) -> list[list[np.ndarray]]:
     """Target points held on the axis and near it, and moved from ``start`` across the axis, or over the base, to
     either side of it, one point a tick."""
@@ -147,45 +126,39 @@ def _axis_streams(start: geom.Transform3D) -> list[list[np.ndarray]]:
     return streams
 
 
-@pytest.mark.parametrize('guarded', [False, True], ids=['unguarded', 'shoulder_held'])
-def test_after_each_step_the_site_keeps_the_axis_radius_for_targets_on_and_near_the_axis_and_goes_round_it(guarded):
-    def shoulder_held(sent: np.ndarray, goal: np.ndarray) -> np.ndarray:
-        return np.where(np.arange(6) == 1, sent, goal)
-
-    radius = REACH.axis_radius_m
+def test_targets_on_near_and_across_the_base_axis_keep_the_motion_limits_and_a_held_one_is_reached():
     start = _servo().fk(START)
     for points in _axis_streams(start):
         servo = _servo()
-        servo.start(START, 0.0)
-        sites = []
-        for i, point in enumerate(points, start=1):
-            servo.aim(geom.Transform3D(point, start.rotation), i * TICK_S)
-            out = servo.step(i * TICK_S, shoulder_held if guarded else None)
-            servo.record_sent(out.q, out, i * TICK_S)
-            sites.append(servo.fk(out.q).translation)
-            assert np.linalg.norm(sites[-1][:2]) >= radius - 1e-9
-            assert np.linalg.norm(servo.fk(out.goal).translation[:2]) >= radius - 1e-9
-        if points[-1][0] < 0 and not guarded:
-            assert sites[-1][0] < -0.2  # round the axis to the far side
+        sent = np.array([START] + [o.q for o in _points_stream(servo, points, start.rotation)])
+        speed = np.diff(sent, axis=0) / TICK_S
+        assert np.all(sent >= servo.arm.lower - 1e-9) and np.all(sent <= servo.arm.upper + 1e-9)
+        assert np.max(np.abs(speed)) <= SPEED + 1e-6
+        assert np.max(np.abs(np.diff(speed, axis=0) / TICK_S)) <= ACCEL + 1e-6
+        if np.all(points[0] == points[-1]):
+            assert np.linalg.norm(servo.fk(sent[-1]).translation - points[-1]) < 1e-3
 
 
-def test_a_target_on_or_across_the_axis_leads_the_ik_state_by_the_cap_at_most_and_comes_no_nearer_to_the_axis():
-    tuning, radius = ServoTuning(), REACH.axis_radius_m
-    start = _servo().fk(START)
-    for points in _axis_streams(start):
+def _points_stream(servo: Servo, points: list[np.ndarray], rotation: geom.Rotation) -> list[ServoOutput]:
+    """Tick ``servo`` from START at 100 Hz toward one point of ``points`` a tick, at ``rotation``."""
+    servo.start(START, 0.0)
+    outputs = []
+    for i, point in enumerate(points, start=1):
+        servo.aim(geom.Transform3D(point, rotation), i * TICK_S)
+        outputs.append(servo.step(i * TICK_S))
+        servo.record_sent(outputs[-1].q, outputs[-1], i * TICK_S)
+    return outputs
+
+
+def test_an_arm_that_starts_near_the_base_axis_reaches_targets_away_from_it():
+    near_axis = np.array([0.0, -0.2, 1.468, 0.303, 0.0, 0.0])  # the tool points down, 1.5 cm from the axis
+    start = _servo().fk(near_axis)
+    assert np.linalg.norm(start.translation[:2]) < 0.02
+    for shift in ((0.25, 0.0, 0.15), (0.0, 0.25, 0.15)):
         servo = _servo()
-        servo.start(START, 0.0)
-        ik_pose = start
-        for i, point in enumerate(points, start=1):
-            servo.aim(geom.Transform3D(point, start.rotation), i * TICK_S)
-            out = servo.step(i * TICK_S)
-            servo.record_sent(out.q, out, i * TICK_S)
-            assert out.target is not None
-            assert np.linalg.norm(out.target.translation - ik_pose.translation) <= tuning.lead_m + 1e-9
-            assert (ik_pose.rotation.inv * out.target.rotation).angle <= tuning.lead_rad + 1e-9
-            least = min(radius, float(np.linalg.norm(ik_pose.translation[:2])))
-            assert np.linalg.norm(out.target.translation[:2]) >= least - 1e-9
-            ik_pose = servo.fk(out.goal)
+        target = geom.Transform3D(start.translation + np.array(shift), start.rotation)
+        outputs = _stream(servo, target, 3.0, start=near_axis)
+        assert np.linalg.norm(servo.fk(outputs[-1].q).translation - target.translation) < 1e-3
 
 
 def test_past_a_reach_wider_than_the_arm_the_arm_keeps_the_grip_and_gives_up_the_point():
