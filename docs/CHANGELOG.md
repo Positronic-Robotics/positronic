@@ -4,6 +4,7 @@
 
 ### Hardware
 - `DROID_WRIST_CAMERA` puts the wrist camera 0.05 m on the -x side of the FR3 link7, where the camera of a DROID wrist mount is. Before, the guard put it on the +x side, as the MolmoSpaces DROID robot model does. So a folded wrist that turns link7 +x toward the forearm brought the model camera within 5 mm of link5, and the guard held each joint move from that pose, the home move too. At that pose the camera is now 90 mm from link5. At the nominal pose it is 25 mm from the nearest arm link.
+- `ZedUvcCamera` (`positronic.drivers.camera.zed_uvc`) runs a ZED stereo camera in plain USB video mode, with no ZED SDK and no GPU. It finds the camera by its serial in sysfs, opens the side-by-side YUYV stream, and sends the left image, rectified on the CPU from the factory calibration file `SN<serial>.conf` in `/usr/local/zed/settings`. `Rectification` and `YuvToRgb` (`positronic.drivers.camera.zed_calibration`) set the distortion model, the stereo rotation, the output focal length and the colour conversion. Each open sets the image settings that the ZED SDK documents as its defaults. `V4l2Camera` is the base of `LinuxVideo` and `ZedUvcCamera`, and takes V4L2 controls to set at each open
 
 ## [0.4.15] - 2026-12-14
 
