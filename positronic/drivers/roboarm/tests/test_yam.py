@@ -3873,6 +3873,20 @@ def test_the_state_gives_the_temperature_of_each_motor(rig):
     np.testing.assert_array_equal(entries[keys.MOTOR_TEMP_ROTOR_SUFFIX], np.arange(40.0, 47.0))
 
 
+def test_the_state_gives_the_distance_of_the_joint_nearest_its_limit(rig):
+    rig.ready()
+    near_wrist_limit = RAISED + np.array([0.0, 0.0, 0.0, 0.0, 1.4, 0.0])
+    rig.commands.push(command.JointPosition(near_wrist_limit))
+    rig.tick(1.0)
+
+    state = _last(rig.states)
+    # Joint 5 at 1.4 rad is the nearest to a limit: its upper limit of 90 degrees
+    assert state.joint_limit_margin == pytest.approx(I2RT_YAM_RANGES[4, 1] - state.q[4], abs=1e-5)
+    assert state.joint_limit_margin == pytest.approx(np.pi / 2 - 1.4, abs=0.005)
+    entries = Serializers.robot_state(state)
+    np.testing.assert_array_equal(entries[keys.JOINT_LIMIT_MARGIN_SUFFIX], [state.joint_limit_margin])
+
+
 def test_the_state_of_a_chain_that_reads_no_temperatures_gives_none():
     rig = Rig(driver=yam.Robot(connect=lambda channel, sim, compensation: yam._FakeYam()))
     rig.ready()

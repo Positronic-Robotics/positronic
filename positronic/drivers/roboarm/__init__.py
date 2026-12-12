@@ -160,6 +160,19 @@ class State(ABC):
         """The temperatures of the motors of the arm; None where its motors report none."""
         return None
 
+    # rules-allow: widened-contract — each arm has joint limits; an arm whose driver does not report the margin has
+    # none, as ee_wrench
+    @property
+    def joint_limit_margin(self) -> float | None:
+        """The least distance in radians of a measured joint to the limit that the driver holds it in; negative past
+        the limit. None where the driver reports none."""
+        return None
+
+
+def joint_limit_margin(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> float:
+    """The ``State.joint_limit_margin`` of the joints ``q`` in the limits ``lower`` and ``upper``."""
+    return float(np.min(np.minimum(q - lower, upper - q)))
+
 
 @dataclass(frozen=True)
 class Setpoint:

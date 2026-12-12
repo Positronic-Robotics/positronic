@@ -62,6 +62,8 @@ class Serializers:
             }
         if (temperatures := state.motor_temperatures) is not None:
             entries |= {keys.MOTOR_TEMP_MOS_SUFFIX: temperatures.mos, keys.MOTOR_TEMP_ROTOR_SUFFIX: temperatures.rotor}
+        if (margin := state.joint_limit_margin) is not None:
+            entries[keys.JOINT_LIMIT_MARGIN_SUFFIX] = np.array([margin])
         return entries
 
     @staticmethod

@@ -78,6 +78,7 @@
     <script type="module">
         import { PANEL_MODE, WebXRVideoPlayer } from './video-player.js';
         import { bendQuestTrigger } from './quest-trigger.js';
+        import { pulseHands } from './limit-buzz.js';
         import { PressCounter, controllerInFrame, countPresses } from './press-count.js';
         import { controllerSample, startXRApp, withPairingKey } from '/core.js';
 
@@ -85,7 +86,7 @@
         const ROUTES = { state: '/state', input: '/input' };
         const STATE_FIELD = {
           phase: 'phase', control: 'control', cameras: 'cameras', live: 'live', shown: 'shown', chosen: 'chosen',
-          tracked: 'tracked',
+          tracked: 'tracked', cued: 'cued',
         };
         // The fields of an input: the camera of the headset, a name or null for the camera of the session; whether
         // the view comes with no camera image, so that the clear panel shows only the text; and whether it comes with
@@ -117,6 +118,8 @@
         let cameraHeld = false;
         // The press count of the left stick that the page acted on
         let recenterPresses = 0;
+        // The hands that the next XR frame pulses: the hands of the cued arms at the last read of the page state
+        let pulseDue = [];
         // The last page state, for the camera that a Y press shows next
         let lastState = {};
 
@@ -226,6 +229,10 @@
           recenterPresses = stickPresses;
           // three.js draws in its own reference space (`local-floor`), so the panel takes the head in that space
           if (videoPlayer) videoPlayer.placeInFrame(renderer.xr, frame);
+          if (pulseDue.length > 0) {
+            pulseHands(session, pulseDue);
+            pulseDue = [];
+          }
           return controllers;
         }
 
@@ -311,6 +318,7 @@
             const response = await fetch(ROUTES.state, { cache: 'no-store' });
             if (response.ok) {
               lastState = await response.json();
+              pulseDue = lastState[STATE_FIELD.cued] || [];
               showCameras(lastState);
               showControllerData(lastState);
             }

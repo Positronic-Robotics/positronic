@@ -122,7 +122,10 @@ slider, so a closed gripper does not close again at the next Control.
 The Quest shows the phase, the task and the control state on its video. While a trial waits for Ready, the video shows
 no task. From Ready to the first frame request of the run, the video shows "Trial starting: waiting for the robot" and
 no control state. The control state of an arm is on green while control is on, and on yellow while it is off. The window
-on the laptop shows the same state, and the control state.
+on the laptop shows the same state, and the control state. In a session with a `limit_cue_deg`, the control state of an
+arm under control says "near a limit" on orange while the lead cap holds its target, or while one of its joints is
+within `limit_cue_deg` of its limit. At each read of the page state (each 0.5 s), the headset page also gives a light
+pulse to the controller of that arm.
 
 The page sends controller data only in VR, so outside VR a press of B does nothing. `tracked` in `GET /status` of the
 window and in the page state is false when no controller data came in the silence limit (0.5 s). While a trial waits
@@ -369,6 +372,7 @@ one service serves runs with different parameters. A parameter that the run does
 | `video_fps` | the frame rate that the H.264 encoder spreads `video_bitrate` over | 30 |
 | `hand_cutoff_hz` | the cutoff of a first-order low-pass filter on the pose of each controller that drives an arm, in Hz, or `None` for no filter. A cutoff `f` lags the hand by `1 / (2 pi f)` s: 32 ms at 5 Hz. The filter acts only while control of the arm is on | `None` |
 | `lead_cap_m`, `lead_cap_deg` | the cap on how far the target of an arm leads the pose of the arm: a shift in metres and a turn in degrees, for example `0.04` and `15`. `None` caps that part not at all. A target past the cap stays at the cap, on the way from the pose of the arm to the target. So the arm does not chase a target out of its reach, and it follows the hand again when the target comes back into the cap. A fast move of the hand can also reach the cap, and the arm then follows the move at the cap | `None` |
+| `limit_cue_deg` | the joint limit margin, in degrees, of the limit cue, for example `10`, or `None` for no cue. The cue marks an arm under control while the lead cap holds its target, or while one of its joints is within this margin of its limit (see [Controls](#controls)). The client sends the joint limit margin of each arm (`robot_state.joint_limit_margin`). Only the YAM driver reports it, so a session with a cue on another arm fails at its first frame | `None` |
 
 `positronic.teleop.protocol.session_query` builds the query. In `positronic.cfg.policy`, `teleop_query` is the query
 of `teleop` and `teleop_network`, and `teleop_collect_query`, `teleop_molmo_query` and `teleop_yam_query` are the
