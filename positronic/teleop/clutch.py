@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
@@ -75,6 +76,33 @@ class Tracker:
         shift = axes(tracker_pos.translation - start.translation)
         turn = axes * tracker_pos.rotation * start.rotation.inv * axes.inv
         return geom.Transform3D(self._robot_start.translation + shift, turn * self._robot_start.rotation)
+
+
+@dataclass(frozen=True)
+class LeadCap:
+    """How far a target may lead the robot pose: a shift of ``shift_m`` metres and a turn of ``turn_rad`` radians.
+    ``None`` caps that part not at all."""
+
+    shift_m: float | None = None
+    turn_rad: float | None = None
+
+    def __post_init__(self) -> None:
+        for name, cap in (('shift_m', self.shift_m), ('turn_rad', self.turn_rad)):
+            if cap is not None:
+                check_finite_positive(cap, name)
+
+    def hold(self, target: geom.Transform3D, robot: geom.Transform3D) -> geom.Transform3D:
+        """``target``, with its shift and its turn from ``robot`` each held at the cap, on the way to ``target``."""
+        translation, rotation = target.translation, target.rotation
+        if self.shift_m is not None:
+            distance = float(np.linalg.norm(translation - robot.translation))
+            if distance > self.shift_m:
+                translation = robot.translation + self.shift_m / distance * (translation - robot.translation)
+        if self.turn_rad is not None:
+            angle = (robot.rotation.inv * rotation).angle
+            if angle > self.turn_rad:
+                rotation = robot.rotation.interpolate(rotation, self.turn_rad / angle)
+        return geom.Transform3D(translation, rotation)
 
 
 class HandFilter:

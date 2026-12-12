@@ -1163,6 +1163,8 @@ def test_a_session_query_refuses_a_wrong_value_or_an_unknown_parameter():
         session_query(video_fps=2.5)
     with pytest.raises(ValueError, match='hand_cutoff_hz must be finite and positive'):
         session_query(hand_cutoff_hz=0)
+    with pytest.raises(ValueError, match='lead_cap_deg must be finite and positive'):
+        session_query(lead_cap_m=0.04, lead_cap_deg=0)
     with pytest.raises(TypeError, match='warm_up'):
         session_query(warm_up=True)
     assert session_query(operator_position=None, cameras=[keys.WRIST_IMAGE]) == (
@@ -1562,6 +1564,33 @@ def test_two_presses_of_a_between_two_samples_take_control_again_from_the_new_pl
     reply = connection.frame(FRAME_REQUEST)
     assert service.state().control
     np.testing.assert_allclose(reply[ACTION][:3], OBS[keys.EE_POSE][:3], atol=1e-6)
+
+
+def _action_pose(element: dict) -> geom.Transform3D:
+    return geom.Transform3D.from_vector(np.asarray(element[ACTION][:7]), geom.Rotation.Representation.QUAT)
+
+
+def test_a_session_with_a_lead_cap_holds_each_target_at_the_cap_from_the_pose_of_the_arm(service, socket_path, connect):
+    query = session_query(lead_cap_m=0.04, lead_cap_deg=15.0)
+    connection = _readied_connection(service, socket_path, connect, query)
+    _press_a(service, connection)
+    # The hand goes 20 cm and 1 rad from where control came on, far past the reach of the arm
+    far = geom.Transform3D(HAND.translation + [0.0, 0.0, 0.2], geom.Rotation.from_rotvec(np.array([0.0, 0.0, 1.0])))
+    service.take_sample({webxr.RIGHT: far}, {webxr.RIGHT: _buttons()})
+
+    held = _action_pose(connection.frame(FRAME_REQUEST))
+    reached = {**FRAME_REQUEST, protocol.EE_POSE: held.as_vector(geom.Rotation.Representation.QUAT)}
+    next_held = _action_pose(connection.frame(reached))
+    _take(service, _buttons())
+    back = _action_pose(connection.frame(reached))
+
+    assert np.linalg.norm(held.translation - ROBOT_POSE.translation) == pytest.approx(0.04)
+    assert (ROBOT_POSE.rotation.inv * held.rotation).angle == pytest.approx(np.radians(15.0))
+    # The arm reached the held target, and the next target leads it by the cap again
+    assert np.linalg.norm(next_held.translation - held.translation) == pytest.approx(0.04)
+    assert (held.rotation.inv * next_held.rotation).angle == pytest.approx(np.radians(15.0))
+    # The hand came back to where control came on, which is within the cap: the target is there at once
+    np.testing.assert_allclose(back.as_vector(geom.Rotation.Representation.QUAT), OBS[keys.EE_POSE], atol=1e-9)
 
 
 def test_a_frame_with_no_sample_within_the_silence_limit_has_no_pose_and_turns_control_off(
