@@ -158,6 +158,9 @@ class PixelFormat(enum.Enum):
     MJPEG = 'MJPG'
 
 
+CONTROL_NAMES = ('brightness', 'contrast', 'saturation', 'hue', 'sharpness', 'gamma', 'white_balance_automatic')
+
+
 class FakeDevice:
     """A V4L2 device that sends ``frame`` at each read, ``size`` wide and high."""
 
@@ -165,6 +168,7 @@ class FakeDevice:
         self.path, self.frame, self.size = path, frame, size
         self.info = types.SimpleNamespace(buffers=['capture'])
         self.format: tuple | None = None
+        self.controls = {name: types.SimpleNamespace(value=None) for name in CONTROL_NAMES}
 
     def open(self) -> None:
         pass
@@ -243,6 +247,35 @@ def test_the_camera_opens_the_capture_node_of_its_serial_at_the_side_by_side_siz
     (device,) = opened
     assert device.path == '/dev/video7'
     assert device.format == ('capture', 2 * WIDTH, HEIGHT, 'YUYV')
+
+
+def test_each_open_sets_the_image_settings_that_the_sdk_documents_as_its_defaults(monkeypatch):
+    camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    _first_image(camera)
+
+    (device,) = opened
+    assert {name: control.value for name, control in device.controls.items()} == {
+        'brightness': 4,
+        'contrast': 4,
+        'saturation': 4,
+        'hue': 0,
+        'sharpness': 4,
+        'gamma': 8,
+        'white_balance_automatic': 1,
+    }
+
+
+def test_a_camera_without_a_control_that_it_must_set_holds_a_camera_fault_that_names_the_control(monkeypatch):
+    camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    camera.controls = (*camera.controls, ('zoom_absolute', 2))
+    clock, frames = MockClock(), RecordingEmitter()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    next(camera.run(StopFlag(), clock))
+
+    (error,) = [data for _, data in frames.emitted]
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.CAMERA
+    assert 'Control zoom_absolute does not take 2' in str(error)
 
 
 def test_the_image_is_the_left_half_of_the_frame_at_the_size_of_one_sensor(monkeypatch):

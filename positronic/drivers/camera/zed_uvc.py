@@ -31,6 +31,18 @@ logger = logging.getLogger(__name__)
 
 STEREOLABS_VENDOR_ID = '2b03'
 
+# The image settings that the ZED SDK documents as its defaults, as V4L2 controls. A camera powers on with gamma 100
+# and sharpness 0, and keeps the values of the last open.
+ZED_SDK_IMAGE_SETTINGS: tuple[tuple[str | int, int], ...] = (
+    ('brightness', 4),
+    ('contrast', 4),
+    ('saturation', 4),
+    ('hue', 0),
+    ('sharpness', 4),
+    ('gamma', 8),
+    ('white_balance_automatic', 1),
+)
+
 
 def _capture_node(video_device: Path) -> Path | None:
     """The capture node of a UVC device: of its two nodes, the one with index 0. The other sends metadata."""
@@ -59,7 +71,7 @@ class ZedUvcCamera(V4l2Camera):
     """A ZED stereo camera in plain USB video mode, which needs no ZED SDK and no GPU.
 
     The camera sends both images side by side in YUYV. The driver sends the left image, rectified on the CPU from the
-    factory calibration file ``SN<serial>.conf`` in ``calibration_dir``.
+    factory calibration file ``SN<serial>.conf`` in ``calibration_dir``. Each open sets the image ``controls``.
     """
 
     def __init__(
@@ -70,9 +82,10 @@ class ZedUvcCamera(V4l2Camera):
         calibration_dir: Path = SDK_CALIBRATION_DIR,
         rectification: Rectification = DEFAULT_RECTIFICATION,
         colour: YuvToRgb = BT601_LIMITED,
+        controls: tuple[tuple[str | int, int], ...] = ZED_SDK_IMAGE_SETTINGS,
     ):
         width, height = resolution.size
-        super().__init__(f'ZED {serial}', 2 * width, height, fps, 'YUYV')
+        super().__init__(f'ZED {serial}', 2 * width, height, fps, 'YUYV', controls)
         self.serial = serial
         self.calibration = read_calibration(
             calibration_file(serial, calibration_dir), resolution, model=rectification.model

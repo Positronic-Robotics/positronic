@@ -1,3 +1,4 @@
+import errno
 import logging
 from abc import abstractmethod
 from collections.abc import Generator
@@ -51,7 +52,8 @@ class _Stream:
 class V4l2Camera(pimm.ControlSystem):
     """A V4L2 camera. It sends each frame as an RGB image, and holds a camera fault until a ready call repairs it.
 
-    A subclass names the device node that each open opens. ``label`` names the camera in log lines and faults.
+    A subclass names the device node that each open opens. ``label`` names the camera in log lines and faults. Each
+    open sets the V4L2 ``controls``, by name or id, to their values.
     """
 
     # A ready call reopens a camera whose last frame is older than this.
@@ -60,8 +62,17 @@ class V4l2Camera(pimm.ControlSystem):
     FIRST_FRAME_SEC = 5.0
     POLL_SEC = 0.002
 
-    def __init__(self, label: str, width: int, height: int, fps: int, pixel_format: str):
+    def __init__(
+        self,
+        label: str,
+        width: int,
+        height: int,
+        fps: int,
+        pixel_format: str,
+        controls: tuple[tuple[str | int, int], ...] = (),
+    ):
         self.label = label
+        self.controls = controls
         self.width = width
         self.height = height
         self.fps = fps
@@ -110,6 +121,7 @@ class V4l2Camera(pimm.ControlSystem):
             buffer_type = device.info.buffers[0]
             device.set_format(buffer_type, self.width, self.height, self.pixel_format)
             device.set_fps(buffer_type, self.fps)
+            self._set_controls(device)
             capture = VideoCapture(device)
             capture.open()
         except (OSError, V4L2Error) as e:
@@ -118,6 +130,13 @@ class V4l2Camera(pimm.ControlSystem):
             return
         self._stream = _Stream(device, capture, first_image_by=clock.now() + self.FIRST_FRAME_SEC)
         self._error = None
+
+    def _set_controls(self, device: Device) -> None:
+        for name, value in self.controls:
+            try:
+                device.controls[name].value = value
+            except (KeyError, ValueError) as e:
+                raise OSError(errno.EINVAL, f'Control {name} does not take {value}: {e}') from e
 
     def _images(self, stream: _Stream, frame) -> list[np.ndarray]:
         """The RGB images in ``frame``. No image for a raw frame whose size is not one image."""
