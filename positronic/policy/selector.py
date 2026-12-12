@@ -16,7 +16,7 @@ from positronic.policy import control, keys
 from positronic.policy.base import Commands, Obs, Policy, PolicyEnd, PolicyRun, Runtime, Step
 from positronic.policy.blend import mix
 from positronic.policy.executor import ExecutionRuntime
-from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
+from positronic.policy.harness import join_frames, policy_end, refuse_unstated_pose_commands
 from positronic.policy.help import AnswerPress, Help, Requests
 from positronic.policy.needs import Needs, UnmetNeeds, joined_needs, stated_needs, unmet
 from positronic.utils import merge_compatible
@@ -79,13 +79,14 @@ class _SourceRuntime(ExecutionRuntime):
     def __init__(self, runtime: Runtime, name: str, meta: dict[str, Any]):
         super().__init__(runtime)
         self._name = name
-        self.frames = ee_frames(meta)
+        self._stated = ee_frames(meta)
+        self.frames = self._stated
         self.needs = stated_needs(meta)
 
     def set_metadata(self, name: str, value: Any) -> None:
         if name == EE_FRAMES:
-            # TODO: Revisit this metadata merge if each pose carries its own frame.
-            self.frames = merge_compatible(self.frames, parse_ee_frames(value))
+            # TODO: Revisit these frames if each pose carries its own frame.
+            self.frames = join_frames(self._stated, parse_ee_frames(value))
         elif name == keys.NEEDS:
             self.needs = joined_needs(self.needs, Needs.model_validate(value))
         super().set_metadata(f'{self._name}.{name}', value)

@@ -412,16 +412,23 @@ def policy_end(end: StopIteration) -> PolicyEnd:
     return end.value
 
 
+def join_frames(stated: dict[str, EEFrame], recorded: dict[str, EEFrame]) -> dict[str, EEFrame]:
+    """The frames of a policy run: ``stated`` in the ``meta()`` of the policy, and ``recorded`` by the run as it starts.
+
+    Raise when both state the frame of one pose signal: a component around the run converts that pose a second time.
+    """
+    if both := stated.keys() & recorded.keys():
+        raise ValueError(f'Only one component of the policy may state the {EE_FRAMES} of {sorted(both)}')
+    return stated | recorded
+
+
 def policy_frames(policy: Policy, runtime: Executor) -> dict[str, EEFrame]:
     """The frames that ``policy`` states. Call it after ``runtime.start(policy)``, before the first observation.
 
     The policy states its frames as ``EE_FRAMES`` in ``meta()``, or its run writes them to ``runtime`` as it
     starts, as a remote run does once its session opens. Raise when both state the frame of one pose signal.
     """
-    stated, recorded = ee_frames(policy.meta()), ee_frames(runtime.metadata_snapshot())
-    if both := stated.keys() & recorded.keys():
-        raise ValueError(f'Only one component of the policy may state the {EE_FRAMES} of {sorted(both)}')
-    return stated | recorded
+    return join_frames(ee_frames(policy.meta()), ee_frames(runtime.metadata_snapshot()))
 
 
 def policy_needs(policy: Policy, runtime: Executor) -> Needs:
