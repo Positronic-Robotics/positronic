@@ -130,7 +130,9 @@ class EncodeInBackground(Codec):
                 self._running = None
             if self._running is None and now >= self._next_start:
                 self._running = self._thread.submit(self._codec.encode, dict(data))
-                self._next_start = now + 1 / self._fps
+                # A late start keeps the grid of start times, so it does not lower the rate
+                on_grid = self._next_start + 1 / self._fps
+                self._next_start = on_grid if on_grid > now else now + 1 / self._fps
         return {} if finished is None else finished.result()
 
     def decode(self, data: Any) -> Any:

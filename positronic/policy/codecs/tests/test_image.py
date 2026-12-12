@@ -560,6 +560,21 @@ class TestEncodeInBackground:
             time.sleep(0.001)
         assert n > 1 and inner.started == [0]
 
+    def test_with_encodes_on_a_coarser_grid_than_the_rate_the_inner_encode_still_starts_fps_times_a_second(
+        self, monkeypatch
+    ):
+        clock = [0.0]
+        monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+        gate = threading.Event()
+        gate.set()
+        inner = _GatedEncode(gate)
+        codec = EncodeInBackground(inner, fps=40)
+        for n in range(60):
+            clock[0] = n / 60
+            codec.encode({'n': n})
+            time.sleep(0.02)
+        assert 39 <= len(inner.started) <= 41
+
     def test_an_inner_encode_that_fails_raises_in_the_encode_that_takes_its_result(self):
         class _Fails(Codec):
             def encode(self, data: dict) -> dict:
