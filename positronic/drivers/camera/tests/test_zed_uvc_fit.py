@@ -10,6 +10,7 @@ from positronic.drivers.camera import zed_uvc_fit
 from positronic.drivers.camera.zed_calibration import (
     BT601_LIMITED,
     DistortionModel,
+    OutputCamera,
     Rectification,
     Resolution,
     StereoReading,
@@ -68,8 +69,19 @@ def fitted() -> tuple[np.ndarray, np.ndarray, list[zed_uvc_fit.GeometryFit]]:
     return scene, raw_yuv, zed_uvc_fit.fit_geometry(ZED_2I, HD720, raw, sdk)
 
 
-def _fit_of(fits, model: DistortionModel, stereo: StereoReading, free: FreeParameters) -> zed_uvc_fit.GeometryFit:
-    (fit,) = [fit for fit in fits if (fit.model, fit.stereo, fit.free) == (model, stereo, free)]
+def _fit_of(
+    fits,
+    model: DistortionModel,
+    stereo: StereoReading,
+    free: FreeParameters,
+    alpha: float = 0.0,
+    camera: OutputCamera = OutputCamera.RECTIFIED,
+) -> zed_uvc_fit.GeometryFit:
+    (fit,) = [
+        fit
+        for fit in fits
+        if (fit.model, fit.stereo, fit.free, fit.alpha, fit.camera) == (model, stereo, free, alpha, camera)
+    ]
     return fit
 
 
@@ -100,6 +112,15 @@ def test_the_fit_of_the_wrong_model_leaves_a_residual_of_pixels(fitted):
     assert pinhole.median_px > 3.0
 
 
+def test_the_turn_fit_with_another_output_camera_leaves_a_residual_of_pixels(fitted):
+    _, _, fits = fitted
+    rotation = FreeParameters.ROTATION
+    model, stereo = DistortionModel.RATIONAL, StereoReading.AS_READ
+
+    assert _fit_of(fits, model, stereo, rotation, alpha=-1.0).median_px > 2.0
+    assert _fit_of(fits, model, stereo, rotation, camera=OutputCamera.SENSOR).median_px > 2.0
+
+
 def test_the_calibration_alone_does_not_fit_a_camera_that_turned(fitted):
     _, _, fits = fitted
 
@@ -113,5 +134,6 @@ def test_the_raw_image_warped_by_the_best_fit_has_the_colour_of_the_sdk_image(fi
     colour = zed_uvc_fit.fit_colour(zed_uvc_fit.warp_to_sdk(calibration, fits[0], raw_yuv), scene)
 
     assert colour.pixels > 0.8 * WIDTH * HEIGHT
-    assert max(colour.default_median_abs) <= 2.0
+    assert max(colour.named_median_abs['bt601_limited']) <= 2.0
+    assert min(colour.named_median_abs['bt601_full']) >= 4.0
     assert max(colour.fitted_median_abs) <= 2.0

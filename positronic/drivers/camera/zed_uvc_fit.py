@@ -9,12 +9,12 @@ both sensors side by side. The SDK images are frames of a video that the SDK dri
 pose, or PNG files. The tool takes the median of the raw frames and the median of the SDK frames, so hold the scene
 still, or point it at the parts that stay still.
 
-The geometry fit matches SIFT features between the raw left image and the SDK image. For each distortion model and
-each reading of the stereo extrinsics, it reports the residual of three fits: the calibration alone; the calibration
-and a rotation of the camera, which takes up a camera that turned on its mount since the SDK images; and the
-calibration, the rotation, the focal length and the principal point. The colour fit compares the raw image, warped
-onto the SDK image by the best geometry fit, with the SDK image: with `YuvToRgb()`, and with the affine conversion
-that fits best.
+The geometry fit matches SIFT features between the raw left image and the SDK image. For each distortion model, each
+reading of the stereo extrinsics and each output camera, it reports the residual of three fits: the calibration alone;
+the calibration and a rotation of the camera, which takes up a camera that turned on its mount since the SDK images;
+and the calibration, the rotation, the focal length and the principal point. The colour fit compares the raw image,
+warped onto the SDK image by the best geometry fit, with the SDK image: with each named conversion, and with the
+affine conversion that fits best.
 """
 
 import argparse
@@ -29,9 +29,11 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from positronic.drivers.camera.zed_calibration import (
+    BT601_FULL,
     BT601_LIMITED,
     DistortionModel,
     Lens,
+    OutputCamera,
     Rectification,
     Resolution,
     StereoCalibration,
@@ -46,6 +48,13 @@ from positronic.drivers.camera.zed_calibration import (
 INLIER_PX = 2.0
 # The residual at which the robust loss of the geometry fit stops growing as a square.
 LOSS_SCALE_PX = 1.5
+# The output cameras to try: OpenCV's alpha 0 and its default scaling, and the matrix of the left sensor
+OUTPUT_CAMERAS: tuple[tuple[float, OutputCamera], ...] = (
+    (0.0, OutputCamera.RECTIFIED),
+    (-1.0, OutputCamera.RECTIFIED),
+    (0.0, OutputCamera.SENSOR),
+)
+COLOUR_CONVERSIONS: dict[str, YuvToRgb] = {'bt601_limited': BT601_LIMITED, 'bt601_full': BT601_FULL}
 
 
 class FreeParameters(StrEnum):
@@ -68,6 +77,8 @@ class GeometryFit:
 
     model: DistortionModel
     stereo: StereoReading
+    alpha: float
+    camera: OutputCamera
     free: FreeParameters
     median_px: float
     p90_px: float
@@ -82,7 +93,8 @@ class ColourFit:
     """The colour difference between the warped raw image and the SDK image, in levels of 0..255."""
 
     pixels: int
-    default_median_abs: tuple[float, ...]
+    # The median difference of R, G and B with each conversion of `COLOUR_CONVERSIONS`
+    named_median_abs: dict[str, tuple[float, ...]]
     fitted_median_abs: tuple[float, ...]
     # Rows of R, G and B: the weights of Y, U and V, then the offset
     fitted_matrix: tuple[tuple[float, ...], ...]
@@ -155,10 +167,17 @@ def _project(rays: np.ndarray, rotation_vector: np.ndarray, focal: float, centre
 
 
 def _fit(
-    calibration: StereoCalibration, stereo: StereoReading, free: FreeParameters, raw: np.ndarray, sdk: np.ndarray
+    calibration: StereoCalibration,
+    stereo: StereoReading,
+    output: tuple[float, OutputCamera],
+    free: FreeParameters,
+    raw: np.ndarray,
+    sdk: np.ndarray,
 ) -> GeometryFit:
     """Fit the parameters ``free`` to the matches of the raw points ``raw`` and the SDK points ``sdk``."""
-    rotation, camera = rectified_left(calibration, Rectification(model=calibration.left.model, stereo=stereo))
+    alpha, output_camera = output
+    rectification = Rectification(model=calibration.left.model, stereo=stereo, alpha=alpha, camera=output_camera)
+    rotation, camera = rectified_left(calibration, rectification)
     rays = _rays(calibration.left, rotation, raw)
     start = np.array([0.0, 0.0, 0.0, camera[0, 0], camera[0, 2], camera[1, 2]])
 
@@ -177,6 +196,8 @@ def _fit(
     return GeometryFit(
         model=calibration.left.model,
         stereo=stereo,
+        alpha=alpha,
+        camera=output_camera,
         free=free,
         median_px=float(np.median(distances)),
         p90_px=float(np.percentile(distances, 90)),
@@ -193,13 +214,19 @@ def models_of(path: Path, resolution: Resolution) -> tuple[DistortionModel, ...]
     return (stated,) if stated is DistortionModel.PINHOLE else (stated, DistortionModel.PINHOLE)
 
 
+def _outputs(free: FreeParameters) -> tuple[tuple[float, OutputCamera], ...]:
+    """The output cameras to try. A fit of the camera needs one start only."""
+    return OUTPUT_CAMERAS[:1] if free is FreeParameters.ROTATION_AND_CAMERA else OUTPUT_CAMERAS
+
+
 def fit_geometry(path: Path, resolution: Resolution, raw: np.ndarray, sdk: np.ndarray) -> list[GeometryFit]:
-    """Every fit of every model and stereo reading, best first by the median residual."""
+    """Every fit of every model, stereo reading and output camera, best first by the median residual."""
     fits = [
-        _fit(read_calibration(path, resolution, model=model), stereo, free, raw, sdk)
+        _fit(read_calibration(path, resolution, model=model), stereo, output, free, raw, sdk)
         for model in models_of(path, resolution)
         for stereo in StereoReading
         for free in FreeParameters
+        for output in _outputs(free)
     ]
     return sorted(fits, key=lambda fit: fit.median_px)
 
@@ -219,7 +246,7 @@ def warp_to_sdk(calibration: StereoCalibration, fit: GeometryFit, raw_yuv: np.nd
     return cv2.remap(raw_yuv, *maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
 
 
-def fit_colour(warped_yuv: np.ndarray, sdk_rgb: np.ndarray, default: YuvToRgb = BT601_LIMITED) -> ColourFit:
+def fit_colour(warped_yuv: np.ndarray, sdk_rgb: np.ndarray) -> ColourFit:
     """Compare the warped raw image with the SDK image, and fit the affine YUV to RGB conversion.
 
     Pixels outside the raw image, and pixels that differ much after the fit (a moved object), do not count.
@@ -229,17 +256,23 @@ def fit_colour(warped_yuv: np.ndarray, sdk_rgb: np.ndarray, default: YuvToRgb = 
     rgb = sdk_rgb[valid].astype(np.float64)
     design = np.hstack([yuv, np.ones((len(yuv), 1))])
     keep = np.ones(len(yuv), dtype=bool)
-    matrix = default.affine().T
+    matrix = BT601_LIMITED.affine().T
     for _ in range(3):
         matrix = np.linalg.lstsq(design[keep], rgb[keep], rcond=None)[0]
         error = np.abs(design @ matrix - rgb).max(axis=1)
         keep = error < max(3.0 * np.median(error[keep]), 3.0)
-    default_rgb = cv2.transform(warped_yuv[valid][None], default.affine())[0].astype(np.float64)
+
+    def median_abs(converted: np.ndarray) -> tuple[float, ...]:
+        return tuple(np.median(np.abs(converted[keep] - rgb[keep]), axis=0).tolist())
+
     fitted = np.clip(np.rint(design @ matrix), 0, 255)
     return ColourFit(
         pixels=int(keep.sum()),
-        default_median_abs=tuple(np.median(np.abs(default_rgb[keep] - rgb[keep]), axis=0).tolist()),
-        fitted_median_abs=tuple(np.median(np.abs(fitted[keep] - rgb[keep]), axis=0).tolist()),
+        named_median_abs={
+            name: median_abs(cv2.transform(warped_yuv[valid][None], conversion.affine())[0].astype(np.float64))
+            for name, conversion in COLOUR_CONVERSIONS.items()
+        },
+        fitted_median_abs=median_abs(fitted),
         fitted_matrix=tuple(tuple(row) for row in matrix.T.tolist()),
     )
 
