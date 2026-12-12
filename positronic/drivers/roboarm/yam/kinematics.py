@@ -4,17 +4,22 @@ The driver solves FK/IK here, so its joint order and control frame must match th
 """
 
 from collections.abc import Callable, Generator
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import mujoco as mj
 import numpy as np
 
 from positronic import geom
+from positronic.drivers import vendor_import
 from positronic.utils import package_assets_path
 
 from ..dls import damped_step
 from ..ik import run_to_end, site_pose_steps
 from ..models import GRIPPER_SITE, YAM_JOINT_NAMES, YAM_MJCF_PATH
+from ..obstacles import Obstacles
+
+if TYPE_CHECKING:
+    from shared_kinematics import ObstacleCheck  # pyright: ignore[reportMissingImports]
 
 IK_POS_TOL = 1e-3  # meters; FK-verify acceptance for an IK solution after limit clamping
 IK_ROT_TOL = 1e-2  # radians
@@ -59,21 +64,11 @@ FINGER_OPENINGS = 3
 
 
 class ClearShape(NamedTuple):
-    """The points of a body of ``CLEAR_BODIES`` in the frame of the body, and a sphere that holds each point with its
-    cover."""
+    """The points of a body of ``CLEAR_BODIES`` in the frame of the body."""
 
     points: np.ndarray  # n x 3
     cover_m: np.ndarray  # n
     fingertip: bool
-    center: np.ndarray  # 3
-    radius_m: float
-
-
-class ClearBodies(NamedTuple):
-    """The frames of the bodies of ``CLEAR_BODIES`` at some joints, in the arm-base frame."""
-
-    origins: np.ndarray  # B x 3
-    rotations: np.ndarray  # B x 3 x 3
 
 
 # TODO(#517): move this MJCF FK/IK beside `drivers/roboarm/kinematics.py`, in its vocabulary, so the MuJoCo sim
@@ -216,32 +211,49 @@ class YamKinematics:
         error, _ = self._site_error(target.translation, target.rotation.as_quat, q)
         return float(np.linalg.norm(error[:3])), float(np.linalg.norm(error[3:]))
 
-    def clear_bodies(self, q: np.ndarray) -> ClearBodies:
-        """The frames of ``CLEAR_BODIES`` at joints ``q``, with open fingers."""
-        self._put_clear_joints(q)
-        ids = self._clear_body_ids
-        return ClearBodies(self._data.xpos[ids], self._data.xmat[ids].reshape(-1, 3, 3))
-
-    def clear_jacobians(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """The Jacobians in the joints of the shift of the origin and of the turn of each of ``CLEAR_BODIES``, at joints
-        ``q`` with open fingers: B x 3 x 6 each, in the arm-base frame."""
-        model, data = self._model, self._data
-        self._put_clear_joints(q)
-        mj.mj_comPos(model, data)
-        shift, turn = np.zeros((len(self._clear_body_ids), 3, 6)), np.zeros((len(self._clear_body_ids), 3, 6))
-        jacp, jacr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
-        for i, body in enumerate(self._clear_body_ids):
-            mj.mj_jacBody(model, data, jacp, jacr, body)
-            shift[i], turn[i] = jacp[:, self._dof_ids], jacr[:, self._dof_ids]
-        return shift, turn
-
-    def _put_clear_joints(self, q: np.ndarray) -> None:
-        data = self._data
-        data.qpos[:] = 0.0
-        data.qpos[self._qpos_ids] = q
-        for adr, value in self._open_fingers.items():
-            data.qpos[adr] = value
-        mj.mj_kinematics(self._model, data)
+    def obstacle_check(self, obstacles: Obstacles, base: geom.Transform3D) -> 'ObstacleCheck':
+        """The check that keeps the points of ``clear_shapes`` clear of ``obstacles``, with the arm base at ``base`` in
+        the world frame. Each body of the model is a link of its chain, with open fingers."""
+        hint = 'Re-run with the yam extra:\n  uv run --locked --extra yam ...\n'
+        with vendor_import('shared_kinematics', 'the YAM obstacle check', hint=hint, platforms=('linux',)):
+            from shared_kinematics import (  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+                Chain,
+                Link,
+                LinkPoints,
+                Obstacle,
+                ObstacleCheck,
+            )
+        model, arm_joints = self._model, list(self._qpos_ids)
+        links = []
+        for body in range(model.nbody):
+            origin = np.eye(4)
+            mj.mju_quat2Mat(rotation := np.empty(9), model.body_quat[body])
+            origin[:3, :3], origin[:3, 3] = rotation.reshape(3, 3), model.body_pos[body]
+            joint, axis = -1, np.array([0.0, 0.0, 1.0])
+            for j in np.flatnonzero(model.jnt_bodyid == body):
+                if np.any(model.jnt_pos[j]):
+                    raise ValueError(f'joint {model.joint(j).name} is not at the origin of its body')
+                adr = model.jnt_qposadr[j]
+                if adr in self._open_fingers:  # a finger slides along its axis to stand open
+                    origin[:3, 3] += origin[:3, :3] @ model.jnt_axis[j] * self._open_fingers[adr]
+                elif joint >= 0:
+                    raise ValueError(f'body {model.body(body).name} has more than one arm joint')
+                else:
+                    joint, axis = arm_joints.index(adr), model.jnt_axis[j]
+            links.append(
+                Link(model.body(body).name, int(model.body_parentid[body]) if body else -1, origin, joint, axis)
+            )
+        points = [
+            LinkPoints(
+                int(body),
+                shape.points,
+                shape.cover_m,
+                obstacles.fingertip_clearance_m if shape.fingertip else obstacles.link_clearance_m,
+            )
+            for body, shape in zip(self._clear_body_ids, self.clear_shapes, strict=True)
+        ]
+        boxes = [Obstacle(np.array(box.lower), np.array(box.upper)) for box in obstacles.boxes]
+        return ObstacleCheck(Chain(links), points, boxes, base.as_matrix)
 
     def _mesh_points(self) -> tuple[ClearShape, ...]:
         """The points of each of ``CLEAR_BODIES`` in the frame of its body at open fingers, the fingertip points at
@@ -274,10 +286,7 @@ class YamKinematics:
                 point, cover = self._cell_points(local, size)
                 points.append(point + slide)
                 covers.append(cover)
-            at, cover = np.concatenate(points), np.concatenate(covers)
-            center = (at.min(axis=0) + at.max(axis=0)) / 2
-            radius = float(np.max(np.linalg.norm(at - center, axis=1) + cover))
-            shapes.append(ClearShape(at, cover, name in FINGERTIP_BODIES, center, radius))
+            shapes.append(ClearShape(np.concatenate(points), np.concatenate(covers), name in FINGERTIP_BODIES))
         return tuple(shapes)
 
     @staticmethod

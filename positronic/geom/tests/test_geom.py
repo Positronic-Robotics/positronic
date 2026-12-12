@@ -220,6 +220,32 @@ class TestRotation(unittest.TestCase):
         expected_result = np.array([1, -1, 1])
         np.testing.assert_array_almost_equal(result, expected_result, decimal=4)
 
+    def test_call_matches_the_rotation_matrix(self):
+        rng = np.random.default_rng(11)
+        for _ in range(1000):
+            rotation = Rotation.from_quat(rng.normal(size=4))
+            vector = rng.normal(scale=2.0, size=3)
+            result = rotation(vector)
+            assert result.shape == (3,) and result.dtype == np.float64
+            np.testing.assert_allclose(result, rotation.as_rotation_matrix @ vector, rtol=0, atol=1e-12)
+
+    def test_call_takes_a_list_or_an_integer_vector(self):
+        rotation = Rotation.from_quat([0.3, -0.5, 0.7, 0.1])
+        expected = rotation.as_rotation_matrix @ np.array([1.0, -2.0, 3.0])
+        for vector in ([1.0, -2.0, 3.0], [1, -2, 3], np.array([1, -2, 3]), np.array([1, -2, 3], dtype=np.float32)):
+            result = rotation(vector)
+            assert isinstance(result, np.ndarray) and result.dtype == np.float64
+            np.testing.assert_allclose(result, expected, rtol=0, atol=1e-12)
+
+    def test_call_on_a_3x3_array_rotates_each_row(self):
+        rotation = Rotation.from_quat([0.3, -0.5, 0.7, 0.1])
+        rows = np.random.default_rng(5).normal(size=(3, 3))
+        np.testing.assert_allclose(rotation(rows), rows @ rotation.as_rotation_matrix.T, rtol=0, atol=1e-12)
+
+    def test_call_refuses_a_vector_not_of_length_3(self):
+        with self.assertRaises(ValueError):
+            Rotation.identity(np.zeros(4))
+
     def test_inv(self):
         q = Rotation.from_quat([0.7071, 0.7071, 0, 0])  # 90 degrees rotation around x-axis
         result = q.inv
