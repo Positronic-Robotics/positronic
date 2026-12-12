@@ -1,4 +1,4 @@
-"""The fixed obstacles that an arm keeps clear of, and the joint step that keeps clear of them."""
+"""The fixed obstacles that an arm keeps clear of."""
 
 from dataclasses import dataclass
 
@@ -48,60 +48,3 @@ class Obstacles:
 
 # No obstacles: the arm moves within its joint range alone
 NO_OBSTACLES = Obstacles()
-
-
-def box_distances(points: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """The signed distance of ``points`` (... x 3) to the boxes from ``lower`` to ``upper`` (... x 3), which broadcast
-    with ``points``, negative inside, and the direction (... x 3) in which that distance grows."""
-    off = points - np.clip(points, lower, upper)
-    distance = np.linalg.norm(off, axis=-1)
-    inside = distance == 0.0
-    normal = off / np.where(inside, 1.0, distance)[..., None]
-    if inside.any():
-        p, low, high = (np.broadcast_to(a, off.shape)[inside] for a in (points, lower, upper))
-        to_faces = np.concatenate([p - low, high - p], axis=-1)
-        face = np.argmin(to_faces, axis=-1)
-        distance[inside] = -to_faces[np.arange(len(face)), face]
-        normal[inside] = np.eye(3)[face % 3] * np.where(face < 3, -1.0, 1.0)[:, None]
-    return distance, normal
-
-
-def distances(points: np.ndarray, boxes: tuple[Box, ...]) -> tuple[np.ndarray, np.ndarray]:
-    """The signed distance of each of ``points`` (N x 3) to each of ``boxes`` (N x B), negative inside, and the
-    direction (N x B x 3) in which that distance grows."""
-    lower = np.array([box.lower for box in boxes])
-    upper = np.array([box.upper for box in boxes])
-    return box_distances(points[:, None, :], lower, upper)
-
-
-# A projection of a step onto its obstacle bounds adds the bounds it breaks this many times at most
-_PROJECTION_PASSES = 8
-
-
-def bounded_step(step: np.ndarray, rows: np.ndarray, bounds: np.ndarray) -> np.ndarray:
-    """The joint step nearest to ``step`` with ``rows @ step >= bounds``.
-
-    An active set adds the rows that the step breaks and projects ``step`` onto them. A step that still breaks a row
-    after ``_PROJECTION_PASSES`` is scaled toward the zero step, which keeps every row of a bound of zero or less. With
-    a broken row of a positive bound, the step is zero.
-    """
-    x, active = step, np.zeros(len(rows), bool)
-    for _ in range(_PROJECTION_PASSES):
-        broken = rows @ x < bounds - 1e-12
-        if not broken.any():
-            return x
-        active |= broken
-        while True:
-            a = rows[active]
-            pull = np.linalg.solve(a @ a.T + 1e-12 * np.eye(len(a)), bounds[active] - a @ step)
-            if np.all(pull >= 0):
-                break
-            active[np.flatnonzero(active)[pull < 0]] = False
-        x = step + a.T @ pull
-    moves = rows @ x
-    shrinks = moves < bounds
-    if np.any(bounds[shrinks] > 0.0):
-        return np.zeros_like(x)
-    if shrinks.any():
-        x = x * float(np.min(bounds[shrinks] / moves[shrinks]))
-    return x

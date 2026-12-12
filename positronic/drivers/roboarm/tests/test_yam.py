@@ -1,6 +1,7 @@
 import contextlib
 import dataclasses
 import functools
+import importlib.util
 import logging
 import math
 import subprocess
@@ -39,9 +40,11 @@ from positronic.drivers.roboarm.models import (
     YAM_MJCF_PATH,
     bundled_yam_model,
 )
-from positronic.drivers.roboarm.obstacles import NO_OBSTACLES, Box, Obstacles, bounded_step, distances
+from positronic.drivers.roboarm.obstacles import NO_OBSTACLES, Box, Obstacles
+from positronic.drivers.roboarm.tests import yam_obstacle_reference as ref
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
 from positronic.drivers.roboarm.tests.fakes import StopFlag
+from positronic.drivers.roboarm.tests.yam_obstacle_reference import bounded_step, distances
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam import heat as yam_heat
 from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
@@ -74,6 +77,11 @@ MAX_STREAMED_STEP = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S / yam._CONTROL_HZ
 MAX_STREAMED_SPEED_CHANGE = DEFAULT_STREAM.max_joint_accel_rad_s2 / yam._CONTROL_HZ
 OPEN, CLOSED = 0.0, 1.0
 _GRIP_TOL = 0.05
+# The yambox station keeps its arms clear of its obstacles with shared_kinematics, which installs on Linux only.
+NEEDS_SHARED_KINEMATICS = pytest.mark.skipif(
+    importlib.util.find_spec('shared_kinematics') is None, reason='the yambox obstacle check needs shared_kinematics'
+)
+
 # The compensation of the yambox station
 STATION_GRAVITY_COMP = [1.0, 0.96, 1.041, 0.994, 0.944, 1.0]
 STATION_EE_MASS = 0.925
@@ -273,6 +281,8 @@ class Rig:
         base_pose=None,
         driver: yam.Robot | None = None,
     ):
+        if obstacles.boxes:
+            pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
         self.vendor = FakeYam()
         self.commands = ManualCommandReceiver()
         self.grip = ManualCommandReceiver()
@@ -1384,16 +1394,53 @@ def test_a_stream_that_outruns_a_search_of_the_postures_turns_the_arm_only_once_
         rig.loop.close()
 
 
-def test_a_turn_whose_target_moves_on_fast_finds_its_goal_again_and_reaches_the_target_when_it_stops(rig, caplog):
+def test_a_turn_whose_target_moves_on_fast_takes_each_goal_found_and_reaches_the_target_when_it_stops(rig, caplog):
     rig.ready()
     carry = _around_the_base(np.linspace(0.0, -230.0, 800))
     _stream_poses(rig, carry)
     while 'turning the joints' not in caplog.text:
         _stream_poses(rig, [carry[-1]])
     back = _around_the_base(np.linspace(-230.0, -60.0, 200))[-200:]  # 85°/s, faster than each search of the goal
-    _stream_poses(rig, back + [back[-1]] * 200)  # the turn holds while the target moves, then solves its goal
+    _stream_poses(rig, back + [back[-1]] * 200)  # the turn moves to the goal of each search that ends
     reached = YamKinematics().fk(_asked(rig)[-1])
     assert np.linalg.norm(reached.translation - back[-1].translation) < 0.002, 'the turn kept a goal the target left'
+
+
+def _start_a_turn(rig, caplog, degrees: float = -230.0) -> geom.Transform3D:
+    """Carry the target ``degrees`` around the base, past the end of joint 1, until a turn starts, and return the
+    target the turn is for."""
+    poses = _around_the_base(np.linspace(0.0, degrees, 800)) + [_around_the_base(np.array([degrees]))[-1]] * 300
+    for pose in poses:
+        rig.commands.push(command.CartesianPosition(pose))
+        rig.tick()
+        if 'turning the joints' in caplog.text:
+            return poses[-1]
+    raise AssertionError('no turn started')
+
+
+def test_a_turn_whose_target_moves_on_with_no_stop_takes_each_goal_found(rig, caplog):
+    rig.ready()
+    _start_a_turn(rig, caplog)
+    on = _around_the_base(np.linspace(-230.0, -300.0, 140))[-140:]  # 50°/s, away from the posture that the turn left
+    asked = _stream_poses(rig, on)
+    still = np.max(np.abs(np.diff(asked, axis=0)), axis=1) < 1e-9
+    waits = np.lib.stride_tricks.sliding_window_view(still, int(DEFAULT_STREAM.turn_after_s * yam._CONTROL_HZ))
+    assert not waits.all(axis=1).any(), 'the turn stood still while its target moved'
+    assert asked[-1][0] - asked[0][0] > np.radians(90), 'joint 1 did not turn on toward the other posture'
+
+
+def test_a_turn_whose_target_does_not_stop_moves_the_arm_along_with_it(rig, caplog):
+    rig.ready()
+    _start_a_turn(rig, caplog)
+    back = _around_the_base(np.linspace(-230.0, -60.0, 200))[-200:]  # 85°/s, faster than each search of the goal
+    asked = _stream_poses(rig, back)
+    still = np.max(np.abs(np.diff(asked, axis=0)), axis=1) < 1e-9
+    waits = np.lib.stride_tricks.sliding_window_view(still, int(DEFAULT_STREAM.turn_after_s * yam._CONTROL_HZ))
+    assert not waits.all(axis=1).any(), 'the arm stood still while its target moved'
+    kinematics = YamKinematics()
+    reached = np.array([kinematics.fk(q).translation for q in asked])
+    gaps = np.linalg.norm(reached - np.array([pose.translation for pose in back]), axis=1)
+    assert np.max(gaps) < 0.2, 'the arm fell far behind its target'
 
 
 def test_a_cartesian_stream_above_the_arm_follows_the_target_with_no_jump_to_another_posture(rig):
@@ -1472,7 +1519,7 @@ def _stream_on_ticks(rig, pose: geom.Transform3D, gaps: np.ndarray) -> tuple[np.
 
 
 # A tick longer than this counts as a hold: the chain kept the joints, so a ramp starts again from rest
-CATCH_UP_S = yam._Arm._RAMP_CATCH_UP_TICKS / yam._CONTROL_HZ
+CATCH_UP_S = yam._Arm._MAX_CATCH_UP_S
 
 
 def _capped_speed_changes(times: np.ndarray, joints: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1508,6 +1555,26 @@ def test_a_late_tick_does_not_let_a_capped_followed_move_change_its_speed_faster
         changes, counted = _capped_speed_changes(times, joints)
         assert np.all(changes <= accel * counted[:, None] * (1 + 1e-6))
         assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there.translation) < 0.002
+    finally:
+        rig.loop.close()
+
+
+@pytest.mark.parametrize('late_s', [0.025, 0.035])
+def test_a_capped_followed_move_keeps_its_speed_over_a_late_tick_within_its_catch_up(late_s):
+    accel = 12.0
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
+        ticks = np.where(np.arange(60) == 40, late_s, 0.01)  # one late tick at speed
+        times, joints = _stream_on_ticks(rig, there, ticks)
+        intervals = np.diff(times)
+        speeds = np.diff(joints, axis=0) / intervals[:, None]
+        late = int(np.argmax(intervals))
+        assert np.max(np.abs(speeds[late - 1])) > 1.0, 'the move was not at speed at the late tick'
+        change = np.max(np.abs(speeds[late] - speeds[late - 1]))
+        assert change <= accel * intervals[late] * (1 + 1e-6), 'the step after the late tick lost its speed'
     finally:
         rig.loop.close()
 
@@ -1874,7 +1941,7 @@ def _gaps(joints: np.ndarray, boxes=(TABLE, RIGHT_WALL), base=geom.Transform3D.i
     kinematics, tips, links = YamKinematics(), [], []
     matrix, shapes = base.as_matrix, kinematics.clear_shapes
     for q in joints:
-        frames = kinematics.clear_bodies(q)
+        frames = ref.clear_bodies(kinematics, q)
         least = [
             (distances((s.points @ r.T + o) @ matrix[:3, :3].T + matrix[:3, 3], boxes)[0].min(axis=1) - s.cover_m).min()
             for s, r, o in zip(shapes, frames.rotations, frames.origins, strict=True)
@@ -1975,27 +2042,68 @@ def test_a_capped_stream_into_the_table_keeps_the_cap_while_the_table_holds_it_b
     rig.loop.close()
 
 
-def test_a_capped_stream_of_fast_moves_near_the_yambox_table_keeps_the_cap_and_the_clearance():
+# The base of the right yambox arm in the world frame
+YAMBOX_BASE = geom.Transform3D(np.array([0.30, -0.305, 0.2935]))
+
+
+def _fast_moves_near_the_yambox_table() -> tuple[np.ndarray, np.ndarray]:
+    """The time and the joints of each command of a capped stream of fast moves of the right yambox arm near its table:
+    moves of 0.12 s to 0.35 s between points from 20 mm under the base frame to 50 mm over it."""
     stream, obstacles = roboarm_cfg.yam_stream.instantiate(), roboarm_cfg.yambox_obstacles.instantiate()
-    accel = stream.max_joint_accel_rad_s2
-    assert accel is not None
-    base = geom.Transform3D(np.array([0.30, -0.305, 0.2935]))
-    rig = Rig(park_after_idle_s=600.0, stream=stream, obstacles=obstacles, base_pose=base)
+    rig = Rig(park_after_idle_s=600.0, stream=stream, obstacles=obstacles, base_pose=YAMBOX_BASE)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
-        # Moves of 0.12 s to 0.35 s between points from 20 mm under the base frame to 50 mm over it
         rng, here, poses = np.random.default_rng(17), start.translation, []
         for _ in range(12):
             there = np.array([rng.uniform(0.2, 0.5), rng.uniform(-0.3, 0.3), rng.uniform(-0.02, 0.05)])
             poses += _line(here, there, start.rotation, rng.uniform(0.12, 0.35))
             here = there
-        times, asked = _timed_stream(rig, [base * pose for pose in poses])
-        assert np.all(np.abs(_accelerations(times, asked)) <= accel * (1 + 1e-6))
-        tips, links = _gaps(asked, boxes=obstacles.boxes, base=base)
-        assert min(tips.min() - obstacles.fingertip_clearance_m, links.min() - obstacles.link_clearance_m) >= -0.001
+        return _timed_stream(rig, [YAMBOX_BASE * pose for pose in poses])
     finally:
         rig.loop.close()
+
+
+def test_a_capped_stream_of_fast_moves_near_the_yambox_table_keeps_the_cap_and_the_clearance():
+    stream, obstacles = roboarm_cfg.yam_stream.instantiate(), roboarm_cfg.yambox_obstacles.instantiate()
+    accel = stream.max_joint_accel_rad_s2
+    assert accel is not None
+    times, asked = _fast_moves_near_the_yambox_table()
+    assert np.all(np.abs(_accelerations(times, asked)) <= accel * (1 + 1e-6))
+    tips, links = _gaps(asked, boxes=obstacles.boxes, base=YAMBOX_BASE)
+    assert min(tips.min() - obstacles.fingertip_clearance_m, links.min() - obstacles.link_clearance_m) >= -0.001
+
+
+# The compiled check and the numpy reference sum in another order, so a step differs by rounding alone
+SAME_STEP_RAD = 1e-9
+
+
+def test_the_compiled_obstacle_check_gives_the_steps_and_the_commands_of_the_numpy_reference(monkeypatch):
+    compiled, gaps, cut = yam._Arm._kept_clear, [], []
+
+    def both(arm, sent, step, cap=None):
+        out = compiled(arm, sent, step, cap)
+        gaps.append(float(np.max(np.abs(out - ref.kept_clear(arm, sent, step, cap)))))
+        cut.append(bool(np.any(out != step)))
+        return out
+
+    monkeypatch.setattr(yam._Arm, '_kept_clear', both)
+    _, asked = _fast_moves_near_the_yambox_table()
+    assert max(gaps) <= SAME_STEP_RAD
+    assert sum(cut) >= 20 and len(cut) - sum(cut) >= 20  # the check cuts some steps and keeps others
+    monkeypatch.setattr(yam._Arm, '_kept_clear', ref.kept_clear)
+    _, by_reference = _fast_moves_near_the_yambox_table()
+    assert by_reference.shape == asked.shape
+    assert np.max(np.abs(by_reference - asked)) <= SAME_STEP_RAD
+
+
+def test_the_least_gap_of_the_compiled_obstacle_check_is_the_least_gap_of_each_point():
+    pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
+    kinematics, rng = YamKinematics(), np.random.default_rng(3)
+    obstacles = roboarm_cfg.yambox_obstacles.instantiate()
+    check, scene = kinematics.obstacle_check(obstacles, YAMBOX_BASE), ref.Scene(kinematics, obstacles, YAMBOX_BASE)
+    for q in rng.uniform(kinematics.lower, kinematics.upper, (50, 6)):
+        assert check.least_gap(q) == pytest.approx(ref.least_gap(scene, q), abs=1e-12)
 
 
 def test_a_blocking_move_to_a_target_in_an_obstacle_is_refused_at_once_for_the_obstacle(world):
@@ -2066,7 +2174,7 @@ def test_a_fast_move_toward_the_table_slows_with_its_gap(monkeypatch, late_s):
 def test_a_turn_of_the_base_that_carries_the_fingertips_along_an_obstacle_does_not_curve_them_into_it():
     reach = np.array([0.0, 1.6, 1.3, -0.3, 0.0, np.pi / 2])
     kinematics = YamKinematics()
-    frames = kinematics.clear_bodies(reach)
+    frames = ref.clear_bodies(kinematics, reach)
     shapes = kinematics.clear_shapes
     points = np.concatenate([
         s.points @ r.T + o for s, r, o in zip(shapes, frames.rotations, frames.origins, strict=True)
@@ -2223,7 +2331,7 @@ def _on_triangle(a: np.ndarray, b: np.ndarray, c: np.ndarray, spacing: float) ->
 def test_the_clearance_points_cover_every_mesh_face_of_the_arm_at_each_sampled_opening_of_the_fingers(opening):
     kinematics = YamKinematics()
     q = np.array([0.3, 1.2, 0.9, 0.4, -0.5, 0.7])
-    frames = kinematics.clear_bodies(q)
+    frames = ref.clear_bodies(kinematics, q)
     model = mj.MjModel.from_xml_path(package_assets_path(YAM_MJCF_PATH))
     data = mj.MjData(model)
     for name in YAM_JOINT_NAMES:
@@ -2257,13 +2365,14 @@ def test_the_clearance_points_cover_every_mesh_face_of_the_arm_at_each_sampled_o
 
 
 def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_moving_toward_it_faster():
-    """The private `_Gaps` bounds are the safety contract of the broad phase: a bound over a point lets a step hit."""
+    """The `Gaps` bounds of the numpy reference never pass a point: a bound over a point lets a step hit."""
     kinematics, rng = YamKinematics(), np.random.default_rng(0)
     boxes = (TABLE, Box((0.1, -1.0, -1.0), (0.2, 1.0, 1.0)), Box((-0.3, 0.05, -1.0), (-0.25, 0.1, 1.0)))
+    scene = ref.Scene(kinematics, Obstacles(boxes), geom.Transform3D.identity)
     for trial in range(100):
         q = rng.uniform(kinematics.lower, kinematics.upper)
         measured = q + rng.normal(0, 0.1, 6) if trial % 2 else None
-        gaps = yam._Gaps(kinematics, Obstacles(boxes), geom.Transform3D.identity, q, measured)
+        gaps = ref.Gaps(scene, q, measured)
         bodies, obstacles = gaps.least.shape
         pairs = gaps.pairs(np.array([(b, k) for b in range(bodies) for k in range(obstacles)]))
         assert np.all(gaps.least[pairs.body, pairs.box] <= pairs.gap + 1e-9)
@@ -2271,11 +2380,49 @@ def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_m
             assert np.all(gaps.least_approach(x)[pairs.body, pairs.box] <= gaps.approach(pairs, x) + 1e-9)
         # The approach of each pair is the change of its gap in a small step, at the pose that gave the gap
         x = rng.normal(0, 1e-6, 6)
-        moved = yam._Gaps(
-            kinematics, Obstacles(boxes), geom.Transform3D.identity, q + x, None if measured is None else measured + x
-        )
+        moved = ref.Gaps(scene, q + x, None if measured is None else measured + x)
         error = np.abs(moved.gaps_of(pairs) - pairs.gap - gaps.approach(pairs, x)) / np.linalg.norm(x)
         assert np.quantile(error, 0.99) < 1e-4, 'the approach of a pair is not the change of its gap'
+
+
+def test_no_point_of_the_sphere_of_a_body_is_farther_than_the_reach_from_a_joint_axis():
+    """The keep-clear check bounds how far a step moves a point by ``REACH_M`` times the turn of the joints."""
+    kinematics, rng = YamKinematics(), np.random.default_rng(0)
+    scene = ref.Scene(kinematics, Obstacles(), geom.Transform3D.identity)
+    model = mj.MjModel.from_xml_path(package_assets_path(YAM_MJCF_PATH))
+    data = mj.MjData(model)
+    joints = [model.joint(name).id for name in YAM_JOINT_NAMES]
+    farthest = 0.0
+    for q in rng.uniform(kinematics.lower, kinematics.upper, (500, 6)):
+        frames = ref.clear_bodies(kinematics, q)
+        data.qpos[[model.jnt_qposadr[j] for j in joints]] = q
+        mj.mj_kinematics(model, data)
+        for center, radius, rotation, origin in zip(
+            scene.centers, scene.radii, frames.rotations, frames.origins, strict=True
+        ):
+            off = rotation @ center + origin - data.xanchor[joints]
+            across = off - np.sum(off * data.xaxis[joints], axis=1)[:, None] * data.xaxis[joints]
+            farthest = max(farthest, float(np.max(np.linalg.norm(across, axis=1))) + radius)
+    assert farthest <= ref.REACH_M
+
+
+def test_a_step_that_the_spheres_keep_clear_has_no_pair_for_the_point_check():
+    kinematics, rng = YamKinematics(), np.random.default_rng(1)
+    boxes = (Box((-1.0, -1.0, -0.3), (1.0, 1.0, -0.1)), Box((0.8, -1.0, -1.0), (0.9, 1.0, 1.0)))
+    scene = ref.Scene(kinematics, Obstacles(boxes), geom.Transform3D.identity)
+    rate, reach, kept = 0.02, ref.REACH_M, 0
+    for _ in range(600):
+        q = rng.uniform(kinematics.lower, kinematics.upper)
+        measured, step = q + rng.normal(0, 0.02, 6), rng.normal(0, 10 ** rng.uniform(-6, -2), 6)
+        gaps = ref.Gaps(scene, q, measured)
+        least_approach = gaps.least_approach(step)
+        assert np.all(least_approach >= -reach * np.sum(np.abs(step)))
+        if ref.spheres_keep_clear(gaps.least, rate, step):
+            kept += 1
+            # No body comes near enough for the bound of a pair, or to curve into a clearance
+            assert np.all(least_approach >= ref.Gaps.ROUNDING_M - rate * np.maximum(gaps.least, 0.0))
+            assert np.all(gaps.least + least_approach >= 0.5 * reach * np.sum(np.abs(step)) ** 2)
+    assert kept > 100
 
 
 def test_the_pairs_bound_a_step_at_the_joints_read_where_the_joints_sent_are_nearer_beside_another_face():
@@ -2287,15 +2434,16 @@ def test_the_pairs_bound_a_step_at_the_joints_read_where_the_joints_sent_are_nea
     cover = shape.cover_m[0]
     sent_at, read_at = (
         shape.points[0] @ frames.rotations[body].T + frames.origins[body]
-        for frames in (kinematics.clear_bodies(RAISED), kinematics.clear_bodies(measured))
+        for frames in (ref.clear_bodies(kinematics, RAISED), ref.clear_bodies(kinematics, measured))
     )
     # A slab between the two poses of the point: 0.2 mm above the pose read, 0.1 mm below the pose sent
     slab = Box((-1.0, -1.0, read_at[2] + cover + 0.0002), (1.0, 1.0, sent_at[2] - cover - 0.0001))
-    gaps = yam._Gaps(kinematics, Obstacles((slab,)), geom.Transform3D.identity, RAISED, measured)
+    scene = ref.Scene(kinematics, Obstacles((slab,)), geom.Transform3D.identity)
+    gaps = ref.Gaps(scene, RAISED, measured)
     pairs = gaps.pairs(np.array([(body, 0)]))
     of_point = pairs.point == pairs.point[0]
     step = np.array([0.0, -0.001, 0.0, 0.0, 0.0, 0.0])  # lifts the point 0.3 mm
-    after = yam._Gaps(kinematics, Obstacles((slab,)), geom.Transform3D.identity, RAISED + step, measured + step)
+    after = ref.Gaps(scene, RAISED + step, measured + step)
     assert after.gaps_of(pairs)[of_point].min() < 0, 'the step must lift the point read into the slab'
     assert np.min(pairs.gap[of_point] + gaps.approach(pairs, step)[of_point]) < 0, 'no pair bounds the pose read'
 
@@ -2644,23 +2792,11 @@ def test_a_target_that_jumps_back_during_a_turn_stops_the_turn_at_once(rig, capl
     assert np.linalg.norm(YamKinematics().fk(asked[-1]).translation - back.translation) < 0.002
 
 
-def _start_a_turn(rig, caplog, degrees: float = -230.0) -> geom.Transform3D:
-    """Carry the target ``degrees`` around the base, past the end of joint 1, until a turn starts, and return the
-    target the turn is for."""
-    poses = _around_the_base(np.linspace(0.0, degrees, 800)) + [_around_the_base(np.array([degrees]))[-1]] * 300
-    for pose in poses:
-        rig.commands.push(command.CartesianPosition(pose))
-        rig.tick()
-        if 'turning the joints' in caplog.text:
-            return poses[-1]
-    raise AssertionError('no turn started')
-
-
 def test_a_target_that_goes_back_over_a_second_during_a_turn_does_not_carry_the_turn_on(rig, caplog):
     rig.ready()
     _stream_poses(rig, [_start_a_turn(rig, caplog)] * 10)
     at = _asked(rig)[-1][0]
-    back = _around_the_base(np.linspace(-230.0, -140.0, 100))  # into the posture that the turn leaves, over 1 s
+    back = _around_the_base(np.linspace(-230.0, -140.0, 100))[-100:]  # into the posture that the turn leaves, over 1 s
     asked = _stream_poses(rig, back + [back[-1]] * 300)
     travel = np.sum(np.abs(np.diff(np.concatenate([[at], asked[:, 0]]))))
     assert travel < np.radians(150), f'joint 1 travelled {np.degrees(travel):.0f}°'
@@ -2703,6 +2839,27 @@ def test_a_turn_holds_once_the_stream_stops(caplog):
         brake_s = DEFAULT_STREAM.turn_speed_rad_s / DEFAULT_STREAM.max_joint_accel_rad_s2
         still = int(np.ceil((DEFAULT_STREAM.turn_after_s + brake_s) * yam._CONTROL_HZ)) + 1
         assert np.ptp(held[still:], axis=0).max() < 1e-9, 'the turn went on with no command'
+    finally:
+        rig.loop.close()
+
+
+# Out of reach: behind the base, and ahead
+@pytest.mark.parametrize('there', [np.array([-0.12, -0.10, 0.55]), np.array([1.0, 0.0, 0.30])], ids=['behind', 'ahead'])
+def test_a_followed_pose_holds_once_the_stream_stops(there):
+    rig = Rig(park_after_idle_s=60.0)  # no idle park in the 3 s
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        # The target jumps out of reach, and the stream stops far ahead of the arm
+        _stream_poses(rig, _line(start.translation, there, start.rotation, 0.05))
+        sent = len(rig.vendor.targets)
+        rig.tick(3.0)
+        held = _asked(rig)[sent:]
+        # The arm misses the target from the first command, so a search finds it out of reach about `turn_after_s` after
+        # the last command. The follow then holds, and brakes from the speed cap within the acceleration cap
+        brake_s = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S / DEFAULT_STREAM.max_joint_accel_rad_s2
+        still = int(np.ceil((DEFAULT_STREAM.turn_after_s + brake_s) * yam._CONTROL_HZ)) + 1
+        assert np.ptp(held[still:], axis=0).max() < 1e-9, 'the arm moved on toward the last target with no command'
     finally:
         rig.loop.close()
 
@@ -4431,10 +4588,11 @@ def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:
 @pytest.mark.parametrize(
     'rig, signals, arm_meta',
     [
-        (
+        pytest.param(
             embodiment_cfg.yam_bimanual_yambox.override(cameras={}),
             [f'{keys.ROBOT_STATE}.{side}{keys.JOINTS_SUFFIX}' for side in keys.BIMANUAL_ARMS],
             {**STATION_ARM_META, roboarm_keys.COULOMB_FRICTION_FADE: STATION_FADE_META},
+            marks=NEEDS_SHARED_KINEMATICS,
         ),
         (embodiment_cfg.yam, [keys.JOINTS], I2RT_ARM_META),
     ],
@@ -4447,7 +4605,12 @@ def test_an_episode_records_the_compensation_that_each_chain_runs(chains, tmp_pa
 
 @pytest.mark.parametrize(
     'rig, sides',
-    [(embodiment_cfg.yam_bimanual_yambox.override(cameras={}), keys.BIMANUAL_ARMS), (embodiment_cfg.yam, keys.ONE_ARM)],
+    [
+        pytest.param(
+            embodiment_cfg.yam_bimanual_yambox.override(cameras={}), keys.BIMANUAL_ARMS, marks=NEEDS_SHARED_KINEMATICS
+        ),
+        (embodiment_cfg.yam, keys.ONE_ARM),
+    ],
     ids=['yambox', 'one-arm'],
 )
 def test_an_episode_records_the_setpoint_of_each_arm_at_the_rate_of_its_state(chains, tmp_path, rig, sides):
@@ -5787,12 +5950,55 @@ def _free_close(monkeypatch, gripper_force_cap_n: float | None, grasp_tuning: Gr
     return motors
 
 
+# i2rt's control loop runs at 125 to 180 Hz on a rig. At these periods a step of the target ramp makes the motor
+# report more than the touch effort.
+RIG_STEP_S = [0.0057, 0.008]
+PEN_AT_RAD = 0.4  # where the fingers meet a pen
+
+
 @pytest.mark.extra('yam')
+@pytest.mark.parametrize('step_s', [GripperMotors.STEP_S, *RIG_STEP_S])
 @pytest.mark.parametrize('rate', [1.0, 2.0])
-def test_a_gripper_closes_on_nothing_in_about_a_stroke_over_its_close_rate(monkeypatch, rate):
+def test_a_gripper_closes_on_nothing_in_about_a_stroke_over_its_close_rate(monkeypatch, rate, step_s):
+    monkeypatch.setattr(GripperMotors, 'STEP_S', step_s)
     tuning = GraspTuning(close_rate_per_s=rate)
     closed_s = _free_close_s(monkeypatch, SQUEEZE_CAP_N, tuning)
     assert (1 - FREE_CLOSE_REL_TOL) / rate <= closed_s <= (1 + FREE_CLOSE_REL_TOL) / rate + tuning.launch_s
+
+
+@pytest.mark.extra('yam')
+@pytest.mark.parametrize('step_s', RIG_STEP_S)
+@pytest.mark.parametrize('object_at', [PEN_AT_RAD, OBJECT_AT_RAD])
+def test_at_the_update_period_of_a_rig_a_gripper_closes_on_an_object_and_holds_it_with_the_hold_force(
+    monkeypatch, object_at, step_s
+):
+    monkeypatch.setattr(GripperMotors, 'STEP_S', step_s)
+    chain, motors = _gripper_chain(monkeypatch, stop_at=object_at)
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    _run(chain, motors, CHAIN_CLOSED, seconds=2.0)
+    assert any(motors.at_object), 'the fingers did not meet the object'
+    contact = motors.at_object.index(True)
+    stroke_s = (GRIPPER_OPEN_RAD - object_at) / (DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD)
+    assert contact * step_s <= (1 + FREE_CLOSE_REL_TOL) * stroke_s + DEFAULT_GRASP.launch_s
+    closing = motors.closing_torques()
+    assert np.min(closing) >= 0.0, 'the gripper motor was asked to open'
+    np.testing.assert_allclose(closing[contact + 1 :], _gripper_torque_nm(SQUEEZE_CAP_N))
+
+
+@pytest.mark.extra('yam')
+@pytest.mark.parametrize('step_s', [GripperMotors.STEP_S, *RIG_STEP_S])
+def test_a_target_of_the_i2rt_limiter_behind_the_fingers_does_not_end_a_hold(monkeypatch, step_s):
+    """i2rt's limiter takes the size of the motor effort as a closing effort. After a reading of an opening effort, its
+    target can fall behind the fingers while the commanded grip stays closed."""
+    monkeypatch.setattr(GripperMotors, 'STEP_S', step_s)
+    chain, motors = _gripper_chain(monkeypatch, start_at=OBJECT_AT_RAD + 0.05)
+    _opened_by_a_driver(chain, SQUEEZE_CAP_N, DEFAULT_GRASP)
+    _run(chain, motors, CHAIN_CLOSED, seconds=0.5)
+    behind_rad = 4 * DEFAULT_GRASP.open_margin_rad
+    monkeypatch.setattr(chain._gripper_force_limiter, 'update', lambda state: state['current_qpos'] + behind_rad)
+    motors.forget()
+    _run(chain, motors, CHAIN_CLOSED, seconds=0.5)
+    np.testing.assert_allclose(motors.closing_torques(), _gripper_torque_nm(SQUEEZE_CAP_N))
 
 
 @pytest.mark.extra('yam')
@@ -5848,16 +6054,32 @@ def test_under_a_hold_below_the_friction_a_close_that_pauses_reads_a_touch_and_s
 
 
 HOLD_NM = DEFAULT_GRASP.touch_effort_nm / 2
-TOUCHING_EFFORT_NM = -2 * DEFAULT_GRASP.touch_effort_nm  # past the touch effort; a closing effort is negative
+# The torque that the longest step of the target ramp adds to the next reading
+LONGEST_STEP_NM = GRIPPER_KP * DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD * Grasp._MAX_STEP_S
+# past the touch effort and the torque of a target step; a closing effort is negative
+TOUCHING_EFFORT_NM = -2 * DEFAULT_GRASP.touch_effort_nm - LONGEST_STEP_NM
 BELOW_TOUCH_EFFORT_NM = -0.9 * DEFAULT_GRASP.touch_effort_nm
 # a close at the close rate; a closing speed is negative
 CLOSING_DQ = -DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD
 
 
+def _target(grasp: Grasp, now: float, q: float, dq: float, request: float, effort: float) -> float:
+    """The target of ``grasp`` for a request that closes the gripper."""
+    target = grasp.target(now, q, dq, request, effort, GRIPPER_KP, 0.0, HOLD_NM)
+    assert target is not None, 'the request does not close the gripper'
+    return target
+
+
 def _asked_nm(grasp: Grasp, now: float, effort: float = 0.0, request: float = 0.0, dq: float = 0.0) -> float:
     """The closing torque that the P-D loop asks for at the target of ``grasp``, with the motor at the object."""
-    target = grasp.target(now, OBJECT_AT_RAD, dq, request, effort, GRIPPER_KP, 0.0, HOLD_NM)
-    return -GRIPPER_KP * (target - OBJECT_AT_RAD)
+    return -GRIPPER_KP * (_target(grasp, now, OBJECT_AT_RAD, dq, request, effort) - OBJECT_AT_RAD)
+
+
+def _touch(grasp: Grasp, now: float, request: float = 0.0) -> float:
+    """Give ``grasp`` two new readings of a touch, at ``now`` and one ``STEP_S`` later. Return the closing torque that
+    it asks for after the second."""
+    _asked_nm(grasp, now, TOUCHING_EFFORT_NM, request)
+    return _asked_nm(grasp, now + GripperMotors.STEP_S, 1.1 * TOUCHING_EFFORT_NM, request)
 
 
 def _held_grasp() -> tuple[Grasp, float]:
@@ -5865,14 +6087,14 @@ def _held_grasp() -> tuple[Grasp, float]:
     grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
     _asked_nm(grasp, 0.0)
     touched = (LAUNCH_STEPS + 1) * GripperMotors.STEP_S
-    assert _asked_nm(grasp, touched, TOUCHING_EFFORT_NM) == pytest.approx(HOLD_NM)
-    return grasp, touched
+    assert _touch(grasp, touched) == pytest.approx(HOLD_NM)
+    return grasp, touched + GripperMotors.STEP_S
 
 
 def _close_after(grasp: Grasp, now: float, request: float) -> list[float]:
     """Send ``request`` to ``grasp`` at ``now``. Then close for longer than a launch at the close rate, with an effort
     below the touch effort, and return the closing torques of that close."""
-    _asked_nm(grasp, now, request=request)
+    grasp.target(now, OBJECT_AT_RAD, 0.0, request, 0.0, GRIPPER_KP, 0.0, HOLD_NM)
     steps = range(1, LAUNCH_STEPS + 5)
     return [_asked_nm(grasp, now + step * GripperMotors.STEP_S, -HOLD_NM, dq=CLOSING_DQ) for step in steps]
 
@@ -5894,15 +6116,64 @@ def test_a_closing_effort_in_the_launch_does_not_read_as_a_touch():
     _asked_nm(grasp, 0.0)
     _asked_nm(grasp, DEFAULT_GRASP.launch_s / 2, TOUCHING_EFFORT_NM)
     after_launch = (LAUNCH_STEPS + 1) * GripperMotors.STEP_S
-    assert _asked_nm(grasp, after_launch, dq=CLOSING_DQ) > HOLD_NM + 1e-9
-    assert _asked_nm(grasp, after_launch + GripperMotors.STEP_S, TOUCHING_EFFORT_NM) == pytest.approx(HOLD_NM)
+    assert _asked_nm(grasp, after_launch, 1.1 * TOUCHING_EFFORT_NM) > HOLD_NM + 1e-9
+    assert _touch(grasp, after_launch + GripperMotors.STEP_S) == pytest.approx(HOLD_NM)
+
+
+def _after_a_launch() -> tuple[Grasp, float]:
+    """A grasp that closed for one launch with the motor at rest at the object, and the time of its first update after
+    the launch."""
+    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    for i in range(LAUNCH_STEPS + 1):
+        _asked_nm(grasp, i * GripperMotors.STEP_S)
+    return grasp, (LAUNCH_STEPS + 1) * GripperMotors.STEP_S
+
+
+def test_one_reading_of_a_touch_reads_no_touch():
+    """One reading can catch the motor in the jolt of a target step."""
+    grasp, now = _after_a_launch()
+    step = GripperMotors.STEP_S
+    assert _asked_nm(grasp, now, TOUCHING_EFFORT_NM) > HOLD_NM + 1e-9
+    assert _asked_nm(grasp, now + step, BELOW_TOUCH_EFFORT_NM) > HOLD_NM + 1e-9
+    assert _asked_nm(grasp, now + 2 * step, 1.1 * TOUCHING_EFFORT_NM) > HOLD_NM + 1e-9
+    assert _asked_nm(grasp, now + 3 * step, TOUCHING_EFFORT_NM) == pytest.approx(HOLD_NM)
+
+
+def test_a_reply_read_again_is_one_reading():
+    """i2rt's control loop can update faster than its CAN loop replies, and then reads the last reply again."""
+    grasp, now = _after_a_launch()
+    step = GripperMotors.STEP_S
+    assert _asked_nm(grasp, now, TOUCHING_EFFORT_NM) > HOLD_NM + 1e-9
+    assert _asked_nm(grasp, now + step, TOUCHING_EFFORT_NM) > HOLD_NM + 1e-9
+    assert _asked_nm(grasp, now + 2 * step, 1.1 * TOUCHING_EFFORT_NM) == pytest.approx(HOLD_NM)
+
+
+def test_a_reading_that_repeats_for_more_updates_than_a_reread_reads_a_touch():
+    """A motor that stands against a rigid object can give the same reading in each new reply."""
+    grasp, now = _after_a_launch()
+    closing = [_asked_nm(grasp, now + i * GripperMotors.STEP_S, TOUCHING_EFFORT_NM) for i in range(4)]
+    assert closing[-1] == pytest.approx(HOLD_NM)
+
+
+@pytest.mark.parametrize('step_s', RIG_STEP_S)
+def test_the_effort_that_a_step_of_the_target_adds_reads_no_touch(step_s):
+    """A free motor reports its friction and the torque of the last target step, which passes the touch effort at the
+    update period of a rig."""
+    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    asked, efforts = 0.0, [0.0]
+    # The target stays short of the request, so it does not rest
+    for i in range(round((DEFAULT_GRASP.launch_s + 0.1) / step_s)):
+        last, asked = asked, _asked_nm(grasp, i * step_s, efforts[-1], dq=CLOSING_DQ)
+        efforts.append(-(GripperMotors.FRICTION_NM + asked - last))
+    assert asked > HOLD_NM + 1e-9
+    assert -efforts[-1] > DEFAULT_GRASP.touch_effort_nm
 
 
 def test_a_close_that_pauses_and_goes_on_reads_its_new_launch_as_no_touch():
     grasp, step = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD), GripperMotors.STEP_S
     q, now, paused_at = GRIPPER_OPEN_RAD, 0.0, GRIPPER_OPEN_RAD - 1.0
     while q > paused_at:
-        q = grasp.target(now, q, CLOSING_DQ, paused_at, 0.0, GRIPPER_KP, 0.0, HOLD_NM)  # the fingers follow the target
+        q = _target(grasp, now, q, CLOSING_DQ, paused_at, 0.0)  # the fingers follow the target
         now += step
     for _ in range(round(1.0 / step)):
         grasp.target(now, q, 0.0, paused_at, 0.0, GRIPPER_KP, 0.0, HOLD_NM)
@@ -5911,21 +6182,21 @@ def test_a_close_that_pauses_and_goes_on_reads_its_new_launch_as_no_touch():
     for i in range(LAUNCH_STEPS + 5):
         # the launch from rest, then a free close
         effort, dq = (TOUCHING_EFFORT_NM, 0.0) if i < LAUNCH_STEPS // 2 else (0.0, CLOSING_DQ)
-        target = grasp.target(now, q, dq, 0.0, effort, GRIPPER_KP, 0.0, HOLD_NM)
+        target = _target(grasp, now, q, dq, 0.0, effort)
         now += step
     assert -GRIPPER_KP * (target - q) > HOLD_NM + 1e-9
 
 
 def test_the_grasp_reads_a_touch_while_the_target_rests():
-    """The target can reach a request a little past the object before the fingers meet the object. i2rt's limiter can
-    then find a stall in the contact reply, and its target steps behind the target that the grasp sent."""
+    """The target can reach a request a little past the object before the fingers meet the object. The request can
+    then fall a little behind the fingers."""
     grasp, step = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD), GripperMotors.STEP_S
     past_object = OBJECT_AT_RAD - 0.01
     for i in range(LAUNCH_STEPS + 5):
         _asked_nm(grasp, i * step, request=past_object)
     touched = (LAUNCH_STEPS + 5) * step
-    assert _asked_nm(grasp, touched, TOUCHING_EFFORT_NM, request=OBJECT_AT_RAD + 0.001) <= HOLD_NM + 1e-9
-    closing = _close_after(grasp, touched + step, request=0.0)
+    assert _touch(grasp, touched, request=OBJECT_AT_RAD + 0.001) <= HOLD_NM + 1e-9
+    closing = _close_after(grasp, touched + 2 * step, request=0.0)
     assert max(closing) <= HOLD_NM + 1e-9
 
 
@@ -6193,11 +6464,13 @@ def _asked_by_channel(monkeypatch, rig) -> dict[str, dict[str, Any]]:
     return asked
 
 
+@NEEDS_SHARED_KINEMATICS
 def test_the_yambox_station_hands_its_gravity_compensation_to_both_chains(monkeypatch):
     for asked in _asked_by_channel(monkeypatch, embodiment_cfg.yam_bimanual_yambox).values():
         np.testing.assert_array_equal(asked['gravity_comp_factor'], STATION_GRAVITY_COMP)
 
 
+@NEEDS_SHARED_KINEMATICS
 def test_each_bimanual_chain_gets_the_compensation_of_its_own_arm(monkeypatch):
     left_channel, right_channel = 'can-left', 'can-right'
     left, right = [1.0, 1.1, 1.4, 1.4, 1.0, 1.0], [1.0, 1.2, 1.3, 1.5, 1.0, 1.0]

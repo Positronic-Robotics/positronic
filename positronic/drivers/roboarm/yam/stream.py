@@ -16,10 +16,10 @@ class StreamTuning:
     step that the guard holds: from there the cap holds until a step lands on its target at a speed that can stop in
     one control tick. A followed target that the posture misses for
     ``turn_after_s`` turns the arm to the IK answer in another posture where that answer costs less, at
-    ``turn_speed_rad_s``. The turn holds after ``turn_after_s`` with no command. A joint that moves faster as the turn
-    starts slows to that speed within the acceleration cap, and never moves faster than the joint speed cap. The cost of
-    a posture is its miss, a turn of 1 rad weighing as 0.1 m, plus ``travel_cost_m_per_rad`` for each radian of the
-    joint that travels farthest to it.
+    ``turn_speed_rad_s``. The turn, and a followed target that the search of the postures found out of reach, hold
+    after ``turn_after_s`` with no command. A joint that moves faster as the turn starts slows to that speed within the
+    acceleration cap, and never moves faster than the joint speed cap. The cost of a posture is its miss, a turn of 1
+    rad weighing as 0.1 m, plus ``travel_cost_m_per_rad`` for each radian of the joint that travels farthest to it.
     ``search_steps_per_tick`` caps the LM steps of a search of the postures in a tick; it holds one follow
     (``kinematics.FOLLOW_STEPS``) at least, the largest piece of a search.
     ``follow_iterations`` sets the damped least squares steps that follow the target in each tick; the follows of a
