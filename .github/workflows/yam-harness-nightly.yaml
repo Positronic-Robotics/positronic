@@ -34,6 +34,9 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
+      - name: Download the Menagerie YAM model
+        run: uv run --locked python -m mujoco_menagerie prefetch i2rt_yam
+
       - name: Run the YAM harness
         env:
           YAM_HARNESS_CASES: ${{ inputs.cases || '2000' }}

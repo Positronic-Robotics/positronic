@@ -32,6 +32,8 @@ dependencies = [
     "msgpack",
     "msgpack-numpy==0.4.8",
     "mujoco==4.0.1",
+    # The MuJoCo models of a robot spec that names a path `menagerie/<directory>/<file>`. A model downloads on first use.
+    "mujoco-menagerie==2026.11.3",
     "numpy",
     "opencv-python-headless",
     "opentelemetry-api>=1.42",  # no-op span surface; the SDK ships in the `telemetry` extra
@@ -241,6 +243,8 @@ mujoco = "2026-11-12T00:00:00Z"
 mujoco-core = "2026-11-12T00:00:00Z"
 mujoco-studio = "2026-11-12T00:00:00Z"
 mujoco-studio-wasm = "2026-11-12T00:00:00Z"
+# mujoco-menagerie 2026.11.3 came out after `exclude-newer`.
+mujoco-menagerie = "2026-11-11T00:00:00Z"
 
 [tool.uv.sources]
 positronic-platform-client = { workspace = true }
@@ -385,6 +389,14 @@ root = "positronic/simulator/molmo_spaces"
 extraPaths = [".", "positronic/simulator/env_server"]
 
 [[tool.basedpyright.executionEnvironments]]
+root = "positronic/simulator/robot_spec"
+extraPaths = [".", "positronic/simulator/env_server"]
+
+[[tool.basedpyright.executionEnvironments]]
+root = "positronic/simulator/mujoco_env"
+extraPaths = [".", "positronic/simulator/env_server", "positronic/simulator/robot_spec"]
+
+[[tool.basedpyright.executionEnvironments]]
 root = "positronic/simulator/amazon_abc"
 extraPaths = [".", "positronic/simulator/env_server", "positronic/drivers/gripper"]
 
@@ -394,10 +406,6 @@ include = [
     "positronic*",
     "pimm*",
 ]
-
-[tool.setuptools.exclude-package-data]
-# The test judge's model needs its meshes, which the wheel does not carry, so the wheel carries none of it.
-positronic = ["drivers/roboarm/tests/menagerie_i2rt_yam/*"]
 
 [tool.setuptools.package-data]
 # Include static assets and XML files needed at runtime

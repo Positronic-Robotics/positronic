@@ -1,0 +1,32 @@
+# A small two-arm robot for the tests of the robot seam. Its MuJoCo models are in models/. The isaac entry is empty: it
+# gives the per-engine values a second engine, and the tests give that engine a check that passes.
+descriptor: fake.two_arm
+models:
+  isaac: {}
+  mujoco:
+    arm: models/fake_arm.xml
+    gripper: {model: models/fake_gripper.xml, attach_to: tip}
+    base: {pos: [0.0, 0.0, 0.01]}
+    arms: {left: {prefix: left_}, right: {prefix: right_}}
+    commands:
+      robot_command.left: {actuators: [joint1, joint2, joint3]}
+      target_grip.left: {actuator: fingers, closed: 255}
+      target_grip.right: {actuator: fingers}
+root_in_rig_world: [0.3, 0.0, 0.2]
+arms:
+  left: {mount: [0.0, 0.3, 0.0], site: {isaac: left_tip, mujoco: pinch},
+         control_frame: {pos: {isaac: [0.0, 0.0, 0.0], mujoco: [0.0, 0.0, 0.01]}, rot_wxyz: [1.0, 0.0, 0.0, 0.0]}}
+  right: {mount: [0.0, -0.3, 0.0], site: {isaac: right_tip, mujoco: pinch}}
+commands:
+  robot_command.left: {kind: joints}
+  target_grip.left: {kind: grip}
+  robot_command.right: {kind: pose}
+  target_grip.right: {kind: grip}
+cameras:
+  top_cam: {wire: image.exterior, parent: root, pos: [0.0, 0.0, 1.0], rot_wxyz: [0.0, 1.0, 0.0, 0.0],
+            size: [64, 48], intrinsics: {fx: 50.0, fy: 50.0, cx: 31.5, cy: 23.5}}
+  left_wrist_cam: {wire: image.wrist_left, parent: {isaac: left_link3, mujoco: left_link_3},
+                   pos: {isaac: [0.0, 0.0, 0.05], mujoco: [0.0, 0.05, 0.0]},
+                   rot_wxyz: {isaac: [0.5, 0.5, -0.5, -0.5], mujoco: [0.707107, 0.0, 0.707107, 0.0]},
+                   size: [64, 48], intrinsics: {fx: 40.0, fy: 40.0, cx: 31.5, cy: 23.5}}
+camera_sets: {top_and_wrist: [top_cam, left_wrist_cam]}

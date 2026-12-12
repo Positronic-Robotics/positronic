@@ -45,17 +45,19 @@ JOINT_DELTA = 'joint_vel'  # Wire spelling used by existing environment servers.
 HOLD = 'hold'
 CANONICAL_COMMAND_TYPES = (CARTESIAN, CARTESIAN_DELTA, JOINT_POS, JOINT_DELTA, HOLD)
 
-# The command channels of one arm. The wire cannot import positronic's ``keys``; a test pins them equal.
-ROBOT_COMMAND = 'robot_command'
-TARGET_GRIP = 'target_grip'
+# Names of positronic's ``keys``. The wire cannot import ``keys``; a test pins them equal.
+ROBOT_COMMAND = 'robot_command'  # the command channel of one arm
+TARGET_GRIP = 'target_grip'  # the grip channel of one arm
+IMAGE_PREFIX = 'image.'  # the start of each image observation key
 # The joint signal an arm's mount is keyed by in the recorded static meta.
 ROBOT_STATE = 'robot_state'
 JOINTS_SUFFIX = '.q'
 MOUNTS = 'mounts'
 
 
-def arm_channel(channel: str, arm: str) -> str:
-    return f'{channel}.{arm}'
+def arm_channel(channel: str, arm: str | None) -> str:
+    """``channel`` for ``arm``: the bare channel when the arm is unnamed, ``channel.{arm}`` otherwise."""
+    return channel if arm is None else f'{channel}.{arm}'
 
 
 COMMAND_TYPE = 'type'

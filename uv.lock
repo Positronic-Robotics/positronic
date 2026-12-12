@@ -94,6 +94,7 @@ configuronic = false
 dreamlabs-client = "2026-10-27T00:00:00Z"
 mujoco = "2026-11-12T00:00:00Z"
 mujoco-core = "2026-11-12T00:00:00Z"
+mujoco-menagerie = "2026-11-11T00:00:00Z"
 mujoco-studio = "2026-11-12T00:00:00Z"
 mujoco-studio-wasm = "2026-11-12T00:00:00Z"
 pos3 = false
@@ -4158,6 +4159,18 @@ wheels = [
 ]
 
 [[package]]
+name = "mujoco-menagerie"
+version = "2026.11.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "mujoco" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/c3/2b/ec8291055860eed871e72d18f6db9a745c9a3ac9a7afbd8d4d42aa2a5c1b/mujoco_menagerie-2026.11.3.tar.gz", hash = "sha256:bd3248c6e350674412cf89aeeb4a3a4982d85b838fd841236ffb0edb5b5a468f", size = 24874, upload-time = "2026-11-10T20:21:10.312Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ec/c1/5ab92b421ff95c5882d385a7652fef8be224817b7bfac60f58f6e99ffeae/mujoco_menagerie-2026.11.3-py3-none-any.whl", hash = "sha256:eaebef562eca86f57547e6764f75f49dc8ef2ac39c72d6f856bd282ba196c4e3", size = 30134, upload-time = "2026-11-10T20:21:08.984Z" },
+]
+
+[[package]]
 name = "mujoco-studio"
 version = "4.0.1"
 source = { registry = "https://pypi.org/simple" }
@@ -5655,6 +5668,7 @@ dependencies = [
     { name = "msgpack" },
     { name = "msgpack-numpy" },
     { name = "mujoco" },
+    { name = "mujoco-menagerie" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-yam' or extra == 'extra-10-positronic-lerobot' and (extra == 'extra-10-positronic-lerobot-0-3-3' or extra == 'extra-10-positronic-molmoact2') or extra == 'extra-10-positronic-lerobot-0-3-3' and extra == 'extra-10-positronic-molmoact2'" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-lerobot' or extra == 'extra-10-positronic-lerobot-0-3-3' or extra == 'extra-10-positronic-molmoact2' or extra != 'extra-10-positronic-yam'" },
     { name = "opencv-python-headless", version = "4.11.0.86", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-lerobot' or extra == 'extra-10-positronic-lerobot-0-3-3' and (extra == 'extra-10-positronic-molmoact2' or extra == 'extra-10-positronic-yam') or extra == 'extra-10-positronic-molmoact2' and extra == 'extra-10-positronic-yam'" },
@@ -5816,6 +5830,7 @@ requires-dist = [
     { name = "msgpack" },
     { name = "msgpack-numpy", specifier = "==0.4.8" },
     { name = "mujoco", specifier = "==4.0.1" },
+    { name = "mujoco-menagerie", specifier = "==2026.11.3" },
     { name = "numpy" },
     { name = "nvidia-ml-py", marker = "extra == 'telemetry'" },
     { name = "opencv-python-headless" },
