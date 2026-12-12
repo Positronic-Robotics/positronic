@@ -265,8 +265,9 @@ def test_an_open_of_the_chain_after_a_fault_keeps_the_box_of_the_last_set_bounds
         run.commands.push(ACROSS)
         run.run_for(3.0)
     assert _last_arm_meta(run)[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == applied
-    assert _last_state(run).guard is not None
-    assert _last_state(run).guard.bindings[BoxSide.LEFT] == 1
+    report = _last_state(run).guard
+    assert report is not None
+    assert report.bindings[BoxSide.LEFT] == 1
 
 
 # A real YAM park rests 22-27 mrad short of the parking pose on joints 2-4, so it corrects past the stops
