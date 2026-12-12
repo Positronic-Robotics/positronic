@@ -37,6 +37,7 @@ from positronic.policy.processors import (
     ChunkedSchedule,
     ConstantDuration,
     DurationEstimate,
+    HoldLatestCommands,
     RTCSchedule,
     TrajectoryPlayer,
 )
@@ -266,6 +267,11 @@ def chunked_schedule_v2(
 ) -> dict[str, Any]:
     """Translate the scheduler that keeps its pending commands after an execution error."""
     return chunked_schedule_v3(fps, horizon_sec, record_stats, inference_lead, replan_on_error=False)
+
+
+def hold_latest_commands_v1(fps: float) -> HoldLatestCommands:
+    """Version 1 takes only ``fps`` and adds no time to the observation of a poll."""
+    return HoldLatestCommands(fps)
 
 
 class RTCScheduleV1(Policy):

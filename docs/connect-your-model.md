@@ -387,6 +387,46 @@ description = sequence(
 
 The client refuses a mapping at `robot_command` with a `PolicyCommandError`.
 
+### Serve a policy
+
+`positronic.policy.serve.PolicyModel` serves a `Policy` object, such as a policy made of calls
+([Routines](../positronic/policy/docs/routines.md)), so that a rig runs it as a remote policy:
+
+```python
+from positronic_model_server.server import ModelServer
+from positronic_model_server.server_wire import ServedHostPort
+from positronic_model_server.websocket_wire import WebsocketWire
+
+from positronic.policy.serve import PolicyModel
+
+server = ModelServer(lambda: PolicyModel(policy, codec, fps=15.0))
+server.serve([WebsocketWire(ServedHostPort('0.0.0.0', 8000))])
+```
+
+Each session runs the policy once: the run starts as the session opens, and each `infer` advances it by one step. The
+time of the run is the time of the observation, `obs_time_ns`, and is 0 before the first observation. The policy
+observes the wire observation that `codec` encodes, and the commands of its steps are answer fields that `codec`
+decodes, as absolute targets. The answer carries the call tag of each step in the reserved field `call`, and the harness
+records it as `policy.call`. The handshake states `policy.meta()` and the frames that the run states as it starts.
+The session checks the observations that the policy needs in the wire observation, so the handshake names no
+observation in `needs`.
+`BaseHelpFields` in the client stack carries the help request, so the served policy can ask the operator when it runs as
+the base of a `Dagger` (`--policy=.dagger`). [`aspire/`](../aspire/README.md) holds an example, `PickCube`, its
+serve entry and an image recipe.
+
+The limits:
+
+- A served policy cannot call a `RemotePolicy`, whose steps carry rig commands, not answer fields. A
+  [submitted image](submit-a-policy-image.md) has no network. Load every call into the server process.
+- The policy states the needs of all its calls in its own `meta()` (`joined_meta`).
+- Over the wire, the policy returns only its end, not a typed result.
+- A served base does not pause while the operator drives. After the operator takes control with no request and hands
+  back, the policy goes on from its own state. Its next answer is a target from its own plan, so the arm can move far.
+- The rig repeats the last answer on each step until the next answer. A delta action codec then repeats its last delta,
+  so serve absolute targets only.
+- A session closes only after its submitted functions end. The server closes sessions and answers each `infer` on one
+  thread, so a function that hangs stalls every session.
+
 ## Test your server
 
 Test a server in a simulator first, then on a recorded robot episode. Both tests run the client that runs on a rig.
