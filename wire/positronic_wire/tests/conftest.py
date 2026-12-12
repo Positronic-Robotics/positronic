@@ -6,16 +6,11 @@ import pytest
 
 
 def _relay(source: socket.socket, sink: socket.socket) -> None:
-    try:
-        while data := source.recv(65536):
-            sink.sendall(data)
-    except OSError:
-        pass  # either end closed mid-relay
-    finally:
-        try:
-            sink.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
+    """Copies ``source`` to ``sink`` until ``source`` ends, then ends ``sink``. A failure raises in the relay's thread,
+    and pytest reports it."""
+    while data := source.recv(65536):
+        sink.sendall(data)
+    sink.shutdown(socket.SHUT_WR)
 
 
 def _tunnel(conn: socket.socket, names: Mapping[str, str], asked: list[str]) -> None:
@@ -61,12 +56,17 @@ _PROXY_VARIABLES = ('ws_proxy', 'wss_proxy', 'socks_proxy', 'http_proxy', 'https
 
 
 @pytest.fixture
-def proxy_named_in(monkeypatch) -> Callable[[str, Mapping[str, str]], list[str]]:
-    """Starts a proxy that resolves the host names of a mapping, as a proxy on a private network does, and names it in
-    one environment variable. Returns the targets of the CONNECTs it got, in order."""
+def no_proxy_named(monkeypatch) -> None:
+    """An environment that names no proxy and exempts no host."""
     for variable in _PROXY_VARIABLES:
         monkeypatch.delenv(variable, raising=False)
         monkeypatch.delenv(variable.upper(), raising=False)
+
+
+@pytest.fixture
+def proxy_named_in(monkeypatch, no_proxy_named) -> Callable[[str, Mapping[str, str]], list[str]]:
+    """Starts a proxy that resolves the host names of a mapping, as a proxy on a private network does, and names it in
+    one environment variable. Returns the targets of the CONNECTs it got, in order."""
 
     def start(variable: str, names: Mapping[str, str]) -> list[str]:
         asked: list[str] = []
