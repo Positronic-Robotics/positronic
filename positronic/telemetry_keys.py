@@ -70,6 +70,9 @@ ATTR_EPISODE_FRAMES_DRIVER_GE_50MS = 'episode.frames_driver_ge_50ms'
 ATTR_EPISODE_FRAMES_DRIVER_GE_100MS = 'episode.frames_driver_ge_100ms'
 ATTR_EPISODE_FRAMES_DRIVER_GE_200MS = 'episode.frames_driver_ge_200ms'
 ATTR_EPISODE_FRAMES_DRIVER_SUM_MS = 'episode.frames_driver_sum_ms'
+# On `episode`, at its end: the usage of the harness process and of each of its multiprocessing children, under
+# `episode.process.<multiprocessing process name>.<field>`, with each field of `telemetry.ProcessUsage`.
+ATTR_EPISODE_PROCESS_PREFIX = 'episode.process.'
 ATTR_PASS_FAILED = 'pass.failed'
 
 # What the server reported, stamped on `policy.infer` under this prefix — `served.infer_ms`, its sibling

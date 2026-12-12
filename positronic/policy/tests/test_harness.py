@@ -1,15 +1,19 @@
 """Timing contracts for processor execution and simulated chunk playback."""
 
 import gc
+import multiprocessing
+import os
 import re
 import threading
 import time
 import traceback
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import replace
 from enum import Enum
 from functools import partial
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1677,6 +1681,87 @@ def test_episode_spans_include_reset_and_recorder_flush(episode_harness, tmp_pat
     else:
         flush = next(s for s in spans if s.name == telemetry_keys.SPAN_RECORD_IO)
         assert flush.parent_id == episode.span_id
+
+
+def _one_episode_span(h, tmp_path):
+    """Run one episode of ``h`` that ends by a done signal, with telemetry bound, and return its span."""
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-episode'):
+        h.caller(Rollout(Task('move', None), Hold(), h.dataset))
+        next(h.loop)
+        h.world.clock.advance_to_ns(100_000_000)
+        h.observation.emit(1)
+        next(h.loop)
+        h.done.emit({eval_keys.SUCCESS: True})
+        next(h.loop)
+        h.world.request_stop()
+        list(h.loop)
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    return next(s for s in spans if s.name == telemetry_keys.SPAN_EPISODE)
+
+
+@contextmanager
+def _multiprocessing_child(name: str) -> Iterator[BaseProcess]:
+    child = multiprocessing.get_context('spawn').Process(target=time.sleep, args=(60,), name=name, daemon=True)
+    child.start()
+    try:
+        yield child
+    finally:
+        child.kill()
+        child.join()
+
+
+def _process_attrs(episode, name: str) -> dict[str, Any]:
+    prefix = f'{telemetry_keys.ATTR_EPISODE_PROCESS_PREFIX}{name}.'
+    return {key.removeprefix(prefix): value for key, value in episode.attrs.items() if key.startswith(prefix)}
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads process state from /proc')
+def test_the_episode_span_carries_the_usage_of_the_harness_process_and_of_each_multiprocessing_child(
+    episode_harness, tmp_path
+):
+    with _multiprocessing_child('usage-child'):
+        episode = _one_episode_span(episode_harness, tmp_path)
+
+    own = telemetry.ProcessUsage(**_process_attrs(episode, multiprocessing.current_process().name))
+    child = telemetry.ProcessUsage(**_process_attrs(episode, 'usage-child'))
+    assert own.threads >= 1 and own.rss_b > 0 and own.cpu_s > 0
+    assert child.threads >= 1 and child.rss_b > 0
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads process state from /proc')
+def test_the_usage_of_many_processes_keeps_the_other_episode_attributes(episode_harness, tmp_path, monkeypatch):
+    names = [f'child-{i}' for i in range(60)]
+    children = [SimpleNamespace(name=name, pid=os.getpid()) for name in names]
+    monkeypatch.setattr(multiprocessing, 'active_children', lambda: children)
+
+    episode = _one_episode_span(episode_harness, tmp_path)
+
+    assert telemetry_keys.ATTR_EPISODE_INDEX in episode.attrs
+    assert telemetry_keys.ATTR_EPISODE_STEPS in episode.attrs
+    for name in names:
+        assert set(_process_attrs(episode, name)) == set(telemetry.ProcessUsage._fields)
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads process state from /proc')
+def test_a_failed_usage_read_drops_only_that_process_and_the_episode_ends(
+    episode_harness, tmp_path, monkeypatch, caplog
+):
+    read = telemetry.process_usage
+    with _multiprocessing_child('unreadable-child') as unreadable:
+
+        def failing_for_one_child(pid: int) -> telemetry.ProcessUsage | None:
+            if pid == unreadable.pid:
+                raise PermissionError(f'/proc/{pid}/stat')
+            return read(pid)
+
+        monkeypatch.setattr(telemetry, 'process_usage', failing_for_one_child)
+        episode = _one_episode_span(episode_harness, tmp_path)
+
+    assert _process_attrs(episode, 'unreadable-child') == {}
+    assert set(_process_attrs(episode, multiprocessing.current_process().name)) == set(telemetry.ProcessUsage._fields)
+    assert telemetry_keys.ATTR_EPISODE_PARTIAL not in episode.attrs
+    assert episode_harness.dataset.episodes[0].static[eval_keys.SUCCESS] is True
+    assert f'unreadable-child (pid {unreadable.pid})' in caplog.text
 
 
 class SetsServerMetaOnFirstStep(Hold):
