@@ -176,7 +176,7 @@ class FakeDevice:
     The n-th read carries the n-th of ``flags``, and 0 after them. Its exposure starts n frames after the first.
     """
 
-    def __init__(self, path: str, frame: np.ndarray, size: tuple[int, int], flags: tuple[int, ...]):
+    def __init__(self, path: Path, frame: np.ndarray, size: tuple[int, int], flags: tuple[int, ...]):
         self.path, self.frame, self.size = path, frame, size
         self.flags = list(flags)
         self.reads = 0
@@ -264,7 +264,7 @@ def _camera(
     """The driver for the ZED 2i fixture, whose capture node sends ``frame``, and the devices it opened."""
     opened: list[FakeDevice] = []
 
-    def device(path: str) -> FakeDevice:
+    def device(path: Path) -> FakeDevice:
         opened.append(FakeDevice(path, frame, size, flags))
         return opened[-1]
 
@@ -311,7 +311,7 @@ def test_the_camera_opens_the_capture_node_of_its_serial_at_the_side_by_side_siz
     _first_image(camera)
 
     (device,) = opened
-    assert device.path == '/dev/video7'
+    assert device.path == Path('/dev/video7')
     assert device.format == ('capture', 2 * WIDTH, HEIGHT, 'YUYV')
 
 

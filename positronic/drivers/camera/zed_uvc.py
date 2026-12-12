@@ -115,11 +115,11 @@ class ZedUvcCamera(V4l2Camera):
         self._maps: tuple[np.ndarray, np.ndarray] | None = None
         self._yuv_to_rgb = colour.affine()
 
-    def _device_node(self) -> str:
+    def _device_node(self) -> Path:
         node = video_node(self.serial)
         if node is None:
             raise OSError(errno.ENODEV, f'No ZED with serial {self.serial} on the USB bus')
-        return str(node)
+        return node
 
     def _set_controls(self, device: Device) -> None:
         super()._set_controls(device)
