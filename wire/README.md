@@ -167,8 +167,9 @@ parks and ends them.
 timeout is one wall-clock deadline over the name lookup, every address the name resolves to, and every
 read, so a server the caller did not write cannot hold the call past it. Both go through a proxy that the
 environment names for the session URL, as `dial` does, and the proxy resolves the host name. The deadline
-then covers every step but the lookup of the proxy's own name. The `roboarena` probe does the same. The
-calls of `modal_websocket_tls` to the Modal edge open a direct socket.
+covers every step through an HTTP proxy. An `https://` proxy carries a `ws://` session only: neither these
+calls nor `dial` put a second TLS session inside the proxy's. The `roboarena` probe does the same. The calls
+of `modal_websocket_tls` to the Modal edge open a direct socket.
 
 | What came back | Means |
 |---|---|

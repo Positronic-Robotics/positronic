@@ -20,11 +20,11 @@ from typing import Any, ClassVar, Generic
 
 from positronic_wire import wire
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidMessage, InvalidStatus, ProxyError
-from websockets.proxy import get_proxy, parse_proxy
-from websockets.sync.client import connect, connect_http_proxy, connect_socks_proxy, unix_connect
+from websockets.proxy import Proxy, get_proxy, parse_proxy, prepare_connect_request
+from websockets.sync.client import connect, connect_socks_proxy, read_connect_response, unix_connect
 from websockets.sync.connection import Connection
 from websockets.sync.utils import Deadline
-from websockets.uri import parse_uri
+from websockets.uri import WebSocketURI, parse_uri
 
 
 class WebsocketClientConnection(wire.ClientConnection):
@@ -299,15 +299,35 @@ def connected_socket_to(url: str, timeout: float) -> socket.socket:
     """A TCP socket to the server of the websocket ``url``, as ``connect`` opens one: through the proxy that the
     environment names for ``url``, which resolves the server's name, else ``connected_socket``.
 
-    ``timeout`` covers every step but the lookup of the proxy's own name, which ``connect`` does not bound either.
+    ``timeout`` covers every step through an HTTP proxy. A SOCKS proxy gets the bound that ``connect`` gives it.
     """
     uri = parse_uri(url)
     if (named := get_proxy(uri)) is None:
         return connected_socket(uri.host, uri.port, timeout)
-    proxy, deadline = parse_proxy(named), Deadline(timeout)
+    proxy = parse_proxy(named)
     if proxy.scheme.startswith('socks'):
-        return connect_socks_proxy(proxy, uri, deadline)
-    return connect_http_proxy(proxy, uri, deadline)
+        return connect_socks_proxy(proxy, uri, Deadline(timeout))
+    return _http_tunnel(proxy, uri, timeout)
+
+
+def _http_tunnel(proxy: Proxy, uri: WebSocketURI, timeout: float) -> socket.socket:
+    """A CONNECT tunnel to the server of ``uri`` through the HTTP ``proxy``, open within ``timeout`` seconds.
+
+    FOOTGUN: ``connect_http_proxy`` arms its timeout once per address of the proxy, so this opens the socket to the
+    proxy with ``connected_socket`` and does the rest of its exchange.
+    """
+    deadline = Deadline(timeout)
+    sock = connected_socket(proxy.host, proxy.port, timeout)
+    try:
+        if proxy.scheme == 'https':
+            sock.settimeout(deadline.timeout())
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=proxy.host)
+        sock.sendall(prepare_connect_request(proxy, uri))
+        read_connect_response(sock, deadline)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
 
 
 class _HTTPConnectionOn(HTTPConnection):

@@ -731,6 +731,20 @@ def test_a_tunnel_that_the_proxy_refuses_is_no_answer(proxy_named_in):
     assert tunnels == [f'{_BEHIND_THE_PROXY}:8000'] * 2
 
 
+def test_one_timeout_covers_every_address_the_proxys_name_resolves_to(no_proxy_named, dropping, monkeypatch):
+    """``connect_http_proxy`` gives each address of the proxy the whole timeout; four would take four times as long."""
+
+    def four_records(*_args, **_kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', dropping)] * 4
+
+    monkeypatch.setattr(websocket, 'socket', SimpleNamespace(**(vars(socket) | {'getaddrinfo': four_records})))
+    monkeypatch.setenv('http_proxy', f'http://four-records.example:{dropping[1]}')
+    started = time.monotonic()
+    assert _refusal_of_keepalive(_at(_BEHIND_THE_PROXY, 8000), 0.4) is wire.Refusal.SILENT
+    assert _WEBSOCKET.probe(_at(_BEHIND_THE_PROXY, 8000), None, 0.4) is wire.Refusal.SILENT
+    assert time.monotonic() - started < 2.0, 'the timeout did not cover every address of the proxy'
+
+
 def test_the_tls_member_asks_the_proxy_for_its_edge(proxy_named_in):
     tls = websocket.WebsocketTlsClientWire()
     tunnels = proxy_named_in('https_proxy', {})
