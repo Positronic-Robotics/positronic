@@ -39,31 +39,50 @@ ARM = """
   </worldbody>
 </mujoco>
 """
+# ARM with every link along the vertical axis of the base at zero joints
+UPRIGHT_ARM = (
+    ARM
+    .replace('fromto="0 0 0 0.25 0 0"', 'fromto="0 0 0 0 0 0.25"')
+    .replace('pos="0.25 0 0"', 'pos="0 0 0.25"')
+    .replace('fromto="0 0 0 0.1 0 0"', 'fromto="0 0 0 0 0 0.1"')
+    .replace('pos="0.1 0 0" zaxis="1 0 0"', 'pos="0 0 0.1"')
+)
 REACH = Reach(center=np.array([0.0, 0.0, 0.1]), radius_m=0.5, axis_radius_m=0.05, wrist_offset=np.array([0, 0, 0.1]))
 TICK_S = 0.01
 START = np.array([0.0, 0.3, 0.5, 0.8, 0.0, 0.0])  # the tool points down
 SPEED, ACCEL, JERK = np.pi, 12.0, 1000.0
 
 
-def _servo(reach: Reach = REACH, joint_range: tuple[int, float, float] | None = None, **tuning) -> Servo:
-    """A servo of ARM, with ``joint_range`` as (joint index, lower, upper) in place of the range of one joint."""
-    model = mj.MjModel.from_xml_string(ARM)
+def _servo(
+    reach: Reach = REACH, joint_range: tuple[int, float, float] | None = None, arm: str = ARM, **tuning
+) -> Servo:
+    """A servo of ``arm``, with ``joint_range`` as (joint index, lower, upper) in place of the range of one joint."""
+    model = mj.MjModel.from_xml_string(arm)
     if joint_range is not None:
         model.jnt_range[joint_range[0]] = joint_range[1:]
     motion = Motion(np.full(6, SPEED), np.full(6, ACCEL), np.full(6, JERK))
     return Servo(ServoModel(model, 'tool', motion, reach), ServoTuning(**tuning))
 
 
-def _stream(servo: Servo, target: geom.Transform3D, seconds: float, aim_for_s: float | None = None, guard=None):
-    """Tick ``servo`` for ``seconds`` at 100 Hz, aiming at ``target`` for ``aim_for_s``; return the outputs."""
-    servo.start(START, 0.0)
+def _stream(
+    servo: Servo,
+    target: geom.Transform3D,
+    seconds: float,
+    aim_for_s: float | None = None,
+    guard=None,
+    driver=None,
+    start: np.ndarray = START,
+):
+    """Tick ``servo`` from ``start`` for ``seconds`` at 100 Hz, aiming at ``target`` for ``aim_for_s``; return the
+    outputs. The driver sends the joints of each output, or the joints that ``driver(now, out.q)`` gives."""
+    servo.start(start, 0.0)
     outputs = []
     for i in range(1, int(round(seconds / TICK_S)) + 1):
         now = i * TICK_S
         if aim_for_s is None or now <= aim_for_s:
             servo.aim(target, now)
         out = servo.step(now, guard)
-        servo.record_sent(out.q, out, now)
+        servo.record_sent(out.q if driver is None else driver(now, out.q), out, now)
         outputs.append(out)
     return outputs
 
@@ -104,6 +123,16 @@ def test_a_target_out_of_reach_stops_the_arm_at_the_nearest_pose_with_the_grip_k
     q = np.array([o.q for o in outputs])
     assert np.all(q >= servo.arm.lower - 1e-9) and np.all(q <= servo.arm.upper + 1e-9)
     assert abs(q[-1, 0] - START[0]) < 0.05  # the pan joint does not turn the arm to another posture
+
+
+def test_a_target_on_the_base_axis_from_a_pose_on_it_moves_the_tool_out_to_the_axis_radius():
+    servo = _servo(arm=UPRIGHT_ARM)
+    pose = servo.fk(np.zeros(6))
+    assert not np.any(pose.translation[:2])
+    target = geom.Transform3D(pose.translation - np.array([0.0, 0.0, 0.2]), pose.rotation)
+    outputs = _stream(servo, target, 2.0, start=np.zeros(6))
+    assert outputs[-1].limits & Limit.OUT_OF_REACH
+    assert np.linalg.norm(servo.fk(outputs[-1].q).translation[:2]) > REACH.axis_radius_m - 1e-3
 
 
 def test_past_a_reach_wider_than_the_arm_the_arm_keeps_the_grip_and_gives_up_the_point():
@@ -203,6 +232,38 @@ def test_a_step_that_the_driver_held_back_starts_the_next_plan_from_the_joints_i
     after = servo.step(0.22)
     assert np.max(np.abs(out.dq)) > 0.5
     assert np.max(np.abs(after.q - held)) < 0.5 * ACCEL * TICK_S**2
+
+
+def test_a_driver_that_changes_each_step_by_a_hair_brings_the_arm_to_the_target_as_fast_as_the_servo_plans():
+    servo = _servo()
+    target = _moved(servo, (0.10, 0.08, -0.05))
+
+    def arrival(outputs: list[ServoOutput]) -> int:
+        """The tick from which the tool stays within 1 mm of the target."""
+        far = [bool(np.linalg.norm(servo.fk(o.q).translation - target.translation) >= 1e-3) for o in outputs]
+        return len(far) - far[::-1].index(True)
+
+    planned = _stream(_servo(), target, 1.0)
+    moved = _stream(_servo(), target, 1.0, driver=lambda now, q: q + 1e-9)
+    assert arrival(moved) <= arrival(planned) + 1
+
+
+def test_the_steps_of_a_driver_that_slows_a_joint_within_the_acceleration_limit_and_lets_it_go_keep_the_limit():
+    sent = [START.copy(), START.copy()]
+
+    def driver(now: float, q: np.ndarray) -> np.ndarray:
+        """From 0.1 s to 0.4 s, joint 2 slows at half the acceleration limit, or less where the servo slows it more."""
+        q = q.copy()
+        if 0.1 <= now <= 0.4:
+            slowed = sent[-1][1] + (sent[-1][1] - sent[-2][1]) - 0.5 * ACCEL * TICK_S**2
+            q[1] = slowed if sent[-1][1] < slowed < q[1] else q[1]
+        sent.append(q)
+        return q
+
+    _stream(_servo(), _moved(_servo(), (0.0, 0.0, -0.3)), 1.0, driver=driver)
+    q = np.array(sent[1:])
+    assert np.max(np.abs(np.diff(q[:, 1]))) > 0.5 * SPEED * TICK_S
+    assert np.max(np.abs(np.diff(q, n=2, axis=0))) <= ACCEL * TICK_S**2 * (1 + 1e-6)
 
 
 def test_a_joint_that_cannot_stop_inside_its_range_stops_at_its_limit_and_goes_on_within_the_motion_limits():
