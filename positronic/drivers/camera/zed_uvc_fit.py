@@ -1,0 +1,283 @@
+"""Fit the CPU rectification of a ZED to images that the ZED SDK made of the same view, and report the residual.
+
+Usage
+  uv run --locked python -m positronic.drivers.camera.zed_uvc_fit --calibration SN<serial>.conf \\
+      --raw <frame>.yuyv [--raw <frame>.yuyv ...] --sdk <video>.mp4 --sdk-frame 0 [--sdk-frame 30 ...] [--out <dir>]
+
+A raw frame is the side-by-side YUYV stream of the camera in plain USB video mode, as V4L2 sends it: 2 bytes a pixel,
+both sensors side by side. The SDK images are frames of a video that the SDK driver recorded from the same camera
+pose, or PNG files. The tool takes the median of the raw frames and the median of the SDK frames, so hold the scene
+still, or point it at the parts that stay still.
+
+The geometry fit matches SIFT features between the raw left image and the SDK image. For each distortion model and
+each reading of the stereo extrinsics, it reports the residual of three fits: the calibration alone; the calibration
+and a rotation of the camera, which takes up a camera that turned on its mount since the SDK images; and the
+calibration, the rotation, the focal length and the principal point. The colour fit compares the raw image, warped
+onto the SDK image by the best geometry fit, with the SDK image: with `YuvToRgb()`, and with the affine conversion
+that fits best.
+"""
+
+import argparse
+import dataclasses
+import json
+from enum import StrEnum
+from pathlib import Path
+
+import av
+import cv2
+import numpy as np
+from scipy.optimize import least_squares
+
+from positronic.drivers.camera.zed_calibration import (
+    BT601_LIMITED,
+    DistortionModel,
+    Lens,
+    Rectification,
+    Resolution,
+    StereoCalibration,
+    StereoReading,
+    YuvToRgb,
+    read_calibration,
+    rectified_left,
+    yuyv_to_yuv,
+)
+
+# A residual below this many pixels counts as a match of the fit, for the share of matches that the report gives.
+INLIER_PX = 2.0
+# The residual at which the robust loss of the geometry fit stops growing as a square.
+LOSS_SCALE_PX = 1.5
+
+
+class FreeParameters(StrEnum):
+    """What a geometry fit moves, on top of the calibration."""
+
+    NONE = 'none'
+    # A turn of the camera on its mount since the SDK images
+    ROTATION = 'rotation'
+    # The turn, the focal length and the principal point of the output image
+    ROTATION_AND_CAMERA = 'rotation+camera'
+
+    @property
+    def parameter_count(self) -> int:
+        return {'none': 0, 'rotation': 3, 'rotation+camera': 6}[self.value]
+
+
+@dataclasses.dataclass(frozen=True)
+class GeometryFit:
+    """The residual of one fit, in pixels, over the feature matches."""
+
+    model: DistortionModel
+    stereo: StereoReading
+    free: FreeParameters
+    median_px: float
+    p90_px: float
+    inlier_share: float
+    rotation_vector: tuple[float, float, float]
+    focal_px: float
+    principal_point: tuple[float, float]
+
+
+@dataclasses.dataclass(frozen=True)
+class ColourFit:
+    """The colour difference between the warped raw image and the SDK image, in levels of 0..255."""
+
+    pixels: int
+    default_median_abs: tuple[float, ...]
+    fitted_median_abs: tuple[float, ...]
+    # Rows of R, G and B: the weights of Y, U and V, then the offset
+    fitted_matrix: tuple[tuple[float, ...], ...]
+
+
+def raw_left_yuv(raw_frames: list[np.ndarray]) -> np.ndarray:
+    """The YUV image, 3 bytes a pixel, of the median of the left halves of side-by-side YUYV frames."""
+    stacked = np.stack([frame[:, : frame.shape[1] // 2] for frame in raw_frames])
+    return yuyv_to_yuv(np.median(stacked, axis=0).astype(np.uint8))
+
+
+def read_raw_frame(path: Path, resolution: Resolution) -> np.ndarray:
+    width, height = resolution.size
+    return np.fromfile(path, dtype=np.uint8).reshape(height, 2 * width, 2)
+
+
+def read_sdk_images(path: Path, frames: list[int]) -> list[np.ndarray]:
+    """The RGB frames ``frames`` of the video ``path``, or the RGB image of a PNG file."""
+    if path.suffix.lower() == '.png':
+        image = cv2.imread(str(path))
+        if image is None:
+            raise FileNotFoundError(f'No PNG image at {path}')
+        return [cv2.cvtColor(image, cv2.COLOR_BGR2RGB)]
+    wanted, images = set(frames), {}
+    with av.open(str(path)) as container:
+        for index, frame in enumerate(container.decode(video=0)):
+            if index in wanted:
+                images[index] = frame.to_ndarray(format='rgb24')
+            if len(images) == len(wanted):
+                break
+    return [images[index] for index in frames]
+
+
+def feature_matches(raw_grey: np.ndarray, sdk_grey: np.ndarray, ratio: float = 0.75) -> tuple[np.ndarray, np.ndarray]:
+    """The points of the raw image and of the SDK image that SIFT matches both ways, with Lowe's ratio test."""
+    sift = cv2.SIFT.create(nfeatures=4000)
+    raw_points, raw_descriptors = sift.detectAndCompute(raw_grey, None)
+    sdk_points, sdk_descriptors = sift.detectAndCompute(sdk_grey, None)
+    if raw_descriptors is None or sdk_descriptors is None:
+        return np.empty((0, 2)), np.empty((0, 2))
+    matcher = cv2.BFMatcher(cv2.NORM_L2)
+    forward = matcher.knnMatch(raw_descriptors, sdk_descriptors, k=2)
+    backward = {m.queryIdx: m.trainIdx for m in matcher.match(sdk_descriptors, raw_descriptors)}
+    pairs = [
+        (pair[0].queryIdx, pair[0].trainIdx)
+        for pair in forward
+        if len(pair) == 2
+        and pair[0].distance < ratio * pair[1].distance
+        and backward.get(pair[0].trainIdx) == pair[0].queryIdx
+    ]
+    raw = np.array([raw_points[i].pt for i, _ in pairs], dtype=np.float64).reshape(-1, 2)
+    sdk = np.array([sdk_points[j].pt for _, j in pairs], dtype=np.float64).reshape(-1, 2)
+    return raw, sdk
+
+
+def _rays(lens: Lens, rotation: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """The unit rays of the rectified camera through the raw points ``points``."""
+    reshaped = points.reshape(-1, 1, 2)
+    if lens.model is DistortionModel.FISHEYE:
+        normalised = cv2.fisheye.undistortPoints(reshaped, lens.camera_matrix, lens.distortion, R=rotation)[:, 0]
+    else:
+        normalised = cv2.undistortPoints(reshaped, lens.camera_matrix, lens.distortion, R=rotation)[:, 0]
+    rays = np.hstack([normalised, np.ones((len(normalised), 1))])
+    return rays / np.linalg.norm(rays, axis=1, keepdims=True)
+
+
+def _project(rays: np.ndarray, rotation_vector: np.ndarray, focal: float, centre: np.ndarray) -> np.ndarray:
+    turned = rays @ cv2.Rodrigues(rotation_vector)[0].T
+    return focal * turned[:, :2] / turned[:, 2:3] + centre
+
+
+def _fit(
+    calibration: StereoCalibration, stereo: StereoReading, free: FreeParameters, raw: np.ndarray, sdk: np.ndarray
+) -> GeometryFit:
+    """Fit the parameters ``free`` to the matches of the raw points ``raw`` and the SDK points ``sdk``."""
+    rotation, camera = rectified_left(calibration, Rectification(model=calibration.left.model, stereo=stereo))
+    rays = _rays(calibration.left, rotation, raw)
+    start = np.array([0.0, 0.0, 0.0, camera[0, 0], camera[0, 2], camera[1, 2]])
+
+    def parameters(x: np.ndarray) -> tuple[np.ndarray, float, np.ndarray]:
+        full = start.copy()
+        full[: len(x)] = x
+        return full[:3], full[3], full[4:]
+
+    def residuals(x: np.ndarray) -> np.ndarray:
+        return (_project(rays, *parameters(x)) - sdk).ravel()
+
+    count = free.parameter_count
+    x = least_squares(residuals, start[:count], loss='soft_l1', f_scale=LOSS_SCALE_PX).x if count else start[:0]
+    distances = np.linalg.norm(residuals(x).reshape(-1, 2), axis=1)
+    rotation_vector, focal, centre = parameters(x)
+    return GeometryFit(
+        model=calibration.left.model,
+        stereo=stereo,
+        free=free,
+        median_px=float(np.median(distances)),
+        p90_px=float(np.percentile(distances, 90)),
+        inlier_share=float(np.mean(distances < INLIER_PX)),
+        rotation_vector=(float(rotation_vector[0]), float(rotation_vector[1]), float(rotation_vector[2])),
+        focal_px=float(focal),
+        principal_point=(float(centre[0]), float(centre[1])),
+    )
+
+
+def models_of(path: Path, resolution: Resolution) -> tuple[DistortionModel, ...]:
+    """The models to try for the file ``path``: the one that its keys state first, then the pinhole model."""
+    stated = read_calibration(path, resolution).left.model
+    return (stated,) if stated is DistortionModel.PINHOLE else (stated, DistortionModel.PINHOLE)
+
+
+def fit_geometry(path: Path, resolution: Resolution, raw: np.ndarray, sdk: np.ndarray) -> list[GeometryFit]:
+    """Every fit of every model and stereo reading, best first by the median residual."""
+    fits = [
+        _fit(read_calibration(path, resolution, model=model), stereo, free, raw, sdk)
+        for model in models_of(path, resolution)
+        for stereo in StereoReading
+        for free in FreeParameters
+    ]
+    return sorted(fits, key=lambda fit: fit.median_px)
+
+
+def warp_to_sdk(calibration: StereoCalibration, fit: GeometryFit, raw_yuv: np.ndarray) -> np.ndarray:
+    """The raw YUV image, warped onto the SDK image by ``fit``."""
+    rotation, _ = rectified_left(calibration, Rectification(model=fit.model, stereo=fit.stereo))
+    turned = cv2.Rodrigues(np.array(fit.rotation_vector))[0] @ rotation
+    camera = np.array([[fit.focal_px, 0, fit.principal_point[0]], [0, fit.focal_px, fit.principal_point[1]], [0, 0, 1]])
+    lens, size = calibration.left, calibration.resolution.size
+    if lens.model is DistortionModel.FISHEYE:
+        maps = cv2.fisheye.initUndistortRectifyMap(
+            lens.camera_matrix, lens.distortion, turned, camera, size, cv2.CV_32FC1
+        )
+    else:
+        maps = cv2.initUndistortRectifyMap(lens.camera_matrix, lens.distortion, turned, camera, size, cv2.CV_32FC1)
+    return cv2.remap(raw_yuv, *maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+
+
+def fit_colour(warped_yuv: np.ndarray, sdk_rgb: np.ndarray, default: YuvToRgb = BT601_LIMITED) -> ColourFit:
+    """Compare the warped raw image with the SDK image, and fit the affine YUV to RGB conversion.
+
+    Pixels outside the raw image, and pixels that differ much after the fit (a moved object), do not count.
+    """
+    valid = warped_yuv[..., 0] > 0
+    yuv = warped_yuv[valid].astype(np.float64)
+    rgb = sdk_rgb[valid].astype(np.float64)
+    design = np.hstack([yuv, np.ones((len(yuv), 1))])
+    keep = np.ones(len(yuv), dtype=bool)
+    matrix = default.affine().T
+    for _ in range(3):
+        matrix = np.linalg.lstsq(design[keep], rgb[keep], rcond=None)[0]
+        error = np.abs(design @ matrix - rgb).max(axis=1)
+        keep = error < max(3.0 * np.median(error[keep]), 3.0)
+    default_rgb = cv2.transform(warped_yuv[valid][None], default.affine())[0].astype(np.float64)
+    fitted = np.clip(np.rint(design @ matrix), 0, 255)
+    return ColourFit(
+        pixels=int(keep.sum()),
+        default_median_abs=tuple(np.median(np.abs(default_rgb[keep] - rgb[keep]), axis=0).tolist()),
+        fitted_median_abs=tuple(np.median(np.abs(fitted[keep] - rgb[keep]), axis=0).tolist()),
+        fitted_matrix=tuple(tuple(row) for row in matrix.T.tolist()),
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--calibration', type=Path, required=True)
+    parser.add_argument('--raw', type=Path, action='append', required=True)
+    parser.add_argument('--sdk', type=Path, required=True)
+    parser.add_argument('--sdk-frame', type=int, action='append', default=[])
+    parser.add_argument('--resolution', type=Resolution, default=Resolution.HD720)
+    parser.add_argument('--out', type=Path, help='write the warped raw image and the SDK image here, as PNG')
+    args = parser.parse_args()
+
+    raw_yuv = raw_left_yuv([read_raw_frame(path, args.resolution) for path in args.raw])
+    sdk_rgb = np.median(np.stack(read_sdk_images(args.sdk, args.sdk_frame or [0])), axis=0).astype(np.uint8)
+    raw, sdk = feature_matches(raw_yuv[..., 0], cv2.cvtColor(sdk_rgb, cv2.COLOR_RGB2GRAY))
+    if len(raw) < 20:
+        raise SystemExit(f'Only {len(raw)} feature matches: the raw and the SDK images do not show the same view')
+    fits = fit_geometry(args.calibration, args.resolution, raw, sdk)
+    best = fits[0]
+    calibration = read_calibration(args.calibration, args.resolution, model=best.model)
+    warped = warp_to_sdk(calibration, best, raw_yuv)
+    colour = fit_colour(warped, sdk_rgb)
+    if args.out is not None:
+        args.out.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(
+            str(args.out / 'raw_warped.png'),
+            cv2.cvtColor(cv2.transform(warped, BT601_LIMITED.affine()), cv2.COLOR_RGB2BGR),
+        )
+        cv2.imwrite(str(args.out / 'sdk.png'), cv2.cvtColor(sdk_rgb, cv2.COLOR_RGB2BGR))
+    report = {
+        'matches': len(raw),
+        'fits': [dataclasses.asdict(fit) for fit in fits],
+        'colour': dataclasses.asdict(colour),
+    }
+    print(json.dumps(report, indent=1))
+
+
+if __name__ == '__main__':
+    main()
