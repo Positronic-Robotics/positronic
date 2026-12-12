@@ -1,0 +1,177 @@
+"""The ZED calibration file, the rectification maps made from it, and the YUV to RGB conversion."""
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from positronic.drivers.camera.zed_calibration import (
+    DistortionModel,
+    Rectification,
+    Resolution,
+    StereoReading,
+    YuvToRgb,
+    calibration_file,
+    read_calibration,
+    rectification_maps,
+    rectified_left,
+    yuyv_to_yuv,
+)
+
+FIXTURES = Path(__file__).parent / 'fixtures'
+# A ZED 2i file: per-resolution sections with k1, k2, p1, p2, k3, and LEFT_DISTO and RIGHT_DISTO with 8 coefficients.
+ZED_2I = calibration_file(20000001, FIXTURES)
+# A ZED Mini file: per-resolution sections with k1 to k4 only.
+ZED_MINI = calibration_file(10000001, FIXTURES)
+HD720 = Resolution.HD720
+
+
+def test_a_zed_2i_file_reads_the_rational_model_of_its_disto_sections():
+    calibration = read_calibration(ZED_2I, HD720)
+
+    assert calibration.left.model is DistortionModel.RATIONAL
+    np.testing.assert_allclose(
+        calibration.left.distortion,
+        [0.175212978, 0.497417028, -0.000171053983, 0.0000114003106, 0.327049793, 0.281810156, 0.373060985, 0.43202237],
+    )
+    np.testing.assert_allclose(np.diag(calibration.left.camera_matrix), [532.47378047906, 532.45901199027, 1.0])
+    np.testing.assert_allclose(calibration.left.camera_matrix[:2, 2], [630.11686939945, 335.24296126387])
+    np.testing.assert_allclose(calibration.rotation_vector, [0.004885510683317276, 0.009086792816099405, 0.0023751494])
+    np.testing.assert_allclose(calibration.translation, [119.69498167916, -0.06864217729607391, 0.6645578849152475])
+
+
+def test_a_zed_2i_file_read_with_the_pinhole_model_takes_the_five_coefficients_of_the_resolution_section():
+    calibration = read_calibration(ZED_2I, HD720, model=DistortionModel.PINHOLE)
+
+    np.testing.assert_allclose(
+        calibration.left.distortion, [0.175212978, 0.497417028, -0.000171053983, 0.0000114003106, 0.327049793]
+    )
+
+
+def test_a_zed_mini_file_with_k1_to_k4_and_no_p1_reads_the_fisheye_model():
+    calibration = read_calibration(ZED_MINI, HD720)
+
+    assert calibration.left.model is DistortionModel.FISHEYE
+    np.testing.assert_allclose(calibration.left.distortion, [-0.0308514, 0.0134765, -0.00473326, 0.00382618])
+    np.testing.assert_allclose(calibration.left.camera_matrix[:2, 2], [636.305, 357.9735])
+
+
+def test_each_resolution_reads_its_own_section():
+    calibration = read_calibration(ZED_2I, Resolution.HD1080)
+
+    assert calibration.left.camera_matrix[0, 0] == pytest.approx(1064.9475609581161)
+    assert calibration.left.camera_matrix[0, 2] == pytest.approx(943.2337387989)
+
+
+def test_a_missing_calibration_file_raises_and_names_its_path(tmp_path):
+    with pytest.raises(FileNotFoundError, match=str(tmp_path / 'SN1.conf')):
+        read_calibration(calibration_file(1, tmp_path), HD720)
+
+
+CASES = [
+    pytest.param(ZED_2I, Rectification(), id='zed2i-rational'),
+    # At alpha 0 the 5 coefficients alone zoom the image about 5.5 times, so this case sets the focal length.
+    pytest.param(ZED_2I, Rectification(model=DistortionModel.PINHOLE, focal_px=532.0), id='zed2i-pinhole'),
+    pytest.param(ZED_2I, Rectification(stereo=StereoReading.TRANSPOSED), id='zed2i-transposed'),
+    pytest.param(ZED_2I, Rectification(stereo=StereoReading.NEGATED_BASELINE), id='zed2i-negated-baseline'),
+    pytest.param(ZED_2I, Rectification(stereo=StereoReading.NONE, alpha=0.5), id='zed2i-undistort-only'),
+    pytest.param(ZED_2I, Rectification(focal_px=500.0), id='zed2i-focal'),
+    pytest.param(ZED_MINI, Rectification(), id='mini-fisheye'),
+    pytest.param(ZED_MINI, Rectification(model=DistortionModel.PINHOLE), id='mini-pinhole'),
+    pytest.param(ZED_MINI, Rectification(stereo=StereoReading.NONE), id='mini-fisheye-undistort-only'),
+]
+
+
+def _rectified_points(calibration, rectification: Rectification, raw: np.ndarray) -> np.ndarray:
+    """Where the rectified image shows each point of the raw left image, by OpenCV's point functions."""
+    rotation, camera = rectified_left(calibration, rectification)
+    left = calibration.left
+    points = raw.reshape(-1, 1, 2)
+    if left.model is DistortionModel.FISHEYE:
+        return cv2.fisheye.undistortPoints(points, left.camera_matrix, left.distortion, R=rotation, P=camera)[:, 0]
+    return cv2.undistortPoints(points, left.camera_matrix, left.distortion, R=rotation, P=camera)[:, 0]
+
+
+@pytest.mark.parametrize(('path', 'rectification'), CASES)
+def test_the_maps_send_each_rectified_pixel_to_the_raw_pixel_that_the_lens_model_projects_there(path, rectification):
+    calibration = read_calibration(path, HD720, model=rectification.model)
+    map_xy, map_fraction = rectification_maps(calibration, rectification)
+    maps = cv2.convertMaps(map_xy, map_fraction, cv2.CV_32FC1)
+    # Near the centre, where the iterative undistortion of OpenCV converges for every model here.
+    raw = np.array([[640.0, 360.0], [500.0, 300.0], [800.0, 420.0], [450.0, 450.0], [850.0, 250.0]])
+
+    rectified = _rectified_points(calibration, rectification, raw)
+
+    for (x, y), expected in zip(rectified, raw, strict=True):
+        column, row = round(x), round(y)
+        assert 0 <= column < 1280 and 0 <= row < 720
+        # The map holds whole pixels, so read it at the nearest one and allow the sub-pixel step there.
+        mapped = np.array([maps[0][row, column], maps[1][row, column]])
+        assert np.abs(mapped - expected).max() < 1.0, (mapped, expected)
+
+
+def test_at_alpha_0_every_rectified_pixel_of_a_zed_2i_comes_from_inside_the_raw_image():
+    calibration = read_calibration(ZED_2I, HD720)
+    map_x, map_y = cv2.convertMaps(*rectification_maps(calibration, Rectification()), cv2.CV_32FC1)
+
+    assert map_x.min() >= -1.0 and map_x.max() <= 1280.0
+    assert map_y.min() >= -1.0 and map_y.max() <= 720.0
+
+
+def test_a_set_focal_length_replaces_the_focal_length_and_keeps_the_principal_point():
+    calibration = read_calibration(ZED_2I, HD720)
+    _, default = rectified_left(calibration, Rectification())
+    _, focal = rectified_left(calibration, Rectification(focal_px=500.0))
+
+    assert (focal[0, 0], focal[1, 1]) == (500.0, 500.0)
+    np.testing.assert_array_equal(focal[:2, 2], default[:2, 2])
+
+
+def test_the_stereo_rotation_rotates_the_rectified_view_by_the_same_angle_however_it_is_read():
+    calibration = read_calibration(ZED_2I, HD720)
+    angles = {
+        reading: np.degrees(
+            np.linalg.norm(cv2.Rodrigues(rectified_left(calibration, Rectification(stereo=reading))[0])[0])
+        )
+        for reading in (StereoReading.AS_READ, StereoReading.TRANSPOSED, StereoReading.NEGATED_BASELINE)
+    }
+
+    assert all(0.1 < angle < 1.0 for angle in angles.values()), angles
+    assert (
+        np.degrees(
+            np.linalg.norm(cv2.Rodrigues(rectified_left(calibration, Rectification(stereo=StereoReading.NONE))[0])[0])
+        )
+        == 0.0
+    )
+
+
+def _yuv(y: int, u: int, v: int) -> np.ndarray:
+    return np.array([[[y, u, v]]], dtype=np.uint8)
+
+
+def test_the_yuv_of_zeros_is_the_colour_that_the_sdk_gives_it():
+    assert cv2.transform(_yuv(0, 0, 0), YuvToRgb().affine())[0, 0].tolist() == [0, 135, 0]
+
+
+def test_limited_range_black_and_white_are_rgb_black_and_white():
+    affine = YuvToRgb().affine()
+
+    assert cv2.transform(_yuv(16, 128, 128), affine)[0, 0].tolist() == [0, 0, 0]
+    assert cv2.transform(_yuv(235, 128, 128), affine)[0, 0].tolist() == [255, 255, 255]
+
+
+def test_the_default_conversion_is_opencvs_within_one_level_where_y_is_not_below_16():
+    rng = np.random.default_rng(0)
+    yuyv = rng.integers(16, 256, size=(48, 64, 2), dtype=np.uint8)
+
+    ours = cv2.transform(yuyv_to_yuv(yuyv), YuvToRgb().affine()).astype(int)
+    opencv = cv2.cvtColor(yuyv, cv2.COLOR_YUV2RGB_YUYV).astype(int)
+
+    assert np.abs(ours - opencv).max() <= 1
+
+
+def test_each_pixel_pair_of_a_yuyv_image_shares_its_u_and_v():
+    yuyv = np.array([[[10, 100], [20, 200], [30, 101], [40, 201]]], dtype=np.uint8)
+
+    assert yuyv_to_yuv(yuyv).tolist() == [[[10, 100, 200], [20, 100, 200], [30, 101, 201], [40, 101, 201]]]

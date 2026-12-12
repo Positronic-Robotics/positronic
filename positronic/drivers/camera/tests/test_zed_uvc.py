@@ -1,0 +1,311 @@
+"""The ZED in plain USB video mode: the node it finds by serial in a fake sysfs, and the image it makes of a frame."""
+
+import enum
+import errno
+import shutil
+import types
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+import pimm
+from pimm.tests.testing import MockClock
+from positronic.dataset.serializers import Serializers
+from positronic.drivers.camera import linux_video, usb, zed_uvc
+from positronic.drivers.camera.zed_calibration import (
+    DEFAULT_RECTIFICATION,
+    Rectification,
+    Resolution,
+    read_calibration,
+    rectified_left,
+)
+from positronic.drivers.faults import DeviceFault, FaultKind
+from positronic.drivers.roboarm.tests.fakes import StopFlag
+from positronic.tests.testing_coutils import RecordingEmitter
+
+FIXTURES = Path(__file__).parent / 'fixtures'
+ZED_2I_SERIAL = 20000001
+WIDTH, HEIGHT = 1280, 720
+
+
+class FakeSysfs:
+    """A sysfs tree of USB devices: each device in its hub's directory, with links between devices and ports."""
+
+    def __init__(self, root: Path):
+        self.devices = root / 'devices'
+        self.bus = root / 'bus'
+        self.devices.mkdir()
+        self.bus.mkdir()
+
+    def root_hub(self, bus: int) -> Path:
+        hub = self.devices / f'usb{bus}'
+        hub.mkdir()
+        return hub
+
+    def device(self, hub: Path, port: int, vendor: str = '2b03', serial: str | None = None) -> Path:
+        """A device on port ``port`` of ``hub``, with its port directory and its links."""
+        root = hub.name.startswith('usb')
+        name = f'{hub.name[3:]}-{port}' if root else f'{hub.name}.{port}'
+        interface = f'{hub.name[3:]}-0:1.0' if root else f'{hub.name}:1.0'
+        port_dir = hub / interface / f'{hub.name}-port{port}'
+        port_dir.mkdir(parents=True)
+        device = hub / name
+        device.mkdir()
+        (device / 'idVendor').write_text(f'{vendor}\n')
+        if serial is not None:
+            (device / 'serial').write_text(f'{serial}\n')
+        (device / 'port').symlink_to(port_dir)
+        (port_dir / 'device').symlink_to(device)
+        (self.bus / name).symlink_to(device)
+        return device
+
+    @staticmethod
+    def pair(a: Path, b: Path) -> None:
+        """Make the ports of devices ``a`` and ``b`` the two halves of one USB 3 port."""
+        (a / 'port' / 'peer').symlink_to((b / 'port').resolve())
+        (b / 'port' / 'peer').symlink_to((a / 'port').resolve())
+
+    @staticmethod
+    def video(device: Path, first_node: int) -> None:
+        """The capture node and the metadata node of a UVC device."""
+        for index in (0, 1):
+            node = device / f'{device.name}:1.0' / 'video4linux' / f'video{first_node + index}'
+            node.mkdir(parents=True)
+            (node / 'index').write_text(f'{index}\n')
+
+
+@pytest.fixture
+def sysfs(tmp_path, monkeypatch) -> FakeSysfs:
+    fake = FakeSysfs(tmp_path)
+    monkeypatch.setattr(usb, 'USB_DEVICES_DIR', fake.bus)
+    return fake
+
+
+def test_a_zed_2i_behind_a_usb_3_hub_has_the_capture_node_of_the_video_half_beside_its_hid_half(sysfs):
+    # The ZED 2i on franka2: the HID half is behind a hub inside the camera, on the high-speed half of an outer hub.
+    high_speed, super_speed = sysfs.root_hub(3), sysfs.root_hub(4)
+    outer_hub_hs, outer_hub_ss = sysfs.device(high_speed, 3, vendor='05e3'), sysfs.device(super_speed, 1, vendor='05e3')
+    sysfs.pair(outer_hub_hs, outer_hub_ss)
+    camera_hub = sysfs.device(outer_hub_hs, 4, vendor='2b03')
+    sysfs.device(camera_hub, 2, serial='37834419')
+    video = sysfs.device(outer_hub_ss, 4, serial='OV0001')
+    sysfs.pair(camera_hub, video)
+    sysfs.video(video, 0)
+
+    assert zed_uvc.video_node(37834419) == Path('/dev/video0')
+
+
+def _two_zed_2i_and_a_zed_mini(sysfs: FakeSysfs) -> None:
+    """Two ZED 2i and a ZED Mini on the ports of a host. Each video half carries the serial OV0001."""
+    high_speed, super_speed = sysfs.root_hub(1), sysfs.root_hub(2)
+    for hs_port, ss_port, serial, first_node in ((2, 3, '39058547', 0), (6, 4, '39567055', 2)):
+        camera_hub = sysfs.device(high_speed, hs_port)
+        sysfs.device(camera_hub, 2, serial=serial)
+        video = sysfs.device(super_speed, ss_port, serial='OV0001')
+        sysfs.pair(camera_hub, video)
+        sysfs.video(video, first_node)
+    mini_hid = sysfs.device(high_speed, 5, serial='17521925')
+    mini_video = sysfs.device(super_speed, 2)
+    sysfs.pair(mini_hid, mini_video)
+    sysfs.video(mini_video, 4)
+
+
+def test_each_of_two_zed_2i_and_a_zed_mini_has_its_own_capture_node(sysfs):
+    _two_zed_2i_and_a_zed_mini(sysfs)
+
+    assert zed_uvc.video_node(39058547) == Path('/dev/video0')
+    assert zed_uvc.video_node(39567055) == Path('/dev/video2')
+    assert zed_uvc.video_node(17521925) == Path('/dev/video4')
+
+
+def test_a_serial_that_no_device_carries_has_no_capture_node(sysfs):
+    _two_zed_2i_and_a_zed_mini(sysfs)
+
+    assert zed_uvc.video_node(12345678) is None
+
+
+def test_a_zed_whose_video_half_is_not_on_the_bus_has_no_capture_node(sysfs):
+    # A cable that carries only the high-speed half: the HID half enumerates, and the video half does not.
+    high_speed, super_speed = sysfs.root_hub(1), sysfs.root_hub(2)
+    hid = sysfs.device(high_speed, 5, serial='17521925')
+    empty_port = super_speed / '2-0:1.0' / 'usb2-port2'
+    empty_port.mkdir(parents=True)
+    (hid / 'port' / 'peer').symlink_to(empty_port)
+
+    assert zed_uvc.video_node(17521925) is None
+
+
+def test_a_capture_device_of_another_vendor_on_the_peer_port_is_not_the_zed(sysfs):
+    high_speed, super_speed = sysfs.root_hub(1), sysfs.root_hub(2)
+    hid = sysfs.device(high_speed, 5, serial='17521925')
+    other = sysfs.device(super_speed, 2, vendor='046d')
+    sysfs.pair(hid, other)
+    sysfs.video(other, 0)
+
+    assert zed_uvc.video_node(17521925) is None
+
+
+class PixelFormat(enum.Enum):
+    YUYV = 'YUYV'
+    UYVY = 'UYVY'
+    H264 = 'H264'
+    HEVC = 'HEVC'
+    VP8 = 'VP80'
+    VP9 = 'VP90'
+    MPEG4 = 'MPG4'
+    MJPEG = 'MJPG'
+
+
+class FakeDevice:
+    """A V4L2 device that sends ``frame`` at each read, ``size`` wide and high."""
+
+    def __init__(self, path: str, frame: np.ndarray, size: tuple[int, int]):
+        self.path, self.frame, self.size = path, frame, size
+        self.info = types.SimpleNamespace(buffers=['capture'])
+        self.format: tuple | None = None
+
+    def open(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def set_format(self, buffer_type, width: int, height: int, pixel_format: str) -> None:
+        self.format = (buffer_type, width, height, pixel_format)
+
+    def set_fps(self, buffer_type, fps: int) -> None:
+        pass
+
+    def read(self, timeout: float | None) -> types.SimpleNamespace:
+        width, height = self.size
+        return types.SimpleNamespace(
+            data=self.frame.tobytes(), width=width, height=height, pixel_format=PixelFormat.YUYV
+        )
+
+
+class FakeCapture:
+    def __init__(self, device: FakeDevice):
+        self.buffer = types.SimpleNamespace(frame_reader=types.SimpleNamespace(read=device.read))
+
+    def open(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def _yuyv(height: int, width: int, y: int, u: int, v: int) -> np.ndarray:
+    frame = np.empty((height, width, 2), dtype=np.uint8)
+    frame[..., 0] = y
+    frame[:, 0::2, 1] = u
+    frame[:, 1::2, 1] = v
+    return frame
+
+
+def _camera(
+    monkeypatch, frame: np.ndarray, rectification: Rectification = DEFAULT_RECTIFICATION, size=(2 * WIDTH, HEIGHT)
+):
+    """The driver for the ZED 2i fixture, whose capture node sends ``frame``, and the devices it opened."""
+    opened: list[FakeDevice] = []
+
+    def device(path: str) -> FakeDevice:
+        opened.append(FakeDevice(path, frame, size))
+        return opened[-1]
+
+    monkeypatch.setattr(linux_video, 'Device', device)
+    monkeypatch.setattr(linux_video, 'VideoCapture', FakeCapture)
+    monkeypatch.setattr(linux_video, 'PixelFormat', PixelFormat)
+    monkeypatch.setattr(zed_uvc, 'video_node', lambda serial: Path('/dev/video7') if serial == ZED_2I_SERIAL else None)
+    camera = zed_uvc.ZedUvcCamera(ZED_2I_SERIAL, calibration_dir=FIXTURES, rectification=rectification)
+    return camera, opened
+
+
+def _first_image(camera: zed_uvc.ZedUvcCamera) -> np.ndarray:
+    clock, frames = MockClock(), RecordingEmitter()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    for command in camera.run(StopFlag(), clock):
+        images = [data for _, data in frames.emitted if not isinstance(data, pimm.SignalError)]
+        if images:
+            return Serializers.camera_images(images[0])
+        assert isinstance(command, pimm.Sleep)
+        clock.advance(command.seconds)
+        assert clock.now() < 1.0, 'no image in 1 s'
+    raise AssertionError('the loop ended before it sent an image')
+
+
+def test_the_camera_opens_the_capture_node_of_its_serial_at_the_side_by_side_size(monkeypatch):
+    camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    _first_image(camera)
+
+    (device,) = opened
+    assert device.path == '/dev/video7'
+    assert device.format == ('capture', 2 * WIDTH, HEIGHT, 'YUYV')
+
+
+def test_the_image_is_the_left_half_of_the_frame_at_the_size_of_one_sensor(monkeypatch):
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 81, 90, 240)  # red on the left
+    frame[:, WIDTH:] = _yuyv(HEIGHT, WIDTH, 145, 54, 34)  # green on the right
+    camera, _ = _camera(monkeypatch, frame)
+
+    image = _first_image(camera)
+
+    assert image.shape == (HEIGHT, WIDTH, 3) and image.dtype == np.uint8
+    red, green, blue = (int(level) for level in np.median(image.reshape(-1, 3), axis=0))
+    assert red > 200 and green < 30 and blue < 30
+
+
+def test_a_point_of_the_raw_left_image_is_where_the_calibration_puts_it_in_the_image(monkeypatch):
+    raw_point = (500, 300)
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 16, 128, 128)
+    frame[raw_point[1] - 1 : raw_point[1] + 2, raw_point[0] - 1 : raw_point[0] + 2, 0] = 235
+    camera, _ = _camera(monkeypatch, frame)
+
+    image = _first_image(camera)
+
+    calibration = read_calibration(FIXTURES / f'SN{ZED_2I_SERIAL}.conf', Resolution.HD720)
+    rotation, matrix = rectified_left(calibration, Rectification())
+    left = calibration.left
+    expected = cv2.undistortPoints(
+        np.array([[raw_point]], dtype=np.float64), left.camera_matrix, left.distortion, R=rotation, P=matrix
+    )[0, 0]
+    brightest = np.unravel_index(np.argmax(image[..., 1]), image.shape[:2])
+    assert np.abs(np.array([brightest[1], brightest[0]]) - expected).max() <= 1.5
+
+
+def test_a_frame_of_another_size_is_dropped_and_the_camera_holds_a_fault_after_the_first_frame_wait(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, WIDTH, 128, 128, 128), size=(WIDTH, HEIGHT))
+    clock, frames = MockClock(), RecordingEmitter()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    for command in camera.run(StopFlag(), clock):
+        assert isinstance(command, pimm.Sleep)
+        clock.advance(command.seconds)
+        if clock.now() > camera.FIRST_FRAME_SEC + 0.1:
+            break
+
+    (error,) = [data for _, data in frames.emitted]
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.CAMERA
+    assert 'sent no frame' in str(error)
+
+
+def test_a_camera_whose_serial_is_not_on_the_bus_holds_a_camera_fault_that_names_the_serial(monkeypatch, tmp_path):
+    shutil.copy(FIXTURES / f'SN{ZED_2I_SERIAL}.conf', tmp_path / 'SN30000001.conf')
+    _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    camera = zed_uvc.ZedUvcCamera(30000001, calibration_dir=tmp_path)
+    clock, frames = MockClock(), RecordingEmitter()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    next(camera.run(StopFlag(), clock))
+
+    (error,) = [data for _, data in frames.emitted]
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.CAMERA
+    assert 'No ZED with serial 30000001' in str(error)
+    assert isinstance(error.__cause__, OSError) and error.__cause__.errno == errno.ENODEV
+
+
+def test_a_camera_without_its_calibration_file_refuses_to_build_and_names_the_file(tmp_path):
+    with pytest.raises(FileNotFoundError, match=str(tmp_path / 'SN40000001.conf')):
+        zed_uvc.ZedUvcCamera(40000001, calibration_dir=tmp_path)
