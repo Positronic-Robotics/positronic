@@ -2,6 +2,7 @@ import logging
 from abc import abstractmethod
 from collections.abc import Generator
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import av
 import cv2
@@ -74,7 +75,7 @@ class V4l2Camera(pimm.ControlSystem):
         self._error: DeviceFault | None = None
 
     @abstractmethod
-    def _device_node(self) -> str:
+    def _device_node(self) -> Path:
         """The device node that the next open opens. Raises ``OSError`` while the camera is not on the bus."""
 
     def _hold(self, error: DeviceFault) -> DeviceFault:
@@ -240,5 +241,5 @@ class LinuxVideo(V4l2Camera):
         super().__init__(device_path, width, height, fps, pixel_format)
         self.device_path = device_path
 
-    def _device_node(self) -> str:
-        return self.device_path
+    def _device_node(self) -> Path:
+        return Path(self.device_path)
