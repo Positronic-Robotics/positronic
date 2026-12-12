@@ -308,7 +308,7 @@ def serve(
     )
     headset = _Headset(service, webxr.video_fps)
     ready_text = (
-        f'A teleoperation trial waits for Ready. Within {ready_limit:g} s, press B on the Quest, '
+        f'A teleoperation trial waits for Ready. Within {ready_limit:g} s, press B/Circle on the headset, '
         'or tap Ready on the phone page.'
     )
     texts = {
