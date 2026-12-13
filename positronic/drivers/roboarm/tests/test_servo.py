@@ -130,6 +130,17 @@ def _axis_streams(start: geom.Transform3D) -> list[list[np.ndarray]]:
     return streams
 
 
+def _points_stream(servo: Servo, points: list[np.ndarray], rotation: geom.Rotation) -> list[ServoOutput]:
+    """Tick ``servo`` from START at 100 Hz toward one point of ``points`` a tick, at ``rotation``."""
+    servo.start(START, 0.0)
+    outputs = []
+    for i, point in enumerate(points, start=1):
+        servo.aim(geom.Transform3D(point, rotation), i * TICK_S)
+        outputs.append(servo.step(i * TICK_S))
+        servo.record_sent(outputs[-1].q, outputs[-1], i * TICK_S)
+    return outputs
+
+
 def test_targets_on_near_and_across_the_base_axis_keep_the_motion_limits_and_a_held_one_is_reached():
     start = _servo().fk(START)
     for points in _axis_streams(start):
@@ -141,17 +152,6 @@ def test_targets_on_near_and_across_the_base_axis_keep_the_motion_limits_and_a_h
         assert np.max(np.abs(np.diff(speed, axis=0) / TICK_S)) <= ACCEL + 1e-6
         if np.all(points[0] == points[-1]):
             assert np.linalg.norm(servo.fk(sent[-1]).translation - points[-1]) < 1e-3
-
-
-def _points_stream(servo: Servo, points: list[np.ndarray], rotation: geom.Rotation) -> list[ServoOutput]:
-    """Tick ``servo`` from START at 100 Hz toward one point of ``points`` a tick, at ``rotation``."""
-    servo.start(START, 0.0)
-    outputs = []
-    for i, point in enumerate(points, start=1):
-        servo.aim(geom.Transform3D(point, rotation), i * TICK_S)
-        outputs.append(servo.step(i * TICK_S))
-        servo.record_sent(outputs[-1].q, outputs[-1], i * TICK_S)
-    return outputs
 
 
 def test_an_arm_that_starts_near_the_base_axis_reaches_targets_away_from_it():
