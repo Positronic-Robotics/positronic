@@ -79,6 +79,7 @@ _LOOP_STOPPED = 'the control loop of the chain stopped, so its motors take no co
 _MOTORS_SILENT = 'the motors stopped answering, as after an e-stop press, so the control loop of the chain stopped'
 _SILENT_MOTOR_ERROR = 'fail to communicate with the motor'  # i2rt/motor_drivers/can_interface.py:71
 _RELEASED_UNPARKED = f'Releasing the arm with no park and no hold: {_LOOP_STOPPED}'
+_POWERED_OFF = 'the YAM arm is parked with its motors off while its power_off input is on'
 
 
 class ChainFault(RuntimeError):
@@ -1672,6 +1673,11 @@ class Robot(pimm.ControlSystem):
         self.recover = pimm.calls.ControlSystemHandler[None, RecoveryOutcome](self)
         # On until a message says otherwise; the park on shutdown does not read it.
         self.idle_park_on = pimm.DefaultingReceiver[bool](self, default=True)
+        # While True, the driver parks the arm, then closes the chain and powers off its motors, as for an overheat but
+        # with no error on the state. It sends no state, refuses each move and keeps each ready or recover call. Once
+        # False, it opens the chain, moves the arm to the start pose and answers those calls. An arm that does not reach
+        # the parking pose stays powered where it stopped and reads ERROR.
+        self.power_off = pimm.DefaultingReceiver[bool](self, default=False)
         # The driver puts a new cap in force before its next command to the chain, also in a move. None or 0 sets no
         # cap. The park on shutdown does not read it.
         self.gripper_force_cap_n = pimm.DefaultingReceiver[float | None](self, default=self._gripper_force_cap_n)
@@ -1722,12 +1728,15 @@ class Robot(pimm.ControlSystem):
         meta = bundled_yam_model()
         asked: list[pimm.calls.Call[None, None]] = []
         while not should_stop.value:
+            if self.power_off.value:
+                asked = yield from self._hold(None, asked, should_stop, clock)
+                continue
             error = yield from self._drive_chain(kinematics, state, guard, meta, asked, should_stop, clock)
-            if error is None:
-                return
-            hot = error.kind is FaultKind.OVERHEAT
-            cool_until = clock.now() + self._heat_limits.recheck_s if hot else None
-            asked = yield from self._hold(error, should_stop, clock, cool_until=cool_until)
+            asked = []
+            if error is not None:
+                hot = error.kind is FaultKind.OVERHEAT
+                cool_until = clock.now() + self._heat_limits.recheck_s if hot else None
+                asked = yield from self._hold(error, asked, should_stop, clock, cool_until=cool_until)
 
     def _arm_to_arm(self, guard: YamGuard | None, clock: pimm.Clock) -> ArmToArmGuard | None:
         """The arm-to-arm guard of a run of the chain; each run counts from a later time."""
@@ -1746,7 +1755,8 @@ class Robot(pimm.ControlSystem):
         clock: pimm.Clock,
     ) -> Generator[pimm.Command, None, DeviceFault | None]:
         """Open the chain, set its friction, refuse it while a motor is hot, move the arm to the start pose, answer
-        ``asked``, and serve the arm until ``should_stop``. Park and release it after.
+        ``asked``, and serve the arm until ``should_stop``, or until it parks for ``power_off``. Park and release it
+        after.
 
         A ``ChainFault`` goes on the state and the grip once, before a park that publishes no readings. It answers
         ``asked`` if the start move has not ended, and comes back as the return value once the arm is parked, or
@@ -1856,44 +1866,58 @@ class Robot(pimm.ControlSystem):
         return [self._Recovery(call) for call in self.recover.incoming()]
 
     def _hold(
-        self, error: DeviceFault, should_stop: pimm.SignalReceiver, clock: pimm.Clock, *, cool_until: float | None
+        self,
+        error: DeviceFault | None,
+        asked: list[pimm.calls.Call[None, None]],
+        should_stop: pimm.SignalReceiver,
+        clock: pimm.Clock,
+        *,
+        cool_until: float | None = None,
     ) -> Generator[pimm.Command, None, list[pimm.calls.Call[None, None]]]:
-        """Answer every move with ``error``, which is on the state and the grip already, until a ready or a recover
-        call. Keep such a call until ``cool_until``, with the chain closed, so that hot motors stay off while they cool.
+        """Keep the chain closed. Answer every move with ``error``, which is on the state and the grip already, or with
+        ``_POWERED_OFF`` where there is no error. Keep ``asked`` and each ready or recover call.
 
-        Return those calls. Where the world stops first, answer them with ``error`` and return none.
+        Return those calls once ``power_off`` is off and ``cool_until`` has passed, so that hot motors stay off while
+        they cool. After an error, wait for a call too. Where the world stops first, answer them with the refusal and
+        return none.
         """
+        refusal = error if error is not None else RuntimeError(_POWERED_OFF)
         limiter = pimm.RateLimiter(clock, hz=_CONTROL_HZ)
         refused = (
             Moves[command.CommandType](self.sync_move, self.commands),
             Moves[float](self.sync_grip, self.target_grip),
         )
-        asked: list[pimm.calls.Call[None, None]] = []
         while not should_stop.value:
             for moves in refused:
                 while isinstance(move := moves.next_request(), pimm.calls.Call):
-                    move.set_exception(error)
+                    move.set_exception(refusal)
             if taken := [*self.ready.incoming(), *self._recoveries()]:
-                asked += taken
+                asked = [*asked, *taken]
                 if cool_until is not None and clock.now() < cool_until:
                     logger.warning(
                         f'A ready call waits {cool_until - clock.now():.0f} s with the motors off, then the driver '
                         'reads their temperatures'
                     )
-            if asked and (cool_until is None or clock.now() >= cool_until):
+            cooled = cool_until is None or clock.now() >= cool_until
+            if not self.power_off.value and cooled and (error is None or asked):
                 return asked
             yield limiter.wait()
         for call in asked:
-            call.set_exception(error)
+            call.set_exception(refusal)
         return []
 
     def _serve(
         self, arm: _Arm, serving: _Serving, should_stop: pimm.SignalReceiver, clock: pimm.Clock
     ) -> Generator[pimm.Command, None, None]:
-        """Hold the targets of ``serving``, then answer calls and commands and park when idle until ``should_stop``."""
+        """Hold the targets of ``serving``, then answer calls and commands and park when idle until ``should_stop``, or
+        until the arm parks for ``power_off``."""
         try:
             with Moves[float](self.sync_grip, self.target_grip) as fingers, self._answer_failed_grip_move(fingers):
                 while not should_stop.value:
+                    if self.power_off.value and serving.failed_move is None:
+                        yield from self._park_for_power_off(arm, serving)
+                        if serving.failed_move is None:
+                            return
                     if ready := list(self.ready.incoming()):
                         yield from self._serve_start_calls(
                             arm, serving, ready, clock, move=serving.failed_move is not None
@@ -1912,6 +1936,16 @@ class Robot(pimm.ControlSystem):
         finally:
             if serving.parking is not None:
                 serving.parking.close()
+
+    @staticmethod
+    def _park_for_power_off(arm: _Arm, serving: _Serving) -> Generator[pimm.Command, None, None]:
+        """Stop an idle park and park the arm. A park that does not arrive sets ``failed_move``, and the arm holds where
+        it stopped and reads ERROR."""
+        if serving.parking is not None:
+            serving.parking.close()
+            serving.parking = None
+        serving.goal, serving.grip_target, serving.failed_move = yield from arm.park(arm.read_grip(arm.observations()))
+        serving.idle_since = None
 
     @staticmethod
     @contextlib.contextmanager
