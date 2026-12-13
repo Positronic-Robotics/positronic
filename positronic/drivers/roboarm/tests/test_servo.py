@@ -39,15 +39,19 @@ ARM = """
   </worldbody>
 </mujoco>
 """
+# ARM with the tool 4 cm off the roll axis, as the grip of a YAM: a roll moves the tool point
+TOOL_OFF_ROLL_AXIS_ARM = ARM.replace('<site name="tool" pos="0.1 0 0"', '<site name="tool" pos="0.1 0 0.04"')
 REACH = Reach(center=np.array([0.0, 0.0, 0.1]), radius_m=0.5, wrist_offset=np.array([0, 0, 0.1]))
 TICK_S = 0.01
 START = np.array([0.0, 0.3, 0.5, 0.8, 0.0, 0.0])  # the tool points down
 SPEED, ACCEL, JERK = np.pi, 12.0, 1000.0
 
 
-def _servo(reach: Reach = REACH, joint_range: tuple[int, float, float] | None = None, **tuning) -> Servo:
-    """A servo of ARM, with ``joint_range`` as (joint index, lower, upper) in place of the range of one joint."""
-    model = mj.MjModel.from_xml_string(ARM)
+def _servo(
+    reach: Reach = REACH, joint_range: tuple[int, float, float] | None = None, arm: str = ARM, **tuning
+) -> Servo:
+    """A servo of ``arm``, with ``joint_range`` as (joint index, lower, upper) in place of the range of one joint."""
+    model = mj.MjModel.from_xml_string(arm)
     if joint_range is not None:
         model.jnt_range[joint_range[0]] = joint_range[1:]
     motion = Motion(np.full(6, SPEED), np.full(6, ACCEL), np.full(6, JERK))
@@ -213,6 +217,31 @@ def test_a_target_past_a_joint_limit_keeps_the_point_before_the_tilt():
     assert outputs[-1].limits & Limit.JOINT_LIMIT
     # A tilt of 1 rad weighs as 0.1 m, so the IK tilts the tool to keep the point near the target
     assert np.linalg.norm(servo.fk(outputs[-1].q).translation - target.translation) < 0.11
+
+
+def _twist_and_tilt_deg(target: geom.Transform3D, pose: geom.Transform3D) -> tuple[float, float]:
+    """The turn of ``pose`` from ``target`` about the tool axis, and the tilt of its tool axis, in degrees."""
+    w, _, _, z = (target.rotation.inv * pose.rotation).as_quat
+    axes = pose.rotation.as_rotation_matrix[:, 2] @ target.rotation.as_rotation_matrix[:, 2]
+    return float(np.degrees(2 * np.arctan2(abs(z), abs(w)))), float(np.degrees(np.arccos(np.clip(axes, -1.0, 1.0))))
+
+
+def test_a_target_past_a_joint_limit_keeps_the_turn_about_the_tool_axis_of_a_tool_off_the_roll_axis():
+    servo = _servo(joint_range=(3, -3.0, START[3]), arm=TOOL_OFF_ROLL_AXIS_ARM)
+    target = servo.fk(START + np.array([0.0, 0.0, 0.0, 0.3, 0.0, 1.2]))
+    outputs = _stream(servo, target, 3.0)
+    assert outputs[-1].limits & Limit.JOINT_LIMIT
+    twist, _ = _twist_and_tilt_deg(target, servo.fk(outputs[-1].q))
+    assert twist < 3.0
+
+
+def test_a_target_turned_past_the_roll_limit_keeps_the_tilt_of_a_tool_off_the_roll_axis():
+    servo = _servo(joint_range=(5, -3.0, START[5]), arm=TOOL_OFF_ROLL_AXIS_ARM)
+    target = servo.fk(START + np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0]))
+    outputs = _stream(servo, target, 3.0)
+    assert outputs[-1].limits & Limit.JOINT_LIMIT
+    _, tilt = _twist_and_tilt_deg(target, servo.fk(outputs[-1].q))
+    assert tilt < 10.0
 
 
 def test_a_stream_from_a_joint_in_the_limit_margin_steps_in_the_tick_that_starts_it():

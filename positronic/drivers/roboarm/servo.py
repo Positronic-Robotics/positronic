@@ -79,7 +79,7 @@ class ServoTuning:
     lead_m: float = 0.02
     lead_rad: float = float(np.radians(20.0))
     hold_after_s: float = 0.3
-    turn_cost_m_per_rad: float = 0.02
+    turn_cost_m_per_rad: float = 0.05
     tilt_cost_m_per_rad: float = 0.1
     past_reach_rotation_scale: float = 10.0
     posture_cost: float = 1e-3
