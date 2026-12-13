@@ -261,12 +261,19 @@ class YuvToRgb:
         offset = -matrix @ np.array([self.y_offset, 128.0, 128.0])
         return np.hstack([matrix, offset[:, None]])
 
+    def yuv_of(self, rgb: tuple[int, int, int]) -> tuple[float, float, float]:
+        """The YUV pixel, rounded and clipped to 0..255, that this conversion gives the colour ``rgb``."""
+        matrix = np.array(self.matrix, dtype=np.float64)
+        yuv = np.linalg.solve(matrix, np.array(rgb, dtype=np.float64)) + np.array([self.y_offset, 128.0, 128.0])
+        y, u, v = np.clip(np.rint(yuv), 0, 255).tolist()
+        return y, u, v
+
 
 BT601_LIMITED = YuvToRgb()
 BT601_FULL = YuvToRgb(matrix=((1.0, 0.0, 1.402), (1.0, -0.344, -0.714), (1.0, 1.772, 0.0)), y_offset=0.0)
 
-# The YUV colour of black: `remap` gives it to an output pixel that no sensor pixel reaches.
-YUV_BLACK = (16, 128, 128)
+# The colour of an output pixel that no sensor pixel reaches
+BORDER_RGB = (0, 0, 0)
 
 
 def yuyv_to_yuv(yuyv: np.ndarray) -> np.ndarray:

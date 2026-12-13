@@ -18,10 +18,10 @@ from positronic.drivers.camera.linux_video import (
 )
 from positronic.drivers.camera.usb import device_with_serial, parent_device, port_peer, vendor_id
 from positronic.drivers.camera.zed_calibration import (
+    BORDER_RGB,
     BT601_LIMITED,
     DEFAULT_RECTIFICATION,
     SDK_CALIBRATION_DIR,
-    YUV_BLACK,
     Rectification,
     Resolution,
     YuvToRgb,
@@ -99,6 +99,7 @@ class ZedUvcCamera(V4l2Camera):
         colour: YuvToRgb = BT601_LIMITED,
         controls: tuple[tuple[str | int, int], ...] = ZED_SDK_IMAGE_SETTINGS,
         gamma_preset: int | None = SDK_GAMMA_PRESET,
+        border_rgb: tuple[int, int, int] = BORDER_RGB,
     ):
         if gamma_preset is not None and not 1 <= gamma_preset <= len(GAMMA_PRESETS):
             raise ValueError(f'A ZED gamma preset is 1 to {len(GAMMA_PRESETS)}, not {gamma_preset}')
@@ -114,6 +115,7 @@ class ZedUvcCamera(V4l2Camera):
         # Built in `run`, so the instance stays small to pickle.
         self._maps: tuple[np.ndarray, np.ndarray] | None = None
         self._yuv_to_rgb = colour.affine()
+        self._border_yuv = colour.yuv_of(border_rgb)
 
     def _device_node(self) -> Path:
         node = video_node(self.serial)
@@ -158,7 +160,7 @@ class ZedUvcCamera(V4l2Camera):
         assert self._maps is not None, 'a running camera has its maps'
         left = yuyv_to_yuv(image[:, : self.width // 2])
         rectified = cv2.remap(
-            left, *self._maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=YUV_BLACK
+            left, *self._maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=self._border_yuv
         )
         return cv2.transform(rectified, self._yuv_to_rgb)
 

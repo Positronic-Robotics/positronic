@@ -17,9 +17,12 @@ from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME, linux_video, usb, zed_isp, zed_uvc
 from positronic.drivers.camera.tests.fakes import FakeExtensionUnit
 from positronic.drivers.camera.zed_calibration import (
+    BT601_FULL,
+    BT601_LIMITED,
     DEFAULT_RECTIFICATION,
     Rectification,
     Resolution,
+    YuvToRgb,
     read_calibration,
     rectified_left,
 )
@@ -433,6 +436,36 @@ def test_a_point_of_the_raw_left_image_is_where_the_calibration_puts_it_in_the_i
     )[0, 0]
     brightest = np.unravel_index(np.argmax(image[..., 1]), image.shape[:2])
     assert np.abs(np.array([brightest[1], brightest[0]]) - expected).max() <= 1.5
+
+
+# A focal length far below the sensor's, so the corners of the image see past the sensor
+WIDE = Rectification(focal_px=200.0)
+CONVERSIONS = [
+    pytest.param(BT601_LIMITED, id='bt601_limited'),
+    pytest.param(BT601_FULL, id='bt601_full'),
+    pytest.param(YuvToRgb(matrix=BT601_FULL.matrix, y_offset=17.0), id='full_matrix_y_offset_17'),
+]
+
+
+@pytest.mark.parametrize('colour', CONVERSIONS)
+def test_a_pixel_that_no_sensor_pixel_reaches_is_black_with_each_colour_conversion(monkeypatch, colour):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), rectification=WIDE, colour=colour)
+
+    image = _first_image(camera)
+
+    assert image[0, 0].tolist() == [0, 0, 0]
+    assert image[HEIGHT // 2, WIDTH // 2].min() > 60
+
+
+@pytest.mark.parametrize('colour', CONVERSIONS)
+def test_a_set_border_colour_is_the_colour_of_a_pixel_that_no_sensor_pixel_reaches(monkeypatch, colour):
+    border = (40, 80, 120)
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128)
+    camera, _ = _camera(monkeypatch, frame, rectification=WIDE, colour=colour, border_rgb=border)
+
+    image = _first_image(camera)
+
+    assert np.abs(image[0, 0].astype(int) - np.array(border)).max() <= 2
 
 
 def test_a_frame_of_another_size_is_dropped_and_the_camera_holds_a_fault_after_the_first_frame_wait(monkeypatch):
