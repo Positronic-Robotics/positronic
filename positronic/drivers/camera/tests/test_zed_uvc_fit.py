@@ -40,15 +40,15 @@ def _scene(seed: int = 0) -> np.ndarray:
     return coarse
 
 
-def _raw_frame(scene: np.ndarray, model: DistortionModel, stereo: StereoReading) -> np.ndarray:
-    """The side-by-side YUYV frame whose left image shows ``scene`` as the SDK image, through the calibration
-    read with ``model`` and ``stereo``, from the camera turned by ``TURN``."""
-    calibration = read_calibration(ZED_2I, HD720, model=model)
-    rotation, camera = rectified_left(calibration, Rectification(model=model, stereo=stereo))
+def _raw_frame(scene: np.ndarray, path: Path, rectification: Rectification, turn: np.ndarray) -> np.ndarray:
+    """The side-by-side YUYV frame whose left image shows ``scene`` as the SDK image, through the calibration file
+    ``path`` read with ``rectification``, from the camera turned by ``turn``."""
+    calibration = read_calibration(path, HD720, model=rectification.model)
+    rotation, camera = rectified_left(calibration, rectification)
     columns, rows = np.meshgrid(np.arange(WIDTH, dtype=np.float64), np.arange(HEIGHT, dtype=np.float64))
     raw_points = np.stack([columns.ravel(), rows.ravel()], axis=1).reshape(-1, 1, 2)
     lens = calibration.left
-    turned = cv2.Rodrigues(TURN)[0] @ rotation
+    turned = cv2.Rodrigues(turn)[0] @ rotation
     shown = cv2.undistortPoints(raw_points, lens.camera_matrix, lens.distortion, R=turned, P=camera)[:, 0]
     shown = shown.astype(np.float32)
     rgb = cv2.remap(scene, shown[:, 0].reshape(HEIGHT, WIDTH), shown[:, 1].reshape(HEIGHT, WIDTH), cv2.INTER_LINEAR)
@@ -66,7 +66,8 @@ def _raw_frame(scene: np.ndarray, model: DistortionModel, stereo: StereoReading)
 @pytest.fixture(scope='module')
 def fitted() -> tuple[np.ndarray, np.ndarray, list[zed_uvc_fit.GeometryFit]]:
     scene = _scene()
-    raw_yuv = zed_uvc_fit.raw_left_yuv([_raw_frame(scene, DistortionModel.RATIONAL, StereoReading.AS_READ)])
+    rectification = Rectification(model=DistortionModel.RATIONAL, stereo=StereoReading.AS_READ)
+    raw_yuv = zed_uvc_fit.raw_left_yuv([_raw_frame(scene, ZED_2I, rectification, TURN)])
     raw, sdk = zed_uvc_fit.feature_matches(raw_yuv[..., 0], cv2.cvtColor(scene, cv2.COLOR_RGB2GRAY))
     return scene, raw_yuv, zed_uvc_fit.fit_geometry(ZED_2I, HD720, raw, sdk)
 
@@ -150,3 +151,28 @@ def test_a_png_of_the_sdk_unrectified_view_reads_back_as_the_yuv_of_the_raw_fram
 
     difference = np.abs(read.astype(int) - raw_yuv.astype(int))
     assert np.median(difference) == 0 and np.percentile(difference, 99) <= 2
+
+
+def test_the_sensor_camera_of_a_file_whose_fy_differs_from_fx_fits_and_warps_its_own_frame(tmp_path):
+    lines, section = [], ''
+    for line in ZED_2I.read_text().splitlines():
+        section = line if line.startswith('[') else section
+        if section == '[LEFT_CAM_HD]' and line.startswith('fy='):
+            line = f'fy={1.02 * float(line[3:])}'
+        lines.append(line)
+    path = calibration_file(20000001, tmp_path)
+    path.write_text('\n'.join(lines))
+    model, stereo, sensor = DistortionModel.RATIONAL, StereoReading.AS_READ, OutputCamera.SENSOR
+    calibration = read_calibration(path, HD720, model=model)
+    scene = _scene(seed=1)
+    raw_yuv = zed_uvc_fit.raw_left_yuv([
+        _raw_frame(scene, path, Rectification(model=model, stereo=stereo, camera=sensor), np.zeros(3))
+    ])
+    raw, sdk = zed_uvc_fit.feature_matches(raw_yuv[..., 0], cv2.cvtColor(scene, cv2.COLOR_RGB2GRAY))
+
+    fit = _fit_of(zed_uvc_fit.fit_geometry(path, HD720, raw, sdk), model, stereo, FreeParameters.NONE, camera=sensor)
+    colour = zed_uvc_fit.fit_colour(zed_uvc_fit.warp_to_sdk(calibration, fit, raw_yuv), scene)
+
+    assert fit.median_px < 0.5
+    np.testing.assert_allclose(fit.focal_px, np.diag(calibration.left.camera_matrix)[:2])
+    assert max(colour.named_median_abs[zed_uvc_fit.ColourConversion.BT601_LIMITED]) <= 2.0

@@ -96,7 +96,8 @@ class GeometryFit:
     p90_px: float
     inlier_share: float
     rotation_vector: tuple[float, float, float]
-    focal_px: float
+    # fx and fy of the output camera. A fit of the camera fits one focal length, as the driver sets one.
+    focal_px: tuple[float, float]
     principal_point: tuple[float, float]
 
 
@@ -184,7 +185,7 @@ def _rays(lens: Lens, rotation: np.ndarray, points: np.ndarray) -> np.ndarray:
     return rays / np.linalg.norm(rays, axis=1, keepdims=True)
 
 
-def _project(rays: np.ndarray, rotation_vector: np.ndarray, focal: float, centre: np.ndarray) -> np.ndarray:
+def _project(rays: np.ndarray, rotation_vector: np.ndarray, focal: np.ndarray, centre: np.ndarray) -> np.ndarray:
     turned = rays @ cv2.Rodrigues(rotation_vector)[0].T
     return focal * turned[:, :2] / turned[:, 2:3] + centre
 
@@ -203,11 +204,13 @@ def _fit(
     rotation, camera = rectified_left(calibration, rectification)
     rays = _rays(calibration.left, rotation, raw)
     start = np.array([0.0, 0.0, 0.0, camera[0, 0], camera[0, 2], camera[1, 2]])
+    fixed_focal = np.array([camera[0, 0], camera[1, 1]])
 
-    def parameters(x: np.ndarray) -> tuple[np.ndarray, float, np.ndarray]:
+    def parameters(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         full = start.copy()
         full[: len(x)] = x
-        return full[:3], full[3], full[4:]
+        focal = np.array([x[3], x[3]]) if free is FreeParameters.ROTATION_AND_CAMERA else fixed_focal
+        return full[:3], focal, full[4:]
 
     def residuals(x: np.ndarray) -> np.ndarray:
         return (_project(rays, *parameters(x)) - sdk).ravel()
@@ -226,7 +229,7 @@ def _fit(
         p90_px=float(np.percentile(distances, 90)),
         inlier_share=float(np.mean(distances < INLIER_PX)),
         rotation_vector=(float(rotation_vector[0]), float(rotation_vector[1]), float(rotation_vector[2])),
-        focal_px=float(focal),
+        focal_px=(float(focal[0]), float(focal[1])),
         principal_point=(float(centre[0]), float(centre[1])),
     )
 
@@ -258,7 +261,8 @@ def warp_to_sdk(calibration: StereoCalibration, fit: GeometryFit, raw_yuv: np.nd
     """The raw YUV image, warped onto the SDK image by ``fit``."""
     rotation, _ = rectified_left(calibration, Rectification(model=fit.model, stereo=fit.stereo))
     turned = cv2.Rodrigues(np.array(fit.rotation_vector))[0] @ rotation
-    camera = np.array([[fit.focal_px, 0, fit.principal_point[0]], [0, fit.focal_px, fit.principal_point[1]], [0, 0, 1]])
+    (fx, fy), (cx, cy) = fit.focal_px, fit.principal_point
+    camera = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]])
     lens, size = calibration.left, calibration.resolution.size
     if lens.model is DistortionModel.FISHEYE:
         maps = cv2.fisheye.initUndistortRectifyMap(
