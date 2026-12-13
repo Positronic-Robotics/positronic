@@ -412,6 +412,38 @@ def test_an_endpoint_without_a_session_limit_omits_it_from_its_dump(mode: str):
     assert stated['max_concurrent_sessions'] == 3
 
 
+@pytest.mark.parametrize('retries', [0, 3, 10])
+def test_an_endpoint_of_a_private_plan_of_a_named_eval_states_its_retries_per_episode(retries: int):
+    plan = EvalPlan.model_validate({
+        'request_type': PRIVATE,
+        'eval': 'molmo.x',
+        'endpoints': [{**_IMAGE_ENTRY, 'retries_per_episode': retries}],
+    })
+    assert plan.endpoints[0].retries_per_episode == retries
+    assert EvalPlan.model_validate(plan.model_dump(mode='json')) == plan
+
+
+@pytest.mark.parametrize('retries', [-1, 11])
+def test_retries_per_episode_outside_0_to_10_are_refused(retries: int):
+    with pytest.raises(ValidationError, match='retries_per_episode'):
+        Endpoint.model_validate({**_IMAGE_ENTRY, 'retries_per_episode': retries})
+
+
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_an_endpoint_without_retries_per_episode_omits_them_from_its_dump(mode: str):
+    assert 'retries_per_episode' not in Endpoint.model_validate(_IMAGE_ENTRY).model_dump(mode=mode)
+
+
+def test_a_label_states_no_retries_per_episode_of_its_own():
+    with pytest.raises(ValidationError, match='state it on the plan endpoint this label names'):
+        Endpoint.model_validate({'name': 'policy', 'retries_per_episode': 2})
+
+
+def test_a_plan_that_states_its_tasks_states_no_retries_per_episode():
+    with pytest.raises(ValidationError, match='states retries_per_episode on solo'):
+        a_plan(tasks=[{'task_id': SPOONS, 'endpoints': [remote('solo', retries_per_episode=2)]}])
+
+
 def test_an_image_endpoint_states_the_least_gpu_memory_it_needs():
     entry = Endpoint.model_validate({**_IMAGE_ENTRY, 'min_vram_gb': 40})
     assert entry.min_vram_gb == 40
@@ -1338,6 +1370,16 @@ def test_a_competition_plan_states_no_session_limit(entry: dict[str, str]):
             'request_type': {'type': 'nebius_competition'},
             'eval': 'molmo.x',
             'endpoints': [limited],
+        })
+
+
+@pytest.mark.parametrize('entry', [_IMAGE_ENTRY, _SERVED_ENTRY])
+def test_a_competition_plan_states_no_retries_per_episode(entry: dict[str, str]):
+    with pytest.raises(ValidationError, match=f'nebius_competition plan states retries_per_episode on {entry["name"]}'):
+        EvalPlan.model_validate({
+            'request_type': {'type': 'nebius_competition'},
+            'eval': 'molmo.x',
+            'endpoints': [{**entry, 'retries_per_episode': 2}],
         })
 
 

@@ -13,6 +13,9 @@
 - Private Franka plans can request human corrections with `dagger: true` on a platform that supports them. The client version is 0.47.57.
 - A plan or a task can name `clutter_objects`: objects of the object kit, by their kit names, that go on the table of each run beside the task's own objects. The `clutter` draw adds its count on top of them, in the room that the named objects leave under the caps. A list names at least one object, and each object one time. `positronic-platform-client` goes to 0.47.56
 
+### Platform client
+- An endpoint of a `private_eval` plan that names an eval can state `retries_per_episode`, from 0 to 10: the new tries of an episode that failed on the policy side. With no value, the platform tries such an episode 3 more times. A `nebius_competition` plan, a plan that states its tasks and a label on a task refuse it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.55
+
 ## [0.4.15] - 2026-12-14
 
 This release publishes `positronic-model-server` 0.3.20, and `positronic` requires that version. `RemotePolicy` runs a client stack that holds `EncodeVideo` or `ChangesOnly` one call at a time, whatever `max_in_flight` the server declares. A YAM arm follows a streamed Cartesian target, also one out of reach, under a joint acceleration cap, and keeps clear of the fixed obstacles of its station. The YAM driver has a `set_bounds` call port and a `power_off` input, and the YAM gripper closes at full speed and holds with a steady force. The Franka driver loop runs at 1 kHz, and the `franka` extra requires `positronic-franka` 0.12.10. A ZED camera that opens dark and noisy holds a camera error. Spirit v1.8 Franka DROID has a serving image. The headset video panel stays in its place in the room. A RoboLab check script exits with status 1 when a check raises.
