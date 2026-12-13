@@ -139,7 +139,7 @@ def test_the_return_into_reach_after_refused_targets_keeps_the_joint_speed_cap(r
 
 
 # A tick later than this counts as a hold: the chain kept the joints, so a ramp starts again from rest
-CATCH_UP_S = yam._Arm._RAMP_CATCH_UP_TICKS / yam._CONTROL_HZ
+CATCH_UP_S = yam._Arm._MAX_CATCH_UP_S
 # Ticks of every length: a tick in three comes up to 0.25 s late, and the one after it comes early
 RANDOM_TICKS = {'late_tick_rate': 0.3, 'late_tick_s': 0.0, 'late_tick_max_s': 0.25}
 # Joint targets, past the joint ranges at times, and blocking moves: no target that the driver refuses or cuts
