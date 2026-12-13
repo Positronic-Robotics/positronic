@@ -1238,14 +1238,16 @@ def _estimates(obs: dict, *wrench_keys: str) -> Iterator[dict]:
 
 
 @pytest.fixture
-def contact_service(socket_path):
+def contact_service(socket_path, request):
+    """A service with the force rule and the lag rule on, or with the rules that the parameter of the test names."""
+    rules = getattr(request, 'param', {'contact_force': 10.0, 'contact_lag': 0.02})
     with TeleopService(
         ServedUnixSocket(socket_path),
         ready_limit=60.0,
         silence_limit=60.0,
         hold_sec=HOLD_SEC,
-        contact_force=10.0,
         contact_after_error_sec=1.0,
+        **rules,
     ) as served:
         yield served
 
@@ -1271,11 +1273,20 @@ def test_a_contact_of_the_arm_under_control_buzzes_its_controller_once(contact_s
     assert _contact_logs(caplog) == ['Control contact (force): the force changed by 15.0 N and held for 0.1 s']
 
 
+@pytest.mark.parametrize(
+    'contact_service',
+    [{'contact_force': 10.0, 'contact_lag': 0.02}, {'contact_lag': 0.02}],
+    ids=['force and lag', 'lag only, no wrench'],
+    indirect=True,
+)
 def test_a_target_that_stays_below_the_arm_under_control_buzzes_its_controller_once(
     contact_service, socket_path, runtime, caplog
 ):
     caplog.set_level(logging.INFO, logger=service_module.__name__)
-    free = _estimates({**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
+    # A frame of an arm with no wrench has only the status of the contact fields
+    free: dict | Iterator[dict] = CONTACT_OBS
+    if contact_service.contact_force is not None:
+        free = _estimates({**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
     with _Headset(contact_service) as headset:
         run = _readied_run(contact_service, headset, runtime, socket_path)
         headset.press(a=1.0)
@@ -1356,12 +1367,25 @@ def test_in_a_bimanual_session_a_contact_of_the_left_arm_buzzes_the_left_control
         run.close()
 
 
-def test_the_client_stack_sends_the_wrench_and_the_status_of_each_arm_only_with_a_contact_force():
+@pytest.mark.parametrize(
+    ('rules', 'status', 'wrench'),
+    [
+        ({}, False, False),
+        ({'contact_lag': 0.02}, True, False),
+        ({'contact_force': 10.0}, True, True),
+        ({'contact_force': 10.0, 'contact_lag': 0.02}, True, True),
+    ],
+    ids=['no rule', 'lag', 'force', 'force and lag'],
+)
+def test_a_session_asks_for_the_status_of_each_arm_with_a_rule_on_and_for_its_wrench_with_the_force_rule_on(
+    socket_path, rules, status, wrench
+):
+    service = TeleopService(ServedUnixSocket(socket_path), 1.0, 0.05, HOLD_SEC, **rules)
     settings = protocol.SessionParams(cameras=(keys.WRIST_IMAGE,), arms=protocol.Arms.BIMANUAL)
+    stack = json.dumps(TeleopModel.client_stack(settings, service.contact_fields))
     wrenches = [f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.EE_WRENCH_SUFFIX}' for arm in keys.BIMANUAL_ARMS]
-    fields = [*wrenches, *(STATUSES[arm] for arm in keys.BIMANUAL_ARMS)]
-    assert all(field not in json.dumps(TeleopModel.client_stack(settings)) for field in fields)
-    assert all(field in json.dumps(TeleopModel.client_stack(settings, contact=True)) for field in fields)
+    assert all((STATUSES[arm] in stack) is status for arm in keys.BIMANUAL_ARMS)
+    assert all((field in stack) is wrench for field in wrenches)
 
 
 def test_the_headset_bridge_emits_the_buzz_counts_of_the_service_at_the_start_and_at_each_change(

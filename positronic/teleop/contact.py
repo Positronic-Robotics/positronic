@@ -25,8 +25,8 @@ class ContactUpdate:
     """What one frame does to the contact of an arm, the change of the force in newtons, and the lag in metres.
 
     The change of the force is within the window, or from the force before the contact in a frame that starts one. The
-    lag is the distance from the arm to its target, 0 with no target. ``non_finite_force`` tells that the frame had a
-    force that is not finite, so the sense skipped it."""
+    lag is the distance from the arm to its target, 0 with no target or with the lag rule off. ``non_finite_force``
+    tells that the frame had a force that is not finite, so the sense skipped it."""
 
     contact: ContactChange
     force_change: float
@@ -38,26 +38,28 @@ _NO_UPDATE = ContactUpdate(ContactChange.NONE, 0.0, 0.0, non_finite_force=False)
 
 
 class ContactSense:
-    """Tell when a contact of an arm under control starts. A contact starts by the force or by the lag.
+    """Tell when a contact of an arm under control starts. A contact starts by the force rule or by the lag rule. A
+    ``force`` of None turns the force rule off, and a ``lag`` of None turns the lag rule off. At least one is on. The
+    force rule needs the wrench of the arm, so an arm whose driver does not estimate it uses only the lag rule.
 
-    A change of the force on the gripper by more than ``force`` newtons from the oldest frame that is not older than
-    ``window_sec`` seconds starts a contact, if the change from that frame is still at least ``force`` ``hold_sec``
-    seconds later, and the change does not fall below half of ``force`` in the time between. So a slow drift and a
-    short spike of the force estimate do not count. A stream slower than one frame in each window does not buzz. A
-    frame with an all-zero wrench or a force that is not finite does not count. The contact ends when the change within
-    the window falls below half of ``force``. A change that brings the force nearer
-    to the force before the last contact is a release, not a start.
+    By the force rule, a change of the force on the gripper by more than ``force`` newtons from the oldest frame that is
+    not older than ``window_sec`` seconds starts a contact, if the change from that frame is still at least ``force``
+    ``hold_sec`` seconds later, and the change does not fall below half of ``force`` in the time between. So a slow
+    drift and a short spike of the force estimate do not count. A stream slower than one frame in each window does not
+    buzz. A frame with an all-zero wrench or a force that is not finite does not count. The contact ends when the change
+    within the window falls below half of ``force``. A change that brings the force nearer to the force before the last
+    contact is a release, not a start.
 
     A frame blocks the arm when its target is ``lag`` metres or more from the arm, the cosine of the angle from straight
     down to the direction from the arm to the target is ``lag_down`` or more, the mean speed of the arm toward the
-    target since the newest frame at least ``APPROACH_SEC`` old is less than ``approach`` m/s, and the wrench is not
-    zero and finite. A block that holds for ``lag_hold_sec`` starts a contact, and the contact ends after
-    ``lag_hold_sec`` with no block. A frame with no target does not block, and the sense forgets the block before it.
-    So the lag tells a press on a surface that makes no change of the force.
+    target since the newest frame at least ``APPROACH_SEC`` old is less than ``approach`` m/s, and, with the force rule
+    on, the wrench is not zero and finite. By the lag rule, a block that holds for ``lag_hold_sec`` starts a contact,
+    and the contact ends after ``lag_hold_sec`` with no block. So the lag tells a press on a surface that makes no
+    change of the force.
 
     A contact gives a buzz only ``gap_sec`` or more after the last buzz, and ``after_error_sec`` or more after the last
-    arm error. An arm error is an ERROR status, or a wrench that reads the same for ``frozen_sec``. An arm error forgets
-    the force and the block before it, as control off does.
+    arm error. An arm error is an ERROR status, or, with the force rule on, a wrench that reads the same for
+    ``frozen_sec``. An arm error forgets the force and the block before it, as control off does.
     """
 
     # The time of the mean speed of the arm toward its target
@@ -67,25 +69,27 @@ class ContactSense:
 
     def __init__(
         self,
-        force: float,
+        force: float | None,
         window_sec: float,
         hold_sec: float,
         gap_sec: float,
         after_error_sec: float,
         frozen_sec: float,
-        lag: float,
+        lag: float | None,
         lag_down: float,
         approach: float,
         lag_hold_sec: float,
     ):
+        if force is None and lag is None:
+            raise ValueError('a contact sense needs the force rule, the lag rule or both')
         limits = (
-            ('force', force),
+            *(() if force is None else (('force', force),)),
             ('window_sec', window_sec),
             ('hold_sec', hold_sec),
             ('gap_sec', gap_sec),
             ('after_error_sec', after_error_sec),
             ('frozen_sec', frozen_sec),
-            ('lag', lag),
+            *(() if lag is None else (('lag', lag),)),
             ('lag_down', lag_down),
             ('approach', approach),
             ('lag_hold_sec', lag_hold_sec),
@@ -133,27 +137,33 @@ class ContactSense:
         target: np.ndarray | None,
     ) -> ContactUpdate:
         """Take the wrench, the status and the gripper position of the arm in the frame at the instant ``now`` in
-        seconds, and the target position of the frame. The wrench has the force first, and is None while control is
-        off. The target is None while the controller does not drive the arm."""
+        seconds, and the target position of the frame. The wrench has the force first. It comes with the force rule
+        only, and is None with the force rule off. The target is None while the controller does not drive the arm."""
+        limit, lag_limit = self.force, self.lag
+        if (wrench is None) != (limit is None):
+            raise ValueError('a frame must have a wrench with the force rule on, and no wrench with the force rule off')
         if status is RobotStatus.ERROR:
             return self._arm_error(now)
-        if wrench is None:
+        if target is None:
             self._forget_contact()
             self._reading = None
             return _NO_UPDATE
-        wrench = np.asarray(wrench, dtype=np.float64)
-        # A Franka sends an all-zero wrench for no estimate (`robot_state.ee_wrench` in docs/connect-your-model.md)
-        estimated = bool(np.any(wrench))
-        non_finite_force = estimated and not np.isfinite(wrench[:3]).all()
-        valid = estimated and not non_finite_force
-        force_started, force_change = False, 0.0
-        if valid:
-            if self._reading is None or not np.array_equal(wrench, self._reading[1]):
-                self._reading = (now, wrench)
-            elif now - self._reading[0] >= self.frozen_sec:
-                return self._arm_error(now)
-            force_started, force_change = self._sense(now, wrench[:3])
-        lag_started, lag = self._sense_lag(now, position, target, valid)
+        force_started, force_change, valid, non_finite_force = False, 0.0, True, False
+        if limit is not None and wrench is not None:
+            wrench = np.asarray(wrench, dtype=np.float64)
+            # A Franka sends an all-zero wrench for no estimate (`robot_state.ee_wrench` in docs/connect-your-model.md)
+            estimated = bool(np.any(wrench))
+            non_finite_force = estimated and not np.isfinite(wrench[:3]).all()
+            valid = estimated and not non_finite_force
+            if valid:
+                if self._reading is None or not np.array_equal(wrench, self._reading[1]):
+                    self._reading = (now, wrench)
+                elif now - self._reading[0] >= self.frozen_sec:
+                    return self._arm_error(now)
+                force_started, force_change = self._sense(now, wrench[:3], limit)
+        lag_started, lag = False, 0.0
+        if lag_limit is not None:
+            lag_started, lag = self._sense_lag(now, position, target, valid, lag_limit)
         contact = ContactChange.FORCE if force_started else ContactChange.LAG if lag_started else ContactChange.NONE
         if contact is not ContactChange.NONE:
             if now - self._last_buzz < self.gap_sec or now - self._last_error < self.after_error_sec:
@@ -177,8 +187,8 @@ class ContactSense:
         self._blocked_since, self._last_block, self._frames_without_block = None, None, 0
         self._lag_contact = False
 
-    def _sense(self, now: float, force: np.ndarray) -> tuple[bool, float]:
-        """Whether a contact by the force starts in the frame, and the change of the force."""
+    def _sense(self, now: float, force: np.ndarray, limit: float) -> tuple[bool, float]:
+        """Whether a contact by the force starts in the frame, and the change of the force. ``limit`` is ``force``."""
         if self._base is None:
             self._base = force
         # A pause longer than the window leaves no frame to tell that a change held, so it starts the window again
@@ -191,40 +201,37 @@ class ContactSense:
         before = self._samples[0][1]
         change = float(np.linalg.norm(force - before))
         if self._crossing is not None:
-            return self._hold(now, force, change, *self._crossing)
+            return self._hold(now, force, change, limit, *self._crossing)
         if self._touching:
-            self._touching = change >= self.force / 2
+            self._touching = change >= limit / 2
             return False, change
         release = np.linalg.norm(force - self._base) < np.linalg.norm(before - self._base)
-        if change > self.force and not release:
+        if change > limit and not release:
             self._crossing = (now, before)
         return False, change
 
     def _hold(
-        self, now: float, force: np.ndarray, change: float, crossed_at: float, before: np.ndarray
+        self, now: float, force: np.ndarray, change: float, limit: float, crossed_at: float, before: np.ndarray
     ) -> tuple[bool, float]:
-        """Start a contact if the change from ``before`` is still at least ``force`` ``hold_sec`` after the crossing,
-        and did not fall below half of ``force`` in the time between."""
-        if np.linalg.norm(force - before) < self.force / 2:
+        """Start a contact if the change from ``before`` is still at least ``limit`` ``hold_sec`` after the crossing,
+        and did not fall below half of ``limit`` in the time between."""
+        if np.linalg.norm(force - before) < limit / 2:
             self._crossing = None
             return False, change
         if now - crossed_at < self.hold_sec:
             return False, change
         self._crossing = None
         held = float(np.linalg.norm(force - before))
-        if held < self.force:
+        if held < limit:
             return False, change
         self._base, self._touching = before, True
         return True, held
 
     def _sense_lag(
-        self, now: float, position: np.ndarray, target: np.ndarray | None, valid: bool
+        self, now: float, position: np.ndarray, target: np.ndarray, valid: bool, limit: float
     ) -> tuple[bool, float]:
         """Whether a contact by the lag starts in the frame, and the lag. ``valid`` tells that the wrench is not zero
-        and finite."""
-        if target is None:
-            self._forget_lag()
-            return False, 0.0
+        and finite, or that the force rule is off. ``limit`` is ``lag``."""
         # A pause longer than the window leaves no frame to tell that a block held, so the hold starts again
         if self._positions and now - self._positions[-1][0] > self.window_sec:
             self._forget_lag()
@@ -236,7 +243,7 @@ class ContactSense:
         size = float(np.linalg.norm(lag))
         blocked = (
             valid
-            and size >= self.lag
+            and size >= limit
             and -lag[2] >= self.lag_down * size
             and self._mean_velocity(now, position) @ lag < self.approach * size
         )

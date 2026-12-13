@@ -272,7 +272,7 @@ def serve(
     contact_gap_sec: float = 1.5,
     contact_after_error_sec: float = 1.5,
     contact_frozen_sec: float = 0.1,
-    contact_lag: float = 0.02,
+    contact_lag: float | None = None,
     contact_lag_down: float = 0.9,
     contact_approach: float = 0.025,
     contact_lag_hold_sec: float = 0.3,
@@ -290,15 +290,16 @@ def serve(
     ``controller_axes`` turns the axes of the moves of the teleoperator by the heading of the controller, so the way the
     teleoperator faces does not count; it puts the axes of the controller in the frame of the headset.
     ``--controller_axes=None`` counts the moves in the axes of the headset.
-    ``contact_force`` in newtons buzzes the controller of an arm under control at the start of a contact
-    (`ContactSense`). A contact starts on a change of the force on the gripper by more than ``contact_force`` within
-    ``contact_window_sec`` seconds, which is still at least ``contact_force`` ``contact_hold_sec`` later. A contact also
-    starts when the target stays ``contact_lag`` metres or more below the arm for ``contact_lag_hold_sec``, and the arm
-    moves toward it slower than ``contact_approach`` m/s. ``contact_lag_down`` is the cosine of the largest angle from
-    straight down to the direction of the target. An arm buzzes again only after ``contact_gap_sec``, and not for
-    ``contact_after_error_sec`` after an arm error: an ERROR status, or a wrench that reads the same for
-    ``contact_frozen_sec``. It needs a robot whose driver estimates the wrench, such as the Franka. With None, no
-    controller buzzes.
+    ``contact_force`` in newtons and ``contact_lag`` in metres buzz the controller of an arm under control at the start
+    of a contact (`ContactSense`). Each one turns on its rule, and None turns it off. By the force rule, a contact
+    starts on a change of the force on the gripper by more than ``contact_force`` within ``contact_window_sec`` seconds,
+    which is still at least ``contact_force`` ``contact_hold_sec`` later. The force rule needs a robot whose driver
+    estimates the wrench, such as the Franka. By the lag rule, a contact starts when the target stays ``contact_lag``
+    metres or more below the arm for ``contact_lag_hold_sec``, and the arm moves toward it slower than
+    ``contact_approach`` m/s. ``contact_lag_down`` is the cosine of the largest angle from straight down to the
+    direction of the target. An arm buzzes again only after ``contact_gap_sec``, and not for ``contact_after_error_sec``
+    after an arm error: an ERROR status, or, with the force rule on, a wrench that reads the same for
+    ``contact_frozen_sec``. With both None, no controller buzzes.
     ``webxr.stale_limit`` must not exceed ``silence_limit``: a message that comes later than the silence limit finds
     control off, so its presses must do nothing.
     """

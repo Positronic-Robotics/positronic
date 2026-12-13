@@ -45,11 +45,16 @@ def _pushes(pushes: Sequence[float | None]) -> list[np.ndarray | None]:
 def _updates(
     sense: ContactSense, wrenches: Sequence[np.ndarray | None], errors: Collection[int] = (), start: float = 0.0
 ) -> list[ContactUpdate]:
-    """The update of each of ``wrenches``, one each ``STEP_SEC`` from ``start``. The frames in ``errors`` have an ERROR
+    """The update of each of ``wrenches``, one each ``STEP_SEC`` from ``start``, with the target on the arm. None is a
+    frame with control off, which has the wrench ``OFFSET`` and no target. The frames in ``errors`` have an ERROR
     status."""
     return [
         sense.update(
-            start + frame * STEP_SEC, wrench, RobotStatus.ERROR if frame in errors else RobotStatus.AVAILABLE, ARM, None
+            start + frame * STEP_SEC,
+            OFFSET if wrench is None else wrench,
+            RobotStatus.ERROR if frame in errors else RobotStatus.AVAILABLE,
+            ARM,
+            None if wrench is None else ARM,
         )
         for frame, wrench in enumerate(wrenches)
     ]
@@ -156,7 +161,7 @@ def test_the_window_counts_by_the_instant_of_the_frames_not_by_their_number():
     # A step of 12 N in 0.1 s, in 100 frames 1 ms apart: 30 frames span only 3.6 N of it. Then the push holds 0.3 s.
     pushes = list(np.linspace(0.0, 12.0, 101)) + [12.0] * 300
     updates = [
-        sense.update(frame * 0.001, _wrench(push, frame), RobotStatus.AVAILABLE, ARM, None)
+        sense.update(frame * 0.001, _wrench(push, frame), RobotStatus.AVAILABLE, ARM, ARM)
         for frame, push in enumerate(pushes)
     ]
     assert [update.contact for update in updates].count(ContactChange.FORCE) == 1
@@ -191,7 +196,7 @@ def test_a_change_that_crossed_the_limit_before_a_pause_longer_than_the_window_s
 def test_a_force_that_is_not_finite_is_skipped_and_a_later_fast_step_starts_one_contact(bad):
     sense = _sense()
     _start_frames(sense, FREE)
-    update = sense.update(0.5, _wrench(bad), RobotStatus.AVAILABLE, ARM, None)
+    update = sense.update(0.5, _wrench(bad), RobotStatus.AVAILABLE, ARM, ARM)
     assert update == ContactUpdate(ContactChange.NONE, 0.0, 0.0, non_finite_force=True)
     updates = _updates(sense, _pushes(FREE + _hold(12.0, 0.5)), start=0.5 + STEP_SEC)
     assert _start_frames_of(updates) == [len(FREE) + HOLD_FRAMES]
@@ -211,9 +216,9 @@ def test_an_all_zero_wrench_is_no_sample_so_entering_and_leaving_it_under_a_load
 def test_the_torque_of_the_wrench_does_not_count():
     sense = _sense()
     expected = ContactUpdate(ContactChange.NONE, 0.0, 0.0, non_finite_force=False)
-    assert sense.update(0.0, OFFSET, RobotStatus.AVAILABLE, ARM, None) == expected
+    assert sense.update(0.0, OFFSET, RobotStatus.AVAILABLE, ARM, ARM) == expected
     torque = OFFSET + np.array([0.0, 0.0, 0.0, 50.0, 50.0, 50.0])
-    assert sense.update(0.01, torque, RobotStatus.AVAILABLE, ARM, None) == expected
+    assert sense.update(0.01, torque, RobotStatus.AVAILABLE, ARM, ARM) == expected
 
 
 def test_a_contact_within_the_gap_after_the_last_buzz_gives_no_buzz_even_after_control_off():
@@ -265,10 +270,10 @@ def test_a_limit_that_is_not_finite_and_positive_is_refused(name, value):
 
 def test_each_update_gives_the_change_of_the_force_within_the_window_in_its_frame():
     sense = _sense()
-    sense.update(0.0, _wrench(0.0, 0), RobotStatus.AVAILABLE, ARM, None)
-    assert sense.update(0.1, _wrench(4.0, 1), RobotStatus.AVAILABLE, ARM, None).force_change == pytest.approx(4.0)
-    assert sense.update(0.5, _wrench(4.0, 2), RobotStatus.AVAILABLE, ARM, None).force_change == pytest.approx(0.0)
-    assert sense.update(0.6, None, RobotStatus.AVAILABLE, ARM, None).force_change == 0.0
+    sense.update(0.0, _wrench(0.0, 0), RobotStatus.AVAILABLE, ARM, ARM)
+    assert sense.update(0.1, _wrench(4.0, 1), RobotStatus.AVAILABLE, ARM, ARM).force_change == pytest.approx(4.0)
+    assert sense.update(0.5, _wrench(4.0, 2), RobotStatus.AVAILABLE, ARM, ARM).force_change == pytest.approx(0.0)
+    assert sense.update(0.6, _wrench(4.0, 3), RobotStatus.AVAILABLE, ARM, None).force_change == 0.0
 
 
 def test_a_down_limit_above_one_is_refused():
@@ -295,8 +300,8 @@ def _lag_updates(
     wrench: np.ndarray | None = None,
 ) -> list[ContactUpdate]:
     """The update of each frame, one each ``STEP_SEC`` from ``start``. The arm moves at ``velocity`` from ``ARM``, and
-    its target is at the lag of the frame from it. None is a frame with no target. The wrench is ``wrench``, or a free
-    one with no push."""
+    its target is at the lag of the frame from it. None is a frame with control off, so with no target. The wrench is
+    ``wrench``, or a free one with no push."""
     updates = []
     for frame, lag in enumerate(lags):
         now = start + frame * STEP_SEC
@@ -381,14 +386,12 @@ def test_a_lag_contact_ends_only_after_the_lag_hold_time_with_no_block():
     assert _start_frames_of(_lag_updates(_sense(gap_sec=0.01), lags)) == [LAG_HOLD_FRAMES, second + LAG_HOLD_FRAMES]
 
 
-@pytest.mark.parametrize('pause', ['no target', 'control off'])
-def test_a_frame_with_no_target_or_with_control_off_forgets_the_block_and_the_lag_contact(pause):
+def test_a_frame_with_control_off_forgets_the_block_and_the_lag_contact():
     sense = _sense(gap_sec=0.01)
     first = _lag_updates(sense, _lags(PRESS, 1.0))
-    wrench, target = (_wrench(0.0), None) if pause == 'no target' else (None, ARM + PRESS)
-    sense.update(1.0, wrench, RobotStatus.AVAILABLE, ARM, target)
+    sense.update(1.0, _wrench(0.0), RobotStatus.AVAILABLE, ARM, None)
     short = _lag_updates(sense, _lags(PRESS, 0.2), start=1.0 + STEP_SEC)
-    sense.update(1.3, wrench, RobotStatus.AVAILABLE, ARM, target)
+    sense.update(1.3, _wrench(0.0), RobotStatus.AVAILABLE, ARM, None)
     second = _lag_updates(sense, _lags(PRESS, 1.0), start=1.3 + STEP_SEC)
     assert _start_frames_of(first) == [LAG_HOLD_FRAMES]
     assert _start_frames_of(short) == []
@@ -432,3 +435,59 @@ def test_an_arm_error_gives_no_lag_buzz_for_the_time_after_an_error():
     late = len(lags)
     lags += _lags(PRESS, 1.0)
     assert _start_frames_of(_lag_updates(sense, lags, start=STEP_SEC)) == [late + LAG_HOLD_FRAMES]
+
+
+# The tuning with no limit of the lag rule
+TUNING_BUT_LAG = {name: value for name, value in TUNING.items() if name != 'lag'}
+
+
+def test_a_sense_needs_the_force_rule_or_the_lag_rule():
+    with pytest.raises(ValueError, match='force rule, the lag rule or both'):
+        ContactSense(None, lag=None, **TUNING_BUT_LAG)
+
+
+@pytest.mark.parametrize(('force', 'wrench'), [(10.0, None), (None, OFFSET)], ids=['no wrench', 'wrench'])
+def test_a_frame_must_have_a_wrench_exactly_when_the_force_rule_is_on(force, wrench):
+    with pytest.raises(ValueError, match='wrench'):
+        ContactSense(force, **TUNING).update(0.0, wrench, RobotStatus.AVAILABLE, ARM, ARM)
+
+
+def _lag_only_starts(lags: Sequence[np.ndarray | None], errors: Collection[int] = ()) -> list[int]:
+    """The frames of ``lags`` in which a contact of a sense with the force rule off started. The frames have no wrench,
+    and come one each ``STEP_SEC`` from 0 (see `_lag_updates`). The frames in ``errors`` have an ERROR status."""
+    sense = ContactSense(None, **TUNING)
+    updates = [
+        sense.update(
+            frame * STEP_SEC,
+            None,
+            RobotStatus.ERROR if frame in errors else RobotStatus.AVAILABLE,
+            ARM,
+            None if lag is None else ARM + lag,
+        )
+        for frame, lag in enumerate(lags)
+    ]
+    assert all(update.contact in (ContactChange.NONE, ContactChange.LAG) for update in updates)
+    return _start_frames_of(updates)
+
+
+def test_an_arm_with_no_wrench_starts_a_contact_by_the_lag_rule():
+    still = _lags(NO_LAG, 0.5)
+    assert _lag_only_starts(still + _lags(PRESS, 2.0)) == [len(still) + LAG_HOLD_FRAMES]
+
+
+def test_an_arm_with_no_wrench_gives_no_lag_buzz_for_the_time_after_an_error_status():
+    lags = _lags(PRESS, 1.0) + _lags(NO_LAG, 0.5)
+    late = len(lags)
+    lags += _lags(PRESS, 1.0)
+    assert _lag_only_starts(lags, errors={0}) == [late + LAG_HOLD_FRAMES]
+
+
+def test_an_arm_with_no_wrench_forgets_the_block_at_control_off():
+    lags = _lags(PRESS, 0.2) + [None] + _lags(PRESS, 1.0)
+    assert _lag_only_starts(lags) == [len(_lags(PRESS, 0.2)) + 1 + LAG_HOLD_FRAMES]
+
+
+def test_a_sense_with_the_lag_rule_off_starts_no_contact_by_the_lag():
+    updates = _lag_updates(ContactSense(10.0, lag=None, **TUNING_BUT_LAG), _lags(PRESS, 2.0))
+    assert _start_frames_of(updates) == []
+    assert all(update.lag == 0.0 for update in updates)

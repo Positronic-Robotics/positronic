@@ -312,9 +312,10 @@ class TeleopService:
     preparation of a session waits for Ready or Cancel up to ``ready_limit``. A warm-up session opens at once and starts
     the heads-up of its run, up to ``heads_up_limit`` or until a trial waits for Ready.
 
-    With a ``contact_force`` in newtons, each session asks for the wrench and the status of each arm. `buzzes` then
-    counts the contacts of each arm under control (`ContactSense` with the ``contact_*`` values), by the controller that
-    drives the arm.
+    A ``contact_force`` in newtons turns on the force rule of the contact buzz, and a ``contact_lag`` in metres turns on
+    the lag rule (`ContactSense` with the ``contact_*`` values). With a rule on, each session asks for the status of
+    each arm, and with the force rule on, also for its wrench. `buzzes` then counts the contacts of each arm under
+    control, by the controller that drives the arm.
     """
 
     # How often a wait for Ready checks that the model server cancelled the preparation.
@@ -346,7 +347,7 @@ class TeleopService:
         contact_gap_sec: float = 1.5,
         contact_after_error_sec: float = 1.5,
         contact_frozen_sec: float = 0.1,
-        contact_lag: float = 0.02,
+        contact_lag: float | None = None,
         contact_lag_down: float = 0.9,
         contact_approach: float = 0.025,
         contact_lag_hold_sec: float = 0.3,
@@ -360,7 +361,11 @@ class TeleopService:
             ('contact_gap_sec', contact_gap_sec),
             ('contact_after_error_sec', contact_after_error_sec),
             ('contact_frozen_sec', contact_frozen_sec),
-            ('contact_lag', contact_lag),
+            *(
+                (name, value)
+                for name, value in (('contact_force', contact_force), ('contact_lag', contact_lag))
+                if value is not None
+            ),
             ('contact_lag_down', contact_lag_down),
             ('contact_approach', contact_approach),
             ('contact_lag_hold_sec', contact_lag_hold_sec),
@@ -369,21 +374,26 @@ class TeleopService:
             check_finite_positive(value, name)
         if contact_lag_down > 1:
             raise ValueError(f'contact_lag_down is a cosine, so it must not exceed 1, got {contact_lag_down:g}')
-        if contact_force is not None:
-            check_finite_positive(contact_force, 'contact_force')
         self.contact_force = contact_force
-        self._new_contact_sense = partial(
-            ContactSense,
-            window_sec=contact_window_sec,
-            hold_sec=contact_hold_sec,
-            gap_sec=contact_gap_sec,
-            after_error_sec=contact_after_error_sec,
-            frozen_sec=contact_frozen_sec,
-            lag=contact_lag,
-            lag_down=contact_lag_down,
-            approach=contact_approach,
-            lag_hold_sec=contact_lag_hold_sec,
-        )
+        # The fields of each arm that a frame request carries for the rules of the contact buzz that are on
+        self.contact_fields: tuple[str, ...] = ()
+        # The contact sense of a new arm, or None with no rule of the contact buzz on
+        self._new_contact_sense: Callable[[], ContactSense] | None = None
+        if contact_force is not None or contact_lag is not None:
+            self.contact_fields = (STATUS,) if contact_force is None else (STATUS, EE_WRENCH)
+            self._new_contact_sense = partial(
+                ContactSense,
+                force=contact_force,
+                lag=contact_lag,
+                window_sec=contact_window_sec,
+                hold_sec=contact_hold_sec,
+                gap_sec=contact_gap_sec,
+                after_error_sec=contact_after_error_sec,
+                frozen_sec=contact_frozen_sec,
+                lag_down=contact_lag_down,
+                approach=contact_approach,
+                lag_hold_sec=contact_lag_hold_sec,
+            )
         self._binds = served_address
         self._auth_token = auth_token
         # The cameras of the station: a session that names no cameras gets these
@@ -991,23 +1001,24 @@ class TeleopService:
             sample = self._newest_sample()
             events, self._events, self._clutched = self._events, [], set()
             element, targets = self._apply(sample, events, robot_poses, asked)
-            if self.contact_force is not None:
-                self._sense_contacts(request, self.contact_force, robot_poses, targets)
+            if self._new_contact_sense is not None:
+                self._sense_contacts(request, self._new_contact_sense, robot_poses, targets)
             self._frames += 1
             return element
 
     def _sense_contacts(
         self,
         request: Mapping[str, Any],
-        force: float,
+        new_sense: Callable[[], ContactSense],
         robot_poses: Mapping[str | None, geom.Transform3D],
         targets: Mapping[str | None, geom.Transform3D],
     ) -> None:
-        """Count a buzz for each arm under control whose contact starts with the wrench and the status in ``request``,
-        its pose in ``robot_poses`` and its target in ``targets``. Hold the lock."""
-        for arm, tracker in self._trackers.items():
-            sense = self._contacts.setdefault(arm, self._new_contact_sense(force))
-            wrench = np.asarray(request[keys.arm_channel(EE_WRENCH, arm)]) if tracker.on else None
+        """Count a buzz for each arm under control whose contact starts with the status in ``request``, and its wrench
+        there with the force rule on, its pose in ``robot_poses`` and its target in ``targets``. ``new_sense`` makes the
+        contact sense of an arm. Hold the lock."""
+        for arm in self._trackers:
+            sense = self._contacts.setdefault(arm, new_sense())
+            wrench = None if self.contact_force is None else np.asarray(request[keys.arm_channel(EE_WRENCH, arm)])
             status = RobotStatus(int(np.asarray(request[keys.arm_channel(STATUS, arm)]).item()))
             target = targets.get(arm)
             position = robot_poses[arm].translation
@@ -1150,6 +1161,10 @@ class TeleopSession(Session):
         self._on_close()
 
 
+# The suffix in the robot state and the size of each field of an arm that a rule of the contact buzz can need
+CONTACT_FIELDS = {STATUS: (keys.STATUS_SUFFIX, 1), EE_WRENCH: (keys.EE_WRENCH_SUFFIX, 6)}
+
+
 class TeleopModel(Model):
     """The teleop service as a model server serves it. It prepares one session at a time.
 
@@ -1171,10 +1186,10 @@ class TeleopModel(Model):
         self._open = False
 
     @classmethod
-    def client_stack(cls, settings: SessionParams, contact: bool = False) -> dict[str, Any]:
+    def client_stack(cls, settings: SessionParams, contact_fields: Collection[str] = ()) -> dict[str, Any]:
         """The client stack of a session: one frame for each call, the state of the arms at ``GRIPPER_SITE`` and the
-        images of the robot, the targets as commands, and the end of the trial. With ``contact``, the state of each arm
-        has its wrench and its status."""
+        images of the robot, the targets as commands, and the end of the trial. The state of each arm also has the
+        ``contact_fields`` (`CONTACT_FIELDS`)."""
         # TODO: A sim run that does not charge inference time holds its clock during each call, so a person cannot
         #  control it. Refuse such a run.
         if settings.video_bitrate is None:
@@ -1190,9 +1205,9 @@ class TeleopModel(Model):
             command = keys.arm_channel(keys.ROBOT_COMMAND, arm)
             state[keys.arm_channel(EE_POSE, arm)] = {pose: 7}
             state[keys.arm_channel(GRIP, arm)] = {keys.arm_channel(keys.GRIP, arm): 1}
-            if contact:
-                state[keys.arm_channel(EE_WRENCH, arm)] = {f'{arm_state}{keys.EE_WRENCH_SUFFIX}': 6}
-                state[keys.arm_channel(STATUS, arm)] = {f'{arm_state}{keys.STATUS_SUFFIX}': 1}
+            for field in contact_fields:
+                suffix, size = CONTACT_FIELDS[field]
+                state[keys.arm_channel(field, arm)] = {f'{arm_state}{suffix}': size}
             poses += [pose, f'{command}{keys.POSE_SUFFIX}', command]
         observation = StateObservationCodec(state, task_field=TASK) & (
             image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.AREA)
@@ -1217,7 +1232,7 @@ class TeleopModel(Model):
         except BaseException:
             self._open = False
             raise
-        stack = self.client_stack(settings, contact=self._service.contact_force is not None)
+        stack = self.client_stack(settings, self._service.contact_fields)
         return TeleopSession(self._service, settings, stack, self._release)
 
     def _release(self) -> None:
