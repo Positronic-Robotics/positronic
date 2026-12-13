@@ -150,6 +150,10 @@ class EncodeInBackground(Codec):
     def training_encoder(self) -> EpisodeTransform:
         return self._codec.training_encoder
 
+    @property
+    def _encode_depends_on_previous(self) -> bool:
+        return self._codec._encode_depends_on_previous
+
     def to_spec(self) -> dict[str, Any]:
         return {
             NAME: self.WIRE_NAME,
