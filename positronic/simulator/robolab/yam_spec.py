@@ -195,6 +195,31 @@ CAMERAS = {
 }
 
 
+@dataclass(frozen=True)
+class Look:
+    """How a station's scene is lit and how its arms show, in place of RoboLab's sphere light and home office.
+
+    ``sun`` is the intensity of one distant light that points straight down. ``ambient`` is RTX's constant ambient
+    light, ``/rtx/sceneDb/ambientLightIntensity``, which reaches every surface the same, as MuJoCo's headlight ambient
+    does. ``arm_rgb`` is one diffuse colour on every robot link. ``render_settings`` are carb settings that the env sets
+    after each build, since a new env sets RTX's defaults again.
+    """
+
+    sun: float
+    ambient: float
+    arm_rgb: tuple[float, float, float]
+    render_settings: Mapping[str, Any]
+
+    def settings(self) -> dict[str, Any]:
+        """The carb settings of the look: ``render_settings`` and the ambient light."""
+        return {**self.render_settings, AMBIENT_SETTING: self.ambient, AMBIENT_COLOR_SETTING: AMBIENT_COLOR}
+
+
+AMBIENT_SETTING = '/rtx/sceneDb/ambientLightIntensity'
+AMBIENT_COLOR_SETTING = '/rtx/sceneDb/ambientLightColor'
+AMBIENT_COLOR = (0.1, 0.1, 0.1)  # RTX's default, kept so that ``ambient`` keeps its calibration
+
+
 @dataclass(frozen=True, eq=False)
 class Station:
     """Where the two arms stand and how the env sees and steps them: one station of the robot.
@@ -214,6 +239,7 @@ class Station:
     camera_size: tuple[int, int]  # width, height in pixels
     physics_dt: float  # s
     decimation: int  # physics steps per action
+    look: Look | None  # None keeps RoboLab's sphere light, home office background and the URDF import's colours
 
 
 YAMBOX = Station(
@@ -228,6 +254,7 @@ YAMBOX = Station(
     camera_size=(CAMERA_WIDTH, CAMERA_HEIGHT),
     physics_dt=1 / 120,
     decimation=8,
+    look=None,
 )
 
 # positronic's ABC eval renders ABC's cameras at 416 x 260, with square pixels.
@@ -239,6 +266,21 @@ def _fovy_apertures(fovy_deg: float, size: tuple[int, int]) -> tuple[float, floa
     vertical = 2 * CAMERA_FOCAL_LENGTH * math.tan(math.radians(fovy_deg) / 2)
     return vertical * size[0] / size[1], vertical
 
+
+# ABC's put_bottles scene lights everything with a headlight of ambient 0.4 and one directional light from straight
+# above, of diffuse 0.3; its arms are its material ``black``, 0.3 grey. MuJoCo writes albedo times light to the image
+# with no gamma, and the RoboLab camera does the same with RTX's light under tonemap op 0 (clamp): the ABC scene
+# builder (lab-in-sim ``robolab/abc_tasks/build.py``) keeps the colours raw. Measured on an RTX PRO 6000 with Isaac
+# Sim 5.0 (lab-in-sim session abclook1): a distant light of intensity 1 gives light 1.0 on a level surface, and an
+# ambient intensity of 1 gives about 258 with RTX's default ambient colour, so 0.00155 gives 0.4. The bounce light is
+# off, as MuJoCo has none. On seeds 2 and 5 the walls render 95 and the table 169 to 172 of 255; in ABC's own scene
+# they are 95 and 173.
+ABC_LOOK = Look(
+    sun=0.3,
+    ambient=0.00155,
+    arm_rgb=(0.3, 0.3, 0.3),
+    render_settings={'/rtx/post/tonemap/op': 0, '/rtx/indirectDiffuse/enabled': False},
+)
 
 # The station of ABC's scenes (ABC 6c467ce, as positronic's ABC launcher pins it). The robot root is the midpoint of
 # ABC's two arm base bodies, on ABC's table plane: (0.2525, 0, 0.75) in ABC's world, and the frames do not turn. ABC's
@@ -282,6 +324,7 @@ ABC = Station(
     camera_size=_ABC_CAMERA_SIZE,
     physics_dt=0.0085,
     decimation=4,
+    look=ABC_LOOK,
 )
 STATIONS = {station.name: station for station in (YAMBOX, ABC)}
 

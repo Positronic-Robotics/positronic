@@ -22,7 +22,7 @@ import yam_spec
 
 # ``env`` launches the Isaac app, so it comes before ``yam_robolab`` and its isaaclab and robolab imports.
 from env import RobolabEnv
-from yam_robolab import convert, register_envs
+from yam_robolab import apply_look, convert, register_envs
 
 
 class YamEnv(RobolabEnv):
@@ -46,6 +46,9 @@ class YamEnv(RobolabEnv):
         keys.camera_set(keys.YAM, cameras)  # a set of another robot fails; the YAM renders its own cameras
         # A library task registers by its file path, and keeps the YAM stand fixture.
         self._register_envs([self._catalog.register_target(task)])
+
+    def _dress(self) -> None:
+        apply_look(self.STATION)
 
     def _bind_robot(self) -> None:
         names = self._robot.data.joint_names

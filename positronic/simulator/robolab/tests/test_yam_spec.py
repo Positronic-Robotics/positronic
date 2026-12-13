@@ -307,6 +307,21 @@ def test_a_channel_of_no_arm_is_refused():
         spec.action(wire, _MEASURED, np.zeros(2))
 
 
+def test_only_the_abc_station_replaces_robolabs_light():
+    assert spec.YAMBOX.look is None
+    look = spec.ABC.look
+    assert look is not None
+    settings = look.settings()
+    # Clamp tonemap and no bounce light: the pixel is albedo times light, as MuJoCo writes it.
+    assert settings['/rtx/post/tonemap/op'] == 0
+    assert settings['/rtx/indirectDiffuse/enabled'] is False
+    assert settings[spec.AMBIENT_SETTING] == look.ambient
+    assert settings[spec.AMBIENT_COLOR_SETTING] == spec.AMBIENT_COLOR
+    # ABC's directional light has diffuse 0.3, and its material ``black`` is 0.3 grey.
+    assert look.sun == pytest.approx(0.3)
+    assert look.arm_rgb == (0.3, 0.3, 0.3)
+
+
 @pytest.mark.parametrize(
     ('camera', 'fov_y_deg'),
     [(robolab_keys.TOP_CAMERA, 78.9), (robolab_keys.LEFT_WRIST_CAMERA, 85.9), (robolab_keys.RIGHT_WRIST_CAMERA, 85.7)],
