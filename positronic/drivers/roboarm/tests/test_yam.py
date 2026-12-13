@@ -225,6 +225,7 @@ class Site(Enum):
     COMMANDS_READ = ('commands', 'read')
     TARGET_GRIP_READ = ('target_grip', 'read')
     IDLE_PARK_READ = ('idle_park_on', 'read')
+    POWER_OFF_READ = ('power_off', 'read')
     GRIPPER_FORCE_CAP_READ = ('gripper_force_cap_n', 'read')
 
 
@@ -287,6 +288,7 @@ class Rig:
         self.commands = ManualCommandReceiver()
         self.grip = ManualCommandReceiver()
         self.idle_park_on = ManualCommandReceiver()
+        self.power_off = ManualCommandReceiver()
         self.gripper_force_cap = ManualCommandReceiver()
         self.states = RecordingEmitter()
         ports: dict[str, Any] = {
@@ -294,6 +296,7 @@ class Rig:
             'commands': self.commands,
             'target_grip': self.grip,
             'idle_park_on': self.idle_park_on,
+            'power_off': self.power_off,
             'gripper_force_cap_n': self.gripper_force_cap,
             'state': self.states,
         }
@@ -324,6 +327,7 @@ class Rig:
         self.driver.commands._bind(ports['commands'])
         self.driver.target_grip._bind(ports['target_grip'])
         self.driver.idle_park_on._bind(ports['idle_park_on'])
+        self.driver.power_off._bind(ports['power_off'])
         self.driver.gripper_force_cap_n._bind(ports['gripper_force_cap_n'])
         self.driver.state._bind(ports['state'], clock=self.clock)
         self.driver.grip._bind(ports['grip'], clock=self.clock)
@@ -4039,6 +4043,118 @@ def test_a_ready_call_on_an_open_arm_whose_motors_read_below_the_resume_level_is
 
     assert answer.result() is None
     assert not rig.vendor.closed
+
+
+def _power_off_a_raised_arm(rig: Rig) -> tuple[FakeYam, list[float]]:
+    """Raise the arm with its idle park off, turn its power_off on and run past the park. Return the chain that the
+    next open gets, and the times at which the driver opens it."""
+    rig.idle_park_on.push(False)
+    rig.raise_arm()
+    rig.power_off.push(True)
+    rig.tick(10)
+    reopened, opens = FakeYam(), []
+
+    def connect(channel, sim, compensation):
+        opens.append(rig.clock.now())
+        return reopened
+
+    rig.driver._connect = connect
+    return reopened, opens
+
+
+def test_power_off_parks_the_arm_releases_its_torque_and_powers_off_its_motors(rig, motors):
+    opened, _ = motors
+    _power_off_a_raised_arm(rig)
+
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
+    assert rig.vendor.closed
+    assert [interface.off for interface in opened] == [[1, 2, 3, 4, 5, 6, 7]]
+    assert _last(rig.states).status == RobotStatus.AVAILABLE
+    assert not any(isinstance(state, pimm.SignalError) for _, state in rig.states.emitted)
+
+
+@pytest.mark.parametrize('call', ['ready', 'recover'])
+def test_a_powered_off_arm_refuses_a_move_and_keeps_a_call_with_the_chain_closed_and_no_state(world, rig, call):
+    _, opens = _power_off_a_raised_arm(rig)
+    states = len(rig.states.emitted)
+    move = _sync_caller(world, rig)(command.JointPosition(_REACH))
+    answer = (_readier(world, rig) if call == 'ready' else _recoverer(world, rig))(None)
+    _until_answered(rig, move)
+    rig.tick(120)
+
+    with pytest.raises(RuntimeError, match=yam._POWERED_OFF):
+        move.result()
+    assert not answer.done()
+    assert opens == []
+    assert len(rig.states.emitted) == states
+
+
+@pytest.mark.parametrize('kept', [None, 'ready', 'recover'])
+def test_a_powered_off_arm_opens_at_the_start_pose_once_its_power_off_turns_off(world, rig, kept):
+    reopened, opens = _power_off_a_raised_arm(rig)
+    answer = None if kept is None else (_readier(world, rig) if kept == 'ready' else _recoverer(world, rig))(None)
+    rig.tick(5)
+    rig.power_off.push(False)
+    rig.tick(10)
+
+    assert len(opens) == 1
+    np.testing.assert_allclose(reopened._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
+    assert _last(rig.states).status == RobotStatus.AVAILABLE
+    if answer is not None:
+        assert answer.result() is (None if kept == 'ready' else RecoveryOutcome.CLEARED)
+
+
+def test_a_power_off_that_stays_off_leaves_the_arm_powered_and_taking_commands(rig):
+    rig.idle_park_on.push(False)
+    rig.power_off.push(False)
+    rig.raise_arm()
+    rig.tick(30)
+    rig.commands.push(command.JointPosition(_REACH))
+    rig.tick(1)
+
+    np.testing.assert_allclose(rig.vendor._pos[:6], _REACH, atol=0.005)
+    assert not rig.vendor.released_at
+    assert not rig.vendor.closed
+
+
+def test_a_power_off_park_that_stops_against_an_object_keeps_the_arm_powered_there_and_reads_error(rig, caplog):
+    caplog.set_level(logging.INFO, logger=yam.__name__)
+    rig.idle_park_on.push(False)
+    rig.raise_arm()
+    _block_joints_2_and_3_at(rig, 0.3)
+    rig.power_off.push(True)
+    rig.tick(30)
+
+    np.testing.assert_allclose(rig.vendor._pos[1:3], [0.3, 0.3], atol=0.005)
+    assert _last(rig.states).status == RobotStatus.ERROR
+    assert caplog.text.count('Moving the arm to the parking pose') == 1
+    assert not rig.vendor.released_at
+    assert not rig.vendor.closed
+
+
+def test_a_call_kept_while_the_arm_is_powered_off_gets_the_refusal_when_the_world_stops(world, rig):
+    _, opens = _power_off_a_raised_arm(rig)
+    answer = _readier(world, rig)(None)
+    rig.tick(5)
+    rig.finish()
+
+    with pytest.raises(RuntimeError, match=yam._POWERED_OFF):
+        answer.result()
+    assert opens == []
+
+
+def test_an_arm_whose_motors_cooled_stays_closed_while_its_power_off_is_on(world, rig):
+    opens = _refuse_hot(rig)
+    rig.power_off.push(True)
+    answer = _readier(world, rig)(None)
+    rig.tick(120)
+
+    assert not answer.done()
+    assert opens == []
+    rig.power_off.push(False)
+    _until_answered(rig, answer)
+    assert answer.result() is None
+    assert len(opens) == 1
 
 
 @pytest.mark.parametrize('limits', [{'resume_c': 95.0}, {'rotor_stop_c': 50.0}, {'mos_stop_c': float('nan')}], ids=str)
