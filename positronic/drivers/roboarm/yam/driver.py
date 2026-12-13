@@ -509,7 +509,6 @@ class _Arm(DriverRun[command.CommandType]):
         self._obstacle_check = kinematics.obstacle_check(obstacles, base_pose) if obstacles.boxes else None
         self._follow: _Follow | None = None  # None while no stream of world poses runs
         self.servo_on = False  # whether a stream of world poses that starts runs on the servo
-        self._servo_streaming = False  # whether the servo sent the last joints
         self._servo_cut_counted = False  # whether the guard cut of the servo since the last command is counted
         self._warned_at = -np.inf  # when a target out of reach was last logged
         # Whether the stream keeps the acceleration cap, from a refused or cut target or a held step until it settles
@@ -626,7 +625,7 @@ class _Arm(DriverRun[command.CommandType]):
                 self._publish_failure_logged = True
                 logger.exception('Publishing the arm state failed during shutdown; the park goes on without it')
 
-    def _send(self, joints: np.ndarray, open_width: float, goal: np.ndarray) -> None:
+    def _send(self, joints: np.ndarray, open_width: float, goal: np.ndarray, from_servo: bool = False) -> None:
         # The control thread of the chain can take a command at once, so the newest cap goes in force first. The park on
         # shutdown keeps the cap in force.
         if not self._shutting_down:
@@ -645,11 +644,10 @@ class _Arm(DriverRun[command.CommandType]):
         sent_at = self.clock.now()
         with _chain_call():
             self.vendor.command_joint_pos(np.append(joints, open_width))
-        self._setpoint = Setpoint(np.array(joints, dtype=np.float64), aperture.flip_grip(open_width))
+        self._setpoint = Setpoint(np.array(joints, dtype=np.float64), aperture.flip_grip(open_width), from_servo)
         self._rest.sent(self._setpoint.q, sent_at)
         self._sent_at = sent_at
         self._follow = None
-        self._servo_streaming = False
         # A move, a hold and a park end at rest
         self._ramping, self._ramped, self._stream_speeds = False, False, np.zeros(len(YAM_JOINT_NAMES))
 
@@ -673,18 +671,19 @@ class _Arm(DriverRun[command.CommandType]):
         receipt: CommandReceipt | None = None,
         cap: _Cap | None = None,
         goal: np.ndarray | None = None,
+        from_servo: bool = False,
     ) -> None:
         """Command the joints and the grip; the vendor takes the grip as open width.
 
         ``receipt`` is of the command that the joints serve; it is applied once the chain takes them. The step from
         the joints sent keeps the arm clear of the obstacles, at the joints sent and at the joints read, and within the
         acceleration ``cap`` of a capped step. ``goal`` is where the arm moves on to after ``joints``, or ``joints``
-        where it is None.
+        where it is None. ``from_servo`` says whether the servo sent ``joints``, as ``Setpoint.from_servo``.
         """
         sent = None if self._setpoint is None else self._setpoint.q
         if self._obstacle_check is not None and sent is not None:
             joints = sent + self._kept_clear(sent, np.asarray(joints, dtype=np.float64) - sent, cap)
-        self._send(joints, aperture.flip_grip(grip), joints if goal is None else goal)
+        self._send(joints, aperture.flip_grip(grip), joints if goal is None else goal, from_servo)
         if receipt is not None:
             receipt.applied()
 
@@ -807,6 +806,11 @@ class _Arm(DriverRun[command.CommandType]):
         held = np.array_equal(taken, sent) and not np.array_equal(joints, sent)
         self._ramping, self._ramped = held or (ramping and not settled), ramping
 
+    @property
+    def _servo_streaming(self) -> bool:
+        """Whether the servo sent the last joints."""
+        return self._setpoint is not None and self._setpoint.from_servo
+
     @functools.cached_property
     def _servo(self) -> Servo:
         accel, jerk = self._stream.max_joint_accel_rad_s2, self._stream.max_joint_jerk_rad_s3
@@ -848,11 +852,11 @@ class _Arm(DriverRun[command.CommandType]):
         # The plan keeps the acceleration cap at each instant. A mean speed over a short tick after a long one can still
         # change by more than the cap allows in the short tick
         joints = np.clip(out.q - sent, *self._servo_turns(sent, cap)) + sent
-        self.command_target(joints, grip, receipt, cap, goal=out.goal)
+        self.command_target(joints, grip, receipt, cap, goal=out.goal, from_servo=True)
         taken = cast(Setpoint, self._setpoint).q
         servo.record_sent(taken, out, now)
         self._stream_speeds = (taken - sent) / out.elapsed if out.elapsed > 0 else cap.speed
-        self._servo_streaming, self._ramping, self._ramped, self._sent_at = True, True, True, now
+        self._ramping, self._ramped, self._sent_at = True, True, now
 
     def step_toward(
         self, goal: np.ndarray | geom.Transform3D, grip: float, receipt: CommandReceipt | None = None

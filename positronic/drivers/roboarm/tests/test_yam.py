@@ -2931,6 +2931,32 @@ def test_servo_on_acts_from_the_next_stream_of_world_poses_and_a_stream_keeps_th
         rig.loop.close()
 
 
+def test_each_setpoint_says_whether_the_servo_sent_its_joints_so_it_tells_the_path_of_each_stream():
+    rig = Rig(park_after_idle_s=60.0)
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = geom.Transform3D(start.translation + np.array([0.0, 0.10, -0.05]), start.rotation)
+
+        def from_servo(ticks: int) -> list[bool]:
+            """Stream ``there`` for ``ticks`` ticks, and return ``from_servo`` of each setpoint sent meanwhile."""
+            sent = len(rig.setpoints.emitted)
+            _stream_poses(rig, [there] * ticks)
+            flags = [setpoint.from_servo for _, setpoint in rig.setpoints.emitted[sent + 1 :]]
+            assert len(flags) >= ticks - 1
+            return flags
+
+        assert not any(from_servo(20))
+        rig.servo_on.push(True)
+        assert not any(from_servo(20)), 'the stream keeps the follow it started on'
+        rig.commands.push(command.JointPosition(RAISED))
+        rig.tick(1.0)
+        assert not _last(rig.setpoints).from_servo
+        assert all(from_servo(20))
+    finally:
+        rig.loop.close()
+
+
 def test_a_turn_holds_once_the_stream_stops(caplog):
     rig = Rig(park_after_idle_s=60.0)  # no idle park in the 3 s
     try:
@@ -4847,10 +4873,12 @@ def test_an_episode_records_the_setpoint_of_each_arm_at_the_rate_of_its_state(ch
     for side in sides:
         joints = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.JOINTS_SUFFIX]
         grip = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.GRIP_SUFFIX]
+        from_servo = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.FROM_SERVO_SUFFIX]
         measured = episode[keys.arm_channel(keys.ROBOT_STATE, side) + keys.JOINTS_SUFFIX]
-        assert len(joints) == len(grip) == len(measured) > 1
+        assert len(joints) == len(grip) == len(from_servo) == len(measured) > 1
         np.testing.assert_allclose(joints[-1][0], RAISED)  # an idle episode holds the start pose
         assert grip[-1][0] == OPEN
+        assert not from_servo[-1][0]  # an idle episode streams no world pose
 
 
 def _all_at(chains: dict[str, yam._FakeYam], joints: np.ndarray) -> bool:

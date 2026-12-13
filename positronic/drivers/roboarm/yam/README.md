@@ -21,7 +21,9 @@ the fixed obstacles that each move of the arm keeps clear of. The driver takes e
 The `servo_on` input of the driver chooses how a stream of world poses moves the arm. It is off until a message says
 otherwise. A stream that starts while it is on runs on the servo that `StreamTuning.servo` tunes, in place of the
 follow, the ramp and the posture turn. The stream keeps this choice until the driver sends a joint target, a blocking
-move, a hold or a park. So a run can switch the input between episodes, and each stream runs on one path.
+move, a hold or a park. So a run can switch the input between episodes, and each stream runs on one path. Each
+setpoint of the driver says whether the servo sent its joints. So an episode records the path of each stream in the
+`from_servo` signal of the setpoint of each arm, such as `robot_setpoint.from_servo`.
 
 ## Obstacle settings
 
