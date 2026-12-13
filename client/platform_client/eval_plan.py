@@ -301,10 +301,11 @@ def credential_from_file(username: str, password_file: Path) -> RegistryCredenti
 
 
 # An endpoint overrides its count, its episode window and its preset; every other property of `Cascade` is per task.
-# The most new tries of one episode that an endpoint states.
-MAX_RETRIES_PER_EPISODE = 10
 _ENDPOINT_OVERRIDES = frozenset({'episodes_per_endpoint', 'cap_per_episode_sec', 'policy_preset'})
 _PER_TASK_ONLY = frozenset(Cascade.model_fields) - _ENDPOINT_OVERRIDES
+
+# The most new tries of one episode that an endpoint states.
+MAX_RETRIES_PER_EPISODE = 10
 
 
 class _EndpointBase(Cascade):
