@@ -34,7 +34,6 @@ from positronic.drivers.camera.zed_calibration import (
     BT601_FULL,
     BT601_LIMITED,
     DistortionModel,
-    Lens,
     OutputCamera,
     Rectification,
     Resolution,
@@ -174,15 +173,10 @@ def feature_matches(raw_grey: np.ndarray, sdk_grey: np.ndarray, ratio: float = 0
     return raw, sdk
 
 
-def _rays(lens: Lens, rotation: np.ndarray, points: np.ndarray) -> np.ndarray:
-    """The unit rays of the rectified camera through the raw points ``points``."""
-    reshaped = points.reshape(-1, 1, 2)
-    if lens.model is DistortionModel.FISHEYE:
-        normalised = cv2.fisheye.undistortPoints(reshaped, lens.camera_matrix, lens.distortion, R=rotation)[:, 0]
-    else:
-        normalised = cv2.undistortPoints(reshaped, lens.camera_matrix, lens.distortion, R=rotation)[:, 0]
-    rays = np.hstack([normalised, np.ones((len(normalised), 1))])
-    return rays / np.linalg.norm(rays, axis=1, keepdims=True)
+def models_of(path: Path, resolution: Resolution) -> tuple[DistortionModel, ...]:
+    """The models to try for the file ``path``: the one that its keys state first, then the pinhole model."""
+    stated = read_calibration(path, resolution).left.model
+    return (stated,) if stated is DistortionModel.PINHOLE else (stated, DistortionModel.PINHOLE)
 
 
 def _project(rays: np.ndarray, rotation_vector: np.ndarray, focal: np.ndarray, centre: np.ndarray) -> np.ndarray:
@@ -202,7 +196,14 @@ def _fit(
     alpha, output_camera = output
     rectification = Rectification(model=calibration.left.model, stereo=stereo, alpha=alpha, camera=output_camera)
     rotation, camera = rectified_left(calibration, rectification)
-    rays = _rays(calibration.left, rotation, raw)
+    lens, points = calibration.left, raw.reshape(-1, 1, 2)
+    # The unit rays of the rectified camera through the raw points
+    if lens.model is DistortionModel.FISHEYE:
+        normalised = cv2.fisheye.undistortPoints(points, lens.camera_matrix, lens.distortion, R=rotation)[:, 0]
+    else:
+        normalised = cv2.undistortPoints(points, lens.camera_matrix, lens.distortion, R=rotation)[:, 0]
+    rays = np.hstack([normalised, np.ones((len(normalised), 1))])
+    rays /= np.linalg.norm(rays, axis=1, keepdims=True)
     start = np.array([0.0, 0.0, 0.0, camera[0, 0], camera[0, 2], camera[1, 2]])
     fixed_focal = np.array([camera[0, 0], camera[1, 1]])
 
@@ -234,17 +235,6 @@ def _fit(
     )
 
 
-def models_of(path: Path, resolution: Resolution) -> tuple[DistortionModel, ...]:
-    """The models to try for the file ``path``: the one that its keys state first, then the pinhole model."""
-    stated = read_calibration(path, resolution).left.model
-    return (stated,) if stated is DistortionModel.PINHOLE else (stated, DistortionModel.PINHOLE)
-
-
-def _outputs(free: FreeParameters) -> tuple[tuple[float, OutputCamera], ...]:
-    """The output cameras to try. A fit of the camera needs one start only."""
-    return OUTPUT_CAMERAS[:1] if free is FreeParameters.ROTATION_AND_CAMERA else OUTPUT_CAMERAS
-
-
 def fit_geometry(path: Path, resolution: Resolution, raw: np.ndarray, sdk: np.ndarray) -> list[GeometryFit]:
     """Every fit of every model, stereo reading and output camera, best first by the median residual."""
     fits = [
@@ -252,7 +242,8 @@ def fit_geometry(path: Path, resolution: Resolution, raw: np.ndarray, sdk: np.nd
         for model in models_of(path, resolution)
         for stereo in StereoReading
         for free in FreeParameters
-        for output in _outputs(free)
+        # A fit of the camera needs one start only
+        for output in (OUTPUT_CAMERAS[:1] if free is FreeParameters.ROTATION_AND_CAMERA else OUTPUT_CAMERAS)
     ]
     return sorted(fits, key=lambda fit: fit.median_px)
 
