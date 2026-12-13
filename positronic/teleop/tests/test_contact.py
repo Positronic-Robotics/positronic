@@ -1,5 +1,6 @@
 import math
 from collections.abc import Collection, Sequence
+from typing import Any
 
 import numpy as np
 import pytest
@@ -11,7 +12,7 @@ from positronic.teleop.contact import ContactChange, ContactSense, ContactUpdate
 OFFSET = np.array([3.0, -2.0, 5.0, 0.1, 0.2, 0.3])
 # The time between two frames, near the 100 Hz of the frames of a session. A power of two keeps the instants exact.
 STEP_SEC = 2.0**-7
-TUNING = {
+TUNING: dict[str, Any] = {
     'window_sec': 0.3,
     'hold_sec': 0.1,
     'gap_sec': 1.5,
@@ -21,6 +22,8 @@ TUNING = {
     'lag_down': 0.9,
     'approach': 0.025,
     'lag_hold_sec': 0.3,
+    'approach_sec': 0.1,
+    'bridge_frames': 2,
 }
 # The frames from the frame that crosses the limit to the frame that starts the contact
 HOLD_FRAMES = math.ceil(TUNING['hold_sec'] / STEP_SEC)
@@ -33,7 +36,7 @@ def _wrench(push: float, frame: int = 0) -> np.ndarray:
     return OFFSET + np.array([0.0, 0.0, push, 0.01 * (frame % 2), 0.0, 0.0])
 
 
-def _sense(**tuning: float) -> ContactSense:
+def _sense(**tuning: Any) -> ContactSense:
     return ContactSense(10.0, **TUNING | tuning)
 
 
@@ -261,11 +264,18 @@ def test_the_force_drop_after_a_stop_starts_no_contact_and_a_push_after_it_start
     assert _starts(_sense(), wrenches) == [len(loaded) + HOLD_FRAMES, second_push + HOLD_FRAMES]
 
 
-@pytest.mark.parametrize('name', ['force', *TUNING])
+@pytest.mark.parametrize('name', ['force', *(name for name in TUNING if name != 'bridge_frames')])
 @pytest.mark.parametrize('value', [0.0, -1.0, float('nan'), float('inf')])
 def test_a_limit_that_is_not_finite_and_positive_is_refused(name, value):
     with pytest.raises(ValueError, match=name):
-        ContactSense(**{'force': 10.0} | TUNING | {name: value})
+        limits: dict[str, Any] = {'force': 10.0, **TUNING, name: value}
+        ContactSense(**limits)
+
+
+@pytest.mark.parametrize('value', [-1, 1.5, True])
+def test_a_bridge_that_is_not_a_count_of_frames_is_refused(value):
+    with pytest.raises(ValueError, match='bridge_frames'):
+        ContactSense(10.0, **TUNING | {'bridge_frames': value})
 
 
 def test_each_update_gives_the_change_of_the_force_within_the_window_in_its_frame():
@@ -278,7 +288,7 @@ def test_each_update_gives_the_change_of_the_force_within_the_window_in_its_fram
 
 def test_a_down_limit_above_one_is_refused():
     with pytest.raises(ValueError, match='lag_down'):
-        ContactSense(10.0, **TUNING | {'lag_down': 1.1})
+        _sense(lag_down=1.1)
 
 
 # The lag of a press: the target 30 mm below the arm
@@ -370,12 +380,27 @@ def test_a_target_below_the_arm_with_an_all_zero_wrench_starts_no_contact():
     assert _start_frames_of(_lag_updates(_sense(), _lags(PRESS, 1.0), wrench=np.zeros(6))) == []
 
 
-@pytest.mark.parametrize(('missed', 'starts_again'), [(2, False), (3, True)])
-def test_a_block_keeps_its_start_over_two_frames_with_no_block(missed, starts_again):
+@pytest.mark.parametrize(
+    ('bridge', 'missed', 'starts_again'), [(2, 2, False), (2, 3, True), (0, 1, True), (5, 5, False)]
+)
+def test_a_block_keeps_its_start_over_the_bridge_frames_with_no_block(bridge, missed, starts_again):
     before = _lags(PRESS, 0.2)
     lags = before + [NO_LAG] * missed + _lags(PRESS, 1.0)
     start = len(before) + missed + LAG_HOLD_FRAMES if starts_again else LAG_HOLD_FRAMES
-    assert _start_frames_of(_lag_updates(_sense(), lags)) == [start]
+    assert _start_frames_of(_lag_updates(_sense(bridge_frames=bridge), lags)) == [start]
+
+
+def test_a_longer_approach_time_tells_a_stop_of_the_arm_later():
+    def start(approach_sec: float) -> int:
+        # The arm moves down at 0.04 m/s for 0.4 s and then stops, with its target 80 mm below where it starts
+        sense, updates, target = _sense(approach_sec=approach_sec), [], ARM + np.array([0.0, 0.0, -0.08])
+        for frame in range(round(1.5 / STEP_SEC)):
+            position = ARM + np.array([0.0, 0.0, -0.04]) * min(frame * STEP_SEC, 0.4)
+            updates.append(sense.update(frame * STEP_SEC, _wrench(0.0, frame), RobotStatus.AVAILABLE, position, target))
+        [frame] = _start_frames_of(updates)
+        return frame
+
+    assert start(0.1) < start(0.5)
 
 
 def test_a_lag_contact_ends_only_after_the_lag_hold_time_with_no_block():

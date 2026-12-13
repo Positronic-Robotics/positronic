@@ -351,6 +351,8 @@ class TeleopService:
         contact_lag_down: float = 0.9,
         contact_approach: float = 0.025,
         contact_lag_hold_sec: float = 0.3,
+        contact_approach_sec: float = 0.1,
+        contact_bridge_frames: int = 2,
     ):
         limits = (
             ('ready_limit', ready_limit),
@@ -369,6 +371,7 @@ class TeleopService:
             ('contact_lag_down', contact_lag_down),
             ('contact_approach', contact_approach),
             ('contact_lag_hold_sec', contact_lag_hold_sec),
+            ('contact_approach_sec', contact_approach_sec),
         )
         for name, value in limits:
             check_finite_positive(value, name)
@@ -393,6 +396,8 @@ class TeleopService:
                 lag_down=contact_lag_down,
                 approach=contact_approach,
                 lag_hold_sec=contact_lag_hold_sec,
+                approach_sec=contact_approach_sec,
+                bridge_frames=contact_bridge_frames,
             )
         self._binds = served_address
         self._auth_token = auth_token

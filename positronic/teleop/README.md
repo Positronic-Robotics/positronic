@@ -164,8 +164,10 @@ one buzz. A release gives no buzz: it is a change that brings the force nearer t
 By the lag rule: a press on a table or a book makes almost no change of the force on a Franka, but the arm stays behind
 its target. So a contact also starts when the target stays `--contact_lag` or more below the arm for
 `--contact_lag_hold_sec` (0.3 s by default), while the arm moves toward the target slower than `--contact_approach`
-(0.025 m/s by default). `--contact_lag_down` is the cosine of the largest angle from straight down to the direction of
-the target (0.9 by default, about 25°). The contact ends after `--contact_lag_hold_sec` with no lag of this kind.
+(0.025 m/s by default), as a mean over `--contact_approach_sec` (0.1 s by default). A block keeps its start over
+`--contact_bridge_frames` frames with no block (2 by default), so a frame rate of the rig far from 100 Hz needs another
+value. `--contact_lag_down` is the cosine of the largest angle from straight down to the direction of the target (0.9 by
+default, about 25°). The contact ends after `--contact_lag_hold_sec` with no lag of this kind.
 
 An arm buzzes again only `--contact_gap_sec` after its last buzz by either rule (1.5 s by default). No buzz comes for
 `--contact_after_error_sec` after an arm error (1.5 s by default). An arm error is an ERROR status of the arm, or a

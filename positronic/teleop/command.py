@@ -276,6 +276,8 @@ def serve(
     contact_lag_down: float = 0.9,
     contact_approach: float = 0.025,
     contact_lag_hold_sec: float = 0.3,
+    contact_approach_sec: float = 0.1,
+    contact_bridge_frames: int = 2,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -296,10 +298,11 @@ def serve(
     which is still at least ``contact_force`` ``contact_hold_sec`` later. The force rule needs a robot whose driver
     estimates the wrench, such as the Franka. By the lag rule, a contact starts when the target stays ``contact_lag``
     metres or more below the arm for ``contact_lag_hold_sec``, and the arm moves toward it slower than
-    ``contact_approach`` m/s. ``contact_lag_down`` is the cosine of the largest angle from straight down to the
-    direction of the target. An arm buzzes again only after ``contact_gap_sec``, and not for ``contact_after_error_sec``
-    after an arm error: an ERROR status, or, with the force rule on, a wrench that reads the same for
-    ``contact_frozen_sec``. With both None, no controller buzzes.
+    ``contact_approach`` m/s, as a mean over ``contact_approach_sec``. A block keeps its start over
+    ``contact_bridge_frames`` frames with no block. ``contact_lag_down`` is the cosine of the largest angle from
+    straight down to the direction of the target. An arm buzzes again only after ``contact_gap_sec``, and not for
+    ``contact_after_error_sec`` after an arm error: an ERROR status, or, with the force rule on, a wrench that reads the
+    same for ``contact_frozen_sec``. With both None, no controller buzzes.
     ``webxr.stale_limit`` must not exceed ``silence_limit``: a message that comes later than the silence limit finds
     control off, so its presses must do nothing.
     """
@@ -341,6 +344,8 @@ def serve(
         contact_lag_down=contact_lag_down,
         contact_approach=contact_approach,
         contact_lag_hold_sec=contact_lag_hold_sec,
+        contact_approach_sec=contact_approach_sec,
+        contact_bridge_frames=contact_bridge_frames,
     )
     headset = _Headset(service, webxr.video_fps)
     ready_text = (
