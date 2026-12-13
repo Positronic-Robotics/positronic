@@ -345,8 +345,7 @@ class _EndpointBase(Cascade):
     image: PolicyImage | None = None
     # The most sessions the platform holds open to the policy at once. None leaves the count to the platform.
     max_concurrent_sessions: int | None = Field(default=None, ge=1)
-    # The new tries of an episode of a private run of a named eval after a failure on the policy side. None
-    # takes the platform's default.
+    # The new tries of an episode after a failure on the policy side. None takes the platform's default.
     retries_per_episode: int | None = Field(default=None, ge=0, le=MAX_RETRIES_PER_EPISODE)
     # The least GPU memory an image needs, in GB of 10**9 bytes. The platform gives the run a GPU slice that
     # holds it. None takes the published slice.
