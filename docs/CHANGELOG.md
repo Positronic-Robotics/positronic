@@ -4,6 +4,7 @@
 
 ### Inference
 - `RemotePolicy` runs a client stack that holds `EncodeVideo` or `ChangesOnly` one call at a time, whatever `max_in_flight` the server declares. Each encode of these codecs depends on the encode before it. Before, a server that declared more than one call let the client run several encodes at once on one codec state: an H.264 encoder could hang, and the requests could reach the server out of encode order. A codec states this need with `_encode_depends_on_previous`, and `|`, `&` and `Sequential` pass it on. `positronic-model-server` goes to 0.3.20
+- `keepalive` and `probe` of the `websocket` and `websocket_tls` wires, and the `roboarena` probe, go through a proxy that the environment names, as `dial` does. The proxy resolves the server's name, so a client that only its proxy connects to a server reaches it on every call. Before, both calls looked the name up locally, and a name that only the proxy resolves read as `FINAL`. A tunnel that the proxy refuses reads as `SILENT`. `positronic-wire` goes to 0.12.13 and needs `websockets>=16.0`, and `positronic-model-server` goes to 0.3.21.
 
 ## [0.4.14] - 2026-12-10
 
