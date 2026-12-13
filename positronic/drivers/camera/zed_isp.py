@@ -17,11 +17,6 @@ UVC_SET_CUR = 0x01
 UVC_GET_CUR = 0x81
 UVC_GET_LEN = 0x85
 
-_TASK_SET = 0x50
-_TASK_GET = 0x51
-# The camera answers a request this long after it takes it
-_ANSWER_SEC = 0.0003
-
 # The 16 points of the tone curve of each gamma preset, 1 to 9. A preset writes the first 15.
 GAMMA_PRESETS: tuple[tuple[int, ...], ...] = (
     (7, 14, 29, 54, 66, 78, 89, 103, 114, 123, 139, 154, 183, 206, 228, 254),
@@ -37,8 +32,6 @@ GAMMA_PRESETS: tuple[tuple[int, ...], ...] = (
 # The first register of the tone curve of the left and the right sensor. The register 0x10 after it turns it on.
 GAMMA_CURVE_LEFT = 0x80181500
 GAMMA_CURVE_RIGHT = 0x80181D00
-_GAMMA_POINTS = 15
-_GAMMA_ON = 0x10
 
 
 class _XuQuery(ctypes.Structure):
@@ -59,6 +52,14 @@ UVCIOC_CTRL_QUERY = (3 << 30) | (ctypes.sizeof(_XuQuery) << 16) | (ord('u') << 8
 
 class ZedRegisters:
     """The image processor registers of the ZED whose video node is open at the file descriptor ``fd``."""
+
+    _TASK_SET = 0x50
+    _TASK_GET = 0x51
+    # The camera answers a request this long after it takes it
+    _ANSWER_SEC = 0.0003
+    # A preset writes this many points of its tone curve
+    _GAMMA_POINTS = 15
+    _GAMMA_ON = 0x10
 
     def __init__(self, fd: int):
         self.fd = fd
@@ -83,18 +84,18 @@ class ZedRegisters:
         data[16] = value
         self._query(UVC_SET_CUR, data)
         # blocking-sleep-ok: an open of the camera makes these requests, and an open blocks already
-        time.sleep(_ANSWER_SEC)
+        time.sleep(self._ANSWER_SEC)
         return data
 
     def read(self, address: int) -> int:
-        data = self._request(_TASK_GET, address)
+        data = self._request(self._TASK_GET, address)
         self._query(UVC_GET_CUR, data)
         return data[17]
 
     def write(self, address: int, value: int) -> None:
         """Write ``value`` to the register at ``address``, and raise ``OSError`` when the register then reads another
         value."""
-        self._request(_TASK_SET, address, value)
+        self._request(self._TASK_SET, address, value)
         got = self.read(address)
         if got != value:
             raise OSError(errno.EIO, f'ZED register {address:#010x} reads {got} after a write of {value}')
@@ -104,6 +105,6 @@ class ZedRegisters:
         if not 1 <= preset <= len(GAMMA_PRESETS):
             raise ValueError(f'A ZED gamma preset is 1 to {len(GAMMA_PRESETS)}, not {preset}')
         for first in (GAMMA_CURVE_LEFT, GAMMA_CURVE_RIGHT):
-            for offset, point in enumerate(GAMMA_PRESETS[preset - 1][:_GAMMA_POINTS]):
+            for offset, point in enumerate(GAMMA_PRESETS[preset - 1][: self._GAMMA_POINTS]):
                 self.write(first + offset, point)
-            self.write(first + _GAMMA_ON, 1)
+            self.write(first + self._GAMMA_ON, 1)

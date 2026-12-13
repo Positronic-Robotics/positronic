@@ -244,7 +244,7 @@ def extension_unit(monkeypatch) -> FakeExtensionUnit:
     """The vendor extension unit of each fake ZED."""
     unit = FakeExtensionUnit()
     monkeypatch.setattr(zed_isp, 'fcntl', types.SimpleNamespace(ioctl=unit.ioctl))
-    monkeypatch.setattr(zed_isp, '_ANSWER_SEC', 0.0)
+    monkeypatch.setattr(zed_isp.ZedRegisters, '_ANSWER_SEC', 0.0)
     return unit
 
 

@@ -11,7 +11,7 @@ from positronic.drivers.camera.tests.fakes import FakeExtensionUnit
 
 def _registers(monkeypatch, unit: FakeExtensionUnit) -> zed_isp.ZedRegisters:
     monkeypatch.setattr(zed_isp, 'fcntl', types.SimpleNamespace(ioctl=unit.ioctl))
-    monkeypatch.setattr(zed_isp, '_ANSWER_SEC', 0.0)
+    monkeypatch.setattr(zed_isp.ZedRegisters, '_ANSWER_SEC', 0.0)
     return zed_isp.ZedRegisters(fd=3)
 
 
