@@ -2908,51 +2908,42 @@ def _jerks(times: np.ndarray, joints: np.ndarray) -> np.ndarray:
 
 
 def test_servo_on_acts_from_the_next_stream_of_world_poses_and_a_stream_keeps_the_path_it_started_on():
-    """The servo keeps the jerk cap and the follow does not, so the peak jerk of a stream tells its path."""
     jerk = 100.0
     rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_jerk_rad_s3=jerk))
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
         there = geom.Transform3D(start.translation + np.array([0.0, 0.25, -0.10]), start.rotation)
-        _timed_stream(rig, [there] * 20)
-        rig.servo_on.push(True)
-        times, joints = _timed_stream(rig, [there] * 180)
-        assert np.max(np.abs(_jerks(times, joints))) > 2 * jerk, 'the stream that ran moved to the servo'
-        rig.commands.push(command.JointPosition(RAISED))
-        rig.tick(1.0)
-        started = _timed_stream(rig, [there] * 20)
-        rig.servo_on.push(False)
-        ended = _timed_stream(rig, [there] * 180)
-        times, joints = np.concatenate([started[0], ended[0]]), np.concatenate([started[1], ended[1]])
-        assert np.max(np.abs(_jerks(times, joints))) <= jerk * (1 + 1e-6), 'the next stream ran on the follow'
-        assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there.translation) < 0.002
-    finally:
-        rig.loop.close()
 
-
-def test_each_setpoint_says_whether_the_servo_sent_its_joints_so_it_tells_the_path_of_each_stream():
-    rig = Rig(park_after_idle_s=60.0)
-    try:
-        rig.ready()
-        start = YamKinematics().fk(RAISED)
-        there = geom.Transform3D(start.translation + np.array([0.0, 0.10, -0.05]), start.rotation)
-
-        def from_servo(ticks: int) -> list[bool]:
-            """Stream ``there`` for ``ticks`` ticks, and return ``from_servo`` of each setpoint sent meanwhile."""
+        def stream(ticks: int) -> tuple[np.ndarray, np.ndarray, list[bool]]:
+            """Stream ``there`` for ``ticks`` ticks, and return the time and the joints of each command sent, and
+            ``from_servo`` of each setpoint sent meanwhile."""
             sent = len(rig.setpoints.emitted)
-            _stream_poses(rig, [there] * ticks)
+            times, joints = _timed_stream(rig, [there] * ticks)
             flags = [setpoint.from_servo for _, setpoint in rig.setpoints.emitted[sent + 1 :]]
             assert len(flags) >= ticks - 1
-            return flags
+            return times, joints, flags
 
-        assert not any(from_servo(20))
+        def stop() -> None:
+            rig.commands.push(command.JointPosition(RAISED))
+            rig.tick(1.0)
+            assert not _last(rig.setpoints).from_servo
+
+        *_, before = stream(20)
         rig.servo_on.push(True)
-        assert not any(from_servo(20)), 'the stream keeps the follow it started on'
-        rig.commands.push(command.JointPosition(RAISED))
-        rig.tick(1.0)
-        assert not _last(rig.setpoints).from_servo
-        assert all(from_servo(20))
+        *_, after = stream(180)
+        assert not any(before + after), 'the stream keeps the follow it started on'
+        stop()
+        started_t, started_q, started = stream(20)
+        rig.servo_on.push(False)
+        ended_t, ended_q, ended = stream(180)
+        assert all(started + ended), 'the next stream runs on the servo, and keeps it after servo_on goes off'
+        times, joints = np.concatenate([started_t, ended_t]), np.concatenate([started_q, ended_q])
+        assert np.max(np.abs(_jerks(times, joints))) <= jerk * (1 + 1e-6), 'the servo stream broke the jerk cap'
+        assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there.translation) < 0.002
+        stop()
+        *_, last = stream(20)
+        assert not any(last), 'the next stream runs on the follow again'
     finally:
         rig.loop.close()
 
