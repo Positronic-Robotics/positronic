@@ -1733,6 +1733,67 @@ def test_each_policy_run_starts_a_decodable_video_stream_even_after_a_startup_re
     assert _observations_sent(dropped)[0]['cam'] == _observations_sent(reopened)[0]['cam']
 
 
+def _video():
+    return EncodeVideo([['cam']], bitrate=500_000, fps=10)
+
+
+@pytest.mark.parametrize(
+    ('make_codec', 'in_flight'),
+    [
+        (_video, 1),
+        (lambda: ChangesOnly(['cam']), 1),
+        (lambda: TransformImages(16, 16, mode=ResizeMode.BOUND) | _video(), 1),
+        (lambda: _video() & EndCommand(), 1),
+        (lambda: TransformImages(16, 16, mode=ResizeMode.BOUND), 4),
+    ],
+    ids=['video', 'changes_only', 'sequential', 'parallel', 'stateless'],
+)
+def test_a_stack_whose_encodes_depend_on_each_other_runs_one_call_at_a_time(
+    runtime, monkeypatch, make_codec, in_flight
+):
+    # Concurrent encodes on one codec state can hang, so the real encodes stay out of this run.
+    for stateful in (EncodeVideo, ChangesOnly):
+        monkeypatch.setattr(stateful, 'encode', lambda self, data: {k: v for k, v in data.items() if k != 'cam'})
+    schedule = InferenceSchedule(
+        10,
+        request_timing=RequestTiming.every(0.1),
+        merge=TrajectoryMerge.at_observation(),
+        latency_estimate=ConstantDuration(),
+    )
+    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: Sequential(schedule, make_codec()).to_spec()})
+    session.protocol_version = protocol.ProtocolVersion.V3
+    session.max_in_flight = 4
+    lock = threading.Lock()
+    running = peak = 0
+    started = [threading.Event() for _ in range(session.max_in_flight)]
+    release = threading.Event()
+
+    def infer(obs):
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        started[obs[policy_keys.CALL_ID]].set()
+        try:
+            assert release.wait(timeout=5)
+        finally:
+            with lock:
+                running -= 1
+
+    session.infer.side_effect = infer
+    run = runtime.start(policy)
+    try:
+        for index in range(session.max_in_flight):
+            image = np.full((16, 16, 3), index, dtype=np.uint8)
+            run.send({policy_keys.OBS_TIME_NS: index * 100_000_000, 'cam': image})
+        assert all(event.wait(timeout=2) for event in started[:in_flight])
+        assert peak == in_flight
+    finally:
+        release.set()
+        runtime.close()
+        run.close()
+
+
 @pytest.mark.parametrize('capacity', [1, 3, 20])
 def test_session_controls_its_own_capacity_and_workers(runtime, capacity):
     schedule = InferenceSchedule(
