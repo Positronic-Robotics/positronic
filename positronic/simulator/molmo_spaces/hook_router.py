@@ -42,10 +42,6 @@ class _HookServer:
     address: tuple[str, int] | None = None
 
 
-def _error(e: Exception) -> bytes:
-    return protocol.encode({protocol.ERROR: f'{type(e).__name__}: {e}'})
-
-
 class _Client:
     """The connections of one client of the router to the env servers that it used."""
 
@@ -73,7 +69,7 @@ class _Client:
 
     def close(self) -> None:
         for upstream in self._upstreams.values():
-            upstream.close()  # The env server frees the slot of the client.
+            upstream.close()
 
 
 class HookRouter:
@@ -114,7 +110,7 @@ class HookRouter:
                 try:
                     upstream = client.upstream(request)
                 except Exception as e:  # The client gets the error as its answer, as from an env server.
-                    connection.send(_error(e))
+                    connection.send(protocol.encode({protocol.ERROR: f'{type(e).__name__}: {e}'}))
                     continue
                 upstream.send(message)
                 connection.send(upstream.recv())
