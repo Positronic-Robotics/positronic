@@ -83,6 +83,9 @@ def test_a_mapping_makes_one_series_for_each_key_with_one_stamp_and_an_array_is_
     np.testing.assert_array_equal(written[2][1], np.zeros(3))
 
 
+_NO_WIDE_FLOAT = pytest.mark.skipif(np.dtype(np.longdouble).itemsize <= 8, reason='longdouble is 64 bits here')
+
+
 @pytest.mark.parametrize(
     'value',
     [
@@ -95,6 +98,8 @@ def test_a_mapping_makes_one_series_for_each_key_with_one_stamp_and_an_array_is_
         {'nested': 1},
         [1, 2],
         2**63,
+        pytest.param(np.array([1.0], dtype=np.longdouble), marks=_NO_WIDE_FLOAT),
+        pytest.param(np.longdouble(1.0), marks=_NO_WIDE_FLOAT),
     ],
     ids=[
         'video_frame',
@@ -106,6 +111,8 @@ def test_a_mapping_makes_one_series_for_each_key_with_one_stamp_and_an_array_is_
         'nested_mapping',
         'list',
         'int_beyond_int64',
+        'float_array_beyond_64_bits',
+        'float_beyond_64_bits',
     ],
 )
 def test_a_value_that_the_log_keeps_no_type_of_is_rejected_and_the_other_keys_stay(value, caplog):

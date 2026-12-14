@@ -24,20 +24,8 @@ _NUMBERS = (bool, float, np.bool_, np.integer, np.floating)
 _INT64 = range(-(2**63), 2**63)
 # The dtype kinds of an array that the log keeps: bool, signed integer, unsigned integer and float.
 _ARRAY_KINDS = 'biuf'
-
-
-def _queued_bytes(value: Any) -> int | None:
-    """The size that ``value`` counts in the queue, or ``None`` for a value that the log refuses.
-
-    The log keeps an array of one dimension, as a vector signal of the recording does.
-    """
-    if isinstance(value, _NUMBERS) or (isinstance(value, int) and value in _INT64):
-        return ENTRY_BYTES
-    if isinstance(value, str | bytes):
-        return ENTRY_BYTES + len(value)
-    if isinstance(value, np.ndarray) and value.ndim == 1 and value.dtype.kind in _ARRAY_KINDS:
-        return ENTRY_BYTES + value.nbytes
-    return None
+# The bytes of the widest NumPy number that the recording stores.
+_WIDEST_NUMBER = 8
 
 
 class _Entry(NamedTuple):
@@ -105,7 +93,7 @@ class EpisodeLog:
             leaves = {f'{name}.{key}': leaf for key, leaf in value.items()}
         else:
             leaves = {name: value}
-        sizes = {series: _queued_bytes(leaf) for series, leaf in leaves.items()}
+        sizes = {series: self._queued_bytes(leaf) for series, leaf in leaves.items()}
         reserved = self._reserve(sizes)
         if reserved is None:
             self._report_loss(name)
@@ -120,6 +108,22 @@ class EpisodeLog:
         ]
         if kept and not self._append(kept):
             self._report_loss(name)
+
+    @staticmethod
+    def _queued_bytes(value: Any) -> int | None:
+        """The size that ``value`` counts in the queue, or ``None`` for a value that the log refuses.
+
+        The log keeps an array of one dimension, as a vector signal of the recording does.
+        """
+        if isinstance(value, np.number | np.ndarray) and value.dtype.itemsize > _WIDEST_NUMBER:
+            return None
+        if isinstance(value, _NUMBERS) or (isinstance(value, int) and value in _INT64):
+            return ENTRY_BYTES
+        if isinstance(value, str | bytes):
+            return ENTRY_BYTES + len(value)
+        if isinstance(value, np.ndarray) and value.ndim == 1 and value.dtype.kind in _ARRAY_KINDS:
+            return ENTRY_BYTES + value.nbytes
+        return None
 
     def _reserve(self, sizes: Mapping[str, int | None]) -> dict[str, int] | None:
         """Count each refused and each dropped value, and reserve queue bytes for the rest. ``None`` after ``close``."""
