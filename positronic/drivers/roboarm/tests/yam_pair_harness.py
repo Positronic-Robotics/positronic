@@ -35,6 +35,7 @@ from positronic.drivers.roboarm.tests.menagerie_judge import (
     judge,
     judge_gap,
 )
+from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.arm_to_arm import Claim, overlap
 from positronic.drivers.roboarm.yam.guard import SharedSpace, yam_box
 from positronic.drivers.utils import MoveAbandoned, MoveStatus
@@ -146,8 +147,11 @@ class _Pair:
 
     PARK_S = 15.0  # how long the drivers run after the stop, to park the arms
 
-    def __init__(self, runs: list[harness._Run], links: list[_Link], case: PairCase, clock: MockClock):
+    def __init__(
+        self, runs: list[harness._Run], links: list[_Link], case: PairCase, clock: MockClock, clear_boxes: bool
+    ):
         self.runs, self.links, self.case, self.clock = runs, links, case, clock
+        self.clear_boxes = clear_boxes
         self.wake = [0.0, 0.0]
         self.calling: list[pimm.calls.Answer[MoveStatus] | None] = [None, None]
         self.answers: list[list[MoveStatus | Exception]] = [[], []]
@@ -185,11 +189,26 @@ class _Pair:
             else:
                 run.commands.push(step.cmd)
 
+    def _clear_box_of_each_arm(self) -> None:
+        """Send each arm a ``set_bounds`` call with no box at rest, and raise where an arm does not answer None."""
+        rest_until = self.clock.now() + yam.Robot.BOUNDS_AT_REST_S
+        while self._live() and self.clock.now() < rest_until:
+            self._tick()
+        answers = [run.bounds_caller(None) for run in self.runs]
+        deadline = self.clock.now() + 1.0
+        while self._live() and self.clock.now() < deadline and not all(answer.done() for answer in answers):
+            self._tick()
+        for answer in answers:
+            if (result := answer.result()) is not None:
+                raise AssertionError(f'a set_bounds call with no box answered {result}')
+
     def run(self) -> float:
         """Run the case, and return the clock time at which it starts."""
         deadline = self.clock.now() + 30.0
         while self._live() and self.clock.now() < deadline and not all(r.settled() for r in self.runs):
             self._tick()
+        if self.clear_boxes:
+            self._clear_box_of_each_arm()
         start, link = self.clock.now(), self.case.link
         for run in self.runs:
             if run.faults.stop_at_s is not None:
@@ -222,9 +241,10 @@ def _box() -> Any:
 
 
 @harness.collect_after
-def run_pair(case: PairCase, guard: bool) -> PairTrace:
+def run_pair(case: PairCase, guard: bool, clear_boxes: bool = False) -> PairTrace:
     """Run both arms of ``case`` on one mock clock, with the box and the arm-to-arm guard when ``guard``, then stop
-    the drivers, which park the arms."""
+    the drivers, which park the arms. With ``clear_boxes``, a ``set_bounds`` call with no box goes to each arm at rest
+    before the case."""
     clock = MockClock()
     with pimm.World() as world:
         runs = []
@@ -237,10 +257,18 @@ def run_pair(case: PairCase, guard: bool) -> PairTrace:
         for k, link in enumerate(links):
             runs[k].driver.claim._bind(link, clock=clock)
             runs[1 - k].driver.other_claim._bind(link)
-        pair = _Pair(runs, links, case, clock)
+        pair = _Pair(runs, links, case, clock, clear_boxes)
         start = pair.run()
     left, right = (
-        harness.Trace(c, np.array(r.chain.times), np.array(r.chain.sent), np.array(r.chain.where), start, answers)
+        harness.Trace(
+            c,
+            np.array(r.chain.times),
+            np.array(r.chain.sent),
+            np.array(r.chain.where),
+            start,
+            answers,
+            arm_meta=r.arm_metas.emitted[-1][1] if r.arm_metas.emitted else None,
+        )
         for c, r, answers in zip(case.arms, runs, pair.answers, strict=True)
     )
     return PairTrace(case, (left, right), (links[0].sent, links[1].sent))
