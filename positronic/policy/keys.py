@@ -71,8 +71,8 @@ REPLAN_NOW = 'replan_now'
 class CallLog:
     """The series that a remote policy records with ``Runtime.record`` for each call, under ``NAME``.
 
-    ``REQUEST`` holds the observation as sent, with ``SHAPE`` and ``SHA256`` of the encoding in place of each bytes
-    value and each array of three or more dimensions.
+    ``ID`` is the ``CALL_ID`` of the observation, when it carries one. ``REQUEST`` holds the observation as
+    ``remote.request_digest`` gives it, with ``SHAPE`` and ``SHA256`` in place of each large value.
     """
 
     NAME = 'call'

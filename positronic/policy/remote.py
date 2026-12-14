@@ -1,6 +1,5 @@
 import collections.abc as cabc
 import hashlib
-import itertools
 import logging
 from concurrent.futures import Future, wait
 from functools import partial
@@ -105,24 +104,28 @@ def round_trip(
 
 
 def _digest(value: Any, sent: Any, encode: cabc.Callable[[Any], bytes]) -> Any:
-    if isinstance(value, cabc.Mapping):
+    # A mapping with bytes keys is a value in its wire envelope, such as an image that the client stack encoded.
+    enveloped = isinstance(value, cabc.Mapping) and any(isinstance(key, bytes) for key in value)
+    if isinstance(value, cabc.Mapping) and not enveloped:
         return {key: _digest(item, sent[key], encode) for key, item in value.items()}
     if isinstance(value, list | tuple):
         return [_digest(item, sent_item, encode) for item, sent_item in zip(value, sent, strict=True)]
-    if isinstance(value, bytes):
-        shape = [len(value)]
-    elif isinstance(value, np.ndarray) and value.ndim >= 3:
+    if not (enveloped or isinstance(value, bytes) or (isinstance(value, np.ndarray) and value.ndim >= 3)):
+        return sent
+    encoding = encode(sent)
+    if isinstance(value, np.ndarray):
         shape = list(value.shape)
     else:
-        return sent
-    return {policy_keys.CallLog.SHAPE: shape, policy_keys.CallLog.SHA256: hashlib.sha256(encode(sent)).hexdigest()}
+        shape = [len(value if isinstance(value, bytes) else encoding)]
+    return {policy_keys.CallLog.SHAPE: shape, policy_keys.CallLog.SHA256: hashlib.sha256(encoding).hexdigest()}
 
 
 def request_digest(session: InferenceSession, obs: cabc.Mapping[str, Any], sent: cabc.Mapping[str, Any]) -> bytes:
     """``sent``, the observation ``obs`` as the wire carried it, in the encoding of ``session``.
 
-    Each bytes value and each array of three or more dimensions of ``obs``, such as an image, is in place of its shape
-    and the SHA-256 of its encoding in ``sent``.
+    Each bytes value, each array of three or more dimensions and each enveloped value of ``obs``, such as an image, is
+    in place of its shape and the SHA-256 of its encoding in ``sent``. The shape of bytes is their length, and the shape
+    of an enveloped value is the length of its encoding.
     """
     return session.serialise(_digest(obs, sent, session.serialise))
 
@@ -202,7 +205,7 @@ def _encodes_in_order(stack: Processor) -> bool:
 class _RecordedInference:
     """The inference function of one remote run. It records each call as the series of ``policy_keys.CallLog``.
 
-    A call takes its ID from the observation's ``CALL_ID``, or from the count of the calls of the run.
+    A call records an ID only when its observation carries ``CALL_ID``.
     """
 
     def __init__(self, runtime: Runtime, session: InferenceSession, compress_images: bool, jpeg_quality: int):
@@ -210,29 +213,26 @@ class _RecordedInference:
         self._session = session
         self._compress_images = compress_images
         self._jpeg_quality = jpeg_quality
-        self._count = itertools.count()
         # The ID of the session that answered the latest call.
         self.answered_session_id = session.session_id
 
     def __call__(self, obs: cabc.Mapping[str, Any]) -> list[dict[str, Any]] | dict[str, Any]:
-        call_id = obs.get(policy_keys.CALL_ID, next(self._count))
-        sent_ns = self._runtime.time_ns
+        started = {policy_keys.CallLog.SENT_NS: self._runtime.time_ns}
+        if (call_id := obs.get(policy_keys.CALL_ID)) is not None:
+            started[policy_keys.CallLog.ID] = call_id
         try:
             trip = round_trip(self._session, obs, self._compress_images, self._jpeg_quality)
         except Exception as failure:
-            failed = {policy_keys.CallLog.ID: call_id, policy_keys.CallLog.SENT_NS: sent_ns}
-            self._runtime.record(policy_keys.CallLog.NAME, {**failed, policy_keys.CallLog.ERROR: repr(failure)})
+            self._runtime.record(policy_keys.CallLog.NAME, {**started, policy_keys.CallLog.ERROR: repr(failure)})
             raise
         self.answered_session_id = self._session.session_id
-        self._runtime.record(policy_keys.CallLog.NAME, self._answered(call_id, sent_ns, obs, trip))
+        self._runtime.record(policy_keys.CallLog.NAME, {**started, **self._answered(obs, trip)})
         return trip.reply.result
 
-    def _answered(self, call_id: int, sent_ns: int, obs: cabc.Mapping[str, Any], trip: RoundTrip) -> dict[str, Any]:
-        """The record of an answered call. The session's timings are of this thread's latest call."""
+    def _answered(self, obs: cabc.Mapping[str, Any], trip: RoundTrip) -> dict[str, Any]:
+        """The record of the answer of a call. The session's timings are of this thread's latest call."""
         wire_timing = self._session.wire_timing
         record = {
-            policy_keys.CallLog.ID: call_id,
-            policy_keys.CallLog.SENT_NS: sent_ns,
             policy_keys.CallLog.ANSWERED_NS: self._runtime.time_ns,
             policy_keys.CallLog.ELAPSED_MS: wire_timing[SEND_MS] + wire_timing[RECV_MS],
             policy_keys.CallLog.ANSWER: trip.reply.received,

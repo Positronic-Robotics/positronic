@@ -366,13 +366,13 @@ any running inference finishes. Reconnecting creates a new session ID.
 
 | Series | Holds |
 |---|---|
-| `call.id` | the `call_id` of the observation, or the count of the calls of the run for an observation with no `call_id` |
+| `call.id` | the `call_id` of the observation; a call whose observation has no `call_id` records none |
 | `call.sent_ns`, `call.answered_ns` | the episode-clock times of the start of the call and of its answer |
 | `call.elapsed_ms` | the time from the send to the answer |
 | `call.served_ms` | the compute time of a server that reports its timing |
 | `call.uplink_ms`, `call.downlink_ms` | the one-way times of a server that stamps them |
 | `call.answer` | the answer as the wire carried it |
-| `call.request` | the observation as sent, in the encoding of the session; each bytes value and each array of three or more dimensions, such as an image, is in place of its shape and the SHA-256 of its encoding |
+| `call.request` | the observation as sent, in the encoding of the session; each bytes value, each array of three or more dimensions and each value in a wire envelope, such as an image, is in place of its shape and the SHA-256 of its encoding |
 | `call.error` | the failure of a call that raised |
 
 `call.answer` keeps each field of the answer, so a server puts a value into the episode as a field of its answer.

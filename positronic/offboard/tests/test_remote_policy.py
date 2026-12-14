@@ -19,7 +19,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 from positronic_model_server import keys as offboard_keys
-from positronic_model_server import protocol, spec, websocket_wire
+from positronic_model_server import protocol, serialization, spec, websocket_wire
 from positronic_wire import grpc, registry, websocket, wire
 
 from pimm.time import Time
@@ -1297,6 +1297,7 @@ def test_a_server_that_states_no_usage_gives_the_episode_no_usage(served):
 
 def _logged_series(log: EpisodeLog) -> dict[str, list]:
     series: dict[str, list] = {}
+    log.close()
     log.drain(lambda name, value, _time: series.setdefault(name, []).append(value))
     assert log.dropped == log.rejected == {}
     return series
@@ -1364,13 +1365,14 @@ def test_a_remote_call_that_fails_records_its_error_and_no_answer(served):
     assert f'{CallLog.NAME}.{CallLog.ANSWER}' not in series
 
 
-def test_a_call_with_no_call_id_takes_the_count_of_the_calls_of_its_run():
+def test_a_call_with_no_call_id_records_no_id():
     policy, session = _mock_remote_policy(
         {offboard_keys.LOCAL_STACK: HoldLatestCommands(fps=10).to_spec()}, infer_return=[{'value': 0}]
     )
     series = _run_logged_calls(policy, {}, times_ns=(0, 1_000_000_000))
     assert all(policy_keys.CALL_ID not in call.args[0] for call in session.infer.call_args_list)
-    assert _call(series, CallLog.ID) == [0, 1]
+    assert f'{CallLog.NAME}.{CallLog.ID}' not in series
+    assert _call(series, CallLog.SENT_NS) == [0, 1_000_000_000]
     assert _call(series, CallLog.ELAPSED_MS) == [3.0, 3.0]
     assert _call(series, CallLog.ANSWER) == [b'answer', b'answer']
     assert f'{CallLog.NAME}.{CallLog.SERVED_MS}' not in series
@@ -1399,6 +1401,18 @@ def test_a_request_digest_keeps_each_field_and_hashes_the_encoding_of_each_bytes
     }
     np.testing.assert_array_equal(digest['state'], [1.0, 2.0])
     assert digest['task'] == 'pick'
+
+
+def test_a_request_digest_hashes_an_image_that_the_client_stack_encoded_as_one_value():
+    session = InferenceSession(_connection(_ready('s', version=protocol.ProtocolVersion.V3)))
+    encoded = serialization.encode_jpeg(np.zeros((4, 4, 3), dtype=np.uint8))
+    obs = {'image': encoded, 'task': 'pick'}
+    digest = serialization.deserialise(request_digest(session, obs, obs))
+    encoding = serialization.serialise(encoded)
+    assert digest == {
+        'image': {CallLog.SHAPE: [len(encoding)], CallLog.SHA256: hashlib.sha256(encoding).hexdigest()},
+        'task': 'pick',
+    }
 
 
 def test_an_answer_without_usage_keeps_the_totals_of_the_answer_before():
