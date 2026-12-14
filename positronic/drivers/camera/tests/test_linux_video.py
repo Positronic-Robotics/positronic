@@ -128,7 +128,7 @@ class FakeDevice:
 
 
 class FakeCapture:
-    def __init__(self, device: FakeDevice):
+    def __init__(self, device: FakeDevice, size: int = 2):
         self.device = device
         self.buffer = types.SimpleNamespace(frame_reader=types.SimpleNamespace(read=device.read))
 

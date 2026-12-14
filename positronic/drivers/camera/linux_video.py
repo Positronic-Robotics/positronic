@@ -1,3 +1,4 @@
+import errno
 import logging
 from abc import abstractmethod
 from collections.abc import Generator
@@ -51,7 +52,8 @@ class _Stream:
 class V4l2Camera(pimm.ControlSystem):
     """A V4L2 camera. It sends each frame as an RGB image, and holds a camera fault until a ready call repairs it.
 
-    A subclass names the device node that each open opens. ``label`` names the camera in log lines and faults.
+    A subclass names the device node that each open opens. ``label`` names the camera in log lines and faults. Each
+    open sets the V4L2 ``controls``, by name or id, to their values, and queues ``buffers`` frame buffers.
     """
 
     # A ready call reopens a camera whose last frame is older than this.
@@ -60,8 +62,19 @@ class V4l2Camera(pimm.ControlSystem):
     FIRST_FRAME_SEC = 5.0
     POLL_SEC = 0.002
 
-    def __init__(self, label: str, width: int, height: int, fps: int, pixel_format: str):
+    def __init__(
+        self,
+        label: str,
+        width: int,
+        height: int,
+        fps: int,
+        pixel_format: str,
+        controls: tuple[tuple[str | int, int], ...] = (),
+        buffers: int = 2,
+    ):
         self.label = label
+        self.controls = controls
+        self.buffers = buffers
         self.width = width
         self.height = height
         self.fps = fps
@@ -110,7 +123,8 @@ class V4l2Camera(pimm.ControlSystem):
             buffer_type = device.info.buffers[0]
             device.set_format(buffer_type, self.width, self.height, self.pixel_format)
             device.set_fps(buffer_type, self.fps)
-            capture = VideoCapture(device)
+            self._set_controls(device)
+            capture = VideoCapture(device, size=self.buffers)
             capture.open()
         except (OSError, V4L2Error) as e:
             self._close(capture, device)
@@ -118,6 +132,17 @@ class V4l2Camera(pimm.ControlSystem):
             return
         self._stream = _Stream(device, capture, first_image_by=clock.now() + self.FIRST_FRAME_SEC)
         self._error = None
+
+    def _set_controls(self, device: Device) -> None:
+        for name, value in self.controls:
+            self._set_control(device, name, value)
+
+    @staticmethod
+    def _set_control(device: Device, name: str | int, value: int) -> None:
+        try:
+            device.controls[name].value = value
+        except (KeyError, ValueError) as e:
+            raise OSError(errno.EINVAL, f'Control {name} does not take {value}: {e}') from e
 
     def _images(self, stream: _Stream, frame) -> list[np.ndarray]:
         """The RGB images in ``frame``. No image for a raw frame whose size is not one image."""
@@ -147,6 +172,10 @@ class V4l2Camera(pimm.ControlSystem):
         image = data.reshape((frame.height, frame.width, bytes_per_pixel))
         return [self._rgb_image(image, frame.pixel_format)]
 
+    def _frame_time(self, frame) -> pimm.Time | None:
+        """The times that the camera gives ``frame``, or None, so that each image carries only its emit time."""
+        return None
+
     def _rgb_image(self, image: np.ndarray, pixel_format: PixelFormat) -> np.ndarray:
         """The RGB image of the raw ``image``, which holds 2 bytes a pixel for packed YUV and 3 bytes else."""
         if pixel_format is PixelFormat.YUYV:
@@ -169,7 +198,7 @@ class V4l2Camera(pimm.ControlSystem):
             return
         for image in [] if frame is None else self._images(stream, frame):
             self._frame_adapter = NumpySMAdapter.lazy_init(image, self._frame_adapter)
-            self.frame.emit(self._frame_adapter)
+            self.frame.emit(self._frame_adapter, time=self._frame_time(frame))
             stream.image_at = clock.now()
             self.fps_counter.tick()
         if stream.image_at is None and clock.now() >= stream.first_image_by:
