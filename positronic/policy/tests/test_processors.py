@@ -1114,7 +1114,9 @@ def test_a_command_value_that_is_no_number_or_numeric_array_makes_no_chunk_serie
     try:
         run.send({})
         run.send({})
-        model.answer_with([{MOTOR: float(i), 'ragged': [[1, 2], [3]], 'listed': [1.0, 2.0]} for i in range(2)])
+        model.answer_with([
+            {MOTOR: float(i), 'ragged': [[1, 2], [3]], 'listed': [1.0, 2.0], 'keyed': {0: 1.0}} for i in range(2)
+        ])
         run.send({})
     finally:
         run.close()

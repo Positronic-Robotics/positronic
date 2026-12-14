@@ -718,7 +718,11 @@ def _chunk_values(chunk: Sequence[Commands], steps: int) -> dict[str, np.ndarray
     columns: dict[str, list[np.ndarray | None]] = {}
     for step, commands in enumerate(chunk[:steps]):
         for channel, command in commands.items():
-            for name, value in expand_suffixed(channel, Serializers.command(command)):
+            serialized = Serializers.command(command)
+            # Only a mapping keyed by suffixes expands into names.
+            if isinstance(serialized, dict) and not all(isinstance(suffix, str) for suffix in serialized):
+                continue
+            for name, value in expand_suffixed(channel, serialized):
                 if (row := _numeric_row(value)) is not None:
                     columns.setdefault(name, [None] * steps)[step] = row
     values = {}
