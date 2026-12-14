@@ -177,6 +177,10 @@ class Rectification:
     # The focal length of the output image in pixels. None keeps the focal length of `camera`.
     focal_px: float | None = None
 
+    def __post_init__(self):
+        if isinstance(self.camera, CameraMatrix) and self.focal_px is not None:
+            raise ValueError('A CameraMatrix sets the focal length: give no focal_px with it')
+
 
 # OpenCV's stereo rectification at alpha 0, with the baseline negated and the model that the calibration file states
 DEFAULT_RECTIFICATION = Rectification()

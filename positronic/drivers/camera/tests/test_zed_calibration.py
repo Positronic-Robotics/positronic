@@ -124,6 +124,11 @@ def test_a_camera_matrix_of_another_resolution_raises_and_names_both_resolutions
         rectified_left(calibration, Rectification(camera=SDK_CAMERA[ZED_MINI]))
 
 
+def test_a_rectification_with_a_camera_matrix_refuses_a_second_focal_length():
+    with pytest.raises(ValueError, match='focal_px'):
+        Rectification(camera=SDK_CAMERA[ZED_MINI], focal_px=600.0)
+
+
 CASES = [
     pytest.param(ZED_2I, Rectification(), id='zed2i-rational'),
     # At alpha 0 the 5 coefficients alone zoom the image about 5.5 times, so this case sets the focal length.
