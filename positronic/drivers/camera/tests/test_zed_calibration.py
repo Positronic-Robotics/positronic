@@ -8,6 +8,8 @@ import pytest
 
 from positronic.drivers.camera.zed_calibration import (
     BT601_FULL,
+    DEFAULT_RECTIFICATION,
+    CameraMatrix,
     DistortionModel,
     OutputCamera,
     Rectification,
@@ -89,15 +91,54 @@ def test_a_zed_mini_file_read_with_the_pinhole_model_takes_its_missing_p1_and_p2
     assert calibration.left.distortion[2:4].tolist() == [0.0, 0.0]
 
 
+# The rectified left camera that ZED SDK 5.0.7 reports for each fixture file at HD720, with self-calibration off
+SDK_CAMERA = {
+    ZED_2I: CameraMatrix(HD720, fx=545.9794311523438, fy=545.9794311523438, cx=639.4904174804688, cy=352.2570495605469),
+    ZED_MINI: CameraMatrix(HD720, fx=732.27880859375, fy=732.27880859375, cx=635.42138671875, cy=358.09442138671875),
+}
+
+
+def test_the_default_rectification_of_a_zed_2i_file_gives_the_rectified_camera_of_the_zed_sdk():
+    _, camera = rectified_left(read_calibration(ZED_2I, HD720), DEFAULT_RECTIFICATION)
+    sdk = SDK_CAMERA[ZED_2I]
+
+    assert (camera[0, 0], camera[1, 1]) == (pytest.approx(sdk.fx, abs=0.2), pytest.approx(sdk.fy, abs=0.2))
+    assert (camera[0, 2], camera[1, 2]) == (pytest.approx(sdk.cx, abs=0.05), pytest.approx(sdk.cy, abs=0.05))
+
+
+@pytest.mark.parametrize('path', [ZED_2I, ZED_MINI])
+def test_a_set_camera_matrix_is_the_output_camera_and_keeps_the_stereo_rotation(path):
+    calibration = read_calibration(path, HD720)
+    rotation, camera = rectified_left(calibration, Rectification(camera=SDK_CAMERA[path]))
+    default_rotation, _ = rectified_left(calibration, DEFAULT_RECTIFICATION)
+
+    sdk = SDK_CAMERA[path]
+    np.testing.assert_array_equal(camera, [[sdk.fx, 0.0, sdk.cx], [0.0, sdk.fy, sdk.cy], [0.0, 0.0, 1.0]])
+    np.testing.assert_array_equal(rotation, default_rotation)
+
+
+def test_a_camera_matrix_of_another_resolution_raises_and_names_both_resolutions():
+    calibration = read_calibration(ZED_MINI, Resolution.HD1080)
+
+    with pytest.raises(ValueError, match=r'hd720.*hd1080'):
+        rectified_left(calibration, Rectification(camera=SDK_CAMERA[ZED_MINI]))
+
+
+def test_a_rectification_with_a_camera_matrix_refuses_a_second_focal_length():
+    with pytest.raises(ValueError, match='focal_px'):
+        Rectification(camera=SDK_CAMERA[ZED_MINI], focal_px=600.0)
+
+
 CASES = [
     pytest.param(ZED_2I, Rectification(), id='zed2i-rational'),
     # At alpha 0 the 5 coefficients alone zoom the image about 5.5 times, so this case sets the focal length.
     pytest.param(ZED_2I, Rectification(model=DistortionModel.PINHOLE, focal_px=532.0), id='zed2i-pinhole'),
     pytest.param(ZED_2I, Rectification(stereo=StereoReading.TRANSPOSED), id='zed2i-transposed'),
-    pytest.param(ZED_2I, Rectification(stereo=StereoReading.NEGATED_BASELINE), id='zed2i-negated-baseline'),
+    pytest.param(ZED_2I, Rectification(stereo=StereoReading.AS_READ), id='zed2i-as-read'),
     pytest.param(ZED_2I, Rectification(stereo=StereoReading.NONE, alpha=0.5), id='zed2i-undistort-only'),
     pytest.param(ZED_2I, Rectification(focal_px=500.0), id='zed2i-focal'),
     pytest.param(ZED_MINI, Rectification(), id='mini-fisheye'),
+    pytest.param(ZED_MINI, Rectification(camera=SDK_CAMERA[ZED_MINI]), id='mini-fisheye-sdk-camera'),
     pytest.param(ZED_MINI, Rectification(model=DistortionModel.PINHOLE), id='mini-pinhole'),
     pytest.param(ZED_MINI, Rectification(stereo=StereoReading.NONE), id='mini-fisheye-undistort-only'),
 ]
