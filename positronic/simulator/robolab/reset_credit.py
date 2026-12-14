@@ -5,7 +5,8 @@ one that holds, and credits every condition up to it. So a condition that the re
 action: ``object_dropped`` holds while the gripper touches no object, and some scenes start an object in its goal
 (``orange_02`` on the plate of ``fruits_out_of_basket.usda``). ``ResetCredit`` gates the conditions of a task's
 subtasks: a condition that holds at the first step of an episode counts only after it has failed once in that
-episode. The success terms of a task are other conditions, which it does not gate.
+episode. Its ``observe`` runs once per step, before the chain machine. The success terms of a task are other
+conditions, which it does not gate.
 
 This module must work in RoboLab's isolated interpreter without Positronic installed.
 """
@@ -65,16 +66,19 @@ class ResetCredit:
             self._started[int(env_id)] = False
             self._held[int(env_id)].clear()
 
-    def counts(self, condition: GatedCondition, env: Any, env_id: int) -> bool:
-        """Whether ``condition`` holds for clone ``env_id`` now and has failed since the first step of the episode.
+    def observe(self, env: Any) -> None:
+        """Read the conditions of every clone at this step, before the chain machine steps.
 
-        The first condition that the chain machine reads in an episode is the first step: every condition of every
-        subtask is read then, because a later subtask starts its chains in the middle of the episode.
+        At the first step of an episode it reads every condition of every subtask. After that it reads the conditions
+        that still block, because the chain machine reads only the conditions of the subtask that runs.
         """
-        if not self._started[env_id]:
+        for env_id, started in enumerate(self._started):
+            candidates = self._held[env_id] if started else self._conditions
+            self._held[env_id] = {gated for gated in candidates if gated.holds(env, env_id)}
             self._started[env_id] = True
-            self._held[env_id] = {gated for gated in self._conditions if gated.holds(env, env_id)}
-        holds = condition.holds(env, env_id)
-        if not holds:
-            self._held[env_id].discard(condition)
-        return holds and condition not in self._held[env_id]
+
+    def counts(self, condition: GatedCondition, env: Any, env_id: int) -> bool:
+        """Whether ``condition`` holds for clone ``env_id`` now and has failed since the first step of the episode."""
+        if not self._started[env_id]:
+            raise RuntimeError(f'clone {env_id} read a condition before ResetCredit.observe read its first step')
+        return condition.holds(env, env_id) and condition not in self._held[env_id]

@@ -259,16 +259,22 @@ class RobolabEnv(EnvProtocol):
             self._gate_reset_credit(self._subtask_recorder)
 
     def _gate_reset_credit(self, recorder: Any) -> None:
-        """Put ``reset_credit.ResetCredit`` on the subtask conditions of the task. Each reset of the recorder's chain
+        """Put ``reset_credit.ResetCredit`` on the subtask conditions of the task. The recorder steps the chain machines
+        in ``record_post_step``, so the credit observes each step there first. Each reset of the recorder's chain
         machines, RoboLab's resets in place among them, starts the credit of those clones again."""
         subtasks = {id(subtask): subtask for machine in recorder.subtask_state_machines for subtask in machine.subtasks}
         credit = reset_credit.ResetCredit(self._num_envs, subtasks.values())
-        reset = recorder.reset
+        record_post_step, reset = recorder.record_post_step, recorder.reset
+
+        def observed_post_step() -> Any:
+            credit.observe(self._env)
+            return record_post_step()
 
         def credited_reset(env_ids: Any = None) -> Any:
             credit.reset(env_ids)
             return reset(env_ids)
 
+        recorder.record_post_step = observed_post_step
         recorder.reset = credited_reset
 
     def _disable_colliders(self) -> None:

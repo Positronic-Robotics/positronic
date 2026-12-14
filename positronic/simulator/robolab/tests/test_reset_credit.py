@@ -48,25 +48,21 @@ class _Subtask:
     conditions: dict[str, list[tuple[Any, float]]]
 
 
-def _chain(*conditions: tuple[Any, float]) -> list[tuple[Any, float]]:
-    return list(conditions)
-
-
 def _bananas_out_of_bin() -> _Subtask:
     third = 1 / 3
     return _Subtask({
-        banana: _chain(
+        banana: [
             (partial(object_grabbed, object=banana), third),
             (partial(object_outside_of, object=banana), third),
             (partial(object_dropped, object=banana), third),
-        )
+        ]
         for banana in ('banana_02', 'banana_04')
     })
 
 
 def _fruits_oranges_on_plate() -> _Subtask:
     return _Subtask({
-        orange: _chain((partial(object_grabbed, object=orange), 0.0), (partial(object_on_top, object=orange), 1.0))
+        orange: [(partial(object_grabbed, object=orange), 0.0), (partial(object_on_top, object=orange), 1.0)]
         for orange in ('orange_01', 'orange_02')
     })
 
@@ -74,7 +70,7 @@ def _fruits_oranges_on_plate() -> _Subtask:
 def _rubiks_cube_right_of_bowl() -> _Subtask:
     # A list of conditions expands to one chain per condition, and each chain's scores add up to 1.
     return _Subtask({
-        f'group{i}': _chain((partial(condition, object='rubiks_cube'), 1.0))
+        f'group{i}': [(partial(condition, object='rubiks_cube'), 1.0)]
         for i, condition in enumerate((object_grabbed, object_right_of, object_dropped), start=1)
     })
 
@@ -111,47 +107,70 @@ def test_a_reset_with_no_action_scores_no_subtask_credit(task, ungated):
     assert _first_step_score(make(), world) == pytest.approx(ungated)
 
     subtask = make()
-    reset_credit.ResetCredit(1, [subtask])
+    reset_credit.ResetCredit(1, [subtask]).observe(world)
 
     assert _first_step_score(subtask, world) == 0.0
 
 
 def test_a_condition_that_held_at_reset_counts_after_it_fails_once():
     subtask = _bananas_out_of_bin()
-    reset_credit.ResetCredit(1, [subtask])
+    credit = reset_credit.ResetCredit(1, [subtask])
     dropped = subtask.conditions['banana_02'][2][0]
     world = _World({('object_dropped', 'banana_02')})
+    steps = [{('object_dropped', 'banana_02')}, set(), {('object_dropped', 'banana_02')}]  # touch it, let it go
 
-    seen = [dropped(env=world, env_id=0)]
-    world.holds.clear()  # the gripper touches the banana
-    seen.append(dropped(env=world, env_id=0))
-    world.holds.add(('object_dropped', 'banana_02'))  # and lets it go
-    seen.append(dropped(env=world, env_id=0))
+    seen = []
+    for holds in steps:
+        world.holds = holds
+        credit.observe(world)
+        seen.append(dropped(env=world, env_id=0))
 
     assert seen == [False, False, True]
 
 
 def test_a_condition_that_fails_at_reset_counts_as_soon_as_it_holds():
     subtask = _fruits_oranges_on_plate()
-    reset_credit.ResetCredit(1, [subtask])
+    credit = reset_credit.ResetCredit(1, [subtask])
     on_plate = subtask.conditions['orange_01'][1][0]
     world = _World()
 
-    seen = [on_plate(env=world, env_id=0)]
-    world.holds.add(('object_on_top', 'orange_01'))
-    seen.append(on_plate(env=world, env_id=0))
+    seen = []
+    for holds in (set(), {('object_on_top', 'orange_01')}):
+        world.holds = holds
+        credit.observe(world)
+        seen.append(on_plate(env=world, env_id=0))
 
     assert seen == [False, True]
 
 
 def test_the_first_step_of_an_episode_reads_every_condition_of_every_subtask():
     first, second = _rubiks_cube_right_of_bowl(), _fruits_oranges_on_plate()
-    reset_credit.ResetCredit(1, [first, second])
+    credit = reset_credit.ResetCredit(1, [first, second])
     world = _World({('object_dropped', 'rubiks_cube'), ('object_on_top', 'orange_02')})
 
-    first.conditions['group1'][0][0](env=world, env_id=0)  # the chain machine steps the first subtask alone
+    for _step in range(2):
+        credit.observe(world)
+        first.conditions['group1'][0][0](env=world, env_id=0)  # the chain machine steps the first subtask alone
 
     assert not second.conditions['orange_02'][1][0](env=world, env_id=0)
+
+
+def test_a_later_subtask_condition_that_fails_while_an_earlier_subtask_runs_counts_when_it_holds_again():
+    first, second = _rubiks_cube_right_of_bowl(), _fruits_oranges_on_plate()
+    credit = reset_credit.ResetCredit(1, [first, second])
+    grabbed = first.conditions['group1'][0][0]
+    on_plate = second.conditions['orange_02'][1][0]
+    world = _World({('object_on_top', 'orange_02')})
+
+    credit.observe(world)
+    grabbed(env=world, env_id=0)
+    world.holds.clear()  # the policy lifts orange_02 while the chain machine steps the first subtask
+    credit.observe(world)
+    grabbed(env=world, env_id=0)
+    world.holds.add(('object_on_top', 'orange_02'))  # and puts it back on the plate
+    credit.observe(world)
+
+    assert on_plate(env=world, env_id=0)
 
 
 def test_a_reset_starts_the_credit_of_its_clones_again():
@@ -159,25 +178,35 @@ def test_a_reset_starts_the_credit_of_its_clones_again():
     credit = reset_credit.ResetCredit(2, [subtask])
     dropped = subtask.conditions['group3'][0][0]
     world = _World()
-    for env_id in (0, 1):
-        dropped(env=world, env_id=env_id)
+    credit.observe(world)
     world.holds.add(('object_dropped', 'rubiks_cube'))
 
     credit.reset([1])
+    credit.observe(world)
 
     assert [dropped(env=world, env_id=env_id) for env_id in (0, 1)] == [True, False]
+
+
+def test_a_clone_that_reads_a_condition_before_its_first_step_is_observed_raises():
+    subtask = _rubiks_cube_right_of_bowl()
+    reset_credit.ResetCredit(1, [subtask])
+
+    with pytest.raises(RuntimeError, match='before ResetCredit.observe'):
+        subtask.conditions['group3'][0][0](env=_World(), env_id=0)
 
 
 def test_a_gated_condition_keeps_the_function_and_keywords_that_robolab_names_it_by():
     subtask = _bananas_out_of_bin()
     reset_credit.ResetCredit(1, [subtask])
-    reset_credit.ResetCredit(1, [subtask])  # a rebuild of the same task gates its conditions again
+    credit = reset_credit.ResetCredit(1, [subtask])  # a rebuild of the same task gates its conditions again
+    world = _World({('object_dropped', 'banana_04')})
+    credit.observe(world)
 
     gated = subtask.conditions['banana_04'][1][0]
 
     assert isinstance(gated, partial)
     assert (gated.func, gated.keywords) == (object_outside_of, {'object': 'banana_04'})
-    assert _first_step_score(subtask, _World({('object_dropped', 'banana_04')})) == 0.0
+    assert _first_step_score(subtask, world) == 0.0
 
 
 def test_a_condition_that_answers_for_every_clone_counts_for_the_clone_asked():
@@ -187,11 +216,14 @@ def test_a_condition_that_answers_for_every_clone_counts_for_the_clone_asked():
         return answers[-1]
 
     subtask = _Subtask({'cube': [(object_dropped, 1.0)]})
-    reset_credit.ResetCredit(2, [subtask])
+    credit = reset_credit.ResetCredit(2, [subtask])
     gated = subtask.conditions['cube'][0][0]
+    world = _World()
 
-    first = [gated(env=_World(), env_id=env_id) for env_id in (0, 1)]
+    credit.observe(world)
+    first = [gated(env=world, env_id=env_id) for env_id in (0, 1)]
     answers.append(np.array([True, True]))
-    second = [gated(env=_World(), env_id=env_id) for env_id in (0, 1)]
+    credit.observe(world)
+    second = [gated(env=world, env_id=env_id) for env_id in (0, 1)]
 
     assert (first, second) == ([False, False], [False, True])
