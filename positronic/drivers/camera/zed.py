@@ -1,11 +1,9 @@
 import logging
 from collections.abc import Generator, Iterator
-from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any, Literal
 
 import numpy as np
-from pydantic import TypeAdapter
 
 import pimm
 from pimm.shared_memory import NumpySMAdapter
@@ -53,23 +51,6 @@ NEAR_BLACK_MEAN_LEVEL = 32
 def is_near_black(bgra: np.ndarray) -> bool:
     """Whether the mean colour level of every 8th pixel of every 8th row is below ``NEAR_BLACK_MEAN_LEVEL``."""
     return bool(bgra[::8, ::8, :3].mean() < NEAR_BLACK_MEAN_LEVEL)
-
-
-@dataclass(frozen=True)
-class SLCameraMeta:
-    """What shapes each image of an `SLCamera`: the settings that it opens the camera with. For the resolution `auto`
-    and the frame rate None, the ZED SDK picks the value. The ZED SDK rectifies with its own calibration."""
-
-    driver: ZedDriver = field(default=ZedDriver.SDK, init=False)
-    serial: int | None
-    resolution: str
-    fps: int | None
-    view: str
-    image_enhancement: bool
-    mono: bool
-    depth_mode: str
-    max_depth: float
-    depth_mask: bool
 
 
 class SLCamera(pimm.ControlSystem):
@@ -145,19 +126,20 @@ class SLCamera(pimm.ControlSystem):
 
     @property
     def meta(self) -> dict[str, Any]:
-        """The `SLCameraMeta` of this camera, as JSON values."""
-        meta = SLCameraMeta(
-            serial=self._serial_number,
-            resolution=self._resolution_name,
-            fps=self._fps,
-            view=self._view_name,
-            image_enhancement=self._image_enhancement,
-            mono=self._mono,
-            depth_mode=self._depth_mode_name,
-            max_depth=self.max_depth,
-            depth_mask=self._depth_mask_requested,
-        )
-        return TypeAdapter(SLCameraMeta).dump_python(meta, mode='json')
+        """The settings that this camera opens with, as JSON values. For the resolution `auto` and the frame rate None,
+        the ZED SDK picks the value. The ZED SDK rectifies with its own calibration."""
+        return {
+            'driver': ZedDriver.SDK.value,
+            'serial': self._serial_number,
+            'resolution': self._resolution_name,
+            'fps': self._fps,
+            'view': self._view_name,
+            'image_enhancement': self._image_enhancement,
+            'mono': self._mono,
+            'depth_mode': self._depth_mode_name,
+            'max_depth': self.max_depth,
+            'depth_mask': self._depth_mask_requested,
+        }
 
     DEVICE_LIST_POLL_SEC = 0.5
     REBOOTED_CAMERA_MAX_POLLS = 60
