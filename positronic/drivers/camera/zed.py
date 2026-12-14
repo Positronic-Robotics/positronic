@@ -45,8 +45,8 @@ def starts_with_zero_fill(raw_bgra: np.ndarray) -> bool:
     return bool(np.all(raw_bgra[0, :, :3] == ZERO_FILL_BGR))
 
 
-# A ZED can keep sending images near 6 of 255 with no error from the SDK. A lit scene is near 100.
-NEAR_BLACK_MEAN_LEVEL = 16
+# A ZED can keep sending images near 6 or 20 of 255 with no error from the SDK. The dimmest real view reads near 50.
+NEAR_BLACK_MEAN_LEVEL = 32
 
 
 def is_near_black(bgra: np.ndarray) -> bool:
