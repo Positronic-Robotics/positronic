@@ -75,7 +75,7 @@ def test_a_mapping_makes_one_series_for_each_key_with_one_stamp_and_an_array_is_
     log = EpisodeLog(Stamps())
     chunk = np.zeros(3)
     log.put('call', {'id': 7, 'answer': b'\x01\x02', 'chunk': chunk})
-    chunk[0, 0] = 5.0
+    chunk[0] = 5.0
     written = _drained(log)
     assert [series for series, _, _ in written] == ['call.id', 'call.answer', 'call.chunk']
     assert [time for _, _, time in written] == [Time(world=1)] * 3
