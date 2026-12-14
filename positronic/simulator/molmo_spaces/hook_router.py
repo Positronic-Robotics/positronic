@@ -32,8 +32,8 @@ from positronic.simulator.molmo_spaces import env_hook, mapping
 
 logger = logging.getLogger(__name__)
 
-# Starts the env server process of one hook file on a host and a port.
-Spawn = Callable[[str, int], subprocess.Popen]
+# Starts the env server process of a hook file, or of the default hook for None, on a host and a port.
+Spawn = Callable[[mapping.HookFile | None, str, int], subprocess.Popen]
 
 # The command of a request that names a hook file, and the field of the request that names it.
 _HOOK_FIELDS = {protocol.Command.TASKS: protocol.SPEC, protocol.Command.RESET: protocol.TOKEN}
@@ -93,8 +93,8 @@ class _Client:
 class HookRouter:
     """Serve the env-server wire on ``host`` and ``port``, with one env server process for each hook file.
 
-    ``spawn`` starts an env server process on a host and a port. A request can name only a hook file under
-    ``hook_root``, and without it no hook file.
+    ``spawn`` starts the env server process of a hook file on a host and a port. A request can name only a hook file
+    under ``hook_root``, and without it no hook file.
     """
 
     def __init__(self, spawn: Spawn, hook_root: Path | None, host: str, port: int) -> None:
@@ -125,7 +125,7 @@ class HookRouter:
         """Start the env server of ``hook_file`` with no lock held, and set its address or its error."""
         try:
             address = server.stack.enter_context(
-                serve_subprocess(functools.partial(self._spawn_into, server), self._host)
+                serve_subprocess(functools.partial(self._spawn_into, server, hook_file), self._host)
             )
         except BaseException as e:
             with self._lock:  # A later request starts it again.
@@ -141,8 +141,10 @@ class HookRouter:
             server.stack.close()
             server.address.set_exception(RuntimeError('the router stops'))
 
-    def _spawn_into(self, server: _HookServer, host: str, port: int) -> subprocess.Popen:
-        process = self._spawn(host, port)
+    def _spawn_into(
+        self, server: _HookServer, hook_file: mapping.HookFile | None, host: str, port: int
+    ) -> subprocess.Popen:
+        process = self._spawn(hook_file, host, port)
         with self._lock:  # The stop flag and the process change together.
             server.process = process
             stopped = self._stopping
