@@ -76,6 +76,7 @@ def test_the_trossen_states_its_poses_at_gripper_and_moves_the_arm_and_the_finge
     assert built.static_meta == ROBOT_STATIC_META
     assert built.prepare_handlers == {eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip}
     assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP}
+    assert built.arm_meta_sources == {keys.JOINTS: robot_arm.arm_meta}
 
 
 def test_each_trossen_trial_starts_with_the_gripper_open():
