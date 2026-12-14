@@ -106,8 +106,10 @@ export class SocketSignaling {
   }
 }
 
-export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
+// `onMessage(session, message)` gets each message of `/ws` while the immersive session runs
+export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
   let websocket = null;
+  let xrSession = null;
   const signaling = new SocketSignaling();
   let xrButton = null;
   let xrRefSpace = null;
@@ -145,6 +147,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
   }
 
   function onSessionStarted(session) {
+    xrSession = session;
     session.addEventListener('end', onSessionEnded);
     initGL();
     renderer.xr.setSession(session);
@@ -157,6 +160,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
 
   function onSessionEnded(event) {
     // Always reset button state on session end
+    xrSession = null;
     xrButton.setSession(null);
     try { document.body && document.body.classList.remove('xr-active'); } catch {}
   }
@@ -207,6 +211,9 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, referenceSpace = 'lo
     websocket = new WebSocket(`${protocol}//${window.location.host}${withPairingKey('/ws')}`);
     signaling.attach(websocket);
     websocket.addEventListener('open', () => showNotPaired(false));
+    websocket.addEventListener('message', (event) => {
+      if (xrSession && typeof onMessage === 'function') onMessage(xrSession, JSON.parse(event.data));
+    });
     websocket.onclose = (event) => {
       if (event.code !== NOT_PAIRED_CODE) {
         console.log('Controller WebSocket closed, attempting to reconnect...');
