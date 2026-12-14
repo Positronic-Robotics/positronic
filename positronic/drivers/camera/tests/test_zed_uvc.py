@@ -700,14 +700,21 @@ def test_the_meta_of_a_camera_states_the_uvc_driver_its_serial_its_stream_and_it
     assert meta['controls'] == [[name, value] for name, value in zed_uvc.ZED_SDK_IMAGE_SETTINGS]
 
 
-def test_the_meta_of_a_camera_states_its_colour_conversion_and_its_border_colour(monkeypatch):
+def test_the_meta_of_a_camera_states_its_colour_conversion_its_sharpening_and_its_border_colour(monkeypatch):
     frame = _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128)
-    camera, _ = _camera(monkeypatch, frame, colour=BT601_FULL, border_rgb=(40, 80, 120))
+    camera, _ = _camera(monkeypatch, frame, colour=BT601_FULL, sharpening=0.25, border_rgb=(40, 80, 120))
 
     meta = camera.meta
 
     assert meta['colour'] == {'matrix': [list(row) for row in BT601_FULL.matrix], 'y_offset': BT601_FULL.y_offset}
+    assert meta['sharpening'] == 0.25
     assert meta['border_rgb'] == [40, 80, 120]
+
+
+def test_the_meta_of_a_camera_states_the_sharpening_of_the_sdk_by_default(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+
+    assert camera.meta['sharpening'] == zed_uvc.SDK_SHARPENING
 
 
 def test_the_meta_of_a_camera_carries_the_factory_calibration_that_it_reads(monkeypatch):

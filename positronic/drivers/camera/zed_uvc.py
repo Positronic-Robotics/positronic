@@ -148,7 +148,7 @@ def video_node(serial: int) -> Path:
 @dataclass(frozen=True)
 class ZedUvcMeta:
     """What shapes each image of a `ZedUvcCamera`: its stream, its image settings, the factory calibration, the
-    rectification with the camera matrix of the image, and the colour conversion."""
+    rectification with the camera matrix of the image, the colour conversion and the host sharpening."""
 
     driver: ZedDriver = field(default=ZedDriver.UVC, init=False)
     serial: int
@@ -160,6 +160,7 @@ class ZedUvcMeta:
     rectification: Rectification
     camera_matrix: Array
     colour: YuvToRgb
+    sharpening: float
     border_rgb: tuple[int, int, int]
 
 
@@ -220,6 +221,7 @@ class ZedUvcCamera(V4l2Camera):
             rectification=self.rectification,
             camera_matrix=camera_matrix,
             colour=self.colour,
+            sharpening=self.sharpening,
             border_rgb=self.border_rgb,
         )
         return TypeAdapter(ZedUvcMeta).dump_python(meta, mode='json')
