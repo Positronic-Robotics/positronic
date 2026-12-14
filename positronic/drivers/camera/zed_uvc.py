@@ -39,18 +39,21 @@ logger = logging.getLogger(__name__)
 
 STEREOLABS_VENDOR_ID = '2b03'
 
-# The image settings that the ZED SDK documents as its defaults, as V4L2 controls. A camera powers on with sharpness 0,
-# and keeps the values of the last open.
+# The image settings that the ZED SDK documents as its defaults, as V4L2 controls. A camera keeps the values of the
+# last open. The SDK sharpens on the host (`SDK_SHARPENING`) and keeps the sharpness of the camera at 0.
 ZED_SDK_IMAGE_SETTINGS: tuple[tuple[str | int, int], ...] = (
     ('brightness', 4),
     ('contrast', 4),
     ('saturation', 4),
     ('hue', 0),
-    ('sharpness', 4),
+    ('sharpness', 0),
     ('white_balance_automatic', 1),
 )
 # The SDK's default gamma. A camera powers on with a linear tone curve.
 SDK_GAMMA_PRESET = 8
+# The SDK sharpens R, G and B on the host. At its default sharpness 4, its kernel has 1 + 4 times this at the centre
+# and minus this at each of the 4 neighbours.
+SDK_SHARPENING = 0.5
 # With 2 buffers, a loaded host lost a quarter of the frames of a ZED 2i at 2560x720 and 30 fps.
 ZED_BUFFERS = 8
 
@@ -84,6 +87,7 @@ class ZedUvcCamera(V4l2Camera):
     The camera sends both images side by side in YUYV. The driver sends the left image, rectified on the CPU from the
     factory calibration file ``SN<serial>.conf`` in ``calibration_dir``. Each open sets the image ``controls``, and
     the tone curve of ``gamma_preset``, 1 to 9, as the SDK does. None keeps the tone curve that the camera has.
+    The driver sharpens the RGB image with the kernel of ``sharpening``, as `SDK_SHARPENING` states. 0 turns it off.
     """
 
     def __init__(
@@ -94,6 +98,7 @@ class ZedUvcCamera(V4l2Camera):
         calibration_dir: Path = SDK_CALIBRATION_DIR,
         rectification: Rectification = DEFAULT_RECTIFICATION,
         colour: YuvToRgb = BT601_FULL,
+        sharpening: float = SDK_SHARPENING,
         controls: tuple[tuple[str | int, int], ...] = ZED_SDK_IMAGE_SETTINGS,
         gamma_preset: int | None = SDK_GAMMA_PRESET,
         border_rgb: tuple[int, int, int] = BORDER_RGB,
@@ -109,9 +114,13 @@ class ZedUvcCamera(V4l2Camera):
         )
         self.rectification = rectification
         self.colour = colour
+        self.sharpening = sharpening
         # Built in `run`, so the instance stays small to pickle.
         self._maps: tuple[np.ndarray, np.ndarray] | None = None
         self._yuv_to_rgb = colour.affine()
+        self._sharpening_kernel = np.array(
+            [[0, -sharpening, 0], [-sharpening, 1 + 4 * sharpening, -sharpening], [0, -sharpening, 0]], np.float32
+        )
         self._border_yuv = colour.yuv_of(border_rgb)
 
     def _device_node(self) -> Path:
@@ -159,7 +168,10 @@ class ZedUvcCamera(V4l2Camera):
         rectified = cv2.remap(
             left, *self._maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=self._border_yuv
         )
-        return cv2.transform(rectified, self._yuv_to_rgb)
+        rgb = cv2.transform(rectified, self._yuv_to_rgb)
+        if self.sharpening == 0:
+            return rgb
+        return cv2.filter2D(rgb, -1, self._sharpening_kernel, borderType=cv2.BORDER_REPLICATE)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> pimm.Run[None]:
         # 0 runs each OpenCV call on the calling thread, on every OpenCV build. It takes half the CPU time of 8
