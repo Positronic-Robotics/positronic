@@ -5,7 +5,7 @@ import pytest
 
 from positronic.drivers.roboarm.cron import controller as cron_controller
 from positronic.drivers.roboarm.cron import dump_model
-from positronic.drivers.roboarm.cron.controller import JOINTS, to_pose
+from positronic.drivers.roboarm.cron.controller import JOINTS, POSE, to_pose
 from positronic.drivers.roboarm.tests.test_cron import FakeRctl
 
 # Calls that read the controller or its local model, and move nothing
@@ -82,7 +82,7 @@ def test_the_dump_writes_the_dh_table_and_the_model_at_each_joint_set(fake, tmp_
         q = file['q']
         assert q.shape == (50, JOINTS) and np.all(np.abs(q) <= np.pi)
         for i in (0, 49):
-            pose = to_pose(fake.compute_fk(q[i])['pose'])
+            pose = to_pose(fake.compute_fk(q[i])[POSE])
             np.testing.assert_allclose(file['position'][i], pose.translation)
             np.testing.assert_allclose(file['quat_xyzw'][i], pose.rotation.as_quat_xyzw)
             np.testing.assert_allclose(file['jacobian'][i], fake.jacob(list(q[i]), False))
