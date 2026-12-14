@@ -5,6 +5,7 @@ import contextvars
 import logging
 import math
 import time
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from concurrent.futures import Executor as WorkerExecutor
@@ -16,8 +17,11 @@ from functools import partial
 from typing import Any, ParamSpec, TypeVar
 
 from positronic import telemetry, telemetry_keys
+from positronic.drivers.roboarm.ik import ee_frames
+from positronic.drivers.roboarm.keys import EE_FRAMES
+from positronic.drivers.roboarm.models import EEFrame
 from positronic.eval import InferenceCharge
-from positronic.policy.base import Answer, NotAnswered, QueueFull, Runtime
+from positronic.policy.base import Answer, NotAnswered, Policy, QueueFull, Runtime
 from positronic.utils import check_positive_int
 
 P = ParamSpec('P')
@@ -298,6 +302,10 @@ class Executor(Runtime):
         self._answers: set[_UnchargedAnswer[Any]] = set()
         self._metadata: dict[str, Any] = {}
         self._observed_ns: int | None = None
+        # The frames that the host set for the policy.
+        self.frames: dict[str, EEFrame] = {}
+        # The number of calls of each name that ``run_policy`` made on this runtime.
+        self.calls: Counter[str] = Counter()
 
     def set_metadata(self, name: str, value: Any) -> None:
         self._metadata[name] = deepcopy(value)
@@ -454,3 +462,15 @@ class Executor(Runtime):
         for answer in self._answers:
             answer.discard()
         self._answers.clear()
+
+
+def policy_frames(policy: Policy, runtime: Executor) -> dict[str, EEFrame]:
+    """The frames that ``policy`` states. Call it after ``runtime.start(policy)``, before the first observation.
+
+    The policy states its frames as ``EE_FRAMES`` in ``meta()``, or its run writes them to ``runtime`` as it
+    starts, as a remote run does once its session opens. Raise when both state the frame of one pose signal.
+    """
+    stated, recorded = ee_frames(policy.meta()), ee_frames(runtime.metadata_snapshot())
+    if both := stated.keys() & recorded.keys():
+        raise ValueError(f'Only one component of the policy may state the {EE_FRAMES} of {sorted(both)}')
+    return stated | recorded

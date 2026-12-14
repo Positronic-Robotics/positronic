@@ -36,11 +36,13 @@ NEEDS = 'needs'
 
 # The reserved field of a result element that holds the ``PolicyEnd`` that ends the run.
 END = 'end'
-# The reserved fields of a command element that hold a ``help.Help`` of a base and a ``help.AnswerPress`` of a manager.
+# The reserved fields of a command element that hold a ``help.Help`` and a ``help.Withdraw`` of a base, and a
+# ``help.AnswerPress`` of a manager.
 HELP = 'help'
+WITHDRAW = 'withdraw'
 ANSWER = 'answer'
 # An element that holds only reserved fields has no action.
-RESERVED_FIELDS = frozenset({END, HELP, ANSWER})
+RESERVED_FIELDS = frozenset({END, HELP, WITHDRAW, ANSWER})
 
 POLICY_META = 'inference.policy'
 OUTPUT_PREFIX = 'policy.'
@@ -50,6 +52,9 @@ OBS_TIME_NS = 'obs_time_ns'
 SAMPLE_INDEX = 'sample_index'
 SKIPPED_SAMPLES = 'skipped_samples'
 CALL_ID = 'call_id'
+# The step output that names the call that sent the step, as f'{name}#{number}', where the number counts the calls of
+# the name that its caller made. A call inside a call joins the two with '/': 'pick#1/grasp#2'.
+CALL = 'call'
 CALL_TIMINGS = 'call_timings'
 ELAPSED_SEC = 'elapsed_sec'
 

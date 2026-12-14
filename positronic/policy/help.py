@@ -1,4 +1,5 @@
-"""The help request of a base, the answer press of a manager, the result that ends a request, and their state."""
+"""The help request of a base and its withdraw, the answer press of a manager, the result that ends a request, and their
+state."""
 
 from collections.abc import Mapping
 from enum import StrEnum
@@ -6,7 +7,7 @@ from typing import Any, ClassVar, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from positronic.policy.keys import ANSWER, HELP
+from positronic.policy.keys import ANSWER, HELP, WITHDRAW
 
 
 class _Value(BaseModel):
@@ -43,6 +44,13 @@ class Help(_FieldValue):
     reason: str
 
 
+class Withdraw(_FieldValue):
+    """The withdraw of a request by its base. ``n`` is the number of the request that it withdraws."""
+
+    FIELD = WITHDRAW
+    n: int = Field(ge=1)
+
+
 class HelpAnswer(StrEnum):
     YES = 'yes'
     NO = 'no'
@@ -59,10 +67,11 @@ class AnswerPress(_FieldValue):
 
 
 class HelpOutcome(StrEnum):
-    """How a request ended: the manager answered it, or the manager drove and handed back."""
+    """How a request ended: the manager answered it, the manager drove and handed back, or the base withdrew it."""
 
     ANSWERED = 'answered'
     HANDED_BACK = 'handed_back'
+    WITHDRAWN = 'withdrawn'
 
 
 class WaitingHelp(_Value):
@@ -131,3 +140,10 @@ class Requests:
     def hand_back(self) -> HelpResult | None:
         """End the request that waits, because the manager drove and handed back."""
         return self._end(HelpOutcome.HANDED_BACK, None)
+
+    def withdraw(self, n: int) -> HelpResult | None:
+        """End the request that waits when ``n`` is its number, because its base withdrew it. A withdraw of another
+        request ends nothing."""
+        if self.waiting is None or self.waiting.n != n:
+            return None
+        return self._end(HelpOutcome.WITHDRAWN, None)

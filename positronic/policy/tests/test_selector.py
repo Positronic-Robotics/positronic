@@ -461,9 +461,10 @@ def test_a_request_holds_the_rig_until_an_answer_press_that_does_not_take_over(r
         assert run.send({}) == Step({}, 10, {SOURCE: control.NO_SOURCE})
         assert run.send({}) == Step({}, 10, {SOURCE: 'model', ANSWER: result.model_dump_json()})
         assert run.send({}) == Step({}, 10, {SOURCE: 'model'})
-    waits = {control.CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
-    answered = {control.CONTROL_LAST_HELP_ANSWER: result.model_dump_json()}
-    assert model.seen == person.seen == [{}, {}, waits, waits, answered]
+    helpers = {control.CONTROL_HAS_HELPER: True}
+    waits = {**helpers, control.CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
+    answered = {**helpers, control.CONTROL_LAST_HELP_ANSWER: result.model_dump_json()}
+    assert model.seen == person.seen == [helpers, helpers, waits, waits, answered]
 
 
 def test_a_hand_back_ends_a_request_and_a_new_request_at_once_holds_again(runtime):
