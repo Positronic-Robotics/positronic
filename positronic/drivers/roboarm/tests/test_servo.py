@@ -338,6 +338,18 @@ def test_a_tick_later_than_the_catch_up_plans_again_from_rest_at_the_joints_sent
     assert np.max(np.abs(out.q - moving.q)) <= 0.5 * ACCEL * CATCH_UP_S**2 + 1e-12
 
 
+def test_a_tick_at_the_time_of_the_last_send_keeps_the_joints_sent_and_their_speed():
+    servo = _servo()
+    target = _moved(servo, (0.0, 0.3, 0.0))
+    moving = _stream(servo, target, 0.3)[-1]
+    assert np.max(np.abs(moving.dq)) > 0.5, 'the arm was not at speed'
+    servo.aim(target, 0.3)
+    again = servo.step(0.3)
+    assert again.elapsed == 0.0
+    np.testing.assert_array_equal(again.q, moving.q)
+    np.testing.assert_array_equal(again.dq, moving.dq)
+
+
 def test_a_stream_that_stops_brings_the_arm_to_rest_on_the_last_target_without_passing_it():
     servo = _servo(hold_after_s=0.3)
     target = _moved(servo, (0.0, 0.3, 0.0))

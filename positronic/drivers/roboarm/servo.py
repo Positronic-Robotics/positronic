@@ -319,14 +319,14 @@ class Servo:
         if now - sent.at > (catch_up := self.arm.max_catch_up_s):
             rest = np.zeros(self._dofs)
             sent = self._sent = _Sent(sent.q, rest, rest, now - catch_up)
-        dt = max(now - sent.at, 1e-4)
+        dt = now - sent.at
         if self._target is None or now - self._aimed_at > self.tuning.hold_after_s:
             limits = Limit.HELD
         else:
             target, limits = self._clamped(self._target, self.fk(self._ik))
             limits |= self._ik_step(target, dt, past_reach=bool(limits & Limit.OUT_OF_REACH))
         goal = self._ik if guard is None else guard(sent.q, self._ik)
-        q, dq, ddq = self._plan(sent, goal, dt)
+        q, dq, ddq = self._plan(sent, goal, dt) if dt > 0 else (sent.q, sent.dq, sent.ddq)
         return ServoOutput(q, dq, ddq, goal, limits, dt)
 
     def _state_at(

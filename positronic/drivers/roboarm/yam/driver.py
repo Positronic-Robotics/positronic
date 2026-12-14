@@ -716,6 +716,12 @@ class _Arm(DriverRun[command.CommandType]):
         low, high = self._step_range(sent, step, cap)
         return self._obstacle_check.clear_step(sent, self._measured_joints, step, rate, low, high, cap is None)
 
+    def _capped_turns(self, cap: _Cap) -> tuple[np.ndarray, np.ndarray]:
+        """The least and the most turn of each joint in a step of ``cap`` whose mean speed changes from ``cap.speed``
+        within the acceleration cap."""
+        coast, change = cap.speed * cap.elapsed, self._stream.max_joint_accel_rad_s2 * cap.elapsed**2
+        return coast - change, coast + change
+
     def _step_range(self, sent: np.ndarray, step: np.ndarray, cap: _Cap | None) -> tuple[np.ndarray, np.ndarray]:
         """The least and the most turn of each joint in the step from ``sent`` that ``_kept_clear`` gives: within the
         joint range, or no farther out of it than ``step``, and within the acceleration ``cap``."""
@@ -728,9 +734,9 @@ class _Arm(DriverRun[command.CommandType]):
             # Each joint changes its speed within the cap, can stop at its limits within it, and turns no farther than
             # the farthest joint of ``step``, as ``step`` does
             farthest, elapsed = float(np.max(np.abs(step))), cap.elapsed
-            coast, change = cap.speed * elapsed, self._stream.max_joint_accel_rad_s2 * elapsed**2
-            least = np.maximum(coast - change, -self._stop_speed(sent - lower, elapsed) * elapsed)
-            most = np.minimum(coast + change, self._stop_speed(upper - sent, elapsed) * elapsed)
+            least, most = self._capped_turns(cap)
+            least = np.maximum(least, -self._stop_speed(sent - lower, elapsed) * elapsed)
+            most = np.minimum(most, self._stop_speed(upper - sent, elapsed) * elapsed)
             least, most = np.maximum(least, -farthest), np.minimum(most, farthest)
             low, high = np.maximum(low, np.minimum(least, step)), np.minimum(high, np.maximum(most, step))
         return low, high
@@ -894,10 +900,13 @@ class _Arm(DriverRun[command.CommandType]):
         # A step that covers less than the time since the joints sent follows a stall, and starts from rest
         stalled = now - self._sent_at > out.elapsed
         cap = _Cap(np.zeros_like(self._stream_speeds) if stalled else self._stream_speeds, out.elapsed)
-        self.command_target(out.q, grip, receipt, cap, goal=out.goal)
+        # The plan keeps the acceleration cap at each instant. A mean speed over a short tick after a long one can still
+        # change by more than the cap allows in the short tick
+        joints = np.clip(out.q - sent, *self._capped_turns(cap)) + sent
+        self.command_target(joints, grip, receipt, cap, goal=out.goal)
         taken = cast(Setpoint, self._setpoint).q
         servo.record_sent(taken, out, now)
-        self._stream_speeds = (taken - sent) / out.elapsed
+        self._stream_speeds = (taken - sent) / out.elapsed if out.elapsed > 0 else cap.speed
         self._servo_streaming, self._ramping, self._ramped, self._sent_at = True, True, True, now
 
     def _followed_joints(
