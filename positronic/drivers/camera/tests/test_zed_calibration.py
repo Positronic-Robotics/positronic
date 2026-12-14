@@ -8,6 +8,7 @@ import pytest
 
 from positronic.drivers.camera.zed_calibration import (
     BT601_FULL,
+    BT601_LIMITED,
     DEFAULT_RECTIFICATION,
     CameraMatrix,
     DistortionModel,
@@ -226,7 +227,7 @@ def test_the_yuv_of_zeros_is_the_colour_that_the_sdk_gives_it():
 
 
 def test_limited_range_black_and_white_are_rgb_black_and_white():
-    affine = YuvToRgb().affine()
+    affine = BT601_LIMITED.affine()
 
     assert cv2.transform(_yuv(16, 128, 128), affine)[0, 0].tolist() == [0, 0, 0]
     assert cv2.transform(_yuv(235, 128, 128), affine)[0, 0].tolist() == [255, 255, 255]
@@ -240,11 +241,11 @@ def test_full_range_bt601_keeps_grey_and_white_and_gives_the_yuv_of_zeros_the_co
     assert cv2.transform(_yuv(0, 0, 0), affine)[0, 0].tolist() == [0, 135, 0]
 
 
-def test_the_default_conversion_is_opencvs_within_one_level_where_y_is_not_below_16():
+def test_limited_range_bt601_is_opencvs_within_one_level_where_y_is_not_below_16():
     rng = np.random.default_rng(0)
     yuyv = rng.integers(16, 256, size=(48, 64, 2), dtype=np.uint8)
 
-    ours = cv2.transform(yuyv_to_yuv(yuyv), YuvToRgb().affine()).astype(int)
+    ours = cv2.transform(yuyv_to_yuv(yuyv), BT601_LIMITED.affine()).astype(int)
     opencv = cv2.cvtColor(yuyv, cv2.COLOR_YUV2RGB_YUYV).astype(int)
 
     assert np.abs(ours - opencv).max() <= 1

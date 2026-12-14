@@ -19,7 +19,7 @@ from positronic.drivers.camera.linux_video import (
 from positronic.drivers.camera.usb import device_with_serial, parent_device, port_peer, vendor_id
 from positronic.drivers.camera.zed_calibration import (
     BORDER_RGB,
-    BT601_LIMITED,
+    BT601_FULL,
     DEFAULT_RECTIFICATION,
     SDK_CALIBRATION_DIR,
     Rectification,
@@ -93,7 +93,7 @@ class ZedUvcCamera(V4l2Camera):
         resolution: Resolution = Resolution.HD720,
         calibration_dir: Path = SDK_CALIBRATION_DIR,
         rectification: Rectification = DEFAULT_RECTIFICATION,
-        colour: YuvToRgb = BT601_LIMITED,
+        colour: YuvToRgb = BT601_FULL,
         controls: tuple[tuple[str | int, int], ...] = ZED_SDK_IMAGE_SETTINGS,
         gamma_preset: int | None = SDK_GAMMA_PRESET,
         border_rgb: tuple[int, int, int] = BORDER_RGB,
