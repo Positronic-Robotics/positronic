@@ -157,7 +157,7 @@ def test_a_png_of_the_sdk_unrectified_view_reads_back_as_the_yuv_of_the_raw_fram
 def _exact_matches(path: Path, model: DistortionModel) -> tuple[np.ndarray, np.ndarray]:
     """Raw and SDK points of rays of the left sensor, projected forward with the lens model, up to the image edge."""
     calibration = read_calibration(path, HD720, model=model)
-    rotation, camera = rectified_left(calibration, Rectification(model=model))
+    rotation, camera = rectified_left(calibration, Rectification(model=model, stereo=StereoReading.AS_READ))
     x, y = np.meshgrid(np.linspace(-1.5, 1.5, 61), np.linspace(-1.0, 1.0, 41))
     rays = np.stack([x.ravel(), y.ravel(), np.ones(x.size)], axis=1)
     lens = calibration.left
