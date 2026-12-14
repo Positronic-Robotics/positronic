@@ -396,7 +396,7 @@ class _Model:
 
 
 def _play(
-    latency_ns: int, duration_ns: int = 3_000_000_000, *, last_command: bool = False
+    latency_ns: int, duration_ns: int = 3_000_000_000, *, last_command: bool = False, chunked: bool = False
 ) -> tuple[list[tuple[int, Any]], _Model]:
     """The command that the arm holds after each millisecond, while the rig runs the stack that a session declares.
 
@@ -407,7 +407,7 @@ def _play(
     model = _Model(runtime, latency_ns)
     runtime.submit = model.submit
     runtime.has_ready_answers = model.has_ready_answers
-    local = server.pipeline(crop='none', last_command=last_command).local
+    local = server.pipeline(crop='none', last_command=last_command, chunked=chunked).local
     run = runtime.start(spec.from_spec(local.to_spec()), lambda obs: [])
     emitted: dict[int, Any] = {}
     try:
@@ -538,6 +538,44 @@ def test_without_the_last_command_the_client_sends_no_plan():
     _, model = _play(ROUND_TRIP_NS)
 
     assert model.plans == [None] * len(model.plans)
+
+
+def test_a_chunked_arm_plays_each_chunk_from_its_first_action_after_the_old_one():
+    emitted, _ = _play(ROUND_TRIP_NS, last_command=True, chunked=True)
+
+    played = [command for _, command in emitted]
+    chunks = len(played) // server.ACTIONS_PER_REQUEST
+    assert chunks >= 3
+    assert played[: chunks * server.ACTIONS_PER_REQUEST] == [
+        (call, index) for call in range(chunks) for index in range(server.ACTIONS_PER_REQUEST)
+    ]
+
+
+def test_each_chunked_request_sends_the_last_old_command_that_the_arm_holds_until_the_answer():
+    emitted, model = _play(ROUND_TRIP_NS, last_command=True, chunked=True)
+
+    times = [time for time, _ in emitted]
+    later = list(enumerate(zip(model.observed_ns, model.plans, strict=True)))[1:]
+    assert len(later) >= 3
+    for call, (observed_ns, plan) in later:
+        held = emitted[bisect.bisect_right(times, observed_ns) - 1][1]
+        assert held == (call - 1, server.ACTIONS_PER_REQUEST - 1)
+        assert plan[policy_keys.RTC.PREFIX_ACTIONS][0] == {MOTOR: held}
+        first_new = next(time for time, (c, _) in emitted if c == call)
+        assert emitted[bisect.bisect_right(times, first_new) - 2][1] == held
+
+
+def test_the_chunked_command_runs_the_last_command_pipeline_with_the_chunked_schedule():
+    command = server.COMMANDS['abc11_last_command_chunked'].kwargs
+    expected = server.pipeline(crop='none', last_command=True, chunked=True).local.to_spec()
+
+    assert command['pipeline'](crop='none').local.to_spec() == expected
+    assert command['model'].kwargs == server.COMMANDS['abc11_last_command'].kwargs['model'].kwargs
+
+
+def test_a_committed_prefix_is_refused_with_the_chunked_schedule():
+    with pytest.raises(ValueError, match='committed prefix needs the RTC schedule'):
+        server.pipeline(crop='none', last_command=True, committed_prefix=True, chunked=True)
 
 
 def test_the_committed_length_covers_the_longest_recent_call_in_actions():
