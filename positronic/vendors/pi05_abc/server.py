@@ -15,6 +15,9 @@ Commands
                `abc11_last_command` for a checkpoint trained with a committed prefix of up to 20 actions. Each chunk
                starts with the planned commands that the arm plays while the policy computes. It needs a fork with the
                server flag `--action-prefix`.
+  abc11_last_command_chunked
+               `abc11_last_command` with the chunked schedule: each chunk plays from its first action after the old
+               one ends, so it starts from the command that the arm holds.
 
 Usage
   python -m positronic.vendors.pi05_abc.server <command> --model.checkpoint=<checkpoint dir> --model.fork=<fork>
@@ -43,7 +46,7 @@ from positronic.policy import Sequential
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs
 from positronic.policy.codecs import ACTION, ResizeMode, TransformImages
-from positronic.policy.processors import ConstantDuration, RTCSchedule, TrajectoryPlayer
+from positronic.policy.processors import ChunkedSchedule, ConstantDuration, RTCSchedule, TrajectoryPlayer
 from positronic.vendors import pi05_abc
 from positronic.vendors.pi05_abc import codecs
 
@@ -71,6 +74,10 @@ LAST_COMMAND_KEY = f'{FLATTEN_PREFIX}last_command'
 PREALLOCATE_ENV = 'XLA_PYTHON_CLIENT_PREALLOCATE'
 # The client asks for a chunk once per this many actions, as often as the author's evaluation asks.
 ACTIONS_PER_REQUEST = 15
+# The chunked schedule asks for the next chunk one action period before the old chunk ends. The observation then falls
+# in the period of the last old action, so the plan still holds the command that the arm keeps until the answer. With
+# no lead the plan has ended at the observation, and the last command is the measured state.
+CHUNKED_REQUEST_LEAD_SEC = 1 / codecs.FPS
 # The fork's config trained with a committed prefix of 0 to 20 actions, and that largest prefix.
 RTC_CONFIG = 'pi05_abc130k_last_command_and_measured_rtc'
 RTC_MAX_DELAY = 20
@@ -245,9 +252,10 @@ def pi05_abc_model(
     last_command=False,
     committed_prefix=False,
     any_task=True,
+    chunked=False,
 )
 def pipeline(
-    crop: str, prompts: dict[str, str], last_command: bool, committed_prefix: bool, any_task: bool
+    crop: str, prompts: dict[str, str], last_command: bool, committed_prefix: bool, any_task: bool, chunked: bool
 ) -> PolicyDeployment:
     """The views cropped by the set `crop` of `codecs.CROPS`, which a session sets in its URL query, and the prompt of
     each task instruction in `prompts`. A task instruction with no prompt goes as its own prompt, or with `any_task`
@@ -256,8 +264,11 @@ def pipeline(
     arms got. With `committed_prefix`, each request also holds the plan after the held command and the durations of
     the completed calls.
 
-    The client asks for a chunk once per `ACTIONS_PER_REQUEST` actions. The README tells how a new chunk joins the old
-    one."""
+    The client asks for a chunk once per `ACTIONS_PER_REQUEST` actions. With `chunked`, the arm plays each chunk from
+    its first action after the old one ends, and waits for the answer at the last old command. The README tells how a
+    new chunk joins the old one."""
+    if chunked and committed_prefix:
+        raise ValueError('A committed prefix needs the RTC schedule: a chunked arm plays no old action during a call')
     try:
         crop_set = codecs.Crop(crop)
     except ValueError:
@@ -267,7 +278,7 @@ def pipeline(
     upload_size = (2 * width, 2 * height) if crops else codecs.VIEW_SIZE
     schedule = Sequential(
         TrajectoryPlayer(plan_key=policy_keys.PLAN if last_command else None, replan_on_error=True),
-        RTCSchedule(codecs.FPS, call_after_sec=ACTIONS_PER_REQUEST / codecs.FPS, latency_estimate=ConstantDuration()),
+        _inference_schedule(chunked),
     )
     return PolicyDeployment(
         Sequential(schedule, TransformImages(*upload_size, mode=ResizeMode.BOUND)),
@@ -280,6 +291,18 @@ def pipeline(
         ).instantiate(),
     )
 
+
+def _inference_schedule(chunked: bool) -> ChunkedSchedule | RTCSchedule:
+    chunk_sec = ACTIONS_PER_REQUEST / codecs.FPS
+    if chunked:
+        lead = ConstantDuration(CHUNKED_REQUEST_LEAD_SEC)
+        return ChunkedSchedule(codecs.FPS, horizon_sec=chunk_sec, inference_lead=lead)
+    return RTCSchedule(codecs.FPS, call_after_sec=chunk_sec, latency_estimate=ConstantDuration())
+
+
+last_command_model = pi05_abc_model.override(
+    config_name=LAST_COMMAND_CONFIG, norm_stats=ABC11_LAST_COMMAND_NORM_STATS, last_command=True
+)
 
 COMMANDS = {
     'bottles_16k': serve.override(model=pi05_abc_model, pipeline=pipeline),
@@ -296,10 +319,11 @@ COMMANDS = {
         pipeline=pipeline.override(prompts=codecs.ABC15_PROMPTS),
     ),
     'abc11_last_command': serve.override(
-        model=pi05_abc_model.override(
-            config_name=LAST_COMMAND_CONFIG, norm_stats=ABC11_LAST_COMMAND_NORM_STATS, last_command=True
-        ),
-        pipeline=pipeline.override(prompts=codecs.ABC11_PROMPTS, last_command=True),
+        model=last_command_model, pipeline=pipeline.override(prompts=codecs.ABC11_PROMPTS, last_command=True)
+    ),
+    'abc11_last_command_chunked': serve.override(
+        model=last_command_model,
+        pipeline=pipeline.override(prompts=codecs.ABC11_PROMPTS, last_command=True, chunked=True),
     ),
     'abc11_last_command_rtc': serve.override(
         model=pi05_abc_model.override(
