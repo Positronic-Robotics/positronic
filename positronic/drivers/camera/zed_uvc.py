@@ -2,14 +2,17 @@ import errno
 import logging
 import os
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
+from pydantic import TypeAdapter
 
 import pimm
 from positronic.drivers import vendor_import
-from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME
+from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME, ZedDriver
 from positronic.drivers.camera.linux_video import (
     # `linux_video` takes these from `linuxpy`, which the type check venv does not install.
     Device,  # pyright: ignore[reportAttributeAccessIssue]
@@ -30,12 +33,15 @@ from positronic.drivers.camera.zed_calibration import (
     BT601_FULL,
     DEFAULT_RECTIFICATION,
     SDK_CALIBRATION_DIR,
+    Array,
     Rectification,
     Resolution,
+    StereoCalibration,
     YuvToRgb,
     calibration_file,
     read_calibration,
     rectification_maps,
+    rectified_left,
     yuyv_to_yuv,
 )
 from positronic.drivers.camera.zed_isp import GAMMA_PRESETS, ZedRegisters
@@ -139,6 +145,24 @@ def video_node(serial: int) -> Path:
     )
 
 
+@dataclass(frozen=True)
+class ZedUvcMeta:
+    """What shapes each image of a `ZedUvcCamera`: its stream, its image settings, the factory calibration, the
+    rectification with the camera matrix of the image, and the colour conversion."""
+
+    driver: ZedDriver = field(default=ZedDriver.UVC, init=False)
+    serial: int
+    resolution: Resolution
+    fps: int
+    controls: tuple[tuple[str | int, int], ...]
+    gamma_preset: int | None
+    calibration: StereoCalibration
+    rectification: Rectification
+    camera_matrix: Array
+    colour: YuvToRgb
+    border_rgb: tuple[int, int, int]
+
+
 class ZedUvcCamera(V4l2Camera):
     """A ZED stereo camera in plain USB video mode, which needs no ZED SDK and no GPU.
 
@@ -173,6 +197,7 @@ class ZedUvcCamera(V4l2Camera):
         self.rectification = rectification
         self.colour = colour
         self.sharpening = sharpening
+        self.border_rgb = border_rgb
         # Built in `run`, so the instance stays small to pickle.
         self._maps: tuple[np.ndarray, np.ndarray] | None = None
         self._yuv_to_rgb = colour.affine()
@@ -180,6 +205,24 @@ class ZedUvcCamera(V4l2Camera):
             [[0, -sharpening, 0], [-sharpening, 1 + 4 * sharpening, -sharpening], [0, -sharpening, 0]], np.float32
         )
         self._border_yuv = colour.yuv_of(border_rgb)
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        """The `ZedUvcMeta` of this camera, as JSON values."""
+        _, camera_matrix = rectified_left(self.calibration, self.rectification)
+        meta = ZedUvcMeta(
+            serial=self.serial,
+            resolution=self.calibration.resolution,
+            fps=self.fps,
+            controls=self.controls,
+            gamma_preset=self.gamma_preset,
+            calibration=self.calibration,
+            rectification=self.rectification,
+            camera_matrix=camera_matrix,
+            colour=self.colour,
+            border_rgb=self.border_rgb,
+        )
+        return TypeAdapter(ZedUvcMeta).dump_python(meta, mode='json')
 
     def _device_node(self) -> Path:
         return video_node(self.serial)
