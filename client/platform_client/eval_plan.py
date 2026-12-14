@@ -39,9 +39,6 @@ def _require_unique_names(names: list[str], whose: str) -> None:
         raise ValueError(f'{whose} names {", ".join(repeated)} more than once; each entry names one')
 
 
-KitObjectName = Annotated[str, Field(min_length=1)]
-
-
 class Clutter(BaseModel):
     """How much of the rest of the object kit a run draws onto the table.
 
@@ -88,7 +85,7 @@ class Cascade(BaseModel):
     clutter: Clutter | None = None
     # Kit objects, by their kit names, that go on the table of each run beside the task's own. The draw adds the
     # `clutter` count on top of them.
-    clutter_objects: list[KitObjectName] | None = Field(default=None, min_length=1)
+    clutter_objects: list[Annotated[str, Field(min_length=1)]] | None = Field(default=None, min_length=1)
     # Later plans of the organization with this seed replay the sides recorded for a task, and the table recorded for
     # a task and the `clutter` block the plan states, or none; another block draws its own table (`README.md`).
     scene_seed: str | None = Field(default=None, min_length=1)
