@@ -1,4 +1,5 @@
 import os
+from enum import StrEnum
 
 import configuronic as cfn
 
@@ -38,6 +39,15 @@ def zed(**kwargs):
 FRANKA_WRIST_ZED_SERIAL_ENV = 'FRANKA_WRIST_ZED_SERIAL'
 FRANKA_LEFT_ZED_SERIAL_ENV = 'FRANKA_LEFT_ZED_SERIAL'
 FRANKA_RIGHT_ZED_SERIAL_ENV = 'FRANKA_RIGHT_ZED_SERIAL'
+# The rig's environment also names the driver of its ZED cameras. Unset is the ZED SDK.
+FRANKA_ZED_DRIVER_ENV = 'FRANKA_ZED_DRIVER'
+
+
+class ZedDriver(StrEnum):
+    """The driver of a ZED camera: the ZED SDK, or plain USB video for a host with no NVIDIA GPU."""
+
+    SDK = 'sdk'
+    UVC = 'uvc'
 
 
 def _serial_from_env(serial_env: str, serial_name: str) -> str:
@@ -55,11 +65,37 @@ def _serial_from_env(serial_env: str, serial_name: str) -> str:
 
 @cfn.config()
 def zed_from_env(serial_env: str, **kwargs):
-    """A ZED camera whose serial number is the value of the environment variable `serial_env`."""
-    serial = _serial_from_env(serial_env, 'serial number of the ZED camera')
+    """A ZED camera whose serial number is the value of the environment variable `serial_env`, run by the driver
+    that `FRANKA_ZED_DRIVER_ENV` names."""
+
+    def uvc_camera(
+        serial: int, view: str = 'left', resolution: str = 'hd720', fps: int = 30, image_enhancement: bool = False
+    ):
+        """The plain USB video driver of a ZED, for the stream arguments of the SDK driver that it can serve."""
+        if view != 'left' or image_enhancement:
+            raise ValueError(
+                f'The plain USB video driver of a ZED sends the left view with no image enhancement, '
+                f'not view={view!r} and image_enhancement={image_enhancement!r}'
+            )
+        from positronic.drivers.camera.zed_calibration import Resolution
+        from positronic.drivers.camera.zed_uvc import ZedUvcCamera
+
+        return ZedUvcCamera(serial, fps=fps, resolution=Resolution(resolution))
+
+    serial = int(_serial_from_env(serial_env, 'serial number of the ZED camera'))
+    value = os.environ.get(FRANKA_ZED_DRIVER_ENV, ZedDriver.SDK.value)
+    try:
+        driver = ZedDriver(value)
+    except ValueError:
+        names = ', '.join(member.value for member in ZedDriver)
+        raise RuntimeError(
+            f'{FRANKA_ZED_DRIVER_ENV} is {value!r}. Set it to one of {names}, or leave it unset for the ZED SDK.'
+        ) from None
+    if driver is ZedDriver.UVC:
+        return uvc_camera(serial, **kwargs)
     from positronic.drivers.camera.zed import SLCamera
 
-    return SLCamera(serial_number=int(serial), **kwargs)
+    return SLCamera(serial_number=serial, **kwargs)
 
 
 zed_m = zed_from_env.override(serial_env=FRANKA_WRIST_ZED_SERIAL_ENV)
