@@ -468,6 +468,15 @@ def test_a_set_border_colour_is_the_colour_of_a_pixel_that_no_sensor_pixel_reach
     assert np.abs(image[0, 0].astype(int) - np.array(border)).max() <= 2
 
 
+def test_the_default_colour_conversion_is_bt601_in_full_range_as_the_zed_sdk_converts(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 100, 160, 90))
+
+    image = _first_image(camera)
+
+    # R = Y + 1.402 (V - 128), G = Y - 0.344 (U - 128) - 0.714 (V - 128), B = Y + 1.772 (U - 128)
+    assert image[HEIGHT // 2, WIDTH // 2].tolist() == [47, 116, 157]
+
+
 def test_a_frame_of_another_size_is_dropped_and_the_camera_holds_a_fault_after_the_first_frame_wait(monkeypatch):
     camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, WIDTH, 128, 128, 128), size=(WIDTH, HEIGHT))
     clock, frames = MockClock(), RecordingEmitter()
