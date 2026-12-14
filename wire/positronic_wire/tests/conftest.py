@@ -8,9 +8,10 @@ import pytest
 _PROXY_VARIABLES = ('ws_proxy', 'wss_proxy', 'socks_proxy', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def no_proxy_named(monkeypatch) -> None:
-    """An environment that names no proxy and exempts no host."""
+    """An environment that names no proxy and exempts no host. Each wire test runs in it, so a proxy that the runner
+    names does not carry the dials of a test. A test that needs a proxy names one itself."""
     for variable in _PROXY_VARIABLES:
         monkeypatch.delenv(variable, raising=False)
         monkeypatch.delenv(variable.upper(), raising=False)
