@@ -12,6 +12,7 @@ code is the fork [yam-abc-reproduce](https://github.com/ninghaolu/yam-abc-reprod
 | `abc11_30k` | A full fine-tune of `pi05_abc130k` from the pi0.5 base on the real data of eleven tasks, step 29999 (a local directory) | the four tasks of `abc4_30k`, unload the plates from the dish rack, load the cups into the dish rack, put the screwdriver in the bin, place and organize the fake fruits in the fruit bowl, build the wood block tower, place the snacks into the paper bag, take the snacks out of the paper bag | `assets/abc11_yam/norm_stats.json` |
 | `abc15_30k` | A full fine-tune of `pi05_abc130k` from the pi0.5 base on the real data of fifteen tasks, step 29999 (a local directory) | the eleven tasks of `abc11_30k`, unload the cups from the dish rack, set the dinner table for one person, turn the large container upside down, unscrew the bottle caps | `assets/abc15_yam/norm_stats.json` |
 | `abc11_last_command` | A fine-tune of `pi05_abc130k_last_command_and_measured` on the real data of ABC, with the norm stats of `abc11_30k` (a local directory) | the tasks of `abc11_30k` | `assets/abc11_yam_last_command_and_measured/norm_stats.json` |
+| `abc11_last_command_chunked` | The checkpoint of `abc11_last_command`, with the chunked schedule | the tasks of `abc11_30k` | `assets/abc11_yam_last_command_and_measured/norm_stats.json` |
 | `abc11_last_command_rtc` | A fine-tune of `pi05_abc130k_last_command_and_measured_rtc` (a committed prefix of 0 to 20 actions) on the real data of ABC (a local directory) | the tasks of `abc11_30k` | `assets/abc11_yam_last_command_and_measured/norm_stats.json` |
 
 ## Licences
@@ -94,7 +95,7 @@ uv run --locked python -m positronic.vendors.pi05_abc.server bottles_16k \
     --model.checkpoint=<dir>/pi05-abc-130k-task-finetune-16000 --model.fork=<yam-abc-reproduce>
 ```
 
-`abc4_30k`, `abc11_30k`, `abc15_30k`, `abc11_last_command` and `abc11_last_command_rtc` need these files of their checkpoint directory:
+`abc4_30k`, `abc11_30k`, `abc15_30k`, `abc11_last_command`, `abc11_last_command_chunked` and `abc11_last_command_rtc` need these files of their checkpoint directory:
 `params/`, the norm stats of the table above and `_CHECKPOINT_METADATA`. The training state is not necessary.
 
 ## The last command as the state
@@ -112,6 +113,14 @@ joint range of the YAM model, and sends the state as it is. The arm stops at tha
 action relative to the last command, so a held command past the range moves each later chunk farther from the arm. The
 author's server passes `last_command` to the model with its flag `--last-command-key`, which the fork's server at
 commit `e0aedd27` does not have. Serve the command from a fork commit whose server has the flag.
+
+The model gets no plan after the held command, so a new chunk starts from the command that the arm held at the
+observation. With the schedule of the other commands, the arm switches to the new chunk at the action that is due when
+the answer arrives, after the old chunk moved on. The new chunk does not continue the old one, so the command jumps at
+the join. `abc11_last_command_chunked` serves the same checkpoint with the chunked schedule. The client asks for the
+next chunk one action before the old chunk ends, so the last command is the last old command. The arm keeps that
+command until the answer arrives, and then plays the new chunk from its first action. Each join then starts from the
+command that the model got. The cost is a stop of one round trip at each join, once per 15 actions.
 
 ## A committed prefix
 
