@@ -79,15 +79,22 @@ class EpisodeLog:
 
     @property
     def dropped(self) -> dict[str, int]:
-        """The count of the values that a full queue dropped, by series."""
-        with self._lock:  # one copy of a counter with an entry per series
-            return dict(self._dropped)
+        """The count of the values that a full queue dropped, by series. Read it after ``close``."""
+        return self._final(self._dropped)
 
     @property
     def rejected(self) -> dict[str, int]:
-        """The count of the values that the log or the writer refused, by series."""
-        with self._lock:  # one copy of a counter with an entry per series
-            return dict(self._rejected)
+        """The count of the values that the log or the writer refused, by series. Read it after ``close``.
+
+        ``drain`` still counts the values that the writer refuses, so read it on the thread that drains.
+        """
+        return self._final(self._rejected)
+
+    def _final(self, counts: Counter[str]) -> dict[str, int]:
+        # After close no put changes a count, so the copy takes no lock.
+        if not self._closed:
+            raise RuntimeError('The policy log counts its losses until it closes')
+        return dict(counts)
 
     def put(self, name: str, value: Any) -> None:
         """Queue ``value`` as the next value of the series ``name``, or of ``<name>.<key>`` for each mapping key.
@@ -98,28 +105,47 @@ class EpisodeLog:
             leaves = {f'{name}.{key}': leaf for key, leaf in value.items()}
         else:
             leaves = {name: value}
-        kept = {
-            series: (leaf.copy() if isinstance(leaf, np.ndarray) else leaf, size)
-            for series, leaf in leaves.items()
-            if (size := _queued_bytes(leaf)) is not None
-        }
-        refused = [series for series in leaves if series not in kept]
-        with self._lock:  # one clock read, then at most MAX_KEYS counter updates or appends
-            closed = self._closed
-            if not closed:
-                now = self._stamp()
-                self._rejected.update(refused)
-                for series, (leaf, size) in kept.items():
-                    if self._bytes + size > self._max_bytes:
-                        self._dropped[series] += 1
-                    else:
-                        self._queue.append(_Entry(series, leaf, now, size))
-                        self._bytes += size
-        if closed:
+        sizes = {series: _queued_bytes(leaf) for series, leaf in leaves.items()}
+        reserved = self._reserve(sizes)
+        if reserved is None:
             self._report_loss(name)
             return
-        for series in refused:
-            self._report_reject(series, f'the log keeps no such {type(leaves[series]).__name__}')
+        for series, size in sizes.items():
+            if size is None:
+                self._report_reject(series, f'the log keeps no such {type(leaves[series]).__name__}')
+        # Only a value with reserved bytes is copied, so the copies stay inside the bound of the queue.
+        kept = [
+            (series, leaf.copy() if isinstance(leaf := leaves[series], np.ndarray) else leaf, size)
+            for series, size in reserved.items()
+        ]
+        if kept and not self._append(kept):
+            self._report_loss(name)
+
+    def _reserve(self, sizes: Mapping[str, int | None]) -> dict[str, int] | None:
+        """Count each refused and each dropped value, and reserve queue bytes for the rest. ``None`` after ``close``."""
+        with self._lock:  # at most MAX_KEYS counter updates or reservations
+            if self._closed:
+                return None
+            reserved = {}
+            for series, size in sizes.items():
+                if size is None:
+                    self._rejected[series] += 1
+                elif self._bytes + size > self._max_bytes:
+                    self._dropped[series] += 1
+                else:
+                    reserved[series] = size
+                    self._bytes += size
+            return reserved
+
+    def _append(self, kept: list[tuple[str, Any, int]]) -> bool:
+        """Queue each ``(series, value, size)`` of ``kept`` with one stamp, or free their bytes after ``close``."""
+        with self._lock:  # one clock read, then at most MAX_KEYS appends
+            if self._closed:
+                self._bytes -= sum(size for _, _, size in kept)
+                return False
+            now = self._stamp()
+            self._queue.extend(_Entry(series, value, now, size) for series, value, size in kept)
+            return True
 
     def drain(self, write: Callable[[str, Any, Time], None], budget_ns: int | None = None) -> None:
         """Pass the queued values to ``write`` in their order, until the queue is empty or ``budget_ns`` has passed.

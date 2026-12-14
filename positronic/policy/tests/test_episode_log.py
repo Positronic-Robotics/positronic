@@ -45,11 +45,12 @@ def test_a_record_into_a_full_queue_returns_while_a_drain_writes_and_counts_a_dr
         record.join(timeout=10)
         assert not record.is_alive()
         assert drain.is_alive()
-        assert log.dropped == {'third': 1}
     finally:
         release.set()
         drain.join(timeout=10)
     assert len(log) == 0
+    log.close()
+    assert log.dropped == {'third': 1}
 
 
 def test_a_drain_stops_at_its_budget_and_the_next_drain_goes_on_in_order():
@@ -112,6 +113,7 @@ def test_a_value_that_the_log_keeps_no_type_of_is_rejected_and_the_other_keys_st
     with caplog.at_level(logging.ERROR):
         log.put('call', {'id': 1, 'bad': value})
         log.put('call', {'id': 2, 'bad': value})
+    log.close()
     assert log.rejected == {'call.bad': 2}
     assert [(series, value) for series, value, _ in _drained(log)] == [('call.id', 1), ('call.id', 2)]
     assert len([r for r in caplog.records if 'call.bad' in r.getMessage()]) == 1
@@ -121,6 +123,7 @@ def test_each_value_counts_its_entry_so_empty_values_fill_the_queue_too():
     log = EpisodeLog(Stamps(), max_bytes=2 * ENTRY_BYTES)
     for value in (b'', '', np.zeros(0)):
         log.put('empty', value)
+    log.close()
     assert len(log) == 2 and log.dropped == {'empty': 1}
 
 
@@ -128,6 +131,7 @@ def test_a_mapping_of_more_than_the_most_keys_is_rejected_as_one_value_of_its_na
     log = EpisodeLog(Stamps())
     log.put('wide', {str(key): key for key in range(MAX_KEYS + 1)})
     log.put('wide', {str(key): key for key in range(MAX_KEYS)})
+    log.close()
     assert log.rejected == {'wide': 1}
     assert len(log) == MAX_KEYS
 
@@ -145,6 +149,7 @@ def test_a_value_that_the_writer_refuses_is_rejected_and_the_drain_goes_on():
         written.append((series, value.shape if isinstance(value, np.ndarray) else value))
 
     log.drain(write)
+    log.close()
     assert written == [('chunk', (3,)), ('id', 1)]
     assert log.rejected == {'chunk': 1}
 
@@ -159,6 +164,39 @@ def test_a_record_after_close_is_lost_with_one_log_line_and_queued_values_still_
     assert [value for _, value, _ in _drained(log)] == [1]
     assert len(caplog.records) == 1
     assert log.dropped == {} and log.rejected == {}
+
+
+class CountedCopies(np.ndarray):
+    """An array that counts the copies of its class."""
+
+    copies = 0
+
+    def copy(self, *args, **kwargs):
+        type(self).copies += 1
+        return super().copy(*args, **kwargs)
+
+
+def test_only_a_value_that_the_queue_has_room_for_is_copied(monkeypatch):
+    monkeypatch.setattr(CountedCopies, 'copies', 0)
+    log = EpisodeLog(Stamps(), max_bytes=2 * ENTRY_BYTES + 100 * 8)
+    log.put('large', np.zeros(1000).view(CountedCopies))
+    log.put('call', {'first': np.zeros(100).view(CountedCopies), 'second': np.zeros(100).view(CountedCopies)})
+    assert CountedCopies.copies == 1
+    log.close()
+    log.put('late', np.zeros(10).view(CountedCopies))
+    assert CountedCopies.copies == 1
+    assert log.dropped == {'large': 1, 'call.second': 1}
+    assert [series for series, _, _ in _drained(log)] == ['call.first']
+
+
+def test_the_loss_counts_are_read_once_the_log_is_closed():
+    log = EpisodeLog(Stamps(), max_bytes=ENTRY_BYTES)
+    log.put('id', 1)
+    log.put('id', 2)
+    with pytest.raises(RuntimeError, match='until it closes'):
+        _ = log.dropped
+    log.close()
+    assert log.dropped == {'id': 1} and log.rejected == {}
 
 
 def test_values_from_many_threads_leave_in_the_order_of_their_stamps():
