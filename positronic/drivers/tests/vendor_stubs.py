@@ -183,6 +183,7 @@ def _linuxpy() -> list[types.ModuleType]:
     """The names the Linux video driver imports. It reaches them only inside ``run``."""
     device = _module(
         f'{LINUXPY}.video.device',
+        BufferFlag=object,
         Device=object,
         PixelFormat=object,
         V4L2Error=type('V4L2Error', (Exception,), {}),

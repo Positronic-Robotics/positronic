@@ -34,6 +34,10 @@ TASK = 'task'
 EE_POSE = 'ee_pose'
 # The observed grip of each arm, named by `keys.arm_channel`.
 GRIP = 'grip'
+# The force and the torque on the gripper of each arm that its driver estimates, named by `keys.arm_channel`.
+EE_WRENCH = 'ee_wrench'
+# The `RobotStatus` value of each arm, named by `keys.arm_channel`.
+STATUS = 'status'
 # The joint limit margin of each arm in radians (`State.joint_limit_margin`), named by `keys.arm_channel`. Only a
 # session with a limit cue carries it.
 LIMIT_MARGIN = 'limit_margin'
@@ -65,7 +69,8 @@ class Arms(Enum):
 
     def arm_fields(self) -> tuple[str, ...]:
         """The fields of a frame request that can carry the state of the arms."""
-        return tuple(keys.arm_channel(field, arm) for arm in self.value for field in (EE_POSE, GRIP, LIMIT_MARGIN))
+        fields = (EE_POSE, GRIP, EE_WRENCH, STATUS, LIMIT_MARGIN)
+        return tuple(keys.arm_channel(field, arm) for arm in self.value for field in fields)
 
 
 # The width and the height of each camera image that a frame request carries, and of the view of the headset.

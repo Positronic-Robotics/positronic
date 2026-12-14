@@ -13,6 +13,7 @@ import pytest
 from pimm.tests.testing import MockClock
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm import command
+from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests import yam_pair_harness as pair_harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYamPair, Source
@@ -118,6 +119,34 @@ def test_two_arms_that_reach_into_the_middle_at_once_stay_apart_and_the_first_ar
     first = 1 if granted else 0
     reached = np.abs(trace.traces[first].sent[:, 0] - (-TURN_RAD, TURN_RAD)[first]) < 1e-6
     assert np.any(reached), (first, granted)
+
+
+def test_with_no_box_from_set_bounds_two_arms_that_reach_into_the_middle_stay_apart(judge_model):
+    trace = pair_harness.run_pair(_into_the_middle(), guard=True, clear_boxes=True)
+    assert not pair_harness.overlapping_claims(trace)
+    gaps = pair_harness.judge_pair(trace, judge_model)
+    for source in Source:
+        assert gaps[source].touches == 0 and gaps[source].nearest.distance >= LEAST_GAP_M, gaps[source]
+    for arm in trace.traces:
+        assert arm.arm_meta is not None
+        assert roboarm_keys.WORKSPACE_BOUNDS not in arm.arm_meta
+
+
+# The left arm turns its wrist into its forearm from the start pose; only the self pairs stop it
+FOLD = command.JointPosition(np.array([0.0, 1.047, 1.047, 0.0, 1.57, 0.0]))
+
+
+@pytest.mark.parametrize('guarded', [False, True])
+def test_with_no_box_from_set_bounds_the_self_pairs_stop_a_wrist_that_turns_into_its_arm(guarded):
+    left = harness.Case(0, (harness.Step(0.0, harness.Kind.JOINTS, FOLD),), harness.Faults(), duration_s=3.0)
+    right = harness.Case(0, (), harness.Faults(), duration_s=3.0)
+    case = pair_harness.PairCase(0, (left, right), CLEAN_LINK, duration_s=3.0)
+    trace = pair_harness.run_pair(case, guard=guarded, clear_boxes=guarded)
+    wrist = trace.traces[0].sent[:, 4]
+    if guarded:
+        assert np.max(wrist) < FOLD.positions[4] - 0.2
+    else:
+        assert np.max(wrist) == pytest.approx(FOLD.positions[4])
 
 
 @pytest.mark.parametrize(
