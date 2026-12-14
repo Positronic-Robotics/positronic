@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Hardware
+- `DROID_WRIST_CAMERA` puts the wrist camera 0.05 m on the -x side of the FR3 link7, where the camera of a DROID wrist mount is. Before, the guard put it on the +x side, as the MolmoSpaces DROID robot model does. So a folded wrist that turns link7 +x toward the forearm brought the model camera within 5 mm of link5, and the guard held each joint move from that pose, the home move too. At that pose the camera is now 90 mm from link5. At the nominal pose it is 25 mm from the nearest arm link.
+
 ## [0.4.15] - 2026-12-14
 
 This release publishes `positronic-model-server` 0.3.20, and `positronic` requires that version. `RemotePolicy` runs a client stack that holds `EncodeVideo` or `ChangesOnly` one call at a time, whatever `max_in_flight` the server declares. A YAM arm follows a streamed Cartesian target, also one out of reach, under a joint acceleration cap, and keeps clear of the fixed obstacles of its station. The YAM driver has a `set_bounds` call port and a `power_off` input, and the YAM gripper closes at full speed and holds with a steady force. The Franka driver loop runs at 1 kHz, and the `franka` extra requires `positronic-franka` 0.12.10. A ZED camera that opens dark and noisy holds a camera error. Spirit v1.8 Franka DROID has a serving image. The headset video panel stays in its place in the room. A RoboLab check script exits with status 1 when a check raises.
