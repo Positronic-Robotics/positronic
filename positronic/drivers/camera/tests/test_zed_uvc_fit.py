@@ -194,6 +194,27 @@ def test_a_lens_model_whose_inversion_misses_the_matches_gets_no_fit_and_the_oth
     assert fit.p90_px < 0.01
 
 
+def test_a_match_that_the_lens_inversion_misses_counts_as_a_miss_of_the_fit(monkeypatch):
+    raw, sdk = _exact_matches(ZED_2I, DistortionModel.RATIONAL)
+    radius = np.linalg.norm(raw - [WIDTH / 2, HEIGHT / 2], axis=1)
+    central = radius <= np.quantile(radius, 0.3)
+    inverse = cv2.undistortPointsIter
+
+    def inverts_the_centre_only(points, *args):
+        normalised = inverse(points, *args)
+        normalised[~central] = 0.0
+        return normalised
+
+    monkeypatch.setattr(zed_uvc_fit.cv2, 'undistortPointsIter', inverts_the_centre_only)
+
+    fits = zed_uvc_fit.fit_geometry(ZED_2I, HD720, raw, sdk)
+    fit = _fit_of(fits, DistortionModel.RATIONAL, StereoReading.AS_READ, FreeParameters.NONE)
+
+    assert fit.dropped == np.count_nonzero(~central)
+    assert fit.median_px == np.inf
+    assert fit.inlier_share == pytest.approx(central.mean())
+
+
 def test_no_fit_comes_back_when_no_lens_model_inverts_the_matches(monkeypatch):
     raw, sdk = _exact_matches(ZED_2I, DistortionModel.RATIONAL)
     monkeypatch.setattr(zed_uvc_fit, 'ROUND_TRIP_PX', 0.0)

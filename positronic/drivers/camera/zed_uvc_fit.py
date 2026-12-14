@@ -90,7 +90,11 @@ class FreeParameters(StrEnum):
 
 @dataclasses.dataclass(frozen=True)
 class GeometryFit:
-    """The residual of one fit, in pixels, over the feature matches whose raw point the lens model inverts."""
+    """The residual of one fit, in pixels, over all feature matches.
+
+    A match whose raw point the lens model does not invert counts as an infinite residual, so each fit is scored over
+    the same matches.
+    """
 
     model: DistortionModel
     stereo: StereoReading
@@ -100,7 +104,7 @@ class GeometryFit:
     median_px: float
     p90_px: float
     inlier_share: float
-    # The matches whose raw point the inversion of the lens model missed. The fit and the residual leave them out.
+    # The matches whose raw point the inversion of the lens model missed. The fit leaves them out.
     dropped: int
     rotation_vector: tuple[float, float, float]
     # fx and fy of the output camera. A fit of the camera fits one focal length, as the driver sets one.
@@ -242,7 +246,8 @@ def _fit(
 
     count = free.parameter_count
     x = least_squares(residuals, start[:count], loss='soft_l1', f_scale=LOSS_SCALE_PX).x if count else start[:0]
-    distances = np.linalg.norm(residuals(x).reshape(-1, 2), axis=1)
+    distances = np.full(len(raw), np.inf)
+    distances[reached] = np.linalg.norm(residuals(x).reshape(-1, 2), axis=1)
     rotation_vector, focal, centre = parameters(x)
     return GeometryFit(
         model=calibration.left.model,
@@ -251,7 +256,7 @@ def _fit(
         camera=output_camera,
         free=free,
         median_px=float(np.median(distances)),
-        p90_px=float(np.percentile(distances, 90)),
+        p90_px=float(np.percentile(distances, 90, method='higher')),
         inlier_share=float(np.mean(distances < INLIER_PX)),
         dropped=int(len(raw) - reached.sum()),
         rotation_vector=(float(rotation_vector[0]), float(rotation_vector[1]), float(rotation_vector[2])),
