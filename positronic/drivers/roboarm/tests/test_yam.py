@@ -1555,9 +1555,10 @@ _THIRD_TICK_LATE = np.where((np.arange(200) >= 30) & (np.arange(200) % 3 == 0), 
 
 @pytest.mark.parametrize('ticks', [_THIRD_TICK_LATE, _uneven_ticks(200)], ids=['third-late', 'uneven'])
 @STREAMS
-def test_a_late_tick_does_not_let_a_capped_cartesian_move_change_its_speed_faster_than_the_cap(ticks, servo):
+def test_a_late_tick_does_not_let_a_capped_cartesian_move_change_its_speed_faster_than_the_cap(ticks, servo_on):
     accel = 12.0
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel, servo=servo))
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=accel))
+    rig.servo_on.push(servo_on)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
@@ -1728,7 +1729,8 @@ def test_a_capped_followed_move_that_runs_into_a_joint_limit_stops_there_within_
 
 @pytest.mark.parametrize('ticks', [np.full(120, 0.01), _uneven_ticks(120)], ids=['even', 'uneven'])
 def test_a_servo_stream_after_a_joint_stream_into_a_joint_limit_keeps_the_joint_in_its_range(ticks):
-    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0, servo=ServoTuning()))
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0))
+    rig.servo_on.push(True)
     try:
         rig.ready()
         limit = I2RT_YAM_RANGES[5, 1]
