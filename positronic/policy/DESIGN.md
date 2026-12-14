@@ -229,8 +229,8 @@ real latency.
 - Submitted functions must not mutate the run's episode state. Their inputs
   must also remain unchanged until the call finishes. The framework does not
   enforce this restriction; callers must copy buffers they need to reuse.
-- A submitted function may call `runtime.record`. It is the one runtime method
-  that a submitted function calls.
+- A submitted function may call `runtime.record` and read `runtime.time_ns`.
+  It calls no other runtime method.
 - Submission returns an answer handle. The run can check it without waiting
   when it next has control. Reading a result before it is available on the
   episode clock raises an error.
