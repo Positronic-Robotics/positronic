@@ -147,53 +147,6 @@ def declared_stack(meta: cabc.Mapping[str, Any], protocol_version: ProtocolVersi
     return stack
 
 
-class _RecordedInference:
-    """The inference function of one remote run. It records each call as the series of ``policy_keys.CallLog``.
-
-    A call takes its ID from the observation's ``CALL_ID``, or from the count of the calls of the run.
-    """
-
-    def __init__(self, runtime: Runtime, session: InferenceSession, compress_images: bool, jpeg_quality: int):
-        self._runtime = runtime
-        self._session = session
-        self._compress_images = compress_images
-        self._jpeg_quality = jpeg_quality
-        self._count = itertools.count()
-        # The ID of the session that answered the latest call.
-        self.answered_session_id = session.session_id
-
-    def __call__(self, obs: cabc.Mapping[str, Any]) -> list[dict[str, Any]] | dict[str, Any]:
-        call_id = obs.get(policy_keys.CALL_ID, next(self._count))
-        sent_ns = self._runtime.time_ns
-        try:
-            trip = round_trip(self._session, obs, self._compress_images, self._jpeg_quality)
-        except Exception as failure:
-            failed = {policy_keys.CallLog.ID: call_id, policy_keys.CallLog.SENT_NS: sent_ns}
-            self._runtime.record(policy_keys.CallLog.NAME, {**failed, policy_keys.CallLog.ERROR: repr(failure)})
-            raise
-        self.answered_session_id = self._session.session_id
-        self._runtime.record(policy_keys.CallLog.NAME, self._answered(call_id, sent_ns, obs, trip))
-        return trip.reply.result
-
-    def _answered(self, call_id: int, sent_ns: int, obs: cabc.Mapping[str, Any], trip: RoundTrip) -> dict[str, Any]:
-        """The record of an answered call. The session's timings are of this thread's latest call."""
-        wire_timing = self._session.wire_timing
-        record = {
-            policy_keys.CallLog.ID: call_id,
-            policy_keys.CallLog.SENT_NS: sent_ns,
-            policy_keys.CallLog.ANSWERED_NS: self._runtime.time_ns,
-            policy_keys.CallLog.ELAPSED_MS: wire_timing[SEND_MS] + wire_timing[RECV_MS],
-            policy_keys.CallLog.ANSWER: trip.reply.received,
-            policy_keys.CallLog.REQUEST: request_digest(self._session, obs, trip.sent),
-        }
-        if (served_ms := server_compute_ms(self._session.served_timing)) is not None:
-            record[policy_keys.CallLog.SERVED_MS] = served_ms
-        if UPLINK_MS in wire_timing:
-            record[policy_keys.CallLog.UPLINK_MS] = wire_timing[UPLINK_MS]
-            record[policy_keys.CallLog.DOWNLINK_MS] = wire_timing[DOWNLINK_MS]
-        return record
-
-
 logger = logging.getLogger(__name__)
 
 # FOOTGUN: the session close waits for the server to acknowledge the end of the session, for up to the infer
@@ -244,6 +197,53 @@ def _server_frames(declared: dict[str, Any], from_stack: dict[str, Any]) -> dict
 def _encodes_in_order(stack: Processor) -> bool:
     """A codec of the stack reads the state that its previous encode left, so its calls run one at a time."""
     return isinstance(stack, Sequential) and stack._encode_depends_on_previous
+
+
+class _RecordedInference:
+    """The inference function of one remote run. It records each call as the series of ``policy_keys.CallLog``.
+
+    A call takes its ID from the observation's ``CALL_ID``, or from the count of the calls of the run.
+    """
+
+    def __init__(self, runtime: Runtime, session: InferenceSession, compress_images: bool, jpeg_quality: int):
+        self._runtime = runtime
+        self._session = session
+        self._compress_images = compress_images
+        self._jpeg_quality = jpeg_quality
+        self._count = itertools.count()
+        # The ID of the session that answered the latest call.
+        self.answered_session_id = session.session_id
+
+    def __call__(self, obs: cabc.Mapping[str, Any]) -> list[dict[str, Any]] | dict[str, Any]:
+        call_id = obs.get(policy_keys.CALL_ID, next(self._count))
+        sent_ns = self._runtime.time_ns
+        try:
+            trip = round_trip(self._session, obs, self._compress_images, self._jpeg_quality)
+        except Exception as failure:
+            failed = {policy_keys.CallLog.ID: call_id, policy_keys.CallLog.SENT_NS: sent_ns}
+            self._runtime.record(policy_keys.CallLog.NAME, {**failed, policy_keys.CallLog.ERROR: repr(failure)})
+            raise
+        self.answered_session_id = self._session.session_id
+        self._runtime.record(policy_keys.CallLog.NAME, self._answered(call_id, sent_ns, obs, trip))
+        return trip.reply.result
+
+    def _answered(self, call_id: int, sent_ns: int, obs: cabc.Mapping[str, Any], trip: RoundTrip) -> dict[str, Any]:
+        """The record of an answered call. The session's timings are of this thread's latest call."""
+        wire_timing = self._session.wire_timing
+        record = {
+            policy_keys.CallLog.ID: call_id,
+            policy_keys.CallLog.SENT_NS: sent_ns,
+            policy_keys.CallLog.ANSWERED_NS: self._runtime.time_ns,
+            policy_keys.CallLog.ELAPSED_MS: wire_timing[SEND_MS] + wire_timing[RECV_MS],
+            policy_keys.CallLog.ANSWER: trip.reply.received,
+            policy_keys.CallLog.REQUEST: request_digest(self._session, obs, trip.sent),
+        }
+        if (served_ms := server_compute_ms(self._session.served_timing)) is not None:
+            record[policy_keys.CallLog.SERVED_MS] = served_ms
+        if UPLINK_MS in wire_timing:
+            record[policy_keys.CallLog.UPLINK_MS] = wire_timing[UPLINK_MS]
+            record[policy_keys.CallLog.DOWNLINK_MS] = wire_timing[DOWNLINK_MS]
+        return record
 
 
 class RemotePolicy(Policy):
