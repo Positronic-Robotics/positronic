@@ -411,6 +411,17 @@ def test_a_lag_contact_ends_only_after_the_lag_hold_time_with_no_block():
     assert _start_frames_of(_lag_updates(_sense(gap_sec=0.01), lags)) == [LAG_HOLD_FRAMES, second + LAG_HOLD_FRAMES]
 
 
+def test_a_block_after_a_lag_contact_that_ended_within_the_bridge_frames_needs_a_new_hold():
+    # Frames 0.25 s apart: the lag contact ends in the second frame with no block, within the bridge frames
+    sense, step = _sense(), 0.25
+    lags = [PRESS] * 9 + [NO_LAG] * 2 + [PRESS] * 4
+    updates = [
+        sense.update(frame * step, _wrench(0.0, frame), RobotStatus.AVAILABLE, ARM, ARM + lag)
+        for frame, lag in enumerate(lags)
+    ]
+    assert _start_frames_of(updates) == [2, 13]
+
+
 def test_a_frame_with_control_off_forgets_the_block_and_the_lag_contact():
     sense = _sense(gap_sec=0.01)
     first = _lag_updates(sense, _lags(PRESS, 1.0))

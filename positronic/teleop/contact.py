@@ -55,8 +55,8 @@ class ContactSense:
     target since the newest frame at least ``approach_sec`` old is less than ``approach`` m/s, and, with the force rule
     on, the wrench is not zero and finite. By the lag rule, a block that holds for ``lag_hold_sec`` starts a contact,
     and the contact ends after ``lag_hold_sec`` with no block. A block keeps its start over ``bridge_frames`` frames
-    with no block in a row. So the lag tells a press on a surface that makes no
-    change of the force.
+    with no block in a row, but not over ``lag_hold_sec`` with no block. So the lag tells a press on a surface that
+    makes no change of the force.
 
     A contact gives a buzz only ``gap_sec`` or more after the last buzz, and ``after_error_sec`` or more after the last
     arm error. An arm error is an ERROR status, or, with the force rule on, a wrench that reads the same for
@@ -257,7 +257,7 @@ class ContactSense:
             if self._frames_without_block > self.bridge_frames:
                 self._blocked_since = None
             if self._last_block is not None and now - self._last_block >= self.lag_hold_sec:
-                self._lag_contact = False
+                self._blocked_since, self._lag_contact = None, False
             return False, size
         if self._blocked_since is None:
             self._blocked_since = now
