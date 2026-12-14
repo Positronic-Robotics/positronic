@@ -701,6 +701,14 @@ class TrajectoryMerge:
         return trajectory
 
 
+def _numeric_row(value: Any) -> np.ndarray | None:
+    """``value`` as a row of a chunk table, when it is a number or a numeric array of at most one dimension."""
+    if not isinstance(value, np.ndarray | np.generic | bool | int | float):
+        return None
+    array = np.asarray(value)
+    return array.ravel() if array.dtype.kind in ARRAY_KINDS and array.ndim <= 1 else None
+
+
 def _chunk_values(chunk: Sequence[Commands], steps: int) -> dict[str, np.ndarray]:
     """Each numeric command value of the first ``steps`` steps of ``chunk``, as f'{PlanLog.CHUNK}.<channel><suffix>'.
 
@@ -711,9 +719,8 @@ def _chunk_values(chunk: Sequence[Commands], steps: int) -> dict[str, np.ndarray
     for step, commands in enumerate(chunk[:steps]):
         for channel, command in commands.items():
             for name, value in expand_suffixed(channel, Serializers.command(command)):
-                array = np.asarray(value)
-                if array.dtype.kind in ARRAY_KINDS and array.ndim <= 1:
-                    columns.setdefault(name, [None] * steps)[step] = array.ravel()
+                if (row := _numeric_row(value)) is not None:
+                    columns.setdefault(name, [None] * steps)[step] = row
     values = {}
     for name, column in columns.items():
         width = next(row.size for row in column if row is not None)

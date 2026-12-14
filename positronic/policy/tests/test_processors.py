@@ -1069,6 +1069,7 @@ def logged_execution(monkeypatch):
 
 def _plan_series(log: EpisodeLog) -> dict[str, list]:
     series: dict[str, list] = {}
+    log.close()
     log.drain(lambda name, value, _time: series.setdefault(name.removeprefix(f'{PlanLog.NAME}.'), []).append(value))
     assert log.dropped == log.rejected == {}
     return series
@@ -1103,6 +1104,24 @@ def test_each_answer_records_its_plan_with_the_numeric_values_of_the_first_chunk
     np.testing.assert_array_equal(joints[1], [10, -10, 11, -11, 12, -12])
     np.testing.assert_array_equal(joints[2], [20, -20, 21, -21, np.nan, np.nan])
     assert f'{PlanLog.CHUNK}.label' not in plan
+
+
+def test_a_command_value_that_is_no_number_or_numeric_array_makes_no_chunk_series(logged_execution, monkeypatch):
+    runtime, _, log = logged_execution
+    model = SlowModel(runtime)
+    monkeypatch.setattr(runtime, 'submit', model.submit)
+    run = runtime.start(Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=10)), Mock())
+    try:
+        run.send({})
+        run.send({})
+        model.answer_with([{MOTOR: float(i), 'ragged': [[1, 2], [3]], 'listed': [1.0, 2.0]} for i in range(2)])
+        run.send({})
+    finally:
+        run.close()
+
+    plan = _plan_series(log)
+    assert plan[PlanLog.USED] == [True] and plan[PlanLog.LEN] == [2]
+    assert [name for name in plan if name.startswith(f'{PlanLog.CHUNK}.')] == [f'{PlanLog.CHUNK}.{MOTOR}']
 
 
 def test_a_chunk_that_a_replan_made_old_records_as_unused_with_no_start(logged_execution, monkeypatch):
