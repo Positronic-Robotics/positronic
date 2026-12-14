@@ -6,7 +6,7 @@ Each value is a published contract value. The platform runs every image under it
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel, NonNegativeInt
 
@@ -16,7 +16,7 @@ POLICY_PORT = 8000
 AUTH_TOKEN_ENV = 'AUTH_TOKEN'
 # The directory whose files the platform returns to the team, the variable that names it, and its room for the life
 # of the container.
-FILES_DIR = '/policy_files'
+FILES_DIR = PurePosixPath('/policy_files')
 FILES_DIR_ENV = 'POLICY_FILES_DIR'
 FILES_ROOM_BYTES = 2**30
 FILES_ROOM_ENTRIES = 16_384
