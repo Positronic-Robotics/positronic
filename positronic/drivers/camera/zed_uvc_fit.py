@@ -49,6 +49,8 @@ from positronic.drivers.camera.zed_calibration import (
 INLIER_PX = 2.0
 # The residual at which the robust loss of the geometry fit stops growing as a square.
 LOSS_SCALE_PX = 1.5
+# The fewest feature matches that a fit takes
+MIN_MATCHES = 20
 # The inversion of the lens model stops when its error is below the epsilon, or after the count of steps
 INVERSE_CRITERIA = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 1000, 1e-9)
 # A raw point whose ray projects back further than this many pixels from it is a point that the inversion missed
@@ -197,8 +199,11 @@ def _fit(
     free: FreeParameters,
     raw: np.ndarray,
     sdk: np.ndarray,
-) -> GeometryFit:
-    """Fit the parameters ``free`` to the matches of the raw points ``raw`` and the SDK points ``sdk``."""
+) -> GeometryFit | None:
+    """Fit the parameters ``free`` to the matches of the raw points ``raw`` and the SDK points ``sdk``.
+
+    None when the inversion of the lens model reaches fewer than ``MIN_MATCHES`` raw points.
+    """
     alpha, output_camera = output
     rectification = Rectification(model=calibration.left.model, stereo=stereo, alpha=alpha, camera=output_camera)
     rotation, camera = rectified_left(calibration, rectification)
@@ -217,6 +222,8 @@ def _fit(
     rays = np.hstack([normalised[:, 0], np.ones((len(raw), 1))])
     back = project(rays.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), lens.camera_matrix, lens.distortion)[0][:, 0]
     reached = np.linalg.norm(back - raw, axis=1) < ROUND_TRIP_PX
+    if reached.sum() < MIN_MATCHES:
+        return None
     # The unit rays of the rectified camera through the raw points that the inversion reached
     rays = rays[reached] @ rotation.T
     rays /= np.linalg.norm(rays, axis=1, keepdims=True)
@@ -254,7 +261,10 @@ def _fit(
 
 
 def fit_geometry(path: Path, resolution: Resolution, raw: np.ndarray, sdk: np.ndarray) -> list[GeometryFit]:
-    """Every fit of every model, stereo reading and output camera, best first by the median residual."""
+    """Every fit of every model, stereo reading and output camera, best first by the median residual.
+
+    A candidate whose lens inversion reaches fewer than ``MIN_MATCHES`` raw points has no fit.
+    """
     fits = [
         _fit(read_calibration(path, resolution, model=model), stereo, output, free, raw, sdk)
         for model in models_of(path, resolution)
@@ -263,7 +273,7 @@ def fit_geometry(path: Path, resolution: Resolution, raw: np.ndarray, sdk: np.nd
         # A fit of the camera needs one start only
         for output in (OUTPUT_CAMERAS[:1] if free is FreeParameters.ROTATION_AND_CAMERA else OUTPUT_CAMERAS)
     ]
-    return sorted(fits, key=lambda fit: fit.median_px)
+    return sorted((fit for fit in fits if fit is not None), key=lambda fit: fit.median_px)
 
 
 def warp_to_sdk(calibration: StereoCalibration, fit: GeometryFit, raw_yuv: np.ndarray) -> np.ndarray:
@@ -329,9 +339,11 @@ def main() -> None:
         raw_yuv = raw_left_yuv([read_raw_frame(path, args.resolution) for path in args.raw])
     sdk_rgb = np.median(np.stack(read_sdk_images(args.sdk, args.sdk_frame or [0])), axis=0).astype(np.uint8)
     raw, sdk = feature_matches(raw_yuv[..., 0], cv2.cvtColor(sdk_rgb, cv2.COLOR_RGB2GRAY))
-    if len(raw) < 20:
+    if len(raw) < MIN_MATCHES:
         raise SystemExit(f'Only {len(raw)} feature matches: the raw and the SDK images do not show the same view')
     fits = fit_geometry(args.calibration, args.resolution, raw, sdk)
+    if not fits:
+        raise SystemExit(f'No lens model inverts {MIN_MATCHES} of the {len(raw)} feature matches')
     best = fits[0]
     calibration = read_calibration(args.calibration, args.resolution, model=best.model)
     warped = warp_to_sdk(calibration, best, raw_yuv)

@@ -154,14 +154,10 @@ def test_a_png_of_the_sdk_unrectified_view_reads_back_as_the_yuv_of_the_raw_fram
     assert np.median(difference) == 0 and np.percentile(difference, 99) <= 2
 
 
-@pytest.mark.parametrize(
-    'path, model',
-    [(ZED_2I, DistortionModel.PINHOLE), (ZED_2I, DistortionModel.RATIONAL), (ZED_MINI, DistortionModel.FISHEYE)],
-)
-def test_the_calibration_alone_fits_exact_matches_up_to_the_edge_of_the_image(path, model):
+def _exact_matches(path: Path, model: DistortionModel) -> tuple[np.ndarray, np.ndarray]:
+    """Raw and SDK points of rays of the left sensor, projected forward with the lens model, up to the image edge."""
     calibration = read_calibration(path, HD720, model=model)
     rotation, camera = rectified_left(calibration, Rectification(model=model))
-    # Rays of the left sensor, projected forward onto the raw image with the lens model and onto the SDK image
     x, y = np.meshgrid(np.linspace(-1.5, 1.5, 61), np.linspace(-1.0, 1.0, 41))
     rays = np.stack([x.ravel(), y.ravel(), np.ones(x.size)], axis=1)
     lens = calibration.left
@@ -170,13 +166,39 @@ def test_the_calibration_alone_fits_exact_matches_up_to_the_edge_of_the_image(pa
     sdk = rays @ rotation.T @ camera.T
     sdk = sdk[:, :2] / sdk[:, 2:]
     inside = (raw[:, 0] >= 0) & (raw[:, 0] < WIDTH) & (raw[:, 1] >= 0) & (raw[:, 1] < HEIGHT)
-    raw, sdk = raw[inside], sdk[inside]
+    return raw[inside], sdk[inside]
+
+
+@pytest.mark.parametrize(
+    'path, model',
+    [(ZED_2I, DistortionModel.PINHOLE), (ZED_2I, DistortionModel.RATIONAL), (ZED_MINI, DistortionModel.FISHEYE)],
+)
+def test_the_calibration_alone_fits_exact_matches_up_to_the_edge_of_the_image(path, model):
+    raw, sdk = _exact_matches(path, model)
 
     fit = _fit_of(zed_uvc_fit.fit_geometry(path, HD720, raw, sdk), model, StereoReading.AS_READ, FreeParameters.NONE)
 
     assert raw[:, 0].min() < 25 and raw[:, 0].max() > WIDTH - 25
     assert fit.p90_px < 0.01 and fit.inlier_share == 1.0
     assert fit.dropped == 0
+
+
+def test_a_lens_model_whose_inversion_misses_the_matches_gets_no_fit_and_the_others_stay(monkeypatch):
+    raw, sdk = _exact_matches(ZED_MINI, DistortionModel.FISHEYE)
+    monkeypatch.setattr(zed_uvc_fit.cv2, 'undistortPointsIter', lambda points, *_: np.zeros_like(points))
+
+    fits = zed_uvc_fit.fit_geometry(ZED_MINI, HD720, raw, sdk)
+
+    assert {fit.model for fit in fits} == {DistortionModel.FISHEYE}
+    fit = _fit_of(fits, DistortionModel.FISHEYE, StereoReading.AS_READ, FreeParameters.NONE)
+    assert fit.p90_px < 0.01
+
+
+def test_no_fit_comes_back_when_no_lens_model_inverts_the_matches(monkeypatch):
+    raw, sdk = _exact_matches(ZED_2I, DistortionModel.RATIONAL)
+    monkeypatch.setattr(zed_uvc_fit, 'ROUND_TRIP_PX', 0.0)
+
+    assert zed_uvc_fit.fit_geometry(ZED_2I, HD720, raw, sdk) == []
 
 
 def test_the_sensor_camera_of_a_file_whose_fy_differs_from_fx_fits_and_warps_its_own_frame(tmp_path):
