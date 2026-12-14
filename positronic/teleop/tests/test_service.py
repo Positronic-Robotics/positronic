@@ -2743,7 +2743,7 @@ def _pulses(hands: list[str]) -> list[list]:
     pulseHands(session, JSON.parse(input));
     console.log(JSON.stringify(pulses));
     """
-    return _run_page_module('limit-buzz.js', script, hands)
+    return _run_page_module('haptics.js', script, hands)
 
 
 @needs_node

@@ -133,7 +133,6 @@ def test_a_server_on_a_taken_port_fails_as_it_starts():
         '/webrtc-video.js',
         '/quest-trigger.js',
         '/press-count.js',
-        '/limit-buzz.js',
         '/haptics.js',
     ],
 )

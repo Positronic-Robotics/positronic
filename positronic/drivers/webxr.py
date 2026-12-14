@@ -397,8 +397,7 @@ class WebXR(pimm.ControlSystem):
                             last message of the socket. It names a controller once, also when its count grew by more
                             than one
     - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
-    - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`,
-      `/limit-buzz.js`
+    - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`
 
     Parameters
     - port: TCP port to bind. With 0, ``run`` binds a free port and sets ``port`` to it.
@@ -519,14 +518,7 @@ class WebXR(pimm.ControlSystem):
 
         scripts = ['three.min.js', 'webxr-button.js', 'core.js']
         if self.frontend is Frontend.HEADSET:
-            scripts += [
-                'video-player.js',
-                'webrtc-video.js',
-                'quest-trigger.js',
-                'press-count.js',
-                'haptics.js',
-                'limit-buzz.js',
-            ]
+            scripts += ['video-player.js', 'webrtc-video.js', 'quest-trigger.js', 'press-count.js', 'haptics.js']
         for script in scripts:
             app.get(f'/{script}')(self._file_route(utils.package_assets_path(f'assets/webxr/{script}')))
 
