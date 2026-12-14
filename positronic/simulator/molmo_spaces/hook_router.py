@@ -11,35 +11,43 @@ its selection, and a reset by its token. A step goes to the env server of the la
 holds one connection to each env server that it used, until it closes.
 """
 
+import functools
+import logging
 import subprocess
 import threading
 from collections.abc import Callable
+from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import ClientConnection, connect
 from websockets.sync.server import Server, ServerConnection, serve
 
 from positronic.simulator.env_server import protocol
-from positronic.simulator.env_server.launcher import serve_subprocess
+from positronic.simulator.env_server.launcher import serve_subprocess, terminate
 from positronic.simulator.molmo_spaces import env_hook, mapping
+
+logger = logging.getLogger(__name__)
 
 # Starts the env server process of one hook file on a host and a port.
 Spawn = Callable[[str, int], subprocess.Popen]
 
 # The command of a request that names a hook file, and the field of the request that names it.
 _HOOK_FIELDS = {protocol.Command.TASKS: protocol.SPEC, protocol.Command.RESET: protocol.TOKEN}
+# How long the router waits for an env server to acknowledge a close, in seconds.
+_CLOSE_ACK_TIMEOUT_S = 5.0
 
 
 @dataclass
 class _HookServer:
     """The env server process of one hook file: started once, and stopped when the router stops."""
 
-    lock: threading.Lock = field(default_factory=threading.Lock)
-    process: ExitStack = field(default_factory=ExitStack)
-    address: tuple[str, int] | None = None
+    address: Future[tuple[str, int]] = field(default_factory=Future)  # Set when the start ends.
+    process: subprocess.Popen | None = None  # Set when the start spawns it.
+    stack: ExitStack = field(default_factory=ExitStack)  # Stops the process.
 
 
 class _Client:
@@ -68,8 +76,18 @@ class _Client:
         return self._upstreams[hook_file]
 
     def close(self) -> None:
+        """Close the connection to each env server, which frees the slot of the client before it answers."""
         for upstream in self._upstreams.values():
-            upstream.close()
+            try:
+                upstream.send(protocol.encode({protocol.CMD: protocol.Command.CLOSE.value}))
+                upstream.recv(timeout=_CLOSE_ACK_TIMEOUT_S)
+            except ConnectionClosed:
+                pass  # An env server that left holds no slot.
+            except TimeoutError:  # A cleanup: the slot frees when the connection closes below.
+                logger.error('An env server did not acknowledge a close within %.1fs', _CLOSE_ACK_TIMEOUT_S)
+            finally:
+                upstream.close()
+        self._upstreams.clear()
 
 
 class HookRouter:
@@ -83,21 +101,64 @@ class HookRouter:
         self._spawn = spawn
         self._hook_root = hook_root
         self._host, self._port = host, port
-        self._lock = threading.Lock()  # guards ``_servers``
+        self._lock = threading.Lock()  # guards ``_servers``, ``_stopping`` and each ``_HookServer.process``
         self._servers: dict[mapping.HookFile | None, _HookServer] = {}
+        self._stopping = False
         self._server: Server | None = None
 
     def _address(self, hook_file: mapping.HookFile | None) -> tuple[str, int]:
-        """The address of the env server of ``hook_file``, which starts at the first call."""
+        """The address of the env server of ``hook_file``, which the first call starts and the others wait for."""
         if hook_file is not None:
             env_hook.under_root(self._hook_root, hook_file.env_hook)
-        with self._lock:
-            server = self._servers.setdefault(hook_file, _HookServer())
-        # The start can take minutes; only the clients of this hook file wait for it.
-        with server.lock:
-            if server.address is None:
-                server.address = server.process.enter_context(serve_subprocess(self._spawn, self._host))
-            return server.address
+        with self._lock:  # One lookup and one insert: the first caller owns the start.
+            if self._stopping:
+                raise RuntimeError('the router stops')
+            server = self._servers.get(hook_file)
+            starts = server is None
+            if server is None:
+                server = self._servers[hook_file] = _HookServer()
+        if starts:
+            self._start(hook_file, server)
+        return server.address.result()
+
+    def _start(self, hook_file: mapping.HookFile | None, server: _HookServer) -> None:
+        """Start the env server of ``hook_file`` with no lock held, and set its address or its error."""
+        try:
+            address = server.stack.enter_context(
+                serve_subprocess(functools.partial(self._spawn_into, server), self._host)
+            )
+        except BaseException as e:
+            with self._lock:  # A later request starts it again.
+                del self._servers[hook_file]
+            server.address.set_exception(e)
+            return
+        with self._lock:  # The address and the stop flag change together.
+            stopped = self._stopping
+            if not stopped:
+                server.address.set_result(address)
+        if stopped:
+            server.stack.close()
+            server.address.set_exception(RuntimeError('the router stops'))
+
+    def _spawn_into(self, server: _HookServer, host: str, port: int) -> subprocess.Popen:
+        process = self._spawn(host, port)
+        with self._lock:  # The stop flag and the process change together.
+            server.process = process
+            stopped = self._stopping
+        if stopped:
+            terminate(process)  # The bind wait sees the exit, and the start fails.
+        return process
+
+    def _stop_servers(self) -> None:
+        """Stop each env server, and end each start that runs."""
+        with self._lock:  # After the flag, no start sets an address: a start that ends stops its own process.
+            self._stopping = True
+            servers = [(server, server.address.done(), server.process) for server in self._servers.values()]
+        for server, started, process in servers:
+            if started:
+                server.stack.close()
+            elif process is not None:
+                terminate(process)  # The bind wait sees the exit, and the start fails.
 
     def _handle(self, connection: ServerConnection) -> None:
         client = _Client(self._address)
@@ -105,6 +166,7 @@ class HookRouter:
             for message in connection:
                 request = protocol.decode(message)
                 if request.get(protocol.CMD) == protocol.Command.CLOSE.value:
+                    client.close()
                     connection.send(protocol.encode({protocol.OK: True}))
                     return
                 try:
@@ -132,11 +194,7 @@ class HookRouter:
             try:
                 server.serve_forever()
             finally:
-                with self._lock:
-                    servers = list(self._servers.values())
-                for hook_server in servers:
-                    with hook_server.lock:  # A start that runs ends first, and its process stops too.
-                        hook_server.process.close()
+                self._stop_servers()
 
     def shutdown(self) -> None:
         if self._server is not None:

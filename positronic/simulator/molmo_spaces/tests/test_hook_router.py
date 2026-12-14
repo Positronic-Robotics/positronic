@@ -40,14 +40,19 @@ EnvServer(Pid(), 'localhost', int(sys.argv[1])).serve_forever()
 """
 
 
+# An env server that never binds its port.
+_NEVER_BINDS = 'import time; time.sleep(600)'
+
+
 class _Spawns:
-    """The env server processes that a router started."""
+    """The env server processes that a router started, each of which runs ``script``."""
 
     def __init__(self) -> None:
         self.processes: list[subprocess.Popen] = []
+        self.script = _SERVE_PID
 
     def __call__(self, host: str, port: int) -> subprocess.Popen:
-        process = subprocess.Popen([sys.executable, '-c', _SERVE_PID, str(port)])
+        process = subprocess.Popen([sys.executable, '-c', self.script, str(port)])
         self.processes.append(process)
         return process
 
@@ -154,3 +159,29 @@ def test_the_env_server_of_each_hook_file_stops_with_the_router(router, client, 
 
     for process in spawns.processes:
         assert process.wait(timeout=30) is not None
+
+
+def test_a_router_that_stops_ends_the_start_of_an_env_server_and_its_process(router, address, spawns, hook_root):
+    spawns.script = _NEVER_BINDS
+    errors: list[BaseException] = []
+
+    def list_tasks() -> None:
+        connection = EnvConnection(*address, connect_deadline=30.0)
+        try:
+            connection.tasks(_hook(hook_root, 'v8'))
+        except Exception as e:  # The test asserts that the listing fails.
+            errors.append(e)
+        finally:
+            connection.close()
+
+    listing = threading.Thread(target=list_tasks)
+    listing.start()
+    while not spawns.processes:
+        listing.join(timeout=0.1)
+
+    router.shutdown()
+
+    assert spawns.processes[0].wait(timeout=30) is not None
+    listing.join(timeout=30)
+    assert not listing.is_alive()
+    assert errors
