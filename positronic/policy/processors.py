@@ -35,6 +35,7 @@ from positronic.drivers.roboarm import RobotStatus
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun, QueueFull, Runtime, Step
+from positronic.policy.episode_log import ARRAY_KINDS
 from positronic.policy.executor import check_synchronous_inference
 from positronic.policy.keys import ACTION_FPS, END, PlanLog
 from positronic.utils import check_finite_nonnegative, check_finite_positive
@@ -711,7 +712,7 @@ def _chunk_values(chunk: Sequence[Commands], steps: int) -> dict[str, np.ndarray
         for channel, command in commands.items():
             for name, value in expand_suffixed(channel, Serializers.command(command)):
                 array = np.asarray(value)
-                if array.dtype.kind in 'biuf' and array.ndim <= 1:
+                if array.dtype.kind in ARRAY_KINDS and array.ndim <= 1:
                     columns.setdefault(name, [None] * steps)[step] = array.ravel()
     values = {}
     for name, column in columns.items():
