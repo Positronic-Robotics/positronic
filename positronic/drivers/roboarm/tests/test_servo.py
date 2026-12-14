@@ -2,6 +2,7 @@ import dataclasses
 
 import mujoco as mj
 import numpy as np
+import pytest
 
 from positronic import geom
 from positronic.drivers.roboarm.servo import Limit, Motion, Reach, Servo, ServoModel, ServoOutput, ServoTuning
@@ -113,8 +114,16 @@ def test_a_state_at_rest_within_float_residues_of_the_goal_plans_no_move():
     assert not np.any(out.dq)
 
 
-def test_a_state_that_ruckig_finds_no_plan_from_steps_on_without_a_jump():
-    # A state that a sim run logged, on which Ruckig raised an error in its step 1
+@dataclasses.dataclass(frozen=True)
+class _JointState:
+    q: np.ndarray
+    dq: np.ndarray
+    ddq: np.ndarray
+    goal: np.ndarray
+
+
+def _logged_no_plan_state() -> _JointState:
+    """A state that a sim run logged, on which Ruckig raised an error in its step 1."""
     sent = np.array([
         1.17678017149596,
         1.780884460010227,
@@ -147,10 +156,36 @@ def test_a_state_that_ruckig_finds_no_plan_from_steps_on_without_a_jump():
         -8.870972133982336,
         -7.226670005602415,
     ])
+    return _JointState(sent, speed, accel, goal)
+
+
+def _capped_no_plan_state() -> _JointState:
+    """Joint 1 in the last jerk phase of a stop from near the acceleration limit, with a speed 3e-6 rad/s over that
+    phase, and the goal where the phase ends: Ruckig raises an error in its step 1."""
+    q = START.copy()
+    accel = np.zeros(6)
+    accel[0] = -11.99
+    speed = np.zeros(6)
+    speed[0] = accel[0] ** 2 / (2 * JERK) + 3e-6
+    t = -accel[0] / JERK
+    goal = q.copy()
+    goal[0] += speed[0] * t + accel[0] * t**2 / 2 + JERK * t**3 / 6
+    return _JointState(q, speed, accel, goal)
+
+
+@pytest.mark.parametrize('state', [_logged_no_plan_state(), _capped_no_plan_state()], ids=['logged', 'capped'])
+def test_a_state_that_ruckig_finds_no_plan_from_keeps_the_jerk_limit_and_comes_to_rest_at_the_goal(state: _JointState):
+    tick_s = 0.002
     servo = _servo()
-    _sent_from(servo, sent, speed, accel, goal)
-    out = servo.step(TICK_S)
-    assert np.max(np.abs(out.q - sent)) < 1e-3
+    _sent_from(servo, state.q, state.dq, state.ddq, state.goal)
+    outputs = []
+    for i in range(1, 101):
+        outputs.append(servo.step(i * tick_s))
+        servo.record_sent(outputs[-1].q, outputs[-1], i * tick_s)
+    accels = [state.ddq, *(out.ddq for out in outputs)]
+    assert np.max(np.abs(np.diff(accels, axis=0))) <= JERK * tick_s * (1 + 1e-9)
+    np.testing.assert_allclose(outputs[-1].q, state.goal, atol=1e-9)
+    assert not np.any(outputs[-1].dq)
 
 
 def _stream(

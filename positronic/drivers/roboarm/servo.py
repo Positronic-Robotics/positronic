@@ -260,6 +260,18 @@ class Servo:
         braked_ddq = np.where(at_rest, 0.0, braking)
         return np.where(over, braked_q, q), np.where(over, braked_dq, dq), np.where(over, braked_ddq, ddq)
 
+    def _toward_zero_acceleration(
+        self, q: np.ndarray, dq: np.ndarray, ddq: np.ndarray, dt: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The state ``dt`` after ``q``, ``dq`` and ``ddq``, with the acceleration of each joint moved toward zero at
+        the jerk limit."""
+        limit = self.arm.motion.jerk
+        jerk = -np.sign(ddq) * limit
+        t = np.minimum(np.abs(ddq) / limit, dt)
+        end_dq = dq + ddq * t + jerk * t**2 / 2
+        end_q = q + dq * t + ddq * t**2 / 2 + jerk * t**3 / 6 + end_dq * (dt - t)
+        return end_q, end_dq, np.where(t < dt, 0.0, ddq + jerk * t)
+
     def _plan(self, sent: _Sent, goal: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Sample at ``dt`` a Ruckig plan from ``sent`` to rest at ``goal``, braked inside the joint range."""
         dq, ddq = (np.where(np.abs(x) < self._TINY, 0.0, x) for x in (sent.dq, sent.ddq))
@@ -273,10 +285,17 @@ class Servo:
         try:
             result = self._otg.calculate(inp, self._trajectory)
         except ruckig.RuckigError:
-            # Ruckig finds no plan from some states near the goal; the same state at zero acceleration plans
-            logger.warning('Ruckig found no plan from the joints %s; it plans again at zero acceleration', sent.q)
-            inp.current_acceleration = [0.0] * self._dofs
-            result = self._otg.calculate(inp, self._trajectory)
+            # Ruckig Community finds no plan from some valid states with an acceleration, near the end of a stop
+            if not np.any(ddq):
+                raise
+            logger.warning(
+                'Ruckig found no plan from the joints %s at the speed %s and the acceleration %s; the acceleration '
+                'moves toward zero at the jerk limit',
+                sent.q,
+                dq,
+                ddq,
+            )
+            return self._range_brake(sent, *self._toward_zero_acceleration(sent.q, dq, ddq, dt), dt)
         if result not in (ruckig.Result.Working, ruckig.Result.Finished):
             raise RuntimeError(f'Ruckig found no plan: {result}')
         q, dq, ddq = (np.asarray(v, dtype=np.float64) for v in self._trajectory.at_time(dt))
