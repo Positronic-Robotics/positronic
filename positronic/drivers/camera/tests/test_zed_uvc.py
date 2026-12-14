@@ -1,0 +1,552 @@
+"""The ZED in plain USB video mode: the node it finds by serial in a fake sysfs, and the image it makes of a frame."""
+
+import enum
+import errno
+import shutil
+import time
+import types
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+import pimm
+from pimm.tests.testing import MockClock
+from positronic.dataset.serializers import Serializers
+from positronic.drivers.camera import CAPTURE_TIME, HANDOFF_TIME, linux_video, usb, zed_isp, zed_uvc
+from positronic.drivers.camera.tests.fakes import FakeExtensionUnit
+from positronic.drivers.camera.zed_calibration import (
+    BT601_FULL,
+    BT601_LIMITED,
+    DEFAULT_RECTIFICATION,
+    Rectification,
+    Resolution,
+    YuvToRgb,
+    read_calibration,
+    rectified_left,
+)
+from positronic.drivers.faults import DeviceFault, FaultKind
+from positronic.drivers.roboarm.tests.fakes import StopFlag
+from positronic.tests.testing_coutils import RecordingEmitter
+
+FIXTURES = Path(__file__).parent / 'fixtures'
+ZED_2I_SERIAL = 20000001
+WIDTH, HEIGHT = 1280, 720
+
+
+class FakeSysfs:
+    """A sysfs tree of USB devices: each device in its hub's directory, with links between devices and ports."""
+
+    def __init__(self, root: Path):
+        self.devices = root / 'devices'
+        self.bus = root / 'bus'
+        self.devices.mkdir()
+        self.bus.mkdir()
+
+    def root_hub(self, bus: int) -> Path:
+        hub = self.devices / f'usb{bus}'
+        hub.mkdir()
+        return hub
+
+    def device(self, hub: Path, port: int, vendor: str = '2b03', serial: str | None = None) -> Path:
+        """A device on port ``port`` of ``hub``, with its port directory and its links."""
+        root = hub.name.startswith('usb')
+        name = f'{hub.name[3:]}-{port}' if root else f'{hub.name}.{port}'
+        interface = f'{hub.name[3:]}-0:1.0' if root else f'{hub.name}:1.0'
+        port_dir = hub / interface / f'{hub.name}-port{port}'
+        port_dir.mkdir(parents=True)
+        device = hub / name
+        device.mkdir()
+        (device / 'idVendor').write_text(f'{vendor}\n')
+        if serial is not None:
+            (device / 'serial').write_text(f'{serial}\n')
+        (device / 'port').symlink_to(port_dir)
+        (port_dir / 'device').symlink_to(device)
+        (self.bus / name).symlink_to(device)
+        return device
+
+    @staticmethod
+    def pair(a: Path, b: Path) -> None:
+        """Make the ports of devices ``a`` and ``b`` the two halves of one USB 3 port."""
+        (a / 'port' / 'peer').symlink_to((b / 'port').resolve())
+        (b / 'port' / 'peer').symlink_to((a / 'port').resolve())
+
+    @staticmethod
+    def video(device: Path, first_node: int) -> None:
+        """The capture node and the metadata node of a UVC device."""
+        for index in (0, 1):
+            node = device / f'{device.name}:1.0' / 'video4linux' / f'video{first_node + index}'
+            node.mkdir(parents=True)
+            (node / 'index').write_text(f'{index}\n')
+
+
+@pytest.fixture
+def sysfs(tmp_path, monkeypatch) -> FakeSysfs:
+    fake = FakeSysfs(tmp_path)
+    monkeypatch.setattr(usb, 'USB_DEVICES_DIR', fake.bus)
+    return fake
+
+
+def test_a_zed_2i_behind_a_usb_3_hub_has_the_capture_node_of_the_video_half_beside_its_hid_half(sysfs):
+    # A ZED 2i whose HID half is behind a hub inside the camera, on the high-speed half of an outer hub.
+    high_speed, super_speed = sysfs.root_hub(3), sysfs.root_hub(4)
+    outer_hub_hs, outer_hub_ss = sysfs.device(high_speed, 3, vendor='05e3'), sysfs.device(super_speed, 1, vendor='05e3')
+    sysfs.pair(outer_hub_hs, outer_hub_ss)
+    camera_hub = sysfs.device(outer_hub_hs, 4, vendor='2b03')
+    sysfs.device(camera_hub, 2, serial='20000002')
+    video = sysfs.device(outer_hub_ss, 4, serial='OV0001')
+    sysfs.pair(camera_hub, video)
+    sysfs.video(video, 0)
+
+    assert zed_uvc.video_node(20000002) == Path('/dev/video0')
+
+
+def _two_zed_2i_and_a_zed_mini(sysfs: FakeSysfs) -> None:
+    """Two ZED 2i and a ZED Mini on the ports of a host. Each video half carries the serial OV0001."""
+    high_speed, super_speed = sysfs.root_hub(1), sysfs.root_hub(2)
+    for hs_port, ss_port, serial, first_node in ((2, 3, '20000003', 0), (6, 4, '20000004', 2)):
+        camera_hub = sysfs.device(high_speed, hs_port)
+        sysfs.device(camera_hub, 2, serial=serial)
+        video = sysfs.device(super_speed, ss_port, serial='OV0001')
+        sysfs.pair(camera_hub, video)
+        sysfs.video(video, first_node)
+    mini_hid = sysfs.device(high_speed, 5, serial='10000002')
+    mini_video = sysfs.device(super_speed, 2)
+    sysfs.pair(mini_hid, mini_video)
+    sysfs.video(mini_video, 4)
+
+
+def test_each_of_two_zed_2i_and_a_zed_mini_has_its_own_capture_node(sysfs):
+    _two_zed_2i_and_a_zed_mini(sysfs)
+
+    assert zed_uvc.video_node(20000003) == Path('/dev/video0')
+    assert zed_uvc.video_node(20000004) == Path('/dev/video2')
+    assert zed_uvc.video_node(10000002) == Path('/dev/video4')
+
+
+def test_a_serial_that_no_device_carries_has_no_capture_node(sysfs):
+    _two_zed_2i_and_a_zed_mini(sysfs)
+
+    assert zed_uvc.video_node(12345678) is None
+
+
+def test_a_zed_whose_video_half_is_not_on_the_bus_has_no_capture_node(sysfs):
+    # A cable that carries only the high-speed half: the HID half enumerates, and the video half does not.
+    high_speed, super_speed = sysfs.root_hub(1), sysfs.root_hub(2)
+    hid = sysfs.device(high_speed, 5, serial='10000002')
+    empty_port = super_speed / '2-0:1.0' / 'usb2-port2'
+    empty_port.mkdir(parents=True)
+    (hid / 'port' / 'peer').symlink_to(empty_port)
+
+    assert zed_uvc.video_node(10000002) is None
+
+
+def test_a_capture_device_of_another_vendor_on_the_peer_port_is_not_the_zed(sysfs):
+    high_speed, super_speed = sysfs.root_hub(1), sysfs.root_hub(2)
+    hid = sysfs.device(high_speed, 5, serial='10000002')
+    other = sysfs.device(super_speed, 2, vendor='046d')
+    sysfs.pair(hid, other)
+    sysfs.video(other, 0)
+
+    assert zed_uvc.video_node(10000002) is None
+
+
+class PixelFormat(enum.Enum):
+    YUYV = 'YUYV'
+    UYVY = 'UYVY'
+    H264 = 'H264'
+    HEVC = 'HEVC'
+    VP8 = 'VP80'
+    VP9 = 'VP90'
+    MPEG4 = 'MPG4'
+    MJPEG = 'MJPG'
+
+
+class BufferFlag(enum.IntFlag):
+    ERROR = 0x40
+
+
+CONTROL_NAMES = ('brightness', 'contrast', 'saturation', 'hue', 'sharpness', 'gamma', 'white_balance_automatic')
+# The start of the exposure of the first frame, on the monotonic clock, in microseconds
+EXPOSED_AT_US = 5_000_000
+FRAME_US = 33_333
+
+
+class FakeDevice:
+    """A V4L2 device that sends ``frame`` at each read, ``size`` wide and high.
+
+    The n-th read carries the n-th of ``flags``, and 0 after them. Its exposure starts n frames after the first.
+    """
+
+    def __init__(self, path: Path, frame: np.ndarray, size: tuple[int, int], flags: tuple[int, ...]):
+        self.path, self.frame, self.size = path, frame, size
+        self.flags = list(flags)
+        self.reads = 0
+        self.buffers: int | None = None
+        self.info = types.SimpleNamespace(buffers=['capture'])
+        self.format: tuple | None = None
+        self.controls = {name: types.SimpleNamespace(value=None) for name in CONTROL_NAMES}
+
+    def fileno(self) -> int:
+        return 3
+
+    def open(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def set_format(self, buffer_type, width: int, height: int, pixel_format: str) -> None:
+        self.format = (buffer_type, width, height, pixel_format)
+
+    def set_fps(self, buffer_type, fps: int) -> None:
+        pass
+
+    def read(self, timeout: float | None) -> types.SimpleNamespace:
+        width, height = self.size
+        exposed_us = EXPOSED_AT_US + self.reads * FRAME_US
+        self.reads += 1
+        return types.SimpleNamespace(
+            data=self.frame.tobytes(),
+            width=width,
+            height=height,
+            pixel_format=PixelFormat.YUYV,
+            flags=BufferFlag(self.flags.pop(0) if self.flags else 0),
+            buff=types.SimpleNamespace(
+                timestamp=types.SimpleNamespace(secs=exposed_us // 1_000_000, usecs=exposed_us % 1_000_000)
+            ),
+        )
+
+
+class FakeCapture:
+    def __init__(self, device: FakeDevice, size: int = 2):
+        device.buffers = size
+        self.buffer = types.SimpleNamespace(frame_reader=types.SimpleNamespace(read=device.read))
+
+    def open(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def _yuyv(height: int, width: int, y: int, u: int, v: int) -> np.ndarray:
+    frame = np.empty((height, width, 2), dtype=np.uint8)
+    frame[..., 0] = y
+    frame[:, 0::2, 1] = u
+    frame[:, 1::2, 1] = v
+    return frame
+
+
+@pytest.fixture(autouse=True)
+def extension_unit(monkeypatch) -> FakeExtensionUnit:
+    """The vendor extension unit of each fake ZED."""
+    unit = FakeExtensionUnit()
+    monkeypatch.setattr(zed_isp, 'fcntl', types.SimpleNamespace(ioctl=unit.ioctl))
+    monkeypatch.setattr(zed_isp.ZedRegisters, '_ANSWER_SEC', 0.0)
+    return unit
+
+
+@pytest.fixture(autouse=True)
+def _opencv_threads():
+    """Give OpenCV back the thread count that a camera run sets."""
+    threads = cv2.getNumThreads()
+    yield
+    cv2.setNumThreads(threads)
+
+
+def _camera(
+    monkeypatch,
+    frame: np.ndarray,
+    rectification: Rectification = DEFAULT_RECTIFICATION,
+    size=(2 * WIDTH, HEIGHT),
+    flags: tuple[int, ...] = (),
+    **options,
+):
+    """The driver for the ZED 2i fixture, whose capture node sends ``frame``, and the devices it opened."""
+    opened: list[FakeDevice] = []
+
+    def device(path: Path) -> FakeDevice:
+        opened.append(FakeDevice(path, frame, size, flags))
+        return opened[-1]
+
+    monkeypatch.setattr(linux_video, 'Device', device)
+    monkeypatch.setattr(linux_video, 'VideoCapture', FakeCapture)
+    monkeypatch.setattr(linux_video, 'PixelFormat', PixelFormat)
+    monkeypatch.setattr(zed_uvc, 'BufferFlag', BufferFlag)
+    monkeypatch.setattr(zed_uvc, 'video_node', lambda serial: Path('/dev/video7') if serial == ZED_2I_SERIAL else None)
+    camera = zed_uvc.ZedUvcCamera(ZED_2I_SERIAL, calibration_dir=FIXTURES, rectification=rectification, **options)
+    return camera, opened
+
+
+def _first_message(camera: zed_uvc.ZedUvcCamera) -> tuple[pimm.Time, np.ndarray]:
+    clock, frames = MockClock(), RecordingEmitter()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    for command in camera.run(StopFlag(), clock):
+        images = [(stamp, data) for stamp, data in frames.emitted if not isinstance(data, pimm.SignalError)]
+        if images:
+            stamp, data = images[0]
+            return stamp, Serializers.camera_images(data)
+        assert isinstance(command, pimm.Sleep)
+        clock.advance(command.seconds)
+        assert clock.now() < 1.0, 'no image in 1 s'
+    raise AssertionError('the loop ended before it sent an image')
+
+
+def _first_image(camera: zed_uvc.ZedUvcCamera) -> np.ndarray:
+    return _first_message(camera)[1]
+
+
+def _first_error(camera: zed_uvc.ZedUvcCamera) -> DeviceFault:
+    clock, frames = MockClock(), RecordingEmitter()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    next(camera.run(StopFlag(), clock))
+    (error,) = [data for _, data in frames.emitted]
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.CAMERA
+    return error
+
+
+def test_the_camera_opens_the_capture_node_of_its_serial_at_the_side_by_side_size(monkeypatch):
+    camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    _first_image(camera)
+
+    (device,) = opened
+    assert device.path == Path('/dev/video7')
+    assert device.format == ('capture', 2 * WIDTH, HEIGHT, 'YUYV')
+
+
+def test_each_open_sets_the_image_settings_of_the_sdk_with_the_sharpening_of_the_camera_off(
+    monkeypatch, extension_unit
+):
+    camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    _first_image(camera)
+
+    (device,) = opened
+    assert {name: control.value for name, control in device.controls.items()} == {
+        'brightness': 4,
+        'contrast': 4,
+        'saturation': 4,
+        'hue': 0,
+        'sharpness': 0,
+        'gamma': 8,
+        'white_balance_automatic': 1,
+    }
+    preset_8 = zed_isp.GAMMA_PRESETS[7]
+    assert [extension_unit.registers[0x80181500 + offset] for offset in range(15)] == list(preset_8[:15])
+    assert [extension_unit.registers[0x80181D00 + offset] for offset in range(15)] == list(preset_8[:15])
+    assert extension_unit.registers[0x80181510] == extension_unit.registers[0x80181D10] == 1
+
+
+def test_a_camera_with_no_gamma_preset_keeps_its_tone_curve_and_its_gamma_control(monkeypatch, extension_unit):
+    camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), gamma_preset=None)
+    _first_image(camera)
+
+    (device,) = opened
+    assert device.controls['gamma'].value is None
+    assert extension_unit.registers == {}
+
+
+def test_a_camera_whose_tone_curve_does_not_take_holds_a_camera_fault_that_names_the_register(
+    monkeypatch, extension_unit
+):
+    extension_unit.stuck = {0x80181510: 0}
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+
+    error = _first_error(camera)
+
+    assert 'ZED register 0x80181510 reads 0 after a write of 1' in str(error)
+
+
+def test_a_gamma_preset_outside_1_to_9_refuses_to_build(monkeypatch):
+    with pytest.raises(ValueError, match='not 10'):
+        _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), gamma_preset=10)
+
+
+def test_a_camera_without_a_control_that_it_must_set_holds_a_camera_fault_that_names_the_control(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    camera.controls = (*camera.controls, ('zoom_absolute', 2))
+
+    error = _first_error(camera)
+
+    assert 'Control zoom_absolute does not take 2' in str(error)
+
+
+def test_the_camera_queues_8_frame_buffers(monkeypatch):
+    camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    _first_image(camera)
+
+    (device,) = opened
+    assert device.buffers == 8
+
+
+def test_a_frame_with_the_error_flag_is_dropped_and_the_next_frame_is_sent(monkeypatch):
+    camera, opened = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), flags=(BufferFlag.ERROR,))
+
+    stamp, _ = _first_message(camera)
+
+    assert stamp[CAPTURE_TIME] == (EXPOSED_AT_US + FRAME_US) * 1_000
+    assert opened[0].reads == 2
+
+
+def test_each_image_carries_the_start_of_its_exposure_and_a_later_hand_off_on_the_monotonic_clock(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    before = time.monotonic_ns()
+
+    stamp, _ = _first_message(camera)
+
+    assert stamp[CAPTURE_TIME] == EXPOSED_AT_US * 1_000
+    assert before <= stamp[HANDOFF_TIME] <= time.monotonic_ns()
+
+
+def test_the_camera_runs_opencv_on_one_thread(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    cv2.setNumThreads(4)
+
+    _first_image(camera)
+
+    assert cv2.getNumThreads() == 1
+
+
+def test_the_image_is_the_left_half_of_the_frame_at_the_size_of_one_sensor(monkeypatch):
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 81, 90, 240)  # red on the left
+    frame[:, WIDTH:] = _yuyv(HEIGHT, WIDTH, 145, 54, 34)  # green on the right
+    camera, _ = _camera(monkeypatch, frame)
+
+    image = _first_image(camera)
+
+    assert image.shape == (HEIGHT, WIDTH, 3) and image.dtype == np.uint8
+    red, green, blue = (int(level) for level in np.median(image.reshape(-1, 3), axis=0))
+    assert red > 200 and green < 30 and blue < 30
+
+
+def test_a_point_of_the_raw_left_image_is_where_the_calibration_puts_it_in_the_image(monkeypatch):
+    raw_point = (500, 300)
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 16, 128, 128)
+    frame[raw_point[1] - 1 : raw_point[1] + 2, raw_point[0] - 1 : raw_point[0] + 2, 0] = 235
+    camera, _ = _camera(monkeypatch, frame)
+
+    image = _first_image(camera)
+
+    calibration = read_calibration(FIXTURES / f'SN{ZED_2I_SERIAL}.conf', Resolution.HD720)
+    rotation, matrix = rectified_left(calibration, Rectification())
+    left = calibration.left
+    expected = cv2.undistortPoints(
+        np.array([[raw_point]], dtype=np.float64), left.camera_matrix, left.distortion, R=rotation, P=matrix
+    )[0, 0]
+    brightest = np.unravel_index(np.argmax(image[..., 1]), image.shape[:2])
+    assert np.abs(np.array([brightest[1], brightest[0]]) - expected).max() <= 1.5
+
+
+# A focal length far below the sensor's, so the corners of the image see past the sensor
+WIDE = Rectification(focal_px=200.0)
+CONVERSIONS = [
+    pytest.param(BT601_LIMITED, id='bt601_limited'),
+    pytest.param(BT601_FULL, id='bt601_full'),
+    pytest.param(YuvToRgb(matrix=BT601_FULL.matrix, y_offset=17.0), id='full_matrix_y_offset_17'),
+]
+
+
+@pytest.mark.parametrize('colour', CONVERSIONS)
+def test_a_pixel_that_no_sensor_pixel_reaches_is_black_with_each_colour_conversion(monkeypatch, colour):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), rectification=WIDE, colour=colour)
+
+    image = _first_image(camera)
+
+    assert image[0, 0].tolist() == [0, 0, 0]
+    assert image[HEIGHT // 2, WIDTH // 2].min() > 60
+
+
+@pytest.mark.parametrize('colour', CONVERSIONS)
+def test_a_set_border_colour_is_the_colour_of_a_pixel_that_no_sensor_pixel_reaches(monkeypatch, colour):
+    border = (40, 80, 120)
+    frame = _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128)
+    camera, _ = _camera(monkeypatch, frame, rectification=WIDE, colour=colour, border_rgb=border)
+
+    image = _first_image(camera)
+
+    assert np.abs(image[0, 0].astype(int) - np.array(border)).max() <= 2
+
+
+def test_the_default_colour_conversion_is_bt601_in_full_range_as_the_zed_sdk_converts(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 100, 160, 90))
+
+    image = _first_image(camera)
+
+    # R = Y + 1.402 (V - 128), G = Y - 0.344 (U - 128) - 0.714 (V - 128), B = Y + 1.772 (U - 128)
+    assert image[HEIGHT // 2, WIDTH // 2].tolist() == [47, 116, 157]
+
+
+def _grey_step(dark: int, bright: int) -> np.ndarray:
+    """A side-by-side frame whose left image is ``dark`` left of its middle column and ``bright`` from it on."""
+    frame = _yuyv(HEIGHT, 2 * WIDTH, dark, 128, 128)
+    frame[:, WIDTH // 2 : WIDTH, 0] = bright
+    return frame
+
+
+def _middle_row_at_the_step(image: np.ndarray) -> tuple[np.ndarray, int, int]:
+    """The middle row of ``image`` near the step, and its levels far left and far right of the step."""
+    row = image[HEIGHT // 2].astype(int)
+    assert (row == row[:, :1]).all(), 'a grey step stays grey'
+    levels = row[:, 0]
+    return levels[WIDTH // 2 - 100 : WIDTH // 2 + 100], levels[WIDTH // 4], levels[3 * WIDTH // 4]
+
+
+def test_a_step_edge_gets_the_overshoot_on_both_sides_that_the_sdk_sharpening_gives(monkeypatch):
+    camera, _ = _camera(monkeypatch, _grey_step(100, 140))
+
+    near, dark, bright = _middle_row_at_the_step(_first_image(camera))
+
+    # The SDK's kernel spans 1.5 to 2 times the step, at each sub-pixel position of the step
+    assert near.max() - near.min() >= 1.4 * (bright - dark)
+    assert near.min() < dark and near.max() > bright
+
+
+def test_a_camera_with_sharpening_0_keeps_a_step_edge_without_overshoot(monkeypatch):
+    camera, _ = _camera(monkeypatch, _grey_step(100, 140), sharpening=0.0)
+
+    near, dark, bright = _middle_row_at_the_step(_first_image(camera))
+
+    assert near.min() == dark and near.max() == bright
+
+
+def test_the_sharpening_clips_a_strong_edge_to_0_and_255(monkeypatch):
+    camera, _ = _camera(monkeypatch, _grey_step(30, 225))
+
+    near, _, _ = _middle_row_at_the_step(_first_image(camera))
+
+    assert near.min() == 0 and near.max() == 255
+
+
+def test_a_frame_of_another_size_is_dropped_and_the_camera_holds_a_fault_after_the_first_frame_wait(monkeypatch):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, WIDTH, 128, 128, 128), size=(WIDTH, HEIGHT))
+    clock, frames = MockClock(), RecordingEmitter()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    for command in camera.run(StopFlag(), clock):
+        assert isinstance(command, pimm.Sleep)
+        clock.advance(command.seconds)
+        if clock.now() > camera.FIRST_FRAME_SEC + 0.1:
+            break
+
+    (error,) = [data for _, data in frames.emitted]
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.CAMERA
+    assert 'sent no frame' in str(error)
+
+
+def test_a_camera_whose_serial_is_not_on_the_bus_holds_a_camera_fault_that_names_the_serial(monkeypatch, tmp_path):
+    shutil.copy(FIXTURES / f'SN{ZED_2I_SERIAL}.conf', tmp_path / 'SN30000001.conf')
+    _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128))
+    camera = zed_uvc.ZedUvcCamera(30000001, calibration_dir=tmp_path)
+
+    error = _first_error(camera)
+
+    assert 'No ZED with serial 30000001' in str(error)
+    assert isinstance(error.__cause__, OSError) and error.__cause__.errno == errno.ENODEV
+
+
+def test_a_camera_without_its_calibration_file_refuses_to_build_and_names_the_file(tmp_path):
+    with pytest.raises(FileNotFoundError, match=str(tmp_path / 'SN40000001.conf')):
+        zed_uvc.ZedUvcCamera(40000001, calibration_dir=tmp_path)

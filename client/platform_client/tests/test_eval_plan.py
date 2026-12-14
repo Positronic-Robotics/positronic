@@ -179,6 +179,7 @@ A_PER_TASK_VALUE = {
     'camera_vantage': 'phail',
     'external_cameras': {'side': 'left'},
     'clutter': {'count_min': 1, 'count_max': 2},
+    'clutter_objects': ['Steel spoon'],
     'scene_seed': 'scene-a',
     'start_pose': 'droid_reset',
 }
@@ -830,6 +831,41 @@ def test_a_count_below_one_is_refused_at_every_level():
 def test_a_clutter_draw_needs_a_range():
     with pytest.raises(ValidationError, match='which is no range'):
         a_plan(clutter={'count_min': 8, 'count_max': 4})
+
+
+def test_a_plan_and_a_task_each_name_clutter_objects():
+    plan = a_plan(clutter_objects=['Bowl'], tasks=[SPOONS, {'task_id': MUG, 'clutter_objects': ['Steel fork', 'Bowl']}])
+    assert (plan.clutter_objects, plan.tasks[0].clutter_objects) == (['Bowl'], None)
+    assert plan.tasks[1].clutter_objects == ['Steel fork', 'Bowl']
+    sent = plan.model_dump(mode='json')
+    assert sent['clutter_objects'] == ['Bowl'] and sent['tasks'][1]['clutter_objects'] == ['Steel fork', 'Bowl']
+    assert 'clutter_objects' not in sent['tasks'][0]
+    assert EvalPlan.model_validate(sent) == plan
+
+
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_a_level_that_names_no_clutter_objects_omits_them_from_its_dump(mode: str):
+    """A platform that does not declare the field refuses it as unknown, so a plan that names no clutter object
+    must send none."""
+    sent = a_plan().model_dump(mode=mode)
+    assert 'clutter_objects' not in sent
+    assert 'clutter_objects' not in sent['tasks'][0]
+    assert not any('clutter_objects' in entry for entry in sent['endpoints'])
+
+
+@pytest.mark.parametrize(
+    ('names', 'match'),
+    [
+        ([], 'at least 1 item'),
+        ([''], 'at least 1 character'),
+        (['Bowl', 'Steel fork', 'Bowl'], 'clutter_objects names Bowl more than once'),
+    ],
+)
+def test_clutter_objects_name_each_object_once_and_name_at_least_one(names: list[str], match: str):
+    with pytest.raises(ValidationError, match=match):
+        a_plan(clutter_objects=names)
+    with pytest.raises(ValidationError, match=match):
+        a_plan(tasks=[{'task_id': SPOONS, 'clutter_objects': names}])
 
 
 # No assertion below may find this value in a rendering of a plan.
