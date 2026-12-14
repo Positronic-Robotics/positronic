@@ -10,6 +10,7 @@ from positronic_model_server.spec import ARGS, LATEST, NAME, PAR, SEQ, VERSION
 
 from positronic.policy.base import Processor
 from positronic.policy.codecs import (
+    BaseHelpFields,
     BinarizeGripInference,
     BinarizeGripTraining,
     ChangeEEFrame,
@@ -49,11 +50,19 @@ from positronic.policy.compatibility import (
     bimanual_joints_action_v1,
     chunked_schedule_v2,
     chunked_schedule_v3,
+    hold_latest_commands_v1,
     pack_observation_fields_v1,
     restrict_image_size_v1,
     unpack_action_chunk_v1,
 )
-from positronic.policy.processors import EndOnField, HoldLatestCommands, InferenceSchedule, Periodic, TrajectoryPlayer
+from positronic.policy.processors import (
+    CallTag,
+    EndOnField,
+    HoldLatestCommands,
+    InferenceSchedule,
+    Periodic,
+    TrajectoryPlayer,
+)
 from positronic.policy.sequential import Sequential
 from positronic.utils.versions import Version, resolve_version
 
@@ -67,6 +76,8 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
         EncodeVideo,
         EndCommand,
         EndOnField,
+        CallTag,
+        BaseHelpFields,
         HoldLatestCommands,
         InferenceSchedule,
         Periodic,
@@ -107,6 +118,7 @@ COMPONENTS[CHUNKED_SCHEDULE] = {2: Version(chunked_schedule_v2), 3: Version(chun
 COMPONENTS[RTCScheduleV1.WIRE_NAME] = {1: Version(RTCScheduleV1.from_spec_args)}
 # Version 1 takes no arguments and flips the one-arm channels.
 COMPONENTS[FlipGrip.WIRE_NAME][FlipGrip.ONE_ARM_VERSION] = Version(lambda: FlipGrip())
+COMPONENTS[HoldLatestCommands.WIRE_NAME][HoldLatestCommands.UNSTAMPED_VERSION] = Version(hold_latest_commands_v1)
 
 
 COMPONENT_ENTRY_POINTS = 'positronic.policy.components'

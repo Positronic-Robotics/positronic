@@ -14,6 +14,7 @@ from .base import Codec, PolicyCommandError
 from .end import EndCommand
 from .geometry import ChangeEEFrame, ConvertPose
 from .gripper import BinarizeGripInference, BinarizeGripTraining, FlipGrip
+from .help import BaseHelpFields
 from .image import EncodeImages, EncodeVideo, Resample, ResizeMode, TransformImages
 from .metadata import (
     ACTION,

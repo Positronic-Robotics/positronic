@@ -268,8 +268,10 @@ explicit = true
 
 [tool.pytest.ini_options]
 # Search roots, not a list of suites, so a new `tests/` directory is collected without being registered
-testpaths = ["client", "evals", "model_server", "pimm", "positronic", "utilities", "vocabulary", "wire"]
+testpaths = ["aspire", "client", "evals", "model_server", "pimm", "positronic", "utilities", "vocabulary", "wire"]
 python_files = ["test_*.py", "*_test.py"]
+# ASPIRE (aspire/) is outside the workspace, so its tests import it from its directory.
+pythonpath = ["aspire"]
 addopts = [
     # The suite waits on spawned processes and sockets about as much as it computes, so it scales with cores.
     # `-n0` puts it back in one process, which live logs and `--pdb` need.
@@ -304,7 +306,15 @@ markers = [
 
 [tool.coverage.run]
 branch = true
-source = ["pimm", "platform_client", "positronic", "positronic_evals", "positronic_wire", "positronic_model_server"]
+source = [
+    "pimm",
+    "platform_client",
+    "positronic",
+    "positronic_aspire",
+    "positronic_evals",
+    "positronic_wire",
+    "positronic_model_server",
+]
 
 [tool.coverage.report]
 show_missing = true
@@ -351,7 +361,8 @@ skip-magic-trailing-comma = true
 # .basedpyright/baseline.json; only NEW errors fail. Modules are strictened incrementally.
 typeCheckingMode = "standard"
 pythonVersion = "3.11"
-include = ["client", "evals", "model_server", "pimm", "positronic", "wire"]
+include = ["aspire", "client", "evals", "model_server", "pimm", "positronic", "wire"]
+extraPaths = ["aspire"]
 # mujoco ships no `.pyi` and re-exports from binary extension modules, so its whole API reads as
 # attribute errors without these. Regenerate with utilities/generate_mujoco_stubs.py.
 stubPath = "stubs"

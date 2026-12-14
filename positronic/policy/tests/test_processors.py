@@ -27,6 +27,7 @@ from positronic.policy import spec
 from positronic.policy.base import Answer, NotAnswered, Policy, PolicyEnd, QueueFull, Step
 from positronic.policy.codecs import (
     ACTION,
+    BaseHelpFields,
     BinarizeGripInference,
     BinarizeGripTraining,
     ChangeEEFrame,
@@ -59,8 +60,9 @@ from positronic.policy.codecs.observation import (
 )
 from positronic.policy.compatibility import CHUNKED_SCHEDULE, ObservationCodecV1, RTCScheduleV1
 from positronic.policy.executor import Executor, WaitStatus
-from positronic.policy.keys import CALL_ID, CALL_TIMINGS, ELAPSED_SEC, END, RTC
+from positronic.policy.keys import CALL, CALL_ID, CALL_TIMINGS, ELAPSED_SEC, END, RTC
 from positronic.policy.processors import (
+    CallTag,
     ChunkedSchedule,
     ConstantDuration,
     DelayEstimate,
@@ -1037,6 +1039,39 @@ def test_hold_latest_commands_polls_a_pending_reply_on_its_own_deadlines(executi
     clock.advance_to_ns(waiting.resume_at_ns)
     assert run.send({}).commands == {MOTOR: 1}
     run.close()
+
+
+def test_hold_latest_commands_stamps_each_poll_with_its_time_under_obs_time_key(execution, monkeypatch):
+    runtime, clock = execution
+    model = SlowModel(runtime)
+    monkeypatch.setattr(runtime, 'submit', model.submit)
+    run = runtime.start(HoldLatestCommands(fps=10, obs_time_key='time'), Mock())
+    clock.advance_to_ns(PERIOD_NS)
+    run.send({MOTOR: 1})
+    assert model.requests == [{MOTOR: 1, 'time': PERIOD_NS}]
+    run.close()
+
+
+def test_hold_latest_commands_states_version_2_only_with_obs_time_key():
+    stamped, unstamped = HoldLatestCommands(fps=10, obs_time_key='time'), HoldLatestCommands(fps=10)
+    assert stamped.to_spec() == {NAME: 'hold_latest_commands', VERSION: 2, ARGS: {'fps': 10.0, 'obs_time_key': 'time'}}
+    assert unstamped.to_spec() == {NAME: 'hold_latest_commands', VERSION: 1, ARGS: {'fps': 10.0}}
+    for policy in (stamped, unstamped):
+        assert spec.from_spec(policy.to_spec()).to_spec() == policy.to_spec()
+    with pytest.raises(TypeError):
+        spec.from_spec({**stamped.to_spec(), VERSION: 1})
+
+
+def test_call_tag_moves_the_call_field_of_each_step_to_its_outputs_and_returns_the_end(execution):
+    runtime, _ = execution
+    steps = [Step({MOTOR: 1, CALL: 'grasp#1'}, 10, {'score': 2}), Step({MOTOR: 2}, 20)]
+    inner = Mock(send=Mock(side_effect=[*steps, StopIteration(PolicyEnd.COMPLETE)]))
+    run = runtime.start(CallTag(), inner)
+    assert run.send({}) == Step({MOTOR: 1}, 10, {'score': 2, CALL: 'grasp#1'})
+    assert run.send({}) == Step({MOTOR: 2}, 20)
+    with pytest.raises(StopIteration) as stop:
+        run.send({})
+    assert stop.value.value is PolicyEnd.COMPLETE
 
 
 def _trajectory(values, start_ns=0, *, fps=10):
@@ -2586,10 +2621,12 @@ def test_wire_names_match_the_registered_components():
             latency_estimate=DelayEstimate.max(),
         ),
         'trajectory_player': TrajectoryPlayer(),
-        'hold_latest_commands': HoldLatestCommands(fps=10),
+        'hold_latest_commands': HoldLatestCommands(fps=10, obs_time_key='time'),
         'encode_images': EncodeImages([['camera']]),
         'encode_video': EncodeVideo([['camera']], bitrate=500_000, fps=30),
         'end_on_field': EndOnField(),
+        'call_tag': CallTag(),
+        'base_help_fields': BaseHelpFields(),
         'end_command': EndCommand(),
         'binarize_grip_training': BinarizeGripTraining(('grip',)),
         'binarize_grip_inference': BinarizeGripInference(),

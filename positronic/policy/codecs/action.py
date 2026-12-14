@@ -112,7 +112,9 @@ class JointPositionAction(CommandsPathCodec):
         }
 
     def _decode_single(self, data: dict) -> dict:
-        if not data or _channel_absent(data, self._channel_suffix, self._joints_key, self._grip_key):
+        if data.keys() <= RESERVED_FIELDS or _channel_absent(
+            data, self._channel_suffix, self._joints_key, self._grip_key
+        ):
             return {}
         return {
             self._command: command.JointPosition(
@@ -163,7 +165,7 @@ class CartesianDeltaAction(CommandsPathCodec):
         return {self._action_key: _with_grip(target.delta.as_vector(self._rotation_rep), values, self._grip)}
 
     def _decode_single(self, data: dict) -> dict:
-        if not data or _channel_absent(data, self._channel_suffix, self._action_key):
+        if data.keys() <= RESERVED_FIELDS or _channel_absent(data, self._channel_suffix, self._action_key):
             return {}
         action = np.asarray(data[self._action_key])
         expected = 4 + self._rotation_rep.size
@@ -279,7 +281,7 @@ class AbsoluteJointsAction(CommandsPathCodec):
         return {self._action: _with_grip(_joint_targets(values, self._command, self.num_joints), values, self._grip)}
 
     def _decode_single(self, data: dict) -> dict:
-        if not data or _channel_absent(data, self._channel_suffix, self._action):
+        if data.keys() <= RESERVED_FIELDS or _channel_absent(data, self._channel_suffix, self._action):
             return {}
         action_vector = np.asarray(data[self._action])
         if action_vector.shape != (self.num_joints + 1,):
@@ -392,7 +394,7 @@ class JointDeltaAction(CommandsPathCodec):
         return {self._action: _with_grip(velocities / self.MAX_JOINT_DELTA, values, self._grip)}
 
     def _decode_single(self, data: dict) -> dict:
-        if not data or _channel_absent(data, self._channel_suffix, self._action):
+        if data.keys() <= RESERVED_FIELDS or _channel_absent(data, self._channel_suffix, self._action):
             return {}
         action_vector = data[self._action]
         if action_vector.shape[-1] != self.num_joints + 1:

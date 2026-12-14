@@ -1,0 +1,11 @@
+# A plan for the lab rig: the served example at your own host. File it with `positronic eval run --from-file`.
+tasks:
+  - <a task id>  # take it from `positronic eval catalog`
+endpoints:
+  - name: aspire
+    wire: websocket
+    address: {host: <your host>, port: 8000, path: /api/v1/session}
+    # auth_token_file: <the file that holds AUTH_TOKEN>  # when the server checks a token
+episodes_per_endpoint: 1
+cap_per_episode_sec: 180
+policy_preset: production

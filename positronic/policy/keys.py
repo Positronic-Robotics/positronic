@@ -41,8 +41,12 @@ END = 'end'
 HELP = 'help'
 WITHDRAW = 'withdraw'
 ANSWER = 'answer'
+# The step output that names the call that sent the step, as f'{name}#{number}', where the number counts the calls of
+# the name that its caller made. A call inside a call joins the two with '/': 'pick#1/grasp#2'. A served policy sends
+# it as a reserved field of each answer element, and ``processors.CallTag`` moves it to the step outputs.
+CALL = 'call'
 # An element that holds only reserved fields has no action.
-RESERVED_FIELDS = frozenset({END, HELP, WITHDRAW, ANSWER})
+RESERVED_FIELDS = frozenset({END, HELP, WITHDRAW, ANSWER, CALL})
 
 POLICY_META = 'inference.policy'
 OUTPUT_PREFIX = 'policy.'
@@ -52,9 +56,6 @@ OBS_TIME_NS = 'obs_time_ns'
 SAMPLE_INDEX = 'sample_index'
 SKIPPED_SAMPLES = 'skipped_samples'
 CALL_ID = 'call_id'
-# The step output that names the call that sent the step, as f'{name}#{number}', where the number counts the calls of
-# the name that its caller made. A call inside a call joins the two with '/': 'pick#1/grasp#2'.
-CALL = 'call'
 CALL_TIMINGS = 'call_timings'
 ELAPSED_SEC = 'elapsed_sec'
 

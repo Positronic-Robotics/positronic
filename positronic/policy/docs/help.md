@@ -30,11 +30,14 @@ request, moves = Help.from_commands(commands)  # request is None when the field 
 
 ## The action codec
 
-`keys.RESERVED_FIELDS` holds `end`, `help`, `withdraw` and `answer`. `AbsolutePositionAction` decodes an element that
-holds only reserved fields to no command. So a model can send an element with a request and no move.
+`keys.RESERVED_FIELDS` holds `end`, `help`, `withdraw`, `answer` and `call`. The action codecs of
+`positronic.policy.codecs.action` decode an element that holds only reserved fields to no command. So a model can send
+an element with a request and no move.
 
-TODO: Carry `help` from a model answer into the commands with a codec, as `EndCommand` carries `end`. Until then, only
-a local base can send a request.
+`BaseHelpFields` is the codec of a remote base that asks for help. It puts `control.has_helper`,
+`control.last_help_answer` and `control.waiting_help` in the wire observation, and carries `help`, `withdraw` and
+`call` from each answer element into the commands, as `EndCommand` carries `end`. `PolicyModel.client_stack` adds it,
+so the codec of a served policy does not compose it again.
 
 ## The example
 
