@@ -185,21 +185,6 @@ TIME_TO_TD2 = 'timeToTd2'
 # How the error starts that the arm's state carries while the safety controller holds the arm for one of those faults.
 # The error adds the faults after this text.
 SAFETY_CONTROLLER_STOP = "The arm's safety controller stopped it for a fault of the control box"
-# The fault of an arm that a reflex holds in Reflex with no error flag.
-EMPTY_REFLEX = 'The arm is in Reflex mode with an empty reflex list'
-
-
-def _arm_fault(st: pf.State) -> str | None:
-    """The fault that the arm holds in ``st``, or None where it holds none.
-
-    A reflex can stop the arm with an empty reflex list. libfranka then holds the arm in Reflex mode with ``error`` 0,
-    and the arm refuses every move until a recovery, as after a reflex that sets the error flag.
-    """
-    if st.error != 0:
-        return st.error_message
-    if st.robot_mode == pf.RobotMode.Reflex:
-        return EMPTY_REFLEX
-    return None
 
 
 class ControlBoxFault(StrEnum):
@@ -377,6 +362,23 @@ class _SafeInputs:
     def _sample_until_stopped(self) -> None:
         while not self._stop.wait(self._POLL_S):
             self.sample()
+
+
+# The fault of an arm that a reflex holds in Reflex with no error flag.
+EMPTY_REFLEX = 'The arm is in Reflex mode with an empty reflex list'
+
+
+def _arm_fault(st: pf.State) -> str | None:
+    """The fault that the arm holds in ``st``, or None where it holds none.
+
+    A reflex can stop the arm with an empty reflex list. libfranka then holds the arm in Reflex mode with ``error`` 0,
+    and the arm refuses every move until a recovery, as after a reflex that sets the error flag.
+    """
+    if st.error != 0:
+        return st.error_message
+    if st.robot_mode == pf.RobotMode.Reflex:
+        return EMPTY_REFLEX
+    return None
 
 
 class _Arm(DriverRun[command.CommandType]):
