@@ -284,16 +284,18 @@ class Servo:
         inp.target_position = goal.tolist()
         try:
             result = self._otg.calculate(inp, self._trajectory)
-        except ruckig.RuckigError:
-            # Ruckig Community finds no plan from some valid states with an acceleration, near the end of a stop
+        except ruckig.RuckigError as error:
+            # Ruckig Community finds no plan from some valid states with an acceleration, near the end of a stop.
+            # The move toward zero acceleration keeps the motion limits, and the next tick plans again.
             if not np.any(ddq):
                 raise
-            logger.warning(
-                'Ruckig found no plan from the joints %s at the speed %s and the acceleration %s; the acceleration '
-                'moves toward zero at the jerk limit',
+            logger.error(
+                'Ruckig found no plan from the joints %s at the speed %s and the acceleration %s (%s); the '
+                'acceleration moves toward zero at the jerk limit',
                 sent.q,
                 dq,
                 ddq,
+                error,
             )
             return self._range_brake(sent, *self._toward_zero_acceleration(sent.q, dq, ddq, dt), dt)
         if result not in (ruckig.Result.Working, ruckig.Result.Finished):
