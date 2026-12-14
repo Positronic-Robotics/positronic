@@ -131,8 +131,7 @@ def serve_molmo_spaces(
 
     The server puts ``robot``, a member of ``Robot``, in the episodes. It loads only the hook files under
     ``hook_root``, and none without it. It runs the episodes of each hook file in an env server process of its own
-    (``hook_router``). That process gets the variables of each directory of ``hook_env`` that holds its hook file, for
-    example a directory of assets that one version of a hook reads.
+    (``hook_router``). That process gets the variables of each directory of ``hook_env`` that holds its hook file.
     """
     return serve_subprocess(functools.partial(_spawn_router, robot, hook_root, hook_env), host)
 
