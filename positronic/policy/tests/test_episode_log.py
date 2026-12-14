@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from pimm.time import Time
-from positronic.policy.episode_log import EpisodeLog
+from positronic.policy.episode_log import ENTRY_BYTES, MAX_KEYS, EpisodeLog
 
 
 class Stamps:
@@ -27,7 +27,7 @@ def _drained(log: EpisodeLog, budget_ns: int | None = None) -> list[tuple[str, A
 
 
 def test_a_record_into_a_full_queue_returns_while_a_drain_writes_and_counts_a_drop():
-    log = EpisodeLog(Stamps(), max_bytes=100)
+    log = EpisodeLog(Stamps(), max_bytes=2 * ENTRY_BYTES + 100)
     log.put('first', b'a' * 60)
     log.put('second', b'b' * 40)
     writing, release = threading.Event(), threading.Event()
@@ -93,8 +93,19 @@ def test_a_mapping_makes_one_series_for_each_key_with_one_stamp_and_an_array_is_
         None,
         {'nested': 1},
         [1, 2],
+        2**63,
     ],
-    ids=['video_frame', 'image16', 'two_dimensions', 'no_dimension', 'str_array', 'none', 'nested_mapping', 'list'],
+    ids=[
+        'video_frame',
+        'image16',
+        'two_dimensions',
+        'no_dimension',
+        'str_array',
+        'none',
+        'nested_mapping',
+        'list',
+        'int_beyond_int64',
+    ],
 )
 def test_a_value_that_the_log_keeps_no_type_of_is_rejected_and_the_other_keys_stay(value, caplog):
     log = EpisodeLog(Stamps())
@@ -104,6 +115,21 @@ def test_a_value_that_the_log_keeps_no_type_of_is_rejected_and_the_other_keys_st
     assert log.rejected == {'call.bad': 2}
     assert [(series, value) for series, value, _ in _drained(log)] == [('call.id', 1), ('call.id', 2)]
     assert len([r for r in caplog.records if 'call.bad' in r.getMessage()]) == 1
+
+
+def test_each_value_counts_its_entry_so_empty_values_fill_the_queue_too():
+    log = EpisodeLog(Stamps(), max_bytes=2 * ENTRY_BYTES)
+    for value in (b'', '', np.zeros(0)):
+        log.put('empty', value)
+    assert len(log) == 2 and log.dropped == {'empty': 1}
+
+
+def test_a_mapping_of_more_than_the_most_keys_is_rejected_as_one_value_of_its_name():
+    log = EpisodeLog(Stamps())
+    log.put('wide', {str(key): key for key in range(MAX_KEYS + 1)})
+    log.put('wide', {str(key): key for key in range(MAX_KEYS)})
+    assert log.rejected == {'wide': 1}
+    assert len(log) == MAX_KEYS
 
 
 def test_a_value_that_the_writer_refuses_is_rejected_and_the_drain_goes_on():

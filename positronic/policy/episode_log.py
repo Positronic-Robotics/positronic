@@ -15,9 +15,13 @@ logger = logging.getLogger(__name__)
 
 # The memory that the queued values of one episode may take.
 MAX_QUEUED_BYTES = 64 * 1024 * 1024
-# The size that a number or a bool counts in the queue.
-_SCALAR_BYTES = 64
-_SCALARS = (bool, int, float, np.bool_, np.integer, np.floating)
+# The size that each queued value counts beside its data: its entry and its stamp.
+ENTRY_BYTES = 64
+# The most keys of one recorded mapping, which bounds the work under the queue lock.
+MAX_KEYS = 64
+_NUMBERS = (bool, float, np.bool_, np.integer, np.floating)
+# The range of a Python int that the recording stores.
+_INT64 = range(-(2**63), 2**63)
 # The dtype kinds of an array that the log keeps: bool, signed integer, unsigned integer and float.
 _ARRAY_KINDS = 'biuf'
 
@@ -27,12 +31,12 @@ def _queued_bytes(value: Any) -> int | None:
 
     The log keeps an array of one dimension, as a vector signal of the recording does.
     """
-    if isinstance(value, _SCALARS):
-        return _SCALAR_BYTES
+    if isinstance(value, _NUMBERS) or (isinstance(value, int) and value in _INT64):
+        return ENTRY_BYTES
     if isinstance(value, str | bytes):
-        return len(value)
+        return ENTRY_BYTES + len(value)
     if isinstance(value, np.ndarray) and value.ndim == 1 and value.dtype.kind in _ARRAY_KINDS:
-        return value.nbytes
+        return ENTRY_BYTES + value.nbytes
     return None
 
 
@@ -86,15 +90,21 @@ class EpisodeLog:
             return dict(self._rejected)
 
     def put(self, name: str, value: Any) -> None:
-        """Queue ``value`` as the next value of the series ``name``, or of ``<name>.<key>`` for each mapping key."""
-        leaves = {f'{name}.{key}': leaf for key, leaf in value.items()} if isinstance(value, Mapping) else {name: value}
+        """Queue ``value`` as the next value of the series ``name``, or of ``<name>.<key>`` for each mapping key.
+
+        A mapping of more than ``MAX_KEYS`` keys is rejected as one value of ``name``.
+        """
+        if isinstance(value, Mapping) and len(value) <= MAX_KEYS:
+            leaves = {f'{name}.{key}': leaf for key, leaf in value.items()}
+        else:
+            leaves = {name: value}
         kept = {
             series: (leaf.copy() if isinstance(leaf, np.ndarray) else leaf, size)
             for series, leaf in leaves.items()
             if (size := _queued_bytes(leaf)) is not None
         }
         refused = [series for series in leaves if series not in kept]
-        with self._lock:  # one clock read, then one counter update or one append for each key
+        with self._lock:  # one clock read, then at most MAX_KEYS counter updates or appends
             closed = self._closed
             if not closed:
                 now = self._stamp()
@@ -109,7 +119,7 @@ class EpisodeLog:
             self._report_loss(name)
             return
         for series in refused:
-            self._report_reject(series, f'the log keeps no {type(leaves[series]).__name__}')
+            self._report_reject(series, f'the log keeps no such {type(leaves[series]).__name__}')
 
     def drain(self, write: Callable[[str, Any, Time], None], budget_ns: int | None = None) -> None:
         """Pass the queued values to ``write`` in their order, until the queue is empty or ``budget_ns`` has passed.
