@@ -371,9 +371,9 @@ the call. A selector source adds its name: `policy.log.<source>.<name>`. A compo
 An output name is not `log` and does not start with `log.`.
 
 The log is best effort, and it adds no failure path. The runtime queues a bounded number of bytes, and a full queue
-drops the new value. The harness moves the queued values into the recording on its control thread, for at most 1 ms
-in each pass of its loop, and moves the rest at the episode end. The log rejects a value of another type, such as an
-image, and a value that the recording refuses, such as an array of a new length. The static items
+drops the new value. The harness moves the queued values into the recording on its control thread, for a bounded
+time in each pass of its loop, and moves the rest at the episode end. The log rejects a value of another type, such
+as an image, and a value that the recording refuses, such as an array of a new length. The static items
 `policy_log.dropped` and `policy_log.rejected` count both by series, and `policy_log.version` is the version of the
 names and timelines of the log. A value that a call records after the recording closed is lost.
 
