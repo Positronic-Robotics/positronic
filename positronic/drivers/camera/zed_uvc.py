@@ -76,13 +76,14 @@ def _capture_node(video_device: Path) -> Path | None:
     return None
 
 
-def _peer_capture_node(device: Path | None) -> Path | None:
+def _peer_capture_node(device: Path) -> Path | None:
     """The capture node of the Stereolabs device on the SuperSpeed peer port of ``device``, or of a hub above it."""
-    while device is not None:
-        peer = port_peer(device)
+    current: Path | None = device
+    while current is not None:
+        peer = port_peer(current)
         if peer is not None and vendor_id(peer) == STEREOLABS_VENDOR_ID and (node := _capture_node(peer)):
             return node
-        device = parent_device(device)
+        current = parent_device(current)
     return None
 
 
@@ -105,6 +106,7 @@ def video_node(serial: int) -> Path:
     hid = device_with_serial(str(serial))
     if hid is None:
         raise OSError(errno.ENODEV, f'No ZED with serial {serial} on the USB bus')
+    # rules-allow: second-source — the peer link needs no open of a camera, so the stored serial is read only without it
     if (node := _peer_capture_node(hid)) is not None:
         return node
     nodes = {device: _capture_node(device) for device in devices_of_vendor(STEREOLABS_VENDOR_ID)}
@@ -120,7 +122,7 @@ def video_node(serial: int) -> Path:
         try:
             stored = _stored_serial(node)
         except OSError as e:
-            # A later video half can store the serial. The log line or the error names this failure.
+            # A later video half can store the serial
             reads.append(f'{node}: {e}')
             continue
         reads.append(f'{node}: serial {stored}')
