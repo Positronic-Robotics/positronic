@@ -47,6 +47,7 @@ from positronic.eval import (
 )
 from positronic.eval import keys as eval_keys
 from positronic.geom import Rotation, Transform3D
+from positronic.offboard.client import Reply
 from positronic.policy import control
 from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
@@ -111,14 +112,12 @@ class RemoteStubPolicy(StubPolicy):
     """Exercise round-trip telemetry without a network or model dependency."""
 
     def run(self, runtime):
-        session = Mock(
-            infer=Mock(return_value=[{keys.ROBOT_COMMAND: self.command, keys.TARGET_GRIP: self.target_grip}]),
-            served_timing={},
-            wire_timing={},
-            sent_alone=True,
-        )
+        answer = [{keys.ROBOT_COMMAND: self.command, keys.TARGET_GRIP: self.target_grip}]
+        reply = Mock(return_value=Reply(answer, b''))
+        session = Mock(infer_reply=reply, served_timing={}, wire_timing={}, sent_alone=True)
         return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)).run(
-            runtime, lambda obs: cast(list[dict[str, Any]], round_trip(session, obs, compress_images=False))
+            runtime,
+            lambda obs: cast(list[dict[str, Any]], round_trip(session, obs, compress_images=False).reply.result),
         )
 
 

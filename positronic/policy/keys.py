@@ -68,6 +68,28 @@ PLAN = 'plan'
 REPLAN_NOW = 'replan_now'
 
 
+class CallLog:
+    """The series that a remote policy records with ``Runtime.record`` for each call, under ``NAME``.
+
+    ``REQUEST`` holds the observation as sent, with ``SHAPE`` and ``SHA256`` of the encoding in place of each bytes
+    value and each array of three or more dimensions.
+    """
+
+    NAME = 'call'
+    ID = 'id'
+    SENT_NS = 'sent_ns'
+    ANSWERED_NS = 'answered_ns'
+    ELAPSED_MS = 'elapsed_ms'
+    SERVED_MS = 'served_ms'
+    UPLINK_MS = 'uplink_ms'
+    DOWNLINK_MS = 'downlink_ms'
+    ANSWER = 'answer'
+    REQUEST = 'request'
+    ERROR = 'error'
+    SHAPE = 'shape'
+    SHA256 = 'sha256'
+
+
 class RTC:
     """Observation fields describing the scheduler's remaining plan and timing."""
 
