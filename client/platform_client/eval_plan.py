@@ -39,6 +39,9 @@ def _require_unique_names(names: list[str], whose: str) -> None:
         raise ValueError(f'{whose} names {", ".join(repeated)} more than once; each entry names one')
 
 
+KitObjectName = Annotated[str, Field(min_length=1)]
+
+
 class Clutter(BaseModel):
     """How much of the rest of the object kit a run draws onto the table.
 
@@ -72,7 +75,7 @@ class Cascade(BaseModel):
 
     # A dump leaves out each of these while it holds None, so a plan that states none of them reads the same to a
     # platform that does not declare them.
-    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = ('scene_seed',)
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = ('scene_seed', 'clutter_objects')
 
     # Episodes each endpoint of each task under this level takes.
     episodes_per_endpoint: int | None = Field(default=None, ge=1)
@@ -83,10 +86,18 @@ class Cascade(BaseModel):
     # Per external camera the task defines, keyed by the mount name the task gives it.
     external_cameras: dict[str, Slugged[Placement]] = Field(default_factory=dict)
     clutter: Clutter | None = None
+    # Kit objects, by their kit names, that go on the table of each run beside the task's own. The draw adds the
+    # `clutter` count on top of them.
+    clutter_objects: list[KitObjectName] | None = Field(default=None, min_length=1)
     # Later plans of the organization with this seed replay the sides recorded for a task, and the table recorded for
     # a task and the `clutter` block the plan states, or none; another block draws its own table (`README.md`).
     scene_seed: str | None = Field(default=None, min_length=1)
     start_pose: Slugged[StartPose] | None = None
+
+    @model_validator(mode='after')
+    def _each_clutter_object_is_named_once(self) -> Self:
+        _require_unique_names(self.clutter_objects or [], 'clutter_objects')
+        return self
 
     @model_serializer(mode='wrap')
     def _without_unstated_optional_fields(self, handler: SerializerFunctionWrapHandler):
