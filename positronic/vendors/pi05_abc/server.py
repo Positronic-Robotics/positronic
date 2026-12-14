@@ -246,6 +246,14 @@ def pi05_abc_model(
     return model
 
 
+def _inference_schedule(chunked: bool) -> ChunkedSchedule | RTCSchedule:
+    chunk_sec = ACTIONS_PER_REQUEST / codecs.FPS
+    if chunked:
+        lead = ConstantDuration(CHUNKED_REQUEST_LEAD_SEC)
+        return ChunkedSchedule(codecs.FPS, horizon_sec=chunk_sec, inference_lead=lead)
+    return RTCSchedule(codecs.FPS, call_after_sec=chunk_sec, latency_estimate=ConstantDuration())
+
+
 @cfn.config(
     crop=codecs.Crop.YAMBOX_WIDE_TOP.value,
     prompts=codecs.BOTTLES_PROMPTS,
@@ -290,14 +298,6 @@ def pipeline(
             any_task=any_task,
         ).instantiate(),
     )
-
-
-def _inference_schedule(chunked: bool) -> ChunkedSchedule | RTCSchedule:
-    chunk_sec = ACTIONS_PER_REQUEST / codecs.FPS
-    if chunked:
-        lead = ConstantDuration(CHUNKED_REQUEST_LEAD_SEC)
-        return ChunkedSchedule(codecs.FPS, horizon_sec=chunk_sec, inference_lead=lead)
-    return RTCSchedule(codecs.FPS, call_after_sec=chunk_sec, latency_estimate=ConstantDuration())
 
 
 last_command_model = pi05_abc_model.override(
