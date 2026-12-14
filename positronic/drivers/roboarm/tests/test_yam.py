@@ -1,6 +1,7 @@
 import contextlib
 import dataclasses
 import functools
+import importlib.util
 import logging
 import math
 import subprocess
@@ -39,9 +40,11 @@ from positronic.drivers.roboarm.models import (
     YAM_MJCF_PATH,
     bundled_yam_model,
 )
-from positronic.drivers.roboarm.obstacles import NO_OBSTACLES, Box, Obstacles, bounded_step, distances
+from positronic.drivers.roboarm.obstacles import NO_OBSTACLES, Box, Obstacles
+from positronic.drivers.roboarm.tests import yam_obstacle_reference as ref
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
 from positronic.drivers.roboarm.tests.fakes import StopFlag
+from positronic.drivers.roboarm.tests.yam_obstacle_reference import bounded_step, distances
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam import heat as yam_heat
 from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
@@ -74,6 +77,11 @@ MAX_STREAMED_STEP = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S / yam._CONTROL_HZ
 MAX_STREAMED_SPEED_CHANGE = DEFAULT_STREAM.max_joint_accel_rad_s2 / yam._CONTROL_HZ
 OPEN, CLOSED = 0.0, 1.0
 _GRIP_TOL = 0.05
+# The yambox station keeps its arms clear of its obstacles with shared_kinematics, which installs on Linux only.
+NEEDS_SHARED_KINEMATICS = pytest.mark.skipif(
+    importlib.util.find_spec('shared_kinematics') is None, reason='the yambox obstacle check needs shared_kinematics'
+)
+
 # The compensation of the yambox station
 STATION_GRAVITY_COMP = [1.0, 0.96, 1.041, 0.994, 0.944, 1.0]
 STATION_EE_MASS = 0.925
@@ -217,6 +225,7 @@ class Site(Enum):
     COMMANDS_READ = ('commands', 'read')
     TARGET_GRIP_READ = ('target_grip', 'read')
     IDLE_PARK_READ = ('idle_park_on', 'read')
+    POWER_OFF_READ = ('power_off', 'read')
     GRIPPER_FORCE_CAP_READ = ('gripper_force_cap_n', 'read')
 
 
@@ -273,10 +282,13 @@ class Rig:
         base_pose=None,
         driver: yam.Robot | None = None,
     ):
+        if obstacles.boxes:
+            pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
         self.vendor = FakeYam()
         self.commands = ManualCommandReceiver()
         self.grip = ManualCommandReceiver()
         self.idle_park_on = ManualCommandReceiver()
+        self.power_off = ManualCommandReceiver()
         self.gripper_force_cap = ManualCommandReceiver()
         self.states = RecordingEmitter()
         ports: dict[str, Any] = {
@@ -284,6 +296,7 @@ class Rig:
             'commands': self.commands,
             'target_grip': self.grip,
             'idle_park_on': self.idle_park_on,
+            'power_off': self.power_off,
             'gripper_force_cap_n': self.gripper_force_cap,
             'state': self.states,
         }
@@ -314,6 +327,7 @@ class Rig:
         self.driver.commands._bind(ports['commands'])
         self.driver.target_grip._bind(ports['target_grip'])
         self.driver.idle_park_on._bind(ports['idle_park_on'])
+        self.driver.power_off._bind(ports['power_off'])
         self.driver.gripper_force_cap_n._bind(ports['gripper_force_cap_n'])
         self.driver.state._bind(ports['state'], clock=self.clock)
         self.driver.grip._bind(ports['grip'], clock=self.clock)
@@ -1931,7 +1945,7 @@ def _gaps(joints: np.ndarray, boxes=(TABLE, RIGHT_WALL), base=geom.Transform3D.i
     kinematics, tips, links = YamKinematics(), [], []
     matrix, shapes = base.as_matrix, kinematics.clear_shapes
     for q in joints:
-        frames = kinematics.clear_bodies(q)
+        frames = ref.clear_bodies(kinematics, q)
         least = [
             (distances((s.points @ r.T + o) @ matrix[:3, :3].T + matrix[:3, 3], boxes)[0].min(axis=1) - s.cover_m).min()
             for s, r, o in zip(shapes, frames.rotations, frames.origins, strict=True)
@@ -2032,27 +2046,68 @@ def test_a_capped_stream_into_the_table_keeps_the_cap_while_the_table_holds_it_b
     rig.loop.close()
 
 
-def test_a_capped_stream_of_fast_moves_near_the_yambox_table_keeps_the_cap_and_the_clearance():
+# The base of the right yambox arm in the world frame
+YAMBOX_BASE = geom.Transform3D(np.array([0.30, -0.305, 0.2935]))
+
+
+def _fast_moves_near_the_yambox_table() -> tuple[np.ndarray, np.ndarray]:
+    """The time and the joints of each command of a capped stream of fast moves of the right yambox arm near its table:
+    moves of 0.12 s to 0.35 s between points from 20 mm under the base frame to 50 mm over it."""
     stream, obstacles = roboarm_cfg.yam_stream.instantiate(), roboarm_cfg.yambox_obstacles.instantiate()
-    accel = stream.max_joint_accel_rad_s2
-    assert accel is not None
-    base = geom.Transform3D(np.array([0.30, -0.305, 0.2935]))
-    rig = Rig(park_after_idle_s=600.0, stream=stream, obstacles=obstacles, base_pose=base)
+    rig = Rig(park_after_idle_s=600.0, stream=stream, obstacles=obstacles, base_pose=YAMBOX_BASE)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
-        # Moves of 0.12 s to 0.35 s between points from 20 mm under the base frame to 50 mm over it
         rng, here, poses = np.random.default_rng(17), start.translation, []
         for _ in range(12):
             there = np.array([rng.uniform(0.2, 0.5), rng.uniform(-0.3, 0.3), rng.uniform(-0.02, 0.05)])
             poses += _line(here, there, start.rotation, rng.uniform(0.12, 0.35))
             here = there
-        times, asked = _timed_stream(rig, [base * pose for pose in poses])
-        assert np.all(np.abs(_accelerations(times, asked)) <= accel * (1 + 1e-6))
-        tips, links = _gaps(asked, boxes=obstacles.boxes, base=base)
-        assert min(tips.min() - obstacles.fingertip_clearance_m, links.min() - obstacles.link_clearance_m) >= -0.001
+        return _timed_stream(rig, [YAMBOX_BASE * pose for pose in poses])
     finally:
         rig.loop.close()
+
+
+def test_a_capped_stream_of_fast_moves_near_the_yambox_table_keeps_the_cap_and_the_clearance():
+    stream, obstacles = roboarm_cfg.yam_stream.instantiate(), roboarm_cfg.yambox_obstacles.instantiate()
+    accel = stream.max_joint_accel_rad_s2
+    assert accel is not None
+    times, asked = _fast_moves_near_the_yambox_table()
+    assert np.all(np.abs(_accelerations(times, asked)) <= accel * (1 + 1e-6))
+    tips, links = _gaps(asked, boxes=obstacles.boxes, base=YAMBOX_BASE)
+    assert min(tips.min() - obstacles.fingertip_clearance_m, links.min() - obstacles.link_clearance_m) >= -0.001
+
+
+# The compiled check and the numpy reference sum in another order, so a step differs by rounding alone
+SAME_STEP_RAD = 1e-9
+
+
+def test_the_compiled_obstacle_check_gives_the_steps_and_the_commands_of_the_numpy_reference(monkeypatch):
+    compiled, gaps, cut = yam._Arm._kept_clear, [], []
+
+    def both(arm, sent, step, cap=None):
+        out = compiled(arm, sent, step, cap)
+        gaps.append(float(np.max(np.abs(out - ref.kept_clear(arm, sent, step, cap)))))
+        cut.append(bool(np.any(out != step)))
+        return out
+
+    monkeypatch.setattr(yam._Arm, '_kept_clear', both)
+    _, asked = _fast_moves_near_the_yambox_table()
+    assert max(gaps) <= SAME_STEP_RAD
+    assert sum(cut) >= 20 and len(cut) - sum(cut) >= 20  # the check cuts some steps and keeps others
+    monkeypatch.setattr(yam._Arm, '_kept_clear', ref.kept_clear)
+    _, by_reference = _fast_moves_near_the_yambox_table()
+    assert by_reference.shape == asked.shape
+    assert np.max(np.abs(by_reference - asked)) <= SAME_STEP_RAD
+
+
+def test_the_least_gap_of_the_compiled_obstacle_check_is_the_least_gap_of_each_point():
+    pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
+    kinematics, rng = YamKinematics(), np.random.default_rng(3)
+    obstacles = roboarm_cfg.yambox_obstacles.instantiate()
+    check, scene = kinematics.obstacle_check(obstacles, YAMBOX_BASE), ref.Scene(kinematics, obstacles, YAMBOX_BASE)
+    for q in rng.uniform(kinematics.lower, kinematics.upper, (50, 6)):
+        assert check.least_gap(q) == pytest.approx(ref.least_gap(scene, q), abs=1e-12)
 
 
 def test_a_blocking_move_to_a_target_in_an_obstacle_is_refused_at_once_for_the_obstacle(world):
@@ -2123,7 +2178,7 @@ def test_a_fast_move_toward_the_table_slows_with_its_gap(monkeypatch, late_s):
 def test_a_turn_of_the_base_that_carries_the_fingertips_along_an_obstacle_does_not_curve_them_into_it():
     reach = np.array([0.0, 1.6, 1.3, -0.3, 0.0, np.pi / 2])
     kinematics = YamKinematics()
-    frames = kinematics.clear_bodies(reach)
+    frames = ref.clear_bodies(kinematics, reach)
     shapes = kinematics.clear_shapes
     points = np.concatenate([
         s.points @ r.T + o for s, r, o in zip(shapes, frames.rotations, frames.origins, strict=True)
@@ -2280,7 +2335,7 @@ def _on_triangle(a: np.ndarray, b: np.ndarray, c: np.ndarray, spacing: float) ->
 def test_the_clearance_points_cover_every_mesh_face_of_the_arm_at_each_sampled_opening_of_the_fingers(opening):
     kinematics = YamKinematics()
     q = np.array([0.3, 1.2, 0.9, 0.4, -0.5, 0.7])
-    frames = kinematics.clear_bodies(q)
+    frames = ref.clear_bodies(kinematics, q)
     model = mj.MjModel.from_xml_path(package_assets_path(YAM_MJCF_PATH))
     data = mj.MjData(model)
     for name in YAM_JOINT_NAMES:
@@ -2314,14 +2369,14 @@ def test_the_clearance_points_cover_every_mesh_face_of_the_arm_at_each_sampled_o
 
 
 def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_moving_toward_it_faster():
-    """The private `_Gaps` bounds are the safety contract of the broad phase: a bound over a point lets a step hit."""
+    """The `Gaps` bounds of the numpy reference never pass a point: a bound over a point lets a step hit."""
     kinematics, rng = YamKinematics(), np.random.default_rng(0)
     boxes = (TABLE, Box((0.1, -1.0, -1.0), (0.2, 1.0, 1.0)), Box((-0.3, 0.05, -1.0), (-0.25, 0.1, 1.0)))
-    scene = yam._Scene(kinematics, Obstacles(boxes), geom.Transform3D.identity)
+    scene = ref.Scene(kinematics, Obstacles(boxes), geom.Transform3D.identity)
     for trial in range(100):
         q = rng.uniform(kinematics.lower, kinematics.upper)
         measured = q + rng.normal(0, 0.1, 6) if trial % 2 else None
-        gaps = yam._Gaps(scene, q, measured)
+        gaps = ref.Gaps(scene, q, measured)
         bodies, obstacles = gaps.least.shape
         pairs = gaps.pairs(np.array([(b, k) for b in range(bodies) for k in range(obstacles)]))
         assert np.all(gaps.least[pairs.body, pairs.box] <= pairs.gap + 1e-9)
@@ -2329,44 +2384,47 @@ def test_the_sphere_of_each_body_never_passes_a_point_nearer_to_an_obstacle_or_m
             assert np.all(gaps.least_approach(x)[pairs.body, pairs.box] <= gaps.approach(pairs, x) + 1e-9)
         # The approach of each pair is the change of its gap in a small step, at the pose that gave the gap
         x = rng.normal(0, 1e-6, 6)
-        moved = yam._Gaps(scene, q + x, None if measured is None else measured + x)
+        moved = ref.Gaps(scene, q + x, None if measured is None else measured + x)
         error = np.abs(moved.gaps_of(pairs) - pairs.gap - gaps.approach(pairs, x)) / np.linalg.norm(x)
         assert np.quantile(error, 0.99) < 1e-4, 'the approach of a pair is not the change of its gap'
 
 
 def test_no_point_of_the_sphere_of_a_body_is_farther_than_the_reach_from_a_joint_axis():
-    """The keep-clear check bounds how far a step moves a point by ``_REACH_M`` times the turn of the joints."""
+    """The keep-clear check bounds how far a step moves a point by ``REACH_M`` times the turn of the joints."""
     kinematics, rng = YamKinematics(), np.random.default_rng(0)
+    scene = ref.Scene(kinematics, Obstacles(), geom.Transform3D.identity)
     model = mj.MjModel.from_xml_path(package_assets_path(YAM_MJCF_PATH))
     data = mj.MjData(model)
     joints = [model.joint(name).id for name in YAM_JOINT_NAMES]
     farthest = 0.0
     for q in rng.uniform(kinematics.lower, kinematics.upper, (500, 6)):
-        frames = kinematics.clear_bodies(q)
+        frames = ref.clear_bodies(kinematics, q)
         data.qpos[[model.jnt_qposadr[j] for j in joints]] = q
         mj.mj_kinematics(model, data)
-        for shape, rotation, origin in zip(kinematics.clear_shapes, frames.rotations, frames.origins, strict=True):
-            off = rotation @ shape.center + origin - data.xanchor[joints]
+        for center, radius, rotation, origin in zip(
+            scene.centers, scene.radii, frames.rotations, frames.origins, strict=True
+        ):
+            off = rotation @ center + origin - data.xanchor[joints]
             across = off - np.sum(off * data.xaxis[joints], axis=1)[:, None] * data.xaxis[joints]
-            farthest = max(farthest, float(np.max(np.linalg.norm(across, axis=1))) + shape.radius_m)
-    assert farthest <= yam._Arm._REACH_M
+            farthest = max(farthest, float(np.max(np.linalg.norm(across, axis=1))) + radius)
+    assert farthest <= ref.REACH_M
 
 
 def test_a_step_that_the_spheres_keep_clear_has_no_pair_for_the_point_check():
     kinematics, rng = YamKinematics(), np.random.default_rng(1)
     boxes = (Box((-1.0, -1.0, -0.3), (1.0, 1.0, -0.1)), Box((0.8, -1.0, -1.0), (0.9, 1.0, 1.0)))
-    scene = yam._Scene(kinematics, Obstacles(boxes), geom.Transform3D.identity)
-    rate, reach, kept = 0.02, yam._Arm._REACH_M, 0
+    scene = ref.Scene(kinematics, Obstacles(boxes), geom.Transform3D.identity)
+    rate, reach, kept = 0.02, ref.REACH_M, 0
     for _ in range(600):
         q = rng.uniform(kinematics.lower, kinematics.upper)
         measured, step = q + rng.normal(0, 0.02, 6), rng.normal(0, 10 ** rng.uniform(-6, -2), 6)
-        gaps = yam._Gaps(scene, q, measured)
+        gaps = ref.Gaps(scene, q, measured)
         least_approach = gaps.least_approach(step)
         assert np.all(least_approach >= -reach * np.sum(np.abs(step)))
-        if yam._Arm._spheres_keep_clear(gaps.least, rate, step):
+        if ref.spheres_keep_clear(gaps.least, rate, step):
             kept += 1
             # No body comes near enough for the bound of a pair, or to curve into a clearance
-            assert np.all(least_approach >= yam._Gaps.ROUNDING_M - rate * np.maximum(gaps.least, 0.0))
+            assert np.all(least_approach >= ref.Gaps.ROUNDING_M - rate * np.maximum(gaps.least, 0.0))
             assert np.all(gaps.least + least_approach >= 0.5 * reach * np.sum(np.abs(step)) ** 2)
     assert kept > 100
 
@@ -2380,16 +2438,16 @@ def test_the_pairs_bound_a_step_at_the_joints_read_where_the_joints_sent_are_nea
     cover = shape.cover_m[0]
     sent_at, read_at = (
         shape.points[0] @ frames.rotations[body].T + frames.origins[body]
-        for frames in (kinematics.clear_bodies(RAISED), kinematics.clear_bodies(measured))
+        for frames in (ref.clear_bodies(kinematics, RAISED), ref.clear_bodies(kinematics, measured))
     )
     # A slab between the two poses of the point: 0.2 mm above the pose read, 0.1 mm below the pose sent
     slab = Box((-1.0, -1.0, read_at[2] + cover + 0.0002), (1.0, 1.0, sent_at[2] - cover - 0.0001))
-    scene = yam._Scene(kinematics, Obstacles((slab,)), geom.Transform3D.identity)
-    gaps = yam._Gaps(scene, RAISED, measured)
+    scene = ref.Scene(kinematics, Obstacles((slab,)), geom.Transform3D.identity)
+    gaps = ref.Gaps(scene, RAISED, measured)
     pairs = gaps.pairs(np.array([(body, 0)]))
     of_point = pairs.point == pairs.point[0]
     step = np.array([0.0, -0.001, 0.0, 0.0, 0.0, 0.0])  # lifts the point 0.3 mm
-    after = yam._Gaps(scene, RAISED + step, measured + step)
+    after = ref.Gaps(scene, RAISED + step, measured + step)
     assert after.gaps_of(pairs)[of_point].min() < 0, 'the step must lift the point read into the slab'
     assert np.min(pairs.gap[of_point] + gaps.approach(pairs, step)[of_point]) < 0, 'no pair bounds the pose read'
 
@@ -3985,6 +4043,129 @@ def test_a_ready_call_on_an_open_arm_whose_motors_read_below_the_resume_level_is
     assert not rig.vendor.closed
 
 
+def _power_off_a_raised_arm(rig: Rig) -> tuple[FakeYam, list[float]]:
+    """Raise the arm with its idle park off, turn its power_off on and run past the park. Return the chain that the
+    next open gets, and the times at which the driver opens it."""
+    rig.idle_park_on.push(False)
+    rig.raise_arm()
+    rig.power_off.push(True)
+    rig.tick(10)
+    reopened, opens = FakeYam(), []
+
+    def connect(channel, sim, compensation):
+        opens.append(rig.clock.now())
+        return reopened
+
+    rig.driver._connect = connect
+    return reopened, opens
+
+
+def test_power_off_parks_the_arm_releases_its_torque_and_powers_off_its_motors(rig, motors):
+    opened, _ = motors
+    _power_off_a_raised_arm(rig)
+
+    np.testing.assert_allclose(rig.vendor.released_at[0][:6], PARK, atol=0.005)
+    assert rig.vendor.closed
+    assert [interface.off for interface in opened] == [[1, 2, 3, 4, 5, 6, 7]]
+    assert _last(rig.states).status == RobotStatus.AVAILABLE
+    assert not any(isinstance(state, pimm.SignalError) for _, state in rig.states.emitted)
+
+
+@pytest.mark.parametrize('call', ['ready', 'recover'])
+def test_a_powered_off_arm_refuses_a_move_and_keeps_a_call_with_the_chain_closed_and_no_state(world, rig, call):
+    _, opens = _power_off_a_raised_arm(rig)
+    states = len(rig.states.emitted)
+    move = _sync_caller(world, rig)(command.JointPosition(_REACH))
+    answer = (_readier(world, rig) if call == 'ready' else _recoverer(world, rig))(None)
+    _until_answered(rig, move)
+    rig.tick(120)
+
+    with pytest.raises(RuntimeError, match=yam._POWERED_OFF):
+        move.result()
+    assert not answer.done()
+    assert opens == []
+    assert len(rig.states.emitted) == states
+
+
+def test_a_powered_off_arm_refuses_a_set_bounds_call(world, rig):
+    _power_off_a_raised_arm(rig)
+    caller = pimm.calls.ControlSystemCaller[Any, str | None](rig.driver)
+    wire_call(world, caller, rig.driver.set_bounds)
+    answer = caller(None)
+    _until_answered(rig, answer)
+
+    with pytest.raises(RuntimeError, match=yam._POWERED_OFF):
+        answer.result()
+
+
+@pytest.mark.parametrize('kept', [None, 'ready', 'recover'])
+def test_a_powered_off_arm_opens_at_the_start_pose_once_its_power_off_turns_off(world, rig, kept):
+    reopened, opens = _power_off_a_raised_arm(rig)
+    answer = None if kept is None else (_readier(world, rig) if kept == 'ready' else _recoverer(world, rig))(None)
+    rig.tick(5)
+    rig.power_off.push(False)
+    rig.tick(10)
+
+    assert len(opens) == 1
+    np.testing.assert_allclose(reopened._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
+    assert _last(rig.states).status == RobotStatus.AVAILABLE
+    if answer is not None:
+        assert answer.result() is (None if kept == 'ready' else RecoveryOutcome.CLEARED)
+
+
+def test_a_power_off_that_stays_off_leaves_the_arm_powered_and_taking_commands(rig):
+    rig.idle_park_on.push(False)
+    rig.power_off.push(False)
+    rig.raise_arm()
+    rig.tick(30)
+    rig.commands.push(command.JointPosition(_REACH))
+    rig.tick(1)
+
+    np.testing.assert_allclose(rig.vendor._pos[:6], _REACH, atol=0.005)
+    assert not rig.vendor.released_at
+    assert not rig.vendor.closed
+
+
+def test_a_power_off_park_that_stops_against_an_object_keeps_the_arm_powered_there_and_reads_error(rig, caplog):
+    caplog.set_level(logging.INFO, logger=yam.__name__)
+    rig.idle_park_on.push(False)
+    rig.raise_arm()
+    _block_joints_2_and_3_at(rig, 0.3)
+    rig.power_off.push(True)
+    rig.tick(30)
+
+    np.testing.assert_allclose(rig.vendor._pos[1:3], [0.3, 0.3], atol=0.005)
+    assert _last(rig.states).status == RobotStatus.ERROR
+    assert caplog.text.count('Moving the arm to the parking pose') == 1
+    assert not rig.vendor.released_at
+    assert not rig.vendor.closed
+
+
+def test_a_call_kept_while_the_arm_is_powered_off_gets_the_refusal_when_the_world_stops(world, rig):
+    _, opens = _power_off_a_raised_arm(rig)
+    answer = _readier(world, rig)(None)
+    rig.tick(5)
+    rig.finish()
+
+    with pytest.raises(RuntimeError, match=yam._POWERED_OFF):
+        answer.result()
+    assert opens == []
+
+
+def test_an_arm_whose_motors_cooled_stays_closed_while_its_power_off_is_on(world, rig):
+    opens = _refuse_hot(rig)
+    rig.power_off.push(True)
+    answer = _readier(world, rig)(None)
+    rig.tick(120)
+
+    assert not answer.done()
+    assert opens == []
+    rig.power_off.push(False)
+    _until_answered(rig, answer)
+    assert answer.result() is None
+    assert len(opens) == 1
+
+
 @pytest.mark.parametrize('limits', [{'resume_c': 95.0}, {'rotor_stop_c': 50.0}, {'mos_stop_c': float('nan')}], ids=str)
 def test_heat_limits_out_of_order_are_refused(limits):
     with pytest.raises(ValueError, match='needs finite levels, with resume_c at or below each stop level'):
@@ -4534,10 +4715,11 @@ def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:
 @pytest.mark.parametrize(
     'rig, signals, arm_meta',
     [
-        (
+        pytest.param(
             embodiment_cfg.yam_bimanual_yambox.override(cameras={}),
             [f'{keys.ROBOT_STATE}.{side}{keys.JOINTS_SUFFIX}' for side in keys.BIMANUAL_ARMS],
             {**STATION_ARM_META, roboarm_keys.COULOMB_FRICTION_FADE: STATION_FADE_META},
+            marks=NEEDS_SHARED_KINEMATICS,
         ),
         (embodiment_cfg.yam, [keys.JOINTS], I2RT_ARM_META),
     ],
@@ -4550,7 +4732,12 @@ def test_an_episode_records_the_compensation_that_each_chain_runs(chains, tmp_pa
 
 @pytest.mark.parametrize(
     'rig, sides',
-    [(embodiment_cfg.yam_bimanual_yambox.override(cameras={}), keys.BIMANUAL_ARMS), (embodiment_cfg.yam, keys.ONE_ARM)],
+    [
+        pytest.param(
+            embodiment_cfg.yam_bimanual_yambox.override(cameras={}), keys.BIMANUAL_ARMS, marks=NEEDS_SHARED_KINEMATICS
+        ),
+        (embodiment_cfg.yam, keys.ONE_ARM),
+    ],
     ids=['yambox', 'one-arm'],
 )
 def test_an_episode_records_the_setpoint_of_each_arm_at_the_rate_of_its_state(chains, tmp_path, rig, sides):
@@ -6404,11 +6591,13 @@ def _asked_by_channel(monkeypatch, rig) -> dict[str, dict[str, Any]]:
     return asked
 
 
+@NEEDS_SHARED_KINEMATICS
 def test_the_yambox_station_hands_its_gravity_compensation_to_both_chains(monkeypatch):
     for asked in _asked_by_channel(monkeypatch, embodiment_cfg.yam_bimanual_yambox).values():
         np.testing.assert_array_equal(asked['gravity_comp_factor'], STATION_GRAVITY_COMP)
 
 
+@NEEDS_SHARED_KINEMATICS
 def test_each_bimanual_chain_gets_the_compensation_of_its_own_arm(monkeypatch):
     left_channel, right_channel = 'can-left', 'can-right'
     left, right = [1.0, 1.1, 1.4, 1.4, 1.0, 1.0], [1.0, 1.2, 1.3, 1.5, 1.0, 1.0]
