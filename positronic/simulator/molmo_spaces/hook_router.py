@@ -1,10 +1,10 @@
 """A MolmoSpaces server that runs the episodes of each hook file in an env server process of its own.
 
-A hook file adds its directories to the import path of its process, and it registers its modules, its task classes
-and its resources there. So two versions of one hook cannot share a process, and an episode without a hook must not
-run after an episode with one. The router serves the env-server wire on one address. It starts the env server of a
-hook file at the first request that names it, and keeps it until the router stops. The default hook, which changes
-nothing, has an env server of its own too.
+A hook file runs in the process of its env server, and it can change the state of that process: the import path, the
+cached modules, and what it registers. So two versions of one hook cannot share a process, and an episode without a
+hook must not run after an episode with one. The router serves the env-server wire on one address. It starts the env
+server of a hook file at the first request that names it, and keeps it until the router stops. The default hook, which
+changes nothing, has an env server of its own too.
 
 The router sends each request of a client to the env server of the hook that the request names: a task listing by
 its selection, and a reset by its token. A step goes to the env server of the last reset of the client. Each client
@@ -129,7 +129,8 @@ class HookRouter:
             )
         except BaseException as e:
             with self._lock:  # A later request starts it again.
-                del self._servers[hook_file]
+                if self._servers.get(hook_file) is server:
+                    del self._servers[hook_file]
             server.address.set_exception(e)
             return
         with self._lock:  # The address and the stop flag change together.
@@ -151,13 +152,14 @@ class HookRouter:
 
     def _stop_servers(self) -> None:
         """Stop each env server, and end each start that runs."""
-        with self._lock:  # After the flag, no start sets an address: a start that ends stops its own process.
+        with self._lock:  # One flag and one swap. After the flag, no start sets an address or adds a server.
             self._stopping = True
-            servers = [(server, server.address.done(), server.process) for server in self._servers.values()]
-        for server, started, process in servers:
-            if started:
+            servers, self._servers = self._servers, {}
+        for server in servers.values():
+            # An address that a start set before the flag. A start that ends after the flag stops its own process.
+            if server.address.done() and server.address.exception() is None:
                 server.stack.close()
-            elif process is not None:
+            elif (process := server.process) is not None:
                 terminate(process)  # The bind wait sees the exit, and the start fails.
 
     def _handle(self, connection: ServerConnection) -> None:

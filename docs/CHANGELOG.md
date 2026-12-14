@@ -132,7 +132,7 @@ CPU video encoding ([#1723](https://github.com/Positronic-Robotics/positronic/pu
 - The Docker image digest check retries when Docker Hub returns 429 or a server error. ([#1671](https://github.com/Positronic-Robotics/positronic/pull/1671))
 
 ### Evals
-- A MolmoSpaces server runs the episodes of each hook file in an env server process of its own, and the episodes without a hook in one more. A hook file loads its modules, its task classes and its resources into its process, so two versions of one hook can now run on one server, and an episode without a hook never runs after an episode with one. `serve_molmo_spaces` and `python -m positronic.simulator.molmo_spaces.launcher` run a router (`hook_router.HookRouter`) on the address that the eval dials. The router starts the env server of a hook file at the first request that names it, and keeps it until the router stops. A request that names a hook file outside the hook root gets an error and starts no process
+- A MolmoSpaces server runs the episodes of each hook file in an env server process of its own, and the episodes without a hook in one more. A hook file can change the state of its process: the import path, the cached modules and what it registers. So two versions of one hook can now run on one server, and an episode without a hook never runs after an episode with one. `serve_molmo_spaces` and `python -m positronic.simulator.molmo_spaces.launcher` run a router (`hook_router.HookRouter`) on the address that the eval dials. The router starts the env server of a hook file at the first request that names it, and keeps it until the router stops. A request that names a hook file outside the hook root gets an error and starts no process
 
 ## [0.4.15] - 2026-12-14
 
