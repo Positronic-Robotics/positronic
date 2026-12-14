@@ -21,6 +21,7 @@ from positronic.drivers.camera.zed_calibration import (
 from positronic.drivers.camera.zed_uvc_fit import FreeParameters
 
 ZED_2I = calibration_file(20000001, Path(__file__).parent / 'fixtures')
+ZED_MINI = calibration_file(10000001, Path(__file__).parent / 'fixtures')
 HD720 = Resolution.HD720
 WIDTH, HEIGHT = HD720.size
 # The camera turned on its mount by this rotation vector, in radians, after the SDK images
@@ -151,6 +152,31 @@ def test_a_png_of_the_sdk_unrectified_view_reads_back_as_the_yuv_of_the_raw_fram
 
     difference = np.abs(read.astype(int) - raw_yuv.astype(int))
     assert np.median(difference) == 0 and np.percentile(difference, 99) <= 2
+
+
+@pytest.mark.parametrize(
+    'path, model',
+    [(ZED_2I, DistortionModel.PINHOLE), (ZED_2I, DistortionModel.RATIONAL), (ZED_MINI, DistortionModel.FISHEYE)],
+)
+def test_the_calibration_alone_fits_exact_matches_up_to_the_edge_of_the_image(path, model):
+    calibration = read_calibration(path, HD720, model=model)
+    rotation, camera = rectified_left(calibration, Rectification(model=model))
+    # Rays of the left sensor, projected forward onto the raw image with the lens model and onto the SDK image
+    x, y = np.meshgrid(np.linspace(-1.5, 1.5, 61), np.linspace(-1.0, 1.0, 41))
+    rays = np.stack([x.ravel(), y.ravel(), np.ones(x.size)], axis=1)
+    lens = calibration.left
+    project = cv2.fisheye.projectPoints if model is DistortionModel.FISHEYE else cv2.projectPoints
+    raw = project(rays.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), lens.camera_matrix, lens.distortion)[0][:, 0]
+    sdk = rays @ rotation.T @ camera.T
+    sdk = sdk[:, :2] / sdk[:, 2:]
+    inside = (raw[:, 0] >= 0) & (raw[:, 0] < WIDTH) & (raw[:, 1] >= 0) & (raw[:, 1] < HEIGHT)
+    raw, sdk = raw[inside], sdk[inside]
+
+    fit = _fit_of(zed_uvc_fit.fit_geometry(path, HD720, raw, sdk), model, StereoReading.AS_READ, FreeParameters.NONE)
+
+    assert raw[:, 0].min() < 25 and raw[:, 0].max() > WIDTH - 25
+    assert fit.p90_px < 0.01 and fit.inlier_share == 1.0
+    assert fit.dropped == 0
 
 
 def test_the_sensor_camera_of_a_file_whose_fy_differs_from_fx_fits_and_warps_its_own_frame(tmp_path):

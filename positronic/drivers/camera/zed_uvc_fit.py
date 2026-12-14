@@ -49,6 +49,10 @@ from positronic.drivers.camera.zed_calibration import (
 INLIER_PX = 2.0
 # The residual at which the robust loss of the geometry fit stops growing as a square.
 LOSS_SCALE_PX = 1.5
+# The inversion of the lens model stops when its error is below the epsilon, or after the count of steps
+INVERSE_CRITERIA = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 1000, 1e-9)
+# A raw point whose ray projects back further than this many pixels from it is a point that the inversion missed
+ROUND_TRIP_PX = 0.01
 # The output cameras to try: OpenCV's alpha 0 and its default scaling, and the matrix of the left sensor
 OUTPUT_CAMERAS: tuple[tuple[float, OutputCamera], ...] = (
     (0.0, OutputCamera.RECTIFIED),
@@ -84,7 +88,7 @@ class FreeParameters(StrEnum):
 
 @dataclasses.dataclass(frozen=True)
 class GeometryFit:
-    """The residual of one fit, in pixels, over the feature matches."""
+    """The residual of one fit, in pixels, over the feature matches whose raw point the lens model inverts."""
 
     model: DistortionModel
     stereo: StereoReading
@@ -94,6 +98,8 @@ class GeometryFit:
     median_px: float
     p90_px: float
     inlier_share: float
+    # The matches whose raw point the inversion of the lens model missed. The fit and the residual leave them out.
+    dropped: int
     rotation_vector: tuple[float, float, float]
     # fx and fy of the output camera. A fit of the camera fits one focal length, as the driver sets one.
     focal_px: tuple[float, float]
@@ -196,14 +202,25 @@ def _fit(
     alpha, output_camera = output
     rectification = Rectification(model=calibration.left.model, stereo=stereo, alpha=alpha, camera=output_camera)
     rotation, camera = rectified_left(calibration, rectification)
-    lens, points = calibration.left, raw.reshape(-1, 1, 2)
-    # The unit rays of the rectified camera through the raw points
+    lens = calibration.left
+    # The rays of the left sensor through the raw points, and the points that the rays project back onto
     if lens.model is DistortionModel.FISHEYE:
-        normalised = cv2.fisheye.undistortPoints(points, lens.camera_matrix, lens.distortion, R=rotation)[:, 0]
+        normalised = cv2.fisheye.undistortPoints(
+            raw.reshape(-1, 1, 2), lens.camera_matrix, lens.distortion, criteria=INVERSE_CRITERIA
+        )
+        project = cv2.fisheye.projectPoints
     else:
-        normalised = cv2.undistortPoints(points, lens.camera_matrix, lens.distortion, R=rotation)[:, 0]
-    rays = np.hstack([normalised, np.ones((len(normalised), 1))])
+        normalised = cv2.undistortPointsIter(
+            raw.reshape(-1, 1, 2), lens.camera_matrix, lens.distortion, np.eye(3), np.eye(3), INVERSE_CRITERIA
+        )
+        project = cv2.projectPoints
+    rays = np.hstack([normalised[:, 0], np.ones((len(raw), 1))])
+    back = project(rays.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), lens.camera_matrix, lens.distortion)[0][:, 0]
+    reached = np.linalg.norm(back - raw, axis=1) < ROUND_TRIP_PX
+    # The unit rays of the rectified camera through the raw points that the inversion reached
+    rays = rays[reached] @ rotation.T
     rays /= np.linalg.norm(rays, axis=1, keepdims=True)
+    sdk = sdk[reached]
     start = np.array([0.0, 0.0, 0.0, camera[0, 0], camera[0, 2], camera[1, 2]])
     fixed_focal = np.array([camera[0, 0], camera[1, 1]])
 
@@ -229,6 +246,7 @@ def _fit(
         median_px=float(np.median(distances)),
         p90_px=float(np.percentile(distances, 90)),
         inlier_share=float(np.mean(distances < INLIER_PX)),
+        dropped=int(len(raw) - reached.sum()),
         rotation_vector=(float(rotation_vector[0]), float(rotation_vector[1]), float(rotation_vector[2])),
         focal_px=(float(focal[0]), float(focal[1])),
         principal_point=(float(centre[0]), float(centre[1])),
