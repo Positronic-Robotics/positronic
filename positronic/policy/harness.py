@@ -45,8 +45,6 @@ MIN_POLL_PERIOD_SEC = 0.005
 MAX_POLL_PERIOD_SEC = 1.0
 # The most time that one pass of the episode loop spends to move logged values into the recording.
 LOG_DRAIN_BUDGET_NS = 1_000_000
-# The version of the names and timelines of the policy log in a recording.
-_LOG_FORMAT_VERSION = 1
 
 
 @dataclass
@@ -966,7 +964,8 @@ class Harness(pimm.ControlSystem):
         log.close()
         self._drain_log(log, None)
         return {
-            f'{policy_keys.LOG_META}.{policy_keys.LOG_VERSION}': _LOG_FORMAT_VERSION,
+            # The version of the names and timelines of the policy log in a recording.
+            f'{policy_keys.LOG_META}.{policy_keys.LOG_VERSION}': 1,
             f'{policy_keys.LOG_META}.{policy_keys.LOG_DROPPED}': log.dropped,
             f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}': log.rejected,
         }

@@ -123,7 +123,7 @@ class EpisodeLog:
                     return
                 entry = self._queue.popleft()
                 self._bytes -= entry.size
-            # A refused value costs its series that value, and the episode goes on: the count reaches the statics.
+            # A refused value costs its series only that value, so the episode goes on.
             try:
                 write(entry.series, entry.value, entry.time)
             except (ValueError, TypeError) as refusal:

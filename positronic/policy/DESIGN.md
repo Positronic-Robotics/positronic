@@ -370,14 +370,12 @@ each key. The harness records the series as `policy.log.<name>`, with the timeli
 the call. A selector source adds its name: `policy.log.<source>.<name>`. A component names its series by its role.
 An output name is not `log` and does not start with `log.`.
 
-The log is best effort, and it adds no failure path. The runtime queues at most 64 MiB of values. The harness moves
-them into the recording on its control thread, for at most 1 ms in each pass of its loop, and moves the rest at the
-episode end, before the statics. A full queue drops the new value. The log rejects a value of another type, such as
-an image: a series is a vector signal, and the recording encodes an image on a thread that can make its caller wait.
-It also rejects a value that the recording refuses, such as an array of a new length. The static items
+The log is best effort, and it adds no failure path. The runtime queues a bounded number of bytes, and a full queue
+drops the new value. The harness moves the queued values into the recording on its control thread, for at most 1 ms
+in each pass of its loop, and moves the rest at the episode end. The log rejects a value of another type, such as an
+image, and a value that the recording refuses, such as an array of a new length. The static items
 `policy_log.dropped` and `policy_log.rejected` count both by series, and `policy_log.version` is the version of the
-names and timelines of the log. A value that a call records after the recording closed is lost, and the harness logs
-one line.
+names and timelines of the log. A value that a call records after the recording closed is lost.
 
 Timing is part of logging: framework spans cover processor resumptions, codecs,
 and submitted jobs, with parent-child links. The outermost processor span times
