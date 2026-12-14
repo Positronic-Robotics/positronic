@@ -810,6 +810,46 @@ class _Arm(DriverRun[command.CommandType]):
         held = np.array_equal(taken, sent) and not np.array_equal(joints, sent)
         self._ramping, self._ramped = held or (ramping and not settled), ramping
 
+    @functools.cached_property
+    def _servo(self) -> Servo:
+        tuning = self._stream.servo
+        if tuning is None:
+            raise RuntimeError('the stream tuning has no servo')
+        accel, jerk = self._stream.max_joint_accel_rad_s2, self._stream.max_joint_jerk_rad_s3
+        speed, catch_up = self._MAX_STREAMED_JOINT_SPEED_RAD_S, self._MAX_CATCH_UP_S
+        model = yam_servo_model(*self._joint_range, speed, accel, jerk, catch_up)
+        return Servo(model, tuning)
+
+    def _servo_step(self, goal: geom.Transform3D, grip: float, receipt: CommandReceipt | None) -> None:
+        """One tick of the servo toward the world pose ``goal``. The guard cuts the joint goal of the servo, and the
+        obstacle check cuts the joints sent within the acceleration cap; the servo plans on from the joints sent."""
+        servo, now = self._servo, self.clock.now()
+        sent = cast(Setpoint, self._setpoint).q
+        if not self._servo_streaming:
+            servo.start(sent, self._sent_at, self._stream_speeds)
+        if receipt is not None:
+            servo.aim(self._base_pose.inv * goal, now)
+            self._servo_cut_counted = False
+
+        def guard(start: np.ndarray, joints: np.ndarray) -> np.ndarray:
+            asked = np.clip(joints, *self._joint_range)
+            guarded = self._guarded(start, asked, count=not self._servo_cut_counted)
+            self._servo_cut_counted |= not np.array_equal(guarded, asked)
+            return guarded
+
+        out = servo.step(now, guard)
+        # A step that covers less than the time since the joints sent follows a stall, and starts from rest
+        stalled = now - self._sent_at > out.elapsed
+        cap = _Cap(np.zeros_like(self._stream_speeds) if stalled else self._stream_speeds, out.elapsed)
+        # The plan keeps the acceleration cap at each instant. A mean speed over a short tick after a long one can still
+        # change by more than the cap allows in the short tick
+        joints = np.clip(out.q - sent, *self._capped_turns(cap)) + sent
+        self.command_target(joints, grip, receipt, cap, goal=out.goal)
+        taken = cast(Setpoint, self._setpoint).q
+        servo.record_sent(taken, out, now)
+        self._stream_speeds = (taken - sent) / out.elapsed if out.elapsed > 0 else cap.speed
+        self._servo_streaming, self._ramping, self._ramped, self._sent_at = True, True, True, now
+
     def step_toward(
         self, goal: np.ndarray | geom.Transform3D, grip: float, receipt: CommandReceipt | None = None
     ) -> None:
@@ -868,46 +908,6 @@ class _Arm(DriverRun[command.CommandType]):
         top = None if follow.turn is None else min(self._stream.turn_speed_rad_s, self._MAX_STREAMED_JOINT_SPEED_RAD_S)
         self.command_step_toward(joints, grip, receipt, top)
         self._follow = follow
-
-    @functools.cached_property
-    def _servo(self) -> Servo:
-        tuning = self._stream.servo
-        if tuning is None:
-            raise RuntimeError('the stream tuning has no servo')
-        accel, jerk = self._stream.max_joint_accel_rad_s2, self._stream.max_joint_jerk_rad_s3
-        speed, catch_up = self._MAX_STREAMED_JOINT_SPEED_RAD_S, self._MAX_CATCH_UP_S
-        model = yam_servo_model(*self._joint_range, speed, accel, jerk, catch_up)
-        return Servo(model, tuning)
-
-    def _servo_step(self, goal: geom.Transform3D, grip: float, receipt: CommandReceipt | None) -> None:
-        """One tick of the servo toward the world pose ``goal``. The guard cuts the joint goal of the servo, and the
-        obstacle check cuts the joints sent within the acceleration cap; the servo plans on from the joints sent."""
-        servo, now = self._servo, self.clock.now()
-        sent = cast(Setpoint, self._setpoint).q
-        if not self._servo_streaming:
-            servo.start(sent, self._sent_at, self._stream_speeds)
-        if receipt is not None:
-            servo.aim(self._base_pose.inv * goal, now)
-            self._servo_cut_counted = False
-
-        def guard(start: np.ndarray, joints: np.ndarray) -> np.ndarray:
-            asked = np.clip(joints, *self._joint_range)
-            guarded = self._guarded(start, asked, count=not self._servo_cut_counted)
-            self._servo_cut_counted |= not np.array_equal(guarded, asked)
-            return guarded
-
-        out = servo.step(now, guard)
-        # A step that covers less than the time since the joints sent follows a stall, and starts from rest
-        stalled = now - self._sent_at > out.elapsed
-        cap = _Cap(np.zeros_like(self._stream_speeds) if stalled else self._stream_speeds, out.elapsed)
-        # The plan keeps the acceleration cap at each instant. A mean speed over a short tick after a long one can still
-        # change by more than the cap allows in the short tick
-        joints = np.clip(out.q - sent, *self._capped_turns(cap)) + sent
-        self.command_target(joints, grip, receipt, cap, goal=out.goal)
-        taken = cast(Setpoint, self._setpoint).q
-        servo.record_sent(taken, out, now)
-        self._stream_speeds = (taken - sent) / out.elapsed if out.elapsed > 0 else cap.speed
-        self._servo_streaming, self._ramping, self._ramped, self._sent_at = True, True, True, now
 
     def _followed_joints(
         self, follow: _Follow, goal: geom.Transform3D, target: geom.Transform3D, sent: np.ndarray
