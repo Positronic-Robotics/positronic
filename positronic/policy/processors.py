@@ -24,17 +24,19 @@ from statistics import fmean
 from sys import maxsize
 from typing import Any, Self
 
+import numpy as np
 from attr import asdict, dataclass, evolve
 from positronic_model_server.serialization import check_int_range
 from positronic_model_server.spec import ARGS, NAME, VERSION
 
 from positronic import keys
+from positronic.dataset.serializers import Serializers, expand_suffixed
 from positronic.drivers.roboarm import RobotStatus
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun, QueueFull, Runtime, Step
 from positronic.policy.executor import check_synchronous_inference
-from positronic.policy.keys import ACTION_FPS, END
+from positronic.policy.keys import ACTION_FPS, END, PlanLog
 from positronic.utils import check_finite_nonnegative, check_finite_positive
 from positronic.utils.lazy import LazyDict, OverlayMapping
 
@@ -698,6 +700,55 @@ class TrajectoryMerge:
         return trajectory
 
 
+def _chunk_values(chunk: Sequence[Commands], steps: int) -> dict[str, np.ndarray]:
+    """Each numeric command value of the first ``steps`` steps of ``chunk``, as f'{PlanLog.CHUNK}.<channel><suffix>'.
+
+    A value is the ``(steps, width)`` table of the steps in row order, made flat; a step with no value of that width
+    has NaN in its row.
+    """
+    columns: dict[str, list[np.ndarray | None]] = {}
+    for step, commands in enumerate(chunk[:steps]):
+        for channel, command in commands.items():
+            for name, value in expand_suffixed(channel, Serializers.command(command)):
+                array = np.asarray(value)
+                if array.dtype.kind in 'biuf' and array.ndim <= 1:
+                    columns.setdefault(name, [None] * steps)[step] = array.ravel()
+    values = {}
+    for name, column in columns.items():
+        width = next(row.size for row in column if row is not None)
+        table = np.full((steps, width), np.nan)
+        for step, row in enumerate(column):
+            if row is not None and row.size == width:
+                table[step] = row
+        values[f'{PlanLog.CHUNK}.{name}'] = table.ravel()
+    return values
+
+
+class _PlanRecord:
+    """Record the series of ``PlanLog`` for each answer that one run reads.
+
+    Each chunk has the number of steps of the first chunk of the run: a longer chunk is cut, and a shorter one has NaN
+    rows.
+    """
+
+    def __init__(self, runtime: Runtime):
+        self._runtime = runtime
+        self._steps: int | None = None
+
+    def __call__(self, call_id: int, chunk: Sequence[Commands] | None, placed: Trajectory | None) -> None:
+        values: dict[str, Any] = {
+            PlanLog.ID: call_id,
+            PlanLog.USED: placed is not None,
+            PlanLog.LEN: 0 if chunk is None else len(chunk),
+        }
+        if placed is not None:
+            values[PlanLog.START_NS] = placed.start_ns
+        if chunk:
+            self._steps = self._steps or len(chunk)
+            values |= _chunk_values(chunk, self._steps)
+        self._runtime.record(PlanLog.NAME, values)
+
+
 class InferenceSchedule(Policy):
     """Schedule inference calls and publish completed predictions as trajectories.
 
@@ -711,6 +762,7 @@ class InferenceSchedule(Policy):
     episode metadata; recovery intent is retained until a call can carry it.
     Replanning ignores predictions from earlier calls while letting those calls finish.
     Each accepted call carries a per-run ``call_id`` and unreported completions in ``call_timings``.
+    Each answer that a run reads records the series of ``policy_keys.PlanLog`` with ``runtime.record``.
     """
 
     WIRE_NAME = 'inference_schedule'
@@ -799,6 +851,7 @@ class InferenceSchedule(Policy):
         duration = self._latency_estimate.run()
         timing = self._request_timing.run()
         calls = self._CallQueue(runtime)
+        record_plan = _PlanRecord(runtime)
         first_valid_call_id = 0
         previous: Trajectory | None = None
         skipped = 0
@@ -822,6 +875,7 @@ class InferenceSchedule(Policy):
                     if chunk is not None and call.call_id >= first_valid_call_id:
                         update = self._merge.plan(chunk, self._fps, previous, now_ns, call.observation_time_ns)
                         previous = update
+                    record_plan(call.call_id, chunk, update)
                     timing.update_after_answer(update, estimated_latency_sec, now_ns)
 
                 if timing.is_due(sample_time_ns):
