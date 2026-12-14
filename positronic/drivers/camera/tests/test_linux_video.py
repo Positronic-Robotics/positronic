@@ -5,6 +5,7 @@ import errno
 import inspect
 import types
 from fractions import Fraction
+from pathlib import Path
 
 import av
 import numpy as np
@@ -74,7 +75,7 @@ class FakeCamera:
     def is_away(self) -> bool:
         return self.lost_at <= self.clock.now() < self.back_at
 
-    def device(self, path: str) -> 'FakeDevice':
+    def device(self, path: Path) -> 'FakeDevice':
         stream = self.streams[len(self.devices)] if self.streams else None
         device = FakeDevice(self, path, stream)
         self.devices.append(device)
@@ -82,7 +83,7 @@ class FakeCamera:
 
 
 class FakeDevice:
-    def __init__(self, camera: FakeCamera, path: str, stream: list[bytes] | None):
+    def __init__(self, camera: FakeCamera, path: Path, stream: list[bytes] | None):
         self.camera, self.path = camera, path
         self.packets = None if stream is None else iter(stream)
         self.info = types.SimpleNamespace(buffers=['capture'])
