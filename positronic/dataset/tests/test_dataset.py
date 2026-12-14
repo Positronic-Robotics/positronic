@@ -138,6 +138,7 @@ def test_filter_dataset_lazy(tmp_path):
         (dataset_writer.local, DEFAULT_VIDEO_ENCODER),
         (dataset_writer.jetson, video_encoder.jetson_h264.instantiate()),
         (dataset_writer.nvenc, video_encoder.nvenc_h264.instantiate()),
+        (dataset_writer.libx264_veryfast, video_encoder.libx264_veryfast.instantiate()),
     ],
 )
 def test_writer_presets_survive_process_transfer_and_reach_the_episode(tmp_path, monkeypatch, config, encoder):
