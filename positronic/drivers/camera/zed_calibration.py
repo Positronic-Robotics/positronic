@@ -62,7 +62,7 @@ class StereoReading(StrEnum):
     AS_READ = 'as_read'
     # The same rotation, inverted.
     TRANSPOSED = 'transposed'
-    # The same rotation, with the baseline negated.
+    # The same rotation, with the baseline negated. The ZED SDK reads the file so.
     NEGATED_BASELINE = 'negated_baseline'
     # No stereo rotation: the left image is only undistorted.
     NONE = 'none'
@@ -147,20 +147,38 @@ class OutputCamera(StrEnum):
 
 
 @dataclass(frozen=True)
+class CameraMatrix:
+    """The camera matrix of an image of ``resolution``, in pixels."""
+
+    resolution: Resolution
+    fx: float
+    fy: float
+    cx: float
+    cy: float
+
+    def array(self, resolution: Resolution) -> np.ndarray:
+        """The 3x3 matrix. Raises ValueError for an image of another resolution."""
+        if resolution is not self.resolution:
+            raise ValueError(f'The camera matrix is for {self.resolution.value}, not for {resolution.value}')
+        return np.array([[self.fx, 0.0, self.cx], [0.0, self.fy, self.cy], [0.0, 0.0, 1.0]])
+
+
+@dataclass(frozen=True)
 class Rectification:
     """How the CPU makes the rectified left image from the calibration."""
 
     # None reads the model that the calibration file states
     model: DistortionModel | None = None
-    stereo: StereoReading = StereoReading.AS_READ
+    stereo: StereoReading = StereoReading.NEGATED_BASELINE
     # OpenCV's free scaling: 0 keeps only valid pixels, 1 keeps every pixel of the sensor, -1 is OpenCV's default
     alpha: float = 0.0
-    camera: OutputCamera = OutputCamera.RECTIFIED
+    # A `CameraMatrix` sets the output camera, for example the rectified camera that the ZED SDK reports
+    camera: OutputCamera | CameraMatrix = OutputCamera.RECTIFIED
     # The focal length of the output image in pixels. None keeps the focal length of `camera`.
     focal_px: float | None = None
 
 
-# OpenCV's stereo rectification at alpha 0, with the model that the calibration file states
+# OpenCV's stereo rectification at alpha 0, with the baseline negated and the model that the calibration file states
 DEFAULT_RECTIFICATION = Rectification()
 
 
@@ -215,7 +233,9 @@ def rectified_left(calibration: StereoCalibration, rectification: Rectification)
                 alpha=rectification.alpha,
             )
         camera = projection[:, :3]
-    if rectification.camera is OutputCamera.SENSOR:
+    if isinstance(rectification.camera, CameraMatrix):
+        camera = rectification.camera.array(calibration.resolution)
+    elif rectification.camera is OutputCamera.SENSOR:
         camera = left.camera_matrix
     camera = np.array(camera, dtype=np.float64)
     if rectification.focal_px is not None:
