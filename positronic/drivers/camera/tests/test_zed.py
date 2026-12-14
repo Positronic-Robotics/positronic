@@ -858,19 +858,22 @@ def test_a_black_or_dark_frame_is_sent(zed_module, scene):
     assert _frame_times(frames) == pytest.approx(sdk.grab_times)
 
 
-# The mean levels of these images are near 6 of 255, as a failing ZED sends, near 32 for a dim room, and near 110.
+# The mean levels of these images are near 6 of 255, as a failing ZED sends, near 20 with the noise of a ZED that
+# opens dark, near 52 for the dimmest real view, and near 110.
 NEAR_BLACK = _noisy_scene(0, 12)
-DIM = _noisy_scene(16, 48)
+NOISY_DARK = _noisy_scene(0, 40)
+DIM = _noisy_scene(32, 72)
 LIT = _noisy_scene(60, 160)
 NEAR_BLACK_FOR_LONG = 30.0
 
 
-def test_images_that_stay_near_black_send_a_camera_fault_that_the_camera_keeps(zed_module):
+@pytest.mark.parametrize('scene', [NEAR_BLACK, NOISY_DARK], ids=['near-black', 'noisy-dark'])
+def test_images_that_stay_near_black_send_a_camera_fault_that_the_camera_keeps(zed_module, scene):
     clock, stop, frames = MockClock(), StopFlag(), RecordingEmitter()
     sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, scene=LIT)
     loop = _camera(zed_module, sdk, frames).run(stop, clock)
     _drive(loop, clock, until=1.0)
-    sdk.scene, black_from = NEAR_BLACK, clock.now()
+    sdk.scene, black_from = scene, clock.now()
     _drive(loop, clock, until=black_from + NEAR_BLACK_FOR_LONG)
 
     (error,) = _errors(frames)
