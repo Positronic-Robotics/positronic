@@ -1721,6 +1721,29 @@ def test_a_capped_followed_move_that_runs_into_a_joint_limit_stops_there_within_
         rig.loop.close()
 
 
+@pytest.mark.parametrize('ticks', [np.full(120, 0.01), _uneven_ticks(120)], ids=['even', 'uneven'])
+def test_a_servo_stream_after_a_joint_stream_into_a_joint_limit_keeps_the_joint_in_its_range(ticks):
+    rig = Rig(park_after_idle_s=60.0, stream=StreamTuning(max_joint_accel_rad_s2=12.0, servo=ServoTuning()))
+    try:
+        rig.ready()
+        limit = I2RT_YAM_RANGES[5, 1]
+        at_limit = RAISED + np.array([0.0, 0.0, 0.0, 0.0, 0.0, limit])
+        start = len(rig.vendor.targets)
+        # The wrist rolls into its limit at the streamed speed cap, and a pose stream starts in the next tick
+        pose, arrived = YamKinematics().fk(at_limit), False
+        for gap in ticks:
+            arrived = arrived or rig.vendor.targets[-1][5] == limit
+            rig.commands.push(command.CartesianPosition(pose) if arrived else command.JointPosition(at_limit))
+            wait = next(rig.loop)
+            if isinstance(wait, pimm.Sleep):
+                rig.clock.advance(max(wait.seconds, gap))
+        joints = _asked(rig)[start:]
+        assert np.all(joints[:, 5] <= limit + 1e-9), 'the wrist passed its limit'
+        assert joints[:, 5].max() == pytest.approx(limit), 'the wrist did not reach its limit'
+    finally:
+        rig.loop.close()
+
+
 def test_a_streamed_joint_target_keeps_the_speed_cap_alone_under_an_acceleration_cap():
     rig = Rig(stream=StreamTuning(max_joint_accel_rad_s2=1.0))
     rig.rest()

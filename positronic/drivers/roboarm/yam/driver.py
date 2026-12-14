@@ -820,6 +820,16 @@ class _Arm(DriverRun[command.CommandType]):
         model = yam_servo_model(*self._joint_range, speed, accel, jerk, catch_up)
         return Servo(model, tuning)
 
+    def _servo_turns(self, sent: np.ndarray, cap: _Cap) -> tuple[np.ndarray, np.ndarray]:
+        """The least and the most turn of each joint in a servo step of ``cap`` from ``sent``: within the acceleration
+        cap, and short enough that the joint can stop inside its range. Where both cannot hold, the joint stops
+        sharper."""
+        lower, upper = self._joint_range
+        down = -self._stop_speed(sent - lower, cap.elapsed) * cap.elapsed
+        up = self._stop_speed(upper - sent, cap.elapsed) * cap.elapsed
+        least, most = self._capped_turns(cap)
+        return np.clip(least, down, up), np.clip(most, down, up)
+
     def _servo_step(self, goal: geom.Transform3D, grip: float, receipt: CommandReceipt | None) -> None:
         """One tick of the servo toward the world pose ``goal``. The guard cuts the joint goal of the servo, and the
         obstacle check cuts the joints sent within the acceleration cap; the servo plans on from the joints sent."""
@@ -843,7 +853,7 @@ class _Arm(DriverRun[command.CommandType]):
         cap = _Cap(np.zeros_like(self._stream_speeds) if stalled else self._stream_speeds, out.elapsed)
         # The plan keeps the acceleration cap at each instant. A mean speed over a short tick after a long one can still
         # change by more than the cap allows in the short tick
-        joints = np.clip(out.q - sent, *self._capped_turns(cap)) + sent
+        joints = np.clip(out.q - sent, *self._servo_turns(sent, cap)) + sent
         self.command_target(joints, grip, receipt, cap, goal=out.goal)
         taken = cast(Setpoint, self._setpoint).q
         servo.record_sent(taken, out, now)
