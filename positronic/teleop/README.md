@@ -52,6 +52,18 @@ name. Use the address of the network that the phone or the headset is on. Open p
 laptop. The headset video comes over WebRTC on UDP ports that the laptop chooses, so the firewall must also let UDP
 from the headset in.
 
+With no STUN or TURN server, the headset must reach an address of the laptop, as on a LAN or a VPN.
+`--webxr.ice_servers_file=<file>` gives the servers. The file is a JSON list in the form of `iceServers` in the browser:
+
+```json
+[{"urls": "stun:stun.example.org:3478"},
+ {"urls": "turn:turn.example.org:3478?transport=udp", "username": "<user>", "credential": "<credential>"}]
+```
+
+The service reads the file when it starts, and sends the list to the page, so the page and the service use the same
+servers. The file holds a credential, so the service refuses a file that all users can read, or that another user can
+change. The service uses only the first STUN URL and the first TURN URL. It uses a `turns:` URL only over TCP.
+
 The URL of the page has the pairing key in its fragment, `#key=<key>`. The page sends controller data and input only
 with the key. A page with no key or a wrong key shows "This page is not paired". The page moves the key from its URL to
 the browser storage, so a reload and later visits to `/` use the stored key. The service keeps the key in a file in the

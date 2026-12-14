@@ -1,7 +1,7 @@
 // The headset video over WebRTC: one peer connection to the service, which receives one video track into a <video>
-// element. The setup messages go over `signaling` (`SocketSignaling` of core.js). A data channel carries the timing of
-// the frames, so the page measures the age of each frame and the stalls, and reports them to the service, which logs
-// them (`positronic.drivers.webrtc`)
+// element. The setup messages go over `signaling` (`SocketSignaling` of core.js), which also gives the ICE servers of
+// each connection. A data channel carries the timing of the frames, so the page measures the age of each frame and the
+// stalls, and reports them to the service, which logs them (`positronic.drivers.webrtc`)
 
 // The types of the setup messages, and the label of the timing channel
 const SIGNAL_TYPE = { offer: 'offer', answer: 'answer', candidate: 'candidate' };
@@ -28,9 +28,9 @@ export class WebRTCVideo {
     this.offerId = 0;
     this.framesDecoded = 0;
     this.lastDecodedAt = performance.now();
-    signaling.onopen = () => this.connect();
+    signaling.onready = () => this.connect();
     signaling.onmessage = (message) => this.takeSignal(message);
-    if (signaling.isOpen) this.connect();
+    if (signaling.isReady) this.connect();
     this.watchdog = setInterval(() => this.replaceLost(), 1000);
   }
 
@@ -38,7 +38,7 @@ export class WebRTCVideo {
   connect() {
     this.closeConnection();
     const id = ++this.offerId;
-    const connection = new RTCPeerConnection();
+    const connection = new RTCPeerConnection({ iceServers: this.signaling.iceServers });
     this.connection = connection;
     const transceiver = connection.addTransceiver('video', { direction: 'recvonly' });
     preferH264(transceiver);
@@ -72,7 +72,7 @@ export class WebRTCVideo {
   // Connect again when the connection failed or decodes no frame. The decoder count does not need the frame callbacks
   async replaceLost() {
     const connection = this.connection;
-    if (connection === null || !this.signaling.isOpen) return;
+    if (connection === null || !this.signaling.isReady) return;
     const stats = await connection.getStats();
     stats.forEach((entry) => {
       const decoded = entry.type === 'inbound-rtp' && entry.kind === 'video' ? entry.framesDecoded : undefined;
@@ -99,7 +99,7 @@ export class WebRTCVideo {
 
   close() {
     clearInterval(this.watchdog);
-    this.signaling.onopen = null;
+    this.signaling.onready = null;
     this.signaling.onmessage = null;
     this.closeConnection();
   }
