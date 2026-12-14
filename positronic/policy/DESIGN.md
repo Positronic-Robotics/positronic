@@ -364,21 +364,20 @@ Writing is synchronous and may slow execution. An episode's answer waits for rec
 The harness stores episode metadata with the policy definition metadata before policy cleanup.
 
 A run, or a function that it submitted, appends a value to a series of the episode with
-`runtime.record(name, value)`. The call returns at once on any thread. A value is a number, a bool, a str,
-bytes, a numeric array of one dimension and one length per series, or a flat mapping of those, which makes one
-series for each key. The harness records the series as `policy.log.<name>`, with the timelines of a policy output, stamped at
-the call. A selector source adds its name: `policy.log.<source>.<name>`. A component names its series by its
-role. An output name is not `log` and does not start with `log.`.
+`runtime.record(name, value)`. The call returns at once on any thread. A value is a number, a bool, a str, bytes, a
+numeric array of one dimension and one length per series, or a flat mapping of those, which makes one series for
+each key. The harness records the series as `policy.log.<name>`, with the timelines of a policy output, stamped at
+the call. A selector source adds its name: `policy.log.<source>.<name>`. A component names its series by its role.
+An output name is not `log` and does not start with `log.`.
 
-The log is best effort, and it adds no failure path. The runtime queues at most 64 MiB of values. The harness
-moves them into the recording on its control thread, for at most 1 ms in each pass of its loop, and moves the
-rest at the episode end, before the statics. A full queue drops the new value. The log rejects a value of
-another type, such as an image: a series is a vector signal, and the recording encodes an image on a thread
-that can make its caller wait. It also rejects a value that the recording refuses, such as an array of a new
-length. The static items
-`policy_log.dropped` and `policy_log.rejected` count both by series, and `policy_log.version` is the version of
-the names and timelines of the log. A value that a call records after the recording closed is lost, and the
-harness logs one line.
+The log is best effort, and it adds no failure path. The runtime queues at most 64 MiB of values. The harness moves
+them into the recording on its control thread, for at most 1 ms in each pass of its loop, and moves the rest at the
+episode end, before the statics. A full queue drops the new value. The log rejects a value of another type, such as
+an image: a series is a vector signal, and the recording encodes an image on a thread that can make its caller wait.
+It also rejects a value that the recording refuses, such as an array of a new length. The static items
+`policy_log.dropped` and `policy_log.rejected` count both by series, and `policy_log.version` is the version of the
+names and timelines of the log. A value that a call records after the recording closed is lost, and the harness logs
+one line.
 
 Timing is part of logging: framework spans cover processor resumptions, codecs,
 and submitted jobs, with parent-child links. The outermost processor span times
