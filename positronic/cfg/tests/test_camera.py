@@ -24,6 +24,7 @@ def test_a_camera_whose_serial_setting_is_not_a_number_refuses_and_names_the_set
 
 
 def test_each_franka_camera_opens_the_serial_its_setting_names(monkeypatch):
+    monkeypatch.delenv(camera.FRANKA_ZED_DRIVER_ENV, raising=False)
     monkeypatch.setitem(sys.modules, 'positronic.drivers.camera.zed', types.SimpleNamespace(SLCamera=dict))
     serials = {
         camera.FRANKA_WRIST_ZED_SERIAL_ENV: 11,
@@ -35,6 +36,45 @@ def test_each_franka_camera_opens_the_serial_its_setting_names(monkeypatch):
 
     for cfg in camera.droid_3cam.values():
         assert cfg.instantiate()['serial_number'] == serials[cfg.kwargs['serial_env']]
+
+
+def _uvc_driver(monkeypatch) -> None:
+    """Set the rig's ZED driver to plain USB video, and make its driver a record of the arguments it gets."""
+    monkeypatch.setenv(camera.FRANKA_ZED_DRIVER_ENV, 'uvc')
+    module = types.SimpleNamespace(ZedUvcCamera=lambda serial, **kwargs: {'uvc_serial': serial, **kwargs})
+    monkeypatch.setitem(sys.modules, 'positronic.drivers.camera.zed_uvc', module)
+
+
+def test_with_the_uvc_driver_each_camera_of_each_droid_set_opens_its_serial_at_hd720_and_30_fps(monkeypatch):
+    _uvc_driver(monkeypatch)
+    serials = {
+        camera.FRANKA_WRIST_ZED_SERIAL_ENV: 11,
+        camera.FRANKA_LEFT_ZED_SERIAL_ENV: 22,
+        camera.FRANKA_RIGHT_ZED_SERIAL_ENV: 33,
+    }
+    for env, serial in serials.items():
+        monkeypatch.setenv(env, str(serial))
+
+    for cameras in (camera.droid, camera.droid_3cam, camera.droid_left, camera.droid_right):
+        for cfg in cameras.values():
+            built = cfg.instantiate()
+            assert built == {'uvc_serial': serials[cfg.kwargs['serial_env']], 'fps': 30, 'resolution': 'hd720'}
+
+
+def test_a_zed_driver_setting_that_names_no_driver_refuses_and_names_the_setting(monkeypatch):
+    monkeypatch.setenv(camera.FRANKA_ZED_DRIVER_ENV, 'cuda')
+    monkeypatch.setenv(camera.FRANKA_LEFT_ZED_SERIAL_ENV, '22')
+
+    with pytest.raises(RuntimeError, match=f"{camera.FRANKA_ZED_DRIVER_ENV} is 'cuda'"):
+        camera.sideview_left.instantiate()
+
+
+def test_the_uvc_driver_refuses_a_stream_that_it_cannot_send(monkeypatch):
+    _uvc_driver(monkeypatch)
+    monkeypatch.setenv(camera.FRANKA_LEFT_ZED_SERIAL_ENV, '22')
+
+    with pytest.raises(ValueError, match="not view='right'"):
+        camera.sideview_left.override(view='right').instantiate()
 
 
 def test_each_sided_droid_declares_the_three_camera_observation_keys():
