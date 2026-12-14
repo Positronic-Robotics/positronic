@@ -308,14 +308,15 @@ def _lag_updates(
     velocity: np.ndarray = NO_LAG,
     start: float = 0.0,
     wrench: np.ndarray | None = None,
+    step: float = STEP_SEC,
 ) -> list[ContactUpdate]:
-    """The update of each frame, one each ``STEP_SEC`` from ``start``. The arm moves at ``velocity`` from ``ARM``, and
-    its target is at the lag of the frame from it. None is a frame with control off, so with no target. The wrench is
-    ``wrench``, or a free one with no push."""
+    """The update of each frame, one each ``step`` seconds from ``start``. The arm moves at ``velocity`` from ``ARM``,
+    and its target is at the lag of the frame from it. None is a frame with control off, so with no target. The wrench
+    is ``wrench``, or a free one with no push."""
     updates = []
     for frame, lag in enumerate(lags):
-        now = start + frame * STEP_SEC
-        position = ARM + velocity * (frame * STEP_SEC)
+        now = start + frame * step
+        position = ARM + velocity * (frame * step)
         target = None if lag is None else position + lag
         frame_wrench = _wrench(0.0, frame) if wrench is None else wrench
         updates.append(sense.update(now, frame_wrench, RobotStatus.AVAILABLE, position, target))
@@ -413,13 +414,20 @@ def test_a_lag_contact_ends_only_after_the_lag_hold_time_with_no_block():
 
 def test_a_block_after_a_lag_contact_that_ended_within_the_bridge_frames_needs_a_new_hold():
     # Frames 0.25 s apart: the lag contact ends in the second frame with no block, within the bridge frames
-    sense, step = _sense(), 0.25
     lags = [PRESS] * 9 + [NO_LAG] * 2 + [PRESS] * 4
-    updates = [
-        sense.update(frame * step, _wrench(0.0, frame), RobotStatus.AVAILABLE, ARM, ARM + lag)
-        for frame, lag in enumerate(lags)
-    ]
-    assert _start_frames_of(updates) == [2, 13]
+    assert _start_frames_of(_lag_updates(_sense(), lags, step=0.25)) == [2, 13]
+
+
+def test_a_block_that_comes_back_the_lag_hold_time_after_its_last_frame_needs_a_new_hold():
+    # Frames 0.125 s apart: the block comes back 0.375 s after its last frame, within the bridge frames
+    lags = [PRESS] + [NO_LAG] * 2 + [PRESS] * 4
+    assert _start_frames_of(_lag_updates(_sense(), lags, step=0.125)) == [6]
+
+
+def test_a_lag_contact_ends_when_its_block_comes_back_the_lag_hold_time_after_its_last_frame():
+    # Frames 0.125 s apart: the block comes back 0.375 s after its last frame, within the bridge frames
+    lags = [PRESS] * 4 + [NO_LAG] * 2 + [PRESS] * 4
+    assert _start_frames_of(_lag_updates(_sense(gap_sec=0.01), lags, step=0.125)) == [3, 9]
 
 
 def test_a_frame_with_control_off_forgets_the_block_and_the_lag_contact():

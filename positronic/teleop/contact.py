@@ -55,7 +55,8 @@ class ContactSense:
     target since the newest frame at least ``approach_sec`` old is less than ``approach`` m/s, and, with the force rule
     on, the wrench is not zero and finite. By the lag rule, a block that holds for ``lag_hold_sec`` starts a contact,
     and the contact ends after ``lag_hold_sec`` with no block. A block keeps its start over ``bridge_frames`` frames
-    with no block in a row, but not over ``lag_hold_sec`` with no block. So the lag tells a press on a surface that
+    with no block in a row, but not over ``lag_hold_sec`` with no block. The time with no block runs from the last frame
+    of the block, and includes the time to the frame that blocks again. So the lag tells a press on a surface that
     makes no change of the force.
 
     A contact gives a buzz only ``gap_sec`` or more after the last buzz, and ``after_error_sec`` or more after the last
@@ -254,11 +255,10 @@ class ContactSense:
         )
         if not blocked:
             self._frames_without_block += 1
-            if self._frames_without_block > self.bridge_frames:
-                self._blocked_since = None
-            if self._last_block is not None and now - self._last_block >= self.lag_hold_sec:
-                self._blocked_since, self._lag_contact = None, False
+            self._end_block(now)
             return False, size
+        if self._frames_without_block:
+            self._end_block(now)
         if self._blocked_since is None:
             self._blocked_since = now
         self._last_block, self._frames_without_block = now, 0
@@ -266,6 +266,15 @@ class ContactSense:
             return False, size
         self._lag_contact = True
         return True, size
+
+    def _end_block(self, now: float) -> None:
+        """End the block and the lag contact ``lag_hold_sec`` after the last frame of the block, and end the block
+        after more than ``bridge_frames`` frames with no block. The frame at ``now`` has no block, or follows one with
+        none."""
+        if self._last_block is not None and now - self._last_block >= self.lag_hold_sec:
+            self._blocked_since, self._lag_contact = None, False
+        elif self._frames_without_block > self.bridge_frames:
+            self._blocked_since = None
 
     def _mean_velocity(self, now: float, position: np.ndarray) -> np.ndarray:
         """The mean velocity of the arm from the newest frame that is at least ``approach_sec`` old, or else the oldest
