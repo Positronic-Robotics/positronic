@@ -39,8 +39,6 @@ ARM = """
   </worldbody>
 </mujoco>
 """
-# ARM with the tool 4 cm off the roll axis, as the grip of a YAM: a roll moves the tool point
-TOOL_OFF_ROLL_AXIS_ARM = ARM.replace('<site name="tool" pos="0.1 0 0"', '<site name="tool" pos="0.1 0 0.04"')
 REACH = Reach(center=np.array([0.0, 0.0, 0.1]), radius_m=0.5, wrist_offset=np.array([0, 0, 0.1]))
 TICK_S = 0.01
 START = np.array([0.0, 0.3, 0.5, 0.8, 0.0, 0.0])  # the tool points down
@@ -56,6 +54,103 @@ def _servo(
         model.jnt_range[joint_range[0]] = joint_range[1:]
     motion = Motion(np.full(6, SPEED), np.full(6, ACCEL), np.full(6, JERK))
     return Servo(ServoModel(model, 'tool', motion, reach), ServoTuning(**tuning))
+
+
+def _sent_from(servo: Servo, sent: np.ndarray, speed: np.ndarray, accel: np.ndarray, goal: np.ndarray) -> None:
+    """Start ``servo`` with the IK state at ``goal`` and the sent state at ``sent``, ``speed`` and ``accel``."""
+    servo.start(goal, 0.0)
+    servo.record_sent(sent, ServoOutput(sent, speed, accel, goal, Limit.HELD), 0.0)
+
+
+def test_a_joint_that_cannot_stop_inside_its_range_stops_at_its_limit_and_goes_on_within_the_motion_limits():
+    servo = _servo()
+    goal, sent, speed = START.copy(), START.copy(), np.zeros(6)
+    upper = servo.arm.upper
+    goal[1], sent[1], speed[1] = upper[1] - 0.01, upper[1] - 0.05, SPEED
+    _sent_from(servo, sent, speed, np.zeros(6), goal)
+    outputs = []
+    for i in range(1, 101):
+        outputs.append(servo.step(i * TICK_S))
+        servo.record_sent(outputs[-1].q, outputs[-1], i * TICK_S)
+    q = np.array([o.q for o in outputs])
+    assert np.all(q <= upper + 1e-12)
+    assert np.max(np.abs([o.dq for o in outputs])) <= SPEED + 1e-6
+    np.testing.assert_allclose(q[-1], goal, atol=1e-6)
+
+
+def test_a_state_at_rest_within_float_residues_of_the_goal_plans_no_move():
+    # A state that a sim run logged, on which Ruckig raised an error in its step 2
+    goal = np.array([
+        -0.4526975138825928,
+        2.469191010641394,
+        2.588265401388985,
+        -1.64297,
+        -0.003931438419040365,
+        1.123423897998691,
+    ])
+    sent = goal.copy()
+    sent[3], sent[4] = -1.642969999999999, -0.003931438419040364
+    speed = np.array([
+        -7.797616892665729e-18,
+        4.874223536103546e-18,
+        -2.21006326799156e-18,
+        7.565178494709827e-14,
+        0,
+        0,
+    ])
+    accel = np.array([
+        -4.024558464266192e-16,
+        9.71445146547012e-17,
+        5.898059818321144e-16,
+        -1.145984464278899e-11,
+        0,
+        0,
+    ])
+    servo = _servo()
+    _sent_from(servo, sent, speed, accel, goal)
+    out = servo.step(TICK_S)
+    np.testing.assert_allclose(out.q, goal, atol=1e-12)
+    assert not np.any(out.dq)
+
+
+def test_a_state_that_ruckig_finds_no_plan_from_steps_on_without_a_jump():
+    # A state that a sim run logged, on which Ruckig raised an error in its step 1
+    sent = np.array([
+        1.17678017149596,
+        1.780884460010227,
+        0.3447107476171261,
+        0.2763398163033198,
+        0.2905922613057707,
+        0.6456745240426831,
+    ])
+    goal = np.array([
+        1.176896542162543,
+        1.781000815113608,
+        0.3448271034591563,
+        0.2762234532951324,
+        0.2907086222940733,
+        0.6457926131211867,
+    ])
+    speed = np.array([
+        0.03934888270465176,
+        0.03934906966928686,
+        0.03934819052988954,
+        -0.03934906966928681,
+        0.03934843014436776,
+        0.0390668967469493,
+    ])
+    accel = np.array([
+        -8.870827504453748,
+        -8.871264294068329,
+        -8.871048712849845,
+        8.871264294068318,
+        -8.870972133982336,
+        -7.226670005602415,
+    ])
+    servo = _servo()
+    _sent_from(servo, sent, speed, accel, goal)
+    out = servo.step(TICK_S)
+    assert np.max(np.abs(out.q - sent)) < 1e-3
 
 
 def _stream(
@@ -84,12 +179,6 @@ def _stream(
 def _moved(servo: Servo, shift: tuple[float, float, float]) -> geom.Transform3D:
     pose = servo.fk(START)
     return geom.Transform3D(pose.translation + np.array(shift), pose.rotation)
-
-
-def _sent_from(servo: Servo, sent: np.ndarray, speed: np.ndarray, accel: np.ndarray, goal: np.ndarray) -> None:
-    """Start ``servo`` with the IK state at ``goal`` and the sent state at ``sent``, ``speed`` and ``accel``."""
-    servo.start(goal, 0.0)
-    servo.record_sent(sent, ServoOutput(sent, speed, accel, goal, Limit.HELD), 0.0)
 
 
 def test_reaches_a_target_in_reach_within_the_motion_limits():
@@ -219,6 +308,10 @@ def test_a_target_past_a_joint_limit_keeps_the_point_before_the_tilt():
     assert np.linalg.norm(servo.fk(outputs[-1].q).translation - target.translation) < 0.11
 
 
+# ARM with the tool 4 cm off the roll axis, as the grip of a YAM: a roll moves the tool point
+TOOL_OFF_ROLL_AXIS_ARM = ARM.replace('<site name="tool" pos="0.1 0 0"', '<site name="tool" pos="0.1 0 0.04"')
+
+
 def _twist_and_tilt_deg(target: geom.Transform3D, pose: geom.Transform3D) -> tuple[float, float]:
     """The turn of ``pose`` from ``target`` about the tool axis, and the tilt of its tool axis, in degrees."""
     w, _, _, z = (target.rotation.inv * pose.rotation).as_quat
@@ -321,22 +414,6 @@ def test_the_steps_of_a_driver_that_slows_a_joint_within_the_acceleration_limit_
     assert np.max(np.abs(np.diff(q, n=2, axis=0))) <= ACCEL * TICK_S**2 * (1 + 1e-6)
 
 
-def test_a_joint_that_cannot_stop_inside_its_range_stops_at_its_limit_and_goes_on_within_the_motion_limits():
-    servo = _servo()
-    goal, sent, speed = START.copy(), START.copy(), np.zeros(6)
-    upper = servo.arm.upper
-    goal[1], sent[1], speed[1] = upper[1] - 0.01, upper[1] - 0.05, SPEED
-    _sent_from(servo, sent, speed, np.zeros(6), goal)
-    outputs = []
-    for i in range(1, 101):
-        outputs.append(servo.step(i * TICK_S))
-        servo.record_sent(outputs[-1].q, outputs[-1], i * TICK_S)
-    q = np.array([o.q for o in outputs])
-    assert np.all(q <= upper + 1e-12)
-    assert np.max(np.abs([o.dq for o in outputs])) <= SPEED + 1e-6
-    np.testing.assert_allclose(q[-1], goal, atol=1e-6)
-
-
 def test_a_servo_started_at_a_speed_brakes_from_it_within_the_motion_limits():
     servo = _servo()
     speed = np.array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
@@ -349,78 +426,3 @@ def test_a_servo_started_at_a_speed_brakes_from_it_within_the_motion_limits():
     speeds = np.vstack([speed, np.diff(q, axis=0) / TICK_S])
     assert np.max(np.abs(np.diff(speeds, axis=0))) <= ACCEL * TICK_S * (1 + 1e-6)
     assert np.max(np.abs(outputs[-1].dq)) < 1e-9
-
-
-def test_a_state_at_rest_within_float_residues_of_the_goal_plans_no_move():
-    # A state that a sim run logged, on which Ruckig raised an error in its step 2
-    goal = np.array([
-        -0.4526975138825928,
-        2.469191010641394,
-        2.588265401388985,
-        -1.64297,
-        -0.003931438419040365,
-        1.123423897998691,
-    ])
-    sent = goal.copy()
-    sent[3], sent[4] = -1.642969999999999, -0.003931438419040364
-    speed = np.array([
-        -7.797616892665729e-18,
-        4.874223536103546e-18,
-        -2.21006326799156e-18,
-        7.565178494709827e-14,
-        0,
-        0,
-    ])
-    accel = np.array([
-        -4.024558464266192e-16,
-        9.71445146547012e-17,
-        5.898059818321144e-16,
-        -1.145984464278899e-11,
-        0,
-        0,
-    ])
-    servo = _servo()
-    _sent_from(servo, sent, speed, accel, goal)
-    out = servo.step(TICK_S)
-    np.testing.assert_allclose(out.q, goal, atol=1e-12)
-    assert not np.any(out.dq)
-
-
-def test_a_state_that_ruckig_finds_no_plan_from_steps_on_without_a_jump():
-    # A state that a sim run logged, on which Ruckig raised an error in its step 1
-    sent = np.array([
-        1.17678017149596,
-        1.780884460010227,
-        0.3447107476171261,
-        0.2763398163033198,
-        0.2905922613057707,
-        0.6456745240426831,
-    ])
-    goal = np.array([
-        1.176896542162543,
-        1.781000815113608,
-        0.3448271034591563,
-        0.2762234532951324,
-        0.2907086222940733,
-        0.6457926131211867,
-    ])
-    speed = np.array([
-        0.03934888270465176,
-        0.03934906966928686,
-        0.03934819052988954,
-        -0.03934906966928681,
-        0.03934843014436776,
-        0.0390668967469493,
-    ])
-    accel = np.array([
-        -8.870827504453748,
-        -8.871264294068329,
-        -8.871048712849845,
-        8.871264294068318,
-        -8.870972133982336,
-        -7.226670005602415,
-    ])
-    servo = _servo()
-    _sent_from(servo, sent, speed, accel, goal)
-    out = servo.step(TICK_S)
-    assert np.max(np.abs(out.q - sent)) < 1e-3

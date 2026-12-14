@@ -131,6 +131,11 @@ class Servo:
     # A joint state part below this is zero: Ruckig finds no plan for some states of residues near 1e-14
     _TINY = 1e-9
 
+    def _turn_weights(self, scale: float) -> np.ndarray:
+        """The IK weight of a turn about each axis of the site frame: x and y tilt the tool axis, z turns about it."""
+        tuning = self.tuning
+        return scale * np.array([tuning.tilt_cost_m_per_rad, tuning.tilt_cost_m_per_rad, tuning.turn_cost_m_per_rad])
+
     def __init__(self, arm: ServoModel, tuning: ServoTuning):
         self.arm, self.tuning = arm, tuning
         model = arm.model
@@ -160,11 +165,6 @@ class Servo:
         self._ik = np.zeros(self._dofs)
         self._target: geom.Transform3D | None = None  # None until the stream sends a target
         self._aimed_at = -np.inf  # when the stream last sent a target, new or repeated
-
-    def _turn_weights(self, scale: float) -> np.ndarray:
-        """The IK weight of a turn about each axis of the site frame: x and y tilt the tool axis, z turns about it."""
-        tuning = self.tuning
-        return scale * np.array([tuning.tilt_cost_m_per_rad, tuning.tilt_cost_m_per_rad, tuning.turn_cost_m_per_rad])
 
     def start(self, q: np.ndarray, now: float, speed: np.ndarray | None = None) -> None:
         """Start the servo at the joints ``q`` that the arm was sent last, at the joint ``speed``, or at rest."""
@@ -204,6 +204,16 @@ class Servo:
             clamped, limits = ik_pose.interpolate(clamped, fraction), limits | Limit.LEAD_CAPPED
         return clamped, limits
 
+    def _smallest_singular_value(self, q: np.ndarray) -> float:
+        """The smallest singular value of the Jacobian of the site at ``q``, with the turn rows in the site frame,
+        weighted as in the IK."""
+        config = self._config
+        config.update(q)
+        mj.mj_jacSite(config.model, config.data, self._jacobian[:3], self._jacobian[3:], self._site)
+        local = self._jacobian.copy()
+        local[3:] = config.data.site_xmat[self._site].reshape(3, 3).T @ self._jacobian[3:]
+        return float(np.linalg.svd(self._weights * local, compute_uv=False)[-1])
+
     def _ik_step(self, target: geom.Transform3D, dt: float, past_reach: bool) -> Limit:
         """Take one QP step of the IK state toward ``target``, and return the limits of the new IK state."""
         config = self._config
@@ -228,31 +238,27 @@ class Servo:
             limits |= Limit.SINGULAR
         return limits
 
-    def _smallest_singular_value(self, q: np.ndarray) -> float:
-        """The smallest singular value of the Jacobian of the site at ``q``, with the turn rows in the site frame,
-        weighted as in the IK."""
-        config = self._config
-        config.update(q)
-        mj.mj_jacSite(config.model, config.data, self._jacobian[:3], self._jacobian[3:], self._site)
-        local = self._jacobian.copy()
-        local[3:] = config.data.site_xmat[self._site].reshape(3, 3).T @ self._jacobian[3:]
-        return float(np.linalg.svd(self._weights * local, compute_uv=False)[-1])
-
-    def step(self, now: float, guard: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None) -> ServoOutput:
-        """One tick: the joints to send now. ``guard`` takes the joints sent last and the joint goal, and gives the
-        goal that the guards of the driver let through."""
-        sent = self._sent
-        if sent is None:
-            raise RuntimeError('the servo has not started')
-        dt = min(max(now - sent.at, 1e-4), self.tuning.max_catch_up_s)
-        if self._target is None or now - self._aimed_at > self.tuning.hold_after_s:
-            limits = Limit.HELD
-        else:
-            target, limits = self._clamped(self._target, self.fk(self._ik))
-            limits |= self._ik_step(target, dt, past_reach=bool(limits & Limit.OUT_OF_REACH))
-        goal = self._ik if guard is None else guard(sent.q, self._ik)
-        q, dq, ddq = self._plan(sent, goal, dt)
-        return ServoOutput(q, dq, ddq, goal, limits)
+    def _range_brake(
+        self, sent: _Sent, q: np.ndarray, dq: np.ndarray, ddq: np.ndarray, dt: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Brake at the acceleration limit each joint that cannot stop inside its range, and stop a joint at its limit:
+        Ruckig Community takes no position limits."""
+        accel, lower, upper = self.arm.motion.accel, self.arm.lower, self.arm.upper
+        stop_up = np.sqrt(2 * accel * np.maximum(upper - q, 0.0))
+        stop_down = np.sqrt(2 * accel * np.maximum(q - lower, 0.0))
+        over = (dq > stop_up) | (dq < -stop_down) | (q > upper) | (q < lower)
+        if not np.any(over):
+            return q, dq, ddq
+        braking = -np.sign(sent.dq) * accel
+        slower = sent.dq + braking * dt
+        stopped = np.sign(slower) != np.sign(sent.dq)
+        braked_dq = np.where(stopped, 0.0, slower)
+        braked_q = sent.q + 0.5 * (sent.dq + braked_dq) * dt
+        at_rest = stopped | (braked_q >= upper) | (braked_q <= lower)
+        braked_q = np.clip(braked_q, lower, upper)
+        braked_dq = np.where(at_rest, 0.0, braked_dq)
+        braked_ddq = np.where(at_rest, 0.0, braking)
+        return np.where(over, braked_q, q), np.where(over, braked_dq, dq), np.where(over, braked_ddq, ddq)
 
     def _plan(self, sent: _Sent, goal: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Sample at ``dt`` a Ruckig plan from ``sent`` to rest at ``goal``, braked inside the joint range."""
@@ -276,27 +282,21 @@ class Servo:
         q, dq, ddq = (np.asarray(v, dtype=np.float64) for v in self._trajectory.at_time(dt))
         return self._range_brake(sent, q, dq, ddq, dt)
 
-    def _range_brake(
-        self, sent: _Sent, q: np.ndarray, dq: np.ndarray, ddq: np.ndarray, dt: float
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Brake at the acceleration limit each joint that cannot stop inside its range, and stop a joint at its limit:
-        Ruckig Community takes no position limits."""
-        accel, lower, upper = self.arm.motion.accel, self.arm.lower, self.arm.upper
-        stop_up = np.sqrt(2 * accel * np.maximum(upper - q, 0.0))
-        stop_down = np.sqrt(2 * accel * np.maximum(q - lower, 0.0))
-        over = (dq > stop_up) | (dq < -stop_down) | (q > upper) | (q < lower)
-        if not np.any(over):
-            return q, dq, ddq
-        braking = -np.sign(sent.dq) * accel
-        slower = sent.dq + braking * dt
-        stopped = np.sign(slower) != np.sign(sent.dq)
-        braked_dq = np.where(stopped, 0.0, slower)
-        braked_q = sent.q + 0.5 * (sent.dq + braked_dq) * dt
-        at_rest = stopped | (braked_q >= upper) | (braked_q <= lower)
-        braked_q = np.clip(braked_q, lower, upper)
-        braked_dq = np.where(at_rest, 0.0, braked_dq)
-        braked_ddq = np.where(at_rest, 0.0, braking)
-        return np.where(over, braked_q, q), np.where(over, braked_dq, dq), np.where(over, braked_ddq, ddq)
+    def step(self, now: float, guard: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None) -> ServoOutput:
+        """One tick: the joints to send now. ``guard`` takes the joints sent last and the joint goal, and gives the
+        goal that the guards of the driver let through."""
+        sent = self._sent
+        if sent is None:
+            raise RuntimeError('the servo has not started')
+        dt = min(max(now - sent.at, 1e-4), self.tuning.max_catch_up_s)
+        if self._target is None or now - self._aimed_at > self.tuning.hold_after_s:
+            limits = Limit.HELD
+        else:
+            target, limits = self._clamped(self._target, self.fk(self._ik))
+            limits |= self._ik_step(target, dt, past_reach=bool(limits & Limit.OUT_OF_REACH))
+        goal = self._ik if guard is None else guard(sent.q, self._ik)
+        q, dq, ddq = self._plan(sent, goal, dt)
+        return ServoOutput(q, dq, ddq, goal, limits)
 
     def _state_at(
         self, sent: _Sent, q: np.ndarray, dq: np.ndarray, ddq: np.ndarray, taken: np.ndarray, elapsed: float
