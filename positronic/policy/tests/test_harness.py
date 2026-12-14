@@ -2870,6 +2870,9 @@ def test_a_logged_value_that_the_recording_refuses_is_counted_and_the_episode_go
             runtime.record('chunk', np.zeros(3))
             runtime.record('chunk', np.zeros(4))
             runtime.record('frame', np.zeros((4, 4, 3), dtype=np.uint8))
+            runtime.record('latency', 1.0)
+            runtime.record('latency', np.zeros(3))
+            runtime.record('inference/latency', 1.0)
             yield Step({MOTOR: 1}, runtime.time_ns + 1_000_000)
             return PolicyEnd.COMPLETE
 
@@ -2879,7 +2882,13 @@ def test_a_logged_value_that_the_recording_refuses_is_counted_and_the_episode_go
     assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
     episode = LocalDataset(tmp_path)[0]
     assert len(episode[f'{policy_keys.LOG_PREFIX}chunk']) == 1
-    assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}'] == {'chunk': 1, 'frame': 1}
+    assert list(episode[f'{policy_keys.LOG_PREFIX}latency'].values()) == [1.0]
+    assert episode.static[f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}'] == {
+        'chunk': 1,
+        'frame': 1,
+        'latency': 1,
+        'inference/latency': 1,
+    }
     assert list(episode[MOTOR].values()) == [1]
 
 
