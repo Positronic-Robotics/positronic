@@ -86,9 +86,6 @@ class ZedUvcCamera(V4l2Camera):
     the tone curve of ``gamma_preset``, 1 to 9, as the SDK does. None keeps the tone curve that the camera has.
     """
 
-    # OpenCV's threads in the camera's process. 1 thread takes half the CPU time of 8 for the colour and the remap.
-    CV_THREADS = 1
-
     def __init__(
         self,
         serial: int,
@@ -165,6 +162,8 @@ class ZedUvcCamera(V4l2Camera):
         return cv2.transform(rectified, self._yuv_to_rgb)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> pimm.Run[None]:
-        cv2.setNumThreads(self.CV_THREADS)
+        # 0 runs each OpenCV call on the calling thread, on every OpenCV build. It takes half the CPU time of 8
+        # threads for the colour and the remap.
+        cv2.setNumThreads(0)
         self._maps = rectification_maps(self.calibration, self.rectification)
         yield from super().run(should_stop, clock)
