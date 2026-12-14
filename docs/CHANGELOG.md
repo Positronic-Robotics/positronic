@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.4.15] - 2026-12-14
+
+This release publishes `positronic-model-server` 0.3.20, and `positronic` requires that version. `RemotePolicy` runs a client stack that holds `EncodeVideo` or `ChangesOnly` one call at a time, whatever `max_in_flight` the server declares. The YAM driver has a `set_bounds` call port that changes the workspace box of its guard while the arm rests.
+
+| Distribution | Version |
+|---|---|
+| `positronic-platform-client` | 0.47.54 |
+| `positronic-evals` | 0.2.28 |
+| `positronic-eval-vocabulary` | 0.7.8 |
+| `positronic-model-server` | 0.3.20 |
+| `positronic-wire` | 0.12.12 |
+
 ### Inference
 - `RemotePolicy` runs a client stack that holds `EncodeVideo` or `ChangesOnly` one call at a time, whatever `max_in_flight` the server declares. Each encode of these codecs depends on the encode before it. Before, a server that declared more than one call let the client run several encodes at once on one codec state: an H.264 encoder could hang, and the requests could reach the server out of encode order. A codec states this need with `_encode_depends_on_previous`, and `|`, `&` and `Sequential` pass it on. `positronic-model-server` goes to 0.3.20
 
