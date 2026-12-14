@@ -2,6 +2,7 @@
 ``shared_kinematics`` 0.1.2 or later, which carries the WidowX AI tables."""
 
 import pickle
+from dataclasses import dataclass, field
 
 import numpy as np
 import pytest
@@ -11,7 +12,15 @@ from pimm.tests.testing import MockClock, wire_call
 from positronic import geom
 from positronic.drivers.roboarm import BoxSide, GuardReport, command
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.guard import Attachment, Guard, Side, WorkspaceBox, bounds_hash, shared_box
+from positronic.drivers.roboarm.guard import (
+    BOUNDS_AT_REST_S,
+    Attachment,
+    Guard,
+    Side,
+    WorkspaceBox,
+    bounds_hash,
+    shared_box,
+)
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.test_trossen import ARM, HOME, FakeArm, _drain, _held, _homed, _settle
 from positronic.drivers.roboarm.trossen import driver as trossen_driver
@@ -255,11 +264,12 @@ def test_a_driver_with_a_guard_pickles_for_a_background_run():
 
 
 def test_the_guard_checks_an_attachment_against_the_box():
-    # A peg fixed to the arm base reaches 5 cm below the desk top, while the arm itself stays above it
-    peg = Attachment('peg', 'rigid', 'base_link', a=(0.15, 0.0, 0.02), b=(0.15, 0.0, -0.05), radius=0.01)
+    # A peg fixed to the upper arm reaches below the desk top at ABOVE, while the arm itself stays above it
+    peg = Attachment('peg', 'rigid', 'link_2', a=(0.0, 0.0, 0.0), b=(0.1, 0.0, 0.0), radius=0.01)
 
-    assert TrossenGuard(Guard(DESK)).sides_past(ABOVE) == []
-    assert TrossenGuard(Guard(DESK, attachments=(peg,))).sides_past(ABOVE) == [BoxSide.DESK.value]
+    rest = trossen_driver._REST_JOINTS
+    assert TrossenGuard(Guard(DESK), rest).sides_past(ABOVE) == []
+    assert TrossenGuard(Guard(DESK, attachments=(peg,)), rest).sides_past(ABOVE) == [BoxSide.DESK.value]
 
 
 def _arm_meta(guard: Guard | None) -> dict:
@@ -308,3 +318,172 @@ def test_the_arm_meta_carries_the_box_of_the_guard_with_the_base_pose_and_the_ha
 def test_an_arm_with_no_box_sends_an_empty_arm_meta():
     assert _arm_meta(Guard(box=None)) == {}
     assert _arm_meta(None) == {}
+
+
+@dataclass
+class _Bench:
+    """A driver over a fake arm with its calls wired, and its states and its arm meta recorded."""
+
+    world: pimm.World
+    guard: Guard | None
+    arm: FakeArm = field(default_factory=FakeArm)
+    clock: MockClock = field(default_factory=MockClock)
+    states: RecordingEmitter = field(default_factory=RecordingEmitter)
+    metas: RecordingEmitter = field(default_factory=RecordingEmitter)
+    commands: ManualCommandReceiver = field(default_factory=ManualCommandReceiver)
+
+    def __post_init__(self):
+        self.driver, self.loop = _driven(self.arm, self.guard, self.clock, states=self.states)
+        self.driver.arm_meta._bind(self.metas, clock=self.clock)
+        self.driver.commands._bind(self.commands)
+        self.bounds = pimm.calls.ControlSystemCaller[WorkspaceBox | None, str | None](self.driver)
+        wire_call(self.world, self.bounds, self.driver.set_bounds)
+        self.move = pimm.calls.ControlSystemCaller[command.CommandType, MoveStatus](self.driver)
+        wire_call(self.world, self.move, self.driver.sync_move)
+
+    def run_for(self, seconds: float) -> None:
+        for _ in range(round(seconds * trossen_driver._HZ)):
+            next(self.loop)
+            self.clock.advance(1.0 / trossen_driver._HZ)
+
+    def at_rest(self) -> '_Bench':
+        """Run past the travel home, and then for ``BOUNDS_AT_REST_S``."""
+        _homed(self.loop)
+        self.run_for(3.0 + BOUNDS_AT_REST_S)  # the controller plans the travel home from rest over 2.6 s
+        return self
+
+    def set_bounds(self, box: WorkspaceBox | None) -> pimm.calls.Answer[str | None]:
+        answer = self.bounds(box)
+        self.run_for(0.05)
+        assert answer.done()
+        return answer
+
+    @property
+    def arm_meta(self) -> dict:
+        return self.metas.emitted[-1][1]
+
+    @property
+    def report(self) -> GuardReport | None:
+        return self.states.emitted[-1][1].guard
+
+
+DESK_HASH = bounds_hash(shared_box(DESK).planes(), np.eye(4))
+
+
+def test_a_set_bounds_call_at_rest_gives_the_arm_the_box_and_answers_the_hash_of_its_arm_meta(world):
+    bench = _Bench(world, Guard(box=None)).at_rest()
+    assert bench.arm_meta == {}
+    assert bench.set_bounds(DESK).result() == DESK_HASH
+    assert bench.arm_meta[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == DESK_HASH
+    assert bench.report == GuardReport(dict.fromkeys(BoxSide, 0), 0, dict.fromkeys(BoxSide, 0.0), None)
+
+
+def test_the_command_after_a_set_bounds_call_stops_the_arm_short_of_the_desk(world):
+    bench = _Bench(world, Guard(box=None)).at_rest()
+    bench.set_bounds(DESK).result()
+    bench.commands.push(command.JointPosition(BELOW))
+    bench.run_for(6.0)
+    assert _gripper_height(_held(bench.arm)) > 0.0
+    assert bench.report is not None
+    assert bench.report.bindings[BoxSide.DESK] == 1
+
+
+def test_a_set_bounds_call_while_the_arm_moves_is_refused_and_changes_nothing(world):
+    bench = _Bench(world, Guard(box=None)).at_rest()
+    bench.commands.push(command.JointPosition(BELOW))
+    bench.run_for(0.1)
+    refused = bench.set_bounds(DESK)
+    bench.run_for(6.0)
+    with pytest.raises(RuntimeError, match='at rest'):
+        refused.result()
+    assert bench.arm_meta == {}
+    assert bench.report is None
+    np.testing.assert_allclose(_held(bench.arm), BELOW, atol=1e-6)
+
+
+def test_a_set_bounds_call_during_a_blocking_move_is_refused_and_changes_nothing(world):
+    bench = _Bench(world, Guard(box=None)).at_rest()
+    move = bench.move(command.JointPosition(BELOW))
+    bench.run_for(0.3)
+    refused = bench.set_bounds(DESK)
+    bench.run_for(6.0)
+    assert move.result() is MoveStatus.ARRIVED
+    with pytest.raises(RuntimeError, match='at rest'):
+        refused.result()
+    assert bench.arm_meta == {}
+
+
+def test_a_set_bounds_call_after_a_blocking_move_waits_for_the_end_of_its_plan(world):
+    """The controller plans a blocking move over its goal time, and the setpoint rests from the end of the plan."""
+    bench = _Bench(world, Guard(box=None)).at_rest()
+    move = bench.move(command.JointPosition(ABOVE))
+    bench.run_for(0.05)
+    goal_time = bench.arm.goal_times[-1]
+    bench.run_for(goal_time - 0.05)
+    with pytest.raises(RuntimeError, match='at rest'):
+        bench.set_bounds(DESK).result()
+    bench.run_for(BOUNDS_AT_REST_S)
+    assert move.result() is MoveStatus.ARRIVED
+    assert bench.set_bounds(DESK).result() == DESK_HASH
+
+
+def test_a_set_bounds_call_during_the_travel_home_is_refused(world):
+    bench = _Bench(world, Guard(box=None))
+    refused = bench.bounds(DESK)
+    bench.run_for(4.0)
+    with pytest.raises(RuntimeError, match='travelled home'):
+        refused.result()
+    assert bench.arm_meta == {}
+
+
+def test_a_set_bounds_call_with_no_box_turns_the_box_off_and_keeps_the_self_collision_clip(world):
+    bench = _Bench(world, Guard(DESK)).at_rest()
+    assert bench.set_bounds(None).result() is None
+    assert bench.arm_meta == {}
+    bench.commands.push(command.JointPosition(BELOW))
+    bench.run_for(6.0)
+    np.testing.assert_allclose(_held(bench.arm), BELOW, atol=1e-6)
+    assert bench.report is None
+    bench.commands.push(command.JointPosition(FOLDED))
+    bench.run_for(6.0)
+    assert np.max(np.abs(_held(bench.arm) - FOLDED)) > 0.1
+
+
+def test_with_no_guard_a_set_bounds_call_with_a_box_is_refused_and_one_with_none_answers_none(world):
+    bench = _Bench(world, None).at_rest()
+    with pytest.raises(ValueError, match='needs a guard'):
+        bench.set_bounds(DESK).result()
+    assert bench.set_bounds(None).result() is None
+    assert bench.arm_meta == {}
+
+
+def test_a_set_bounds_call_with_a_box_that_the_arm_at_rest_breaks_is_refused_and_keeps_the_box(world):
+    raised = WorkspaceBox({BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), -0.05)})
+    bench = _Bench(world, Guard(DESK)).at_rest()
+    with pytest.raises(ValueError, match='rest'):
+        bench.set_bounds(raised).result()
+    assert bench.arm_meta[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == DESK_HASH
+    bench.commands.push(command.JointPosition(BELOW))
+    bench.run_for(6.0)
+    assert _gripper_height(_held(bench.arm)) > 0.0
+
+
+def test_a_set_bounds_call_while_the_link_is_down_answers_with_a_connection_error(world):
+    bench = _Bench(world, Guard(box=None)).at_rest()
+    bench.arm.raises = trossen_driver.trossen_arm.RuntimeError('Broken pipe')
+    with pytest.raises(ConnectionError):
+        bench.set_bounds(DESK).result()
+    assert bench.arm_meta == {}
+
+
+def test_a_set_bounds_call_while_a_stream_holds_one_pose_gives_the_arm_the_box(world):
+    bench = _Bench(world, Guard(box=None)).at_rest()
+    hold = command.CartesianPosition(TrossenKinematics().fk(ABOVE))
+    for _ in range(300):
+        bench.commands.push(hold)
+        bench.run_for(0.01)
+    answer = bench.bounds(DESK)
+    for _ in range(30):
+        bench.commands.push(hold)
+        bench.run_for(0.01)
+    assert answer.result() == DESK_HASH
