@@ -70,23 +70,6 @@ def test_the_env_lists_the_tasks_a_spec_selects():
             conn.close()
 
 
-_DOCKER_MAKEFILE = Path(__file__).resolve().parents[4] / 'docker' / 'Makefile'
-
-
-def _makefile_value(name: str) -> str:
-    (value,) = re.findall(rf'(?m)^{name} := (\S+)$', _DOCKER_MAKEFILE.read_text())
-    return value
-
-
-def _openpi_libero_requirements() -> dict[str, Requirement]:
-    repo = _makefile_value('OPENPI_REPO').removeprefix('https://github.com/').removesuffix('.git')
-    url = f'https://raw.githubusercontent.com/{repo}/{_makefile_value("OPENPI_REF")}/examples/libero/requirements.txt'
-    with urllib.request.urlopen(url, timeout=60) as response:
-        lines = response.read().decode().splitlines()
-    # A compiled requirements file: each pin starts a line, and indented ``# via`` lines follow it.
-    return {r.name: r for r in map(Requirement, (line for line in lines if line and line[0] not in ' #'))}
-
-
 # The PEP 723 reference regex for a ``script`` metadata block.
 _SCRIPT_BLOCK = re.compile(r'(?m)^# /// script$\s((?:^#(?:| .*)$\s)+)^# ///$')
 
@@ -101,7 +84,18 @@ def _script_requirements(script: Path) -> dict[str, Requirement]:
 def test_the_script_runs_the_engine_that_openpis_libero_eval_runs(script):
     """positronic compares its LIBERO success rate with openpi's, so both must run the same robosuite and MuJoCo."""
     pins = _script_requirements(Path(__file__).resolve().parents[1] / script)
-    openpi = _openpi_libero_requirements()
+    makefile = (Path(__file__).resolve().parents[4] / 'docker' / 'Makefile').read_text()
+
+    def makefile_value(name: str) -> str:
+        (value,) = re.findall(rf'(?m)^{name} := (\S+)$', makefile)
+        return value
+
+    repo = makefile_value('OPENPI_REPO').removeprefix('https://github.com/').removesuffix('.git')
+    url = f'https://raw.githubusercontent.com/{repo}/{makefile_value("OPENPI_REF")}/examples/libero/requirements.txt'
+    with urllib.request.urlopen(url, timeout=60) as response:
+        lines = response.read().decode().splitlines()
+    # A compiled requirements file: each pin starts a line, and indented ``# via`` lines follow it.
+    openpi = {r.name: r for r in map(Requirement, (line for line in lines if line and line[0] not in ' #'))}
     for name in ('robosuite', 'mujoco'):
         assert pins[name].specifier == openpi[name].specifier, (
             f'{script} pins {pins[name]}, and openpi at OPENPI_REF in docker/Makefile pins {openpi[name]}'
