@@ -5755,9 +5755,7 @@ def _link(state: CanState, tx_packets: int, queued: int = 0, has_device: bool = 
     return chain_log.LinkReading(state, tx_packets, queued, has_device)
 
 
-# The chain stops of the two arms of a rig with a record of the link: the TX count at the stop from the chain log, and
-# the newest line of a sampler of the link at or before 2 s and 3 s after the stop. The sampler reads the link once a
-# second and writes a line at each change of its state or of a stalled TX, so these hold until its next line.
+# Recorded stops: the link at the stop, and the last line of a 1 Hz link sampler at or before 2 s and 3 s after it
 RECORDED_STOPS = [
     pytest.param(
         _link(CanState.ERROR_PASSIVE, 1000442),
