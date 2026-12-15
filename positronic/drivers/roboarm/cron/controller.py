@@ -37,8 +37,8 @@ RESUME_EVERY_S = 1.0
 _STOP_REPEATS = 10
 _STOP_ACCEL = 5.0  # rad/s^2
 # The fields of the results of `compute_fk`, `compute_ik` and `model_is_collision`
-_ERR, _ERR_CODE, _POSE, _SOLUTIONS = 'err', 'err_code', 'pose', 'solutions'
-_COLL, _LIM, _MIN_DIST = 'coll', 'lim', 'min_dist'
+ERR, _ERR_CODE, POSE, _SOLUTIONS = 'err', 'err_code', 'pose', 'solutions'
+COLL, LIM, MIN_DIST = 'coll', 'lim', 'min_dist'
 
 
 class PowerState(enum.IntEnum):
@@ -276,16 +276,16 @@ class CronController:
 
     def forward(self, q: np.ndarray) -> geom.Transform3D:
         solved = rctl.compute_fk(q)
-        if solved[_ERR]:
+        if solved[ERR]:
             raise ValueError(f'no pose for joints {np.round(q, 3)}: {solved[_ERR_CODE]}')
-        return self.mount * to_pose(np.asarray(solved[_POSE], dtype=np.float64)) * self.tool
+        return self.mount * to_pose(np.asarray(solved[POSE], dtype=np.float64)) * self.tool
 
     def clearance(self, q: np.ndarray) -> float:
         """Metres: how near the arm, with the capsules of the tool, comes to itself at the joints ``q``; 0 in a
         collision, and past a joint limit of the model."""
         checked = rctl.model_is_collision(list(q))
         # The model limits the joints of the wrist (more than 10 rad from zero, Hand A, 2026-11-16)
-        return 0.0 if checked[_COLL] or checked[_LIM] else float(checked[_MIN_DIST])
+        return 0.0 if checked[COLL] or checked[LIM] else float(checked[MIN_DIST])
 
     def jacobian(self, q: np.ndarray) -> np.ndarray:
         """The 6x6 map from joint speeds at ``q`` to the speed of the tool point and the turn rate of the tool, in the
@@ -304,7 +304,7 @@ class CronController:
         candidates = np.asarray(solved[_SOLUTIONS], dtype=np.float64).reshape(-1, JOINTS)
         # The controller can report no error and still give NaN solutions, and argmin would pick a NaN one
         candidates = candidates[np.all(np.isfinite(candidates), axis=1)]
-        if solved[_ERR] or not len(candidates):
+        if solved[ERR] or not len(candidates):
             raise ValueError(f'{pose} is out of reach: {solved[_ERR_CODE]}')
         return candidates[np.argmin(np.max(np.abs(candidates - seed), axis=1))]
 

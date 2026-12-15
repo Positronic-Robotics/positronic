@@ -258,8 +258,10 @@ version working until an upgrade installs a release that explicitly removes it. 
 currently deprecated.
 
 To evolve a component, add a `Version(factory)` under a new integer in `COMPONENTS` and set the
-emitting class's `WIRE_VERSION`. Keep the old factory and its input/output behavior. Breaking changes
-to message shapes or composition grammar instead need a new protocol version. Mark a version
+emitting class's `WIRE_VERSION`. Keep the old factory and its input/output behavior. Its input includes
+the argument names that a spec can give and the names that a spec must give, so a new argument or a new
+default needs a new version.
+Breaking changes to message shapes or composition grammar instead need a new protocol version. Mark a version
 deprecated by attaching `Deprecation(announced_on, remove_after, replacement)` to its registry entry;
 removal replaces the factory with `None` and records `removed_on`. Both registries use the same
 validation in `positronic.utils.versions`. Compatibility tests cover wire messages and behavior,
@@ -357,6 +359,25 @@ closes the connection. The loaded model stays available for other sessions. ACT 
 state, so its `end_session` does nothing. A disconnected client also triggers session cleanup after
 any running inference finishes. Reconnecting creates a new session ID.
 
+#### Call records
+
+`RemotePolicy` records each call with `runtime.record`, as series under `call.`. The episode keeps them as
+`policy.log.call.*` ([policy design](../policy/DESIGN.md#recording-and-logging)):
+
+| Series | Holds |
+|---|---|
+| `call.id` | the `call_id` of the observation; a call whose observation has no `call_id` records none |
+| `call.sent_ns`, `call.answered_ns` | the episode-clock times of the start of the call and of its answer |
+| `call.elapsed_ms` | the time from the send to the answer |
+| `call.served_ms` | the compute time of a server that reports its timing |
+| `call.uplink_ms`, `call.downlink_ms` | the one-way times of a server that stamps them |
+| `call.answer` | the answer as the wire carried it |
+| `call.request` | the observation as sent, in the encoding of the session; each bytes value, each array of three or more dimensions and each value in a wire envelope, such as an image, is in place of its shape and the SHA-256 of its encoding |
+| `call.error` | the failure of a call that raised |
+
+`call.answer` keeps each field of the answer, so a server puts a value into the episode as a field of its answer.
+`InferenceSession.infer_reply` gives the result of a call and the bytes of its answer.
+
 ### Key Benefits
 
 **Unified API:** All vendors implement the same protocol, so swapping models is as simple as changing the server:
@@ -382,7 +403,9 @@ checkpoints, start one server for each.
 
 **Python Client:** A Python client (`positronic.offboard.client.InferenceClient`) handles the protocol. The API is in alpha and may change.
 
-Servers can set `Session(max_in_flight=...)` above its default of one to pipeline ordinary calls.
+Servers can set `Session(max_in_flight=...)` above its default of one to pipeline the calls of a client stack that
+keeps no state between encodes. The client runs a stack that keeps such state, such as one with `EncodeVideo` or
+`ChangesOnly`, one call at a time.
 The ready handshake carries this setting separately from metadata.
 Each remote session owns its workers and limit: calls occupy capacity until their answers are read
 or cancelled calls finish. Sessions share episode timing and completion delivery, without a shared

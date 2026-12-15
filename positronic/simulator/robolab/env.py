@@ -30,7 +30,6 @@ import sys
 import tempfile
 from abc import abstractmethod
 from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -41,41 +40,12 @@ import link_pose
 import numpy as np
 import protocol  # pyright: ignore[reportMissingImports]
 import success_tail
+import telemetry
 import torch
 from isaaclab.app import AppLauncher
 from scene_key import scene_key
 from server import DEFAULT_JOIN_DEADLINE, EnvProtocol
 from task_catalog import TaskCatalog
-
-
-class _NoopTelemetry:
-    """Inert stand-in for the span writer when it is not bundled into this interpreter, so an uninstrumented
-    run pays nothing and every span call site works without a telemetry-present check."""
-
-    # Read at decorator-application time by ``@telemetry.traced(telemetry.SPAN_ENV_STEP)``; the value is unused
-    # (``traced`` below ignores the name) but the names must resolve when the real writer is not bundled in.
-    SPAN_ENV_STEP = ''
-    SPAN_ENV_RESET = ''
-
-    def active(self) -> bool:
-        return False
-
-    def span(self, name: str, **attrs: Any) -> AbstractContextManager[None]:
-        return nullcontext()
-
-    def traced(self, name: str, **attrs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        return lambda method: method
-
-    def bind_from_env(self) -> AbstractContextManager[None]:
-        return nullcontext()
-
-
-# The env server writes its spans through the positronic-free ``telemetry`` module copied flat alongside
-# ``server``/``protocol``; the no-op stand-in keeps every span call site inert when it is not bundled in.
-try:
-    import telemetry
-except ImportError:
-    telemetry = _NoopTelemetry()
 
 # Before the Isaac launch, so that a run of this file costs nothing.
 if __name__ == '__main__':
@@ -473,7 +443,7 @@ class RobolabEnv(EnvProtocol):
                     protocol.FRAME_OBS: observed[slot],
                     protocol.FRAME_DONE: frozen[slot] or fault is not None,
                     protocol.FRAME_SUCCESS: frozen[slot] and fault is None and bool(results[slot]['success']),
-                    **({keys.FRAME_FAULT: fault} if fault is not None else {}),
+                    **({protocol.FRAME_FAULT: fault} if fault is not None else {}),
                 }
                 for slot, fault in enumerate(self._faults)
             ],

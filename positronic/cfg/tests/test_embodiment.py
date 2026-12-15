@@ -1,6 +1,8 @@
 import inspect
 import subprocess
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import configuronic as cfn
@@ -9,8 +11,10 @@ import numpy as np
 from positronic import geom, keys
 from positronic.cfg import embodiment
 from positronic.cfg.eval.real import trossen as trossen_eval
-from positronic.cfg.hardware import camera, roboarm
+from positronic.cfg.hardware import camera, gripper, roboarm
+from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
+from positronic.drivers.camera import CAMERAS, zed_uvc
 from positronic.drivers.camera.linux_video import LinuxVideo
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import (
@@ -66,6 +70,59 @@ def test_the_fake_droid_declares_what_the_real_droid_declares(monkeypatch):
     }
     assert set(fake.ready_handlers) == set(real.ready_handlers)
     assert set(fake.arm_meta_sources) == set(real.arm_meta_sources)
+    assert set(fake.static_meta[CAMERAS]) == set(real.static_meta[CAMERAS])
+
+
+def test_the_droid_records_the_meta_of_each_camera_under_its_image_signal():
+    cameras = {
+        name: SimpleNamespace(frame=MagicMock(), ready=MagicMock(), meta={'serial': serial})
+        for name, serial in ((keys.WRIST_IMAGE, 11), (keys.EXTERIOR_IMAGE, 22))
+    }
+
+    built = embodiment.droid.target(MagicMock(), MagicMock(), cameras)
+
+    assert isinstance(built, Embodiment)
+    assert built.static_meta[CAMERAS] == {keys.WRIST_IMAGE: {'serial': 11}, keys.EXTERIOR_IMAGE: {'serial': 22}}
+
+
+ZED_FIXTURES = Path(zed_uvc.__file__).parent / 'tests' / 'fixtures'
+# The calibration files of a ZED Mini and of a ZED 2i in `ZED_FIXTURES`
+ZED_MINI_SERIAL, ZED_2I_SERIAL = 10000001, 20000001
+
+
+def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_serial_calibration_and_camera_matrix_of_each_camera(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv(camera.FRANKA_ZED_DRIVER_ENV, 'uvc')
+    monkeypatch.setenv(camera.FRANKA_WRIST_ZED_SERIAL_ENV, str(ZED_MINI_SERIAL))
+    monkeypatch.setenv(camera.FRANKA_LEFT_ZED_SERIAL_ENV, str(ZED_2I_SERIAL))
+    monkeypatch.setenv(camera.FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV, 'hd720,700.5,701.25,640.125,360.0625')
+    monkeypatch.delenv(camera.FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV, raising=False)
+    monkeypatch.setattr(zed_uvc, 'calibration_file', lambda serial, directory: ZED_FIXTURES / f'SN{serial}.conf')
+    built = embodiment.droid.override(robot_arm=roboarm.franka_fake, gripper=gripper.robotiq_fake).instantiate()
+
+    with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
+        for name, value in built.static_meta.items():
+            episode.set_static(name, value)
+    [recorded] = LocalDataset(tmp_path)
+
+    wrist, exterior = (recorded.static[CAMERAS][name] for name in (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE))
+    assert (wrist['driver'], wrist['serial'], exterior['driver'], exterior['serial']) == (
+        'uvc',
+        ZED_MINI_SERIAL,
+        'uvc',
+        ZED_2I_SERIAL,
+    )
+    assert (wrist['calibration']['left']['model'], exterior['calibration']['left']['model']) == ('fisheye', 'rational')
+    assert wrist['rectification']['camera'] == {
+        'resolution': 'hd720',
+        'fx': 700.5,
+        'fy': 701.25,
+        'cx': 640.125,
+        'cy': 360.0625,
+    }
+    assert wrist['camera_matrix'] == [[700.5, 0.0, 640.125], [0.0, 701.25, 360.0625], [0.0, 0.0, 1.0]]
+    assert exterior['rectification']['camera'] == 'rectified'
 
 
 def test_the_trossen_states_its_poses_at_gripper_and_moves_the_arm_and_the_fingers_for_a_trial():
@@ -76,6 +133,7 @@ def test_the_trossen_states_its_poses_at_gripper_and_moves_the_arm_and_the_finge
     assert built.static_meta == ROBOT_STATIC_META
     assert built.prepare_handlers == {eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip}
     assert set(built.observations) == {keys.ROBOT_STATE, keys.GRIP}
+    assert built.arm_meta_sources == {keys.JOINTS: robot_arm.arm_meta}
 
 
 def test_each_trossen_trial_starts_with_the_gripper_open():
@@ -139,6 +197,8 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             move_tuning=MagicMock(),
             grasp_tuning=MagicMock(),
             box=dict.fromkeys(keys.BIMANUAL_ARMS),
+            stream=MagicMock(),
+            obstacles=MagicMock(),
         ),
         embodiment.trossen.target: embodiment.trossen.target(MagicMock(), cameras={}),
         embodiment.mujoco_franka: embodiment.mujoco_franka(MagicMock(), {}),

@@ -16,6 +16,7 @@ from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -25,7 +26,14 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from positronic_wire import roboarena, websocket, wire
 from websockets.datastructures import Headers
-from websockets.exceptions import ConnectionClosedError, InvalidHandshake, InvalidMessage, InvalidStatus
+from websockets.exceptions import (
+    ConnectionClosedError,
+    InvalidHandshake,
+    InvalidMessage,
+    InvalidProxyMessage,
+    InvalidProxyStatus,
+    InvalidStatus,
+)
 from websockets.http11 import Response
 from websockets.sync.client import connect, unix_connect
 from websockets.sync.connection import Connection
@@ -78,6 +86,8 @@ def test_a_non_101_answer_to_the_upgrade_says_what_the_server_is(status, refusal
         (ssl.SSLCertVerificationError('unknown issuer'), wire.Refusal.FINAL),
         (socket.gaierror(socket.EAI_NONAME, 'Name or service not known'), wire.Refusal.FINAL),
         (socket.gaierror(socket.EAI_NODATA, 'No address associated with hostname'), wire.Refusal.FINAL),
+        (InvalidProxyStatus(Response(502, 'Bad Gateway', Headers())), wire.Refusal.SILENT),
+        (InvalidProxyMessage('did not receive a valid HTTP response from proxy'), wire.Refusal.SILENT),
     ],
 )
 def test_a_handshake_that_does_not_open_is_a_refusal_naming_the_url(raised, refusal):
@@ -117,6 +127,110 @@ def test_a_dial_negotiates_no_deflate_with_a_server_that_offers_it():
             connection.close()
         server.shutdown()
     assert negotiated == [[]]
+
+
+# A short ping interval, and a short stand-in for the library's default pong timeout.
+_FAST_PING_S = 0.02
+_LIBRARY_PONG_TIMEOUT_S = 0.05
+# The ping interval of the websockets library where a dial gives none.
+_LIBRARY_PING_INTERVAL_S = 20.0
+# How many pings the server reads, and answers none of, before it answers the call: more than the library's timeout.
+_UNANSWERED_PINGS = 6
+# How long the server counts pings after a late pong: ten ping intervals.
+_COUNT_WINDOW_S = 10 * _FAST_PING_S
+_PONG_OPCODE = 0xA
+_PING_OPCODE = 0x9
+_CLOSE_OPCODE = 0x8
+_BINARY_OPCODE = 0x2
+_FINAL_FRAME = 0x80
+_ANSWER = b'answer'
+
+
+def _read_frame(conn: socket.socket) -> tuple[int, bytes] | None:
+    """Read one masked client frame and return its opcode and payload, or None when the client closed the connection."""
+    head = conn.recv(2, socket.MSG_WAITALL)
+    if len(head) < 2:
+        return None
+    length = head[1] & 0x7F
+    if length >= 126:
+        length = int.from_bytes(conn.recv(2 if length == 126 else 8, socket.MSG_WAITALL), 'big')
+    mask = conn.recv(4, socket.MSG_WAITALL)
+    masked = conn.recv(length, socket.MSG_WAITALL) if length else b''
+    return head[0] & 0x0F, bytes(byte ^ mask[i % 4] for i, byte in enumerate(masked))
+
+
+def _next_ping(conn: socket.socket) -> bytes | None:
+    """The payload of the next ping, or None when the client closed the session."""
+    while (frame := _read_frame(conn)) is not None and frame[0] != _CLOSE_OPCODE:
+        if frame[0] == _PING_OPCODE:
+            return frame[1]
+    return None
+
+
+def _send_answer(conn: socket.socket) -> None:
+    conn.sendall(bytes([_FINAL_FRAME | _BINARY_OPCODE, len(_ANSWER)]) + _ANSWER)
+
+
+def _answer_after_unanswered_pings(conn: socket.socket) -> None:
+    """Open the session, read pings and answer none of them, then send one message."""
+    _answer_the_upgrade(conn)
+    for _ in range(_UNANSWERED_PINGS):
+        if _next_ping(conn) is None:
+            return
+    _send_answer(conn)
+
+
+def _pong_late_then_count_pings(counted: list[int]) -> Callable[[socket.socket], None]:
+    """A server that answers the first ping only after two more, then counts the pings of the next window."""
+
+    def handler(conn: socket.socket) -> None:
+        _answer_the_upgrade(conn)
+        late = _next_ping(conn)
+        if late is None or _next_ping(conn) is None or _next_ping(conn) is None:
+            return
+        conn.sendall(bytes([_FINAL_FRAME | _PONG_OPCODE, len(late)]) + late)
+        pings, window_ends = 0, time.monotonic() + _COUNT_WINDOW_S
+        while time.monotonic() < window_ends and _next_ping(conn) is not None:
+            pings += 1
+        counted.append(pings)
+        _send_answer(conn)
+
+    return handler
+
+
+@pytest.fixture
+def pinging_fast(monkeypatch) -> None:
+    """Sessions that the wire dials ping every ``_FAST_PING_S``, and the library's pong timeout is short."""
+
+    def connect_pinging_fast(url: str, **settings: Any) -> Connection:
+        settings.setdefault('ping_timeout', _LIBRARY_PONG_TIMEOUT_S)
+        if settings.get('ping_interval', _LIBRARY_PING_INTERVAL_S) is not None:
+            settings['ping_interval'] = _FAST_PING_S
+        return connect(url, **settings)
+
+    monkeypatch.setattr(websocket, 'connect', connect_pinging_fast)
+    monkeypatch.setattr(websocket.WebsocketClientWire, 'PING_INTERVAL_S', _FAST_PING_S)
+
+
+def _dial_and_receive(handler: Callable[[socket.socket], None]) -> bytes:
+    host, port = _served(handler)
+    connection = _WEBSOCKET.dial(_at(host, port), None, 5.0)
+    try:
+        return connection.recv(timeout=5.0)
+    finally:
+        connection.close(timeout=0.1)
+
+
+@pytest.mark.usefixtures('pinging_fast')
+def test_a_session_whose_server_answers_no_ping_stays_open():
+    assert _dial_and_receive(_answer_after_unanswered_pings) == _ANSWER
+
+
+@pytest.mark.usefixtures('pinging_fast')
+def test_a_pong_later_than_the_ping_interval_keeps_the_pings_at_their_interval():
+    counted: list[int] = []
+    assert _dial_and_receive(_pong_late_then_count_pings(counted)) == _ANSWER
+    assert counted and counted[0] <= 2 * _COUNT_WINDOW_S / _FAST_PING_S
 
 
 @pytest.fixture
@@ -588,13 +702,66 @@ def test_a_probe_asks_the_root_for_an_upgrade_with_the_callers_headers():
     assert f'{_HEADER[0]}: {_HEADER[1]}\r\n'.encode() in asked[0]
 
 
-def test_a_probe_ignores_a_proxy_the_environment_names(monkeypatch):
-    via_proxy: list[bytes] = []
-    proxy_host, proxy_port = _served(_answering(b'HTTP/1.1 502 Bad Gateway', via_proxy))
+# ─── through a proxy the environment names ───────────────────────────────────
+
+# A name that no resolver of the test process answers, so only the proxy can reach its server.
+_BEHIND_THE_PROXY = 'policy-box.invalid'
+
+
+def test_a_keepalive_reaches_a_server_whose_name_only_the_proxy_resolves(proxy_named_in):
+    asked: list[bytes] = []
+    host, port = _served(_answering(b'HTTP/1.1 200 OK', asked, _ALIVE))
+    tunnels = proxy_named_in('http_proxy', {_BEHIND_THE_PROXY: host})
+    assert _WEBSOCKET.keepalive(_at(_BEHIND_THE_PROXY, port), None, 5.0) == 60
+    assert tunnels == [f'{_BEHIND_THE_PROXY}:{port}']
+    assert f'Host: {_BEHIND_THE_PROXY}:{port}\r\n'.encode() in asked[0]
+
+
+def test_a_probe_reaches_a_server_whose_name_only_the_proxy_resolves(proxy_named_in):
     host, port = _served(_answering(b'HTTP/1.1 403 Forbidden', []))
-    monkeypatch.setenv('ws_proxy', f'http://{proxy_host}:{proxy_port}')
+    tunnels = proxy_named_in('http_proxy', {_BEHIND_THE_PROXY: host})
+    assert _WEBSOCKET.probe(_at(_BEHIND_THE_PROXY, port), None, 5.0) is None
+    assert tunnels == [f'{_BEHIND_THE_PROXY}:{port}']
+
+
+def test_a_tunnel_that_the_proxy_refuses_is_no_answer(proxy_named_in):
+    tunnels = proxy_named_in('http_proxy', {})
+    assert _refusal_of_keepalive(_at(_BEHIND_THE_PROXY, 8000), 5.0) is wire.Refusal.SILENT
+    assert _WEBSOCKET.probe(_at(_BEHIND_THE_PROXY, 8000), None, 5.0) is wire.Refusal.SILENT
+    assert tunnels == [f'{_BEHIND_THE_PROXY}:8000'] * 2
+
+
+def test_one_timeout_covers_every_address_the_proxys_name_resolves_to(dropping, monkeypatch):
+    """``connect_http_proxy`` gives each address of the proxy the whole timeout; four would take four times as long."""
+
+    def four_records(*_args, **_kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', dropping)] * 4
+
+    monkeypatch.setattr(websocket, 'socket', SimpleNamespace(**(vars(socket) | {'getaddrinfo': four_records})))
+    monkeypatch.setenv('http_proxy', f'http://four-records.example:{dropping[1]}')
+    started = time.monotonic()
+    assert _refusal_of_keepalive(_at(_BEHIND_THE_PROXY, 8000), 0.4) is wire.Refusal.SILENT
+    assert _WEBSOCKET.probe(_at(_BEHIND_THE_PROXY, 8000), None, 0.4) is wire.Refusal.SILENT
+    assert time.monotonic() - started < 2.0, 'the timeout did not cover every address of the proxy'
+
+
+def test_the_tls_member_asks_the_proxy_for_its_edge(proxy_named_in):
+    tls = websocket.WebsocketTlsClientWire()
+    tunnels = proxy_named_in('https_proxy', {})
+    with pytest.raises(wire.ConnectRefused) as refused:
+        tls.keepalive(_at(_BEHIND_THE_PROXY, 443), None, 5.0)
+    assert refused.value.refusal is wire.Refusal.SILENT
+    assert tls.probe(_at(_BEHIND_THE_PROXY, 443), None, 5.0) is wire.Refusal.SILENT
+    assert tunnels == [f'{_BEHIND_THE_PROXY}:443'] * 2
+
+
+def test_a_host_that_the_environment_exempts_from_the_proxy_is_dialed_straight(proxy_named_in, monkeypatch):
+    host, port = _served(_answering(b'HTTP/1.1 200 OK', [], _ALIVE), _answering(b'HTTP/1.1 403 Forbidden', []))
+    tunnels = proxy_named_in('http_proxy', {})
+    monkeypatch.setenv('no_proxy', host)
+    assert _WEBSOCKET.keepalive(_at(host, port), None, 5.0) == 60
     assert _WEBSOCKET.probe(_at(host, port), None, 5.0) is None
-    assert via_proxy == []
+    assert tunnels == []
 
 
 def _answer_the_upgrade(conn: socket.socket) -> None:

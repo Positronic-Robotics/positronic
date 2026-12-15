@@ -247,14 +247,22 @@ class Rotation(metaclass=RotationMeta):
         """
         if len(vector) != 3:
             raise ValueError('Input vector must be of length 3')
+        vector = np.asarray(vector)
+        if vector.ndim != 1:  # a (3, 3) array is three row vectors
+            t = 2 * np.cross(self._quat[1:], vector)
+            return vector + self._quat[0] * t + np.cross(self._quat[1:], t)
 
-        w, x, y, z = self._quat
-        q_vec = np.array([x, y, z])
-
-        t = 2 * np.cross(q_vec, vector)
-        rotated_vector = vector + w * t + np.cross(q_vec, t)
-
-        return rotated_vector
+        # v + w t + q × t, with t = 2 q × v, in float arithmetic: np.cross costs tens of µs on a 3-vector
+        w, x, y, z = self._quat.tolist()
+        vx, vy, vz = vector.tolist()
+        tx = 2 * (y * vz - z * vy)
+        ty = 2 * (z * vx - x * vz)
+        tz = 2 * (x * vy - y * vx)
+        return np.array([
+            vx + w * tx + (y * tz - z * ty),
+            vy + w * ty + (z * tx - x * tz),
+            vz + w * tz + (x * ty - y * tx),
+        ])
 
     @property
     def inv(self):

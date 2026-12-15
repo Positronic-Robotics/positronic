@@ -79,8 +79,9 @@ the corresponding receive state. For example, `EncodeVideo` starts each camera s
 fresh H.264 decoder can read.
 
 The server declares the client stack and owns the order in which it applies incoming requests to session state.
-For `EncodeVideo` and `ChangesOnly`, keep `Session(max_in_flight=1)` (the default) so encoding, sending, and
-decoding all follow submission order. A server that pipelines requests must preserve the order its codec requires.
+`RemotePolicy` runs a stack that holds a codec whose encode reads the state of the previous encode, such as
+`EncodeVideo` or `ChangesOnly`, one call at a time, whatever `max_in_flight` the server declares. Encoding, sending,
+and decoding then follow submission order. A server that pipelines requests must preserve the order its codec requires.
 A scheduler's `call_id` identifies submission order and can be used to reorder independently encoded observations.
 For H.264, the decoder needs frames in the order the encoder produced them.
 Place the codec inside the inference schedule so its state advances only for observations the schedule sends.
@@ -192,12 +193,13 @@ that path back into model values, such as an RTC prefix.
 | Codec | What it does | When to use it |
 |-------|--------------|----------------|
 | [`TransformImages`](image.py) | Resizes RGB images and frame stacks with explicit dimensions and mode. | Limit upload size or match the model’s image preparation. |
-| [`EncodeImages`](image.py) | Inference: JPEG-encodes images recursively, selecting uint8 RGB arrays automatically. Supports explicit paths and JPEG quality. | Reduce network payload size with lossy image compression after preparing the model inputs. |
+| [`EncodeImages`](image.py) | Inference: JPEG-encodes images recursively, selecting uint8 RGB arrays automatically. Supports explicit paths, JPEG quality and the encoder library. `JpegEncoder.OPENCV` encodes the images on parallel threads and publishes version 2. | Reduce network payload size with lossy image compression after preparing the model inputs. |
 | [`EncodeVideo`](image.py) | Encodes the image at each path as one H.264 access unit. The receiver decodes each stream in encoding order with `AnnexBDecoder`. | Send the camera images of a run to a server that keeps a decoder for each stream, such as the teleop service. |
 
 Choose `ResizeMode.BOUND` to shrink within bounds, `PAD` to fit and pad to the exact size, or
 `STRETCH` to resize exactly, allowing distortion. Bilinear is the default interpolation;
-`Resample.AREA` produces different pixels, so choose the filter to match the model.
+`Resample.AREA` and `Resample.LINEAR` produce different pixels, so choose the filter to match the model.
+`Resample.LINEAR` is OpenCV bilinear with no antialiasing, the fastest filter, and publishes version 2.
 
 `IKJointsAction` requires Python construction; it does not provide a JSON component description.
 
@@ -256,7 +258,7 @@ Both take an `EEFrame`: a site and an offset from it. A DROID checkpoint takes `
 
 A server built on positronic states its frame with the same configs: a server built for poses at the Franka Hand point, the FR3's `F_T_EE`, puts `ChangeEEFrame(cfg.codecs.franka_hand_frame.instantiate())` in its pipeline. A version 1 `change_ee_frame` spec is refused as an unsupported version.
 
-A `CartesianDelta` is the one command this cannot convert on its own: a delta has no anchor pose, so it carries `frame` and the driver composes it where the measured pose lives.
+A `CartesianDelta` is the one command this cannot convert on its own: a delta has no anchor pose, so it carries `frame` and the driver composes it at its own control frame.
 
 ## Control mode
 

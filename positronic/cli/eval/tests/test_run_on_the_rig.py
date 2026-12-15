@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 from platform_client import routes
+from platform_client.enums import TeleopOperator
 from platform_client.ids import SubmissionId
+from positronic_evals.slug import members_by_slug
 
 from positronic.cli.account.gateway import CommandFailed, Fault
 from positronic.cli.conftest import KEY, runs_of_four
@@ -55,11 +57,29 @@ def test_a_plan_file_is_filed_whole(platform, run_command, tmp_path: Path, capsy
     assert platform.request.url.path == routes.SUBMISSIONS_CREATE
     assert platform.request.headers['authorization'] == f'Bearer {KEY}'
     assert platform.body['episodes_per_endpoint'] == 4
+    assert 'dagger' not in platform.body
     assert [task['task_id'] for task in platform.body['tasks']] == [SPOONS]
     assert [(entry['wire'], entry['address']) for entry in platform.body['endpoints']] == [
         ('websocket_tls', {**BASELINE, 'query': ''})
     ]
     assert json.loads(capsys.readouterr().out)['submission_id'] == '2a'
+
+
+@pytest.mark.parametrize('shape', ['franka', 'yam'])
+@pytest.mark.parametrize('operator', [None, *members_by_slug(TeleopOperator)])
+def test_a_dagger_plan_keeps_one_model_endpoint_and_one_count(platform, run_command, tmp_path: Path, shape, operator):
+    platform.answer(FILED)
+    plan = PLAN_YAML + f'rig_shape: {shape}\ndagger: true\n'
+    if operator is not None:
+        plan += f'dagger_operator: {operator}\n'
+    run_command(run, from_file=a_plan_file(tmp_path, 'plan.yaml', plan))
+    assert platform.body.get('dagger_operator') == operator
+    assert 'teleop' not in platform.body['endpoints'][0]
+    assert platform.body['rig_shape'] == shape
+
+    assert platform.body['dagger'] is True
+    assert platform.body['episodes_per_endpoint'] == 4
+    assert [entry['name'] for entry in platform.body['endpoints']] == ['baseline']
 
 
 def test_a_plan_file_s_scene_seed_is_filed_with_the_plan(platform, run_command, tmp_path: Path):
