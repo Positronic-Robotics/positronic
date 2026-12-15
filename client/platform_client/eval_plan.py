@@ -736,9 +736,9 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
         if self.dagger and (
             not isinstance(self.request_type, PrivateEval)
             or self.names_an_eval
-            or self.rig_shape is not RigShape.franka
+            or self.rig_shape not in (RigShape.franka, RigShape.yam)
         ):
-            raise ValueError('DAgger needs a private Franka plan with explicit tasks')
+            raise ValueError('DAgger needs a private Franka or YAM plan with explicit tasks')
         return self
 
     @property
