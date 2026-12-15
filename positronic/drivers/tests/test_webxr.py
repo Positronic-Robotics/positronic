@@ -149,9 +149,10 @@ def test_the_headset_server_logs_through_the_process_handlers():
         assert root.handlers == handlers
 
 
-def test_the_phone_page_is_served_at_the_root():
+def test_the_phone_serves_the_page_and_touch_controls():
     with _served_webxr(Frontend.PHONE) as base:
-        assert httpx.get(base + '/', timeout=1.0).status_code == 200
+        for route in ('/', '/touch.js', '/touch.css', '/webrtc-video.js'):
+            assert httpx.get(base + route, timeout=1.0).status_code == 200
 
 
 @pytest.mark.parametrize(('preset', 'session'), [(cfg_webxr.oculus, 'immersive-ar'), (cfg_webxr.psvr2, 'immersive-vr')])

@@ -375,10 +375,10 @@ class WebXR(pimm.ControlSystem):
     """WebXR server for a headset or a phone AR controller.
 
     Serves a single frontend at a time and streams controller/pose data back
-    to the application over WebSocket. The headset page gets the frames of ``frame`` as a WebRTC video track.
+    to the application over WebSocket. The headset and touch pages get ``frame`` as a WebRTC video track.
 
     Important for iPhone
-    - Use a WebXR-capable browser (XR Browser recommended).
+    - For pose tracking, use a WebXR-capable browser. Touch controls need WebRTC and video frame callbacks.
     - For development, use HTTP (`use_https=False`). XR Browser on iOS blocks self-signed
       HTTPS and may not allow proceeding to an untrusted site, which also
       blocks the `wss://` WebSocket.
@@ -396,8 +396,9 @@ class WebXR(pimm.ControlSystem):
                             message with a ``buzz`` field names the controllers whose ``buzz`` count grew since the
                             last message of the socket. It names a controller once, also when its count grew by more
                             than one
-    - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
-    - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`
+    - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`, `/webrtc-video.js`
+    - Phone-only: `/touch.js`, `/touch.css`
+    - Headset-only: `/video-player.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`
 
     Parameters
     - port: TCP port to bind. With 0, ``run`` binds a free port and sets ``port`` to it.
@@ -516,9 +517,12 @@ class WebXR(pimm.ControlSystem):
             self.page_input.emit(body)
             return JSONResponse({})
 
-        scripts = ['three.min.js', 'webxr-button.js', 'core.js']
+        scripts = ['three.min.js', 'webxr-button.js', 'core.js', 'webrtc-video.js']
         if self.frontend is Frontend.HEADSET:
-            scripts += ['video-player.js', 'webrtc-video.js', 'quest-trigger.js', 'press-count.js', 'haptics.js']
+            scripts += ['video-player.js', 'quest-trigger.js', 'press-count.js', 'haptics.js']
+        else:
+            for asset in ('touch.js', 'touch.css'):
+                app.get(f'/{asset}')(self._file_route(utils.package_assets_path(f'assets/webxr_phone/{asset}')))
         for script in scripts:
             app.get(f'/{script}')(self._file_route(utils.package_assets_path(f'assets/webxr/{script}')))
 

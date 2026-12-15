@@ -60,7 +60,7 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 
 from .clutch import CONTROLLER_AXES, HandFilter, Tracker
 from .contact import ContactChange, ContactSense
-from .protocol import EE_POSE, EE_WRENCH, GRIP, STATUS, TASK, VIEW_SIZE, HelpFields, SessionParams, camera_names
+from .protocol import EE_POSE, EE_WRENCH, GRIP, STATUS, TASK, VIEW_SIZE, Arms, HelpFields, SessionParams, camera_names
 
 logger = logging.getLogger(__name__)
 
@@ -242,6 +242,8 @@ class TrialState:
     tracked: bool
     # The count of the heads-ups that started
     heads_ups: int
+    # A relative controller can drive one arm without an absolute tracking pose.
+    single_arm_clutch: bool = False
 
 
 # The use of Y and the stick on the left controller, at the bottom of the view
@@ -457,6 +459,7 @@ class TeleopService:
         self._feed_lock = threading.Lock()
         # The images of the shown camera that the service took. A new one changes the view.
         self._shown_image_count = 0
+        self._single_arm_clutch = False
         # The cameras that the session of this trial sends, from the wait for Ready on
         self._trial_cameras: tuple[str, ...] = ()
         # The camera that the session of this trial names for the headset. ``None`` is the first camera of the run.
@@ -633,7 +636,9 @@ class TeleopService:
         tracked = (
             self._tracked_at_ns is not None and time.monotonic_ns() - self._tracked_at_ns < self.silence_limit * 1e9
         )
-        return TrialState(self._phase, self._task, control, tuple(self._images), tracked, self._heads_ups)
+        return TrialState(
+            self._phase, self._task, control, tuple(self._images), tracked, self._heads_ups, self._single_arm_clutch
+        )
 
     def state(self) -> TrialState:
         with self._locked():
@@ -664,6 +669,7 @@ class TeleopService:
         self._events, self._clutched, self._connection_lost, self._contacts = [], set(), set(), {}
         self._non_finite_wrench = set()
         self._task, self._trackers, self._images, self._trial_cameras = '', {}, {}, ()
+        self._single_arm_clutch = False
         self._hand_filters = {}
         self._headset_camera, self._frames, self._resumable_until = None, 0, None
         self._end, self._heads_up_until, self._grips, self._help, self._press = None, None, {}, None, None
@@ -876,6 +882,19 @@ class TeleopService:
         others = [(name, snapshot.images.get(name) if shows_images else None) for name in names if name != main]
         return self._view(image, text.lines, text.footer, others)
 
+    def phone_view(self) -> np.ndarray:
+        """The chosen camera with the task and any help request. The phone draws its own controls."""
+        with self._locked():  # The phase, camera and request must agree. Copy one image reference per camera.
+            snapshot = self._view_snapshot()
+        if snapshot.state.phase is not Phase.RUNNING or snapshot.shown is None:
+            return self._view(None, ())
+        lines: list[str | Badge] = [snapshot.state.task] if snapshot.answered else []
+        if snapshot.help is not None:
+            lines.extend((Badge('Help request', self.HELP_COLOUR), snapshot.help.request.reason))
+            if snapshot.help.request.kind is HelpKind.APPROVE:
+                lines.append('Tap Complete for Yes or Give up for No')
+        return self._view(snapshot.images.get(snapshot.shown), lines)
+
     def _view_snapshot(self) -> _ViewSnapshot:
         """Hold the lock."""
         # The state first, because the end of an old dropped trial clears the arms
@@ -991,6 +1010,9 @@ class TeleopService:
             self._set_phase(Phase.READY_WAIT, 'a session waits for Ready')
             self._takeover = settings.takeover
             self._ready = None
+            self._single_arm_clutch = (
+                not settings.takeover and settings.arms is Arms.ONE and settings.operator_position is not None
+            )
             self._trial_cameras, self._headset_camera = settings.cameras, settings.headset_camera
             tracked_at_before = self._tracked_at_ns
         # A second hold, so that the start of the wait is in the log while the wait runs

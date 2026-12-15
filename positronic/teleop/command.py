@@ -19,7 +19,7 @@ from positronic_model_server.server_wire import ServedAddress, ServedHostPort
 import pimm
 import positronic.cfg.webxr
 from positronic import geom
-from positronic.drivers.webxr import WebXR
+from positronic.drivers.webxr import Frontend, WebXR
 from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
 
@@ -44,6 +44,8 @@ class PageState:
     chosen: str | None = None
     # A sample that tracks a controller came within the silence limit of the service
     tracked: bool = False
+    single_arm_clutch: bool = False
+    shown_image_count: int = 0
 
     def to_json(self) -> dict[str, Any]:
         """The page state as JSON values."""
@@ -75,9 +77,10 @@ class _Headset(pimm.ControlSystem):
     # How many view periods the bridge waits with no new image or page change before it sends the view again.
     REFRESH_PERIODS = 2
 
-    def __init__(self, service: TeleopService, view_fps: float = 30.0):
+    def __init__(self, service: TeleopService, view_fps: float = 30.0, frontend: Frontend = Frontend.HEADSET):
         check_finite_positive(view_fps, 'view_fps')
         self._service = service
+        self._frontend = frontend
         self._view_period_sec = 1 / view_fps
         self.controller_positions = pimm.ControlSystemReceiver(self)
         self.buttons = pimm.ControlSystemReceiver(self)
@@ -134,15 +137,26 @@ class _Headset(pimm.ControlSystem):
                 changed or now >= last_view + self.REFRESH_PERIODS * self._view_period_sec
             ):
                 last_view, sent_count, page_changed = now, image_count, False
-                self._send_view()
+                self._send_view(image_count)
             next_slot = last_view + self._view_period_sec
             yield pimm.Sleep(min(self.POLL_SEC, next_slot - now) if next_slot > now else self.POLL_SEC)
 
-    def _send_view(self) -> None:
-        self.view.emit(self._service.view(camera=not self._text_only, task=not self._task_hidden))
+    def _send_view(self, image_count: int) -> None:
+        if self._frontend is Frontend.PHONE:
+            self.view.emit(self._service.phone_view())
+        else:
+            self.view.emit(self._service.view(camera=not self._text_only, task=not self._task_hidden))
         state, cameras = self._service.state(), self._service.cameras()
         page_state = PageState(
-            state.phase, state.control, cameras.names, cameras.live, cameras.shown, cameras.chosen, state.tracked
+            state.phase,
+            state.control,
+            cameras.names,
+            cameras.live,
+            cameras.shown,
+            cameras.chosen,
+            state.tracked,
+            state.single_arm_clutch,
+            image_count,
         )
         self.page_state.emit(page_state.to_json())
 
@@ -354,7 +368,7 @@ def serve(
         grip_catch=grip_catch,
         intervention_license=intervention_license,
     )
-    headset = _Headset(service, webxr.video_fps)
+    headset = _Headset(service, webxr.video_fps, webxr.frontend)
     ready_text = (
         f'A teleoperation trial waits for Ready. Within {ready_limit:g} s, press B on the Quest, '
         'or tap Ready on the phone page.'
