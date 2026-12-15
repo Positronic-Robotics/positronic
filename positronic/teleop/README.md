@@ -112,28 +112,6 @@ Loss of a required controller pose or its buttons fails the trial, even while th
 So does a gap longer than `--silence_limit` (default 0.5 s). The run receives the error on a frame reply.
 Each new takeover session waits for Ready, including a reconnect.
 
-If a license covers the interventions, start `positronic teleop` with `--intervention_license=<license>` on the operator station.
-Use the license that applies to these interventions. The episode records it in `inference.policy.manager.server.license`.
-The service states no license by default. A run cannot supply one in its query.
-
-### Touch controls on a phone
-
-Use touch for ordinary single-arm teleoperation with a clutch and a camera. DAgger requires the headset. The browser needs WebRTC and video frame callbacks.
-Open the phone URL with its pairing key. Tap **Use touch controls**, then **Ready** when the trial starts.
-
-1. Wait for video. Tap **Control**.
-2. Drag on the pad to move across the work surface. Release to stop. Hold **Up** or **Down** to change height.
-3. Use **Open grip**, **Close grip** or the slider. You can move and adjust the grip together.
-4. Tap a camera name to change the view. Wait for new frames, then tap **Control** again.
-
-For tilt steering, tap **Enable tilt** if shown. Allow motion access. Your browser can require trusted HTTPS.
-At a comfortable angle, press and hold **Hold to tilt**. Tilt from that angle to move. Release to stop.
-Both steering methods keep the gripper orientation fixed.
-
-Touch control pauses when the page loses focus, the connection stalls or the video stops updating for 0.75 s.
-If only the video stops, wait for control to turn off. Hold **Give up** for 1 s to end the trial.
-Wait for live video and tap **Control** to resume. Reload the page to switch back to pose tracking.
-
 ### Two arms
 
 A session with `arms=BIMANUAL` drives two arms, for example the bimanual YAM. The left controller drives the left arm,
@@ -193,6 +171,24 @@ in the heads-up does nothing.
 A Linux service that runs as a user other than the user at the screen shows the dialog only with `DISPLAY=:0` and an X
 grant from the session at the screen: `xhost +SI:localuser:<user>`. The sound of `paplay` then plays nowhere, because
 only the user at the screen has the sound output.
+
+### Touch controls on a phone
+
+Use touch for ordinary single-arm teleoperation with a clutch and a camera. DAgger requires the headset. The browser needs WebRTC and video frame callbacks.
+Open the phone URL with its pairing key. Tap **Use touch controls**, then **Ready** when the trial starts.
+
+1. Wait for video. Tap **Control**.
+2. Drag on the pad to move across the work surface. Release to stop. Hold **Up** or **Down** to change height.
+3. Use **Open grip**, **Close grip** or the slider. You can move and adjust the grip together.
+4. Tap a camera name to change the view. Wait for new frames, then tap **Control** again.
+
+For tilt steering, tap **Enable tilt** if shown. Allow motion access. Your browser can require trusted HTTPS.
+At a comfortable angle, press and hold **Hold to tilt**. Tilt from that angle to move. Release to stop.
+Both steering methods keep the gripper orientation fixed.
+
+Touch control pauses when the page loses focus, the connection stalls or the video stops updating for 0.75 s.
+If only the video stops, wait for control to turn off. Hold **Give up** for 1 s to end the trial.
+Wait for live video and tap **Control** to resume. Reload the page to switch back to pose tracking.
 
 ### Contact buzz
 
