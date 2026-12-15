@@ -323,6 +323,18 @@ MODELS: list[BaseModel] = [
     ),
     FinishedSubmissionView(
         id=SUB,
+        resumes=SubmissionId(0x2A),
+        evals=[
+            EvalView(
+                status=SubmissionStatus.finished,
+                scores=SCORES,
+                combined_scores=Scores(primary=0.5),
+                artifacts=ArtifactRefs(result='s3://b/result.json'),
+            )
+        ],
+    ),
+    FinishedSubmissionView(
+        id=SUB,
         evals=[
             EvalView(
                 status=SubmissionStatus.finished, scores=SCORES, artifacts=ArtifactRefs(result='s3://b/result.json')
