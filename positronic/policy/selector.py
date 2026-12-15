@@ -74,7 +74,7 @@ PickRule = Callable[[Mapping[str, Step]], str | Mix]
 
 
 class _SourceRuntime(ExecutionRuntime):
-    """Keep one source's metadata under its name and expose its declared pose frames and needs."""
+    """Keep one source's metadata and log series under its name and expose its declared pose frames and needs."""
 
     def __init__(self, runtime: Runtime, name: str, meta: dict[str, Any]):
         super().__init__(runtime)
@@ -89,6 +89,9 @@ class _SourceRuntime(ExecutionRuntime):
         elif name == keys.NEEDS:
             self.needs = joined_needs(self.needs, Needs.model_validate(value))
         super().set_metadata(f'{self._name}.{name}', value)
+
+    def record(self, name: str, value: Any) -> None:
+        super().record(f'{self._name}.{name}', value)
 
     def advance(self, run: PolicyRun, withheld: frozenset[str], obs: Obs) -> Step | PolicyEnd:
         try:

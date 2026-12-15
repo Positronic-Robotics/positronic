@@ -1011,3 +1011,11 @@ def test_storage_and_queries_are_independent_of_timeline_names(tmp_path, data, r
     assert table[first_column].to_pylist() == [10, 30]
     assert table[second_column].to_pylist() == [200, 300]
     assert table.schema.metadata[SIGNAL_VERSION_KEY] == SIGNAL_VERSION
+
+
+def test_a_signal_name_that_is_no_file_name_raises_at_its_append(tmp_path):
+    with DiskEpisodeWriter(tmp_path / 'ep') as writer:
+        with pytest.raises(ValueError, match='file name'):
+            writer.append('inference/latency', 1, Time(**{RECORDED_TIME: 1000}))
+        writer.append('latency', 1, Time(**{RECORDED_TIME: 1000}))
+    assert list(DiskEpisode(tmp_path / 'ep').signals) == ['latency']
