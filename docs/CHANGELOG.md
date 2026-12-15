@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.4.17] - 2026-12-15
+
+A remote headset wearer can correct a model and return control within one private DAgger episode. The organization needs `rig_teleop` approval and a compatible platform. An operator stays at the rig. The plan does not connect the headset or enable orders. See [#1777](https://github.com/Positronic-Robotics/positronic/pull/1777).
+
+| Distribution | Version |
+|---|---|
+| `positronic-platform-client` | 0.47.63 |
+| `positronic-evals` | 0.2.29 |
+| `positronic-eval-vocabulary` | 0.7.8 |
+| `positronic-model-server` | 0.3.22 |
+| `positronic-wire` | 0.12.13 |
+
 ### Platform client
 - With `dagger: true`, set `dagger_operator: remote` for a remote headset wearer on a platform that supports it. The default keeps the operator at the rig. Keep the model endpoint and leave its `teleop` field unset. See [human corrections](../client/README.md#ask-for-a-human-correction). The client version is 0.47.63.
 
