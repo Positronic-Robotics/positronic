@@ -93,6 +93,8 @@ def _franka() -> list[types.ModuleType]:
     class WorkspaceBounds:
         sides: list[Side]
         base_pose: np.ndarray = field(default_factory=lambda: np.eye(4))
+        touch_speed: float = field(default=0.05, kw_only=True)
+        press_cap: float = field(default=10.0, kw_only=True)
 
     class ControlHeldElsewhere(RuntimeError):
         def __init__(self, host: str, holder: str | None):

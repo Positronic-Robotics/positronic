@@ -58,8 +58,8 @@ class TrossenGuard:
         self._tally = None if box is None else GuardTally()
         self._bounds_meta = None
         if shared is not None:
-            planes = shared.planes()
-            self._bounds_meta = workspace_bounds_meta(planes, pose, bounds_hash(planes, pose))
+            planes, speed, cap = shared.planes(), shared.touch_speed, shared.press_cap
+            self._bounds_meta = workspace_bounds_meta(planes, pose, speed, cap, bounds_hash(planes, pose, speed, cap))
 
     @property
     def report(self) -> GuardReport | None:

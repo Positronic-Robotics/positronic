@@ -286,13 +286,17 @@ def test_the_arm_meta_carries_the_box_of_the_guard_with_the_base_pose_and_the_ha
     box = WorkspaceBox(
         {BoxSide.FRONT: Side('virtual', (-1.0, 0.0, 0.0), 0.8), BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), 0.0)},
         finger_bend_travel=0.004,
+        touch_speed=0.02,
+        press_cap=6.0,
         base_pose=base_pose,
     )
     meta = _arm_meta(Guard(box))[roboarm_keys.WORKSPACE_BOUNDS]
     pose = base_pose.as_matrix
     assert meta == {
-        roboarm_keys.BOUNDS_HASH: bounds_hash(shared_box(box).planes(), pose),
+        roboarm_keys.BOUNDS_HASH: bounds_hash(shared_box(box).planes(), pose, 0.02, 6.0),
         roboarm_keys.BOUNDS_BASE_POSE: pose.tolist(),
+        roboarm_keys.BOUNDS_TOUCH_SPEED: 0.02,
+        roboarm_keys.BOUNDS_PRESS_CAP: 6.0,
         roboarm_keys.BOUNDS_SIDES: [
             {
                 roboarm_keys.SIDE_NAME: 'desk',
@@ -366,7 +370,7 @@ class _Bench:
         return self.states.emitted[-1][1].guard
 
 
-DESK_HASH = bounds_hash(shared_box(DESK).planes(), np.eye(4))
+DESK_HASH = bounds_hash(shared_box(DESK).planes(), np.eye(4), DESK.touch_speed, DESK.press_cap)
 
 
 def test_a_set_bounds_call_at_rest_gives_the_arm_the_box_and_answers_the_hash_of_its_arm_meta(world):

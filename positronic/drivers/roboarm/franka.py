@@ -1249,7 +1249,7 @@ class Robot(pimm.ControlSystem):
             )
             for plane in planes
         ]
-        return pf.WorkspaceBounds(sides, box.base_pose.as_matrix)
+        return pf.WorkspaceBounds(sides, box.base_pose.as_matrix, touch_speed=box.touch_speed, press_cap=box.press_cap)
 
     @staticmethod
     def _arm_model(guard: Guard) -> 'sk.ArmModel':
@@ -1348,7 +1348,9 @@ class Robot(pimm.ControlSystem):
             roboarm_keys.ATTACHMENTS: [] if guard is None else [dataclasses.asdict(a) for a in guard.attachments],
         }
         if bounds is not None:
-            meta[roboarm_keys.WORKSPACE_BOUNDS] = workspace_bounds_meta(bounds.sides, bounds.base_pose, bounds.hash)
+            meta[roboarm_keys.WORKSPACE_BOUNDS] = workspace_bounds_meta(
+                bounds.sides, bounds.base_pose, bounds.touch_speed, bounds.press_cap, bounds.hash
+            )
         self.arm_meta.emit(meta)
 
     def _set_bounds(self, arm: _Arm, call: pimm.calls.Call[WorkspaceBox | None, str | None]) -> None:
