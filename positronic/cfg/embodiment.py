@@ -7,6 +7,7 @@ import positronic.cfg.hardware.gripper
 import positronic.cfg.hardware.roboarm
 from positronic import keys
 from positronic.dataset.serializers import Serializers
+from positronic.drivers.camera import CAMERAS
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, YAM_BASE_IN_EARLIER_BASE, EEFrame, ee_frames_entry
 from positronic.eval import ROBOT_STATIC_META, Command, Embodiment, Observation
@@ -28,7 +29,8 @@ if TYPE_CHECKING:
     cameras=positronic.cfg.hardware.camera.droid,
 )
 def droid(robot_arm, gripper, cameras):
-    """Real single-arm Franka (DROID) + Robotiq gripper + ZED cameras."""
+    """Real single-arm Franka (DROID) + Robotiq gripper + ZED cameras. static_meta records the ``meta`` of each camera
+    under its image signal."""
     observations = {
         keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state),
         keys.GRIP: Observation(gripper.grip, None),
@@ -43,7 +45,11 @@ def droid(robot_arm, gripper, cameras):
         observations=observations,
         commands=commands,
         prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: gripper.sync_move},
-        static_meta={**ROBOT_STATIC_META, roboarm_keys.ROBOT: 'droid'},
+        static_meta={
+            **ROBOT_STATIC_META,
+            roboarm_keys.ROBOT: 'droid',
+            CAMERAS: {name: cam.meta for name, cam in cameras.items()},
+        },
         meta_source=robot_arm.robot_meta,
         arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
         ready_handlers={
@@ -115,6 +121,7 @@ def trossen(robot_arm, cameras):
         prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: robot_arm.sync_grip},
         static_meta=ROBOT_STATIC_META,
         meta_source=robot_arm.robot_meta,
+        arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
         ready_handlers={name: cam.ready for name, cam in cameras.items()},
         control_systems=(*cameras.values(), robot_arm),
         simulated=False,
