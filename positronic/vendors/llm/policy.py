@@ -9,6 +9,7 @@ gives the reply to ``respond`` until it returns a decision. ``accept`` turns tha
 import io
 import itertools
 import json
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
@@ -134,8 +135,13 @@ class _Hand:
     def progress(self, target: Waypoint | None) -> dict[str, Any]:
         if target is None:
             return {}
+        turn = self.pose.rotation.inv * target.pose.rotation
+        w, _, _, z = turn.as_quat
         return {
             'remaining_translation_m': (target.pose.translation - self.pose.translation).tolist(),
+            'remaining_rotation_rad': turn.angle,
+            # The twist part of a swing-twist split of the turn about hand z.
+            'remaining_twist_rad': math.remainder(2 * math.atan2(z, w), math.tau),
             'remaining_gripper': target.gripper - self.grip,
             'previous_target': target.model_dump(),
         }

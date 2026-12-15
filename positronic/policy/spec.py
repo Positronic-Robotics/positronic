@@ -107,6 +107,9 @@ COMPONENTS[CHUNKED_SCHEDULE] = {2: Version(chunked_schedule_v2), 3: Version(chun
 COMPONENTS[RTCScheduleV1.WIRE_NAME] = {1: Version(RTCScheduleV1.from_spec_args)}
 # Version 1 takes no arguments and flips the one-arm channels.
 COMPONENTS[FlipGrip.WIRE_NAME][FlipGrip.ONE_ARM_VERSION] = Version(lambda: FlipGrip())
+COMPONENTS[HoldLatestCommands.WIRE_NAME][HoldLatestCommands.ASYNC_VERSION] = Version(
+    lambda fps: HoldLatestCommands(fps)
+)
 
 
 COMPONENT_ENTRY_POINTS = 'positronic.policy.components'

@@ -33,6 +33,7 @@ from positronic.drivers import vendor_import
 from positronic.drivers.utils import CommandReceipt, DriverRun, Moves, MoveStatus, grip_setpoint
 
 from .. import GuardReport, RobotStatus, State, command
+from .. import keys as roboarm_keys
 from ..guard import Guard, GuardSlots
 from ..models import TROSSEN_JOINT_NAMES, bundled_trossen_model
 from .guard import TrossenGuard
@@ -857,7 +858,8 @@ class Robot(pimm.ControlSystem):
     """Drives one Trossen WidowX AI arm over Ethernet, in the arm base frame.
 
     The gripper shares the arm's controller, so this driver carries the ``grip``/``target_grip``/``sync_grip``
-    ports (SO-101 precedent).
+    ports (SO-101 precedent). A run sends on ``arm_meta`` the workspace box that the guard holds, or an empty dict for
+    no box.
     """
 
     def __init__(
@@ -895,10 +897,12 @@ class Robot(pimm.ControlSystem):
         self.state = pimm.ControlSystemEmitter[TrossenState](self)
         self.grip = pimm.ControlSystemEmitter[float](self)
         self.robot_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
+        self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         with _opened(self._connect, self._ip) as driver:
             fingers = Moves[float](self.sync_grip, self.target_grip)
+            guard = None if self._guard is None else TrossenGuard(self._guard)
             arm = _Arm(
                 driver,
                 self._ip,
@@ -909,10 +913,12 @@ class Robot(pimm.ControlSystem):
                 self.grip,
                 should_stop,
                 clock,
-                None if self._guard is None else TrossenGuard(self._guard),
+                guard,
             )
             with arm:
                 self.robot_meta.emit(bundled_trossen_model())
+                box = None if guard is None else guard.bounds_meta
+                self.arm_meta.emit({} if box is None else {roboarm_keys.WORKSPACE_BOUNDS: box})
                 yield from arm.going_home(self._home_joints)
 
                 while not should_stop.value:
