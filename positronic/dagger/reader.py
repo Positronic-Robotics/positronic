@@ -1,6 +1,5 @@
 """Human corrections from verified DAgger recordings."""
 
-import logging
 from collections.abc import Collection, Iterator, Mapping
 from functools import cached_property
 from itertools import groupby
@@ -18,41 +17,28 @@ from positronic.eval import only_keep_written_signals
 from positronic.policy import PolicyEnd
 from positronic.policy.control import CONTROL_END, NO_SOURCE, step_sources
 from positronic.policy.dagger import BASE, MANAGER, Dagger
-from positronic.policy.keys import LICENSE, POLICY_META, SERVER, TYPE
+from positronic.policy.keys import POLICY_META, SERVER, TYPE
 from positronic.teleop.protocol import TAKEOVER
 
 RECORD_UID = 'record_uid'
 
 
-class DaggerDataset(Dataset):
+class _DaggerDataset(Dataset):
     """One episode per run of a single instruction under human control in verified station records."""
 
-    def __init__(
-        self,
-        records: Dataset,
-        observations: Collection[str],
-        labels: Collection[str],
-        allowed_licenses: Collection[str],
-    ):
-        for name, values in (
-            ('observations', observations),
-            ('labels', labels),
-            ('allowed_licenses', allowed_licenses),
-        ):
+    def __init__(self, records: Dataset, observations: Collection[str], labels: Collection[str]):
+        for name, values in (('observations', observations), ('labels', labels)):
             if isinstance(values, str) or not values or any(not isinstance(v, str) or not v.strip() for v in values):
                 raise ValueError(f'Give {name} as a nonempty collection of nonempty strings')
-        if 'none' in allowed_licenses:
-            raise ValueError("The license 'none' cannot permit training")
         self._records = records
         self._labels = frozenset(labels)
         self._names = self._labels.union(observations)
-        self._allowed = frozenset(allowed_licenses)
 
     _TAKEOVER = f'{POLICY_META}.{MANAGER}.{SERVER}.{EFFECTIVE_PARAMS}.{TAKEOVER}'
 
     @staticmethod
     def _is_finished_takeover(static: Mapping[str, Any]) -> bool:
-        if static.get(f'{POLICY_META}.{TYPE}') != Dagger.TYPE or static.get(DaggerDataset._TAKEOVER) is not True:
+        if static.get(f'{POLICY_META}.{TYPE}') != Dagger.TYPE or static.get(_DaggerDataset._TAKEOVER) is not True:
             return False
         if static.get(eval_keys.TERMINATED) is not True or eval_keys.FAULT in static:
             return False
@@ -77,17 +63,9 @@ class DaggerDataset(Dataset):
         if not self._is_finished_takeover(static):
             return
         sources = step_sources(record)
-        if MANAGER not in sources:
+        if MANAGER not in sources or not set(sources) <= {BASE, MANAGER, NO_SOURCE}:
             return
         uid = record.meta[META_UID]
-        for source in set(sources) - {NO_SOURCE}:
-            prefix = f'{POLICY_META}.{source}'
-            licenses = [static.get(f'{prefix}.{SERVER}.{LICENSE}')]
-            if f'{prefix}.{LICENSE}' in static:
-                licenses.append(static[f'{prefix}.{LICENSE}'])
-            if source not in (BASE, MANAGER) or any(not isinstance(v, str) or v not in self._allowed for v in licenses):
-                logging.warning('Skip record %s. Check the source %s and its licenses %s', uid, source, licenses)
-                return
 
         instructions = record[eval_keys.INSTRUCTION]
         steps = instructions.timestamps(HARNESS_STEP)
