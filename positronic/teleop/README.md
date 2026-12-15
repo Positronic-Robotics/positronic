@@ -98,6 +98,8 @@ Keep the right controller in view for one arm and both controllers in view for t
 With two arms, **A** switches both together. **X** does nothing. Each hand controls its own arm and trigger.
 The rig waits for each headset reply before sending a command. A press uses the grip from that step.
 A dropped reply ends the attempt. The headset service bounds the wait by its controller silence limit.
+For a simulated takeover, set `Task.inference_charge` to `InferenceCharge.NONE`. The simulation clock stops during a headset call.
+A real rig uses wall time.
 
 1. Press **B** for Ready. The model starts. The headset shows **Model selected**.
 2. Press **A** to take over. The headset shows **Operator selected**. Move the controller to correct the motion.
