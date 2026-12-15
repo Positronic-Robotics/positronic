@@ -1,12 +1,54 @@
-# Identify human corrections
+# Extract human corrections
 
-Check the platform report and replay before selecting recordings.
-A normal operator finish and an emergency stop can both record `eval.ended_by=operator`.
-Only use successful, counted episodes that match the recording UID in `meta.json`.
-The internal reader splits recordings for inspection. It cannot verify the platform verdict or authorize training.
+[Download the run](../cli/eval/download.md) and check the platform report and replay.
+Select only counted, successful episodes that you have permission to use for training.
+Match each one to its recording UID in `meta.json`. A normal operator finish and an emergency stop
+can both record `eval.ended_by=operator` without a success flag. The reader cannot verify the
+platform verdict or your rights.
+
+For a download with `attempts/*/episodes`, replace the example UID and license names below.
+For a rig plan, use the episode roots under the prefix in `artifacts.result`.
+Select the exact signal names that your training codec reads.
+
+```python
+from pathlib import Path
+
+import pos3
+
+from positronic import keys
+from positronic.dagger import DaggerDataset
+from positronic.dataset.dataset import ConcatDataset, FilterDataset
+from positronic.dataset.episode import META_UID
+from positronic.dataset.local_dataset import LocalDataset
+from positronic.dataset.utilities.migrate_remote import migrate_dataset
+
+verified = {'your-verified-recording-uid'}
+roots = sorted(Path('run').glob('attempts/*/episodes'))
+records = ConcatDataset(*(LocalDataset(root) for root in roots))
+counted = FilterDataset(records, lambda record: record.meta[META_UID] in verified)
+corrections = DaggerDataset(
+    counted,
+    observations=[keys.JOINTS, keys.EE_POSE, keys.GRIP, keys.WRIST_IMAGE],
+    labels=[keys.TARGET_EE_POSE, keys.TARGET_GRIP],
+    allowed_licenses={'model-terms', 'operator-terms'},
+)
+if not corrections:
+    raise ValueError('No verified human corrections')
+output = Path('corrections')
+output.mkdir()
+with pos3.mirror(show_progress=False):
+    print(migrate_dataset(corrections, str(output)))
+```
+
+Use original station recordings. A custom Python task can change the recorded metadata.
+The [model server](../../docs/connect-your-model.md#state-the-end-effector-frame) must set `license`
+in its handshake metadata. The recording stores it as `inference.policy.base.server.license`.
+The [station](../teleop/README.md#record-operator-terms) supplies the operator terms separately.
 
 The reader requires a finished DAgger session with `manager.server.effective_params.takeover` set to true.
-It excludes failures, faults, cancellations and give-ups.
+It excludes failures, faults, cancellations and give-ups. Each source that drove must state an allowed
+server license. Any additional license on that source must also be allowed.
+Use a single string for each license. The reader rejects structured terms.
 
 Each continuous run of `manager` steps with one instruction becomes one episode.
 A model step or a hold (`none`) ends the run. Each correction keeps the original `record_uid`

@@ -113,6 +113,13 @@ Loss of a required controller pose or its buttons fails the trial, even while th
 So does a gap longer than `--silence_limit` (default 0.5 s). The run receives the error on a frame reply.
 Each new takeover session waits for Ready, including a reconnect.
 
+### Record operator terms
+
+If an agreement covers every operator using this service, set `POSITRONIC_INTERVENTION_LICENSE` in the
+environment of `positronic teleop`. The episode records the exact value in `inference.policy.manager.server.license`.
+Remove the variable before an operator outside the agreement takes over. Restart the service between runs
+after a change. The service states no license by default. A run cannot supply one in its query.
+
 ### Two arms
 
 A session with `arms=BIMANUAL` drives two arms, for example the bimanual YAM. The left controller drives the left arm,
