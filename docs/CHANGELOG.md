@@ -2,59 +2,21 @@
 
 ## [Unreleased]
 
-## [0.4.16] - 2026-12-15
-
-This release requires `positronic-platform-client` 0.47.60 and `positronic-evals` 0.2.29. A private Franka or YAM plan can request human corrections. The platform must enable attended orders for the rig type. The operator uses a paired headset to take control and return it to the model. The release also adds a USB driver for ZED cameras and a way to record values during a policy run.
-
-| Distribution | Version |
-|---|---|
-| `positronic-platform-client` | 0.47.60 |
-| `positronic-evals` | 0.2.29 |
-| `positronic-eval-vocabulary` | 0.7.8 |
-| `positronic-model-server` | 0.3.20 |
-| `positronic-wire` | 0.12.12 |
-
 ### Hardware
 - `DROID_WRIST_CAMERA` puts the wrist camera 0.05 m on the -x side of the FR3 link7, where the camera of a DROID wrist mount is. Before, the guard put it on the +x side, as the MolmoSpaces DROID robot model does. So a folded wrist that turns link7 +x toward the forearm brought the model camera within 5 mm of link5, and the guard held each joint move from that pose, the home move too. At that pose the camera is now 90 mm from link5. At the nominal pose it is 25 mm from the nearest arm link.
 - `ZedUvcCamera` (`positronic.drivers.camera.zed_uvc`) runs a ZED stereo camera in plain USB video mode, with no ZED SDK and no GPU. It finds the camera by its serial, and sends the left image, rectified on the CPU from the factory calibration file `SN<serial>.conf` in `/usr/local/zed/settings`. Each open sets the image settings and the gamma curve that the ZED SDK sets, with the sharpening of the camera off. The driver sharpens the RGB image on the CPU with the kernel of the ZED SDK, so its images are as sharp as those of the SDK. `sharpening=0` turns it off. Each image carries the start of its exposure. `Rectification` and `YuvToRgb` (`positronic.drivers.camera.zed_calibration`) set how the driver reads the calibration and converts the colour. A `CameraMatrix` in `Rectification` sets the camera of the rectified image, for example the one that the ZED SDK reports
 - `FRANKA_ZED_DRIVER=uvc` in a Franka rig's environment runs its ZED cameras with `ZedUvcCamera` in place of the ZED SDK, for a host with no NVIDIA GPU. Every DROID camera set keeps its keys, its serial settings and its stream: the left view, hd720, 30 fps. Unset keeps the ZED SDK
 - With `FRANKA_ZED_DRIVER=uvc`, the settings `FRANKA_WRIST_ZED_CAMERA_MATRIX`, `FRANKA_LEFT_ZED_CAMERA_MATRIX` and `FRANKA_RIGHT_ZED_CAMERA_MATRIX` in a Franka rig's environment set the camera matrix of the image of each camera. The value is `resolution,fx,fy,cx,cy` in pixels, for example `hd720,700,700,640,360`. So a rig can give a ZED Mini the camera that the ZED SDK reports, which the default rectification does not give. Unset keeps the default rectification. The camera build stops, and the error names the setting, for a value that is not a camera matrix, for a matrix of another resolution than the stream, and for a set value with the ZED SDK
 - `python -m positronic.drivers.camera.zed_uvc_fit` fits the CPU rectification of a ZED to images that the ZED SDK made of the same view. It matches SIFT features between raw side-by-side frames and the SDK images, and reports the residual in pixels for each distortion model and each reading of the stereo extrinsics, with and without a turn of the camera and a free output camera. It also compares the colour of the warped raw image with the SDK image
-- `V4l2Camera` provides the capture loop for `LinuxVideo` and `ZedUvcCamera`. The ZED driver uses full-range BT.601 color conversion by default. ([#1719](https://github.com/Positronic-Robotics/positronic/pull/1719), [#1737](https://github.com/Positronic-Robotics/positronic/pull/1737))
-- The `franka` extra requires `positronic-franka` 0.12.12 or later. The driver reports an error after 100 ms without a robot state. ([#1765](https://github.com/Positronic-Robotics/positronic/pull/1765))
-
-Wrist camera mount ([#1693](https://github.com/Positronic-Robotics/positronic/pull/1693)). USB camera driver ([#1720](https://github.com/Positronic-Robotics/positronic/pull/1720), [#1721](https://github.com/Positronic-Robotics/positronic/pull/1721)). Rectification and calibration ([#1735](https://github.com/Positronic-Robotics/positronic/pull/1735), [#1739](https://github.com/Positronic-Robotics/positronic/pull/1739), [#1722](https://github.com/Positronic-Robotics/positronic/pull/1722)). Sharpening ([#1738](https://github.com/Positronic-Robotics/positronic/pull/1738)).
 
 ### Platform client
 - A `remote` endpoint of a plan can state `teleop: true`: the server at its address is a teleop server, and a person drives the arm through it in place of a policy. The platform decides which organizations may run a teleop endpoint. With no value, the dump of the plan leaves the field out. A `served` endpoint, an `image` endpoint and a label on a task refuse it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.60
 - Private YAM plans can request human corrections with `dagger: true` on an equipped platform. The client version is 0.47.59.
 - Private Franka plans can request human corrections with `dagger: true` on a platform that supports them. The client version is 0.47.57.
 - A plan or a task can name `clutter_objects`: objects of the object kit, by their kit names, that go on the table of each run beside the task's own objects. The `clutter` draw adds its count on top of them, in the room that the named objects leave under the caps. A list names at least one object, and each object one time. `positronic-platform-client` goes to 0.47.56
+
+### Platform client
 - An endpoint of a `private_eval` plan that names an eval can state `retries_per_episode`, from 0 to 10: the new tries of an episode that failed on the policy side. With no value, the platform tries such an episode 3 more times. A `nebius_competition` plan, a plan that states its tasks and a label on a task refuse it ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.58
-
-For [human corrections](../client/README.md#ask-for-a-human-correction), use a private plan with explicit tasks. Keep the model endpoint and leave `teleop` unset. The rig supplies the headset. Each episode counts once, even with several corrections. Replace the placeholder model address in the [Franka example](../positronic/cli/examples/dagger_plan.yaml).
-
-Remote teleoperation ([#1769](https://github.com/Positronic-Robotics/positronic/pull/1769)). Human corrections ([#1752](https://github.com/Positronic-Robotics/positronic/pull/1752), [#1766](https://github.com/Positronic-Robotics/positronic/pull/1766)). Object selection ([#1743](https://github.com/Positronic-Robotics/positronic/pull/1743)). Retries ([#1726](https://github.com/Positronic-Robotics/positronic/pull/1726)).
-
-### Teleoperation
-- On a [headset takeover](../positronic/teleop/README.md), press A to take control. Press A again to return control to the model. Loss of tracking on a required controller ends the attempt. ([#1753](https://github.com/Positronic-Robotics/positronic/pull/1753))
-- At a change of control, `SwitchHold` checks the new targets against the limits for each arm. It withholds commands until the targets pass the checks. The grip follows the trigger when the trigger comes within the configured tolerance or passes the held grip value. ([#1614](https://github.com/Positronic-Robotics/positronic/pull/1614), [#1637](https://github.com/Positronic-Robotics/positronic/pull/1637), [#1751](https://github.com/Positronic-Robotics/positronic/pull/1751))
-- `positronic teleop` buzzes the Quest controller of an arm under control when a contact of the arm starts. `--contact_force=<newtons>` turns on the force rule, and `--contact_lag=<metres>` turns on the lag rule. By the force rule, a contact starts when the force on the gripper changes by more than `contact_force` within `--contact_window_sec` (0.3 s by default), and the change is still at least `contact_force` `--contact_hold_sec` later (0.1 s by default) and does not fall below half of `contact_force` in the time between. So a slow drift and a short spike of the force estimate give no buzz. A release gives no buzz. By the lag rule, a contact starts when the target stays `contact_lag` or more below the arm for `--contact_lag_hold_sec` (0.3 s by default), within an angle of straight down set by `--contact_lag_down` (a cosine, 0.9 by default), while the arm moves toward the target slower than `--contact_approach` (0.025 m/s by default). So a press on a surface buzzes, though it makes almost no change of the force. An arm buzzes again only `--contact_gap_sec` after its last buzz (1.5 s by default), and not for `--contact_after_error_sec` after an arm error (1.5 s by default): an ERROR status, or, with the force rule on, a wrench that reads the same for `--contact_frozen_sec` (0.1 s by default). With a rule on, each session asks for the status of each arm, and with the force rule on, also for its wrench. So the force rule needs a driver that estimates the wrench, such as the Franka driver. The lag rule works on every arm, such as the YAM
-
-For [contact feedback](../positronic/teleop/README.md#contact-buzz), Franka supports both force and lag. On YAM, use only `--contact_lag`. ([#1521](https://github.com/Positronic-Robotics/positronic/pull/1521))
-
-### Datasets
-- `positronic.cfg.dataset_writer.libx264_veryfast` writes each video stream with libx264 at the `veryfast` preset on one thread (`positronic.cfg.video_encoder.libx264_veryfast`), for a host with no hardware encoder. On 720p camera streams it takes about a third of the CPU time of the libx264 defaults
-- [`DaggerDataset`](../positronic/dagger/README.md) selects operator corrections in a recording. Verify the outcome and recording ID before export. The reader checks the licenses of the sources that drove the robot against the licenses you accept. ([#1754](https://github.com/Positronic-Robotics/positronic/pull/1754), [#1767](https://github.com/Positronic-Robotics/positronic/pull/1767))
-
-CPU video encoding ([#1723](https://github.com/Positronic-Robotics/positronic/pull/1723)).
-
-### Evals
-- The MolmoSpaces evals use a recorder that accepts alternating float32 and float64 values in one series. ([#1655](https://github.com/Positronic-Robotics/positronic/pull/1655))
-
-### Runtime
-- A policy can call `Runtime.record(name, value)` to add values to a named series in the episode. The recording counts dropped and rejected values. ([#1730](https://github.com/Positronic-Robotics/positronic/pull/1730))
-- The workspace locks `anyio` at 4.14.2 for international host name checks with IDNA 2008. ([#1768](https://github.com/Positronic-Robotics/positronic/pull/1768))
 
 ## [0.4.15] - 2026-12-14
 
@@ -96,6 +58,9 @@ This release publishes `positronic-model-server` 0.3.20, and `positronic` requir
 
 ### Core
 - `Rotation.__call__` of `positronic.geom` rotates a 3-vector with float arithmetic in place of two `np.cross` calls. The result is the same to the bit, and a call takes about 1 µs in place of about 28 µs. So `Transform3D` calls get faster too ([#1702](https://github.com/Positronic-Robotics/positronic/pull/1702))
+
+### Datasets
+- `positronic.cfg.dataset_writer.libx264_veryfast` writes each video stream with libx264 at the `veryfast` preset on one thread (`positronic.cfg.video_encoder.libx264_veryfast`), for a host with no hardware encoder. On 720p camera streams it takes about a third of the CPU time of the libx264 defaults
 
 ## [0.4.14] - 2026-12-10
 
@@ -188,6 +153,9 @@ This release publishes `positronic-platform-client` 0.47.51, and `positronic` re
 - Each RoboLab reset token names the camera set of its eval, so one RoboLab env server serves every camera set of its robot. Evals that render two camera sets can share one server. `serve_robolab` and the server take no camera set, and `serve_robolab` takes only keyword arguments ([#1373](https://github.com/Positronic-Robotics/positronic/pull/1373))
 - A sim rollout can cap the simulated seconds that its clock advances per wall second with `Rollout.max_real_time_factor`. A local run sets one cap for all of its rollouts with `--max_real_time_factor`. The episode runtime then waits in wall time when the clock gets ahead of that rate. The charged time of each model call counts toward the rate. After a slower stretch the clock can run ahead of the rate by 1 s of its own time, and no more. A real rig ignores the cap. An episode records the cap as `eval.max_real_time_factor`
 - A sim trial states what each model call costs on its clock with `inference_charge` (`--inference_charge`): `wall`, the default, `server` or `none`. `server` charges the time that the server reports it computed for the call, without its wait for an inference slot. A call that reports no time costs its wall time. The flag replaces `--charge_inference_time`, and an episode records the choice as `eval.inference_charge` in place of `eval.charge_inference_time`. Under `server`, each `policy.submit` span holds the charged time as `charged_ms`. `RoboarenaPolicy` reads the `server_timing` of an openpi-style answer.
+
+### Teleoperation
+- `positronic teleop` buzzes the Quest controller of an arm under control when a contact of the arm starts. `--contact_force=<newtons>` turns on the force rule, and `--contact_lag=<metres>` turns on the lag rule. By the force rule, a contact starts when the force on the gripper changes by more than `contact_force` within `--contact_window_sec` (0.3 s by default), and the change is still at least `contact_force` `--contact_hold_sec` later (0.1 s by default) and does not fall below half of `contact_force` in the time between. So a slow drift and a short spike of the force estimate give no buzz. A release gives no buzz. By the lag rule, a contact starts when the target stays `contact_lag` or more below the arm for `--contact_lag_hold_sec` (0.3 s by default), within an angle of straight down set by `--contact_lag_down` (a cosine, 0.9 by default), while the arm moves toward the target slower than `--contact_approach` (0.025 m/s by default). So a press on a surface buzzes, though it makes almost no change of the force. An arm buzzes again only `--contact_gap_sec` after its last buzz (1.5 s by default), and not for `--contact_after_error_sec` after an arm error (1.5 s by default): an ERROR status, or, with the force rule on, a wrench that reads the same for `--contact_frozen_sec` (0.1 s by default). With a rule on, each session asks for the status of each arm, and with the force rule on, also for its wrench. So the force rule needs a driver that estimates the wrench, such as the Franka driver. The lag rule works on every arm, such as the YAM
 
 ### Vendors
 - The LeRobot 0.3.3 export gives one frame for an episode of one step. Before, it gave no frame
