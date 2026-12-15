@@ -727,7 +727,13 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     that `request_type` names.
     """
 
-    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (*Cascade._OMITTED_WHEN_NONE, 'sample', 'dagger', 'resumes')
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (
+        *Cascade._OMITTED_WHEN_NONE,
+        'sample',
+        'dagger',
+        'dagger_operator',
+        'resumes',
+    )
 
     # The rules, the approvals and the board this plan runs under.
     request_type: PlanRequestType
@@ -748,19 +754,28 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     transaction_key: TransactionKey | None = Field(default=None, min_length=1)
     # The trials of the named eval this run takes. None runs every trial.
     sample: Sample | None = None
-    # A rig operator may take control of the arm and hand it back to the model in each episode.
+    # The headset wearer may take over and hand control back to the model in each episode.
     dagger: StrictBool | None = None
+    dagger_operator: Slugged[TeleopOperator] | None = None
     # The failed run of the same eval whose remaining trials this run takes. None runs every trial.
     resumes: SubmissionId | None = None
 
     @model_validator(mode='after')
     def _dagger_uses_an_attended_rig(self) -> Self:
+        if self.dagger_operator is not None and not self.dagger:
+            raise ValueError('dagger_operator requires dagger: true')
         if self.dagger and (
             not isinstance(self.request_type, PrivateEval)
             or self.names_an_eval
             or self.rig_shape not in (RigShape.franka, RigShape.yam)
         ):
             raise ValueError('DAgger needs a private Franka or YAM plan with explicit tasks')
+        if self.dagger:
+            entries = [*self.endpoints, *(entry for task in self.tasks for entry in task.endpoints or [])]
+            if any(entry.teleop is not None for entry in entries):
+                raise ValueError(
+                    'DAgger needs model endpoints. Remove endpoint teleop. Use dagger_operator for the wearer.'
+                )
         return self
 
     @property

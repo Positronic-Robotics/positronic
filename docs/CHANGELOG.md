@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Platform client
+- With `dagger: true`, set `dagger_operator: remote` for a remote headset wearer on a platform that supports it. The default keeps the operator at the rig. Keep the model endpoint and leave its `teleop` field unset. See [human corrections](../client/README.md#ask-for-a-human-correction). The client version is 0.47.63.
+
 ## [0.4.16] - 2026-12-15
 
 This release requires `positronic-platform-client` 0.47.62 and `positronic-evals` 0.2.29. A private Franka or YAM plan can request human corrections. The platform must enable attended orders for the rig type. The operator at the rig uses a paired headset to take control and return it to the model. The release also adds a USB driver for ZED cameras and a way to record values during a policy run.
