@@ -147,6 +147,18 @@ def test_main_fails_growth_of_rule_on_at_base(monkeypatch):
     assert ratchet.main([]) == 1
 
 
+def test_main_exempts_no_rule_when_base_config_is_unreadable(monkeypatch):
+    base = _baseline({'./a.py': ['reportReturnType']})
+    current = _baseline({'./a.py': ['reportReturnType', 'reportMissingParameterType']})
+    monkeypatch.setattr(ratchet, '_resolve_merge_base', lambda ref: 'basesha')
+    monkeypatch.setattr(ratchet, '_load_base_baseline', lambda base_sha: base)
+    monkeypatch.setattr(ratchet, '_load_working_baseline', lambda: current)
+    monkeypatch.setattr(ratchet, 'build_rename_map', lambda base_sha: {})
+    monkeypatch.setattr(ratchet, '_load_base_settings', lambda base_sha: None)
+    monkeypatch.setattr(ratchet, '_load_working_settings', lambda: {'reportMissingParameterType': 'error'})
+    assert ratchet.main([]) == 1
+
+
 def test_main_rejects_unreadable_working_baseline(monkeypatch):
     # A PR that deletes or malforms the working baseline (while base still has it) must fail closed —
     # otherwise the ratchet silently disables itself and the CI gate passes.

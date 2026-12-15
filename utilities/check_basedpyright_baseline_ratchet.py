@@ -107,22 +107,14 @@ def _basedpyright_settings(raw: str) -> dict[str, object]:
     return tomllib.loads(raw).get('tool', {}).get('basedpyright', {})
 
 
-def _load_base_settings(base: str) -> dict[str, object]:
+def _load_base_settings(base: str) -> dict[str, object] | None:
     raw = _run_git('show', f'{base}:{PYPROJECT_PATH}')
-    if raw is None:
-        return {}
-    try:
-        return _basedpyright_settings(raw)
-    except tomllib.TOMLDecodeError:
-        return {}
+    return None if raw is None else _basedpyright_settings(raw)
 
 
 def _load_working_settings() -> dict[str, object]:
-    try:
-        with open(PYPROJECT_PATH, encoding='utf-8') as f:
-            return _basedpyright_settings(f.read())
-    except (OSError, tomllib.TOMLDecodeError):
-        return {}
+    with open(PYPROJECT_PATH, encoding='utf-8') as f:
+        return _basedpyright_settings(f.read())
 
 
 def resolve_base_ref(arg: str | None, env: str | None) -> str:
@@ -219,7 +211,12 @@ def main(argv: list[str]) -> int:
         print(f'{base} — the ratchet cannot run; restore or fix the baseline instead of removing it.', file=sys.stderr)
         return 1
 
-    exempt = newly_enabled_codes(_load_base_settings(base), _load_working_settings(), base_baseline)
+    base_settings = _load_base_settings(base)
+    if base_settings is None:
+        print(f'baseline-ratchet: could not read {PYPROJECT_PATH} at {base}; no rule is exempt', file=sys.stderr)
+        exempt = set()
+    else:
+        exempt = newly_enabled_codes(base_settings, _load_working_settings(), base_baseline)
     if exempt:
         print(f'baseline-ratchet: this change turns on {sorted(exempt)}; their entries are exempt', file=sys.stderr)
     grown = [g for g in grown_files(base_baseline, current_baseline, build_rename_map(base)) if g[1] not in exempt]

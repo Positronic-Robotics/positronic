@@ -352,7 +352,7 @@ skip-magic-trailing-comma = true
 # Grandfathered ratchet: every error present when this landed is captured in
 # .basedpyright/baseline.json; only NEW errors fail. Modules are strictened incrementally.
 typeCheckingMode = "standard"
-# Off in "standard". The baseline holds the parameters that had no type when this rule came on.
+# Off in "standard".
 reportMissingParameterType = "error"
 pythonVersion = "3.11"
 include = ["client", "evals", "model_server", "pimm", "positronic", "wire"]
