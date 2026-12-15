@@ -321,7 +321,6 @@ class _EndpointBase(Cascade):
 
     Every kind that names a locator names its wire. A remote endpoint at a network address may state a
     bearer token, which the platform presents to that endpoint alone, and the `policy_spec` its server serves.
-    A remote endpoint with `teleop` set is a teleop server, where a person drives the arm.
 
     `Endpoint` is the form a request carries, and `EndpointFile` the form a plan file states.
     """
