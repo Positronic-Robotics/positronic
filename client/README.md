@@ -332,6 +332,28 @@ with no grant. Its credits pay for the run ([Credit accounts](#credit-accounts))
 registered user. A `served` endpoint, or a task that a grant adds, needs a grant: write to
 hi@phail.ai.
 
+### Ask for a human correction
+
+Add `dagger: true` at the top of a private Franka plan with explicit tasks.
+The rig operator uses a paired headset to take over and return control in the same episode.
+Keep the model as the endpoint. The rig supplies the headset and the switch limits.
+Each episode counts once, even if the operator intervenes several times.
+
+Use a model that shares the gripper frame with the headset. Confirm operator availability
+and recording rights before filing. The [example](../positronic/cli/examples/dagger_plan.yaml)
+uses a placeholder model address. Replace it and choose a task your organization can run.
+The command below submits a real request on a platform that supports DAgger.
+
+```sh
+positronic eval run --from-file=dagger_plan.yaml --org=YOUR_ORG
+```
+
+Use `positronic eval status` to check that the resolved plan carries `dagger: true`.
+The recording distinguishes the model, the operator and held steps in `policy.control.source`.
+A run with no takeover has no human corrections.
+
+### Check a request
+
 Each run of a rig plan carries `episodes`: what the run took on, and what it recorded. `done` moves
 as the rig records each episode. A finished rig plan also carries `replay`, a page that plays back its
 episodes, `report`, a page that shows their results, and `outcome`, the kept, judged and successful
