@@ -1140,6 +1140,9 @@ class _FakeTime:
     def monotonic(self) -> float:
         return self.now
 
+    def monotonic_ns(self) -> int:
+        return round(self.now * 1e9)
+
     def sleep(self, seconds: float) -> None:
         self.now += seconds
 
@@ -1420,45 +1423,61 @@ def test_a_target_that_stays_below_the_arm_under_control_buzzes_its_controller_o
     assert _contact_logs(caplog) == ['Control contact (lag): the target stayed 30 mm below the arm for 0.3 s']
 
 
-def test_an_error_status_of_the_arm_gives_no_buzz_for_the_time_after_an_error(contact_service, socket_path, runtime):
-    free = _estimates({**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
-    pushed = _estimates({**CONTACT_OBS, keys.EE_WRENCH: PUSHED_WRENCH}, keys.EE_WRENCH)
-    error = {**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH, STATUSES[None]: RobotStatus.ERROR}
-    with _Headset(contact_service) as headset:
-        run = _readied_run(contact_service, headset, runtime, socket_path)
-        headset.press(a=1.0)
-        _drive_until(run, _is_move, obs=free)
-        _drive(run, 0.05, error)
-        errored_at = time.monotonic()
-        _drive(run, 0.1, free)
-        _drive(run, 0.3, pushed)
-        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
-        assert time.monotonic() - errored_at < 1.0
-        _drive(run, 0.7, free)
-        _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=pushed)
-        run.close()
+# A frame request of the arm with no contact, and the time between two frames of a session that a test drives
+CONTACT_REQUEST = {**FRAME_REQUEST, protocol.STATUS: RobotStatus.AVAILABLE}
+FRAME_SEC = 0.01
+
+
+def _contact_frames(connection, clock: _FakeTime, requests: Iterator[dict], seconds: float) -> None:
+    """Send each next one of ``requests`` as one frame each ``FRAME_SEC`` of ``clock``, for ``seconds``."""
+    for _ in range(round(seconds / FRAME_SEC)):
+        connection.frame(next(requests))
+        clock.now += FRAME_SEC
+
+
+def test_an_error_status_of_the_arm_gives_no_buzz_for_the_time_after_an_error(
+    contact_service, socket_path, connect, monkeypatch
+):
+    clock = _FakeTime()
+    monkeypatch.setattr(service_module, 'time', clock)
+    free = _estimates({**CONTACT_REQUEST, protocol.EE_WRENCH: FREE_WRENCH}, protocol.EE_WRENCH)
+    pushed = _estimates({**CONTACT_REQUEST, protocol.EE_WRENCH: PUSHED_WRENCH}, protocol.EE_WRENCH)
+    error = itertools.repeat({**CONTACT_REQUEST, protocol.EE_WRENCH: FREE_WRENCH, protocol.STATUS: RobotStatus.ERROR})
+    connection = _readied_connection(contact_service, socket_path, connect)
+    _take(contact_service, _buttons(a=1.0))
+    _take(contact_service, _buttons())
+    _contact_frames(connection, clock, free, 0.1)
+    _contact_frames(connection, clock, error, 0.05)
+    _contact_frames(connection, clock, free, 0.1)
+    _contact_frames(connection, clock, pushed, 0.3)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
+    _contact_frames(connection, clock, free, 0.7)
+    _contact_frames(connection, clock, pushed, 0.3)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
 
 
 def test_a_wrench_that_is_not_finite_gives_no_buzz_and_one_error_log_and_a_later_contact_buzzes_once(
-    contact_service, socket_path, runtime, caplog
+    contact_service, socket_path, connect, monkeypatch, caplog
 ):
     caplog.set_level(logging.INFO, logger=service_module.__name__)
-    free = _estimates({**CONTACT_OBS, keys.EE_WRENCH: FREE_WRENCH}, keys.EE_WRENCH)
-    pushed = _estimates({**CONTACT_OBS, keys.EE_WRENCH: PUSHED_WRENCH}, keys.EE_WRENCH)
+    clock = _FakeTime()
+    monkeypatch.setattr(service_module, 'time', clock)
+    free = _estimates({**CONTACT_REQUEST, protocol.EE_WRENCH: FREE_WRENCH}, protocol.EE_WRENCH)
+    pushed = _estimates({**CONTACT_REQUEST, protocol.EE_WRENCH: PUSHED_WRENCH}, protocol.EE_WRENCH)
     bad_wrench = FREE_WRENCH + np.array([np.nan, 0.0, 0.0, 0.0, 0.0, 0.0])
-    bad = _estimates({**CONTACT_OBS, keys.EE_WRENCH: bad_wrench}, keys.EE_WRENCH)
-    with _Headset(contact_service) as headset:
-        run = _readied_run(contact_service, headset, runtime, socket_path)
-        headset.press(a=1.0)
-        _drive_until(run, _is_move, obs=free)
-        _drive(run, 0.2, bad)
-        _drive(run, 0.5, free)
-        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
-        _drive_until(run, lambda _: contact_service.buzzes()[webxr.RIGHT] == 1, obs=pushed)
-        _drive(run, 0.2, bad)
-        _drive(run, 0.2, pushed)
-        assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
-        run.close()
+    bad = _estimates({**CONTACT_REQUEST, protocol.EE_WRENCH: bad_wrench}, protocol.EE_WRENCH)
+    connection = _readied_connection(contact_service, socket_path, connect)
+    _take(contact_service, _buttons(a=1.0))
+    _take(contact_service, _buttons())
+    _contact_frames(connection, clock, free, 0.1)
+    _contact_frames(connection, clock, bad, 0.2)
+    _contact_frames(connection, clock, free, 0.5)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 0}
+    _contact_frames(connection, clock, pushed, 0.3)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
+    _contact_frames(connection, clock, bad, 0.2)
+    _contact_frames(connection, clock, pushed, 0.2)
+    assert contact_service.buzzes() == {webxr.LEFT: 0, webxr.RIGHT: 1}
     errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
     assert errors == ['Control contact: a frame with a force that is not finite gives no buzz (one log in each trial)']
 
